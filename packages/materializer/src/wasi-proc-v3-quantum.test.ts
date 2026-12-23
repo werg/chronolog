@@ -5,7 +5,7 @@ import { createLog, createLogIdentity, LogApplicationSession, LogService, notary
 import { canonicalJson, type JsonValue, type TopicUpdate } from '@chronolog/protocol'
 import { bytesToBase64, decodeUtf8, perfCounters, resetPerfCounters, resetWasmCompileCounters, setSyncWasmCompiles, utf8, WASM_SYNC_COMPILE_LIMIT, wasmCompileCounters } from '@chronolog/canonical'
 import { createEmptyProllyTreeSync, mutateProllyTreeSync } from '@chronolog/prolly'
-import { casRef, computeBlobDagHash, ContentAddressedStore, MemoryBytesStore, MerklePageFile, putTreeDag } from '@chronolog/records'
+import { casRef, computeBlobDagHash, ContentAddressedStore, MemoryBytesStore, MerklePageFile, parseCasRef, putTreeDag, readBlobDag } from '@chronolog/records'
 import { compileWasmContinuation } from './wasm-continuation-compiler.js'
 import { seedStandardModules } from './std-modules.js'
 import { MissingDependencyError } from './sandbox-errors.js'
@@ -102,21 +102,30 @@ it.each(['public', 'private'] as const)('reads committed %s files in a suspended
 it('restores a large open file from a linked checkpoint after the drive changes', async () => {
   const { cas, drive, run } = await fixture(`${check(open(64, 11))} ${wait} ${read.slice(read.indexOf('(i32.store'))}`)
   const initial = drive('A'.repeat(100_000))
-  const first = await run(initial)
+  const env = { NOTE: 'n'.repeat(70_000) }
+  const first = await run(initial, { env })
   expect(first.output).toMatchObject({ status: 'suspended' })
   const { checkpointRoot } = first.output as { checkpointRoot: string }
   const node = (await cas.get(checkpointRoot.slice('cas:sha256-'.length), 'public'))!
   const checkpoint = JSON.parse(decodeUtf8(node.bytes))
-  expect(checkpoint.format).toBe('chronolog-wasm-merkle-checkpoint/v2')
   expect(node.bytes.length).toBeLessThan(65_536)
   expect(node.links).toContain(checkpoint.wasiStateRoot.slice('cas:sha256-'.length))
-  expect(await run(initial)).toEqual(first)
+  expect(await run(initial, { env })).toEqual(first)
   const resume = { checkpointRoot, deliveries: [{ kind: 'message', data: 'go' }] }
   const changed = drive('B')
   const second = await run(changed, resume)
   expect(second.output).toMatchObject({ status: 'exited', stdout: 'A', commands: [] })
-  const bad = await cas.put(utf8(JSON.stringify({ ...checkpoint, wasiStateRoot: 'bad' })), node.links, 'public')
-  expect((await run(changed, { ...resume, checkpointRoot: casRef(bad) })).output).toMatchObject({ rejected: 'wasi:invalid_checkpoint' })
+  // One that does not link the state it names or the open file's content is refused
+  const state = JSON.parse(decodeUtf8((await readBlobDag(cas, parseCasRef(checkpoint.wasiStateRoot), 'public'))!))
+  const content = parseCasRef(state.openFds.find((fd: { path: string }) => fd.path === '/mnt/note/a').content.pageRoot)
+  expect(node.links).toContain(content)
+  for (const [bytes, links] of [
+    [utf8(JSON.stringify({ ...checkpoint, wasiStateRoot: 'bad' })), node.links],
+    [node.bytes, node.links.filter(link => link !== content)],
+  ] as const) {
+    const bad = await cas.put(bytes, links, 'public')
+    expect((await run(changed, { ...resume, checkpointRoot: casRef(bad) })).output).toMatchObject({ rejected: 'wasi:invalid_checkpoint' })
+  }
 })
 
 it('does not reuse a drive-less pure memo for a mounted quantum with the same derivation hash', async () => {

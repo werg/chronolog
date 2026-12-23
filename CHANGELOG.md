@@ -15,6 +15,10 @@ upgrading **On-Log** pinned standard modules / deterministic-core versions.
 - **Breaking: directories a run writes to `/src` have Git's mode `40000`,** as those of every other client. Submodules stay in the commit. A tree with the mode `040000` is not read.
 - **Breaking: a program in a private domain no longer asks `$content` itself.** `/src` reads and writes sealed source.
 - **A reducer that asks for a refused run's reads gets them** (`reads: true`).
+- **Files with holes.** `truncate -s 10G disk.img`, writing a few MB inside it and copying it work on every device: what was never written takes no room, and only what a run writes counts toward its memory. A file over 16 MiB is recorded as `writeFile { pageRoot }`, so the drive must be bound to a `chronolog/vfs` that takes it (any since 0.2.2). A resident process can also use `pwrite` and `posix_fallocate`. [WASI_PROCESSES.md](docs/WASI_PROCESSES.md#drive-files-in-wasi-proc-v3) has the limits.
+- **Breaking: file calls of a resident process cost fuel,** as in a one-shot run: that of a call, and one unit for every 32 KiB read or written. Making a file larger costs what writing the added bytes would, in both.
+- **Breaking: checkpoints link the content of open files and of `/tmp`** (`chronolog-proc-tmp/v2`) and no longer copy it into their state. A process cannot be resumed from a checkpoint of an older version.
+- **A file over 16 KiB that a one-shot run writes, then renames something on the drive, and writes again without opening it anew, is stored as it was at each point.** The bytes of the first write were missing from the store, though the output named them.
 
 ### On-log modules
 

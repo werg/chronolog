@@ -1,6 +1,5 @@
-// What would hold more of a file than a run holds (`WHOLE_FILE_MAX_BYTES`) is refused before room
-// is made for it. A file's size is only what its author says: a hundred bytes can say 4 PiB, and
-// `truncate -s 1T` asks for as much. The refusal is the same on every device, and the run goes on.
+// A file's size is only what its author says: a hundred bytes can say 4 PiB. What would hold such a
+// file whole is refused before room is made for it, the same on every device, and the run goes on.
 import { readFileSync } from 'node:fs'
 import { expect, it } from 'vitest'
 import { encodeCanonicalCbor, utf8 } from '@chronolog/canonical'
@@ -9,18 +8,15 @@ import { CAS_BLOB_CHUNK_BYTES, casRef, parseCasRef } from '@chronolog/records'
 import { compileWasmContinuation } from './wasm-continuation-compiler.js'
 import { executeWasiProcV3, WASI_PROC_V3_DESCRIPTOR_FORMAT, WASI_PROC_V3_PROFILE } from './wasi-proc-v3.js'
 import { putWasmContinuationProgram } from './wasi-proc-v3-quantum.js'
-import { readCommittedVfsFile, WHOLE_FILE_MAX_BYTES } from './wasi-proc-v3-vfs.js'
 import { device, wat } from './wasi-proc-v3-test-fixture.js'
 
-const FBIG = 22, NOEXEC = 45, NOSPC = 51, OVER = WHOLE_FILE_MAX_BYTES + 1
+const FBIG = 22, NOEXEC = 45
 type Device = Awaited<ReturnType<typeof device>>
 
 /** Exits with the result of `call`; `$fd` opens `/mnt/f` first, and its failure is the exit then. */
 const program = (call: string, opens = true): Uint8Array => wat(`(module
   (import "wasi_snapshot_preview1" "path_open" (func $open (param i32 i32 i32 i32 i32 i64 i64 i32 i32) (result i32)))
   (import "wasi_snapshot_preview1" "fd_write" (func $write (param i32 i32 i32 i32) (result i32)))
-  (import "wasi_snapshot_preview1" "fd_filestat_set_size" (func $size (param i32 i64) (result i32)))
-  (import "wasi_snapshot_preview1" "fd_seek" (func $seek (param i32 i64 i32 i32) (result i32)))
   (import "wasi_snapshot_preview1" "path_rename" (func $rename (param i32 i32 i32 i32 i32 i32) (result i32)))
   (import "wasi_snapshot_preview1" "proc_exit" (func $exit (param i32)))
   (import "wasi_ext" "posix_spawn" (func $spawn (param i32 i32 i32 i32 i32 i32 i32) (result i32)))
@@ -33,8 +29,6 @@ const program = (call: string, opens = true): Uint8Array => wat(`(module
 const WRITE = '(call $write (call $fd) (i32.const 16) (i32.const 1) (i32.const 24))'
 const SPAWN = '(call $spawn (i32.const 64) (i32.const 6) (i32.const 96) (i32.const 2) (i32.const 0) (i32.const 0) (i32.const 1024))'
 const RENAME = '(call $rename (i32.const 3) (i32.const 64) (i32.const 6) (i32.const 3) (i32.const 80) (i32.const 6))'
-const resize = (bytes: number) => `(call $size (call $fd) (i64.const ${bytes}))`
-const writeAt = (offset: number) => `(block (result i32) (drop (call $seek (call $fd) (i64.const ${offset}) (i32.const 0) (i32.const 32))) ${WRITE})`
 
 /** A file of a hundred bytes that says it holds `bytes`, with a drive entry that says the same. */
 async function claimed({ cas }: Device, bytes: number): Promise<{ readonly ref: string; readonly size: number }> {
@@ -53,7 +47,7 @@ async function both({ cas }: Device, bytes: Uint8Array, context: JsonValue, env:
 }
 const codes = async (...args: Parameters<typeof both>) => (await both(...args)).map(output => output.exitCode)
 
-it.each([2 ** 52, OVER])('a file that says it holds %d bytes is not started, written to or loaded, and can be renamed', async bytes => {
+it.each([2 ** 52, 2 ** 31])('a file that says it holds %d bytes is not started, written to or loaded, and can be renamed', async bytes => {
   const d = await device(), forged = await d.drive({ '/f': await claimed(d, bytes), '/liba.so': await claimed(d, bytes) })
   const small = await d.drive({ '/f': utf8('0123456789') })
   expect(await codes(d, program(SPAWN, false), forged)).toEqual([NOEXEC, NOEXEC])
@@ -69,7 +63,7 @@ it.each([2 ** 52, OVER])('a file that says it holds %d bytes is not started, wri
   }
 })
 
-it('a file linked in the same step moves with its bytes, so one that says too much stays where it is', async () => {
+it('a file linked in the same step moves unread, whatever it says it holds', async () => {
   const d = await device(), context = await d.drive({})
   const request = `${JSON.stringify({ call: 'link', request: { from: '/pkg/t/d', to: '/mnt/d' } })}\n`
   const at = (ptr: number, length: number, flags: number) => `(call $open (i32.const 3) (i32.const 0) (i32.const ${ptr}) (i32.const ${length}) (i32.const ${flags}) (i64.const -1) (i64.const -1) (i32.const 0) (i32.const 8))`
@@ -89,21 +83,8 @@ it('a file linked in the same step moves with its bytes, so one that says too mu
   const moved = async (file: string) => (await executeWasiProcV3({ cas: d.cas, partition: 'public', context, inputs: { quantum: { entry: '_start' } }, descriptor: {
     format: WASI_PROC_V3_DESCRIPTOR_FORMAT, profile: WASI_PROC_V3_PROFILE, maxMemoryBytes: LIMITS.maxMemoryBytes, maxFuel: 20_000_000, program,
     packages: { t: await tree(new Map([['d/f', file]])) } } })).output
-  expect(await moved((await claimed(d, 2 ** 52)).ref)).toMatchObject({ exitCode: FBIG })
-  expect(await moved(casRef(await d.cas.put(utf8('0123456789'), [], 'public')))).toMatchObject({ exitCode: 0 })
-})
-
-it('a file is not made larger than a run holds, and stays as it was', async () => {
-  const d = await device(), drive = await d.drive({ '/f': utf8('0123456789') })
-  // A resident process's files also share the room of its /tmp, which is less
-  for (const bytes of [OVER, 2 ** 40, 2 ** 52]) {
-    const outputs = await both(d, program(resize(bytes)), drive)
-    expect(outputs.map(output => output.exitCode)).toEqual([FBIG, NOSPC])
-    for (const output of outputs) expect(output.commands).toEqual([])
-    expect(await codes(d, program(writeAt(bytes)), drive)).toEqual([FBIG, FBIG])
-  }
-  expect(await codes(d, program(resize(1 << 20)), drive)).toEqual([0, 0])
-  expect(await codes(d, program(writeAt(1 << 20)), drive)).toEqual([0, 0])
+  const { ref } = await claimed(d, 2 ** 52)
+  expect(await moved(ref)).toMatchObject({ exitCode: 0, commands: [{ command: 'writeFile', arguments: { path: '/d/g', casRef: ref } }] })
 })
 
 it('what is refused costs the call, not the bytes the file says it has', async () => {
@@ -113,10 +94,4 @@ it('what is refused costs the call, not the bytes the file says it has', async (
     return (once as { usage?: { wasmOps: number } }).usage!.wasmOps
   }
   expect(await fuel(entry)).toBe(await fuel(utf8('0123456789')))
-})
-
-it('content is read whole up to the limit, and a part of it past the limit', () => {
-  const file = (byteLength: number) => ({ byteLength, readInto: (_: number, out: Uint8Array) => { out.fill(7) } }) as unknown as Parameters<typeof readCommittedVfsFile>[0]
-  expect(readCommittedVfsFile(file(3))).toEqual(new Uint8Array([7, 7, 7]))
-  expect(() => readCommittedVfsFile(file(OVER))).toThrow('WASI_PROC_V3_FILE_TOO_LARGE')
 })

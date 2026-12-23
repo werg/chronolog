@@ -509,6 +509,8 @@ function decodeCanonicalBlobBranch(node: CasNode): BlobTreeNode {
 
 export interface BlobDagReader {
   readonly byteLength: number
+  /** The blob's root, where the content is one. */
+  readonly root?: string
   /** Copy up to target.byteLength bytes, returning zero at or beyond EOF. */
   readInto(offset: number, target: Uint8Array): number
 }
@@ -564,6 +566,7 @@ export function openBlobDagSync(
   }
   return {
     byteLength,
+    root: rootHash,
     readInto(offset, target) {
       if (!Number.isSafeInteger(offset) || offset < 0) throw new Error('CAS_BLOB_OFFSET_INVALID')
       const take = Math.min(Math.max(0, byteLength - offset), target.byteLength)

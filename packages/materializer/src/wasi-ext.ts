@@ -30,8 +30,8 @@ export const FIRST_PASSED_FD = 4, MAX_PASSED_FDS = 16
 interface FileDescription {
   readonly kind: string
   readonly writable: boolean
-  readonly data: Uint8Array
-  readonly reader?: { readonly byteLength: number; readInto(offset: number, out: Uint8Array): unknown }
+  /** A file's content. */
+  readonly content?: { readonly byteLength: number; readInto(offset: number, out: Uint8Array): unknown }
 }
 
 interface Endpoint {
@@ -643,13 +643,7 @@ export class WasiExt<F extends FileDescription> {
     const dest = memory.subarray(addr, addr + bytes)
     dest.fill(0)
     const pos = Number(offset)
-    if (file) {
-      const size = file.reader?.byteLength ?? file.data.length
-      if (pos < size) {
-        if (file.reader) file.reader.readInto(pos, dest.subarray(0, Math.min(len, size - pos)))
-        else dest.set(file.data.subarray(pos, pos + len))
-      }
-    }
+    file?.content?.readInto(pos, dest.subarray(0, len))
     this.mappings.set(addr, { addr, len, prot, offset: pos, ...(flags === 1 ? { shared: file! } : {}) })
     this.put(out, addr)
     return 0
@@ -819,7 +813,7 @@ export class WasiExt<F extends FileDescription> {
       if (!m || len <= 0 || len > m.len || (flags & ~7) || (flags & 5) === 5) return INVAL
       if (!m.shared) return 0
       if (!(m.prot & 2) || !m.shared.writable) return ACCES
-      const size = m.shared.reader?.byteLength ?? m.shared.data.length
+      const size = m.shared.content?.byteLength ?? 0
       if (m.offset >= size) return 0
       const length = Math.min(size - m.offset, len)
       this.host.charge(length)

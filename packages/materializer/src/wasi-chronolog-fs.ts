@@ -29,7 +29,9 @@ import {
 } from '@chronolog/records'
 import { sealedContentId, SOURCE_TREE_FORMAT, type RunContent } from './content-names.js'
 import { parseJson } from './guest-memory.js'
-import { digestStr, missingInTree, readCommittedVfsFile, type CommittedVfsFile } from './wasi-proc-v3-vfs.js'
+import { PagedFile, type PagedFileStore, type StagedContent, type StoredFile } from './paged-file.js'
+import { digestStr, missingInTree } from './wasi-proc-v3-vfs.js'
+import { MissingDependencyError } from './sandbox-errors.js'
 
 const ERRNO_SUCCESS = 0
 const ERRNO_ACCES = 2
@@ -210,7 +212,7 @@ export interface ChronologFsStat {
   readonly updatedAtMs: number
   readonly readOnly: boolean
   /** Lazy demand-paged CAS reader (`BlobDagReader` or `MerklePageFile`) when backed by CAS. */
-  readonly reader?: CommittedVfsFile
+  readonly reader?: StoredFile
   /** Materialized bytes for synthetic virtual files (JSON/CSV/SQL/meta). */
   readonly bytes?: Uint8Array
   /** Control file target: writes stage topic commands rather than storing file content. */
@@ -262,6 +264,9 @@ export class SourceTreeInvalidError extends CasContentInvalidError {
   }
 }
 
+/** The most of one directory, some 250,000 names: its size is only what its author says, and it is held whole. */
+const MAX_TREE_BYTES = 64 * 1024 * 1024
+
 /** The entries of a source tree, by name. */
 function sourceTree(raw: Uint8Array): ReadonlyMap<string, SourceTreeEntry> {
   let parsed: unknown
@@ -293,7 +298,7 @@ async function atOnce<T>(items: readonly T[], work: (item: T) => Promise<void>):
 }
 const parentPath = (path: string): string => path.slice(0, path.lastIndexOf('/')) || '/'
 
-function bytesReader(bytes: Uint8Array): CommittedVfsFile {
+function bytesReader(bytes: Uint8Array): StoredFile {
   return {
     byteLength: bytes.byteLength,
     readInto(offset: number, target: Uint8Array): number {
@@ -306,7 +311,8 @@ function bytesReader(bytes: Uint8Array): CommittedVfsFile {
 }
 
 interface SrcOverlayFile {
-  bytes: Uint8Array
+  /** What was written, or the committed file a rename put there. */
+  content: PagedFile | SourceTreeEntry
   mode: number
   updatedAtMs: number
 }
@@ -323,10 +329,11 @@ interface SrcBase {
 
 export class ChronologFs {
   readonly #host: ChronologFsHost
+  readonly #store: PagedFileStore
   #topicsCache: string[] | null = null
   #sourceTopicCache: string | null | undefined = undefined
   readonly #sourceTrees = new Map<string, ReadonlyMap<string, SourceTreeEntry>>()
-  readonly #sealedFiles = new Map<string, CommittedVfsFile>()
+  readonly #sealedFiles = new Map<string, StoredFile>()
   #wwwIndexCache = new Map<string, { files: Map<string, string>; dirs: Set<string> }>()
   #dbTopicsCache: string[] | null = null
   #dbSchemaCache = new Map<string, Record<string, JsonValue> | null>()
@@ -340,6 +347,7 @@ export class ChronologFs {
 
   constructor(host: ChronologFsHost) {
     this.#host = host
+    this.#store = { cas: host.cas, partition: host.partition, onMissingCas: hash => { throw new MissingDependencyError(hash, 'cas') } }
   }
 
   /** Split a normalized absolute path into a Chronolog virtual namespace, or null if not one. */
@@ -415,7 +423,7 @@ export class ChronologFs {
     return { treeRef, files: count(commit.files), bytes: count(commit.bytes) }
   }
 
-  #openSourceReader(ref: JsonValue): CommittedVfsFile {
+  #openSourceReader(ref: JsonValue): StoredFile {
     if (sealedContentId(ref) !== undefined) {
       if (this.#host.content === undefined) throw new SourceTreeInvalidError('ref')
       const key = JSON.stringify(ref)
@@ -439,8 +447,11 @@ export class ChronologFs {
     let tree = this.#sourceTrees.get(key)
     if (tree === undefined) {
       const reader = this.#openSourceReader(treeRef)
+      if (reader.byteLength > MAX_TREE_BYTES) throw new SourceTreeInvalidError('size')
       this.#host.charge(reader.byteLength)
-      this.#sourceTrees.set(key, tree = sourceTree(readCommittedVfsFile(reader)))
+      const raw = new Uint8Array(reader.byteLength)
+      reader.readInto(0, raw)
+      this.#sourceTrees.set(key, tree = sourceTree(raw))
     }
     return tree
   }
@@ -490,7 +501,8 @@ export class ChronologFs {
     // Check overlay first
     const ov = this.#srcOverlay.get(sub)
     if (ov !== undefined) {
-      return { kind: 'file', ino: stableIno('/src' + sub), size: ov.bytes.byteLength, mode: ov.mode, updatedAtMs: ov.updatedAtMs, readOnly: false, bytes: ov.bytes }
+      const { content } = ov, reader = content instanceof PagedFile ? content : this.#openSourceReader(content.ref)
+      return { kind: 'file', ino: stableIno('/src' + sub), size: reader.byteLength, mode: ov.mode, updatedAtMs: ov.updatedAtMs, readOnly: false, reader }
     }
     if (this.#srcDirs.has(sub)) {
       return { kind: 'dir', ino: stableIno('/src' + sub), size: 0, mode: 0o755, updatedAtMs: this.#host.timeMs, readOnly: false }
@@ -1123,15 +1135,18 @@ export class ChronologFs {
       if (!this.#host.canWrite(st.control.topic)) return ERRNO_ACCES
       return this.#execControlWrite(st.control, bytes)
     }
-    if (s.ns !== 'src') return ERRNO_ROFS
+    return s.ns === 'src' ? this.#putSrc(s.sub, PagedFile.over(bytes.slice(), this.#store), mode) : ERRNO_ROFS
+  }
+
+  #putSrc(sub: string, content: SrcOverlayFile['content'], mode: number): number {
     const base = this.#ensureSrcBase()
     if (base === null) return ERRNO_ROFS
     if (!this.#host.canWrite(base.topic)) return ERRNO_ACCES
-    if (s.sub === '/' || s.sub === '/.meta.json' || s.sub === '/.branches' || s.sub.startsWith('/.branches/')) return ERRNO_ROFS
-    const parent = this.#srcKind(base, parentPath(s.sub))
+    if (sub === '/' || sub === '/.meta.json' || sub === '/.branches' || sub.startsWith('/.branches/')) return ERRNO_ROFS
+    const parent = this.#srcKind(base, parentPath(sub))
     if (parent !== 'dir') return parent === null ? ERRNO_NOENT : ERRNO_NOTDIR
-    if (this.#srcKind(base, s.sub) === 'dir') return ERRNO_ISDIR
-    this.#srcOverlay.set(s.sub, { bytes: bytes.slice(), mode: mode & 0o111 ? 0o755 : 0o644, updatedAtMs: this.#host.timeMs })
+    if (this.#srcKind(base, sub) === 'dir') return ERRNO_ISDIR
+    this.#srcOverlay.set(sub, { content, mode: mode & 0o111 ? 0o755 : 0o644, updatedAtMs: this.#host.timeMs })
     return ERRNO_SUCCESS
   }
 
@@ -1220,15 +1235,16 @@ export class ChronologFs {
   rename(rawFrom: string, rawTo: string): number {
     const a = ChronologFs.split(rawFrom), b = ChronologFs.split(rawTo)
     if (a === null || b === null || a.ns !== 'src' || b.ns !== 'src') return ERRNO_ROFS
-    const st = this.#statSrc(a.sub)
-    if (st === null) return ERRNO_NOENT
+    const base = this.#ensureSrcBase()
+    const kind = base === null ? null : a.sub.startsWith('/.') && this.#statSrc(a.sub)?.readOnly ? 'fixed' : this.#srcKind(base, a.sub)
+    if (base === null || kind === null) return ERRNO_NOENT
     if (a.sub === b.sub) return ERRNO_SUCCESS
-    if (st.kind !== 'file') return ERRNO_ISDIR
-    let bytes: Uint8Array
-    if (st.bytes !== undefined) bytes = st.bytes
-    else if (st.reader !== undefined) bytes = readCommittedVfsFile(st.reader)
-    else return ERRNO_NOENT
-    const rc = this.writeFile(rawTo, bytes, st.mode)
+    if (kind !== 'file') return kind === 'dir' ? ERRNO_ISDIR : ERRNO_ROFS
+    // A committed file moves by reference
+    const written = this.#srcOverlay.get(a.sub), hit = this.#lookupInSourceTree(written === undefined ? base.treeRef : null, a.sub)
+    const content = written?.content ?? (hit?.kind === 'file' ? hit.entry : undefined)
+    if (content === undefined) return ERRNO_NOENT
+    const rc = this.#putSrc(b.sub, content, written?.mode ?? (content instanceof PagedFile ? 0o644 : Number.parseInt(content.mode, 8) & 0o777))
     if (rc !== ERRNO_SUCCESS) return rc
     return this.unlink(rawFrom)
   }
@@ -1240,7 +1256,7 @@ export class ChronologFs {
    * private domain what is written is sealed: once for each file written and each directory that
    * changed. The run has read each of those: a call that changes one that cannot be read fails.
    */
-  async flushWrites(blobs: Uint8Array[]): Promise<void> {
+  async flushWrites(blobs: StagedContent[]): Promise<void> {
     if (this.#srcOverlay.size === 0 && this.#srcDeleted.size === 0) return
     const base = this.#ensureSrcBase()
     if (base === null || !this.#host.canWrite(base.topic)) return
@@ -1260,10 +1276,12 @@ export class ChronologFs {
     const nameOf = (path: string): string => path.slice(path.lastIndexOf('/') + 1)
     for (const path of this.#srcDeleted) changes(parentPath(path)).set(nameOf(path), null)
     await atOnce([...this.#srcOverlay], async ([path, file]) => {
-      const name = nameOf(path), ref = await store(file.bytes, 'application/octet-stream')
-      changes(parentPath(path)).set(name, { name, mode: file.mode & 0o111 ? '100755' : '100644', sha: gitObjectSha('blob', file.bytes), ref })
+      const name = nameOf(path)
+      if (!(file.content instanceof PagedFile)) { changes(parentPath(path)).set(name, { ...file.content, name }); return }
+      const bytes = file.content.bytes()
+      changes(parentPath(path)).set(name, { name, mode: file.mode & 0o111 ? '100755' : '100644', sha: gitObjectSha('blob', bytes), ref: await store(bytes, 'application/octet-stream') })
+      if (content === undefined) written.push(bytes)
     })
-    if (content === undefined) for (const file of this.#srcOverlay.values()) written.push(file.bytes)
 
     let { files, bytes } = base
     const count = (entry: SourceTreeEntry, by: 1 | -1): void => {

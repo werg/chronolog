@@ -7,10 +7,12 @@
  */
 import { CanonicalError, decodeUtf8, utf8 } from '@chronolog/canonical'
 import { JSON_VALUE_LIMITS, type JsonValue } from '@chronolog/protocol'
+import { CasContentInvalidError } from '@chronolog/records'
 import { WasmModuleRejectedError } from './wasm-instrumentation.js'
 
 const ERRNO_FAULT = 21
 const ERRNO_ILSEQ = 25
+const ERRNO_IO = 29
 const ERRNO_NAMETOOLONG = 37
 /** The longest text a call takes. An engine's own limit on strings is higher, and another one in each engine. */
 const TEXT_MAX_BYTES = 2 ** 27
@@ -137,4 +139,17 @@ export function refusingCalls(calls: WebAssembly.ModuleImports, refusal: (error:
         throw error
       }
     }]))
+}
+
+/** A host call's answer, or EIO where it read committed content that is held and contradicts itself. */
+export function readable<T>(call: () => T): T | number {
+  try { return call() } catch (error) {
+    if (error instanceof CasContentInvalidError) return ERRNO_IO
+    throw error
+  }
+}
+/** Host calls that answer EIO as `readable` does. */
+export function answering(calls: WebAssembly.ModuleImports): WebAssembly.ModuleImports {
+  return Object.fromEntries(Object.entries(calls).map(([name, call]) => [name, typeof call !== 'function' ? call
+    : (...args: unknown[]): unknown => readable(() => (call as (...args: unknown[]) => unknown)(...args))]))
 }

@@ -531,11 +531,11 @@ resident process.
 A `wasi-proc-v3` run sees the drive (`chronolog-vfs/v2`) under `/mnt` and stages what it changes
 there as drive commands in its output. A file it writes is recorded inline
 (`writeFile { path, base64, mode }`) while, in path order, it fits in what remains of
-`WASI_PROC_V3_INLINE_WRITE_BYTES` (16 KiB); any other file is stored as a `chronolog-blob/v1`
+`WASI_PROC_V3_INLINE_WRITE_BYTES` (16 KiB). Any other file of up to 16 MiB is stored as a `chronolog-blob/v1`
 blob and recorded by reference (`writeFile { path, casRef, mode }`). The output links the blob,
 so it travels with the answer to trusting replicas, and the drive applies it as a file stored by
 reference. A run reads such a file (an entry with a `ref` and no `pageRoot`) through the blob,
-exactly as it reads one stored in pages; its read set binds the blob, so a trusting replica
+exactly as it reads one stored in pages (below); its read set binds the blob, so a trusting replica
 refuses the answer on a drive where the same path and size name other bytes. An entry whose size
 differs from its blob faults the run (`WASI_PROC_V3_REF_FILE_SIZE_MISMATCH`). A proc-tree process
 stages each step's files the same way.
@@ -556,13 +556,29 @@ directory goes, a directory and everything below it where a file goes. Each path
 drive's policy, and under a size bound each blob is checked against it. A list that is none answers
 `vfs:invalid_tree`; nothing is written unless every file is.
 
-Each file, on the drive or in `/tmp`, is held whole and may not grow past the descriptor's
-`maxMemoryBytes`: a write beyond it fails with `FBIG` and writes nothing. A file's size is only what
-its author says, so no call makes room for more than 32 GiB of one file: past that the size alone
-decides, before anything is allocated. Writing, resizing and moving a file with its bytes fail with
-`FBIG`, starting it with `ENOEXEC`, and `dlopen` with `file too large`; the call costs what it costs
-without the bytes. A one-shot run still opens such a file and reads parts of it; a resident process,
-which holds a drive file whole from the time it opens it, gets `FBIG` from the open. A run's output must fit
+**A file may be far larger than what a run holds.** A run keeps a file in pages of 64 KiB, and a page
+never written, or written with zeros only, takes no room: `truncate -s 10G disk.img`, a few MB written
+somewhere inside it and a copy of it work on every device. What counts is what the run has written: up
+to `maxMemoryBytes` in each file. A write past that fails with `FBIG` and writes nothing. A file on
+the drive in pages is changed in place whatever its size; one stored as a blob counts with all its
+bytes as soon as it is changed. Files of `/src` and the control files are written whole, so there
+the size itself is held to `maxMemoryBytes`.
+
+A file of more than 16 MiB that a run writes is recorded as `writeFile { path, pageRoot, mode }`: the page tree
+the drive keeps files in, of which only new pages are stored. Its root depends only on the bytes and
+the page size (64 KiB; a file already in pages keeps its own). The drive must be bound to a
+`chronolog/vfs` that takes `pageRoot` (any since Chronolog 0.2.2); an older one writes an empty file.
+A file moved or written again unchanged keeps the content it is recorded by.
+
+Beside what a call costs, a read and a write cost one unit for every 32 KiB, a hole the same as any
+other content, in a one-shot run and in a resident process alike. Making a file larger (`fd_filestat_set_size`,
+`fd_allocate`) costs what writing the added bytes would, so 10 GiB cost 327,680 units.
+
+A file's size is only what its author says, and nothing makes room for it on that word. A program or
+library larger than an engine's module may be is refused without being read: starting it fails with
+`ENOEXEC`, `dlopen` with `file too large`.
+
+A run's output must fit
 `WASI_PROC_V3_OUTPUT_LIMITS` (64 KiB of canonical JSON, the bound its answer is stored under). An
 output that fits is recorded as it is. One that does not records stdout, then stderr, as a blob
 (`stdoutRef`, `stderrRef`, the stream itself then empty) until it fits, so a 300 KB `cat` works.
@@ -606,24 +622,24 @@ in it with the same calls as on the drive, and can run or load a program from it
 
 Its bytes are kept in the process's checkpoint, so a step that resumes it sees what the last
 step left, on whichever replica resumes it: one that ran the last step, one that restored the
-checkpoint cold, or a fork. A checkpoint links a `chronolog-proc-tmp/v1` node (canonical JSON
-`{ format, nextIno, dirs: [[path, ino]], files: [[path, ino, ref, size]] }`, paths below
-`/tmp` and strictly increasing, linking each file's blob). A file a step did not change keeps its
-blob, and one restored is read from it only when opened. Reading it back costs no fuel, so a
+checkpoint cold, or a fork. A checkpoint links a `chronolog-proc-tmp/v2` node (canonical JSON
+`{ format, nextIno, dirs: [[path, ino]], files: [[path, ino, ref, size, stored]] }`, paths below
+`/tmp` and strictly increasing, linking each file's content: a blob, or a page tree for more than
+16 MiB). `stored` is what the file counts toward the cap, its holes apart. A file a step did not
+change keeps its content, and one restored is read only when the process reads it. Reading it back costs no fuel, so a
 process cut into slices is charged what it would be charged in one step. A checkpoint whose node
-is not one, names a file outside its directories, does not link its blob or holds more than the
-cap is refused (`wasi:invalid_checkpoint`).
+is not one, names a file outside its directories, does not link its content or holds more than the
+cap is refused (`wasi:invalid_checkpoint`). Open files, and drive files not staged yet, are linked by
+the checkpoint the same way, as `{ size, stored, ref }` or `{ size, stored, pageRoot }`.
 
 The separate canonical directory manifest is limited to 1 MiB and 65,536 JSON nodes.
-A larger manifest cannot be checkpointed (`wasi:run_failed`). Older readers that used
-the event limit cannot resume manifests over 64 KiB or 8,192 nodes. The encoding of
-previously accepted manifests stays identical.
+A larger manifest cannot be checkpointed (`wasi:run_failed`).
 
 Build tools can touch existing temporary paths with `path_filestat_set_times`.
 Temporary timestamps remain fixed at zero. Missing paths and invalid flags are refused.
 The call does not mutate drive or package metadata.
 
-All of `/tmp` together may hold at most the descriptor's `maxMemoryBytes`: a write that would take
+All of `/tmp` together may hold at most the descriptor's `maxMemoryBytes`, holes not counted: a write that would take
 it past that answers `NOSPC` and writes nothing. A process whose environment names no `HOME` gets
 `HOME=/tmp`, so a program that keeps files under `~` (IPython's profile directory, pip's cache)
 finds a writable home that never reaches the drive.
