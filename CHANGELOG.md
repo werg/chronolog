@@ -17,6 +17,8 @@ upgrading **On-Log** pinned standard modules / deterministic-core versions.
 - **After a withdrawal, new devices get finality again.** The signers' statements go on listing a withdrawn fact that the service no longer hands out. A device that started after the withdrawal waited for it: it showed everything, but nothing after the fact became final until it started from a later checkpoint. Such a fact is now decided by the same statements as on a device that holds it, once the withdrawal is final.
 - **A withdrawn write does not come back.** A write that was withdrawn and that the signers also refused as late was written again by its author's device under a new id. It now stays out. While the withdrawal is not final, the write waits: if the signers refuse the withdrawal, it goes out after all.
 - **Known limit.** On a domain ordered by a sequencer or a committee (`settled-sequence`), a device that joins after a withdrawal may show the withdrawn fact as `provisional` for good. Its state is right, but `whenFinal()` may not return there.
+- **A download made while idle arrives also on a slow line.** A sync or a fold cancelled the pack of a large program on its way, and the next one began at its first byte: where it took longer than the time between two syncs it was sent again and again and never came. It now goes on; only a read someone waits for cancels it.
+- **While idle, a device takes at most 4 MiB of what a recent fact names,** counting what its store already holds. Until now it took all that a reference links, however large.
 
 ### On-log modules
 
