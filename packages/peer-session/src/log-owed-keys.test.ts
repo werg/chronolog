@@ -1,8 +1,9 @@
+import { bytesToHex } from '@chronolog/canonical'
 import { describe, expect, it, vi } from 'vitest'
 import { notaryPolicy } from './log-anchors.js'
 import type { LogApplicationSession } from './log-application.js'
-import { admitAs, type AuthorityAssertion } from './datalog-authority.js'
-import { LOG_CHANGED_SIGNAL } from './log-session.js'
+import { admitAs, deviceSubjectOf, type AuthorityAssertion } from './datalog-authority.js'
+import { LOG_CHANGED_SIGNAL, createLogIdentity } from './log-session.js'
 import { closePagesAfterEach, meshPage, SECRET, type MeshPageOptions, type Page } from './log-peer-mesh-fixture.js'
 
 /**
@@ -119,6 +120,98 @@ describe('keys a device owes', () => {
     await owner.revokeGrant({ subject: dropped.publicKeyHex, role: 'reader', target: `keys:${SECRET}` })
     expect(owner.session.getGroupKey(SECRET)?.epoch).toBe(2)
   }, 60_000)
+
+  /** `n` administrators online who all hold the key, and one more member who is let in from outside the mesh. */
+  async function several(n: number) {
+    const page = await meshPage(n + 2, { writers: n - 1, finality: service => notaryPolicy(service.info().anchorKeyHex, { slackMs: 300, intervalMs: 0 }) })
+    await page.apps[n]!.close(); await page.apps[n + 1]!.close()
+    const admins = page.apps.slice(0, n)
+    for (const app of admins.slice(1)) await admins[0]!.admitMember({ principalHex: app.publicKeyHex, role: 'admin' })
+    // Lets the new member in, holds no key, and is linked to nobody
+    await admins[0]!.admitMember({ principalHex: page.identities[n]!.publicKeyHex, role: 'admin' })
+    // The group's inheritance cut: who gives access to it, or starts its next epoch, holds a role there
+    for (let i = 1; i <= n; i++) expect(await admins[0]!.session.submitAuthority(reads(page.identities[i]!.publicKeyHex, 'admin'))).toMatchObject({ ok: true })
+    const apart = await page.open(n, false), third = await page.open(n + 1, false)
+    for (const app of admins) await app.sync()
+    await expect.poll(() => admins.every(app => app.presence.online().length === n - 1), { timeout: 30_000 }).toBe(true)
+    givesNone(apart)
+    // What setting up owes is done
+    await new Promise(resolve => setTimeout(resolve, 2_500))
+    for (const app of admins) expect(app.status.owedKeys).toEqual([])
+    const order = [...admins].sort((a, b) => (a.publicKeyHex < b.publicKeyHex ? -1 : 1))
+    const from = page.gates.map(g => g.requests.length)
+    const asked = (app: LogApplicationSession, method: string) => { const i = page.apps.indexOf(app); return page.gates[i]!.requests.slice(from[i]).filter(r => r === method).length }
+    return { page, apart, third, order, asked }
+  }
+
+  it('of several devices online that owe the same key, one delivers it and the others ask nothing', async () => {
+    const { page, apart, third, order, asked } = await several(4)
+    expect(await apart.session.submitAuthority(reads(third.publicKeyHex))).toMatchObject({ ok: true })
+    await expect.poll(() => boxOf(page, third), { timeout: 10_000 }).not.toBeNull()
+    // Past every turn
+    await new Promise(resolve => setTimeout(resolve, 7_000))
+    expect(order.map(app => asked(app, 'storeLockboxes'))).toEqual([1, 0, 0, 0])
+    expect(order.slice(1).map(app => asked(app, 'lockboxPresence'))).toEqual([0, 0, 0])
+    for (const app of order) expect(app.status.owedKeys).toEqual([])
+  }, 90_000)
+
+  it('the next in line delivers when the first does not', async () => {
+    const { page, apart, third, order, asked } = await several(3)
+    givesNone(order[0]!)
+    expect(await apart.session.submitAuthority(reads(third.publicKeyHex))).toMatchObject({ ok: true })
+    await expect.poll(() => boxOf(page, third), { timeout: 15_000 }).not.toBeNull()
+    await new Promise(resolve => setTimeout(resolve, 4_000))
+    expect(order.map(app => asked(app, 'storeLockboxes'))).toEqual([0, 1, 0])
+  }, 90_000)
+
+  it('of several devices online, one starts the next epoch of a group a member left', async () => {
+    const { page, apart, third, order, asked } = await several(4)
+    await order[0]!.grant({ subject: third.publicKeyHex, role: 'reader', target: `keys:${SECRET}` })
+    await new Promise(resolve => setTimeout(resolve, 2_500))
+    const before = order.map(app => asked(app, 'submitAuthorityFact'))
+    expect(await apart.session.submitAuthority([{ relation: 'revoke_grant', subject: deviceSubjectOf(third.publicKeyHex), role: 'reader', target: `keys:${SECRET}` }])).toMatchObject({ ok: true })
+    await expect.poll(() => order.map(app => app.session.getGroupKey(SECRET)?.epoch), { timeout: 20_000 }).toEqual([2, 2, 2, 2])
+    await new Promise(resolve => setTimeout(resolve, 6_500))
+    expect(order.map((app, i) => asked(app, 'submitAuthorityFact') - before[i]!)).toEqual([1, 0, 0, 0])
+    expect((await page.service.fetchLockbox(third.logId, SECRET, 2, third.publicKeyHex))).toBeNull()
+  }, 90_000)
+
+  it('a member asks for its key when a link says it may read, though the service told of the lockbox before that', async () => {
+    const { page, owner, admin } = await three({ holds: false })
+    await admin.sync()
+    // The page hears first that a lockbox was stored, then over the link what it is for; no key comes over the link
+    vi.spyOn(admin.session, 'ingestPeerLockboxes').mockResolvedValue({ opened: 0, rejected: 0 })
+    page.gates[1]!.relay = signals => signals.map(s => s.topic !== LOG_CHANGED_SIGNAL ? s : { ...s, payload: { ...(s.payload as object), statements: false, entries: [], sealed: undefined } })
+    expect(admin.session.getGroupKey(SECRET, 1)).toBeNull()
+    await owner.grant({ subject: admin.publicKeyHex, role: 'reader', target: `keys:${SECRET}` })
+    await expect.poll(() => admin.session.getGroupKey(SECRET, 1)?.epoch, { timeout: 10_000 }).toBe(1)
+  }, 60_000)
+
+  it('an open page of a hundred members asks the service nothing when somebody writes', async () => {
+    const page = await meshPage(2, { finality: service => notaryPolicy(service.info().anchorKeyHex, { slackMs: 300, intervalMs: 0 }) })
+    const [owner, writer] = page.apps as [LogApplicationSession, LogApplicationSession]
+    // Each may read the secret group and has a wrap key: a key the owner could owe it
+    for (let i = 0; i < 98; i++) {
+      const member = createLogIdentity()
+      await owner.admitMember({ principalHex: member.publicKeyHex, role: 'writer', wrapKeyHex: bytesToHex(member.wrapPublicKey) })
+      expect(await owner.session.submitAuthority(reads(member.publicKeyHex))).toMatchObject({ ok: true })
+    }
+    await owner.sync(); await writer.sync(); await owner.sync()
+    expect(owner.members().filter(m => m.wrapKey && owner.holdsGroup(SECRET, m.principalHex))).toHaveLength(100)
+    await expect.poll(() => page.network.links(), { timeout: 30_000 }).toEqual(['0|1'])
+    // The service's own statements come later and are pulled whoever wrote: here only the write counts
+    page.gates[0]!.relay = signals => signals.map(s => s.topic !== LOG_CHANGED_SIGNAL ? s : { ...s, payload: { ...(s.payload as object), statements: false } })
+    await new Promise(resolve => setTimeout(resolve, 3_000))
+    await owner.sync()
+    const before = page.gates[0]!.requests.length, looked = vi.spyOn(owner.session, 'lockboxPresence')
+    for (let i = 0; i < 5; i++) await writer.write('feed', 'add', `line ${i}`)
+    await expect.poll(async () => (await owner.query<unknown[]>('feed', null)).length, { timeout: 10_000 }).toBe(5)
+    await new Promise(resolve => setTimeout(resolve, 3_000))
+    expect(page.gates[0]!.requests.slice(before).filter(r => r !== 'relaySignalFrame')).toEqual([])
+    // Nor does a sync ask about keys nobody lacks
+    await owner.sync()
+    expect(looked.mock.calls.filter(([wanted]) => wanted.length > 0)).toEqual([])
+  }, 120_000)
 
   it('asks nothing more after its own grant, nor after a rotation', async () => {
     const { page, owner, third } = await three()

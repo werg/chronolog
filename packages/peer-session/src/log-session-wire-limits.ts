@@ -154,6 +154,11 @@ export function noticeTag(logId: string, domain: string, entryId: string): strin
   return bytesToHex(sha256Sync(block).subarray(0, NOTICE_TAG_HEX / 2))
 }
 
+/** How a change notice names a stored lockbox: `noticeTag` of the epoch and the recipient it is for. */
+export function lockboxTag(logId: string, lockbox: { readonly group: string; readonly epoch: number; readonly recipientHex: string }): string {
+  return noticeTag(logId, '$lockboxes', `${lockbox.group}@${lockbox.epoch}:${lockbox.recipientHex}`)
+}
+
 const TAG_KEY_BYTES = 16
 /** Per log and domain, a block that holds its key k (`noticeTag`), its id bytes filled in per entry. */
 const TAG_BLOCKS = new Map<string, Map<string, Uint8Array>>()
@@ -168,7 +173,9 @@ const TAG_BLOCK_LOGS = 1024
  *    `NOTICE_MAX_ENTRIES` or after a restore;
  *  - `sealed`: for readers of the log only, the tags of entries in other domains, by domain; absent
  *    when there are none, `null` past `NOTICE_MAX_ENTRIES` or after a restore;
- *  - `lockboxes`: for readers only, when it stored key lockboxes;
+ *  - `lockboxes`: for readers only, the tags of the key lockboxes it stored (`lockboxTag`), so a member that
+ *    could deliver the same keys knows without asking that they are there; absent when there are none, `null`
+ *    past `NOTICE_MAX_ENTRIES`;
  *  - `statements`: when it stored anchor statements. They are not named: a statement only a
  *    signer and the service hold reaches no link, so a linked member that took no new statement
  *    since the notice syncs for it. The flag says no more than the notice's coming does.
@@ -181,7 +188,7 @@ export interface LogChangeNotice {
   readonly mark: string
   readonly entries: readonly string[] | null
   readonly sealed?: readonly (readonly [string, readonly string[]])[] | null
-  readonly lockboxes?: true
+  readonly lockboxes?: readonly string[] | null
   readonly statements?: true
 }
 

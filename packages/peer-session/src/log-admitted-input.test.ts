@@ -100,6 +100,8 @@ describe('input to a guest-made fork survives admission and reopen', () => {
     const { tabB, ada, fork, host, genesis } = page
     await tabB.sync(); await ada.sync(); await tabB.sync()
     expect(await final(fork)).toMatchObject({ outcome: 'accepted' })
+    // The sync that brought that outcome may still run, and one that runs sends what is written meanwhile
+    await tabB.sync()
     const beta = await write(tabB, 'deliver', { pid: 'bob-fork', kind: 'stdin', data: BETA })
     const opId = (await beta.inspect()).opId
     const atHost = async () => (await host.pullAfter(genesis.logId, 'os', '', { anchorsAfter: '' })).entries.some(entry => entry.factId === opId)

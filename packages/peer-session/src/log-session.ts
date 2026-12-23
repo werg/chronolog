@@ -462,6 +462,7 @@ export {
   LOG_CHANGED_SIGNAL,
   NOTICE_MAX_ENTRIES,
   NOTICE_TAG_HEX,
+  lockboxTag,
   noticeTag,
   noticeForGuest,
   type LogChangeNotice,
@@ -5483,12 +5484,17 @@ export class LogSession {
       // Steps left pending past `deferUnclaimedMs` run here now
       await this.#resolveDuePending()
       // What the fold ran for others, attested and sent in the same sync
-      if ((this.#pendingAttestations.size > 0 || this.#pendingBuildClaims.size > 0) && (await this.publishAttestations()) > 0) {
+      if (this.owesClaims && (await this.publishAttestations()) > 0) {
         const next = await this.#syncWithHostOnce()
         return { ...next, pulledCount: first.pulledCount + next.pulledCount, pushedCount: first.pushedCount + next.pushedCount, rewrappedCount: first.rewrappedCount + next.rewrappedCount, rejected: [...first.rejected, ...next.rejected] }
       }
       return first
     })
+  }
+
+  /** Whether this device executed steps it has not claimed yet: the next sync signs and sends the claims. */
+  get owesClaims(): boolean {
+    return this.#pendingAttestations.size > 0 || this.#pendingBuildClaims.size > 0
   }
 
   /**
