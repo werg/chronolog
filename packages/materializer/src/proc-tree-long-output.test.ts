@@ -49,13 +49,12 @@ async function harness(context: TestContext) {
   const proc = (pid: string) => (state as unknown as { procs: Record<string, Row> }).procs[pid]!
   /** What the last step was given. */
   const delivered = () => (inputs.at(-1)!.quantum as Row).deliveries as Row[]
-  /** As a state that another program left. */
-  const edit = (change: (row: Row) => void) => {
+  const edit = (change: (row: Row, state: Row) => void) => {
     const next = structuredClone(state) as unknown as { procs: { p: Row } }
-    change(next.procs.p)
+    change(next.procs.p, next)
     state = next
   }
-  return { run, proc, delivered, edit, digest: () => createHash('sha256').update(canonicalJson(state, { maxDepth: 64, maxBytes: 1 << 24, maxNodes: 1 << 20 })).digest('hex') }
+  return { run, proc, delivered, edit, inputs }
 }
 const FIELDS = ['stdoutBytes', 'stderrBytes', 'stdoutDeltaBytes', 'stdoutDeltaRef'] as const
 const lengths = (row: Row) => Object.fromEntries(FIELDS.filter(field => Object.hasOwn(row, field)).map(field => [field, row[field]]))
@@ -140,25 +139,6 @@ it('what a child adds to stderr in the step that first cuts it reaches its paren
   expect(await added('w'.repeat(500) + '\ufffd!\u{1f600}', 7_506)).toBe('')
 })
 
-it('of steps whose output was not cut it keeps what it kept before', async context => {
-  const { run, digest } = await harness(context)
-  let out = '', err = ''
-  await run('spawn', { pid: 'p', wasi: true, argv: ['p'] }, { ...child, stdout: '> ', stdoutDelta: '> ', stderr: 'é' }, { stdout: 'a', stdoutDelta: 'a', stderr: 'b' })
-  for (let i = 0; i < 6; i++) {
-    const text = `${i} \u{1f600}é\n`.repeat(i === 5 ? 1_000 : i)
-    out += text
-    err += text
-    await run('step', { pid: 'p.2' }, { stdout: out, stdoutDelta: text, stderr: i === 3 ? 'other' : err })
-  }
-  await run('fork', { pid: 'p.2', childPid: 'past', fromStep: 3 })
-  await run('fork', { pid: 'p.2', childPid: 'same' })
-  await run('step', { pid: 'p.2' }, { rewound: true, waitReason: 'pipe', checkpointRoot: ROOT(1008), stdout: '', stdoutDelta: '', stderr: '' })
-  await run('deliver', { pid: 'p.2', kind: 'message', data: 'x', step: true }, { status: 'exited', exitCode: 0, stdout: out + '!', stdoutDelta: '!', stderr: err + '!' }, { stdout: '> done', stdoutDelta: 'done' })
-  await run('signal', { pid: 'past', signal: 'SIGKILL' })
-  // The digest of the state the program of Chronolog 0.3.5 makes of the same commands.
-  expect(digest()).toBe('b6927598f289e432f8170a27c3b735fe0033a3474655030dc92931580e974374')
-})
-
 it('a parent takes what its children wrote over as many steps as it needs, in order, and counts what is not kept', async context => {
   const { run, proc, delivered } = await harness(context)
   await run('spawn', { pid: 'p', wasi: true, argv: ['p'] }, { ...child, spawned: [{ ...child.spawned[0]!, maxFuel: 500_000 }], stdout: '', stdoutDelta: '' }, { stdout: '', stdoutDelta: '', stderr: '' })
@@ -205,8 +185,8 @@ it('a parent takes what its children wrote over as many steps as it needs, in or
   expect(proc('p').childBytesSkipped).toBe(75_000 - 65_504 + 100_000 + 50_000)
 })
 
-it('input that no longer fits a step beside what waits is refused, and what an earlier program let in goes over several', async context => {
-  const { run, proc, delivered, edit } = await harness(context)
+it('input that no longer fits a step beside what waits is refused, and what was let in fits whatever pipes the process gets', async context => {
+  const { run, proc, delivered, edit, inputs } = await harness(context)
   await run('spawn', { pid: 'p', wasi: true, argv: ['p'] }, { waitReason: 'stdin', stdout: '', stdoutDelta: '' })
   const type = (data: string, more: Row = {}) => run('deliver', { pid: 'p', kind: 'stdin', data, ...more }, { waitReason: 'stdin' })
   const waiting = () => (proc('p').inbox as Row[]).map(d => (d.data as string).length)
@@ -216,23 +196,78 @@ it('input that no longer fits a step beside what waits is refused, and what an e
   await expect(type('b'.repeat(40_000), { step: true })).rejects.toThrow('proc:inbox_full')
   // Bytes count, not characters: each of these takes six.
   await expect(type('\u0001'.repeat(5_000))).rejects.toThrow('proc:inbox_full')
-  await type('b'.repeat(20_000))
-  expect(await step()).toEqual(['a'.repeat(40_000), 'b'.repeat(20_000)])
+  await type('b'.repeat(8_000))
+  expect(await step()).toEqual(['a'.repeat(40_000), 'b'.repeat(8_000)])
   await type('c'.repeat(40_000), { step: true })
   expect([delivered().length, waiting()]).toEqual([1, []])
   await expect(type('d'.repeat(70_000))).rejects.toThrow('proc:inbox_full')
   await expect(run('deliver', { pid: 'p', kind: 'message', data: 'd'.repeat(70_000), step: true })).rejects.toThrow('proc:inbox_full')
 
-  // What the program before this one let in: whole pieces, as many as fit; one that fits no step in
-  // parts; a message like that, which nothing can take, is left out and named.
-  const piece = (letter: string, length: number, kind = 'stdin') => ({ kind, data: letter.repeat(length), author: OWNER, opId: letter.repeat(64), timestampMs: 1 })
-  edit(p => { p.inbox = [piece('a', 40_000), piece('b', 40_000), piece('c', 10_000), piece('d', 150_000), piece('e', 70_000, 'message'), piece('f', 5)] })
-  await expect(type('x')).rejects.toThrow('proc:inbox_full')
-  expect(await step()).toEqual(['a'.repeat(40_000)])
-  const [b, c, ...parts] = await step()
-  expect([b, c]).toEqual(['b'.repeat(40_000), 'c'.repeat(10_000)])
-  while ((proc('p').inbox as Row[]).length > 0) parts.push(...await step())
-  expect(parts.join('')).toBe('d'.repeat(150_000) + 'f'.repeat(5))
-  await type('x', { step: true })
-  expect(delivered()).toHaveLength(1)
+  // As much as is let in, and every pipe a tree has: one step takes it, whole.
+  let most = 40_000
+  for (let more = 16_384; more >= 1; more >>= 1) {
+    await type('e'.repeat(most + more)).then(async () => { most += more; await step() }, () => {})
+  }
+  await type('e'.repeat(most))
+  await expect(type('f')).rejects.toThrow('proc:inbox_full')
+  expect(most).toBeGreaterThan(48_000)
+  edit((_, state) => {
+    state.pipes = Object.fromEntries(Array.from({ length: 64 }, (_, i) => [`${'p'.repeat(64)}:${100_000 + i}`, { data: ROOT(i), bytes: 1, readers: ['p'], writers: ['p'] }]))
+  })
+  expect(await step()).toEqual(['e'.repeat(most)])
+  expect((inputs.at(-1)!.quantum as Row).pipes).toHaveLength(64)
+})
+
+it('a signal or a new window size drops no input that waits, however many entries wait', async context => {
+  const { run, proc, delivered } = await harness(context)
+  await run('spawn', { pid: 'p' })
+  for (let i = 0; i < 128; i++) await run('deliver', { pid: 'p', data: `${i};` })
+  await expect(run('deliver', { pid: 'p', data: 'one more' })).rejects.toThrow('proc:inbox_full')
+  await run('resize', { pid: 'p', cols: 100, rows: 40 })
+  await run('signal', { pid: 'p', signal: 'SIGINT' })
+  // A signal that is still pending stays pending once, as on Linux: keys held down pile up nothing
+  await run('resize', { pid: 'p', cols: 101, rows: 41 })
+  for (let i = 0; i < 5; i++) await run('signal', { pid: 'p', signal: 'SIGINT' })
+  expect(proc('p').inbox).toHaveLength(130)
+  await run('step', { pid: 'p' })
+  const got = delivered()
+  expect(got.filter(d => d.kind === 'signal').map(d => d.signal)).toEqual(['SIGINT', 'SIGWINCH'])
+  expect(got.filter(d => d.kind === 'stdin').map(d => d.data)).toEqual(Array.from({ length: 128 }, (_, i) => `${i};`))
+  expect(proc('p')).toMatchObject({ inbox: [], tty: { cols: 101, rows: 41 } })
+  // Taken, it can come again
+  await run('signal', { pid: 'p', signal: 'SIGINT', step: true })
+  expect(delivered().map(d => d.signal)).toEqual(['SIGINT'])
+})
+
+it('a receipt that no step could take is refused, and the request still waits for one', async context => {
+  const { run, proc, delivered } = await harness(context)
+  const request = { id: 'r1', method: 'GET', url: 'https://example.com/' }
+  const waiting = { status: 'suspended', waitReason: 'http:r1', httpRequest: request }
+  for (const [pid, length] of [['big', 64_000], ['small', 100]] as const) {
+    await run('spawn', { pid, wasi: true, argv: ['p'], env: { A: 'a'.repeat(length) } }, waiting)
+    expect(proc(pid).httpRequest).toEqual(request)
+    const { checkpointRoot, incarnation, pendingContinuation } = proc(pid)
+    const answer = run('deliver', {
+      pid, kind: 'http', requestId: 'r1', step: true,
+      fence: { incarnation: incarnation!, expectedCheckpointRoot: checkpointRoot!, consumedStepId: (pendingContinuation as Row).stepId! },
+      data: { format: 'chronolog-http-response/v2', id: 'r1', requestDigest: createHash('sha256').update('chronolog/http/request/v2:' + canonicalJson(request)).digest('hex'),
+        origin: 'https://example.com', approval: 'once', via: 'direct', fetchedAtMs: 1, signer: OWNER, logId: LOG, status: 200, sha256: 'c'.repeat(64), base64: 'A'.repeat(5_000) },
+    })
+    if (pid === 'big') {
+      await expect(answer).rejects.toThrow('proc:inbox_full')
+      expect(proc(pid)).toMatchObject({ httpRequest: request, inbox: [] })
+    } else {
+      await answer
+      expect(delivered().map(d => d.kind)).toEqual(['http'])
+    }
+  }
+})
+
+it('a signal without a name of its own keeps its number', async context => {
+  const { run, proc, delivered } = await harness(context)
+  await run('spawn', { pid: 'p', wasi: true, argv: ['p'] }, { ...child, spawned: [{ ...child.spawned[0]!, maxFuel: 500_000 }] },
+    { ttySignals: [2, 35], waitReason: 'stdin' })
+  expect(proc('p').inbox).toMatchObject([{ kind: 'signal', signal: 'SIG35', signo: 35 }, { kind: 'signal', signal: 'SIGINT', signo: 2 }])
+  await run('step', { pid: 'p' })
+  expect(delivered()).toHaveLength(2)
 })

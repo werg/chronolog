@@ -141,7 +141,7 @@
       "superseded": []
     },
     "chronolog/proc": {
-      "current": "cas:sha256-d0042c193c54f3057610bf51efd67271e13d23cd4bc3708c80a52af624169854",
+      "current": "cas:sha256-b4a65d4171585cfe580abd19b5df2a41d14fcf0f1735f587d05cf9acaa7602f2",
       "superseded": [
         "cas:sha256-cc49e5ef94b07592735da3776c51b523f62901a7418276e87d89deb93fceab4d",
         "cas:sha256-c2fa5cff8c28c1289d524cbe5ab25618731c9aae08e953ae8d2db8e6680dca59",
@@ -149,7 +149,8 @@
         "cas:sha256-85c252cfbf421797651e24f18bdf4b0d93a2088226ee282277b53e172bdf9933",
         "cas:sha256-fc8c7f930afd5718502ed4cc0b41b557518c1b61fc209a6b81e775ced72ded00",
         "cas:sha256-08709d1a7bc99349d28004913a125de0ef8fba9b15acf8c2fd6cf05a98d3d8ac",
-        "cas:sha256-3160da02ab9469e4725c542f5e67034d66aa41282d74d1ee02899851ddd75cd9"
+        "cas:sha256-3160da02ab9469e4725c542f5e67034d66aa41282d74d1ee02899851ddd75cd9",
+        "cas:sha256-d0042c193c54f3057610bf51efd67271e13d23cd4bc3708c80a52af624169854"
       ]
     },
     "chronolog/proc-quantum": {
@@ -157,7 +158,7 @@
       "superseded": []
     },
     "chronolog/proc-tree": {
-      "current": "cas:sha256-5ed979b4c8f96c29918d3fae317a873b9b0d93ac3ae28c5527d0b4cf55af10b8",
+      "current": "cas:sha256-6312cadabe5728305bf6f51170dfb5eac16c374d39ef52dd1093dafa1ba99f9e",
       "superseded": [
         "cas:sha256-887bd9a2b1d4c4cbe1acac3e7e474018dfed45be4e9a4f171b99ed8c5637fffd",
         "cas:sha256-a3ad57f04eb2f41a7c46029ee1353df2771ea7498f9d7df3e90485dd81970bd4",
