@@ -1,5 +1,8 @@
-import { FoldCommitment, TopicState, TopicPage, TopicPageMiss, topicDigest, registerTopicMirror } from './topic-state.js'
-import { bytesToHex, CanonicalError, principalIdOfKeyHex, setOwn } from '@chronolog/canonical'
+import { SharedMap, SharedSet } from './shared-map.js'
+import { FoldCommitment, TopicState, TopicPage, TopicPageMiss, topicDigest } from './topic-state.js'
+import { EMPTY_TREE, TopicTree, type BatchCommandBound, type BatchDomainProgram, type TreeState } from './topic-tree.js'
+import { topicView } from './topic-view.js'
+import { bytesToHex, CanonicalError, equalBytes, principalIdOfKeyHex, setOwn } from '@chronolog/canonical'
 import { encodeKernelCbor } from './cbor-helper.js'
 import { TextKeysMergedError, wellFormedText } from './recordable-text.js'
 import { computeFactId, computeIntentId, importedFactOf, type FactLabel, type SignedFact } from './codec.js'
@@ -38,35 +41,33 @@ export interface CommandOutcomeRecord {
   readonly totalFuel: number
   /** What the command returned as its `result`, while its topic keeps it. */
   readonly result?: unknown
+  /** What a batch program answered. */
+  readonly answer?: Uint8Array
 }
 
 /** A value, or a promise of one: sandboxed programs (QuickJS, WASM, SQLite-CAS) answer asynchronously. */
 export type MaybePromise<T> = T | Promise<T>
 
-/** One run of a fact's programs: what it read, and how to commit what it staged. */
+/** One run of a fact's programs. */
 interface FactRun {
-  /**
-   * What it read, each with the run that had last written it then (`#versions`): a topic, a head (`headKey`, `authorKey`). It stands while those are still
-   * the last writers.
-   */
-  readonly reads: Map<string, FactRun | null>
+  /** What it read, by key (`headKey` and the like; a topic by its name), as it was then (`valueIn`). It stands wherever all of it is the same. */
+  readonly reads: Map<string, unknown>
   /** The keys its commit writes. */
   writes: readonly string[]
   readonly outcomes: CommandOutcomeRecord[]
-  /** A fact given since goes before it, and it may have read what that one writes. */
-  torn?: boolean
   /** What its commit changes: in the ordered engine at its turn, in the view ahead before that. None when it is refused. */
   change?: FactChange
 }
 
-/** What an accepted fact changes in its domain: plain data, so whoever keeps it keeps nothing else of the run. */
+/** What a fact changes in its domain: plain data, so whoever keeps it keeps nothing else of the run. A refused one changes something only where a batch program says so (a fee). */
 export interface FactChange {
-  readonly factId: string
-  /** The author's principal id. */
-  readonly author: string
-  readonly timeMs: number
+  /** The fact's id and time, and the principal id of its author, whose last write it is from now on. Null: it is no accepted write. */
+  readonly head: DomainAuthorHead
+  readonly author: string | null
   /** The new state of each topic it changed. */
-  readonly states: ReadonlyMap<string, unknown>
+  readonly states: Map<string, unknown>
+  /** What it added to topics of a batch program whose state it did not see. */
+  readonly adds?: ReadonlyMap<string, readonly Uint8Array[]>
   /** The topics it wrote: those it changed, and those it kept as they are. */
   readonly written: readonly string[]
   /** The topics that are there from now on, and the programs topics run from now on. */
@@ -78,11 +79,12 @@ export interface FactChange {
 }
 
 /**
- * What folding a fact came to, for another engine that holds exactly the same facts before it and
- * judges it the same: it takes this over and runs no program (`FoldRow.folded`). It keeps the topic
- * states the fact wrote alive.
+ * What folding a fact came to. An engine that judges it the same and on which everything it read is as
+ * it was takes this over and runs no program (`FoldRow.folded`). It keeps the topic states the fact read and
+ * wrote alive.
  */
 export interface FoldedFact {
+  readonly reads: ReadonlyMap<string, unknown>
   readonly outcomes: readonly CommandOutcomeRecord[]
   readonly change?: FactChange
 }
@@ -97,6 +99,27 @@ interface FactPlan {
   readonly claims: readonly string[]
   /** The topics it writes commands to, each with that command of its program (`#keeps`). */
   readonly own: readonly { readonly topic: string; readonly command: string }[]
+  /** A command of a batch program: it runs together with its neighbours, whatever they do to each other's topics. */
+  readonly batch?: BatchPlan
+}
+interface BatchPlan {
+  readonly program: BatchDomainProgram
+  readonly partIndex: number
+  readonly topic: string
+  readonly input: Uint8Array
+  readonly bound: BatchCommandBound
+  /** Why no such command can count, from its bytes alone. */
+  readonly refused?: string
+}
+/** Commands of one batch program that run together. */
+interface BatchGroup {
+  readonly program: BatchDomainProgram
+  readonly jobs: FoldJob[]
+  /** The states they start from, of the topics one of them reads or writes. */
+  readonly topics: Map<string, TopicTree>
+  /** What one of them writes or adds to, the topics among it. */
+  readonly claims: Set<string>
+  readonly sinceMs: number
 }
 
 /** A fact being folded, from `fold` until it is committed in log order. */
@@ -105,6 +128,8 @@ interface FoldJob {
   readonly call: FoldCall
   /** `null`: a barrier (an upgrade, an import, a topic not bound yet): nothing after it starts before it is committed. */
   plan?: FactPlan | null
+  /** What its batch program says of its bytes. */
+  bound?: BatchCommandBound | null
   state: 'waiting' | 'running' | 'done' | 'failed'
   run?: FactRun
   error?: unknown
@@ -115,6 +140,8 @@ interface FoldJob {
   wary?: boolean
   /** It is in the view ahead. */
   shown?: boolean
+  /** It hasn't run: `run` is what `row.folded` says. */
+  taken?: boolean
 }
 
 /** One `fold`: its facts may interleave with no other's, and end together. */
@@ -137,17 +164,108 @@ function inLogOrder(a: FoldRow, b: FoldRow): boolean {
 }
 
 const FOLD_AHEAD = 128
+/** The time that counts for a fact. */
+const timeOf = (row: FoldRow): number => row.fact.authorTime ?? row.timeMs
 
 const NOTHING: ReadonlySet<string> = new Set()
 
-/** Never a version: a run that read one key before and after a change of it stands nowhere. */
-const TORN: FactRun = Object.freeze({ reads: new Map(), writes: [], outcomes: [] })
-const HEADS = '\0heads'
+/** Never a value: a run that read one key before and after a change of it stands nowhere. */
+const TORN = Symbol('torn')
+/** What a topic reads as that isn't there. */
+const ABSENT = Symbol('absent')
+/** All heads, all topics' names, all their programs: what reads as a whole (`FoldCut`). */
+const HEADS = '\0heads', NAMES = '\0names', PROGRAMS = '\0programs'
 const headKey = (topic: string): string => `${topic}\0head`
+const programKey = (topic: string): string => `${topic}\0program`
 const authorKey = (principal: string): string => `${principal}\0author`
+const importKey = (factId: string): string => `${factId}\0import`
+/** Whether a binding's name stands for every name that fits it (`templateOf`), and for no topic. */
+export const isTemplate = (name: string): boolean => name.includes('*')
+const NAME_PART = /^(?!\.\.?$)[A-Za-z0-9._-]{1,64}$/u
+/** Longest name of a topic that a command makes. */
+const MADE_NAME_BYTES = 160
+/**
+ * The name that binds `topic` with others like it: every part after the first is `*`
+ * (`account/*` makes `account/7f…`). So one lookup finds it, however many topics and templates there
+ * are. Undefined where no command makes such a name.
+ */
+export function templateOf(topic: string): string | undefined {
+  const parts = topic.split('/')
+  return parts.length > 1 && topic.length <= MADE_NAME_BYTES && parts.every(p => NAME_PART.test(p)) ? `${parts[0]!}${'/*'.repeat(parts.length - 1)}` : undefined
+}
+
 /** The keys committing `change` writes. */
-const keysOf = (change: FactChange | undefined): readonly string[] => change === undefined ? []
-  : [...change.states.keys(), ...(change.written.length > 0 ? [...change.written.map(headKey), authorKey(change.author), HEADS] : [])]
+const keysOf = (change: FactChange | undefined): readonly string[] => change === undefined ? [] : [
+  ...change.states.keys(), ...change.adds?.keys() ?? [],
+  ...(change.author !== null ? [...change.written.map(headKey), authorKey(change.author), HEADS] : []),
+  ...(change.bindings.size > 0 ? [...[...change.bindings.keys()].map(programKey), PROGRAMS] : []),
+  ...(change.topics.size > 0 ? [NAMES] : []),
+  ...(change.importedId !== null ? [importKey(change.importedId)] : []),
+]
+
+/** Everything a domain holds at some point but its outcomes: the state, program, last accepted write and results of each topic, the last write of each author, and the family facts taken over. */
+export interface FoldCut {
+  /** The topics, but for those of batch programs: they are there as long as they have a state. */
+  readonly topics: SharedSet
+  readonly states: TopicState
+  /** Topics of batch programs with something added that is not merged yet (`TopicTree`). */
+  readonly unmerged: SharedSet
+  /** By topic, and by the name of every template and of every binding of a batch program. */
+  readonly programs: SharedMap<string>
+  readonly lastOps: SharedMap<string>
+  readonly authorLastOps: SharedMap<DomainAuthorHead>
+  readonly imported: SharedSet
+  /** Each topic's newest results. */
+  readonly results: SharedMap<readonly WriteResult[]>
+}
+const copyCut = (cut: FoldCut): FoldCut => ({
+  topics: cut.topics.copy(), states: cut.states.snapshot(), unmerged: cut.unmerged.copy(), programs: cut.programs.copy(),
+  lastOps: cut.lastOps.copy(), authorLastOps: cut.authorLastOps.copy(), imported: cut.imported.copy(), results: cut.results.copy(),
+})
+/** The state of a batch program's topic. One with nothing in it is as one that never was. */
+const treeAt = (cut: FoldCut, topic: string): TopicTree => { const state = cut.states.raw(topic); return state instanceof TopicTree ? state : EMPTY_TREE }
+function setTree(cut: FoldCut, topic: string, tree: TopicTree): void {
+  if (tree.merged) cut.unmerged.delete(topic)
+  else cut.unmerged.add(topic)
+  if (tree.merged && tree.state === null) cut.states.delete(topic)
+  else cut.states.set(topic, tree)
+}
+/** Put `change` into `cut`. */
+function applyTo(cut: FoldCut, change: FactChange): void {
+  for (const t of change.topics) cut.topics.add(t)
+  for (const [t, state] of change.states) {
+    if (state instanceof TopicTree) { setTree(cut, t, state); continue }
+    cut.states.set(t, state)
+  }
+  for (const [t, added] of change.adds ?? []) setTree(cut, t, treeAt(cut, t).with(added))
+  for (const [t, hash] of change.bindings) cut.programs.set(t, hash)
+  for (const t of change.written) cut.lastOps.set(t, change.head.opId)
+  if (change.author !== null) cut.authorLastOps.set(change.author, change.head)
+  if (change.importedId !== null) cut.imported.add(change.importedId)
+  for (const { topic, keep, record } of change.results) cut.results.set(topic, [...cut.results.get(topic) ?? [], record].slice(-keep))
+}
+/** Tables read as a whole: the same while they hold the same. */
+class WholeRead { constructor(readonly tables: readonly (SharedMap<unknown> | SharedSet)[]) {} }
+/** What `key` reads as at `cut`: `sameValue` compares it. A topic's state is compared as the object it is, so nobody goes through one. */
+function valueIn(cut: FoldCut, key: string): unknown {
+  const at = key.indexOf('\0')
+  if (at < 0) return cut.states.has(key) ? cut.states.raw(key) : cut.topics.has(key) ? undefined : ABSENT
+  const name = key.slice(0, at)
+  switch (key.slice(at)) {
+    case '\0head': return cut.lastOps.get(name) ?? null
+    case '\0program': return cut.programs.get(name) ?? null
+    case '\0author': return cut.authorLastOps.get(name)?.opId ?? null
+    case '\0import': return cut.imported.has(name)
+    case HEADS: return new WholeRead([cut.lastOps.copy(), cut.authorLastOps.copy()])
+    case NAMES: return new WholeRead([cut.topics.copy()])
+    default: return new WholeRead([cut.programs.copy()])
+  }
+}
+function sameValue(a: unknown, b: unknown): boolean {
+  if (Object.is(a, b)) return true
+  if (a instanceof TopicTree || b instanceof TopicTree) return (b === ABSENT || b instanceof TopicTree) && (a === ABSENT || a instanceof TopicTree) && (a === ABSENT ? EMPTY_TREE : a).same(b === ABSENT ? EMPTY_TREE : b)
+  return a instanceof WholeRead && b instanceof WholeRead && a.tables.every((table, i) => table.changedSince(b.tables[i] as never).next().done === true)
+}
 
 /** A shared map whose every read is noted: one key, or all of them. */
 class NotedMap<V> implements ReadonlyMap<string, V> {
@@ -168,8 +286,7 @@ class NotedMap<V> implements ReadonlyMap<string, V> {
 }
 
 export interface DomainProgram {
-  /** Commands the on-log binding permits to create a direct child using
-   * this same pinned reducer. The command still needs normal write standing. */
+  /** Bound to a name with `*` (`templateOf`): the commands that make a topic of that name. They still need the right to write. */
   readonly instanceCommands?: readonly string[]
   /** A pure, reentrant reducer whose result can be discarded and retried.
    * Bindings with effectful hosts or derivation evidence must leave this off. */
@@ -327,14 +444,14 @@ export interface FoldRow {
   readonly begin?: () => void
   /** Called when it is folded in order: the engine holds exactly the facts up to it. */
   readonly committed?: (folded: FoldedFact) => void
-  /** What it came to on another engine, after the same facts: taken over as it is. */
+  /** What it came to before. It is taken over, and given to `committed` as that very object, where all it read is as it was; else the fact runs. */
   readonly folded?: FoldedFact
   /** Its outcomes, once it is folded: at its turn, or ahead of it when it rests on nothing unfinished. */
   readonly shown?: (outcomes: readonly CommandOutcomeRecord[]) => void
 }
 
 export interface AuthorityOracle {
-  /** An exact binding or genesis reservation in any domain outranks a template. */
+  /** Whether a binding or the genesis names it exactly, in any domain: then no template makes it. */
   reservedTopic?(name: string, position: number): boolean
   can(principalHex: string, action: string, resource: string, position: number): boolean
   isSealed(capability: string, resource: string, position: number): boolean
@@ -584,6 +701,42 @@ function interruptionOf(err: unknown, factId: string, folded: FoldInterruptedErr
 }
 
 
+/** Whether two states are the same to every program, the order of their keys included. */
+function sameState(a: unknown, b: unknown): boolean {
+  if (a instanceof TopicTree || b instanceof TopicTree) return sameValue(a, b)
+  if (Object.is(a, b)) return true
+  if (a === null || b === null || typeof a !== 'object' || typeof b !== 'object') return false
+  const proto = Object.getPrototypeOf(a) as unknown
+  if (proto !== Object.getPrototypeOf(b)) return false
+  if (a instanceof Uint8Array) return equalBytes(a, b as Uint8Array)
+  if (Array.isArray(a)) return a.length === (b as unknown[]).length && a.every((v, i) => sameState(v, (b as unknown[])[i]))
+  if (proto !== Object.prototype && proto !== null) return false
+  const keys = Object.keys(a), others = Object.keys(b)
+  return keys.length === others.length && keys.every((key, i) => key === others[i] && sameState((a as Record<string, unknown>)[key], (b as Record<string, unknown>)[key]))
+}
+
+/** Where a fact that ran again came to the same as `earlier`, it keeps those very values: what read them then still stands. */
+function keepSame(run: FactRun, earlier: FactChange): void {
+  if (run.change === undefined) return
+  for (const [topic, state] of run.change.states) {
+    const before = earlier.states.get(topic)
+    if (before !== undefined && sameState(before, state)) run.change.states.set(topic, before)
+  }
+  const adds = run.change.adds === undefined ? undefined : new Map([...run.change.adds].map(([topic, added]) => {
+    const before = earlier.adds?.get(topic)
+    return [topic, before?.length === added.length && before.every((b, i) => equalBytes(b, added[i]!)) ? before : added] as const
+  }))
+  run.change = { ...run.change, ...(adds !== undefined ? { adds } : {}), head: earlier.head }
+}
+
+const FIRST_STATES = new WeakMap<object, unknown>()
+/** A copy of what a topic starts with: the same for every engine it is given to, so the first fact finds the same there. */
+function firstState(initial: unknown): unknown {
+  if (initial === null || typeof initial !== 'object' || initial instanceof TopicPage) return initial
+  if (!FIRST_STATES.has(initial)) FIRST_STATES.set(initial, structuredClone(initial))
+  return FIRST_STATES.get(initial)
+}
+
 function cloneTopicState(value: unknown): unknown {
   if (value === null || typeof value !== 'object') return value
   const proto = Object.getPrototypeOf(value) as unknown
@@ -651,9 +804,12 @@ export interface DomainFoldState {
   readonly imported?: readonly string[]
   /** `[topic, results]`: the results each topic keeps, oldest first, by topic (absent when none does). */
   readonly results?: readonly (readonly [string, readonly WriteResult[]])[]
+  /** `[topic, state]` of batch programs' topics, by topic (absent when none has one). */
+  readonly trees?: readonly (readonly [string, TreeState])[]
 }
 
 const resultDigests = new WeakMap<WriteResult, string>()
+
 /** One digest over a topic's results: each is hashed once, however often the list moves on. */
 function resultsDigest(results: readonly WriteResult[]): string {
   return topicDigest(results.map(r => {
@@ -666,7 +822,6 @@ function resultsDigest(results: readonly WriteResult[]): string {
 export class DomainFoldEngine {
   readonly domain: string
   readonly label: FactLabel
-  readonly topics: ReadonlySet<string>
   /**
    * The log this fold belongs to: a family command enters it as itself only when it is the
    * command's home (the copy its target names, else the root), and an import never carries one of
@@ -676,63 +831,123 @@ export class DomainFoldEngine {
   /** The log's fork family root (`familyRootOf` its genesis), when known: family facts of another family are refused. */
   readonly familyRootLogId: string | undefined
   readonly #programs = new Map<string, DomainProgram>()
-  readonly #bindings = new Map<string, string>() // topic -> programHash
+  readonly #batches = new Map<string, BatchDomainProgram>()
   /**
    * When each topic was first bound on-log (author time; `setBoundSince`): a command dated before it
    * finds the topic unbound (`TOPIC_UNBOUND_AT_TIME`), whatever binding this engine holds now and
    * whether or not the fold has reached the binding. Configuration from the log's authority, like
    * the bindings: not part of the state.
    */
-  readonly #boundSince = new Map<string, number>()
-  #state = new TopicState()
+  #boundSince = new SharedMap<number>()
+  /** What the caller last brought the bindings to, as it noted it; a copy of this engine stands there too. */
+  broughtTo: unknown = undefined
+  #at: FoldCut = { topics: new SharedSet(), states: new TopicState(), unmerged: new SharedSet(), programs: new SharedMap(), lastOps: new SharedMap(), authorLastOps: new SharedMap(), imported: new SharedSet(), results: new SharedMap() }
   #commitment = new FoldCommitment()
-  readonly #results = new Map<string, readonly WriteResult[]>() // topic -> its newest results
   readonly #outcomes = new Map<string, CommandOutcomeRecord>() // `${factId}:${partIdx}` -> outcome
   #under: DomainFoldEngine | null = null // where the outcomes this one lacks are (`#copy`)
-  readonly #lastOps = new Map<string, string>() // topic -> fact id of its last accepted write
-  readonly #authorLastOps = new Map<string, DomainAuthorHead>() // principal id hex -> its last accepted write
-  readonly #imported = new Set<string>() // ids of the family facts folded as imports (`DomainFoldState.imported`)
-  readonly #heads: DomainFoldHeads = { topics: this.#lastOps, authors: this.#authorLastOps, known: true }
   readonly #costSchedule: CostSchedule
 
   constructor(options: {
     readonly domain: string
     readonly label: FactLabel
-    readonly topics: readonly string[]
+    readonly topics: Iterable<string>
     readonly logId: string
     readonly familyRootLogId?: string
     readonly costSchedule?: CostSchedule
   }) {
     this.domain = options.domain
     this.label = options.label
-    this.topics = new Set(options.topics)
+    this.#at = { ...this.#at, topics: new SharedSet(options.topics) }
     this.logId = options.logId
     this.familyRootLogId = options.familyRootLogId
     this.#costSchedule = options.costSchedule ?? DEFAULT_COST_SCHEDULE
   }
 
-  registerProgram(program: DomainProgram): void {
-    this.#programs.set(program.hash, program)
+  /** The topics whose programs run once for each command (`batchTopics` has the others). */
+  get topics(): ReadonlySet<string> { return this.#at.topics }
+
+  registerProgram(program: DomainProgram | BatchDomainProgram): void {
+    if ('bound' in program) this.#batches.set(program.hash, program)
+    else this.#programs.set(program.hash, program)
+  }
+
+  /**
+   * Bind `names` (topics, or templates) to a batch program, all at once. `states`: those that are another
+   * one from now on, the first ones or converted ones. The others stay as they are.
+   */
+  bindBatch(names: readonly string[], programHash: string, states: Iterable<readonly [string, TreeState | null]> = []): void {
+    this.#left.clear()
+    for (const name of names) this.#at.programs.set(name, programHash)
+    for (const [topic, state] of states) {
+      this.#commitment.topic(topic)
+      setTree(this.#at, topic, new TopicTree(state))
+    }
+  }
+
+  /** The topics of batch programs, in order, each with its state. Merges what was added first (`mergeAdds`). */
+  async batchTopics(): Promise<(readonly [string, TreeState])[]> {
+    await this.mergeAdds()
+    return this.#trees()
+  }
+
+  #trees(): (readonly [string, TreeState])[] {
+    return [...this.#at.states.keys()].flatMap(t => { const tree = this.#at.states.raw(t); return tree instanceof TopicTree && tree.state !== null ? [[t, tree.state] as const] : [] })
+  }
+
+  /** Merge what commands only added to topics. The state's root and an exported state need it. */
+  async mergeAdds(names?: Iterable<string>): Promise<void> {
+    for (const topic of [...names ?? this.#at.unmerged]) await this.#merged(topic, treeAt(this.#at, topic))
+    for (const topic of [...this.#at.unmerged]) { const tree = treeAt(this.#at, topic); if (tree.merged) setTree(this.#at, topic, tree) }
+  }
+
+  #merged(topic: string, tree: TopicTree): MaybePromise<TreeState | null> {
+    if (tree.merged) return tree.state
+    const hash = this.#programAt(topic), program = hash === undefined ? undefined : this.#batches.get(hash)
+    if (program === undefined) throw new FoldInterruptedError({ reason: 'host-fault', detail: `TOPIC_PROGRAM_MISSING:${topic}@${hash ?? 'unbound'}` })
+    return tree.merge((state, adds) => program.merge(topic, state, adds))
+  }
+
+  /** The program of `topic`, whether it is there or could be made. */
+  #programAt(topic: string): string | undefined {
+    const own = this.#at.programs.get(topic), template = own === undefined ? templateOf(topic) : undefined
+    return template === undefined ? own : this.#at.programs.get(template)
   }
 
   bindInitial(topic: string, programHash: string, initialState: unknown = {}): void {
-    this.#results.delete(topic)
+    this.#at.results.delete(topic)
     this.#left.clear()
-    if (!this.topics.has(topic)) (this.topics as Set<string>).add(topic)
+    if (!this.topics.has(topic)) this.#at.topics.add(topic)
     this.#commitment.topic(topic)
-    this.#bindings.set(topic, programHash)
-    this.#state.set(topic, initialState instanceof TopicPage ? initialState : structuredClone(initialState))
+    this.#at.programs.set(topic, programHash)
+    this.#at.states.set(topic, firstState(initialState))
   }
 
-  /** A root template owns exactly one level. A child cannot become a
-   * template itself, and an exact binding always takes precedence. */
+  /**
+   * Bind the names that fit `template` (`account/*`) to `programHash`. It is no topic and has no
+   * state. Those made by it that nothing else binds (`exact`) and that run its last program go on
+   * with this one, their state as it is.
+   */
+  bindTemplate(template: string, programHash: string, exact: Pick<ReadonlySet<string>, 'has'> = NOTHING): void {
+    const before = this.#at.programs.get(template)
+    if (before === programHash) return
+    this.#left.clear()
+    this.#at.programs.set(template, programHash)
+    if (before !== undefined) for (const topic of [...this.topicsOf(template)]) {
+      if (this.#at.programs.get(topic) !== before || exact.has(topic)) continue
+      this.#commitment.topic(topic)
+      this.#at.programs.set(topic, programHash)
+    }
+  }
+
+  /** The topics whose names fit `template`, in order, whatever bound them. */
+  * topicsOf(template: string): Generator<string, undefined> {
+    for (const topic of this.#at.topics.with(template.slice(0, template.indexOf('*')))) if (templateOf(topic) === template) yield topic
+  }
+
+  /** The bound template that makes `topic`, which isn't there yet. */
   instanceTemplate(topic: string): string | undefined {
-    const slash = topic.indexOf('/')
-    if (slash < 1 || this.topics.has(topic) || !/^[A-Za-z0-9._-]{1,64}$/u.test(topic.slice(slash + 1)) ||
-      ['.', '..'].includes(topic.slice(slash + 1))) return undefined
-    const name = topic.slice(0, slash)
-    const hash = this.#bindings.get(name)
-    return hash && this.#programs.get(hash)?.instanceCommands?.length ? name : undefined
+    const template = this.topics.has(topic) ? undefined : templateOf(topic), hash = template === undefined ? undefined : this.#at.programs.get(template)
+    return hash !== undefined && this.#programs.get(hash)?.instanceCommands?.length ? template : undefined
   }
 
   /**
@@ -740,11 +955,11 @@ export class DomainFoldEngine {
    * topic keeps its state when it has one, and starts from `initialState` when it has none.
    */
   rebind(topic: string, programHash: string, initialState: unknown = {}): void {
-    if (this.#bindings.get(topic) !== programHash) this.#left.clear()
-    if (!this.topics.has(topic)) (this.topics as Set<string>).add(topic)
+    if (this.#at.programs.get(topic) !== programHash) this.#left.clear()
+    if (!this.topics.has(topic)) this.#at.topics.add(topic)
     this.#commitment.topic(topic)
-    this.#bindings.set(topic, programHash)
-    if (!this.#state.has(topic)) this.#state.set(topic, structuredClone(initialState))
+    this.#at.programs.set(topic, programHash)
+    if (!this.#at.states.has(topic)) this.#at.states.set(topic, firstState(initialState))
   }
 
   /** Install a verified on-log migration atomically. */
@@ -754,16 +969,16 @@ export class DomainFoldEngine {
   }
 
   hasProgram(programHash: string): boolean {
-    return this.#programs.has(programHash)
+    return this.#programs.has(programHash) || this.#batches.has(programHash)
   }
 
   /** Every topic's state, by name (shared values: callers must not change them). */
-  topicStates(copyValues = false): ReadonlyMap<string, unknown> {
-    return this.#state.snapshot(copyValues)
+  topicStates(copyValues = false): TopicState {
+    return this.#at.states.snapshot(copyValues)
   }
 
   getBinding(topic: string): string | undefined {
-    return this.#bindings.get(topic)
+    return this.#at.programs.get(topic)
   }
 
   /**
@@ -779,30 +994,38 @@ export class DomainFoldEngine {
     return this.#boundSince.get(topic)
   }
 
-  /** The program hash each bound topic runs (shared map: callers must not change it), as a write's `ctx.topicPrograms()` sees it. */
-  topicPrograms(): ReadonlyMap<string, string> {
-    return this.#bindings
+  /** The program hash each bound topic runs, as a write's `ctx.topicPrograms()` sees it: as it is now, the caller's own. */
+  topicPrograms(): SharedMap<string> {
+    return this.#at.programs.copy()
   }
 
-  /** A change token for subscribers. Comparing it never reads the page. */
-  topicIdentity(topic: string): unknown { return this.#state.raw(topic) }
+  /** The topics whose names begin with `prefix`, in order. */
+  topicsWith(prefix: string): Iterable<string> { return this.#at.topics.with(prefix) }
+
+  /** The topics as they are now, for `changedSince`. */
+  mark(): FoldCut { return copyCut(this.#at) }
+
+  /** The topics whose state, program or last write is another one than at `mark`, whatever else there is. Never reads a page. */
+  changedSince(mark: FoldCut): Set<string> {
+    return new Set([...this.#at.states.changedSince(mark.states), ...this.#at.programs.changedSince(mark.programs), ...this.#at.lastOps.changedSince(mark.lastOps)])
+  }
 
   async hydrateTopics(names: Iterable<string> = this.topics): Promise<void> {
     const pending = new Set<TopicPage>()
     for (const name of names) {
-      const value = this.#state.raw(name)
+      const value = this.#at.states.raw(name)
       if (value instanceof TopicPage && !value.resident) pending.add(value)
     }
     await Promise.all([...pending].map(page => page.hydrate()))
   }
 
   getTopicState(topic: string): unknown {
-    return this.#state.get(topic)
+    return this.#at.states.get(topic)
   }
 
   /** The fact id of `topic`'s last accepted write; `null` while no write changed it. */
   getTopicLastOp(topic: string): string | null {
-    return this.#lastOps.get(topic) ?? null
+    return this.#at.lastOps.get(topic) ?? null
   }
 
   /** Cryptographic commitment digest of `topic`'s binding, state, and last op (`null` if unknown). */
@@ -812,29 +1035,34 @@ export class DomainFoldEngine {
     return this.#commitment.topicHash(topic)
   }
 
+  /** `getTopicStateRoot` of every topic. */
+  topicStateRoots(): ReadonlyMap<string, string> {
+    this.computeStateRoot()
+    return this.#commitment.topicHashes()
+  }
+
   /**
-   * The topic and author heads, live (shared maps: callers must not change them, and copy them to
-   * keep a point in time). Facts change them only when a fact commits.
+   * The topic and author heads as they are now. Facts change them only when a fact commits.
    */
   foldHeads(): DomainFoldHeads {
-    return this.#heads
+    return { topics: this.#at.lastOps.copy(), authors: this.#at.authorLastOps.copy(), known: true }
   }
 
   getOutcome(factId: string, partIndex: number): CommandOutcomeRecord | undefined {
     let outcome: CommandOutcomeRecord | undefined
     for (let engine: DomainFoldEngine | null = this; engine !== null && outcome === undefined; engine = engine.#under) outcome = engine.#outcomes.get(`${factId}:${partIndex}`)
-    const kept = outcome === undefined ? undefined : this.#results.get(outcome.topic)?.findLast(r => r.factId === factId)
+    const kept = outcome === undefined ? undefined : this.#at.results.get(outcome.topic)?.findLast(r => r.factId === factId)
     return kept === undefined ? outcome : { ...outcome!, result: kept.result }
   }
 
   /** The newest results of `topic`'s commands, oldest first (shared values: callers must not change them). */
   getTopicResults(topic: string): readonly WriteResult[] {
-    return this.#results.get(topic) ?? []
+    return this.#at.results.get(topic) ?? []
   }
 
   /** Every topic's results (`getTopicResults`), by name. */
   topicResults(): ReadonlyMap<string, readonly WriteResult[]> {
-    return new Map(this.#results)
+    return this.#at.results.copy()
   }
 
   listOutcomes(): readonly CommandOutcomeRecord[] {
@@ -848,27 +1076,25 @@ export class DomainFoldEngine {
    */
   exportState(localPages = false): DomainFoldState {
     const topics: Array<readonly [string, string | null, unknown]> = []
-    for (const topic of [...this.topics].sort()) topics.push([topic, this.#bindings.get(topic) ?? null, (localPages ? this.#state.raw(topic) : this.#state.get(topic)) ?? null])
-    const byKey = ([a]: readonly [string, string], [b]: readonly [string, string]) => (a < b ? -1 : a > b ? 1 : 0)
+    for (const topic of this.topics) topics.push([topic, this.#at.programs.get(topic) ?? null, (localPages ? this.#at.states.raw(topic) : this.#at.states.get(topic)) ?? null])
+    const trees = this.#trees()
     return {
       topics,
-      lastOps: [...this.#lastOps].sort(byKey),
+      lastOps: [...this.#at.lastOps],
       authorLastOps: this.#authorHeadEntries(),
-      ...(this.#imported.size > 0 ? { imported: [...this.#imported].sort() } : {}),
-      ...(this.#results.size > 0 ? { results: [...this.#results].sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0)) } : {}),
+      ...(this.#at.imported.size > 0 ? { imported: [...this.#at.imported] } : {}),
+      ...(this.#at.results.size > 0 ? { results: [...this.#at.results] } : {}),
+      ...(trees.length > 0 ? { trees } : {}),
     }
   }
 
   /** Whether this fold took family fact `factId` as an import (`DomainFoldState.imported`). */
   hasImported(factId: string): boolean {
-    return this.#imported.has(factId)
+    return this.#at.imported.has(factId)
   }
 
   #authorHeadEntries(): (readonly [string, string, number])[] {
-    return [...this.#authorLastOps.keys()].sort().map(a => {
-      const h = this.#authorLastOps.get(a)!
-      return [a, h.opId, h.authorTimestampMs] as const
-    })
+    return Array.from(this.#at.authorLastOps, ([a, h]) => [a, h.opId, h.authorTimestampMs] as const)
   }
 
   /**
@@ -882,38 +1108,36 @@ export class DomainFoldEngine {
   /** Put an exported state into this engine (its programs must be registered by the caller). */
   importState(state: DomainFoldState): void {
     this.#left.clear()
-    this.#state = new TopicState()
+    this.#at = { topics: this.#at.topics, programs: this.#at.programs, states: new TopicState(), unmerged: new SharedSet(), lastOps: new SharedMap(), authorLastOps: new SharedMap(), imported: new SharedSet(), results: new SharedMap() }
     this.#commitment = new FoldCommitment()
     this.#outcomes.clear()
     this.#under = null
-    this.#lastOps.clear()
-    this.#authorLastOps.clear()
-    this.#imported.clear()
-    this.#results.clear()
-    for (const [topic, results] of state.results ?? []) if (results.length > 0) this.#results.set(topic, [...results])
+    for (const [topic, results] of state.results ?? []) if (results.length > 0) this.#at.results.set(topic, [...results])
     for (const id of state.imported ?? []) {
       if (!HEX64.test(id)) throw new Error('FOLD_STATE_INVALID: imported lists fact ids')
-      this.#imported.add(id)
+      this.#at.imported.add(id)
     }
-    for (const [topic, factId] of state.lastOps) this.#lastOps.set(topic, factId)
+    for (const [topic, tree] of state.trees ?? []) this.#at.states.set(topic, new TopicTree(tree))
+    for (const [topic, factId] of state.lastOps) this.#at.lastOps.set(topic, factId)
     for (const [principal, opId, authorTimestampMs] of state.authorLastOps) {
       if (!HEX64.test(principal)) throw new Error('FOLD_STATE_INVALID: authorLastOps is keyed by principal id')
-      this.#authorLastOps.set(principal, { opId, authorTimestampMs })
+      this.#at.authorLastOps.set(principal, { opId, authorTimestampMs })
     }
     for (const [topic, binding, value] of state.topics) {
-      if (!this.topics.has(topic)) (this.topics as Set<string>).add(topic)
+      if (!this.topics.has(topic)) this.#at.topics.add(topic)
       // A topic nothing was bound to has no state yet: its first binding brings the initial one
       if (binding === null && value === null) continue
-      if (binding !== null) this.#bindings.set(topic, binding)
-      this.#state.set(topic, value instanceof TopicPage ? value : structuredClone(value))
+      if (binding !== null) this.#at.programs.set(topic, binding)
+      this.#at.states.set(topic, value instanceof TopicPage ? value : structuredClone(value))
     }
   }
 
+  /** Throws `TOPIC_ADDS_UNMERGED` before `mergeAdds`. */
   computeStateRoot(): string {
-    return this.#commitment.root(this.topics, topic => [
-      this.#bindings.get(topic) ?? '', topicDigest(this.#state.raw(topic) ?? null), this.#lastOps.get(topic) ?? null,
-      ...(this.#results.has(topic) ? [resultsDigest(this.#results.get(topic)!)] : []),
-    ], this.#authorLastOps, this.#imported)
+    return this.#commitment.root(() => new Set([...this.topics, ...this.#at.states.keys()]), topic => [
+      this.#at.states.raw(topic) instanceof TopicTree ? '' : this.#at.programs.get(topic) ?? '', topicDigest(this.#at.states.raw(topic) ?? null), this.#at.lastOps.get(topic) ?? null,
+      ...(this.#at.results.has(topic) ? [resultsDigest(this.#at.results.get(topic)!)] : []),
+    ], this.#at.authorLastOps, this.#at.imported)
   }
 
   /**
@@ -934,21 +1158,16 @@ export class DomainFoldEngine {
       const left = this.#jobs.length === 0 ? new Map(this.#left) : null
       if (left !== null) {
         this.#left.clear()
-        if (left.size === 0) { this.#ahead = null; this.#versions.clear() }
+        if (left.size === 0) this.#ahead = null
       }
       const call: FoldCall = { outcomes: [], facts: 0, total: rows.length, recover, resolve, reject }
       const held = this.#jobs.length
       let at = 0
       for (const row of rows) {
         const kept = left?.get(computeFactId(row.fact))
-        const job: FoldJob = row.folded !== undefined ? { row, call, state: 'done', run: { ...row.folded, outcomes: [...row.folded.outcomes], writes: keysOf(row.folded.change), reads: new Map() } } : kept !== undefined && kept.basis === row.basis ? { row, call, state: 'done', run: kept.run } : { row, call, state: 'waiting' }
+        const job: FoldJob = row.folded !== undefined ? { row, call, state: 'done', taken: true, run: { ...row.folded, outcomes: [...row.folded.outcomes], writes: keysOf(row.folded.change), reads: new Map(row.folded.reads) } } : kept !== undefined && kept.basis === row.basis ? { row, call, state: 'done', run: kept.run } : { row, call, state: 'waiting' }
         while (at < this.#jobs.length && (at >= held || inLogOrder(this.#jobs[at]!.row, row))) at++
-        if (at < this.#jobs.length) {
-          // The oldest no longer is: its run noted nothing it read
-          if (at === 0 && this.#jobs[0]!.run !== undefined) this.#jobs[0]!.run.torn = true
-          this.#jobs.splice(at, 0, job)
-        } else this.#jobs.push(job)
-        at++
+        this.#jobs.splice(at++, 0, job)
       }
       this.#advance()
     })
@@ -1003,18 +1222,20 @@ export class DomainFoldEngine {
   readonly #left = new Map<string, { readonly run: FactRun; readonly basis: number }>()
   readonly #jobs: FoldJob[] = []
   #ahead: DomainFoldEngine | null = null
-  /** Who wrote each key last, of the facts folded since the last time nothing was folding. */
-  readonly #versions = new Map<string, FactRun>()
   #active = 0
 
   #stands(run: FactRun): boolean {
-    if (run.torn === true) return false
-    for (const [key, version] of run.reads) if ((this.#versions.get(key) ?? null) !== version) return false
+    for (const [key, value] of run.reads) if (!sameValue(valueIn(this.#at, key), value)) return false
     return true
   }
 
   #apply(run: FactRun): void {
-    if (run.change !== undefined) this.#commit(run.change, run)
+    if (run.change !== undefined) {
+      applyTo(this.#at, run.change)
+      for (const t of [...run.change.written, ...run.change.states.keys(), ...run.change.adds?.keys() ?? []]) this.#commitment.topic(t)
+      if (run.change.author !== null) this.#commitment.author(run.change.author)
+      if (run.change.importedId !== null) this.#commitment.imported(run.change.importedId)
+    }
     for (const rec of run.outcomes) {
       // Its result is the topic's to keep, or to let go
       const { result, ...outcome } = rec
@@ -1022,10 +1243,12 @@ export class DomainFoldEngine {
     }
   }
 
-  #start(job: FoldJob, base: DomainFoldEngine, noted: boolean): void {
+  #start(job: FoldJob, base: DomainFoldEngine): void {
+    const earlier = (job.run ?? job.row.folded)?.change
     const run: FactRun = { reads: new Map(), writes: [], outcomes: [] }
     job.state = 'running'
     job.run = run
+    job.taken = false
     this.#active++
     const end = (state: 'done' | 'failed', error?: unknown) => {
       job.state = state
@@ -1042,11 +1265,14 @@ export class DomainFoldEngine {
     void (async () => {
       if (tried && this.#rests(missing, job.row.fact)) unfinished()
       job.row.begin?.()
-      try { await base.#foldFact(job.row, run, noted || tried, beforeWork) } finally {
+      try { await base.#foldFact(job.row, run, beforeWork) } finally {
         // Whatever came of it, it read what is not there yet
         if (tried && [...run.reads.keys()].some(k => (missing as ReadonlySet<string>).has(k))) unfinished()
       }
-    })().then(() => end('done'), (error: unknown) => end('failed', error))
+    })().then(() => {
+      if (earlier !== undefined) keepSame(run, earlier)
+      end('done')
+    }, (error: unknown) => { end('failed', error) })
   }
 
   /**
@@ -1055,15 +1281,106 @@ export class DomainFoldEngine {
    */
   #mayChange(job: FoldJob, run: FactRun, whatever = false): boolean {
     if (run.reads.size === 0) return false
-    const last = new Map<string, FactRun>(), open = new Set<string>()
+    let cut: FoldCut | null = null
+    const open = new Set<string>()
     for (const before of this.#jobs) {
       if (before === job) break
-      if (before.shown === true) for (const k of before.run!.writes) last.set(k, before.run!)
+      if (before.shown === true) { if (before.run!.change !== undefined) applyTo(cut ??= copyCut(this.#at), before.run!.change) }
       else if (before.plan === null || whatever) return true
       else for (const k of [...before.plan === undefined ? [] : [...before.plan.claims, ...this.#changes(before.plan)], ...before.state === 'done' ? before.run!.writes : []]) open.add(k)
     }
-    for (const [key, version] of run.reads) if (open.has(key) || (last.get(key) ?? this.#versions.get(key) ?? null) !== version) return true
+    for (const [key, value] of run.reads) if (open.has(key) || !sameValue(valueIn(cut ?? this.#at, key), value)) return true
     return false
+  }
+
+  /**
+   * Take `job` into `group` (or a new one), which starts from this engine's states: a command may
+   * read what an earlier one of the group writes. `judged`: it is refused without a run. Null: it has to wait.
+   */
+  #join(group: BatchGroup | null, job: FoldJob, batch: BatchPlan, plan: FactPlan, free: (key: string) => boolean, sinceMs: number): BatchGroup | 'judged' | null {
+    // Heads change only where a command counts, and that shows after the run
+    if (!plan.needs.every(k => free(k) && (!k.includes('\0') || group?.claims.has(k) !== true))) return null
+    const missing = this.#missing, { row } = job, run: FactRun = { reads: new Map(), writes: [], outcomes: [] }
+    const factId = computeFactId(row.fact)
+    if ((missing === 'all' || missing.size > 0) && this.#rests(missing, row.fact)) {
+      job.state = 'failed'
+      job.run = run
+      job.error = new FoldInterruptedError({ reason: 'fact-unfinished' })
+      job.final = true
+      return 'judged'
+    }
+    const refused = this.#refusedBefore(row, batch, key => { run.reads.set(key, valueIn(this.#at, key)) })
+    if (refused !== null) {
+      run.outcomes.push({ factId, partIndex: batch.partIndex, topic: batch.topic, status: 'rejected', reason: refused, usage: ZERO_USAGE, totalFuel: 0 })
+      job.run = run
+      job.state = 'done'
+      job.taken = false
+      return 'judged'
+    }
+    const seen = batch.bound.uses.filter(u => u.how !== 'add' && group?.claims.has(u.name) !== true).map(u => [u.name, treeAt(this.#at, u.name)] as const)
+    // Something that is finished already changed one of its topics after another of the group read it
+    if (seen.some(([t, tree]) => { const held = group?.topics.get(t); return held !== undefined && !held.same(tree) })) return null
+    group ??= { program: batch.program, jobs: [], topics: new Map(), claims: new Set(), sinceMs }
+    for (const u of batch.bound.uses) if (u.how !== 'add' && !group.topics.has(u.name)) group.topics.set(u.name, treeAt(this.#at, u.name))
+    for (const k of plan.claims) group.claims.add(k)
+    group.jobs.push(job)
+    job.run = run
+    return group
+  }
+
+  /** Why the domain refuses a batch program's command before it runs, or null. */
+  #refusedBefore(row: FoldRow, batch: BatchPlan, note: (key: string) => void): string | null {
+    const { fact } = row
+    if (fact.label !== this.label) return `FLOW_RULE_VIOLATION:label ${fact.label} is not ${this.label}`
+    if (fact.target.kind === 'family') return `FAMILY_NOT_HOME:${computeFactId(fact)}`
+    const assumed = fact.assumes === undefined ? null : this.#failedAssumption(fact.assumes, note)
+    if (assumed !== null) return assumed
+    if (batch.refused !== undefined) return batch.refused
+    const authorHex = bytesToHex(fact.author), since = this.#boundSince.get(this.#at.programs.has(batch.topic) ? batch.topic : templateOf(batch.topic) ?? '')
+    if (since !== undefined && timeOf(row) < since) return `TOPIC_UNBOUND_AT_TIME:${batch.topic}`
+    if (row.authority.guest?.(fact, batch.topic, row.authorityPosition, timeOf(row)) === undefined && !row.authority.can(authorHex, 'write', batch.topic, row.authorityPosition)) return `UNAUTHORIZED_WRITE:${batch.topic}`
+    const budget = row.authority.fuelBudget(authorHex, batch.topic, row.authorityPosition)
+    return batch.bound.fuel > Math.min(budget.mode === 'unmetered' ? Infinity : budget.max, this.#costSchedule.perPartMaxFuel) ? 'FACT_FUEL_EXCEEDED' : null
+  }
+
+  #startBatch(group: BatchGroup): void {
+    const earlier = group.jobs.map(job => job.row.folded?.change)
+    for (const job of group.jobs) { job.state = 'running'; job.taken = false; delete job.final }
+    this.#active++
+    // The states as they are after the commands done so far, of the topics any of them reads or writes
+    const now = new Map(group.topics)
+    let done = 0
+    void (async () => {
+      const states = new Map<string, TreeState | null>()
+      for (const [topic, tree] of group.topics) states.set(topic, await this.#merged(topic, tree))
+      const commands = group.jobs.map(({ row, plan }) => ({ fact: row.fact, factId: computeFactId(row.fact), input: plan!.batch!.input, atMs: timeOf(row) }))
+      for (const job of group.jobs) job.row.begin?.()
+      await group.program.run(commands, states, group.sinceMs, result => {
+        const job = group.jobs[done]!, { factId, atMs } = commands[done]!, { partIndex, topic, bound: { uses } } = job.plan!.batch!, run = job.run!
+        const accepted = result.code === 'accepted', next = new Map<string, unknown>(), adds = new Map<string, Uint8Array[]>()
+        for (const u of uses) if (u.how !== 'add') run.reads.set(u.name, now.get(u.name)!)
+        for (const [name, state] of result.states) next.set(name, new TopicTree(state))
+        for (const [name, add] of result.adds) if (!next.has(name)) adds.set(name, [...adds.get(name) ?? [], add])
+        run.outcomes.push({ factId, partIndex, topic, status: accepted ? 'accepted' : 'rejected', ...(accepted ? {} : { reason: result.code }), usage: ZERO_USAGE, totalFuel: result.fuel, ...(result.answer.length > 0 ? { answer: result.answer } : {}) })
+        if (accepted || next.size > 0 || adds.size > 0) {
+          run.change = { head: { opId: factId, authorTimestampMs: atMs }, author: accepted ? principalIdOfKeyHex(bytesToHex(job.row.fact.author)) : null, states: next, adds, written: accepted ? uses.filter(u => u.how === 'write').map(u => u.name) : [], topics: NOTHING, bindings: new Map(), results: [], importedId: null }
+          const before = earlier[done]
+          if (before !== undefined) keepSame(run, before)
+          for (const [name, tree] of run.change.states) now.set(name, tree as TopicTree)
+          for (const [name, added] of run.change.adds!) if (now.has(name)) now.set(name, now.get(name)!.with(added))
+        }
+        run.writes = keysOf(run.change)
+        job.state = 'done'
+        done++
+      })
+      if (done < group.jobs.length) throw new Error('BATCH_RUN_INCOMPLETE')
+    })().catch((error: unknown) => {
+      // It stopped at one of them; those after it did not run
+      for (const [i, job] of group.jobs.slice(done).entries()) { job.state = i === 0 ? 'failed' : 'waiting'; if (i === 0) job.error = error }
+    }).then(() => {
+      this.#active--
+      this.#advance()
+    })
   }
 
   /** Get past the fault a run failed on (fetch what it lacked), then run it again; else it is final. */
@@ -1088,7 +1405,7 @@ export class DomainFoldEngine {
       this.#apply(run!)
       call.outcomes.push(...run!.outcomes)
       jobs.shift()
-      row.committed?.({ outcomes: run!.outcomes, ...(run!.change !== undefined ? { change: run!.change } : {}) })
+      row.committed?.(head.taken === true ? row.folded! : { reads: run!.reads, outcomes: run!.outcomes, ...(run!.change !== undefined ? { change: run!.change } : {}) })
       if (!head.told) row.shown?.(run!.outcomes)
       if (++call.facts === call.total) call.resolve(call.outcomes)
     }
@@ -1096,12 +1413,13 @@ export class DomainFoldEngine {
     const blocked = new Set<string>()
     let all = false, finished = true
     const tried = this.#missing === 'all' || this.#missing.size > 0
-    const free = (keys: Iterable<string>) => { for (const k of keys) if (blocked.has(k)) return false; return true }
+    let group: BatchGroup | null = null, judged = false, sinceMs = 0
+    const free = (keys: Iterable<string>) => { for (const k of keys) if (blocked.has(k) || group?.claims.has(k) === true) return false; return true }
     for (let i = 0; i < jobs.length; i++) {
       if (i === FOLD_AHEAD) { all = true; break }
       const job = jobs[i]!, base = ahead ?? this
       job.shown = false
-      const plan = job.plan ??= this.#planOf(job.row.fact)
+      const plan = job.plan ??= this.#planAt(i)
       if (plan === null && i > 0) { delete job.plan; all = true; break }
       const ended = job.state === 'done' || job.state === 'failed'
       // It read what an unfinished fact may still write: whether it stands shows once that is done
@@ -1112,16 +1430,24 @@ export class DomainFoldEngine {
         ahead.#apply(job.run!)
         job.shown = true
         if (!job.told) { job.told = true; job.row.shown?.(job.run!.outcomes) }
+        sinceMs = timeOf(job.row)
         continue
       }
       // It stopped before costly work (`beforeWork`), for what is finished now
       const early = job.state === 'failed' && !open && job.error instanceof FoldInterruptedError && job.error.reason === 'fact-unfinished' && !tried
       if (job.state === 'failed' && stands && !early && !job.final) this.#recover(job)
-      else if (job.state === 'waiting' || early || (ended && !open && !stands)) {
+      else if ((job.state === 'waiting' || (ended && !open && !stands)) && plan?.batch !== undefined) {
+        const base = ahead ?? this
+        if (group === null || group.program === plan.batch.program) {
+          const joined = base.#join(group, job, plan.batch, plan, k => !blocked.has(k), sinceMs)
+          if (joined === 'judged') { judged = true; break }
+          if (joined !== null) { group = joined; finished = false; sinceMs = timeOf(job.row); continue }
+        }
+      } else if (job.state === 'waiting' || early || (ended && !open && !stands)) {
         if (this.#active < FOLD_RUNS && (job.wary !== true || finished) && (plan === null || ((!plan.alone || i === 0) && free(plan.needs) && free(plan.own.map(o => o.topic))))) {
           delete job.final
           // A run keeps the view it started from, however far the view ahead goes on meanwhile
-          this.#start(job, ahead === null ? this : ahead.#copy(), i > 0)
+          this.#start(job, ahead === null ? this : ahead.#copy())
         }
       }
       if (plan === null) { all = true; break }
@@ -1130,12 +1456,17 @@ export class DomainFoldEngine {
       for (const k of this.#changes(plan)) blocked.add(k)
       if (job.state === 'done') for (const k of job.run!.writes) blocked.add(k)
     }
+    if (group !== null) {
+      this.#startBatch(group)
+      for (const k of group.claims) blocked.add(k)
+    }
+    if (judged) { this.#advance(); return }
     this.#ahead = ahead
     // Where a fact stopped, what it would have changed is not known
     for (const job of jobs) if (job.state === 'failed') for (const o of job.plan?.own ?? []) blocked.add(o.topic)
     this.#open = all ? 'all' : blocked
     const head = jobs[0]
-    if (head === undefined) { this.#versions.clear(); return }
+    if (head === undefined) return
     // Stopped: what still runs behind it may finish and show first
     if (head.state !== 'failed' || !head.final || this.#active > 0) return
     const calls = new Set(jobs.map(j => j.call))
@@ -1146,7 +1477,6 @@ export class DomainFoldEngine {
       if (job.state === 'failed' && job.final && job.error instanceof FoldInterruptedError && job.error.derivation !== undefined) behind.push({ factId: id, derivation: job.error.derivation })
     }
     jobs.length = 0
-    if (this.#left.size === 0) this.#versions.clear()
     const factId = computeFactId(head.row.fact)
     for (const call of calls) call.reject(new FoldInterruptedError({ ...interruptionOf(head.error, factId, { facts: call.facts, outcomes: call.outcomes }), behind, cause: head.error }))
   }
@@ -1163,19 +1493,71 @@ export class DomainFoldEngine {
     return plan.own.filter(o => this.#keeps.get(o.command) !== true).map(o => o.topic)
   }
 
+  /** The first command of `fact` to a topic of a batch program, and that program. */
+  #batchCommand(fact: SignedFact): { readonly program: BatchDomainProgram; readonly partIndex: number; readonly topic: string; readonly input: unknown } | null {
+    if (this.#batches.size === 0) return null
+    for (const [partIndex, part] of fact.parts.entries()) {
+      if (part.kind !== 'command' && part.kind !== 'upgrade') continue
+      const program = this.#batches.get(this.#programAt(part.topic) ?? '')
+      if (program !== undefined) return { program, partIndex, topic: part.topic, input: part.kind === 'command' ? part.input : undefined }
+    }
+    return null
+  }
+
+  #batchOf(fact: SignedFact, known: BatchCommandBound | null | undefined): FactPlan | null {
+    const command = this.#batchCommand(fact)
+    if (command === null) return null
+    const { program, partIndex, topic } = command, input = command.input instanceof Uint8Array ? command.input : new Uint8Array()
+    const alone = fact.parts.every((p, i) => p.kind === 'assertion' || i === partIndex) && command.input instanceof Uint8Array
+    const bound = !alone ? undefined : known !== undefined ? known : program.bound([input])[0]
+    const uses = bound?.uses ?? []
+    // A batch program is called with one command that names everything it uses, and with nothing else beside it
+    const refused = !alone ? 'topic:one_command' : bound === null ? 'program:work_limit'
+      : !uses.some(u => u.name === topic) ? 'topic:not_named'
+      : uses.some(u => this.#programAt(u.name) !== program.hash) ? 'topic:other_program' : undefined
+    const used = refused === undefined ? uses : [], changed = used.filter(u => u.how !== 'read').map(u => u.name)
+    return {
+      alone: false,
+      needs: [...used.filter(u => u.how !== 'add').map(u => u.name), ...(fact.assumes ?? []).map(a => headKey(a.topic))],
+      claims: [...changed, ...used.filter(u => u.how === 'write').map(u => headKey(u.name)), authorKey(principalIdOfKeyHex(bytesToHex(fact.author))), HEADS],
+      own: [],
+      batch: { program, partIndex, topic, input, bound: bound ?? { fuel: 0, uses: [] }, ...(refused !== undefined ? { refused } : {}) },
+    }
+  }
+
+  /** The plan of job `at`. The program is asked about all commands in reach at once. */
+  #planAt(at: number): FactPlan | null {
+    const command = this.#batchCommand(this.#jobs[at]!.row.fact)
+    if (command !== null && this.#jobs[at]!.bound === undefined) {
+      const asked = this.#jobs.slice(at, FOLD_AHEAD).flatMap(job => {
+        const c = job.plan !== undefined || job.bound !== undefined ? null : this.#batchCommand(job.row.fact)
+        return c?.program === command.program && c.input instanceof Uint8Array ? [{ job, input: c.input }] : []
+      })
+      if (asked.length > 1) for (const [i, bound] of command.program.bound(asked.map(a => a.input)).entries()) asked[i]!.job.bound = bound
+    }
+    return this.#planOf(this.#jobs[at]!.row.fact, this.#jobs[at]!.bound)
+  }
+
   /** What `fact` says of itself, or `null` for a barrier. */
-  #planOf(fact: SignedFact): FactPlan | null {
+  #planOf(fact: SignedFact, bound?: BatchCommandBound | null): FactPlan | null {
+    const batch = this.#batchOf(fact, bound)
+    if (batch !== null) return batch
     let alone = false
     const own: { topic: string; command: string }[] = []
     const needs = new Set<string>(), claims = new Set<string>([authorKey(principalIdOfKeyHex(bytesToHex(fact.author))), HEADS])
     for (const part of fact.parts) {
       // A claim or another assertion changes no state
       if (part.kind === 'assertion') continue
-      if (part.kind !== 'command' || !this.topics.has(part.topic)) return null
-      const program = this.#programs.get(this.#bindings.get(part.topic) ?? '')
+      if (part.kind !== 'command') return null
+      const made = !this.topics.has(part.topic), name = made ? templateOf(part.topic) : part.topic, hash = name === undefined ? undefined : this.#at.programs.get(name)
+      // No topic, and none that this command could make: it is refused, or an earlier fact makes it
+      if (made && hash === undefined) { own.push({ topic: part.topic, command: '' }); continue }
+      const program = this.#programs.get(hash ?? '')
       if (program === undefined) return null
       if (program.parallel !== true) alone = true
       claims.add(headKey(part.topic))
+      // Only what lists all topics or programs waits for it
+      if (made) for (const k of [programKey(part.topic), NAMES, PROGRAMS]) claims.add(k)
       own.push({ topic: part.topic, command: `${program.hash}\0${part.command}` })
     }
     for (const a of fact.assumes ?? []) needs.add(headKey(a.topic))
@@ -1191,40 +1573,21 @@ export class DomainFoldEngine {
   #failedAssumption(assumes: readonly { readonly topic: string; readonly lastOpId: string | null }[], note: (key: string) => void): string | null {
     for (const a of assumes) {
       note(headKey(a.topic))
-      if (!this.topics.has(a.topic) || (this.#lastOps.get(a.topic) ?? null) !== a.lastOpId) return `ASSUMPTION_FAILED:${a.topic}`
+      note(programKey(a.topic))
+      // One that a command could still make has no last write
+      const known = this.topics.has(a.topic) ? a.topic : templateOf(a.topic)
+      if (known !== undefined && known !== a.topic) note(programKey(known))
+      if (known === undefined || !(this.topics.has(known) || this.#at.programs.has(known)) || (this.#at.lastOps.get(a.topic) ?? null) !== a.lastOpId) return `ASSUMPTION_FAILED:${a.topic}`
     }
     return null
   }
 
-  /** Commit what a fact changes, all at once. */
-  #commit(change: FactChange, run: FactRun): void {
-    for (const t of change.topics) (this.topics as Set<string>).add(t)
-    for (const [t, state] of change.states) this.#state.set(t, state)
-    for (const { topic, keep, record } of change.results) this.#results.set(topic, [...this.getTopicResults(topic), record].slice(-keep))
-    for (const [t, hash] of change.bindings) this.#bindings.set(t, hash)
-    for (const t of change.written) {
-      this.#lastOps.set(t, change.factId)
-      this.#commitment.topic(t)
-    }
-    for (const k of run.writes) this.#versions.set(k, run)
-    if (change.written.length > 0) {
-      this.#authorLastOps.set(change.author, { opId: change.factId, authorTimestampMs: change.timeMs })
-      this.#commitment.author(change.author)
-    }
-    if (change.importedId !== null) {
-      this.#imported.add(change.importedId)
-      this.#commitment.imported(change.importedId)
-    }
-  }
-
   /** Run one fact's programs on this engine's state into `run`: nothing changes until it commits. */
-  async #foldFact(row: FoldRow, run: FactRun, noted: boolean, beforeWork: () => void): Promise<void> {
-    /** The run reads `key` now. The oldest unfinished fact notes nothing: nothing changes under it. */
-    const note = (key: string): void => {
-      if (!noted) return
-      const version = this.#versions.get(key) ?? null
-      const seen = run.reads.get(key)
-      run.reads.set(key, seen === undefined || seen === version ? version : TORN)
+  async #foldFact(row: FoldRow, run: FactRun, beforeWork: () => void): Promise<void> {
+    /** The run reads `key`, as it is at `cut`. */
+    const note = (key: string, cut: FoldCut = this.#at): void => {
+      const value = valueIn(cut, key)
+      run.reads.set(key, run.reads.has(key) && !sameValue(run.reads.get(key), value) ? TORN : value)
     }
     const { fact } = row
     for (;;) {
@@ -1246,6 +1609,7 @@ export class DomainFoldEngine {
         // A fact this domain must not fold (another label, or a family command of another home) is
         // refused on its own: the rest of the batch folds as usual, so no peer can stop a rebuild
         let refusal: string | null = null
+        const taken = (id: string): boolean => { note(importKey(id)); return this.#at.imported.has(id) }
         if (fact.label !== this.label) {
           refusal = `FLOW_RULE_VIOLATION:label ${fact.label} is not ${this.label}`
         } else if (imported === null && fact.target.kind === 'family' && !this.#isHome(fact.target)) {
@@ -1256,7 +1620,7 @@ export class DomainFoldEngine {
         } else if (imported !== null && imported.target.kind === 'family' && (imported.target.logId ?? imported.target.rootLogId) === this.logId) {
           // A log's own command is never imported into it: held as itself, it never applies twice
           refusal = `FAMILY_IMPORT_OWN:${importedId}`
-        } else if (this.#imported.has(importedId ?? (fact.target.kind === 'family' ? factId : ''))) {
+        } else if ((imported !== null || fact.target.kind === 'family') && taken(importedId ?? factId)) {
           // A family fact folds once here: as the first import of it, never again by another
           // import of it or as itself (a checkpoint carries which were imported)
           refusal = `FAMILY_IMPORT_DUPLICATE:${importedId ?? factId}`
@@ -1309,9 +1673,9 @@ export class DomainFoldEngine {
         let factFailed = false
 
         const getStagedState = (topic: string): unknown =>
-          stagedState.has(topic) ? stagedState.get(topic) : this.#state.get(topic)
+          stagedState.has(topic) ? stagedState.get(topic) : this.#at.states.get(topic)
         const getStagedBinding = (topic: string): string | undefined =>
-          stagedBindings.has(topic) ? stagedBindings.get(topic) : this.#bindings.get(topic)
+          stagedBindings.has(topic) ? stagedBindings.get(topic) : this.#at.programs.get(topic)
         /** The topics whose state its commands left as it was: written, with nothing changed. */
         const kept = new Set<string>()
         const stagedResults: { readonly topic: string; readonly keep: number; readonly record: WriteResult }[] = []
@@ -1327,6 +1691,25 @@ export class DomainFoldEngine {
           this.#keeps.set(`${prog.hash}\0${command}`, res.keep === true)
           const next = res.keep === true ? before : keptOutput(prog, res.state, topic)
           return { res, next, commit: () => { if (res.keep === true) kept.add(topic); else stagedState.set(topic, next) } }
+        }
+
+        const there = (topic: string): boolean => this.topics.has(topic) || stagedDynamicTopics.has(topic)
+        /** Why `command` can't write `topic`, or null. Its first use makes a topic of a template, empty, which stays only if the fact is accepted. */
+        const openTopic = (topic: string, command: string): string | null => {
+          if (there(topic)) return null
+          const template = templateOf(topic), hash = template === undefined ? undefined : this.#at.programs.get(template)
+          if (template !== undefined) note(programKey(template))
+          if (hash === undefined) return `UNKNOWN_TOPIC_IN_DOMAIN:${topic}`
+          const program = this.#programs.get(hash)
+          if (this.#batches.has(hash)) return `UNKNOWN_TOPIC_IN_DOMAIN:${topic}`
+          // The log bound it: a device that does not have the program cannot decide
+          if (program === undefined) throw new FoldInterruptedError({ reason: 'host-fault', detail: `TOPIC_PROGRAM_MISSING:${template!}@${hash}` })
+          if (program.instanceCommands?.includes(command) !== true || row.authority.reservedTopic?.(topic, row.authorityPosition) === true ||
+            effectiveTimeMs < (this.#boundSince.get(template!) ?? 0)) return `UNAUTHORIZED_DYNAMIC_TOPIC_BIND:${topic}`
+          stagedDynamicTopics.add(topic)
+          stagedBindings.set(topic, hash)
+          stagedState.set(topic, {})
+          return null
         }
 
         // The command's author is judged as if it wrote to this log, here (an import's guest counts as one)
@@ -1349,42 +1732,12 @@ export class DomainFoldEngine {
             continue
           }
 
-          if (!this.topics.has(part.topic) && !stagedDynamicTopics.has(part.topic)) {
-            const template = this.instanceTemplate(part.topic)
-            const matchedProgram = template === undefined ? undefined : this.#bindings.get(template)
-            if (matchedProgram !== undefined) {
-              const allowed = part.kind === 'command' && !row.authority.reservedTopic?.(part.topic, row.authorityPosition) &&
-                  effectiveTimeMs >= (this.#boundSince.get(template!) ?? 0) &&
-                  this.#programs.get(matchedProgram)?.instanceCommands?.includes(part.command)
-              if (!allowed) {
-                stagedOutcomes.push({
-                  factId,
-                  partIndex,
-                  topic: part.topic,
-                  status: 'rejected',
-                  reason: `UNAUTHORIZED_DYNAMIC_TOPIC_BIND:${part.topic}`,
-                  usage: ZERO_USAGE,
-                  totalFuel: 0,
-                })
-                factFailed = true
-                continue
-              }
-              stagedDynamicTopics.add(part.topic)
-              stagedBindings.set(part.topic, matchedProgram)
-              stagedState.set(part.topic, {})
-            } else {
-              stagedOutcomes.push({
-                factId,
-                partIndex,
-                topic: part.topic,
-                status: 'rejected',
-                reason: `UNKNOWN_TOPIC_IN_DOMAIN:${part.topic}`,
-                usage: ZERO_USAGE,
-                totalFuel: 0,
-              })
-              factFailed = true
-              continue
-            }
+          note(programKey(part.topic))
+          const closed = part.kind === 'upgrade' ? there(part.topic) ? null : `UNKNOWN_TOPIC_IN_DOMAIN:${part.topic}` : openTopic(part.topic, part.command)
+          if (closed !== null) {
+            stagedOutcomes.push({ factId, partIndex, topic: part.topic, status: 'rejected', reason: closed, usage: ZERO_USAGE, totalFuel: 0 })
+            factFailed = true
+            continue
           }
 
           // Every replica checks the writer against the log's authority at the fact's position: a
@@ -1469,39 +1822,29 @@ export class DomainFoldEngine {
               // A key whose write joins an open page holds its role's words from this write on
               return joins === undefined || joins.words.length === 0 ? table : { ...(table ?? {}), [authorHex]: joins.words }
             },
+            // Each of these is of the moment it is asked for, whatever commits while the program runs
             foldHeads: () => {
-              const heads = this.foldHeads()
-              return noted ? {
-                known: heads.known,
-                topics: new NotedMap(heads.topics, t => note(t === null ? HEADS : headKey(t))),
-                authors: new NotedMap(heads.authors, a => note(a === null ? HEADS : authorKey(a))),
-              } : heads
+              const cut = copyCut(this.#at)
+              return {
+                known: true,
+                topics: new NotedMap(cut.lastOps, t => { note(t === null ? HEADS : headKey(t), cut) }),
+                authors: new NotedMap(cut.authorLastOps, a => { note(a === null ? HEADS : authorKey(a), cut) }),
+              }
             },
             topicPrograms: () => {
-              if (stagedBindings.size === 0) return this.#bindings
-              const merged = new Map(this.#bindings)
-              for (const [t, h] of stagedBindings) merged.set(t, h)
-              return merged
+              const cut = copyCut(this.#at), programs = cut.programs.copy()
+              for (const [t, h] of stagedBindings) programs.set(t, h)
+              return new NotedMap(programs, t => { note(t === null ? PROGRAMS : programKey(t), cut) })
             },
             readableTopics: () => {
-              const out: Record<string, unknown> = {}
-              const versionOf = (key: string) => this.#versions.get(key) ?? null
-              for (const t of stagedDynamicTopics.size ? [...this.topics, ...stagedDynamicTopics] : this.topics) {
-                const raw = stagedState.has(t) ? stagedState.get(t) : this.#state.raw(t)
-                if (!noted) registerTopicMirror(out, t, raw)
-                // Capture the immutable version now. Copy it once, only when
-                // accessed. Enumeration for serialization reads every value.
-                const version = versionOf(t)
-                Object.defineProperty(out, t, { enumerable: true, configurable: true, get() {
-                  note(t)
-                  // Another write of it since: this value and what it reads next are of two states
-                  if (noted && versionOf(t) !== version) run.reads.set(t, TORN)
-                  const copy = cloneTopicState(raw instanceof TopicPage ? raw.read() : raw)
-                  Object.defineProperty(out, t, { value: copy, enumerable: true, configurable: true, writable: true })
-                  return copy
-                } })
-              }
-              return out
+              const cut = copyCut(this.#at)
+              return topicView({
+                has: t => stagedDynamicTopics.has(t) || cut.topics.has(t),
+                get size() { note(NAMES, cut); let n = cut.topics.size; for (const t of stagedDynamicTopics) if (!cut.topics.has(t)) n++; return n },
+                names: () => { note(NAMES, cut); const all = cut.topics.copy(); for (const t of stagedDynamicTopics) all.add(t); return all },
+                raw: t => stagedState.has(t) ? stagedState.get(t) : cut.states.raw(t),
+                note: t => { note(t, cut) },
+              }, value => cloneTopicState(value instanceof TopicPage ? value.read() : value))
             },
             can: (action, resource, pHex) =>
               row.authority.can(pHex ?? authorHex, action, resource, row.authorityPosition),
@@ -1577,7 +1920,10 @@ export class DomainFoldEngine {
               if (applies.length > 0 && res.continuation !== undefined) throw new ProgramRejectedError('APPLY_YIELDED', part.topic)
               const applyUpdates = [...ctx.updates]
               for (const target of applies) {
-                if (!this.topics.has(target) && !stagedDynamicTopics.has(target)) throw new ProgramRejectedError(`UNKNOWN_TOPIC_IN_DOMAIN:${target}`)
+                note(programKey(target))
+                note(target)
+                const closedTarget = openTopic(target, 'applyFrom')
+                if (closedTarget !== null) throw new ProgramRejectedError(closedTarget)
                 const targetStanding = row.authority.guest?.(standingOf, target, row.authorityPosition, effectiveTimeMs)
                 const targetJoins = targetStanding?.joins
                 const targetGuest = targetJoins !== undefined ? undefined : targetStanding
@@ -1589,8 +1935,6 @@ export class DomainFoldEngine {
                 const targetHash = getStagedBinding(target)
                 const targetProg = targetHash ? this.#programs.get(targetHash) : undefined
                 if (!targetProg) throw new FoldInterruptedError({ reason: 'host-fault', detail: `TOPIC_PROGRAM_MISSING:${target}@${targetHash ?? 'unbound'}` })
-                // A refusal reads the target too
-                note(target)
                 const before = getStagedState(target)
                 const applyInput = { command: 'applyFrom', arguments: { topic: part.topic } }
                 applyUpdates.push({ topic: target, command: 'applyFrom', input: applyInput })
@@ -1680,7 +2024,7 @@ export class DomainFoldEngine {
         if (!factFailed) {
           // What the fact writes: its parts' topics and their derived applies' (every one staged)
           const written = [...new Set([...stagedState.keys(), ...kept])]
-          run.change = { factId, author: authorPrincipalIdHex, timeMs: effectiveTimeMs, states: stagedState, written, topics: stagedDynamicTopics, bindings: stagedBindings, results: stagedResults, importedId }
+          run.change = { head: { opId: factId, authorTimestampMs: effectiveTimeMs }, author: written.length > 0 ? authorPrincipalIdHex : null, states: stagedState, written, topics: stagedDynamicTopics, bindings: stagedBindings, results: stagedResults, importedId }
           run.writes = keysOf(run.change)
         }
 
@@ -1721,7 +2065,6 @@ export class DomainFoldEngine {
    */
   clone(): DomainFoldEngine {
     const copy = this.#copy()
-    copy.#versions.clear()
     for (let from: DomainFoldEngine | null = this; from !== null; from = from.#under) {
       for (const [key, outcome] of from.#outcomes) if (!copy.#outcomes.has(key)) copy.#outcomes.set(key, outcome)
     }
@@ -1729,29 +2072,25 @@ export class DomainFoldEngine {
     return copy
   }
 
-  /** A copy that reads earlier outcomes from this engine: as cheap as the domain has topics and authors. */
+  /** A copy that reads earlier outcomes from this engine. It costs the same however many topics and authors there are. */
   #copy(): DomainFoldEngine {
     const copy = new DomainFoldEngine({
       domain: this.domain,
       label: this.label,
-      topics: [...this.topics],
+      topics: [],
       logId: this.logId,
       ...(this.familyRootLogId !== undefined ? { familyRootLogId: this.familyRootLogId } : {}),
       costSchedule: this.#costSchedule,
     })
     for (const [hash, prog] of this.#programs) copy.#programs.set(hash, prog)
-    for (const [topic, hash] of this.#bindings) copy.#bindings.set(topic, hash)
-    for (const [topic, ms] of this.#boundSince) copy.#boundSince.set(topic, ms)
-    copy.#state = this.#state.snapshot()
+    for (const [hash, prog] of this.#batches) copy.#batches.set(hash, prog)
+    copy.#at = copyCut(this.#at)
+    copy.#boundSince = this.#boundSince.copy()
+    copy.broughtTo = this.broughtTo
     copy.#commitment = this.#commitment.clone()
     copy.#under = this
     copy.#missing = this.#missing
     copy.#keeps = this.#keeps
-    for (const [topic, results] of this.#results) copy.#results.set(topic, results)
-    for (const [key, run] of this.#versions) copy.#versions.set(key, run)
-    for (const [topic, factId] of this.#lastOps) copy.#lastOps.set(topic, factId)
-    for (const [author, head] of this.#authorLastOps) copy.#authorLastOps.set(author, head)
-    for (const id of this.#imported) copy.#imported.add(id)
     return copy
   }
 }

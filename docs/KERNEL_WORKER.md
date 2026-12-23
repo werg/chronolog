@@ -129,9 +129,11 @@ Session to worker:
 - `open { sid, options }` / `close { sid }`: one sandbox per kernel (engine options only).
 - `invoke { id, sid, cid, input, topics, capTopics }`: the invocation input without its `cas`
   object and callbacks; `cid` names the session CAS it reads and writes. A callback the session
-  answers (`derive`, `localViewReader`) is named in `input.hostReads` instead (see below). Topic states are sent as a
-  delta against what this sandbox was last sent, compared by reference (kernel topic values are
-  immutable, so an unchanged topic is the same object); `state` that is one of the topics is sent
+  answers (`derive`, `localViewReader`) is named in `input.hostReads` instead (see below). A call gets the topics that
+  calls of this sandbox read lately (at most 1,024; of a domain with up to 64 topics all), as a
+  delta against what the sandbox was last sent, compared by reference (kernel topic values are
+  immutable, so an unchanged topic is the same object). For any other topic it asks (`topicState`,
+  `topicList`). So a call costs what it reads, not what its domain holds; `state` that is one of the topics is sent
   as a reference to it. Live execution-state partitions are sent as a portable view (below).
 - `job { id, sid, cid, job, hostReads, jets? }`: a derivation job (below): plain data, the session
   callbacks it may ask named in `hostReads`.

@@ -1,44 +1,66 @@
 import type { FoldedFact } from '@chronolog/kernel'
 
-/** The facts kept, and their topic states, at most. */
-const KEPT = 512
+/** What the facts kept may hold at most, about. */
 const KEPT_BYTES = 16 * 1024 * 1024
+/** What a fact holds besides the topic states it wrote, about. */
+const FACT_BYTES = 1024
+
+interface KeptFact {
+  readonly folded: FoldedFact
+  /** Its place in the log, which its programs and rights are those of. */
+  readonly at: number
+  readonly bytes: number
+}
 
 /**
- * What the live fold's facts that are not final yet came to. The final fold takes it over once they
- * are, and runs their programs no second time. Each keeps the topic states it wrote alive, so the
- * tail is bounded: of a long one (an offline page, a large state) only the oldest facts are kept,
- * which turn final first; the final fold runs the others itself.
+ * What the facts of a domain's live fold that are not final yet came to. Whoever folds them again
+ * takes it over where all that a fact read is as it was (`FoldRow.folded`): the final fold, once
+ * they are final, and the live one after an older fact arrived or one was withdrawn. So only what
+ * reads something else now runs. It keeps the topic states the facts wrote alive, so it is bounded. A
+ * full one refuses more, since the oldest turn final first, or, where nothing turns final, lets the oldest go.
  */
-export class FoldedTail implements Iterable<string> {
-  readonly #facts = new Map<string, { readonly folded: FoldedFact; readonly bytes: number }>()
+export class FoldedTail {
+  readonly #facts = new Map<string, KeptFact>()
   #bytes = 0
-
-  /** Of `from`, those among `ids`. */
-  static of(from: FoldedTail | undefined, ids: Iterable<string> = from ?? []): FoldedTail {
-    const tail = new FoldedTail()
-    if (from !== undefined && from.size > 0) {
-      for (const id of ids) {
-        const one = from.#facts.get(id)
-        if (one !== undefined) tail.#put(id, one)
-      }
-    }
-    return tail
-  }
+  /** The authority its facts were judged by. */
+  #version = -1
+  #authority: ReadonlySet<string> = new Set()
 
   get size(): number { return this.#facts.size }
   has(id: string): boolean { return this.#facts.has(id) }
-  get(id: string): FoldedFact | undefined { return this.#facts.get(id)?.folded }
-  [Symbol.iterator](): Iterator<string> { return this.#facts.keys() }
+  get(id: string): Pick<KeptFact, 'folded' | 'at'> | undefined { return this.#facts.get(id) }
 
-  add(id: string, folded: FoldedFact): this {
-    if (this.#facts.size < KEPT && this.#bytes < KEPT_BYTES && !this.#facts.has(id)) this.#put(id, { folded, bytes: roughBytes([...folded.change?.states.values() ?? []]) })
+  /** The authority is now `facts`, at `version`: what stands at or after one that is new would be judged by it. */
+  judgedBy(version: number, facts: ReadonlyMap<string, { readonly authorTime?: number | null }>): this {
+    if (version === this.#version) return this
+    let since = Infinity
+    if (this.#facts.size > 0) for (const [id, fact] of facts) if (!this.#authority.has(id)) since = Math.min(since, fact.authorTime ?? 0)
+    for (const [id, { at }] of this.#facts) if (at >= since) this.delete(id)
+    this.#version = version
+    this.#authority = new Set(facts.keys())
     return this
   }
 
-  #put(id: string, one: { readonly folded: FoldedFact; readonly bytes: number }): void {
-    this.#facts.set(id, one)
-    this.#bytes += one.bytes
+  /** `version`: the authority it was judged by; with another than the last one it isn't kept. */
+  put(id: string, folded: FoldedFact, at: number, version: number, settles: boolean): void {
+    if (version !== this.#version) return
+    this.delete(id)
+    const bytes = FACT_BYTES + roughBytes([...folded.change?.states.values() ?? []])
+    while (this.#bytes + bytes > KEPT_BYTES) {
+      const [oldest] = this.#facts.keys()
+      if (settles || oldest === undefined) return
+      this.delete(oldest)
+    }
+    this.#facts.set(id, { folded, at, bytes })
+    this.#bytes += bytes
+  }
+
+  /** Let all go but `ids`. */
+  only(ids: ReadonlySet<string>): void { for (const id of this.#facts.keys()) if (!ids.has(id)) this.delete(id) }
+
+  delete(id: string): void {
+    this.#bytes -= this.#facts.get(id)?.bytes ?? 0
+    this.#facts.delete(id)
   }
 }
 

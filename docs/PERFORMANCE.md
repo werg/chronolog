@@ -1155,9 +1155,11 @@ independent immutable uploads and waits for them before claiming roots.
 
 ### Topic snapshots, commitments and local storage
 
-A domain keeps topic values in insertion order. Snapshots share the key index and
-64-slot pages. Updating a captured page copies its slots once, retaining the
-other values by reference. A pinned query obtains private copies on access.
+A domain keeps its topics in balanced trees by name (`packages/kernel/src/shared-map.ts`): values,
+programs, last writes, results. A copy shares the whole tree, and a change makes new nodes only
+on the way to its topic. So a copy costs the same with 100 and 100,000 topics, and what differs
+between two of them is found without going through the rest (`changedSince`). The count
+`kernel.shared-map.visited` shows it. A pinned query obtains private copies on access.
 A worker sends changed values to its client and reuses the captured client
 mirror for a read view only when the complete state root matches. A past view
 or a race gets its own values. The last write alone cannot identify a value
@@ -1173,9 +1175,11 @@ same tree from scratch. This changes domain roots and requires a coordinated
 upgrade across readers and writers. The tree reuses unchanged chunks, though
 its in-memory index can still copy arrays of pointers.
 
-Device fold snapshots use `chronolog/fold-snapshot/v5`. A manifest under
-`ls/<log>/fs/<domain>` references content-addressed topic values and groups
-of up to 64 outcomes under `fold-pages/<log>/<domain>/`. The store writes
+Device fold snapshots use `chronolog/fold-snapshot/v6`. A manifest under
+`ls/<log>/fs/<domain>` references content-addressed pages under `fold-pages/<log>/<domain>/`:
+topic values, about 64 rows each of a table of the topics (program, digest of the state, last
+write, results), and groups of up to 64 outcomes. A save writes the values that changed and the
+pages with their rows, not a line for every topic. The store writes
 pages before replacing the manifest and retires superseded pages afterwards.
 A pre-publication crash can leave unreferenced pages. Startup checks the fold
 inputs before loading a part. Missing or damaged pages found during restore force
@@ -1220,7 +1224,7 @@ continuation API still encodes and hashes its portable checkpoint.
 ## Facts that turn final under newer ones (2026-12-23)
 
 While writes went on, a fact that turned final was folded a second time, for the final state. The
-final fold now takes over what the live fold came to ([Final facts](PARALLEL_FOLDS.md#final-facts)).
+final fold now takes over what the live fold came to ([Folding again](PARALLEL_FOLDS.md#folding-again-only-what-reads-something-else)).
 A device also no longer checks the closings and votes it signed itself.
 
 | | Folds a write, each device | CPU a write |

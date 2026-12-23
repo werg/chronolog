@@ -92,7 +92,7 @@ describe('the final fold takes over from the live one', () => {
           if (res.ok) { writes = !writes; did.role++ }
         } else if (kind < 0.8 && lane === 'authored-order') {
           const held = a.heldFacts(DOMAIN)!
-          if (held.length > 0 && (await a.submitAuthority([{ relation: 'withdraw', factIds: [pick([...a.finalCommands(DOMAIN, { limit: 1_000 }), ...a.provisionalCommands(DOMAIN)]).factId] }])).ok) did.withdraw++
+          if (held.length > 0 && (await a.submitAuthority([{ relation: 'withdraw', domain: DOMAIN, factIds: [pick([...a.finalCommands(DOMAIN, { limit: 1_000 }), ...a.provisionalCommands(DOMAIN)]).factId] }])).ok) did.withdraw++
         }
         // Not everyone hears everything at once, and time passes under it all
         const near = all.filter(() => random() < 0.7)

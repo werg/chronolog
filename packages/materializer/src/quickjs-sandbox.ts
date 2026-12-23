@@ -67,7 +67,7 @@ import {
   WasmSandbox,
 } from './wasm-sandbox.js'
 import type { ComputePriority, CostSchedule, DomainFoldHeads, JetRegistry, UsageCounterKind, UsageVector } from '@chronolog/kernel'
-import { TopicPageMiss, authorHeadKey } from '@chronolog/kernel'
+import { TopicPageMiss, authorHeadKey, readSoFar } from '@chronolog/kernel'
 import { JsonBridge, VIEW_PRELUDE } from './vm-json-bridge.js'
 import { contentResourceHashes } from '@chronolog/records'
 import { meteredCasOf, PAGES_MODULE_SHIM, PROLLY_MODULE_SHIM, type CasNodeMeter } from './pages-bridge.js'
@@ -404,6 +404,8 @@ export interface ReducerInvocationInput {
    */
   readonly logId: string | null
   readonly state: JsonValue
+  /** The topic `state` is, if the caller knows: a worker that holds it isn't sent it again. */
+  readonly stateTopic?: string
   readonly payload: JsonValue
   readonly tx?: {
     readonly logId?: string
@@ -1527,7 +1529,8 @@ export class QuickJsSandbox {
     const contentScope = input.contentReads
     let declaredContent: ReadonlySet<string> | null = null
     let stateContent: ReadonlySet<string> | null = null
-    let topicContent: ReadonlySet<string> | null = null
+    let topicContent: ReadonlySet<string> | null = null, topicsScanned = 0
+    const readContent = new Set<string>()
     let configContent: ReadonlySet<string> | null = null
     /** Links of nodes this invocation read: reachable from content it was allowed to open. */
     const linkedContent = new Set<string>()
@@ -1536,7 +1539,10 @@ export class QuickJsSandbox {
       if ((declaredContent ??= new Set(contentScope.declared)).has(hash)) return true
       if ((stateContent ??= new Set(contentResourceHashes([input.state]))).has(hash)) return true
       if ((configContent ??= new Set(contentResourceHashes([input.config ?? null]))).has(hash)) return true
-      return (topicContent ??= new Set(contentResourceHashes([input.topics]))).has(hash)
+      // What the invocation read of the topics names it, nearly always: only then are all of them gone through
+      const read = [...readSoFar(input.topics)?.values() ?? []]
+      for (; topicsScanned < read.length; topicsScanned++) for (const h of contentResourceHashes([read[topicsScanned]])) readContent.add(h)
+      return readContent.has(hash) || (topicContent ??= new Set(contentResourceHashes([input.topics]))).has(hash)
     }
     /** Before any read: content outside the scope ends the call, whatever this device holds. */
     const admitContent = (hash: string): void => {

@@ -517,13 +517,18 @@ export class LogAuthorityView {
     return [...out.values()]
   }
 
+  /** `boundSince`, for the bindings it was made from. */
+  #since: { readonly bindings: unknown; readonly of: Map<string, ReadonlyMap<string, number>> } = { bindings: undefined, of: new Map() }
+
   /**
    * When each topic of `domain` is first bound on-log (`BindRegister.boundMs`), a checkpoint's
    * topics included. A command dated before it finds the topic unbound (`DomainFoldEngine.setBoundSince`).
    */
   boundSince(domain: string): ReadonlyMap<string, number> {
-    const out = new Map<string, number>()
-    for (const b of this.#latestRegisters().bindings.values()) if (b.domain === domain) out.set(b.topic, b.boundMs)
+    const { bindings } = this.#latestRegisters()
+    if (this.#since.bindings !== bindings) this.#since = { bindings, of: new Map() }
+    let out = this.#since.of.get(domain)
+    if (out === undefined) this.#since.of.set(domain, out = new Map([...bindings.values()].flatMap(b => b.domain === domain ? [[b.topic, b.boundMs] as const] : [])))
     return out
   }
 }
