@@ -1,4 +1,4 @@
-import { authorId, bytesToHex, hexToBytes, NO_STEP, type StepName } from '@chronolog/canonical'
+import { principalIdSync, bytesToHex, hexToBytes, NO_STEP, type StepName } from '@chronolog/canonical'
 import { mldsa65PublicKeyFromSeedSync } from '@chronolog/crypto'
 import { byStep, decodeEntry, encodeEntry, entryId, entryRoot, HISTORY_START, overClosing, readVote, sealEntries, sealHolds, voteParts, type AgreementStep, type EntryHead, type EntryPart, type TopicPlace, type VoteQuestion } from '@chronolog/kernel'
 import type { ProtocolEngineFactory } from '@chronolog/materializer/protocol-engine'
@@ -7,7 +7,7 @@ import { MemoryBytesStore } from '@chronolog/records'
 import { Clock } from './committee-network.fixture.js'
 import type { SignerSegment } from './log-anchors.js'
 import { judgeForPlace, proposeForPlace, type PlaceAsked, type PlaceMissing, type PlaceVote } from './place-agreements.js'
-import { firstToPropose, questionKey, type lostJournal, VoteAgreements, type AgreedAnswer, type AgreeingVote, type SegmentShown, type VoteAgreementsHost } from './vote-agreements.js'
+import { firstToPropose, questionKey, VoteAgreements, type AgreedAnswer, type AgreeingVote, type SegmentShown, type VoteAgreementsHost } from './vote-agreements.js'
 
 export const DOMAIN = 'pay', START = 1_766_400_000_000
 const LOG_ID = new Uint8Array(32).fill(0xaa)
@@ -80,7 +80,7 @@ export class VoteNetwork {
       const seed = new Uint8Array(32).fill(index + 1)
       new DataView(seed.buffer).setUint32(0, index)
       const key = mldsa65PublicKeyFromSeedSync(seed)
-      return { index, seed, key, id: authorId('ml-dsa-65', key), store: new MemoryBytesStore(), log: new Map(), agreed: new Map(), lies: [], driver: null, journal: null, last: null, said: 0, crash: null, lacks: new Set(), cannotJudge: new Set(), asked: [], number: null, afterLoss: new Set(), engines: 0 }
+      return { index, seed, key, id: principalIdSync(key), store: new MemoryBytesStore(), log: new Map(), agreed: new Map(), lies: [], driver: null, journal: null, last: null, said: 0, crash: null, lacks: new Set(), cannotJudge: new Set(), asked: [], number: null, afterLoss: new Set(), engines: 0 }
     })
   }
   /** These voters from `START` on, of whom fewer than a third may lie. */
@@ -209,12 +209,12 @@ export class VoteNetwork {
   }
 
   /** With `create` it has no journal yet. It takes part from the first question on. */
-  async start(index: number, options: { readonly create?: true | ReturnType<typeof lostJournal> } = { create: true }): Promise<void> {
+  async start(index: number, options: { readonly create?: true | 'lost' } = { create: true }): Promise<void> {
     const voter = this.voters[index]!, identity = { store: voter.store, logId: bytesToHex(LOG_ID), signer: bytesToHex(voter.key) }
     voter.crash = null
     // What a crash kept from going out goes out now, as it was
     for (const vote of voter.log.values()) if (vote.by === voter.id) this.send(voter, vote.bytes)
-    voter.journal = await ProtocolStepJournal.open({ ...identity, owner: 'test', expectedFence: await ProtocolStepJournal.fenceOf(identity) ?? 0, ...options })
+    voter.journal = await ProtocolStepJournal.open({ ...identity, owner: 'test', ...options })
     voter.driver = null
     for (const { question, voters, turn } of this.#asked.values()) this.drive(voter, voters).open(question, voters, turn)
   }

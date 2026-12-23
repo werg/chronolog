@@ -15,7 +15,6 @@
  */
 import { assertKnownOptions, optionKeys, type StepName } from '@chronolog/canonical'
 import type { ProtocolEngineFactory } from '@chronolog/materializer/protocol-engine'
-import type { BytesStore } from '@chronolog/records'
 import type { LogSession } from './log-session.js'
 import type { CrashCommittee } from './crash-committee.js'
 import type { BatchVoter } from './batch-voter.js'
@@ -39,17 +38,11 @@ export interface CommitteeMemberOptions {
   readonly domain: string
   /** The engine of the policy's kind, or how to load it once a seat is taken: `loadCommitteeEngine` of `./native`, or `createCommitteeEngine` over bytes the caller fetches. */
   readonly engine: ProtocolEngineFactory | ((kind: CommitteeKind) => Promise<ProtocolEngineFactory>)
-  /** Where the vote journal lives. It must outlast the process: a member that lost it must not vote under the same key again. */
-  readonly store: BytesStore
-  /** Names this process in the journal; the last one to open it shuts out the others. */
-  readonly owner: string
-  /** This key never voted in this domain: start its journal. Without it a missing journal refuses (`CONSENSUS_SAFETY_STATE_MISSING`). */
-  readonly create?: true
   readonly clock?: CommitteeClock
   readonly timing?: Partial<CommitteeTiming>
   readonly onEquivocation?: (proof: MemberEquivocation) => void
 }
-const OPTIONS = optionKeys<CommitteeMemberOptions>()(['domain', 'engine', 'store', 'owner', 'create', 'clock', 'timing', 'onEquivocation'])
+const OPTIONS = optionKeys<CommitteeMemberOptions>()(['domain', 'engine', 'clock', 'timing', 'onEquivocation'])
 
 export interface CommitteeMember {
   /** The driver's state (`appState` tells a member that does not know its application's state, or saw another one); null while the session's ordering key has no seat at the next height. `error` says why a seat could not be taken. */
@@ -65,18 +58,19 @@ const after = (ms: number, run: () => void): (() => void) => {
   return () => clearTimeout(timer)
 }
 
-/** Take part in `options.domain`'s committees with `session`'s ordering key (`ORDERING_KEY_MISSING` without one). Rejects when a seat it has now cannot be taken. */
+/** Take part in `options.domain`'s committees with `session`'s ordering key (`ORDERING_KEY_MISSING` without one), whose votes stand in the session's `signing` journal (`SIGNING_JOURNAL_MISSING`). Rejects when a seat it has now cannot be taken. */
 export async function joinCommittee(session: LogSession, options: CommitteeMemberOptions): Promise<CommitteeMember> {
   assertKnownOptions(options, OPTIONS, 'joinCommittee')
-  const { domain } = options, { orderingKey } = session
+  const { domain } = options, { orderingKey, signing } = session
   if (orderingKey === null) throw new Error('ORDERING_KEY_MISSING: a session votes with its orderingKey')
+  // It must outlast the process: a member that forgets what it voted for could vote twice at one height
+  if (signing === null) throw new Error('SIGNING_JOURNAL_MISSING: a session votes only with a journal of what its orderingKey signed (`signing`)')
   const side = session.sequenceHost(domain)
   const clock = options.clock ?? { now: side.now, after }
   let driver: BatchVoter | CrashCommittee | null = null
   /** The committee the driver was opened for, or that refused to open: each is tried once. */
   let seated: string | null = null
   let error: string | null = null
-  let create = options.create === true
   let closed = false
   let timer: (() => void) | null = null
   let queue: Promise<void> = Promise.resolve()
@@ -92,16 +86,14 @@ export async function joinCommittee(session: LogSession, options: CommitteeMembe
     const engine = typeof options.engine === 'function' ? await options.engine(kind) : options.engine
     if (closed) return
     const opened = await Driver.open({
-      logId: session.logId, domain, policy, step, epoch, engine, store: options.store, owner: options.owner, clock,
+      logId: session.logId, domain, policy, step, epoch, engine, journal: signing, clock,
       signer: { key: orderingKey.publicKeyHex, signingSeed: orderingKey.signingSeed },
-      ...(create ? { create: true as const } : {}), ...(options.timing !== undefined ? { timing: options.timing } : {}),
+      ...(options.timing !== undefined ? { timing: options.timing } : {}),
       host: {
         chain: side.chain, propose: side.propose, proposed: side.proposed, stateKeys: side.stateKeys, appState: side.appState, validate: side.validate, decided: side.decided, send: frames.send,
         ...(options.onEquivocation !== undefined ? { equivocation: options.onEquivocation } : {}),
       },
     })
-    // The journal exists from here on: were it lost, opening must refuse
-    create = false
     if (closed) opened.close()
     else driver = opened
   }

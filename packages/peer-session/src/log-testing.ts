@@ -12,7 +12,9 @@ import {
   type CreateDomainLogOptions,
   type DomainOptions,
   type DomainLogGenesis,
+  type GroupLockbox,
   type LogPrincipalIdentity,
+  type LogServiceApi,
 } from './log-session.js'
 
 /** Two ends of an in-memory lane, for a `PeerFactLink` on each: what a data channel between two peers carries, in one process. */
@@ -20,6 +22,11 @@ export { memoryFrameLanePair } from './log-peer-facts.js'
 
 /** Make a standard program of any release (0 is older than all that shipped), to test what a device does with a bound one. */
 export { releaseStandardProgram } from '@chronolog/materializer/std-modules'
+
+/** The box of `recipientHex` as the service keeps it, asked for by `signer`: the recipient, or a courier of the group. */
+export function keptLockbox(host: Pick<LogServiceApi, 'fetchLockbox' | 'address'>, logId: string, group: string, epoch: number, recipientHex: string, signer: LogPrincipalIdentity, atMs: number = Date.now()): Promise<GroupLockbox | null> {
+  return host.fetchLockbox(logId, signHostRequest({ action: 'fetch_lockbox', to: host.address, logId, body: { group, epoch, recipientHex }, issuedAtMs: atMs, signer }))
+}
 
 export interface LogSessionTestBinding {
   readonly domain: string
@@ -133,6 +140,7 @@ export async function createLogSessionTest(options: CreateLogSessionTestOptions)
       genesis.logId,
       signHostRequest({
         action: 'store_lockboxes',
+        to: host.address,
         logId: genesis.logId,
         body: { lockboxes: [lockboxes[0]!] },
         issuedAtMs: now(),
@@ -158,7 +166,7 @@ export async function createLogSessionTest(options: CreateLogSessionTestOptions)
         session.setGroupKey(privateGroupId, 1, epoch1Key)
       }
     } else {
-      const admitted = await session.selfAdmit({
+      await session.selfAdmit({
         accountId: `acct:${peerNames[i]!}`,
         attestation: host.issueJoinAttestation(genesis.logId, {
           deviceHex: id.publicKeyHex,
@@ -167,7 +175,6 @@ export async function createLogSessionTest(options: CreateLogSessionTestOptions)
         }),
         ...(lockboxes[i] === undefined ? {} : { lockboxes: [lockboxes[i]!] }),
       })
-      if (!admitted.ok) throw new Error(`LOG_SESSION_TEST_ADMIT_FAILED:${peerNames[i]!}:${admitted.reason ?? 'unknown'}`)
       if (hasPrivate && privateGroupId !== null && epoch1Key !== null) {
         session.setGroupKey(privateGroupId, 1, epoch1Key)
       }

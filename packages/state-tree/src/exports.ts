@@ -17,7 +17,7 @@ export interface TreeExports extends CheckExports {
   holds(tree: number, size: number): number
   seats(size: number): number
   show_seat(size: number): number
-  nodes_new(size: number): number
+  nodes_new(states: number, size: number): number
   nodes_free(nodes: number): void
   nodes_open(nodes: number, size: number): number
   nodes_release(nodes: number, tree: number): void
@@ -29,6 +29,7 @@ export interface TreeExports extends CheckExports {
   nodes_edit(nodes: number, tree: number, size: number): number
   nodes_whole(nodes: number, tree: number, size: number): number
   nodes_keys(nodes: number, tree: number, size: number): number
+  nodes_proof(tree: number, neighbours: number, size: number): number
   nodes_write(nodes: number, tree: number): number
 }
 

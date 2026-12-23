@@ -143,10 +143,15 @@ export interface BatchFact extends BatchBytes {
   readonly id: Uint8Array
   /** The hash by which the log names the request (32 bytes, `commit('request', …)`). The ids of its effects are made from it. */
   readonly request: Uint8Array
-  /** The public key that signed the fact, if one did. */
+  /** The id of the key that signed the entry (32 bytes, `principalIdSync`), if one did. */
   readonly author?: Uint8Array
   /** The time that counts (ms): the one of its batch, for all its facts alike, where a log orders in batches; never the author's date there. */
   readonly atMs: number
+  /**
+   * Content that its author declares, by hash: a log orders a fact once that is there. The fact may ask only these modules for a verdict. For any other there is
+   * none, without anybody looking for it, so a name that leads nowhere holds up no log. The id has to cover the list.
+   */
+  readonly content?: readonly string[]
 }
 
 /** What came of a fact: the same on every device, and what is recorded. */
@@ -340,14 +345,22 @@ export interface BatchAbout {
   readonly adopts: readonly { readonly module: string; readonly how: 'same' | 'converts' }[]
   /** Instructions for each unit of fuel, before a fact is run alone. */
   readonly guard: number
+  /**
+   * Its commands count only in an entry whose part `approved` says that its author was asked about exactly them. The host sees to
+   * that, at the entry's place, before the program runs. The module writes the field only as `true`.
+   */
+  readonly approves: boolean
 }
 
 /** What a call may ask of the caller. Both answer at once, or throw one of the errors above. */
 export interface BatchHost {
   /** The content node of this part of a topic, from memory, or null if it is not there. It is only read, never changed. */
   node(part: StatePart, topic: string): CasNode | null
-  /** Another module of the log, by its content hash, for a step it has to judge (`judges`). Throws while it is not loaded. */
-  program?(module: string): BatchProgram
+  /**
+   * Another module of the log, by its content hash, for a step it has to judge (`judges`). Throws while it is not loaded. Null: this content is no program, on any
+   * device, so nothing is judged.
+   */
+  program?(module: string): BatchProgram | null
 }
 
 /**
@@ -375,9 +388,9 @@ export interface BatchProgram {
   /**
    * What follows from each fact's bytes alone: the most fuel it can count, the topics it uses, and what it says as an entry of its own. Null
    * for one whose answer does not come in time, or that could need more than `limits.memoryBytes`: such a fact uses nothing and is refused
-   * with `program:work_limit`. Another config may give another answer.
+   * with `program:work_limit`. Another config may give another answer. `stopped` hears why, which is for people alone and never an outcome.
    */
-  bound(context: Pick<BatchContext, 'config' | 'place'>, facts: readonly BatchBytes[]): readonly (BatchBound | null)[]
+  bound(context: Pick<BatchContext, 'config' | 'place'>, facts: readonly BatchBytes[], stopped?: (reason: string, detail: string) => void): readonly (BatchBound | null)[]
   /** The first states. In a private log `keysOf` gives the keys of each topic's place, since only the program knows which topics there will be. */
   start(context: BatchContext, genesis: Uint8Array, host: BatchHost, keysOf?: (name: string) => readonly BatchKey[]): BatchStarted | BatchRefused
   run(context: BatchContext, run: BatchRun, host: BatchHost): BatchResult

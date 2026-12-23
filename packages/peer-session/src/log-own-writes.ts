@@ -53,12 +53,14 @@ export interface OwnWriteRecord {
   readonly parts: number
   /** The updates, wire-encoded (`encodeLogWire`): what a rebase signs again and a refusal lists. */
   readonly updates: string
-  /** Topics the write assumed: a rebase assumes each at its last write then. */
-  readonly assumes: readonly string[]
+  /** Topics whose last write the write relied on: a rebase relies on their last one then. */
+  readonly expects: readonly string[]
   readonly onLateRefusal: 'report' | 'rebase'
   readonly rebaseOn: readonly string[]
   readonly family?: true
   readonly attest?: boolean | 'deferred'
+  /** The person agreed to these commands (`LogSubmission.approved`). */
+  readonly approved?: true
   readonly content?: readonly string[]
   /** Its first outcome in this device's fold (null: none yet). */
   readonly first: 'accepted' | 'rejected' | null
@@ -149,6 +151,9 @@ export class OwnWrites {
     await writeBytesMany(this.#access.store, [...indexes, { key: this.#ownKey(record.operationId), value: bytes }])
     this.#open.set(record.operationId, { record, bytes })
   }
+
+  /** Whether `factId` is an attempt of a write followed now. */
+  follows(factId: string): boolean { return [...this.#open.values()].some(o => o.record.attempts.includes(factId)) }
 
   /** Writes followed now (tests, diagnostics). */
   get following(): number {

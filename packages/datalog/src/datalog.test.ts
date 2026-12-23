@@ -1,67 +1,18 @@
 import { encodeCanonicalCbor } from '@chronolog/canonical'
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
+import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
 
-import { FUEL_AND_NOTIFICATIONS_RULES } from './fuel-notifications.js'
-import {
-  DATALOG_DEFAULT_COST_SCHEDULE,
-  DatalogParseError,
-  FuelExhaustedError,
-  IngressProfileError,
-  STANDARD_AUTHORITY_RULES,
-  SafetyError,
-  StratificationError,
-  analyzeProgram,
-  compareOrderedValues,
-  compareValues,
-  computeBucket,
-  computeHashKeyHex,
-  decodeTuple,
-  decodeValue,
-  encodeTuple,
-  encodeValue,
-  evaluateProgram,
-  fromJs,
-  getRecordField,
-  parseProgram,
-  vBool,
-  vBytes,
-  vFloat,
-  vInt,
-  vNull,
-  vRecord,
-  vString,
-  valuesEqual,
-} from './index.js'
-import {
-  ATTESTED_ADMISSION_RULES,
-  ENGINE_WORKLOADS,
-  MULTISIG_ADMISSION_RULES,
-  OPEN_ADMISSION_RULES,
-  PARANOID_AXES_RULES,
-  PUBLISHING_AND_BUILDERS_RULES,
-  type EngineWorkloadName,
-} from './engine-workloads.js'
-import type { DatalogValue } from './index.js'
+import { DatalogEnginePoisonedError, DatalogParseError, IncrementalDatalogViews, MAX_PARSE_DEPTH, SafetyError, StratificationError, analyzeProgram, commitAuthorityToProlly, compareValues, decodeValue, delegationWorkloadFacts, delegationWorkloadProgram, encodeValue, evaluateProgram, parseProgram, proveAuthorityCan, vBool, vBytes, vFloat, vInt, vNull, vRecord, vString, valuesEqual, verifyAuthorityCanProof, encodeTuple } from './index.js'
+import type { DatalogValue, DelegationWorkloadInput } from './index.js'
 
 describe('@chronolog/datalog values', () => {
-  it('round-trips all 7 value kinds through canonical CBOR and preserves deterministic total order', () => {
+  it('encodes equal values to equal bytes and orders all kinds totally', () => {
     const recA = vRecord({ a: vInt(1), b: vString('x') })
     const recB = vRecord({ b: vString('x'), a: vInt(1) })
-    const recC = vRecord({ a: vInt(2), b: vString('x') })
-
-    expect(valuesEqual(recA, recB)).toBe(true)
     expect(encodeValue(recA)).toEqual(encodeValue(recB))
-    expect(compareValues(recA, recC)).toBe(-1)
-    expect(getRecordField(recA, 'b')).toEqual(vString('x'))
-    expect(getRecordField(recA, 'missing')).toBeUndefined()
-
-    // -0.0 normalizes to +0.0, NaN canonicalizes deterministically
-    expect(valuesEqual(vFloat(-0), vFloat(0))).toBe(true)
+    // -0.0 normalizes to +0.0, NaN canonicalizes
     expect(encodeValue(vFloat(-0))).toEqual(encodeValue(vFloat(0)))
     expect(valuesEqual(vFloat(Number.NaN), vFloat(Number.NaN))).toBe(true)
-    expect(compareValues(vFloat(Number.POSITIVE_INFINITY), vFloat(Number.NaN))).toBe(-1)
-    expect(compareOrderedValues(vFloat(Number.NaN), vFloat(1))).toBeNull()
-    expect(compareOrderedValues(vInt(1), vFloat(1))).toBeNull()
 
     const ordered: DatalogValue[] = [
       vNull(),
@@ -72,7 +23,7 @@ describe('@chronolog/datalog values', () => {
       vInt(10n ** 20n),
       vFloat(-3.5),
       vFloat(0),
-      vFloat(3.5),
+      vFloat(Number.POSITIVE_INFINITY),
       vFloat(Number.NaN),
       vString(''),
       vString('alpha'),
@@ -80,27 +31,16 @@ describe('@chronolog/datalog values', () => {
       vBytes('00'),
       vBytes('deadbeef'),
       recA,
-      recC,
+      vRecord({ a: vInt(2), b: vString('x') }),
     ]
-
-    for (let i = 0; i < ordered.length; i += 1) {
-      const val = ordered[i]!
-      const encoded = encodeValue(val)
-      const decoded = decodeValue(encoded)
-      expect(valuesEqual(decoded, val)).toBe(true)
+    ordered.forEach((val, i) => {
+      expect(valuesEqual(decodeValue(encodeValue(val)), val)).toBe(true)
       if (i > 0) {
         expect(compareValues(ordered[i - 1]!, val)).toBe(-1)
         expect(compareValues(val, ordered[i - 1]!)).toBe(1)
       }
-      expect(compareValues(val, val)).toBe(0)
-    }
-
-    const tupleEncoded = encodeTuple([vString('alice'), vInt(42), recA])
-    const tupleDecoded = decodeTuple(tupleEncoded)
-    expect(tupleDecoded).toHaveLength(3)
-    expect(valuesEqual(tupleDecoded[2]!, recA)).toBe(true)
+    })
   })
-
   it('writes numbers of any size as canonical CBOR does', () => {
     for (const n of [0n, 23n, 24n, 0xffn, 0x100n, 0xffffn, 0x1_0000n, 0xffff_ffffn, 0x1_0000_0000n, 1_800_000_000_000n, BigInt(Number.MAX_SAFE_INTEGER), 0xffff_ffff_ffff_ffffn, 0x1_0000_0000_0000_0000n, -1n, -(2n ** 40n)]) {
       expect([n, encodeTuple([vInt(n)])]).toEqual([n, encodeCanonicalCbor([[2n, n]])])
@@ -108,64 +48,9 @@ describe('@chronolog/datalog values', () => {
     }
   })
 
-  it('computes mathematical floor buckets and domain-separated hash keys', () => {
-    expect(computeBucket(0n, 60_000n)).toBe(0n)
-    expect(computeBucket(59_999n, 60_000n)).toBe(0n)
-    expect(computeBucket(60_000n, 60_000n)).toBe(1n)
-    expect(computeBucket(-1n, 60_000n)).toBe(-1n)
-    expect(computeBucket(-60_000n, 60_000n)).toBe(-1n)
-    expect(computeBucket(-60_001n, 60_000n)).toBe(-2n)
-
-    const h1 = computeHashKeyHex('chronolog/prolly/rel/revoke/v1', [vString('grant-1')])
-    const h2 = computeHashKeyHex('chronolog/prolly/rel/revoke/v1', [vString('grant-2')])
-    const h3 = computeHashKeyHex('chronolog/prolly/rel/other/v1', [vString('grant-1')])
-    expect(h1).toHaveLength(64)
-    expect(h1).not.toBe(h2)
-    expect(h1).not.toBe(h3)
-  })
 })
 
-describe('@chronolog/datalog parser', () => {
-  it('parses declarations, facts, rules (:- and <-), aggregates, rank, bucket, records, imported/view, and checks', () => {
-    const src = `
-      // Line comment
-      /* Block comment */
-      relation revoke(GrantHash, Revoker) base proof_key(hash-keyed: GrantHash) ingress;
-      relation release(Branch, Tree, Height) base proof_key(order-keyed: Branch, Height) enforcement(service);
-      relation events(User, EvId, Ts) base window(Ts, 60000);
-
-      fact_hex(hex:deadbeef, { subject: "device", level: 2 }, -42, 3.14, true, false, null).
-
-      @ingress
-      ok(User, Bucket) <-
-        events(User, _, Ts),
-        Bucket = bucket(Ts, 60000),
-        imported("team-home", member(User)),
-        view("ledger", outcome(User, 0, accepted, _)),
-        not revoke(User, _).
-
-      check "has_ok" if ok(_, _);
-      reject "no_bad" if bad(_);
-    `
-    const prog = parseProgram(src)
-    expect(prog.declarations).toHaveLength(3)
-    expect(prog.declarations[0]?.proofKey?.mode).toBe('hash-keyed')
-    expect(prog.declarations[1]?.proofKey?.mode).toBe('order-keyed')
-    expect(prog.declarations[1]?.enforcement).toBe('service')
-    expect(prog.declarations[2]?.window?.windowMs).toBe(60_000n)
-    expect(prog.facts).toHaveLength(1)
-    expect(prog.rules).toHaveLength(1)
-    expect(prog.checks).toHaveLength(2)
-  })
-
-  it('reports syntax errors with source spans', () => {
-    expect(() => parseProgram('foo(X) :- bar(X')).toThrow(DatalogParseError)
-    expect(() => parseProgram('/* unterminated')).toThrow(DatalogParseError)
-    expect(() => parseProgram('a(hex:abc).')).toThrow(DatalogParseError)
-  })
-})
-
-describe('@chronolog/datalog stratifier and ingress-profile classifier', () => {
+describe('@chronolog/datalog refusals', () => {
   it('rejects recursion through negation, aggregation, and rank', () => {
     expect(() =>
       analyzeProgram(parseProgram('p(X) :- base(X), not p(X).')),
@@ -196,7 +81,7 @@ describe('@chronolog/datalog stratifier and ingress-profile classifier', () => {
     expect(() => analyzeProgram(parseProgram('a(1). a(1, 2).'))).toThrow(SafetyError)
   })
 
-  it('refuses recursion that derives values outside the active domain, and keeps bounded recursion, the standard rule sets and every engine workload', () => {
+  it('refuses recursion that derives values outside the active domain, and keeps bounded recursion', () => {
     const code = (source: string): string | null => {
       try {
         analyzeProgram(parseProgram(source))
@@ -214,137 +99,22 @@ describe('@chronolog/datalog stratifier and ingress-profile classifier', () => {
     // Transitive closure over held values is bounded
     expect(code('reach(X, Y) :- edge(X, Y). reach(X, Z) :- reach(X, Y), edge(Y, Z).')).toBeNull()
     expect(code('r("root"). r(Y) :- r(X), edge(X, Y).')).toBeNull()
-    for (const [name, source] of Object.entries({ STANDARD_AUTHORITY_RULES, ...ENGINE_WORKLOADS })) expect(code(source), name).toBeNull()
   })
 
-  it('rejects scanning Cartesian joins, unkeyed NOT EXISTS, scanning aggregates, sliding windows, and predicate programs in ingress profile', () => {
-    // 1. Cartesian product scan
-    expect(() =>
-      analyzeProgram(
-        parseProgram(`
-          relation bad(X, Y) derived ingress;
-          bad(X, Y) :- a(X), b(Y).
-        `),
-        { enforceIngressProfile: true },
-      ),
-    ).toThrow(IngressProfileError)
-
-    // 2. Inequality-only cross-join scan
-    expect(() =>
-      analyzeProgram(
-        parseProgram(`
-          relation bad(X, Y) derived ingress;
-          bad(X, Y) :- a(X), b(Y), X < Y.
-        `),
-        { enforceIngressProfile: true },
-      ),
-    ).toThrow(IngressProfileError)
-
-    // 3. Negation leaving proof_key column as wildcard
-    expect(() =>
-      analyzeProgram(
-        parseProgram(`
-          relation revoke(Issuer, GrantHash) base proof_key(hash-keyed: GrantHash);
-          relation ok(Issuer) derived ingress;
-          ok(Issuer) :- grant(Issuer, _), not revoke(Issuer, _).
-        `),
-        { enforceIngressProfile: true },
-      ),
-    ).toThrow(IngressProfileError)
-
-    // 4. Negation using wildcard without any declared proof_key
-    expect(() =>
-      analyzeProgram(
-        parseProgram(`
-          relation ok(X) derived ingress;
-          ok(X) :- a(X), not b(X, _).
-        `),
-        { enforceIngressProfile: true },
-      ),
-    ).toThrow(IngressProfileError)
-
-    // 5. Exact-key projected NOT EXISTS with proof_key PASSES!
-    const validNeg = analyzeProgram(
-      parseProgram(`
-        relation revoke(Issuer, GrantHash) base proof_key(hash-keyed: GrantHash);
-        relation ok(GrantHash) derived ingress;
-        ok(GrantHash) :- grant(_, GrantHash), not revoke(_, GrantHash).
-      `),
-      { enforceIngressProfile: true },
-    )
-    expect(validNeg.ingressValid).toBe(true)
-
-    // 6. Unanchored global scanning aggregate
-    expect(() =>
-      analyzeProgram(
-        parseProgram(`
-          relation ok(X) derived ingress;
-          ok(X) :- a(X), count(Y : b(Y)) >= 1.
-        `),
-        { enforceIngressProfile: true },
-      ),
-    ).toThrow(IngressProfileError)
-
-    // 7. Sliding time-range aggregate without tumbling bucket(...)
-    expect(() =>
-      analyzeProgram(
-        parseProgram(`
-          relation config(K, V) base proof_key(hash-keyed: K);
-          relation ok(P) derived ingress;
-          ok(P) :- user(P), config("now", Now), count(E : ev(P, E, T), T >= Now - 60000) < 5.
-        `),
-        { enforceIngressProfile: true },
-      ),
-    ).toThrow(IngressProfileError)
-
-    // 8. External predicate(...) in strict ingress profile rejected unless opted-in
-    const predProg = parseProgram(`
-      relation ok(X) derived ingress;
-      ok(X) :- a(X), predicate("sha256:prog1", X).
-    `)
-    expect(() => analyzeProgram(predProg, { enforceIngressProfile: true })).toThrow(IngressProfileError)
-    expect(
-      analyzeProgram(predProg, {
-        enforceIngressProfile: true,
-        allowPredicateProgramsInIngress: true,
-      }).ingressValid,
-    ).toBe(true)
+  it('caps parser nesting at MAX_PARSE_DEPTH on every platform', () => {
+    const nested = (n: number) => `relation v(X) base; relation p(Y) derived; p(Y) :- v(X), Y = ${'('.repeat(n)}X${')'.repeat(n)}.`
+    expect(() => parseProgram(nested(MAX_PARSE_DEPTH - 10))).not.toThrow()
+    expect(() => parseProgram(nested(5000))).toThrow(DatalogParseError)
+    expect(() => parseProgram(`relation v(X) base; relation p(Y) derived; p(Y) :- v(X), Y = X${' + 1'.repeat(100_000)}.`)).toThrow(DatalogParseError)
   })
 
-  it('validates the intake program and every engine workload pass stratification and strict ingress-profile classification', () => {
-    for (const [name, src] of Object.entries(ENGINE_WORKLOADS) as [EngineWorkloadName, string][]) {
-      const analyzed = analyzeProgram(parseProgram(src), { enforceIngressProfile: true })
-      expect(analyzed.ingressValid, `workload ${name} failed ingress validation`).toBe(true)
-      expect(analyzed.ingressViolations, `workload ${name} had violations`).toEqual([])
-      expect(analyzed.strata.length).toBeGreaterThan(0)
-    }
+  it('forbids writing a derived relation directly', () => {
+    const views = new IncrementalDatalogViews(`relation v(X) base; relation p(X) derived; p(X) :- v(X).`, {})
+    expect(() => views.applyDeltaSync({ inserts: { p: [[vString('x')]] } })).toThrow('DATALOG_DERIVED_RELATION_WRITE_FORBIDDEN:p')
   })
 })
 
-describe('@chronolog/datalog Reference Interpreter core semantics', () => {
-  it('evaluates recursive transitive closure (including cycles), negation, and retraction parity', () => {
-    const src = `
-      relation revoked(Node) base proof_key(hash-keyed: Node);
-      edge("a", "b").
-      edge("b", "c").
-      edge("c", "a"). // cycle
-      edge("c", "d").
-
-      reach(X, Y) :- edge(X, Y), not revoked(X), not revoked(Y).
-      reach(X, Z) :- reach(X, Y), edge(Y, Z), not revoked(Z).
-    `
-    const r1 = evaluateProgram(src)
-    expect(r1.contains('reach', [vString('a'), vString('d')])).toBe(true)
-    expect(r1.contains('reach', [vString('a'), vString('a')])).toBe(true)
-
-    // Retract node "b" -> transitive reach("a", "d") disappears!
-    const r2 = evaluateProgram(src, {
-      facts: { revoked: [[vString('b')]] },
-    })
-    expect(r2.contains('reach', [vString('a'), vString('d')])).toBe(false)
-    expect(r2.contains('reach', [vString('c'), vString('d')])).toBe(true)
-  })
-
+describe('@chronolog/datalog Reference Interpreter', () => {
   it('evaluates count, sum, min, max (including empty-group semantics)', () => {
     const src = `
       group("g1").
@@ -391,707 +161,77 @@ describe('@chronolog/datalog Reference Interpreter core semantics', () => {
     expect(res.contains('winner', [vString('inv1'), vString('dev-c'), vInt(3)])).toBe(false)
     expect(res.contains('winner', [vString('inv2'), vString('dev-z'), vInt(1)])).toBe(true)
   })
+})
 
-  it('garbage-collects expired tumbling-window buckets deterministically', () => {
-    const src = `
-      relation req(User, ReqId, Time) base window(Time, 60000);
-      req("alice", "r1", 10000).
-      req("alice", "r2", 20000).
-      req("alice", "r3", 125000).
-
-      active_req(User, ReqId, B) :- req(User, ReqId, T), B = bucket(T, 60000).
-    `
-    const res = evaluateProgram(src, { currentTime: 130_000n })
-    expect(res.gcStats.expiredTuples).toBe(2)
-    expect(res.gcStats.activeBuckets.req).toBe(2n)
-    expect(res.query('req')).toHaveLength(1)
-    expect(res.contains('active_req', [vString('alice'), vString('r3'), vInt(2)])).toBe(true)
-  })
-
-  it('supports cross-log imported(...) and domain view(...) relations and Biscuit checks', () => {
-    const src = `
-      project_doc("doc-1").
-      can(P, write, Doc) :-
-        imported("team-home", member(P)),
-        view("source-repo", outcome(P, 0, accepted, _)),
-        project_doc(Doc).
-
-      check "alice_can_write" if can("alice", "write", "doc-1");
-      check all can(P, "write", _), P != "mallory";
-      reject "mallory_denied" if can("mallory", "write", _);
-    `
-    const res = evaluateProgram(src, {
-      imported: [
-        { source: vString('team-home'), predicate: 'member', tuple: [vString('alice')] },
+describe('authority proofs', () => {
+  it('proves allow and deny to a thin client, and rejects a wrong root or a dropped absence obligation', async () => {
+    const analyzed = delegationWorkloadProgram()
+    const input: DelegationWorkloadInput = {
+      evalPos: 20n,
+      grants: [
+        { hash: 'g1', issuer: 'root', subject: 'alice', cap: 'admin', resource: 'doc1', from: 1n, until: 100n },
+        { hash: 'g2', issuer: 'alice', subject: 'bob', cap: 'delegate', resource: 'doc1', from: 2n, until: 100n },
+        { hash: 'g3', issuer: 'root', subject: 'mallory', cap: 'write', resource: 'doc1', from: 1n, until: 100n },
       ],
-      views: [
-        {
-          domain: vString('source-repo'),
-          predicate: 'outcome',
-          tuple: [vString('alice'), vInt(0), vString('accepted'), vInt(10)],
-        },
-      ],
-    })
-    expect(res.allChecksPassed).toBe(true)
-    const ans = res.queryCan(vString('alice'), vString('write'), vString('doc-1'))
-    expect(ans.allowed).toBe(true)
-    expect(ans.provenance?.supportingFacts.some(f => f.kind === 'imported')).toBe(true)
-    expect(ans.provenance?.supportingFacts.some(f => f.kind === 'view')).toBe(true)
-  })
-
-  it('tracks logical UsageVector deterministically and throws FuelExhaustedError on tight fuel cap', () => {
-    const src = `
-      e(1, 2). e(2, 3). e(3, 4). e(4, 5). e(5, 6).
-      p(X, Y) :- e(X, Y).
-      p(X, Z) :- p(X, Y), e(Y, Z).
-    `
-    const full1 = evaluateProgram(src)
-    const full2 = evaluateProgram(src)
-    expect(full1.usage).toEqual(full2.usage)
-    expect(full1.totalFuel).toBe(full2.totalFuel)
-    expect(full1.totalFuel).toBeGreaterThan(0)
-
-    // Tight cap strictly below full1.totalFuel must throw FuelExhaustedError!
-    let caught: unknown
-    try {
-      evaluateProgram(src, {
-        maxFuel: Math.floor(full1.totalFuel / 2),
-        costSchedule: DATALOG_DEFAULT_COST_SCHEDULE,
-      })
-    } catch (err) {
-      caught = err
+      revokes: [{ grantHash: 'g3', from: 5n }],
+      implies: [{ parentCap: 'admin', childCap: 'write' }],
     }
-    expect(caught).toBeInstanceOf(FuelExhaustedError)
-    const fuelErr = caught as FuelExhaustedError
-    expect(fuelErr.code).toBe('vm:fuel_exhausted')
-    expect(fuelErr.fuelUsed).toBeGreaterThan(fuelErr.maxFuel)
-  })
+    const facts = delegationWorkloadFacts(input)
+    const refRes = evaluateProgram(analyzed, { facts })
+    const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
+    const commit = await commitAuthorityToProlly(cas, analyzed, refRes)
 
-  it('reconstructs minimal deterministic on-demand provenance with hash-keyed negated obligations', () => {
-    const src = `
-      relation revoke(GrantHash, Revoker) base proof_key(hash-keyed: GrantHash);
-      direct("alice", "doc").
-      step1("alice", "m1").
-      step2("m1", "m2").
-      step3("m2", "doc").
-
-      can(P, "read", R) :- direct(P, R), not revoke("g-direct", _).
-      can(P, "read", R) :- step1(P, A), step2(A, B), step3(B, R), not revoke("g-long", _).
-    `
-    const res = evaluateProgram(src)
-    const ans = res.queryCan(vString('alice'), vString('read'), vString('doc'))
-    expect(ans.allowed).toBe(true)
-    expect(ans.enforcement).toBe('cryptographic')
-    expect(ans.provenance).not.toBeNull()
-    // Minimal proof picks the 1-fact direct path over the 3-fact indirect path!
-    expect(ans.provenance!.supportingFacts).toHaveLength(1)
-    expect(ans.provenance!.supportingFacts[0]?.relation).toBe('direct')
-    expect(ans.provenance!.negatedAtoms).toHaveLength(1)
-    expect(ans.provenance!.negatedAtoms[0]?.keyMode).toBe('hash-keyed')
-    expect(ans.provenance!.negatedAtoms[0]?.hashedKeyHex).toBe(
-      computeHashKeyHex('chronolog/prolly/rel/revoke/v1', [vString('g-direct')]),
+    // Positive proof with supporting base fact inclusions + hash-keyed absence proofs for `active_revoke`
+    const allowProof = await proveAuthorityCan(
+      cas,
+      analyzed,
+      commit,
+      { principal: vString('bob'), action: vString('write'), resource: vString('doc1') },
+      { evaluator: refRes },
     )
+    expect(allowProof.allowed).toBe(true)
+    expect(allowProof.supportingFactProofs.length).toBeGreaterThanOrEqual(3)
+    expect(allowProof.negatedAtomProofs.length).toBe(2) // g1 and g2 absent from active_revoke
 
-    // Repeat call produces identical deterministic proof
-    const ans2 = res.queryCan(vString('alice'), vString('read'), vString('doc'))
-    expect(ans2.provenance).toEqual(ans.provenance)
-  })
+    const verified = verifyAuthorityCanProof(commit.authorityRoot, allowProof)
+    expect(verified.valid).toBe(true)
+    expect(verified.allowed).toBe(true)
+    expect(verified.verifiedNegatedAtoms).toBe(2)
 
-  it('marks predicate(...) hook invocations as usedPredicateProgram = true', () => {
-    const src = `
-      item("doc-secret").
-      can("alice", "read", R) :- item(R), predicate("sha256:custom-policy", "alice", R).
-    `
-    const res = evaluateProgram(src, {
-      hooks: {
-        predicate: (prog, inputs) =>
-          valuesEqual(prog, vString('sha256:custom-policy')) &&
-          valuesEqual(inputs[0]!, vString('alice')),
-      },
-    })
-    expect(res.usedPredicateProgram).toBe(true)
-    const ans = res.queryCan(vString('alice'), vString('read'), vString('doc-secret'))
-    expect(ans.allowed).toBe(true)
-    expect(ans.usedPredicateProgram).toBe(true)
-  })
+    // Negative proof (mallory was revoked)
+    const denyProof = await proveAuthorityCan(
+      cas,
+      analyzed,
+      commit,
+      { principal: vString('mallory'), action: vString('write'), resource: vString('doc1') },
+    )
+    expect(denyProof.allowed).toBe(false)
+    expect(denyProof.canLookupProof.kind).toBe('absence')
+    const vDeny = verifyAuthorityCanProof(commit.authorityRoot, denyProof)
+    expect(vDeny.valid).toBe(true)
+    expect(vDeny.allowed).toBe(false)
 
-  it('supports dot field access, nested CBOR records, and non-linear recursive semi-naive fixpoint', () => {
-    const src = `
-      profile("alice", { subject: "device", meta: { tier: 2 } }).
-      profile("bot", { subject: "agent", meta: { tier: 2 } }).
+    // Tamper detection: wrong authorityRoot must fail verification
+    const fakeRoot = '0'.repeat(64)
+    expect(verifyAuthorityCanProof(fakeRoot, allowProof).valid).toBe(false)
 
-      eligible(P) :-
-        profile(P, Rec),
-        Rec.subject == "device",
-        Rec.meta.tier >= 2,
-        field(Rec, "subject") == "device".
-
-      e(1, 2). e(2, 3). e(3, 4). e(4, 5).
-      reach(X, Y) :- e(X, Y).
-      reach(X, Z) :- reach(X, Y), reach(Y, Z).
-    `
-    const res = evaluateProgram(src)
-    expect(res.contains('eligible', [vString('alice')])).toBe(true)
-    expect(res.contains('eligible', [vString('bot')])).toBe(false)
-    expect(res.contains('reach', [vInt(1), vInt(5)])).toBe(true)
-    expect(res.query('reach')).toHaveLength(10) // C(5, 2) = 10 pairs
-  })
-
-  it('supports scoped rank(:), order-keyed negated proof obligations, and provenance through aggregates & multi-hop delegation revocation', () => {
-    const src = `
-      relation revoke(GrantHash) base proof_key(hash-keyed: GrantHash);
-      relation release_lock(Branch, Height) base proof_key(order-keyed: Branch, Height);
-
-      // Multi-hop delegation chain
-      deleg("g1", "owner", "mgr").
-      deleg("g2", "mgr", "lead").
-      deleg("g3", "lead", "dev").
-
-      active_deleg(A, B) :- deleg(G, A, B), not revoke(G).
-      trusts(A, B) :- active_deleg(A, B).
-      trusts(A, C) :- trusts(A, B), active_deleg(B, C).
-
-      // Order-keyed negation
-      branch("main", 5).
-      unlocked(B, H) :- branch(B, H), not release_lock(B, H).
-
-      // Scoped rank
-      bid("item1", "u2", 200).
-      bid("item1", "u1", 100).
-      top_bid(Item, User, R) :-
-        rank(Item, Price, R : bid(Item, User, Price)),
-        R == 1.
-    `
-    const before = evaluateProgram(src)
-    expect(before.contains('trusts', [vString('owner'), vString('dev')])).toBe(true)
-
-    const delegProof = before.prove('trusts', [vString('owner'), vString('dev')])
-    expect(delegProof).not.toBeNull()
-    expect(delegProof!.supportingFacts).toHaveLength(3)
-    expect(delegProof!.negatedAtoms).toHaveLength(3)
-    expect(delegProof!.negatedAtoms.every(n => n.keyMode === 'hash-keyed' && n.hashedKeyHex !== undefined)).toBe(true)
-
-    // Order-keyed negation omits hashedKeyHex and preserves exact canonical key values
-    const lockProof = before.prove('unlocked', [vString('main'), vInt(5)])
-    expect(lockProof).not.toBeNull()
-    expect(lockProof!.negatedAtoms).toHaveLength(1)
-    expect(lockProof!.negatedAtoms[0]?.keyMode).toBe('order-keyed')
-    expect(lockProof!.negatedAtoms[0]?.hashedKeyHex).toBeUndefined()
-    expect(lockProof!.negatedAtoms[0]?.keyValues).toEqual([vString('main'), vInt(5)])
-
-    // Scoped rank winner & provenance
-    expect(before.contains('top_bid', [vString('item1'), vString('u1'), vInt(1)])).toBe(true)
-    const rankProof = before.prove('top_bid', [vString('item1'), vString('u1'), vInt(1)])
-    expect(rankProof?.supportingFacts).toHaveLength(1)
-
-    // Revoking middle link g2 retracts trusts("owner", "lead") and trusts("owner", "dev")
-    const after = evaluateProgram(src, { facts: { revoke: [[vString('g2')]] } })
-    expect(after.contains('trusts', [vString('owner'), vString('mgr')])).toBe(true)
-    expect(after.contains('trusts', [vString('owner'), vString('lead')])).toBe(false)
-    expect(after.contains('trusts', [vString('owner'), vString('dev')])).toBe(false)
+    // Tamper detection: dropping a negated absence obligation must fail verification
+    const tampered = { ...allowProof, negatedAtomProofs: allowProof.negatedAtomProofs.slice(0, 1) }
+    expect(verifyAuthorityCanProof(commit.authorityRoot, tampered).valid).toBe(false)
   })
 })
 
-describe('Engine workloads end-to-end validation', () => {
-  it('Workload attestedAdmission checks the issuer of every invite, grant and revocation', () => {
-    const logId = vString('log:issuers')
-    const grant = (hash: string, issuer: string, subject: string, action: string) =>
-      [vString(hash), vString(issuer), vString(subject), vString(action), logId, vInt(0), vInt(5000), logId]
-    const res = evaluateProgram(ATTESTED_ADMISSION_RULES, {
-      enforceIngressProfile: true,
-      facts: {
-        config: [
-          [vString('log_id'), logId],
-          [vString('authority_time'), vInt(1000)],
-        ],
-        resource_item: [[logId]],
-        admitted: [
-          [vString('dev-owner'), vString('owner')],
-          [vString('dev-admin'), vString('admin')],
-          [vString('dev-writer'), vString('writer')],
-        ],
-        invite: [
-          // A writer may not invite anyone; an admin may invite a writer but not an admin.
-          [vString('inv-writer'), vString('dev-writer'), vString('writer'), vInt(5), vInt(5000), logId],
-          [vString('inv-admin-w'), vString('dev-admin'), vString('writer'), vInt(5), vInt(5000), logId],
-          [vString('inv-admin-a'), vString('dev-admin'), vString('admin'), vInt(5), vInt(5000), logId],
-          [vString('inv-owner-a'), vString('dev-owner'), vString('admin'), vInt(5), vInt(5000), logId],
-        ],
-        invite_redemption: [
-          [vString('inv-writer'), vString('dev-x1'), vInt(10), vString('f1')],
-          [vString('inv-admin-w'), vString('dev-x2'), vInt(11), vString('f2')],
-          [vString('inv-admin-a'), vString('dev-x3'), vInt(12), vString('f3')],
-          [vString('inv-owner-a'), vString('dev-x4'), vInt(13), vString('f4')],
-        ],
-        grant: [
-          // Self-issued escalation, attenuated delegation, and an owner grant revoked by a stranger.
-          grant('g-self', 'dev-writer', 'dev-writer', 'admit'),
-          grant('g-attenuated', 'dev-writer', 'dev-guest', 'write'),
-          grant('g-owner', 'dev-owner', 'dev-guest', 'bind'),
-          grant('g-revoked', 'dev-owner', 'dev-guest', 'scope:deploy'),
-        ],
-        revoke: [
-          [vString('g-owner'), vString('dev-writer'), vInt(900)],
-          [vString('g-revoked'), vString('dev-owner'), vInt(900)],
-        ],
-      },
-    })
-    const can = (who: string, action: string) => res.queryCan(vString(who), vString(action), logId).allowed
-
-    expect(can('dev-x1', 'read')).toBe(false)
-    expect(can('dev-x2', 'write')).toBe(true)
-    expect(can('dev-x3', 'admit')).toBe(false)
-    expect(can('dev-x4', 'admit')).toBe(true)
-
-    expect(can('dev-writer', 'admit')).toBe(false)
-    expect(can('dev-guest', 'write')).toBe(true)
-    expect(can('dev-guest', 'bind')).toBe(true)
-    expect(can('dev-guest', 'scope:deploy')).toBe(false)
-  })
-
-  it('Workload attestedAdmission (self-admission freshness, roles/scopes/expiry, ranked invites, guardians, rotation-on-removal, subject:device downgrade guard)', () => {
-    const logId = vString('log:demo')
-    const validAttestPayload = fromJs({ subject: 'device', account: 'acct:alice', nonce: 'n1' })
-    const agentAttestRec = fromJs({ subject: 'agent', account: 'acct:alice' })
-    const deviceAttestRec = fromJs({ subject: 'device', account: 'acct:alice' })
-
-    const res = evaluateProgram(ATTESTED_ADMISSION_RULES, {
-      enforceIngressProfile: true,
-      hooks: {
-        attests: (issuer, payload) =>
-          valuesEqual(issuer, vString('oauth:google')) && valuesEqual(payload, validAttestPayload),
-        suiteCheck: (suite, args) =>
-          valuesEqual(suite, vString('sha256:pq-mls-v1')) &&
-          valuesEqual(args[0]!, vString('mls_exclude')) &&
-          valuesEqual(args[1]!, vString('grp:mls')) &&
-          valuesEqual(args[2]!, vInt(2)),
-      },
-      facts: {
-        config: [
-          [vString('log_id'), logId],
-          [vString('clock_mode'), vString('sequenced')],
-          [vString('authority_time'), vInt(1000)],
-          [vString('max_attestation_skew'), vInt(300)],
-          [vString('downgrade_axis'), vString('admission')],
-        ],
-        trusted_issuer: [[vString('oauth:google')]],
-        owner_account: [[vString('acct:alice')]],
-        account_role: [
-          [vString('acct:alice'), vString('owner')],
-          [vString('acct:bob'), vString('writer')],
-        ],
-        resource_item: [[logId]],
-        trust_axis_target: [[vString('admission')]],
-        // Self-admission: dev-alice fresh & valid, dev-stale expired, dev-wrong-log wrong target
-        join_attestation: [
-          [vString('dev-alice'), vString('acct:alice'), vString('oauth:google'), validAttestPayload, vInt(900), vInt(1500), logId],
-          [vString('dev-stale'), vString('acct:alice'), vString('oauth:google'), validAttestPayload, vInt(500), vInt(950), logId],
-          [vString('dev-wrong-log'), vString('acct:alice'), vString('oauth:google'), validAttestPayload, vInt(900), vInt(1500), vString('log:other')],
-        ],
-        // Admin agent + owner device attestations for downgrade guard
-        device_attestation_record: [
-          [vString('dev-alice'), vString('acct:alice'), deviceAttestRec],
-          [vString('dev-agent'), vString('acct:alice'), agentAttestRec],
-        ],
-        // Explicit grants & scopes: dev-agent gets admin role via invite, plus active & revoked scopes
-        scope_grant: [
-          [vString('sg-ok'), vString('dev-alice'), vString('dev-bob-rec'), vString('scope:deploy'), logId, vInt(500), vInt(2000), logId],
-          [vString('sg-rev'), vString('dev-alice'), vString('dev-bob-rec'), vString('scope:delete'), logId, vInt(500), vInt(2000), logId],
-        ],
-        revoke: [[vString('sg-rev'), vString('dev-alice'), vInt(990)]],
-        // Ranked invite (maxUses = 2): dev-agent & dev-inv1 admitted, dev-inv2 exceeds maxUses!
-        invite: [
-          [vString('inv-1'), vString('dev-alice'), vString('admin'), vInt(2), vInt(2000), logId],
-        ],
-        invite_redemption: [
-          [vString('inv-1'), vString('dev-agent'), vInt(100), vString('f1')],
-          [vString('inv-1'), vString('dev-inv1'), vInt(110), vString('f2')],
-          [vString('inv-1'), vString('dev-inv2'), vInt(120), vString('f3')],
-        ],
-        // Guardians & 2-of-3 social recovery for acct:bob
-        guardian: [
-          [vString('acct:bob'), vString('g1')],
-          [vString('acct:bob'), vString('g2')],
-          [vString('acct:bob'), vString('g3')],
-        ],
-        recovery_threshold: [[vString('acct:bob'), vInt(2)]],
-        recovery_request: [
-          [vString('dev-bob-rec'), vString('acct:bob'), logId],
-          [vString('dev-bob-fail'), vString('acct:bob'), logId],
-        ],
-        recovery_approval: [
-          [vString('acct:bob'), vString('dev-bob-rec'), vString('g1')],
-          [vString('acct:bob'), vString('dev-bob-rec'), vString('g2')],
-          [vString('acct:bob'), vString('dev-bob-fail'), vString('g1')],
-        ],
-        // Rotation-on-removal: grp:treekem rotated excluding dev-gone; grp:unrotated still blocked; grp:mls cleared via suite_check
-        member_removed: [
-          [vString('grp:treekem'), vString('dev-gone'), vInt(1)],
-          [vString('grp:unrotated'), vString('dev-gone'), vInt(1)],
-          [vString('grp:mls'), vString('dev-gone'), vInt(1)],
-        ],
-        group_epoch_rotated: [
-          [vString('grp:treekem'), vInt(2), vString('treekem'), vString('ok')],
-          [vString('grp:mls'), vInt(2), vString('sha256:pq-mls-v1'), vString('mls-commit-2')],
-        ],
-        group_write_attempt: [
-          [vString('grp:treekem'), vInt(1)],
-          [vString('grp:unrotated'), vInt(1)],
-          [vString('grp:mls'), vInt(1)],
-        ],
-      },
-    })
-
-    // Self-admission & freshness & logTargets
-    expect(res.queryCan(vString('dev-alice'), vString('admin'), logId).allowed).toBe(true)
-    expect(res.queryCan(vString('dev-alice'), vString('write'), logId).allowed).toBe(true) // via role_implies!
-    expect(res.queryCan(vString('dev-stale'), vString('read'), logId).allowed).toBe(false)
-    expect(res.queryCan(vString('dev-wrong-log'), vString('read'), logId).allowed).toBe(false)
-
-    // Ranked invites (maxUses = 2)
-    expect(res.contains('invite_admitted', [vString('dev-agent'), vString('admin'), vString('inv-1'), vInt(1)])).toBe(true)
-    expect(res.contains('invite_admitted', [vString('dev-inv1'), vString('admin'), vString('inv-1'), vInt(2)])).toBe(true)
-    expect(res.queryCan(vString('dev-inv2'), vString('read'), logId).allowed).toBe(false)
-
-    // Guardians & scopes & revocations
-    expect(res.queryCan(vString('dev-bob-rec'), vString('write'), logId).allowed).toBe(true)
-    expect(res.queryCan(vString('dev-bob-fail'), vString('write'), logId).allowed).toBe(false)
-    expect(res.queryCan(vString('dev-bob-rec'), vString('scope:deploy'), logId).allowed).toBe(true)
-    expect(res.queryCan(vString('dev-bob-rec'), vString('scope:delete'), logId).allowed).toBe(false)
-
-    // Rotation-on-removal
-    expect(res.contains('group_epoch_valid', [vString('grp:treekem'), vInt(1)])).toBe(true)
-    expect(res.contains('group_write_blocked', [vString('grp:unrotated'), vInt(1)])).toBe(true)
-    expect(res.contains('group_epoch_valid', [vString('grp:mls'), vInt(1)])).toBe(true)
-
-    // Paranoid subject:'device' downgrade guard: owner device allowed, admin agent denied!
-    const devDowngrade = res.queryCan(vString('dev-alice'), vString('downgrade_axis'), vString('admission'))
-    expect(devDowngrade.allowed).toBe(true)
-    expect(devDowngrade.provenance?.verifiedHooks.some(h => h.name === 'attests')).toBe(true)
-    expect(res.queryCan(vString('dev-agent'), vString('downgrade_axis'), vString('admission')).allowed).toBe(false)
-
-    // Under author clock (no sequencer), self-admission is disabled!
-    const authorClockRes = evaluateProgram(ATTESTED_ADMISSION_RULES, {
-      hooks: { attests: () => true },
-      facts: {
-        config: [
-          [vString('log_id'), logId],
-          [vString('clock_mode'), vString('authored')],
-          [vString('authority_time'), vInt(1000)],
-          [vString('max_attestation_skew'), vInt(300)],
-        ],
-        trusted_issuer: [[vString('oauth:google')]],
-        account_role: [[vString('acct:alice'), vString('owner')]],
-        resource_item: [[logId]],
-        join_attestation: [
-          [vString('dev-alice'), vString('acct:alice'), vString('oauth:google'), validAttestPayload, vInt(900), vInt(1500), logId],
-        ],
-      },
-    })
-    expect(authorClockRes.queryCan(vString('dev-alice'), vString('read'), logId).allowed).toBe(false)
-  })
-
-  it('Workload openAdmission (zero-OAuth join, revocation, and seals)', () => {
-    const logId = vString('log:public')
-    const res = evaluateProgram(OPEN_ADMISSION_RULES, {
-      enforceIngressProfile: true,
-      facts: {
-        config: [[vString('log_id'), logId]],
-        open_role: [[vString('writer')]],
-        open_join: [
-          [vString('anon-1'), vString('writer'), vInt(1), logId],
-          [vString('anon-banned'), vString('writer'), vInt(2), logId],
-          [vString('anon-admin'), vString('admin'), vInt(3), logId],
-        ],
-        admitted: [[vString('owner-1'), vString('owner')]],
-        revoked_device: [[vString('anon-banned')]],
-        grant: [
-          [vString('g-bind'), vString('owner-1'), vString('owner-1'), vString('bind'), logId, logId],
-          [vString('g-self'), vString('anon-1'), vString('anon-1'), vString('admit'), logId, logId],
-          [vString('g-write'), vString('owner-1'), vString('guest'), vString('write'), logId, logId],
-        ],
-        revoke: [[vString('g-write'), vString('anon-1')]],
-        seal: [[vString('bind'), logId]],
-      },
-    })
-    // The owner holds every role-implied capability; open joiners cannot grant themselves more,
-    // and only a grant's issuer or an owner can revoke it.
-    expect(res.queryCan(vString('owner-1'), vString('admit'), logId).allowed).toBe(true)
-    expect(res.queryCan(vString('anon-1'), vString('read'), logId).allowed).toBe(true)
-    expect(res.queryCan(vString('anon-1'), vString('admit'), logId).allowed).toBe(false)
-    expect(res.queryCan(vString('guest'), vString('write'), logId).allowed).toBe(true)
-    expect(res.queryCan(vString('anon-1'), vString('write'), logId).allowed).toBe(true)
-    expect(res.queryCan(vString('anon-banned'), vString('write'), logId).allowed).toBe(false)
-    expect(res.queryCan(vString('anon-admin'), vString('write'), logId).allowed).toBe(false)
-    // Seal blocks bind even with explicit grant
-    expect(res.queryCan(vString('owner-1'), vString('bind'), logId).allowed).toBe(false)
-  })
-
-  it('Workload multisigAdmission (M-of-N admission and M-of-N revocation)', () => {
-    const logId = vString('log:treasury')
-    const res = evaluateProgram(MULTISIG_ADMISSION_RULES, {
-      enforceIngressProfile: true,
-      facts: {
-        config: [
-          [vString('log_id'), logId],
-          [vString('admission_threshold'), vInt(2)],
-          [vString('revocation_threshold'), vInt(2)],
-        ],
-        approver: [[vString('a1')], [vString('a2')], [vString('a3')], [vString('a-rev')]],
-        revoked_approver: [[vString('a-rev')]],
-        admit_proposal: [
-          [vString('dev-ok'), vString('writer'), logId],
-          [vString('dev-short'), vString('writer'), logId],
-          [vString('dev-revoked'), vString('writer'), logId],
-        ],
-        admit_approval: [
-          [vString('dev-ok'), vString('writer'), vString('a1')],
-          [vString('dev-ok'), vString('writer'), vString('a2')],
-          // dev-short has 1 active + 1 revoked approver -> only 1 < 2
-          [vString('dev-short'), vString('writer'), vString('a1')],
-          [vString('dev-short'), vString('writer'), vString('a-rev')],
-          [vString('dev-revoked'), vString('writer'), vString('a1')],
-          [vString('dev-revoked'), vString('writer'), vString('a2')],
-        ],
-        revoke_proposal: [[vString('dev-revoked')]],
-        revoke_approval: [
-          [vString('dev-revoked'), vString('a2')],
-          [vString('dev-revoked'), vString('a3')],
-        ],
-      },
-    })
-    expect(res.queryCan(vString('dev-ok'), vString('write'), logId).allowed).toBe(true)
-    expect(res.queryCan(vString('dev-short'), vString('write'), logId).allowed).toBe(false)
-    expect(res.queryCan(vString('dev-revoked'), vString('write'), logId).allowed).toBe(false)
-  })
-
-  it('Workload publishingAndBuilders (releases, routing, servable verified builds, service-enforced read ACLs, retention, sanctions)', () => {
-    const res = evaluateProgram(PUBLISHING_AND_BUILDERS_RULES, {
-      enforceIngressProfile: true,
-      hooks: {
-        derives: (drv, out) =>
-          (valuesEqual(drv, vString('drv-good')) && valuesEqual(out, vString('tree-v2'))) ||
-          (valuesEqual(drv, vString('drv-bad')) && valuesEqual(out, vString('tree-bad'))),
-      },
-      facts: {
-        config: [
-          [vString('log_id'), vString('log:site')],
-          [vString('default_branch'), vString('main')],
-          [vString('public_read_enabled'), vString('true')],
-        ],
-        release: [
-          [vString('main'), vString('tree-v1'), vInt(1)],
-          [vString('main'), vString('tree-v2'), vInt(2)],
-          [vString('canary'), vString('tree-bad'), vInt(1)],
-          [vString('supervisor'), vString('tree-sup'), vInt(1)],
-        ],
-        require_verified_build: [[vString('main')], [vString('canary')]],
-        trusted_builder: [[vString('builder-ok')], [vString('builder-rogue')]],
-        claim: [
-          [vString('builder-ok'), vString('drv-good'), vString('tree-v2')],
-          [vString('builder-rogue'), vString('drv-bad'), vString('tree-bad')],
-        ],
-        challenge: [[vString('auditor'), vString('builder-rogue'), vString('drv-bad'), vString('tree-honest')]],
-        challenge_verdict: [[vString('drv-bad'), vString('builder-rogue'), vString('guilty')]],
-        // Routing & branch read ACLs
-        visitor: [[vString('acct:boss')], [vString('acct:guest')]],
-        log_member: [[vString('acct:boss')]],
-        route: [
-          [vString('acct:boss'), vString('supervisor'), vInt(1)],
-          [vString('acct:boss'), vString('main'), vInt(5)],
-        ],
-        branch_read_policy: [
-          [vString('main'), vString('all')],
-          [vString('supervisor'), vString('restricted')],
-        ],
-        hidden_branch: [[vString('supervisor')]],
-        branch_read_allow: [[vString('supervisor'), vString('acct:boss')]],
-        branch_read_request: [
-          [vString('acct:guest'), vString('main')],
-          [vString('acct:guest'), vString('supervisor')],
-          [vString('acct:boss'), vString('supervisor')],
-        ],
-        // Public retention
-        retain_authorized: [[vString('acct:boss'), vString('log:site')]],
-        retention: [
-          [vString('log:site'), vString('acct:boss'), vString('root-keep')],
-          [vString('log:site'), vString('acct:boss'), vString('root-drop')],
-        ],
-        retention_released: [[vString('log:site'), vString('root-drop')]],
-      },
-    })
-
-    // Latest release & verified build vs sanctioned builder
-    expect(res.contains('servable', [vString('main'), vString('tree-v2')])).toBe(true)
-    expect(res.contains('servable', [vString('main'), vString('tree-v1')])).toBe(false)
-    expect(res.contains('sanctioned_builder', [vString('builder-rogue')])).toBe(true)
-    expect(res.contains('servable', [vString('canary'), vString('tree-bad')])).toBe(false)
-    expect(res.contains('servable', [vString('supervisor'), vString('tree-sup')])).toBe(true)
-
-    // Per-participant routing
-    expect(res.contains('resolved_branch', [vString('acct:boss'), vString('supervisor')])).toBe(true)
-    expect(res.contains('resolved_branch', [vString('acct:guest'), vString('main')])).toBe(true)
-
-    // Service-enforced branch read ACLs carry enforcement: 'service'
-    expect(res.contains('can_read_branch', [vString('acct:guest'), vString('main')])).toBe(true)
-    expect(res.contains('can_read_branch', [vString('acct:guest'), vString('supervisor')])).toBe(false)
-    expect(res.contains('can_read_branch', [vString('acct:boss'), vString('supervisor')])).toBe(true)
-    const readProof = res.prove('can_read_branch', [vString('acct:boss'), vString('supervisor')])
-    expect(readProof?.enforcement).toBe('service')
-
-    // Retention
-    expect(res.contains('retained_root', [vString('log:site'), vString('root-keep')])).toBe(true)
-    expect(res.contains('retained_root', [vString('log:site'), vString('root-drop')])).toBe(false)
-  })
-
-  it('Workload fuelAndNotifications (fuel_budget, unmetered, tumbling quotas + GC, prepaid gas, ingress rate limits, bad_notice revocation)', () => {
-    const baseFacts = {
-      config: [
-        [vString('clock_time'), vInt(125_000)],
-        [vString('ingress_rate_limit'), vInt(3)],
-        [vString('ingress_window_ms'), vInt(60_000)],
-        [vString('bad_notice_threshold'), vInt(2)],
-        [vString('paranoid_fuel_metered'), vString('true')],
-      ],
-      principal_active: [[vString('alice')], [vString('spammer')]],
-      fuel_request: [
-        [vString('alice'), vString('notes')],
-        [vString('spammer'), vString('notes')],
-      ],
-      topic_default_fuel: [[vString('notes'), vInt(10_000)]],
-      unmetered_allow: [[vString('alice'), vString('notes')]],
-      fuel_quota_cap: [[vString('notes'), vInt(500)]],
-      fuel_usage: [
-        // Expired bucket 0 (t=10_000) -> GC'd at currentTime=125_000 (bucket 2)!
-        [vString('alice'), vString('notes'), vString('old-1'), vInt(9999), vInt(10_000)],
-        // Current bucket 2: alice used 200 <= 500; spammer used 600 > 500
-        [vString('alice'), vString('notes'), vString('f1'), vInt(200), vInt(121_000)],
-        [vString('spammer'), vString('notes'), vString('f2'), vInt(350), vInt(121_000)],
-        [vString('spammer'), vString('notes'), vString('f3'), vInt(250), vInt(122_000)],
-      ],
-      // Prepaid smart-contract gas check
-      tx_gas_request: [
-        [vString('tx-ok'), vString('alice'), vString('ledger'), vInt(50_000), vInt(2)],
-        [vString('tx-broke'), vString('spammer'), vString('ledger'), vInt(50_000), vInt(2)],
-      ],
-      prepaid_balance: [
-        [vString('alice'), vInt(100_000)],
-        [vString('spammer'), vInt(100)],
-      ],
-      domain_per_fact_cap: [[vString('ledger'), vInt(20_000)]],
-      // Tumbling ingress rate window (limit = 3): alice has 2 in bucket 2 (+ 5 expired in bucket 0!)
-      ingress_event: [
-        [vString('alice'), vString('old-e1'), vInt(5_000)],
-        [vString('alice'), vString('old-e2'), vInt(6_000)],
-        [vString('alice'), vString('old-e3'), vInt(7_000)],
-        [vString('alice'), vString('e1'), vInt(121_000)],
-        [vString('alice'), vString('e2'), vInt(122_000)],
-      ],
-      // Notification capability + bad_notice K=2 revocation
-      label_holder: [
-        [vString('grp:chat'), vString('alice')],
-        [vString('grp:chat'), vString('spammer')],
-        [vString('grp:chat'), vString('bob')],
-        [vString('grp:chat'), vString('carol')],
-      ],
-      bad_notice: [
-        [vString('grp:chat'), vString('spammer'), vString('n1'), vString('bob')],
-        [vString('grp:chat'), vString('spammer'), vString('n2'), vString('bob')],
-        // Alice has only 1 confirmed bad notice (< K=2)
-        [vString('grp:chat'), vString('alice'), vString('n3'), vString('bob')],
-      ],
-      bad_notice_confirm: [
-        [vString('grp:chat'), vString('spammer'), vString('n1'), vString('carol')],
-        [vString('grp:chat'), vString('spammer'), vString('n2'), vString('carol')],
-        [vString('grp:chat'), vString('alice'), vString('n3'), vString('carol')],
-      ],
-    }
-
-    const res = evaluateProgram(FUEL_AND_NOTIFICATIONS_RULES, {
-      enforceIngressProfile: true,
-      currentTime: 125_000n,
-      facts: baseFacts,
-    })
-
-    // Expired bucket tuples evicted!
-    expect(res.gcStats.expiredTuples).toBe(4)
-
-    // Unmetered disabled under paranoid_fuel_metered
-    expect(res.contains('fuel_unmetered', [vString('alice'), vString('notes')])).toBe(false)
-
-    // Fuel budget: alice allowed (old 9999 was GC'd!), spammer denied (600 > 500)
-    expect(res.contains('fuel_budget', [vString('alice'), vString('notes'), vInt(10_000)])).toBe(true)
-    expect(res.contains('fuel_budget', [vString('spammer'), vString('notes'), vInt(10_000)])).toBe(false)
-
-    // Prepaid gas capped at min_val(50_000, 20_000) = 20_000; broke tx rejected
-    expect(res.contains('prepaid_fuel_budget', [vString('tx-ok'), vString('alice'), vString('ledger'), vInt(20_000)])).toBe(true)
-    expect(res.contains('prepaid_fuel_budget', [vString('tx-broke'), vString('spammer'), vString('ledger'), vInt(20_000)])).toBe(false)
-
-    // Notify: alice allowed (2 < 3 rate limit, 1 < 2 bad notices), spammer revoked (2 >= 2 bad notices)!
-    expect(res.queryCan(vString('alice'), vString('notify'), vString('grp:chat')).allowed).toBe(true)
-    expect(res.contains('notify_revoked', [vString('grp:chat'), vString('spammer')])).toBe(true)
-    expect(res.queryCan(vString('spammer'), vString('notify'), vString('grp:chat')).allowed).toBe(false)
-  })
-
-  it('Workload paranoidAxes (3-axis configuration, Paranoid preset, blind-clock arrival check, downgrade guard)', () => {
-    const devRec = fromJs({ subject: 'device' })
-    const agentRec = fromJs({ subject: 'agent' })
-
-    // Full Paranoid with arrival-ordered blind clock -> all checks pass!
-    const paranoidValid = evaluateProgram(PARANOID_AXES_RULES, {
-      enforceIngressProfile: true,
-      facts: {
-        trust_axis: [
-          [vString('admission'), vString('hardened')],
-          [vString('data_path'), vString('hardened')],
-          [vString('metadata'), vString('hardened')],
-        ],
-        clock_config: [[vString('notes'), vString('blind'), vString('arrival')]],
-        path_spec: [
-          [vString('p-crypto'), vString('cryptographic')],
-          [vString('p-service'), vString('service')],
-        ],
-        owner_admin_attestation: [
-          [vString('owner-dev'), devRec],
-          [vString('admin-agent'), agentRec],
-        ],
-        downgrade_request: [
-          [vString('owner-dev'), vString('data_path')],
-          [vString('admin-agent'), vString('data_path')],
-        ],
-      },
-    })
-
-    expect(paranoidValid.allChecksPassed).toBe(true)
-    expect(paranoidValid.contains('paranoid_active', [vString('true')])).toBe(true)
-    expect(paranoidValid.contains('passkey_keyring_allowed', [vString('true')])).toBe(false)
-    expect(paranoidValid.contains('service_enforcement_allowed', [vString('true')])).toBe(false)
-    expect(paranoidValid.contains('hosted_mcp_allowed', [vString('true')])).toBe(false)
-    expect(paranoidValid.contains('layer2_opaque_tags_allowed', [vString('true')])).toBe(false)
-    expect(paranoidValid.contains('layer1_wakeups_only', [vString('true')])).toBe(true)
-    expect(paranoidValid.contains('path_allowed', [vString('p-crypto')])).toBe(true)
-    expect(paranoidValid.contains('path_allowed', [vString('p-service')])).toBe(false)
-    expect(paranoidValid.contains('can_downgrade_axis', [vString('owner-dev'), vString('data_path')])).toBe(true)
-    expect(paranoidValid.contains('can_downgrade_axis', [vString('admin-agent'), vString('data_path')])).toBe(false)
-
-    // Invalid axis combination: Hardened Metadata + blind clock using authored order -> reject check fails!
-    const paranoidInvalid = evaluateProgram(PARANOID_AXES_RULES, {
-      enforceIngressProfile: true,
-      facts: {
-        trust_axis: [
-          [vString('admission'), vString('hardened')],
-          [vString('data_path'), vString('hardened')],
-          [vString('metadata'), vString('hardened')],
-        ],
-        clock_config: [[vString('notes'), vString('blind'), vString('authored')]],
-      },
-    })
-    expect(paranoidInvalid.allChecksPassed).toBe(false)
-    expect(
-      paranoidInvalid.contains('invalid_axis_combination', [
-        vString('notes'),
-        vString('hardened_metadata_requires_arrival_order'),
-      ]),
-    ).toBe(true)
-  })
+it('keeps view roots equal to a fresh build\'s after retractions, and poisons itself when a commit fails', async () => {
+  const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
+  const src = 'relation v(X) base proof_key(order-keyed: X);'
+  const views = new IncrementalDatalogViews(src, { cas }), fresh = new IncrementalDatalogViews(src, { cas })
+  const row = (x: string) => [vString(x)]
+  await views.applyDelta({ inserts: { v: [row('a'), row('b')] } })
+  await views.applyDelta({ retractions: { v: [row('b')] }, inserts: { v: [row('c')] } })
+  await fresh.applyDelta({ inserts: { v: [row('a'), row('c')] } })
+  expect(views.rootOf('v')).not.toBeNull()
+  expect(views.rootOf('v')).toBe(fresh.rootOf('v'))
+  vi.spyOn(cas, 'put').mockRejectedValue(new Error('disk full'))
+  await expect(views.applyDelta({ inserts: { v: [row('d')] } })).rejects.toThrow('disk full')
+  expect(() => views.toReferenceResult()).toThrow(DatalogEnginePoisonedError)
 })

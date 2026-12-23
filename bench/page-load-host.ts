@@ -5,9 +5,9 @@
  *
  *   pnpm tsx bench/page-load-host.ts [--port 0] [--delay-ms 0]
  *
- * Prints one line, `READY <port> <anchorKeyHex>`, once it serves. `--delay-ms` holds each answer
+ * Prints one line, `READY <port> <voterKeyHex>`, once it serves. `--delay-ms` holds each answer
  * that long (a round trip to an edge, say). `GET /control/counters` answers the service's perf
- * counters; `POST /control/anchor` anchors every log it holds now.
+ * counters; `POST /control/vote` votes on every log it holds now.
  */
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http'
 import { DatabaseSync } from 'node:sqlite'
@@ -33,7 +33,7 @@ const store = createSqlLogStorage({
   all: (sql, params) => db.prepare(sql).all(...(params as never[])) as Record<string, unknown>[],
   transaction: fn => { db.exec('BEGIN'); try { const r = fn(); db.exec('COMMIT'); return r } catch (e) { db.exec('ROLLBACK'); throw e } },
 })
-const opened = openLogServiceHost({ identity: createLogIdentity(), store })
+const opened = openLogServiceHost({ origins: at => new URL(at).hostname === '127.0.0.1', identity: createLogIdentity(), store })
 const host = opened.service
 const handler = createLogServiceHandler(opened, { prefix: '/log' })
 
@@ -51,9 +51,9 @@ async function serve(req: IncomingMessage, res: ServerResponse): Promise<void> {
     return
   }
   if (req.url === '/control/reset') { resetPerfCounters(); res.writeHead(204).end(); return }
-  if (req.url === '/control/anchor') {
-    const anchored = await host.anchor()
-    res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify({ anchored: anchored.length }))
+  if (req.url === '/control/vote') {
+    const votes = await host.vote()
+    res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify({ votes: votes.length }))
     return
   }
   const headers = new Headers()
@@ -76,5 +76,5 @@ server.keepAliveTimeout = 60_000
 server.listen(Number(arg('port') ?? 0), '127.0.0.1', () => {
   const address = server.address()
   const port = typeof address === 'object' && address !== null ? address.port : 0
-  console.log(`READY ${port} ${host.info().anchorKeyHex}`)
+  console.log(`READY ${port} ${host.info().voterKeyHex}`)
 })

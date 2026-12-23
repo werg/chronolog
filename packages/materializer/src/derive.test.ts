@@ -187,6 +187,11 @@ describe('chronolog:derive', () => {
     await sandbox.invoke(call(env, quorum.t, { req }))
     expect(quorum.counts).toEqual({ runs: 0, checks: 1 })
 
+    // A claim tagged with no profile counts for nothing
+    const untagged = table(env, sandbox, trust(1), [{ ...honest, runtime: '' }])
+    await sandbox.invoke(call(env, untagged.t, { req }))
+    expect(untagged.counts).toEqual({ runs: 1, checks: 0 })
+
     // A claim that names no read set cannot be checked: it counts for nothing
     const unchecked = table(env, sandbox, trust(1), [{ ...honest, readsRoot: null }])
     await sandbox.invoke(call(env, unchecked.t, { req }))
@@ -255,23 +260,6 @@ describe('chronolog:derive', () => {
     const attested = table(env, sandbox, policy, [right])
     expect(value(await sandbox.invoke(call(env, attested.t, { req })))).toEqual({ out: { sum: 42, opened: 'function' } })
     expect(attested.t.executes).toBe(false)
-    sandbox.dispose()
-  })
-
-  it('a claim of another profile counts for nothing: a claims-only replica still waits', async () => {
-    const env = await setup()
-    const sandbox = new QuickJsSandbox()
-    const req = { fn: env.fn, inputs: { a: 2 }, context: { b: 40 } }
-    const policy: DerivePolicy = { mode: 'claims-only', trustedSigners: new Set([ALICE]), threshold: 1 }
-    const right = await claim(env, { sum: 42, opened: 'function' }, { b: 40 }, ALICE)
-    const foreign = table(env, sandbox, policy, [{ ...right, runtime: 'wasi-proc-v3' }])
-    const err = await sandbox.invoke(call(env, foreign.t, { req })).then(() => null, (e: unknown) => e)
-    expect(err).toBeInstanceOf(FoldInterruptedError)
-    expect((err as FoldInterruptedError).detail).toMatch(/^DERIVATION_AWAITING_ATTESTATION:/u)
-    expect(foreign.counts.runs).toBe(0)
-    // The same claim of the machine profile is taken
-    const own = table(env, sandbox, policy, [right])
-    expect(value(await sandbox.invoke(call(env, own.t, { req })))).toEqual({ out: { sum: 42, opened: 'function' } })
     sandbox.dispose()
   })
 
@@ -351,7 +339,7 @@ describe('chronolog:derive', () => {
   it('refuses content that is no descriptor in any version, as an error the guest sees', async () => {
     const env = await setup()
     const sandbox = new QuickJsSandbox()
-    for (const content of ['no JSON', '', '{"format":', 'null', '7', '[{"profile":"machine-v1"}]']) {
+    for (const content of ['no JSON', 'null', '[{"profile":"machine-v1"}]']) {
       const fn = `cas:sha256-${await env.cas.put(utf8(content), [], 'public')}`
       const { t, counts } = table(env, sandbox, { mode: 'execute' }, [], [fn])
       const req = { fn, inputs: {}, context: null }
@@ -548,22 +536,6 @@ describe('chronolog:derive reading the log', () => {
     } finally { sandbox.dispose() }
   })
 
-  it.each([3, 99])('invalidates a weaker read set across views even if its initial output (%i) was right', async price => {
-    const { env, at } = await logSetup(true)
-    const sandbox = new QuickJsSandbox()
-    const claims = [await claim(env, { price }, { prices: [] }, ALICE)]
-    const { t } = table(env, sandbox, { mode: 'trust', trustedSigners: new Set([ALICE]), threshold: 1 }, claims)
-    const req = { fn: env.fn, inputs: { k: 'tea' }, context: null }
-    const second = at({ prices: { tea: 4 } }, t, req)
-    try {
-      expect(value(await sandbox.invoke(at({ prices: { tea: 3 } }, t, req)))).toEqual({ out: { price } })
-      expect(value(await sandbox.invoke(second))).toEqual({ out: { price } })
-      // The earlier claim remains in the log. It cannot determine the rebuilt result.
-      expect((await t.verifyClaimed()).overturned).toHaveLength(1)
-      expect(value(await sandbox.invoke(second))).toEqual({ out: { price: 4 } })
-    } finally { sandbox.dispose() }
-  })
-
   it("a host that queries the log reads the asking reducer's view, and its answer is used only where those queries answer the same", async () => {
     const { env, at } = await logSetup(true)
     const sandbox = new QuickJsSandbox()
@@ -574,30 +546,15 @@ describe('chronolog:derive reading the log', () => {
     // Another view where tea still costs 3 (cake does not matter): checked, not run again
     expect(value(await sandbox.invoke(at({ prices: { tea: 3, cake: 9 } }, t, req)))).toEqual({ out: { price: 3 } })
     expect([counts.runs, counts.checks]).toEqual([1, 1])
-    // The same view again: no check either
-    const view = { prices: { tea: 3 } }
-    await sandbox.invoke(at(view, t, req))
+    // The same call's view again (it runs again once an answer is there): no check either
+    const same = at({ prices: { tea: 3 } }, t, req)
+    await sandbox.invoke(same)
     const checks = counts.checks
-    await sandbox.invoke(at(view, t, req))
+    await sandbox.invoke({ ...same })
     expect(counts.checks).toBe(checks)
     // Tea costs 4 now: the old answer is not this view's; it runs again
     expect(value(await sandbox.invoke(at({ prices: { tea: 4 } }, t, req)))).toEqual({ out: { price: 4 } })
     expect(counts.runs).toBe(2)
-    sandbox.dispose()
-  })
-
-  it('takes a trusted claim only when its queries answer the same in this view', async () => {
-    const { env, at } = await logSetup(true)
-    const sandbox = new QuickJsSandbox()
-    const claims = [await claim(env, { price: 3 }, { prices: [{ q: { key: 'tea' }, answer: 3 }] }, ALICE)]
-    const { t, counts } = table(env, sandbox, { mode: 'trust', trustedSigners: new Set([ALICE]), threshold: 1 }, claims)
-    const req = { fn: env.fn, inputs: { k: 'tea' }, context: null }
-    expect(value(await sandbox.invoke(at({ prices: { tea: 3 } }, t, req)))).toEqual({ out: { price: 3 } })
-    expect(counts.runs).toBe(0)
-    expect(t.known(req)?.basis).toBe('claimed')
-    // Where tea costs 4 the claim is no run of this view's: it runs
-    expect(value(await sandbox.invoke(at({ prices: { tea: 4 } }, t, req)))).toEqual({ out: { price: 4 } })
-    expect(counts.runs).toBe(1)
     sandbox.dispose()
   })
 

@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { applicationCommand, applicationDefinitionDigest, applicationInterfaceDigest, defineApplication, defineCommand, defineQuery } from './definition.js'
+import { applicationDefinitionDigest, applicationInterfaceDigest, defineApplication, defineCommand, defineQuery } from './definition.js'
 import { bindApplicationSession } from './application-binding.js'
 import { openMessages } from './log-ux.fixture.js'
 import { createApplicationBackend } from './application-backend.js'
@@ -13,21 +13,6 @@ const definition = (runtime = '1'.repeat(64), program = '2'.repeat(64)) => defin
 })
 
 describe('declarative application interfaces', () => {
-  it('gives inline and explicitly defined object schemas the same interface digest', async () => {
-    const route = { ...command, input: { type: 'object', properties: { id: { type: 'string' } }, required: ['id'] } } as const
-    const inline = defineApplication({ ...definition(), commands: { put: route } })
-    const explicit = defineApplication({ ...definition(), commands: { put: defineCommand(route) } })
-    expect(await applicationInterfaceDigest(inline)).toBe(await applicationInterfaceDigest(explicit))
-    expect(() => applicationCommand(inline.commands.put, { id: 'value', unknown: true })).toThrow('APPLICATION_INPUT_INVALID')
-  })
-
-  it('constructs one invocation and validates before it is signed', () => {
-    expect(applicationCommand(command, 'hello')).toEqual({ topic: 'values', input: { command: 'put', arguments: 'hello' } })
-    expect(() => applicationCommand(command, '')).toThrow()
-    expect(() => defineCommand({ ...command, prepare: () => [] } as never)).toThrow('APPLICATION_COMMAND_INVALID')
-    expect(() => defineQuery({ ...query, read: () => null } as never)).toThrow('APPLICATION_QUERY_INVALID')
-  })
-
   it('changes executable identity when code or runtime changes, even with an unchanged interface', async () => {
     const base = definition(), changedProgram = definition('1'.repeat(64), '3'.repeat(64)), changedRuntime = definition('4'.repeat(64))
     expect(await applicationInterfaceDigest(base)).toBe(await applicationInterfaceDigest(changedProgram))
@@ -47,8 +32,6 @@ describe('declarative application interfaces', () => {
       await (await bound.command('post', 'bound')).materialized()
       expect((await bound.query('all')).value).toMatchObject({ events: [{ payload: 'bound' }] })
       expect(bound.revision).toEqual(session.revision)
-      expect(['command', 'definition', 'describe', 'readView', 'nothing'].map(name => name in bound)).toEqual([true, true, true, true, false])
-      expect(Reflect.get(bound, 'readView')).toBe(Reflect.get(bound, 'readView'))
       await expect(bound.command('post', 9)).rejects.toThrow()
       const backend = createApplicationBackend(bound)
       expect((await backend.events.read()).events).toHaveLength(1)

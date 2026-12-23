@@ -57,11 +57,14 @@ export interface VoteListing {
   readonly at: number | null
 }
 
+/** The root of everything up to a cut. `picture`: the content its signer made of this very state, for who waits for the state (the hash of its bytes as stored). */
+export interface RootAt { readonly through: number; readonly authority: number; readonly picture?: Uint8Array }
+
 /**
  * With `through` null it is an early one: over what this voter has listed up to this vote, after its last
  * root with a cut. `authority` is null too where the domain is the authority's own, which that list then says.
  */
-export type VoteRoot = { readonly root: Uint8Array } & ({ readonly through: number; readonly authority: number } | { readonly through: null; readonly authority: number | null })
+export type VoteRoot = { readonly root: Uint8Array } & (RootAt | { readonly through: null; readonly authority: number | null })
 
 export interface Vote {
   /** The step all of this vote is given under: its questions and its root. */
@@ -124,7 +127,7 @@ export function voteParts(vote: Partial<Vote>): EntryPart[] {
     ...[...list].sort(compareListings).map((l, n): EntryPart => [`list/${n}`, l.copy, l.at]),
     ...also.length === 0 ? [] : [['also', [...also].sort(compareBytes)] as EntryPart],
     ...closed === null ? [] : [['closed', closed] as EntryPart],
-    ...root === null ? [] : [['root', root.through, root.authority, root.root] as EntryPart],
+    ...root === null ? [] : [['root', root.through, root.authority, root.root, root.through === null ? null : root.picture ?? null] as EntryPart],
     ...seen.length === 0 ? [] : [['seen', [...seen].sort(compareBytes)] as EntryPart],
     ...[...places].sort(compareQuestions).map((p, n): EntryPart => [`place/${n}`, p.topic, p.after, p.from, p.entry]),
     ...[...agreements].sort(compareSteps).map((a, n): EntryPart => [`agree/${n}`, a.topic, a.after, a.from, a.try, a.step, a.answer,
@@ -159,14 +162,14 @@ function readUnder(parts: readonly EntryPart[]): StepName | null {
 }
 
 function readRoot(values: readonly unknown[]): VoteRoot | null {
-  const [through, authority, root] = values
-  if (values.length !== 3 || !isDigest(root) || !(authority === null || isCount(authority))) return null
-  if (through === null) return { through, authority, root }
-  return isCount(through) && authority !== null ? { through, authority, root } : null
+  const [through, authority, root, picture] = values
+  if (values.length !== 4 || !isDigest(root) || !(authority === null || isCount(authority)) || !(picture === null || isDigest(picture))) return null
+  if (through === null) return picture === null ? { through, authority, root } : null
+  return isCount(through) && authority !== null ? { through, authority, root, ...(picture === null ? {} : { picture }) } : null
 }
 
 /** The root with a cut in a vote and the step it is given under. They count even where another part makes the vote say nothing: only its signer can bring that about, and it did sign this root. */
-export function readVoteRoot(parts: readonly EntryPart[]): { readonly under: StepName; readonly root: VoteRoot & { readonly through: number } } | null {
+export function readVoteRoot(parts: readonly EntryPart[]): { readonly under: StepName; readonly root: VoteRoot & RootAt } | null {
   const under = readUnder(parts), part = parts.find(p => p[0] === 'root'), root = part === undefined ? null : readRoot(part.slice(1))
   return under === null || root === null || root.through === null ? null : { under, root }
 }

@@ -1,7 +1,9 @@
+import { give } from '../../peer-session/src/entries.fixture.js'
 import { perfCounters, resetPerfCounters, utf8 } from '@chronolog/canonical'
 import { QuickJsSandbox } from '@chronolog/materializer'
 import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
 import { describe, expect, it } from 'vitest'
+import { giveVotes } from '../../peer-session/src/votes.fixture.js'
 import {
   admitAs, buildLogGenesis, createLogIdentity, deviceSubjectOf, LogSession, PAGE, reconcilePeerSessions, sequencerPolicy, stateRootOf,
   type DomainLogGenesis, type LogPrincipalIdentity,
@@ -42,7 +44,7 @@ const seen = async (s: LogSession) => {
   return {
     live: stateRootOf(engine), state: engine.getTopicState(TOPIC),
     final,
-    checkpoint: checkpoint === null ? null : [checkpoint.header.throughMs, checkpoint.stateRoot],
+    checkpoint: checkpoint === null ? null : [checkpoint.base.throughMs, checkpoint.base.stateRoot],
   }
 }
 
@@ -56,7 +58,7 @@ describe('the final fold takes over from the live one', () => {
     for (let seed = 1; seed <= 10; seed++) {
       const random = mulberry(seed), clock = { t: 1_000_000 }, from = 1_000_010
       const pick = <T>(of: readonly T[]): T => of[Math.floor(random() * of.length)]!
-      const { genesis, facts } = buildLogGenesis({
+      const { genesis, entries: facts } = buildLogGenesis({
         creator: owner, creatorAccountId: 'owner', createdAtMs: clock.t, finality: { signers: { roles: ['owner'] }, slackMs: SLACK, intervalMs: 0 },
         domains: [{ domain: DOMAIN, isDefaultDomain: true, topics: [TOPIC], ...(lane === 'settled-sequence' ? { finality: sequencerPolicy(orderingKey.publicKeyHex, { windowMs: 2 * SLACK, intervalMs: 0 }) } : {}) }],
         initialAuthority: [...admitAs(writer.publicKeyHex, 'writer'), ...admitAs(sequencer.publicKeyHex, 'reader')],
@@ -67,7 +69,7 @@ describe('the final fold takes over from the live one', () => {
       const gossip = async (...sessions: LogSession[]) => {
         for (let i = 0; i < sessions.length; i++) for (let j = i + 1; j < sessions.length; j++) await reconcilePeerSessions(sessions[i]!, sessions[j]!)
       }
-      await a.ingestPeerFacts(AUTHORITY, facts)
+      await give(a, AUTHORITY, facts)
       // Refused, it would leave the test without a writer
       expect(a.authority!.can(writer.publicKeyHex, 'write', `domain:${DOMAIN}`, clock.t)).toBe(true)
       clock.t += 1
@@ -94,14 +96,14 @@ describe('the final fold takes over from the live one', () => {
           const res = await a.submitAuthority([role(writes ? 'revoke_grant' : 'grant')], { authorTimeMs: Math.max(clock.t - back, from) })
           if (res.ok) { writes = !writes; did.role++ }
         } else if (kind < 0.8 && lane === 'authored-order') {
-          const held = a.heldFacts(DOMAIN)!
+          const held = a.heldEntries(DOMAIN)!
           if (held.length > 0 && (await a.submitAuthority([{ relation: 'withdraw', domain: DOMAIN, factIds: [pick([...a.finalCommands(DOMAIN, { limit: 1_000 }), ...a.provisionalCommands(DOMAIN)]).factId] }])).ok) did.withdraw++
         }
         // Not everyone hears everything at once, and time passes under it all
         const near = all.filter(() => random() < 0.7)
         await gossip(...near)
         if (random() < 0.5) {
-          await a.publishAnchors()
+          await a.publishVotes()
           await gossip(...near)
           await q.publishBatches()
           await gossip(...near)
@@ -109,10 +111,9 @@ describe('the final fold takes over from the live one', () => {
         if (step % 6 !== 5) continue
         for (const s of all) {
           const cold = open(createLogIdentity())
-          await cold.ingestPeerFacts(AUTHORITY, s.heldFacts(AUTHORITY)!)
-          await cold.ingestAnchors(s.anchorStatements(AUTHORITY))
-          await cold.ingestPeerFacts(DOMAIN, s.heldFacts(DOMAIN)!)
-          await cold.ingestAnchors(s.anchorStatements(DOMAIN))
+          await give(cold, AUTHORITY, s.heldEntries(AUTHORITY)!)
+          await giveVotes(s, cold, [AUTHORITY, DOMAIN])
+          await give(cold, DOMAIN, s.heldEntries(DOMAIN)!)
           if (lane === 'settled-sequence') await cold.ingestCertificates(s.sequenceCertificates(DOMAIN))
           const now = await seen(s)
           expect(now, `seed ${seed}, step ${step}, device ${all.indexOf(s)}`).toEqual(await seen(cold))

@@ -1,6 +1,7 @@
 import { protocolMismatch } from '@chronolog/protocol'
 import { decodeLogValue, encodeLogValue } from './log-wire.js'
 import type { DomainLogGenesis } from './log-session-types.js'
+import { readGenesis } from './genesis-parts.js'
 
 /** Where a log service keeps each record in its `BytesStore`. */
 const seg = (part: string): string => encodeURIComponent(part)
@@ -21,7 +22,6 @@ export const LogStoreKeys = {
   authorityRows: (logId: string) => `log/${logId}/ar/`,
   ingress: (logId: string) => `log/${logId}/ingress`,
   domain: (logId: string, domain: string) => `log/${logId}/d/${seg(domain)}`,
-  factIndex: (logId: string, domain: string) => `log/${logId}/d/${seg(domain)}/f/`,
   fact: (logId: string, domain: string, factId: string) => `log/${logId}/d/${seg(domain)}/f/${factId}`,
   lockbox: (logId: string, group: string, epoch: number, recipientHex: string) =>
     `log/${logId}/lb/${seg(group)}/${pad(epoch)}/${recipientHex}`,
@@ -55,6 +55,8 @@ export const contentNamer = {
   genesis: 'g',
   entry: (factId: string) => `e/${factId}`,
   state: (domain: string) => `s/${seg(domain)}`,
+  /** What one signer offers as a domain's checkpoint, until enough of them signed the same. */
+  offered: (domain: string, by: string) => `co/${seg(domain)}/${by}`,
   checkpoints: (domain: string) => `cp/${seg(domain)}/`,
   checkpoint: (domain: string, throughMs: number) => `cp/${seg(domain)}/${pad(throughMs)}`,
 } as const
@@ -70,15 +72,18 @@ export type ContentMark = readonly [state: number, uses: number, kept: 0 | 1]
 /** What stands first of a log in a store: the number of the build that wrote it (`CHRONOLOG_PROTOCOL`), beside its genesis. */
 export interface StoredGenesis {
   readonly protocol: number
-  readonly genesis: DomainLogGenesis
+  /** `genesisBytes`. */
+  readonly genesis: Uint8Array
 }
+export type OfThisBuild<T extends StoredGenesis> = Omit<T, 'genesis'> & { readonly genesis: DomainLogGenesis }
 
 /** The record as read, or null when there is none. One of another build throws `PROTOCOL_MISMATCH`: such a log is neither read nor taken for a missing one. */
-export function ofThisBuild<T extends { readonly protocol: number }>(record: T | null): T | null {
-  const protocol: unknown = record?.protocol
-  const mismatch = record === null ? null : protocolMismatch(typeof protocol === 'number' ? String(protocol) : null)
+export function ofThisBuild<T extends StoredGenesis>(record: T | null): OfThisBuild<T> | null {
+  if (record === null) return null
+  const protocol: unknown = record.protocol
+  const mismatch = protocolMismatch(typeof protocol === 'number' ? String(protocol) : null)
   if (mismatch !== null) throw mismatch
-  return record
+  return { ...record, genesis: readGenesis(record.genesis) }
 }
 
 export const encodeRecord = encodeLogValue
@@ -91,5 +96,7 @@ export interface StoredAuthority {
 }
 
 export interface StoredLogMeta extends StoredGenesis {
+  /** Names this store of the log, drawn as it was opened or restored. Its cursors say it: one given out by an earlier store means nothing here. */
+  readonly store: string
   readonly deleted: boolean
 }

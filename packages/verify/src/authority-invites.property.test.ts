@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import * as fc from 'fast-check'
-import { encodeKernelCbor } from '@chronolog/kernel'
+import { encodeKernelCbor, type LogEntry } from '@chronolog/kernel'
 import {
   genesisSigners,
   STANDARD_AUTHORITY_RULES_REF,
@@ -8,9 +8,9 @@ import {
   STANDARD_ROLES_REF,
   AuthorityRegisters,
   admitAs,
-  applyAuthorityFact,
+  applyAuthorityEntry,
   capable,
-  createAuthorityFact,
+  createAuthorityEntry,
   createLogIdentity,
   deviceSubjectOf,
   evaluateAuthority,
@@ -25,7 +25,6 @@ import {
   signInviteRedeem,
   pageRoleOf,
   signJoinAttestation,
-  subjectKind,
   type AuthorityAssertion,
   type AuthorityGenesis,
   type GenesisGrant,
@@ -69,8 +68,8 @@ describe('account-bound invitations (Layer 3)', () => {
         let t = 1_000
         const submit = (author: LogPrincipalIdentity, assertions: AuthorityAssertion[]) => {
           t += 1
-          const fact = createAuthorityFact({ logId: LOG, author, authorTimeMs: t, assertions })
-          const res = applyAuthorityFact(genesis, regs, evaluateAuthority(genesis, regs), fact, t)
+          const fact = createAuthorityEntry({ logId: LOG, author, authorTimeMs: t, assertions })
+          const res = applyAuthorityEntry(genesis, regs, evaluateAuthority(genesis, regs), fact.said, t)
           if (res.ok) regs = res.registers
           return res.ok
         }
@@ -128,8 +127,8 @@ describe('key groups follow their target (Layer 3)', () => {
         let t = 1_000
         const submit = (assertions: AuthorityAssertion[]) => {
           t += 1
-          const fact = createAuthorityFact({ logId: LOG, author: owner, authorTimeMs: t, assertions })
-          const res = applyAuthorityFact(genesis, regs, evaluateAuthority(genesis, regs), fact, t)
+          const fact = createAuthorityEntry({ logId: LOG, author: owner, authorTimeMs: t, assertions })
+          const res = applyAuthorityEntry(genesis, regs, evaluateAuthority(genesis, regs), fact.said, t)
           if (res.ok) regs = res.registers
           return res.ok
         }
@@ -167,8 +166,8 @@ describe('approval scope (Layer 3)', () => {
         let t = 1_000
         const submit = (author: LogPrincipalIdentity, assertions: AuthorityAssertion[]) => {
           t += 1
-          const fact = createAuthorityFact({ logId: LOG, author, authorTimeMs: t, assertions })
-          const res = applyAuthorityFact(genesis, regs, evaluateAuthority(genesis, regs), fact, t)
+          const fact = createAuthorityEntry({ logId: LOG, author, authorTimeMs: t, assertions })
+          const res = applyAuthorityEntry(genesis, regs, evaluateAuthority(genesis, regs), fact.said, t)
           if (res.ok) regs = res.registers
           return res.ok
         }
@@ -230,8 +229,8 @@ describe('open pages and organization group grants (Layer 3)', () => {
       let t = 1_000
       const submit = (author: LogPrincipalIdentity, assertions: AuthorityAssertion[]) => {
         t += 1
-        const fact = createAuthorityFact({ logId: LOG, author, authorTimeMs: t, assertions })
-        const res = applyAuthorityFact(genesis, regs, evaluateAuthority(genesis, regs), fact, t)
+        const fact = createAuthorityEntry({ logId: LOG, author, authorTimeMs: t, assertions })
+        const res = applyAuthorityEntry(genesis, regs, evaluateAuthority(genesis, regs), fact.said, t)
         if (res.ok) regs = res.registers
         return res.ok
       }
@@ -343,15 +342,15 @@ describe('quorum governance (Layer 3)', () => {
     await fc.assert(fc.asyncProperty(fc.integer({ min: 1, max: 3 }), fc.array(step, { minLength: 1, maxLength: 12 }), async (threshold, steps) => {
       const genesis = genesisWith([])
       let regs = AuthorityRegisters.initial(genesis)
-      const history: { fact: ReturnType<typeof createAuthorityFact>; timeMs: number }[] = []
+      const history: { entry: LogEntry; timeMs: number }[] = []
       let t = 1_000
       const submit = (author: LogPrincipalIdentity, assertions: AuthorityAssertion[]) => {
         t += 1
-        const fact = createAuthorityFact({ logId: LOG, author, authorTimeMs: t, assertions })
-        const res = applyAuthorityFact(genesis, regs, evaluateAuthority(genesis, regs), fact, t)
+        const fact = createAuthorityEntry({ logId: LOG, author, authorTimeMs: t, assertions })
+        const res = applyAuthorityEntry(genesis, regs, evaluateAuthority(genesis, regs), fact.said, t)
         if (res.ok) {
           regs = res.registers
-          history.push({ fact, timeMs: t })
+          history.push({ entry: fact.said, timeMs: t })
         }
         return res
       }
@@ -444,8 +443,8 @@ describe('grants name device keys by principal id (Layer 3)', () => {
         const submit = (assertions: AuthorityAssertion[]) => {
           t += 1
           let fact
-          try { fact = createAuthorityFact({ logId: LOG, author: owner, authorTimeMs: t, assertions }) } catch { return false }
-          const res = applyAuthorityFact(genesis, regs, evaluateAuthority(genesis, regs), fact, t)
+          try { fact = createAuthorityEntry({ logId: LOG, author: owner, authorTimeMs: t, assertions }) } catch { return false }
+          const res = applyAuthorityEntry(genesis, regs, evaluateAuthority(genesis, regs), fact.said, t)
           if (res.ok) regs = res.registers
           return res.ok
         }
@@ -467,18 +466,5 @@ describe('grants name device keys by principal id (Layer 3)', () => {
         expect(groupAdmits(genesis, regs, G, issuer.publicKeyHex)).toBe(false)
       },
     ), { numRuns: 40 })
-  })
-
-  it('takes pid:<entry> as a device exactly when the entry is 64 lowercase hex', async () => {
-    const entry = fc.oneof(
-      fc.stringMatching(/^[0-9a-f]{64}$/u),
-      fc.stringMatching(/^[0-9a-fA-F]{1,80}$/u),
-      fc.constant(owner.publicKeyHex),
-      fc.string({ maxLength: 70 }),
-    )
-    await fc.assert(fc.asyncProperty(entry, async e => {
-      expect(subjectKind(`pid:${e}`) === 'device').toBe(/^[0-9a-f]{64}$/u.test(e))
-    }))
-    expect(deviceSubjectOf(owner.id)).toMatch(/^pid:[0-9a-f]{64}$/u)
   })
 })

@@ -6,7 +6,7 @@ import { bytesToHex, hexToBytes } from '@chronolog/canonical'
 import { memberLasting } from '@chronolog/crypto'
 import { checkRight } from '@chronolog/state-tree/rights'
 import {
-  AuthorityRegisters, admitAs, applyAuthorityFact, authorityStateOf, createAuthorityFact, deviceSubjectOf, evaluationOf, isMember, seatDevices,
+  AuthorityRegisters, admitAs, applyAuthorityEntry, authorityStateOf, createAuthorityEntry, deviceSubjectOf, evaluationOf, isMember, seatDevices,
   signInviteRedeem, inviteAccountDigest, inviteIdOf, type AuthorityAssertion, type AuthorityGenesis,
 } from './datalog-authority.js'
 import { HOUR, MIN, START, LOG, grant, revoke, member, STAYS, secretOf, nextOf, commitmentTo, pid, lend, accept, responsible, only, page, type Page, expectReplay } from './authority-page.fixture.js'
@@ -491,7 +491,7 @@ describe('what a change writes', () => {
     let regs = AuthorityRegisters.initial(genesis), at = START, from = performance.now()
     const apply = (assertions: AuthorityAssertion[]) => {
       at += MIN
-      const res = applyAuthorityFact(genesis, regs, evaluationOf(genesis, regs), createAuthorityFact({ logId, author: owner, authorTimeMs: at, assertions }), at)
+      const res = applyAuthorityEntry(genesis, regs, evaluationOf(genesis, regs), createAuthorityEntry({ logId, author: owner, authorTimeMs: at, assertions }).said, at)
       if (!res.ok) throw new Error(`${res.code}: ${res.reason}`)
       return res.registers
     }

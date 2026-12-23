@@ -8,11 +8,11 @@
  * position, a pull through the cache answers what the service itself answers, and each `$log`
  * notice names a settlement mark no earlier notice named.
  */
+import { written } from '../../peer-session/src/entries.fixture.js'
 import { describe, expect, it } from 'vitest'
 import * as fc from 'fast-check'
 import { encodeCasNode, hashCasNode, MemoryBytesStore } from '@chronolog/records'
-import { signFact } from '@chronolog/kernel'
-import { admitAs, createAuthorityFact, createLog, createLogIdentity } from '@chronolog/peer-session'
+import { admitAs, createAuthorityEntry, createLog, createLogIdentity } from '@chronolog/peer-session'
 import { connectLogService, createLogServiceHandler, encodeLogWire, LOG_CHANGED_SIGNAL, openLogServiceHost, signHostRequest, type RelayedSignal } from '@chronolog/peer-session/log-service'
 
 type Domain = 'app' | 'authority'
@@ -62,7 +62,7 @@ function pushedStreams(): { readonly Socket: new (url: string) => WebSocket; pus
 
 describe('Layer 3: cached public pulls after notices', () => {
   it('cached content matches direct reads across a partial miss, later publication and repeated reads', async () => {
-    const host = openLogServiceHost({ identity: createLogIdentity(), store: new MemoryBytesStore() })
+    const host = openLogServiceHost({ origins: ['https://svc.test'], identity: createLogIdentity(), store: new MemoryBytesStore() })
     const owner = createLogIdentity()
     const { logId } = await createLog(host, { creator: owner })
     const handler = createLogServiceHandler(host)
@@ -84,7 +84,7 @@ describe('Layer 3: cached public pulls after notices', () => {
     })
     const hashes = nodes.map(node => node.hash)
     for (const node of nodes) {
-      await host.putContent(signHostRequest({ action: 'put_content', logId, signer: owner, issuedAtMs: Date.now(), body: { nodes: [node], roots: [node.hash] } }))
+      await host.putContent(signHostRequest({ to: host.address, action: 'put_content', logId, signer: owner, issuedAtMs: Date.now(), body: { nodes: [node], roots: [node.hash] } }))
       for (const options of [undefined, { encodings: ['deflate-raw'] }]) {
         const fresh = await host.getContent(logId, hashes, options)
         expect(await api.getContent(logId, hashes, options)).toEqual(fresh)
@@ -99,7 +99,7 @@ describe('Layer 3: cached public pulls after notices', () => {
       fc.asyncProperty(fc.array(step, { minLength: 1, maxLength: 14 }), async steps => {
         const start = Date.now()
         let ms = start
-        const host = openLogServiceHost({ identity: createLogIdentity(), store: new MemoryBytesStore(), now: () => ms })
+        const host = openLogServiceHost({ origins: ['https://svc.test'], identity: createLogIdentity(), store: new MemoryBytesStore(), now: () => ms })
         const service = host.service
         const owner = createLogIdentity()
         const genesis = await createLog(service, {
@@ -110,12 +110,11 @@ describe('Layer 3: cached public pulls after notices', () => {
         let n = 0
         const settled: string[] = []
         const cursors: Record<Domain, string[]> = { app: [''], authority: [''] }
-        const authority = async (...assertions: Parameters<typeof createAuthorityFact>[0]['assertions'][number][]) => {
-          const res = await service.submitAuthorityFact(logId, createAuthorityFact({ logId, author: owner, authorTimeMs: genesis.createdAtMs + n++, assertions }))
+        const authority = async (...assertions: Parameters<typeof createAuthorityEntry>[0]['assertions'][number][]) => {
+          const res = await service.submitAuthorityEntry(logId, createAuthorityEntry({ logId, author: owner, authorTimeMs: genesis.createdAtMs + n++, assertions }))
           expect(res.ok).toBe(true)
         }
-        const fact = () => signFact({ v: 1, author: owner.publicKey, authorTime: genesis.createdAtMs + n++, target: { kind: 'log', logId }, label: 'public',
-          parts: [{ kind: 'command', topic: 't', command: 'c', input: { n } }] }, owner.signingSeed)
+        const fact = () => written(owner, { logId, domain: 'app', at: genesis.createdAtMs + n++, commands: [{ topic: 't', command: 'c', input: { n } }] })
         const handler = createLogServiceHandler(host, { prefix: '/log' })
         const cache = new Map<string, Response>()
         const streams = pushedStreams()
@@ -144,10 +143,10 @@ describe('Layer 3: cached public pulls after notices', () => {
             if (s.kind === 'settle' || s.kind === 'admit' || s.kind === 'withdraw' && settled.length) ms++
             if (s.kind === 'settle') {
               for (let i = 0; i < s.n; i++) {
-                const res = await service.submitEntry(logId, { domain: 'app', publicFact: fact() })
+                const res = await service.submitEntry(logId, { domain: 'app', ...fact() })
                 expect(res.ok).toBe(true)
               }
-              settled.splice(0, settled.length, ...(await service.pullAfter(logId, 'app', '')).entries.map(e => e.factId))
+              settled.splice(0, settled.length, ...(await service.pullAfter(logId, 'app', '')).entries.map(e => e.id))
             } else if (s.kind === 'admit') {
               await authority(...admitAs(createLogIdentity().publicKeyHex, 'reader'))
             } else if (s.kind === 'withdraw') {

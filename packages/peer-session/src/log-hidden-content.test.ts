@@ -1,8 +1,8 @@
+import { give, given } from './entries.fixture.js'
 import { utf8 } from '@chronolog/canonical'
 import { MemoryBytesStore } from '@chronolog/records'
-import { computeFactId } from '@chronolog/kernel'
 import { describe, expect, it } from 'vitest'
-import { admitAs, createAuthorityFact, domainFactKey, signHostRequest } from './datalog-authority.js'
+import { admitAs, createAuthorityEntry, domainFactKey, signHostRequest } from './datalog-authority.js'
 import { LogApplicationSession } from './log-application.js'
 import { LogService, createLog, createLogIdentity, generateEpochKey, groupEpoch, type DomainLogGenesis, type LogPrincipalIdentity, type LogServiceApi } from './log-session.js'
 import type { DomainOptions } from './log-session-types.js'
@@ -27,7 +27,7 @@ async function page(domain: Partial<DomainOptions> | 'authored' = {}) {
   const sealed = domain !== 'authored' && domain.privacy !== undefined
   const clock = { ms: 1_700_000_000_000 }, now = () => clock.ms
   const owner = createLogIdentity(), writer = createLogIdentity()
-  const service = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore(), now, autoAnchor: false })
+  const service = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore(), now, autoVote: false })
   const genesis: DomainLogGenesis = await createLog(service, {
     creator: owner, creatorAccountId: 'acct:owner', createdAtMs: clock.ms, finality: FINALITY,
     initialAuthority: admitAs(writer.publicKeyHex, 'writer'),
@@ -61,17 +61,17 @@ async function page(domain: Partial<DomainOptions> | 'authored' = {}) {
   }
   const state = (a: LogApplicationSession) => a.session.getEngine('notes').getTopicState('list')
   const entries = async () => (await service.pullAfter(genesis.logId, 'notes', '', { limit: 100,
-    ...(sealed ? { reader: signHostRequest({ action: 'pull', logId: genesis.logId, body: { domain: 'notes' }, issuedAtMs: clock.ms, signer: owner }) } : {}) })).entries
-  const stored = async (id: string) => (await entries()).find(e => e.factId === id)
+    ...(sealed ? { reader: signHostRequest({ to: service.address, action: 'read', logId: genesis.logId, body: null, issuedAtMs: clock.ms, signer: owner }) } : {}) })).entries
+  const stored = async (id: string) => (await entries()).find(e => e.id === id)
   const listed = (a: LogApplicationSession) => a.session.finalCommands('notes', { limit: 100 }).map(c => [c.factId, c.hidden === true, c.parts[0]?.outcome, (c.parts[0] as { input?: { text: string } }).input?.text])
   return { clock, now, owner, writer, service, genesis, open, app, settle, write, state, entries, stored, listed }
 }
 
 /** The service's calls that hand out entries. */
-const SERVES = new Set(['boot', 'pullAfter', 'getEntriesByFactIds'])
+const SERVES = new Set(['boot', 'pullAfter', 'entriesNamed'])
 /** `answer` without the entry `id`, in whichever of its lists. */
 const without = (answer: unknown, id: string): unknown =>
-  Array.isArray(answer) ? answer.filter(e => (e as { factId?: string } | null)?.factId !== id).map(e => without(e, id))
+  Array.isArray(answer) ? answer.filter(e => (e as { id?: string } | null)?.id !== id).map(e => without(e, id))
     : answer !== null && typeof answer === 'object' && Object.getPrototypeOf(answer) === Object.prototype ? Object.fromEntries(Object.entries(answer).map(([k, v]) => [k, without(v, id)]))
       : answer
 
@@ -91,8 +91,8 @@ describe('hidden content', () => {
     const head = app.session.finality('notes').sequence!, count = app.session.finality('notes').finalCount
 
     await app.hide([x])
-    expect((await stored(x))!.publicFact).toBeUndefined()
-    expect((await stored(y))!.publicFact).toBeDefined()
+    expect((await stored(x))!.entry).toBeUndefined()
+    expect((await stored(y))!.entry).toBeDefined()
     expect((await service.getContent(genesis.logId, [blob])).absent).toEqual([blob])
     await w.sync()
     for (const a of [app, w]) {
@@ -100,7 +100,7 @@ describe('hidden content', () => {
       expect(state(a)).toEqual([10, 2])
       expect(a.session.finality('notes')).toMatchObject({ finalCount: count, sequence: { height: head.height, head: head.head } })
       expect([a.session.factStatus('notes', x), a.session.unfinalFacts('notes')]).toEqual(['final', 0])
-      expect((await a.session.peerFacts('notes', [x, y])).facts.map(f => computeFactId(f))).toEqual([y])
+      expect((await given(a.session, 'notes', [x, y])).map(f => f.said.id)).toEqual([y])
       await expect(a.session.exportHistory({ factIds: [x] })).rejects.toThrow(/LOG_HISTORY_NOT_HELD/u)
       const exported = await a.session.exportHistory({ factIds: [y] })
       expect(JSON.stringify(exported, (_k, v: unknown) => v instanceof Uint8Array ? Buffer.from(v).toString('utf8') : typeof v === 'bigint' ? String(v) : v)).not.toContain('x marks it')
@@ -159,8 +159,8 @@ describe('hidden content', () => {
       kept = false
       if (outcome === 'comes') {
         // A peer brings what the service left out
-        const { facts } = await app.session.peerFacts('notes', [x])
-        await n.session.ingestPeerFacts('notes', facts)
+        const facts = await given(app.session, 'notes', [x])
+        await give(n.session, 'notes', facts)
         await n.sync()
         expect(state(n)).toEqual([1, 2])
         expect(listed(n)).toEqual(listed(app))
@@ -188,14 +188,14 @@ describe('hidden content', () => {
     await expect(app.hide([x])).rejects.toThrow(/HIDE_NOT_SETTLED/u)
     await expect(app.withdraw([x])).rejects.toThrow(/AUTHORITY_WITHDRAW_ORDERED/u)
     // A moderator that names a height that did not settle it takes nothing from the service
-    const forced = createAuthorityFact({ logId: genesis.logId, author: owner, authorTimeMs: clock.ms += 1, assertions: [{ relation: 'hide', domain: 'notes', height: 1, factIds: [x] }] })
-    expect(await service.submitAuthorityFact(genesis.logId, forced)).toMatchObject({ ok: true })
-    expect((await stored(x))!.publicFact).toBeDefined()
+    const forced = createAuthorityEntry({ logId: genesis.logId, author: owner, authorTimeMs: clock.ms += 1, assertions: [{ relation: 'hide', domain: 'notes', height: 1, factIds: [x] }] })
+    expect(await service.submitAuthorityEntry(genesis.logId, forced)).toMatchObject({ ok: true })
+    expect((await stored(x))!.entry).toBeDefined()
     // Once the batch at that height settles it, the content goes
     await settle()
     const height = app.session.settledHeight('notes', [x])
     expect(height).toBe(1)
-    expect((await stored(x))!.publicFact).toBeUndefined()
+    expect((await stored(x))!.entry).toBeUndefined()
     await app.close()
 
     const authored = await page('authored')
@@ -214,7 +214,7 @@ describe('hidden content', () => {
     await settle(w)
     expect([state(app), state(w)]).toEqual([[10, 2], [10, 2]])
     await app.hide([x])
-    expect((await entries()).map(e => e.encryptedEnvelope !== undefined)).toEqual([false, true])
+    expect((await entries()).map(e => e.entry !== undefined)).toEqual([false, true])
     await w.sync()
     for (const a of [app, w]) {
       expect(listed(a)).toEqual([[x, true, 'accepted', undefined], [y, false, 'accepted', 'yy']])

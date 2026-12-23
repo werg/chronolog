@@ -153,7 +153,8 @@ export interface BatchNeeds {
   readonly kind: 'needs'
   readonly nodes: readonly NodeNeed[]
   readonly signatures: readonly BatchSignature[]
-  readonly judges: readonly { readonly module: string; readonly message: Uint8Array }[]
+  /** `fact`: the one that asks, by its number in the call. */
+  readonly judges: readonly { readonly fact: number; readonly module: string; readonly message: Uint8Array }[]
 }
 /** The root of topic number `topic`, or null if nothing is in it any more. */
 export interface NewRoot { readonly topic: number; readonly root: Uint8Array | null }
@@ -221,6 +222,8 @@ class Reader {
     const value = this.#take(name)
     return typeof value === 'boolean' ? value : this.#wrong(name)
   }
+  /** A field that has one value where it is there. */
+  only<T extends CborValue>(name: string, value: T): T { return this.#take(name) === value ? value : this.#wrong(name) }
   map<T>(name: string, item: (reader: Reader) => T): T {
     const reader = new Reader(this.#take(name) ?? this.#wrong(name), `${this.what}.${name}`)
     const out = item(reader)
@@ -364,6 +367,7 @@ function body(r: Reader): BatchAnswer {
         return { module, how } as const
       }, { max: 1_000 }),
       guard: r.whole('guard', 0xffff_ffff),
+      approves: r.has('approves') && r.only('approves', true),
     } }
     case 'bounds': return { kind, facts: r.maps('facts', boundOf) }
     case 'topics': return { kind, names: r.list('names', nameOf) }
@@ -377,7 +381,7 @@ function body(r: Reader): BatchAnswer {
           return { topic: n.whole('topic'), digest, link, wrong: n.has('wrong') }
         }, { max: MAX_BATCH_NEEDS, optional: true }),
         signatures: r.maps('signatures', signatureOf, { optional: true }),
-        judges: r.maps('judges', j => ({ module: j.hex('module'), message: j.bytes('message') }), { optional: true }),
+        judges: r.maps('judges', j => ({ fact: j.whole('fact'), module: j.hex('module'), message: j.bytes('message') }), { optional: true }),
       }
       if (needs.nodes.length + needs.signatures.length + needs.judges.length === 0) throw new BatchMessageError('it needs nothing')
       return needs

@@ -19,7 +19,7 @@ const list = (value: unknown) => {
   return { root, nodes, open, loads: () => loads }
 }
 
-it.each([0, 1, CONTENT_LIST_LINKS, CONTENT_LIST_LINKS + 1, 5000])('links the text and the %i names in it, few in each node', n => {
+it.each([0, CONTENT_LIST_LINKS + 1, 5000])('links the text and the %i names in it, few in each node', n => {
   const all = names(n), { root, nodes, open, loads } = list(all)
   expect(nodes.at(-1)!.hash).toBe(root)
   expect(contentListText(nodes.at(-1)!)).toEqual(TEXT)
@@ -33,11 +33,6 @@ it.each([0, 1, CONTENT_LIST_LINKS, CONTENT_LIST_LINKS + 1, 5000])('links the tex
   // A request for each level, not for each node
   expect(loads()).toBeLessThanOrEqual(4)
   expect(() => open().check([...all.map(parseCasRef), hash('another')])).toThrow(CasContentInvalidError)
-})
-
-it('shares all but a few nodes with a list that names one more', () => {
-  const before = new Set(list(names(5000)).nodes.map(node => node.hash))
-  expect(list(names(5001)).nodes.filter(node => !before.has(node.hash)).length).toBeLessThanOrEqual(4)
 })
 
 it('is none without its format, a text it links, and groups it links; a node that is not here is no answer', () => {

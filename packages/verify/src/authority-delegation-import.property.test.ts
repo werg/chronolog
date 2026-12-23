@@ -25,9 +25,9 @@ import {
   capable,
   AuthorityRoots,
   authorityRoot,
-  applyAuthorityFact,
+  applyAuthorityEntry,
   chunkDelegationChanges,
-  createAuthorityFact,
+  createAuthorityEntry,
   createLog,
   createLogIdentity,
   delegatedGrants,
@@ -50,7 +50,6 @@ import {
   type DomainLogGenesis,
   type ImportRegister,
   type PublishedExportView,
-  type SourceGenesis,
   type RegisterRow,
 } from '@chronolog/peer-session'
 
@@ -123,8 +122,8 @@ class Page {
   }
 
   submit(author: typeof owner, assertions: AuthorityAssertion[], t: number) {
-    const fact = createAuthorityFact({ logId: LOG, author, authorTimeMs: t, assertions })
-    const res = applyAuthorityFact(genesis, this.regs, evaluateAuthority(genesis, this.regs), fact, t)
+    const fact = createAuthorityEntry({ logId: LOG, author, authorTimeMs: t, assertions })
+    const res = applyAuthorityEntry(genesis, this.regs, evaluateAuthority(genesis, this.regs), fact.said, t)
     if (res.ok) {
       const prev = this.regs
       this.regs = res.registers
@@ -141,7 +140,7 @@ class Page {
     const declared = this.imported() !== undefined
     return facts.map((grants, i) => [{
       relation: 'import', alias: 'home', sourceLogId: homeGenesis.logId, viewName: 'delegation',
-      ...(!declared && i === 0 ? { sourceGenesis: homeGenesis as unknown as SourceGenesis } : {}),
+      ...(!declared && i === 0 ? { sourceGenesis: homeGenesis } : {}),
       cut: cuts[k]!.view.cut, grants,
     }])
   }

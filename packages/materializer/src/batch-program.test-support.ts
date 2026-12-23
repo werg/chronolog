@@ -28,7 +28,8 @@ export const empty = of('empty')
 /** Read the row that this row names. */
 export const chase = (name: Uint8Array): Uint8Array => of('chase', name)
 export const signed = (publicKey: Uint8Array, message: Uint8Array, signature: Uint8Array): Uint8Array => of('signed', publicKey, message, signature)
-export const judged = (module: Uint8Array, message: Uint8Array): Uint8Array => of('judge', module, message)
+/** `row`: one it names, for a log that takes only facts with a topic. */
+export const judged = (module: Uint8Array, message: Uint8Array, row?: string): Uint8Array => of('judge', module, message, ...(row === undefined ? [] : [key(row)]))
 /** Accepted up to this time. */
 export const until = (ms: number): Uint8Array => of('until', BigInt(ms))
 /** Like `pay`, without looking at what the other has. */
@@ -54,6 +55,8 @@ export function id(kind: number, n: number): Uint8Array {
 /** The time of the batch, and so of every fact in it. */
 export const NOW = 1_700_000_000_000
 export const fact = (n: number, payload: Uint8Array, atMs = NOW, seal = NONE): BatchFact => ({ id: id(1, n), request: id(2, n), author: filled(3), atMs, payload, seal })
+/** The same facts, whose authors declare these modules. */
+export const declaring = (all: readonly BatchFact[], ...content: readonly string[]): BatchFact[] => all.map(f => ({ ...f, content }))
 export const facts = (payloads: readonly Uint8Array[], first = 0): BatchFact[] => payloads.map((p, i) => fact(first + i, p))
 
 export const config = (fields: Readonly<Record<string, CborValue>> = {}): Uint8Array => encodeCanonicalCbor(new Map(Object.entries(fields)))

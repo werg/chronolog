@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import { MemoryBytesStore } from '@chronolog/records'
-import { AUTHORITY_DOMAIN, admitAs, createAuthorityFact, createLog, createLogIdentity, LogService, LogSession, type LogServiceApi } from '@chronolog/peer-session'
+import { AUTHORITY_DOMAIN, admitAs, createAuthorityEntry, createLog, createLogIdentity, LogService, LogSession, type LogServiceApi } from '@chronolog/peer-session'
 
 describe('authority pages on write replies', () => {
   it('discards the delayed page when both the writer and its reopened copy must keep the newer cursor', async () => {
@@ -9,7 +9,7 @@ describe('authority pages on write replies', () => {
     const owner = createLogIdentity()
     const member = createLogIdentity().publicKeyHex
     const reader = createLogIdentity().publicKeyHex
-    const service = new LogService({ identity: createLogIdentity(), autoAnchor: false, now })
+    const service = new LogService({ identity: createLogIdentity(), autoVote: false, now })
     const page = await createLog(service, { creator: owner })
     let replyReady!: () => void
     let deliver!: () => void
@@ -17,8 +17,8 @@ describe('authority pages on write replies', () => {
     const delivery = new Promise<void>(resolve => { deliver = resolve })
     const cursors: string[] = []
     const host = new Proxy(service, { get(target, property) {
-      if (property === 'submitAuthorityFact') return async (...args: Parameters<LogServiceApi['submitAuthorityFact']>) => {
-        const result = await target.submitAuthorityFact(...args)
+      if (property === 'submitAuthorityEntry') return async (...args: Parameters<LogServiceApi['submitAuthorityEntry']>) => {
+        const result = await target.submitAuthorityEntry(...args)
         expect(result.ok && result.authorityPage).toBeTruthy()
         replyReady()
         await delivery
@@ -42,9 +42,9 @@ describe('authority pages on write replies', () => {
     try {
       await Promise.race([pending, submitted])
       time += 1
-      const newer = createAuthorityFact({ logId: page.logId, author: owner, authorTimeMs: time,
+      const newer = createAuthorityEntry({ logId: page.logId, author: owner, authorTimeMs: time,
         assertions: admitAs(reader, 'reader') })
-      expect(await service.submitAuthorityFact(page.logId, newer)).toMatchObject({ ok: true })
+      expect(await service.submitAuthorityEntry(page.logId, newer)).toMatchObject({ ok: true })
       await session.syncWithHost()
       const tip = (await service.pullAfter(page.logId, AUTHORITY_DOMAIN, '')).next
       cursors.length = 0

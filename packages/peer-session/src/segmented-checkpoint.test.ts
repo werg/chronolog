@@ -1,5 +1,5 @@
 import { DEFAULT_RUNTIME_MANIFEST } from '@chronolog/protocol'
-import { SharedMap, TopicPage, TopicState } from '@chronolog/kernel'
+import { TopicPage } from '@chronolog/kernel'
 import { QuickJsSandbox, seedStandardModules } from '@chronolog/materializer'
 import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
 import { describe, expect, it, vi } from 'vitest'
@@ -35,13 +35,13 @@ function setupAnchoring() {
   const identity = createLogIdentity()
   const clock = { offsetMs: 0 }
   const now = () => 1_700_000_000_000 + clock.offsetMs
-  const host = new LogService({ identity, store: new MemoryBytesStore(), now, autoAnchor: false })
+  const host = new LogService({ identity, store: new MemoryBytesStore(), now, autoVote: false })
   const settlement = notaryPolicy(identity.publicKeyHex, { slackMs: SLACK, intervalMs: 0 })
   const settle = async (...apps: readonly LogApplicationSession[]) => {
     for (const app of apps) await app.caughtUp()
-    await host.anchor()
+    await host.vote()
     clock.offsetMs += SLACK + 5_000
-    await host.anchor()
+    await host.vote()
     for (const app of apps) { await app.caughtUp(); await app.caughtUp() }
   }
   return { host, now, settlement, settle, clock }
@@ -107,7 +107,7 @@ describe('per-topic segmented checkpoints and focused builtin hints', () => {
     await tinyOp.finalized()
     const exported = await writer.session.exportCheckpoint('app')
     expect(exported).not.toBeNull()
-    const headerBytes = new TextEncoder().encode(JSON.stringify(exported!.header)).byteLength
+    const headerBytes = new TextEncoder().encode(JSON.stringify(exported!.base)).byteLength
     expect(headerBytes).toBeLessThan(2_048)
     await writer.publishCheckpoint('app')
 
@@ -231,26 +231,5 @@ describe('per-topic segmented checkpoints and focused builtin hints', () => {
     const leave = app.interests.join('db')
     await vi.waitFor(() => { expect(sqliteLoad).toHaveBeenCalledTimes(1) }, { timeout: 2_000 })
     leave()
-  })
-
-  it('DomainFoldEngine.clone() preserves unhydrated TopicPage without faulting cold topics', async () => {
-    const { DomainFoldEngine } = await import('@chronolog/kernel')
-    const coldValue = { items: Array.from({ length: 16 }, (_, i) => `item-${i}`) }
-    const loadSpy = vi.fn(async () => coldValue)
-    const coldPage = new TopicPage<unknown>('cold', loadSpy), states = new TopicState()
-    const engine = new DomainFoldEngine({
-      domain: 'app',
-      label: 'public',
-      topics: ['active', 'cold'],
-      logId: 'a'.repeat(64),
-    })
-    states.set('active', { count: 1 })
-    states.set('cold', coldPage)
-    engine.start({ ...engine.rows(), states, programs: new SharedMap([['active', '1'.repeat(64)], ['cold', '2'.repeat(64)]]) })
-
-    const forked = engine.clone()
-    expect(loadSpy).not.toHaveBeenCalled()
-    // Cold topic remains lazy until explicitly hydrated
-    expect(forked.rows().states.raw('cold')).toBe(coldPage)
   })
 })

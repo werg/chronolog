@@ -1,17 +1,5 @@
-import { bytesToHex } from '@chronolog/canonical'
-import {
-  computeDerivationHash,
-  computeFactId,
-  computeIntentId,
-  signFact,
-  verifySignedFact,
-  type DerivationRecord,
-  type FactLabel,
-  type FactPart,
-  type FactTarget,
-  type SignedFact,
-  type UnifiedDerivationInputSalted,
-} from '@chronolog/kernel'
+import { bytesToHex, hexToBytes } from '@chronolog/canonical'
+import { computeDerivationHash, type DerivationRecord, type EntryStatement, type LogEntry, type UnifiedDerivationInputSalted } from '@chronolog/kernel'
 import type { CasPartition, ContentAddressedStore } from '@chronolog/records'
 
 export interface CleanForkSqliteHandle {
@@ -46,150 +34,36 @@ export type ClaimVerificationPolicy =
   | { readonly mode: 'spot-check'; readonly trustedSigners: ReadonlySet<string>; readonly threshold: number }
 
 // ---------------------------------------------------------------------------
-// Claims, audits and challenges, each a signed fact
+// Claims and challenges, each a note in an entry (`note/n`)
 // ---------------------------------------------------------------------------
 
-export type UnifiedClaimKind =
-  | 'build'
-  | 'publication'
-  | 'execution'
+export type ClaimKind = 'build' | 'publication' | 'execution'
 
-export interface UnifiedClaimPartInput {
-  readonly kind: UnifiedClaimKind
+/** What ran (or was built) and what came out. */
+export interface Claim {
+  readonly kind: ClaimKind
   readonly derivationHash: string
   readonly outputRoot: string
   readonly runtime?: string | null
-  /** Optional semantic invocation identity (`computeIntentId`) this execution claim memoizes. */
-  readonly intentId?: string | null
   readonly context?: unknown
 }
-
-export interface UnifiedAuditPartInput {
-  readonly outputRoot: string
-  readonly derivationHash?: string | null
-  readonly verdict: 'approved' | 'revoked'
-  readonly notes?: string | null
-}
-
-export interface UnifiedChallengePartInput {
+export interface Challenge {
   readonly derivationHash: string
-  readonly disputedFactId: string
+  /** The entry with the claim it disputes. */
+  readonly entry: string
   readonly claimedOutputRoot: string
   readonly expectedOutputRoot: string
 }
+/** Which entry says it, and whose: the author's id. */
+export interface Said { readonly entryId: string; readonly signerHex: string }
+export type SaidClaim = Required<Claim> & Said
 
-export interface ParsedClaimFact {
-  readonly factId: string
-  readonly intentId: string
-  readonly signerHex: string
-  readonly kind: UnifiedClaimKind
-  readonly derivationHash: string
-  readonly outputRoot: string
-  readonly runtime: string | null
-  readonly targetIntentId: string | null
-  readonly context: unknown
-}
+export const claimNote = ({ kind, derivationHash, outputRoot, runtime = null, context = null }: Claim): EntryStatement =>
+  ({ relation: 'claim', value: { kind, derivationHash, outputRoot, runtime, context } })
+export const challengeNote = ({ derivationHash, entry, claimedOutputRoot, expectedOutputRoot }: Challenge): EntryStatement =>
+  ({ relation: 'challenge', value: { derivationHash, entry: hexToBytes(entry), claimedOutputRoot, expectedOutputRoot } })
 
-export interface ParsedChallengeFact {
-  readonly factId: string
-  readonly signerHex: string
-  readonly derivationHash: string
-  readonly disputedFactId: string
-  readonly claimedOutputRoot: string
-  readonly expectedOutputRoot: string
-}
-
-export function buildClaimPart(input: UnifiedClaimPartInput): FactPart {
-  return {
-    kind: 'assertion',
-    relation: 'claim',
-    tuple: [
-      input.kind,
-      input.derivationHash,
-      input.outputRoot,
-      input.runtime ?? null,
-      input.intentId ?? null,
-      input.context ?? null,
-    ],
-  }
-}
-
-export function buildAuditPart(input: UnifiedAuditPartInput): FactPart {
-  return {
-    kind: 'assertion',
-    relation: 'audit',
-    tuple: [
-      input.outputRoot,
-      input.derivationHash ?? null,
-      input.verdict,
-      input.notes ?? null,
-    ],
-  }
-}
-
-export function buildChallengePart(input: UnifiedChallengePartInput): FactPart {
-  return {
-    kind: 'assertion',
-    relation: 'challenge',
-    tuple: [
-      input.derivationHash,
-      input.disputedFactId,
-      input.claimedOutputRoot,
-      input.expectedOutputRoot,
-    ],
-  }
-}
-
-/** Sign an executor-attested claim as a first-class `SignedFact` (single ML-DSA-65 signature). */
-export function signClaimFact(params: {
-  readonly target: FactTarget
-  readonly label: FactLabel
-  readonly authorPublicKey: Uint8Array
-  readonly signingSeed: Uint8Array
-  readonly authorTime?: number | null
-  readonly claim: UnifiedClaimPartInput
-  readonly extraParts?: readonly FactPart[]
-  readonly nonce?: Uint8Array
-}): SignedFact {
-  return signFact(
-    {
-      v: 1,
-      author: params.authorPublicKey,
-      authorTime: params.authorTime ?? null,
-      target: params.target,
-      label: params.label,
-      parts: [...(params.extraParts ?? []), buildClaimPart(params.claim)],
-      ...(params.nonce !== undefined ? { nonce: params.nonce } : {}),
-    },
-    params.signingSeed,
-  )
-}
-
-/** Sign a dispute challenge as a first-class `SignedFact` (single ML-DSA-65 signature). */
-export function signChallengeFact(params: {
-  readonly target: FactTarget
-  readonly label: FactLabel
-  readonly authorPublicKey: Uint8Array
-  readonly signingSeed: Uint8Array
-  readonly authorTime?: number | null
-  readonly challenge: UnifiedChallengePartInput
-  readonly nonce?: Uint8Array
-}): SignedFact {
-  return signFact(
-    {
-      v: 1,
-      author: params.authorPublicKey,
-      authorTime: params.authorTime ?? null,
-      target: params.target,
-      label: params.label,
-      parts: [buildChallengePart(params.challenge)],
-      ...(params.nonce !== undefined ? { nonce: params.nonce } : {}),
-    },
-    params.signingSeed,
-  )
-}
-
-const VALID_CLAIM_KINDS = new Set<string>(['build', 'publication', 'execution'])
+const CLAIM_KINDS: ReadonlySet<unknown> = new Set<ClaimKind>(['build', 'publication', 'execution'])
 
 /**
  * Canonical claim reference: a lowercase SHA-256 digest, bare (derivation hashes) or as a `cas:sha256-<digest>` CAS ref (package builds). Anything else
@@ -197,124 +71,25 @@ const VALID_CLAIM_KINDS = new Set<string>(['build', 'publication', 'execution'])
  */
 const CLAIM_REF_RE = /^(?:cas:sha256-)?[0-9a-f]{64}$/u
 const isClaimRef = (value: unknown): value is string => typeof value === 'string' && CLAIM_REF_RE.test(value)
+const textOr = (value: unknown): string | null => typeof value === 'string' ? value : null
 
-/**
- * Verify `fact` once and extract all well-formed `claim` assertions it carries. A claim whose
- * `derivationHash`, or `outputRoot` is not a canonical reference (`isClaimRef`) is
- * dropped as malformed.
- */
-export function extractClaimAssertions(fact: SignedFact): readonly ParsedClaimFact[] {
-  if (!verifySignedFact(fact)) return []
-  const factId = computeFactId(fact)
-  const intentId = computeIntentId(fact)
-  const signerHex = bytesToHex(fact.author)
-  const out: ParsedClaimFact[] = []
-  for (const part of fact.parts) {
-    if (part.kind !== 'assertion' || part.relation !== 'claim') continue
-    const [kind, derivationHash, outputRoot, runtime, targetIntentId, context] = part.tuple
-    if (
-      typeof kind !== 'string' || !VALID_CLAIM_KINDS.has(kind) ||
-      !isClaimRef(derivationHash) || !isClaimRef(outputRoot)
-    ) continue
-    out.push({
-      factId,
-      intentId,
-      signerHex,
-      kind: kind as UnifiedClaimKind,
-      derivationHash,
-      outputRoot,
-      runtime: typeof runtime === 'string' ? runtime : null,
-      targetIntentId: typeof targetIntentId === 'string' ? targetIntentId : null,
-      context: context ?? null,
-    })
-  }
-  return out
+function notesOf<T>(entry: LogEntry, relation: string, read: (value: Record<string, unknown>) => T | null): readonly (T & Said)[] {
+  return entry.notes.flatMap(note => {
+    if (note.relation !== relation || note.value === null || typeof note.value !== 'object') return []
+    const said = read(note.value as Record<string, unknown>)
+    return said === null ? [] : [{ ...said, entryId: entry.id, signerHex: entry.by }]
+  })
 }
 
-/** Verify `fact` once and extract all well-formed `challenge` assertions it carries. */
-export function extractChallengeAssertions(fact: SignedFact): readonly ParsedChallengeFact[] {
-  if (!verifySignedFact(fact)) return []
-  const factId = computeFactId(fact)
-  const signerHex = bytesToHex(fact.author)
-  const out: ParsedChallengeFact[] = []
-  for (const part of fact.parts) {
-    if (part.kind !== 'assertion' || part.relation !== 'challenge') continue
-    const [derivationHash, disputedFactId, claimedOutputRoot, expectedOutputRoot] = part.tuple
-    if (
-      typeof derivationHash !== 'string' ||
-      typeof disputedFactId !== 'string' ||
-      typeof claimedOutputRoot !== 'string' ||
-      typeof expectedOutputRoot !== 'string'
-    ) continue
-    out.push({
-      factId,
-      signerHex,
-      derivationHash,
-      disputedFactId,
-      claimedOutputRoot,
-      expectedOutputRoot,
-    })
-  }
-  return out
-}
+/** The well-formed claims in an entry. One whose references are not canonical (`isClaimRef`) is left out. The entry's signature was checked before a log took it. */
+export const claimsIn = (entry: LogEntry): readonly SaidClaim[] => notesOf(entry, 'claim', ({ kind, derivationHash, outputRoot, runtime, context }) =>
+  CLAIM_KINDS.has(kind) && isClaimRef(derivationHash) && isClaimRef(outputRoot) ? { kind: kind as ClaimKind, derivationHash, outputRoot, runtime: textOr(runtime), context: context ?? null } : null)
 
-export interface ParsedAuditFact {
-  readonly factId: string
-  readonly signerHex: string
-  readonly outputRoot: string
-  readonly derivationHash: string | null
-  readonly verdict: 'approved' | 'revoked'
-  readonly notes: string | null
-}
+export const challengesIn = (entry: LogEntry): readonly (Challenge & Said)[] => notesOf(entry, 'challenge', ({ derivationHash, entry: of, claimedOutputRoot, expectedOutputRoot }) =>
+  isClaimRef(derivationHash) && of instanceof Uint8Array && of.length === 32 && isClaimRef(claimedOutputRoot) && isClaimRef(expectedOutputRoot)
+    ? { derivationHash, entry: bytesToHex(of), claimedOutputRoot, expectedOutputRoot } : null)
 
-/** Sign a package/output audit assertion as a first-class `SignedFact` (single ML-DSA-65 signature). */
-export function signAuditFact(params: {
-  readonly target: FactTarget
-  readonly label: FactLabel
-  readonly authorPublicKey: Uint8Array
-  readonly signingSeed: Uint8Array
-  readonly authorTime?: number | null
-  readonly audit: UnifiedAuditPartInput
-  readonly nonce?: Uint8Array
-}): SignedFact {
-  return signFact(
-    {
-      v: 1,
-      author: params.authorPublicKey,
-      authorTime: params.authorTime ?? null,
-      target: params.target,
-      label: params.label,
-      parts: [buildAuditPart(params.audit)],
-      ...(params.nonce !== undefined ? { nonce: params.nonce } : {}),
-    },
-    params.signingSeed,
-  )
-}
-
-/** Verify `fact` once and extract all well-formed `audit` assertions it carries. */
-export function extractAuditAssertions(fact: SignedFact): readonly ParsedAuditFact[] {
-  if (!verifySignedFact(fact)) return []
-  const factId = computeFactId(fact)
-  const signerHex = bytesToHex(fact.author)
-  const out: ParsedAuditFact[] = []
-  for (const part of fact.parts) {
-    if (part.kind !== 'assertion' || part.relation !== 'audit') continue
-    const [outputRoot, derivationHash, verdict, notes] = part.tuple
-    if (typeof outputRoot !== 'string') continue
-    if (verdict !== 'approved' && verdict !== 'revoked') continue
-    out.push({
-      factId,
-      signerHex,
-      outputRoot,
-      derivationHash: typeof derivationHash === 'string' ? derivationHash : null,
-      verdict,
-      notes: typeof notes === 'string' ? notes : null,
-    })
-  }
-  return out
-}
-
-export interface EvaluateClaimFactsResult {
+export interface EvaluateClaimsResult {
   readonly accepted: boolean
   /** Explicitly separates independent replay verification from configured quorum trust. */
   readonly basis: 'replay' | 'quorum-trust' | 'none'
@@ -328,34 +103,34 @@ export interface EvaluateClaimFactsResult {
    */
   readonly equivocators: readonly string[]
   /** Claims validly signed against a different derivationHash (e.g. pre-reordering revision); NEVER sanctioned as fraud. */
-  readonly staleClaims: readonly ParsedClaimFact[]
+  readonly staleClaims: readonly SaidClaim[]
   readonly sanctions: readonly SanctionVerdict[]
 }
 
 /**
- * Unified claim evaluator over first-class `SignedFact`s.
+ * What the claims in a log's entries say about a derivation.
  * - Separates stale claims (different `derivationHash` after history reordering) from actual fraud.
  * - Rejects ambiguous quorum ties (`ambiguous: true`) instead of choosing by encounter order.
  * - Reports explicit verification `basis` (`'replay'` vs `'quorum-trust'` vs `'none'`).
  * - Drops every claim of a signer that equivocates (two outputs for one derivation) and reports it.
  * - Throws `CLAIM_POLICY_THRESHOLD_INVALID` for a quorum threshold that is not an integer >= 1.
  */
-export function evaluateClaimFacts(
+export function evaluateClaims(
   derivation: DerivationRecord,
-  claimFacts: readonly SignedFact[],
+  entries: readonly LogEntry[],
   policy: ClaimVerificationPolicy,
   replayFn?: (derivation: DerivationRecord) => string,
   sanctionedSigners: ReadonlySet<string> = new Set(),
-): EvaluateClaimFactsResult {
+): EvaluateClaimsResult {
   if (policy.mode !== 'replay' && !(Number.isSafeInteger(policy.threshold) && policy.threshold >= 1)) {
     throw new Error('CLAIM_POLICY_THRESHOLD_INVALID')
   }
   const drvHash = computeDerivationHash(derivation)
-  const allMatching: ParsedClaimFact[] = []
-  const staleClaims: ParsedClaimFact[] = []
+  const allMatching: SaidClaim[] = []
+  const staleClaims: SaidClaim[] = []
 
-  for (const fact of claimFacts) {
-    for (const c of extractClaimAssertions(fact)) {
+  for (const entry of entries) {
+    for (const c of claimsIn(entry)) {
       if (sanctionedSigners.has(c.signerHex)) continue
       if (c.derivationHash === drvHash) allMatching.push(c)
       else staleClaims.push(c)

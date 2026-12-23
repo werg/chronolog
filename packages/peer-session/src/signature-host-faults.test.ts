@@ -2,23 +2,26 @@
  * A signature check that this device could not carry out is no answer: nothing is refused for it and nothing is recorded, what was taken
  * before it stays whole, and the same thing is taken when it comes again.
  */
+import { give, given, said, written } from './entries.fixture.js'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { utf8 } from '@chronolog/canonical'
 import { CLAIM_FORMAT, clearMLDSA65Memo, DEFAULT_RUNTIME_MANIFEST, HostFaultError, verifyClaim, type SignedClaim } from '@chronolog/protocol'
-import { verifyEnvelopeOuter, verifySignedFact, type EncryptedFactEnvelope } from '@chronolog/kernel'
 import { QuickJsSandbox, type ReducerInvocationInput } from '@chronolog/materializer'
 import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
 import type * as Mldsa65 from '../../protocol/src/mldsa65.js'
-import { admitAs, AUTHORITY_DOMAIN, createAuthorityFact, signHostRequest, signJoinAttestation, verifyHostRequestSignature } from './datalog-authority.js'
-import { anchorHeader, anchorStatementHash, signAnchorStatement, verifyAnchorHeader, verifyAnchorStatement, type AnchorStatement } from './log-anchors.js'
+import { genesisRecordOf } from './log-session-genesis.js'
+import { AUTHORITY_DOMAIN, createAuthorityEntry, signHostRequest, signJoinAttestation, verifyHostRequestSignature } from './datalog-authority.js'
+import { entryHolds, entryRow, keysById, votesRecord } from './entry-log.js'
+import { checkedEntry } from './log-entries.js'
 import type { LogApplicationSession } from './log-application.js'
 import { LogAuthorityView } from './log-authority-view.js'
 import { encodePeerFactMessage, memoryFrameLanePair, PeerFactLink } from './log-peer-facts.js'
 import { closePagesAfterEach, meshPage, SECRET } from './log-peer-mesh-fixture.js'
-import { createLog, createLogIdentity, LogService, LogSession } from './log-session.js'
+import { buildLogGenesis, createLog, createLogIdentity, LogService, LogSession } from './log-session.js'
+import type { DomainRecord } from './log-session-types.js'
 import { sealGroupLockbox } from './log-session-identity.js'
-import { signCheckpointClaim, verifyCheckpointClaim } from './log-signatures.js'
 import { encodeLogWire } from './log-wire.js'
+import { signedVote, votesBy } from './votes.fixture.js'
 
 /** How many more checks this device can make before it fails; the module sits under every caller. */
 const device = vi.hoisted(() => ({ checks: Infinity }))
@@ -42,22 +45,18 @@ afterEach(recover)
 closePagesAfterEach()
 
 describe('a signature that this device could not check', () => {
-  it('is neither good nor bad, whoever asks', () => {
+  it('is neither good nor bad, whoever asks', async () => {
     const me = createLogIdentity(), logId = 'ab'.repeat(32), now = 1_700_000_000_000
     const signer = { publicKey: me.publicKey, signingSeed: me.signingSeed }
-    const statement = signAnchorStatement(me, { logId, domain: 'feed', seq: 0, prev: null, atMs: now, covers: [] })
-    const claim = signCheckpointClaim(signer, { logId, domain: 'feed', throughMs: now, stateRoot: 'cd'.repeat(32) })
-    const request = signHostRequest({ action: 'pull', logId, body: {}, issuedAtMs: now, signer })
-    const fact = createAuthorityFact({ logId, author: me, authorTimeMs: now, assertions: admitAs(createLogIdentity().publicKeyHex, 'reader') })
-    const envelope: EncryptedFactEnvelope = { v: 1, format: 'chronolog-enc-fact/v1', target: { kind: 'log', logId }, label: 'default', epoch: 1, author: me.publicKey, authorTime: now, ciphertext: utf8('x'), authorSignature: new Uint8Array(3309) }
+    const vote = entryRow(logId, votesRecord({ domain: 'feed', privacy: { content: 'public' } } as DomainRecord), (await signedVote(me, { logId, domain: 'feed', at: now })).entry).outer
+    const request = signHostRequest({ to: 'https://service.test', action: 'read', logId, body: {}, issuedAtMs: now, signer })
+    const { genesis } = buildLogGenesis({ creator: me, creatorAccountId: 'me', createdAtMs: now })
+    const entry = written(me, { logId: genesis.logId, domain: AUTHORITY_DOMAIN, at: now, says: [{ relation: 'admit', value: {} }] })
     const signed: SignedClaim = { payload: { format: CLAIM_FORMAT, kind: 'audit', outputRef: `cas:sha256-${'ab'.repeat(32)}`, verdict: 'approved' }, signer: me.publicKeyHex, signature: '00'.repeat(3309) }
     const askers: [string, () => unknown, unknown][] = [
-      ['anchor', () => verifyAnchorStatement(statement), true],
-      ['anchor header', () => verifyAnchorHeader(anchorHeader(statement)), true],
-      ['checkpoint', () => verifyCheckpointClaim(claim), true],
+      ['entry', () => entryHolds(vote, () => me.publicKey), true],
       ['request', () => verifyHostRequestSignature(request), true],
-      ['fact', () => verifySignedFact(fact), true],
-      ['envelope', () => verifyEnvelopeOuter(envelope).ok, false],
+      ['entry', () => checkedEntry(genesis, genesisRecordOf(genesis, AUTHORITY_DOMAIN)!, entry.entry, keysById(entry.keys)) !== null, true],
       ['claim', () => verifyClaim(signed), false],
     ]
     for (const [name, ask, answer] of askers) {
@@ -92,14 +91,14 @@ describe('the authority view', () => {
     const service = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
     const owner = createLogIdentity(), issuer = createLogIdentity()
     const genesis = await createLog(service, { creator: owner, trustedIssuers: [issuer.publicKeyHex], domains: [{ domain: 'feed', isDefaultDomain: true, topics: ['feed'] }] })
-    const base = (await service.pullAfter(genesis.logId, AUTHORITY_DOMAIN, '')).entries.flatMap(e => e.publicFact ?? [])
-    const t = Math.max(Date.now(), ...base.map(f => f.authorTime ?? 0))
+    const base = (await service.pullAfter(genesis.logId, AUTHORITY_DOMAIN, '')).entries.flatMap(e => said(e.entry) ?? [])
+    const t = Math.max(Date.now(), ...base.map(f => f.head.at ?? 0))
     const join = (n: number) => {
       const guest = createLogIdentity(), body = { accountId: `account-${n}`, issuedAtMs: t, expiresAtMs: t + 60_000 }
-      return createAuthorityFact({
+      return createAuthorityEntry({
         logId: genesis.logId, author: guest, authorTimeMs: t + n,
         assertions: [{ relation: 'join', issuerHex: issuer.publicKeyHex, ...body, signatureHex: signJoinAttestation(issuer.signingSeed, { logId: genesis.logId, deviceHex: guest.publicKeyHex, ...body }) }],
-      })
+      }).said
     }
     const joins = [join(1), join(2), join(3)]
     const view = new LogAuthorityView(genesis)
@@ -181,11 +180,11 @@ describe('what a peer sends', () => {
     for (const text of ['one', 'two', 'three']) await a.write('feed', 'add', text)
     await a.sync()
     const ids = a.session.peerItems('feed').map(i => i.id)
-    const { facts } = await a.session.peerFacts('feed', ids)
+    const facts = await given(a.session, 'feed', ids)
     expect(facts).toHaveLength(3)
     const held = (): number => b.session.peerItems('feed').filter(i => ids.includes(i.id)).length
     failAfter(1)
-    await expect(b.session.ingestPeerFacts('feed', facts)).rejects.toThrow(HostFaultError)
+    await expect(give(b.session, 'feed', facts)).rejects.toThrow(HostFaultError)
     expect(held()).toBe(1)
 
     // A link that hears of it ends, and holds nothing against the peer
@@ -195,28 +194,26 @@ describe('what a peer sends', () => {
     const link = new PeerFactLink({ session: b.session, lane: mine, peerMayRead: () => true, selfReads: () => true, initiator: false, signal: stop.signal, onViolation: e => heard.push(e) })
     link.start()
     failAfter(0)
-    await theirs.send(encodePeerFactMessage({ t: 'facts', d: 'feed', facts }))
+    await theirs.send(encodePeerFactMessage({ t: 'entries', d: 'feed', entries: facts.map(f => f.entry), keys: facts[0]!.keys }))
     await expect.poll(() => heard.length, { timeout: 5_000 }).toBe(1)
     expect(heard[0]).toBeInstanceOf(HostFaultError)
     expect(link.stats.rejected).toBe(0)
     stop.abort()
 
     recover()
-    expect(await b.session.ingestPeerFacts('feed', facts)).toMatchObject({ accepted: ids, rejected: 0 })
+    expect(await give(b.session, 'feed', facts)).toMatchObject({ accepted: ids, rejected: 0 })
     expect(held()).toBe(3)
 
-    // Statements of a signer: one after the other
-    const statements: AnchorStatement[] = []
-    for (let seq = 0; seq < 3; seq++) {
-      const last = statements.at(-1)
-      statements.push(signAnchorStatement(a.identity, { logId: a.logId, domain: 'feed', seq, prev: last === undefined ? null : anchorStatementHash(last), atMs: Date.now(), covers: [] }))
-    }
-    const count = (): number => b.session.anchorStatements('feed').filter(s => s.signer === a.publicKeyHex).length
+    // Votes: one after the other
+    const votes: Awaited<ReturnType<typeof signedVote>>[] = []
+    const before = votesBy(b.session, 'feed', a.publicKeyHex), at = Date.now()
+    for (let i = 0; i < 3; i++) votes.push(await signedVote(a.identity, { logId: a.logId, domain: 'feed', at: at + i, after: (votes.at(-1) ?? before.at(-1))?.id }))
+    const count = (): number => votesBy(b.session, 'feed', a.publicKeyHex).length - before.length, entries = votes.map(v => v.entry)
     failAfter(2)
-    await expect(b.session.ingestPeerAnchors('feed', statements)).rejects.toThrow(HostFaultError)
+    await expect(b.session.ingestPeerVotes('feed', entries)).rejects.toThrow(HostFaultError)
     expect(count()).toBe(2)
     recover()
-    expect(await b.session.ingestPeerAnchors('feed', statements)).toMatchObject({ rejected: 0 })
+    expect(await b.session.ingestPeerVotes('feed', entries)).toMatchObject({ rejected: 0 })
     expect(count()).toBe(3)
   }, 120_000)
 })

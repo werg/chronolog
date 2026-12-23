@@ -179,11 +179,6 @@ class Pace {
   #of(by: string): number { return this.#ms.get(by) ?? this.#first }
 }
 const clamped = (ms: number): number => Math.round(Math.min(MOST_WAIT_MS, Math.max(LEAST_WAIT_MS, ms)))
-/** In the journal: the random number of the entry this voter wrote after it lost what it had said. */
-const LOST = 'lost'
-/** For a new journal under a key that may have voted already. */
-export const lostJournal = (): { readonly records: readonly { readonly key: string; readonly value: string }[] } => ({ records: [{ key: LOST, value: randomNumber() }] })
-const randomNumber = (): string => bytesToHex(globalThis.crypto.getRandomValues(new Uint8Array(32)))
 const SIGNED_ELSEWHERE = 'CONSENSUS_SIGNED_ELSEWHERE'
 /** Words in one vote; more go into the next one. */
 const MAX_STEPS = 256
@@ -443,7 +438,7 @@ export class VoteAgreements {
         // The others know a word that this journal doesn't
         if (out !== undefined && written === null) await this.#lose()
         else if (out !== undefined || this.#places.some(p => sameQuestion(p, question))) { resolve(hexToBytes(written!)); return }
-        if (await this.#mayHaveSpoken(question)) { resolve(null); return }
+        if (this.#mayHaveSpoken(question)) { resolve(null); return }
         if (!this.#sure(voters, true)) { this.#unsure.add({ voters, first: true, go: () => { this.#enqueue(null, step) } }); return }
         const entry = written !== null ? hexToBytes(written) : choose()
         if (entry !== null) {
@@ -646,7 +641,7 @@ export class VoteAgreements {
     const journal = this.#options.journal
     // Agreed before a restart: the votes that show it are still there, and nothing is said any more
     if (!o.places.has(this.#self) || this.#error !== null || await journal.get(`agree/${o.key}/agreed`) !== null) { await this.#catchUp(o); return }
-    if (await this.#mayHaveSpoken(o.question)) { o.silent = 'lost'; await this.#catchUp(o); this.#askLater(o); return }
+    if (this.#mayHaveSpoken(o.question)) { o.silent = 'lost'; await this.#catchUp(o); this.#askLater(o); return }
     o.silent = this.#sure(o.voters, false) ? null : 'asking'
     if (o.silent !== null) {
       this.#unsure.add({ voters: o.voters, first: false, go: () => { this.#enqueue(o, () => this.#begin(o)) } })
@@ -714,15 +709,15 @@ export class VoteAgreements {
   }
 
   /** Whether what this voter said on `question` may be forgotten: its journal is lost, and the question may be older than that. */
-  async #mayHaveSpoken(question: VoteQuestion): Promise<boolean> {
-    const number = await this.#options.journal.get<string>(LOST)
+  #mayHaveSpoken(question: VoteQuestion): boolean {
+    const number = this.#options.journal.lost
     if (number === null) return false
     try { return this.#host.after?.(number, question) !== true } catch { return true }
   }
 
   /** The journal is an old copy. From here on it is like a lost one, for every open question. */
   async #lose(): Promise<void> {
-    await this.#options.journal.write([{ key: LOST, value: randomNumber() }])
+    await this.#options.journal.lose()
     this.#steps.length = 0
     this.#places.length = 0
     for (const o of this.#open.values()) {

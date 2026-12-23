@@ -7,6 +7,8 @@ import { readStatement, writeStatement } from './authority-relations.js'
 import { circleId } from './circles.js'
 import { acceptMessage, joinAttestationMessage, type AuthorityAssertion } from './datalog-authority.js'
 import { DEFAULT_DOMAIN_PRIVACY } from './domain-records.js'
+import { genesisLogId } from './genesis-parts.js'
+import { buildLogGenesis, createLogIdentity } from './log-session.js'
 
 /**
  * One statement and more of each relation, for readers in other languages: `fields` with bytes as { hex }, and `bytes`, the canonical CBOR
@@ -23,6 +25,13 @@ const program = { module: MODULE, exportName: 'default', imports: { 'app/more': 
 const attested = { issuerHex: whole, issuedAtMs: T0, expiresAtMs: T0 + 1, signatureHex: some(3309, 9) }
 const step = { number: 2, hash: hash('step') }
 const signed = { key: new Uint8Array(1952).fill(7), signature: new Uint8Array(3309).fill(9) }
+const home = (() => {
+  const body = {
+    ...buildLogGenesis({ creator: createLogIdentity({ signingSeed: new Uint8Array(32).fill(1), wrapSeed: new Uint8Array(64).fill(1) }), creatorAccountId: 'ann', createdAtMs: T0, domains: [{ domain: 'app', topics: ['list'], isDefaultDomain: true }] }).genesis,
+    seed: hash('seed'),
+  }
+  return { ...body, logId: genesisLogId(body) }
+})()
 const cut = { v: 2 as const, logId: log, domain: 'app', viewName: 'list', cutTimeMs: T0, viewRoot: hash('root') }
 const share = { encapsulatedKeyHex: some(1088, 1), ciphertextHex: some(48, 2) }
 
@@ -34,7 +43,8 @@ const SAID: { readonly [R in Relation]: readonly Omit<Extract<AuthorityAssertion
   accept: [{ job: 'job-7', keyHex: whole, signatureHex: some(3309, 3) }],
   revoke_device: [{ principalHex: ann }],
   revoke_keyring: [{ principalHex: ann, keeps: [] }, { principalHex: ann, keeps: [ben, log].sort() }],
-  grant: [{ subject: `pid:${ann}`, role: 'writer', target: PAGE }, { subject: 'acct:ann', role: 'reader', target: 'topic:notes', untilMs: T0 }],
+  grant: [{ subject: `pid:${ann}`, role: 'writer', target: PAGE }, { subject: 'acct:ann', role: 'reader', target: 'topic:notes', untilMs: T0 },
+    ...['@anyone', '@signed-in', 'org:github:choir'].map(subject => ({ subject, role: 'reader' as const, target: PAGE }))],
   revoke_grant: [{ subject: '@anyone', role: 'reader', target: PAGE }],
   role: [{ name: 'helper', label: 'Helper', caps: ['read', 'write'] }, { name: 'helper', label: '', caps: null }],
   capability: [{ name: 'escrow.arbiter', label: 'Arbiter' }, { name: 'escrow.arbiter', label: 'Arbiter', description: 'Settles', defaultRoles: ['admin', 'writer'] }],
@@ -61,7 +71,7 @@ const SAID: { readonly [R in Relation]: readonly Omit<Extract<AuthorityAssertion
   group_pseudonyms: [{ group: 'team', epoch: 1, pseudonyms: [hash('p')] }],
   import: [
     {
-      alias: 'home', sourceLogId: log, viewName: 'list', sourceGenesis: { logId: log, creatorPublicKeyHex: whole },
+      alias: 'home', sourceLogId: log, viewName: 'list', sourceGenesis: home,
       cut: {
         ...cut, auth: {
           kind: 'quorum', authoritySeq: 1, signers: [signed],
@@ -102,7 +112,7 @@ const SAID: { readonly [R in Relation]: readonly Omit<Extract<AuthorityAssertion
   approve_join: [{ principalHex: ann }, { principalHex: ann, role: 'writer' }],
   default_role: [{ role: 'reader' }, { role: null }],
   branch_policy: [{ branch: 'main', policy: { kind: 'personal', owner: { key: ann }, read: { mode: 'restricted', keys: [ann], hidden: true } } }, { branch: 'main', policy: null }],
-  quorum: [{ quorum: { gated: ['govern'], threshold: 2, approvers: 'holders:govern' } }, { quorum: { gated: ['admit', 'govern'], approvers: 'signers' } }, { quorum: null }],
+  quorum: [{ quorum: { gated: ['govern'], threshold: 2, approvers: 'holders:govern' } }, { quorum: { gated: ['admit', 'govern'], approvers: 'signers' } }, { quorum: { gated: ['@anyone', '@invite', '@signed-in', 'admit', 'org:*'], threshold: 1, approvers: 'acct:ann' } }, { quorum: null }],
   propose: [{ nonce: some(16, 5), expiresAtMs: T0, assertions: [{ relation: 'grant', subject: 'acct:ann', role: 'admin', target: PAGE }, { relation: 'revoke_device', principalHex: ann }] }],
   endorse: [{ proposalId: hash('proposal') }],
   withdraw_proposal: [{ proposalId: hash('proposal') }],

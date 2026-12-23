@@ -2,7 +2,6 @@ import { readFile } from 'node:fs/promises'
 import { beforeAll, describe, expect, it } from 'vitest'
 import { bytesToHex, hexToBytes, NO_STEP, principalOf } from '@chronolog/canonical'
 import { signMLDSA65Sync } from '@chronolog/crypto'
-import { } from '@chronolog/kernel'
 import { PROTOCOL_ENGINE_MANIFESTS } from '@chronolog/materializer/protocol-artifacts'
 import type { ProtocolEngineFactory } from '@chronolog/materializer/protocol-engine'
 import { createWasiProtocolEngine } from '@chronolog/materializer/protocol-wasi'
@@ -202,7 +201,7 @@ describe('a committee orders a domain', () => {
     for (const m of net.members.slice(2)) m.driver!.close()
     for (const m of net.members) if (m.chain.height > 1) { m.chain = member.chain; m.settled.length = member.settled.length }
     net.cut = () => false
-    const again = await net.start(0, {})
+    const again = await net.start(0, { create: 'lost' })
     await net.run(60_000)
     expect(again.status()).toMatchObject({ phase: 'silent', waiting: { state: 'journal-lost', until: 'next-batch' } })
     expect(net.sent.slice(before).filter(s => s.from === 0 && s.frame[0]! < 4)).toEqual([])
@@ -249,7 +248,7 @@ describe('a committee orders a domain', () => {
     for (const m of net.members.slice(0, 2)) {
       m.driver!.close()
       Object.assign(m, { store: new MemoryBytesStore() })
-      await net.start(m.index, {})
+      await net.start(m.index, { create: 'lost' })
     }
     net.fact(1)
     await net.run(60_000)

@@ -1,17 +1,10 @@
 import { domainLabel } from './domain-records.js'
 import type { FoldScratch, VerificationPolicy, VerifySetting } from './log-session-types.js'
-import { bytesToHex, sha256Sync, utf8 } from '@chronolog/canonical'
+import { hexToBytes, sha256Sync, utf8 } from '@chronolog/canonical'
+import { commandRequestKey } from '@chronolog/protocol'
 import { FoldInterruptedError, type DomainFoldEngine, type FoldedFact, type PendingStep } from '@chronolog/kernel'
-import {
-  computeFactId,
-  computeIntentId,
-  type FoldRow,
-  type AuthorityOracle,
-  type CommandOutcomeRecord,
-  type SignedFact,
-  type FactPart,
-  type UnsignedFact,
-} from '@chronolog/kernel'
+import type { AuthorityOracle, CommandOutcomeRecord, EntryDraft, EntryStatement, FactLabel, FoldRow, LogEntry } from '@chronolog/kernel'
+import type { GuestEntry } from './datalog-authority.js'
 import type { LogAuthorityView } from './log-authority-view.js'
 import type {
   DerivationClaimIndex,
@@ -19,7 +12,7 @@ import type {
   DerivationAnswer,
 } from '@chronolog/materializer/derivation-table'
 import type * as DerivationTableModule from '@chronolog/materializer/derivation-table'
-import { buildClaimPart } from '@chronolog/derivations'
+import { claimNote } from '@chronolog/derivations'
 import type { DomainRecord } from './log-session-types.js'
 import type { LogSession } from './log-session.js'
 
@@ -45,13 +38,16 @@ export async function preloadProcesses(): Promise<void> {
   await loadDerivationModule()
 }
 
+/** What this device wants to write, and its date. */
+export interface OwnDraft extends EntryDraft { readonly at: number }
+
 export interface LogSessionDerivationsAccess {
-  readonly claimFacts: Map<string, { readonly domain: string; readonly fact: SignedFact; readonly timeMs: number }>
+  readonly claimFacts: Map<string, { readonly domain: string; readonly entry: LogEntry }>
   readonly now: () => number
   /** Run work that executes derivations, fetching the content it reaches for (`LogSession.#withContent`). */
   withContent<T>(work: () => Promise<T>): Promise<T>
   derivationClaims: DerivationClaimIndex | null
-  claimBacklog: SignedFact[] | null
+  claimBacklog: { readonly entry: LogEntry; readonly label: string }[] | null
   readonly authorityView: LogAuthorityView | null
   readonly identity: LogSession['identity']
   derivations: DerivationModule | null
@@ -64,21 +60,14 @@ export interface LogSessionDerivationsAccess {
   readonly abortable: Map<string, AbortSignal>
   fold(engine: DomainFoldEngine, rows: readonly FoldRow[], tried?: Set<string>, scratch?: FoldScratch): Promise<readonly CommandOutcomeRecord[]>
   makeAuthorityOracle(): AuthorityOracle
-  readonly pendingAttestations: Map<string, { readonly domain: string; readonly answer: DerivationAnswer; readonly intentId?: string }>
+  readonly pendingAttestations: Map<string, { readonly domain: string; readonly answer: DerivationAnswer; readonly factId?: string }>
   /** Side module builds compiled here to claim, by build key (`sideBuildKey`). */
   readonly pendingBuildClaims: Map<string, { readonly domain: string; readonly programRef: string; readonly format: string }>
   readonly domainSpecs: Map<string, DomainRecord>
-  readonly getGroupKey: LogSession['getGroupKey']
-  guestCredentialParts(spec: DomainRecord): readonly FactPart[]
-  readonly logId: LogSession['logId']
-  commitAuthored(domain: string, unsigned: UnsignedFact, options: {
-    readonly nowMs: number
-    readonly attest: boolean | 'deferred'
-    readonly currentEpoch?: number
-    /** Content ids declared beyond what the parts carry (`#declarations`). */
-    readonly content?: readonly string[]
-  }): Promise<{
-    readonly fact: SignedFact
+  readonly logId: string
+  guestCredentialNotes(spec: DomainRecord): readonly EntryStatement[]
+  commitAuthored(domain: string, draft: OwnDraft, options: { readonly attest: boolean | 'deferred' }): Promise<{
+    readonly entry: LogEntry
     readonly factId: string
     readonly provisionalOutcome: CommandOutcomeRecord | undefined
     readonly provisionalOutcomes: readonly CommandOutcomeRecord[]
@@ -100,13 +89,13 @@ export interface LogSessionDerivationsAccess {
   topicsOf(table: DerivationTable, domain: string): readonly string[]
 }
 
-/** Index a fact's execution claims (kept until the derivation module loads). */
-export function ingestClaims(session: LogSessionDerivationsAccess, domain: string, fact: SignedFact, timeMs?: number): void {
-  if (fact.parts.some(p => p.kind === 'assertion' && p.relation === 'claim')) {
-    session.claimFacts.set(computeFactId(fact), { domain, fact, timeMs: timeMs ?? fact.authorTime ?? session.now() })
-  }
-  if (session.derivationClaims !== null) session.derivationClaims.ingest(fact)
-  else session.claimBacklog?.push(fact)
+/** Index an entry's execution claims (kept until the derivation module loads). */
+export function ingestClaims(session: LogSessionDerivationsAccess, domain: string, entry: LogEntry): void {
+  if (!entry.notes.some(note => note.relation === 'claim')) return
+  session.claimFacts.set(entry.id, { domain, entry })
+  const label = domainLabel(session.domainSpecs.get(domain))!
+  if (session.derivationClaims !== null) session.derivationClaims.ingest(entry, label)
+  else session.claimBacklog?.push({ entry, label })
 }
 
 /** Whether an indexed claim's signer held `decide` on the page (`canDecideDerivation`). */
@@ -117,14 +106,14 @@ export function claimAllowed(session: LogSessionDerivationsAccess, claim: { read
   return session.authorityView.canDecideDerivation(
     claim.signerHex,
     Number.MAX_SAFE_INTEGER,
-    meta !== undefined ? { fact: meta.fact, timeMs: meta.timeMs } : undefined,
+    meta === undefined ? undefined : { entry: meta.entry },
   )
 }
 
 /** Whether this session's signer holds `decide` on the page, so it may publish execution claims. */
-export function canIAttest(session: LogSessionDerivationsAccess, fact: Pick<SignedFact, 'author' | 'parts' | 'target'>, timeMs: number): boolean {
+export function canIAttest(session: LogSessionDerivationsAccess, entry: GuestEntry): boolean {
   if (session.authorityView === null) return true
-  return session.authorityView.canDecideDerivation(bytesToHex(session.identity.publicKey), Number.MAX_SAFE_INTEGER, { fact, timeMs })
+  return session.authorityView.canDecideDerivation(session.identity.id, Number.MAX_SAFE_INTEGER, { entry })
 }
 
 /** Load `chronolog:derive` (once), and index the claims seen so far. */
@@ -134,7 +123,7 @@ export async function ensureDerivations(session: LogSessionDerivationsAccess): P
   if (session.derivations !== null) return
   session.derivations = module
   const index = new module.DerivationClaimIndex()
-  for (const fact of session.claimBacklog) index.ingest(fact)
+  for (const { entry, label } of session.claimBacklog) index.ingest(entry, label)
   session.claimBacklog = null
   session.derivationClaims = index
 }
@@ -157,37 +146,37 @@ export interface AttestedFold {
 }
 
 /**
- * Fold `fact` on a copy of what this device shows, while the domain folds on, recording only
+ * Fold `entry` on a copy of what this device shows, while the domain folds on, recording only
  * requests actually executed here. An answer taken from another writer is theirs.
  */
-export async function attestDerivations(session: LogSessionDerivationsAccess, domain: string, fact: SignedFact, nowMs: number, signal?: AbortSignal): Promise<AttestedFold> {
+export async function attestDerivations(session: LogSessionDerivationsAccess, domain: string, entry: LogEntry, signal?: AbortSignal): Promise<AttestedFold> {
   for (;;) {
-    try { return await attestNow(session, domain, fact, nowMs, signal) } catch (err) {
+    try { return await attestNow(session, domain, entry, signal) } catch (err) {
       // It rests on a fact that is not folded yet: what it would compute without that one is not
       // this device's to claim
       if (!(err instanceof FoldInterruptedError) || err.reason !== 'fact-unfinished') throw err
       const move = session.nextFoldMove(domain)
       if (move !== undefined) await move
-      else if (!await session.withDomainLock(domain, () => session.actOnPending(domain, once(commandTopics(fact))))) return { answers: new Map() }
+      else if (!await session.withDomainLock(domain, () => session.actOnPending(domain, once(commandTopics(entry))))) return { answers: new Map() }
       signal?.throwIfAborted()
     }
   }
 }
 
-async function attestNow(session: LogSessionDerivationsAccess, domain: string, fact: SignedFact, nowMs: number, signal?: AbortSignal): Promise<AttestedFold> {
+async function attestNow(session: LogSessionDerivationsAccess, domain: string, entry: LogEntry, signal?: AbortSignal): Promise<AttestedFold> {
   const used = new Map<string, DerivationAnswer>()
   const live = session.engines.get(domain)!
   const view = session.authorityView
   const authorityVersion = view?.version ?? -1
   // Use exactly the live fold's authority position, including expiring grants.
   // A backdated write must still be inserted in order by a rebuild.
-  const at = fact.authorTime ?? nowMs
+  const at = entry.head.at!
   const current = at >= (view?.latestTimeMs ?? 0)
   const position = current ? at : Number.MAX_SAFE_INTEGER
   const items = session.foldedCount(domain)
   const engine = live.trial()
   await session.syncBindings(engine, domain, position)
-  const factId = computeFactId(fact)
+  const factId = entry.id
   const tables = new Map<string, DerivationTable>()
   let result: readonly CommandOutcomeRecord[]
   const folded: FoldedFact[] = []
@@ -198,10 +187,9 @@ async function attestNow(session: LogSessionDerivationsAccess, domain: string, f
     // author may know a descriptor before its code; unavailable content still interrupts
     // before any fact is authored, and advisory prefetch never determines correctness.
     result = await session.fold(engine, [{
-      fact,
+      entry,
       authorityPosition: position,
       authority: session.makeAuthorityOracle(),
-      timeMs: at,
       committed: one => { folded.push(one) },
     }])
   } finally {
@@ -228,30 +216,22 @@ export function once(topics: readonly string[]): ActUntil {
   return { topics, done: () => passes++ > 0 }
 }
 
-/** The topics `fact` writes commands to. */
-export function commandTopics(fact: SignedFact): readonly string[] {
-  return fact.parts.flatMap(p => p.kind === 'command' ? [p.topic] : [])
-}
+/** The topics an entry writes commands to, those of one it takes over included. */
+export const commandTopics = (entry: Pick<LogEntry, 'commands' | 'takes'>): readonly string[] => commandsOf(entry).map(c => c.topic)
 
-/** Whether two facts write the same topics with the same commands: a fact written again does. */
-export function sameCommands(a: SignedFact, b: SignedFact): boolean {
-  const commands = (fact: SignedFact) => JSON.stringify(fact.parts.flatMap(p => p.kind === 'command' ? [[p.topic, p.command]] : []))
+/** The commands an entry carries out: its own, or those of the entry it takes over. */
+export const commandsOf = (entry: Pick<LogEntry, 'commands' | 'takes'>) => entry.takes?.entry.commands ?? entry.commands
+
+/** Whether two entries write the same topics with the same commands: one written again does. */
+export function sameCommands(a: LogEntry, b: LogEntry): boolean {
+  const commands = (entry: LogEntry) => JSON.stringify(entry.commands.map(c => [c.topic, c.command]))
   return commands(a) === commands(b)
 }
 
-const intents = new WeakMap<SignedFact, string>()
 
-/**
- * The request `fact` carries: its command id, else its intent id. Programs see it as `tx.operationId`,
- * the person's operation goes by it, and a fact written again for this one is signed with it.
- */
-export function requestIdOf(fact: SignedFact): string {
-  if (fact.commandId !== undefined) return fact.commandId
-  let id = intents.get(fact)
-  if (id === undefined) intents.set(fact, id = computeIntentId(fact))
-  return id
-}
-
+/** The hash by which the log names what `entry` asks for: the ids of its effects are made from it, as `ctx.effectId` makes them. */
+export const requestHash = (logId: string, label: FactLabel, entry: LogEntry): string =>
+  commandRequestKey({ logId, topic: 'application', partition: label === 'public' ? 'public' : `encrypted/${label}`, author: entry.by, commandId: entry.request!.id })
 /** The steps a stopped fold waits for: that of the fact it stopped at, then those behind it. */
 export function stepsOf(err: FoldInterruptedError): readonly PendingStep[] {
   return [...(err.factId !== undefined && err.derivation !== undefined ? [{ factId: err.factId, derivation: err.derivation }] : []), ...err.behind]
@@ -281,13 +261,13 @@ export function claimContext(a: Pick<DerivationAnswer, 'readsRoot' | 'hotPagesRe
 
 /**
  * Sign and queue an execution claim for each derivation this device executed while folding and
- * has not claimed yet (`modules.derive.attest`): one claims-only fact per domain. Returns how
+ * has not claimed yet (`modules.derive.attest`): one entry with nothing but claims per domain. Returns how
  * many claims it queued.
  */
 export async function publishAttestations(session: LogSessionDerivationsAccess): Promise<number> {
-  const mine = bytesToHex(session.identity.publicKey)
-  const byDomain = new Map<string, FactPart[]>()
-  for (const [key, { domain, answer: a, intentId }] of session.pendingAttestations) {
+  const mine = session.identity.id
+  const byDomain = new Map<string, EntryStatement[]>()
+  for (const [key, { domain, answer: a, factId }] of session.pendingAttestations) {
     if (session.derivationUses.has(domain)) continue
     session.pendingAttestations.delete(key)
     const spec = session.domainSpecs.get(domain)
@@ -296,15 +276,15 @@ export async function publishAttestations(session: LogSessionDerivationsAccess):
     if (label !== 'public' && (a.outputContentRef === undefined || a.readsContentRef === undefined)) continue
     const claimed = session.derivationClaims?.claims(a.keys.drvHash, label).some(c => c.signerHex === mine && c.runtime === a.profile && c.readsRoot === a.readsRoot && c.outputRoot === a.outputRoot) ?? false
     if (claimed) continue
-    let parts = byDomain.get(domain)
-    if (parts === undefined) byDomain.set(domain, parts = [])
-    parts.push(buildClaimPart({
+    let notes = byDomain.get(domain)
+    if (notes === undefined) byDomain.set(domain, notes = [])
+    notes.push(claimNote({
       kind: 'execution',
       derivationHash: a.keys.drvHash,
       outputRoot: a.outputRoot,
       runtime: a.profile,
-      ...(intentId !== undefined ? { intentId } : {}),
-      context: claimContext(a),
+      // Which entry's command it ran: who is no member claims only for their own (`#guestOf` in the service)
+      context: { ...claimContext(a), ...(factId === undefined ? {} : { of: factId }) },
     }))
   }
   // A build is a derivation too: its key, the program it gave, the build format
@@ -313,30 +293,16 @@ export async function publishAttestations(session: LogSessionDerivationsAccess):
     const spec = session.domainSpecs.get(domain)
     if (spec === undefined || domainLabel(spec) !== 'public') continue
     if (session.derivationClaims?.claims(key, 'public').some(c => c.signerHex === mine && c.runtime === format && c.outputRoot === programRef) === true) continue
-    let parts = byDomain.get(domain)
-    if (parts === undefined) byDomain.set(domain, parts = [])
-    parts.push(buildClaimPart({ kind: 'execution', derivationHash: key, outputRoot: programRef, runtime: format }))
+    let notes = byDomain.get(domain)
+    if (notes === undefined) byDomain.set(domain, notes = [])
+    notes.push(claimNote({ kind: 'execution', derivationHash: key, outputRoot: programRef, runtime: format }))
   }
   let queued = 0
-  for (const [domain, parts] of byDomain) {
-    const spec = session.domainSpecs.get(domain)!
-    const nowMs = session.now()
-    const currentEpoch = domainLabel(spec) === 'public' ? undefined : (session.getGroupKey(domainLabel(spec))?.epoch ?? 1)
-    const credential = session.guestCredentialParts(spec)
-    const allParts = credential.length > 0 ? [...parts, ...credential] : parts
-    const target = { kind: 'log' as const, logId: session.logId }
-    if (!canIAttest(session, { author: session.identity.publicKey, parts: allParts, target }, nowMs)) continue
-    await session.commitAuthored(domain, {
-      v: 1,
-      author: session.identity.publicKey,
-      authorTime: nowMs,
-      target,
-      label: domainLabel(spec),
-      ...(currentEpoch !== undefined ? { epoch: currentEpoch } : {}),
-      parts: allParts,
-      nonce: globalThis.crypto.getRandomValues(new Uint8Array(12)),
-    }, { nowMs, attest: false, ...(currentEpoch !== undefined ? { currentEpoch } : {}) })
-    queued += parts.length
+  for (const [domain, claims] of byDomain) {
+    const at = session.now(), notes = [...claims, ...session.guestCredentialNotes(session.domainSpecs.get(domain)!)]
+    if (!canIAttest(session, { by: mine, head: { log: hexToBytes(session.logId), domain, by: hexToBytes(mine), at }, notes, family: null })) continue
+    await session.commitAuthored(domain, { at, notes }, { attest: false })
+    queued += claims.length
   }
   return queued
 }

@@ -1,12 +1,15 @@
+import { give } from './entries.fixture.js'
 import { expect, it } from 'vitest'
 import { bytesToHex, sha256Sync, utf8 } from '@chronolog/canonical'
-import type { DomainProgram } from '@chronolog/kernel'
+import { decodeEntry, type DomainProgram } from '@chronolog/kernel'
 import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
 import {
-  admitAs, anchorStatementHash, buildLogGenesis, committeePolicy, createLog, createLogIdentity, LogService, LogSession, notaryPolicy, reconcilePeerSessions,
-  signAnchorStatement, encodeCheckpointBundle, signCheckpointClaim, type SettlementPolicy,
+  admitAs, buildLogGenesis, committeePolicy, createLog, createLogIdentity, LogService, LogSession, notaryPolicy, reconcilePeerSessions,
+  encodeCheckpointBundle, type SettlementPolicy,
 } from './index.js'
 import { certifyDomain, putFinalityCertificate, verifyFinalityCertificate } from './finality-certificate.js'
+import type { OpenedEntry } from './entry-log.js'
+import { giveVotes, signedVote, votesBy, votesFor, votesOf } from './votes.fixture.js'
 
 /**
  * A `domain_finality` fact for the authority domain itself: the signers it replaces decide it and
@@ -25,7 +28,7 @@ const guest = () => admitAs(createLogIdentity().publicKeyHex, 'writer')
 
 async function log(old: readonly Identity[], young: readonly Identity[]) {
   const clock = { t: 1_000_000 }, owner = createLogIdentity()
-  const { genesis, facts } = buildLogGenesis({
+  const { genesis, entries: facts } = buildLogGenesis({
     creator: owner, createdAtMs: clock.t, finality: policyOf(old), domains: [{ domain: 'd', topics: ['list'], isDefaultDomain: true }],
     initialAuthority: [...old, ...young].flatMap(k => admitAs(k.publicKeyHex, 'writer')),
   })
@@ -34,14 +37,14 @@ async function log(old: readonly Identity[], young: readonly Identity[]) {
     initialBindings: [{ domain: 'd', topic: 'list', programHash: LIST.hash, initialState: [] }], ...(store !== undefined ? { store } : {}),
   })
   const own = open(owner), olds = old.map(k => open(k)), youngs = young.map(k => open(k))
-  await own.ingestPeerFacts('authority', facts)
+  await give(own, 'authority', facts)
   /** Everyone syncs through the first and signs what is due, twice. */
   const round = async (sessions: readonly LogSession[], ms = SLACK + 10) => {
     clock.t += ms
     const [hub, ...others] = sessions
     for (let i = 0; i < 2; i++) {
       for (const r of others) await reconcilePeerSessions(hub!, r)
-      for (const r of sessions) await r.publishAnchors()
+      for (const r of sessions) await r.publishVotes()
     }
     for (const r of others) await reconcilePeerSessions(hub!, r)
   }
@@ -110,7 +113,7 @@ it('a write dated just after a rotation by someone who had not seen it is decide
   const raced = await other.submitAuthority(guest())
   // Two old signers see the write first, everyone else the rotation
   for (const r of olds.slice(0, 2)) await reconcilePeerSessions(other, r)
-  for (const r of olds.slice(0, 2)) await r.publishAnchors()
+  for (const r of olds.slice(0, 2)) await r.publishVotes()
   for (let i = 0; i < 4; i++) await round([...all, other], i === 0 ? 100 : SLACK + 10)
   const ids = [turned, raced].map(r => (r as { factId: string }).factId)
   for (const r of [...all, other]) expect(decided(r, ids)).toEqual(['final', 'final'])
@@ -132,7 +135,7 @@ it('a write dated just after a rotation by someone who had not seen it is decide
   expect(through(own)).toBeGreaterThanOrEqual(later)
 })
 
-it('replicas agree whatever order the rotation, later writes and statements reach them in', async () => {
+it('replicas agree whatever order the rotation, later writes and votes reach them in', async () => {
   const { clock, own, olds, youngs, open, round } = await log(people(4), people(4))
   const all = [own, ...olds, ...youngs]
   await round(all)
@@ -145,25 +148,25 @@ it('replicas agree whatever order the rotation, later writes and statements reac
   clock.t += 5
   await keep(own.submitAuthority(guest()))
   for (let i = 0; i < 3; i++) await round(all)
-  const facts = own.heldFacts('authority')!, statements = own.anchorStatements('authority')
-  const turned = facts.filter(f => f.authorTime === clock.t - 3 * (SLACK + 10) - 5)
+  const facts = own.heldEntries('authority')!, votes = votesOf(own, 'authority')
+  const turned = facts.filter(f => f.said.head.at === clock.t - 3 * (SLACK + 10) - 5)
   expect(turned).toHaveLength(1)
-  for (const order of ['facts first', 'statements first', 'rotation last', 'one by one'] as const) {
+  for (const order of ['facts first', 'votes first', 'rotation last', 'one by one'] as const) {
     const s = open(createLogIdentity())
-    if (order === 'facts first') { await s.ingestPeerFacts('authority', facts); await s.ingestAnchors(statements) }
-    if (order === 'statements first') { await s.ingestAnchors(statements); await s.ingestPeerFacts('authority', facts) }
-    if (order === 'rotation last') { await s.ingestPeerFacts('authority', facts.filter(f => !turned.includes(f))); await s.ingestAnchors(statements); await s.ingestPeerFacts('authority', turned) }
+    if (order === 'facts first') { await give(s, 'authority', facts); await s.ingestPeerVotes('authority', votes) }
+    if (order === 'votes first') { await s.ingestPeerVotes('authority', votes); await give(s, 'authority', facts) }
+    if (order === 'rotation last') { await give(s, 'authority', facts.filter(f => !turned.includes(f))); await s.ingestPeerVotes('authority', votes); await give(s, 'authority', turned) }
     if (order === 'one by one') {
-      for (const f of [...facts].reverse()) await s.ingestPeerFacts('authority', [f])
-      for (const a of statements) await s.ingestAnchors([a])
+      for (const f of [...facts].reverse()) await give(s, 'authority', [f])
+      for (const vote of votes) await s.ingestPeerVotes('authority', [vote])
     }
     expect([order, decided(s, ids), through(s)]).toEqual([order, ['final', 'final', 'final'], through(own)])
   }
 })
 
-it('through a service that only stores and relays: the replaced signers\' closing statements reach everyone', async () => {
+it('through a service that only stores and relays: the replaced signers\' closing votes reach everyone', async () => {
   const clock = { t: 1_000_000 }, owner = createLogIdentity(), old = people(4), young = people(4)
-  const service = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore(), now: () => clock.t, autoAnchor: false })
+  const service = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore(), now: () => clock.t, autoVote: false })
   const genesis = await createLog(service, {
     creator: owner, createdAtMs: clock.t, finality: policyOf(old), domains: [{ domain: 'd', topics: ['list'], isDefaultDomain: true }],
     initialAuthority: [...old, ...young].flatMap(k => admitAs(k.publicKeyHex, 'writer')),
@@ -172,7 +175,7 @@ it('through a service that only stores and relays: the replaced signers\' closin
   const own = open(owner), olds = old.map(open), youngs = young.map(open)
   const round = async (sessions: readonly LogSession[]) => {
     clock.t += SLACK + 10
-    for (let i = 0; i < 3; i++) for (const s of sessions) { await s.syncWithHost(); await s.publishAnchors(); await s.syncWithHost() }
+    for (let i = 0; i < 3; i++) for (const s of sessions) { await s.syncWithHost(); await s.publishVotes(); await s.syncWithHost() }
   }
   const all = [own, ...olds, ...youngs]
   await round(all)
@@ -190,7 +193,7 @@ it('a service that is the notary closes its segment and hands over; one named by
   const clock = { t: 1_700_000_000_000 }, owner = createLogIdentity()
   for (const starts of [true, false]) {
     const notary = createLogIdentity(), device = createLogIdentity()
-    const service = new LogService({ identity: notary, store: new MemoryBytesStore(), now: () => clock.t, autoAnchor: false })
+    const service = new LogService({ identity: notary, store: new MemoryBytesStore(), now: () => clock.t, autoVote: false })
     const from = starts ? notary : device, to = starts ? device : notary
     const genesis = await createLog(service, {
       creator: owner, createdAtMs: clock.t, finality: policyOf([from]), domains: [{ domain: 'd', topics: ['list'], isDefaultDomain: true }],
@@ -200,8 +203,8 @@ it('a service that is the notary closes its segment and hands over; one named by
     const round = async () => {
       clock.t += SLACK + 10
       for (let i = 0; i < 3; i++) {
-        await signer!.syncWithHost(); await signer!.publishAnchors(); await signer!.syncWithHost()
-        await service.anchor()
+        await signer!.syncWithHost(); await signer!.publishVotes(); await signer!.syncWithHost()
+        await service.vote()
         await own!.syncWithHost()
       }
     }
@@ -230,13 +233,11 @@ it('a device that starts from a checkpoint past the rotation follows the new sig
   const candidates = []
   for (const domain of ['authority', 'd']) {
     const bundle = (await own.exportCheckpoint(domain))!
-    const claim = signCheckpointClaim(own.identity, { logId: own.logId, domain, throughMs: bundle.header.throughMs, stateRoot: bundle.stateRoot })
-    const bytes = encodeCheckpointBundle(bundle)
-    candidates.push({ checkpoint: { claim, stateRoot: bundle.stateRoot, throughMs: bundle.header.throughMs, bundle: { roots: [], bytes: bytes.byteLength } } as never, bundle: bytes })
+    candidates.push({ checkpoint: (await own.signCheckpoint(bundle.base))!, bundle: encodeCheckpointBundle(bundle) })
   }
   const joiner = open(createLogIdentity())
   expect(await joiner.installCheckpoints(candidates)).toEqual({ installed: ['authority', 'd'], refused: [] })
-  expect(joiner.heldFacts('authority')).toHaveLength(0)
+  expect(joiner.heldEntries('authority')).toHaveLength(0)
   const cut = through(joiner)
   expect(cut).toBe(through(own))
   const later = clock.t += 10
@@ -246,8 +247,8 @@ it('a device that starts from a checkpoint past the rotation follows the new sig
     await round([own, ...youngs])
     // Only what lies past the checkpoint is sent to it: nothing the old signer signed
     for (const domain of ['authority', 'd']) {
-      await joiner.ingestPeerFacts(domain, own.heldFacts(domain)!.filter(f => f.authorTime! > cut))
-      await joiner.ingestAnchors(own.anchorStatements(domain).filter(s => youngs.some(y => y.identity.publicKeyHex === s.signer)))
+      await give(joiner, domain, own.heldEntries(domain)!.filter(f => f.said.head.at! > cut))
+      await joiner.ingestPeerVotes(domain, votesOf(own, domain, v => youngs.some(y => y.identity.id === bytesToHex(v.head.by))))
     }
   }
   expect(through(joiner)).toBeGreaterThanOrEqual(later)
@@ -258,7 +259,7 @@ it('an offline certificate follows the rotation from the genesis alone; the repl
   const { clock, genesis, own, olds, youngs, round } = await log(people(4), people(4))
   const all = [own, ...olds, ...youngs], young = youngs.map(s => s.identity)
   await round(all)
-  const before = own.heldFacts('authority')!
+  const before = own.heldEntries('authority')!
   const at = clock.t += 5
   expect(await own.submitAuthority([...rotation(young), { relation: 'domain_finality', domain: 'd', verifier: { verifier: 'anchor-quorum', policy: policyOf(young) } }])).toMatchObject({ ok: true })
   for (let i = 0; i < 3; i++) await round(all)
@@ -267,8 +268,8 @@ it('an offline certificate follows the rotation from the genesis alone; the repl
   const { factId } = await own.authorCommand({ domain: 'd', topic: 'list', command: 'add', input: 'x' })
   for (let i = 0; i < 2; i++) await round([own, ...youngs])
   const held = {
-    genesis, authorityFacts: own.heldFacts('authority')!, facts: own.heldFacts('d')!,
-    authorityStatements: own.anchorStatements('authority'), statements: own.anchorStatements('d'),
+    genesis, authorityFacts: own.heldEntries('authority')!, facts: own.heldEntries('d')!,
+    ...await votesFor(own, 'd'),
   }
   const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
   const authority = await certifyDomain(cas, { ...held, domain: 'authority' })
@@ -285,27 +286,19 @@ it('an offline certificate follows the rotation from the genesis alone; the repl
     await expect(verifyFinalityCertificate(forged, cas)).rejects.toThrow('FINALITY_CERTIFICATE_INVALID:binding')
   }
 
-  // The old signers alone, sealing on and on over what they hold: nothing past the rotation is final by them
-  const olders = olds.map(s => s.identity)
-  const extended = held.authorityStatements.filter(s => olders.some(o => o.publicKeyHex === s.signer))
-  for (const o of olders) {
-    const tip = extended.filter(s => s.signer === o.publicKeyHex).sort((a, b) => a.seq - b.seq).at(-1)!
-    extended.push(signAnchorStatement(o, { logId: genesis.logId, domain: 'authority', seq: tip.seq + 1, prev: anchorStatementHash(tip), atMs: clock.t + 100_000, covers: [] }))
-  }
-  const stale = await certifyDomain(cas, { ...held, domain: 'authority', authorityStatements: extended })
+  // The old signers alone, closing on and on over what they hold: nothing past the rotation is final by them
+  const olders = olds.map(s => s.identity), theirs = (vote: OpenedEntry) => olders.some(o => o.id === bytesToHex(decodeEntry(vote.entry).head.by))
+  const opened = (await own.openedVotes('authority')).filter(theirs), late = clock.t + 100_000
+  const goesOn = (o: Identity, after?: string) => signedVote(o, { logId: genesis.logId, domain: 'authority', at: late, after, closed: late - SLACK })
+  const more = await Promise.all(olders.map(o => goesOn(o, votesBy(own, 'authority', o.publicKeyHex).at(-1)?.id)))
+  const stale = await certifyDomain(cas, { ...held, domain: 'authority', votes: [], authorityVotes: [...opened, ...more.map(({ entry, keys }) => ({ entry, key: keys[0]![1], sealing: null }))] })
   expect(stale.certificate.cut).toEqual({ lane: 'authored-order', finalThroughMs: at })
 
-  // A second chain of statements that never lists the rotation: a reader with the genesis alone cannot tell
-  const chain = olders.map(o => signAnchorStatement(o, {
-    logId: genesis.logId, domain: 'authority', seq: 0, prev: null, atMs: clock.t + 100_000, covers: [],
-  }))
-  const listed = held.authorityStatements.filter(s => s.atMs < at && olders.some(o => o.publicKeyHex === s.signer))
+  // Second votes that never list the rotation, after those before it: a reader with the genesis alone cannot tell
+  const hiding = await Promise.all(olders.map(o => goesOn(o, votesBy(own, 'authority', o.publicKeyHex).filter(v => v.head.at! < at).at(-1)?.id)))
   const hidden = await certifyDomain(cas, {
-    ...held, domain: 'authority', authorityFacts: before,
-    authorityStatements: [...listed, ...olders.map((o, i) => {
-      const tip = listed.filter(s => s.signer === o.publicKeyHex).sort((a, b) => a.seq - b.seq).at(-1)
-      return tip === undefined ? chain[i]! : signAnchorStatement(o, { logId: genesis.logId, domain: 'authority', seq: tip.seq + 1, prev: anchorStatementHash(tip), atMs: clock.t + 100_000, covers: [] })
-    })],
+    ...held, domain: 'authority', authorityFacts: before, votes: [],
+    authorityVotes: [...opened.filter(v => decodeEntry(v.entry).head.at! < at), ...hiding.map(({ entry, keys }) => ({ entry, key: keys[0]![1], sealing: null }))],
   })
   expect(hidden.certificate.segments).toHaveLength(1)
   expect((hidden.certificate.cut as { finalThroughMs: number }).finalThroughMs).toBeGreaterThan(at)
@@ -323,7 +316,7 @@ it('an offline certificate refuses a late rotation as the replicas do', async ()
   for (let i = 0; i < 2; i++) await round([...all, away])
   const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
   const made = await certifyDomain(cas, {
-    genesis, domain: 'authority', authorityFacts: own.heldFacts('authority')!, facts: [], authorityStatements: own.anchorStatements('authority'), statements: [],
+    genesis, domain: 'authority', authorityFacts: own.heldEntries('authority')!, facts: [], ...await votesFor(own, 'authority'),
   })
   expect(made.accepted.has(late.factId)).toBe(false)
   expect(made.certificate.segments).toHaveLength(1)
@@ -344,16 +337,16 @@ it('a log whose replaced signer was away waits at the rotation, and goes on when
   expect(stopped).toBeLessThan(at)
   for (let i = 0; i < 3; i++) await round([own, ...youngs], 86_400_000)
   expect(through(own)).toBe(stopped)
-  const facts = own.heldFacts('authority')!, statements = own.anchorStatements('authority')
+  const facts = own.heldEntries('authority')!, votes = votesOf(own, 'authority')
   const again = [owner, ...olds.map(s => s.identity), ...youngs.map(s => s.identity)].map(k => open(k))
-  for (const s of again) { await s.ingestPeerFacts('authority', facts); await s.ingestAnchors(statements) }
+  for (const s of again) { await give(s, 'authority', facts); await s.ingestPeerVotes('authority', votes) }
   for (let i = 0; i < 2; i++) await round(again)
   for (const s of again) expect([through(s) > at, s.factStatus('authority', turned.factId)]).toEqual([true, 'final'])
 })
 
 it('a late rotation through a service that is the notary is refused by every device, and the service goes on signing', async () => {
   const clock = { t: 1_700_000_000_000 }, owner = createLogIdentity(), notary = createLogIdentity(), young = createLogIdentity()
-  const service = new LogService({ identity: notary, store: new MemoryBytesStore(), now: () => clock.t, autoAnchor: false })
+  const service = new LogService({ identity: notary, store: new MemoryBytesStore(), now: () => clock.t, autoVote: false })
   const genesis = await createLog(service, {
     creator: owner, createdAtMs: clock.t, finality: policyOf([notary]), domains: [{ domain: 'd', topics: ['list'], isDefaultDomain: true }],
     initialAuthority: admitAs(young.publicKeyHex, 'writer'),
@@ -363,8 +356,8 @@ it('a late rotation through a service that is the notary is refused by every dev
   const round = async (...sessions: readonly LogSession[]) => {
     clock.t += SLACK + 10
     for (let i = 0; i < 3; i++) {
-      for (const s of sessions) { await s.syncWithHost(); await s.publishAnchors(); await s.syncWithHost() }
-      await service.anchor()
+      for (const s of sessions) { await s.syncWithHost(); await s.publishVotes(); await s.syncWithHost() }
+      await service.vote()
     }
     for (const s of sessions) await s.syncWithHost()
   }
@@ -398,18 +391,17 @@ it('a device that starts from a checkpoint refuses a late rotation, dated before
   clock.t += 500
   await own.submitAuthority(guest())
   for (let i = 0; i < 2; i++) await round(all)
-  const bundle = (await own.exportCheckpoint('authority'))!, bytes = encodeCheckpointBundle(bundle), cut = bundle.header.throughMs
-  const claim = signCheckpointClaim(own.identity, { logId: own.logId, domain: 'authority', throughMs: cut, stateRoot: bundle.stateRoot })
+  const bundle = (await own.exportCheckpoint('authority'))!, bytes = encodeCheckpointBundle(bundle), cut = bundle.base.throughMs
+  const checkpoint = (await own.signCheckpoint(bundle.base))!
   clock.t += 5
   const after = await away[1]!.submitAuthority(rotation(young)) as { factId: string }
   clock.t += 500
   await own.submitAuthority(guest())
   for (let i = 0; i < 2; i++) await round(all)
   const joiner = open(createLogIdentity())
-  const checkpoint = { claim, stateRoot: bundle.stateRoot, throughMs: cut, bundle: { roots: [], bytes: bytes.byteLength } } as never
   expect(await joiner.installCheckpoints([{ checkpoint, bundle: bytes }])).toEqual({ installed: ['authority'], refused: [] })
-  await joiner.ingestPeerFacts('authority', own.heldFacts('authority')!.filter(f => f.authorTime! > cut))
-  await joiner.ingestAnchors(own.anchorStatements('authority'))
+  await give(joiner, 'authority', own.heldEntries('authority')!.filter(f => f.said.head.at! > cut))
+  await giveVotes(own, joiner)
   const reached = through(own)
   expect(through(joiner)).toBe(reached)
   // Both reach it now, and everyone else
@@ -440,7 +432,7 @@ it('two of three close the authority: each of two losses is replaced, and those 
   // The key in the safe is not needed in daily running
   const ids = [await settled([own, orderer, second], guest())]
   const bundle = (await own.exportCheckpoint('authority'))!, bytes = encodeCheckpointBundle(bundle)
-  const { throughMs } = bundle.header
+  const { throughMs } = bundle.base, checkpoint = (await own.signCheckpoint(bundle.base))!
 
   // The orderer is lost, and its key goes on signing for a thief; then the second machine is lost, too
   ids.push(await settled([own, second, safe, third], rotation([third, second, safe].map(s => s.identity))))
@@ -463,10 +455,9 @@ it('two of three close the authority: each of two losses is replaced, and those 
   await reconcilePeerSessions(asleep, own)
   // One that starts from before both changes follows them
   const joiner = open(createLogIdentity())
-  const claim = signCheckpointClaim(owner, { logId: own.logId, domain: 'authority', throughMs, stateRoot: bundle.stateRoot })
-  expect(await joiner.installCheckpoints([{ checkpoint: { claim, stateRoot: bundle.stateRoot, throughMs, bundle: { roots: [], bytes: bytes.byteLength } } as never, bundle: bytes }])).toEqual({ installed: ['authority'], refused: [] })
-  await joiner.ingestPeerFacts('authority', own.heldFacts('authority')!.filter(f => f.authorTime! > throughMs))
-  await joiner.ingestAnchors(own.anchorStatements('authority'))
+  expect(await joiner.installCheckpoints([{ checkpoint, bundle: bytes }])).toEqual({ installed: ['authority'], refused: [] })
+  await give(joiner, 'authority', own.heldEntries('authority')!.filter(f => f.said.head.at! > throughMs))
+  await giveVotes(own, joiner)
   for (const s of [asleep, joiner]) {
     expect(through(s)).toBe(cut)
     expect(decided(s, ids.slice(1))).toEqual(ids.slice(1).map(() => 'final'))

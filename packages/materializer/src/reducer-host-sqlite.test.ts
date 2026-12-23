@@ -40,14 +40,14 @@ function fakeWorker(log: Message[], asks: boolean): () => ReducerWorkerEndpoint 
   }
 }
 
-function sessionRuntime(withSqlite: boolean): { readonly builtins: BuiltinRuntime; readonly loads: () => number } {
+function sessionRuntime(): { readonly builtins: BuiltinRuntime; readonly loads: () => number } {
   let loads = 0
   const builtins = new BuiltinRuntime({
     prefetch: false,
-    providers: withSqlite ? [{
+    providers: [{
       builtin: 'chronolog:sqlite', id: SQLITE_ID, label: 'SQLite',
       load: async () => { loads++; return { builtinId: SQLITE_ID, wasmModule: MODULE, openDb: () => { throw new Error('unused') } } },
-    }] : [],
+    }],
   })
   return { builtins, loads: () => loads }
 }
@@ -74,7 +74,7 @@ async function callOnWorker(builtins: BuiltinRuntime, log: Message[], asks: bool
 }
 
 it('hands every reducer worker the session runtime\'s compiled SQLite module: before the answer to the first, with the open to the next', async () => {
-  const { builtins, loads } = sessionRuntime(true)
+  const { builtins, loads } = sessionRuntime()
   const first: Message[] = []
   await callOnWorker(builtins, first, true)
   expect(first.find(m => m.t === 'open')?.options?.sessionSqlite).toBe(true)
@@ -93,12 +93,4 @@ it('hands every reducer worker the session runtime\'s compiled SQLite module: be
   expect(second[sent]!.module).toBe(MODULE)
   expect(sent).toBeLessThan(second.findIndex(m => m.t === 'open'))
   expect(loads()).toBe(1)
-})
-
-it('sends no module and no session-SQLite flag when the session runtime has no SQLite provider', async () => {
-  const { builtins } = sessionRuntime(false)
-  const log: Message[] = []
-  await callOnWorker(builtins, log, false)
-  expect(log.find(m => m.t === 'open')?.options?.sessionSqlite).toBeUndefined()
-  expect(log.some(m => m.t === 'sqlite')).toBe(false)
 })

@@ -3,9 +3,9 @@ import { expect } from 'vitest'
 import { PAGE, STANDARD_AUTHORITY_RULES_REF, STANDARD_ROLES_REF, signMLDSA65Sync } from '@chronolog/authority'
 import { bytesToHex } from '@chronolog/canonical'
 import { memberChanging, memberCommitment, memberLasting } from '@chronolog/crypto'
-import { encodeKernelCbor } from '@chronolog/kernel'
+import { encodeKernelCbor, type LogEntry } from '@chronolog/kernel'
 import {
-  AuthorityRegisters, acceptMessage, applyAuthorityFact, authorityStateOf, createAuthorityFact, deviceSubjectOf, evaluationOf, replayAuthority, signJoinAttestation,
+  AuthorityRegisters, acceptMessage, applyAuthorityEntry, authorityStateOf, createAuthorityEntry, deviceSubjectOf, evaluationOf, replayAuthority, signJoinAttestation,
   type AuthorityAssertion, type AuthorityGenesis, type KeyLimit,
 } from './datalog-authority.js'
 import { genesisSigners } from './authority-signers.js'
@@ -40,12 +40,12 @@ export function page(overrides?: Partial<AuthorityGenesis>) {
   }
   let regs = AuthorityRegisters.initial(genesis)
   let now = START
-  const history: { fact: ReturnType<typeof createAuthorityFact>; timeMs: number }[] = []
+  const history: { entry: LogEntry; timeMs: number }[] = []
   const submit = (author: LogPrincipalIdentity, assertions: AuthorityAssertion[], at = (now += MIN)) => {
     now = Math.max(now, at)
-    const fact = createAuthorityFact({ logId: LOG, author, authorTimeMs: at, assertions })
-    const res = applyAuthorityFact(genesis, regs, evaluationOf(genesis, regs), fact, at, true)
-    if (res.ok) { regs = res.registers; history.push({ fact, timeMs: at }) }
+    const entry = createAuthorityEntry({ logId: LOG, author, authorTimeMs: at, assertions }).said
+    const res = applyAuthorityEntry(genesis, regs, evaluationOf(genesis, regs), entry, at)
+    if (res.ok) { regs = res.registers; history.push({ entry, timeMs: at }) }
     return res
   }
   const ok = (author: LogPrincipalIdentity, assertions: AuthorityAssertion[], at?: number): number => {

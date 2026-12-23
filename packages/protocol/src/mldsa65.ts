@@ -9,13 +9,13 @@
  *
  * Callers go through `primitives.ts`, which fixes the context and keeps the verification memo.
  */
-import { compileWasm, compileWasmSync, instantiateWasm } from '@chronolog/canonical'
+import { compileWasm, compileWasmSync, instantiateWasm, unpack, unpackAhead } from '@chronolog/canonical'
 import { HostFaultError } from './errors.js'
-import { MLDSA65_WASM_BASE64 } from './mldsa65-wasm.js'
+import { MLDSA65_WASM } from './mldsa65-wasm.js'
 import { MLDSA65_PUBLIC_KEY_BYTES, MLDSA65_SEED_BYTES, MLDSA65_SIGNATURE_BYTES } from './standard-constants.js'
 
 // IO region layout: rust/mldsa-wasm/src/lib.rs
-const PUB = 0, SIG = 2048, CTX = 5376, SEED = 5632, RND = 5664, MU = 5696, OUT = 5760
+const PUB = 0, SIG = 2048, CTX = 5376, SEED = 5632, RND = 5664, OUT = 5760
 const CHUNK_BYTES = 65536
 
 interface MLDSA65Exports {
@@ -28,7 +28,6 @@ interface MLDSA65Exports {
   sign_end(): number
   verify_begin(contextLength: number): number
   verify_end(): number
-  verify_mu(): number
   forget_signer(): void
   forget(): void
   key_expansions(): number
@@ -42,15 +41,6 @@ let loaded: Loaded | null = null
 export function installMLDSA65Module(module: WebAssembly.Module): void {
   if (loaded !== null) throw new Error('MLDSA65_ALREADY_LOADED: install the module before the first signature or verification')
   installed = module
-}
-
-function decodeBase64(text: string): Uint8Array<ArrayBuffer> {
-  const fromBase64 = (Uint8Array as { fromBase64?: (s: string) => Uint8Array<ArrayBuffer> }).fromBase64
-  if (typeof fromBase64 === 'function') return fromBase64(text)
-  const binary = globalThis.atob(text)
-  const out = new Uint8Array(binary.length)
-  for (let i = 0; i < binary.length; i++) out[i] = binary.charCodeAt(i)
-  return out
 }
 
 /** The compiled module the current instance came from: an instance that failed is replaced from it. */
@@ -81,7 +71,7 @@ export function preloadMLDSA65(): Promise<void> {
   if (loaded !== null) return Promise.resolve()
   preloading ??= (async () => {
     try {
-      const module = installed ?? await compileWasm(decodeBase64(MLDSA65_WASM_BASE64), 'mldsa65')
+      const module = installed ?? await compileWasm(await unpackAhead(MLDSA65_WASM), 'mldsa65')
       loaded ??= instantiate(module)
     } catch (error) {
       throw hostFault(error)
@@ -96,7 +86,7 @@ export function preloadMLDSA65(): Promise<void> {
 function load(): Loaded {
   if (loaded !== null) return loaded
   try {
-    loaded = instantiate(installed ?? compiled ?? compileWasmSync(decodeBase64(MLDSA65_WASM_BASE64), 'mldsa65'))
+    loaded = instantiate(installed ?? compiled ?? compileWasmSync(unpack(MLDSA65_WASM), 'mldsa65'))
   } catch (error) {
     throw hostFault(error)
   }
@@ -192,18 +182,6 @@ export function mldsa65Verify(publicKey: Uint8Array, message: Uint8Array, signat
     absorbMessage(m, message)
     memory(m).set(signature, m.io + SIG)
     return m.exports.verify_end() === 1
-  })
-}
-
-/** FIPS 204 ML-DSA.Verify with an externally computed 64-byte µ. Throws like `mldsa65Verify`. */
-export function mldsa65VerifyMu(publicKey: Uint8Array, mu: Uint8Array, signature: Uint8Array): boolean {
-  if (publicKey.length !== MLDSA65_PUBLIC_KEY_BYTES || signature.length !== MLDSA65_SIGNATURE_BYTES || mu.length !== 64) return false
-  return check(m => {
-    const mem = memory(m)
-    mem.set(publicKey, m.io + PUB)
-    mem.set(mu, m.io + MU)
-    mem.set(signature, m.io + SIG)
-    return m.exports.verify_mu() === 1
   })
 }
 

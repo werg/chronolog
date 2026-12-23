@@ -18,7 +18,7 @@ async function page(options: { readonly code?: boolean; readonly passkey?: boole
   const [laptop, passkey, code] = [createLogIdentity(), createLogIdentity(), createLogIdentity()]
   const proofs = { ...(options.passkey === false ? {} : { [passkey.id]: 'passkey' as const }), ...(options.code === true ? { [code.id]: 'code' as const } : {}) }
   const genesis = await createLog(host, {
-    finality: notaryPolicy(host.info().anchorKeyHex, { slackMs: 60_000, intervalMs: 0 }), creator: laptop, creatorAccountId: ADA, createdAtMs: now, trustedIssuers: [service.publicKeyHex],
+    finality: notaryPolicy(host.info().voterKeyHex, { slackMs: 60_000, intervalMs: 0 }), creator: laptop, creatorAccountId: ADA, createdAtMs: now, trustedIssuers: [service.publicKeyHex],
     grants: [{ subject: `acct:${ADA}`, role: 'owner', target: 'page' }, { subject: 'acct:acct:ben', role: 'writer', target: 'page' }], domains: [{ domain: 'app', isDefaultDomain: true, topics: ['book'] }], signers: { proofs },
   })
   const all: LogApplicationSession[] = []
@@ -35,7 +35,7 @@ async function page(options: { readonly code?: boolean; readonly passkey?: boole
     return app
   }
   // The service looks when something comes, and again when it is due
-  const pass = async (ms: number) => { await host.anchor(genesis.logId); now += ms; await host.anchor(genesis.logId) }
+  const pass = async (ms: number) => { await host.vote(genesis.logId); now += ms; await host.vote(genesis.logId) }
   const does = async (app: LogApplicationSession, ...assertions: AuthorityAssertion[]) => { const r = await app.session.submitAuthority(assertions); return r.ok ? 'done' : r.code }
   const devices = async (app: LogApplicationSession) => { await app.sync(); return Object.keys(app.whoSigns().devices).sort() }
   const on = (app: LogApplicationSession) => Object.fromEntries([...app.whoSigns().lists].map(([purpose, l]) => [purpose, Object.keys(l.signers).sort()]))

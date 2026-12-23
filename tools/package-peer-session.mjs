@@ -34,13 +34,14 @@ const source = git(['rev-parse', 'HEAD']).trim(), sourceTree = git(['rev-parse',
 const sessionDir = join(root, 'packages/peer-session');
 const manifest = JSON.parse(await readFile(join(sessionDir, 'package.json'), 'utf8'));
 // Keep the public name and its actual implementation together, including renamed log modules.
-// Build browser main-thread entries (`./browser`, `./webrtc`) in their own isolated group so
+// Build browser main-thread entries (`./browser`, `./live-view`) each as one file, so
 // browser main threads never inherit shared chunks from worker/Node entries (`index`, `kernel`,
 // `worker`) that run in a separate realm and would otherwise defeat tree-shaking.
 const portableEntries = Object.fromEntries(Object.entries(manifest.exports)
   .filter(([name, path]) => name !== './webrtc-native' && typeof path === 'string' && path.endsWith('.ts') && !path.endsWith('.d.ts'))
   .map(([name, path]) => [name === '.' ? 'index' : name.slice(2), join(sessionDir, path)]));
-const browserThreadNames = new Set(['browser']);
+// `./live-view` is for pages that show a session of their own and need nothing else of `./browser`.
+const browserThreadNames = new Set(['browser', 'live-view']);
 const splitPortableEntries = Object.fromEntries(Object.entries(portableEntries).filter(([name]) => !browserThreadNames.has(name)));
 const browserThreadEntries = Object.fromEntries(Object.entries(portableEntries).filter(([name]) => browserThreadNames.has(name)));
 
@@ -298,7 +299,7 @@ const inputs = [...new Set([
   'packages/peer-session/package.json', 'packages/peer-session/README.md',
   'packages/sqlite-cas/wasm/sqlite-cas.wasm', 'packages/sqlite-cas/wasm/manifest.json',
   'packages/protocol/wasm/mldsa65.wasm', 'packages/state-tree/wasm/tree.wasm', 'packages/materializer/wasm/engine.wasm', 'protocols/Cargo.toml', 'protocols/Cargo.lock', 'protocols/abi/Cargo.toml',
-  'packages/materializer/reducer-env.d.ts', 'packages/materializer/assets/sequence-verifier.wasm', 'packages/materializer/assets/sequence-verifier-metered.wasm',
+  'packages/materializer/reducer-env.d.ts', 'packages/materializer/assets/receipt-verifier.wasm', 'packages/materializer/assets/receipt-verifier-metered.wasm',
   'tools/package-peer-session.mjs', 'tools/lib/npm-cli.mjs', 'tools/lib/bundled-notices.mjs', 'tools/lib/cargo-notices.mjs',
   'packages/sqlite-cas/vendor/sqlite-vec.LICENSE-MIT', 'packages/sqlite-cas/vendor/sqlite-vec.LICENSE-APACHE',
 ])].sort();
@@ -322,7 +323,7 @@ for (const [name, sourceFile] of Object.entries(entries)) {
 }
 files.set('reducer-env.d.ts', await readFile(join(root, 'packages/materializer/reducer-env.d.ts')));
 files.set('wasm/sqlite-cas.wasm', sqliteWasmBytes);
-for (const name of ['sequence-verifier.wasm', 'sequence-verifier-metered.wasm']) {
+for (const name of ['receipt-verifier.wasm', 'receipt-verifier-metered.wasm']) {
   files.set(`wasm/${name}`, await readFile(join(root, 'packages/materializer/assets', name)));
 }
 // ML-DSA-65 as a module for runtimes that refuse to compile wasm at run time (workerd):
@@ -345,8 +346,8 @@ const exportsMap = {
     { types: `./${name}.d.ts`, import: `./${name}.mjs` },
   ])),
   './sqlite-cas.wasm': './wasm/sqlite-cas.wasm',
-  './sequence-verifier.wasm': './wasm/sequence-verifier.wasm',
-  './sequence-verifier-metered.wasm': './wasm/sequence-verifier-metered.wasm',
+  './receipt-verifier.wasm': './wasm/receipt-verifier.wasm',
+  './receipt-verifier-metered.wasm': './wasm/receipt-verifier-metered.wasm',
   './mldsa65.wasm': './wasm/mldsa65.wasm',
   './state-tree.wasm': './wasm/state-tree.wasm',
   './engine.wasm': './wasm/engine.wasm',

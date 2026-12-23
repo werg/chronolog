@@ -1,6 +1,6 @@
 import { bytesToHex, equalBytes } from '@chronolog/canonical'
 import type { MaybePromise } from './domain-fold.js'
-import type { SignedFact } from './codec.js'
+import type { LogEntry } from './log-entry.js'
 
 /** A state that lies as a tree of nodes in the content store: its root, which counts, and where this device finds it. */
 export interface TreeState {
@@ -106,11 +106,10 @@ export interface BatchCommandBound {
   readonly uses: readonly { readonly name: string; readonly how: 'read' | 'write' | 'add' }[]
 }
 export interface BatchCommand {
-  readonly fact: SignedFact
-  readonly factId: string
+  readonly entry: LogEntry
   readonly input: Uint8Array
-  /** The time that counts. */
-  readonly atMs: number
+  /** Its place in the log, by which it is known what was bound then and which key a private state is written with. From entry to entry it never goes back. */
+  readonly placeMs: number
 }
 /** What came of one command: a refused one may have changed topics too (a fee). */
 export interface BatchCommandDone {
@@ -132,6 +131,8 @@ export interface BatchCommandDone {
  */
 export interface BatchDomainProgram {
   readonly hash: string
+  /** Its commands count only where their author was asked about them (`LogEntry.approved`). */
+  readonly approves?: boolean
   /** Null for a command to which the program doesn't come to an end. */
   bound(inputs: readonly Uint8Array[]): readonly (BatchCommandBound | null)[]
   /**

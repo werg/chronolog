@@ -3,6 +3,7 @@ import { utf8 } from '@chronolog/canonical'
 import { MemoryBytesStore } from '@chronolog/records'
 import { describe, expect, it } from 'vitest'
 import { offerForJob, type KeyLimit } from './datalog-authority.js'
+import { standingOf } from './authority-standing.js'
 import { notaryPolicy } from './log-anchors.js'
 import { LogApplicationSession } from './log-application.js'
 import { createLog, createLogIdentity, generateEpochKey, groupEpoch, LogService, type LogPrincipalIdentity } from './log-session.js'
@@ -17,7 +18,7 @@ const codeOf = (p: Promise<unknown>): Promise<string> => p.then(() => 'done', (e
 async function page(held: ReadonlySet<string> = new Set()) {
   const service = createLogIdentity(), host = new LogService({ identity: service, store: new MemoryBytesStore(), suspendedAccount: (_, account) => held.has(account) }), [owner, key] = [createLogIdentity(), generateEpochKey()]
   const genesis = await createLog(host, {
-    finality: notaryPolicy(host.info().anchorKeyHex, { slackMs: 2_500, intervalMs: 0 }), creator: owner, creatorAccountId: 'acct:owner', trustedIssuers: [service.publicKeyHex],
+    finality: notaryPolicy(host.info().voterKeyHex, { slackMs: 2_500, intervalMs: 0 }), creator: owner, creatorAccountId: 'acct:owner', trustedIssuers: [service.publicKeyHex],
     grants: [{ subject: `acct:${ANN}`, role: 'writer', target: 'page' }, { subject: `acct:${BEN}`, role: 'writer', target: 'page' }],
     domains: [{ domain: 'app', privacy: { content: { group: TEAM } }, isDefaultDomain: true, topics: ['notes', 'plans'] }], initialGroups: [groupEpoch(TEAM, key)],
   })
@@ -57,6 +58,7 @@ describe('a key that works for a person', () => {
     expect([app.isMember(), app.can('write'), app.can('admit'), app.holdsGroup(TEAM)]).toEqual([true, false, false, true])
     expect(ann.members().find(m => m.principalHex === agent.id)).toMatchObject({ worksFor: { person: ANN, page: 'choir.example' }, role: 'reader' })
     expect(ann.members().find(m => m.principalHex === agent.id)!.accountId).toBeUndefined()
+    expect(standingOf(p.genesis, ann.session.authority!.latest().registers, agent.id, Date.now())).toMatchObject({ reads: true, accountId: null, worksFor: { person: ANN, page: 'choir.example' } })
     await write(app, 'notes', 'from the agent')
     await write(app, 'plans', 'no')
     await p.sync(app, ann)

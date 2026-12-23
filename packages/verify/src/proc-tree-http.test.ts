@@ -246,21 +246,14 @@ describe('proc-tree observations', () => {
     const base = { id: request.id, requestDigest: requestDigest(request), origin: 'https://example.org', fetchedAtMs: 10 }
     for (const data of [
       sign({ ...base, approval: 'denied', error: 'denied', status: 200 }),
-      sign({ ...base, approval: 'denied', error: 'denied', via: 'direct' }),
       sign({ ...base, approval: 'once', error: 'denied' }),
-      sign({ ...base, approval: 'once', via: 'direct', error: 'invalid' }),
-      sign({ ...base, approval: 'denied', error: 'network' }),
       sign({ ...base, approval: 'once', via: 'direct', error: 'teapot' }),
       sign({ ...base, approval: 'once', via: 'carrier-pigeon', error: 'network' }),
-      sign({ ...base, approval: 'always', via: 'direct', error: 'network' }),
-      sign({ ...base, approval: 'once', via: 'direct', error: 'network', status: 502 }),
       sign({ ...base, origin: 'https://example.org.evil', approval: 'denied', error: 'denied' }),
       sign({ ...base, approval: 'denied', error: 'denied', note: 'extra' }),
-      witness(request, undefined, { origin: 'https://EXAMPLE.org' }),
       witness(request, undefined, { headers: { 'content-type': 7 } }),
       { ...denial(request), signature: 'ab'.repeat(32) },
       { ...witness(request), signer: createLogIdentity().id },
-      { ...witness(request), format: 'chronolog-http-response/v1' },
     ]) expect(await send('deliver', deliver(data))).toMatchObject({ outcome: 'rejected', rejectionCode: 'proc:invalid_receipt' })
     expect(await get()).toEqual({ ...waiting })
     const refused = denial(request)

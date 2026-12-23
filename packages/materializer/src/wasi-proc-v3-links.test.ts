@@ -1,0 +1,159 @@
+import binaryen from 'binaryen'
+import { expect, it } from 'vitest'
+import { utf8 } from '@chronolog/canonical'
+import { createEmptyProllyTreeSync, mutateProllyTreeSync } from '@chronolog/prolly'
+import { casRef, ContentAddressedStore, MemoryBytesStore, putBlobDag, putPackageDag } from '@chronolog/records'
+import {
+  executeWasiProcV3, WASI_PROC_V3_DESCRIPTOR_FORMAT, WASI_PROC_V3_PROCESSES_V1, WASI_PROC_V3_PROFILE, type WasiProcV3Descriptor,
+} from './wasi-proc-v3.js'
+
+// Symbolic links and `/nix` in a one-shot run with `posix-processes-v1`.
+
+type Entry = { path: string; kind: 'file' | 'dir' | 'symlink'; target?: string; text?: string }
+/** One call of the program: what it prints is its errno, and for `cat` and `readlink` the text after it. */
+type Step = readonly ['mkdir' | 'rmdir' | 'unlink' | 'make' | 'create' | 'cat' | 'open' | 'readlink' | 'stat' | 'lstat' | 'spawn' | 'number' | 'close', string] | readonly ['symlink' | 'rename', string, string]
+
+/** A program that makes these calls in order. A file it makes holds "x". */
+function program(steps: readonly Step[]): Uint8Array {
+  const texts = new Map<string, number>()
+  let end = 8192
+  const text = (s: string): string => {
+    if (!texts.has(s)) { texts.set(s, end); end += s.length }
+    return `(i32.const ${texts.get(s)}) (i32.const ${s.length})`
+  }
+  const open = (path: string, lookup: number, oflags: number) =>
+    `(call $open (i32.const 3) (i32.const ${lookup}) ${text(path)} (i32.const ${oflags}) (i64.const ${oflags & 1 ? 64 : 2}) (i64.const 0) (i32.const 0) (i32.const 32))`
+  const calls = steps.map(([what, path, to = '']) => {
+    switch (what) {
+      case 'mkdir': case 'rmdir': case 'unlink': return `(call $num (call $${what} (i32.const 3) ${text(path)}))`
+      case 'symlink': return `(call $num (call $symlink ${text(path)} (i32.const 3) ${text(to)}))`
+      case 'rename': return `(call $num (call $rename (i32.const 3) ${text(path)} (i32.const 3) ${text(to)}))`
+      case 'stat': case 'lstat': return `(call $num (call $stat (i32.const 3) (i32.const ${what === 'stat' ? 1 : 0}) ${text(path)} (i32.const 700)))
+        (call $num (i32.load8_u (i32.const 716)))`
+      case 'open': return `(call $num ${open(path, 0, 0)})`
+      case 'make': return `(call $num ${open(path, 1, 1)}) (call $put (i32.load (i32.const 32)) ${text('x')})`
+      case 'create': return `(call $num ${open(path, 1, 5)})`
+      case 'number': return `(drop ${open(path, 1, 1)}) (call $num (i32.load (i32.const 32)))`
+      case 'close': return `(call $num (call $close (i32.const ${path})))`
+      case 'spawn': return `(call $num (call $spawn ${text(path)} (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 36)))`
+      case 'readlink': return `(call $num (call $readlink (i32.const 3) ${text(path)} (i32.const 1024) (i32.const 512) (i32.const 40)))
+        (call $put (i32.const 1) (i32.const 1024) (i32.load (i32.const 40))) (call $put (i32.const 1) ${text(' ')})`
+      case 'cat': return `(call $num ${open(path, 1, 0)})
+        (i32.store (i32.const 0) (i32.const 1024)) (i32.store (i32.const 4) (i32.const 512)) (i32.store (i32.const 8) (i32.const 0))
+        (drop (call $read (i32.load (i32.const 32)) (i32.const 0) (i32.const 1) (i32.const 8)))
+        (call $put (i32.const 1) (i32.const 1024) (i32.load (i32.const 8))) (call $put (i32.const 1) ${text(' ')})`
+    }
+  })
+  const module = binaryen.parseText(`(module
+    (import "wasi_snapshot_preview1" "fd_write" (func $write (param i32 i32 i32 i32) (result i32)))
+    (import "wasi_snapshot_preview1" "fd_read" (func $read (param i32 i32 i32 i32) (result i32)))
+    (import "wasi_snapshot_preview1" "fd_close" (func $close (param i32) (result i32)))
+    (import "wasi_snapshot_preview1" "path_open" (func $open (param i32 i32 i32 i32 i32 i64 i64 i32 i32) (result i32)))
+    (import "wasi_snapshot_preview1" "path_filestat_get" (func $stat (param i32 i32 i32 i32 i32) (result i32)))
+    (import "wasi_snapshot_preview1" "path_create_directory" (func $mkdir (param i32 i32 i32) (result i32)))
+    (import "wasi_snapshot_preview1" "path_remove_directory" (func $rmdir (param i32 i32 i32) (result i32)))
+    (import "wasi_snapshot_preview1" "path_unlink_file" (func $unlink (param i32 i32 i32) (result i32)))
+    (import "wasi_snapshot_preview1" "path_symlink" (func $symlink (param i32 i32 i32 i32 i32) (result i32)))
+    (import "wasi_snapshot_preview1" "path_readlink" (func $readlink (param i32 i32 i32 i32 i32 i32) (result i32)))
+    (import "wasi_snapshot_preview1" "path_rename" (func $rename (param i32 i32 i32 i32 i32 i32) (result i32)))
+    (import "wasi_ext" "posix_spawn" (func $spawn (param i32 i32 i32 i32 i32 i32 i32) (result i32)))
+    (memory (export "memory") 1)
+    (func $put (param $fd i32) (param $at i32) (param $n i32)
+      (i32.store (i32.const 0) (local.get $at)) (i32.store (i32.const 4) (local.get $n))
+      (drop (call $write (local.get $fd) (i32.const 0) (i32.const 1) (i32.const 8))))
+    (func $num (param $n i32)
+      (i32.store8 (i32.const 512) (i32.add (i32.const 48) (i32.div_u (local.get $n) (i32.const 10))))
+      (i32.store8 (i32.const 513) (i32.add (i32.const 48) (i32.rem_u (local.get $n) (i32.const 10))))
+      (i32.store8 (i32.const 514) (i32.const 32))
+      (call $put (i32.const 1) (i32.const 512) (i32.const 3)))
+    (func (export "_start") ${calls.join('\n')})
+    ${[...texts].map(([s, at]) => `(data (i32.const ${at}) "${s}")`).join('\n')})`)
+  try {
+    module.setFeatures(binaryen.Features.BulkMemory)
+    expect(module.validate()).toBe(1)
+    return module.emitBinary()
+  } finally { module.dispose() }
+}
+
+async function run(steps: readonly Step[], { entries = [], over = {}, posix = true, cas = new ContentAddressedStore({ store: new MemoryBytesStore() }) }: { entries?: readonly Entry[]; over?: Partial<WasiProcV3Descriptor>; posix?: boolean; cas?: ContentAddressedStore } = {}) {
+  const descriptor: WasiProcV3Descriptor = {
+    format: WASI_PROC_V3_DESCRIPTOR_FORMAT, profile: WASI_PROC_V3_PROFILE, ...(posix ? { processes: WASI_PROC_V3_PROCESSES_V1 } : {}),
+    program: casRef((await putBlobDag(cas, program(steps), 'public')).hash), maxMemoryBytes: 4 * 1024 * 1024, maxFuel: 1_000_000_000, ...over,
+  }
+  const values = await Promise.all(entries.map(async ({ text, ...entry }) => ({
+    ...entry, version: 1, updatedAtMs: 0, ...(text !== undefined ? { ref: casRef((await putBlobDag(cas, utf8(text), 'public')).hash), size: text.length } : {}),
+  })))
+  const empty = createEmptyProllyTreeSync(cas, { partition: 'public', keyMode: 'order-keyed' })
+  const drive = casRef(mutateProllyTreeSync(cas, empty, values.map(entry => ({ type: 'set' as const, key: utf8(entry.path), value: utf8(JSON.stringify(entry)) })), { partition: 'public' }))
+  return (await executeWasiProcV3({ cas, descriptor, inputs: { args: ['t'] }, context: { drive: { treeRoot: drive } }, partition: 'public' }))
+    .output as { stdout: string; commands?: { command: string; arguments: object }[] }
+}
+
+const REGULAR = '04', LINK = '07', DIRECTORY = '03'
+
+it('makes links below /tmp and /nix, and follows them wherever a path leads through one', async () => {
+  expect((await run([
+    ['mkdir', 'nix/store'], ['mkdir', 'nix/store/a'], ['make', 'nix/store/a/f'],
+    ['symlink', 'store/a', 'nix/dir'], ['symlink', '/nix/dir/f', 'tmp/l'],
+    ['cat', 'tmp/l'], ['readlink', 'tmp/l'], ['stat', 'tmp/l'], ['lstat', 'tmp/l'], ['stat', 'nix/dir'],
+    // What is above a link is above where it leads
+    ['make', 'nix/dir/g'], ['cat', 'nix/dir/../a/g'],
+  ])).stdout).toBe(`00 00 00 00 00 00 x 00 /nix/dir/f 00 ${REGULAR} 00 ${LINK} 00 ${DIRECTORY} 00 00 x `)
+})
+
+it('takes the link itself where the call names it, and refuses a circle and a name that is there', async () => {
+  expect((await run([
+    ['make', 'tmp/f'], ['symlink', 'f', 'tmp/l'],
+    ['symlink', 'g', 'tmp/l'], ['create', 'tmp/l'], ['open', 'tmp/l'], ['readlink', 'tmp/f'],
+    ['rename', 'tmp/l', 'nix/m'], ['readlink', 'nix/m'], ['cat', 'nix/m'], ['unlink', 'nix/m'], ['cat', 'tmp/f'],
+    ['symlink', 'b', 'tmp/a'], ['symlink', 'a', 'tmp/b'], ['cat', 'tmp/a'], ['symlink', 'x', 'bin/x'],
+  ])).stdout).toBe('00 00 20 20 32 28  00 00 f 44  00 00 x 00 00 32  69 ')
+})
+
+it('reads links of the drive, and stages the ones it makes', async () => {
+  const entries: Entry[] = [
+    { path: '/', kind: 'dir' }, { path: '/d', kind: 'dir' }, { path: '/d/f', kind: 'file', text: 'A' },
+    { path: '/l', kind: 'symlink', target: 'd' }, { path: '/old', kind: 'dir' },
+  ]
+  const made = await run([
+    ['cat', 'mnt/l/f'], ['make', 'mnt/l/g'], ['rmdir', 'mnt/old'], ['symlink', 'd/f', 'mnt/old'], ['cat', 'mnt/old'], ['rename', 'mnt/old', 'tmp/l'],
+  ], { entries })
+  expect(made.stdout).toBe('00 A 00 00 00 00 A 75 ')
+  expect(made.commands).toEqual([
+    { command: 'delete', arguments: { path: '/old' } },
+    { command: 'symlink', arguments: { path: '/old', target: 'd/f' } },
+    { command: 'writeFile', arguments: { path: '/d/g', base64: btoa('x'), mode: 0o644 } },
+  ])
+})
+
+it('starts a program through a link, and says when the link leads nowhere', async () => {
+  const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
+  const tool = await putPackageDag(cas, { name: 'tool', runtime: 'wasi-proc-v3', tool: { bin: { tool: 'bin/tool.wasm' } }, files: { 'bin/tool.wasm': program([['readlink', 'nix/tool']]) } }, 'public')
+  expect((await run([
+    ['symlink', '/bin/tool', 'nix/tool'], ['spawn', '/nix/tool'], ['symlink', '/bin/none', 'nix/none'], ['spawn', '/nix/none'],
+  ], { cas, over: { packages: { tool: tool.ref } } })).stdout).toBe('00 00 /bin/tool 00 00 44 ')
+})
+
+it('has neither without the profile', async () => {
+  expect((await run([['symlink', 'f', 'tmp/l'], ['mkdir', 'nix/store'], ['lstat', 'tmp/l']], { posix: false })).stdout).toBe('52 28 44 00 ')
+})
+
+it('opens a descriptor again by its name below /dev/fd, and has none for a number that is not open', async () => {
+  // The first file opened is descriptor 4: what was read of it is read
+  expect((await run([['make', 'tmp/f'], ['cat', 'tmp/f'], ['cat', 'dev/fd/5'], ['stat', 'dev/fd/5'], ['cat', 'dev/fd/9']])).stdout)
+    .toBe(`00 00 x 00  00 ${REGULAR} 44  `)
+})
+
+it('gives a descriptor the lowest number that is free', async () => {
+  const steps: Step[] = [['number', 'tmp/a'], ['number', 'tmp/b'], ['close', '4'], ['number', 'tmp/c'], ['close', '0'], ['number', 'tmp/d'], ['number', 'tmp/e']]
+  expect((await run(steps)).stdout).toBe('04 05 00 04 00 00 06 ')
+  // Without the profile the numbers go up, and only then start again
+  expect((await run(steps, { posix: false })).stdout).toBe('04 05 00 06 00 07 08 ')
+})
+
+it('reads a command\'s program in /bin and /usr/bin, and finds none where there is no command', async () => {
+  const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
+  const tool = await putPackageDag(cas, { name: 'tool', runtime: 'wasi-proc-v3', tool: { bin: { tool: 'lib/tool.wasm' } }, files: { 'lib/tool.wasm': utf8('its bytes') } }, 'public')
+  expect((await run([['cat', 'bin/tool'], ['cat', 'usr/bin/tool'], ['cat', 'bin/none']], { cas, over: { packages: { tool: tool.ref } } })).stdout)
+    .toBe('00 its bytes 00 its bytes 44  ')
+})

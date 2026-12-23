@@ -1,18 +1,19 @@
 import { readFileSync } from 'node:fs'
 import { describe, expect, it, vi } from 'vitest'
-import { extractClaimAssertions } from '@chronolog/derivations'
 import { CONTINUATION_PROFILE, continuationRequest, type ContinuationRunner, type DerivePolicy } from '@chronolog/materializer'
 import { MemoryBytesStore, putPackageDag } from '@chronolog/records'
 import { pinnedFixture } from '../../materializer/src/pinned-continuation-fixture.js'
 import { LogApplicationSession } from './log-application.js'
 import { createLog, createLogIdentity, generateEpochKey, groupEpoch, LogService } from './log-session.js'
 import { notaryPolicy } from './log-anchors.js'
+import { claimsIn } from '@chronolog/derivations'
+import { said } from './entries.fixture.js'
 
 /** The test logs' settlement window: long enough for a write to reach the signer on a loaded machine. */
 const SLACK_MS = 2_500
 
 /** The service anchors alone with a short window, so writes become final within a test. */
-const quickFinality = (service: { info(): { readonly anchorKeyHex: string } }) => notaryPolicy(service.info().anchorKeyHex, { slackMs: SLACK_MS, intervalMs: 0 })
+const quickFinality = (service: { info(): { readonly voterKeyHex: string } }) => notaryPolicy(service.info().voterKeyHex, { slackMs: SLACK_MS, intervalMs: 0 })
 
 const reducer = readFileSync(new URL('../../materializer/src/fixtures/pinned-continuation-reducer.mjs', import.meta.url), 'utf8')
 
@@ -28,7 +29,7 @@ describe('a signed reducer command with a locally installed continuation adapter
       files: { 'index.mjs': reducer }, exports: { '.': 'index.mjs' }, builtins: ['chronolog:derive'] }, 'public')
     const sessions: LogApplicationSession[] = []
     const options = { genesis, host, syncIntervalMs: 0, checkpoints: { trust: 'none' as const, publishEvery: 0 } }
-    const trusted = { mode: 'trust' as const, trustedSigners: new Set([owner.publicKeyHex]), threshold: 1 }
+    const trusted = { mode: 'trust' as const, trustedSigners: new Set([owner.id]), threshold: 1 }
     const reader = async (policy: DerivePolicy, execute?: ContinuationRunner) => {
       const app = await LogApplicationSession.open({ ...options, identity: createLogIdentity(), store: new MemoryBytesStore(),
         derive: { policy, ...(execute === undefined ? {} : { continuationRunners: { [e.fn]: execute } }) } })
@@ -53,8 +54,8 @@ describe('a signed reducer command with a locally installed continuation adapter
       ] })
       await writer.sync()
       expect((await op.finalized({ signal: AbortSignal.timeout(10_000) })).outcome).toBe('accepted')
-      const signed = (await writer.exportHistory({ factIds: [op.id] })).facts[0]!.fact
-      const claims = extractClaimAssertions(signed)
+      const signed = said((await writer.exportHistory({ factIds: [op.id] })).facts[0]!.entry)
+      const claims = claimsIn(signed)
       expect(claims).toHaveLength(1)
       expect(claims[0]!.runtime).toBe(CONTINUATION_PROFILE)
       expect(e.executed).toEqual([e.request.inputs])
@@ -84,8 +85,8 @@ describe('a signed reducer command with a locally installed continuation adapter
       expect(second).toMatchObject({ predecessor: chain.frontier.ref, sequence: 2, stateRef: await e.put(2) })
       await chain.advance({ target: 2, maxTransitions: 1 })
       const executed = independent.known(next)!
-      const secondSigned = (await writer.exportHistory({ factIds: [secondOp.id] })).facts[0]!.fact
-      expect(extractClaimAssertions(secondSigned)).toMatchObject([{
+      const secondSigned = said((await writer.exportHistory({ factIds: [secondOp.id] })).facts[0]!.entry)
+      expect(claimsIn(secondSigned)).toMatchObject([{
         runtime: CONTINUATION_PROFILE, outputRoot: executed.outputRoot, context: { reads: executed.readsRoot },
       }])
       expect(executed.output).toEqual(second)
@@ -153,7 +154,7 @@ describe('a signed reducer command with a locally installed continuation adapter
           config: { derive: { descriptors: [descriptor] }, fn: e.fn, seedRef: e.seedRef, seedRequest: e.request.inputs } })
         expect(bound.ok).toBe(true)
         const authored = await writer.session.authorCommand({ domain, topic, command: 'advance', input: {}, attest: true })
-        expect(extractClaimAssertions(authored.fact)).toHaveLength(0)
+        expect(claimsIn(authored.entry)).toHaveLength(0)
         expect(await writer.query(topic, null)).toMatchObject({ refused: expect.stringContaining(code) })
       }
       expect(runner).not.toHaveBeenCalled()

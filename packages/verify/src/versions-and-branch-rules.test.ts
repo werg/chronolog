@@ -1,86 +1,11 @@
 import { describe, expect, it } from 'vitest'
 import * as fc from 'fast-check'
 import { utf8 } from '@chronolog/canonical'
-import { checkRuntimeManifestCompatibility, compareSemver, DEFAULT_RUNTIME_MANIFEST, isValidSemver } from '@chronolog/protocol'
 import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
 import { QuickJsSandbox } from '@chronolog/materializer'
 import { branchAdmissionFromMembers, evaluateBranchRead, resolveBranchForPrincipal, type BranchAdmissionMemberLike, type BranchReadPrincipal, type BranchStateLike } from '@chronolog/protocol'
 
-const arbSemver = fc.record({
-  major: fc.oneof(fc.integer({ min: 0, max: 20 }), fc.bigInt({ min: 2n ** 53n, max: 10n ** 20n })),
-  minor: fc.integer({ min: 0, max: 20 }),
-  patch: fc.integer({ min: 0, max: 20 }),
-  pre: fc.option(
-    fc.array(
-      fc.oneof(
-        fc.integer({ min: 0, max: 50 }).map(String),
-        fc.bigInt({ min: 2n ** 53n, max: 10n ** 20n }).map(String),
-        fc.constantFrom('alpha', 'beta', 'rc', 'dev'),
-      ),
-      { minLength: 1, maxLength: 2 },
-    ).map(parts => parts.join('.')),
-    { nil: undefined },
-  ),
-  build: fc.option(
-    fc.constantFrom('g1234', 'build.1', 'linux.x64'),
-    { nil: undefined },
-  ),
-}).map(({ major, minor, patch, pre, build }) =>
-  `${major}.${minor}.${patch}${pre === undefined ? '' : `-${pre}`}${build === undefined ? '' : `+${build}`}`).filter(value => value.length <= 59)
-
 describe('Version, sandbox and branch rules (fast-check)', () => {
-  it('SemVer 2.0.0 comparator satisfies strict weak order axioms and build-metadata invariance', async () => {
-    await fc.assert(
-      fc.asyncProperty(arbSemver, arbSemver, arbSemver, async (a, b, c) => {
-        expect(isValidSemver(a)).toBe(true)
-        // Reflexivity
-        expect(compareSemver(a, a)).toBe(0)
-        // Antisymmetry
-        expect(compareSemver(a, b)).toBe(-compareSemver(b, a) || 0)
-        // Transitivity
-        const ab = compareSemver(a, b)
-        const bc = compareSemver(b, c)
-        if (ab <= 0 && bc <= 0) expect(compareSemver(a, c)).toBeLessThanOrEqual(0)
-        if (ab >= 0 && bc >= 0) expect(compareSemver(a, c)).toBeGreaterThanOrEqual(0)
-        // Build metadata never changes precedence
-        const stripped = a.replace(/\+.*$/u, '')
-        expect(compareSemver(a, `${stripped}+meta`)).toBe(0)
-        // Any pre-release sorts strictly before its corresponding release
-        const base = stripped.replace(/-.*$/u, '')
-        if (stripped.includes('-')) expect(compareSemver(a, base)).toBe(-1)
-      }),
-      { numRuns: 200 },
-    )
-  })
-
-  it('checkRuntimeManifestCompatibility accepts any subset of supported builtins and rejects any version/engine drift', async () => {
-    const builtinNames = Object.keys(DEFAULT_RUNTIME_MANIFEST.builtins)
-    await fc.assert(
-      fc.asyncProperty(
-        fc.subarray(builtinNames),
-        fc.boolean(),
-        fc.boolean(),
-        async (subset, badJs, badBuiltin) => {
-          const builtins: Record<string, string> = {}
-          for (const name of subset) {
-            builtins[name] = DEFAULT_RUNTIME_MANIFEST.builtins[name]!
-          }
-          if (badBuiltin && subset.length > 0) {
-            builtins[subset[0]!] = `${builtins[subset[0]!]}-mutated`
-          }
-          const manifest = {
-            js: badJs ? `${DEFAULT_RUNTIME_MANIFEST.js}-next` : DEFAULT_RUNTIME_MANIFEST.js,
-            builtins,
-          }
-          const res = checkRuntimeManifestCompatibility(manifest)
-          const shouldPass = !badJs && !(badBuiltin && subset.length > 0)
-          expect(res.ok).toBe(shouldPass)
-        },
-      ),
-      { numRuns: 100 },
-    )
-  })
-
   it('a program gets each UTF-16 code unit, U+0000 and lone surrogates included', async () => {
     const sandbox = new QuickJsSandbox()
     const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })

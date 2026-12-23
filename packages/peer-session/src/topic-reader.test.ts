@@ -79,17 +79,13 @@ describe('createTopicReader', () => {
     topics: Record<string, { lastOp: string | null; value: unknown; fail?: boolean }>
     onQueryMany?: (requests: readonly LogReadViewQuery[]) => void
   }): TopicReaderView {
-    const topicNames = Object.keys(opts.topics)
     return {
       revision: { digest: opts.stateRoot },
       stateRoot: opts.stateRoot,
       bindingsRoot: opts.bindingsRoot ?? 'b1',
       authorityRoot: opts.authorityRoot ?? null,
-      topics: topicNames,
-      topicLastOpId(topic: string) {
-        if (!Object.hasOwn(opts.topics, topic)) throw new Error(`UNKNOWN_TOPIC:${topic}`)
-        return opts.topics[topic]!.lastOp
-      },
+      topics: Object.keys(opts.topics),
+      topicSource: (topic: string) => Object.hasOwn(opts.topics, topic) ? { stateRoot: null, lastOpId: opts.topics[topic]!.lastOp } : null,
       async query<T>(topic: string): Promise<T> {
         const entry = opts.topics[topic]
         if (!entry) throw new Error(`UNKNOWN_TOPIC:${topic}`)
@@ -164,35 +160,6 @@ describe('createTopicReader', () => {
     expect(await reader.derive(view(false))).toBe('ready')
     expect(await reader.derive(view(false))).toBe('ready')
     expect(batches).toEqual([['wm', 'jobs'], ['jobs']])
-  })
-
-  it('reports the same changed keys after an assembly failure', async () => {
-    let fail = false
-    const reader = createTopicReader({
-      queries: () => [{ topic: 'wm' }],
-      assemble: (_view, _values, { changedKeys }) => {
-        if (fail) throw Error('assembly failed')
-        return [...changedKeys]
-      },
-    })
-    const view = (root: string) => mockView({ stateRoot: root, topics: { wm: { lastOp: root, value: root } } })
-    await reader.derive(view('a'))
-    fail = true
-    await expect(reader.derive(view('b'))).rejects.toThrow('assembly failed')
-    fail = false
-    expect(await reader.derive(view('b'))).toEqual(['wm'])
-  })
-
-  it('does not repopulate a cleared cache from an outstanding read', async () => {
-    const reader = createTopicReader({
-      queries: () => [{ topic: 'wm' }],
-      assemble: (_, values) => values.get('wm'),
-    })
-    const view = (value: string) => mockView({ stateRoot: 'root', topics: { wm: { lastOp: null, value } } })
-    const pending = reader.derive(view('before'))
-    reader.clear()
-    expect(await pending).toBe('before')
-    expect(await reader.derive(view('after'))).toBe('after')
   })
 
   it('short-circuits unchanged stateRoot, batches only changed topics, projects once, and prunes closed keys', async () => {
@@ -352,7 +319,7 @@ describe('createTopicReader', () => {
     expect(s3.changedTopics).toEqual(['doc/b', 'index'])
   })
 
-  it('invalidates cached topic when topicStateRoot changes even if topicLastOpId stays unchanged (out-of-order concurrent write)', async () => {
+  it('asks a topic again when its state root changes, also with the same last write (out-of-order concurrent write)', async () => {
     let queries = 0
     const reader = createTopicReader({
       queries: () => [{ topic: 'journal' }],
@@ -367,8 +334,7 @@ describe('createTopicReader', () => {
       authorityRoot: 'auth-1',
       bindingsRoot: 'bind-1',
       topics: ['journal'],
-      topicLastOpId: () => 'op-B',
-      topicStateRoot: () => topicRoot,
+      topicSource: () => ({ stateRoot: topicRoot, lastOpId: 'op-B' }),
       query: async <T = unknown>() => { queries++; return rows as T },
       release() {},
     })
@@ -377,27 +343,27 @@ describe('createTopicReader', () => {
     expect(r1.rows).toEqual(['B1'])
     expect(queries).toBe(1)
 
-    // Out-of-order concurrent write A1 lands before B1: topicLastOpId is still 'op-B',
-    // but stateRoot and topicStateRoot both advance. Must re-query instead of serving stale ['B1']!
+    // Out-of-order concurrent write A1 lands before B1: the last write is still 'op-B',
+    // but both roots advance. Must re-query instead of serving stale ['B1']!
     const r2 = await reader.derive(makeView('sr-2', 'tr-2', ['A1', 'B1']))
     expect(r2.rows).toEqual(['A1', 'B1'])
     expect(r2.changedTopics).toEqual(['journal'])
     expect(queries).toBe(2)
 
-    // Real LogReadView exposes topicStateRoot across MessagePort proxy and changes on write
+    // A real read view gives it across a port too, and a write changes it
     const { session } = await openMessages()
     const ch = new MessageChannel()
     const stop = serveLogApplication(session, ch.port1)
     const remote = await connectLogApplication(ch.port2)
     try {
       const v1 = await remote.readView()
-      const root1 = v1.topicStateRoot?.('messages') ?? null
+      const root1 = v1.topicSource('messages')?.stateRoot ?? null
       v1.release()
       expect(root1).toMatch(/^[0-9a-f]{64}$/u)
 
       await session.write('messages', 'say', { text: 'hello' })
       const v2 = await remote.readView()
-      const root2 = v2.topicStateRoot?.('messages') ?? null
+      const root2 = v2.topicSource('messages')?.stateRoot ?? null
       v2.release()
       expect(root2).toMatch(/^[0-9a-f]{64}$/u)
       expect(root2).not.toBe(root1)
@@ -463,34 +429,6 @@ describe('createLiveView pauseWhenHidden', () => {
     } finally {
       view.close()
       expect(visListeners.size).toBe(0)
-    }
-  })
-})
-
-describe('domain content visibility, warmCompute, and explicit prefetch priority', () => {
-  it('infers public/private content visibility from genesis domains and proxies warmCompute through LogOwner', async () => {
-    const { session } = await openMessages()
-    expect(session.content.visibilityFor('app')).toBe('public')
-    expect(session.content.visibilityFor()).toBe('public')
-    const ref = await session.content.put(new Uint8Array([1, 2, 3]), { domain: 'app', publish: 'background' })
-    expect(ref.profile).toBe('chronolog-blob-v2')
-    expect(await session.warmCompute()).toBe(false)
-
-    const channel = new MessageChannel()
-    const stop = serveLogApplication(session, channel.port1)
-    const remote = await connectLogApplication(channel.port2)
-    try {
-      expect(await remote.warmCompute()).toBe(false)
-      const remoteRef = await remote.content.put(new Uint8Array([4, 5, 6]), { domain: 'app', publish: 'background' })
-      expect(remoteRef.profile).toBe('chronolog-blob-v2')
-      const handle = remote.prefetch({ topic: 'messages' }, { priority: 'active' })
-      handle.cancel()
-    } finally {
-      remote.close()
-      stop()
-      channel.port1.close()
-      channel.port2.close()
-      await session.close()
     }
   })
 })

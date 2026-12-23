@@ -37,10 +37,10 @@ export async function openLocalLog({ topics, imports = {}, host = new LogService
   }
 }
 
-/** Deliver only the requested public facts. The receiving session verifies each signature. */
+/** Deliver only the requested public entries, with their authors' keys. The receiving session verifies each signature. */
 export async function deliver(from, to, ...operations) {
   const ids = operations.map(op => op.id)
-  const { facts } = await from.session.peerFacts('app', ids)
-  const { accepted } = await to.session.ingestPeerFacts('app', facts)
+  const { entries, keys } = await from.session.peerEntries('app', ids)
+  const { accepted } = await to.session.ingestPeerEntries('app', entries.map(({ entry }) => entry), { keys })
   if (ids.some(id => !accepted.includes(id))) throw new Error('Incomplete fact exchange')
 }

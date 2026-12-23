@@ -1,6 +1,6 @@
 // Data may have any key, `constructor` and `__proto__` too: a file or a person can be called that. A
 // write that has one reaches the service and every device, and a checkpoint keeps it in the state.
-import { QuickJsSandbox, seedStandardModules } from '@chronolog/materializer'
+import { QuickJsSandbox } from '@chronolog/materializer'
 import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
 import { canonicalJson, type JsonValue } from '@chronolog/protocol'
 import { expect, it, onTestFinished } from 'vitest'
@@ -8,7 +8,6 @@ import { stateRootOf } from './domain-tree.js'
 import { LogApplicationSession, LogService, LogSession, createLog, createLogIdentity, notaryPolicy } from './index.js'
 import { connectLogApplication, serveLogApplication } from './log-owner.js'
 import { decodeLogWire, encodeLogWire } from './log-wire.js'
-import { diffTableRows } from './sql-diff.js'
 
 /** Keeps the write's input: in a list, and under its own keys in a map it copies as a careful program does. */
 const PROGRAM = `export default {
@@ -40,26 +39,16 @@ it('the wire keeps every key', () => {
   }
 })
 
-it('rows with a column of any name are compared by their own values', () => {
-  const row = (text: string) => JSON.parse(text) as Record<string, never>
-  const table = (rows: string[]) => ({ columns: ['__proto__', 'v'], pkColumns: ['__proto__'], rows: rows.map(row) })
-  const diff = diffTableRows('t', table(['{"__proto__":"a","v":1}', '{"__proto__":"b","v":1}']), table(['{"__proto__":"a","v":2}']))
-  nothingInherited(diff)
-  expect(JSON.stringify(diff!.updated.map(u => u.key))).toBe('[{"__proto__":"a"}]')
-  expect(JSON.stringify(diff!.deleted)).toBe('[{"__proto__":"b","v":1}]')
-})
-
 async function page() {
   const service = createLogIdentity(), owner = createLogIdentity(), clock = { t: Date.now() }, now = () => clock.t
-  const host = new LogService({ identity: service, store: new MemoryBytesStore(), now, autoAnchor: false })
-  const genesis = await createLog(host, { creator: owner, finality: notaryPolicy(service.publicKeyHex, { slackMs: 1_000, intervalMs: 0 }), domains: [{ domain: 'app', isDefaultDomain: true, topics: ['t', 'db', 'constructor'] }] })
+  const host = new LogService({ identity: service, store: new MemoryBytesStore(), now, autoVote: false })
+  const genesis = await createLog(host, { creator: owner, finality: notaryPolicy(service.publicKeyHex, { slackMs: 1_000, intervalMs: 0 }), domains: [{ domain: 'app', isDefaultDomain: true, topics: ['t', 'constructor'] }] })
   const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
   const setup = new LogSession({ logId: genesis.logId, identity: owner, host, domains: genesis.domains, modules: { cas, sandbox: new QuickJsSandbox() }, now })
   await setup.bootFromHost()
-  const imports = await seedStandardModules(cas), root = await cas.put(new TextEncoder().encode(PROGRAM), [], 'public')
+  const root = await cas.put(new TextEncoder().encode(PROGRAM), [], 'public')
   await setup.publishContent([root])
   for (const topic of ['t', 'constructor']) expect((await setup.bindTopic({ domain: 'app', topic, module: `cas:sha256-${root}`, initialState: null })).ok).toBe(true)
-  expect((await setup.bindTopic({ domain: 'app', topic: 'db', module: imports['chronolog/sql']!, imports })).ok).toBe(true)
   await setup.close()
   const open = async (store = new MemoryBytesStore()) => {
     const app = await LogApplicationSession.open({ genesis, identity: owner, host, store, syncIntervalMs: 0, now, checkpoints: { publishEvery: 0 } })
@@ -69,7 +58,7 @@ async function page() {
   }
   const settle = async (app: LogApplicationSession) => {
     await app.sync()
-    for (let i = 0; i < 2; i++) { await host.anchor(); clock.t += 2_000; await host.anchor(); await app.caughtUp() }
+    for (let i = 0; i < 2; i++) { await host.vote(); clock.t += 2_000; await host.vote(); await app.caughtUp() }
   }
   return { open, settle, clock }
 }
@@ -77,7 +66,7 @@ async function page() {
 /** Reads `app`, a new device before the checkpoint, one that starts from it, and that one reopened: all the same. */
 async function sameEverywhere(app: LogApplicationSession, open: Awaited<ReturnType<typeof page>>['open'], read: (device: LogApplicationSession) => Promise<unknown>): Promise<void> {
   const whole = async (device: LogApplicationSession) => {
-    const said = [await read(device), await device.results('t'), await device.results('db'), device.topic('t')]
+    const said = [await read(device), await device.results('t'), device.topic('t')]
     nothingInherited(said)
     return JSON.stringify([said, stateRootOf(device.session.getEngine('app'))])
   }
@@ -102,23 +91,9 @@ it('a write with any key is held by the service, and new devices show it, from t
   expect(shown.list.map(v => canonicalJson(v as JsonValue))).toEqual(inputs.map(v => canonicalJson(v as JsonValue)))
   const results = (await app.results('t')).map(r => r.result as { role: unknown; inherited: unknown; plain: unknown })
   expect(results.map(r => [r.role, r.inherited, r.plain])).toEqual(inputs.map(() => [null, [], true]))
-  const asked = await app.query<{ role: unknown; stateRole: unknown; input: unknown }>('t', PROTO)
+  const asked: { role: unknown; stateRole: unknown; input: unknown } = await app.query('t', PROTO)
   expect([asked.role, asked.stateRole, JSON.stringify(asked.input)]).toEqual([null, null, JSON.stringify(PROTO)])
   await sameEverywhere(app, open, async device => [await device.query('t', null), await device.query('t', PROTO)])
-}, 120_000)
-
-it('SQL takes JSON with any key, and columns of any name', async () => {
-  const { open, settle, clock } = await page(), app = await open()
-  await app.write('db', 'migrate', { command: 'migrate', arguments: { statements: ['CREATE TABLE t ("__proto__" TEXT PRIMARY KEY, "constructor" TEXT, j TEXT)'] } })
-  clock.t += 5
-  await app.write('db', 'exec', { command: 'exec', arguments: { statements: [{ sql: 'INSERT INTO t VALUES (?, ?, ?)', params: ['p', 'c', JSON.stringify(PROTO)] }] } })
-  await settle(app)
-  expect(app.session.finality('app').finalCount).toBe(2)
-  const read = (device: LogApplicationSession) => device.query<{ columns: string[]; rows: unknown[][] }>('db', { query: 'sql', arguments: { sql: `SELECT "__proto__", "constructor", j, json_extract(j, '$.a') AS a, json_extract(j, '$.role') AS role FROM t` } })
-  const { columns, rows } = await read(app)
-  expect(columns).toEqual(['__proto__', 'constructor', 'j', 'a', 'role'])
-  expect(rows).toEqual([['p', 'c', JSON.stringify(PROTO), JSON.stringify(PROTO.a), null]])
-  await sameEverywhere(app, open, read)
 }, 120_000)
 
 it('a tab and a simulation take a topic of any name, and nobody has rights by an inherited name', async () => {

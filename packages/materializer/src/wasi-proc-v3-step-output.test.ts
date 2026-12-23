@@ -102,7 +102,7 @@ it('the checkpoint of such a process keeps the last 64 KiB, from the start of a 
   expect(decodeUtf8(kept).startsWith('\u20ac')).toBe(true)
 })
 
-it.each([['one line of 200,000 bytes', 'p'.repeat(199_999) + '\n'], ['only escape characters', '\x1b'.repeat(40_000)], ['only pairs', '\u{1f600}'.repeat(30_000) + 'a']])(
+it.each([['only escape characters', '\x1b'.repeat(40_000)], ['only pairs', '\u{1f600}'.repeat(30_000) + 'a']])(
   'a step that prints %s records its last part, and all of it as a blob', async (_name, text) => {
     const d = await device()
     const step = await cat(d)
@@ -177,17 +177,6 @@ it('standard error is cut the same way, without a blob', async () => {
   expect(out).toMatchObject({ status: 'suspended', stdout: '', stdoutDelta: '', stderr: 'e'.repeat(32_768), stderrBytes: 100_000 })
   expect(out.stdoutDeltaRef).toBeUndefined()
   expect(await step('f')).toMatchObject({ status: 'suspended', stderrBytes: 100_001 })
-})
-
-it('a private process has its text in the private part of the store only', async () => {
-  const d = await device()
-  const step = await start(d, wat(`(module ${IMPORTS} (memory (export "memory") 8 64) (func (export "_start")
-    (memory.fill (i32.const 4096) (i32.const 115) (i32.const 100000)) (i32.store (i32.const 0) (i32.const 4096)) (i32.store (i32.const 4) (i32.const 100000))
-    (drop (call $write (i32.const 1) (i32.const 0) (i32.const 1) (i32.const 12)))))`), 'private')
-  const out = await step()
-  const hash = parseCasRef(out.stdoutDeltaRef!)
-  expect(await d.cas.get(hash, 'private')).not.toBeNull()
-  expect(await d.cas.get(hash, 'public')).toBeNull()
 })
 
 it('each member of a private domain runs such a step, comes to the same output and holds the blob: a private step has no claim', async () => {

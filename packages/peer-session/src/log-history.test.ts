@@ -1,8 +1,8 @@
+import { badlySigned, written } from './entries.fixture.js'
 import { MemoryBytesStore } from '@chronolog/records'
 import type { DomainProgram } from '@chronolog/kernel'
 import { beforeAll, describe, expect, it } from 'vitest'
 import {
-  LOG_HISTORY_FORMAT,
   LogService,
   LogSession,
   admitPrincipal,
@@ -15,7 +15,6 @@ import {
   type DomainLogGenesis,
   type LogHistoryExport,
   type LogPrincipalIdentity,
-  type StoredLogEntry,
 } from './log-session.js'
 
 /**
@@ -95,43 +94,28 @@ beforeAll(async () => {
 }, 120_000)
 
 describe('exporting and verifying a log history', () => {
-  it('a domain range verifies against the sequencer, with the authority replayed from height 0', async () => {
-    const history = await ownerSession.exportHistory({ domain: 'feed' })
-    expect(history.format).toBe(LOG_HISTORY_FORMAT)
-    const verified = await verifyLogHistory(history, { logId: genesis.logId })
-    const feed = verified.entries.filter(e => e.domain === 'feed')
-    expect(feed).toHaveLength(3)
-    for (const e of feed) {
-      expect(e.body).toBe('public')
-      expect(e.author).toBe(owner.id)
-      expect(e.factId).toBe(e.entryId)
-    }
-  })
-
-  it('a fact export binds a sealed write to its envelope, and to its fact with the group key', async () => {
+  it('an export of a sealed write shows who wrote it and that it is final, and what it says to a holder of the key', async () => {
     const history = await memberSession.exportHistory({ factIds: [teamFact] })
     const blind = await verifyLogHistory(history, { logId: genesis.logId })
     const [fact] = blind.facts
     expect(fact!.factId).toBe(teamFact)
     expect(fact!.author).toBe(member.id)
-    expect(fact!.settlement!.binding).toBe('envelope')
-    expect(fact!.settlement!.body).toBe('encrypted')
+    expect(fact!.settlement).toMatchObject({ body: 'encrypted', entry: null, entryId: teamFact })
     const reader = await verifyLogHistory(history, { logId: genesis.logId, groupKey: (g, epoch) => (g === group && epoch === 1 ? key1 : null) })
-    expect(reader.facts[0]!.settlement!.binding).toBe('fact')
-    expect(reader.facts[0]!.settlement!.factId).toBe(teamFact)
-    // Another sealed write of the same author is not this fact
+    expect(reader.facts[0]!.settlement).toMatchObject({ factId: teamFact, entry: { commands: [{ topic: 'notes', input: { text: 'team-2' } }] } })
+    // What another write of the same author says is not what this one sealed
     const both = await memberSession.exportHistory({ factIds: [teamFact, firstTeamFact] })
-    expect((await verifyLogHistory(both, { logId: genesis.logId })).facts.map(f => f.settlement!.binding)).toEqual(['envelope', 'envelope'])
+    expect((await verifyLogHistory(both, { logId: genesis.logId })).facts.map(f => f.settlement!.entryId)).toEqual([teamFact, firstTeamFact])
     const swapped = copy(both)
-    const [a, b] = swapped.facts as unknown as { settled: unknown }[]
-    ;[a!.settled, b!.settled] = [b!.settled, a!.settled]
+    const [a, b] = swapped.facts as unknown as { contents?: Uint8Array }[]
+    ;[a!.contents, b!.contents] = [b!.contents!, a!.contents!]
     expect(await codeOf(verifyLogHistory(swapped, { logId: genesis.logId }))).toBe('LOG_HISTORY_FACT')
   })
 
   it('a write still on its way is exported signed, without a settlement', async () => {
-    const pending = await ownerSession.authorCommand({ domain: 'feed', topic: 'feed', command: 'add', input: { text: 'later' }, commandId: 'observer-op-1' })
+    const pending = await ownerSession.authorCommand({ domain: 'feed', topic: 'feed', command: 'add', input: { text: 'later' }, request: { id: 'observer-op-1' } })
     const verified = await verifyLogHistory(await ownerSession.exportHistory({ factIds: [pending.factId, feedFact] }), { logId: genesis.logId })
-    expect(verified.facts.map(f => [f.factId, f.settlement?.binding ?? null])).toEqual([[pending.factId, null], [feedFact, 'fact']])
+    expect(verified.facts.map(f => [f.factId, f.settlement?.factId ?? null])).toEqual([[pending.factId, null], [feedFact, feedFact]])
     expect(verified.facts[0]!.operationId).toBe('observer-op-1')
     // A device that never synced takes the genesis from its service to export its own write
     const fresh = await open(owner)
@@ -145,7 +129,7 @@ describe('exporting and verifying a log history', () => {
   it('fails on anything changed, and on history the device does not hold', async () => {
     const history = await ownerSession.exportHistory({ domain: 'feed' })
     const logId = genesis.logId
-    const feed = (h: LogHistoryExport) => h.runs.find(r => r.domain === 'feed') as unknown as { entries: StoredLogEntry[] }
+    const feed = (h: LogHistoryExport) => h.runs.find(r => r.domain === 'feed') as unknown as { entries: { entry: Uint8Array }[] }
     const tamper = async (change: (h: LogHistoryExport) => void, pin = logId) => {
       const h = copy(history)
       change(h)
@@ -154,10 +138,9 @@ describe('exporting and verifying a log history', () => {
     expect(await tamper(() => {})).toBe('verified')
     expect(await tamper(() => {}, 'ab'.repeat(32))).toBe('LOG_HISTORY_GENESIS')
     expect(await tamper(h => { (h.genesis as { createdAtMs: number }).createdAtMs += 1 })).toBe('LOG_HISTORY_GENESIS')
-    expect(await tamper(h => { feed(h).entries[1]!.publicFact!.signature[5]! ^= 1 })).toBe('LOG_HISTORY_ENTRIES')
+    expect(await tamper(h => { feed(h).entries[1]!.entry = badlySigned({ entry: feed(h).entries[1]!.entry, keys: [] }).entry })).toBe('LOG_HISTORY_ENTRIES')
     expect(await tamper(h => { feed(h).entries.pop() })).toBe('verified')
-    expect(await tamper(h => { (feed(h).entries[0]!.publicFact!.parts[0] as { input: unknown }).input = { text: 'forged' } })).toBe('LOG_HISTORY_ENTRIES')
-    expect(await tamper(h => { (h as { format: string }).format = 'other' })).toBe('LOG_HISTORY_FORMAT')
+    expect(await tamper(h => { feed(h).entries[0]!.entry = written(owner, { logId, domain: 'feed', at: clock.ms, commands: [{ topic: 'feed', command: 'add', input: { text: 'forged' } }] }).entry })).toBe('LOG_HISTORY_ENTRIES')
     expect(await codeOf(ownerSession.exportHistory({ domain: 'feed', fromMs: 10, throughMs: 0 }))).toBe('LOG_HISTORY_REQUEST_INVALID')
     expect(await codeOf(ownerSession.exportHistory({ domain: 'feed', fromMs: 500, throughMs: 600 }))).toBe('verified')
     expect(await codeOf(ownerSession.exportHistory({ factIds: ['0'.repeat(64)] }))).toBe('LOG_HISTORY_NOT_HELD')

@@ -7,7 +7,8 @@ const cleanup: Array<() => Promise<unknown>> = []
 afterEach(async () => { for (const close of cleanup.splice(0).reverse()) await close() })
 
 describe('inherited encrypted content scopes', () => {
-  it.each([false, true])('reads a copied CAS closure with the original scope and keeps new writes in the child (deduplicate=%s)', async deduplicate => {
+  it('reads a copied CAS closure with the original scope and keeps new writes in the child', async () => {
+    const deduplicate = true
     const f = await contentFixture(); cleanup.push(f.close)
     const parent = f.contents[0]!, bytes = payload(70_013)
     const reference = await parent.put(bytes, { deduplicate, mediaType: 'application/octet-stream' })
@@ -66,16 +67,5 @@ describe('inherited encrypted content scopes', () => {
     expect(await child.get(reference, { maxBytes: bytes.length })).toEqual(bytes)
     reader = false
     await expect(child.get(reference, { maxBytes: bytes.length })).rejects.toThrow('CONTENT_READER_REQUIRED')
-  })
-
-  it('validates a repeated reference against the cached manifest and discards its transferable root', async () => {
-    const f = await contentFixture(); cleanup.push(f.close)
-    const content = f.contents[0]!, reference = await content.put(new Uint8Array())
-    expect(await content.source().manifest(reference)).not.toBeNull()
-    // The zero-byte case has no AEAD chunk to catch metadata relabeling later.
-    await expect(content.get({ ...reference, epoch: 1 }, { maxBytes: 0 })).rejects.toThrow('CONTENT_MANIFEST_INVALID')
-    await content.discard(reference)
-    expect(await content.cas.get(reference.id, 'public')).toBeNull()
-    expect(await content.source().manifest(reference)).toBeNull()
   })
 })

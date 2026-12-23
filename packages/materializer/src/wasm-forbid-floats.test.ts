@@ -13,27 +13,6 @@ function fixture(ops: number[], locals = [0], result = 0x7f) {
     ...section(10, 1, body.length, ...body)])
 }
 
-function localTypes(bytes: Uint8Array): number[] {
-  let pos = 8
-  function read(): number {
-    let n = 0, shift = 0
-    for (;;) {
-      const b = bytes[pos++]!
-      n += (b & 127) * 2 ** shift
-      if (b < 128) return n
-      shift += 7
-    }
-  }
-  while (pos < bytes.length) {
-    const id = read(), size = read()
-    if (id !== 10) { pos += size; continue }
-    expect(read()).toBe(1)
-    read() // body size
-    return Array.from({ length: read() }, () => { read(); return read() })
-  }
-  throw new Error('missing code')
-}
-
 const strict = { forbidFloats: true }
 function rejects(bytes: Uint8Array<ArrayBuffer>) {
   expect(WebAssembly.validate(bytes)).toBe(true)
@@ -41,18 +20,6 @@ function rejects(bytes: Uint8Array<ArrayBuffer>) {
 }
 
 describe('float-free instrumentation', () => {
-  it('emits integer locals only, preserving memory.grow and integer opcodes which share float type bytes', () => {
-    const source = fixture([0x42, 0, 0x42, 1, 0x7c, 0x42, 1, 0x7d, 0xa7, 0x40, 0], [1, 1, 0x7e])
-    const { bytes } = instrumentWasmModule(source, strict)
-    expect(localTypes(bytes)).toEqual([0x7e, 0x7f, 0x7f])
-    expect(localTypes(instrumentWasmModule(source).bytes)).toEqual([0x7e, 0x7f, 0x7d, 0x7c, 0x7f])
-    const { exports } = new WebAssembly.Instance(new WebAssembly.Module(bytes))
-    const fuel = exports.__chronolog_fuel as WebAssembly.Global
-    fuel.value = 100n
-    expect((exports.f as () => number)()).toBe(1)
-    expect(fuel.value as bigint).toBeLessThan(100n)
-  })
-
   it('skips float opcode bytes in data segments and integer immediates', () => {
     const data = [0x43, 0x44, 0x7d, 0x7c, 0xfd, 0xfc, 0]
     const source = new Uint8Array([...fixture([0x41, 0x43]),

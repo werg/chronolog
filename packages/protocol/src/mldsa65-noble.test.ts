@@ -1,7 +1,7 @@
 import { ml_dsa65 } from '@noble/post-quantum/ml-dsa.js'
 import { shake256 } from '@noble/hashes/sha3.js'
 import { describe, expect, it } from 'vitest'
-import { mldsa65ForgetKeys, mldsa65KeyExpansions, mldsa65PublicKey, mldsa65Sign, mldsa65Verify, mldsa65VerifyMu } from './mldsa65.js'
+import { mldsa65ForgetKeys, mldsa65KeyExpansions, mldsa65PublicKey, mldsa65Sign, mldsa65Verify } from './mldsa65.js'
 import { SIGNING_CONTEXT, clearMLDSA65Memo, destroySigningPrivateKey, importSigningPrivateKey, signMLDSA65Sync, verifyMLDSA65Sync } from './primitives.js'
 import { utf8 } from './bytes.js'
 
@@ -89,19 +89,6 @@ describe(`ML-DSA-65 wasm against noble (seed ${SEED})`, () => {
     expect(mldsa65Verify(noble.publicKey, msg, sig, context)).toBe(true)
   })
 
-  it('verifies an external µ as noble does', () => {
-    const rand = generator('mu')
-    const noble = ml_dsa65.keygen(rand(32)), msg = rand(90)
-    const tr = shake256(noble.publicKey, { dkLen: 64 })
-    const mu = shake256(new Uint8Array([...tr, 0, context.length, ...context, ...msg]), { dkLen: 64 })
-    const sig = ml_dsa65.sign(msg, noble.secretKey, { context })
-    expect(mldsa65VerifyMu(noble.publicKey, mu, sig)).toBe(true)
-    expect(ml_dsa65.internal.verify(sig, mu, noble.publicKey, { externalMu: true })).toBe(true)
-    const otherMu = mu.slice(); otherMu[0]! ^= 1
-    expect(mldsa65VerifyMu(noble.publicKey, otherMu, sig)).toBe(false)
-    expect(mldsa65VerifyMu(noble.publicKey, mu.subarray(1), sig)).toBe(false)
-  })
-
   it('streams messages larger than one chunk', () => {
     const rand = generator('large')
     const seed = rand(32), noble = ml_dsa65.keygen(seed)
@@ -115,16 +102,14 @@ describe(`ML-DSA-65 wasm against noble (seed ${SEED})`, () => {
   })
 })
 
-describe('ML-DSA-65 signing keys held by the module', () => {
-  it('destroying a key handle drops its expanded key from the module; signing again with the seed expands it anew', async () => {
-    const seed = generator('destroy')(32)
-    const handle = await importSigningPrivateKey(seed)
-    handle.sign(utf8('first'))
-    const held = mldsa65KeyExpansions()
-    handle.sign(utf8('second'))
-    expect(mldsa65KeyExpansions()).toBe(held)
-    destroySigningPrivateKey(handle)
-    signMLDSA65Sync(seed, utf8('third'))
-    expect(mldsa65KeyExpansions()).toBe(held + 1)
-  })
+it('destroying a key handle drops its expanded key from the module', async () => {
+  const seed = new Uint8Array(32).fill(91)
+  const handle = await importSigningPrivateKey(seed)
+  handle.sign(utf8('first'))
+  const held = mldsa65KeyExpansions()
+  handle.sign(utf8('second'))
+  expect(mldsa65KeyExpansions()).toBe(held)
+  destroySigningPrivateKey(handle)
+  signMLDSA65Sync(seed, utf8('third'))
+  expect(mldsa65KeyExpansions()).toBe(held + 1)
 })

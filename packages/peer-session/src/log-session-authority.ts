@@ -1,40 +1,36 @@
 import type { LogCheckpoint, PullAfterResponse, StoredLogEntry, TransferredCasNode } from './log-session-types.js'
-import { bytesToHex, type PrincipalId } from '@chronolog/canonical'
-import type { DomainFoldEngine, SignedFact } from '@chronolog/kernel'
-import { factsNamedIn, AUTHORITY_DOMAIN, createAuthorityFact, signHostRequest, type JoinAttestation, type AuthorityAssertion } from './datalog-authority.js'
+import type { DomainFoldEngine } from '@chronolog/kernel'
+import { genesisRecordOf } from './log-session-genesis.js'
+import { entryRow, type EntryLogs, type TakenEntries } from './entry-log.js'
+import type { WholeKey } from './log-keys.js'
+import { factsNamedIn, AUTHORITY_DOMAIN, type SignedHostRequest } from './datalog-authority.js'
 import type { LogAuthorityView } from './log-authority-view.js'
-import type { AnchorStatement } from './log-anchors.js'
+import type { LogEntrance, LogJoin } from './log-entrance.js'
 import type { GroupLockbox } from './log-session-identity.js'
 import type { DomainRecord, DomainLogGenesis, BootResponse, SettledCommandRecord } from './log-session-types.js'
-import { computeGenesisLogId } from './log-session-genesis.js'
-import { domainLabel } from './domain-records.js'
-import { PULL_PAGE_ENTRIES } from './log-session-wire-limits.js'
 import type { LogBase } from './log-session-checkpoint-format.js'
 import type { LogSession } from './log-session.js'
 import type { ServiceCursor } from './log-session-store.js'
+import { isGenesisOf } from './genesis-parts.js'
 
 export interface LogSessionAuthorityAccess {
-  ingestEntries(domain: string, entries: readonly StoredLogEntry[]): Promise<{ added: number; locked: boolean }>
+  ingestEntries(domain: string, entries: readonly StoredLogEntry[], keys?: readonly WholeKey[]): Promise<TakenEntries>
   pullDomain(domain: string, initialPage?: PullAfterResponse): Promise<number>
   takeBootDelta(domain: string, response: BootResponse, from: 'cursor' | LogCheckpoint | null): Promise<void>
-  /** Prewarm ML-DSA-65 verification of anchor statements in parallel before taking them. */
-  prewarmAnchors(statements: readonly AnchorStatement[]): Promise<void>
-  /** Take statements into their books without folding; returns the domains that took any. */
-  takeAnchors(statements: readonly AnchorStatement[]): Set<string>
-  anchorStatements(domain: string): readonly AnchorStatement[]
-  /** The author time for a new fact of `domain` (clock clamped above the newest anchor and the last write). */
+  /** Hand the service the votes on `domain` held here that aren't among those `given` (`EntryLogs.again`). */
+  repairServiceVotes(domain: string, given: ReadonlySet<string>): void
+  /** The author time for a new fact of `domain` (clock clamped above all that voters have closed and the last write). */
   authorNow(domain: string): number
   readonly serviceCursors: Map<string, string>
-  /** Per domain started from a checkpoint's chain heads: per signer id, the seq its chain starts at here. */
-  readonly anchorsFrom: ReadonlyMap<string, ReadonlyMap<string, number>>
   readonly host: LogSession['host']
   ensureAuthorityView(genesis: DomainLogGenesis): LogAuthorityView
+  takeGenesis(genesis: DomainLogGenesis): void
   logGenesis(): Promise<DomainLogGenesis>
   readonly logId: LogSession['logId']
   readonly authorityView: LogAuthorityView | null
   readonly domainSpecs: Map<string, DomainRecord>
   readonly settledHistory: Map<string, SettledCommandRecord[]>
-  readonly knownFacts: Map<string, Map<string, SignedFact>>
+  readonly entries: EntryLogs
   readonly checkpointBases: Map<string, LogBase>
   readonly staleCheckpoints: Set<string>
   /** `LogSession.holdEarlier`. */
@@ -51,8 +47,10 @@ export interface LogSessionAuthorityAccess {
   takeCheckpointContent(nodes: readonly TransferredCasNode[]): Promise<void>
   skewMs: number
   openLockbox(lb: GroupLockbox, group: string, epoch: number): Promise<Uint8Array>
-  /** New secrets for the seat of whoever joins; their digests (`SeatSecrets.make`). */
-  readonly makeSeatSecret: () => { readonly changingHex: string; readonly lastingHex: string | null }
+  readRequest(): SignedHostRequest<null>
+  boxesListed(boxes: readonly GroupLockbox[]): void
+  readonly entrance: LogEntrance
+  readonly seatSecrets: LogSession['seatSecrets']
   pullAuthority(reply?: { readonly from: ServiceCursor; readonly page: PullAfterResponse }): Promise<number>
   /**
    * Domains whose bindings wait for the boot answer's checkpoint (`bootFromHost`): an authority pull
@@ -77,7 +75,7 @@ export async function pullAuthorityNow(session: LogSessionAuthorityAccess, initi
 /**
  * The log withdrew more facts: a withdrawn fact folds as if it was never sent, wherever it stands
  * in history. A domain whose history this device holds is folded again from its base without them;
- * one whose checkpoint base predates the withdrawal (`withdrawn` in its header) waits for an
+ * one whose checkpoint base predates the withdrawal (its `withdrawn`) waits for an
  * administrator's checkpoint that leaves them out (`checkpointStale`).
  */
 export async function foldWithoutWithdrawn(session: LogSessionAuthorityAccess): Promise<void> {
@@ -85,7 +83,7 @@ export async function foldWithoutWithdrawn(session: LogSessionAuthorityAccess): 
     const withdrawn = factsNamedIn(session.authorityView!.latest().registers.withdrawn, domain)
     if (withdrawn.size === 0) continue
     const settled = session.settledHistory.get(domain) ?? []
-    const known = session.knownFacts.get(domain)
+    const known = session.entries.known.get(domain)
     const touched = settled.some(r => withdrawn.has(r.factId)) || [...(known?.keys() ?? [])].some(id => withdrawn.has(id))
     // A base of this device's own that holds one of them makes way for the history
     if (!session.withdrawnSince(domain)) await session.holdEarlier(domain)
@@ -97,43 +95,31 @@ export async function foldWithoutWithdrawn(session: LogSessionAuthorityAccess): 
   }
 }
 /**
- * Hand the service back each signer's latest statement it does not hold (it may have lost
- * statements, say restored from an older copy): a service that signs for the log then resumes its
- * own chain after its latest statement instead of signing a position again. Only domains whose
- * statements the boot answer carried in full are compared.
+ * Hand the service back the votes it does not hold (it may have lost some, say restored from an
+ * older copy): one that votes itself then goes on after its latest vote instead of beginning a
+ * second chain. Only domains whose votes the boot answer carried in full are compared.
  */
-async function repairServiceAnchors(session: LogSessionAuthorityAccess, response: BootResponse): Promise<void> {
-  const repair: AnchorStatement[] = []
-  for (const [domain, given] of Object.entries(response.anchors ?? {})) {
-    if (given.length >= PULL_PAGE_ENTRIES) continue
-    const known = new Map<string, number>()
-    for (const a of given) known.set(a.signer, Math.max(known.get(a.signer) ?? -1, a.seq))
-    const heads = new Map<string, AnchorStatement>()
-    for (const a of session.anchorStatements(domain)) {
-      const head = heads.get(a.signer)
-      if (head === undefined || a.seq > head.seq) heads.set(a.signer, a)
-    }
-    for (const [signer, head] of heads) if (head.seq > (known.get(signer) ?? -1)) repair.push(head)
+function repairServiceVotes(session: LogSessionAuthorityAccess, response: BootResponse): void {
+  for (const [domain, { more }] of Object.entries(response.firstPages)) {
+    if (!more) session.repairServiceVotes(domain, new Set((response.votes[domain] ?? []).map(v => v.copy)))
   }
-  if (repair.length === 0 || !session.host) return
-  // Best effort: the statements also reach the service from other devices
-  await session.host.putAnchors(session.logId, repair.slice(0, 256)).catch(() => undefined)
 }
 
 /** `domain`'s first page as a boot answer carries it, or undefined when it carries none or was cut short on its way. */
 export function bootFirstPage(response: BootResponse, domain: string): PullAfterResponse | undefined {
-  const page = response.firstPages[domain], next = response.cursors[domain], nextAnchors = response.anchorCursors?.[domain], nextVotes = response.voteCursors?.[domain]
-  const entries = response.deltaEntries[domain], anchors = response.anchors?.[domain], votes = response.votes?.[domain]
-  if (page === undefined || next === undefined || nextAnchors === undefined || nextVotes === undefined || entries?.length !== page.entries || anchors?.length !== page.anchors || votes?.length !== page.votes) return undefined
-  return { entries, anchors, votes, next, nextAnchors, nextVotes, more: page.more }
+  const page = response.firstPages[domain], next = response.cursors[domain], nextVotes = response.voteCursors?.[domain]
+  const entries = response.deltaEntries[domain], votes = response.votes?.[domain]
+  if (page === undefined || next === undefined || nextVotes === undefined || entries?.length !== page.entries || votes?.length !== page.votes) return undefined
+  return { entries, votes, keys: response.keys, next, nextVotes, more: page.more }
 }
 
 /** 1-RTT Boot against the host service (unauthenticated brand-new device OR returning authenticated principal). */
 export async function bootFromHost(session: LogSessionAuthorityAccess, options?: {
   readonly authenticated?: boolean
-  readonly trustedClaimers?: ReadonlySet<PrincipalId>
   /** `false`: replay from the genesis; the boot answer offers no checkpoints. */
   readonly checkpoints?: boolean
+  /** Bring the pictures beside the checkpoints along (`BootRequest.pictures`). */
+  readonly pictures?: boolean
   /**
    * Optional hook invoked right after `boot()` answers (before `pullAuthority`) so the caller can
    * fetch and install an offered `authority` checkpoint (`response.bestCheckpoints.authority`).
@@ -156,19 +142,15 @@ export async function bootFromHost(session: LogSessionAuthorityAccess, options?:
   const wantAuth = options?.authenticated ?? true
   const cursors: Record<string, string> = {}
   for (const [d, cursor] of session.serviceCursors) cursors[d] = cursor
-  // Its chains from the heads its checkpoints named: the answer leaves out what came before
-  const anchorsFrom: Record<string, (readonly [string, number])[]> = {}
-  for (const [d, from] of session.anchorsFrom) if (from.size > 0) anchorsFrom[d] = [...from]
 
   const bootOnce = (): Promise<BootResponse> => {
-    const reader = wantAuth ? signHostRequest({ action: 'boot', logId: session.logId, body: null, issuedAtMs: session.hostNow(), signer: session.identity }) : undefined
+    const reader = wantAuth ? session.readRequest() : undefined
     return session.host!.boot({
       logId: session.logId,
       ...(reader !== undefined ? { reader } : {}),
-      ...(options?.trustedClaimers !== undefined ? { trustedClaimers: options.trustedClaimers } : {}),
       ...(options?.checkpoints === false ? { checkpoints: false } : {}),
+      ...(options?.pictures === true ? { pictures: true } : {}),
       cursors,
-      ...(Object.keys(anchorsFrom).length > 0 ? { anchorsFrom } : {}),
     })
   }
   // What came along is kept in the store and not with the answer
@@ -178,31 +160,25 @@ export async function bootFromHost(session: LogSessionAuthorityAccess, options?:
   // current clock estimate until a fresh signed boot or clock sync updates it.
   if (wantAuth && Number.isFinite(response.nowMs)) session.skewMs = response.nowMs - session.now()
 
-    if (computeGenesisLogId(response.genesis) !== session.logId || response.genesis.logId !== session.logId) throw new Error('SESSION_GENESIS_MISMATCH')
-    // Prewarm anchor signatures in parallel before taking them (no fold yet): entries below are decided against them
-    const allBootAnchors = Object.values(response.anchors ?? {}).flat()
-    if (allBootAnchors.length > 0) await session.prewarmAnchors(allBootAnchors)
-    for (const statements of Object.values(response.anchors ?? {})) session.takeAnchors(statements)
-    await repairServiceAnchors(session, response)
+    if (!isGenesisOf(response.genesis, session.logId)) throw new Error('SESSION_GENESIS_MISMATCH')
+    repairServiceVotes(session, response)
     // What is missing or wrong is fetched when it is read
     await session.takeCheckpointContent(content).catch(() => undefined)
     // Install an offered authority checkpoint before pulling authority so cold readers skip historical
-    // release/rebind entries and anchors in O(1). If absent or refused, full authority pull runs below.
+    // release/rebind entries and votes in O(1). If absent or refused, full authority pull runs below.
     if (options?.checkpoints !== false && response.bestCheckpoints[AUTHORITY_DOMAIN] != null) {
       await options?.beforeAuthorityCatchUp?.(response)
     }
-    // An empty public domain offered a checkpoint gets its programs from the bundle (its working
+    // An empty domain offered a checkpoint gets its programs from the bundle (its working
     // set): bind it once the checkpoint is checked and installed, not from the service before. A
     // refused or unreadable bundle changes nothing: the bindings then fetch what they lack
     const firstPage = (domain: string): PullAfterResponse | undefined => {
       if (cursors[domain] !== undefined || session.serviceCursors.has(domain)) return undefined
-      // `response.anchors[domain]` was verified and taken above: `[]`, so `#pullDomain` only moves on past them
-      const page = bootFirstPage(response, domain)
-      return page && { ...page, anchors: [] }
+      return bootFirstPage(response, domain)
     }
     const deferred = options?.beforeCatchUp !== undefined && options.checkpoints !== false
       ? Object.entries(response.bestCheckpoints).filter(([domain, cp]) => domain !== AUTHORITY_DOMAIN && cp?.bundle !== undefined &&
-        domainLabel(session.domainSpecs.get(domain)) === 'public' && !session.checkpointBases.has(domain) && !(session.knownFacts.get(domain)?.size)).map(([domain]) => domain)
+        session.domainSpecs.has(domain) && !session.checkpointBases.has(domain) && !(session.entries.known.get(domain)?.size)).map(([domain]) => domain)
       : []
     for (const domain of deferred) session.bindingsAfterCheckpoint.add(domain)
     let statements: Promise<number> | undefined
@@ -217,7 +193,7 @@ export async function bootFromHost(session: LogSessionAuthorityAccess, options?:
         else await session.pullAuthority()
       } else {
         const page = firstPage(AUTHORITY_DOMAIN)
-        await session.pullAuthority(page ? { from: { entries: '', anchors: '', votes: '' }, page } : undefined)
+        await session.pullAuthority(page ? { from: { entries: '', votes: '' }, page } : undefined)
       }
     } catch (err) {
       for (const domain of deferred) session.bindingsAfterCheckpoint.delete(domain)
@@ -229,6 +205,7 @@ export async function bootFromHost(session: LogSessionAuthorityAccess, options?:
     for (const lb of response.lockboxes) {
       try { await session.openLockbox(lb, lb.group, lb.epoch); unwrappedLockboxCount++ } catch { /* not our lockbox */ }
     }
+    if (wantAuth) session.boxesListed(response.lockboxes)
     let installing: Promise<void> | undefined
     try {
       installing = (await options?.beforeCatchUp?.(response))?.installing
@@ -257,80 +234,14 @@ export async function bootFromHost(session: LogSessionAuthorityAccess, options?:
     await statements
     return { response, unwrappedLockboxCount }
 }
-export async function selfAdmit(session: LogSessionAuthorityAccess, params: (
-  | {
-      readonly accountId: string
-      readonly attestation: {
-        readonly issuerHex: string
-        readonly issuedAtMs: number
-        readonly expiresAtMs: number
-        readonly signatureHex: string
-      }
-    }
-  /**
-   * Join with an invitation: the invite key's signature over this log, the invite and this device.
-   * An invite bound to an account also needs that account's attested join, sent in the same fact.
-   */
-  | {
-      readonly invite: { readonly inviteId: string; readonly signatureHex: string }
-      readonly accountId?: string
-      readonly attestation?: JoinAttestation
-    }
-  /** Join an open page (one that grants `@anyone` read): the device makes its key known. */
-  | { readonly open: true }
-) & {
-  readonly lockboxes?: readonly GroupLockbox[]
-  /** The name the device's person confirmed (`validDisplayName`): it rides with the join (`display_name`). */
-  readonly displayName?: string
-}): Promise<{
-  readonly ok: boolean
-  readonly unwrappedLockboxCount: number
-  readonly reason?: string
-}> {
-  if (!session.host) throw new Error('SESSION_NO_HOST')
-  const joinFact = createAuthorityFact({
-    logId: session.logId,
-    author: session.identity,
-    authorTimeMs: session.authorNow(AUTHORITY_DOMAIN),
-    assertions: (() => {
-      const join = (accountId: string, attestation: JoinAttestation): AuthorityAssertion => ({
-        relation: 'join',
-        accountId,
-        issuerHex: attestation.issuerHex,
-        issuedAtMs: attestation.issuedAtMs,
-        expiresAtMs: attestation.expiresAtMs,
-        signatureHex: attestation.signatureHex,
-        ...(attestation.groups !== undefined && attestation.groups.length > 0 ? { groups: attestation.groups } : {}),
-        ...(attestation.inviteId !== undefined ? { inviteId: attestation.inviteId } : {}),
-        ...(attestation.limit !== undefined ? { limit: attestation.limit } : {}),
-      })
-      // The join carries this device's wrap key: an admitter's next sync (or an approval) seals it
-      // the group keys without waiting for this device to come back and publish it
-      // then a secret for its seat, which counts where its person has none yet, so that they can show
-      // rights without a name from their first minute, and, last, the name its person confirmed, so the others know it by name from its first fact
-      const tail: AuthorityAssertion[] = [
-        { relation: 'wrap_key', wrapKeyHex: bytesToHex(session.identity.wrapPublicKey) },
-        // A key that only works for its person has no seat, and gives them no secret
-        ...('attestation' in params && (params.attestation as JoinAttestation | undefined)?.limit !== undefined ? [] : [{ relation: 'seat_secret' as const, ...session.makeSeatSecret() }]),
-        ...(params.displayName !== undefined ? [{ relation: 'display_name' as const, displayName: params.displayName }] : []),
-      ]
-      if ('invite' in params) {
-        const redeem: AuthorityAssertion = { relation: 'redeem', inviteId: params.invite.inviteId, signatureHex: params.invite.signatureHex }
-        return params.accountId !== undefined && params.attestation !== undefined ? [join(params.accountId, params.attestation), redeem, ...tail] : [redeem, ...tail]
-      }
-      if ('open' in params) return [{ relation: 'open_join' }, ...tail]
-      return [join(params.accountId, params.attestation), ...tail]
-    })(),
-  })
-  const res = await session.host.selfAdmit(session.logId, {
-    joinFact,
-    ...(params.lockboxes !== undefined ? { lockboxes: params.lockboxes } : {}),
-  })
-  if (!res.ok) {
-    return { ok: false, unwrappedLockboxCount: 0, reason: res.reason }
-  }
-    await session.ingestEntries(AUTHORITY_DOMAIN, [res.entry]); await session.pullAuthority()
-    let unwrappedLockboxCount = 0
-    for (const lb of res.lockboxes) { await session.openLockbox(lb, lb.group, lb.epoch); unwrappedLockboxCount++ }
-    return { ok: true, unwrappedLockboxCount }
+/** Join as this device (`LogEntrance.join`), and take what the answer brings where the log is open to it now. */
+export async function selfAdmit(session: LogSessionAuthorityAccess, how: LogJoin & { readonly lockboxes?: readonly GroupLockbox[] }): Promise<{ readonly unwrappedLockboxCount: number }> {
+  const { genesis, entry, lockboxes } = await session.entrance.join(how, session.seatSecrets)
+  if (genesis === null) return { unwrappedLockboxCount: 0 }
+  session.takeGenesis(genesis)
+  session.ensureAuthorityView(genesis)
+  await session.ingestEntries(AUTHORITY_DOMAIN, [entryRow(genesis.logId, genesisRecordOf(genesis, AUTHORITY_DOMAIN)!, entry.entry).row], entry.keys)
+  await session.pullAuthority()
+  for (const lb of lockboxes) await session.openLockbox(lb, lb.group, lb.epoch)
+  return { unwrappedLockboxCount: lockboxes.length }
 }

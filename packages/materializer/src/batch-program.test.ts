@@ -11,13 +11,13 @@ import {
   type BatchAdopted, type BatchContext, type BatchFact, type BatchProgram, type BatchRefused, type BatchRow, type BatchRun, type BatchState, type BatchStep,
 } from './batch-program.js'
 import {
-  amount, bad, begin, chase, config, del, empty, fact, facts, genesis, get, give, id, inCuts, judged, key, LIMITS, load, many, MODULE, NOW, onto, over, own, pay, people, privately, PUBLIC, put,
+  amount, bad, begin, chase, config, del, empty, fact, declaring, facts, genesis, get, give, id, inCuts, judged, key, LIMITS, load, many, MODULE, NOW, onto, over, own, pay, people, privately, PUBLIC, put,
   random, read, recorded, rootsOf, run, seal, set, settle, signed, spin, Store, taken, topicOf, topsOf, until, type Setting, type World,
 } from './batch-program.test-support.js'
 import { atTheEndOfTheStack } from '../../canonical/src/stack-end.test-support.js'
 import { partName } from './batch-nodes.js'
 import { HostFaultError, MissingContentNodesError } from './sandbox-errors.js'
-import { decodeStateNode, encodeStateNode, MAX_STATE_NODE_BYTES, type StatePart } from './state-node.js'
+import { decodeStateNode, encodeStateNode, MAX_STATE_NODE_BYTES, MAX_STATE_PART_BYTES, type StatePart } from './state-node.js'
 
 const here = (path: string): string => fileURLToPath(new URL(path, import.meta.url))
 const WASM = new Uint8Array(readFileSync(here('./fixtures/batch-program/program.wasm')))
@@ -64,7 +64,7 @@ it('is built from its sources', () => {
 describe('a program', () => {
   it('says what it is', () => {
     expect(program.about).toEqual({
-      interfaces: ['fixture/read/1', 'fixture/rows/1'], guard: 2_000,
+      interfaces: ['fixture/read/1', 'fixture/rows/1'], guard: 2_000, approves: false,
       adopts: [{ module: '11'.repeat(32), how: 'same' }, { module: '22'.repeat(32), how: 'converts' }],
     })
   })
@@ -709,7 +709,7 @@ describe('a node that is another', () => {
       // Cut short; a link that is none; one that nobody names; a level too high; too many links; too long
       [new Uint8Array(3), []], [new Uint8Array([1, 0, 0, 0]), []], [new Uint8Array([1, 0, 0, 0, 0, 0, 0, 0]), [a]], [new Uint8Array([1, 0, 0, 0, ...link(1)]), [a]],
       [new Uint8Array([0, 0, 0, 0, 1]), [a]], [new Uint8Array([1, 0, 0, 0, ...link(0, 64)]), [a]], [new Uint8Array([1, 1, 0, 0, ...new Uint8Array(5 * 257)]), [a]],
-      [new Uint8Array(4 + MAX_STATE_NODE_BYTES + 1), []],
+      [new Uint8Array(4 + MAX_STATE_PART_BYTES + 1), []],
       // Contents: cut short; one that is none; twice the same; not in order; too many
       [new Uint8Array([0, 0, 1, 0, 0]), [a]], [new Uint8Array([0, 0, 1, 0, 1, 0]), [a]], [new Uint8Array([0, 0, 2, 0, 0, 0, 0, 0]), [a]], [new Uint8Array([0, 0, 2, 0, 1, 0, 0, 0]), [a, b]],
       [new Uint8Array([0, 0, 1, 1, ...Array.from({ length: 257 }, (_, i) => [i & 255, i >> 8]).flat()]), Array.from({ length: 257 }, (_, i) => i.toString(16).padStart(64, '0'))],
@@ -1197,7 +1197,7 @@ describe('a judge', () => {
         const trace = run(away, there.world, [asked], there.store, { ...PUBLIC, trace: 'evidence' }).traces![0]!
         const topics = away.bound(PUBLIC, [asked])[0]!.uses.map(({ name }) => ({ name, root: there.world.get(name)!.root }))
         const message = judgeMessage(OTHER, PUBLIC, { topics, fact: asked, evidence: trace.witness ?? encodeCanonicalCbor([]) })
-        const [outcome] = run(home, here.world, facts([judged(hexToBytes(OTHER), change(message))]), here.store).outcomes
+        const [outcome] = run(home, here.world, declaring(facts([judged(hexToBytes(OTHER), change(message))]), OTHER), here.store).outcomes
         if (outcome!.code !== 'accepted') return outcome!.code
         const answer = readAnswer(outcome!.answer)
         if (answer.kind !== 'verdict') throw new Error(answer.kind)
@@ -1213,7 +1213,7 @@ describe('a judge', () => {
       expect(ask(spin(1_000, 20_000))).toBe(WORK_LIMIT)
     })
 
-    it('gives none beyond the guard at home, for nonsense, or for a judge in a judge', async () => {
+    it('gives none beyond the guard at home, for nonsense, or for a step of another module', async () => {
       const ask = await between({ judgeFuel: 1_000 })
       expect(ask(spin(1_000, 100))).toBe('accepted')
       expect(ask(spin(1_000_000, 100_000))).toBe('no_verdict')
@@ -1223,22 +1223,60 @@ describe('a judge', () => {
       expect(ask(pay('p1', 'p2', 3), () => garbage)).toBe(WORK_LIMIT)
     })
 
+    it('gives none on a step that needed a verdict itself', async () => {
+      const [home, away] = [await load(WASM), await load(WASM, {}, OTHER)]
+      const there = begin(away, people(5))
+      const here = begin(home, people(5))
+      there.store.programs.set(MODULE, home)
+      here.store.programs.set(OTHER, away)
+      const inner = judgeMessage(MODULE, PUBLIC, { topics: [], fact: fact(1, key('x')), evidence: encodeCanonicalCbor([]) })
+      const [asked] = declaring([fact(2, judged(hexToBytes(MODULE), inner))], MODULE) as [BatchFact]
+      const step = { topics: [], fact: asked, evidence: encodeCanonicalCbor([]) }
+      expect(run(away, there.world, [asked], there.store).outcomes[0]!.code).toBe('accepted')
+      expect(away.judge(PUBLIC, step, there.store)).toMatchObject({ says: 'outcome', code: 'accepted' })
+      const [outcome] = run(home, here.world, declaring(facts([judged(hexToBytes(OTHER), judgeMessage(OTHER, PUBLIC, step))]), OTHER), here.store).outcomes
+      expect(outcome!.code === 'accepted' ? readAnswer(outcome!.answer) : outcome!.code).toBe('no_verdict')
+    })
+
     it('is asked for so many verdicts at most, also for those that this device has already', async () => {
       const [home, away] = [await load(WASM), await load(WASM, {}, OTHER)]
       const { store, world } = begin(home, people(5))
       store.programs.set(OTHER, away)
       const ask = (n: number): Uint8Array => judged(hexToBytes(OTHER), judgeMessage(OTHER, PUBLIC, { topics: [], fact: fact(1, key(`x${n}`)), evidence: encodeCanonicalCbor([]) }))
       // Each of these asks for one. Together they are more than a batch may ask for
-      const all = facts(Array.from({ length: 30 }, (_, i) => ask(i % 20)))
+      const all = declaring(facts(Array.from({ length: 30 }, (_, i) => ask(i % 20))), OTHER)
       const whole = run(home, world, all, store)
       expect(whole.outcomes.map(o => o.code)).toEqual(all.map(() => 'accepted'))
       expect(recorded(inCuts(home, store.copy(), world, all, all.map(() => 1), { ...PUBLIC, fresh: true }))).toEqual(recorded(whole))
     })
 
+    it('is asked only by a fact that declares it, however the facts are cut', async () => {
+      const [home, away] = [await load(WASM), await load(WASM, {}, OTHER)]
+      const { store, world } = begin(home, people(5))
+      store.programs.set(OTHER, away)
+      const ask = (module: string): Uint8Array => judged(hexToBytes(module), judgeMessage(module, PUBLIC, { topics: [], fact: fact(1, key('x')), evidence: encodeCanonicalCbor([]) }))
+      // The same payload with and without. Nobody has the module `NOBODY`, and nobody is asked for it
+      const NOBODY = 'c3'.repeat(32), all = facts([ask(OTHER), ask(OTHER), ask(NOBODY), ask(OTHER), ask(OTHER)]).map((f, i) => i === 1 || i === 4 ? declaring([f], NOBODY, OTHER)[0]! : f)
+      const codes = ['no_verdict', 'accepted', 'no_verdict', 'no_verdict', 'accepted'], whole = run(home, world, all, store)
+      expect(whole.outcomes.map(o => o.code)).toEqual(codes)
+      for (const cuts of [[1, 1, 1, 1, 1], [2, 3], [1, 4], [4, 1], [3, 2]]) for (const fresh of [true, false]) {
+        expect(recorded(inCuts(home, store.copy(), world, all, cuts, { ...PUBLIC, fresh }))).toEqual(recorded(whole))
+      }
+      // The log's own judge finds the same
+      const evidence = encodeCanonicalCbor([])
+      expect(all.map(f => (home.judge(PUBLIC, { topics: [], fact: f, evidence }, store) as { code?: string }).code)).toEqual(codes)
+    })
+
+    it('is none if its content is no program', async () => {
+      const home = await load(WASM), { store, world } = begin(home, people(5))
+      const all = declaring(facts([judged(hexToBytes(OTHER), judgeMessage(OTHER, PUBLIC, { topics: [], fact: fact(1, key('x')), evidence: key('x') }))]), OTHER)
+      expect(run(home, world, all, { node: (part, topic) => store.node(part, topic), program: () => null }).outcomes.map(o => o.code)).toEqual(['no_verdict'])
+    })
+
     it('is waited for while it is not loaded', async () => {
       const home = await load(WASM)
       const { store, world } = begin(home, people(5))
-      const all = facts([judged(hexToBytes(OTHER), judgeMessage(OTHER, PUBLIC, { topics: [], fact: fact(1, key('x')), evidence: key('x') }))])
+      const all = declaring(facts([judged(hexToBytes(OTHER), judgeMessage(OTHER, PUBLIC, { topics: [], fact: fact(1, key('x')), evidence: key('x') }))]), OTHER)
       expect(thrown(() => run(home, world, all, store))).toMatchObject({ code: 'MISSING_DEPENDENCY', nodes: [OTHER] })
       expect(thrown(() => run(home, world, all, { node: (part, topic) => store.node(part, topic) }))).toBeInstanceOf(HostFaultError)
     })

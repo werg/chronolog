@@ -38,11 +38,17 @@ const printer = `
     (i32.store (i32.const 0) (i32.const 512)) (i32.store (i32.const 4) (i32.const 3))
     (drop (call $write (i32.const 1) (i32.const 0) (i32.const 1) (i32.const 8))))`
 
-/** Spawns each path in turn and prints its wait status: the signal, then the exit code. */
-function spawner(paths: readonly string[], exit?: number): string {
+/**
+ * Spawns each path in turn and prints its wait status: the signal, then the exit code. With `maxFuel`
+ * (two u32 words) each start names it as the most the child may use, and its errno is printed first.
+ */
+function spawner(paths: readonly string[], exit?: number, maxFuel?: readonly [lo: number, hi: number]): string {
   const data = paths.map((p, i) => `(data (i32.const ${1024 + i * 64}) "${p}")`).join('\n')
   const calls = paths.map((p, i) => `
-    (drop (call $spawn (i32.const ${1024 + i * 64}) (i32.const ${utf8(p).length}) (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 32)))
+    ${maxFuel === undefined ? '(drop' : `
+    (i32.store (i32.const 64) (i32.const 5)) (i32.store (i32.const 68) (i32.const ${maxFuel[0]})) (i32.store (i32.const 72) (i32.const ${maxFuel[1]}))
+    (i32.store (i32.const 32) (i32.const 0)) (i32.store (i32.const 36) (i32.const 0))
+    (call $num`} (call $spawn (i32.const ${1024 + i * 64}) (i32.const ${utf8(p).length}) (i32.const 0) (i32.const 0) (i32.const 64) (i32.const ${maxFuel === undefined ? 0 : 1}) (i32.const 32)))
     (drop (call $waitpid (i32.load (i32.const 32)) (i32.const 36) (i32.const 0)))
     (call $num (i32.and (i32.load (i32.const 36)) (i32.const 127)))
     (call $num (i32.shr_u (i32.load (i32.const 36)) (i32.const 8)))`).join('\n')
@@ -159,6 +165,56 @@ describe('per-program limits', () => {
     }
     const [a, b] = await Promise.all([used(100_000), used(100_001)])
     expect([b[0]! - a[0]!, b[1]! - a[1]!]).toEqual([1, 1])
+  })
+
+  it('gives a child the least of the fuel it is started with, its package\'s and its parent\'s', async () => {
+    const run = async (maxFuel: readonly [number, number], limits?: ChronologProgramLimits, name = 'spin') => {
+      const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
+      const runs = await both(cas, wasm(spawner([`/pkg/${name}`], undefined, maxFuel)), {
+        spin: await tool(cas, 'spin', spin, limits), grow: await tool(cas, 'grow', grow, limits),
+      })
+      const once = (await runs.once()).output as { stdout?: string; rejected?: string; usage?: { wasmOps: number } }
+      const resident = (await runs.resident()).output as { stdout?: string; rejected?: string; cumulativeFuelUsed: string }
+      return { printed: [once.stdout ?? once.rejected, resident.stdout ?? resident.rejected], used: [once.usage?.wasmOps ?? 0, Number(resident.cumulativeFuelUsed)] }
+    }
+    const twice = (text: string) => [text, text]
+    const [a, b, own] = [await run([100_000, 0]), await run([100_001, 0]), await run([100_001, 0], { maxFuel: 100_000 })]
+    expect([a.printed, b.printed, own.printed]).toEqual([twice('00 24 00 '), twice('00 24 00 '), twice('00 24 00 ')])
+    // The parent pays exactly the budget and goes on.
+    expect([b.used[0]! - a.used[0]!, b.used[1]! - a.used[1]!]).toEqual([1, 1])
+    expect(own.used).toEqual(a.used)
+    // Above what the parent has left, a child has the rest of it: one that ends is as any other, one that does not ends the run.
+    expect((await run([-1, 0x1fffff], undefined, 'grow')).printed).toEqual(twice('ok ok no 00 00 00 '))
+    expect((await run([-1, 0x1fffff])).printed).toEqual(['wasi:fuel_exhausted', 'wasi:wasm_continuation_fuel_exhausted'])
+    // No fuel, and more than a safe integer: INVAL, and nothing starts.
+    for (const refused of [[0, 0], [0, 0x200000], [1, -0x80000000]] as const) expect((await run(refused, undefined, 'grow')).printed).toEqual(twice('28 00 00 '))
+  })
+
+  it('takes maxFuel in a chronolog_proc.spawn request, and nothing but a positive safe integer', async () => {
+    const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
+    const request = async (value: string) => {
+      const text = `{"package":"spin","maxFuel":${value}}`
+      const parent = wasm(`(module ${fdWrite}
+        (import "chronolog_proc" "spawn" (func $spawn (param i32 i32 i32 i32) (result i32)))
+        (import "wasi_snapshot_preview1" "proc_exit" (func $exit (param i32)))
+        (memory (export "memory") 1) (data (i32.const 64) "${text.replaceAll('"', '\\"')}")
+        (func (export "_start") (local $n i32)
+          (local.set $n (call $spawn (i32.const 64) (i32.const ${text.length}) (i32.const 1024) (i32.const 1024)))
+          (if (i32.lt_s (local.get $n) (i32.const 0)) (then (call $exit (i32.sub (i32.const 0) (local.get $n)))))
+          (i32.store (i32.const 0) (i32.const 1024)) (i32.store (i32.const 4) (local.get $n))
+          (drop (call $write (i32.const 1) (i32.const 0) (i32.const 1) (i32.const 8)))))`)
+      return (await executeWasiProcV3({
+        cas, partition: 'public', context: {}, inputs: { args: ['parent'] },
+        descriptor: {
+          format: WASI_PROC_V3_DESCRIPTOR_FORMAT, profile: WASI_PROC_V3_PROFILE, program: casRef((await putBlobDag(cas, parent, 'public')).hash),
+          maxMemoryBytes: MEMORY, maxFuel: RUN_FUEL, packages: { spin: await tool(cas, 'spin', spin) },
+        },
+      })).output as { exitCode: number; stdout: string }
+    }
+    const ended = await request('100000')
+    expect(ended).toMatchObject({ exitCode: 0 })
+    expect(JSON.parse(ended.stdout)).toMatchObject({ ok: true, exitCode: 152, signal: 24 })
+    for (const value of ['0', '-1', '1.5', '9007199254740992', '"9"', 'null']) expect(await request(value)).toMatchObject({ exitCode: 2, stdout: '' })
   })
 
   it('bounds the program a one-shot run starts by its package\'s fuel budget', async () => {

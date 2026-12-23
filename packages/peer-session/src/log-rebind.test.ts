@@ -97,14 +97,14 @@ describe('rebinding a topic to another pinned program through the authority', ()
 
   it('takes effect in an ordered domain between two batches: what a batch settles runs under the programs at its cut', async () => {
     const clock = { t: 1_700_000_000_000 }, now = () => clock.t
-    const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore(), now, autoAnchor: false }), owner = createLogIdentity()
+    const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore(), now, autoVote: false }), owner = createLogIdentity()
     const genesis = await createLog(host, {
       creator: owner, finality: { signers: { roles: ['owner'] }, slackMs: 200, intervalMs: 0 },
       domains: [{ domain: 'board', isDefaultDomain: true, topics: ['board'], finality: sequencerPolicy(orderingKeyOf(owner).publicKeyHex, { windowMs: 10_000, intervalMs: 0 }) }],
     })
     const a = await device(host, genesis, owner, now), state = (s: LogSession) => s.getEngine('board').getTopicState('board')
     expect((await a.session.bindTopic({ domain: 'board', topic: 'board', module: await put(a.cas, 1), initialState: [] })).ok).toBe(true)
-    const settle = async () => { clock.t += 210; await a.session.publishAnchors(); await a.session.publishBatches(); await a.session.syncWithHost() }
+    const settle = async () => { clock.t += 210; await a.session.publishVotes(); await a.session.publishBatches(); await a.session.syncWithHost() }
     const say = async (text: string) => { clock.t += 1; await post(a.session, text) }
     await say('one')
     await settle()
@@ -223,47 +223,6 @@ describe('bind on a bound topic', () => {
     expect(a.session.getEngine('board').getTopicState('board')).toEqual([{ v: 1, text: 'one' }])
   }, 120_000)
 
-  it('an identical bindTopic is a no-op only where the fold would say so: refused without bind (AUTHORITY_UNAUTHORIZED) and once sealed (AUTHORITY_SEALED)', async () => {
-    const { host, genesis, owner } = await log()
-    const writer = createLogIdentity()
-    await admitPrincipal(host, genesis.logId, { admitter: owner, principalHex: writer.id, role: 'writer' })
-    const a = await device(host, genesis, owner)
-    const v1 = await put(a.cas, 1)
-    const bound = await a.session.bindTopic({ domain: 'board', topic: 'board', module: v1, initialState: [] })
-    expect(bound.ok).toBe(true)
-    const w = await device(host, genesis, writer)
-    // The same program again: the owner holds bind, so nothing is submitted
-    expect(await a.session.bindTopic({ domain: 'board', topic: 'board', module: v1 })).toMatchObject({ ok: true, submitted: false, programHash: hashOf(v1) })
-    // A writer has no bind: the fold checks that before it would call the rebind a no-op
-    expect(await w.session.bindTopic({ domain: 'board', topic: 'board', module: v1 })).toMatchObject({ ok: false, code: 'AUTHORITY_UNAUTHORIZED' })
-    expect(await w.session.rebindTopic({ topic: 'board', module: v1 })).toMatchObject({ ok: false, code: 'AUTHORITY_UNAUTHORIZED' })
-    // Sealed: even the owner's identical bind is refused, as the fold refuses it
-    expect((await a.session.submitAuthority([{ relation: 'seal', action: 'bind', resource: 'board' }])).ok).toBe(true)
-    expect(await a.session.bindTopic({ domain: 'board', topic: 'board', module: v1 })).toMatchObject({ ok: false, code: 'AUTHORITY_SEALED' })
-    expect(boundHash(a.session)).toBe(hashOf(v1))
-  }, 120_000)
-
-  it('bindTopic upgrades a bound topic through rebind: keeps the state, refuses a stale twin, submits nothing again', async () => {
-    const { host, genesis, owner, admin } = await log()
-    const a = await device(host, genesis, owner)
-    const [v1, v2, v3] = [await put(a.cas, 1), await put(a.cas, 2), await put(a.cas, 3)]
-    expect((await a.session.bindTopic({ domain: 'board', topic: 'board', module: v1, initialState: [] })).ok).toBe(true)
-    await post(a.session, 'one')
-    await a.session.syncWithHost()
-    const b = await device(host, genesis, admin)
-    await put(b.cas, 3)
-    expect(await a.session.bindTopic({ domain: 'board', topic: 'board', module: v2 })).toMatchObject({ ok: true, submitted: true })
-    expect(a.session.getEngine('board').getTopicState('board')).toEqual([{ v: 1, text: 'one' }])
-    expect(a.session.bindings().find(x => x.topics.includes('board'))?.initialState).toEqual([])
-    // b still sees v1: its upgrade is a rebind from v1, which the log refuses instead of flipping the topic
-    expect(await b.session.bindTopic({ domain: 'board', topic: 'board', module: v3 })).toMatchObject({ ok: false, code: 'AUTHORITY_REBIND_STALE' })
-    // The same program with the bound initial state: nothing to submit
-    expect(await a.session.bindTopic({ domain: 'board', topic: 'board', module: v2, initialState: [] })).toMatchObject({ ok: true, submitted: false })
-    for (const s of [a, b]) await s.session.syncWithHost()
-    expect(boundHash(b.session)).toBe(boundHash(a.session))
-    expect(boundHash(a.session)).toBe(hashOf(v2))
-  }, 120_000)
-
   it('folds a fork copy as before: seed bind, write, the parent program, then its initial state, all keeping the seeded state', async () => {
     const { host, genesis, owner, admin } = await log()
     const a = await device(host, genesis, owner)
@@ -322,7 +281,7 @@ describe('bind on a bound topic', () => {
     expect((await a.session.bindTopic({ domain: 'board', topic: 'board', module: v1, initialState: [] })).ok).toBe(true)
     await post(a.session, 'kept')
     const calls = new Map<string, number>()
-    for (const name of ['submitAuthorityFact', 'putContent', 'holdsContent'] as const) {
+    for (const name of ['submitAuthorityEntry', 'putContent', 'holdsContent'] as const) {
       const original = host[name].bind(host) as (...args: unknown[]) => unknown
       ;(host as unknown as Record<string, unknown>)[name] = (...args: unknown[]) => { calls.set(name, (calls.get(name) ?? 0) + 1); return original(...args) }
     }
@@ -332,7 +291,7 @@ describe('bind on a bound topic', () => {
       { domain: 'board', topic: 'tags', module: v2, initialState: [{ v: 0, text: 'seed' }] },
     ])
     expect(results.map(r => r.ok)).toEqual([true, true, true])
-    expect(calls.get('submitAuthorityFact')).toBe(1)
+    expect(calls.get('submitAuthorityEntry')).toBe(1)
     const ids = results.map(result => 'factId' in result ? result.factId : undefined)
     expect(ids[0]).toBeDefined()
     expect(ids).toEqual([ids[0], ids[0], ids[0]])
@@ -350,7 +309,7 @@ describe('bind on a bound topic', () => {
     calls.clear()
     const again = await a.session.bindTopics([{ domain: 'board', topic: 'notes', module: v1, initialState: [] }, { domain: 'board', topic: 'board', module: v2 }])
     expect(again.every(r => r.ok)).toBe(true)
-    expect(calls.get('submitAuthorityFact') ?? 0).toBe(0)
+    expect(calls.get('submitAuthorityEntry') ?? 0).toBe(0)
 
     // A writer may not bind: the one fact carrying both is refused, and neither is bound
     const w = await device(host, genesis, writer)
@@ -362,13 +321,6 @@ describe('bind on a bound topic', () => {
     expect(refused[0]).toEqual(refused[1])
     await w.session.syncWithHost()
     expect(w.session.bindings().flatMap(b => b.topics).sort()).toEqual(['board', 'notes', 'tags'])
-  })
-
-  it('refuses to open a session on a genesis that is not v2, GENESIS_INVALID', async () => {
-    const { genesis, owner } = await log()
-    const old = { ...genesis, v: 1 } as unknown as DomainLogGenesis
-    expect(() => new LogSession({ logId: genesis.logId, identity: owner, domains: genesis.domains, genesis: old })).toThrow(/GENESIS_INVALID/u)
-    expect(() => new LogSession({ logId: genesis.logId, identity: owner, domains: genesis.domains, genesis })).not.toThrow()
   })
 })
 

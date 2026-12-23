@@ -91,9 +91,10 @@ export function entrySalt(seed: Uint8Array, index: number): Uint8Array {
   return blake3Keyed(SALT, block)
 }
 
-const leafOf = (part: EntryPart, salt: Uint8Array) => hashPair(PART, salt, blake3Sync(encodeKernelCbor(part)))
+/** A part's leaf: what the way starts at, and what `approved` names a command by. */
+export const partDigest = (part: EntryPart, salt: Uint8Array): Uint8Array => hashPair(PART, salt, blake3Sync(encodeKernelCbor(part)))
 
-const NAMES: ReadonlySet<string> = new Set(['request', 'expects', 'content', 'with', 'entry', 'family', 'after', 'under', 'also', 'closed', 'root', 'seen'])
+const NAMES: ReadonlySet<string> = new Set(['request', 'expects', 'content', 'approved', 'with', 'entry', 'family', 'after', 'under', 'also', 'closed', 'root', 'seen'])
 const NUMBERED: ReadonlySet<string> = new Set(['do', 'say', 'note', 'list', 'place', 'agree'])
 
 /** This format's names, each at most once, and the numbered ones in their order. Another name needs another `ENTRY_FORMAT`. */
@@ -124,7 +125,7 @@ export function partsTree(seed: Uint8Array, parts: readonly EntryPart[]): { read
   while (size < parts.length) size *= 2
   const leaves = Array.from({ length: size }, (_, index) => {
     const salt = entrySalt(seed, index)
-    return { index, digest: index < parts.length ? leafOf(parts[index]!, salt) : hashPair(EMPTY, salt, new Uint8Array(DIGEST)) }
+    return { index, digest: index < parts.length ? partDigest(parts[index]!, salt) : hashPair(EMPTY, salt, new Uint8Array(DIGEST)) }
   }).sort((a, b) => compareBytes(a.digest, b.digest))
   const places = new Array<number>(parts.length)
   for (const [place, { index }] of leaves.entries()) if (index < parts.length) places[index] = place
@@ -136,6 +137,10 @@ export function partsTree(seed: Uint8Array, parts: readonly EntryPart[]): { read
   }
   return { levels, places }
 }
+
+/** What `approved` holds for these parts: the leaf of each `do/n`, in their order. Salted, so whoever is shown it learns nothing of a part they aren't shown. */
+export const approvalOf = (seed: Uint8Array, parts: readonly EntryPart[]): Uint8Array[] =>
+  parts.flatMap((part, i) => part[0].startsWith('do/') ? [partDigest(part, entrySalt(seed, i))] : [])
 
 /** The root over all parts: in a private entry it stands in clear, and the parts don't. */
 export function entryRoot(seed: Uint8Array, parts: readonly EntryPart[]): Uint8Array {
@@ -200,8 +205,12 @@ export const effectId = (entry: Uint8Array, command: number, slot: string): Uint
 
 /** What lists, votes and stores name: a private entry's copy, so its every byte. In a public domain that is the id itself. */
 export function entryCopy(id: Uint8Array, sealing: EntrySealing | null): Uint8Array {
-  return sealing === null ? id : copyBySealing(id, blake3Sync(encodeKernelCbor([sealing.group, sealing.epoch, sealing.nonce, blake3Sync(sealing.ciphertext)])))
+  return sealing === null ? id : copyBySealing(id, sealingDigest(sealing))
 }
+
+/** What stands for a sealing where the entry is shown opened. */
+export const sealingDigest = ({ group, epoch, nonce, ciphertext }: EntrySealing): Uint8Array =>
+  blake3Sync(encodeKernelCbor([group, epoch, nonce, blake3Sync(ciphertext)]))
 
 /** The same for somebody who gets only the sealing's digest. */
 export const copyBySealing = (id: Uint8Array, sealing: Uint8Array): Uint8Array => hashPair(SENT, id, sealing)
@@ -220,7 +229,7 @@ export function shownPartRoot(shown: ShownPart, name: string): Uint8Array | null
   const { part, salt, place, way } = shown
   if (part[0] !== name || !isDigest(salt) || way.length < 2 || way.length > MAX_WAY || !way.every(isDigest)) return null
   if (!Number.isSafeInteger(place) || place < 0 || place >= 2 ** way.length) return null
-  return way.reduce((digest, beside, up) => (place >> up & 1) === 1 ? hashPair(INNER, beside, digest) : hashPair(INNER, digest, beside), leafOf(part, salt))
+  return way.reduce((digest, beside, up) => (place >> up & 1) === 1 ? hashPair(INNER, beside, digest) : hashPair(INNER, digest, beside), partDigest(part, salt))
 }
 
 // ── Signing ──
@@ -284,14 +293,22 @@ export function sealEntries(copies: readonly Uint8Array[], signingSeed: Uint8Arr
   return copies.map((_, index) => count === 1 ? { signatures } : { signatures, together: { count, index, path: copyPath(copies, index) } })
 }
 
-/** Whether `seal` holds for an entry: the author's signature over its copy, and one over its id by each of `along`, in that order. */
-export function sealHolds(seal: EntrySeal, entry: { readonly id: Uint8Array; readonly copy: Uint8Array }, authorKey: Uint8Array, along: readonly Uint8Array[] = []): boolean {
-  if (seal.signatures.length !== 1 + along.length) return false
+/** One ML-DSA-65 signature to check. */
+export interface SignatureCheck { readonly publicKey: Uint8Array; readonly message: Uint8Array; readonly signature: Uint8Array }
+
+/**
+ * The signatures that make `seal` hold for an entry: the author's over its copy, and one over its id by each of `along`, in that order. Null: none could.
+ * `along` null: whoever asks can't read who signs along, and checks the author's alone.
+ */
+export function sealChecks(seal: EntrySeal, entry: { readonly id: Uint8Array; readonly copy: Uint8Array }, authorKey: Uint8Array, along: readonly Uint8Array[] | null = []): SignatureCheck[] | null {
+  if (along !== null && seal.signatures.length !== 1 + along.length) return null
   const { count, index, path } = seal.together ?? { count: 1, index: 0, path: [] }
   const root = copiesRootBy(entry.copy, index, count, path)
-  return root !== null && verifyMLDSA65Sync(authorKey, entriesMessage(count, root), seal.signatures[0]!)
-    && along.every((key, i) => verifyMLDSA65Sync(key, alongMessage(entry.id), seal.signatures[i + 1]!))
+  return root === null ? null : [authorKey, ...along ?? []].map((publicKey, i) => ({ publicKey, message: i === 0 ? entriesMessage(count, root) : alongMessage(entry.id), signature: seal.signatures[i]! }))
 }
+
+export const signatureHolds = ({ publicKey, message, signature }: SignatureCheck): boolean => verifyMLDSA65Sync(publicKey, message, signature)
+export const sealHolds = (...seal: Parameters<typeof sealChecks>): boolean => sealChecks(...seal)?.every(signatureHolds) ?? false
 
 // ── Bytes ──
 
@@ -340,6 +357,13 @@ export function encodeEntry(entry: Entry): Uint8Array { return encodeKernelCbor(
 export function decodeEntry(bytes: Uint8Array): Entry {
   const value = decodeKernelCbor(bytes)
   return { ...entryOf(value), seal: sealOf((value as unknown[])[3]) }
+}
+
+/** A whole entry as another one's part `entry`: one taken over from another log of the family, or a hidden author's own. */
+export const entryPart = (entry: Entry): EntryPart => ['entry', ...entryValue(entry, entry.seal)]
+export function entryFromPart(part: EntryPart): Entry {
+  const value = part.slice(1)
+  return { ...entryOf(value), seal: sealOf(value[3]) }
 }
 
 function entryOf(value: unknown): Omit<Entry, 'seal'> {

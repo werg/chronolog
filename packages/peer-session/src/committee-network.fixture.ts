@@ -2,6 +2,7 @@ import { expect } from 'vitest'
 import { bytesToHex, NO_STEP } from '@chronolog/canonical'
 import { mldsa65PublicKeyFromSeedSync } from '@chronolog/crypto'
 import type { ProtocolEngineFactory } from '@chronolog/materializer/protocol-engine'
+import { ProtocolStepJournal } from '@chronolog/materializer/protocol-step-journal'
 import { MemoryBytesStore } from '@chronolog/records'
 import { SEQUENCE_PROGRAM } from './finality-sequence.js'
 import type { SettlementKey } from './log-anchors.js'
@@ -40,6 +41,10 @@ export class Clock {
   }
 }
 
+/** What `signer` signed in the log, opened anew, which shuts out whoever had it open. */
+export const journalIn = (store: MemoryBytesStore, signer: string, create?: true | 'lost', logId = LOG): Promise<ProtocolStepJournal> =>
+  ProtocolStepJournal.open({ store, logId, signer, owner: 'test', ...(create === undefined ? {} : { create }) })
+
 /** What a committee's members run. */
 export interface Driver { poke(): void; receive(frame: Uint8Array, from?: unknown): void; settled(): Promise<void>; status(): SequenceCommitteeStatus; close(): void }
 export interface Kind<D extends Driver> {
@@ -51,6 +56,8 @@ export interface Kind<D extends Driver> {
 export interface Member<D extends Driver> {
   readonly index: number
   readonly store: MemoryBytesStore
+  /** As its driver has it open. */
+  journal: ProtocolStepJournal | null
   chain: SequenceChain
   readonly settled: SequenceBatch[]
   readonly certificates: SequenceCertificate[]
@@ -92,15 +99,15 @@ export class Network<D extends Driver> {
     const policyKeys: SettlementKey[] = weights.map((weight, i) => weight === 1 ? keys[i]!.key : { key: keys[i]!.key, weight })
     this.policy = kind.policy(policyKeys, { intervalMs: 0, ...options })
     this.members = weights.map((_, index) => ({
-      index, store: new MemoryBytesStore(), chain: sequenceGenesis(LOG, DOMAIN), settled: [], certificates: [], facts: new Set(), equivocations: [], driver: null, number: null, appState: stateAt, stateKeys: [], skew: 0, ahead: 0,
+      index, store: new MemoryBytesStore(), journal: null, chain: sequenceGenesis(LOG, DOMAIN), settled: [], certificates: [], facts: new Set(), equivocations: [], driver: null, number: null, appState: stateAt, stateKeys: [], skew: 0, ahead: 0,
     }))
   }
   get committee() { return sequenceCommitteeId(LOG, DOMAIN, this.policy, NO_STEP, 0) }
-  async start(index: number, options: { create?: true; seed?: number } = { create: true }): Promise<D> {
+  async start(index: number, options: { create?: true | 'lost'; seed?: number } = { create: true }): Promise<D> {
     const m = this.members[index]!, signer = keys[index]!
+    m.journal = await journalIn(m.store, signer.key, options.create)
     m.driver = await this.kind.open({
-      logId: LOG, domain: DOMAIN, policy: m.ahead > 0 ? { ...this.policy, maxLeadMs: this.policy.maxFutureSkewMs } : this.policy, step: NO_STEP, epoch: 0, signer, engine: this.kind.engine(), store: m.store, owner: 'test', clock: { now: () => this.clock.now() + m.skew, after: this.clock.after },
-      ...(options.create === true ? { create: true as const } : {}),
+      logId: LOG, domain: DOMAIN, policy: m.ahead > 0 ? { ...this.policy, maxLeadMs: this.policy.maxFutureSkewMs } : this.policy, step: NO_STEP, epoch: 0, signer, engine: this.kind.engine(), journal: m.journal, clock: { now: () => this.clock.now() + m.skew, after: this.clock.after },
       host: {
         chain: () => m.chain,
         stateKeys: () => m.stateKeys.filter(key => key > m.chain.stateKey),

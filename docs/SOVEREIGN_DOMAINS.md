@@ -39,6 +39,10 @@ interface DomainRecord {
 }
 ```
 
+**One public domain opens the log's rights to everybody**: who is on it, in which groups, under what names. They stay
+with the log's readers only where every domain is private ([authority model](AUTHORITY_MODEL.md) §11). So something
+public and something private go in one log only if everybody may see who takes part in it.
+
 These authority relations change it, each needing `govern` (docs/AUTHORITY_MODEL.md §2.3) and each sealable
 (like `bind`) so a log can freeze a choice for good:
 
@@ -142,16 +146,44 @@ interface SequenceCertificate { v: 1; logId; domain; batch; proof }  // proof: t
   from. Once a replica holds a step as final, nothing made under an earlier one settles there, but for the
   batches that lead to that first one. Whoever orders from then on goes on from the newest batch it was shown.
   If it names two batches to go on from, that is a conflict too, at whatever heights they are.
-- **A replica that settled more than the first batch goes on from** stops there
-  (`waiting: { kind: 'back', height }`), because settled history does not change.
+- **A replica that settled more than the first batch goes on from goes back to it**, by itself, over nothing it
+  has held for longer than the log's waiting time (`waitMs`, 7 days by default). For that it waits for its person
+  (`waiting: { kind: 'back', height }`). See "Going back" below.
 - **After a step the later chain may be the shorter one.** So a service and a peer say where their chain ends by
   height and digest (`CertificatePage.tip`), under the log's last step once there is a batch of it. Whoever does
   not know that batch asks from further down, twice as deep each time, until the two chains meet. A service keeps two
   batches of each step at one height, so nobody can fill a height up before the next orderer's batch comes.
   When it is given batches, it says which one below them it lacks (`putCertificates`, `lacks`).
+- **An orderer that a step names in place of another gathers first.** For ten minutes (`gatherMs`) it takes what
+  others hold, then reads the service's batches once more, and goes on from the newest one it was shown. What it
+  holds of batches that fell away it enters first and by itself, in its old order. So a removal or a freeze is back
+  before anybody can use the gap. No replica can check any of this. An orderer that the step keeps waits for nothing.
 - **Batch atomicity is per fact.** A batch is an order, not a transaction. Reducers see facts one at
   a time. A multi-resource transaction is *one fact* with several parts, which every lane folds
   all-or-nothing.
+
+#### Going back
+
+What was final can fall away after a step, if the new orderer goes on from before it. That happens when the last
+orderer was lost with its newest batches, or a stolen key split the chain.
+
+- **The waiting time runs only while the device is in touch** with anybody, the service included (`ContactClock`). The
+  time between two contacts counts, but at most a seventh of the waiting time. What a contact brings is judged before
+  its time is added. So a phone that was off for a month follows by itself, and one that is opened once a week does so
+  for seven weeks.
+- **Nothing falls away silently.** `givenUp(domain)` lists each entry that did: since when it was final here, and what has
+  become of it. It stays on the list until `acknowledgeGivenUp`. `onGivenUp` tells at once.
+- **The entries stay and are open again.** Mostly they get the same outcome. The device looks after its own: one that comes
+  too late now is written again under the same request, and `again` names the new one. One that is refused is among the
+  `refusals()`.
+- **`ordererToFollow(domain)` is the question for the person**, with the entries that are missing on the other chain.
+  `followOrderer(domain)` is their yes. Until then everything stays readable, and nothing new turns final here.
+  `settledFor` says for how much longer in touch an entry could still fall away without that question.
+- **From before the checkpoint a device started at**, it reads the domain again from its start. It has held the
+  checkpoint since it installed it, or since the oldest batch it replaced. The question then can't name every entry
+  (`earlier`). It never starts from that checkpoint again. A service keeps the bodies of an ordered domain
+  for the waiting time at least, whatever its retention says. If they are gone all the same, the device starts from
+  the next checkpoint of the chain that counts.
 
 #### The application's state in a batch
 
@@ -389,8 +421,8 @@ every incremental case ([measured](AUTHORITY_MODEL.md#10-performance)).
 
 Raft runs exactly like the Malachite driver below, for domains bound to `crash-quorum`, each node signing its commits.
 
-The `LogSession` committee driver runs the step machine, the durable
-journal and the WASI transport, lazily imported only for domains whose binding is `bft-qc` *and*
+The `LogSession` committee driver runs the step machine over the session's `signing`
+journal, and the WASI transport, lazily imported only for domains whose binding is `bft-qc` *and*
 whose local device is a committee member. It produces batch certificates as ordinary evidence and
 publishes them like anchor statements. Every replica, members included, accepts them only through
 the `bft-qc` verifier. [Consensus engines](CONSENSUS_ENGINES.md#the-drivers) describes both drivers.
@@ -406,7 +438,8 @@ journal with the log. If the log holds something else by this key, or more than 
 the key is in use elsewhere or the journal is an old copy: `publishBatches` throws and signs nothing.
 A journal can't notice a copy that hears of nobody. So a sequencer started from a backup has to read
 the log from others first. Only the person who starts it can know that nothing else was signed, and
-says so for that one start (`fromLog`).
+says so for that one start (`fromLog`). The same journal holds the key's votes in committees
+([what the operator must keep](CONSENSUS_ENGINES.md#what-the-operator-must-keep)).
 Whoever replaces a sequencer names a new key, and that key starts with a new journal. If a policy
 names the same key again at an earlier height, the session signs nothing there.
 
@@ -421,7 +454,7 @@ framework's "finality" source is a claim *about that record*. It is not re-deriv
 
 Two registries live in the authority domain as `registry_entry` facts: `name -> { ref, profile }`.
 - **Interpreter registry.** Program runtimes a binding may name: QuickJS (the default), `crl-interpreter.wasm`
-  (from `crates/crl-interpreter`) and any later one. A topic's `bind` or `rebind` names an
+  (from `crates/crl-interpreter`), batch programs and any later one. A topic's `bind` or `rebind` names an
   interpreter by registry name (default `quickjs`), which its domain must list. The fold resolves
   the name at the fact's position and pins the binding to that ref (`BindRegister.interpreter`,
   `interpreterRef`), so a later rotation of the entry moves no binding. The ref is part of the
@@ -429,12 +462,13 @@ Two registries live in the authority domain as `registry_entry` facts: `name -> 
   program change, which takes a `rebind` and moves the revision. The identical-`bind` and no-op
   `rebind` checks compare the hash under the resolved ref. A bind of a bound topic is refused as
   existing (`AUTHORITY_BIND_EXISTS`), and a stale rebind as stale (`AUTHORITY_REBIND_STALE`), before
-  the interpreter name is checked. This client runs only the QuickJS build it embeds
+  the interpreter name is checked. This client runs the QuickJS build it embeds
   (`QUICKJS_INTERPRETER_REF`, the ref of `DEFAULT_RUNTIME_MANIFEST.js`, profile
-  `reducer-sandbox/v1`). A binding pinned to any other ref has its writes and reads refused as
+  `reducer-sandbox/v1`) and batch programs (`BATCH_INTERPRETER_REF`, profile `batch-program/v1`,
+  [Batch programs](BATCH_PROGRAMS.md)). A binding pinned to any other ref has its writes and reads refused as
   `vm:module_rejected`, on every replica of this build.
-- **Proof-verifier registry.** Pinned proof verifiers by profile. The pinned sequence verifier
-  (`SEQUENCE_VERIFIER_CAS_REF`) is the first entry, and the Lean/nanoda checker is another.
+- **Proof-verifier registry.** Pinned proof verifiers by profile. The pinned receipt verifier
+  (`RECEIPT_VERIFIER_CAS_REF`) is the first entry, and the Lean/nanoda checker is another.
   Observations, finality verifiers (zk validity, fraud proofs) and the
   evidence framework call a verifier only through the registry.
 
@@ -443,9 +477,10 @@ The registries are keyed by name, and each entry keeps its kind (`interpreter`, 
 the standard entries (`STANDARD_REGISTRY` in `program-registry.ts`), at the genesis position and in
 the committed registers like any other entry:
 - `anchor-quorum` (finality);
-- `risc0-sequence` (proof, `SEQUENCE_VERIFIER_CAS_REF`);
+- `risc0` (proof, `RECEIPT_VERIFIER_CAS_REF`);
 - `lean-kernel` (proof, the nanoda checker's `NANODA_VERIFIER_REF`);
-- `quickjs` (interpreter, `QUICKJS_INTERPRETER_REF`).
+- `quickjs` (interpreter, `QUICKJS_INTERPRETER_REF`);
+- `batch` (interpreter, `BATCH_INTERPRETER_REF`).
 
 There is no implicit fallback: `registryAt(registers, name, position)` answers only what the
 registry holds at that position. A `registry_entry` fact rotates an entry for the facts authored
@@ -567,8 +602,7 @@ A privacy change applies to facts authored after the governance cut. It never ap
 - **time shown → sealed:** future facts only. The time of already-shown facts is public history.
 - **sealed → shown:** future facts only.
 
-The authority fact carrying the change is itself public (the authority domain is public), so the
-existence of a privacy change is never hidden.
+Whoever reads the rights sees the authority fact that carries the change, so a privacy change is never hidden from them.
 
 ## 7. Governance rotation
 
@@ -616,7 +650,7 @@ come from the authority domain's final cut:
   recomputed decision matches. This is the "Carol" path from the ledger specs, and it uses exactly
   the runtime's programs.
 
-  The format is `chronolog-finality-certificate/v2`, in kernel canonical CBOR with every program,
+  The format is `chronolog-finality-certificate/v3`, in kernel canonical CBOR with every program,
   fact and evidence item a CAS ref in the packet closure:
   - `genesis`, `domain`, and `cut` (`{ lane: 'authored-order', finalThroughMs }` or
     `{ lane: 'settled-sequence', height, head, atMs, authorityMs }`, whose evidence is the batch
@@ -681,7 +715,7 @@ come from the authority domain's final cut:
   Carol replays the authority facts, checks each binding, runs the pinned verifiers from `start`, and
   requires a cut at least `cut` with the same accepted and refused sets. One codec and
   `verifyFinalityCertificate(cert, cas)` live in `packages/peer-session/src/finality-certificate.ts`.
-  Replay observations (docs/VERIFIABLE_SHARING.md, Tier R) carry this certificate to say "complete
+  Page observations (docs/PAGE_OBSERVATIONS.md) carry this certificate to say "complete
   through cut".
 - **Checkpoints (`chronolog-checkpoint/v4`).** In addition to the state, the header records:
   - the decision record at the checkpoint: the cut or height, plus segment refs and verifier state

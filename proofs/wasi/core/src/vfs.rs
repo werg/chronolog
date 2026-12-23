@@ -30,7 +30,15 @@ pub const ERRNO_NOTEMPTY: u32 = 55;
 pub const ERRNO_ROFS: u32 = 69;
 pub const ERRNO_XDEV: u32 = 75;
 
-pub const DEVICE_NAMES: [&str; 6] = ["full", "null", "stderr", "stdin", "stdout", "zero"];
+/// The largest drive file a proof reads or changes: a larger one is recorded by its pages.
+pub const PROVEN_FILE_BYTES: u64 = 16 << 20;
+/// `DRIVE_INLINE_WRITE_BYTES`: past it the runtime records files by reference, which a proof does not.
+const INLINE_WRITE_BYTES: usize = 16 * 1024;
+/// `DRIVE_INLINE_WRITE_FILES`: more files than this go by reference too, however small.
+const INLINE_WRITE_FILES: usize = 64;
+
+/// The devices, each with its inode (`DEVICE_INODES`).
+pub const DEVICES: [(&str, i64); 7] = [("chronolog", 27), ("full", 21), ("null", 22), ("stderr", 23), ("stdin", 24), ("stdout", 25), ("zero", 26)];
 
 /// A committed drive entry (`VfsEntry`), field for field; `None` is an absent JSON member.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -120,6 +128,8 @@ pub struct OverlayNode {
     pub ino: i64,
     pub mode: i64,
     pub bytes: Rc<Vec<u8>>,
+    /// A drive file as the run found it, which no write has changed yet: `PagedFile`'s base.
+    pub base: bool,
     pub target: Option<String>,
     pub updated_at_ms: i64,
     /// The run's phase that wrote it on the drive (`rename`): only the current phase's nodes are
@@ -191,6 +201,9 @@ pub fn parent_of(p: &str) -> String {
         _ => String::from("/"),
     }
 }
+
+/// The roots that a run which may ask the log has besides (`CHRONOLOG_FS_ROOTS`).
+const LOG_ROOTS: &[&str] = &["db", "proc", "src", "sys", "www"];
 
 fn split(raw: &str) -> Option<(Ns, String)> {
     let p = norm_path(raw)?;
@@ -291,6 +304,8 @@ pub struct Vfs {
     /// Package names (`/pkg/<name>`), in any order.
     pub packages: Vec<String>,
     pub path_inodes: bool,
+    /// Whether the run sees the log as files (`ChronologFs`), which are not proved.
+    pub log_files: bool,
     pub time_ms: i64,
     pub mnt_overlay: BTreeMap<String, OverlayNode>,
     pub mnt_deleted: BTreeSet<String>,
@@ -317,13 +332,26 @@ impl Default for Vfs {
 }
 
 impl Vfs {
+    /// `split`, which stops where the run would see the log.
+    fn place(&self, raw: &str) -> Result<Option<(Ns, String)>, Stop> {
+        let place = split(raw);
+        if self.log_files && place.is_none() {
+            let path = norm_path(raw).unwrap_or_default();
+            if LOG_ROOTS.contains(&path[..].trim_start_matches('/').split('/').next().unwrap_or("")) {
+                return Err(Stop::Unsupported(alloc::format!("the log as files ({path})")));
+            }
+        }
+        Ok(place)
+    }
+
     pub fn new(drive: DriveWitness, packages: Vec<String>, path_inodes: bool, time_ms: i64) -> Vfs {
         let mut tmp_nodes = BTreeMap::new();
-        tmp_nodes.insert(String::from("/"), OverlayNode { kind: NodeKind::Dir, ino: 2, mode: 0o777, bytes: Rc::new(Vec::new()), target: None, updated_at_ms: time_ms, phase: None });
+        tmp_nodes.insert(String::from("/"), OverlayNode { kind: NodeKind::Dir, ino: 2, mode: 0o777, bytes: Rc::new(Vec::new()), base: false, target: None, updated_at_ms: time_ms, phase: None });
         Vfs {
             drive,
             packages,
             path_inodes,
+            log_files: false,
             time_ms,
             mnt_overlay: BTreeMap::new(),
             mnt_deleted: BTreeSet::new(),
@@ -409,15 +437,21 @@ impl Vfs {
 
     /// `openCommitted`: the content of a committed drive file, opened inside the guest.
     pub fn open_committed(&mut self, raw: &str) -> Result<Option<Vec<u8>>, Stop> {
-        let Some((ns, sub)) = split(raw) else { return Ok(None) };
+        let Some((ns, sub)) = self.place(raw)? else { return Ok(None) };
         if ns != Ns::Mnt || self.mnt_overlay.contains_key(&sub) || self.mnt_deleted_anc(&sub) {
             return Ok(None);
         }
         let entry = self.record_mnt_read(&sub)?;
         let Some(e) = entry else { return Ok(None) };
-        let (Some(root), Some(size)) = (e.page_root.as_ref(), e.size) else { return Ok(None) };
-        if e.kind != "file" || root.is_empty() || size == 0 {
+        let size = e.size.unwrap_or(0);
+        if e.kind != "file" || size == 0 {
             return Ok(None);
+        }
+        let Some(root) = e.page_root.as_ref().filter(|root| !root.is_empty()) else {
+            return Err(Stop::Unsupported(alloc::format!("file_by_reference (the drive file {raw}, which is not in pages)")));
+        };
+        if size as u64 > PROVEN_FILE_BYTES {
+            return Err(Stop::Unsupported(alloc::format!("the drive file {raw}, which is larger than 16 MiB")));
         }
         let bytes = self.read_page_file(root, e.page_size)?;
         if bytes.len() as i64 != size {
@@ -467,8 +501,15 @@ impl Vfs {
         if page_count > 64u64.pow(6) || depth != required || (page_count == 0 && tree_root.is_some()) {
             return Err(corrupt("MERKLE_PAGE_MANIFEST_INVALID"));
         }
+        if byte_length as u64 > PROVEN_FILE_BYTES {
+            return Err(corrupt("MERKLE_PAGE_SIZE_MISMATCH"));
+        }
         let mut out = alloc::vec![0u8; byte_length as usize];
         let Some(tree_root) = tree_root else { return Ok(out) };
+        // What a node names must be among its links: only those are there on every device.
+        if !manifest.links.contains(&tree_root) {
+            return Err(corrupt("MERKLE_PAGE_LINK_MISSING"));
+        }
         for index in 0..page_count {
             let mut current = Some(tree_root);
             let mut d = depth;
@@ -482,6 +523,9 @@ impl Vfs {
                 }
                 let mut child = [0u8; 32];
                 child.copy_from_slice(&interior.bytes[slot * 32..slot * 32 + 32]);
+                if child != [0u8; 32] && !interior.links.contains(&child) {
+                    return Err(corrupt("MERKLE_PAGE_LINK_MISSING"));
+                }
                 current = if child == [0u8; 32] { None } else { Some(child) };
                 d -= 1;
             }
@@ -498,7 +542,7 @@ impl Vfs {
     }
 
     pub fn stat(&mut self, raw: &str) -> Result<Option<Stat>, Stop> {
-        let Some((ns, sub)) = split(raw) else { return Ok(None) };
+        let Some((ns, sub)) = self.place(raw)? else { return Ok(None) };
         let dir = |ino: i64, mode: i64| Stat { kind: NodeKind::Dir, ino, size: 0, mode, updated_at_ms: 0, target: None, read_only: true, committed: false };
         Ok(match ns {
             Ns::Root => Some(dir(1, 0o555)),
@@ -506,9 +550,9 @@ impl Vfs {
                 if sub == "/" {
                     Some(dir(20, 0o555))
                 } else {
-                    DEVICE_NAMES.iter().position(|n| *n == &sub[1..]).map(|i| Stat {
+                    DEVICES.iter().find(|(name, _)| *name == &sub[1..]).map(|(_, ino)| Stat {
                         kind: NodeKind::Device,
-                        ino: 21 + i as i64,
+                        ino: *ino,
                         size: 0,
                         mode: 0o666,
                         updated_at_ms: 0,
@@ -550,25 +594,28 @@ impl Vfs {
         })
     }
 
-    pub fn read_overlay(&self, raw: &str) -> Vec<u8> {
-        match split(raw) {
-            Some((Ns::Tmp, sub)) => self.tmp_nodes.get(&sub).map(|n| (*n.bytes).clone()).unwrap_or_default(),
-            Some((Ns::Mnt, sub)) => self.mnt_overlay.get(&sub).map(|n| (*n.bytes).clone()).unwrap_or_default(),
-            _ => Vec::new(),
-        }
+    /// A file the run put there, and its `base`.
+    pub fn read_overlay(&self, raw: &str) -> (Vec<u8>, bool) {
+        let node = match split(raw) {
+            Some((Ns::Tmp, sub)) => self.tmp_nodes.get(&sub),
+            Some((Ns::Mnt, sub)) => self.mnt_overlay.get(&sub),
+            _ => None,
+        };
+        node.map(|n| ((*n.bytes).clone(), n.base)).unwrap_or_default()
     }
 
     pub fn readdir(&mut self, raw: &str) -> Result<Option<Vec<DirItem>>, Stop> {
-        let Some((ns, sub)) = split(raw) else { return Ok(None) };
+        let Some((ns, sub)) = self.place(raw)? else { return Ok(None) };
         let item = |name: &str, kind: NodeKind, ino: i64| DirItem { name: String::from(name), kind, ino };
         Ok(match ns {
+            Ns::Root if self.log_files => return Err(Stop::Unsupported(String::from("the log as files (/)"))),
             Ns::Root => Some(alloc::vec![
                 item("dev", NodeKind::Dir, 20),
                 item("mnt", NodeKind::Dir, 1),
                 item("pkg", NodeKind::Dir, 3),
                 item("tmp", NodeKind::Dir, 2),
             ]),
-            Ns::Dev => (sub == "/").then(|| DEVICE_NAMES.iter().enumerate().map(|(i, n)| item(n, NodeKind::Device, 21 + i as i64)).collect()),
+            Ns::Dev => (sub == "/").then(|| DEVICES.iter().map(|(name, ino)| item(name, NodeKind::Device, *ino)).collect()),
             Ns::Tmp => match self.tmp_nodes.get(&sub) {
                 Some(d) if d.kind == NodeKind::Dir => {
                     let prefix = if sub == "/" { String::from("/") } else { alloc::format!("{sub}/") };
@@ -640,12 +687,12 @@ impl Vfs {
     }
 
     pub fn write_file(&mut self, raw: &str, bytes: Vec<u8>, mode: i64) -> Result<u32, Stop> {
-        self.write_file_shared(raw, Rc::new(bytes), mode)
+        self.write_file_shared(raw, Rc::new(bytes), false, mode)
     }
 
     /// `writeFile`, keeping a reference to the writer's buffer (the overlay stores the view).
-    pub fn write_file_shared(&mut self, raw: &str, bytes: Rc<Vec<u8>>, mode: i64) -> Result<u32, Stop> {
-        let Some((ns, sub)) = split(raw) else { return Ok(ERRNO_INVAL) };
+    pub fn write_file_shared(&mut self, raw: &str, bytes: Rc<Vec<u8>>, base: bool, mode: i64) -> Result<u32, Stop> {
+        let Some((ns, sub)) = self.place(raw)? else { return Ok(ERRNO_INVAL) };
         if ns != Ns::Tmp && ns != Ns::Mnt {
             return Ok(ERRNO_ROFS);
         }
@@ -668,7 +715,7 @@ impl Vfs {
             }
         };
         let phase = (ns == Ns::Mnt).then_some(self.phase);
-        let node = OverlayNode { kind: NodeKind::File, ino, mode: cur.as_ref().map(|c| c.mode).unwrap_or(mode), bytes, target: None, updated_at_ms: self.time_ms, phase };
+        let node = OverlayNode { kind: NodeKind::File, ino, mode: cur.as_ref().map(|c| c.mode).unwrap_or(mode), bytes, base, target: None, updated_at_ms: self.time_ms, phase };
         if ns == Ns::Tmp {
             self.tmp_nodes.insert(sub, node);
         } else {
@@ -680,7 +727,7 @@ impl Vfs {
     }
 
     pub fn mkdir(&mut self, raw: &str, mode: i64) -> Result<u32, Stop> {
-        let Some((ns, sub)) = split(raw) else { return Ok(ERRNO_INVAL) };
+        let Some((ns, sub)) = self.place(raw)? else { return Ok(ERRNO_INVAL) };
         if ns != Ns::Tmp && ns != Ns::Mnt {
             return Ok(ERRNO_ROFS);
         }
@@ -699,7 +746,7 @@ impl Vfs {
         }
         self.next_ino += 1;
         let phase = (ns == Ns::Mnt).then_some(self.phase);
-        let node = OverlayNode { kind: NodeKind::Dir, ino: self.next_ino - 1, mode, bytes: Rc::new(Vec::new()), target: None, updated_at_ms: self.time_ms, phase };
+        let node = OverlayNode { kind: NodeKind::Dir, ino: self.next_ino - 1, mode, bytes: Rc::new(Vec::new()), base: false, target: None, updated_at_ms: self.time_ms, phase };
         if ns == Ns::Tmp {
             self.tmp_nodes.insert(sub, node);
         } else {
@@ -711,7 +758,7 @@ impl Vfs {
     }
 
     pub fn unlink(&mut self, raw: &str, require_dir: bool) -> Result<u32, Stop> {
-        let Some((ns, sub)) = split(raw) else { return Ok(ERRNO_INVAL) };
+        let Some((ns, sub)) = self.place(raw)? else { return Ok(ERRNO_INVAL) };
         if ns != Ns::Tmp && ns != Ns::Mnt {
             return Ok(ERRNO_ROFS);
         }
@@ -747,7 +794,7 @@ impl Vfs {
     /// begins, it moves by reference (the phase's commands are sealed, then a `move` is staged). A
     /// file the current phase wrote moves with its bytes.
     pub fn rename(&mut self, from_raw: &str, to_raw: &str) -> Result<u32, Stop> {
-        let (Some((from_ns, from)), Some((to_ns, to))) = (split(from_raw), split(to_raw)) else { return Ok(ERRNO_INVAL) };
+        let (Some((from_ns, from)), Some((to_ns, to))) = (self.place(from_raw)?, self.place(to_raw)?) else { return Ok(ERRNO_INVAL) };
         let writable = |ns: Ns| ns == Ns::Tmp || ns == Ns::Mnt;
         if from_ns != to_ns {
             return Ok(if writable(from_ns) && writable(to_ns) { ERRNO_XDEV } else { ERRNO_ROFS });
@@ -809,15 +856,15 @@ impl Vfs {
             self.moves.push((from, to));
             return Ok(ERRNO_SUCCESS);
         }
-        let bytes = match self.open_committed(from_raw)? {
+        let (bytes, base) = match self.open_committed(from_raw)? {
             // `readRange(0, st.size)`: zero-padded or cut to the stat size.
             Some(mut b) => {
                 b.resize(st.size.max(0) as usize, 0);
-                b
+                (b, true)
             }
             None => self.read_overlay(from_raw),
         };
-        let rc = self.write_file(to_raw, bytes, st.mode)?;
+        let rc = self.write_file_shared(to_raw, Rc::new(bytes), base, st.mode)?;
         if rc != ERRNO_SUCCESS {
             return Ok(rc);
         }
@@ -856,6 +903,12 @@ impl Vfs {
         }
         for (p, e) in entries.iter().filter(|(_, n)| n.kind == NodeKind::Symlink) {
             cmds.push(cmd("symlink", alloc::vec![("path", Json::Str((*p).clone())), ("target", Json::Str(e.target.clone().unwrap_or_default()))]));
+        }
+        if entries.iter().filter(|(_, n)| n.kind == NodeKind::File).count() > INLINE_WRITE_FILES {
+            return Err(Stop::Unsupported(String::from("large_output (more than 64 files written to the drive)")));
+        }
+        if entries.iter().filter(|(_, n)| n.kind == NodeKind::File).map(|(_, n)| n.bytes.len()).sum::<usize>() > INLINE_WRITE_BYTES {
+            return Err(Stop::Unsupported(String::from("large_output (more than 16 KiB written to the drive)")));
         }
         for (p, e) in entries.iter().filter(|(_, n)| n.kind == NodeKind::File) {
             cmds.push(cmd(

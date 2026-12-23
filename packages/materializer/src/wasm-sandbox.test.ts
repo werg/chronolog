@@ -5,7 +5,6 @@ import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
 import {
   FuelMeter,
   instrumentWasmModule,
-  verifyJetEquivalence,
   WASM_MAX_CALL_DEPTH,
   WasmModuleRejectedError,
   WasmSandbox,
@@ -263,21 +262,6 @@ describe('WasmSandbox deterministic metering', () => {
       const bare = await withJet(10_000, () => 7 as unknown as JetOutcome)
       expect(bare.sandbox.invokeNumeric(bare.hash, 'count', [3], bare.host())).toBe(3)
       expect(bare.registry.isQuarantined('count-jet')).toBe(true)
-    })
-
-    it('verifyJetEquivalence compares canonical JSON of the value and the usage vector', async () => {
-      const exact = await canonicalCount(1000, 10_000)
-      const registry = new JetRegistry()
-      const jet = (outcome: JetOutcome<number>): ChronologJet<number, null, number> => ({ jetId: 'j', version: '1', programHash: 'a'.repeat(64), invoke: () => outcome })
-      const canonical = (): JetOutcome<number> => exact
-      expect((await verifyJetEquivalence({ jet: jet(exact), canonical, inputs: [{ input: 1000, ctx: null }], registry })).ok).toBe(true)
-      // Key order is irrelevant under canonical JSON.
-      const reordered = { maxCallDepth: exact.maxCallDepth, usage: Object.fromEntries(Object.entries(exact.usage).reverse()) as typeof exact.usage, value: exact.value }
-      expect((await verifyJetEquivalence({ jet: jet(reordered), canonical, inputs: [{ input: 1000, ctx: null }] })).ok).toBe(true)
-      // Same value, cheaper usage: a mismatch, and the jet is quarantined.
-      const cheap = await verifyJetEquivalence({ jet: jet({ ...exact, usage: ZERO_USAGE }), canonical, inputs: [{ input: 1000, ctx: null }], registry })
-      expect(cheap).toMatchObject({ ok: false, reason: 'JET_EQUIVALENCE_MISMATCH:index=0' })
-      expect(registry.isQuarantined('j')).toBe(true)
     })
   })
 

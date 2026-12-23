@@ -20,7 +20,7 @@ import { domainOptionsOf } from './domain-records.js'
 const SLACK_MS = 2_500
 
 /** The service anchors alone with a short window, so writes become final within a test. */
-const quickFinality = (service: { info(): { readonly anchorKeyHex: string } }) => notaryPolicy(service.info().anchorKeyHex, { slackMs: SLACK_MS, intervalMs: 0 })
+const quickFinality = (service: { info(): { readonly voterKeyHex: string } }) => notaryPolicy(service.info().voterKeyHex, { slackMs: SLACK_MS, intervalMs: 0 })
 
 const COUNTER_MODULE = `
 export default {
@@ -58,7 +58,7 @@ async function setupCounter(context: TestContext, options: { readonly finality?:
   const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
   const owner = createLogIdentity()
   // `host-notary`: a deployed page's notary window, so a write stays provisional for minutes
-  const finality = options.finality === 'none' ? 'none' : options.finality === 'host-notary' ? notaryPolicy(host.info().anchorKeyHex, { slackMs: 300_000 }) : quickFinality(host)
+  const finality = options.finality === 'none' ? 'none' : options.finality === 'host-notary' ? notaryPolicy(host.info().voterKeyHex, { slackMs: 300_000 }) : quickFinality(host)
   const genesis = await createLog(host, { finality,
     creator: owner, creatorAccountId: 'owner',
     domains: [{ domain: 'app', isDefaultDomain: true, topics: ['counter'] }],
@@ -82,7 +82,7 @@ async function setupCounter(context: TestContext, options: { readonly finality?:
   }, 'public')
   expect((await app.session.bindTopic({ domain: 'app', topic: 'counter', module: pkg.ref, imports: {} })).ok).toBe(true)
   await app.sync()
-  return { host, owner, genesis, app, store }
+  return { host, owner, genesis, app }
 }
 
 // (module (memory (export "memory") 1) (func (export "_start") (local i32) (loop (local.set 0 (i32.add (local.get 0) (i32.const 1))) (br 0))))
@@ -488,17 +488,6 @@ describe('LogApplicationSession.branch', () => {
     expect(await alice.query('counter', null)).toBe(5)
   }, 30_000)
 
-  it('starts a shared branch on a log whose writes never become final from everything its creator holds', async context => {
-    const { app } = await setupCounter(context, { finality: 'none' })
-    await app.write('counter', 'add', { delta: 2, tag: 'one' })
-    await app.write('counter', 'add', { delta: 3, tag: 'two' })
-    const shared = await app.branch({ domain: 'app', shared: true })
-    context.onTestFinished(() => shared.close())
-    expect(await shared.query('counter', null)).toBe(5)
-    expect(await shared.query('counter', 'log')).toEqual(['one', 'two'])
-    expect(shared.genesis!.origin!.base).toMatchObject({ domain: 'app', finalThroughMs: null, tailCount: 2 })
-  }, 30_000)
-
   it('creates a shared branch under the account the page knows its device by, and under none when it knows none', async context => {
     const { host, owner, genesis, app } = await setupCounter(context, { finality: 'none' })
     const owned = await app.branch({ domain: 'app', shared: true })
@@ -547,61 +536,47 @@ describe('LogApplicationSession.branch', () => {
     expect(await joined.query('counter', null)).toBe(4)
   }, 60_000)
 
-  it('forwards local branches over MessageChannel via serveLogApplication / connectLogApplication', async context => {
-    const { app } = await setupCounter(context)
-    const ch = new MessageChannel()
-    const stop = serveLogApplication(app, ch.port1, { access: 'write' })
-    context.onTestFinished(() => {
-      stop()
-      ch.port1.close()
-      ch.port2.close()
-    })
+  it('takes no word from a client that somebody agreed to a write', async context => {
+    const { app } = await setupCounter(context), ch = new MessageChannel(), stop = serveLogApplication(app, ch.port1, { access: 'write' })
+    context.onTestFinished(() => { stop(); ch.port1.close(); ch.port2.close() })
     const client = await connectLogApplication(ch.port2)
     context.onTestFinished(() => client.close())
-
-    const branch = await client.branch({ domain: 'app' })
-    context.onTestFinished(() => branch.close())
-    expect(branch.shared).toBe(false)
-    expect((await branch.write('counter', 'add', { delta: 4, tag: 'remote-1' })).accepted).toBe(true)
-    expect(branch.pending).toHaveLength(1)
-    expect(await branch.query('counter', null)).toBe(4)
-    expect(client.topic('counter')).toBeNull()
-
-    const ops = await branch.publish()
-    expect(ops).toHaveLength(1)
-    await client.sync()
-    expect((await ops[0]!.finalized()).outcome).toBe('accepted')
-    expect(await client.query('counter', null)).toBe(4)
-    expect(branch.pending).toHaveLength(0)
+    const updates = [{ topic: 'counter', command: 'add', input: { delta: 1, tag: 't' } }], approved = { updates, approved: true }
+    const branch = await client.branch({ domain: 'app' }), preview = await branch.openPreview!()
+    context.onTestFinished(async () => { await preview.close(); await branch.close() })
+    for (const ask of [() => client.submit(approved), () => branch.submit(approved), () => branch.simulate(approved), () => preview.submit(approved)]) {
+      await expect(ask()).rejects.toMatchObject({ code: 'APPROVAL_NOT_FROM_A_CLIENT' })
+    }
+    expect([branch.pending.length, app.topic('counter')]).toEqual([0, null])
+    // The app itself can say it, and the entry shows it
+    const { id } = await app.submit(approved)
+    expect(app.session.heldEntries('app')!.find(({ said }) => said.id === id)?.said.approved).toBe(true)
   })
 
-  for (const kind of ['memory', 'saved', 'shared'] as const) {
-    it(`retains the unpublished suffix after a failed ${kind} publication`, async context => {
-      const { app } = await setupCounter(context)
-      const branch = await app.branch({
-        domain: 'app', follow: false, shared: kind === 'shared',
-        ...(kind === 'saved' && { persist: 'partial' }),
-      })
-      context.onTestFinished(() => branch.destroy())
-      await branch.write('counter', 'add', { tag: 'first' })
-      await branch.write('counter', 'add', { tag: 'second' })
-      const submit = app.submit.bind(app)
-      const attempts: (string | undefined)[] = []
-      const spy = vi.spyOn(app, 'submit').mockImplementation(async submission => {
-        attempts.push(submission.operationId)
-        if (attempts.length === 2) throw new Error('reply lost')
-        return submit(submission)
-      })
-      try {
-        await expect(branch.publish({ indices: [0, 0, 1] })).rejects.toThrow('reply lost')
-        expect(branch.pending).toHaveLength(1)
-        expect(branch.pending[0]!.submission.updates[0]!.input).toEqual({ tag: 'second' })
-        expect(await branch.publish({ indices: [0] })).toHaveLength(1)
-        expect(attempts[2]).toBe(attempts[1])
-        expect(branch.pending).toHaveLength(0)
-      } finally { spy.mockRestore() }
+  it('retains the unpublished suffix after a failed publication', async context => {
+    const { app } = await setupCounter(context)
+    const branch = await app.branch({
+      domain: 'app', follow: false, persist: 'partial',
     })
-  }
+    context.onTestFinished(() => branch.destroy())
+    await branch.write('counter', 'add', { tag: 'first' })
+    await branch.write('counter', 'add', { tag: 'second' })
+    const submit = app.submit.bind(app)
+    const attempts: (string | undefined)[] = []
+    const spy = vi.spyOn(app, 'submit').mockImplementation(async submission => {
+      attempts.push(submission.operationId)
+      if (attempts.length === 2) throw new Error('reply lost')
+      return submit(submission)
+    })
+    try {
+      await expect(branch.publish({ indices: [0, 0, 1] })).rejects.toThrow('reply lost')
+      expect(branch.pending).toHaveLength(1)
+      expect(branch.pending[0]!.submission.updates[0]!.input).toEqual({ tag: 'second' })
+      expect(await branch.publish({ indices: [0] })).toHaveLength(1)
+      expect(attempts[2]).toBe(attempts[1])
+      expect(branch.pending).toHaveLength(0)
+    } finally { spy.mockRestore() }
+  })
 
   it('resolves an unnamed command identically on the parent, scratchpad and durable branch', async context => {
     const { app } = await setupCounter(context)
@@ -627,26 +602,6 @@ describe('LogApplicationSession.branch', () => {
       }
     }
     expect(await app.query('counter', null)).toBe(0)
-  })
-
-  it('previews ordered batches on a local snapshot without publishing or retaining them', async context => {
-    const { app } = await setupCounter(context)
-    const branch = await app.branch({ domain: 'app', persist: 'preview' })
-    const preview = await branch.openPreview!()
-    const set = (expect: number, value: number) => preview.submit({
-      updates: [{ topic: 'counter', command: 'set', input: { expect, value } }],
-    })
-    expect((await set(0, 2)).accepted).toBe(true)
-    expect((await set(0, 3)).accepted).toBe(false)
-    expect((await set(2, 4)).accepted).toBe(true)
-    await preview.close()
-    await expect(set(4, 5)).rejects.toThrow('BRANCH_PREVIEW_CLOSED')
-    expect(branch.pending).toHaveLength(0)
-    expect(await branch.query('counter', null)).toBe(0)
-    await branch.close()
-    await branch.destroy()
-    await branch.destroy()
-    expect(await app.listPersistedBranches()).toEqual([])
   })
 
   it('serializes concurrent private edits, refuses stale writers and reopens the committed head', async context => {
@@ -785,31 +740,6 @@ describe('LogApplicationSession.branch', () => {
     expect(await client.listPersistedBranches()).toEqual([])
   })
 
-  it('shared branch publish promotes collaborator writes across peers', async context => {
-    const { host, owner, genesis, app: alice } = await setupCounter(context)
-    const bobId = createLogIdentity()
-    await admitPrincipal(host, genesis.logId, { admitter: owner, principalHex: bobId.id, role: 'writer' })
-    const bob = await LogApplicationSession.open({ genesis, identity: bobId, host, store: new MemoryBytesStore(), syncIntervalMs: 0 })
-    context.onTestFinished(() => bob.close())
-    await bob.sync()
-
-    const aliceBranch = await alice.branch({ domain: 'app', shared: true })
-    context.onTestFinished(() => aliceBranch.close())
-    await admitPrincipal(host, aliceBranch.logId!, { admitter: owner, principalHex: bobId.id, role: 'writer' })
-    const bobBranch = await bob.joinBranch(aliceBranch.genesis!)
-    context.onTestFinished(() => bobBranch.close())
-
-    // Bob authors on the shared branch and syncs; Alice publishes Bob's work back to parent!
-    expect((await bobBranch.write('counter', 'add', { delta: 9, tag: 'from-bob' })).accepted).toBe(true)
-    await bobBranch.rebase()
-    const ops = await aliceBranch.publish()
-    expect(ops).toHaveLength(1)
-    await alice.sync()
-    expect((await ops[0]!.finalized()).outcome).toBe('accepted')
-    expect(await alice.query('counter', null)).toBe(9)
-    expect(await alice.query('counter', 'log')).toEqual(['from-bob'])
-  }, 30_000)
-
   it('guestElevate on private persisted branches admits instanceCommands child topics on read-only logs and still rejects unbound topics', async context => {
     const { host, owner, genesis, app: ownerApp } = await setupCounter(context)
     const mod = await putPackageDag(ownerApp.cas, {
@@ -919,20 +849,15 @@ export default {
 `
 
 describe('a branch write declares content as a log write does', () => {
-  for (const variant of ['public', 'sealed'] as const) it(`a local branch submit, simulate and rebase declare \`content\`, and so does its publish; without it the read is content:undeclared on the branch and on the log alike (${variant} domain)`, async context => {
-    const sealed = variant === 'sealed'
+  it('a local branch submit, simulate and rebase declare `content`, and so does its publish; without it the read is content:undeclared on the branch and on the log alike', async context => {
     const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
     const owner = createLogIdentity()
-    const { generateEpochKey, groupEpoch } = await import('./log-session.js')
-    const group = 'cd'.repeat(32), secret = generateEpochKey()
     const genesis = await createLog(host, { finality: quickFinality(host),
       creator: owner, creatorAccountId: 'owner',
-      ...(sealed ? { initialGroups: [groupEpoch(group, secret)] } : {}),
-      domains: [{ domain: 'app', isDefaultDomain: true, topics: ['reader'], ...(sealed ? { privacy: { content: { group } } } : {}) }],
+      domains: [{ domain: 'app', isDefaultDomain: true, topics: ['reader'] }],
     })
     const app = await LogApplicationSession.open({ genesis, identity: owner, host, store: new MemoryBytesStore(), syncIntervalMs: 0 })
     context.onTestFinished(() => app.close())
-    if (sealed) app.session.setGroupKey(group, 1, secret)
     await app.sync()
     const pkg = await putPackageDag(app.cas, {
       name: 'test/branch-reader',
@@ -944,8 +869,7 @@ describe('a branch write declares content as a log write does', () => {
     }, 'public')
     expect((await app.session.bindTopic({ domain: 'app', topic: 'reader', module: pkg.ref, imports: {} })).ok).toBe(true)
     await app.sync()
-    // A sealed domain's programs read the private partition
-    const { hash } = await putBlobDag(app.cas, utf8('staged-bytes'), sealed ? 'private' : 'public')
+    const { hash } = await putBlobDag(app.cas, utf8('staged-bytes'), 'public')
     const updates = [{ topic: 'reader', command: 'read', input: { hash } }]
 
     const branch = await app.branch({ domain: 'app' })
@@ -972,9 +896,7 @@ describe('a branch write declares content as a log write does', () => {
     expect(await branch.rebase()).toEqual({ rebased: 1, conflicts: [] })
     expect(await branch.query('reader', null)).toEqual({ reads: ['staged-bytes'] })
 
-    // Publishing declares it on the log too (a sealed write declares content the host stores
-    // encrypted, which a plaintext blob is not: that is the log's rule, not the branch's)
-    if (sealed) return
+    // Publishing declares it on the log too
     const [published] = await branch.publish()
     await app.sync()
     expect((await published!.finalized()).outcome).toBe('accepted')

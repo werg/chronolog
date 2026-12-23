@@ -4,6 +4,7 @@
  * reader ever sees one append twice, and in the end each write is in the log once or its author is
  * told. Compared with a replica that replays the log from its start and never took part.
  */
+import { given } from '../../peer-session/src/entries.fixture.js'
 import { expect, it } from 'vitest'
 import * as fc from 'fast-check'
 import { utf8 } from '@chronolog/canonical'
@@ -40,10 +41,10 @@ const step: fc.Arbitrary<Step> = fc.oneof(
 
 async function run(steps: readonly Step[], intervalMs: number): Promise<void> {
   const clock = { t: 1_000_000 }, now = () => clock.t
-  const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore(), now, autoAnchor: false })
+  const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore(), now, autoVote: false })
   const people = [createLogIdentity(), createLogIdentity()] as const
   const genesis = await createLog(host, {
-    creator: people[0], createdAtMs: clock.t, finality: notaryPolicy(host.info().anchorKeyHex, { slackMs: SLACK, intervalMs }),
+    creator: people[0], createdAtMs: clock.t, finality: notaryPolicy(host.info().voterKeyHex, { slackMs: SLACK, intervalMs }),
     domains: [{ domain: 'app', isDefaultDomain: true, topics: [...TOPICS] }],
   })
   await admitPrincipal(host, genesis.logId, { admitter: people[0], principalHex: people[1].id, role: 'writer' })
@@ -92,7 +93,7 @@ async function run(steps: readonly Step[], intervalMs: number): Promise<void> {
         written.push({ text, by: s.by, topics: s.topics, dated: s.dated })
       } else if (s.kind === 'time') {
         clock.t += s.ms
-        if (s.sign) await host.anchor(genesis.logId)
+        if (s.sign) await host.vote(genesis.logId)
       } else if (s.kind === 'online') {
         apps[s.by]!.setOnline(on[s.by] = s.on)
       } else if (s.kind === 'sync') {
@@ -104,8 +105,8 @@ async function run(steps: readonly Step[], intervalMs: number): Promise<void> {
       } else if (s.kind === 'deliver') {
         // A write of its own it keeps back is not among them
         const { session } = apps[s.by]!
-        const { facts } = await session.peerFacts('app', session.exportNegentropyItems('app').map(i => i.id))
-        for (const publicFact of facts) await host.submitEntry(genesis.logId, { domain: 'app', publicFact })
+        const facts = await given(session, 'app', session.peerItems('app').map(i => i.id))
+        for (const entry of facts) await host.submitEntry(genesis.logId, { domain: 'app', ...entry })
       } else {
         await apps[s.by]!.close()
         apps[s.by] = await open(s.by)
@@ -119,7 +120,7 @@ async function run(steps: readonly Step[], intervalMs: number): Promise<void> {
     for (let i = 0; i < 5; i++) {
       for (const app of apps) await sync(app)
       clock.t += SLACK + 2 * intervalMs + 100
-      await host.anchor(genesis.logId)
+      await host.vote(genesis.logId)
     }
     for (const app of apps) { await sync(app); await app.recheckOwnWrites() }
     const last = await replay()

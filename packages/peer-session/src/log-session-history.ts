@@ -1,24 +1,22 @@
-import { domainLabel } from './domain-records.js'
-import { validLogEntry } from './log-entries.js'
-import { verifyAnchorStatement, type AnchorStatement } from './log-anchors.js'
-import { bytesToHex, equalBytes, principalOf, type PrincipalId } from '@chronolog/canonical'
+import { checkedEntry, type CheckedEntry } from './log-entries.js'
+import { entryHolds, entryRow, keysById, openEntry, votedOn, type KeyOf } from './entry-log.js'
+import type { WholeKey } from './log-keys.js'
+import { bytesToHex, type PrincipalId } from '@chronolog/canonical'
 import { throwHostFault } from '@chronolog/crypto'
-import { computeFactId, encodeKernelCbor, verifySignedFact, type SignedFact } from '@chronolog/kernel'
-import { decryptFactFromGroup } from './log-session-identity.js'
-import { admitsFact, computeGenesisLogId, genesisRecordOf } from './log-session-genesis.js'
-import { requestIdOf } from './log-session-derivations.js'
+import { decodeAnyEntry, type LogEntry } from '@chronolog/kernel'
+import { familyAdmission, genesisRecordOf } from './log-session-genesis.js'
 import type { DomainLogGenesis, StoredLogEntry } from './log-session-types.js'
-import { errorMessage } from './log-session-wire-limits.js'
+import { isGenesisOf } from './genesis-parts.js'
 
-export const LOG_HISTORY_FORMAT = 'chronolog-log-history/v2' as const
+export const LOG_HISTORY_FORMAT = 'chronolog-log-history/v3' as const
 
 /** Maximum entries in a domain-range export. */
 export const LOG_HISTORY_MAX_ENTRIES = 256
 
-/** Most fact ids one export names. */
+/** Most entries one export names. */
 export const LOG_HISTORY_MAX_FACTS = 64
 
-/** What `LogSession.exportHistory` exports: a domain's entries by author time, or facts by id. */
+/** What `LogSession.exportHistory` exports: a domain's entries by author time, or some by id. */
 export type LogHistoryRequest =
   | { readonly domain: string; readonly fromMs?: number; readonly throughMs?: number }
   | { readonly factIds: readonly string[] }
@@ -30,14 +28,13 @@ export interface LogHistoryRun {
 }
 
 /**
- * A fact a `factIds` export names, signed by its author: a public fact, or the plaintext of a sealed
- * one as the exporting device reads it. `settled` names the entry of the export that carries it
- * (`null`: none, a write this device holds only as its author or from a peer).
+ * An entry a `factIds` export names, for anyone to read: in clear, or as it was sealed and with what was sealed
+ * (`contents`). What its author sealed under a hidden name is shown as the entry inside, without the one around it.
  */
 export interface LogHistoryFact {
   readonly domain: string
-  readonly fact: SignedFact
-  readonly settled: { readonly entryId: string } | null
+  readonly entry: Uint8Array
+  readonly contents?: Uint8Array
 }
 
 /** A log's history as a device verified and kept it, for anyone to check again (`verifyLogHistory`). */
@@ -47,40 +44,39 @@ export interface LogHistoryExport {
   /** One run per domain (the authority's under `authority`). */
   readonly runs: readonly LogHistoryRun[]
   readonly facts: readonly LogHistoryFact[]
-  /** The anchor statements the device holds for the exported domains, so a reader can decide finality itself. */
-  readonly anchors?: readonly AnchorStatement[]
+  /** The whole keys of those who signed what is in it and voted, each once. */
+  readonly keys: readonly WholeKey[]
+  /** The votes the device holds on the exported domains, so a reader can decide finality itself. */
+  readonly votes?: readonly Uint8Array[]
 }
 
-/** An entry whose body and signature check. */
+/** An entry that belongs where it is and whose signatures hold. */
 export interface VerifiedLogEntry {
   readonly domain: string
-  /** The entry id: a public fact id, notice-header fact hash, or envelope hash. */
+  /** Its id for everybody, and that of the copy presented. */
   readonly entryId: string
+  readonly copy: string
   readonly body: 'public' | 'encrypted'
-  /** Who signed it: the fact's author or a named envelope's (`null`: a hidden author not opened). */
+  /** Who wrote it, by id (`null`: a hidden author, not opened). */
   readonly author: PrincipalId | null
   readonly authorTimeMs: number | null
-  /** The signed fact: a public one, or a sealed one opened with a key the verifier holds. */
-  readonly fact: SignedFact | null
+  /** What it says: in clear, or opened with a key the verifier holds. */
+  readonly entry: LogEntry | null
+  /** The id its readers know it by: a hidden author's is inside. */
   readonly factId: string | null
 }
 
-/** A fact an export names, verified, with the entry that settles it. */
+/** An entry an export names, verified, with the one of its runs that carries it. */
 export interface VerifiedLogFact {
   readonly factId: string
   readonly domain: string
-  readonly fact: SignedFact
+  readonly entry: LogEntry
   readonly author: PrincipalId
   readonly authorTimeMs: number | null
-  /** The request it carries, as programs see it (`tx.operationId`): its command id, else its intent id. */
+  /** The request it carries, as programs see it (`tx.operationId`). */
   readonly operationId: string
-  /**
-   * The entry that carries it (`null`: the export names none). `binding` is `fact` when the
-   * entry commits to this very fact (its id, its notice header, or opened with a key), `envelope`
-   * when it is a sealed envelope its author signed for the same log, label, epoch and author time
-   * that the verifier holds no key to open.
-   */
-  readonly settlement: (VerifiedLogEntry & { readonly binding: 'fact' | 'envelope' }) | null
+  /** The entry of the export's runs that is this one (`null`: the export holds none, or only one with a hidden author that the verifier has no key to open). */
+  readonly settlement: VerifiedLogEntry | null
 }
 
 /** What `verifyLogHistory` established. */
@@ -89,8 +85,8 @@ export interface VerifiedLogHistory {
   readonly genesis: DomainLogGenesis
   readonly entries: readonly VerifiedLogEntry[]
   readonly facts: readonly VerifiedLogFact[]
-  /** The export's anchor statements whose signatures check, for this log. */
-  readonly anchors: readonly AnchorStatement[]
+  /** The export's votes whose signatures hold, for this log. Whether somebody may vote is for who counts them. */
+  readonly votes: readonly StoredLogEntry[]
 }
 
 /** The codes `exportHistory` and `verifyLogHistory` fail with (`error.code`). */
@@ -118,7 +114,7 @@ function isList<T>(value: readonly T[] | undefined): value is readonly T[] {
   return Array.isArray(value)
 }
 
-/** Authenticate the presented entries and named facts, without claiming history completeness. */
+/** Authenticate the presented entries and the named ones, without claiming history completeness. */
 export async function verifyLogHistory(
   history: LogHistoryExport,
   options: {
@@ -129,125 +125,77 @@ export async function verifyLogHistory(
   },
 ): Promise<VerifiedLogHistory> {
   const h = history as Partial<LogHistoryExport> | null
-  if (h === null || typeof h !== 'object' || h.format !== LOG_HISTORY_FORMAT || !isList(h.runs) || !isList(h.facts) || h.genesis === null || typeof h.genesis !== 'object') {
+  if (h === null || typeof h !== 'object' || h.format !== LOG_HISTORY_FORMAT || !isList(h.runs) || !isList(h.facts) || !isList(h.keys) || h.genesis === null || typeof h.genesis !== 'object') {
     throw historyFailure('format', `not a ${LOG_HISTORY_FORMAT} export`)
   }
   const genesis = h.genesis
-  let logId: string
-  try {
-    logId = computeGenesisLogId(genesis)
-  } catch {
-    throw historyFailure('genesis', 'the genesis does not encode')
+  const { logId } = options
+  if (!isGenesisOf(genesis, logId)) throw historyFailure('genesis', `the genesis is not that of log ${logId}`)
+  const runs = new Set<string>()
+  const { keys } = h, keyOf = keysById(keys)
+  const verified: VerifiedLogEntry[] = [], seen = new Set<string>()
+  /** Whom to find a named entry with: by the id its readers know it by, and by the one everybody does. */
+  const byId = new Map<string, VerifiedLogEntry>()
+  const read = async ({ row, outer, entry }: CheckedEntry, at: string, contents?: Uint8Array): Promise<LogEntry | null> => {
+    if (entry !== null) return entry
+    const opened = await openEntry(outer, async epoch => options.groupKey?.(row.label, epoch) ?? null, keyOf, contents ?? null)
+    if (typeof opened !== 'string' && 'missing' in opened && opened.missing === 'group') return null
+    if (typeof opened === 'string' || 'missing' in opened || familyAdmission(opened.entry, genesis) !== null) throw historyFailure('entries', `${at}: the sealed entry does not open to one of its author's`)
+    return opened.entry
   }
-  if (logId !== genesis.logId || logId !== options.logId) throw historyFailure('genesis', `the genesis is not that of log ${options.logId}`)
-  const runs = new Map<string,LogHistoryRun>()
-  const verified: VerifiedLogEntry[] = []
-  const entryAt = new Map<string, VerifiedLogEntry>()
-  for (const run of h.runs) {
-    const {domain} = run
+  for (const { domain, entries } of h.runs) {
     const spec = genesisRecordOf(genesis, domain)
-    if (!spec || runs.has(domain) || !isList(run.entries)) throw historyFailure('format','invalid domain run')
-    runs.set(domain,run)
-    for (const e of run.entries) {
-      const at = `${domain}@${e.factId}`
-      if (entryAt.has(at) || !validLogEntry(genesis,spec,e)) throw historyFailure('entries',at)
-      let body: VerifiedLogEntry['body']
-      let author: PrincipalId | null = null
-      let authorTimeMs: number | null = null
-      let fact: SignedFact | null = null
-      if (e.publicFact !== undefined) {
-        body = 'public'
-        fact = e.publicFact
-      } else if (e.encryptedEnvelope !== undefined) {
-        body = 'encrypted'
-        const env = e.encryptedEnvelope
-        author = env.author === null ? null : principalOf(bytesToHex(env.author))
-        authorTimeMs = env.authorTime
-        const key = options.groupKey?.(env.label, env.epoch)
-        if (key !== null && key !== undefined) {
-          try {
-            fact = await decryptFactFromGroup(env, key)
-          } catch (err) {
-            throwHostFault(err)
-            throw historyFailure('entries', `${at}: the sealed entry does not open to its author's fact (${errorMessage(err)})`)
-          }
-          if (!admitsFact(fact, genesis)) throw historyFailure('entries', `${at}: the sealed fact is not for this log`)
-        }
-      } else {
-        throw historyFailure('entries', `${at}: the entry has no body`)
-      }
-      if (fact !== null) {
-        author = principalOf(bytesToHex(fact.author))
-        authorTimeMs = fact.authorTime ?? null
-      }
+    if (!spec || runs.has(domain) || !isList(entries)) throw historyFailure('format','invalid domain run')
+    runs.add(domain)
+    for (const e of entries) {
+      const at = `${domain}@${e.copy}`
+      if (e.entry === undefined) throw historyFailure('entries', `${at}: the entry has no body`)
+      const checked = checkedEntry(genesis, spec, e.entry, keyOf)
+      // What the export says beside the entry's bytes is what they say
+      if (seen.has(at) || checked === null || (['copy', 'id', 'domain', 'label', 'at'] as const).some(name => checked.row[name] !== e[name])) throw historyFailure('entries', at)
+      seen.add(at)
+      const entry = await read(checked, at), { row, outer: { entry: { head } } } = checked
       const out: VerifiedLogEntry = {
-        domain,
-        entryId: e.factId,
-        body,
-        author,
-        authorTimeMs,
-        fact,
-        factId: fact === null ? null : computeFactId(fact),
+        domain, entryId: row.id, copy: row.copy, body: checked.entry === null ? 'encrypted' : 'public',
+        author: entry?.by ?? (head.at === null ? null : bytesToHex(head.by) as PrincipalId), authorTimeMs: entry?.head.at ?? head.at, entry, factId: entry?.id ?? null,
       }
       verified.push(out)
-      entryAt.set(at, out)
+      for (const id of [out.entryId, out.factId]) if (id !== null && !byId.has(`${domain}@${id}`)) byId.set(`${domain}@${id}`, out)
     }
   }
 
-  // The facts it names, each with the entry it says settles it
+  // Those it names, each with the entry of the runs that is the same
   const facts: VerifiedLogFact[] = []
   for (const item of h.facts) {
     const f = item as Partial<LogHistoryFact> | null
-    if (f === null || typeof f !== 'object' || typeof f.domain !== 'string' || f.fact === null || typeof f.fact !== 'object' || f.settled === undefined) {
-      throw historyFailure('format', 'a named fact is not a domain, a fact and its settlement')
-    }
-    const spec = genesis.domains.find(d => d.domain === f.domain)
-    const fact = f.fact
-    let factId: string
-    try {
-      factId = computeFactId(fact)
-      if (spec === undefined || fact.label !== domainLabel(spec) || !admitsFact(fact, genesis) || !verifySignedFact(fact)) throw new Error('invalid')
-    } catch (err) {
-      throwHostFault(err)
-      throw historyFailure('fact', `a named fact of ${f.domain} is not one its author signed for this log`)
-    }
-    let settlement: VerifiedLogFact['settlement'] = null
-    if (f.settled !== null) {
-      const entry = entryAt.get(`${f.domain}@${f.settled.entryId}`)
-      if (entry === undefined) throw historyFailure('fact', `fact ${factId}: the export holds no entry ${f.domain}@${f.settled.entryId}`)
-      let binding: 'fact' | 'envelope' | null = null
-      if (entry.factId === factId || entry.entryId === factId) binding = 'fact'
-      else if (entry.fact === null && entry.body === 'encrypted') {
-        const env = runs.get(f.domain)!.entries.find(e => e.factId === entry.entryId)!.encryptedEnvelope!
-        const same =
-          env.author !== null &&
-          equalBytes(env.author, fact.author) &&
-          env.authorTime === fact.authorTime &&
-          env.epoch === fact.epoch &&
-          env.label === fact.label &&
-          equalBytes(encodeKernelCbor(env.target), encodeKernelCbor(fact.target))
-        if (same) binding = 'envelope'
-      }
-      if (binding === null) throw historyFailure('fact', `fact ${factId} is not the entry ${f.domain}@${f.settled.entryId}`)
-      settlement = { ...entry, binding }
-    }
-    facts.push({
-      factId,
-      domain: f.domain,
-      fact,
-      author: principalOf(bytesToHex(fact.author)),
-      authorTimeMs: fact.authorTime ?? null,
-      operationId: requestIdOf(fact),
-      settlement,
-    })
+    if (f === null || typeof f !== 'object' || typeof f.domain !== 'string' || !(f.entry instanceof Uint8Array)) throw historyFailure('format', 'a named entry is not a domain and an entry')
+    const { domain } = f, record = genesis.domains.find(d => d.domain === domain)
+    // One shown in clear out of a private domain stood inside another: its author hid
+    const checked = record === undefined ? null : checkedEntry(genesis, record, f.entry, keyOf) ?? checkedEntry(genesis, { ...record, privacy: { ...record.privacy, content: 'public' } }, f.entry, keyOf)
+    const entry = checked === null ? null : await read(checked, domain, f.contents).catch(() => null)
+    if (entry === null) throw historyFailure('fact', `a named entry of ${domain} is not one its author signed for this log`)
+    facts.push({ factId: entry.id, domain, entry, author: entry.by, authorTimeMs: entry.head.at, operationId: entry.request!.id, settlement: byId.get(`${domain}@${entry.id}`) ?? null })
   }
 
-  const anchors = (isList(h.anchors) ? h.anchors : []).filter(a => a !== null && typeof a === 'object' && a.logId === logId && verifyAnchorStatement(a))
+  const votes = (isList(h.votes) ? h.votes : []).flatMap(vote => givenVote(genesis, vote, keyOf) ?? [])
   return {
     logId,
     genesis,
     entries: verified,
     facts,
-    anchors,
+    votes,
+  }
+}
+
+/** The row of a vote, or null for anything else. */
+function givenVote(genesis: DomainLogGenesis, entry: Uint8Array, keyOf: KeyOf): StoredLogEntry | null {
+  try {
+    const { domain } = decodeAnyEntry(entry).head, record = votedOn(domain) === null ? undefined : genesisRecordOf(genesis, domain)
+    if (record === undefined) return null
+    const { row, outer } = entryRow(genesis.logId, record, entry)
+    return entryHolds(outer, keyOf) ? row : null
+  } catch (err) {
+    throwHostFault(err)
+    return null
   }
 }

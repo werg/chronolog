@@ -3,7 +3,6 @@ import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
 import { describe, expect, it } from 'vitest'
 import { stateRootOf } from './domain-tree.js'
 import { LogApplicationSession } from './log-application.js'
-import { isDeterministicSandboxCode } from './log-programs.js'
 import { LogService, LogSession, createLog, createLogIdentity, type LogServiceApi } from './log-session.js'
 import { notaryPolicy } from './log-anchors.js'
 
@@ -11,7 +10,7 @@ import { notaryPolicy } from './log-anchors.js'
 const SLACK_MS = 2_500
 
 /** The service anchors alone with a short window, so writes become final within a test. */
-const quickFinality = (service: { info(): { readonly anchorKeyHex: string } }) => notaryPolicy(service.info().anchorKeyHex, { slackMs: SLACK_MS, intervalMs: 0 })
+const quickFinality = (service: { info(): { readonly voterKeyHex: string } }) => notaryPolicy(service.info().voterKeyHex, { slackMs: SLACK_MS, intervalMs: 0 })
 
 /**
  * A device that lacks something a fact's program needs (a content node it cannot fetch yet, a
@@ -147,11 +146,4 @@ describe('a fold interrupted by a fault of this device', () => {
     await reopened.close()
     await writer.close()
   }, 120_000)
-
-  it('takes only the sandbox outcomes of the program itself as refusals', () => {
-    for (const code of ['reducer:crash', 'vm:stack_exhausted', 'vm:fuel_exhausted', 'vm:limit', 'vm:invalid_output', 'vm:module_load_error', 'vm:missing_method:reduce']) {
-      expect(isDeterministicSandboxCode(code)).toBe(true)
-    }
-    for (const code of ['MISSING_DEPENDENCY', 'vm:something_new']) expect(isDeterministicSandboxCode(code)).toBe(false)
-  })
 })

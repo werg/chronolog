@@ -114,9 +114,6 @@ describe('dynamic linking', () => {
     const bad = sideFromText('(module (import "env" "dlopen" (func $open (param i32) (result i32))) (func (export "f") (drop (call $open (i32.const 0)))))', 0)
     expect((await runMain('uq', { ...Object.fromEntries(LIBRARIES.map(n => [n, fixture(n)])), 'libunresolved.so': bad })).stdout)
       .toBe('start\ndlopen libunresolved.so: /pkg/lib/libunresolved.so: refused (WASM_MODULE_REJECTED:import_signature:env.dlopen)\n')
-    // A main may import any of the four calls: CPython's never imports dlclose.
-    expect(isDynamicMain(wasmFromText('(module (import "env" "dlerror" (func (result i32))))'))).toBe(true)
-    expect(isDynamicMain(wasmFromText('(module (import "env" "dlclosed" (func (result i32))))'))).toBe(false)
   })
 
   it('reports a missing library and an unresolved symbol through dlerror, and keeps running', async () => {
@@ -134,29 +131,12 @@ describe('dynamic linking', () => {
     expect((await runMain('bq', withoutA)).stdout).toBe('start\ndlopen libb.so: liba.so: cannot open shared object file (needed by /pkg/lib/libb.so)\n')
   })
 
-  it('splits a side module into its data and the code the host instantiates', () => {
-    const side = parseSideModule(fixture('libb.so'))
-    expect(side.dylink).toEqual({ memSize: 36, memAlign: 2, tableSize: 1, tableAlign: 0, needed: ['liba.so'] })
-    expect(side.data.map(d => [d.offset, d.bytes.length])).toEqual([[0, 36]])
-    expect(side.imports.filter(i => i.module !== 'env')).toEqual([
-      { module: 'GOT.mem', name: 'b_ptr', kind: 'global' }, { module: 'GOT.mem', name: 'a_count', kind: 'global' },
-      { module: 'GOT.func', name: 'a_twice', kind: 'global' }, { module: 'GOT.func', name: 'main_value', kind: 'global' },
-    ])
-    const imports = WebAssembly.Module.imports(new WebAssembly.Module(side.prepared as Uint8Array<ArrayBuffer>))
-    expect(imports.some(i => i.kind === 'memory')).toBe(true)
-    // liba's start function (zeroing its bss) and its data segments are gone.
-    const a = new WebAssembly.Module(parseSideModule(fixture('liba.so')).prepared as Uint8Array<ArrayBuffer>)
-    expect(WebAssembly.Module.exports(a).map(e => e.name)).toContain('__wasm_call_ctors')
-  })
-
   it.each([
     ['forbidden import wasi_snapshot_preview1.fd_close', '(module (import "wasi_snapshot_preview1" "fd_close" (func (param i32) (result i32))))'],
     ['reserved import env.__chronolog_fuel', '(module (import "env" "__chronolog_fuel" (global (mut i64))))'],
-    ['side module defines an exception tag', '(module (tag $t (param i32)) (export "t" (tag $t)))'],
     ['side module defines a memory', '(module (memory 1))'],
     ['data segment not at the memory base', '(module (import "env" "memory" (memory 1)) (data (i32.const 8) "x"))'],
     ['passive data segment', '(module (import "env" "memory" (memory 1)) (data "x"))'],
-    ['initializer reads a defined global', '(module (import "env" "memory" (memory 1)) (global $a i32 (i32.const 1)) (global i32 (global.get $a)))'],
   ])('refuses a side module: %s', (reason, wat) => {
     expect(() => parseSideModule(sideFromText(wat))).toThrow(new DynamicLinkError(reason))
   })

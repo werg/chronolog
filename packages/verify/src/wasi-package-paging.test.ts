@@ -8,7 +8,6 @@ import {
 import {
   ContentAddressedStore,
   MemoryBytesStore,
-  computeBlobDagHash,
   putPackageDag,
   putTreeDag,
 } from '@chronolog/records'
@@ -62,7 +61,7 @@ const envProbe = compile(`(module
     (i32.store (i32.const 0) (i32.const 512))
     (drop (call $write (i32.const 1) (i32.const 0) (i32.const 1) (i32.const 8)))))`)
 
-it('dispatches a root bin, merges env overrides and pages only the selected immutable library ranges', async () => {
+it('dispatches a root bin, merges env overrides, reads its library, and asks the store nothing when it runs again', async () => {
   const store = new MemoryBytesStore()
   const source = new ContentAddressedStore({ store, compression: 'none' })
   const archive = new Uint8Array(3 * 65536).fill(65).fill(66, 65536).fill(67, 131072)
@@ -81,7 +80,15 @@ it('dispatches a root bin, merges env overrides and pages only the selected immu
       env: { PYTHONHOME: '/pkg/python3', LANG: 'C' },
     },
   })
-  const cold = new ContentAddressedStore({ store })
+  let asked = 0
+  const cold = new ContentAddressedStore({ store: new Proxy(store, { get(target, key) {
+    const value: unknown = Reflect.get(target, key, target)
+    if (typeof value !== 'function') return value
+    return (...args: unknown[]): unknown => {
+      asked++
+      return (value as (...a: unknown[]) => unknown).apply(target, args)
+    }
+  } }) })
   cold.markPartial()
   function run(cas: ContentAddressedStore, arg: string) {
     return executeWasiProcV3({
@@ -102,13 +109,14 @@ it('dispatches a root bin, merges env overrides and pages only the selected immu
   expect((await run(cold, 'python3')).output).toMatchObject({
     stdout: 'LANG=POSIX\0PWD=/mnt\0PYTHONHOME=/pkg/python3\0',
   })
-  expect(cold.getSyncView(lib.hash)).toBeNull()
   const actual = await run(cold, 'read')
   expect(actual.output).toMatchObject({ exitCode: 0, stdout: 'AABB', commands: [] })
   expect(actual.reads.pure).toBe(true)
-  expect(cold.getSyncView(computeBlobDagHash(unused))).toBeNull()
-  expect(cold.getSyncView(computeBlobDagHash(archive.subarray(131072)))).toBeNull()
   expect(actual).toEqual(await run(source, 'read'))
+  // What a run read stays for the next one
+  asked = 0
+  expect(await run(cold, 'read')).toEqual(actual)
+  expect(asked).toBe(0)
 })
 
 it('exposes deterministic character devices and stages a single write after preallocation and appends', async () => {

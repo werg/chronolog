@@ -23,7 +23,7 @@ const NASTY = ['', '\u0000', 'a\u0000b', '\ufeff', '\ufeffa', '\ufeff\ufeff', '\
 
 async function log() {
   const service = createLogIdentity(), owner = createLogIdentity(), clock = { t: 1_000_000 }, now = () => clock.t
-  const host = new LogService({ identity: service, store: new MemoryBytesStore(), now, autoAnchor: false })
+  const host = new LogService({ identity: service, store: new MemoryBytesStore(), now, autoVote: false })
   const genesis = await createLog(host, { creator: owner, createdAtMs: clock.t, finality: notaryPolicy(service.publicKeyHex, { slackMs: 1_000, intervalMs: 0 }), domains: [{ domain: 'app', isDefaultDomain: true, topics: ['t'] }] })
   const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
   const setup = new LogSession({ logId: genesis.logId, identity: owner, host, domains: genesis.domains, modules: { cas, sandbox: new QuickJsSandbox() }, now })
@@ -38,7 +38,7 @@ async function log() {
     await app.caughtUp()
     return app
   }
-  const settle = async (app: LogApplicationSession) => { for (let i = 0; i < 2; i++) { await host.anchor(); clock.t += 2_000; await host.anchor(); await app.caughtUp() } }
+  const settle = async (app: LogApplicationSession) => { for (let i = 0; i < 2; i++) { await host.vote(); clock.t += 2_000; await host.vote(); await app.caughtUp() } }
   return { open, settle, clock }
 }
 

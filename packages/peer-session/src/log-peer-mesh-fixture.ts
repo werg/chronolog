@@ -19,7 +19,7 @@ import { serveWorkerWebRtcConnections, type WorkerWebRtcServer } from './worker-
 export type Identity = ReturnType<typeof createLogIdentity>
 
 /** Service calls that pull facts: a paused device's are refused, so whatever it gets came over links. */
-const PULLS = new Set<string>(['pullAfter', 'getEntriesByFactIds', 'reconcileUnsequenced', 'boot'])
+const PULLS = new Set<string>(['pullAfter', 'entriesNamed', 'reconcileUnsequenced', 'boot'])
 
 export interface Gate {
   paused: boolean
@@ -106,7 +106,7 @@ function gatedHost(service: LogService, watchers: ReturnType<typeof pushHub>, ga
     })
     watchers.delete(w)
   }
-  return methods as unknown as LogServiceApi
+  return { ...methods, address: service.address } as unknown as LogServiceApi
 }
 
 export const SECRET = 'c3'.repeat(32)

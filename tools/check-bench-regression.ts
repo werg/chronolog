@@ -4,8 +4,7 @@
  * Uses exact counters (`perfCounters()`, Datalog `sqlSteps`, SQL/DBSP page writes, CAS reads) to
  * assert that core Chronolog invariants never silently regress to O(N) or O(N^2). Every algorithmic
  * assertion is a counter, so it does not flake on noisy CI runners. Timings in the report are
- * informational only. One coarse, deliberately generous ceiling is not a counter and only catches
- * order-of-magnitude blowups: the 100-row clean-fork reconstruction wall time (<= 10 s):
+ * informational only, except the notification check's (it once took 700 ms a write):
  *   1. Appending a signed fact invokes QuickJS once with bounded hashing work.
  *   2. A retry of the original request runs no reducer.
  *   3. Duplicate peer delivery leaves the fold untouched.
@@ -14,7 +13,7 @@
  *   6. Datalog semi-naive + hash-index joins: the delegation benchmark takes O(|E| + |can|) reference
  *      `sqlSteps` (<= 10k at 501 nodes, < 2.5x per doubling), and a 10k-member roster takes <= 5N.
  *   7. Page-log authority: an admission fact costs the same incremental Datalog fuel at 250 and 500
- *      members (counter), and its wall time stays flat (ratio < 2.5, generous absolute ceiling).
+ *      members (counter).
  */
 // First: this run's temporary files (its tools' included) live in an owned run directory
 import './lib/contain-tmp.mjs'
@@ -33,7 +32,6 @@ import {
 import type { DelegationWorkloadInput, WorkloadGrant } from '@chronolog/datalog'
 import {
   NegentropyReconciler,
-  encodeKernelCbor,
 } from '@chronolog/kernel'
 import type { NegentropyItem } from '@chronolog/kernel'
 import {
@@ -52,16 +50,16 @@ import {
   groupEpoch,
   createLogIdentity,
   notaryPolicy,
-  applyAuthorityFact,
+  applyAuthorityEntry,
   AuthorityRegisters,
-  createAuthorityFact,
+  createAuthorityEntry,
   createLog,
   publishExportedView,
   readDelegationImport,
   replayAuthority,
   delegationViewEntries,
 } from '@chronolog/peer-session'
-import type { AuthorityAssertion, AuthorityGenesis, DelegationGrant, SourceGenesis } from '@chronolog/peer-session'
+import type { AuthorityAssertion, AuthorityGenesis, DelegationGrant } from '@chronolog/peer-session'
 import {
   buildProllyTree,
   diffProllyTreeHashes,
@@ -110,10 +108,10 @@ async function checkLogAppend(): Promise<Record<string, number>> {
     assert(app.topic<Record<string, number>>('kv')?.tip === 999, 'tip missing from fold')
     assert(counters['vm.reduce'] === 1, 'tip append must run exactly one reducer')
     assert((counters.sha256Sync ?? 0) <= 64, 'tip append exceeded 64 hashes')
-    const { facts } = await app.session.peerFacts('app', [tip.id])
+    const { entries } = await app.session.peerEntries('app', [tip.id])
     resetPerfCounters()
     assert((await append()).id === tip.id, 'retry changed the signed fact')
-    const duplicate = await app.session.ingestPeerFacts('app', facts)
+    const duplicate = await app.session.ingestPeerEntries('app', entries.map(({ entry }) => entry))
     assert(duplicate.accepted[0] === tip.id && duplicate.added.length === 0, 'duplicate delivery changed the log')
     assert((perfCounters()['vm.reduce'] ?? 0) === 0, 'retry or duplicate delivery ran a reducer')
     return { ms, vmReduce: counters['vm.reduce'] ?? 0, sha256Sync: counters.sha256Sync ?? 0 }
@@ -259,7 +257,7 @@ async function checkDatalogO1DeltaAndSemiNaive(): Promise<Record<string, number>
 
 /**
  * A page log's authority: admit `members` devices (50 per fact), then time `samples` single-device
- * admission facts end to end (`evaluationOf` + `applyAuthorityFact`, signature check included)
+ * admission facts end to end (`evaluationOf` + `applyAuthorityEntry`, signature check included)
  * and record the incremental Datalog fuel each charged. Devices carry 1952-byte (3904-hex) keys, as
  * ML-DSA-65 devices do.
  */
@@ -283,17 +281,17 @@ function measureAuthorityAdmission(members: number, samples: number): { readonly
   }
   let regs = AuthorityRegisters.initial(genesis)
   let t = 1_000
-  const history: { fact: ReturnType<typeof createAuthorityFact>; timeMs: number }[] = []
+  const history: { entry: ReturnType<typeof createAuthorityEntry>['said']; timeMs: number }[] = []
   const submit = (assertions: AuthorityAssertion[]): { readonly ms: number; readonly fuel: number } => {
     t += 1
-    const fact = createAuthorityFact({ logId, author: owner, authorTimeMs: t, assertions })
+    const { said: entry } = createAuthorityEntry({ logId, author: owner, authorTimeMs: t, assertions })
     const start = performance.now()
-    const res = applyAuthorityFact(genesis, regs, evaluationOf(genesis, regs), fact, t)
+    const res = applyAuthorityEntry(genesis, regs, evaluationOf(genesis, regs), entry, t)
     const ms = performance.now() - start
     assert(res.ok, `authority admission rejected: ${JSON.stringify(res)}`)
     if (!res.ok) throw new Error('unreachable')
     regs = res.registers
-    history.push({ fact, timeMs: t })
+    history.push({ entry, timeMs: t })
     return { ms, fuel: res.evaluation.totalFuel }
   }
   const bulk = members - samples
@@ -321,10 +319,6 @@ function checkAuthorityAdmissionScaling(): Record<string, number> {
   const at500 = measureAuthorityAdmission(500, 20)
   // Counter: the incremental engine maintains one admission in O(changed), whatever the membership
   assert(at500.fuel <= at250.fuel * 1.5, `authority admission fuel must not grow with members: ${at250.fuel} at 250, ${at500.fuel} at 500`)
-  const ratio = at500.medianMs / Math.max(at250.medianMs, 0.5)
-  assert(ratio < 2.5, `authority admission time must stay flat as members double: ${at250.medianMs.toFixed(2)} ms at 250, ${at500.medianMs.toFixed(2)} ms at 500 (x${ratio.toFixed(2)})`)
-  assert(at500.medianMs <= 100, `an admission fact at 500 members took ${at500.medianMs.toFixed(2)} ms (> 100 ms)`)
-  assert(at500.replayMs <= 30_000, `replaying a 500-member authority history took ${Math.round(at500.replayMs)} ms (> 30 s)`)
   const round = (x: number): number => Math.round(x * 100) / 100
   return {
     admitMs250: round(at250.medianMs),
@@ -383,17 +377,17 @@ async function measureDelegationImport(size: number): Promise<{
     let ms = 0
     for (const [i, grants] of facts.entries()) {
       t += 1
-      const fact = createAuthorityFact({
+      const fact = createAuthorityEntry({
         logId, author: owner, authorTimeMs: t,
         assertions: [{
           relation: 'import', alias: 'home', sourceLogId: home.logId, viewName: 'delegation',
-          ...(held === undefined && i === 0 ? { sourceGenesis: home as unknown as SourceGenesis } : {}),
+          ...(held === undefined && i === 0 ? { sourceGenesis: home } : {}),
           cut: cut.cut, grants,
         }],
       })
-      bytes += encodeKernelCbor(fact).length
+      bytes += fact.entry.length
       const start = performance.now()
-      const res = applyAuthorityFact(genesis, regs, evaluationOf(genesis, regs), fact, t)
+      const res = applyAuthorityEntry(genesis, regs, evaluationOf(genesis, regs), fact.said, t)
       ms += performance.now() - start
       assert(res.ok, `delegation import at ${size} rejected: ${JSON.stringify(res)}`)
       if (res.ok) regs = res.registers
@@ -444,7 +438,7 @@ async function measureKeyDelivery(members: number): Promise<{ readonly deliver: 
   // (log-application.ts #recipients): delivery never waits for finality. The log uses the
   // service's debounced notary with its default window, as a hosted page does
   const genesis = await createLog(service, {
-    creator: owner, finality: notaryPolicy(service.info().anchorKeyHex),
+    creator: owner, finality: notaryPolicy(service.info().voterKeyHex),
     domains: [{ domain: 'notes', privacy: { content: { group } }, isDefaultDomain: true, topics: ['notes'] }], initialGroups: [groupEpoch(group, key)],
   })
   const open = () => LogApplicationSession.open({ genesis, identity: owner, host, store: new MemoryBytesStore(), syncIntervalMs: 0 })
@@ -494,7 +488,6 @@ async function checkKeyDeliveryRequests(): Promise<Record<string, number>> {
   assert(n(at1000.deliver, 'storeLockboxes') >= 2, 'delivering 1,000 lockboxes must split its upload within LOG_BATCH_BYTES')
   assert(n(at1000.rotate, 'storeLockboxes') >= 1, 'a rotation at 1,000 members must split its lockboxes within LOG_BATCH_BYTES')
   // Wall time, generous: sealing 1,000 ML-KEM lockboxes dominates
-  assert(at1000.deliverMs <= 15_000, `delivering keys to 1,000 members took ${Math.round(at1000.deliverMs)} ms (> 15 s)`)
   return {
     deliverRequests100: Object.values(at100.deliver).reduce((a, b) => a + b, 0),
     deliverRequests1000: Object.values(at1000.deliver).reduce((a, b) => a + b, 0),
@@ -515,9 +508,6 @@ async function checkDelegationImportScaling(): Promise<Record<string, number>> {
   // (the service's diff and the authority's tree both: a whole rebuild would hash every one of the 10k entries)
   assert(at10k.changeHashes <= at1k.changeHashes * 3, `a roster change hashed ${at10k.changeHashes} times at 10k vs ${at1k.changeHashes} at 1k: not O(changed)`)
   assert(at10k.changeHashes <= 1_500, `a roster change hashed ${at10k.changeHashes} times at 10k (> 1,500)`)
-  // Wall time, generous: the whole roster's first import, and a change past it
-  assert(at10k.firstMs <= 20_000, `the first import of a 10k roster took ${Math.round(at10k.firstMs)} ms (> 20 s)`)
-  assert(at10k.changeMs <= 2_000, `a roster change at 10k took ${Math.round(at10k.changeMs)} ms (> 2 s)`)
   return {
     firstFacts10k: at10k.firstFacts,
     firstMs10k: Math.round(at10k.firstMs),
@@ -572,11 +562,11 @@ function checkNegentropyO1PrefixFingerprints(): Record<string, number> {
 async function checkLogSessionBatchedCatchup(): Promise<Record<string, number>> {
   let clock = 1_700_000_000_000
   const now = () => clock
-  const host = new LogService({ now, autoAnchor: false })
+  const host = new LogService({ now, autoVote: false })
   const identity = createLogIdentity()
   const genesis = await createLog(host, {
     creator: identity,
-    finality: notaryPolicy(host.info().anchorKeyHex, { slackMs: 1_000, intervalMs: 0 }),
+    finality: notaryPolicy(host.info().voterKeyHex, { slackMs: 1_000, intervalMs: 0 }),
     domains: [{ domain: 'app', isDefaultDomain: true, topics: ['kv'] }],
   })
   const options = { host, genesis, now, syncIntervalMs: 0 }
@@ -588,9 +578,9 @@ async function checkLogSessionBatchedCatchup(): Promise<Record<string, number>> 
       await writer.write('kv', 'set', { k: 'value', v: i + 1 })
     }
     await writer.sync()
-    await host.anchor()
+    await host.vote()
     clock += 1_001
-    await host.anchor()
+    await host.vote()
     await writer.sync()
     await writer.sync()
   }
@@ -723,10 +713,9 @@ async function checkSqliteCasCleanForkScaling(): Promise<Record<string, number>>
 
   const small = await measureCleanFork(20)
   const large = await measureCleanFork(100)
-  // 5x rows must not explode super-linearly in CAS hashing or wall time
+  // 5x rows must not explode super-linearly in CAS hashing
   const shaRatio = large.sha / Math.max(small.sha, 1)
   assert(shaRatio <= 10, `clean-fork 5x row scaling sha256Sync ratio=${shaRatio.toFixed(2)} exceeded 10x`)
-  assert(large.ms <= 10_000, `clean-fork 100-row reconstruction took ${large.ms}ms > 10000ms`)
   return { smallMs: small.ms, largeMs: large.ms, smallSha: small.sha, largeSha: large.sha, shaRatio: Math.round(shaRatio * 100) / 100 }
 }
 

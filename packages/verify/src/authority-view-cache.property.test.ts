@@ -4,15 +4,15 @@ import { bytesToHex, sha256Sync, utf8 } from '@chronolog/canonical'
 import {
   LogAuthorityView,
   authorityRoot,
-  createAuthorityFact,
+  createAuthorityEntry,
   createLogIdentity,
   type AuthorityAssertion,
   type DomainLogGenesis,
   createLog,
   LogService,
   admitAs,
-  type SignedFact,
 } from '@chronolog/peer-session'
+import type { LogEntry } from '@chronolog/kernel'
 
 const owner = createLogIdentity()
 const issuer = createLogIdentity()
@@ -49,14 +49,14 @@ const arbChange: fc.Arbitrary<Change> = fc.oneof(
 )
 
 /** Signed authority facts, authored at times with ties and gaps. */
-function authoredFacts(changes: readonly Change[], gaps: readonly number[]): SignedFact[] {
+function authoredFacts(changes: readonly Change[], gaps: readonly number[]): LogEntry[] {
   let timeMs = 0
   return changes.map((change, i) => {
     timeMs += gaps[i % gaps.length] ?? 0
     const assertions: AuthorityAssertion[] = change.kind === 'admit'
       ? admitAs(DEVICES[change.device]!, change.role)
       : change.kind === 'right' ? [change.say] : [{ relation: 'revoke_device', principalHex: DEVICES[change.device]! }]
-    return createAuthorityFact({ logId: genesis.logId, author: owner, authorTimeMs: timeMs, assertions })
+    return createAuthorityEntry({ logId: genesis.logId, author: owner, authorTimeMs: timeMs, assertions }).said
   })
 }
 
@@ -100,7 +100,7 @@ describe('LogAuthorityView: kept folded states never change an answer', () => {
           const view = new LogAuthorityView(genesis)
           // Entries arrive in batches, sometimes reversed (a later page before an earlier one)
           const pending = [...entries].reverse()
-          const ingested: SignedFact[] = []
+          const ingested: LogEntry[] = []
           for (const step of [...steps, { kind: 'ingest' as const, take: entries.length, shuffle: false }, { kind: 'ask' as const, at: Number.MAX_SAFE_INTEGER }]) {
             if (step.kind === 'ingest') {
               // A later page may come before an earlier one

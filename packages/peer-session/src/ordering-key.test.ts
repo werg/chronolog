@@ -1,9 +1,10 @@
+import { give } from './entries.fixture.js'
 import { bytesToHex, principalIdHexSync, sha256Sync, utf8 } from '@chronolog/canonical'
 import { PAGE } from '@chronolog/authority'
-import type { DomainProgram, SignedFact } from '@chronolog/kernel'
+import type { DomainProgram } from '@chronolog/kernel'
 import { MemoryBytesStore } from '@chronolog/records'
 import { describe, expect, it } from 'vitest'
-import { AUTHORITY_DOMAIN, AuthorityRegisters, admitAs, applyAuthorityFact, authorityPrincipals, createAuthorityFact, delegatedGrants, isJoined, evaluateAuthority, type AuthorityAssertion } from './datalog-authority.js'
+import { AUTHORITY_DOMAIN, AuthorityRegisters, admitAs, applyAuthorityEntry, authorityPrincipals, createAuthorityEntry, delegatedGrants, isJoined, evaluateAuthority, type AuthorityAssertion, type AuthoredEntry } from './datalog-authority.js'
 import { anchorBinding, finalityBinding } from './domain-records.js'
 import { committeePolicy, notaryPolicy } from './log-anchors.js'
 import { memoryFrameLanePair, PeerFactLink, reconcilePeerSessions } from './log-peer-facts.js'
@@ -35,14 +36,14 @@ const logOf = (orderer: string, extra: Extra = {}) => buildLogGenesis({
 function authority(genesis: ReturnType<typeof logOf>['genesis']) {
   const g = authorityGenesisOf(genesis)
   let regs = AuthorityRegisters.initial(g), at = T0
-  const take = (fact: SignedFact, t: number): string | null => {
-    const res = applyAuthorityFact(g, regs, evaluateAuthority(g, regs), fact, t)
+  const take = (fact: AuthoredEntry, t: number): string | null => {
+    const res = applyAuthorityEntry(g, regs, evaluateAuthority(g, regs), fact.said, t)
     if (res.ok) regs = res.registers
     return res.ok ? null : res.code
   }
   const fact = (assertions: readonly AuthorityAssertion[], author = owner): string | null => {
     at += 10
-    return take(createAuthorityFact({ logId: g.logId, author, authorTimeMs: at, assertions }), at)
+    return take(createAuthorityEntry({ logId: g.logId, author, authorTimeMs: at, assertions }), at)
   }
   const names = (key: string): string | null => {
     at += 10
@@ -125,9 +126,9 @@ describe('a key that orders a domain', () => {
     taken.delegations.set('org', rule)
     expect(delegatedGrants(taken).map(([subject]) => subject)).toEqual([pid(member)])
     const [ask, say] = stepFacts(g.logId, owner, regs.signers.step, { notes: finalityBinding(sequencerPolicy(member.publicKeyHex)) }, T0 + 10)
-    const asked = applyAuthorityFact(g, regs, evaluateAuthority(g, regs), ask, T0 + 10)
+    const asked = applyAuthorityEntry(g, regs, evaluateAuthority(g, regs), ask.said, T0 + 10)
     if (!asked.ok) throw new Error(asked.reason)
-    expect(applyAuthorityFact(g, asked.registers, evaluateAuthority(g, asked.registers), say, T0 + 11)).toMatchObject({ ok: false, code: 'ORDERING_KEY_IN_USE' })
+    expect(applyAuthorityEntry(g, asked.registers, evaluateAuthority(g, asked.registers), say.said, T0 + 11)).toMatchObject({ ok: false, code: 'ORDERING_KEY_IN_USE' })
   })
 
   it('is refused by the service that is to hold such a log', async () => {
@@ -141,7 +142,7 @@ describe('a key that orders a domain', () => {
 describe('a session that orders', () => {
   const log = () => {
     const clock = { t: T0 }
-    const { genesis, facts } = logOf(orderingKeyOf(member).publicKeyHex, {
+    const { genesis, entries: facts } = logOf(orderingKeyOf(member).publicKeyHex, {
       domains: [{ domain: 'notes', isDefaultDomain: true, topics: ['list'], finality: sequencerPolicy(orderingKeyOf(member).publicKeyHex, { windowMs: 5_000, intervalMs: 0 }) }],
       initialAuthority: admitAs(member.publicKeyHex, 'writer'),
     })
@@ -152,7 +153,7 @@ describe('a session that orders', () => {
     const settle = async (...on: readonly [LogSession, LogSession]) => {
       for (let i = 0; i < 3; i++) {
         clock.t += TIMES.slackMs + 10
-        for (const s of on) await s.publishAnchors()
+        for (const s of on) await s.publishVotes()
         await reconcilePeerSessions(...on)
         for (const s of on) await s.publishBatches()
         await reconcilePeerSessions(...on)
@@ -164,7 +165,7 @@ describe('a session that orders', () => {
   it('writes with its identity and signs batches with the other key; a device of the same identity without it orders nothing', async () => {
     const { facts, open, settle } = log()
     const a = open(owner), without = open(member), q = open(member, orderingKeyOf(member))
-    await a.ingestPeerFacts(AUTHORITY_DOMAIN, facts)
+    await give(a, AUTHORITY_DOMAIN, facts)
     const { factId } = await a.authorCommand({ domain: 'notes', topic: 'list', command: 'add', input: 'x' })
     await reconcilePeerSessions(a, without)
     await settle(a, without)
@@ -181,7 +182,7 @@ describe('a session that orders', () => {
   it('a stolen ordering key writes nothing and changes nothing in the authority', async () => {
     const { facts, open, settle } = log()
     const a = open(owner), q = open(member, orderingKeyOf(member)), thief = open(orderingKeyOf(member))
-    await a.ingestPeerFacts(AUTHORITY_DOMAIN, facts)
+    await give(a, AUTHORITY_DOMAIN, facts)
     await reconcilePeerSessions(a, q)
     await reconcilePeerSessions(a, thief)
     expect(await thief.submitAuthority(admitAs(createLogIdentity().id, 'owner'))).toMatchObject({ ok: false })
@@ -193,16 +194,18 @@ describe('a session that orders', () => {
     expect(a.getEngine('notes').getTopicState('list')).toEqual([])
   })
 
-  it('does not open with one key for both, and takes no seat without an ordering key', async () => {
-    const { open } = log()
+  it('does not open with one key for both, and takes no seat without an ordering key and a journal of what it signed', async () => {
+    const { open } = log(), engine = () => Promise.reject(new Error('unused'))
     expect(() => open(member, member)).toThrow('ORDERING_KEY_IN_USE')
-    await expect(joinCommittee(open(member), { domain: 'notes', engine: () => Promise.reject(new Error('unused')), store: new MemoryBytesStore(), owner: 'test' })).rejects.toThrow('ORDERING_KEY_MISSING')
+    await expect(joinCommittee(open(member), { domain: 'notes', engine })).rejects.toThrow('ORDERING_KEY_MISSING')
+    // Votes that nothing remembers could be given twice
+    await expect(joinCommittee(open(member, orderingKeyOf(member)), { domain: 'notes', engine })).rejects.toThrow('SIGNING_JOURNAL_MISSING')
   })
 
   it('gets a committee’s frames over a link only while a driver of its own takes them', async () => {
     const { facts, open } = log()
     const a = open(owner, orderingKeyOf(owner)), b = open(member, orderingKeyOf(member)), stop = new AbortController(), got: number[] = []
-    for (const s of [a, b]) await s.ingestPeerFacts(AUTHORITY_DOMAIN, facts)
+    for (const s of [a, b]) await give(s, AUTHORITY_DOMAIN, facts)
     const [left, right] = memoryFrameLanePair(), all = () => true
     const links = [
       new PeerFactLink({ session: a, lane: left, peerMayRead: all, selfReads: all, initiator: true, signal: stop.signal, peer: member.id }),

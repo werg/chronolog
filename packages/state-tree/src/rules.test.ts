@@ -4,7 +4,7 @@ import { describe, expect, it } from 'vitest'
 import { check as checkAlone } from './check.js'
 import { changes, check, checkWhole, type Edit, keyOf, Tree, treeNodes } from './index.js'
 import { type CheckExports, lazily, TreeModule } from './module.js'
-import { TREE_CHECK_WASM_BASE64 } from './tree-check-wasm.js'
+import { TREE_CHECK_WASM } from './tree-check-wasm.js'
 import { Bytes, type Path } from './value.js'
 
 type Building = CheckExports & { build(size: number): number }
@@ -99,7 +99,7 @@ describe('rules', () => {
   })
 
   it('a module that broke off is given up, its trees say so by name, and the next use has a new one', () => {
-    const host = lazily('tree', TREE_CHECK_WASM_BASE64, m => new TreeModule(m))
+    const host = lazily('tree', TREE_CHECK_WASM, m => new TreeModule(m))
     const old = host.load()
     const root = Tree.of([]).root
     const list = Uint8Array.of(0, 4, ...new Uint8Array(8))

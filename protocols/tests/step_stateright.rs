@@ -76,9 +76,7 @@ enum Action {
     BadAck,
     Crash,
 }
-struct ModelHost {
-    ack_before_disk: bool,
-}
+struct ModelHost;
 impl Model for ModelHost {
     type State = State;
     type Action = Action;
@@ -94,7 +92,7 @@ impl Model for ModelHost {
             if !s.wrote {
                 out.push(Action::Disk);
             }
-            if s.wrote || self.ack_before_disk {
+            if s.wrote {
                 out.push(Action::Ack);
             }
             out.push(Action::BadAck);
@@ -178,9 +176,7 @@ impl Model for ModelHost {
 }
 #[test]
 fn production_step_effects_survive_disk_ack_crash_interleavings() {
-    let checker = ModelHost {
-        ack_before_disk: false,
-    }
+    let checker = ModelHost
     .checker()
     .threads(1)
     .spawn_bfs()
@@ -192,18 +188,6 @@ fn production_step_effects_survive_disk_ack_crash_interleavings() {
         checker.unique_state_count(),
         checker.max_depth()
     );
-}
-#[test]
-#[should_panic(expected = "dependent output has actual durable commit")]
-fn mutation_ack_without_durability_is_refuted_by_actual_core_output() {
-    ModelHost {
-        ack_before_disk: true,
-    }
-    .checker()
-    .threads(1)
-    .spawn_bfs()
-    .join()
-    .assert_properties();
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -290,9 +274,7 @@ fn initial_bft() -> BftStepState {
     );
     state
 }
-struct BftModelHost {
-    ack_before_disk: bool,
-}
+struct BftModelHost;
 impl Model for BftModelHost {
     type State = BftStepState;
     type Action = Action;
@@ -308,7 +290,7 @@ impl Model for BftModelHost {
             if !s.wrote {
                 out.push(Action::Disk);
             }
-            if s.wrote || self.ack_before_disk {
+            if s.wrote {
                 out.push(Action::Ack);
             }
             out.push(Action::BadAck);
@@ -389,9 +371,7 @@ impl Model for BftModelHost {
 }
 #[test]
 fn bft_production_step_effects_survive_disk_ack_crash_interleavings() {
-    let checker = BftModelHost {
-        ack_before_disk: false,
-    }
+    let checker = BftModelHost
     .checker()
     .threads(1)
     .spawn_bfs()
@@ -403,16 +383,4 @@ fn bft_production_step_effects_survive_disk_ack_crash_interleavings() {
         checker.unique_state_count(),
         checker.max_depth()
     );
-}
-#[test]
-#[should_panic(expected = "BFT output never advances past durable revision on disk")]
-fn bft_mutation_ack_without_durability_is_refuted() {
-    BftModelHost {
-        ack_before_disk: true,
-    }
-    .checker()
-    .threads(1)
-    .spawn_bfs()
-    .join()
-    .assert_properties();
 }

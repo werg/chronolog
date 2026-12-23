@@ -5,12 +5,13 @@ import { PAGE, signMLDSA65Sync, type SignerChange } from '@chronolog/authority'
 import { circleId } from './circles.js'
 import { CHANGES, changedRules, domainRules, type AuthorityRelation } from './authority-changes.js'
 import {
-  acceptMessage, admitAs, applyAuthorityFact, AuthorityRegisters, createAuthorityFact, deviceSubjectOf, evaluationOf, inviteIdOf, signInviteRedeem, signJoinAttestation,
+  acceptMessage, admitAs, applyAuthorityEntry, AuthorityRegisters, createAuthorityEntry, deviceSubjectOf, evaluationOf, inviteIdOf, signInviteRedeem, signJoinAttestation,
   type AuthorityAssertion,
 } from './datalog-authority.js'
 import { DEFAULT_DOMAIN_PRIVACY } from './domain-records.js'
 import { notaryPolicy } from './log-anchors.js'
 import { createGuardians, openRecoveryShare, rebuildRecoveryKeyring, sealRecoveryShare } from './log-recovery.js'
+import { recoveryOf } from './authority-standing.js'
 import { authorityGenesisOf } from './log-session-genesis.js'
 import { buildLogGenesis, createLogIdentity, type LogPrincipalIdentity } from './log-session.js'
 import { programRef } from './program-bodies.js'
@@ -49,8 +50,8 @@ class Log {
   /** Applies a fact, which has to be accepted. */
   act(by: LogPrincipalIdentity, assertions: readonly AuthorityAssertion[], after = 1): this {
     this.time += after
-    const fact = createAuthorityFact({ logId: this.genesis.logId, author: by, authorTimeMs: this.time, assertions })
-    const result = applyAuthorityFact(this.rules, this.regs, evaluationOf(this.rules, this.regs), fact, this.time)
+    const fact = createAuthorityEntry({ logId: this.genesis.logId, author: by, authorTimeMs: this.time, assertions })
+    const result = applyAuthorityEntry(this.rules, this.regs, evaluationOf(this.rules, this.regs), fact.said, this.time)
     if (!result.ok) throw new Error(`${assertions.map(a => a.relation).join()}: ${result.code}: ${result.reason}`)
     this.regs = result.registers
     return this
@@ -201,7 +202,7 @@ const CASES: { readonly [R in AuthorityRelation]: { readonly waits?: Case; reado
   },
   recover: {
     atOnce: after(async log => { await asksBack(log); await share(log) }, async log => {
-      const keyring = await rebuildRecoveryKeyring({ logId: log.genesis.logId, guardians: log.regs.guardians!, shares: log.regs.recoveryRequests.get(phone.id)!.shares, recipient: phone })
+      const keyring = await rebuildRecoveryKeyring({ logId: log.genesis.logId, recovery: recoveryOf(log.regs, phone.id)!, recipient: phone })
       log.act(keyring, [{ relation: 'recover', principalHex: phone.id }])
       return keyring
     }),

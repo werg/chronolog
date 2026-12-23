@@ -1,4 +1,5 @@
-import { computeFactId, DomainFoldEngine, encodeKernelCbor, decodeKernelCbor, FoldInterruptedError, signFact, type AuthorityOracle, type BatchCommandBound, type BatchDomainProgram, type FoldedFact, type FoldRow, type SignedFact, TopicTree, type TreeMerged, type TreeState } from '@chronolog/kernel'
+import { written } from '../../peer-session/src/entries.fixture.js'
+import { DomainFoldEngine, encodeKernelCbor, decodeKernelCbor, FoldInterruptedError, type AuthorityOracle, type BatchCommandBound, type BatchDomainProgram, type FoldedFact, type FoldRow, TopicTree, type TreeMerged, type TreeState, type EntryDraft, type LogEntry } from '@chronolog/kernel'
 import { bytesToHex, principalIdHexSync, sha256Sync } from '@chronolog/canonical'
 import { createLogIdentity } from '@chronolog/peer-session'
 import { describe, expect, it } from 'vitest'
@@ -46,7 +47,7 @@ function judge(s: Step, get: (t: string) => number, write: (t: string, n: number
   }
 }
 
-interface Entry { readonly fact: SignedFact; readonly id: string; readonly step: Step; readonly at: number; readonly assumes: string | null | undefined }
+interface Entry { readonly fact: LogEntry; readonly id: string; readonly step: Step; readonly at: number; readonly assumes: string | null | undefined }
 
 /** The ledger in plain maps. */
 function ledger(entries: readonly Entry[], begin: ReadonlyMap<string, number>) {
@@ -93,10 +94,10 @@ class Program implements BatchDomainProgram {
   async run(commands: Parameters<BatchDomainProgram['run']>[0], topics: Parameters<BatchDomainProgram['run']>[1], _since: number, done: Parameters<BatchDomainProgram['run']>[3]): Promise<void> {
     this.calls++
     const now = new Map([...topics].map(([t, s]) => [t, this.#read(s)]))
-    for (const { factId, input } of commands) {
+    for (const { entry, input } of commands) {
       if (this.random() < 0.2) await new Promise(resolve => setTimeout(resolve, 1))
       if (this.faults > 0 && this.random() < 0.3) { this.faults--; throw new FoldInterruptedError({ reason: 'missing-content', missing: ['d'.repeat(64)] }) }
-      this.ran.push(factId)
+      this.ran.push(entry.id)
       const step = decodeKernelCbor(input) as Step, wrote = new Set<string>(), adds: [string, Uint8Array][] = [], waiting: [string, Uint8Array][] = []
       const get = (t: string) => { if (!now.has(t)) throw new Error(`not given: ${t}`); return now.get(t)! }
       const code = judge(step, get, (t, n) => { now.set(t, n); wrote.add(t) }, (t, n) => {
@@ -132,10 +133,9 @@ function device(random: () => number, start: ReadonlyMap<string, number> = begin
   e.bindBatch(NAMES, LEDGER, [...start].map(([t, n]) => [t, new TopicTree(program.tree(n))] as const))
   return { e, program }
 }
-const factOf = (at: number, step: unknown, more: Partial<Pick<SignedFact, 'assumes' | 'label'>> = {}, topic?: string, by = people[at % 3]!): SignedFact => signFact({
-  v: 1, author: by.publicKey, authorTime: at, target: { kind: 'log', logId: LOG_ID }, label: 'public',
-  parts: [{ kind: 'command', topic: topic ?? usesOf(step as Step)[0]!.name, command: 'do', input: encodeKernelCbor(step) }], ...more,
-}, by.signingSeed)
+const factOf = (at: number, step: unknown, more: Pick<EntryDraft, 'expects'> = {}, topic?: string, by = people[at % 3]!): LogEntry => written(by, {
+  logId: LOG_ID, domain: 'd', at, commands: [{ topic: topic ?? usesOf(step as Step)[0]!.name, command: 'do', input: encodeKernelCbor(step) }], ...more,
+}).said
 function entryOf(random: () => number, at: number, before: readonly Entry[]): Entry {
   const pick = <T>(of: readonly T[]): T => of[Math.floor(random() * of.length)]!, kind = random()
   const from = pick(ACCOUNTS), others = [...ACCOUNTS, FEES, 'account/new'].filter(a => a !== from)
@@ -143,12 +143,12 @@ function entryOf(random: () => number, at: number, before: readonly Entry[]): En
     : kind < 0.7 ? { do: 'match', from, like: pick(others.filter(o => o !== FEES)) } : { do: kind < 0.88 ? 'use' : 'drop', object: pick(OBJECTS), by: from }
   const first = usesOf(step)[0]!.name
   const assumes = random() < 0.15 ? random() < 0.3 ? null : ledger(before, begin).last[first] ?? null : undefined
-  const fact = factOf(at, step, assumes === undefined ? {} : { assumes: [{ topic: first, lastOpId: assumes }] })
-  return { fact, id: computeFactId(fact), step, at, assumes }
+  const fact = factOf(at, step, assumes === undefined ? {} : { expects: [{ topic: first, entry: assumes }] })
+  return { fact, id: fact.id, step, at, assumes }
 }
 const held = async (e: DomainFoldEngine, program: Program) => Object.fromEntries((await e.batchTopics()).filter(([, tree]) => tree.state !== null).map(([t, tree]) => [t, program.number(tree.state)]))
 const waits = async (e: DomainFoldEngine) => Object.fromEntries((await e.batchTopics()).filter(([, tree]) => tree.waiting.length > 0).map(([t, tree]) => [t, tree.waiting.map(add => decodeKernelCbor(add))]))
-const row = (fact: SignedFact, folded?: FoldedFact, committed?: (f: FoldedFact) => void): FoldRow => ({ fact, authority: oracle, authorityPosition: fact.authorTime!, timeMs: fact.authorTime!, ...(folded ? { folded } : {}), ...(committed ? { committed } : {}) })
+const row = (entry: LogEntry, folded?: FoldedFact, committed?: (f: FoldedFact) => void): FoldRow => ({ entry, authority: oracle, authorityPosition: entry.head.at!, ...(folded ? { folded } : {}), ...(committed ? { committed } : {}) })
 
 describe('a program over several topics', () => {
   it('folds as the entries one by one, whatever arrives late or goes, and runs again only who read something else', async () => {
@@ -218,7 +218,7 @@ describe('a program over several topics', () => {
     await e.fold(facts.map(f => row(f)), () => { recovered++; return Promise.resolve(true) })
     expect(recovered).toBe(3)
     // Those that rest on nothing the stopped one writes went on before it
-    expect([...program.ran].sort()).toEqual(facts.map(computeFactId).sort())
+    expect([...program.ran].sort()).toEqual(facts.map(f => f.id).sort())
   })
 
   it('says nothing of a command whose read failed: the call ends, and the next one comes to what it would have', async () => {
@@ -258,9 +258,8 @@ describe('a program over several topics', () => {
     e.bindInitial('page', OTHER, {})
     const outsider = createLogIdentity()
     const alone: AuthorityOracle = { ...oracle, can: p => p !== principalIdHexSync(outsider.publicKey) && p !== bytesToHex(outsider.publicKey) }
-    const two = signFact({ v: 1, author: people[0]!.publicKey, authorTime: 1009, target: { kind: 'log', logId: LOG_ID }, label: 'public', parts: [
-      { kind: 'command', topic: 'account/1', command: 'do', input: encodeKernelCbor(pay) }, { kind: 'command', topic: 'page', command: 'x', input: null }] }, people[0]!.signingSeed)
-    const refused: [SignedFact, string][] = [
+    const two = written(people[0]!, { logId: LOG_ID, domain: 'd', at: 1009, commands: [{ topic: 'account/1', command: 'do', input: encodeKernelCbor(pay) }, { topic: 'page', command: 'x', input: null }] }).said
+    const refused: [LogEntry, string][] = [
       [factOf(1001, { odd: 1 }, {}, 'account/1'), 'program:work_limit'],
       [factOf(1002, pay, {}, 'account/3'), 'topic:not_named'],
       [factOf(1003, { ...pay, to: 'page' }), 'topic:other_program'],
@@ -268,11 +267,24 @@ describe('a program over several topics', () => {
       [factOf(1005, { ...pay, fuel: 1_001 }), 'FACT_FUEL_EXCEEDED'],
       [factOf(1006, pay, {}, undefined, outsider), 'UNAUTHORIZED_WRITE:account/1'],
       [two, 'topic:one_command'],
-      [factOf(1010, pay, { assumes: [{ topic: 'account/1', lastOpId: 'e'.repeat(64) }] }), 'ASSUMPTION_FAILED:account/1'],
+      [factOf(1010, pay, { expects: [{ topic: 'account/1', entry: 'e'.repeat(64) }] }), 'ASSUMPTION_FAILED:account/1'],
     ]
     const root = digestOf(e)
     expect((await e.fold(refused.map(([f]) => ({ ...row(f), authority: alone })))).map(o => o.reason)).toEqual(refused.map(([, why]) => why))
     expect([program.calls, digestOf(e), e.foldHeads().authors.size]).toEqual([0, root, 0])
+  })
+
+  it('a program that asks for its author\'s approval runs no command without it, and it costs nothing', async () => {
+    const { e, program } = device(() => 0.5), pay = { do: 'pay', from: 'account/1', to: 'account/2', amount: 1 } as const
+    Object.assign(program, { approves: true })
+    e.registerProgram({ hash: OTHER, reduce: state => ({ state }) })
+    e.bindInitial('page', OTHER, {})
+    expect([e.approves('account/1'), e.approves('page'), e.approves('unknown')]).toEqual([true, false, false])
+    const root = digestOf(e), other = (at: number, approved: boolean) => written(people[0]!, { logId: LOG_ID, domain: 'd', at, approved, commands: [{ topic: 'account/1', command: 'do', input: encodeKernelCbor(pay) }] }).said
+    expect((await e.fold([row(other(1000, false))]))[0]).toMatchObject({ status: 'rejected', reason: 'ENTRY_NEEDS_APPROVAL:account/1' })
+    expect([program.calls, digestOf(e)]).toEqual([0, root])
+    expect((await e.fold([row(other(1001, true))]))[0]).toMatchObject({ status: 'accepted' })
+    expect(await held(e, program)).toMatchObject({ 'account/1': 18, [FEES]: 1 })
   })
 
   it('a refused command takes its fee and is nobody\'s last write', async () => {

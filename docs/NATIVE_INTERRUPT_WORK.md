@@ -29,7 +29,4 @@ effect. The two experimental formats cannot be interchanged.
 
 The [bounded model](../specs/tla/InterruptWork.tla) checks debt conservation
 and real returns under nested entries and arbitrary checkpoints. Negative
-models lose callback work or clear the interrupt stack. [Generated execution
-traces](../packages/verify/src/interrupt-work.test.ts) compare cold-restored
-and retained runs across three tasks, including callback debt, LIFO returns,
-malformed histories, stale acknowledgments and the nesting bound.
+models lose callback work or clear the interrupt stack.

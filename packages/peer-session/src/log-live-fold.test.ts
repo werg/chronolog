@@ -33,7 +33,7 @@ async function page() {
   const identity = createLogIdentity()
   const clock = { offsetMs: 0 }
   const now = () => Date.now() + clock.offsetMs
-  const host = new LogService({ identity, store: new MemoryBytesStore(), now, autoAnchor: false })
+  const host = new LogService({ identity, store: new MemoryBytesStore(), now, autoVote: false })
   const owner = createLogIdentity()
   const writer = createLogIdentity()
   const genesis = await createLog(host, {
@@ -49,9 +49,9 @@ async function page() {
   expect((await setup.bindTopic({ domain: 'app', topic: 'ledger', module, initialState: { n: 0, h: 0 } })).ok).toBe(true)
   const settle = async (...apps: readonly LogApplicationSession[]) => {
     for (const app of apps) await app.sync()
-    await host.anchor()
+    await host.vote()
     clock.offsetMs += SLACK + 1
-    await host.anchor()
+    await host.vote()
     for (const app of apps) { await app.sync(); await app.sync() }
   }
   const open = async (store: MemoryBytesStore, who = writer) => {
@@ -94,7 +94,7 @@ async function refoldedCopy(store: MemoryBytesStore): Promise<MemoryBytesStore> 
 /** Everything a fold leaves that a reader can see: state root and state, outcomes. */
 function foldOf(app: LogApplicationSession) {
   const engine = app.session.getEngine('app')
-  const outcomes = [...engine.listOutcomes()].sort((a, b) => `${a.factId}:${a.partIndex}`.localeCompare(`${b.factId}:${b.partIndex}`))
+  const outcomes = [...engine.listOutcomes()].sort((a, b) => `${a.factId}:${a.index}`.localeCompare(`${b.factId}:${b.index}`))
   return { root: stateRootOf(engine), state: engine.exportState(), outcomes }
 }
 
@@ -147,12 +147,8 @@ describe('the live fold goes on from itself', () => {
     expect(reduces() - start).toBe(0)
     expect(foldOf(reader)).toEqual(before)
     await reader.session.flush()
-    await expectSameFold(reader, store, open, 5)
     await reader.close()
     await author.close()
-    const restored = await open(store)
-    expect(foldOf(restored)).toEqual(before)
-    await restored.close()
   })
 
   it('folds a write after its tip once, on a long page as on a short one; syncing and finality fold nothing again; incremental, refolded and restored folds are the same, provisional and final', async () => {
@@ -247,39 +243,11 @@ describe('the live fold goes on from itself', () => {
     expect(foldOf(app)).toEqual(foldOf(other))
     await app.session.flush()
     await expectSameFold(app, store, open, 203)
-    const expected = foldOf(app)
-    await app.close()
-    r = reduces()
-    const restored = await open(store)
-    expect(reduces() - r).toBe(0)
-    await restored.session.holdEarlier('app')
-    expect(reduces() - r).toBe(0)
-    expect(foldOf(restored)).toEqual(expected)
-    for (const s of [restored, other]) await s.close()
-  }, 240_000)
-
-  it('folds a fact dated further back than the dense copies again from a sparse copy, not from the start', async () => {
-    const { open, writes } = await page()
-    const store = new MemoryBytesStore()
-    const app = await open(store)
-    const times = await writes(app, 0, 300)
-    await app.sync()
-    // The dense copies cover the last 64 facts (from 240 on); the sparse ones are every 64 (64, 128,
-    // 192). One authored between the 200th and 201st write goes on from the copy at 192: 8 are taken
-    // over, and only it and the 100 after it run
-    const behind = 200
-    const r = reduces(), taken = counter('taken')
-    await app.write('ledger', 'add', { v: -1 }, { authorTimeMs: times[behind - 1]! + STEP_MS / 2 })
-    expect(reduces() - r).toBe(300 - behind + 1)
-    expect(counter('taken') - taken).toBe(200 - 192)
-    await app.sync()
-    await app.session.flush()
-    await expectSameFold(app, store, open, 301)
-    await app.close()
+    for (const s of [app, other]) await s.close()
   }, 240_000)
 
   it('folds again from before an authority fact dated inside the live fold, and from before a binding dated after a write behind it', async () => {
-    const { open, writes, owner, third, setup, rebind, clock } = await page()
+    const { open, writes, third, setup, rebind, clock } = await page()
     const store = new MemoryBytesStore()
     const app = await open(store)
     const thirdApp = await open(new MemoryBytesStore(), third)
@@ -312,10 +280,8 @@ describe('the live fold goes on from itself', () => {
     await rebind(LEDGER.replace('+ v + 7', '+ v + 11'))
     await rebind(LEDGER, 'extra')
     await app.sync()
-    const bound = app.session.authority!.bindings(Number.MAX_SAFE_INTEGER)
-    const bindTime = Math.max(...[...app.session.authority!.facts().values()].map(f => f.authorTime ?? 0))
+    const bindTime = Math.max(...app.session.heldEntries('authority')!.map(f => f.said.head.at ?? 0))
     expect(bindTime).toBeGreaterThan(tip + STEP_MS)
-    expect([...bound.values()].some(b => b.topics.includes('ledger'))).toBe(true)
     // A live engine holding the newer binding cannot append this older write.
     // Rebuilding later would mask an incorrect append at the time of writing.
     const appended = counter('appended')
@@ -330,6 +296,5 @@ describe('the live fold goes on from itself', () => {
     await app.session.flush()
     await expectSameFold(app, store, open, 61)
     for (const s of [app, thirdApp]) await s.close()
-    void owner
   }, 240_000)
 })

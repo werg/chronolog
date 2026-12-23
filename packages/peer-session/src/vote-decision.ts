@@ -3,12 +3,16 @@
  *
  * Each voter speaks through its own chain of votes. It accepts a fact it listed while it had not
  * closed the fact's time, in the vote that closes it at the latest, and vetoes one it had not listed
- * by then. Each voter weighs a positive integer (`W` the segment's total). A fact is accepted once
- * the accepting voters weigh enough, and refused (`late`) once the vetoing ones do (`voteWeights`).
+ * by then. A vote says nothing about what is dated later than itself, so no vote dated up to a cut
+ * matters past it: whoever starts there needs none of them for what they list (`VoteBook.startAt`).
+ *
+ * Each voter weighs a positive integer (`W` the segment's total). A fact is accepted once the
+ * accepting voters weigh enough, and refused (`late`) once the vetoing ones do (`voteWeights`).
  * No fact is both on two replicas even when voters of the weight that may lie show them different
  * chains, and every replica holding the same votes decides the same. What votes leave open a closing
  * settles (vote-closing.ts). Nothing here reads a clock: when a voter closes a time is its own business.
  */
+import type { PrincipalId } from '@chronolog/canonical'
 import { ByteReader, ByteWriter } from './finality-call.js'
 import type { VerifierJet } from './finality-runtime.js'
 import { quorumOf, segmentWeight, voteWeight, type FactDecision, type ResolvedSettlement, type SignerSegment } from './log-anchors.js'
@@ -23,26 +27,27 @@ export type Listing = readonly [copy: string, atMs: number | null]
 export interface HeldCopy { readonly id: string; readonly t: number }
 
 /**
- * What the deciding program is fed: a vote at the next place of its voter's chain, with the time the
- * voter has closed by then (-Infinity: none), or the place from which on a voter's votes don't count.
+ * What the deciding program is fed: a vote at the next place of its voter's chain, with its date and
+ * the time the voter has closed by then (-Infinity: none), or the date from which on a voter that lied
+ * says nothing.
  */
 export type VoteEvidence =
-  | { readonly kind: 'vote'; readonly by: string; readonly place: number; readonly closed: number; readonly lists: readonly Listing[] }
-  | { readonly kind: 'fork'; readonly by: string; readonly place: number }
+  | { readonly kind: 'vote'; readonly by: string; readonly place: number; readonly at: number; readonly closed: number; readonly lists: readonly Listing[] }
+  | { readonly kind: 'fork'; readonly by: string; readonly at: number }
 
 /** What `decideVotes` reads of the votes. */
 export interface Votes {
   /** Through which author time `by` has listed all it ever will (-Infinity: none). */
   closedThrough(by: string): number
   /**
-   * What `by` says about the copy `id`, dated `t`: `accept` when it listed it, with that
-   * time or a hidden one, no later than in the vote that closed `t`; `veto` when it closed `t` and had
-   * not; else null.
+   * What `by` says about the copy `id`, dated `t`: `accept` when it listed it, with that time or a
+   * hidden one, in a vote dated `t` or later, and no later than in the one that closed `t`; `veto`
+   * when it closed `t` and had not; else null.
    */
   vote(by: string, id: string, t: number): 'accept' | 'veto' | null
-  /** Through which author time `by` vetoes `id`, whatever time it carries: what it had closed before it listed it. */
-  vetoesThrough(by: string, id: string): number
-  /** Every id listed by a vote that counts, with the times listed for it. */
+  /** Through which author time from `from` on `by` vetoes `id` at every one, whatever time it carries; before `from` when not even there. */
+  vetoesThrough(by: string, id: string, from: number): number
+  /** Every id listed by a vote that counts, with the times listed for it that the vote can speak of. */
   listed(): ReadonlyMap<string, ReadonlySet<number | null>>
 }
 
@@ -57,18 +62,59 @@ export function firstFrom(values: readonly number[], n: number, at: number): num
   return lo < n ? lo : null
 }
 
+/** A vote that lists an id: its place in the chain, and the time listed. */
+interface Listed { readonly place: number; readonly t: number | null }
+interface Chain {
+  /** The date of each vote. They go up. */
+  readonly dates: number[]
+  readonly closed: number[]
+  readonly lists: (readonly Listing[])[]
+  readonly listed: Map<string, Listed[]>
+  /** Votes dated from here on don't count: the voter lied (Infinity: it didn't). */
+  until: number
+}
+/** What a chain says of single ids: also a `VoteBook`'s. */
+export type Said = Pick<Chain, 'dates' | 'closed' | 'listed' | 'until'>
+
+/** How many votes of a chain count. */
+export function counting(c: Said): number { return firstFrom(c.dates, c.dates.length, c.until) ?? c.dates.length }
+
 /** `Votes.vote` for the first `n` votes of a chain. */
-export function says(c: { readonly closed: readonly number[]; readonly listed: Chain['listed'] }, n: number, id: string, t: number): 'accept' | 'veto' | null {
-  const at = c.listed.get(id), last = firstFrom(c.closed, n, t), listed = at !== undefined && at.place < n && (at.t === null || at.t === t) && at.place <= (last ?? n)
+export function says(c: Said, n: number, id: string, t: number): 'accept' | 'veto' | null {
+  const last = firstFrom(c.closed, n, t)
+  const listed = c.listed.get(id)?.some(at => at.place < n && at.place <= (last ?? n) && (at.t === null || at.t === t) && c.dates[at.place]! >= t) === true
   return listed ? 'accept' : last === null ? null : 'veto'
 }
 
-interface Chain {
-  readonly closed: number[]
-  readonly lists: (readonly Listing[])[]
-  /** The first place listing each id, with the time listed. */
-  readonly listed: Map<string, { readonly place: number; readonly t: number | null }>
-  forkedAt: number | null
+/** `Votes.vetoesThrough` for the first `n` votes of a chain. */
+export function vetoes(c: Said, n: number, id: string, from: number): number {
+  let through = c.closed[n - 1] ?? Number.NEGATIVE_INFINITY
+  for (const { place, t } of c.listed.get(id) ?? []) {
+    if (place >= n) continue
+    // It accepts from after what it had closed before, up to its own date
+    const after = c.closed[place - 1] ?? Number.NEGATIVE_INFINITY, date = c.dates[place]!
+    if (t === null ? after < date && date >= from : after < t && t <= date && t >= from) through = Math.min(through, Math.max(t === null ? after : t - 1, from - 1))
+  }
+  return through
+}
+
+/** Add what the first `n` votes of a chain list to `out` (`Votes.listed`). */
+export function collectListed(c: Said, n: number, out: Map<string, Set<number | null>>): void {
+  for (const [id, places] of c.listed) for (const { place, t } of places) {
+    if (place >= n || (t !== null && c.dates[place]! < t)) continue
+    const times = out.get(id)
+    if (times === undefined) out.set(id, new Set([t]))
+    else times.add(t)
+  }
+}
+
+/** Note what the vote at `place` lists. */
+export function noteListed(listed: Map<string, Listed[]>, lists: readonly Listing[], place: number): void {
+  for (const [id, t] of lists) {
+    const places = listed.get(id)
+    if (places === undefined) listed.set(id, [{ place, t }])
+    else places.push({ place, t })
+  }
 }
 
 /**
@@ -86,36 +132,37 @@ export class VoteChains implements Votes {
     return chains
   }
 
-  /** Take one item: a vote only at its chain's next place, a fork only an earlier one. Returns how to undo it, or null when nothing changed. */
+  /** Take one item: a vote only at its chain's next place and later than the one before, a fork only an earlier date. Returns how to undo it, or null when nothing changed. */
   absorb(e: VoteEvidence): (() => void) | null {
-    const held = this.#chains.get(e.by), c: Chain = held ?? { closed: [], lists: [], listed: new Map(), forkedAt: null }
+    const held = this.#chains.get(e.by), c: Chain = held ?? { dates: [], closed: [], lists: [], listed: new Map(), until: Number.POSITIVE_INFINITY }
     const drop = () => { if (held === undefined) this.#chains.delete(e.by) }
     if (e.kind === 'fork') {
-      const before = c.forkedAt
-      if (before !== null && before <= e.place) return null
-      c.forkedAt = e.place
+      const before = c.until
+      if (before <= e.at) return null
+      c.until = e.at
       this.#chains.set(e.by, c)
-      return () => { c.forkedAt = before; drop() }
+      return () => { c.until = before; drop() }
     }
-    if (e.place !== c.closed.length) return null
+    if (e.place !== c.closed.length || e.at <= (c.dates.at(-1) ?? Number.NEGATIVE_INFINITY)) return null
     this.#chains.set(e.by, c)
+    c.dates.push(e.at)
     c.closed.push(Math.max(c.closed.at(-1) ?? Number.NEGATIVE_INFINITY, e.closed))
     c.lists.push(e.lists)
-    const added = e.lists.filter(([id]) => !c.listed.has(id))
-    for (const [id, t] of added) c.listed.set(id, { place: e.place, t })
+    noteListed(c.listed, e.lists, e.place)
     return () => {
+      c.dates.pop()
       c.closed.pop()
       c.lists.pop()
-      for (const [id] of added) c.listed.delete(id)
+      for (const [id] of e.lists) { const places = c.listed.get(id)!; places.pop(); if (places.length === 0) c.listed.delete(id) }
       drop()
     }
   }
 
   voters(): string[] { return [...this.#chains.keys()].sort() }
-  chain(by: string): Pick<Chain, 'forkedAt'> & { readonly closed: readonly number[]; readonly lists: readonly (readonly Listing[])[] } | undefined { return this.#chains.get(by) }
+  chain(by: string): Pick<Chain, 'until'> & { readonly dates: readonly number[]; readonly closed: readonly number[]; readonly lists: readonly (readonly Listing[])[] } | undefined { return this.#chains.get(by) }
 
   #of(by: string): { readonly c: Chain; readonly n: number } | null {
-    const c = this.#chains.get(by), n = c === undefined ? 0 : Math.min(c.forkedAt ?? c.closed.length, c.closed.length)
+    const c = this.#chains.get(by), n = c === undefined ? 0 : counting(c)
     return n === 0 ? null : { c: c!, n }
   }
 
@@ -129,24 +176,14 @@ export class VoteChains implements Votes {
     return u === null ? null : says(u.c, u.n, id, t)
   }
 
-  vetoesThrough(by: string, id: string): number {
+  vetoesThrough(by: string, id: string, from: number): number {
     const u = this.#of(by)
-    if (u === null) return Number.NEGATIVE_INFINITY
-    const at = u.c.listed.get(id)
-    return u.c.closed[(at !== undefined && at.place < u.n ? at.place : u.n) - 1] ?? Number.NEGATIVE_INFINITY
+    return u === null ? Number.NEGATIVE_INFINITY : vetoes(u.c, u.n, id, from)
   }
 
   listed(): Map<string, Set<number | null>> {
     const out = new Map<string, Set<number | null>>()
-    for (const by of this.#chains.keys()) {
-      const u = this.#of(by)
-      for (const [id, at] of u?.c.listed ?? []) {
-        if (at.place >= u!.n) continue
-        const times = out.get(id)
-        if (times === undefined) out.set(id, new Set([at.t]))
-        else times.add(at.t)
-      }
-    }
+    for (const by of this.#chains.keys()) { const u = this.#of(by); if (u !== null) collectListed(u.c, u.n, out) }
     return out
   }
 }
@@ -224,15 +261,16 @@ function reachedBy(seg: SignerSegment<string>, valueOf: (by: string) => number, 
  * the genesis block nothing either.
  */
 function hiddenRefusedThrough({ votes, policy, segments, floor, genesisMs }: VoteQuestion, id: string): number {
-  const free = Math.max(floor ?? Number.NEGATIVE_INFINITY, (genesisMs ?? Number.NEGATIVE_INFINITY) - 1)
-  let through = Number.NEGATIVE_INFINITY
+  let through = Math.max(floor ?? Number.NEGATIVE_INFINITY, (genesisMs ?? Number.NEGATIVE_INFINITY) - 1)
   for (let i = 0; i < segments.length; i++) {
-    const seg = segments[i]!, end = i + 1 < segments.length ? segments[i + 1]!.from - 1 : Number.POSITIVE_INFINITY
-    const bound = reachedBy(seg, by => votes.vetoesThrough(by, id), voteWeights(policy, seg).refuse)
-    if (Math.max(bound, free) < end) { through = Math.max(bound, seg.from - 1); break }
-    through = end
+    const seg = segments[i]!, end = i + 1 < segments.length ? segments[i + 1]!.from - 1 : Number.POSITIVE_INFINITY, { refuse } = voteWeights(policy, seg)
+    while (through < end) {
+      const from = through + 1, bound = reachedBy(seg, by => votes.vetoesThrough(by, id, from), refuse)
+      if (bound <= through) return through
+      through = Math.min(bound, end)
+    }
   }
-  return Math.max(through, free)
+  return through
 }
 
 /** Decide each held fact, and up to when the domain is final. */
@@ -319,14 +357,12 @@ function readLists(r: ByteReader): Listing[] {
   })
 }
 
-const NO_FORK = 0xffff_ffff
-
 export function encodeVoteState(chains: VoteChains): Uint8Array {
   const voters = chains.voters(), w = new ByteWriter().u8(1).time(chains.cut ?? Number.NEGATIVE_INFINITY).u32(voters.length)
   for (const by of voters) {
     const c = chains.chain(by)!
-    w.id(by).u32(c.forkedAt ?? NO_FORK).u32(c.closed.length)
-    c.closed.forEach((closed, i) => writeLists(w.time(closed), c.lists[i]!))
+    w.id(by).time(c.until).u32(c.closed.length)
+    c.closed.forEach((closed, i) => writeLists(w.time(c.dates[i]!).time(closed), c.lists[i]!))
   }
   return w.done()
 }
@@ -339,20 +375,20 @@ export function decodeVoteState(bytes: Uint8Array): VoteChains {
   const cut = r.time()
   chains.cut = Number.isFinite(cut) ? cut : null
   let last = ''
-  for (let n = r.count(40); n > 0; n--) {
-    const by = r.id(), forkedAt = r.u32(), votes = r.count(12)
+  for (let n = r.count(44); n > 0; n--) {
+    const by = r.id(), until = r.time(), votes = r.count(20)
     if (by <= last) throw new Error('FINALITY_OUTPUT_INVALID: voter order')
     last = by
-    for (let place = 0; place < votes; place++) chains.absorb({ kind: 'vote', by, place, closed: r.time(), lists: readLists(r) })
-    if (forkedAt !== NO_FORK) chains.absorb({ kind: 'fork', by, place: forkedAt })
+    for (let place = 0; place < votes; place++) chains.absorb({ kind: 'vote', by, place, at: r.time(), closed: r.time(), lists: readLists(r) })
+    if (until !== Number.POSITIVE_INFINITY) chains.absorb({ kind: 'fork', by, at: until })
   }
   r.done()
   return chains
 }
 
 export function encodeVoteEvidence(e: VoteEvidence): Uint8Array {
-  const w = new ByteWriter().u8(e.kind === 'vote' ? 0 : 1).id(e.by).u32(e.place)
-  if (e.kind === 'vote') writeLists(w.time(e.closed), e.lists)
+  const w = new ByteWriter().u8(e.kind === 'vote' ? 0 : 1).id(e.by).time(e.at)
+  if (e.kind === 'vote') writeLists(w.u32(e.place).time(e.closed), e.lists)
   return w.done()
 }
 
@@ -375,6 +411,12 @@ export function encodeWaitingOn(voters: readonly string[]): Uint8Array {
   const w = new ByteWriter().u32(voters.length)
   for (const by of voters) w.id(by)
   return w.done()
+}
+
+export function decodeWaitingOn(bytes: Uint8Array): PrincipalId[] {
+  const r = new ByteReader(bytes), voters = Array.from({ length: r.count(32) }, () => r.id() as PrincipalId)
+  r.done()
+  return voters
 }
 
 /**

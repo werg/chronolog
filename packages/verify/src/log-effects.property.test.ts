@@ -78,7 +78,7 @@ describe('page-log effects and binding configs (Layer 3)', () => {
         if (s.kind === 'pay') {
           if (s.resign && paid.has(s.request)) {
             // Signed again: a new write of the same request
-            await app.session.authorCommand({ domain: 'app', topic: 'payments', command: 'pay', input: { amount: s.request + 1 }, commandId: `pay-${s.request}`, authorTimeMs: app.session.nowMs() + ++at })
+            await app.session.authorCommand({ domain: 'app', topic: 'payments', command: 'pay', input: { amount: s.request + 1 }, request: { id: `pay-${s.request}` }, authorTimeMs: app.session.nowMs() + ++at })
           } else {
             await app.write('payments', 'pay', { amount: s.request + 1 }, { operationId: `pay-${s.request}` })
           }

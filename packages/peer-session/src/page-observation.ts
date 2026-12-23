@@ -1,27 +1,30 @@
+import { isBatch } from './batch-config.js'
 import { exactNames, needsTrackedBindingSync, syncTrackedBinding } from './release-migration.js'
 /**
  * Verified observations of a page log (docs/PAGE_OBSERVATIONS.md): a result bound to an exact set of
  * signed facts, checked by replaying them through the page's own fold code.
  * Nothing here reads a notary receipt, a service watermark or a service cursor: order and authority
- * positions come from what the authors signed (`(authorTime, factId)`).
+ * positions come from what the authors signed (the date, then the id).
  */
-import { domainLabel, factFuelOf, foldEngineOptionsOf } from './domain-records.js'
+import { decodeWholeEntry, encodeWholeEntry, type WholeEntry } from './entry-log.js'
+import { factFuelOf, foldEngineOptionsOf } from './domain-records.js'
 import { base64ToBytes, bytesToBase64, bytesToHex, sha256Sync, utf8 } from '@chronolog/canonical'
-import { computeFactId, decodeKernelCbor, decodeSignedFact, DomainFoldEngine, encodeKernelCbor, encodeSignedFact, verifySignedFact,
-  type AuthorityOracle, type SignedFact } from '@chronolog/kernel'
+import { DomainFoldEngine, type AuthorityOracle } from '@chronolog/kernel'
 import { canonicalJson, normalizeJsonValue, type JsonValue } from '@chronolog/protocol'
 import { casRef, computeCasHash, ContentAddressedStore, decodeCasNode, MemoryBytesStore, parseCasRef } from '@chronolog/records'
 // Each from its own module: the package index brings the process runtimes too
 import type { ReducerSandbox } from '@chronolog/materializer'
 import { normalizeObservationProjection, observationCoverageRelation, projectObservation, type ObservationProjection } from '@chronolog/materializer/observation-projection'
 import { MissingDependencyError } from '@chronolog/materializer/sandbox-errors'
-import { AUTHORITY_DOMAIN, genesisLogId, prepareAuthorityHooks, type BindRegister } from './datalog-authority.js'
+import { AUTHORITY_DOMAIN, prepareAuthorityHooks, type BindRegister } from './datalog-authority.js'
 import { compareAuthored } from './log-entries.js'
 import { LogAuthorityView } from './log-authority-view.js'
 import { bindingDerivations, ModulePrograms, queryTopics } from './log-programs.js'
-import { admitsFact, authorityRecordOf, familyRootOf, genesisRecordOf } from './log-session-genesis.js'
+import { familyAdmission, familyRootOf, genesisRecordOf } from './log-session-genesis.js'
+import { BATCH_INTERPRETER_REF } from './program-registry.js'
 import type { DomainLogGenesis, DomainRecord } from './log-session-types.js'
 import { pageConsentProjection, PAGE_OUTBOX_TOPIC } from './page-outbox-program.js'
+import { genesisBytes, readGenesis } from './genesis-parts.js'
 
 const HASH = /^[0-9a-f]{64}$/u
 const REF = /^cas:sha256-[0-9a-f]{64}$/u
@@ -162,11 +165,11 @@ interface FactSetManifest {
 }
 
 /** A domain's facts in authored order, duplicates dropped. */
-export function authoredOrder(facts: readonly SignedFact[]): SignedFact[] {
-  const rows = new Map<string, { fact: SignedFact; id: string; t: number }>()
+export function authoredOrder(facts: readonly WholeEntry[]): WholeEntry[] {
+  const rows = new Map<string, { fact: WholeEntry; id: string; t: number }>()
   for (const fact of facts) {
-    const id = computeFactId(fact)
-    if (!rows.has(id)) rows.set(id, { fact, id, t: fact.authorTime ?? 0 })
+    const { id, head } = fact.said
+    if (!rows.has(id)) rows.set(id, { fact, id, t: head.at! })
   }
   return [...rows.values()].sort(compareAuthored).map(r => r.fact)
 }
@@ -193,13 +196,6 @@ function domainSpecOf(genesis: DomainLogGenesis, domain: string): DomainRecord {
   const spec = genesisRecordOf(genesis, domain)
   if (spec === undefined) throw new Error(`PAGE_OBSERVATION_UNKNOWN_DOMAIN:${domain}`)
   return spec
-}
-
-function checkFacts(genesis: DomainLogGenesis, spec: DomainRecord, facts: readonly SignedFact[]): void {
-  for (const fact of facts) {
-    if (fact.label !== domainLabel(spec) || !admitsFact(fact, genesis)) throw new Error('PAGE_OBSERVATION_FACT_OUT_OF_SCOPE')
-    if (!verifySignedFact(fact)) throw new Error('PAGE_OBSERVATION_FACT_SIGNATURE')
-  }
 }
 
 function oracleOf(view: LogAuthorityView, spec: DomainRecord): AuthorityOracle {
@@ -234,9 +230,10 @@ async function syncBindings(engine: DomainFoldEngine, view: LogAuthorityView, pr
     if (b.domain !== domain) continue
     if (!needsTrackedBindingSync(engine, b)) continue
     if (bindingDerivations(b) !== null) throw new Error('PAGE_OBSERVATION_UNSUPPORTED:derivations')
+    if (b.interpreterRef === BATCH_INTERPRETER_REF) throw new Error('PAGE_OBSERVATION_UNSUPPORTED:batch-program')
     const missing = await programs.missing(b)
     if (missing.length > 0) throw new MissingDependencyError(missing[0]!, 'cas')
-    const program = programs.forBinding(b)
+    const program = await programs.prepare(b)
     if (!engine.hasProgram(program.hash)) engine.registerProgram(program)
     await syncTrackedBinding(engine, b, programs, exact)
   }
@@ -251,8 +248,8 @@ async function syncBindings(engine: DomainFoldEngine, view: LogAuthorityView, pr
 export async function foldPageDomain(input: {
   readonly genesis: DomainLogGenesis
   readonly domain: string
-  readonly authority: readonly SignedFact[]
-  readonly facts: readonly SignedFact[]
+  readonly authority: readonly WholeEntry[]
+  readonly facts: readonly WholeEntry[]
   readonly cas: ContentAddressedStore
   readonly sandbox: ReducerSandbox
   /** Reuse a fold of an earlier set this one extends (verification only; default true). */
@@ -263,9 +260,9 @@ export async function foldPageDomain(input: {
   const spec = domainSpecOf(genesis, domain)
   const authority = authoredOrder(input.authority), facts = authoredOrder(input.facts)
   if (authority.length + facts.length > PAGE_OBSERVATION_MAX_FACTS) throw new Error('PAGE_OBSERVATION_TOO_MANY_FACTS')
-  checkFacts(genesis, authorityRecordOf(genesis), authority)
-  checkFacts(genesis, spec, facts)
-  const authorityKey = authority.map(computeFactId).join(','), domainIds = facts.map(computeFactId)
+  // Their signatures were checked where they came in (`decodeWholeEntry`)
+  if ([...authority, ...facts].some(({ said }) => familyAdmission(said, genesis) !== null)) throw new Error('PAGE_OBSERVATION_FACT_OUT_OF_SCOPE')
+  const authorityKey = authority.map(f => f.said.id).join(','), domainIds = facts.map(f => f.said.id)
   const key = `${genesis.logId}:${domain}`
   let folds = foldsBySandbox.get(input.sandbox)
   if (folds === undefined) foldsBySandbox.set(input.sandbox, folds = new Map<string, Folded>())
@@ -279,18 +276,19 @@ export async function foldPageDomain(input: {
     start = cached.domainIds.length
   } else {
     view = new LogAuthorityView(genesis)
-    await prepareAuthorityHooks({ facts: authority })
-    view.ingest(authority)
+    const entries = authority.map(f => f.said)
+    await prepareAuthorityHooks({ entries })
+    view.ingest(entries)
     programs = new ModulePrograms({ logId: genesis.logId, cas: input.cas, sandbox: input.sandbox })
     engine = new DomainFoldEngine(foldEngineOptionsOf(spec, { logId: genesis.logId, familyRootLogId: familyRootOf(genesis) }))
   }
   const oracle = oracleOf(view, spec)
-  for (const fact of facts.slice(start)) {
+  for (const { said: entry } of facts.slice(start)) {
     // A withdrawn fact never happened: the covered set's latest withdrawals apply wherever it stands
-    if (view.withdrawn(domain, computeFactId(fact))) continue
-    const at = fact.authorTime ?? 0
+    if (view.withdrawn(domain, entry.id)) continue
+    const at = entry.head.at!
     await syncBindings(engine, view, programs, domain, at)
-    await engine.fold([{ fact, authorityPosition: at, authority: oracle, timeMs: at }])
+    await engine.fold([{ entry, authorityPosition: at, authority: oracle }])
   }
   await syncBindings(engine, view, programs, domain, Number.MAX_SAFE_INTEGER)
   const folded = { authorityKey, domainIds, engine, view, programs }
@@ -314,7 +312,7 @@ export async function projectFolded(folded: Folded, projection: PageObservationP
   }
   const hash = engine.getBinding(p.topic)
   const program = hash === undefined ? undefined : folded.programs.get(hash, engine.domain)
-  if (program === undefined) throw new Error(`PAGE_OBSERVATION_TOPIC_NOT_QUERYABLE:${p.topic}`)
+  if (program === undefined || isBatch(program)) throw new Error(`PAGE_OBSERVATION_TOPIC_NOT_QUERYABLE:${p.topic}`)
   const states = engine.topicStates(true)
   const value = await program.query(states.get(p.topic), p.input, {
     topic: p.topic, topics: queryTopics(states), topicPrograms: engine.topicPrograms(), label: engine.label,
@@ -347,8 +345,8 @@ export async function createPageObservation(input: {
   readonly genesis: DomainLogGenesis
   readonly domain: string
   readonly projection: PageObservationProjection
-  readonly authority: readonly SignedFact[]
-  readonly facts: readonly SignedFact[]
+  readonly authority: readonly WholeEntry[]
+  readonly facts: readonly WholeEntry[]
   readonly programCas: ContentAddressedStore
   readonly sandbox: ReducerSandbox
   readonly consent?: PageObservationPacket
@@ -357,8 +355,8 @@ export async function createPageObservation(input: {
   const folded = await foldPageDomain({ ...input, cas: input.programCas, reuse: false })
   const result = await projectFolded(folded, projection)
   const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
-  const genesisHash = await cas.put(encodeKernelCbor(input.genesis), [], 'public')
-  const section = async (domain: string, facts: readonly SignedFact[]) => ({ domain, facts: await Promise.all(authoredOrder(facts).map(f => cas.put(encodeSignedFact(f), [], 'public'))) })
+  const genesisHash = await cas.put(genesisBytes(input.genesis), [], 'public')
+  const section = async (domain: string, facts: readonly WholeEntry[]) => ({ domain, facts: await Promise.all(authoredOrder(facts).map(f => cas.put(encodeWholeEntry(f), [], 'public'))) })
   const programs = programContent(folded.view.bindings(Number.MAX_SAFE_INTEGER).values(), input.domain)
   for (const h of programs) await copyClosure(input.programCas, cas, h)
   const manifest: FactSetManifest = {
@@ -400,15 +398,19 @@ async function readManifest(cas: ContentAddressedStore, c: PageObservationCertif
   if (sections[0]!.domain !== AUTHORITY_DOMAIN || sections[1]!.domain !== c.page.domain) throw new Error('PAGE_OBSERVATION_FACTS_INVALID')
   const links = [...new Set([...sections.flatMap(s => s.facts), ...(m.programs as string[])])].sort()
   if (canonicalJson(links) !== canonicalJson([...node.links])) throw new Error('PAGE_OBSERVATION_FACTS_INVALID')
-  const read = async (hashes: readonly string[]) => {
-    const out: SignedFact[] = []
-    for (const h of hashes) out.push(decodeSignedFact((await readNode(cas, h)).bytes))
+  const read = async (domain: string, hashes: readonly string[]) => {
+    const out: WholeEntry[] = []
+    for (const h of hashes) {
+      const whole = await decodeWholeEntry((await readNode(cas, h)).bytes, c.source, domain)
+      if (whole === null) throw new Error('PAGE_OBSERVATION_FACT_SIGNATURE')
+      out.push(whole)
+    }
     // The listed order must be the authored order: one canonical fact set per set of facts
     const ordered = authoredOrder(out)
     if (ordered.length !== out.length || ordered.some((f, i) => f !== out[i])) throw new Error('PAGE_OBSERVATION_FACTS_NOT_CANONICAL')
     return out
   }
-  return { authority: await read(sections[0]!.facts), facts: await read(sections[1]!.facts), programs: m.programs as string[] }
+  return { authority: await read(AUTHORITY_DOMAIN, sections[0]!.facts), facts: await read(c.page.domain, sections[1]!.facts), programs: m.programs as string[] }
 }
 
 const isList = (value: unknown): boolean => Array.isArray(value)
@@ -441,11 +443,11 @@ export interface VerifyPageObservationOptions {
   readonly recipient?: string
 }
 
-async function readGenesis(cas: ContentAddressedStore, c: PageObservationCertificate): Promise<DomainLogGenesis> {
+async function sourceGenesis(cas: ContentAddressedStore, c: PageObservationCertificate): Promise<DomainLogGenesis> {
   const node = await readNode(cas, parseCasRef(c.page.genesisRef))
   if (node.links.length !== 0) throw new Error('PAGE_OBSERVATION_GENESIS_INVALID')
-  const genesis = decodeKernelCbor(node.bytes) as DomainLogGenesis
-  if (genesis === null || typeof genesis !== 'object' || genesisLogId(genesis as unknown as Record<string, unknown>) !== c.source || genesis.logId !== c.source) throw new Error('PAGE_OBSERVATION_SOURCE_MISMATCH')
+  const genesis = readGenesis(node.bytes)
+  if (genesis.logId !== c.source) throw new Error('PAGE_OBSERVATION_SOURCE_MISMATCH')
   return genesis
 }
 
@@ -477,7 +479,7 @@ export async function verifyPageObservation(packet: PageObservationPacket, optio
   const cas = options.cas ?? new ContentAddressedStore({ store: new MemoryBytesStore() })
   await loadPacket(packet, cas)
   const id = await putPageCertificate(cas, certificate)
-  const genesis = await readGenesis(cas, certificate)
+  const genesis = await sourceGenesis(cas, certificate)
   const sandbox = await sandboxFor(options.sandbox)
   const consent = await verifyConsent(cas, certificate, sandbox)
   const { authority, facts } = await readManifest(cas, certificate)

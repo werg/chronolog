@@ -7,22 +7,23 @@
 // signers claimed alike, as for every derivation it trusts them with.) A build the program's
 // package pins (`tool.builds`) is vouched for by the pin: an executing device takes it, fetching it
 // only then; one that verifies builds it again and reports a pin that is not the build.
+import { written } from './entries.fixture.js'
 import { readFileSync } from 'node:fs'
-import { perfCounters, resetPerfCounters, bytesToHex, sha256Sync } from '@chronolog/canonical'
-import { signFact } from '@chronolog/kernel'
-import { buildClaimPart } from '@chronolog/derivations'
+import { perfCounters, resetPerfCounters } from '@chronolog/canonical'
+import { claimNote } from '@chronolog/derivations'
 import {
   clearCompiledWasiProcV3Modules, clearPureWasiProcV3Memo, instrumentWasmModule, lowerWasmExceptions, putWasiProcV3Descriptor,
   QuickJsSandbox, WASI_PROC_V3_BUILD_FORMAT, WASI_PROC_V3_DESCRIPTOR_FORMAT, WASI_PROC_V3_EXCEPTIONS_V1, WASI_PROC_V3_PROFILE, wasiProcV3BuildKey,
 } from '@chronolog/materializer'
-import { casRef, ContentAddressedStore, MemoryBytesStore, putBlobDag, putPackageDag } from '@chronolog/records'
+import { casRef, computeBlobDagHash, ContentAddressedStore, MemoryBytesStore, putBlobDag, putPackageDag } from '@chronolog/records'
 import { describe, expect, it, type TestContext } from 'vitest'
+import type { SessionBranchEngine } from './log-branch.js'
 import { LogService, LogSession, admitPrincipal, createLog, createLogIdentity, type VerifySetting } from './log-session.js'
 
 /** The C++ program that throws and catches; lowered as `static`. */
 const program = new Uint8Array(readFileSync(new URL('../../materializer/src/fixtures/cxx-exceptions/main.wasm', import.meta.url)))
 const MEMORY = 4 * 1024 * 1024
-const KEY = wasiProcV3BuildKey(bytesToHex(sha256Sync(program)), { maxMemoryBytes: MEMORY, lowering: 'static' })
+const KEY = wasiProcV3BuildKey(computeBlobDagHash(program), { maxMemoryBytes: MEMORY, lowering: 'static' })
 const meter = (bytes: Uint8Array, maxMemoryBytes: number) =>
   instrumentWasmModule(bytes, { allowWasiImports: true, allowProcImports: true, memoryMaxBytes: maxMemoryBytes }).bytes
 
@@ -93,12 +94,8 @@ async function page(context: TestContext, pin?: Uint8Array) {
   const claim = async (identity: ReturnType<typeof createLogIdentity>, bytes: Uint8Array) => {
     const ref = casRef((await putBlobDag(a.cas, bytes, 'public')).hash)
     await a.session.publishContent([ref.slice('cas:sha256-'.length)])
-    const fact = signFact({
-      v: 1, author: identity.publicKey, authorTime: Date.now(), target: { kind: 'log', logId }, label: 'public',
-      parts: [buildClaimPart({ kind: 'execution', derivationHash: KEY, outputRoot: ref, runtime: WASI_PROC_V3_BUILD_FORMAT })],
-      nonce: globalThis.crypto.getRandomValues(new Uint8Array(12)),
-    }, identity.signingSeed)
-    expect(await host.submitEntry(logId, { domain: 'd', publicFact: fact })).toMatchObject({ ok: true })
+    const fact = written(identity, { logId, domain: 'd', at: Date.now(), notes: [claimNote({ kind: 'execution', derivationHash: KEY, outputRoot: ref, runtime: WASI_PROC_V3_BUILD_FORMAT })] })
+    expect(await host.submitEntry(logId, { domain: 'd', ...fact })).toMatchObject({ ok: true })
     return ref
   }
   return { owner, a, device, writer, run, claim, pinned }
@@ -129,12 +126,12 @@ describe('one-shot program builds', () => {
     expect(await run(b.session, 'ab')).toEqual({ out, taken: 0 })
     expect(await b.kept()).toEqual([KEY])
     // C trusts Mallory alone, but verifies builds: it builds, keeps its own, and reports Mallory's claim
-    const c = await device(await writer(), { policy: { mode: 'trust', trustedSigners: new Set([mallory.publicKeyHex]), threshold: 1 }, verify: 'always' })
+    const c = await device(await writer(), { policy: { mode: 'trust', trustedSigners: new Set([mallory.id]), threshold: 1 }, verify: 'always' })
     expect(await run(c.session, 'ab')).toEqual({ out, taken: 0 })
     expect(await c.kept()).toEqual([KEY])
     const right = casRef((await putBlobDag(new ContentAddressedStore({ store: new MemoryBytesStore() }), meter(lowerWasmExceptions(program), MEMORY), 'public')).hash)
     expect(c.session.derivationEvidence).toEqual([{
-      kind: 'overturn', domain: 'd', topic: 'proc', drvHash: KEY, claimedOutputRoot: wrong, executedOutputRoot: right, claimers: [mallory.publicKeyHex],
+      kind: 'overturn', domain: 'd', topic: 'proc', drvHash: KEY, claimedOutputRoot: wrong, executedOutputRoot: right, claimers: [mallory.id],
     }])
   }, 120_000)
 
@@ -145,7 +142,7 @@ describe('one-shot program builds', () => {
     const mallory = await writer()
     await claim(mallory, meter(lowerWasmExceptions(program), 2 * MEMORY))
     // C trusts Mallory and does not verify: it takes Mallory's build
-    const c = await device(await writer(), { policy: { mode: 'trust', trustedSigners: new Set([mallory.publicKeyHex]), threshold: 1 } })
+    const c = await device(await writer(), { policy: { mode: 'trust', trustedSigners: new Set([mallory.id]), threshold: 1 } })
     expect((await run(c.session, 'ab')).taken).toBe(1)
     expect(await c.kept()).toEqual([])
     // B, in the same process with C's run still in memory, executes: it neither takes nor is served
@@ -178,5 +175,29 @@ describe('one-shot program builds', () => {
     expect(c.session.derivationEvidence).toEqual([{
       kind: 'overturn', domain: 'd', topic: 'proc', drvHash: KEY, claimedOutputRoot: liar.pinned, executedOutputRoot: made, claimers: [], pinned: true,
     }])
+  }, 120_000)
+
+  it('a branch takes the build its package pins, fetched when taken; without a pin it takes its own again, and the session keeps neither', async context => {
+    const apply = async (branch: SessionBranchEngine, stdin: string) => {
+      clearCompiledWasiProcV3Modules()
+      clearPureWasiProcV3Memo()
+      resetPerfCounters()
+      const { topicStates } = await branch.apply([{ topic: 'proc', command: 'run', input: { stdin, run: stdin } }])
+      return { out: (topicStates.proc as string[]).at(-1), taken: perfCounters()['wasi-proc-v3.build-taken'] ?? 0 }
+    }
+    const pinned = await page(context, meter(lowerWasmExceptions(program), MEMORY))
+    const b = await pinned.device(await pinned.writer(), { policy: { mode: 'execute' } })
+    const first = await apply(await b.session.openBranch('d', { isolateCas: true }), 'ab')
+    expect(first).toEqual({ out: expect.stringMatching(/cleanup:/u), taken: 1 })
+    // A device that verifies builds makes its own in a branch too
+    const c = await pinned.device(await pinned.writer(), { policy: { mode: 'execute' }, verify: 'always' })
+    expect(await apply(await c.session.openBranch('d', { isolateCas: true }), 'ab')).toEqual({ out: first.out, taken: 0 })
+
+    const plain = await page(context)
+    const d = await plain.device(await plain.writer(), { policy: { mode: 'execute' }, attest: true })
+    const branch = await d.session.openBranch('d', { isolateCas: true })
+    expect(await apply(branch, 'ab')).toEqual({ out: first.out, taken: 0 })
+    expect((await apply(branch, 'abc')).taken).toBe(1)
+    expect(await d.kept()).toEqual([])
   }, 120_000)
 })

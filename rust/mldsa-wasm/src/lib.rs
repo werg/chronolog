@@ -1,6 +1,6 @@
 //! Chronolog's one ML-DSA-65 implementation (FIPS 204), as a zero-import `wasm32` module: the
-//! RustCrypto `ml-dsa` crate at the version `proofs/sequence/core` pins, behind a small synchronous
-//! ABI that `packages/protocol/src/mldsa65.ts` drives. Built by `tools/build-mldsa-wasm.mjs`.
+//! RustCrypto `ml-dsa` crate behind a small synchronous ABI that `packages/protocol/src/mldsa65.ts`
+//! drives. Built by `tools/build-mldsa-wasm.mjs`.
 //!
 //! The host writes fixed-size inputs into the IO region (`io_ptr`) at the offsets below and message
 //! bytes into the chunk region (`chunk_ptr`), at most `CHUNK_BYTES` per `absorb` call, so a message of
@@ -11,8 +11,6 @@
 //!   Hedged signing: the host writes 32 fresh random bytes at RND before `sign_end`.
 //! - `verify_begin(ctx_len)` (PUB, CTX), `absorb(len)`..., `verify_end()` (SIG) -> 1 accepted, 0 refused.
 //! - `forget_signer()` (SEED) drops one cached signing key; `forget()` drops every cached key.
-//! - `verify_mu()` (PUB, MU, SIG): verification with an externally computed µ (FIPS 204 Algorithm 3's
-//!   pre-computed-µ variant), for sequence-proof representatives.
 //!
 //! µ = SHAKE256(tr ‖ 0 ‖ |ctx| ‖ ctx ‖ M, 64) with tr = SHAKE256(pk, 64), as FIPS 204 Algorithm 2/3
 //! compute it. Expanded signing keys (by seed) and verifying keys with their expanded matrix (by
@@ -50,7 +48,6 @@ const SIG: usize = 2048;
 const CTX: usize = 5376;
 const SEED: usize = 5632;
 const RND: usize = 5664;
-const MU: usize = 5696;
 const OUT: usize = 5760;
 const IO_BYTES: usize = 9216;
 pub const CHUNK_BYTES: usize = 65536;
@@ -349,20 +346,6 @@ pub extern "C" fn verify_end() -> u32 {
     let mu = finish_mu(mu);
     match decoded_signature() {
         Some(sig) => s.verifiers.get(verifier).key.verify_mu(&mu, &sig) as u32,
-        None => 0,
-    }
-}
-
-/// Verify the signature at SIG over the µ at MU under the key at PUB: 1 accepted, 0 refused.
-#[no_mangle]
-pub extern "C" fn verify_mu() -> u32 {
-    let s = state();
-    s.pending = Pending::Idle;
-    let i = verifier(s);
-    let mut mu = B64::default();
-    mu.copy_from_slice(&io()[MU..MU + 64]);
-    match decoded_signature() {
-        Some(sig) => s.verifiers.get(i).key.verify_mu(&mu, &sig) as u32,
         None => 0,
     }
 }

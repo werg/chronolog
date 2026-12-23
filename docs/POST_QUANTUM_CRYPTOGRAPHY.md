@@ -91,8 +91,8 @@ and checks every signature with it. Fact-pack author tables store 1,952-byte ent
 separately from 32-byte operation/log digests. Local source handles remain bounded opaque
 identifiers, with authentication checked against the complete key.
 
-The verification tree includes official NIST ACVP ML-KEM-768 key-generation, encapsulation, decapsulation and key-validation vectors
-in `test/fixtures/mlkem/`, ML-DSA differential checks against Node/OpenSSL, and
+The verification tree includes official NIST ACVP ML-KEM-768 key-generation vectors
+in `test/fixtures/mlkem/`, ML-DSA differential checks against noble, and
 seeded properties for mutation rejection, message-purpose binding, cached
 verification parity and deterministic replay from an isolated signed CAS graph.
 The mandatory-suite TLA+ model and adversarial key-box properties cover downgrade
@@ -214,16 +214,14 @@ and run the applicable gates, with missing tools and unexecuted platform tests
 reported explicitly. Passing repository tests is not a cryptographic audit,
 FIPS validation or a guarantee about external infrastructure.
 
-## Sequence proofs
+## Process proofs
 
 One verifier checks the receipts of what a [WASI process](WASI_PROCESS_PROOFS.md) computed. See the
-[current qualification status](../proofs/sequence/README.md).
+[receipt profile](../proofs/wasi/README.md#tools-and-receipt-profile).
 
 Only resolved transparent succinct STARKs are accepted. Fake/dev, composite,
 Groth16, unresolved assumptions, publisher-selected image IDs and unsupported
 hash suites are rejected. The pinned RISC Zero 3.1.0 execution and recursion
 soundness targets are 96 and 99 bits under its stated conjectures; these are
 independent of ML-DSA-65's category and are not measured quantum attack costs.
-The project-maintained Keccak adapter has independent provenance and SHAKE
-vector/streaming qualification, but is not an upstream-audited cryptographic patch.
 Fresh receipts and platform checks are required for every changed image.

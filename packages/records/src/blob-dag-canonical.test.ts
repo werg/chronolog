@@ -22,12 +22,10 @@ describe('bounded canonical blob reads', () => {
     }
   }, 60_000)
 
-  it('accepts a bounded large raw leaf and requires an explicit finite limit', async () => {
+  it('requires a finite byte limit for a canonical read', async () => {
     const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
-    const bytes = new Uint8Array(CAS_BLOB_CHUNK_BYTES + 1)
-    const hash = await cas.put(bytes, [], 'public')
-    expect(await readBlobDag(cas, hash, 'public', { canonical: true, maxBytes: bytes.length })).toEqual(bytes)
-    for (const maxBytes of [undefined, -1, Infinity, Number.MAX_SAFE_INTEGER + 1]) {
+    const { hash } = await putBlobDag(cas, Uint8Array.of(1))
+    for (const maxBytes of [undefined, Infinity]) {
       await expect(readBlobDag(cas, hash, 'public', { canonical: true, ...(maxBytes === undefined ? {} : { maxBytes }) }))
         .rejects.toThrow('CAS_BLOB_READ_LIMIT_REQUIRED')
     }

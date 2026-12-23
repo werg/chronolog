@@ -3,8 +3,7 @@
  *
  * Exercises:
  *   1. 1-RTT boot + Datalog authority, with automatic ML-KEM-768 lockbox unwrapping on a private domain
- *   2. Atomic `upgrade` command (rollback on failed `verify`, atomic commit on valid v2)
- *      + Deterministic fuel metering (`UsageVector`, `CostSchedule`, `SovereignFuelMeter`)
+ *   2. Deterministic fuel metering (`UsageVector`, `CostSchedule`, `SovereignFuelMeter`)
  *
  * Run from `/home/werg/chronolog`:
  *   pnpm exec tsx examples/walkthrough.mjs
@@ -12,7 +11,8 @@
 
 import assert from 'node:assert/strict'
 import console from 'node:console'
-import { bytesToHex, sha256Sync, utf8 } from '@chronolog/canonical'
+import { bytesToHex, hexToBytes, sha256Sync, utf8 } from '@chronolog/canonical'
+import { readEntry, signDrafts } from '@chronolog/kernel'
 import {
   createLogIdentity,
   DEFAULT_COST_SCHEDULE,
@@ -23,7 +23,6 @@ import {
   groupEpoch,
   sealGroupLockbox,
   signHostRequest,
-  signFact,
   createLog,
 } from '@chronolog/peer-session'
 
@@ -82,7 +81,7 @@ const bobBox = await sealGroupLockbox({
 })
 await host.storeLockboxes(
   genesis.logId,
-  signHostRequest({ action: 'store_lockboxes', logId: genesis.logId, body: { lockboxes: [aliceBox] }, issuedAtMs: Date.now(), signer: alice }),
+  signHostRequest({ action: 'store_lockboxes', to: host.address, logId: genesis.logId, body: { lockboxes: [aliceBox] }, issuedAtMs: Date.now(), signer: alice }),
 )
 
 // Alice writes one public entry and one encrypted private entry
@@ -114,7 +113,7 @@ const bobFirstBoot = new LogSession({
     { domain: 'private', topic: 'notes', programHash: notesProgram.hash, initialState: [] },
   ],
 })
-const admitted = await bobFirstBoot.selfAdmit({
+await bobFirstBoot.selfAdmit({
   accountId: 'acct:bob',
   // The host's sign-in service attests that this device key acts for acct:bob on this log
   attestation: host.issueJoinAttestation(genesis.logId, {
@@ -124,7 +123,6 @@ const admitted = await bobFirstBoot.selfAdmit({
   }),
   lockboxes: [bobBox],
 })
-assert.equal(admitted.ok, true)
 
 // Returning 1-RTT boot: catches up Datalog authority & decrypts private notes
 const bobReturning = new LogSession({
@@ -138,49 +136,21 @@ const bobReturning = new LogSession({
     { domain: 'private', topic: 'notes', programHash: notesProgram.hash, initialState: [] },
   ],
 })
-const boot = await bobReturning.bootFromHost({
-  authenticated: true,
-  trustedClaimers: new Set([host.identity.id]),
-})
+const boot = await bobReturning.bootFromHost({ authenticated: true })
 assert.equal(boot.unwrappedLockboxCount, 1)
 const bobPrivateNotes = /** @type {{ text: string }[]} */ (bobReturning.getEngine('private').getTopicState('notes'))
 assert.deepEqual(bobPrivateNotes.map(n => n.text), ['classified-note'])
 
 // ---------------------------------------------------------------------------
-// 2. Atomic `upgrade` + deterministic fuel metering
+// 2. Deterministic fuel metering
 // ---------------------------------------------------------------------------
-const v1Hash = bytesToHex(sha256Sync(utf8('demo/counter/v1')))
-const v2BadHash = bytesToHex(sha256Sync(utf8('demo/counter/v2-bad')))
-const v2GoodHash = bytesToHex(sha256Sync(utf8('demo/counter/v2-good')))
-
-const counterV1 = {
-  hash: v1Hash,
+const counter = {
+  hash: bytesToHex(sha256Sync(utf8('demo/counter/v1'))),
   reduce(state, command, input, ctx) {
-    const cur = state ?? { count: 0, version: 1 }
-    if (command === 'inc') {
-      ctx.meter.charge('sqlSteps', 15)
-      return { state: { ...cur, count: cur.count + input.by } }
-    }
-    if (command === 'burn_gas') {
-      ctx.meter.charge('pageWrites', 50) // 50 * 512 = 25,600 fuel -> exceeds 500 gasLimit
-      return { state: { ...cur, count: 999_999 } }
-    }
-    return { state: cur }
+    if (command === 'burn_gas') ctx.meter.charge('pageWrites', 50) // 50 * 512 = 25,600 fuel, more than the 500 the entry allows
+    return { state: { count: state.count + input.by } }
   },
 }
-const counterV2Bad = {
-  hash: v2BadHash,
-  reduce: counterV1.reduce,
-  migrate: prev => ({ ...prev, version: 2, corrupted: true }),
-  verify: (_before, after) => !after.corrupted, // fails postcondition -> full atomic rollback!
-}
-const counterV2Good = {
-  hash: v2GoodHash,
-  reduce: counterV1.reduce,
-  migrate: prev => ({ count: prev.count * 10, version: 2 }),
-  verify: (before, after) => after.version === 2 && after.count === before.count * 10,
-}
-
 const engine = new DomainFoldEngine({
   domain: 'app',
   label: 'public',
@@ -188,10 +158,8 @@ const engine = new DomainFoldEngine({
   costSchedule: DEFAULT_COST_SCHEDULE,
   logId: genesis.logId,
 })
-engine.registerProgram(counterV1)
-engine.registerProgram(counterV2Bad)
-engine.registerProgram(counterV2Good)
-engine.bindInitial('counter', v1Hash, { count: 4, version: 1 })
+engine.registerProgram(counter)
+engine.bindInitial('counter', counter.hash, { count: 4 })
 
 /** @type {import('@chronolog/kernel').AuthorityOracle} */
 const allowAllOracle = {
@@ -200,44 +168,14 @@ const allowAllOracle = {
   fuelBudget: () => ({ mode: 'metered', max: 1_000 }),
 }
 
-// 2a. Failed upgrade rolls back both program binding and state
-const badUpgrade = signFact(
-  {
-    v: 1, author: alice.publicKey, authorTime: 100, target: { kind: 'log', logId: genesis.logId }, label: 'public',
-    parts: [{ kind: 'upgrade', topic: 'counter', newProgramHash: v2BadHash, migrationInput: null }],
-  },
-  alice.signingSeed,
-)
-const badUpgradeRes = await engine.fold([{ fact: badUpgrade, authority: allowAllOracle, authorityPosition: 1, timeMs: 100 }])
-assert.equal(badUpgradeRes[0].status, 'rejected')
-assert.equal(engine.getBinding('counter'), v1Hash)
-assert.deepEqual(engine.getTopicState('counter'), { count: 4, version: 1 })
-
-// 2b. Valid upgrade commits v2 binding + migrated state atomically
-const goodUpgrade = signFact(
-  {
-    v: 1, author: alice.publicKey, authorTime: 200, target: { kind: 'log', logId: genesis.logId }, label: 'public',
-    parts: [{ kind: 'upgrade', topic: 'counter', newProgramHash: v2GoodHash, migrationInput: null }],
-  },
-  alice.signingSeed,
-)
-const goodUpgradeRes = await engine.fold([{ fact: goodUpgrade, authority: allowAllOracle, authorityPosition: 2, timeMs: 200 }])
-assert.equal(goodUpgradeRes[0].status, 'accepted')
-assert.equal(engine.getBinding('counter'), v2GoodHash)
-assert.deepEqual(engine.getTopicState('counter'), { count: 40, version: 2 })
-
-// 2c. Out-of-gas command rolls back state, preserves deterministic UsageVector, and still charges gas
-const oomFact = signFact(
-  {
-    v: 1, author: alice.publicKey, authorTime: 300, target: { kind: 'log', logId: genesis.logId }, label: 'public',
-    parts: [{ kind: 'command', topic: 'counter', command: 'burn_gas', input: {}, gasLimit: 500 }],
-  },
-  alice.signingSeed,
-)
-const oomRes = await engine.fold([{ fact: oomFact, authority: allowAllOracle, authorityPosition: 3, timeMs: 300 }])
-assert.equal(oomRes[0].status, 'fuel_exhausted')
-assert.equal(oomRes[0].totalFuel, 500)
-assert.deepEqual(engine.getTopicState('counter'), { count: 40, version: 2 })
+// A command that runs out of fuel leaves the state as it was, and is still charged
+const [signed] = signDrafts(alice, [{
+  log: hexToBytes(genesis.logId), domain: 'app', at: 100, commands: [{ topic: 'counter', command: 'burn_gas', input: { by: 1 }, fuel: 500 }],
+}])
+const [burnt] = await engine.fold([{ entry: readEntry(signed), authority: allowAllOracle, authorityPosition: 1 }])
+assert.equal(burnt.status, 'fuel_exhausted')
+assert.equal(burnt.totalFuel, 500)
+assert.deepEqual(engine.getTopicState('counter'), { count: 4 })
 
 console.log(
   JSON.stringify(
@@ -246,12 +184,7 @@ console.log(
         unwrappedLockboxes: boot.unwrappedLockboxCount,
         privateNotesDecrypted: bobPrivateNotes.map(n => n.text),
       },
-      atomicUpgradeAndFuel: {
-        bindingAfterUpgrade: engine.getBinding('counter'),
-        stateAfterOomRollback: engine.getTopicState('counter'),
-        oomStatus: oomRes[0].status,
-        oomFuel: oomRes[0].totalFuel,
-      },
+      fuel: { state: engine.getTopicState('counter'), status: burnt.status, used: burnt.totalFuel },
     },
     null,
     2,

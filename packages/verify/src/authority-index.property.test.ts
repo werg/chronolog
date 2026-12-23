@@ -20,8 +20,8 @@ import {
   admitAs,
   AuthorityRoots,
   authorityRoot,
-  applyAuthorityFact,
-  createAuthorityFact,
+  applyAuthorityEntry,
+  createAuthorityEntry,
   createLogIdentity,
   deviceSubjectOf,
   evaluateAuthority,
@@ -154,9 +154,9 @@ describe('page-log authority: its root and its stored rows change by what a fact
                                         ? [{ relation: 'quorum', quorum: step.on ? { gated: ['govern'], threshold: 2, approvers: 'holders:admit' } : null }]
                                         : [{ relation: 'propose', nonce: sha(`nonce:${t}`), expiresAtMs: 900_000, assertions: admitAs(device, 'admin') }]
           t += 1
-          const fact = createAuthorityFact({ logId: genesis.logId, author: owner, authorTimeMs: t, assertions })
-          const res = applyAuthorityFact(genesis, regs, evaluateAuthority(genesis, regs), fact, t)
-          const again = applyAuthorityFact(genesis, loaded, evaluateAuthority(genesis, loaded), fact, t)
+          const fact = createAuthorityEntry({ logId: genesis.logId, author: owner, authorTimeMs: t, assertions })
+          const res = applyAuthorityEntry(genesis, regs, evaluateAuthority(genesis, regs), fact.said, t)
+          const again = applyAuthorityEntry(genesis, loaded, evaluateAuthority(genesis, loaded), fact.said, t)
           expect(again.ok ? 'ok' : again.code).toBe(res.ok ? 'ok' : res.code)
           if (!res.ok || !again.ok) continue
           for (const a of assertions) if (a.relation === 'group_epoch') epochs.set(g, a.epoch)

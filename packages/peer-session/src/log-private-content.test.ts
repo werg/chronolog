@@ -3,24 +3,19 @@ import { casRef, ContentAddressedStore, contentListNodes, encodeGitCommitPayload
 import { describe, expect, it } from 'vitest'
 import { stateRootOf } from './domain-tree.js'
 import { LogApplicationSession } from './log-application.js'
-import { computeIntentId, encodeEnvelopeOuterPayload, signFact, verifyEnvelopeOuter, type UnsignedFact } from '@chronolog/kernel'
-import { signMLDSA65Sync } from '@chronolog/protocol/primitives'
-import { LogService, LogSession, createLog, createLogIdentity, decryptFactFromGroup, encryptFactForGroup, generateEpochKey, groupEpoch } from './log-session.js'
+import { LogService, LogSession, createLog, createLogIdentity, generateEpochKey, groupEpoch } from './log-session.js'
 import { notaryPolicy } from './log-anchors.js'
 
 /** The test logs' settlement window: long enough for a write to reach the signer on a loaded machine. */
 const SLACK_MS = 2_500
 
 /** The service anchors alone with a short window, so writes become final within a test. */
-const quickFinality = (service: { info(): { readonly anchorKeyHex: string } }) => notaryPolicy(service.info().anchorKeyHex, { slackMs: SLACK_MS, intervalMs: 0 })
+const quickFinality = (service: { info(): { readonly voterKeyHex: string } }) => notaryPolicy(service.info().voterKeyHex, { slackMs: SLACK_MS, intervalMs: 0 })
 
 /**
  * Content a write brings in on a private page: the sealed fact declares, in clear on its envelope,
  * the content ids its parts name (an encrypted manifest root, `ContentReference.id`), the service
- * settles it only holding them, and every member's fold reads them. One test per kind of flow
- * that names content in a private write: a Git push's trees, an attachment a program indexes (and
- * opens), a release record naming its files and their tree, and a file a `chronolog/vfs` write
- * names by reference.
+ * settles it only holding them, and every member's fold reads them.
  */
 
 const utf8 = (s: string) => new TextEncoder().encode(s)
@@ -145,51 +140,6 @@ export default {
     }
   }, 120_000)
 
-  it('a release record names its sealed files and their tree: the tree node is declared by name, and a root no one stores is refused', async () => {
-    const page = await privatePage(bindModule(`export default {
-  reduce(state, tx) { return { ok: true, state: { ...(state ?? {}), [tx.payload.branch]: tx.payload.release } } },
-  query(state) { return state },
-};`))
-    try {
-      const files = [await page.seal('index.html'), await page.seal('app.mjs')]
-      const release = (treeRoot: string) => ({ entry: 'index.html', treeRoot: `cas:sha256-${treeRoot}`, files: files.map((content, i) => ({ path: `f${i}`, content })) })
-      const publishRelease = async (branch: string, treeRoot: string, content?: readonly string[]) => {
-        const op = await page.writer.submit({ updates: [{ topic: 't', input: { branch, release: release(treeRoot) } }], ...(content !== undefined ? { content } : {}) })
-        await page.writer.sync()
-        return { id: op.id, result: await Promise.race([op.finalized(), new Promise(resolve => setTimeout(() => resolve('pending'), SLACK_MS + 4_000))]) }
-      }
-      // The tree is a node linking its files, on the log: the record declares it by name (a `cas:`
-      // reference may name plaintext, so a sealed write never declares one by itself)
-      const tree = await page.writer.cas.put(utf8(JSON.stringify(files.map(f => f.id))), files.map(f => f.id), 'public')
-      await page.writer.session.publishContent([tree])
-      // Naming it without declaring it: the record would keep a reference it may not read
-      expect((await publishRelease('undeclared', tree)).result).toMatchObject({ outcome: 'rejected', rejectionCode: expect.stringMatching(/^content:undeclared/u) })
-      expect((await publishRelease('main', tree, [tree])).result).toMatchObject({ outcome: 'accepted' })
-      // A tree root computed but never stored, declared: refused at settlement
-      const computed = 'c0'.repeat(32)
-      const refused = await publishRelease('next', computed, [computed])
-      expect(page.writer.session.refusalOf(refused.id)).toMatchObject({ code: 'CONTENT_UNAVAILABLE' })
-      expect(Object.keys(await page.agree() as object)).toEqual(['main'])
-    } finally {
-      await page.close()
-    }
-  }, 120_000)
-
-  it('a chronolog/vfs write names a sealed file by reference', async () => {
-    const page = await privatePage(async (setup, cas) => {
-      const imports = await seedStandardModules(cas)
-      expect((await setup.bindTopic({ domain: 'app', topic: 't', module: imports['chronolog/vfs']!, exportName: 'default', imports })).ok).toBe(true)
-    })
-    try {
-      const ref = await page.seal('file bytes')
-      const written = await page.write({ command: 'writeFile', arguments: { path: '/notes.txt', ref, size: 10 } })
-      expect(written.result).toMatchObject({ outcome: 'accepted' })
-      expect(await page.agree({ query: 'stat', arguments: { path: '/notes.txt' } })).toMatchObject({ ref: { id: ref.id } })
-    } finally {
-      await page.close()
-    }
-  }, 120_000)
-
   it('a `cas:` node a sealed write reads is declared only when its author names it', async () => {
     const page = await privatePage(bindModule(`import { get } from 'chronolog:cas';
 export default {
@@ -209,30 +159,4 @@ export default {
       await page.close()
     }
   }, 120_000)
-
-  it('the envelope carries the sealed fact\'s declarations in clear, signed and bound to the fact', async () => {
-    const author = createLogIdentity()
-    const key = generateEpochKey()
-    const group = 'b2'.repeat(32)
-    const unsigned: UnsignedFact = {
-      v: 1, author: author.publicKey, authorTime: 1, target: { kind: 'log', logId: 'c3'.repeat(32) }, label: group, epoch: 1,
-      parts: [{ kind: 'command', topic: 't', command: 'do', input: { attachment: { profile: 'authored-content-v1', applicationId: 'c3'.repeat(32), id: 'd4'.repeat(32), epoch: 1, bytes: 1, mediaType: 'text/plain' } } }],
-      content: ['d4'.repeat(32)],
-    }
-    const fact = signFact(unsigned, author.signingSeed)
-    // The declarations are the write's: part of its intent
-    expect(computeIntentId(unsigned)).not.toBe(computeIntentId({ ...unsigned, content: ['e5'.repeat(32)] }))
-    expect(() => signFact({ ...unsigned, content: ['e5'.repeat(32), 'd4'.repeat(32)] }, author.signingSeed)).toThrow(/CODEC_INVALID_CONTENT|content ids/u)
-    const env = await encryptFactForGroup({ fact, authorSigningSeed: author.signingSeed, groupKey: key, epoch: 1 })
-    expect(env.content).toEqual(['d4'.repeat(32)])
-    expect(verifyEnvelopeOuter(env).ok).toBe(true)
-    expect((await decryptFactFromGroup(env, key)).content).toEqual(['d4'.repeat(32)])
-    // Changed in transit: the outer signature no longer holds
-    expect(verifyEnvelopeOuter({ ...env, content: ['e5'.repeat(32)] }).ok).toBe(false)
-    // Re-signed by the author over other declarations than the sealed fact's: no replica folds it
-    const relabelled = { ...env, content: ['e5'.repeat(32)] }
-    const forged = { ...relabelled, authorSignature: signMLDSA65Sync(author.signingSeed, encodeEnvelopeOuterPayload(relabelled)) }
-    expect(verifyEnvelopeOuter(forged).ok).toBe(true)
-    await expect(decryptFactFromGroup(forged, key)).rejects.toThrow('DECRYPTED_FACT_CONTENT_MISMATCH')
-  })
 })

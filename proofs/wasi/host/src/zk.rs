@@ -8,7 +8,7 @@ use std::path::Path;
 use std::time::Instant;
 
 #[allow(dead_code)]
-#[path = "../../../common/profile.rs"]
+#[path = "../../verifier/src/profile.rs"]
 mod profile;
 
 /// Smallest segment size that fits the guests' working set; small segments keep proving
@@ -57,9 +57,14 @@ fn guest_input(request: &str, target: &Target) -> Result<Vec<u8>, String> {
     }
 }
 
+/// What the guest reads: the length, then the input.
+fn framed(input: &[u8]) -> Vec<u8> {
+    [&(input.len() as u32).to_le_bytes(), input].concat()
+}
+
 fn env_for(input: &[u8], po2: Option<u32>) -> Result<ExecutorEnv<'static>, String> {
     let mut builder = ExecutorEnv::builder();
-    builder.write_slice(&[input.len() as u32]).write_slice(input);
+    builder.write_slice(&framed(input));
     if let Some(po2) = po2 {
         builder.segment_limit_po2(po2);
     }
@@ -78,7 +83,7 @@ pub fn verify_receipt(receipt: &Receipt, image: Digest, journal: &[u8]) -> Resul
     if receipt.journal.bytes != journal {
         return Err("RECEIPT_JOURNAL_MISMATCH".into());
     }
-    receipt.verify_with_context(&profile::context(profile::RECURSION_ROOT), image).map_err(|e| format!("RECEIPT_INVALID: {e}"))
+    receipt.verify_with_context(&profile::context(), image).map_err(|e| format!("RECEIPT_INVALID: {e}"))
 }
 
 /// The native reference run of the same request: the output to disclose, and a cross-check
@@ -141,18 +146,32 @@ pub fn command(cmd: &str, args: &[String]) -> Result<(), String> {
             );
             Ok(())
         }
+        "witness" if args.len() >= 2 => {
+            let target = target(args)?;
+            let out = Path::new(&args[1]);
+            std::fs::create_dir_all(out).map_err(|e| e.to_string())?;
+            std::fs::write(out.join("guest.bin"), &target.elf).map_err(|e| e.to_string())?;
+            std::fs::write(out.join("guest.input"), framed(&guest_input(&args[0], &target)?)).map_err(|e| e.to_string())?;
+            println!("{}", target.image);
+            Ok(())
+        }
         "prove" if args.len() >= 2 => {
             let target = target(args)?;
             let input = guest_input(&args[0], &target)?;
             let out = Path::new(&args[1]);
             std::fs::create_dir_all(out).map_err(|e| e.to_string())?;
             let po2 = flag(args, "--po2").map(|p| p.parse().map_err(|_| "--po2")).transpose()?.unwrap_or(DEFAULT_PO2);
-            let started = Instant::now();
-            let info = default_prover().prove_with_opts(env_for(&input, Some(po2))?, &target.elf, &ProverOpts::succinct()).map_err(|e| format!("PROVE: {e}"))?;
-            let prove_ms = started.elapsed().as_millis();
-            let journal = info.receipt.journal.bytes.clone();
-            verify_receipt(&info.receipt, target.image, &journal)?;
-            let receipt = bincode::serialize(&info.receipt).map_err(|e| e.to_string())?;
+            let (made, stats) = match flag(args, "--receipt") {
+                Some(path) => (bincode::deserialize::<Receipt>(&std::fs::read(path).map_err(|e| format!("{path}: {e}"))?).map_err(|e| e.to_string())?, None),
+                None => {
+                    let started = Instant::now();
+                    let info = default_prover().prove_with_opts(env_for(&input, Some(po2))?, &target.elf, &ProverOpts::succinct()).map_err(|e| format!("PROVE: {e}"))?;
+                    (info.receipt, Some((info.stats, started.elapsed().as_millis())))
+                }
+            };
+            let journal = made.journal.bytes.clone();
+            verify_receipt(&made, target.image, &journal)?;
+            let receipt = bincode::serialize(&made).map_err(|e| e.to_string())?;
             std::fs::write(out.join("receipt.bin"), &receipt).map_err(|e| e.to_string())?;
             std::fs::write(out.join("journal.json"), &journal).map_err(|e| e.to_string())?;
             let native = native_reference(&args[0], &journal)?;
@@ -172,17 +191,20 @@ pub fn command(cmd: &str, args: &[String]) -> Result<(), String> {
                 });
             }
             std::fs::write(out.join("proof.json"), serde_json::to_string(&proof).unwrap() + "\n").map_err(|e| e.to_string())?;
-            let stats = serde_json::json!({
+            let mut document = serde_json::json!({
                 "engine": if target.jet.is_some() { "jet" } else { "reference" },
                 "imageId": target.image.to_string(),
-                "segments": info.stats.segments,
-                "userCycles": info.stats.user_cycles,
-                "totalCycles": info.stats.total_cycles,
-                "pagingCycles": info.stats.paging_cycles,
-                "segmentPo2": po2,
-                "proveMs": prove_ms,
                 "receiptBytes": receipt.len(),
             });
+            if let Some((stats, prove_ms)) = stats {
+                document["segments"] = stats.segments.into();
+                document["userCycles"] = stats.user_cycles.into();
+                document["totalCycles"] = stats.total_cycles.into();
+                document["pagingCycles"] = stats.paging_cycles.into();
+                document["segmentPo2"] = po2.into();
+                document["proveMs"] = (prove_ms as u64).into();
+            }
+            let stats = document;
             std::fs::write(out.join("stats.json"), serde_json::to_string_pretty(&stats).unwrap() + "\n").map_err(|e| e.to_string())?;
             println!("{stats}");
             Ok(())

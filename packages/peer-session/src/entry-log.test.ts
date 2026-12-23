@@ -1,19 +1,26 @@
-import { authorId, bytesToHex, hexToBytes } from '@chronolog/canonical'
+import { principalIdSync, bytesToHex, hexToBytes, KEY_SCHEME } from '@chronolog/canonical'
 import { encodeEntry, encodeSentEntry, entryContents, entryCopy, entryId, entryRoot, sealEntries, type EntryHead, type EntryPart } from '@chronolog/kernel'
 import { MemoryBytesStore, type BytesStore } from '@chronolog/records'
 import { describe, expect, it, onTestFinished } from 'vitest'
 import { sealFor, votedOn, votesDomain } from './entry-log.js'
+import type { GivenEntry } from './log-session-types.js'
+import { notaryPolicy } from './log-anchors.js'
 import { AUTHORITY_DOMAIN, LogService, LogSession, admitPrincipal, createLog, createLogIdentity, generateEpochKey, groupEpoch, reconcilePeerSessions, type LogPrincipalIdentity, type LogServiceApi } from './index.js'
 
 const T0 = 1_000_000, GROUP = 'ab'.repeat(32)
+const given = (entry: Uint8Array, by: LogPrincipalIdentity): GivenEntry => ({ entry, keys: [[KEY_SCHEME, by.publicKey]] })
 const said = (text: string): EntryPart[] => [['request', text]]
 
-/** A log with a public domain `app` and a private one `team`; `a` made it, and those with the role `admin` sign beside them. */
-async function log() {
+/**
+ * A log with a public domain `app` and a private one `team`; `a` made it. A notary that is away closes it, so no session
+ * votes by itself; `a`, and `b` where `both`, are on the list `roots` and so may.
+ */
+async function log({ both = false } = {}) {
   const a = createLogIdentity(), b = createLogIdentity(), clock = { t: T0 }, now = () => clock.t, key = generateEpochKey()
-  const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore(), now, autoAnchor: false })
+  const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore(), now, autoVote: false })
   const genesis = await createLog(host, {
-    creator: a, createdAtMs: T0, finality: { signers: { roles: ['owner', 'admin'] }, slackMs: 1_000, intervalMs: 0 },
+    creator: a, createdAtMs: T0, finality: notaryPolicy(host.identity.publicKeyHex, { slackMs: 1_000, intervalMs: 0 }),
+    signers: { roots: { keys: [a.id, ...both ? [b.id] : []], quorum: 'any' } },
     domains: [{ domain: 'app', isDefaultDomain: true, topics: ['t'] }, { domain: 'team', topics: ['p'], privacy: { content: { group: GROUP } } }],
     initialGroups: [groupEpoch(GROUP, key)],
   })
@@ -29,7 +36,7 @@ async function log() {
   const admit = async (who: LogPrincipalIdentity, role: string) => { clock.t += 5; await admitPrincipal(host, genesis.logId, { admitter: a, principalHex: who.publicKeyHex, role }) }
   /** A vote on `domain`, sealed under `epoch` where one is given. */
   const vote = async (who: LogPrincipalIdentity, domain: string, text: string, sealed?: { readonly epoch: number; readonly key: Uint8Array }) => {
-    const head: EntryHead = { log: hexToBytes(genesis.logId), domain: votesDomain(domain), by: authorId('ml-dsa-65', who.publicKey), at: clock.t }
+    const head: EntryHead = { log: hexToBytes(genesis.logId), domain: votesDomain(domain), by: principalIdSync(who.publicKey), at: clock.t }
     const seed = crypto.getRandomValues(new Uint8Array(32)), parts = said(text), root = entryRoot(seed, parts), id = entryId(head, root)
     const sealing = sealed === undefined ? null : await sealFor(GROUP, sealed.epoch, sealed.key, entryContents(seed, parts), id)
     const [seal] = sealEntries([entryCopy(id, sealing)], who.signingSeed)
@@ -49,7 +56,7 @@ describe('votes as entries in a page log', () => {
   })
 
   it('goes from one device over the service to another, and is there after both open again', async () => {
-    const l = await log(), store = new MemoryBytesStore(), otherStore = new MemoryBytesStore()
+    const l = await log({ both: true }), store = new MemoryBytesStore(), otherStore = new MemoryBytesStore()
     await l.admit(l.b, 'admin')
     const a = await l.open(l.a, { store }), b = await l.open(l.b, { store: otherStore })
     const heard: string[] = []
@@ -125,38 +132,38 @@ describe('votes as entries in a page log', () => {
     expect(l.texts(b, 'team')).toEqual(['secret'])
   })
 
-  it('takes nothing with a wrong signature, from another log or domain, or open in a private domain', async () => {
+  it('takes nothing with a wrong signature or from another log or domain; whoever cannot read a private one votes openly there', async () => {
     const l = await log(), a = await l.open(l.a)
     const good = await l.vote(l.a, 'app', 'good'), forged = good.bytes.slice()
     forged[forged.length - 10]! ^= 1
     const wrong = [forged, new Uint8Array([1, 2, 3]), (await l.vote(l.a, 'team', 'elsewhere', { epoch: 1, key: l.key })).bytes]
     expect(await a.ingestPeerVotes('app', [...wrong, good.bytes])).toMatchObject({ rejected: 3, added: [expect.any(String)] })
-    expect(await a.ingestPeerVotes('team', [(await l.vote(l.a, 'team', 'in the open')).bytes])).toMatchObject({ rejected: 1, added: [] })
+    expect(await a.ingestPeerVotes('team', [(await l.vote(l.a, 'team', 'in the open')).bytes])).toMatchObject({ rejected: 0, added: [expect.any(String)] })
     const own = (await l.vote(l.a, 'app', 'never signed')).bytes
     own[own.length - 10]! ^= 1
     await expect(a.giveVote('app', own)).rejects.toThrow('ENTRY_NOT_TAKEN')
     const results = await l.host.submitEntries(l.genesis.logId, { domain: votesDomain('app'), items: [
-      { entry: forged, key: l.a.publicKey }, { entry: good.bytes, key: l.b.publicKey }, { entry: (await l.vote(l.b, 'app', 'no signer')).bytes, key: l.b.publicKey }, { entry: good.bytes, key: l.a.publicKey }, { entry: good.bytes, key: l.a.publicKey },
+      given(forged, l.a), given(good.bytes, l.b), given((await l.vote(l.b, 'app', 'no signer')).bytes, l.b), given(good.bytes, l.a), given(good.bytes, l.a),
     ] })
     expect(results.map(r => r.ok ? 'ok' : r.code)).toEqual(['INVALID_SIGNATURE', 'INVALID_SIGNATURE', 'UNAUTHORIZED', 'ok', 'ok'])
     expect(await l.atService()).toHaveLength(1)
   })
 
   it('waits for the author to be known, also after a start, and counts then', async () => {
-    const l = await log(), store = new MemoryBytesStore(), a = await l.open(l.a, { store })
+    const l = await log({ both: true }), store = new MemoryBytesStore(), a = await l.open(l.a, { store })
     a.setOnline(false)
     await l.admit(l.b, 'admin')
     const vote = await l.vote(l.b, 'app', 'early')
     // A digest leaves the signature out: one with a false signature came first
     const forged = vote.bytes.slice()
     forged[forged.length - 10]! ^= 1
-    expect(await a.ingestPeerVotes('app', [forged])).toEqual({ accepted: [], added: [], rejected: 0 })
+    expect(await a.ingestPeerVotes('app', [forged])).toMatchObject({ accepted: [], added: [], rejected: 0 })
     expect(l.texts(a, 'app')).toEqual([])
     await a.close()
     const again = await LogSession.open({ logId: l.genesis.logId, identity: l.a, host: l.host, store, domains: l.genesis.domains, now: () => l.clock.t })
     onTestFinished(() => again.close())
     expect(l.texts(again, 'app')).toEqual([])
-    expect((await l.host.submitEntries(l.genesis.logId, { domain: votesDomain('app'), items: [{ entry: vote.bytes, key: l.b.publicKey }] }))[0]!.ok).toBe(true)
+    expect((await l.host.submitEntries(l.genesis.logId, { domain: votesDomain('app'), items: [given(vote.bytes, l.b)] }))[0]!.ok).toBe(true)
     await again.syncWithHost()
     expect(l.texts(again, 'app')).toEqual(['early'])
   })

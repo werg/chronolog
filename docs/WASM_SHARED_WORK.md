@@ -117,18 +117,9 @@ reserve fails the transition; it does not mint a partial continuation.
 
 ## Evidence and authority
 
-The [Layer 3 tests](../packages/verify/src/continuation-work.test.ts) exercise
-shared-cap exhaustion across kernel/user/host calls, lifetime versus renewable
-caps, restoration overhead, alias isolation, policy substitution, malformed
-accounting, task limits and counter exhaustion. Generated work traces preserve
-the same cumulative guest/host work and task scheduling state under varying
-machine pause schedules, including fresh meter reconstruction at each boundary.
-
 The bounded [TLA+ model](../specs/tla/ContinuationWork.tla) checks aggregate
 accounting across instance switches and task-slice conservation across pauses.
-Its [test](../packages/verify/src/tla-specs.test.ts) also refutes
-mutations that refill the hard cap per instance or refill a task slice at a
-machine checkpoint. This is a finite abstraction of accounting, not an unbounded
+This is a finite abstraction of accounting, not an unbounded
 proof of the compiler, Linux scheduler or complete host implementation.
 
 None of these checks proves that received machine state has legitimate ancestry

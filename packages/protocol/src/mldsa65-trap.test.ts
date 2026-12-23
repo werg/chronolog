@@ -1,3 +1,4 @@
+import { unpack } from '@chronolog/canonical'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
 /** Unsigned LEB128 (section and vector sizes). */
@@ -21,13 +22,13 @@ const ONCE = [0x23, 0x00, 0x04, 0x40, 0x00, 0x0b, 0x41, 0x01, 0x24, 0x00, 0x41, 
 const DEEP = (self: number): number[] => [0x10, self]
 
 /**
- * A stand-in for mldsa65.wasm with the verifier ABI and this code for `verify_end` and `verify_mu`. io at 0, chunk at 16384, `pages` of memory.
+ * A stand-in for mldsa65.wasm with the verifier ABI and this code for `verify_end`. io at 0, chunk at 16384, `pages` of memory.
  */
 function standIn(code: (self: number) => number[], pages = 2): WebAssembly.Module {
   const functions: [string, 0 | 1, number[]][] = [
     ['io_ptr', 0, [0x41, 0x00]], ['chunk_ptr', 0, [0x41, 0x80, 0x80, 0x01]],
     ['verify_begin', 1, [0x41, 0x01]], ['absorb', 1, [0x41, 0x01]],
-    ['verify_end', 0, code(4)], ['verify_mu', 0, code(5)], ['key_expansions', 0, [0x41, 0x00]],
+    ['verify_end', 0, code(4)], ['key_expansions', 0, [0x41, 0x00]],
   ]
   const bytes = [
     0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00,
@@ -51,7 +52,7 @@ const key = new Uint8Array(1952), signature = new Uint8Array(3309), message = ne
 /** The checks over this module, freshly loaded: one page has one module for good. */
 async function checks(module: WebAssembly.Module) {
   const { installMLDSA65Module } = await import('./mldsa65.js')
-  const { verifyMLDSA65MuSync, verifyMLDSA65Sync } = await import('./primitives.js')
+  const { verifyMLDSA65Sync } = await import('./primitives.js')
   const { HostFaultError } = await import('./errors.js')
   const { wasmCompileCounters, resetWasmCompileCounters } = await import('@chronolog/canonical')
   installMLDSA65Module(module)
@@ -60,7 +61,6 @@ async function checks(module: WebAssembly.Module) {
     HostFaultError,
     instances: () => wasmCompileCounters.instantiations,
     plain: (m = message) => verifyMLDSA65Sync(key, m, signature),
-    mu: () => verifyMLDSA65MuSync(key, new Uint8Array(64), signature),
   }
 }
 
@@ -75,7 +75,6 @@ describe('ML-DSA-65: a check that the module does not finish', () => {
     // Every device comes to the same, so the answer is remembered as any other
     expect(c.plain()).toBe(false)
     expect(c.instances()).toBe(2)
-    expect(c.mu()).toBe(false)
   })
 
   it('checks again on a fresh instance if the one at hand is damaged', async () => {
@@ -84,14 +83,12 @@ describe('ML-DSA-65: a check that the module does not finish', () => {
     expect(c.instances()).toBe(1)
     expect(c.plain(new TextEncoder().encode('another'))).toBe(true)
     expect(c.instances()).toBe(2)
-    expect(c.mu()).toBe(true)
   })
 
   it('says that this device failed if its stack is full, and does not remember it', async () => {
     const c = await checks(standIn(self => DEEP(self)))
     expect(() => c.plain()).toThrow(c.HostFaultError)
     expect(() => c.plain()).toThrow(c.HostFaultError)
-    expect(() => c.mu()).toThrow(c.HostFaultError)
   })
 
   it('says that this device failed if there is no memory for the module', async () => {
@@ -105,8 +102,8 @@ describe('ML-DSA-65: a check that the module does not finish', () => {
 
 describe('ML-DSA-65: the module itself', () => {
   it('has all its memory from the start', async () => {
-    const { MLDSA65_WASM_BASE64 } = await import('./mldsa65-wasm.js')
-    const { exports } = new WebAssembly.Instance(new WebAssembly.Module(Uint8Array.from(atob(MLDSA65_WASM_BASE64), c => c.charCodeAt(0))))
+    const { MLDSA65_WASM } = await import('./mldsa65-wasm.js')
+    const { exports } = new WebAssembly.Instance(new WebAssembly.Module(unpack(MLDSA65_WASM)))
     const memory = exports['memory'] as WebAssembly.Memory
     expect(memory.buffer.byteLength).toBe(9 * 1024 * 1024)
     expect(() => memory.grow(1)).toThrow(RangeError)

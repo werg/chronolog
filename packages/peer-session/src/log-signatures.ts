@@ -13,32 +13,6 @@ export function logTimeKey(ms: number): string {
   return String(ms).padStart(15, '0')
 }
 
-/** A checkpoint of a domain's final state through `throughMs` (the final cut), signed by its publisher. */
-export interface LogCheckpointClaim {
-  readonly v: 1
-  readonly logId: string
-  readonly domain: string
-  readonly throughMs: number
-  readonly stateRoot: string
-  readonly signer: Uint8Array
-  readonly signature: Uint8Array
-}
-type CheckpointBody = Omit<LogCheckpointClaim, 'v' | 'signer' | 'signature'>
-
-function checkpointBytes(body: CheckpointBody): Uint8Array {
-  logTimeKey(body.throughMs)
-  return concatBytes(utf8('chronolog/log-checkpoint/v1'), encodeKernelCbor([body.logId, body.domain, body.throughMs, body.stateRoot]))
-}
-export function signCheckpointClaim(signer: Signer, body: CheckpointBody): LogCheckpointClaim {
-  return { ...body, v: 1, signer: signer.publicKey, signature: signMLDSA65Sync(signer.signingSeed, checkpointBytes(body)) }
-}
-export function verifyCheckpointClaim(claim: LogCheckpointClaim): boolean {
-  try { return claim.v === 1 && verifyMLDSA65Sync(claim.signer, checkpointBytes(claim), claim.signature) } catch (error) {
-    throwHostFault(error)
-    return false
-  }
-}
-
 // ---------------------------------------------------------------------------
 // ExportedViewCut: unified M-of-N rotatable quorum + anchored release observations
 // ---------------------------------------------------------------------------
@@ -82,7 +56,7 @@ export interface ExportedViewCutObservationAuth {
   /** CAS ref of the `chronolog-release-observation/v1` certificate. */
   readonly certificateRef: string
   readonly profile: 'release-replay/v1'
-  /** CAS ref of the `chronolog-finality-certificate/v2` proving complete finalized coverage. */
+  /** CAS ref of the `chronolog-finality-certificate/v3` proving complete finalized coverage. */
   readonly finalityCertRef: string
   /** CAS ref of the pinned pure projection program (`chronolog/release-channel`). */
   readonly projectionProgramRef: string

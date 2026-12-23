@@ -4,8 +4,8 @@
 //! verifiers replay. Built by `tools/build-finality-verifiers.mjs`, which records the source and
 //! artifact hashes in `packages/peer-session/wasm/finality-verifiers.manifest.json`.
 //!
-//! This build is `chronolog/finality/anchor-quorum`. Its TypeScript jet is `decideDomain`
-//! (`packages/peer-session/src/log-anchors.ts`); the two must agree decision for decision and byte
+//! This build is `chronolog/finality/anchor-quorum`. Its TypeScript jet is `decideVotes`
+//! (`packages/peer-session/src/vote-decision.ts`); the two must agree decision for decision and byte
 //! for byte on the verifier state (`finality-differential.test.ts`).
 //!
 //! ## ABI (the pinned-wasm byte ABI)
@@ -39,27 +39,30 @@
 //! ```
 //!
 //! ## anchor-quorum
-//! State: `u8 1, i64 cut, u32 n, n * ([32] signer, u32 forkedAt (u32::MAX: none), u32 k,
-//! k * (i64 atMs, u32 c, c * ([32] id, u8 hasTime, [i64 t])))`, signers ascending.
+//! State: `u8 1, i64 cut, u32 n, n * ([32] voter, i64 until (i64::MAX: no lie), u32 k,
+//! k * (i64 at, i64 closed (i64::MIN: nothing yet), u32 c, c * ([32] id, u8 hasTime, [i64 t])))`,
+//! voters ascending. Votes dated from `until` on don't count.
 //!
-//! Evidence: `u8 kind (0 statement, 1 fork), [32] signer, u32 seq` then, for a statement,
-//! `i64 atMs, u32 c, covers`. The runtime links statements and finds forks (`AnchorBook`); a
-//! statement extends a chain only at its next seq, and a fork only moves earlier.
+//! Evidence: `u8 kind (0 vote, 1 fork), [32] voter, i64 at` then, for a vote, `u32 place, i64 closed,
+//! u32 c, listings`. The runtime links votes and finds forks (`VoteBook`); a vote extends a chain only
+//! at its next place and with a later date, and a fork only moves earlier. What a voter has closed
+//! never goes back.
 //!
-//! Context: `u8 quorumKind (0 number, 1 majority, 2 all, 3 any), u64 quorum, u64 equivocators
-//! (u64::MAX: none declared), i64 slackMs, i64 signersKnownThrough, u8 selfDetermined, i64 floor
-//! (i64::MIN: none), i64 genesisMs (i64::MIN: none), u32 s, s * (i64 from, u32 n, n * ([32] signer,
-//! u64 weight))`. A weight is positive, and a segment's weights sum below 2^64.
+//! Context: `i64 signersKnownThrough, u8 selfDetermined, i64 floor (i64::MIN: none), i64 genesisMs
+//! (i64::MIN: none), u32 s, s * (i64 from, u64 accepts, u64 refuses, u32 n, n * ([32] voter, u64
+//! weight))`. The voters are those whose votes count; one that was stopped is left out, and still
+//! reckoned with in `accepts` and `refuses`. These and the weights are positive, and a segment's
+//! weights sum below 2^64.
 //!
-//! Rules (docs/FINALITY.md, `decideDomain`): with `W` the weight of the fact's segment, accept once
-//! the accepting signers weigh `q`; refuse once the vetoing ones weigh `W - q + 1 + e`, `e` the
-//! declared equivocating weight capped at `q - 1`; the cut passes a time once signers weighing the
-//! refusal quorum closed its window; a fact dated before the
-//! genesis is refused (`before_genesis`) whatever its votes. The cut blocks on held facts not
-//! decided and on listed entries not held and not refused (an entry listed with a hidden time:
-//! past the times at which it is refused whatever its time), never passes the ceiling, where the
-//! refusal quorum sealed or where the signer sets are known, and ratchets on the state's cut. The
-//! held facts outside the proposal are decided already: their listings block nothing.
+//! Rules (docs/FINALITY.md, `decideVotes`): accept a fact once voters of its segment weighing
+//! `accepts` listed it, in votes dated no earlier than the fact; refuse it once those weighing `refuses` closed its time without it; the cut
+//! passes a time once voters weighing `refuses` closed it, and everything through the floor is
+//! settled; a fact dated before the genesis is refused (`before_genesis`) whatever its votes. The
+//! cut blocks on held facts not decided and on listed entries not held and not refused (an entry
+//! listed with a hidden time: past the times at which it is refused whatever its time), never passes
+//! the ceiling, where the refusal quorum sealed or where the signer sets are known, and ratchets on
+//! the state's cut. The held facts outside the proposal are decided already: their listings block
+//! nothing.
 
 #![allow(clippy::missing_safety_doc)]
 
@@ -265,33 +268,42 @@ pub fn write_output(state: &[u8], decision: Option<&Decision>) -> Vec<u8> {
 
 // --- anchor-quorum: state ---
 
-pub type Cover = (Id, Option<i64>);
+pub type Listing = (Id, Option<i64>);
 
 pub struct Chain {
-    pub at_ms: Vec<i64>,
-    pub covers: Vec<Vec<Cover>>,
-    /// First seq listing each id, with the listed time.
-    pub listed: BTreeMap<Id, (u32, Option<i64>)>,
-    pub forked_at: Option<u32>,
+    /// The date of each vote. They go up.
+    pub dates: Vec<i64>,
+    /// Through which time the voter had closed with each vote.
+    pub closed: Vec<i64>,
+    pub lists: Vec<Vec<Listing>>,
+    /// The places of the votes that list each id, with the listed time.
+    pub listed: BTreeMap<Id, Vec<(u32, Option<i64>)>>,
+    /// Votes dated from here on don't count: the voter lied.
+    pub until: i64,
+}
+
+/// The first of the first `n` values that is `at` or more (they never go down), or `n`.
+fn first_from(values: &[i64], n: usize, at: i64) -> usize {
+    values[..n].partition_point(|v| *v < at)
 }
 
 impl Chain {
     fn new() -> Self {
-        Chain { at_ms: Vec::new(), covers: Vec::new(), listed: BTreeMap::new(), forked_at: None }
+        Chain { dates: Vec::new(), closed: Vec::new(), lists: Vec::new(), listed: BTreeMap::new(), until: POS }
     }
+    /// How many votes count.
     fn usable(&self) -> usize {
-        match self.forked_at {
-            None => self.at_ms.len(),
-            Some(f) => core::cmp::min(f as usize, self.at_ms.len()),
-        }
+        first_from(&self.dates, self.dates.len(), self.until)
     }
-    fn push(&mut self, at_ms: i64, covers: Vec<Cover>) {
-        let seq = self.at_ms.len() as u32;
-        for (id, t) in covers.iter() {
-            self.listed.entry(*id).or_insert((seq, *t));
+    fn push(&mut self, at: i64, closed: i64, lists: Vec<Listing>) {
+        let place = self.closed.len() as u32;
+        for (id, t) in lists.iter() {
+            self.listed.entry(*id).or_default().push((place, *t));
         }
-        self.at_ms.push(at_ms);
-        self.covers.push(covers);
+        let before = self.closed.last().copied().unwrap_or(NEG);
+        self.dates.push(at);
+        self.closed.push(core::cmp::max(before, closed));
+        self.lists.push(lists);
     }
 }
 
@@ -300,9 +312,9 @@ pub struct AnchorState {
     pub chains: BTreeMap<Id, Chain>,
 }
 
-fn read_covers(r: &mut Reader) -> Vec<Cover> {
+fn read_lists(r: &mut Reader) -> Vec<Listing> {
     let c = r.count(33);
-    let mut covers = Vec::with_capacity(c);
+    let mut lists = Vec::with_capacity(c);
     for _ in 0..c {
         let id = r.id();
         let t = match r.u8() {
@@ -310,14 +322,14 @@ fn read_covers(r: &mut Reader) -> Vec<Cover> {
             1 => Some(r.i64()),
             _ => trap(),
         };
-        covers.push((id, t));
+        lists.push((id, t));
     }
-    covers
+    lists
 }
 
-fn write_covers(out: &mut Vec<u8>, covers: &[Cover]) {
-    put_len(out, covers.len());
-    for (id, t) in covers {
+fn write_lists(out: &mut Vec<u8>, lists: &[Listing]) {
+    put_len(out, lists.len());
+    for (id, t) in lists {
         out.extend_from_slice(id);
         match t {
             None => out.push(0),
@@ -340,7 +352,7 @@ impl AnchorState {
             trap()
         }
         state.cut = r.i64();
-        let n = r.count(40);
+        let n = r.count(44);
         let mut last: Option<Id> = None;
         for _ in 0..n {
             let signer = r.id();
@@ -350,14 +362,17 @@ impl AnchorState {
                 }
             }
             last = Some(signer);
-            let forked = r.u32();
             let mut chain = Chain::new();
-            chain.forked_at = if forked == u32::MAX { None } else { Some(forked) };
-            let k = r.count(12);
+            chain.until = r.i64();
+            let k = r.count(20);
             for _ in 0..k {
-                let at_ms = r.i64();
-                let covers = read_covers(&mut r);
-                chain.push(at_ms, covers);
+                let at = r.i64();
+                let closed = r.i64();
+                let lists = read_lists(&mut r);
+                if at <= chain.dates.last().copied().unwrap_or(NEG) {
+                    trap()
+                }
+                chain.push(at, closed, lists);
             }
             state.chains.insert(signer, chain);
         }
@@ -372,11 +387,12 @@ impl AnchorState {
         put_len(&mut out, self.chains.len());
         for (signer, chain) in self.chains.iter() {
             out.extend_from_slice(signer);
-            put_u32(&mut out, chain.forked_at.unwrap_or(u32::MAX));
-            put_len(&mut out, chain.at_ms.len());
-            for (at_ms, covers) in chain.at_ms.iter().zip(chain.covers.iter()) {
-                put_i64(&mut out, *at_ms);
-                write_covers(&mut out, covers);
+            put_i64(&mut out, chain.until);
+            put_len(&mut out, chain.closed.len());
+            for ((at, closed), lists) in chain.dates.iter().zip(chain.closed.iter()).zip(chain.lists.iter()) {
+                put_i64(&mut out, *at);
+                put_i64(&mut out, *closed);
+                write_lists(&mut out, lists);
             }
         }
         out
@@ -387,16 +403,17 @@ impl AnchorState {
         let mut r = Reader::new(evidence);
         let kind = r.u8();
         let signer = r.id();
-        let seq = r.u32();
+        let at = r.i64();
         match kind {
             0 => {
-                let at_ms = r.i64();
-                let covers = read_covers(&mut r);
+                let place = r.u32();
+                let closed = r.i64();
+                let lists = read_lists(&mut r);
                 r.done();
                 let chain = self.chains.entry(signer).or_insert_with(Chain::new);
-                if seq as usize == chain.at_ms.len() {
-                    chain.push(at_ms, covers);
-                } else if chain.at_ms.is_empty() && chain.forked_at.is_none() {
+                if place as usize == chain.closed.len() && at > chain.dates.last().copied().unwrap_or(NEG) {
+                    chain.push(at, closed, lists);
+                } else if chain.closed.is_empty() && chain.until == POS {
                     // Nothing was taken: no chain is left behind for this signer
                     self.chains.remove(&signer);
                 }
@@ -404,116 +421,94 @@ impl AnchorState {
             1 => {
                 r.done();
                 let chain = self.chains.entry(signer).or_insert_with(Chain::new);
-                match chain.forked_at {
-                    Some(f) if f <= seq => {}
-                    _ => chain.forked_at = Some(seq),
-                }
+                chain.until = core::cmp::min(chain.until, at);
             }
             _ => trap(),
         }
     }
 
-    pub fn latest(&self, signer: &Id) -> i64 {
-        match self.chains.get(signer) {
+    pub fn closed_through(&self, voter: &Id) -> i64 {
+        match self.chains.get(voter) {
             None => NEG,
             Some(c) => {
                 let n = c.usable();
                 if n == 0 {
                     NEG
                 } else {
-                    c.at_ms[n - 1]
+                    c.closed[n - 1]
                 }
             }
         }
     }
 
-    /// Through which author time `signer` vetoes `id` whatever time it carries (`AnchorBook.vetoesThrough`).
-    pub fn vetoes_through(&self, signer: &Id, id: &Id, slack: i64) -> i64 {
-        let c = match self.chains.get(signer) {
+    /// Through which author time from `from` on `voter` vetoes `id` at every one, whatever time it
+    /// carries (`Votes.vetoesThrough`).
+    pub fn vetoes_through(&self, voter: &Id, id: &Id, from: i64) -> i64 {
+        let c = match self.chains.get(voter) {
             None => return NEG,
             Some(c) => c,
         };
-        let length = c.usable();
-        if length == 0 {
+        let n = c.usable();
+        if n == 0 {
             return NEG;
         }
-        let before: isize = match c.listed.get(id) {
-            Some((seq, _)) if (*seq as usize) < length => *seq as isize - 1,
-            _ => length as isize - 1,
-        };
-        if before < 0 {
-            NEG
-        } else {
-            sub(c.at_ms[before as usize], slack)
+        let mut through = c.closed[n - 1];
+        for (place, t) in c.listed.get(id).map(|l| l.as_slice()).unwrap_or(&[]) {
+            let place = *place as usize;
+            if place >= n {
+                continue;
+            }
+            // It accepts from after what it had closed before, up to its own date
+            let after = if place == 0 { NEG } else { c.closed[place - 1] };
+            let date = c.dates[place];
+            let (blocks, last) = match t {
+                None => (after < date && date >= from, after),
+                Some(t) => (after < *t && *t <= date && *t >= from, sub(*t, 1)),
+            };
+            if blocks {
+                through = core::cmp::min(through, core::cmp::max(last, sub(from, 1)));
+            }
         }
+        through
     }
 
-    /// 1 accept, -1 veto, 0 none (see `AnchorChains.vote`).
-    pub fn vote(&self, signer: &Id, aliases: &[Id], t: i64, slack: i64) -> i8 {
-        let c = match self.chains.get(signer) {
+    /// 1 accept, -1 veto, 0 none (see `Votes.vote`).
+    pub fn vote(&self, voter: &Id, id: &Id, t: i64) -> i8 {
+        let c = match self.chains.get(voter) {
             None => return 0,
             Some(c) => c,
         };
-        let length = c.usable();
-        if length == 0 {
-            return 0;
-        }
-        let mut cover: Option<usize> = None;
-        for id in aliases {
-            if let Some((seq, lt)) = c.listed.get(id) {
-                let seq = *seq as usize;
-                if seq < length && (lt.is_none() || *lt == Some(t)) {
-                    cover = Some(match cover {
-                        None => seq,
-                        Some(c) => core::cmp::min(c, seq),
-                    });
-                }
-            }
-        }
-        let at = add(t, slack);
-        // The first usable seq dated at or after `at`
-        let (mut lo, mut hi) = (0usize, length);
-        while lo < hi {
-            let mid = (lo + hi) / 2;
-            if c.at_ms[mid] >= at {
-                hi = mid
-            } else {
-                lo = mid + 1
-            }
-        }
-        if lo >= length {
-            return if cover.is_some() { 1 } else { 0 };
-        }
-        match cover {
-            Some(c) if c <= lo => 1,
-            _ => -1,
+        let n = c.usable();
+        // The first place that closes `t`
+        let last = first_from(&c.closed, n, t);
+        let listed = c.listed.get(id).is_some_and(|l| l.iter().any(|(place, lt)| {
+            let place = *place as usize;
+            place < n && place <= last && (lt.is_none() || *lt == Some(t)) && c.dates[place] >= t
+        }));
+        if listed {
+            1
+        } else if last < n {
+            -1
+        } else {
+            0
         }
     }
 }
 
 // --- anchor-quorum: context and decision ---
 
-pub enum Quorum {
-    Number(u64),
-    Majority,
-    All,
-    Any,
-}
-
 pub struct Segment {
     pub from: i64,
+    /// The weight that accepts a fact.
+    pub accepts: u64,
+    /// The weight that refuses one, and that the cut needs.
+    pub refuses: u64,
     pub signers: Vec<Id>,
     /// Each signer's weight, in `signers` order.
     pub weights: Vec<u64>,
-    /// What the signers weigh together (`W`).
-    pub total: u64,
 }
 
 pub struct AnchorContext {
-    pub quorum: Quorum,
-    /// Declared tolerated equivocating weight (None: none declared).
-    pub equivocators: Option<u64>,
-    pub slack: i64,
     pub known_through: i64,
     pub self_determined: bool,
     pub floor: Option<i64>,
@@ -524,17 +519,6 @@ pub struct AnchorContext {
 impl AnchorContext {
     pub fn parse(bytes: &[u8]) -> Self {
         let mut r = Reader::new(bytes);
-        let kind = r.u8();
-        let number = r.u64();
-        let quorum = match kind {
-            0 if number >= 1 => Quorum::Number(number),
-            1 => Quorum::Majority,
-            2 => Quorum::All,
-            3 => Quorum::Any,
-            _ => trap(),
-        };
-        let equivocators = r.u64();
-        let slack = r.i64();
         let known_through = r.i64();
         let self_determined = match r.u8() {
             0 => false,
@@ -547,6 +531,11 @@ impl AnchorContext {
         let mut segments = Vec::with_capacity(s);
         for _ in 0..s {
             let from = r.i64();
+            let accepts = r.u64();
+            let refuses = r.u64();
+            if accepts == 0 || refuses == 0 {
+                trap()
+            }
             let n = r.count(40);
             let mut signers = Vec::with_capacity(n);
             let mut weights = Vec::with_capacity(n);
@@ -563,46 +552,16 @@ impl AnchorContext {
                 };
                 weights.push(weight);
             }
-            segments.push(Segment { from, signers, weights, total });
+            segments.push(Segment { from, accepts, refuses, signers, weights });
         }
         r.done();
         AnchorContext {
-            quorum,
-            equivocators: if equivocators == u64::MAX { None } else { Some(equivocators) },
-            slack,
             known_through,
             self_determined,
             floor: if floor == NEG { None } else { Some(floor) },
             genesis: if genesis == NEG { None } else { Some(genesis) },
             segments,
         }
-    }
-
-    /// `quorumOf`: the accepting weight among signers weighing `w`.
-    fn quorum_of(&self, w: u64) -> u64 {
-        if w == 0 {
-            return 1;
-        }
-        match self.quorum {
-            Quorum::All => w,
-            Quorum::Any => 1,
-            Quorum::Majority => w / 2 + 1,
-            Quorum::Number(q) => core::cmp::min(q, w),
-        }
-    }
-
-    /// `equivocatorsOf`: as declared, at most `q - 1`.
-    fn equivocators_of(&self, w: u64) -> u64 {
-        if w == 0 {
-            return 0;
-        }
-        let declared = self.equivocators.unwrap_or(0);
-        core::cmp::min(declared, self.quorum_of(w) - 1)
-    }
-
-    /// `refuseQuorumOf`: `w - q + 1 + e` (at most `w`, as `e < q`).
-    pub fn refuse_quorum_of(&self, w: u64) -> u64 {
-        w - self.quorum_of(w) + 1 + self.equivocators_of(w)
     }
 
     fn before_genesis(&self, t: i64) -> bool {
@@ -648,43 +607,33 @@ fn hidden_refused_through(state: &AnchorState, ctx: &AnchorContext, id: &Id) -> 
         None => NEG,
         Some(g) => sub(g, 1),
     };
-    let free = core::cmp::max(floor, genesis);
-    let mut through = NEG;
+    let mut through = core::cmp::max(floor, genesis);
     for (i, seg) in ctx.segments.iter().enumerate() {
         let end = if i + 1 < ctx.segments.len() { sub(ctx.segments[i + 1].from, 1) } else { POS };
-        let bound = if seg.total == 0 {
-            NEG
-        } else {
-            weighted_at(seg, |s| state.vetoes_through(s, id, ctx.slack), ctx.refuse_quorum_of(seg.total))
-        };
-        if core::cmp::max(bound, free) < end {
-            through = core::cmp::max(bound, sub(seg.from, 1));
-            break;
+        while through < end {
+            let from = add(through, 1);
+            let bound = weighted_at(seg, |s| state.vetoes_through(s, id, from), seg.refuses);
+            if bound <= through {
+                return through;
+            }
+            through = core::cmp::min(bound, end);
         }
-        through = end;
     }
-    core::cmp::max(through, free)
+    through
 }
 
-/// `decideDomain` (packages/peer-session/src/log-anchors.ts) over the proposal, the other held
+/// `decideVotes` (packages/peer-session/src/vote-decision.ts) over the proposal, the other held
 /// facts decided already (`decidedElsewhere`), with the jet's ratchet and quiet bound
-/// (`anchorQuorumJetCall`), step for step.
+/// (`voteJetCall`), step for step.
 pub fn decide(state: &AnchorState, ctx: &AnchorContext, ceiling: i64, held_in: &[HeldFact], proposal: &BTreeSet<Id>) -> Decision {
-    let slack = ctx.slack;
     let mut facts: Vec<&HeldFact> = held_in.iter().filter(|f| proposal.contains(&f.id)).collect();
     facts.sort_unstable_by(|a, b| a.t.cmp(&b.t).then_with(|| a.id.cmp(&b.id)));
-    let sealed_bound = |seg: &Segment| -> i64 {
-        if seg.total == 0 {
-            return NEG;
-        }
-        sub(weighted_at(seg, |s| state.latest(s), ctx.refuse_quorum_of(seg.total)), slack)
-    };
     let mut sealed = core::cmp::min(ceiling, ctx.known_through);
     for (i, seg) in ctx.segments.iter().enumerate() {
         if seg.from > sealed {
             break;
         }
-        let bound = sealed_bound(seg);
+        let bound = core::cmp::max(ctx.floor.unwrap_or(NEG), weighted_at(seg, |s| state.closed_through(s), seg.refuses));
         let end = if i + 1 < ctx.segments.len() { sub(ctx.segments[i + 1].from, 1) } else { POS };
         if bound < end {
             sealed = core::cmp::min(sealed, core::cmp::max(bound, sub(seg.from, 1)));
@@ -692,10 +641,10 @@ pub fn decide(state: &AnchorState, ctx: &AnchorContext, ceiling: i64, held_in: &
         }
     }
     // The weight accepting and vetoing: each signer of the segment counts once, with its weight
-    let tally = |seg: &Segment, aliases: &[Id], t: i64| -> (u64, u64) {
+    let tally = |seg: &Segment, id: &Id, t: i64| -> (u64, u64) {
         let (mut accepts, mut vetoes) = (0u64, 0u64);
         for (s, w) in seg.signers.iter().zip(seg.weights.iter()) {
-            match state.vote(s, aliases, t, slack) {
+            match state.vote(s, id, t) {
                 1 => accepts += w,
                 -1 => vetoes += w,
                 _ => {}
@@ -718,11 +667,10 @@ pub fn decide(state: &AnchorState, ctx: &AnchorContext, ceiling: i64, held_in: &
         let seg = ctx.segment_at(f.t);
         if let Some(seg) = seg {
             if !ctx.self_determined || (prefix_decided && sub(f.t, 1) <= sealed) {
-                let w = seg.total;
-                let (accepts, vetoes) = tally(seg, &f.aliases, f.t);
-                if w > 0 && accepts >= ctx.quorum_of(w) {
+                let (accepts, vetoes) = tally(seg, &f.id, f.t);
+                if accepts >= seg.accepts {
                     decision = 1
-                } else if w > 0 && vetoes >= ctx.refuse_quorum_of(w) {
+                } else if vetoes >= seg.refuses {
                     decision = 2
                 }
             }
@@ -738,19 +686,18 @@ pub fn decide(state: &AnchorState, ctx: &AnchorContext, ceiling: i64, held_in: &
             }
         }
     }
-    // Every held alias: the proposal's facts are held, the others decided elsewhere
-    let mut skip: BTreeSet<Id> = BTreeSet::new();
-    for f in held_in.iter() {
-        for a in f.aliases.iter() {
-            skip.insert(*a);
-        }
-    }
+    // The proposal's copies are held, the others decided elsewhere
+    let skip: BTreeSet<Id> = held_in.iter().map(|f| f.id).collect();
     let mut listed: BTreeMap<Id, BTreeSet<Option<i64>>> = BTreeMap::new();
     for chain in state.chains.values() {
         let length = chain.usable();
-        for (id, (seq, t)) in chain.listed.iter() {
-            if (*seq as usize) < length {
-                listed.entry(*id).or_default().insert(*t);
+        for (id, places) in chain.listed.iter() {
+            for (place, t) in places.iter() {
+                let place = *place as usize;
+                // A vote says nothing about what is dated later than itself
+                if place < length && t.map_or(true, |t| chain.dates[place] >= t) {
+                    listed.entry(*id).or_default().insert(*t);
+                }
             }
         }
     }
@@ -775,7 +722,7 @@ pub fn decide(state: &AnchorState, ctx: &AnchorContext, ceiling: i64, held_in: &
                 continue;
             }
             if let Some(seg) = ctx.segment_at(t) {
-                if seg.total > 0 && tally(seg, core::slice::from_ref(id), t).1 >= ctx.refuse_quorum_of(seg.total) {
+                if tally(seg, id, t).1 >= seg.refuses {
                     continue;
                 }
             }
@@ -793,9 +740,9 @@ pub fn decide(state: &AnchorState, ctx: &AnchorContext, ceiling: i64, held_in: &
                 Some(f) => sub(f.t, 1),
             },
         };
-        let target = add(add(base, 1), slack);
+        let target = add(base, 1);
         for s in next.signers.iter() {
-            if state.latest(s) < target {
+            if state.closed_through(s) < target {
                 waiting.push(*s);
             }
         }
@@ -808,7 +755,7 @@ pub fn decide(state: &AnchorState, ctx: &AnchorContext, ceiling: i64, held_in: &
     let mut quiet_above = NEG;
     for seg in ctx.segments.iter() {
         for s in seg.signers.iter() {
-            quiet_above = core::cmp::max(quiet_above, sub(state.latest(s), slack));
+            quiet_above = core::cmp::max(quiet_above, state.closed_through(s));
         }
     }
     accepted.sort_unstable();

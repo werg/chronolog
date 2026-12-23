@@ -1,4 +1,4 @@
-import type { SignedFact } from '@chronolog/kernel'
+import type { LogEntry } from '@chronolog/kernel'
 import type { ResolvedSettlement } from './log-anchors.js'
 
 /**
@@ -17,7 +17,7 @@ export type OwnStanding = 'free' | 'out' | 'taken'
 
 export interface OwnWrite {
   readonly id: string
-  readonly fact: SignedFact
+  readonly entry: LogEntry
   /** When it was first made: its place among this device's writes, kept when it is written again. */
   readonly place: number
   readonly topics: readonly string[]
@@ -53,12 +53,12 @@ export function lateHoldMs(settlement: Pick<ResolvedSettlement, 'slackMs' | 'int
 
 /** When keeping `following` back ends though nobody decided: counted from its oldest `out` write; null with none. */
 export function lateHoldEnds(following: readonly OwnWrite[], holdMs: number): number | null {
-  const times = following.filter(w => w.standing === 'out').map(w => w.fact.authorTime ?? 0)
+  const times = following.filter(w => w.standing === 'out').map(w => w.entry.head.at!)
   return times.length === 0 ? null : Math.min(...times) + holdMs
 }
 
 /** When every window of the `out` writes is over, with room for a clock that is a little off: a statement from then on decides them. Null with none. */
 export function lateAsksAt(following: readonly OwnWrite[], { slackMs, intervalMs }: Pick<ResolvedSettlement, 'slackMs' | 'intervalMs'>): number | null {
-  const times = following.filter(w => w.standing === 'out').map(w => w.fact.authorTime ?? 0)
+  const times = following.filter(w => w.standing === 'out').map(w => w.entry.head.at!)
   return times.length === 0 ? null : Math.max(...times) + slackMs + intervalMs / 2
 }

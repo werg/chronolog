@@ -215,7 +215,7 @@ export class PageObservations {
     const lib = await observationLib()
     await this.#host.flush()
     await this.#host.session.holdEarlier(input.domain)
-    const facts = this.#host.session.heldFacts(input.domain), authority = this.#host.session.heldFacts(AUTHORITY_DOMAIN)
+    const facts = this.#host.session.heldEntries(input.domain), authority = this.#host.session.heldEntries(AUTHORITY_DOMAIN)
     if (facts === null || authority === null) throw new Error('PAGE_OBSERVATION_HISTORY_UNAVAILABLE')
     return lib.createPageObservation({ genesis: this.#host.genesis, domain: input.domain, projection: input.projection, authority, facts,
       programCas: this.#host.cas, sandbox: this.#host.sandbox, ...(input.consent === undefined ? {} : { consent: input.consent }) })

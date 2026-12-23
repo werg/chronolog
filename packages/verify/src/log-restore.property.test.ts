@@ -22,7 +22,7 @@ import type { DomainLogGenesis, LogPrincipalIdentity, LogServiceApi, StoredLogEn
 /**
  * Layer 3: a service that lost a log's store gets it back from a replica. Whatever history a log
  * went through, restoring from its last sync reproduces the signed public, encrypted and
- * authority entries and the anchor statements, page by page, whatever the clock reads by then. Pages follow the service's
+ * authority entries and the votes, page by page, whatever the clock reads by then. Pages follow the service's
  * storage order, the order entries reached it, which a restore from a replica does not repeat: the
  * entries are compared in authored order.
  */
@@ -41,41 +41,44 @@ const opArb: fc.Arbitrary<Op> = fc.oneof(
   { weight: 1, arbitrary: fc.constant({ kind: 'lag' as const }) },
 )
 
-/** More anchor statements than fit a page: a reader pages them with `anchorsAfter`. */
-const statementPages: [Op, boolean][] = [[{ kind: 'lag' }, true], [{ kind: 'export' }, true], [{ kind: 'write', domain: 'feed' }, false], [{ kind: 'write', domain: 'team' }, false], [{ kind: 'lag' }, true], [{ kind: 'write', domain: 'team' }, false], [{ kind: 'export' }, true]]
+/** More votes than fit a page: a reader pages them with `votesAfter`. */
+const votePages: [Op, boolean][] = [[{ kind: 'lag' }, true], [{ kind: 'export' }, true], [{ kind: 'write', domain: 'feed' }, false], [{ kind: 'write', domain: 'team' }, false], [{ kind: 'lag' }, true], [{ kind: 'write', domain: 'team' }, false], [{ kind: 'export' }, true]]
 
 const group = 'd'.repeat(64)
 const canon = (v: unknown) => bytesToHex(encodeKernelCbor(v))
 
+/** Where each service of a run is reached: what the requests are made out to. */
+const HERE = 'http://service.test'
+
 function swappable(initial: LogService): { api: LogServiceApi; use(service: LogService): void } {
   let current = initial
-  const api = Object.fromEntries(
+  const api = { address: HERE, ...Object.fromEntries(
     LOG_SERVICE_METHODS.map(m => [m, (...args: unknown[]) => (current[m] as (...a: unknown[]) => unknown).apply(current, args)]),
-  ) as unknown as LogServiceApi
+  ) } as unknown as LogServiceApi
   return { api, use: service => { current = service } }
 }
 
-/** Every signed entry and anchor statement a service serves per domain, read in pages of two, in authored order. */
+/** Every entry and vote a service serves per domain, read in pages of two, in authored order. */
 async function served(service: LogService, genesis: DomainLogGenesis, reader: LogPrincipalIdentity, now: () => number) {
   const pages: Record<string, string[]> = {}
   for (const domain of ['authority', ...genesis.domains.map(d => d.domain)]) {
     const privateDomain = genesis.domains.some(d => d.domain === domain && d.privacy.content !== 'public')
     const entries: StoredLogEntry[] = []
-    let cursor = '', anchorsAfter = ''
-    const anchors: string[] = []
+    let cursor = '', votesAfter = ''
+    const votes: string[] = []
     for (;;) {
       const page = await service.pullAfter(genesis.logId, domain, cursor, {
-        limit: 2, anchorsAfter,
-        ...(privateDomain ? { reader: signHostRequest({ action: 'pull', logId: genesis.logId, body: { domain }, issuedAtMs: now(), signer: reader }) } : {}),
+        limit: 2, votesAfter,
+        ...(privateDomain ? { reader: signHostRequest({ to: service.address, action: 'read', logId: genesis.logId, body: null, issuedAtMs: now(), signer: reader }) } : {}),
       })
       expect(page.entries.length).toBeLessThanOrEqual(2)
       entries.push(...page.entries)
-      anchors.push(...page.anchors.map(canon))
+      votes.push(...page.votes.map(canon))
       if (!page.more) break
       cursor = page.next
-      anchorsAfter = page.nextAnchors
+      votesAfter = page.nextVotes
     }
-    pages[domain] = [...entries.sort((a, b) => a.authorTime - b.authorTime || (a.factId < b.factId ? -1 : a.factId > b.factId ? 1 : 0)).map(canon), ...anchors.sort()]
+    pages[domain] = [...entries.sort((a, b) => a.at - b.at || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0)).map(canon), ...votes.sort()]
   }
   return pages
 }
@@ -89,7 +92,7 @@ describe('restoring a log from a replica (Layer 3)', () => {
         const serviceKey = createLogIdentity()
         const owner = createLogIdentity()
         const member = createLogIdentity()
-        const original = new LogService({ identity: serviceKey, store: new MemoryBytesStore(), now })
+        const original = new LogService({ origins: [HERE], identity: serviceKey, store: new MemoryBytesStore(), now })
         const host = swappable(original)
         const keys = [generateEpochKey()]
         const genesis = await createLog(original, {
@@ -141,7 +144,7 @@ describe('restoring a log from a replica (Layer 3)', () => {
         expect(replica.canRestoreHost).toBe(true)
 
         // The service loses the log; the replica (reopened from its store) gives it back
-        const restored = new LogService({ identity: serviceKey, store: new MemoryBytesStore(), now })
+        const restored = new LogService({ origins: [HERE], identity: serviceKey, store: new MemoryBytesStore(), now })
         host.use(restored)
         const device = await open(owner, replicaStore)
         expect((await device.restoreHost()).restored).toBe(true)
@@ -150,7 +153,7 @@ describe('restoring a log from a replica (Layer 3)', () => {
         // And the replica reads on from the restored service without a conflict
         expect((await device.syncWithHost()).rejected).toEqual([])
       }),
-      { numRuns: 10, examples: [[statementPages]] },
+      { numRuns: 10, examples: [[votePages]] },
     )
   }, 600_000)
 })

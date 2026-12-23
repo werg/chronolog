@@ -7,16 +7,20 @@
  * signature stands for every vote before it as well: a voter's history needs only its last one checked.
  *
  * A voter has one history, and its dates go up: two votes after the same one, or one dated no later
- * than the one it follows, prove that it lied, and from there on nothing it says counts. When a voter
+ * than the one it follows, prove that it lied, and from that date on nothing it says counts. When a voter
  * closes a time is its own business: here only what it signed counts, and no clock.
+ *
+ * A device that starts at a cut needs none of the votes dated up to it for what they say, since no vote
+ * speaks of anything dated later than itself. It needs them only to see how each history goes on: `startAt`
+ * names them, and `from` makes a book of them and all later ones. Each proves itself, so nobody's word counts.
  *
  * A history goes on over all steps of the log (`under`), and means the same under each. Only what a vote
  * answers goes by its step: here the roots, which stand beside the history and need none of it
  * (`latestRoot`). First words on places and steps of an agreement are for `VoteAgreements`.
  */
-import { bytesToHex, compareBytes, NO_STEP, sameStep, type StepName } from '@chronolog/canonical'
+import { bytesToHex, compareBytes, NO_STEP, perfCount, sameStep, type StepName } from '@chronolog/canonical'
 import { readVote, readVoteRoot, type EntryHead, type EntryPart } from '@chronolog/kernel'
-import { firstFrom, says, type HeldCopy, type Listing, type VoteEvidence, type Votes } from './vote-decision.js'
+import { collectListed, counting, firstFrom, noteListed, says, vetoes, type Listing, type Said, type VoteEvidence, type Votes } from './vote-decision.js'
 
 /** A domain's root as a voter signed it, by the date `through` and under the authority as of `authority`. With `through` null it is an early one, over what its chain lists up to there: that takes the chain, so it stays with the vote. */
 export interface VotedRoot { readonly through: number | null; readonly authority: number | null; readonly root: string }
@@ -49,6 +53,7 @@ export interface Vote {
  */
 export function voteOf({ id, head, parts }: { readonly id: Uint8Array; readonly head: EntryHead; readonly parts: readonly EntryPart[] }): Vote | null {
   if (head.at === null) return null
+  perfCount('vote.read')
   const said = readVote(head, parts), alone = said === null ? readVoteRoot(parts) : null, root = said?.root ?? alone?.root ?? null, after = parts.find(p => p[0] === 'after')?.[1]
   return {
     id: bytesToHex(id), by: bytesToHex(head.by), after: after instanceof Uint8Array ? bytesToHex(after) : null, atMs: head.at, under: said?.under ?? alone?.under ?? NO_STEP,
@@ -57,31 +62,16 @@ export function voteOf({ id, head, parts }: { readonly id: Uint8Array; readonly 
   }
 }
 
-/** Two votes of one voter that no honest one signs both: they follow the same vote, or `b` follows `a` and is dated no later. */
+/**
+ * Two votes of one voter that no honest one signs both: they follow the same vote, or `b` follows `a` and
+ * is dated no later. From the earlier of their dates on nothing the voter says counts. In a
+ * book that starts at a cut also: `b` is dated after the cut, and follows an older vote than the one
+ * before the cut, `a`.
+ */
 export interface VoteFork {
   readonly by: string
   readonly a: Vote
   readonly b: Vote
-}
-
-/** Whether `f` is that proof. Its votes are entries of their own, checked by whoever brings them. */
-export function provesLie({ by, a, b }: VoteFork): boolean {
-  if (!validVote(a) || !validVote(b) || a.by !== by || b.by !== by || a.id === b.id) return false
-  return b.after === a.after || (b.after === a.id && b.atMs <= a.atMs)
-}
-
-/**
- * Where a voter's chain starts on a device that began at a checkpoint: its last vote that
- * closes nothing past the checkpoint's cut, and what it had listed by then that the checkpoint does not settle
- * (`carried`, ascending by id, each at its first listing). The vote itself is not needed: a chain
- * started here votes on every fact past the cut as the whole one does (`voteHeadsAt`).
- */
-export interface VoteHead {
-  readonly by: string
-  readonly id: string
-  readonly atMs: number
-  readonly closed: number | null
-  readonly carried: readonly Listing[]
 }
 
 /**
@@ -117,10 +107,9 @@ export function validVote(v: Vote): boolean {
     && Array.isArray(v.also) && v.also.every((x, i) => id(x) && x !== v.id && (i === 0 || v.also[i - 1]! < x))
 }
 
-interface Chain {
-  /** The time of the checkpoint's head this chain starts at, which then stands in the first place; null when it starts with the voter's first vote. */
-  readonly from: number | null
+interface Chain extends Said {
   readonly votes: Vote[]
+  readonly dates: number[]
   /** Through which time the voter had closed with each vote (-Infinity: nothing yet). */
   readonly closed: number[]
   /** What each vote lists, what it takes over included. */
@@ -129,13 +118,16 @@ interface Chain {
   pending: Vote | null
   /** The position of each vote linked. */
   readonly places: Map<string, number>
-  /** The first position listing each id, with the time listed. */
-  readonly listed: Map<string, { readonly place: number; readonly t: number | null }>
   /** Votes whose vote before is missing, by its id. */
   readonly waiting: Map<string, Vote[]>
   waits: number
-  /** Votes from this position on do not count. */
-  forkedAt: number | null
+  /** By a vote's id ('': none), the first one seen that follows it. */
+  readonly follows: Map<string, Vote>
+  /** The latest vote held from before the cut this book starts at. */
+  before: Vote | null
+  /** Of the votes after that cut that follow one from before it, the one that follows the oldest. */
+  first: Vote | null
+  until: number
 }
 
 /** Two votes, by their ids, of one signer that give one cut two roots under the same step: no honest one signs both. */
@@ -151,7 +143,8 @@ export interface AgreedRoot {
   readonly votes: readonly string[]
 }
 /** What a signer gave the cut `through` under one step and one state of the authority. */
-interface CutRoot { readonly under: StepName; readonly through: number; readonly authority: number; readonly root: string; vote: string; atMs: number; two: boolean }
+export interface GivenRoot { readonly under: StepName; readonly through: number; readonly authority: number; readonly root: string; readonly atMs: number }
+interface CutRoot extends GivenRoot { vote: string; atMs: number; two: boolean }
 
 /** `unsigned`: it counts for nothing until a signed vote of the same voter follows it. */
 export type VoteAdded = 'added' | 'known' | 'waiting' | 'fork' | 'invalid' | 'unsigned'
@@ -167,17 +160,18 @@ export class VoteBook implements Votes {
   readonly #naming = new Map<string, Vote[]>()
   /** Votes no signature stands for yet, oldest first. */
   readonly #unsigned = new Map<string, Vote>()
-  /** Votes held that stand in no chain: from before a head. They go once nothing needs them (`settle`). */
-  readonly #loose = new Set<string>()
   /** The roots with a cut of each signer, by step, cut and authority. A lie in its history takes none of them away. */
   readonly #roots = new Map<string, Map<string, CutRoot>>()
   readonly #twoRoots: TwoRoots[] = []
   /** Called with each vote linked and each fork found, for a verifier that is fed as they come. */
   readonly #onEvidence: ((e: VoteEvidence) => void) | undefined
+  /** Everything dated up to here is decided. A vote dated up to it has no place in a chain, and only shows what the first one after it follows. */
+  readonly #from: number
   #version = 0
 
-  constructor(onEvidence?: (e: VoteEvidence) => void) {
+  constructor({ onEvidence, from = Number.NEGATIVE_INFINITY }: { readonly onEvidence?: (e: VoteEvidence) => void; readonly from?: number } = {}) {
     this.#onEvidence = onEvidence
+    this.#from = from
   }
 
   /** Changes whenever a decision could (callers cache decisions on it). */
@@ -209,44 +203,25 @@ export class VoteBook implements Votes {
       next = before.after
     }
     this.#unsigned.delete(v.id)
-    for (const before of run.reverse()) this.#add(before, false)
-    return this.#add(v, false)
+    for (const before of run.reverse()) this.#add(before)
+    return this.#add(v)
   }
 
   /** Whether a signed vote, or one that a signature stands for, follows `v`. */
-  #stoodFor(v: Vote): boolean {
-    const follows = (id: string) => { const w = this.#votes.get(id); return w !== undefined && w.after === v.id && w.by === v.by }
-    return this.#chains.get(v.by)?.waiting.has(v.id) === true || [...this.#loose].some(follows)
-  }
-
-  /** End a voter's history by the proof a checkpoint carries. False when `f` proves nothing. */
-  addFork(f: VoteFork): boolean {
-    if (!provesLie(f)) return false
-    const c = this.#chain(f.by), { a, b } = f, first = b.after === a.id ? a.atMs : Math.min(a.atMs, b.atMs)
-    if (c.from !== null && placeOf(c, b) === null && (b.after === null || first <= c.from)) {
-      // It lied before its head: nothing the head stands for counts
-      this.#fork(c, 0, a, b)
-      return true
-    }
-    this.#add(a, true)
-    this.#add(b, true)
-    return true
-  }
+  #stoodFor(v: Vote): boolean { return this.#chains.get(v.by)?.follows.has(v.id) === true }
 
   #chain(by: string): Chain {
     let c = this.#chains.get(by)
-    if (c === undefined) this.#chains.set(by, c = chain(null))
+    if (c === undefined) this.#chains.set(by, c = chain())
     return c
   }
 
-  /** `proof`: `v` belongs after a vote that may not be here yet, however it is dated. */
-  #add(v: Vote, proof: boolean): VoteAdded {
+  #add(v: Vote): VoteAdded {
     if (this.#votes.has(v.id)) return 'known'
     this.#votes.set(v.id, v)
     this.#takeRoot(v)
     for (const id of v.also) if (!this.#votes.has(id)) this.#naming.set(id, [...this.#naming.get(id) ?? [], v])
-    const c = this.#chain(v.by), added = c.places.has(v.id) ? 'known' : this.#place(c, v, proof)
-    if (added === 'known') this.#loose.add(v.id)
+    const added = this.#place(this.#chain(v.by), v)
     const named = this.#naming.get(v.id) ?? []
     this.#naming.delete(v.id)
     for (const w of named) {
@@ -297,47 +272,71 @@ export class VoteBook implements Votes {
     return { through: last.at.through, authority: last.at.authority, root: last.at.root, votes: votes.sort() }
   }
 
+  /** The roots with a cut that `by` gave, whoever that is, under any step. */
+  rootsBy(by: string): Iterable<GivenRoot> { return this.#roots.get(by)?.values() ?? [] }
+
   /** Forget the roots of cuts before `throughMs`, once this device goes by one there. */
   forgetRoots(throughMs: number): void {
     for (const roots of this.#roots.values()) for (const [key, { through }] of roots) if (through < throughMs) roots.delete(key)
   }
 
+  /** Whether `v` is dated up to the cut this book starts at. */
+  #early(v: Vote): boolean { return v.atMs <= this.#from }
+  /** The place after the vote that `v` follows; null while that has none here. */
+  #after(c: Chain, v: Vote): number | null {
+    if (v.after === null) return 0
+    const before = this.#votes.get(v.after), place = c.places.get(v.after)
+    return place !== undefined ? place + 1 : before !== undefined && before.by === v.by && this.#early(before) ? 0 : null
+  }
+
   /** Find `v` its place in `c`, or have it wait for one. */
-  #place(c: Chain, v: Vote, proof = false): VoteAdded {
-    const place = placeOf(c, v)
-    if (place !== null) {
-      const taken = this.#take(c, v, place)
-      if (taken === 'added') this.#release(c, v)
-      return taken
+  #place(c: Chain, v: Vote): VoteAdded {
+    this.#compare(c, v)
+    if (!this.#early(v)) {
+      const place = this.#after(c, v)
+      if (place === null) {
+        if (c.waits >= MAX_WAITING_VOTES) { this.#votes.delete(v.id); return 'invalid' }
+        c.waiting.set(v.after!, [...c.waiting.get(v.after!) ?? [], v])
+        c.waits++
+      } else this.#take(c, v, place)
     }
-    // From before the checkpoint this chain starts at: another vote may name it, and it has no place here
-    if (c.from !== null && !proof && (v.after === null || v.atMs <= c.from)) return 'known'
-    if (c.waits >= MAX_WAITING_VOTES) { this.#votes.delete(v.id); return 'invalid' }
-    c.waiting.set(v.after!, [...c.waiting.get(v.after!) ?? [], v])
-    c.waits++
-    return 'waiting'
+    this.#release(c, v)
+    return v.atMs >= c.until ? 'fork' : this.#early(v) || c.places.has(v.id) ? 'added' : 'waiting'
+  }
+
+  /** Whether `v` and another vote held prove a lie. It takes nothing but the two, so it's the same in whatever order they come. */
+  #compare(c: Chain, v: Vote): void {
+    const key = v.after ?? '', other = c.follows.get(key), next = c.follows.get(v.id), before = v.after === null ? undefined : this.#votes.get(v.after)
+    if (other === undefined) c.follows.set(key, v)
+    else if (other.id !== v.id) this.#fork(c, other, v)
+    if (next !== undefined && next.atMs <= v.atMs) this.#fork(c, v, next)
+    if (before !== undefined && before.by === v.by && v.atMs <= before.atMs) this.#fork(c, before, v)
+    // The first vote after the cut follows the last one before it
+    const oldest = (w: Vote) => (w.after === null ? Number.NEGATIVE_INFINITY : this.#votes.get(w.after)!.atMs)
+    const older = (w: Vote | undefined | null) => { if (w !== undefined && w !== null && (c.first === null || oldest(w) < oldest(c.first))) c.first = w }
+    if (this.#early(v)) {
+      if (c.before === null || v.atMs > c.before.atMs) c.before = v
+      if (next !== undefined && !this.#early(next)) older(next)
+    } else if (v.after === null || (before !== undefined && before.by === v.by && this.#early(before))) older(v)
+    if (c.first !== null && c.before !== null && c.before.atMs > oldest(c.first)) this.#fork(c, c.before, c.first)
   }
 
   /** Link what waited for `v`, and what waited for that. */
   #release(c: Chain, v: Vote): void {
-    for (let last: Vote | undefined = v; last !== undefined;) {
-      const before: Vote = last, next = c.waiting.get(before.id) ?? []
-      last = undefined
-      c.waiting.delete(before.id)
+    for (let last: Vote | undefined = v; last !== undefined && (this.#early(last) || c.places.has(last.id));) {
+      const next: readonly Vote[] = c.waiting.get(last.id) ?? []
+      c.waiting.delete(last.id)
       c.waits -= next.length
-      for (const n of next) if (this.#take(c, n, c.places.get(before.id)! + 1) === 'added') last = n
+      for (const n of next) this.#take(c, n, this.#after(c, n)!)
+      last = next.find(n => c.places.has(n.id))
     }
   }
 
-  /** Link `v` at `place`, have it wait there for a vote it names, or note why its voter's history ends there. */
-  #take(c: Chain, v: Vote, place: number): 'added' | 'waiting' | 'fork' {
-    // A vote that waits holds its place, or one that names a vote nobody ever sees would hide a second history
-    const before = c.votes[place - 1], other = place < c.votes.length ? c.votes[place]! : c.pending
-    if (before !== undefined && v.atMs <= before.atMs) this.#fork(c, place, before, v)
-    else if (other !== null) this.#fork(c, place, other, v)
-    else if (!this.#complete(v)) { c.pending = v; return 'waiting' }
-    else { this.#link(c, v); return 'added' }
-    return 'fork'
+  /** Link `v` at `place`, or have it wait there for a vote it names. If another one is there the voter lied, and neither counts. */
+  #take(c: Chain, v: Vote, place: number): void {
+    if (place < c.votes.length || c.pending !== null || (place > 0 && v.atMs <= c.dates[place - 1]!)) return
+    if (this.#complete(v)) this.#link(c, v)
+    else c.pending = v
   }
 
   #complete(v: Vote): boolean { return v.also.every(id => this.#votes.has(id)) }
@@ -346,7 +345,7 @@ export class VoteBook implements Votes {
     const place = c.votes.length
     this.#append(c, v)
     this.#version++
-    this.#onEvidence?.({ kind: 'vote', by: v.by, place, closed: c.closed[place]!, lists: c.lists[place]! })
+    this.#onEvidence?.({ kind: 'vote', by: v.by, place, at: v.atMs, closed: c.closed[place]!, lists: c.lists[place]! })
   }
 
   /** Put `v` at the end of `c`, with what it lists itself and by the votes it names. */
@@ -355,52 +354,53 @@ export class VoteBook implements Votes {
     const tooLong = v.lists.length + named.reduce((n, l) => n + l.length, 0) > MAX_LISTED
     const lists = tooLong ? [] : named.length === 0 ? v.lists : [...new Map([...named.reverse(), v.lists].flat()).entries()].sort(byId)
     c.votes.push(v)
+    c.dates.push(v.atMs)
     c.closed.push(Math.max(c.closed.at(-1) ?? Number.NEGATIVE_INFINITY, (tooLong ? null : v.closed) ?? Number.NEGATIVE_INFINITY))
     c.lists.push(lists)
     c.places.set(v.id, place)
-    for (const [id, t] of lists) if (!c.listed.has(id)) c.listed.set(id, { place, t })
+    noteListed(c.listed, lists, place)
   }
 
-  #fork(c: Chain, place: number, a: Vote, b: Vote): void {
-    if (c.forkedAt !== null && c.forkedAt <= place) return
-    c.forkedAt = place
+  #fork(c: Chain, a: Vote, b: Vote): void {
+    const at = Math.min(a.atMs, b.atMs)
+    if (c.until <= at) return
+    c.until = at
     this.#forks.push({ by: b.by, a, b })
     this.#version++
-    this.#onEvidence?.({ kind: 'fork', by: b.by, place })
+    this.#onEvidence?.({ kind: 'fork', by: b.by, at })
   }
 
   /**
-   * Begin `head.by`'s chain at the vote a checkpoint names. With a chain there already, it begins
-   * again at `head` and keeps what it holds from there on. False, and nothing changes, when that
-   * chain ended by a lie before `head`.
+   * The votes dated up to `throughMs`, by id, that a device needs to start there with all later ones
+   * (`from`): each voter's last one, those that prove a lie, and those that later ones name.
    */
-  startAt(head: VoteHead): boolean {
-    const old = this.#chains.get(head.by), ended = this.#forks.findLast(f => f.by === head.by)
-    if (old !== undefined && old.forkedAt !== null && (old.places.get(head.id) ?? old.forkedAt) >= old.forkedAt) return false
-    const c = chain(head.atMs)
-    this.#chains.set(head.by, c)
-    this.#link(c, { id: head.id, by: head.by, after: null, atMs: head.atMs, under: NO_STEP, closed: head.closed, root: null, lists: head.carried, also: [] })
-    for (const v of old === undefined ? [] : [...old.votes, ...old.pending === null ? [] : [old.pending], ...[...old.waiting.values()].flat()]) {
-      // The head an earlier checkpoint named is no vote held here
-      if (this.#votes.get(v.id) === v && (c.places.has(v.id) || this.#place(c, v) === 'known')) this.#loose.add(v.id)
+  startAt(throughMs: number): string[] {
+    const out = new Set<string>(), last = new Map<string, Vote>()
+    for (const v of this.#votes.values()) {
+      if (v.atMs > throughMs) { for (const id of v.also) if ((this.#votes.get(id)?.atMs ?? Number.POSITIVE_INFINITY) <= throughMs) out.add(id) }
+      else if (v.atMs > (last.get(v.by)?.atMs ?? -1)) last.set(v.by, v)
     }
-    if (ended !== undefined) this.addFork(ended)
-    return true
+    for (const v of [...last.values(), ...this.#forks.flatMap(f => [f.a, f.b])]) if (v.atMs <= throughMs) out.add(v.id)
+    return [...out].sort()
   }
 
-  /** How many of a voter's votes count: those before a fork. */
-  #counting(c: Chain): number {
-    return c.forkedAt === null ? c.votes.length : Math.min(c.forkedAt, c.votes.length)
+  /** The votes, by id, that others held here wait for: to be asked for. */
+  wanted(): string[] {
+    const out = new Set<string>(), counts = (v: Vote) => !this.#early(v) && v.atMs < this.#chain(v.by).until
+    for (const c of this.#chains.values()) for (const [id, by] of c.waiting) if (!this.#votes.has(id) && by.some(counts)) out.add(id)
+    for (const [id, by] of this.#naming) if (by.some(counts)) out.add(id)
+    return [...out].sort()
   }
+
   #of(by: string): { readonly c: Chain; readonly n: number } | null {
-    const c = this.#chains.get(by), n = c === undefined ? 0 : this.#counting(c)
+    const c = this.#chains.get(by), n = c === undefined ? 0 : counting(c)
     return n === 0 ? null : { c: c!, n }
   }
 
-  /** The voter's last vote that counts. */
+  /** The voter's last vote that counts, also when it is from before the cut this book starts at. */
   tip(by: string): Vote | undefined {
-    const u = this.#of(by)
-    return u?.c.votes[u.n - 1]
+    const u = this.#of(by), before = this.#chains.get(by)?.before
+    return u?.c.votes[u.n - 1] ?? (before !== undefined && before !== null && before.atMs < this.#chain(by).until ? before : undefined)
   }
 
   closedThrough(by: string): number {
@@ -408,17 +408,8 @@ export class VoteBook implements Votes {
     return u === null ? Number.NEGATIVE_INFINITY : u.c.closed[u.n - 1]!
   }
 
-  /** Forget the votes from before a head that no other names. */
-  settle(): void {
-    if (this.#loose.size === 0) return
-    const named = new Set([...this.#votes.values()].flatMap(v => v.also))
-    for (const id of this.#loose) if (!named.has(id)) { this.#loose.delete(id); this.#votes.delete(id) }
-    for (const [id, by] of this.#naming) {
-      const held = by.filter(v => this.#votes.get(v.id) === v)
-      if (held.length === 0) this.#naming.delete(id)
-      else this.#naming.set(id, held)
-    }
-  }
+  /** The latest time that any voter has closed; -Infinity before the first. */
+  newestClosed(): number { return Math.max(Number.NEGATIVE_INFINITY, ...[...this.#chains.keys()].map(by => this.closedThrough(by))) }
 
   /** The first vote of `by` that counts and closes the time `t`. */
   closing(by: string, t: number): Vote | undefined {
@@ -427,9 +418,9 @@ export class VoteBook implements Votes {
   }
 
   /**
-   * What the votes `ids` say, each with its voter's votes before it, and nothing else. It is the same
-   * for everybody, also when a voter has lied since, or here. `missing`: these votes are not held, as far as can be told.
-   * `invalid`: two are of one voter, or one breaks the rules by itself.
+   * What the votes `ids` say, each with its voter's votes before it as far back as their dates go down,
+   * and nothing else. It is the same for everybody, also when a voter has lied since, or here. `missing`:
+   * these votes are not held, as far as can be told. `invalid`: two are of one voter, or one follows another's.
    */
   asOf(ids: readonly string[]): VoteBook | { readonly missing: readonly string[] } | 'invalid' {
     const book = new VoteBook(), voters = new Set<string>(), missing = new Set<string>()
@@ -438,28 +429,31 @@ export class VoteBook implements Votes {
       if (v === undefined) { missing.add(id); continue }
       if (voters.has(v.by)) return 'invalid'
       voters.add(v.by)
+      if (this.#early(v)) continue
       const c = this.#chain(v.by), place = c.places.get(id), run: Vote[] = []
-      if (place !== undefined) { book.#chains.set(v.by, { ...c, forkedAt: place + 1 }); continue }
+      if (place !== undefined) { book.#chains.set(v.by, { ...c, until: v.atMs + 1 }); continue }
       // Of a second history: what it has in common with the one here, and then its own
-      let before: Vote = v
+      let before: Vote = v, shared = 0
       for (;;) {
         for (const other of before.also) if (!this.#votes.has(other)) missing.add(other)
         run.push(before)
-        if (before.after === null || c.places.has(before.after)) break
+        if (before.after === null) break
         const next = this.#votes.get(before.after)
         if (next === undefined) { missing.add(before.after); continue each }
-        if (next.by !== v.by || next.atMs >= before.atMs) return 'invalid'
+        if (next.by !== v.by) return 'invalid'
+        if (next.atMs >= before.atMs) break
+        shared = (c.places.get(next.id) ?? -1) + 1
+        if (shared > 0 || this.#early(next)) break
         before = next
       }
-      const shared = before.after === null ? 0 : c.places.get(before.after)! + 1
-      if (shared > 0 && c.votes[shared - 1]!.atMs >= before.atMs) return 'invalid'
       if (missing.size > 0) continue
-      const other = chain(null)
+      const other = chain()
       for (const [n, w] of c.votes.slice(0, shared).entries()) {
         other.votes.push(w)
+        other.dates.push(w.atMs)
         other.closed.push(c.closed[n]!)
         other.lists.push(c.lists[n]!)
-        for (const [x, t] of c.lists[n]!) if (!other.listed.has(x)) other.listed.set(x, { place: n, t })
+        noteListed(other.listed, c.lists[n]!, n)
       }
       for (const w of run.reverse()) this.#append(other, w)
       book.#chains.set(v.by, other)
@@ -469,7 +463,7 @@ export class VoteBook implements Votes {
 
   listedBy(by: string, id: string): boolean {
     const u = this.#of(by)
-    return u !== null && (u.c.listed.get(id)?.place ?? u.n) < u.n
+    return u?.c.listed.get(id)?.some(({ place }) => place < u.n) === true
   }
 
   vote(by: string, id: string, t: number): 'accept' | 'veto' | null {
@@ -477,119 +471,34 @@ export class VoteBook implements Votes {
     return u === null ? null : says(u.c, u.n, id, t)
   }
 
-  vetoesThrough(by: string, id: string): number {
+  vetoesThrough(by: string, id: string, from: number): number {
     const u = this.#of(by)
-    if (u === null) return Number.NEGATIVE_INFINITY
-    const at = u.c.listed.get(id), before = (at !== undefined && at.place < u.n ? at.place : u.n) - 1
-    return u.c.closed[before] ?? Number.NEGATIVE_INFINITY
+    return u === null ? Number.NEGATIVE_INFINITY : vetoes(u.c, u.n, id, from)
   }
 
-  /** Every id listed by a vote that counts, with the times listed for it. */
   listed(): Map<string, Set<number | null>> {
     const out = new Map<string, Set<number | null>>()
-    for (const c of this.#chains.values()) {
-      const n = this.#counting(c)
-      for (const [id, at] of c.listed) {
-        if (at.place >= n) continue
-        const times = out.get(id)
-        if (times === undefined) out.set(id, new Set([at.t]))
-        else times.add(at.t)
-      }
-    }
+    for (const c of this.#chains.values()) collectListed(c, counting(c), out)
     return out
   }
 
-  /** How many votes a checkpoint through `throughMs` leaves behind that one through `afterMs` did not, counted up to `limit`. */
+  /** How many linked votes are dated after `afterMs` and up to `throughMs`, counted up to `limit`. */
   countBetween(afterMs: number, throughMs: number, limit: number): number {
     let n = 0
-    for (const c of this.#chains.values()) {
-      const all = this.#counting(c), end = (at: number) => firstFrom(c.closed, all, at + 1) ?? all
+    for (const { dates } of this.#chains.values()) {
+      const end = (at: number) => firstFrom(dates, dates.length, at + 1) ?? dates.length
       n += end(throughMs) - end(afterMs)
     }
     return Math.min(n, limit)
   }
 
-  /** Each voter's votes that count, with the time it had closed at each and what it listed; a head it started from stands for its first ones. */
-  histories(): { readonly by: string; readonly votes: readonly Vote[]; readonly closed: readonly number[]; readonly lists: readonly (readonly Listing[])[] }[] {
-    return [...this.#chains].map(([by, c]) => { const n = this.#counting(c); return { by, votes: c.votes.slice(0, n), closed: c.closed.slice(0, n), lists: c.lists.slice(0, n) } })
-  }
-
   /** What the deciding program is fed: every linked vote in order, then the forks. */
   evidence(): VoteEvidence[] {
     const out: VoteEvidence[] = []
-    for (const [by, { closed, lists }] of this.#chains) lists.forEach((l, place) => out.push({ kind: 'vote', by, place, closed: closed[place]!, lists: l }))
-    for (const [by, { forkedAt }] of this.#chains) if (forkedAt !== null) out.push({ kind: 'fork', by, place: forkedAt })
+    for (const [by, { dates, closed, lists }] of this.#chains) lists.forEach((l, place) => out.push({ kind: 'vote', by, place, at: dates[place]!, closed: closed[place]!, lists: l }))
+    for (const [by, { until }] of this.#chains) if (until !== Number.POSITIVE_INFINITY) out.push({ kind: 'fork', by, at: until })
     return out
   }
 }
 
-const chain = (from: number | null): Chain => ({ from, votes: [], closed: [], lists: [], pending: null, places: new Map(), listed: new Map(), waiting: new Map(), waits: 0, forkedAt: null })
-
-/** Where `v` belongs in the chain: null while its vote before is missing. */
-function placeOf(c: Chain, v: Vote): number | null {
-  if (v.after === null) return c.from === null ? 0 : null
-  const before = c.places.get(v.after)
-  return before === undefined ? null : before + 1
-}
-
-/** The most listings one head carries: past it the voter's chain is read from its start. */
-export const MAX_CARRIED_LISTINGS = 2048
-
-/**
- * The heads a checkpoint through `floor` names, beside the proofs of who lied (`forks`): for each
- * voter its last vote that counts and closes nothing past `floor`, with every listing up to it that
- * `placedAt` does not settle (an id it does not know as a fact dated at or before `floor`). A chain
- * started there says about every fact past `floor` what the whole one says:
- * - no vote up to the head closes a time past `floor`, so all it lists is listed in time;
- * - a listing of a fact past `floor` is carried, at its first listed time;
- * - a listing dropped is of a fact the checkpoint settled, and a time at or before `floor` blocks
- *   nothing there.
- */
-export function voteHeadsAt(book: VoteBook, floor: number, placedAt: (id: string) => number | undefined): VoteHead[] {
-  const out: VoteHead[] = []
-  for (const { by, votes, closed, lists } of book.histories()) {
-    const at = (firstFrom(closed, closed.length, floor + 1) ?? closed.length) - 1
-    if (at < 0) continue
-    const first = new Map<string, number | null>()
-    for (const [id, t] of lists.slice(0, at + 1).flat()) if (!first.has(id)) first.set(id, t)
-    const open = [...first].filter(([id]) => (placedAt(id) ?? Number.POSITIVE_INFINITY) > floor).sort(byId)
-    if (open.length <= MAX_CARRIED_LISTINGS) out.push({ by, id: votes[at]!.id, atMs: votes[at]!.atMs, closed: closed[at]! === Number.NEGATIVE_INFINITY ? null : closed[at]!, carried: open })
-  }
-  return out.sort((a, b) => (a.by < b.by ? -1 : 1))
-}
-
-/** The most ids a checkpoint names settled past its heads (`settledTailAt`). */
-export const MAX_SETTLED_TAIL = 4096
-
-/**
- * The ids of facts at or before a checkpoint's cut that a voter named in `heads` may still list after
- * it: those past what it had closed that it had not listed. A reader that starts
- * from the checkpoint holds none of these facts, and such a listing would hold its cut where a
- * replica holding the fact passes it, so it takes these ids as decided. `placed` are the facts the
- * checkpoint settles whose listings hide their time. Null when there are more than `MAX_SETTLED_TAIL`.
- */
-export function settledVotesAt(book: VoteBook, heads: readonly VoteHead[], placed: Iterable<HeldCopy>): string[] | null {
-  const chains = new Map(book.histories().map(c => [c.by, c]))
-  const named = heads.map(h => {
-    const c = chains.get(h.by), at = c?.votes.findIndex(v => v.id === h.id) ?? -1
-    return { from: h.closed ?? Number.NEGATIVE_INFINITY, listed: new Set(c?.lists.slice(0, at + 1).flatMap(l => l.map(([id]) => id))) }
-  })
-  const out = new Set<string>()
-  for (const f of placed) {
-    if (!named.some(n => f.t > n.from && !n.listed.has(f.id))) continue
-    out.add(f.id)
-    if (out.size > MAX_SETTLED_TAIL) return null
-  }
-  return [...out].sort()
-}
-
-/** Whether `heads` is well formed in a checkpoint through `floor` (one for each voter). */
-export function validVoteHeads(heads: unknown, floor: number): heads is readonly VoteHead[] {
-  if (!Array.isArray(heads) || heads.length > 256) return false
-  const voters = new Set<string>()
-  return (heads as (Partial<VoteHead> | null)[]).every(h => {
-    if (h === null || typeof h !== 'object' || typeof h.by !== 'string' || !ID.test(h.by) || voters.has(h.by)) return false
-    voters.add(h.by)
-    return typeof h.id === 'string' && ID.test(h.id) && time(h.atMs) && (h.closed === null || (time(h.closed) && h.closed <= floor)) && validLists(h.carried, MAX_CARRIED_LISTINGS)
-  })
-}
+const chain = (): Chain => ({ votes: [], dates: [], closed: [], lists: [], pending: null, places: new Map(), listed: new Map(), waiting: new Map(), waits: 0, follows: new Map(), before: null, first: null, until: Number.POSITIVE_INFINITY })

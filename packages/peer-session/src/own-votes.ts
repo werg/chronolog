@@ -6,9 +6,9 @@
  * What a vote says is the callers' business. Those that ask while one is being written share the next,
  * and its signature.
  */
-import { authorId, bytesToHex, hexToBytes, sameStep, type StepName } from '@chronolog/canonical'
+import { principalIdSync, bytesToHex, hexToBytes, sameStep, type StepName } from '@chronolog/canonical'
 import { encodeEntry, encodeSentEntry, entryContents, entryCopy, entryId, entryRoot, MAX_ENTRY_PARTS, readVote, sealEntries, voteParts, type EntryHead, type EntryPart, type EntrySealing, type Vote } from '@chronolog/kernel'
-import type { ProtocolStepJournal } from '@chronolog/materializer/protocol-step-journal'
+import type { LastSigned, ProtocolStepJournal } from '@chronolog/materializer/protocol-step-journal'
 import type { CommitteeClock } from './agreement.js'
 import { votesDomain } from './entry-log.js'
 
@@ -16,6 +16,16 @@ export interface OwnVote {
   /** The entry's id, in hex. */
   readonly id: string
   readonly atMs: number
+}
+
+/** Most entries one vote lists itself: all its parts have to fit into an entry. */
+export const LISTED_AT_ONCE = 1_000
+
+/** A vote with these parts, signed. `seal` is asked first, since the signature is over the sealed copy; without it, or where it gives null, the vote is open. */
+export async function signVote(key: OwnVotesOptions['key'], head: EntryHead, parts: readonly EntryPart[], seal?: OwnVotesHost['seal']): Promise<{ readonly id: Uint8Array; readonly copy: Uint8Array; readonly entry: Uint8Array }> {
+  const seed = crypto.getRandomValues(new Uint8Array(32)), root = entryRoot(seed, parts), id = entryId(head, root)
+  const sealing = await seal?.(entryContents(seed, parts), head, root) ?? null, copy = entryCopy(id, sealing), [signed] = sealEntries([copy], key.signingSeed)
+  return { id, copy, entry: sealing === null ? encodeEntry({ head, seed, parts, seal: signed! }) : encodeSentEntry({ head, root, content: null, sealing, seal: signed! }) }
 }
 
 export interface OwnVotesHost {
@@ -31,8 +41,8 @@ export interface OwnVotesHost {
   forked(): boolean
   /** Store it and give it to the others: resolves once it is stored. The same vote may come again. `entry` is sealed where `seal` seals (`encodeSentEntry`), else open (`encodeEntry`). */
   give(vote: OwnVote & { readonly entry: Uint8Array }): Promise<void>
-  /** Seal a vote's contents for the readers of a private domain; without it, votes are open. A signature is over the sealed copy, so this comes first. */
-  seal?(contents: Uint8Array, head: EntryHead, root: Uint8Array): Promise<EntrySealing>
+  /** Seal a vote's contents for the readers of a private domain. Without it, or where it gives null, votes are open. A signature is over the sealed copy, so this comes first. */
+  seal?(contents: Uint8Array, head: EntryHead, root: Uint8Array): Promise<EntrySealing | null>
   /** The log's last step as this device knows it, `NO_STEP` before the first. */
   under(): StepName
   /** Resolves when nothing here can be old: once the others were heard after a start or a sleep. Asked before every vote. */
@@ -79,7 +89,7 @@ export class OwnVotes {
     this.#options = options
     this.#votes = votesDomain(options.domain)
     this.#clock = options.clock
-    this.self = authorId('ml-dsa-65', options.key.publicKey)
+    this.self = principalIdSync(options.key.publicKey)
   }
 
   /** Compares the journal with the votes held, and gives out a vote that was signed and not sent. */
@@ -114,7 +124,7 @@ export class OwnVotes {
     const { journal, host, domain } = this.#options
     try {
       if (host.forked()) throw new Error('CONSENSUS_SIGNED_ELSEWHERE: two votes of this key follow the same one')
-      let last = await journal.last(domain, 'entry')
+      let last: Pick<LastSigned, 'n' | 'id' | 'bytes'> | null = await journal.last(domain, 'entry')
       const held = [...host.heldFrom(last?.n ?? 0)].sort((a, b) => a.atMs - b.atMs)
       // Signed here, and not among the votes held: maybe nobody has it
       if (last !== null && last.bytes !== null && !held.some(v => v.id === last!.id)) {
@@ -128,7 +138,7 @@ export class OwnVotes {
       }
       for (const { id, atMs } of held) {
         await journal.settled({ domain, kind: 'entry', n: atMs }, id)
-        last = { n: atMs, id, bytes: null, settled: true }
+        last = { n: atMs, id, bytes: null }
       }
       this.#last = last === null ? null : { id: last.id, atMs: last.n }
     } catch (err) { throw this.#over(err) }
@@ -222,10 +232,8 @@ export class OwnVotes {
     const head: EntryHead = { log: hexToBytes(logId), domain: this.#votes, by: this.self, at }
     const place = { domain, kind: 'entry', n: at } as const
     const { id, bytes: entry } = await journal.sign(place, async () => {
-      const seed = crypto.getRandomValues(new Uint8Array(32)), root = entryRoot(seed, parts), id = entryId(head, root)
-      const sealing = await host.seal?.(entryContents(seed, parts), head, root) ?? null
-      const [seal] = sealEntries([entryCopy(id, sealing)], key.signingSeed)
-      return { id: bytesToHex(id), bytes: sealing === null ? encodeEntry({ head, seed, parts, seal: seal! }) : encodeSentEntry({ head, root, content: null, sealing, seal: seal! }) }
+      const { id, entry } = await signVote(key, head, parts, (...given) => host.seal?.(...given) ?? Promise.resolve(null))
+      return { id: bytesToHex(id), bytes: entry }
     })
     const vote = this.#last = { id, atMs: at }
     // It stands in the journal: until it is stored, nothing else follows it, and nobody is told that it failed

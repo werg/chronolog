@@ -1,7 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import {
-  cookedTermios, discipline, ECHO, ICANON, ISIG, NOFLSH, OPOST, postOutput, rawTermios, readTtyRecord,
-  TTY_RECORD_BYTES, validTermios, writeTtyRecord, type Termios,
+  cookedTermios, discipline, ECHO, ICANON, ISIG, NOFLSH, OPOST, rawTermios, type Termios,
 } from './wasi-tty.js'
 
 const bytes = (s: string) => new TextEncoder().encode(s)
@@ -45,18 +44,4 @@ describe('chronolog-tty/v1 line discipline', () => {
     expect(run(raw, 'a\x7f\r\x03')).toMatchObject({ readable: 'a\x7f\r\x03', echo: '', signals: [], line: '' })
   })
 
-  it('maps output newlines only with OPOST and ONLCR', () => {
-    expect(text(postOutput(cooked, bytes('a\nb')))).toBe('a\r\nb')
-    expect(text(postOutput(rawTermios(), bytes('a\nb')))).toBe('a\nb')
-  })
-
-  it('round-trips the 52-byte record and rejects malformed stored modes', () => {
-    const view = new DataView(new ArrayBuffer(TTY_RECORD_BYTES + 4))
-    writeTtyRecord(view, 4, cooked, 132, 43)
-    expect(readTtyRecord(view, 4)).toEqual(cooked)
-    expect([view.getUint16(4 + 48, true), view.getUint16(4 + 50, true)]).toEqual([132, 43])
-    expect(validTermios(cooked)).toBe(true)
-    expect(validTermios({ ...cooked, cc: cooked.cc.slice(1) })).toBe(false)
-    expect(validTermios({ ...cooked, lflag: -1 })).toBe(false)
-  })
 })

@@ -24,7 +24,7 @@ const PROGRAM = 'export default { reduce(state, tx) { return { ok: true, state: 
 async function saved(length: number) {
   let t = Date.now() - 86_400_000
   const now = () => t
-  const service = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore(), now, autoAnchor: false })
+  const service = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore(), now, autoVote: false })
   const identity = createLogIdentity(), key = generateEpochKey()
   const genesis = await createLog(service, {
     creator: identity, createdAtMs: t, initialGroups: [groupEpoch(GROUP, key)],
@@ -48,9 +48,9 @@ async function saved(length: number) {
     t += 1_000
     if (n % 50 !== 49 && n !== length - 1) continue
     await app.sync()
-    await service.anchor()
+    await service.vote()
     t += SLACK + 1
-    await service.anchor()
+    await service.vote()
     await app.sync()
     await app.sync()
   }

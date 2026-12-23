@@ -1,7 +1,7 @@
 import { KEY_SCHEME, bytesToHex, hexToBytes, principalIdHexSync, type PrincipalId } from '@chronolog/canonical'
 import { MemoryBytesStore } from '@chronolog/records'
 import { describe, expect, it, vi } from 'vitest'
-import { AUTHORITY_DOMAIN, signHostRequest } from './datalog-authority.js'
+import { signHostRequest } from './datalog-authority.js'
 import { notaryPolicy } from './log-anchors.js'
 import { LogApplicationSession } from './log-application.js'
 import { LogKeys, MAX_KEYS_ASKED, idOfKey, type WholeKey } from './log-keys.js'
@@ -48,7 +48,7 @@ describe('the keys a log keeps by their ids', () => {
   })
 })
 
-const quickFinality = (service: LogService) => notaryPolicy(service.info().anchorKeyHex, { slackMs: 1_000, intervalMs: 0 })
+const quickFinality = (service: LogService) => notaryPolicy(service.info().voterKeyHex, { slackMs: 1_000, intervalMs: 0 })
 const PRIVATE = [{ domain: 'notes', privacy: { content: { group: 'c'.repeat(64) } }, isDefaultDomain: true, topics: ['notes'] }]
 
 describe('asking the service for keys', () => {
@@ -80,7 +80,7 @@ describe('asking the service for keys', () => {
   it('answers a request signed by a reader, and none signed by somebody else', async () => {
     const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() }), [owner, stranger] = [createLogIdentity(), createLogIdentity()]
     const { logId } = await createLog(host, { creator: owner, domains: PRIVATE })
-    const by = (signer: typeof owner) => ({ reader: signHostRequest({ action: 'pull', logId, body: { domain: AUTHORITY_DOMAIN }, issuedAtMs: Date.now(), signer }) })
+    const by = (signer: typeof owner) => ({ reader: signHostRequest({ action: 'read', to: host.address, logId, body: null, issuedAtMs: Date.now(), signer }) })
     expect(await host.keys(logId, [owner.id], by(owner))).toHaveLength(1)
     await expect(host.keys(logId, [owner.id], by(stranger))).rejects.toThrow('PULL_UNAUTHORIZED')
   })

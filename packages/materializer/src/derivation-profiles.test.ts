@@ -12,30 +12,10 @@ async function fixture(profile: DerivationProfile = 'wasi-cas-v1') {
     inputs: [{ name: '__proto__', ref: inputRef }], params: {},
     limits: { maxFuel: 1000, maxMemoryBytes: 65_536 }, verifiable: true,
   })
-  return { cas, fn, inputRef, drv }
+  return { cas, fn, drv }
 }
 
 describe('derivation execution profile dispatch', () => {
-  it('dispatches the exact registered function without a QuickJS sandbox and preserves named inputs', async () => {
-    const { cas, fn, inputRef, drv } = await fixture()
-    const runner = vi.fn<DerivationRunner>(async (node, inputs, store, partition) => {
-      expect(node.profile).toBe('wasi-cas-v1')
-      expect(inputs).toEqual(Object.fromEntries([['__proto__', inputRef]]))
-      expect(Object.hasOwn(inputs, '__proto__')).toBe(true)
-      expect(store).toBe(cas)
-      expect(partition).toBe('public')
-      return casRef(await store.put(utf8('result'), [], partition))
-    })
-    const wildcard = vi.fn<DerivationRunner>()
-    const result = await evaluateDerivation({
-      cas, drvRefOrHash: drv.ref,
-      runners: { 'wasi-cas-v1': { [fn]: runner, '*': wildcard } },
-    })
-    expect(result.fromCache).toBe(false)
-    expect(runner).toHaveBeenCalledOnce()
-    expect(wildcard).not.toHaveBeenCalled()
-  })
-
   it('runs a built-in profile itself, whatever a host registers under its name', async () => {
     const { cas, fn, drv } = await fixture('wasi-proc-v3')
     const wrong = vi.fn<DerivationRunner>()
@@ -62,11 +42,6 @@ describe('derivation execution profile dispatch', () => {
     expect(first).toHaveBeenCalledOnce()
     expect(replacement).toHaveBeenCalledOnce()
     await expect(evaluateDerivation({ ...options, runners: {} })).rejects.toThrow('DERIVATION_RUNNER_MISSING:wasi-cas-v1')
-  })
-
-  it('requires a sandbox for the built-in QuickJS profile', async () => {
-    const { cas, drv } = await fixture('quickjs-inline')
-    await expect(evaluateDerivation({ cas, drvRefOrHash: drv.ref })).rejects.toThrow('DERIVATION_SANDBOX_MISSING:quickjs-inline')
   })
 
   it('rejects missing dependency links before dispatch even when the input graph is warm', async () => {

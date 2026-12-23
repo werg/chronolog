@@ -21,10 +21,8 @@ import {
   JetRegistry,
   LogApplicationSession,
   LogService,
-  setDefaultJetRegistry,
   notaryPolicy,
 } from '@chronolog/peer-session'
-import { connectLogApplication, serveLogApplication } from '@chronolog/peer-session/log-service'
 import { casRef, ContentAddressedStore, MemoryBytesStore, MerklePageFile, putTreeDag } from '@chronolog/records'
 import { compileWasmContinuation } from '../../materializer/src/wasm-continuation-compiler.js'
 import { runWasmContinuationQuantum } from '../../materializer/src/wasm-continuation-prototype.js'
@@ -271,7 +269,7 @@ describe('Phase 4: resumable proc/<id> continuations, O(1) CoW fork, and cross-l
     }
 
     const writer = await open(alice, { mode: 'execute' }, true)
-    const truster = await open(bob, { mode: 'trust', trustedSigners: new Set([alice.publicKeyHex]), threshold: 1 }, false)
+    const truster = await open(bob, { mode: 'trust', trustedSigners: new Set([alice.id]), threshold: 1 }, false)
 
     const std = await seedStandardModules(writer.cas)
     const progRef = await putWasmContinuationProgram(writer.cas, compiled, 'public')
@@ -466,7 +464,7 @@ describe('Phase 4: resumable proc/<id> continuations, O(1) CoW fork, and cross-l
     }
 
     const aliceApp = await open(alice, { mode: 'execute' }, true)
-    const bobApp = await open(bob, { mode: 'trust', trustedSigners: new Set([alice.publicKeyHex]), threshold: 1 }, false)
+    const bobApp = await open(bob, { mode: 'trust', trustedSigners: new Set([alice.id]), threshold: 1 }, false)
 
     // Verify jetDiagnostics() API on LogApplicationSession
     expect(aliceApp.jetDiagnostics()).toEqual({ auditMode: false, registry: null })
@@ -697,76 +695,6 @@ describe('Phase 4: resumable proc/<id> continuations, O(1) CoW fork, and cross-l
     expect(done.exitCode).toBe(0)
     expect(done.stdout).toBe('part1:part2')
     expect(await readFile()).toMatchObject({ text: done.stdout })
-  }, 120_000)
-
-  it('auto-attaches process-wide default JetRegistry and proxies jetDiagnostics over LogOwnerPort', async context => {
-    const defaultReg = new JetRegistry({ auditSampleRate: 0.25 })
-    defaultReg.register({
-      jetId: 'test-native-jet',
-      version: '1.0.0',
-      programHash: 'a'.repeat(64),
-      invoke: () => ({ value: null, usage: ZERO_USAGE, maxCallDepth: 0 }),
-    })
-    setDefaultJetRegistry(defaultReg)
-    context.onTestFinished(() => setDefaultJetRegistry(null))
-
-    const identity = createLogIdentity()
-    const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
-    // The service signs the anchors: writes are final SLACK_MS after their author time
-    const genesis = await createLog(host, { finality: notaryPolicy(host.identity.publicKeyHex, { slackMs: SLACK_MS, intervalMs: 0 }),
-      creator: identity, creatorAccountId: 'jet-user',
-      domains: [{ domain: 'os', isDefaultDomain: true, topics: ['vfs'] }],
-    })
-    const app = await LogApplicationSession.open({
-      genesis,
-      identity,
-      host,
-      store: new MemoryBytesStore(),
-      syncIntervalMs: 0,
-    })
-    context.onTestFinished(() => app.close())
-
-    const direct = app.jetDiagnostics()
-    expect(direct.auditMode).toBe(false)
-    expect(direct.registry?.auditSampleRate).toBe(0.25)
-    expect(direct.registry?.registered.map(j => j.jetId)).toEqual(['test-native-jet'])
-
-    const ch = new MessageChannel()
-    const stop = serveLogApplication(app, ch.port1, { access: 'read' })
-    context.onTestFinished(() => { stop(); ch.port1.close(); ch.port2.close() })
-    const remote = await connectLogApplication(ch.port2)
-    context.onTestFinished(() => remote.close())
-    const proxied = await remote.jetDiagnostics()
-    expect(proxied).toEqual(direct)
-
-    // The process default is shared: a session deciding finality (the standard verifier jets
-    // answer from its own registry) never changes what another session's registry lists or counts
-    const shared = { registered: direct.registry?.registered, hits: direct.registry?.hits, audits: direct.registry?.audits }
-    await app.sync()
-    // Its own finality jets are reported apart, audited at the shared registry's rate
-    expect(app.finalityJetDiagnostics()).toMatchObject({ auditSampleRate: 0.25, registered: [expect.objectContaining({ jetId: 'chronolog/finality/anchor-quorum:decideDomain' })] })
-    const second = await LogApplicationSession.open({ genesis, identity, host, store: new MemoryBytesStore(), syncIntervalMs: 0 })
-    context.onTestFinished(() => second.close())
-    expect(second.jetDiagnostics().registry).toMatchObject(shared)
-    // Opening over the synced log already decided its domain (no wait for finality): the second
-    // session's finality jets are its own, and the shared registry lists none of them
-    expect(second.finalityJetDiagnostics()).toMatchObject({ auditSampleRate: 0.25, registered: [expect.objectContaining({ jetId: 'chronolog/finality/anchor-quorum:decideDomain' })] })
-    expect(second.jetDiagnostics().registry?.registered.map(j => j.jetId)).toEqual(['test-native-jet'])
-    await second.sync()
-    expect(second.jetDiagnostics().registry).toMatchObject(shared)
-    expect(app.jetDiagnostics().registry).toMatchObject(shared)
-
-    // Explicit `jetRegistry: null` opts out of the process-wide default
-    const optOut = await LogApplicationSession.open({
-      genesis,
-      identity,
-      host,
-      store: new MemoryBytesStore(),
-      syncIntervalMs: 0,
-      jetRegistry: null,
-    })
-    context.onTestFinished(() => optOut.close())
-    expect(optOut.jetDiagnostics()).toEqual({ auditMode: false, registry: null })
   }, 120_000)
 
   it('suspends automatically on empty TTY fd_read(0), streams stdoutDelta, handles resize/SIGWINCH, and preserves Canvas2D present_frame across fork', async context => {

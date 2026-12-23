@@ -16,7 +16,7 @@ import {
 import { deleteBytesMany, readBytesMany, writeBytesMany, type BytesStore, type BytesStoreEntry } from './bytes-store.js'
 import { CasRetention, casRetentionOwner, type CasRetentionRevision, type CasRetentionUpdate, type CasRetentionNode } from './cas-retention.js'
 import { decodePrivateCasEnvelope, encodePrivateCasEnvelope } from './private-cas-envelope.js'
-import { CAS_COMPRESSION_MIN_BYTES, CAS_TRANSFER_MAX_INFLATED_BYTES, compressedCasBodyPlainLength, decodeCasBody, decodeCasBodyAsync, encodeCasBody, isCompressedCasBody, type CasCompression } from './cas-body-encoding.js'
+import { CAS_COMPRESSION_MIN_BYTES, CAS_TRANSFER_MAX_INFLATED_BYTES, compressedCasBodyPlainLength, decodeCasBody, decodeCasBodyAsync, encodeCasBodyAsync, isCompressedCasBody, type CasCompression } from './cas-body-encoding.js'
 
 export type CasPartition = 'public' | 'private'
 
@@ -80,8 +80,8 @@ export interface CasOptions {
    * The bound is the largest working set one run can finish with: a run restarts on each node it
    * misses, so past the bound (with the LRU cache) it faults per node and can run out of attempts
    * (`WASI_PROC_V3_MAX_ATTEMPTS_EXCEEDED`, as `%pip install numpy` did at 128 MiB). Other readers
-   * keep at most `maxCacheBytes`. The nodes are dropped when the last reader releases, or when the
-   * last whole-tree reader does and they exceed `maxCacheBytes`.
+   * keep at most `maxCacheBytes`. When the last reader releases, the nodes go to the read cache, for
+   * the next run of the same program; more than that cache may hold (`maxCacheBytes`) are dropped.
    */
   readonly maxRetainedBytes?: number
   readonly maxChunkBytes?: number
@@ -500,6 +500,8 @@ export class ContentAddressedStore {
    */
   readonly #retained = new Map<string, { readonly node: CasNode; readonly partitions: Set<CasPartition> }>()
   #retainedBytes = 0
+  /** `#sweepEpoch` as the first of them was read: content deleted since may be among them. */
+  #retainedEpoch = 0n
   #retainers = 0
   /** Readers holding `retainReads({ wholeTrees: true })`: while any does, the bound is `maxRetainedBytes`. */
   #treeReaders = 0
@@ -675,7 +677,7 @@ export class ContentAddressedStore {
    * envelope merge depends on the guard, so a retry never deflates the same node again. */
   async #prepareWrite(node: WriteNode, bodies?: Map<WriteNode, Uint8Array>): Promise<BytesStoreEntry> {
     const key = this.#key(node.partition, node.hash)
-    const body = bodies?.get(node) ?? this.#encodeBody(node)
+    const body = bodies?.get(node) ?? await this.#encodeBody(node)
     bodies?.set(node, body)
     if (node.partition === 'public') return { key, value: body === node.encoded ? copyBytes(body) : body }
     const old = await this.#store.get(key)
@@ -686,10 +688,9 @@ export class ContentAddressedStore {
     return { key, value: encodePrivateCasEnvelope(body, scopes, { maxBodyBytes: this.#maxChunkBytes + 65_536 }) }
   }
 
-  #encodeBody(node: WriteNode): Uint8Array {
-    const body = node.body !== undefined && this.#compression === 'deflate-raw' ? node.body
-      : this.#compressWrites ? encodeCasBody(node.encoded, this.#compression) : node.encoded
-    return body
+  async #encodeBody(node: WriteNode): Promise<Uint8Array> {
+    return node.body !== undefined && this.#compression === 'deflate-raw' ? node.body
+      : this.#compressWrites ? await encodeCasBodyAsync(node.encoded, this.#compression) : node.encoded
   }
 
   #nodeOf(entry: CacheEntry): CasNode {
@@ -925,7 +926,11 @@ export class ContentAddressedStore {
         // In the catalogue's lanes: holds, releases and publication finishes on this store no
         // longer win every round against a write's longer window (see CasRetention.commitGuarded).
         // A guard the store refused can follow a sweep, so presence is re-read on each attempt.
+        // Compressed before the guard is read, so a commit's window holds no compression.
         const bodies = new Map<WriteNode, Uint8Array>()
+        await Promise.all(chunk.map(async node => {
+          if (node.force === true || !this.#persisted(node.hash, node.partition)) bodies.set(node, await this.#encodeBody(node))
+        }))
         const done = await this.retention.commitGuarded(async revision => {
           this.#observeRevision(revision)
           const missing = chunk.filter(node => node.force === true || !this.#persisted(node.hash, node.partition))
@@ -1487,6 +1492,43 @@ export class ContentAddressedStore {
   }
 
   /**
+   * Read ahead for a reader holding `retainReads({ wholeTrees: true })`: load what lies under `roots`
+   * into the nodes it retains, breadth first, until `maxBytes` more are held. Read-ahead fills at most
+   * half of the retained bound, so what the reader does ask for keeps the other half. Best effort:
+   * a node the store does not hold is skipped. Returns the bytes it added.
+   */
+  async readAhead(roots: readonly string[], allowedPartition: CasPartition | 'any', maxBytes: number): Promise<number> {
+    const before = this.#retainedBytes
+    const end = Math.min(before + maxBytes, this.#retainLimit() / 2)
+    const seen = new Set<string>()
+    let level: readonly string[] = roots
+    while (this.#retainers > 0 && level.length > 0) {
+      const next: string[] = []
+      for (let at = 0; at < level.length;) {
+        const batch: string[] = []
+        for (; at < level.length && batch.length < 128; at++) {
+          const hash = level[at]!
+          if (seen.has(hash) || !HEX32.test(hash)) continue
+          seen.add(hash)
+          const held = this.getSyncView(hash, allowedPartition)
+          if (held === null) batch.push(hash)
+          else for (const link of held.links) next.push(link)
+        }
+        if (batch.length === 0) continue
+        if (this.#retainedBytes >= end) return this.#retainedBytes - before
+        const nodes = await this.getMany(batch, allowedPartition, { cache: false, view: true })
+        for (const [i, node] of nodes.entries()) {
+          if (node === null) continue
+          if (!this.#retain(batch[i]!, node, this.#partitionOf(batch[i]!, allowedPartition))) return this.#retainedBytes - before
+          for (const link of node.links) next.push(link)
+        }
+      }
+      level = next
+    }
+    return this.#retainedBytes - before
+  }
+
+  /**
    * Read a faulted node's descendants and requested siblings breadth first, bounded by node
    * count and half the cache byte capacity. Read-ahead may evict colder entries; active reader
    * working sets remain available through retainReads(). Every node checks its own scope grant.
@@ -1549,8 +1591,8 @@ export class ContentAddressedStore {
 
   /**
    * Keep every node demand-paged in from now until the returned release runs (several readers may
-   * hold it at once; the set empties when the last releases), so a reader that restarts after each
-   * fault (a reducer or query invocation) never loses the nodes it already faulted in.
+   * hold it at once), so a reader that restarts after each fault (a reducer or query invocation)
+   * never loses the nodes it already faulted in. The last to release leaves them to the read cache.
    */
   retainReads(options: { readonly wholeTrees?: boolean } = {}): () => void {
     this.#retainers++
@@ -1561,8 +1603,24 @@ export class ContentAddressedStore {
       if (released) return
       released = true
       if (trees) this.#treeReaders--
-      if (--this.#retainers === 0 || this.#retainedBytes > this.#retainLimit()) { this.#retained.clear(); this.#retainedBytes = 0 }
+      if (--this.#retainers === 0 || this.#retainedBytes > this.#retainLimit()) this.#letGo()
     }
+  }
+
+  /**
+   * Hold the retained nodes no longer. They are what was read last, so the read cache takes them as
+   * its newest entries: a program run again finds its packages checked and in memory, not stored
+   * and deflated. More than the cache may hold would only push each other out, and everything else.
+   */
+  #letGo(): void {
+    if (this.#retainedBytes <= this.#maxCacheBytes && this.#retainedEpoch === this.#sweepEpoch) {
+      for (const [hash, { node, partitions }] of this.#retained) {
+        const encoded = this.#cache.get(hash)?.encoded ?? encodeCasNode(node.bytes, node.links)
+        for (const partition of partitions) this.#touchCache(hash, encoded, partition)
+      }
+    }
+    this.#retained.clear()
+    this.#retainedBytes = 0
   }
 
   /** The bound on retained bytes: `maxRetainedBytes` while a whole-tree reader runs, else `maxCacheBytes`. */
@@ -1576,6 +1634,7 @@ export class ContentAddressedStore {
     const held = this.#retained.get(hash)
     if (held !== undefined) { held.partitions.add(partition); return true }
     if (this.#retainedBytes + node.bytes.byteLength > this.#retainLimit()) return false
+    if (this.#retained.size === 0) this.#retainedEpoch = this.#sweepEpoch
     this.#retained.set(hash, { node, partitions: new Set([partition]) })
     this.#retainedBytes += node.bytes.byteLength
     return true

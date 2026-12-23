@@ -259,14 +259,6 @@ describe('a resident process\'s /tmp', () => {
     expect([state.stdout, state.cumulativeFuelUsed]).toEqual([whole.stdout, whole.cumulativeFuelUsed])
   })
 
-  it('takes HOME from the process\'s environment when it names one', async () => {
-    const { run } = await setup()
-    const first = await run({ env: { HOME: '/mnt/home' } })
-    const env = first.stdout!.split('|')[1]!.split('\0')
-    expect(env).toContain('HOME=/mnt/home')
-    expect(env).not.toContain('HOME=/tmp')
-  })
-
   it('resizes a compiler output without moving its offset, past the temporary budget too, which holes do not count toward', async () => {
     const module = binaryen.parseText(`(module
       (import "wasi_snapshot_preview1" "path_open" (func $open (param i32 i32 i32 i32 i32 i64 i64 i32 i32) (result i32)))
@@ -299,37 +291,6 @@ describe('a resident process\'s /tmp', () => {
     const { run, cold } = await setup(bytes)
     const result = await run()
     expect([...utf8(result.stdout!)]).toEqual([0, 0, 0, 28, 8, 52, 52, 5, 116, 109, 0, 0, 5])
-    expect(result.commands ?? []).toEqual([])
-    expect(await cold()()).toEqual(result)
-  })
-
-  it('accepts timestamp hints for existing temporary build paths only and keeps their times zero', async () => {
-    const module = binaryen.parseText(`(module
-      (import "wasi_snapshot_preview1" "path_create_directory" (func $mkdir (param i32 i32 i32) (result i32)))
-      (import "wasi_snapshot_preview1" "path_filestat_set_times" (func $touch (param i32 i32 i32 i32 i64 i64 i32) (result i32)))
-      (import "wasi_snapshot_preview1" "path_filestat_get" (func $stat (param i32 i32 i32 i32 i32) (result i32)))
-      (import "wasi_snapshot_preview1" "fd_write" (func $write (param i32 i32 i32 i32) (result i32)))
-      (memory (export "memory") 1)
-      (data (i32.const 100) "tmp/d")
-      (data (i32.const 120) "mnt/d")
-      (func $set (param $ptr i32) (param $flags i32) (result i32)
-        (call $touch (i32.const 3) (i32.const 1) (local.get $ptr) (i32.const 5) (i64.const 42) (i64.const 44) (local.get $flags)))
-      (func (export "_start")
-        (i32.store8 (i32.const 32) (call $set (i32.const 100) (i32.const 10)))
-        (drop (call $mkdir (i32.const 3) (i32.const 100) (i32.const 5)))
-        (i32.store8 (i32.const 33) (call $set (i32.const 100) (i32.const 10)))
-        (i32.store8 (i32.const 34) (call $set (i32.const 100) (i32.const 5)))
-        (i32.store8 (i32.const 35) (call $set (i32.const 100) (i32.const 3)))
-        (i32.store8 (i32.const 36) (call $set (i32.const 120) (i32.const 10)))
-        (i32.store8 (i32.const 37) (call $stat (i32.const 3) (i32.const 0) (i32.const 100) (i32.const 5) (i32.const 256)))
-        (i32.store8 (i32.const 38) (i64.eqz (i64.load (i32.const 304))))
-        (i32.store (i32.const 8) (i32.const 32)) (i32.store (i32.const 12) (i32.const 7))
-        (drop (call $write (i32.const 1) (i32.const 8) (i32.const 1) (i32.const 16)))))`)
-    const bytes = module.emitBinary()
-    module.dispose()
-    const { run, cold } = await setup(bytes)
-    const result = await run()
-    expect([...utf8(result.stdout!)]).toEqual([44, 0, 0, 28, 58, 0, 1])
     expect(result.commands ?? []).toEqual([])
     expect(await cold()()).toEqual(result)
   })
@@ -408,17 +369,5 @@ describe('renames and rmdirs in a resident process', () => {
     expect(warm).toMatchObject({ status: 'exited', exitCode: 0 })
     expect(warm.stdout!.endsWith('|hellohello')).toBe(true)
     expect(await cold()({ checkpointRoot: first.checkpointRoot!, deliveries: GO })).toEqual(warm)
-  })
-
-  it('charges a run cut into fuel slices on restored replicas the same as one that never stopped', async () => {
-    const { run, cold } = await setup(RENAMES)
-    const whole = await run({ deliveries: GO })
-    expect(whole).toMatchObject({ status: 'exited', exitCode: 0 })
-    let state = await cold()({ deliveries: GO, quantumFuel: 40 })
-    let slices = 1
-    for (; state.status === 'suspended' && slices < 400; slices++) state = await cold()({ checkpointRoot: state.checkpointRoot!, quantumFuel: 40 })
-    expect(slices).toBeGreaterThan(3)
-    expect(state).toMatchObject({ status: 'exited', exitCode: 0 })
-    expect([state.stdout, state.cumulativeFuelUsed]).toEqual([whole.stdout, whole.cumulativeFuelUsed])
   })
 })

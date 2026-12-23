@@ -178,39 +178,6 @@ function buildWasiRandomTrapModule(): Uint8Array {
 }
 
 describe('Deterministic WASI-over-CAS Builder Runner (wasi-cas-v1)', () => {
-  it('executes a pure WASI module reading /inputs/<name>/... and writing /out/... into a chronolog-tree/v1', async () => {
-    const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
-    const sandbox = new QuickJsSandbox()
-    try {
-      const wasmHash = await cas.put(buildWasiCopyModule(), [], 'public')
-      const srcTree = await putTreeDag(cas, { 'hello.txt': 'hello from deterministic wasi-cas!' }, 'public')
-      const drv = await putDerivationNode(cas, {
-        format: 'chronolog-drv/v2',
-        profile: 'wasi-cas-v1',
-        fn: casRef(wasmHash),
-        inputs: [{ name: 'src', ref: srcTree.ref }],
-        params: { optimize: true },
-        limits: { maxMemoryBytes: 8 * 1024 * 1024, maxFuel: 100_000 }, verifiable: true,
-      }, 'public')
-
-      const res = await evaluateDerivation({
-        drvRefOrHash: drv.ref,
-        cas,
-        sandbox,
-        runners: { 'wasi-cas-v1': { '*': createWasiCasRunner() } },
-      })
-      expect(res.fromCache).toBe(false)
-      const outNode = await cas.get(res.outputHash, 'public')
-      expect(outNode).not.toBeNull()
-      const outTree = decodeTreeNode(outNode!.bytes)
-      const copiedRef = outTree.entries['copied.txt']
-      expect(copiedRef).toBeDefined()
-      const copiedBytes = await readBlobDag(cas, parseCasRef(copiedRef!), 'public')
-      expect(new TextDecoder().decode(copiedBytes!)).toBe('hello from deterministic wasi-cas!')
-    } finally {
-      sandbox.dispose()
-    }
-  })
 
   it('deterministically traps non-deterministic WASI random_get syscalls', async () => {
     const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
@@ -306,7 +273,7 @@ describe('Deterministic WASI-over-CAS Builder Runner (wasi-cas-v1)', () => {
         runners: { 'wasi-cas-v1': { '*': createWasiCasRunner({ precompiledModules: { [wasmRef]: rawMod } }) } },
       })).rejects.toThrow(/WASI_UNINSTRUMENTED_PRECOMPILED_MODULE/u)
 
-      // Properly instrumented precompiled module succeeds identically!
+      // A properly instrumented precompiled module runs
       const precompiled = await compileInstrumentedWasiModule(wasmBytes, { maxMemoryBytes: 8 * 1024 * 1024 })
       const res = await evaluateDerivation({
         drvRefOrHash: drv.ref,

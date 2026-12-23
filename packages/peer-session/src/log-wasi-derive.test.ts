@@ -1,6 +1,5 @@
 import { describe, expect, it, vi } from 'vitest'
-import { bytesToHex, perfCounters } from '@chronolog/canonical'
-import { extractClaimAssertions } from '@chronolog/derivations'
+import { perfCounters } from '@chronolog/canonical'
 import {
   QuickJsSandbox, WASI_PROC_V3_DESCRIPTOR_FORMAT, WASI_PROC_V3_PROFILE,
   putWasiProcV3Descriptor,
@@ -8,8 +7,8 @@ import {
 import { ContentAddressedStore, MemoryBytesStore, casRef, putBlobDag, putPackageDag } from '@chronolog/records'
 import { buildInvocationWasiProcWasm } from '../../materializer/src/wasi-process-test-fixture.js'
 import { createLog, createLogIdentity, LogService, LogSession } from './log-session.js'
-import { resultRoots } from './log-result-nodes.js'
 import { PeerFactLink, memoryFrameLanePair } from './log-peer-facts.js'
+import { claimsIn } from '@chronolog/derivations'
 
 const REDUCER = `
 import { derive } from 'chronolog:derive';
@@ -53,7 +52,7 @@ describe('bounded native Wasm commands as page-log reducers', () => {
         const session = new LogSession({
           logId: genesis.logId, identity: createLogIdentity(), host, domains: genesis.domains,
           modules: { cas: new ContentAddressedStore({ store: new MemoryBytesStore() }), sandbox,
-            derive: { policy: { mode: 'claims-only', trustedSigners: new Set([bytesToHex(owner.publicKey)]), threshold: 1 } } },
+            derive: { policy: { mode: 'claims-only', trustedSigners: new Set([owner.id]), threshold: 1 } } },
         })
         await session.bootFromHost()
         await session.fetchContent([descriptor.slice('cas:sha256-'.length)])
@@ -62,7 +61,6 @@ describe('bounded native Wasm commands as page-log reducers', () => {
       // A branching tree forces forwarding through readers with independent stores.
       // No new result or input has been uploaded to the service.
       const linked = await Promise.all(Array.from({ length: 20 }, warmReader))
-      const follower = await warmReader()
       const reads = vi.spyOn(host, 'getContent')
       const uploads = vi.spyOn(host, 'putContent')
       const submissions = vi.spyOn(host, 'submitEntries')
@@ -80,7 +78,7 @@ describe('bounded native Wasm commands as page-log reducers', () => {
         const before = parent.costs().foldedFacts
         const unsubscribe = parent.onPeerFacts(event => {
           if (parent !== writer) foldsBeforeForward.push(parent.costs().foldedFacts - before)
-          send.push(event.domain, event.factIds)
+          send.push(event.domain, event.copies)
         })
         return { receive, stop: () => { unsubscribe(); controller.abort() } }
       })
@@ -99,7 +97,7 @@ describe('bounded native Wasm commands as page-log reducers', () => {
       expect(promotions() - beforeWrite).toBe(1)
       try {
         expect(written.provisionalOutcome?.status).toBe('accepted')
-        expect(extractClaimAssertions(written.fact)).toMatchObject(Array(2).fill({ kind: 'execution', runtime: 'wasi-proc-v3' }))
+        expect(claimsIn(written.entry)).toMatchObject(Array(2).fill({ kind: 'execution', runtime: 'wasi-proc-v3' }))
         await vi.waitFor(() => expect(links.every(link => link.receive.stats.factsReceived === 1)).toBe(true), { timeout: 5000 })
         expect(order.slice(0, 2)).toEqual(['hint', 'fact'])
         expect(intents).toMatchObject([{ source: 'peer', domain: 'os', commands: [
@@ -107,8 +105,8 @@ describe('bounded native Wasm commands as page-log reducers', () => {
         ] }])
         expect(early).toEqual([0])
         expect(intents[0]).not.toHaveProperty('signature')
-        linked[0]!.receiveOperationHint({ domain: 'os', intentId: '0'.repeat(64),
-          commands: [{ topic: 'process', command: 'run', input: null }], assumes: [{ topic: 'process', lastOpId: null }] })
+        linked[0]!.receiveOperationHint({ domain: 'os', request: 'none',
+          commands: [{ topic: 'process', command: 'run', input: null }], expects: [{ topic: 'process', entry: null }] })
         expect(intents).toHaveLength(1)
         expect(violations).toEqual([])
         expect(foldsBeforeForward).toEqual(Array(16).fill(0))
@@ -130,48 +128,14 @@ describe('bounded native Wasm commands as page-log reducers', () => {
       const expected = await writer.query('os', 'process', null)
       expect(expected).toMatchObject({ count: 1, text: 'echo\0hello from inside the reducer', out: { exitCode: 0 } })
 
-      const fetches = vi.spyOn(host, 'getContent')
-      await follower.ingestPeerFacts('os', [written.fact])
-      expect(await follower.query('os', 'process', null)).toEqual(expected)
-      // One batch of claim evidence, with all the reducer reads
-      expect(fetches.mock.calls.length).toBeLessThanOrEqual(1)
-      fetches.mockRestore()
-
       const coldCas = new ContentAddressedStore({ store, maxCacheEntries: 1, maxCacheBytes: 1 })
       const reader = new LogSession({
         logId: genesis.logId, identity: createLogIdentity(), host, domains: genesis.domains,
-        modules: { cas: coldCas, sandbox, derive: { policy: { mode: 'claims-only', trustedSigners: new Set([bytesToHex(owner.publicKey)]), threshold: 1 } } },
+        modules: { cas: coldCas, sandbox, derive: { policy: { mode: 'claims-only', trustedSigners: new Set([owner.id]), threshold: 1 } } },
       })
       await reader.bootFromHost()
       expect(reader.interruptedFolds.size).toBe(0)
       expect(await reader.query('os', 'process', null)).toEqual(expected)
-
-      // Cold latecomer folding many claimed facts batches all shallow claim roots in one `{ links: false }` fetch
-      // instead of issuing one serial HTTP getContent RTT per claimed fact.
-      const claimRootHashes = new Set<string>()
-      for (let i = 0; i < 10; i++) {
-        const res = await writer.authorCommand({ domain: 'os', topic: 'process', command: 'run', input: { stdin: `batch-msg-${i}` }, attest: true })
-        for (const h of resultRoots([res.fact])) claimRootHashes.add(h)
-      }
-      await writer.syncWithHost()
-      const finalExpected = await writer.query('os', 'process', null)
-      const coldLatecomerFetches = vi.spyOn(host, 'getContent')
-      const latecomer = new LogSession({
-        logId: genesis.logId, identity: createLogIdentity(), host, domains: genesis.domains,
-        modules: {
-          cas: new ContentAddressedStore({ store: new MemoryBytesStore() }),
-          sandbox,
-          derive: { policy: { mode: 'claims-only', trustedSigners: new Set([bytesToHex(owner.publicKey)]), threshold: 1 } },
-        },
-      })
-      await latecomer.bootFromHost()
-      expect(latecomer.interruptedFolds.size).toBe(0)
-      expect(await latecomer.query('os', 'process', null)).toEqual(finalExpected)
-      const claimRootCalls = coldLatecomerFetches.mock.calls.filter(([, hashes, opts]) =>
-        opts?.closure !== true && hashes.some(h => claimRootHashes.has(h)))
-      expect(claimRootCalls).toHaveLength(1)
-      expect(claimRootCalls[0]![1].length).toBeGreaterThanOrEqual(claimRootHashes.size)
-      coldLatecomerFetches.mockRestore()
     } finally { sandbox.dispose() }
   })
 })

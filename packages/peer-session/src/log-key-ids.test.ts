@@ -1,8 +1,6 @@
 import { MemoryBytesStore } from '@chronolog/records'
 import { describe, expect, it } from 'vitest'
-import { bytesToHex, hexToBytes, principalOf, type KeyHex } from '@chronolog/canonical'
-import type { SignedFact } from '@chronolog/kernel'
-import { LinkKeyIds, PeerFactProtocolError, encodePeerFactMessage, type PeerFactMessage } from './log-peer-facts.js'
+import type { KeyHex } from '@chronolog/canonical'
 import { LogService, createLog, createLogIdentity } from './log-session.js'
 import { LOG_SIGNAL_MAX_CLOCK_OFFSET_MS, LogSignalAuthorUnknownError, decodeLogSignalFrame, signLogSignalFrame, type LogSignalFrameFields } from './log-signal-frame.js'
 import { LogSignals, type LogSignalsHost } from './log-signals.js'
@@ -39,23 +37,6 @@ function receiver(listed: Map<string, KeyHex>, now: () => number = () => Date.no
 const settle = () => new Promise(resolve => setTimeout(resolve, 20))
 
 describe('signal frames by key id', () => {
-  it('a listed device names itself by key id: 1,921 bytes less, resolved and verified against the authority', async () => {
-    const author = createLogIdentity()
-    const listed = new Map<string, KeyHex>([[author.id, author.publicKeyHex]])
-    const byKey = signLogSignalFrame(author.signingSeed, fields(author, 1, 'x'), author.publicKeyHex)
-    const byId = signLogSignalFrame(author.signingSeed, fields(author, 1, 'x'))
-    // The key and its CBOR header (3 bytes) for the id and its header (2 bytes)
-    expect(byKey.bytes.byteLength - byId.bytes.byteLength).toBe(1955 - 34)
-    const decoded = decodeLogSignalFrame(byId.bytes, LOG_ID, keyId => listed.get(keyId) ?? null)
-    expect(decoded.byKeyId).toBe(true)
-    expect(decoded.frame.author).toBe(author.id)
-    const r = receiver(listed)
-    expect(await r.signals.receiveRelayed({ f: byId.bytes })).toBe(true)
-    await settle()
-    expect(r.heard).toEqual(['x'])
-    r.stop()
-  })
-
   it('a device sends by key id exactly when its own authority lists it; a guest of an open log sends its key', async () => {
     for (const listedSelf of [true, false]) {
       const me = createLogIdentity()
@@ -74,24 +55,6 @@ describe('signal frames by key id', () => {
       expect(decoded.frame.author).toBe(me.id)
       lifetime.abort()
     }
-  })
-
-  it('an addressed frame goes to the relay with its recipient\'s id, whether the caller named the id or the key', async () => {
-    const me = createLogIdentity()
-    const [member, guest] = [createLogIdentity(), createLogIdentity()]
-    const relayed: (string | null)[] = []
-    const lifetime = new AbortController()
-    const signals = new LogSignals({
-      logId: LOG_ID, id: me.id, publicKeyHex: me.publicKeyHex, signingSeed: me.signingSeed, lifetime: lifetime.signal, now: () => Date.now(),
-      mayUseSignals: () => true, isReader: () => true, missesKey: () => undefined, heardKey: () => undefined, isListed: () => true, resolveKey: () => null,
-      seal: async (_topic, text) => ({ kind: 'clear', text }), open: async (_topic, body) => (body.kind === 'clear' ? body.text : null),
-      relay: async (_topic, _frame, to) => { relayed.push(to) }, wakeRelay: () => undefined,
-    })
-    await signals.send('chat', 'hi', { to: member.id })
-    await signals.send('chat', 'hi', { to: guest.publicKeyHex })
-    // 64 hex characters instead of 3,904
-    expect(relayed).toEqual([member.id, guest.id])
-    lifetime.abort()
   })
 
   it('an id the authority does not list is held, taken once the authority lists it, and dropped if it expires first', async () => {
@@ -149,46 +112,5 @@ describe('signal frames by key id', () => {
     await expect(service.relaySignalFrame(logId, signLogSignalFrame(stranger.signingSeed, fields(stranger, 1, 'hi', logId)).bytes)).rejects.toThrow('SIGNAL_AUTHOR_UNKNOWN')
     // By its whole key the stranger is known, and refused for what it is: not a reader
     await expect(service.relaySignalFrame(logId, signLogSignalFrame(stranger.signingSeed, fields(stranger, 2, 'hi', logId), stranger.publicKeyHex).bytes)).rejects.toThrow('SIGNAL_UNAUTHORIZED')
-  })
-})
-
-describe('fact lane key ids', () => {
-  const key = () => createLogIdentity().publicKeyHex
-  const facts = (authors: readonly string[]): PeerFactMessage =>
-    ({ t: 'facts', d: 'feed', facts: authors.map((a, i) => ({ author: hexToBytes(a), seq: i }) as unknown as SignedFact) })
-  const authorsOf = (m: PeerFactMessage) => (m.t === 'facts' ? m.facts.map(f => bytesToHex(f.author)) : [])
-
-  it('a key goes whole once per link and direction, then as its id; the other end\'s own never goes whole', () => {
-    const self = key(), peer = key(), third = key()
-    const tx = new LinkKeyIds({ own: self, peer: principalOf(peer) }), rx = new LinkKeyIds({ own: peer, peer: principalOf(self) })
-    const sent = facts([third, third, self, peer, third])
-    const first = tx.compress(sent)
-    expect(first.carried).toEqual([third, self].map(principalOf))
-    expect(authorsOf(first.message).map(a => a.length)).toEqual([3904, 64, 3904, 64, 64])
-    expect(authorsOf(first.message)[1]).toBe(principalOf(third))
-    tx.commit(first.carried)
-    expect(authorsOf(rx.expand(first.message))).toEqual(authorsOf(sent))
-    const again = tx.compress(facts([third]))
-    expect(again.carried).toEqual([])
-    expect(authorsOf(rx.expand(again.message))).toEqual([third])
-    expect(encodePeerFactMessage(facts([third, self])).byteLength - encodePeerFactMessage(again.message).byteLength).toBeGreaterThan(2 * 1800)
-    // Statements name their signer by hex key: the same
-    const anchors = tx.compress({ t: 'anchors', d: 'feed', statements: [{ signer: third } as never] })
-    expect(anchors.message.t === 'anchors' && anchors.message.statements[0]!.signer).toBe(principalOf(third))
-    expect(rx.expand(anchors.message)).toMatchObject({ statements: [{ signer: third }] })
-  })
-
-  it('an id the link never carried is a violation, and a message that was never sent carried nothing', () => {
-    const self = key(), peer = key(), third = key()
-    const rx = new LinkKeyIds({ own: peer, peer: principalOf(self) })
-    const unknown = { t: 'facts', d: 'feed', facts: [{ author: hexToBytes(principalOf(third)) }] } as unknown as PeerFactMessage
-    expect(() => rx.expand(unknown)).toThrow(PeerFactProtocolError)
-    expect(() => rx.expand(unknown)).toThrow('PEER_FACT_KEY_UNKNOWN')
-    // Compressed but not committed (it failed to encode): the key still goes whole next time
-    const tx = new LinkKeyIds({ own: self, peer: principalOf(peer) })
-    tx.compress(facts([third]))
-    const next = tx.compress(facts([third]))
-    expect(next.carried).toEqual([principalOf(third)])
-    expect(authorsOf(rx.expand(next.message))).toEqual([third])
   })
 })

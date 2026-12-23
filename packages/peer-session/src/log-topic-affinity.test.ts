@@ -1,9 +1,8 @@
+import { give, given } from './entries.fixture.js'
 import { describe, expect, it } from 'vitest'
 import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
 import { QuickJsSandbox } from '@chronolog/materializer'
-import { computeFactId } from '@chronolog/kernel'
 import { perfCounters } from '@chronolog/canonical'
-import { MessageChannel } from 'node:worker_threads'
 import {
   LogApplicationSession,
   LogService,
@@ -16,8 +15,6 @@ import {
   createTopicGroup,
 } from './index.js'
 import { memoryFrameLanePair } from './log-peer-facts.js'
-import { connectLogApplication, serveLogApplication, type LogOwnerPort } from './log-owner.js'
-import { TopicAffinityController, factCommandTopics, isAssertionOnlyFact } from './log-topic-affinity.js'
 
 const KV_PROGRAM = `export default {
   reduce(state, tx) {
@@ -58,36 +55,7 @@ async function setupKvLog(topics: readonly string[] = ['wm', 'win/a', 'win/b']) 
   return { host, alice, bob, genesis }
 }
 
-describe('TopicAffinityController & per-topic interest groups', () => {
-  it('ref-counts joined topics, merges always topics, and switches between focused and all modes', () => {
-    const events: string[][] = []
-    const ctrl = new TopicAffinityController({ mode: 'focused', always: ['wm', 'vfs'], backgroundFlushMs: 1000, backgroundFoldMs: 1000 })
-    ctrl.onChange(() => events.push(ctrl.active()))
-
-    expect(ctrl.mode).toBe('focused')
-    expect(ctrl.isInterested('wm')).toBe(true)
-    expect(ctrl.isInterested('proc-tree/a')).toBe(false)
-    expect(ctrl.wireTopics()).toEqual(['vfs', 'wm'])
-
-    const leave1 = ctrl.join('proc-tree/a')
-    const leave2 = ctrl.join('proc-tree/a')
-    expect(ctrl.isInterested('proc-tree/a')).toBe(true)
-    expect(ctrl.active()).toEqual(['proc-tree/a', 'vfs', 'wm'])
-    expect(events).toHaveLength(1)
-
-    leave1()
-    expect(ctrl.isInterested('proc-tree/a')).toBe(true)
-    expect(events).toHaveLength(1)
-
-    leave2()
-    expect(ctrl.isInterested('proc-tree/a')).toBe(false)
-    expect(events).toHaveLength(2)
-
-    ctrl.setMode('all')
-    expect(ctrl.isInterested('anything')).toBe(true)
-    expect(ctrl.wireTopics()).toBe('*')
-  })
-
+describe('per-topic interest groups', () => {
   it('fast-exchanges interested topics immediately, queues non-interested facts for background trickle, and flushes immediately on interest join', async () => {
     const { host, alice, bob, genesis } = await setupKvLog()
 
@@ -121,7 +89,7 @@ describe('TopicAffinityController & per-topic interest groups', () => {
       initiator: true, signal: stop.signal, peer: alice.id,
     })
     const stopForward = writer.session.onPeerFacts(ev => {
-      if (ev.source === 'author') linkW.push(ev.domain, ev.factIds)
+      if (ev.source === 'author') linkW.push(ev.domain, ev.copies)
     })
     linkW.start()
     linkR.start()
@@ -168,13 +136,12 @@ describe('TopicAffinityController & per-topic interest groups', () => {
     let changes = 0
     reader.session.onChange(() => { changes++ })
     const opB = await writer.write('win/b', 'set', { k: 'bg' })
-    const { facts } = await writer.session.peerFacts('app', [opB.id])
-    expect(factCommandTopics(facts[0]!)).toEqual(['win/b'])
-    expect(isAssertionOnlyFact(facts[0]!)).toBe(false)
+    const facts = await given(writer.session, 'app', [opB.id])
+    expect(facts[0]!.said.commands.map(c => c.topic)).toEqual(['win/b'])
 
     // Ingesting an unfocused topic fact stores it without immediately folding/notifying
-    const ingested = await reader.session.ingestPeerFacts('app', facts)
-    expect(ingested.added).toEqual([computeFactId(facts[0]!)])
+    const ingested = await give(reader.session, 'app', facts)
+    expect(ingested.added).toEqual([facts[0]!.said.id])
     expect(changes).toBe(0)
 
     // Reading through readView transparently flushes the deferred fold — zero stale reads!
@@ -257,44 +224,6 @@ describe('TopicAffinityController & per-topic interest groups', () => {
     group.close()
     await new Promise(r => setTimeout(r, 10))
     expect(leftInterests).toEqual(['proc-tree/p1'])
-  })
-
-  it('bridges remote interests over LogOwner and releases client leases on close', async () => {
-    const { host, alice, genesis } = await setupKvLog(['wm', 'doc/1'])
-    const app = await LogApplicationSession.open({
-      genesis,
-      identity: alice,
-      host,
-      store: new MemoryBytesStore(),
-      syncIntervalMs: 0,
-      topicAffinity: { mode: 'focused', always: ['wm'] },
-    })
-    await app.sync()
-    const { port1, port2 } = new MessageChannel()
-    const stopServe = serveLogApplication(app, port1 as unknown as LogOwnerPort)
-    const remote = await connectLogApplication(port2 as unknown as LogOwnerPort)
-
-    expect(await remote.interests.mode()).toBe('focused')
-    expect(await remote.interests.active()).toEqual(['wm'])
-
-    const leave = await remote.interests.join('doc/1')
-    expect(await remote.interests.active()).toEqual(['doc/1', 'wm'])
-    expect(app.interests.active()).toEqual(['doc/1', 'wm'])
-
-    leave()
-    await waitUntil(() => !app.interests.active().includes('doc/1'))
-    expect(app.interests.active()).toEqual(['wm'])
-
-    // Unreleased lease is cleaned up automatically when the owner detaches
-    await remote.interests.join('doc/1')
-    expect(app.interests.active()).toEqual(['doc/1', 'wm'])
-    stopServe()
-    expect(app.interests.active()).toEqual(['wm'])
-
-    remote.close()
-    port1.close()
-    port2.close()
-    await app.close()
   })
 
   it('does not trigger a full live-fold rebuild when an assertion-only companion fact sorts before its command at the same authorTime', async () => {

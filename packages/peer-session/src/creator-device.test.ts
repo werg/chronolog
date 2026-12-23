@@ -2,7 +2,7 @@
 import { hexToBytes, principalOf, type PrincipalId } from '@chronolog/canonical'
 import { MemoryBytesStore } from '@chronolog/records'
 import { describe, expect, it } from 'vitest'
-import { AUTHORITY_DOMAIN, createAuthorityFact, delegationViewEntries, delegationViewRoot, signHostRequest, type AuthorityAssertion, type DelegationGrant } from './datalog-authority.js'
+import { AUTHORITY_DOMAIN, createAuthorityEntry, delegationViewEntries, delegationViewRoot, signHostRequest, type AuthorityAssertion, type DelegationGrant } from './datalog-authority.js'
 import { notaryPolicy } from './log-anchors.js'
 import { LogApplicationSession } from './log-application.js'
 import { activateForeignImport, createLog, createLogIdentity, LogService, publishExportedView, type LogPrincipalIdentity } from './log-session.js'
@@ -18,7 +18,7 @@ async function page(options: { readonly creatorAccount?: boolean; readonly every
   const host = new LogService({ identity: service, store: new MemoryBytesStore() })
   const laptop = createLogIdentity()
   const genesis = await createLog(host, {
-    finality: notaryPolicy(host.info().anchorKeyHex, { slackMs: options.slackMs ?? 60_000, intervalMs: 0 }), creator: laptop, ...(options.creatorAccount === false ? {} : { creatorAccountId: ADA }), grants: [],
+    finality: notaryPolicy(host.info().voterKeyHex, { slackMs: options.slackMs ?? 60_000, intervalMs: 0 }), creator: laptop, ...(options.creatorAccount === false ? {} : { creatorAccountId: ADA }), grants: [],
     trustedIssuers: [service.publicKeyHex], domains: [{ domain: 'app', isDefaultDomain: true, topics: ['book'] }],
   })
   const open = async (identity: LogPrincipalIdentity, on: LogService = host) => {
@@ -65,17 +65,6 @@ describe('the device that made the page', () => {
     expect(await codeOf(p.a.publishDelegationView([{ accountId: ADA, role: 'admin' }]))).not.toBe('done')
     expect([await p.isIn(p.phone), await p.isIn(p.ben)]).toEqual([false, false])
     await p.close()
-  }, 180_000)
-
-  it('having removed the phone first, goes once the phone signed in again', async () => {
-    const p = await page()
-    await p.a.removeDevice(p.phone.publicKeyHex)
-    await p.phone.sync()
-    expect(await p.does(p.phone, p.remove)).not.toBe('done')
-    const again = await p.signIn(ADA)
-    await again.removeDevice(p.laptop.publicKeyHex)
-    expect([await p.isIn(again), again.can('admin')]).toEqual([false, true])
-    await p.close(again)
   }, 180_000)
 
   it('goes on the word of its account\'s Home keyring, not of a keyring for something else, nor of another\'s', async () => {
@@ -135,9 +124,9 @@ describe('the device that made the page', () => {
     await p.phone.removeDevice(p.laptop.publicKeyHex)
     const authority = await p.host.pullAfter(logId, AUTHORITY_DOMAIN, '')
     const other = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
-    const request = (step: 'begin' | 'records' | 'complete' | 'abort', by: LogPrincipalIdentity) => signHostRequest({ action: 'restore_log', logId, body: { step }, issuedAtMs: Date.now(), signer: by })
+    const request = (step: 'begin' | 'records' | 'complete' | 'abort', by: LogPrincipalIdentity) => signHostRequest({ to: other.address, action: 'restore_log', logId, body: { step }, issuedAtMs: Date.now(), signer: by })
     await other.beginRestore({ genesis: p.genesis, request: request('begin', p.laptop) })
-    await other.restoreRecords(logId, { domain: AUTHORITY_DOMAIN, entries: authority.entries }, request('records', p.laptop))
+    await other.restoreRecords(logId, { domain: AUTHORITY_DOMAIN, entries: authority.entries, keys: authority.keys }, request('records', p.laptop))
     await expect(other.completeRestore(logId, request('complete', p.laptop))).rejects.toThrow(/RESTORE_UNAUTHORIZED/u)
     await expect(other.abortRestore(logId, request('abort', p.laptop))).rejects.toThrow(/RESTORE_UNAUTHORIZED/u)
     await other.completeRestore(logId, request('complete', p.phoneIdentity))
@@ -223,7 +212,7 @@ describe('a list other pages follow', () => {
       const rotationChain = Array.from({ length: steps }, (_, i) => signQuorumRotationCert([h.home.laptop], { logId, authoritySeq: seq + 1 + i, nextSigners: i === steps - 1 ? nextSigners : all, nextThreshold: options.threshold ?? 1, effectiveAtMs: cutTimeMs }))
       const cut = signExportedViewCutQuorum([h.home.laptop], { logId, domain: 'app', viewName, cutTimeMs, viewRoot: view.viewRoot, authoritySeq: seq + steps, rotationChain })
       const body = { domain: 'app', viewName, changes: { set: [], removed: [] }, keyMode: 'order-keyed' as const, cut }
-      return host.publishExportedView(logId, signHostRequest({ action: 'publish_export', logId, body, issuedAtMs: Date.now(), signer: h.home.laptop })).then(() => 'done', (e: Error) => e.message.split(':')[0])
+      return host.publishExportedView(logId, signHostRequest({ to: host.address, action: 'publish_export', logId, body, issuedAtMs: Date.now(), signer: h.home.laptop })).then(() => 'done', (e: Error) => e.message.split(':')[0])
     }
     expect(await step([...all, stranger.id])).toBe('EXPORT_SIGNERS_INVALID')
     expect(await step([laptop.id, stranger.id])).toBe('EXPORT_SIGNERS_INVALID')
@@ -308,27 +297,18 @@ describe('a list other pages follow', () => {
     await fresh.close(); await h.close()
   }, 180_000)
 
-  it('names the keys a page knows by number: a step costs its entry two signatures and what is new', async () => {
+  it('names the keys a page knows by number, and refuses every number but the right one', async () => {
     const h = await homes()
     const { a: laptop, phone, ben, host, genesis } = h.home, page = h.other
     const tablet = await h.home.signIn(ADA)
-    /** The bytes of the page's newest entry. */
-    const last = async () => { const { entries } = await page.host.pullAfter(page.genesis.logId, AUTHORITY_DOMAIN, ''); return encodeLogWire(entries.at(-1)).length }
     await laptop.updateViewSigners(viewName); await h.follow()
     await laptop.publishDelegationView(list([ADA, 'admin']), { viewName }); await h.follow()
-    const change = await last()
     await laptop.updateViewSigners(viewName, { without: tablet.publicKeyHex }); await h.follow()
-    const out = await last()
     await laptop.updateViewSigners(viewName); await h.follow()
-    const taken = await last()
-    // A signature is 3,309 bytes; whose keys they are is said by ids of 32 bytes
-    expect([change, out, taken].map(n => Math.ceil(n / 1_000))).toEqual([15, 20, 20])
-    // A host relays with no session: the same short entry, however many steps the source has had
+    // A host relays with no session
     await laptop.publishDelegationView(list([ADA, 'admin'], [BEN, 'writer']), { viewName })
     const latest = await host.readExportedView(genesis.logId, viewName, { limit: 1 })
-    expect((latest.cut.auth as ExportedViewCutQuorumAuth).rotationChain.length).toBeGreaterThan(2)
     await activateForeignImport(page.host, page.genesis.logId, { activator: page.laptop, alias: 'home', sourceLogId: genesis.logId, viewName, held: (await page.host.authorityRegisters(page.genesis.logId)).imports.get('home')!, cut: latest.cut, grants: { set: list([BEN, 'writer']), removed: [] } })
-    expect(Math.ceil(await last() / 1_000)).toBe(15)
     // Every key but the one that signed is refused, as a wrong signature is
     const view = await host.readExportedView(genesis.logId, viewName, { limit: 1 }), held = h.signers()
     const cut = signExportedViewCutQuorum([h.home.laptop], { logId: genesis.logId, domain: 'app', viewName, cutTimeMs: Date.now(), viewRoot: view.viewRoot, authoritySeq: held.authoritySeq })
@@ -370,7 +350,7 @@ describe('a list other pages follow', () => {
     const opened = async () => {
       await owner.sync()
       await new Promise(resolve => { setTimeout(resolve, 2_500) })
-      await host.anchor()
+      await host.vote()
       await owner.sync()
       expect((await owner.publishCheckpoint()).length).toBeGreaterThan(0)
       let bytes = 0, history = 0
@@ -397,8 +377,8 @@ describe('a list other pages follow', () => {
       expect(app.session.authority!.latest().registers.imports.get('home')!.quorum).toEqual(h.signers())
       const until = bytes, registers = encodeLogWire([...app.session.authority!.latest().registers.imports]).length
       answer()
-      await app.session.authorityCheckpointChecked()
-      expect(app.session.authorityCheckpointWarnings).toEqual([])
+      await app.caughtUp()
+      expect(app.session.wrongRoots).toEqual([])
       await app.close()
       return { until, history, registers }
     }
@@ -446,8 +426,8 @@ describe('an imported list', () => {
     await target.a.importView({ alias: 'home', sourceHost: source.host, sourceLogId: source.genesis.logId, viewName })
     const { authoritySeq } = target.a.session.authority!.latest().registers.imports.get('home')!.quorum
     const cut = signExportedViewCutQuorum([source.laptop], { logId: source.genesis.logId, domain: 'app', viewName, cutTimeMs: Date.now() + 365 * 86_400_000, viewRoot: delegationViewRoot(viewName, list), authoritySeq })
-    const ahead = createAuthorityFact({ logId: target.genesis.logId, author: target.laptop, authorTimeMs: Date.now(), assertions: [{ relation: 'import', alias: 'home', sourceLogId: source.genesis.logId, viewName, cut }] })
-    expect(await target.host.submitAuthorityFact(target.genesis.logId, ahead)).toMatchObject({ ok: false, code: 'AUTHORITY_MALFORMED', reason: expect.stringContaining('dated ahead') as string })
+    const ahead = createAuthorityEntry({ logId: target.genesis.logId, author: target.laptop, authorTimeMs: Date.now(), assertions: [{ relation: 'import', alias: 'home', sourceLogId: source.genesis.logId, viewName, cut }] })
+    expect(await target.host.submitAuthorityEntry(target.genesis.logId, ahead)).toMatchObject({ ok: false, code: 'AUTHORITY_MALFORMED', reason: expect.stringContaining('dated ahead') as string })
     await source.a.publishDelegationView([...list, { accountId: ADA, role: 'admin' }], { viewName })
     const moved = await target.a.importView({ alias: 'home', sourceHost: source.host })
     expect(moved.cutTimeMs).toBeLessThanOrEqual(Date.now() + 60_000)

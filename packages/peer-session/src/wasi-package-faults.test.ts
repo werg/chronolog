@@ -52,7 +52,7 @@ async function packageLog(context: { onTestFinished(fn: () => unknown): void }, 
   { write = true, drives = {} }: { readonly write?: boolean; readonly drives?: Readonly<Record<string, Readonly<Record<string, string>>>> } = {}) {
   const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
   const alice = createLogIdentity()
-  const genesis = await createLog(host, { finality: notaryPolicy(host.info().anchorKeyHex, { slackMs: SLACK_MS, intervalMs: 0 }), creator: alice, creatorAccountId: 'alice',
+  const genesis = await createLog(host, { finality: notaryPolicy(host.info().voterKeyHex, { slackMs: SLACK_MS, intervalMs: 0 }), creator: alice, creatorAccountId: 'alice',
     domains: [{ domain: 'os', isDefaultDomain: true, topics: ['tool'] }] })
   const writer = await LogApplicationSession.open({ genesis, identity: alice, host, store: new MemoryBytesStore(), syncIntervalMs: 0,
     derive: { policy: { mode: 'execute' }, attest: false } })
@@ -117,19 +117,12 @@ export default {
   const withheld = new Set<string>()
   type Request = (typeof requests)[number]
   const gate = { armed: null as ((r: Request) => boolean) | null, held: false, release: () => {}, arm(which: (r: Request) => boolean) { this.armed = which } }
-  // Lose one speculative request before it reaches the host. Count the
-  // fallback requests separately from that failed transport attempt.
-  const loss = { matches: (_r: Request) => false, dropped: 0 }
   const counted = new Proxy(host, {
     get(target, key) {
       const value = Reflect.get(target, key) as unknown
       if (key !== 'getContent') return typeof value === 'function' ? (value as (...a: unknown[]) => unknown).bind(target) : value
       return async (...args: Parameters<LogService['getContent']>) => {
         const request = { hashes: [...args[1]], closure: args[2]?.closure === true, bytes: 0, got: [] as readonly string[] }
-        if (loss.dropped === 0 && loss.matches(request)) {
-          loss.dropped++
-          throw new Error('test: lost prefetch')
-        }
         requests.push(request)
         if (gate.armed?.(request) === true) {
           gate.armed = null
@@ -155,7 +148,7 @@ export default {
     if (options.sync !== false) await reader.sync()
     return reader
   }
-  return { writer, image: image.slice('cas:sha256-'.length), program, drive, expected, cold, requests, gate, loss, withheld, packages, unread, libraries, libraryRoots }
+  return { writer, image: image.slice('cas:sha256-'.length), program, drive, expected, cold, requests, gate, withheld, packages, unread, libraries, libraryRoots }
 }
 
 const fetched = (requests: readonly { readonly got: readonly string[] }[]) => new Set(requests.flatMap(r => r.got))
@@ -219,12 +212,11 @@ async function whileProgramWaits(
 }
 
 describe('a run\'s package faults', () => {
-  for (const drop of [false, true]) it((drop ? '' : 'prefetched: ') + 'a cold run that stats every package\'s library asks once for the package roots, alone, and then for nothing of theirs', async context => {
-    const { expected, cold, requests, packages, unread, libraries, loss } = await packageLog(context,
+  it('a cold run that stats every package\'s library asks once for the package roots, alone, and then for nothing of theirs', async context => {
+    const { expected, cold, requests, packages, unread, libraries } = await packageLog(context,
       names => ['tool', ...names.flatMap((name, i) => [...(i > 0 ? [';;'] : []), 'stat', `/pkg/${name}/lib`])])
     expect(expected).toMatchObject({ exitCode: 0 })
     expect((expected as { last: string }).last.split('\n').filter(line => line.includes('dir=true'))).toHaveLength(PACKAGES)
-    if (drop) loss.matches = r => r.hashes.includes(packages.lib0!.slice('cas:sha256-'.length))
     const reader = await cold()
     // The output and the fuel of the run with everything held
     expect(await reader.query('tool', null)).toEqual(expected)
@@ -239,7 +231,6 @@ describe('a run\'s package faults', () => {
     expect(overlap(got, unread)).toEqual([])
     for (const tree of libraries.values()) expect(overlap(got, tree)).toEqual([])
     expect(requests.reduce((sum, r) => sum + r.bytes, 0)).toBeLessThan(64 * 1024)
-    expect(loss.dropped).toBe(Number(drop))
   }, 60_000)
 
   it('a cold run that stats every library, then lists one and reads a file in it, fetches the indexes alone and that library whole, and no other library\'s files', async context => {
@@ -266,10 +257,9 @@ describe('a run\'s package faults', () => {
     expect(requests.reduce((sum, r) => sum + r.bytes, 0)).toBeLessThan(64 * 1024)
   }, 60_000)
 
-  for (const drop of [false, true]) it((drop ? '' : 'prefetched: ') + 'a run\'s fetch of package roots joins an idle prefetch of one already in flight, which goes on afterwards', async context => {
-    const { expected, cold, requests, gate, packages, unread, loss } = await packageLog(context,
+  it('a run\'s fetch of package roots joins an idle prefetch of one already in flight, which goes on afterwards', async context => {
+    const { expected, cold, requests, gate, packages, unread } = await packageLog(context,
       names => ['tool', ...names.flatMap((name, i) => [...(i > 0 ? [';;'] : []), 'stat', `/pkg/${name}/lib`])])
-    if (drop) loss.matches = r => !r.closure && r.hashes.includes(packages.lib1!.slice('cas:sha256-'.length))
     const tasks: (() => void)[] = []
     const reader = await cold({ sync: false, idlePrefetch: { schedule: work => { tasks.push(work) }, saveData: false, storageFree: async () => undefined } })
     const roots = Object.values(packages).map(ref => ref.slice('cas:sha256-'.length))
@@ -300,11 +290,10 @@ describe('a run\'s package faults', () => {
       for (const h of unread) if (requests.some(r => r.got.includes(h))) return
       throw new Error('the prefetch did not go on')
     }, { timeout: 10_000, interval: 50 })
-    expect(loss.dropped).toBe(Number(drop))
   }, 60_000)
 
-  for (const drop of [false, true]) it((drop ? '' : 'prefetched: ') + 'a cold scratchpad\'s run fetches the image node alone, into the scratchpad, and no node of a package it does not read', async context => {
-    const { writer, image, cold, requests, unread, libraries, loss } = await packageLog(context,
+  it('a cold scratchpad\'s run fetches the image node alone, into the scratchpad, and no node of a package it does not read', async context => {
+    const { writer, image, cold, requests, unread, libraries } = await packageLog(context,
       names => ['tool', ...names.flatMap((name, i) => [...(i > 0 ? [';;'] : []), 'stat', `/pkg/${name}/lib`])], { write: false })
     const submission = { updates: [{ topic: 'tool', command: 'run', input: {} }] }
     // What the run gives where everything is held
@@ -315,7 +304,6 @@ describe('a run\'s package faults', () => {
     expect(expected).toMatchObject({ exitCode: 0 })
     // A replica that holds the log's bindings and none of the image runs it in a scratchpad
     const reader = await cold()
-    if (drop) loss.matches = r => r.hashes.includes(image)
     requests.length = 0
     const scratch = await reader.branch({ domain: 'os', follow: false, scratchpad: true })
     context.onTestFinished(() => scratch.close())
@@ -328,33 +316,6 @@ describe('a run\'s package faults', () => {
     for (const tree of libraries.values()) expect(overlap(got, tree)).toEqual([])
     expect(requests.reduce((sum, r) => sum + r.bytes, 0)).toBeLessThan(64 * 1024)
     // All it fetched went into the scratchpad: the replica's own store holds none of it
-    for (const h of got) expect(await reader.cas.get(h, 'public')).toBeNull()
-    expect(loss.dropped).toBe(Number(drop))
-  }, 60_000)
-
-  it('a cold scratchpad\'s run fetches a library it reads whole in one closure answer, into the scratchpad alone', async context => {
-    const { writer, cold, requests, unread, libraries, libraryRoots } = await packageLog(context,
-      names => ['tool', ...names.flatMap(name => ['stat', `/pkg/${name}/lib`, ';;']), 'ls', '/pkg/lib3/lib/lib3', ';;', 'cat', '/pkg/lib3/lib/lib3/__init__.py'], { write: false })
-    const submission = { updates: [{ topic: 'tool', command: 'run', input: {} }] }
-    const warm = await writer.branch({ domain: 'os', follow: false, scratchpad: true })
-    context.onTestFinished(() => warm.close())
-    expect(await warm.submit(submission)).toMatchObject({ accepted: true })
-    const expected = await warm.query('tool', null)
-    expect((expected as { last: string }).last).toContain("name = 'lib3'")
-    const reader = await cold()
-    requests.length = 0
-    const scratch = await reader.branch({ domain: 'os', follow: false, scratchpad: true })
-    context.onTestFinished(() => scratch.close())
-    expect(await scratch.submit(submission)).toMatchObject({ accepted: true })
-    expect(await scratch.query('tool', null)).toEqual(expected)
-    // The library it reads a file of comes whole, in one closure answer, as on the replica itself
-    const tree = libraries.get('lib3')!
-    const lib = libraryRoots.get('lib3')!
-    expect(requests.filter(r => r.got.some(h => tree.has(h) && h !== lib)).map(r => [r.hashes, r.closure]))
-      .toEqual([[[...tree].filter(h => h !== lib).sort(), true]])
-    const got = fetched(requests)
-    expect(overlap(got, unread)).toEqual([])
-    // Into the scratchpad's overlay: the replica's store holds none of it
     for (const h of got) expect(await reader.cas.get(h, 'public')).toBeNull()
   }, 60_000)
 
@@ -373,15 +334,6 @@ describe('a run\'s package faults', () => {
     const got = fetched(requests)
     for (const h of [program, file, ...roots]) expect(got.has(h)).toBe(true)
     for (const h of got) expect(await reader.cas.get(h, 'public')).toBeNull()
-  }, 60_000)
-
-  it('a trusting replica that runs a step nobody claimed asks for what the run reads at once before its first attempt, the drive file as the claimed answer read', async context => {
-    const { writer, reader, submission, expected, requests, gate, program, roots, file } = await claimedRun(context)
-    expect((await (await writer.submit({ ...submission, attest: false })).finalized()).outcome).toBe('accepted')
-    await whileProgramWaits(requests, gate, { program, roots, file }, () => reader.sync())
-    expect(reader.costs().executedSteps).toBe(1)
-    expect(await reader.query('tool', null)).toEqual(expected)
-    for (const h of [program, file, ...roots]) expect(requests.filter(r => r.hashes.includes(h))).toHaveLength(1)
   }, 60_000)
 
   it('a run whose drive file the host lacks faults on it as without the prefetch, and gives the same answer once the host has it', async context => {
@@ -439,28 +391,4 @@ describe('a run\'s package faults', () => {
     expect(overlap(fetched(requests), await unread('third'))).toEqual([])
     expect(fetched(requests).has(program)).toBe(false)
   }, 90_000)
-
-  it('a package root whose fellow root the host lacks is still fetched alone, never with its package', async context => {
-    const { expected, cold, requests, withheld, packages, unread, libraries } = await packageLog(context,
-      names => ['tool', ...names.flatMap((name, i) => [...(i > 0 ? [';;'] : []), 'stat', `/pkg/${name}/lib`])])
-    const roots = Object.values(packages).map(ref => ref.slice('cas:sha256-'.length))
-    // The host lacks the last package's root: the one request for every root fails
-    const lacking = roots[roots.length - 1]!
-    withheld.add(lacking)
-    const reader = await cold()
-    // The run stops at the root the host lacks, and asked for each other root by itself
-    expect(reader.session.interruptedFolds.get('os')).toMatchObject({ reason: 'missing-content', missing: [lacking] })
-    for (const root of roots) expect(requests.some(r => r.hashes.includes(root) && !r.closure)).toBe(true)
-    expect(requests.filter(r => r.closure && r.hashes.some(h => roots.includes(h)))).toEqual([])
-    // Nothing below any root: no package's files, no library
-    const got = fetched(requests)
-    expect(overlap(got, unread)).toEqual([])
-    for (const tree of libraries.values()) expect(overlap(got, tree)).toEqual([])
-    // Once the host has it, the run goes on from there with the same output as where all is held
-    withheld.clear()
-    await reader.sync()
-    expect(reader.session.interruptedFolds.size).toBe(0)
-    expect(await reader.query('tool', null)).toEqual(expected)
-    expect(overlap(fetched(requests), unread)).toEqual([])
-  }, 60_000)
 })

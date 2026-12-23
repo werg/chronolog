@@ -1,7 +1,7 @@
 import { bytesToHex, sha256Sync, utf8 } from '@chronolog/canonical'
-import { NegentropyReconciler, computeNegentropyFingerprint, type NegentropyItem, type NegentropyMessage } from '@chronolog/kernel'
+import { NegentropyReconciler, type NegentropyItem, type NegentropyMessage } from '@chronolog/kernel'
 import { describe, expect, it } from 'vitest'
-import { NegentropyIndex, negentropyFingerprint, type NegentropyIndexStore } from './negentropy-index.js'
+import { NegentropyIndex, type NegentropyIndexStore } from './negentropy-index.js'
 
 /** A seeded generator, so a failure names the set that caused it. */
 function rng(seed: number): () => number {
@@ -60,18 +60,6 @@ async function sync(
 }
 
 describe('persistent Negentropy index', () => {
-  it('fingerprints exactly as the kernel does', () => {
-    const items = Array.from({ length: 40 }, (_, i) => ({ timestamp: i, id: idOf(i, 'fp') }))
-    let sum = 0n
-    for (const it of items) {
-      let v = 0n
-      for (let i = 31; i >= 0; i--) v = (v << 8n) | BigInt(parseInt(it.id.slice(i * 2, i * 2 + 2), 16))
-      sum += v
-    }
-    expect(negentropyFingerprint(sum, items.length)).toBe(computeNegentropyFingerprint(items))
-    expect(negentropyFingerprint(0n, 0)).toBe(computeNegentropyFingerprint([]))
-  })
-
   it('answers every round exactly as the in-memory reconciler over the same items', async () => {
     for (const seed of [1, 7, 42, 1234, 99991]) {
       const r = rng(seed)
@@ -82,6 +70,8 @@ describe('persistent Negentropy index', () => {
       // Insert in a shuffled order: the tree's shape must not change the answers
       const shuffled = [...serverItems].sort(() => r() - 0.5)
       const { index } = await indexOf(shuffled)
+      // An item it already holds is ignored
+      await index.insert(shuffled[0]!)
       expect(await index.size()).toBe(new Set(serverItems.map(i => `${i.timestamp}:${i.id}`)).size)
 
       const viaMemory = await sync(new NegentropyReconciler(clientItems), m => Promise.resolve(new NegentropyReconciler(serverItems).reconcile(m)))
@@ -92,13 +82,6 @@ describe('persistent Negentropy index', () => {
       expect(viaIndex.serverHas).toEqual([...serverIds].filter(id => !clientIds.has(id)).sort())
       expect(viaIndex.serverNeeds).toEqual([...clientIds].filter(id => !serverIds.has(id)).sort())
     }
-  })
-
-  it('ignores an item it already holds', async () => {
-    const { index, store } = await indexOf([{ timestamp: 1, id: idOf(1, 'd') }])
-    await index.insert({ timestamp: 1, id: idOf(1, 'd') })
-    expect(await index.size()).toBe(1)
-    expect(store.reads).toBeGreaterThan(0)
   })
 
   it('reads a number of nodes per round that does not grow with the set', async () => {

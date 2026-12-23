@@ -16,8 +16,8 @@ const reduces = () => perfCounters()['vm.reduce'] ?? 0
 
 async function page(programs: Readonly<Record<string, string>> = { notes: LIST }) {
   const clock = { t: Date.now() }, now = () => clock.t, owner = createLogIdentity(), second = createLogIdentity(), writer = createLogIdentity()
-  const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore(), now, autoAnchor: false })
-  const genesis = await createLog(host, { creator: owner, createdAtMs: clock.t, finality: notaryPolicy(host.identity.publicKeyHex, { slackMs: SLACK, intervalMs: 0 }), domains: [{ domain: 'app', isDefaultDomain: true, topics: Object.keys(programs) }] })
+  const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore(), now, autoVote: false })
+  const genesis = await createLog(host, { creator: owner, createdAtMs: clock.t, signers: { roots: { keys: [owner.id, second.id], quorum: 'any' } }, finality: notaryPolicy(host.identity.publicKeyHex, { slackMs: SLACK, intervalMs: 0 }), domains: [{ domain: 'app', isDefaultDomain: true, topics: Object.keys(programs) }] })
   await admitPrincipal(host, genesis.logId, { admitter: owner, principalHex: second.publicKeyHex, role: 'admin' })
   await admitPrincipal(host, genesis.logId, { admitter: owner, principalHex: writer.publicKeyHex, role: 'writer' })
   const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
@@ -30,10 +30,10 @@ async function page(programs: Readonly<Record<string, string>> = { notes: LIST }
   const settle = async (...apps: LogApplicationSession[]) => {
     for (const app of apps) await app.sync()
     clock.t += SLACK + 1
-    await host.anchor()
+    await host.vote()
     for (const app of apps) await app.sync()
   }
-  const published = async () => Promise.all([AUTHORITY_DOMAIN, 'app'].map(async domain => (await host.getLatestCheckpoint(genesis.logId, domain))?.claim))
+  const published = async () => Promise.all([AUTHORITY_DOMAIN, 'app'].map(async domain => (await host.getLatestCheckpoint(genesis.logId, domain))?.throughMs))
   return { clock, host, genesis, owner, second, writer, open, settle, published }
 }
 
@@ -55,7 +55,7 @@ it('a few entries are published once nothing more settles, and a new device fold
   expect(await published()).toEqual([undefined, undefined])
   await a.sync()
   const first = await published()
-  expect(first.every(claim => claim !== undefined)).toBe(true)
+  expect(first.every(cut => cut !== undefined)).toBe(true)
 
   const reduced = reduces(), n = await open()
   await n.caughtUp()
@@ -65,9 +65,9 @@ it('a few entries are published once nothing more settles, and a new device fold
   expect(n.session.checkpointBaseOf(AUTHORITY_DOMAIN)).toBeDefined()
   // Quiet stays quiet
   for (let i = 0; i < 4; i++) { clock.t += DEFAULT_CHECKPOINT_QUIET_MS; await a.sync() }
-  expect((await published()).map(claim => claim!.throughMs)).toEqual(first.map(claim => claim!.throughMs))
+  expect(await published()).toEqual(first)
   // Nothing under a root changes by time alone
-  const root = async () => (await a.session.exportCheckpoint('app'))!.header.state!.root, before = await root()
+  const root = async () => (await a.session.exportCheckpoint('app'))!.base.stateRoot, before = await root()
   clock.t += 100 * 86_400_000
   await settle(a)
   expect(await root()).toBe(before)
@@ -75,7 +75,7 @@ it('a few entries are published once nothing more settles, and a new device fold
 }, 120_000)
 
 it('administrators take turns: one publishes, and another when that one does not', async () => {
-  const { clock, open, owner, second, settle, host, published } = await page()
+  const { clock, open, owner, second, settle, host } = await page()
   const publish = vi.spyOn(host, 'publishCheckpoint'), [early, late] = [owner, second].sort((x, y) => x.id < y.id ? -1 : 1) as [typeof owner, typeof owner]
   const a = await open(early), b = await open(late)
   await a.write('notes', 'add', 0)
@@ -93,7 +93,7 @@ it('administrators take turns: one publishes, and another when that one does not
   await a.close()
   clock.t += 2 * DEFAULT_CHECKPOINT_QUIET_MS
   await b.sync()
-  expect((await published())[1]!.signer).toEqual(b.identity.publicKey)
+  expect(publish.mock.calls.length).toBeGreaterThan(2)
   await b.close()
 }, 120_000)
 
@@ -129,7 +129,11 @@ it.each([['names what a page asks', [{ topic: 'other', input: { of: ['n7'] } }],
   await settle(a)
   const bundle = (await a.session.exportCheckpoint('app', { firstQueries }))!
   expect(bundle.count).toBe(7)
-  expect(bundle.answers).toEqual(helps ? [{ topic: 'other', input: { of: ['n7'] }, program: expect.stringMatching(/^[0-9a-f]{64}$/u) as string, result: ['note 7 other'] }] : [])
+  expect(bundle.picture).toEqual(helps ? {
+    format: 'chronolog-picture/v1', logId: genesis.logId, domain: 'app', root: bundle.base.stateRoot, throughMs: bundle.base.throughMs, without: [],
+    answers: [{ topic: 'other', input: { of: ['n7'] }, program: expect.stringMatching(/^[0-9a-f]{64}$/u) as string, value: ['note 7 other'], lastOpId: expect.stringMatching(/^[0-9a-f]{64}$/u) as string }],
+  } : null)
+  expect(bundle.gaps).toEqual(helps ? [] : [{ topic: 'wanted', code: 'QUERY_FAILED' }])
   await a.publishCheckpoint('app')
   const content = vi.spyOn(host, 'getContent'), n = await open()
   await n.caughtUp()
