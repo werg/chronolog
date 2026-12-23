@@ -561,6 +561,11 @@ the drive in pages is changed in place whatever its size; one stored as a blob c
 bytes as soon as it is changed. Files of `/src` and the control files are written whole, so there
 the size itself is held to `maxMemoryBytes`.
 
+**A control file sends what is written to it once.** Commands written to `/db/<topic>/exec` or
+`/sys/topics/<topic>/ctl` are sent when the program syncs or closes the file or ends, which empties
+it: what is written afterwards is sent next. A resident process that waits in between keeps what it
+has not sent yet, and nothing it has. Commands that are not text get `INVAL` and are not sent.
+
 A file of more than 16 MiB that a run writes is recorded as `writeFile { path, pageRoot, mode }`: the page tree
 the drive keeps files in, of which only new pages are stored. Its root depends only on the bytes and
 the page size (64 KiB; a file over 16 MiB that is in pages already keeps its own). The drive must be bound to a

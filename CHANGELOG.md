@@ -16,6 +16,7 @@ upgrading **On-Log** pinned standard modules / deterministic-core versions.
 - **Breaking: calls are paid for before they do anything,** and long lists cost more, in both kinds of run: 100 units for each buffer, descriptor to wait for or block of 32 random bytes past the first 16 of a call.
 - **Calls of a resident process answer wrong arguments and contradictory content with an errno,** as in a one-shot run: `FAULT` for a buffer outside memory, `EIO` for a file that contradicts itself, where the step was refused.
 - **A node that names content it does not link is invalid content,** for blobs, page trees, packages, file trees, drives and checkpoints, and is answered as such instead of waited for. `decodeProllyNodeCached` takes the node with its links.
+- **A control file (`/db/<topic>/exec`, `/sys/topics/<topic>/ctl`) sends each command once,** at the next sync or close or at the end, also in a process that goes on from a checkpoint. `fd_sync` sends in a one-shot run too, and commands that are not text get `INVAL` in both.
 - **Breaking: checkpoints link the content of open files and of `/tmp`** (`chronolog-proc-tmp/v2`) and no longer copy it into their state. A process cannot be resumed from a checkpoint of an older version.
 - **A file over 16 KiB that a one-shot run writes, then renames something on the drive, and writes again without opening it anew, is stored as it was at each point.** The bytes of the first write were missing from the store, though the output named them.
 

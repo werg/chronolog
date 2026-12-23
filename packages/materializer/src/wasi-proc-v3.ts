@@ -44,7 +44,7 @@ import { segmentsFit } from './wasm-segments.js'
 import { MAX_DERIVE_READ_ENTRIES, type DeriveReadEntry, type DeriveReadSet } from './derive-bridge.js'
 import { completeWasiImports, deferredDynamicLinkImports, DynamicLinkError, DynamicLinker, isDynamicMain, parseSideModule, type SideModule } from './wasm-dynamic-linking.js'
 import { CHRONOLOG_DEVICE, CHRONOLOG_DEVICE_INVALID, chronologDeviceWrite, PendingProcQueryError, sqlTopicQuery, type ChronologDeviceAnswer, type ChronologDeviceRequest } from './wasi-chronolog-device.js'
-import { ChronologFs } from './wasi-chronolog-fs.js'
+import { ChronologFs, type ControlFile } from './wasi-chronolog-fs.js'
 import { chronologFileContent, dispatchChronologDevice, flushChronologControlFd, normalizePosixPath, openChronologVirtualPath, SOURCE_TOPIC_RE, SQL_TOPIC_RE, writeWasiFilestat } from './wasi-vfs-router.js'
 import {
   FuelExhaustedError,
@@ -1094,6 +1094,10 @@ export class DemandVfs {
     return ERRNO_SUCCESS
   }
 
+  sendControl(control: ControlFile, bytes: Uint8Array): number {
+    return this.#chronologFs?.sendControl(control, bytes) ?? ERRNO_ROFS
+  }
+
   mkdir(rawPath: string, mode = 0o755): number {
     const s = this.#split(rawPath)
     if (s === null) return ERRNO_INVAL
@@ -1463,9 +1467,8 @@ interface OpenFd {
   packageDir?: NonNullable<ReturnType<DemandVfs['readdir']>>
   /** `/dev/chronolog`: the request written so far (its answer is `data`). */
   request?: Uint8Array
-  /** Plan 9 control file (`/db/.../exec`, `/sys/topics/.../ctl`): buffered until close/exit. */
-  control?: boolean
-  controlFlushed?: boolean
+  /** For a control file, what it commands: sent on sync, on close and when the program ends. */
+  readonly control?: ControlFile
 }
 
 function fdSize(entry: OpenFd): number {
@@ -1928,13 +1931,8 @@ function runSingleWasmInstance(
     return ERRNO_SUCCESS
   }
   const posixStat = posixStatImports(u8, fdStat, pathStat)
-  const flushControl = (entry: OpenFd | undefined): number => {
-    try { return flushChronologControlFd(entry, (p, d) => shared.vfs.writeFile(p, shared.vfs.file(d))) } catch (error) {
-      // Commands written to a control file are text
-      if (error instanceof CanonicalError) return ERRNO_INVAL
-      throw error
-    }
-  }
+  const flushControl = (entry: OpenFd | undefined): number => entry === undefined ? ERRNO_SUCCESS
+    : flushChronologControlFd(entry, (control, bytes) => shared.vfs.sendControl(control, bytes))
   const wasi: Record<string, (...a: never[]) => unknown> = {
     args_sizes_get: (argcPtr: number, bufSizePtr: number) => {
       chargeHost()
@@ -2180,8 +2178,8 @@ function runSingleWasmInstance(
       const closeRc = table.close(fd)
       return flushRc !== ERRNO_SUCCESS ? flushRc : closeRc
     },
-    fd_sync: () => ERRNO_SUCCESS,
-    fd_datasync: () => ERRNO_SUCCESS,
+    fd_sync: (fd: number) => flushControl(fds.get(fd)),
+    fd_datasync: (fd: number) => flushControl(fds.get(fd)),
     fd_advise: () => ERRNO_SUCCESS,
     path_open: (dirFd: number, _dirFlags: number, pathPtr: number, pathLen: number, oflags: number, _rightsBase: bigint, _rightsInh: bigint, fdflags: number, outFdPtr: number) => {
       chargeHost(pathLen >>> 0)
@@ -2202,7 +2200,7 @@ function runSingleWasmInstance(
         fds.set(fd, {
           kind: opened.kind, path: full, writable: opened.writable, append, offset: 0, data: new Uint8Array(0),
           ...(opened.kind === 'file' ? { content: shared.vfs.file(opened.content) } : {}),
-          ...(opened.control ? { control: true } : {}),
+          ...(opened.control ? { control: opened.control } : {}),
         })
         dv().setUint32(outFdPtr >>> 0, fd, true)
         return ERRNO_SUCCESS

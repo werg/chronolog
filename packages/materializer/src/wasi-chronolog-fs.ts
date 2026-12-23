@@ -21,7 +21,7 @@
 //            `/sys/topics/<topic>/ctl` (stages `topic_write`), `/sys/topics/<name>.json` shorthand,
 //            and `/sys/cas/<sha256>` (admitted CAS blobs only).
 
-import { base64ToBytes, bytesToBase64, bytesToHex, decodeUtf8, utf8 } from '@chronolog/canonical'
+import { base64ToBytes, bytesToBase64, bytesToHex, CanonicalError, decodeUtf8, utf8 } from '@chronolog/canonical'
 import type { JsonValue } from '@chronolog/protocol'
 import {
   computeBlobDagHash, decodeTreeNode, MerklePageFile, openBlobDagSync, parseCasRef, readBlobDagSync,
@@ -199,6 +199,12 @@ export type ChronologFsNamespace = 'src' | 'db' | 'www' | 'proc' | 'sys'
 
 export const CHRONOLOG_FS_ROOTS: readonly ChronologFsNamespace[] = ['db', 'proc', 'src', 'sys', 'www']
 
+/** What a Plan 9 control file (`/db/.../exec`, `/sys/topics/.../ctl`) commands. */
+export interface ControlFile {
+  readonly kind: 'db_exec' | 'topic_ctl'
+  readonly topic: string
+}
+
 export interface ChronologFsStat {
   readonly kind: 'file' | 'dir'
   readonly ino: number
@@ -211,7 +217,7 @@ export interface ChronologFsStat {
   /** Materialized bytes for synthetic virtual files (JSON/CSV/SQL/meta). */
   readonly bytes?: Uint8Array
   /** Control file target: writes stage topic commands rather than storing file content. */
-  readonly control?: { readonly kind: 'db_exec' | 'topic_ctl'; readonly topic: string }
+  readonly control?: ControlFile
 }
 
 export interface ChronologFsDirEntry {
@@ -1109,10 +1115,8 @@ export class ChronologFs {
     const s = ChronologFs.split(rawPath)
     if (s === null) return ERRNO_INVAL
     if (s.ns === 'db' || s.ns === 'sys') {
-      const st = this.stat(rawPath)
-      if (!st?.control) return ERRNO_ROFS
-      if (!this.#host.canWrite(st.control.topic)) return ERRNO_ACCES
-      return this.#execControlWrite(st.control, bytes)
+      const control = this.stat(rawPath)?.control
+      return control === undefined ? ERRNO_ROFS : this.sendControl(control, bytes)
     }
     return s.ns === 'src' ? this.#putSrc(s.sub, bytes.slice(), mode) : ERRNO_ROFS
   }
@@ -1134,8 +1138,14 @@ export class ChronologFs {
     return ERRNO_SUCCESS
   }
 
-  #execControlWrite(control: { readonly kind: 'db_exec' | 'topic_ctl'; readonly topic: string }, bytes: Uint8Array): number {
-    const text = decodeUtf8(bytes).trim()
+  /** Stage the commands `bytes` holds, which are text. */
+  sendControl(control: ControlFile, bytes: Uint8Array): number {
+    if (!this.#host.canWrite(control.topic)) return ERRNO_ACCES
+    let text: string
+    try { text = decodeUtf8(bytes).trim() } catch (error) {
+      if (error instanceof CanonicalError) return ERRNO_INVAL
+      throw error
+    }
     if (!text) return ERRNO_SUCCESS
     if (control.kind === 'db_exec') {
       let statements: JsonValue[]

@@ -40,7 +40,7 @@ import {
   CHRONOLOG_DEVICE, CHRONOLOG_DEVICE_HTTP_MAX_BYTES, CHRONOLOG_DEVICE_UNAUTHORIZED, chronologDeviceHttpAnswer,
   chronologDeviceWrite, PendingProcQueryError, type ChronologDeviceReply, type ChronologDeviceRequest,
 } from './wasi-chronolog-device.js'
-import { ChronologFs } from './wasi-chronolog-fs.js'
+import { ChronologFs, type ControlFile } from './wasi-chronolog-fs.js'
 import { chronologFileContent, dispatchChronologDevice, flushChronologControlFd, normalizePosixPath, openChronologVirtualPath, SOURCE_TOPIC_RE, SQL_TOPIC_RE, wasiFileType, writeWasiFilestat } from './wasi-vfs-router.js'
 import {
   clearWarmContinuationInstances as clearWarmContinuationInstancesCore,
@@ -161,6 +161,8 @@ interface StoredOpenFd {
   readonly dirty: boolean
   /** A file's content, which the checkpoint links. Without it the file is opened again where it is: a package's, or an unchanged Chronolog virtual one. */
   readonly content?: StoredContent
+  /** A control file's target, which the log may not answer for while writes to it are staged. */
+  readonly control?: ControlFile
   readonly directory?: true
   readonly detached?: true
   /** `/dev/chronolog`: its answer, read up to `offset`. */
@@ -1324,9 +1326,8 @@ interface QuantumFd {
   readonly content?: PagedFile
   /** A `/pkg` or `/src`/`/db`/`/www`/`/sys` file, unchanged: a checkpoint opens it again where it is, and never copies it. */
   inPlace?: boolean
-  /** Plan 9 control file (`/db/.../exec`, `/sys/topics/.../ctl`): flushed on close/step end. */
-  control?: boolean
-  controlFlushed?: boolean
+  /** For a control file, what it commands: sent on sync, on close and when the process ends. */
+  readonly control?: ControlFile
   offset: number
   readonly writable: boolean
   readonly append: boolean
@@ -2011,21 +2012,20 @@ function buildQuantumWasiHost(init: {
       const inChronolog = !saved.builtin && chronologFs !== null && ChronologFs.split(saved.path) !== null
       // A package or Chronolog virtual file is reopened from content, which the checkpoint does not copy.
       const pkgNode = pkg === null || saved.directory ? null : init.packages.stat(pkg)
-      const cfsNode = inChronolog && !saved.directory ? chronologFs.stat(saved.path) : null
+      const cfsNode = inChronolog && !saved.directory && saved.content === undefined ? chronologFs.stat(saved.path) : null
       if (saved.builtin || pkg !== null || inChronolog || tmpSub(saved.path) !== null || allowed(saved.path)) {
         const target = saved.fd < 0 ? mappedFiles : fds
         const place = saved.content !== undefined || saved.builtin || saved.directory ? undefined
           : pkgNode?.kind === 'file' ? pkgNode.reader : cfsNode?.kind === 'file' ? chronologFileContent(cfsNode) : undefined
         const content = saved.content !== undefined ? keptFile(saved.content, pageStore) : place && PagedFile.over(place, pageStore)
         if (content === undefined && !saved.builtin && !saved.directory) continue
-        const restoredControl = inChronolog && cfsNode?.control !== undefined
         target.set(saved.fd, {
           kind: saved.builtin ?? (saved.directory ? 'dir' : 'file'),
           path: saved.path,
           data: base64ToBytes(saved.answerBase64 ?? ''),
           ...(content !== undefined ? { content } : {}),
           ...(place !== undefined ? { inPlace: true } : {}),
-          ...(restoredControl ? { control: true } : {}),
+          ...(saved.control !== undefined ? { control: saved.control } : {}),
           offset: saved.offset,
           writable: saved.writable,
           append: saved.append,
@@ -2213,20 +2213,10 @@ function buildQuantumWasiHost(init: {
   }
 
   const flush = (entry: QuantumFd): number => {
-    // `/tmp` is written through: nothing to flush
-    if (tmpSub(entry.path) !== null) {
+    if (entry.control !== undefined && chronologFs !== null) return flushChronologControlFd(entry, (control, bytes) => chronologFs.sendControl(control, bytes))
+    // `/tmp` and `/src` are written through: nothing to flush
+    if (tmpSub(entry.path) !== null || ChronologFs.split(entry.path) !== null) {
       entry.dirty = false
-      return 0
-    }
-    if (entry.control && chronologFs !== null) {
-      return flushChronologControlFd(entry, (p, d) => chronologFs.writeFile(p, d))
-    }
-    if (chronologFs !== null && ChronologFs.split(entry.path) !== null) {
-      if (entry.dirty && entry.kind === 'file' && entry.writable && !entry.detached) {
-        const rc = chronologFs.writeFile(entry.path, entry.content!.bytes())
-        entry.dirty = false
-        return rc
-      }
       return 0
     }
     if (!entry.dirty || entry.detached || entry.kind !== 'file' || !allowed(entry.path)) return 0
@@ -2242,8 +2232,7 @@ function buildQuantumWasiHost(init: {
   const syncFd = (fd: number): number => {
     const entry = fds.get(fd)
     if (entry === undefined) return 8
-    flush(entry)
-    return 0
+    return flush(entry)
   }
 
   // A program file run by its path, as in a one-shot run: whoever may read it may run it, and the
@@ -2876,7 +2865,7 @@ function buildQuantumWasiHost(init: {
           kind: opened.kind, path: full, data: new Uint8Array(0), offset: 0, writable: opened.writable, append, dirty: false,
           ...(opened.kind === 'file' ? { content: PagedFile.over(opened.content, pageStore) } : {}),
           ...(opened.content instanceof Uint8Array ? {} : { inPlace: true }),
-          ...(opened.control ? { control: true } : {}),
+          ...(opened.control ? { control: opened.control } : {}),
         })
         dv().setUint32(outFdPtr >>> 0, fd, true)
         return 0
@@ -3439,6 +3428,7 @@ function buildQuantumWasiHost(init: {
           fd, path: entry.path, offset: entry.offset, writable: entry.writable, append: entry.append,
           dirty: entry.dirty,
           ...(entry.content !== undefined && !entry.inPlace ? { content: saveContent(entry.content) } : {}),
+          ...(entry.control !== undefined ? { control: entry.control } : {}),
           ...(entry.data.byteLength > 0 ? { answerBase64: bytesToBase64(entry.data) } : {}),
           ...(entry.kind === 'dir' ? { directory: true } : entry.kind === 'file' ? {} : { builtin: entry.kind }),
           ...(entry.detached ? { detached: true } : {}),

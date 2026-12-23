@@ -11,7 +11,7 @@ import {
   CHRONOLOG_DEVICE_UNAUTHORIZED, sqlTopicQuery,
   type ChronologDeviceReply, type ChronologDeviceRequest,
 } from './wasi-chronolog-device.js'
-import type { ChronologFs, ChronologFsStat } from './wasi-chronolog-fs.js'
+import type { ChronologFs, ChronologFsStat, ControlFile } from './wasi-chronolog-fs.js'
 import type { PagedFile, StoredFile } from './paged-file.js'
 
 export const SQL_TOPIC_RE = /^db(\/[A-Za-z0-9_.-]+)?$/u
@@ -58,23 +58,19 @@ export function writeWasiFilestat(mem: Uint8Array, view: DataView, outPtr: numbe
   view.setBigUint64(p + 56, ns, true) // ctime
 }
 
-export interface ControlFdLike {
-  readonly path: string
+interface ControlFd {
   readonly content?: PagedFile
-  control?: boolean
-  controlFlushed?: boolean
-  dirty?: boolean
+  readonly control?: ControlFile
+  offset: number
 }
 
-/** Flush a buffered Plan 9 control file (`/db/.../exec`, `/sys/topics/.../ctl`) once on close or process exit. */
-export function flushChronologControlFd(
-  entry: ControlFdLike | undefined,
-  writeControl: (path: string, data: Uint8Array) => number,
-): number {
-  if (!entry?.control || entry.controlFlushed || !entry.content?.byteLength) return 0
-  entry.controlFlushed = true
-  if (entry.dirty !== undefined) entry.dirty = false
-  return writeControl(entry.path, entry.content.bytes())
+/** Send what was written to a control file since it last was: that empties it, so nothing is sent twice. */
+export function flushChronologControlFd(entry: ControlFd, send: (control: ControlFile, bytes: Uint8Array) => number): number {
+  if (entry.control === undefined || !entry.content?.byteLength) return 0
+  const bytes = entry.content.bytes()
+  entry.content.truncate(0)
+  entry.offset = 0
+  return send(entry.control, bytes)
 }
 
 /** Normalize a POSIX absolute path (collapsing `.`, `..`, and repeated `/`); null on NUL bytes or overlong segments. */
@@ -155,7 +151,7 @@ export type ChronologOpenResult =
     readonly writable: boolean
     /** A file's content: bytes, or what is read in place. */
     readonly content: Uint8Array | StoredFile
-    readonly control: boolean
+    readonly control?: ControlFile
     readonly stat: ChronologFsStat
   }
 
@@ -203,7 +199,7 @@ export function openChronologVirtualPath(
     kind: node.kind,
     writable: !node.readOnly && node.kind === 'file',
     content,
-    control: isControl,
+    ...(isControl ? { control: node.control } : {}),
     stat: node,
   }
 }
