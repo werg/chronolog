@@ -117,7 +117,7 @@ export const moreMessage = (more: BatchMore): Uint8Array =>
   message('more', { nodes: some(more.nodes), signatures: some(more.signatures), judges: some(more.judges) })
 /** A verdict as a module writes it: what one module is told of another's. */
 export const verdictMessage = (verdict: BatchVerdict): Uint8Array => message('verdict', verdict.says !== 'outcome' ? { says: verdict.says }
-  : { says: verdict.says, code: verdict.code, stage: verdict.stage, fuel: BigInt(verdict.fuel),
+  : { says: verdict.says, code: verdict.code, stage: verdict.stage, fuel: BigInt(verdict.fuel), answer: verdict.answer,
     topics: verdict.roots.map(root => record({ root: root ?? undefined })), next: verdict.next && record({ at: verdict.next.at, left: BigInt(verdict.next.left) }) })
 
 // ---- what the module answers ----
@@ -330,7 +330,8 @@ function verdictOf(r: Reader): BatchVerdict {
   const says = r.text('says')
   if (says === 'none' || says === 'short' || says === 'keys') return { says }
   if (says !== 'outcome') throw new BatchMessageError('message.says')
-  return { says, code: r.text('code'), stage: r.text('stage'), fuel: r.whole('fuel'), roots: r.maps('topics', t => t.has('root') ? t.hash('root') : null, { max: MAX_BATCH_USES }), ...(r.has('next') ? { next: r.map('next', nextOf) } : {}) }
+  const roots = r.maps('topics', t => t.has('root') ? t.hash('root') : null, { max: MAX_BATCH_USES })
+  return { says, ...outcomeOf(r), roots, ...(r.has('next') ? { next: r.map('next', nextOf) } : {}) }
 }
 
 function word(value: CborValue, what: string): string {

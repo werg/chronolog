@@ -824,7 +824,7 @@ class Program implements BatchProgram {
       return answer.verdict
     } catch (error) {
       if (!(error instanceof Stopped)) throw error
-      return ceiling === null ? { says: 'outcome', code: PROGRAM_FAILED, stage: WORK_LIMIT_STAGE, fuel: 0, roots } : null
+      return ceiling === null ? { says: 'outcome', code: PROGRAM_FAILED, stage: WORK_LIMIT_STAGE, fuel: 0, answer: NOTHING, roots } : null
     }
   }
 
@@ -834,7 +834,7 @@ class Program implements BatchProgram {
     if (step.fact === null) return this.#judgeAdopt(message, roots, host, ceiling)
     const bound = this.bound(step, [step.fact])[0]!
     if (step.topics.length !== (bound?.uses.length ?? 0) || step.topics.some((t, i) => t.name !== bound.uses[i]!.name)) return { says: 'none' }
-    const limited: BatchVerdict = { says: 'outcome', code: WORK_LIMIT, stage: WORK_LIMIT_STAGE, fuel: bound?.fuel ?? 0, roots }
+    const limited: BatchVerdict = { says: 'outcome', code: WORK_LIMIT, stage: WORK_LIMIT_STAGE, fuel: bound?.fuel ?? 0, answer: NOTHING, roots }
     if (bound === null) return limited
     const guard = 2 * Math.min(this.about.guard * bound.fuel, this.limits.maxGuard)
     const most = ceiling === null ? guard : Math.min(guard, ceiling)

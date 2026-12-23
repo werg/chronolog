@@ -304,9 +304,17 @@ export interface BatchAdoptStep extends Omit<BatchStep, 'fact'> {
 export type BatchVerdict =
   /** This is no evidence for the step; it shows too little; the signer committed to keys that do not fit. */
   | { readonly says: 'none' | 'short' | 'keys' }
-  | { readonly says: 'outcome'; readonly code: string; readonly stage: string; readonly fuel: number; readonly roots: readonly (Uint8Array | null)[]
-    /** After a step of a conversion that is not the last. */
-    readonly next?: BatchPlaceToGoOn }
+  | BatchJudged
+/**
+ * What the step comes to: the whole outcome, its `answer` too, and the roots after it. Whoever signed something else in any part of it is wrong. The
+ * `answer` of a step of a conversion is empty.
+ */
+export interface BatchJudged extends BatchOutcome {
+  readonly says: 'outcome'
+  readonly roots: readonly (Uint8Array | null)[]
+  /** After a step of a conversion that is not the last. */
+  readonly next?: BatchPlaceToGoOn
+}
 
 /** A row that differs between two states, in the words of an interface. Without `value` it is gone. */
 export interface BatchRow {

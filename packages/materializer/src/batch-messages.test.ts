@@ -26,7 +26,7 @@ const done = {
   kind: 'done', topics: [{ at: 0n, root: H }, { at: 2n }], nodes: [node], adds: [[], [{ at: 1n, add: B }]], each: [[{ at: 0n, root: H }], []], trace: [{ editKeys: H, witness: B, keys: B }],
   next: { at: B, left: 5n },
 }
-const verdict = { kind: 'verdict', says: 'outcome', code: 'ok', stage: 'program', fuel: 7n, topics: [{ root: H }, {}] }
+const verdict = { kind: 'verdict', says: 'outcome', code: 'ok', stage: 'program', fuel: 7n, answer: H, topics: [{ root: H }, {}] }
 const entry = {
   id: H, request: H, by: H, datedMs: 5n, fromMs: 1n, untilMs: 9n, seen: { recovery: 0n, height: 3n, digest: H }, chain: { card: H, after: H },
   signatures: [{ key: B, message: B, signature: B }],
@@ -70,7 +70,7 @@ describe('an answer of a module', () => {
       fuel: 5, room: 7, uses: [{ name: 'a', how: 'read' }, { name: 'b', how: 'add' }],
       entry: { id: H, request: H, by: H, datedMs: 5, fromMs: 1, untilMs: 9, seen: { recovery: 0, height: 3, digest: H }, chain: { card: H, after: H }, signatures: [{ key: B, message: B, signature: B }] },
     }] })
-    expect(readAnswer(verdictMessage({ says: 'outcome', code: 'ok', stage: 'program', fuel: 7, roots: [H, null] }))).toEqual(read(verdict))
+    expect(readAnswer(verdictMessage({ says: 'outcome', code: 'ok', stage: 'program', fuel: 7, answer: H, roots: [H, null] }))).toEqual(read(verdict))
     expect(readAnswer(verdictMessage({ says: 'short' }))).toEqual({ kind: 'verdict', verdict: { says: 'short' } })
     expect(read(rows)).toEqual({ kind: 'rows', part: { emptied: ['notes'], rows: [{ table: 'accounts', key: B, value: B, labels: new Map([['all', [B]]]) }] }, last: true })
     // More than a limit can ever be is more than any limit

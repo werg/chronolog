@@ -717,7 +717,7 @@ impl Program {
             }
         }
         open.judged.push(done);
-        let outcome = [("code", V::T(code.into())), ("stage", V::T("rules".into())), ("fuel", V::U(fuel))];
+        let outcome = [("code", V::T(code.into())), ("stage", V::T("rules".into())), ("fuel", V::U(fuel)), ("answer", V::B(answer))];
         if judging {
             let mut roots: Vec<_> = self.open.as_ref().unwrap().topics.iter().map(|t| t.root).collect();
             let step = self.step(0, &mut Rows::new()).map_err(|need| self.missing(need))?;
@@ -727,7 +727,7 @@ impl Program {
             let roots = roots.into_iter().map(|root| map(root.map(|r| ("root", V::B(r.into()))))).collect();
             return Ok(message("verdict", outcome.into_iter().chain([("says", V::T("outcome".into())), ("topics", V::L(roots))])));
         }
-        Ok(message("judged", outcome.into_iter().chain([("answer", V::B(answer))])))
+        Ok(message("judged", outcome))
     }
 
     /// The rows that one fact leaves behind it, by topic, with what it added. `now` has those of the facts before it.
@@ -973,7 +973,7 @@ impl Program {
         let next = last.filter(|_| left > 0).map(|last| ("next", map([("at", V::B(last.to_vec())), ("left", V::U(left))])));
         if judging {
             let root = map(after.map(|r| ("root", V::B(r.into()))));
-            let outcome = [("says", V::T("outcome".into())), ("code", V::T("accepted".into())), ("stage", V::T("adopt".into())), ("fuel", V::U(0)), ("topics", V::L(vec![root]))];
+            let outcome = [("says", V::T("outcome".into())), ("code", V::T("accepted".into())), ("stage", V::T("adopt".into())), ("fuel", V::U(0)), ("answer", V::B(vec![])), ("topics", V::L(vec![root]))];
             return Ok(message("verdict", outcome.into_iter().chain(next)));
         }
         Ok(message("done", [("topics", V::L(vec![self::root(0, after)])), ("nodes", V::L(out))].into_iter().chain(next).chain(trace)))

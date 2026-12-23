@@ -5,7 +5,7 @@ import { bytesToHex, encodeCanonicalCbor, hexToBytes } from '@chronolog/canonica
 import { mldsa65PublicKeyFromSeedSync, signMLDSA65Sync } from '@chronolog/protocol'
 import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
 import { beforeAll, describe, expect, it } from 'vitest'
-import { judgeMessage, readAnswer } from './batch-messages.js'
+import { judgeMessage, readAnswer, verdictMessage } from './batch-messages.js'
 import {
   batchCounters, BatchFaultError, BatchInterruptedError, BatchProgramError, MAX_ADOPT_STEPS, PROGRAM_FAILED, resetBatchCounters, WORK_LIMIT, WrongNodeError,
   type BatchAdopted, type BatchContext, type BatchFact, type BatchProgram, type BatchRefused, type BatchRow, type BatchRun, type BatchState, type BatchStep,
@@ -427,7 +427,7 @@ describe('following another program', () => {
           topics: [{ name: 't1', root }], before: OLD, evidence: witness!, ...(so === undefined ? {} : { so: { root: so.state!.root, ...so.next! } }),
           ...(keys === undefined ? {} : { editKeys: keys, committed: editKeys! }),
         }
-        const verdict = { says: 'outcome', code: 'accepted', stage: 'adopt', fuel: 0, roots: [next.state!.root], ...(next.next === undefined ? {} : { next: next.next }) }
+        const verdict = { says: 'outcome', code: 'accepted', stage: 'adopt', fuel: 0, answer: new Uint8Array(0), roots: [next.state!.root], ...(next.next === undefined ? {} : { next: next.next }) }
         expect(program.judge(setting, step, store)).toEqual(verdict)
         expect(program.judge(setting, { ...step, evidence: encodeCanonicalCbor([]) }, store)).toEqual({ says: 'short' })
         expect(program.judge(setting, { ...step, before: from('33') }, store)).toEqual({ says: 'none' })
@@ -1083,19 +1083,33 @@ describe('a judge', () => {
       const whole = run(program, world, all, store, { ...context, trace: 'evidence' })
       all.forEach((fact, i) => {
         const trace = whole.traces![i]!
-        const { code, stage, fuel } = whole.outcomes[i]!
         const uses = whole.bounds[i]!.uses.map(u => u.name)
         const step: BatchStep = {
           fact, topics: uses.map(name => ({ name, ...(world.has(name) ? { root: world.get(name)!.root } : {}) })), evidence: trace.witness ?? none,
           ...(trace.keys === undefined ? {} : { editKeys: trace.keys }), ...(trace.editKeys === undefined ? {} : { committed: trace.editKeys }),
         }
         const after = settle(program, world, [fact], store, context).world
-        expect(program.judge({ config, place }, step, store)).toEqual({ says: 'outcome', code, stage, fuel, roots: uses.map(name => after.get(name)?.root ?? null) })
+        expect(program.judge({ config, place }, step, store)).toEqual({ says: 'outcome', ...whole.outcomes[i]!, roots: uses.map(name => after.get(name)?.root ?? null) })
         world = after
       })
       expect(rootsOf(world)).toBe(rootsOf(whole.world))
     })
   }
+
+  it('finds a wrong answer that was signed with the right code and roots', () => {
+    const { store, world } = begin(program, people(150))
+    for (const asked of [get(key('p1')), get(key('nobody'))]) {
+      const one = fact(1, asked)
+      const { outcomes: [told], traces, bounds } = run(program, world, [one], store, { ...PUBLIC, trace: 'evidence' })
+      const topics = bounds[0]!.uses.map(({ name }) => ({ name, root: world.get(name)!.root }))
+      const verdict = program.judge(PUBLIC, { topics, fact: one, evidence: traces![0]!.witness! }, store)
+      const signed = { says: 'outcome', ...told!, roots: topics.map(t => t.root) }
+      expect(verdict).toEqual(signed)
+      expect(verdict).not.toEqual({ ...signed, answer: key('something else') })
+      // Another program is told it too
+      expect(readAnswer(verdictMessage(verdict))).toEqual({ kind: 'verdict', verdict: signed })
+    }
+  })
 
   it('says when evidence is none, shows too little, has other keys or is about other topics', () => {
     const context = privately(over(4), [1])
