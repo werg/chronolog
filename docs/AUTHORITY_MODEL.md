@@ -1090,7 +1090,21 @@ A device that isn't on the log yet dates its facts within the clock skew that th
 A device passes the rights on only to one that reads the log, and only while it reads the log itself
 (`LogSession.showsRightsTo`). Links between devices of a closed log are for its readers.
 
-### 11.4 What else is said, and to whom
+### 11.4 Signed requests
+
+Every request that needs a right is signed by the device (`signHostRequest`) and names what it does, the log, its time,
+and whom it is made out to (`to`): the web origin the service was reached at, or in process the short name of the
+service's key. A service takes only what is made out to it (`REQUEST_ELSEWHERE`), so nobody who gets a request can use it
+at another. A host that serves over a network says where it is reached: `openLogServiceHost({ origins: ['https://…'] })`.
+
+A request to read serves one domain of one log for `REQUEST_FRESHNESS_MS` (five minutes). A session signs one per domain,
+keeps it in memory only and uses it until shortly before it ends. What changes something is taken once. Each read is
+checked against the rights as they are at that moment, so a device that is removed reads nothing more, whatever it signed.
+
+The service goes by its own clock. A refusal for the time (`REQUEST_STALE:<now>`) tells it, and the device signs anew
+by it, once.
+
+### 11.5 What else is said, and to whom
 
 - **Org groups** are part of the rights. A page that doesn't want to show who belongs to an organisation grants by
   account.

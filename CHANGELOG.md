@@ -26,6 +26,10 @@ upgrading **On-Log** pinned standard modules / deterministic-core versions.
   - *A device that was removed* gets the entries up to its removal, so its person hears which writes are not in the log.
   - *Gone from the wire:* `getGroupEpochInfo`, `hasCasNode`, unsigned `fetchLockbox`. `genesisOf` takes a reader. A host in the same process uses `heldGenesis(logId)`.
 
+- **A signed request names the service it is for.** Breaking. `signHostRequest` takes `to`, a service refuses requests made out to another place (`REQUEST_ELSEWHERE`), and a host on a network says where it is reached: `openLogServiceHost({ origins: ['https://…'] })`.
+  - *A request to read serves for five minutes,* for one domain of one log. A page signs once instead of for each read, which is about 5 ms less each time on a laptop, and the service keeps no list of the ones it saw. Every read is still checked against the current rights.
+  - *A device whose clock is wrong* learns the time from the refusal and signs anew once. `info` is no longer asked for that.
+
 - **Circles: cells that only a few members can read.** A few members of a page share a key that nobody else has, not even whoever governs the page. `startCircle`, `changeCircle`, `sealFor`, `openSealed`, `shareCircleHistory` and `circles`, also on a tab's client. A program asks with `ctx.can('circle:…')` or `chronolog_can` whether the writer is in one. A circle is a key group like a private domain's, whose members its own keepers list. See `docs/AUTHORITY_MODEL.md`, 2.12.
 
 - **A binding's program hash names config and migrations always.** Breaking: every hash differs. They were left out when empty.

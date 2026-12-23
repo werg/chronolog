@@ -61,7 +61,7 @@ async function page(domain: Partial<DomainOptions> | 'authored' = {}) {
   }
   const state = (a: LogApplicationSession) => a.session.getEngine('notes').getTopicState('list')
   const entries = async () => (await service.pullAfter(genesis.logId, 'notes', '', { limit: 100,
-    ...(sealed ? { reader: signHostRequest({ action: 'pull', logId: genesis.logId, body: { domain: 'notes' }, issuedAtMs: clock.ms, signer: owner }) } : {}) })).entries
+    ...(sealed ? { reader: signHostRequest({ to: service.address, action: 'pull', logId: genesis.logId, body: { domain: 'notes' }, issuedAtMs: clock.ms, signer: owner }) } : {}) })).entries
   const stored = async (id: string) => (await entries()).find(e => e.factId === id)
   const listed = (a: LogApplicationSession) => a.session.finalCommands('notes', { limit: 100 }).map(c => [c.factId, c.hidden === true, c.parts[0]?.outcome, (c.parts[0] as { input?: { text: string } }).input?.text])
   return { clock, now, owner, writer, service, genesis, open, app, settle, write, state, entries, stored, listed }

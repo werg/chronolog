@@ -473,7 +473,7 @@ describe('signals on the mesh and the relay', () => {
     const heard = { guest: [] as LogChangeNotice[], member: [] as LogChangeNotice[] }
     const stop = new AbortController()
     for (const [who, identity] of [['guest', guest], ['member', page.identities[1]!]] as const) {
-      const poll = signHostRequest({ action: 'signal_poll', logId, signer: identity, issuedAtMs: Date.now(), body: {} })
+      const poll = signHostRequest({ to: page.service.address, action: 'signal_poll', logId, signer: identity, issuedAtMs: Date.now(), body: {} })
       void page.service.watchSignals(poll, batch => { for (const s of batch.signals) if (s.topic === LOG_CHANGED_SIGNAL && s.payload !== null) heard[who].push(s.payload as LogChangeNotice) }, stop.signal)
     }
     await new Promise(resolve => setTimeout(resolve, 100))
@@ -547,7 +547,7 @@ describe('signals on the mesh and the relay', () => {
     let streams = 0
     let drop: (() => void) | null = null
     const host = {
-      ...Object.fromEntries(LOG_SERVICE_METHODS.map(m => [m, (...args: unknown[]) => (service[m] as (...a: unknown[]) => unknown)(...args)])),
+      address: service.address, ...Object.fromEntries(LOG_SERVICE_METHODS.map(m => [m, (...args: unknown[]) => (service[m] as (...a: unknown[]) => unknown)(...args)])),
       relaySignalFrame: (...args: unknown[]) => { relayed += 1; return (service.relaySignalFrame as (...a: unknown[]) => unknown)(...args) },
       watchSignals: async (request: Parameters<LogService['authorizeSignalWatch']>[0], onSignals: (b: { ring: string; cursor: number; signals: readonly RelayedSignal[] }) => void, signal: AbortSignal) => {
         streams += 1
@@ -600,7 +600,7 @@ describe('signals on the mesh and the relay', () => {
     const sent = new Map<string, number>()
     const refused = new Map<string, number>()
     const host = {
-      ...Object.fromEntries(LOG_SERVICE_METHODS.map(m => [m, (...args: unknown[]) => (service[m] as (...a: unknown[]) => unknown)(...args)])),
+      address: service.address, ...Object.fromEntries(LOG_SERVICE_METHODS.map(m => [m, (...args: unknown[]) => (service[m] as (...a: unknown[]) => unknown)(...args)])),
       relaySignalFrame: async (logId: string, frame: Uint8Array, to: string | null = null) => {
         const devices = (await service.authorityRegisters(logId)).devices
         const author = verifyLogSignalFrame(frame, logId, keyId => devices.get(`pid:${keyId}`) ?? null).author

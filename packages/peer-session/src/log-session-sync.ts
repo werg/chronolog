@@ -1,6 +1,7 @@
 import { domainLabel } from './domain-records.js'
 import { entryFactId } from './log-entries.js'
 import type { AnchorStatement } from './log-anchors.js'
+import { isReadRefused } from './datalog-authority.js'
 import type { LogStanding } from './authority-standing.js'
 import type { StoredLogEntry } from './log-session-types.js'
 import type { EncryptedFactEnvelope, SignedFact } from '@chronolog/kernel'
@@ -309,7 +310,7 @@ export async function syncWithHostOnce(session: LogSessionSyncAccess, published:
     const readable = [...session.domainSpecs].filter(([, spec]) => reader || domainLabel(spec) === 'public').map(([domain]) => domain)
     await Promise.all(readable.map(async domain => {
       try { const added = await session.pullDomain(domain); pulledCount += added } catch (err) {
-        if (!errorMessage(err).startsWith('PULL_UNAUTHORIZED')) throw err
+        if (!isReadRefused(err)) throw err
         rejected.push({ factId: `domain:${domain}`, code: 'PULL_UNAUTHORIZED', reason: errorMessage(err) })
       }
     }))

@@ -55,7 +55,7 @@ async function setup(store: BytesStore, logs = 1) {
   for (let i = 0; i < logs; i++) genesis.push(await createLog(host, { creator: owner, domains: [{ domain: 'app', isDefaultDomain: true, topics: ['book'] }] }))
   const ids = genesis.map(g => g.logId)
   const put = (nodes: readonly Node[], roots: readonly Node[], logId = ids[0]!, signer: LogPrincipalIdentity = owner) =>
-    signHostRequest({ action: 'put_content', logId, signer, issuedAtMs: clock.ms, body: { nodes, roots: roots.map(r => r.hash) } })
+    signHostRequest({ to: host.address, action: 'put_content', logId, signer, issuedAtMs: clock.ms, body: { nodes, roots: roots.map(r => r.hash) } })
   const naming = (roots: readonly Node[], logId = ids[0]!, signer: LogPrincipalIdentity = owner): SignedFact => {
     clock.ms++
     return signFact({ v: 1, author: signer.publicKey, authorTime: clock.ms, target: { kind: 'log', logId }, label: 'public',
@@ -145,7 +145,7 @@ describe.each(Object.keys(STORES))('content goes with the entries that name it (
     await t.withdraw([inA], a)
     expect(await t.served(nodes, a)).toEqual([false, false])
     expect(await t.served(nodes, b)).toEqual([true, true])
-    const drop = (logId: string) => t.host.deleteLog(signHostRequest({ action: 'delete_log', logId, signer: t.owner, issuedAtMs: t.clock.ms, body: {} }))
+    const drop = (logId: string) => t.host.deleteLog(signHostRequest({ to: t.host.address, action: 'delete_log', logId, signer: t.owner, issuedAtMs: t.clock.ms, body: {} }))
     expect(await drop(a)).toEqual({ deletedLogId: a, deletedNodes: 0, sharedNodes: 0 })
     expect(await t.served(nodes, b)).toEqual([true, true])
     expect(await drop(b)).toEqual({ deletedLogId: b, deletedNodes: 2, sharedNodes: 0 })
@@ -287,7 +287,7 @@ describe.each(Object.keys(STORES))('content goes with the entries that name it (
     const group = 'a'.repeat(64), key = generateEpochKey(), clock = t.clock
     const { logId } = await createLog(t.host, { creator: t.owner, domains: [
       { domain: 'app', isDefaultDomain: true, topics: ['book'] }, { domain: 'inner', privacy: { content: { group } }, topics: ['note'] }] })
-    const epochs = async (host: LogServiceHost) => (await host.standing(logId, signHostRequest({ action: 'standing', logId, body: {}, issuedAtMs: clock.ms, signer: t.owner }))).epochs
+    const epochs = async (host: LogServiceHost) => (await host.standing(logId, signHostRequest({ to: host.address, action: 'standing', logId, body: {}, issuedAtMs: clock.ms, signer: t.owner }))).epochs
     const starts = (epochKey: Uint8Array, author = t.owner): SignedFact => {
       clock.ms++
       return createAuthorityFact({ logId, author, authorTimeMs: clock.ms, assertions: [{ relation: 'group_epoch', ...groupEpoch(group, epochKey) }] })
@@ -325,7 +325,7 @@ describe.each(Object.keys(STORES))('content goes with the entries that name it (
     expect(await t.host.submitTogether(logId, { entries })).toEqual(done)
     expect(await rows()).toEqual(after)
     for (const domain of ['app', 'inner']) expect((await t.open().getEntriesByFactIds(logId, domain, [], domain === 'app' ? undefined : {
-      reader: signHostRequest({ action: 'pull', logId, signer: t.owner, issuedAtMs: clock.ms, body: { domain } }) }))).toBeDefined()
+      reader: signHostRequest({ to: t.host.address, action: 'pull', logId, signer: t.owner, issuedAtMs: clock.ms, body: { domain } }) }))).toBeDefined()
     expect(await epochs(t.open())).toMatchObject({ [group]: { currentEpoch: 1 } })
   })
 })

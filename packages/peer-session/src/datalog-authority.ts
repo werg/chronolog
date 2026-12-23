@@ -6363,6 +6363,8 @@ export type HostRequestAction =
 
 export interface SignedHostRequest<B = unknown> {
   readonly action: HostRequestAction
+  /** The service it is made out to, by `LogServiceApi.address`: no other takes it. */
+  readonly to: string
   readonly logId: string
   readonly body: B
   readonly issuedAtMs: number
@@ -6371,11 +6373,12 @@ export interface SignedHostRequest<B = unknown> {
   readonly signature: Uint8Array
 }
 
-const HOST_REQUEST_DOMAIN = utf8('chronolog/host-request/v3:')
+const HOST_REQUEST_DOMAIN = utf8('chronolog/host-request/v4:')
 
 function hostRequestMessage(req: Omit<SignedHostRequest, 'signature'>): Uint8Array {
   const encoded = encodeKernelCbor({
     action: req.action,
+    to: req.to,
     logId: req.logId,
     body: req.body,
     issuedAtMs: req.issuedAtMs,
@@ -6388,8 +6391,14 @@ function hostRequestMessage(req: Omit<SignedHostRequest, 'signature'>): Uint8Arr
   return out
 }
 
+/** Whether `err` refuses a read because of who asks, and not for how the request was made. */
+export function isReadRefused(err: unknown): boolean {
+  return err instanceof Error && /^PULL_UNAUTHORIZED:REQUEST_UNAUTHORIZED\b/u.test(err.message)
+}
+
 export function signHostRequest<B>(params: {
   readonly action: HostRequestAction
+  readonly to: string
   readonly logId: string
   readonly body: B
   readonly issuedAtMs: number
@@ -6397,6 +6406,7 @@ export function signHostRequest<B>(params: {
 }): SignedHostRequest<B> {
   const unsigned = {
     action: params.action,
+    to: params.to,
     logId: params.logId,
     body: params.body,
     issuedAtMs: params.issuedAtMs,

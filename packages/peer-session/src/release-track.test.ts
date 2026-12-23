@@ -186,7 +186,7 @@ describe('Workstream A: Quorum cuts, selective Prolly import, pending chunks, an
       ] as [string, Uint8Array][],
     }
     clock = 10_100
-    const draft1 = await host.draftExportedView(channelGenesis.logId, signHostRequest({ logId: channelGenesis.logId, action: 'publish_export', body: body1, signer: m1, issuedAtMs: clock }))
+    const draft1 = await host.draftExportedView(channelGenesis.logId, signHostRequest({ to: host.address, logId: channelGenesis.logId, action: 'publish_export', body: body1, signer: m1, issuedAtMs: clock }))
     const cut1 = signExportedViewCutQuorum([m1, m2], {
       logId: channelGenesis.logId,
       domain: 'release',
@@ -195,7 +195,7 @@ describe('Workstream A: Quorum cuts, selective Prolly import, pending chunks, an
       viewRoot: draft1.viewRoot,
       authoritySeq: 0,
     })
-    await host.publishExportedView(channelGenesis.logId, signHostRequest({ logId: channelGenesis.logId, action: 'publish_export', body: { ...body1, cut: cut1 }, signer: m1, issuedAtMs: clock }))
+    await host.publishExportedView(channelGenesis.logId, signHostRequest({ to: host.address, logId: channelGenesis.logId, action: 'publish_export', body: { ...body1, cut: cut1 }, signer: m1, issuedAtMs: clock }))
 
     const stdRange1 = await host.proveExportedViewRange(channelGenesis.logId, 'channel/production', { prefix: utf8('std/') })
     const advRange1 = await host.proveExportedViewRange(channelGenesis.logId, 'channel/production', { prefix: utf8('advisory/') })

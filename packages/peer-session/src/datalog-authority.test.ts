@@ -849,7 +849,7 @@ describe('host actions need signed facts or signed requests', () => {
         recipientWrapPublicKey: recipient.wrapPublicKey,
       })
     const req = <B>(signer: LogPrincipalIdentity, action: HostRequestAction, body: B, logId = genesis.logId) =>
-      signHostRequest({ action, logId, body, issuedAtMs: Date.now(), signer })
+      signHostRequest({ to: host.address, action, logId, body, issuedAtMs: Date.now(), signer })
     return { host, clock, owner, writer, outsider, group, key1, genesis, box, req }
   }
 
@@ -875,22 +875,22 @@ describe('host actions need signed facts or signed requests', () => {
     const { host, clock, owner, writer, genesis, box } = await teamLog()
     const good = await box(writer)
     const at = (issuedAtMs: number) =>
-      signHostRequest({ action: 'store_lockboxes', logId: genesis.logId, body: { lockboxes: [good] }, issuedAtMs, signer: owner })
-    expect(await host.storeLockboxes(genesis.logId, at(clock.ms - REQUEST_FRESHNESS_MS - 1))).toEqual({ ok: false, reason: 'REQUEST_STALE' })
-    expect(await host.storeLockboxes(genesis.logId, at(clock.ms + REQUEST_FRESHNESS_MS + 1))).toEqual({ ok: false, reason: 'REQUEST_STALE' })
+      signHostRequest({ to: host.address, action: 'store_lockboxes', logId: genesis.logId, body: { lockboxes: [good] }, issuedAtMs, signer: owner })
+    expect(await host.storeLockboxes(genesis.logId, at(clock.ms - REQUEST_FRESHNESS_MS - 1))).toEqual({ ok: false, reason: `REQUEST_STALE:${clock.ms}` })
+    expect(await host.storeLockboxes(genesis.logId, at(clock.ms + REQUEST_FRESHNESS_MS + 1))).toEqual({ ok: false, reason: `REQUEST_STALE:${clock.ms}` })
     const request = at(clock.ms)
     expect((await host.storeLockboxes(genesis.logId, request)).ok).toBe(true)
     // Once its nonce is forgotten, the request is already stale
     clock.ms += REQUEST_FRESHNESS_MS + 1
-    expect(await host.storeLockboxes(genesis.logId, request)).toEqual({ ok: false, reason: 'REQUEST_STALE' })
+    expect(await host.storeLockboxes(genesis.logId, request)).toEqual({ ok: false, reason: `REQUEST_STALE:${clock.ms}` })
   })
 
-  it('accepts a signed boot once, and only while fresh', async () => {
+  it('accepts a signed boot only while fresh', async () => {
     const { host, clock, writer, genesis } = await teamLog()
-    const bootAs = (issuedAtMs: number) => signHostRequest({ action: 'boot', logId: genesis.logId, body: null, issuedAtMs, signer: writer })
+    const bootAs = (issuedAtMs: number) => signHostRequest({ to: host.address, action: 'boot', logId: genesis.logId, body: null, issuedAtMs, signer: writer })
     const proof = bootAs(clock.ms)
     expect((await host.boot({ logId: genesis.logId, reader: proof })).authenticated).toBe(true)
-    await expect(host.boot({ logId: genesis.logId, reader: proof })).rejects.toThrow('REQUEST_REPLAYED')
+    expect((await host.boot({ logId: genesis.logId, reader: proof })).authenticated).toBe(true)
     const old = bootAs(clock.ms - REQUEST_FRESHNESS_MS - 1)
     await expect(host.boot({ logId: genesis.logId, reader: old })).rejects.toThrow('REQUEST_STALE')
   })

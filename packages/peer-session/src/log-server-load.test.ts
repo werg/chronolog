@@ -149,7 +149,7 @@ function meteredHost(service: LogService, watchers: Watchers, m: Meter, now: () 
       m.sockets -= 1
     }
   }
-  return methods as unknown as LogServiceApi
+  return { ...methods, address: service.address } as unknown as LogServiceApi
 }
 
 function totals(meters: readonly Meter[], now: () => number, from: number) {

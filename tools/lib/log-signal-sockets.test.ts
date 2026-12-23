@@ -13,7 +13,7 @@ import { serveLogSignalSockets } from './log-signal-sockets.js'
 // The WebRTC qualification's host: its sessions send every signal frame (a WebRTC introduction too)
 // on the signal stream, so a host that serves facts only leaves two peers unable to meet
 it('relays signals between two sessions over real WebSockets, and refuses after close()', async () => {
-  const service = openLogServiceHost({ identity: createLogIdentity(), store: new MemoryBytesStore() })
+  const service = openLogServiceHost({ origins: at => new URL(at).hostname === '127.0.0.1', identity: createLogIdentity(), store: new MemoryBytesStore() })
   const handle = createLogServiceHandler(service)
   const server = createServer((request, response) => {
     void (async () => {

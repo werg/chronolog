@@ -207,7 +207,7 @@ export class LogEntrance {
   }
 
   #request<B>(action: HostRequestAction, body: B): ReturnType<typeof signHostRequest<B>> {
-    return signHostRequest({ action, logId: this.#o.logId, body, issuedAtMs: this.#hostNow(), signer: this.#o.identity })
+    return signHostRequest({ action, to: this.#o.host.address, logId: this.#o.logId, body, issuedAtMs: this.#hostNow(), signer: this.#o.identity })
   }
 
   #lastMs = 0

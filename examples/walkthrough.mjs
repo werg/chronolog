@@ -82,7 +82,7 @@ const bobBox = await sealGroupLockbox({
 })
 await host.storeLockboxes(
   genesis.logId,
-  signHostRequest({ action: 'store_lockboxes', logId: genesis.logId, body: { lockboxes: [aliceBox] }, issuedAtMs: Date.now(), signer: alice }),
+  signHostRequest({ action: 'store_lockboxes', to: host.address, logId: genesis.logId, body: { lockboxes: [aliceBox] }, issuedAtMs: Date.now(), signer: alice }),
 )
 
 // Alice writes one public entry and one encrypted private entry

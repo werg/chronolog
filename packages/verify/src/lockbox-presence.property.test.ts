@@ -68,7 +68,7 @@ async function teamLog() {
   for (const m of members) await admitPrincipal(host, genesis.logId, { admitter: owner, principalHex: m.publicKeyHex, role: 'reader' })
   await admitPrincipal(host, genesis.logId, { admitter: owner, principalHex: writer.publicKeyHex, role: 'writer' })
   const req = <B>(signer: LogPrincipalIdentity, action: HostRequestAction, body: B) =>
-    signHostRequest({ action, logId: genesis.logId, body, issuedAtMs: Date.now(), signer })
+    signHostRequest({ to: host.address, action, logId: genesis.logId, body, issuedAtMs: Date.now(), signer })
   return { host, logId: genesis.logId, req }
 }
 

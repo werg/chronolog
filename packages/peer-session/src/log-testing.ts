@@ -24,8 +24,8 @@ export { memoryFrameLanePair } from './log-peer-facts.js'
 export { releaseStandardProgram } from '@chronolog/materializer/std-modules'
 
 /** The box of `recipientHex` as the service keeps it, asked for by `signer`: the recipient, or a courier of the group. */
-export function keptLockbox(host: Pick<LogServiceApi, 'fetchLockbox'>, logId: string, group: string, epoch: number, recipientHex: string, signer: LogPrincipalIdentity, atMs: number = Date.now()): Promise<GroupLockbox | null> {
-  return host.fetchLockbox(logId, signHostRequest({ action: 'fetch_lockbox', logId, body: { group, epoch, recipientHex }, issuedAtMs: atMs, signer }))
+export function keptLockbox(host: Pick<LogServiceApi, 'fetchLockbox' | 'address'>, logId: string, group: string, epoch: number, recipientHex: string, signer: LogPrincipalIdentity, atMs: number = Date.now()): Promise<GroupLockbox | null> {
+  return host.fetchLockbox(logId, signHostRequest({ action: 'fetch_lockbox', to: host.address, logId, body: { group, epoch, recipientHex }, issuedAtMs: atMs, signer }))
 }
 
 export interface LogSessionTestBinding {
@@ -140,6 +140,7 @@ export async function createLogSessionTest(options: CreateLogSessionTestOptions)
       genesis.logId,
       signHostRequest({
         action: 'store_lockboxes',
+        to: host.address,
         logId: genesis.logId,
         body: { lockboxes: [lockboxes[0]!] },
         issuedAtMs: now(),

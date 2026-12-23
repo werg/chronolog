@@ -25,7 +25,7 @@ import { decodeStateNode } from '@chronolog/materializer/state-node'
 import { guestQuotaExcluded, guestQuotaItem, guestQuotaLookBackMs, guestQuotaNewKey, guestQuotaWindow, type GuestQuotaItem } from './log-guest-quota.js'
 import type { GuestQuotaCarried } from './log-session-checkpoint-format.js'
 import { signerId } from './authority-signers.js'
-import { createAuthorityFact, domainFactKey, factsNamedIn, historyRetentionOf, isBannedSigner, applyAuthorityFact, epochReaderExpired, partToAssertion, prepareAuthorityHooks, AUTHORITY_DOMAIN, domainPrivacyAt, AuthorityRegisters, evaluateAuthority, authorityStateOf, capable, deviceSubjectOf, opensGuestWrites, opensWrites, signsAs, signJoinAttestation, canonicalOrgGroups, validOrgGroups, MAX_ATTESTED_GROUPS, type JoinAttestation, verifyHostRequestSignature, accountBanSubject, guestStanding, guestContentStanding, isJoined, guestLimitsOf, canDecideDerivation, credentialOf, type HostRequestAction, type SignedHostRequest, laterSignedInGuest, guestMaySignal, signedInGuestOf, type SignedInGuest, mayRemove, viewSigners } from './datalog-authority.js'
+import { createAuthorityFact, domainFactKey, factsNamedIn, historyRetentionOf, isBannedSigner, applyAuthorityFact, epochReaderExpired, partToAssertion, prepareAuthorityHooks, AUTHORITY_DOMAIN, AuthorityRegisters, evaluateAuthority, authorityStateOf, capable, deviceSubjectOf, opensGuestWrites, opensWrites, signsAs, signJoinAttestation, canonicalOrgGroups, validOrgGroups, MAX_ATTESTED_GROUPS, type JoinAttestation, verifyHostRequestSignature, accountBanSubject, guestStanding, guestContentStanding, isJoined, guestLimitsOf, canDecideDerivation, credentialOf, type HostRequestAction, type SignedHostRequest, laterSignedInGuest, guestMaySignal, signedInGuestOf, type SignedInGuest, mayRemove, viewSigners } from './datalog-authority.js'
 import { registerRowAt, registerRowChanges, registerRowPath, registersFromRows } from './authority-index.js'
 import { resourceTarget } from './log-authority-view.js'
 import { can as canOn, PAGE } from '@chronolog/authority'
@@ -245,10 +245,12 @@ function anchorsFromOf(given: unknown): ReadonlyMap<string, number> | undefined 
   }
   return out
 }
-/** Why `req` is not this `action` on this log, signed by who it names; null when it is. Whether it is fresh and its signer may, the log says. */
-function requestProblem(req: SignedHostRequest, action: HostRequestAction, logId: string): 'REQUEST_MISMATCH' | 'REQUEST_SIGNATURE_INVALID' | null {
-  if (req.action !== action || req.logId !== logId) return 'REQUEST_MISMATCH'
-  return verifyHostRequestSignature(req) ? null : 'REQUEST_SIGNATURE_INVALID'
+/** The requests that only read. */
+const READS: Readonly<Record<HostRequestAction, boolean>> = {
+  pull: true, boot: true, standing: true, fetch_lockbox: true, list_lockboxes: true, lockbox_presence: true,
+  // It opens a stream, and its relay remembers it (`#checkSignalRequest`)
+  signal_poll: false,
+  store_lockboxes: false, publish_export: false, delete_log: false, restore_log: false, put_content: false,
 }
 
 /** The author time an entry shows, or null when its envelope hides it. */
@@ -267,7 +269,10 @@ interface SubmitWaiter {
   readonly reject: (err: unknown) => void
 }
 
-/** Who asks for entries of a domain that is not open to anybody (`isOpen`): a signed `pull` request by a reader of the log. */
+/**
+ * Who asks for entries of a domain that is not open to anybody (`isOpen`): a signed `pull` request by a reader of the log.
+ * It serves for every read of that domain until it is `REQUEST_FRESHNESS_MS` old; each read asks anew whether its signer may.
+ */
 export interface DomainReader {
   readonly reader?: SignedHostRequest<{ readonly domain: string }>
 }
@@ -277,6 +282,12 @@ export interface LogServiceOptions {
   readonly identity?: LogPrincipalIdentity
   readonly store?: BytesStore
   readonly now?: () => number
+  /**
+   * Where devices reach this service over a network: its web origins (`https://pages.example`), or a rule for them.
+   * A signed request names the place it was made for, and is refused anywhere else (`REQUEST_ELSEWHERE`), so that nobody
+   * who gets one can use it here. Name only what leads to this service. In process none is needed (`address`).
+   */
+  readonly origins?: readonly string[] | ((origin: string) => boolean)
   /**
    * Accounts this service no longer serves on a log (say, an agent whose grant was revoked):
    * requests signed by their devices and writes they author are refused at once
@@ -450,7 +461,7 @@ export function composeSharedContentSources(sources: readonly SharedContentSourc
 }
 
 const TRANSFER_CACHE_MAX_BYTES = 16 * 1024 * 1024
-const LOG_SERVICE_OPTIONS = optionKeys<LogServiceOptions>()(['identity', 'store', 'now', 'suspendedAccount', 'batchWindowMs', 'prefetch', 'autoAnchor', 'sharedContent', 'authorityCache'])
+const LOG_SERVICE_OPTIONS = optionKeys<LogServiceOptions>()(['identity', 'store', 'now', 'origins', 'suspendedAccount', 'batchWindowMs', 'prefetch', 'autoAnchor', 'sharedContent', 'authorityCache'])
 
 /**
  * The service stores and relays signed facts and serves content, checkpoints and views. It
@@ -527,8 +538,7 @@ export class LogService {
   readonly #logs = new Map<string, HostLogState>()
   /** The writes of the call in progress, committed together when it returns. */
   #tx: Map<string, Uint8Array | null> | null = null
-  readonly #readNonces = new Map<string, number>()
-  #pendingReadNonce: readonly [string, number] | null = null
+  readonly #isOrigin: (origin: string) => boolean
   #queue: Promise<unknown> = Promise.resolve()
   #seq: number | null = null
 
@@ -552,6 +562,8 @@ export class LogService {
     this.#prefetch = options?.prefetch ?? null
     this.#batchWindowMs = Math.max(0, Math.min(10_000, Math.floor(options?.batchWindowMs ?? 0)))
     this.#suspendedAccount = options?.suspendedAccount ?? null
+    const origins = options?.origins ?? []
+    this.#isOrigin = typeof origins === 'function' ? origins : origin => origins.includes(origin)
     this.identity = options?.identity ?? createLogIdentity()
     const store = options?.store ?? new MemoryBytesStore()
     if (!store.conditionalBatch || !store.iteratePrefix) throw new Error('LOG_SERVICE_STORE: the store must write a batch in one step and iterate prefixes')
@@ -593,7 +605,6 @@ export class LogService {
         this.#tx = null
         // One step, whatever the size: the store has all of the call or nothing
         if (tx.size > 0) await this.store.conditionalBatch(null, [...tx].map(([key, value]) => ({ key, value })))
-        if (this.#pendingReadNonce !== null) this.#readNonces.set(...this.#pendingReadNonce)
         for (const change of this.#authorityChanges) {
           // The operator's listener never undoes a stored fact
           try { this.authorityListener?.(...change) } catch { /* its own fault */ }
@@ -613,7 +624,6 @@ export class LogService {
         throw err
       } finally {
         this.#authorityChanges.length = 0
-        this.#pendingReadNonce = null
         if (this.#contentChanged) {
           this.cas = new ContentAddressedStore({ store: this.store })
           this.#cas = new ContentAddressedStore({ store: this.#callStore })
@@ -992,12 +1002,6 @@ export class LogService {
 
   // --- Groups and lockboxes ---
 
-  /** Epoch state of a key group, from the authority registers. */
-  #groupEpochs(log: HostLogState, group: string): { readonly currentEpoch: number; readonly minWriteEpoch: number } {
-    const g = log.authority.groups.get(group)
-    return g ? { currentEpoch: g.currentEpoch, minWriteEpoch: g.minWriteEpoch } : { currentEpoch: 0, minWriteEpoch: 1 }
-  }
-
   /**
    * Check lockboxes against their epochs' on-log key commitments: one that names an unknown epoch
    * or another key fails the whole batch. A slot (group, epoch, recipient) is written once: a
@@ -1039,33 +1043,36 @@ export class LogService {
     return { ok: true, fresh, present }
   }
 
-  /**
-   * Check a signed service request: signature, log, action, issued within `REQUEST_FRESHNESS_MS` of
-   * the service clock, a nonce not seen before, and the signer's capability (`need === null` skips
-   * the capability check). Mutation nonces survive a restart; read nonces last for this service's lifetime at most.
-   */
-  async #checkRequest(
-    log: HostLogState,
-    req: SignedHostRequest,
-    action: HostRequestAction,
-    need: string | null,
-    readOnly = action === 'pull' || action === 'fetch_lockbox' || action === 'list_lockboxes' || action === 'lockbox_presence' || action === 'standing',
-  ): Promise<{ readonly ok: true; readonly signerHex: string } | { readonly ok: false; readonly reason: string }> {
-    const problem = requestProblem(req, action, log.genesis.logId)
-    return problem === null ? this.#takeRequest(log, req, need, readOnly) : { ok: false, reason: problem }
+  /** What requests to this service in process are made out to: its key's short name. Over a network it is its web origin (`LogServiceOptions.origins`). */
+  get address(): string { return deviceSubjectOf(this.identity.publicKeyHex) }
+
+  /** Why `req` is not this `action` on this log, made for this service and signed by who it names; null when it is. Whether it is fresh and its signer may, the log says. */
+  #requestProblem(req: SignedHostRequest, action: HostRequestAction, logId: string): 'REQUEST_MISMATCH' | 'REQUEST_ELSEWHERE' | 'REQUEST_SIGNATURE_INVALID' | null {
+    if (req.action !== action || req.logId !== logId) return 'REQUEST_MISMATCH'
+    if (typeof req.to !== 'string' || (req.to !== this.address && !this.#isOrigin(req.to))) return 'REQUEST_ELSEWHERE'
+    return verifyHostRequestSignature(req) ? null : 'REQUEST_SIGNATURE_INVALID'
   }
 
-  /** The part of `#checkRequest` that needs the log: who asks, once, and whether they may. */
-  async #takeRequest(log: HostLogState, req: SignedHostRequest, need: string | null, readOnly: boolean): Promise<{ readonly ok: true; readonly signerHex: string } | { readonly ok: false; readonly reason: string }> {
-    const signerHex = bytesToHex(req.signer)
+  /**
+   * Check a signed service request: signature, service, log, action, issued within `REQUEST_FRESHNESS_MS` of
+   * the service clock, and the signer's capability (`need === null` skips that check). One that changes something counts
+   * once: its nonce is kept, also over a restart. One that only reads may come again while it is fresh.
+   */
+  async #checkRequest(log: HostLogState, req: SignedHostRequest, action: HostRequestAction, need: string | null): Promise<{ readonly ok: true; readonly signerHex: string } | { readonly ok: false; readonly reason: string }> {
+    const problem = this.#requestProblem(req, action, log.genesis.logId)
+    return problem === null ? this.#takeRequest(log, req, need) : { ok: false, reason: problem }
+  }
+
+  /** The part of `#checkRequest` that needs the log: who asks, and whether they may. */
+  async #takeRequest(log: HostLogState, req: SignedHostRequest, need: string | null): Promise<{ readonly ok: true; readonly signerHex: string } | { readonly ok: false; readonly reason: string }> {
+    const signerHex = bytesToHex(req.signer), once = READS[req.action] ? null : `request:${log.genesis.logId}:${signerHex}:${req.nonce}`
     if (this.#isSuspended(log, signerHex)) return { ok: false, reason: 'PRINCIPAL_SUSPENDED' }
-    const nonceKey = `request:${log.genesis.logId}:${signerHex}:${req.nonce}`
-    const fresh = await this.#checkFresh(nonceKey, req.issuedAtMs, readOnly)
-    if (fresh !== null) return { ok: false, reason: `REQUEST_${fresh}` }
+    const refused = await this.#checkFresh(req.issuedAtMs, once)
+    if (refused !== null) return { ok: false, reason: refused }
     if (need !== null && !this.#allows(log, signerHex, need, log.genesis.logId)) {
       return { ok: false, reason: `REQUEST_UNAUTHORIZED:${need}` }
     }
-    this.#useNonce(nonceKey, req.issuedAtMs, readOnly)
+    if (once !== null) this.#useNonce(once, req.issuedAtMs)
     return { ok: true, signerHex }
   }
 
@@ -1076,18 +1083,11 @@ export class LogService {
     return account !== undefined && this.#suspendedAccount(log.genesis.logId, account)
   }
 
-  /** Refuse a stale or replayed proof, or a read we cannot remember without dropping a live nonce. */
-  async #checkFresh(nonceKey: string, issuedAtMs: number, readOnly = false): Promise<'STALE' | 'REPLAYED' | 'NONCE_CAPACITY' | null> {
+  /** Why a request issued then is refused: too old or too new by this clock, whose time it is told, or, where it counts `once`, here before. */
+  async #checkFresh(issuedAtMs: number, once: string | null): Promise<string | null> {
     const now = this.#now()
-    if (!Number.isFinite(issuedAtMs) || Math.abs(now - issuedAtMs) > REQUEST_FRESHNESS_MS) return 'STALE'
-    if (readOnly) {
-      if ((this.#readNonces.get(nonceKey) ?? -Infinity) > now) return 'REPLAYED'
-      if (this.#readNonces.size >= 8192) {
-        for (const [key, expires] of this.#readNonces) if (expires <= now) this.#readNonces.delete(key)
-        if (this.#readNonces.size >= 8192) return 'NONCE_CAPACITY'
-      }
-      return null
-    }
+    if (!Number.isFinite(issuedAtMs) || Math.abs(now - issuedAtMs) > REQUEST_FRESHNESS_MS) return `REQUEST_STALE:${now}`
+    if (once === null) return null
     let removed = 0
     for await (const e of this.store.iteratePrefix('nonce-expiry/', { before: LogStoreKeys.nonceExpiry(now, ''), limit: 64 })) {
       const staleAt = Number(e.key.slice('nonce-expiry/'.length, 'nonce-expiry/'.length + 15))
@@ -1096,21 +1096,16 @@ export class LogService {
       this.#del(`nonce/${e.key.slice('nonce-expiry/'.length + 16)}`)
       if (++removed >= 64) break
     }
-    const staleAt = await this.#get<number>(LogStoreKeys.nonce(nonceKey))
+    const staleAt = await this.#get<number>(LogStoreKeys.nonce(once))
     if (staleAt === null) return null
-    if (staleAt >= now) return 'REPLAYED'
+    if (staleAt >= now) return 'REQUEST_REPLAYED'
     // If the bounded sweep did not reach this key, retire its old expiry before reusing it.
-    this.#del(LogStoreKeys.nonceExpiry(staleAt, nonceKey))
+    this.#del(LogStoreKeys.nonceExpiry(staleAt, once))
     return null
   }
 
-  #useNonce(nonceKey: string, issuedAtMs: number, readOnly = false): void {
+  #useNonce(nonceKey: string, issuedAtMs: number): void {
     const staleAt = issuedAtMs + REQUEST_FRESHNESS_MS
-    if (readOnly) {
-      // Freshness includes the final millisecond; the nonce expires just after it.
-      this.#pendingReadNonce = [nonceKey, staleAt + 1]
-      return
-    }
     this.#put(LogStoreKeys.nonce(nonceKey), staleAt)
     this.#put(LogStoreKeys.nonceExpiry(staleAt, nonceKey), 1)
   }
@@ -1846,7 +1841,7 @@ export class LogService {
   async boot(request: BootRequest): Promise<BootResponse> {
     const { reader } = request
     // The signature is checked outside the write queue: it takes time and changes nothing
-    const problem = reader === undefined ? null : requestProblem(reader, 'boot', request.logId)
+    const problem = reader === undefined ? null : this.#requestProblem(reader, 'boot', request.logId)
     if (problem !== null) throw new Error(problem)
     return await (async () => {
       let log: HostLogState
@@ -1861,10 +1856,9 @@ export class LogService {
         log = cached !== undefined && !cached.deleted ? cached : await this.#run(() => this.#getLog(request.logId))
         seqNow = this.#seq ?? (await this.#getCommitted<number>(LogStoreKeys.seq)) ?? 0
       } else {
-        // Authenticated boot only needs the write queue for the atomic single-use nonce check/record.
         const auth = await this.#run(async () => {
           const loaded = await this.#getLog(request.logId)
-          const taken = await this.#takeRequest(loaded, reader, null, true)
+          const taken = await this.#takeRequest(loaded, reader, null)
           if (!taken.ok) throw new Error(taken.reason)
           const candidateHex = taken.signerHex
           const canRead = this.#allows(loaded, candidateHex, 'read', request.logId)
@@ -3461,14 +3455,12 @@ export class LogService {
 
   async #checkRestoreRequest(logId: string, request: SignedHostRequest<{ readonly step: RestoreStep }> | undefined, step: RestoreStep): Promise<string> {
     if (request === undefined) throw new Error('RESTORE_UNAUTHORIZED: a signed restore_log request is required')
-    if (request.action !== 'restore_log' || request.logId !== logId || request.body?.step !== step) {
-      throw new Error('RESTORE_UNAUTHORIZED: REQUEST_MISMATCH')
-    }
-    if (!verifyHostRequestSignature(request)) throw new Error('RESTORE_UNAUTHORIZED: REQUEST_SIGNATURE_INVALID')
+    const problem = request.body?.step !== step ? 'REQUEST_MISMATCH' : this.#requestProblem(request, 'restore_log', logId)
+    if (problem !== null) throw new Error(`RESTORE_UNAUTHORIZED: ${problem}`)
     const signerHex = bytesToHex(request.signer)
     const nonceKey = `restore:${logId}:${signerHex}:${request.nonce}`
-    const fresh = await this.#checkFresh(nonceKey, request.issuedAtMs)
-    if (fresh !== null) throw new Error(`RESTORE_UNAUTHORIZED: REQUEST_${fresh}`)
+    const refused = await this.#checkFresh(request.issuedAtMs, nonceKey)
+    if (refused !== null) throw new Error(`RESTORE_UNAUTHORIZED: ${refused}`)
     this.#useNonce(nonceKey, request.issuedAtMs)
     return signerHex
   }
@@ -4301,8 +4293,8 @@ export class LogService {
   async #checkSignalRequest(request: SignedHostRequest, action: 'signal_poll'): Promise<{ readonly signerHex: string; readonly ring: SignalRing }> {
     if (request === null || typeof request !== 'object' || request.action !== action) throw new Error('SIGNAL_REQUEST_INVALID')
     const log = await this.#getLog(request.logId)
-    if (request.logId !== log.genesis.logId || !verifyHostRequestSignature(request)) throw new Error('SIGNAL_REQUEST_INVALID')
-    if (!Number.isFinite(request.issuedAtMs) || Math.abs(this.#now() - request.issuedAtMs) > REQUEST_FRESHNESS_MS) throw new Error('SIGNAL_REQUEST_STALE')
+    if (this.#requestProblem(request, action, log.genesis.logId) !== null) throw new Error('SIGNAL_REQUEST_INVALID')
+    if (!Number.isFinite(request.issuedAtMs) || Math.abs(this.#now() - request.issuedAtMs) > REQUEST_FRESHNESS_MS) throw new Error(`SIGNAL_REQUEST_STALE:${this.#now()}`)
     const signerHex = bytesToHex(request.signer)
     if (!await this.#canUseSignals(log, signerHex, action)) throw new Error('SIGNAL_UNAUTHORIZED')
     const ring = this.#ring(request.logId)
@@ -4333,7 +4325,7 @@ export class LogService {
       // Read on this service's clock as a member reads it (`signalClockOffset`): a sender whose clock
       // is off by up to the request freshness is relayed, an old frame is not
       const offset = signalClockOffset(f, this.#now())
-      if (offset === null) throw new Error('SIGNAL_REQUEST_STALE')
+      if (offset === null) throw new Error(`SIGNAL_REQUEST_STALE:${this.#now()}`)
       if (to !== null && (typeof to !== 'string' || !/^[0-9a-f]{64,4000}$/u.test(to))) throw new Error('SIGNAL_RECIPIENT_INVALID')
       // A recipient by key id (64 hex) is one this log's authority lists; else it is a whole key
       const recipient = to === null || to.length !== 64 ? to : log.authority.devices.get(`pid:${to}`) ?? null
@@ -4379,7 +4371,7 @@ export class LogService {
     if (chain === undefined || chain.expiresAtMs <= now) throw new Error('SIGNAL_CHAIN_UNKNOWN')
     if (tick.step <= chain.step) throw new Error('SIGNAL_REQUEST_REPLAYED')
     const at = chain.issuedAtMs + tick.step * chain.stepMs
-    if (tick.step > chain.steps || Math.abs(now - at) > REQUEST_FRESHNESS_MS) throw new Error('SIGNAL_REQUEST_STALE')
+    if (tick.step > chain.steps || Math.abs(now - at) > REQUEST_FRESHNESS_MS) throw new Error(`SIGNAL_REQUEST_STALE:${this.#now()}`)
     if (!checkPresenceChain(chain.value, chain.step, tick.value, tick.step)) throw new Error('SIGNAL_REQUEST_INVALID')
     if (!await this.#canUseSignals(log, chain.author, 'signal')) throw new Error('SIGNAL_UNAUTHORIZED')
     chain.step = tick.step
@@ -4592,6 +4584,8 @@ export type LogServiceApi = {
     ? (...args: Parameters<LogService[K]>) => ReturnType<LogService[K]> | Promise<Awaited<ReturnType<LogService[K]>>>
     : never
 } & {
+  /** Whom requests over this connection are made out to (`SignedHostRequest.to`): the web origin it goes to, or in process the short name of the service's key. */
+  readonly address: string
   /**
    * Relay a signed signal frame (`LogService.relaySignalFrame`). Across a network it goes on the
    * open signal stream, never by request. A connection without signals has neither this nor

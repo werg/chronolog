@@ -411,8 +411,8 @@ describe('object-bytes-store', () => {
     const node = (bytes: Uint8Array, links: string[] = []) => ({ hash: computeCasHash(bytes, links), encoded: encodeCasNode(bytes, links), partition: 'public' as const })
     const request = { signer: owner, issuedAtMs: Date.now() }
     const put = (logId: string, nodes: ReturnType<typeof node>[], roots: string[]) =>
-      other.putContent(signHostRequest({ ...request, action: 'put_content', logId, body: { nodes, roots } }))
-    const drop = (logId: string) => host.deleteLog(signHostRequest({ ...request, action: 'delete_log', logId, body: {} }))
+      other.putContent(signHostRequest({ to: other.address, ...request, action: 'put_content', logId, body: { nodes, roots } }))
+    const drop = (logId: string) => host.deleteLog(signHostRequest({ to: host.address, ...request, action: 'delete_log', logId, body: {} }))
     const leaves = Array.from({ length: 6 }, (_, i) => node(new Uint8Array(i % 2 ? 20_000 : 20).fill(i)))
     const parent = node(Uint8Array.of(1), leaves.map(l => l.hash).sort())
     await put(a, leaves.slice(0, 2), [leaves[0]!.hash])

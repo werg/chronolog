@@ -584,7 +584,7 @@ describe('final outcomes', () => {
 
     // The peer's link drops `pullAfter` on demand: its submit still goes through
     let dropPulls = false
-    const link: Record<string, unknown> = {}
+    const link: Record<string, unknown> = { address: service.address }
     for (const method of LOG_SERVICE_METHODS) {
       const fn = (service as unknown as Record<string, (...args: unknown[]) => unknown>)[method]
       if (typeof fn !== 'function') continue
@@ -633,7 +633,7 @@ describe('background sync scheduling', () => {
   it('backs off idle polls and respects Retry-After even when visibility kicks a sync', async () => {
     // A connection without signals (no stream of change notices): the session syncs on its timer
     const service = new LogService(), owner = createLogIdentity()
-    const host = Object.fromEntries(LOG_SERVICE_METHODS.map(m => [m, (...args: unknown[]) => (service[m] as (...a: unknown[]) => unknown)(...args)])) as unknown as LogServiceApi
+    const host = { address: service.address, ...Object.fromEntries(LOG_SERVICE_METHODS.map(m => [m, (...args: unknown[]) => (service[m] as (...a: unknown[]) => unknown)(...args)])) } as unknown as LogServiceApi
     // No signers: nothing here waits on finality, and the device signs nothing between polls
     const genesis = await createLog(host, { finality: 'none', creator: owner })
     const doc = Object.assign(new EventTarget(), { visibilityState: 'visible' })
@@ -1750,7 +1750,7 @@ describe('members and keys over a log service', () => {
     // The owner's link can hide statements for a while (they reach it later): it sees an
     // admission before the signer's verdict on it
     let hideStatements = false
-    const link: Record<string, unknown> = {}
+    const link: Record<string, unknown> = { address: service.address }
     for (const method of LOG_SERVICE_METHODS) {
       const fn = (service as unknown as Record<string, (...args: unknown[]) => unknown>)[method]
       if (typeof fn !== 'function') continue
@@ -2654,7 +2654,7 @@ describe('live signals pushed by the host', () => {
       for (const w of watchers) if (w.logId === logId && signal.from !== w.signerId && (signal.to === null || signal.to === w.signerId)) w.push([signal])
     }
     const host = {
-      ...Object.fromEntries(LOG_SERVICE_METHODS.map(m => [m, (...args: unknown[]) => (service[m] as (...a: unknown[]) => unknown)(...args)])),
+      address: service.address, ...Object.fromEntries(LOG_SERVICE_METHODS.map(m => [m, (...args: unknown[]) => (service[m] as (...a: unknown[]) => unknown)(...args)])),
       relaySignalFrame: (logId: string, frame: Uint8Array, to: string | null = null) => service.relaySignalFrame(logId, frame, to),
       watchSignals: async (request: Parameters<LogService['authorizeSignalWatch']>[0], onSignals: (b: { ring: string; cursor: number; signals: readonly RelayedSignal[] }) => void, signal: AbortSignal) => {
         const first = await service.authorizeSignalWatch(request)

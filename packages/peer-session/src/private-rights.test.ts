@@ -10,7 +10,7 @@ import { signLogSignalFrame } from './log-signal-frame.js'
 import {
   createAuthorityFact, createLog, createLogIdentity, deriveLogPrincipal, generateEpochKey, groupEpoch, LOG_SERVICE_METHODS, LogApplicationSession, LogEntrance,
   LogService, publishCheckpointClaim, publishExportedView, recoveryMatchCode, sealGroupLockbox, seatSecretsIn, signHostRequest,
-  type AuthorityAssertion, type HostRequestAction, type LogEntered, type LogJoin, type LogPrincipalIdentity, type LogServiceApi, type LogServiceMethod,
+  type AuthorityAssertion, type HostRequestAction, type LogEntered, type LogJoin, type LogPrincipalIdentity, type LogServiceApi, type LogServiceMethod, type SignedHostRequest,
 } from './index.js'
 
 const GROUP = 'b2'.repeat(32), DOMAIN = 'payroll'
@@ -20,8 +20,8 @@ const opened: LogApplicationSession[] = []
 afterEach(async () => { await Promise.all(opened.splice(0).map(app => app.close())) })
 
 /** A page nobody but its members reads, with people, a circle and helpers on it, and one note. */
-async function page(options: { readonly grants?: readonly { readonly subject: string; readonly role: string; readonly target: string }[]; readonly open?: string; readonly courier?: boolean } = {}) {
-  const service = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
+async function page(options: { readonly grants?: readonly { readonly subject: string; readonly role: string; readonly target: string }[]; readonly open?: string; readonly courier?: boolean; readonly ahead?: { ms: number } } = {}) {
+  const service = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore(), now: () => Date.now() + (options.ahead?.ms ?? 0) })
   const key = generateEpochKey()
   const [owner, ben, helper] = [createLogIdentity(), createLogIdentity(), createLogIdentity()]
   const genesis = await createLog(service, {
@@ -84,7 +84,7 @@ const tells = (answer: string, text: string): boolean => answer.includes(text) |
 /** Every call of a service as `who` makes it, for `domain`, with what it may know: the log's id. */
 function callsOf(p: Pick<Page, 'logId' | 'service'>, who: LogPrincipalIdentity, domain: string, about: string): Record<LogServiceMethod, (host: LogServiceApi) => unknown> {
   const { logId } = p, at = Date.now()
-  const req = <B>(action: HostRequestAction, body: B) => signHostRequest({ action, logId, body, issuedAtMs: at, signer: who })
+  const req = <B>(action: HostRequestAction, body: B) => signHostRequest({ to: p.service.address, action, logId, body, issuedAtMs: at, signer: who })
   const reader = () => ({ reader: req('pull', { domain }) })
   const authority = (assertions: readonly AuthorityAssertion[]) => createAuthorityFact({ logId, author: who, authorTimeMs: at, assertions })
   const note = signFact({ v: 1, author: who.publicKey, authorTime: at, target: { kind: 'log', logId }, label: GROUP, parts: [{ kind: 'command', topic: 'salaries', command: 'add', input: 1 }] } as never, who.signingSeed)
@@ -117,7 +117,7 @@ function callsOf(p: Pick<Page, 'logId' | 'service'>, who: LogPrincipalIdentity, 
     publishExportedView: host => host.publishExportedView(logId, req('publish_export', { ...view, cut: {} as never })),
     draftExportedView: host => host.draftExportedView(logId, req('publish_export', view)),
     proveExportedViewLookup: host => host.proveExportedViewLookup(logId, 'v', utf8('k')),
-    proveExportedViewRange: host => host.proveExportedViewRange(logId, 'v', {} as never),
+    proveExportedViewRange: host => host.proveExportedViewRange(logId, 'v', {}),
     readExportedView: host => host.readExportedView(logId, 'v'),
     genesisOf: host => host.genesisOf(logId, { reader: req('pull', { domain: 'authority' }) }),
     beginRestore: host => host.beginRestore({ genesis: { v: 2, logId } } as never),
@@ -125,7 +125,7 @@ function callsOf(p: Pick<Page, 'logId' | 'service'>, who: LogPrincipalIdentity, 
     completeRestore: host => host.completeRestore(logId, req('restore_log', { step: {} as never })),
     abortRestore: host => host.abortRestore(logId, req('restore_log', { step: {} as never })),
     deleteLog: host => host.deleteLog(req('delete_log', {})),
-    putContent: host => host.putContent(req('put_content', { nodes: [node], roots: [node.hash] }) as never),
+    putContent: host => host.putContent(req('put_content', { nodes: [node], roots: [node.hash] })),
     getContent: host => host.getContent(logId, ['a'.repeat(64)]),
     holdsContent: host => host.holdsContent(logId, ['a'.repeat(64)]),
   }
@@ -142,7 +142,7 @@ async function rightsOf(p: Page, but: readonly string[] = []): Promise<Record<st
   return Object.fromEntries([...keys,
     ['ada', 'ada-lovelace'], ['ben', 'ben-franklin'], ['name', 'Ada Lovelace'], ['helper', 'Grace Hopper'], ['helper key', p.helper.publicKeyHex.slice(0, 64)],
     ...[...regs.groups.keys()].map(group => [`group ${group.slice(0, 16)}`, group] as const), ['topic', 'salaries'], ['nonce', p.genesis.nonce],
-  ].filter(([, text]) => !but.some(own => own.startsWith(text!) || text === own)))
+  ].filter(([, text]) => !but.some(own => own.startsWith(text) || text === own)))
 }
 
 describe('a page nobody but its members reads tells a stranger nothing of its rights', () => {
@@ -172,7 +172,7 @@ describe('a page nobody but its members reads tells a stranger nothing of its ri
     expect(Object.values(secrets)).toContain(p.circle)
     expect(Object.keys(secrets).filter(k => k.startsWith('key ')).length).toBeGreaterThanOrEqual(4)
     // The search finds them where they are: a member's boot holds most, and none of this is vacuous
-    const told = textOf(await p.host.boot({ logId: p.logId, reader: signHostRequest({ action: 'boot', logId: p.logId, body: null, issuedAtMs: Date.now(), signer: p.owner }) }))
+    const told = textOf(await p.host.boot({ logId: p.logId, reader: signHostRequest({ to: p.host.address, action: 'boot', logId: p.logId, body: null, issuedAtMs: Date.now(), signer: p.owner }) }))
     expect(['ada', 'ben', 'name', 'helper', 'helper key', 'topic', 'nonce'].filter(k => !tells(told, secrets[k]!))).toEqual([])
     for (const [as, who] of [['a stranger', p.stranger], ['one that waits', p.waiting]] as const) {
       const own = await rightsOf(p, [who.publicKeyHex])
@@ -206,7 +206,7 @@ describe('a page nobody but its members reads tells a stranger nothing of its ri
     }
     for (const who of [p.stranger, p.waiting, p.removed]) {
       const heard: unknown[] = [], stop = new AbortController()
-      const watching = answerOf(() => p.service.watchSignals(signHostRequest({ action: 'signal_poll', logId: p.logId, body: {}, issuedAtMs: Date.now(), signer: who }), b => heard.push(b), stop.signal))
+      const watching = answerOf(() => p.service.watchSignals(signHostRequest({ to: p.service.address, action: 'signal_poll', logId: p.logId, body: {}, issuedAtMs: Date.now(), signer: who }), b => heard.push(b), stop.signal))
       const known = await answerOf(() => p.service.relaySignalFrame(p.logId, frame(who), deviceSubjectOf(p.owner.publicKeyHex).slice(4)))
       const unknown = await answerOf(() => p.service.relaySignalFrame(p.logId, frame(who), 'ab'.repeat(32)))
       expect(known).toBe(unknown)
@@ -240,7 +240,7 @@ describe('a page nobody but its members reads tells a stranger nothing of its ri
       if (method !== 'standing') for (const text of ['ada-lovelace', 'ben-franklin', 'Ada Lovelace', p.circle]) expect(tells(answer, text), `${method} tells ${text}`).toBe(false)
     }
     // The entry that removed it, so that it takes nobody's word for it
-    const { removal, ...standing } = await p.host.standing(p.logId, signHostRequest({ action: 'standing', logId: p.logId, body: {}, issuedAtMs: Date.now(), signer: who }))
+    const { removal, ...standing } = await p.host.standing(p.logId, signHostRequest({ to: p.host.address, action: 'standing', logId: p.logId, body: {}, issuedAtMs: Date.now(), signer: who }))
     expect(standing).toMatchObject({ removed: true, reads: false })
     expect(textOf(removal.at(-1))).toContain('revoke_device')
   }, 60_000)
@@ -384,4 +384,97 @@ describe('a private page is joined first and read then, with everybody else gone
     await app.sync()
     expect([app.isMember(), app.status.standing?.removed]).toEqual([false, true])
   }, 60_000)
+})
+
+describe('one signed read request serves for a domain until it is five minutes old', () => {
+  /** `host` as a device reaches it, with the read requests it was shown and how often each call came. */
+  function watched(host: LogServiceApi, answer?: (name: string) => unknown) {
+    const shown: SignedHostRequest[] = [], calls: string[] = []
+    const api = new Proxy(host, { get(target, name) {
+      const value = Reflect.get(target, name, target) as unknown
+      if (typeof value !== 'function') return value
+      return async (...args: unknown[]) => {
+        calls.push(String(name))
+        for (const a of args) if (a !== null && typeof a === 'object' && 'reader' in a && (a.reader as SignedHostRequest).action === 'pull') shown.push(a.reader as SignedHostRequest)
+        answer?.(String(name))
+        return await (value as (...a: unknown[]) => unknown).apply(target, args)
+      }
+    } })
+    return { api, shown, calls }
+  }
+  const pull = (p: Page, who: LogPrincipalIdentity, domain = DOMAIN, to = p.host.address, at = Date.now()) =>
+    signHostRequest({ action: 'pull', to, logId: p.logId, body: { domain }, issuedAtMs: at, signer: who })
+
+  it('is signed once, and kept nowhere but in memory', async () => {
+    const p = await page(), { api, shown } = watched(p.host), store = new MemoryBytesStore()
+    const app = await LogApplicationSession.open({ genesis: p.genesis, identity: p.ben, host: api, store, syncIntervalMs: 0 })
+    opened.push(app)
+    for (let i = 0; i < 4; i++) await app.sync()
+    const signatures = new Set(shown.map(r => `${(r.body as { domain: string }).domain} ${bytesToHex(r.signature)}`))
+    expect([...signatures].map(x => x.split(' ')[0]).sort()).toEqual(['authority', DOMAIN])
+    expect(shown.length).toBeGreaterThan(signatures.size)
+    const kept = textOf(await Promise.all((await store.keys('')).map(key => store.get(key))))
+    for (const r of shown) expect(kept).not.toContain(bytesToHex(r.signature).slice(0, 64))
+  })
+
+  it('ends for a device the moment it is removed', async () => {
+    const p = await page(), reader = pull(p, p.ben)
+    const read = () => p.host.pullAfter(p.logId, DOMAIN, '', { reader })
+    expect((await read()).entries).toHaveLength(1)
+    expect((await read()).entries).toHaveLength(1)
+    await p.a.removeDevice(p.ben.publicKeyHex)
+    await expect(read()).rejects.toThrow('PULL_UNAUTHORIZED:REQUEST_UNAUTHORIZED:read')
+  })
+
+  it('is taken by the service it was made for, and by no other that has the log', async () => {
+    const store = new MemoryBytesStore(), owner = createLogIdentity(), HERE = 'https://pages.test', THERE = 'https://elsewhere.test'
+    const [here, there] = [HERE, THERE].map(origin => new LogService({ identity: createLogIdentity(), store, origins: [origin] })) as [LogService, LogService]
+    const { logId } = await createLog(here, { creator: owner, domains: [{ domain: DOMAIN, privacy: { content: { group: GROUP } }, isDefaultDomain: true, topics: ['salaries'] }] })
+    const ask = (service: LogService, to: string, change: Partial<SignedHostRequest> = {}) =>
+      answerOf(() => service.pullAfter(logId, DOMAIN, '', { reader: { ...signHostRequest({ action: 'pull', to, logId, body: { domain: DOMAIN }, issuedAtMs: Date.now(), signer: owner }), ...change } as never }))
+    expect(await ask(here, HERE)).toMatch(/^answered/u)
+    expect(await ask(here, here.address)).toMatch(/^answered/u)
+    expect(await ask(there, THERE)).toMatch(/^answered/u)
+    for (const to of [HERE, here.address, '', `${THERE}/`]) expect(await ask(there, to)).toContain('refused PULL_UNAUTHORIZED:REQUEST_ELSEWHERE')
+    // Nor made out anew by who got it
+    expect(await ask(there, HERE, { to: THERE })).toContain('refused PULL_UNAUTHORIZED:REQUEST_SIGNATURE_INVALID')
+  })
+
+  it('reads that domain of that log, and does nothing else', async () => {
+    const p = await page(), other = await page(), reader = pull(p, p.owner)
+    await expect(p.host.pullAfter(p.logId, 'authority', '', { reader })).rejects.toThrow('PULL_UNAUTHORIZED')
+    await expect(other.host.pullAfter(other.logId, DOMAIN, '', { reader })).rejects.toThrow('PULL_UNAUTHORIZED:REQUEST_MISMATCH')
+    const taken = reader as never
+    for (const call of [
+      () => p.host.boot({ logId: p.logId, reader: taken }), () => p.host.standing(p.logId, taken), () => p.host.fetchLockbox(p.logId, taken), () => p.host.listLockboxes(p.logId, taken),
+      () => p.host.lockboxPresence(p.logId, taken), () => p.host.storeLockboxes(p.logId, taken), () => p.host.putContent(taken), () => p.host.deleteLog(taken),
+      () => p.host.publishExportedView(p.logId, taken), () => p.host.draftExportedView(p.logId, taken), () => p.service.authorizeSignalWatch(taken),
+      () => p.host.restoreRecords(p.logId, {} as never, taken), () => p.host.completeRestore(p.logId, taken), () => p.host.abortRestore(p.logId, taken),
+    ]) expect(await answerOf(call)).toMatch(/REQUEST_MISMATCH|REQUEST_INVALID|BODY_INVALID|RESTORE_UNAUTHORIZED|RESTORE_NOT_BEGUN/u)
+    expect((await p.host.pullAfter(p.logId, DOMAIN, '', { reader })).entries).toHaveLength(1)
+  })
+
+  it('goes by the service clock: a device that is wrong is told the time, and signs anew once', async () => {
+    const ahead = { ms: 0 }, p = await page({ ahead })
+    const { api, calls } = watched(p.host)
+    const app = await LogApplicationSession.open({ genesis: p.genesis, identity: p.ben, host: api, store: new MemoryBytesStore(), syncIntervalMs: 0 })
+    opened.push(app)
+    await app.sync()
+    calls.length = 0
+    await app.sync()
+    const usual = calls.length
+    // The service's clock goes on by an hour, or the device's back: what it holds is too old now
+    ahead.ms = 60 * 60_000
+    calls.length = 0
+    await app.sync()
+    expect(app.status.syncError).toBeNull()
+    expect([calls.length - usual, calls.includes('info')]).toEqual([1, false])
+    // A service that never has enough gets two requests, not a loop
+    const never = watched(p.host, name => { if (name === 'pullAfter') throw new Error(`PULL_UNAUTHORIZED:REQUEST_STALE:${Date.now()}`) })
+    const stuck = await LogApplicationSession.open({ genesis: p.genesis, identity: p.owner, host: never.api, store: new MemoryBytesStore(), syncIntervalMs: 0 })
+    opened.push(stuck)
+    never.calls.length = 0
+    await expect(stuck.session.syncWithHost()).rejects.toThrow('REQUEST_STALE')
+    expect(never.calls.filter(name => name === 'pullAfter')).toHaveLength(2)
+  })
 })

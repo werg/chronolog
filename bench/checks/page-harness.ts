@@ -162,7 +162,7 @@ export function meteredHost(service: LogService, watchers: Watchers, m: Meter, o
       m.sockets -= 1
     }
   }
-  return methods as unknown as LogServiceApi
+  return { ...methods, address: service.address } as unknown as LogServiceApi
 }
 
 export function meterTotals(meters: readonly Meter[]) {

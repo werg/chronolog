@@ -28,8 +28,8 @@ import {
 } from '@chronolog/peer-session'
 import type { DomainProgram, HostRequestAction, LogPrincipalIdentity } from '@chronolog/peer-session'
 
-const signed = <B>(signer: LogPrincipalIdentity, action: HostRequestAction, logId: string, body: B) =>
-  signHostRequest({ action, logId, body, issuedAtMs: clock.ms, signer })
+const signed = <B>(host: { readonly address: string }, signer: LogPrincipalIdentity, action: HostRequestAction, logId: string, body: B) =>
+  signHostRequest({ to: host.address, action, logId, body, issuedAtMs: clock.ms, signer })
 import { QuickJsSandbox, seedStandardModules } from '@chronolog/materializer'
 import { computeCasHash, ContentAddressedStore, encodeCasNode, MemoryBytesStore } from '@chronolog/records'
 
@@ -115,7 +115,7 @@ describe('End-to-End Log Service & Session Acceptance Suite', () => {
       recipientPublicKeyHex: newDevice.publicKeyHex,
       recipientWrapPublicKey: newDevice.wrapPublicKey,
     })
-    expect((await host.storeLockboxes(genesis.logId, signed(owner, 'store_lockboxes', genesis.logId, { lockboxes: [ownerBox] }))).ok).toBe(true)
+    expect((await host.storeLockboxes(genesis.logId, signed(host, owner, 'store_lockboxes', genesis.logId, { lockboxes: [ownerBox] }))).ok).toBe(true)
 
     // Owner writes a public entry + checkpoint, then a second public entry (delta) + private entry
     const ownerSession = new LogSession({
@@ -691,7 +691,7 @@ describe('End-to-End Log Service & Session Acceptance Suite', () => {
 
     // Content of the parent alone
     const bytes = utf8('parent-only-ephemeral-artifact'), parentOnlyBlob = computeCasHash(bytes)
-    await host.putContent(signed(alice, 'put_content', parentGenesis.logId, { nodes: [{ hash: parentOnlyBlob, encoded: encodeCasNode(bytes), partition: 'public' as const }], roots: [parentOnlyBlob] }))
+    await host.putContent(signed(host, alice, 'put_content', parentGenesis.logId, { nodes: [{ hash: parentOnlyBlob, encoded: encodeCasNode(bytes), partition: 'public' as const }], roots: [parentOnlyBlob] }))
 
     // 6a. Persistent full-history fork from the current view, unsynced offline edits included, inherits epoch keys
     parentSession.setOnline(false)
@@ -717,7 +717,7 @@ describe('End-to-End Log Service & Session Acceptance Suite', () => {
 
     // Deleting the parent takes its content; the child log in the same store goes on
     expect(await host.hasCasNode(parentOnlyBlob)).toBe(true)
-    expect(await host.deleteLog(signed(alice, 'delete_log', parentGenesis.logId, {}))).toMatchObject({ deletedNodes: 1, sharedNodes: 0 })
+    expect(await host.deleteLog(signed(host, alice, 'delete_log', parentGenesis.logId, {}))).toMatchObject({ deletedNodes: 1, sharedNodes: 0 })
     expect(await host.hasCasNode(parentOnlyBlob)).toBe(false)
     expect((await host.heldGenesis(persistentFork.childLogId!)).logId).toBe(persistentFork.childLogId)
 

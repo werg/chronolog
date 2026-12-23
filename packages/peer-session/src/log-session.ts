@@ -7,7 +7,7 @@ import type { ProtocolStepJournal } from '@chronolog/materializer/protocol-step-
 import { TopicAffinityController, factCommandTopics, isAssertionOnlyFact } from './log-topic-affinity.js'
 import { packResults, resultRoots, takeResults, type ResultNode } from './log-result-nodes.js'
 import { exactNames, needsTrackedBindingSync, syncTrackedBinding } from './release-migration.js'
-import { PULL_PAGE_ENTRIES, PUT_CERTIFICATES_BATCH, PUT_CERTIFICATES_BYTES } from './log-session-wire-limits.js'
+import { PULL_PAGE_ENTRIES, PUT_CERTIFICATES_BATCH, PUT_CERTIFICATES_BYTES, REQUEST_FRESHNESS_MS } from './log-session-wire-limits.js'
 import type { FoldScratch, PeerAnchorCursor } from './log-session-types.js'
 import { authorityGenesisOf, authorityRecordOf, genesisRecordOf, metadataHiddenAt } from './log-session-genesis.js'
 import { anchorBinding, domainLabel, factFuelOf, foldEngineOptionsOf, GENESIS_POSITION, hasOrder } from './domain-records.js'
@@ -61,7 +61,7 @@ import { authorId, computeFactId, computeIntentId, importedFactOf, prewarmSignat
 import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
 import { CAS_BLOB_ENCODING_HEADER, casNodeHashMatches, computeCasHash, contentResourceHashes, decodeCasNode, encodeCasNode, parseCasRef, tryParseCasRef, plainCasTransferBodies, plainCasTransferBody, putBlobDag, readBlobDag, openBlobDagSync, streamDecodeCasPack, trustedCasNodeLinks, type CasNode } from '@chronolog/records'
 import { FoldedTail } from './folded-tail.js'
-import { domainFactKey, factsNamedIn, AUTHORITY_DOMAIN, applyAuthorityFact, epochReaderExpired, groupAdmits, prepareAuthorityHooks, bindingProgramHash, guestLimitsOf, opensGuestWrites, opensWrites, registryAt, createAuthorityFact, deviceSubjectOf, signHostRequest, isBindConfig, credentialOf, credentialPart, guestNamePart, laterSignedInGuest, signedInGuestOf, type BindRegister, type JoinAttestation, type DelegationGrant, type DelegationViewChanges, type AuthorityAssertion, type HostRequestAction, type SignedHostRequest, type SignedInGuest, type FinalitySegment } from './datalog-authority.js'
+import { domainFactKey, factsNamedIn, AUTHORITY_DOMAIN, applyAuthorityFact, epochReaderExpired, groupAdmits, prepareAuthorityHooks, bindingProgramHash, guestLimitsOf, opensGuestWrites, opensWrites, registryAt, createAuthorityFact, deviceSubjectOf, isReadRefused, signHostRequest, isBindConfig, credentialOf, credentialPart, guestNamePart, laterSignedInGuest, signedInGuestOf, type BindRegister, type JoinAttestation, type DelegationGrant, type DelegationViewChanges, type AuthorityAssertion, type HostRequestAction, type SignedHostRequest, type SignedInGuest, type FinalitySegment } from './datalog-authority.js'
 import { LogAuthorityView } from './log-authority-view.js'
 import { bindingDerivations, queryTopics, isDeterministicSandboxCode, ModulePrograms, type ModuleProgram, type ProgramQueryOptions } from './log-programs.js'
 import { LogSessionStore, loadAfter } from './log-session-store.js'
@@ -5270,7 +5270,7 @@ export class LogSession {
 
   /** Whether `err` is the refusal of a private log to one who does not read it. */
   #shutOut(err: unknown): boolean {
-    return err instanceof Error && /^(?:LOG_PRIVATE|PULL_UNAUTHORIZED:REQUEST_UNAUTHORIZED)\b/u.test(err.message)
+    return isReadRefused(err) || errorMessage(err).startsWith('LOG_PRIVATE')
   }
 
   /** For a copy of this log: the family root, when this log is itself a copy (else the copy's parent is the root). */
@@ -5341,8 +5341,11 @@ export class LogSession {
     try {
       return await call()
     } catch (err) {
-      if (!(err instanceof Error) || !/\b(?:REQUEST_STALE|SIGNAL_REQUEST_STALE)\b/u.test(err.message) || !this.host) throw err
-      await this.#syncClock()
+      const at = err instanceof Error ? /\b(?:SIGNAL_)?REQUEST_STALE:(\d+)/u.exec(err.message)?.[1] : undefined
+      if (at === undefined) throw err
+      // The refusal tells the service's time: signed anew by that, once
+      this.#skewMs = Number(at) - this.#now()
+      this.#readers.clear()
       return call()
     }
   }
@@ -5354,7 +5357,7 @@ export class LogSession {
   fetchLockbox(group: string, epoch: number, recipientHex: string, signer: LogPrincipalIdentity = this.identity): Promise<GroupLockbox | null> {
     if (!this.host) return Promise.resolve(null)
     return this.#withHostClock(() => this.host!.fetchLockbox(this.logId, signHostRequest({
-      action: 'fetch_lockbox', logId: this.logId, body: { group, epoch, recipientHex }, issuedAtMs: this.#hostNow(), signer,
+      action: 'fetch_lockbox', to: this.host!.address, logId: this.logId, body: { group, epoch, recipientHex }, issuedAtMs: this.#hostNow(), signer,
     })))
   }
 
@@ -5362,7 +5365,7 @@ export class LogSession {
   listLockboxes(recipientHex: string, signer: LogPrincipalIdentity = this.identity): Promise<readonly GroupLockbox[]> {
     if (!this.host) return Promise.resolve([])
     return this.#withHostClock(() => this.host!.listLockboxes(this.logId, signHostRequest({
-      action: 'list_lockboxes', logId: this.logId, body: { recipientHex }, issuedAtMs: this.#hostNow(), signer,
+      action: 'list_lockboxes', to: this.host!.address, logId: this.logId, body: { recipientHex }, issuedAtMs: this.#hostNow(), signer,
     })))
   }
 
@@ -5386,7 +5389,7 @@ export class LogSession {
       const asked = [...epochs.values()]
       const body = { epochs: asked.map(({ group, epoch, recipients }) => ({ group, epoch, recipients })) }
       const present = await this.#withHostClock(() => this.host!.lockboxPresence(this.logId, signHostRequest({
-        action: 'lockbox_presence', logId: this.logId, body, issuedAtMs: this.#hostNow(), signer: this.identity,
+        action: 'lockbox_presence', to: this.host!.address, logId: this.logId, body, issuedAtMs: this.#hostNow(), signer: this.identity,
       })))
       for (const [j, e] of asked.entries()) {
         for (const d of present[j] ?? []) {
@@ -5409,12 +5412,21 @@ export class LogSession {
   /** Who asks for `domain`, where not anybody may read it (`isOpen`). */
   reader(domain: string): DomainReader { return this.#reader(domain) }
 
+  /** The signed read requests in use, by domain: only here, never in the store or in a message. */
+  readonly #readers = new Map<string, SignedHostRequest<{ readonly domain: string }>>()
+
   #reader(domain: string): DomainReader {
-    return this.#genesis !== null && isOpen(this.#genesis, domain) ? {} : { reader: this.#request('pull', this.logId, { domain }) }
+    if (this.#genesis !== null && isOpen(this.#genesis, domain)) return {}
+    const held = this.#readers.get(domain), age = this.#hostNow() - (held?.issuedAtMs ?? 0)
+    // Signed anew a little before the service would refuse it
+    if (held !== undefined && held.to === this.host?.address && age >= 0 && age < REQUEST_FRESHNESS_MS * 0.9) return { reader: held }
+    const reader = this.#request('pull', this.logId, { domain })
+    this.#readers.set(domain, reader)
+    return { reader }
   }
 
   #request<B>(action: HostRequestAction, logId: string, body: B): SignedHostRequest<B> {
-    return signHostRequest({ action, logId, body, issuedAtMs: this.#hostNow(), signer: this.identity })
+    return signHostRequest({ action, to: this.host!.address, logId, body, issuedAtMs: this.#hostNow(), signer: this.identity })
   }
 
   /** Whether this device may show `who` the log's rights: they are open to anybody, or `who` reads the log. A device that holds none has none to show. */
@@ -7523,7 +7535,7 @@ export class LogSession {
       try {
         await this.#pullDomain(domain)
       } catch (err) {
-        if (!errorMessage(err).startsWith('PULL_UNAUTHORIZED')) throw err
+        if (!isReadRefused(err)) throw err
       }
       if (!this.#prunedBehind.has(domain) && !this.#heldForCheckpoint.has(domain)) continue
       await this.#pullStatements(domain)
@@ -8871,7 +8883,7 @@ export class LogSession {
   async pullCertificates(): Promise<void> {
     for (const domain of this.#domainSpecs.keys()) {
       if (this.#pulledCertificates.has(domain) || this.#laneSegments(domain) === null) continue
-      try { await this.#pullCertificates(domain) } catch (err) { if (!errorMessage(err).startsWith('PULL_UNAUTHORIZED')) throw err }
+      try { await this.#pullCertificates(domain) } catch (err) { if (!isReadRefused(err)) throw err }
     }
   }
 

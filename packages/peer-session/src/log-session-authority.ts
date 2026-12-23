@@ -1,5 +1,4 @@
 import type { LogCheckpoint, PullAfterResponse, StoredLogEntry, TransferredCasNode } from './log-session-types.js'
-import { bytesToHex } from '@chronolog/canonical'
 import type { DomainFoldEngine, SignedFact } from '@chronolog/kernel'
 import { factsNamedIn, AUTHORITY_DOMAIN, signHostRequest } from './datalog-authority.js'
 import type { LogAuthorityView } from './log-authority-view.js'
@@ -163,7 +162,7 @@ export async function bootFromHost(session: LogSessionAuthorityAccess, options?:
   for (const [d, from] of session.anchorsFrom) if (from.size > 0) anchorsFrom[d] = [...from]
 
   const bootOnce = (): Promise<BootResponse> => {
-    const reader = wantAuth ? signHostRequest({ action: 'boot', logId: session.logId, body: null, issuedAtMs: session.hostNow(), signer: session.identity }) : undefined
+    const reader = wantAuth ? signHostRequest({ action: 'boot', to: session.host!.address, logId: session.logId, body: null, issuedAtMs: session.hostNow(), signer: session.identity }) : undefined
     return session.host!.boot({
       logId: session.logId,
       ...(reader !== undefined ? { reader } : {}),

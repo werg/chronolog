@@ -337,8 +337,8 @@ export async function publishExportedView(
   options: { readonly nowMs?: () => number } = {},
 ): Promise<PublishedExportView> {
   const now = async () => options.nowMs?.() ?? (await service.info()).nowMs
-  const draft = await service.draftExportedView(logId, signHostRequest({ logId, action: 'publish_export', body, signer: creator, issuedAtMs: await now() }))
+  const draft = await service.draftExportedView(logId, signHostRequest({ logId, to: service.address, action: 'publish_export', body, signer: creator, issuedAtMs: await now() }))
   const cutTimeMs = await now()
   const cut = signExportedViewCut(creator, { logId, domain: body.domain, viewName: body.viewName, cutTimeMs, viewRoot: draft.viewRoot })
-  return service.publishExportedView(logId, signHostRequest({ logId, action: 'publish_export', body: { ...body, cut }, signer: creator, issuedAtMs: await now() }))
+  return service.publishExportedView(logId, signHostRequest({ logId, to: service.address, action: 'publish_export', body: { ...body, cut }, signer: creator, issuedAtMs: await now() }))
 }

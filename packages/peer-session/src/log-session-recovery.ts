@@ -99,7 +99,7 @@ export interface LogHistorySource { readonly genesis: DomainLogGenesis; readonly
 export async function restoreLog(params:{service:LogServiceApi; history:LogHistorySource; signer:LogSession['identity']; now?:()=>number}) {
   const {service,history,signer} = params
   const {logId} = history.genesis
-  const req = async(step:RestoreStep) => signHostRequest({logId,action:'restore_log',body:{step},signer,issuedAtMs:params.now?.() ?? (await service.info()).nowMs})
+  const req = async(step:RestoreStep) => signHostRequest({logId,to:service.address,action:'restore_log',body:{step},signer,issuedAtMs:params.now?.() ?? (await service.info()).nowMs})
   await service.beginRestore({genesis:history.genesis,request:await req('begin')})
   for (const domain of new Set(history.entries.map(e=>e.domain))) {
     const rows = history.entries.filter(e=>e.domain===domain)

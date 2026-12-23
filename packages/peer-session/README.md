@@ -24,9 +24,18 @@ CAS mirror (`createCasMirrorHandler`, `createCasMirrorClient`, `createBytesStore
 with `optionKeys<T>()` from `@chronolog/canonical`, which fails to compile when the list and the
 type differ. `assertKnownOptions` applies the same check to your own bags.
 
-## Who reads the rights
+## A service on the network
 
-The members, names and roles of a log are open to everybody if one of its domains is public.
+A device signs its requests for the place where it reaches the service, and a service takes only those. So a host says
+at which web origins it is reached:
+
+```ts
+const host = openLogServiceHost({ identity, store, origins: ['https://pages.example'] })
+```
+
+`origins` may be a function where there are many. Name only addresses that lead to this service.
+
+**Who reads the rights.** The members, names and roles of a log are open to everybody if one of its domains is public.
 If all are private, only its readers see them, and a new device joins before it can read anything:
 
 ```ts

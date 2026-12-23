@@ -104,7 +104,7 @@ describe('the secrets of a person', () => {
     const box = (to: LogPrincipalIdentity, as = group) => sealGroupLockbox({
       logId: p.genesis.logId, group: as, epoch: 1, epochKey: new Uint8Array(32).fill(1), recipientPublicKeyHex: to.publicKeyHex, recipientWrapPublicKey: to.wrapPublicKey,
     })
-    const store = async (signer: LogPrincipalIdentity, lockbox: Awaited<ReturnType<typeof box>>) => p.host.storeLockboxes(p.genesis.logId, signHostRequest({ action: 'store_lockboxes', logId: p.genesis.logId, body: { lockboxes: [lockbox] }, issuedAtMs: Date.now(), signer }))
+    const store = async (signer: LogPrincipalIdentity, lockbox: Awaited<ReturnType<typeof box>>) => p.host.storeLockboxes(p.genesis.logId, signHostRequest({ to: p.host.address, action: 'store_lockboxes', logId: p.genesis.logId, body: { lockboxes: [lockbox] }, issuedAtMs: Date.now(), signer }))
     expect(await store(eve, await box(laptop))).toEqual({ ok: false, reason: 'LOCKBOX_SEAT_UNKNOWN' })
     expect(await store(phone, await box(eve))).toEqual({ ok: false, reason: 'LOCKBOX_UNAUTHORIZED_RECIPIENT' })
     expect(await store(phone, await box(laptop, `seat:${'0'.repeat(64)}`))).toEqual({ ok: false, reason: 'LOCKBOX_SEAT_UNKNOWN' })

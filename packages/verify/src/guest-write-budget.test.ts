@@ -107,7 +107,7 @@ class GuestBudgetModel {
 
 /** A log service reached directly, or through its HTTP handler and client (the wire codec in both directions). */
 function serviceOver(transport: 'direct' | 'http', now: () => number): { readonly api: LogServiceApi; readonly service: LogService } {
-  const host = openLogServiceHost({ identity: createLogIdentity(), store: new MemoryBytesStore(), now })
+  const host = openLogServiceHost({ origins: ['https://guests.test'], identity: createLogIdentity(), store: new MemoryBytesStore(), now })
   if (transport === 'direct') return { api: host.service, service: host.service }
   const handler = createLogServiceHandler(host, { prefix: '/log' })
   const api = connectLogService('https://guests.test/log', { signals: false, fetch: async (url, init) => (await handler(new Request(url, init)))! })
@@ -155,7 +155,7 @@ async function runScenario(transport: 'direct' | 'http', s: Scenario, steps: rea
   }
   const putContent = (signer: LogPrincipalIdentity, i: number | null, nodes: readonly ReturnType<typeof freshNode>[], roots: readonly string[]) => {
     const credential = i === null ? null : credentials[i]!
-    return api.putContent(signHostRequest({ action: 'put_content', logId, issuedAtMs: clock.ms, signer,
+    return api.putContent(signHostRequest({ to: api.address, action: 'put_content', logId, issuedAtMs: clock.ms, signer,
       body: { nodes, roots, ...(credential === null ? {} : { credential: { accountId: credential.accountId, ...credential.attestation } }) } }))
   }
   /** Whether the log keeps a node put as a root (its `ContentMark`). */
