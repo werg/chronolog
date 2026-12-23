@@ -708,7 +708,8 @@ two causes:
   history does not fold to (a forged snapshot, a removed key readmitting itself) drop the
   checkpoint and every domain checkpoint taken under it, and the device replays them from the
   history (`LogSession.authorityCheckpointWarnings` names why). Until that check ends, the device
-  trusts the signer's snapshot.
+  trusts the signer's snapshot, and only for the time from its cut on: a domain it holds from
+  before the cut waits for the history ([statements from a checkpoint](FINALITY.md#statements-from-a-checkpoint)).
 
 **Counters, asserted exactly in tests** at 1k and 10k members:
 

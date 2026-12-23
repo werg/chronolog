@@ -51,10 +51,10 @@ export interface VerifierBinding {
   readonly policy: SettlementPolicy | SequencePolicy
 }
 
-/** A binding that finalizes authored order: the only kind the authority domain takes. */
 /** How far a reader of a domain's anchor statements came (`LogSession.peerAnchorsSince`). */
 export interface PeerAnchorCursor { readonly book: object; readonly at: number }
 
+/** A binding that finalizes authored order: the only kind the authority domain takes. */
 export interface AnchorBinding extends VerifierBinding {
   readonly policy: SettlementPolicy
 }
@@ -1039,6 +1039,12 @@ export interface DomainFinality {
   readonly signers: readonly string[]
   /** Signers whose statements would move the cut. */
   readonly waitingOn: readonly string[]
+  /**
+   * What this device lacks to decide anything past the domain's base: `authority-history`, the
+   * authority's facts behind the authority checkpoint it started from. Until it has them nothing
+   * there is final or refused.
+   */
+  readonly lacking?: 'authority-history'
   /** Facts refused as late. */
   readonly refused: number
   readonly equivocations: readonly AnchorEquivocation[]

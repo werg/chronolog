@@ -877,7 +877,8 @@ export interface OpenLogApplicationOptions {
    * claimed by an owner or admin of the log and fetches only what came after it (`trust:
    * 'admins'`, the default); `'none'` replays every domain from the genesis (Paranoid pages).
    * `publishEvery`: an owner or admin device publishes a checkpoint of a domain once that many
-   * facts settled past the last one (default 256; 0 never). `minIntervalMs` also spaces
+   * facts settled past the last one (default 256; 0 never), or once many anchor statements did
+   * (`CHECKPOINT_STATEMENTS`). `minIntervalMs` also spaces
    * publications by elapsed time (default 0); a withdrawal does not wait, and neither does a tail
    * of `CHECKPOINT_TAIL_BOUND` times `publishEvery` settled facts, so a busy domain's readers never
    * fold more than that after its last checkpoint, however long the interval. What the interval
@@ -957,6 +958,14 @@ export const DEFAULT_CHECKPOINT_EVERY = 256
  * `minIntervalMs`: the interval bounds what checkpoints cost, never how much a reader folds.
  */
 export const CHECKPOINT_TAIL_BOUND = 8
+/**
+ * Anchor statements past a domain's last checkpoint before another is published, facts or none: a
+ * reader checks each of them, and a quiet domain is sealed for as long as others are written to. The
+ * authority's checkpoint is small and nearly every log's authority is quiet, so it is renewed sooner.
+ */
+export const CHECKPOINT_STATEMENTS = 64, AUTHORITY_CHECKPOINT_STATEMENTS = 8
+/** Why a checkpoint is owed: `facts` or `statements` past the last; `atOnce`: `minIntervalMs` does not hold it back. */
+interface CheckpointOwed { readonly by: 'facts' | 'statements'; readonly atOnce: boolean }
 /** How long an empty domain waits for the service's checkpoint before it reads from its linked peers (`checkpoints.serviceWaitMs`). */
 export const DEFAULT_CHECKPOINT_SERVICE_WAIT_MS = 10_000
 /** How long a peer checkpoint attempt waits for the links to carry the authority in first. */
@@ -1133,6 +1142,10 @@ export class LogApplicationSession {
   readonly #checkpointedAt = new Map<string, number>()
   /** Each domain's settled entry count in the newest checkpoint this device published or started from (not a failed attempt). */
   readonly #checkpointCovers = new Map<string, number>()
+  /** Each domain's cut in the last checkpoint this device published or started from. */
+  readonly #checkpointThrough = new Map<string, number>()
+  /** Each domain's cut when this device last tried to publish one, whatever came of it. */
+  readonly #checkpointTried = new Map<string, number>()
   /** Why the last checkpoint install or publish did not happen, by domain (diagnostics). */
   readonly checkpointNotes = new Map<string, string>()
 
@@ -3747,6 +3760,7 @@ export class LogApplicationSession {
       if (base !== undefined) {
         this.#checkpointedAt.set(d, base.entryCount)
         this.#checkpointCovers.set(d, base.entryCount)
+        this.#checkpointThrough.set(d, base.throughMs)
         this.#checkpointTime.set(d, (this.#openOptions.now ?? Date.now)())
       }
     }
@@ -4477,11 +4491,9 @@ export class LogApplicationSession {
     let delay = Number.POSITIVE_INFINITY
     if (this.#intervalMs > 0 && this.#checkpointEvery > 0 && this.#checkpointMinIntervalMs > 0 && this.session.online && this.isAdministrator() && this.approvalScope !== 'every') {
       const nowMs = (this.#openOptions.now ?? Date.now)()
-      for (const spec of this.session.domains) {
-        const tip = this.session.finality(spec.domain)
-        const last = this.#checkpointedAt.get(spec.domain) ?? this.session.checkpointBaseOf(spec.domain)?.entryCount ?? 0
-        const lastTime = this.#checkpointTime.get(spec.domain)
-        if (tip.finalThroughMs === null || tip.finalCount - last < this.#checkpointEvery || lastTime === undefined) continue
+      for (const domain of [AUTHORITY_DOMAIN, ...this.session.domains.map(d => d.domain)]) {
+        const lastTime = this.#checkpointTime.get(domain)
+        if (lastTime === undefined || this.#checkpointOwed(domain) === null) continue
         const wait = lastTime + this.#checkpointMinIntervalMs - nowMs
         if (wait > 0) delay = Math.min(delay, wait + 50)
       }
@@ -4810,13 +4822,14 @@ export class LogApplicationSession {
     const host = this.session.host
     if (host === null) throw new Error('SESSION_NO_HOST')
     const out: BootCheckpoint[] = []
-    const domains = domain !== undefined ? [domain] : [AUTHORITY_DOMAIN, ...this.session.domains.map(d => d.domain)]
+    const domains = domain !== undefined ? [domain] : [...this.session.domains.map(d => d.domain), AUTHORITY_DOMAIN]
     for (const d of domains) {
       const isAuthority = d === AUTHORITY_DOMAIN
       const spec = isAuthority ? undefined : this.session.domains.find(x => x.domain === d)
       if (!isAuthority && spec === undefined) throw new Error(`SESSION_UNKNOWN_DOMAIN:${d}`)
       const isPublic = isAuthority || domainLabel(spec!) === 'public'
-      const bundle = await this.session.exportCheckpoint(d)
+      // The authority's last, and no later than the domains' own allow (`#authorityCut`)
+      const bundle = await this.session.exportCheckpoint(d, isAuthority ? this.#authorityCut().throughMs : undefined)
       if (bundle === null) continue
       // A reducer can create new CAS nodes without a corresponding input
       // declaration. Readers must be able to fetch every omitted subtree
@@ -4864,44 +4877,99 @@ export class LogApplicationSession {
       out.push(published)
       this.#checkpointedAt.set(d, bundle.header.entryCount)
       this.#checkpointCovers.set(d, bundle.header.entryCount)
+      this.#checkpointThrough.set(d, bundle.header.throughMs)
       this.#checkpointTime.set(d, (this.#openOptions.now ?? Date.now)())
     }
     return out
   }
 
-  /** Publish checkpoints of the domains `publishEvery` facts past their last one (owner and admin devices). */
   /** How many withdrawn facts each domain's last published checkpoint left out. */
   readonly #checkpointedWithdrawn = new Map<string, number>()
 
+  /** The newest checkpoint of `domain` a reader can start from, by its cut, as far as this device knows (-Infinity: none). */
+  #checkpointCut(domain: string): number {
+    const offered = this.session.lastBootResponse?.bestCheckpoints[domain]
+    return Math.max(this.#checkpointThrough.get(domain) ?? this.session.checkpointBaseOf(domain)?.throughMs ?? Number.NEGATIVE_INFINITY,
+      offered?.bundle !== undefined ? offered.claim.throughMs : Number.NEGATIVE_INFINITY)
+  }
+
+  /**
+   * Why a checkpoint of `domain` is owed, or null: `facts` when `publishEvery` settled past the last
+   * one, `statements` when only enough anchor statements did.
+   */
+  #checkpointOwed(domain: string): CheckpointOwed | null {
+    const tip = this.session.finality(domain)
+    if (tip.finalThroughMs === null) return null
+    // After a withdrawal at once: readers that started from a checkpoint wait for one without it
+    if (this.#withdrawn() > (this.#checkpointedWithdrawn.get(domain) ?? this.session.checkpointBaseOf(domain)?.withdrawn ?? 0)) {
+      return this.session.checkpointStale(domain) ? null : { by: 'facts', atOnce: true }
+    }
+    const tail = tip.finalCount - (this.#checkpointedAt.get(domain) ?? this.session.checkpointBaseOf(domain)?.entryCount ?? 0)
+    if (tail >= this.#checkpointEvery) return { by: 'facts', atOnce: tail >= CHECKPOINT_TAIL_BOUND * this.#checkpointEvery }
+    const limit = domain === AUTHORITY_DOMAIN ? AUTHORITY_CHECKPOINT_STATEMENTS : CHECKPOINT_STATEMENTS
+    const cut = domain === AUTHORITY_DOMAIN ? this.#authorityCut().throughMs : tip.finalThroughMs
+    const from = Math.max(this.#checkpointCut(domain), this.#checkpointTried.get(domain) ?? Number.NEGATIVE_INFINITY)
+    return this.session.statementsBehindCut(domain, from, cut, limit) >= limit ? { by: 'statements', atOnce: false } : null
+  }
+
+  #withdrawn(): number {
+    return this.session.authority?.latest().registers.withdrawn.size ?? 0
+  }
+
+  /**
+   * The latest cut the authority's checkpoint may have: before the first write of any domain that the
+   * domain's own checkpoint does not cover (`domain`, null: the authority's final cut). The
+   * checkpoint says how the authority stands at its cut, not before it, so a reader that starts from
+   * a later one reads the authority's history before it can judge that write.
+   */
+  #authorityCut(): { readonly throughMs: number; readonly domain: string | null } {
+    let throughMs = this.session.finality(AUTHORITY_DOMAIN).finalThroughMs ?? Number.NEGATIVE_INFINITY, held: string | null = null
+    for (const { domain } of this.session.domains) {
+      const first = this.session.firstFactAfter(domain, this.#checkpointCut(domain))
+      const limit = first !== null ? first - 1 : this.session.finality(domain).finalThroughMs ?? Number.POSITIVE_INFINITY
+      if (limit < throughMs) { throughMs = limit; held = first !== null ? domain : held }
+    }
+    return { throughMs, domain: held }
+  }
+
+  /** Publish the checkpoints owed (`#checkpointOwed`; owner and admin devices). */
   async #checkpointIfDue(): Promise<void> {
     // A Paranoid log's readers replay: nothing to publish for them
     if (this.#checkpointEvery === 0 || !this.isAdministrator() || this.approvalScope === 'every') return
+    for (const { domain } of this.session.domains) if (this.#checkpointDueNow(domain) !== null) await this.#tryCheckpoint(domain)
     // The authority's too: a cold reader then starts it from its registers (checked against the
-    // history in the background, `LogSession.authorityCheckpointChecked`) instead of reading it all
-    for (const spec of [{ domain: AUTHORITY_DOMAIN }, ...this.session.domains]) {
-      const tip = this.session.finality(spec.domain)
-      if (tip.finalThroughMs === null) continue
-      const last = this.#checkpointedAt.get(spec.domain) ?? this.session.checkpointBaseOf(spec.domain)?.entryCount ?? 0
-      // After a withdrawal at once: readers that started from a checkpoint wait for one without it
-      const withdrawn = this.session.authority?.latest().registers.withdrawn.size ?? 0
-      const withdrawnSince = withdrawn > (this.#checkpointedWithdrawn.get(spec.domain) ?? this.session.checkpointBaseOf(spec.domain)?.withdrawn ?? 0)
-      const tail = tip.finalCount - last
-      if (tail < this.#checkpointEvery && !withdrawnSince) continue
-      if (withdrawnSince && this.session.checkpointStale(spec.domain)) continue
-      const lastTime = this.#checkpointTime.get(spec.domain)
-      const overdue = tail >= CHECKPOINT_TAIL_BOUND * this.#checkpointEvery
-      if (!withdrawnSince && !overdue && this.#checkpointMinIntervalMs > 0 && lastTime !== undefined &&
-        (this.#openOptions.now ?? Date.now)() - lastTime < this.#checkpointMinIntervalMs) continue
-      try {
-        await this.publishCheckpoint(spec.domain)
-        this.#checkpointedWithdrawn.set(spec.domain, withdrawn)
-        this.checkpointNotes.delete(spec.domain)
-      } catch (err) {
-        // A checkpoint is an optimization for readers: a failed one never fails the sync
-        this.#noteRetryAfter(err)
-        this.checkpointNotes.set(spec.domain, err instanceof Error ? err.message : String(err))
-        this.#checkpointedAt.set(spec.domain, tip.finalCount)
-      }
+    // history in the background, `LogSession.authorityCheckpointChecked`) instead of reading it all.
+    // Last, since the domains' own say how far it may reach
+    const owed = this.#checkpointDueNow(AUTHORITY_DOMAIN)
+    if (owed === null) return
+    // Enough authority facts to be worth a checkpoint of each domain that holds it back
+    for (const _ of owed.by === 'facts' ? this.session.domains : []) {
+      const { domain } = this.#authorityCut()
+      if (domain === null || (this.#checkpointTried.get(domain) ?? Number.NEGATIVE_INFINITY) >= (this.session.finality(domain).finalThroughMs ?? Number.NEGATIVE_INFINITY)) break
+      await this.#tryCheckpoint(domain)
+    }
+    if (this.#authorityCut().throughMs > this.#checkpointCut(AUTHORITY_DOMAIN)) await this.#tryCheckpoint(AUTHORITY_DOMAIN)
+  }
+
+  #checkpointDueNow(domain: string): CheckpointOwed | null {
+    const owed = this.#checkpointOwed(domain), lastTime = this.#checkpointTime.get(domain)
+    return owed !== null && !owed.atOnce && this.#checkpointMinIntervalMs > 0 && lastTime !== undefined &&
+      (this.#openOptions.now ?? Date.now)() - lastTime < this.#checkpointMinIntervalMs ? null : owed
+  }
+
+  async #tryCheckpoint(domain: string): Promise<void> {
+    const tip = this.session.finality(domain), withdrawn = this.#withdrawn()
+    if (tip.finalThroughMs === null) return
+    this.#checkpointTried.set(domain, domain === AUTHORITY_DOMAIN ? this.#authorityCut().throughMs : tip.finalThroughMs)
+    try {
+      await this.publishCheckpoint(domain)
+      this.#checkpointedWithdrawn.set(domain, withdrawn)
+      this.checkpointNotes.delete(domain)
+    } catch (err) {
+      // A checkpoint is an optimization for readers: a failed one never fails the sync
+      this.#noteRetryAfter(err)
+      this.checkpointNotes.set(domain, err instanceof Error ? err.message : String(err))
+      this.#checkpointedAt.set(domain, tip.finalCount)
     }
   }
 

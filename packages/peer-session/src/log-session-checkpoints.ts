@@ -74,17 +74,21 @@ export interface LogSessionCheckpointsAccess {
   coverAuthority(fromMs: number): Promise<void>
 }
 
-/** Export the final fold and referenced content at the domain's final cut. */
-export async function exportCheckpoint(session: LogSessionCheckpointsAccess, domain: string): Promise<LogCheckpointBundle | null> {
+/** Export the final fold and referenced content at the domain's final cut (the authority's at `atMostMs`, when that is earlier). */
+export async function exportCheckpoint(session: LogSessionCheckpointsAccess, domain: string, atMostMs = Number.POSITIVE_INFINITY): Promise<LogCheckpointBundle | null> {
   if (domain === AUTHORITY_DOMAIN) {
     const view = session.authorityView
     if (view === null) return null
     const decided = session.decide(AUTHORITY_DOMAIN)
-    const throughMs = decided?.finalThroughMs ?? null
-    if (throughMs === null) return null
+    const finalMs = decided?.finalThroughMs ?? null
+    if (decided === null || finalMs === null) return null
+    const throughMs = Math.min(finalMs, atMostMs)
+    // Behind the base this device started from: it has published or taken a later one
+    if (throughMs < (view.base?.throughMs ?? (await session.logGenesis()).createdAtMs)) return null
     const at = view.atTime(throughMs)
     if (at.registers.approvalScope === 'every' || view.latest().registers.approvalScope === 'every') return null
-    const entryCount = session.finality(AUTHORITY_DOMAIN).finalCount
+    let entryCount = session.finality(AUTHORITY_DOMAIN).finalCount
+    for (const [id, fact] of view.facts()) if ((fact.authorTime ?? 0) > throughMs && decided.decisions.get(id) === 'accepted') entryCount--
     const previous = session.checkpointBases.get(AUTHORITY_DOMAIN)
     if (previous !== undefined && previous.throughMs >= throughMs && entryCount <= previous.entryCount) return null
     const anchorHeads = session.anchorHeads(AUTHORITY_DOMAIN, throughMs)

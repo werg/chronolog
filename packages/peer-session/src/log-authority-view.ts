@@ -180,17 +180,22 @@ export class LogAuthorityView {
    * facts answer nothing: the base was forged, or one is missing (the admission of a member removed
    * since leaves no trace in the registers, so those alone do not show it).
    */
-  completeHistory(): boolean {
+  completeHistory(facts = this.pastFacts()): boolean {
     const base = this.#base
     if (base === null || this.#pastSnapshots !== null) return true
-    const past = [...this.#past].filter(([, f]) => (f.authorTime ?? 0) <= base.throughMs)
-    if (historyDigest(NO_HISTORY, past) !== base.history) return false
-    const history = foldLogAuthority(this.#genesis, past.map(([, f]) => f), undefined, true)
+    if (historyDigest(NO_HISTORY, facts.map(f => [computeFactId(f), f])) !== base.history) return false
+    const history = foldLogAuthority(this.#genesis, facts, undefined, true)
     if (authorityRegistersDigest(history.registers) !== authorityRegistersDigest(base.registers)) return false
-    for (const fact of this.#past.values()) this.#keepInlineBodies(fact)
+    this.#past.clear()
+    for (const fact of facts) { this.#past.set(computeFactId(fact), fact); this.#keepInlineBodies(fact) }
     this.#pastSnapshots = history.snapshots
     this.#times.clear()
     return true
+  }
+
+  /** Whether `facts` alone fold to the base's registers: enough to tell a forged base where nobody says which of them counted. */
+  foldsToBase(facts: readonly SignedFact[]): boolean {
+    return this.#base === null || authorityRegistersDigest(foldLogAuthority(this.#genesis, facts).registers) === authorityRegistersDigest(this.#base.registers)
   }
 
   /** The digest of every fact folded through `throughMs`, those the base stands for included (`LogCheckpointHeader.authority.history`). */
@@ -327,7 +332,7 @@ export class LogAuthorityView {
     const { roles, keys } = policy
     if (roles.length === 0) return staticSignerSegments(policy)
     // Who signs for a time is decided by the state before it
-    if (from <= this.startsAtMs) throw new AuthorityBeforeBaseError(from, this.startsAtMs)
+    if (this.startsAtMs !== Number.NEGATIVE_INFINITY && from <= this.startsAtMs) throw new AuthorityBeforeBaseError(from, this.startsAtMs)
     const genesis = authorityGenesisOf(this.#genesis)
     // A role names the anchor holders whose capabilities on the page include all of it (`signsAs`)
     const setOf = (regs: AuthorityRegisters, at: number): SignerSegment => {

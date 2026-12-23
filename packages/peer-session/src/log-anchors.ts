@@ -511,6 +511,19 @@ export class AnchorBook {
     return { hashes: [...new Set(this.#taken.slice(at))].filter(h => this.#held.has(h)), at: this.#taken.length }
   }
 
+  /**
+   * How many statements dated after `afterMs` and at or before `throughMs` a checkpoint at
+   * `throughMs` leaves behind (`anchorHeadsAt`; a forked chain is read whole), counted up to `limit`.
+   */
+  countBetween(afterMs: number, throughMs: number, limit: number): number {
+    let n = 0
+    for (const c of this.#chains.values()) {
+      if (c.forkedAt !== null) continue
+      for (let i = c.statements.length - 1; i >= 0 && n < limit && c.statements[i]!.atMs > afterMs; i--) if (c.statements[i]!.atMs <= throughMs) n++
+    }
+    return n
+  }
+
   /** The signer's last usable statement. */
   tip(signer: string): { readonly seq: number; readonly hash: string; readonly atMs: number } | undefined {
     const u = this.#usable(signer)

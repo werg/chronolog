@@ -640,6 +640,9 @@ export interface OperationHint {
   readonly source: 'author' | 'peer'
 }
 
+/** How long after the signers' statements did not decide the authority's history they are read again. */
+const AUTHORITY_UNDECIDED_RETRY_MS = 5_000
+
 export class LogSession {
   readonly logId: string
   readonly identity: LogPrincipalIdentity
@@ -2205,41 +2208,87 @@ export class LogSession {
   async #loadAuthorityHistoryNow(): Promise<void> {
     const base = this.#checkpointBases.get(AUTHORITY_DOMAIN), view = this.#authorityView
     if (base === undefined || view === null) return
-    const complete = async (): Promise<boolean> => {
-      await prepareAuthorityHooks({ facts: view.pastFacts() })
-      return view.completeHistory()
+    const complete = async (facts: readonly SignedFact[]): Promise<boolean> => {
+      await prepareAuthorityHooks({ facts })
+      return view.completeHistory(facts)
     }
     // Kept on this device since an earlier session, or read now
-    if (view.pastFacts().length === 0 || !await complete()) {
-      const host = this.host
-      if (host === null) throw new Error('SESSION_NO_HOST')
-      const entries: StoredLogEntry[] = []
-      let cursor = ''
-      for (let pages = 0; ; pages++) {
-        if (this.#closing !== null) throw new Error('SESSION_CLOSED')
-        const page = await this.#withHostClock(() => host.pullAfter(this.logId, AUTHORITY_DOMAIN, cursor, { limit: PULL_PAGE_ENTRIES, anchorsAfter: this.#anchorCursors.get(AUTHORITY_DOMAIN) ?? '' }))
-        for (const e of page.entries) if (e.publicFact !== undefined && e.authorTime <= base.throughMs) entries.push(e)
-        if (!page.more || page.next === cursor || pages >= 4096) break
-        cursor = page.next
-      }
-      await this.#prewarm(entries.map(e => ({ fact: e.publicFact! })), 'ingest')
-      const genesis = await this.#logGenesis(), spec = this.#specOf(AUTHORITY_DOMAIN)!
-      const valid = entries.filter(e => validLogEntry(genesis, spec, e))
+    if (view.pastFacts().length === 0 || !await complete(view.pastFacts())) {
+      const held = await this.#readAuthorityHistory(base)
       // Replaced or dropped meanwhile: the new base is checked on its own
-      if (this.#checkpointBases.get(AUTHORITY_DOMAIN) !== base || this.#authorityView !== view || this.#closing !== null) return
-      view.keepPast(valid.map(e => e.publicFact!))
-      if (!await complete()) {
-        perfCount('session.checkpoint.authority.mismatch')
-        await this.#replayFromHistory(`AUTHORITY_CHECKPOINT_MISMATCH: the authority checkpoint ${base.stateRoot} through ${base.throughMs} is not what the authority history folds to; started over from the history`)
-        this.#authorityChecked('replayed')
-        return
+      const over = (): boolean => this.#checkpointBases.get(AUTHORITY_DOMAIN) !== base || this.#authorityView !== view || this.#closing !== null
+      if (over()) return
+      let taken = held
+      if (!await complete(held.map(e => e.publicFact!))) {
+        // One is missing, or the service holds one the log refused as late (its effect may be hidden
+        // by a later one): the signers' statements say which counted
+        const accepted = await this.#decidedAuthority(base)
+        if (over()) return
+        taken = held.filter(e => accepted?.has(e.factId))
+        const forged = accepted === null ? !view.foldsToBase(held.map(e => e.publicFact!)) : !await complete(taken.map(e => e.publicFact!))
+        if (forged) {
+          perfCount('session.checkpoint.authority.mismatch')
+          await this.#replayFromHistory(`AUTHORITY_CHECKPOINT_MISMATCH: the authority checkpoint ${base.stateRoot} through ${base.throughMs} is not what the authority history folds to; started over from the history`)
+          this.#authorityChecked('replayed')
+          return
+        }
+        if (accepted === null) throw new Error('AUTHORITY_UNDECIDED: the statements the service gives do not decide the authority through its checkpoint')
       }
       // A reopened device answers for the past at once, and reads none of it again
-      for (const e of valid) this.#store?.putReceived(e)
+      for (const e of taken) this.#store?.putReceived(e)
     }
     this.#authorityBaseChecked = base.stateRoot
     perfCount('session.checkpoint.authority.verified')
     this.#authorityChecked('verified')
+  }
+
+  /** The authority entries at or before `base`'s cut that the service holds, checked; those the log refused included. */
+  async #readAuthorityHistory(base: LogCheckpointBase): Promise<readonly StoredLogEntry[]> {
+    const host = this.host
+    if (host === null) throw new Error('SESSION_NO_HOST')
+    const entries: StoredLogEntry[] = []
+    let cursor = ''
+    for (let pages = 0; ; pages++) {
+      if (this.#closing !== null) throw new Error('SESSION_CLOSED')
+      const page = await this.#withHostClock(() => host.pullAfter(this.logId, AUTHORITY_DOMAIN, cursor, { limit: PULL_PAGE_ENTRIES, anchorsAfter: this.#anchorCursors.get(AUTHORITY_DOMAIN) ?? '' }))
+      for (const e of page.entries) if (e.publicFact !== undefined && e.authorTime <= base.throughMs) entries.push(e)
+      if (!page.more || page.next === cursor || pages >= 4096) break
+      cursor = page.next
+    }
+    await this.#prewarm(entries.map(e => ({ fact: e.publicFact! })), 'ingest')
+    const genesis = await this.#logGenesis(), spec = this.#specOf(AUTHORITY_DOMAIN)!
+    return entries.filter(e => validLogEntry(genesis, spec, e))
+  }
+
+  /** When the statements last did not decide the authority (wall clock): they are not read again at once. */
+  #authorityUndecidedAt = Number.NEGATIVE_INFINITY
+
+  /**
+   * The ids of the authority facts that counted at or before `base`'s cut, decided from the genesis
+   * on by the signers' statements, in a session of its own that starts from no checkpoint and keeps
+   * nothing: this one goes on as it is meanwhile. Null while the statements the service gives do not
+   * reach the cut, or one names a fact it does not give.
+   */
+  async #decidedAuthority(base: LogCheckpointBase): Promise<ReadonlySet<string> | null> {
+    if (this.host === null || this.#genesis === null || Date.now() - this.#authorityUndecidedAt < AUTHORITY_UNDECIDED_RETRY_MS) return null
+    perfCount('session.checkpoint.authority.decided')
+    const modules = this.#modulePrograms?.options
+    const alone = new LogSession({
+      logId: this.logId, identity: this.identity, host: this.host, genesis: this.#genesis, domains: [], now: this.#now, idlePrefetch: false,
+      ...(modules !== undefined ? { modules: { cas: modules.cas, sandbox: modules.sandbox } } : {}),
+      ...(this.#finalityJets !== undefined ? { finalityJets: this.#finalityJets } : {}),
+    })
+    try {
+      await alone.#pullAuthority()
+      const decided = alone.#decide(AUTHORITY_DOMAIN)
+      if (decided === null || (decided.finalThroughMs ?? Number.NEGATIVE_INFINITY) < base.throughMs) {
+        this.#authorityUndecidedAt = Date.now()
+        return null
+      }
+      return new Set([...decided.decisions].filter(([, d]) => d === 'accepted').map(([id]) => id))
+    } finally {
+      await alone.close()
+    }
   }
 
   /**
@@ -2262,11 +2311,12 @@ export class LogSession {
       this.#verifiers.forget(domain)
       this.#cutReached.delete(domain)
       this.#decisions.delete(domain)
-      this.#dropFolds(domain)
       this.#foldSnapshots.delete(domain)
       this.#store?.dropCheckpointBase(domain)
       this.#store?.dropFoldSnapshot(domain)
     }
+    // Those without a base too: their facts were judged by its registers
+    this.#dropFolds()
     // The authority facts held past the cut were checked when taken; the rest come with the pull
     const held = [...(this.#authorityView?.facts().values() ?? [])]
     this.#authorityView = null
@@ -2519,9 +2569,35 @@ export class LogSession {
     return this.#checkpointBases.get(domain)?.anchorHeads ?? []
   }
 
-  /** Export the final fold and referenced content at the domain's final cut. */
-  exportCheckpoint(domain: string): Promise<LogCheckpointBundle | null> {
-    return this.#whileOpen(() => exportCheckpoint(this.#checkpointsAccess, domain))
+  /**
+   * How many of `domain`'s anchor statements a checkpoint at `cut` would spare a reader who starts at
+   * `afterMs`, counted up to `limit`: 0 where a checkpoint names no chain heads.
+   */
+  statementsBehindCut(domain: string, afterMs: number, cut: number, limit: number): number {
+    return this.#namesHeads(domain, cut) ? this.#anchors.get(domain)?.countBetween(afterMs, cut, limit) ?? 0 : 0
+  }
+
+  /**
+   * Author time of the first fact held of `domain` past `afterMs` that is not refused, or null. The
+   * authority's checkpoint is cut before the first fact no checkpoint of its own domain covers.
+   */
+  firstFactAfter(domain: string, afterMs: number): number | null {
+    const decided = this.#decisions.get(domain)?.decisions
+    let first: number | null = null
+    for (const [id, fact] of this.#knownFacts.get(domain) ?? []) {
+      const t = fact.authorTime ?? 0
+      if (t > afterMs && (first === null || t < first) && decided?.get(id) !== 'refused') first = t
+    }
+    return first
+  }
+
+  /**
+   * Export the final fold and referenced content at the domain's final cut (the authority's at
+   * `throughMs`, when that is earlier). Null for a domain while the authority's history it is judged
+   * by is not held (`DomainFinality.lacking`).
+   */
+  exportCheckpoint(domain: string, throughMs?: number): Promise<LogCheckpointBundle | null> {
+    return this.#whileOpen(() => exportCheckpoint(this.#checkpointsAccess, domain, throughMs))
   }
 
   /** Verify the signed fold commitment and publisher role at the authority cut before installing the base. Refused domains replay instead. */
@@ -5522,14 +5598,18 @@ export class LogSession {
    */
   #anchorHeads(domain: string, throughMs: number): readonly AnchorChainHead[] {
     const book = this.#anchors.get(domain)
-    const segments = this.#verifiers.record(domain).segments
-    if (book === undefined || segments.length === 0 || segments.some(seg => seg.until >= throughMs && seg.program !== ANCHOR_QUORUM_PROGRAM_REF)) return []
+    if (book === undefined || !this.#namesHeads(domain, throughMs)) return []
     const placed = new Map<string, number>()
     for (const [id, fact] of this.#knownFacts.get(domain) ?? []) {
       const t = fact.authorTime ?? 0
       for (const alias of this.#aliases(domain, id)) placed.set(alias, t)
     }
     return anchorHeadsAt(book, throughMs, id => placed.get(id))
+  }
+
+  #namesHeads(domain: string, throughMs: number): boolean {
+    const segments = this.#verifiers.record(domain).segments
+    return segments.length > 0 && !segments.some(seg => seg.until >= throughMs && seg.program !== ANCHOR_QUORUM_PROGRAM_REF)
   }
 
   /**
@@ -6282,6 +6362,12 @@ export class LogSession {
     const authority = this.#decideAuthority()
     if (domain === AUTHORITY_DOMAIN) return authority
     if (this.#finalityBindings(domain).length === 0) return null
+    if (!this.#authorityCovers()) {
+      // Nothing past the base is final or refused by an authority of a later time; what was decided before stays
+      const undecided: DomainDecisions = this.#decisions.get(domain) ?? { decisions: new Map(), finalThroughMs: this.#checkpointBases.get(domain)?.throughMs ?? null, waitingOn: [] }
+      this.#decisions.set(domain, undecided)
+      return undecided
+    }
     const segments = this.#laneSegments(domain)
     if (segments !== null) return this.#decideLanes(domain, segments, authority)
     if (domainLabel(this.#domainSpecs.get(domain)) === 'public' && this.#guestQuotaActive()) return this.#decidePublic(domain, authority)
@@ -7041,6 +7127,7 @@ export class LogSession {
         : (this.#checkpointBases.get(domain)?.entryCount ?? 0) + (this.#settledFactIds.get(domain)?.size ?? 0),
       signers,
       waitingOn: decided?.waitingOn ?? signers,
+      ...(domain !== AUTHORITY_DOMAIN && !this.#authorityCovers() ? { lacking: 'authority-history' as const } : {}),
       refused: this.#refusedCount(domain),
       equivocations: this.#anchors.get(domain)?.equivocations ?? [],
       ...(lane => lane === undefined ? {} : { sequence: {

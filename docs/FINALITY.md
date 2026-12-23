@@ -424,9 +424,10 @@ and a log creator who wants it puts that key in the policy.
 
 ### Server load
 
-Server load is one statement per log and domain per `intervalMs`, only while the log changes, plus
-one closing statement, not one signature per fact. A domain without writes of its own costs a service
-that signs for it about eight statements per `slackMs` while the log's other domains are written to.
+Server load is at most one statement per domain per `intervalMs`, only while the log changes, plus
+one closing statement, not one signature per fact. A statement that lists new writes also seals the
+windows that have passed. A domain without writes of its own costs a service that signs for it about
+eight statements per `slackMs` while the log's other domains are written to.
 A host with its own alarm (`autoAnchor: false`) runs `anchor(logId)` after a write and again at
 `await nextAnchorAt(logId)`. That time is stored, so a service with timers of its own goes on where
 an earlier one on the same store stopped, with no need for a write or for anyone to open the log.
@@ -546,6 +547,34 @@ late, hidden and mistimed listings):
   decides;
 - the bound a listing puts on a hidden time (`vetoesThrough`) stays at or below the cut either
   way, and the device's floor lifts it to the cut.
+
+A quiet domain gets statements for as long as others are written to, and no facts. So an owner's or
+admin's device renews a domain's checkpoint for the statements behind its cut too
+(`CHECKPOINT_STATEMENTS`, `AUTHORITY_CHECKPOINT_STATEMENTS`), and what opening costs does not grow
+with the log's age.
+
+The authority's checkpoint says how the authority stands at its cut, not how it stood before. So the
+view that starts from it throws when asked about an earlier time (`LogAuthorityView.startsAtMs`,
+`AUTHORITY_BEFORE_BASE`); it never answers with the state at the cut. What a question about "ever" or
+"since when" needs is in the registers: the time each topic was bound, and whether guests were let in.
+A device that holds a domain from before that cut (a checkpoint of the domain with an earlier cut, or
+none) reads the authority's history first, keeps it, and judges each write by the authority at the
+write's time. Until it has the history it takes no checkpoint of the domain cut before the
+authority's, folds nothing, calls nothing past the domain's base final or refused
+(`DomainFinality.lacking`), takes no write and publishes no checkpoint. So that few devices need the
+history, a publisher cuts the authority's checkpoint before the first write that no checkpoint of its
+own domain covers.
+
+The history leaves out what the log refused as late, as a replica's fold does. The registers alone
+show neither such a fact folded by mistake nor one that is missing: a later fact can overwrite what
+it did. So the checkpoint names the facts it was folded from by a digest over their ids in log order
+(`authority.history`, `LogAuthorityView.historyThrough`), and only facts with that digest, which fold
+to its registers, are its history. Where the service holds others too, a session of its own, starting
+from no checkpoint, decides by the signers' statements which counted (`LogSession.#decidedAuthority`).
+A checkpoint that the decided history does not make was forged: it is dropped with every domain
+checkpoint taken under it, and the device replays the log. Every device checks this in the
+background, also where no domain needs the history. A kept fold's digest names the authority
+checkpoint it stands on.
 
 So a device that started from a checkpoint decides as a replica of the whole history, and its
 verifier calls and statement checks follow the tail after the cut: the head and the statements

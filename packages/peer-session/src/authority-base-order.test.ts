@@ -25,13 +25,14 @@ type Identity = ReturnType<typeof createLogIdentity>
 /** Finality rules of one notary, told apart by their windows. */
 const RULES = [SLACK, 2 * SLACK] as const
 
-async function log() {
+/** `byRoles`: the owner's and the administrators' devices sign, not a notary. */
+async function log(byRoles = false) {
   const notary = createLogIdentity(), owner = createLogIdentity(), reader = createLogIdentity()
   const clock = { ms: 1_700_000_000_000 }
   const now = () => clock.ms
   const host = new LogService({ identity: notary, store: new MemoryBytesStore(), now, autoAnchor: false })
   const group = 'ab'.repeat(32), key = generateEpochKey()
-  const rule = (slackMs: number) => notaryPolicy(notary.publicKeyHex, { slackMs, intervalMs: 0 })
+  const rule = (slackMs: number) => byRoles ? { signers: { roles: ['owner', 'admin'] }, slackMs, intervalMs: 0 } as const : notaryPolicy(notary.publicKeyHex, { slackMs, intervalMs: 0 })
   const genesis = await createLog(host, {
     creator: owner,
     finality: rule(SLACK),
@@ -89,11 +90,15 @@ async function log() {
   const finality = async (domain: Domain, slackMs: number) =>
     expect(await own.session.submitAuthority([{ relation: 'domain_finality', domain, verifier: { verifier: 'anchor-quorum', policy: rule(slackMs) } }])).toMatchObject({ ok: true })
   const step = (ms = 500) => { clock.ms += ms }
+  const anchor = async () => {
+    if (!byRoles) return void await host.anchor()
+    const { signers } = own.session.finality(AUTHORITY_DOMAIN)
+    for (const app of apps) if (signers.includes(app.publicKeyHex)) { await app.session.publishAnchors(); await app.caughtUp() }
+  }
   const settle = async () => {
-    await host.anchor()
+    await anchor()
     step(2 * SLACK + 5_000)
-    await host.anchor()
-    for (const app of apps) { await app.caughtUp(); await app.caughtUp() }
+    for (let i = 0; i < 2; i++) { await anchor(); for (const app of apps) await app.caughtUp() }
   }
   const role = (who: Identity, name: string, on: boolean) => on ? own.grant({ subject: deviceSubjectOf(who.publicKeyHex), role: name })
     : own.revokeGrant({ subject: deviceSubjectOf(who.publicKeyHex), role: name })
@@ -285,8 +290,33 @@ describe('an authority checkpoint newer than a domain\'s', () => {
     const app = await l.open(l.reader, { host: lying })
     await app.session.authorityCheckpointChecked()
     await app.caughtUp()
-    expect(app.status.authorityCheckpointWarnings[0]).toMatch(/^AUTHORITY_CHECKPOINT_MISMATCH/u)
+    expect(app.session.finality('a').lacking).toBe('authority-history')
     for (const { factId } of l.written.filter(w => w.domain === 'a')) expect(statusOf(app, 'a', factId)).not.toMatch(/final|refused/u)
+    await l.close()
+  }, 60_000)
+
+  it('signers by role, one of them gone at the authority\'s cut: who signed for a time is decided by the authority then', async () => {
+    const l = await log(true), who = createLogIdentity()
+    // Three sign, two decide: also without the one that is gone
+    await l.admit(createLogIdentity(), 'admin')
+    const m = await l.admit(who, 'admin')
+    await l.write(m, 'a', 'first')
+    await l.settle()
+    expect(l.own.session.finality('a')).toMatchObject({ finalCount: 1 })
+    await l.own.publishCheckpoint('a')
+    for (const what of ['x', 'y']) { l.step(); await l.write(m, 'a', what); await l.write(l.own, 'b', what) }
+    await l.settle()
+    await l.own.removeMember(who.publicKeyHex)
+    await l.settle()
+    l.step()
+    await l.write(l.own, 'a', 'z')
+    await l.settle()
+    await l.settle()
+    expect(l.own.session.finality('a')).toMatchObject({ finalCount: 4 })
+    await l.publishAuthority(l.own, l.owner)
+    const fresh = await agree(l)
+    expect(fresh.session.checkpointBaseOf(AUTHORITY_DOMAIN)).toBeDefined()
+    expect(shown(fresh, 'a')).toHaveLength(4)
     await l.close()
   }, 60_000)
 
