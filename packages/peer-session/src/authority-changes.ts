@@ -67,6 +67,8 @@ export const CHANGES: { readonly [R in AuthorityRelation]: ChangeRow } = {
   withdraw_proposal: { atOnce: 'the rules stay as they are' },
   // Who is on the page
   admit: { atOnce: 'it gives no say: that takes a grant, and a device speaks for an account only once its person let it in' },
+  responsible: { atOnce: 'a job has no say over the rules, whoever answers for it' },
+  accept: { atOnce: 'a job has no say over the rules, whoever answers for it' },
   join: { atOnce: 'it gives what the account holds already' },
   open_join: { atOnce: 'it gives what everybody holds already' },
   revoke_invite: { atOnce: 'somebody does not come to a say; nobody loses one' },

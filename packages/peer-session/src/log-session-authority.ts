@@ -302,6 +302,7 @@ export async function selfAdmit(session: LogSessionAuthorityAccess, params: (
         signatureHex: attestation.signatureHex,
         ...(attestation.groups !== undefined && attestation.groups.length > 0 ? { groups: attestation.groups } : {}),
         ...(attestation.inviteId !== undefined ? { inviteId: attestation.inviteId } : {}),
+        ...(attestation.limit !== undefined ? { limit: attestation.limit } : {}),
       })
       // The join carries this device's wrap key: an admitter's next sync (or an approval) seals it
       // the group keys without waiting for this device to come back and publish it
@@ -309,7 +310,8 @@ export async function selfAdmit(session: LogSessionAuthorityAccess, params: (
       // rights without a name from their first minute, and, last, the name its person confirmed, so the others know it by name from its first fact
       const tail: AuthorityAssertion[] = [
         { relation: 'wrap_key', wrapKeyHex: bytesToHex(session.identity.wrapPublicKey) },
-        { relation: 'seat_secret', ...session.makeSeatSecret() },
+        // A key that only works for its person has no seat, and gives them no secret
+        ...('attestation' in params && (params.attestation as JoinAttestation | undefined)?.limit !== undefined ? [] : [{ relation: 'seat_secret' as const, ...session.makeSeatSecret() }]),
         ...(params.displayName !== undefined ? [{ relation: 'display_name' as const, displayName: params.displayName }] : []),
       ]
       if ('invite' in params) {

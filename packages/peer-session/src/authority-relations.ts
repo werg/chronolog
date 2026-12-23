@@ -6,7 +6,7 @@
  * One table does both ways, so that whatever is written can be read.
  */
 import { areSignerChanges, capabilityProblem, isRuntimeCapability, isSignersWord, isSomebody, ROLE_NAME, roleProblem, subjectKind, targetKind} from '@chronolog/authority'
-import { bytesToHex, equalBytes, hexToBytes, isBindName, principalOf, setOwn, type PrincipalId, type StepName } from '@chronolog/canonical'
+import { bytesToHex, equalBytes, hexToBytes, isBindName, KEY_SCHEME, principalOf, setOwn, utf8, type PrincipalId, type StepName } from '@chronolog/canonical'
 import { encodeKernelCbor } from '@chronolog/kernel'
 import { isCircle } from '@chronolog/protocol'
 import { CIRCLE_MAX_MEMBERS, type CircleAssertion } from './circles.js'
@@ -14,7 +14,7 @@ import type { AudienceQuestion } from './authority-seats.js'
 import {
   canonicalChanges, canonicalDelegation, canonicalOrgGroups, delegationGrantKey, grantOf, isBindConfig, isKeyringScope, isProposable, isStringRecord, parseBranchPolicy, policyByIds, parseDelegation, parseGuestLimits, parseHistoryRetention, parseQuorum, MAX_BIND_TOPICS, MAX_DELEGATION_GRANTS, validDisplayName, validOrgGroups, validSeal,
 } from './authority-values.js'
-import type { AuthorityAssertion, AuthorityHookBody, BranchPolicy, DelegationRegister, DelegationViewChanges, GuestLimits, HistoryRetention, JoinAttestation, LogGuardian, LogGuardiansConfig, QuorumConfig, ReleaseFile, SealableAction, SealedRecoveryShare, SourceGenesis } from './datalog-authority.js'
+import type { AuthorityAssertion, AuthorityHookBody, BranchPolicy, DelegationRegister, DelegationViewChanges, GuestLimits, HistoryRetention, JoinAttestation, KeyLimit, LogGuardian, LogGuardiansConfig, QuorumConfig, ReleaseFile, SealableAction, SealedRecoveryShare, SourceGenesis } from './datalog-authority.js'
 import { domainPrivacyProblem, usesProblem, verifierBindingProblem } from './domain-records.js'
 import type { ExportedViewCut, ExportedViewCutObservationAuth, ExportedViewCutQuorumAuth, KeyedSignature, QuorumRotationCert } from './log-signatures.js'
 import type { DomainPrivacy, VerifierBinding } from './log-session-types.js'
@@ -26,6 +26,8 @@ const MAX_GUARDIANS = 16
 /** The longest delay a guardian set may impose before shares are accepted. */
 const MAX_RECOVERY_DELAY_MS = 30 * 24 * 60 * 60 * 1000
 const MAX_RELEASE_FILES = 10_000
+/** Grants a key brings along that comes in to work for somebody. */
+export const MAX_LIMIT_GRANTS = 16
 const MAX_PROFILE = 256
 const MAX_VIEW_SIGNERS = 128
 /** Most entries one `withdraw` or `hide` names. */
@@ -63,6 +65,11 @@ const bytes = (length?: number): Kind<string> => ({
   read: v => (v instanceof Uint8Array && (length === undefined ? v.length > 0 : v.length === length) ? bytesToHex(v) : undefined),
 })
 const hash = bytes(32)
+/** A whole key, as `[scheme, bytes]`. */
+const wholeKey: Kind<string> = {
+  write: v => [KEY_SCHEME, hexToBytes(v)],
+  read: v => (Array.isArray(v) && v.length === 2 && v[0] === KEY_SCHEME && v[1] instanceof Uint8Array && v[1].length === 1952 ? bytesToHex(v[1]) : undefined),
+}
 const key: Kind<string> = { write: v => hexToBytes(principalOf(v)), read: hash.read }
 /** Somebody a grant can name: a key as its id in bytes, all others as they are called. */
 const subject = (is: (subject: string) => boolean = s => subjectKind(s) !== null): Kind<string> => ({
@@ -160,13 +167,20 @@ const wrapKey = bytes(1184)
 const topics = must('topics', set(matching(isBindName), MAX_BIND_TOPICS, 1))
 const inCircle = set<PrincipalId>({ write: key.write, read: key.read as Kind<PrincipalId>['read'] }, CIRCLE_MAX_MEMBERS)
 const names: Kind<Readonly<Record<string, string>>> = of(isStringRecord)
+/** The page a key is for, by its address: at most 255 bytes, and compared byte by byte. */
+const page = matching(v => { const length = utf8(v).length; return length > 0 && length <= 255 })
 const step = record<StepName>({ number: must('number', count()), hash: must('hash', hash) })
+/** What a key may do that comes in to work for somebody, and the page it is for. */
+export const keyLimit = record<KeyLimit>({
+  grants: must('grants', list(record<KeyLimit['grants'][number]>({ role: must('role', role), target: must('target', target), untilMs: may('until', time) }), 1, MAX_LIMIT_GRANTS)), page: may('page', page),
+})
 const attestation = {
   issuerHex: must('issuer', key), issuedAtMs: must('from', time), expiresAtMs: must('until', time), signatureHex: must('signature', bytes()),
   groups: may('groups', own<readonly string[]>(canonicalOrgGroups, v => (Array.isArray(v) && v.length > 0 && validOrgGroups(v) ? v : null))), inviteId: may('invite', hash),
+  limit: may('limit', keyLimit),
 } satisfies Fields<JoinAttestation>
 /** A guest's sign-in credential and the name it writes under, which come with its entry and say nothing of the log. */
-export const credential = record<{ readonly accountId: string } & Omit<JoinAttestation, 'inviteId'>>({ accountId: must('account', account), issuerHex: attestation.issuerHex, issuedAtMs: attestation.issuedAtMs, expiresAtMs: attestation.expiresAtMs, signatureHex: attestation.signatureHex, groups: attestation.groups })
+export const credential = record<{ readonly accountId: string } & Omit<JoinAttestation, 'inviteId' | 'limit'>>({ accountId: must('account', account), issuerHex: attestation.issuerHex, issuedAtMs: attestation.issuedAtMs, expiresAtMs: attestation.expiresAtMs, signatureHex: attestation.signatureHex, groups: attestation.groups })
 export const guestName = record<{ readonly displayName: string }>({ displayName: must('name', matching(validDisplayName)) })
 const sealedShare = record<SealedRecoveryShare>({ encapsulatedKeyHex: must('key', bytes(1088)), ciphertextHex: must('sealed', bytes(48)) })
 const label = matching(validRecoveryLabel)
@@ -247,7 +261,12 @@ const changes = record<{ readonly set: readonly { readonly who: string; readonly
 })
 
 const TABLE: { readonly [R in Relation]: Kind<Omit<Of<R>, 'relation'>> } = {
-  admit: record({ principalHex: must('key', key), accountId: may('account', account), keyringScope: may('keyring', matching(isKeyringScope)) }, a => a.accountId === undefined || a.keyringScope === undefined),
+  admit: record({
+    principalHex: must('key', key), accountId: may('account', account), keyringScope: may('keyring', matching(isKeyringScope)), hostHeld: may('hostHeld', of((v): v is false => v === false)), hostKeyHex: may('hostKey', wholeKey),
+    worksFor: may('worksFor', account), page: may('page', page),
+  }, a => [a.accountId, a.keyringScope, a.worksFor].filter(v => v !== undefined).length <= 1 && (a.hostHeld === undefined || a.keyringScope !== undefined) && (a.page === undefined || a.worksFor !== undefined)),
+  responsible: record({ job: must('job', account), person: may('person', account) }, a => a.job !== a.person),
+  accept: record({ job: must('job', account), keyHex: must('key', wholeKey), signatureHex: must('signature', bytes(3309)) }),
   revoke_device: record({ principalHex: must('key', key) }),
   revoke_keyring: record({ principalHex: must('key', key), keeps: must('keeps', set(hash, MAX_KEYRING_KEEPS)) }),
   grant: record({ subject: must('who', subject()), role: must('role', role), target: must('target', target), untilMs: may('until', time) }),
@@ -260,7 +279,7 @@ const TABLE: { readonly [R in Relation]: Kind<Omit<Of<R>, 'relation'>> } = {
     group: must('group', matching(v => subjectKind(v) === 'group')), member: must('who', subject(s => IN_GROUPS.has(subjectKind(s) ?? ''))), untilMs: may('until', time), remove: may('remove', yes),
   }, m => m.member !== m.group && m.remove !== false && (m.remove === undefined || m.untilMs === undefined)),
   target_policy: record({ target: must('target', matching(v => isTarget(v) && targetKind(v) !== 'page')), inherit: must('inherit', yes) }),
-  join: record({ accountId: must('account', account), ...attestation }),
+  join: record({ accountId: must('account', account), ...attestation }, a => a.limit === undefined || a.inviteId === undefined),
   open_join: record({}),
   guest_limits: record({ limits: orNull('limits', own<GuestLimits>(parseGuestLimits, parseGuestLimits)) }),
   history_retention: record({ retention: orNull('retention', own<HistoryRetention>(parseHistoryRetention, parseHistoryRetention)) }),
@@ -314,7 +333,7 @@ const TABLE: { readonly [R in Relation]: Kind<Omit<Of<R>, 'relation'>> } = {
   endorse: record({ proposalId: must('proposal', hash) }),
   withdraw_proposal: record({ proposalId: must('proposal', hash) }),
   guardians: record({ guardians: orNull('guardians', guardians) }),
-  recovery_request: record({ wrapKeyHex: must('wrapKey', wrapKey), label: may('label', label), attestation: may('attestation', record<JoinAttestation>(attestation, a => a.inviteId === undefined)) }),
+  recovery_request: record({ wrapKeyHex: must('wrapKey', wrapKey), label: may('label', label), attestation: may('attestation', record<JoinAttestation>(attestation, a => a.inviteId === undefined && a.limit === undefined)) }),
   recovery_share: record({ principalHex: must('key', key), sealedShare: must('share', sealedShare) }),
   cancel_recovery: record({ principalHex: must('key', key) }),
   recover: record({ principalHex: must('key', key) }),

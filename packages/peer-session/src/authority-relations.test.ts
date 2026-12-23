@@ -5,7 +5,7 @@ import { decodeKernelCbor, encodeKernelCbor } from '@chronolog/kernel'
 import { describe, expect, it } from 'vitest'
 import { readStatement, writeStatement } from './authority-relations.js'
 import { circleId } from './circles.js'
-import type { AuthorityAssertion } from './datalog-authority.js'
+import { acceptMessage, joinAttestationMessage, type AuthorityAssertion } from './datalog-authority.js'
 import { DEFAULT_DOMAIN_PRIVACY } from './domain-records.js'
 
 /**
@@ -29,7 +29,9 @@ const share = { encapsulatedKeyHex: some(1088, 1), ciphertextHex: some(48, 2) }
 type Relation = AuthorityAssertion['relation']
 /** One without a statement does not compile. */
 const SAID: { readonly [R in Relation]: readonly Omit<Extract<AuthorityAssertion, { readonly relation: R }>, 'relation'>[] } = {
-  admit: [{ principalHex: ann }, { principalHex: whole, accountId: 'ann' }, { principalHex: ann, keyringScope: 'recovery' }],
+  admit: [{ principalHex: ann }, { principalHex: whole, accountId: 'ann' }, { principalHex: ann, keyringScope: 'recovery' }, { principalHex: ann, keyringScope: 'recovery', hostHeld: false }, { principalHex: ann, hostKeyHex: whole }, { principalHex: ann, worksFor: 'ben', page: 'tendriller.dev/choir' }],
+  responsible: [{ job: 'job-7', person: 'ann' }, { job: 'job-7' }],
+  accept: [{ job: 'job-7', keyHex: whole, signatureHex: some(3309, 3) }],
   revoke_device: [{ principalHex: ann }],
   revoke_keyring: [{ principalHex: ann, keeps: [] }, { principalHex: ann, keeps: [ben, log].sort() }],
   grant: [{ subject: `pid:${ann}`, role: 'writer', target: PAGE }, { subject: 'acct:ann', role: 'reader', target: 'topic:notes', untilMs: T0 }],
@@ -38,7 +40,7 @@ const SAID: { readonly [R in Relation]: readonly Omit<Extract<AuthorityAssertion
   capability: [{ name: 'escrow.arbiter', label: 'Arbiter' }, { name: 'escrow.arbiter', label: 'Arbiter', description: 'Settles', defaultRoles: ['admin', 'writer'] }],
   group_member: [{ group: 'grp:choir', member: 'acct:ann', untilMs: T0 }, { group: 'grp:choir', member: `pid:${ann}`, remove: true }],
   target_policy: [{ target: 'topic:notes', inherit: false }],
-  join: [{ accountId: 'ann', ...attested }, { accountId: 'ann', ...attested, groups: ['github:org/a', 'github:org/b'], inviteId: hash('invite') }],
+  join: [{ accountId: 'ann', ...attested }, { accountId: 'ann', ...attested, groups: ['github:org/a', 'github:org/b'], inviteId: hash('invite') }, { accountId: 'ann', ...attested, limit: { grants: [{ role: 'reader', target: PAGE }, { role: 'writer', target: 'topic:notes', untilMs: T0 }], page: 'tendriller.dev/choir' } }],
   open_join: [{}],
   guest_limits: [{ limits: { perKey: 3 } }, { limits: null }],
   history_retention: [{ retention: { keep: 'auto', minAgeMs: 86_400_000 } }, { retention: null }],
@@ -175,7 +177,14 @@ describe('how the authority\'s statements are written', () => {
   it('has vectors for readers in other languages', () => {
     const plain = (v: unknown): unknown => v instanceof Uint8Array ? { hex: bytesToHex(v) } : Array.isArray(v) ? v.map(plain)
       : v !== null && typeof v === 'object' ? Object.fromEntries(Object.entries(v).map(([k, x]) => [k, plain(x)])) : v
-    const vectors = { key: whole, id, statements: all.map(a => { const [relation, fields] = writeStatement(a); return { relation, fields: plain(fields), bytes: bytesToHex(encodeKernelCbor([relation, fields])) } }) }
+    // What is signed outside an entry: a host's word on whose key it is, and a job's new key for its person
+    const body = { logId: log, deviceHex: whole, accountId: 'ann', issuedAtMs: T0, expiresAtMs: T0 + 1 }
+    const limited = { ...body, groups: ['github:org/a'], limit: { grants: [{ role: 'reader', target: PAGE }, { role: 'writer', target: 'topic:notes', untilMs: T0 }], page: 'choir.example' } }
+    const signed = [
+      ...[body, { ...body, inviteId: hash('invite') }, limited].map(b => ({ what: 'join attestation', label: 'chronolog/join-attestation/v6:', body: b, bytes: bytesToHex(joinAttestationMessage(b)) })),
+      { what: 'accept', label: 'chronolog/accept/v1', body: { logId: log, job: 'job-7', person: 'ann', key: whole }, bytes: bytesToHex(acceptMessage(log, 'job-7', 'ann', whole)) },
+    ]
+    const vectors = { key: whole, id, signed, statements: all.map(a => { const [relation, fields] = writeStatement(a); return { relation, fields: plain(fields), bytes: bytesToHex(encodeKernelCbor([relation, fields])) } }) }
     if (process.env['STATEMENT_VECTORS'] === 'write') writeFileSync(FILE, `${JSON.stringify(vectors, null, 1)}\n`)
     expect(JSON.parse(readFileSync(FILE, 'utf8'))).toEqual(vectors)
   })

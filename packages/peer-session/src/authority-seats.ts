@@ -9,7 +9,7 @@
  */
 import {
   ACCOUNT_COHORT, AGENT_COHORT, ANYONE, COHORT_BITS, MAX_SLOTS, MINUTE, NEVER, NOT_HELD, PAGE, SIGNED_IN, UNNAMED, UNNAMED_COHORT, actsAs, cohortsOf, cohortUntil, directGrant, endMinute,
-  isSomebody, startMinute, type AuthorityFacts, type AuthorityState, type RoleDefinition,
+  isSomebody, jobCohort, jobOf, startMinute, type AuthorityFacts, type AuthorityState, type RoleDefinition,
 } from '@chronolog/authority'
 import { memberCommitment, vacantSeat } from '@chronolog/crypto'
 import type { Members } from './authority-members.js'
@@ -175,6 +175,8 @@ export function settleSeats(next: SeatRegisters, before: SeatSide, after: SeatSi
 
 /** The cohorts somebody is in themselves that have not ended; the latest end where one is there twice. */
 function ownCohorts(numbers: ReadonlyMap<string, CohortRegister>, state: AuthorityState, who: string, atMs: number): CohortEnds {
+  // A job has one cohort, its own: what its person and its grants give it is worked out in the audiences' rows
+  if (who.startsWith('acct:') && state.worksFor(who) !== undefined) return [[numbers.get(jobCohort(who.slice(5)))!.number, endMinute(NEVER)]]
   const out = new Map<number, number>()
   const put = (cohort: string, until: number): void => {
     const { number } = numbers.get(cohort)!
@@ -194,12 +196,15 @@ function settleAudiences(next: SeatRegisters, state: AuthorityState, members: Me
   for (const name of [...next.audiences.keys()]) if (!questions.has(name)) next.audiences.delete(name)
 
   let all: readonly string[] | undefined
+  // Jobs whose own rights, or whose person's, may be others now
+  const jobs = [...fact.people].flatMap(who => (who.startsWith('acct:') && next.cohorts.has(jobCohort(who.slice(5))) ? [jobCohort(who.slice(5))] : []))
+  const anew = [...new Set([...fact.fresh, ...jobs])]
   for (const [name, question] of [...questions].sort(([a], [b]) => (a < b ? -1 : 1))) {
     const old = next.audiences.get(name)
     const other = old === undefined || old.target !== question.target || old.caps.join() !== question.caps.join()
     // A cohort leads somewhere only by a grant of its own, or through a group it is in
-    const row = other || fact.ways ? answer(next.cohorts, all ??= [...next.cohorts.keys()].filter(c => members.leading.has(c) || directGrant(c) !== null || c === UNNAMED), state, question, now)
-      : fact.fresh.length > 0 ? merged(old, answer(next.cohorts, fact.fresh, state, question, now)) : old
+    const row = other || fact.ways ? answer(next.cohorts, all ??= [...next.cohorts.keys()].filter(c => members.leading.has(c) || directGrant(c) !== null || jobOf(c) !== null || c === UNNAMED), state, question, now)
+      : anew.length > 0 ? merged(old, answer(next.cohorts, anew, state, question, now), new Set(jobs.map(c => next.cohorts.get(c)!.number))) : old
     // Passes under another question of this name end too
     const taken = other || (old.anyone ?? NOT_HELD) >= now && (row.anyone ?? NOT_HELD) < old.anyone! ||
       old.cohorts.some(([number, until]) => until >= now && endIn(row.cohorts, number) < until) || losesRight(losses, old.cohorts, row.cohorts, now)
@@ -235,7 +240,7 @@ function answer(numbers: ReadonlyMap<string, CohortRegister>, among: readonly st
   const cohorts = among.map(c => [numbers.get(c)!.number, until(c)] as const).filter(c => c[1] >= now).sort(byNumber)
   return { caps, target, ...(anyone >= now ? { anyone } : {}), cohorts }
 }
-const merged = (old: AudienceRegister, more: Answer): Answer => ({ ...old, cohorts: [...old.cohorts, ...more.cohorts].sort(byNumber) })
+const merged = (old: AudienceRegister, more: Answer, anew: ReadonlySet<number>): Answer => ({ ...old, cohorts: [...old.cohorts.filter(([n]) => !anew.has(n)), ...more.cohorts].sort(byNumber) })
 
 /** A bit for each of these cohorts that has none: the first ones have that of their number, a later one the next free one. */
 function giveBits(cohorts: Map<string, CohortRegister>, asked: CohortEnds): void {

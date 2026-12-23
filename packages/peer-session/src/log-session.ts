@@ -4294,7 +4294,7 @@ export class LogSession {
     let batch: TransferredCasNode[] = []
     let bytes = 0, plainBytes = 0
     let sent = 0
-    const guestCred = !this.#authorityAllowsMe('write') && this.#guestCredential !== null
+    const guestCred = !this.#mayWriteIn() && this.#guestCredential !== null
       ? { accountId: this.#guestCredential.accountId, ...this.#guestCredential.attestation }
       : undefined
     // Independent immutable uploads overlap. Only the last request names roots,
@@ -4394,7 +4394,7 @@ export class LogSession {
         nodes.push({ hash: slice[i]!, encoded: got.body, partition: 'public' })
       }
     }
-    const guestCred = !this.#authorityAllowsMe('write') && this.#guestCredential !== null
+    const guestCred = !this.#mayWriteIn() && this.#guestCredential !== null
       ? { accountId: this.#guestCredential.accountId, ...this.#guestCredential.attestation }
       : undefined
     const request = this.#request('put_content', this.logId, {
@@ -5412,11 +5412,16 @@ export class LogSession {
     return this.#authorityView?.can(this.identity.publicKeyHex, action, this.logId, Number.MAX_SAFE_INTEGER) ?? false
   }
 
+  /** Whether it lets this device write anything in `domain`, or anywhere: somebody may hold `write` for one topic alone. */
+  #mayWriteIn(domain?: string): boolean {
+    return this.#authorityView?.writes(this.identity.id, domain) ?? false
+  }
+
   #guestCredential: { readonly accountId: string; readonly attestation: JoinAttestation; readonly displayName?: string } | null = null
 
   /** Credential/name assertions attached when this device writes as a guest (`opensWrites`). */
   #guestCredentialParts(spec: DomainRecord): readonly FactPart[] {
-    const asGuest = domainLabel(spec) === 'public' && this.#authorityView !== null && !this.#authorityAllowsMe('write') &&
+    const asGuest = domainLabel(spec) === 'public' && this.#authorityView !== null && !this.#mayWriteIn(spec.domain) &&
       opensWrites(this.#authorityView.latest().registers)
     return asGuest && this.#guestCredential !== null ? [
       credentialPart(this.#guestCredential.accountId, this.#guestCredential.attestation),
@@ -7595,7 +7600,7 @@ export class LogSession {
   }
 
   #mayWriteNow(domain: string): boolean {
-    if (this.#authorityAllowsMe('write')) return true
+    if (this.#mayWriteIn(domain)) return true
     return domainLabel(this.#domainSpecs.get(domain)) === 'public' && this.#authorityView != null && opensWrites(this.#authorityView.latest().registers)
   }
 
@@ -11558,7 +11563,7 @@ export class LogSession {
       now: this.#now,
       getGroupKey: (...args) => this.getGroupKey(...args),
       identity: this.identity,
-      authorityAllowsMe: (...args) => this.#authorityAllowsMe(...args),
+      mayWriteIn: (...args) => this.#mayWriteIn(...args),
       get authorityView() { return session.#authorityView },
       get privateContentBridge() { return session.#privateContentBridge },
       logId: this.logId,
@@ -11676,6 +11681,7 @@ export class LogSession {
       pullAuthority: (...args) => this.#pullAuthority(...args),
       get authorityView() { return session.#authorityView },
       authorityAllowsMe: (...args) => this.#authorityAllowsMe(...args),
+      mayWriteIn: (...args) => this.#mayWriteIn(...args),
       get rewrappedTotal() { return session.#rewrappedTotal },
       set rewrappedTotal(value) { session.#rewrappedTotal = value },
       rebuildDomainEngine: (...args) => this.#rebuildDomainEngine(...args),
@@ -11851,7 +11857,7 @@ export class LogSession {
       now: this.#now,
       getGroupKey: (...args) => this.getGroupKey(...args),
       get authorityView() { return session.#authorityView },
-      authorityAllowsMe: (...args) => this.#authorityAllowsMe(...args),
+      mayWriteIn: (...args) => this.#mayWriteIn(...args),
       guestCredentialParts: (...args) => this.#guestCredentialParts(...args),
       identity: this.identity,
       logId: this.logId,

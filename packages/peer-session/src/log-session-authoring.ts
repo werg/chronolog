@@ -50,7 +50,7 @@ export interface LogSessionAuthoringAccess {
   readonly now: () => number
   readonly getGroupKey: LogSession['getGroupKey']
   readonly authorityView: LogAuthorityView | null
-  authorityAllowsMe(action: string): boolean
+  mayWriteIn(domain?: string): boolean
   guestCredentialParts(spec: DomainRecord): readonly FactPart[]
   readonly identity: LogSession['identity']
   readonly logId: LogSession['logId']
@@ -191,7 +191,7 @@ export async function authorCommand(session: LogSessionAuthoringAccess, params: 
 
   // A device that holds no write here writes as a guest where the page opens writes (`opensWrites`):
   // to this log only, with its sign-in credential when it has one (`writeAsGuest`)
-  const asGuest = domainLabel(spec) === 'public' && session.authorityView !== null && !session.authorityAllowsMe('write') &&
+  const asGuest = domainLabel(spec) === 'public' && session.authorityView !== null && !session.mayWriteIn(spec.domain) &&
     opensWrites(session.authorityView.latest().registers)
   const credential = session.guestCredentialParts(spec)
   const previewParts = (params.previews ?? []).map(p => {

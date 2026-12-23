@@ -24,10 +24,11 @@ import {
 } from '@chronolog/records'
 import { decodeStateNode } from '@chronolog/materializer/state-node'
 import { guestQuotaExcluded, guestQuotaItem, guestQuotaLookBackMs, guestQuotaNewKey, guestQuotaWindow, type GuestQuotaItem } from './log-guest-quota.js'
-import { createAuthorityFact, domainFactKey, factsNamedIn, historyRetentionOf, isBannedSigner, applyAuthorityFact, epochReaderExpired, partToAssertion, prepareAuthorityHooks, AUTHORITY_DOMAIN, domainPrivacyAt, AuthorityRegisters, evaluateAuthority, authorityStateOf, capable, deviceSubjectOf, opensGuestWrites, opensWrites, signsAs, signJoinAttestation, canonicalOrgGroups, validOrgGroups, MAX_ATTESTED_GROUPS, type JoinAttestation, verifyHostRequestSignature, guestStanding, guestContentStanding, isJoined, guestLimitsOf, canDecideDerivation, credentialOf, type HostRequestAction, type SignedHostRequest, laterSignedInGuest, guestMaySignal, signedInGuestOf, type SignedInGuest, mayRemove, viewSigners } from './datalog-authority.js'
+import { workerOf, worksForPersonOf } from './authority-members.js'
+import { createAuthorityFact, domainFactKey, factsNamedIn, historyRetentionOf, isBannedSigner, applyAuthorityFact, epochReaderExpired, partToAssertion, prepareAuthorityHooks, AUTHORITY_DOMAIN, domainPrivacyAt, AuthorityRegisters, evaluateAuthority, authorityStateOf, capable, deviceSubjectOf, opensGuestWrites, opensWrites, signsAs, signJoinAttestation, canonicalOrgGroups, validOrgGroups, MAX_ATTESTED_GROUPS, type JoinAttestation, type KeyLimit, verifyHostRequestSignature, guestStanding, guestContentStanding, isJoined, guestLimitsOf, canDecideDerivation, credentialOf, type HostRequestAction, type SignedHostRequest, laterSignedInGuest, guestMaySignal, signedInGuestOf, type SignedInGuest, mayRemove, viewSigners } from './datalog-authority.js'
 import { registerRowAt, registerRowChanges, registerRowPath, registersFromRows } from './authority-index.js'
 import { resourceTarget } from './log-authority-view.js'
-import { accountSubject, can as canOn, PAGE } from '@chronolog/authority'
+import { accountSubject, can as canOn, holdsWithin, PAGE } from '@chronolog/authority'
 import { declaredContent } from './log-programs.js'
 import { GENESIS_POSITION } from './domain-records.js'
 import { entryHolds, entryRow, votedOn, votesDomain } from './entry-log.js'
@@ -1068,8 +1069,9 @@ export class LogService {
   /** Whether the host suspended the account `principalHex` acts for on this log. */
   #isSuspended(log: HostLogState, principalHex: PrincipalId): boolean {
     if (this.#suspendedAccount === null) return false
-    const account = log.authority.accounts.get(principalHex)
-    return account !== undefined && this.#suspendedAccount(log.genesis.logId, account)
+    // With somebody goes what works for them: their limited keys, and the jobs they answer for
+    const account = log.authority.accounts.get(principalHex), person = workerOf(log.authority, principalHex)?.person
+    return [account, person].some(who => who !== undefined && this.#suspendedAccount!(log.genesis.logId, who))
   }
 
   /** Refuse a stale or replayed proof, or a read we cannot remember without dropping a live nonce. */
@@ -1133,8 +1135,8 @@ export class LogService {
         if (!isPrincipalId(lb?.recipientHex)) {
           return { ok: false, reason: 'LOCKBOX_RECIPIENT_INVALID' }
         }
-        // A person's secrets go to their own devices, whatever they may do on the page (`seatBoxProblem`)
-        if (!canDistribute && lb.recipientHex !== checked.signerHex && !isSeatGroup(lb.group) && !isCircle(lb.group)) {
+        // A person's secrets go to their own devices, whatever they may do on the page (`seatBoxProblem`), and what works for them gets its keys from them
+        if (!canDistribute && lb.recipientHex !== checked.signerHex && !worksForPersonOf(log.authority, lb.recipientHex, checked.signerHex) && !isSeatGroup(lb.group) && !isCircle(lb.group)) {
           return { ok: false, reason: 'LOCKBOX_UNAUTHORIZED_RECIPIENT' }
         }
       }
@@ -1200,7 +1202,7 @@ export class LogService {
 
   /**
    * Which recipients already hold a lockbox for each group epoch asked about: what a device that
-   * delivers keys (`admit`, `deliver_keys`; for a circle, a member) checks before sealing, in one request for up to
+   * delivers keys (`admit`, `deliver_keys`; for a circle, a member; for what works for somebody, their devices) checks before sealing, in one request for up to
    * `MAX_LOCKBOX_PRESENCE` recipients (by the ids of their keys).
    * Returns, for each epoch asked about, those that hold one.
    */
@@ -1219,7 +1221,8 @@ export class LogService {
         if (typeof group !== 'string' || typeof epoch !== 'number' || !Number.isSafeInteger(epoch) || !Array.isArray(recipients)) {
           throw new Error('LOCKBOX_PRESENCE_INVALID')
         }
-        if (!(isCircle(group) ? inCircle(log.authority, group, checked.signerHex) : courier)) throw new Error('LOCKBOX_FETCH_UNAUTHORIZED: only a device that delivers keys')
+        const theirs = () => recipients.every(r => isPrincipalId(r) && worksForPersonOf(log.authority, r, checked.signerHex))
+        if (!(isCircle(group) ? inCircle(log.authority, group, checked.signerHex) : courier || theirs())) throw new Error('LOCKBOX_FETCH_UNAUTHORIZED: only a device that delivers keys')
         return { group, epoch, recipients: recipients as readonly unknown[] }
       })
       if (asked.reduce((n, e) => n + e.recipients.length, 0) > MAX_LOCKBOX_PRESENCE) {
@@ -1585,10 +1588,10 @@ export class LogService {
     return canOn(authorityStateOf(authorityGenesisOf(log.genesis), log.authority, log.authorityEval), deviceSubjectOf(principalHex), cap, resourceTarget(log.genesis.logId, resource), this.#now())
   }
 
-  /** `#allows` under the registers in force at an authored time (`#registersAt`). */
-  #allowsIn(log: HostLogState, registers: AuthorityRegisters, principalHex: PrincipalId, cap: string, resource: string): boolean {
+  /** Whether a member writes anything in `domain` (without it, on the page) under `registers`, those in force at an authored time (`#registersAt`). A sealed entry does not say where: the fold judges its topic. */
+  #writesIn(log: HostLogState, registers: AuthorityRegisters, principalHex: PrincipalId, domain?: string): boolean {
     const evaluation = registers === log.authority ? log.authorityEval : undefined
-    return canOn(authorityStateOf(authorityGenesisOf(log.genesis), registers, evaluation), deviceSubjectOf(principalHex), cap, resourceTarget(log.genesis.logId, resource), this.#now())
+    return holdsWithin(authorityStateOf(authorityGenesisOf(log.genesis), registers, evaluation), deviceSubjectOf(principalHex), 'write', this.#now(), domain)
   }
 
   /**
@@ -1830,6 +1833,8 @@ export class LogService {
       readonly groups?: readonly string[]
       /** The invitation that lets the account in, where nothing else does: the attestation is then good for its redemption only. */
       readonly inviteId?: string
+      /** What the key may do, where it is none of the person's devices and only works for them. */
+      readonly limit?: KeyLimit
     },
   ): JoinAttestation {
     const expiresAtMs = params.issuedAtMs + (params.ttlMs ?? 600_000)
@@ -1843,10 +1848,11 @@ export class LogService {
       expiresAtMs,
       groups,
       ...(params.inviteId !== undefined ? { inviteId: params.inviteId } : {}),
+      ...(params.limit !== undefined ? { limit: params.limit } : {}),
     })
     return {
       issuerHex: this.identity.publicKeyHex, issuedAtMs: params.issuedAtMs, expiresAtMs, signatureHex,
-      ...(groups.length > 0 ? { groups } : {}), ...(params.inviteId !== undefined ? { inviteId: params.inviteId } : {}),
+      ...(groups.length > 0 ? { groups } : {}), ...(params.inviteId !== undefined ? { inviteId: params.inviteId } : {}), ...(params.limit !== undefined ? { limit: params.limit } : {}),
     }
   }
 
@@ -2477,7 +2483,7 @@ export class LogService {
     if (senderHex !== 'anonymous') {
       if (this.#isSuspended(log, senderHex)) return { ok: false, code: 'PRINCIPAL_SUSPENDED', reason: `Principal ${senderHex.slice(0, 12)} is suspended on this service` }
       const registers = await this.#registersAt(log, shown ?? Number.MAX_SAFE_INTEGER, evaluations)
-      if (!isJoined(registers, senderHex) || !this.#allowsIn(log, registers, senderHex, 'write', logId)) {
+      if (!isJoined(registers, senderHex) || !this.#writesIn(log, registers, senderHex, params.domain)) {
         const standing = params.publicFact !== undefined ? await this.#guestOf(log, registers, params.domain, params.publicFact) : undefined
         if (standing === undefined) return { ok: false, code: 'UNAUTHORIZED', reason: `Principal ${senderHex.slice(0, 12)} lacks write capability` }
         if (standing.joins === undefined) guest = standing
@@ -2490,7 +2496,7 @@ export class LogService {
       const authorHex = idOf(imported.author)
       if (this.#isSuspended(log, authorHex)) return { ok: false, code: 'PRINCIPAL_SUSPENDED', reason: `Principal ${authorHex.slice(0, 12)} is suspended on this service` }
       const registers = await this.#registersAt(log, shown ?? Number.MAX_SAFE_INTEGER, evaluations)
-      if (!isJoined(registers, authorHex) || !this.#allowsIn(log, registers, authorHex, 'write', logId)) {
+      if (!isJoined(registers, authorHex) || !this.#writesIn(log, registers, authorHex, params.domain)) {
         const authorStanding = await this.#guestOf(log, registers, params.domain, { ...imported, target: params.publicFact!.target })
         if (authorStanding === undefined) return { ok: false, code: 'UNAUTHORIZED', reason: `Principal ${authorHex.slice(0, 12)} lacks write capability` }
         if (authorStanding.joins === undefined) guest = authorStanding
@@ -3862,7 +3868,7 @@ export class LogService {
     const rawCredential: unknown = body !== null && typeof body === 'object' ? (body as Record<string, unknown>)['credential'] : undefined
     let guest: { readonly account: string | null } | undefined
     let guestNowMs = 0
-    if (!this.#allows(log, checked.signerHex, 'write', log.genesis.logId)) {
+    if (!isJoined(log.authority, checked.signerHex) || !this.#writesIn(log, log.authority, checked.signerHex)) {
       guestNowMs = this.#now()
       guest = guestContentStanding(authorityGenesisOf(log.genesis), log.authority, checked.signerHex, rawCredential, guestNowMs)
       if (guest === undefined) throw new Error('CONTENT_UNAUTHORIZED:REQUEST_UNAUTHORIZED:write')

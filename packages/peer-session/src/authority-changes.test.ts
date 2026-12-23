@@ -1,11 +1,11 @@
 import { readFileSync } from 'node:fs'
 import { describe, expect, it } from 'vitest'
 import { bytesToHex, utf8 } from '@chronolog/canonical'
-import { PAGE, type SignerChange } from '@chronolog/authority'
+import { PAGE, signMLDSA65Sync, type SignerChange } from '@chronolog/authority'
 import { circleId } from './circles.js'
 import { CHANGES, changedRules, domainRules, type AuthorityRelation } from './authority-changes.js'
 import {
-  admitAs, applyAuthorityFact, AuthorityRegisters, createAuthorityFact, deviceSubjectOf, evaluationOf, inviteIdOf, signInviteRedeem, signJoinAttestation,
+  acceptMessage, admitAs, applyAuthorityFact, AuthorityRegisters, createAuthorityFact, deviceSubjectOf, evaluationOf, inviteIdOf, signInviteRedeem, signJoinAttestation,
   type AuthorityAssertion,
 } from './datalog-authority.js'
 import { DEFAULT_DOMAIN_PRIVACY } from './domain-records.js'
@@ -211,6 +211,8 @@ const CASES: { readonly [R in AuthorityRelation]: { readonly waits?: Case; reado
   endorse: { atOnce: after(log => byQuorum(log).act(owner, [proposal]), log => by(second, { relation: 'endorse', proposalId: [...log.regs.proposals.keys()][0]! })(log)) },
   withdraw_proposal: { atOnce: after(log => byQuorum(log).act(owner, [proposal]), log => by(owner, { relation: 'withdraw_proposal', proposalId: [...log.regs.proposals.keys()][0]! })(log)) },
   admit: { atOnce: by(owner, { relation: 'admit', principalHex: stranger.id, accountId: 'carol' }) },
+  responsible: { atOnce: by(owner, { relation: 'responsible', job: 'job-7', person: 'ben' }) },
+  accept: { atOnce: log => by(owner, { relation: 'accept', job: 'job-7', keyHex: stranger.publicKeyHex, signatureHex: bytesToHex(signMLDSA65Sync(stranger.signingSeed, acceptMessage(log.genesis.logId, 'job-7', log.regs.accounts.get(owner.id)!, stranger.publicKeyHex))) })(log) },
   join: { atOnce: log => { log.act(stranger, [{ relation: 'join', accountId: 'ben', ...log.attest(stranger, 'ben') }]); return stranger } },
   open_join: { atOnce: after(log => log.act(owner, [{ relation: 'grant', subject: '@anyone', role: 'reader', target: PAGE }]), by(stranger, { relation: 'open_join' })) },
   revoke_invite: { atOnce: after(log => log.act(owner, [invite('owner')]), by(owner, { relation: 'revoke_invite', inviteId: inviteIdOf(inviteKey.publicKeyHex) })) },

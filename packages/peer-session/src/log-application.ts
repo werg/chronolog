@@ -42,13 +42,14 @@ import { ContentBrokenError, isPrivateContentReference, type BlobReference, type
 import { normalizeVerifiedCasNode, type CasMirrorClient, type MirrorCasNode } from './cas-mirror.js'
 import { MAX_WITHDRAW_FACTS } from './authority-relations.js'
 import { answerWith, askedFor, changeSigners, letIn, signersWaiting, signsHere, type SignersAnswer, type SignersDesk, type SignersWaiting, type WhoSigns } from './signer-steps.js'
-import { factsNamedIn, AUTHORITY_DOMAIN, DEFAULT_HISTORY_RETENTION, historyRetentionOf, epochReaderExpired, guestLimitsOf, guestMaySignal, opensWrites, type GuestLimits, type HistoryRetention, admitAs, admitKeyringAs, isKeyringScope, deviceSubjectOf, pageOpensTo, pageRoleOf, displayNameKey, validDisplayName, recoveryShareCount, groupAdmits, inviteAccountDigest, inviteIdOf, isProposable, oldestFirst, proposalEndorsements, proposalIdOf, quorumApproverAccounts, quorumThreshold, signInviteRedeem, type DelegationGrant, type DelegationRegister, type DelegationViewChanges, type GrantRegister, type GroupMemberRegister, type QuorumConfig, type ProposalRegister, type BranchPolicy, type AdmissionMode, type ApprovalScope, type AuthorityAssertion, type InviteRegister, type JoinAttestation, type JoinRequest, type ReleaseFile, type ReleaseRegister, quorumApproves, approvalByProposal, cameInThrough, capable, type ApprovalByProposal, type KeyringOwner, type RemovedKeyring, type ReturnRegister, type GroupEpochRegister } from './datalog-authority.js'
+import { workerOf, worksForPersonOf } from './authority-members.js'
+import { factsNamedIn, AUTHORITY_DOMAIN, DEFAULT_HISTORY_RETENTION, historyRetentionOf, epochReaderExpired, guestLimitsOf, guestMaySignal, opensWrites, type GuestLimits, type HistoryRetention, admitAs, admitKeyringAs, isKeyringScope, deviceSubjectOf, pageOpensTo, pageRoleOf, displayNameKey, validDisplayName, memberIndex, recoveryShareCount, groupAdmits, inviteAccountDigest, inviteIdOf, isProposable, oldestFirst, proposalEndorsements, proposalIdOf, quorumApproverAccounts, quorumThreshold, signInviteRedeem, type DelegationGrant, type DelegationRegister, type DelegationViewChanges, type GrantRegister, type GroupMemberRegister, type QuorumConfig, type ProposalRegister, type BranchPolicy, type AdmissionMode, type ApprovalScope, type AuthorityAssertion, type InviteRegister, type JoinAttestation, type JoinRequest, type ReleaseFile, type ReleaseRegister, quorumApproves, approvalByProposal, cameInThrough, capable, type ApprovalByProposal, type KeyringOwner, type RemovedKeyring, type WorksFor, type ReturnRegister, type GroupEpochRegister } from './datalog-authority.js'
 import type { FirstQuery } from './log-session-checkpoint-format.js'
 import { authorityGenesisOf, familyTarget } from './log-session-genesis.js'
 import { circleId, inCircle, isSealedCell, type LogCircle, type SealedCell } from './circles.js'
 import { openCell, sealCell } from './sealed-cell.js'
 import { requestIdOf } from './log-session-derivations.js'
-import { ANYONE, PAGE, type RoleDefinition, type SignerChange } from '@chronolog/authority'
+import { ANYONE, PAGE, accountSubject, type RoleDefinition, type SignerChange } from '@chronolog/authority'
 import { createSessionEffects, type LogSessionEffects } from './effect-release.js'
 import { openLogSqlBranch, type LogSqlBranch } from './log-sql-branch.js'
 import {
@@ -112,6 +113,8 @@ export interface LogMember {
   readonly accountId?: string
   /** A keyring's scope (`enrollKeyring`): what it is kept for. A keyring has no `accountId`. */
   readonly keyringScope?: string
+  /** Whom it works for, where it is a key with a limit or a job's (`admitLimited`, `jobs`). A key with a limit has no `accountId`. */
+  readonly worksFor?: WorksFor
   /** Whose a keyring is, from which device and when; without `accountId` it is nobody's (`KeyringOwner`). */
   readonly keyringOwner?: KeyringOwner
   /** Its account rests on the sign-in service's word alone: nobody approved it. */
@@ -2844,11 +2847,13 @@ export class LogApplicationSession {
       const accountId = at.registers.accounts.get(principalHex)
       const keyringScope = at.registers.keyringScopes.get(principalHex)
       const displayName = at.registers.displayNames.get(displayNameKey(principalHex, accountId))
+      const worksFor = workerOf(at.registers, principalHex)
       out.push({
         principalHex,
         role: pageRoleOf(this.#authorityGenesis, at.registers, principalHex),
         ...(accountId !== undefined ? { accountId } : {}),
         ...(keyringScope !== undefined ? { keyringScope } : {}),
+        ...(worksFor !== undefined ? { worksFor } : {}),
         ...(at.registers.keyringOwners.has(principalHex) ? { keyringOwner: at.registers.keyringOwners.get(principalHex)! } : {}),
         ...(at.registers.settledJoins.get(principalHex) === false ? { attested: true as const } : {}),
         ...(at.registers.returned.has(principalHex) ? { returned: at.registers.returned.get(principalHex)! } : {}),
@@ -2886,7 +2891,8 @@ export class LogApplicationSession {
 
   /** The role approving a waiting device grants unless the approver names one: its invite's, else the page's default (null: none). */
   #requestedRole(request: JoinRequest): string | null {
-    return request.role ?? this.defaultRole
+    // A key with a limit comes in with that
+    return request.limit !== undefined ? null : request.role ?? this.defaultRole
   }
 
   get #authorityGenesis(): ReturnType<typeof authorityGenesisOf> {
@@ -3212,8 +3218,8 @@ export class LogApplicationSession {
       const hidden = g !== undefined && (g.pseudonyms.get(g.currentEpoch)?.size ?? 0) > 0
       // A pseudonym is a right to write without a name: only writers get one (a reader holding one
       // could write unseen), this device included when it may write
-      const seeds = new Map(recipients.map(r => [r.principalHex, hidden && r.capabilities.includes('write') ? createPseudonym() : null]))
-      const mine = seeds.get(this.id), own = mine !== undefined ? mine : hidden && this.can('write') ? createPseudonym() : null
+      const seeds = new Map(recipients.map(r => [r.principalHex, hidden && this.session.authority!.writes(r.principalHex) ? createPseudonym() : null]))
+      const mine = seeds.get(this.id), own = mine !== undefined ? mine : hidden && this.session.authority!.writes(this.id) ? createPseudonym() : null
       const spec = groupEpoch(group, key, epoch, [...new Set([...seeds.values(), own])].flatMap(p => (p === null ? [] : [p.publicKey])))
       assertions.push({ relation: 'group_epoch', ...spec })
       for (const r of recipients) {
@@ -4235,6 +4241,62 @@ export class LogApplicationSession {
   }
 
   /**
+   * Let in a key that works for a person (this device's own, unless `worksFor` names somebody else) and is none of their devices: an agent, or
+   * an app on another page. It does what `grants` say (on the whole page, where they name no target) and never more than the person may, and
+   * nothing is added later. Their own devices let it in, and take it back with `removeDevice`; for others it takes whoever may let people in.
+   * `page` is the address of the page it is for. `members()` shows it with `worksFor`.
+   */
+  async admitLimited(params: {
+    readonly principalHex: string; readonly grants: readonly { readonly role: string; readonly target?: string; readonly untilMs?: number }[]
+    readonly page?: string; readonly worksFor?: string; readonly wrapKeyHex?: string; readonly hostKeyHex?: string
+  }): Promise<void> {
+    const { principalHex, page, wrapKeyHex, hostKeyHex } = params, worksFor = params.worksFor ?? this.session.authority?.latest().registers.accounts.get(this.id)
+    if (worksFor === undefined) throw Object.assign(new Error('LIMITED_KEY_FOR_NOBODY: this device acts for no account'), { code: 'LIMITED_KEY_FOR_NOBODY' })
+    await this.#authority([
+      { relation: 'admit', principalHex, worksFor, ...(page !== undefined ? { page } : {}), ...(hostKeyHex !== undefined ? { hostKeyHex } : {}) },
+      ...params.grants.map(({ role, target = PAGE, untilMs }) => ({ relation: 'grant' as const, subject: deviceSubjectOf(principalHex), role, target, ...(untilMs !== undefined ? { untilMs } : {}) })),
+      ...(wrapKeyHex !== undefined ? [{ relation: 'member_wrap_key' as const, principalHex, wrapKeyHex }] : []),
+    ])
+    await this.#deliverKeys()
+  }
+
+  /** The jobs of this log: who answers for each, the key that does it now, and whose offers wait for `setResponsible`. */
+  jobs(): readonly { readonly job: string; readonly person: string | null; readonly principalHex: PrincipalId | null; readonly waiting: readonly { readonly person: string; readonly principalHex: PrincipalId }[] }[] {
+    const regs = this.session.authority?.latest().registers
+    if (regs === undefined) return []
+    const jobs = new Map([...regs.worksFor].flatMap(([subject, w]) => (subject.startsWith('acct:') && !regs.removedPeople.has(subject.slice(5)) ? [[subject.slice(5), w.person ?? null] as const] : [])))
+    const keys = new Map([...regs.accounts].flatMap(([key, account]) => (jobs.has(account) && !regs.revoked.has(key) ? [[account, key] as const] : [])))
+    const waiting = [...regs.acceptedKeys].map(([key, whole]) => { const [job, person] = key.split('\u0000') as [string, string]; return { job, person, principalHex: principalOf(whole) } })
+    return [...new Set([...jobs.keys(), ...waiting.map(w => w.job)])].sort()
+      .map(job => ({ job, person: jobs.get(job) ?? null, principalHex: keys.get(job) ?? null, waiting: waiting.filter(w => w.job === job).map(({ person, principalHex }) => ({ person, principalHex })) }))
+  }
+
+  /**
+   * Say who answers for a job from now on (needs `admit`), or that nobody does; a new name makes a new job. It may do what is granted to its
+   * account (`acct:<job>`), and never more than that person. Its key ends, and it rests until they accept (`acceptJob`); where they did
+   * before, their key takes over at once. Asked again for the same person, it lets in the key that waits. `removePerson(job)` ends it for good.
+   */
+  async setResponsible(job: string, person: string | null): Promise<void> {
+    const regs = this.session.authority?.latest().registers, had = regs?.worksFor.get(accountSubject(job))
+    const say: AuthorityAssertion = { relation: 'responsible', job, ...(person !== null ? { person } : {}) }
+    const old = regs === undefined || (had?.person ?? null) === person && !regs.acceptedKeys.has(`${job}\u0000${person}`) ? [] : [...regs.accounts].flatMap(([key, account]) => (account === job && !regs.revoked.has(key) ? [key] : []))
+    await (old.length > 0 ? this.#remove(new Set(old), say) : this.#authority([say]))
+    await this.#deliverKeys()
+  }
+
+  /**
+   * Take a job on, or give it another key: `offer` comes from whoever holds the new key (`offerForJob`). It works from now on where this
+   * person answers for the job, and otherwise once they do; where each device is approved, whoever may do that confirms with `setResponsible`.
+   */
+  async acceptJob(job: string, offer: { readonly keyHex: string; readonly signatureHex: string }): Promise<void> {
+    const regs = this.session.authority?.latest().registers
+    const old = [...regs?.accounts ?? []].flatMap(([key, account]) => (account === job && !regs!.revoked.has(key) ? [key] : []))
+    const say: AuthorityAssertion = { relation: 'accept', job, ...offer }
+    await (old.length > 0 && regs?.worksFor.get(accountSubject(job))?.person === regs?.accounts.get(this.id) ? this.#remove(new Set(old), say) : this.#authority([say]))
+    await this.#deliverKeys()
+  }
+
+  /**
    * Remove a device and start the next epoch of every key group in the same fact, sealed to every
    * remaining member whose wrap key is on-log: the removed device reads nothing written after.
    * A person removes their own devices with no further right. One that came in through a keyring after this
@@ -4271,6 +4333,9 @@ export class LogApplicationSession {
     if (regs === undefined) throw new Error('SESSION_NOT_SYNCED')
     const all = new Set([...regs.accounts].flatMap(([hex, account]) => (account === accountId ? [hex] : [])))
     for (const [hex, owner] of regs.keyringOwners) if (owner.accountId === accountId) all.add(hex)
+    // What works for them goes too
+    const theirs = new Set([...regs.worksFor].flatMap(([subject, w]) => (w.person === accountId ? [subject] : [])))
+    for (const hex of regs.devices) if (theirs.has(deviceSubjectOf(hex)) || theirs.has(accountSubject(regs.accounts.get(hex) ?? ''))) all.add(hex)
     const keys = new Set([...all].filter(hex => !regs.revoked.has(hex)))
     const removal: AuthorityAssertion = { relation: 'remove_person', accountId }
     for (const view of options.views ?? []) for (const hex of keys) await this.updateViewSigners(view, { without: hex })
@@ -4333,7 +4398,8 @@ export class LogApplicationSession {
    * `@signed-in` is granted), as `role` (reader by default: it only holds keys; any other role the
    * enroller must be able to grant), with its wrap key in the same fact, and sealed every epoch's
    * key; later rotations seal to it like to any member. A device that can derive the same keys later
-   * takes them with `unlockWith`.
+   * takes them with `unlockWith`. `hostHeld: false` says that the service never has these keys: only such a keyring
+   * can be one of the owner's proofs (`changeSigners`).
    *
    * Enrolling again is safe, and repairs an enrollment that stopped part way (a closed tab, a host
    * that lost its copy): the call returns only once the host holds the keyring's wrap key and a
@@ -4343,7 +4409,7 @@ export class LogApplicationSession {
    * `KEYRING_WRAP_KEY_CONFLICT`, `KEYRING_LOCKBOX_CONFLICT`). A delivery the host did not take, or
    * keys it still lacks after one, throw `MEMBER_KEYS_NOT_STORED` (enroll again to retry).
    */
-  async enrollKeyring(keyring: LogPrincipalIdentity, options: { readonly scope: string; readonly role?: string }): Promise<KeyringEnrollment> {
+  async enrollKeyring(keyring: LogPrincipalIdentity, options: { readonly scope: string; readonly role?: string; readonly hostHeld?: false }): Promise<KeyringEnrollment> {
     // A keyring is labelled by its scope, never by an account (`keyring:<scope>` names none)
     if (typeof (options as unknown) === 'string') throw keyringError('KEYRING_SCOPE_REQUIRED', 'enrollKeyring takes { scope, role? }, not an account label')
     if (!isKeyringScope(options?.scope)) throw keyringError('KEYRING_SCOPE_INVALID', 'name what the keyring is kept for: lowercase letters, digits and . _ : -')
@@ -4354,7 +4420,7 @@ export class LogApplicationSession {
     let repaired = false
     if (existing === undefined) {
       await this.#authority([
-        ...admitKeyringAs(principalHex, options.role ?? 'reader', options.scope),
+        ...admitKeyringAs(principalHex, options.role ?? 'reader', options.scope, options.hostHeld),
         { relation: 'member_wrap_key', principalHex, wrapKeyHex: mine },
       ])
     } else if (existing.accountId !== undefined) {
@@ -4579,10 +4645,19 @@ export class LogApplicationSession {
     return this.session.seatSecrets.tend(boxes => this.#mesh?.pushLockboxes(boxes) ?? new Set()).catch(() => undefined)
   }
 
-  /** The groups whose keys this device hands on: all as a courier, and otherwise those of its circles. A circle that is due a new key waits for it. */
+  /** Whether this device hands keys to everybody who may have them. */
+  get #isCourier(): boolean { return this.can('admit') || this.can('deliver_keys') }
+
+  /** To whom this device hands the key of a group: a courier to everybody who may have it, others to what works for their person. */
+  #delivers(at: AuthorityAt, group: string, to: LogMember): boolean {
+    return isCircle(group) || this.#isCourier || worksForPersonOf(at.registers, to.principalHex, this.id)
+  }
+
+  /** The groups whose keys this device hands on (`#delivers`), and those of its circles. A circle that is due a new key waits for it. */
   #groupsToDeliver(at: AuthorityAt): (readonly [string, GroupEpochRegister])[] {
-    const courier = this.can('admit') || this.can('deliver_keys')
-    return [...at.registers.groups].filter(([group]) => (isCircle(group) ? this.holdsGroup(group) && !at.registers.staleGroups.has(group) : courier))
+    const person = at.registers.accounts.get(this.id)
+    const some = this.#isCourier || (person !== undefined && at.registers.worksFor.size > 0 && memberIndex(at.registers).workers.has(accountSubject(person)))
+    return [...at.registers.groups].filter(([group]) => (isCircle(group) ? this.holdsGroup(group) && !at.registers.staleGroups.has(group) : some))
   }
 
   /** The first epoch handed on unasked: whoever comes into a circle reads from then on (`shareCircleHistory` gives the rest). */
@@ -4602,7 +4677,7 @@ export class LogApplicationSession {
     const todo: { group: string; epoch: number; key: Uint8Array; member: LogMember; id: string; hidden: boolean }[] = []
     for (const [group, g] of this.#groupsToDeliver(at)) {
       // A group's keys go only to the members its policy admits
-      const members = this.#recipients(group, NO_ONE, explicitRecipient)
+      const members = this.#recipients(group, NO_ONE, explicitRecipient).filter(m => this.#delivers(at, group, m))
       for (let epoch = this.#firstToDeliver(group, g); epoch <= g.currentEpoch; epoch++) {
         const key = this.session.getGroupKey(group, epoch)
         if (key === null || key.epoch !== epoch) continue
@@ -4621,7 +4696,7 @@ export class LogApplicationSession {
     const held = await this.session.lockboxPresence(todo.map(t => ({ group: t.group, epoch: t.epoch, recipientHex: t.member.principalHex })))
     for (const t of todo) {
       if (!held.has(`${t.group}@${t.epoch}:${t.member.principalHex}`)) {
-        const pseudonym = t.hidden && t.member.capabilities.includes('write') ? createPseudonym() : null
+        const pseudonym = t.hidden && this.session.authority!.writes(t.member.principalHex) ? createPseudonym() : null
         if (pseudonym !== null) {
           const list = pseudonyms.get(`${t.group}@${t.epoch}`) ?? { group: t.group, epoch: t.epoch, hashes: [] }
           list.hashes.push(pseudonym.hash)
@@ -4674,13 +4749,13 @@ export class LogApplicationSession {
     const lockboxes: GroupLockbox[] = []
     const sealed: { group: string; epoch: number; recipientHex: PrincipalId; id: string }[] = []
     for (const [group, g] of this.#groupsToDeliver(at)) {
-      const members = this.#recipients(group).filter(m => linked.has(m.principalHex))
+      const members = this.#recipients(group).filter(m => linked.has(m.principalHex) && this.#delivers(at, group, m))
       for (let epoch = this.#firstToDeliver(group, g); epoch <= g.currentEpoch; epoch++) {
         const key = this.session.getGroupKey(group, epoch)
         if (key === null || key.epoch !== epoch) continue
         const hidden = epoch === g.currentEpoch && (g.pseudonyms.get(epoch)?.size ?? 0) > 0
         for (const m of members) {
-          if (hidden && m.capabilities.includes('write')) continue
+          if (hidden && this.session.authority!.writes(m.principalHex)) continue
           const id = `${group}@${epoch}:${m.principalHex}:${at.registers.wrapKeys.get(m.principalHex)!.slice(0, 16)}`
           if (this.#delivered.has(id) || this.#linkDelivered.has(id)) continue
           lockboxes.push(await sealGroupLockbox({
@@ -4715,7 +4790,7 @@ export class LogApplicationSession {
       syncError: this.#syncError,
       ...(this.#contentPublishError !== null && { contentPublishError: this.#contentPublishError }),
       ...(this.#lastPrefetchError !== null && { lastPrefetchError: this.#lastPrefetchError }),
-      canAuthor: this.session.authority === null || this.isWriter() || (!this.session.authority.latest().registers.banned.has(this.id) && opensWrites(this.session.authority.latest().registers, ANYONE)),
+      canAuthor: this.session.authority === null || this.session.authority.writes(this.id) || (!this.session.authority.latest().registers.banned.has(this.id) && opensWrites(this.session.authority.latest().registers, ANYONE)),
       awaitingKeys: missingKeys.length > 0,
       missingKeys,
       interruptedFolds: [...this.session.interruptedFolds].map(([domain, i]) => ({ domain, ...i })),

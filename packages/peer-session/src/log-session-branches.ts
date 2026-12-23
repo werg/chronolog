@@ -62,7 +62,7 @@ export interface LogSessionBranchesAccess {
   readonly now: () => number
   readonly getGroupKey: LogSession['getGroupKey']
   readonly identity: LogSession['identity']
-  authorityAllowsMe(action: string): boolean
+  mayWriteIn(domain?: string): boolean
   readonly authorityView: LogAuthorityView | null
   readonly privateContentBridge: LogSession['privateContentBridge']
   readonly logId: LogSession['logId']
@@ -222,7 +222,7 @@ export async function openCandidate(session: LogSessionBranchesAccess, domain: s
     ...view(base),
     simulate: async (parts, options = {}) => {
       if (parts.length === 0) throw new Error('SIMULATE_EMPTY')
-      const guest = domainLabel(spec) === 'public' && !session.authorityAllowsMe('write') &&
+      const guest = domainLabel(spec) === 'public' && !session.mayWriteIn(spec.domain) &&
         session.authorityView !== null && opensWrites(session.authorityView.latest().registers)
       const engine = base.clone()
       const { factId, outcomes } = await foldIsolated(session, spec, engine, parts,

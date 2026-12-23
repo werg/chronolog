@@ -2,11 +2,11 @@ import { describe, expect, it } from 'vitest'
 import { evaluateProgram, STANDARD_AUTHORITY_RULES } from '@chronolog/datalog'
 import {
   ANYONE, NEVER, PAGE, SIGNED_IN, STANDARD_AUTHORITY_RULES_REF, STANDARD_ROLES, STANDARD_ROLES_REF, UNNAMED,
-  capabilityProblem, directCohort, directGrant, isSomebody, roleDominates, roleProblem, subjectKind, targetKind, type RoleDefinition,
+  capabilityProblem, directCohort, directGrant, isSomebody, listCohort, roleDominates, roleProblem, subjectKind, targetKind, type RoleDefinition,
 } from './model.js'
 import { AuthorityRulesError, analyzeAuthorityRules, authorityRuleSet } from './rules.js'
 import {
-  NOT_HELD, actsAs, authorityCounters, authorityInputFacts, can, capsOf, cohortUntil, cohortsOf, checkGrant, derivedFromResult, explain, governable, holders,
+  NOT_HELD, actsAs, authorityCounters, authorityInputFacts, can, capsOf, cohortUntil, cohortsOf, checkGrant, derivedFromResult, explain, governable, holders, holdsWithin,
   principal, resetAuthorityCounters, subjectsOf, undominated, type AuthorityState, type Until,
 } from './evaluator.js'
 
@@ -27,6 +27,10 @@ interface Page {
   roles?: readonly RoleDefinition[]
   rules?: string
   agents?: string[]
+  /** What works for somebody: a key or a job, and the person's account (null: nobody answers for it). */
+  worksFor?: Record<string, string | null>
+  /** The private domains of a key group. */
+  keyDomains?: Record<string, string[]>
 }
 
 /** An authority state over `page`, derived by the rule set (the standard one unless `rules`). */
@@ -50,6 +54,8 @@ function stateOf(page: Page): AuthorityState {
   return {
     ...derivedFromResult(result),
     accountOf: d => accounts.get(d),
+    worksFor: s => page.worksFor?.[s],
+    domainsOf: group => page.keyDomains?.[group] ?? [],
     devicesOf: a => [...accounts].filter(([, acct]) => acct === a).map(([d]) => d).sort(),
     keyringScopeOf: d => page.keyrings?.find(([k]) => k === d)?.[1],
     keyringsOf: scope => (page.keyrings ?? []).filter(([, s]) => s === scope).map(([d]) => d).sort(),
@@ -447,5 +453,47 @@ describe('holders, explain, principal and the non-bricking probe', () => {
     expect(governable(stateOf({ grants: [['grp:board', 'owner', PAGE]] }))).toBe(false)
     expect(governable(stateOf({ grants: [['grp:board', 'owner', PAGE]], members: [['grp:board', owner]] }))).toBe(true)
     expect(governable(stateOf({ grants: [[owner, 'owner', PAGE, 100]] }))).toBe(false)
+  })
+})
+
+describe('what works for somebody', () => {
+  const key = pid(6), other = pid(7), GROUP = 'c'.repeat(64)
+  const lentTo = (extra: Page): AuthorityState => stateOf({
+    grants: [['acct:ann', 'writer', PAGE, 100], [key, 'admin', PAGE], ['grp:bots', 'reader', 'topic:chat'], [listCohort('writer', 'home'), 'writer', PAGE], [SIGNED_IN, 'writer', PAGE]],
+    members: [['grp:bots', other]], accounts: [[writer, 'ann']], worksFor: { [key]: 'ann', [other]: 'ann', 'acct:job': 'ann' }, topics: { chat: 'social' }, ...extra,
+  })
+
+  it('holds the lesser of what it was given and what its person holds, until the earlier end', () => {
+    const state = lentTo({})
+    expect([capsOf(state, key, PAGE, 50), capsOf(state, key, PAGE, 101)]).toEqual([['decide', 'read', 'write'], []])
+    expect(capsOf(state, writer, PAGE, 50)).toEqual(['decide', 'read', 'write'])
+    // Through a group too, and only where the group leads
+    expect([can(state, other, 'read', 'topic:chat', 50), can(state, other, 'write', 'topic:chat', 50), can(state, other, 'read', PAGE, 50)]).toEqual([true, false, false])
+    expect(holders(state, 'write', PAGE, 50).principals).toEqual([writer, key].sort())
+    expect(cohortUntil(state, 'job:job', ['read'], PAGE)).toBe(NOT_HELD)
+    expect(cohortUntil(lentTo({ grants: [['acct:ann', 'writer', PAGE, 100], ['acct:job', 'reader', PAGE, 60]] }), 'job:job', ['read'], PAGE)).toBe(60)
+    // A page only such a key governs is governed by nobody
+    expect(governable(stateOf({ grants: [['acct:ann', 'owner', PAGE, 100], [key, 'owner', PAGE]], worksFor: { [key]: 'ann' } }))).toBe(false)
+  })
+
+  it('holds nothing for being signed in or on a list, and nothing once nobody answers for it', () => {
+    const none = lentTo({ grants: [[SIGNED_IN, 'writer', PAGE], [listCohort('writer', 'home'), 'writer', PAGE]] })
+    expect([capsOf(none, writer, PAGE, 50), capsOf(none, key, PAGE, 50)]).toEqual([['decide', 'read', 'write'], []])
+    expect(capsOf(lentTo({ worksFor: { [key]: null } }), key, PAGE, 50)).toEqual([])
+  })
+
+  it('has a key only with all that it opens, and only where its person has it', () => {
+    const page = (domains: string[], more: Page = {}) => lentTo({
+      grants: [['acct:ann', 'writer', PAGE], ...domains.map((d): [string, string, string] => [key, 'reader', `domain:${d}`])], privateDomains: ['team', 'talk'], keyDomains: { [GROUP]: ['team', 'talk'] }, ...more,
+    })
+    const opens = (state: AuthorityState, who = key) => can(state, who, 'read', `keys:${GROUP}`, 50)
+    expect([opens(page(['team'])), opens(page(['team', 'talk']))]).toEqual([false, true])
+    expect(holders(page(['team', 'talk']), 'read', `keys:${GROUP}`, 50).principals).toContain(key)
+    expect(opens(page(['team', 'talk'], { cuts: [`keys:${GROUP}`] }))).toBe(false)
+  })
+
+  it('writes within a domain where it writes a topic of it', () => {
+    const state = lentTo({ grants: [['acct:ann', 'writer', PAGE], [key, 'writer', 'topic:chat']] })
+    expect([holdsWithin(state, key, 'write', 50), holdsWithin(state, key, 'write', 50, 'social'), holdsWithin(state, key, 'write', 50, 'machines'), can(state, key, 'write', PAGE, 50)]).toEqual([true, true, false, false])
   })
 })

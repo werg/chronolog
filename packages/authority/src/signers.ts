@@ -315,10 +315,10 @@ export function signersProblem({ devices, proofs, helpers, by, need }: SignersNo
 }
 
 /**
- * What the log knows a key as now; null: nothing, or it was removed. 'again': a device of somebody who has one of `beside` too. Asked only about a
+ * What the log knows a key as now; null: nothing, or it was removed, or it only works for somebody. 'held': a keyring that the service has too. 'again': a device of somebody who has one of `beside` too. Asked only about a
  * group, where each person counts once.
  */
-export type KeyKind = (key: string, beside?: readonly string[]) => 'device' | 'again' | 'keyring' | 'orders' | null
+export type KeyKind = (key: string, beside?: readonly string[]) => 'device' | 'again' | 'keyring' | 'held' | 'orders' | null
 
 /** The lists after `changes`, or why there are none. */
 function changed(state: SignersState, changes: readonly SignerChange[], kindOf: KeyKind): { readonly signers: SignersNow; readonly lists: Map<string, SignerList>; readonly gone: ReadonlySet<string> } | string {
@@ -338,7 +338,7 @@ function changed(state: SignersState, changes: readonly SignerChange[], kindOf: 
       for (const key of c.remove) if (!leaves(key)) return 'only a signer is removed'
     } else if ('admit' in c) {
       if (c.admit in devices) return 'this device stands already'
-      const kind = kindOf(c.admit), keyring = kind === 'keyring'
+      const kind = kindOf(c.admit), keyring = kind === 'keyring' || kind === 'held'
       if (kind !== 'device' && !keyring) return 'only a device of this log is let in'
       if (keyring && Object.keys(c.lists).some(purpose => purpose !== 'list')) return 'a keyring signs nothing but the list of keys'
       if (!keyring) devices = { ...devices, [c.admit]: since }
@@ -348,7 +348,9 @@ function changed(state: SignersState, changes: readonly SignerChange[], kindOf: 
         d.signers[c.admit] = { weight, until: c.until ?? NO_END, since }
       }
     } else if ('proofs' in c) {
-      ({ proofs, helpers } = c)
+      // With it the service would be one of the owner's three keys, and it counts the days itself
+      if (Object.keys(c.proofs).some(key => kindOf(key) === 'held')) return 'the service has this key too, so it proves nothing'
+      ;({ proofs, helpers } = c)
     } else if ('service' in c) {
       if (c.service in devices || (c.with !== null && kindOf(c.with) !== null)) return 'a service is no device, and orders nothing'
       if (c.service !== by && ![...drafts.values()].some(d => c.service in d.signers)) return 'this service does nothing here'
