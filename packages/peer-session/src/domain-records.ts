@@ -33,9 +33,9 @@ export const DEFAULT_DOMAIN_PRIVACY: DomainPrivacy = Object.freeze({
   disclosure: Object.freeze({ exports: 'none' }),
 })
 
-/** The anchor-quorum binding of a settlement policy (`notaryPolicy`, `committeePolicy` and the default). */
+/** The anchor-quorum binding of a settlement policy (`notaryPolicy`, `committeePolicy` and the default): of a copy, so what its caller does with `policy` later changes no log. */
 export function anchorBinding(policy: SettlementPolicy = DEFAULT_SETTLEMENT): AnchorBinding {
-  return { verifier: 'anchor-quorum', policy }
+  return { verifier: 'anchor-quorum', policy: structuredClone(policy) }
 }
 
 /** The binding of a policy of either kind: a sequence policy's under the verifier of its kind. */

@@ -47,6 +47,7 @@ upgrading **On-Log** pinned standard modules / deterministic-core versions.
 - **A change of rights that no longer counts leaves nothing behind in a fold.** What a device folded is dropped when a change of rights is refused as late, when the authority's history arrives after the fold began, or when another checkpoint takes the place of the one it started from. Two cases were missed, in earlier versions too:
   - A fold still going on at that moment was kept. The device could go on showing, for example, writes as unauthorized that every other device accepts. Where the authority's history or a right checkpoint arrived during the fold, the wrong state stayed, and could turn final and be published as a checkpoint.
   - The fold kept on the device counted refused changes as if they applied. A device closed before it could save again showed the old state after it reopened.
+- **A busy log no longer gets slower the more its signers have signed.** At each entry a device hashed every anchor statement of a domain again for every linked peer, and checked the list of signers again for every entry it held. In a load test at a steady 2 payments a second, the median time until a payment was final grew from 4.1 to 11.4 seconds over four rounds of 40. A statement is now hashed once, when the device takes it, each link looks only at those taken since its last push, and a finality policy is checked once.
 
 ### On-log modules
 
