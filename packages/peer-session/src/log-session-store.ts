@@ -3,7 +3,8 @@ import { KeptParts } from './kept-parts.js'
 import { ownBaseOn, partsNamed, type LogFoldSnapshot } from './log-session-fold-snapshot.js'
 import { ofThisBuild, type StoredGenesis } from './log-session-storage.js'
 import type { DomainLogGenesis, LogCheckpoint, StoredLogEntry } from './log-session-types.js'
-import type { AnchorChainHead, AnchorStatement } from './log-anchors.js'
+import type { HeldSeatSecret } from './seat-secrets.js'
+import type { AnchorStatement, AnchorChainHead } from './log-anchors.js'
 import { AUTHORITY_DOMAIN } from './datalog-authority.js'
 import type { SequenceCertificate } from './settled-sequence.js'
 import type { SettledBatch } from './sequence-runtime.js'
@@ -158,6 +159,7 @@ export interface LoadedSessionState {
   readonly quotaRefusals: readonly StoredQuotaRefusal[]
   readonly disproofs: readonly StoredDisproof[]
   readonly groupKeys: readonly { readonly group: string; readonly epoch: number; readonly key: Uint8Array; readonly pseudonymSeed?: Uint8Array }[]
+  readonly seatSecrets: readonly HeldSeatSecret[]
   /** Builds this device made: build key (`buildKey`) to stored program. */
   readonly builds: ReadonlyMap<string, string>
 }
@@ -544,6 +546,15 @@ export class LogSessionStore {
     this.#del(`k/${seg(group)}/${pad(epoch)}`)
   }
 
+  /** This person's two secrets for the log (`SeatSecrets`). */
+  putSeatSecret(held: HeldSeatSecret): void {
+    this.#put(`ss/${held.digestHex}`, held)
+  }
+
+  deleteSeatSecret(digestHex: string): void {
+    this.#del(`ss/${digestHex}`)
+  }
+
   /** A build this device made (`buildKey` to the stored program). */
   putBuild(key: string, programRef: string): void {
     this.#put(`b/${key}`, programRef)
@@ -616,6 +627,7 @@ export class LogSessionStore {
     const quotaRefusals: StoredQuotaRefusal[] = []
     const disproofs: StoredDisproof[] = []
     const groupKeys: LoadedSessionState['groupKeys'][number][] = []
+    const seatSecrets: HeldSeatSecret[] = []
     const builds = new Map<string, string>()
     const oldParts: string[] = [], partsUntil = pad(Date.now() - MOVE_PARTS_KEPT_MS)
     for await (const e of this.#store.iteratePrefix!(this.#prefix)) {
@@ -652,6 +664,9 @@ export class LogSessionStore {
         case 'k':
           groupKeys.push(value as LoadedSessionState['groupKeys'][number])
           break
+        case 'ss':
+          seatSecrets.push(value as HeldSeatSecret)
+          break
         case 'b':
           if (typeof value === 'string' && /^[0-9a-f]{64}$/u.test(parts[1] ?? '') && /^cas:sha256-[0-9a-f]{64}$/u.test(value)) builds.set(parts[1]!, value)
           break
@@ -670,7 +685,7 @@ export class LogSessionStore {
       return base == null ? undefined : loadAfter(base)
     })
     const domains = new Map(await Promise.all(names.map(async domain => [domain, await this.domainRows(domain, from(domain))] as const)))
-    return { domains, voidEntries, checkpointBases, ownBases, pastCheckpoints, peerCheckpoints, foldSnapshots, serviceCursors, genesis, outbox, quotaRefusals, disproofs, groupKeys, builds }
+    return { domains, voidEntries, checkpointBases, ownBases, pastCheckpoints, peerCheckpoints, foldSnapshots, serviceCursors, genesis, outbox, quotaRefusals, disproofs, groupKeys, seatSecrets, builds }
   }
 }
 

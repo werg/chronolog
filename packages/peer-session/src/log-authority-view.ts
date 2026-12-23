@@ -8,6 +8,7 @@ import type { ReferenceResult } from '@chronolog/datalog'
 import { computeFactId, type GuestStanding, type SignedFact } from '@chronolog/kernel'
 import { bytesToHex, sha256Sync } from '@chronolog/canonical'
 import { logCapabilitiesOf } from '@chronolog/protocol'
+import type { Circles } from './circles.js'
 import { can as canOn, capsOf, PAGE, targetKind, type AuthorityState } from '@chronolog/authority'
 import { domainFactKey,
   AuthorityRegisters,
@@ -119,6 +120,8 @@ export class LogAuthorityView {
   #fold: AuthorityFoldSession | undefined
   readonly #times = new Map<number, AuthorityAt>()
   #version = 0
+  /** A fold that this device could not finish may have left a part of itself in `#fold`: the next one starts again. */
+  #torn = false
   /** Program bodies authority facts carried inline (registry entries, rule sets, hooks), checked against their refs. */
   readonly programs = new ProgramBodies()
 
@@ -147,6 +150,7 @@ export class LogAuthorityView {
 
   /** Start this authority view, which holds no fact up to `base.throughMs`, from a verified checkpoint base; later facts fold on top. */
   installBase(base: AuthorityCheckpointBase): void {
+    const before = { base: this.#base, past: [...this.#past], pastSnapshots: this.#pastSnapshots }
     this.#base = base
     this.#past.clear()
     this.#pastSnapshots = null
@@ -160,7 +164,20 @@ export class LogAuthorityView {
         }
       }
     }
-    this.#refold()
+    this.#orUndo(() => { this.#refold() }, () => {
+      this.#base = before.base
+      this.#pastSnapshots = before.pastSnapshots
+      for (const [id, fact] of before.past) this.#past.set(id, fact)
+    })
+  }
+
+  /** Fold, or leave everything as the last fold had it: a fold throws when this device could not check a signature in it (`HostFaultError`). */
+  #orUndo(fold: () => void, undo: () => void): void {
+    try { fold() } catch (error) {
+      undo()
+      this.#torn = true
+      throw error
+    }
   }
 
   /** Keep facts at or before the base (their signatures checked by the caller) towards its history. */
@@ -215,7 +232,12 @@ export class LogAuthorityView {
       this.#keepInlineBodies(fact)
       fresh.push({ fact, id, t: fact.authorTime ?? 0 })
     }
-    if (fresh.length > 0 && !this.#extend(fresh)) this.#refold()
+    if (fresh.length > 0) {
+      this.#orUndo(() => { if (this.#torn || !this.#extend(fresh)) this.#refold() }, () => {
+        // Not folded, so not held: they are new when they come again
+        for (const { id } of fresh) this.#facts.delete(id)
+      })
+    }
     return fresh.length
   }
 
@@ -233,9 +255,9 @@ export class LogAuthorityView {
     let { registers, evaluation, latestTimeMs } = timeline
     const fold = this.#fold
     const snapshots = new Map(timeline.snapshots)
-    for (const { fact, t } of rows) {
+    for (const { fact, id, t } of rows) {
       latestTimeMs = Math.max(latestTimeMs, t)
-      const result = applyAuthorityFact(rules, registers, evaluation, fact, t, true, fold)
+      const result = applyAuthorityFact(rules, registers, evaluation, fact, t, true, fold, id)
       if (result.ok) {
         registers = result.registers
         if (fold === undefined) evaluation = result.evaluation
@@ -252,8 +274,9 @@ export class LogAuthorityView {
   /** Leave out facts refused as late; returns whether the fold changed. */
   exclude(refused: ReadonlySet<string>): boolean {
     if (refused.size === this.#excluded.size && [...refused].every(id => this.#excluded.has(id))) return false
+    const before = this.#excluded
     this.#excluded = new Set(refused)
-    this.#refold()
+    this.#orUndo(() => { this.#refold() }, () => { this.#excluded = before })
     return true
   }
 
@@ -319,6 +342,7 @@ export class LogAuthorityView {
     ))
     this.#timeline = folded
     this.#fold = folded.fold
+    this.#torn = false
     this.#times.clear()
     this.#version++
   }
@@ -404,29 +428,36 @@ export class LogAuthorityView {
     return out
   }
 
-  /** By evaluation, then by how many rights have ended by the table's time (`expiriesBefore`) and the declared names: declaring one may leave the evaluation as it was. */
-  readonly #grants = new WeakMap<ReferenceResult, Map<string, Readonly<Record<string, readonly string[]>>>>()
+  /**
+   * By evaluation, then by how many rights have ended by the table's time (`expiriesBefore`), and the declared names and the circles it was
+   * made with: these may change and leave the evaluation as it was.
+   */
+  readonly #grants = new WeakMap<ReferenceResult, Map<string, { readonly circles: Circles; readonly table: Readonly<Record<string, readonly string[]>> }>>()
 
   /**
    * Each member's program words at `cutTimeMs` (`LOG_CAPABILITIES`): its capabilities on the page
-   * as actions, the words they grant (`logCapabilitiesOf`), and `agent` for an agent account's devices.
+   * as actions, the words they grant (`logCapabilitiesOf`), `agent` for an agent account's devices, and
+   * each circle it is in by its id.
    */
   grants(cutTimeMs: number): Readonly<Record<string, readonly string[]>> {
     const at = this.atTime(cutTimeMs)
-    const key = `${expiriesBefore(at.registers, at.timeMs)} ${this.declaredCapabilities(cutTimeMs).join()}`
+    const key = `${expiriesBefore(at.registers, at.timeMs)} ${this.declaredCapabilities(cutTimeMs).join()}`, { circles } = at.registers
     let tables = this.#grants.get(at.evaluation)
-    if (tables === undefined) this.#grants.set(at.evaluation, tables = new Map<string, Readonly<Record<string, readonly string[]>>>())
+    if (tables === undefined) this.#grants.set(at.evaluation, tables = new Map<string, { readonly circles: Circles; readonly table: Readonly<Record<string, readonly string[]>> }>())
     const known = tables.get(key)
-    if (known !== undefined) return known
+    if (known?.circles === circles) return known.table
+    const circlesOf = new Map<string, string[]>()
+    for (const [id, circle] of circles) for (const member of circle.keys()) circlesOf.set(member, [...(circlesOf.get(member) ?? []), id])
     const table: Record<string, string[]> = {}
     const principals = authorityPrincipals(at.registers)
     for (const p of [...principals].sort()) {
       const subject = deviceSubjectOf(p)
       const caps = wordsOf(capsOf(at.state, subject, PAGE, at.timeMs), at.state.accountOf(subject), at.registers.capabilities)
+      if (caps.includes('read')) caps.push(...(circlesOf.get(subject.slice(4)) ?? []))
       if (caps.length > 0) table[p] = caps
     }
     Object.freeze(table)
-    tables.set(key, table)
+    tables.set(key, { circles, table })
     return table
   }
 

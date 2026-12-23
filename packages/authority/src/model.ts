@@ -38,6 +38,11 @@ export const NEVER = Number.MAX_SAFE_INTEGER
 export const ANYONE = '@anyone'
 /** Any device signed in as an attested account. */
 export const SIGNED_IN = '@signed-in'
+/**
+ * The cohort of accounts that the page does not name: what `@signed-in` is granted on the page is
+ * theirs only. No fact can name it.
+ */
+export const UNNAMED = '@unnamed'
 
 export type SubjectKind = 'device' | 'account' | 'pseudonym' | 'group' | 'anyone' | 'signed-in' | 'org' | 'keyring'
 
@@ -77,6 +82,31 @@ export function subjectKind(subject: unknown): SubjectKind | null {
 export function isUnboundedSubject(subject: string): boolean {
   const kind = subjectKind(subject)
   return kind === 'anyone' || kind === 'signed-in' || kind === 'org'
+}
+
+/**
+ * The cohort of everybody who was granted `role` on `target` directly: a person or key with a grant
+ * of its own is a member of it, until the grant ends. So rights are held by cohorts only (sets, groups
+ * and these), and a change of a role, a cut or a group is no change of its members. No subject: no
+ * fact can name one.
+ */
+export const directCohort = (role: string, target: string): string => `direct:${role}@${target}`
+/** The role and target of a direct cohort, or null when `cohort` is none. */
+export function directGrant(cohort: string): { readonly role: string; readonly target: string } | null {
+  const at = cohort.indexOf('@')
+  return cohort.startsWith('direct:') && at > 0 ? { role: cohort.slice(7, at), target: cohort.slice(at + 1) } : null
+}
+/**
+ * The cohort of everybody whom the list imported as `alias` gives `role` (the list's word for it). What
+ * that gives here is a grant to the cohort, so another rule for the list, or one gone stale, changes nobody in it.
+ */
+export const listCohort = (role: string, alias: string): string => `list:${role}@${alias}`
+/** Whether people are in `cohort` by a grant of their own or a list's (`directCohort`, `listCohort`), not in a set that facts name. */
+export const isOwnCohort = (cohort: string): boolean => /^(?:direct|list):/u.test(cohort)
+/** Whether grants to `subject` are to somebody, and not to a set of people: a device's key, or an account. */
+export function isSomebody(subject: string): boolean {
+  const kind = subjectKind(subject)
+  return kind === 'device' || kind === 'account' || kind === 'pseudonym'
 }
 
 /** Groups nest at most this deep (a member's chain of groups), and never in a cycle. */

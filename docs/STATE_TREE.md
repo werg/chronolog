@@ -390,10 +390,20 @@ Every hash is standard BLAKE3 `keyed_hash(key, input)` with 32 bytes of output, 
 | `salt` | secret ‖ digest | 64 | `7a78aba08534ffee4df5d56aa8efb68f8dcea7334628e560af4876970dd7e94c` |
 | `blind` | salt ‖ digest | 64 | `d470e2fa242586636b8da1197755aedb4a7539a1d574f248a990ab8fc85b0c7e` |
 | `edit-keys` | the keys of an edit (§8.8) | any | `7deff59390fad764f5220f868d1cb4b44df7312bd840268821ca87068d74254f` |
-| `commitment` | an unnamed member's secret | 32 | `156a3ca03a9aec11ec0421a8df0239ffa4ca6dc5df5639b534d84441893ed536` |
-| `tag` | that secret ‖ hash of the log and the purpose | 64 | `6a4fbd7cc0051aa777563e8562a042052edb1ba4ecf3f88ad4fac803b7d1b4ed` |
+| `seat-seed` | id of the fact that wrote the seat ‖ its number (4 bytes) | 36 | `f8ce3222b65817dabc16b597b860ba274d6d961b202be365d0b0b40defeebc0b` |
+| `seat-salt` | seed ‖ number of the slot (4 bytes) | 36 | `da7bfd58454e4b87070fd31abc166ffdf85767aab492176887298f2e16f2bd8e` |
+| `seat-device` | salt ‖ key id | 64 | `fead92e8be452e5dd2d9612b8d84d6a73c40bf124e0d47c56fdd3c33a601ad02` |
+| `seat-cohort` | salt ‖ number of the cohort ‖ its end in minutes, 4 bytes each | 40 | `756e3634955f824fe4484a4ff9e5eff7e7d0d5a758bc97afc5945fa1dccb495e` |
+| `seat-empty` | salt | 32 | `c5c2e2c43711d5c49c3f161d1c4908ab4e2d651ad5c7f007323907822a908e30` |
+| `seat-inner` | two slots, or two of these | 64 | `e7347d83f35c4c085ceae21fdf4ba53fed4cda9d0dce932d9673bcb32b708586` |
+| `seat-self` | the record of a member without a name | 64 | `8b4dbe8a486a3a62f43a489e68c954ca897dbe9ef1dbe99652c107a84070731c` |
+| `commitment` | `changing` ‖ `lasting` of a member's two secrets | 64 | `156a3ca03a9aec11ec0421a8df0239ffa4ca6dc5df5639b534d84441893ed536` |
+| `changing` | the secret that changes when a device leaves | 32 | `36938ab6b9b03f76351e5dab5afe3f784ae02181fc0b7181ed3cc23b4f58d892` |
+| `lasting` | the secret that stays | 32 | `09929f622abff5bf0add5c7fcbb13a43afc457df4cff4182dda2a9000c63f839` |
+| `vacant` | what stood in the seat before ‖ id of the fact | 64 | `f6642a14dab601a15ccd6f82c6b5bf61112d3f80b94f41077d5cd2e74e2dfca4` |
+| `tag` | a member's secret ‖ first 28 bytes of the hash of the log and the purpose ‖ number of the seat (4 bytes) | 64 | `6a4fbd7cc0051aa777563e8562a042052edb1ba4ecf3f88ad4fac803b7d1b4ed` |
 
-The last two are no part of the tree ([Between a log and Namlu's Postgres, §3](LOGS_AND_POSTGRES.md)). `EMPTY` is 32 zeros and no hash.
+The last twelve are no part of the tree: they make what stands in a seat ([Rights, §2.10](AUTHORITY_MODEL.md)). A seat's inputs are filled with zeros up to 64 bytes. `EMPTY` is 32 zeros and no hash.
 
 ### 8.2 Steps and places
 

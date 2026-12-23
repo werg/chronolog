@@ -1,4 +1,5 @@
 import type { SigningPrivateKey } from './primitives.js'
+import { throwHostFault } from './errors.js'
 import { signMLDSA65 } from './primitives.js'
 import { bytesToHex, hexToBytes, sha256Sync, utf8 } from '@chronolog/canonical'
 import { canonicalJson, type JsonValue } from './json.js'
@@ -87,14 +88,17 @@ export async function signClaim<K extends ClaimKind>(
   return signed
 }
 
-/** Verify a claim's signature (and kind, when given). Never throws. */
+/** Verify a claim's signature (and kind, when given). Throws only when this device could not check it (`HostFaultError`). */
 export function verifyClaim(claim: SignedClaim, kind?: ClaimKind): claim is SignedClaim {
   try {
     if (claim === null || typeof claim !== 'object') return false
     if (kind !== undefined && claim.payload.kind !== kind) return false
     if (typeof claim.signer !== 'string' || !SIGNING_KEY_HEX.test(claim.signer) || typeof claim.signature !== 'string' || !SIGNATURE_HEX.test(claim.signature)) return false
     return verifyMLDSA65Sync(hexToBytes(claim.signer), utf8(canonicalClaimMessage(claim.payload)), hexToBytes(claim.signature))
-  } catch { return false }
+  } catch (error) {
+    throwHostFault(error)
+    return false
+  }
 }
 
 /**

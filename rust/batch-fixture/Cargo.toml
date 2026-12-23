@@ -1,0 +1,22 @@
+[package]
+name = "chronolog-batch-fixture"
+version = "0.1.0"
+edition = "2021"
+publish = false
+license = "MIT"
+description = "A batch program for the tests of its host: balances in a tree of its own, and every way a program can misbehave"
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+blake3 = { version = "=1.8.9", default-features = false }
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true
+
+[workspace]

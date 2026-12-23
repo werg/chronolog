@@ -174,7 +174,7 @@ async function removedBetween(domain: Domain, covered = true) {
   if (covered) expect(await l.own.publishCheckpoint(domain)).toHaveLength(1)
   for (const what of ['x', 'y', 'z']) { l.step(); await l.write(m, domain, what) }
   await l.settle()
-  await l.own.removeMember(member.publicKeyHex)
+  await l.own.removeDevice(member.publicKeyHex)
   await l.settle()
   expect(await l.publishAuthority(l.own, l.owner)).toBe(true)
   return { ...l, member, admin }
@@ -323,7 +323,7 @@ describe('an authority checkpoint newer than a domain\'s', () => {
     await l.own.publishCheckpoint('a')
     for (const what of ['x', 'y']) { l.step(); await l.write(m, 'a', what); await l.write(l.own, 'b', what) }
     await l.settle()
-    await l.own.removeMember(who.publicKeyHex)
+    await l.own.removeDevice(who.publicKeyHex)
     await l.settle()
     l.step()
     await l.write(l.own, 'a', 'z')
@@ -618,7 +618,7 @@ describe('random writes, authority changes and checkpoints', () => {
         await l.write(app ?? l.own, d, `w${n++}`)
         trace.push(`${app === undefined ? 'owner' : name} writes w${n - 1} in ${d}`)
       } else if (roll < 0.52) {
-        if (joined) await l.own.removeMember(who.publicKeyHex)
+        if (joined) await l.own.removeDevice(who.publicKeyHex)
         else {
           if (sessions.has(who)) await l.own.admitMember({ principalHex: who.publicKeyHex, role: 'helper' })
           else sessions.set(who, await l.admit(who, 'helper'))

@@ -411,7 +411,7 @@ Two registries live in the authority domain as `registry_entry` facts: `name -> 
   interpreter by registry name (default `quickjs`), which its domain must list. The fold resolves
   the name at the fact's position and pins the binding to that ref (`BindRegister.interpreter`,
   `interpreterRef`), so a later rotation of the entry moves no binding. The ref is part of the
-  program hash (`bindingProgramHash`, `chronolog/bind/v2`): changing only the interpreter is a
+  program hash (`bindingProgramHash`, `chronolog/bind/v3`): changing only the interpreter is a
   program change, which takes a `rebind` and moves the revision. The identical-`bind` and no-op
   `rebind` checks compare the hash under the resolved ref. A bind of a bound topic is refused as
   existing (`AUTHORITY_BIND_EXISTS`), and a stale rebind as stale (`AUTHORITY_REBIND_STALE`), before

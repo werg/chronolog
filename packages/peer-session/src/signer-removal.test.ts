@@ -55,7 +55,7 @@ describe('a signer removed or demoted closes what it signed for', () => {
   it.each([['admin', 'removed'], ['owner', 'removed'], ['admin', 'demoted']] as const)('two sign, and one (%s) is %s: its device, still online, seals the time up to that, and signs no more', async (role, how) => {
     const p = await shared(role), { A, B } = p
     const before = await p.write(A)
-    if (how === 'removed') await A.removeMember(p.b.publicKeyHex)
+    if (how === 'removed') await A.removeDevice(p.b.publicKeyHex)
     else await A.revokeGrant({ subject: deviceSubjectOf(p.b.publicKeyHex), role })
     await A.caughtUp()
     p.clock.t += 5
@@ -87,7 +87,7 @@ describe('owners and administrators sign, and a service breaks their ties (`shar
     await p.settle(A, B)
     const before = await p.write(A)
     if (how === 'gone earlier') { await p.settle(A); expect(p.statusOf(A, before)).toEqual(['final']) }
-    await A.removeMember(p.b.publicKeyHex)
+    await A.removeDevice(p.b.publicKeyHex)
     await A.caughtUp()
     p.clock.t += 5
     const after = await p.write(A)
@@ -122,7 +122,7 @@ describe('owners and administrators sign, and a service breaks their ties (`shar
     await p.settle(B)
     await B.admitMember({ principalHex: c.publicKeyHex, role: 'writer' })
     await p.settle(B)
-    await B.removeMember(c.publicKeyHex)
+    await B.removeDevice(c.publicKeyHex)
     const two = await p.write(B)
     await p.settle(B)
     expect(p.statusOf(B, one, two)).toEqual(['final', 'final'])
@@ -135,7 +135,7 @@ describe('owners and administrators sign, and a service breaks their ties (`shar
     await p.settle(A, B)
     const C = await p.open(c)
     await p.settle(A, B, C)
-    await Promise.allSettled([B.removeMember(c.publicKeyHex), C.removeMember(p.b.publicKeyHex)])
+    await Promise.allSettled([B.removeDevice(c.publicKeyHex), C.removeDevice(p.b.publicKeyHex)])
     p.clock.t += 5
     await p.settle(B, C)
     await p.settle(B, C)
@@ -196,7 +196,7 @@ describe('owners and administrators sign, and a service breaks their ties (`shar
     await p.settle(A, p.B)
     const cut = A.session.finality('app').finalThroughMs!
     p.signing.service = false
-    await A.removeMember(p.b.publicKeyHex)
+    await A.removeDevice(p.b.publicKeyHex)
     await A.caughtUp()
     p.clock.t += 2 * SLACK
     for (const domain of [AUTHORITY_DOMAIN, 'app']) await p.host.putAnchors(p.genesis.logId, [await signs(p, p.b, domain, p.clock.t), await signs(p, p.service, domain, p.clock.t)])
@@ -205,7 +205,7 @@ describe('owners and administrators sign, and a service breaks their ties (`shar
     expect(p.statusOf(A, settled)).toEqual(['final'])
     expect(A.session.finality('app').finalThroughMs).toBeGreaterThanOrEqual(cut)
     p.signing.service = true
-    await A.removeMember(p.b.publicKeyHex)
+    await A.removeDevice(p.b.publicKeyHex)
     const after = await p.write(A)
     await p.settle(A)
     expect(roleOf(A, p.b.publicKeyHex)).toBeNull()

@@ -288,7 +288,7 @@ describe('the peer mesh of a page log', () => {
     // Links nobody wants linger a minute here: only the removal can close this one
     const page = await meshPage(3, { lingerMs: 60_000 })
     await expect.poll(() => page.network.links(), { timeout: 30_000, interval: 100 }).toEqual(['0|1', '0|2', '1|2'])
-    await page.apps[0]!.removeMember(page.identities[2]!.publicKeyHex)
+    await page.apps[0]!.removeDevice(page.identities[2]!.publicKeyHex)
     await page.apps[1]!.sync()
     expect(page.apps[0]!.isReader(page.identities[2]!.publicKeyHex)).toBe(false)
     expect(page.apps[1]!.isReader(page.identities[2]!.publicKeyHex)).toBe(false)

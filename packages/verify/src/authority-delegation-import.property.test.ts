@@ -10,23 +10,23 @@
  *   - a tampered import is refused when it completes and leaves the held grants as they were, and
  *     its staging never spoils another author's later import of the same cut;
  *   - an earlier cut is refused;
- *   - the authority index mutates to the root a whole build gives, and the stored register rows
+ *   - the root of the authority state is that of a whole build, and the stored register rows
  *     (one per grant and staged change) read back to the same imports.
  */
 import { beforeAll, describe, expect, it } from 'vitest'
 import * as fc from 'fast-check'
 import { bytesToHex, sha256Sync, utf8 } from '@chronolog/canonical'
-import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
 import {
+  genesisSigners,
   STANDARD_AUTHORITY_RULES_REF,
   STANDARD_ROLES_REF,
   AuthorityRegisters,
   admitAs,
   capable,
-  RegisterRowOrder,
+  AuthorityRoots,
+  authorityRoot,
   applyAuthorityFact,
   chunkDelegationChanges,
-  commitAuthorityIndex,
   createAuthorityFact,
   createLog,
   createLogIdentity,
@@ -45,14 +45,13 @@ import {
   registersFromRows,
   type AuthorityAssertion,
   type AuthorityGenesis,
-  type AuthorityIndexState,
   type DelegationGrant,
   type DelegationViewChanges,
   type DomainLogGenesis,
   type ImportRegister,
   type PublishedExportView,
   type SourceGenesis,
-  type StoredRegisterRow,
+  type RegisterRow,
 } from '@chronolog/peer-session'
 
 const sha = (s: string): string => bytesToHex(sha256Sync(utf8(s)))
@@ -102,28 +101,24 @@ beforeAll(async () => {
 }, 120_000)
 
 const genesis: AuthorityGenesis = {
-  logId: LOG, creatorPublicKeyHex: owner.publicKeyHex, creatorAccountId: 'acct:owner',
+  logId: LOG, creatorPublicKeyHex: owner.publicKeyHex, signers: genesisSigners(owner.publicKeyHex), creatorAccountId: 'acct:owner',
   authorityRules: STANDARD_AUTHORITY_RULES_REF, roles: STANDARD_ROLES_REF,
   grants: [{ subject: '@signed-in', role: 'writer', target: 'page' }], trustedIssuers: [], maxAttestationSkewMs: 300_000,
 }
 
-/** One page log, and its registers as stored rows (as a service keeps them) and its authority index. */
+/** One page log, and its registers as stored rows (as a service keeps them). */
 class Page {
   regs = AuthorityRegisters.initial(genesis)
-  readonly order = new RegisterRowOrder()
-  readonly rows = new Map<string, StoredRegisterRow>()
-  readonly cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
-  index: AuthorityIndexState | null = null
+  readonly rows = new Map<string, RegisterRow>()
 
   constructor() {
     this.#save(null)
   }
 
   #save(prev: AuthorityRegisters | null): void {
-    for (const stored of this.order.place(this.regs, registerRowChanges(prev, this.regs))) {
-      const path = registerRowPath(stored.row)
-      if (stored.row.value === undefined) this.rows.delete(path)
-      else this.rows.set(path, stored)
+    for (const row of registerRowChanges(prev, this.regs)) {
+      if (row.value === undefined) this.rows.delete(registerRowPath(row))
+      else this.rows.set(registerRowPath(row), row)
     }
   }
 
@@ -256,19 +251,19 @@ describe('incremental delegation imports (Layer 3)', () => {
         }
       }
 
-      // The stored rows read back to the same imports, and the index root is a whole build's
-      const rows = [...page.rows.entries()].map(([path, stored]) => ({ ...stored, row: registerRowAt(path, stored.row.value) }))
+      // The stored rows read back to the same imports, and the root made from the first state is a whole build's
+      const rows = [...page.rows.entries()].map(([path, row]) => registerRowAt(path, row.value))
       const loaded = registersFromRows(rows)
       const same = (r: AuthorityRegisters) => [...r.imports].map(([alias, imp]) => ({
         ...imp, grants: sortedGrants(imp.grants),
         staged: imp.staged === undefined ? null : { ...imp.staged, changes: [...imp.staged.changes].sort(([a], [b]) => (a < b ? -1 : 1)) }, alias,
       }))
       expect(same(loaded)).toEqual(same(page.regs))
-      const evaluation = evaluateAuthority(genesis, page.regs)
-      const whole = await commitAuthorityIndex(page.cas, null, page.regs, evaluation)
-      expect((await commitAuthorityIndex(page.cas, null, loaded, evaluateAuthority(genesis, loaded))).root).toBe(whole.root)
-      const start = await commitAuthorityIndex(page.cas, null, AuthorityRegisters.initial(genesis), evaluateAuthority(genesis, AuthorityRegisters.initial(genesis)))
-      expect((await commitAuthorityIndex(page.cas, start, page.regs, evaluation)).root).toBe(whole.root)
+      expect(authorityRoot(loaded)).toBe(authorityRoot(page.regs))
+      const roots = new AuthorityRoots()
+      roots.rootOf(AuthorityRegisters.initial(genesis))
+      expect(roots.rootOf(page.regs)).toBe(authorityRoot(page.regs))
+      roots.close()
     }), { numRuns: 15 })
   }, 300_000)
 

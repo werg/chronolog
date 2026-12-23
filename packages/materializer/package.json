@@ -34,6 +34,8 @@
     "./protocol-artifacts": "./src/protocol-artifacts.generated.ts",
     "./reducer-types": "./src/reducer-types.ts",
     "./pinned-wasm": "./src/pinned-wasm.ts",
+    "./batch-program": "./src/batch-program.ts",
+    "./state-node": "./src/state-node.ts",
     "./page-sequence-proof": "./src/page-sequence-proof.ts",
     "./fuel": "./src/fuel.ts",
     "./sqlite-driver": "./src/sqlite-driver.ts",

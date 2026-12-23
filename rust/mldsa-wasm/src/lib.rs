@@ -16,11 +16,22 @@
 //!
 //! µ = SHAKE256(tr ‖ 0 ‖ |ctx| ‖ ctx ‖ M, 64) with tr = SHAKE256(pk, 64), as FIPS 204 Algorithm 2/3
 //! compute it. Expanded signing keys (by seed) and verifying keys with their expanded matrix (by
-//! encoded key) are kept in small LRU caches; evicted and forgotten signing keys are zeroized, and the
-//! seed and randomness are wiped from the IO region as soon as they are read.
+//! encoded key) are kept in a fixed number of places, the longest unused giving way; evicted and
+//! forgotten signing keys are zeroized, and the seed and randomness are wiped from the IO region as
+//! soon as they are read.
+//!
+//! There is no allocator, and the memory has its full size from the start (`tools/build-mldsa-wasm.mjs`).
+//! So a device that is short of memory cannot instantiate the module, and never fails in the middle of a
+//! check: a trap in here comes from the input, or from what earlier calls left behind.
+#![cfg_attr(target_arch = "wasm32", no_std)]
 #![allow(clippy::missing_safety_doc)]
 
-use core::cell::RefCell;
+#[cfg(target_arch = "wasm32")]
+#[panic_handler]
+fn panic(_: &core::panic::PanicInfo) -> ! {
+    core::arch::wasm32::unreachable()
+}
+
 use core::convert::Infallible;
 use hybrid_array::{sizes::U64, Array};
 use ml_dsa::{
@@ -81,7 +92,7 @@ impl Drop for Signer {
     }
 }
 struct Verifier {
-    encoded: Box<[u8; PUBLIC_KEY_BYTES]>,
+    encoded: [u8; PUBLIC_KEY_BYTES],
     key: VerifyingKey<MlDsa65>,
     tr: [u8; 64],
 }
@@ -90,13 +101,61 @@ enum Pending {
     Sign { signer: usize, mu: Shake256 },
     Verify { verifier: usize, mu: Shake256 },
 }
+
+/// A fixed number of keys, each with the time of its last use.
+struct Kept<T, const N: usize> {
+    places: [Option<T>; N],
+    used: [u32; N],
+    now: u32,
+}
+impl<T, const N: usize> Kept<T, N> {
+    const EMPTY: Self = Kept { places: [const { None }; N], used: [0; N], now: 0 };
+
+    /// The place of the key that `is` finds, or of the one that `make` makes instead of the longest unused.
+    fn place(&mut self, is: impl Fn(&T) -> bool, make: impl FnOnce() -> T) -> usize {
+        if self.now == u32::MAX {
+            // Start the clock again: the order is lost once in four billion uses, and nothing else
+            (self.now, self.used) = (0, [0; N]);
+        }
+        self.now += 1;
+        let at = match self.places.iter().position(|p| p.as_ref().is_some_and(&is)) {
+            Some(at) => at,
+            None => {
+                let at = (0..N).min_by_key(|&i| self.used[i]).unwrap_or(0);
+                // The old one first, so that a signing key is wiped where it lies
+                self.places[at] = None;
+                self.places[at] = Some(make());
+                at
+            }
+        };
+        self.used[at] = self.now;
+        at
+    }
+    fn get(&self, at: usize) -> &T {
+        self.places[at].as_ref().expect("a place in use")
+    }
+    fn forget(&mut self, is: impl Fn(&T) -> bool) {
+        for (place, used) in self.places.iter_mut().zip(&mut self.used) {
+            if place.as_ref().is_some_and(&is) {
+                (*place, *used) = (None, 0);
+            }
+        }
+    }
+}
+
 struct State {
-    signers: Vec<Signer>,
-    verifiers: Vec<Verifier>,
+    signers: Kept<Signer, SIGNERS>,
+    verifiers: Kept<Verifier, VERIFIERS>,
     pending: Pending,
 }
-thread_local! {
-    static STATE: RefCell<State> = const { RefCell::new(State { signers: Vec::new(), verifiers: Vec::new(), pending: Pending::Idle }) };
+static mut STATE: State = State {
+    signers: Kept::EMPTY,
+    verifiers: Kept::EMPTY,
+    pending: Pending::Idle,
+};
+fn state() -> &'static mut State {
+    // As with `io`: single-threaded, one call at a time, and each export takes it once
+    unsafe { &mut *core::ptr::addr_of_mut!(STATE) }
 }
 
 fn tr_of(encoded: &[u8]) -> [u8; 64] {
@@ -121,53 +180,42 @@ fn finish_mu(h: Shake256) -> B64 {
     mu
 }
 
-/// The signer for the seed at SEED (cached, most recent first); wipes SEED.
+/// The place of the signer for the seed at SEED; wipes SEED.
 fn signer(state: &mut State) -> usize {
     let buf = io();
     let mut seed = [0u8; 32];
     seed.copy_from_slice(&buf[SEED..SEED + 32]);
     buf[SEED..SEED + 32].zeroize();
-    let found = state.signers.iter().position(|s| s.seed == seed);
-    let entry = match found {
-        Some(i) => state.signers.remove(i),
-        None => {
+    let at = state.signers.place(
+        |s| s.seed == seed,
+        || {
             expanded();
             let key = SigningKey::<MlDsa65>::from_seed(&Seed::from(seed));
             let tr = tr_of(&key.verifying_key().encode());
             Signer { seed, key, tr }
-        }
-    };
+        },
+    );
     seed.zeroize();
-    state.signers.insert(0, entry);
-    state.signers.truncate(SIGNERS);
-    0
+    at
 }
 
-/// The verifier for the key at PUB (cached, most recent first).
+/// The place of the verifier for the key at PUB.
 fn verifier(state: &mut State) -> usize {
-    let buf = io();
-    let encoded = &buf[PUB..PUB + PUBLIC_KEY_BYTES];
-    let found = state
-        .verifiers
-        .iter()
-        .position(|v| v.encoded[..32] == encoded[..32] && v.encoded[..] == encoded[..]);
-    let entry = match found {
-        Some(i) => state.verifiers.remove(i),
-        None => {
+    let encoded = &io()[PUB..PUB + PUBLIC_KEY_BYTES];
+    state.verifiers.place(
+        |v| v.encoded[..] == *encoded,
+        || {
             expanded();
             let enc = EncodedVerifyingKey::<MlDsa65>::try_from(encoded).expect("fixed length");
-            let mut boxed = Box::new([0u8; PUBLIC_KEY_BYTES]);
-            boxed.copy_from_slice(encoded);
+            let mut kept = [0u8; PUBLIC_KEY_BYTES];
+            kept.copy_from_slice(encoded);
             Verifier {
-                tr: tr_of(encoded),
+                encoded: kept,
                 key: VerifyingKey::decode(&enc),
-                encoded: boxed,
+                tr: tr_of(encoded),
             }
-        }
-    };
-    state.verifiers.insert(0, entry);
-    state.verifiers.truncate(VERIFIERS);
-    0
+        },
+    )
 }
 
 fn decoded_signature() -> Option<Signature<MlDsa65>> {
@@ -234,13 +282,11 @@ pub extern "C" fn sign_begin(ctx_len: u32) -> u32 {
         io()[SEED..SEED + 32].zeroize();
         return 0;
     }
-    STATE.with(|s| {
-        let mut s = s.borrow_mut();
-        let i = signer(&mut s);
-        let mu = mu_hasher(&s.signers[i].tr, &io()[CTX..CTX + ctx_len as usize]);
-        s.pending = Pending::Sign { signer: i, mu };
-        1
-    })
+    let s = state();
+    let i = signer(s);
+    let mu = mu_hasher(&s.signers.get(i).tr, &io()[CTX..CTX + ctx_len as usize]);
+    s.pending = Pending::Sign { signer: i, mu };
+    1
 }
 
 /// Absorb chunk[..len] into the pending operation's message. Returns 0 with nothing pending.
@@ -249,13 +295,13 @@ pub extern "C" fn absorb(len: u32) -> u32 {
     if len as usize > CHUNK_BYTES {
         return 0;
     }
-    STATE.with(|s| match &mut s.borrow_mut().pending {
+    match &mut state().pending {
         Pending::Sign { mu, .. } | Pending::Verify { mu, .. } => {
             mu.update(&chunk()[..len as usize]);
             1
         }
         Pending::Idle => 0,
-    })
+    }
 }
 
 /// Finish signing with the randomness at RND: the signature goes to OUT[..3309]. Returns 1, or 0 when no signing is pending.
@@ -265,24 +311,19 @@ pub extern "C" fn sign_end() -> u32 {
     let mut rnd = HostRandomness([0u8; 32]);
     rnd.0.copy_from_slice(&buf[RND..RND + 32]);
     buf[RND..RND + 32].zeroize();
-    STATE.with(|s| {
-        let mut s = s.borrow_mut();
-        let Pending::Sign { signer, mu } = core::mem::replace(&mut s.pending, Pending::Idle) else {
-            return 0;
-        };
-        let mu = finish_mu(mu);
-        match s.signers[signer]
-            .key
-            .expanded_key()
-            .sign_mu_randomized(&mu, &mut rnd)
-        {
-            Ok(sig) => {
-                buf[OUT..OUT + SIGNATURE_BYTES].copy_from_slice(&sig.encode());
-                1
-            }
-            Err(_) => 0,
+    let s = state();
+    let Pending::Sign { signer, mu } = core::mem::replace(&mut s.pending, Pending::Idle) else {
+        return 0;
+    };
+    let mu = finish_mu(mu);
+    let key = s.signers.get(signer).key.expanded_key();
+    match key.sign_mu_randomized(&mu, &mut rnd) {
+        Ok(sig) => {
+            buf[OUT..OUT + SIGNATURE_BYTES].copy_from_slice(&sig.encode());
+            1
         }
-    })
+        Err(_) => 0,
+    }
 }
 
 /// Start verifying under the key at PUB and the context CTX[..ctx_len]. Returns 0 for a context over 255 bytes.
@@ -291,57 +332,48 @@ pub extern "C" fn verify_begin(ctx_len: u32) -> u32 {
     if ctx_len > 255 {
         return 0;
     }
-    STATE.with(|s| {
-        let mut s = s.borrow_mut();
-        let i = verifier(&mut s);
-        let mu = mu_hasher(&s.verifiers[i].tr, &io()[CTX..CTX + ctx_len as usize]);
-        s.pending = Pending::Verify { verifier: i, mu };
-        1
-    })
+    let s = state();
+    let i = verifier(s);
+    let mu = mu_hasher(&s.verifiers.get(i).tr, &io()[CTX..CTX + ctx_len as usize]);
+    s.pending = Pending::Verify { verifier: i, mu };
+    1
 }
 
 /// Finish verifying the signature at SIG: 1 accepted, 0 refused (malformed included).
 #[no_mangle]
 pub extern "C" fn verify_end() -> u32 {
-    STATE.with(|s| {
-        let mut s = s.borrow_mut();
-        let Pending::Verify { verifier, mu } = core::mem::replace(&mut s.pending, Pending::Idle)
-        else {
-            return 0;
-        };
-        let mu = finish_mu(mu);
-        match decoded_signature() {
-            Some(sig) => s.verifiers[verifier].key.verify_mu(&mu, &sig) as u32,
-            None => 0,
-        }
-    })
+    let s = state();
+    let Pending::Verify { verifier, mu } = core::mem::replace(&mut s.pending, Pending::Idle) else {
+        return 0;
+    };
+    let mu = finish_mu(mu);
+    match decoded_signature() {
+        Some(sig) => s.verifiers.get(verifier).key.verify_mu(&mu, &sig) as u32,
+        None => 0,
+    }
 }
 
 /// Verify the signature at SIG over the µ at MU under the key at PUB: 1 accepted, 0 refused.
 #[no_mangle]
 pub extern "C" fn verify_mu() -> u32 {
-    STATE.with(|s| {
-        let mut s = s.borrow_mut();
-        s.pending = Pending::Idle;
-        let i = verifier(&mut s);
-        let mut mu = B64::default();
-        mu.copy_from_slice(&io()[MU..MU + 64]);
-        match decoded_signature() {
-            Some(sig) => s.verifiers[i].key.verify_mu(&mu, &sig) as u32,
-            None => 0,
-        }
-    })
+    let s = state();
+    s.pending = Pending::Idle;
+    let i = verifier(s);
+    let mut mu = B64::default();
+    mu.copy_from_slice(&io()[MU..MU + 64]);
+    match decoded_signature() {
+        Some(sig) => s.verifiers.get(i).key.verify_mu(&mu, &sig) as u32,
+        None => 0,
+    }
 }
 
 /// Drop the cached signing key of the seed at SEED (zeroized), when there is one; wipes SEED.
 #[no_mangle]
 pub extern "C" fn forget_signer() {
     let buf = io();
-    STATE.with(|s| {
-        let mut s = s.borrow_mut();
-        s.pending = Pending::Idle;
-        s.signers.retain(|k| k.seed[..] != buf[SEED..SEED + 32]);
-    });
+    let s = state();
+    s.pending = Pending::Idle;
+    s.signers.forget(|k| k.seed[..] == buf[SEED..SEED + 32]);
     buf[SEED..SEED + 32].zeroize();
 }
 
@@ -354,11 +386,9 @@ pub extern "C" fn key_expansions() -> u32 {
 /// Drop every cached key (signing keys are zeroized) and any pending operation.
 #[no_mangle]
 pub extern "C" fn forget() {
-    STATE.with(|s| {
-        let mut s = s.borrow_mut();
-        s.pending = Pending::Idle;
-        s.signers.clear();
-        s.verifiers.clear();
-    });
+    let s = state();
+    s.pending = Pending::Idle;
+    s.signers.forget(|_| true);
+    s.verifiers.forget(|_| true);
     io().zeroize();
 }

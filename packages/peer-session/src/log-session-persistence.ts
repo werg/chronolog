@@ -1,5 +1,6 @@
 import { LOG_CHECKPOINT_FORMAT, type LogCheckpointBase, sameCheckpointBase } from './log-session-checkpoint-format.js'
 import type { StoredLogEntry } from './log-session-types.js'
+import type { SeatSecrets } from './seat-secrets.js'
 import type { AnchorChainHead, AnchorStatement } from './log-anchors.js'
 import { computeFactId, type SignedFact } from '@chronolog/kernel'
 import { AUTHORITY_DOMAIN, AuthorityRegisters } from './datalog-authority.js'
@@ -47,6 +48,7 @@ export interface LogSessionPersistenceAccess {
   ensureAuthorityView(genesis: DomainLogGenesis): LogAuthorityView
   readonly pseudonymSeeds: Map<string, Uint8Array>
   readonly groupKeys: Map<string, Map<number, Uint8Array>>
+  readonly seatSecrets: SeatSecrets
   readonly domainSpecs: Map<string, DomainRecord>
   readonly knownFacts: Map<string, Map<string, SignedFact>>
   ingestClaims(domain: string, fact: SignedFact, timeMs?: number): void
@@ -98,6 +100,7 @@ export async function restore(session: LogSessionPersistenceAccess): Promise<voi
     if (!byEpoch) session.groupKeys.set(k.group, (byEpoch = new Map<number, Uint8Array>()))
     byEpoch.set(k.epoch, k.key)
   }
+  session.seatSecrets.restore(loaded.seatSecrets)
   // Before any fold: a claim disproved in an earlier session is never shown again
   for (const d of loaded.disproofs) if (typeof d.disproof === 'string') session.disproved.add(d.disproof)
   for (const [d, c] of loaded.serviceCursors) { session.serviceCursors.set(d, c.entries); session.anchorCursors.set(d, c.anchors) }
@@ -196,6 +199,7 @@ export async function syncFromStore(session: LogSessionPersistenceAccess): Promi
     // With its seed, or the write-back would drop the seed the sibling stored
     session.setGroupKey(k.group, k.epoch, k.key, k.pseudonymSeed)
   }
+  session.seatSecrets.restore(loaded.seatSecrets)
   const changed: string[] = []
   session.changeSource = 'store'
   try {

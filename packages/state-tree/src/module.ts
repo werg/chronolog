@@ -2,7 +2,7 @@
  * The state tree's WebAssembly module (rust/core/tree-wasm): how calls get in and answers out. Two builds share it. `tree.wasm` has everything;
  * `tree-check.wasm` only opens witnesses and reads them, for a reader that keeps no state.
  */
-import { compileWasm, compileWasmSync, instantiateWasm } from '@chronolog/canonical'
+import { compileWasm, compileWasmSync, HostFaultError, instantiateWasm } from '@chronolog/canonical'
 import { Bytes, decodePlain, type Path, type Plain } from './value.js'
 
 /** What a state has at a path. Digests are 32 bytes. */
@@ -31,11 +31,6 @@ export class WitnessError extends Error {
 }
 
 /**
- * This device could not do it: too little memory, or the module broke off. It says nothing about the state or the witness, so nobody makes a verdict of it.
- */
-export class TreeDeviceError extends Error {}
-
-/**
  * None of the state keys opens the place with this digest. This device lacks a key or has a wrong one, so it says nothing about the state or an edit of it, and
  * nobody makes a verdict of it.
  */
@@ -53,6 +48,7 @@ export interface CheckExports {
   digest(tree: number): void
   release(tree: number): void
   nodes(): number
+  seated(size: number): number
 }
 
 /** What `get` calls the kinds from 3 on. */
@@ -68,12 +64,12 @@ export class TreeModule<E extends CheckExports = CheckExports> {
 
   /** Every way into the module. It never throws by itself, so what is thrown is a trap. */
   run<T>(run: (exports: E) => T): T {
-    if (this.#lost) throw new TreeDeviceError('STATE_TREE_LOST: the module that held this tree broke off in an earlier call. Make the tree anew')
+    if (this.#lost) throw new HostFaultError('STATE_TREE_LOST: the module that held this tree broke off in an earlier call. Make the tree anew')
     try {
       return run(this.#exports)
     } catch (cause) {
       this.#lost = true
-      throw new TreeDeviceError('STATE_TREE_LOST: the module broke off, most likely for want of memory, and its trees are gone', { cause })
+      throw new HostFaultError('STATE_TREE_LOST: the module broke off, most likely for want of memory, and its trees are gone', { cause })
     }
   }
 
@@ -82,7 +78,7 @@ export class TreeModule<E extends CheckExports = CheckExports> {
     const { size } = args
     // An address over 2 GB comes back as a negative number
     const at = this.run(e => e.input(size)) >>> 0
-    if (at === 0) throw new TreeDeviceError('STATE_TREE_MEMORY: there is no room for it')
+    if (at === 0) throw new HostFaultError('STATE_TREE_MEMORY: there is no room for it')
     new Uint8Array(this.#exports.memory.buffer, at, size).set(args.done())
     return this.result(e => run(e, size))
   }
@@ -95,7 +91,7 @@ export class TreeModule<E extends CheckExports = CheckExports> {
     if (result === -7) throw new TreeKeyError(this.output())
     const reason = new TextDecoder().decode(this.output())
     if (result === -2) throw new WitnessError(reason)
-    if (result === -6) throw new TreeDeviceError(`STATE_TREE_MEMORY: ${reason}`)
+    if (result === -6) throw new HostFaultError(`STATE_TREE_MEMORY: ${reason}`)
     throw new Error(`${result === -5 ? 'STATE_TREE_NEIGHBOUR' : result === -4 ? 'STATE_TREE_VALUE' : 'STATE_TREE_EDIT'}: ${reason}`)
   }
 
@@ -127,15 +123,27 @@ export class TreeModule<E extends CheckExports = CheckExports> {
   }
 
   /** What the state with this root has at `path`, which must come from whoever asks, not from whoever answers. */
-  check(root: Uint8Array, path: Path, proof: Uint8Array): Answer {
-    const tree = this.open(root, proof, pathLimits(path))
+  check(root: Uint8Array, path: Path, proof: Uint8Array): Answer { return this.checkAll(root, [path], proof)[0]! }
+
+  /** The same for several paths in one proof. */
+  checkAll(root: Uint8Array, paths: readonly Path[], proof: Uint8Array): readonly Answer[] {
+    const limits = paths.map(pathLimits)
+    const tree = this.open(root, proof, { maxBytes: limits.reduce((n, l) => n + l.maxBytes, 0), maxNodes: limits.reduce((n, l) => n + l.maxNodes, 0) })
     try {
-      const answer = this.get(tree, path)
-      if (answer.found === 'missing') throw new WitnessError('it does not show this path')
-      return answer
+      return paths.map(path => {
+        const answer = this.get(tree, path)
+        if (answer.found === 'missing') throw new WitnessError('it does not show this path')
+        return answer
+      })
     } finally {
       this.release(tree)
     }
+  }
+
+  /** Whether the seat with this record has the device (its key's id) and the cohort until `until` (minutes), as `slots` shows. */
+  seated(record: Uint8Array, device: Uint8Array, cohort: number, until: number, slots: Uint8Array): boolean {
+    if (record.length !== 64 || device.length !== 32) throw new Error('SEAT_RECORD: a record has 64 bytes, and a key id 32')
+    return this.call(new Bytes().put(record).put(device).u32(cohort).u32(until).put(slots), (e, size) => e.seated(size)) === 1
   }
 }
 

@@ -41,6 +41,11 @@ Public keys must be exactly 1,952 bytes and signatures exactly 3,309 bytes. The 
 is `chronolog/ML-DSA-65/v1`; each record additionally signs its existing purpose/domain and
 canonical payload. No algorithm negotiation or classical signature acceptance exists.
 
+A check has two answers, and both are the same on every device. If this device could not carry it out (no memory for the
+module, no stack left), there is none: `HostFaultError`. Whoever records an outcome or refuses something for good lets it
+through (`throwHostFault`), and the same check is made again later. A signature on which the module traps is refused, once a
+fresh instance has trapped on it too, so nobody can stop a device with one.
+
 Signing is hedged with fresh secure randomness. Persisted operations and retries retain their
 original signed bytes; operation IDs still hash their canonical core, and replay verifies the
 same immutable facts. Keys serialize as 32-byte private generation seeds; opaque in-memory key

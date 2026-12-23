@@ -214,7 +214,7 @@ describe('reading the machine at a past moment', () => {
     expect((await writer.readViewAt({ factId: before })).topic('notes')).toEqual({ n: 1 })
 
     // Removed, Bob still holds the facts and keys, and reads none of the private domain's past
-    await writer.removeMember(bob.publicKeyHex)
+    await writer.removeDevice(bob.publicKeyHex)
     await reader.caughtUp()
     await expect(reader.readViewAt({ factId: after })).rejects.toMatchObject({ code: 'TIME_TRAVEL_NO_ACCESS', access: 'now', domain: 'team' })
     expect((await reader.readViewAt({ factId: publicBefore })).at.withheld).toEqual([{ domain: 'team', access: 'now' }])

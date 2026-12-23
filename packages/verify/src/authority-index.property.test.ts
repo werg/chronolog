@@ -1,29 +1,26 @@
 /**
- * Layer 3: a log service keeps its committed authority state in O(changed) per fact.
+ * Layer 3: the state of a log's authority changes by what a fact changed.
  *
- * The authority index root every authority statement signs is mutated from the previous root by
- * the entries a fact changed (`commitAuthorityIndex` with a base), and the registers are stored
- * as rows of which a fact rewrites only those it changed (`RegisterRowOrder.place`). After every
+ * The root of the authority's state is made from the one before (`AuthorityRoots`), and a service stores
+ * the registers as rows of which a fact writes only those it changed (`registerRowChanges`). After every
  * random authority fact (admissions, removals, grants to accounts and on other targets, group
  * members, inheritance cuts, role definitions, wrap keys, group epochs and pseudonyms, invites,
  * admission settings, a quorum and its proposals):
- *   - the incremental root equals the root built whole from the same registers (what a successor
- *     adopting the log, or a restore, rebuilds);
- *   - the stored rows read back to the same registers, each map and set in the same iteration
- *     order (pending proposals and join requests give way oldest first), with the same root.
+ *   - the root equals that of the same registers built whole, as a device starting from a checkpoint does;
+ *   - the stored rows, read back in any order, are the same registers and take the next fact the same way.
  */
 import { describe, expect, it } from 'vitest'
 import * as fc from 'fast-check'
 import { bytesToHex, sha256Sync, utf8 } from '@chronolog/canonical'
-import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
 import {
+  genesisSigners,
   STANDARD_AUTHORITY_RULES_REF,
   STANDARD_ROLES_REF,
   AuthorityRegisters,
   admitAs,
-  RegisterRowOrder,
+  AuthorityRoots,
+  authorityRoot,
   applyAuthorityFact,
-  commitAuthorityIndex,
   createAuthorityFact,
   createLogIdentity,
   deviceSubjectOf,
@@ -34,8 +31,7 @@ import {
   registersFromRows,
   type AuthorityAssertion,
   type AuthorityGenesis,
-  type AuthorityIndexState,
-  type StoredRegisterRow,
+  type RegisterRow,
 } from '@chronolog/peer-session'
 
 function deviceHex(seed: string): string {
@@ -85,23 +81,23 @@ const arbStep: fc.Arbitrary<Step> = fc.oneof(
   fc.record({ kind: fc.constant('propose' as const), device: fc.integer({ min: 0, max: 9 }) }),
 )
 
-/** Maps and sets in iteration order, so equal output means equal order too. */
-function ordered(value: unknown): unknown {
-  if (value instanceof Map) return { map: [...value].map(([k, v]) => [ordered(k), ordered(v)]) }
-  if (value instanceof Set) return { set: [...value].map(ordered) }
-  if (Array.isArray(value)) return value.map(ordered)
-  if (value !== null && typeof value === 'object') return Object.fromEntries(Object.entries(value).map(([k, v]) => [k, ordered(v)]))
+/** A value with its maps and sets by key: no rule goes by their order. */
+function byKey(value: unknown): unknown {
+  if (value instanceof Map) return { map: [...value].map(([k, v]) => [k, byKey(v)] as [string, unknown]).sort(([a], [b]) => (a < b ? -1 : 1)) }
+  if (value instanceof Set) return { set: [...value].sort() }
+  if (Array.isArray(value)) return value.map(byKey)
+  if (value !== null && typeof value === 'object' && !(value instanceof Uint8Array)) return Object.fromEntries(Object.entries(value).map(([k, v]) => [k, byKey(v)]))
   return value
 }
 
-describe('page-log authority: the committed index and stored rows change by what a fact changed', () => {
-  it('mutates to the root a whole build gives, and stores rows that read back to the same registers in order', async () => {
+describe('page-log authority: its root and its stored rows change by what a fact changed', () => {
+  it('gives the root a whole build gives, and rows that read back to registers which go on the same', async () => {
     let run = 0
     await fc.assert(
       fc.asyncProperty(fc.array(arbStep, { minLength: 1, maxLength: 16 }), async steps => {
         const genesis: AuthorityGenesis = {
           logId: sha(`authority-index:${run++}`),
-          creatorPublicKeyHex: owner.publicKeyHex,
+          creatorPublicKeyHex: owner.publicKeyHex, signers: genesisSigners(owner.publicKeyHex),
           creatorAccountId: 'acct:owner',
           authorityRules: STANDARD_AUTHORITY_RULES_REF,
           roles: STANDARD_ROLES_REF,
@@ -109,17 +105,15 @@ describe('page-log authority: the committed index and stored rows change by what
           trustedIssuers: [],
           maxAttestationSkewMs: 300_000,
         }
-        const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
+        const roots = new AuthorityRoots()
         let regs = AuthorityRegisters.initial(genesis)
         let t = 1_000
-        let index: AuthorityIndexState = await commitAuthorityIndex(cas, null, regs, evaluateAuthority(genesis, regs))
-        const order = new RegisterRowOrder()
-        const store = new Map<string, StoredRegisterRow>()
+        let loaded = regs
+        const store = new Map<string, RegisterRow>()
         const save = (prev: AuthorityRegisters | null, next: AuthorityRegisters): void => {
-          for (const stored of order.place(next, registerRowChanges(prev, next))) {
-            const path = registerRowPath(stored.row)
-            if (stored.row.value === undefined) store.delete(path)
-            else store.set(path, stored)
+          for (const row of registerRowChanges(prev, next)) {
+            if (row.value === undefined) store.delete(registerRowPath(row))
+            else store.set(registerRowPath(row), row)
           }
         }
         save(null, regs)
@@ -162,47 +156,23 @@ describe('page-log authority: the committed index and stored rows change by what
           t += 1
           const fact = createAuthorityFact({ logId: genesis.logId, author: owner, authorTimeMs: t, assertions })
           const res = applyAuthorityFact(genesis, regs, evaluateAuthority(genesis, regs), fact, t)
-          if (!res.ok) continue
+          const again = applyAuthorityFact(genesis, loaded, evaluateAuthority(genesis, loaded), fact, t)
+          expect(again.ok ? 'ok' : again.code).toBe(res.ok ? 'ok' : res.code)
+          if (!res.ok || !again.ok) continue
           for (const a of assertions) if (a.relation === 'group_epoch') epochs.set(g, a.epoch)
+          expect(byKey(again.registers.toRecord())).toEqual(byKey(res.registers.toRecord()))
           const prev = regs
           regs = res.registers
-          index = await commitAuthorityIndex(cas, index, regs, res.evaluation)
-          const whole = await commitAuthorityIndex(cas, null, regs, res.evaluation)
-          expect(index.root).toBe(whole.root)
+          expect(roots.rootOf(regs)).toBe(authorityRoot(regs))
           save(prev, regs)
-          // Read back from the stored rows, as a service loading the log does
-          const rows = [...store.entries()].sort(([a], [b]) => (a < b ? -1 : 1)).map(([path, s]) => ({ ...s, row: registerRowAt(path, s.row.value) }))
-          const loaded = registersFromRows(rows)
-          expect(ordered(loaded.toRecord())).toEqual(ordered(regs.toRecord()))
-          expect((await commitAuthorityIndex(cas, null, loaded, evaluateAuthority(genesis, loaded))).root).toBe(
-            (await commitAuthorityIndex(cas, null, regs, evaluateAuthority(genesis, regs))).root,
-          )
-          // A service that loads them goes on from the same order
-          const reloaded = RegisterRowOrder.of(rows)
-          expect(reloaded.place(regs, [])).toEqual([])
+          // Read back as a service loading the log does, here in the opposite order
+          loaded = registersFromRows([...store.entries()].sort(([a], [b]) => (a < b ? 1 : -1)).map(([path, row]) => registerRowAt(path, row.value)))
+          expect(byKey(loaded.toRecord())).toEqual(byKey(regs.toRecord()))
+          expect(authorityRoot(loaded)).toBe(roots.rootOf(regs))
         }
+        roots.close()
       }),
       { numRuns: 30 },
     )
   }, 300_000)
-
-  it('writes a field whole again when its keys were reordered, so it reads back in the new order', () => {
-    const a = new AuthorityRegisters()
-    for (const k of ['k1', 'k2', 'k3']) a.wrapKeys.set(k, `wrap:${k}`)
-    const order = new RegisterRowOrder()
-    const store = new Map<string, StoredRegisterRow>()
-    const save = (prev: AuthorityRegisters | null, next: AuthorityRegisters): StoredRegisterRow[] => {
-      const placed = order.place(next, registerRowChanges(prev, next))
-      for (const stored of placed) store.set(registerRowPath(stored.row), stored)
-      return placed
-    }
-    save(null, a)
-    const b = a.clone()
-    b.wrapKeys.delete('k1')
-    b.wrapKeys.set('k1', 'wrap:k1')
-    expect(registerRowChanges(a, b)).toEqual([])
-    expect(save(a, b).map(s => s.row.key).sort()).toEqual(['k1', 'k2', 'k3'])
-    const back = registersFromRows([...store.values()])
-    expect([...back.wrapKeys.keys()]).toEqual(['k2', 'k3', 'k1'])
-  })
 })

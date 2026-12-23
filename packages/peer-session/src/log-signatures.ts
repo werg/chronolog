@@ -1,5 +1,5 @@
 import { concatBytes, hexToBytes, utf8 } from '@chronolog/canonical'
-import { signMLDSA65Sync, verifyMLDSA65Sync } from '@chronolog/crypto'
+import { signMLDSA65Sync, throwHostFault, verifyMLDSA65Sync } from '@chronolog/crypto'
 import { encodeKernelCbor } from '@chronolog/kernel'
 
 type Signer = { readonly publicKey: Uint8Array; readonly signingSeed: Uint8Array }
@@ -35,7 +35,10 @@ export function signCheckpointClaim(signer: Signer, body: CheckpointBody): LogCh
   return { ...body, v: 1, signer: signer.publicKey, signature: signMLDSA65Sync(signer.signingSeed, checkpointBytes(body)) }
 }
 export function verifyCheckpointClaim(claim: LogCheckpointClaim): boolean {
-  try { return claim.v === 1 && verifyMLDSA65Sync(claim.signer, checkpointBytes(claim), claim.signature) } catch { return false }
+  try { return claim.v === 1 && verifyMLDSA65Sync(claim.signer, checkpointBytes(claim), claim.signature) } catch (error) {
+    throwHostFault(error)
+    return false
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -224,7 +227,10 @@ export function verifyQuorumRotationCert(
     if (!active.has(key) || verified.has(key)) continue
     try {
       if (verifyMLDSA65Sync(hexToBytes(key), payload, s.signature)) verified.add(key)
-    } catch { /* ignore bad signature */ }
+    } catch (error) {
+      // A malformed one counts for nobody
+      throwHostFault(error)
+    }
   }
   if (verified.size < cur.threshold) {
     return { ok: false, reason: `rotation quorum not met (${verified.size}/${cur.threshold})` }
@@ -374,7 +380,10 @@ export function verifyExportedViewCutQuorum(
     if (!allowed.has(key) || verified.has(key)) continue
     try {
       if (verifyMLDSA65Sync(hexToBytes(key), payload, s.signature)) verified.add(key)
-    } catch { /* ignore bad sig */ }
+    } catch (error) {
+      // A malformed one counts for nobody
+      throwHostFault(error)
+    }
   }
   if (verified.size < activeState.threshold) {
     return { ok: false, reason: `cut quorum not met (${verified.size}/${activeState.threshold})` }

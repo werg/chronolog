@@ -11,6 +11,7 @@ import type { ProtocolStepJournal } from '@chronolog/materializer/protocol-step-
 import type { ProllyKeyMode, ProllyProof, ProllyRangeProof } from '@chronolog/prolly'
 import type { ContentAddressedStore } from '@chronolog/records'
 import type { BytesStore } from '@chronolog/records'
+import type { GenesisSigners } from './authority-signers.js'
 import type { AuthorityRegisters } from './datalog-authority.js'
 import type { BindRegister, AuthorityAssertion, AuthorityRejection, GenesisGrant, JoinAttestation, SignedHostRequest } from './datalog-authority.js'
 import type { ResultNode } from './log-result-nodes.js'
@@ -156,6 +157,8 @@ export interface DomainLogGenesis {
    * signed-in page grants `@signed-in` a role, an open page `@anyone` (docs/AUTHORITY_MODEL.md §4).
    */
   readonly grants: readonly GenesisGrant[]
+  /** Whose keys change who signs for the log, and who counts the days (docs/AUTHORITY_MODEL.md §2.11). */
+  readonly signers: GenesisSigners
   /** What makes the authority domain final (`authorityRecordOf`). */
   readonly authorityFinality: AnchorBinding
   /** The application domains' initial records (the authority domain's is `authorityRecordOf`). */
@@ -177,6 +180,8 @@ export interface CreateDomainLogOptions {
    */
   readonly finality?: SettlementPolicy
   readonly creator: LogPrincipalIdentity
+  /** Whose keys change who signs: the creator's device and, for the days, the service, unless something else is said (`GenesisSigners`). */
+  readonly signers?: Partial<GenesisSigners>
   /**
    * The account the creator signs in as (`genesis.creatorAccountId`): the account owns the log
    * with the creator's key, so its other devices join as owners.
@@ -464,7 +469,7 @@ export interface StartingEpochKey {
 }
 
 export type AuthorityFactResult =
-  | { readonly ok: true; readonly entry: StoredLogEntry; readonly authorityRoot: string; readonly factId: string; readonly authorityPage?: PullAfterResponse; readonly deduplicated?: boolean }
+  | { readonly ok: true; readonly entry: StoredLogEntry; readonly factId: string; readonly authorityPage?: PullAfterResponse; readonly deduplicated?: boolean }
   | { readonly ok: false; readonly code: AuthorityRejection | 'DUPLICATE_FACT' | 'LOCKBOX_REJECTED' | 'CONTENT_UNAVAILABLE' | 'BEFORE_GENESIS'; readonly reason: string }
   | { readonly ok: false; readonly code: 'FACT_FROM_FUTURE'; readonly retryAtMs: number; readonly reason: string }
 

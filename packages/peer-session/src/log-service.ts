@@ -22,6 +22,7 @@ import {
 import { decodeKernelCbor, encodeKernelCbor, verifyEnvelopeOuter, verifySignedFact, type EncryptedFactEnvelope, type SignedFact } from '@chronolog/kernel'
 import { CHRONOLOG_PROTOCOL, PROTOCOL_MISMATCH_CLOSE, protocolMismatch } from '@chronolog/protocol'
 import { acceptMLDSA65Receipts, collectMLDSA65Receipts } from '@chronolog/protocol/primitives'
+import { hostFaultIn } from '@chronolog/crypto'
 import {
   LOG_CHANGED_SIGNAL,
   LOG_SERVICE_METHODS,
@@ -95,7 +96,7 @@ export {
   type LogCheckpointHeader,
   type LogCheckpointBundle,
   type LogCheckpointBase,
-  removeMemberAndRotateGroup,
+  removeDeviceAndRotateGroup,
   rotateGroupEpoch,
   // What a page needs beside the service: sessions, keys, groups and thin-client checks
   LogSession,
@@ -209,7 +210,7 @@ export function openLogServiceHost(options: {
   readonly autoAnchor?: boolean
   /** Public content shared by the logs of this host, read through (see `LogService`'s `sharedContent`). */
   readonly sharedContent?: SharedContentSource
-  /** Optional isolate-scoped cache of immutable `(logId, authorityRoot)` authority snapshots. */
+  /** Optional isolate-scoped cache of immutable `(logId, authorityVersion)` authority snapshots. */
   readonly authorityCache?: LogAuthorityCache
 }): LogServiceHost {
   assertKnownOptions(options, OPEN_LOG_SERVICE_HOST_OPTIONS, 'openLogServiceHost')
@@ -270,9 +271,14 @@ export function edgeCheckLogCall(method: string, args: readonly unknown[], optio
   const count = facts.length + envelopes.length
   if (count === 0 || count > max) return []
   return collectMLDSA65Receipts(() => {
-    for (const f of facts) verifySignedFact(f)
-    // The service decides which mailbox keys it lists; a receipt only says the tag verified
-    for (const e of envelopes) verifyEnvelopeOuter(e, () => true)
+    try {
+      for (const f of facts) verifySignedFact(f)
+      // The service decides which mailbox keys it lists; a receipt only says the tag verified
+      for (const e of envelopes) verifyEnvelopeOuter(e, () => true)
+    } catch (error) {
+      // This tier could not check them all: the service does
+      if (hostFaultIn(error) === null) throw error
+    }
   }).receipts
 }
 

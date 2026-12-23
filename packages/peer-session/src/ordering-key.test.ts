@@ -3,7 +3,7 @@ import { PAGE } from '@chronolog/authority'
 import type { DomainProgram } from '@chronolog/kernel'
 import { MemoryBytesStore } from '@chronolog/records'
 import { describe, expect, it } from 'vitest'
-import { AUTHORITY_DOMAIN, AuthorityRegisters, admitAs, applyAuthorityFact, createAuthorityFact, delegatedDevices, delegatedGrants, evaluateAuthority, type AuthorityAssertion } from './datalog-authority.js'
+import { AUTHORITY_DOMAIN, AuthorityRegisters, admitAs, applyAuthorityFact, authorityPrincipals, createAuthorityFact, delegatedGrants, isJoined, evaluateAuthority, type AuthorityAssertion } from './datalog-authority.js'
 import { anchorBinding, finalityBinding } from './domain-records.js'
 import { committeePolicy, notaryPolicy } from './log-anchors.js'
 import { memoryFrameLanePair, PeerFactLink, reconcilePeerSessions } from './log-peer-facts.js'
@@ -104,8 +104,19 @@ describe('a key that orders a domain', () => {
     made.delegations.set('org', { importAlias: 'org', viewName: 'members', map: { writer: 'writer' }, max: 'writer' } as never)
     made.imports.set('org', { cutTimeMs: T0, grants: listed } as never)
     const regs = made.clone()
-    expect([...delegatedDevices(regs)]).toEqual([member.publicKeyHex])
+    expect([isJoined(regs, member.publicKeyHex), isJoined(regs, orders.publicKeyHex), authorityPrincipals(regs).has(orders.publicKeyHex)]).toEqual([true, false, false])
     expect(delegatedGrants(regs).map(([subject]) => subject)).toEqual([pid(member)])
+    // Also where the list came before the rule, and gave the key nothing yet
+    const later = made.clone(), rule = later.delegations.get('org')!
+    later.domainFinality.delete('notes')
+    later.delegations.delete('org')
+    expect(isJoined(later, orders.publicKeyHex)).toBe(false)
+    const ordered = later.clone()
+    ordered.domainFinality.set('notes', made.domainFinality.get('notes')!)
+    expect(isJoined(ordered, orders.publicKeyHex)).toBe(false)
+    const taken = ordered.clone()
+    taken.delegations.set('org', rule)
+    expect(delegatedGrants(taken).map(([subject]) => subject)).toEqual([pid(member)])
     const fact = createAuthorityFact({ logId: g.logId, author: owner, authorTimeMs: T0 + 10, assertions: [names(member.publicKeyHex)] })
     expect(applyAuthorityFact(g, regs, evaluateAuthority(g, regs), fact, T0 + 10)).toMatchObject({ ok: false, code: 'ORDERING_KEY_IN_USE' })
   })

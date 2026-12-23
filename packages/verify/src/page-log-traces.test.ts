@@ -24,7 +24,7 @@ import { ContentAddressedStore, MemoryBytesStore, casRef, putPackageDag } from '
 import { lyingAbout } from '../../peer-session/src/checkpoint-state-fixture.js'
 import {
   admitAs, admitPrincipal, deviceSubjectOf, createLog, createLogIdentity, encodeCheckpointBundle, generateEpochKey, groupEpoch,
-  LogApplicationSession, LogService, LogSession, notaryPolicy, publishCheckpointClaim, removeMemberAndRotateGroup,
+  LogApplicationSession, LogService, LogSession, notaryPolicy, publishCheckpointClaim, removeDeviceAndRotateGroup,
   sealGroupLockbox, type LogPrincipalIdentity,
 } from '@chronolog/peer-session'
 import { DstCluster } from './dst.js'
@@ -127,11 +127,11 @@ describe('live page-log traces against the TLA+ specifications', () => {
     // c is removed: the group rotates to epoch 2, sealed only to the survivors
     cluster.advanceTime(100)
     keys.set(2, generateEpochKey())
-    const rotated = await removeMemberAndRotateGroup(host, genesis.logId, { remover: a, removedPrincipalHex: c.publicKeyHex,
+    const rotated = await removeDeviceAndRotateGroup(host, genesis.logId, { remover: a, removedPrincipalHex: c.publicKeyHex,
       next: groupEpoch(group, keys.get(2)!, 2), newLockboxes: await seal(2, [a, b]) })
     expect(rotated.minWriteEpoch).toBe(2)
     pa.session.setGroupKey(group, 2, keys.get(2)!)
-    trace.record('RemoveMember', { member: 'c' }, await project())
+    trace.record('RemoveDevice', { member: 'c' }, await project())
 
     // The removed member gets no epoch-2 key and its write is refused
     cluster.advanceTime(100)

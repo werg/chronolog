@@ -50,7 +50,7 @@ export function foldLogAuthority(
     if (seen.has(id)) continue
     seen.add(id)
     latestTimeMs = Math.max(latestTimeMs, t)
-    const result = applyAuthorityFact(rules, registers, placeholder, fact, t, signaturesChecked, fold)
+    const result = applyAuthorityFact(rules, registers, placeholder, fact, t, signaturesChecked, fold, id)
     if (result.ok) registers = result.registers
     snapshots.set(t, registers)
   }
