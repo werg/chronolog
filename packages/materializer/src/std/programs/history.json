@@ -329,7 +329,7 @@
       ]
     },
     "chronolog/vfs": {
-      "current": "cas:sha256-2b2acc9fbb55e5977dc9728bfb1e713fd3e23a72a174120529945e109c733a24",
+      "current": "cas:sha256-2336fac232fc0211c8c17549d3d3060db5c41437f43a7241c262eb4d15c6a2b3",
       "superseded": [
         "cas:sha256-fda6b53a35cb2b4a25240592c616d5f78269b586615de9bbc135c3d2fb22c082",
         "cas:sha256-098aa57fe51ada8c1b5598a04fcab64affa03fea40f59c47bcd69fa322534f66",

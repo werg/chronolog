@@ -7,6 +7,7 @@ import {
   executeWasiProcV3, fitsWasiProcV3Output, isInlineWasiProcV3Output, putWasiProcV3Descriptor, validateWasiProcV3Reads,
   WASI_PROC_V3_DESCRIPTOR_FORMAT, WASI_PROC_V3_INLINE_WRITE_BYTES, WASI_PROC_V3_PROFILE, type WasiProcV3Descriptor,
 } from './wasi-proc-v3.js'
+import { DRIVE_INLINE_WRITE_FILES } from './wasi-proc-v3-vfs.js'
 import { runWasiProcessForProof } from './wasi-process-proof.js'
 import { seedDrive, type Scenario } from './wasi-process-proof-fixture.js'
 
@@ -73,6 +74,19 @@ describe('large drive files in wasi-proc-v3 runs', () => {
     expect(isInlineWasiProcV3Output(raw)).toBe(false)
     const two = await m.run('append', '/mnt/a.txt', '!', ';;', 'append', '/mnt/b.txt', '!')
     expect(isInlineWasiProcV3Output(two.raw)).toBe(true)
+  })
+
+  it('records up to 64 small files inline, and more as one tree', async () => {
+    const m = await machine({ files: {} })
+    const write = (n: number) => m.run(...Array.from({ length: n }, (_, i) => [...(i ? [';;'] : []), 'write', `/mnt/f${String(i).padStart(3, '0')}`, `v${i}`]).flat())
+    const few = await write(DRIVE_INLINE_WRITE_FILES)
+    expect(few.output.commands.filter(c => c.command === 'writeFile' && 'base64' in c.arguments)).toHaveLength(DRIVE_INLINE_WRITE_FILES)
+    expect(isInlineWasiProcV3Output(few.raw)).toBe(true)
+    const many = await write(DRIVE_INLINE_WRITE_FILES + 1)
+    expect(many.output.commands).toEqual([{ command: 'writeTree', arguments: { path: '/', tree: expect.stringMatching(/^cas:sha256-/) as string } }])
+    expect(isInlineWasiProcV3Output(many.raw)).toBe(false)
+    // An output that holds them inline all the same is not what this runtime records
+    expect(isInlineWasiProcV3Output({ ...(few.raw as object), commands: [...few.output.commands, ...few.output.commands] } as unknown as JsonValue)).toBe(false)
   })
 
   it('reads a file stored by reference, and binds its blob in the read set', async () => {

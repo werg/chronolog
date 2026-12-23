@@ -40,6 +40,7 @@ import { bindingDerivations, isDeterministicSandboxCode, ModulePrograms, type Mo
 import type { LogBranchExportCasOptions, LogBranchExportedCasNode, SessionBranchEngine } from './log-branch.js'
 import type { DerivationModule } from './log-session-derivations.js'
 import type { DerivationAnswer } from '@chronolog/materializer/derivation-table'
+import type { ProgramBuilds } from '@chronolog/materializer'
 import type {
   DomainRecord,
   DomainLogGenesis,
@@ -97,6 +98,8 @@ export interface LogSessionBranchesAccess {
   }): Promise<number>
   /** The latest derivation answer the session learned for a descriptor (`cas:sha256-…`). */
   latestAnswer(fn: string): DerivationAnswer | undefined
+  /** The program builds a run for `topic` of `domain` takes instead of compiling (`LogSession.programBuilds`). */
+  buildsFor(domain: string, topic: string): ProgramBuilds
   readonly programs: Map<string, DomainProgram>
   readonly initialBindings: Array<{ domain: string; topic: string; programHash: string; initialState: unknown }>
   baseEngine(domain: string): Promise<DomainFoldEngine>
@@ -262,6 +265,19 @@ const FORK_OPTIONS = optionKeys<SessionForkOptions>()(['lifetime', 'forkMode', '
 const CLEAN_FORK_SQL_OPTIONS = optionKeys<NonNullable<SessionForkOptions['cleanForkSql']>>()(['driver', 'cas', 'sourceDbRoot', 'permittedTables', 'permittedContentRefs'])
 
 /**
+ * The builds a branch's runs take: the session's, by its rules. One a branch's run made stays in
+ * the branch, beside the overlay that holds it, and is never claimed.
+ */
+function branchBuilds(session: ProgramBuilds): ProgramBuilds {
+  const own = new Map<string, string>()
+  return {
+    find: (key, pinned) => own.get(key) ?? session.find(key, pinned),
+    built: (key, programRef) => { own.set(key, programRef.slice('cas:sha256-'.length)) },
+    claims: key => session.claims(key),
+  }
+}
+
+/**
  * Open a stateful local in-memory branch over `domain`'s real `DomainFoldEngine`.
  * Runs real bindings, derivations (`chronolog:derive`), and `applyFrom` without mutating or
  * publishing to the parent log, and can reset/rebase onto the parent log's latest state.
@@ -325,6 +341,7 @@ export async function openBranch(session: LogSessionBranchesAccess, domain: stri
             } : {}),
             onHostHolds: hashes => session.noteHostHolds(hashes),
             earlierAnswer: fn => session.latestAnswer(fn),
+            builds: branchBuilds(session.buildsFor(binding.domain, binding.topic)),
           })
         },
       })
