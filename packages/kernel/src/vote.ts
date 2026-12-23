@@ -149,6 +149,28 @@ function readStep(values: readonly unknown[], under: StepName, ofAuthority: bool
     : throughMs === null ? { ...at, step, answer, backed, votes, throughMs } : null
 }
 
+/** A part shown alone can't tell that `under` is missing, so a vote from before the first step says so. Null where it is missing or malformed. */
+function readUnder(parts: readonly EntryPart[]): StepName | null {
+  const step = parts.find(p => p[0] === 'under')
+  if (step === undefined) return null
+  const [, number, hash] = step
+  if (step.length === 2 && number === null) return NO_STEP
+  return step.length === 3 && isCount(number) && number > 0 && isDigest(hash) ? { number, hash: bytesToHex(hash) } : null
+}
+
+function readRoot(values: readonly unknown[]): VoteRoot | null {
+  const [through, authority, root] = values
+  if (values.length !== 3 || !isDigest(root) || !(authority === null || isCount(authority))) return null
+  if (through === null) return { through, authority, root }
+  return isCount(through) && authority !== null ? { through, authority, root } : null
+}
+
+/** The root with a cut in a vote and the step it is given under. They count even where another part makes the vote say nothing: only its signer can bring that about, and it did sign this root. */
+export function readVoteRoot(parts: readonly EntryPart[]): { readonly under: StepName; readonly root: VoteRoot & { readonly through: number } } | null {
+  const under = readUnder(parts), part = parts.find(p => p[0] === 'root'), root = part === undefined ? null : readRoot(part.slice(1))
+  return under === null || root === null || root.through === null ? null : { under, root }
+}
+
 /**
  * What the entry says as a vote, or null if one of these parts is malformed: then it says nothing at
  * all, but it is an entry and keeps its place in its author's chain. One with none of them says
@@ -157,17 +179,10 @@ function readStep(values: readonly unknown[], under: StepName, ofAuthority: bool
 export function readVote(head: Pick<EntryHead, 'domain' | 'at'>, parts: readonly EntryPart[]): Vote | null {
   const list: VoteListing[] = [], places: TopicPlace[] = [], agreements: AgreementStep[] = [], copies = new Set<string>()
   let also: readonly Uint8Array[] = [], closed: number | null = null, root: Vote['root'] = null, seen: readonly Uint8Array[] = []
-  const step = parts.find(p => p[0] === 'under'), ofAuthority = head.domain === 'votes/authority'
-  let under = NO_STEP
-  // A part shown alone can't tell that `under` is missing, so a vote from before the first step says so
-  if (step === undefined) { if (parts.some(([name]) => SAYS.test(name))) return null }
-  else if (step.length !== 2 || step[1] !== null) {
-    const [, number, hash] = step
-    if (step.length !== 3 || !isCount(number) || number === 0 || !isDigest(hash)) return null
-    under = { number, hash: bytesToHex(hash) }
-  }
+  const ofAuthority = head.domain === 'votes/authority', under = readUnder(parts) ?? (parts.some(([name]) => name === 'under' || SAYS.test(name)) ? null : NO_STEP)
+  if (under === null) return null
   for (const [name, ...values] of parts) {
-    const [a, b, c, d] = values, has = (count: number) => values.length === count
+    const [a, b, , d] = values, has = (count: number) => values.length === count
     if (name.startsWith('list/')) {
       if (!has(2) || !isDigest(a) || (b !== null && !isCount(b)) || copies.has(a.join())) return null
       copies.add(a.join())
@@ -188,10 +203,8 @@ export function readVote(head: Pick<EntryHead, 'domain' | 'at'>, parts: readonly
       if (!has(1) || !isCount(a) || head.at === null || a > head.at) return null
       closed = a
     } else if (name === 'root') {
-      if (!has(3) || !isDigest(c) || !(b === null || isCount(b))) return null
-      if (a === null) root = { through: a, authority: b, root: c }
-      else if (isCount(a) && b !== null) root = { through: a, authority: b, root: c }
-      else return null
+      root = readRoot(values)
+      if (root === null) return null
     } else if (name === 'seen') {
       if (!has(1) || !isDigests(a) || a.length === 0 || a.length > MAX_SEEN) return null
       seen = a

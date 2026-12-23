@@ -256,6 +256,8 @@ A consensus engine decides, and a closing is one question to it, however many fa
 - **A proposal names the time and votes:** of each voter one that closes that time, together weighing at
   least `W - e`. What is in is not in it, everybody works it out from these votes, each with those before
   it. So all come to the same answer, whatever else they hold, and a voter who is away holds nobody up.
+- **The answer is a digest** over the time and the copies that are in ([ENTRY_FORMAT.md](ENTRY_FORMAT.md) §11). So one entry can be shown to be in
+  without the others. Each copy counts by itself: an entry sealed twice for two keys of its group is listed twice.
 - **A fact is in** if more than `e` listed it in time, so at least one honest voter, and if nobody can
   hold it to be refused, however those not named voted and whomever the liars showed something else.
 - **It never contradicts the votes.** What anybody holds to be accepted by votes is in every closing over
@@ -270,11 +272,16 @@ A consensus engine decides, and a closing is one question to it, however many fa
   again. So a lost device can always be taken out. Each fact goes by the voters of its own time.
 - **A closing lies in one stretch of voters.** The chain of closings begins anew when the voters change.
   Nobody votes for a closing of the new stretch, and nobody counts one, before all of the stretch before
-  is final. A device that is taken out counts until then.
-- **One that names a vote or a fact not held here** waits for it. Some honest voter has it.
+  is final. A device that is taken out counts until then. What keeps it to one result is the check when it is counted.
+  The one before voting only saves an answer that nobody could use yet.
+- **One that names a vote or a copy not held here** waits for it, and says which (`judgeClosing`). Some honest voter has it.
 
 **Who holds back:** if voters weighing more than `e` stay away, neither part goes on until one is back.
 Nobody ever decides differently.
+
+**Roots stand beside all that.** A signer's root with a cut counts as soon as its vote is here, whatever is missing before it in the
+chain, and a lie in the chain takes no root away. The latest cut counts for which signers with enough weight give the same root, under the same step of
+the log and the same state of the authority (`VoteBook.latestRoot`). Of a signer that gives one cut two roots, neither counts there.
 
 **Not wired yet:** votes as entries, what counts of them and what makes a closing are built
 (`vote-book.ts`, `vote-decision.ts`, `vote-closing.ts`), and so is the driver that asks the engine
@@ -308,9 +315,10 @@ and that isn't decided there yet, also where nothing else waits: otherwise whoev
 Once an entry over several things had a place there and came to nothing, whoever wants just this one goes first. An entry counts when it is final in every topic it writes. It is out as soon as
 one of them has gone past its date without it, and is then dated anew.
 An entry that writes two topics can wait up to 10 s after a strong change in one of them: it is dated after that change, and in the other topic nobody votes for it before its date. An ordinary entry may be dated up to
-now or right after the last one, and a change a few seconds ahead, so whoever is to be taken off can't get past it. A closing is an ordinary entry
-that writes every topic: once it is final, everything dated before it is in or out. A voter leaves a topic out of it as long as
-an entry for that topic is being decided in its author's, or the closing would overtake a payment.
+now or right after the last one, and a change a few seconds ahead, so whoever is to be taken off can't get past it. A closing
+stands in the topics' order like an entry that writes all of them: once it is final, everything dated before it is in or out. It is no entry
+itself, but the next place in the domain's own history, and its digest says which copies are in ([the edge of a window](#the-edge-of-a-window)).
+A voter doesn't name one as long as an entry before it is being decided in its author's topic, or the closing would overtake a payment.
 
 If the signers do not agree, they settle that one place with Malachite. A proposal carries the votes of
 just enough signers to leave out no more than may lie, and they leave no choice (`placeProposal`): it is
