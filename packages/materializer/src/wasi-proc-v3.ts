@@ -25,7 +25,7 @@ import {
 import { HostFaultError, MissingContentNodesError, MissingDependencyError, PendingWasmCompileError } from './sandbox-errors.js'
 import { wasiProcessReceiptVerifier, WASI_PROCESS_VERIFIER_MEMORY, ZK_VERIFY_BUDGET, ZK_VERIFY_FUEL, type WasiProcessReceiptVerifier, type WasiProcessVerifierSource } from './wasi-process-verifier.js'
 import {
-  committedPathOf, digestStr, DRIVE_INLINE_WRITE_BYTES, driveTreeCommands, driveTreeDirs, entryTime, getCommittedVfsChildren, getCommittedVfsEntry, isWasmMagic, loadWasiFault,
+  committedPathOf, digestStr, DRIVE_INLINE_WRITE_BYTES, driveTreeCommands, driveTreeDirs, entryTime, FaultReadAhead, getCommittedVfsChildren, getCommittedVfsEntry, isWasmMagic, loadWasiFault,
   missingInTree, movedInNames, movedPath, moveKeys, openCommittedVfsFile, PackageMounts, readCommittedVfsFile, stageDriveFiles, vfsEntryDigest, wasiDriveRoot,
   type CommittedVfsFile, type DriveCommand, type DriveMove, type VfsEntry,
 } from './wasi-proc-v3-vfs.js'
@@ -1854,6 +1854,8 @@ interface SharedProcState {
   readonly userReads: Map<string, string>
   readonly logReads: { readonly topic: string; readonly query: JsonValue; readonly answer: string }[]
   readonly logReadSeen: Set<string>
+  /** Under `posix-processes-v1`: the queries this run asked, and the work they repeat (`countQuery`). */
+  readonly asked?: { readonly keys: Set<string>; repeated: number }
   /** The run asked a private domain's `$content` bridge (`askSharedTopic`): its output is not pure. */
   contentReads: boolean
   readonly queryCache: Map<string, { readonly value?: JsonValue; readonly error?: string }>
@@ -1977,10 +1979,43 @@ function deterministicRandomBytes(intentId: string, counter: number, len: number
   return out
 }
 
+/**
+ * How much work a run may repeat, as a multiple of its fuel limit. Every host stops a run once for
+ * each query it has not asked before and does all of it again, so the run counts that work itself
+ * (`countQuery`) and is refused past the bound (`wasi:too_many_queries`), on every host alike. Other
+ * stops depend on what a host holds: past the same bound that host gives up, and nothing is recorded.
+ */
+export const WASI_PROC_V3_REPEATED_WORK = 64
+/** What starting a run again costs beside its fuel, and what answering one earlier query again does, in fuel units. */
+const RESTART_FUEL = 5_000_000
+const REPEATED_QUERY_FUEL = 100_000
+/** Added to the bound, so a run with little fuel may still ask as many queries as others do. */
+const REPEATED_WORK_BASE = 16_000_000_000
+
+const repeatedWorkLimit = (maxFuel: number): number => maxFuel * WASI_PROC_V3_REPEATED_WORK + REPEATED_WORK_BASE
+
+/** A run asked new queries so late or so often that answering them repeats too much work. */
+class TooManyQueriesError extends Error {
+  constructor() {
+    super('WASI_PROC_V3_TOO_MANY_QUERIES')
+    this.name = 'TooManyQueriesError'
+  }
+}
+
+/** Count the work the query `key` repeats, the first time this run asks it. A function of the run alone: also counted where the answer is at hand. */
+function countQuery(shared: SharedProcState, key: string): void {
+  const asked = shared.asked
+  if (asked === undefined || asked.keys.has(key)) return
+  asked.repeated += shared.fuel.used + RESTART_FUEL + asked.keys.size * REPEATED_QUERY_FUEL
+  asked.keys.add(key)
+  if (asked.repeated > repeatedWorkLimit(shared.fuel.limit)) throw new TooManyQueriesError()
+}
+
 function askSharedTopic(shared: SharedProcState, topic: string, query: JsonValue): { readonly value?: JsonValue; readonly error?: string } {
   if (!shared.descriptor.queriesLog) return { error: 'PROC_LOG_QUERY_DISABLED' }
   if (shared.stagedWrites[topic] !== undefined) return { error: 'vm:read_after_write' }
   const key = canonicalJson([topic, query])
+  countQuery(shared, key)
   const ans = shared.queryCache.get(key)
   if (ans === undefined) throw new PendingProcQueryError(topic, query)
   // A private domain's `$content` bridge (sealed `/src` bytes, convergent seals) answers by content
@@ -3042,7 +3077,7 @@ function runSingleWasmInstance(
       if (err instanceof WasiExitSignal) {
         exitCode = err.code
       } else if (err instanceof PendingProcQueryError || err instanceof ZkVerifierPendingError || err instanceof MissingDependencyError || err instanceof PendingWasmCompileError || err instanceof ChildWaitsError ||
-          err instanceof FuelExhaustedError || err instanceof ProgramFuelLimitError || err instanceof WasmStackExhaustedError || err instanceof WasmModuleRejectedError) {
+          err instanceof FuelExhaustedError || err instanceof ProgramFuelLimitError || err instanceof TooManyQueriesError || err instanceof WasmStackExhaustedError || err instanceof WasmModuleRejectedError) {
         throw err
       } else {
         // The host could not grow the memory below the program's maximum: its own fault, never an outcome.
@@ -3295,14 +3330,19 @@ async function runWasiProcV3(options: ExecuteWasiProcV3Options, builds: RunBuild
     // Compiled on the first `zk_verify` (`ZkVerifierPendingError`), never for a run that makes none
     let zkVerifier: WasiProcessReceiptVerifier | undefined
     try {
-      // A stop for something new is progress: how many there are depends on what this host holds. One
-      // for the same thing again may be the last one's doing, but not without end.
+      // Under `posix-processes-v1` a stop for something new is progress, and what bounds them is the
+      // work they repeat. One for the same thing again may be the last one's doing, but not without
+      // end. Any other run stops at most 256 times.
       const waitedFor = new Set<string>()
-      let repeats = 0
-      const waitFor = (what: string | undefined): void => {
-        if (what !== undefined && !waitedFor.has(what)) waitedFor.add(what)
-        else if (++repeats >= 256) throw new Error('WASI_PROC_V3_MAX_ATTEMPTS_EXCEEDED')
+      let repeats = 0, repeated = 0
+      const waitFor = (what: string | undefined, used: number): void => {
+        if (!posix || what === undefined || waitedFor.has(what)) repeats++
+        else waitedFor.add(what)
+        // Queries are counted by the run (`countQuery`)
+        if (posix && !what?.startsWith('query:')) repeated += used + RESTART_FUEL
+        if (repeats >= 256 || repeated > repeatedWorkLimit(maxFuel)) throw new Error('WASI_PROC_V3_MAX_ATTEMPTS_EXCEEDED')
       }
+      const ahead = new FaultReadAhead(cas, readPart, treeRoot, effectivePackages)
       for (;;) {
         const fuel = new FuelMeter(maxFuel)
         const admittedCas = new Set<string>([
@@ -3330,6 +3370,7 @@ async function runWasiProcV3(options: ExecuteWasiProcV3Options, builds: RunBuild
           userReads: new Map(),
           logReads: [],
           logReadSeen: new Set(),
+          ...(posix ? { asked: { keys: new Set<string>(), repeated: 0 } } : {}),
           contentReads: false,
           queryCache,
           admittedCas,
@@ -3428,30 +3469,32 @@ async function runWasiProcV3(options: ExecuteWasiProcV3Options, builds: RunBuild
           return result
         } catch (err) {
           if (err instanceof MissingDependencyError) {
-            waitFor(`node:${err.hash}`)
+            waitFor(`node:${err.hash}`, fuel.used)
             if (!await loadWasiFault(cas, err, readPart, hydrated)) throw err
+            await ahead.after(err)
             continue
           }
           if (err instanceof ZkVerifierPendingError && zkVerifier === undefined && options.zkVerifier !== undefined) {
             const source = options.zkVerifier
-            waitFor('zk')
+            waitFor('zk', fuel.used)
             zkVerifier = await wasiProcessReceiptVerifier(typeof source === 'function' ? await source() : source)
             continue
           }
           if (err instanceof PendingWasmCompileError) {
             perfCount('wasi-proc-v3.compile-restart')
-            waitFor(err.waitsFor)
+            waitFor(err.waitsFor, fuel.used)
             await err.compile()
             continue
           }
           if (err instanceof PendingProcQueryError) {
             if (queryTopic === undefined) throw new Error(`PROC_TOPIC_QUERY_UNAVAILABLE:${err.topic}`, { cause: err })
             const key = canonicalJson([err.topic, err.query])
-            waitFor(`query:${key}`)
+            waitFor(`query:${key}`, fuel.used)
             queryCache.set(key, await queryTopic(err.topic, err.query))
             continue
           }
           if (err instanceof FuelExhaustedError) return { output: { rejected: 'wasi:fuel_exhausted' }, reads: { entries: {}, dirs: {}, log: [], pure: false } }
+          if (err instanceof TooManyQueriesError) return { output: { rejected: 'wasi:too_many_queries' }, reads: { entries: {}, dirs: {}, log: [], pure: false } }
           if (err instanceof WasmStackExhaustedError) return { output: { rejected: 'wasi:stack_exhausted' }, reads: { entries: {}, dirs: {}, log: [], pure: false } }
           if (err instanceof WasiGuestTrap) return { output: { rejected: 'wasi:trapped' }, reads: { entries: {}, dirs: {}, log: [], pure: false } }
           if (err instanceof WasmModuleRejectedError) return { output: { rejected: moduleRejection(err) }, reads: { entries: {}, dirs: {}, log: [], pure: false } }

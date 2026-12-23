@@ -463,8 +463,16 @@ there `fork`, `path_chmod` and `fd_chmod` answer `ENOSYS`.
   To wait for one of them a run stops and starts again, which does all it did so far again. So a
   program of up to 16 MiB is compiled where it is started, and when a second child is not at hand
   the programs of all packages the run names are loaded from the store together, with their kept
-  builds. A larger one (a compiler) stops the run once. The number of stops has no limit as long as
-  each waits for something new.
+  builds. A larger one (a compiler) stops the run once.
+- **Repeated work.** What bounds the stops of a run is the work they repeat. Each new topic query
+  stops it on every host, so the run counts them itself: for each, the fuel used so far, 5,000,000 for
+  the restart and 100,000 for every query before it. Past 64 times the run's fuel limit plus 16 G the
+  run is refused on every host alike, `{ rejected: 'wasi:too_many_queries' }`: a run asks some 550
+  queries before the 16 G are used up, however little fuel it has. Other stops depend on what
+  a host holds and never change an answer. A host that repeats more than the same bound for them, or
+  stops 256 times for something it already waited for, gives up with
+  `WASI_PROC_V3_MAX_ATTEMPTS_EXCEEDED` and records nothing. Without the field a run stops at most 256
+  times, for whatever reason.
 - **Commands as files.** `/bin` and `/usr/bin` hold the run's commands as read-only executable files,
   so a `PATH` search and `test -x` find them. Spawning `/bin/<name>` is spawning `/pkg/<name>`.
 - **Modes and times.** `path_chmod(dirfd, path, len, mode)` and `fd_chmod(fd, mode)` set a mode, and
@@ -660,7 +668,10 @@ store's LRU cache) up to the store's `maxRetainedBytes` (`DEFAULT_CAS_RETAINED_B
 and released when the run ends. Size it for the largest toolchain a device runs: clang with
 libc++ headers and CPython with its standard library are 150 to 300 MB. A tree past the bound is
 not held whole: each fault in it loads the node with read-ahead, which may fill at most half the
-bound, so the nodes the run reads stay held. A run whose reads alone exceed the bound (and the
+bound, so the nodes the run reads stay held. A run that keeps faulting (many small files, one after
+another) also reads ahead: from its fifth stop on, each loads twice as much as the one before (256 KiB
+first) of the drive's index and of the files after the one it faulted on, or of the rest of its package
+or tree. 600 files of a cold drive are some ten stops (`wasi-proc-v3-repeated-work.test.ts`). A run whose reads alone exceed the bound (and the
 cache) cannot finish and fails with `WASI_PROC_V3_MAX_ATTEMPTS_EXCEEDED`, on every device with that
 bound. Loading only changes what is in memory: output, reads and fuel are the same however warm
 the store is (`wasi-proc-v3-run-io.test.ts` compares a run through a 256 KiB cache with a warm

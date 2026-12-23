@@ -364,4 +364,24 @@ describe('ContentAddressedStore.hydrateTree retained bound', () => {
       expect(await bounded.hydrateTree(small.root, 'public')).toBe(false)
     } finally { releaseBounded() }
   })
+
+  it('reads ahead up to the bytes asked for, and never past half of the bound', async () => {
+    const store = new MemoryBytesStore(), full = new ContentAddressedStore({ store })
+    const { root, leaves } = await tree(full)
+    const cas = new ContentAddressedStore({ store, maxCacheBytes: MiB, maxRetainedBytes: 64 * MiB })
+    expect(await cas.readAhead([root], 'public', 8 * MiB), 'nobody reads').toBe(0)
+    const release = cas.retainReads({ wholeTrees: true })
+    try {
+      const absent = 'ab'.repeat(32)
+      const first = await cas.readAhead([absent, leaves[0]!, leaves[0]!], 'public', 8 * MiB)
+      expect(first).toBe(2 * MiB)
+      expect(cas.hasLoadedSync(leaves[0]!, 'public')).toBe(true)
+      expect(await cas.readAhead([absent], 'public', 8 * MiB)).toBe(0)
+      await cas.readAhead([root], 'public', 1024 * MiB)
+      // The other half stays free for what the reader asks for
+      expect(await cas.readAhead([root], 'public', 1024 * MiB)).toBe(0)
+      expect(await cas.ensureLoaded(leaves[79]!, 'public', { prefetch: false })).toBe(true)
+      expect(cas.hasLoadedSync(leaves[79]!, 'public')).toBe(true)
+    } finally { release() }
+  })
 })
