@@ -26,7 +26,7 @@
  * sandbox denies every other builtin import.
  */
 export const STANDARD_PROGRAMS = [
-  { name: 'chronolog/reducer', release: 2, file: 'reducer.mjs', builtins: [] },
+  { name: 'chronolog/reducer', release: 3, file: 'reducer.mjs', builtins: [] },
   { name: 'chronolog/schema', release: 1, file: 'schema.mjs', builtins: [] },
   { name: 'chronolog/publications', release: 3, file: 'publications.mjs', builtins: ['chronolog:crypto', 'chronolog:cas'] },
   { name: 'chronolog/rls', release: 2, file: 'rls.mjs', builtins: [] },
@@ -38,8 +38,8 @@ export const STANDARD_PROGRAMS = [
   { name: 'chronolog/workflow', release: 2, file: 'workflow.mjs', builtins: [] },
   { name: 'chronolog/vfs', release: 3, file: 'vfs.mjs', builtins: ['chronolog:pages', 'chronolog:prolly', 'chronolog:crypto', 'chronolog:blob'] },
   { name: 'chronolog/proc', release: 2, file: 'proc.mjs', builtins: ['chronolog:crypto'] },
-  { name: 'chronolog/proc-tree', release: 3, file: 'proc-tree.mjs', builtins: ['chronolog:crypto', 'chronolog:derive'] },
-  { name: 'chronolog/source', release: 2, file: 'source.mjs', builtins: ['chronolog:sqlite', 'chronolog:crypto'] },
+  { name: 'chronolog/proc-tree', release: 4, file: 'proc-tree.mjs', builtins: ['chronolog:crypto', 'chronolog:derive'] },
+  { name: 'chronolog/source', release: 3, file: 'source.mjs', builtins: ['chronolog:sqlite', 'chronolog:crypto'] },
   { name: 'chronolog/builders', release: 4, file: 'builders.mjs', builtins: ['chronolog:crypto', 'chronolog:cas'] },
   { name: 'chronolog/registry', release: 1, file: 'registry.mjs', builtins: ['chronolog:sqlite', 'chronolog:crypto'] },
   { name: 'chronolog/release-channel', release: 1, file: 'release-channel.mjs', builtins: ['chronolog:crypto'] },

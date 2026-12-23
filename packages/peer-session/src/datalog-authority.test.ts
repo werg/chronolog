@@ -62,6 +62,7 @@ import {
   activateForeignImport,
   addGroupPseudonyms,
   admitPrincipal,
+  buildLogGenesis,
   createLog,
   publishExportedView,
   rotateGroupEpoch,
