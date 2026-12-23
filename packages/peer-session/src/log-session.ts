@@ -15,7 +15,7 @@ import type { BatchVerdict } from './sequence-committee.js'
 import { laneSegments, SessionLanes, type CheckpointSequence, type LaneRecord, type LaneSegment } from './log-session-lane.js'
 import { sequenceBindingRef, type SettledBatch } from './sequence-runtime.js'
 import type { LoadedSessionState, OwnMove, StoredCertificate, StoredOutboxItem, StoredQuotaRefusal } from './log-session-store.js'
-import { type OwnStanding, type OwnWrite, MAX_LATE_MOVED, lateAsksAt, lateHoldEnds, lateHoldMs, writesFollowing } from './log-late-writes.js'
+import { type OwnStanding, type OwnWrite, lateAsksAt, lateHoldEnds, lateHoldMs, writesFollowing } from './log-late-writes.js'
 import { AnchorBook, anchorHeadsAt, settledTailAt, anchorSignatureCheck, type AnchorChainHead, anchorStatementHash, anchorStatementProblem, verifyAnchorStatement, type AnchorAddResult, DEFAULT_SETTLEMENT, MAX_ANCHOR_COVERS, resolveSettlement, quorumOf, segmentWeight, signAnchorStatement, signerWeight, staticSignerSegments, type AnchorStatement, type FactDecision, type DomainDecisions, type HeldFact, type ResolvedSettlement, type SignerSegment } from './log-anchors.js'
 import { ANCHOR_QUORUM_PROGRAM_REF } from './finality-programs.generated.js'
 import type { CertificatePage, DomainFinality, FactStatus, LogCheckpoint, StoredLogEntry, VerifierBinding } from './log-session-types.js'
@@ -134,7 +134,7 @@ import {
   type ActUntil,
   policyFor,
   sampled,
-  type DerivationModule, requestIdOf, commandTopics } from './log-session-derivations.js'
+  type DerivationModule, requestIdOf, commandTopics, sameCommands } from './log-session-derivations.js'
 import { type LogSessionSyncAccess, publishOutbox, syncWithHostOnce } from './log-session-sync.js'
 import { type LogSessionAuthorityAccess, pullAuthorityNow, bootFromHost, selfAdmit } from './log-session-authority.js'
 import { type LogSessionRecoveryAccess, exportHistory, restoreHost } from './log-session-recovery.js'
@@ -593,8 +593,10 @@ class TaggedFacts extends Map<string, SignedFact> {
 const MAX_LATE_REWRITES = 3
 /** How long a checkpoint that would replace a domain's base waits for this device's own writes behind its cut (`settleOwnWrites`). */
 const OWN_WRITES_WAIT_MS = 60_000
-/** Newer writes of this device a late one is tried against (`#undoesNewer`); after more, it stays refused. */
+/** Newer writes of this device a late one is tried against (`#undoesNewer`) before all of them move with it: with more, they do untried. */
 const MAX_LATE_CHECKS = 256
+/** Signing many writes again gives way to the page after this long. */
+const SIGN_SLICE_MS = 20
 const NO_IDS: ReadonlySet<string> = new Set()
 const NO_TIMES: ReadonlySet<number> = new Set()
 
@@ -5579,14 +5581,22 @@ export class LogSession {
    */
   readonly #hostHolds = new Set<string>()
 
-  /** This device's facts by the command id signed into them, the newest per id (`ownFactOfCommand`). */
-  readonly #ownCommands = new Map<string, { readonly domain: string; readonly factId: string; readonly t: number }>()
+  /** This device's facts by the command id signed into them (`ownFactOfCommand`, `revisedWrite`): several where one was written again. */
+  readonly #ownCommands = new Map<string, Map<string, { readonly domain: string; readonly t: number }>>()
 
   #noteOwnCommand(domain: string, factId: string, fact: SignedFact): void {
     if (fact.commandId === undefined || !equalBytes(fact.author, this.identity.publicKey)) return
-    const t = fact.authorTime ?? 0
-    const held = this.#ownCommands.get(fact.commandId)
-    if (held === undefined || held.t <= t) this.#ownCommands.set(fact.commandId, { domain, factId, t })
+    const own = { domain, t: fact.authorTime ?? 0 }, facts = this.#ownCommands.get(fact.commandId)
+    if (facts === undefined) this.#ownCommands.set(fact.commandId, new Map([[factId, own]]))
+    else facts.set(factId, own)
+  }
+
+  /** The facts held that this device signed with `commandId`, in `domain` or anywhere. */
+  #ownFactsOf(commandId: string, domain?: string): { readonly factId: string; readonly domain: string; readonly t: number }[] {
+    const facts = this.#ownCommands.get(commandId)
+    if (facts === undefined) return []
+    for (const [id, f] of facts) if (this.#knownFacts.get(f.domain)?.has(id) !== true) facts.delete(id)
+    return [...facts].flatMap(([factId, f]) => domain === undefined || f.domain === domain ? [{ factId, ...f }] : [])
   }
 
   /**
@@ -5598,9 +5608,9 @@ export class LogSession {
    * through the shared store, a peer's): one map lookup, never a scan.
    */
   ownFactOfCommand(commandId: string): { readonly domain: string; readonly factId: string; readonly fact: SignedFact } | null {
-    const found = this.#ownCommands.get(commandId)
-    const fact = found === undefined ? undefined : this.#knownFacts.get(found.domain)?.get(found.factId)
-    return found === undefined || fact === undefined || this.#refusedWrites.has(found.factId) ? null : { domain: found.domain, factId: found.factId, fact }
+    const found = this.#ownFactsOf(commandId).reduce<{ readonly domain: string; readonly factId: string; readonly t: number } | null>((newest, f) => newest === null || f.t >= newest.t ? f : newest, null)
+    if (found === null || this.#refusedWrites.has(found.factId)) return null
+    return { domain: found.domain, factId: found.factId, fact: this.#knownFacts.get(found.domain)!.get(found.factId)! }
   }
 
   /** Why the service refused this device's write `factId` for good, if it did. */
@@ -7028,10 +7038,8 @@ export class LogSession {
     if (bytesToHex(fact.author) !== me || !fact.parts.some(p => p.kind === 'command')) return false
     if (this.#genesis !== null && (fact.authorTime ?? 0) < this.#genesis.createdAtMs) return false
     if (this.revisedWrite(factId) !== undefined) return false
-    const command = requestIdOf(fact)
-    let rewrites = 0
-    for (const [id, f] of facts) if (id !== factId && this.#origins.has(id) && requestIdOf(f) === command) rewrites++
-    return rewrites < MAX_LATE_REWRITES
+    // The first of them is dated when it was made, each later one is not
+    return this.#ownFactsOf(requestIdOf(fact), domain).filter(f => this.#origins.has(f.factId) && f.t !== origin).length < MAX_LATE_REWRITES
   }
 
   /** Whether the log withdrew `factId`: `open` while its signers may still refuse the withdrawal. */
@@ -7068,17 +7076,16 @@ export class LogSession {
   }
 
   /**
-   * Whether the late write `factId`, written again now, would undo one of `newer` (this device's
-   * writes after it). Topics are opaque, so it is tried on a copy of the state: the late write, then
-   * each newer one again. Where each of those is still accepted and changes nothing, what it did
+   * Whether `moved`, writes of this device written again now in this order, would undo one of
+   * `newer` (its writes after them). Topics are opaque, so it is tried on a copy of the state: the
+   * moved ones, then each newer one again. Where each of those is still accepted and changes nothing, what it did
    * stands beside the late write (two notes of one topic); a second value of the same record, an
-   * append, a removed record or an assumed last write shows as a change or a refusal, and the late
-   * write stays refused. Null: the state it would be tried on is not folded yet.
+   * append, a removed record or an assumed last write shows as a change or a refusal. Null: the state it would be tried on is not folded yet.
    */
-  async #undoesNewer(domain: string, factId: string, newer: readonly LogRow[]): Promise<boolean | null> {
+  async #undoesNewer(domain: string, moved: readonly SignedFact[], newer: readonly SignedFact[]): Promise<boolean | null> {
     if (newer.length === 0) return false
-    const fact = this.#knownFacts.get(domain)?.get(factId), live = this.#engines.get(domain)
-    if (fact === undefined || live === undefined || newer.length > MAX_LATE_CHECKS) return true
+    const live = this.#engines.get(domain)
+    if (live === undefined) return true
     const engine = live.trial()
     const tryOn = async (f: SignedFact): Promise<boolean> => {
       const outcomes = await this.#fold(engine, [{
@@ -7089,13 +7096,16 @@ export class LogSession {
     try {
       await this.#syncBindings(engine, domain, Number.MAX_SAFE_INTEGER)
       // Refused by its own program it changes nothing: written again, it says why
-      if (!await tryOn(fact)) return false
-      const states = [...engine.topics].map(topic => [topic, engine.getTopicState(topic)] as const)
-      for (const { fact: f } of newer) if (!await tryOn(f)) return true
-      return states.some(([topic, state]) => {
-        const now = engine.getTopicState(topic)
-        return now !== state && forkStateDigest(now) !== forkStateDigest(state)
-      })
+      let changes = false
+      for (const f of moved) if (await tryOn(f)) changes = true
+      if (!changes) return false
+      const states = new Map([...engine.topics].map(topic => [topic, engine.getTopicState(topic)] as const))
+      const changed = (topic: string): boolean => {
+        const now = engine.getTopicState(topic), before = states.get(topic)
+        return now !== before && forkStateDigest(now) !== forkStateDigest(before)
+      }
+      for (const f of newer) if (!await tryOn(f) || commandTopics(f).some(changed)) return true
+      return [...states.keys()].some(changed)
     } catch (error) {
       if (error instanceof FoldInterruptedError && error.reason === 'fact-unfinished') return null
       return true
@@ -7175,7 +7185,7 @@ export class LogSession {
   }
 
   /** Where this device's write stands (`OwnStanding`), or null: refused for good, it is none any more. */
-  #standingOf(domain: string, factId: string, fact: SignedFact): OwnStanding | null {
+  #standingOf(domain: string, factId: string, fact: SignedFact, queued: ReadonlySet<string>): OwnStanding | null {
     if (this.#refusedWrites.has(factId) || this.#quotaRefused.has(factId) || this.#superseded.has(factId)) return null
     // Taken back for good, or perhaps: what the log withdrew must not come back under another id
     const withdrawal = this.#withdrawal(factId)
@@ -7187,7 +7197,7 @@ export class LogSession {
     if (this.#unsent.has(factId) && this.#anchors.get(domain)?.listedBy(this.identity.publicKeyHex, this.#aliases(domain, factId)) !== true) return 'free'
     // Somebody has it, and it is in time: the signers will take it
     const slackMs = this.#settlement(domain)?.slackMs ?? this.#sequencePolicy(domain)?.windowMs ?? 0
-    const elsewhere = this.#heldElsewhere.has(factId) || !this.#pendingOutbox.some(item => item.factId === factId)
+    const elsewhere = this.#heldElsewhere.has(factId) || !queued.has(factId)
     return elsewhere && (fact.authorTime ?? 0) + slackMs > this.#hostNow() ? 'taken' : 'out'
   }
 
@@ -7195,11 +7205,11 @@ export class LogSession {
   #ownWritesAfter(domain: string, factId: string): OwnWrite[] {
     const facts = this.#knownFacts.get(domain), fact = facts?.get(factId), from = this.#origins.get(factId)
     if (facts === undefined || fact === undefined || from == null) return []
-    const own: OwnWrite[] = []
+    const own: OwnWrite[] = [], queued = new Set(this.#pendingOutbox.map(item => item.factId))
     for (const [id, origin] of this.#origins) {
       const f = facts.get(id), place = origin ?? f?.authorTime ?? 0
       if (f === undefined || id === factId || place <= from) continue
-      const standing = this.#standingOf(domain, id, f)
+      const standing = this.#standingOf(domain, id, f, queued)
       if (standing !== null) own.push({ id, fact: f, place, topics: commandTopics(f), standing })
     }
     return writesFollowing(commandTopics(fact), own)
@@ -7207,31 +7217,40 @@ export class LogSession {
 
   /**
    * What becomes of the late write `factId`:
-   * - `again`: written again now, and with it `following`, its later writes, in their old order;
+   * - `again`: written again now, and with it `following`, its later writes, in their old order. `after`: the later ones it was judged by;
    * - `waits`: a later one may be with somebody. Until its signers decided it, `following` is kept back (`#heldBackWrites`);
    * - `stays`: refused for good. It would undo a write the log has, or one this log's windows are too long to wait for;
    * - `soon`: asked again shortly. `gone`: nothing to do any more.
    */
-  async #judgeLate(domain: string, factId: string): Promise<{ readonly kind: 'again' | 'waits'; readonly following: readonly OwnWrite[] } | { readonly kind: 'stays' } | { readonly kind: 'soon' } | { readonly kind: 'gone' }> {
+  async #judgeLate(domain: string, factId: string): Promise<{ readonly kind: 'again'; readonly following: readonly OwnWrite[]; readonly after: readonly OwnWrite[] } | { readonly kind: 'waits'; readonly following: readonly OwnWrite[] } | { readonly kind: 'stays' } | { readonly kind: 'soon' } | { readonly kind: 'gone' }> {
     if (!this.#lateRewritable(domain, factId)) return { kind: 'gone' }
-    const undoes = await this.#undoesNewer(domain, factId, this.#newerOwnWrites(domain, factId))
+    const fact = this.#knownFacts.get(domain)!.get(factId)!, newer = this.#newerOwnWrites(domain, factId).map(r => r.fact)
+    const tried = newer.length <= MAX_LATE_CHECKS
+    const undoes = tried ? await this.#undoesNewer(domain, [fact], newer) : true
     if (undoes === null) return { kind: 'soon' }
     // The later ones keep their dates
-    if (!undoes) return { kind: 'again', following: [] }
+    if (!undoes) return { kind: 'again', following: [], after: [] }
     const after = this.#ownWritesAfter(domain, factId)
     const free = after.filter(w => w.standing === 'free'), taken = after.filter(w => w.standing === 'taken')
-    if (free.length > MAX_LATE_MOVED || (taken.length > 0 && after.length > MAX_LATE_CHECKS)) return { kind: 'stays' }
-    // None of them goes past a write that keeps its place, where it would undo that one
-    if (taken.length > 0) for (const { id, place } of [{ id: factId, place: Number.NEGATIVE_INFINITY }, ...free]) {
-      const later = taken.filter(w => w.place > place).map(w => ({ id: w.id, fact: w.fact, t: w.fact.authorTime ?? 0 }))
-      const harms = await this.#undoesNewer(domain, id, later.sort(compareAuthored))
+    // None of them goes past a write that keeps its place, where it would undo that one. Those between the same two such writes are tried together
+    for (let from = Number.NEGATIVE_INFINITY; ;) {
+      const later = taken.filter(w => w.place > from)
+      if (later.length === 0) break
+      const until = Math.min(...later.map(w => w.place))
+      const moved = [...from === Number.NEGATIVE_INFINITY ? [fact] : [], ...free.filter(w => w.place > from && w.place <= until).map(w => w.fact)]
+      const harms = await this.#undoesNewer(domain, moved, later.map(w => ({ id: w.id, fact: w.fact, t: w.fact.authorTime ?? 0 })).sort(compareAuthored).map(r => r.fact))
       if (harms === null) return { kind: 'soon' }
-      if (harms) return { kind: 'stays' }
+      if (harms) {
+        // Perhaps it can go without the others after all
+        const alone = tried ? true : await this.#undoesNewer(domain, [fact], newer)
+        return alone === null ? { kind: 'soon' } : alone ? { kind: 'stays' } : { kind: 'again', following: [], after: [] }
+      }
+      from = until
     }
     if (after.some(w => w.standing === 'out')) return { kind: lateHoldMs(this.#settlement(domain)) === null ? 'stays' : 'waits', following: after }
     // Under its old date a later one may still count where a new one would not
     if (free.length > 0 && (!this.#mayWriteNow(domain) || !this.#assumptionsHold(domain, factId, free))) return { kind: 'stays' }
-    return { kind: 'again', following: free }
+    return { kind: 'again', following: free, after }
   }
 
   #mayWriteNow(domain: string): boolean {
@@ -7261,20 +7280,34 @@ export class LogSession {
    * (`LogSessionStore.moveAuthored`). How many it wrote: 0 where something changed since they were
    * judged, which is then judged again.
    */
-  async #writeAgain(domain: string, factId: string, following: readonly OwnWrite[]): Promise<number> {
+  async #writeAgain(domain: string, factId: string, following: readonly OwnWrite[], after: readonly OwnWrite[]): Promise<number> {
     let taken = false
     const written = await this.#withDomainLock(domain, async () => {
       const facts = this.#knownFacts.get(domain)!
       // One being written now has its date already and must not come before these
       if (this.#writing.has(domain) || !this.#lateRewritable(domain, factId) || this.#withdrawal(factId) !== 'none') return []
       const now = this.#ownWritesAfter(domain, factId)
-      if (following.length > 0 && (now.length !== following.length || now.some((w, i) => w.id !== following[i]!.id || w.standing !== 'free'))) return []
+      if (following.length > 0 && (now.length !== after.length || now.some((w, i) => w.id !== after[i]!.id || w.standing !== after[i]!.standing))) return []
       const renamed = new Map<string, string>(), moves: OwnMove[] = [], groups: PendingOutboxItem[][] = []
+      const queued = new Map(this.#pendingOutbox.map(item => [item.factId, item]))
+      // By date, the facts that serve a write (previews, claims): they carry its date
+      const serving = new Map<number, string[]>()
+      for (const { domain: d, factId: id, fact } of this.#pendingOutbox) {
+        if (d !== domain || fact.parts.some(p => p.kind === 'command')) continue
+        const at = fact.authorTime ?? 0, ids = serving.get(at)
+        if (ids === undefined) serving.set(at, [id])
+        else ids.push(id)
+      }
+      const ids = [factId, ...following.map(w => w.id)]
       const first = this.#authorNow(domain), ended = this.#startWriting(domain, first)
+      // Whatever is written while these are signed is dated after all of them
+      this.#lastAuthored = first + ids.length - 1
       try {
-        for (const id of [factId, ...following.map(w => w.id)]) {
-          const fact = facts.get(id)!, authorTime = id === factId ? first : this.#authorNow(domain)
-          const sent = this.#pendingOutbox.find(item => item.factId === id)
+        let busySince = Date.now()
+        for (const [i, id] of ids.entries()) {
+          if (Date.now() - busySince > SIGN_SLICE_MS) { await new Promise<void>(resolve => { setTimeout(resolve, 0) }); busySince = Date.now() }
+          const fact = facts.get(id), authorTime = first + i, sent = queued.get(id)
+          if (fact === undefined) return []
           // A group's write goes out under the group's current epoch
           const epoch = fact.label === 'public' ? undefined : (this.getGroupKey(fact.label)?.epoch ?? fact.epoch ?? 1)
           const { signature: _signature, nonce: _nonce, epoch: _epoch, ...rest } = fact
@@ -7295,7 +7328,7 @@ export class LogSession {
           const late = this.#decisions.get(domain)?.decisions.get(id) === 'refused'
           moves.push({
             domain, from: id, fact, onlyUnsent: !late, origin: this.#origins.get(id)!,
-            serving: this.#pendingOutbox.filter(i => i.domain === domain && i.factId !== id && i.fact.authorTime === fact.authorTime && !i.fact.parts.some(p => p.kind === 'command')).map(i => i.factId),
+            serving: (serving.get(fact.authorTime ?? 0) ?? []).filter(s => s !== id),
             to: group.map(item => ({ ...item, unsent: true as const })),
             ...(late ? { code: 'late', reason: 'authored before a closed window' } : { code: 'moved', reason: 'written again behind an earlier write that came too late' }),
           })
@@ -7311,19 +7344,19 @@ export class LogSession {
         }
         for (const m of moves) this.#noteMoved(domain, m.from, m.fact, m.code, m.reason)
         for (const id of forgotten) this.#forgetOwn(domain, id)
-        const ids: string[] = []
+        const made: string[] = []
         for (const [i, group] of groups.entries()) for (const item of group) {
-          const seq = seqs[ids.length]
+          const seq = seqs[made.length]
           facts.set(item.factId, item.fact)
           this.#ingestClaims(item.fact)
           if (item.fact.parts.some(p => p.kind === 'command')) this.#noteOwnWrite(domain, item.factId, moves[i]!.origin)
           this.#unsent.set(item.factId, domain)
           this.#pendingOutbox.push(seq === undefined ? item : { ...item, seq })
-          ids.push(item.factId)
+          made.push(item.factId)
         }
         await this.#rebuildDomainEngineNow(domain)
         for (const m of moves) perfCount(`session.ownWrite.rewritten:${m.code}`)
-        return ids
+        return made
       } finally {
         ended()
       }
@@ -7393,8 +7426,12 @@ export class LogSession {
     const undecided = this.#ownUndecided.get(domain), decisions = this.#decisions.get(domain)?.decisions
     const settlement = this.#settlement(domain)
     let held: Set<number> | null = null
-    for (const id of decisions === undefined ? [] : undecided ?? []) {
-      if (decisions!.get(id) !== 'refused') continue
+    const late = decisions === undefined ? [] : [...undecided ?? []].filter(id => decisions.get(id) === 'refused')
+      .map(id => ({ id, place: this.#origins.get(id) ?? 0 })).sort((x, y) => x.place - y.place)
+    // A late one behind an earlier one kept back waits with it, as do those behind both
+    const behind = new Set<string>()
+    for (const { id } of late) {
+      if (behind.has(id)) continue
       const holdMs = lateHoldMs(settlement)
       if (holdMs === null) break
       // One the log may have withdrawn holds up nothing
@@ -7410,7 +7447,10 @@ export class LogSession {
       const asks = lateAsksAt(after, settlement!)
       if (asks !== null && asks > this.#hostNow()) note?.(asks)
       if (asks === null || asks > this.#hostNow()) held.add(this.#knownFacts.get(domain)!.get(id)!.authorTime ?? 0)
-      for (const w of after) if (w.standing !== 'taken') held.add(w.fact.authorTime ?? 0)
+      for (const w of after) {
+        behind.add(w.id)
+        if (w.standing !== 'taken') held.add(w.fact.authorTime ?? 0)
+      }
     }
     return held ?? NO_TIMES
   }
@@ -7561,7 +7601,7 @@ export class LogSession {
           if (this.#withdrawal(w.id) === 'open') this.#withdrawalOpen.add(w.id)
         }
         if (verdict.kind === 'waits') continue
-        const wrote = await this.#writeAgain(domain, id, verdict.following)
+        const wrote = await this.#writeAgain(domain, id, verdict.following, verdict.after)
         // Something changed since it was judged
         if (wrote === 0) waiting = true
         written += wrote
@@ -7620,7 +7660,6 @@ export class LogSession {
    * one, or undefined when it was not.
    */
   revisedWrite(factId: string): string | undefined {
-    const me = this.identity.publicKeyHex
     let domain: string | undefined, command: string | undefined, t = Number.NEGATIVE_INFINITY
     const refused = this.#refusedWrites.get(factId)
     if (refused !== undefined) { domain = refused.domain; command = refused.commandId }
@@ -7629,13 +7668,9 @@ export class LogSession {
       if (f !== undefined) { domain = d; command = requestIdOf(f); t = f.authorTime ?? 0 }
     }
     if (domain === undefined || command === undefined) return undefined
-    let newest: { id: string; t: number } | undefined
-    for (const [id, f] of this.#knownFacts.get(domain) ?? []) {
-      if (id === factId || f.commandId !== command || bytesToHex(f.author) !== me) continue
-      const at = f.authorTime ?? 0
-      if (at > t && (newest === undefined || at > newest.t)) newest = { id, t: at }
-    }
-    return newest?.id
+    let newest: { readonly factId: string; readonly t: number } | undefined
+    for (const f of this.#ownFactsOf(command, domain)) if (f.factId !== factId && f.t > t && (newest === undefined || f.t > newest.t)) newest = f
+    return newest?.factId
   }
 
   /** Whether this device's write `factId`, refused as past the guest limits, is still to be written again. */
@@ -9149,9 +9184,34 @@ export class LogSession {
       .map(([id, fact]) => ({ id, fact, t: fact.authorTime ?? 0 }))
       // A guest fact past the limits is out of the fold, provisionally while past the cut
       .filter(r => decisions?.get(r.id) !== 'refused' && !this.#quotaRefused.has(r.id) && !(base && r.t <= base.throughMs) && !this.#movedElsewhere(r.id))
-    rows.sort(compareAuthored)
+    const again = this.#writtenAgain(rows.filter(r => decisions?.get(r.id) === undefined), [])
+    const shown = again.size === 0 ? rows : rows.filter(r => !again.has(r.id))
+    shown.sort(compareAuthored)
     // The final prefix: every fact at or before the cut is decided (refused ones are out) and held
-    return { rows, base, finalCount: through === null ? 0 : rows.filter(r => r.t <= through).length }
+    return { rows: shown, base, finalCount: through === null ? 0 : shown.filter(r => r.t <= through).length }
+  }
+
+  /**
+   * Of `open`, facts of others nobody decided yet, those their author has written again, by the
+   * newer copy held (among `open` or the `settled` ones): the signers refused the old one, and
+   * their statement is only not here yet. A request then shows once while both copies are held.
+   */
+  #writtenAgain(open: readonly LogRow[], settled: readonly LogRow[]): ReadonlySet<string> {
+    const copies = new Map<string, LogRow[]>()
+    for (const row of [...open, ...settled]) {
+      if (row.fact.commandId === undefined) continue
+      const same = copies.get(row.fact.commandId)
+      if (same === undefined) copies.set(row.fact.commandId, [row])
+      else same.push(row)
+    }
+    if (copies.size === 0) return NO_IDS
+    const again = new Set<string>()
+    for (const { id, fact, t } of open) {
+      // This device's own: `#movedElsewhere`
+      if (this.#origins.has(id)) continue
+      if (copies.get(requestIdOf(fact))?.some(c => c.t > t && equalBytes(c.fact.author, fact.author) && sameCommands(c.fact, fact)) === true) again.add(id)
+    }
+    return again
   }
 
   /** A lane domain's rows: the final facts in their settled order, then the held facts none has settled, by author time. */
@@ -9168,7 +9228,8 @@ export class LogSession {
       if (behind.size > 0 && this.#aliases(domain, id).some(a => behind.has(a))) continue
       tail.push({ id, fact, t })
     }
-    const rows = positioned<LogRow>([...settled, ...tail.sort(compareAuthored)], from)
+    const again = this.#writtenAgain(tail, settled)
+    const rows = positioned<LogRow>([...settled, ...tail.filter(r => !again.has(r.id)).sort(compareAuthored)], from)
     const last = rows[settled.length - 1]
     const position = last !== undefined ? positionOf(last) : from
     if (position === undefined) this.#lanePositions.delete(domain)

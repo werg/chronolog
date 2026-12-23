@@ -141,9 +141,11 @@ late write on a copy of the state, then its own newer writes to those topics on 
 - One would change something (a second entry of a list, a newer edit of the same record): the late
   write and the newer ones are written again now, in their old order. "Newer" is followed from write
   to write: one that writes topics `a` and `b` brings the later ones on `b`. What a write assumed of
-  another that moves (`assumes`) names the new one. This holds for at most 1,024 newer writes.
+  another that moves (`assumes`) names the new one. Nothing limits how many move. With more than 256
+  newer ones the device doesn't try first whether the late one disturbs them: they all move.
 - One would change something and has to keep its place: it is in the log, or its date was asked for.
-  Then the late write stays refused, and `refusals()` names it.
+  Then the late write stays refused, and `refusals()` names it with what it wrote, so the page can
+  offer to send it again. One in its place that the moved writes leave as it is holds up nothing.
 
 After such a move the person's writes stand behind what others wrote meanwhile, also where one of
 them was still in time under its old date. `tx.opId`, `tx.factId` and `tx.authorTimestampMs` are those
@@ -155,8 +157,14 @@ old fact with the code `late`, or `moved` where it was in time.
 refused it, or it never left the device. The store marks a write made offline as unsent
 (`StoredOutboxItem.unsent`) and takes the mark off, durably, before the write goes to a link or the
 service or into an exported history. Anything without the mark may be with somebody. The old facts
-go and the new ones come in one step of the store (`LogSessionStore.moveAuthored`), which the next
-session finishes if the page dies in it. Two tabs over one store never both move a write.
+go and the new ones come in one step (`LogSessionStore.moveAuthored`): they are stored apart first, in
+parts of about 1 MiB, then one small record makes them valid, and the next session finishes what is
+left if the page dies in it. Two tabs over one store never both move a write.
+
+**A reader who holds both copies shows one.** The new fact carries the id of the request, its author
+and its commands, so a device that gets it before the signers' statement leaves the old copy out of what it
+shows (`LogSession.#writtenAgain`). This decides nothing: which of them counts is up to the signers, and
+the same on every device. Somebody else's write under the same id takes nothing out.
 
 **The wait.** A newer write that was handed to a link, or sent without an answer, may still count.
 Until its signers decide it, the late write waits, and with it everything newer on those topics: it

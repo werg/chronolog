@@ -224,6 +224,12 @@ export function commandTopics(fact: SignedFact): readonly string[] {
   return fact.parts.flatMap(p => p.kind === 'command' ? [p.topic] : [])
 }
 
+/** Whether two facts write the same topics with the same commands: a fact written again does. */
+export function sameCommands(a: SignedFact, b: SignedFact): boolean {
+  const commands = (fact: SignedFact) => JSON.stringify(fact.parts.flatMap(p => p.kind === 'command' ? [[p.topic, p.command]] : []))
+  return commands(a) === commands(b)
+}
+
 const intents = new WeakMap<SignedFact, string>()
 
 /**

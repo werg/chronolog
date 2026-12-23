@@ -19,6 +19,27 @@ const writeFailure = (err: unknown): Error => err instanceof Error ? err : new E
 
 /** Marks taken off in one change (`handOut`), within a store's conditional batch. */
 const HAND_OUT_ROWS = 100
+
+/** Bytes of one stored part of a move (`moveAuthored`), about: no row and no transaction grows with how much moves. */
+const MOVE_PART_BYTES = 1024 * 1024
+
+/** How old parts of a move that never came to be are when they are cleared away: another tab may still be writing younger ones. */
+const MOVE_PARTS_KEPT_MS = 24 * 60 * 60_000
+
+type RowChange = readonly [key: string, value: Uint8Array | null]
+
+/** `changes` in parts that each fit a store's conditional batch with the part's own removal. */
+function moveParts(changes: readonly RowChange[]): RowChange[][] {
+  const parts: RowChange[][] = []
+  let bytes = Number.POSITIVE_INFINITY
+  for (const change of changes) {
+    const size = change[0].length + (change[1]?.byteLength ?? 0)
+    if (bytes + size > MOVE_PART_BYTES || parts.at(-1)!.length === BYTES_STORE_CONDITIONAL_BATCH_LIMIT - 1) { parts.push([]); bytes = 0 }
+    parts.at(-1)!.push(change)
+    bytes += size
+  }
+  return parts
+}
 export interface StoredOutboxItem {
   readonly seq: number
   readonly domain: string
@@ -371,13 +392,18 @@ export class LogSessionStore {
   }
 
   /**
-   * Put writes of this device in the place of old ones, all or none, also through a crash: the whole
-   * change is stored as one record first, and whoever opens the store next finishes it. Answers the
+   * Put writes of this device in the place of old ones, however many, all or none, also through a
+   * crash: the whole change is stored apart first, in parts (`mp/`), then in one step the record that
+   * names them (`mv`), and whoever opens the store next finishes it. Answers the
    * new rows' `seq`s and the old facts forgotten (nobody was given them), or null, with nothing
    * changed: one was handed out meanwhile, or another session moved it.
    */
   moveAuthored(moves: readonly OwnMove[]): Promise<{ readonly seqs: readonly number[]; readonly forgotten: ReadonlySet<string> } | null> {
+    let made: string[] = []
     return this.#alone(async () => {
+      // Another session was faster: these are of the attempt before
+      if (made.length > 0) await deleteBytesMany(this.#store, made.map(k => this.#prefix + k))
+      made = []
       const forgotten = new Set<string>(), seqs: number[] = []
       const isUnsent = async (id: string) => {
         const row = await this.#store.get(this.#prefix + `o/${id}`)
@@ -400,30 +426,38 @@ export class LogSessionStore {
       }
       const domain = moves[0]?.domain ?? ''
       for (const id of forgotten) drop.push(`f/${seg(domain)}/${id}`, `o/${id}`, `origin/${id}`)
-      const changes = [...put.map(e => [e.key, e.value]), ...[...new Set(drop)].map(k => [this.#prefix + k, null])]
-      return { put: [{ key: this.#prefix + 'mv', value: encodeKernelCbor({ changes }) }], answer: { seqs, forgotten } }
+      const id = `${pad(Date.now())}-${bytesToHex(globalThis.crypto.getRandomValues(new Uint8Array(8)))}`
+      const parts = moveParts([...put.map((e): RowChange => [e.key, e.value]), ...[...new Set(drop)].map((k): RowChange => [this.#prefix + k, null])])
+      for (const [i, changes] of parts.entries()) {
+        made.push(`mp/${id}/${i}`)
+        await this.#store.put(this.#prefix + made.at(-1)!, encodeKernelCbor({ changes }))
+      }
+      return { put: [{ key: this.#prefix + 'mv', value: encodeKernelCbor({ id, parts: parts.length }) }], answer: { seqs, forgotten } }
     })
   }
 
   /**
-   * Carry out a stored move (`moveAuthored`), from its start where that had begun, and forget it.
-   * Several sessions may do so at once: each part is written only while the move is still stored, so
-   * none lands on what became of the new rows after it.
+   * Carry out what is left of a stored move (`moveAuthored`), and forget it: each part goes with its
+   * changes. Several sessions may do so at once: a part is written only while the move is still
+   * stored, so none lands on what became of the new rows after it.
    */
   async #finishMove(): Promise<void> {
     const store = this.#store, key = this.#prefix + 'mv'
     const move = await store.get(key)
     if (move === null) return
-    const changes = (decodeKernelCbor(move) as { readonly changes: readonly (readonly [string, Uint8Array | null])[] }).changes.map(([k, value]) => ({ key: k, value }))
-    changes.push({ key, value: null })
-    if (store.conditionalBatch !== undefined) {
-      for (let at = 0; at < changes.length; at += BYTES_STORE_CONDITIONAL_BATCH_LIMIT) {
-        if (!await store.conditionalBatch({ key, expected: move }, changes.slice(at, at + BYTES_STORE_CONDITIONAL_BATCH_LIMIT))) return
+    const { id, parts } = decodeKernelCbor(move) as { readonly id: string; readonly parts: number }
+    for (let i = 0; i <= parts; i++) {
+      const partKey = i === parts ? key : this.#prefix + `mp/${id}/${i}`
+      const part = i === parts ? null : await store.get(partKey)
+      if (part === null && i < parts) continue
+      const changes = part === null ? [] : (decodeKernelCbor(part) as { readonly changes: readonly RowChange[] }).changes.map(([k, value]) => ({ key: k, value }))
+      if (store.conditionalBatch !== undefined) {
+        if (!await store.conditionalBatch({ key, expected: move }, [...changes, { key: partKey, value: null }])) return
+        continue
       }
-      return
+      await writeBytesMany(store, changes.flatMap(({ key: k, value }) => value === null ? [] : [{ key: k, value }]))
+      await deleteBytesMany(store, [...changes.flatMap(({ key: k, value }) => value === null ? [k] : []), partKey])
     }
-    await writeBytesMany(store, changes.flatMap(({ key: k, value }) => value === null ? [] : [{ key: k, value }]))
-    await deleteBytesMany(store, changes.flatMap(({ key: k, value }) => value === null ? [k] : []))
   }
 
   /** Record a quota refusal (written before the refused fact leaves the outbox, so a crash keeps the write). */
@@ -488,11 +522,13 @@ export class LogSessionStore {
     const disproofs: StoredDisproof[] = []
     const groupKeys: LoadedSessionState['groupKeys'][number][] = []
     const builds = new Map<string, string>()
+    const oldParts: string[] = [], partsUntil = pad(Date.now() - MOVE_PARTS_KEPT_MS)
     let authorityHistory: LoadedSessionState['authorityHistory'] = null
     for await (const e of this.#store.iteratePrefix!(this.#prefix)) {
       const rest = e.key.slice(this.#prefix.length)
-      const value = decodeKernelCbor(e.value)
       const parts = rest.split('/')
+      if (parts[0] === 'mp') { if (parts[1]! < partsUntil) oldParts.push(e.key); continue }
+      const value = decodeKernelCbor(e.value)
       switch (parts[0]) {
         case 'r': received.push(value as StoredLogEntry); break
         case 'a': anchors.push(value as AnchorStatement); break
@@ -554,6 +590,7 @@ export class LogSessionStore {
           break
       }
     }
+    if (oldParts.length > 0 && !this.#closed) await this.#run(() => deleteBytesMany(this.#store, oldParts))
     outbox.sort((a, b) => a.seq - b.seq)
     this.#outboxSeq = Math.max(this.#outboxSeq, outbox.at(-1)?.seq ?? 0)
     return {

@@ -1,11 +1,12 @@
 import { QuickJsSandbox } from '@chronolog/materializer'
-import { signFact } from '@chronolog/kernel'
+import { computeFactId, decodeSignedFact, encodeSignedFact, signFact } from '@chronolog/kernel'
 import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
 import { describe, expect, it, onTestFinished } from 'vitest'
 import { createAuthorityFact } from './datalog-authority.js'
 import { notaryPolicy } from './log-anchors.js'
 import { LogApplicationSession } from './log-application.js'
 import { reconcilePeerSessions } from './log-peer-facts.js'
+import { LogSessionStore } from './log-session-store.js'
 import { LogService, LogSession, admitPrincipal, createLog, createLogIdentity, generateEpochKey, groupEpoch } from './log-session.js'
 
 /**
@@ -125,6 +126,26 @@ describe('writes made offline on one topic, hours apart', () => {
     expect(await back.refusals()).toEqual([])
     if (!closes) for (const op of ops) expect(await op.finalized()).toMatchObject({ outcome: 'accepted' })
   }, 120_000)
+
+  it('1,500 of them, half of them too late: all arrive in the order they were made', async () => {
+    const p = await page({ slackMs: 60_000 })
+    await away(p, ['late'])
+    const texts = Array.from({ length: 1_500 }, (_, i) => `w${i}`)
+    for (const [i, text] of texts.entries()) {
+      if (i === 0 || i === 750) await p.settle(p.b)
+      await p.write(p.a, text)
+      if (i === 749) { await p.write(p.b, 'b', 'other'); await p.b.sync() }
+    }
+    p.a.setOnline(true)
+    await p.a.caughtUp()
+    await p.settle(p.a, p.b)
+    const all = ['first', 'late', ...texts]
+    expect(await p.whole()).toEqual(all)
+    expect(await p.list(p.a)).toEqual(all)
+    await p.a.recheckOwnWrites()
+    expect(await p.a.refusals()).toEqual([])
+    expect(p.a.status.pendingOperations).toBe(0)
+  }, 400_000)
 
   it('others\' writes made meanwhile stay before them', async () => {
     const p = await page()
@@ -311,6 +332,27 @@ describe('while a later write may be with somebody', () => {
     expect((await p.a.refusals()).length).toBe(inTime ? 1 : 0)
   }, 120_000)
 
+  it('a reader who is handed both copies, and no statement, shows each write once; somebody else under the same id stands beside it', async () => {
+    const p = await waiting({ link: true })
+    const lists = async () => [await p.list(p.a), await p.list(p.b)]
+    // The signers refuse `two` as well: nobody brought it in time
+    p.clock.t += SLACK
+    await p.write(p.a, 'elsewhere', 'other')
+    await p.a.sync(); await p.settle(p.a)
+    expect((await lists())[0]).toEqual(['first', 'one', 'two'])
+    expect((await lists())[1]).toEqual(['first', 'two'])
+    const all = [...new Set([...p.a.session.getEngine('app').listOutcomes()].map(o => o.factId))]
+    await p.b.session.ingestPeerFacts('app', (await p.a.session.peerFacts('app', all)).facts)
+    expect((await lists())[1]).toEqual(['first', 'one', 'two'])
+    // Another author's write under the same request id takes nothing out
+    p.clock.t += 10
+    await p.b.write('list', 'add', 'theirs too', { operationId: p.two.operationId })
+    expect((await lists())[1]).toEqual(['first', 'one', 'two', 'theirs too'])
+    p.b.setOnline(true)
+    await p.settle(p.a, p.b)
+    expect([...await lists(), await p.whole()]).toEqual(Array(3).fill(['first', 'one', 'two', 'theirs too']))
+  }, 120_000)
+
   it('waits on after the page was opened again', async () => {
     const p = await waiting()
     await p.write(p.a, 'three')
@@ -463,6 +505,28 @@ describe('what keeps its place', () => {
     expect(await p.whole()).toEqual(['first', 'one', ...many])
   }, 240_000)
 
+  it('goes past a later write in the log that it leaves as it is, and takes along those it does not', async () => {
+    const p = await page({ module: 'export default { reduce(state, tx) { return { ok: true, state: { ...state, [tx.payload.slice(0, 1)]: tx.payload } } }, query(state) { return state } }' })
+    await away(p, ['x one'])
+    await p.settle(p.b)
+    // Another device got this one, and it is in time
+    const given = await p.write(p.a, 'y one')
+    p.b.setOnline(false)
+    await reconcilePeerSessions(p.a.session, p.b.session)
+    await deliver(p, p.b, given.id)
+    p.b.setOnline(true)
+    await p.settle(p.b)
+    await p.write(p.a, 'x two')
+    p.a.setOnline(true)
+    await p.a.caughtUp()
+    await p.settle(p.a, p.b)
+    expect(p.a.session.revisedWrite(given.id)).toBeUndefined()
+    expect([await p.whole(), await p.list(p.a)]).toEqual([{ f: 'first', x: 'x two', y: 'y one' }, { f: 'first', x: 'x two', y: 'y one' }])
+    await p.a.recheckOwnWrites()
+    expect(await p.a.refusals()).toEqual([])
+    expect(p.a.status.pendingOperations).toBe(0)
+  }, 120_000)
+
   it('writes that grow too old while the outbox is sent are settled before they go', async () => {
     const p = await page()
     await away(p, ['one', 'two'])
@@ -596,6 +660,32 @@ describe('a move is whole, whatever happens to the device', () => {
     }
     expect(at).toBeGreaterThan(5)
   }, 590_000)
+
+  it('killed while it stores many of them: all are the old ones or all the new ones', async () => {
+    const me = createLogIdentity(), logId = 'b'.repeat(64)
+    const write = (n: number, authorTime: number) => {
+      const fact = decodeSignedFact(encodeSignedFact(signFact({ v: 1, author: me.publicKey, authorTime, target: { kind: 'log', logId }, label: 'public', commandId: `op${n}`, parts: [{ kind: 'command', topic: 'list', command: 'add', input: `w${n}` }] }, me.signingSeed)))
+      return { domain: 'app', fact, factId: computeFactId(fact) }
+    }
+    const old = Array.from({ length: 100 }, (_, i) => write(i, 1_000 + i)), next = old.map((_, i) => write(i, 9_000 + i))
+    const ids = (items: readonly { readonly factId: string }[]) => items.map(i => i.factId)
+    for (let at = 0; ; at++) {
+      const device = failing()
+      const first = new LogSessionStore(device.store, logId)
+      first.putGenesis(null)
+      for (const item of old) first.putAuthored([{ ...item, unsent: true }], 1_000)
+      await first.flush()
+      device.killAfter(at)
+      await first.moveAuthored(old.map((o, i) => ({ domain: 'app', from: o.factId, fact: o.fact, onlyUnsent: true, serving: [], to: [{ ...next[i]!, unsent: true as const }], origin: 1_000 + i, code: 'moved', reason: '' }))).catch(() => undefined)
+      const left = await new LogSessionStore(device.inner, logId).load()
+      const outbox = ids(left!.outbox), moved = outbox.includes(next[0]!.factId)
+      expect(outbox, `killed at write ${at}`).toEqual(ids(moved ? next : old))
+      expect([...left!.facts.get('app')!.keys()].sort()).toEqual(ids(moved ? next : old).sort())
+      if (device.killed()) continue
+      expect(moved).toBe(true)
+      break
+    }
+  }, 120_000)
 
   it('two tabs settle the same writes at once: each arrives once, in both', async () => {
     const p = await page()

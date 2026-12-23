@@ -24,9 +24,6 @@ export interface OwnWrite {
   readonly standing: OwnStanding
 }
 
-/** The most writes moved behind one late write; with more, that one stays refused. */
-export const MAX_LATE_MOVED = 1024
-
 /** Of `own`, the writes on `topics`, followed from write to write (one on `a` and `b` brings the later ones on `b`), oldest first. */
 export function writesFollowing(topics: readonly string[], own: readonly OwnWrite[]): OwnWrite[] {
   const seen = new Set(topics)
