@@ -22,6 +22,8 @@ import { utf8 } from '../../packages/canonical/src/index.js'
 import { QuickJsSandbox } from '../../packages/materializer/src/index.js'
 import { ContentAddressedStore, MemoryBytesStore } from '../../packages/records/src/index.js'
 import { LogApplicationSession, wantedNeighbours } from '../../packages/peer-session/src/log-application.js'
+// Loaded now: the mesh imports it lazily at its first dial, in real time, while the simulated clock runs on
+import '../../packages/peer-session/src/log-rtc.js'
 import { LogService, LogSession, admitPrincipal, createLog, createLogIdentity, type LogPrincipalIdentity } from '../../packages/peer-session/src/log-session.js'
 import { CountingBytesStore, meteredHost, meteredRtcNetwork, meterTotals, newMeter, pushHub, resetLinks, resetMeter, type Meter } from './page-harness.js'
 import { BUDGET } from './budgets.js'
