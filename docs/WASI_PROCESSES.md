@@ -549,10 +549,14 @@ the size itself is held to `maxMemoryBytes`.
 
 **What a run changes in `/src` lands as one commit when it ends.** A resident process keeps its changes
 in its checkpoint until then: each step sees what the earlier ones wrote, on any device, and the
-branch has none of it before the process has ended. The commit's parent is the head the first change was made
-on. When the branch has moved since, the commit is kept under `refs/conflicts/<branch>/`, as for any push.
-A fork sees what was changed before it, and the process it is a fork of commits that. It makes a commit
-itself, of all it sees, only when it goes on changing `/src`. A process that is killed commits nothing.
+branch has none of it before the process has ended. The changes are those since the head the first of them
+was made on. When the branch has moved since, they are compared with it, file by file, and go on top of
+it; what both sides changed alike is committed once. If both changed a file differently (its content or
+its mode, or one deleted it, or has a directory there), the whole commit is kept under
+`refs/conflicts/<branch>/`, on the head it was made on, and the branch stays as it is. The step that ends
+the process reads the branch where the log has it, so every device decides the same.
+A fork sees what was changed before it. It makes a commit of all it sees only when it goes on changing
+`/src`; the process it is a fork of commits its own. A process that is killed commits nothing.
 
 **A control file sends what is written to it once.** Commands written to `/db/<topic>/exec` or
 `/sys/topics/<topic>/ctl` are sent when the program syncs or closes the file or ends, which empties

@@ -320,6 +320,12 @@ const isListRef = (ref: unknown): ref is string => typeof ref === 'string' && CA
 const refBytes = (ref: JsonValue): number => isRecord(ref) && Number.isSafeInteger(ref.bytes) ? Math.max(0, ref.bytes as number) : 0
 const sameEntry = (a: SourceTreeEntry | undefined, b: SourceTreeEntry): boolean =>
   a !== undefined && (a === b || (a.mode === b.mode && a.sha === b.sha && JSON.stringify(a.ref) === JSON.stringify(b.ref)))
+const nameOf = (path: string): string => path.slice(path.lastIndexOf('/') + 1)
+const gitFile = (mode: number, bytes: Uint8Array): Pick<SourceTreeEntry, 'mode' | 'sha'> =>
+  ({ mode: mode & 0o111 ? '100755' : '100644', sha: gitObjectSha('blob', bytes) })
+/** Whether both are the same to Git, or both are not there: sealing the same content twice gives two references. */
+const sameObject = (a: Pick<SourceTreeEntry, 'mode' | 'sha'> | undefined, b: Pick<SourceTreeEntry, 'mode' | 'sha'> | undefined): boolean =>
+  a === b || (a !== undefined && b !== undefined && a.mode === b.mode && a.sha === b.sha)
 /** `work` for each of `items`, a few at a time. */
 async function atOnce<T>(items: readonly T[], work: (item: T) => Promise<void>): Promise<void> {
   for (let i = 0; i < items.length; i += 8) await Promise.all(items.slice(i, i + 8).map(work))
@@ -1378,8 +1384,9 @@ export class ChronologFs {
    */
   async flushWrites(blobs: StagedContent[]): Promise<void> {
     if (!this.#srcChanged || (this.#srcOverlay.size === 0 && this.#srcDeleted.size === 0)) return
-    const base = this.#ensureSrcBase()
-    if (base === null || !this.#host.canWrite(base.topic)) return
+    const from = this.#ensureSrcBase()
+    if (from === null || !this.#host.canWrite(from.topic)) return
+    const base = this.#ontoBranch(from)
     const written: StagedContent[] = []
     const { content } = this.#host
     const publicRef = (bytes: Uint8Array, mediaType: string): JsonValue => {
@@ -1401,13 +1408,12 @@ export class ChronologFs {
       for (let at = dir; !changed.has(at); at = parentPath(at)) changed.set(at, new Map())
       return changed.get(dir)!
     }
-    const nameOf = (path: string): string => path.slice(path.lastIndexOf('/') + 1)
     for (const path of this.#srcDeleted) changes(parentPath(path)).set(nameOf(path), null)
     await atOnce([...this.#srcOverlay], async ([path, file]) => {
       const name = nameOf(path)
       if (!(file.content instanceof PagedFile)) { changes(parentPath(path)).set(name, { ...file.content, name }); return }
       const bytes = file.content.bytes()
-      changes(parentPath(path)).set(name, { name, mode: file.mode & 0o111 ? '100755' : '100644', sha: gitObjectSha('blob', bytes), ref: await store(bytes) })
+      changes(parentPath(path)).set(name, { name, ...gitFile(file.mode, bytes), ref: await store(bytes) })
     })
 
     let { files, bytes } = base
@@ -1463,6 +1469,62 @@ export class ChronologFs {
         bytes: Math.max(0, bytes),
       }],
     } }], true)
+  }
+
+  /**
+   * The commit these changes go on: the branch's, once it has moved, or `base` where both sides
+   * changed a file differently since: then the repository keeps the whole commit beside the branch.
+   * It reads the directories of what changed here, and takes out what the branch has already.
+   */
+  #ontoBranch(base: SrcBase): SrcBase {
+    const summary = this.#sourceSummary(base.topic), head = summary?.head
+    if (typeof head !== 'string' || head === base.head || summary?.defaultBranch !== base.branch) return base
+    const deleted = new Set<string>(), there = new Set<string>()
+    const own = (path: string): Pick<SourceTreeEntry, 'mode' | 'sha'> | undefined => {
+      const file = this.#srcOverlay.get(path)
+      return file && (file.content instanceof PagedFile ? gitFile(file.mode, file.content.bytes()) : file.content)
+    }
+    const at = (treeRef: string | null, path: string): SourceTreeEntry | undefined => {
+      const dir = this.#lookupInSourceTree(treeRef, parentPath(path))
+      return dir?.kind === 'dir' ? this.#readSourceTree(dir.treeRef).get(nameOf(path)) : undefined
+    }
+    // Removes what the base had at `path`, and leaves what the branch has there since
+    const remove = (path: string, was: SourceTreeEntry | undefined, now: SourceTreeEntry | undefined): boolean => {
+      if (was === undefined || now === undefined) return true
+      if (sameObject(was, now)) { deleted.add(path); return true }
+      if (!isDirMode(was.mode) || !isDirMode(now.mode)) return this.#srcOverlay.has(path)
+      const entries = this.#readSourceTree(now.ref)
+      return [...this.#readSourceTree(was.ref)].every(([name, entry]) => remove(`${path}/${name}`, entry, entries.get(name)))
+    }
+    const removed = (path: string): boolean => {
+      for (let dir = path; dir !== '/'; dir = parentPath(dir)) if (deleted.has(dir)) return true
+      return false
+    }
+    try {
+      const commit = this.#commit(base.topic, head)
+      if (commit === null) return base
+      const onto: SrcBase = { ...base, head, ...commit }
+      for (const path of this.#srcDeleted) if (!remove(path, at(base.treeRef, path), at(onto.treeRef, path))) return base
+      for (const path of this.#srcOverlay.keys()) {
+        if (removed(path)) continue
+        const was = at(base.treeRef, path), now = at(onto.treeRef, path), file = own(path)
+        // Both made the same of it, or only the branch changed it
+        if (sameObject(file, now) || sameObject(file, was)) { there.add(path); continue }
+        if (!sameObject(was, now)) return base
+        for (let dir = parentPath(path); dir !== '/'; dir = parentPath(dir)) {
+          const entry = at(onto.treeRef, dir)
+          if (entry !== undefined && !isDirMode(entry.mode)) return base
+        }
+      }
+      for (const path of there) this.#srcOverlay.delete(path)
+      this.#srcDeleted.clear()
+      for (const path of deleted) this.#srcDeleted.add(path)
+      return onto
+    } catch (error) {
+      // A branch that cannot be read is left as it is
+      if (error instanceof CasContentInvalidError) return base
+      throw error
+    }
   }
 
   /** The entries the base commit has in `dir`: none where it has no such directory, or a removed one that contradicts itself. */
