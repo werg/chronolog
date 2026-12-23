@@ -1,0 +1,165 @@
+import { bytesToHex, compareBytes, hexToBytes } from '@chronolog/canonical'
+import { authorId, entryCopy, EntryError, entryFromPart, entryId, entryPart, entryRoot, isDigest, readRequest, sealEntries, type Entry, type EntryHead, type EntryPart, type EntryRequest } from './entry.js'
+
+/** One command of an entry (`do/n`). */
+export interface EntryCommand {
+  readonly topic: string
+  readonly command: string
+  readonly input: unknown
+  /** The most fuel its author gives it. */
+  readonly fuel?: number
+}
+/** What an entry states to the authority (`say/n`), or shows beside what it asks for (`note/n`). */
+export interface EntryStatement { readonly relation: string; readonly value: unknown }
+/** The author relied on `topic`'s last accepted write being `entry`; `null`: on there being none yet. */
+export interface EntryExpectation { readonly topic: string; readonly entry: string | null }
+
+/** An entry as a log holds it once it is open, with what its parts say. */
+export interface LogEntry {
+  /** Hex: the entry, and these bytes of it. */
+  readonly id: string
+  readonly copy: string
+  readonly head: EntryHead
+  /** `head.by` in hex. */
+  readonly by: string
+  readonly parts: readonly EntryPart[]
+  /** Null only in an entry nobody signs (`enters: program`) and where its value is wrong. */
+  readonly request: EntryRequest | null
+  readonly commands: readonly EntryCommand[]
+  readonly says: readonly EntryStatement[]
+  readonly notes: readonly EntryStatement[]
+  readonly expects: readonly EntryExpectation[]
+  /** What its programs may read beside what its commands name: hex ids, ascending. */
+  readonly content: readonly string[]
+  /** Those who sign along, ascending. */
+  readonly along: readonly Uint8Array[]
+  /** The family's root log, in hex, if its other logs may take the entry over. */
+  readonly family: string | null
+  /** An entry of another log of the family that this one takes over. Its own seal is the session's to check. */
+  readonly takes: { readonly entry: LogEntry; readonly signed: Entry } | null
+  /** The first part whose value isn't of the kind its name asks for. The entry has its place, and is refused as a whole. */
+  readonly wrong: string | null
+}
+
+export const MAX_ENTRY_CONTENT = 256
+export const MAX_ENTRY_EXPECTATIONS = 64
+
+class WrongValue extends Error {}
+const must = (holds: boolean): void => { if (!holds) throw new WrongValue() }
+const isName = (value: unknown): value is string => typeof value === 'string' && value.length > 0
+const only = (part: EntryPart, count: number) => { must(part.length === count + 1); return part.slice(1) as unknown[] }
+
+function commandOf(part: EntryPart): EntryCommand {
+  must(part.length === 4 || part.length === 5)
+  const [, topic, command, input, fuel] = part as readonly unknown[]
+  must(isName(topic) && isName(command) && (part.length === 4 || (Number.isSafeInteger(fuel) && (fuel as number) > 0)))
+  return { topic: topic as string, command: command as string, input, ...(part.length === 5 ? { fuel: fuel as number } : {}) }
+}
+function statementOf(part: EntryPart): EntryStatement {
+  const [relation, value] = only(part, 2)
+  must(isName(relation))
+  return { relation: relation as string, value }
+}
+/** Ascending, each once: a list with one form only. */
+function digestsOf(part: EntryPart, most: number): Uint8Array[] {
+  const [ids] = only(part, 1)
+  must(Array.isArray(ids) && ids.length > 0 && ids.length <= most && ids.every(isDigest) && ids.every((id, i) => i === 0 || compareBytes(ids[i - 1] as Uint8Array, id) < 0))
+  return ids as Uint8Array[]
+}
+function expectationsOf(part: EntryPart): EntryExpectation[] {
+  const [list] = only(part, 1)
+  must(Array.isArray(list) && list.length > 0 && list.length <= MAX_ENTRY_EXPECTATIONS)
+  const topics = new Set<string>()
+  return (list as unknown[]).map(item => {
+    must(Array.isArray(item) && item.length === 2)
+    const [topic, entry] = item as unknown[]
+    must(isName(topic) && !topics.has(topic) && (entry === null || isDigest(entry)))
+    topics.add(topic as string)
+    return { topic: topic as string, entry: entry === null ? null : bytesToHex(entry as Uint8Array) }
+  })
+}
+function takenOf(part: EntryPart, parts: readonly EntryPart[]): NonNullable<LogEntry['takes']> {
+  // Its commands come from the other entry alone, and so does what they rest on
+  must(parts.every(([name]) => ['request', 'after', 'entry', 'with'].includes(name)))
+  let signed: Entry
+  try { signed = entryFromPart(part) } catch (err) { if (err instanceof EntryError) throw new WrongValue(); throw err }
+  must(!signed.parts.some(([name]) => name === 'entry'))
+  const entry = readEntry(signed)
+  must(entry.wrong === null && entry.family !== null && entry.commands.length > 0 && entry.says.length === 0)
+  return { entry, signed }
+}
+
+/**
+ * What the parts of an entry say. Its names were checked when it was decoded. An entry with a wrong
+ * value says nothing but that. `known`: its id and that of the copy it was opened from, by default its own for one in clear.
+ */
+export function readEntry(entry: Pick<Entry, 'head' | 'seed' | 'parts'>, known?: { readonly id: Uint8Array; readonly copy: Uint8Array }): LogEntry {
+  const { head, parts } = entry, id = known?.id ?? entryId(head, entryRoot(entry.seed, parts))
+  const commands: EntryCommand[] = [], says: EntryStatement[] = [], notes: EntryStatement[] = []
+  const base = { id: bytesToHex(id), copy: bytesToHex(known?.copy ?? entryCopy(id, null)), head, by: bytesToHex(head.by), parts, request: readRequest(parts) }
+  const nothing = { commands: [], says: [], notes: [], expects: [], content: [], along: [], family: null, takes: null }
+  let expects: EntryExpectation[] = [], content: string[] = [], along: Uint8Array[] = [], family: string | null = null, takes: LogEntry['takes'] = null
+  if (base.request === null) return { ...base, ...nothing, wrong: 'request' }
+  for (const part of parts) {
+    const [name] = part, kind = name.slice(0, name.indexOf('/') >>> 0)
+    try {
+      if (kind === 'do') commands.push(commandOf(part))
+      else if (kind === 'say') says.push(statementOf(part))
+      else if (kind === 'note') notes.push(statementOf(part))
+      else if (name === 'expects') expects = expectationsOf(part)
+      else if (name === 'content') content = digestsOf(part, MAX_ENTRY_CONTENT).map(bytesToHex)
+      else if (name === 'with') along = digestsOf(part, MAX_ENTRY_CONTENT)
+      else if (name === 'family') { const [root] = only(part, 1); must(isDigest(root)); family = bytesToHex(root as Uint8Array) }
+      else if (name === 'after') { const [before] = only(part, 1); must(before === null || isDigest(before)) }
+      else if (name === 'entry') takes = takenOf(part, parts)
+    } catch (err) {
+      if (!(err instanceof WrongValue)) throw err
+      return { ...base, ...nothing, wrong: name }
+    }
+  }
+  return { ...base, commands, says, notes, expects, content, along, family, takes, wrong: null }
+}
+
+/** What an author wants an entry to say. */
+export interface EntryDraft {
+  /** Without one it gets a random id. */
+  readonly request?: EntryRequest
+  readonly commands?: readonly EntryCommand[]
+  readonly says?: readonly EntryStatement[]
+  readonly notes?: readonly EntryStatement[]
+  readonly expects?: readonly EntryExpectation[]
+  /** Hex ids, in any order. */
+  readonly content?: Iterable<string>
+  readonly along?: readonly Uint8Array[]
+  readonly family?: string | null
+  /** The id of the author's entry before this one. */
+  readonly after?: Uint8Array | null
+  readonly takes?: Entry
+}
+
+const random = (): Uint8Array => globalThis.crypto.getRandomValues(new Uint8Array(32))
+
+/** The parts that say it. */
+export function draftParts(draft: EntryDraft): EntryPart[] {
+  const { request = { id: bytesToHex(random()) } } = draft, content = [...new Set(draft.content ?? [])].sort()
+  return [
+    ...(content.length > 0 ? [['content', content.map(hexToBytes)] as const] : []),
+    'ends' in request ? ['request', request.id, request.ends] : ['request', request.id],
+    ...(draft.commands ?? []).map((c, i) => [`do/${i}`, c.topic, c.command, c.input, ...(c.fuel === undefined ? [] : [c.fuel])] as const),
+    ...(draft.says ?? []).map((s, i) => [`say/${i}`, s.relation, s.value] as const),
+    ...(draft.notes ?? []).map((s, i) => [`note/${i}`, s.relation, s.value] as const),
+    ...((draft.expects?.length ?? 0) > 0 ? [['expects', draft.expects!.map(e => [e.topic, e.entry === null ? null : hexToBytes(e.entry)])] as const] : []),
+    ...((draft.along?.length ?? 0) > 0 ? [['with', [...draft.along!].sort(compareBytes)] as const] : []),
+    ...(draft.takes !== undefined ? [entryPart(draft.takes)] : []),
+    ...(typeof draft.family === 'string' ? [['family', hexToBytes(draft.family)] as const] : []),
+    ...(draft.after !== undefined ? [['after', draft.after] as const] : []),
+  ]
+}
+
+/** `drafts` as entries in clear by one author, under one signature. */
+export function signDrafts(author: { readonly publicKey: Uint8Array; readonly signingSeed: Uint8Array }, drafts: readonly (EntryDraft & Omit<EntryHead, 'by'>)[]): Entry[] {
+  const by = authorId('ml-dsa-65', author.publicKey)
+  const open = drafts.map(({ log, domain, at, ...draft }) => ({ head: { log, domain, by, at }, seed: random(), parts: draftParts(draft) }))
+  const seals = sealEntries(open.map(e => entryId(e.head, entryRoot(e.seed, e.parts))), author.signingSeed)
+  return open.map((e, i) => ({ ...e, seal: seals[i]! }))
+}

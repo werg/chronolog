@@ -7,18 +7,18 @@
  */
 // First: this run's temporary files (its tools' included) live in an owned run directory
 import '../tools/lib/contain-tmp.mjs'
-import { bytesToHex } from '@chronolog/canonical'
+import { bytesToHex, hexToBytes } from '@chronolog/canonical'
 import { createLogIdentity } from '../packages/peer-session/src/log-session.js'
 import { signLogSignalFrame } from '../packages/peer-session/src/log-signal-frame.js'
 import { encodeLogWire } from '../packages/peer-session/src/log-wire.js'
-import { encodeSignedFact, signFact } from '../packages/kernel/src/codec.js'
+import { encodeEntry, signDrafts } from '@chronolog/kernel'
 
 const id = createLogIdentity()
 const peer = createLogIdentity()
 const logId = 'ab'.repeat(32)
 const now = 1_797_000_000_000
-const fact = signFact({ v: 1, author: id.publicKey, authorTime: now, target: { kind: 'log', logId }, label: 'public', parts: [{ kind: 'command', topic: 'feed', command: 'add', input: 'hello world' }] } as never, id.signingSeed)
-const factBin = encodeSignedFact(fact)
+const entry = signDrafts(id, [{ log: hexToBytes(logId), domain: 'feed', at: now, commands: [{ topic: 'feed', command: 'add', input: 'hello world' }] }])[0]!
+const entryBin = encodeEntry(entry)
 const factWire = encodeLogWire({ t: 'facts', d: 'feed', facts: [fact] })
 // A typical non-trickle browser offer: one data m-line, fingerprint, ICE credentials, host + srflx + relay candidates
 const sdp = ['v=0', 'o=- 4611731400430051336 2 IN IP4 127.0.0.1', 's=-', 't=0 0', 'a=group:BUNDLE 0', 'a=extmap-allow-mixed', 'a=msid-semantic: WMS',
@@ -38,7 +38,7 @@ const rtc = frame('rtc', encodeLogWire(rtcPayload), 'aa'.repeat(32))
 const cursor = frame('cursor', encodeLogWire({ x: 120, y: 340 }), null)
 const relayRequest = (bytes: Uint8Array, to: string | null) => encodeLogWire([logId, bytes, to])
 const rows = {
-  signedFact: { binary: factBin.byteLength, peerWireJson: factWire.length, keyAndSignature: 1952 + 3309 },
+  entry: { binary: entryBin.byteLength, peerWireJson: factWire.length, keyAndSignature: 1952 + 3309 },
   presenceFrame: { binary: presence.bytes.byteLength, keyAndSignature: 1952 + 3309 },
   cursorFrame: { binary: cursor.bytes.byteLength, keyAndSignature: 1952 + 3309 },
   rtcOfferFrame: { binary: rtc.bytes.byteLength, sdpBytes: sdp.length, fromToKeysHex: 2 * 3904, keyAndSignature: 1952 + 3309, relayRequestJson: relayRequest(rtc.bytes, peer.publicKeyHex).length },

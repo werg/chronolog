@@ -1,6 +1,6 @@
 import { base64ToBytes, bytesToBase64, getOwn, utf8, perfCount } from '@chronolog/canonical'
-import { extractClaimAssertions } from '@chronolog/derivations'
-import { FoldInterruptedError, loadedTopic, jetRunsOnWorkers, type ChronologJet, type ComputePriority, type ExecutionProfileId, type JetRegistry, type PendingStep, type SignedFact, type UsageVector } from '@chronolog/kernel'
+import { claimsIn } from '@chronolog/derivations'
+import { FoldInterruptedError, loadedTopic, jetRunsOnWorkers, type ChronologJet, type ComputePriority, type ExecutionProfileId, type JetRegistry, type LogEntry, type PendingStep, type UsageVector } from '@chronolog/kernel'
 import { canonicalJson, type JsonValue } from '@chronolog/protocol'
 import { casRef, computeCasHash, contentResourceHashes, parseCasRef, prefetchMerklePages, type CasNode, type CasPartition, type ContentAddressedStore } from '@chronolog/records'
 import { CONTINUATION_PROFILE, readContinuationDescriptor, type ContinuationDescriptor,
@@ -113,9 +113,9 @@ export interface DerivationClaim {
   /** The claimed run's read set (`cas:sha256-`). `null` on a build's claim; a run's claim without one cannot be checked and counts for nothing. */
   readonly readsRoot: string | null
   readonly factId: string
-  /** Domain label of the fact carrying this claim (`'public'` or a private key-group id). */
+  /** Domain label of the entry carrying this claim (`'public'` or a private key-group id). */
   readonly label?: string
-  /** The author's time of the fact that carried the claim, when it names one. */
+  /** The author's time of the entry that carried the claim, when it names one. */
   readonly atMs?: number
   /**
    * A machine run's working sets (`cas:sha256-`, `MACHINE_HOT_PAGES_FORMAT`): advice a replica that
@@ -1964,10 +1964,9 @@ export class DerivationClaimIndex {
   readonly #byDrv = new Map<string, DerivationClaim[]>()
   readonly #seen = new Set<string>()
 
-  ingest(fact: SignedFact): void {
-    // Most facts carry no claim: checking the signature again for them is work for nothing
-    if (!fact.parts.some(p => p.kind === 'assertion' && p.relation === 'claim')) return
-    for (const c of extractClaimAssertions(fact)) {
+  /** `label`: who may read the entry's domain. */
+  ingest(entry: LogEntry, label: string): void {
+    for (const c of claimsIn(entry)) {
       if (c.kind !== 'execution' || c.runtime === null) continue
       const drvHash = CAS_REF.exec(c.derivationHash)?.[1] ?? c.derivationHash
       const ctx = c.context as { readonly reads?: unknown; readonly hotPages?: unknown; readonly outputContentRef?: JsonValue; readonly readsContentRef?: JsonValue } | null
@@ -1975,13 +1974,13 @@ export class DerivationClaimIndex {
       const hotPages = ctx !== null && typeof ctx === 'object' && typeof ctx.hotPages === 'string' && CAS_REF.test(ctx.hotPages) ? ctx.hotPages : undefined
       const outputContentRef = ctx !== null && typeof ctx === 'object' && ctx.outputContentRef !== undefined ? ctx.outputContentRef : undefined
       const readsContentRef = ctx !== null && typeof ctx === 'object' && ctx.readsContentRef !== undefined ? ctx.readsContentRef : undefined
-      const key = `${fact.label}:${c.factId}:${drvHash}:${c.outputRoot}:${readsRoot}:${c.runtime}`
+      const key = `${label}:${c.entryId}:${drvHash}:${c.outputRoot}:${readsRoot}:${c.runtime}`
       if (this.#seen.has(key)) continue
       this.#seen.add(key)
       let list = this.#byDrv.get(drvHash)
       if (list === undefined) this.#byDrv.set(drvHash, list = [])
-      list.push({ runtime: c.runtime, signerHex: c.signerHex, outputRoot: c.outputRoot, readsRoot, factId: c.factId, label: fact.label,
-        ...(fact.authorTime !== null ? { atMs: fact.authorTime } : {}), ...(hotPages !== undefined ? { hotPages } : {}),
+      list.push({ runtime: c.runtime, signerHex: c.signerHex, outputRoot: c.outputRoot, readsRoot, factId: c.entryId, label,
+        ...(entry.head.at !== null ? { atMs: entry.head.at } : {}), ...(hotPages !== undefined ? { hotPages } : {}),
         ...(outputContentRef !== undefined ? { outputContentRef } : {}), ...(readsContentRef !== undefined ? { readsContentRef } : {}) })
     }
   }

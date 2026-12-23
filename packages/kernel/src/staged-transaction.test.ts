@@ -1,6 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { mldsa65PublicKeyFromSeedSync } from '@chronolog/crypto'
-import { computeIntentId, signFact, type FactPart } from './codec.js'
+import { entryBy } from './entry.fixture.js'
 import { DEFAULT_COST_SCHEDULE } from './fuel.js'
 import { DomainFoldEngine, ProgramRejectedError, type AuthorityOracle, type DomainProgram } from './domain-fold.js'
 
@@ -18,13 +17,12 @@ function makeOracle(): AuthorityOracle {
 describe('Phase 2A: DomainFoldEngine staged atomic multipart transactions', () => {
   it('rolls back earlier parts (state and bindings) atomically when a later part fails', async () => {
     const seed = new Uint8Array(32).fill(9)
-    const author = { seed, pub: mldsa65PublicKeyFromSeedSync(seed) }
-    const seenIntents: string[] = []
+    const seen: string[] = []
 
     const prog: DomainProgram = {
       hash: PROG_HASH,
       reduce(state, command, input, ctx) {
-        seenIntents.push(ctx.intentId)
+        seen.push(ctx.request.id)
         const cur = (state as { count: number; seenA?: number } | undefined) ?? { count: 0 }
         if (command === 'inc') {
           const delta = (input as { by: number }).by
@@ -60,23 +58,9 @@ describe('Phase 2A: DomainFoldEngine staged atomic multipart transactions', () =
     engine.bindInitial('topicC', PROG_HASH, { count: 0 })
 
     // 1. Failing 3-part fact: part 0 succeeds in staging, part 1 observes part 0's staged state and fails, part 2 is skipped.
-    const failingFact = signFact(
-      {
-        v: 1,
-        author: author.pub,
-        authorTime: 1000,
-        target: { kind: 'log', logId: LOG_ID },
-        label: 'public',
-        parts: [
-          { kind: 'command', topic: 'topicA', command: 'inc', input: { by: 5 } },
-          { kind: 'command', topic: 'topicB', command: 'readA_and_fail', input: {} },
-          { kind: 'command', topic: 'topicC', command: 'inc', input: { by: 99 } },
-        ],
-      },
-      author.seed,
-    )
+    const failingFact = entryBy(seed, 1000, { commands: [{ topic: 'topicA', command: 'inc', input: { by: 5 } }, { topic: 'topicB', command: 'readA_and_fail', input: {} }, { topic: 'topicC', command: 'inc', input: { by: 99 } }] })
 
-    const failRes = await engine.fold([{ fact: failingFact, authority: makeOracle(), authorityPosition: 1, timeMs: 1000 }])
+    const failRes = await engine.fold([{ entry: failingFact, authority: makeOracle(), authorityPosition: 1 }])
 
     // Zero state mutations committed from ANY part!
     expect(engine.getTopicState('topicA')).toEqual({ count: 0 })
@@ -93,40 +77,20 @@ describe('Phase 2A: DomainFoldEngine staged atomic multipart transactions', () =
     expect(failRes[2]?.reason).toBe('ATOMIC_FACT_SKIPPED_AFTER_FAILURE')
     expect(failRes[2]?.totalFuel).toBe(0)
 
-    // 2. Passing 2-part fact with an optional evidence part attached: commits atomically and passes invariant intentId
-    const claimPart: FactPart = {
-      kind: 'assertion',
-      relation: 'claim',
-      tuple: ['execution', 'c'.repeat(64), 'd'.repeat(64), 2, 'esm-quickjs', null, null],
-    }
-    const okFact = signFact(
-      {
-        v: 1,
-        author: author.pub,
-        authorTime: 2000,
-        target: { kind: 'log', logId: LOG_ID },
-        label: 'public',
-        parts: [
-          { kind: 'command', topic: 'topicA', command: 'inc', input: { by: 7 } },
-          { kind: 'command', topic: 'topicB', command: 'readA_and_commit', input: {} },
-          claimPart,
-        ],
-      },
-      author.seed,
-    )
-    const okRes = await engine.fold([{ fact: okFact, authority: makeOracle(), authorityPosition: 2, timeMs: 2000 }])
+    // 2. Passing 2-part fact with a note beside it: commits whole, and the program sees the request it answers
+    const okFact = entryBy(seed, 2000, { commands: [{ topic: 'topicA', command: 'inc', input: { by: 7 } }, { topic: 'topicB', command: 'readA_and_commit', input: {} }], notes: [{ relation: 'claim', value: { kind: 'execution', result: 'c'.repeat(64) } }] })
+    const okRes = await engine.fold([{ entry: okFact, authority: makeOracle(), authorityPosition: 2 }])
 
     expect(okRes).toHaveLength(2)
     expect(okRes[0]?.status).toBe('accepted')
     expect(okRes[1]?.status).toBe('accepted')
     expect(engine.getTopicState('topicA')).toEqual({ count: 7 })
     expect(engine.getTopicState('topicB')).toEqual({ count: 1, seenA: 7 })
-    expect(seenIntents.at(-1)).toBe(computeIntentId(okFact))
+    expect(seen.at(-1)).toBe(okFact.request!.id)
   })
 
   it('commits cooperative yielded outcomes with DurableContinuation', async () => {
     const seed = new Uint8Array(32).fill(11)
-    const author = { seed, pub: mldsa65PublicKeyFromSeedSync(seed) }
     const prog: DomainProgram = {
       hash: PROG_HASH,
       reduce(_state, _command, _input, ctx) {
@@ -137,7 +101,7 @@ describe('Phase 2A: DomainFoldEngine staged atomic multipart transactions', () =
             branchId: LOG_ID,
             expectedCheckpointRoot: 'e'.repeat(64),
             inputCursor: 100,
-            consumedStepId: ctx.intentId,
+            consumedStepId: ctx.request.id,
             kind: 'machine-snapshot',
             wakeAtMs: 5000,
           },
@@ -154,18 +118,8 @@ describe('Phase 2A: DomainFoldEngine staged atomic multipart transactions', () =
     engine.registerProgram(prog)
     engine.bindInitial('vm', PROG_HASH, { step: 0 })
 
-    const fact = signFact(
-      {
-        v: 1,
-        author: author.pub,
-        authorTime: 3000,
-        target: { kind: 'log', logId: LOG_ID },
-        label: 'public',
-        parts: [{ kind: 'command', topic: 'vm', command: 'step', input: {} }],
-      },
-      author.seed,
-    )
-    const res = await engine.fold([{ fact: fact, authority: makeOracle(), authorityPosition: 1, timeMs: 3000 }])
+    const fact = entryBy(seed, 3000, { commands: [{ topic: 'vm', command: 'step', input: {} }] })
+    const res = await engine.fold([{ entry: fact, authority: makeOracle(), authorityPosition: 1 }])
 
     expect(res[0]?.status).toBe('yielded')
     expect(res[0]?.continuation?.expectedCheckpointRoot).toBe('e'.repeat(64))

@@ -1,6 +1,6 @@
 import { bytesToHex, equalBytes } from '@chronolog/canonical'
 import type { MaybePromise } from './domain-fold.js'
-import type { SignedFact } from './codec.js'
+import type { LogEntry } from './log-entry.js'
 
 /** A state that lies as a tree of nodes in the content store: its root, which counts, and where this device finds it. */
 export interface TreeState {
@@ -82,11 +82,8 @@ export interface BatchCommandBound {
   readonly uses: readonly { readonly name: string; readonly how: 'read' | 'write' | 'add' }[]
 }
 export interface BatchCommand {
-  readonly fact: SignedFact
-  readonly factId: string
+  readonly entry: LogEntry
   readonly input: Uint8Array
-  /** The time that counts. */
-  readonly atMs: number
 }
 /** What came of one command: a refused one may have changed topics too (a fee). */
 export interface BatchCommandDone {

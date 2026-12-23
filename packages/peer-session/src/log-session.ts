@@ -11,7 +11,7 @@ import { PULL_PAGE_ENTRIES, PUT_CERTIFICATES_BATCH, PUT_CERTIFICATES_BYTES } fro
 import type { FoldScratch, PeerAnchorCursor } from './log-session-types.js'
 import { authorityGenesisOf, authorityRecordOf, genesisRecordOf, metadataHiddenAt } from './log-session-genesis.js'
 import { anchorBinding, domainLabel, factFuelOf, foldEngineOptionsOf, GENESIS_POSITION } from './domain-records.js'
-import { EntryLogs, sealFor, votedOn, votesDomain, votesRecord, type EntryLogHost, type LogEntry } from './entry-log.js'
+import { EntryLogs, sealFor, votedOn, votesDomain, votesRecord, type EntryLogHost } from './entry-log.js'
 import { checkPullProgress, compareAuthored, entryFactId, logEntrySignatureHolds, validLogEntry, wellFormedLogEntry } from './log-entries.js'
 import { GUEST_QUOTA_CODE, guestQuotaExcluded, guestQuotaItem, guestQuotaLookBackMs, guestQuotaWindow, type GuestQuotaItem } from './log-guest-quota.js'
 import { checkpointPosition, type FirstQuery, type FirstReads, type GuestQuotaCarried } from './log-session-checkpoint-format.js'

@@ -10,14 +10,8 @@
  */
 import { acceptMLDSA65Receipts, collectMLDSA65Receipts, MLDSA65_VERIFY_MEMO_ENTRIES, verifyMLDSA65Sync } from '@chronolog/crypto'
 import { perfCount } from '@chronolog/canonical'
-import { verifyEnvelopeOuter, verifySignedFact, type EncryptedFactEnvelope, type SignedFact } from './codec.js'
+import type { SignatureCheck } from './entry.js'
 import { ComputeSkippedError, type ComputePriority, type ComputeRunner, type ComputeTask } from './compute-pool.js'
-
-/** One signature to check: a fact's (with its outer notice), an envelope's outer one, or a bare ML-DSA-65 one. */
-export type SignatureCheck =
-  | { readonly fact: SignedFact }
-  | { readonly envelope: EncryptedFactEnvelope }
-  | { readonly mldsa: { readonly publicKey: Uint8Array; readonly message: Uint8Array; readonly signature: Uint8Array } }
 
 export const SIGNATURE_RECEIPTS_TASK = 'signature-receipts'
 
@@ -25,11 +19,7 @@ export const SIGNATURE_RECEIPTS_TASK = 'signature-receipts'
 export const signatureReceiptsTask: ComputeTask<readonly SignatureCheck[], readonly (readonly string[])[]> = {
   kind: SIGNATURE_RECEIPTS_TASK,
   run(checks) {
-    return checks.map(check => collectMLDSA65Receipts(() => {
-      if ('fact' in check) verifySignedFact(check.fact)
-      else if ('envelope' in check) verifyEnvelopeOuter(check.envelope, () => true)
-      else verifyMLDSA65Sync(check.mldsa.publicKey, check.mldsa.message, check.mldsa.signature)
-    }).receipts)
+    return checks.map(c => collectMLDSA65Receipts(() => verifyMLDSA65Sync(c.publicKey, c.message, c.signature)).receipts)
   },
 }
 

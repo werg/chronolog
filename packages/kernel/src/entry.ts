@@ -289,14 +289,19 @@ export function sealEntries(copies: readonly Uint8Array[], signingSeed: Uint8Arr
   return copies.map((_, index) => count === 1 ? { signatures } : { signatures, together: { count, index, path: copyPath(copies, index) } })
 }
 
-/** Whether `seal` holds for an entry: the author's signature over its copy, and one over its id by each of `along`, in that order. */
-export function sealHolds(seal: EntrySeal, entry: { readonly id: Uint8Array; readonly copy: Uint8Array }, authorKey: Uint8Array, along: readonly Uint8Array[] = []): boolean {
-  if (seal.signatures.length !== 1 + along.length) return false
+/** One ML-DSA-65 signature to check. */
+export interface SignatureCheck { readonly publicKey: Uint8Array; readonly message: Uint8Array; readonly signature: Uint8Array }
+
+/** The signatures that make `seal` hold for an entry: the author's over its copy, and one over its id by each of `along`, in that order. Null: none could. */
+export function sealChecks(seal: EntrySeal, entry: { readonly id: Uint8Array; readonly copy: Uint8Array }, authorKey: Uint8Array, along: readonly Uint8Array[] = []): SignatureCheck[] | null {
+  if (seal.signatures.length !== 1 + along.length) return null
   const { count, index, path } = seal.together ?? { count: 1, index: 0, path: [] }
   const root = copiesRootBy(entry.copy, index, count, path)
-  return root !== null && verifyMLDSA65Sync(authorKey, entriesMessage(count, root), seal.signatures[0]!)
-    && along.every((key, i) => verifyMLDSA65Sync(key, alongMessage(entry.id), seal.signatures[i + 1]!))
+  return root === null ? null : [authorKey, ...along].map((publicKey, i) => ({ publicKey, message: i === 0 ? entriesMessage(count, root) : alongMessage(entry.id), signature: seal.signatures[i]! }))
 }
+
+export const sealHolds = (...seal: Parameters<typeof sealChecks>): boolean =>
+  sealChecks(...seal)?.every(c => verifyMLDSA65Sync(c.publicKey, c.message, c.signature)) ?? false
 
 // ── Bytes ──
 
@@ -345,6 +350,13 @@ export function encodeEntry(entry: Entry): Uint8Array { return encodeKernelCbor(
 export function decodeEntry(bytes: Uint8Array): Entry {
   const value = decodeKernelCbor(bytes)
   return { ...entryOf(value), seal: sealOf((value as unknown[])[3]) }
+}
+
+/** A whole entry as another one's part `entry`: one taken over from another log of the family, or a hidden author's own. */
+export const entryPart = (entry: Entry): EntryPart => ['entry', ...entryValue(entry, entry.seal)]
+export function entryFromPart(part: EntryPart): Entry {
+  const value = part.slice(1)
+  return { ...entryOf(value), seal: sealOf(value[3]) }
 }
 
 function entryOf(value: unknown): Omit<Entry, 'seal'> {

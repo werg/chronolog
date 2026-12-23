@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest'
 import { bytesToHex, principalIdHexSync, principalIdSync } from '@chronolog/canonical'
-import { mldsa65PublicKeyFromSeedSync } from '@chronolog/crypto'
-import { computeFactId, signFact, type SignedFact } from './codec.js'
+import { entryBy } from './entry.fixture.js'
+import type { LogEntry } from './log-entry.js'
 import {
   authorHeadKey,
   DomainFoldEngine,
@@ -34,22 +34,17 @@ describe('an exported state', () => {
   })
 })
 
-describe('the author register is keyed by principal id', () => {
+describe('the author register is keyed by the author\'s id', () => {
   const seed = new Uint8Array(32).fill(11)
-  const author = mldsa65PublicKeyFromSeedSync(seed)
-  const authorHex = bytesToHex(author)
-  const principal = principalIdHexSync(author)
   const authority: AuthorityOracle = { can: () => true, isSealed: () => false, fuelBudget: () => ({ mode: 'metered', max: 10_000 }) }
-  const fact = (time: number, topic: string): SignedFact => signFact({
-    v: 1, author, authorTime: time, label: 'public', target: { kind: 'log', logId: 'a'.repeat(64) },
-    parts: [{ kind: 'command', topic, command: 'append', input: time }],
-  }, seed)
+  const fact = (time: number, topic: string): LogEntry => entryBy(seed, time, { commands: [{ topic, command: 'append', input: time }] })
+  const first = fact(1, 'a'), second = fact(2, 'b'), { by } = first
   const seen: unknown[] = []
   const program: DomainProgram = {
     hash: '8'.repeat(64),
     reduce(state, _command, input, ctx) {
       const heads = ctx.foldHeads()
-      seen.push({ principal: ctx.authorPrincipalIdHex, previous: heads.authors.get(ctx.authorPrincipalIdHex)?.opId ?? null })
+      seen.push({ by: ctx.authorHex, previous: heads.authors.get(ctx.authorHex)?.opId ?? null })
       return { state: [...(state as unknown[]), input] }
     },
   }
@@ -59,22 +54,20 @@ describe('the author register is keyed by principal id', () => {
     for (const topic of ['a', 'b']) fold.bindInitial(topic, program.hash, [])
     return fold
   }
-  const first = fact(1, 'a')
-  const second = fact(2, 'b')
 
-  it('keeps one head per principal through commit, export, import and clone', async () => {
+  it('keeps one head per author through commit, export, import and clone', async () => {
     seen.length = 0
     const fold = engine()
-    await fold.fold([first, second].map(fact => ({ fact, authority, authorityPosition: 0, timeMs: 0 })))
-    expect(seen).toEqual([{ principal, previous: null }, { principal, previous: computeFactId(first) }])
+    await fold.fold([first, second].map(entry => ({ entry, authority, authorityPosition: 0 })))
+    expect(seen).toEqual([{ by, previous: null }, { by, previous: first.id }])
     const state = fold.exportState()
-    expect(state.authorLastOps).toEqual([[principal, computeFactId(second), 2]])
+    expect(state.authorLastOps).toEqual([[by, second.id, 2]])
     const restored = engine()
     restored.importState(state)
     for (const copy of [fold, restored, fold.clone()]) {
       const heads = copy.foldHeads()
-      expect([...heads.authors.keys()]).toEqual([principal])
-      expect(heads.authors.get(authorHeadKey(authorHex)!)).toEqual({ opId: computeFactId(second), authorTimestampMs: 2 })
+      expect([...heads.authors.keys()]).toEqual([by])
+      expect(heads.authors.get(authorHeadKey(by)!)).toEqual({ opId: second.id, authorTimestampMs: 2 })
     }
   })
 
@@ -83,24 +76,21 @@ describe('the author register is keyed by principal id', () => {
     const fold = new DomainFoldEngine({ domain: 'app', label: 'public', topics: ['a'], logId: 'a'.repeat(64) })
     fold.registerProgram({ hash: '8'.repeat(64), reduce(state) { kept.push(state); return { state } } })
     fold.bindInitial('a', '8'.repeat(64), state)
-    await fold.fold([{ fact: first, authority, authorityPosition: 0, timeMs: 0 }])
+    await fold.fold([{ entry: first, authority, authorityPosition: 0 }])
     expect(kept.map(v => JSON.stringify(v))).toEqual([JSON.stringify(state)])
     expect(JSON.stringify(fold.getTopicState('a'))).toBe(JSON.stringify(state))
   })
 
-  it('looks an author up by public key or by principal id, and nothing else', () => {
-    expect(authorHeadKey(authorHex)).toBe(principal)
-    expect(authorHeadKey(principal)).toBe(principal)
-    expect(authorHeadKey(authorHex.toUpperCase())).toBeNull()
-    expect(authorHeadKey(authorHex.slice(2))).toBeNull()
-    expect(authorHeadKey('')).toBeNull()
+  it('takes an author\'s id, and nothing else', () => {
+    expect(authorHeadKey(by)).toBe(by)
+    for (const other of [by.repeat(61), by.toUpperCase(), by.slice(2), '']) expect(authorHeadKey(other), other.slice(0, 80)).toBeNull()
   })
 
-  it('refuses a state whose author register is keyed by public key', async () => {
+  it('refuses a state whose author register is keyed by anything longer than an id', async () => {
     const fold = engine()
-    await fold.fold([{ fact: first, authority, authorityPosition: 0, timeMs: 0 }])
+    await fold.fold([{ entry: first, authority, authorityPosition: 0 }])
     const state = fold.exportState()
-    const byKey = { ...state, authorLastOps: [[authorHex, computeFactId(first), 1] as const] }
+    const byKey = { ...state, authorLastOps: [[by.repeat(61), first.id, 1] as const] }
     expect(() => engine().importState(byKey)).toThrow('FOLD_STATE_INVALID')
   })
 })

@@ -1,8 +1,8 @@
 import { readFileSync } from 'node:fs'
 import { describe, expect, it } from 'vitest'
 import { utf8 } from '@chronolog/canonical'
-import { mldsa65PublicKeyFromSeedSync } from '@chronolog/crypto'
-import { signClaimFact } from '@chronolog/derivations'
+import { claimNote } from '@chronolog/derivations'
+import { entryBy } from '../../kernel/src/entry.fixture.js'
 import type { UsageVector } from '@chronolog/kernel'
 import { ContentAddressedStore, MemoryBytesStore, MerklePageFile, prefetchMerklePages } from '@chronolog/records'
 import { DerivationClaimIndex, DerivationTable, type DerivationAnswer, type DerivationClaim, type DerivePolicy } from './derivation-table.js'
@@ -224,19 +224,12 @@ describe('machine working sets (docs/LAZY_MEMORY.md, D)', () => {
     const seed = new Uint8Array(32).fill(7)
     const drv = 'd'.repeat(64)
     const context = { reads: ref('e'.repeat(64)), hotPages: ref('a'.repeat(64)) }
-    const fact = signClaimFact({
-      target: { kind: 'log', logId: 'c'.repeat(64) }, label: 'public', authorPublicKey: mldsa65PublicKeyFromSeedSync(seed), signingSeed: seed,
-      claim: { kind: 'execution', derivationHash: drv, outputRoot: ref('b'.repeat(64)), runtime: MACHINE_PROFILE, context },
-    })
+    const claimed = (derivationHash: string, context: object) => entryBy(seed, 1000, { notes: [claimNote({ kind: 'execution', derivationHash, outputRoot: ref('b'.repeat(64)), runtime: MACHINE_PROFILE, context })] })
     const index = new DerivationClaimIndex()
-    index.ingest(fact)
+    index.ingest(claimed(drv, context), 'public')
     expect(index.claims(drv)).toMatchObject([{ readsRoot: context.reads, hotPages: context.hotPages }])
     // Malformed advice is dropped, the claim kept
-    const bad = signClaimFact({
-      target: { kind: 'log', logId: 'c'.repeat(64) }, label: 'public', authorPublicKey: mldsa65PublicKeyFromSeedSync(seed), signingSeed: seed,
-      claim: { kind: 'execution', derivationHash: 'f'.repeat(64), outputRoot: ref('b'.repeat(64)), runtime: MACHINE_PROFILE, context: { ...context, hotPages: 'x' } },
-    })
-    index.ingest(bad)
+    index.ingest(claimed('f'.repeat(64), { ...context, hotPages: 'x' }), 'public')
     expect(index.claims('f'.repeat(64))).toHaveLength(1)
     expect(index.claims('f'.repeat(64))[0]!.hotPages).toBeUndefined()
   })

@@ -8,7 +8,7 @@
  *      inclusion & neighbour-absence proof generation, and pure-JS `verifyProllyProof` latency (μs/proof)
  *   4. Retained historical `@ position` snapshots: 50 retained heights in `AuthoritySnapshotStore` + query/proof latency
  *   5. 1-RTT boot & 10k-fact catch-up (1k facts behind checkpoint) & content-intrinsic Negentropy (5k facts, 50 differing)
- *   6. Sovereign 3-layer fuel & DomainFoldEngine: ops/sec with `SovereignFuelMeter` + atomic `upgrade`
+ *   6. Sovereign 3-layer fuel & DomainFoldEngine: ops/sec with `SovereignFuelMeter`
  *
  * Usage:
  *   pnpm exec tsx bench/kernel.bench.ts [--json artifacts/kernel-bench.json]
@@ -44,14 +44,13 @@ import {
   DomainFoldEngine,
   NegentropyReconciler,
   computeDerivationHash,
-  signFact,
 } from '@chronolog/kernel'
 import type {
   AuthorityOracle,
   DomainProgram,
   NegentropyItem,
-  SignedFact,
 } from '@chronolog/kernel'
+import { entryBy } from '../packages/kernel/src/entry.fixture.js'
 import {
   LogService,
   LogSession,
@@ -703,27 +702,8 @@ async function benchBootCatchupAndNegentropy() {
   const TOTAL_FACTS = 10_000
   const CHECKPOINT_AT = 9_000
   const DELTA_FACTS = TOTAL_FACTS - CHECKPOINT_AT
-  const templateFact = signFact(
-    {
-      v: 1,
-      author: alice.publicKey,
-      authorTime: 1,
-      target: { kind: 'log', logId: genesis.logId },
-      label: 'public',
-      parts: [{ kind: 'command', topic: 'counter', command: 'inc', input: { delta: 1 } }],
-    },
-    alice.signingSeed,
-  )
-  const all10kFacts: SignedFact[] = new Array<SignedFact>(TOTAL_FACTS)
-  for (let i = 0; i < TOTAL_FACTS; i++) {
-    const nonce = new Uint8Array(12)
-    new DataView(nonce.buffer).setUint32(0, i, false)
-    all10kFacts[i] = {
-      ...templateFact,
-      authorTime: 1_700_000_000_000 + i,
-      nonce,
-    }
-  }
+  const all10k = Array.from({ length: TOTAL_FACTS }, (_, i) =>
+    entryBy(alice.signingSeed, 1_700_000_000_000 + i, { log: genesis.logId, commands: [{ topic: 'counter', command: 'inc', input: { delta: 1 } }] }))
 
   const oracle: AuthorityOracle = {
     can: () => true,
@@ -742,7 +722,7 @@ async function benchBootCatchupAndNegentropy() {
   })
   cpEngine.registerProgram(counterProg)
   cpEngine.bindInitial('counter', counterProg.hash, CHECKPOINT_AT)
-  await cpEngine.fold(all10kFacts.slice(CHECKPOINT_AT).map(fact => ({ fact, authority: oracle, authorityPosition: CHECKPOINT_AT, timeMs: 1_700_000_010_000 })))
+  await cpEngine.fold(all10k.slice(CHECKPOINT_AT).map(entry => ({ entry, authority: oracle, authorityPosition: CHECKPOINT_AT })))
   const catchup1kBehindCpMs = performance.now() - tCpCatchup0
   assert(cpEngine.getTopicState('counter') === TOTAL_FACTS, 'checkpoint catch-up state mismatch')
 
@@ -757,7 +737,7 @@ async function benchBootCatchupAndNegentropy() {
   })
   fullEngine.registerProgram(counterProg)
   fullEngine.bindInitial('counter', counterProg.hash, 0)
-  await fullEngine.fold(all10kFacts.map(fact => ({ fact, authority: oracle, authorityPosition: 0, timeMs: 1_700_000_010_000 })))
+  await fullEngine.fold(all10k.map(entry => ({ entry, authority: oracle, authorityPosition: 0 })))
   const catchup10kFullMs = performance.now() - tFull10k0
   assert(fullEngine.getTopicState('counter') === TOTAL_FACTS, 'full 10k catch-up state mismatch')
 
@@ -829,14 +809,13 @@ async function benchBootCatchupAndNegentropy() {
 }
 
 // ============================================================================
-// 6. Sovereign 3-layer fuel & DomainFoldEngine (ops/sec + atomic upgrade)
+// 6. Sovereign 3-layer fuel & DomainFoldEngine (ops/sec)
 // ============================================================================
 
 async function benchFuelAndDomainFold() {
   const actor = makeDeterministicId('fold-bench-actor')
   const logId = bytesToHex(sha256Sync(utf8('bench:log:fold')))
   const v1Hash = bytesToHex(sha256Sync(utf8('bench:prog:v1')))
-  const v2Hash = bytesToHex(sha256Sync(utf8('bench:prog:v2')))
 
   const progV1: DomainProgram = {
     hash: v1Hash,
@@ -845,26 +824,6 @@ async function benchFuelAndDomainFold() {
       ctx.meter.charge('sqlSteps', 4)
       ctx.meter.charge('wasmOps', 20)
       return { state: { count: s.count + ((input as { d?: number })?.d ?? 1), version: s.version } }
-    },
-    migrate(prev) {
-      const s = prev as { count: number; version: number }
-      return { count: s.count, version: 1 }
-    },
-    verify(before, after) {
-      return (after as { count: number }).count >= (before as { count: number }).count
-    },
-  }
-  const progV2: DomainProgram = {
-    hash: v2Hash,
-    reduce(state, cmd, input, ctx) {
-      return progV1.reduce(state, cmd, input, ctx)
-    },
-    migrate(prev) {
-      const s = prev as { count: number; version: number }
-      return { count: s.count, version: 2 }
-    },
-    verify(before, after) {
-      return (after as { count: number }).count >= (before as { count: number }).count
     },
   }
 
@@ -876,7 +835,6 @@ async function benchFuelAndDomainFold() {
     costSchedule: { ...DEFAULT_COST_SCHEDULE, perFactMaxFuel: 1_000_000_000 },
   })
   engine.registerProgram(progV1)
-  engine.registerProgram(progV2)
   engine.bindInitial('ledger', v1Hash, { count: 0, version: 1 })
 
   const oracle: AuthorityOracle = {
@@ -885,76 +843,22 @@ async function benchFuelAndDomainFold() {
     fuelBudget: () => ({ mode: 'metered', max: 10_000 }),
   }
 
-  // Pre-build 2,000 command facts
+  // 2,000 writes, made beforehand
   const OP_COUNT = 2_000
-  const templateCmd = signFact(
-    {
-      v: 1,
-      author: actor.pub,
-      authorTime: 1,
-      target: { kind: 'log', logId },
-      label: 'public',
-      parts: [{ kind: 'command', topic: 'ledger', command: 'inc', input: { d: 1 } }],
-    },
-    actor.seed,
-  )
-  const cmdFacts: SignedFact[] = new Array<SignedFact>(OP_COUNT)
-  for (let i = 0; i < OP_COUNT; i++) {
-    const nonce = new Uint8Array(12)
-    new DataView(nonce.buffer).setUint32(0, i, false)
-    cmdFacts[i] = { ...templateCmd, authorTime: 1000 + i, nonce }
-  }
+  const entries = Array.from({ length: OP_COUNT }, (_, i) =>
+    entryBy(actor.seed, 1000 + i, { log: logId, domain: 'default', commands: [{ topic: 'ledger', command: 'inc', input: { d: 1 } }] }))
 
   const tOps0 = performance.now()
-  const cmdRes = await engine.fold(cmdFacts.map(fact => ({ fact, authority: oracle, authorityPosition: 1, timeMs: 5000 })))
+  const cmdRes = await engine.fold(entries.map(entry => ({ entry, authority: oracle, authorityPosition: 1 })))
   const opsMs = performance.now() - tOps0
   assert(cmdRes.length === OP_COUNT, 'expected all ops processed')
   assert((engine.getTopicState('ledger') as { count: number }).count === OP_COUNT, 'counter mismatch')
-
-  // Benchmark 500 atomic `upgrade` + `migrate` + `verify` transitions
-  const UPGRADE_COUNT = 500
-  const templateUp1 = signFact(
-    {
-      v: 1,
-      author: actor.pub,
-      authorTime: 1,
-      target: { kind: 'log', logId },
-      label: 'public',
-      parts: [{ kind: 'upgrade', topic: 'ledger', newProgramHash: v2Hash, migrationInput: null }],
-    },
-    actor.seed,
-  )
-  const templateUp2 = signFact(
-    {
-      v: 1,
-      author: actor.pub,
-      authorTime: 2,
-      target: { kind: 'log', logId },
-      label: 'public',
-      parts: [{ kind: 'upgrade', topic: 'ledger', newProgramHash: v1Hash, migrationInput: null }],
-    },
-    actor.seed,
-  )
-  const upFacts: SignedFact[] = new Array<SignedFact>(UPGRADE_COUNT)
-  for (let i = 0; i < UPGRADE_COUNT; i++) {
-    const nonce = new Uint8Array(12)
-    new DataView(nonce.buffer).setUint32(0, 100_000 + i, false)
-    upFacts[i] = { ...(i % 2 === 0 ? templateUp1 : templateUp2), authorTime: 10_000 + i, nonce }
-  }
-
-  const tUp0 = performance.now()
-  const upRes = await engine.fold(upFacts.map(fact => ({ fact, authority: oracle, authorityPosition: 2, timeMs: 15_000 })))
-  const upMs = performance.now() - tUp0
-  assert(upRes.every(o => o.status === 'accepted'), 'atomic upgrades must all succeed')
 
   return {
     commandOps: OP_COUNT,
     commandMs: round(opsMs),
     commandOpsPerSec: Math.round((OP_COUNT / opsMs) * 1000),
     commandUsPerOp: round((opsMs * 1000) / OP_COUNT, 1),
-    atomicUpgrades: UPGRADE_COUNT,
-    atomicUpgradeMs: round(upMs),
-    atomicUpgradesPerSec: Math.round((UPGRADE_COUNT / upMs) * 1000),
   }
 }
 
@@ -1006,8 +910,7 @@ async function main() {
 
   const fuelAndFold = await benchFuelAndDomainFold()
   console.log(
-    `6. Sovereign Fuel + DomainFoldEngine: commands=${fuelAndFold.commandOpsPerSec} ops/s (${fuelAndFold.commandUsPerOp}μs/op) | ` +
-      `atomicUpgrades=${fuelAndFold.atomicUpgradesPerSec}/s (${fuelAndFold.atomicUpgradeMs}ms for ${fuelAndFold.atomicUpgrades})`,
+    `6. Sovereign Fuel + DomainFoldEngine: commands=${fuelAndFold.commandOpsPerSec} ops/s (${fuelAndFold.commandUsPerOp}μs/op)`,
   )
 
   const peakRssMiB = Math.round((process.memoryUsage().rss / (1024 * 1024)) * 100) / 100

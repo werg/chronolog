@@ -11,7 +11,7 @@ import { bytesToHex, equalBytes, hexToBytes, throwHostFault } from '@chronolog/c
 import { decryptEpochPayload, encryptEpochPayload } from '@chronolog/crypto'
 import {
   authorId, decodeAnyEntry, encodeSentEntry, entryCopy, entryId, entryRoot, readContents, sealEntries, sealHolds,
-  type Entry, type EntryHead, type EntryPart, type EntrySealing, type FactLabel, type SentEntry,
+  readEntry, type Entry, type EntrySealing, type FactLabel, type LogEntry, type SentEntry,
 } from '@chronolog/kernel'
 import { domainLabel } from './domain-records.js'
 import type { DomainRecord, GivenEntry, StoredLogEntry, SubmitEntryResult } from './log-session-types.js'
@@ -24,16 +24,6 @@ export const votedOn = (domain: string): string | null => domain.startsWith(VOTE
 /** The record of the votes on `record`'s domain: the same people read them. Who votes and when is always shown, since every reader counts them. */
 export const votesRecord = (record: DomainRecord): DomainRecord =>
   ({ ...record, domain: votesDomain(record.domain), topics: [], isDefaultDomain: false, lane: 'authored-order', privacy: { ...record.privacy, author: 'shown', authorTime: 'shown' }, uses: [] })
-
-/** An entry that was checked and could be read. */
-export interface LogEntry {
-  /** What it is known by, whoever sealed it for whom, in hex. */
-  readonly id: string
-  /** The digest of this copy, in hex: what lists name. */
-  readonly copy: string
-  readonly head: EntryHead
-  readonly parts: readonly EntryPart[]
-}
 
 /** The group `label` as an entry names it: `default` is 32 zero bytes. */
 const groupOf = (label: FactLabel): Uint8Array => label === 'default' ? new Uint8Array(32) : hexToBytes(label)
@@ -278,12 +268,11 @@ const SENT_TOGETHER = 64
 
 /** The entry for whoever can read it: null while the group's key is missing. */
 async function read({ entry, id, copy }: OuterEntry, keyOf: (epoch: number) => Promise<Uint8Array | null>): Promise<LogEntry | null | 'broken'> {
-  const known = { id: bytesToHex(id), copy: bytesToHex(copy), head: entry.head }
-  if (!('sealing' in entry)) return { ...known, parts: entry.parts }
+  if (!('sealing' in entry)) return readEntry(entry, { id, copy })
   const key = await keyOf(entry.sealing.epoch)
   if (key === null) return null
   const contents = await openSealing(entry, id, key), inside = contents === null ? null : readContents(entry, contents)
-  return inside === null ? 'broken' : { ...known, parts: inside.parts }
+  return inside === null ? 'broken' : readEntry({ head: entry.head, ...inside }, { id, copy })
 }
 
 /** What is in a sealing, or null where the key doesn't open it: then this copy is none, for every reader alike. */

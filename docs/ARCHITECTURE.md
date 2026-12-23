@@ -48,7 +48,7 @@ Resource accounting in `@chronolog/kernel` separates measurement from pricing (`
 
 ### Derivations & Clean-Fork Reconstruction (`@chronolog/derivations`)
 
-`@chronolog/derivations` provides ML-DSA-65 signed claims (`signClaimFact`), challenges (`signChallengeFact`), quorum/replay/spot-check evaluation (`evaluateClaimFacts`), and **disclosure-scoped clean-fork reconstruction** (`reconstructCleanForkDb`). Rather than re-encrypting raw SQLite-CAS pages—which can leak deleted rows in freeblocks, unallocated page space, or FTS shadow tables—clean-fork reconstruction copies only permitted live schema, rows, indexes, triggers, and FTS tables into a brand-new empty SQLite-CAS database, guaranteeing zero residual deleted bytes in the child's CAS closure.
+`@chronolog/derivations` provides claims and challenges, each a note in a signed entry (`claimNote`, `challengeNote`), quorum/replay/spot-check evaluation (`evaluateClaims`), and **disclosure-scoped clean-fork reconstruction** (`reconstructCleanForkDb`). Rather than re-encrypting raw SQLite-CAS pages—which can leak deleted rows in freeblocks, unallocated page space, or FTS shadow tables—clean-fork reconstruction copies only permitted live schema, rows, indexes, triggers, and FTS tables into a brand-new empty SQLite-CAS database, guaranteeing zero residual deleted bytes in the child's CAS closure.
 
 ### Content-Intrinsic Negentropy
 
