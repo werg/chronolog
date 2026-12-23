@@ -329,6 +329,12 @@ export interface LogSubmission {
    */
   readonly content?: readonly string[]
   /**
+   * The person was shown these updates and agreed to them (`LogEntry.approved`). A program that asks for it (a ledger, for whatever
+   * spends) refuses a write without it: `ENTRY_NEEDS_APPROVAL:<topic>`. Only the app that holds the session can say so, after asking
+   * the person itself: from a client of `serveLogApplication` it is refused.
+   */
+  readonly approved?: boolean
+  /**
    * Abort this write while this device prepares it: before signing, and after each local run of
    * its derivations (`attest: true`). It then rejects with the signal's reason and leaves no fact
    * and no claim; nothing it computed is recorded. A one-shot run in progress stops at once when
@@ -2107,6 +2113,7 @@ export class LogApplicationSession {
         ...(operationId !== undefined ? { request: { id: operationId } } : {}),
         ...((submission.attest ?? this.#attests) !== false ? { attest: submission.attest ?? this.#attests } : {}),
         ...(submission.expects !== undefined ? { expects: submission.expects } : {}),
+        ...(submission.approved === true ? { approved: true } : {}),
         ...(submission.content !== undefined && submission.content.length > 0 ? { content: submission.content } : {}),
         ...(submission.signal !== undefined ? { signal: submission.signal } : {}),
         ...(preview !== undefined ? { previews: [preview] } : {}),
@@ -2134,6 +2141,7 @@ export class LogApplicationSession {
       rebaseOn: submission.rebaseOn ?? DEFAULT_REBASE_ON,
       ...(family !== null ? { family: true as const } : {}),
       ...((submission.attest ?? this.#attests) !== false ? { attest: submission.attest ?? this.#attests } : {}),
+      ...(submission.approved === true ? { approved: true as const } : {}),
       ...(submission.content !== undefined && submission.content.length > 0 ? { content: submission.content } : {}),
       first: folded === null ? null : folded.outcome,
       attempts: [authored.factId],
@@ -2171,6 +2179,7 @@ export class LogApplicationSession {
       rebaseOn: submission.rebaseOn ?? DEFAULT_REBASE_ON,
       ...(entry.family !== null ? { family: true as const } : {}),
       ...((submission.attest ?? this.#attests) !== false ? { attest: submission.attest ?? this.#attests } : {}),
+      ...(entry.approved ? { approved: true as const } : {}),
       ...(submission.content !== undefined && submission.content.length > 0 ? { content: submission.content } : {}),
       first: folded === null ? null : folded.outcome,
       attempts: [factId],
@@ -2267,6 +2276,8 @@ export class LogApplicationSession {
       // Planned anew: each topic it relied on, as it stands now
       expects: own.expects.map(topic => ({ topic, entry: this.session.topicLastOp(topic) })),
       ...(own.content !== undefined ? { content: own.content } : {}),
+      // The same commands the person agreed to
+      ...(own.approved === true ? { approved: true } : {}),
     })
     perfCount('app.ownWrite.rebased')
     if (!this.#operations.has(own.operationId)) await this.operations.get(own.operationId)

@@ -59,6 +59,8 @@ export interface OwnWriteRecord {
   readonly rebaseOn: readonly string[]
   readonly family?: true
   readonly attest?: boolean | 'deferred'
+  /** The person agreed to these commands (`LogSubmission.approved`). */
+  readonly approved?: true
   readonly content?: readonly string[]
   /** Its first outcome in this device's fold (null: none yet). */
   readonly first: 'accepted' | 'rejected' | null

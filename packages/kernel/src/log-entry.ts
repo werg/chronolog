@@ -1,5 +1,5 @@
-import { bytesToHex, compareBytes, hexToBytes, principalIdSync, type PrincipalId } from '@chronolog/canonical'
-import { entryCopy, EntryError, entryFromPart, entryId, entryPart, entryRoot, isDigest, readRequest, sealEntries, type Entry, type EntryHead, type EntryPart, type EntryRequest } from './entry.js'
+import { bytesToHex, compareBytes, equalBytes, hexToBytes, principalIdSync, type PrincipalId } from '@chronolog/canonical'
+import { approvalOf, entryCopy, EntryError, entryFromPart, entryId, entryPart, entryRoot, isDigest, readRequest, sealEntries, type Entry, type EntryHead, type EntryPart, type EntryRequest } from './entry.js'
 
 /** One command of an entry (`do/n`). */
 export interface EntryCommand {
@@ -31,6 +31,11 @@ export interface LogEntry {
   readonly expects: readonly EntryExpectation[]
   /** What its programs may read beside what its commands name: hex ids, ascending. */
   readonly content: readonly string[]
+  /**
+   * The author was asked about exactly these commands, by an app that doesn't leave it to a page (part `approved`). It holds for this
+   * log alone: one that takes the entry over asks for itself.
+   */
+  readonly approved: boolean
   /** Those who sign along, ascending. */
   readonly along: readonly Uint8Array[]
   /** The family's root log, in hex, if its other logs may take the entry over. */
@@ -97,8 +102,8 @@ export function readEntry(entry: Pick<Entry, 'head' | 'seed' | 'parts'>, known?:
   const { head, parts } = entry, id = known?.id ?? entryId(head, entryRoot(entry.seed, parts))
   const commands: EntryCommand[] = [], says: EntryStatement[] = [], notes: EntryStatement[] = []
   const base = { id: bytesToHex(id), copy: bytesToHex(known?.copy ?? entryCopy(id, null)), head, by: bytesToHex(head.by) as PrincipalId, parts, request: readRequest(parts) }
-  const nothing = { commands: [], says: [], notes: [], expects: [], content: [], along: [], family: null, takes: null }
-  let expects: EntryExpectation[] = [], content: string[] = [], along: Uint8Array[] = [], family: string | null = null, takes: LogEntry['takes'] = null
+  const nothing = { commands: [], says: [], notes: [], expects: [], content: [], approved: false, along: [], family: null, takes: null }
+  let expects: EntryExpectation[] = [], content: string[] = [], approved = false, along: Uint8Array[] = [], family: string | null = null, takes: LogEntry['takes'] = null
   if (base.request === null) return { ...base, ...nothing, wrong: 'request' }
   for (const part of parts) {
     const [name] = part, kind = name.slice(0, name.indexOf('/') >>> 0)
@@ -108,6 +113,11 @@ export function readEntry(entry: Pick<Entry, 'head' | 'seed' | 'parts'>, known?:
       else if (kind === 'note') notes.push(statementOf(part))
       else if (name === 'expects') expects = expectationsOf(part)
       else if (name === 'content') content = digestsOf(part, MAX_ENTRY_CONTENT).map(bytesToHex)
+      else if (name === 'approved') {
+        const [named] = only(part, 1), commands = approvalOf(entry.seed, parts)
+        must(Array.isArray(named) && commands.length > 0 && named.length === commands.length && commands.every((digest, i) => isDigest(named[i]) && equalBytes(digest, named[i] as Uint8Array)))
+        approved = true
+      }
       else if (name === 'with') along = digestsOf(part, MAX_ENTRY_CONTENT)
       else if (name === 'family') { const [root] = only(part, 1); must(isDigest(root)); family = bytesToHex(root as Uint8Array) }
       else if (name === 'after') { const [before] = only(part, 1); must(before === null || isDigest(before)) }
@@ -117,7 +127,7 @@ export function readEntry(entry: Pick<Entry, 'head' | 'seed' | 'parts'>, known?:
       return { ...base, ...nothing, wrong: name }
     }
   }
-  return { ...base, commands, says, notes, expects, content, along, family, takes, wrong: null }
+  return { ...base, commands, says, notes, expects, content, approved, along, family, takes, wrong: null }
 }
 
 /** What an author wants an entry to say. */
@@ -130,6 +140,8 @@ export interface EntryDraft {
   readonly expects?: readonly EntryExpectation[]
   /** Hex ids, in any order. */
   readonly content?: Iterable<string>
+  /** Its author was shown its commands and agreed to them. Never set for what a page alone asked for. */
+  readonly approved?: boolean
   readonly along?: readonly Uint8Array[]
   readonly family?: string | null
   /** The id of the author's entry before this one. */
@@ -139,10 +151,10 @@ export interface EntryDraft {
 
 const random = (): Uint8Array => globalThis.crypto.getRandomValues(new Uint8Array(32))
 
-/** The parts that say it. */
-export function draftParts(draft: EntryDraft): EntryPart[] {
+/** The parts that say it, in an entry with this seed. */
+export function draftParts(draft: EntryDraft, seed: Uint8Array): EntryPart[] {
   const { request = { id: bytesToHex(random()) } } = draft, content = [...new Set(draft.content ?? [])].sort()
-  return [
+  const parts: EntryPart[] = [
     ...(content.length > 0 ? [['content', content.map(hexToBytes)] as const] : []),
     'ends' in request ? ['request', request.id, request.ends] : ['request', request.id],
     ...(draft.commands ?? []).map((c, i) => [`do/${i}`, c.topic, c.command, c.input, ...(c.fuel === undefined ? [] : [c.fuel])] as const),
@@ -154,12 +166,15 @@ export function draftParts(draft: EntryDraft): EntryPart[] {
     ...(typeof draft.family === 'string' ? [['family', hexToBytes(draft.family)] as const] : []),
     ...(draft.after !== undefined ? [['after', draft.after] as const] : []),
   ]
+  // What the entry of another log asks for was agreed to there, if at all
+  if (draft.approved === true && (draft.commands?.length ?? 0) > 0) parts.push(['approved', approvalOf(seed, parts)])
+  return parts
 }
 
 /** `drafts` as entries in clear by one author, under one signature. */
 export function signDrafts(author: { readonly publicKey: Uint8Array; readonly signingSeed: Uint8Array }, drafts: readonly (EntryDraft & Omit<EntryHead, 'by'>)[]): Entry[] {
   const by = principalIdSync(author.publicKey)
-  const open = drafts.map(({ log, domain, at, ...draft }) => ({ head: { log, domain, by, at }, seed: random(), parts: draftParts(draft) }))
+  const open = drafts.map(({ log, domain, at, ...draft }) => { const seed = random(); return { head: { log, domain, by, at }, seed, parts: draftParts(draft, seed) } })
   const seals = sealEntries(open.map(e => entryId(e.head, entryRoot(e.seed, e.parts))), author.signingSeed)
   return open.map((e, i) => ({ ...e, seal: seals[i]! }))
 }

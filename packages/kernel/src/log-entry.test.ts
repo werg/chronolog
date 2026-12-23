@@ -1,7 +1,8 @@
 import { describe, expect, it } from 'vitest'
 import { bytesToHex } from '@chronolog/canonical'
-import { entryPart, sealEntries, entryId, entryRoot, type Entry, type EntryPart } from './entry.js'
-import { readEntry } from './log-entry.js'
+import { mldsa65PublicKeyFromSeedSync } from '@chronolog/crypto'
+import { approvalOf, entryPart, sealEntries, entryId, entryRoot, type Entry, type EntryPart } from './entry.js'
+import { draftParts, readEntry, signDrafts } from './log-entry.js'
 
 const id = (n: number) => new Uint8Array(32).fill(n)
 const head = { log: id(1), domain: 'app', by: id(2), at: 1_000 }, seed = id(3)
@@ -39,6 +40,26 @@ describe('what the parts of an entry say', () => {
   ])('says nothing but that it is wrong, with %s', (_, part) => {
     const other: EntryPart = part[0] === 'do/0' ? ['note/0', 'preview', 1] : ['do/0', 'notes', 'add', null]
     expect(readEntry(of(...(part[0] === 'entry' ? [part] : [other, part])))).toMatchObject({ wrong: part[0], commands: [], says: [], notes: [], request: { id: 'r-1' } })
+  })
+
+  it('that its author agreed to its commands, only if it names all of them, in their order', () => {
+    const commands = [{ topic: 'notes', command: 'add', input: 1 }, { topic: 'notes', command: 'add', input: 2 }], draft = { request: { id: 'r-1' }, commands, content: ['ab'.repeat(32)] }
+    const parts = draftParts({ ...draft, approved: true }, seed), named = approvalOf(seed, parts), rest = parts.slice(0, -1)
+    expect(readEntry({ head, seed, parts })).toMatchObject({ approved: true, wrong: null, commands })
+    expect(readEntry({ head, seed, parts: draftParts(draft, seed) })).toMatchObject({ approved: false, wrong: null })
+    // Of the same commands in another entry: its seed is another
+    for (const value of [named.slice(0, 1), [...named].reverse(), [...named, id(4)], [], null, approvalOf(id(4), parts)]) {
+      expect(readEntry({ head, seed, parts: [...rest, ['approved', value]] })).toMatchObject({ approved: false, wrong: 'approved', commands: [] })
+    }
+    expect(readEntry({ head, seed, parts: [['request', 'r-1'], ['say/0', 'ban', {}], ['approved', []]] }).wrong).toBe('approved')
+  })
+
+  it('no approval of what was agreed to in another log', () => {
+    const me = { signingSeed: id(9), publicKey: mldsa65PublicKeyFromSeedSync(id(9)) }, at = 1_000
+    const [there] = signDrafts(me, [{ log: id(8), domain: 'app', at, request: { id: 'r-2' }, commands: [{ topic: 'notes', command: 'add', input: 1 }], family: bytesToHex(id(8)), approved: true }])
+    expect(readEntry(there!).approved).toBe(true)
+    const here = readEntry(signDrafts(me, [{ log: id(1), domain: 'app', at, takes: there!, approved: true }])[0]!)
+    expect(here).toMatchObject({ approved: false, wrong: null, takes: { entry: { approved: true } } })
   })
 
   it('and with a request that is none', () => {

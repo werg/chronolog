@@ -24,7 +24,7 @@ async function committee() {
   const ids = Array.from({ length: 4 }, () => createLogIdentity()), host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
   const genesis = await createLog(host, {
     creator: ids[0]!, finality: { signers: { roles: ['owner'] }, slackMs: 200, intervalMs: 0 },
-    domains: [{ domain: 'pay', isDefaultDomain: true, privacy: { content: 'public' }, topics: ['pay'], finality: bftPolicy(ids.map(i => orderingKeyOf(i).publicKeyHex), { windowMs: 1_500, intervalMs: 0 }) }],
+    domains: [{ domain: 'pay', isDefaultDomain: true, privacy: { content: 'public' }, topics: ['pay'], finality: bftPolicy(ids.map(i => orderingKeyOf(i).publicKeyHex), { windowMs: 60_000, intervalMs: 0 }) }],
     initialAuthority: ids.slice(1).flatMap(i => admitAs(i.publicKeyHex, 'writer')),
   })
   const apps: LogApplicationSession[] = [], members: CommitteeMember[] = [], stops: AbortController[] = []
@@ -88,14 +88,15 @@ describe('content that an entry declares', () => {
   it('stays when its only holder is gone after more than two thirds had it', { timeout: 180_000 }, async () => {
     const c = await committee(), away = c.apps[3]!
     // The fourth hears of nothing until the author is gone
-    const [author, b, d] = c.apps as [LogApplicationSession, LogApplicationSession, LogApplicationSession]
+    const [b, author, d] = c.apps as [LogApplicationSession, LogApplicationSession, LogApplicationSession]
     const hash = await author.cas.put(utf8('from me'), [], 'public')
     const mute = vi.spyOn(author.session, 'peerContentNode'), fetched = vi.spyOn(away.session, 'fetchContent').mockRejectedValue(new Error('out of reach'))
-    const id = await c.naming(0, 'mine', [hash])
+    const id = await c.naming(1, 'mine', [hash])
     for (const app of [b, d]) await vi.waitUntil(() => app.cas.getRaw(hash, 'public').then(b => b !== null), { timeout: 40_000, interval: 20 })
     await vi.waitUntil(() => c.settled(b, id), { timeout: 40_000, interval: 20 })
     expect(mute).toHaveBeenCalled()
-    await c.members[0]!.close()
+    // Not the owner: without them nobody closes the authority
+    await c.members[1]!.close()
     await author.close()
     fetched.mockRestore()
     await vi.waitUntil(() => c.settled(away, id), { timeout: 40_000, interval: 50 })

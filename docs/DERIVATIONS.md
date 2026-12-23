@@ -244,7 +244,7 @@ Build receipts and audit receipts are both claims: there is one signer, one veri
 `evaluateClaims(derivation, entries, policy, replayFn?, sanctionedSigners?)` decides whether a derived output is usable and says on what basis:
 
 - `{ mode: 'replay' }` recomputes the derivation (`replayFn`) and accepts only its own result (`basis: 'replay'`). Signed claims are provenance or mismatch evidence; signers whose claims contradict the replay are reported as sanctions (`invalid_claim_output`).
-- `{ mode: 'm-of-n', threshold, trustedSigners }` and `{ mode: 'spot-check', ... }` accept an output that `threshold` trusted signers claim (`basis: 'quorum-trust'`): an explicit trust choice, not independent verification.
+- `{ mode: 'm-of-n', threshold, trustedSigners }` and `{ mode: 'spot-check', ... }` accept an output that `threshold` trusted signers, named by their ids, claim (`basis: 'quorum-trust'`): an explicit trust choice, not independent verification.
 
 The evaluator drops every claim of a signer that signed two outputs for one derivation (`equivocators`), refuses ambiguous quorum ties (`ambiguous: true`) instead of choosing by encounter order, and separates claims signed against an earlier derivation hash (`staleClaims`, never treated as fraud) from conflicting ones. `evaluateDerivation()` and `verifyDerivationOutput()` in `@chronolog/materializer` recompute a derivation with durable `drvHash -> outputHash` memoization. External, non-reproducible build claims remain provenance and cannot produce a verified computation result.
 

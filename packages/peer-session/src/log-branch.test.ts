@@ -547,6 +547,23 @@ describe('LogApplicationSession.branch', () => {
     expect(await joined.query('counter', null)).toBe(4)
   }, 60_000)
 
+  it('takes no word from a client that somebody agreed to a write', async context => {
+    const { app } = await setupCounter(context), ch = new MessageChannel(), stop = serveLogApplication(app, ch.port1, { access: 'write' })
+    context.onTestFinished(() => { stop(); ch.port1.close(); ch.port2.close() })
+    const client = await connectLogApplication(ch.port2)
+    context.onTestFinished(() => client.close())
+    const updates = [{ topic: 'counter', command: 'add', input: { delta: 1, tag: 't' } }], approved = { updates, approved: true }
+    const branch = await client.branch({ domain: 'app' }), preview = await branch.openPreview!()
+    context.onTestFinished(async () => { await preview.close(); branch.close() })
+    for (const ask of [() => client.submit(approved), () => branch.submit(approved), () => branch.simulate(approved), () => preview.submit(approved)]) {
+      await expect(ask()).rejects.toMatchObject({ code: 'APPROVAL_NOT_FROM_A_CLIENT' })
+    }
+    expect([branch.pending.length, app.topic('counter')]).toEqual([0, null])
+    // The app itself can say it, and the entry shows it
+    const { id } = await app.submit(approved)
+    expect(app.session.heldEntries('app')!.find(({ said }) => said.id === id)?.said.approved).toBe(true)
+  })
+
   it('forwards local branches over MessageChannel via serveLogApplication / connectLogApplication', async context => {
     const { app } = await setupCounter(context)
     const ch = new MessageChannel()

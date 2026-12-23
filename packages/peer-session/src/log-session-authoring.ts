@@ -131,6 +131,8 @@ export async function authorCommand(session: LogSessionAuthoringAccess, params: 
    * content references its parts carry by itself (`declarations`).
    */
   readonly content?: readonly string[]
+  /** The person was shown these commands and agreed to them: only an app that asked them itself says so (`LogEntry.approved`). */
+  readonly approved?: boolean
   /**
    * Previews of what the author saw, each on a topic the write commands (public domains only): a
    * signed reference to at most `PREVIEW_MAX_BYTES` of public content (`log-previews.ts`).
@@ -183,6 +185,7 @@ export async function authorCommand(session: LogSessionAuthoringAccess, params: 
     ...(params.request !== undefined ? { request: params.request } : {}),
     ...(params.expects !== undefined ? { expects: params.expects } : {}),
     ...(params.content !== undefined ? { content: params.content } : {}),
+    ...(params.approved === true ? { approved: true } : {}),
   }, {
     ...(params.authorTimeMs !== undefined && params.datedByClock !== true ? { backdated: true } : {}),
     attest: params.attest ?? false,
@@ -375,7 +378,7 @@ export async function commitAuthored(session: LogSessionAuthoringAccess, domain:
 export function openOwn(session: Pick<LogSessionAuthoringAccess, 'domainSpecs' | 'logId' | 'identity'>, domain: string, draft: OwnDraft, seed: Uint8Array = globalThis.crypto.getRandomValues(new Uint8Array(32))): { readonly open: Omit<Entry, 'seal'>; readonly entry: LogEntry } {
   const { at, ...says } = draft, content = declarations(domainLabel(session.domainSpecs.get(domain))!, says, [...draft.content ?? []])
   const head = { log: hexToBytes(session.logId), domain, by: hexToBytes(session.identity.id), at }
-  const parts = decodeKernelCbor(encodeKernelCbor(draftParts({ ...says, content }))) as EntryPart[]
+  const parts = decodeKernelCbor(encodeKernelCbor(draftParts({ ...says, content }, seed))) as EntryPart[]
   const open = { head, seed, parts }, id = idOf(open)
   const entry = readEntry(open, { id, copy: id })
   if (entry.wrong !== null) throw new Error(`ENTRY_VALUE_WRONG:${entry.wrong}`)
@@ -384,8 +387,8 @@ export function openOwn(session: Pick<LogSessionAuthoringAccess, 'domainSpecs' |
 
 /** What `entry` says, for one that says it again. */
 export function draftOf(entry: LogEntry): EntryDraft {
-  const { request, commands, says, notes, expects, content, along, family, takes } = entry
-  return { request: request!, commands, says, notes, expects, content, along, family, ...(takes === null ? {} : { takes: takes.signed }) }
+  const { request, commands, says, notes, expects, content, approved, along, family, takes } = entry
+  return { request: request!, commands, says, notes, expects, content, approved, along, family, ...(takes === null ? {} : { takes: takes.signed }) }
 }
 
 async function stageAuthored(session: LogSessionAuthoringAccess, domain: string, asked: OwnDraft, options: Parameters<typeof commitAuthored>[3] & { origin: number | null }, group: PendingOutboxItem[]): Promise<AuthoredWrite> {
@@ -399,6 +402,8 @@ async function stageAuthored(session: LogSessionAuthoringAccess, domain: string,
   // One request, however often the entry is made anew here
   const draft = { ...asked, request: asked.request ?? { id: bytesToHex(globalThis.crypto.getRandomValues(new Uint8Array(32))) } }
   let { open, entry } = openOwn(session, domain, draft)
+  const unasked = entry.approved ? undefined : entry.commands.find(({ topic }) => session.engines.get(domain)?.approves(topic) === true)
+  if (unasked !== undefined) throw new Error(`ENTRY_NEEDS_APPROVAL:${unasked.topic}`)
   // A write that can still be cancelled is promised to be shown to nobody before it is stored
   if (options.attest === true && !options.signal && label === 'public') session.hintOperation(domain, entry)
   // A command folds on the state every replica reaches: the steps this replica left pending that it

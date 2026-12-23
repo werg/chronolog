@@ -83,7 +83,7 @@ function quantumCandidate(request: DeriveRequest, keys: DeriveKeys) {
  * Who a replica believes about derivation outputs.
  *
  * - `execute`: nobody; every derivation runs here (the reference: claims are never needed).
- * - `trust`: an output at least `threshold` of `trustedSigners` claimed for a read set the
+ * - `trust`: an output at least `threshold` of `trustedSigners` (ids of authors, 64 hex) claimed for a read set the
  *   descriptor finds valid for this request's context is taken as is, when it is the only one;
  *   otherwise it runs here.
  * - `claims-only`: as `trust`, but it never runs anything: with no such output (or a dispute) the

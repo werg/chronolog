@@ -129,6 +129,8 @@ export interface BatchCommandDone {
  */
 export interface BatchDomainProgram {
   readonly hash: string
+  /** Its commands count only where their author was asked about them (`LogEntry.approved`). */
+  readonly approves?: boolean
   /** Null for a command to which the program doesn't come to an end. */
   bound(inputs: readonly Uint8Array[]): readonly (BatchCommandBound | null)[]
   /**

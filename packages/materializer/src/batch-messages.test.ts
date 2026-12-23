@@ -54,7 +54,9 @@ function* maps(tree: Tree, put: (t: Tree) => Tree = t => t): Generator<[{ readon
 
 describe('an answer of a module', () => {
   it('is read as it is written', () => {
-    expect(read(about)).toEqual({ kind: 'about', about: { interfaces: ['ledger'], adopts: [{ module: HEX, how: 'same' }], guard: 2_000 } })
+    expect(read(about)).toEqual({ kind: 'about', about: { interfaces: ['ledger'], adopts: [{ module: HEX, how: 'same' }], guard: 2_000, approves: false } })
+    expect(read({ ...about, approves: true })).toMatchObject({ about: { approves: true } })
+    expect(() => read({ ...about, approves: false })).toThrow()
     expect(read(needs)).toEqual({
       kind: 'needs', nodes: [{ topic: 0, digest: HEX, link: null, wrong: false }, { topic: 1, digest: HEX, link: { from: HEX, at: 3 }, wrong: true }],
       signatures: [{ key: B, message: B, signature: B }], judges: [{ module: HEX, message: B }],

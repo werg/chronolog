@@ -175,6 +175,12 @@ const codeOf = (err: unknown): string => {
   return typeof code === 'string' ? code : 'LOG_OWNER_ERROR'
 }
 
+/** A page can say that somebody agreed to a write, but not know it: only the app beside this session asks them. */
+function unapproved<T extends object>(submission: T): T {
+  if ((submission as { readonly approved?: unknown }).approved !== undefined) throw new SessionError('APPROVAL_NOT_FROM_A_CLIENT')
+  return submission
+}
+
 /** Serve `session` on `port` until the returned function runs (or the session closes). */
 export function serveLogApplication(
   session: LogApplicationSession,
@@ -407,13 +413,13 @@ export function serveLogApplication(
     'branch.list': () => session.listPersistedBranches(),
     'branch.submit': (id: number, submission: Parameters<LogBranch['submit']>[0], token?: number) => withAbort(token, async signal => {
       const b = logBranch(id)
-      const result = await b.submit({ ...submission, ...signal })
+      const result = await b.submit({ ...unapproved(submission), ...signal })
       return { result, pending: b.pending }
     }),
     'branch.query': (id: number, topic: string, input: unknown) => logBranch(id).query(topic, input),
     'branch.topicState': (id: number, topic: string) => logBranch(id).topicState(topic),
     'branch.simulate': (id: number, submission: Parameters<LogBranch['simulate']>[0], token?: number) =>
-      withAbort(token, signal => logBranch(id).simulate({ ...submission, ...signal })),
+      withAbort(token, signal => logBranch(id).simulate({ ...unapproved(submission), ...signal })),
     'branch.preview.open': async (owner: number) => {
       const branch = logBranch(owner)
       if (!branch.openPreview) throw new SessionError('BRANCH_PREVIEW_UNSUPPORTED')
@@ -430,7 +436,7 @@ export function serveLogApplication(
       withAbort(token, signal => {
         const preview = previews.get(id)
         if (!preview) throw new SessionError('BRANCH_PREVIEW_CLOSED')
-        return preview.handle.submit({ ...submission, ...signal })
+        return preview.handle.submit({ ...unapproved(submission), ...signal })
       }),
     'branch.preview.close': async (id: number) => {
       const preview = previews.get(id)
@@ -465,7 +471,7 @@ export function serveLogApplication(
     },
     'branch.close': (id: number) => releaseBranch(id, 'close'),
     'branch.destroy': (id: number) => releaseBranch(id, 'destroy'),
-    submit: (submission: LogSubmission, token?: number) => withAbort(token, async signal => wire(await session.submit({ ...submission, ...signal }))),
+    submit: (submission: LogSubmission, token?: number) => withAbort(token, async signal => wire(await session.submit({ ...unapproved(submission), ...signal }))),
     'operation.get': async (operationId: string) => wire(await session.operations.get(operationId)),
     refusals: () => session.refusals(),
     'refusals.acknowledge': (operationId: string) => session.acknowledgeRefusal(operationId),

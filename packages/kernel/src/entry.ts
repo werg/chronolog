@@ -91,9 +91,10 @@ export function entrySalt(seed: Uint8Array, index: number): Uint8Array {
   return blake3Keyed(SALT, block)
 }
 
-const leafOf = (part: EntryPart, salt: Uint8Array) => hashPair(PART, salt, blake3Sync(encodeKernelCbor(part)))
+/** A part's leaf: what the way starts at, and what `approved` names a command by. */
+export const partDigest = (part: EntryPart, salt: Uint8Array): Uint8Array => hashPair(PART, salt, blake3Sync(encodeKernelCbor(part)))
 
-const NAMES: ReadonlySet<string> = new Set(['request', 'expects', 'content', 'with', 'entry', 'family', 'after', 'under', 'also', 'closed', 'root', 'seen'])
+const NAMES: ReadonlySet<string> = new Set(['request', 'expects', 'content', 'approved', 'with', 'entry', 'family', 'after', 'under', 'also', 'closed', 'root', 'seen'])
 const NUMBERED: ReadonlySet<string> = new Set(['do', 'say', 'note', 'list', 'place', 'agree'])
 
 /** This format's names, each at most once, and the numbered ones in their order. Another name needs another `ENTRY_FORMAT`. */
@@ -124,7 +125,7 @@ export function partsTree(seed: Uint8Array, parts: readonly EntryPart[]): { read
   while (size < parts.length) size *= 2
   const leaves = Array.from({ length: size }, (_, index) => {
     const salt = entrySalt(seed, index)
-    return { index, digest: index < parts.length ? leafOf(parts[index]!, salt) : hashPair(EMPTY, salt, new Uint8Array(DIGEST)) }
+    return { index, digest: index < parts.length ? partDigest(parts[index]!, salt) : hashPair(EMPTY, salt, new Uint8Array(DIGEST)) }
   }).sort((a, b) => compareBytes(a.digest, b.digest))
   const places = new Array<number>(parts.length)
   for (const [place, { index }] of leaves.entries()) if (index < parts.length) places[index] = place
@@ -136,6 +137,10 @@ export function partsTree(seed: Uint8Array, parts: readonly EntryPart[]): { read
   }
   return { levels, places }
 }
+
+/** What `approved` holds for these parts: the leaf of each `do/n`, in their order. Salted, so whoever is shown it learns nothing of a part they aren't shown. */
+export const approvalOf = (seed: Uint8Array, parts: readonly EntryPart[]): Uint8Array[] =>
+  parts.flatMap((part, i) => part[0].startsWith('do/') ? [partDigest(part, entrySalt(seed, i))] : [])
 
 /** The root over all parts: in a private entry it stands in clear, and the parts don't. */
 export function entryRoot(seed: Uint8Array, parts: readonly EntryPart[]): Uint8Array {
@@ -220,7 +225,7 @@ export function shownPartRoot(shown: ShownPart, name: string): Uint8Array | null
   const { part, salt, place, way } = shown
   if (part[0] !== name || !isDigest(salt) || way.length < 2 || way.length > MAX_WAY || !way.every(isDigest)) return null
   if (!Number.isSafeInteger(place) || place < 0 || place >= 2 ** way.length) return null
-  return way.reduce((digest, beside, up) => (place >> up & 1) === 1 ? hashPair(INNER, beside, digest) : hashPair(INNER, digest, beside), leafOf(part, salt))
+  return way.reduce((digest, beside, up) => (place >> up & 1) === 1 ? hashPair(INNER, beside, digest) : hashPair(INNER, digest, beside), partDigest(part, salt))
 }
 
 // ── Signing ──

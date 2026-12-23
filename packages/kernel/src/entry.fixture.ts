@@ -9,5 +9,6 @@ const random = () => globalThis.crypto.getRandomValues(new Uint8Array(32))
 export function entryBy(signingSeed: Uint8Array, at: number, { log = 'a'.repeat(64), domain = 'app', ...draft }: EntryDraft & { readonly log?: string; readonly domain?: string }): LogEntry {
   const key = signingSeed.join(), by = ids.get(key) ?? principalIdSync(mldsa65PublicKeyFromSeedSync(signingSeed))
   ids.set(key, by)
-  return readEntry({ head: { log: hexToBytes(log), domain, by, at }, seed: random(), parts: draftParts(draft) })
+  const seed = random()
+  return readEntry({ head: { log: hexToBytes(log), domain, by, at }, seed, parts: draftParts(draft, seed) })
 }

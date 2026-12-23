@@ -274,6 +274,19 @@ describe('a program over several topics', () => {
     expect([program.calls, digestOf(e), e.foldHeads().authors.size]).toEqual([0, root, 0])
   })
 
+  it('a program that asks for its author\'s approval runs no command without it, and it costs nothing', async () => {
+    const { e, program } = device(() => 0.5), pay = { do: 'pay', from: 'account/1', to: 'account/2', amount: 1 } as const
+    Object.assign(program, { approves: true })
+    e.registerProgram({ hash: OTHER, reduce: state => ({ state }) })
+    e.bindInitial('page', OTHER, {})
+    expect([e.approves('account/1'), e.approves('page'), e.approves('unknown')]).toEqual([true, false, false])
+    const root = digestOf(e), other = (at: number, approved: boolean) => written(people[0]!, { logId: LOG_ID, domain: 'd', at, approved, commands: [{ topic: 'account/1', command: 'do', input: encodeKernelCbor(pay) }] }).said
+    expect((await e.fold([row(other(1000, false))]))[0]).toMatchObject({ status: 'rejected', reason: 'ENTRY_NEEDS_APPROVAL:account/1' })
+    expect([program.calls, digestOf(e)]).toEqual([0, root])
+    expect((await e.fold([row(other(1001, true))]))[0]).toMatchObject({ status: 'accepted' })
+    expect(await held(e, program)).toMatchObject({ 'account/1': 18, [FEES]: 1 })
+  })
+
   it('a refused command takes its fee and is nobody\'s last write', async () => {
     const { e, program } = device(() => 0.5), f = factOf(1000, { do: 'pay', from: 'account/1', to: 'account/2', amount: 50 })
     expect((await e.fold([row(f)]))[0]).toMatchObject({ status: 'rejected', reason: 'poor', totalFuel: 5 })

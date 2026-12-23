@@ -110,6 +110,8 @@ function isolatedEntry(session: LogSessionBranchesAccess, spec: DomainRecord, en
   const draft = {
     at, commands: parts.map(p => ({ topic: p.topic, command: p.command, input: p.input })), notes: session.guestCredentialNotes(spec),
     expects: options.expects ?? [], content: [...options.content ?? []].sort(), family: options.family ?? null,
+    // What it would do once its author agreed
+    approved: true,
   }
   const key: Uint8Array = sha256Sync(encodeKernelCbor([spec.domain, draft, options.request ?? null, parts.map(p => engine.getTopicLastOp(p.topic))]))
   const { entry } = openOwn(session, spec.domain, { ...draft, request: options.request ?? { id: bytesToHex(key) } }, key)

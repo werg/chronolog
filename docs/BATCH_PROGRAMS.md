@@ -85,6 +85,13 @@ caller calls again with that.
 - **`program:failed`** means that the module itself failed: it trapped, did not end, broke the interface or does not take the config. All devices see that
   alike, so it is a refusal. What this device lacks, or fails at, is thrown and tried again.
 
+## Commands that need approval
+
+A module that writes `approves: true` in `about` gets only commands that their author was shown and agreed to (docs/ENTRY_FORMAT.md §1, `approved`). The log's
+fold refuses the others with `ENTRY_NEEDS_APPROVAL:<topic>` before a run, and they pay no fee. A caller that runs the module by itself has to do the
+same. A step's proof has to show the part: that it names the command, and leads to the entry's root as the command does. The field is
+left out where it isn't `true`.
+
 ## What is an outcome and what is not
 
 Only what every device decides alike may be recorded. So a call either gives outcomes or throws, and what it throws is never recorded:

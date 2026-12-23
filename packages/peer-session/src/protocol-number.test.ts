@@ -30,7 +30,7 @@ it('has another number once anything two builds must agree on is another', () =>
   const file = (path: string) => sha256Sync(readFileSync(new URL(`../../../${path}`, import.meta.url)))
   const key = { signingSeed: seed, publicKey: mldsa65PublicKeyFromSeedSync(seed) }
   // Nothing in it may be random but its signature
-  const head = { log: new Uint8Array(32).fill(0xaa), domain: 'notes', by: principalIdSync(key.publicKey), at: 1000 }, parts = draftParts({ request: { id: 'one' }, commands: [{ topic: 'notes', command: 'add', input: { text: 'hello', n: 1 } }], notes: [{ relation: 'n', value: 1 }] })
+  const head = { log: new Uint8Array(32).fill(0xaa), domain: 'notes', by: principalIdSync(key.publicKey), at: 1000 }, parts = draftParts({ request: { id: 'one' }, commands: [{ topic: 'notes', command: 'add', input: { text: 'hello', n: 1 } }], notes: [{ relation: 'n', value: 1 }] }, seed)
   const [seal] = sealEntries([entryId(head, entryRoot(seed, parts))], seed), entry = { head, seed, parts, seal: seal! }
   const digest = bytesToHex(sha256Sync(concatBytes(
     file('packages/state-tree/vectors/tree-v1.json'),

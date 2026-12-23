@@ -12,4 +12,10 @@ describe('captured derive options', () => {
     expect([...captured!.processProofs!.trustedJetImages!]).toEqual(['ab'.repeat(32)])
     expect(captureLogDeriveOptions({ policy: { mode: 'execute' } })).toEqual({ policy: { mode: 'execute' } })
   })
+
+  it('take signers by their id, and no whole key, which no claim would ever match', () => {
+    const id = 'ab'.repeat(32), policy = (signer: string) => ({ mode: 'm-of-n' as const, threshold: 1, trustedSigners: new Set([signer]) })
+    expect(captureLogDeriveOptions({ policy: policy(id) })?.policy).toMatchObject({ trustedSigners: new Set([id]) })
+    for (const signer of ['ab'.repeat(1952), 'AB'.repeat(32), '']) expect(() => captureLogDeriveOptions({ policy: policy(signer) })).toThrow('DERIVE_SIGNER_INVALID')
+  })
 })
