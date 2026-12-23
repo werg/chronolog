@@ -224,7 +224,8 @@ import {
   declarations,
 } from './log-session-authoring.js'
 import { entriesNamed, type LogSessionReconcileAccess, reconcileWithHost } from './log-session-reconcile.js'
-import { type LogSessionPersistenceAccess, restore, syncFromStore } from './log-session-persistence.js'
+import { type LogSessionPersistenceAccess, restore, syncFromStore, takeOutbox } from './log-session-persistence.js'
+import { OutboxWriters, platformLocks } from './outbox-writers.js'
 import { compareFolded, FOLD_SNAPSHOT_MIN_FACTS, LOG_FOLD_SNAPSHOT_FORMAT, foldDigest, positioned, positionOf, outcomeParts, earlierParts, OWN_BASE_EVERY, OWN_BASE_TAIL, partsNamed, readableFoldSnapshot, readEarlier, readOutcomes, type FoldAuthority, type FoldItem, type FoldSnapshotPart, type KeptFactSteps, type LogFoldSnapshot, type OwnBase } from './log-session-fold-snapshot.js'
 import {
   type LogPrincipalIdentity,
@@ -1447,6 +1448,8 @@ export class LogSession {
    */
   readonly #shownFolds = new Map<string, Omit<FoldedCut, 'engine'>>()
   readonly #pendingOutbox: PendingOutboxItem[] = []
+  /** The sessions over this store (a profile's tabs), so one takes over what another leaves unsent. */
+  readonly #writers: OutboxWriters | null
   /** Claims this device disproved by running them, kept in the store: never taken again. */
   readonly #disproved = new Set<string>()
   /** Verified foreign lookup results indexed by `${alias}@${cutTimeMs}:${keyHex}` -> boolean. */
@@ -1531,6 +1534,8 @@ export class LogSession {
     this.signing = options.signing ?? null
     if (this.signing !== null && this.orderingKey === null) throw new Error('ORDERING_KEY_MISSING: the journal is of what `orderingKey` signed')
     if (this.signing !== null && !this.signing.isOf(this.logId, this.orderingKey!.publicKeyHex)) throw new Error('CONSENSUS_JOURNAL_IDENTITY: the journal is of another key or log')
+    const locks = this.#store === null ? null : platformLocks()
+    this.#writers = locks === null ? null : new OutboxWriters(locks, writer => this.#takeOutbox(writer))
     if (this.#genesis !== null) {
       this.#store?.putGenesis(this.#genesis)
       this.#ensureAuthorityView(this.#genesis)
@@ -2153,6 +2158,7 @@ export class LogSession {
    */
   close(): Promise<void> {
     if (this.#closing !== null) return this.#closing
+    this.#writers?.stopWatching()
     this.#idle?.close()
     if (this.#deferredFoldTimer !== null) {
       clearTimeout(this.#deferredFoldTimer)
@@ -2191,7 +2197,7 @@ export class LogSession {
       this.#shownFolds.clear()
       this.#states.close()
       this.#pinnedSnapshots.clear()
-      await this.#store?.close()
+      try { await this.#store?.close() } finally { this.#writers?.release() }
     })()
     return this.#closing
   }
@@ -7517,7 +7523,7 @@ export class LogSession {
           // A group's write goes out under the group's current epoch
           const epoch = fact.label === 'public' ? undefined : (this.getGroupKey(fact.label)?.epoch ?? fact.epoch ?? 1)
           const { signature: _signature, nonce: _nonce, epoch: _epoch, ...rest } = fact
-          const group = signAgain(this.#authoringAccess, domain, {
+          const signed = signAgain(this.#authoringAccess, domain, {
             ...rest,
             authorTime,
             ...(epoch !== undefined ? { epoch } : {}),
@@ -7529,6 +7535,7 @@ export class LogSession {
           // A write for the fork family carries its previews in a companion naming its intent id: the
           // new write gets a companion of its own, the old one names a write that is gone
           }, fact.target.kind === 'log' ? [] : this.#companionPreviews(domain, fact))
+          const writer = this.#writers?.id, group = writer === undefined ? signed : signed.map(item => ({ ...item, writer }))
           groups.push(group)
           renamed.set(id, group[0]!.factId)
           const late = this.#decisions.get(domain)?.decisions.get(id) === 'refused'
@@ -11538,12 +11545,19 @@ export class LogSession {
 
   /**
    * Take what other sessions over the same store wrote (a browser profile's sibling tabs): their
-   * facts, group keys and settlements. Their outbox stays theirs to send. Returns the domains that
-   * changed, and notifies change listeners about them.
+   * facts, group keys and settlements. Their outbox stays theirs to send while they are open; one
+   * of the others sends what a closed one leaves. Returns the domains that changed, and notifies
+   * change listeners about them.
    */
   syncFromStore(): Promise<readonly string[]> {
     // It may bring facts of every domain, as a change of the authority does
     return this.#whileOpen(() => this.#whileTaking(AUTHORITY_DOMAIN, () => syncFromStore(this.#persistenceAccess)))
+  }
+
+  async #takeOutbox(writer: string): Promise<void> {
+    const took = await this.#whileOpen(() => this.#whileTaking(AUTHORITY_DOMAIN, () => takeOutbox(this.#persistenceAccess, writer)))
+    // Offline, or refused for now: the writes stay queued for the next sync
+    if (took && this.#online && this.host !== null) await this.publishPending().catch(() => {})
   }
 
   /** Reconcile unsequenced set with `LogService.reconcileUnsequenced` using content-intrinsic keys. */
@@ -11646,6 +11660,7 @@ export class LogSession {
       get derivations() { return session.#derivations },
       fetchContentInto: (...args) => this.#fetchContentInto(...args),
       latestAnswer: fn => this.#latestAnswer(fn),
+      buildsFor: (domain, names) => this.#buildsFor(domain, names),
       programs: this.#programs,
       initialBindings: this.#initialBindings,
       settledHistory: this.#settledHistory,
@@ -11949,6 +11964,7 @@ export class LogSession {
       liveFold: this.#shownFolds,
       store: this.#store,
       rebuildDomainEngine: (...args) => this.#rebuildDomainEngine(...args),
+      outboxWriter: this.#writers?.id,
       pendingOutbox: this.#pendingOutbox,
       notifyChange: (...args) => this.#notifyChange(...args),
       hintOperation: (domain, fact) => {
@@ -12048,6 +12064,7 @@ export class LogSession {
         if (fact.parts.some(p => p.kind === 'command') && bytesToHex(fact.author) === this.identity.publicKeyHex) this.#noteOwnWrite(domain, factId, origin)
       },
       pendingOutbox: this.#pendingOutbox,
+      watchWriter: writer => this.#writers?.watch(writer),
       disproved: this.#disproved,
       rebuildDomainEngine: (...args) => this.#rebuildDomainEngine(...args),
       // As an overturn here does: the kept folds took the claim now disproved

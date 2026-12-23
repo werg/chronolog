@@ -31,7 +31,7 @@ Both proving engines commit the same journal, a fixed-order JSON object:
 | Field | Meaning |
 | --- | --- |
 | `module` | Blob DAG root of the root module's bytes (`cas:sha256-…`), also when the descriptor names a package |
-| `metered` | SHA-256 of the bytes the metering rewriter produced (`instrumentWasmModule`); `null` when it rejected the module |
+| `metered` | SHA-256 of the bytes the metering rewriter produced (`instrumentWasmModule`); `null` when no engine ran them: the module was refused, or a segment lies outside its memory or table |
 | `preState` | `H("chronolog-wasi-pre-state/v2", salt ‖ stableJson{args, cwd, env, executables, intentId, io, maxFuel, maxMemoryBytes, packageInodes, packages, programLimits?, queriesLog, timeMs, writes})` |
 | `input` | `H("chronolog-wasi-input/v1", salt ‖ stdin)` |
 | `reads` | `H("chronolog-wasi-reads/v1", salt ‖ stableJson{entries, dirs, log, pure, users?})`: the read set the run observed, for every outcome |
@@ -138,7 +138,7 @@ record, by rebuilding it or by trusting whoever did (`trustedJetImages`, data). 
 `image` field is a claim and is never trusted by itself.
 
 **Equivalence.** The evidence is differential:
-- `proofs/wasi/fixtures/cases.json` pins 45 runs. Each case is a scenario (module, drive files,
+- `proofs/wasi/fixtures/cases.json` pins the compared runs. Each case is a scenario (module, drive files,
   packages, accounts, topic answers, invocation) with the witness and the journal the runtime
   produces. The scenarios include:
   - every outcome, an unprovable import and a `zk_verify` call;
@@ -149,7 +149,8 @@ record, by rebuilding it or by trusting whoever did (`trustedJetImages`, data). 
   - spawn environments;
   - log, SQL and account reads, staged writes, a salted run and fuel exhaustion mid-listing;
   - per-program limits: a child's own fuel budget and memory maximum (a child that traps under
-    it, through `chronolog_proc.spawn` and through `posix_spawn`), and the root's budget;
+    it, through `chronolog_proc.spawn` and through `posix_spawn`), the fuel a child is started with (either way, and what neither takes), and the
+    root's budget;
   - small `no_std` programs (`fixtures/pipeline`): `pipeline` (drive read, pipe, child,
     waitpid, drive write) and `notes` (drive read and write in one module, proved on both
     engines).
@@ -197,6 +198,14 @@ A packet is `{ certificate, nodes }`; as page-observation evidence it is kind `p
 form `{ certificate, blobs }` that `zk verify` reads. `chronolog-wasi-prover prove` writes
 `receipt.bin`, `journal.json`, `output.json`, `reads.json` and `proof.json`;
 `tools/wasi-process-proof.ts certify` turns them into a certificate and a bundle.
+
+The proving itself can run on another computer, on any architecture risc0's `r0vm` 3.1.0 is built for:
+
+1. `chronolog-wasi-prover witness request.json dir [--jet jet]` writes `dir/guest.bin` and `dir/guest.input`.
+2. There, `r0vm --elf guest.bin --initial-input guest.input --receipt receipt --receipt-kind succinct --po2 19`.
+3. `chronolog-wasi-prover prove request.json out [--jet jet] --receipt receipt` checks the receipt against the
+   image and the native reference, and writes the same files as a run that proves (`stats.json` then has
+   no cycle counts).
 
 The receipt profile (`proofs/wasi/verifier/src/profile.rs`): one succinct
 STARK under the pinned recursion root, Poseidon2 only, no fake, composite or Groth16 receipts.
@@ -301,15 +310,21 @@ paging) on `drive-cat`; for a tiny `no_std` one, 4 times. Building a jet takes 2
 independent rebuild of the `notes` jet under translator `0970f507…` reproduced its build record
 and image id (`0e3eb838…`). A run with children still needs the reference image.
 
-**Jet differential.** `tools/wasi-process-proof.ts jet-differential` builds one jet per
-(module, memory limit) and executes every proven case on it in the zkVM:
-- 28 cases commit the runtime's journal byte for byte, including drive reads, listings, writes,
-  `/tmp`, an unmounted drive, recorded log/SQL/account reads, staged writes, a salted run, fuel
-  exhaustion, a stack overflow and a trap;
-- the 7 cases that start a child (`pipe*`, `spawn*`, `pipeline*`) are refused as a child process
-  in a jet;
-- `rejected` has no jet, since metering refuses the module (the reference proves
-  `module_rejected`).
+**Differential.** `tools/wasi-process-proof.ts jet-differential` executes every proven case in the zkVM,
+on the reference image and on a jet built for its (module, memory limit). Each commits the runtime's
+journal byte for byte, except on a jet:
+- a case that starts a child process is refused as a child process in a jet;
+- a program the run refuses before it starts, or whose segments lie outside its memory or tables, has no
+  jet (the reference proves how it ends).
+
+What an engine or a host fills in by itself is compared there too:
+
+| What | Cases |
+| --- | --- |
+| What `_start` is given and returns, and a `_start` or `memory` that is an export of another kind | `start-*`, `call-offered`, `memory-global` |
+| Values things begin with (locals, references, table entries, memory, grown memory), bits of NaN, 118 operations over edge values | `numbers` |
+| Each way to crash (division, conversion, memory, tables, calls through a table, `unreachable`) | `trap-*` |
+| A call that needs a memory the program does not export or that has no pages: declined by name | `memory-missing`, `memory-empty` |
 
 A mutation of the jet guest (trap depth read as 0) turns `recurse` from `stack_exhausted` into
 `trapped`, and the prover refuses it (`ENGINE_DIVERGENCE`).
@@ -358,8 +373,29 @@ the same image id. Proving time grows with segments, so for the 49 KB runs the c
 ## What is not covered
 
 - **Imports outside the profile:** CAS reads (`cas_get`, `cas_put`), `deflate_raw` and
-  `inflate_raw`, sockets, `mmap`, `poll_oneoff`, spawning a program by CAS reference,
-  non-integer JSON numbers in topic answers, and exception handling.
+  `inflate_raw`, sockets, `mmap`, `poll_oneoff`, `fd_stat` and `path_stat`, `fork`, `path_chmod` and
+  `fd_chmod`, spawning a program by CAS
+  reference, non-integer JSON numbers in topic answers, and exception handling. A program may import
+  them: the guest refuses the run once one is called.
+- **POSIX processes.** A run whose descriptor sets `processes`, and a drive entry with a modification
+  time a program set (`drive_entry`).
+- **The log as files.** `/src`, `/db`, `/proc`, `/sys` and `/www`, and the list of `/`, in a run that may
+  ask the log, and an open of `/dev/chronolog` in any run.
+- **Programs.** One that opens libraries (`dynamic_linking`), one with a feature of Wasm that only
+  some engines have (`wasm_features`), one over the compile budget (`module_too_complex`), and one whose
+  `_start` takes a floating-point number (`start_float`): an engine passes a NaN with bits of its choice. Any
+  other program the runtime refuses before it starts is proved to be refused: `admission.rs` checks a
+  program as the runtime does, in the same order.
+- **Large files and outputs.** The guest holds a file whole, and records what the runtime records
+  inline. It refuses, by name, a drive file or a changed file of more than 16 MiB or than the run's
+  memory limit (`large_file`; the runtime counts only what is written, so such a run may well have an
+  outcome), and an output with stdout or stderr that is no text, more than 16 KiB or
+  more than 64 files written to the drive, or more than 64 KiB in all (`large_output`).
+- **Many questions.** More than 255 questions to the log, a question of more than 64 KiB, and JSON
+  nested more than 30 deep.
+- **Files by reference.** A drive file that is stored as a blob and not in pages (`file_by_reference`).
+- **Broken files.** A drive file whose pages contradict themselves: a page, or a node's child, that
+  is not among the links of the node naming it. The runtime answers the read with `EIO`.
 - **Quanta.** `wasi-proc-v3` quanta (Asyncify continuations: one quantum from a pre-snapshot
   commitment to a post-snapshot commitment) are refused. The quantum runtime is a separate
   1,655-line path whose snapshot format would need its own port.

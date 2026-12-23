@@ -18,18 +18,6 @@ const counter = {
 }
 
 describe('independent property checks', () => {
-  it.each([0, -1, 1.5, NaN])('rejects empty or invalid run budgets (%s)', async numRuns => {
-    const empty = { ...options, numRuns, invariants: {} }
-    await expect(verifyReducerInvariants(counter, empty)).rejects.toThrow('numRuns')
-    await expect(verifyReducerEquivalence(counter, counter, empty)).rejects.toThrow('numRuns')
-    await expect(verifyUpgradeCompatibility(counter, counter, empty)).rejects.toThrow('numRuns')
-    await expect(verifyReducerEquivalence(counter, counter, { ...options, maxCommands: numRuns })).rejects.toThrow('maxCommands')
-  })
-
-  it('requires at least one post-upgrade obligation even with a valid budget', async () => {
-    await expect(verifyUpgradeCompatibility(counter, counter, { ...options, invariants: {} })).rejects.toThrow('invariant')
-  })
-
   it('isolates invariant observers from each other and subsequent transitions', async () => {
     await expect(verifyReducerInvariants(counter, { ...options, invariants: {
       first: (before, after, input) => { before.n = -1; after.n = -2; input.delta = -3; return true },
@@ -51,6 +39,11 @@ describe('independent property checks', () => {
         broken: () => false,
       } })).rejects.toThrow(/Property failed/u)
     }
+  })
+
+  it('refuses a run with no runs or no obligation instead of passing it', async () => {
+    await expect(verifyReducerInvariants(counter, { ...options, numRuns: 0, invariants: {} })).rejects.toThrow('numRuns')
+    await expect(verifyUpgradeCompatibility(counter, counter, { ...options, invariants: {} })).rejects.toThrow('invariant')
   })
 
   it('compares independent inputs even when the first implementation mutates its argument', async () => {

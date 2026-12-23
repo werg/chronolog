@@ -1,8 +1,8 @@
 # Portable Wasm continuation experiments
 
 These experiments test the difficult execution questions behind a direct Wasm OS:
-automatic suspension inside ordinary guest control flow, and suspension across a reentrant
-kernel/user module boundary, followed by real compiled Linux bootstrap and userspace boundaries.
+automatic suspension inside ordinary guest control flow, followed by real compiled Linux bootstrap
+and userspace boundaries.
 Each result applies only to its declared input and state inventory. The separate
 [experimental Linux step profile](DERIVATIONS.md) requires local execution and an exact
 descriptor registration. Its availability does not qualify arbitrary Wasm modules.
@@ -17,17 +17,11 @@ From the repository root, with the pinned dependencies installed:
 ```sh
 corepack pnpm exec vitest run \
   packages/materializer/src/wasm-continuation-prototype.test.ts \
-  packages/materializer/src/native-wasm-continuation.test.ts \
   packages/verify/src/wasm-continuation-prototype.test.ts \
   packages/verify/src/native-wasm-metering.test.ts \
-  packages/verify/src/native-continuation-inventory.test.ts \
-  packages/verify/src/native-program-inventory.property.test.ts \
-  packages/verify/src/interrupt-work.test.ts \
   packages/verify/src/tla-specs.test.ts \
-  packages/verify/src/wasm-metering-vectors.test.ts \
-  packages/verify/src/cross-module-continuation.test.ts
+  packages/verify/src/wasm-metering-vectors.test.ts
 
-node tools/prototypes/cross-module-continuation.mjs
 corepack pnpm test:verify-determinism
 ```
 
@@ -214,9 +208,7 @@ The compiler rejects source inputs above 64 MiB before copying, hashing or decod
 size ceiling is not a general bound on Binaryen's nonlinear transformation cost. Frozen earlier
 fixture compilers retain their original metadata and are not silently upgraded.
 
-The [inventory verification suite](../packages/verify/src/native-continuation-inventory.test.ts)
-checks exact engine-visible state coverage, explicit passive-segment obligations, unsupported
-state refusal and generated fresh-instance equivalence. The OS adapter separately checks the
+The OS adapter checks the
 bounded received snapshot graph before allocating Wasm memories or running normalization imports.
 
 Memory maxima are clamped in the actual memory declaration, including imported shared memories.
@@ -256,8 +248,6 @@ This structural check does not authenticate the transform or prove its semantic 
 separately pin the code hash, normalization, compiler and approved host-import policy.
 Validate the enclosing snapshot and its resource limits before allocating or restoring it.
 Never infer an accepted derivation profile or verified ancestry from a valid inventory.
-The [independent tests](../packages/verify/src/native-program-inventory.property.test.ts)
-compare generated inventories with real engine imports, exports and live global behavior.
 
 ## Soft quanta and hard fuel
 
@@ -366,27 +356,6 @@ Such internal quanta can be off-log view computations. They need no new fact mer
 local supervisor computed another deterministic step. External inputs, chosen authoritative
 state, scheduling choices that affect meaning, and effect releases still require their existing
 application protocol. A live-view cache supplies neither settlement nor effect-delivery authority.
-
-## Reentrant kernel/user experiment
-
-The [separate cross-module probe](../tools/prototypes/cross-module-continuation.mjs) exercises a
-kernel → user → the same kernel call chain. It marks foreign calls that can unwind, tracks the
-active instance chain in host wrappers, starts unwind for each unique active instance and stops
-rewind together at the resumed leaf. Each quantum recreates both instances and shared kernel
-memory, restores both private control-stack memories, and restores the host's entropy cursor and
-buffered event list.
-
-Sixteen fixed-fixture cases use different and changing schedules. Final values, guest-memory
-hashes, host entropy and completed host events match uninterrupted execution; repeated schedules
-produce the same serialized checkpoints. A negative control that omits host state fails the
-comparison. The [Layer 3 wrapper](../packages/verify/src/cross-module-continuation.test.ts) checks
-the runnable probe's reported obligations.
-
-This is one deterministic executor, with shared memory used by a fixed fixture. It has explicit
-fixture poll calls, integer globals and a small known host contract. It does not establish
-automatic coverage across arbitrary modules, concurrent worker scheduling, a complete WASI host
-snapshot, futex/wait queues or Linux execution. Its JSON fixture serialization is not an accepted
-portable continuation format.
 
 ## Real Linux bootstrap boundary
 

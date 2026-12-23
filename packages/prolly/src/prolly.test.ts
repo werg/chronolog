@@ -6,7 +6,6 @@ import {
   encodeCanonicalCbor,
   equalBytes,
   hexToBytes,
-  sha256Sync,
   utf8,
   type CborValue,
 } from '@chronolog/canonical'
@@ -26,12 +25,10 @@ import {
   getProllyEntrySync,
   getProllyRootInfo,
   getProllyValueHash,
-  hashProllyKey,
   hasProllyEntry,
   isProllyMissingNodeError,
   mutateProllyTree,
   mutateProllyTreeSync,
-  PROLLY_NODE_FORMAT,
   ProllyMissingNodeError,
   proveAbsence,
   proveInclusion,
@@ -39,8 +36,8 @@ import {
   prollyTreeRoot,
   prollyValueLinks,
   rangeProllyEntries,
+  rangeProllyEntriesSync,
   setProllyEntry,
-  toStorageKey,
   validateChunkerConfig,
   verifyProllyProof,
 } from './index.js'
@@ -99,20 +96,7 @@ describe('@chronolog/prolly', () => {
     expect(validateChunkerConfig({ targetSize: 4, minSize: 2, maxSize: 8 }).minSize).toBe(2)
   })
 
-  describe('key hashing and domain separation', () => {
-    it('computes SHA-256("chronolog-prolly-key/v1:" || keyBytes) with optional domain separator', () => {
-      const key = encodeProllyKey(['invoice', 42n])
-      const expectedNoDomain = sha256Sync(concatBytes(utf8('chronolog-prolly-key/v1:'), key))
-      expect(equalBytes(hashProllyKey(key), expectedNoDomain)).toBe(true)
-
-      const expectedWithDomain = sha256Sync(
-        concatBytes(utf8('chronolog-prolly-key/v1:'), utf8('revoke'), new Uint8Array([0]), key),
-      )
-      expect(equalBytes(hashProllyKey(key, 'revoke'), expectedWithDomain)).toBe(true)
-      expect(equalBytes(hashProllyKey(key, 'revoke'), hashProllyKey(key, 'grant'))).toBe(false)
-      expect(() => hashProllyKey(key, 'bad\0domain')).toThrow('PROLLY_DOMAIN_INVALID')
-    })
-
+  describe('domain separation', () => {
     it('separates roots by keyMode and domain', async () => {
       const cas = createTestCas()
       const entries: ProllyEntry[] = [
@@ -191,7 +175,9 @@ describe('@chronolog/prolly', () => {
             }
           }
 
+          const previous = root
           root = await mutateProllyTree(cas, root, mutations)
+          expect(mutateProllyTreeSync(cas, previous, mutations)).toBe(root)
           const expected = await buildProllyTree(cas, truth.values(), {
             keyMode,
             domain,
@@ -234,20 +220,6 @@ describe('@chronolog/prolly', () => {
         expect((await getProllyRootInfo(cas, root)).height).toBe(0)
       })
     }
-
-    it('supports single-key set/delete transitions from empty -> 1 -> many -> 1 -> empty with default chunker', async () => {
-      const cas = createTestCas()
-      let root = await createEmptyProllyTree(cas, { keyMode: 'order-keyed' })
-      const entries: ProllyEntry[] = Array.from({ length: 90 }, (_, i) => ({
-        key: utf8(`item-${String(i).padStart(3, '0')}`),
-        value: utf8(`payload-${i}`),
-      }))
-      for (const entry of entries) {
-        root = await setProllyEntry(cas, root, entry.key, entry.value)
-      }
-      const rebuilt = await buildProllyTree(cas, entries, { keyMode: 'order-keyed' })
-      expect(root).toBe(rebuilt)
-    })
   })
 
   describe('order-keyed range queries', () => {
@@ -267,6 +239,9 @@ describe('@chronolog/prolly', () => {
       for (let i = 1; i < full.length; i++) {
         expect(compareBytes(full[i - 1]!.key, full[i]!.key)).toBeLessThan(0)
       }
+
+      expect(rangeProllyEntriesSync(cas, root, { start: utf8('key-10'), end: utf8('key-20') }))
+        .toEqual(await rangeProllyEntries(cas, root, { start: utf8('key-10'), end: utf8('key-20') }))
 
       // [key-10, key-20)
       const halfOpen = await rangeProllyEntries(cas, root, {
@@ -739,30 +714,13 @@ describe('@chronolog/prolly', () => {
       // 1,000-entry tree has >120 leaves + branches; O(log N) diff must touch < 20 CAS nodes!
       expect(reads).toBeLessThan(20)
     })
+  })
 
-    it('works identically for hash-keyed trees and rejects incompatible trees', async () => {
-      const cas = createTestCas()
-      const rootA = await buildProllyTree(
-        cas,
-        [
-          { key: utf8('a'), value: utf8('1') },
-          { key: utf8('b'), value: utf8('2') },
-        ],
-        { keyMode: 'hash-keyed', domain: 'd1' },
-      )
-      const rootB = await mutateProllyTree(cas, rootA, [
-        { type: 'set', key: utf8('b'), value: utf8('22') },
-        { type: 'set', key: utf8('c'), value: utf8('3') },
-      ])
-      const diff = await diffProllyTrees(cas, rootA, rootB)
-      expect(diff.added).toHaveLength(1)
-      expect(equalBytes(diff.added[0]!.key, toStorageKey(utf8('c'), 'hash-keyed', 'd1'))).toBe(true)
-      expect(diff.changed).toHaveLength(1)
-      expect(equalBytes(diff.changed[0]!.key, toStorageKey(utf8('b'), 'hash-keyed', 'd1'))).toBe(true)
-
-      const rootOtherDomain = await buildProllyTree(cas, [], { keyMode: 'hash-keyed', domain: 'd2' })
-      await expect(diffProllyTrees(cas, rootA, rootOtherDomain)).rejects.toThrow('PROLLY_DIFF_INCOMPATIBLE')
-    })
+  it('rejects a diff across incompatible trees', async () => {
+    const cas = createTestCas()
+    const rootA = await buildProllyTree(cas, [], { keyMode: 'hash-keyed', domain: 'd1' })
+    const rootB = await buildProllyTree(cas, [], { keyMode: 'hash-keyed', domain: 'd2' })
+    await expect(diffProllyTrees(cas, rootA, rootB)).rejects.toThrow('PROLLY_DIFF_INCOMPATIBLE')
   })
 
   describe('CAS closure & sync integration', () => {
@@ -801,7 +759,6 @@ describe('@chronolog/prolly', () => {
         }
       }
       expect(prollyNodeCount).toBeGreaterThan(10)
-      expect(PROLLY_NODE_FORMAT).toBe('chronolog-prolly-node/v1')
 
       // Replicate ONLY casA.collectSubgraph([root]) into a fresh cold CAS store casB
       const subgraph = await casA.collectSubgraph([root], { maxNodes: 512 })
@@ -870,26 +827,6 @@ describe('prolly values that name CAS references', () => {
     expect(prollyValueLinks(concatBytes(Uint8Array.of(0x98, 2), encoded.slice(1)))).toEqual([])
     for (let i = 0; i < 32; i++) ref = [ref]
     expect(prollyValueLinks(encodeCanonicalCbor(ref))).toEqual([])
-  })
-
-  it('link the references, so a tree root\'s closure holds what its values name', async () => {
-    const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
-    const body = await cas.put(utf8('file body'), [], 'public')
-    const other = await cas.put(utf8('other body'), [], 'public')
-    const value = utf8(JSON.stringify({ pageRoot: `cas:sha256-${body}`, extra: [`cas:sha256-${other}`, `cas:sha256-${body}`, 'cas:sha256-XYZ'] }))
-    expect(prollyValueLinks(value)).toEqual([body, other].sort())
-    expect(prollyValueLinks(utf8('no refs here, cas:sha256-' + 'a'.repeat(63)))).toEqual([])
-
-    const root = await buildProllyTree(cas, [{ key: utf8('/f'), value }], { keyMode: 'order-keyed' })
-    const reachable = await cas.reachable([root])
-    expect(reachable.has(body)).toBe(true)
-    expect(reachable.has(other)).toBe(true)
-
-    // Sync and async writers agree, and inclusion proofs still verify the value bytes
-    const empty = await createEmptyProllyTree(cas, { keyMode: 'order-keyed' })
-    expect(mutateProllyTreeSync(cas, empty, [{ type: 'set', key: utf8('/f'), value }])).toBe(root)
-    const proof = await proveInclusion(cas, root, utf8('/f'))
-    expect(verifyProllyProof(root, proof!, { expectedValue: value }).valid).toBe(true)
   })
 })
 

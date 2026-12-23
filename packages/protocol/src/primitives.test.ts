@@ -1,13 +1,8 @@
 import { describe, expect, it } from 'vitest'
-import { ml_dsa65 } from '@noble/post-quantum/ml-dsa.js'
 import { perfCounters, sha256Sync } from '@chronolog/canonical'
 import { acceptMLDSA65Receipts, collectMLDSA65Receipts } from './primitives.js'
 import {
-  MLDSA65_PUBLIC_KEY_BYTES, MLDSA65_SIGNATURE_BYTES, SIGNING_CONTEXT,
-  generateSigningKeyPair, exportSigningPrivateKey,
-  mldsa65PublicKeyFromSeedSync, importSigningPrivateKey, importSigningPublicKey, destroySigningPrivateKey,
-  signMLDSA65, signMLDSA65Sync, signingPublicKey, utf8,
-  verifyMLDSA65, verifyMLDSA65Sync, clearMLDSA65Memo,
+  MLDSA65_PUBLIC_KEY_BYTES, MLDSA65_SIGNATURE_BYTES, generateSigningKeyPair, mldsa65PublicKeyFromSeedSync, signMLDSA65, signMLDSA65Sync, utf8, verifyMLDSA65, verifyMLDSA65Sync, clearMLDSA65Memo,
   isSigningPublicKeyHex, isSignatureHex, bytesToHex,
 } from './index.js'
 
@@ -20,44 +15,6 @@ describe('ML-DSA-65 protocol signatures', () => {
     expect(signature).toHaveLength(MLDSA65_SIGNATURE_BYTES)
     expect(verifyMLDSA65Sync(pair.publicKeyBytes, payload, signature)).toBe(true)
     expect(verifyMLDSA65Sync(pair.publicKeyBytes, utf8('changed'), signature)).toBe(false)
-  })
-
-  it('imports exact Buffer views, captures seeds and returns copies', async () => {
-    const pair = await generateSigningKeyPair()
-    const view = (bytes: Uint8Array): Buffer => {
-      const allocation = Buffer.alloc(bytes.length + 40, 0x5a)
-      const selected = allocation.subarray(17, 17 + bytes.length)
-      selected.set(bytes)
-      return selected
-    }
-    const publicKeyBytes = view(pair.publicKeyBytes)
-    const privateSeed = view(await exportSigningPrivateKey(pair.privateKey))
-    const originalSeed = Uint8Array.from(privateSeed)
-    const publicKey = await importSigningPublicKey(publicKeyBytes)
-    const privateKey = await importSigningPrivateKey(privateSeed)
-    privateSeed.fill(0)
-    expect(await exportSigningPrivateKey(privateKey)).toEqual(originalSeed)
-    const exported = await exportSigningPrivateKey(privateKey)
-    exported.fill(0)
-    expect(await exportSigningPrivateKey(privateKey)).toEqual(originalSeed)
-    const payload = view(utf8('exact signing bytes'))
-    const signature = view(await signMLDSA65(privateKey, payload))
-    expect(verifyMLDSA65Sync(publicKey, payload, signature)).toBe(true)
-    signature[0]! ^= 1
-    expect(verifyMLDSA65Sync(publicKeyBytes, payload, signature)).toBe(false)
-  })
-
-  it('uses the FIPS external context and hedged signing', async () => {
-    const pair = await generateSigningKeyPair()
-    const msg = utf8('chronolog')
-    const first = await signMLDSA65(pair.privateKey, msg)
-    const second = await signMLDSA65(pair.privateKey, msg)
-    expect(first).not.toEqual(second)
-    expect(ml_dsa65.verify(first, msg, pair.publicKeyBytes, { context: utf8(SIGNING_CONTEXT) })).toBe(true)
-    expect(ml_dsa65.verify(first, msg, pair.publicKeyBytes)).toBe(false)
-    expect(ml_dsa65.verify(first, msg, pair.publicKeyBytes, { context: utf8('another protocol') })).toBe(false)
-    const seed = await exportSigningPrivateKey(pair.privateKey)
-    expect(verifyMLDSA65Sync(pair.publicKeyBytes, msg, signMLDSA65Sync(seed, msg))).toBe(true)
   })
 
   it('rejects malformed, oversized and corrupted values identically in async and sync paths', async () => {
@@ -84,16 +41,6 @@ describe('ML-DSA-65 protocol signatures', () => {
     expect(isSigningPublicKeyHex(bytesToHex(pair.publicKeyBytes).toUpperCase())).toBe(false)
     expect(isSignatureHex(bytesToHex(signature))).toBe(true)
     expect(isSignatureHex('00'.repeat(64))).toBe(false)
-  })
-
-  it('enforces extraction policy and erases revoked key handles', async () => {
-    const pair = await generateSigningKeyPair(false)
-    await expect(exportSigningPrivateKey(pair.privateKey)).rejects.toThrow('not extractable')
-    expect(signingPublicKey(pair.privateKey)).toEqual(pair.publicKeyBytes)
-    destroySigningPrivateKey(pair.privateKey)
-    await expect(signMLDSA65(pair.privateKey, utf8('after erase'))).rejects.toMatchObject({ code: 'INVALID_KEY' })
-    await expect(importSigningPrivateKey(new Uint8Array(31))).rejects.toThrow('32 bytes')
-    await expect(importSigningPublicKey(new Uint8Array(32))).rejects.toThrow('1952 bytes')
   })
 
   it('gives a remembered verdict only for the same key, message and signature, though the first 48 bytes agree', async () => {

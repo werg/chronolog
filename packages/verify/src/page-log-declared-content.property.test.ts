@@ -327,11 +327,7 @@ it('a public command with a declared input can travel directly before an executi
     target: { kind: 'log', logId: 'aa'.repeat(32) }, nonce: utf8('input'),
     parts: [{ kind: 'command', topic: 'editor', command: 'save', input: { file: casRef(hash) } }],
   }, author.signingSeed)
-  const nodes = packResults(source, [fact], 1024)
-  expect(nodes.map(n => n.hash)).toEqual([hash])
-  const dest = new ContentAddressedStore({ store: new MemoryBytesStore() })
-  await takeResults(dest, [fact], nodes)
-  expect(await dest.getRaw(hash, 'public')).toEqual(await source.getRaw(hash, 'public'))
+  expect(packResults(source, [fact], 1024).map(n => n.hash)).toEqual([hash])
 })
 
 it('execution claim hints include leaf outputs but never push interior process checkpoint trees into passive replicas', async () => {

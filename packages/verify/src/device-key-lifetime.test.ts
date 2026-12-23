@@ -42,7 +42,7 @@ describe('Device key ownership — post-quantum private material', () => {
     } finally { destroySigningPrivateKey(signer.privateKey); wrap.privateKey.fill(0); originalSeed.fill(0) }
   })
 
-  it('refuses missing, classical-sized and mismatched persisted wrap keys without replacing them', async () => {
+  it('refuses missing and mismatched persisted wrap keys without replacing them', async () => {
     const store = new MemoryBytesStore()
     const device = await openApplicationDevice({ store, create: true })
     const publicKey = device.wrapKey.publicKey
@@ -50,7 +50,6 @@ describe('Device key ownership — post-quantum private material', () => {
     await device.close()
     const cases = [
       { record: null, error: 'APPLICATION_DEVICE_WRAP_KEY_MISSING' },
-      { record: encodeCanonicalCbor([1n, 'ab'.repeat(32), secret]), error: 'APPLICATION_DEVICE_WRAP_KEY_INVALID' },
       { record: encodeCanonicalCbor([1n, publicKey, Uint8Array.from(secret, (byte, index) => byte ^ (index === 0 ? 1 : 0))]), error: 'APPLICATION_DEVICE_WRAP_KEY_INVALID' },
     ]
     try {

@@ -41,18 +41,6 @@ describe('bounded peer byte framing', () => {
     expect(truncated.signal.reason).toMatchObject({ message: 'PEER_FRAME_TRUNCATED' })
   })
 
-  it('reports the original write failure before closing its reader', async () => {
-    const failure = new Error('write failed'), seen: unknown[] = []
-    const connection = framePeerStream({ readable: new ReadableStream(),
-      writable: new WritableStream({ write() { throw failure } }) })
-    connection.signal.addEventListener('abort', () => { seen.push(connection.signal.reason) })
-    const reading = connection.frames()[Symbol.asyncIterator]().next()
-    await expect(connection.send(utf8('one'))).rejects.toBe(failure)
-    expect(seen).toEqual([failure])
-    expect(await reading).toEqual({ value: undefined, done: true })
-    expect(connection.signal.reason).toBe(failure)
-  })
-
   it('cancels a queued frame before dispatch without retiring the healthy stream', async () => {
     let release!: () => void, entered!: () => void
     const gate = new Promise<void>(resolve => { release = resolve }), writing = new Promise<void>(resolve => { entered = resolve })

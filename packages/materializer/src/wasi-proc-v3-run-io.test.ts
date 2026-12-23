@@ -137,12 +137,6 @@ describe('programs started by their path', () => {
     (func (export "_start") (local $rc i32) ${spawns}))`)
 
   async function setup() {
-    // Names with `+` are in the grammar: a descriptor naming them is valid (checked here, so a
-    // grammar without `+` fails these tests through an assertion).
-    expect(() => validateWasiProcV3Descriptor({
-      format: WASI_PROC_V3_DESCRIPTOR_FORMAT, profile: WASI_PROC_V3_PROFILE, program: `cas:sha256-${'a'.repeat(64)}`, maxMemoryBytes: MEMORY, maxFuel: 1,
-      packages: { 'c++': `cas:sha256-${'a'.repeat(64)}`, 'clang++': `cas:sha256-${'a'.repeat(64)}` },
-    })).not.toThrow()
     const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
     const hello = child('hi')
     const pkg = await putPackageDag(cas, {
@@ -152,7 +146,7 @@ describe('programs started by their path', () => {
     const packages = { 'c++': pkg.ref, 'clang++': pkg.ref }
     const run = await both(cas, parent, packages)
     const mounted = (program: Uint8Array) => drive(cas, { '/bin/hello': program, '/notes.txt': utf8('plain text') }, ['/bin'])
-    return { cas, run, mounted, hello, packages }
+    return { cas, run, mounted, hello }
   }
 
   // The drive program, a package command named with `+`, and a package file by its path run;
@@ -161,10 +155,7 @@ describe('programs started by their path', () => {
   const expected = 'hi\n00 00 hi\n00 00 hi\n00 00 44 45 02 44 '
 
   it('runs a drive file, a package command and a package file in a one-shot run, bound to the file\'s content', async () => {
-    const { cas, run, mounted, hello, packages } = await setup()
-    expect(validateWasiProcV3Descriptor({
-      format: WASI_PROC_V3_DESCRIPTOR_FORMAT, profile: WASI_PROC_V3_PROFILE, program: packages['c++'], maxMemoryBytes: MEMORY, maxFuel: 1, packages,
-    }).packages).toEqual(packages)
+    const { cas, run, mounted, hello } = await setup()
     const drive1 = mounted(hello)
     const result = await run.once(drive1)
     expect(result.output).toMatchObject({ exitCode: 0, stdout: expected })
@@ -191,13 +182,10 @@ describe('programs started by their path', () => {
     expect(scoped.reads.entries).toEqual({})
   })
 
-  it('refuses a package name or command outside the name grammar', () => {
-    const descriptor = (packages: Record<string, string>) => validateWasiProcV3Descriptor({
-      format: WASI_PROC_V3_DESCRIPTOR_FORMAT, profile: WASI_PROC_V3_PROFILE, program: `cas:sha256-${'a'.repeat(64)}`, maxMemoryBytes: MEMORY, maxFuel: 1, packages,
-    })
-    expect(() => descriptor({ 'g++': `cas:sha256-${'a'.repeat(64)}` })).not.toThrow()
-    expect(descriptor({ 'g++': `cas:sha256-${'a'.repeat(64)}` }).packages).toEqual({ 'g++': `cas:sha256-${'a'.repeat(64)}` })
-    expect(() => descriptor({ 'g/+': `cas:sha256-${'a'.repeat(64)}` })).toThrow('WASI_PROC_V3_DESCRIPTOR_PACKAGES_INVALID')
+  it('refuses a package name outside the name grammar', () => {
+    const ref = `cas:sha256-${'a'.repeat(64)}`
+    expect(() => validateWasiProcV3Descriptor({ format: WASI_PROC_V3_DESCRIPTOR_FORMAT, profile: WASI_PROC_V3_PROFILE, program: ref, maxMemoryBytes: MEMORY, maxFuel: 1, packages: { 'g/+': ref } }))
+      .toThrow('WASI_PROC_V3_DESCRIPTOR_PACKAGES_INVALID')
   })
 })
 

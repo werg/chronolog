@@ -2,6 +2,7 @@ import {
   casRef, computeBlobDagHash, computeCasHash, MerklePageFile, putBlobDag,
   type BlobDagReader, type CasNode, type CasPartition, type ContentAddressedStore,
 } from '@chronolog/records'
+import { ENTRY_BYTES, type HeldVisitor } from './wasi-held.js'
 
 const PAGE = 65_536
 /** A changed file of up to this size is stored as a blob, a larger one as its pages. */
@@ -19,6 +20,15 @@ export interface StagedFile {
   readonly pages: boolean
   /** What the store may not hold yet. */
   readonly content: StagedContent
+}
+
+/** What `content` keeps while it is held. */
+export function walkStaged(content: StagedContent, visit: HeldVisitor): void {
+  if (content instanceof Uint8Array) visit.buffer(content)
+  else for (const { bytes, links } of content) {
+    visit.buffer(bytes)
+    visit.bytes(ENTRY_BYTES * (1 + links.length))
+  }
 }
 
 export async function putStagedContent(cas: ContentAddressedStore, content: StagedContent, partition: CasPartition): Promise<void> {
@@ -183,6 +193,35 @@ export class PagedFile {
     return copy
   }
 
+  /** Be again what `before`, a snapshot of this file, is. Only one of the two is used from then on. */
+  restore(before: PagedFile): void {
+    this.#base = before.#base
+    this.#live = before.#live
+    this.#size = before.#size
+    this.#pages = before.#pages
+    this.#own.clear()
+    this.#stored = before.#stored
+    this.#staged = before.#staged
+  }
+
+  /** The bytes that writing `length` bytes at `offset`, or cutting the file, allocates when it then has `size`. */
+  allocates(size: number, offset: number, length: number): number {
+    let bytes = this.reads(size) + (size < this.#size && size % PAGE > 0 ? PAGE : 0)
+    if (length === 0) return bytes
+    for (let index = Math.floor(offset / PAGE); index * PAGE < offset + length; index++) {
+      const end = Math.min(PAGE, offset + length - index * PAGE)
+      if (!this.#roomFor(index, end)) bytes += this.#pageSize(index, end) + (this.#pages.has(index) ? 0 : ENTRY_BYTES)
+    }
+    return bytes
+  }
+
+  /** What the pages written keep. */
+  walk(visit: HeldVisitor): void {
+    if (!visit.first(this)) return
+    for (const page of this.#pages.values()) visit.buffer(page)
+    visit.bytes(this.#pages.size * ENTRY_BYTES)
+  }
+
   #baseInto(offset: number, target: Uint8Array): void {
     const take = this.#base === null ? 0 : Math.min(target.byteLength, Math.max(0, this.#live - offset))
     if (take > 0) this.#base!.file().readInto(offset, target.subarray(0, take))
@@ -215,13 +254,22 @@ export class PagedFile {
     return out
   }
 
+  /** Whether the first `end` bytes of the page at `index` can be written to as it is. */
+  #roomFor(index: number, end: number): boolean {
+    return this.#own.has(index) && (this.#pages.get(index)?.byteLength ?? 0) >= end
+  }
+
+  /** The bytes of a new page at `index` for its first `end`: twice the room each time it grows, so that many small writes copy little. */
+  #pageSize(index: number, end: number): number {
+    const shown = this.#pages.get(index)?.byteLength ?? Math.min(PAGE, Math.max(0, this.#live - index * PAGE))
+    return 1 << (32 - Math.clz32(Math.max(end, shown, 1) - 1))
+  }
+
   /** The page at `index`, this file's alone, with its first `end` bytes to write to. */
   #page(index: number, end: number): Uint8Array {
     const held = this.#pages.get(index)
-    if (held !== undefined && held.byteLength >= end && this.#own.has(index)) return held
-    const shown = held === undefined ? Math.min(PAGE, Math.max(0, this.#live - index * PAGE)) : held.byteLength
-    // Twice the room each time it grows, so that many small writes copy little
-    const page = new Uint8Array(1 << (32 - Math.clz32(Math.max(end, shown, 1) - 1)))
+    if (held !== undefined && this.#roomFor(index, end)) return held
+    const page = new Uint8Array(this.#pageSize(index, end))
     if (held !== undefined) page.set(held)
     else {
       this.#baseInto(index * PAGE, page)

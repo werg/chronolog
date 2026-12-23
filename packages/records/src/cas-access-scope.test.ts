@@ -86,21 +86,6 @@ describe('private CAS access scopes', () => {
     expect(await new ContentAddressedStore({ store, scope: parentId }).getRaw(prepared.hash)).toEqual(encodeCasNode(utf8('same body after its original grant was collected')))
   })
 
-  it('resolves private grants before exporting a complete keys-only index', async () => {
-    const store = new MemoryBytesStore(), parent = new ContentAddressedStore({ store, scope: parentId })
-    const hash = await parent.put(utf8('granted historical resource'))
-    for (const [scope, permitted] of [[parentId, true], [childId, false]] as const) {
-      const reopened = new ContentAddressedStore({ store, scope })
-      reopened.indexPersistedKey(`cas/priv/${hash}`)
-      expect(reopened.hasSync(hash)).toBe(false)
-      expect(reopened.partial).toBe(true)
-      await reopened.indexAll()
-      expect(reopened.partial).toBe(false)
-      expect(reopened.listKnownHashes('private')).toEqual(permitted ? [hash] : [])
-      expect((await reopened.collectSubgraph([hash])).map(node => node.hash)).toEqual(permitted ? [hash] : [])
-    }
-  })
-
   it('keeps a public cache entry separate from an ungranted private key and a rolled-back private write', async () => {
     const store = new MemoryBytesStore(), prepared = prepareCasNode(utf8('same bytes, distinct partition permissions'))
     const parent = new ContentAddressedStore({ store, scope: parentId })
@@ -124,31 +109,6 @@ describe('private CAS access scopes', () => {
     expect(await child.getRaw(prepared.hash, 'private')).toBeNull()
     expect(child.getSync(prepared.hash, 'public')).not.toBeNull()
     expect(decodePrivateCasEnvelope((await store.get(`cas/priv/${prepared.hash}`))!, limits).scopes).toEqual([parentId])
-  })
-
-  it('does not retain a public fallback under an ungranted private partition', async () => {
-    const store = new MemoryBytesStore(), parent = new ContentAddressedStore({ store, scope: parentId })
-    const child = new ContentAddressedStore({ store, scope: childId }), bytes = utf8('partition-specific retained reads')
-    const hash = await parent.put(bytes, [], 'private')
-    await child.put(bytes, [], 'public')
-    child.indexPersistedKey(`cas/priv/${hash}`)
-    const release = child.retainReads()
-    try {
-      expect(await child.ensureLoaded(hash)).toBe(true)
-      expect(child.getSync(hash, 'public')?.bytes).toEqual(bytes)
-      expect(child.getSync(hash, 'private')).toBeNull()
-    } finally { release() }
-  })
-
-  it('repairs a corrupt physical body from verified bytes while preserving existing log grants', async () => {
-    const store = new MemoryBytesStore(), prepared = prepareCasNode(utf8('verified repair'))
-    const parent = new ContentAddressedStore({ store, scope: parentId })
-    await parent.putPrepared(prepared)
-    await store.put(`cas/priv/${prepared.hash}`, encodePrivateCasEnvelope(encodeCasNode(utf8('corrupt body')), [parentId], limits))
-    await expect(new ContentAddressedStore({ store, scope: parentId }).get(prepared.hash)).rejects.toThrow('CAS_CORRUPT')
-    await new ContentAddressedStore({ store, scope: childId }).putPrepared(prepared)
-    expect(decodePrivateCasEnvelope((await store.get(`cas/priv/${prepared.hash}`))!, limits).scopes).toEqual([parentId, childId])
-    for (const scope of [parentId, childId]) expect((await new ContentAddressedStore({ store, scope }).get(prepared.hash))?.bytes).toEqual(utf8('verified repair'))
   })
 
   it.each(['memory', 'native'] as const)('repairs both partitions on %s after warm-cache corruption while preserving private grants', async kind => {

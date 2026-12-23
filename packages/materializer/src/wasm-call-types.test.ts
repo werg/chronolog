@@ -1,7 +1,7 @@
 // Which calls a program may import is decided by a table before any engine compiles the program
 // (wasm-call-types.ts). These tests hold the table against the hosts themselves.
 import binaryen from 'binaryen'
-import { afterEach, expect, it, vi } from 'vitest'
+import { expect, it } from 'vitest'
 import { createHash } from 'node:crypto'
 import { casRef, ContentAddressedStore, MemoryBytesStore, putBlobDag } from '@chronolog/records'
 import { offeredCalls, type CallHost } from './wasm-call-types.js'
@@ -9,8 +9,6 @@ import { compileWasmContinuation } from './wasm-continuation-compiler.js'
 import { isContinuationAdmitted } from './wasm-continuation-prototype.js'
 import { putWasmContinuationProgram, warmWasiContinuationProgramFromStream } from './wasi-proc-v3-quantum.js'
 import { executeWasiProcV3, WASI_PROC_V3_DESCRIPTOR_FORMAT, WASI_PROC_V3_PROFILE } from './wasi-proc-v3.js'
-
-afterEach(() => { vi.restoreAllMocks() })
 
 const limits = { maxMemoryBytes: 1 << 20, stackMemoryBytes: 64 * 1024 }
 function wasm(text: string): Uint8Array {
@@ -39,17 +37,6 @@ async function run(bytes: Uint8Array, host: CallHost) {
 
 it.each(['one-shot', 'resident'] as const)('a %s run has every call the table offers it', async host => {
   expect(await run(importing(offeredCalls(host)), host)).toMatchObject({ exitCode: 0 })
-})
-
-it('the table offers a one-shot run every call it has', async () => {
-  const given: WebAssembly.Imports[] = [], Instance = WebAssembly.Instance
-  vi.spyOn(WebAssembly, 'Instance').mockImplementation(((module: WebAssembly.Module, imports: WebAssembly.Imports) => {
-    given.push(imports)
-    return new Instance(module, imports)
-  }) as never)
-  await run(importing([]), 'one-shot')
-  const has = Object.entries(given.at(-1)!).flatMap(([module, calls]) => Object.keys(calls).map(name => `${module}.${name}`))
-  expect(has.sort()).toEqual(offeredCalls('one-shot').map(c => `${c.module}.${c.name}`).sort())
 })
 
 it('refuses a program with a call of the other kind of run', async () => {

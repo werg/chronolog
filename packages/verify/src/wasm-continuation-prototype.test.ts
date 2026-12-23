@@ -296,15 +296,6 @@ describe('Layer 3 — portable continuation prototype', () => {
     expect((failure as Error).message).toBe('WASM_CONTINUATION_DEPTH_EXHAUSTED')
   }, 120_000)
 
-  it('rejects constructor execution before the host can install fuel and suspension state', async () => {
-    const bytes = wasm(`(module (memory (export "memory") 1 1)
-      (func $constructor (i32.store (i32.const 0) (i32.const 99)))
-      (start $constructor)
-      (func (export "run") (result i32) (i32.load (i32.const 0))))`)
-    await expect(compileWasmContinuation(bytes, { maxMemoryBytes: PAGE, stackMemoryBytes: PAGE }))
-      .rejects.toThrow('WASM_MODULE_REJECTED:start_function')
-  })
-
   it('hashes a program\'s bytes once: a later quantum compares the bytes it is given, and refuses others under the hash', async () => {
     const program = await compileWasmContinuation(wasm(LIVE_STATE_WAT), { maxMemoryBytes: 4 * PAGE, stackMemoryBytes: PAGE })
     const options = { entry: 'run', args: [9], fuelPolicy: 'lifetime', maxFuel: 10_000, quantumFuel: 1 } as const
@@ -326,12 +317,6 @@ describe('Layer 3 — portable continuation prototype', () => {
     changed[changed.length - 1]! ^= 1
     await expect(runWasmContinuationQuantum({ ...program, bytes: changed }, options, first.checkpoint)).rejects.toThrow('WASM_CONTINUATION_PROGRAM_IDENTITY')
     await expect(runWasmContinuationQuantum({ ...program, bytes: program.bytes.slice(0, -1) }, options, first.checkpoint)).rejects.toThrow('WASM_CONTINUATION_PROGRAM_IDENTITY')
-    // Unaligned bytes compare as well as aligned ones
-    const shifted = new Uint8Array(program.bytes.byteLength + 1)
-    shifted.set(program.bytes, 1)
-    expect(await runWasmContinuationQuantum({ ...program, bytes: shifted.subarray(1) }, options, first.checkpoint)).toEqual(control)
-    shifted[1]! ^= 1
-    await expect(runWasmContinuationQuantum({ ...program, bytes: shifted.subarray(1) }, options, first.checkpoint)).rejects.toThrow('WASM_CONTINUATION_PROGRAM_IDENTITY')
   })
 
   it('validates bit-image sizes and private-stack bounds before accepting a resumed transition', async () => {
@@ -367,6 +352,8 @@ describe('Layer 3 — portable continuation prototype', () => {
 
   it('fails closed for unrepresented mutable tables, segment state, references and host imports', async () => {
     const cases = [
+      // A constructor would run before the host can install fuel and suspension state
+      `(module (memory (export "memory") 1 1) (func $constructor) (start $constructor) (func (export "run")))`,
       `(module (memory (export "memory") 1 1) (table 1 1 funcref)
         (func (export "run") (table.set (i32.const 0) (ref.null func))))`,
       `(module (memory (export "memory") 1 1) (data $segment "old bytes")

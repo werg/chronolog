@@ -3,7 +3,7 @@ import { utf8 } from '@chronolog/canonical'
 import type * as RecordsModule from './index.js'
 import type * as CanonicalModule from '@chronolog/canonical'
 import {
-  ContentAddressedStore, decodeCasBody, encodeCasBody, encodeCasNode, hashCasNode, MemoryBytesStore, plainCasTransferBodies, putBlobDag,
+  ContentAddressedStore, decodeCasBody, encodeCasBody, encodeCasNode, hashCasNode, MemoryBytesStore, plainCasTransferBodies, putBlobDag, readBlobDag,
 } from './index.js'
 
 // A browser has no node:zlib or node:crypto: a CAS read there inflates each compressed node with
@@ -13,13 +13,14 @@ import {
 type Records = typeof RecordsModule
 type Canonical = typeof CanonicalModule
 
-let streams = 0
-const Native = globalThis.DecompressionStream
+let streams = 0, deflates = 0
+const Native = globalThis.DecompressionStream, NativeDeflate = globalThis.CompressionStream
 
 /** The records and canonical modules as a browser loads them: without node:zlib or node:crypto, counting native inflates. */
 async function browserModules(): Promise<{ records: Records; canonical: Canonical }> {
   vi.resetModules()
   vi.stubGlobal('DecompressionStream', class extends Native { constructor(format: CompressionFormat) { super(format); streams++ } })
+  vi.stubGlobal('CompressionStream', class extends NativeDeflate { constructor(format: CompressionFormat) { super(format); deflates++ } })
   const proc = process as { getBuiltinModule: (id: string) => unknown }
   const builtin = proc.getBuiltinModule
   proc.getBuiltinModule = (id: string) => (id === 'node:zlib' || id === 'node:crypto' ? undefined : builtin.call(proc, id))
@@ -34,7 +35,7 @@ async function browserModules(): Promise<{ records: Records; canonical: Canonica
 
 afterEach(() => {
   vi.unstubAllGlobals()
-  streams = 0
+  streams = deflates = 0
 })
 
 /** 600 KB that deflate shrinks (text), in ten 64 KiB leaves. */
@@ -57,11 +58,6 @@ describe('CAS reads in a host without node:zlib', () => {
     const counters = canonical.perfCounters()
     expect(counters['sha256Many.bytes'] ?? 0).toBeGreaterThanOrEqual(TEXT.byteLength)
     expect(counters['sha256Sync.bytes'] ?? 0).toBeLessThan(65_536)
-    // An async read of one node, and of many, are native too
-    const other = await putBlobDag(new ContentAddressedStore({ store: backing }), TEXT.subarray(1), 'public')
-    streams = 0
-    expect(await records.readBlobDag(new records.ContentAddressedStore({ store: backing }), other.hash, 'public')).toEqual(TEXT.subarray(1))
-    expect(streams).toBeGreaterThanOrEqual(leaves)
     // A fault's read-ahead too
     const third = await putBlobDag(new ContentAddressedStore({ store: backing }), TEXT.subarray(2), 'public')
     const faulting = new records.ContentAddressedStore({ store: backing })
@@ -97,5 +93,27 @@ describe('CAS reads in a host without node:zlib', () => {
     const oversized = frame.slice()
     new DataView(oversized.buffer).setUint32(4, 2 << 20)
     await expect(records.decodeCasBodyAsync(oversized, 1 << 20)).rejects.toThrow('declared length out of bounds')
+  })
+})
+
+describe('CAS writes in a host without node:zlib', () => {
+  it('deflate large nodes natively, small and incompressible ones as before, and read back anywhere', async () => {
+    const { records } = await browserModules()
+    const backing = new MemoryBytesStore()
+    const cas = new records.ContentAddressedStore({ store: backing })
+    deflates = 0
+    const blob = await records.putBlobDag(cas, TEXT, 'public')
+    await cas.looseSettled
+    expect(deflates).toBe(Math.floor(TEXT.byteLength / 65_536) + (TEXT.byteLength % 65_536 >= 8 * 1024 ? 1 : 0))
+    expect(cas.bytesWritten).toBeGreaterThan(0)
+    expect(cas.bytesWritten).toBeLessThan(TEXT.byteLength / 2)
+    // Node, with zlib, reads what the browser wrote
+    expect(await readBlobDag(new ContentAddressedStore({ store: backing }), blob.hash, 'public')).toEqual(TEXT)
+    // Random bytes stay plain, and a small node takes no stream
+    deflates = 0
+    const random = encodeCasNode(crypto.getRandomValues(new Uint8Array(32 * 1024)), []), small = encodeCasNode(TEXT.subarray(0, 4_000), [])
+    expect(await records.encodeCasBodyAsync(random)).toBe(random)
+    expect(await records.encodeCasBodyAsync(small)).toEqual(records.encodeCasBody(small))
+    expect(deflates).toBe(0)
   })
 })

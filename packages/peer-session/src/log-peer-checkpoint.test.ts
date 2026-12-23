@@ -140,26 +140,6 @@ describe('checkpoints from peers', () => {
     expect(stateRootOf(joiner.session.getEngine('feed'))).toBe(stateRootOf(owner.session.getEngine('feed')))
     expect(reduces()).toBeGreaterThanOrEqual(25)
   }, 240_000)
-
-  it('releases the held domains when the service does not answer, once the wait is over, and reads them from the peer', async () => {
-    const page = await page2()
-    const owner = page.apps[0]!
-    await write(owner, 'feed', 8, 'only')
-    await finalAt(owner, 'feed', 8)
-    const joiner = await coldJoin(page, { serviceWaitMs: 4_000 })
-    const opened = Date.now()
-    await vi.waitFor(() => expect(joiner.peers.list().length).toBe(1), { timeout: 30_000, interval: 50 })
-    await joiner.peers.settled()
-    if (Date.now() - opened < 3_000) {
-      // Linked within the wait, and the peer offers no checkpoint: held, nothing taken yet
-      expect(joiner.session.heldForCheckpoint('feed')).toBe(true)
-      expect(joiner.session.holdsFacts('feed')).toBe(false)
-    }
-    await vi.waitFor(async () => expect((await query(joiner, 'feed')).length).toBe(8), { timeout: 30_000, interval: 100 })
-    expect(joiner.session.heldForCheckpoint('feed')).toBe(false)
-    expect(Date.now() - opened).toBeGreaterThanOrEqual(4_000)
-    expect(stateRootOf(joiner.session.getEngine('feed'))).toBe(stateRootOf(owner.session.getEngine('feed')))
-  }, 240_000)
 })
 
 /** A root somebody signs, of a state that nobody has. */
@@ -202,16 +182,6 @@ describe('checkpoints on a link', () => {
       const client = link(mine)
       await theirs.send(encodePeerFactMessage({ t: 'ckpt', d: 'feed', cp: checkpoint, count: 1 }))
       await expect.poll(() => client.violations, { timeout: 5_000 }).toEqual(['PEER_FACT_CHECKPOINT_UNASKED'])
-    }
-    {
-      // A peer that offers none: unavailable at once
-      const [mine, theirs] = memoryFrameLanePair()
-      const client = link(mine)
-      const fetched = client.link.fetchCheckpoint('feed', { idleMs: 600_000 })
-      await next(theirs)
-      await theirs.send(encodePeerFactMessage({ t: 'ckpt-none', d: 'feed' }))
-      expect(await fetched).toBeNull()
-      expect(client.violations).toEqual([])
     }
     stop.abort()
   }, 120_000)

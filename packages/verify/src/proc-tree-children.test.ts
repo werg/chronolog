@@ -38,8 +38,9 @@ function wasm(text: string): Uint8Array {
 }
 
 // Spawns `/pkg/<command>`, waits for it and exits with its exit code, or 64 + the signal that
-// ended it. With `ignore`, it exports a `raise` that ignores every signal.
-function parent(command: string, handler: 'none' | 'ignore'): Uint8Array {
+// ended it. With `ignore`, it exports a `raise` that ignores every signal. With `maxFuel`, the child
+// may use no more than that.
+function parent(command: string, handler: 'none' | 'ignore', maxFuel?: number): Uint8Array {
   const path = `/pkg/${command}`
   return wasm(`(module
     (import "wasi_ext" "posix_spawn" (func $spawn (param i32 i32 i32 i32 i32 i32 i32) (result i32)))
@@ -49,7 +50,8 @@ function parent(command: string, handler: 'none' | 'ignore'): Uint8Array {
     (data (i32.const 64) "${path}")
     ${handler === 'ignore' ? '(func (export "raise") (param $sig i32) (result i32) (i32.const 0))' : ''}
     (func (export "_start") (local $rc i32) (local $status i32)
-      (local.set $rc (call $spawn (i32.const 64) (i32.const ${path.length}) (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 16)))
+      (i32.store (i32.const 32) (i32.const 5)) (i32.store (i32.const 36) (i32.const ${maxFuel ?? 0}))
+      (local.set $rc (call $spawn (i32.const 64) (i32.const ${path.length}) (i32.const 0) (i32.const 0) (i32.const 32) (i32.const ${maxFuel === undefined ? 0 : 1}) (i32.const 16)))
       (if (local.get $rc) (then (call $exit (i32.add (i32.const 100) (local.get $rc)))))
       (local.set $rc (call $wait (i32.load (i32.const 16)) (i32.const 20) (i32.const 0)))
       (if (local.get $rc) (then (call $exit (i32.add (i32.const 200) (local.get $rc)))))
@@ -155,7 +157,7 @@ async function fixture(context: TestContext) {
   const descriptors: Record<string, string> = {}
   for (const [name, bytes] of Object.entries({
     hello: parent('hello', 'none'), inline: parent('inline', 'none'), loop: parent('loop', 'none'),
-    deaf: parent('loop', 'ignore'), count: parent('count', 'none'), short: parent('short', 'ignore'),
+    deaf: parent('loop', 'ignore'), count: parent('count', 'none'), short: parent('short', 'ignore'), given: parent('loop', 'none', 3 * QUANTUM),
     who: parent('who', 'none'), mid: parent('mid', 'none'), whoin: parent('whoin', 'none'), many: MANY,
   })) {
     descriptors[name] = await putWasiProcV3Descriptor(app.cas, {
@@ -277,6 +279,14 @@ describe("a job's children are processes", () => {
     const job = await get('own')
     expect(job).toMatchObject({ reserved: '0' })
     expect(BigInt(job.fuelUsed as string)).toBeGreaterThanOrEqual(BigInt((await get('own.2')).fuelUsed as string))
+    // The same for a child started with that much, whose package has no budget.
+    expect(await spawn('given', 'given', {}, budget)).toMatchObject({ outcome: 'accepted' })
+    expect(await get('given')).toMatchObject({ reserved: String(3 * QUANTUM), waitReason: 'child' })
+    for (let i = 0; i < 4 && (await row('given.2'))?.status === 'yielded'; i++) {
+      expect(await send('step', { pid: 'given.2' })).toMatchObject({ outcome: 'accepted' })
+    }
+    expect(await row('given.2')).toMatchObject({ status: 'killed', signal: 24, exitCode: 152 })
+    expect(await row('given')).toMatchObject({ status: 'exited', exitCode: 88 })
     // The nearest refusal: a child given the rest of its parent's budget that uses it ends the parent too.
     expect(await spawn('shared', 'short', {}, { capabilities: { fuelBudget: 2 * QUANTUM } })).toMatchObject({ outcome: 'accepted' })
     for (let i = 0; i < 3 && (await row('shared.2'))?.status === 'yielded'; i++) {

@@ -11,8 +11,8 @@ function recordingSink() {
     async *source() { for (const chunk of chunks) yield chunk } }
 }
 
-it.each(['raw', 'passphrase'])('streams binary entries, outbox and SQL through bounded frames using a %s secret', async mode => {
-  const source = new MemoryBytesStore(), target = new MemoryBytesStore(), secret = mode === 'raw' ? generateCheckpointKey() : 'a long checkpoint passphrase', sink = recordingSink()
+it('streams binary entries, outbox and SQL through bounded frames', async () => {
+  const source = new MemoryBytesStore(), target = new MemoryBytesStore(), secret = generateCheckpointKey(), sink = recordingSink()
   await source.put('z', Uint8Array.of(255, 0)); await source.put('empty', new Uint8Array())
   await source.put('large', new Uint8Array(131_075).fill(7))
   const outbox = [{ operationId: 'pending', createdAt: new Date().toISOString() }]

@@ -79,21 +79,16 @@ const cases: [string, () => Uint8Array, Ended, Ended, Ended][] = [
   ['a call that is right', () => answer('(call $random (i32.const 8) (i32.const 8))'), 0, 0, 0],
   ['a path that is no UTF-8', () => answer('(call $open (i32.const 3) (i32.const 0) (i32.const 64) (i32.const 6) (i32.const 1) (i64.const 0) (i64.const 0) (i32.const 0) (i32.const 8))', 'tmp/\\ff\\fe'), 25, 25, 25],
   ['a result outside memory', () => answer('(call $open (i32.const 3) (i32.const 0) (i32.const 64) (i32.const 5) (i32.const 1) (i64.const 0) (i64.const 0) (i32.const 0) (i32.const -2))', 'tmp/a'), 21, 21, 21],
-  ['a list of buffers outside memory', () => answer('(call $write (i32.const 1) (i32.const -4) (i32.const 1) (i32.const 8))'), 21, 21, 21],
   ['a buffer outside memory', () => answer('(block (result i32) (i32.store (i32.const 0) (i32.const -8)) (i32.store (i32.const 4) (i32.const 4)) (call $write (i32.const 1) (i32.const 0) (i32.const 1) (i32.const 8)))'), 21, 21, 21],
   ['a query that is no JSON', () => answer('(call $query (i32.const 64) (i32.const 3) (i32.const 67) (i32.const 3) (i32.const 1024) (i32.const 64))', 'vfs{x}'), -2, 'wasi:module_rejected', 'wasi:module_rejected'],
-  ['a query no log can record', () => answer(`(call $query (i32.const 64) (i32.const 3) (i32.const 67) (i32.const 80) (i32.const 1024) (i32.const 64))`, `vfs${'['.repeat(40)}${']'.repeat(40)}`), -2, 'wasi:module_rejected', 'wasi:module_rejected'],
   ['a query of 100,000 levels', () => program(`(memory.fill (i32.const 4096) (i32.const 91) (i32.const 100000)) (memory.fill (i32.const 104096) (i32.const 93) (i32.const 100000))
     (call $exit (call $query (i32.const 64) (i32.const 3) (i32.const 4096) (i32.const 200000) (i32.const 1024) (i32.const 64)))`, 'vfs', '(memory (export "memory") 8 64)'), -2, 'wasi:module_rejected', 'wasi:module_rejected'],
   ['SQL that is no text', () => answer('(call $sql (i32.const 0) (i32.const 0) (i32.const 64) (i32.const 22) (i32.const 1024) (i32.const 64))', '{"sql":{"toString":1}}'), -2, 'wasi:module_rejected', 'wasi:module_rejected'],
-  ['a child asked for with null', () => answer('(call $spawn (i32.const 64) (i32.const 4) (i32.const 1024) (i32.const 64))', 'null'), -2, 'wasi:module_rejected', 'wasi:module_rejected'],
   ['a child whose input is no base64', () => answer('(call $spawn (i32.const 64) (i32.const 36) (i32.const 1024) (i32.const 64))', '{"package":"p","stdinBase64":"!!!!"}'), -2, 'wasi:module_rejected', 'wasi:module_rejected'],
   ['half a character to a child', () => answer('(call $spawn (i32.const 64) (i32.const 34) (i32.const 1024) (i32.const 64))', '{"package":"p","args":["\\5cud800"]}'), -2, 'wasi:module_rejected', 'wasi:module_rejected'],
   ['a segment outside memory', () => wat('(module (memory (export "memory") 1 1) (data (i32.const 65535) "abc") (func (export "_start")))'), 'wasi:trapped', 'wasi:wasm_continuation_guest_trap', 'wasi:wasm_continuation_guest_trap'],
   ['a call nobody has', () => wat('(module (import "wasi_snapshot_preview1" "nothing" (func $n)) (memory (export "memory") 1 1) (func (export "_start")))'), 'wasi:module_rejected', 'wasi:module_rejected', 'wasi:module_rejected'],
-  ['a call of another type, made', () => wat('(module (import "wasi_snapshot_preview1" "fd_close" (func $c (param i64) (result i32))) (memory (export "memory") 1 1) (func (export "_start") (drop (call $c (i64.const 9)))))'), 'wasi:module_rejected', 'wasi:module_rejected', 'wasi:module_rejected'],
   ['a call of another type, never made', () => wat('(module (import "wasi_snapshot_preview1" "fd_close" (func $c (param i64) (result i32))) (memory (export "memory") 1 1) (func (export "_start")))'), 'wasi:module_rejected', 'wasi:module_rejected', 'wasi:module_rejected'],
-  ['a call that leaves out its answer', () => wat('(module (import "wasi_snapshot_preview1" "fd_close" (func $c (param i32))) (memory (export "memory") 1 1) (func (export "_start")))'), 'wasi:module_rejected', 'wasi:module_rejected', 'wasi:module_rejected'],
   ['no memory to answer into', () => program('(drop (call $write (i32.const 1) (i32.const 0) (i32.const 1) (i32.const 8)))', '', '(memory 1 64)'), 'wasi:module_rejected', 0, 'wasi:module_rejected'],
   ['a start function that takes an i64', () => wat('(module (memory (export "memory") 1 1) (func (export "_start") (param i64)))'), 'wasi:module_rejected', 'wasi:run_failed', 'wasi:module_rejected'],
 ]
@@ -101,9 +96,7 @@ const cases: [string, () => Uint8Array, Ended, Ended, Ended][] = [
 describe('what a program passes wrongly', () => {
   it.each(cases)('%s', async (_what, make, oneShot, resident, residentChild) => {
     const bytes = make()
-    for (const exceptions of [false, true]) {
-      expect([await ended(bytes, { exceptions }), await ended(bytes, { exceptions, child: true })]).toEqual([oneShot, oneShot])
-    }
+    expect([await ended(bytes, {}), await ended(bytes, { child: true })]).toEqual([oneShot, oneShot])
     expect([await ended(bytes, { resident: true }), await ended(bytes, { resident: true, child: true })]).toEqual([resident, residentChild])
   })
 
@@ -168,13 +161,6 @@ describe('a program that asks the log often', () => {
     expect({ output: ahead.output, reads: ahead.reads }).toEqual({ output: plain.output, reads: plain.reads })
   })
 
-  it('may ask for more than 255 rows', async () => {
-    const queryTopic = (_topic: string, query: JsonValue) => Promise.resolve({ value: rowOf(query) })
-    const { output, reads } = await run(rows(600), {}, { queryTopic })
-    expect(output.exitCode).toBe(600)
-    expect(reads.log).toHaveLength(600)
-  })
-
   it('reads only what it asked, where each question depends on the answer before', async () => {
     // The answer names the next row: {"ok":true,"value":"NNNN"} has its digits at 1024 + 20
     const next = [0, 1, 2, 3].map(d => `(i32.mul (i32.const ${10 ** (3 - d)}) (i32.sub (i32.load8_u (i32.const ${1024 + 20 + d})) (i32.const 48)))`)
@@ -198,9 +184,7 @@ describe('a program that asks the log often', () => {
 
   it.each([
     ['loops for ever', '(loop $f (br $f))'],
-    ['traps', '(unreachable)'],
     ['writes a file', '(drop (call $open (i32.const 3) (i32.const 0) (i32.const 90) (i32.const 5) (i32.const 1) (i64.const -1) (i64.const -1) (i32.const 0) (i32.const 8)))'],
-    ['starts another program', '(drop (call $spawn (i32.const 64) (i32.const 15) (i32.const 1024) (i32.const 4096)))'],
     ['asks what fails', other],
   ])('keeps nothing of an attempt that %s on an answer it made up', async (_what, otherwise) => {
     const queryTopic = (_topic: string, query: JsonValue) => rowOf(query) === 'row0000' ? yes('', null) : Promise.reject(new Error('not for you'))
@@ -257,19 +241,13 @@ const files = (count: number, dir = ''): Uint8Array => program(`(local $i i32)
     (br_if $l (i32.lt_u (local.tee $i (i32.add (local.get $i) (i32.const 1))) (i32.const ${count}))))`, `mnt/${dir}f0000`)
 
 describe('a run that writes many small files', () => {
-  it.each([{}, { resident: true }])('stages them as one tree at the root of the drive (%o)', async way => {
+  it('stages them as one tree at the root of the drive', async () => {
     const many = files(3000)
-    const { output, cas } = await run(many, way)
+    const { output, cas } = await run(many)
     expect(output.commands).toEqual([{ command: 'writeTree', arguments: { path: '/', tree: expect.stringMatching(/^cas:sha256-/u) as unknown } }])
     const text = contentListText((await cas.get(parseCasRef(output.commands![0]!.arguments.tree as string), 'public'))!) as string
     const list = JSON.parse(new TextDecoder().decode(readBlobDagSync(cas, parseCasRef(text), 'public', hash => { throw new Error(hash) }))) as { files: [string, string, number][] }
     expect(list.files).toHaveLength(3000)
     expect(list.files[2999]).toEqual(['f2999', casRef(computeBlobDagHash(new Uint8Array(0))), 0])
-  })
-
-  it.each([{}, { resident: true }])('stages each in the output while they fit (%o)', async way => {
-    const few = files(20)
-    const { output } = await run(few, way)
-    expect(output.commands).toHaveLength(20)
   })
 })

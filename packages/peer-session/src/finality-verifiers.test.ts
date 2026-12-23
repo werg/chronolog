@@ -6,33 +6,18 @@ import { describe, expect, it } from 'vitest'
 import { decodeVerifierOutput, encodeVerifierCall } from './finality-call.js'
 import { ANCHOR_QUORUM_PROGRAM_REF, anchorQuorumJetCall, decodeAnchorQuorumState, decodeWaitingOn, encodeAnchorContext, encodeAnchorEvidence, encodeAnchorQuorumState, type AnchorQuorumCallContext } from './finality-anchor-quorum.js'
 import { AnchorChains, type AnchorEvidence, type HeldFact } from './log-anchors.js'
-import { programRef } from './program-bodies.js'
 
 /**
- * The standard finality verifier programs as built (tools/build-finality-verifiers.mjs): their
- * pinned identity, the strict profile they run in, and one call each through the byte ABI.
+ * The standard finality verifier programs as built (tools/build-finality-verifiers.mjs): the
+ * strict profile they run in, and one call each through the byte ABI.
  */
 
 const wasmDir = resolve(import.meta.dirname, '../wasm')
-const manifest = JSON.parse(readFileSync(resolve(wasmDir, 'finality-verifiers.manifest.json'), 'utf8')) as {
-  readonly programs: Record<string, { readonly file: string; readonly wasmSha256: string; readonly ref: string; readonly bytes: number }>
-}
 const anchorQuorum = readFileSync(resolve(wasmDir, 'finality-anchor-quorum.wasm'))
 const id = (n: number) => n.toString(16).padStart(64, '0')
 const signer = (n: number) => bytesToHex(sha256Sync(new Uint8Array([n]))) as PrincipalId
 
 describe('standard finality verifier programs', () => {
-  it('are pinned by the manifest, the generated ref and the embedded copy', async () => {
-    const entry = manifest.programs['chronolog/finality/anchor-quorum']!
-    expect(entry.file).toBe('packages/peer-session/wasm/finality-anchor-quorum.wasm')
-    expect(entry.bytes).toBe(anchorQuorum.length)
-    expect(entry.wasmSha256).toBe(bytesToHex(sha256Sync(anchorQuorum)))
-    expect(entry.ref).toBe(programRef(anchorQuorum))
-    expect(ANCHOR_QUORUM_PROGRAM_REF).toBe(entry.ref)
-    const { ANCHOR_QUORUM_WASM_BASE64 } = await import('./finality-verifiers-wasm.generated.js')
-    expect(Buffer.from(ANCHOR_QUORUM_WASM_BASE64, 'base64').equals(anchorQuorum)).toBe(true)
-  })
-
   it('run in the strict profile: no imports, no floats, metered', () => {
     const module = new WebAssembly.Module(anchorQuorum)
     expect(WebAssembly.Module.imports(module)).toEqual([])

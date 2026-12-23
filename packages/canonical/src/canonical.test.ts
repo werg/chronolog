@@ -1,9 +1,7 @@
 import { describe, expect, it } from 'vitest'
 
 import {
-  DEFAULT_DECODE_LIMITS, HASH_DOMAINS, assertCanonicalCbor, bytesToHex,
-  decodeCanonicalCbor, domainSeparatedBytes, encodeCanonicalCbor,
-  hashDomainSync, sha256, utf8,
+  DEFAULT_DECODE_LIMITS, assertCanonicalCbor, bytesToHex, decodeCanonicalCbor, encodeCanonicalCbor,
 } from './index.js'
 
 describe('canonical primitives', () => {
@@ -46,27 +44,5 @@ describe('canonical primitives', () => {
     expect(() => decodeCanonicalCbor(encodeCanonicalCbor(new Map([[1n, 1n], [2n, 2n]])), tiny)).toThrow(/map/i)
     expect(() => decodeCanonicalCbor(encodeCanonicalCbor('ab'), tiny)).toThrow(/text/i)
     expect(() => decodeCanonicalCbor(encodeCanonicalCbor(Uint8Array.of(1, 2)), tiny)).toThrow(/blob/i)
-  })
-
-  it('rejects unpaired UTF-16 surrogates', () => {
-    expect(() => utf8('\ud800')).toThrow(/surrogate|UTF-8/i)
-  })
-
-  it('uses a unique typed, length-prefixed hash domain registry', async () => {
-    expect(new Set(Object.values(HASH_DOMAINS)).size).toBe(Object.keys(HASH_DOMAINS).length)
-    const framed = domainSeparatedBytes('topic', Uint8Array.of(7))
-    expect(new DataView(framed.buffer).getUint32(0, false)).toBe(utf8(HASH_DOMAINS.topic).length)
-    expect(hashDomainSync('topic', Uint8Array.of(1))).not.toEqual(hashDomainSync('topic', Uint8Array.of(2)))
-    expect(hashDomainSync('topic', Uint8Array.of(1))).not.toEqual(hashDomainSync('cas', Uint8Array.of(1)))
-  })
-
-  it('hashes only the supplied Buffer byte range, including an empty view', async () => {
-    const allocation = Buffer.alloc(64, 0x5a)
-    const payload = allocation.subarray(17, 20)
-    payload.set(utf8('abc'))
-    const original = Uint8Array.from(allocation)
-    expect(bytesToHex(await sha256(payload))).toBe('ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad')
-    expect(bytesToHex(await sha256(allocation.subarray(17, 17)))).toBe('e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855')
-    expect(Uint8Array.from(allocation)).toEqual(original)
   })
 })

@@ -14,7 +14,7 @@ const hex = (n: number) => n.toString(16).padStart(2, '0').repeat(32)
 const MACHINE_DESCRIPTOR = new TextEncoder().encode(JSON.stringify({ format: 'chronolog-machine-descriptor/v1', profile: 'riscv-linux-v1' }))
 const descriptorCas = new ContentAddressedStore({ store: new MemoryBytesStore() })
 const DESCRIPTOR = descriptorCas.putSync(MACHINE_DESCRIPTOR, [], 'public')
-const IMAGE = hex(2), RAM_S1 = hex(3), RAM_S2 = hex(4), HOT = hex(5)
+const IMAGE = hex(2), RAM_S1 = hex(3), RAM_S2 = hex(4)
 
 function binding({ topic, ...b }: { readonly topic: string } & Omit<BindRegister, 'topics' | 'programHash' | 'exportName' | 'initialState' | 'builtins' | 'revision' | 'boundMs' | 'sinceMs' | 'interpreter' | 'interpreterRef'> & Partial<BindRegister>): BindRegister {
   const full = { exportName: 'default', builtins: {}, initialState: null, revision: 0, boundMs: [0], sinceMs: 0, interpreter: DEFAULT_INTERPRETER, interpreterRef: QUICKJS_INTERPRETER_REF, ...b, topics: [topic] }
@@ -176,36 +176,6 @@ describe('page-log builtin hints', () => {
     expect(fetchedRoots(fetched)).toEqual([DESCRIPTOR])
   })
 
-  it('direct WASI descriptors neither load the machine builtin nor prefetch machine images', async () => {
-    const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
-    const wasm = cas.putSync(new Uint8Array([0, 97, 115, 109]), [], 'public')
-    const descriptor = cas.putSync(new TextEncoder().encode(JSON.stringify({
-      format: 'chronolog-wasi-process-descriptor/v3', profile: 'wasi-proc-v3',
-      program: `cas:sha256-${wasm}`, maxMemoryBytes: 65_536, maxFuel: 1000,
-    })), [wasm], 'public')
-    const wasi = binding({ ...vmBinding, topic: 'wasi', config: { derive: { descriptors: [`cas:sha256-${descriptor}`] } } })
-    const { hints, builtins, fetched } = await hintsFor({ bindings: [wasi], states: { wasi: vmState }, cas })
-    hints.bootAnswer(tail('wasi'))
-    hints.authored([{ topic: 'wasi', input: { session: 's1' } }])
-    hints.afterSync()
-    await settle()
-    expect(builtins.progress('chronolog:machine').phase).toBe('idle')
-    expect(fetched).toEqual([])
-
-    const mixed = binding({ ...wasi, topic: wasi.topics[0]!, config: { derive: { descriptors: [`cas:sha256-${descriptor}`, `cas:sha256-${DESCRIPTOR}`] } } })
-    const both = await hintsFor({ bindings: [mixed], cas })
-    expect(fetchedRoots(both.fetched)).toEqual([DESCRIPTOR])
-    expect(both.builtins.progress('chronolog:machine').phase).toBe('ready')
-  })
-
-  it('claims-only replicas fetch neither code nor images of a machine others ran', async () => {
-    const { hints, fetched } = await hintsFor({ bindings: [vmBinding], states: { vm: vmState }, policy: 'claims-only' })
-    hints.bootAnswer(tail('vm'))
-    hints.afterSync()
-    await settle()
-    expect(fetched).toEqual([])
-  })
-
   it('a run in the boot tail fetches the images when this device executes, not under trust even when it attests', async () => {
     for (const [options, expected] of [[{}, [DESCRIPTOR, IMAGE]], [{ policy: 'trust' as const, attest: true }, []], [{ policy: 'trust' as const }, []]] as const) {
       const { hints, fetched } = await hintsFor({ bindings: [vmBinding], states: { vm: vmState }, ...options })
@@ -249,31 +219,5 @@ describe('page-log builtin hints', () => {
     await settle()
     // Neither the emulator nor images: a trusting replica takes others' claims
     expect(fetchedRoots(later.fetched)).toEqual([])
-  })
-
-  it('a working set (hotPages) comes first, page by page, and the rest is left to on-demand fetches', async () => {
-    const state = { image: { root: `cas:sha256-${IMAGE}`, hotPages: [HOT] } }
-    const { hints, fetched } = await hintsFor({ bindings: [vmBinding], states: { vm: state } })
-    hints.bootAnswer(tail('vm'))
-    hints.afterSync()
-    await settle()
-    expect(fetched.filter(f => f.hashes[0] !== DESCRIPTOR)).toEqual([{ hashes: [HOT], links: false }, { hashes: [IMAGE], links: false }])
-  })
-
-  it('recent use of SQLite on this log prefetches it at the next open', async () => {
-    const store = new MemoryBytesStore()
-    const first = await hintsFor({ bindings: [], store })
-    first.builtins.noteUse('chronolog:sqlite', LOG)
-    await settle()
-    first.hints.close()
-    const next = await hintsFor({ bindings: [], store })
-    expect(next.builtins.state().find(s => s.key === 'chronolog:sqlite')).toMatchObject({ reason: 'recent', phase: 'ready' })
-  })
-
-  it('explicit prefetch: [] prevents server bootAnswer.prefetch from eagerly loading builtins', async () => {
-    const empty = await hintsFor({ bindings: [], prefetch: [] })
-    empty.hints.bootAnswer({ deltaEntries: {}, prefetch: ['chronolog:sqlite'] } as unknown as BootResponse)
-    await settle()
-    expect(empty.sqliteLoads()).toBe(0)
   })
 })

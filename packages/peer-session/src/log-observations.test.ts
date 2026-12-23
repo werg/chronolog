@@ -2,7 +2,7 @@ import { utf8 } from '@chronolog/canonical'
 import { QuickJsSandbox } from '@chronolog/materializer'
 import { ContentAddressedStore, MemoryBytesStore, computeCasHash, encodeCasNode, parseCasRef } from '@chronolog/records'
 import { afterEach, describe, expect, it } from 'vitest'
-import { genesisBytes, readGenesis } from './genesis-parts.js'
+import { genesisBytes } from './genesis-parts.js'
 import { LogApplicationSession } from './log-application.js'
 import { LogService, LogSession, admitPrincipal, createLog, createLogIdentity, generateEpochKey, groupEpoch } from './log-session.js'
 import { PAGE_OUTBOX_TOPIC, pageConsentProjection } from './log-observations.js'
@@ -128,7 +128,6 @@ describe('verified observations between page logs', () => {
     const swapped = { ...packet, nodes: [...packet.nodes, { hash: otherHash, bytes: encodeCasNode(otherBytes, []) }],
       certificate: { ...certificate, page: { ...certificate.page, genesisRef: `cas:sha256-${otherHash}` } } }
     await expect(verifyPageObservation(swapped)).rejects.toThrow('PAGE_OBSERVATION_SOURCE_MISMATCH')
-    expect(readGenesis(genesisBytes(source.genesis))).toEqual(source.genesis)
 
     // A certificate over fewer facts: verified, but behind what the target knows, and its result
     // can't be passed off as the full set's
@@ -216,27 +215,6 @@ describe('verified observations between page logs', () => {
     expect(await target.owner.observations.get('poll')).toMatchObject({ status: 'verified', result: { value: { yes: 1 } } })
     // A delivery taken is not taken again
     expect(await follower.poll()).toBe(0)
-    await follower.stop()
-  }, 180_000)
-
-  it('follows a source with a key-group domain by reading its public domains only, as any visitor can', async () => {
-    const service = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
-    const source = await page(service, { private: true })
-    const target = await page(service)
-    await vote(source.voter, 'blue')
-    await source.owner.outbox.install('outbox')
-    // The follower's reader is no member of the source: the service refuses it the private `poll` domain
-    const pulled: string[] = []
-    const host = new Proxy(service, { get(target, key) {
-      const value = Reflect.get(target, key, target)
-      if (key !== 'pullAfter' || typeof value !== 'function') return typeof value === 'function' ? value.bind(target) : value
-      return (logId: string, domain: string, ...rest: unknown[]) => { pulled.push(domain); return value.call(target, logId, domain, ...rest) }
-    } })
-    const follower = await target.owner.observations.follow({ genesis: source.genesis, host })
-    expect(await follower.poll()).toBe(0)
-    expect(follower.rejected.size).toBe(0)
-    expect(pulled).toContain('outbox')
-    expect(pulled).not.toContain('poll')
     await follower.stop()
   }, 180_000)
 

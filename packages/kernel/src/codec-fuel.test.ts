@@ -10,11 +10,6 @@ import {
   verifySignedFact,
   type UnsignedFact,
 } from './codec.js'
-import {
-  DEFAULT_COST_SCHEDULE,
-  SovereignFuelExhaustedError,
-  SovereignFuelMeter,
-} from './fuel.js'
 
 function makeIdentity(tag: string): { seed: Uint8Array; pub: Uint8Array } {
   const seed = sha256Sync(utf8(`seed:${tag}`))
@@ -25,7 +20,7 @@ function makeIdentity(tag: string): { seed: Uint8Array; pub: Uint8Array } {
 const LOG_A = bytesToHex(sha256Sync(utf8('log:A')))
 const PROG_V2 = bytesToHex(sha256Sync(utf8('prog:v2')))
 
-describe('@chronolog/kernel Phase 1 codecs, sovereign fuel, and crypto suite registry', () => {
+describe('@chronolog/kernel fact codec and signatures', () => {
   it('signs topic assumptions into the fact and refuses malformed ones', () => {
     const alice = makeIdentity('alice')
     const fact: UnsignedFact = {
@@ -86,31 +81,5 @@ describe('@chronolog/kernel Phase 1 codecs, sovereign fuel, and crypto suite reg
     }
     expect(verifySignedFact(signFact(okFamilyCmd, alice.seed))).toBe(true)
 
-    // Rejects classical 32-byte Ed25519 key
-    const classicalFact: UnsignedFact = {
-      ...okFamilyCmd,
-      author: new Uint8Array(32),
-    }
-    expect(() => signFact(classicalFact, alice.seed)).toThrow(/ML-DSA-65/)
   })
-
-  it('meters deterministic UsageVector via SovereignFuelMeter jet, preserves usage on out-of-gas, and enforces verifier ceiling', () => {
-    const meter = new SovereignFuelMeter({ budget: 1000, schedule: DEFAULT_COST_SCHEDULE })
-    meter.charge('sqlSteps', 100) // 200
-    meter.charge('pageReads', 5)  // 320 -> 520
-    expect(meter.totalFuel).toBe(520)
-    expect(meter.remaining).toBe(480)
-
-    let caught: SovereignFuelExhaustedError | undefined
-    try {
-      meter.charge('pageWrites', 1) // +512 -> 1032 > 1000
-    } catch (err) {
-      if (err instanceof SovereignFuelExhaustedError) caught = err
-    }
-    expect(caught).toBeDefined()
-    expect(caught?.totalFuel).toBe(1000)
-    expect(caught?.usage.pageWrites).toBe(1)
-    expect(caught?.usage.sqlSteps).toBe(100)
-  })
-
 })

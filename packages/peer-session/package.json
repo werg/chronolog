@@ -1,12 +1,13 @@
 {
   "name": "@chronolog/peer-session",
-  "version": "0.3.7",
+  "version": "0.3.8",
   "type": "module",
   "sideEffects": false,
   "exports": {
     ".": "./src/index.ts",
     "./native": "./src/native.ts",
     "./browser": "./src/browser.ts",
+    "./live-view": "./src/live-view.ts",
     "./worker": "./src/worker.ts",
     "./webrtc": "./src/webrtc.ts",
     "./link-stream": "./src/link-stream.ts",

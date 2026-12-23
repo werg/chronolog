@@ -2,9 +2,6 @@
  * Ambient TypeScript module declarations for the Chronolog deterministic QuickJS-NG
  * sandbox builtins (`chronolog:*`) and pinned standard modules (`chronolog/*`).
  *
- * Verified against `packages/materializer/src/quickjs-sandbox.ts` and
- * `packages/materializer/src/std/programs/manifest.mjs` by `tools/check-reducer-env.mjs`.
- *
  * Enable in any external reducer TypeScript project by adding one of:
  *   - `"types": ["@chronolog/pack/reducer-env"]` in `tsconfig.json`
  *   - `/// <reference types="@chronolog/pack/reducer-env" />`

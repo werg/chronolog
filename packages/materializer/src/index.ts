@@ -29,6 +29,7 @@ export {
 export { DEFAULT_VM_IMAGE_BUDGET_BYTES, setVmImageBudget, vmImageBudget } from './quickjs-images.js'
 export * from './wasm-sandbox.js'
 export * from './wasm-continuation-compiler.js'
+export { compileWasmFork, importsFork, WASM_FORK_GLOBAL_PREFIX } from './wasm-fork-compiler.js'
 export { compileDeepCalls, type DeepCallModule, type DeepCallOptions } from './wasm-deep-calls.js'
 export { assertImageable } from './wasm-image.js'
 export { WASM_OUT_OF_FRAMES_EXPORT } from './wasm-instrumentation.js'

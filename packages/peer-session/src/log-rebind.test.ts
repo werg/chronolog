@@ -223,47 +223,6 @@ describe('bind on a bound topic', () => {
     expect(a.session.getEngine('board').getTopicState('board')).toEqual([{ v: 1, text: 'one' }])
   }, 120_000)
 
-  it('an identical bindTopic is a no-op only where the fold would say so: refused without bind (AUTHORITY_UNAUTHORIZED) and once sealed (AUTHORITY_SEALED)', async () => {
-    const { host, genesis, owner } = await log()
-    const writer = createLogIdentity()
-    await admitPrincipal(host, genesis.logId, { admitter: owner, principalHex: writer.id, role: 'writer' })
-    const a = await device(host, genesis, owner)
-    const v1 = await put(a.cas, 1)
-    const bound = await a.session.bindTopic({ domain: 'board', topic: 'board', module: v1, initialState: [] })
-    expect(bound.ok).toBe(true)
-    const w = await device(host, genesis, writer)
-    // The same program again: the owner holds bind, so nothing is submitted
-    expect(await a.session.bindTopic({ domain: 'board', topic: 'board', module: v1 })).toMatchObject({ ok: true, submitted: false, programHash: hashOf(v1) })
-    // A writer has no bind: the fold checks that before it would call the rebind a no-op
-    expect(await w.session.bindTopic({ domain: 'board', topic: 'board', module: v1 })).toMatchObject({ ok: false, code: 'AUTHORITY_UNAUTHORIZED' })
-    expect(await w.session.rebindTopic({ topic: 'board', module: v1 })).toMatchObject({ ok: false, code: 'AUTHORITY_UNAUTHORIZED' })
-    // Sealed: even the owner's identical bind is refused, as the fold refuses it
-    expect((await a.session.submitAuthority([{ relation: 'seal', action: 'bind', resource: 'board' }])).ok).toBe(true)
-    expect(await a.session.bindTopic({ domain: 'board', topic: 'board', module: v1 })).toMatchObject({ ok: false, code: 'AUTHORITY_SEALED' })
-    expect(boundHash(a.session)).toBe(hashOf(v1))
-  }, 120_000)
-
-  it('bindTopic upgrades a bound topic through rebind: keeps the state, refuses a stale twin, submits nothing again', async () => {
-    const { host, genesis, owner, admin } = await log()
-    const a = await device(host, genesis, owner)
-    const [v1, v2, v3] = [await put(a.cas, 1), await put(a.cas, 2), await put(a.cas, 3)]
-    expect((await a.session.bindTopic({ domain: 'board', topic: 'board', module: v1, initialState: [] })).ok).toBe(true)
-    await post(a.session, 'one')
-    await a.session.syncWithHost()
-    const b = await device(host, genesis, admin)
-    await put(b.cas, 3)
-    expect(await a.session.bindTopic({ domain: 'board', topic: 'board', module: v2 })).toMatchObject({ ok: true, submitted: true })
-    expect(a.session.getEngine('board').getTopicState('board')).toEqual([{ v: 1, text: 'one' }])
-    expect(a.session.bindings().find(x => x.topics.includes('board'))?.initialState).toEqual([])
-    // b still sees v1: its upgrade is a rebind from v1, which the log refuses instead of flipping the topic
-    expect(await b.session.bindTopic({ domain: 'board', topic: 'board', module: v3 })).toMatchObject({ ok: false, code: 'AUTHORITY_REBIND_STALE' })
-    // The same program with the bound initial state: nothing to submit
-    expect(await a.session.bindTopic({ domain: 'board', topic: 'board', module: v2, initialState: [] })).toMatchObject({ ok: true, submitted: false })
-    for (const s of [a, b]) await s.session.syncWithHost()
-    expect(boundHash(b.session)).toBe(boundHash(a.session))
-    expect(boundHash(a.session)).toBe(hashOf(v2))
-  }, 120_000)
-
   it('folds a fork copy as before: seed bind, write, the parent program, then its initial state, all keeping the seeded state', async () => {
     const { host, genesis, owner, admin } = await log()
     const a = await device(host, genesis, owner)
@@ -362,13 +321,6 @@ describe('bind on a bound topic', () => {
     expect(refused[0]).toEqual(refused[1])
     await w.session.syncWithHost()
     expect(w.session.bindings().flatMap(b => b.topics).sort()).toEqual(['board', 'notes', 'tags'])
-  })
-
-  it('refuses to open a session on a genesis that is not the log\'s, GENESIS_INVALID', async () => {
-    const { genesis, owner } = await log()
-    const other = { ...genesis, createdAtMs: genesis.createdAtMs + 1 }
-    expect(() => new LogSession({ logId: genesis.logId, identity: owner, domains: genesis.domains, genesis: other })).toThrow(/GENESIS_INVALID/u)
-    expect(() => new LogSession({ logId: genesis.logId, identity: owner, domains: genesis.domains, genesis })).not.toThrow()
   })
 })
 

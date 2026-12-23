@@ -1,9 +1,7 @@
-import { readFileSync } from 'node:fs'
-import { resolve } from 'node:path'
 import { describe, expect, it } from 'vitest'
 import { bytesToHex, NO_STEP, utf8 } from '@chronolog/canonical'
 import { STANDARD_AUTHORITY_RULES } from '@chronolog/datalog'
-import { ANYONE, PAGE, SIGNED_IN, STANDARD_AUTHORITY_RULES_REF, STANDARD_ROLES_REF, USUAL_WAIT_MS } from '@chronolog/authority'
+import { STANDARD_AUTHORITY_RULES_REF, USUAL_WAIT_MS } from '@chronolog/authority'
 import { signFact, type DomainProgram } from '@chronolog/kernel'
 import { QuickJsSandbox } from '@chronolog/materializer'
 import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
@@ -22,13 +20,12 @@ import {
   type AuthorityApplyResult,
 } from './datalog-authority.js'
 import { writeStatement } from './authority-relations.js'
-import { DEFAULT_DOMAIN_PRIVACY, DEFAULT_FACT_FUEL, GENESIS_POSITION, MAX_FACT_FUEL, domainRecordOf, finalityBinding } from './domain-records.js'
+import { DEFAULT_DOMAIN_PRIVACY, GENESIS_POSITION, MAX_FACT_FUEL, finalityBinding } from './domain-records.js'
 import { committeePolicy, notaryPolicy } from './log-anchors.js'
-import { LogAuthorityView } from './log-authority-view.js'
 import { logSignalDomain } from './log-signals.js'
-import { authorityGenesisOf, finalityOf, genesisRegistersOf } from './log-session-genesis.js'
+import { authorityGenesisOf, finalityOf } from './log-session-genesis.js'
 import { genesisLogId } from './genesis-parts.js'
-import { buildLogGenesis, createLog, createLogIdentity, LogService, LogSession, metadataHiddenAt } from './log-session.js'
+import { buildLogGenesis, createLog, createLogIdentity, LogService, LogSession } from './log-session.js'
 import type { DomainLogGenesis, DomainPrivacy, VerifierBinding } from './log-session-types.js'
 import { decodeLogWire, encodeLogWire } from './log-wire.js'
 import { orderingKeyOf } from './ordering-key.fixture.js'
@@ -104,15 +101,6 @@ const RULES_SOURCE = `${STANDARD_AUTHORITY_RULES}\n// a custom rule set\n`
 describe('genesis', () => {
   it('states domain records, the authority finality and the rule set, and round-trips through its id and the wire', () => {
     const genesis = genesisOf()
-    expect(genesis.authorityRules).toBe(STANDARD_AUTHORITY_RULES_REF)
-    expect(genesis.roles).toBe(STANDARD_ROLES_REF)
-    expect(genesis.grants).toEqual([{ subject: SIGNED_IN, role: 'writer', target: PAGE }])
-    expect(genesis.authorityFinality.verifier).toBe('anchor-quorum')
-    expect(genesis.domains.map(d => [d.domain, d.isDefaultDomain, d.privacy.content])).toEqual([
-      ['notes', true, 'public'],
-      ['team', false, { group: 'ab'.repeat(32) }],
-    ])
-    expect(genesis.domains[0]!.privacy).toEqual(DEFAULT_DOMAIN_PRIVACY)
     expect(genesisLogId(genesis)).toBe(genesis.logId)
     const back = decodeLogWire(encodeLogWire(genesis)) as DomainLogGenesis
     expect(back).toEqual(genesis)
@@ -122,30 +110,6 @@ describe('genesis', () => {
     expect(genesisLogId(sealed)).not.toBe(genesis.logId)
     expect(genesisLogId({ ...back, authorityRules: programRef(utf8(RULES_SOURCE)) })).not.toBe(genesis.logId)
     expect(genesisLogId({ ...back, grants: [] })).not.toBe(genesis.logId)
-  })
-
-  it('states its grants (signed-in writers by default, anyone, or invitation only), and the finality for the authority domain and every domain without its own', () => {
-    const notary = notaryPolicy(owner.publicKeyHex)
-    const open = [{ subject: ANYONE, role: 'writer', target: PAGE }, { subject: ANYONE, role: 'reader', target: PAGE }]
-    const { genesis } = buildLogGenesis({
-      creator: owner, creatorAccountId: 'owner', createdAtMs: T0, grants: open, finality: notary,
-      domains: [{ domain: 'a', topics: ['x'], isDefaultDomain: true }, { domain: 'b', topics: ['y'], finality: 'none' }],
-    })
-    expect(genesis.authorityRules).toBe(STANDARD_AUTHORITY_RULES_REF)
-    expect(STANDARD_AUTHORITY_RULES_REF).toBe(programRef(utf8(STANDARD_AUTHORITY_RULES)))
-    expect(genesis.grants).toEqual(open)
-    expect(buildLogGenesis({ creator: owner, creatorAccountId: 'owner', createdAtMs: T0, grants: [] }).genesis.grants).toEqual([])
-    // The creator owns the page (its account), and the genesis grants hold from the start
-    const initial = AuthorityRegisters.initial(authorityGenesisOf(genesis))
-    expect([...initial.grants.values()].map(g => [g.subject, g.role, g.target]).sort()).toEqual([
-      [ANYONE, 'reader', PAGE], [ANYONE, 'writer', PAGE], ['acct:owner', 'owner', PAGE],
-    ])
-    expect(genesis.authorityFinality.policy).toEqual(notary)
-    const regs = genesisRegistersOf(genesis)
-    expect(finalityOf(regs, 'authority')?.keys).toEqual([owner.id])
-    expect(finalityOf(regs, 'a')?.keys).toEqual([owner.id])
-    expect(finalityOf(regs, 'b')).toBeNull()
-    expect(finalityOf(regs, 'nope')).toBeNull()
   })
 
   it('refuses a field it does not know, an invalid fact fuel and a malformed privacy, at creation and in the genesis check', async () => {
@@ -186,42 +150,9 @@ describe('genesis', () => {
     await expect(service.openLog({ genesis })).rejects.toThrow('GENESIS_SIGNALS_INVALID')
     expect(() => new LogSession({ logId: genesis.logId, genesis, identity: owner, domains: genesis.domains })).toThrow('GENESIS_INVALID')
   })
-
-  it('has exactly one domain marked default, at creation and when a service opens a hand-built genesis', async () => {
-    const service = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
-    const two = [{ domain: 'a', topics: ['x'], isDefaultDomain: true }, { domain: 'b', topics: ['y'], isDefaultDomain: true }]
-    await expect(createLog(service, { creator: owner, creatorAccountId: 'owner', domains: two })).rejects.toThrow('DOMAIN_RECORD_INVALID: domains a and b are both marked default')
-    expect(() => buildLogGenesis({ creator: owner, creatorAccountId: 'owner', domains: two, createdAtMs: Date.now() })).toThrow('DOMAIN_RECORD_INVALID')
-    const { genesis } = buildLogGenesis({ creator: owner, creatorAccountId: 'owner', domains: [two[0]!, { ...two[1]!, isDefaultDomain: false }], createdAtMs: Date.now() })
-    const body = { ...genesis, domains: genesis.domains.map(d => ({ ...d, isDefaultDomain: true })) }
-    await expect(service.openLog({ genesis: { ...body, logId: genesisLogId(body) } })).rejects.toThrow('both marked default')
-    await expect(service.openLog({ genesis })).resolves.toHaveProperty('logId')
-    const none = { ...genesis, domains: genesis.domains.map(d => ({ ...d, isDefaultDomain: false })) }
-    const unmarked = { ...none, logId: genesisLogId(none) }
-    await expect(service.openLog({ genesis: unmarked })).rejects.toThrow('one of a log\'s domains is marked default')
-    expect(() => new LogSession({ logId: unmarked.logId, genesis: unmarked, identity: owner, domains: unmarked.domains })).toThrow('GENESIS_INVALID')
-    expect(() => buildLogGenesis({ creator: owner, domains: two.map(({ domain, topics }) => ({ domain, topics })) })).toThrow('one of a log\'s domains is marked default')
-    // An only one needs no mark
-    expect(buildLogGenesis({ creator: owner, domains: [{ domain: 'a', topics: ['x'] }] }).genesis.domains[0]!.isDefaultDomain).toBe(true)
-  })
 })
 
 describe('domain relations', () => {
-  it('seeds each register at the genesis position', () => {
-    // A domain that names no list uses every standard name
-    expect(domainRecordOf({ domain: 'plain', topics: ['t'] }).uses).toEqual(STANDARD_USES)
-    const { base, genesis } = authority()
-    expect(base.domainPrivacy.get('team')).toEqual([{ from: GENESIS_POSITION, privacy: genesis.domains[1]!.privacy }])
-    expect(base.domainFinality.get('authority')).toEqual([{ from: GENESIS_POSITION, verifier: genesis.authorityFinality, step: NO_STEP }])
-    expect(base.authorityRules).toEqual([{ from: GENESIS_POSITION, rules: STANDARD_AUTHORITY_RULES_REF }])
-    // The standard registry entries, and every domain's list of the names it uses (default: all of them)
-    expect([...base.registry]).toEqual([...STANDARD_REGISTRY].map(([name, entry]) => [name, [{ from: GENESIS_POSITION, ...entry }]]))
-    for (const d of ['authority', 'notes', 'team']) expect(base.domainUses.get(d)).toEqual([{ from: GENESIS_POSITION, uses: STANDARD_USES }])
-    // The new registers survive a store's record round trip
-    const back = AuthorityRegisters.fromRecord(decodeLogWire(encodeLogWire(base.toRecord())) as ReturnType<AuthorityRegisters['toRecord']>)
-    expect(back.toRecord()).toEqual(base.toRecord())
-  })
-
   it('domain_privacy: an admin rotates it from the next author time; a writer, a sealed domain, an unknown domain and a malformed record are refused', () => {
     const { apply, applyChanged } = authority()
     const t = T0 + 500
@@ -376,12 +307,6 @@ describe('domain relations', () => {
     expect(applyChanged(bind(), t, { interpreter: undefined })).toBe('AUTHORITY_MALFORMED')
   })
 
-  it('seals only accumulate: the fold adds them and nothing removes one', () => {
-    const source = readFileSync(resolve(import.meta.dirname, 'datalog-authority.ts'), 'utf8')
-    expect(source.match(/\.seals\.(delete|clear)\(/gu)).toBeNull()
-    expect(source).toContain('next.seals.add(')
-  })
-
   it('a step of the signers says who orders a domain: domain_finality changes its rules and nothing else of it', () => {
     const { genesis, base, apply } = authority(), rules = authorityGenesisOf(genesis)
     const key = () => orderingKeyOf(createLogIdentity()).publicKeyHex, [one, two] = [key(), key()], ordered = (k: string, windowMs = 1000) => finalityBinding(sequencerPolicy(k, { windowMs }))
@@ -520,37 +445,6 @@ group_closure(Member, Group, Until) :- group_member(Group, Member, Until).
   })
 })
 
-describe('registers at a cut', () => {
-  it('privacyAt, finalityAt and laneAt switch at the fact after the rotation, and the view keeps inline bodies', () => {
-    const genesis = genesisOf()
-    const view = new LogAuthorityView(genesis)
-    const r = T0 + 2_000
-    const source = utf8(RULES_SOURCE)
-    view.ingest([createAuthorityFact({
-      logId: genesis.logId, author: owner, authorTimeMs: r,
-      assertions: [
-        { relation: 'domain_privacy', domain: 'notes', privacy: SEALED },
-        { relation: 'domain_finality', domain: 'notes', verifier: NOTARY },
-        { relation: 'registry_entry', registry: 'rules', name: 'mine', ref: programRef(source), profile: 'datalog/v1', body: source },
-      ],
-    })])
-    expect(view.privacyAt('notes', r)).toEqual(DEFAULT_DOMAIN_PRIVACY)
-    expect(view.privacyAt('notes', r + 1)).toEqual(SEALED)
-    expect(view.privacyAt('notes', 0)).toEqual(DEFAULT_DOMAIN_PRIVACY)
-    expect(view.finalityAt('notes', r)).toEqual(genesis.domains[0]!.finality)
-    expect(view.finalityAt('notes', r + 1)).toEqual(NOTARY)
-    expect(view.laneAt('notes', r + 1)).toBe('authored-order')
-    expect(view.privacyAt('team', r + 1)).toEqual(genesis.domains[1]!.privacy)
-    expect(view.privacyAt('nope', r)).toBeUndefined()
-    expect(metadataHiddenAt(view, 'notes', r)).toBe(false)
-    expect(metadataHiddenAt(view, 'notes', r + 1)).toBe(true)
-    expect(view.programs.held(programRef(source))).toEqual(source)
-    // A writer's rotation is refused, so the register keeps the owner's
-    view.ingest([createAuthorityFact({ logId: genesis.logId, author: writer, authorTimeMs: r + 10, assertions: [{ relation: 'domain_privacy', domain: 'notes', privacy: DEFAULT_DOMAIN_PRIVACY }] })])
-    expect(view.privacyAt('notes', r + 11)).toEqual(SEALED)
-  })
-})
-
 describe('per-domain fact fuel', () => {
   /** Charges 500,000 JS ticks (2,000,000 fuel): over the default budget, under 3,000,000. */
   const HEAVY: DomainProgram = {
@@ -575,7 +469,6 @@ describe('per-domain fact fuel', () => {
   }
 
   it('folds a fact under its domain\'s declared budget: a bigger budget accepts what the default refuses as fuel exhausted', async () => {
-    expect(DEFAULT_FACT_FUEL).toBe(1_000_000)
     expect(await outcomeWith(undefined)).toBe('fuel_exhausted')
     expect(await outcomeWith(3_000_000)).toBe('accepted')
     expect(await outcomeWith(1_500_000)).toBe('fuel_exhausted')

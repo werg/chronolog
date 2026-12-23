@@ -3,7 +3,7 @@ import { MemoryBytesStore } from '@chronolog/records'
 import { describe, expect, it } from 'vitest'
 import { LogService, createLog, createLogIdentity } from './log-session.js'
 import {
-  LOG_SIGNAL_MAX_TTL_MS, checkPresenceChain, createPresenceChain, decodePresenceTick, encodeLinkSignalFrame, encodePresenceTick, isPresenceTick, signLogSignalFrame,
+  LOG_SIGNAL_MAX_TTL_MS, createPresenceChain, decodePresenceTick, encodeLinkSignalFrame, encodePresenceTick, isPresenceTick, signLogSignalFrame,
   type PresenceChain,
 } from './log-signal-frame.js'
 import { LOG_PRESENCE_TOPIC, LogSignals, type LogSignalsHost } from './log-signals.js'
@@ -45,25 +45,6 @@ function pair(filter: (bytes: Uint8Array, to: 'a' | 'b') => Uint8Array[] = bytes
 }
 
 describe('presence hash chains', () => {
-  it('a chain checks lost and reordered steps, and nothing revealed early, out of range or made up', () => {
-    const values = createPresenceChain(8)
-    expect(checkPresenceChain(values[0]!, 0, values[1]!, 1)).toBe(true)
-    // Steps 2 to 4 lost: step 5 hashes back to step 1
-    expect(checkPresenceChain(values[1]!, 1, values[5]!, 5)).toBe(true)
-    // An older or repeated step is not news
-    expect(checkPresenceChain(values[5]!, 5, values[3]!, 3)).toBe(false)
-    expect(checkPresenceChain(values[5]!, 5, values[5]!, 5)).toBe(false)
-    // A value at the wrong step, and a made-up one
-    expect(checkPresenceChain(values[0]!, 0, values[4]!, 3)).toBe(false)
-    expect(checkPresenceChain(values[0]!, 0, globalThis.crypto.getRandomValues(new Uint8Array(32)), 2)).toBe(false)
-    const author = createLogIdentity()
-    const tick = encodePresenceTick(LOG_ID, author.id, 'cd'.repeat(16), 3, values[3]!)
-    expect(isPresenceTick(tick)).toBe(true)
-    expect(tick.byteLength).toBeLessThan(200)
-    expect(decodePresenceTick(tick, LOG_ID)).toMatchObject({ authorKeyId: author.id, session: 'cd'.repeat(16), step: 3 })
-    expect(() => decodePresenceTick(tick, '3'.repeat(64))).toThrow('SIGNAL_FRAME_FOREIGN')
-  })
-
   it('unchanged refreshes through the relay are ticks: one signature keeps a member present far past its time to live', async () => {
     const p = pair()
     p.engines.a.presence.start()

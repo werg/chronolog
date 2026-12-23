@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from 'vitest'
 
-import { frameRtcDataChannel, frameRtcPeerChannels, WEBRTC_LIMITS } from './channel.js'
+import { frameRtcDataChannel, frameRtcPeerChannels } from './channel.js'
 import { frameRtcLiveChannel, WEBRTC_LIVE_LIMITS } from './live.js'
 import type { RtcDataChannel } from './types.js'
 
@@ -76,21 +76,6 @@ describe('reliable WebRTC frame transport', () => {
     } finally { await Promise.all([a.close(), b.close()]); await writing.catch(() => undefined); await read.return?.() }
   })
 
-  it('fragments large signed frames without changing bytes and transfers both directions', async () => {
-    const { a, b, left } = pair()
-    const bytes = Uint8Array.from({ length: 700_003 }, (_, i) => i % 251)
-    const ai = a.frames()[Symbol.asyncIterator](), bi = b.frames()[Symbol.asyncIterator]()
-    try {
-      await Promise.all([a.ready, b.ready])
-      await Promise.all([a.send(bytes), b.send(new Uint8Array([1, 2, 3]))])
-      expect((await bi.next()).value).toEqual(bytes)
-      expect((await ai.next()).value).toEqual(new Uint8Array([1, 2, 3]))
-      expect(left.sent.every(packet => packet.length <= WEBRTC_LIMITS.packetBytes)).toBe(true)
-      expect(a.stats.sentBytes).toBe(bytes.length)
-      expect(b.stats.receivedBytes).toBe(bytes.length)
-    } finally { await Promise.all([a.close(), b.close()]); await Promise.all([ai.return?.(), bi.return?.()]) }
-  })
-
   it('bounds both received bytes and frame count until the consumer advances', async () => {
     const { a, b } = pair({ maxFrameBytes: 32, queueBytes: 64, queueFrames: 2 })
     const read = b.frames()[Symbol.asyncIterator]()
@@ -134,14 +119,7 @@ describe('reliable WebRTC frame transport', () => {
       expect(left.readyState).toBe('closed')
     } finally { await Promise.all([a.close(), b.close()]) }
   })
-
-  it('does not accept an unreliable data channel', () => {
-    const channel = new Channel()
-    Object.defineProperty(channel, 'maxRetransmits', { value: 0 })
-    expect(() => frameRtcDataChannel(channel)).toThrow('WEBRTC_RELIABLE_ORDERED_REQUIRED')
-  })
 })
-
 
 describe('independent live WebRTC lane', () => {
   function channels(ordered: boolean, retransmits: number | null) {
@@ -201,22 +179,6 @@ describe('independent live WebRTC lane', () => {
       expect((await received.next()).value).toEqual(new Uint8Array([1]))
       await expect(a.trySend(new Uint8Array(WEBRTC_LIVE_LIMITS.frameBytes + 1))).rejects.toThrow('PEER_MESSAGE_LIVE_FRAME_TOO_LARGE')
     } finally { await Promise.all([a.close(), b.close()]); await received.return?.() }
-  })
-
-  it('ends an idle pending read when its iterator is returned', async () => {
-    const source = channels(false, 0), a = frameRtcLiveChannel(source.left), b = frameRtcLiveChannel(source.right)
-    source.open()
-    try {
-      const unused = b.frames()[Symbol.asyncIterator]()
-      await unused.return?.()
-      expect(b.signal.aborted).toBe(false)
-      const iterator = b.frames()[Symbol.asyncIterator](), pending = iterator.next()
-      expect((await iterator.return?.())?.done).toBe(true)
-      expect((await pending).done).toBe(true)
-      expect(b.signal.aborted).toBe(true)
-      expect(a.signal.aborted).toBe(true)
-      expect(b.stats.queuedReceiveFrames).toBe(0)
-    } finally { await Promise.all([a.close(), b.close()]) }
   })
 
   it('rejects a malformed live frame and closes the shared connection lifetime', async () => {

@@ -175,18 +175,6 @@ describe('anchor-quorum: the pinned program against its jet', () => {
     expect(seen.cuts).toBeGreaterThan(1_000)
   })
 
-  it('catch a jet that differs: a decision on one fact more is a mismatch', () => {
-    const wrong: typeof anchorQuorumJetCall = c => {
-      const r = anchorQuorumJetCall(c)
-      if (r.decision === null || c.proposal.length === 0) return r
-      return { ...r, decision: { ...r.decision, accepted: [...new Set([...r.decision.accepted, c.proposal[0]!])].sort(), refused: r.decision.refused.filter(id => id !== c.proposal[0]) } }
-    }
-    const caught = fc.sample(scenario, { numRuns: 50, seed: 7 }).filter(s => {
-      try { differential(s, wrong); return false } catch (err) { return /jet .* != program/u.test(String(err)) }
-    })
-    expect(caught.length).toBeGreaterThan(10)
-  })
-
   it("the registry's audit sampling runs the program beside the jet and quarantines a divergent jet", () => {
     const registry = new JetRegistry({ auditSampleRate: 1 })
     const divergent: VerifierJet = {

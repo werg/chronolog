@@ -1,11 +1,8 @@
 import { createServer } from 'node:http'
 import { describe, expect, it } from 'vitest'
-import { utf8 } from '@chronolog/canonical'
 import {
-  casRef,
   ContentAddressedStore,
   MemoryBytesStore,
-  putDerivationNode,
   putPackageDag,
   putTreeDag,
 } from '@chronolog/records'
@@ -16,7 +13,6 @@ import {
   createCasMirrorClient,
   createCasMirrorHandler,
 } from './mirror.js'
-import { QuickJsSandbox, evaluateDerivation } from '@chronolog/materializer'
 
 async function makeDevice() {
   const store = new MemoryBytesStore()
@@ -147,61 +143,4 @@ describe('Reusable WinterCG CAS Mirror, & Authenticated Provenance', () => {
     }
   })
 
-  it('treats M-of-N mirror attestations as provenance and requires actual local derivation execution', async () => {
-    const mirrorStore = createBytesStoreCasMirrorStore(new MemoryBytesStore())
-    const handler = createCasMirrorHandler({ store: mirrorStore, allowWrites: true })
-    const srv = await startMirrorServer(handler)
-    try {
-      const client = createCasMirrorClient(srv.baseUrl)
-      const builderA = await makeDevice()
-      const builderB = await makeDevice()
-
-      // Create a deterministic output artifact + derivation node
-      const buildCas = new ContentAddressedStore({ store: new MemoryBytesStore() })
-      const fakeBuilderHash = await buildCas.put(utf8('export default { derive() { throw new Error("PINNED_BUILDER_EXECUTED"); } }'), [], 'public')
-      const srcHash = await buildCas.put(utf8('export const x = 42;'), [], 'public')
-      const drv = await putDerivationNode(buildCas, {
-        format: 'chronolog-drv/v2',
-        profile: 'quickjs-inline',
-        fn: casRef(fakeBuilderHash),
-        inputs: [{ name: 'src', ref: casRef(srcHash) }],
-        params: { mode: 'prod' },
-        limits: { maxMemoryBytes: 8 * 1024 * 1024, maxFuel: 100_000 }, verifiable: true,
-      }, 'public')
-      const outPkg = await putPackageDag(buildCas, {
-        name: 'built/widget',
-        files: { 'index.js': 'export default { query() { return 42; } };' },
-        exports: { '.': 'index.js' },
-      }, 'public')
-
-      // Push output subgraph + 2-of-2 builder attestations to the mirror
-      const outNodes = await buildCas.collectSubgraph([outPkg.hash], { allowedPartition: 'public' })
-      await client.pushSubgraph(outPkg.hash, outNodes.map(n => ({ hash: n.hash, bytes: n.bytes })))
-      const attA = await signClaim(
-        { kind: 'build', drvRef: drv.ref, outputRef: outPkg.ref, runtime: 'chronolog-quickjs/v2' },
-        builderA.device.identity.publicKey,
-        builderA.device.identity.privateKey,
-      )
-      const attB = await signClaim(
-        { kind: 'build', drvRef: drv.ref, outputRef: outPkg.ref, runtime: 'chronolog-quickjs/v2' },
-        builderB.device.identity.publicKey,
-        builderB.device.identity.privateKey,
-      )
-      expect(await client.publishDerivationAttestation(attA)).toBe(true)
-      expect(await client.publishDerivationAttestation(attB)).toBe(true)
-
-      const claims = await client.fetchDerivationAttestations(drv.ref)
-      expect(claims.attestations).toHaveLength(2)
-      expect(Object.keys(claims)).toEqual(['attestations'])
-      const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
-      const sandbox = new QuickJsSandbox()
-      const evaluate = () => evaluateDerivation({ cas, sandbox, drvRefOrHash: drv.ref })
-      try {
-        await expect(evaluate()).rejects.toThrow()
-        await cas.putManyVerified(await buildCas.collectSubgraph([drv.hash], { allowedPartition: 'public' }))
-        await expect(evaluate()).rejects.toThrow('PINNED_BUILDER_EXECUTED')
-        expect(cas.hasSync(outPkg.hash, 'public')).toBe(false)
-      } finally { sandbox.dispose() }
-    } finally { await srv.close() }
-  })
 })

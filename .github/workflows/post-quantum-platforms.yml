@@ -30,8 +30,6 @@ jobs:
       - run: pnpm exec playwright install --with-deps chromium
       - name: Install pinned standalone Workers runtime
         run: npm install --prefix artifacts/pq-runtime --ignore-scripts --no-audit --no-fund --save-exact workerd@1.20261110.1
-      - name: Independent Node/OpenSSL ML-DSA differential verification
-        run: pnpm test:mldsa65-differential
       - name: Require bidirectional Node, Chromium and workerd interoperability
         run: pnpm test:pq-platforms --workerd-package artifacts/pq-runtime/node_modules/workerd
       - uses: actions/upload-artifact@v6

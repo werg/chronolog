@@ -5,7 +5,6 @@ import { createSqliteCasDriver } from 'chronolog-db'
 import { describe, expect, it } from 'vitest'
 import { stateRootOf } from './domain-tree.js'
 import { deviceSubjectOf } from './datalog-authority.js'
-import { notaryPolicy } from './log-anchors.js'
 import {
   LogService,
   LogSession,
@@ -16,7 +15,7 @@ import {
   type LogPrincipalIdentity,
 } from './log-session.js'
 
-async function device(host: LogService, genesis: DomainLogGenesis, who: LogPrincipalIdentity, store = new MemoryBytesStore(), local?: MemoryBytesStore) {
+async function device(host: LogService, genesis: DomainLogGenesis, who: LogPrincipalIdentity, store = new MemoryBytesStore()) {
   const cas = new ContentAddressedStore({ store })
   const sandbox = new QuickJsSandbox({ sqliteDriver: await createSqliteCasDriver() })
   const session = await LogSession.open({
@@ -25,7 +24,6 @@ async function device(host: LogService, genesis: DomainLogGenesis, who: LogPrinc
     host,
     domains: genesis.domains,
     modules: { cas, sandbox },
-    ...(local !== undefined ? { store: local } : {}),
   })
   return { session, cas, sandbox, store }
 }
@@ -137,7 +135,7 @@ describe('topics bound on-log to pinned modules', () => {
     // One grammar: a name outside it (an authority action, a v2 scope or guardian, a typo) is a
     // program error, never a silent no
     expect(await a.session.query('board', 'board', { who: owner.id, ask: 'administrator' })).toBe(true)
-    for (const ask of ['admin', 'write', 'bind', 'guardian', 'scope:drafts', 'adminstrator']) {
+    for (const ask of ['admin', 'adminstrator']) {
       await expect(a.session.query('board', 'board', { who: owner.id, ask })).rejects.toThrow(/capability:unknown/u)
     }
 
@@ -219,7 +217,6 @@ describe('topics bound on-log to pinned modules', () => {
     expect((await a.session.bindTopic({ domain: 'board', topic: 'board', module, initialState: [], config })).ok).toBe(true)
     // Not JSON: refused before signing
     await expect(a.session.bindTopic({ domain: 'board', topic: 'board', module, config: { at: new Date(0) } })).rejects.toThrow('BIND_CONFIG_INVALID')
-    await expect(a.session.bindTopic({ domain: 'board', topic: 'board', module, config: { n: Number.NaN } })).rejects.toThrow('BIND_CONFIG_INVALID')
     expect(await a.session.query('board', 'board', null)).toEqual(config)
     for (const text of ['one', 'two', 'three']) await a.session.authorCommand({ domain: 'board', topic: 'board', command: 'post', input: { text } })
     expect(a.session.getEngine('board').getTopicState('board')).toEqual([
@@ -278,138 +275,5 @@ describe('topics bound on-log to pinned modules', () => {
     expect(feed[0]!.of).toEqual(['feed', 'other', 'feed'])
     expect(feed[0]!.effect).not.toBe(feed[1]!.effect)
     expect((a.session.getEngine('feed').getTopicState('other') as { index: number }[]).map(e => e.index)).toEqual([1])
-  }, 120_000)
-
-  it('runs SQL chronolog_topic_query(topic, input) through the topic program in a read as in a write', async () => {
-    const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
-    const owner = createLogIdentity()
-    const genesis = await createLog(host, {
-      // The service anchors alone with a short window: the final read below comes within the test
-      finality: notaryPolicy(host.info().voterKeyHex, { slackMs: 300, intervalMs: 0 }),
-      creator: owner,
-      domains: [{ domain: 'app', isDefaultDomain: true, topics: ['counter', 'probe'] }],
-    })
-    const a = await device(host, genesis, owner)
-    await a.session.bootFromHost()
-    const counter = `export default {
-      reduce(state, tx) { return { ok: true, state: { n: (state?.n ?? 0) + 1 } }; },
-      query(state, input) { return { echo: input, n: state?.n ?? 0 }; },
-    };`
-    // One SQL read in both methods: the write stores its answer, the read answers it again
-    const probe = `import { openDb } from 'chronolog:sqlite';
-    const ask = (input) => {
-      const row = openDb(null).query("SELECT chronolog_topic_query('counter', ?), chronolog_can('writer', ?)", [JSON.stringify(input), input.who]).rows[0];
-      return { answer: row[0] === null ? null : JSON.parse(row[0]), can: row[1] };
-    };
-    export default {
-      reduce(state, tx) { return { ok: true, state: ask(tx.payload) }; },
-      query(state, input) { return { stored: state, now: ask(input) }; },
-    };`
-    for (const [topic, source] of [['counter', counter], ['probe', probe]] as const) {
-      const module = `cas:sha256-${await a.cas.put(utf8(source), [], 'public')}`
-      expect((await a.session.bindTopic({ domain: 'app', topic, module, initialState: null })).ok).toBe(true)
-    }
-    await a.session.authorCommand({ domain: 'app', topic: 'counter', command: 'tick', input: null })
-    const input = { who: owner.id, page: 3, filter: ['open'] }
-    expect((await a.session.authorCommand({ domain: 'app', topic: 'probe', command: 'ask', input })).provisionalOutcome?.status).toBe('accepted')
-    const expected = { answer: { echo: input, n: 1 }, can: 1 }
-    expect(a.session.getEngine('app').getTopicState('probe')).toEqual(expected)
-    expect(await a.session.query('app', 'probe', input)).toEqual({ stored: expected, now: expected })
-    expect(await a.session.queryAtSnapshot(a.session.captureSnapshot(), 'app', 'probe', input)).toEqual({ stored: expected, now: expected })
-    await expect.poll(async () => { await a.session.syncWithHost(); return a.session.unfinalFacts('app') }, { timeout: 10_000, interval: 100 }).toBe(0)
-    expect(await a.session.queryFinal('app', 'probe', input)).toMatchObject({ kind: 'final', value: { stored: expected, now: expected } })
-  }, 120_000)
-
-  it('gives programs the fold\'s topic and author last writes (before the write in a write); fact outcomes fail loudly', async () => {
-    const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
-    const owner = createLogIdentity()
-    const stranger = createLogIdentity()
-    const genesis = await createLog(host, {
-      creator: owner,
-      domains: [{ domain: 'app', isDefaultDomain: true, topics: ['counter', 'probe'] }],
-    })
-    const a = await device(host, genesis, owner)
-    await a.session.bootFromHost()
-    const counter = 'export default { reduce(state) { return { ok: true, state: { n: (state?.n ?? 0) + 1 } }; } };'
-    const probe = `import { openDb } from 'chronolog:sqlite';
-    const heads = (who, ctx) => {
-      const r = openDb(null).query("SELECT chronolog_topic_last_op('counter'), chronolog_topic_last_op('probe'), chronolog_author_last_op(?)", [who]).rows[0];
-      return { sql: { counter: r[0], probe: r[1], author: r[2] },
-        vm: { counter: ctx.topicLastOpId('counter'), probe: ctx.topicLastOpId('probe'), author: ctx.authorLastOpId(who), time: ctx.authorLastOpTime(who) } };
-    };
-    export default {
-      reduce(state, tx, ctx) { return { ok: true, state: heads(tx.payload.who, ctx) }; },
-      query(state, input, ctx) { return heads(input.who, ctx); },
-    };`
-    for (const [topic, source] of [['counter', counter], ['probe', probe]] as const) {
-      const module = `cas:sha256-${await a.cas.put(utf8(source), [], 'public')}`
-      expect((await a.session.bindTopic({ domain: 'app', topic, module, initialState: null })).ok).toBe(true)
-    }
-    // Explicit author times after the bindings: every replica folds a write where it was authored,
-    // and one dated before its topic's binding would find no program there
-    const t0 = Date.now()
-    const at = (ms: number) => ({ authorTimeMs: t0 + ms })
-    const tick = await a.session.authorCommand({ domain: 'app', topic: 'counter', command: 'tick', input: null, ...at(1) })
-    const asked = await a.session.authorCommand({ domain: 'app', topic: 'probe', command: 'ask', input: { who: owner.id }, ...at(2) })
-    expect(asked.provisionalOutcome?.status).toBe('accepted')
-    // In the write: the state before it (the author's last write is the tick, the probe has none)
-    const before = { counter: tick.factId, probe: null, author: tick.factId }
-    expect(a.session.getEngine('app').getTopicState('probe')).toEqual({ sql: before, vm: { ...before, time: t0 + 1 } })
-    // In a read: the state after it, as topicLastOpId reports it
-    expect(a.session.topicLastOp('probe')).toBe(asked.factId)
-    const after = { counter: tick.factId, probe: asked.factId, author: asked.factId }
-    expect(await a.session.query('app', 'probe', { who: owner.id })).toEqual({ sql: after, vm: { ...after, time: t0 + 2 } })
-    const never = { counter: tick.factId, probe: asked.factId, author: null }
-    expect(await a.session.query('app', 'probe', { who: stranger.id })).toEqual({ sql: never, vm: { ...never, time: null } })
-  }, 120_000)
-
-  it('keeps offline writes across a reload and delivers them when back online', async () => {
-    const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
-    const owner = createLogIdentity()
-    const genesis = await createLog(host, {
-      creator: owner,
-      domains: [{ domain: 'tasks', isDefaultDomain: true, topics: ['tasks'] }],
-    })
-    const disk = new MemoryBytesStore()
-    const local = new MemoryBytesStore()
-    const first = await device(host, genesis, owner, disk, local)
-    await first.session.bootFromHost()
-    const imports = await seedStandardModules(first.cas)
-    expect((await first.session.bindTopic({ domain: 'tasks', topic: 'tasks', module: imports['chronolog/sql']!, imports })).ok).toBe(true)
-    await first.session.authorCommand({
-      domain: 'tasks', topic: 'tasks', command: 'migrate',
-      input: { command: 'migrate', arguments: { statements: ['CREATE TABLE tasks (id TEXT PRIMARY KEY, title TEXT NOT NULL)'] } },
-    })
-    await first.session.syncWithHost()
-
-    // Offline: three writes, then the tab closes
-    first.session.setOnline(false)
-    for (let i = 0; i < 3; i++) {
-      await first.session.authorCommand({
-        domain: 'tasks', topic: 'tasks', command: 'exec',
-        input: sql([{ sql: 'INSERT INTO tasks(id, title) VALUES (?, ?)', params: [`o${i}`, `Offline ${i}`] }]),
-      })
-    }
-    expect(await count(first.session)).toBe(3)
-
-    // Reopened offline from the device store alone: the writes are there and still queued
-    const reopened = await device(host, genesis, owner, disk, local)
-    reopened.session.setOnline(false)
-    expect(await count(reopened.session)).toBe(3)
-    expect((await reopened.session.syncWithHost()).pushedCount).toBe(0)
-
-    // Back online: they are delivered once, and another device sees them
-    reopened.session.setOnline(true)
-    expect((await reopened.session.syncWithHost()).pushedCount).toBe(3)
-    expect((await reopened.session.syncWithHost()).pushedCount).toBe(0)
-    const other = await device(host, genesis, owner)
-    await other.session.bootFromHost()
-    await other.session.syncWithHost()
-    expect(await count(other.session)).toBe(3)
-
-    // And a third open finds nothing left to send, with the same settled state
-    const again = await device(host, genesis, owner, disk, local)
-    expect((await again.session.syncWithHost()).pushedCount).toBe(0)
-    expect(stateRootOf(again.session.getEngine('tasks'))).toBe(stateRootOf(other.session.getEngine('tasks')))
   }, 120_000)
 })

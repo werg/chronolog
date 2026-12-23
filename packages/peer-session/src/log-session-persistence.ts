@@ -63,6 +63,8 @@ export interface LogSessionPersistenceAccess {
   readonly knownFacts: Map<string, Map<string, SignedFact>>
   ingestClaims(domain: string, fact: SignedFact, timeMs?: number): void
   readonly pendingOutbox: PendingOutboxItem[]
+  /** Take over a sibling's unsent writes once it is gone (`OutboxWriters.watch`). */
+  watchWriter(writer: string): void
   /** Claims this device disproved (`StoredDisproof.disproof`), never taken again. */
   readonly disproved: Set<string>
   /** A quota refusal read back from the store (`StoredQuotaRefusal`): re-authored unless it was. */
@@ -94,6 +96,20 @@ export interface LogSessionPersistenceAccess {
  */
 function storedFactIntact(id: string, fact: SignedFact): boolean {
   try { return computeFactId(fact) === id } catch { return false }
+}
+
+function queueStored(session: LogSessionPersistenceAccess, item: StoredOutboxItem): void {
+  session.pendingOutbox.push({
+    domain: item.domain,
+    fact: item.fact,
+    factId: item.factId,
+    seq: item.seq,
+    ...(item.authoredEpoch !== undefined ? { authoredEpoch: item.authoredEpoch } : {}),
+    ...(item.writer !== undefined ? { writer: item.writer } : {}),
+    ...(item.envelope !== undefined ? { envelope: item.envelope } : {}),
+  })
+  // A signer that got it (its answer was lost) lists it by this id
+  if (item.envelope !== undefined) session.noteEntryId(item.domain, item.factId, entryFactId({ encryptedEnvelope: item.envelope })!)
 }
 
 export async function restore(session: LogSessionPersistenceAccess): Promise<void> {
@@ -176,18 +192,7 @@ export async function restore(session: LogSessionPersistenceAccess): Promise<voi
     if (session.domainSpecs.has(domain) && readableFoldSnapshot(snapshot, session.logId, domain)) session.foldSnapshots.set(domain, snapshot)
     else session.store?.dropFoldSnapshot(domain)
   }
-  for (const item of loaded.outbox) {
-    session.pendingOutbox.push({
-      domain: item.domain,
-      fact: item.fact,
-      factId: item.factId,
-      seq: item.seq,
-      ...(item.authoredEpoch !== undefined ? { authoredEpoch: item.authoredEpoch } : {}),
-      ...(item.envelope !== undefined ? { envelope: item.envelope } : {}),
-    })
-    // A signer that got it (its answer was lost) lists it by this id
-    if (item.envelope !== undefined) session.noteEntryId(item.domain, item.factId, entryFactId({ encryptedEnvelope: item.envelope })!)
-  }
+  for (const item of loaded.outbox) queueStored(session, item)
   session.noteUnsent(loaded.outbox)
   for (const q of loaded.quotaRefusals) if (storedFactIntact(q.factId, q.fact)) session.restoreQuotaRefusal(q)
   for (const domain of session.domainSpecs.keys()) {
@@ -198,8 +203,8 @@ export async function restore(session: LogSessionPersistenceAccess): Promise<voi
 
 /**
  * Take what other sessions over the same store wrote (a browser profile's sibling tabs): their
- * facts, group keys and votes. Their outbox stays theirs to send. Returns the domains that
- * changed, and notifies change listeners about them.
+ * facts, group keys and votes. Their outbox stays theirs to send while they live (`takeOutbox`
+ * after that). Returns the domains that changed, and notifies change listeners about them.
  */
 export async function syncFromStore(session: LogSessionPersistenceAccess): Promise<readonly string[]> {
   // From where this session stands, not from where the sibling would start
@@ -213,6 +218,7 @@ export async function syncFromStore(session: LogSessionPersistenceAccess): Promi
   }
   session.seatSecrets.restore(loaded.seatSecrets)
   session.keys.restore(loaded.keys)
+  for (const { writer } of loaded.outbox) if (writer !== undefined) session.watchWriter(writer)
   const changed: string[] = []
   session.changeSource = 'store'
   try {
@@ -269,4 +275,18 @@ export async function syncFromStore(session: LogSessionPersistenceAccess): Promi
     session.changeSource = 'local'
   }
   return changed
+}
+
+/**
+ * Queue the unsent writes of a sibling session that is gone (`OutboxWriters`), behind this session's
+ * own. A write it got out before it could forget it goes out again as the same fact, in the
+ * envelope kept with it, which the service answers with the entry it has. Returns whether any came.
+ */
+export async function takeOutbox(session: LogSessionPersistenceAccess, writer: string): Promise<boolean> {
+  await syncFromStore(session)
+  const left = ((await session.store?.load())?.outbox ?? [])
+    .filter(item => item.writer === writer && !session.pendingOutbox.some(own => own.factId === item.factId))
+  for (const item of left) queueStored(session, item)
+  if (left.length > 0) session.notifyChange([...new Set(left.map(item => item.domain))])
+  return left.length > 0
 }

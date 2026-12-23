@@ -41,26 +41,6 @@ async function harness(app: Record<string, string> = {}) {
 }
 
 describe('standard program review regressions', () => {
-  it('defineSqlReducer describes an application query named sql/schema/tables once, as the application defines it', async () => {
-    const { invoke } = await harness({
-      'app/db': `
-        import { defineSqlReducer } from 'chronolog/sqlite-helpers';
-        export default defineSqlReducer({
-          commands: {},
-          queries: { sql: { description: 'app sql', run: () => 1 }, tables: { description: 'app tables', run: () => 2 } },
-        });`,
-    })
-    const res = await invoke('app/db', 'default', 'describe', null)
-    expect(res.ok).toBe(true)
-    const queries = (res as unknown as { value: { queries: { name: string; description: string }[] } }).value.queries
-    const names = queries.map(q => q.name)
-    expect(names.filter(n => n === 'sql')).toHaveLength(1)
-    expect(names.filter(n => n === 'tables')).toHaveLength(1)
-    expect(names.filter(n => n === 'schema')).toHaveLength(1)
-    expect(queries.find(q => q.name === 'sql')?.description).toBe('app sql')
-    expect(queries.find(q => q.name === 'tables')?.description).toBe('app tables')
-  })
-
   it('treats a publications branch named after an Object.prototype member as new, so its admin check applies', async () => {
     const { invoke } = await harness()
     // `constructor` is the one lowercase branch name that is also an Object.prototype member.

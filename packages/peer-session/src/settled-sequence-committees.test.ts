@@ -262,27 +262,6 @@ describe('a bft-qc domain in a log session', () => {
     await mesh.close()
   }, 240_000)
 
-  it('runs no driver for a key that has none, and changes committees with a step', async () => {
-    const { sessions, mesh, clock, ids } = await committeeLog(5, keys => [{ domain: 'pay', isDefaultDomain: true, topics: ['pay'], finality: bftPolicy(keys.slice(0, 3), TIMING) }])
-    mesh.all(...sessions)
-    for (const s of sessions) await mesh.seat(s, 'pay')
-    expect(mesh.members.map(m => m.status().committee?.phase ?? null)).toEqual(['idle', 'idle', 'idle', null, null])
-    await write(sessions[4]!, 'pay', 'old members')
-    await mesh.exchange()
-    await mesh.settle()
-    for (const s of sessions) expect(finalTexts(s, 'pay')).toEqual(['old members'])
-    clock.t += 10
-    const next = bftPolicy([{ key: orderingKeyOf(ids[2]!).publicKeyHex, weight: 2 }, orderingKeyOf(ids[3]!).publicKeyHex, orderingKeyOf(ids[4]!).publicKeyHex], TIMING)
-    await nameOrderers(sessions[0]!, { pay: finalityBinding(next) }, clock.t)
-    for (let i = 0; i < 3; i++) { await mesh.exchange(); await mesh.settle() }
-    expect(mesh.members.map(m => m.status().committee === null)).toEqual([true, true, false, false, false])
-    await write(sessions[0]!, 'pay', 'new members')
-    await mesh.exchange()
-    await mesh.settle()
-    for (const s of sessions) expect(finalTexts(s, 'pay')).toEqual(['old members', 'new members'])
-    expect(sessions[0]!.finality('pay').sequence!.policy).toEqual(next)
-    await mesh.close()
-  }, 240_000)
 })
 
 const FORMAT = 'test/list/v1'

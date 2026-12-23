@@ -133,6 +133,23 @@ export function guestObject(text: string): Record<string, JsonValue> {
   return value as Record<string, JsonValue>
 }
 
+/**
+ * The fuel a program gives a child it starts (`maxFuel` of the request in `text`), if it names any. A
+ * value that is no positive safe integer makes the request as malformed as one that is no object.
+ */
+export function guestFuelLimit(request: Record<string, JsonValue>, text: string): number | undefined {
+  if (!Object.hasOwn(request, 'maxFuel')) return undefined
+  const { maxFuel } = request
+  if (typeof maxFuel !== 'number' || !Number.isSafeInteger(maxFuel) || maxFuel <= 0) throw new GuestCallError(ERRNO_ILSEQ, text.length)
+  return maxFuel
+}
+
+/** The least of the fuel limits a child has: its package's and the one it was started with. */
+export function leastFuel(...limits: readonly (number | undefined)[]): number | undefined {
+  const given = limits.filter(limit => limit !== undefined)
+  return given.length === 0 ? undefined : Math.min(...given)
+}
+
 /** Whether arrays and objects in the JSON `text` lie no deeper than the log takes them. */
 function jsonWithinDepth(text: string): boolean {
   let depth = 0, quoted = false

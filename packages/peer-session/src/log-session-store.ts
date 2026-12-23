@@ -53,6 +53,8 @@ export interface StoredOutboxItem {
   readonly factId: string
   readonly fact: SignedFact
   readonly authoredEpoch?: number
+  /** The session that wrote it and sends it while it lives (`OutboxWriters`). */
+  readonly writer?: string
   /**
    * The envelope a private write was last sealed in (`putOutboxEnvelope`): sent again as the same
    * bytes after a reopen, so a service that stored it before its answer was lost knows it again.
@@ -379,9 +381,9 @@ export class LogSessionStore {
     return this.#outboxSeq = Math.max(this.#outboxSeq + 1, Date.now() * 1000)
   }
 
-  #authoredRows({ domain, factId, fact, authoredEpoch, unsent }: Omit<StoredOutboxItem, 'seq'>, seq: number, origin: number | null): BytesStoreEntry[] {
+  #authoredRows({ domain, factId, fact, authoredEpoch, writer, unsent }: Omit<StoredOutboxItem, 'seq'>, seq: number, origin: number | null): BytesStoreEntry[] {
     const signed = encodeSignedFact(fact)
-    const item = { domain, factId, fact: signed, seq, ...(authoredEpoch !== undefined ? { authoredEpoch } : {}), ...(unsent ? { unsent } : {}) }
+    const item = { domain, factId, fact: signed, seq, ...(authoredEpoch !== undefined ? { authoredEpoch } : {}), ...(writer !== undefined ? { writer } : {}), ...(unsent ? { unsent } : {}) }
     const at = (kind: string) => this.#at(domain, fact.authorTime ?? 0, `${kind}/${factId}`)
     return [
       { key: at('f'), value: encodeKernelCbor(signed) },
@@ -541,10 +543,11 @@ export class LogSessionStore {
    * caller puts it only while the item is still in the outbox, so a write that already left it is
    * never put back.
    */
-  putOutboxEnvelope(item: { readonly domain: string; readonly factId: string; readonly fact: SignedFact; readonly seq: number; readonly authoredEpoch?: number }, envelope: EncryptedFactEnvelope): void {
+  putOutboxEnvelope(item: { readonly domain: string; readonly factId: string; readonly fact: SignedFact; readonly seq: number; readonly authoredEpoch?: number; readonly writer?: string }, envelope: EncryptedFactEnvelope): void {
     this.#put(`o/${item.factId}`, {
       domain: item.domain, factId: item.factId, fact: encodeSignedFact(item.fact), seq: item.seq,
       ...(item.authoredEpoch !== undefined ? { authoredEpoch: item.authoredEpoch } : {}),
+      ...(item.writer !== undefined ? { writer: item.writer } : {}),
       envelope, envelopeDigest: outboxEnvelopeDigest(envelope),
     })
   }

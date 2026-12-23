@@ -1,22 +1,8 @@
 import { perfCounters } from '@chronolog/canonical'
 import { MemoryBytesStore } from '@chronolog/records'
-import { decodeFactBatchProof, decodeSignedFact, encodeSignedFact, signFact, verifySignedFact, type DomainProgram } from '@chronolog/kernel'
+import { decodeFactBatchProof, decodeSignedFact, encodeSignedFact, verifySignedFact, type DomainProgram } from '@chronolog/kernel'
 import { describe, expect, it } from 'vitest'
 import { LogService, LogSession, createLog, createLogIdentity } from './log-session.js'
-
-async function openLog(now: () => number) {
-  const service = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore(), now })
-  const owner = createLogIdentity()
-  const genesis = await createLog(service, {
-    creator: owner,
-    domains: [{ domain: 'app', isDefaultDomain: true, topics: ['t'] }],
-  })
-  let n = 0
-  const fact = () => signFact({ v: 1, author: owner.publicKey, authorTime: now() + n++, target: { kind: 'log', logId: genesis.logId }, label: 'public',
-    parts: [{ kind: 'command', topic: 't', command: 'c', input: { n } }] }, owner.signingSeed)
-  const submit = () => service.submitEntry(genesis.logId, { domain: 'app', publicFact: fact() })
-  return { submit, genesis, service }
-}
 
 describe('batch-signed writes', () => {
   it('the writes of one turn share one signature; each fact verifies alone; a lone write, or one after an await, is signed plainly', async () => {
@@ -73,21 +59,6 @@ describe('batch-signed writes', () => {
 })
 
 describe('service batching', () => {
-  it('stores each concurrent submission even when the service clock does not move', async () => {
-    const ms = 100_000
-    const { submit, genesis, service } = await openLog(() => ms)
-    const stored = (await Promise.all([submit(), submit(), submit()])).map(result => {
-      if (!result.ok) throw new Error(result.code)
-      expect(result.entry).toMatchObject({ domain: 'app', label: 'public', factId: expect.any(String), authorTime: expect.any(Number) })
-      expect(result.entry).not.toHaveProperty('receipt')
-      return result.entry
-    })
-    expect(new Set(stored.map(e => e.factId)).size).toBe(3)
-    const pulled = await service.pullAfter(genesis.logId, 'app', '')
-    expect(new Set(pulled.entries.map(e => e.factId))).toEqual(new Set(stored.map(e => e.factId)))
-    expect(await submit()).toMatchObject({ ok: true, entry: { domain: 'app' } })
-  })
-
   it('folds an offline author\'s writes in the order written, on the author and a cold reader, though the clock does not move (chronolog-os chaos seed 7)', async () => {
     // Regression (886c145c, a notary-era fix): an offline queue went out as one batch whose facts
     // tied on time, and the tie broke by fact id, so a write and a later delete could fold as

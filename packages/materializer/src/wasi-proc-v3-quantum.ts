@@ -29,12 +29,12 @@ import {
   type ContentAddressedStore,
 } from '@chronolog/records'
 import {
-  committedPathOf, listingDigest, topicAnswerDigest, topicQueryKey, DRIVE_FILE_LIST_MAX_FILES, driveTreeCommands, driveTreeDirs, getCommittedVfsChildren, getCommittedVfsEntry,
+  committedPathOf, listingDigest, topicAnswerDigest, topicQueryKey, DRIVE_FILE_LIST_MAX_FILES, driveTreeCommands, driveTreeDirs, entryTime, getCommittedVfsChildren, getCommittedVfsEntry,
   isWasmMagic, loadWasiFault, missingInTree, movedInNames, moveKeys, openCommittedVfsFile, PackageMounts, type DriveCommand, type DriveMove,
   isStoredContent, keepContent, keptFile, recordedRead, stageDriveFiles, vfsEntryDigest, wasiDriveRoot, type VfsEntry,
 } from './wasi-proc-v3-vfs.js'
 import { BLOB_FILE_MAX_BYTES, PagedFile, putStagedContent, type PagedFileStore, type StagedContent, type StoredContent } from './paged-file.js'
-import { answering, type GuestCallError, GuestMemory, listFuel, parseJson, readable, refusingCalls } from './guest-memory.js'
+import { answering, type GuestCallError, GuestMemory, leastFuel, listFuel, parseJson, readable, refusingCalls } from './guest-memory.js'
 import { WASM_ENGINE_LIMITS } from './wasm-engine-limits.js'
 import { HostFaultError, isHostAllocationFailure, MissingDependencyError, OperationalTimeoutError, PendingWasmCompileError } from './sandbox-errors.js'
 import {
@@ -289,7 +289,7 @@ export interface WasiProcV3QuantumSpawn {
   readonly argv: readonly string[]
   readonly env: Readonly<Record<string, string>>
   readonly cwd: string
-  /** Its package's `tool.limits.maxFuel`: its budget when less than what the parent has left. */
+  /** The least of its package's `tool.limits.maxFuel` and the fuel it is started with: its budget when less than what the parent has left. */
   readonly maxFuel?: number
   /** Its standard streams that are ends of pipes between processes (the others are the job's). */
   readonly stdio?: readonly SharedStdio[]
@@ -1781,7 +1781,8 @@ function buildQuantumWasiHost(init: {
     return lookup(sub)
   }
   const writeFilestat = (outPtr: number, entry: VfsEntry): void => {
-    writeWasiFilestat(u8(), dv(), outPtr, entry)
+    const { mtimeNs: _, ...st } = entry, mtimeNs = entryTime(entry)
+    writeWasiFilestat(u8(), dv(), outPtr, mtimeNs === undefined ? st : { ...st, mtimeNs })
   }
   // No prototype: a topic may have any name
   const writes: TopicWrites = Object.create(null) as TopicWrites
@@ -2359,10 +2360,11 @@ function buildQuantumWasiHost(init: {
           : command !== undefined && [0, 1, 2].every(fd => !child.handles.has(fd)) && child.passed.size === 0 ? [] : null
         if (command !== undefined && stdio !== null) {
           if (spawned.length >= MAX_SPAWNS_PER_QUANTUM) return 6
+          const commandFuel = leastFuel(command.maxFuel, options.maxFuel)
           spawned.push({
             pid: child.pid, command: name!, argv: args,
             env: { ...command.defaults, ...(options.env ?? init.state.env) }, cwd: options.cwd ?? init.state.cwd,
-            ...(command.maxFuel !== undefined ? { maxFuel: command.maxFuel } : {}),
+            ...(commandFuel !== undefined ? { maxFuel: commandFuel } : {}),
             ...(stdio.length > 0 ? { stdio } : {}),
           })
           return { exitCode: 0, running: true }
@@ -2371,12 +2373,13 @@ function buildQuantumWasiHost(init: {
         if (typeof program === 'number') return program
         if (!program) return 44
         // The synchronous child gets its own execution frame but the same scoped drive, open
-        // descriptions and output streams. Its fuel is its package's budget when that is less than
-        // what the parent has left, else the rest of the parent's.
+        // descriptions and output streams. Its fuel is the least of its package's budget, the one
+        // it is started with and what the parent has left.
         const parent = { memory: guest.exported, fuel, fds, ext, nextFd, argBytes, envBytes, lastOut, keepResult }
         const left = parent.fuel.value as bigint
-        const own = program.maxFuel !== undefined && BigInt(program.maxFuel) < left
-        const budget = own ? BigInt(program.maxFuel) : left
+        const maxFuel = leastFuel(program.maxFuel, options.maxFuel)
+        const own = maxFuel !== undefined && BigInt(maxFuel) < left
+        const budget = own ? BigInt(maxFuel) : left
         const childExt = makeExt(child)
         const dl = deferredDynamicLinkImports()
         const childImports: WebAssembly.Imports = {
@@ -3423,7 +3426,7 @@ function buildQuantumWasiHost(init: {
     return {
       wasi_snapshot_preview1: refusingCalls(answering(wasi), refused),
       chronolog_proc: refusingCalls(chronologProc, error => { refused(error); return -2 }),
-      wasi_ext: refusingCalls(answering({ ...ext.imports, ...posixStat }), refused),
+      wasi_ext: { ...refusingCalls(answering({ ...ext.imports, ...posixStat }), refused), fork: () => 52, path_chmod: () => 52, fd_chmod: () => 52 },
     }
   }
 

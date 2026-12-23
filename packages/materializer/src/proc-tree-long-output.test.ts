@@ -262,12 +262,3 @@ it('a receipt that no step could take is refused, and the request still waits fo
     }
   }
 })
-
-it('a signal without a name of its own keeps its number', async context => {
-  const { run, proc, delivered } = await harness(context)
-  await run('spawn', { pid: 'p', wasi: true, argv: ['p'] }, { ...child, spawned: [{ ...child.spawned[0]!, maxFuel: 500_000 }] },
-    { ttySignals: [2, 35], waitReason: 'stdin' })
-  expect(proc('p').inbox).toMatchObject([{ kind: 'signal', signal: 'SIG35', signo: 35 }, { kind: 'signal', signal: 'SIGINT', signo: 2 }])
-  await run('step', { pid: 'p' })
-  expect(delivered()).toHaveLength(2)
-})

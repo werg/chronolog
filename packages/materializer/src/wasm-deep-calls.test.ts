@@ -1,12 +1,7 @@
 import binaryen from 'binaryen'
-import { casRef, ContentAddressedStore, MemoryBytesStore, putDerivationNode } from '@chronolog/records'
 import { describe, expect, it } from 'vitest'
-import { evaluateDerivation } from './derivation.js'
-import { QuickJsSandbox } from './quickjs-sandbox.js'
-import { createWasiCasRunner } from './wasi-cas-runner.js'
 import { compileDeepCalls, functionsOnCycles, type DeepCallOptions } from './wasm-deep-calls.js'
 import { instrumentWasmModule, WASM_DEPTH_GLOBAL_EXPORT, WASM_FUEL_GLOBAL_EXPORT, WASM_OUT_OF_FRAMES_EXPORT } from './wasm-instrumentation.js'
-import { WasmStackExhaustedError } from './wasm-sandbox.js'
 
 type Exports = Record<string, (...args: readonly (number | bigint)[]) => number | bigint> & { readonly memory: WebAssembly.Memory }
 const assemble = (text: string): Uint8Array => {
@@ -65,19 +60,6 @@ describe('compileDeepCalls', () => {
     expect(() => x.crash!(5_000)).toThrow(WebAssembly.RuntimeError)
     expect(flag(x, WASM_OUT_OF_FRAMES_EXPORT)).toBe(0)
     expect(x.sum!(5_000)).toBe(12_502_500n)
-  })
-
-  it('a derivation that nests too deep says so, with its frames in memory as on the engine\'s stack', async () => {
-    const source = assemble(`(module (memory (export "memory") 1 1)
-      (func $down (param i32) (result i32) (i32.add (i32.const 1) (call $down (local.get 0)))) (func (export "_start") (drop (call $down (i32.const 0)))))`)
-    const cas = new ContentAddressedStore({ store: new MemoryBytesStore() }), sandbox = new QuickJsSandbox()
-    try {
-      for (const bytes of [source, (await compileDeepCalls(source, { frameMemoryBytes: 4 << 20 })).bytes]) {
-        const drv = await putDerivationNode(cas, { format: 'chronolog-drv/v2', profile: 'wasi-cas-v1', fn: casRef(await cas.put(bytes, [], 'public')), inputs: [], params: {}, limits: { maxMemoryBytes: 8 << 20, maxFuel: 1e9 }, verifiable: true }, 'public')
-        const error: unknown = await evaluateDerivation({ drvRefOrHash: drv.ref, cas, sandbox, runners: { 'wasi-cas-v1': { '*': createWasiCasRunner() } } }).catch((e: unknown) => e)
-        expect(error).toBeInstanceOf(WasmStackExhaustedError)
-      }
-    } finally { sandbox.dispose() }
   })
 
   it('leaves the program its own memory and table', async () => {

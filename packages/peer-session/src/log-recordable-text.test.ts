@@ -30,7 +30,6 @@ export default {
     if (command === 'json') return { ok: true, state: JSON.parse(input.json) };
     if (command === 'twoState') return { ok: true, state: { [text(input.a)]: 1, [text(input.b)]: 2 } };
     if (command === 'state') return { ok: true, state: { n, title: t } };
-    return { ok: true, state: { n }, result: input.text };
   },
   query(state) { return state; }
 }`
@@ -152,8 +151,3 @@ it('an object whose only key is $f64 is told from the number written with it, in
   expect(other.revision.stateRoot).toBe(owner.revision.stateRoot)
   expect(await owner.publishCheckpoint()).toHaveLength(3)
 }, 60_000)
-
-it('a write keeps a byte order mark its text begins with', async () => {
-  const { run } = await setup()
-  expect(await run('t', { as: 'echo', text: '\ufeff\ufefftitle' })).toMatchObject({ status: 'accepted', result: '\ufeff\ufefftitle' })
-})

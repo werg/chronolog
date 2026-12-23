@@ -52,7 +52,7 @@ async function page(writes: number, options: { readonly step: () => Promise<void
 const gate = () => { let go!: () => void; const open = new Promise<void>(resolve => { go = resolve }); return { open, go } }
 
 describe('what a link brought is shown', () => {
-  it.each((['caughtUp', 'sync'] as const).flatMap(call => [[call, 'before the sync', true], [call, 'before the sync, and only by the link', false], [call, 'once the sync has pulled', false]] as const))('once %s returned, though its fold takes longer than the sync: brought %s', async (call, when, known) => {
+  it.each([['caughtUp', 'before the sync', true], ['caughtUp', 'before the sync, and only by the link', false], ['sync', 'once the sync has pulled', false]] as const)('once %s returned, though its fold takes longer than the sync: brought %s', async (call, when, known) => {
     const fold = gate()
     let folding = false
     const p = await page(2, { known, step: () => { folding = true; return fold.open } }), { session } = p.reader
@@ -84,7 +84,7 @@ describe('what a link brought is shown', () => {
     expect(await p.shown()).toEqual([])
   }, 30_000)
 
-  it.each(['in order', 'the first one late'] as const)('offline too, and while more keeps arriving without a pause: %s', async order => {
+  it('offline too, and while more keeps arriving without a pause, the first one late', async () => {
     const total = 300
     let next = 3, reader: LogApplicationSession | null = null, facts: readonly SignedFact[] = []
     const p = await page(total, { step: async () => {
@@ -92,7 +92,7 @@ describe('what a link brought is shown', () => {
       if (reader !== null && next < total) void reader.session.ingestPeerFacts('app', [facts[next++]!])
       await new Promise(resolve => { setTimeout(resolve, 3) })
     } })
-    if (order !== 'in order') await p.reader.session.ingestPeerFacts('app', [p.facts[1]!])
+    await p.reader.session.ingestPeerFacts('app', [p.facts[1]!])
     // The wait for the folds alone: a pull from the service ends with its fold at rest
     p.reader.setOnline(false)
     reader = p.reader

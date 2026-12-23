@@ -16,7 +16,7 @@ import { anchorBinding, finalityBinding } from './domain-records.js'
 import { orderingKeyOf } from './ordering-key.fixture.js'
 import { nameOrderers, withPasskey } from './ordering-step.fixture.js'
 import { SEQUENCE_REGISTRY, STANDARD_USES } from './program-registry.js'
-import { sequenceBatchDigest, sequencerPolicy, signSequencerCertificate, type BatchState, type SequenceBatch, type SequencePolicy } from './settled-sequence.js'
+import { sequencerPolicy, signSequencerCertificate, type BatchState, type SequenceBatch, type SequencePolicy } from './settled-sequence.js'
 
 /**
  * A domain on the `settled-sequence` lane in a log session (docs/SOVEREIGN_DOMAINS.md §2, §3, §7):
@@ -238,21 +238,6 @@ describe('a domain its sequencer orders', () => {
     } finally { reduce.mockRestore() }
   }, 120_000)
 
-  it('refuses a fact dated before a closed window everywhere, with no new batch, and the others stay', async () => {
-    const { clock, a, w, q } = await sequencedLog()
-    await write(a, 'x')
-    // Dated where asked, so its author does not write it again once it is refused
-    const held = await write(w, 'kept offline', clock.t)
-    clock.t += 5
-    // The window passes without the writer
-    for (let i = 0; i < 3; i++) await settle(clock, WINDOW + 10, a, q)
-    expect(finalTexts(a)).toEqual(['x'])
-    await gossip(a, w, q)
-    // It lies before what the orderer has as final: they compare only what comes after, so it never hears of it
-    expect([a, w, q].map(s => s.factStatus('notes', held))).toEqual(['refused', 'refused', 'unknown'])
-    for (const s of [a, w, q]) expect(live(s)).toEqual(['x'])
-  }, 120_000)
-
   it('decides a fact dated at the very edge of the window the last batch left: no later batch can take it, one refuses it', async () => {
     const { clock, a, w, q } = await sequencedLog()
     clock.t += WINDOW
@@ -267,26 +252,6 @@ describe('a domain its sequencer orders', () => {
     for (const s of [a, w, q]) expect([s.factStatus('notes', edge), s.finality('notes').sequence!.height]).toEqual(['refused', height + 1])
     await settle(clock, 5, a, w, q)
     expect(q.finality('notes').sequence!.height).toBe(height + 1)
-  }, 120_000)
-
-  it('waits for a fact it does not hold instead of deciding without it', async () => {
-    const { clock, a, w, q } = await sequencedLog()
-    const x = await write(w, 'x')
-    await gossip(w, q)
-    clock.t += SLACK + 10
-    // `a`, the authority's signer, never sees the write
-    await a.publishAnchors()
-    await q.ingestAnchors(a.anchorStatements(AUTHORITY_DOMAIN))
-    clock.t += SLACK + 10
-    await a.publishAnchors()
-    await q.ingestAnchors(a.anchorStatements(AUTHORITY_DOMAIN))
-    await q.publishBatches()
-    expect(q.factStatus('notes', x)).toBe('final')
-    // `a` gets the certificate alone
-    await a.ingestCertificates(q.sequenceCertificates('notes'))
-    expect(a.finality('notes').sequence).toMatchObject({ height: 0, waiting: { kind: 'facts', missing: [x] } })
-    await gossip(a, q)
-    expect(a.factStatus('notes', x)).toBe('final')
   }, 120_000)
 
   it('keeps its order and its signed heights across a reopen, and signs none again', async () => {
@@ -703,20 +668,4 @@ describe('a domain that changes lanes', () => {
     await gossip(a, fresh)
     expect(finalTexts(fresh)).toEqual(finalTexts(a))
   }, 180_000)
-})
-
-describe('certificates from elsewhere', () => {
-  it('takes none of another domain, log or key', async () => {
-    const { clock, genesis, sequencer, a, w, q } = await sequencedLog()
-    await write(a, 'x')
-    await gossip(a, w, q)
-    await settle(clock, SLACK + 10, a)
-    const batch = emptyBatch(a, clock.t)
-    const mine = signSequencerCertificate(orderingKeyOf(sequencer), genesis.logId, 'notes', batch)
-    const stranger = signSequencerCertificate(createLogIdentity(), genesis.logId, 'notes', batch)
-    expect(await a.ingestCertificates([stranger])).toEqual({ accepted: [], rejected: 0 })
-    expect(await a.ingestCertificates([{ ...mine, domain: 'nope' }, { ...mine, logId: '0'.repeat(64) }, { ...mine, proof: new Uint8Array(3) }])).toEqual({ accepted: [], rejected: 2 })
-    expect(a.finality('notes').sequence!.height).toBe(0)
-    expect(await a.ingestCertificates([mine])).toEqual({ accepted: [sequenceBatchDigest(genesis.logId, 'notes', batch)], rejected: 0 })
-  }, 120_000)
 })

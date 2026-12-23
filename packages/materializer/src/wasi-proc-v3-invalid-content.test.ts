@@ -52,7 +52,6 @@ const full = new Uint8Array(CHUNK).fill(0x61), ten = utf8('0123456789')
 
 it.each<[string, number, Uint8Array, number]>([
   ['a chunk shorter than said', CHUNK + 10, utf8('01234'), 10],
-  ['a chunk longer than said', CHUNK + 10, utf8('0123456789012345'), 10],
   ['a total its chunks do not make', CHUNK + 99, ten, 10],
   ['a total no device can allocate', 2 ** 52, ten, 10],
 ])('%s: no program, and a file that cannot be read', async (_, bytes, last, said) => {

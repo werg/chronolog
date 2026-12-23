@@ -27,14 +27,6 @@ describe('complete typed page graphs', () => {
       .rejects.toThrow('MERKLE_PAGE_GRAPH_LIMIT_EXCEEDED')
   })
 
-  it('rejects a manifest that borrows an unlinked child from a resident legitimate graph', async () => {
-    const { cas, root } = await fixture()
-    const node = (await cas.get(root, 'public'))!
-    const unlinked = await cas.put(node.bytes, [], 'public')
-    await expect(readMerklePageGraph(cas, unlinked, 'public', { maxBytes: 32_768 }))
-      .rejects.toThrow('MERKLE_PAGE_GRAPH_INVALID')
-  })
-
   it('rejects an interior that borrows its embedded children from another staged input', async () => {
     const { cas, root } = await fixture()
     const manifest = JSON.parse(decodeUtf8((await cas.get(root, 'public'))!.bytes)) as { treeRoot: string }
@@ -45,6 +37,13 @@ describe('complete typed page graphs', () => {
       .rejects.toThrow('MERKLE_PAGE_GRAPH_INVALID')
   })
 
+  it('rejects a manifest that does not link its tree, even with the tree resident', async () => {
+    const { cas, root } = await fixture()
+    const unlinked = await cas.put((await cas.get(root, 'public'))!.bytes, [], 'public')
+    await expect(readMerklePageGraph(cas, unlinked, 'public', { maxBytes: 32_768 }))
+      .rejects.toThrow('MERKLE_PAGE_GRAPH_INVALID')
+  })
+
   it('rejects extra links on a page leaf instead of retaining hidden dependencies', async () => {
     const { cas } = await fixture()
     const unrelated = await cas.put(utf8('not page data'), [], 'public')
@@ -52,18 +51,5 @@ describe('complete typed page graphs', () => {
     const root = await cas.put(utf8(JSON.stringify({ v: 1, pageSize: 4096, byteLength: 4096, depth: 0, treeRoot: leaf })), [leaf], 'public')
     await expect(readMerklePageGraph(cas, root, 'public', { maxBytes: 32_768 }))
       .rejects.toThrow('MERKLE_PAGE_GRAPH_INVALID')
-  })
-
-  it('validates a large sparse logical file by its actual graph bytes', async () => {
-    const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
-    const file = new MerklePageFile({
-      dbRoot: null, cas, partition: 'public',
-      onMissingCas(hash): never { throw new Error(`missing:${hash}`) },
-    })
-    file.truncate(2 ** 30)
-    const root = file.commit()
-    const graph = await readMerklePageGraph(cas, root, 'public', { maxBytes: 1024 })
-    expect(graph.nodes).toHaveLength(1)
-    expect(graph.bytes).toBeLessThan(1024)
   })
 })
