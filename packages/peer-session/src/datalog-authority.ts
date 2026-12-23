@@ -1073,7 +1073,9 @@ export const displayNameKey = (principalHex: string, accountId: string | undefin
  * While a quorum is set, an assertion whose required capability is in `gated` (by default `govern`)
  * is a proposal's to make, never one device's. `approvers` names who endorses: a subject (a group, an
  * account, a device: its members, devices and itself) or `holders:<cap>` (whoever holds that
- * capability on the page). A `propose` by an approver records the assertions; approvers `endorse` it.
+ * capability on the page), or `signers`: in a log of a group (`Signers.need`) the devices that make its steps, and
+ * as many of them as a step takes. Then there is one list of who governs, and only a step changes it.
+ * A `propose` by an approver records the assertions; approvers `endorse` it.
  * At the endorsement (or proposal) that brings the distinct accounts among its currently eligible
  * endorsers to `threshold` (a device without an account counts as itself, so several devices of one
  * person count once), its assertions apply atomically in that fact, each checked as if every gated
@@ -1096,8 +1098,9 @@ export const displayNameKey = (principalHex: string, accountId: string | undefin
 export interface QuorumConfig {
   /** Capabilities whose exercise needs a proposal (sorted, distinct). */
   readonly gated: readonly string[]
-  readonly threshold: number
-  /** A subject, or `holders:<cap>`. */
+  /** How many approve; left out with `signers`, who say it themselves (`quorumThreshold`). */
+  readonly threshold?: number
+  /** A subject, `holders:<cap>`, or `signers`. */
   readonly approvers: string
 }
 
@@ -2105,9 +2108,15 @@ const approvedAccount = (regs: Pick<AuthorityRegistersRecord, 'accounts' | 'sett
 }
 
 /** Whether `subject` is, or stands behind, one of the approvers `approvers` names. */
-const isApprover = (state: AuthorityState, subject: string, approvers: string, at: number): boolean =>
-  approvers.startsWith('holders:') ? canOn(state, subject, approvers.slice(8), PAGE, at)
+const isApprover = (state: AuthorityState, regs: Pick<AuthorityRegisters, 'signers' | 'accounts' | 'timeMs'>, subject: string, approvers: string): boolean => {
+  const at = regs.timeMs
+  if (approvers === 'signers') return Object.keys(regs.signers.devices).map(principalOf).some(d => subject === deviceSubjectOf(d) || (regs.accounts.has(d) && subject === accountSubject(regs.accounts.get(d)!)))
+  return approvers.startsWith('holders:') ? canOn(state, subject, approvers.slice(8), PAGE, at)
     : (approvers === subject && actsAs(state, subject) !== null) || subjectsOf(state, subject, at).includes(approvers)
+}
+
+/** How many approvers a proposal takes. */
+export const quorumThreshold = (regs: Pick<AuthorityRegisters, 'signers'>, quorum: QuorumConfig): number => quorum.threshold ?? regs.signers.need ?? 1
 
 /**
  * Whether a keyring votes for `assertions` in its person's place: only for letting in a device that
@@ -2121,7 +2130,7 @@ function keyringVotes(genesis: AuthorityGenesis, regs: AuthorityRegisters, princ
   const request = regs.joinRequests.get(a.principalHex)
   if (request?.accountId !== account || (a.role !== undefined && a.role !== (request.role ?? regs.defaultRole))) return false
   const state = authorityStateOf(genesis, regs)
-  return canOn(state, deviceSubjectOf(principalHex), 'admit', PAGE, regs.timeMs) && isApprover(state, `acct:${account}`, regs.quorum.approvers, regs.timeMs)
+  return canOn(state, deviceSubjectOf(principalHex), 'admit', PAGE, regs.timeMs) && isApprover(state, regs, `acct:${account}`, regs.quorum.approvers)
 }
 
 /** Whether a key is a current member the page's quorum names as an approver (false without a quorum). A keyring is none (`keyringVotes`). */
@@ -2130,7 +2139,7 @@ export function quorumApproves(genesis: AuthorityGenesis, regs: AuthorityRegiste
   const approvers = regs.quorum?.approvers
   // Only a device the page itself admitted votes: a key a delegation lists would let its source mint votes
   if (approvers === undefined || regs.keyringScopes.has(principalHex) || !regs.devices.has(principalHex) || !isMember(genesis, regs, principalHex)) return false
-  return isApprover(authorityStateOf(genesis, regs), deviceSubjectOf(principalHex), approvers, regs.timeMs)
+  return isApprover(authorityStateOf(genesis, regs), regs, deviceSubjectOf(principalHex), approvers)
 }
 
 /** The accounts (`approverKey`) of the page's current approvers: a quorum's threshold is at most their number. */
@@ -2205,11 +2214,11 @@ export function approvalByProposal(genesis: AuthorityGenesis, regs: AuthorityReg
   const principalHex = principalOf(keyOrId)
   const request = regs.joinRequests.get(principalHex)
   if (regs.quorum === null || request?.accountId === undefined) return null
-  const { gated, threshold, approvers } = regs.quorum
+  const { gated, approvers } = regs.quorum, threshold = quorumThreshold(regs, regs.quorum)
   const state = authorityStateOf(genesis, regs)
   const subject = `acct:${request.accountId}`
   const role = request.role ?? regs.defaultRole
-  const approver = !trustsSignIn(regs) && isApprover(state, subject, approvers, regs.timeMs)
+  const approver = !trustsSignIn(regs) && isApprover(state, regs, subject, approvers)
   if (!approver && !gated.some(cap => canOn(state, subject, cap, PAGE, regs.timeMs) || (role !== null && state.roleCaps(role)?.includes(cap) === true))) return null
   const pending = oldestFirst(regs.proposals, p => p.proposedAtMs).filter(([, p]) => p.assertions.some(a => a.relation === 'approve_join' && a.principalHex === principalHex))
     .map(([id, p]) => [id, proposalEndorsements(genesis, regs, p)] as const).sort(([, a], [, b]) => b - a)[0]
@@ -2264,7 +2273,7 @@ export function inviteAccountDigest(logId: string, accountId: string): string {
   return bytesToHex(sha256Sync(utf8(`chronolog/invite-account/v1\u0000${logId}\u0000${accountId}`)))
 }
 
-const NO_SIGNERS: Signers = { step: { number: 0, hash: '0'.repeat(64), keys: { passkey: false, code: false, half: false } }, former: [], devices: {}, proofs: {}, helpers: null, by: null, waitMs: 0 }
+const NO_SIGNERS: Signers = { step: { number: 0, hash: '0'.repeat(64), keys: { passkey: false, code: false, half: false } }, former: [], devices: {}, proofs: {}, helpers: null, by: null, waitMs: 0, need: null }
 /** Seats, cohorts and audiences that a genesis starts with. */
 const FIRST_SEATS = new WeakMap<AuthorityGenesis, Pick<AuthorityRegistersRecord, 'seats' | 'cohorts' | 'audiences'>>()
 
@@ -4583,6 +4592,7 @@ export function applyAuthorityFact(
         case 'quorum': {
           const refused = governs('setting a quorum')
           if (refused !== null) return refused
+          if (a.quorum?.approvers === 'signers' && next.signers.need === null) return reject('AUTHORITY_MALFORMED', 'this log has one owner: only the signers of a group are its quorum')
           next.quorum = a.quorum
           if (a.quorum === null) next.proposals.clear()
           break
@@ -4918,7 +4928,7 @@ export function applyAuthorityFact(
     const p = next.proposals.get(id)!
     if (next.quorum === null) return null
     const accounts = endorsing(genesis, regs, p)
-    if (accounts.size < next.quorum.threshold) return null
+    if (accounts.size < quorumThreshold(next, next.quorum)) return null
     next.proposals.delete(id)
     votedKeyring = p.endorsers.find(d => keyringVotes(genesis, regs, d, p.assertions))
     agreed = [...accounts].some(k => k !== approverKey(regs, p.proposer))
@@ -5079,9 +5089,9 @@ export function applyAuthorityFact(
   // (delegated cuts this fact relays, grants that expired) is never this fact's to refuse: it is
   // refused only for approvers its own assertions take away.
   if (next.quorum !== null) {
-    const approvers = quorumApproverAccounts(genesis, next).size
-    if (approvers < next.quorum.threshold && (regs.quorum !== next.quorum || approvers < sourcedApprovers(genesis, regs, next))) {
-      return refuseAfter('AUTHORITY_QUORUM_LOCKOUT', `the quorum needs ${next.quorum.threshold} approvers' accounts and this would leave ${approvers}: a person counts once, with all their devices and keyrings`)
+    const approvers = quorumApproverAccounts(genesis, next).size, threshold = quorumThreshold(next, next.quorum)
+    if (approvers < threshold && (regs.quorum !== next.quorum || approvers < sourcedApprovers(genesis, regs, next))) {
+      return refuseAfter('AUTHORITY_QUORUM_LOCKOUT', `the quorum needs ${threshold} approvers' accounts and this would leave ${approvers}: a person counts once, with all their devices and keyrings`)
     }
   }
   // Making a device an approver is governance too (see QuorumConfig): outside a proposal, a device
@@ -5092,6 +5102,8 @@ export function applyAuthorityFact(
     const counts = (r: AuthorityRegisters, d: PrincipalId, key: string): boolean => quorumApproves(genesis, r, d) && approverKey(r, d) === key
     for (const d of membersOf(genesis, next)) {
       if (!quorumApproves(genesis, next, d)) continue
+      // Whom a step let in: its signers decided it
+      if (next.quorum.approvers === 'signers' && !(d in regs.signers.devices)) continue
       const key = approverKey(next, d)
       if (counts(regs, d, key) || counts(relayed, d, key) || recovered.has(d)) continue
       // (a request this fact answered: also where the device is let in as that account by hand)

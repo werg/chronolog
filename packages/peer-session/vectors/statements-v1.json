@@ -896,6 +896,19 @@
   },
   {
    "relation": "quorum",
+   "fields": {
+    "quorum": {
+     "gated": [
+      "admit",
+      "govern"
+     ],
+     "approvers": "signers"
+    }
+   },
+   "bytes": "826671756f72756da16671756f72756da2656761746564826561646d697466676f7665726e69617070726f76657273677369676e657273"
+  },
+  {
+   "relation": "quorum",
    "fields": {},
    "bytes": "826671756f72756da0"
   },

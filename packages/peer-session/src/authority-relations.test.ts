@@ -100,7 +100,7 @@ const SAID: { readonly [R in Relation]: readonly Omit<Extract<AuthorityAssertion
   approve_join: [{ principalHex: ann }, { principalHex: ann, role: 'writer' }],
   default_role: [{ role: 'reader' }, { role: null }],
   branch_policy: [{ branch: 'main', policy: { kind: 'personal', owner: { key: ann }, read: { mode: 'restricted', keys: [ann], hidden: true } } }, { branch: 'main', policy: null }],
-  quorum: [{ quorum: { gated: ['govern'], threshold: 2, approvers: 'holders:govern' } }, { quorum: null }],
+  quorum: [{ quorum: { gated: ['govern'], threshold: 2, approvers: 'holders:govern' } }, { quorum: { gated: ['admit', 'govern'], approvers: 'signers' } }, { quorum: null }],
   propose: [{ nonce: some(16, 5), expiresAtMs: T0, assertions: [{ relation: 'grant', subject: 'acct:ann', role: 'admin', target: PAGE }, { relation: 'revoke_device', principalHex: ann }] }],
   endorse: [{ proposalId: hash('proposal') }],
   withdraw_proposal: [{ proposalId: hash('proposal') }],

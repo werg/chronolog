@@ -106,13 +106,14 @@ export function parseQuorum(raw: unknown): QuorumConfig | null {
   if (raw === null || typeof raw !== 'object' || Array.isArray(raw)) return null
   const v = raw as Record<string, unknown>
   if (Object.keys(v).some(k => k !== 'threshold' && k !== 'approvers' && k !== 'gated')) return null
-  if (!isInt(v.threshold) || v.threshold < 1 || v.threshold > MAX_QUORUM_THRESHOLD) return null
-  const approvers = v.approvers
+  const { approvers, threshold } = v
   if (typeof approvers !== 'string') return null
-  if (approvers.startsWith('holders:') ? capabilityProblem(approvers.slice(8)) !== null : subjectKind(approvers) === null) return null
+  // The signers have a number of their own
+  if (approvers === 'signers' ? threshold !== undefined : !isInt(threshold) || threshold < 1 || threshold > MAX_QUORUM_THRESHOLD) return null
+  if (approvers !== 'signers' && (approvers.startsWith('holders:') ? capabilityProblem(approvers.slice(8)) !== null : subjectKind(approvers) === null)) return null
   const gated = sortedStrings(v.gated ?? ['govern'], x => capabilityProblem(x) === null, 64)
   if (gated === null || gated.length === 0) return null
-  return { gated, threshold: v.threshold, approvers }
+  return { gated, ...(threshold !== undefined ? { threshold: threshold as number } : {}), approvers }
 }
 
 /** Guest limits in canonical form (known fields, in range, sorted), or null when malformed. */

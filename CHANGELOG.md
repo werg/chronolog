@@ -146,6 +146,10 @@ upgrading **On-Log** pinned standard modules / deterministic-core versions.
 
 - **A batch certificate can be checked from a small header.** Breaking for a domain on the `settled-sequence` lane. Members sign a header of 161 bytes (261 with a state) instead of all ids (up to 128 KB). `checkSequenceHeader` checks a header and its signatures with the pinned verifier, `headerNamesIds` checks the ids against it, and `proveBatchId`/`batchIdAt` show one id without the others. The header also names the programs the domain's topics run, and the log's last step (`step`, its number and hash), by which who signs or orders was changed. Batches certified before are not read: start such a domain anew. Domains in authored order are not affected. See docs/SOVEREIGN_DOMAINS.md §3.
 
+- **A genesis says who signs the roots, and a log can belong to a group.** Breaking.
+  - *`signers.roots: { keys, quorum }`*, the creator alone if nothing is said. The list counts for every domain, also for one with an order.
+  - *`signers.need`*: a number of `signers.devices`, more than two thirds of them, that make a step at once. There are no proofs, helpers or days then. `null` is one owner.
+  - *`quorum: { gated, approvers: 'signers' }`* has the same devices approve proposals, with no `threshold` of its own. `app.quorumThreshold` says how many it takes in either case.
 - **Only a step of the log's signers changes who orders a domain.** Breaking.
   - *A step names the new orderer* (`{ orders: { <domain>: <its whole new finality> } }` in `signers_ask`). `domain_finality` changes the rest: times, formats, the verifier, and who closes a domain in authored order. If it names other keys that order, it is refused (`SIGNERS_BY_STEP`).
   - *Every step needs a first batch*, also one that keeps the orderer. That batch says by its `prev` where it goes on, and after the step nothing made under an earlier one settles but what leads to it. `start` of a sequence policy is gone. A device that settled more stops with `waiting: { kind: 'back', height }`.

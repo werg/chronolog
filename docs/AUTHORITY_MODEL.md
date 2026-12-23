@@ -534,8 +534,11 @@ Signatures of a log's devices make its roots, close its authority and, in somebo
 `closings:<domain>` where a domain names its own. **Only a step changes them,** never a grant: a new device reads and writes at once and signs nothing until a step lets it in. All steps of a
 log form one chain, whatever they change, so two of them are never in force side by side unnoticed.
 
-The first lists come from the genesis. `closings` is whom the finality names. **`roots` is the creator's key alone, also where a service closes:** a new device believes only the genesis at first, and a service that signs roots could show it anything.
-Where a domain has an order, whoever orders signs its roots. After that three keys count: **the passkey, the recovery code, and more than half of the standing devices.**
+The first lists come from the genesis. `closings` is whom the finality names. **`roots` is the creator's key alone unless `signers.roots` names others (`{ keys, quorum }`, one weight each), also where a service closes:** a new device believes only the genesis at first, and
+a service that signs roots could show it anything. `createLog` never puts one there by itself. The list counts for every domain, also for one with an order: whoever orders says which batches count, and `roots` what the state is
+after them. A key that orders is on no list, so a validator has a second key there. A list that nobody is on is refused.
+
+After that three keys of the owner count: **the passkey, the recovery code, and more than half of the standing devices.**
 
 - **Two make a step at once. One alone waits** until whoever the log names (`signers.by`) has counted the days (`waitMs`, 7 days by default). It counts by its own clock, from when it saw a key behind the change, and gives
   its word once after each list. Where nobody counts, one key alone waits for ever.
@@ -554,14 +557,23 @@ Every yes and every no is a fact of its own (`signers_ask`, `signers_say`), and 
 replaced never comes back, and a device of the log never orders. Refused is also a domain whose orderer stays the same, and one whose finality is sealed. Every step, whatever it changes, begins a new segment of the finality
 in each domain that has an order, and its orderer goes on under it ([sovereign domains](SOVEREIGN_DOMAINS.md) §2).
 
+**A log of a group.** `signers.need` says whose a log is. `null` is one owner, as above. With a number the log belongs to a group, and `need` of its `devices` make a step at once.
+
+- `need` is more than two thirds of them, in the genesis and after each step: 1 of 1, 2 of 2, 3 of 3, 3 of 4, 5 of 7. One who is gone or silent holds nobody up, and three of four replace them.
+- There are no proofs, no helpers and nobody who counts days. A no is no more than silence, until too few are left for a yes.
+- Each person is there with one device. Another one of theirs takes its place by a step that removes the first. Accounts come after the genesis, so there each key counts by itself.
+- **It says who governs, not who orders.** The same step can name who orders, and these may be other people.
+- `quorum({ gated, approvers: 'signers' })` has the same devices approve proposals, and as many as a step takes. So there is one list of who governs, and only a step changes it.
+- An owner becomes a group, and a group one owner, by an ordinary step (`{ need }`), by the rule of the list before it.
+
 **Going back.** Of two steps after the same list the one with more keys behind it counts, passkey and code before any other two, for as long as `waitMs` of the list before (`goesOver`). So a thief with the phone and the passkey
-has the page for a while and not for good. What stands against each other are the keys of the former list, with its helpers.
+has the page for a while and not for good. A group makes two only where more than a third of it signed both. Then the one with the lower hash counts, within the same time. What stands against each other are the keys of the former list, with its helpers.
 
 - `former` names the steps without both proofs that can still be gone back over. There are at most four; a further one is refused (`SIGNERS_FULL`) and never pushes out an older.
 - **As long as one stands there no wait gets shorter,** whoever asks. A thief's first step names proofs of their own, and with these they would have "both" for the second. Otherwise a shorter wait takes both proofs, or an ask that waited.
 - After going back an ask from before is not taken up again.
 
-A step's hash covers the log, its number, the step before, the changes and each list by its own hash. So a reader follows one list with the hashes of the others. Each is the SHA-256 of canonical CBOR. A chain of four with all their bytes
+A step's hash covers the log, its number, the step before, the changes and each list by its own hash. So a reader follows one list with the hashes of the others. Each is the SHA-256 of canonical CBOR. A chain of seven with all their bytes
 is in `packages/authority/vectors/signers-v1.json`, for readers in other languages. `packages/authority/src/signers.ts` is the whole rule and knows neither clock nor
 log. A ledger keeps the lists of its people by the same one.
 

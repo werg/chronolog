@@ -38,28 +38,32 @@ const id = (name: string): string => bytesToHex(new TextEncoder().encode(name.pa
 const [phone, laptop, tablet, desk, service, another, passkey, code, paper, ann, ben, orderer] = ['phone', 'laptop', 'tablet', 'desk', 'service', 'another service', 'passkey', 'code', 'new code', 'ann', 'ben', 'orderer'].map(id) as [string, string, string, string, string, string, string, string, string, string, string, string]
 const LOG = id('log')
 
-/** Each step by both proofs that count then: the passkey asks, the code says yes. */
-const CHAIN: readonly { readonly code: string; readonly changes: readonly SignerChange[] }[] = [
-  { code, changes: [{ remove: [phone] }, { admit: tablet, lists: { roots: 1 }, until: 30_000_000 }, { admit: desk, lists: { 'closings:später': 300 } }] },
-  { code, changes: [{ proofs: { [passkey]: 'passkey', [paper]: 'code' }, helpers: { weights: { [ann]: 1, [ben]: 2 }, threshold: 2 } }, { by: service, waitMs: 0 }] },
-  { code: paper, changes: [{ list: 'roots', settings: { quorum: 1, least: 1, liars: 0, spanMs: 5_000_000_000, tie: 'out' } }, { service, with: another }] },
-  { code: paper, changes: [{ orders: { notes: 'a1616101', später: 'f6' } }, { by: null, waitMs: USUAL_WAIT_MS }] },
+/** Each step by whoever counts then: the first asks, the others say yes. The owner's proofs, and once a group has the log enough of its devices. */
+const CHAIN: readonly { readonly by: readonly string[]; readonly changes: readonly SignerChange[] }[] = [
+  { by: [passkey, code], changes: [{ remove: [phone] }, { admit: tablet, lists: { roots: 1 }, until: 30_000_000 }, { admit: desk, lists: { 'closings:später': 300 } }] },
+  { by: [passkey, code], changes: [{ proofs: { [passkey]: 'passkey', [paper]: 'code' }, helpers: { weights: { [ann]: 1, [ben]: 2 }, threshold: 2 } }, { by: service, waitMs: 0 }] },
+  { by: [passkey, paper], changes: [{ list: 'roots', settings: { quorum: 1, least: 1, liars: 0, spanMs: 5_000_000_000, tie: 'out' } }, { service, with: another }] },
+  { by: [passkey, paper], changes: [{ orders: { notes: 'a1616101', später: 'f6' } }, { by: null, waitMs: USUAL_WAIT_MS }] },
+  { by: [passkey, paper], changes: [{ proofs: {}, helpers: null }, { admit: phone, lists: { roots: 1, closings: 1 } }, { need: 3 }] },
+  { by: [phone, desk, tablet], changes: [{ remove: [laptop] }, { need: 3 }] },
+  { by: [tablet, phone, desk], changes: [{ need: null }, { proofs: { [passkey]: 'passkey' }, helpers: null }] },
 ]
 
 function make(): Vectors {
   const state: SignersState = { signers: undefined as never, lists: new Map(), ended: new Map(), steps: new Map(), asks: new Map() }
   const list = (...keys: string[]): SignerList => signerList('rules', USUAL_LIST, Object.fromEntries(keys.map(k => [k, { weight: 1, until: NO_END, since: 0 }]))) as SignerList
-  state.signers = firstSigners({ devices: { [phone]: 0, [laptop]: 0 }, proofs: { [passkey]: 'passkey', [code]: 'code' }, helpers: null, by: service, waitMs: USUAL_WAIT_MS },
+  state.signers = firstSigners({ devices: { [phone]: 0, [laptop]: 0 }, proofs: { [passkey]: 'passkey', [code]: 'code' }, helpers: null, by: service, waitMs: USUAL_WAIT_MS, need: null },
     [['roots', list(phone, laptop, service)], ['closings', list(phone, laptop)], ['closings:später', list(laptop)]], state)
   const now = () => {
     const { step: _step, former: _former, ...signers } = state.signers
     return { signers: hashed('signers', signers), lists: Object.fromEntries([...state.lists].map(([purpose, l]) => [purpose, hashed('signer-list', l)])) }
   }
   const start = now()
-  const steps = CHAIN.map(({ code: second, changes }, i) => {
+  const steps = CHAIN.map(({ by: [first, ...others], changes }, i) => {
     const before = { number: state.signers.step.number, hash: state.signers.step.hash }, ask = id(`ask ${i}`)
     const kindOf = (key: string) => key === orderer ? 'orders' as const : [phone, laptop, tablet, desk].includes(key) ? 'device' as const : null
-    const first = askSigners(LOG, state, ask, passkey, changes, before, 1000 + 2 * i, kindOf), out = first === 'waits' ? saySigners(LOG, state, ask, second, { yes: {} }, before, 1001 + 2 * i, kindOf) : first
+    let out = askSigners(LOG, state, ask, first!, changes, before, 1000 + 10 * i, kindOf)
+    for (const [j, key] of others.entries()) if (out === 'waits') out = saySigners(LOG, state, ask, key, { yes: {} }, before, 1001 + 10 * i + j, kindOf)
     if (typeof out === 'string' || 'code' in out) throw new Error(`step ${i + 1}: ${JSON.stringify(out)}`)
     const row = state.steps.get(String(i + 1))!
     const step = { changes: hashed('signer-changes', changes), ...now(), step: hashed('signers-step', { log: LOG, number: i + 1, before: before.hash, changes: row.changes, lists: row.lists }) }

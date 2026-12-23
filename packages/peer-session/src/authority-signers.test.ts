@@ -10,6 +10,8 @@ import { committeePolicy, notaryPolicy, sharedPolicy } from './log-anchors.js'
 import { authorityGenesisOf, genesisRegistersOf } from './log-session-genesis.js'
 import type { CreateDomainLogOptions } from './log-session-types.js'
 import { createLog, createLogIdentity, LogService, type LogPrincipalIdentity } from './log-session.js'
+import { sequencerPolicy } from './settled-sequence.js'
+import { finalityBinding } from './domain-records.js'
 
 const DAY = 24 * 60 * 60 * 1000
 
@@ -56,6 +58,27 @@ describe('who signs for a log', () => {
     expect(await lists({ finality: 'none' })).toEqual({ roots: [1, { [o]: 1 }] })
     const list = genesisRegistersOf((await log(owner, { signers: { list: [o, x] } })).genesis).signerLists.get('list')!
     expect([list.need, Object.keys(list.signers)]).toEqual([1, [o, x]])
+  })
+
+  it('begins with the signers of roots that its genesis names, and as many of them as it says, in a domain with an order too', async () => {
+    const [owner, a, b, c, orders] = Array.from({ length: 5 }, createLogIdentity) as [LogPrincipalIdentity, LogPrincipalIdentity, LogPrincipalIdentity, LogPrincipalIdentity, LogPrincipalIdentity]
+    const ordered = { domains: [{ domain: 'app', topics: ['app'], isDefaultDomain: true, finality: sequencerPolicy(orders.publicKeyHex) }] }
+    const roots = async (options: Partial<CreateDomainLogOptions>) => {
+      const { need, signers } = genesisRegistersOf((await log(owner, options)).genesis).signerLists.get('roots')!
+      return [need, Object.keys(signers).sort()]
+    }
+    expect(await roots(ordered)).toEqual([1, [owner.id]])
+    // The creator is on it only where it is named
+    expect(await roots({ ...ordered, signers: { roots: { keys: [a.id, b.id, c.id], quorum: 'majority' } } })).toEqual([2, [a.id, b.id, c.id].sort()])
+    expect(await roots({ signers: { roots: { keys: [owner.id, a.id], quorum: 'majority' } } })).toEqual([2, [owner.id, a.id].sort()])
+    expect(await roots({ signers: { roots: { keys: [a.id, b.id, c.id], quorum: 'any' } } })).toEqual([1, [a.id, b.id, c.id].sort()])
+    expect(await roots({ signers: { roots: { keys: [a.id, b.id, c.id], quorum: 3 } } })).toEqual([3, [a.id, b.id, c.id].sort()])
+    for (const quorum of [0, 2, 'most' as 'any']) await expect(roots({ signers: { roots: { keys: [a.id], quorum } } })).rejects.toThrow('GENESIS_SIGNERS_INVALID')
+    await expect(roots({ signers: { roots: { keys: [], quorum: 'majority' } } })).rejects.toThrow('GENESIS_SIGNERS_INVALID')
+    await expect(roots({ signers: { roots: { keys: [a.id, a.id], quorum: 'majority' } } })).rejects.toThrow('GENESIS_SIGNERS_INVALID')
+    await expect(roots({ signers: { roots: { keys: [a.id], quorum: 'majority' }, proofs: { [a.id]: 'passkey' } } })).rejects.toThrow('GENESIS_SIGNERS_INVALID')
+    // A key that orders signs nothing else, wherever the genesis names it
+    for (const signers of [{ roots: { keys: [a.id, orders.id], quorum: 'majority' as const } }, { devices: [owner.id, orders.id] }, { by: orders.id }, { list: [orders.id] }, { proofs: { [orders.id]: 'code' as const } }]) await expect(roots({ ...ordered, signers })).rejects.toThrow('ORDERING_KEY_IN_USE')
   })
 
   it('changes by facts of the owner\'s keys, also of proofs that are no member, and by nobody else', async () => {
@@ -172,6 +195,55 @@ describe('who signs for a log', () => {
     expect(root(AuthorityRegisters.fromRecord(here.toRecord()))).toBe(root(here))
     p.reopen()
     expect(root(await p.regs())).toBe(root(here))
+  })
+
+  it('lets a group govern: as many as it needs make a step and pass a proposal, each person once', async () => {
+    const [ann, ben, cem, dee, eva, order, order2] = Array.from({ length: 7 }, createLogIdentity) as [LogPrincipalIdentity, LogPrincipalIdentity, LogPrincipalIdentity, LogPrincipalIdentity, LogPrincipalIdentity, LogPrincipalIdentity, LogPrincipalIdentity]
+    const four = [ann, ben, cem, dee].map(k => k.id), roots = { keys: four, quorum: 'majority' as const }
+    const p = await log(ann, { signers: { devices: four, need: 3, roots }, domains: [{ domain: 'app', topics: ['app'], isDefaultDomain: true, finality: sequencerPolicy(order.publicKeyHex) }] })
+    expect((await p.regs()).signers).toMatchObject({ need: 3, by: null, proofs: {} })
+    const admitted = (k: LogPrincipalIdentity, accountId: string) => ({ relation: 'admit' as const, principalHex: k.id, accountId })
+    // Nobody passes a proposal while too few of them are there
+    expect(await p.submit(ann, [{ relation: 'quorum', quorum: { gated: ['admit', 'govern'], approvers: 'signers' } }])).toBe('AUTHORITY_QUORUM_LOCKOUT')
+    expect(await p.submit(ann, [admitted(ben, 'ben'), admitted(cem, 'cem'), admitted(dee, 'dee'), { relation: 'quorum', quorum: { gated: ['admit', 'govern'], approvers: 'signers' } }])).toBe('ok')
+    expect(await p.submit(ann, [admitted(eva, 'eva')])).toBe('AUTHORITY_QUORUM_REQUIRED')
+    let nonce = 0
+    const propose = async (who: LogPrincipalIdentity, others: readonly LogPrincipalIdentity[], ...assertions: AuthorityAssertion[]) => {
+      const made = await p.submit(who, [{ relation: 'propose', nonce: (++nonce).toString(16).padStart(32, '0'), expiresAtMs: p.now() + DAY, assertions }])
+      if (made !== 'ok') return made
+      const proposalId = [...(await p.regs()).proposals.keys()].at(-1)!
+      for (const other of others) { const out = await p.submit(other, [{ relation: 'endorse', proposalId }]); if (out !== 'ok') return out }
+      return (await p.regs()).proposals.has(proposalId) ? 'waits' : 'applied'
+    }
+    // Two of four pass nothing, three do; a second device of one of them is no further vote
+    const second = createLogIdentity()
+    expect(await propose(ann, [ben], admitted(eva, 'eva'))).toBe('waits')
+    expect(await propose(ann, [ben, cem], admitted(second, 'ann'))).toBe('applied')
+    expect(await propose(ann, [second], admitted(eva, 'eva'))).toBe('AUTHORITY_UNAUTHORIZED')
+    expect(await propose(cem, [ben, ann], admitted(eva, 'eva'))).toBe('applied')
+    // Nor is it let in beside the first
+    expect(await p.ask(ann, { admit: second.id, lists: {} })).toBe('SIGNERS_INVALID')
+    // One is gone. Three put somebody else there, and name who orders in the same step
+    const finality = bytesToHex(encodeKernelCbor(finalityBinding(sequencerPolicy(order2.publicKeyHex))))
+    expect(await p.ask(ann, { remove: [dee.id] }, { admit: eva.id, lists: { roots: 1 } }, { orders: { app: finality } }, { need: 3 })).toBe('ok')
+    const [ask] = await p.waiting()
+    expect([await p.say(ben, ask!), (await p.regs()).signers.step.number, await p.say(cem, ask!)]).toEqual(['ok', 0, 'ok'])
+    const now = await p.regs()
+    expect([now.signers.step.number, Object.keys(now.signers.devices).sort(), Object.keys(now.signerLists.get('roots')!.signers).sort()]).toEqual([1, ...Array(2).fill([ann, ben, cem, eva].map(k => k.id).sort())])
+    // The new one approves from then on, and whoever left doesn't
+    expect(await propose(dee, [], { relation: 'default_role', role: 'reader' })).toBe('AUTHORITY_UNAUTHORIZED')
+    expect(await propose(eva, [ann, ben], { relation: 'default_role', role: 'reader' })).toBe('applied')
+    // Too few of them would be left: a step comes first
+    expect(await propose(ann, [ben, cem], { relation: 'remove_person', accountId: 'eva' }, { relation: 'remove_person', accountId: 'cem' })).not.toBe('applied')
+    const folded = replayAuthority(authorityGenesisOf(p.genesis), p.history).registers
+    expect(folded.signers).toEqual((await p.regs()).signers)
+  })
+
+  it('has the signers as its quorum only where a group has the log', async () => {
+    const [owner, other] = [createLogIdentity(), createLogIdentity()]
+    const p = await log(owner)
+    expect(await p.submit(owner, [{ relation: 'quorum', quorum: { gated: ['govern'], approvers: 'signers' } }])).toBe('AUTHORITY_MALFORMED')
+    for (const signers of [{ devices: [owner.id, other.id], need: 1 }, { devices: [owner.id], need: 2 }, { need: 1, waitMs: DAY, by: other.id }, { need: 1, proofs: { [other.id]: 'code' as const } }]) await expect(log(owner, { signers })).rejects.toThrow('GENESIS_SIGNERS_INVALID')
   })
 
   it('takes a word on who signs only by itself, and only well formed', async () => {
