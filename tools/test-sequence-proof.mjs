@@ -40,6 +40,7 @@ const plugins = packageRoot ? [{
   setup(b) {
     b.onResolve({ filter: /\/(page-sequence-proof|sequence-proof-artifact|wasm-sandbox)\.js$/ }, args =>
       args.importer === entry ? { path: `${packageRoot}/kernel.mjs` } : undefined)
+    b.onResolve({ filter: /^@chronolog\/protocol$/ }, args => args.importer.endsWith('/worker.ts') ? { path: `${packageRoot}/signing.mjs` } : undefined)
   },
 }] : []
 for (const platform of /** @type {const} */ (['node', 'browser'])) {
@@ -65,13 +66,15 @@ try {
   }, input)
 } finally { await browser?.close(); await new Promise(resolve => server.close(resolve)) }
 // Exercise the real blind-host runtime with a statically compiled metered module.
-await build({ entryPoints: [`${root}test/sequence-proof/worker.ts`], bundle: true, platform: 'browser', format: 'esm', target: 'es2022', plugins, external: ['./verifier.wasm'], outfile: `${output}/worker.mjs` })
+await build({ entryPoints: [`${root}test/sequence-proof/worker.ts`], bundle: true, platform: 'browser', format: 'esm', target: 'es2022', plugins, external: ['./verifier.wasm', './mldsa65.wasm'], outfile: `${output}/worker.mjs` })
 await copyFile(`${wasmDir}/sequence-verifier-metered.wasm`, `${output}/verifier.wasm`)
+await copyFile(`${root}packages/protocol/wasm/mldsa65.wasm`, `${output}/mldsa65.wasm`)
 await writeFile(`${output}/workerd.capnp`, `using Workerd = import "/workerd/workerd.capnp";
 const config :Workerd.Config = (
  services = [(name = "proof", worker = (compatibilityDate = "2026-11-10", modules = [
   (name = "worker.mjs", esModule = embed "worker.mjs"),
-  (name = "verifier.wasm", wasm = embed "verifier.wasm")
+  (name = "verifier.wasm", wasm = embed "verifier.wasm"),
+  (name = "mldsa65.wasm", wasm = embed "mldsa65.wasm")
  ]))],
  sockets = [(name = "http", address = "127.0.0.1:0", http = (), service = "proof")]
 );
