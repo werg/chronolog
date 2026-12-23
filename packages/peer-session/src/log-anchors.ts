@@ -33,16 +33,22 @@ export interface WeightedSigner {
 
 /**
  * The most the keys of one policy may weigh together. Weights are JSON numbers in the genesis and
- * the authority registers, so sums stay exact integers below 2^53 with room for the role holders,
- * who weigh 1 each; the verifier's byte ABI carries them as u64.
+ * the authority registers, so sums stay exact integers below 2^53 with room for the role holders
+ * (at most `MAX_ROLE_WEIGHT` each); the verifier's byte ABI carries them as u64.
  */
 export const MAX_SETTLEMENT_WEIGHT = 2 ** 52
+export const MAX_ROLE_WEIGHT = 2 ** 16
 
 /** Who anchors a log or domain, and how its windows close (genesis `settlement`, `DomainRecord.settlement`). */
 export type SettlementPolicy =
   | 'none'
   | {
-      readonly signers: { readonly roles?: readonly SettlementSignerRole[]; readonly keys?: readonly SettlementKey[] }
+      readonly signers: {
+        readonly roles?: readonly SettlementSignerRole[]
+        /** What each role holder weighs whom `keys` doesn't name (an integer of at least 2; absent: 1). */
+        readonly roleWeight?: number
+        readonly keys?: readonly SettlementKey[]
+      }
       readonly quorum?: SettlementQuorum
       /** How long after a fact's author time signers may still list it (the bounded rewrite window). */
       readonly slackMs?: number
@@ -64,7 +70,7 @@ export type SettlementPolicy =
 
 type SettlementPolicyBag = Exclude<SettlementPolicy, 'none'>
 const SETTLEMENT_POLICY_OPTIONS = optionKeys<SettlementPolicyBag>()(['signers', 'quorum', 'slackMs', 'intervalMs', 'maxFutureSkewMs', 'equivocators'])
-const SETTLEMENT_SIGNER_OPTIONS = optionKeys<SettlementPolicyBag['signers']>()(['roles', 'keys'])
+const SETTLEMENT_SIGNER_OPTIONS = optionKeys<SettlementPolicyBag['signers']>()(['roles', 'roleWeight', 'keys'])
 
 /** Refuse a finality policy given as an option with a key it does not know (`OPTION_UNKNOWN:<key>`), its signers included. */
 export function assertSettlementOptions(policy: SettlementPolicy | undefined, where: string): void {
@@ -77,8 +83,10 @@ export interface ResolvedSettlement {
   readonly roles: readonly SettlementSignerRole[]
   /** The keys the policy names (public keys, hex). */
   readonly keys: readonly string[]
-  /** Each named key's weight (a role holder not named weighs 1). */
+  /** Each named key's weight. */
   readonly weights: ReadonlyMap<string, number>
+  /** The weight of a role holder no key names. */
+  readonly roleWeight: number
   readonly quorum: SettlementQuorum
   readonly slackMs: number
   readonly intervalMs: number
@@ -103,6 +111,18 @@ const SETTLEMENT_TIMING_OPTIONS = optionKeys<SettlementTimingOptions>()(['slackM
 export function notaryPolicy(keyHex: string, options: SettlementTimingOptions = {}): SettlementPolicy {
   assertKnownOptions(options, SETTLEMENT_TIMING_OPTIONS, 'notaryPolicy')
   return { ...options, signers: { keys: [keyHex] }, quorum: 1 }
+}
+
+/**
+ * The log's owners and administrators sign, and `serviceKeyHex` (a service's `anchorKeyHex`) breaks
+ * their ties: each of them weighs 2, the service 1, and more than half of the total decides. The
+ * service never decides against most of them, nor alone, and is needed only where they are split
+ * evenly: with two administrators the log goes on when one of them is gone. In exchange, a service
+ * that signs two histories can have replicas decide a fact differently (docs/FINALITY.md#policies).
+ */
+export function sharedPolicy(serviceKeyHex: string, options: SettlementTimingOptions = {}): SettlementPolicy {
+  assertKnownOptions(options, SETTLEMENT_TIMING_OPTIONS, 'sharedPolicy')
+  return { ...options, signers: { roles: [...DEFAULT_SETTLEMENT.signers.roles], roleWeight: 2, keys: [serviceKeyHex] }, quorum: 'majority' }
 }
 
 /**
@@ -138,6 +158,10 @@ export function settlementPolicyProblem(policy: SettlementPolicy): string | null
   const roles = policy.signers.roles ?? []
   const keys = policy.signers.keys ?? []
   if (!Array.isArray(roles) || !roles.every(r => r === 'owner' || r === 'admin')) return 'roles must be owner or admin'
+  const { roleWeight } = policy.signers
+  if (roleWeight !== undefined && (roles.length === 0 || !Number.isSafeInteger(roleWeight) || roleWeight < 2 || roleWeight > MAX_ROLE_WEIGHT)) {
+    return `roleWeight must be an integer from 2 to ${MAX_ROLE_WEIGHT}, with roles`
+  }
   if (!Array.isArray(keys)) return 'keys must be a list'
   const named = keys.map(settlementKeyOf)
   if (!named.every(k => k !== null)) return 'keys must be ML-DSA-65 public keys (hex), or { key, weight } with an integer weight of at least 2'
@@ -164,6 +188,7 @@ export function resolveSettlement(policy: SettlementPolicy | { readonly kind: st
     roles: [...(p.signers.roles ?? [])],
     keys: named.map(k => k.key),
     weights: new Map(named.map(k => [k.key, k.weight])),
+    roleWeight: p.signers.roleWeight ?? 1,
     quorum: p.quorum ?? 'majority',
     slackMs: p.slackMs ?? DEFAULT_SETTLEMENT.slackMs,
     intervalMs: p.intervalMs ?? DEFAULT_SETTLEMENT.intervalMs,
@@ -918,15 +943,15 @@ export interface SignerSegment {
   readonly weights?: readonly number[]
 }
 
-/** A segment of `signers` (sorted) weighed by `weights` (a signer not in it weighs 1). */
-export function withWeights(from: number, signers: readonly string[], weights: ReadonlyMap<string, number>): SignerSegment {
-  const w = signers.map(s => weights.get(s) ?? 1)
+/** A segment of `signers` (sorted), weighed as `policy` says. */
+export function withWeights(from: number, signers: readonly string[], policy: Pick<ResolvedSettlement, 'weights' | 'roleWeight'>): SignerSegment {
+  const w = signers.map(s => policy.weights.get(s) ?? policy.roleWeight)
   return w.every(x => x === 1) ? { from, signers } : { from, signers, weights: w }
 }
 
 /** The one segment of a policy that names keys only (its signers never change). */
-export function staticSignerSegments(policy: Pick<ResolvedSettlement, 'keys' | 'weights'>): SignerSegment[] {
-  return [withWeights(Number.NEGATIVE_INFINITY, [...policy.keys].sort(), policy.weights)]
+export function staticSignerSegments(policy: Pick<ResolvedSettlement, 'keys' | 'weights' | 'roleWeight'>): SignerSegment[] {
+  return [withWeights(Number.NEGATIVE_INFINITY, [...policy.keys].sort(), policy)]
 }
 
 /** The weight of the `i`-th signer of `seg`. */

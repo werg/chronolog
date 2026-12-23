@@ -83,7 +83,7 @@ export function verifierBindingProblem(binding: unknown): string | null {
   if (isSequencePolicy(policy)) return sequencePolicyProblem(policy)
   if (policy !== 'none') {
     if (!isPlainObject(policy) || !onlyKeys(policy, ['signers', 'quorum', 'slackMs', 'intervalMs', 'maxFutureSkewMs', 'equivocators'])) return 'malformed policy'
-    if (!isPlainObject(policy['signers']) || !onlyKeys(policy['signers'], ['roles', 'keys'])) return 'malformed policy signers'
+    if (!isPlainObject(policy['signers']) || !onlyKeys(policy['signers'], ['roles', 'roleWeight', 'keys'])) return 'malformed policy signers'
   }
   return settlementPolicyProblem(policy as SettlementPolicy)
 }

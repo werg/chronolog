@@ -195,7 +195,7 @@ equivocator could have one replica accept a fact (it listed it in time there) an
 | Policy | Tolerated `e` (default) |
 | --- | --- |
 | `notaryPolicy(key)` | 0. One signer: equivocating would only fork its own chain |
-| default (owners and admins) | 0. The signers are the log's own admin devices, which can already change its authority |
+| default (owners and admins), `sharedPolicy(key)` | 0. The signers are the log's own admin devices, which can already change its authority |
 | `committeePolicy(signers, q)` | `floor((n - 1) / 3)` of its weight `n`, as for a consensus engine's validators |
 | any policy | `equivocators: e`, capped at `q - 1` so that a fact no signer listed can still be refused |
 
@@ -353,7 +353,11 @@ type SettlementPolicy =
   | 'none'
   | {
       // A key weighs 1; { key, weight } any other positive integer (at least 2)
-      readonly signers: { readonly roles?: readonly ('owner' | 'admin')[]; readonly keys?: readonly (string | { key: string; weight: number })[] }
+      readonly signers: {
+        readonly roles?: readonly ('owner' | 'admin')[]
+        readonly roleWeight?: number                          // what each role holder weighs: at least 2; absent: 1
+        readonly keys?: readonly (string | { key: string; weight: number })[]
+      }
       readonly quorum?: number | 'majority' | 'all' | 'any'   // a weight; default 'majority' (floor(n/2) + 1)
       readonly slackMs?: number                               // default 600_000
       readonly intervalMs?: number                            // default 60_000
@@ -367,7 +371,7 @@ type SettlementPolicy =
 | default | `{ roles: ['owner', 'admin'] }`, majority | The log's admin devices anchor it. No server is needed |
 | `notaryPolicy(key)` | `{ keys: [key] }`, quorum 1 | One key anchors, typically a service's. It keeps sparsely populated logs bounded |
 | `committeePolicy(signers, q)` | `{ keys }`, quorum `q` (a weight) | A fixed committee, for example the validators of a consensus engine, each a key or `{ key, weight }` |
-| mixed | `{ roles: ['owner', 'admin'], keys: [service] }` | Admins and a service. With a majority quorum, neither can decide alone once there are two admins |
+| `sharedPolicy(key)` | `{ roles: ['owner', 'admin'], roleWeight: 2, keys: [key] }`, majority | Owners and administrators, and a service that breaks their ties |
 | `'none'` | none | Eventual consistency only. Nothing is ever final, and backdating is unbounded |
 
 `S(t)` is the set of listed keys plus every principal whose role at `t` is one of `roles`, read from
@@ -375,6 +379,35 @@ the authority state just before `t`. The authority domain is decided in time ord
 at `t` is decided with `S(t)` from the accepted authority facts before it. Signer sets therefore
 change as admins are admitted and removed, and every replica derives the same set for every `t` up to
 the authority domain's final cut. A numeric quorum larger than `n` is capped at `n`.
+
+### With or without a service
+
+`sharedPolicy(key)` gives each owner's and administrator's device 2 votes and the service 1. More than
+half decides:
+
+| Owners and administrators | Total | Needed | Who decides |
+| --- | --- | --- | --- |
+| 1 | 3 | 2 | The owner alone. The service alone decides nothing |
+| 2 | 5 | 3 | Any two of the three |
+| 3 | 7 | 4 | Any two of the people. The service with one of them doesn't |
+| 4 | 9 | 5 | Three of them, or two and the service |
+
+So the service never decides against most of the people, and is needed only where they are split evenly.
+Naming it is the log creator's choice, and it changes what can go wrong (`signer-removal.test.ts`):
+
+| | Default, no service | `sharedPolicy` |
+| --- | --- | --- |
+| One of two is gone for good | Nothing turns final any more | The log goes on, and they can be removed |
+| The service is gone for good | Nothing changes | One owner, or two people who are both there, go on and can name another service |
+| The only owner's only device is lost | Nothing turns final any more | The same ([proposal](SIGNER_REMOVAL.md)) |
+| Who can split it: two devices, and each calls something else final for good | One of two administrators, alone, by signing twice | The same, and the service, alone |
+
+A service that sides with one of two administrators can hold off what the other one does, their own
+removal included, for as long as it does. The service is also what passes statements on, so it can show
+each of two administrators another history and sign both. No device takes back what it called final. Once
+the two signatures meet on a device, it keeps both, counts nothing that signer signed from there on, and names the signer
+(`finality(domain).equivocations`; `onAnchors` tells when statements came). `notaryPolicy` trusts the
+service with more: its key alone decides everything.
 
 ### Weighted signers
 
@@ -387,7 +420,7 @@ Counted in members, the three light signers (three of four) could refuse a fact 
 equivocating light signer accepted on another replica.
 
 - A weight is a positive integer. A weight of 1 is written as the bare key, so each policy has one
-  encoding (`committeePolicy` writes it so). A role holder the policy does not name weighs 1.
+  encoding (`committeePolicy` writes it so). A role holder whom `keys` doesn't name weighs `roleWeight`, or 1.
 - Keys are distinct and weigh at most `MAX_SETTLEMENT_WEIGHT` (2^52) together: weights are JSON
   numbers in the genesis and the authority registers, and the sums stay exact. The verifier's byte
   ABI carries weights and quorums as u64.
@@ -416,7 +449,8 @@ and a log creator who wants it puts that key in the policy.
   administrators, accepting takes both and one alone refuses. If one is gone for good, nothing the
   other writes from then on turns final, and removing the one who is gone doesn't help, because the
   removal needs both too. One who works against the other can refuse their own removal, by a
-  statement that leaves it out. What was final stays final, and writes go on, marked as not final.
+  statement that leaves it out. A service in the policy is such a third
+  ([with or without a service](#with-or-without-a-service)). What was final stays final, and writes go on, marked as not final.
   The same goes for a sole signer whose device is lost: the one that takes its place can't close its
   time. [A proposal](SIGNER_REMOVAL.md) covers both.
 - **Joins.** A principal admitted at `t` is a signer only after `t`. Its earlier facts are refused by

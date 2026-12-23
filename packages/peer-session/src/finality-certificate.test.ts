@@ -8,7 +8,7 @@ import {
   anchorQuorumBinding, certifyDomain, decodeFinalityCertificate, encodeFinalityCertificate, putDecidedSet, putFinalityCertificate, readFinalityCertificate,
   verifyFinalityCertificate, type FinalityCertificate,
 } from './finality-certificate.js'
-import { resolveSettlement, type SettlementPolicy } from './log-anchors.js'
+import { resolveSettlement, sharedPolicy, type SettlementPolicy } from './log-anchors.js'
 import { reconcilePeerSessions } from './log-peer-facts.js'
 import { buildLogGenesis, createLogIdentity, LogSession } from './log-session.js'
 import type { DomainLogGenesis, DomainOptions } from './log-session-types.js'
@@ -154,6 +154,18 @@ describe('finality certificates (chronolog-finality-certificate/v2)', () => {
       const binding = anchorQuorumBinding(resolveSettlement({ ...POLICY, equivocators: other })!)
       await expect(verify({ ...c, segments: [{ ...c.segments[0]!, binding }] })).rejects.toThrow('FINALITY_CERTIFICATE_INVALID:binding')
     }
+  }, 120_000)
+
+  it('binds what a role holder weighs, and decides by it', async () => {
+    const service = createLogIdentity().publicKeyHex, policy = sharedPolicy(service, { slackMs: SLACK, intervalMs: 0 })
+    const { genesis, replica, written } = await finalLog(policy)
+    const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
+    const { notes: { certificate: c } } = await certify(genesis, replica, cas)
+    const verify = async (changed: FinalityCertificate) => verifyFinalityCertificate(changed, await closure(cas, await putFinalityCertificate(cas, changed)))
+    expect(c.segments[0]!.binding).toMatchObject({ policy: { roles: ['owner', 'admin'], roleWeight: 2, keys: [service] } })
+    expect([...(await verify(c)).decided.accepted].sort()).toEqual([...written].sort())
+    const binding = anchorQuorumBinding(resolveSettlement({ slackMs: SLACK, intervalMs: 0, signers: { roles: ['owner', 'admin'], keys: [service] } })!)
+    await expect(verify({ ...c, segments: [{ ...c.segments[0]!, binding }] })).rejects.toThrow('FINALITY_CERTIFICATE_INVALID:binding')
   }, 120_000)
 
   it('makes a page-sequence replay complete through the cut, and refuses one that covers more or less than the accepted facts', async () => {

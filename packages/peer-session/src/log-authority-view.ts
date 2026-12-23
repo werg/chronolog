@@ -328,7 +328,7 @@ export class LogAuthorityView {
    * start where the set changes. `from`: the earliest author time the caller decides; the first
    * segment holds for every earlier one, which says nothing about a time before this view starts.
    */
-  signerSegments(policy: Pick<ResolvedSettlement, 'roles' | 'keys' | 'weights'>, from: number): SignerSegment[] {
+  signerSegments(policy: Pick<ResolvedSettlement, 'roles' | 'keys' | 'weights' | 'roleWeight'>, from: number): SignerSegment[] {
     const { roles, keys } = policy
     if (roles.length === 0) return staticSignerSegments(policy)
     // Who signs for a time is decided by the state before it
@@ -338,7 +338,7 @@ export class LogAuthorityView {
     const setOf = (regs: AuthorityRegisters, at: number): SignerSegment => {
       const out = new Set(keys)
       for (const p of authorityPrincipals(regs)) if (signsAs(genesis, regs, p, roles, at)) out.add(p)
-      return withWeights(Number.NEGATIVE_INFINITY, [...out].sort(), policy.weights)
+      return withWeights(Number.NEGATIVE_INFINITY, [...out].sort(), policy)
     }
     const segments: SignerSegment[] = [setOf(this.#startRegisters(), Number.isFinite(this.startsAtMs) ? this.startsAtMs : 0)]
     for (const [ms, regs] of this.#snapshots()) {

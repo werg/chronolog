@@ -294,7 +294,7 @@ hash, so proving that one id is in a batch takes the whole list.
 `test/fixtures/sequence/headers.json` holds vectors from a separate implementation (`headers.py`).
 
 `DEFAULT_SETTLEMENT` becomes `anchor-quorum` with owners and admins, a majority, and the same
-windows. `notaryPolicy` and `committeePolicy` stay as *constructors* of verifier bindings, so the
+windows. `notaryPolicy`, `sharedPolicy` and `committeePolicy` stay as *constructors* of verifier bindings, so the
 app-facing API keeps its shape.
 
 ### `bft-qc` or `crash-quorum`

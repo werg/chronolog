@@ -19,7 +19,7 @@ at their own level: `finality` and its `signers`, `privacy` and its `content` an
 `presence`. The same holds for the devices (`openApplicationDevice`, `openBrowserDevice`),
 `connectLogApplication`, `connectLogPeer`, `createSessionEffects`, `createBuiltinRuntime`, the
 CAS mirror (`createCasMirrorHandler`, `createCasMirrorClient`, `createBytesStoreCasMirrorStore`),
-`notaryPolicy` and `committeePolicy`, the device checkpoints and their `limits`, and
+`notaryPolicy`, `sharedPolicy` and `committeePolicy`, the device checkpoints and their `limits`, and
 `LogSession.fork`, `LogSession.openBranch` and `app.branch`. A known key holding `undefined` is fine. Each entry's known keys are listed once
 with `optionKeys<T>()` from `@chronolog/canonical`, which fails to compile when the list and the
 type differ. `assertKnownOptions` applies the same check to your own bags.

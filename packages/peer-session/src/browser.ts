@@ -29,7 +29,7 @@ export {
   isSignatureHex,
 } from '@chronolog/protocol/primitives'
 // A page's anchor-quorum finality policies, as `createLog`'s `finality` takes them (docs/FINALITY.md)
-export { DEFAULT_SETTLEMENT, resolveSettlement, notaryPolicy, committeePolicy, type SettlementPolicy, type ResolvedSettlement } from './log-anchors.js'
+export { DEFAULT_SETTLEMENT, resolveSettlement, notaryPolicy, sharedPolicy, committeePolicy, type SettlementPolicy, type ResolvedSettlement } from './log-anchors.js'
 // The policies of a domain on the `settled-sequence` lane. A seat in its committee is the session's, in the worker (`joinCommittee`)
 export { sequencerPolicy, bftPolicy, crashQuorumPolicy, type SequencePolicy } from './settled-sequence.js'
 export {
