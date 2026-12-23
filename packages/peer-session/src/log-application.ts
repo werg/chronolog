@@ -26,7 +26,7 @@ import type { LogSignalBody } from './log-signal-frame.js'
 import { LogPeerMesh, type LogImportCutSource, type LogPeerInfo, type LogPeerLinkConnection, type LogPeersIce, type LogPeersOptions } from './log-peer-mesh.js'
 import { assertProcessProofOptions, captureLogDeriveOptions } from './log-derive-options.js'
 import { ContentAddressedStore, MemoryBytesStore, writeBytesMany, type BytesStore, type BytesStoreEntry } from '@chronolog/records'
-import type { CommandOutcomeRecord, WriteResult, FactAssumption, FactTarget, FoldInterruption } from '@chronolog/kernel'
+import type { CommandOutcomeRecord, WriteResult, FactAssumption, FactTarget, FoldInterruption, TopicsMark } from '@chronolog/kernel'
 import { COMMAND_ID_RE, computeIntentId, getDefaultJetRegistry, isComputeRunner, JetRegistry } from '@chronolog/kernel'
 import { assertKnownOptions, bytesToHex, hexToBytes, optionKeys, perfCount, perfTimeAsync, sha256Sync, utf8 } from '@chronolog/canonical'
 import { canonicalJson, importSigningPrivateKey, LOG_CAPABILITIES, preloadMLDSA65, type JsonValue } from '@chronolog/protocol'
@@ -1345,26 +1345,11 @@ export class LogApplicationSession {
     // A replay can change a topic under the same last operation. Compare
     // immutable values as well as bindings and last writes, without hashing
     // a domain for listeners that only need invalidations.
-    type ObservedTopic = { value: unknown; binding: string | undefined; op: string | null }
-    const observed = new Map<string, Map<string, ObservedTopic>>()
+    const observed = new Map<string, TopicsMark>()
     const observe = (domain: string, changed?: Set<string>) => {
-      const engine = session.getEngine(domain)
-      let previous = observed.get(domain)
-      if (!previous) observed.set(domain, previous = new Map<string, ObservedTopic>())
-      for (const name of previous.keys()) {
-        if (engine.topics.has(name)) continue
-        previous.delete(name)
-        changed?.add(name)
-      }
-      for (const name of engine.topics) {
-        const value = engine.topicIdentity(name)
-        const binding = engine.getBinding(name)
-        const op = engine.getTopicLastOp(name)
-        const last = previous.get(name)
-        if (last && Object.is(last.value, value) && last.binding === binding && last.op === op) continue
-        previous.set(name, { value, binding, op })
-        changed?.add(name)
-      }
+      const engine = session.getEngine(domain), previous = observed.get(domain)
+      if (changed !== undefined) for (const name of previous === undefined ? engine.topics : engine.changedSince(previous)) changed.add(name)
+      observed.set(domain, engine.mark())
     }
     for (const { domain } of options.genesis.domains) observe(domain)
     this.#unsubscribe = session.onChange((domains, source) => {
@@ -1703,11 +1688,11 @@ export class LogApplicationSession {
       stateRoot: snapshot.stateRoot,
       evidence: readEvidenceDigest([...snapshot.domains.values()].map(d => d.evidence)),
     })
-    return { ...view, at, cost, grants: snapshot.authorityGrants ?? {} }
+    return Object.assign(view, { at, cost, grants: snapshot.authorityGrants ?? {} })
   }
 
   #viewOf(snapshot: LogSessionSnapshot, revision: LogRevision): LogReadView {
-    const topics = Object.freeze([...snapshot.topicToDomain.keys()].sort())
+    let topics: readonly string[] | null = null
     const selfHex = this.publicKeyHex
     let released = false
     let events: readonly LogEvent[] | null = null
@@ -1719,16 +1704,16 @@ export class LogApplicationSession {
       authorityRoot: snapshot.authorityRoot,
       bindingsRoot: snapshot.bindingsRoot,
       importedViewRoots: snapshot.importedViewRoots,
-      topics,
+      get topics() { return topics ??= Object.freeze([...new Set([...snapshot.domains.values()].flatMap(d => [...d.states.keys()]))].sort()) },
       topic: <T>(name: string) => {
         if (released) throw new Error('READ_VIEW_RELEASED')
-        const domain = snapshot.topicToDomain.get(name)
+        const domain = snapshot.domainOf(name)
         if (domain === undefined) return undefined
         return snapshot.domains.get(domain)?.states.get(name) as T | undefined
       },
       query: async <T = unknown>(topic: string, input: unknown = null): Promise<T> => {
         if (released) throw new Error('READ_VIEW_RELEASED')
-        const domain = snapshot.topicToDomain.get(topic)
+        const domain = snapshot.domainOf(topic)
         if (domain === undefined) throw new Error(`UNKNOWN_TOPIC:${topic}`)
         return (await this.session.queryAtSnapshot(snapshot, domain, topic, input)) as T
       },
@@ -1739,7 +1724,7 @@ export class LogApplicationSession {
         }
         return Promise.all(requests.map(async ({ topic, input = null }): Promise<LogReadViewQueryResult> => {
           try {
-            const domain = snapshot.topicToDomain.get(topic)
+            const domain = snapshot.domainOf(topic)
             if (domain === undefined) throw Object.assign(new Error(`UNKNOWN_TOPIC:${topic}`), { code: 'UNKNOWN_TOPIC' })
             const value = await this.session.queryAtSnapshot(snapshot, domain, topic, input)
             return { ok: true, value }
@@ -1754,13 +1739,13 @@ export class LogApplicationSession {
       },
       topicLastOpId: (topic: string): string | null => {
         if (released) throw new Error('READ_VIEW_RELEASED')
-        const domain = snapshot.topicToDomain.get(topic)
+        const domain = snapshot.domainOf(topic)
         if (domain === undefined) throw new Error(`UNKNOWN_TOPIC:${topic}`)
-        return snapshot.domains.get(domain)?.lastOps.get(topic) ?? null
+        return snapshot.domains.get(domain)?.foldHeads.topics.get(topic) ?? null
       },
       topicStateRoot: (topic: string): string | null => {
         if (released) throw new Error('READ_VIEW_RELEASED')
-        const domain = snapshot.topicToDomain.get(topic)
+        const domain = snapshot.domainOf(topic)
         if (domain === undefined) throw new Error(`UNKNOWN_TOPIC:${topic}`)
         return snapshot.domains.get(domain)?.topicRoots.get(topic) ?? null
       },
@@ -5558,11 +5543,6 @@ export class LogApplicationSession {
     const promotedFactIds = new Set<string>()
     let closed = false
     const unsubChild = child.onChange(() => { if (!closed) history.notify() })
-    const snapshotStates = (): Record<string, unknown> => {
-      const states: Record<string, unknown> = {}
-      for (const t of child.session.getEngine(domain).topics) states[t] = child.topic(t)
-      return states
-    }
     const collectSharedEntries = (): readonly LogBranchEntry[] => {
       const out: LogBranchEntry[] = []
       const seen = new Set<string>()
@@ -5626,7 +5606,7 @@ export class LogApplicationSession {
           pending.push(branchEntry(submission, { factId: op.id, outcomes }))
           history.notify()
         }
-        return { factId: op.id, accepted, outcomes, states: snapshotStates() }
+        return { factId: op.id, accepted, outcomes, states: Object.fromEntries(parts.map(p => [p.topic, child.topic(p.topic)])) }
       },
       write: branchWrite(submission => branch.submit(submission)),
       query: (topic, input) => child.query(topic, input),

@@ -1,4 +1,4 @@
-import { TopicState, registerTopicMirror } from '@chronolog/kernel'
+import { TopicState, lazyRecord, topicView } from '@chronolog/kernel'
 /**
  * Pinned programs for the domain fold: a topic's on-log `bind` register names a content-addressed
  * ES module (QuickJS, with `chronolog:sqlite`, `chronolog:wasm`, `chronolog:cas` builtins and the
@@ -44,6 +44,8 @@ export interface ProgramReadContext {
 }
 
 export interface ProgramQueryOptions extends ProgramReadContext {
+  /** The topic asked, whose state is `state`. */
+  readonly topic: string
   /** The results the queried topic keeps, for `ctx.results()`. */
   readonly results: readonly WriteResult[]
   readonly maxFuel?: number
@@ -207,28 +209,35 @@ export function createModuleProgram(binding: BindRegister, options: ModuleProgra
     : new ProgramRejectedError('vm:module_rejected', `interpreter ${binding.interpreter} (${binding.interpreterRef || 'unresolved'}) does not run here`)
   const maxMemoryBytes = options.maxMemoryBytes ?? PROGRAM_MAX_MEMORY_BYTES
   const builtins = Object.keys(binding.builtins).length > 0 ? binding.builtins : DEFAULT_PROGRAM_BUILTINS
-  const topicBindings = (programs: ReadonlyMap<string, string>) => {
-    if (options.bindingOf === undefined) return undefined
-    const out: Record<string, { module: string; export: string; config?: JsonValue; imports?: Readonly<Record<string, string>> }> = {}
-    const selfImportsJson = JSON.stringify(binding.imports)
-    for (const [topic, hash] of programs) {
-      const b = options.bindingOf(hash, binding.domain)
-      if (b === undefined) continue
-      const sameImports = b.imports === binding.imports || JSON.stringify(b.imports) === selfImportsJson
-      out[topic] = {
-        module: b.module,
-        export: b.exportName,
-        ...(b.config !== undefined ? { config: b.config as JsonValue } : {}),
-        ...(!sameImports ? { imports: b.imports } : {}),
-      }
+  const selfImportsJson = JSON.stringify(binding.imports)
+  type Nested = NonNullable<ReducerInvocationInput['topicBindings']>[string]
+  /** What a nested read of a topic runs, one object for each program: a worker is sent it once. */
+  const nestedOf = new Map<string, Nested>()
+  const nested = (hash: string): Nested | undefined => {
+    const known = nestedOf.get(hash)
+    if (known !== undefined) return known
+    const b = options.bindingOf?.(hash, binding.domain)
+    if (b === undefined) return undefined
+    const made: Nested = {
+      module: b.module,
+      export: b.exportName,
+      ...(b.config !== undefined ? { config: b.config as JsonValue } : {}),
+      ...(b.imports !== binding.imports && JSON.stringify(b.imports) !== selfImportsJson ? { imports: b.imports } : {}),
     }
-    return out
+    nestedOf.set(hash, made)
+    return made
   }
+  const programAt = (programs: ReadonlyMap<string, string>, topic: string): Nested | undefined => {
+    const hash = programs.get(topic)
+    return hash === undefined ? undefined : nested(hash)
+  }
+  const topicBindings = (programs: ReadonlyMap<string, string>): ReducerInvocationInput['topicBindings'] => options.bindingOf === undefined ? undefined
+    : lazyRecord({ has: topic => programAt(programs, topic) !== undefined, names: () => programs.keys(), get: topic => programAt(programs, topic)! })
   // One host per binding: its answers serve every fold of it (re-runs, later parts, candidates)
   const derive = options.deriveHost?.(binding)
   // One invocation shape for writes and reads: only the method, its input and `tx` differ
   const base = ({ label, topics, topicPrograms, authorityGrants, declaredCapabilities, foldHeads }: ProgramReadContext) => {
-    const nested = topicBindings(topicPrograms)
+    const bindings = topicBindings(topicPrograms)
     return {
       // A module that imports `chronolog:derive` loads for reads too
       ...(derive !== undefined ? { derive } : {}),
@@ -251,7 +260,7 @@ export function createModuleProgram(binding: BindRegister, options: ModuleProgra
       casPartition: partitionOf(label),
       maxMemoryBytes,
       reportUsage: true,
-      ...(nested !== undefined ? { topicBindings: nested } : {}),
+      ...(bindings !== undefined ? { topicBindings: bindings } : {}),
       ...(authorityGrants !== undefined ? { authorityGrants } : {}),
       ...(declaredCapabilities !== undefined && declaredCapabilities.length > 0 ? { declaredCapabilities } : {}),
     }
@@ -354,6 +363,7 @@ export function createModuleProgram(binding: BindRegister, options: ModuleProgra
       const res = await options.sandbox.invoke({
         ...base(queryOptions),
         method: 'query',
+        stateTopic: queryOptions.topic,
         results: queryOptions.results as unknown as JsonValue,
         state: (state ?? null) as JsonValue,
         payload: (input ?? null) as JsonValue,
@@ -423,17 +433,13 @@ export function programLabel(binding: Pick<BindRegister, 'topic' | 'programHash'
 }
 
 
-/** A pinned query gets private copies on first access, including nested reads.
- * Enumerating names alone does not materialize any topic payloads. */
-export function queryTopics(states: ReadonlyMap<string, unknown>): Record<string, unknown> {
-  const topics: Record<string, unknown> = {}
-  for (const name of states.keys()) {
-    if (states instanceof TopicState) registerTopicMirror(topics, name, states.raw(name))
-    Object.defineProperty(topics, name, { enumerable: true, configurable: true, get() {
-      const value = states.get(name)
-      Object.defineProperty(topics, name, { enumerable: true, configurable: true, writable: true, value })
-      return value
-    } })
-  }
-  return topics
+/** A pinned state's topics as a query reads them, `note` told each. */
+export function queryTopics(states: ReadonlyMap<string, unknown>, note?: (name: string) => void): Readonly<Record<string, unknown>> {
+  return topicView({
+    size: states.size,
+    has: name => states.has(name),
+    names: () => states.keys(),
+    raw: name => states instanceof TopicState ? states.raw(name) : states.get(name),
+    ...(note === undefined ? {} : { note }),
+  }, (_, name) => states.get(name))
 }

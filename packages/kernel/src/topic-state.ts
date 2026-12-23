@@ -2,6 +2,7 @@ import { bytesToHex, concatBytes, sha256Sync } from '@chronolog/canonical'
 import { ProllyMemoryTree, type ProllyEntry } from '@chronolog/prolly'
 import { encodeKernelCbor, hasNoEncoding } from './cbor-helper.js'
 import { mapText } from './recordable-text.js'
+import { SharedMap, SharedSet } from './shared-map.js'
 
 // Only local fold caches can supply these references. They never cross a
 // checkpoint, reducer or wire boundary. Cloned cuts share a single load.
@@ -44,69 +45,30 @@ export function topicDigest(value: unknown): string {
   return bytesToHex(sha256Sync(bytes))
 }
 
-// Reducer hosts can mirror immutable values without invoking the isolation
-// getter, which would both copy the value and count a read the VM never made.
-const mirrors = new WeakMap<object, Map<string, unknown>>()
-export function registerTopicMirror(record: object, key: string, value: unknown): void {
-  let index = mirrors.get(record)
-  if (!index) mirrors.set(record, index = new Map<string, unknown>())
-  index.set(key, value)
-}
-export function topicMirror(record: object): ReadonlyMap<string, unknown> | undefined {
-  return mirrors.get(record)
-}
-
-// Keys are append-only for the lifetime of a fold. A cut shares the index
-// and pages. Updating a value copies one page, adding a key copies the index.
-const WIDTH = 64
+/** Every topic's state by name. A copy shares them all (`SharedMap`), and a change reaches only the one it is made in. */
 export class TopicState implements ReadonlyMap<string, unknown> {
-  #index = new Map<string, number>()
-  #pages: unknown[][] = []
-  #owned = new Set<number>()
-  #sharedIndex = false
+  #values = new SharedMap<unknown>()
   #copy = false
 
   snapshot(copyValues = false): TopicState {
     const cut = new TopicState()
-    cut.#index = this.#index
-    cut.#sharedIndex = this.#sharedIndex = true
-    cut.#pages = this.#pages.slice()
+    cut.#values = this.#values.copy()
     cut.#copy = copyValues
-    this.#owned.clear()
     return cut
   }
 
-  set(key: string, value: unknown): void {
-    let i = this.#index.get(key)
-    if (i === undefined) {
-      if (this.#sharedIndex) {
-        this.#index = new Map(this.#index)
-        this.#sharedIndex = false
-      }
-      i = this.#index.size
-      this.#index.set(key, i)
-    }
-    const p = Math.floor(i / WIDTH)
-    if (!this.#owned.has(p)) {
-      this.#pages[p] = this.#pages[p]?.slice() ?? []
-      this.#owned.add(p)
-    }
-    this.#pages[p]![i % WIDTH] = value
-  }
-
-  get size(): number { return this.#index.size }
-  has(key: string): boolean { return this.#index.has(key) }
-  raw(key: string): unknown {
-    const i = this.#index.get(key)
-    if (i === undefined) return undefined
-    return this.#pages[Math.floor(i / WIDTH)]![i % WIDTH]
-  }
+  set(key: string, value: unknown): void { this.#values.set(key, value) }
+  get size(): number { return this.#values.size }
+  has(key: string): boolean { return this.#values.has(key) }
+  raw(key: string): unknown { return this.#values.get(key) }
   get(key: string): unknown {
     const raw = this.raw(key)
     const value = raw instanceof TopicPage ? raw.read() : raw
     return this.#copy ? structuredClone(value) : value
   }
-  keys() { return this.#index.keys() }
+  keys() { return this.#values.keys() }
+  /** The topics whose value is another one than `then`, those one of the two lacks included. */
+  changedSince(then: TopicState): Generator<string, undefined> { return this.#values.changedSince(then.#values) }
   *values() { for (const key of this.keys()) yield this.get(key); return undefined }
   *entries() { for (const key of this.keys()) yield [key, this.get(key)] as [string, unknown]; return undefined }
   [Symbol.iterator]() { return this.entries() }
@@ -119,19 +81,19 @@ export class TopicState implements ReadonlyMap<string, unknown> {
 // update. Fixed-size value digests keep large payloads out of branch updates.
 export class FoldCommitment {
   #tree?: ProllyMemoryTree
-  #topics = new Set<string>()
-  #authors = new Set<string>()
-  #imports = new Set<string>()
-  #topicHashes = new Map<string, string>()
+  #topics = new SharedSet()
+  #authors = new SharedSet()
+  #imports = new SharedSet()
+  #topicHashes = new SharedMap<string>()
 
   clone(): FoldCommitment {
     const next = new FoldCommitment()
     if (this.#tree) {
       next.#tree = this.#tree
-      next.#topics = new Set(this.#topics)
-      next.#authors = new Set(this.#authors)
-      next.#imports = new Set(this.#imports)
-      next.#topicHashes = new Map(this.#topicHashes)
+      next.#topics = this.#topics.copy()
+      next.#authors = this.#authors.copy()
+      next.#imports = this.#imports.copy()
+      next.#topicHashes = this.#topicHashes.copy()
     }
     return next
   }
@@ -140,6 +102,7 @@ export class FoldCommitment {
   author(id: string): void { if (this.#tree) this.#authors.add(id) }
   imported(id: string): void { if (this.#tree) this.#imports.add(id) }
   topicHash(name: string): string | null { return this.#topicHashes.get(name) ?? null }
+  topicHashes(): SharedMap<string> { return this.#topicHashes.copy() }
 
   root(topics: ReadonlySet<string>, entry: (topic: string) => unknown,
     authors: ReadonlyMap<string, { opId: string; authorTimestampMs: number }>, imported: ReadonlySet<string>): string {

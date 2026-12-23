@@ -489,7 +489,7 @@ export async function projectFolded(folded: Folded, projection: PageObservationP
   if (program === undefined) throw new Error(`PAGE_OBSERVATION_TOPIC_NOT_QUERYABLE:${p.topic}`)
   const states = engine.topicStates(true)
   const value = await program.query(states.get(p.topic), p.input, {
-    topics: queryTopics(states), topicPrograms: new Map(engine.topicPrograms()), label: engine.label,
+    topic: p.topic, topics: queryTopics(states), topicPrograms: engine.topicPrograms(), label: engine.label,
     authorityGrants: view.grants(Number.MAX_SAFE_INTEGER), declaredCapabilities: view.declaredCapabilities(Number.MAX_SAFE_INTEGER), foldHeads: engine.foldHeads(), results: engine.getTopicResults(p.topic),
   })
   return { present: true, value: normalizeJsonValue(value ?? null) }

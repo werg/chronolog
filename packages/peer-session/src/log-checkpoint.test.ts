@@ -252,6 +252,8 @@ describe('checkpoints: a reader starts from the newest trusted checkpoint, not f
       const reader = await open(writer)
       expect(reader.session.checkpointBaseOf('app')).toBeDefined()
       registration.mockRestore()
+      // Its bindings were never brought to the log's, as after a restore
+      reader.session.getEngine('app').broughtTo = undefined
       await reader.simulate({updates:[{topic:'counter',command:'inc',input:{}}]})
       const op = await reader.write('counter', 'inc', {})
       await settle(reader)

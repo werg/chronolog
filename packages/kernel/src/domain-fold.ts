@@ -1,4 +1,6 @@
-import { FoldCommitment, TopicState, TopicPage, TopicPageMiss, topicDigest, registerTopicMirror } from './topic-state.js'
+import { SharedMap, SharedSet } from './shared-map.js'
+import { FoldCommitment, TopicState, TopicPage, TopicPageMiss, topicDigest } from './topic-state.js'
+import { topicView } from './topic-view.js'
 import { bytesToHex, CanonicalError, principalIdOfKeyHex } from '@chronolog/canonical'
 import { encodeKernelCbor } from './cbor-helper.js'
 import { mapText, recordableText, TextKeysMergedError } from './recordable-text.js'
@@ -622,6 +624,14 @@ export interface DomainFoldState {
 }
 
 const resultDigests = new WeakMap<WriteResult, string>()
+
+/** A domain's topics at some point (`DomainFoldEngine.mark`). */
+export interface TopicsMark {
+  readonly states: TopicState
+  readonly programs: SharedMap<string>
+  readonly lastOps: SharedMap<string>
+}
+
 /** One digest over a topic's results: each is hashed once, however often the list moves on. */
 function resultsDigest(results: readonly WriteResult[]): string {
   return topicDigest(results.map(r => {
@@ -644,36 +654,37 @@ export class DomainFoldEngine {
   /** The log's fork family root (`familyRootOf` its genesis), when known: family facts of another family are refused. */
   readonly familyRootLogId: string | undefined
   readonly #programs = new Map<string, DomainProgram>()
-  readonly #bindings = new Map<string, string>() // topic -> programHash
+  #bindings = new SharedMap<string>() // topic -> programHash
   /**
    * When each topic was first bound on-log (author time; `setBoundSince`): a command dated before it
    * finds the topic unbound (`TOPIC_UNBOUND_AT_TIME`), whatever binding this engine holds now and
    * whether or not the fold has reached the binding. Configuration from the log's authority, like
    * the bindings: not part of the state.
    */
-  readonly #boundSince = new Map<string, number>()
+  #boundSince = new SharedMap<number>()
+  /** What the caller last brought the bindings to, as it noted it; a copy of this engine stands there too. */
+  broughtTo: unknown = undefined
   #state = new TopicState()
   #commitment = new FoldCommitment()
-  readonly #results = new Map<string, readonly WriteResult[]>() // topic -> its newest results
+  #results = new SharedMap<readonly WriteResult[]>() // topic -> its newest results
   readonly #outcomes = new Map<string, CommandOutcomeRecord>() // `${factId}:${partIdx}` -> outcome
   #under: DomainFoldEngine | null = null // where the outcomes this one lacks are (`#copy`)
-  readonly #lastOps = new Map<string, string>() // topic -> fact id of its last accepted write
-  readonly #authorLastOps = new Map<string, DomainAuthorHead>() // principal id hex -> its last accepted write
-  readonly #imported = new Set<string>() // ids of the family facts folded as imports (`DomainFoldState.imported`)
-  readonly #heads: DomainFoldHeads = { topics: this.#lastOps, authors: this.#authorLastOps, known: true }
+  #lastOps = new SharedMap<string>() // topic -> fact id of its last accepted write
+  #authorLastOps = new SharedMap<DomainAuthorHead>() // principal id hex -> its last accepted write
+  #imported = new SharedSet() // ids of the family facts folded as imports (`DomainFoldState.imported`)
   readonly #costSchedule: CostSchedule
 
   constructor(options: {
     readonly domain: string
     readonly label: FactLabel
-    readonly topics: readonly string[]
+    readonly topics: Iterable<string>
     readonly logId: string
     readonly familyRootLogId?: string
     readonly costSchedule?: CostSchedule
   }) {
     this.domain = options.domain
     this.label = options.label
-    this.topics = new Set(options.topics)
+    this.topics = new SharedSet(options.topics)
     this.logId = options.logId
     this.familyRootLogId = options.familyRootLogId
     this.#costSchedule = options.costSchedule ?? DEFAULT_COST_SCHEDULE
@@ -686,7 +697,7 @@ export class DomainFoldEngine {
   bindInitial(topic: string, programHash: string, initialState: unknown = {}): void {
     this.#results.delete(topic)
     this.#left.clear()
-    if (!this.topics.has(topic)) (this.topics as Set<string>).add(topic)
+    if (!this.topics.has(topic)) (this.topics as SharedSet).add(topic)
     this.#commitment.topic(topic)
     this.#bindings.set(topic, programHash)
     this.#state.set(topic, initialState instanceof TopicPage ? initialState : structuredClone(initialState))
@@ -709,7 +720,7 @@ export class DomainFoldEngine {
    */
   rebind(topic: string, programHash: string, initialState: unknown = {}): void {
     if (this.#bindings.get(topic) !== programHash) this.#left.clear()
-    if (!this.topics.has(topic)) (this.topics as Set<string>).add(topic)
+    if (!this.topics.has(topic)) (this.topics as SharedSet).add(topic)
     this.#commitment.topic(topic)
     this.#bindings.set(topic, programHash)
     if (!this.#state.has(topic)) this.#state.set(topic, structuredClone(initialState))
@@ -726,7 +737,7 @@ export class DomainFoldEngine {
   }
 
   /** Every topic's state, by name (shared values: callers must not change them). */
-  topicStates(copyValues = false): ReadonlyMap<string, unknown> {
+  topicStates(copyValues = false): TopicState {
     return this.#state.snapshot(copyValues)
   }
 
@@ -747,13 +758,21 @@ export class DomainFoldEngine {
     return this.#boundSince.get(topic)
   }
 
-  /** The program hash each bound topic runs (shared map: callers must not change it), as a write's `ctx.topicPrograms()` sees it. */
-  topicPrograms(): ReadonlyMap<string, string> {
-    return this.#bindings
+  /** The program hash each bound topic runs, as a write's `ctx.topicPrograms()` sees it: as it is now, the caller's own. */
+  topicPrograms(): SharedMap<string> {
+    return this.#bindings.copy()
   }
 
-  /** A change token for subscribers. Comparing it never reads the page. */
-  topicIdentity(topic: string): unknown { return this.#state.raw(topic) }
+  /** The topics whose names begin with `prefix`, in order. */
+  topicsWith(prefix: string): Iterable<string> { return (this.topics as SharedSet).with(prefix) }
+
+  /** The topics as they are now, for `changedSince`. */
+  mark(): TopicsMark { return { states: this.#state.snapshot(), programs: this.#bindings.copy(), lastOps: this.#lastOps.copy() } }
+
+  /** The topics whose state, program or last write is another one than at `mark`, whatever else there is. Never reads a page. */
+  changedSince(mark: TopicsMark): Set<string> {
+    return new Set([...this.#state.changedSince(mark.states), ...this.#bindings.changedSince(mark.programs), ...this.#lastOps.changedSince(mark.lastOps)])
+  }
 
   async hydrateTopics(names: Iterable<string> = this.topics): Promise<void> {
     const pending = new Set<TopicPage>()
@@ -780,12 +799,17 @@ export class DomainFoldEngine {
     return this.#commitment.topicHash(topic)
   }
 
+  /** `getTopicStateRoot` of every topic. */
+  topicStateRoots(): ReadonlyMap<string, string> {
+    this.computeStateRoot()
+    return this.#commitment.topicHashes()
+  }
+
   /**
-   * The topic and author heads, live (shared maps: callers must not change them, and copy them to
-   * keep a point in time). Facts change them only when a fact commits.
+   * The topic and author heads as they are now. Facts change them only when a fact commits.
    */
   foldHeads(): DomainFoldHeads {
-    return this.#heads
+    return { topics: this.#lastOps.copy(), authors: this.#authorLastOps.copy(), known: true }
   }
 
   getOutcome(factId: string, partIndex: number): CommandOutcomeRecord | undefined {
@@ -802,7 +826,7 @@ export class DomainFoldEngine {
 
   /** Every topic's results (`getTopicResults`), by name. */
   topicResults(): ReadonlyMap<string, readonly WriteResult[]> {
-    return new Map(this.#results)
+    return this.#results.copy()
   }
 
   listOutcomes(): readonly CommandOutcomeRecord[] {
@@ -816,14 +840,13 @@ export class DomainFoldEngine {
    */
   exportState(localPages = false): DomainFoldState {
     const topics: Array<readonly [string, string | null, unknown]> = []
-    for (const topic of [...this.topics].sort()) topics.push([topic, this.#bindings.get(topic) ?? null, (localPages ? this.#state.raw(topic) : this.#state.get(topic)) ?? null])
-    const byKey = ([a]: readonly [string, string], [b]: readonly [string, string]) => (a < b ? -1 : a > b ? 1 : 0)
+    for (const topic of this.topics) topics.push([topic, this.#bindings.get(topic) ?? null, (localPages ? this.#state.raw(topic) : this.#state.get(topic)) ?? null])
     return {
       topics,
-      lastOps: [...this.#lastOps].sort(byKey),
+      lastOps: [...this.#lastOps],
       authorLastOps: this.#authorHeadEntries(),
-      ...(this.#imported.size > 0 ? { imported: [...this.#imported].sort() } : {}),
-      ...(this.#results.size > 0 ? { results: [...this.#results].sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0)) } : {}),
+      ...(this.#imported.size > 0 ? { imported: [...this.#imported] } : {}),
+      ...(this.#results.size > 0 ? { results: [...this.#results] } : {}),
     }
   }
 
@@ -833,10 +856,7 @@ export class DomainFoldEngine {
   }
 
   #authorHeadEntries(): (readonly [string, string, number])[] {
-    return [...this.#authorLastOps.keys()].sort().map(a => {
-      const h = this.#authorLastOps.get(a)!
-      return [a, h.opId, h.authorTimestampMs] as const
-    })
+    return Array.from(this.#authorLastOps, ([a, h]) => [a, h.opId, h.authorTimestampMs] as const)
   }
 
   /**
@@ -869,7 +889,7 @@ export class DomainFoldEngine {
       this.#authorLastOps.set(principal, { opId, authorTimestampMs })
     }
     for (const [topic, binding, value] of state.topics) {
-      if (!this.topics.has(topic)) (this.topics as Set<string>).add(topic)
+      if (!this.topics.has(topic)) (this.topics as SharedSet).add(topic)
       if (binding !== null) this.#bindings.set(topic, binding)
       this.#state.set(topic, value instanceof TopicPage ? value : structuredClone(value))
     }
@@ -970,7 +990,7 @@ export class DomainFoldEngine {
   readonly #jobs: FoldJob[] = []
   #ahead: DomainFoldEngine | null = null
   /** Who wrote each key last, of the facts folded since the last time nothing was folding. */
-  readonly #versions = new Map<string, FactRun>()
+  #versions = new SharedMap<FactRun>()
   #active = 0
 
   #stands(run: FactRun): boolean {
@@ -1390,6 +1410,15 @@ export class DomainFoldEngine {
           })
 
           updates ??= writing.parts.flatMap(p => p.kind === 'command' ? [{ topic: p.topic, command: p.command, input: p.input }] : [])
+          /** Notes what the program reads from a copy made now: a key written since is of another state than what it reads next. */
+          const notesOfCut = (): ((key: string) => void) => {
+            if (!noted) return note
+            const versions = this.#versions.copy()
+            return key => {
+              note(key)
+              if ((this.#versions.get(key) ?? null) !== (versions.get(key) ?? null)) run.reads.set(key, TORN)
+            }
+          }
           const ctx: DomainFoldContext = {
             beforeWork,
             author: writing.author,
@@ -1418,37 +1447,30 @@ export class DomainFoldEngine {
             },
             foldHeads: () => {
               const heads = this.foldHeads()
-              return noted ? {
+              if (!noted) return heads
+              const noteCut = notesOfCut()
+              return {
                 known: heads.known,
-                topics: new NotedMap(heads.topics, t => note(t === null ? HEADS : headKey(t))),
-                authors: new NotedMap(heads.authors, a => note(a === null ? HEADS : authorKey(a))),
-              } : heads
+                topics: new NotedMap(heads.topics, t => noteCut(t === null ? HEADS : headKey(t))),
+                authors: new NotedMap(heads.authors, a => noteCut(a === null ? HEADS : authorKey(a))),
+              }
             },
             topicPrograms: () => {
-              if (stagedBindings.size === 0) return this.#bindings
-              const merged = new Map(this.#bindings)
+              const merged = this.#bindings.copy()
               for (const [t, h] of stagedBindings) merged.set(t, h)
               return merged
             },
             readableTopics: () => {
-              const out: Record<string, unknown> = {}
-              const versionOf = (key: string) => this.#versions.get(key) ?? null
-              for (const t of stagedDynamicTopics.size ? [...this.topics, ...stagedDynamicTopics] : this.topics) {
-                const raw = stagedState.has(t) ? stagedState.get(t) : this.#state.raw(t)
-                if (!noted) registerTopicMirror(out, t, raw)
-                // Capture the immutable version now. Copy it once, only when
-                // accessed. Enumeration for serialization reads every value.
-                const version = versionOf(t)
-                Object.defineProperty(out, t, { enumerable: true, configurable: true, get() {
-                  note(t)
-                  // Another write of it since: this value and what it reads next are of two states
-                  if (noted && versionOf(t) !== version) run.reads.set(t, TORN)
-                  const copy = cloneTopicState(raw instanceof TopicPage ? raw.read() : raw)
-                  Object.defineProperty(out, t, { value: copy, enumerable: true, configurable: true, writable: true })
-                  return copy
-                } })
-              }
-              return out
+              // As it is now, whatever commits while the program runs
+              const states = this.#state.snapshot(), names = (this.topics as SharedSet).copy()
+              const has = (t: string) => stagedState.has(t) || states.has(t) || names.has(t)
+              return topicView({
+                has,
+                get size() { let n = names.size; for (const t of stagedDynamicTopics) if (!names.has(t)) n++; return n },
+                names: () => { const all = names.copy(); for (const t of stagedDynamicTopics) all.add(t); return all },
+                raw: t => stagedState.has(t) ? stagedState.get(t) : states.raw(t),
+                note: notesOfCut(),
+              }, value => cloneTopicState(value instanceof TopicPage ? value.read() : value))
             },
             can: (action, resource, pHex) =>
               row.authority.can(pHex ?? authorHex, action, resource, row.authorityPosition),
@@ -1630,7 +1652,7 @@ export class DomainFoldEngine {
           run.writes = [...stagedState.keys(), ...(written.length > 0 ? [...written.map(headKey), authorKey(authorPrincipalIdHex), HEADS] : [])]
           run.commit = into => {
             // Commit all staged dynamic topics, topic states and bindings atomically
-            for (const t of stagedDynamicTopics) (into.topics as Set<string>).add(t)
+            for (const t of stagedDynamicTopics) (into.topics as SharedSet).add(t)
             for (const [t, nextVal] of stagedState) into.#state.set(t, nextVal)
             for (const { topic, keep, record } of stagedResults) into.#results.set(topic, [...into.getTopicResults(topic), record].slice(-keep))
             for (const [t, nextHash] of stagedBindings) into.#bindings.set(t, nextHash)
@@ -1695,29 +1717,30 @@ export class DomainFoldEngine {
     return copy
   }
 
-  /** A copy that reads earlier outcomes from this engine: as cheap as the domain has topics and authors. */
+  /** A copy that reads earlier outcomes from this engine. It costs the same however many topics and authors there are. */
   #copy(): DomainFoldEngine {
     const copy = new DomainFoldEngine({
       domain: this.domain,
       label: this.label,
-      topics: [...this.topics],
+      topics: this.topics,
       logId: this.logId,
       ...(this.familyRootLogId !== undefined ? { familyRootLogId: this.familyRootLogId } : {}),
       costSchedule: this.#costSchedule,
     })
     for (const [hash, prog] of this.#programs) copy.#programs.set(hash, prog)
-    for (const [topic, hash] of this.#bindings) copy.#bindings.set(topic, hash)
-    for (const [topic, ms] of this.#boundSince) copy.#boundSince.set(topic, ms)
+    copy.#bindings = this.#bindings.copy()
+    copy.#boundSince = this.#boundSince.copy()
     copy.#state = this.#state.snapshot()
+    copy.broughtTo = this.broughtTo
     copy.#commitment = this.#commitment.clone()
     copy.#under = this
     copy.#missing = this.#missing
     copy.#keeps = this.#keeps
-    for (const [topic, results] of this.#results) copy.#results.set(topic, results)
-    for (const [key, run] of this.#versions) copy.#versions.set(key, run)
-    for (const [topic, factId] of this.#lastOps) copy.#lastOps.set(topic, factId)
-    for (const [author, head] of this.#authorLastOps) copy.#authorLastOps.set(author, head)
-    for (const id of this.#imported) copy.#imported.add(id)
+    copy.#results = this.#results.copy()
+    copy.#versions = this.#versions.copy()
+    copy.#lastOps = this.#lastOps.copy()
+    copy.#authorLastOps = this.#authorLastOps.copy()
+    copy.#imported = this.#imported.copy()
     return copy
   }
 }

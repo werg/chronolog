@@ -4,7 +4,7 @@ import { QuickJsSandbox } from '@chronolog/materializer'
 import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
 import { describe, expect, it } from 'vitest'
 import { FoldPages } from './log-fold-pages.js'
-import { LOG_FOLD_SNAPSHOT_FORMAT, type LogFoldSnapshot, type FoldWrite } from './log-session-fold-snapshot.js'
+import { LOG_FOLD_SNAPSHOT_FORMAT, type KeptTopic, type LogFoldSnapshot, type FoldWrite } from './log-session-fold-snapshot.js'
 import { createAuthorityFact } from './datalog-authority.js'
 import { LogApplicationSession } from './log-application.js'
 import { notaryPolicy } from './log-anchors.js'
@@ -216,9 +216,10 @@ describe('a device keeps its own fold across reopen', () => {
     await whole.close()
 
     // A kept fold whose state was altered in storage is not used
-    const record = decodeKernelCbor((await store.get(keptKey))!) as { settled: { state: { topics: [string, string | null, { n: number }][] } } }
-    record.settled.state.topics[0]![2] = { n: 1_000 }
-    await store.put(keptKey, encodeKernelCbor(record))
+    const record = decodeKernelCbor((await store.get(keptKey))!) as { settled: { topics: string[] } }
+    const rowsKey = keys.find(k => k.endsWith(`/${record.settled.topics[0]!}`))!, rows = decodeKernelCbor((await store.get(rowsKey))!) as unknown[][]
+    rows[0]![2] = 'f'.repeat(64)
+    await store.put(rowsKey, encodeKernelCbor(rows))
     const damagedBefore = reduces()
     const repaired = await open(store)
     expect(reduces() - damagedBefore).toBe(FACTS)
@@ -235,8 +236,8 @@ describe('a device keeps its own fold across reopen', () => {
     await settle(app)
     await app.close()
     const keptKey = (await store.keys()).find(k => k.endsWith('/fs/app'))!
-    const record = decodeKernelCbor((await store.get(keptKey))!) as { settled: { state: { lastOps: [string, string][] } } }
-    record.settled.state.lastOps[0]![1] = 'f'.repeat(64)
+    const record = decodeKernelCbor((await store.get(keptKey))!) as { settled: { authors: string[] } }
+    record.settled.authors = []
     await store.put(keptKey, encodeKernelCbor(record))
 
     const before = reduces()
@@ -267,8 +268,9 @@ describe('a device keeps its own fold across reopen', () => {
     store.putMany = entries => { writes.push(entries.length); return putMany(entries) }
     await pages.stage(cut(1))(store, 'head')
     await pages.stage(cut(2))(store, 'head')
-    expect(writes).toEqual([2, 1])
-    expect(await store.keys('fold-pages/')).toHaveLength(2)
+    // The two values and the page with their rows; then the one that changed, and that page
+    expect(writes).toEqual([3, 2])
+    expect(await store.keys('fold-pages/')).toHaveLength(3)
     const previous = (await store.get('head'))!
     store.put = (key, bytes) => key === 'head' ? Promise.reject(new Error('interrupted')) : put(key, bytes)
     await expect(pages.stage(cut(3))(store, 'head')).rejects.toThrow('interrupted')
@@ -276,7 +278,8 @@ describe('a device keeps its own fold across reopen', () => {
     const manifest = decodeKernelCbor(previous) as LogFoldSnapshot
     const reopened = new FoldPages('log', 'app')
     expect(await reopened.read(store, manifest.settled)).toEqual(cut(2).settled)
-    const key = 'fold-pages/log/app/' + manifest.settled.state.topics[0]![2]
+    const rows = decodeKernelCbor((await store.get('fold-pages/log/app/' + manifest.settled.topics[0]!))!) as KeptTopic[]
+    const key = 'fold-pages/log/app/' + rows[0]![2]
     const cold = await reopened.read(store, manifest.settled, new Set())
     const engine = new DomainFoldEngine({ domain:'app', label:'public', topics:['a','b'], logId:'log' })
     engine.importState(cold!.state)
@@ -285,6 +288,28 @@ describe('a device keeps its own fold across reopen', () => {
     await engine.hydrateTopics(['b'])
     expect(engine.getTopicState('b')).toEqual(untouched)
     expect(await reopened.read(store, manifest.settled)).toBeNull()
+  })
+
+  it('writes the changed topic and the page of its row alone, however many topics there are', async () => {
+    for (const many of [100, 10_000]) {
+      const store = new MemoryBytesStore(), pages = new FoldPages('log', 'app')
+      const values = Array.from({ length: many }, (_, i) => ({ i })), names = values.map((_, i) => `account/${String(i).padStart(6, '0')}`)
+      const cut = (count: number): LogFoldSnapshot<FoldWrite> => ({
+        format: LOG_FOLD_SNAPSHOT_FORMAT, logId: 'log', domain: 'app',
+        settled: { count, digest: String(count), outcomes: [], state: {
+          topics: names.map((name, i) => [name, 'p', values[i]] as const), lastOps: names.map((name, i) => [name, String(i)] as const), authorLastOps: [],
+        } },
+      })
+      await pages.stage(cut(1))(store, 'head')
+      let written = 0
+      const putMany = store.putMany.bind(store)
+      store.putMany = entries => { written += entries.length; return putMany(entries) }
+      values[many / 2] = { i: -1 }
+      await pages.stage(cut(2))(store, 'head')
+      expect(written).toBe(2)
+      expect(await new FoldPages('log', 'app').read(store, (decodeKernelCbor((await store.get('head'))!) as LogFoldSnapshot).settled)).toEqual(cut(2).settled)
+      expect((await store.keys('fold-pages/')).length).toBeLessThan(many + many / 32 + 4)
+    }
   })
 
   it('keeps the fold of a short history too: a reopen of an unchanged 5-fact domain runs no reducer', async () => {

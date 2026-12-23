@@ -1,5 +1,4 @@
 import { SessionError } from './operation-error.js'
-import { queryTopics } from './log-programs.js'
 import { needsTrackedBindingSync, syncTrackedBinding } from './release-migration.js'
 import { domainLabel, domainOptionsOf } from './domain-records.js'
 import type { FoldScratch, ForkBase } from './log-session-types.js'
@@ -27,7 +26,6 @@ import {
   type DomainFoldEngine,
   type DomainFoldState,
   type DomainProgram,
-  type DomainFoldHeads,
   type SignedFact,
   type FactPart,
   type UnsignedFact,
@@ -55,11 +53,6 @@ import type {
 import { type GroupEpochSpec, groupEpoch } from './log-session-genesis.js'
 import { createLog } from './log-session-authority-commands.js'
 import type { LogSession } from './log-session.js'
-
-/** A fold's heads at this point: the engine's live maps change as later facts commit. */
-export function copyFoldHeads(heads: DomainFoldHeads): DomainFoldHeads {
-  return { topics: new Map(heads.topics), authors: new Map(heads.authors), known: heads.known }
-}
 
 export interface LogSessionBranchesAccess {
   readonly domainSpecs: Map<string, DomainRecord>
@@ -383,7 +376,10 @@ export async function openBranch(session: LogSessionBranchesAccess, domain: stri
     readonly outcomes: readonly CommandOutcomeRecord[]
     readonly next: DomainFoldEngine
   } | null = null
-  const snapshotStates = (engine: DomainFoldEngine) => queryTopics(engine.topicStates(true))
+  const statesOf = (engine: DomainFoldEngine, parts: readonly { readonly topic: string }[]): Record<string, unknown> => {
+    const states = engine.topicStates(true)
+    return Object.fromEntries(parts.map(p => [p.topic, states.get(p.topic)]))
+  }
   const foldOn = async (
     engine: DomainFoldEngine,
     parts: Parameters<SessionBranchEngine['apply']>[0],
@@ -437,7 +433,7 @@ export async function openBranch(session: LogSessionBranchesAccess, domain: stri
         lastSimulation = null
         simulatedNonces.delete(intentKey)
         commit?.(hit.next)
-        return { factId: hit.factId, accepted: true, outcomes: hit.outcomes, topicStates: snapshotStates(head()) }
+        return { factId: hit.factId, accepted: true, outcomes: hit.outcomes, topicStates: statesOf(head(), parts) }
       }
     }
     if (use === 'apply') lastSimulation = null
@@ -453,7 +449,7 @@ export async function openBranch(session: LogSessionBranchesAccess, domain: stri
     }
     // A one-shot simulation reports the attempted state. A persistent
     // cursor reports its last accepted state on rejection.
-    return { factId, accepted, outcomes, topicStates: snapshotStates(commit ? head() : next) }
+    return { factId, accepted, outcomes, topicStates: statesOf(commit ? head() : next, parts) }
   }
   return {
     domain,

@@ -1,5 +1,5 @@
 import { bytesToHex, sha256Sync } from '@chronolog/canonical'
-import { encodeKernelCbor, type CommandOutcomeRecord, type DomainFoldState } from '@chronolog/kernel'
+import { encodeKernelCbor, type CommandOutcomeRecord, type DomainFoldState, type WriteResult } from '@chronolog/kernel'
 import { compareAuthored } from './log-entries.js'
 import type { LogCheckpointBase } from './log-session-checkpoint-format.js'
 
@@ -14,7 +14,7 @@ import type { LogCheckpointBase } from './log-session-checkpoint-format.js'
  * it; any difference discards it and the domain is folded again from the start. Each fact is
  * checked once, when it arrives; the snapshot spares the fold, not a check.
  */
-export const LOG_FOLD_SNAPSHOT_FORMAT = 'chronolog/fold-snapshot/v5'
+export const LOG_FOLD_SNAPSHOT_FORMAT = 'chronolog/fold-snapshot/v6'
 
 /**
  * A domain with at least this many folded facts is kept. Every domain that folded a fact is: a
@@ -33,14 +33,16 @@ export interface FoldWrite {
 }
 
 export interface FoldSnapshotPart extends Pick<FoldWrite, 'count' | 'digest'> {
-  readonly state: Omit<DomainFoldState, 'topics'> & {
-    readonly topics: readonly (readonly [string, string | null, string])[]
-  }
-  /** Optional map of topic digest -> public CAS hash for unhydrated segmented checkpoint pages. */
-  readonly external?: Readonly<Record<string, string>>
+  /** The pages of each table, in order (`FoldPages`): a `KeptTopic` for each topic, each author's last write, each family fact taken over. */
+  readonly topics: readonly string[]
+  readonly authors: readonly string[]
+  readonly imported: readonly string[]
   readonly outcomes: readonly string[]
   readonly stateDigest: string
 }
+
+/** A topic as a page has it: its state by digest, and, where that is a page of a published checkpoint this device hasn't read, by its public CAS hash. */
+export type KeptTopic = readonly [name: string, binding: string | null, digest: string, lastOp: string | null, results: readonly WriteResult[], checkpointPage: string | null]
 
 export interface LogFoldSnapshot<Part = FoldSnapshotPart> {
   readonly format: string
@@ -120,11 +122,9 @@ export function foldDigest(logId: string, domain: string, base: LogCheckpointBas
   ])))
 }
 
-export function stateDigest({ state, outcomes, count, digest }: Omit<FoldSnapshotPart, 'stateDigest'>): string {
-  return bytesToHex(sha256Sync(encodeKernelCbor([state, outcomes, count, digest])))
+export function stateDigest({ topics, authors, imported, outcomes, count, digest }: Omit<FoldSnapshotPart, 'stateDigest'>): string {
+  return bytesToHex(sha256Sync(encodeKernelCbor([topics, authors, imported, outcomes, count, digest])))
 }
-
-const arrays = (...values: unknown[]): boolean => values.every(Array.isArray)
 
 /** Whether a stored snapshot is one this version reads, for this log and domain, and undamaged. */
 export function readableFoldSnapshot(snapshot: LogFoldSnapshot, logId: string, domain: string): boolean {
@@ -132,9 +132,8 @@ export function readableFoldSnapshot(snapshot: LogFoldSnapshot, logId: string, d
     if (snapshot.format !== LOG_FOLD_SNAPSHOT_FORMAT || snapshot.logId !== logId || snapshot.domain !== domain) return false
     for (const part of [snapshot.settled, ...(snapshot.live === undefined ? [] : [snapshot.live])]) {
       if (!Number.isSafeInteger(part.count) || part.count < 0 || stateDigest(part) !== part.stateDigest) return false
-      if (!arrays(part.outcomes, part.state.topics)) return false
-      for (const hash of [...part.outcomes, ...part.state.topics.map(row => row[2])]) {
-        if (typeof hash !== 'string' || !/^[0-9a-f]{64}$/u.test(hash)) return false
+      for (const pages of [part.topics, part.authors, part.imported, part.outcomes]) {
+        if (!Array.isArray(pages) || !pages.every(hash => typeof hash === 'string' && /^[0-9a-f]{64}$/u.test(hash))) return false
       }
     }
     return true

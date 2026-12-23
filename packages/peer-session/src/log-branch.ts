@@ -28,6 +28,7 @@ export interface LogBranchSubmitResult {
   readonly factId: string
   readonly accepted: boolean
   readonly outcomes: readonly LogBranchOutcome[]
+  /** Each topic the submission names, as it is after it (`topicState` gives any other). */
   readonly states: Readonly<Record<string, unknown>>
 }
 

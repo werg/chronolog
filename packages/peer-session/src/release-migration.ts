@@ -131,12 +131,12 @@ function hasInstanceCommands(binding: BindRegister): boolean {
 function staleInstanceChildren(
   engine: DomainFoldEngine,
   binding: BindRegister,
-  explicitTopics?: ReadonlySet<string>,
+  explicitTopics?: Pick<ReadonlySet<string>, 'has'>,
 ): string[] {
   const prefix = `${binding.topic}/`
   const out: string[] = []
-  for (const topic of engine.topics) {
-    if (!topic.startsWith(prefix) || topic.indexOf('/', prefix.length) !== -1) continue
+  for (const topic of engine.topicsWith(prefix)) {
+    if (topic.indexOf('/', prefix.length) !== -1) continue
     if (explicitTopics?.has(topic)) continue
     if (engine.getBinding(topic) !== binding.programHash) out.push(topic)
   }
@@ -146,7 +146,7 @@ function staleInstanceChildren(
 export function needsTrackedBindingSync(
   engine: DomainFoldEngine,
   binding: BindRegister,
-  explicitTopics?: ReadonlySet<string>,
+  explicitTopics?: Pick<ReadonlySet<string>, 'has'>,
 ): boolean {
   if (engine.getBinding(binding.topic) !== binding.programHash || !engine.hasProgram(binding.programHash)) return true
   if (!hasInstanceCommands(binding)) return false
@@ -157,7 +157,7 @@ export async function syncTrackedBinding(
   engine: DomainFoldEngine,
   binding: BindRegister,
   programs: ModulePrograms,
-  explicitTopics?: ReadonlySet<string>,
+  explicitTopics?: Pick<ReadonlySet<string>, 'has'>,
 ): Promise<void> {
   const syncOne = async (topic: string, initialState: unknown): Promise<void> => {
     const held = engine.getBinding(topic)
