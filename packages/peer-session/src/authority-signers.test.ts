@@ -39,7 +39,7 @@ async function log(owner: LogPrincipalIdentity, options: Partial<CreateDomainLog
 const passkeys = (passkey: LogPrincipalIdentity, code: LogPrincipalIdentity): Partial<GenesisSigners> => ({ proofs: { [passkey.id]: 'passkey', [code.id]: 'code' } })
 
 describe('who signs for a log', () => {
-  it('begins with whom its finality names, and a list of its own where a domain names others', async () => {
+  it('begins with whom its finality names for closing times, and the creator alone for roots, also where a service closes', async () => {
     const [owner, a, b] = [createLogIdentity(), createLogIdentity(), createLogIdentity()], [o, x, y] = [owner.id, a.id, b.id]
     const lists = async (options: Partial<CreateDomainLogOptions>) => {
       const p = await log(owner, options), regs = genesisRegistersOf(p.genesis)
@@ -48,10 +48,12 @@ describe('who signs for a log', () => {
       return Object.fromEntries([...regs.signerLists].map(([purpose, { need, signers }]) => [purpose, [need, Object.fromEntries(Object.entries(signers).map(([k, s]) => [k, s.weight]))]]))
     }
     expect(await lists({})).toEqual({ roots: [1, { [o]: 1 }], closings: [1, { [o]: 1 }] })
-    expect(await lists({ finality: sharedPolicy(a.publicKeyHex) })).toEqual({ roots: [2, { [o]: 2, [x]: 1 }], closings: [2, { [o]: 2, [x]: 1 }] })
+    expect(await lists({ finality: sharedPolicy(a.publicKeyHex) })).toEqual({ roots: [1, { [o]: 1 }], closings: [2, { [o]: 2, [x]: 1 }] })
     const committee = committeePolicy([a.publicKeyHex, { key: b.publicKeyHex, weight: 3 }], 'majority')
     expect(await lists({ finality: notaryPolicy(a.publicKeyHex), domains: [{ domain: 'app', topics: ['app'] }, { domain: 'votes', topics: ['votes'], finality: committee }, { domain: 'draft', topics: ['draft'], finality: 'none' }], signals: 'app' }))
-      .toEqual({ roots: [1, { [x]: 1 }], closings: [1, { [x]: 1 }], 'roots:votes': [3, { [x]: 1, [y]: 3 }], 'closings:votes': [3, { [x]: 1, [y]: 3 }] })
+      .toEqual({ roots: [1, { [o]: 1 }], closings: [1, { [x]: 1 }], 'closings:votes': [3, { [x]: 1, [y]: 3 }] })
+    // Also where nobody closes anything
+    expect(await lists({ finality: 'none' })).toEqual({ roots: [1, { [o]: 1 }] })
     const list = genesisRegistersOf((await log(owner, { signers: { list: [o, x] } })).genesis).signerLists.get('list')!
     expect([list.need, Object.keys(list.signers)]).toEqual([1, [o, x]])
   })

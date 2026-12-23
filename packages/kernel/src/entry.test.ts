@@ -5,7 +5,7 @@ import { alongMessage, decodeEntry, encodeEntry, entryCopy, entryId, entryRoot, 
 import { encodeKernelCbor } from './cbor-helper.js'
 
 const hex = bytesToHex, seedOf = (n: number) => new Uint8Array(32).fill(n)
-const head: EntryHead = { log: seedOf(1), domain: 'notes', recovery: 0, by: seedOf(2), at: 1_766_500_000_000 }
+const head: EntryHead = { log: seedOf(1), domain: 'notes', by: seedOf(2), at: 1_766_500_000_000 }
 const parts = (n: number): EntryPart[] => [['request', 'r-1'], ...Array.from({ length: n }, (_, i): EntryPart => [`do/${i}`, 'notes', 'add', { text: `note ${i}` }])]
 
 describe('the signed entry', () => {
@@ -27,7 +27,7 @@ describe('the signed entry', () => {
 
   it('covers each value of the head and each part, but neither seal nor sealing', () => {
     const root = entryRoot(seedOf(3), parts(2)), id = hex(entryId(head, root))
-    for (const other of [{ log: seedOf(9) }, { domain: 'other' }, { recovery: 1 }, { by: seedOf(9) }, { at: head.at! + 1 }, { at: null }]) expect(hex(entryId({ ...head, ...other }, root))).not.toBe(id)
+    for (const other of [{ log: seedOf(9) }, { domain: 'other' }, { by: seedOf(9) }, { at: head.at! + 1 }, { at: null }]) expect(hex(entryId({ ...head, ...other }, root))).not.toBe(id)
     expect(hex(entryRoot(seedOf(4), parts(2)))).not.toBe(hex(root))
     expect(() => entryRoot(seedOf(3), [...parts(1), ['request', 'r-2']])).toThrow('ENTRY_PARTS')
     const sealing = { group: seedOf(5), epoch: 1, nonce: new Uint8Array(24), ciphertext: utf8('sealed') }
@@ -64,7 +64,7 @@ describe('the signed entry', () => {
     const seal = sealEntries([seedOf(1), seedOf(2)], seedOf(7))[1]!, entry = { head, seed: seedOf(3), parts: parts(2), seal }
     const bytes = encodeEntry(entry)
     expect(hex(encodeEntry(decodeEntry(bytes)))).toBe(hex(bytes))
-    const raw = (format: number, list: unknown) => encodeKernelCbor([[format, head.log, 'notes', 0, head.by, head.at], seedOf(3), list, [seal.signatures]])
+    const raw = (format: number, list: unknown) => encodeKernelCbor([[format, head.log, 'notes', head.by, head.at], seedOf(3), list, [seal.signatures]])
     expect(() => decodeEntry(raw(3, parts(1)))).toThrow('ENTRY_FORMAT_UNKNOWN')
     expect(() => decodeEntry(raw(2, [['request', 'a'], ['request', 'b']]))).toThrow('ENTRY_PARTS')
     expect(() => decodeEntry(Uint8Array.of(...bytes, 0))).toThrow()

@@ -3,7 +3,7 @@ import { seedStandardModules } from '@chronolog/materializer'
 import { LogApplicationSession, notaryPolicy } from '@chronolog/peer-session'
 import { createLog, createLogIdentity, LogService } from '@chronolog/peer-session/log-service'
 import { MemoryBytesStore, casRef } from '@chronolog/records'
-import fc from 'fast-check'
+import * as fc from 'fast-check'
 import { expect, it } from 'vitest'
 
 /** The test logs' settlement window: long enough for a write to reach the signer on a loaded machine. */

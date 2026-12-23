@@ -1,10 +1,9 @@
 import { describe, expect, it } from 'vitest'
 import { assertCanonicalCbor, bytesToHex, DEFAULT_DECODE_LIMITS, encodeCanonicalCbor } from '@chronolog/canonical'
 import { cborToJson, encodeCanonicalJsonCbor, JSON_MAX_VALUES, jsonToCbor, normalizeJsonValue } from './json.js'
-import { CONTROL_TOPICS, DEFAULT_GENESIS_LIMITS, isControlTopic } from './reducers.js'
+import { DEFAULT_GENESIS_LIMITS } from './reducers.js'
 
-/** Bounded JSON values and the control topics. */
-describe('JSON values and control topics', () => {
+describe('JSON values', () => {
   it('never encodes an object as a number: an object whose only key is $f is escaped', () => {
     const hex = (v: Parameters<typeof encodeCanonicalJsonCbor>[0]) => bytesToHex(encodeCanonicalJsonCbor(v))
     // The number 1.5 and the object {"$f":"1.5"} were the same bytes (and the object decoded as 1.5)
@@ -37,11 +36,5 @@ describe('JSON values and control topics', () => {
     const tooMany = { values: new Array<number>(JSON_MAX_VALUES).fill(0) }
     expect(() => normalizeJsonValue(tooMany)).toThrow('Value exceeds depth/node limits')
     expect(DEFAULT_GENESIS_LIMITS).toMatchObject({ maxMemoryBytes: 256 * 1024 * 1024, maxTopicStateBytes: 16 * 1024 * 1024, maxUpdatesPerOp: 64 })
-  })
-
-  it('names only the control topics a standard program reads', () => {
-    expect([...CONTROL_TOPICS]).toEqual(['$publications', '$builders'])
-    expect(isControlTopic('notes')).toBe(false)
-    expect(isControlTopic('$builders')).toBe(true)
   })
 })

@@ -1,4 +1,4 @@
-import fc from 'fast-check'
+import * as fc from 'fast-check'
 import { describe, expect, it } from 'vitest'
 import { type Digest, digestBytes, sameDigest } from './blake3.js'
 import { EMPTY, KIND, type Path, placeOf, type Step, topDigest, turn, valueDigest } from './layout.js'
@@ -58,8 +58,8 @@ const refused = (root: Digest, at: Path, proof: Uint8Array): boolean => {
 }
 
 describe('a proof of one path', () => {
-  it('shows what is there and what is not, public and private', () => {
-    fc.assert(fc.property(anyValue, fc.array(path, { maxLength: 4 }), fc.boolean(), (value, others, isPrivate) => {
+  it('shows what is there and what is not, public and private', async () => {
+    await fc.assert(fc.asyncProperty(anyValue, fc.array(path, { maxLength: 4 }), fc.boolean(), async (value, others, isPrivate) => {
       const s = isPrivate ? keys : undefined
       const tree = treeOf(value, s && rootKeys)
       for (const at of [...pathsOf(value).slice(0, 40), ...others]) {
@@ -68,8 +68,8 @@ describe('a proof of one path', () => {
     }), { numRuns: 300 })
   })
 
-  it('never says anything untrue about another path, and is refused under another root', () => {
-    fc.assert(fc.property(anyValue, anyValue, path, path, fc.boolean(), (value, other, asked, shown, isPrivate) => {
+  it('never says anything untrue about another path, and is refused under another root', async () => {
+    await fc.assert(fc.asyncProperty(anyValue, anyValue, path, path, fc.boolean(), async (value, other, asked, shown, isPrivate) => {
       const s = isPrivate ? keys : undefined
       const tree = treeOf(value, s && rootKeys)
       const known = pathsOf(value)
@@ -205,9 +205,9 @@ describe('a witness', () => {
     path.filter(p => p.length > 0).map((at): Edit => ({ path: at, gone: true })),
   )
 
-  it('gives the reads and the next root of the whole tree, over the nodes it has and no others', () => {
+  it('gives the reads and the next root of the whole tree, over the nodes it has and no others', async () => {
     let changed = 0
-    fc.assert(fc.property(anyValue, fc.array(path, { maxLength: 3 }), fc.array(edit, { maxLength: 4 }), fc.array(fc.nat(), { maxLength: 3 }), fc.boolean(), (value, reads, edits, picks, isPrivate) => {
+    await fc.assert(fc.asyncProperty(anyValue, fc.array(path, { maxLength: 3 }), fc.array(edit, { maxLength: 4 }), fc.array(fc.nat(), { maxLength: 3 }), fc.boolean(), async (value, reads, edits, picks, isPrivate) => {
       const s = isPrivate ? keys : undefined
       const known = pathsOf(value).filter(p => p.length > 0)
       const all: Edit[] = [...edits, ...picks.flatMap((n, i): Edit[] => (known.length === 0 ? [] : [i === 0 ? { path: known[n % known.length]!, gone: true } : { path: known[n % known.length]!, value: { new: n } }]))]
@@ -369,8 +369,8 @@ describe('a state with several keys', () => {
 })
 
 describe('a whole part', () => {
-  it('is exactly the value, with nothing missing, added or changed', () => {
-    fc.assert(fc.property(anyValue, anyValue, fc.boolean(), (value, other, isPrivate) => {
+  it('is exactly the value, with nothing missing, added or changed', async () => {
+    await fc.assert(fc.asyncProperty(anyValue, anyValue, fc.boolean(), async (value, other, isPrivate) => {
       const s = isPrivate ? keys : undefined
       const tree = treeOf(value, s && rootKeys)
       for (const at of pathsOf(value).slice(0, 12)) {

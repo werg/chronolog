@@ -1,18 +1,17 @@
 # Derivations, claims, challenges and sanctions
 
-Chronolog has one model for every derived value: reducer packages built from source, page publications built from a source commit, state and control snapshots, and notary checkpoints. Each is a **derivation** (a pinned function applied to pinned inputs). A signer vouches for its result with a **claim**. Anyone who re-derives it can **challenge** the claim, and a dishonest signer is **sanctioned**. Signatures authenticate provenance, not computation. A claimed output is usable as verified state only after independent recomputation or a qualified proof of the pinned computation.
+Chronolog has one model for every derived value: reducer packages built from source, page publications built from a source commit, and what a program's `derive` call answers. Each is a **derivation** (a pinned function applied to pinned inputs). A signer vouches for its result with a **claim**. Anyone who re-derives it can **challenge** the claim, and a dishonest signer is **sanctioned**. Signatures authenticate provenance, not computation. A claimed output is usable as verified state only after independent recomputation or a qualified proof of the pinned computation.
 
 This document describes computationally verified derivations on page logs. Page-log reader bootstrap (`LogSession` / `LogApplicationSession`) has an explicit trust policy: readers start from acceptable owner/admin-claimed checkpoints by default and fetch/fold only the needed tail. Full genesis replay is opt-in through `checkpoints: { trust: 'none' }` (Paranoid pages), or the fallback when no acceptable checkpoint exists. Accepting that authorized trusted seed does not assert independently verified ancestry, and the computation-verification rules below do not override the page-log policy. See [page-log checkpoints](CRDT_CONTRACT.md#page-log-checkpoints-readers-start-from-them).
 
 ## The model in brief
 
-1. **Derivation.** A `chronolog-drv/v2` node names a pinned `fn`, pinned inputs (private ones salted), params and limits. `profile` says how to re-run it: `quickjs-inline`, `wasi-cas-v1` (including the pinned esbuild-wasm packer), `wasi-proc-v2` (bounded deterministic processes), `wasi-proc-v3` (Chronolog-native Wasm OS & resumable process trees over demand-paged `/mnt`, immutable CAS `/pkg`, and `chronolog_proc` imports), `chronolog-replay-v1` (snapshots and checkpoints), or `external` (not re-runnable, so `verifiable: false`).
-2. **Claim.** A signer vouches `{ kind, drvRef, outputRef, runtime, steps? }` with an ML-DSA-65 signature. Sealed snapshots carry their sealer's claim in the bundle header.
+1. **Derivation.** A `chronolog-drv/v2` node names a pinned `fn`, pinned inputs (private ones salted), params and limits. `profile` says how to re-run it: `quickjs-inline`, `wasi-cas-v1` (including the pinned esbuild-wasm packer), `wasi-proc-v3` (Chronolog-native Wasm OS & resumable process trees over demand-paged `/mnt`, immutable CAS `/pkg`, and `chronolog_proc` imports), or `external` (not re-runnable, so `verifiable: false`).
+2. **Claim.** A signer vouches `{ kind, drvRef, outputRef, runtime }` with an ML-DSA-65 signature.
 3. **Use.** Every client independently verifies the computation. A client that verifies recomputes (`evaluateClaimFacts` with `{ mode: 'replay' }`); a signer or quorum cannot substitute for that result.
-4. **Replay ancestry.** A previous computation (`base`) is independently replayed before its suffix. State-only asserted ancestry is rejected. Coverage identifies operations; it does not certify their computed state.
-5. **Challenge.** Anyone who re-derives a different output can dispute the claim in `$builders` (`chronolog/builders:attestedBuilders`). At least two independent verifiers, excluding both parties, settle it.
-6. **Sanction.** Whoever the verdict shows wrong is distrusted or loses roles. Sanctions are reversible state.
-7. **Reopen.** No verdict is final. New verifiers, versions, evidence or proofs reopen it, and a reversal swaps the sanctions. A known-bug `fault` declaration pardons everyone a verdict sanctioned and forces re-derivation of everything that used the buggy function.
+4. **Challenge.** Anyone who re-derives a different output can dispute the claim in `$builders` (`chronolog/builders:attestedBuilders`). At least two independent verifiers, excluding both parties, settle it.
+5. **Sanction.** Whoever the verdict shows wrong is distrusted or loses roles. Sanctions are reversible state.
+6. **Reopen.** No verdict is final. New verifiers, versions, evidence or proofs reopen it, and a reversal swaps the sanctions. A known-bug `fault` declaration pardons everyone a verdict sanctioned and forces re-derivation of everything that used the buggy function.
 
 ## Contents
 
@@ -25,7 +24,6 @@ This document describes computationally verified derivations on page logs. Page-
 - [Challenges](#challenges)
 - [Sanctions](#sanctions)
 - [Reopening verdicts and known bugs](#reopening-verdicts-and-known-bugs)
-- [Step commitments](#step-commitments)
 - [Non-reproducible derivations](#non-reproducible-derivations)
 - [Design notes and trade-offs](#design-notes-and-trade-offs)
 
@@ -35,8 +33,8 @@ A `chronolog-drv/v2` node is canonical CBOR in the CAS:
 
 | Field | Meaning |
 |---|---|
-| `fn` | The pinned function (`cas:sha256-…`): a builder package, a WASI module, the replay engine descriptor, or an identifier of an external tool. |
-| `profile` | How `fn` runs: `quickjs-inline`, `wasi-cas-v1`, `wasi-proc-v2`, `wasi-proc-v3`, `chronolog-replay-v1`, or `external` (not runnable by Chronolog). |
+| `fn` | The pinned function (`cas:sha256-…`): a builder package, a WASI module, or an identifier of an external tool. |
+| `profile` | How `fn` runs: `quickjs-inline`, `wasi-cas-v1`, `wasi-proc-v3`, or `external` (not runnable by Chronolog). |
 | `inputs` | `[{ name, ref }]` for public inputs, `[{ name, salted, sealed, group, epoch }]` for private ones, sorted by unique `name`. |
 | `params` | Canonical JSON parameters. |
 | `limits` | `maxMemoryBytes`, `maxFuel`. |
@@ -198,25 +196,17 @@ chains](CONTINUATION_CHAINS.md). The separate `wasm-continuation-v1` adapter
 requires a pinned local runner and an accepted seed. A reader re-executes each
 edge before using its stored step reference as a predecessor.
 
-External execution adapters register by profile and function: `runners[profile][fn]`, with an optional `'*'` fallback inside that profile. `createWasiCasRunner()` and `createWasiProcessRunner()` use this interface. The direct evaluator needs a `sandbox` only for `quickjs-inline`. Sessions accept the same `runners` option, and `verificationRunners` supplies their default audit/verification registry. A registered runner implements the profile's pinned computation; registering a host callback does not prove its correctness.
-
-The process runner accepts `wasi-proc-v2` only.
+External execution adapters register by profile and function: `runners[profile][fn]`, with an optional `'*'` fallback inside that profile. `createWasiCasRunner()` uses this interface. `quickjs-inline` and `wasi-proc-v3` are built in, and nothing registered under their names stands in for them. The direct evaluator needs a `sandbox` only for `quickjs-inline`. Sessions accept the same `runners` option, and `verificationRunners` supplies their default audit/verification registry. A registered runner implements the profile's pinned computation; registering a host callback does not prove its correctness.
 
 ## Process derivations and views
 
-`createWasiProcessRunner()` evaluates a complete, explicit command through the same derivation API. The `wasi-proc-v2` profile binds the Wasm program, argv, environment, stdin, initial file tree and page roots, logical time, RNG intent, fuel and memory limits. It returns a `chronolog-wasi-process-result/v1` CAS node containing the exit code, stdout/stderr/file references, committed page roots and deterministic usage. The runner admits no host filesystem, network, native jet, external precompiled-module override or wall clock. See [Deterministic WASI processes](WASI_PROCESSES.md) for the exact contract, examples, limits and failure behavior.
+A Wasm program run with explicit arguments, environment, standard input, time and random seed is a derivation as well. A reducer runs one through `chronolog:derive`, and its result becomes part of the write that asked for it. `putWasiProcV3Derivation()` stores the same run as a node, which `evaluateDerivation()` and `verifyDerivationOutput()` run without a log and which has the output the log records. See [Deterministic WASI processes](WASI_PROCESSES.md).
 
-Page-log reducers can invoke that same runner through `chronolog:derive` with a
-`putWasiProcessDescriptor()` grant in their binding. The shared `DerivationTable`
-resolves WASI command descriptors and emulated machine descriptors through the
-same claim, context-validity and independent-verification pipeline. A command's
-result becomes part of the invoking fact's ordinary atomic state transition;
-there is no separate host-side adoption transaction. See [commands inside
-reducers](WASI_PROCESSES.md#commands-inside-reducers).
+A run can end without an output: the program crashed, its fuel was out, or its input was none. A log records that as `{ rejected }`. Outside a log `evaluateDerivation()` throws `DerivationRefusedError` with the reason, so a refusal is never taken for a result, and `verifyDerivationOutput()` answers a claimed refusal that holds with `rejected` in place of `outputRef`.
 
 A bounded computation over a captured input cut can be a derived view. Its artifacts and intermediate cache values need no new fact merely because a worker computed them. `readView()` captures coherent inputs; `createLiveView()` and `createProjection()` can derive revision-tagged presentation values. These host callbacks do not execute in consensus, establish finality or authorize state changes. A supervisor must drive computations that must progress without view subscribers or new input facts.
 
-An application records facts for decisions that select authoritative inputs, schedules, state adoption or external effects. To adopt a newly claimed output as an independently verified process result, it verifies the derivation and checks the captured read set and current ownership/state fences. Effects use the existing settled effect-release and durable-delivery APIs. An attestation authenticates who claimed an output; independent execution establishes the output relative to the named inputs. A deterministic step may consume an explicitly authorized application checkpoint as its starting CAS input without claiming independent proof of the seed's earlier history. This does not change the default page-log checkpoint policy. The process profile does not serialize arbitrary Wasm stacks or turn fuel traps into continuations.
+An application records facts for decisions that select authoritative inputs, schedules, state adoption or external effects. To adopt a newly claimed output as an independently verified process result, it verifies the derivation and checks the captured read set and current ownership/state fences. Effects use the existing settled effect-release and durable-delivery APIs. An attestation authenticates who claimed an output; independent execution establishes the output relative to the named inputs. A deterministic step may consume an explicitly authorized application checkpoint as its starting CAS input without claiming independent proof of the seed's earlier history. This does not change the default page-log checkpoint policy.
 
 ## Salted private inputs
 
@@ -228,7 +218,7 @@ A node in the public partition (served by mirrors, readable by the blind host) m
 
 The node records the key group and epoch. A member opens the input with that epoch key (`openSaltedDerivationInput`, or `evaluateDerivation({ saltKeys })`) and the opening is checked against `salted`. A member holds the keys of the epochs it was given lockboxes for, so old nodes stay openable to it. The host and the public see only `salted`, which is not a CAS link. The seal is deterministic (synthetic IV), so every member who salts the same input builds the same node bytes and the same `drvRef`.
 
-Salting is the default: `putDerivationNode(cas, node, 'public')` rejects an unsalted input that the store holds only in the private partition (`DRV_PRIVATE_INPUT_UNSALTED`). Build input lists with `derivationInputs([{ name, ref, private: { group, epoch, epochKey } }, …])`. Public inputs stay unsalted. A node stored in the encrypted partition (for example the replay derivation of a private log's state) is sealed as a whole and does not salt its inputs.
+Salting is the default: `putDerivationNode(cas, node, 'public')` rejects an unsalted input that the store holds only in the private partition (`DRV_PRIVATE_INPUT_UNSALTED`). Build input lists with `derivationInputs([{ name, ref, private: { group, epoch, epochKey } }, …])`. Public inputs stay unsalted. A node stored in the encrypted partition is sealed as a whole and does not salt its inputs.
 
 ## Claims
 
@@ -238,18 +228,16 @@ A claim is one signed statement `{ drvRef, outputRef, signer, kind }` in the env
 |---|---|---|
 | `build` | A reducer or library package built from source | `chronolog-pkg/v1` |
 | `publication` | A page release built from the source commit's tree | `chronolog-tree/v1` |
-| `state` / `control` | A state or control snapshot (`chronolog-replay-v1`) | `chronolog-replay-output/v3`, naming its `chronolog-replay-state/v2` cut (cache, state root, history digest) |
-| `checkpoint` | A notary or quorum history checkpoint (`context` holds the checkpoint payload) | as `state` |
 | `audit` | A verdict (`approved` / `revoked`) on an output, optionally naming the derivation reviewed | n/a |
 
-Build receipts, audit receipts and checkpoint signatures are all claims: there is one signer, one verifier and one id (`sha256("chronolog/claim-id/v1:" ‖ signer ‖ ":" ‖ message)`, the same in TypeScript and in `chronolog/builders`). Mirrors serve derivation claims under `/derivations/:drvHash` and audits under `/audits/:outputHash`. The mirror API returns authenticated attestations only; signer filters select provenance and never establish output correctness. Every consumer independently evaluates the pinned computation or verifies a qualified proof. Neither an individual claim nor an M-of-N quorum replaces that check.
+Build receipts and audit receipts are both claims: there is one signer, one verifier and one id (`sha256("chronolog/claim-id/v1:" ‖ signer ‖ ":" ‖ message)`, the same in TypeScript and in `chronolog/builders`). Mirrors serve derivation claims under `/derivations/:drvHash` and audits under `/audits/:outputHash`. The mirror API returns authenticated attestations only; signer filters select provenance and never establish output correctness. Every consumer independently evaluates the pinned computation or verifies a qualified proof. Neither an individual claim nor an M-of-N quorum replaces that check.
 
 ## Where derivations appear
 
 - **Bindings and packages:** a `bind` fact names a module ref (a package's outputRef). The package itself carries no provenance; a `chronolog/registry` release names its `derivation`, and builder claims bind that derivation to the package.
 - **Publications:** a `chronolog/publications` release built from source carries `treeRoot` (the outputRef), `derivation` and a `publication` claim signed by the publisher or a `$builders` builder. The input is the source commit tree, salted when the source is private.
-- **Checkpoints:** an owner or admin device signs a checkpoint claim over a domain's fold state at its final cut (`session.publishCheckpoint(domain)`); readers start from acceptable checkpoints as the [page-log checkpoint rule](CRDT_CONTRACT.md#page-log-checkpoints-readers-start-from-them) describes.
-- **Claim facts:** `@chronolog/derivations` carries claims, audits and challenges as signed facts on a page log (`signClaimFact`, `signAuditFact`, `signChallengeFact`) for every claim kind (`build`, `publication`, `state`, `control`, `checkpoint`, `verify`, `execution`).
+- **Checkpoints:** an owner or admin device signs a checkpoint of a domain's fold state at its final cut (`session.publishCheckpoint(domain)`); readers start from acceptable checkpoints as the [page-log checkpoint rule](CRDT_CONTRACT.md#page-log-checkpoints-readers-start-from-them) describes.
+- **Claim facts:** `@chronolog/derivations` carries claims, audits and challenges as signed facts on a page log (`signClaimFact`, `signAuditFact`, `signChallengeFact`).
 
 ## Verification policy
 
@@ -304,10 +292,6 @@ A bug in a reducer, the replay engine, the bundler or a verifier can make honest
 - **Reopen:** `{ action: 'reopen', challenge, claims, evidence? }` reopens a settled or faulted verdict. It must bring something new: a claim from a verifier who has not voted on it before, a verifier `runtime` (version) not used before, or an `evidence` ref not cited before. An identical re-challenge is rejected (`reopen_not_new`). The new round needs its own quorum. When it settles, the previous round's sanctions are lifted, and everyone now shown wrong is sanctioned: the claim's signer, the challenger, or a voter of any round. At most 8 rounds per challenge.
 - **Fault, not fraud:** an administrator declares `{ action: 'fault', fn, challenges, notes? }`, naming the buggy function's hash. Every sanction those verdicts applied is lifted, no one is sanctioned instead, and the verdicts become `faulted`. `$builders.faults[fn]` flags every derivation using `fn`. Clients re-derive those whatever their policy, under the fixed version. A faulted verdict can be reopened once a fixed verifier exists.
 - Every peer folds the same ops in canonical order, so all of them agree on each round, lift and fault.
-
-## Step commitments
-
-A replay claim may name a step commitment (`payload.steps`, a `chronolog-replay-steps/v1` record: the state after each chunk of facts and a Merkle root over those leaves), so a challenger can point at the first diverging step. Page logs do not verify step proofs on-log: no binding runs a verifier before `$builders` folds a command, so `attestedBuilders` has no `prove` action and a replay-claim dispute settles by the verifier quorum like any other.
 
 ## Non-reproducible derivations
 

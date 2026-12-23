@@ -1,8 +1,8 @@
-import fc from 'fast-check'
+import * as fc from 'fast-check'
 import { describe, expect, it } from 'vitest'
 import { extractClaimAssertions } from '@chronolog/derivations'
 import { computeIntentId } from '@chronolog/kernel'
-import { QuickJsSandbox, putWasiProcessDescriptor, type ReducerInvocationInput } from '@chronolog/materializer'
+import { QuickJsSandbox, putWasiProcV3Descriptor, type ReducerInvocationInput } from '@chronolog/materializer'
 import { ContentAddressedStore, MemoryBytesStore, casRef, putBlobDag, putPackageDag } from '@chronolog/records'
 import { buildInvocationWasiProcWasm } from '../../materializer/src/wasi-process-test-fixture.js'
 import { createLog, createLogIdentity, generateEpochKey, groupEpoch, LogService, LogSession } from '../../peer-session/src/log-session.js'
@@ -13,10 +13,7 @@ import { put } from 'chronolog:cas';
 export default {
   reduce(state, tx, ctx) {
     const stdin = 'cas:sha256-' + put(JSON.stringify(tx.payload));
-    const result = derive({ fn: ctx.config.derive.descriptors[0], context: null, inputs: {
-      inputs: { stdin }, params: { args: ['echo'], env: {}, intentId: tx.opId,
-        authorTimestampMs: tx.authorTimestampMs, pageRoots: [] },
-    } });
+    const result = derive({ fn: ctx.config.derive.descriptors[0], context: null, inputs: { args: ['echo'], stdinRef: stdin, intentId: tx.opId, timeMs: tx.authorTimestampMs } });
     return { ok: true, state: result };
   },
   query(state) { return state; },
@@ -28,7 +25,7 @@ describe('Layer 3 — same-fact attestation isolation', () => {
     const cas = new ContentAddressedStore({ store: new MemoryBytesStore() }), sandbox = new QuickJsSandbox()
     try {
       const wasm = await putBlobDag(cas, buildInvocationWasiProcWasm(), 'public')
-      const descriptor = await putWasiProcessDescriptor(cas, { format: 'chronolog-wasi-process-descriptor/v1', profile: 'wasi-proc-v2',
+      const descriptor = await putWasiProcV3Descriptor(cas, { format: 'chronolog-wasi-process-descriptor/v3', profile: 'wasi-proc-v3',
         program: casRef(wasm.hash), maxMemoryBytes: 1024 * 1024, maxFuel: 1_000_000 })
       const module = await putPackageDag(cas, { name: 'test/attestation-transaction', version: '1.0.0', runtime: 'esm-quickjs',
         files: { 'index.mjs': `
@@ -36,9 +33,7 @@ describe('Layer 3 — same-fact attestation isolation', () => {
           export default {
             reduce(state, tx, ctx) {
               const n = state?.n ?? 0;
-              const out = derive({ fn: ctx.config.derive.descriptors[0], context: null, inputs: {
-                inputs: {}, params: { args: [String(n)], env: {}, intentId: tx.opId, authorTimestampMs: tx.authorTimestampMs, pageRoots: [] },
-              } });
+              const out = derive({ fn: ctx.config.derive.descriptors[0], context: null, inputs: { args: [String(n)], intentId: tx.opId, timeMs: tx.authorTimestampMs } });
               return { ok: true, state: { n: n + 1, out } };
             },
             query(state) { return state; },
@@ -70,7 +65,7 @@ describe('Layer 3 — same-fact attestation isolation', () => {
     const cas = new ContentAddressedStore({ store: new MemoryBytesStore() }), sandbox = new QuickJsSandbox()
     try {
       const wasm = await putBlobDag(cas, buildInvocationWasiProcWasm(), 'public')
-      const descriptor = await putWasiProcessDescriptor(cas, { format: 'chronolog-wasi-process-descriptor/v1', profile: 'wasi-proc-v2',
+      const descriptor = await putWasiProcV3Descriptor(cas, { format: 'chronolog-wasi-process-descriptor/v3', profile: 'wasi-proc-v3',
         program: casRef(wasm.hash), maxMemoryBytes: 1024 * 1024, maxFuel: 1_000_000 })
       const module = await putPackageDag(cas, { name: 'test/domain-grant-isolation', version: '1.0.0', runtime: 'esm-quickjs',
         files: { 'index.mjs': `
@@ -78,9 +73,7 @@ describe('Layer 3 — same-fact attestation isolation', () => {
           export default {
             reduce(state, tx, ctx) {
               try {
-                const out = derive({ fn: ctx.config.derive.descriptors[0], context: null, inputs: {
-                  inputs: {}, params: { args: [], env: {}, intentId: tx.opId, authorTimestampMs: tx.authorTimestampMs, pageRoots: [] },
-                } });
+                const out = derive({ fn: ctx.config.derive.descriptors[0], context: null, inputs: { args: [], intentId: tx.opId, timeMs: tx.authorTimestampMs } });
                 return { ok: true, state: { exitCode: out.exitCode } };
               } catch (error) { return { ok: true, state: { refused: String(error) } }; }
             },
@@ -113,7 +106,7 @@ describe('Layer 3 — same-fact attestation isolation', () => {
       await fc.assert(fc.asyncProperty(fc.boolean(), fc.integer({ min: 0, max: 1000 }), async (reverse, value) => {
         const store = new MemoryBytesStore(), cas = new ContentAddressedStore({ store })
         const wasm = await putBlobDag(cas, buildInvocationWasiProcWasm(), 'public')
-        const descriptor = await putWasiProcessDescriptor(cas, { format: 'chronolog-wasi-process-descriptor/v1', profile: 'wasi-proc-v2',
+        const descriptor = await putWasiProcV3Descriptor(cas, { format: 'chronolog-wasi-process-descriptor/v3', profile: 'wasi-proc-v3',
           program: casRef(wasm.hash), maxMemoryBytes: 1024 * 1024, maxFuel: 1_000_000 })
         const module = await putPackageDag(cas, { name: 'test/attestation-isolation', version: '1.0.0', runtime: 'esm-quickjs',
           files: { 'index.mjs': source }, exports: { '.': 'index.mjs' }, builtins: ['chronolog:derive', 'chronolog:cas'] }, 'public')
@@ -156,7 +149,7 @@ describe('Layer 3 — same-fact attestation isolation', () => {
           expect(written.provisionalOutcome?.status).toBe('accepted')
           const claims = extractClaimAssertions(written.fact)
           expect(claims).toHaveLength(1)
-          expect(claims[0]).toMatchObject({ runtime: 'wasi-proc-v2', intentId: computeIntentId(written.fact) })
+          expect(claims[0]).toMatchObject({ runtime: 'wasi-proc-v3', intentId: computeIntentId(written.fact) })
         }
         await writer.syncWithHost()
         const reader = new LogSession({ logId: genesis.logId, identity: createLogIdentity(), host, domains: genesis.domains,

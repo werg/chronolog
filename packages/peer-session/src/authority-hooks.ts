@@ -19,12 +19,9 @@ import { encodeKernelCbor } from '@chronolog/kernel'
 import type { SignedFact } from '@chronolog/kernel'
 import { callPinnedWasm, compilePinnedWasm, compilePinnedWasmAsync, type PinnedWasm } from '@chronolog/materializer/pinned-wasm'
 import type { AuthorityRegisters } from './datalog-authority.js'
-import { PROGRAM_INLINE_MAX_BYTES } from './program-bodies.js'
 
 export type AuthorityHookKind = 'authorize' | 'post'
 
-/** The largest hook body (it travels inline in its `authority_rules` fact). */
-export const AUTHORITY_HOOK_MAX_BYTES = PROGRAM_INLINE_MAX_BYTES
 /** A hook's linear memory cap. */
 export const AUTHORITY_HOOK_MEMORY_BYTES = 16 * 65536
 /** The instruction budget of one hook call (input allocation included). */
@@ -59,7 +56,7 @@ export function registersView(regs: AuthorityRegisters): unknown {
     byKey([...regs.accounts]),
     [...regs.revoked].sort(),
     [...regs.seals].sort(),
-    byKey([...regs.bindings].map(([t, b]) => [t, [b.domain, b.programHash]])),
+    byKey([...regs.bindings.values()].flatMap(b => b.topics.map((t): [string, string[]] => [t, [b.domain, b.programHash]]))),
     [regs.admissionMode, regs.approvalScope, regs.defaultRole ?? ''],
     byKey([...regs.groups].map(([g, e]) => [g, e.currentEpoch])),
     regs.quorum?.threshold ?? 0,

@@ -22,7 +22,7 @@ async function fixture(sandbox: QuickJsSandbox) {
     imports: { '@app/loop': loop }, builtins: BUILTINS, moduleSpecifier: '@app/loop', exportName: 'default',
     method: 'reduce', logId: 'ab'.repeat(32), state: null, payload, topics: {},
     tx: { opId: '0'.repeat(64), author: '1'.repeat(3904), operationId: 'loop', authorTimestampMs: 10 },
-    cas, casPartition: 'public', readOnly: false, executionState: null, publicOnly: false,
+    cas, casPartition: 'public', readOnly: false,
     maxMemoryBytes: 32 * 1024 * 1024, ...budgets[budget],
   })
 }

@@ -19,6 +19,7 @@
 - [Order and finality without a trusted clock](FINALITY.md): authored order, anchor statements from the log's own signers (admins, a committee or an optional notary), bounded backdating and the final cut.
 - [Browser storage](browser-storage.md): how a browser profile keeps its data in IndexedDB, shared safely across tabs.
 - [Parallel folds](PARALLEL_FOLDS.md): how a domain fold runs independent facts at once with serial results, derived applies, and OS runs executed once.
+- [Batch programs](BATCH_PROGRAMS.md): a WebAssembly module that keeps its own state tree and decides a whole batch of facts at once, such as a ledger.
 - [Reducer worker](KERNEL_WORKER.md): running reducers off the session thread so a long call doesn't stall sync, storage or queries.
 
 ## Reference
@@ -51,7 +52,7 @@ These describe intended changes. Parts may not be implemented yet; each document
 
 - [`@chronolog/prolly`](../packages/prolly/src/index.ts): history-independent prolly trees, O(Δ) diffs and `hash-keyed` / `order-keyed` inclusion and absence proofs.
 - [`@chronolog/datalog`](../packages/datalog/src/index.ts): Biscuit-style stratifiable Datalog authority, SQL/DBSP + DRed incremental evaluator, and prolly-tree commitment proofs.
-- [`@chronolog/kernel`](../packages/kernel/src/index.ts): ML-DSA-65 signed facts, height-stratified settlement clocks and takeover fences, atomic `upgrade` folds, sovereign fuel/gas and intrinsic Negentropy.
+- [`@chronolog/kernel`](../packages/kernel/src/index.ts): ML-DSA-65 signed facts, domain folds with atomic `upgrade`, sovereign fuel/gas and intrinsic Negentropy.
 - [`@chronolog/derivations`](../packages/derivations/src/index.ts): ML-DSA-65 signed derivation claims, challenges, sanctions and disclosure-scoped clean-fork SQLite-CAS reconstruction.
 - [`@chronolog/peer-session`](../packages/peer-session/README.md): the session API (`LogApplicationSession`, `LogSession`, `LogService`), key groups, admission, HTTP sync, browser tab owners, zero-key hosting and content mirrors.
 - [`@chronolog/materializer`](../packages/materializer/README.md): the kernel, the JavaScript and WebAssembly sandboxes, fuel and stack limits, derivations and the standard modules.

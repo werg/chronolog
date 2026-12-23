@@ -11,20 +11,27 @@
  * decided, while the authority domain is not final through the batch's authority cut, or while this
  * replica does not hold a fact it names (`missing`). A batch over another history, or a second one at
  * a settled height, is a conflict: proof that the certifying members broke their fault bound. What
- * was settled stays, nothing more settles, and the two certificates are kept as evidence
- * (`conflicts`) until governance names the position to go on from (`SequencePolicy.start`).
+ * was settled stays, nothing more settles under that step, and the two certificates are kept as evidence
+ * (`conflicts`) until the log's signers name another orderer.
  *
  * ## Bindings
- * A binding judges from the height after the batch whose authority cut includes its rotation, or from
- * the position its `start` names. So the members who certify a height are known from the settled
- * prefix alone, before the batch is seen.
+ * Under one step of the log's signers, a binding judges from the height after the batch whose authority
+ * cut includes its rotation. So the members who certify a height are known from the settled prefix
+ * alone, before the batch is seen.
+ *
+ * ## Steps
+ * A step may name who orders from then on, and every step needs a first batch of its own, which says by its
+ * `prev` where it goes on. Once a step is known, nothing made under an earlier one settles but the
+ * batches that lead to its first one (`#way`). Until that one comes, whoever orders under the step
+ * settles what it holds of the earlier ones, so that nothing it was shown is lost. Where the first batch
+ * goes on from below what is settled here, nothing more settles (`back`).
  *
  * ## The guard (`sequenceViolation`)
  * The height rises by one or stays; the settled order is the batch's own, less what it may leave out;
  * no settled or refused fact is decided again; only held facts are named, dated within the lane's
  * segment and the authority's cut. A violating answer changes nothing and is reported.
  */
-import { bytesToHex, perfCount, sha256Sync } from '@chronolog/canonical'
+import { bytesToHex, perfCount, sha256Sync, sameStep, type StepName } from '@chronolog/canonical'
 import { encodeKernelCbor } from '@chronolog/kernel'
 import { cachedPinnedWasm, callPinnedWasm } from '@chronolog/materializer/pinned-wasm'
 import { encodeVerifierCall, type VerifierHeldFact } from './finality-call.js'
@@ -48,11 +55,8 @@ export interface SequenceBinding {
   readonly from: number
   readonly policy: SequencePolicy
   readonly program: SequenceProgram
-  /**
-   * How often the log was taken from its signers by a recovery before this binding (0: never). Every header under it
-   * names the number, so nobody can hide a recovery, and of two headers at one height that with the higher number is the later.
-   */
-  readonly recovery: number
+  /** The log's last step at that position. Every header under it names it, so nobody can hide a step. */
+  readonly step: StepName
 }
 
 /** One stretch of a domain's history on this lane, in the authority domain's positions. */
@@ -74,7 +78,14 @@ export interface SequenceInput {
    * is junk no key opens. A batch naming one goes on without it, instead of waiting for it for good.
    */
   readonly isVoid?: (id: string) => boolean
+  /** Whether this device certifies batches under `policy`. */
+  readonly certifies?: (policy: SequencePolicy) => boolean
 }
+
+/** Where a chain ends: a batch's height and digest. */
+export interface ChainEnd { readonly height: number; readonly head: string }
+
+export interface HeldCertificate { readonly digest: string; readonly certificate: SequenceCertificate }
 
 /** Two valid certificates that cannot both stand: the members that signed both are proven faulty. */
 export interface SequenceConflict {
@@ -95,10 +106,11 @@ export type SequenceWait =
   | { readonly kind: 'facts'; readonly missing: readonly string[] }
   | { readonly kind: 'program' }
   | { readonly kind: 'conflict' }
-  | { readonly kind: 'start'; readonly height: number }
+  /** The first batch under the last step goes on from this height, over another batch than the one settled here after it. */
+  | { readonly kind: 'back'; readonly height: number }
   | { readonly kind: 'closed' }
-  /** A certificate came that names a later recovery than any known here: the acts of that recovery are missing, unless the certificate is a forgery. */
-  | { readonly kind: 'recovery'; readonly recovery: number }
+  /** A certificate came that names a step no binding here has, later than the last one or another in its place: the facts that made it are missing, unless the certificate is a forgery. */
+  | { readonly kind: 'step'; readonly step: StepName }
   /** This device certifies the batches of a private domain whose key it does not hold: it orders nothing (`LogSession.finality`). */
   | { readonly kind: 'key' }
   /** This device certifies the batches of a domain whose policy asks for the application's state, and does not know it here yet (`LogSession.attachAppState`; `error`: why the host has none). */
@@ -116,7 +128,7 @@ export interface SequenceBase {
   readonly chain: SequenceChain
   /** Ids settled at or before it that a fact still taken here may carry. */
   readonly settled: readonly string[]
-  /** The start of the binding in force there. */
+  /** The binding that judged its last batch (`sequenceBindingRef`); null before the first. */
   readonly bindingRef: string | null
 }
 
@@ -127,11 +139,15 @@ export interface SequenceRecord {
   readonly order: readonly string[]
   /** For each of them the authority cut of the batch that settled it. */
   readonly cuts: readonly number[]
+  /** For each of them the floor of that batch: nothing dated before it settles any more. */
+  readonly floors: readonly number[]
   readonly refused: ReadonlySet<string>
   readonly waiting: SequenceWait
   readonly conflicts: readonly SequenceConflict[]
   /** The binding that judges the next height, with where it is in force from. */
   readonly active: SequenceBinding | null
+  /** Whether a batch under the last step settled here: until then its orderer owes one, also with no facts. */
+  readonly begun: boolean
   /** The lane segments that ended here, by their last author time: how much of `order` was settled by then. */
   readonly ends: ReadonlyMap<number, number>
 }
@@ -185,7 +201,7 @@ const REFS = new WeakMap<SequenceBinding, string>()
 /** A binding's identity: its position, policy and program. */
 export function sequenceBindingRef(b: SequenceBinding): string {
   let ref = REFS.get(b)
-  if (ref === undefined) REFS.set(b, ref = bytesToHex(sha256Sync(encodeKernelCbor({ from: Number.isFinite(b.from) ? b.from : null, policy: b.policy, program: b.program.ref, recovery: b.recovery }))))
+  if (ref === undefined) REFS.set(b, ref = bytesToHex(sha256Sync(encodeKernelCbor({ from: Number.isFinite(b.from) ? b.from : null, policy: b.policy, program: b.program.ref, step: b.step }))))
   return ref
 }
 
@@ -206,17 +222,26 @@ interface Held { readonly certificate: SequenceCertificate; readonly digest: str
 interface Entry {
   base: SequenceBase
   chain: SequenceChain
+  /** The binding that judged the batch the chain ends with. */
+  bindingRef: string | null
   /** By height: every valid certificate held, by digest. */
   readonly certificates: Map<number, Map<string, Held>>
+  /** The first batch held under each step, by the step's hash: the one that goes on from another step's. */
+  readonly firsts: Map<string, Held>
+  /** The highest batch held under each step, by the step's hash. */
+  readonly tips: Map<string, Held>
   /** The settled batch's digest, by height (past the base). */
   readonly heads: Map<number, string>
   order: string[]
   readonly cuts: number[]
+  readonly floors: number[]
   settled: Set<string>
   refused: Set<string>
   conflicts: SequenceConflict[]
   waiting: SequenceWait
   active: { readonly binding: SequenceBinding; readonly start: SequenceChain } | null
+  /** The last step known here when the chain was last decided. */
+  last: StepName | null
   /** Certificates no known binding certifies yet (a rotation may still name their members). */
   unjudged: SequenceCertificate[]
   /** Settled batches a store gave back, by height: applied without judging them again. */
@@ -227,6 +252,9 @@ interface Entry {
   readonly ends: Map<number, number>
   record: SequenceRecord | null
 }
+
+/** `SequenceRuntime.#way`. */
+type Way = ReadonlyMap<number, string> | { readonly back: number } | 'missing' | null
 
 /** The most certificates kept that no known binding certifies, per domain. */
 const MAX_UNJUDGED = 64
@@ -259,11 +287,14 @@ export class SequenceRuntime {
   /** Whether anything of this lane is held for `domain`. */
   has(domain: string): boolean { return this.#domains.has(domain) }
 
+  /** Hold nothing of `domain` any more. */
+  forget(domain: string): void { this.#domains.delete(domain) }
+
   /** Start `domain`'s chain at a checkpoint's position (or genesis again): certificates past it are kept. */
   startAt(domain: string, base: SequenceBase): void {
     const old = this.#domains.get(domain)
     const e = freshEntry(base)
-    for (const [height, held] of old?.certificates ?? []) if (height > base.chain.height) e.certificates.set(height, held)
+    for (const [height, held] of old?.certificates ?? []) if (height > base.chain.height) for (const h of held.values()) this.#hold(domain, e, h)
     e.unjudged = old?.unjudged ?? []
     this.#domains.set(domain, e)
   }
@@ -297,29 +328,111 @@ export class SequenceRuntime {
   /** Whether the lane segment that ends at `until` was closed here. */
   ended(domain: string, until: number): boolean { return this.#domains.get(domain)?.ends.has(until) === true }
 
-  /** How far the certificates held reach over the settled chain without a gap, whether or not they can settle yet. */
-  reach(domain: string): { readonly height: number; readonly head: string } {
-    const e = this.#entry(domain)
-    let { height, head } = e.chain
+  /** The last batch held of the chain that counts here: the one under the last step, else the one that goes on from what is settled; undefined at the base. */
+  #tip(e: Entry): Held | undefined {
+    return (e.last === null ? undefined : e.tips.get(e.last.hash)) ?? this.#onward(e)
+  }
+
+  /** The last batch of those that go on from what is settled without a gap. */
+  #onward(e: Entry): Held | undefined {
+    let at = e.certificates.get(e.chain.height)?.get(e.chain.head), { height, head } = e.chain
     for (;;) {
-      const next = [...e.certificates.get(height + 1)?.values() ?? []].find(h => h.certificate.batch.prev === head)
-      if (next === undefined) return { height, head }
-      height++
+      const next = [...e.certificates.get(++height)?.values() ?? []].find(h => h.certificate.batch.prev === head)
+      if (next === undefined) return at
+      at = next
       head = next.digest
     }
+  }
+
+  /** The lowest batch held of the chain that ends with `h`, down to one that is settled here, and whether nothing is missing below it. */
+  #lowest(e: Entry, h: Held): { readonly height: number; readonly joins: boolean } {
+    for (let at = h;;) {
+      const { height, prev } = at.certificate.batch, below = height - 1
+      if (prev === (below === e.base.chain.height ? e.base.chain.head : e.heads.get(below))) return { height, joins: true }
+      const next = e.certificates.get(below)?.get(prev)
+      if (next === undefined) return { height, joins: false }
+      at = next
+    }
+  }
+
+  /** Whether the chain that ends with `from` goes through `at`. */
+  #passes(e: Entry, from: Held, at: ChainEnd): boolean {
+    for (let h: Held | undefined = from; h !== undefined; h = e.certificates.get(h.certificate.batch.height - 1)?.get(h.certificate.batch.prev)) {
+      const { height, prev } = h.certificate.batch
+      if (height === at.height) return h.digest === at.head
+      if (height === at.height + 1) return prev === at.head
+      if (height < at.height) return false
+      // From here down it is the chain settled here
+      if (h.digest === e.heads.get(height)) return at.head === e.heads.get(at.height)
+    }
+    return false
+  }
+
+  /** How far the certificates held reach without a gap, whether or not they can settle yet. */
+  reach(domain: string): ChainEnd {
+    const e = this.#entry(domain), tip = this.#tip(e), end = tip !== undefined && this.#lowest(e, tip).joins ? tip : this.#onward(e)
+    return end === undefined ? { height: e.chain.height, head: e.chain.head } : { height: end.certificate.batch.height, head: end.digest }
+  }
+
+  /** The batch settled here at `height`, or the last one below it: what this replica names when it asks for those above. */
+  settledAt(domain: string, height: number): ChainEnd {
+    const { base, chain, heads } = this.#entry(domain)
+    if (height >= chain.height) return { height: chain.height, head: chain.head }
+    const head = heads.get(height)
+    return head === undefined ? { height: base.chain.height, head: base.chain.head } : { height, head }
+  }
+
+  /**
+   * The height to ask past for the rest of the chain that ends at `tip`; null if nothing of it is missing, or nothing more
+   * comes. `asked` is the height last asked past. After a step a chain may branch off far below, and no reader knows
+   * where: each ask goes twice as deep under the lowest batch held of it.
+   */
+  lacks(domain: string, tip: ChainEnd | null, asked: number): number | null {
+    const e = this.#entry(domain), floor = e.base.chain.height
+    if (tip === null || tip.height <= floor) return null
+    const held = e.certificates.get(tip.height)?.get(tip.head)
+    if (held === undefined) return asked >= tip.height ? tip.height - 1 : null
+    const { height, joins } = this.#lowest(e, held)
+    return joins || height - 1 <= floor || asked < height - 1 ? null : Math.max(floor, height - 2 - 2 * (tip.height - height))
+  }
+
+  /** The certificates held that contradict one another. */
+  evidence(domain: string): readonly HeldCertificate[] {
+    const out = new Map<string, SequenceCertificate>()
+    for (const { a, b } of this.#domains.get(domain)?.conflicts ?? []) for (const c of [a, b]) out.set(sequenceBatchDigest(c.logId, c.domain, c.batch), c)
+    return [...out].map(([digest, certificate]) => ({ digest, certificate }))
+  }
+
+  /** The certificates above `height` of the chain that counts here, from below. */
+  chain(domain: string, height: number): readonly HeldCertificate[] {
+    const e = this.#entry(domain), out: HeldCertificate[] = []
+    for (let h = this.#tip(e); h !== undefined && h.certificate.batch.height > height; h = e.certificates.get(h.certificate.batch.height - 1)?.get(h.certificate.batch.prev)) out.push({ digest: h.digest, certificate: h.certificate })
+    return out.reverse()
+  }
+
+  /** The height past which somebody whose chain ends at `theirs` lacks certificates of the chain that counts here; null if they have it. */
+  owes(domain: string, theirs: ChainEnd | null): number | null {
+    const e = this.#entry(domain), floor = e.base.chain.height, tip = this.#tip(e)
+    if (tip === undefined || tip.digest === theirs?.head) return null
+    if (theirs === null) return floor
+    if (theirs.height <= floor || this.#passes(e, tip, theirs)) return theirs.height
+    const held = e.certificates.get(theirs.height)?.get(theirs.head), { step, height } = tip.certificate.batch
+    // It has all of this chain and more, or another one under the same step
+    if (held === undefined ? theirs.height >= height : sameStep(held.certificate.batch.step, step) || this.#passes(e, held, { height, head: tip.digest })) return null
+    const first = e.firsts.get(step.hash)
+    return first === undefined ? floor : Math.min(theirs.height, first.certificate.batch.height - 1)
   }
 
   /**
    * The certificates a replica whose chain reaches `from` lacks, by height: those above it, another
    * batch than its own at its height, and every pair that contradicts (evidence it may not have).
    */
-  after(domain: string, from: { readonly height: number; readonly head: string }): readonly { readonly digest: string; readonly certificate: SequenceCertificate }[] {
+  after(domain: string, from: ChainEnd): readonly HeldCertificate[] {
     const e = this.#domains.get(domain)
     if (e === undefined) return []
-    const out = new Map<string, SequenceCertificate>()
-    for (const { a, b } of e.conflicts) for (const c of [a, b]) out.set(sequenceBatchDigest(c.logId, c.domain, c.batch), c)
+    const out = new Map(this.evidence(domain).map(c => [c.digest, c.certificate]))
     for (const [height, held] of e.certificates) for (const [digest, h] of held) {
-      if (height > from.height || held.size > 1 || (height === from.height && digest !== from.head)) out.set(digest, h.certificate)
+      if (height > from.height || (height === from.height && digest !== from.head)) out.set(digest, h.certificate)
     }
     return [...out].map(([digest, certificate]) => ({ digest, certificate })).sort((a, b) => a.certificate.batch.height - b.certificate.batch.height)
   }
@@ -342,8 +455,6 @@ export class SequenceRuntime {
       this.#hold(c.domain, now, { certificate: c, digest, by })
       return now.conflicts.length > before ? 'conflict' : 'added'
     }
-    // Made before a recovery known here, under a number no binding has: nothing will ever certify it
-    if (bindings.some(b => b.recovery > c.batch.recovery) && !bindings.some(b => b.recovery === c.batch.recovery)) return 'invalid'
     if (!e.unjudged.some(h => sequenceBatchDigest(h.logId, h.domain, h.batch) === digest)) {
       e.unjudged.push(c)
       // The lowest heights are what settles next: past the bound, the highest goes
@@ -382,8 +493,37 @@ export class SequenceRuntime {
     // Two batches one binding's members certified at one height: they broke their fault bound
     const other = [...at.values()].find(o => o.by.some(ref => h.by.includes(ref)))
     at.set(h.digest, h)
+    if (height > (e.tips.get(h.certificate.batch.step.hash)?.certificate.batch.height ?? -1)) e.tips.set(h.certificate.batch.step.hash, h)
     e.record = null
     if (other !== undefined) this.#conflict(domain, e, height, other.certificate, h.certificate, other.by.filter(ref => h.by.includes(ref)))
+    // One that goes on from two batches after its step lies too, at whatever heights: each is known as a first once the batch below it is held
+    const below = e.certificates.get(height - 1)?.get(h.certificate.batch.prev)
+    if (below !== undefined) this.#first(domain, e, below, h)
+    for (const above of e.certificates.get(height + 1)?.values() ?? []) if (above.certificate.batch.prev === h.digest) this.#first(domain, e, h, above)
+  }
+
+  /** Let go of a certificate that never settles. */
+  #drop(e: Entry, h: Held): void {
+    const { height, step } = h.certificate.batch
+    e.certificates.get(height)!.delete(h.digest)
+    if (e.firsts.get(step.hash)?.digest === h.digest) e.firsts.delete(step.hash)
+    if (e.tips.get(step.hash)?.digest !== h.digest) return
+    e.tips.delete(step.hash)
+    for (let below = height; below > e.base.chain.height && !e.tips.has(step.hash); below--) {
+      const next = [...e.certificates.get(below)?.values() ?? []].find(o => sameStep(o.certificate.batch.step, step))
+      if (next !== undefined) e.tips.set(step.hash, next)
+    }
+  }
+
+  #first(domain: string, e: Entry, below: Held, h: Held): void {
+    const { step } = h.certificate.batch
+    if (sameStep(below.certificate.batch.step, step)) return
+    const other = e.firsts.get(step.hash)
+    if (other === undefined) e.firsts.set(step.hash, h)
+    else if (other.digest !== h.digest) {
+      const [a, b] = other.certificate.batch.height < h.certificate.batch.height ? [other, h] : [h, other]
+      this.#conflict(domain, e, a.certificate.batch.height, a.certificate, b.certificate, [...new Set([...a.by, ...b.by])])
+    }
   }
 
   #conflict(domain: string, e: Entry, height: number, a: SequenceCertificate, b: SequenceCertificate, by: readonly string[]): void {
@@ -399,51 +539,52 @@ export class SequenceRuntime {
     this.#report({ code: 'FINALITY_PROGRAM_UNAVAILABLE', domain, from: b.from, program: b.program.ref, rule: 'load', detail: err instanceof Error ? err.message : String(err) })
   }
 
-  /** Which binding judges the height after the chain's, in force from where; null while its start is not reached. */
-  #activate(domain: string, e: Entry, input: SequenceInput): SequenceWait | null {
-    const known = input.segment.bindings.filter((b, i) => i === 0 || b.from - 1 <= input.ceiling)
-    let next: SequenceBinding | null = null
-    for (let i = known.length - 1; i >= 0; i--) {
-      const b = known[i]!
-      const start = b.policy.start
-      if (start !== undefined) {
-        // In force already, or its position is this one: a chain that went past it, or reached it over
-        // another batch, contradicts what governance named
-        const ref = sequenceBindingRef(b)
-        if (e.active === null ? e.base.bindingRef === ref : sequenceBindingRef(e.active.binding) === ref) { next = b; break }
-        const at = start.height === e.chain.height ? e.chain.head : e.heads.get(start.height) ?? (start.height === e.base.chain.height ? e.base.chain.head : undefined)
-        if (start.height > e.chain.height) continue
-        if (at !== start.head || start.height < e.chain.height) return { kind: 'start', height: start.height }
-        next = b
-        break
-      }
-      if (i === 0 || b.from - 1 <= e.chain.authorityMs) { next = b; break }
-    }
-    if (next === null) return { kind: 'certificate' }
+  /** The binding that judges the height after the chain's under `step`: the last one the chain passed, or the step's own. */
+  #activate(e: Entry, known: readonly SequenceBinding[], step: StepName): SequenceBinding {
+    const under = known.filter(b => sameStep(b.step, step))
+    const next = under.findLast(b => b.from - 1 <= e.chain.authorityMs) ?? under[0]!
     if (e.active === null || sequenceBindingRef(e.active.binding) !== sequenceBindingRef(next)) {
       e.active = { binding: next, start: e.chain }
       e.record = null
     } else if (e.active.binding !== next) e.active = { ...e.active, binding: next }
-    return null
+    return next
   }
 
   /**
-   * The batches between the chain and the position governance named last (`SequencePolicy.start`), by
-   * height: a replica that comes after a conflict follows these through it. Null while the
-   * certificates held do not lead from the chain to that position.
+   * How the batches held lead from the chain to the first one under `last`, by height; or the height that one goes on from below the
+   * chain's end (`back`). `missing` while a batch below that one is not held.
+   *
+   * While no batch under `last` is held it is null, but for whoever orders now (`leads`): the longest way of batches the earlier
+   * orderers certified, through a contradiction too, since neither of two batches is the better one.
    */
-  #named(e: Entry, input: SequenceInput): ReadonlyMap<number, string> | null {
-    const start = input.segment.bindings.filter((b, i) => (i === 0 || b.from - 1 <= input.ceiling) && b.policy.start !== undefined).at(-1)?.policy.start
-    if (start === undefined || start.height <= e.chain.height) return null
-    const path = new Map<number, string>()
-    let digest = start.head
-    for (let height = start.height; height > e.chain.height; height--) {
-      const held = e.certificates.get(height)?.get(digest)
-      if (held === undefined) return null
-      path.set(height, digest)
-      digest = held.certificate.batch.prev
+  #way(e: Entry, last: StepName, leads: boolean): Way {
+    let any = false, back: number | null = null
+    for (const [, held] of [...e.certificates].sort(([a], [b]) => a - b)) for (const h of held.values()) {
+      if (!sameStep(h.certificate.batch.step, last)) continue
+      any = true
+      const path = new Map<number, string>()
+      let at: Held | undefined = h
+      while (at !== undefined) {
+        const batch: SequenceBatch = at.certificate.batch, below: number = batch.height - 1, { prev } = batch
+        path.set(batch.height, at.digest)
+        if (below === e.chain.height && prev === e.chain.head) return path
+        if (below < e.chain.height && prev === (below === e.base.chain.height ? e.base.chain.head : e.heads.get(below))) { back = below; break }
+        at = e.certificates.get(below)?.get(prev)
+      }
+      if (back !== null) return { back }
     }
-    return digest === e.chain.head ? path : null
+    if (any || !leads) return any ? 'missing' : null
+    const below = new Map<string, Held>()
+    let reached = new Set([e.chain.head]), tip: Held | undefined
+    for (let height = e.chain.height + 1; reached.size > 0; height++) {
+      const next = [...e.certificates.get(height)?.values() ?? []].filter(h => reached.has(h.certificate.batch.prev)).sort((a, b) => (a.digest < b.digest ? -1 : 1))
+      for (const h of next) below.set(h.digest, h)
+      tip = next[0] ?? tip
+      reached = new Set(next.map(h => h.digest))
+    }
+    const path = new Map<number, string>()
+    for (let at = tip; at !== undefined; at = below.get(at.certificate.batch.prev)) path.set(at.certificate.batch.height, at.digest)
+    return path.size === 0 ? null : path
   }
 
   /** Settle every batch that can settle now; returns the domain's record. */
@@ -453,17 +594,35 @@ export class SequenceRuntime {
     for (const f of input.held) { aliases.set(f.id, f); for (const a of f.aliases) aliases.set(a, f) }
     const open = (f: VerifierHeldFact) => !e.settled.has(f.id) && !e.refused.has(f.id) && f.t >= input.segment.from && f.t <= input.segment.until
     const before = e.waiting
-    const path = this.#named(e, input)
+    const known = input.segment.bindings.filter((b, i) => i === 0 || b.from - 1 <= input.ceiling)
+    const last = known.at(-1)!, single = sameStep(known[0]!.step, last.step), ofLast = new Set(known.filter(b => sameStep(b.step, last.step)).map(sequenceBindingRef))
+    e.last = last.step
+    const begun = () => single || (e.bindingRef !== null && ofLast.has(e.bindingRef))
+    let way: Way | undefined
     for (;;) {
       if (e.ends.has(input.segment.until)) { e.waiting = { kind: 'closed' }; break }
-      const waits = this.#activate(domain, e, input)
-      if (waits !== null) { e.waiting = waits; break }
-      const height = e.chain.height + 1
-      const { binding, start } = e.active!
+      const height = e.chain.height + 1, at = e.certificates.get(height)
+      // The batch of an earlier step, or the first of the last one, that settles next
+      let named: Held | undefined
+      if (!begun()) {
+        named = at?.get(e.restored.get(height)?.head ?? '')
+        if (named === undefined) {
+          if (way === undefined) way = this.#way(e, last.step, input.certifies?.(last.policy) === true)
+          if (way !== null && way !== 'missing') {
+            if ('back' in way) {
+              this.#activate(e, known, last.step)
+              e.waiting = { kind: 'back', height: way.back }
+              break
+            }
+            named = at?.get(way.get(height) ?? '')
+          }
+        }
+      }
+      const step = named?.certificate.batch.step ?? last.step
+      const binding = this.#activate(e, known, known.some(b => sameStep(b.step, step)) ? step : last.step), { start } = e.active!
       const ref = sequenceBindingRef(binding)
-      const named = path?.get(height)
-      // A contradicted height settles nothing more, until governance names the batch to go on from
-      if (named === undefined && e.conflicts.some(c => c.height <= height && c.by.includes(ref))) { e.waiting = { kind: 'conflict' }; break }
+      // A contradicted height settles nothing more under its step
+      if ((named === undefined || sameStep(step, last.step)) && e.conflicts.some(c => c.height <= height && c.by.includes(ref))) { e.waiting = { kind: 'conflict' }; break }
       // The lane ends with the batch whose authority cut passes its last author time
       if (e.chain.authorityMs >= input.segment.until) {
         for (const f of input.held) if (open(f)) e.refused.add(f.id)
@@ -473,10 +632,10 @@ export class SequenceRuntime {
         e.record = null
         continue
       }
-      const next = [...e.certificates.get(height)?.values() ?? []].find(h => h.by.includes(ref) && (named === undefined || h.digest === named))
+      const next = begun() ? [...at?.values() ?? []].find(h => h.by.includes(ref)) : named?.by.includes(ref) === true ? named : undefined
       if (next === undefined) {
-        const recovery = Math.max(binding.recovery, ...e.unjudged.map(c => c.batch.recovery))
-        e.waiting = recovery > binding.recovery ? { kind: 'recovery', recovery } : { kind: 'certificate' }
+        const step = e.unjudged.map(c => c.batch.step).find(s => !input.segment.bindings.some(b => sameStep(b.step, s)))
+        e.waiting = step !== undefined ? { kind: 'step', step } : { kind: 'certificate' }
         break
       }
       const { batch } = next.certificate
@@ -484,7 +643,7 @@ export class SequenceRuntime {
         // Certified over another history than the settled one: the batch below it is contradicted
         const below = [...e.certificates.get(e.chain.height)?.values() ?? []].find(h => h.digest === e.chain.head)
         if (e.chain.height > start.height) this.#conflict(domain, e, e.chain.height, below?.certificate ?? next.certificate, next.certificate, [ref])
-        e.certificates.get(height)!.delete(next.digest)
+        this.#drop(e, next)
         continue
       }
       if (batch.authorityMs > input.ceiling) { e.waiting = { kind: 'authority', throughMs: batch.authorityMs }; break }
@@ -506,7 +665,7 @@ export class SequenceRuntime {
       const decision = out !== null && 'decision' in out ? this.#guard(domain, e, binding, out.decision, next, ids, proposal) : null
       if (decision === null || decision.chain.height !== height) {
         // Certified by members of another binding, or an answer the guard refused: it never settles
-        e.certificates.get(height)!.delete(next.digest)
+        this.#drop(e, next)
         continue
       }
       this.#apply(domain, e, binding, decision.chain, decision.order, decision.refused, false)
@@ -530,7 +689,7 @@ export class SequenceRuntime {
       for (const f of input.held) if (open(f)) { e.refused.add(f.id); e.record = null }
     }
     if (e.record === null || JSON.stringify(before) !== JSON.stringify(e.waiting)) {
-      e.record = { chain: e.chain, order: e.order.slice(), cuts: e.cuts.slice(), refused: new Set(e.refused), waiting: e.waiting, conflicts: e.conflicts, active: e.active?.binding ?? null, ends: new Map(e.ends) }
+      e.record = { chain: e.chain, order: e.order.slice(), cuts: e.cuts.slice(), floors: e.floors.slice(), refused: new Set(e.refused), waiting: e.waiting, conflicts: e.conflicts, active: e.active?.binding ?? null, begun: begun(), ends: new Map(e.ends) }
     }
     return e.record
   }
@@ -541,16 +700,17 @@ export class SequenceRuntime {
     return certificates.get(chain.height)?.get(chain.head)?.certificate.batch
   }
 
-  /** The start and binding in force at the settled height (what a checkpoint records). */
+  /** The settled height, and the binding that judged its batch (what a checkpoint records). */
   position(domain: string): { readonly chain: SequenceChain; readonly bindingRef: string | null } {
     const e = this.#entry(domain)
-    return { chain: e.chain, bindingRef: e.active === null ? null : sequenceBindingRef(e.active.binding) }
+    return { chain: e.chain, bindingRef: e.bindingRef }
   }
 
   #apply(domain: string, e: Entry, binding: SequenceBinding, chain: SequenceChain, order: readonly string[], refused: readonly string[], restored: boolean): void {
     e.chain = chain
+    e.bindingRef = sequenceBindingRef(binding)
     e.heads.set(chain.height, chain.head)
-    for (const id of order) { e.order.push(id); e.cuts.push(chain.authorityMs); e.settled.add(id) }
+    for (const id of order) { e.order.push(id); e.cuts.push(chain.authorityMs); e.floors.push(chain.floorMs); e.settled.add(id) }
     for (const id of refused) e.refused.add(id)
     e.record = null
     e.restored.delete(chain.height)
@@ -584,7 +744,7 @@ export class SequenceRuntime {
     if (evidence !== null && evidence.length > MAX_CERTIFICATE_BYTES) return null
     const input = encodeVerifierCall({
       state: chain.height === start.height ? new Uint8Array() : encodeSequenceState(chain), evidence, decide: true,
-      context: encodeSequenceContext(this.#options.logId, domain, b.policy, b.recovery, b.from, start), ceiling, held, proposal: proposal.map(f => f.id).sort(), ...(check ? { check: true } : {}),
+      context: encodeSequenceContext(this.#options.logId, domain, b.policy, b.step, b.from, start), ceiling, held, proposal: proposal.map(f => f.id).sort(), ...(check ? { check: true } : {}),
     })
     perfCount('finality.verifierCalls')
     const out = callPinnedWasm(compiled, 'verify_finality', input, { kind: 'verifier', maxInstructions: verifierFuelBudget(input.length), result: 'bytes', maxOutputBytes: MAX_VERIFIER_OUTPUT_BYTES })
@@ -605,8 +765,8 @@ export interface HeaderCheck {
   readonly domain: string
   readonly policy: SequencePolicy
   readonly epoch: number
-  /** The recovery the caller knows of (`SequenceBinding.recovery`): a header after a later one is an error of its own (`SEQUENCE_RECOVERY_UNKNOWN`). */
-  readonly recovery: number
+  /** The step of that binding (`SequenceBinding.step`). A header under another one is an error of its own (`SEQUENCE_STEP_OTHER`): the caller may not know the log's last step yet. */
+  readonly step: StepName
   readonly header: SequenceHeader
   readonly proof: Uint8Array
 }
@@ -617,14 +777,14 @@ export interface HeaderCheck {
  * the next one). That the binding is the one in force at that height is the caller's to know.
  */
 export async function checkSequenceHeader(check: HeaderCheck, program: SequenceProgram = SEQUENCE_PROGRAM): Promise<{ readonly valid: boolean; readonly digest: string }> {
-  const { logId, domain, policy, epoch, recovery, header, proof } = check
-  const problem = sequencePolicyProblem(policy) ?? sequenceHeaderProblem(header) ?? (proof.length + 256 > MAX_CERTIFICATE_BYTES ? 'proof' : null)
+  const { logId, domain, policy, epoch, step, header, proof } = check
+  const problem = sequencePolicyProblem(policy) ?? sequenceHeaderProblem(header) ?? (proof.length + 320 > MAX_CERTIFICATE_BYTES ? 'proof' : null)
   if (problem !== null) throw new Error(`SEQUENCE_HEADER_INVALID: ${problem}`)
-  if (header.recovery > recovery) throw new Error(`SEQUENCE_RECOVERY_UNKNOWN: the header names recovery ${header.recovery}, and ${recovery} is the last one known here`)
+  if (!sameStep(header.step, step)) throw new Error(`SEQUENCE_STEP_OTHER: the header names step ${header.step.number} (${header.step.hash}), and the binding step ${step.number} (${step.hash})`)
   const compiled = await prepareProgram(program, undefined)
   const input = encodeVerifierCall({
     state: new Uint8Array(), evidence: encodeHeaderEvidence(header, proof), decide: true, check: true,
-    context: encodeSequenceContext(logId, domain, policy, recovery, epoch, sequenceGenesis(logId, domain)), ceiling: Number.POSITIVE_INFINITY, held: [], proposal: [],
+    context: encodeSequenceContext(logId, domain, policy, step, epoch, sequenceGenesis(logId, domain)), ceiling: Number.POSITIVE_INFINITY, held: [], proposal: [],
   })
   const out = callPinnedWasm(compiled, 'verify_finality', input, { kind: 'verifier', maxInstructions: verifierFuelBudget(input.length), result: 'bytes', maxOutputBytes: MAX_VERIFIER_OUTPUT_BYTES })
   if (!out.ok) throw new Error(`SEQUENCE_HEADER_UNCHECKED: ${out.reason}`)
@@ -635,7 +795,7 @@ export async function checkSequenceHeader(check: HeaderCheck, program: SequenceP
 
 function freshEntry(base: SequenceBase): Entry {
   return {
-    base, chain: base.chain, certificates: new Map(), heads: new Map(), order: [], cuts: [], settled: new Set(base.settled), refused: new Set(), conflicts: [], waiting: { kind: 'certificate' },
-    active: null, unjudged: [], restored: new Map(), lateKey: '', ends: new Map(), record: null,
+    base, chain: base.chain, bindingRef: base.bindingRef, certificates: new Map(), firsts: new Map(), tips: new Map(), heads: new Map(), order: [], cuts: [], floors: [], settled: new Set(base.settled), refused: new Set(), conflicts: [], waiting: { kind: 'certificate' },
+    active: null, last: null, unjudged: [], restored: new Map(), lateKey: '', ends: new Map(), record: null,
   }
 }

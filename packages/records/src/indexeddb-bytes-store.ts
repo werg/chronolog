@@ -297,12 +297,12 @@ export class IndexedDbBytesStore implements BytesStore {
     return this.conditionalBatch({ key, expected }, [{ key, value: next }], options)
   }
 
-  async conditionalBatch(condition: BytesStoreCondition, changes: readonly BytesStoreMutation[], options?: BytesStoreWriteOptions): Promise<boolean> {
-    const key = condition.key
-    assertRecordKey(key)
-    if (condition.expected !== null && !(condition.expected instanceof Uint8Array)) throw new Error('BYTES_STORE_COMPARE_INVALID')
-    if (changes.length > BYTES_STORE_CONDITIONAL_BATCH_LIMIT) throw new Error('BYTES_STORE_BATCH_LIMIT')
-    const before = condition.expected === null ? null : Uint8Array.from(condition.expected)
+  async conditionalBatch(condition: BytesStoreCondition | null, changes: readonly BytesStoreMutation[], options?: BytesStoreWriteOptions): Promise<boolean> {
+    const key = condition?.key, expected = condition?.expected ?? null
+    if (key !== undefined) assertRecordKey(key)
+    if (expected !== null && !(expected instanceof Uint8Array)) throw new Error('BYTES_STORE_COMPARE_INVALID')
+    if (condition !== null && changes.length > BYTES_STORE_CONDITIONAL_BATCH_LIMIT) throw new Error('BYTES_STORE_BATCH_LIMIT')
+    const before = expected === null ? null : Uint8Array.from(expected)
     const encoded = new Map<string, Uint8Array | null>()
     for (const change of changes) {
       assertRecordKey(change.key)
@@ -318,6 +318,20 @@ export class IndexedDbBytesStore implements BytesStore {
         return await this.#writeTx(touchesCas ? [TABLE, CHANGELOG, CHANGELOG_META] : [TABLE, CHANGELOG], durability, tx => {
           const table = tx.objectStore(TABLE)
           let written = false
+          const write = (): void => {
+            const log = tx.objectStore(CHANGELOG)
+            for (const [mutationKey, raw] of encoded) {
+              if (raw === null) table.delete(mutationKey)
+              else table.put(raw, mutationKey)
+              log.add({ key: mutationKey, deleted: raw === null })
+            }
+            if (touchesCas) bumpCasGen(tx)
+            written = true
+          }
+          if (key === undefined) {
+            write()
+            return () => written
+          }
           const request = table.get(key)
           request.onsuccess = () => {
             try {
@@ -326,14 +340,7 @@ export class IndexedDbBytesStore implements BytesStore {
               const current = value === undefined ? null : decodeRecordValueSync(key, value, 'INDEXEDDB_VALUE_CORRUPT')
               if (before === null ? current !== null : current === null || before.length !== current.length ||
                 !before.every((byte, index) => byte === current[index])) return
-              const log = tx.objectStore(CHANGELOG)
-              for (const [mutationKey, raw] of encoded) {
-                if (raw === null) table.delete(mutationKey)
-                else table.put(raw, mutationKey)
-                log.add({ key: mutationKey, deleted: raw === null })
-              }
-              if (touchesCas) bumpCasGen(tx)
-              written = true
+              write()
             } catch (error) {
               failure = error
               tx.abort()

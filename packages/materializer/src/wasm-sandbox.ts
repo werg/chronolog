@@ -8,7 +8,6 @@ export {
   instrumentWasmModule, WasmModuleRejectedError,
   WASM_MAX_CALL_DEPTH, WASM_LOCALS_PER_DEPTH_UNIT,
   WASM_FUEL_GLOBAL_EXPORT, WASM_DEPTH_GLOBAL_EXPORT, WASM_GROW_REFUSED_GLOBAL_EXPORT,
-  PAGES_IMPORT_MODULE, ALLOWED_PAGES_IMPORTS,
 } from './wasm-instrumentation.js'
 export type { WasmInstrumentationOptions, InstrumentWasmOptions, InstrumentedWasm } from './wasm-instrumentation.js'
 export { lowerWasmExceptions } from './wasm-exception-lowering.js'
@@ -23,7 +22,6 @@ import {
   type JetOutcome,
   type HostCapabilityProfile,
   type JetRegistry,
-  type MeteringPolicy,
   type UsageVector,
 } from '@chronolog/kernel'
 import {
@@ -123,23 +121,17 @@ export interface WasmCallHostContext extends WasmPolicy {
 
 export interface WasmReducerInvocationInput {
   readonly wasmHash: string
-  readonly method: 'reduce' | 'query' | 'describe' | 'onConflict'
+  readonly method: 'reduce' | 'query' | 'describe'
   /** Lowercase-hex log id (envelope `logId`). */
   readonly logId: string
   readonly state: JsonValue
   readonly payload: JsonValue
   readonly tx?: {
     readonly logId?: string
-    readonly importedFrom?: JsonValue
     readonly opId: string
     readonly author: string
     readonly authorTimestampMs: number
     readonly operationId: string
-  }
-  readonly conflict?: {
-    readonly code: string
-    readonly detail?: string
-    readonly checkIndex?: number
   }
   readonly topics: Readonly<Record<string, JsonValue>>
   readonly config?: JsonValue
@@ -149,17 +141,6 @@ export interface WasmReducerInvocationInput {
 export type WasmReducerInvocationResult =
   | { readonly ok: true; readonly value: JsonValue; readonly usage?: UsageVector }
   | { readonly ok: false; readonly code: string; readonly detail?: string; readonly usage?: UsageVector }
-
-/**
- * Enforce Chronolog's metering contract: Sovereign / Paranoid logs MUST run under `'bytecode'`
- * metering; `'cooperative'` or `'none'` are permitted ONLY for explicitly cooperative / trusted logs.
- */
-export function validateMeteringPolicy(metering: MeteringPolicy, sovereign: boolean): MeteringPolicy {
-  if (sovereign && metering !== 'bytecode') {
-    throw new Error(`METERING_POLICY_FORBIDDEN_SOVEREIGN:${metering}`)
-  }
-  return metering
-}
 
 /** Projection used to compare jet and canonical results: bytes become `{ $bytes: hex }`. */
 function jetComparable(value: unknown): JsonValue {
@@ -488,7 +469,7 @@ export class WasmSandbox {
   #invokeJsonOnInstance(
     instance: WebAssembly.Instance,
     exportName: string,
-    input: JsonValue,
+    input: string,
     metered: <T>(fn: () => T) => T,
   ): JsonValue {
     const mem = instance.exports.memory
@@ -498,7 +479,7 @@ export class WasmSandbox {
     if (typeof alloc !== 'function') throw new Error('WASM_ALLOC_MISSING')
     if (typeof fn !== 'function') throw new Error(`WASM_EXPORT_NOT_FOUND:${exportName}`)
 
-    const inputBytes = utf8(JSON.stringify(input))
+    const inputBytes = utf8(input)
     const inPtr = Number(metered(() => (alloc as (n: number) => number)(inputBytes.byteLength))) >>> 0
     if (inPtr + inputBytes.byteLength > mem.buffer.byteLength) throw new Error('WASM_OUT_OF_BOUNDS_INPUT')
     new Uint8Array(mem.buffer, inPtr, inputBytes.byteLength).set(inputBytes)
@@ -531,24 +512,24 @@ export class WasmSandbox {
     host: WasmCallHostContext,
   ): JsonValue {
     const { instance, metered } = this.#instantiate(wasmHash, host)
-    return this.#invokeJsonOnInstance(instance, exportName, input, metered)
+    return this.#invokeJsonOnInstance(instance, exportName, JSON.stringify(input), metered)
   }
 
   /** Execute a standalone pure WASM topic reducer (chronolog-wasm/v1 ABI). */
   invokeReducer(input: WasmReducerInvocationInput): WasmReducerInvocationResult {
+    // Reads every topic, before the program runs: a topic still to load ends the call, not the program
+    const envelope = JSON.stringify({
+      state: input.state,
+      payload: input.payload,
+      tx: input.tx === undefined ? null : { ...input.tx, payload: input.payload },
+      topics: input.topics,
+      config: input.config ?? null,
+      logId: input.logId,
+    })
     try {
       const { instance, metered } = this.#instantiate(input.wasmHash, input.host)
       if (typeof instance.exports[input.method] !== 'function') {
         return { ok: false, code: `vm:missing_method:${input.method}` }
-      }
-      const envelope: JsonValue = {
-        state: input.state,
-        payload: input.payload,
-        tx: input.tx === undefined ? null : { ...input.tx, payload: input.payload },
-        conflict: input.conflict ?? null,
-        topics: input.topics,
-        config: input.config ?? null,
-        logId: input.logId,
       }
       const value = this.#invokeJsonOnInstance(instance, input.method, envelope, metered)
       const withUsage = input.host.fuel.costSchedule !== null ? { usage: input.host.fuel.usage() } : {}

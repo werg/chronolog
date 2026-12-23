@@ -10,10 +10,10 @@ description = "Chronolog's one ML-DSA-65 implementation: RustCrypto ml-dsa (the 
 crate-type = ["cdylib", "rlib"]
 
 [dependencies]
-ml-dsa = { version = "=0.1.2", default-features = false, features = ["alloc", "rand_core", "zeroize"] }
-shake = "=0.1.0"
+ml-dsa = { version = "=0.1.2", default-features = false, features = ["rand_core", "zeroize"] }
+shake = { version = "=0.1.0", default-features = false }
 rand_core = "=0.10.1"
-zeroize = "1"
+zeroize = { version = "1", default-features = false }
 hybrid-array = "=0.4.16"
 
 [profile.release]

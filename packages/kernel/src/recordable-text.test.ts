@@ -1,5 +1,11 @@
 import { describe, expect, it } from 'vitest'
-import { TextKeysMergedError, wellFormedText } from './recordable-text.js'
+import { STATE_MAX_DEPTH, STATE_NAME_MAX_BYTES, storable, TextKeysMergedError, wellFormedText } from './recordable-text.js'
+
+it('a state is storable within the limits of the state tree', () => {
+  const nested = (levels: number): unknown => Array.from({ length: levels }).reduce<unknown>(inner => [inner], 1)
+  for (const fine of [null, 1.5, 'x', undefined, { a: [new Uint8Array(3), { b: false }] }, nested(STATE_MAX_DEPTH), { ['n'.repeat(STATE_NAME_MAX_BYTES)]: 1 }]) expect(storable(fine)).toBe(true)
+  for (const not of [Number.NaN, Infinity, [1, -Infinity], () => 1, new Date(), nested(STATE_MAX_DEPTH + 1), { ['n'.repeat(STATE_NAME_MAX_BYTES + 1)]: 1 }, { ['é'.repeat(STATE_NAME_MAX_BYTES / 2 + 1)]: 1 }, 'x'.repeat(64 * 1024 * 1024 + 1)]) expect(storable(not)).toBe(false)
+})
 
 describe('wellFormedText', () => {
   it('puts U+FFFD for each half of a character, in keys too, and leaves everything else alone', () => {

@@ -29,9 +29,31 @@ import {
   type ReleaseChannelEntry,
 } from './index.js'
 import { deriveInitialQuorumFromGenesis } from './release-track.js'
-import { ContentAddressedStore } from '@chronolog/records'
+import { putWasiProcV3Descriptor } from '@chronolog/materializer'
+import { casRef, ContentAddressedStore, parseCasRef, putBlobDag } from '@chronolog/records'
+import { wat } from '../../materializer/src/wasi-proc-v3-test-fixture.js'
 
 const jsonBytes = (v: unknown) => utf8(JSON.stringify(v))
+
+/** The migration of `fixtures/track-migration.mjs` (a one-digit state plus two) as a `wasi-proc-v3` command. Its descriptor's hash. */
+async function putCommandMigration(cas: ContentAddressedStore): Promise<string> {
+  const before = '{"fromSchemaVersion":"1","state":'
+  const program = wat(`(module
+    (import "wasi_snapshot_preview1" "fd_read" (func $read (param i32 i32 i32 i32) (result i32)))
+    (import "wasi_snapshot_preview1" "fd_write" (func $write (param i32 i32 i32 i32) (result i32)))
+    (memory (export "memory") 1)
+    (data (i32.const 64) "{\\22passed\\22:true,\\22state\\22:?}")
+    (func (export "_start")
+      (i32.store (i32.const 0) (i32.const 1024)) (i32.store (i32.const 4) (i32.const 1024))
+      (drop (call $read (i32.const 0) (i32.const 0) (i32.const 1) (i32.const 8)))
+      (i32.store8 (i32.const 87) (i32.add (i32.load8_u (i32.const ${1024 + before.length})) (i32.const 2)))
+      (i32.store (i32.const 0) (i32.const 64)) (i32.store (i32.const 4) (i32.const 25))
+      (drop (call $write (i32.const 1) (i32.const 0) (i32.const 1) (i32.const 8)))))`)
+  return parseCasRef(await putWasiProcV3Descriptor(cas, {
+    format: 'chronolog-wasi-process-descriptor/v3', profile: 'wasi-proc-v3', program: casRef((await putBlobDag(cas, program, 'public')).hash),
+    maxMemoryBytes: 65_536, maxFuel: 1_000_000,
+  }))
+}
 
 describe('Workstream A: Quorum cuts, selective Prolly import, pending chunks, and governed track', () => {
   it('verifies M-of-N quorum cuts, contiguous rotation chains across skipped rotations, and rejects tampered/stale chains', async () => {
@@ -122,7 +144,7 @@ describe('Workstream A: Quorum cuts, selective Prolly import, pending chunks, an
     expect(verifyExportedViewCutQuorum(rogueCut, initial).ok).toBe(false)
   })
 
-  it.each(['pass', 'fail', 'missing'])('migration %s enforces governed track alias pinning, Prolly range completeness, chunked pending-import assembly, chunk-aware coalescing, soak activation, and rebind auto-detach', async (scenario) => {
+  it.each(['pass', 'wasi', 'fail', 'missing'])('migration %s enforces governed track alias pinning, Prolly range completeness, chunked pending-import assembly, chunk-aware coalescing, soak activation, and rebind auto-detach', async (scenario) => {
     const fail = scenario === 'fail'
     let clock = 10_000
     const serviceKey = createLogIdentity()
@@ -141,10 +163,14 @@ describe('Workstream A: Quorum cuts, selective Prolly import, pending chunks, an
     // Publish cut 1 on `channel/production` with `std/*`, `advisory/*`, and `template/notes`
     const modules = new ContentAddressedStore({ store: new MemoryBytesStore() })
     const upgraded = await modules.put(utf8('export default { reduce(s) { return { ok:true, state:s+10 } }, query(s) { return s } }'), [], 'public')
-    const migration = await modules.put(await readFile(new URL('./fixtures/track-migration.mjs', import.meta.url)), [], 'public')
+    // `wasi`: the same migration as a command that reads the state from its standard input, checked by a second run of itself
+    const command = scenario === 'wasi'
+    const migration = command ? await putCommandMigration(modules)
+      : await modules.put(await readFile(new URL('./fixtures/track-migration.mjs', import.meta.url)), [], 'public')
+    const migrationNodes = await modules.collectSubgraph([migration], { allowedPartition: 'public' })
     const stdEntry: ReleaseChannelEntry = { version: '1.0.0', seq: 1, pkgRef: `cas:sha256-${upgraded}`,
       stateSchemaVersion: fail ? 'bad' : '2', migration: 'auto-drv', migrationProgram: {
-        pkgRef: `cas:sha256-${migration}`, profile: 'quickjs-inline', fromSchemaVersions: ['1'], toSchemaVersion: fail ? 'bad' : '2',
+        pkgRef: `cas:sha256-${migration}`, ...(command ? { profile: 'wasi-proc-v3' as const, testPkgRef: `cas:sha256-${migration}` } : { profile: 'quickjs-inline' as const }), fromSchemaVersions: ['1'], toSchemaVersion: fail ? 'bad' : '2',
       }, security: 'normal', publishedAtMs: 10_100, revoked: false }
     const advEntry: ReleaseChannelEntry = { version: '1.0.0', seq: 1, security: 'critical', publishedAtMs: 10_100, revoked: false }
     const tplEntry: ReleaseChannelEntry = { version: '1.0.0', seq: 1, treeRoot: `cas:sha256-${'2'.repeat(64)}`, security: 'normal', publishedAtMs: 10_100, revoked: false }
@@ -191,8 +217,8 @@ describe('Workstream A: Quorum cuts, selective Prolly import, pending chunks, an
     const app = await open()
     const original = await app.cas.put(utf8('export default { reduce(s) { return { ok:true, state:s+1 } }, query(s) { return s } }'), [], 'public')
     await app.cas.putManyVerified([{ hash: upgraded, bytes: (await modules.get(upgraded, 'public'))!.bytes, partition: 'public' }])
-    if (scenario !== 'missing') await app.cas.putManyVerified([{ hash: migration, bytes: (await modules.get(migration, 'public'))!.bytes, partition: 'public' }])
-    await app.session.publishContent(scenario === 'missing' ? [original, upgraded] : [original, upgraded, migration])
+    if (scenario !== 'missing') await app.cas.putManyVerified(migrationNodes)
+    await app.session.publishContent(scenario === 'missing' ? [original, upgraded] : [original, upgraded, ...migrationNodes.map(node => node.hash)])
     clock += 10
     expect((await app.session.bindTopic({ topic: 'notes', domain: 'app', module: `cas:sha256-${original}`, config: { stateSchemaVersion: '1' }, initialState: 0 })).ok).toBe(true)
 
@@ -370,7 +396,7 @@ describe('Workstream A: Quorum cuts, selective Prolly import, pending chunks, an
     await app.sync()
     if (scenario === 'missing') {
       expect(app.session.interruptedFolds.get('app')?.message).toContain('TRACK_CONTENT_MISSING')
-      await app.cas.putManyVerified([{ hash: migration, bytes: (await modules.get(migration, 'public'))!.bytes, partition: 'public' }])
+      await app.cas.putManyVerified(migrationNodes)
       await app.session.publishContent([migration])
       await app.sync()
       expect(app.session.interruptedFolds.has('app')).toBe(false)
@@ -380,7 +406,7 @@ describe('Workstream A: Quorum cuts, selective Prolly import, pending chunks, an
       await app.close()
       return
     }
-    expect(app.session.bindings().find(b => b.topic === 'notes')?.module).toBe(stdEntry.pkgRef)
+    expect(app.session.bindings().find(b => b.topics.includes('notes'))?.module).toBe(stdEntry.pkgRef)
     expect((await (await app.submit({ updates: [{ topic: 'notes', command: 'add', input: {} }] })).materialized()).outcome).toBe('accepted')
     expect(await app.query('notes', {})).toBe(12)
     await app.sync()

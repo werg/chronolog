@@ -12,8 +12,7 @@ import { createSqliteCasDriver } from './driver.js'
 const ALLOWED_IMPORTS = [
   'env.emscripten_resize_heap',
   'env.js_cas_filesize', 'env.js_cas_read', 'env.js_cas_truncate', 'env.js_cas_write',
-  'env.js_chronolog_author_last_op', 'env.js_chronolog_can', 'env.js_chronolog_history_col',
-  'env.js_chronolog_history_count', 'env.js_chronolog_history_num', 'env.js_chronolog_op_outcome',
+  'env.js_chronolog_author_last_op', 'env.js_chronolog_can',
   'env.js_chronolog_topic_json', 'env.js_chronolog_topic_last_op', 'env.js_chronolog_topic_query',
   'env.js_chronolog_topics_col', 'env.js_chronolog_topics_count', 'env.js_ddl_authorize', 'env.js_progress',
 ]

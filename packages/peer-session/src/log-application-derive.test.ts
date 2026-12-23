@@ -3,10 +3,10 @@ import { deferred } from './content-test-fixture.js'
 import { isJoined } from './datalog-authority.js'
 import { extractClaimAssertions } from '@chronolog/derivations'
 import {
-  WASI_PROCESS_DESCRIPTOR_FORMAT, WASI_PROCESS_PROFILE, putWasiProcessDescriptor, resetDerivationJobRunners,
+  WASI_PROC_V3_DESCRIPTOR_FORMAT, WASI_PROC_V3_PROFILE, putWasiProcV3Descriptor,
 } from '@chronolog/materializer'
 import { MemoryBytesStore, casRef, putBlobDag, putPackageDag } from '@chronolog/records'
-import * as processRunner from '../../materializer/src/wasi-process-derive-runner.js'
+import * as wasi from '../../materializer/src/wasi-proc-v3.js'
 import { buildInvocationWasiProcWasm } from '../../materializer/src/wasi-process-test-fixture.js'
 import { ANYONE, SIGNED_IN } from '@chronolog/authority'
 import { LogApplicationSession } from './log-application.js'
@@ -29,13 +29,9 @@ export default {
         : { ok: true, state: (state ?? 0) + 1 };
     }
     const stdin = 'cas:sha256-' + put(tx.payload.stdin);
-    const result = derive({ fn: ctx.config.derive.descriptors[0], inputs: {
-      inputs: { stdin }, params: { args: [tx.payload.useFactId ? tx.factId : 'echo'], env: {}, intentId: tx.opId, authorTimestampMs: tx.authorTimestampMs, pageRoots: [] },
-    }, context: null });
+    const result = derive({ fn: ctx.config.derive.descriptors[0], inputs: { args: [tx.payload.useFactId ? tx.factId : 'echo'], stdinRef: stdin, intentId: tx.opId, timeMs: tx.authorTimestampMs }, context: null });
     if (result.rejected) return { ok: false, code: result.rejected };
-    const node = JSON.parse(get(result.stdoutRef));
-    let text = '';
-    for (let i = 0; i < node.bytesHex.length; i += 2) text += String.fromCharCode(parseInt(node.bytesHex.slice(i, i + 2), 16));
+    const text = result.stdout;
     return { ok: true, state: { count: (state?.count ?? 0) + 1, operationId: tx.operationId, opId: tx.opId, text, result } };
   },
   query(state) { return state; },
@@ -53,8 +49,8 @@ async function setup(context: TestContext, publish: boolean | 'own' = false) {
   context.onTestFinished(() => app.close())
   await app.sync()
   const wasm = await putBlobDag(app.cas, buildInvocationWasiProcWasm(), 'public')
-  const descriptor = await putWasiProcessDescriptor(app.cas, {
-    format: WASI_PROCESS_DESCRIPTOR_FORMAT, profile: WASI_PROCESS_PROFILE, program: casRef(wasm.hash),
+  const descriptor = await putWasiProcV3Descriptor(app.cas, {
+    format: WASI_PROC_V3_DESCRIPTOR_FORMAT, profile: WASI_PROC_V3_PROFILE, program: casRef(wasm.hash),
     maxMemoryBytes: 1024 * 1024, maxFuel: 1_000_000,
   })
   const module = await putPackageDag(app.cas, {
@@ -143,7 +139,7 @@ describe('application submissions with same-fact derivation claims', () => {
     await app.sync()
     const claims = async (id: string) => extractClaimAssertions((await app.exportHistory({ factIds: [id] })).facts[0]!.fact)
     expect(await claims(other.id)).toEqual([])
-    expect(await claims(own.id)).toMatchObject([{ runtime: 'wasi-proc-v2' }])
+    expect(await claims(own.id)).toMatchObject([{ runtime: 'wasi-proc-v3' }])
     expect(await claims(plain.id)).toEqual([])
     expect(await app.session.publishAttestations()).toBe(0)
   })
@@ -154,17 +150,14 @@ describe('application submissions with same-fact derivation claims', () => {
     const second = await app.submit({ operationId: 'opt-out', updates: updates('plain'), attest: false })
     await app.sync()
     const fact = async (id: string) => (await app.exportHistory({ factIds: [id] })).facts[0]!.fact
-    expect(extractClaimAssertions(await fact(first.id))).toMatchObject([{ runtime: 'wasi-proc-v2' }])
+    expect(extractClaimAssertions(await fact(first.id))).toMatchObject([{ runtime: 'wasi-proc-v3' }])
     expect(extractClaimAssertions(await fact(second.id))).toEqual([])
   })
 
   it('reuses one Wasm execution across a matching explicit simulation and attested submit', async context => {
     const { app } = await setup(context, true)
-    const run = vi.fn(processRunner.createWasiProcessDescriptorRunner())
-    const spy = vi.spyOn(processRunner, 'createWasiProcessDescriptorRunner').mockReturnValue(run)
-    // The runner is created once per thread: an earlier test in this file may have made it already
-    resetDerivationJobRunners()
-    context.onTestFinished(() => { spy.mockRestore(); resetDerivationJobRunners() })
+    const run = vi.spyOn(wasi, 'executeWasiProcV3')
+    context.onTestFinished(() => { run.mockRestore() })
     const submission = { operationId: 'simulate-and-submit', authorTimeMs: Date.now(), updates: updates('once') }
     const simulation = await app.simulate(submission)
     expect(simulation.outcomes.map(outcome => outcome.outcome)).toEqual(['accepted', 'accepted'])
@@ -193,9 +186,8 @@ describe('application submissions with same-fact derivation claims', () => {
 
   it('reuses the run of a simulation without ids by the submit right after it, and runs again once anything was written in between', async context => {
     const { app } = await setup(context, true)
-    const run = vi.fn(processRunner.createWasiProcessDescriptorRunner())
-    const spy = vi.spyOn(processRunner, 'createWasiProcessDescriptorRunner').mockReturnValue(run)
-    context.onTestFinished(() => { spy.mockRestore() })
+    const run = vi.spyOn(wasi, 'executeWasiProcV3')
+    context.onTestFinished(() => { run.mockRestore() })
     const simulation = await app.simulate({ updates: updates('implicit') })
     expect(simulation.operationId).toMatch(/^sim\./u)
     expect(run).toHaveBeenCalledTimes(1)
@@ -282,7 +274,7 @@ describe('application submissions with same-fact derivation claims', () => {
     expect(await app.query('process', null)).toMatchObject({ count: 1, text: 'echo\0cold' })
     expect(await app.query('publication', null)).toBe(1)
     const fact = (await app.exportHistory({ factIds: [operation.id] })).facts[0]!.fact
-    expect(extractClaimAssertions(fact)).toMatchObject([{ kind: 'execution', runtime: 'wasi-proc-v2' }])
+    expect(extractClaimAssertions(fact)).toMatchObject([{ kind: 'execution', runtime: 'wasi-proc-v3' }])
     expect(extractClaimAssertions(fact)).toHaveLength(1)
     expect(app.builtins.progress('chronolog:machine').phase).toBe('idle')
     expect(app.builtins.progress('chronolog:sqlite').phase).toBe('idle')
@@ -303,9 +295,10 @@ describe('application submissions with same-fact derivation claims', () => {
     await expect(app.submit(submission)).rejects.toMatchObject({
       code: 'FOLD_INTERRUPTED', reason: 'missing-content', missing: [programHash],
     })
-    expect(missing.mock.calls.flatMap(([, hashes]) => hashes).filter(hash => hash === programHash)).toHaveLength(1)
+    // Before the run, then for it with all its parts, then by itself: and no more
+    expect(missing.mock.calls.flatMap(([, hashes]) => hashes).filter(hash => hash === programHash)).toHaveLength(3)
     expect(await app.operations.get(submission.operationId)).toBeNull()
-    expect(app.history({ topics: ['process'], limit: 32 }).commands).toEqual([])
+    expect((await app.history({ topics: ['process'], limit: 32 })).commands).toEqual([])
     expect(await app.query('process', null)).toBeNull()
     expect(await app.query('publication', null)).toBeNull()
     missing.mockRestore()
@@ -314,7 +307,7 @@ describe('application submissions with same-fact derivation claims', () => {
     await app.sync()
     expect((await operation.finalized()).outcome).toBe('accepted')
     expect(await app.query('process', null)).toMatchObject({ count: 1, text: 'echo\0after recovery' })
-    expect(app.history({ topics: ['process'], limit: 32 }).commands).toHaveLength(1)
+    expect((await app.history({ topics: ['process'], limit: 32 })).commands).toHaveLength(1)
   })
 
   it('attests once, finalizes both parts, and retains the original write across concurrent retries and reopen', async context => {
@@ -337,7 +330,7 @@ describe('application submissions with same-fact derivation claims', () => {
     expect(app.session.finalCommand('os', first.id)?.parts.map(part => part.outcome)).toEqual(['accepted', 'accepted'])
     const original = (await app.exportHistory({ factIds: [first.id] })).facts[0]!.fact
     expect(original.parts.filter(part => part.kind === 'command')).toHaveLength(2)
-    expect(extractClaimAssertions(original)).toMatchObject([{ kind: 'execution', runtime: 'wasi-proc-v2' }])
+    expect(extractClaimAssertions(original)).toMatchObject([{ kind: 'execution', runtime: 'wasi-proc-v3' }])
     expect(extractClaimAssertions(original)).toHaveLength(1)
     expect(app.builtins.progress('chronolog:machine').phase).toBe('idle')
     expect(app.builtins.progress('chronolog:sqlite').phase).toBe('idle')
@@ -589,7 +582,7 @@ describe('who decides derivations: the decide capability', () => {
           kind: 'execution',
           derivationHash: 'a'.repeat(64),
           outputRoot: casRef(programHash),
-          runtime: 'wasi-proc-v2',
+          runtime: 'wasi-proc-v3',
           intentId: 'b'.repeat(64),
           context: { reads: casRef(programHash) },
         }),

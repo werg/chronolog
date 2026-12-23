@@ -6,7 +6,7 @@
  * started from is left as it was.
  */
 import { describe, expect, it } from 'vitest'
-import fc from 'fast-check'
+import * as fc from 'fast-check'
 import { utf8 } from '@chronolog/canonical'
 import { ProllyMemoryTree, prollyTreeRoot } from '@chronolog/prolly'
 import type { ProllyKeyMode, ProllyMutation } from '@chronolog/prolly'
@@ -30,10 +30,10 @@ const wholeRoot = (model: Map<string, Uint8Array>, keyMode: ProllyKeyMode, chunk
 
 describe('ProllyMemoryTree', () => {
   for (const keyMode of ['order-keyed', 'hash-keyed'] as const) {
-    it(`mutates to the root a whole build gives (${keyMode}, a small chunker)`, () => {
+    it(`mutates to the root a whole build gives (${keyMode}, a small chunker)`, async () => {
       const chunker = { targetSize: 4, minSize: 2, maxSize: 8 }
-      fc.assert(
-        fc.property(fc.array(fc.array(arbMutation(300), { minLength: 1, maxLength: 40 }), { minLength: 1, maxLength: 12 }), batches => {
+      await fc.assert(
+        fc.asyncProperty(fc.array(fc.array(arbMutation(300), { minLength: 1, maxLength: 40 }), { minLength: 1, maxLength: 12 }), async batches => {
           const model = new Map<string, Uint8Array>()
           let tree = ProllyMemoryTree.build([], { keyMode, domain: 'memory-tree', chunker })
           for (const batch of batches) {
@@ -51,13 +51,13 @@ describe('ProllyMemoryTree', () => {
     })
   }
 
-  it('keeps the default chunker root across sparse edits of a large tree', () => {
+  it('keeps the default chunker root across sparse edits of a large tree', async () => {
     const model = new Map<string, Uint8Array>()
     for (let i = 0; i < 3_000; i++) model.set(`k${i}`, utf8(`v${i}`))
     let tree = ProllyMemoryTree.build([...model].map(([k, v]) => ({ key: utf8(k), value: v })), { keyMode: 'order-keyed', domain: 'memory-tree' })
     expect(tree.root).toBe(wholeRoot(model, 'order-keyed'))
-    fc.assert(
-      fc.property(fc.array(arbMutation(3_500), { minLength: 1, maxLength: 20 }), batch => {
+    await fc.assert(
+      fc.asyncProperty(fc.array(arbMutation(3_500), { minLength: 1, maxLength: 20 }), async batch => {
         tree = tree.mutate(batch)
         apply(model, batch)
         expect(tree.root).toBe(wholeRoot(model, 'order-keyed'))

@@ -23,8 +23,8 @@ import { KEY_ID, WHOLE_KEY, idList, idOf } from './shared/key-id.mjs';
 const SIGNATURE_HEX = /^[0-9a-f]{6618}$/;
 const CAS_REF = /^cas:sha256-[0-9a-f]{64}$/;
 const CLAIM_FORMAT = 'chronolog-attestation/v1';
-const DERIVATION_KINDS = ['build', 'publication', 'state', 'control', 'checkpoint', 'verify'];
-const CLAIM_KEYS = ['format', 'kind', 'drvRef', 'outputRef', 'runtime', 'verdict', 'notes', 'context', 'steps'];
+const DERIVATION_KINDS = ['build', 'publication'];
+const CLAIM_KEYS = ['format', 'kind', 'drvRef', 'outputRef', 'runtime', 'verdict', 'notes', 'context'];
 const SANCTIONS = ['distrust', 'revoke-role'];
 const MAX_RESOLVED = 256;
 const MAX_VOTES = 64;
@@ -42,7 +42,6 @@ function claimMessage(p) {
   if (Object.keys(p).some(k => !CLAIM_KEYS.includes(k))) return null;
   if (typeof p.outputRef !== 'string' || !CAS_REF.test(p.outputRef)) return null;
   if (p.drvRef !== undefined && (typeof p.drvRef !== 'string' || !CAS_REF.test(p.drvRef))) return null;
-  if (p.steps !== undefined && (typeof p.steps !== 'string' || !CAS_REF.test(p.steps) || p.kind === 'audit')) return null;
   if (p.kind === 'audit') {
     if (p.verdict !== 'approved' && p.verdict !== 'revoked') return null;
   } else if (!DERIVATION_KINDS.includes(p.kind) || typeof p.drvRef !== 'string' || typeof p.runtime !== 'string' || p.verdict !== undefined) {

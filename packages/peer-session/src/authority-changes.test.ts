@@ -1,7 +1,8 @@
 import { readFileSync } from 'node:fs'
 import { describe, expect, it } from 'vitest'
-import { bytesToHex, utf8 } from '@chronolog/canonical'
+import { bytesToHex, principalIdOfKeyHex, utf8 } from '@chronolog/canonical'
 import { PAGE, type SignerChange } from '@chronolog/authority'
+import { circleId } from './circles.js'
 import { CHANGES, changedRules, domainRules, type AuthorityRelation } from './authority-changes.js'
 import {
   admitAs, applyAuthorityFact, AuthorityRegisters, createAuthorityFact, deviceSubjectOf, evaluationOf, inviteIdOf, signInviteRedeem, signJoinAttestation,
@@ -40,7 +41,7 @@ class Log {
   time = T0
 
   constructor() {
-    this.act(owner, [{ relation: 'bind', topic: 'ledger', domain: LEDGER, ...program(PROGRAM) }])
+    this.act(owner, [{ relation: 'bind', topics: ['ledger'], domain: LEDGER, ...program(PROGRAM) }])
     this.act(owner, [...admitAs(second.publicKeyHex, null, 'ben'), { relation: 'grant', subject: 'acct:ben', role: 'owner', target: PAGE }])
     this.act(owner, admitAs(writer.publicKeyHex, 'writer'))
   }
@@ -117,8 +118,8 @@ const share: Act = async log => {
 
 /** For every relation what waits and what holds at once. One without a case does not compile. */
 const CASES: { readonly [R in AuthorityRelation]: { readonly waits?: Case; readonly atOnce?: Case } } = {
-  bind: { waits: by(owner, { relation: 'bind', topic: 'points', domain: LEDGER, ...program(PROGRAM) }) },
-  rebind: { waits: log => by(owner, { relation: 'rebind', topic: 'ledger', ...program(PROGRAM), config: { fee: 1 }, from: { programHash: log.regs.bindings.get('ledger')!.programHash, revision: 0 } })(log) },
+  bind: { waits: by(owner, { relation: 'bind', topics: ['points'], domain: LEDGER, ...program(PROGRAM) }) },
+  rebind: { waits: log => by(owner, { relation: 'rebind', topics: ['ledger'], ...program(PROGRAM), config: { fee: 1 }, from: { programHash: log.regs.bindings.get('ledger')!.programHash, revision: 0 } })(log) },
   registry_entry: {
     waits: by(owner, { relation: 'registry_entry', registry: 'interpreter', name: 'quickjs', ref: OTHER, profile: REDUCER_SANDBOX_PROFILE }),
     atOnce: by(owner, { relation: 'registry_entry', registry: 'interpreter', name: 'other-js', ref: OTHER, profile: REDUCER_SANDBOX_PROFILE }),
@@ -133,7 +134,6 @@ const CASES: { readonly [R in AuthorityRelation]: { readonly waits?: Case; reado
     waits: installs,
     atOnce: log => { log.as(regs => regs.imports.set('news', { sourceLogId: hex, viewName: 'v', quorum: { authoritySeq: 0, signers: [owner.id], threshold: 1 }, cutTimeMs: T0, root: hex })); return owner },
   },
-  domain_lane: { waits: log => { log.as(regs => regs.domainLane.set(LEDGER, [{ from: 0, lane: 'settled-sequence' }])); return owner } },
   domain_finality: { waits: by(owner, { relation: 'domain_finality', domain: LEDGER, verifier: { verifier: 'anchor-quorum', policy: notaryPolicy(owner.publicKeyHex) } }) },
   domain_privacy: { waits: by(owner, { relation: 'domain_privacy', domain: LEDGER, privacy: { ...DEFAULT_DOMAIN_PRIVACY, disclosure: { exports: 'public' } } }) },
   history_retention: { waits: by(owner, { relation: 'history_retention', retention: { keep: 'auto', minAgeMs: 86_400_000 } }) },
@@ -185,6 +185,7 @@ const CASES: { readonly [R in AuthorityRelation]: { readonly waits?: Case; reado
     atOnce: after(log => log.act(stranger, [{ relation: 'join', accountId: 'carol', ...log.attest(stranger, 'carol') }]).act(owner, [{ relation: 'grant', subject: 'acct:carol', role: 'writer', target: PAGE }]),
       by(owner, { relation: 'remove_person', accountId: 'carol' })),
   },
+  circle: { atOnce: by(second, { relation: 'circle', circle: circleId(principalIdOfKeyHex(second.publicKeyHex), 'a'.repeat(32)), keepers: [principalIdOfKeyHex(second.publicKeyHex)], members: [], gone: [] }) },
   seat_secret: { atOnce: by(second, { relation: 'seat_secret', changingHex: hex, lastingHex: hex }) },
   new_seat: { atOnce: by(owner, { relation: 'new_seat', person: 'acct:ben' }) },
   refresh: { atOnce: after(log => { log.act(owner, [{ relation: 'grant', subject: 'acct:ben', role: 'writer', target: 'topic:list', untilMs: log.time + 10 }]); log.time += 20 }, by(owner, { relation: 'refresh', people: ['acct:ben'] })) },
@@ -344,7 +345,7 @@ describe('what waits in a domain with a waiting time', () => {
 
   it('stands in the document, row for row', () => {
     const doc = readFileSync(new URL('../../../docs/AUTHORITY_MODEL.md', import.meta.url), 'utf8')
-    const section = doc.slice(doc.indexOf('### 2.9 '), doc.indexOf('## 3. '))
+    const section = doc.slice(doc.indexOf('### 2.9 '), doc.indexOf('### 2.10 '))
     const rows = Object.entries(CHANGES).map(([relation, row]) => {
       if ('waits' in row) return `| \`${relation}\` | waits | ${row.waits} |`
       if ('waitsIf' in row) return `| \`${relation}\` | waits if | ${row.waitsIf}; otherwise ${row.otherwise} |`

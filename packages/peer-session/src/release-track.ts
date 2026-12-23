@@ -27,7 +27,6 @@ export const MAX_IMPORT_CHUNKS = 32
 export const MAX_IMPORT_ENTRIES_PER_FACT = 64
 export const MAX_IMPORT_RANGES_PER_FACT = 16
 export const MAX_CHANNEL_HOPS = 8
-export const PRIVATE_TRACK_TOPIC_PREFIX = 'chronolog.track.'
 
 export type TrackScopeKind = 'std' | 'pkg' | 'template' | 'verifier' | 'migration' | 'advisory'
 export const ALL_TRACK_SCOPES: readonly TrackScopeKind[] = Object.freeze([

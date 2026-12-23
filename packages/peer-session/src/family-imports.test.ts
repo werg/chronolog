@@ -1,8 +1,8 @@
 // Union merges across a fork family (docs/FORKS.md): a command fact that targets the family is valid
 // in every log of it, so following a parent and merging from a copy admit the original signed facts,
 // with their authors and author times, under the destination's own rules.
-import { bytesToHex, principalIdHexSync, sha256Sync, utf8 } from '@chronolog/canonical'
-import { QuickJsSandbox, type PageSequenceProgram } from '@chronolog/materializer'
+import { principalIdHexSync, utf8 } from '@chronolog/canonical'
+import { QuickJsSandbox } from '@chronolog/materializer'
 import { computeFactId, DomainFoldEngine, signFact, type AuthorityOracle, type DomainProgram, type FactTarget, type SignedFact } from '@chronolog/kernel'
 import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
 import { describe, expect, it } from 'vitest'
@@ -17,8 +17,8 @@ import {
   type DomainLogGenesis,
   type LogPrincipalIdentity,
 } from './log-session.js'
+import { stateRootOf } from './domain-tree.js'
 import { LogApplicationSession } from './log-application.js'
-import { createPageSequenceReplayObservation, verifyPageObservation } from './page-observation.js'
 import { notaryPolicy } from './log-anchors.js'
 import { ANYONE } from '@chronolog/authority'
 
@@ -52,7 +52,6 @@ const copyOf = (parent: DomainLogGenesis) => ({
   parentLogId: parent.logId,
   ...(familyRootOf(parent) !== parent.logId ? { familyRootLogId: familyRootOf(parent) } : {}),
   parentThroughMs: 0,
-  bootstrapDerivationHash: '00'.repeat(32),
   forkMode: 'clean-fork' as const,
 })
 
@@ -140,11 +139,6 @@ describe('fork families: following and merging with the original facts', () => {
     expect(fromCopy).toHaveLength(1)
     expect((await parent.session.importFamilyFacts('board', fromCopy.map(f => f.fact)))[0]).toMatchObject({ ok: true, known: false })
     expect(await board(parent.session)).toContain(`${owner.id.slice(0, 8)}:made on the copy`)
-    // A page-sequence statement over the parent covers its four posts and counts the merged-back one,
-    // by its author (the copy's write is no longer left out)
-    const posts: PageSequenceProgram = { profile: { kind: 'signed-updates' }, filter: { op: 'eq', left: { op: 'field', path: ['input', 'text'] }, right: { op: 'literal', value: 'made on the copy' } }, output: { kind: 'tally', key: { op: 'field', path: ['author'] } } }
-    const merged = await verifyPageObservation(await createPageSequenceReplayObservation({ genesis: parentGenesis, domain: 'board', program: posts, facts: parent.session.heldFacts('board')! }))
-    expect([merged.coverage.count, merged.result.value]).toEqual([4, { [bytesToHex(sha256Sync(owner.publicKey))]: 1 }])
 
     // A copy of the copy is still in the family: it follows the root's facts too
     const grandGenesis = await createLog(host, { creator: owner, domains: DOMAINS, finality: settlement, origin: copyOf(childGenesis) })
@@ -599,21 +593,7 @@ describe('following a parent after the copy has written', () => {
     const reopenedChild = await open(childGenesis, owner, { store: childStore })
     expect(texts(reopenedChild)).toEqual(['B', 'A'])
     expect((await reopenedChild.importFamilyFacts([a!.fact]))[0]).toMatchObject({ ok: true, known: true })
-    // A page-sequence statement over the copy's facts states what its fold took: B as itself and A
-    // once (the second import of it makes no row), by A's author, on the replaying and reopened replicas
-    const where = (filter: PageSequenceProgram['filter']): PageSequenceProgram => ({ profile: { kind: 'signed-updates' }, filter, output: { kind: 'count' } })
-    const posts = where({ op: 'eq', left: { op: 'field', path: ['command'] }, right: { op: 'literal', value: 'post' } })
-    const imports = where({ op: 'exists', path: ['imported'] })
-    const statement = async (app: LogApplicationSession, program: PageSequenceProgram) => {
-      const facts = app.session.heldFacts('board')!
-      expect(facts).toHaveLength(3)
-      const verified = await verifyPageObservation(await createPageSequenceReplayObservation({ genesis: childGenesis, domain: 'board', program, facts }))
-      return [verified.coverage.count, verified.result.value]
-    }
-    for (const app of [replaying, reopenedChild]) {
-      expect(await statement(app, posts)).toEqual([3, 2])
-      expect(await statement(app, imports)).toEqual([3, 1])
-    }
+    for (const app of [replaying, reopenedChild]) expect(app.session.heldFacts('board')).toHaveLength(3)
     await Promise.all([parent.close(), fromCheckpoint.close(), replaying.close(), reopenedChild.close()])
   }, 120_000)
 })
@@ -654,7 +634,7 @@ describe('the fold applies a family command once, as itself or imported', () => 
     // A replica from a checkpoint of that fold refuses it alike
     const restored = engine()
     restored.importState(e.exportState())
-    expect(restored.computeStateRoot()).toBe(e.computeStateRoot())
+    expect(stateRootOf(restored)).toBe(stateRootOf(e))
     expect(await apply(restored, [importOf(own, 30)])).toEqual([['rejected', `FAMILY_IMPORT_OWN:${ownId}`]])
     expect(posts(restored)).toEqual([[{ text: 'own' }]])
     // A copy's own command, then an import of it into the copy

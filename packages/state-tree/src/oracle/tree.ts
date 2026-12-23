@@ -4,8 +4,8 @@
  * no size below which an object stays whole, so a path to one member shows no other.
  */
 import { DEFAULT_DECODE_LIMITS, decodeCanonicalCbor, encodeCanonicalCbor, equalBytes } from '@chronolog/canonical'
-import { blake3 } from '@noble/hashes/blake3'
-import { type Digest, digestBytes, sameDigest } from './blake3.js'
+import { blake3 } from '@noble/hashes/blake3.js'
+import { type Digest, digestBytes, digestOf, sameDigest } from './blake3.js'
 import {
   blindDigest, type Kind, KIND, keyBytes, keyWithin, MAX_DEPTH, type Path, PIECE_BYTES, pieceDigest, type PlaceKey, placeOf, recordDigest, rootKey, saltOf, type Step, topDigest,
   USES, utf8, valueDigest,
@@ -152,11 +152,12 @@ function members(value: object): readonly (readonly [Step, unknown])[] {
 /** What to change, found without touching the tree. */
 type Change =
   | { readonly kind: 'record'; readonly bytes: Uint8Array }
+  | { readonly kind: 'known'; readonly root: Uint8Array; readonly private: boolean }
   | { readonly kind: 'steps'; readonly steps: Map<string, { readonly step: Step; change: Change | null }> }
   | { readonly kind: 'set'; readonly value: unknown }
 
-/** One edit: a value or a record at `path`, or nothing there any more. A list grows by an edit right after its end, and only its end can go. */
-export type Edit = { readonly path: Path } & ({ readonly value: unknown } | { readonly record: Uint8Array } | { readonly gone: true })
+/** One edit: a value, a record or a state of its own by its root at `path`, or nothing there any more. A list grows by an edit right after its end, and only its end can go. */
+export type Edit = { readonly path: Path } & ({ readonly value: unknown } | { readonly record: Uint8Array } | { readonly known: Uint8Array; readonly private: boolean } | { readonly gone: true })
 
 /** All the keys a state has had, for its root's place, the oldest first. The last one is the one to write with. */
 export type StateKeys = readonly PlaceKey[]
@@ -284,7 +285,8 @@ function edited(tree: TreeNode, edits: readonly Edit[], keys: Keys | undefined, 
   if (edits.length === 0) return tree
   let root: Change | null = null
   for (const e of edits) {
-    const end: Change | null = 'gone' in e ? null : 'record' in e ? { kind: 'record', bytes: e.record } : { kind: 'set', value: e.value }
+    const end: Change | null = 'gone' in e ? null : 'record' in e ? { kind: 'record', bytes: e.record }
+      : 'known' in e ? { kind: 'known', root: e.known, private: e.private } : { kind: 'set', value: e.value }
     if (e.path.length === 0) {
       root = end ?? refuse('a state cannot go')
       break
@@ -313,6 +315,12 @@ function apply(node: Content | undefined, c: Change, keys: Keys | undefined, wit
     return treeOf(c.value, secret && { secret, inside: inside ?? secret }, path.length)
   }
   if (c.kind === 'record') return placed(recordNode(c.bytes), writes(within))
+  if (c.kind === 'known') {
+    // Its place is already in the root, so nothing is closed again
+    const secret = writes(within)
+    if (path.length === 0 || c.private !== (secret !== undefined)) refuse('a root of another kind of state, or in place of a whole one')
+    return { type: 'stub', digest: digestOf(c.root) }
+  }
   const steps = [...c.steps.values()]
   // What it goes through is looked up in the old state; what it sets is not looked at
   const one = (step: Step, m: Change, member: Digest | number, old: () => TreeNode | undefined): TreeNode => {
@@ -331,6 +339,7 @@ function apply(node: Content | undefined, c: Change, keys: Keys | undefined, wit
   }
   if (node?.type === 'list') {
     if (!steps.every(s => (typeof s.step === 'number' || typeof s.step === 'bigint') && s.step >= 0)) refuse('an item of a list has a number')
+    if (steps.some(s => s.change?.kind === 'known')) refuse('a state of its own stands in a map')
     const items = steps.map(s => [Number(s.step), s.change, s.step] as const).sort((a, b) => a[0] - b[0])
     const gone = items.filter(i => i[1] === null).map(i => i[0])
     const count = gone[0] ?? items.reduce((n, [index]) => Math.max(n, index + 1), node.list.count)

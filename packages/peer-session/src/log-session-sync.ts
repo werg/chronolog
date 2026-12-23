@@ -40,6 +40,8 @@ export interface LogSessionSyncAccess {
   publishBatches(): Promise<readonly unknown[]>
   /** Give the service the certificates it lacks. */
   pushCertificates(): Promise<void>
+  /** Give the service this device's own votes it has not got yet. */
+  sendVotes(): Promise<void>
   /** Statements signed here the service has not taken yet. */
   readonly pendingAnchors: AnchorStatement[]
   readonly logId: LogSession['logId']
@@ -112,7 +114,7 @@ export async function publishOutbox(session: LogSessionSyncAccess, checkedAt: nu
     // Past the guest limits: recorded (before the outbox forgets it) and written again later
     if (code === 'quota') session.requeueQuota(domain, item.factId, item.fact)
     session.knownFacts.get(domain)?.delete(item.factId)
-    session.store?.deleteFact(domain, item.factId)
+    session.store?.deleteFact(domain, item.factId, item.fact)
     refusedDomains.add(domain)
   }
   const refusedDomains = new Set<string>()
@@ -320,6 +322,7 @@ async function pushAnchors(session: LogSessionSyncAccess): Promise<void> {
   if (session.host && session.online) await session.pullCertificates()
   await session.publishBatches()
   await session.pushCertificates()
+  await session.sendVotes()
   const pending = session.pendingAnchors.splice(0)
   if (pending.length === 0 || !session.host) return
   try {

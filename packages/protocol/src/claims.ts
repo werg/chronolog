@@ -1,4 +1,5 @@
 import type { SigningPrivateKey } from './primitives.js'
+import { throwHostFault } from './errors.js'
 import { signMLDSA65 } from './primitives.js'
 import { bytesToHex, hexToBytes, sha256Sync, utf8 } from '@chronolog/canonical'
 import { canonicalJson, type JsonValue } from './json.js'
@@ -8,15 +9,12 @@ import { verifyMLDSA65Sync } from './primitives.js'
  * Kinds of derivation claim. Every kind binds a deterministic, pinned derivation to its output,
  * so anyone who re-derives can check it:
  * - `build`: a reducer or library package (`chronolog-pkg/v1`) built from source;
- * - `publication`: a page release tree (`chronolog-tree/v1`) built from a source commit tree;
- * - `state` / `control`: a sealed state or control snapshot (`chronolog/replay/v1`);
- * - `checkpoint`: a notary or quorum history checkpoint (`context` is the checkpoint payload);
- * - `verify`: a deterministic verification derivation (`chronolog-verify-result/v1`).
+ * - `publication`: a page release tree (`chronolog-tree/v1`) built from a source commit tree.
  */
-export type DerivationClaimKind = 'build' | 'publication' | 'state' | 'control' | 'checkpoint' | 'verify'
+export type DerivationClaimKind = 'build' | 'publication'
 /** `audit` is a verdict on an output (and optionally the derivation that produced it). */
 export type ClaimKind = DerivationClaimKind | 'audit'
-export const DERIVATION_CLAIM_KINDS: readonly DerivationClaimKind[] = Object.freeze(['build', 'publication', 'state', 'control', 'checkpoint', 'verify'])
+export const DERIVATION_CLAIM_KINDS: readonly DerivationClaimKind[] = Object.freeze(['build', 'publication'])
 
 /**
  * The claim envelope. Its wire format keeps the name `chronolog-attestation/v1` (the domain every
@@ -33,19 +31,13 @@ export interface ClaimPayload<K extends ClaimKind = ClaimKind> {
   /** Required for derivation kinds; optional on an audit (the derivation the auditor reviewed). */
   readonly drvRef?: string
   readonly outputRef: string
-  /** Required for derivation kinds (e.g. `chronolog/replay/v1`, a builder id). */
+  /** Required for derivation kinds (a builder id). */
   readonly runtime?: string
   /** Audits only. */
   readonly verdict?: 'approved' | 'revoked'
   readonly notes?: string
-  /** Kind-specific signed context (a checkpoint's payload). */
+  /** Signed context of the claimer's own. */
   readonly context?: JsonValue
-  /**
-   * Derivation kinds: the claimer's step commitment (`chronolog-replay-steps/v1` for replay
-   * derivations), which lets anyone prove a wrong claim on-log by verifying one step. A claim
-   * without it can only be challenged by quorum.
-   */
-  readonly steps?: string
 }
 
 export interface SignedClaim<K extends ClaimKind = ClaimKind> {
@@ -57,7 +49,7 @@ export interface SignedClaim<K extends ClaimKind = ClaimKind> {
 const CAS_REF = /^cas:sha256-[0-9a-f]{64}$/u
 const SIGNING_KEY_HEX = /^[0-9a-f]{3904}$/u
 const SIGNATURE_HEX = /^[0-9a-f]{6618}$/u
-const PAYLOAD_KEYS = new Set(['format', 'kind', 'drvRef', 'outputRef', 'runtime', 'verdict', 'notes', 'context', 'steps'])
+const PAYLOAD_KEYS = new Set(['format', 'kind', 'drvRef', 'outputRef', 'runtime', 'verdict', 'notes', 'context'])
 
 export function isDerivationClaimKind(kind: unknown): kind is DerivationClaimKind {
   return typeof kind === 'string' && (DERIVATION_CLAIM_KINDS as readonly string[]).includes(kind)
@@ -69,7 +61,6 @@ export function canonicalClaimMessage(payload: ClaimPayload): string {
       Object.keys(payload).some(key => !PAYLOAD_KEYS.has(key)) ||
       typeof payload.outputRef !== 'string' || !CAS_REF.test(payload.outputRef) ||
       (payload.drvRef !== undefined && (typeof payload.drvRef !== 'string' || !CAS_REF.test(payload.drvRef))) ||
-      (payload.steps !== undefined && (typeof payload.steps !== 'string' || !CAS_REF.test(payload.steps) || payload.kind === 'audit')) ||
       (payload.runtime !== undefined && (typeof payload.runtime !== 'string' || payload.runtime.length === 0 || payload.runtime.length > 256)) ||
       (payload.notes !== undefined && (typeof payload.notes !== 'string' || payload.notes.length > 4096))) {
     throw new Error('CLAIM_INVALID')
@@ -97,14 +88,17 @@ export async function signClaim<K extends ClaimKind>(
   return signed
 }
 
-/** Verify a claim's signature (and kind, when given). Never throws. */
+/** Verify a claim's signature (and kind, when given). Throws only when this device could not check it (`HostFaultError`). */
 export function verifyClaim(claim: SignedClaim, kind?: ClaimKind): claim is SignedClaim {
   try {
     if (claim === null || typeof claim !== 'object') return false
     if (kind !== undefined && claim.payload.kind !== kind) return false
     if (typeof claim.signer !== 'string' || !SIGNING_KEY_HEX.test(claim.signer) || typeof claim.signature !== 'string' || !SIGNATURE_HEX.test(claim.signature)) return false
     return verifyMLDSA65Sync(hexToBytes(claim.signer), utf8(canonicalClaimMessage(claim.payload)), hexToBytes(claim.signature))
-  } catch { return false }
+  } catch (error) {
+    throwHostFault(error)
+    return false
+  }
 }
 
 /**

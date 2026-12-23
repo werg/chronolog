@@ -1,5 +1,5 @@
 import binaryen from 'binaryen'
-import fc from 'fast-check'
+import * as fc from 'fast-check'
 import { expect, it } from 'vitest'
 import { bytesToHex, hexToBytes, sha256Sync } from '@chronolog/canonical'
 import { compilePinnedNativeWasmContinuation, type PinnedNativeContinuationProgram } from '../../../tools/prototypes/compile-native-wasm-continuation.js'
@@ -57,9 +57,9 @@ it('retains constructor polls when an explicit typed element reference escapes t
   expect(polls).toBeGreaterThanOrEqual(2)
 })
 
-it('one shared budget bounds arbitrary instance switching and new-instance creation', () => {
+it('one shared budget bounds arbitrary instance switching and new-instance creation', async () => {
   const program = prepare('(module (import "env" "memory" (memory 1 1 shared)) (func (export "run") (result i32) (i32.const 7)))')
-  fc.assert(fc.property(fc.array(fc.integer({ min: 0, max: 3 }), { minLength: 4, maxLength: 16 }), choices => {
+  await fc.assert(fc.asyncProperty(fc.array(fc.integer({ min: 0, max: 3 }), { minLength: 4, maxLength: 16 }), async choices => {
     const fuel = counter(7n)
     const instances = [instantiate(program, fuel, depthCounter()), instantiate(program, fuel, depthCounter())]
     for (let index = 0; index < 3; index++) {
@@ -99,7 +99,7 @@ interface Saved {
   readonly depth: number
 }
 
-it('automatic quanta preserve construction cost, live vectors, guest state and fuel across fresh instances', () => {
+it('automatic quanta preserve construction cost, live vectors, guest state and fuel across fresh instances', async () => {
   const program = prepare(`(module
     (import "env" "memory" (memory 1 1 shared))
     (global $counter (mut i32) (i32.const 0))
@@ -179,7 +179,7 @@ it('automatic quanta preserve construction cost, live vectors, guest state and f
   const reference = run([1_000_000])
   expect(reference.value).toBe(81)
   expect(reference.depth).toBe(0)
-  fc.assert(fc.property(fc.array(fc.integer({ min: 1, max: 23 }), { minLength: 1, maxLength: 4 }), schedule => {
+  await fc.assert(fc.asyncProperty(fc.array(fc.integer({ min: 1, max: 23 }), { minLength: 1, maxLength: 4 }), async schedule => {
     const actual = run(schedule)
     expect(actual.checkpoints.length).toBeGreaterThan(1)
     expect(actual).toEqual(run(schedule))

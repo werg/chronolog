@@ -13,11 +13,12 @@
 import type { MachineWorkingSet } from './machine-bridge.js'
 import { CasMissingNodeError } from '@chronolog/records'
 import { assertKnownOptions, optionKeys, perfCount } from '@chronolog/canonical'
-import { TopicPage, TopicPageMiss, topicMirror, applyWorkerJetReport, COMPUTE_PRIORITIES, computePoolCap, ComputeSkippedError, jetRunsOnWorkers, jetsForWorker, UnavailableJets, type ChronologJet, type ComputeBatchOptions, type ComputePriority, type ComputeRunner, type ComputeRunOptions, type JetRegistry, type WireJetReport, type WireJets } from '@chronolog/kernel'
+import { TopicPage, applyWorkerJetReport, topicSource, COMPUTE_PRIORITIES, computePoolCap, ComputeSkippedError, jetRunsOnWorkers, jetsForWorker, UnavailableJets, type ChronologJet, type ComputeBatchOptions, type ComputePriority, type ComputeRunner, type ComputeRunOptions, type JetRegistry, type TopicSource, type WireJetReport, type WireJets } from '@chronolog/kernel'
 import type { JsonValue, RuntimeManifest } from '@chronolog/protocol'
 import type { CasPartition, ContentAddressedStore } from '@chronolog/records'
 import type { DeriveRequest, DeriveView } from './derive-bridge.js'
 import type { DerivationJob, DerivationJobEnv, DerivationJobResult } from './derivation-job.js'
+import { programOf, programStart, type ProgramStart } from './program-start.js'
 import type { QuickJsSandboxOptions, ReducerInvocationInput, ReducerInvocationResult } from './quickjs-sandbox.js'
 import { MissingContentNodesError, MissingContentTreeError, MissingDependencyError, OperationalTimeoutError, UnsupportedReducerRuntimeError } from './sandbox-errors.js'
 import { ReducerStuckError } from './wasm-sandbox.js'
@@ -144,26 +145,40 @@ export interface WireSandboxOptions {
   readonly nestedQueryMemo?: boolean
 }
 
-/** Topic states against what this sandbox's mirror holds: changed values, removed names, key order when it changed. */
+/** One topic as a call sees it. */
+export interface WireTopic {
+  readonly exists: boolean
+  readonly value: JsonValue
+  readonly binding?: TopicBinding
+}
+export type TopicBinding = NonNullable<ReducerInvocationInput['topicBindings']>[string]
+
+/**
+ * The topics a call is likely to read, against what this sandbox's mirror holds: those that changed,
+ * and those the mirror lets go. What isn't in the mirror then, the call asks for (`topicState`,
+ * `topicList`), so a call costs what it reads and not what its domain holds.
+ */
 export interface WireTopics {
-  readonly set: readonly (readonly [string, JsonValue])[]
+  readonly set: readonly (readonly [string, WireTopic])[]
   readonly del: readonly string[]
-  readonly keys?: readonly string[]
+  /** The mirror holds every topic there is: nothing has to be asked. */
+  readonly all: boolean
 }
 
 /**
  * A reducer input without its CAS object and callbacks; shared config objects travel once per
- * sandbox. A callback the session answers (`derive`, `localViewReader`) is named in `hostReads`
+ * sandbox. A callback the session answers (`derive`) is named in `hostReads`
  * instead, and the worker gives the sandbox a proxy that asks the session (`HOST_READS`).
  */
 export interface WireInvocation {
-  readonly rest: Omit<ReducerInvocationInput, 'cas' | 'onCasRead' | 'onMachineWorkingSets' | 'topics' | 'state' | 'imports' | 'builtins' | 'topicBindings' | 'derive' | 'localViewReader'>
+  readonly rest: Omit<ReducerInvocationInput, 'cas' | 'onCasRead' | 'onMachineWorkingSets' | 'topics' | 'state' | 'imports' | 'builtins' | 'topicBindings' | 'stateTopic' | 'derive'>
   readonly hostReads: readonly HostReadKind[]
   readonly state: { readonly topic: string } | { readonly value: JsonValue }
   readonly topics: WireTopics
   readonly imports?: ReducerInvocationInput['imports']
   readonly builtins?: ReducerInvocationInput['builtins']
-  readonly topicBindings?: ReducerInvocationInput['topicBindings'] | null
+  /** Topics have programs that answer queries (`WireTopic.binding`). */
+  readonly bound: boolean
   readonly observeReads: boolean
   /** The caller takes the working sets of the machines the call ran (`onMachineWorkingSets`): sent back with its answer. */
   readonly observeWorkingSets?: true
@@ -195,8 +210,8 @@ export interface WireDurablePut { readonly hash: string; readonly bytes: Uint8Ar
 export type FromWorker =
   | { readonly t: 'ready' }
   | { readonly t: 'get'; readonly rid: number; readonly id: number; readonly keys: readonly string[] }
-  /** A host read of call `id` (`HOST_READS`), answered with `{ t: 'read', rid, reply }`. */
-  | { readonly t: 'read'; readonly rid: number; readonly id: number; readonly read: HostRead }
+  /** A host read of call `id` (`HOST_READS`), answered with `{ t: 'read', rid, reply }`; `topics` as in `done`. */
+  | { readonly t: 'read'; readonly rid: number; readonly id: number; readonly read: HostRead; readonly topics: readonly string[] }
   /** A builtin a sandbox's calls used (`BuiltinRuntime.noteUse`), for the session's runtime (prefetch hints). */
   | { readonly t: 'use'; readonly sid: number; readonly builtin: 'chronolog:machine' | 'chronolog:sqlite'; readonly logId: string | null }
   /** A compiled WASI continuation module produced on a worker: broadcast to sibling workers. */
@@ -210,6 +225,8 @@ export type FromWorker =
     /** A job's durable writes, stored before its answer is returned. */
     readonly durable?: readonly WireDurablePut[]
     readonly reads: readonly string[]
+    /** The topics the call read (or found missing) in its mirror since it last said so: those it asked for, the session knows. */
+    readonly topics?: readonly string[]
     /** The working sets of the machines the call ran, when it was asked for them (`observeWorkingSets`). */
     readonly workingSets?: readonly MachineWorkingSet[]
     readonly perf: Readonly<Record<string, number>>
@@ -226,9 +243,8 @@ export type FromWorker =
  * - `derive`: `chronolog:derive`. The session runs `input.derive.resolve(request, view)`, then
  *   answers `input.derive.answer(request, view, input.tx?.factId)`, with `view` the invocation's
  *   `{ topics, topicBindings, imports }`. The sandbox's pending-derivation retry runs it again.
- * - `localView`: `ctx.importLocalView`, answered by `input.localViewReader(domain, view, key)`. The
- *   read is synchronous: a miss ends the attempt (`HostReadPendingError`), the answer is fetched,
- *   and the call runs again.
+ * - `topicState`: a topic the call's mirror doesn't hold. `topicList`: all of them, for a call that
+ *   lists the topics (`chronolog_topics` in SQL).
  * - `topicQuery`: a WASI derivation job's `chronolog_proc.log_query`, answered by the job's
  *   `queryTopic(topic, query)` (the asking reducer's view, through the topic's program).
  * - `programBuild`: a WASI derivation job's one-shot builds (`WasiProgramBuilds`): with `key` (and
@@ -246,7 +262,7 @@ export type FromWorker =
 export interface HostReadPayloads {
   readonly derive: { readonly request: DeriveRequest }
   readonly topicState: { readonly name: string }
-  readonly localView: { readonly domain: string; readonly view: string; readonly key: string }
+  readonly topicList: Record<string, never>
   readonly topicQuery: { readonly topic: string; readonly query: JsonValue }
   readonly programBuild: { readonly key: string; readonly pinned?: string; readonly programRef?: string }
   readonly zkVerifier: Record<string, never>
@@ -290,6 +306,25 @@ function hostDeriveView(input: ReducerInvocationInput): DeriveView {
   return view
 }
 
+/** An invocation's topics: the fold's or a snapshot's own source, or a plain record's. */
+function sourceOf(topics: ReducerInvocationInput['topics']): TopicSource {
+  const source = topicSource(topics)
+  if (source !== undefined) return source
+  const names = Object.keys(topics)
+  return { size: names.length, has: name => Object.hasOwn(topics, name), names: () => names, raw: name => topics[name] }
+}
+
+/** One topic for a call that asked: read for it now, a page not in memory too. */
+async function topicFor(source: TopicSource, bindings: ReducerInvocationInput['topicBindings'], name: string): Promise<WireTopic> {
+  source.note?.(name)
+  const held = source.raw(name)
+  if (held instanceof TopicPage && !held.resident) await held.hydrate()
+  return wireTopic(source.has(name), held instanceof TopicPage ? held.read() : held, bindings?.[name])
+}
+
+const wireTopic = (exists: boolean, value: unknown, binding: TopicBinding | undefined): WireTopic =>
+  ({ exists, value: exists ? value as JsonValue : null, ...(binding === undefined ? {} : { binding }) })
+
 export const HOST_READS: { readonly [K in HostReadKind]: HostReadHandler<K> } = Object.freeze({
   derive: {
     offered: (context: HostReadContext): boolean => context.input?.derive !== undefined,
@@ -304,19 +339,18 @@ export const HOST_READS: { readonly [K in HostReadKind]: HostReadHandler<K> } = 
   },
   topicState: {
     offered: (context: HostReadContext): boolean => context.input !== undefined,
-    async serve({ input }: HostReadContext, { name }: HostReadPayloads['topicState']): Promise<unknown> {
-      if (!input || !Object.hasOwn(input.topics, name)) throw Error('UNKNOWN_TOPIC:' + name)
-      try { return input.topics[name] } catch (error) {
-        if (!(error instanceof TopicPageMiss)) throw error
-        await error.page.hydrate()
-        return input.topics[name]
-      }
+    async serve({ input }: HostReadContext, { name }: HostReadPayloads['topicState']): Promise<WireTopic> {
+      if (input === undefined) throw new Error('UNKNOWN_TOPIC:' + name)
+      return topicFor(sourceOf(input.topics), input.topicBindings, name)
     },
   },
-  localView: {
-    offered: (context: HostReadContext): boolean => context.input?.localViewReader !== undefined,
-    async serve({ input }: HostReadContext, { domain, view, key }: HostReadPayloads['localView']): Promise<unknown> {
-      return input?.localViewReader?.(domain, view, key)
+  topicList: {
+    offered: (context: HostReadContext): boolean => context.input !== undefined,
+    async serve({ input }: HostReadContext): Promise<readonly (readonly [string, WireTopic])[]> {
+      if (input === undefined) return []
+      const source = sourceOf(input.topics), out: (readonly [string, WireTopic])[] = []
+      for (const name of source.names()) out.push([name, await topicFor(source, input.topicBindings, name)])
+      return out
     },
   },
   topicQuery: {
@@ -440,6 +474,8 @@ class WorkersUnavailableError extends Error {
 type Done = Extract<FromWorker, { t: 'done' }>
 
 interface Pending {
+  /** Told which topics the call read in its mirror. */
+  readonly topicsRead?: (names: readonly string[]) => void
   /** The call's session callbacks (`HOST_READS`). */
   readonly context: HostReadContext
   /** The session CAS the call reads (`get`); none for a compute task. */
@@ -456,40 +492,50 @@ interface Pending {
 }
 
 interface SandboxMirror {
-  readonly topics: Map<string, JsonValue>
-  keys: readonly string[]
+  readonly topics: Map<string, WireTopic>
+  /** The topics its calls read lately, the latest last: sent along with every call. */
+  readonly wanted: Set<string>
   imports: unknown
   builtins: unknown
-  topicBindings: unknown
 }
 
-const emptyMirror = (): SandboxMirror => ({ topics: new Map<string, JsonValue>(), keys: [], imports: undefined, builtins: undefined, topicBindings: undefined })
+/** A domain with at most this many topics is sent whole. */
+const TOPICS_SENT_WHOLE = 64
+/** The topics a sandbox's mirror keeps because calls read them. */
+const TOPICS_WANTED = 1024
 
-function sameKeys(a: readonly string[], b: readonly string[]): boolean {
-  if (a.length !== b.length) return false
-  for (let i = 0; i < a.length; i++) if (a[i] !== b[i]) return false
-  return true
-}
+const emptyMirror = (): SandboxMirror => ({ topics: new Map(), wanted: new Set(), imports: undefined, builtins: undefined })
 
-/** `topics` against `mirror` (by reference; kernel topic values are immutable), updating the mirror. */
-function topicDelta(mirror: Map<string, JsonValue>, lastKeys: readonly string[], topics: Readonly<Record<string, JsonValue>>): { readonly wire: WireTopics; readonly keys: readonly string[] } {
-  const keys = Object.keys(topics)
-  const set: (readonly [string, JsonValue])[] = []
-  const raw = topicMirror(topics)
-  const del: string[] = []
-  for (const key of keys) {
-    const entry = raw?.has(key) ? raw.get(key) : topics[key]
-    if (entry instanceof TopicPage && !entry.resident) {
-      if (mirror.delete(key)) del.push(key)
-      continue
-    }
-    const value = (entry instanceof TopicPage ? entry.read() : entry) as JsonValue
-    if (!mirror.has(key) || mirror.get(key) !== value) { set.push([key, value]); mirror.set(key, value) }
+function want(mirror: SandboxMirror, names: Iterable<string>): void {
+  for (const name of names) { mirror.wanted.delete(name); mirror.wanted.add(name) }
+  for (const name of mirror.wanted) {
+    if (mirror.wanted.size <= TOPICS_WANTED) break
+    mirror.wanted.delete(name)
   }
-  for (const key of mirror.keys()) if (!Object.hasOwn(topics, key)) del.push(key)
-  for (const key of del) mirror.delete(key)
-  const same = sameKeys(keys, lastKeys)
-  return { wire: same ? { set, del } : { set, del, keys }, keys: same ? lastKeys : keys }
+}
+
+/** The topics to send with a call, against `mirror` (by reference: kernel topic values are immutable), updating the mirror. */
+function topicDelta(mirror: SandboxMirror, topics: ReducerInvocationInput['topics'], bindings: ReducerInvocationInput['topicBindings']): WireTopics {
+  const source = sourceOf(topics), whole = source.size <= TOPICS_SENT_WHOLE
+  const names = whole ? new Set([...source.names(), ...mirror.wanted]) : mirror.wanted
+  const set: (readonly [string, WireTopic])[] = [], del: string[] = []
+  let all = whole
+  for (const name of names) {
+    const held = source.raw(name)
+    // Not in memory: the call asks if it reads it
+    if (held instanceof TopicPage && !held.resident) { all = false; continue }
+    const next = wireTopic(source.has(name), held instanceof TopicPage ? held.read() : held, bindings?.[name]), known = mirror.topics.get(name)
+    if (known !== undefined && known.exists === next.exists && known.value === next.value && known.binding === next.binding) continue
+    mirror.topics.set(name, next)
+    set.push([name, next])
+  }
+  for (const name of mirror.topics.keys()) {
+    const held = names.has(name) ? source.raw(name) : null
+    if (names.has(name) && !(held instanceof TopicPage && !held.resident)) continue
+    mirror.topics.delete(name)
+    del.push(name)
+  }
+  return { set, del, all }
 }
 
 /** Answer one host read of a call in flight, from its invocation (`HOST_READS`). */
@@ -662,11 +708,11 @@ class PoolWorker {
     }
   }
 
-  call(id: number, context: HostReadContext, cas: ContentAddressedStore | null, message: ToWorker, sid: number, options: { readonly transfer?: readonly ArrayBuffer[]; readonly late?: (reply: Done) => void } = {}): Promise<{ readonly reply: Done; readonly hostFailure: Pending['hostFailure'] }> {
+  call(id: number, context: HostReadContext, cas: ContentAddressedStore | null, message: ToWorker, sid: number, options: { readonly transfer?: readonly ArrayBuffer[]; readonly late?: (reply: Done) => void; readonly topicsRead?: Pending['topicsRead'] } = {}): Promise<{ readonly reply: Done; readonly hostFailure: Pending['hostFailure'] }> {
     return new Promise((resolve, reject) => {
       if (this.#dead) { reject(new Error('REDUCER_WORKER_FAILED: stopped')); return }
       if (this.#live() === 0) this.endpoint.setBusy?.(true)
-      this.#pending.set(id, { context, cas, sid, resolve, reject, ...(options.late === undefined ? {} : { late: options.late }) })
+      this.#pending.set(id, { context, cas, sid, resolve, reject, ...(options.late === undefined ? {} : { late: options.late }), ...(options.topicsRead === undefined ? {} : { topicsRead: options.topicsRead }) })
       try { this.#send(message, id, this.loopback ? undefined : options.transfer) } catch (error) {
         this.#pending.delete(id)
         if (this.#live() === 0) this.endpoint.setBusy?.(false)
@@ -720,6 +766,7 @@ class PoolWorker {
       const nesting = NESTING_READS.has(message.read.kind)
       if (nesting) { this.suspended++; this.#host.capacityChanged() }
       const pending = this.#waiting(message.id)
+      pending?.topicsRead?.(message.read.kind === 'topicState' ? [...message.topics, message.read.payload.name] : message.topics)
       void serveHostRead(pending, message.read)
         .then(reply => {
           if (nesting) this.suspended--
@@ -749,6 +796,7 @@ class PoolWorker {
       return
     }
     if (this.#live() === 0) this.endpoint.setBusy?.(false)
+    if (message.topics !== undefined) pending.topicsRead?.(message.topics)
     pending.resolve({ reply: message, hostFailure: pending.hostFailure })
   }
 
@@ -907,15 +955,25 @@ class WorkerSandbox implements ReducerSandbox {
     this.#host.countCall(worker)
     // Encoding updates this sandbox's topic mirror on that worker, so it is posted in the same
     // synchronous step and mirror updates arrive in order. Execution views are structured-cloneable data.
-    const wire = encodeInvocation(input, worker.open(this.#sid, this.#options), this.#options.builtins)
+    const mirror = worker.open(this.#sid, this.#options), source = topicSource(input.topics)
+    const wire = encodeInvocation(input, mirror, this.#options.builtins)
     const jets = this.#jetsFor(worker)
     const message: ToWorker = worker.loopback
       ? { t: 'invoke', id, sid: this.#sid, cid, input: wire, loopback: { cas: input.cas } }
       : { t: 'invoke', id, sid: this.#sid, cid, input: wire, ...(jets === undefined ? {} : { jets }) }
-    const { reply, hostFailure } = await worker.call(id, { input, builtins: this.#options.builtins }, input.cas, message, this.#sid, { late: reply => { this.#applyJets(reply) } })
+    const { reply, hostFailure } = await worker.call(id, { input, builtins: this.#options.builtins }, input.cas, message, this.#sid, {
+      late: reply => { this.#applyJets(reply) },
+      topicsRead: names => { want(mirror, names); for (const name of names) source?.note?.(name) },
+    })
     settle(input.cas, reply, input.onCasRead, input.onMachineWorkingSets)
     this.#applyJets(reply)
+    this.#host.ran(this, input)
     return answer(reply, hostFailure) as ReducerInvocationResult
+  }
+
+  /** Start on `worker`, which this host took for it, a program this sandbox ran elsewhere. */
+  async startOn(worker: PoolWorker, program: ProgramStart): Promise<void> {
+    if (!this.#aborted) await this.#invokeOn(worker, programStart(program))
   }
 
   async runJob(job: DerivationJob, env: DerivationJobEnv): Promise<DerivationJobResult> {
@@ -986,27 +1044,22 @@ function answer(reply: Done, hostFailure: Pending['hostFailure']): unknown {
 
 function encodeInvocation(input: ReducerInvocationInput, mirror: SandboxMirror, runtime: QuickJsSandboxOptions['builtins']): WireInvocation {
   // Session callbacks never cross: the worker gets proxies for the host reads they answer
-  const { cas: _cas, onCasRead: _onCasRead, onMachineWorkingSets: _onMachineWorkingSets, derive: _derive, localViewReader: _localViewReader, priority: _priority, nested: _nested, topics, state, imports, builtins, topicBindings, historyRows, ...rest } = input
-  const wireRest: WireInvocation['rest'] = historyRows === undefined
-    ? rest
-    : { ...rest, historyRows: typeof historyRows === 'function' ? historyRows() : historyRows }
-  const delta = topicDelta(mirror.topics, mirror.keys, topics)
-  mirror.keys = delta.keys
-  let stateRef: WireInvocation['state'] = { value: state }
-  if (state !== null && typeof state === 'object') {
-    for (const key of delta.keys) if (mirror.topics.get(key) === state) { stateRef = { topic: key }; break }
-  }
+  const { cas: _cas, onCasRead: _onCasRead, onMachineWorkingSets: _onMachineWorkingSets, derive: _derive, priority: _priority, nested: _nested, topics, state, stateTopic, imports, builtins, topicBindings, ...rest } = input
+  if (stateTopic !== undefined) want(mirror, [stateTopic])
+  const sent = topicDelta(mirror, topics, topicBindings)
+  const stateRef: WireInvocation['state'] = stateTopic !== undefined && state !== null && typeof state === 'object' && mirror.topics.get(stateTopic)?.value === state
+    ? { topic: stateTopic } : { value: state }
   const out: { -readonly [K in keyof WireInvocation]: WireInvocation[K] } = {
-    rest: wireRest,
+    rest,
     hostReads: hostReadKinds({ input, builtins: runtime }),
     state: stateRef,
-    topics: delta.wire,
+    topics: sent,
+    bound: topicBindings !== undefined,
     observeReads: input.onCasRead !== undefined,
     ...(input.onMachineWorkingSets !== undefined ? { observeWorkingSets: true as const } : {}),
   }
   if (mirror.imports !== imports) { mirror.imports = imports; out.imports = imports }
   if (mirror.builtins !== builtins) { mirror.builtins = builtins; out.builtins = builtins }
-  if (mirror.topicBindings !== topicBindings) { mirror.topicBindings = topicBindings; out.topicBindings = topicBindings ?? null }
   return out
 }
 
@@ -1058,6 +1111,9 @@ const WORKER_REDUCER_HOST_OPTIONS = optionKeys<WorkerReducerHostOptions>()([
   'spawn', 'startupTimeoutMs', 'sqliteWasmModule', 'deferStart', 'idleMs', 'spareAfterMs', 'agingMs', 'maxWorkers', 'nestedWorkers',
 ])
 
+/** The programs a worker host remembers for its next worker: those of one page's view. */
+const PROGRAMS_REMEMBERED = 8
+
 export class WorkerReducerHost implements ReducerHost, ComputeRunner {
   readonly #options: WorkerReducerHostOptions
   /** Live worker threads, oldest first. */
@@ -1087,6 +1143,8 @@ export class WorkerReducerHost implements ReducerHost, ComputeRunner {
   readonly #wasmContinuations = new Map<string, WebAssembly.Module>()
   readonly #merkleMemories = new Map<string, { readonly bytes: Uint8Array; readonly leafPages?: readonly (readonly [string, number])[] }>()
   #merkleMemoryBytes = 0
+  /** The programs this host's calls ran last (`ran`). */
+  readonly #ran = new Map<string, { readonly sandbox: WorkerSandbox; readonly program: ProgramStart }>()
   #closed = false
   #degraded = false
   #everReady = false
@@ -1499,6 +1557,34 @@ export class WorkerReducerHost implements ReducerHost, ComputeRunner {
     this.#everReady = true
     this.#startFailures = 0
     if (!worker.busy) this.#handOff(worker)
+    void this.#startPrograms(worker)
+  }
+
+  /** Remember the program a call ran, for workers still to come. */
+  ran(sandbox: WorkerSandbox, input: ReducerInvocationInput): void {
+    if (this.#options.spawn === undefined) return
+    const key = JSON.stringify([input.moduleSpecifier, input.exportName, input.casPartition, input.maxMemoryBytes])
+    // Newest last; the same name under another import map is another version, which took its place
+    this.#ran.delete(key)
+    this.#ran.set(key, { sandbox, program: programOf(input) })
+    for (const oldest of this.#ran.keys()) {
+      if (this.#ran.size <= PROGRAMS_REMEMBERED) break
+      this.#ran.delete(oldest)
+    }
+  }
+
+  /**
+   * A worker that just started has compiled nothing: a page whose programs ran on its own thread
+   * while the worker loaded would wait for them again at its first click. Start those that ran
+   * last, newest first, as long as nothing else wants the worker.
+   */
+  async #startPrograms(worker: PoolWorker): Promise<void> {
+    for (const { sandbox, program } of [...this.#ran.values()].reverse()) {
+      if (this.#closed || worker.dead || worker.busy || this.#waiting() > 0) return
+      if (sandbox.disposed) continue
+      this.#take(worker)
+      try { await sandbox.startOn(worker, program) } catch { /* its next call says why */ } finally { this.release(worker) }
+    }
   }
 
   workerFailed(worker: PoolWorker, wasReady: boolean, cause: string): void {

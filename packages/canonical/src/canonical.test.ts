@@ -54,10 +54,10 @@ describe('canonical primitives', () => {
 
   it('uses a unique typed, length-prefixed hash domain registry', async () => {
     expect(new Set(Object.values(HASH_DOMAINS)).size).toBe(Object.keys(HASH_DOMAINS).length)
-    const framed = domainSeparatedBytes('schema', Uint8Array.of(7))
-    expect(new DataView(framed.buffer).getUint32(0, false)).toBe(utf8(HASH_DOMAINS.schema).length)
-    expect(hashDomainSync('schema', Uint8Array.of(1))).not.toEqual(hashDomainSync('schema', Uint8Array.of(2)))
-    expect(hashDomainSync('schema', Uint8Array.of(1))).not.toEqual(hashDomainSync('transaction', Uint8Array.of(1)))
+    const framed = domainSeparatedBytes('topic', Uint8Array.of(7))
+    expect(new DataView(framed.buffer).getUint32(0, false)).toBe(utf8(HASH_DOMAINS.topic).length)
+    expect(hashDomainSync('topic', Uint8Array.of(1))).not.toEqual(hashDomainSync('topic', Uint8Array.of(2)))
+    expect(hashDomainSync('topic', Uint8Array.of(1))).not.toEqual(hashDomainSync('cas', Uint8Array.of(1)))
   })
 
   it('hashes only the supplied Buffer byte range, including an empty view', async () => {

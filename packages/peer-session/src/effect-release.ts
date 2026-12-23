@@ -129,7 +129,7 @@ export function readSessionEffects(session: LogSession, options: SessionEffectsO
       return { kind: 'unsupported', reason: 'effect-domain-never-final' }
     }
     const authority = session.authority?.latest().registers
-    const bound = authority?.bindings.get(topic)
+    const bound = authority?.bindingOf(topic)
     if (authority === undefined || bound === undefined || bound.module !== EFFECTS_PROGRAM_REF || bound.exportName !== 'effects' ||
       !authority.isSealed('bind', topic)) return { kind: 'unsupported', reason: 'EFFECT_PROGRAM_UNQUALIFIED' }
     let config: EffectProgramConfig

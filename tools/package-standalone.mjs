@@ -206,7 +206,7 @@ export const STANDALONE_SPECS = {
         assert.ok(driver.builtinId.startsWith('sqlite-cas@'))
         // Fuel from the materializer's fuel subpath alone: no sandbox, compiler or standard programs
         const source = await readFile(new URL(import.meta.resolve('chronolog-db')), 'utf8')
-        for (const heavy of ['QuickJsSandbox', 'loadWasmContinuationCompiler', 'STANDARD_MODULE_SOURCES']) assert.ok(!source.includes(heavy), heavy)
+        for (const heavy of ['QuickJsSandbox', 'loadWasmContinuationCompiler', 'STANDARD_MODULE_IMPORTS']) assert.ok(!source.includes(heavy), heavy)
       `)
     },
   },
@@ -258,7 +258,7 @@ export const STANDALONE_SPECS = {
         import assert from 'node:assert/strict'
         import { readFile } from 'node:fs/promises'
         import { QuickJsSandbox, loadWasmContinuationCompiler } from '@chronolog/materializer'
-        import { STANDARD_MODULE_SOURCES } from '@chronolog/materializer/std-modules'
+        import { STANDARD_MODULE_IMPORTS, standardProgramSource } from '@chronolog/materializer/std-modules'
         import { typedReducer } from '@chronolog/materializer/reducer-types'
         import { createWasiProtocolEngine } from '@chronolog/materializer/protocol-wasi'
         import { PROTOCOL_ENGINE_MANIFESTS } from '@chronolog/materializer/protocol-artifacts'
@@ -270,7 +270,9 @@ export const STANDALONE_SPECS = {
         assert.equal(HOST_BYTES_PER_FUEL, 32 * 1024)
         // The compiler's binaryen is a dependency loaded only here, on first use.
         await loadWasmContinuationCompiler()
-        assert.ok(Object.keys(STANDARD_MODULE_SOURCES).includes('chronolog/reducer'))
+        assert.ok(Object.hasOwn(STANDARD_MODULE_IMPORTS, 'chronolog/reducer'))
+        assert.match(await standardProgramSource('chronolog/reducer'), /^\\/\\/ chronolog\\/reducer release /)
+        assert.ok(!(await readFile(new URL(import.meta.resolve('@chronolog/materializer/std-modules')), 'utf8')).includes('release 1 '), 'the texts load on demand')
         const r = typedReducer({ reduce(s, tx) { return { ok: true, state: (s ?? 0) + tx.payload } } })
         assert.equal(typeof r.reduce, 'function')
         const bytes = await readFile(new URL(import.meta.resolve('@chronolog/materializer/engine.wasm')))

@@ -11,8 +11,9 @@ export {
   type WasiProcV3JetInput,
   MissingDependencyError,
   OperationalTimeoutError,
-  STANDARD_MODULE_SOURCES,
   STANDARD_MODULE_IMPORTS,
+  standardModulesIn,
+  standardProgramSource,
   seedStandardModules,
   seedStandardPackages,
   evaluateDerivation,
@@ -24,6 +25,7 @@ export {
   createBytesStoreDerivationMemo,
   createWasiCasRunner,
   putWasiProcV3Descriptor,
+  putWasiProcV3Derivation,
   readWasiProcV3Descriptor,
   putWasiImage,
   readWasiImage,
@@ -44,6 +46,7 @@ export {
   WASI_PROC_V3_DESCRIPTOR_FORMAT,
   WASI_PROC_V3_PROFILE,
   DerivationNotVerifiableError,
+  DerivationRefusedError,
   saltDerivationInput,
   openSaltedDerivationInput,
   resolveDerivationInputs,
@@ -54,6 +57,8 @@ export {
   type QuickJsSandboxOptions,
   type SqliteBuiltinDriver,
   type DerivationEvalResult,
+  type DerivationVerification,
+  type WasiProcV3Run,
   type DerivationMemoCache,
   type DerivationSaltKeys,
   type DerivationInputSpec,
@@ -171,5 +176,4 @@ export { contentResourceHashes } from '@chronolog/records'
 // A node's stored and transferred body: its canonical bytes, or a compressed frame of them. Hosts
 // that keep content at rest as frames (a shared image store) write and check them with these.
 export { encodeCasBody, decodeCasBody, isCompressedCasBody, compressedCasBodyPlainLength, CAS_COMPRESSION_MIN_BYTES } from '@chronolog/records'
-export { SEQUENCE_VERIFIER_SHA256, SEQUENCE_METERED_VERIFIER_SHA256, verifyPageSequenceProof, readPageSequenceJournal, pageSnapshotCommitment } from '@chronolog/materializer'
-export type { SequenceScalar, SequenceExpression, SequenceProof, SequenceProofLimits, PageSequenceProgram, PageSequenceProofBundle, PageBatchAuthentication } from '@chronolog/materializer'
+export { SEQUENCE_VERIFIER_SHA256, SEQUENCE_METERED_VERIFIER_SHA256 } from '@chronolog/materializer'

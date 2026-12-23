@@ -30,7 +30,7 @@ only looks alike (merging forks, key delivery, derivations) is in §6.
 
 | Mechanism | Question it answers | Used by | Trust | Cost, and what it shows | What is clumsy |
 |---|---|---|---|---|---|
-| Page observations: replay, `page-attested/v1`, `page-proof/v1`, consent, outbox, following (2,675 TypeScript, 2,185 Rust) | What does this program give over these signed facts? | One Tendriller template (`verified-poll`), its panels and agent tools | Replay: nobody, but only for the facts shown. Attested: k members. Proof: RISC Zero | 7.5 KB and 10 to 16 ms a fact in QuickJS; a proof takes about 1.0 to 1.4M cycles a fact. Replay shows every fact | Commits to a set of facts, not to a state. The verdict stays on one device; no reducer can use it |
+| Page observations: replay, consent, outbox, following | What does this program give over these signed facts? | One Tendriller template (`verified-poll`), its panels and agent tools | Nobody, but only for the facts shown | 7.5 KB and 10 to 16 ms a fact in QuickJS. Shows every fact | Commits to a set of facts, not to a state. The verdict stays on one device; no reducer can use it |
 | Exported views, `import`, `delegate` (558, and about 500 in `datalog-authority.ts`) | Which rows does this log publish? | Every Tendriller Home and its pages | The source's signers, over a view root nothing ties to its state | Small deltas, up to 100,000 grants. Shows the view | Its own root, its own rotation of signers, its own chunking |
 | Release channels and governed tracks (1,747) | What is the current release? | Tendriller polls. Its `openLogPage` can pin a `track`, but nothing there calls `connectTrack` to apply one | A quorum of release keys | Paths, small | A second follower, a second evidence format |
 | Finality certificate (790) | Is this domain final through this time? | Namlu's answers; ledger tests | The log's signers | Every statement ever signed: 124 came to 1.0 MB. Shows all fact ids and the member list | Starts at genesis. Says what is final, not what the program accepted |
@@ -76,19 +76,27 @@ for every domain](STATE_TREE.md) has the layout, the hash, checkpoints, large va
 **A path is a list of keys, never a string that gets split**: `['topic', 'results', 'total']`. A key may hold any character, and
 part of a path often comes from a stranger. This text writes `topic/results/total` only to be short. The top is a map:
 
-| Key | Value |
+| Key | What stands there |
 |---|---|
-| `at` | Digest, position and time of the last header that had facts *of this domain* (§4.2). It also says under which authority they were judged |
-| `program/<topic>` | Hash of the bound program |
-| `topic/<topic>` | The topic's state |
-| `export/<name>` | Rows the log publishes on purpose, grouped or in order: a Home's grants, a release channel |
-| `source/<name>`, `used/<source>` | The last point believed of another log; answers that count once (§4.4) |
-| `last`, `quota`, `recent` | What the kernel needs to judge the next fact and to tell a repeat. It changes only in a batch that has facts of this domain |
-| `history` | A list with one item for each batch that had facts of this domain: the root of its entries, the root of what came of them |
+| `topic` | By topic, the root of its state's own tree stands here, so a path goes right on into it. A topic without a state has no entry |
+| `program` | By topic: hash of the program that runs. Also under a name that binds many topics (`account/*`), for those not made yet |
+| `write` | By topic, 72 bytes: id of the last accepted write, the running digest over the topic's places, and their number |
+| `results` | By topic: the results it keeps, by their numbers |
+| `history` | What came of every entry: `list`, a list of its own by its root, and `edge`, what its next item needs ([State tree §1](STATE_TREE.md#1-two-shapes)) |
+| `last`, `quota` | By author: the last accepted write; what a guest used up |
+| `once` | Marks of requests that count once, by the day after which nothing with that date can come in any more; then the whole day goes with one edit. Beside them those kept for good |
+| `used` | By source: entries of another log that were taken. They never go |
+| `out` | By receiver and id: messages to another log or to the world, until the receiver has them |
+| `export` | Rows the log publishes on purpose, grouped or in order: a Home's grants, a release channel |
+| `imported` | Entries of the logs this one is a copy of that were folded here |
 
-- `history` starts at genesis. It shows what came of any fact, but not that a fact was *never* made. A device keeps only its edge.
-  The authority domain has the same tree, with its rows in place of topics.
-- The root is computed only at positions that somebody signs or asks about, never per fact.
+A member that would be empty isn't there. **The rule for what belongs here: whatever decides how the next entry is judged stands under the root.** Otherwise whoever hands
+out a checkpoint could change the next result, and nobody would see it. What two honest devices may have differently stands beside it: votes, copies, keys. And nothing
+under a root changes by time alone.
+
+- `history` starts at genesis. It shows what came of any entry that folded, but not that an entry was *never* made. The authority domain has the same tree, with its rows in
+  place of topics.
+- The root is computed only at positions that somebody signs or asks about, never per entry.
 - What private domains hold is blinded, so that a path does not let anyone guess the values beside it. That a key is *not* there can show
   a neighbour's key to who guesses it ([State tree §1](STATE_TREE.md#1-two-shapes)).
 - **Maps have no order.** Reducers and queries notice nothing. But "all payments in June" can be shown to be
@@ -129,7 +137,7 @@ One signer's evidence is about 5 KB, three signers' about 15 KB, plus a few KB o
 
 **When signers are replaced by a recovery.** Keys apart from the signers can end them at a height and name new ones: two acts, *end* and
 *start* (`09-LEAST-WORK.md` §4). This is settled for ledgers under a committee. **For a page and its host it is open**; the aim is that an owner
-can always leave a host. The header carries the number of the recovery, points are ordered by *(recovery, height)*, and the first header
+can always leave a host. The header names the log's last step by number and hash ([SOVEREIGN_DOMAINS.md](SOVEREIGN_DOMAINS.md) §3, built), points go along the chain of steps and then by height, and the first header
 afterwards has the start act as its previous one. A reader whose last final point lies
 
 - **at or below the end** takes the acts as a link. The quorum that counts is the one the state there names, or the last start act.

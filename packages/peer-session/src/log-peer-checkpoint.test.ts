@@ -1,14 +1,15 @@
 import { concatBytes, perfCounters, resetPerfCounters } from '@chronolog/canonical'
-import { encodeKernelCbor } from '@chronolog/kernel'
 import { clearMLDSA65Memo } from '@chronolog/protocol/primitives'
 import { MemoryBytesStore } from '@chronolog/records'
 import { describe, expect, it, vi } from 'vitest'
+import { lyingAbout, rowsIn } from './checkpoint-state-fixture.js'
+import { stateRootOf } from './domain-tree.js'
 import type { BlobReference } from './content-bytes.js'
 import type { LogApplicationSession } from './log-application.js'
 import { notaryPolicy } from './log-anchors.js'
 import { decodePeerFactMessage, encodePeerFactMessage, memoryFrameLanePair, PeerFactLink } from './log-peer-facts.js'
 import { closePagesAfterEach, meshPage, query, type Page } from './log-peer-mesh-fixture.js'
-import { decodeCheckpointBundle } from './log-session-checkpoint-format.js'
+import { decodeCheckpointBundle, encodeCheckpointBundle } from './log-session-checkpoint-format.js'
 
 /**
  * Checkpoints from peers (docs/FINALITY.md): a device that cannot reach the service starts each
@@ -66,7 +67,7 @@ describe('checkpoints from peers', () => {
     await write(owner, 'notes', 5, 'after')
     await finalAt(owner, 'feed', 45)
     await finalAt(owner, 'secret', 15)
-    const roots = { feed: owner.session.getEngine('feed').computeStateRoot(), secret: owner.session.getEngine('secret').computeStateRoot() }
+    const roots = { feed: stateRootOf(owner.session.getEngine('feed')), secret: stateRootOf(owner.session.getEngine('secret')) }
 
     const joiner = await coldJoin(page)
     // Its boot was refused: whatever it holds came over the link
@@ -78,8 +79,8 @@ describe('checkpoints from peers', () => {
     // Released at once from the checkpoint, the tail comes from the peer
     await vi.waitFor(async () => expect([(await query(joiner, 'feed')).length, (await query(joiner, 'notes')).length]).toEqual([45, 15]), { timeout: 30_000, interval: 100 })
     expect(joiner.session.heldForCheckpoint('feed') || joiner.session.heldForCheckpoint('secret')).toBe(false)
-    expect(joiner.session.getEngine('feed').computeStateRoot()).toBe(roots.feed)
-    expect(joiner.session.getEngine('secret').computeStateRoot()).toBe(roots.secret)
+    expect(stateRootOf(joiner.session.getEngine('feed'))).toBe(roots.feed)
+    expect(stateRootOf(joiner.session.getEngine('secret'))).toBe(roots.secret)
     expect(joiner.peers.list()[0]!.facts.checkpointBytesReceived).toBeGreaterThan(0)
     // The tail's work, not the history's (55 facts from the genesis): the ten tail facts fold
     // provisionally as the link brings them and once more as their statements follow (a link
@@ -100,8 +101,8 @@ describe('checkpoints from peers', () => {
     expect(again.session.checkpointBaseOf('feed')?.entryCount).toBe(40)
     expect((await query(again, 'feed')).length).toBe(45)
     expect((await query(again, 'notes')).length).toBe(15)
-    expect(again.session.getEngine('feed').computeStateRoot()).toBe(roots.feed)
-    expect(again.session.getEngine('secret').computeStateRoot()).toBe(roots.secret)
+    expect(stateRootOf(again.session.getEngine('feed'))).toBe(roots.feed)
+    expect(stateRootOf(again.session.getEngine('secret'))).toBe(roots.secret)
     expect(reduces()).toBeLessThanOrEqual(10 + 3)
     expect((await again.session.peerCheckpoint('feed', 1 << 30))?.checkpoint.throughMs).toBe(again.session.checkpointBaseOf('feed')!.throughMs)
   }, 240_000)
@@ -119,9 +120,9 @@ describe('checkpoints from peers', () => {
     // content, one entry of the state changed
     const parts: Uint8Array[] = []
     for (const ref of real.checkpoint.bundle!.refs) parts.push((await owner.content.get(ref as BlobReference))!)
-    const { headerText, nodes } = decodeCheckpointBundle(concatBytes(...parts))
-    expect(headerText).toContain('"one 3"')
-    const forged = encodeKernelCbor({ header: headerText.replace('"one 3"', '"one X"'), nodes })
+    const signed = decodeCheckpointBundle(concatBytes(...parts)), entries = (await rowsIn(signed)).states.get('feed')
+    expect(JSON.stringify(entries)).toContain('"one 3"')
+    const forged = encodeCheckpointBundle(await lyingAbout(signed, 'feed', JSON.parse(JSON.stringify(entries).replace('"one 3"', '"one X"'))))
     const ref = await owner.content.put(forged, { visibility: 'public', mediaType: 'application/vnd.chronolog.checkpoint+cbor' })
     const root = (ref as { hash: string }).hash
     const forgedNodes: { hash: string; encoded: Uint8Array; partition: 'public' }[] = []
@@ -135,7 +136,7 @@ describe('checkpoints from peers', () => {
     await vi.waitFor(async () => expect((await query(joiner, 'feed')).length).toBe(25), { timeout: 30_000, interval: 100 })
     expect(await query(joiner, 'feed')).not.toContain('one X')
     expect(joiner.session.checkpointBaseOf('feed')).toBeUndefined()
-    expect(joiner.session.getEngine('feed').computeStateRoot()).toBe(owner.session.getEngine('feed').computeStateRoot())
+    expect(stateRootOf(joiner.session.getEngine('feed'))).toBe(stateRootOf(owner.session.getEngine('feed')))
     expect(reduces()).toBeGreaterThanOrEqual(25)
   }, 240_000)
 
@@ -156,7 +157,7 @@ describe('checkpoints from peers', () => {
     await vi.waitFor(async () => expect((await query(joiner, 'feed')).length).toBe(8), { timeout: 30_000, interval: 100 })
     expect(joiner.session.heldForCheckpoint('feed')).toBe(false)
     expect(Date.now() - opened).toBeGreaterThanOrEqual(4_000)
-    expect(joiner.session.getEngine('feed').computeStateRoot()).toBe(owner.session.getEngine('feed').computeStateRoot())
+    expect(stateRootOf(joiner.session.getEngine('feed'))).toBe(stateRootOf(owner.session.getEngine('feed')))
   }, 240_000)
 })
 

@@ -1,6 +1,6 @@
 {
   "name": "@chronolog/authority",
-  "version": "0.3.6",
+  "version": "0.3.7",
   "private": true,
   "type": "module",
   "exports": {
@@ -10,7 +10,8 @@
     "./model": "./src/model.ts",
     "./rules": "./src/rules.ts",
     "./evaluator": "./src/evaluator.ts",
-    "./seats": "./src/seats.ts"
+    "./seats": "./src/seats.ts",
+    "./signers": "./src/signers.ts"
   },
   "dependencies": {
     "@chronolog/canonical": "workspace:*",

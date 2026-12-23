@@ -5,6 +5,7 @@ import type { ReducerHost } from '@chronolog/materializer/reducer-host'
 import { clearMLDSA65Memo } from '@chronolog/protocol/primitives'
 import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
 import { describe, expect, it } from 'vitest'
+import { stateRootOf } from './domain-tree.js'
 import { LogApplicationSession } from './log-application.js'
 import { notaryPolicy } from './log-anchors.js'
 import { reconcilePeerSessions } from './log-peer-facts.js'
@@ -93,7 +94,7 @@ describe('checkpoint claims: the fold cursor moves past a cut only with its veri
     expect(finalCount).toBe(20)
     // An owner's claim through the first 20 facts, over a root that names no content anywhere
     const bogus = 'cd'.repeat(32)
-    await publishCheckpointClaim(host, genesis.logId, { domain: 'app', throughMs: finalThroughMs!, stateRoot: bogus, content: [], signer: owner })
+    await publishCheckpointClaim(host, genesis.logId, { domain: 'app', throughMs: finalThroughMs!, stateRoot: bogus, state: null, signer: owner })
     await author(20)
     await settle(syncs)
     expect(writer.getEngine('app').getTopicState('counter')).toBe(40)
@@ -109,7 +110,7 @@ describe('checkpoint claims: the fold cursor moves past a cut only with its veri
     expect(reader.checkpointBaseOf('app')).toBeUndefined()
     await reader.syncWithHost()
     expect(reader.getEngine('app').getTopicState('counter')).toBe(40)
-    expect(reader.getEngine('app').computeStateRoot()).toBe(writer.getEngine('app').computeStateRoot())
+    expect(stateRootOf(reader.getEngine('app'))).toBe(stateRootOf(writer.getEngine('app')))
     await reader.flush()
 
     // Warm: reopened from its own store, booting with the same trust again
@@ -119,7 +120,7 @@ describe('checkpoint claims: the fold cursor moves past a cut only with its veri
     await again.syncWithHost()
     expect(again.checkpointBaseOf('app')).toBeUndefined()
     expect(again.getEngine('app').getTopicState('counter')).toBe(40)
-    expect(again.getEngine('app').computeStateRoot()).toBe(writer.getEngine('app').computeStateRoot())
+    expect(stateRootOf(again.getEngine('app'))).toBe(stateRootOf(writer.getEngine('app')))
   }, 120_000)
 
   it('a verified checkpoint installs its state and folds only the tail, cold and warm; a stored base that no longer matches its root is dropped with its cursor', async () => {
@@ -130,7 +131,7 @@ describe('checkpoint claims: the fold cursor moves past a cut only with its veri
     expect((await app.publishCheckpoint('app')).length).toBe(1)
     for (let i = 0; i < 10; i++) await app.write('counter', 'inc', { after: i })
     await settle(app)
-    const expected = app.session.getEngine('app').computeStateRoot()
+    const expected = stateRootOf(app.session.getEngine('app'))
     const coldRead = async (options: { readonly store?: MemoryBytesStore; readonly trust?: 'none' } = {}) => {
       clearMLDSA65Memo()
       resetPerfCounters()
@@ -146,7 +147,7 @@ describe('checkpoint claims: the fold cursor moves past a cut only with its veri
     expect([...fromCheckpoint.reader.checkpointNotes]).toEqual([])
     expect(fromCheckpoint.reader.session.checkpointBaseOf('app')?.entryCount).toBe(120)
     expect(fromCheckpoint.n).toBe(130)
-    expect(fromCheckpoint.reader.session.getEngine('app').computeStateRoot()).toBe(expected)
+    expect(stateRootOf(fromCheckpoint.reader.session.getEngine('app'))).toBe(expected)
     // The tail's work, not the history's
     expect(fromCheckpoint.reduces).toBeLessThanOrEqual(10 + 3)
     await fromCheckpoint.reader.close()
@@ -164,19 +165,19 @@ describe('checkpoint claims: the fold cursor moves past a cut only with its veri
     expect(reduces()).toBeLessThanOrEqual(10 + 3)
     await warm.close()
 
-    // The stored base's state altered under its root: never a starting point, and its cursor goes with it
+    // The stored base altered under its root: never a starting point, and its cursor goes with it
     const { decodeKernelCbor, encodeKernelCbor } = await import('@chronolog/kernel')
     const key = (await store.keys()).find(k => k.endsWith('/cb/app'))!
     const record = decodeKernelCbor((await store.get(key))!) as { stateRoot: string; header: string }
-    expect(record.header).toContain('"n":120')
-    await store.put(key, encodeKernelCbor({ ...record, header: record.header.replace('"n":120', '"n":1000') }))
+    expect(record.header).toContain('"withdrawn":0')
+    await store.put(key, encodeKernelCbor({ ...record, header: record.header.replace('"withdrawn":0', '"withdrawn":1') }))
     const damaged = await LogApplicationSession.open({ genesis, identity: createLogIdentity(), host, store, syncIntervalMs: 0, now })
     expect(damaged.session.checkpointBaseOf('app')).toBeUndefined()
     await damaged.session.flush()
     expect((await store.keys('ls/')).filter(k => /\/(cb|sc)\/app$/u.test(k))).toEqual([])
     await damaged.caughtUp()
     expect((await damaged.query<{ n: number }>('counter', null)).n).toBe(130)
-    expect(damaged.session.getEngine('app').computeStateRoot()).toBe(expected)
+    expect(stateRootOf(damaged.session.getEngine('app'))).toBe(expected)
     for (const s of [damaged, app]) await s.close()
   }, 120_000)
 
@@ -278,7 +279,7 @@ describe('checkpoint claims: the fold cursor moves past a cut only with its veri
     await replaying.caughtUp()
     expect(replaying.session.checkpointBaseOf('app')).toBeUndefined()
     expect((await replaying.query<{ n: number }>('counter', null)).n).toBe(45)
-    expect(replaying.session.getEngine('app').computeStateRoot()).toBe(app.session.getEngine('app').computeStateRoot())
+    expect(stateRootOf(replaying.session.getEngine('app'))).toBe(stateRootOf(app.session.getEngine('app')))
     for (const s of [replaying, installing, app]) await s.close()
   }, 120_000)
 
@@ -326,7 +327,7 @@ describe('checkpoint claims: the fold cursor moves past a cut only with its veri
       expect(device.session.heldForCheckpoint('app')).toBe(false)
       expect(device.session.checkpointBaseOf('app')?.entryCount).toBe(40)
       expect((await device.query<{ n: number }>('counter', null)).n).toBe(45)
-      expect(device.session.getEngine('app').computeStateRoot()).toBe(app.session.getEngine('app').computeStateRoot())
+      expect(stateRootOf(device.session.getEngine('app'))).toBe(stateRootOf(app.session.getEngine('app')))
       const counted = perfCounters()
       // Exactly the tail's work: five reductions; five envelopes and their inner facts checked,
       // besides each authority fact and the one checkpoint claim (a replay: 45 reductions, and 45

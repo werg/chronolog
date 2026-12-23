@@ -39,26 +39,28 @@ def ids_root(ids):
 log='a'*64; domain='trades'
 cbor=b'\x82\x78\x40'+log.encode()+bytes([0x60+len(domain)])+domain.encode()
 seq=H(b'chronolog/sequence/v1',cbor)
-two=['01'*32,'ff'*32]; late=(7,'22'*32,1_700_000_000_123,1_700_000_000_000); programs='44'*32; authority='55'*32
+two=['01'*32,'ff'*32]; late=(7,'22'*32,1_700_000_000_123,1_700_000_000_000); none=(0,'00'*32); programs='44'*32; authority='55'*32
 state=lambda format='test/list/v1',root='33'*32,key=0,authority=authority: dict(format=format,root=root,key=key,authority=authority)
 out=[]
-for name,(h,prev,at,au),recovery,progs,ids,app in [
-  ('empty',(1,'11'*32,1000,990),0,programs,[],None),
-  ('two ids',late,0,programs,two,None),
-  ('five ids',late,0,programs,[f'{n:064x}' for n in range(1,6)],None),
-  ('other programs',late,0,'45'*32,two,None),
-  ('after a recovery',late,1,programs,two,None),
-  ('two ids, state before',late,0,programs,two,state()),
-  ('after a recovery, state before',late,1,programs,two,state()),
-  ('another format',late,0,programs,two,state(format='test/list/v2')),
-  ('a private state',late,0,programs,two,state(key=1)),
-  ('the largest key number',late,0,programs,two,state(key=2**32-1)),
-  ('another authority',late,0,programs,two,state(authority='56'*32)),
-  ('longest format, zero root',late,0,programs,two,state(format='f'*32,root='00'*32)),
+for name,(h,prev,at,au),step,progs,ids,app in [
+  ('empty',(1,'11'*32,1000,990),none,programs,[],None),
+  ('two ids',late,none,programs,two,None),
+  ('five ids',late,none,programs,[f'{n:064x}' for n in range(1,6)],None),
+  ('other programs',late,none,'45'*32,two,None),
+  ('after a step',late,(1,'66'*32),programs,two,None),
+  ('after another step in its place',late,(1,'67'*32),programs,two,None),
+  ('the largest number of steps',late,(2**32-1,'66'*32),programs,two,None),
+  ('two ids, state before',late,none,programs,two,state()),
+  ('after a step, state before',late,(1,'66'*32),programs,two,state()),
+  ('another format',late,none,programs,two,state(format='test/list/v2')),
+  ('a private state',late,none,programs,two,state(key=1)),
+  ('the largest key number',late,none,programs,two,state(key=2**32-1)),
+  ('another authority',late,none,programs,two,state(authority='56'*32)),
+  ('longest format, zero root',late,none,programs,two,state(format='f'*32,root='00'*32)),
 ]:
   root=ids_root([*map(bytes.fromhex,ids)])
-  hdr=struct.pack('<Q',h)+bytes.fromhex(prev)+struct.pack('<Iqq',recovery,at,au)+bytes.fromhex(progs)+struct.pack('<I',len(ids))+root
+  hdr=struct.pack('<Q',h)+bytes.fromhex(prev)+struct.pack('<I',step[0])+bytes.fromhex(step[1])+struct.pack('<qq',at,au)+bytes.fromhex(progs)+struct.pack('<I',len(ids))+root
   hdr+=b'\0' if app is None else b'\1'+app['format'].encode().ljust(32,b'\0')+bytes.fromhex(app['root'])+struct.pack('<I',app['key'])+bytes.fromhex(app['authority'])
-  batch=dict(height=h,prev=prev,recovery=recovery,atMs=at,authorityMs=au,programs=progs,ids=ids,**({} if app is None else {'stateBefore':app}))
+  batch=dict(height=h,prev=prev,step=dict(number=step[0],hash=step[1]),atMs=at,authorityMs=au,programs=progs,ids=ids,**({} if app is None else {'stateBefore':app}))
   out.append(dict(name=name,logId=log,domain=domain,batch=batch,idsRoot=root.hex(),header=hdr.hex(),digest=H(b'chronolog/sequence-header/v2',seq,hdr).hex()))
 with open('test/fixtures/sequence/headers.json','w') as f: json.dump(out,f,indent=2); f.write('\n')

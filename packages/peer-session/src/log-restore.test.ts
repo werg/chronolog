@@ -35,7 +35,7 @@ import {
  * service is only a store, so any service may take a log back for its owners.
  */
 const notes: DomainProgram = {
-  hash: 'n'.repeat(64),
+  hash: 'd'.repeat(64),
   reduce: (state, _command, input) => ({ state: [...(Array.isArray(state) ? state : []), input] }),
 }
 

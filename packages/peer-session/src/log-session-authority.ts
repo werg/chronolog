@@ -1,4 +1,4 @@
-import type { LogCheckpoint, PullAfterResponse, StoredLogEntry } from './log-session-types.js'
+import type { LogCheckpoint, PullAfterResponse, StoredLogEntry, TransferredCasNode } from './log-session-types.js'
 import { bytesToHex, type PrincipalId } from '@chronolog/canonical'
 import type { DomainFoldEngine, SignedFact } from '@chronolog/kernel'
 import { factsNamedIn, AUTHORITY_DOMAIN, createAuthorityFact, signHostRequest, type JoinAttestation, type AuthorityAssertion } from './datalog-authority.js'
@@ -9,13 +9,14 @@ import type { DomainRecord, DomainLogGenesis, BootResponse, SettledCommandRecord
 import { computeGenesisLogId } from './log-session-genesis.js'
 import { domainLabel } from './domain-records.js'
 import { PULL_PAGE_ENTRIES } from './log-session-wire-limits.js'
-import type { LogCheckpointBase } from './log-session-checkpoint-format.js'
+import type { LogBase } from './log-session-checkpoint-format.js'
 import type { LogSession } from './log-session.js'
+import type { ServiceCursor } from './log-session-store.js'
 
 export interface LogSessionAuthorityAccess {
   ingestEntries(domain: string, entries: readonly StoredLogEntry[]): Promise<{ added: number; locked: boolean }>
   pullDomain(domain: string, initialPage?: PullAfterResponse): Promise<number>
-  takeBootDelta(domain: string, entries: readonly StoredLogEntry[], cursor: string, from: 'cursor' | LogCheckpoint | null): Promise<void>
+  takeBootDelta(domain: string, response: BootResponse, from: 'cursor' | LogCheckpoint | null): Promise<void>
   /** Prewarm ML-DSA-65 verification of anchor statements in parallel before taking them. */
   prewarmAnchors(statements: readonly AnchorStatement[]): Promise<void>
   /** Take statements into their books without folding; returns the domains that took any. */
@@ -34,8 +35,12 @@ export interface LogSessionAuthorityAccess {
   readonly domainSpecs: Map<string, DomainRecord>
   readonly settledHistory: Map<string, SettledCommandRecord[]>
   readonly knownFacts: Map<string, Map<string, SignedFact>>
-  readonly checkpointBases: Map<string, LogCheckpointBase>
+  readonly checkpointBases: Map<string, LogBase>
   readonly staleCheckpoints: Set<string>
+  /** `LogSession.holdEarlier`. */
+  holdEarlier(domain: string): Promise<void>
+  /** Whether what the log withdrew since `domain`'s base was made is all held here, so none of it is in the base. */
+  withdrawnSince(domain: string): boolean
   readonly settledEngines: Map<string, { readonly engine: DomainFoldEngine; applied: number }>
   rebuildDomainEngine(domain: string): Promise<void>
   readonly now: () => number
@@ -43,11 +48,12 @@ export interface LogSessionAuthorityAccess {
   hostNow(): number
   withHostClock<T>(call: () => Promise<T>): Promise<T>
   lastBootResponse: BootResponse | null
+  takeCheckpointContent(nodes: readonly TransferredCasNode[]): Promise<void>
   skewMs: number
   openLockbox(lb: GroupLockbox, group: string, epoch: number): Promise<Uint8Array>
   /** New secrets for the seat of whoever joins; their digests (`SeatSecrets.make`). */
   readonly makeSeatSecret: () => { readonly changingHex: string; readonly lastingHex: string | null }
-  pullAuthority(reply?: { readonly from: { readonly entries: string; readonly anchors: string }; readonly page: PullAfterResponse }): Promise<number>
+  pullAuthority(reply?: { readonly from: ServiceCursor; readonly page: PullAfterResponse }): Promise<number>
   /**
    * Domains whose bindings wait for the boot answer's checkpoint (`bootFromHost`): an authority pull
    * binds no topic of theirs, so their programs are not fetched before the bundle that carries them
@@ -81,8 +87,10 @@ export async function foldWithoutWithdrawn(session: LogSessionAuthorityAccess): 
     const settled = session.settledHistory.get(domain) ?? []
     const known = session.knownFacts.get(domain)
     const touched = settled.some(r => withdrawn.has(r.factId)) || [...(known?.keys() ?? [])].some(id => withdrawn.has(id))
+    // A base of this device's own that holds one of them makes way for the history
+    if (!session.withdrawnSince(domain)) await session.holdEarlier(domain)
     const base = session.checkpointBases.get(domain)
-    if (base !== undefined && base.withdrawn < withdrawn.size) session.staleCheckpoints.add(domain)
+    if (base !== undefined && !session.withdrawnSince(domain)) session.staleCheckpoints.add(domain)
     if (!touched) continue
     session.settledEngines.delete(domain)
     await session.rebuildDomainEngine(domain)
@@ -110,6 +118,14 @@ async function repairServiceAnchors(session: LogSessionAuthorityAccess, response
   if (repair.length === 0 || !session.host) return
   // Best effort: the statements also reach the service from other devices
   await session.host.putAnchors(session.logId, repair.slice(0, 256)).catch(() => undefined)
+}
+
+/** `domain`'s first page as a boot answer carries it, or undefined when it carries none or was cut short on its way. */
+export function bootFirstPage(response: BootResponse, domain: string): PullAfterResponse | undefined {
+  const page = response.firstPages[domain], next = response.cursors[domain], nextAnchors = response.anchorCursors?.[domain], nextVotes = response.voteCursors?.[domain]
+  const entries = response.deltaEntries[domain], anchors = response.anchors?.[domain], votes = response.votes?.[domain]
+  if (page === undefined || next === undefined || nextAnchors === undefined || nextVotes === undefined || entries?.length !== page.entries || anchors?.length !== page.anchors || votes?.length !== page.votes) return undefined
+  return { entries, anchors, votes, next, nextAnchors, nextVotes, more: page.more }
 }
 
 /** 1-RTT Boot against the host service (unauthenticated brand-new device OR returning authenticated principal). */
@@ -155,7 +171,8 @@ export async function bootFromHost(session: LogSessionAuthorityAccess, options?:
       ...(Object.keys(anchorsFrom).length > 0 ? { anchorsFrom } : {}),
     })
   }
-  const response = await session.withHostClock(bootOnce)
+  // What came along is kept in the store and not with the answer
+  const { content, ...answer } = await session.withHostClock(bootOnce), response: BootResponse = { ...answer, content: [] }
   session.lastBootResponse = response
   // Anonymous boot answers can spend minutes in an edge cache. Keep the
   // current clock estimate until a fresh signed boot or clock sync updates it.
@@ -167,6 +184,8 @@ export async function bootFromHost(session: LogSessionAuthorityAccess, options?:
     if (allBootAnchors.length > 0) await session.prewarmAnchors(allBootAnchors)
     for (const statements of Object.values(response.anchors ?? {})) session.takeAnchors(statements)
     await repairServiceAnchors(session, response)
+    // What is missing or wrong is fetched when it is read
+    await session.takeCheckpointContent(content).catch(() => undefined)
     // Install an offered authority checkpoint before pulling authority so cold readers skip historical
     // release/rebind entries and anchors in O(1). If absent or refused, full authority pull runs below.
     if (options?.checkpoints !== false && response.bestCheckpoints[AUTHORITY_DOMAIN] != null) {
@@ -174,46 +193,38 @@ export async function bootFromHost(session: LogSessionAuthorityAccess, options?:
     }
     // An empty public domain offered a checkpoint gets its programs from the bundle (its working
     // set): bind it once the checkpoint is checked and installed, not from the service before. A
-    // refused or unreadable bundle changes nothing: the bindings then fetch what they lack as before
-    // A verified first page (complete OR partial via `bootPages`) avoids re-downloading page 1 entries
-    // and anchors on `pullAfter`. If a transport truncated the advertised pages, discard the optimization.
-    const completeIntact = Object.entries(response.completePages ?? {}).every(([domain, page]) =>
-      page?.next === response.cursors?.[domain] && page?.entries === response.deltaEntries[domain]?.length &&
-      page?.anchors === response.anchors?.[domain]?.length && typeof page?.nextAnchors === 'string')
-    const bootPagesIntact = Object.entries(response.bootPages ?? {}).every(([domain, page]) =>
-      page?.next === response.cursors?.[domain] && page?.entries === response.deltaEntries[domain]?.length &&
-      page?.anchors === response.anchors?.[domain]?.length && typeof page?.nextAnchors === 'string' && typeof page?.more === 'boolean')
-    const intact = completeIntact && bootPagesIntact
+    // refused or unreadable bundle changes nothing: the bindings then fetch what they lack
     const firstPage = (domain: string): PullAfterResponse | undefined => {
-      if (!intact) return undefined
-      const meta = response.bootPages?.[domain] ?? (response.completePages?.[domain] ? { ...response.completePages[domain], more: false } : undefined)
-      const next = response.cursors?.[domain], nextAnchors = meta?.nextAnchors
-      const entries = response.deltaEntries[domain], anchors = response.anchors?.[domain]
-      if (cursors[domain] !== undefined || session.serviceCursors.has(domain) || response.bestCheckpoints[domain] !== null ||
-        meta === undefined || typeof next !== 'string' || typeof nextAnchors !== 'string' || !entries || !anchors) return undefined
-      // Anchors from `response.anchors[domain]` were already verified and taken above; pass `[]` so
-      // `#pullDomain` advances `anchorCursors` to `nextAnchors` without verifying them twice.
-      return { entries, anchors: [], next, nextAnchors, more: meta.more }
+      if (cursors[domain] !== undefined || session.serviceCursors.has(domain)) return undefined
+      // `response.anchors[domain]` was verified and taken above: `[]`, so `#pullDomain` only moves on past them
+      const page = bootFirstPage(response, domain)
+      return page && { ...page, anchors: [] }
     }
     const deferred = options?.beforeCatchUp !== undefined && options.checkpoints !== false
       ? Object.entries(response.bestCheckpoints).filter(([domain, cp]) => domain !== AUTHORITY_DOMAIN && cp?.bundle !== undefined &&
         domainLabel(session.domainSpecs.get(domain)) === 'public' && !session.checkpointBases.has(domain) && !(session.knownFacts.get(domain)?.size)).map(([domain]) => domain)
       : []
     for (const domain of deferred) session.bindingsAfterCheckpoint.add(domain)
+    let statements: Promise<number> | undefined
     try {
       const authCp = response.bestCheckpoints[AUTHORITY_DOMAIN] ?? null
       const authCursor = response.cursors?.[AUTHORITY_DOMAIN]
-      if (intact && authCp !== null && authCursor !== undefined && cursors[AUTHORITY_DOMAIN] === undefined) {
-        await session.takeBootDelta(AUTHORITY_DOMAIN, response.deltaEntries[AUTHORITY_DOMAIN] ?? [], authCursor, authCp)
-        await session.pullAuthority()
+      if (authCp !== null && authCursor !== undefined && cursors[AUTHORITY_DOMAIN] === undefined) {
+        await session.takeBootDelta(AUTHORITY_DOMAIN, response, authCp)
+        // Its entries came with the answer, and only the signers' statements about them are missing. Whatever stands on this checkpoint can show already;
+        // a checkpoint that needs more waits for them (`installCheckpoints`)
+        if (session.checkpointBases.has(AUTHORITY_DOMAIN)) statements = session.pullAuthority()
+        else await session.pullAuthority()
       } else {
         const page = firstPage(AUTHORITY_DOMAIN)
-        await session.pullAuthority(page ? { from: { entries: '', anchors: '' }, page } : undefined)
+        await session.pullAuthority(page ? { from: { entries: '', anchors: '', votes: '' }, page } : undefined)
       }
     } catch (err) {
       for (const domain of deferred) session.bindingsAfterCheckpoint.delete(domain)
       throw err
     }
+    // Whoever waits for it hears of its failure
+    statements?.catch(() => undefined)
     let unwrappedLockboxCount = 0
     for (const lb of response.lockboxes) {
       try { await session.openLockbox(lb, lb.group, lb.epoch); unwrappedLockboxCount++ } catch { /* not our lockbox */ }
@@ -239,9 +250,11 @@ export async function bootFromHost(session: LogSessionAuthorityAccess, options?:
       // usable if this device installed that checkpoint (otherwise it replays from the start)
       const from = cursors[domain] !== undefined ? 'cursor' : response.bestCheckpoints[domain] ?? null
       const page = firstPage(domain)
-      if (intact && !page && cursor !== undefined) await session.takeBootDelta(domain, response.deltaEntries[domain] ?? [], cursor, from)
+      const cutShort = response.firstPages[domain] !== undefined && bootFirstPage(response, domain) === undefined
+      if (!page && !cutShort && cursor !== undefined) await session.takeBootDelta(domain, response, from)
       await session.pullDomain(domain, page)
     }))
+    await statements
     return { response, unwrappedLockboxCount }
 }
 export async function selfAdmit(session: LogSessionAuthorityAccess, params: (

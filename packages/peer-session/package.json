@@ -1,6 +1,6 @@
 {
   "name": "@chronolog/peer-session",
-  "version": "0.3.6",
+  "version": "0.3.7",
   "type": "module",
   "sideEffects": false,
   "exports": {
@@ -9,6 +9,7 @@
     "./browser": "./src/browser.ts",
     "./worker": "./src/worker.ts",
     "./webrtc": "./src/webrtc.ts",
+    "./link-stream": "./src/link-stream.ts",
     "./webrtc-native": "./src/webrtc-native.ts",
     "./kernel": "./src/kernel.ts",
     "./mirror": "./src/mirror.ts",
@@ -20,6 +21,7 @@
     "./canonical": "./src/canonical.ts",
     "./log-service": "./src/log-service.ts",
     "./signing": "./src/signing.ts",
+    "./rules": "./src/rules.ts",
     "./reducer-types": "./src/reducer-types.ts",
     "./reducer-env": "./reducer-env.d.ts"
   },

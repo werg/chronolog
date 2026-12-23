@@ -54,9 +54,6 @@ import {
   valuesEqual,
 } from './values.js'
 
-/** Alias for a stratified, safety-checked Datalog program. */
-export type StratifiedProgram = AnalyzedProgram
-
 export type SqliteParam = string | number | bigint | Uint8Array | null
 export type SqliteRow = Readonly<Record<string, unknown>>
 

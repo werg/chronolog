@@ -102,7 +102,7 @@ gives to different people. Merging any of them would force a page to over-grant.
 | `admit` | any target | admitting keys, grants, invites, join approval/decline, group membership, `member_wrap_key`, tightening admission. Always together with dominance (§2.5). | action `admit` and the `STRONG_ROLES` switch |
 | `courier` | key group | `group_epoch`, `group_pseudonyms`, delivering lockboxes | action `deliver_keys` |
 | `bind` | page, domain, topic | `bind`, `release`, `unrelease`, `import` | action `bind` |
-| `govern` | page | rule set, role definitions, the capability catalog, quorum, domain lane/finality/privacy/registry declarations, admission widening, delegations, guardians, retention, `route`, `target_policy`, `guest_limits` | action `admin` (today held only by owner) |
+| `govern` | page | rule set, role definitions, the capability catalog, quorum, domain finality/privacy/registry declarations, admission widening, delegations, guardians, retention, `route`, `target_policy`, `guest_limits` | action `admin` (today held only by owner) |
 | `seal` | any target | freezing a sealable thing (§2.7) | the `has('admin')` check on `seal` |
 | `anchor` | domain | signing anchor, settlement and finality statements. A verifier's signer or committee context is `holders('anchor', domain:d, cut)`. | "owner or admin" in `DEFAULT_SETTLEMENT` and role-based committees (offline policies stay key lists, §8) |
 | `decide` | domain | deciding derivations | `derivation_deciders.roles` |
@@ -282,7 +282,7 @@ Seals stay, and gain these resources:
   or a sealed sovereign domain.
 - `govern` on `page` freezes the whole authority (a "sealed set").
 
-The existing ones stay: `bind`, `release`, `lane`, `finality`, `privacy`, `authority_rules`,
+The existing ones stay: `bind`, `release`, `finality`, `privacy`, `authority_rules`,
 `registry:<name>`, plus `uses` (a domain's registry names). Sealing needs `seal` on the target plus
 dominance over what it freezes.
 
@@ -292,7 +292,8 @@ rotates. A binding has a revision: 0 when bound, and up by one on every accepted
 rebind's `from` must name the current program hash and revision. A stale or replayed rebind is
 then refused, even after an A → B → A round trip has made its program hash current again. The
 program hash includes the ref the binding's interpreter name resolves to, so a rebind that changes
-only the interpreter also moves the revision ([sovereign domains](SOVEREIGN_DOMAINS.md) §4). `SealRatchet.tla` models these rules over bind, rebind,
+only the interpreter also moves the revision. A binding that names several topics has one revision, and
+a seal on any of its names holds for all of it ([sovereign domains](SOVEREIGN_DOMAINS.md) §4). `SealRatchet.tla` models these rules over bind, rebind,
 registry entries and seals. The seal-ratchet theorems in `ChronologCore.lean` §3 prove them over
 any fact sequence.
 
@@ -313,7 +314,7 @@ These stop naming roles in their own fields and become grants:
 | `guest_writes` (`who`, `topics`, `limits`) | `grant(@signed-in\|@anyone, <role>, topic:<t>)`. A key that has not joined and holds `write` only on topics is a guest: its write lands at once as a guest's (`tx.guest`, its credential's account) and joins nothing. `guest_limits` (rate limits per key, account and log) stays host-enforced intake data, not authority. Whether a visitor's write is a member's or a guest's is read from the grants (page or topics), never from whether the key joined before; either way its execution claims need `decide`. |
 | `derivation_deciders` | `decide` |
 | `delegate(alias, maxRole)` + view `{role}` | `delegate(alias, map: {sourceRole: localRole}, max: role)`. Imported entries become grants with the source's expiry, capped by dominance under `max`. Tendriller's team roster, Home people and agents all arrive this way. |
-| `quorum` with `approvers.roles`, `QUORUM_APPROVER_ROLES` | `quorum({gated: [caps], threshold, approvers: <subject>})`. An assertion whose required capability is in `gated` becomes a proposal. `approvers` is a group or `holders:<cap>`. Each account counts once. The default is `gated: ['govern']`, `approvers: 'holders:govern'`. |
+| `quorum` with `approvers.roles`, `QUORUM_APPROVER_ROLES` | `quorum({gated: [caps], threshold, approvers: <subject>})`. An assertion whose required capability is in `gated` becomes a proposal. Giving or taking back a role, or an invitation to one, requires `admit` and every capability of the role. `approvers` is a group or `holders:<cap>`. Each account counts once. The default is `gated: ['govern']`, `approvers: 'holders:govern'`. |
 | `guardians.role` | Deleted. A recovered device joins its account and gets the account's grants. A key-only principal's grants move to the recovered key with `recover`. |
 | keyring `accountId` (`keyring:<scope>`) | Becomes `keyringScope`. A keyring (`enrollKeyring(keyring, { scope, role? })`: keys derived from a passkey's secret or a recovery code, held for a later device) is a backup holder, not an account's device: `admit` names its scope (`recovery`, `invite:<id>`) instead of an account, as a label through which it holds nothing (`keyrings({ scope, accountId })` lists them; `revokeKeyring` takes one back). It is `reader` unless told otherwise; another role (an owner keyring) the enroller must be able to grant, through the quorum where the page has one. A key never is both a keyring and an account's device (`AUTHORITY_KEYRING_ACCOUNT`: no account binding, no sign-in), and keeps its scope until removed (`AUTHORITY_KEYRING_SCOPE`). Grants and group memberships name a scope's keyrings as `keyring:<scope>`. `keyring:` names no account: an `admit` under a `keyring:<scope>` account is refused (`AUTHORITY_KEYRING_ACCOUNT`), and `enrollKeyring` with an account label throws `KEYRING_SCOPE_REQUIRED`. No log carries the old form (ledger-cr starts a fresh storage revision), so nothing migrates it. |
 
@@ -410,7 +411,6 @@ goes through every row with an act of each kind.
 | `track` | waits if | the rule follows programs or ways of finality; otherwise it follows pages or notes only |
 | `track_activate` | waits if | what it installs is a program or a way of finality; otherwise it installs a page |
 | `import` | waits if | a tracked channel installs a program with it, or it names somebody whom the page lets change the rules only as anybody signed in; otherwise a ledger's program reads no other log |
-| `domain_lane` | waits | how the domain is ordered |
 | `domain_finality` | waits | who makes the domain final |
 | `signers_ask` | at once | it only asks: it takes another key, or days, to make a step of it |
 | `signers_say` | waits if | it makes the step that changes who closes the domain; otherwise it is one word of several, or the step changes who signs for something else |
@@ -465,6 +465,7 @@ goes through every row with an act of each kind.
 | `member_wrap_key` | at once | it decides who can open an entry, not what it does |
 | `group_epoch` | at once | an entry counts whatever epoch it is sealed under |
 | `group_pseudonyms` | at once | it decides how authors are shown |
+| `circle` | at once | it decides who can open a cell, and gives no say |
 
 *Open:* who validates can be named by a role (`domain_finality` with `roles`). A grant of that role then waits, as the table has it.
 Whether a member who takes a seat by a rule in force needs no waiting is for the consensus to say.
@@ -529,11 +530,12 @@ Each secret travels in a lockbox of its own, `seat:<its digest>`, which the serv
 
 ### 2.11 Who signs for the log
 
-Signatures of a log's devices make its roots, close its authority and, in somebody's Home, keep the list of their logs. Who may give them stands in lists, `roots`, `closings` and `list`, and `roots:<domain>` or
-`closings:<domain>` where a domain has its own. **Only a step changes them,** never a grant: a new device reads and writes at once and signs nothing until a step lets it in. All steps of a
+Signatures of a log's devices make its roots, close its authority and, in somebody's Home, keep the list of their logs. Who may give them stands in lists, `roots`, `closings` and `list`, and
+`closings:<domain>` where a domain names its own. **Only a step changes them,** never a grant: a new device reads and writes at once and signs nothing until a step lets it in. All steps of a
 log form one chain, whatever they change, so two of them are never in force side by side unnoticed.
 
-The first lists come from the genesis (`signers`). After that three keys count: **the passkey, the recovery code, and more than half of the standing devices.**
+The first lists come from the genesis. `closings` is whom the finality names. **`roots` is the creator's key alone, also where a service closes:** a new device believes only the genesis at first, and a service that signs roots could show it anything.
+Where a domain has an order, whoever orders signs its roots. After that three keys count: **the passkey, the recovery code, and more than half of the standing devices.**
 
 - **Two make a step at once. One alone waits** until whoever the log names (`signers.by`) has counted the days (`waitMs`, 7 days by default). It counts by its own clock, from when it saw a key behind the change, and gives
   its word once after each list. Where nobody counts, one key alone waits for ever.
@@ -548,6 +550,10 @@ Every yes and every no is a fact of its own (`signers_ask`, `signers_say`), and 
 - **Nobody takes a yes back** with the same key, for the same reason.
 - **A step ends all that waits.** Whoever still wants it asks again, and the days begin again.
 
+**Who orders a domain** is changed by a step too (`orders`), and by nothing else: the change has the domain's whole new finality in canonical bytes. One step can name several domains. A key that ordered here and was
+replaced never comes back, and a device of the log never orders. Refused is also a domain whose orderer stays the same, and one whose finality is sealed. Every step, whatever it changes, begins a new segment of the finality
+in each domain that has an order, and its orderer goes on under it ([sovereign domains](SOVEREIGN_DOMAINS.md) §2).
+
 **Going back.** Of two steps after the same list the one with more keys behind it counts, passkey and code before any other two, for as long as `waitMs` of the list before (`goesOver`). So a thief with the phone and the passkey
 has the page for a while and not for good. What stands against each other are the keys of the former list, with its helpers.
 
@@ -558,6 +564,42 @@ has the page for a while and not for good. What stands against each other are th
 A step's hash covers the log, its number, the step before, the changes and each list by its own hash. So a reader follows one list with the hashes of the others. Each is the SHA-256 of canonical CBOR. A chain of four with all their bytes
 is in `packages/authority/vectors/signers-v1.json`, for readers in other languages. `packages/authority/src/signers.ts` is the whole rule and knows neither clock nor
 log. A ledger keeps the lists of its people by the same one.
+
+### 2.12 Circles
+
+**Which one to take.** If a whole domain is only for certain roles or groups, make it private and cut off its inheritance; whoever governs the page can still read it. If a few members want to
+share single cells that nobody else can read, not even whoever governs the page, they start a circle.
+
+A circle is a key group like a private domain's: epochs, boxes and what makes a new key due are the same. Only who is in it is said differently. It is listed, by its own keepers, and on
+`keys:circle:…` nothing counts but that list and `read` on the page. No role, grant, group or quorum leads into one, and nothing can be granted, cut off or sealed there.
+
+`circle` says who is in it from now on, in three lists: `keepers`, `members`, `gone`. The first entry with a new id starts the circle. The id holds the starter's own, so nobody starts one under another's name.
+
+- **A keeper** adds and removes anybody. **A member** removes itself, and adds or removes other devices of its own person.
+- **Members are keys, not people.** Whoever governs the page can bind a key of their own to somebody's account, so an account must not be enough. A person's new device is in the circle once a
+  device that is in it, or a keeper, says so; signing in or being let in to the page does not do it. A recovery code can be a member too. Then a new device opens the cells with nobody else online.
+- **Whoever stops reading the page is out of every circle,** in the same step, and does not come back into one by coming back to the page.
+- **Every change of people makes a new key due.** Whoever makes the change makes the key with it. If somebody left by themselves or was removed from the page, any member who stays makes it, whichever
+  device is there first. Until then nobody's device seals anything more (`CIRCLE_KEY_DUE`).
+- **Without a keeper a circle only gets smaller.** `circlesLeftWithoutKeeper` names the circles this would happen to, for a page to ask first and offer to name another keeper. Afterwards the
+  members start a new circle.
+
+**For a page:**
+
+| | |
+|---|---|
+| `startCircle({ keepers, members })` | this device keeps it; name a person's every device |
+| `changeCircle(id, { keepers, members, gone })` | with a new key |
+| `circles()` | who is in which |
+| `sealFor(id, value, place)`, `openSealed(cell, place)` | a cell for its members, and what is in one. `place` is where it stands, the row and the column, say: put somewhere else it does not open |
+| `shareCircleHistory(id, member)` | who comes in reads what is sealed from then on; this hands them the earlier keys |
+
+A program sees a cell and not what is in it. It can ask whether the writer is in the circle, `ctx.can('circle:…')`, and in SQL `chronolog_can('circle:…')`, so a row's rule can say who may write such a cell:
+`chronolog_can(json_extract(NEW.salary, '$.circle'))`.
+
+**What others see.** Others on the page can see that a circle exists and who is in it, not what it's called or what's in it. Keep its name in a cell sealed for the circle. The service that keeps the page
+sees that too, and how long each cell is. Whoever was in a circle keeps what they have read. A member that has not heard yet that somebody left can still seal under the key they have. A copy of the page
+has the cells and not the circles.
 
 ## 3. Mapping every authority relation
 
@@ -572,12 +614,13 @@ Every assertion has exactly one check, `can(author, cap, target)`, plus dominanc
 | `revoke_keyring`, and `revoke_device` of a keyring that is somebody's | None for its person; else `govern` (page). `admit` (page) + D for a keyring without `admit`, or one the author let in |
 | `ban`, and lifting one | `admit` or `moderate` (page) + D over the subject; for an account, over it and each of its devices not removed |
 | `group`, `group_member` | `admit` (page) + D over the group |
-| `role`, `capability`, `target_policy`, `quorum`, `delegate`, `guardians`, `history_retention`, `route`, `domain_lane`, `domain_finality`, `domain_privacy`, `registry_entry`, `authority_rules`, admission widening | `govern` (page) |
+| `role`, `capability`, `target_policy`, `quorum`, `delegate`, `guardians`, `history_retention`, `route`, `domain_finality`, `domain_privacy`, `registry_entry`, `authority_rules`, admission widening | `govern` (page) |
 | admission tightening | `admit` (page) |
 | `seal` | `seal` (T) + D |
 | `bind`, `release`, `unrelease`, `import` (non-relay) | `bind` (topic/branch/page) |
 | `import` (relay; its cut dated at most five minutes after the entry), `wrap_key`, `display_name`, `handle` (own) | `read` (page) |
-| `group_epoch`, `group_pseudonyms` | `courier` (keys:g), or `write` for a stale group or one whose current epoch a reader's expiry passed (`group_epoch` only: the healing rule) |
+| `group_epoch`, `group_pseudonyms` | `courier` (keys:g), or `write` for a stale group or one whose current epoch a reader's expiry passed (`group_epoch` only: the healing rule). For a circle's key: being in it |
+| `circle` | being one of its keepers, or a member for itself and its own person's devices; to start one, `read` (page) (§2.12) |
 | `withdraw`, `hide` | `moderate` (page) |
 | `handle` for another principal (moderation rename) | `moderate` (page) + D over the subject |
 | `join`, `redeem`, `recovery_*`, `propose`/`endorse`/`withdraw_proposal` | Unchanged: self-authenticating (attestation, invite key, guardian share, quorum membership) |
@@ -991,11 +1034,8 @@ The 10k cold open gets a budget test against the numbers above.
   preset.
 - **Rotations** under this design are incremental deltas, where the jet is a full re-evaluation.
 
-So the jet is deleted, in its own commit: `wasm-jet.ts`, `loadAuthorityJetModule`, the CDLG
-compiler, their tests, `authority-jet.wasm` and its manifest, `tools/build-authority-jet.mjs` and
-the `rust/authority-jet` crate. The jet's delegation workload stays as `delegation-workload.ts`
-for the Reference vs SQL/DBSP differential tests and the benchmarks. The numbers are in
-[PERFORMANCE.md](PERFORMANCE.md#authority-jet-measured-and-deleted).
+So the authority fold has no jet. `delegation-workload.ts` is the workload of the Reference vs SQL/DBSP
+differential tests and the benchmarks.
 
 ## 11. Privacy: the roster and role definitions
 

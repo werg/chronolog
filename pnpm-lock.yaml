@@ -321,6 +321,12 @@ importers:
       '@chronolog/canonical':
         specifier: workspace:*
         version: link:../canonical
+      '@chronolog/crypto':
+        specifier: workspace:*
+        version: link:../crypto
+      '@chronolog/kernel':
+        specifier: workspace:*
+        version: link:../kernel
     devDependencies:
       '@chronolog/datalog':
         specifier: workspace:*

@@ -5,7 +5,7 @@ import {
   sha256Sync,
   utf8,
 } from '@chronolog/canonical'
-import { signMLDSA65Sync, verifyMLDSA65Sync } from '@chronolog/crypto'
+import { signMLDSA65Sync, throwHostFault, verifyMLDSA65Sync } from '@chronolog/crypto'
 import { decodeKernelCbor, encodeKernelCbor } from './cbor-helper.js'
 import { MAX_FACT_BATCH, decodeFactBatchProof, encodeFactBatchProof, factBatchLeaf, factBatchMessage, factBatchPath, factBatchRoot, factBatchRootFromPath } from './fact-batch.js'
 
@@ -131,24 +131,6 @@ export interface EncryptedFactEnvelope {
   readonly content?: readonly string[]
 }
 
-/**
- * A `chronolog-drv/v1` record: a kind-tagged derivation identity, hashed whole by
- * `computeDerivationHash`. Still written: a fork's `bootstrapDerivationHash` is one
- * (`log-session-branches.ts`, kind `fork-bootstrap`).
- */
-export interface DerivationRecordV1 {
-  readonly v: 1
-  readonly format: 'chronolog-drv/v1'
-  readonly kind: 'checkpoint' | 'index' | 'view' | 'build' | 'fork-bootstrap' | 'rewrap' | 'clean-fork'
-  readonly fnHash: string
-  readonly inputs: Readonly<Record<string, string>>
-  readonly params: Readonly<Record<string, unknown>>
-  readonly limits: {
-    readonly maxFuel: number
-    readonly maxStackBytes?: number
-  }
-}
-
 export interface UnifiedDerivationInputPublic {
   readonly name: string
   readonly ref: string
@@ -164,9 +146,10 @@ export interface UnifiedDerivationInputSalted {
 
 export type UnifiedDerivationInput = UnifiedDerivationInputPublic | UnifiedDerivationInputSalted
 
-export interface DerivationRecordV2 {
+/** What a derivation is: its pinned function, inputs, parameters and limits. */
+export interface DerivationRecord {
   readonly format: 'chronolog-drv/v2'
-  readonly profile: 'quickjs-inline' | 'wasi-cas-v1' | 'chronolog-replay-v1' | 'wasi-proc-v2' | 'wasi-proc-v3' | 'riscv-linux-v1' | 'wasm-continuation-v1' | 'external'
+  readonly profile: 'quickjs-inline' | 'wasi-cas-v1' | 'wasi-proc-v3' | 'riscv-linux-v1' | 'wasm-continuation-v1' | 'external'
   readonly fn: string
   readonly inputs: readonly UnifiedDerivationInput[]
   readonly params: Readonly<Record<string, unknown>>
@@ -175,9 +158,6 @@ export interface DerivationRecordV2 {
     readonly maxFuel: number
   }
 }
-
-/** A derivation record: a `chronolog-drv/v2` node, or a kind-tagged `chronolog-drv/v1` identity. */
-export type DerivationRecord = DerivationRecordV2 | DerivationRecordV1
 
 export class KernelCodecError extends Error {
   constructor(
@@ -475,7 +455,8 @@ export function verifySignedFact(fact: SignedFact): boolean {
     const imported = importedFactOf(fact)
     if (imported !== null && !verifySignedFact(imported)) return false
     return true
-  } catch {
+  } catch (error) {
+    throwHostFault(error)
     return false
   }
 }
@@ -541,25 +522,18 @@ export function computeIntentId(fact: UnsignedFact): string {
 }
 
 export function computeDerivationHash(record: DerivationRecord): string {
-  if (record.format === 'chronolog-drv/v2') {
-    if (typeof record.fn !== 'string' || record.fn.length === 0) {
-      throw new KernelCodecError('CODEC_INVALID_DERIVATION', 'Invalid chronolog-drv/v2 fn reference')
-    }
-    const sortedInputs = [...record.inputs].sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0))
-    return bytesToHex(sha256Sync(encodeKernelCbor({
-      format: 'chronolog-drv/v2',
-      profile: record.profile,
-      fn: record.fn,
-      inputs: sortedInputs,
-      params: record.params,
-      limits: record.limits,
-    })))
+  if (record.format !== 'chronolog-drv/v2' || typeof record.fn !== 'string' || record.fn.length === 0) {
+    throw new KernelCodecError('CODEC_INVALID_DERIVATION', 'Invalid chronolog-drv/v2 record')
   }
-  if (record.v !== 1 || record.format !== 'chronolog-drv/v1') {
-    throw new KernelCodecError('CODEC_INVALID_DERIVATION', 'Invalid derivation record header')
-  }
-  assertHashHex(record.fnHash, 'derivation.fnHash')
-  return bytesToHex(sha256Sync(encodeKernelCbor(record)))
+  const sortedInputs = [...record.inputs].sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0))
+  return bytesToHex(sha256Sync(encodeKernelCbor({
+    format: 'chronolog-drv/v2',
+    profile: record.profile,
+    fn: record.fn,
+    inputs: sortedInputs,
+    params: record.params,
+    limits: record.limits,
+  })))
 }
 
 const ENVELOPE_OUTER_DOMAIN = utf8('chronolog/enc-fact-outer/v1:')
@@ -587,7 +561,7 @@ export function encodeEnvelopeOuterPayload(env: EncryptedFactEnvelope): Uint8Arr
 /**
  * Check who sent an envelope, without decrypting it. A named author must have signed the outer
  * payload; a hidden author must carry a mailbox key that `acceptsMailboxKey` admits (a pseudonym
- * the log lists) and a mailbox tag that verifies under it.
+ * the log lists) and a mailbox tag that verifies under it. Throws only when this device could not check it (`HostFaultError`).
  */
 export function verifyEnvelopeOuter(
   env: EncryptedFactEnvelope,
@@ -609,21 +583,10 @@ export function verifyEnvelopeOuter(
       return { ok: false, reason: 'ENVELOPE_MAILBOX_TAG_INVALID' }
     }
     return { ok: true, author: null }
-  } catch {
+  } catch (error) {
+    throwHostFault(error)
     return { ok: false, reason: 'ENVELOPE_MALFORMED' }
   }
-}
-
-export function isAnonymousAuthor(author: Uint8Array): boolean {
-  if (author.length !== MLDSA65_PUBLIC_KEY_BYTES) return false
-  for (let i = 0; i < author.length; i++) {
-    if (author[i] !== 0) return false
-  }
-  return true
-}
-
-export function makeAnonymousAuthor(): Uint8Array {
-  return new Uint8Array(MLDSA65_PUBLIC_KEY_BYTES)
 }
 
 export { bytesToHex, hexToBytes }

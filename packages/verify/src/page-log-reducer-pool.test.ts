@@ -274,8 +274,8 @@ describe('reducer pool overhead and workers on demand', () => {
   it('an ordinary reduce on a worker costs one round trip more than in process, and sequential calls never start a second worker', async () => {
     const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
     const module = (await putPackageDag(cas, { name: 'test/counter', version: '1.0.0', runtime: 'esm-quickjs', files: { 'index.mjs': COUNTER }, exports: { '.': 'index.mjs' }, builtins: [] }, 'public')).ref
-    const b = { topic: 'counter', domain: 'app', module, exportName: 'default', imports: {}, builtins: {}, initialState: null, interpreter: DEFAULT_INTERPRETER, interpreterRef: QUICKJS_INTERPRETER_REF }
-    const binding: BindRegister = { ...b, programHash: bindingProgramHash(b), revision: 0, boundMs: 0 }
+    const b = { topics: ['counter'], domain: 'app', module, exportName: 'default', imports: {}, builtins: {}, initialState: null, interpreter: DEFAULT_INTERPRETER, interpreterRef: QUICKJS_INTERPRETER_REF }
+    const binding: BindRegister = { ...b, programHash: bindingProgramHash(b), revision: 0, boundMs: [0], sinceMs: 0 }
     type FoldContext = Parameters<ModuleProgram['reduce']>[3]
     const fold = async (sandbox: ReducerSandbox, n: number) => {
       const program = new ModulePrograms({ logId: 'ab'.repeat(32), cas, sandbox }).forBinding(binding)
@@ -286,8 +286,8 @@ describe('reducer pool overhead and workers on demand', () => {
         const meter = new SovereignFuelMeter({ budget: 10_000_000, schedule: DEFAULT_COST_SCHEDULE })
         const ctx = {
           label: 'public', domain: 'app', topic: 'counter', settled: true, meter,
-          beforeWork: () => undefined, resultOf: () => undefined, readableTopics: () => ({ other: { big: 'x'.repeat(256) } }), topicPrograms: () => new Map<string, string>(),
-          authorityGrants: () => undefined, declaredCapabilities: () => undefined, foldHeads: () => undefined, importLocalView: () => undefined,
+          expects: [], beforeWork: () => undefined, resultOf: () => undefined, readableTopics: () => ({ other: { big: 'x'.repeat(256) } }), topicPrograms: () => new Map<string, string>(),
+          authorityGrants: () => undefined, declaredCapabilities: () => undefined, foldHeads: () => undefined,
           intentId: 'aa'.repeat(32), factId: 'bb'.repeat(32), authorHex: 'cc'.repeat(32), commandId: `op${i}`,
           effectiveTimeMs: 1_000 + i, updates: [{ topic: 'counter', command: 'add', input: { by: 1 } }], updateIndex: 0, content: [],
         } as unknown as FoldContext
@@ -325,8 +325,12 @@ describe('reducer pool overhead and workers on demand', () => {
       expect(w.fuel).toBe(a.fuel)
       expect(l.fuel).toBe(a.fuel)
       // Counters: sequential warm calls start no worker, each runs on one, none waited; no thread for the in-process host
-      expect(pool.poolStats()).toEqual({ ...warm, workerCalls: warm.workerCalls + N, byPriority: { ...warm.byPriority, ingest: warm.byPriority.ingest + N } })
-      expect(warm).toMatchObject({ workerCalls: 20, inProcessCalls: 0, waited: 0 })
+      // (a spare that came up meanwhile starts the program that ran, one call more)
+      const { workerCalls, ...counted } = pool.poolStats(), { workerCalls: _, ...before } = warm, spares = warm.spawned - 1
+      expect(counted).toEqual({ ...before, byPriority: { ...before.byPriority, ingest: 20 + N } })
+      expect(workerCalls - 20 - N).toBeLessThanOrEqual(spares)
+      expect(workerCalls).toBeGreaterThanOrEqual(20 + N)
+      expect(warm).toMatchObject({ inProcessCalls: 0, waited: 0, byPriority: { ingest: 20 } })
       expect(warm.spawned).toBeLessThanOrEqual(2)
       expect(loopbackHost.poolStats()).toEqual({
         workers: 0, spawned: 0, workerCalls: 0, inProcessCalls: N + 20, waited: 0, computeTasks: 0, nestedInProcess: 0, longInProcess: 0, strandedInProcess: 0,
@@ -345,7 +349,7 @@ describe('reducer pool overhead and workers on demand', () => {
     const sandbox = pool.sandbox({})
     const query = (n: number) => sandbox.invoke({
       imports: { 'app/spin': ref }, builtins: {}, moduleSpecifier: 'app/spin', exportName: 'default', method: 'query', logId: 'aa'.repeat(32),
-      state: null, payload: n, topics: {}, cas, casPartition: 'public', readOnly: true, publicOnly: true, executionState: null,
+      state: null, payload: n, topics: {}, cas, casPartition: 'public', readOnly: true,
       maxMemoryBytes: 32 * 1024 * 1024, maxFuel: 2_000_000_000,
     })
     try {

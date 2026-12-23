@@ -1,11 +1,14 @@
 /** Shared bytecode metering; production admission is the default and remains fixed. */
 import { bytesToHex, decodeUtf8, sha256Sync, utf8 } from '@chronolog/canonical'
+import { HostFaultError } from './sandbox-errors.js'
 
 /** Internal transform policy. Only the pinned offline experiment selects native admission. */
 export interface InstrumentationPolicy {
   readonly forbidFloats?: boolean
   readonly native: boolean
   readonly poll?: NativeWasmPollHook | undefined
+  /** See `WasmInstrumentationOptions.fixedMemories`. */
+  readonly fixedMemories?: boolean
 }
 
 /** A compiler-created, zero-argument import gated until instance registration. */
@@ -23,6 +26,13 @@ const PRODUCTION_ADMISSION: InstrumentationPolicy = { native: false }
  * engine's native stack (~1 MiB on V8): the trap fires at the same call on every replica.
  */
 export const WASM_MAX_CALL_DEPTH = 1024
+/** Raised by a module of the deep-call compiler that ran out of memory for frames (`wasm-deep-calls.ts`), before it traps. */
+export const WASM_OUT_OF_FRAMES_EXPORT = 'chronolog_out_of_frames'
+/** Whether a run ended because the module's memory for frames was full: its stack is exhausted, it did not crash. */
+export const outOfFrames = (exports: WebAssembly.Exports): boolean => {
+  const flag = exports[WASM_OUT_OF_FRAMES_EXPORT]
+  return flag instanceof WebAssembly.Global && flag.value === 1
+}
 /** Locals per extra call-depth unit (see `WASM_MAX_CALL_DEPTH`). */
 export const WASM_LOCALS_PER_DEPTH_UNIT = 16
 
@@ -31,8 +41,6 @@ const WASM_BULK_BYTES_SHIFT = 6
 
 const ALLOWED_IMPORT_MODULE = 'chronolog'
 const ALLOWED_CHRONOLOG_IMPORTS = new Set(['sha256', 'cas_put', 'cas_get'])
-export const PAGES_IMPORT_MODULE = 'chronolog_pages'
-export const ALLOWED_PAGES_IMPORTS = new Set(['open', 'size', 'read', 'write', 'truncate', 'commit', 'close'])
 export const WASI_EXT_IMPORT_MODULE = 'wasi_ext'
 // Each call returns a single i32 errno. Only mmap's offset is i64.
 const wasiExtParams = new Map<string, number>([
@@ -86,7 +94,7 @@ export class WasmModuleRejectedError extends Error {
 //   body. The original body is wrapped in a `block` of the function's result type so that branches
 //   to the function label also pass through the decrement. Recursion therefore traps at the same
 //   call on every engine (`vm:stack_exhausted`), well before any native stack limit.
-// - Memory: at most one memory, which must declare a maximum; a call is refused (`vm:limit`) when
+// - Memory: one memory (`fixedMemories`: more, of a fixed size), which must declare a maximum; a call is refused (`vm:limit`) when
 //   that maximum exceeds genesis `maxMemoryBytes`, so `memory.grow` failures are deterministic.
 //   A host may still refuse to grow a memory below its maximum (it is out of memory itself): every
 //   `memory.grow` is followed by a check that, when the grow failed although the new size was within
@@ -246,47 +254,6 @@ function readValType(r: WasmReader, policy: InstrumentationPolicy): number {
   return t
 }
 
-/**
- * Inspect the exact function imports of a process, even without bytecode
- * metering. Module.imports() exposes names and kinds but omits the types.
- * Only the type and import sections are needed. Check each occurrence since
- * two imports of a single name can reference different type indices.
- */
-export function visitWasmFunctionImports(bytes: Uint8Array, visit: (
-  module: string, name: string, params: Uint8Array, results: Uint8Array,
-) => void): void {
-  const top = new WasmReader(bytes)
-  top.skip(8)
-  const types: { params: Uint8Array; results: Uint8Array }[] = []
-  while (!top.done) {
-    const id = top.byte()
-    if (id > 2) return
-    const size = top.u32(), start = top.pos
-    top.skip(size)
-    if (id === 0) continue
-    const section = new WasmReader(bytes.subarray(start, top.pos))
-    const count = section.u32()
-    const vector = (): Uint8Array => {
-      const length = section.u32(), first = section.pos
-      for (let i = 0; i < length; i++) readValType(section, PRODUCTION_ADMISSION)
-      return section.bytes.subarray(first, section.pos)
-    }
-    for (let i = 0; i < count; i++) {
-      if (id === 1) {
-        if (section.byte() !== 0x60) throw new WasmModuleRejectedError('non_func_type')
-        types.push({ params: vector(), results: vector() })
-      } else {
-        const module = section.name(), name = section.name()
-        if (section.byte() !== 0) throw new WasmModuleRejectedError('non_func_import')
-        const type = types[section.u32()]
-        if (!type) throw new WasmModuleRejectedError('type_index')
-        visit(module, name, type.params, type.results)
-      }
-    }
-    if (!section.done) throw new WasmModuleRejectedError('section_size')
-  }
-}
-
 function readLimits(r: WasmReader, kind: 'memory' | 'table', policy: InstrumentationPolicy): {
   readonly min: number; readonly max: number | null; readonly shared: boolean
 } {
@@ -348,6 +315,13 @@ function chargeSequence(fuelGlobal: number, cost: number, poll: NativeWasmPollHo
   ]
 }
 
+/** The memory an instruction names: any but the first only where a module may have several (`fixedMemories`). */
+function memoryIndex(r: WasmReader, policy: InstrumentationPolicy): number {
+  const index = r.u32()
+  if (index !== 0 && policy.fixedMemories !== true) throw new WasmModuleRejectedError('multi_memory')
+  return index
+}
+
 /** Stack-neutral dynamic charge for bulk memory ops (the i32 length is on top of the stack). */
 function bulkChargeSequence(fuelGlobal: number, scratchI32: number, poll: NativeWasmPollHook | undefined): number[] {
   const g = encodeU32(fuelGlobal)
@@ -403,12 +377,12 @@ export function skipImmediates(r: WasmReader, op: number, policy: Instrumentatio
   }
   if (op >= 0x28 && op <= 0x3e) {
     const align = r.u32()
-    if ((align & 0x40) !== 0) throw new WasmModuleRejectedError('multi_memory')
+    if ((align & 0x40) !== 0) memoryIndex(r, policy)
     r.u32()
     return -1
   }
   if (op === 0x3f || op === 0x40) {
-    if (r.byte() !== 0x00) throw new WasmModuleRejectedError('multi_memory')
+    if (memoryIndex(r, policy) !== 0 && op === 0x40) throw new WasmModuleRejectedError('multi_memory_grow')
     return -1
   }
   if (op === 0x41) { r.skipSleb(5); return -1 }
@@ -435,16 +409,17 @@ export function skipImmediates(r: WasmReader, op: number, policy: Instrumentatio
     if (sub <= 7) return sub
     if (sub === 8) {
       r.u32()
-      if (r.byte() !== 0x00) throw new WasmModuleRejectedError('multi_memory')
+      memoryIndex(r, policy)
       return sub
     }
     if (sub === 9) { r.u32(); return sub }
     if (sub === 10) {
-      if (r.byte() !== 0x00 || r.byte() !== 0x00) throw new WasmModuleRejectedError('multi_memory')
+      memoryIndex(r, policy)
+      memoryIndex(r, policy)
       return sub
     }
     if (sub === 11) {
-      if (r.byte() !== 0x00) throw new WasmModuleRejectedError('multi_memory')
+      memoryIndex(r, policy)
       return sub
     }
     throw new WasmModuleRejectedError(`table_bulk_0xfc_${sub}`)
@@ -627,10 +602,8 @@ export interface InstrumentedWasm {
 export interface WasmInstrumentationOptions {
   /** Reject floating-point types and instructions, including unreachable code. */
   readonly forbidFloats?: boolean
-  /** Allow `wasi_snapshot_preview1` function imports (for `wasi-cas-v1` / `wasi-proc-v2`). */
+  /** Allow `wasi_snapshot_preview1` function imports (for `wasi-cas-v1`). */
   readonly allowWasiImports?: boolean
-  /** Allow `chronolog_pages` Merkle-paged file host imports. */
-  readonly allowPagesImports?: boolean
   /** Allow `wasi_ext` and `chronolog_proc` direct log/VFS/CAS/crypto/compress/spawn host imports (`wasi-proc-v3`). */
   readonly allowProcImports?: boolean
   /** Only an Asyncify continuation can suspend for an external observation. */
@@ -648,6 +621,12 @@ export interface WasmInstrumentationOptions {
    * from the main (`env.__chronolog_fuel` …) instead of defining its own.
    */
   readonly linking?: 'main' | 'side'
+  /**
+   * Allow further memories beside the first. Each has a fixed size (its maximum is its minimum), which
+   * counts towards `memoryMaxBytes`. For runners that keep nothing of an instance between calls: a
+   * process that is stopped and resumed saves its first memory only.
+   */
+  readonly fixedMemories?: boolean
 }
 
 const DL_FUNCTIONS: ReadonlyMap<string, number> = new Map([['dlopen', 2], ['dlsym', 2], ['dlclose', 1], ['dlerror', 0]])
@@ -655,7 +634,8 @@ const DL_FUNCTIONS: ReadonlyMap<string, number> = new Map([['dlopen', 2], ['dlsy
 export type InstrumentWasmOptions = WasmInstrumentationOptions
 
 export function instrumentWasmModule(bytes: Uint8Array, options: InstrumentWasmOptions = {}): InstrumentedWasm {
-  const policy: InstrumentationPolicy = options.forbidFloats === true ? { native: false, forbidFloats: true } : PRODUCTION_ADMISSION
+  const policy: InstrumentationPolicy = options.forbidFloats !== true && options.fixedMemories !== true ? PRODUCTION_ADMISSION
+    : { native: false, ...(options.forbidFloats === true ? { forbidFloats: true } : {}), ...(options.fixedMemories === true ? { fixedMemories: true } : {}) }
   const result = rewriteWasm(bytes, options, policy)
   if (policy.forbidFloats) rewriteWasm(result.bytes, options, policy, true)
   return { bytes: result.bytes, maxMemoryBytes: result.maxMemoryBytes }
@@ -688,6 +668,21 @@ export function instrumentPinnedNativeWasm(bytes: Uint8Array, options: PinnedNat
   return rewriteWasm(source, { memoryMaxBytes: options.memoryMaxBytes }, { native: true, poll: options.poll })
 }
 
+/** Whether this engine validates `(module (memory 0 0) (memory 0 0))`. */
+const engineRunsSeveralMemories = (): boolean =>
+  WebAssembly.validate(Uint8Array.of(0, 0x61, 0x73, 0x6d, 1, 0, 0, 0, 5, 7, 2, 1, 0, 0, 1, 0, 0))
+
+function declaresSeveralMemories(bytes: Uint8Array): boolean {
+  const r = new WasmReader(bytes)
+  r.pos = 8
+  while (!r.done) {
+    const id = r.byte(), size = r.u32()
+    if (id === 5) return r.u32() > 1
+    r.skip(size)
+  }
+  return false
+}
+
 /** An export section with each global export's index renumbered. */
 function shiftExports(body: Uint8Array, globalIndex: (index: number) => number): Uint8Array {
   const r = new WasmReader(body)
@@ -711,7 +706,6 @@ function rewriteWasm(
   bytes: Uint8Array, options: InstrumentWasmOptions, policy: InstrumentationPolicy, validateOutput = false,
 ): NativeInstrumentedWasm | void {
   const allowWasiImports = options.allowWasiImports === true
-  const allowPagesImports = options.allowPagesImports === true
   const allowProcImports = options.allowProcImports === true
   const clampPages = options.memoryMaxBytes === undefined ? null : Math.floor(options.memoryMaxBytes / 65_536)
   if (clampPages !== null && (!Number.isSafeInteger(clampPages) || clampPages < 0)) throw new Error('WASM_MEMORY_MAX_INVALID')
@@ -722,7 +716,13 @@ function rewriteWasm(
   }
   if (bytes[4] !== 0x01 || bytes[5] !== 0x00 || bytes[6] !== 0x00 || bytes[7] !== 0x00) throw new WasmModuleRejectedError('bad_version')
   // Validate the original, so code cannot access the synthetic globals.
-  if (!WebAssembly.validate(bytes as Uint8Array<ArrayBuffer>)) throw new WasmModuleRejectedError('invalid_module')
+  if (!WebAssembly.validate(bytes as Uint8Array<ArrayBuffer>)) {
+    // An engine that runs one memory only cannot judge a module with several: its lack, not the module's fault.
+    if (policy.fixedMemories === true && !engineRunsSeveralMemories() && declaresSeveralMemories(bytes)) {
+      throw new HostFaultError('wasm: this engine runs modules with one memory only')
+    }
+    throw new WasmModuleRejectedError('invalid_module')
+  }
   const sections: { readonly id: number; readonly body: Uint8Array }[] = []
   const top = new WasmReader(bytes)
   top.pos = 8
@@ -745,6 +745,8 @@ function rewriteWasm(
   let definedGlobals = 0
   let memoryMaxBytes = 0
   let memories = 0
+  /** Pages of the memories after the first (`fixedMemories`). */
+  let fixedPages = 0
   const exportNames = new Set<string>()
   const exportedFunctions = new Set<number>()
   let startFunction: number | null = null
@@ -760,8 +762,9 @@ function rewriteWasm(
       if (lim.max === null) throw new WasmModuleRejectedError('memory_max_required')
       memoryMaxBytes = lim.max * 65_536
     } else {
-      if (lim.min > clampPages) throw new WasmModuleRejectedError('memory_limit')
-      memoryMaxBytes = (lim.max === null ? clampPages : Math.min(lim.max, clampPages)) * 65_536
+      const room = clampPages - fixedPages
+      if (lim.min > room) throw new WasmModuleRejectedError('memory_limit')
+      memoryMaxBytes = (lim.max === null ? room : Math.min(lim.max, room)) * 65_536
     }
     return [lim.shared ? 3 : 1, ...encodeU32(lim.min), ...encodeU32(memoryMaxBytes / 65_536)]
   }
@@ -815,7 +818,6 @@ function rewriteWasm(
         }
         const allowedChronolog = mod === ALLOWED_IMPORT_MODULE && kind === 0x00 && ALLOWED_CHRONOLOG_IMPORTS.has(field)
         const allowedWasi = allowWasiImports && mod === 'wasi_snapshot_preview1' && kind === 0x00
-        const allowedPages = allowPagesImports && mod === PAGES_IMPORT_MODULE && kind === 0x00 && ALLOWED_PAGES_IMPORTS.has(field)
         const allowedExt = allowProcImports && mod === WASI_EXT_IMPORT_MODULE && kind === 0
         // The host's dl calls, any of them, in a main or a side module alike.
         const allowedDl = options.linking !== undefined && mod === 'env' && kind === 0 && DL_FUNCTIONS.has(field)
@@ -827,7 +829,7 @@ function rewriteWasm(
           rewritten?.push(body.subarray(importStart, headerEnd), limits)
           continue
         }
-        if (!allowedChronolog && !allowedWasi && !allowedPages && !allowedProc && !allowedExt && !allowedDl && !allowedSide &&
+        if (!allowedChronolog && !allowedWasi && !allowedProc && !allowedExt && !allowedDl && !allowedSide &&
             !(policy.native && kind === 0x00)) {
           throw new WasmModuleRejectedError(`import_forbidden:${mod}.${field}`)
         }
@@ -869,11 +871,20 @@ function rewriteWasm(
       }
     } else if (id === 5) {
       const n = s.u32()
-      if (memories + n > 1) throw new WasmModuleRejectedError('multi_memory')
-      for (let i = 0; i < n; i++) {
-        const limits = memoryLimits(s)
-        if (clampPages !== null) memorySection = [...encodeU32(1), ...limits]
+      if (memories + n > 1 && policy.fixedMemories !== true) throw new WasmModuleRejectedError('multi_memory')
+      if (n > 1) {
+        // The first memory gets what the others, whose size is fixed, leave of the limit.
+        const ahead = new WasmReader(body)
+        ahead.u32()
+        readLimits(ahead, 'memory', policy)
+        for (let i = 1; i < n; i++) {
+          const { min, max } = readLimits(ahead, 'memory', policy)
+          if (max !== min) throw new WasmModuleRejectedError('multi_memory_size')
+          fixedPages += min
+        }
       }
+      const limits = n > 0 ? memoryLimits(s) : []
+      if (clampPages !== null && n > 0) memorySection = [...encodeU32(n), ...limits, ...body.subarray(s.pos)]
     } else if (id === 6) {
       const n = s.u32()
       for (let i = 0; i < n; i++) {
@@ -1097,7 +1108,7 @@ function rewriteWasm(
   const result = new Uint8Array(out.reduce((size, span) => size + span.length, 0))
   let offset = 0
   for (const span of out) { result.set(span, offset); offset += span.length }
-  return { bytes: result, maxMemoryBytes: memoryMaxBytes,
+  return { bytes: result, maxMemoryBytes: memoryMaxBytes + fixedPages * 65_536,
     maxFuelDebit: stats.maxFuelDebit, meteringSites: stats.sites, unpolledStartFunctionIndex }
 }
 

@@ -4,6 +4,7 @@
 import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
 import { QuickJsSandbox } from '@chronolog/materializer'
 import { expect, it, onTestFinished } from 'vitest'
+import { stateRootOf } from './domain-tree.js'
 import { LogApplicationSession } from './log-application.js'
 import { createLog, createLogIdentity, LogService, LogSession } from './log-session.js'
 
@@ -129,7 +130,7 @@ it('a state holds each such text the same on every device, and through a checkpo
     expect(fresh.session.checkpointBaseOf('app')).toBeDefined()
     for (const app of [other, fresh]) {
       expect(await app.query('t', null)).toEqual({ n, title })
-      expect(app.session.getEngine('app').computeStateRoot()).toBe(owner.session.getEngine('app').computeStateRoot())
+      expect(stateRootOf(app.session.getEngine('app'))).toBe(stateRootOf(owner.session.getEngine('app')))
     }
     await fresh.close()
   }

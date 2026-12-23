@@ -3,7 +3,7 @@ import { resolve } from 'node:path'
 import { bytesToHex, sha256Sync, type PrincipalId } from '@chronolog/canonical'
 import { JetRegistry } from '@chronolog/kernel'
 import { callPinnedWasm, compilePinnedWasm } from '@chronolog/materializer/pinned-wasm'
-import fc from 'fast-check'
+import * as fc from 'fast-check'
 import { describe, expect, it } from 'vitest'
 import { decodeVerifierOutput, encodeVerifierCall, encodeVerifierOutput, type VerifierHeldFact } from '../../peer-session/src/finality-call.js'
 import {
@@ -164,11 +164,10 @@ function differential(s: Scenario, jetCall = anchorQuorumJetCall): number {
 }
 
 describe('anchor-quorum: the pinned program against its jet', () => {
-  it('agree decision for decision and byte for byte on the verifier state', () => {
+  it('agree decision for decision and byte for byte on the verifier state', async () => {
     let calls = 0
-    const run = fc.check(fc.property(scenario, s => { calls += differential(s) }), { numRuns: 1000, seed: 0x5eed_f1a1 })
-    // The first mismatching call, its scenario shrunk, and the seed to replay it
-    expect(run.failed ? `seed ${run.seed} path ${run.counterexamplePath}: ${String(run.errorInstance)}\n${fc.stringify(run.counterexample)}` : null).toBeNull()
+    // A mismatching call fails with its scenario shrunk and the seed to replay it
+    await fc.assert(fc.asyncProperty(scenario, async s => { calls += differential(s) }), { numRuns: 1000, seed: 0x5eed_f1a1 })
     // Thousands of calls, not a vacuous pass
     expect(calls).toBeGreaterThan(5_000)
     expect(seen.accepted).toBeGreaterThan(100)

@@ -8,7 +8,7 @@
  * The probe only shortens the walk. A host that answers wrongly makes a reader miss a node, and the
  * reader takes it from another source (a peer, another host), checked against its hash.
  */
-import type { ContentAddressedStore } from '@chronolog/records'
+import type { CasNode, CasPartition, ContentAddressedStore } from '@chronolog/records'
 import { LOG_SERVICE_HOLDS_CONTENT_HASHES } from './log-session-wire-limits.js'
 
 /** New nodes from which a publication first asks the host what it holds: below it, no round trip is added. */
@@ -16,6 +16,12 @@ export const CONTENT_PROBE_MIN_NODES = 64
 
 // Bound outstanding CAS reads and the memory held by a batch of transfer bodies.
 export const PUBLICATION_READS = 16
+
+/** Where a publication reads what it sends. */
+export interface ContentToSend {
+  get(hash: string, partition?: CasPartition | 'any', options?: { readonly cache?: boolean }): Promise<CasNode | null>
+  readonly getTransferBodies: ContentAddressedStore['getTransferBodies']
+}
 
 const HEX32 = /^[0-9a-f]{64}$/u
 
@@ -36,7 +42,7 @@ interface Walk {
 }
 
 /** Breadth first under `roots`, never into `except`; reads at most `cap` nodes. */
-async function walk(cas: ContentAddressedStore, roots: readonly string[], except: ReadonlySet<string>, cap = Infinity): Promise<Walk> {
+async function walk(cas: ContentToSend, roots: readonly string[], except: ReadonlySet<string>, cap = Infinity): Promise<Walk> {
   const order: string[] = []
   const seen = new Set<string>()
   const leaves = new Set<string>()
@@ -61,16 +67,17 @@ async function walk(cas: ContentAddressedStore, roots: readonly string[], except
 }
 
 /**
- * Ask about `candidates` (at most one probe's worth) and add what the host holds whole to `held`,
+ * Ask about `candidates` (`most` of them, one request's worth) and add what the host holds whole to `held`,
  * with what this device holds under it: `held` stays closed under links, so no other path into a
  * held graph sends a node of it. Returns how many nodes the host said it holds.
  */
-async function ask(cas: ContentAddressedStore, probe: HeldContentProbe, candidates: readonly string[], held: Set<string>): Promise<number> {
-  const asked = candidates.slice(0, LOG_SERVICE_HOLDS_CONTENT_HASHES)
+async function ask(cas: ContentToSend, probe: HeldContentProbe, candidates: readonly string[], held: Set<string>, most = LOG_SERVICE_HOLDS_CONTENT_HASHES): Promise<number> {
+  const asked = candidates.slice(0, most)
   if (asked.length === 0) return 0
   let answer: readonly string[]
   try {
-    answer = await probe(asked)
+    const requests = Array.from({ length: Math.ceil(asked.length / LOG_SERVICE_HOLDS_CONTENT_HASHES) }, (_, i) => asked.slice(i * LOG_SERVICE_HOLDS_CONTENT_HASHES, (i + 1) * LOG_SERVICE_HOLDS_CONTENT_HASHES))
+    answer = (await Promise.all(requests.map(probe))).flat()
   } catch {
     // A host that cannot say holds nothing for this publication: everything new is sent
     return 0
@@ -91,7 +98,7 @@ async function ask(cas: ContentAddressedStore, probe: HeldContentProbe, candidat
  * `held`, which stays closed under links.
  */
 export async function contentToPublish(
-  cas: ContentAddressedStore,
+  cas: ContentToSend,
   roots: readonly string[],
   held: Set<string>,
   probe: HeldContentProbe | null,
@@ -113,6 +120,7 @@ export async function contentToPublish(
     : (firstHeld > 0 && all.order.length >= CONTENT_PROBE_MIN_NODES
       ? all.order.filter(hash => !all.leaves.has(hash) && !asked.has(hash))
       : [])
-  if (second.length === 0 || (await ask(cas, probe, second, held)) === 0) return [...all.order]
+  // What this device lacks it can't send, so it asks about all of that: a state it opened is here only as far as somebody looked
+  if (second.length === 0 || (await ask(cas, probe, second, held, unaskedMissing.length > 0 ? Infinity : undefined)) === 0) return [...all.order]
   return [...(await walk(cas, roots, held)).order]
 }

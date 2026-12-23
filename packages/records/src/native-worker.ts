@@ -68,10 +68,10 @@ function run(store, method, args) {
     return undefined
   }
   if (method === 'conditionalBatch') {
-    const { key, expected } = args.condition
-    validate(store, key)
+    const { key, expected } = args.condition ?? { expected: null }
+    if (args.condition) validate(store, key)
     if (expected !== null && !(expected instanceof Uint8Array)) error('BYTES_STORE_COMPARE_INVALID')
-    if (!Array.isArray(args.changes) || args.changes.length > 128) error('BYTES_STORE_BATCH_LIMIT')
+    if (!Array.isArray(args.changes) || (args.condition && args.changes.length > 128)) error('BYTES_STORE_BATCH_LIMIT')
     const seen = new Set()
     for (const change of args.changes) {
       validate(store, change.key, change.value === null ? undefined : change.value)
@@ -80,7 +80,7 @@ function run(store, method, args) {
     }
     db.exec('BEGIN IMMEDIATE')
     try {
-      const current = store.get.get(key)?.value ?? null
+      const current = args.condition ? store.get.get(key)?.value ?? null : null
       if (expected === null ? current !== null : current === null || expected.length !== current.length ||
         !expected.every((byte, index) => byte === current[index])) {
         db.exec('ROLLBACK'); return false

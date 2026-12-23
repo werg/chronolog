@@ -9,8 +9,10 @@ import { isPrincipalId, principalOf, utf8, type PrincipalId } from '@chronolog/c
 import type { AuthorityAssertion, BranchPolicy, DelegationGrant, DelegationRegister, DelegationViewChanges, GuestLimits, HistoryRetention, QuorumConfig } from './datalog-authority.js'
 
 export const AUTHORITY_DOMAIN = 'authority' as const
+/** The most topics one binding names. */
+export const MAX_BIND_TOPICS = 64
 
-const SEALABLE: ReadonlySet<string> = new Set(['bind', 'release', 'lane', 'finality', 'privacy', 'uses'])
+const SEALABLE: ReadonlySet<string> = new Set(['bind', 'release', 'finality', 'privacy', 'uses'])
 /** Whether `action` on `resource` is a seal a log may state. */
 export function validSeal(action: string, resource: string): boolean {
   if (action.startsWith('registry:')) return REGISTRY_NAME.test(action.slice('registry:'.length)) && resource === AUTHORITY_DOMAIN

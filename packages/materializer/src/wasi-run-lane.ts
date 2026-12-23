@@ -16,7 +16,7 @@ import type { JsonValue } from '@chronolog/protocol'
 import { ContentAddressedStore, type BytesStore, type BytesStoreEntry, type CasPartition } from '@chronolog/records'
 import { fromWireError, parseCasStoreKey, toWireError, type ReducerWorkerEndpoint, type WireError } from './reducer-host.js'
 import type { ReducerWorkerPort } from './reducer-worker.js'
-import { executeWasiProcV3, type ProcTopicQueryFn, type WasiProcV3Descriptor, type WasiProcV3Reads } from './wasi-proc-v3.js'
+import type { ProcTopicQueryFn, WasiProcV3Descriptor, WasiProcV3Reads } from './wasi-proc-v3.js'
 import type { WasiProcessVerifierSource } from './wasi-process-verifier.js'
 
 /** One run: what `executeWasiProcV3` takes, less what stays on the session's thread. */
@@ -99,6 +99,8 @@ class LaneStore implements BytesStore {
  * so a run reads exactly what it would read on the session's thread.
  */
 export function serveWasiRunWorker(port: ReducerWorkerPort): void {
+  // Loads while the first run is on its way; one that did not load is asked for again by the next
+  import('./wasi-proc-v3.js').catch(() => undefined)
   const pending = new Map<number, (message: ToRunWorker) => void>()
   let shared: { readonly storeId: number; readonly sweepEpoch: bigint; readonly store: LaneStore; readonly cas: ContentAddressedStore } | null = null
   let verifierId = 0
@@ -149,6 +151,7 @@ export function serveWasiRunWorker(port: ReducerWorkerPort): void {
     } : undefined
     const batch = cas.beginBatch()
     try {
+      const { executeWasiProcV3 } = await import('./wasi-proc-v3.js')
       const value = await executeWasiProcV3({
         ...message.job,
         cas,

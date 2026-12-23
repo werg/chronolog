@@ -1,4 +1,4 @@
-import { TopicState, registerTopicMirror } from '@chronolog/kernel'
+import { TopicState, lazyRecord, topicView } from '@chronolog/kernel'
 /**
  * Pinned programs for the domain fold: a topic's on-log `bind` register names a content-addressed
  * ES module (QuickJS, with `chronolog:sqlite`, `chronolog:wasm`, `chronolog:cas` builtins and the
@@ -6,9 +6,9 @@ import { TopicState, registerTopicMirror } from '@chronolog/kernel'
  * contract: `reduce(state, tx, ctx)` gets the command's input as `tx.payload` and answers
  * `{ ok, state }` or `{ ok: false, code }`; `query(state, input, ctx)` answers reads.
  */
-import { bytesToHex, sha256Sync, setOwn } from '@chronolog/canonical'
 import { type WriteResult, FoldInterruptedError, RESULTS_MAX, importedFactOf, ProgramRejectedError, WASM_INSTRUCTIONS_PER_FUEL, type DomainFoldContext, type FactPart, type DomainFoldHeads, type DomainProgram, type UsageCounterKind } from '@chronolog/kernel'
 import type { DeriveHost, ReducerInvocationInput, ReducerSandbox } from '@chronolog/materializer'
+import { programStart, type ProgramStart } from '@chronolog/materializer/program-start'
 import { DEFAULT_RUNTIME_MANIFEST, type JsonValue } from '@chronolog/protocol'
 import { contentResourceHashes, sealedContentIds, type CasPartition, type ContentAddressedStore } from '@chronolog/records'
 import { bindingProgramHash, partToAssertion, type BindRegister } from './datalog-authority.js'
@@ -44,6 +44,8 @@ export interface ProgramReadContext {
 }
 
 export interface ProgramQueryOptions extends ProgramReadContext {
+  /** The topic asked, whose state is `state`. */
+  readonly topic: string
   /** The results the queried topic keeps, for `ctx.results()`. */
   readonly results: readonly WriteResult[]
   readonly maxFuel?: number
@@ -72,7 +74,7 @@ export interface ModuleProgramOptions {
  * The descriptors a binding may derive with: its config's `derive.descriptors` (`cas:sha256-`
  * references), or null when it asks for none (then `chronolog:derive` is not granted).
  */
-export function bindingDerivations(binding: BindRegister): readonly string[] | null {
+export function bindingDerivations(binding: Pick<BindRegister, 'config'>): readonly string[] | null {
   const config = binding.config as { readonly derive?: { readonly descriptors?: unknown } } | null | undefined
   const list = config?.derive?.descriptors
   if (!Array.isArray(list) || list.length === 0) return null
@@ -93,9 +95,8 @@ export const DEFAULT_PROGRAM_BUILTINS: Readonly<Record<string, string>> = DEFAUL
  *   load, validate, or export the method (its content is present: a missing node interrupts instead).
  * - `content:undeclared`: the program opened (or returned a reference to) content its fact does not
  *   declare and its state does not reach (`ReducerInvocationInput.contentReads`), decided before any read.
- * Every other code (`vm:prelude_failed`: the runtime's own prelude did not start; codes this list
- * does not know) is a fault of this device, and so is anything the sandbox throws
- * (`MissingDependencyError` for a content node it lacks, `HostFaultError` for storage or memory
+ * Every other code (one this list does not know) is a fault of this device, and so is anything the
+ * sandbox throws (`MissingDependencyError` for a content node it lacks, `HostFaultError` for storage or memory
  * the device failed to provide, interrupts, timeouts, a crashed runtime):
  * the fold stops before the fact (`FoldInterruptedError`) and tries it again later.
  */
@@ -148,8 +149,8 @@ function namedValues(parts: readonly FactPart[]): unknown[] {
     if (part.kind === 'command') named.push(part.input)
     // An import names what the command it carries names
     else if (part.kind === 'import') named.push(...namedValues(part.fact.parts))
-    // [kind, derivationHash, outputRoot, height, runtime, targetIntentId, stepsRef, context]
-    else if (part.kind === 'assertion' && part.relation === 'claim') named.push(part.tuple[2], part.tuple[7])
+    // [kind, derivationHash, outputRoot, runtime, targetIntentId, context]
+    else if (part.kind === 'assertion' && part.relation === 'claim') named.push(part.tuple[2], part.tuple[5])
     else if (part.kind === 'assertion' && part.relation === 'bind') {
       const a = partToAssertion(part)
       if (a?.relation === 'bind') named.push(a.module, a.imports, a.config ?? null, a.initialState ?? null)
@@ -198,6 +199,41 @@ function chargeUsage(ctx: DomainFoldContext, usage: unknown): void {
   }
 }
 
+/** What starting a binding's program depends on: every call of it passes the same, so a start serves them all. */
+function bindingStart(binding: NamedProgram, label: string, options: { readonly cas: ContentAddressedStore; readonly maxMemoryBytes?: number | undefined; readonly derives?: boolean }): ProgramStart {
+  return {
+    ...(options.derives === true ? { derives: true } : {}),
+    imports: binding.imports,
+    builtins: Object.keys(binding.builtins).length > 0 ? binding.builtins : DEFAULT_PROGRAM_BUILTINS,
+    moduleSpecifier: binding.module,
+    exportName: binding.exportName,
+    cas: options.cas,
+    casPartition: partitionOf(label),
+    maxMemoryBytes: options.maxMemoryBytes ?? PROGRAM_MAX_MEMORY_BYTES,
+  }
+}
+
+/** A program as its `bind` names it. */
+export type NamedProgram = Pick<BindRegister, 'module' | 'exportName' | 'imports' | 'builtins' | 'config'>
+
+/**
+ * Start the programs of a page's first view while the log is still being asked for: an app carries
+ * the code it expects the log to bind, so its first fold finds the programs compiled and SQLite
+ * open instead of waiting for both. Only time is saved: a log that binds another version runs that
+ * one, and what was started for this one is never used. One program after another, in the order
+ * given, stopping at `signal` (the log answered with other programs); one that does not start here
+ * is left to its first call.
+ */
+export async function startPrograms(programs: readonly NamedProgram[], options: { readonly cas: ContentAddressedStore; readonly sandbox: ReducerSandbox; readonly label?: string; readonly signal?: AbortSignal }): Promise<void> {
+  for (const program of programs) {
+    if (options.signal?.aborted === true || options.sandbox.disposed) return
+    const start = bindingStart(program, options.label ?? 'public', { cas: options.cas, derives: bindingDerivations(program) !== null })
+    await options.sandbox.invoke(programStart(start)).catch(() => { /* its first call says why */ })
+    // Whatever waits (the log's answer, a click) goes before the next one
+    await new Promise<void>(resolve => { setTimeout(resolve, 0) })
+  }
+}
+
 /** A fold program for one on-log binding. */
 export function createModuleProgram(binding: BindRegister, options: ModuleProgramOptions): ModuleProgram {
   if (binding.programHash !== bindingProgramHash(binding)) throw new Error('PROGRAM_BINDING_HASH_MISMATCH')
@@ -205,53 +241,46 @@ export function createModuleProgram(binding: BindRegister, options: ModuleProgra
   // refused, the same way on every replica of this build (the fold commits it as a refusal)
   const unrunnable = binding.interpreterRef === QUICKJS_INTERPRETER_REF ? null
     : new ProgramRejectedError('vm:module_rejected', `interpreter ${binding.interpreter} (${binding.interpreterRef || 'unresolved'}) does not run here`)
-  const maxMemoryBytes = options.maxMemoryBytes ?? PROGRAM_MAX_MEMORY_BYTES
-  const builtins = Object.keys(binding.builtins).length > 0 ? binding.builtins : DEFAULT_PROGRAM_BUILTINS
-  const topicBindings = (programs: ReadonlyMap<string, string>) => {
-    if (options.bindingOf === undefined) return undefined
-    const out: Record<string, { module: string; export: string; config?: JsonValue; imports?: Readonly<Record<string, string>> }> = {}
-    const selfImportsJson = JSON.stringify(binding.imports)
-    for (const [topic, hash] of programs) {
-      const b = options.bindingOf(hash, binding.domain)
-      if (b === undefined) continue
-      const sameImports = b.imports === binding.imports || JSON.stringify(b.imports) === selfImportsJson
-      setOwn(out, topic, {
-        module: b.module,
-        export: b.exportName,
-        ...(b.config !== undefined ? { config: b.config as JsonValue } : {}),
-        ...(!sameImports ? { imports: b.imports } : {}),
-      })
+  const selfImportsJson = JSON.stringify(binding.imports)
+  type Nested = NonNullable<ReducerInvocationInput['topicBindings']>[string]
+  /** What a nested read of a topic runs, one object for each program: a worker is sent it once. */
+  const nestedOf = new Map<string, Nested>()
+  const nested = (hash: string): Nested | undefined => {
+    const known = nestedOf.get(hash)
+    if (known !== undefined) return known
+    const b = options.bindingOf?.(hash, binding.domain)
+    if (b === undefined) return undefined
+    const made: Nested = {
+      module: b.module,
+      export: b.exportName,
+      ...(b.config !== undefined ? { config: b.config as JsonValue } : {}),
+      ...(b.imports !== binding.imports && JSON.stringify(b.imports) !== selfImportsJson ? { imports: b.imports } : {}),
     }
-    return out
+    nestedOf.set(hash, made)
+    return made
   }
+  const programAt = (programs: ReadonlyMap<string, string>, topic: string): Nested | undefined => {
+    const hash = programs.get(topic)
+    return hash === undefined ? undefined : nested(hash)
+  }
+  const topicBindings = (programs: ReadonlyMap<string, string>): ReducerInvocationInput['topicBindings'] => options.bindingOf === undefined ? undefined
+    : lazyRecord({ has: topic => programAt(programs, topic) !== undefined, names: () => programs.keys(), get: topic => programAt(programs, topic)! })
   // One host per binding: its answers serve every fold of it (re-runs, later parts, candidates)
   const derive = options.deriveHost?.(binding)
   // One invocation shape for writes and reads: only the method, its input and `tx` differ
   const base = ({ label, topics, topicPrograms, authorityGrants, declaredCapabilities, foldHeads }: ProgramReadContext) => {
-    const nested = topicBindings(topicPrograms)
+    const bindings = topicBindings(topicPrograms)
     return {
+      ...bindingStart(binding, label, options),
       // A module that imports `chronolog:derive` loads for reads too
       ...(derive !== undefined ? { derive } : {}),
-      imports: binding.imports,
-      builtins,
-      moduleSpecifier: binding.module,
-      exportName: binding.exportName,
       // The binding's signed config, deep-frozen as `ctx.config` (part of the program hash)
       ...(binding.config !== undefined ? { config: binding.config as JsonValue } : {}),
       logId: options.logId,
       topics: topics as Readonly<Record<string, JsonValue>>,
-      // The fold's own history is its heads: a page log keeps no execution state
-      executionState: null,
       foldHeads,
-      // The fold already hands a program only the topics its domain may read (`readableTopics`), so
-      // a public domain's programs read and query each other (`publicOnly` is the v2 private-log
-      // rule that public operations read `$*` topics alone)
-      publicOnly: false,
-      cas: options.cas,
-      casPartition: partitionOf(label),
-      maxMemoryBytes,
       reportUsage: true,
-      ...(nested !== undefined ? { topicBindings: nested } : {}),
+      ...(bindings !== undefined ? { topicBindings: bindings } : {}),
       ...(authorityGrants !== undefined ? { authorityGrants } : {}),
       ...(declaredCapabilities !== undefined && declaredCapabilities.length > 0 ? { declaredCapabilities } : {}),
     }
@@ -272,7 +301,6 @@ export function createModuleProgram(binding: BindRegister, options: ModuleProgra
       if (unrunnable !== null) throw unrunnable
       const invocation: ReducerInvocationInput = {
         ...base({ label: ctx.label, topics: ctx.readableTopics(), topicPrograms: ctx.topicPrograms(), authorityGrants: ctx.authorityGrants(), declaredCapabilities: ctx.declaredCapabilities(), foldHeads: ctx.foldHeads() }),
-        localViewReader: (d, v, k) => ctx.importLocalView(d, v, k) as JsonValue | undefined,
         // A step runs only on state that stays: where the fold may still change what this read, it reads again first
         ...(derive === undefined ? {} : { derive: {
           answer: (request, view, factId) => derive.answer(request, view, factId),
@@ -318,6 +346,7 @@ export function createModuleProgram(binding: BindRegister, options: ModuleProgra
           },
           prefix: '',
         },
+        named: [...new Set([...ctx.updates.map(u => u.topic), ...ctx.expects])],
         readOnly: false,
         maxFuel: Math.max(1, ctx.meter.remaining),
         priority: options.localAuthor !== undefined && ctx.authorHex === options.localAuthor ? 'own' : 'ingest',
@@ -355,6 +384,7 @@ export function createModuleProgram(binding: BindRegister, options: ModuleProgra
       const res = await options.sandbox.invoke({
         ...base(queryOptions),
         method: 'query',
+        stateTopic: queryOptions.topic,
         results: queryOptions.results as unknown as JsonValue,
         state: (state ?? null) as JsonValue,
         payload: (input ?? null) as JsonValue,
@@ -418,23 +448,14 @@ export class ModulePrograms {
   }
 }
 
-/** A stable id for a bound program used outside the fold (tests, diagnostics). */
-export function programLabel(binding: Pick<BindRegister, 'topic' | 'programHash'>): string {
-  return `${binding.topic}@${bytesToHex(sha256Sync(new TextEncoder().encode(binding.programHash))).slice(0, 12)}`
-}
 
-
-/** A pinned query gets private copies on first access, including nested reads.
- * Enumerating names alone does not materialize any topic payloads. */
-export function queryTopics(states: ReadonlyMap<string, unknown>): Record<string, unknown> {
-  const topics: Record<string, unknown> = {}
-  for (const name of states.keys()) {
-    if (states instanceof TopicState) registerTopicMirror(topics, name, states.raw(name))
-    Object.defineProperty(topics, name, { enumerable: true, configurable: true, get() {
-      const value = states.get(name)
-      Object.defineProperty(topics, name, { enumerable: true, configurable: true, writable: true, value })
-      return value
-    } })
-  }
-  return topics
+/** A pinned state's topics as a query reads them, `note` told each. */
+export function queryTopics(states: ReadonlyMap<string, unknown>, note?: (name: string) => void): Readonly<Record<string, unknown>> {
+  return topicView({
+    size: states.size,
+    has: name => states.has(name),
+    names: () => states.keys(),
+    raw: name => states instanceof TopicState ? states.raw(name) : states.get(name),
+    ...(note === undefined ? {} : { note }),
+  }, (_, name) => states.get(name))
 }

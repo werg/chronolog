@@ -68,16 +68,16 @@ describe('DomainFoldEngine: only deterministic outcomes are committed', () => {
     const e = engine()
     for (let i = 0; i < 128; i++) e.bindInitial('tree/' + i, PROG_HASH, [i])
     const pinned = e.topicStates()
-    const before = e.computeStateRoot()
+    const before = e.exportState()
     const sibling = e.clone()
     await e.fold(batch([facts[0]!]))
     expect(pinned.get('a')).toEqual([])
     expect(e.getTopicState('a')).toEqual([1])
     expect(e.getTopicState('tree/99')).toBe(pinned.get('tree/99'))
-    expect(sibling.computeStateRoot()).toBe(before)
-    expect(e.computeStateRoot()).not.toBe(before)
+    expect(sibling.exportState()).toEqual(before)
+    expect(e.exportState()).not.toEqual(before)
     sibling.importState(e.exportState())
-    expect(sibling.computeStateRoot()).toBe(e.computeStateRoot())
+    expect(sibling.exportState()).toEqual(e.exportState())
     expect(pinned.get('a')).toEqual([])
   })
 
@@ -118,7 +118,7 @@ describe('DomainFoldEngine: only deterministic outcomes are committed', () => {
     fault = null
     const rest = await faulty.fold(batch(facts.slice(interrupted.folded!.facts)))
     expect([...interrupted.folded!.outcomes, ...rest]).toEqual(cleanRes)
-    expect(faulty.computeStateRoot()).toBe(clean.computeStateRoot())
+    expect(faulty.exportState()).toEqual(clean.exportState())
     expect(faulty.exportState()).toEqual(clean.exportState())
   })
 
@@ -215,7 +215,7 @@ describe('DomainFoldEngine: only deterministic outcomes are committed', () => {
     expect(ran).toEqual(expect.arrayContaining([3, 4, 5, 6]))
     const serial = make()
     for (const row of rows(more)) await serial.fold([row])
-    expect(e.computeStateRoot()).toBe(serial.computeStateRoot())
+    expect(e.exportState()).toEqual(serial.exportState())
     expect(e.getTopicState('d')).toEqual([5, 2])
   })
 

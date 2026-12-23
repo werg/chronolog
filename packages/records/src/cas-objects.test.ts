@@ -40,17 +40,16 @@ describe('Unified CAS Merkle-DAG objects', () => {
       args: ['process'],
       env: Object.fromEntries(names.map(name => [name, `env:${name}`])),
       intentId: 'process-input',
-      authorTimestampMs: 0,
-      pageRoots: [],
+      timeMs: 0,
     }
     const program = await putBlobDag(cas, Uint8Array.of(0, 97, 115, 109, 1, 0, 0, 0))
     const stored = await putDerivationNode(cas, {
-      format: 'chronolog-drv/v2', profile: 'wasi-proc-v2', fn: casRef(program.hash),
+      format: 'chronolog-drv/v2', profile: 'wasi-proc-v3', fn: casRef(program.hash),
       inputs: [{ name: 'files', ref: tree.ref }], params,
       limits: { maxFuel: 1000, maxMemoryBytes: 65_536 }, verifiable: true,
     })
     const decoded = decodeDerivationNode((await cas.get(stored.hash))!.bytes)
-    expect(decoded.profile).toBe('wasi-proc-v2')
+    expect(decoded.profile).toBe('wasi-proc-v3')
     expect(decoded.params).toEqual(params)
     expect(Object.getPrototypeOf(decoded.params.env)).toBe(Object.prototype)
     expect(Object.hasOwn(decoded.params.env as object, '__proto__')).toBe(true)
@@ -76,22 +75,22 @@ describe('Unified CAS Merkle-DAG objects', () => {
     expect([node.tool!.env, node.tool!.bin].map(v => JSON.stringify(v))).toEqual([JSON.stringify(named('v')), JSON.stringify(named('index.js'))])
   })
 
-  it('refuses a wasi-proc-v1 derivation node at encode and at decode, DRV_PROFILE_INVALID', async () => {
+  it('refuses a derivation node of a profile it does not know at encode and at decode', async () => {
     const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
     const program = await putBlobDag(cas, Uint8Array.of(0, 97, 115, 109, 1, 0, 0, 0))
-    const node = { format: 'chronolog-drv/v2', profile: 'wasi-proc-v2', fn: casRef(program.hash), inputs: [], params: {},
+    const node = { format: 'chronolog-drv/v2', profile: 'wasi-proc-v3', fn: casRef(program.hash), inputs: [], params: {},
       limits: { maxFuel: 1000, maxMemoryBytes: 65_536 }, verifiable: true } as const
-    const refused = await putDerivationNode(cas, { ...node, profile: 'wasi-proc-v1' } as unknown as typeof node).then(() => null, (e: unknown) => e)
-    expect(String(refused)).toContain('DRV_PROFILE_INVALID:wasi-proc-v1')
-    // The same canonical bytes with the profile spelled v1 (same length, so still canonical CBOR)
+    const refused = await putDerivationNode(cas, { ...node, profile: 'wasi-proc-v0' } as unknown as typeof node).then(() => null, (e: unknown) => e)
+    expect(String(refused)).toContain('DRV_PROFILE_INVALID:wasi-proc-v0')
+    // The same canonical bytes with the profile spelled v0 (same length, so still canonical CBOR)
     const stored = await putDerivationNode(cas, node)
     const bytes = (await cas.get(stored.hash))!.bytes
-    const v2 = new TextEncoder().encode('wasi-proc-v2')
-    const at = Buffer.from(bytes).indexOf(Buffer.from(v2))
+    const known = new TextEncoder().encode('wasi-proc-v3')
+    const at = Buffer.from(bytes).indexOf(Buffer.from(known))
     expect(at).toBeGreaterThan(0)
-    const v1 = Uint8Array.from(bytes)
-    v1.set(new TextEncoder().encode('wasi-proc-v1'), at)
-    expect(() => decodeDerivationNode(v1)).toThrow('DRV_PROFILE_INVALID:wasi-proc-v1')
+    const unknown = Uint8Array.from(bytes)
+    unknown.set(new TextEncoder().encode('wasi-proc-v0'), at)
+    expect(() => decodeDerivationNode(unknown)).toThrow('DRV_PROFILE_INVALID:wasi-proc-v0')
   })
 
   it('pins portable tool schemas without changing the hash of packages that omit them', async () => {
@@ -306,7 +305,7 @@ describe('derivation params codec', () => {
     const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
     const program = await putBlobDag(cas, Uint8Array.of(0, 97, 115, 109, 1, 0, 0, 0))
     const put = (params: Record<string, unknown>) => putDerivationNode(cas, {
-      format: 'chronolog-drv/v2', profile: 'wasi-proc-v2', fn: casRef(program.hash), inputs: [], params,
+      format: 'chronolog-drv/v2', profile: 'wasi-proc-v3', fn: casRef(program.hash), inputs: [], params,
       limits: { maxFuel: 1000, maxMemoryBytes: 65_536 }, verifiable: true,
     })
     const asObject = await put({ v: { $f: '1.5' } })

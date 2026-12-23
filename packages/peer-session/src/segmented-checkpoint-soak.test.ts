@@ -1,6 +1,8 @@
+import { TopicPage } from '@chronolog/kernel'
 import { QuickJsSandbox } from '@chronolog/materializer'
 import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
 import { describe, expect, it, vi } from 'vitest'
+import { stateRootOf } from './domain-tree.js'
 import { notaryPolicy } from './log-anchors.js'
 import { LogApplicationSession } from './log-application.js'
 import {
@@ -28,7 +30,7 @@ export default {
 const SLACK = 1_000
 
 describe('long-history segmented checkpoint compaction soak (10,000 updates)', () => {
-  it('compacts 10,000 updates across 10 topics into segmented CAS topicPages so cold latecomers boot fast without fetching cold topics', async context => {
+  it('compacts 10,000 updates across 10 topics so that a latecomer opens fast and loads no topic nobody looks at', async context => {
     const notaryId = createLogIdentity()
     const clock = { offsetMs: 0 }
     const now = () => 1_700_000_000_000 + clock.offsetMs
@@ -112,18 +114,11 @@ describe('long-history segmented checkpoint compaction soak (10,000 updates)', (
 
     const exported = await writer.session.exportCheckpoint('app')
     expect(exported).not.toBeNull()
-    expect(exported!.header.topicPages).toBeDefined()
-    for (const topic of topicNames) {
-      expect(exported!.header.topicPages![topic]).toBeDefined()
-    }
     const headerBytes = new TextEncoder().encode(JSON.stringify(exported!.header)).byteLength
-    expect(headerBytes).toBeLessThan(16_384)
+    // The signer's key, in hex, and little besides
+    expect(headerBytes - notaryId.publicKeyHex.length).toBeLessThan(1_024)
 
-    const expectedRoot = writer.session.getEngine('app').computeStateRoot()
-    const coldPageHashes = new Set(
-      coldTopics.map(t => exported!.header.topicPages![t]!.ref.slice('cas:sha256-'.length)),
-    )
-
+    const expectedRoot = stateRootOf(writer.session.getEngine('app'))
     // Cold latecomer with focused topicAffinity boots from the 10,000-update log.
     const fetchedHashes = new Set<string>()
     const rawGetContent = host.getContent.bind(host)
@@ -148,30 +143,34 @@ describe('long-history segmented checkpoint compaction soak (10,000 updates)', (
     await latecomer.caughtUp()
     const bootMs = performance.now() - bootStart
 
-    // Latecomer never fetched any of the 9 cold topics' CAS pages during boot!
-    for (const h of coldPageHashes) {
-      expect(fetchedHashes.has(h)).toBe(false)
+    // Of the 9 topics nobody looks at the latecomer has those that came along with the checkpoint, and loaded none
+    const loaded = (): string[] => {
+      const held = latecomer.session.getEngine('app').rows().states
+      return coldTopics.filter(topic => { const value = held.raw(topic); return !(value instanceof TopicPage) || value.resident })
     }
+    const along = loaded(), one = coldTopics.find(topic => !along.includes(topic))!, asked = fetchedHashes.size
+    expect(one).toBeDefined()
 
     // Active topic has exact 1,000 updates and clone() preserves unhydrated cold pages + exact stateRoot.
     const activeState = await latecomer.query('active', null)
     expect((activeState as { count: number }).count).toBe(TOTAL_UPDATES / topicNames.length)
     const forked = latecomer.session.getEngine('app').clone()
-    expect(forked.computeStateRoot()).toBe(expectedRoot)
-    for (const h of coldPageHashes) {
-      expect(fetchedHashes.has(h)).toBe(false)
-    }
+    expect(exported!.header.state!.root).toBe(expectedRoot)
+    expect(latecomer.session.checkpointBaseOf('app')).toMatchObject({ throughMs: exported!.header.throughMs, entryCount: exported!.count })
+    expect(forked.rows().states.raw(one)).toBe(latecomer.session.getEngine('app').rows().states.raw(one))
+    expect(loaded()).toEqual(along)
+    expect(fetchedHashes.size).toBe(asked)
 
     // Faulting in one cold topic on demand fetches only that topic's page and returns all 1,000 updates.
-    const coldState = await latecomer.query('cold-4', null)
+    const coldState = await latecomer.query(one, null)
     expect((coldState as { count: number }).count).toBe(TOTAL_UPDATES / topicNames.length)
-    expect(fetchedHashes.has(exported!.header.topicPages!['cold-4']!.ref.slice('cas:sha256-'.length))).toBe(true)
-    expect(fetchedHashes.has(exported!.header.topicPages!['cold-8']!.ref.slice('cas:sha256-'.length))).toBe(false)
+    expect(loaded()).toEqual([...along, one].sort())
+    expect(fetchedHashes.size).toBeGreaterThan(asked)
 
     const heapAfterMb = process.memoryUsage().heapUsed / (1024 * 1024)
     expect(bootMs).toBeLessThan(2_000)
     console.log(
-      `[segmented-checkpoint-soak] 10,000 updates across 10 topics | write=${Math.round(writeMs)}ms | header=${headerBytes}B | coldBoot=${Math.round(bootMs)}ms | coldTopicsSkipped=9/9 | heap=${heapBeforeMb.toFixed(1)}->${heapAfterMb.toFixed(1)}MB`,
+      `[segmented-checkpoint-soak] 10,000 updates across 10 topics | write=${Math.round(writeMs)}ms | header=${headerBytes}B | coldBoot=${Math.round(bootMs)}ms | coldTopicsSkipped=${9 - along.length}/9 | heap=${heapBeforeMb.toFixed(1)}->${heapAfterMb.toFixed(1)}MB`,
     )
   }, STANDS_STILL_MS)
 })

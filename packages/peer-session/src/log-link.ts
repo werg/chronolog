@@ -1,5 +1,5 @@
 /**
- * The post-quantum link layer of a page log's peer links (`chronolog/link/v1`).
+ * The post-quantum link layer of a page log's peer links (`LINK_SUITE`).
  *
  * WebRTC's own DTLS handshake is classical (ECDHE, ECDSA certificates), and a TURN server sees its
  * ciphertext. Every link therefore runs its own post-quantum key exchange inside the rendezvous
@@ -60,12 +60,17 @@ export interface LinkParty {
   readonly nonce: string
 }
 
+/**
+ * What the link runs over. WebRTC's SDPs name the DTLS channel beneath, so they are bound; a plain
+ * byte stream (`log-link-stream.ts`) has no identity, and nothing is trusted to it.
+ */
+export type LinkCarrier = { readonly kind: 'rtc'; readonly offerSdp: string; readonly answerSdp: string } | { readonly kind: 'stream' }
+
 export interface LinkTranscript {
   readonly logId: string
   readonly offerer: LinkParty
   readonly answerer: LinkParty
-  readonly offerSdp: string
-  readonly answerSdp: string
+  readonly carrier: LinkCarrier
   /** The offerer's ML-KEM-768 encapsulation key. */
   readonly encapsulationKey: Uint8Array
   /** The answerer's ciphertext to it. */
@@ -75,7 +80,8 @@ export interface LinkTranscript {
 /** SHA-256 of the canonical transcript: what the link secret is bound to. */
 export function linkTranscriptHash(t: LinkTranscript): Uint8Array {
   const party = (p: LinkParty) => [hexToBytes(p.key), hexToBytes(p.session), hexToBytes(p.nonce)]
-  return sha256Sync(encodeCanonicalCbor([LINK_SUITE, t.logId, party(t.offerer), party(t.answerer), sha256Sync(utf8(t.offerSdp)), sha256Sync(utf8(t.answerSdp)), t.encapsulationKey, t.ciphertext]))
+  const carrier = t.carrier.kind === 'rtc' ? ['rtc', sha256Sync(utf8(t.carrier.offerSdp)), sha256Sync(utf8(t.carrier.answerSdp))] : ['stream']
+  return sha256Sync(encodeCanonicalCbor([LINK_SUITE, t.logId, party(t.offerer), party(t.answerer), carrier, t.encapsulationKey, t.ciphertext]))
 }
 
 /** Lane keys of one link end: what it seals with and what it opens with. */

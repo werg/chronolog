@@ -40,6 +40,15 @@ export interface LogSessionRecoveryAccess {
   readonly hostHolds: Set<string>
   readonly publishContent: LogSession['publishContent']
   readonly contentGone: LogSession['contentGone']
+  readonly holdFact: LogSession['holdFact']
+}
+
+/** All entries and statements in the store, whatever state this device starts from. */
+async function wholeLog(store: LogSessionStore): Promise<{ readonly received: readonly StoredLogEntry[]; readonly anchors: readonly AnchorStatement[] } | null> {
+  const loaded = await store.load(() => undefined)
+  if (loaded === null) return null
+  const domains = [...loaded.domains.values()]
+  return { received: domains.flatMap(d => d.received), anchors: domains.flatMap(d => d.anchors) }
 }
 
 /** Export the locally held entries and anchor statements, by author-time range or fact id, without those the log withdrew or hid. Sealed facts named by id disclose their plaintext. */
@@ -51,7 +60,7 @@ export async function exportHistory(session: LogSessionRecoveryAccess, request: 
   if (genesis === null && session.host !== null) genesis = await session.logGenesis().catch(() => null)
   if (genesis === null) throw historyFailure('notHeld', 'this device holds no genesis of the log yet: sync with its service first')
   await store.flush()
-  const loaded = await store.load()
+  const loaded = await wholeLog(store)
   if (!loaded) throw historyFailure('notHeld','no local history')
   const {anchors: heldAnchors} = loaded, received = loaded.received.filter(e => !session.contentGone(e.domain, e.factId))
   const facts: LogHistoryFact[] = []
@@ -61,6 +70,7 @@ export async function exportHistory(session: LogSessionRecoveryAccess, request: 
     const wanted = new Set<string>()
     for (const id of new Set(request.factIds)) {
       let found = false
+      await session.holdFact(id)
       for (const [domain,known] of session.knownFacts) {
         const fact = known.get(id)
         if (!fact || session.contentGone(domain, id)) continue
@@ -150,7 +160,7 @@ export async function restoreHost(session: LogSessionRecoveryAccess): Promise<{ 
   if (why !== null) throw new Error(`RESTORE_HISTORY_INCOMPLETE: ${why}`)
   const store = session.store!
   await store.flush()
-  const loaded = (await store.load())!
+  const loaded = (await wholeLog(store))!
   // What the log withdrew or hid goes back without its body
   const entries = loaded.received.map(e => {
     if (!session.contentGone(e.domain, e.factId)) return e

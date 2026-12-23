@@ -24,6 +24,8 @@
  */
 import type { PrincipalId } from '@chronolog/canonical'
 import { backoffMs } from './backoff.js'
+import { votedOn } from './entry-log.js'
+import { hostFaultIn } from '@chronolog/crypto'
 import type { RtcPeerConnection } from '@chronolog/transport-webrtc'
 import type { PeerFrameLane, PeerLiveLane } from '@chronolog/records'
 import { PEER_LIVE_MESSAGE_LIMITS } from '@chronolog/records'
@@ -254,8 +256,9 @@ export class LogPeerMesh {
       const ids = event.source === 'service' ? event.factIds.filter(id => host.session.isOwnFact(event.domain, id))
         : event.source === 'store' ? [] : event.factIds
       if (ids.length === 0) return
+      const on = votedOn(event.domain)
       // Not back over the link they came by: it already holds them
-      for (const link of this.#links.values()) if (link.facts !== event.from) link.facts.push(event.domain, ids)
+      for (const link of this.#links.values()) if (link.facts !== event.from) { if (on === null) link.facts.push(event.domain, ids); else link.facts.pushVotes(on, ids) }
     }))
     this.#unsubscribe.push(host.session.onAnchors((domains, from) => {
       for (const link of this.#links.values()) if (link.facts !== from) for (const d of domains) link.facts.pushAnchors(d)
@@ -733,9 +736,9 @@ export class LogPeerMesh {
       // is taken with the penalty before the link is retired (`#closed` would otherwise hold it for
       // the first step of the backoff only, as the successful dial cleared its failures), and also
       // when this device does not want the link (the peer dialed): its hellos are then answered
-      // once per hold, not at once
-      onViolation: () => {
-        this.#failures.set(peer, Math.max(this.#failures.get(peer) ?? 0, VIOLATION_FAILURES))
+      // once per hold, not at once. If it was this device that failed, the link ends without the penalty
+      onViolation: error => {
+        if (hostFaultIn(error) === null) this.#failures.set(peer, Math.max(this.#failures.get(peer) ?? 0, VIOLATION_FAILURES))
         this.#hold(peer)
         const held = this.#links.get(peer)
         if (held !== undefined) this.#retire(peer, held)

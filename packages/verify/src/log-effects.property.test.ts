@@ -14,10 +14,10 @@
  *    the service binds the same program and reaches the same state as the device that wrote it.
  */
 import { describe, expect, it } from 'vitest'
-import fc from 'fast-check'
+import * as fc from 'fast-check'
 import { utf8 } from '@chronolog/canonical'
 import { MemoryBytesStore } from '@chronolog/records'
-import { LogApplicationSession, LogService, QUICKJS_INTERPRETER_REF, admitPrincipal, createLog, createLogIdentity, bindingProgramHash } from '@chronolog/peer-session'
+import { LogApplicationSession, LogService, QUICKJS_INTERPRETER_REF, admitPrincipal, createLog, createLogIdentity, bindingProgramHash, stateRootOf } from '@chronolog/peer-session'
 import { bindLogEffects, createTransactionalEffectSink, effectPayloadDigest, type EffectSink } from '@chronolog/peer-session/effects'
 
 const PAYMENTS = `export default {
@@ -139,7 +139,7 @@ describe('page-log effects and binding configs (Layer 3)', () => {
     const base = { module: `cas:sha256-${'a'.repeat(64)}`, exportName: 'default', imports: {}, builtins: {}, interpreterRef: QUICKJS_INTERPRETER_REF }
     const reorder = (v: unknown): unknown => Array.isArray(v) ? v.map(reorder)
       : v !== null && typeof v === 'object' ? Object.fromEntries(Object.entries(v).reverse().map(([k, x]) => [k, reorder(x)])) : v
-    fc.assert(fc.property(json, json, (a, b) => {
+    await fc.assert(fc.asyncProperty(json, json, async (a, b) => {
       const ha = bindingProgramHash({ ...base, config: a }), hb = bindingProgramHash({ ...base, config: b })
       expect(bindingProgramHash({ ...base, config: reorder(a) })).toBe(ha)
       expect(ha === hb).toBe(sortedJson(a) === sortedJson(b))
@@ -167,7 +167,7 @@ describe('page-log effects and binding configs (Layer 3)', () => {
       await replica.sync()
       expect(replica.session.programOf('app', 't')!.hash).toBe(app.session.programOf('app', 't')!.hash)
       expect(replica.topic('t')).toEqual(app.topic('t'))
-      expect(replica.session.getEngine('app').computeStateRoot()).toBe(app.session.getEngine('app').computeStateRoot())
+      expect(stateRootOf(replica.session.getEngine('app'))).toBe(stateRootOf(app.session.getEngine('app')))
       await replica.close()
       await app.close()
     }), { numRuns: 5 })

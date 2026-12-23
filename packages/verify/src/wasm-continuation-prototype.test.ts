@@ -1,5 +1,5 @@
 import binaryen from 'binaryen'
-import fc from 'fast-check'
+import * as fc from 'fast-check'
 import { describe, expect, it } from 'vitest'
 import { assertCanonicalCbor, DEFAULT_DECODE_LIMITS, encodeCanonicalCbor, equalBytes, perfCounters, resetPerfCounters, type CborValue } from '@chronolog/canonical'
 import { compileWasmContinuation } from '../../materializer/src/wasm-continuation-compiler.js'

@@ -1,7 +1,6 @@
-import { hkdf } from '@noble/hashes/hkdf'
-import { sha256 } from '@noble/hashes/sha256'
+import { hkdf } from '@noble/hashes/hkdf.js'
+import { sha256 } from '@noble/hashes/sha2.js'
 import {
-  ProtocolError,
   bytesToHex,
   concatBytes,
   encodeCanonicalCbor,
@@ -9,6 +8,7 @@ import {
   protocolInvariant,
   utf8,
 } from '@chronolog/protocol'
+import { aesGcmOpen, source } from './aes-gcm.js'
 
 /** Bytes of the per-payload random HKDF salt (192 bits; also the envelope `nonce`). */
 export const EPOCH_PAYLOAD_SALT_BYTES = 24
@@ -28,11 +28,6 @@ export interface EncryptedEpochPayload {
 export interface EncryptEpochOptions {
   /** Optional bucket padding in bytes (e.g. 256 -> power-of-2 buckets starting at 256 B). */
   readonly paddingBucketBytes?: number
-}
-
-function source(value: Uint8Array): ArrayBuffer {
-  // A Node Buffer may be a small view into a larger shared allocation.
-  return Uint8Array.from(value).buffer
 }
 
 const EPOCH_KEY_COMMITMENT_PREFIX = utf8('chronolog/epoch-key-commitment/v2:')
@@ -137,16 +132,7 @@ export async function decryptEpochPayload(
   const aad = payloadAad(payload.epoch, associatedData)
   const { key: subkey, iv } = deriveSubkeyAndIv(contentKey, payload.epoch, payload.nonce)
   try {
-    const cryptoKey = await globalThis.crypto.subtle.importKey('raw', source(subkey), 'AES-GCM', false, ['decrypt'])
-    const framed = new Uint8Array(await globalThis.crypto.subtle.decrypt(
-      { name: 'AES-GCM', iv: source(iv), additionalData: source(aad), tagLength: 128 },
-      cryptoKey,
-      source(payload.ciphertext),
-    ))
-    return unpadPlaintext(framed)
-  } catch (error) {
-    if (error instanceof ProtocolError) throw error
-    throw new ProtocolError('INVALID_SIGNATURE', 'Epoch payload authentication failed')
+    return unpadPlaintext(await aesGcmOpen(subkey, iv, payload.ciphertext, aad, 'Epoch payload authentication failed'))
   } finally {
     subkey.fill(0)
     iv.fill(0)

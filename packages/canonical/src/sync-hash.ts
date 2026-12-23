@@ -1,4 +1,4 @@
-import { sha256 as nobleSha256 } from '@noble/hashes/sha256'
+import { sha256 as nobleSha256 } from '@noble/hashes/sha2.js'
 
 import { utf8 } from './bytes.js'
 import { finePerfTimers, perfCount, perfNow } from './perf.js'

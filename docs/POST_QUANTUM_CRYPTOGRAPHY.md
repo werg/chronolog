@@ -216,9 +216,8 @@ FIPS validation or a guarantee about external infrastructure.
 
 ## Sequence proofs
 
-The backend verifies a page's original ML-DSA-65 signed facts, with their signatures private or
-disclosed, then computes bounded attributes or snapshot commitments of a records topic. See
-[page observations](PAGE_OBSERVATIONS.md#proof-evidence) and the [current qualification status](../proofs/sequence/README.md).
+One verifier checks the receipts of what a [WASI process](WASI_PROCESS_PROOFS.md) computed. See the
+[current qualification status](../proofs/sequence/README.md).
 
 Only resolved transparent succinct STARKs are accepted. Fake/dev, composite,
 Groth16, unresolved assumptions, publisher-selected image IDs and unsupported

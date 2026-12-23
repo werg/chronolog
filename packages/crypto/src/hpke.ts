@@ -1,5 +1,6 @@
 import { ml_kem768 } from '@noble/post-quantum/ml-kem.js'
-import { ProtocolError, concatBytes, equalBytes, protocolInvariant, utf8 } from '@chronolog/protocol'
+import { concatBytes, equalBytes, protocolInvariant, utf8 } from '@chronolog/protocol'
+import { aesGcmOpen, source } from './aes-gcm.js'
 
 const KEM_ID = Uint8Array.of(0x00, 0x41)
 const KDF_ID = Uint8Array.of(0x00, 0x01)
@@ -7,11 +8,6 @@ const AEAD_ID = Uint8Array.of(0x00, 0x02)
 const HPKE_SUITE_ID = concatBytes(utf8('HPKE'), KEM_ID, KDF_ID, AEAD_ID)
 const HPKE_VERSION = utf8('HPKE-v1')
 const HASH_SIZE = 32
-
-function source(value: Uint8Array): ArrayBuffer {
-  // A Node Buffer may be a small view into a larger shared allocation.
-  return Uint8Array.from(value).buffer
-}
 
 function i2osp(value: number, length: number): Uint8Array {
   protocolInvariant(Number.isSafeInteger(value) && value >= 0 && value < 2 ** (8 * length), 'INTEGER_OUT_OF_RANGE', 'Integer does not fit HPKE field')
@@ -112,17 +108,6 @@ async function aesGcmSeal(keyBytes: Uint8Array, nonce: Uint8Array, plaintext: Ui
   ))
 }
 
-async function aesGcmOpen(keyBytes: Uint8Array, nonce: Uint8Array, ciphertext: Uint8Array, aad: Uint8Array): Promise<Uint8Array> {
-  try {
-    const key = await globalThis.crypto.subtle.importKey('raw', source(keyBytes), 'AES-GCM', false, ['decrypt'])
-    return new Uint8Array(await globalThis.crypto.subtle.decrypt(
-      { name: 'AES-GCM', iv: source(nonce), additionalData: source(aad), tagLength: 128 }, key, source(ciphertext),
-    ))
-  } catch {
-    throw new ProtocolError('INVALID_SIGNATURE', 'HPKE ciphertext authentication failed')
-  }
-}
-
 /** ML-KEM-768 is the sole KEM: neither endpoint can negotiate a classical-only downgrade. */
 async function senderContext(recipientPublicKeyBytes: Uint8Array, info: Uint8Array): Promise<{ encapsulatedKey: Uint8Array; context: HpkeKeySchedule }> {
   protocolInvariant(recipientPublicKeyBytes.length === 1184, 'INVALID_KEY', 'ML-KEM-768 public key must contain 1184 bytes')
@@ -171,7 +156,7 @@ export async function hpkeOpenBase(
   aad: Uint8Array,
 ): Promise<Uint8Array> {
   const context = await recipientContext(recipientPrivateKey, recipientPublicKeyBytes, encapsulatedKey, info)
-  try { return await aesGcmOpen(context.key, context.nonce, ciphertext, aad) }
+  try { return await aesGcmOpen(context.key, context.nonce, ciphertext, aad, 'HPKE ciphertext authentication failed') }
   finally { clearContext(context) }
 }
 

@@ -25,9 +25,6 @@ export const RESTORE_PAGE_ENTRIES = 1024
 /** The ingress rate window when a log names none. */
 export const DEFAULT_INGRESS_WINDOW_MS = 60_000
 
-/** Most roots a fork may retain when it opens. */
-export const MAX_FORK_RETAINED_ROOTS = 1024
-
 /** How far a signed service request's `issuedAtMs` may be from the service clock. */
 export const REQUEST_FRESHNESS_MS = 5 * 60_000
 
@@ -43,13 +40,12 @@ export const PUT_CERTIFICATES_BATCH = 16
 /** Bytes of proofs and ids one `putCertificates` call carries at most, beyond its first certificate. */
 export const PUT_CERTIFICATES_BYTES = 512 * 1024
 
-/** Maximum facts to notarize in one submit request. */
+/** Facts one `submitEntries` request carries at most. */
 export const SUBMIT_BATCH_ENTRIES = 256
 
 /**
  * Wire bytes a session puts in one `submitEntries` call (half a hosted service's request body
- * limit), and a page of entries carries before it finishes its last statement (so a page is at
- * most twice this, plus one entry).
+ * limit), and a page of entries carries beyond its first entry.
  */
 export const LOG_BATCH_BYTES = 2 * 1024 * 1024
 

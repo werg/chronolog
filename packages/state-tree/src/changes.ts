@@ -4,13 +4,18 @@ import { hasMembers, type Path, type Step } from './value.js'
 /**
  * One edit: a value or a record of 64 bytes at `path`, or nothing there any more. A list grows by an edit right after its end, and only its end
  * can go. Every place an edit goes through must exist.
+ *
+ * `known` is the root of a state of its own that stands there from then on, as a map's entry only. The tree gets the same root as with the whole content, and
+ * what is in it is `missing`. `private` says whether that is a private state, made with the keys of this place (`Tree.keysAt`); it has to be of the same kind
+ * as this one. **Nothing checks the root,** so it has to come from whoever made that state.
  */
-export type Edit = { readonly path: Path } & ({ readonly value: unknown } | { readonly record: Uint8Array } | { readonly gone: true })
+export type Edit = { readonly path: Path } & (
+  { readonly value: unknown } | { readonly record: Uint8Array } | { readonly known: Uint8Array; readonly private: boolean } | { readonly gone: true })
 
-/** The edits that lead from `before` to `after`. Parts that are the same object cost nothing. */
-export function changes(before: unknown, after: unknown): Edit[] {
+/** The edits that lead from `before` to `after`, which stand at `at` in the state. Parts that are the same object cost nothing. */
+export function changes(before: unknown, after: unknown, at: Path = []): Edit[] {
   const edits: Edit[] = []
-  compare(before, after, [], edits)
+  compare(before, after, at, edits)
   return edits
 }
 

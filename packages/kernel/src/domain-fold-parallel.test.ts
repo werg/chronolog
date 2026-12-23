@@ -66,11 +66,28 @@ describe('DomainFoldEngine: the parallel window', () => {
     const par = appending(['a', 'b'], { parallel: true }), ser = appending(['a', 'b'], { parallel: false })
     expect(await par.e.fold(batch(facts))).toEqual(await ser.e.fold(batch(facts)))
     expect(par.e.exportState()).toEqual(ser.e.exportState())
-    expect(par.e.computeStateRoot()).toBe(ser.e.computeStateRoot())
+    expect(par.e.exportState()).toEqual(ser.e.exportState())
     // b3 started before a2, which waited for a1 to commit, and each ran once
     expect(par.starts.indexOf('b3')).toBeLessThan(par.starts.indexOf('a2'))
     expect(par.starts.filter(c => c === 'a2')).toHaveLength(1)
     expect(par.e.getTopicState('a')).toEqual(['slow-a1', 'a2'])
+  })
+
+  it('a program that took the last writes before another fact changed them, and reads them after, runs again', async () => {
+    const facts = [fact(1, [{ topic: 'a', command: 'write' }]), fact(2, [{ topic: 'b', command: 'look' }])]
+    const run = async (parallel: boolean) => {
+      const e = new DomainFoldEngine({ domain: 'app', label: 'public', topics: ['a', 'b'], logId: LOG_ID })
+      e.registerProgram({ hash: PROG, parallel, async reduce(_state, command, _input, ctx) {
+        const { topics } = ctx.foldHeads(), programs = ctx.readableTopics()
+        await new Promise(resolve => setTimeout(resolve, command === 'look' ? 20 : 0))
+        return { state: command === 'look' ? [topics.get('a') ?? null, programs.a] : command }
+      } })
+      for (const t of ['a', 'b']) e.bindInitial(t, PROG, null)
+      await e.fold(batch(facts))
+      return e.getTopicState('b')
+    }
+    expect(await run(true)).toEqual([computeFactId(facts[0]!), 'write'])
+    expect(await run(true)).toEqual(await run(false))
   })
 
   it('judges each fact at its own position, whichever others run with it', async () => {
@@ -90,7 +107,7 @@ describe('DomainFoldEngine: the parallel window', () => {
 
 /** `src` runs stage `{ applies, value }`; `dst` applies what its source staged, or refuses `deny`. */
 function applying(flags: { parallel: boolean }) {
-  const e = new DomainFoldEngine({ domain: 'app', label: 'public', topics: ['src', 'dst', 'other'], logId: LOG_ID })
+  const e = new DomainFoldEngine({ domain: 'app', label: 'public', topics: ['src', 'dst', 'other', 'bare'], logId: LOG_ID })
   const calls: string[] = []
   e.registerProgram({
     hash: SRC, ...flags,
@@ -142,17 +159,18 @@ describe('DomainFoldEngine: derived applies', () => {
 
   it('refuses the part, and commits nothing of it, when an apply refuses or its author may not write the topic', async () => {
     const cases = [
-      ['dst refuses', fact(1, [{ topic: 'src', command: 'run', input: { applies: ['dst'], value: 'deny' } }]), oracle(), 'dst:denied'],
+      ['dst refuses', fact(1, [{ topic: 'src', command: 'run', input: { applies: ['dst'], value: 'deny' } }]), oracle(), 'dst:denied: topic dst'],
       ['no write on dst', fact(2, [{ topic: 'src', command: 'run', input: { applies: ['dst'], value: 'v' } }]), oracle(t => t !== 'dst'), 'UNAUTHORIZED_WRITE:dst'],
       ['unknown topic', fact(3, [{ topic: 'src', command: 'run', input: { applies: ['nowhere'], value: 'v' } }]), oracle(), 'UNKNOWN_TOPIC_IN_DOMAIN:nowhere'],
+      ['a topic nothing is bound to', fact(5, [{ topic: 'src', command: 'run', input: { applies: ['bare'], value: 'v' } }]), oracle(), 'TOPIC_UNBOUND_AT_TIME:bare'],
       ['its own topic', fact(4, [{ topic: 'src', command: 'run', input: { applies: ['src'], value: 'v' } }]), oracle(), 'APPLY_INVALID: src'],
     ] as const
     for (const [name, f, authority, reason] of cases) {
       const { e } = applying({ parallel: false })
-      const before = e.computeStateRoot()
+      const before = e.exportState()
       const res = await e.fold(batch([f], authority))
       expect(res.map(o => [o.status, o.reason]), name).toEqual([['rejected', reason]])
-      expect(e.computeStateRoot(), name).toBe(before)
+      expect(e.exportState(), name).toEqual(before)
       expect(e.getTopicState('src'), name).toEqual({})
       expect(e.getTopicState('dst'), name).toEqual([])
       expect(e.getTopicLastOp('dst'), name).toBeNull()
@@ -207,7 +225,7 @@ describe('DomainFoldEngine: results', () => {
       par.calls.length = 0
       expect(await par.e.fold(batch(facts))).toEqual(await ser.e.fold(batch(facts)))
       expect(par.e.exportState()).toEqual(ser.e.exportState())
-      expect(par.e.computeStateRoot()).toBe(ser.e.computeStateRoot())
+      expect(par.e.exportState()).toEqual(ser.e.exportState())
     }
     return par
   }
@@ -227,9 +245,9 @@ describe('DomainFoldEngine: results', () => {
     const next = answering({ parallel: true }).e
     next.importState(e.exportState())
     expect(next.getTopicResults('os')).toEqual(e.getTopicResults('os'))
-    expect(next.computeStateRoot()).toBe(e.computeStateRoot())
+    expect(next.exportState()).toEqual(e.exportState())
     next.importState({ ...e.exportState(), results: [] })
-    expect(next.computeStateRoot()).not.toBe(e.computeStateRoot())
+    expect(next.exportState()).not.toEqual(e.exportState())
   })
 
   it('runs a command again behind a change of the state it read, however it went before', async () => {

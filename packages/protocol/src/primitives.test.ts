@@ -3,30 +3,23 @@ import { ml_dsa65 } from '@noble/post-quantum/ml-dsa.js'
 import { perfCounters, sha256Sync } from '@chronolog/canonical'
 import { acceptMLDSA65Receipts, collectMLDSA65Receipts } from './primitives.js'
 import {
-  DOMAINS, MLDSA65_PUBLIC_KEY_BYTES, MLDSA65_SIGNATURE_BYTES, SIGNING_CONTEXT,
-  generateSigningKeyPair, exportSigningPrivateKey, signingDomainBytes,
-  importSigningPrivateKey, importSigningPublicKey, destroySigningPrivateKey,
-  signDomain, signMLDSA65, signMLDSA65Sync, signingPublicKey, utf8,
-  verifyDomain, verifyMLDSA65, verifyMLDSA65Sync, clearMLDSA65Memo,
+  MLDSA65_PUBLIC_KEY_BYTES, MLDSA65_SIGNATURE_BYTES, SIGNING_CONTEXT,
+  generateSigningKeyPair, exportSigningPrivateKey,
+  mldsa65PublicKeyFromSeedSync, importSigningPrivateKey, importSigningPublicKey, destroySigningPrivateKey,
+  signMLDSA65, signMLDSA65Sync, signingPublicKey, utf8,
+  verifyMLDSA65, verifyMLDSA65Sync, clearMLDSA65Memo,
   isSigningPublicKeyHex, isSignatureHex, bytesToHex,
 } from './index.js'
 
 describe('ML-DSA-65 protocol signatures', () => {
-  it('signs and verifies only under the exact domain and message', async () => {
+  it('signs and verifies only the exact message', async () => {
     const pair = await generateSigningKeyPair()
     const payload = utf8('canonical protocol bytes')
-    const signature = await signDomain(DOMAINS.transaction, payload, pair.privateKey)
+    const signature = await signMLDSA65(pair.privateKey, payload)
     expect(pair.publicKeyBytes).toHaveLength(MLDSA65_PUBLIC_KEY_BYTES)
     expect(signature).toHaveLength(MLDSA65_SIGNATURE_BYTES)
-    expect(verifyDomain(DOMAINS.transaction, payload, signature, pair.publicKeyBytes)).toBe(true)
-    expect(verifyDomain(DOMAINS.materializedLog, payload, signature, pair.publicKeyBytes)).toBe(false)
-    expect(verifyDomain(DOMAINS.transaction, utf8('changed'), signature, pair.publicKeyBytes)).toBe(false)
-  })
-
-  it('separates hashes for identical bytes in different structures', async () => {
-    const payload = utf8('same')
-    expect(signingDomainBytes(DOMAINS.materializedLog, payload)).not.toEqual(signingDomainBytes(DOMAINS.transaction, payload))
-    expect(signingDomainBytes(DOMAINS.transaction, Uint8Array.of(9))).toEqual(Uint8Array.of(...utf8(DOMAINS.transaction), 0, 9))
+    expect(verifyMLDSA65Sync(pair.publicKeyBytes, payload, signature)).toBe(true)
+    expect(verifyMLDSA65Sync(pair.publicKeyBytes, utf8('changed'), signature)).toBe(false)
   })
 
   it('imports exact Buffer views, captures seeds and returns copies', async () => {
@@ -48,10 +41,10 @@ describe('ML-DSA-65 protocol signatures', () => {
     exported.fill(0)
     expect(await exportSigningPrivateKey(privateKey)).toEqual(originalSeed)
     const payload = view(utf8('exact signing bytes'))
-    const signature = view(await signDomain(DOMAINS.transaction, payload, privateKey))
-    expect(verifyDomain(DOMAINS.transaction, payload, signature, publicKey)).toBe(true)
+    const signature = view(await signMLDSA65(privateKey, payload))
+    expect(verifyMLDSA65Sync(publicKey, payload, signature)).toBe(true)
     signature[0]! ^= 1
-    expect(verifyDomain(DOMAINS.transaction, payload, signature, publicKeyBytes)).toBe(false)
+    expect(verifyMLDSA65Sync(publicKeyBytes, payload, signature)).toBe(false)
   })
 
   it('uses the FIPS external context and hedged signing', async () => {
@@ -170,6 +163,21 @@ describe('ML-DSA-65 protocol signatures', () => {
     for (let i = 0; i < 2; i++) expect(verifyMLDSA65Sync(pair.publicKeyBytes, message, signature)).toBe(true)
     expect(checks() - before).toBe(2)
     expect(collect().receipts).toEqual(first.receipts)
+  })
+
+  it('knows a signature this device made and will meet again, and only that one', async () => {
+    clearMLDSA65Memo()
+    const seed = crypto.getRandomValues(new Uint8Array(32)), key = mldsa65PublicKeyFromSeedSync(seed), message = utf8('my vote')
+    const checks = () => perfCounters()['mldsa65.verify'] ?? 0, before = checks()
+    const mine = signMLDSA65Sync(seed, message, key), tail = mine.slice(); tail[3308]! ^= 1
+    expect(verifyMLDSA65Sync(key, message, mine)).toBe(true)
+    expect(checks() - before).toBe(0)
+    expect([verifyMLDSA65Sync(key, utf8('another'), mine), verifyMLDSA65Sync(key, message, tail)]).toEqual([false, false])
+    expect(checks() - before).toBe(2)
+    // It is a good signature to everybody else
+    clearMLDSA65Memo()
+    expect(verifyMLDSA65Sync(key, message, mine)).toBe(true)
+    expect(checks() - before).toBe(3)
   })
 
   it('hashes nothing to find a short message’s verdict again', async () => {

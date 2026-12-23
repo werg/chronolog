@@ -1,4 +1,4 @@
-import fc from 'fast-check'
+import * as fc from 'fast-check'
 import { describe, expect, it } from 'vitest'
 import {
   createContinuationWorkMeter, type ContinuationWorkKind, type ContinuationWorkPolicy,
@@ -82,7 +82,7 @@ describe('Layer 3 — one shared continuation work budget', () => {
     expect(() => failure.snapshot()).toThrow('FAILED_CANDIDATE')
   })
 
-  it('preserves accounting and task schedule when only machine checkpoint boundaries change', () => {
+  it('preserves accounting and task schedule when only machine checkpoint boundaries change', async () => {
     type Debit = { readonly kind: 'kernel' | 'user' | 'host'; readonly units: number; readonly taskId: number }
     const run = (debits: readonly Debit[], schedule: readonly number[]) => {
       let meter = createContinuationWorkMeter(policy), index = 0
@@ -103,11 +103,11 @@ describe('Layer 3 — one shared continuation work budget', () => {
       const { transitions: _transitions, ...semantic } = meter.snapshot()
       return semantic
     }
-    fc.assert(fc.property(
+    await fc.assert(fc.asyncProperty(
       fc.array(fc.record({ kind: fc.constantFrom('kernel' as const, 'user' as const, 'host' as const),
         units: fc.integer({ min: 1, max: 30 }), taskId: fc.integer({ min: 0, max: 4 }) }), { minLength: 1, maxLength: 120 }),
       fc.array(fc.integer({ min: 1, max: 90 }), { minLength: 1, maxLength: 8 }),
-      (debits, schedule) => {
+      async (debits, schedule) => {
         const a = run(debits, [1]), b = run(debits, schedule)
         expect(a).toEqual(b)
         expect(BigInt(a.cumulativeFuelUsed)).toBe(BigInt(debits.reduce((sum, debit) => sum + debit.units, 0)))

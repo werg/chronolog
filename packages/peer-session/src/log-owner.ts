@@ -23,6 +23,7 @@ import type {
   LogHistoryPage,
   LogReadEventsOptions,
   LogSimulation,
+  OpenedCell,
   LogInvitation,
   LogJoin,
   LogMaterialized,
@@ -55,6 +56,7 @@ import type {
 import type { BootCheckpoint, DomainLogGenesis, FactAttestation, LogHistoryExport, LogHistoryRequest, LogMomentTarget } from './log-session.js'
 import type { DerivationEvidence, DomainReadEvidence } from './log-session-types.js'
 import type { DerivationAttestation } from '@chronolog/materializer/derivation-table'
+import type { LogCircle, SealedCell } from './circles.js'
 import type { DemandLease, DemandTarget, VerifyResult } from './log-demand.js'
 import type { IdleHandle } from './idle-prefetch.js'
 import type { TopicAffinityMode } from './log-topic-affinity.js'
@@ -137,7 +139,7 @@ export interface LogOwnerExtensions {
 export type LogOwnerAccess = 'read' | 'write' | 'admin'
 
 const READ_METHODS = new Set([
-  'snapshot', 'query', 'results', 'readView.open', 'pastCheckpoints.keep', 'readView.query', 'readView.queryMany', 'readView.readEvents', 'readView.release', 'members', 'invites',
+  'snapshot', 'query', 'results', 'readView.open', 'pastCheckpoints.keep', 'readView.query', 'readView.queryMany', 'readView.readEvents', 'readView.release', 'members', 'circles', 'openSealed', 'invites',
   'operation.get', 'operation.inspect', 'operation.materialized', 'operation.finalized',
   'content.get', 'content.has', 'content.isPinned', 'sync', 'signals.send', 'signals.subscribe', 'signals.unsubscribe',
   'signals.join', 'signals.leave', 'interests.join', 'interests.leave', 'interests.active', 'interests.mode', 'interests.setMode', 'interests.setAlways', 'presence.set', 'presence.state', 'presence.list', 'presence.members', 'peers.list',
@@ -153,13 +155,13 @@ const READ_METHODS = new Set([
   // The owner device's refused writes (`LogApplicationSession.refusals`)
   'refusals',
 ])
-const WRITE_METHODS = new Set([...READ_METHODS, 'submit', 'operation.retry', 'content.put', 'content.pin', 'content.unpin', 'setOnline', 'network.pause', 'network.resume', 'join', 'setDisplayName', 'sqlBranch.merge', 'branch.join', 'branch.publish', 'refusals.acknowledge'])
+const WRITE_METHODS = new Set([...READ_METHODS, 'submit', 'operation.retry', 'content.put', 'content.pin', 'content.unpin', 'setOnline', 'network.pause', 'network.resume', 'join', 'setDisplayName', 'sealFor', 'sqlBranch.merge', 'branch.join', 'branch.publish', 'refusals.acknowledge'])
 
 function lastOpsOf(session: LogApplicationSession, names: readonly string[]): Record<string, string | null> {
   const out: Record<string, string | null> = {}
   for (const t of names) {
     const domain = session.session.domainOfTopic(t)
-    if (domain && session.session.getEngine(domain).topics.has(t)) setOwn(out, t, session.session.topicLastOp(t))
+    if (domain && session.session.getEngine(domain).hasTopic(t)) setOwn(out, t, session.session.topicLastOp(t))
   }
   return out
 }
@@ -474,6 +476,12 @@ export function serveLogApplication(
     'operation.finalized': (operationId: string, _options?: unknown, token?: number) =>
       withAbort(token, async options => (await op(operationId)).finalized(options)),
     members: () => session.members(),
+    circles: () => session.circles(),
+    startCircle: (others: Parameters<LogApplicationSession['startCircle']>[0]) => session.startCircle(others),
+    changeCircle: (...args: Parameters<LogApplicationSession['changeCircle']>) => session.changeCircle(...args),
+    shareCircleHistory: (id: string, principalHex: string) => session.shareCircleHistory(id, principalHex),
+    sealFor: (...args: Parameters<LogApplicationSession['sealFor']>) => session.sealFor(...args),
+    openSealed: (...args: Parameters<LogApplicationSession['openSealed']>) => session.openSealed(...args),
     invites: () => session.invites(),
     createInvite: (params: { role: string; maxUses?: number; expiresAtMs?: number }) => session.createInvite(params),
     revokeInvite: (inviteId: string) => session.revokeInvite(inviteId),
@@ -735,6 +743,13 @@ export interface RemoteLogApplication {
   isReader(principalHex?: string): boolean
   isMember(principalHex?: string): boolean
   members(): Promise<readonly LogMember[]>
+  /** Circles and what is sealed for them (`LogApplicationSession.circles` and the methods after it). */
+  circles(): Promise<readonly LogCircle[]>
+  startCircle(others?: Parameters<LogApplicationSession['startCircle']>[0]): Promise<string>
+  changeCircle(...args: Parameters<LogApplicationSession['changeCircle']>): Promise<void>
+  shareCircleHistory(id: string, principalHex: string): Promise<void>
+  sealFor(...args: Parameters<LogApplicationSession['sealFor']>): Promise<SealedCell>
+  openSealed(...args: Parameters<LogApplicationSession['openSealed']>): Promise<OpenedCell>
   invites(): Promise<readonly (InviteRegister & { readonly inviteId: string })[]>
   releases(): Promise<Readonly<Record<string, ReleaseRegister>>>
   /** The log's settled commands, a page at a time (`LogApplicationSession.history`). */
@@ -1323,6 +1338,12 @@ export async function connectLogApplication(port: LogOwnerPort, options: Connect
     isReader: p => can('read', p),
     isMember: (p = first.publicKeyHex) => grantsHeld(grants, p).length > 0,
     members: () => call('members'),
+    circles: () => call('circles'),
+    startCircle: others => call('startCircle', others),
+    changeCircle: (id, change) => call('changeCircle', id, change),
+    shareCircleHistory: (id, principalHex) => call('shareCircleHistory', id, principalHex),
+    sealFor: (circle, value, place) => call('sealFor', circle, value, place),
+    openSealed: (cell, place) => call('openSealed', cell, place),
     invites: () => call('invites'),
     releases: () => call('releases'),
     history: params => call('history', params ?? {}),

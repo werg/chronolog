@@ -1,6 +1,6 @@
 import { packResults, packResultsFromNodes, takeResults } from '../../peer-session/src/log-result-nodes.js'
 import { describe, expect, it } from 'vitest'
-import fc from 'fast-check'
+import * as fc from 'fast-check'
 import { FoldInterruptedError, signFact } from '@chronolog/kernel'
 import {
   DerivationTable, MACHINE_BUILTIN_ID, MACHINE_DESCRIPTOR_FORMAT, MACHINE_PROFILE, putMachineDescriptor, QuickJsSandbox,
@@ -8,7 +8,7 @@ import {
 } from '@chronolog/materializer'
 import { canonicalJson, type JsonValue } from '@chronolog/protocol'
 import { casRef, ContentAddressedStore, contentResourceHashes, MemoryBytesStore } from '@chronolog/records'
-import { createLog, createLogIdentity, generateEpochKey, groupEpoch, LogApplicationSession, LogService, LogSession, notaryPolicy } from '@chronolog/peer-session'
+import { createLog, createLogIdentity, generateEpochKey, groupEpoch, LogApplicationSession, LogService, LogSession, notaryPolicy, stateRootOf } from '@chronolog/peer-session'
 
 /** The test logs' settlement window: long enough for a write to reach the signer on a loaded machine. */
 const SLACK_MS = 2_500
@@ -82,7 +82,7 @@ describe('page-log content reads: declared, held before settlement, never waited
     for (const app of [cold, warm]) {
       expect(await app.query('doc', null)).toEqual({ length: 75000, suffix: '616263' })
     }
-    expect(cold.session.getEngine('app').computeStateRoot()).toBe(warm.session.getEngine('app').computeStateRoot())
+    expect(stateRootOf(cold.session.getEngine('app'))).toBe(stateRootOf(warm.session.getEngine('app')))
   })
 
   it('refuses undeclared content deterministically and unpublished content at settlement, and no replica stalls, public or private', async () => {
@@ -176,7 +176,7 @@ describe('page-log content reads: declared, held before settlement, never waited
           }
         }
         const reference = reader.session.getEngine('app')
-        expect(writer.session.getEngine('app').computeStateRoot()).toBe(reference.computeStateRoot())
+        expect(stateRootOf(writer.session.getEngine('app'))).toBe(stateRootOf(reference))
         for (const s of [writer, reader]) await s.close()
       }),
       { numRuns: 20 },
@@ -230,7 +230,7 @@ export default {
         imports: { 'app/r': reducer }, builtins: {}, derive: table, moduleSpecifier: 'app/r', exportName: 'default', method: 'reduce',
         logId: 'a'.repeat(64), state: null, payload,
         tx: { logId: 'a'.repeat(64), opId: 'b'.repeat(64), author: 'c'.repeat(64), authorTimestampMs: 1, operationId: 'b'.repeat(64) },
-        topics: {}, executionState: null, publicOnly: true, cas, casPartition: 'public', readOnly: false,
+        topics: {}, cas, casPartition: 'public', readOnly: false,
         maxMemoryBytes: 32 * 1024 * 1024, maxFuel: 1_000_000,
         // As the page-log fold scopes a public fact's write: what its payload declares
         contentReads: { declared: contentResourceHashes([payload]) },
@@ -303,7 +303,7 @@ it('direct result hints admit only named public bytes and immediate links, withi
   const fact = signFact({
     v: 1, author: author.publicKey, authorTime: 1, label: 'public',
     target: { kind: 'log', logId: 'aa'.repeat(32) }, nonce: utf8('evidence'),
-    parts: [{ kind: 'assertion', relation: 'claim', tuple: ['execution', 'aa'.repeat(32), casRef(root), null, null, null, null, { reads: casRef(hidden) }] }],
+    parts: [{ kind: 'assertion', relation: 'claim', tuple: ['execution', 'aa'.repeat(32), casRef(root), null, null, null, { reads: casRef(hidden) }] }],
   }, author.signingSeed)
   const nodes = packResults(source, [fact], 65536)
   expect(nodes.map(n => n.hash)).toEqual([root, leaf])
@@ -344,7 +344,7 @@ it('execution claim hints include leaf outputs but never push interior process c
   const claimFact = signFact({
     v: 1, author: author.publicKey, authorTime: 1, label: 'public',
     target: { kind: 'log', logId: 'bb'.repeat(32) }, nonce: utf8('claim-checkpoint'),
-    parts: [{ kind: 'assertion', relation: 'claim', tuple: ['execution', 'bb'.repeat(32), casRef(outputRoot), null, null, null, null, null] }],
+    parts: [{ kind: 'assertion', relation: 'claim', tuple: ['execution', 'bb'.repeat(32), casRef(outputRoot), null, null, null, null] }],
   }, author.signingSeed)
 
   const packed = packResults(source, [claimFact], 65536)

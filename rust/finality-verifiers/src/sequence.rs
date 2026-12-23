@@ -12,11 +12,11 @@
 //! `u8 1, chain`, a chain being `u64 height, [32] head, i64 atMs, i64 authorityMs, i64 floorMs, u32 stateKey`.
 //!
 //! Context: `u8 kind (0 sequencer, 1 bft-qc, 2 crash-quorum), u8 state (1: headers carry it), [32] stateFormat (only when state is 1),
-//! [32] sequence, u32 recovery, i64 epoch, i64 windowMs, chain start, u32 n, n * ([1952] ML-DSA-65 public key, u64 weight)`.
+//! [32] sequence, u32 step, [32] stepHash, i64 epoch, i64 windowMs, chain start, u32 n, n * ([1952] ML-DSA-65 public key, u64 weight)`.
 //!
-//! Header: `u64 height, [32] prev, u32 recovery, i64 atMs, i64 authorityMs, [32] programs, u32 count, [32] ids, u8 hasState`, and only
-//! when that is 1 `[32] stateFormat, [32] root, u32 key, [32] authority`; 129 or 229 bytes.
-//! - `recovery` counts how often the log was taken from its signers (the context's own, or the header is not of this chain).
+//! Header: `u64 height, [32] prev, u32 step, [32] stepHash, i64 atMs, i64 authorityMs, [32] programs, u32 count, [32] ids, u8 hasState`, and only
+//! when that is 1 `[32] stateFormat, [32] root, u32 key, [32] authority`; 161 or 261 bytes.
+//! - `step` and `stepHash` name the log's last step it was made under (the context's own, or the header is not of this chain).
 //! - `programs` and `authority` are roots the members compare with their own: which program each topic runs from this batch on, and
 //!   the authority's state at `authorityMs`.
 //! - `ids` is the root of a list of the state tree (docs/STATE_TREE.md, `rust/core/tree`), one byte string of 32 an id.
@@ -35,8 +35,8 @@
 //! - crash-quorum: `u32 k, k * (u32 member, [3309])` of `"chronolog/crash-commit/v1" ‖ committee ‖ digest`.
 //!
 //! `epoch` is where the binding starts in the authority domain, and `committee` is
-//! `SHA-256("chronolog/sequence-committee/v1" ‖ kind ‖ sequence ‖ epoch ‖ n ‖ members)`, so a vote
-//! counts only for the domain, binding and members it was cast for.
+//! `SHA-256("chronolog/sequence-committee/v1" ‖ kind ‖ sequence ‖ stepHash ‖ epoch ‖ n ‖ members)`, so a vote
+//! counts only for the domain, step, binding and members it was cast for.
 //!
 //! Output: `u32 len, state'`, then `u8 0` (nothing asked), or
 //! `u8 2, chain, u32 n, [32] * n order (settled now, in the batch's order), u32 n, [32] * n refused
@@ -81,12 +81,25 @@ pub struct Member<'a> {
     pub weight: u64,
 }
 
+/// A step of the log by its place: how many there were, and the hash over the last one and all before it.
+#[derive(Clone, PartialEq, Eq)]
+pub struct Step {
+    pub number: u32,
+    pub hash: Id,
+}
+
+impl Step {
+    fn read(r: &mut Reader) -> Self {
+        Step { number: r.u32(), hash: r.id() }
+    }
+}
+
 pub struct Context<'a> {
     pub kind: Kind,
     /// The format of the state every header must carry; none: no header carries one.
     pub state_format: Option<Id>,
     pub sequence: Id,
-    pub recovery: u32,
+    pub step: Step,
     pub epoch: i64,
     pub window: i64,
     pub start: Chain,
@@ -131,7 +144,7 @@ impl<'a> Context<'a> {
         };
         let state_format = if flag(&mut r) { Some(r.id()) } else { None };
         let sequence = r.id();
-        let recovery = r.u32();
+        let step = Step::read(&mut r);
         let epoch = r.i64();
         let window = r.i64();
         let start = Chain::read(&mut r);
@@ -152,7 +165,7 @@ impl<'a> Context<'a> {
             members.push(Member { key, weight });
         }
         r.done();
-        Context { kind, state_format, sequence, recovery, epoch, window, start, members }
+        Context { kind, state_format, sequence, step, epoch, window, start, members }
     }
 
     /// The least weight that certifies a batch.
@@ -170,6 +183,7 @@ impl<'a> Context<'a> {
         h.update(b"chronolog/sequence-committee/v1");
         h.update([self.kind as u8]);
         h.update(self.sequence);
+        h.update(self.step.hash);
         h.update(self.epoch.to_le_bytes());
         h.update((self.members.len() as u32).to_le_bytes());
         for m in self.members.iter() {
@@ -203,7 +217,7 @@ pub struct State {
 pub struct Header {
     pub height: u64,
     pub prev: Id,
-    pub recovery: u32,
+    pub step: Step,
     pub at: i64,
     pub authority: i64,
     pub programs: Id,
@@ -217,7 +231,7 @@ impl Header {
         Header {
             height: r.u64(),
             prev: r.id(),
-            recovery: r.u32(),
+            step: Step::read(r),
             at: r.i64(),
             authority: r.i64(),
             programs: r.id(),
@@ -233,7 +247,8 @@ impl Header {
         h.update(sequence);
         h.update(self.height.to_le_bytes());
         h.update(self.prev);
-        h.update(self.recovery.to_le_bytes());
+        h.update(self.step.number.to_le_bytes());
+        h.update(self.step.hash);
         h.update(self.at.to_le_bytes());
         h.update(self.authority.to_le_bytes());
         h.update(self.programs);
@@ -255,7 +270,7 @@ impl Header {
     /// Whether the header is well formed on its own, under the context.
     fn well_formed(&self, ctx: &Context) -> bool {
         self.height > 0
-            && self.recovery == ctx.recovery
+            && self.step == ctx.step
             && self.authority <= self.at
             && self.count as usize <= MAX_BATCH
             && self.state.as_ref().map(|s| s.format) == ctx.state_format

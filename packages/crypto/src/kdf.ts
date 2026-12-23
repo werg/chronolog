@@ -1,5 +1,5 @@
-import { hkdf } from '@noble/hashes/hkdf'
-import { sha256 } from '@noble/hashes/sha256'
+import { hkdf } from '@noble/hashes/hkdf.js'
+import { sha256 } from '@noble/hashes/sha2.js'
 
 /**
  * RFC 5869 HKDF-SHA256 (synchronous): `length` bytes from `ikm`, `salt` (empty: the RFC's zero

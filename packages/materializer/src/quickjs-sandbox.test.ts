@@ -13,7 +13,7 @@ async function setup(source: string, sandbox = new QuickJsSandbox(), partition: 
   const input = (over: Partial<ReducerInvocationInput> = {}): ReducerInvocationInput => ({
     imports: { 'app/m': `cas:sha256-${hash}` }, builtins: {}, moduleSpecifier: 'app/m', exportName: 'default', logId: 'ab'.repeat(32),
     method: 'reduce', state: null, payload: null, tx: TX, topics: {}, cas, casPartition: 'private', readOnly: false,
-    executionState: null, publicOnly: false, maxMemoryBytes: 16 * 1024 * 1024, maxFuel: 200_000, ...over,
+    maxMemoryBytes: 16 * 1024 * 1024, maxFuel: 200_000, ...over,
   })
   return { sandbox, input }
 }
@@ -107,7 +107,6 @@ describe('QuickJsSandbox ctx', () => {
           logId: ctx.logId,
           sameTopic: ctx.topic('t') === before && ctx.topic({ toString() { return 't' } }) === before,
           topic: before, missing: ctx.topic('nope'),
-          outcome: [ctx.opOutcome('a'.repeat(64)), ctx.opOutcome('b'.repeat(64)), ctx.opOutcome('c'.repeat(64))],
           lastOp: [ctx.topicLastOpId('t'), ctx.topicLastOpId('u')],
           query: ctx.query('t', { k: 1 }),
           config: ctx.config,
@@ -117,30 +116,23 @@ describe('QuickJsSandbox ctx', () => {
       },
       query(state, input, ctx) { return { state, input, config: ctx.config } },
       describe(state, ctx) { return { described: state, config: ctx.config } },
-      onConflict(state, tx, ctx, conflict) { return { ok: true, state: { conflict, op: tx.operationId } } },
     };
   `
 
-  it('reads operation receipts and topic revisions from explicit execution state', async context => {
+  it('gives a program its topics, its config and the last write of each topic', async context => {
     const { sandbox, input } = await setup(CTX_PROBE)
     context.onTestFinished(() => sandbox.dispose())
     const out = await value(sandbox, input({
       state: { s: 1 }, payload: { p: 2 }, config: { c: 3 },
       topics: { t: { v: 1 } },
-      executionState: {
-        private: {
-          outcomes: new Map<string, 'accepted' | 'rejected'>([['a'.repeat(64), 'accepted'], ['b'.repeat(64), 'rejected']]),
-          topics: new Map<string, string>([['t', 'f'.repeat(64)]]),
-        },
-      },
+      foldHeads: { known: true, topics: new Map([['t', 'f'.repeat(64)]]), authors: new Map() },
     }))
     expect(out).toEqual({ ok: true, state: {
       frozen: true,
-      keys: ['views', 'logId', 'topic', 'query', 'can', 'reject', 'opOutcome', 'topicLastOpId', 'authorLastOpId', 'authorLastOpTime', 'importLocalView', 'results', 'resultOf', 'config', 'effectId'],
+      keys: ['logId', 'topic', 'query', 'can', 'reject', 'topicLastOpId', 'authorLastOpId', 'authorLastOpTime', 'results', 'resultOf', 'config', 'effectId'],
       logId: 'ab'.repeat(32),
       sameTopic: true,
       topic: { v: 1 }, missing: null,
-      outcome: ['accepted', 'rejected', null],
       lastOp: ['f'.repeat(64), null],
       query: { v: 1 },
       config: { c: 3 },
@@ -160,61 +152,37 @@ describe('QuickJsSandbox ctx', () => {
     expect(await sandbox.invoke(input({ exportName: 'deep' }))).toMatchObject({ ok: false, code: 'vm:stack_exhausted' })
   })
 
-  it('binds page-log grants, views and effect identity to each invocation', async context => {
+  it('binds grants and effect identity to each invocation', async context => {
     const { sandbox, input } = await setup(`
       export default { reduce(state, tx, ctx) {
         if (!ctx.can('writer')) ctx.reject('denied');
-        return { ok: true, state: [ctx.topic('t'), ctx.views, ctx.effectId('send'), ctx.effectId('send', 1)] };
+        return { ok: true, state: [ctx.topic('t'), ctx.effectId('send'), ctx.effectId('send', 1)] };
       } };
     `)
     context.onTestFinished(() => sandbox.dispose())
     const request = { logId: 'ab'.repeat(32), topic: 'application', partition: 'public', author: TX.author, commandId: TX.operationId } as const
     const run = (grants: string[]) => value(sandbox, input({
-      topics: { t: 3 }, interpretationContext: { version: 1 }, authorityGrants: { [TX.author]: grants },
+      topics: { t: 3 }, authorityGrants: { [TX.author]: grants },
       effectIdentity: { request, prefix: '' },
     }))
     expect(await run(['writer'])).toEqual({ ok: true, state: [
-      3, { version: 1 }, applicationEffectId(request, 'send'), applicationEffectId(request, 'send', 1),
+      3, applicationEffectId(request, 'send'), applicationEffectId(request, 'send', 1),
     ] })
     expect(await run([])).toMatchObject({ ok: false, code: 'denied' })
   })
 
-  it('restricts nested control queries to public heads, outcomes and views', async () => {
-    const { sandbox, input } = await setup(`
-      export default { query(state, payload, ctx) {
-        const reads = [ctx.topicLastOpId('t'), ctx.authorLastOpId('a'), ctx.authorLastOpTime('a'), ctx.opOutcome('x'), ctx.views];
-        return payload ? reads : [reads, ctx.query('$builders', true)];
-      } };
-    `, new QuickJsSandbox(), 'public')
-    try {
-      expect(await value(sandbox, input({
-        method: 'query', topicBindings: { $builders: { module: 'app/m' } },
-        interpretationContext: 'private', publicInterpretationContext: 'public',
-        executionState: {
-          public: { authors: new Map<string, DomainAuthorHead>([['a', { opId: 'pub', authorTimestampMs: 1 }]]) },
-          private: {
-            authors: new Map<string, DomainAuthorHead>([['a', { opId: 'priv', authorTimestampMs: 2 }]]),
-            topics: new Map<string, string>([['t', 'priv']]),
-            outcomes: new Map<string, 'accepted'>([['x', 'accepted']]),
-          },
-        },
-      }))).toEqual([['priv', 'priv', 2, 'accepted', 'private'], [null, 'pub', 1, null, 'public']])
-    } finally { sandbox.dispose() }
-  })
-
-  it('reads domain heads and refuses unavailable history even when an in-memory view has an outcome', async context => {
+  it('reads the last writes of the fold, and fails where the fold keeps none', async context => {
     const { sandbox, input } = await setup(`
       export default { query(state, payload, ctx) {
         const read = fn => { try { return fn(); } catch (error) { return error.message.split(':')[0]; } };
         const author = '${'ab'.repeat(32)}';
         return [read(() => ctx.topicLastOpId('t')), read(() => ctx.authorLastOpId(author)),
-          read(() => ctx.authorLastOpTime(author)), read(() => ctx.opOutcome('x'))];
+          read(() => ctx.authorLastOpTime(author))];
       } };
     `)
     context.onTestFinished(() => sandbox.dispose())
     const invoke = (known: boolean) => value(sandbox, input({
       method: 'query',
-      executionState: { public: { outcomes: new Map<string, 'accepted'>([['x', 'accepted']]) } },
       foldHeads: {
         known,
         topics: new Map<string, string>(known ? [['t', 'fact']] : []),
@@ -222,15 +190,14 @@ describe('QuickJsSandbox ctx', () => {
         authors: new Map<string, DomainAuthorHead>(known ? [['ab'.repeat(32), { opId: 'fact', authorTimestampMs: 42 }]] : []),
       },
     }))
-    expect(await invoke(true)).toEqual(['fact', 'fact', 42, 'op_outcome'])
-    expect(await invoke(false)).toEqual(['fold_heads', 'fold_heads', 'fold_heads', 'op_outcome'])
+    expect(await invoke(true)).toEqual(['fact', 'fact', 42])
+    expect(await invoke(false)).toEqual(['fold_heads', 'fold_heads', 'fold_heads'])
   })
 
-  it('passes query/describe/onConflict arguments in their documented positions', async () => {
+  it('passes query and describe arguments in their documented positions', async () => {
     const { sandbox, input } = await setup(CTX_PROBE)
     expect(await value(sandbox, input({ method: 'query', state: 1, payload: { q: 2 }, config: 'c' }))).toEqual({ state: 1, input: { q: 2 }, config: 'c' })
     expect(await value(sandbox, input({ method: 'describe', state: 7 }))).toEqual({ described: 7, config: null })
-    expect(await value(sandbox, input({ method: 'onConflict', conflict: { code: 'x' } }))).toEqual({ ok: true, state: { conflict: { code: 'x' }, op: 'op' } })
   })
 
   it('distinguishes intentional ctx.reject() from uncaught reducer crashes and enforces deepFreeze + strict JSON output', async () => {

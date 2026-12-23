@@ -1,17 +1,15 @@
+import { stateRootOf } from './domain-tree.js'
 import { SessionError } from './operation-error.js'
-import { queryTopics } from './log-programs.js'
-import { needsTrackedBindingSync, syncTrackedBinding } from './release-migration.js'
+import { exactNames, needsTrackedBindingSync, syncTrackedBinding } from './release-migration.js'
 import { domainLabel, domainOptionsOf } from './domain-records.js'
 import type { FoldScratch, ForkBase } from './log-session-types.js'
 import { compareAuthored } from './log-entries.js'
 import { assertKnownOptions, bytesToHex, optionKeys, sha256Sync, utf8, setOwn } from '@chronolog/canonical'
 import {
-  computeCleanForkDerivationHash,
   reconstructCleanForkDb,
   type CleanForkReconstructionResult,
 } from '@chronolog/derivations'
 import {
-  computeDerivationHash,
   computeFactId,
   computeIntentId,
   decodeSignedFact,
@@ -21,11 +19,9 @@ import {
   type FoldRow,
   type AuthorityOracle,
   type CommandOutcomeRecord,
-  type DerivationRecord,
   type DomainFoldEngine,
   type DomainFoldState,
   type DomainProgram,
-  type DomainFoldHeads,
   type SignedFact,
   type FactPart,
   type UnsignedFact,
@@ -53,11 +49,6 @@ import type {
 import { type GroupEpochSpec, groupEpoch } from './log-session-genesis.js'
 import { createLog } from './log-session-authority-commands.js'
 import type { LogSession } from './log-session.js'
-
-/** A fold's heads at this point: the engine's live maps change as later facts commit. */
-export function copyFoldHeads(heads: DomainFoldHeads): DomainFoldHeads {
-  return { topics: new Map(heads.topics), authors: new Map(heads.authors), known: heads.known }
-}
 
 export interface LogSessionBranchesAccess {
   readonly domainSpecs: Map<string, DomainRecord>
@@ -99,6 +90,8 @@ export interface LogSessionBranchesAccess {
   readonly initialBindings: Array<{ domain: string; topic: string; programHash: string; initialState: unknown }>
   baseEngine(domain: string): Promise<DomainFoldEngine>
   readonly checkpointBaseOf: LogSession['checkpointBaseOf']
+  readonly startsAfter: LogSession['startsAfter']
+  holdEarlier(domain: string): Promise<void>
   /** The domain's final cut (null: nothing final). */
   finalThroughMs(domain: string): number | null
   readonly settledHistory: Map<string, SettledCommandRecord[]>
@@ -209,11 +202,11 @@ export async function openCandidate(session: LogSessionBranchesAccess, domain: s
     if (session.domainOfTopic(topic) !== domain) throw new Error(`UNKNOWN_TOPIC:${topic}`)
     if (session.modulePrograms === null) throw new Error('SESSION_NO_MODULE_PROGRAMS')
     const binding: BindRegister = {
-      topic, domain, module: p.module, exportName: p.exportName, imports: p.imports, builtins: p.builtins, initialState: null,
+      topics: [topic], domain, module: p.module, exportName: p.exportName, imports: p.imports, builtins: p.builtins, initialState: null,
       ...(p.config !== undefined ? { config: p.config } : {}),
       // A candidate runs under this client's own runtime
       interpreter: DEFAULT_INTERPRETER, interpreterRef: QUICKJS_INTERPRETER_REF,
-      programHash: bindingProgramHash({ ...p, interpreterRef: QUICKJS_INTERPRETER_REF }), revision: 0, boundMs: 0,
+      programHash: bindingProgramHash({ ...p, interpreterRef: QUICKJS_INTERPRETER_REF }), revision: 0, boundMs: [0], sinceMs: 0,
     }
     const program = await session.programFor(binding)
     if (!base.hasProgram(program.hash)) base.registerProgram(program)
@@ -341,14 +334,11 @@ export async function openBranch(session: LogSessionBranchesAccess, domain: stri
       await session.syncBindings(clone, domain, Number.MAX_SAFE_INTEGER)
       return clone
     }
-    const bindingsAtCut = session.authorityView?.bindings(Number.MAX_SAFE_INTEGER)
-    const explicitTopics = bindingsAtCut ? new Set(bindingsAtCut.keys()) : undefined
-    for (const binding of bindingsAtCut?.values() ?? []) {
+    const bindingsAtCut: ReadonlyMap<string, BindRegister> = session.authorityView?.bindings(Number.MAX_SAFE_INTEGER) ?? new Map()
+    for (const binding of bindingsAtCut.values()) {
       if (binding.domain !== domain) continue
       clone.registerProgram(overlayPrograms.forBinding(binding))
-      if (needsTrackedBindingSync(clone, binding, explicitTopics)) {
-        await syncTrackedBinding(clone, binding, overlayPrograms, explicitTopics)
-      }
+      if (needsTrackedBindingSync(clone, binding)) await syncTrackedBinding(clone, binding, overlayPrograms, exactNames(bindingsAtCut.values()))
     }
     for (const hash of clone.topicPrograms().values()) {
       const binding = session.modulePrograms?.get(hash, domain)?.binding
@@ -381,7 +371,10 @@ export async function openBranch(session: LogSessionBranchesAccess, domain: stri
     readonly outcomes: readonly CommandOutcomeRecord[]
     readonly next: DomainFoldEngine
   } | null = null
-  const snapshotStates = (engine: DomainFoldEngine) => queryTopics(engine.topicStates(true))
+  const statesOf = (engine: DomainFoldEngine, parts: readonly { readonly topic: string }[]): Record<string, unknown> => {
+    const states = engine.topicStates(true)
+    return Object.fromEntries(parts.map(p => [p.topic, states.get(p.topic)]))
+  }
   const foldOn = async (
     engine: DomainFoldEngine,
     parts: Parameters<SessionBranchEngine['apply']>[0],
@@ -435,7 +428,7 @@ export async function openBranch(session: LogSessionBranchesAccess, domain: stri
         lastSimulation = null
         simulatedNonces.delete(intentKey)
         commit?.(hit.next)
-        return { factId: hit.factId, accepted: true, outcomes: hit.outcomes, topicStates: snapshotStates(head()) }
+        return { factId: hit.factId, accepted: true, outcomes: hit.outcomes, topicStates: statesOf(head(), parts) }
       }
     }
     if (use === 'apply') lastSimulation = null
@@ -451,7 +444,7 @@ export async function openBranch(session: LogSessionBranchesAccess, domain: stri
     }
     // A one-shot simulation reports the attempted state. A persistent
     // cursor reports its last accepted state on rejection.
-    return { factId, accepted, outcomes, topicStates: snapshotStates(commit ? head() : next) }
+    return { factId, accepted, outcomes, topicStates: statesOf(commit ? head() : next, parts) }
   }
   return {
     domain,
@@ -485,7 +478,7 @@ export async function openBranch(session: LogSessionBranchesAccess, domain: stri
       lastSimulation = null
       current = parent
     },
-    exportState: () => active().exportState(false),
+    exportState: () => active().exportState(),
     importState: (state: DomainFoldState): boolean => {
       const engine = active()
       // Only restore directly if every topic's bound program hash is already registered in this engine.
@@ -638,6 +631,7 @@ export async function foldForkBase(session: LogSessionBranchesAccess, base: Fork
   if (base.finalThroughMs !== null) {
     const final = session.finalThroughMs(domain)
     if (final === null || final < base.finalThroughMs) throw new Error('FORK_BASE_NOT_FINAL_HERE')
+    if (base.finalThroughMs < session.startsAfter(domain)) await session.holdEarlier(domain)
     const checkpoint = session.checkpointBaseOf(domain)
     if (checkpoint && base.finalThroughMs < checkpoint.throughMs) throw new Error('FORK_BASE_NOT_HELD')
   }
@@ -661,6 +655,7 @@ export async function fork(session: LogSessionBranchesAccess, options: SessionFo
   const domainName = options.domain ?? [...session.domainSpecs.keys()][0]!
   const spec = session.domainSpecs.get(domainName)
   if (!spec) throw new Error(`SESSION_UNKNOWN_DOMAIN:${domainName}`)
+  await session.holdEarlier(domainName)
 
   // From this device's current view (`full-history` O(1) inherited-epoch OR
   // `clean-fork` disclosure-scoped reconstruction). Its base is named (`ForkBase`): the final prefix
@@ -672,10 +667,10 @@ export async function fork(session: LogSessionBranchesAccess, options: SessionFo
   const parentThroughMs = base.finalThroughMs ?? 0
 
   let cleanForkResult: CleanForkReconstructionResult | undefined
-  let bootstrapDerivationHash: string
   // The fork goes on from the state this session folded from the base (never a root the service
   // names: a checkpoint can be stale, of another height, or wrong)
-  let sharedStateRoot = baseEngine.computeStateRoot()
+  await baseEngine.hydrateTopics()
+  let sharedStateRoot = stateRootOf(baseEngine)
 
   if (forkMode === 'clean-fork' && options.cleanForkSql !== undefined) {
     cleanForkResult = reconstructCleanForkDb({
@@ -690,21 +685,6 @@ export async function fork(session: LogSessionBranchesAccess, options: SessionFo
         : {}),
     })
     sharedStateRoot = cleanForkResult.cleanDbRoot
-    bootstrapDerivationHash = computeCleanForkDerivationHash(
-      options.cleanForkSql.sourceDbRoot,
-      cleanForkResult.tablesReconstructed,
-    )
-  } else {
-    const drv: DerivationRecord = {
-      v: 1,
-      format: 'chronolog-drv/v1',
-      kind: 'fork-bootstrap',
-      fnHash: bytesToHex(sha256Sync(utf8('chronolog/fork-bootstrap/v3'))),
-      inputs: { parentLogId: session.logId, parentStateRoot: sharedStateRoot },
-      params: { parentThroughMs, forkMode, tail: base.tailDigest, tailCount: base.tailCount },
-      limits: { maxFuel: 5_000_000 },
-    }
-    bootstrapDerivationHash = computeDerivationHash(drv)
   }
 
   // Inherit parent epoch keys for O(1) full-history private forks (never for clean forks!)
@@ -745,14 +725,11 @@ export async function fork(session: LogSessionBranchesAccess, options: SessionFo
         parentLogId: session.logId,
         ...(await session.familyRootIfCopy()),
         parentThroughMs,
-        bootstrapDerivationHash,
         forkMode,
         ...(forkMode === 'full-history' ? { inheritedGroups: [...inheritedGroupKeys.keys()] } : {}),
         base,
       },
       ...(inheritedGroupSpecs.length > 0 ? { initialGroups: inheritedGroupSpecs } : {}),
-      // Retention follows references, not logs (§8.4): the child retains the shared root too
-      retain: [sharedStateRoot, ...(cleanForkResult ? cleanForkResult.permittedClosureRoots : [])],
     })
   }
 

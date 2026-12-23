@@ -10,6 +10,7 @@
  */
 import type { DatalogTuple, DatalogValue, ReferenceResult } from '@chronolog/datalog'
 import { vInt, vString } from '@chronolog/datalog'
+import { isCircle } from '@chronolog/protocol'
 import {
   ANYONE,
   MAX_GROUP_DEPTH,
@@ -79,6 +80,8 @@ export interface AuthorityFacts {
   isPrivateDomain(domain: string): boolean
   /** The grants of `subject` (a set of people) on `target` (`[role, until]`), for `explain`. */
   grantsOf(subject: string, target: string): readonly Until[]
+  /** The device subjects in a circle (`isCircle`), or undefined when there is none of that name. */
+  circleOf(circle: string): readonly string[] | undefined
   /** `agent` when the account's issuer marks it an agent. */
   accountKind?(accountId: string): 'person' | 'agent'
 }
@@ -219,7 +222,18 @@ export function can(state: AuthorityState, principal: string, cap: string, targe
   return explainPath(state, principal, cap, target, at) !== null
 }
 
+/** What a member of a circle may do with its key: read, seal to it, and start and hand on the next. */
+const CIRCLE_CAPS = ['courier', 'read', 'write']
+/** The circle whose key `keys:<circle>` names, or null. `targetKind` knows no such target: nothing is granted, cut off or sealed there. */
+const circleAt = (target: string): string | null => (target.startsWith('keys:') && isCircle(targetName(target)) ? targetName(target) : null)
+
 function explainPath(state: AuthorityState, principal: string, cap: string, target: string, at: number): { readonly subject: string; readonly target: string } | null {
+  // Nothing but its own list counts for a circle, and `read` on the page: whoever governs the page is not in it by that
+  const circle = circleAt(target)
+  if (circle !== null) {
+    const inIt = CIRCLE_CAPS.includes(cap) && state.circleOf(circle)?.includes(principal) === true
+    return inIt && can(state, principal, 'read', PAGE, at) ? { subject: principal, target } : null
+  }
   if (targetKind(target) === null) return null
   const subjects = subjectsOf(state, principal, at)
   if (subjects.length === 0) return null
@@ -245,6 +259,7 @@ export function cohortUntil(state: AuthorityState, cohort: string, caps: readonl
 
 /** Every capability `principal` holds on `target` at `at`, sorted. Bounded: for the UI, Unix groups and snapshots. */
 export function capsOf(state: AuthorityState, principal: string, target: string, at: number): readonly string[] {
+  if (circleAt(target) !== null) return CIRCLE_CAPS.filter(cap => can(state, principal, cap, target, at))
   if (targetKind(target) === null) return []
   const subjects = subjectsOf(state, principal, at)
   if (subjects.length === 0) return []
@@ -338,7 +353,9 @@ export function holders(state: AuthorityState, cap: string, target: string, at: 
     else if (isOwnCohort(subject)) for (const [m, until] of state.inDirect(subject)) { if (at <= until) expand(m, depth) }
     else if (subject !== '' && isUnboundedSubject(subject)) unbounded.add(subject)
   }
-  for (const [t] of ancestry(state, target)) {
+  const circle = circleAt(target)
+  if (circle !== null) for (const d of state.circleOf(circle) ?? []) candidates.add(d)
+  else for (const [t] of ancestry(state, target)) {
     for (const [s, until] of state.holdersOf(cap, t)) if (at <= until) expand(s, 0)
   }
   const principals = [...candidates].filter(d => can(state, d, cap, target, at)).sort()

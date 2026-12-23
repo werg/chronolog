@@ -1,5 +1,4 @@
 import { perfCount } from '@chronolog/canonical'
-import type { FactLabel, FactPart, FactTarget } from './codec.js'
 import { USAGE_COUNTER_KINDS, type UsageVector } from './fuel.js'
 
 /**
@@ -10,21 +9,12 @@ export type ExecutionProfileId =
   | 'esm-quickjs'
   | 'wasm-pure'
   | 'wasi-cas-v1'
-  | 'wasi-proc-v2'
   | 'wasi-proc-v3'
   | 'wasm-continuation-v1'
   | 'datalog-v1'
   | 'riscv-linux-v1'
   /** A finality verifier program (docs/SOVEREIGN_DOMAINS.md §3): pinned wasm, float-free, zero-import, fuel- and memory-bounded. */
   | 'finality-verifier-v1'
-
-/**
- * Metering policy separated from execution semantics and local host policy.
- * - `bytecode`: mandatory under sovereign / paranoid policies (full fuel + stack instrumentation).
- * - `cooperative`: skips per-block WASM rewriting on cooperative logs; program/emulator reports deterministic semantic usage and yield boundaries.
- * - `none`: validation-only on trusted local/personal logs, bounded by local host watchdogs.
- */
-export type MeteringPolicy = 'bytecode' | 'cooperative' | 'none'
 
 /** Optional non-consensus WebGPU capability metadata (strictly for ephemeral UIs and verified local Jets). */
 export interface WebGpuCapability {
@@ -46,20 +36,6 @@ export interface HostCapabilityProfile {
 }
 
 /**
- * Contract 1 — Semantic Intent.
- * Stable identity (`intentId`) independent of signatures, outer notice headers, and optional evidence.
- * Drives deterministic RNG seeds, logical effect IDs, continuations, retries, and memoization.
- */
-export interface InvocationIntent {
-  readonly intentId: string
-  readonly authorHex: string
-  readonly target: FactTarget
-  readonly label: FactLabel
-  readonly authorTime: number | null
-  readonly parts: readonly FactPart[]
-}
-
-/**
  * Durable continuation checkpoint returned by a yielding/preempted execution.
  * Carries fencing fields (`incarnation`, `branchId`, `expectedCheckpointRoot`, `consumedStepId`)
  * so delayed wakes or competing runners cannot double-resume obsolete work.
@@ -73,44 +49,6 @@ export interface DurableContinuation {
   readonly kind: 'cooperative' | 'transformed-wasm' | 'interpreter' | 'machine-snapshot'
   readonly wakeAtMs?: number
   readonly wakeAtVirtualTime?: bigint
-}
-
-/**
- * Contract 5 — Attenuated Capability boundary.
- * Distinguishes narrow capabilities (e.g. `key-courier`, `vfs:read`, `scope:spawn:*`)
- * from blanket administrative authority and records confidentiality label joins.
- */
-export interface AttenuatedCapability {
-  readonly principalHex: string
-  readonly action: string
-  readonly resource: string
-  readonly allowedLabels: readonly FactLabel[]
-  readonly maxFuel?: number
-  readonly maxMemoryBytes?: number
-  readonly expiresAtPosition?: number
-}
-
-/**
- * Contract 6 — Explicit Evidence taxonomy.
- * Keeps input authorship, execution claims, independent replay, quorum trust,
- * settlement certificates, and dispute challenges strictly distinguishable.
- */
-export type EvidenceKind =
-  | 'authorship'
-  | 'execution-claim'
-  | 'replay-verification'
-  | 'quorum-trust'
-  | 'settlement-certificate'
-  | 'dispute-challenge'
-
-export interface EvidenceRecord {
-  readonly kind: EvidenceKind
-  readonly intentId?: string
-  readonly derivationHash?: string
-  readonly outputRoot?: string
-  readonly signerHex: string
-  readonly height?: number
-  readonly stepIndex?: number
 }
 
 /**

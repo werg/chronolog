@@ -1,5 +1,5 @@
 import binaryen from 'binaryen'
-import fc from 'fast-check'
+import * as fc from 'fast-check'
 import { expect, it } from 'vitest'
 import { bytesToHex, sha256Sync } from '@chronolog/canonical'
 import { compilePinnedNativeWasmContinuation, type PinnedNativeContinuationProgram } from '../../../tools/prototypes/compile-native-wasm-continuation.js'
@@ -96,8 +96,8 @@ it.each([
   expect(() => prepare(`(module (import "env" "memory" (memory 1 1 shared)) ${body})`)).toThrow(code)
 })
 
-it('generated complete inventories reconstruct identical state in fresh instances', () => {
-  fc.assert(fc.property(fc.array(fc.integer({ min: -10_000, max: 10_000 }), { minLength: 1, maxLength: 12 }), values => {
+it('generated complete inventories reconstruct identical state in fresh instances', async () => {
+  await fc.assert(fc.asyncProperty(fc.array(fc.integer({ min: -10_000, max: 10_000 }), { minLength: 1, maxLength: 12 }), async values => {
     const globals = values.map((value, index) => `(global $g${index} (mut i32) (i32.const ${value}))`).join('\n')
     const updates = values.map((_value, index) => `(global.set $g${index} (i32.add (global.get $g${index}) (i32.const ${index + 1})))`).join('\n')
     const stores = values.map((_value, index) => `(i32.store (i32.const ${index * 4}) (global.get $g${index}))`).join('\n')

@@ -118,7 +118,7 @@ describe('@chronolog/pack bundle format & chronolog CLI', () => {
       // Plan a change to an older module pin
       await writeFile(
         join(appDir, 'current-reducers.json'),
-        JSON.stringify([{ topic: 'app', module: 'cas:sha256-' + '0'.repeat(64), imports: { 'app/main': 'cas:sha256-' + '0'.repeat(64) } }]),
+        JSON.stringify([{ topics: ['app'], module: 'cas:sha256-' + '0'.repeat(64), imports: { 'app/main': 'cas:sha256-' + '0'.repeat(64) } }]),
         'utf8',
       )
       const planRes = await captureCli(appDir, ['plan-upgrade', '--current', 'current-reducers.json', '--json'])

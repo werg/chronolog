@@ -6,12 +6,15 @@
     ".": "./src/index.ts",
     "./check": "./src/check.ts",
     "./rights": "./src/rights.ts",
+    "./path-check": "./src/path-check.ts",
     "./tree.wasm": "./wasm/tree.wasm",
     "./tree-check.wasm": "./wasm/tree-check.wasm"
   },
   "dependencies": {
     "@chronolog/authority": "workspace:*",
-    "@chronolog/canonical": "workspace:*"
+    "@chronolog/canonical": "workspace:*",
+    "@chronolog/crypto": "workspace:*",
+    "@chronolog/kernel": "workspace:*"
   },
   "devDependencies": {
     "@chronolog/datalog": "workspace:*",

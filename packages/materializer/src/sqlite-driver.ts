@@ -48,21 +48,10 @@ export interface SqliteIntrospectionHooks {
   readonly visibility?: 'public' | 'encrypted'
   readonly topicJson?: (name: string) => string | null
   readonly topicLastOpId?: (name: string) => string | null
-  readonly opOutcome?: (opId: string) => 'accepted' | 'rejected' | null
   readonly authorLastOpId?: (author: string) => string | null
   readonly topicQueryJson?: (topic: string, inputJson: string) => string | null
   readonly can?: (capability: string, actor: string) => boolean
   readonly topics?: readonly { readonly topic: string; readonly lastOpId: string | null; readonly stateJson: string }[]
-  readonly history?: readonly {
-    readonly seq: number
-    readonly opId: string
-    readonly author: string
-    readonly operationId: string
-    readonly authorTimestampMs: number
-    readonly visibility: 'public' | 'encrypted'
-    readonly outcome: 'accepted' | 'rejected'
-    readonly rejectionCode: string | null
-  }[]
 }
 
 export interface SqliteBuiltinDriver {

@@ -6,11 +6,13 @@
  * One table does both ways, so that whatever is written can be read.
  */
 import { areSignerChanges, capabilityProblem, isRuntimeCapability, isSignersWord, isSomebody, ROLE_NAME, roleProblem, subjectKind, targetKind, type StepName } from '@chronolog/authority'
-import { bytesToHex, equalBytes, hexToBytes, principalOf, setOwn, type PrincipalId } from '@chronolog/canonical'
+import { bytesToHex, equalBytes, hexToBytes, isBindName, principalOf, setOwn, type PrincipalId } from '@chronolog/canonical'
 import { encodeKernelCbor } from '@chronolog/kernel'
+import { isCircle } from '@chronolog/protocol'
+import { CIRCLE_MAX_MEMBERS, type CircleAssertion } from './circles.js'
 import type { AudienceQuestion } from './authority-seats.js'
 import {
-  canonicalChanges, canonicalDelegation, canonicalOrgGroups, delegationGrantKey, grantOf, isBindConfig, isKeyringScope, isProposable, isStringRecord, parseBranchPolicy, policyByIds, parseDelegation, parseGuestLimits, parseHistoryRetention, parseQuorum, MAX_DELEGATION_GRANTS, validDisplayName, validOrgGroups, validSeal,
+  canonicalChanges, canonicalDelegation, canonicalOrgGroups, delegationGrantKey, grantOf, isBindConfig, isKeyringScope, isProposable, isStringRecord, parseBranchPolicy, policyByIds, parseDelegation, parseGuestLimits, parseHistoryRetention, parseQuorum, MAX_BIND_TOPICS, MAX_DELEGATION_GRANTS, validDisplayName, validOrgGroups, validSeal,
 } from './authority-values.js'
 import type { AuthorityAssertion, AuthorityHookBody, BranchPolicy, DelegationRegister, DelegationViewChanges, GuestLimits, HistoryRetention, JoinAttestation, LogGuardian, LogGuardiansConfig, QuorumConfig, ReleaseFile, SealableAction, SealedRecoveryShare, SourceGenesis } from './datalog-authority.js'
 import { domainPrivacyProblem, usesProblem, verifierBindingProblem } from './domain-records.js'
@@ -154,6 +156,9 @@ const role = matching(v => ROLE_NAME.test(v))
 const name = text(256)
 const time = count()
 const wrapKey = bytes(1184)
+/** What one binding names. */
+const topics = must('topics', set(matching(isBindName), MAX_BIND_TOPICS, 1))
+const inCircle = set(key, CIRCLE_MAX_MEMBERS)
 const names: Kind<Readonly<Record<string, string>>> = of(isStringRecord)
 const step = record<StepName>({ number: must('number', count()), hash: must('hash', hash) })
 const attestation = {
@@ -274,6 +279,9 @@ const TABLE: { readonly [R in Relation]: Kind<Omit<Of<R>, 'relation'>> } = {
   redeem: record({ inviteId: must('invite', hash), signatureHex: must('signature', bytes()) }),
   group_epoch: record({ group: must('group', name), epoch: must('epoch', count(1)), keyCommitment: must('commitment', hash), pseudonyms: must('pseudonyms', set(hash, Infinity)) }),
   group_pseudonyms: record({ group: must('group', name), epoch: must('epoch', count(1)), pseudonyms: must('pseudonyms', set(hash, Infinity)) }),
+  circle: record<Omit<CircleAssertion, 'relation'>>({
+    circle: must('circle', matching(isCircle)), keepers: must('keepers', inCircle), members: must('members', inCircle), gone: must('gone', inCircle),
+  }, ({ keepers, members, gone }) => { const all = [...keepers, ...members, ...gone]; return all.length > 0 && new Set(all).size === all.length }),
   import: record({
     alias: must('alias', name), sourceLogId: must('log', hash), viewName: must('view', name), sourceGenesis: may('genesis', of(isObject<SourceGenesis>)), cut: must('cut', viewCut),
     grants: may('grants', listChanges), proofs: may('proofs', own(encodeImportProofBundleCbor, decodeImportProofBundleCbor)),
@@ -281,9 +289,9 @@ const TABLE: { readonly [R in Relation]: Kind<Omit<Of<R>, 'relation'>> } = {
   track: record({ id: must('id', of(validTrackId)), rule: orNull('rule', own<TrackRule>(canonicalTrackRule, parseTrackRule)) }),
   track_activate: record({ trackId: must('id', of(validTrackId)), key: must('key', name), seq: must('seq', count(1)), finality: may('finality', of(isObject<ReleaseEvidence>)) }),
   delegate: record({ alias: must('alias', name), delegation: orNull('delegation', own<DelegationRegister>(canonicalDelegation, parseDelegation)) }),
-  bind: record({ topic: must('topic', name), domain: must('domain', domainOf), ...program, initialState: orNull('state', any) }),
+  bind: record({ topics, domain: must('domain', domainOf), ...program, initialState: orNull('state', any) }),
   rebind: record({
-    topic: must('topic', name), ...program, initialState: may('state', any),
+    topics, ...program, initialState: may('state', any),
     from: must('from', record<{ readonly programHash: string; readonly revision: number }>({ programHash: must('program', hash), revision: must('revision', count()) })),
   }),
   seal: record({ action: must('action', text() as Kind<SealableAction>), resource: must('resource', name) }, s => validSeal(s.action, s.resource)),
@@ -311,7 +319,6 @@ const TABLE: { readonly [R in Relation]: Kind<Omit<Of<R>, 'relation'>> } = {
   cancel_recovery: record({ principalHex: must('key', key) }),
   recover: record({ principalHex: must('key', key) }),
   display_name: record({ displayName: orNull('name', matching(validDisplayName)) }),
-  domain_lane: record({ domain: must('domain', domainOf), lane: must('lane', one('authored-order', 'settled-sequence')) }),
   domain_finality: record({ domain: must('domain', domainOf), verifier: must('verifier', of((v): v is VerifierBinding => verifierBindingProblem(v) === null)) }),
   domain_privacy: record({ domain: must('domain', domainOf), privacy: must('privacy', of((v): v is DomainPrivacy => domainPrivacyProblem(v) === null)) }),
   domain_uses: record({ domain: must('domain', domainOf), uses: must('uses', of((v): v is readonly string[] => usesProblem(v) === null)) }),
