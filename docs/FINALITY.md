@@ -351,6 +351,10 @@ Withdrawing takes away a fact's effect. It doesn't recall its content everywhere
   Whoever holds the group's key of that epoch can read it.
 - Devices that already hold the fact keep their copy.
 
+On the `settled-sequence` lane, a device that joins after a withdrawal may settle the batch before the
+withdrawn fact reaches it. The fact then stays `provisional` there for good. The state is the same as
+everywhere, but `whenFinal()` may not return on that device.
+
 ## Policies
 
 Each domain's record binds a verifier and its policy (`DomainRecord.finality`, a `VerifierBinding`;
