@@ -23,6 +23,13 @@ upgrading **On-Log** pinned standard modules / deterministic-core versions.
 
 ### On-log modules
 
+- **Input for a process is never dropped.** A signal or a new window size no longer pushes waiting input out, and a step takes what fits of the inbox and leaves the rest for the next one, so what children write arrives whole. A `deliver` that no longer fits beside the waiting input is refused with `proc:inbox_full` (about 48 KB of plain text can wait): send long input in parts. `childBytesSkipped` counts what a parent's streams lack of its children's output.
+- **`writeTree` takes `/`,** the root of the drive. The drive applies its rules to each file as to a single write, all of it or nothing. A process may stage it only where the whole drive is allowed.
+- **The step history of `chronolog/proc-tree` says when it is cut.** A step whose stdout is longer than the 8,192 units kept has the whole length beside it, and a fork from the history shows it as `stdoutBytes`.
+- **A remembered answer brings its content along.** The memo of pure runs copies what an answer names into the store of the log that takes it, and runs the program again where that content was deleted. A fold looks for deletions once, before its first reducer call; `observeSweeps` on a store does the same for other callers.
+- **`derive` throws `DERIVE_DESCRIPTOR_INVALID`** for content that is no JSON object, an error the reducer sees and may handle.
+- **Breaking: forms kept for earlier versions are gone:** descriptors of `wasi-proc-v1`, process trees and events of earlier versions, and answers of 0.3.5 to a reducer that asks what a refused run read.
+
 ## [0.3.6] - 2026-12-23
 
 ### Outer shell
