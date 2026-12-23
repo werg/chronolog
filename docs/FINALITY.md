@@ -188,10 +188,39 @@ Signers never have to agree on a sequence, because the order is authored.
 A fact that reaches half of the signers just before its window closes and the other half just after
 has neither quorum, votes never change, and it stays undecided for good, with everything after it.
 One author can do that on purpose, and a slow connection does it by itself: with two of three
-closers left, one lists a fact and the other signs past it. **Nothing mends that yet.** Planned is
-that the same signers settle it as one question with Malachite, their first votes being what a
-proposal rests on, as for the histories below. A log that stands still already goes on when a missing
-signer comes back and votes, or by a recovery.
+closers left, one lists a fact and the other signs past it.
+
+So what votes leave open is settled in a second part, by agreement (`vote-closing.ts`). The voters
+agree on one **closing**: a time, and what is in up to it since the closing before. All else is out.
+A consensus engine decides, and a closing is one question to it, however many facts it is about.
+
+- **A proposal names the time and votes:** of each voter one that closes that time, together weighing at
+  least `W - e`. What is in is not in it, everybody works it out from these votes, each with those before
+  it. So all come to the same answer, whatever else they hold, and a voter who is away holds nobody up.
+- **A fact is in** if more than `e` listed it in time, so at least one honest voter, and if nobody can
+  hold it to be refused, however those not named voted and whomever the liars showed something else.
+- **It never contradicts the votes.** What anybody holds to be accepted by votes is in every closing over
+  its time, what anybody holds to be refused is in none, and later votes change nothing about that. For
+  that, the weight that accepts and the weight that refuses must be more than `W + 3e` together
+  (`voteWeights`): `floor((W + 3e) / 2) + 1` accepts, unless the policy asks for more.
+- **More weight than before:** with four voters and one that may lie, votes alone settle a fact only if
+  all four say the same. The second part does it with three.
+- **Less than a third may lie,** or nothing could be settled. If voters leave and the policy's number no
+  longer fits, that many count as may lie as those who remain allow, `floor((W - 1) / 3)` at most
+  (`mayLie`), from the entry on that takes them out. Once enough are back, the policy's number holds
+  again. So a lost device can always be taken out. Each fact goes by the voters of its own time.
+- **A closing lies in one stretch of voters.** The chain of closings begins anew when the voters change.
+  Nobody votes for a closing of the new stretch, and nobody counts one, before all of the stretch before
+  is final. A device that is taken out counts until then.
+- **One that names a vote or a fact not held here** waits for it. Some honest voter has it.
+
+**Who holds back:** if voters weighing more than `e` stay away, neither part goes on until one is back.
+Nobody ever decides differently.
+
+**Not wired yet:** votes as entries, what counts of them and what makes a closing are built
+(`vote-book.ts`, `vote-decision.ts`, `vote-closing.ts`). The engine isn't asked yet, and signers still
+sign statements. Those count by the policy's quorum alone (`acceptWeight`, `refuseWeight`), and what they
+leave open stays open.
 
 ### Members who validate while present
 
