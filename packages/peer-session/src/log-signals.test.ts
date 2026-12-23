@@ -388,7 +388,7 @@ describe('signals on the mesh and the relay', () => {
     const page = await meshPage(3)
     await expect.poll(() => page.network.links().length, { timeout: 30_000, interval: 100 }).toBe(3)
     const reader = page.apps[2]!
-    expect(reader.session.signsAnchors).toBe(false)
+    expect(reader.session.nextVoteDueAt()).toBeNull()
     // The reader cannot pull: each sync it tries is counted as refused
     page.gates[2]!.paused = true
     // The writer's upload is slow: its links carry the write meanwhile, wrapped while the upload is
@@ -403,15 +403,15 @@ describe('signals on the mesh and the relay', () => {
     expect(page.gates[2]!.refused).toBe(0)
   }, 120_000)
 
-  it('linked members that sign no statements take the service\'s statements: a write on a page the service anchors becomes final on both', async () => {
+  it('linked members that do not vote take the service\'s votes: a write on a page it votes on becomes final on both', async () => {
     const page = await meshPage(2, { finality: service => notaryPolicy(service.info().voterKeyHex, { slackMs: 300, intervalMs: 0 }) })
     await expect.poll(() => page.network.links().length, { timeout: 30_000, interval: 100 }).toBe(1)
     const [writer, reader] = page.apps as [LogApplicationSession, LogApplicationSession]
-    expect(writer.session.signsAnchors || reader.session.signsAnchors).toBe(false)
+    expect([writer.session.nextVoteDueAt(), reader.session.nextVoteDueAt()]).toEqual([null, null])
     const op = await writer.write('feed', 'add', 'settles')
     expect((await op.materialized()).outcome).toBe('accepted')
     // Nobody awaits the outcome (an app reads it as it shows it): only the service's notices bring
-    // its statements. A statement names no entry, and no link brings one neither member pulled:
+    // its votes. A notice of votes names no entry, and no link brings one neither member pulled:
     // the notice must still bring them, not a sync ten minutes on
     await vi.waitFor(async () => expect((await op.inspect()).finalized).toBe(true), { timeout: 10_000, interval: 200 })
     await vi.waitFor(() => expect(reader.session.finality('feed').finalCount).toBeGreaterThanOrEqual(1), { timeout: 10_000, interval: 200 })
@@ -510,16 +510,14 @@ describe('signals on the mesh and the relay', () => {
     await owner.sync()
     expect(memberTags.every(tag => owner.session.holdsTag(tag))).toBe(true)
     // Reopened with the service refusing its pulls, it holds them again from its own store
-    const held = owner.session.heldTagCount
     await owner.close()
     page.gates[0]!.paused = true
     const reopened = await page.open(0, false)
     expect(memberTags.every(tag => reopened.session.holdsTag(tag))).toBe(true)
-    expect(reopened.session.heldTagCount).toBe(held)
   }, 60_000)
 
   it('a linked member syncs on a notice of a fact it does not hold, though a link brought other news at the same time', async () => {
-    // News a link brings around a notice (another member's write, anchor statements) never stands
+    // News a link brings around a notice (another member's write, votes) never stands
     // in for what the notice names. Tendriller's commons E2E (CI run 49380445482): the owner,
     // linked to a guest, heard the guest's write and pulled nothing for a minute.
     const page = await meshPage(4)

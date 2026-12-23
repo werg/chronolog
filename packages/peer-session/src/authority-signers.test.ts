@@ -34,7 +34,7 @@ async function log(owner: LogPrincipalIdentity, options: Partial<CreateDomainLog
   const ask = async (author: LogPrincipalIdentity, ...changes: SignerChange[]) => submit(author, [{ relation: 'signers_ask', changes, step: await step() }])
   const say = async (author: LogPrincipalIdentity, id: string, word: SignersWord = { yes: {} }) => submit(author, [{ relation: 'signers_say', ask: id, word, step: await step() }])
   const waiting = async () => [...(await regs()).signersAsks.keys()]
-  return { genesis, identity, anchor: () => host.vote(genesis.logId), hand, nextAt: () => host.nextVoteAt(genesis.logId), now: () => now, submit, ask, say, waiting, regs, history, pass: (ms: number) => { now += ms }, reopen: () => { host = open() } }
+  return { genesis, identity, vote: () => host.vote(genesis.logId), hand, nextAt: () => host.nextVoteAt(genesis.logId), now: () => now, submit, ask, say, waiting, regs, history, pass: (ms: number) => { now += ms }, reopen: () => { host = open() } }
 }
 const passkeys = (passkey: LogPrincipalIdentity, code: LogPrincipalIdentity): Partial<GenesisSigners> => ({ proofs: { [signerId(passkey.publicKeyHex)]: 'passkey', [signerId(code.publicKeyHex)]: 'code' } })
 

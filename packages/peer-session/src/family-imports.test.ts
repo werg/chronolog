@@ -194,7 +194,7 @@ describe('fork families: following and merging with the original facts', () => {
     await finalize(childGenesis.logId)
     await child.session.syncWithHost()
     expect(child.session.finalCommands('board').map(c => [c.imported?.factId, c.imported?.authorTimeMs])).toEqual(family.map(f => [computeFactId(f), f.authorTime]))
-    expect(child.session.finality('board').equivocations).toEqual([])
+    expect(child.session.finality('board').forks).toEqual([])
   }, 120_000)
 
   it('only a member writing the topic imports, and only a command its author may write here', async () => {

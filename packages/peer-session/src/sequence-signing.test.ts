@@ -69,7 +69,7 @@ async function ordered() {
   /** Everything is in the sequencer's hands, and its next batch is due. */
   const due = async (...sessions: LogSession[]): Promise<void> => {
     clock.t += SLACK + 10
-    await a.publishAnchors()
+    await a.publishVotes()
     for (const s of sessions) await reconcilePeerSessions(a, s)
   }
   return { clock, genesis, sequencer, a, disk, signed, machine, due }

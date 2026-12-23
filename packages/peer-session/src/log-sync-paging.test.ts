@@ -13,7 +13,6 @@ import {
   admitPrincipal,
   createLog,
   createLogIdentity,
-  publishCheckpointClaim,
   type DomainLogGenesis,
   type LogPrincipalIdentity,
 } from './log-session.js'
@@ -77,12 +76,6 @@ describe('log sync over long logs and wrong clocks', () => {
     expect(fresh.exportNegentropyItems('feed').map(item => item.id).sort()).toEqual(expected.sort())
     expect(fresh.getEngine('feed').getTopicState('notes')).toBe(total)
     expect((await fresh.syncWithHost()).pulledCount).toBe(0)
-
-    // A checkpoint through the last fact's author time, claimed once the service's clock has passed it
-    const throughMs = clock.ms + total - 1
-    clock.ms += total
-    const cp = await publishCheckpointClaim(host, genesis.logId, { domain: 'feed', throughMs, stateRoot: 'a'.repeat(64), state: null, signer: owner })
-    expect(cp.throughMs).toBe(throughMs)
   }, 120_000)
 
   it('keeps every batch and page of large facts inside a request body', async () => {

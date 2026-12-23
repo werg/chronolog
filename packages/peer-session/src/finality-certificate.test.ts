@@ -13,6 +13,7 @@ import { reconcilePeerSessions } from './log-peer-facts.js'
 import { buildLogGenesis, createLogIdentity, LogSession } from './log-session.js'
 import type { DomainLogGenesis, DomainOptions } from './log-session-types.js'
 import { admitAs } from './datalog-authority.js'
+import { votesFor } from './votes.fixture.js'
 
 /**
  * The offline finality certificate against the runtime: a log with no service whose owner and admin
@@ -39,7 +40,7 @@ async function gossip(...sessions: LogSession[]): Promise<void> {
 }
 async function settle(clock: { t: number }, ms: number, ...sessions: LogSession[]): Promise<void> {
   clock.t += ms
-  for (const s of sessions) await s.publishAnchors()
+  for (const s of sessions) await s.publishVotes()
   await gossip(...sessions)
 }
 
@@ -70,7 +71,7 @@ async function finalLog(finality: SettlementPolicy = POLICY) {
 async function certify(genesis: DomainLogGenesis, replica: LogSession, cas: ContentAddressedStore) {
   const notes = await certifyDomain(cas, {
     genesis, domain: 'notes', authorityFacts: replica.heldFacts(AUTHORITY_DOMAIN)!, facts: replica.heldFacts('notes')!,
-    authorityStatements: replica.anchorStatements(AUTHORITY_DOMAIN), statements: replica.anchorStatements('notes'),
+    ...await votesFor(replica, 'notes'),
   })
   return { notes }
 }

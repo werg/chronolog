@@ -293,12 +293,17 @@ export function sealEntries(copies: readonly Uint8Array[], signingSeed: Uint8Arr
   return copies.map((_, index) => count === 1 ? { signatures } : { signatures, together: { count, index, path: copyPath(copies, index) } })
 }
 
+/** The check of an entry's signature by its author, for a worker to make first (`prewarmSignatures`). Null where the seal is none of this copy. */
+export function entrySignatureCheck(seal: EntrySeal, copy: Uint8Array, authorKey: Uint8Array): { readonly publicKey: Uint8Array; readonly message: Uint8Array; readonly signature: Uint8Array } | null {
+  const { count, index, path } = seal.together ?? { count: 1, index: 0, path: [] }, root = copiesRootBy(copy, index, count, path)
+  return root === null ? null : { publicKey: authorKey, message: entriesMessage(count, root), signature: seal.signatures[0]! }
+}
+
 /** Whether `seal` holds for an entry: the author's signature over its copy, and one over its id by each of `along`, in that order. */
 export function sealHolds(seal: EntrySeal, entry: { readonly id: Uint8Array; readonly copy: Uint8Array }, authorKey: Uint8Array, along: readonly Uint8Array[] = []): boolean {
   if (seal.signatures.length !== 1 + along.length) return false
-  const { count, index, path } = seal.together ?? { count: 1, index: 0, path: [] }
-  const root = copiesRootBy(entry.copy, index, count, path)
-  return root !== null && verifyMLDSA65Sync(authorKey, entriesMessage(count, root), seal.signatures[0]!)
+  const check = entrySignatureCheck(seal, entry.copy, authorKey)
+  return check !== null && verifyMLDSA65Sync(check.publicKey, check.message, check.signature)
     && along.every((key, i) => verifyMLDSA65Sync(key, alongMessage(entry.id), seal.signatures[i + 1]!))
 }
 

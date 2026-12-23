@@ -7,7 +7,7 @@ import { computeFactId, DomainFoldEngine, signFact, type DomainProgram } from '@
 import { requestIdOf } from './log-session-derivations.js'
 import { QuickJsSandbox } from '@chronolog/materializer'
 import { ContentAddressedStore, MemoryBytesStore, parseCasRef, putBlobDag, readBlobDag } from '@chronolog/records'
-import { anchorStatementHash, committeePolicy, notaryPolicy, signAnchorStatement, type SettlementPolicy } from './log-anchors.js'
+import { committeePolicy, notaryPolicy, type SettlementPolicy } from './log-anchors.js'
 import { memoryFrameLanePair, PEER_BODY_TIMEOUT_MS, PeerFactLink, reconcilePeerSessions } from './log-peer-facts.js'
 import { buildLogGenesis, createLog, createLogIdentity, groupEpoch, LogService, LogSession } from './log-session.js'
 import type { LogServiceApi } from './log-service-runtime.js'
@@ -21,6 +21,10 @@ import { orderingKeyOf } from './ordering-key.fixture.js'
 import { programRef } from './program-bodies.js'
 import { ANCHOR_QUORUM_PROFILE, STANDARD_USES } from './program-registry.js'
 import { sequencerPolicy } from './settled-sequence.js'
+import { giveVotes } from './votes.fixture.js'
+import { decodeEntry } from '@chronolog/kernel'
+import { votesDomain } from './entry-log.js'
+import { signedVote } from './votes.fixture.js'
 
 /**
  * Order and finality with no trusted clock (docs/FINALITY.md): logs that run with no service at
@@ -75,7 +79,7 @@ async function gossip(...sessions: LogSession[]): Promise<void> {
 /** Let `ms` pass, then have every signer sign what it owes and spread it. */
 async function settle(clock: Clock, ms: number, ...sessions: LogSession[]): Promise<void> {
   clock.t += ms
-  for (const s of sessions) await s.publishAnchors()
+  for (const s of sessions) await s.publishVotes()
   await gossip(...sessions)
 }
 
@@ -234,7 +238,7 @@ describe('finality with no service', () => {
     // wait longer than the window) while the signer's statement falls due past that window
     const writing = write(a, 'in flight')
     clock.t += SLACK + 10
-    const statements = a.publishAnchors()
+    const statements = a.publishVotes()
     const id = await writing
     await statements
     await settle(clock, 10, a)
@@ -301,7 +305,7 @@ describe('finality with no service', () => {
     // The writer hears of the withdrawal before the signer does
     clock.t += 10
     const withdraw = createAuthorityFact({ logId: genesis.logId, author: owner, authorTimeMs: clock.t, assertions: [{ relation: 'withdraw', domain: 'notes', factIds: [away] }] })
-    const statements = async () => { for (const domain of ['authority', 'notes']) await w.ingestPeerAnchors(domain, a.anchorStatements(domain)) }
+    const statements = async () => { for (const domain of ['authority', 'notes']) await giveVotes(a, w, [domain]) }
     await w.ingestPeerFacts('authority', [withdraw])
     await statements()
     expect(w.refusalOf(away)?.code).toBe('late')
@@ -702,7 +706,7 @@ describe('finality program bodies from peers', () => {
     const started = Date.now()
     for (let i = 0; i < 4; i++) {
       clock.t += SLACK + 10
-      await o.publishAnchors()
+      await o.publishVotes()
       await gossip(o, b)
       await verifierProgramsSettled()
     }
@@ -816,11 +820,11 @@ describe('the cut and equivocating signers', () => {
     // The third member, silent so far, lists a fact dated inside the final prefix that never
     // reached anyone here: its one accept against two vetoes, refused
     const unseen = bytesToHex(sha256Sync(utf8('never delivered')))
-    const late = signAnchorStatement(k[2]!, { logId: genesis.logId, domain: 'notes', seq: 0, prev: null, atMs: clock.t, covers: [[unseen, cut - 5]] })
-    await a.ingestAnchors([late])
+    const late = await signedVote(k[2]!, { logId: genesis.logId, domain: 'notes', at: clock.t, list: [[unseen, cut - 5]], closed: clock.t - SLACK })
+    expect(await a.ingestPeerVotes('notes', [late.entry])).toMatchObject({ rejected: 0 })
     expect(a.finality('notes').finalThroughMs).toBe(cut)
     expect(finalTexts(a)).toEqual(['x'])
-    // Cold: the same statements read back from the store give the same cut
+    // Cold: the same votes read back from the store give the same cut
     await a.flush()
     const again = await LogSession.open(options(genesis, owner, clock, { store }))
     expect(again.finality('notes').finalThroughMs).toBe(cut)
@@ -903,7 +907,7 @@ describe('the cut and equivocating signers', () => {
     for (let i = 0; i < 2; i++) await settle(clock, SLACK + 10, a, s1!, s2!, s3!, s4!)
     const without = open(genesis, createLogIdentity(), clock)
     await without.ingestPeerFacts('authority', [...a.authority!.facts().values()])
-    for (const domain of ['authority', 'notes']) await without.ingestPeerAnchors(domain, a.anchorStatements(domain))
+    for (const domain of ['authority', 'notes']) await giveVotes(a, without, [domain])
     expect(without.knownFact('notes', id)).toBeUndefined()
     expect([liveState(a), liveState(without)]).toEqual([[], []])
     expect(a.finality('authority').finalThroughMs!).toBeGreaterThan(clock.t - 3 * SLACK)
@@ -924,12 +928,12 @@ describe('the cut and equivocating signers', () => {
     await gossip(a, ...honest)
     clock.t += 100
     const id = await write(a, 'x'), t = a.knownFact('notes', id)!.authorTime!
-    // The fourth member's own chain: it lists the fact at another time, then only seals
-    let head: Parameters<typeof signAnchorStatement>[1] | null = null
-    const lies = async (covers: readonly (readonly [string, number])[] = []) => {
-      const prev = head === null ? null : anchorStatementHash(signAnchorStatement(k[3]!, head))
-      head = { logId: genesis.logId, domain: 'notes', seq: head === null ? 0 : head.seq + 1, prev, atMs: clock.t, covers }
-      expect(await a.ingestAnchors([signAnchorStatement(k[3]!, head)])).toBe(1)
+    // The fourth member's own chain: it lists the fact at another time, then only closes
+    let last: string | null = null
+    const lies = async (list: readonly (readonly [string, number])[] = []) => {
+      const { id: next, entry } = await signedVote(k[3]!, { logId: genesis.logId, domain: 'notes', at: clock.t, after: last, list, closed: clock.t - SLACK })
+      last = next
+      expect((await a.ingestPeerVotes('notes', [entry])).accepted).toHaveLength(1)
     }
     // The others hear of a later write alone, so they close the window of the first without it
     const heard = honest.slice(0, listers), deaf = honest.slice(listers)
@@ -939,9 +943,9 @@ describe('the cut and equivocating signers', () => {
     await gossip(a, ...heard)
     await settle(clock, 0, ...heard)
     await lies([[id, lie === 'too early' ? t - 50 : lie === 'too late' ? t + SLACK / 2 : t + 20 * SLACK]])
-    for (const s of deaf) await s.publishAnchors()
+    for (const s of deaf) await s.publishVotes()
     clock.t += SLACK + 10
-    for (const s of deaf) await s.publishAnchors()
+    for (const s of deaf) await s.publishVotes()
     const all = [a, ...honest]
     await gossip(...all)
     expect(await a.submitAuthority([{ relation: 'withdraw', domain: 'notes', factIds: [id] }])).toMatchObject({ ok: true })
@@ -952,7 +956,7 @@ describe('the cut and equivocating signers', () => {
       const without = open(genesis, createLogIdentity(), clock)
       await without.ingestPeerFacts('authority', [...a.authority!.facts().values()])
       await without.ingestPeerFacts('notes', [a.knownFact('notes', y)!])
-      for (const domain of ['authority', 'notes']) await without.ingestPeerAnchors(domain, a.anchorStatements(domain))
+      for (const domain of ['authority', 'notes']) await giveVotes(a, without, [domain])
       expect(without.knownFact('notes', id)).toBeUndefined()
       // From the round on in which the withdrawal is final
       const final = a.authority!.atTime(a.finality('authority').finalThroughMs!).registers.withdrawn.has(domainFactKey('notes', id))
@@ -1040,14 +1044,14 @@ describe('facts dated before the genesis', () => {
 })
 
 describe('finality with an untrusted service', () => {
-  it('a notary is just one signer: its statements finalize, and a relay that reorders and drops cannot change the order', async () => {
+  it('a notary is just one signer: its votes finalize, and a relay that reorders and drops cannot change the order', async () => {
     const clock = { t: 1_700_000_000_000 }
     const notary = createLogIdentity()
     const service = new LogService({ identity: notary, store: new MemoryBytesStore(), now: () => clock.t, autoVote: false })
     const owner = createLogIdentity()
     const genesis = await createLog(service, { creator: owner, creatorAccountId: 'owner', createdAtMs: clock.t, domains: [DOMAIN], finality: notaryPolicy(notary.publicKeyHex, { slackMs: SLACK, intervalMs: 0 }) })
-    // A relay that hands entries back reversed, drops every other anchor statement on the first
-    // pass and forges one more statement under a key the policy does not name
+    // A relay that hands entries back reversed, drops every other vote on the first
+    // pass and adds one more under a key the policy does not name
     const stranger = createLogIdentity()
     let pass = 0
     const evil: LogServiceApi = new Proxy(service, {
@@ -1056,8 +1060,9 @@ describe('finality with an untrusted service', () => {
           return async (...args: Parameters<LogServiceApi['pullAfter']>) => {
             const res = await target.pullAfter(...args)
             pass++
-            const forged = signAnchorStatement(stranger, { logId: genesis.logId, domain: args[1], seq: 0, prev: null, atMs: clock.t, covers: res.entries.map(e => [e.factId, e.authorTime] as const).sort((x, y) => (x[0] < y[0] ? -1 : 1)) })
-            return { ...res, entries: [...res.entries].reverse(), anchors: [...(pass === 1 ? res.anchors.filter((_, i) => i % 2 === 1) : res.anchors), forged] }
+            const forged = await signedVote(stranger, { logId: genesis.logId, domain: args[1], at: clock.t, list: res.entries.filter(e => e.authorTime <= clock.t).map(e => [e.factId, e.authorTime] as const), closed: clock.t - SLACK })
+            const row = { domain: votesDomain(args[1]), label: 'public' as const, factId: forged.id, authorTime: clock.t, entry: forged.entry }
+            return { ...res, entries: [...res.entries].reverse(), votes: [...(pass === 1 ? res.votes.filter((_, i) => i % 2 === 1) : res.votes), row] }
           }
         }
         return Reflect.get(target, prop, receiver) as unknown
@@ -1072,13 +1077,13 @@ describe('finality with an untrusted service', () => {
     await write(honest, 'three', clock.t + 2)
     await honest.syncWithHost()
     await lied.syncWithHost()
-    // Provisional until the notary's window closes; the forged statement counts for nothing
+    // Provisional until the notary's window closes; the forged vote counts for nothing
     expect(lied.finality('notes').finalThroughMs).toBeNull()
     await service.vote()
     clock.t += SLACK + 10
     await service.vote()
     for (const s of [honest, lied]) await s.syncWithHost()
-    // The relay dropped statements on the first pass only: later pulls bring them
+    // The relay dropped votes on the first pass only: later pulls bring them
     await lied.syncWithHost()
     for (const s of [honest, lied]) {
       expect(finalTexts(s)).toEqual(['two', 'three', 'one'])
@@ -1087,7 +1092,7 @@ describe('finality with an untrusted service', () => {
   }, 120_000)
 })
 
-describe('finality a service signs', () => {
+describe('finality a service votes for', () => {
   const WINDOW = 1_000
   async function hosted(slack: { readonly authority: number; readonly notes: number }, notesFinality?: DomainOptions['finality'], store = new MemoryBytesStore()) {
     const clock = { t: 10_000 }, notary = createLogIdentity(), owner = createLogIdentity()
@@ -1097,7 +1102,7 @@ describe('finality a service signs', () => {
       domains: [{ ...DOMAIN, finality: notesFinality ?? by(notary.publicKeyHex, slack.notes) }] })
     const session = open(genesis, owner, clock, { host: service })
     const settled = async () => { await service.vote(genesis.logId); await session.syncWithHost() }
-    const statements = async (domain: string) => (await service.anchorsAfter(genesis.logId, domain, '')).anchors
+    const votes = async (domain: string) => (await service.pullAfter(genesis.logId, domain, '')).votes.map(v => voteOf(decodeEntry(v.entry!)))
     /** Writes a quarter of a window apart, for ten windows. */
     const busy = async (each?: () => Promise<unknown>) => {
       for (let i = 0; i < 40; i++) {
@@ -1139,7 +1144,7 @@ describe('finality a service signs', () => {
 
   for (const [name, finality] of [['others sign', (key: string) => notaryPolicy(key, { slackMs: WINDOW, intervalMs: 0 })], ['a sequencer orders', (_key: string, orders: string) => sequencerPolicy(orders, { intervalMs: 0 })]] as const) it(`seals the authority domain past writes of a domain ${name}`, async () => {
     const signer = createLogIdentity(), { clock, service, genesis, session, settled, busy } = await hosted({ authority: WINDOW, notes: WINDOW }, finality(signer.publicKeyHex, orderingKeyOf(signer).publicKeyHex))
-    const other = open(genesis, signer, clock, { host: service }), signs = async () => { await other.syncWithHost(); await other.publishAnchors(); await other.syncWithHost() }
+    const other = open(genesis, signer, clock, { host: service }), signs = async () => { await other.syncWithHost(); await other.publishVotes(); await other.syncWithHost() }
     await busy(signs)
     expect(finalTexts(session).length).toBeGreaterThanOrEqual(34)
     // One dated an hour ahead holds back no other
@@ -1238,7 +1243,7 @@ describe('finality a service signs', () => {
     await session.syncWithHost()
     expect(finalTexts(session)).toHaveLength(12)
     for (const domain of ['authority', 'notes']) {
-      const at = (await service.anchorsAfter(genesis.logId, domain, '')).anchors.map(a => a.atMs)
+      const at = (await service.pullAfter(genesis.logId, domain, '')).votes.map(v => v.authorTime)
       expect(at.every((t, i) => i === 0 || t - at[i - 1]! >= intervalMs), `${domain} ${at.join()}`).toBe(true)
       // The last seals the last write, and none follows it
       expect(at.at(-1)! - (10_000 + 12 * 1_250)).toBeLessThanOrEqual(slackMs + intervalMs)
@@ -1249,7 +1254,7 @@ describe('finality a service signs', () => {
   it('its first run on a log that others wrote to for long settles all of it and keeps a small record', async () => {
     const store = new MemoryBytesStore(), signer = createLogIdentity()
     const { clock, service, genesis, session, settled } = await hosted({ authority: WINDOW, notes: WINDOW }, notaryPolicy(signer.publicKeyHex, { slackMs: WINDOW, intervalMs: 0 }), store)
-    const other = open(genesis, signer, clock, { host: service }), signs = async () => { await other.syncWithHost(); await other.publishAnchors(); await other.syncWithHost() }
+    const other = open(genesis, signer, clock, { host: service }), signs = async () => { await other.syncWithHost(); await other.publishVotes(); await other.syncWithHost() }
     for (let i = 0; i < 40; i++) { clock.t += 2 * WINDOW; await write(session, String(i)); await session.syncWithHost(); await signs() }
     expect(finalTexts(session)).toHaveLength(0)
     clock.t += WINDOW

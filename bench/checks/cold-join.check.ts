@@ -6,7 +6,7 @@
  * measured 49.3 s from the genesis against 3.4 s from a checkpoint at 2,400 facts.
  *
  * Gated counters (`BUDGET.coldJoin.peersOnly`), per tail fact unless named otherwise: reducer calls
- * (a tail fact folds provisionally as the link brings it and again once its statement follows),
+ * (a tail fact folds provisionally as the link brings it and again once its vote follows),
  * fact signature checks (the authority's own facts aside) and checkpoint claims checked. Wall time is printed only. `BENCH_COLD_GENESIS=1` also measures the same device
  * replaying from the genesis over the link (`checkpoints: { trust: 'none' }`), printed only.
  */

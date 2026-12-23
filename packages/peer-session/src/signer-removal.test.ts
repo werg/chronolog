@@ -6,7 +6,9 @@ import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
 import { QuickJsSandbox } from '@chronolog/materializer'
 import { describe, expect, it, onTestFinished } from 'vitest'
 import { AUTHORITY_DOMAIN, LogApplicationSession, LogService, LogSession, createLog, createLogIdentity, deviceSubjectOf, sharedPolicy, type LogPrincipalIdentity, type SettlementPolicy } from './index.js'
-import { anchorStatementHash, signAnchorStatement, type AnchorStatement } from './log-anchors.js'
+import { votesDomain } from './entry-log.js'
+import type { GivenEntry } from './log-session-types.js'
+import { signedVote, voterOf, votesBy } from './votes.fixture.js'
 
 const SLACK = 1_000, T0 = 1_000_000
 const PROGRAM = 'export default { reduce(s, tx) { return { ok: true, state: (s || 0) + 1 } }, query(s) { return s } }'
@@ -35,7 +37,7 @@ async function shared(role: 'admin' | 'owner' | null, policy: (serviceKey: strin
   /** Those who are there sign, over a few windows. */
   const settle = async (...apps: readonly LogApplicationSession[]) => {
     for (let k = 0; k < 3; k++) {
-      for (const app of apps) { await app.caughtUp(); await app.session.publishAnchors(); await app.caughtUp() }
+      for (const app of apps) { await app.caughtUp(); await app.session.publishVotes(); await app.caughtUp() }
       if (signing.service) await host.vote()
       clock.t += SLACK + 50
     }
@@ -47,8 +49,8 @@ async function shared(role: 'admin' | 'owner' | null, policy: (serviceKey: strin
   const B = role === null ? A : await open(b)
   await settle(A, B)
   const statusOf = (app: LogApplicationSession, ...ids: readonly string[]) => ids.map(id => app.session.factStatus('app', id))
-  const statements = async (key: string) => (await Promise.all([AUTHORITY_DOMAIN, 'app'].map(d => host.anchorsAfter(genesis.logId, d, '', { limit: 1_000 })))).flatMap(p => p.anchors).filter(s => s.signer === key).length
-  return { service, signing, a, b, A, B, host, genesis, clock, now, open, settle, write, statusOf, statements }
+  const votes = (key: string) => [AUTHORITY_DOMAIN, 'app'].flatMap(d => votesBy(A.session, d, key)).length
+  return { service, signing, a, b, A, B, host, genesis, clock, now, open, settle, write, statusOf, votes }
 }
 
 describe('a signer removed or demoted closes what it signed for', () => {
@@ -64,18 +66,19 @@ describe('a signer removed or demoted closes what it signed for', () => {
     expect(p.statusOf(A, before, after)).toEqual(['final', 'final'])
     expect(A.session.finality(AUTHORITY_DOMAIN).finalThroughMs).toBeGreaterThan(left)
     expect(A.session.finality(AUTHORITY_DOMAIN).signers).toEqual([p.a.publicKeyHex])
-    const signed = await p.statements(p.b.publicKeyHex)
+    const signed = p.votes(p.b.publicKeyHex)
     for (let i = 0; i < 3; i++) { await p.write(A); await p.settle(A, B) }
-    expect(await p.statements(p.b.publicKeyHex)).toBe(signed)
-    expect(B.session.nextAnchorDueAt()).toBeNull()
+    expect(p.votes(p.b.publicKeyHex)).toBe(signed)
+    expect(B.session.nextVoteDueAt()).toBeNull()
   }, 60_000)
 })
 
-/** Statements `signer` signs with a program of its own: the next of its chain, listing `covers`. */
-async function signs(p: Awaited<ReturnType<typeof shared>>, signer: LogPrincipalIdentity, domain: string, atMs: number, covers: AnchorStatement['covers'] = []): Promise<AnchorStatement> {
-  const own = (await p.host.anchorsAfter(p.genesis.logId, domain, '', { limit: 1_000 })).anchors.filter(s => s.signer === signer.publicKeyHex).sort((x, y) => x.seq - y.seq).at(-1)
-  return signAnchorStatement(signer, { logId: p.genesis.logId, domain, seq: own === undefined ? 0 : own.seq + 1, prev: own === undefined ? null : anchorStatementHash(own), atMs, covers })
+/** What `signer` signs with a program of its own: the next vote after those that the first device knows, listing `list`. */
+async function signs(p: Awaited<ReturnType<typeof shared>>, signer: LogPrincipalIdentity, domain: string, atMs: number, list: readonly (readonly [string, number])[] = []) {
+  return signedVote(signer, { logId: p.genesis.logId, domain, at: atMs, after: votesBy(p.A.session, domain, signer.publicKeyHex).at(-1)?.id, list, closed: atMs - SLACK })
 }
+/** Give votes to the service, as a device does. */
+const put = (p: Awaited<ReturnType<typeof shared>>, domain: string, items: readonly GivenEntry[]) => p.host.submitEntries(p.genesis.logId, { domain: votesDomain(domain), items })
 
 describe('owners and administrators sign, and a service breaks their ties (`sharedPolicy`)', () => {
   const withService = (key: string) => sharedPolicy(key, { slackMs: SLACK, intervalMs: 0 })
@@ -92,13 +95,13 @@ describe('owners and administrators sign, and a service breaks their ties (`shar
     p.clock.t += 5
     const after = await p.write(A)
     if (how === 'against it') {
-      // Two windows late, a statement that lists neither the removal nor the writes
+      // Two windows late, a vote that lists neither the removal nor the writes
       const late = p.clock.t + 2 * SLACK
       for (const domain of [AUTHORITY_DOMAIN, 'app']) {
         const s = await signs(p, p.b, domain, late)
-        await A.session.publishAnchors()
+        await A.session.publishVotes()
         p.clock.t = late
-        await A.session.ingestAnchors([s])
+        await A.session.ingestPeerVotes(domain, [s.entry])
         p.clock.t = late - 2 * SLACK
       }
     }
@@ -178,11 +181,11 @@ describe('owners and administrators sign, and a service breaks their ties (`shar
     // One goes, and the new key signs with the other
     const alone = await p.write(A)
     for (let i = 0; i < 3; i++) {
-      await A.session.publishAnchors()
+      await A.session.publishVotes()
       await A.caughtUp()
       for (const domain of [AUTHORITY_DOMAIN, 'app']) {
         const s = await signs(p, next, domain, p.clock.t, domain === 'app' && i === 0 ? [[alone, p.clock.t - 5]] : [])
-        await p.host.putAnchors(p.genesis.logId, [s])
+        await put(p, domain, [s])
       }
       await A.caughtUp()
       p.clock.t += SLACK + 50
@@ -199,7 +202,7 @@ describe('owners and administrators sign, and a service breaks their ties (`shar
     await A.removeDevice(p.b.publicKeyHex)
     await A.caughtUp()
     p.clock.t += 2 * SLACK
-    for (const domain of [AUTHORITY_DOMAIN, 'app']) await p.host.putAnchors(p.genesis.logId, [await signs(p, p.b, domain, p.clock.t), await signs(p, p.service, domain, p.clock.t)])
+    for (const domain of [AUTHORITY_DOMAIN, 'app']) await put(p, domain, [await signs(p, p.b, domain, p.clock.t), await signs(p, p.service, domain, p.clock.t)])
     await A.caughtUp()
     expect(roleOf(A, p.b.publicKeyHex)).toBe('admin')
     expect(p.statusOf(A, settled)).toEqual(['final'])
@@ -220,28 +223,28 @@ describe('owners and administrators sign, and a service breaks their ties (`shar
     const at = p.clock.t, { id } = await A.write('t', 'add', null)
     await A.caughtUp()
     p.clock.t += 5
-    await A.session.publishAnchors()
+    await A.session.publishVotes()
     await A.caughtUp()
     const taken = await signs(p, p.service, 'app', p.clock.t, [[id, at]])
     p.clock.t += 2 * SLACK
     const left = await signs(p, p.service, 'app', p.clock.t)
-    await p.host.putAnchors(p.genesis.logId, [await signs(p, p.b, 'app', p.clock.t)])
+    await put(p, 'app', [await signs(p, p.b, 'app', p.clock.t)])
     const B = await p.open(p.b)
-    await B.session.ingestAnchors([left])
-    await A.session.ingestAnchors([taken])
+    await B.session.ingestPeerVotes('app', [left.entry])
+    await A.session.ingestPeerVotes('app', [taken.entry])
     p.clock.t += SLACK + 50
-    for (let i = 0; i < 2; i++) for (const app of [A, B]) { await app.caughtUp(); await app.session.publishAnchors(); await app.caughtUp() }
+    for (let i = 0; i < 2; i++) for (const app of [A, B]) { await app.caughtUp(); await app.session.publishVotes(); await app.caughtUp() }
     const seen = [p.statusOf(A, id), p.statusOf(B, id)]
     expect(seen).toEqual([['final'], ['refused']])
-    expect([A, B].map(app => app.session.finality('app').equivocations.length)).toEqual([0, 0])
+    expect([A, B].map(app => app.session.finality('app').forks.length)).toEqual([0, 0])
     let told = 0
-    for (const app of [A, B]) app.session.onAnchors(domains => { if (domains.includes('app')) told += 1 })
-    await A.session.ingestAnchors([left])
-    await B.session.ingestAnchors([taken])
+    for (const app of [A, B]) app.session.onVotes(domain => { if (domain === 'app') told += 1 })
+    await A.session.ingestPeerVotes('app', [left.entry])
+    await B.session.ingestPeerVotes('app', [taken.entry])
     expect(told).toBe(2)
-    expect([A, B].map(app => app.session.finality('app').equivocations.map(e => e.signer))).toEqual([[p.service.publicKeyHex], [p.service.publicKeyHex]])
+    expect([A, B].map(app => app.session.finality('app').forks.map(f => f.by))).toEqual([[voterOf(p.service.publicKeyHex)], [voterOf(p.service.publicKeyHex)]])
     p.clock.t += SLACK + 50
-    for (const app of [A, B]) { await app.caughtUp(); await app.session.publishAnchors(); await app.caughtUp() }
+    for (const app of [A, B]) { await app.caughtUp(); await app.session.publishVotes(); await app.caughtUp() }
     expect([p.statusOf(A, id), p.statusOf(B, id)]).toEqual(seen)
   }, 60_000)
 })

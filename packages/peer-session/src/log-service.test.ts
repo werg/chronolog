@@ -34,10 +34,11 @@ import {
   decodeLogWire,
   encodeLogWire,
   openLogServiceHost,
-  publishCheckpointClaim,
   signHostRequest,
   type LogServiceHost,
 } from './log-service.js'
+import { votesDomain } from './entry-log.js'
+import { rootSaidBy } from './votes.fixture.js'
 
 const notes: DomainProgram = {
   hash: 'd'.repeat(64),
@@ -653,7 +654,7 @@ describe('hosted log service', () => {
         parts: [{ kind: 'command', topic: 'app', command: 'add', input: { ref: `cas:sha256-${hash}` } }], content: [hash] }, owner.signingSeed)
       expect((await host.submitEntry(logId, { domain: 'public', publicFact })).ok).toBe(true)
       expect(await host.holdsContent(logId, [hash])).toEqual({ held: [hash] })
-      await publishCheckpointClaim(host, logId, { domain: 'public', throughMs: signed.issuedAtMs, stateRoot: hash, state: null, signer: owner, bundle: { refs: [hash], roots: [hash] } })
+      await host.publishCheckpoint(logId, await rootSaidBy(owner, { logId, domain: 'public', throughMs: signed.issuedAtMs, root: hash, bundle: { refs: [hash], roots: [hash] } }))
       const readStart = keys.length
       writes = 0
       await host.boot({ logId, reader: bootAs(owner, logId, signed.issuedAtMs) })
@@ -1314,7 +1315,7 @@ it('overlaps independent cold reads and drains a failed pull before the next req
   const store = new MemoryBytesStore(), identity = createLogIdentity()
   const { logId } = await createLog(openLogServiceHost({ identity, store }), { creator: createLogIdentity() })
   const domain = LogStoreKeys.domain(logId, 'authority')
-  const entries = domain + '/e/', anchors = domain + '/a/'
+  const entries = domain + '/e/', votes = LogStoreKeys.domain(logId, votesDomain('authority')) + '/e/'
   const active = new Set<string>(), overlaps = new Set<string>()
   let fail = false
   const scan = store.iteratePrefix.bind(store)
@@ -1324,18 +1325,18 @@ it('overlaps independent cold reads and drains a failed pull before the next req
     try {
       await Promise.resolve()
       if (fail && prefix === entries) throw Error('entry read interrupted')
-      if (fail && prefix === anchors) await new Promise(resolve => setTimeout(resolve, 5))
+      if (fail && prefix === votes) await new Promise(resolve => setTimeout(resolve, 5))
       yield* scan(prefix, options)
     } finally { active.delete(prefix) }
   }
   const host = openLogServiceHost({ identity, store })
   const page = await host.pullAfter(logId, 'authority', '')
-  expect(overlaps).toContain([entries, anchors].sort().join('|'))
+  expect(overlaps).toContain([entries, votes].sort().join('|'))
   overlaps.clear()
   const fresh = await host.boot({ logId })
-  expect(overlaps).toContain([entries, anchors].sort().join('|'))
+  expect(overlaps).toContain([entries, votes].sort().join('|'))
   expect(fresh.firstPages.authority).toMatchObject({ more: false })
-  expect(fresh.anchorCursors?.authority).toEqual(page.nextAnchors)
+  expect(fresh.voteCursors.authority).toEqual(page.nextVotes)
   expect((await host.boot({ logId, cursors: { authority: page.next } })).firstPages.authority).toBeUndefined()
   fail = true
   await expect(host.boot({ logId })).rejects.toThrow('entry read interrupted')

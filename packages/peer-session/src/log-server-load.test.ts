@@ -31,9 +31,9 @@ const PROGRAM = 'export default { reduce(state, tx) { return { ok: true, state: 
 /** Calls the page Durable Object serves in Tendriller (the relay); everything else is the Worker and R2. */
 const DO_METHODS = new Set(['relaySignalFrame'])
 /** Calls that may store facts (each such commit has the page DO push a change notice to the sockets). */
-const COMMIT_METHODS = new Set(['submitEntry', 'submitEntries', 'submitAuthorityFact', 'selfAdmit', 'publishCheckpoint', 'putAnchors', 'storeLockboxes'])
-/** Requests that serve nothing the member did itself: pulls of others' facts and anchors, plain relay reads. */
-const BACKGROUND_METHODS = new Set(['pullAfter', 'anchorsAfter', 'reconcileUnsequenced', 'entriesNamed', 'info'])
+const COMMIT_METHODS = new Set(['submitEntry', 'submitEntries', 'submitAuthorityFact', 'selfAdmit', 'publishCheckpoint', 'storeLockboxes'])
+/** Requests that serve nothing the member did itself: pulls of others' facts and votes, plain relay reads. */
+const BACKGROUND_METHODS = new Set(['pullAfter', 'reconcileUnsequenced', 'entriesNamed', 'info'])
 
 /**
  * Cloudflare Workers Paid list prices (developers.cloudflare.com, Durable Objects and Workers
@@ -271,13 +271,13 @@ async function scenario(members: number) {
     const app = apps[0]!
     let owedAt = now()
     for (let waited = 0; waited < 20 * 60_000; waited += 1_000) {
-      if (app.session.nextAnchorDueAt() !== null) owedAt = now()
+      if (app.session.nextVoteDueAt() !== null) owedAt = now()
       else if ((app.status.lastSyncAtMs ?? -Infinity) > owedAt) break
       await advance(1_000)
     }
     for (let waited = 0; waited < 2 * DEFAULT_CHECKPOINT_QUIET_MS; waited += 1_000) await advance(1_000)
     expect(await service.getLatestCheckpoint(genesis.logId, AUTHORITY_DOMAIN)).not.toBeNull()
-    expect(app.session.nextAnchorDueAt()).toBeNull()
+    expect(app.session.nextVoteDueAt()).toBeNull()
     expect(app.status.lastSyncAtMs).toBeGreaterThan(owedAt)
   }
   // Steady state: count from here

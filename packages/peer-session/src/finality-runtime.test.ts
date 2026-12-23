@@ -7,7 +7,7 @@ import { ANCHOR_QUORUM_PROGRAM, anchorQuorumProgram, STANDARD_FINALITY_JETS } fr
 import { programRef } from './program-bodies.js'
 import type { VerifierDecision } from './finality-call.js'
 import { FinalityRuntime, MAX_EVIDENCE_BYTES, verifierJet, verifierProgramsSettled, type BindingSegmentInput, type VerifierJetCall, type VerifierProgram } from './finality-runtime.js'
-import type { AnchorEvidence } from './log-anchors.js'
+import type { VoteEvidence } from './vote-decision.js'
 
 /**
  * The finality verifier runtime's guard (docs/SOVEREIGN_DOMAINS.md §3, Principle 5): an adversarial
@@ -223,11 +223,11 @@ const binding: BindingSegmentInput = {
   from: Number.NEGATIVE_INFINITY, bindingRef: 'b0', program: ANCHOR_QUORUM_PROGRAM,
   context: () => ({ quorum: 1, equivocators: null, slackMs: 10, segments: [{ from: Number.NEGATIVE_INFINITY, signers: [a] }], signersKnownThrough: Number.POSITIVE_INFINITY, selfDetermined: false }),
 }
-const evidence: AnchorEvidence[] = [
+const evidence: VoteEvidence[] = [
   { kind: 'statement', signer: a, seq: 0, atMs: 6, covers: [[id(1), 5]] },
   { kind: 'statement', signer: a, seq: 1, atMs: 100, covers: [] },
 ]
-const input = (seed: () => readonly AnchorEvidence[] = () => evidence) => ({ held: [fact(1, 5)], bindings: [binding], ceiling: Number.POSITIVE_INFINITY, seed })
+const input = (seed: () => readonly VoteEvidence[] = () => evidence) => ({ held: [fact(1, 5)], bindings: [binding], ceiling: Number.POSITIVE_INFINITY, seed })
 
 describe('the standard jets: a registry of the runtime\'s own, never the shared one', () => {
   it('lists them at construction, answers from them, audits at the configured rate and reports divergences to its hook; the process default stays as it was', () => {

@@ -7,7 +7,7 @@
  *
  * Prints one line, `READY <port> <voterKeyHex>`, once it serves. `--delay-ms` holds each answer
  * that long (a round trip to an edge, say). `GET /control/counters` answers the service's perf
- * counters; `POST /control/anchor` anchors every log it holds now.
+ * counters; `POST /control/vote` votes on every log it holds now.
  */
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http'
 import { DatabaseSync } from 'node:sqlite'
@@ -51,9 +51,9 @@ async function serve(req: IncomingMessage, res: ServerResponse): Promise<void> {
     return
   }
   if (req.url === '/control/reset') { resetPerfCounters(); res.writeHead(204).end(); return }
-  if (req.url === '/control/anchor') {
-    const anchored = await host.vote()
-    res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify({ anchored: anchored.length }))
+  if (req.url === '/control/vote') {
+    const votes = await host.vote()
+    res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify({ votes: votes.length }))
     return
   }
   const headers = new Headers()

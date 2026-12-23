@@ -173,10 +173,6 @@ describe('fact lane key ids', () => {
     expect(again.carried).toEqual([])
     expect(authorsOf(rx.expand(again.message))).toEqual([third])
     expect(encodePeerFactMessage(facts([third, self])).byteLength - encodePeerFactMessage(again.message).byteLength).toBeGreaterThan(2 * 1800)
-    // Statements name their signer by hex key: the same
-    const anchors = tx.compress({ t: 'anchors', d: 'feed', statements: [{ signer: third } as never] })
-    expect(anchors.message.t === 'anchors' && anchors.message.statements[0]!.signer).toBe(principalIdHexSync(hexToBytes(third)))
-    expect(rx.expand(anchors.message)).toMatchObject({ statements: [{ signer: third }] })
   })
 
   it('an id the link never carried is a violation, and a message that was never sent carried nothing', () => {

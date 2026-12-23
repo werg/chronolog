@@ -23,6 +23,8 @@ import { joinCommittee, type CommitteeMember } from './sequence-member.js'
 import {
   bftPolicy, crashQuorumPolicy, sequencerPolicy, signSequencerCertificate, type SequenceBatch,
 } from './settled-sequence.js'
+import { giveVotes } from './votes.fixture.js'
+import { votedOn } from './entry-log.js'
 
 /**
  * Domains of one log under different orderings and verifiers (docs/SOVEREIGN_DOMAINS.md §2, §3): each
@@ -95,7 +97,7 @@ class Mesh {
     const la = new PeerFactLink({ session: a, lane: left, peerMayRead: reads(b), selfReads: reads(a), initiator: first, signal: stop.signal, peerKey: b.identity.publicKeyHex })
     const lb = new PeerFactLink({ session: b, lane: right, peerMayRead: reads(a), selfReads: reads(b), initiator: !first, signal: stop.signal, peerKey: a.identity.publicKeyHex })
     for (const [s, link] of [[a, la], [b, lb]] as const) {
-      const off = s.onAnchors((domains, from) => { if (from !== link) for (const d of domains) link.pushAnchors(d) })
+      const off = s.onPeerFacts(({ domain, factIds, from }) => { const on = votedOn(domain); if (on !== null && from !== link) link.pushVotes(on, factIds) })
       stop.signal.addEventListener('abort', off)
     }
     la.start()
@@ -119,7 +121,7 @@ class Mesh {
     const sessions = [...new Set(this.links.flatMap(l => [l.a, l.b]))]
     for (const l of this.links) for (const d of l.a.peerDomains()) if (reads(l.a)(d.domain) && reads(l.b)(d.domain)) l.ends[l.a.identity.publicKeyHex < l.b.identity.publicKeyHex ? 0 : 1]!.reconcile(d.domain)
     await this.quiet()
-    for (const s of sessions) await s.publishAnchors()
+    for (const s of sessions) await s.publishVotes()
     await this.quiet()
     for (const s of sessions) await s.publishBatches()
     await this.quiet()
@@ -254,7 +256,7 @@ describe('a bft-qc domain in a log session', () => {
     clock.t += SLACK + 10
     const [owner] = sessions
     await reconcilePeerSessions(owner!, away)
-    await owner!.publishAnchors()
+    await owner!.publishVotes()
     await reconcilePeerSessions(owner!, away)
     await mesh.exchange()
     await mesh.run(60_000, () => finalTexts(away, 'pay').length === 6)
@@ -343,7 +345,7 @@ describe.each(['bft-qc', 'crash-quorum'] as const)('a %s domain whose batches na
     mesh.cut(sessions[last]!)
     const fresh = await open(genesis, ids[last]!, clock)
     await fresh.ingestPeerFacts(AUTHORITY_DOMAIN, facts)
-    await fresh.ingestAnchors(owner.anchorStatements(AUTHORITY_DOMAIN))
+    await giveVotes(owner, fresh)
     const checkpoint = { domain: 'pay', throughMs, stateRoot, claim }
     expect(await fresh.installCheckpoints([{ checkpoint, bundle: encodeCheckpointBundle(bundle) }])).toEqual({ installed: ['pay'], refused: [] })
     expect(finalTexts(fresh, 'pay')).toEqual([])
@@ -438,7 +440,7 @@ describe.each(['bft-qc', 'crash-quorum'] as const)('the key a private %s domain 
     owner!.setGroupKey(group, 2, key(2))
     await write(owner!, 'pay', 'two')
     clock.t += SLACK + 10
-    await owner!.publishAnchors()
+    await owner!.publishVotes()
     await reconcilePeerSessions(owner!, other!)
     const host = other!.sequenceHost('pay'), chain = host.chain(), batch = owner!.sequenceHost('pay').propose(chain) as SequenceBatch
     const verdict = (n: number) => host.validate({ ...batch, ids: [], stateBefore: { ...batch.stateBefore!, key: n } }, chain)
@@ -614,11 +616,11 @@ describe('different orderings in one log', () => {
     await reconcilePeerSessions(sequencer!, late)
     for (const d of DOMAINS) expect([finalTexts(late, d), live(late, d), late.finality(d).sequence?.head]).toEqual([finalTexts(owner!, d), live(owner!, d), owner!.finality(d).sequence?.head])
     await quick.ingestPeerFacts(AUTHORITY_DOMAIN, facts)
-    await quick.ingestAnchors(owner!.anchorStatements(AUTHORITY_DOMAIN))
+    await giveVotes(owner!, quick)
     // Every window closes first, so that a cut is there
     clock.t += 61_000
     await mesh.exchange()
-    await quick.ingestAnchors(owner!.anchorStatements(AUTHORITY_DOMAIN))
+    await giveVotes(owner!, quick)
     const bundles = []
     for (const domain of ['notes', 'seq']) {
       const bundle = (await owner!.exportCheckpoint(domain))!
@@ -673,7 +675,7 @@ describe('a private domain one member orders, beside a public committee', () => 
     clock.t += 10
     expect(await owner!.submitAuthority([{ relation: 'domain_finality', domain: 'secret', verifier: finalityBinding(sequencerPolicy(orderingKeyOf(ids[1]!).publicKeyHex, { ...TIMING, windowMs: TIMING.windowMs + 1 })) }])).toMatchObject({ ok: true })
     clock.t += SLACK + 10
-    await owner!.publishAnchors()
+    await owner!.publishVotes()
     await reconcilePeerSessions(owner!, blind)
     expect(blind.finality('secret').sequence!.waiting).toEqual({ kind: 'key' })
     expect(await blind.publishBatches()).toEqual([])

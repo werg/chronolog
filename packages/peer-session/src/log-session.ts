@@ -11005,6 +11005,7 @@ export class LogSession {
         ? await this.#obtainGroupKey(label, epoch).catch((err: unknown) => { throwHostFault(err); return null }) : null),
       newestKey: label => this.getGroupKey(label),
       isFuture: (domain, atMs) => this.#isFuture(on(domain), atMs),
+      precheck: checks => this.#prewarm(checks, 'ingest'),
       keep: row => { this.#store?.putVote(on(row.domain), row) },
       drop: row => { this.#store?.deleteVote(on(row.domain), row) },
       stored: async () => { await this.#store?.flush() },

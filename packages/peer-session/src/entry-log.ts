@@ -10,8 +10,8 @@
 import { bytesToHex, equalBytes, hexToBytes, throwHostFault } from '@chronolog/canonical'
 import { decryptEpochPayload, encryptEpochPayload } from '@chronolog/crypto'
 import {
-  authorId, copyBySealing, decodeAnyEntry, decodeEntry, encodeEntry, encodeSentEntry, entryCopy, entryId, entryRoot, readContents, sealEntries, sealHolds, sealingDigest,
-  type Entry, type EntryHead, type EntryPart, type EntrySealing, type FactLabel, type SentEntry,
+  authorId, copyBySealing, decodeAnyEntry, decodeEntry, encodeEntry, encodeSentEntry, entryCopy, entryId, entryRoot, entrySignatureCheck, PREWARM_MIN_CHECKS, readContents, sealEntries, sealHolds, sealingDigest,
+  type Entry, type EntryHead, type EntryPart, type EntrySealing, type FactLabel, type SentEntry, type SignatureCheck,
 } from '@chronolog/kernel'
 import { domainLabel } from './domain-records.js'
 import type { DomainRecord, GivenEntry, StoredLogEntry, SubmitEntryResult } from './log-session-types.js'
@@ -92,6 +92,8 @@ export interface EntryLogHost {
   newestKey(label: FactLabel): { readonly epoch: number; readonly key: Uint8Array } | null
   /** Dated further ahead than this device takes entries: it waits. */
   isFuture(domain: string, atMs: number): boolean
+  /** Have these signatures checked elsewhere first where that is quicker: the checks here then find the answer. */
+  precheck(checks: readonly SignatureCheck[]): Promise<void>
   keep(row: KeptEntry): void
   drop(row: StoredLogEntry): void
   /** Resolves once everything kept so far is durable. */
@@ -162,11 +164,19 @@ export class EntryLogs {
     const record = this.#host.record(domain), held = this.#of(domain), accepted: string[] = [], added: string[] = [], readable: LogEntry[] = []
     const keyOf = this.#keysOf(record, source !== 'store')
     let rejected = 0
+    const rows: (ReturnType<typeof entryRow> & { readonly one: KeptEntry; readonly stored: boolean })[] = [], checks: SignatureCheck[] = []
+    for (const one of given) {
+      try {
+        const read = entryRow(this.#host.logId, record, one.entry!), { row, outer } = read, stored = source === 'store' && one.unchecked !== true
+        rows.push({ ...read, one, stored })
+        const key = stored || held.has(row.factId) ? null : this.#host.keyOf(domain, outer.entry.head.by), check = key === null ? null : entrySignatureCheck(outer.entry.seal, outer.copy, key)
+        if (check !== null) checks.push({ mldsa: check })
+      } catch (err) { throwHostFault(err); rejected++ }
+    }
+    if (checks.length >= PREWARM_MIN_CHECKS) await this.#host.precheck(checks)
     try {
-      for (const one of given) {
-        let row: StoredLogEntry, outer: OuterEntry
-        try { ({ row, outer } = entryRow(this.#host.logId, record, one.entry!)) } catch (err) { throwHostFault(err); rejected++; continue }
-        const { factId: copy } = row, stored = source === 'store' && one.unchecked !== true, leave = () => { if (source === 'store' || one.unchecked === true) this.#leave(row) }, unsent = one.unsent === true ? { unsent: true as const } : {}
+      for (const { row, outer, one, stored } of rows) {
+        const { factId: copy } = row, leave = () => { if (source === 'store' || one.unchecked === true) this.#leave(row) }, unsent = one.unsent === true ? { unsent: true as const } : {}
         if (held.has(copy)) { accepted.push(copy); continue }
         if (!stored) {
           const key = this.#host.keyOf(domain, outer.entry.head.by)

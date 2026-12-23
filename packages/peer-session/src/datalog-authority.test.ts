@@ -1,6 +1,5 @@
 import { createHash } from 'node:crypto'
 import { evaluateLogAuthority } from './log-entries.js'
-import { signCheckpointClaim, verifyCheckpointClaim } from './log-signatures.js'
 import { describe, expect, it } from 'vitest'
 import {
   ANYONE,
@@ -1026,25 +1025,6 @@ describe('host actions need signed facts or signed requests', () => {
     await expect(host.deleteLog(req(writer, 'delete_log', {}))).rejects.toThrow(/govern/u)
     await expect(host.deleteLog(req(outsider, 'delete_log', {}))).rejects.toThrow(/govern/u)
     expect((await host.deleteLog(req(owner, 'delete_log', {}))).deletedLogId).toBe(genesis.logId)
-  })
-
-  it('accepts checkpoint claims from holders of anchor on the domain, at their signed cut', async () => {
-    const host = new LogService()
-    const owner = createLogIdentity()
-    const writer = createLogIdentity()
-    const outsider = createLogIdentity()
-    const genesis = await createLog(host, { creator: owner })
-    await admitPrincipal(host, genesis.logId, { admitter: owner, principalHex: writer.publicKeyHex, role: 'writer' })
-    const { nowMs: throughMs } = host.info()
-    const cut = { logId: genesis.logId, domain: 'public', throughMs, stateRoot: 'e'.repeat(64) }
-    const checkpoint = (signer: LogPrincipalIdentity) => ({ domain: cut.domain, throughMs, stateRoot: cut.stateRoot, state: null, claim: signCheckpointClaim(signer, cut) })
-    for (const signer of [writer, outsider]) {
-      await expect(host.publishCheckpoint(genesis.logId, checkpoint(signer))).rejects.toThrow(/UNAUTHORIZED/u)
-    }
-    await expect(host.publishCheckpoint(genesis.logId, { ...checkpoint(owner), stateRoot: 'f'.repeat(64) })).rejects.toThrow(/CLAIM_INVALID/u)
-    const cp = await host.publishCheckpoint(genesis.logId, checkpoint(owner))
-    expect(cp.claim.signer).toEqual(owner.publicKey)
-    expect(verifyCheckpointClaim(cp.claim)).toBe(true)
   })
 })
 

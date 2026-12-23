@@ -91,7 +91,7 @@ describe('a sequenced domain over a faulty network', () => {
         await p.session.syncWithHost()
         p.session.setOnline(false)
       }
-      for (const p of cluster.peers.values()) if (!p.crashed) { await p.session.publishAnchors(); await p.session.publishBatches() }
+      for (const p of cluster.peers.values()) if (!p.crashed) { await p.session.publishVotes(); await p.session.publishBatches() }
       for (const a of ids) for (const b of ids) if (a !== b && rng.chance(0.5)) await cluster.gossip(a, b)
       await cluster.stepNetwork()
       check()
@@ -100,7 +100,7 @@ describe('a sequenced domain over a faulty network', () => {
     for (let i = 0; i < 6; i++) {
       await cluster.healAndConverge(1)
       cluster.advanceTime(WINDOW / 2)
-      for (const p of cluster.peers.values()) { await p.session.publishAnchors(); await p.session.publishBatches() }
+      for (const p of cluster.peers.values()) { await p.session.publishVotes(); await p.session.publishBatches() }
       check()
     }
     await cluster.healAndConverge()
