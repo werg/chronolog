@@ -1,0 +1,124 @@
+// A device whose page is still in the owner's checkpoint, and a connection that drops when a
+// program first reads one of its topics: the write waits, the rest of the page works, and the
+// device ends in the state every other one has.
+import { QuickJsSandbox } from '@chronolog/materializer'
+import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
+import { describe, expect, it, vi } from 'vitest'
+import { notaryPolicy } from './log-anchors.js'
+import { LogApplicationSession } from './log-application.js'
+import { LogService, LogSession, createLog, createLogIdentity } from './log-session.js'
+import { createSourceReducerHost } from './test-reducer-host.js'
+
+/** Keeps what it is given; a write that names a topic also counts what that topic holds. */
+const NOTES = `
+export default {
+  reduce(state, tx, ctx) {
+    const items = state && state.items ? state.items : [];
+    let counted = null;
+    if (tx.payload.count) {
+      if (tx.payload.careful) { try { counted = ctx.topic(tx.payload.count).items.length; } catch (e) { counted = 'nothing'; } }
+      else counted = ctx.topic(tx.payload.count).items.length;
+    }
+    return { ok: true, state: { items: [...items, { text: tx.payload.text, counted }] } };
+  },
+  query(state) { return state; },
+};
+`
+const SLACK = 1_000
+
+async function page(onTestFinished: (done: () => unknown) => void) {
+  const service = createLogIdentity(), owner = createLogIdentity()
+  const clock = { ms: 1_700_000_000_000 }
+  const now = () => clock.ms
+  const host = new LogService({ identity: service, store: new MemoryBytesStore(), now, autoAnchor: false })
+  const genesis = await createLog(host, {
+    creator: owner, finality: notaryPolicy(service.publicKeyHex, { slackMs: SLACK, intervalMs: 0 }),
+    domains: [{ domain: 'app', isDefaultDomain: true, topics: ['notes', 'large', 'small'] }],
+  })
+  const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
+  const setup = new LogSession({ logId: genesis.logId, identity: owner, host, domains: genesis.domains, modules: { cas, sandbox: new QuickJsSandbox() }, now })
+  await setup.bootFromHost()
+  const module = `cas:sha256-${await cas.put(new TextEncoder().encode(NOTES), [], 'public')}`
+  for (const topic of ['notes', 'large', 'small']) expect((await setup.bindTopic({ domain: 'app', topic, module, initialState: { items: [] } })).ok).toBe(true)
+  const reducerHost = createSourceReducerHost({ maxWorkers: 1 })
+  onTestFinished(() => reducerHost.close())
+  const open = async (store = new MemoryBytesStore()) => {
+    const app = await LogApplicationSession.open({
+      genesis, identity: owner, host, store, reducerHost, syncIntervalMs: 200, prefetch: false, checkpoints: { publishEvery: 0 },
+      residentTopics: [], topicAffinity: { mode: 'focused', always: ['notes', 'small'] }, now,
+    })
+    onTestFinished(() => app.close())
+    await app.caughtUp()
+    return app
+  }
+  const settle = async (...apps: readonly LogApplicationSession[]) => {
+    for (const app of apps) await app.caughtUp()
+    await host.anchor()
+    clock.ms += SLACK + 5_000
+    await host.anchor()
+    for (const app of apps) { await app.caughtUp(); await app.caughtUp() }
+  }
+  return { host, open, settle }
+}
+
+interface Notes { readonly items: readonly { readonly text: string; readonly counted: number | string | null }[] }
+
+describe('a topic that is loaded when a program first reads it', () => {
+  for (const careful of [false, true]) it(`a write that needs it waits for the connection, the rest of the page goes on, and every device ends alike (${careful ? 'the program catches' : 'the program does not catch'})`, async context => {
+    const { host, open, settle } = await page(done => { context.onTestFinished(async () => { await done() }) })
+    const add = async (app: LogApplicationSession, topic: string, input: Record<string, unknown>) => app.submit({ updates: [{ topic, command: 'add', input }] })
+    const texts = async (app: LogApplicationSession, topic: string) => (await app.query<Notes>(topic, null)).items.map(i => i.text.slice(0, 20))
+    const root = (app: LogApplicationSession) => app.session.getEngine('app').computeStateRoot()
+
+    const desk = await open()
+    await (await add(desk, 'large', { text: 'x'.repeat(20 * 1024) })).materialized()
+    await (await add(desk, 'notes', { text: 'first' })).materialized()
+    await settle(desk)
+    const lost = (await desk.session.exportCheckpoint('app'))!.header.topicPages!['large']!.ref.slice('cas:sha256-'.length)
+    await desk.publishCheckpoint('app')
+
+    // From here the large topic cannot be fetched
+    const fetch = host.getContent.bind(host)
+    let down = true, asked = 0
+    const spy = vi.spyOn(host, 'getContent').mockImplementation(async (logId, hashes, options) => {
+      if (down && hashes.includes(lost)) { asked++; throw new Error('CONNECTION_LOST') }
+      return fetch(logId, hashes, options)
+    })
+    context.onTestFinished(() => spy.mockRestore())
+    const store = new MemoryBytesStore()
+    const phone = await open(store)
+    expect(phone.session.checkpointBaseOf('app')).toBeDefined()
+
+    const write = await add(phone, 'notes', { text: 'second', count: 'large', careful })
+    let outcome: string | undefined
+    const written = write.materialized().then(o => { outcome = o.outcome })
+    await vi.waitFor(() => { expect(phone.session.interruptedFolds.get('app')?.reason).toBe('host-fault') }, { timeout: 10_000 })
+    // What is there can be read and written, and the waiting write is no refusal
+    await add(phone, 'small', { text: 'a small one' })
+    await vi.waitFor(async () => { expect(await texts(phone, 'small')).toEqual(['a small one']) }, { timeout: 10_000 })
+    expect(await texts(phone, 'notes')).toEqual(['first'])
+    expect(outcome).toBeUndefined()
+    // It signs nothing while it lacks what the state rests on
+    await settle(desk)
+    await phone.sync()
+    expect(await phone.publishCheckpoint('app')).toEqual([])
+    expect(asked).toBeGreaterThan(1)
+
+    // Back again: it goes on by itself
+    down = false
+    await written
+    expect(outcome).toBe('accepted')
+    expect((await phone.query<Notes>('notes', null)).items).toEqual([{ text: 'first', counted: null }, { text: 'second', counted: 1 }])
+    await settle(desk, phone)
+    expect(root(phone)).toBe(root(desk))
+
+    // And what it keeps and signs is what the others have
+    await phone.close()
+    const reopened = await open(store)
+    expect(root(reopened)).toBe(root(desk))
+    const [published] = await reopened.publishCheckpoint('app')
+    const fresh = await open()
+    expect(fresh.session.checkpointBaseOf('app')?.throughMs).toBe(published!.throughMs)
+    expect(root(fresh)).toBe(root(desk))
+  }, 60_000)
+})

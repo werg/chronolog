@@ -841,21 +841,27 @@ describe('an idle owner device publishes the checkpoint it owes once its facts t
 
   it('publishes what the interval held back once it ends, with no write or notice then', async () => {
     const { owner, service, genesis, host, listeners, slackMs } = await pushedNotesLog()
-    const app = await LogApplicationSession.open({ genesis, identity: owner, host, store: new MemoryBytesStore(), syncIntervalMs: 60_000, checkpoints: { publishEvery: 2, minIntervalMs: 4_000 } })
+    const minIntervalMs = 6_000, publishedAt: number[] = []
+    const publish = service.publishCheckpoint.bind(service)
+    vi.spyOn(service, 'publishCheckpoint').mockImplementation(async (logId, claim, ...rest) => {
+      const answer = await publish(logId, claim, ...rest)
+      if (claim.domain === 'notes') publishedAt.push(Date.now())
+      return answer
+    })
+    const app = await LogApplicationSession.open({ genesis, identity: owner, host, store: new MemoryBytesStore(), syncIntervalMs: 60_000, checkpoints: { publishEvery: 2, minIntervalMs } })
     try {
       await app.sync()
       await expect.poll(() => listeners.size).toBe(1)
-      const latest = async () => (await service.getLatestCheckpoint(genesis.logId, 'notes'))?.throughMs ?? null
       for (let i = 0; i < 2; i++) await (await app.write('notes', 'add', { i })).materialized()
-      await expect.poll(latest, { timeout: 4 * slackMs + 6_000, interval: 250 }).not.toBeNull()
-      const first = (await latest())!
-      expect(app.checkpointedCount('notes')).toBe(2)
+      await expect.poll(() => publishedAt.length, { timeout: 4 * slackMs + 6_000, interval: 50 }).toBe(1)
+      // One write or both: the authority's checkpoint asks for this one as soon as anything is final
+      const covered = app.checkpointedCount('notes')
       // Two more turn final inside the interval: held back, and nothing comes after them
       for (let i = 2; i < 4; i++) await (await app.write('notes', 'add', { i })).materialized()
-      await expect.poll(() => app.session.finality('notes').finalCount, { timeout: 4 * slackMs + 6_000, interval: 250 }).toBe(4)
-      expect(await latest()).toBe(first)
-      await vi.waitFor(async () => expect(await latest()).toBeGreaterThan(first), { timeout: 10_000, interval: 250 })
-      expect(app.checkpointedCount('notes')).toBe(4)
+      await expect.poll(() => app.session.finality('notes').finalCount, { timeout: 4 * slackMs + 6_000, interval: 50 }).toBe(4)
+      await expect.poll(() => publishedAt.length, { timeout: minIntervalMs + 10_000, interval: 50 }).toBe(2)
+      expect(publishedAt[1]! - publishedAt[0]!).toBeGreaterThanOrEqual(minIntervalMs - 100)
+      expect(app.checkpointedCount('notes') - covered).toBeGreaterThanOrEqual(2)
     } finally { await app.close() }
   }, 40_000)
 })
