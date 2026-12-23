@@ -160,6 +160,9 @@ export { reconcilePeerSessions, PeerFactLink, decodePeerFactMessage, encodePeerF
 export * from './log-branch.js'
 export * from './log-sql-branch.js'
 export * from './log-recovery.js'
+export * from './log-entrance.js'
+export { seatSecretsIn } from './seat-secrets.js'
+export { standingOf, type LogStanding, type StandingGuard, type StandingRecovery } from './authority-standing.js'
 export {
   createSessionEffects,
   readSessionEffects,

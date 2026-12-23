@@ -9,7 +9,7 @@ import { acceptLogCallReceipts, connectLogService, createLogServiceHandler, edge
 import { decodeLogWire, encodeLogWire } from './log-wire.js'
 
 async function openLog() {
-  const host = openLogServiceHost({ identity: createLogIdentity(), store: new MemoryBytesStore() })
+  const host = openLogServiceHost({ origins: ['https://svc.test'], identity: createLogIdentity(), store: new MemoryBytesStore() })
   const owner = createLogIdentity()
   const genesis = await createLog(host.service, {
     creator: owner,

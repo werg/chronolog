@@ -91,6 +91,9 @@ export class ContentBrokenError extends Error {
     this.name = 'ContentBrokenError'
   }
 }
+/** The hash that names the content: what a log's service stores it under. */
+export const contentRootOf = (ref: BlobReference): string => isPrivateContentReference(ref) ? ref.id : ref.hash
+
 export function isPrivateContentReference(value: unknown): value is ContentReference {
   return value !== null && typeof value === 'object' && (value as { profile?: unknown }).profile === 'authored-content-v1'
 }

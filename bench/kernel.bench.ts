@@ -621,6 +621,7 @@ async function benchBootCatchupAndNegentropy() {
   const storedLb = await host.storeLockboxes(
     genesis.logId,
     signHostRequest({
+      to: host.address,
       action: 'store_lockboxes',
       logId: genesis.logId,
       body: { lockboxes: [bobBox] },

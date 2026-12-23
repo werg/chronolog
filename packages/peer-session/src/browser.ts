@@ -1,4 +1,5 @@
 export * from './live-view.js'
+export * from './picture.js'
 export * from './view-store.js'
 export * from './event-forwarder.js'
 export * from './tools.js'
@@ -17,8 +18,9 @@ export {
   persistentStorageState,
   wipeBrowserProfile,
   browserProfileDatabases,
-  createIndexedDbSnapshotStorage,
+  profilePictures,
   type ProfileViewStorage,
+  type PictureStore,
 } from './browser-profile.js'
 
 export {

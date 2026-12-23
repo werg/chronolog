@@ -75,6 +75,8 @@ import type { BootRequest, BootResponse, LogPrincipalIdentity } from './log-sess
 import { LogAuthorityView } from './log-authority-view.js'
 import { createGuardians, openRecoveryShare, rebuildRecoveryKeyring, sealRecoveryShare } from './log-recovery.js'
 import type { DomainProgram } from '@chronolog/kernel'
+import { recoveryOf, type StandingRecovery } from './authority-standing.js'
+import { keptLockbox } from './log-testing.js'
 
 const LOG = 'f'.repeat(64)
 /** A key group (its name is 64 hex characters, or `default`). */
@@ -718,7 +720,7 @@ describe('host intake of encrypted envelopes', () => {
       encryptedEnvelope: { ...own, author: writer.publicKey },
     })
     expect(spoofed.ok).toBe(false)
-    if (!spoofed.ok) expect(spoofed.code).toBe('INVALID_SIGNATURE')
+    if (!spoofed.ok) expect(spoofed).toMatchObject({ code: 'UNAUTHORIZED', reason: 'not on this log' })
 
     const honest = await encryptFactForGroup({ fact: factBy(writer), authorSigningSeed: writer.signingSeed, groupKey, epoch: 1 })
     expect((await host.submitEntry(genesis.logId, { domain: 'private', encryptedEnvelope: honest })).ok).toBe(true)
@@ -733,7 +735,7 @@ describe('host intake of encrypted envelopes', () => {
     const stranger = createPseudonym()
     const unlisted = await host.submitEntry(genesis.logId, { domain: 'private', encryptedEnvelope: await hiddenAs(stranger.seed) })
     expect(unlisted.ok).toBe(false)
-    if (!unlisted.ok) expect(unlisted.code).toBe('INVALID_SIGNATURE')
+    if (!unlisted.ok) expect(unlisted).toMatchObject({ code: 'UNAUTHORIZED', reason: 'not on this log' })
     // Claiming a listed pseudonym without its seed fails the tag
     const own = await hiddenAs(stranger.seed)
     const claimed = await host.submitEntry(genesis.logId, {
@@ -849,7 +851,7 @@ describe('host actions need signed facts or signed requests', () => {
         recipientWrapPublicKey: recipient.wrapPublicKey,
       })
     const req = <B>(signer: LogPrincipalIdentity, action: HostRequestAction, body: B, logId = genesis.logId) =>
-      signHostRequest({ action, logId, body, issuedAtMs: Date.now(), signer })
+      signHostRequest({ to: host.address, action, logId, body, issuedAtMs: Date.now(), signer })
     return { host, clock, owner, writer, outsider, group, key1, genesis, box, req }
   }
 
@@ -867,30 +869,30 @@ describe('host actions need signed facts or signed requests', () => {
     const replacement = await box(writer)
     const other = await box(owner)
     expect(await host.storeLockboxes(genesis.logId, req(owner, 'store_lockboxes', { lockboxes: [replacement, other, other] }))).toEqual({ ok: true, present: [0, 2] })
-    expect(await host.fetchLockbox(genesis.logId, group, 1, writer.id)).toEqual(good)
-    expect(await host.fetchLockbox(genesis.logId, group, 1, owner.id)).toEqual(other)
+    expect(await keptLockbox(host, genesis.logId, group, 1, writer.id, writer)).toEqual(good)
+    expect(await keptLockbox(host, genesis.logId, group, 1, owner.id, owner)).toEqual(other)
   })
 
   it('refuses requests issued too far from the service clock, so a replay cannot outlive its nonce', async () => {
     const { host, clock, owner, writer, genesis, box } = await teamLog()
     const good = await box(writer)
     const at = (issuedAtMs: number) =>
-      signHostRequest({ action: 'store_lockboxes', logId: genesis.logId, body: { lockboxes: [good] }, issuedAtMs, signer: owner })
-    expect(await host.storeLockboxes(genesis.logId, at(clock.ms - REQUEST_FRESHNESS_MS - 1))).toEqual({ ok: false, reason: 'REQUEST_STALE' })
-    expect(await host.storeLockboxes(genesis.logId, at(clock.ms + REQUEST_FRESHNESS_MS + 1))).toEqual({ ok: false, reason: 'REQUEST_STALE' })
+      signHostRequest({ to: host.address, action: 'store_lockboxes', logId: genesis.logId, body: { lockboxes: [good] }, issuedAtMs, signer: owner })
+    expect(await host.storeLockboxes(genesis.logId, at(clock.ms - REQUEST_FRESHNESS_MS - 1))).toEqual({ ok: false, reason: `REQUEST_STALE:${clock.ms}` })
+    expect(await host.storeLockboxes(genesis.logId, at(clock.ms + REQUEST_FRESHNESS_MS + 1))).toEqual({ ok: false, reason: `REQUEST_STALE:${clock.ms}` })
     const request = at(clock.ms)
     expect((await host.storeLockboxes(genesis.logId, request)).ok).toBe(true)
     // Once its nonce is forgotten, the request is already stale
     clock.ms += REQUEST_FRESHNESS_MS + 1
-    expect(await host.storeLockboxes(genesis.logId, request)).toEqual({ ok: false, reason: 'REQUEST_STALE' })
+    expect(await host.storeLockboxes(genesis.logId, request)).toEqual({ ok: false, reason: `REQUEST_STALE:${clock.ms}` })
   })
 
-  it('accepts a signed boot once, and only while fresh', async () => {
+  it('accepts a signed boot only while fresh', async () => {
     const { host, clock, writer, genesis } = await teamLog()
-    const bootAs = (issuedAtMs: number) => signHostRequest({ action: 'boot', logId: genesis.logId, body: null, issuedAtMs, signer: writer })
+    const bootAs = (issuedAtMs: number) => signHostRequest({ to: host.address, action: 'read', logId: genesis.logId, body: null, issuedAtMs, signer: writer })
     const proof = bootAs(clock.ms)
     expect((await host.boot({ logId: genesis.logId, reader: proof })).authenticated).toBe(true)
-    await expect(host.boot({ logId: genesis.logId, reader: proof })).rejects.toThrow('REQUEST_REPLAYED')
+    expect((await host.boot({ logId: genesis.logId, reader: proof })).authenticated).toBe(true)
     const old = bootAs(clock.ms - REQUEST_FRESHNESS_MS - 1)
     await expect(host.boot({ logId: genesis.logId, reader: old })).rejects.toThrow('REQUEST_STALE')
   })
@@ -963,7 +965,7 @@ describe('host actions need signed facts or signed requests', () => {
   })
 
   it('rotates groups only through couriers of the group', async () => {
-    const { host, owner, writer, group, genesis, box } = await teamLog()
+    const { host, owner, writer, group, genesis, box, req } = await teamLog()
     const key2 = generateEpochKey()
     const boxes = [await box(owner, key2, 2), await box(writer, key2, 2)]
     // A writer reads the group but carries no keys (courier)
@@ -971,8 +973,8 @@ describe('host actions need signed facts or signed requests', () => {
       rotateGroupEpoch(host, genesis.logId, { rotator: writer, next: groupEpoch(group, key2, 2), newLockboxes: boxes }),
     ).rejects.toThrow(/AUTHORITY_UNAUTHORIZED/u)
     const rot = await rotateGroupEpoch(host, genesis.logId, { rotator: owner, next: groupEpoch(group, key2, 2), newLockboxes: boxes })
-    expect(rot.minWriteEpoch).toBe(2)
-    expect(await host.getGroupEpochInfo(genesis.logId, group)).toEqual({ currentEpoch: 2, minWriteEpoch: 2 })
+    expect(rot.authorityTimeMs).toBeGreaterThan(0)
+    expect((await host.standing(genesis.logId, req(writer, 'standing', {}))).epochs).toEqual({ [group]: { currentEpoch: 2, minWriteEpoch: 2 } })
   })
 
   it('needs bind to publish exports or declare imports, read to relay an import, govern to delete', async () => {
@@ -1038,7 +1040,7 @@ describe('host actions need signed facts or signed requests', () => {
     const genesis = await createLog(host, { creator: owner })
     await admitPrincipal(host, genesis.logId, { admitter: owner, principalHex: writer.id, role: 'writer' })
     const { nowMs: throughMs } = host.info()
-    const cut = { logId: genesis.logId, domain: 'public', throughMs, stateRoot: 'e'.repeat(64) }
+    const cut = { logId: genesis.logId, domain: 'public', throughMs, stateRoot: 'e'.repeat(64), picture: null }
     const checkpoint = (signer: LogPrincipalIdentity) => ({ domain: cut.domain, throughMs, stateRoot: cut.stateRoot, state: null, claim: signCheckpointClaim(signer, cut) })
     for (const signer of [writer, outsider]) {
       await expect(host.publishCheckpoint(genesis.logId, checkpoint(signer))).rejects.toThrow(/UNAUTHORIZED/u)
@@ -1959,7 +1961,7 @@ describe('guardian recovery', () => {
     return s.submit(guardianKeys[i]!, [{ relation: 'recovery_share', principalHex: device.id, sealedShare }], timeMs)
   }
   const rebuildFor = (s: ReturnType<typeof setup>) => (device: LogPrincipalIdentity) =>
-    rebuildRecoveryKeyring({ logId: LOG, guardians: s.regs().guardians!, shares: s.regs().recoveryRequests.get(device.id)?.shares ?? {}, recipient: device })
+    rebuildRecoveryKeyring({ logId: LOG, recovery: recoveryOf(s.regs(), device.id) ?? { ...s.regs().guardians!, shares: [] }, recipient: device })
   async function withGuardians(options: { readonly delayMs?: number; readonly threshold?: number } = {}) {
     const s = setup()
     const config = await createGuardians({
@@ -2057,13 +2059,14 @@ describe('guardian recovery', () => {
     // Threshold guardians colluding off-log rebuild the secret: the log still wants threshold on-log shares
     const offLog = await (async () => {
       const g = s.regs().guardians!
-      const shares: Record<string, { encapsulatedKeyHex: string; ciphertextHex: string }> = {}
+      const shares: StandingRecovery['shares'][number][] = []
       for (const i of [0, 1]) {
         const mine = g.guardians.find(x => x.principalHex === guardianKeys[i]!.id)!
         const share = await openRecoveryShare({ logId: LOG, keyringHex: g.keyringHex, shareIndex: mine.shareIndex, sealed: mine.sealedShare, recipient: guardianKeys[i]! })
-        shares[mine.principalHex] = await sealRecoveryShare({ logId: LOG, keyringHex: g.keyringHex, shareIndex: mine.shareIndex, share, recipientHex: device.publicKeyHex, recipientWrapPublicKey: device.wrapPublicKey })
+        shares.push({ shareIndex: mine.shareIndex, shareCommitment: mine.shareCommitment,
+          sealed: await sealRecoveryShare({ logId: LOG, keyringHex: g.keyringHex, shareIndex: mine.shareIndex, share, recipientHex: device.publicKeyHex, recipientWrapPublicKey: device.wrapPublicKey }) })
       }
-      return rebuildRecoveryKeyring({ logId: LOG, guardians: g, shares, recipient: device })
+      return rebuildRecoveryKeyring({ logId: LOG, recovery: { ...g, shares }, recipient: device })
     })()
     expect(s.submit(offLog, [{ relation: 'recover', principalHex: device.id }])).toMatchObject({ ok: false, code: 'AUTHORITY_RECOVERY_BELOW_THRESHOLD' })
   })

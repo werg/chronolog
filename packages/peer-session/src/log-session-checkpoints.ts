@@ -1,13 +1,14 @@
 import { domainLabel } from './domain-records.js'
 import { bytesToHex, perfTimeAsync } from '@chronolog/canonical'
-import { checkRoot } from '@chronolog/state-tree/path-check'
-import { type LogSigners, rootNamed, type ShownStep, signersOf, walkSteps } from './signed-root.js'
+import { checkRoot, type RootAnswer } from '@chronolog/state-tree/path-check'
+import { laterSigners, type LogSigners, rootNamed, type ShownStep, signersOf, walkSteps } from './signed-root.js'
 import type { DomainDecisions } from './log-anchors.js'
+import type { PictureQuestion } from './picture.js'
 import type { DomainFoldEngine, SignedFact } from '@chronolog/kernel'
 import type { StateRef } from './domain-tree.js'
 import { type LogRows, NO_LOG_ROWS } from './log-rows.js'
 import type { DomainStates } from './log-session-states.js'
-import { decodeStateNode } from '@chronolog/materializer'
+import { decodeStateNode } from '@chronolog/materializer/state-node'
 import { contentResourceHashes, decodeCasNode, encodeCasNode, hashCasNode } from '@chronolog/records'
 import { factsNamedIn, AUTHORITY_DOMAIN, AuthorityRegisters, capable, type BindRegister } from './datalog-authority.js'
 import { authorityGenesisOf } from './log-session-genesis.js'
@@ -17,7 +18,7 @@ import { bindingDerivations, type ModulePrograms } from './log-programs.js'
 import { loadAfter, type LogSessionStore } from './log-session-store.js'
 import type { BootCheckpoint, DomainRecord, DomainLogGenesis } from './log-session-types.js'
 import {
-  baseOf, checkpointBaseRecord, type CheckpointHints, type EarlierVotes, decodeCheckpointBundle, type FirstQuery, type FirstReads, FIRST_PARTS_BYTES, type LogBase, type LogCheckpointBase, type LogCheckpointBundle, PROGRAMS_BYTES,
+  baseOf, checkpointBaseRecord, type CheckpointHints, type EarlierVotes, decodeCheckpointBundle, type FirstReads, FIRST_PARTS_BYTES, type LogBase, type LogCheckpointBase, type LogCheckpointBundle, PROGRAMS_BYTES,
 } from './log-session-checkpoint-format.js'
 import type { AuthorityRoots } from './authority-roots.js'
 import type { Since } from './sequence-runtime.js'
@@ -78,7 +79,7 @@ export interface LogSessionCheckpointsAccess {
   /** The votes dated up to `throughMs` that whoever starts there still needs. */
   votesBefore(domain: string, throughMs: number): EarlierVotes
   /** Runs a page's first queries on a state as a new device does (`LogSession`). */
-  askFirst(domain: string, ref: StateRef, atMs: number, queries: readonly FirstQuery[]): Promise<FirstReads>
+  askFirst(domain: string, ref: StateRef, at: { readonly positionMs: number; readonly throughMs: number }, queries: readonly PictureQuestion[]): Promise<FirstReads>
   /** Load the authority's history where it starts here after `fromMs` or after a domain (`LogSession`). */
   coverAuthority(fromMs: number): Promise<void>
   /** Settles once the authority's pulls under way have ended. */
@@ -93,7 +94,7 @@ export function standingAt(view: LogAuthorityView, domain: string, throughMs: nu
 }
 
 /** Export the final fold at the domain's final cut (the authority's at `atMostMs`, when that is earlier). */
-export async function exportCheckpoint(session: LogSessionCheckpointsAccess, domain: string, atMostMs = Number.POSITIVE_INFINITY, firstQueries: readonly FirstQuery[] = []): Promise<LogCheckpointBundle | null> {
+export async function exportCheckpoint(session: LogSessionCheckpointsAccess, domain: string, atMostMs = Number.POSITIVE_INFINITY, firstQueries: readonly PictureQuestion[] = []): Promise<LogCheckpointBundle | null> {
   if (domain === AUTHORITY_DOMAIN) {
     const view = session.authorityView
     if (view === null) return null
@@ -136,7 +137,7 @@ export async function exportCheckpoint(session: LogSessionCheckpointsAccess, dom
         ...(programBindings.length > 0 ? { programBindings } : {}),
       },
     })
-    return { base, count: entryCount, first: [], answers: [], programs: [] }
+    return { base, count: entryCount, first: [], picture: null, gaps: [], programs: [] }
   }
   if (!session.domainSpecs.has(domain)) throw new Error(`SESSION_UNKNOWN_DOMAIN:${domain}`)
   if (session.authorityView === null) return null
@@ -158,7 +159,7 @@ export async function exportCheckpoint(session: LogSessionCheckpointsAccess, dom
       // The service must never see the parts of a private state open
       if ((state.epoch === undefined) !== isPublic) return null
       // What the page asks first, then from the top down as much as there is room for
-      const asked = firstQueries.length > 0 ? await session.askFirst(domain, state, positionMs, firstQueries) : { parts: [], answers: [] }
+      const asked = firstQueries.length > 0 ? await session.askFirst(domain, state, { positionMs, throughMs }, firstQueries) : { parts: [], picture: null, gaps: [] }
       const first = new Map<string, Uint8Array>()
       let bytes = 0
       const take = async (hashes: readonly string[]): Promise<string[]> => {
@@ -180,7 +181,7 @@ export async function exportCheckpoint(session: LogSessionCheckpointsAccess, dom
       const cas = session.modulePrograms?.options.cas
       const programs = cas === undefined ? [] : await programsOf(session, domain, positionMs, hash => cas.getRaw(hash, 'public'))
       const { log: _, ...made } = baseOf(session.logId, domain, { stateRoot: state.root, cut }, { log, state, before: session.votesBefore(domain, throughMs) })
-      return { base: made, count: log.count, first: [...first.values()], answers: asked.answers, programs }
+      return { base: made, count: log.count, first: [...first.values()], picture: asked.picture, gaps: asked.gaps, programs }
   })
 }
 
@@ -257,6 +258,15 @@ export async function installCheckpoints(...args: Parameters<typeof installCheck
 /** The steps of the log that came along lead from its genesis to those who sign now, unless this device knows later ones. */
 const takeSteps = (session: LogSessionCheckpointsAccess, genesis: DomainLogGenesis, steps: readonly ShownStep[] = []): void => {
   if (steps.length > 0) session.takeSigners(walkSteps(signersOf(session.logId, AuthorityRegisters.initial(authorityGenesisOf(genesis))), steps))
+}
+
+/**
+ * The root that enough of the log's signers signed for `checkpoint`, by what came in one answer and nothing else: `steps`, the log's own from its
+ * genesis, and the votes. What this device knows of the log goes before both. Throws where they aren't enough.
+ */
+export async function signedRoot(session: LogSessionCheckpointsAccess, { domain, votes }: BootCheckpoint, steps: readonly ShownStep[] = []): Promise<RootAnswer> {
+  const genesis = await session.logGenesis(), first = signersOf(session.logId, AuthorityRegisters.initial(authorityGenesisOf(genesis)))
+  return checkRoot(laterSigners(session.signers(), walkSteps(first, steps)), domain, votes, session.checkpointBases.get(domain)?.cut.throughMs)
 }
 
 /** Start the authority from the root that enough of the log's signers signed. The registers are whole beside it, and come to that root or are not taken. */

@@ -138,7 +138,7 @@ describe('log session robustness', () => {
     await second.syncWithHost()
     expect(second.pendingCount).toBe(0)
     const page = await host.pullAfter(genesis.logId, 'team', '', {
-      reader: signHostRequest({ action: 'pull', logId: genesis.logId, body: { domain: 'team' }, issuedAtMs: Date.now(), signer: member }),
+      reader: signHostRequest({ to: host.address, action: 'read', logId: genesis.logId, body: null, issuedAtMs: Date.now(), signer: member }),
     })
     expect(page.entries.filter(e => e.encryptedEnvelope !== undefined)).toHaveLength(1)
     expect(texts(second)).toEqual(['once'])
@@ -176,7 +176,7 @@ describe('log session robustness', () => {
     await second.syncWithHost()
     expect(second.pendingCount).toBe(0)
     const page = await host.pullAfter(genesis.logId, 'team', '', {
-      reader: signHostRequest({ action: 'pull', logId: genesis.logId, body: { domain: 'team' }, issuedAtMs: Date.now(), signer: member }),
+      reader: signHostRequest({ to: host.address, action: 'read', logId: genesis.logId, body: null, issuedAtMs: Date.now(), signer: member }),
     })
     // The stored one once, under epoch 1 as it was taken; the dropped one sealed again under epoch 2
     expect(page.entries.filter(e => e.encryptedEnvelope !== undefined).map(e => e.encryptedEnvelope!.epoch).sort()).toEqual([1, 2])
@@ -588,14 +588,13 @@ describe('log session robustness', () => {
       admitter: owner, principalHex: member.id, role: 'writer',
       lockboxes: [await sealGroupLockbox({ logId: genesis.logId, group, epoch: 1, epochKey: key, recipientHex: member.id, recipientWrapPublicKey: member.wrapPublicKey })],
     })
-    // Unsigned, or signed by someone else: no answer about who is in the group
-    await expect(host.fetchLockbox(genesis.logId, group, 1, member.id)).rejects.toThrow('LOCKBOX_FETCH_UNAUTHORIZED')
+    // Signed by someone else: no answer about who is in the group
     const session = (who: LogPrincipalIdentity) => new LogSession({
       logId: genesis.logId, identity: who, host, domains: genesis.domains, programs: [notes],
       initialBindings: [{ domain: 'team', topic: 'notes', programHash: notes.hash, initialState: [] }],
     })
     const prober = session(stranger)
-    await prober.bootFromHost({ authenticated: false })
+    await expect(prober.bootFromHost({ authenticated: false })).rejects.toThrow('LOG_PRIVATE')
     await expect(prober.fetchLockbox(group, 1, member.id)).rejects.toThrow('LOCKBOX_FETCH_UNAUTHORIZED')
     // The recipient reads its own; the owner (a key courier) can check whose keys are delivered
     const own = session(member)

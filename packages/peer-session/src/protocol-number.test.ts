@@ -59,7 +59,7 @@ it('a service refuses every request that names another number or none, before it
 })
 
 it('a session tells of a service that changed its number, opens no stream to it again, and goes on once they agree', async () => {
-  const host = openLogServiceHost({ identity: createLogIdentity(), store: new MemoryBytesStore() })
+  const host = openLogServiceHost({ origins: ['http://service.test'], identity: createLogIdentity(), store: new MemoryBytesStore() })
   const handler = createLogServiceHandler(host)
   let theirs = false
   const sockets: EventTarget[] = []

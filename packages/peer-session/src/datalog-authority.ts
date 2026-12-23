@@ -1121,6 +1121,8 @@ export interface ProposalRegister {
 const MAX_PROPOSALS = 64
 export const MAX_PROPOSALS_PER_ACCOUNT = 8
 /** How far ahead (authority time) a proposal may lapse. */
+/** How long a proposal stands where its maker says nothing else. */
+export const PROPOSAL_TTL_MS = 7 * 24 * 60 * 60 * 1000
 const MAX_PROPOSAL_TTL_MS = 30 * 24 * 60 * 60 * 1000
 
 /** A proposal's id: the hash of the log, its nonce and its canonical assertions. */
@@ -5303,20 +5305,22 @@ export function replayAuthority(
 
 export type HostRequestAction =
   | 'store_lockboxes'
-  | 'pull'
+  | 'read'
   | 'publish_export'
   | 'publish_checkpoint'
   | 'delete_log'
   | 'restore_log'
   | 'put_content'
-  | 'boot'
   | 'signal_poll'
   | 'fetch_lockbox'
   | 'list_lockboxes'
   | 'lockbox_presence'
+  | 'standing'
 
 export interface SignedHostRequest<B = unknown> {
   readonly action: HostRequestAction
+  /** The service it is made out to, by `LogServiceApi.address`: no other takes it. */
+  readonly to: string
   readonly logId: string
   readonly body: B
   readonly issuedAtMs: number
@@ -5325,11 +5329,12 @@ export interface SignedHostRequest<B = unknown> {
   readonly signature: Uint8Array
 }
 
-const HOST_REQUEST_DOMAIN = utf8('chronolog/host-request/v3:')
+const HOST_REQUEST_DOMAIN = utf8('chronolog/host-request/v4:')
 
 function hostRequestMessage(req: Omit<SignedHostRequest, 'signature'>): Uint8Array {
   const encoded = encodeKernelCbor({
     action: req.action,
+    to: req.to,
     logId: req.logId,
     body: req.body,
     issuedAtMs: req.issuedAtMs,
@@ -5342,8 +5347,14 @@ function hostRequestMessage(req: Omit<SignedHostRequest, 'signature'>): Uint8Arr
   return out
 }
 
+/** Whether `err` refuses a read because of who asks, and not for how the request was made. */
+export function isReadRefused(err: unknown): boolean {
+  return err instanceof Error && /^PULL_UNAUTHORIZED:REQUEST_UNAUTHORIZED\b/u.test(err.message)
+}
+
 export function signHostRequest<B>(params: {
   readonly action: HostRequestAction
+  readonly to: string
   readonly logId: string
   readonly body: B
   readonly issuedAtMs: number
@@ -5351,6 +5362,7 @@ export function signHostRequest<B>(params: {
 }): SignedHostRequest<B> {
   const unsigned = {
     action: params.action,
+    to: params.to,
     logId: params.logId,
     body: params.body,
     issuedAtMs: params.issuedAtMs,

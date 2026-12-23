@@ -18,7 +18,7 @@
  */
 import { bytesToHex, concatBytes, equalBytes, hexToBytes, isTemplate, sha256Sync, templateOf, utf8 } from '@chronolog/canonical'
 import { aes256GcmOpenSync, aes256GcmSealSync, hkdfSha256, throwHostFault } from '@chronolog/crypto'
-import { decodeStateNode, encodeStateNode, type StatePart } from '@chronolog/materializer'
+import { decodeStateNode, encodeStateNode, type StatePart } from '@chronolog/materializer/state-node'
 import { contentResourceHashes, sealedContentIds, type CasNode } from '@chronolog/records'
 import { noRows, residentValue, SharedMap, SharedSet, TopicPage, TopicState, TopicTree, type DomainAuthorHead, type DomainRows, type TopicResults, type TreeState, type WriteResult } from '@chronolog/kernel'
 import type { ChainRow, GuestRow, LogRows } from './log-rows.js'

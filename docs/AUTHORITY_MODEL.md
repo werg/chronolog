@@ -1049,23 +1049,79 @@ The 10k cold open gets a budget test against the numbers above.
 So the authority fold has no jet. `delegation-workload.ts` is the workload of the Reference vs SQL/DBSP
 differential tests and the benchmarks.
 
-## 11. Privacy: the roster and role definitions
+## 11. Privacy: who reads the rights
 
-- **Roster.** The roster is all grants, groups, handles, role definitions and the capability
-  catalog. It lives in the authority domain, and its `DomainPrivacy` decides who reads it:
-  - public (the default for open pages);
-  - `{group}` for members only (the default for private pages);
-  - sealed from the host (paranoid pages).
+The rights of a log are its authority domain: its genesis, members, accounts, roles, grants, groups, invitations,
+helpers and names, and the signers' statements on all of that.
 
-  Role definitions are not separable from the roster. A page that wants public roles and a
-  private roster keeps role definitions in genesis (public CAS data) and grants in a sealed
-  authority domain.
-- **The host** evaluates only what `hostView` lets it read. Otherwise it applies host gates only.
-- **Org groups** are visible to authority readers, as today. A page that does not want to reveal
-  org membership grants by account instead.
-- **Pseudonyms** get capabilities from key-group membership, never from roster grants. The roster
-  never lists them (§6.4).
-- **`explain`** reveals the path, so it is answered only for oneself or to holders of `admit`.
+### 11.1 The rule
+
+- **Anybody reads the rights of a log that has a public domain.** Whoever may read a page must be able to check who may
+  write on it.
+- **Where no domain is public, only readers of the log read them.** The service gives nobody else a page of them, not the
+  genesis, nor a name or key in the text of a refusal.
+- **One public domain opens the rights of all the others.** A log with a private domain and a public one shows anybody
+  who is on it, in which groups, and under what names. If who takes part is private, the public part belongs in a log of
+  its own.
+
+`isOpen(genesis, domain)` decides this in every place: at the service for each call, and between devices. It goes by the
+domains as the genesis has them, so a log that starts closed stays closed. The votes on a domain are as open as it is.
+
+The service itself always reads the rights, since it checks writes against them. An exported view
+(`publishExportedView`) is for anybody, and its genesis comes along so that a reader can check it. So a private log
+that exports a view shows its genesis.
+
+### 11.2 First join, then read
+
+Somebody who isn't on a closed log can only knock. `LogEntrance({ host, logId, identity })` does that, without a session:
+
+| Call | What comes back |
+|---|---|
+| `join(how, seat)` | the genesis and the sealed keys if the device is in now, or `genesis: null` while somebody has to let it in |
+| `standing()` | what the service says to this key about itself (below) |
+| `approveJoinWith(keyring)` | lets a waiting device in with the person's recovery code |
+| `requestRecovery`, `completeRecovery`, `cancelRecovery` | the way in by helpers, for the device that asks |
+| `approveRecovery(deviceHex)` | a helper's answer; a helper need not be on the log |
+
+`LogApplicationSession.open({ genesis, lockboxes })` then opens the log with what `join` brought.
+
+`standing` answers a request signed by the key that it is about: whether that key reads, waits, was removed or banned;
+its account, grants and the epochs of its own groups; where it waits, what lets it in; and where it helps or asks for
+help, that recovery. Nothing of it names anybody else, except to a helper the device that asks. A device that was removed
+also gets the entries up to its removal. With them its session ends in good order: a write that didn't make it is
+refused, and its person hears that.
+
+Everybody else gets the same words whatever they send (`UNAUTHORIZED: not on this log`), so that a refusal doesn't tell
+who is on the log.
+
+A device that isn't on the log yet dates its facts within the clock skew that the log allows
+(`FACT_STALE` with the service's time otherwise). Only a member's late write is a thing to keep.
+
+### 11.3 Between devices
+
+A device passes the rights on only to one that reads the log, and only while it reads the log itself
+(`LogSession.showsRightsTo`). Links between devices of a closed log are for its readers.
+
+### 11.4 Signed requests
+
+Every request that needs a right is signed by the device (`signHostRequest`) and names what it does, the log, its time,
+and whom it is made out to (`to`): the web origin the service was reached at, or in process the short name of the
+service's key. A service takes only what is made out to it (`REQUEST_ELSEWHERE`), so nobody who gets a request can use it
+at another. A host that serves over a network says where it is reached: `openLogServiceHost({ origins: ['https://…'] })`.
+
+A request to read serves one log for `REQUEST_FRESHNESS_MS` (five minutes). A session signs one,
+keeps it in memory only and uses it until shortly before it ends. What changes something is taken once. Each read is
+checked against the rights as they are at that moment, so a device that is removed reads nothing more, whatever it signed.
+
+The service goes by its own clock. A refusal for the time (`REQUEST_STALE:<now>`) tells it, and the device signs anew
+by it, once.
+
+### 11.5 What else is said, and to whom
+
+- **Org groups** are part of the rights. A page that doesn't want to show who belongs to an organisation grants by
+  account.
+- **Pseudonyms** get capabilities from key-group membership, never from grants. The rights never list whose they are (§6.4).
+- **`explain`** shows the path to a right, so it is answered only for oneself or to holders of `admit`.
 
 ## 12. Invariants, TLA+ and mutations
 

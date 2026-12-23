@@ -1,4 +1,6 @@
 import type { defaultTrackRule } from './release-track.js'
+import type { BlobReference } from './content-bytes.js'
+import type { LogStanding } from './authority-standing.js'
 import type { PrincipalId } from '@chronolog/canonical'
 import type { EarlierVotes } from './log-session-checkpoint-format.js'
 import type { ShownEntry, ShownStep } from '@chronolog/state-tree/path-check'
@@ -257,6 +259,8 @@ export interface BootRequest {
   readonly cursors?: Readonly<Record<string, string>>
   /** `false`: the reader replays from the genesis, so the answer offers no checkpoints (and its delta starts where the reader stands). */
   readonly checkpoints?: boolean
+  /** `true`: the page draws from pictures, so the answer brings those beside its checkpoints, before what the checkpoints consist of. */
+  readonly pictures?: boolean
 }
 
 /**
@@ -275,6 +279,8 @@ export interface LogCheckpoint {
   readonly steps?: readonly ShownStep[]
   /** Where its hints are (`encodeCheckpointBundle`). */
   readonly bundle?: { readonly roots: readonly string[]; readonly refs: readonly unknown[] }
+  /** Where readers get the answers a page draws from before it has the state (`Picture`). Gone once one of the domain's entries is withdrawn or hidden: it may show it. */
+  readonly picture?: BlobReference
 }
 /** A checkpoint as a signer hands it to the service. */
 export interface PublishedCheckpoint extends LogCheckpoint {
@@ -329,6 +335,8 @@ export interface PublishedExportView {
   readonly quorumState?: QuorumState
 }
 export interface ExportedViewPage extends PublishedExportView {
+  /** The genesis of the log, which the cut is checked against. Whoever publishes a view of a private log shows it with the view. */
+  readonly genesis: DomainLogGenesis
   readonly entries: readonly { readonly key: Uint8Array; readonly value: Uint8Array | null }[]
   readonly next: Uint8Array | null
 }
@@ -475,9 +483,12 @@ export interface StartingEpochKey {
 }
 
 export type AuthorityFactResult =
-  | { readonly ok: true; readonly entry: StoredLogEntry; readonly factId: string; readonly authorityPage?: PullAfterResponse; readonly deduplicated?: boolean }
+  /** `standing`: how the author stands now, where it has no right to read the log (`LogService.standing`). */
+  | { readonly ok: true; readonly entry: StoredLogEntry; readonly factId: string; readonly authorityPage?: PullAfterResponse; readonly deduplicated?: boolean; readonly standing?: LogStanding }
   | { readonly ok: false; readonly code: AuthorityRejection | 'DUPLICATE_FACT' | 'LOCKBOX_REJECTED' | 'CONTENT_UNAVAILABLE' | 'BEFORE_GENESIS'; readonly reason: string }
   | { readonly ok: false; readonly code: 'FACT_FROM_FUTURE'; readonly retryAtMs: number; readonly reason: string }
+  /** By a key that is not on the page, whose clock is behind: it dates the fact by `nowMs` and sends it again. */
+  | { readonly ok: false; readonly code: 'FACT_STALE'; readonly nowMs: number; readonly reason: string }
 
 /**
  * What `LogSession.rebindTopic` did: `submitted: false` when the topic already ran the program (no

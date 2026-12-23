@@ -62,7 +62,7 @@ function host(service: LogService, watchers: Watchers, bytes: { relayed: number 
     await new Promise(resolve => signal.addEventListener('abort', resolve, { once: true }))
     watchers.delete(w)
   }
-  return methods as unknown as LogServiceApi
+  return { ...methods, address: service.address } as unknown as LogServiceApi
 }
 
 /** The ML-DSA and signal counters since the last reset, grouped. */

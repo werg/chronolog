@@ -87,7 +87,7 @@ async function until(predicate: () => boolean | Promise<boolean>, step: () => Pr
 }
 
 async function scenario(reducer: string, n: number): Promise<ScenarioResult> {
-  const host = openLogServiceHost({ identity: createLogIdentity(), store: new MemoryBytesStore() })
+  const host = openLogServiceHost({ origins: ['http://bench.test'], identity: createLogIdentity(), store: new MemoryBytesStore() })
   const handler = createLogServiceHandler(host, { prefix: '/log' })
   /** One metered HTTP wire per device, so A's and B's traffic are counted apart. */
   const wire = (meter: Meter) => connectLogService('http://bench.test/log', {

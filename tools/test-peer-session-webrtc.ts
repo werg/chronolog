@@ -59,7 +59,7 @@ assert(!source.dirty || values['allow-dirty'], 'Release qualification requires c
 
 const checks: Array<{ id: string; passed: true }> = [], errors: string[] = []
 const host = { requests: 0, requestBytes: 0, responseBytes: 0, applicationRequests: 0 }
-const service = openLogServiceHost({ identity: createLogIdentity(), store: new MemoryBytesStore() })
+const service = openLogServiceHost({ origins: at => at === base, identity: createLogIdentity(), store: new MemoryBytesStore() })
 const handleRequest = createLogServiceHandler(service)
 const browserRequests: Array<{ method: string; path: string }> = []
 let phase = 'browser-launch', hostClosed = false, base = ''

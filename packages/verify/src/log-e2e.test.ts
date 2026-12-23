@@ -28,8 +28,8 @@ import {
 } from '@chronolog/peer-session'
 import type { DomainProgram, HostRequestAction, LogPrincipalIdentity } from '@chronolog/peer-session'
 
-const signed = <B>(signer: LogPrincipalIdentity, action: HostRequestAction, logId: string, body: B) =>
-  signHostRequest({ action, logId, body, issuedAtMs: clock.ms, signer })
+const signed = <B>(host: { readonly address: string }, signer: LogPrincipalIdentity, action: HostRequestAction, logId: string, body: B) =>
+  signHostRequest({ to: host.address, action, logId, body, issuedAtMs: clock.ms, signer })
 import { QuickJsSandbox, seedStandardModules } from '@chronolog/materializer'
 import { computeCasHash, ContentAddressedStore, encodeCasNode, MemoryBytesStore } from '@chronolog/records'
 
@@ -115,7 +115,7 @@ describe('End-to-End Log Service & Session Acceptance Suite', () => {
       recipientHex: newDevice.id,
       recipientWrapPublicKey: newDevice.wrapPublicKey,
     })
-    expect((await host.storeLockboxes(genesis.logId, signed(owner, 'store_lockboxes', genesis.logId, { lockboxes: [ownerBox] }))).ok).toBe(true)
+    expect((await host.storeLockboxes(genesis.logId, signed(host, owner, 'store_lockboxes', genesis.logId, { lockboxes: [ownerBox] }))).ok).toBe(true)
 
     // Owner writes a public entry + checkpoint, then a second public entry (delta) + private entry
     const ownerSession = new LogSession({
@@ -168,7 +168,7 @@ describe('End-to-End Log Service & Session Acceptance Suite', () => {
 
     // --- Self-admission (reject stale attestation first, then succeed with fresh attestation) ---
     clock.set(1_700_000_003_000)
-    const stale = await bobSession.selfAdmit({
+    const stale = bobSession.selfAdmit({
       accountId: 'acct:bob',
       // Signed long ago: older than the log's attestation skew at the authority clock
       attestation: host.issueJoinAttestation(genesis.logId, {
@@ -178,12 +178,12 @@ describe('End-to-End Log Service & Session Acceptance Suite', () => {
         ttlMs: 1_000_000_000,
       }),
     })
-    expect(stale.ok).toBe(false)
+    await expect(stale).rejects.toThrow('JOIN_REJECTED: AUTHORITY_')
 
     // An attestation signed by a key the log does not trust is refused, whatever it says.
     const rogue = createLogIdentity()
     clock.set(1_700_000_003_000)
-    const forged = await bobSession.selfAdmit({
+    const forged = bobSession.selfAdmit({
       accountId: 'acct:bob',
       attestation: {
         issuerHex: rogue.publicKeyHex,
@@ -198,7 +198,7 @@ describe('End-to-End Log Service & Session Acceptance Suite', () => {
         }),
       },
     })
-    expect(forged.ok).toBe(false)
+    await expect(forged).rejects.toThrow('JOIN_REJECTED: AUTHORITY_')
 
     clock.set(1_700_000_003_000)
     const admitted = await bobSession.selfAdmit({
@@ -210,7 +210,6 @@ describe('End-to-End Log Service & Session Acceptance Suite', () => {
       }),
       lockboxes: [bobBox],
     })
-    expect(admitted.ok).toBe(true)
     // The two refused joins used author times 3_000 and 3_001 (one device's facts never share a
     // time), so this join is authored at 3_002: the device can write from then on, not before.
     expect(bobSession.authority!.can(newDevice.id, 'write', genesis.logId, clock.ms + 1)).toBe(false)
@@ -407,13 +406,13 @@ describe('End-to-End Log Service & Session Acceptance Suite', () => {
       recipientWrapPublicKey: bob.wrapPublicKey,
     })
     clock.set(11_000)
-    const rot = await removeDeviceAndRotateGroup(host, genesis.logId, {
+    await removeDeviceAndRotateGroup(host, genesis.logId, {
       remover: alice,
       removedPrincipalHex: charlie.publicKeyHex,
       next: groupEpoch(groupId, epoch2Key, 2),
       newLockboxes: [aliceLb2, bobLb2],
     })
-    expect(rot.minWriteEpoch).toBe(2)
+    expect((await host.authorityRegisters(genesis.logId)).groups.get(groupId)?.minWriteEpoch).toBe(2)
     aliceSession.setGroupKey(groupId, 2, epoch2Key)
 
     // Removed member Charlie attempts to write under stale epoch 1 -> rejected with EPOCH_ROTATION_REQUIRED & no lockbox!
@@ -549,9 +548,10 @@ describe('End-to-End Log Service & Session Acceptance Suite', () => {
       logId: genesis.logId, group: groupId, epoch: 2, epochKey: epoch2Key,
       recipientHex: bob.id, recipientWrapPublicKey: bob.wrapPublicKey,
     })
-    expect((await removeDeviceAndRotateGroup(host, genesis.logId, {
+    await removeDeviceAndRotateGroup(host, genesis.logId, {
       remover: alice, removedPrincipalHex: carol.publicKeyHex, next: groupEpoch(groupId, epoch2Key, 2), newLockboxes: [aliceLb2, bobLb2],
-    })).minWriteEpoch).toBe(2)
+    })
+    expect((await host.authorityRegisters(genesis.logId)).groups.get(groupId)?.minWriteEpoch).toBe(2)
     aliceSession.setGroupKey(groupId, 2, epoch2Key)
     clock.set(11_500)
     await aliceSession.syncWithHost()
@@ -691,7 +691,7 @@ describe('End-to-End Log Service & Session Acceptance Suite', () => {
 
     // Content of the parent alone
     const bytes = utf8('parent-only-ephemeral-artifact'), parentOnlyBlob = computeCasHash(bytes)
-    await host.putContent(signed(alice, 'put_content', parentGenesis.logId, { nodes: [{ hash: parentOnlyBlob, encoded: encodeCasNode(bytes), partition: 'public' as const }], roots: [parentOnlyBlob] }))
+    await host.putContent(signed(host, alice, 'put_content', parentGenesis.logId, { nodes: [{ hash: parentOnlyBlob, encoded: encodeCasNode(bytes), partition: 'public' as const }], roots: [parentOnlyBlob] }))
 
     // 6a. Persistent full-history fork from the current view, unsynced offline edits included, inherits epoch keys
     parentSession.setOnline(false)
@@ -717,9 +717,9 @@ describe('End-to-End Log Service & Session Acceptance Suite', () => {
 
     // Deleting the parent takes its content; the child log in the same store goes on
     expect(await host.hasCasNode(parentOnlyBlob)).toBe(true)
-    expect(await host.deleteLog(signed(alice, 'delete_log', parentGenesis.logId, {}))).toMatchObject({ deletedNodes: 1, sharedNodes: 0 })
+    expect(await host.deleteLog(signed(host, alice, 'delete_log', parentGenesis.logId, {}))).toMatchObject({ deletedNodes: 1, sharedNodes: 0 })
     expect(await host.hasCasNode(parentOnlyBlob)).toBe(false)
-    expect((await host.genesisOf(persistentFork.childLogId!)).logId).toBe(persistentFork.childLogId)
+    expect((await host.heldGenesis(persistentFork.childLogId!)).logId).toBe(persistentFork.childLogId)
 
     // 6b. Clean-fork disclosure-scoped SQLite-CAS reconstruction via session.fork + @chronolog/derivations!
     const sqliteDriver = await createSqliteCasDriver()

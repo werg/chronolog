@@ -33,7 +33,7 @@ const store = createSqlLogStorage({
   all: (sql, params) => db.prepare(sql).all(...(params as never[])) as Record<string, unknown>[],
   transaction: fn => { db.exec('BEGIN'); try { const r = fn(); db.exec('COMMIT'); return r } catch (e) { db.exec('ROLLBACK'); throw e } },
 })
-const opened = openLogServiceHost({ identity: createLogIdentity(), store })
+const opened = openLogServiceHost({ origins: at => new URL(at).hostname === '127.0.0.1', identity: createLogIdentity(), store })
 const host = opened.service
 const handler = createLogServiceHandler(opened, { prefix: '/log' })
 

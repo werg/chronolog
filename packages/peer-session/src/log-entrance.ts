@@ -1,0 +1,241 @@
+/**
+ * The ways into a log for a key that does not read it (docs/AUTHORITY_MODEL.md §11): it signs what lets it in, the service
+ * judges that, and only then it reads. Nothing here needs the log's rights, another device, or an open session. A log with
+ * nothing public tells such a key about itself and no more (`standing`).
+ */
+import { bytesToHex, hexToBytes } from '@chronolog/canonical'
+import { importSigningPrivateKey } from '@chronolog/protocol'
+import type { LogStanding } from './authority-standing.js'
+import {
+  createAuthorityFact, inviteIdOf, PROPOSAL_TTL_MS, signHostRequest, signInviteRedeem, validDisplayName,
+  type AuthorityAssertion, type HostRequestAction, type JoinAttestation,
+} from './datalog-authority.js'
+import { openRecoveryShare, rebuildRecoveryKeyring, recoveryMatchCode, sealRecoveryShare } from './log-recovery.js'
+import { computeGenesisLogId } from './log-session-genesis.js'
+import type { GroupLockbox, LogPrincipalIdentity } from './log-session-identity.js'
+import type { NewSeatSecret } from './seat-secrets.js'
+import type { AuthorityFactResult, DomainLogGenesis, StoredLogEntry } from './log-session-types.js'
+import type { LogServiceApi } from './log-service-runtime.js'
+
+/** How a device not yet a member joins a log. */
+export type LogJoin = (
+  /** The page host's sign-in attestation for the device's account (attested admission). */
+  | { readonly accountId: string; readonly attestation: JoinAttestation }
+  /**
+   * An invitation's token. An invite bound to an account (`createInvite({ accountId })`) also needs
+   * the host's sign-in attestation for that account.
+   */
+  | {
+      readonly inviteToken: string
+      readonly accountId?: string
+      readonly attestation?: JoinAttestation
+    }
+  /** An open page (one that grants `@anyone`): the device makes its key known and holds what anyone holds. */
+  | { readonly open: true }
+) & {
+  /**
+   * The name the device's person confirmed for others to see (`validDisplayName`). It rides in the
+   * join fact: the member's display name once the log admits it, shown with its request while it
+   * waits for approval.
+   */
+  readonly displayName?: string
+}
+
+/** What a join brought: `genesis` opens the log. While somebody has to let the device in it is null, and `standing` says how it stands. */
+export interface LogEntered {
+  readonly genesis: DomainLogGenesis | null
+  readonly standing: LogStanding | null
+  readonly entry: StoredLogEntry
+  readonly lockboxes: readonly GroupLockbox[]
+}
+
+export interface LogEntranceOptions {
+  readonly host: LogServiceApi
+  readonly logId: string
+  readonly identity: LogPrincipalIdentity
+  readonly now?: () => number
+}
+
+const refused = (code: string, reason?: string): Error => Object.assign(new Error(reason === undefined || reason === code ? code : `${code}: ${reason}`), { code })
+const OUT_OF_TIME = /\b(?:REQUEST_STALE|FACT_STALE|FACT_FROM_FUTURE)\b/u
+
+export class LogEntrance {
+  readonly #o: LogEntranceOptions
+  readonly #now: () => number
+  /** How far the service's clock is ahead of this device's, once a refusal said that it is. */
+  #skewMs = 0
+
+  constructor(options: LogEntranceOptions) {
+    this.#o = options
+    this.#now = options.now ?? Date.now
+  }
+
+  /** What the log holds of this key. */
+  standing(): Promise<LogStanding> {
+    return this.#inTime(() => this.#o.host.standing(this.#o.logId, this.#request('standing', {})))
+  }
+
+  /** The genesis, which opens the log, for a key that reads it. */
+  async genesis(): Promise<DomainLogGenesis> {
+    return this.#checked(await this.#inTime(() => this.#o.host.genesisOf(this.#o.logId, { reader: this.#request('read', null) })))
+  }
+
+  /**
+   * Join with the host's sign-in attestation, an invitation's token or an open role. The log decides. `seat` makes the
+   * secrets for its person's seat, kept on the device before anybody hears of them: `seatSecretsIn` its store.
+   */
+  async join(how: LogJoin & { readonly lockboxes?: readonly GroupLockbox[] }, seat: { make(): NewSeatSecret | Promise<NewSeatSecret> }): Promise<LogEntered> {
+    if (how.displayName !== undefined && !validDisplayName(how.displayName)) throw refused('DISPLAY_NAME_INVALID')
+    const { host, logId, identity } = this.#o
+    const assertions = [
+      ...await this.#admission(how),
+      // The join carries this device's wrap key: an admitter's next sync (or an approval) seals it
+      // the group keys without waiting for this device to come back and publish it
+      { relation: 'wrap_key' as const, wrapKeyHex: bytesToHex(identity.wrapPublicKey) },
+      // then a secret for its seat, which counts where its person has none yet, so that they can show
+      // rights without a name from their first minute, and, last, the name its person confirmed, so the others know it by name from its first fact
+      { relation: 'seat_secret' as const, ...await seat.make() },
+      ...(how.displayName !== undefined ? [{ relation: 'display_name' as const, displayName: how.displayName }] : []),
+    ]
+    const res = await this.#inTime(() => host.selfAdmit(logId, { joinFact: this.#fact(identity, assertions, issuedAt(how)), ...(how.lockboxes !== undefined ? { lockboxes: how.lockboxes } : {}) }))
+    if (!res.ok) throw Object.assign(new Error(`JOIN_REJECTED: ${res.code}`), { code: res.code })
+    if (res.genesis !== null) this.#checked(res.genesis)
+    return { genesis: res.genesis, standing: res.standing, entry: res.entry, lockboxes: res.lockboxes }
+  }
+
+  async #admission(how: LogJoin): Promise<AuthorityAssertion[]> {
+    if ('open' in how) return [{ relation: 'open_join' }]
+    const { logId, identity } = this.#o
+    const join: AuthorityAssertion[] = how.accountId === undefined || how.attestation === undefined ? [] : [{ relation: 'join', accountId: how.accountId, ...how.attestation }]
+    if (!('inviteToken' in how)) return join
+    const seed = hexToBytes(how.inviteToken), key = await importSigningPrivateKey(seed), inviteId = inviteIdOf(bytesToHex(key.publicKey()))
+    key.destroy()
+    return [...join, { relation: 'redeem', inviteId, signatureHex: signInviteRedeem(seed, { logId, inviteId, deviceHex: identity.id }) }]
+  }
+
+  /**
+   * Let this waiting device in with a keyring its person enrolled (a recovery code, `enrollKeyring`), which
+   * signs the approval. Under a quorum it signs a proposal, or endorses the one there is, as its
+   * person's vote: not `applied` while other approvers have to confirm (`LogStanding.approval`).
+   */
+  async approveJoinWith(keyring: LogPrincipalIdentity): Promise<{ readonly applied: boolean; readonly standing: LogStanding }> {
+    const approve = { relation: 'approve_join', principalHex: this.#o.identity.id } as const
+    const res = await this.#submit(keyring, () => [approve])
+    if (!res.ok && res.code !== 'AUTHORITY_QUORUM_REQUIRED') throw refused(res.code, res.reason)
+    if (!res.ok) await this.#endorse(keyring, approve)
+    const standing = await this.standing()
+    return { applied: !standing.waits, standing }
+  }
+
+  async #endorse(keyring: LogPrincipalIdentity, approve: AuthorityAssertion): Promise<void> {
+    const proposalId = (await this.standing()).approval?.proposalId ?? null
+    await this.#settle(keyring, atMs => [proposalId !== null
+      ? { relation: 'endorse', proposalId }
+      : { relation: 'propose', nonce: bytesToHex(crypto.getRandomValues(new Uint8Array(16))), expiresAtMs: atMs + PROPOSAL_TTL_MS, assertions: [approve] }])
+  }
+
+  /**
+   * Ask the log's guardians to recover its recovery role onto this device (which holds no keys yet,
+   * and need not be a member). When the guardians recover an account (`guardians.accountId`), pass
+   * the page host's sign-in `attestation` of that account for this device (or join as it first).
+   * Show `matchCode` to each guardian; once enough answered, call `completeRecovery`. Retrying keeps
+   * the pending request; a full queue refuses (`AUTHORITY_RECOVERY_REQUESTS_FULL`).
+   */
+  async requestRecovery(options: { readonly label?: string; readonly attestation?: JoinAttestation } = {}): Promise<{ readonly matchCode: string; readonly readyAtMs: number; readonly standing: LogStanding }> {
+    const { logId, identity } = this.#o
+    const answered = await this.#settle(identity, () => [{
+      relation: 'recovery_request', wrapKeyHex: bytesToHex(identity.wrapPublicKey),
+      ...(options.label !== undefined ? { label: options.label } : {}),
+      ...(options.attestation !== undefined ? { attestation: options.attestation } : {}),
+    }], options.attestation?.issuedAtMs)
+    const standing = answered ?? await this.standing(), { recovery } = standing
+    if (recovery === null) throw refused('AUTHORITY_RECOVERY_REQUEST_UNKNOWN')
+    return { matchCode: recoveryMatchCode(logId, identity.id), readyAtMs: recovery.readyAtMs, standing }
+  }
+
+  /**
+   * As a guardian (this identity; it need not be a member): open its share and reseal it to the requesting
+   * device (`LogStanding.guards` lists them). Compare `recoveryMatchCode(requestDeviceHex)` with the person
+   * first. Refused before the guardians' delay has passed.
+   */
+  async approveRecovery(requestDeviceHex: string): Promise<void> {
+    const { logId, identity } = this.#o, { guards } = await this.standing()
+    if (guards === null) throw refused('AUTHORITY_RECOVERY_NOT_GUARDIAN')
+    const request = guards.requests.find(r => r.principalHex === requestDeviceHex)
+    if (request === undefined) throw refused('AUTHORITY_RECOVERY_REQUEST_UNKNOWN')
+    const { keyringHex, shareIndex } = guards
+    const share = await openRecoveryShare({ logId, keyringHex, shareIndex, sealed: guards.sealedShare, recipient: identity })
+    try {
+      const sealedShare = await sealRecoveryShare({ logId, keyringHex, shareIndex, share, recipientHex: requestDeviceHex, recipientWrapPublicKey: hexToBytes(request.wrapKeyHex) })
+      await this.#settle(identity, () => [{ relation: 'recovery_share', principalHex: requestDeviceHex, sealedShare }])
+    } finally {
+      share.fill(0)
+    }
+  }
+
+  /** Cancel a pending recovery request (an admitter, a device of the recovered account, or the requesting device). */
+  async cancelRecovery(requestDeviceHex: string = this.#o.identity.id): Promise<void> {
+    await this.#settle(this.#o.identity, () => [{ relation: 'cancel_recovery', principalHex: requestDeviceHex }])
+  }
+
+  /**
+   * On the requesting device, once at least the threshold of guardians answered: rebuild the
+   * recovery secret from their shares and sign `recover` as the keyring it derives (this device takes
+   * the guarded identity). The answer is the keyring, whose sealed keys open the log (`unlockWith`).
+   * No other member needs to be online.
+   */
+  async completeRecovery(): Promise<LogPrincipalIdentity> {
+    const { logId, identity } = this.#o, { recovery } = await this.standing()
+    if (recovery === null) throw refused('AUTHORITY_RECOVERY_REQUEST_UNKNOWN')
+    const keyring = await rebuildRecoveryKeyring({ logId, recovery, recipient: identity })
+    await this.#settle(keyring, () => [{ relation: 'recover', principalHex: identity.id }])
+    return keyring
+  }
+
+  /** How `author` stands after it, where it does not read the log. */
+  async #settle(author: LogPrincipalIdentity, assertions: (atMs: number) => readonly AuthorityAssertion[], notBefore?: number): Promise<LogStanding | undefined> {
+    const res = await this.#submit(author, assertions, notBefore)
+    if (!res.ok) throw refused(res.code, res.reason)
+    return res.standing
+  }
+
+  #submit(author: LogPrincipalIdentity, assertions: (atMs: number) => readonly AuthorityAssertion[], notBefore?: number): Promise<AuthorityFactResult> {
+    return this.#inTime(() => this.#o.host.submitAuthorityFact(this.#o.logId, this.#fact(author, assertions(this.#hostNow()), notBefore)))
+  }
+
+  #fact(author: LogPrincipalIdentity, assertions: readonly AuthorityAssertion[], notBefore = 0): ReturnType<typeof createAuthorityFact> {
+    // One key's entries never share an author time
+    const authorTimeMs = this.#lastMs = Math.max(this.#hostNow(), notBefore, this.#lastMs + 1)
+    return createAuthorityFact({ logId: this.#o.logId, author, authorTimeMs, assertions })
+  }
+
+  #request<B>(action: HostRequestAction, body: B): ReturnType<typeof signHostRequest<B>> {
+    return signHostRequest({ action, to: this.#o.host.address, logId: this.#o.logId, body, issuedAtMs: this.#hostNow(), signer: this.#o.identity })
+  }
+
+  #lastMs = 0
+
+  #hostNow(): number { return this.#now() + this.#skewMs }
+
+  /** Run `call`, and once more by the service's clock where that shows this device's to be off. */
+  async #inTime<T>(call: () => Promise<T> | T): Promise<T> {
+    const off = (code: unknown): boolean => typeof code === 'string' && OUT_OF_TIME.test(code)
+    try {
+      const res = await call()
+      if (!off((res as { readonly code?: unknown } | null)?.code)) return res
+    } catch (err) {
+      if (!(err instanceof Error) || !off(err.message)) throw err
+    }
+    const sentAt = this.#now(), { nowMs } = await this.#o.host.info()
+    this.#skewMs = nowMs - Math.round((sentAt + this.#now()) / 2)
+    return call()
+  }
+
+  #checked(genesis: DomainLogGenesis): DomainLogGenesis {
+    if (genesis.logId !== this.#o.logId || computeGenesisLogId(genesis) !== genesis.logId) throw refused('SESSION_GENESIS_MISMATCH')
+    return genesis
+  }
+}
+
+/** An attestation is the service's word at its own time: what rests on it is not dated before. */
+const issuedAt = (how: LogJoin): number | undefined => ('open' in how ? undefined : how.attestation?.issuedAtMs)

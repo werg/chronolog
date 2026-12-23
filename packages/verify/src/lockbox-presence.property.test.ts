@@ -25,6 +25,7 @@ import {
   type HostRequestAction,
   type LogPrincipalIdentity,
 } from '@chronolog/peer-session'
+import { keptLockbox } from '@chronolog/peer-session/testing'
 
 const GROUPS = ['a'.repeat(64), 'b'.repeat(64)] as const
 const owner = createLogIdentity()
@@ -66,7 +67,7 @@ async function teamLog() {
   for (const m of members) await admitPrincipal(host, genesis.logId, { admitter: owner, principalHex: m.id, role: 'reader' })
   await admitPrincipal(host, genesis.logId, { admitter: owner, principalHex: writer.id, role: 'writer' })
   const req = <B>(signer: LogPrincipalIdentity, action: HostRequestAction, body: B) =>
-    signHostRequest({ action, logId: genesis.logId, body, issuedAtMs: Date.now(), signer })
+    signHostRequest({ to: host.address, action, logId: genesis.logId, body, issuedAtMs: Date.now(), signer })
   return { host, logId: genesis.logId, req }
 }
 
@@ -101,7 +102,7 @@ describe('batched lockbox questions (Layer 3)', () => {
         expect(listed.map(lb => `${lb.group}@${lb.epoch}`).sort()).toEqual(want.sort())
         for (const lb of listed) {
           expect(lb.recipientHex).toBe(member.id)
-          expect(await host.fetchLockbox(logId, lb.group, lb.epoch, member.id)).toEqual(lb)
+          expect(await keptLockbox(host, logId, lb.group, lb.epoch, member.id, member)).toEqual(lb)
         }
         // Another member (no key courier) is refused; the owner (a key courier) is answered
         await expect(host.listLockboxes(logId, req(members[(m + 1) % members.length]!, 'list_lockboxes', { recipientHex: member.id }))).rejects.toThrow(/LOCKBOX_FETCH_UNAUTHORIZED/u)

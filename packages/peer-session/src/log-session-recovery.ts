@@ -9,7 +9,7 @@ import { votesDomain, type KeptEntry } from './entry-log.js'
 import type { LogSessionStore } from './log-session-store.js'
 import { type GroupLockbox, sealGroupLockbox } from './log-session-identity.js'
 import type { DomainRecord, DomainLogGenesis } from './log-session-types.js'
-import {signHostRequest} from './datalog-authority.js'
+import {signHostRequest, type HostRequestAction, type SignedHostRequest} from './datalog-authority.js'
 import {SUBMIT_BATCH_ENTRIES,RESTORE_PAGE_ENTRIES} from './log-session-wire-limits.js'
 import type {LogServiceApi} from './log-service-runtime.js'
 import type {GivenEntry,RestoreStep,StoredLogEntry} from './log-session-types.js'
@@ -34,6 +34,8 @@ export interface LogSessionRecoveryAccess {
   unrestorable(): string | null
   syncClock(): Promise<void>
   withHostClock<T>(call: () => Promise<T>): Promise<T>
+  request<B>(action: HostRequestAction, logId: string, body: B): SignedHostRequest<B>
+  readRequest(): SignedHostRequest<null>
   readonly identity: LogSession['identity']
   hostNow(): number
   readonly groupKeys: Map<string, Map<number, Uint8Array>>
@@ -107,7 +109,7 @@ export interface LogHistorySource { readonly genesis: DomainLogGenesis; readonly
 export async function restoreLog(params:{service:LogServiceApi; history:LogHistorySource; signer:LogSession['identity']; now?:()=>number}) {
   const {service,history,signer} = params
   const {logId} = history.genesis
-  const req = async(step:RestoreStep) => signHostRequest({logId,action:'restore_log',body:{step},signer,issuedAtMs:params.now?.() ?? (await service.info()).nowMs})
+  const req = async(step:RestoreStep) => signHostRequest({logId,to:service.address,action:'restore_log',body:{step},signer,issuedAtMs:params.now?.() ?? (await service.info()).nowMs})
   await service.beginRestore({genesis:history.genesis,request:await req('begin')})
   for (const domain of new Set(history.entries.map(e=>e.domain))) {
     const rows = history.entries.filter(e=>e.domain===domain)
@@ -158,7 +160,7 @@ export async function restoreHost(session: LogSessionRecoveryAccess): Promise<{ 
   const host = session.host
   if (host === null) throw new Error('SESSION_NO_HOST')
   try {
-    await host.genesisOf(session.logId)
+    await session.withHostClock(() => host.genesisOf(session.logId, { reader: session.readRequest() }))
     return { restored: false, entries: 0, lockboxes: 0 }
   } catch (err) {
     if (!errorMessage(err).startsWith('LOG_NOT_FOUND')) throw err

@@ -100,7 +100,7 @@ describe('Workstream B: Broadcast outbox, shared durable ChannelFollowerPool, an
       keyMode: 'order-keyed' as const,
       entries: [['std/core', jsonBytes(stdEntry)]] as [string, Uint8Array][],
     }
-    const draft = await host.draftExportedView(channelGenesis.logId, signHostRequest({ logId: channelGenesis.logId, action: 'publish_export', body, signer: m1, issuedAtMs: clock }))
+    const draft = await host.draftExportedView(channelGenesis.logId, signHostRequest({ to: host.address, logId: channelGenesis.logId, action: 'publish_export', body, signer: m1, issuedAtMs: clock }))
     const cut = signExportedViewCutQuorum([m1, m2], {
       logId: channelGenesis.logId,
       domain: 'release',
@@ -109,7 +109,7 @@ describe('Workstream B: Broadcast outbox, shared durable ChannelFollowerPool, an
       viewRoot: draft.viewRoot,
       authoritySeq: 0,
     })
-    await host.publishExportedView(channelGenesis.logId, signHostRequest({ logId: channelGenesis.logId, action: 'publish_export', body: { ...body, cut }, signer: m1, issuedAtMs: clock }))
+    await host.publishExportedView(channelGenesis.logId, signHostRequest({ to: host.address, logId: channelGenesis.logId, action: 'publish_export', body: { ...body, cut }, signer: m1, issuedAtMs: clock }))
 
     const pool = new ChannelFollowerPool({ now: () => clock })
     const rule = defaultTrackRule({
@@ -260,15 +260,15 @@ describe('Workstream B: Broadcast outbox, shared durable ChannelFollowerPool, an
       effectiveAtMs: clock,
     })
     const body2 = { domain: 'release', viewName: 'channel/production', keyMode: 'order-keyed' as const, entries: [['std/core', jsonBytes({ ...stdEntry, seq: 2, version: '2.0.1' })]] as [string, Uint8Array][] }
-    const draft2 = await host.draftExportedView(channelGenesis.logId, signHostRequest({ logId: channelGenesis.logId, action: 'publish_export', body: body2, signer: m1, issuedAtMs: clock }))
+    const draft2 = await host.draftExportedView(channelGenesis.logId, signHostRequest({ to: host.address, logId: channelGenesis.logId, action: 'publish_export', body: body2, signer: m1, issuedAtMs: clock }))
     const cut2 = signExportedViewCutQuorum([m1, m3], { logId: channelGenesis.logId, domain: 'release', viewName: 'channel/production', cutTimeMs: clock, viewRoot: draft2.viewRoot, authoritySeq: 1, rotationChain: [rot1] })
-    const pub2 = await host.publishExportedView(channelGenesis.logId, signHostRequest({ logId: channelGenesis.logId, action: 'publish_export', body: { ...body2, cut: cut2 }, signer: m1, issuedAtMs: clock }))
+    const pub2 = await host.publishExportedView(channelGenesis.logId, signHostRequest({ to: host.address, logId: channelGenesis.logId, action: 'publish_export', body: { ...body2, cut: cut2 }, signer: m1, issuedAtMs: clock }))
     expect(pub2.quorumState?.authoritySeq).toBe(1)
 
     clock += 1_000
-    const draft3 = await host.draftExportedView(channelGenesis.logId, signHostRequest({ logId: channelGenesis.logId, action: 'publish_export', body: body2, signer: m1, issuedAtMs: clock }))
+    const draft3 = await host.draftExportedView(channelGenesis.logId, signHostRequest({ to: host.address, logId: channelGenesis.logId, action: 'publish_export', body: body2, signer: m1, issuedAtMs: clock }))
     const cut3 = signExportedViewCutQuorum([m1, m3], { logId: channelGenesis.logId, domain: 'release', viewName: 'channel/production', cutTimeMs: clock, viewRoot: draft3.viewRoot, authoritySeq: 1 })
-    await host.publishExportedView(channelGenesis.logId, signHostRequest({ logId: channelGenesis.logId, action: 'publish_export', body: { ...body2, cut: cut3 }, signer: m1, issuedAtMs: clock }))
+    await host.publishExportedView(channelGenesis.logId, signHostRequest({ to: host.address, logId: channelGenesis.logId, action: 'publish_export', body: { ...body2, cut: cut3 }, signer: m1, issuedAtMs: clock }))
 
     clock += 1_000
     const rot2 = signQuorumRotationCert([m1, m3], {
@@ -279,7 +279,7 @@ describe('Workstream B: Broadcast outbox, shared durable ChannelFollowerPool, an
       effectiveAtMs: clock,
     })
     const cut4 = signExportedViewCutQuorum([m2, m3], { logId: channelGenesis.logId, domain: 'release', viewName: 'channel/production', cutTimeMs: clock, viewRoot: draft3.viewRoot, authoritySeq: 2, rotationChain: [rot2] })
-    const pub4 = await host.publishExportedView(channelGenesis.logId, signHostRequest({ logId: channelGenesis.logId, action: 'publish_export', body: { ...body2, cut: cut4 }, signer: m1, issuedAtMs: clock }))
+    const pub4 = await host.publishExportedView(channelGenesis.logId, signHostRequest({ to: host.address, logId: channelGenesis.logId, action: 'publish_export', body: { ...body2, cut: cut4 }, signer: m1, issuedAtMs: clock }))
     expect(pub4.quorumState?.authoritySeq).toBe(2)
 
     // Multi-hop cycle & depth protection

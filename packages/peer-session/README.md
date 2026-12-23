@@ -24,6 +24,27 @@ CAS mirror (`createCasMirrorHandler`, `createCasMirrorClient`, `createBytesStore
 with `optionKeys<T>()` from `@chronolog/canonical`, which fails to compile when the list and the
 type differ. `assertKnownOptions` applies the same check to your own bags.
 
+## A service on the network
+
+A device signs its requests for the place where it reaches the service, and a service takes only those. So a host says
+at which web origins it is reached:
+
+```ts
+const host = openLogServiceHost({ identity, store, origins: ['https://pages.example'] })
+```
+
+`origins` may be a function where there are many. Name only addresses that lead to this service.
+
+**Who reads the rights.** The members, names and roles of a log are open to everybody if one of its domains is public.
+If all are private, only its readers see them, and a new device joins before it can read anything:
+
+```ts
+const joined = await new LogEntrance({ host, logId, identity }).join(how, seat)
+if (joined.genesis !== null) app = await LogApplicationSession.open({ ...joined, identity, host, store })
+```
+
+More in [the authority model](../../docs/AUTHORITY_MODEL.md), chapter 11.
+
 ## Application reads and writes
 
 ### First reads and writes
@@ -75,8 +96,9 @@ checkpoint (`computation`), and how much of the history it holds (`availability`
 the decisions `op.finalized()`, `LogSession.whenFinal`, `queryFinal` and `factStatus` make; use
 those for decisions that require finality.
 
-`createLiveView(session, derive, { persistKey, profileId })` paints a saved IndexedDB
-snapshot with `stale: true` while the first read is pending. A change of evidence
+`createLiveView(session, derive, { pictures: openPictures({ profileId, logId, account }) })` draws
+from the device's last state while the first read is pending, with `stale: true`. A write made from
+it takes `snapshot.picture.assumes` along. A change of evidence
 (`revision.evidence`: a fact turned final or refused, a cut moved) triggers a fresh render even
 at an unchanged state root. Snapshots preserve bigints
 and byte arrays. Use `createViewStore` for local drafts. Browser storage persistence

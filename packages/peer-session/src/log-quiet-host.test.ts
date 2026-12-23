@@ -43,7 +43,7 @@ async function openPage(first: Mode, visibilityState: 'visible' | 'hidden' = 'vi
     return (service[what as 'pullAfter'] as (...a: unknown[]) => unknown).apply(service, [...args])
   }
   const host = {
-    ...Object.fromEntries(LOG_SERVICE_METHODS.map(what => [what, (...args: unknown[]) => call(what, args)])),
+    address: service.address, ...Object.fromEntries(LOG_SERVICE_METHODS.map(what => [what, (...args: unknown[]) => call(what, args)])),
     // A page sees no more of a refused stream than that it did not open
     relaySignalFrame: async () => { throw new Error('SIGNAL_STREAM_UNAVAILABLE') },
     watchSignals: async () => { asked.push({ at: Date.now(), what: 'watchSignals' }); throw new Error('SIGNAL_WATCH_UNAVAILABLE') },

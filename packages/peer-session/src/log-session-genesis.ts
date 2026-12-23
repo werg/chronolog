@@ -2,7 +2,7 @@ import { settlementOf, type ResolvedSettlement } from './log-anchors.js'
 import { epochKeyCommitment } from '@chronolog/crypto'
 import { importedFactOf, type FactTarget, type SignedFact } from '@chronolog/kernel'
 import { AUTHORITY_DOMAIN, AuthorityRegisters, domainFinalityAt, genesisLogId, type AuthorityGenesis } from './datalog-authority.js'
-import { DEFAULT_DOMAIN_PRIVACY } from './domain-records.js'
+import { DEFAULT_DOMAIN_PRIVACY, domainLabel } from './domain-records.js'
 import { votedOn, votesRecord } from './entry-log.js'
 import { STANDARD_USES } from './program-registry.js'
 import { pseudonymHash } from './log-session-identity.js'
@@ -201,6 +201,15 @@ export function genesisRecordOf(genesis: Pick<DomainLogGenesis, 'authorityFinali
   const on = votedOn(domain)
   if (on !== null) { const record = genesisRecordOf(genesis, on); return record && votesRecord(record) }
   return domain === AUTHORITY_DOMAIN ? authorityRecordOf(genesis) : genesis.domains.find(d => d.domain === domain)
+}
+
+/**
+ * Whether anybody may read `domain`: a public one, and the rights (`authority`) of a log with a public domain. Where none is
+ * public, who is on the log and what they may do is as private as what they write. The votes on a domain are as open as it is.
+ */
+export function isOpen(genesis: Pick<DomainLogGenesis, 'domains'>, domain: string = AUTHORITY_DOMAIN): boolean {
+  const on = votedOn(domain) ?? domain
+  return genesis.domains.some(d => (on === AUTHORITY_DOMAIN || d.domain === on) && domainLabel(d) === 'public')
 }
 
 const GENESIS_REGISTERS = new WeakMap<DomainLogGenesis, AuthorityRegisters>()
