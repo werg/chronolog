@@ -405,3 +405,16 @@ fn there_is_no_second_spelling() {
         assert!(store.get(tree, &[step.to_vec()]).is_err(), "{step:?}");
     }
 }
+
+/// Every byte of the root counts. No test noticed when only its first 16, or its first 31, were compared.
+#[test]
+fn a_root_is_compared_whole() {
+    let mut store = Store::new();
+    let tree = store.build(&[0x82, 5, 6], None).unwrap();
+    let (root, proof) = (store.digest(tree), store.prove(tree, &[num(1)], None).unwrap());
+    for i in 0..32 {
+        let mut other = root;
+        other[i] ^= 1;
+        assert!(matches!(store.open_witness(&other, &proof, WIDE), Err(Error::Witness(_))), "byte {i}");
+    }
+}
