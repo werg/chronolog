@@ -7,7 +7,7 @@ import type { ProtocolEngineFactory } from '@chronolog/materializer/protocol-eng
 import { createWasiProtocolEngine } from '@chronolog/materializer/protocol-wasi'
 import { MemoryBytesStore } from '@chronolog/records'
 import type { SignerSegment } from './log-anchors.js'
-import { agreedBy, questionKey } from './vote-agreements.js'
+import { agreedBy, lostJournal, questionKey } from './vote-agreements.js'
 import { DOMAIN, filled, goesOn, place, START, VoteNetwork } from './vote-network.fixture.js'
 
 let engine: ProtocolEngineFactory
@@ -20,7 +20,12 @@ const network = (count: number) => new VoteNetwork(() => Promise.resolve(engine)
 /** Everybody in `live` runs, and the first votes are `entries`, by voter. */
 async function split(net: VoteNetwork, question: VoteQuestion, voters: SignerSegment, entries: readonly (Uint8Array | null)[], live = entries.map((_, i) => i), turn = 0): Promise<void> {
   for (const i of live) if (net.voters[i]!.journal === null) await net.start(i)
-  for (const [i, entry] of entries.entries()) if (entry !== null) net.say(net.voters[i]!, { places: [{ ...question, topic: question.topic!, entry }] })
+  for (const [i, entry] of entries.entries()) {
+    if (entry === null) continue
+    const voter = net.voters[i]!, topic = question.topic!
+    if (live.includes(i)) void net.drive(voter, voters).first({ ...question, topic }, voters, () => entry)
+    else net.say(voter, { places: [{ ...question, topic, entry }] })
+  }
   net.ask(question, voters, turn)
 }
 const everyone = (net: VoteNetwork, question: VoteQuestion, who: readonly number[]) => () => who.every(i => net.answer(i, question) !== null)
@@ -122,6 +127,44 @@ describe('voters agree on what their first votes left open', () => {
     }
   })
 
+  it.each([4, 7])('within one turn of %i proposers, though a liar tells each something else in every step, and votes were lost', async size => {
+    for (let seed = 1; seed <= 6; seed++) {
+      const net = network(size), all = [...net.voters.keys()], voters = net.of(...all), question = place(`account/${seed}`), liar = seed % size, live = all.filter(i => i !== liar)
+      let n = seed, lossy = true, highest = 0
+      const random = () => { n = (n * 1_103_515_245 + 12_345) % 2 ** 31; return n / 2 ** 31 }
+      net.cut = () => lossy && random() < 0.4
+      await split(net, question, voters, all.map(i => i === liar ? null : i % 2 === 0 ? A : B), live)
+      const lied = net.say(net.voters[liar]!, { places: [{ ...question, entry: B }] })
+      const told = new Set<string>()
+      // The logs of all come to hold the same, once a second
+      let due = net.clock.time
+      const lie = () => {
+        if (net.clock.time >= due) { due = net.clock.time + 1_000; net.exchange(); net.clock.after(1_000, () => undefined) }
+        const named = [...net.voters[live[0]!]!.log.values()].filter(v => v.places.length > 0).map(v => v.id)
+        for (const { by, agreements } of [...net.signed]) if (by !== liar) for (const { try: round } of agreements) {
+          highest = Math.max(highest, round)
+          for (const to of live) for (const step of ['propose', 'prevote', 'precommit'] as const) {
+            if (told.has(`${round}/${to}/${step}`)) continue
+            told.add(`${round}/${to}/${step}`)
+            const answer = random() < 0.5 ? A : B
+            net.say(net.voters[liar]!, { agreements: [step === 'propose' ? { ...question, try: round, step, answer, backed: null, votes: named, throughMs: null } : { ...question, try: round, step, answer: random() < 0.3 ? null : answer }] }, [net.voters[to]!])
+          }
+        }
+        return everyone(net, question, live)()
+      }
+      expect(lied.length).toBeGreaterThan(0)
+      await net.run(5_000, lie)
+      lossy = false
+      const atHeal = highest
+      await net.run(600_000, lie)
+      expect(new Set(answers(net, question, live)).size, `seed ${seed}`).toBe(1)
+      expect(answers(net, question, live)).not.toContain(null)
+      expect(Math.max(...live.map(i => net.voters[i]!.agreed.get(questionKey(DOMAIN, question))!.try)), `seed ${seed}`).toBeLessThanOrEqual(atHeal + size)
+      for (const i of live) expect(net.saidTwice(i)).toEqual([])
+      net.stop()
+    }
+  })
+
   it('however much a liar says besides', async () => {
     const net = network(5), question = place('account/ada'), voters = net.of(0, 1, 2, 3), liar = net.voters[3]!, watcher = net.voters[4]!
     await net.start(4)
@@ -163,7 +206,8 @@ describe('voters agree on what their first votes left open', () => {
     const net = network(4), voters = net.of(0, 1, 2, 3), question = net.placeWhere(0, voters)
     for (const i of [0, 1, 2, 3]) await net.start(i)
     net.voters[0]!.crash = crash
-    await split(net, question, voters, [A, A, B, B])
+    for (const [i, entry] of [A, A, B, B].entries()) net.say(net.voters[i]!, { places: [{ ...question, entry }] })
+    net.ask(question, voters)
     // It proposes, and is gone in the middle of saying so
     for (let i = 0; i < 20; i++) { await new Promise(resolve => setTimeout(resolve, 10)); await net.quiet() }
     expect(net.signed.filter(v => v.by === 0 && v.agreements.length > 0).length).toBe(crash === 'before' ? 0 : 1)
@@ -178,26 +222,39 @@ describe('voters agree on what their first votes left open', () => {
     net.stop()
   })
 
-  it.each([[0, true], [500, true], [0, false], [70, false], [500, false]])('says nothing more where its key spoke somewhere else, in try %i, %s: before it opens the question', async (n, before) => {
-    const net = network(4), voters = net.of(0, 1, 2, 3), question = net.placeWhere(0, voters), next = net.placeWhere(1, voters, 'account/ben')
+  it.each([[0, 'before it opens the question'], [500, 'before it opens the question'], [0, 'before it says anything'], [70, 'before it says anything'], [500, 'before it says anything'], [0, 'while it votes'], [500, 'while it votes']])('says nothing more on what its key spoke on somewhere else, in try %i, %s', async (n, when) => {
+    const net = network(4), voters = net.of(0, 1, 2, 3), question = net.placeWhere(0, voters), next = net.placeWhere(1, voters, 'account/ben'), me = net.voters[0]!
     for (const i of [0, 1, 2, 3]) await net.start(i)
-    const elsewhere = () => net.say(net.voters[0]!, { agreements: [{ ...question, try: n, step: 'prevote', answer: B }] })
-    if (before) elsewhere()
+    const elsewhere = () => net.say(me, { agreements: [{ ...question, try: n, step: 'prevote', answer: B }] })
+    if (when === 'before it opens the question') elsewhere()
     else {
       // Without first votes it has nothing to say yet
       net.ask(question, voters)
       await net.quiet()
-      expect(net.voters[0]!.driver!.status(question)).toMatchObject({ phase: 'deciding', error: null })
-      elsewhere()
+      expect(me.driver!.status(question)).toMatchObject({ phase: 'deciding', error: null })
+      if (when === 'before it says anything') elsewhere()
+      // Nobody hears it, so nothing is agreed yet
+      else net.cut = (a, b) => a === 0 && b !== 0
     }
     await split(net, question, voters, [A, A, B, B])
+    if (when === 'while it votes') {
+      await net.run(100, () => net.signed.some(v => v.by === 0 && v.agreements.length > 0))
+      expect(net.signed.some(v => v.by === 0 && v.agreements.length > 0)).toBe(true)
+      net.cut = () => false
+      elsewhere()
+    }
+    const said = () => net.signed.filter(v => v.by === 0).flatMap(v => v.agreements)
+    await net.quiet()
+    const before = said().length
     await net.run(60_000, everyone(net, question, [1, 2, 3]))
-    expect(net.signed.filter(v => v.by === 0).flatMap(v => v.agreements).length).toBe(1)
+    expect(said().length).toBe(before)
     expect(answers(net, question, [0, 1, 2, 3])).not.toContain(null)
-    // Known from the start, that concerns this question alone. While it runs somebody else has its key
-    await split(net, next, voters, [A, A, B, B])
+    // Its journal was an old copy, and on what comes after its new entry it may vote. If it spoke since the start, somebody else has its key
+    expect(me.driver!.error?.slice(0, 26) ?? null).toBe(when === 'while it votes' ? 'CONSENSUS_SIGNED_ELSEWHERE' : null)
+    me.afterLoss.add(next.topic)
+    await split(net, next, voters, [null, A, B, B])
     await net.run(60_000, everyone(net, next, [0, 1, 2, 3]))
-    expect(net.signed.filter(v => v.by === 0).flatMap(v => v.agreements).some(a => a.topic === next.topic)).toBe(before)
+    expect(said().some(a => a.topic === next.topic)).toBe(when !== 'while it votes')
     net.stop()
   })
 
@@ -239,38 +296,53 @@ describe('voters agree on what their first votes left open', () => {
       net.stop()
     })
 
-    it('also with a journal from an old copy, or a new one: the others say what it said before', async () => {
-      for (const lost of [false, true]) {
-        const net = network(4), voters = net.of(0, 1, 2, 3), all = [0, 1, 2, 3], question = net.placeWhere(0, voters), next = net.placeWhere(1, voters, 'account/ben'), me = net.voters[0]!
-        for (const i of all) await net.start(i)
-        const old = new MemoryBytesStore()
-        for (const key of await me.store.keys('')) await old.put(key, (await me.store.get(key))!)
-        for (const i of all) await net.drive(net.voters[i]!, voters).first(question, voters, () => i < 2 ? A : B)
-        // It stops in the middle of the question, and nobody can settle that without it
-        net.cut = (a, b) => a === 3 || b === 3
-        net.ask(question, voters)
-        await net.run(2_000)
-        me.driver!.close()
-        const said = net.signed.filter(v => v.by === 0).length
-        expect(said).toBeGreaterThan(1)
-        me.store = lost ? new MemoryBytesStore() : old
-        me.log.clear()
-        me.last = null
-        me.agreed.clear()
-        await net.start(0, lost ? { create: true } : {})
-        net.cut = () => false
-        net.exchange()
-        expect(await me.driver!.first(question, voters, () => B)).toEqual(A)
-        await net.run(120_000, everyone(net, question, all))
-        expect(new Set(answers(net, question, all)).size).toBe(1)
-        // On the next one it votes along again
-        await split(net, next, voters, [A, A, B, B])
-        await net.run(60_000, everyone(net, next, all))
-        expect(net.signed.filter(v => v.by === 0).flatMap(v => v.agreements).some(a => a.topic === next.topic)).toBe(true)
-        expect(net.saidTwice(0)).toEqual([])
-        expect(named(net, 0, question)).toEqual([hex(A)])
-        net.stop()
+    it.each([['an old copy of its journal', false], ['no journal any more', true]])('and with %s nothing, until something comes after an entry it wrote since', async (_, lost) => {
+      const net = network(4), voters = net.of(0, 1, 2, 3), all = [0, 1, 2, 3], question = net.placeWhere(0, voters), next = net.placeWhere(1, voters, 'account/ben'), later = net.placeWhere(2, voters, 'account/cleo'), me = net.voters[0]!
+      for (const i of all) await net.start(i)
+      const old = new MemoryBytesStore()
+      for (const key of await me.store.keys('')) await old.put(key, (await me.store.get(key))!)
+      for (const i of all) await net.drive(net.voters[i]!, voters).first(question, voters, () => i < 2 ? A : B)
+      // It stops in the middle of the question, and nobody can settle that without it
+      net.cut = (a, b) => a === 3 || b === 3
+      net.ask(question, voters)
+      await net.run(2_000)
+      me.driver!.close()
+      const said = () => net.signed.filter(v => v.by === 0).length, before = said()
+      expect(before).toBeGreaterThan(1)
+      me.store = lost ? new MemoryBytesStore() : old
+      me.log.clear()
+      me.last = null
+      me.agreed.clear()
+      await net.start(0, lost ? { create: lostJournal() } : {})
+      net.cut = () => false
+      net.exchange()
+      expect(await me.driver!.first(question, voters, () => B)).toBeNull()
+      const number = me.number
+      expect(number).toMatch(/^[0-9a-f]{64}$/u)
+      // The others go on without it, also on what it can't have seen: nothing shows that yet
+      net.ask(next, voters)
+      await me.driver!.settled()
+      expect(me.driver!.status(next)).toMatchObject({ phase: 'lost', error: null })
+      await split(net, next, voters, [null, A, B, B])
+      await net.run(120_000, () => everyone(net, question, all)() && everyone(net, next, all)())
+      for (const q of [question, next]) {
+        expect(answers(net, q, all)).not.toContain(null)
+        expect(new Set(answers(net, q, all)).size).toBe(1)
       }
+      expect(said()).toBe(before)
+      // Another start changes nothing in that
+      me.driver!.close()
+      await net.start(0, {})
+      me.afterLoss.add(later.topic)
+      expect(await net.drive(me, voters).first(next, voters, () => A)).toBeNull()
+      expect(await me.driver!.first(later, voters, () => A)).toEqual(A)
+      await split(net, later, voters, [null, A, B, B])
+      await net.run(60_000, everyone(net, later, all))
+      expect(me.number).toBe(number)
+      expect(net.signed.filter(v => v.by === 0).slice(before).flatMap(v => [...v.places, ...v.agreements]).map(q => q.topic)).not.toEqual([])
+      expect(net.signed.filter(v => v.by === 0).slice(before).flatMap(v => [...v.places, ...v.agreements]).every(q => q.topic === later.topic)).toBe(true)
+      expect(net.saidTwice(0)).toEqual([])
+      net.stop()
     })
 
     it.each([
@@ -484,19 +556,33 @@ describe('voters agree on what their first votes left open', () => {
     })
   })
 
-  it('waits less and less for one that says nothing, but never gives it no chance', async () => {
+  it('waits less and less for one that says nothing, never gives it no chance, and waits for it as before once it proposes', async () => {
     const net = network(4), voters = net.of(0, 1, 2, 3), live = [0, 1, 2], took: number[] = []
-    for (let turn = 0; turn < 24; turn++) {
-      const question = { ...place('account/ada'), after: filled(turn + 1) }
+    let turn = 0
+    for (const i of live) net.slow.set(i, 500)
+    const next = async () => {
+      const question = { ...place('account/ada'), after: filled(++turn) }, from = net.clock.time
       await split(net, question, voters, [A, A, B, null], live, turn)
-      const from = net.clock.time
-      await net.run(60_000, everyone(net, question, live))
-      if (net.first(question, voters, turn) === 3) took.push(net.clock.time - from)
+      return { question, from, by: net.first(question, voters, turn) }
     }
-    // The vote that follows takes a second more
+    const silent = async (turns: number) => {
+      for (let n = 0; n < turns; n++) {
+        const { question, from, by } = await next()
+        await net.run(60_000, everyone(net, question, live))
+        if (by === 3) took.push(net.clock.time - from)
+      }
+    }
+    await silent(24)
+    // Votes take as long as before, only the wait for a proposal gets shorter
     expect(took[0]).toBeGreaterThanOrEqual(3_000)
-    expect(took.at(-1)).toBeLessThan(took[0]! - 2_000)
-    expect(took.at(-1)).toBeGreaterThanOrEqual(500)
+    expect(took.at(-1)).toBe(took[0]! - 2_500)
+    expect(took.length).toBeGreaterThan(4)
+    const { question } = await next(), most = took[0]!
+    net.say(net.voters[3]!, { agreements: [{ ...question, try: 40, step: 'propose', answer: A, backed: null, votes: [filled(1)], throughMs: null }] })
+    await net.run(60_000, everyone(net, question, live))
+    took.length = 0
+    await silent(4)
+    expect(took).toEqual([most])
     net.stop()
   })
 

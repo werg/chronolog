@@ -348,6 +348,12 @@ impl SigningScheme for EnvelopeScheme {
     fn encode_signature(signature: &Authentication) -> Vec<u8> {
         signature.0.as_bytes().to_vec()
     }
+    fn decode_public_key(bytes: &[u8]) -> Result<Peer, String> {
+        serde_json::from_slice(bytes).map_err(|e| e.to_string())
+    }
+    fn encode_public_key(public_key: &Peer) -> Vec<u8> {
+        serde_json::to_vec(public_key).expect("a member's number is JSON")
+    }
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Member {
@@ -430,6 +436,8 @@ impl Context for WireContext {
     type Vote = VoteRecord;
     type Extension = ();
     type SigningScheme = EnvelopeScheme;
+    // Never asked: the host keeps the time
+    type Timeouts = LinearTimeouts;
     fn select_proposer<'a>(
         &self,
         members: &'a Members,
@@ -511,6 +519,7 @@ impl From<Timeout> for WireTimeout {
                 TimeoutKind::Prevote => TimerKind::Prevote,
                 TimeoutKind::Precommit => TimerKind::Precommit,
                 TimeoutKind::Rebroadcast => TimerKind::Rebroadcast,
+                TimeoutKind::FinalizeHeight(_) => unreachable!("the driver never schedules it"),
             },
         }
     }

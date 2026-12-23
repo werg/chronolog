@@ -24,6 +24,7 @@
  * no settled or refused fact is decided again; only held facts are named, dated within the lane's
  * segment and the authority's cut. A violating answer changes nothing and is reported.
  */
+import { sameStep, type StepName } from '@chronolog/authority'
 import { bytesToHex, perfCount, sha256Sync } from '@chronolog/canonical'
 import { encodeKernelCbor } from '@chronolog/kernel'
 import { cachedPinnedWasm, callPinnedWasm } from '@chronolog/materializer/pinned-wasm'
@@ -48,11 +49,8 @@ export interface SequenceBinding {
   readonly from: number
   readonly policy: SequencePolicy
   readonly program: SequenceProgram
-  /**
-   * How often the log was taken from its signers by a recovery before this binding (0: never). Every header under it
-   * names the number, so nobody can hide a recovery, and of two headers at one height that with the higher number is the later.
-   */
-  readonly recovery: number
+  /** The log's last step at that position. Every header under it names it, so nobody can hide a step. */
+  readonly step: StepName
 }
 
 /** One stretch of a domain's history on this lane, in the authority domain's positions. */
@@ -97,8 +95,8 @@ export type SequenceWait =
   | { readonly kind: 'conflict' }
   | { readonly kind: 'start'; readonly height: number }
   | { readonly kind: 'closed' }
-  /** A certificate came that names a later recovery than any known here: the acts of that recovery are missing, unless the certificate is a forgery. */
-  | { readonly kind: 'recovery'; readonly recovery: number }
+  /** A certificate came that names a step no binding here has, later than the last one or another in its place: the facts that made it are missing, unless the certificate is a forgery. */
+  | { readonly kind: 'step'; readonly step: StepName }
   /** This device certifies the batches of a private domain whose key it does not hold: it orders nothing (`LogSession.finality`). */
   | { readonly kind: 'key' }
   /** This device certifies the batches of a domain whose policy asks for the application's state, and does not know it here yet (`LogSession.attachAppState`; `error`: why the host has none). */
@@ -185,7 +183,7 @@ const REFS = new WeakMap<SequenceBinding, string>()
 /** A binding's identity: its position, policy and program. */
 export function sequenceBindingRef(b: SequenceBinding): string {
   let ref = REFS.get(b)
-  if (ref === undefined) REFS.set(b, ref = bytesToHex(sha256Sync(encodeKernelCbor({ from: Number.isFinite(b.from) ? b.from : null, policy: b.policy, program: b.program.ref, recovery: b.recovery }))))
+  if (ref === undefined) REFS.set(b, ref = bytesToHex(sha256Sync(encodeKernelCbor({ from: Number.isFinite(b.from) ? b.from : null, policy: b.policy, program: b.program.ref, step: b.step }))))
   return ref
 }
 
@@ -342,8 +340,6 @@ export class SequenceRuntime {
       this.#hold(c.domain, now, { certificate: c, digest, by })
       return now.conflicts.length > before ? 'conflict' : 'added'
     }
-    // Made before a recovery known here, under a number no binding has: nothing will ever certify it
-    if (bindings.some(b => b.recovery > c.batch.recovery) && !bindings.some(b => b.recovery === c.batch.recovery)) return 'invalid'
     if (!e.unjudged.some(h => sequenceBatchDigest(h.logId, h.domain, h.batch) === digest)) {
       e.unjudged.push(c)
       // The lowest heights are what settles next: past the bound, the highest goes
@@ -475,8 +471,8 @@ export class SequenceRuntime {
       }
       const next = [...e.certificates.get(height)?.values() ?? []].find(h => h.by.includes(ref) && (named === undefined || h.digest === named))
       if (next === undefined) {
-        const recovery = Math.max(binding.recovery, ...e.unjudged.map(c => c.batch.recovery))
-        e.waiting = recovery > binding.recovery ? { kind: 'recovery', recovery } : { kind: 'certificate' }
+        const step = e.unjudged.map(c => c.batch.step).find(s => !input.segment.bindings.some(b => sameStep(b.step, s)))
+        e.waiting = step !== undefined ? { kind: 'step', step } : { kind: 'certificate' }
         break
       }
       const { batch } = next.certificate
@@ -584,7 +580,7 @@ export class SequenceRuntime {
     if (evidence !== null && evidence.length > MAX_CERTIFICATE_BYTES) return null
     const input = encodeVerifierCall({
       state: chain.height === start.height ? new Uint8Array() : encodeSequenceState(chain), evidence, decide: true,
-      context: encodeSequenceContext(this.#options.logId, domain, b.policy, b.recovery, b.from, start), ceiling, held, proposal: proposal.map(f => f.id).sort(), ...(check ? { check: true } : {}),
+      context: encodeSequenceContext(this.#options.logId, domain, b.policy, b.step, b.from, start), ceiling, held, proposal: proposal.map(f => f.id).sort(), ...(check ? { check: true } : {}),
     })
     perfCount('finality.verifierCalls')
     const out = callPinnedWasm(compiled, 'verify_finality', input, { kind: 'verifier', maxInstructions: verifierFuelBudget(input.length), result: 'bytes', maxOutputBytes: MAX_VERIFIER_OUTPUT_BYTES })
@@ -605,8 +601,8 @@ export interface HeaderCheck {
   readonly domain: string
   readonly policy: SequencePolicy
   readonly epoch: number
-  /** The recovery the caller knows of (`SequenceBinding.recovery`): a header after a later one is an error of its own (`SEQUENCE_RECOVERY_UNKNOWN`). */
-  readonly recovery: number
+  /** The step of that binding (`SequenceBinding.step`). A header under another one is an error of its own (`SEQUENCE_STEP_OTHER`): the caller may not know the log's last step yet. */
+  readonly step: StepName
   readonly header: SequenceHeader
   readonly proof: Uint8Array
 }
@@ -617,14 +613,14 @@ export interface HeaderCheck {
  * the next one). That the binding is the one in force at that height is the caller's to know.
  */
 export async function checkSequenceHeader(check: HeaderCheck, program: SequenceProgram = SEQUENCE_PROGRAM): Promise<{ readonly valid: boolean; readonly digest: string }> {
-  const { logId, domain, policy, epoch, recovery, header, proof } = check
-  const problem = sequencePolicyProblem(policy) ?? sequenceHeaderProblem(header) ?? (proof.length + 256 > MAX_CERTIFICATE_BYTES ? 'proof' : null)
+  const { logId, domain, policy, epoch, step, header, proof } = check
+  const problem = sequencePolicyProblem(policy) ?? sequenceHeaderProblem(header) ?? (proof.length + 320 > MAX_CERTIFICATE_BYTES ? 'proof' : null)
   if (problem !== null) throw new Error(`SEQUENCE_HEADER_INVALID: ${problem}`)
-  if (header.recovery > recovery) throw new Error(`SEQUENCE_RECOVERY_UNKNOWN: the header names recovery ${header.recovery}, and ${recovery} is the last one known here`)
+  if (!sameStep(header.step, step)) throw new Error(`SEQUENCE_STEP_OTHER: the header names step ${header.step.number} (${header.step.hash}), and the binding step ${step.number} (${step.hash})`)
   const compiled = await prepareProgram(program, undefined)
   const input = encodeVerifierCall({
     state: new Uint8Array(), evidence: encodeHeaderEvidence(header, proof), decide: true, check: true,
-    context: encodeSequenceContext(logId, domain, policy, recovery, epoch, sequenceGenesis(logId, domain)), ceiling: Number.POSITIVE_INFINITY, held: [], proposal: [],
+    context: encodeSequenceContext(logId, domain, policy, step, epoch, sequenceGenesis(logId, domain)), ceiling: Number.POSITIVE_INFINITY, held: [], proposal: [],
   })
   const out = callPinnedWasm(compiled, 'verify_finality', input, { kind: 'verifier', maxInstructions: verifierFuelBudget(input.length), result: 'bytes', maxOutputBytes: MAX_VERIFIER_OUTPUT_BYTES })
   if (!out.ok) throw new Error(`SEQUENCE_HEADER_UNCHECKED: ${out.reason}`)

@@ -4,7 +4,7 @@
 //! Incoming votes/proposals are authenticated by the configured host service before the driver;
 //! proposal validation calls the common interpretation executor. Missing input suspends a step.
 use malachite_core_types::{
-    CommitCertificate, Context, Height, NilOrVal, PolkaCertificate, Proposal, Round,
+    Context, ExtendedCommitCertificate, Height, NilOrVal, PolkaCertificate, Proposal, Round,
     SignedProposal, SignedVote, ThresholdParam, Timeout, Validator, ValidatorSet, Validity, Value,
     ValueId, Vote, VoteType,
 };
@@ -138,24 +138,20 @@ pub struct BftHost<C: Context + Debug> {
     durable: DurableBftState<C>,
     poisoned: bool,
     scheduled: Vec<(C::Height, Timeout)>,
-    /// What the votes of this height in the journal say, by round, step and answer.
-    tallies: BTreeMap<(Round, VoteType, ValueId<C>), Tally>,
+    /// Votes of members who had said something else first in the same step. The driver counts first
+    /// words. These wait here until an answer has a quorum with them, and go in as its certificate.
+    second_words: BTreeMap<Place<C>, Vec<SignedVote<C>>>,
 }
 
-/// The votes for one answer in one step of a round, each member's once.
-#[derive(Clone, Copy, Debug, Default)]
-struct Tally {
-    weight: u64,
-    /// What those weigh for whom it is the first word in this step. The driver counts only these.
-    first_words: u64,
-}
+/// A round, a step in it, and an answer.
+type Place<C> = (Round, VoteType, ValueId<C>);
 
 /// What an event is to those already in the journal.
 enum Known {
     New,
     Same,
-    /// The member voted for something else in this step.
-    OtherWord,
+    /// The member said something else first in this step.
+    SecondWord,
 }
 
 impl<C: Context + Debug> BftHost<C> {
@@ -210,7 +206,7 @@ impl<C: Context + Debug> BftHost<C> {
             durable: DurableBftState::default(),
             poisoned: false,
             scheduled: Vec::new(),
-            tallies: BTreeMap::new(),
+            second_words: BTreeMap::new(),
         };
         let mut effects = Vec::new();
         for event in &durable.events {
@@ -454,7 +450,7 @@ impl<C: Context + Debug> BftHost<C> {
             durable: DurableBftState::default(),
             poisoned: false,
             scheduled: Vec::new(),
-            tallies: BTreeMap::new(),
+            second_words: BTreeMap::new(),
         };
         let (output, _) =
             candidate.transition(BftEvent::Start, &Known::New, verification, false)?;
@@ -485,9 +481,9 @@ impl<C: Context + Debug> BftHost<C> {
     }
 
     /// Authenticate retries, then omit messages whose one-vote/proposal slot has already
-    /// been consumed. A second proposal in a round is rejected. A member's second word in a vote is
-    /// taken once first words of more than a third of the weight name the same answer. It may be what
-    /// others counted, and counts for its own answer alone. Until then it is `Missing`.
+    /// been consumed. A member's second word, in a vote or a proposal, is taken once first words of
+    /// more than a third of the weight name the same answer. It may be what others counted, and
+    /// counts for its own answer alone. Until then it is `Missing`.
     ///
     /// Any quorum has that much from members that don't lie. And first words can name only two answers
     /// that often, so what a liar makes up adds nothing to the journal.
@@ -498,29 +494,37 @@ impl<C: Context + Debug> BftHost<C> {
     ) -> Result<Known, BftError> {
         match event {
             BftEvent::Proposal(proposal) | BftEvent::ReceivedProposal(proposal, _) => {
-                if let Some(old) = self
+                let (mut other, mut same_value) = (false, false);
+                for old in self
                     .durable
                     .events
                     .iter()
                     .filter_map(BftEvent::received_proposal)
-                    .find(|old| {
+                    .filter(|old| {
                         old.height() == proposal.height()
                             && old.round() == proposal.round()
                             && old.validator_address() == proposal.validator_address()
                     })
                 {
-                    let member = self
-                        .members
-                        .get_by_address(proposal.validator_address())
-                        .ok_or_else(|| BftError::Invalid("unknown proposer".into()))?;
-                    if !verification.authenticate_proposal(proposal, member) {
-                        return Err(BftError::Invalid("proposal signature".into()));
+                    if old.message == proposal.message {
+                        self.authenticate_proposal(proposal, verification)?;
+                        return Ok(Known::Same);
                     }
-                    return if old.message == proposal.message {
-                        Ok(Known::Same)
-                    } else {
-                        Err(BftError::Invalid("equivocating proposal".into()))
-                    };
+                    other = true;
+                    same_value |= old.value().id() == proposal.value().id();
+                }
+                if other {
+                    self.authenticate_proposal(proposal, verification)?;
+                    let value = proposal.value().id();
+                    if same_value {
+                        return Err(BftError::Invalid("equivocating proposal".into()));
+                    }
+                    if ![VoteType::Prevote, VoteType::Precommit]
+                        .into_iter()
+                        .any(|step| self.may_decide(&(proposal.round(), step, value.clone())))
+                    {
+                        return Err(BftError::Missing(vec!["protocol/first-votes".into()]));
+                    }
                 }
             }
             BftEvent::Vote(vote) => {
@@ -537,23 +541,25 @@ impl<C: Context + Debug> BftHost<C> {
                         continue;
                     }
                     if old.message == vote.message {
-                        self.authenticate(vote, verification)?;
+                        self.authenticate_vote(vote, verification)?;
                         return Ok(Known::Same);
                     }
                     other = true;
                 }
                 if other {
-                    self.authenticate(vote, verification)?;
+                    self.authenticate_vote(vote, verification)?;
                     // Nothing rests on who voted for no answer
                     return match vote.value() {
                         NilOrVal::Nil => Err(BftError::Invalid("equivocating vote".into())),
-                        NilOrVal::Val(value)
-                            if self.may_decide(vote.round(), vote.vote_type(), value) =>
-                        {
-                            Ok(Known::OtherWord)
-                        }
-                        NilOrVal::Val(_) => {
-                            Err(BftError::Missing(vec!["protocol/first-votes".into()]))
+                        NilOrVal::Val(value) => {
+                            let place = (vote.round(), vote.vote_type(), value.clone());
+                            if self.weight(&place) >= self.quorum() {
+                                Ok(Known::Same)
+                            } else if self.may_decide(&place) {
+                                Ok(Known::SecondWord)
+                            } else {
+                                Err(BftError::Missing(vec!["protocol/first-votes".into()]))
+                            }
                         }
                     };
                 }
@@ -575,12 +581,26 @@ impl<C: Context + Debug> BftHost<C> {
         Ok(Known::New)
     }
 
-    /// The weight of the member who signed `vote`.
-    fn authenticate(
+    fn authenticate_proposal(
+        &self,
+        proposal: &SignedProposal<C>,
+        verification: &impl BftVerification<C>,
+    ) -> Result<(), BftError> {
+        let member = self
+            .members
+            .get_by_address(proposal.validator_address())
+            .ok_or_else(|| BftError::Invalid("unknown proposer".into()))?;
+        if !verification.authenticate_proposal(proposal, member) {
+            return Err(BftError::Invalid("proposal signature".into()));
+        }
+        Ok(())
+    }
+
+    fn authenticate_vote(
         &self,
         vote: &SignedVote<C>,
         verification: &impl BftVerification<C>,
-    ) -> Result<u64, BftError> {
+    ) -> Result<(), BftError> {
         let member = self
             .members
             .get_by_address(vote.validator_address())
@@ -588,71 +608,78 @@ impl<C: Context + Debug> BftHost<C> {
         if !verification.authenticate_vote(vote, member) {
             return Err(BftError::Invalid("vote signature".into()));
         }
-        Ok(member.voting_power())
-    }
-
-    /// Whether first words of more than a third of the weight name `value`.
-    fn may_decide(&self, round: Round, step: VoteType, value: &ValueId<C>) -> bool {
-        self.tallies
-            .get(&(round, step, value.clone()))
-            .is_some_and(|t| {
-                u128::from(t.first_words) * 3 > u128::from(self.members.total_voting_power())
-            })
-    }
-
-    fn decides(&self, round: Round, step: VoteType, value: &ValueId<C>) -> bool {
-        self.tallies
-            .get(&(round, step, value.clone()))
-            .is_some_and(|t| t.weight >= decision_quorum(self.members.total_voting_power()))
-    }
-
-    /// A proposal that names an earlier round waits here until the prevotes of that round for its own
-    /// value are in, or enough precommits decide it.
-    fn admit_backing(&self, proposal: &SignedProposal<C>) -> Result<(), BftError> {
-        let value = proposal.value().id();
-        if proposal.pol_round().is_defined()
-            && !self.decides(proposal.pol_round(), VoteType::Prevote, &value)
-            && !self.decides(proposal.round(), VoteType::Precommit, &value)
-        {
-            return Err(BftError::Missing(vec!["protocol/backing-prevotes".into()]));
-        }
-        // At most one value of a round can have them
-        let quorum = decision_quorum(self.members.total_voting_power());
-        if self.tallies.iter().any(|((round, step, id), tally)| {
-            *round == proposal.round()
-                && *step == VoteType::Prevote
-                && *id != value
-                && tally.weight >= quorum
-        }) {
-            return Err(BftError::Invalid(
-                "this round's prevotes are for another value".into(),
-            ));
-        }
         Ok(())
     }
 
-    /// The votes in the journal for one answer, each member's once, with `last` that isn't in it yet.
-    fn votes_for(
-        &self,
-        (round, step, value): &(Round, VoteType, ValueId<C>),
-        last: &SignedVote<C>,
-    ) -> Vec<SignedVote<C>> {
-        self.durable
-            .events
-            .iter()
-            .filter_map(|event| match event {
-                BftEvent::Vote(vote) => Some(vote),
-                _ => None,
-            })
-            .chain([last])
-            .filter(|vote| {
-                vote.height() == self.driver.height()
-                    && vote.round() == *round
-                    && vote.vote_type() == *step
-                    && matches!(vote.value(), NilOrVal::Val(id) if id == value)
-            })
-            .cloned()
-            .collect()
+    fn quorum(&self) -> u64 {
+        decision_quorum(self.members.total_voting_power())
+    }
+
+    /// What the driver has counted for an answer.
+    fn weight(&self, (round, step, value): &Place<C>) -> u64 {
+        self.driver.votes().per_round(*round).map_or(0, |votes| {
+            votes
+                .votes()
+                .get_weight(*step, &NilOrVal::Val(value.clone()))
+        })
+    }
+
+    /// Whether more than a third of the weight has named this answer.
+    fn may_decide(&self, place: &Place<C>) -> bool {
+        u128::from(self.weight(place)) * 3 > u128::from(self.members.total_voting_power())
+    }
+
+    /// The certificate for an answer that has a quorum only with second words, once.
+    fn certificate(&mut self, place: &Place<C>) -> Option<Input<C>> {
+        let counted = self.weight(place);
+        let second = self.second_words.get(place)?;
+        let more = second.iter().fold(0, |sum: u64, vote| {
+            sum + self
+                .members
+                .get_by_address(vote.validator_address())
+                .map_or(0, Validator::voting_power)
+        });
+        if counted >= self.quorum() || counted + more < self.quorum() {
+            return None;
+        }
+        let mut votes = self.second_words.remove(place)?;
+        let (round, step, value) = place.clone();
+        if let Some(first) = self.driver.votes().per_round(round) {
+            votes.extend(first.received_votes().iter().cloned());
+        }
+        let height = self.driver.height();
+        // Both take only the votes for this answer in this step
+        Some(match step {
+            VoteType::Prevote => {
+                Input::PolkaCertificate(PolkaCertificate::new(height, round, value, votes))
+            }
+            VoteType::Precommit => Input::CommitCertificate(ExtendedCommitCertificate::from_votes(
+                height, round, value, votes,
+            )),
+        })
+    }
+
+    /// Run the driver on one input and on the rounds it opens.
+    fn drive(&mut self, input: Input<C>, outputs: &mut Vec<Output<C>>) -> Result<(), BftError> {
+        let mut index = outputs.len();
+        let mut next = Some(input);
+        while let Some(input) = next.take() {
+            outputs.extend(
+                self.driver
+                    .process(input)
+                    .map_err(|error| BftError::Invalid(error.to_string()))?,
+            );
+            while index < outputs.len() && next.is_none() {
+                if index >= 4096 {
+                    return Err(BftError::Invalid("transition work limit".into()));
+                }
+                if let Output::NewRound(height, round) = outputs[index] {
+                    next = Some(Input::NewRound(height, round, self.proposer(round)));
+                }
+                index += 1;
+            }
+        }
+        Ok(())
     }
 
     pub fn height(&self) -> C::Height {
@@ -721,17 +748,17 @@ impl<C: Context + Debug> BftHost<C> {
             }
             _ => None,
         };
-        let mut certificate = None;
+        let mut place = None;
         let input = match event {
             BftEvent::Start => {
                 if self.driver.round().is_defined() {
                     return Err(BftError::Invalid("height already started".into()));
                 }
-                Input::NewRound(
+                Some(Input::NewRound(
                     self.driver.height(),
                     Round::ZERO,
                     self.proposer(Round::ZERO),
-                )
+                ))
             }
             BftEvent::Propose(round, value) => {
                 if round != self.driver.round() || &self.proposer(round) != self.driver.address() {
@@ -744,7 +771,7 @@ impl<C: Context + Debug> BftHost<C> {
                         "invalid locally proposed interpretation".into(),
                     ));
                 }
-                Input::ProposeValue(round, value)
+                Some(Input::ProposeValue(round, value))
             }
             BftEvent::Proposal(proposal) | BftEvent::ReceivedProposal(proposal, _) => {
                 if proposal.height() != self.driver.height()
@@ -754,63 +781,34 @@ impl<C: Context + Debug> BftHost<C> {
                 {
                     return Err(BftError::Invalid("proposal context".into()));
                 }
-                let validator = self
-                    .members
-                    .get_by_address(proposal.validator_address())
-                    .ok_or_else(|| BftError::Invalid("unknown proposer".into()))?;
-                if !verification.authenticate_proposal(&proposal, validator) {
-                    return Err(BftError::Invalid("proposal signature".into()));
-                }
+                self.authenticate_proposal(&proposal, verification)?;
                 self.admit_round(proposal.round())?;
-                self.admit_backing(&proposal)?;
                 let validity = match recorded {
                     Some(validity) => validity,
                     None => verification.validate_value(proposal.height(), proposal.value())?,
                 };
                 record = BftEvent::ReceivedProposal(proposal.clone(), validity);
-                Input::Proposal(proposal, validity)
+                Some(Input::Proposal(proposal, validity))
             }
             BftEvent::Vote(vote) => {
                 if vote.height() != self.driver.height() || vote.round().is_nil() {
                     return Err(BftError::Invalid("vote context".into()));
                 }
-                let weight = self.authenticate(&vote, verification)?;
+                self.authenticate_vote(&vote, verification)?;
                 self.admit_round(vote.round())?;
-                if let NilOrVal::Val(value) = vote.value().clone() {
-                    let place = (vote.round(), vote.vote_type(), value);
-                    let quorum = decision_quorum(self.members.total_voting_power());
-                    self.transition_started = true;
-                    let tally = self.tallies.entry(place.clone()).or_default();
-                    let before = tally.weight;
-                    tally.weight += weight;
-                    if !matches!(known, Known::OtherWord) {
-                        tally.first_words += weight;
-                    }
-                    // Without a liar's other word the driver counts this far by itself
-                    if tally.weight > tally.first_words && before < quorum && tally.weight >= quorum
-                    {
-                        let votes = self.votes_for(&place, &vote);
-                        let (round, step, value) = place;
-                        certificate = Some(match step {
-                            VoteType::Prevote => Input::PolkaCertificate(PolkaCertificate::new(
-                                self.driver.height(),
-                                round,
-                                value,
-                                votes,
-                            )),
-                            VoteType::Precommit => Input::CommitCertificate(
-                                CommitCertificate::new(self.driver.height(), round, value, votes),
-                            ),
-                        });
-                    }
+                if let NilOrVal::Val(value) = vote.value() {
+                    place = Some((vote.round(), vote.vote_type(), value.clone()));
                 }
-                match (known, certificate.take()) {
-                    (Known::OtherWord, None) => return Ok((Vec::new(), record)),
-                    (Known::OtherWord, Some(proof)) => proof,
-                    (_, proof) => {
-                        certificate = proof;
-                        Input::Vote(vote)
+                match (known, &place) {
+                    (Known::SecondWord, Some(place)) => {
+                        self.transition_started = true;
+                        self.second_words
+                            .entry(place.clone())
+                            .or_default()
+                            .push(vote);
+                        None
                     }
+                    _ => Some(Input::Vote(vote)),
                 }
             }
             BftEvent::Timeout(height, timeout) => {
@@ -824,7 +822,7 @@ impl<C: Context + Debug> BftHost<C> {
                     .ok_or_else(|| BftError::Invalid("unscheduled or stale timeout".into()))?;
                 self.transition_started = true;
                 self.scheduled.remove(index);
-                Input::TimeoutElapsed(timeout)
+                Some(Input::TimeoutElapsed(timeout))
             }
             BftEvent::Advance(expected) => {
                 let (_, decided) = self
@@ -836,41 +834,23 @@ impl<C: Context + Debug> BftHost<C> {
                 }
                 self.transition_started = true;
                 self.scheduled.clear();
-                self.tallies.clear();
+                self.second_words.clear();
                 self.driver
                     .move_to_height(self.driver.height().increment(), self.members.clone());
-                Input::NewRound(
+                Some(Input::NewRound(
                     self.driver.height(),
                     Round::ZERO,
                     self.proposer(Round::ZERO),
-                )
+                ))
             }
         };
         self.transition_started = true;
-        let mut outputs = self
-            .driver
-            .process(input)
-            .map_err(|error| BftError::Invalid(error.to_string()))?;
-        if let Some(proof) = certificate {
-            outputs.extend(
-                self.driver
-                    .process(proof)
-                    .map_err(|error| BftError::Invalid(error.to_string()))?,
-            );
+        let mut outputs = Vec::new();
+        if let Some(input) = input {
+            self.drive(input, &mut outputs)?;
         }
-        let mut index = 0;
-        while index < outputs.len() {
-            if let Output::NewRound(height, round) = outputs[index] {
-                let extra = self
-                    .driver
-                    .process(Input::NewRound(height, round, self.proposer(round)))
-                    .map_err(|error| BftError::Invalid(error.to_string()))?;
-                outputs.extend(extra);
-            }
-            index += 1;
-            if index > 4096 {
-                return Err(BftError::Invalid("transition work limit".into()));
-            }
+        if let Some(proof) = place.and_then(|place| self.certificate(&place)) {
+            self.drive(proof, &mut outputs)?;
         }
         for output in &outputs {
             if let Output::ScheduleTimeout(timeout) = output {

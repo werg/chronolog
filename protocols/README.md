@@ -9,7 +9,7 @@ describes their role, the drivers, the journal and lazy loading. This page cover
 | Component | Pinned dependency or interface | Responsibility |
 | --- | --- | --- |
 | `src/raft.rs` | TiKV `raft` 0.7.0 | Elections, replication, log matching, commitment and snapshot transfer through `RawNode`. No ReadIndex: read-index traffic is refused. |
-| `src/bft.rs`, `src/bft_wire.rs` | Malachite core driver and state machine 0.5.0 | Tendermint votes, rounds, locks, valid values and decisions through the complete upstream driver, with exact bounded JSON records. |
+| `src/bft.rs`, `src/bft_wire.rs` | Malachite core driver and state machine 0.9.0 | Tendermint votes, rounds, locks, valid values and decisions through the complete upstream driver, with exact bounded JSON records. |
 | `src/step/` | `chronolog-consensus-step/v1` | One synchronous state machine for both profiles, with explicit host effects and exact acknowledgments. |
 | `abi/` | `wasm32-wasip1` reactor | The step machine's only transport: `packages/materializer/wasm/engine.wasm`. |
 | `tests/` | Stateright 0.31.0 | Finite exploration of the production cores and of the persistence and acknowledgment machine, plus step ABI tests. |
@@ -95,5 +95,5 @@ from side channels.
 - [Raft extended paper](https://raft.github.io/raft.pdf).
 - [TiKV raft-rs](https://github.com/tikv/raft-rs) and [RawNode durability contract](https://tikv.github.io/doc/raft/raw_node/struct.RawNode.html).
 - [CometBFT consensus specification](https://github.com/cometbft/cometbft/blob/main/spec/consensus/consensus.md).
-- [Malachite core driver](https://docs.rs/informalsystems-malachitebft-core-driver/0.5.0/).
+- [Malachite core driver](https://docs.rs/arc-malachitebft-core-driver/0.9.0/).
 - [Stateright](https://github.com/stateright/stateright).

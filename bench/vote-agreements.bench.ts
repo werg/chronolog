@@ -38,7 +38,7 @@ const driver = new VoteAgreements({
     votes: () => log.filter(v => v.by === ids[SELF]),
     propose: () => ({ answer, votes: named, throughMs: null }),
     judge: () => 'valid',
-    vote: said => { own.push([...said.agreements]); return Promise.resolve(idOf('own', own.length)) },
+    vote: said => { own.push([...said.agreements]); return Promise.resolve([{ id: idOf('own', own.length), by: ids[SELF]!, places: [], agreements: said.agreements }]) },
     askOwn: heard => { for (const id of ids) heard(id) },
     handOn: () => undefined,
     agreed: (_, a) => { agreed.push(a) },

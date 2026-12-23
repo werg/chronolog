@@ -50,6 +50,7 @@ import type { LogCheckpointBase } from './log-session-store.js'
 import { assertKnownOptions, bytesToHex, equalBytes, optionKeys, perfCount, perfTime, perfTimeAsync, sha256Sync } from '@chronolog/canonical'
 import { preloadMLDSA65 } from '@chronolog/protocol/primitives'
 import { preloadStateTree } from '@chronolog/state-tree'
+import { sameStep, type StepName } from '@chronolog/authority'
 import { epochKeyCommitment } from '@chronolog/crypto'
 import type { IncrementalDatalogViews, RelationDeltaListener } from '@chronolog/datalog'
 import { computeFactId, computeIntentId, importedFactOf, prewarmSignatures, verifyEnvelopeOuter, DomainFoldEngine, FoldInterruptedError, encodeKernelCbor, isEvidenceAssertionPart, verifySignedFact, type FoldRow, type AuthorityOracle, type CommandOutcomeRecord, type DomainProgram, type EncryptedFactEnvelope, type FactAssumption, type FactTarget, type NegentropyItem, type DomainFoldHeads, type SignedFact, type FoldInterruption, type PendingStep, type WriteResult, RESULTS_MAX, type FactPart, type UnsignedFact, type ComputeRunner, type ComputePriority, type SignatureCheck, type JetRegistry, computeTotalFuel, DEFAULT_COST_SCHEDULE } from '@chronolog/kernel'
@@ -239,8 +240,8 @@ const LIVE_KEEP_EVERY = 8
 /** How long a device holds a new group key before it proposes to write a domain's state under it, and how long it waits after the first time in vain. */
 const STATE_KEY_SETTLE_MS = 60_000
 const STATE_KEY_RETRY_MAX_MS = 3_600_000
-/** Whether the chain only waits for its next certificate. One that names an unknown recovery may be a forgery, and holds nobody up. */
-const awaitsBatch = (waiting: SequenceWait | null): boolean => waiting?.kind === 'certificate' || waiting?.kind === 'recovery'
+/** Whether the chain only waits for its next certificate. One that names an unknown step may be a forgery, and holds nobody up. */
+const awaitsBatch = (waiting: SequenceWait | null): boolean => waiting?.kind === 'certificate' || waiting?.kind === 'step'
 /** How often work that needs a domain at rest lets writes go first. */
 const DOMAIN_LOCK_YIELDS = 3
 /** How often a fold still going on tells the page what it shows by now. */
@@ -8033,8 +8034,8 @@ export class LogSession {
   #ownBatch(domain: string, agreed?: (key: number) => boolean): SequenceBatch | 'app-state' | null {
     const next = this.#nextBatch(domain)
     if (next === null) return null
-    const { chain, policy, recovery } = this.#laneRecord(domain)!, format = policy!.stateBefore, registers = this.#authorityView!.registersAt(next.authorityMs)
-    const batch: SequenceBatch = { ...next, recovery, programs: programsRoot(registers.bindings, domain) }
+    const { chain, policy, step } = this.#laneRecord(domain)!, format = policy!.stateBefore, registers = this.#authorityView!.registersAt(next.authorityMs)
+    const batch: SequenceBatch = { ...next, step, programs: programsRoot(registers.bindings, domain) }
     if (format === undefined) return batch
     const key = this.#nextStateKey(domain, chain, next.authorityMs, agreed), root = key === null ? null : this.#appStateFor(domain, chain, format, key)
     return root === null || key === null ? 'app-state' : { ...batch, stateBefore: { format, root, key, authority: authorityRoot(registers) } }
@@ -8123,8 +8124,8 @@ export class LogSession {
     const policy = lane?.policy
     if (lane === undefined || policy === undefined || policy === null || lane.chain.height !== chain.height || lane.chain.head !== chain.head) return 'wait'
     if (lane.conflicts.length > 0 && lane.waiting?.kind === 'conflict') return 'invalid'
-    // A later number: the acts of that recovery are still to come here
-    if (batch.recovery !== lane.recovery) return batch.recovery > lane.recovery ? 'wait' : 'invalid'
+    // The facts that made its step may still be to come here, and a lower number is no sign of an earlier step (`StepName`)
+    if (!sameStep(batch.step, lane.step)) return 'wait'
     const quiet = this.#quietRoot(domain, policy.stateBefore)
     if (quiet !== null && batch.stateBefore?.root !== quiet) return 'invalid'
     const known = this.#knownFacts.get(domain)
@@ -8151,7 +8152,7 @@ export class LogSession {
   }
 
   /**
-   * This device's side of `domain` for a committee driver (`SequenceCommittee.open`'s `host`, without
+   * This device's side of `domain` for a committee driver (`BatchVoter.open`'s `host`, without
    * its transport): where the chain stands, the batch to propose, the judgement of a peer's, and
    * where a decided certificate goes. A driver has no other way in than its certificates.
    * `seat` is the committee that certifies the next height while this device's key is in it, and
@@ -8159,7 +8160,7 @@ export class LogSession {
    */
   sequenceHost(domain: string): {
     readonly now: () => number
-    readonly seat: () => { readonly policy: SequencePolicy; readonly epoch: number } | null
+    readonly seat: () => { readonly policy: SequencePolicy; readonly step: StepName; readonly epoch: number } | null
     readonly dueAt: () => number | null
     readonly chain: () => SequenceChain
     /** `agreed`: whether enough members hold a new state key, where the driver knows. */
@@ -8179,7 +8180,7 @@ export class LogSession {
       seat: () => {
         const lane = this.#laneRecord(domain)
         const policy = lane?.policy ?? null, epoch = lane?.epoch ?? null
-        return policy !== null && epoch !== null && this.#seatIn(policy) >= 0 ? { policy, epoch } : null
+        return lane !== undefined && policy !== null && epoch !== null && this.#seatIn(policy) >= 0 ? { policy, step: lane.step, epoch } : null
       },
       dueAt: () => this.#batchDueAt(domain),
       chain: () => this.#lanes.runtime.position(domain).chain,

@@ -7,6 +7,7 @@
  * time everything is decided through. A domain that was never on the lane has no record here, and
  * nothing of this module runs for it.
  */
+import { NO_STEP, type StepName } from '@chronolog/authority'
 import { compareAuthored } from './log-entries.js'
 import { SEQUENCE_PROGRAM } from './finality-sequence.js'
 import type { DomainDecisions, FactDecision, HeldFact } from './log-anchors.js'
@@ -93,8 +94,8 @@ export interface LaneRecord extends DomainDecisions {
   readonly policy: SequencePolicy | null
   /** The position of that policy's binding (what its committee's votes name). */
   readonly epoch: number | null
-  /** The recovery that binding stands after (`SequenceBinding.recovery`). */
-  readonly recovery: number
+  /** The log's last step at that position (`SequenceBinding.step`). */
+  readonly step: StepName
 }
 
 export interface LaneInput {
@@ -160,7 +161,7 @@ export class SessionLanes {
   #certifying(segment: LaneSegment, resolve: ResolveRegistry): readonly SequenceBinding[] {
     return segment.bindings.flatMap(b => {
       const { verifier, policy } = b.verifier
-      return isSequencePolicy(policy) ? [{ from: b.from, policy, program: this.#programFor(verifier, policy, resolve(verifier, b.from)), recovery: 0 }] : []
+      return isSequencePolicy(policy) ? [{ from: b.from, policy, program: this.#programFor(verifier, policy, resolve(verifier, b.from)), step: NO_STEP }] : []
     })
   }
 
@@ -224,7 +225,7 @@ export class SessionLanes {
     }
     const record: LaneRecord = {
       decisions, finalThroughMs: through, waitingOn, order, cuts, chain: this.runtime.position(domain).chain,
-      waiting: last?.waiting ?? null, conflicts: last?.conflicts ?? [], policy: last?.active?.policy ?? null, epoch: last?.active?.from ?? null, recovery: last?.active?.recovery ?? 0,
+      waiting: last?.waiting ?? null, conflicts: last?.conflicts ?? [], policy: last?.active?.policy ?? null, epoch: last?.active?.from ?? null, step: last?.active?.step ?? NO_STEP,
     }
     this.#records.set(domain, record)
     return record

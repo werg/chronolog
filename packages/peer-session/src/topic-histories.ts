@@ -84,11 +84,13 @@ const goesFirst = (a: TopicEntry, b: TopicEntry, topic: string, claims: Readonly
  * - `waitMs`: it can. How long past its date a voter waits before naming it, so that an earlier one has
  *   time to come. Voters who differ in that are only slower. None where the first one ends the topic
  *   anyway, as for a thing that is sold whole.
+ * - `workMs`: it may be much work, so for this long past its date it is as one that isn't here yet, and
+ *   smaller ones go past it. Otherwise all of them would stand behind it, whoever paid for it.
  * - `first`: it goes before all others but a change. Where many entries want several things together
  *   and come to nothing, whoever wants one of them alone would otherwise wait for each. If it hangs on
  *   what came before, say `null` until that is settled: on `first` too, all who can say have to agree.
  */
-export type MayComeNext = (entry: TopicEntry, topic: string) => { readonly waitMs: number; readonly first?: true } | false | null
+export type MayComeNext = (entry: TopicEntry, topic: string) => { readonly waitMs: number; readonly workMs?: number; readonly first?: true } | false | null
 
 export interface PlaceNaming {
   readonly topic: string
@@ -129,12 +131,14 @@ export function placeVote({ topic, last, held, mayComeNext, clock, sinceMs, unkn
     if (may === false) continue
     if (may === null) { unknown.push(e); continue }
     if (pointless?.(e) === true) continue
+    const fit = due + (may.workMs ?? 0)
+    if (fit > nowMs) { dueNext = Math.min(dueNext, fit); continue }
     judged.push(e)
     if (may.first === true) claims.add(e)
     if (first !== null && goesFirst(first, e, topic, claims)) continue
     first = e
     // By its date and not by when it came: whoever sends one after another, each dated earlier, puts nothing off
-    fromMs = due + may.waitMs
+    fromMs = fit + may.waitMs
   }
   if (first === null) return { entry: null, againMs: dueNext === Infinity ? null : dueNext }
   // However many of the others come one after another, they hold up the place once, from when the first that can be judged was here

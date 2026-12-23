@@ -155,6 +155,12 @@ impl SigningScheme for Scheme {
     fn encode_signature(signature: &u64) -> Vec<u8> {
         signature.to_le_bytes().to_vec()
     }
+    fn decode_public_key(bytes: &[u8]) -> Result<u64, Self::DecodingError> {
+        Self::decode_signature(bytes)
+    }
+    fn encode_public_key(key: &u64) -> Vec<u8> {
+        Self::encode_signature(key)
+    }
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Part;
@@ -179,6 +185,7 @@ impl Context for Ctx {
     type Vote = VoteRecord;
     type Extension = ();
     type SigningScheme = Scheme;
+    type Timeouts = LinearTimeouts;
     fn select_proposer<'a>(&self, members: &'a Members, height: H, round: Round) -> &'a Member {
         &members.0[((height.0 - 1 + round.as_u32().unwrap_or(0) as u64) % members.count() as u64)
             as usize]
@@ -284,9 +291,19 @@ fn open_with(
     journal: &MemoryBftJournal<Ctx>,
     verification: &impl BftVerification<Ctx>,
 ) -> Result<BftHost<Ctx>, BftError> {
+    open_at(H(1), n, id, journal, verification)
+}
+/// The height says whose turn it is to propose first.
+fn open_at(
+    height: H,
+    n: u64,
+    id: u64,
+    journal: &MemoryBftJournal<Ctx>,
+    verification: &impl BftVerification<Ctx>,
+) -> Result<BftHost<Ctx>, BftError> {
     BftHost::recover(
         Ctx,
-        H(1),
+        height,
         members(n),
         Peer(id),
         journal.0.clone(),
@@ -929,5 +946,232 @@ fn members_agree_whatever_one_of_four_says() {
         if let Some((_, value)) = network.nodes[node].decided() {
             assert_eq!(value, Revision(1), "member {}", node + 1);
         }
+    }
+}
+
+/// Members of whom the last `liars` tell each other member something else. Whatever one member was
+/// told reaches everybody in the end, as entries of a log and relayed messages do.
+struct Rumours {
+    height: H,
+    network: Network,
+    honest: usize,
+    said: Vec<BftEvent<Ctx>>,
+    /// How far each has listened, and what it can't take yet.
+    heard: Vec<(usize, Vec<BftEvent<Ctx>>)>,
+    random: u64,
+}
+impl Rumours {
+    fn new(size: u64, liars: u64, seed: u64) -> Self {
+        let honest = (size - liars) as usize;
+        let height = H(1 + seed % size);
+        let mut network = Network::sized(size);
+        for (id, node) in network.nodes.iter_mut().enumerate() {
+            let empty = MemoryBftJournal::default();
+            *node = open_at(height, size, id as u64 + 1, &empty, &VerifiedFixture).unwrap();
+        }
+        let mut rumours = Self {
+            height,
+            network,
+            honest,
+            said: Vec::new(),
+            heard: vec![(0, Vec::new()); honest],
+            random: seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1,
+        };
+        for node in 0..honest {
+            rumours.tell(node, BftEvent::Start);
+        }
+        rumours
+    }
+    fn below(&mut self, n: usize) -> usize {
+        self.random ^= self.random << 13;
+        self.random ^= self.random >> 7;
+        self.random ^= self.random << 17;
+        (self.random % n as u64) as usize
+    }
+    /// Whether the member took it, or never will.
+    fn tell(&mut self, node: usize, event: BftEvent<Ctx>) -> bool {
+        let network = &mut self.network;
+        let output =
+            match network.nodes[node].step(event, &VerifiedFixture, &mut network.journals[node]) {
+                Ok(output) => output,
+                Err(BftError::Missing(_) | BftError::Deferred { .. }) => return false,
+                Err(BftError::Invalid(_)) => return true,
+                Err(error) => panic!("{error:?}"),
+            };
+        let me = node as u64 + 1;
+        for effect in output {
+            match effect {
+                Output::Propose(proposal) => self
+                    .said
+                    .push(BftEvent::Proposal(SignedMessage::new(proposal, me))),
+                Output::Vote(vote) => self.said.push(BftEvent::Vote(SignedMessage::new(vote, me))),
+                Output::GetValue(_, round, _) => {
+                    let value = Revision(1000 * me + u64::from(round.as_u32().unwrap()));
+                    self.tell(node, BftEvent::Propose(round, value));
+                }
+                _ => {}
+            }
+        }
+        true
+    }
+    /// A value somebody named already, a new one, or none.
+    fn any_answer(&mut self) -> NilOrVal<u64> {
+        let named: Vec<u64> = self
+            .said
+            .iter()
+            .filter_map(|event| match event {
+                BftEvent::Proposal(p) => Some(p.message.value.0),
+                BftEvent::Vote(v) => match v.message.value {
+                    NilOrVal::Val(value) => Some(value),
+                    NilOrVal::Nil => None,
+                },
+                _ => None,
+            })
+            .collect();
+        match self.below(6) {
+            0 => NilOrVal::Nil,
+            1 => NilOrVal::Val(500 + self.below(5) as u64),
+            _ if named.is_empty() => NilOrVal::Nil,
+            _ => NilOrVal::Val(named[self.below(named.len())]),
+        }
+    }
+    /// One liar says something to one member about a round.
+    fn lie(&mut self, node: usize, round: Round) {
+        let liars = self.network.size as usize - self.honest;
+        let author = (self.honest + self.below(liars)) as u64 + 1;
+        let answer = self.any_answer();
+        let proposes = self.network.nodes[node].proposer(round) == Peer(author);
+        let event = match (self.below(3), answer) {
+            (0, NilOrVal::Val(value)) if proposes => {
+                let back = self.below(round.as_u32().unwrap() as usize + 1) as u32;
+                let pol = if back == 0 {
+                    Round::Nil
+                } else {
+                    Round::new(back - 1)
+                };
+                BftEvent::Proposal(SignedMessage::new(
+                    Ctx.new_proposal(self.height, round, Revision(value), pol, Peer(author)),
+                    author,
+                ))
+            }
+            (1, answer) => BftEvent::Vote(SignedMessage::new(
+                Ctx.new_prevote(self.height, round, answer, Peer(author)),
+                author,
+            )),
+            (_, answer) => BftEvent::Vote(SignedMessage::new(
+                Ctx.new_precommit(self.height, round, answer, Peer(author)),
+                author,
+            )),
+        };
+        self.said.push(event.clone());
+        self.tell(node, event);
+    }
+    /// Everybody hears everything said so far, and what they answer to it.
+    fn everybody_hears(&mut self) {
+        loop {
+            let mut moved = false;
+            for node in 0..self.honest {
+                let (from, mut waiting) = std::mem::take(&mut self.heard[node]);
+                let news = self.said[from..].to_vec();
+                self.heard[node].0 = from + news.len();
+                moved |= !news.is_empty();
+                waiting.extend(news);
+                for event in waiting {
+                    if self.tell(node, event.clone()) {
+                        moved = true;
+                    } else {
+                        self.heard[node].1.push(event);
+                    }
+                }
+            }
+            if !moved {
+                return;
+            }
+        }
+    }
+    fn time_passes(&mut self, node: usize) {
+        for (height, timeout) in self.network.nodes[node].scheduled().to_vec() {
+            self.tell(node, BftEvent::Timeout(height, timeout));
+        }
+    }
+    fn agree(&self) {
+        let mut decided = (0..self.honest).filter_map(|node| self.network.nodes[node].decided());
+        if let Some((_, first)) = decided.next() {
+            assert!(decided.all(|(_, value)| value == first), "two decisions");
+        }
+    }
+    fn last_round(&self) -> Round {
+        (0..self.honest)
+            .map(|node| self.network.nodes[node].round())
+            .max()
+            .unwrap()
+    }
+    /// After any beginning at all, how many rounds it takes once messages arrive in time.
+    fn rounds_until_all_decide(&mut self) -> u32 {
+        for _ in 0..60 * self.honest {
+            let node = self.below(self.honest);
+            match self.below(8) {
+                0 => self.time_passes(node),
+                1..=3 => {
+                    let round = self.network.nodes[node].round();
+                    self.lie(node, round);
+                }
+                _ if self.said.is_empty() => {}
+                _ => {
+                    let which = self.below(self.said.len());
+                    let event = self.said[which].clone();
+                    self.tell(node, event);
+                }
+            }
+            self.agree();
+        }
+        let begun = self.last_round().as_u32().unwrap();
+        for _ in 0..100 {
+            // The liars get their word in first, in every round
+            let round = self.last_round();
+            for node in 0..self.honest {
+                for _ in 0..4 {
+                    self.lie(node, round);
+                }
+            }
+            self.everybody_hears();
+            self.agree();
+            let now = self.last_round().as_u32().unwrap();
+            if (0..self.honest).all(|node| self.network.nodes[node].decided().is_some()) {
+                return now - begun;
+            }
+            for node in 0..self.honest {
+                self.time_passes(node);
+            }
+        }
+        panic!("the committee stands still");
+    }
+}
+
+/// Liars weigh less than a third. Once messages arrive in time, one turn through the proposers
+/// brings everybody to a decision. It can take that long: a member may have bound itself to a value
+/// for votes the others heard of only after that round, and then it has to propose it itself.
+#[test]
+fn liars_neither_split_a_committee_nor_bring_it_to_a_standstill() {
+    for (size, liars, runs) in [(4, 1, 250), (7, 2, 60), (10, 3, 20)] {
+        let mut most = 0;
+        for seed in 1..=runs {
+            let mut rumours = Rumours::new(size, liars, seed);
+            most = most.max(rumours.rounds_until_all_decide());
+            for node in 0..rumours.honest {
+                let journal = &rumours.network.journals[node];
+                let again = open_at(
+                    rumours.height,
+                    size,
+                    node as u64 + 1,
+                    journal,
+                    &VerifiedFixture,
+                )
+                .unwrap();
+                assert_eq!(again.decided(), rumours.network.nodes[node].decided());
+            }
+        }
+        println!("{size} members, {liars} of them liars: at most {most} rounds more");
+        assert!(u64::from(most) <= size, "{size} members took {most} rounds");
     }
 }

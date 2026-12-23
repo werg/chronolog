@@ -30,7 +30,7 @@ for (const entry of globalThis.WebAssembly.Module.imports(module)) {
 }
 await writeFile(join(out, 'engine.wasm'), bytes)
 const manifests = {}
-for (const [name, profile, core] of [['raft', 'raft-cft', 'raft-rs@0.7.0'], ['bft', 'tendermint-bft', 'malachite-driver@0.5.0']]) {
+for (const [name, profile, core] of [['raft', 'raft-cft', 'raft-rs@0.7.0'], ['bft', 'tendermint-bft', 'malachite-driver@0.9.0']]) {
   manifests[name] = { format: 'chronolog-protocol-engine/v1', profile, core, wire: 'chronolog-consensus-step/v1', artifacts: {
     'wasm32-wasip1-step': hash(bytes),
   } }

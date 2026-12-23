@@ -22,7 +22,7 @@ included, accepts a batch only through the verifier the domain binds
 
 ### The drivers
 
-`SequenceCommittee` (Malachite) and `CrashCommittee` (Raft) each run one member of one domain's
+`BatchVoter` (Malachite) and `CrashCommittee` (Raft) each run one member of one domain's
 committee, behind one host interface: where the chain stands, what to propose, whether a batch is
 valid, where a certificate goes. `joinCommittee(session, options)` connects the one the binding names
 to a session and changes it with a rotation. Both work alike:
@@ -41,7 +41,7 @@ to a session and changes it with a rotation. Both work alike:
 - **Lost frames are asked for** (`want`). Malachite members pass on each other's messages. Raft
   messages are for one reader, so every member of a Raft committee needs a link to every other.
 
-| | `SequenceCommittee` | `CrashCommittee` |
+| | `BatchVoter` | `CrashCommittee` |
 | --- | --- | --- |
 | One certificate a height rests on | the protocol, with fewer than a third of the weight lying | each member signing one batch a height, whatever Raft did |
 | Leader | another each height | the last height's, until it is gone |
@@ -50,24 +50,39 @@ to a session and changes it with a rotation. Both work alike:
 ### One question at a time
 
 `Agreement` (`agreement.ts`) is the part around Malachite: a few members with weights, one engine, one
-record in the journal, one answer. `SequenceCommittee` asks it for each batch. `VoteAgreements`
-(`vote-agreements.ts`) asks it for whatever first votes left open: what comes next in a topic's
-[history](FINALITY.md#histories-by-topic), or a closing. **No session opens it yet.**
+record in the journal, one answer. `VoteAgreements` (`vote-agreements.ts`) runs one for each open question.
+There are two kinds, and **a vote says the same thing in both: only where it is kept differs.**
 
-- **Its messages are ordinary votes** (`agree/n`, [ENTRY_FORMAT.md](ENTRY_FORMAT.md) §11). They travel, are kept and are
-  shown to others like any vote, and one vote carries this device's steps on all open questions. What
-  was agreed is shown by the votes that precommit it (`agreedBy`), without the engine.
+- **In a log, whatever first votes left open:** what comes next in a topic's
+  [history](FINALITY.md#histories-by-topic), or a closing. The votes are entries (`agree/n`, [ENTRY_FORMAT.md](ENTRY_FORMAT.md) §11). They
+  travel, are kept and are shown to others like any vote, and one vote carries this device's steps on all open
+  questions. What was agreed is shown by the votes that precommit it (`agreedBy`), without the engine. **No session opens it yet.**
+- **For batches, which one comes after the last** (`BatchVoter`). Nobody gives a first word on that. Each step is a short
+  signed message, sent from member to member and gone once the batch is settled. The precommits make the
+  certificate. A log would otherwise get two votes of each member for every batch.
+
+What follows goes for both, if it doesn't say otherwise.
+
 - **The voters come with each question,** and may be others for the next one. Nobody is named beforehand,
   and they take turns to propose. A vote on one question counts for no other. Whoever has no vote in a question
   counts the precommits and never loads the engine.
 - **The first vote goes through the same journal** (`first`). It is written down before it goes out, so after a
   crash the same one goes out again and never another.
 - **After every start a voter first asks the others what it said before** (`askOwn`), and says nothing until they answer.
-  Its journal may be lost, or come from an old copy, and several voters restored from one backup would otherwise all
-  contradict themselves at once. Answers of more than two thirds of the weight, its own included, are enough at once, and after 30 s more
-  than half. So in a log of three one can be away. In a log of two the other one has to answer, and without it nothing gets final
-  anyway. Whoever votes alone waits for anybody who holds the log, 5 s at most. Where it learns of words its journal
-  doesn't know, it says nothing more on that question, and votes along on all others. If one turns up only after it has spoken, it says nothing more at all until the next start: somebody else may be using its key.
+  Its journal may be an old copy, and several voters restored from one backup would otherwise all
+  contradict themselves at once. It takes answers of more than two thirds of the weight, its own included, however long that
+  takes: with fewer nothing gets agreed anyway. Whoever votes alone waits for anybody who holds the log, 5 s at most.
+- **Where the quorum needs everybody, as in a log of three, more than half are enough for a first word after 30 s.** Such a log goes on by
+  first words while one is away. It opens no way to two results: a second one would take a second vote from every voter, so
+  one intact journal rules it out, whoever answered.
+- **A voter that knows of a loss is silent on everything that could have been open.** It writes an entry of its own with a
+  random number, and votes again only on what has that entry in its past (`after`): behind the batch that holds it, or a closing that covers it.
+  That was made after the loss, so it can't have voted there before. No clock is asked, and any number of voters may have lost theirs.
+  If too few are left to settle what is open, only a step of the log helps.
+- **If the others show it a vote that its journal doesn't know, the journal is an old copy,** and counts as lost. The vote is never taken over:
+  there may be others that nobody has yet. If one turns up only after it has spoken since the start, it says nothing more at all until the next start: somebody else may be using its key.
+- **An old copy that nobody notices counts like a liar.** That takes a copy of a whole running machine, put back while the votes it gave since were still on
+  their way, or had reached only those who are silent. Asking makes that rarer and can't rule it out: nobody shows a vote that nobody has.
 - **New voters begin only behind a closing by the ones before,** up to where they start (`follow`). `open` refuses them until
   that closing is shown. Otherwise two sets of voters could each give an answer for the same time.
 - **After a step of the log everything is asked anew,** under that step ([ENTRY_FORMAT.md](ENTRY_FORMAT.md) §11, `under`). A step names its voters
@@ -97,12 +112,32 @@ record in the journal, one answer. `SequenceCommittee` asks it for each batch. `
 - **A proposal may name an earlier try.** It counts once more than two thirds of the weight prevoted its own
   answer there. The engine waits for these prevotes, and whoever proposes hands them on.
 - **Two answers by one voter in one step are a lie,** and the two votes prove it. Each still counts for the
-  answer it names: others may have heard only the one that this device heard second.
+  answer it names, once enough others name it too ([below](#a-member-that-says-different-things)).
 - **What the application is asked for may fail.** It is asked again, and nothing else waits for it. An answer goes to the application first and then to the others.
 - **Whoever sees an answer hands on the votes that show it.** A liar can give its last precommit to one device
   alone, and the others would wait for good.
 - **A vote leaves only after its step is in the journal.** If the log shows a step by this device's key that the journal
   doesn't know, the key is in use elsewhere or the journal is an old copy, and the device stops (`CONSENSUS_SIGNED_ELSEWHERE`).
+
+### A member that says different things
+
+Malachite counts what a member says first in a step. A liar can tell each member something else first,
+so members can count different votes, and hold different proposals. Two answers never both win while
+liars weigh less than a third. To go on, the engine (`protocols/src/bft.rs`) takes a second word too:
+
+- **A second vote or proposal is taken once more than a third of the weight has named the same answer
+  first.** Until then it is `missing`, and the host offers it again. Any answer that can win has that
+  much from honest members, and a liar's inventions never fill the journal.
+- **Second votes count for the answer they name.** Once an answer has a quorum with them, the engine
+  gives Malachite a certificate of these votes. Members send each other no certificates: everybody makes
+  them from the votes that reach everybody anyway.
+- **What it rests on:** what one member was told has to reach the others. In a log every vote does anyway. In a
+  committee each member names what it holds once a second (`want`) and the others send it the rest, second words included.
+
+Once messages arrive in time, one turn through the proposers brings a decision. It can take that long: a
+member may have bound itself to a batch for votes the others heard of only after that round, and then it
+has to propose it itself. `protocols/tests/bft_stateright.rs` tries it with random liars in committees of
+4, 7 and 10; the most in 7,100 runs was 4 rounds.
 
 ### When members disagree about the application's state
 
@@ -139,13 +174,13 @@ Nobody begins a height before the last batch's time, so a batch dated ahead hold
 
 ### What the operator must keep
 
-- `create: true` starts a journal. Give it only for a key that has **never voted** in the domain. A
-  member that lost its journal must come back under a new key: with the old one it could sign against
-  what it signed before. Without `create` a missing journal refuses to open
-  (`CONSENSUS_SAFETY_STATE_MISSING`).
-- **Never restore the journal's store from a backup or snapshot.** An older copy looks like a valid
-  journal, and nothing in it can show that it is old. The member would vote again where it had voted.
-  If the store was restored, treat the journal as lost.
+- `create: true` starts a journal. Give it only for a key that has **never voted** in the domain.
+- **Keep the journal's store out of every backup.** A member restored without it knows of the loss, and comes back by itself where
+  the host can write its entry (`ownEntry`). A session can't yet. An older copy looks like a valid journal, and nothing in it shows that it is old.
+- Where the host can't, and in a `crash-quorum` committee always, a missing journal refuses to open (`CONSENSUS_SAFETY_STATE_MISSING`). Such a
+  member comes back under a new key.
+- `status().waiting` says what a silent member waits for: `asking` with the members that haven't answered yet, `journal-lost` until the
+  next batch with its entry (`next-batch`) or for good (`new-key`), or `needs-step` with the members whose journals are lost, when those left can't settle the batch.
 
 Reads come from the log. Neither core serves reads: Raft has no ReadIndex, and Malachite has no
 ordered-read barrier. A reader folds the domain's settled sequence like any other domain, and the

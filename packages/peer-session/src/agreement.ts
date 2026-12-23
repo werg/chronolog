@@ -1,8 +1,7 @@
 /**
  * One question, agreed on by Malachite: its members with their weights answer it once, in one engine
  * with one record of its steps in the journal. Who the members are, what an answer means, whether one
- * may be given and how a message is signed and carried is up to whoever asks (`AgreementHooks`):
- * `SequenceCommittee` for the next batch of a domain, `VoteAgreements` for what votes left open.
+ * may be given and how a message is signed and carried is up to `VoteAgreements` (`AgreementHooks`).
  *
  * The engine commits every step to the journal before its message is signed, so a restart says only
  * what it said before. What shows that a message is its member's is opaque to the engine and handed
@@ -92,8 +91,6 @@ export interface AgreementHooks<M extends AgreementMessage> {
   able?(): boolean
   /** The wait is over, and `member` had said nothing. */
   silent?(round: number, member: number): void
-  /** `precommits` decide for `answer`, each member's once. */
-  decided(round: number, answer: string, precommits: readonly M[]): Promise<void>
 }
 
 export interface AgreementOptions<M extends AgreementMessage> {
@@ -142,24 +139,27 @@ export class Agreement<M extends AgreementMessage> {
   readonly #options: AgreementOptions<M>
   readonly #hooks: AgreementHooks<M>
   readonly #quorum: number
+  readonly #total: number
   #core: EngineCore
   #controller!: ProtocolStepController
   #state: EngineState = { round: null, decision: null, timers: [] }
   readonly #timers = new Map<string, () => void>()
   /** The first message of every place that the engine took or no longer needed. */
   readonly #messages = new Map<string, M>()
-  /** What the votes in `#messages` and `#others` weigh, by round, kind and answer. */
+  /** What the votes in `#messages` weigh, by round, kind and answer. */
   readonly #weights = new Map<string, number>()
   /**
-   * Prevotes of members who had said something else in that step, by round, kind and answer. Only for
-   * proposals that rest on them (`#restsOn`), so a liar fills nothing. The engine gets them once they
-   * complete what the proposal rests on.
+   * Other words at a place that has one already, by `wordOf`. A liar says something else to each, and others may count
+   * what this member heard second. The engine takes such a word once more than a third of the weight
+   * named its answer first (`#named`): any quorum has that much from members that don't lie. Before that it isn't kept
+   * here, so a liar fills nothing, and whoever carries the messages offers it again once `named` grows.
    */
-  readonly #others = new Map<string, Map<number, M>>()
-  /** Messages the engine cannot take yet: an answer that waits, a round too far ahead. */
+  readonly #second = new Map<string, M>()
+  readonly #named = new Set<string>()
+  /** Messages the engine cannot take yet, by `wordOf`: an answer that waits, a round too far ahead. */
   readonly #later = new Map<string, M>()
   /** What to give the engine, in order. */
-  readonly #inputs: { readonly method: string; readonly params: unknown; readonly message?: M; readonly other?: true }[] = []
+  readonly #inputs: { readonly method: string; readonly params: unknown; readonly message?: M }[] = []
   /** This member's turn to propose, and it has no answer that is valid yet. */
   #owed = false
   #askAgain = false
@@ -174,6 +174,7 @@ export class Agreement<M extends AgreementMessage> {
     this.#hooks = options.hooks
     this.#core = core
     this.#quorum = agreementQuorum(options.weights)
+    this.#total = options.weights.reduce((sum, w) => sum + w, 0)
   }
 
   /** Begin, or go on from the journal. `run` lets it take its first steps. */
@@ -192,38 +193,29 @@ export class Agreement<M extends AgreementMessage> {
     return agreement
   }
 
-  static async isOpen(journal: ProtocolStepJournal, key: string): Promise<boolean> { return await journal.get(`${key}/core`) !== null }
-
   get round(): number | null { return this.#state.round }
   /** Why the engine takes nothing more here (its record is full), or null: then only the others' answer helps. */
   get full(): string | null { return this.#full }
   /** Whether something is waited for: an answer that can't be judged yet, one to propose, or a round to come. */
   get waiting(): boolean { return this.#later.size > 0 || this.#mayPropose() }
-  /** The proposals that wait for the prevotes they rest on, or null. Other words of the same members may be what is missing. */
-  get unbacked(): string | null {
-    const waiting = [...this.#later].filter(([, p]) => p.kind === 'proposal' && p.backed !== null && (this.#weights.get(backing(p)) ?? 0) < this.#quorum).map(([place]) => place)
-    return waiting.length === 0 ? null : waiting.sort().join()
-  }
-  /** Whether a waiting proposal rests on the prevote `m`. */
-  restsOn(m: AgreementMessage): boolean {
-    if (m.kind !== 'prevote' || m.answer === null) return false
-    for (const p of this.#later.values()) if (p.kind === 'proposal' && p.backed === m.round && p.answer === m.answer) return true
-    return false
-  }
-  /** What the others need not send: not the places where a waiting proposal rests on another word than the one held. */
-  held(): M[] {
-    const waiting = [...this.#later.values()].filter(p => p.kind === 'proposal' && p.backed !== null)
-    return this.messages().filter(m => m.kind !== 'prevote' || !waiting.some(p => p.backed === m.round && p.answer !== m.answer && this.#others.get(backing(p))?.has(m.member) !== true))
+  /** How many answers more than a third of the weight has named. When it grows, second words count that didn't before. */
+  get named(): number { return this.#named.size }
+  /** Whether another word at `m`'s place counts for its answer. */
+  #counts(m: AgreementMessage): boolean {
+    return m.answer !== null && (m.kind === 'proposal' ? (['prevote', 'precommit'] as const) : [m.kind]).some(kind => this.#named.has(tally({ ...m, kind })))
   }
   /** The prevotes a proposal for `answer` rests on. */
   prevotes(round: number, answer: string): M[] {
     const key = tally({ kind: 'prevote', round, answer })
-    return [...[...this.#messages.values()].filter(m => tally(m) === key), ...this.#others.get(key)?.values() ?? []]
+    return [...this.#messages.values(), ...this.#second.values()].filter(m => tally(m) === key)
   }
-  /** The first word at every place it holds. */
-  messages(): M[] { return [...this.#messages.values(), ...this.#later.values()] }
   /** What it holds at a member's place. */
-  at(place: string): M | undefined { return this.#messages.get(place) ?? this.#later.get(place) }
+  at(place: string): M | undefined { return this.#messages.get(place) ?? [...this.#later.values()].find(m => agreementPlace(m) === place) }
+  /** Whether it holds this very word. */
+  holds(m: AgreementMessage): boolean {
+    const first = this.#messages.get(agreementPlace(m))
+    return (first !== undefined && sameWord(first, m)) || this.#second.has(wordOf(m)) || this.#later.has(wordOf(m))
+  }
   /** Whether this member committed to `m` here, said or not. */
   committed(m: AgreementMessage): boolean {
     return this.#core.effects.some(e => e.body !== undefined && (e.kind === 'proposal' || e.kind === 'vote') && sameWord(this.#messageOf(e.body), m))
@@ -238,21 +230,16 @@ export class Agreement<M extends AgreementMessage> {
     const asked = this.#core.effects.some(e => e.kind === 'getValue' && e.round === round)
     if (asked && !this.#core.events.some(e => e.kind === 'propose' && e.round === round)) await this.#propose(round)
     for (const t of timers) this.#schedule(t)
-    if (decision !== null) await this.#decide(decision.round, decision.value.id)
+    if (decision !== null) this.#finish()
   }
 
   /** Give the engine a message that is its member's. */
   offer(m: M): void {
-    const first = this.#messages.get(agreementPlace(m))
-    if (first !== undefined) { if (!sameWord(first, m) && this.restsOn(m)) this.#keepOther(m); return }
-    this.#receive(m)
-  }
-
-  #receive(m: M, other?: true): void {
+    if (this.holds(m) || (this.#messages.has(agreementPlace(m)) && !this.#counts(m))) return
     const body: EngineBody = m.kind === 'proposal'
       ? { kind: 'proposal', height: ENGINE_HEIGHT, round: m.round, sender: this.#senderOf(m.member), polRound: m.backed, value: { id: m.answer! } }
       : { kind: 'vote', height: ENGINE_HEIGHT, round: m.round, sender: this.#senderOf(m.member), voteType: m.kind, id: m.answer }
-    this.#inputs.push({ method: 'receive', message: m, ...(other === undefined ? {} : { other }), params: { authenticatedSender: body.sender, body, authentication: this.#hooks.proof(m) } })
+    this.#inputs.push({ method: 'receive', message: m, params: { authenticatedSender: body.sender, body, authentication: this.#hooks.proof(m) } })
   }
 
   /** What had to wait may go now. */
@@ -268,8 +255,9 @@ export class Agreement<M extends AgreementMessage> {
     this.#askAgain = false
     while (this.#inputs.length > 0 && !this.#closed && !this.#done && this.#full === null) {
       const input = this.#inputs.shift()!, before = this.#state.round
-      if (input.message !== undefined && input.other === undefined) {
-        if (this.#messages.has(agreementPlace(input.message))) continue
+      if (input.message !== undefined) {
+        const second = this.#messages.has(agreementPlace(input.message))
+        if (this.holds(input.message) || (second && !this.#counts(input.message))) continue
         // Enough said the same: further ones can't change what the engine does, and would only fill its record
         if (input.message.kind !== 'proposal' && (this.#weights.get(tally(input.message)) ?? 0) >= this.#quorum) { this.#keep(input.message); continue }
         await this.#hooks.keep(input.message)
@@ -278,18 +266,18 @@ export class Agreement<M extends AgreementMessage> {
       if (this.#closed) return
       if (result.kind === 'unsupported') { this.#full = result.reason ?? 'unsupported'; return }
       if (result.kind === 'missing' || result.kind === 'deferred') {
-        if (input.message !== undefined && input.other === undefined) this.#later.set(agreementPlace(input.message), input.message)
+        if (input.message !== undefined) this.#later.set(wordOf(input.message), input.message)
         continue
       }
       if (result.kind !== 'applied') continue
-      if (input.message !== undefined && input.other === undefined) this.#keep(input.message)
+      if (input.message !== undefined) this.#keep(input.message)
       this.#state = result.state!
       this.#enter(this.#state.round!)
       for (const e of result.effects ?? []) {
         if (e.kind === 'proposal' || e.kind === 'vote') this.#say(e.body!)
         else if (e.kind === 'scheduleTimeout') this.#schedule(e.timeout!)
         else if (e.kind === 'getValue') await this.#propose(e.round!)
-        else if (e.kind === 'decide') await this.#decide(e.round!, e.body!.value!.id)
+        else if (e.kind === 'decide') this.#finish()
       }
       if (this.#state.round !== before) this.retry()
     }
@@ -324,28 +312,16 @@ export class Agreement<M extends AgreementMessage> {
   }
 
   #keep(m: M): void {
-    const place = agreementPlace(m), first = this.#messages.get(place)
-    // From the journal: the engine took another word of the same member as well
-    if (first !== undefined) { if (!sameWord(first, m)) this.#keepOther(m); return }
+    const place = agreementPlace(m), key = tally(m)
+    this.#later.delete(wordOf(m))
+    if (this.#messages.has(place)) { this.#second.set(wordOf(m), m); return }
     this.#messages.set(place, m)
-    this.#later.delete(place)
-    this.#weigh(m)
-  }
-
-  #keepOther(m: M): void {
-    const others = this.#others.get(tally(m)) ?? new Map<number, M>()
-    if (others.has(m.member)) return
-    this.#others.set(tally(m), others.set(m.member, m))
-    this.#weigh(m)
-  }
-
-  /** Once the prevotes are in that a waiting proposal rests on, the engine gets those it lacks, and the proposal again. */
-  #weigh(m: M): void {
-    const key = tally(m), before = this.#weights.get(key) ?? 0, weight = before + this.#options.weights[m.member]!
+    if (m.kind === 'proposal' || m.answer === null) return
+    const weight = (this.#weights.get(key) ?? 0) + this.#options.weights[m.member]!
     this.#weights.set(key, weight)
-    if (before >= this.#quorum || weight < this.#quorum || !this.restsOn(m)) return
-    for (const other of this.#others.get(key)?.values() ?? []) this.#receive(other, true)
-    for (const [place, p] of [...this.#later]) if (p.kind === 'proposal' && p.backed === m.round && p.answer === m.answer) { this.#later.delete(place); this.#receive(p) }
+    if (3 * weight <= this.#total || this.#named.has(key)) return
+    this.#named.add(key)
+    this.retry()
   }
 
   /** Say what the engine committed to, and hear it too. */
@@ -373,11 +349,11 @@ export class Agreement<M extends AgreementMessage> {
     this.#current = { round, ms: now, quick: 2 * (now - ms) >= slowRoundMs(this.#options.timing, before) ? 0 : quick + 1 }
   }
 
-  /** Whether those who haven't given their prevote yet can still make enough for the proposal. A liar that keeps back its own as the proposer holds up nobody. */
+  /** Whether those who haven't given their prevote yet can still make enough for the proposal. */
   #undecided(round: number, proposer: number): boolean {
     const prevote = (member: number) => this.at(agreementPlace({ kind: 'prevote', round, member }))
     const answer = this.at(agreementPlace({ kind: 'proposal', round, member: proposer }))?.answer ?? null
-    if (answer === null || prevote(proposer)?.answer !== answer) return false
+    if (answer === null) return false
     let weight = 0
     for (const [member, w] of this.#options.weights.entries()) {
       const heard = prevote(member)
@@ -410,21 +386,12 @@ export class Agreement<M extends AgreementMessage> {
     }))
   }
 
-  async #decide(round: number, answer: string): Promise<void> {
-    const precommits: M[] = []
-    let weight = 0
-    for (let member = 0; member < this.#options.weights.length && weight < this.#quorum; member++) {
-      const m = this.#messages.get(agreementPlace({ kind: 'precommit', round, member }))
-      if (m === undefined || m.answer !== answer) continue
-      precommits.push(m)
-      weight += this.#options.weights[member]!
-    }
-    if (weight < this.#quorum) throw new Error('COMMITTEE_DECISION_UNPROVEN')
+  /** It decided. Which votes show it, whoever carries them counts. */
+  #finish(): void {
     this.#done = true
     for (const cancel of this.#timers.values()) cancel()
     this.#timers.clear()
     this.#inputs.length = 0
-    await this.#hooks.decided(round, answer, precommits)
   }
 
   /** What the engine needs done before it goes on. */
@@ -447,7 +414,7 @@ export class Agreement<M extends AgreementMessage> {
 }
 
 const tally = (m: Pick<AgreementMessage, 'round' | 'kind' | 'answer'>): string => `${m.round}/${m.kind}/${m.answer}`
-const backing = (p: AgreementMessage): string => tally({ kind: 'prevote', round: p.backed!, answer: p.answer })
+const wordOf = (m: AgreementMessage): string => `${agreementPlace(m)}/${m.answer}/${m.backed}`
 
 /** The weight that decides: more than two thirds. */
 export const agreementQuorum = (weights: readonly number[]): number => Number(BigInt(weights.reduce((sum, w) => sum + w, 0)) * 2n / 3n) + 1

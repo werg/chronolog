@@ -217,6 +217,29 @@ describe('the histories of topics', () => {
     expect(vote(150, { later: none, own: none, strange: null })).toEqual(['own', null])
     expect(vote(100, { later: false, own: false, strange: false })).toEqual([null, null])
   })
+  it('are cast for small entries as if one that may be much work were not there, until its time is over', () => {
+    const START = 1_000, waitMs = 100, workMs = 20_000
+    const at = (id: string, atMs: number): TopicEntry => ({ id, atMs, writes: ['A'] }), big = at('big', START)
+    const named = (held: readonly TopicEntry[], nowMs: number, last: TopicEntry | null = null) => {
+      const { entry, againMs } = placeVote({ topic: 'A', last, held, mayComeNext: e => ({ waitMs, ...e.id === 'big' ? { workMs } : {} }), clock: { nowMs, aheadMs: 0 }, sinceMs: () => START, unknownMs: 50 })
+      return [entry?.id ?? null, againMs]
+    }
+    const small = Array.from({ length: 30 }, (_, i) => at(`small${i}`, START + 1 + i * 500))
+    small.forEach((e, i) => {
+      // Once a small one is in, the big one is out by its date, and its sender dates it anew
+      for (const held of [[at('big', e.atMs - 1), e], [e]]) {
+        const last = small[i - 1] ?? null
+        expect(named(held, e.atMs + waitMs - 1, last), e.id).toEqual([null, e.atMs + waitMs])
+        expect(named(held, e.atMs + waitMs, last), e.id).toEqual([e.id, null])
+      }
+    })
+    // Alone it has its turn after that, and the usual wait still holds
+    expect(named([big], START)).toEqual([null, START + workMs])
+    expect(named([big], START + workMs)).toEqual([null, START + workMs + waitMs])
+    expect(named([big], START + workMs + waitMs)).toEqual(['big', null])
+    // From then on it is the earliest again
+    expect(named([big, at('late', START + workMs)], START + workMs + waitMs)).toEqual(['big', null])
+  })
   it('are cast in time however many entries somebody sends, each dated before the last one', () => {
     const START = 1_000_000, unknownMs = 2_000, waitMs = 1_100
     const namedAfter = (kinds: (n: number) => readonly ('judged' | 'unknown')[], change?: 1 | 2): number | null => {

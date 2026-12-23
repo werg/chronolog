@@ -301,6 +301,7 @@ one there can come next, and only if the application lets it stand there (`MayCo
 author may write the topic. A voter names an entry some time after its date, so that an earlier one can still come.
 Counted from when it arrived, somebody could put that off for good by sending one after another, each dated a little earlier.
 Where only the first one gets anything, as with a thing that is sold whole, it names one at once.
+An entry that may be much work waits longer (`workMs`), and smaller ones go past it meanwhile, so nobody else's payment stands behind it.
 Where a voter can't tell yet whether an entry may come next, it asks for what is missing. Such entries hold up the others only once,
 however many there are, or anybody could stop a topic with some that nobody can judge. The same goes for an entry that the voter has named in its author's topic
 and that isn't decided there yet, also where nothing else waits: otherwise whoever watches a buyer could be quicker each time.

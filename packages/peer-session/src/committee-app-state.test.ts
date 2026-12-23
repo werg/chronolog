@@ -5,7 +5,7 @@ import { CrashCommittee } from './crash-committee.js'
 import { SEQUENCE_PROGRAM } from './finality-sequence.js'
 import { prepareProgram } from './finality-runtime.js'
 import { loadCommitteeEngine } from './native.js'
-import { SequenceCommittee } from './sequence-committee.js'
+import { BatchVoter } from './batch-voter.js'
 import { bftPolicy, certificateSigners, crashQuorumPolicy, sequenceBatchDigest, sequenceMembers, type SequencePolicyOptions } from './settled-sequence.js'
 
 /**
@@ -19,7 +19,7 @@ beforeAll(async () => {
   for (const kind of ['bft-qc', 'crash-quorum'] as const) engines.set(kind, await loadCommitteeEngine(kind))
   await prepareProgram(SEQUENCE_PROGRAM, undefined)
 })
-const BFT: Kind<Driver> = { policy: bftPolicy, open: o => SequenceCommittee.open(o), engine: () => engines.get('bft-qc')! }
+const BFT: Kind<Driver> = { policy: bftPolicy, open: o => BatchVoter.open(o), engine: () => engines.get('bft-qc')! }
 const RAFT: Kind<Driver> = { policy: crashQuorumPolicy, open: o => CrashCommittee.open(o), engine: () => engines.get('crash-quorum')! }
 const OTHER = 'f'.repeat(64)
 const FORMAT = 'test/state/v1'
