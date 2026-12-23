@@ -814,6 +814,21 @@ export interface AdoptedWasiProcess {
 }
 
 /**
+ * Refuses programs whose proved module isn't the one this runtime makes of them. Each is read, also
+ * one said to be proved as it is: a guest can prove that a program with exceptions is refused, which
+ * the runtime, lowering it, runs.
+ */
+export async function checkProvedPrograms(cas: ContentAddressedStore, partition: CasPartition | 'any', executables: readonly WasiProcessExecutable[]): Promise<void> {
+  for (const e of executables) {
+    const { wasmHash } = resolveExecutableIdentity(cas, e.package, partition, e.bin === '' ? undefined : e.bin)
+    const program = await readBlobDag(cas, wasmHash, partition, { maxBytes: WASM_ENGINE_LIMITS.module_size })
+    if (program === null) throw new Error('WASI_PROCESS_PROGRAM_MISSING')
+    const made = wasiProcessProofModule(program)
+    if (made.lowering !== e.lowering || casRef(made.lowering === undefined ? wasmHash : computeBlobDagHash(made.bytes)) !== e.module) throw new Error('WASI_PROCESS_EXECUTABLE_MISMATCH')
+  }
+}
+
+/**
  * Bind a process proof to a `wasi-proc-v3` derivation (descriptor, public inputs) on this
  * replica: every package program the pre-state commits must resolve the same way in this CAS,
  * the statement must name this invocation (zero salt) and root module, and the output and read
@@ -833,15 +848,9 @@ export async function adoptWasiProcessProof(
   const executables = parseExecutables(proof.executables)
   for (const e of executables) {
     if (e.lowering !== undefined && e.lowering !== WASM_EXCEPTION_LOWERING) throw new Error('WASI_PROCESS_LOWERING_UNKNOWN')
-    // The program is read, also one said to be proved as it is: a guest can prove that a program with
-    // exceptions is refused, which the runtime, lowering it, runs.
-    // The limits a proof ran each program with must be its package's own.
     const exec = resolveExecutableIdentity(cas, e.package, partition, e.bin === '' ? undefined : e.bin)
-    const program = await readBlobDag(cas, exec.wasmHash, partition, { maxBytes: WASM_ENGINE_LIMITS.module_size })
-    if (program === null) throw new Error('WASI_PROCESS_PROGRAM_MISSING')
-    const made = wasiProcessProofModule(program)
-    if (made.lowering !== e.lowering || casRef(made.lowering === undefined ? exec.wasmHash : computeBlobDagHash(made.bytes)) !== e.module ||
-        stableJson({ ...(exec.toolEnv ?? {}) }) !== stableJson({ ...e.env }) ||
+    // The limits a proof ran each program with must be its package's own.
+    if ((e.lowering === undefined && casRef(exec.wasmHash) !== e.module) || stableJson({ ...(exec.toolEnv ?? {}) }) !== stableJson({ ...e.env }) ||
         stableJson((limitsDoc(exec.limits) ?? null) as JsonValue) !== stableJson((limitsDoc(e.limits) ?? null) as JsonValue)) {
       throw new Error('WASI_PROCESS_EXECUTABLE_MISMATCH')
     }
@@ -859,6 +868,8 @@ export async function adoptWasiProcessProof(
   const verdict = await verifyWasiProcessProof(cas, proof, {
     ...verify, ...(verifierWasm === undefined ? {} : { verifierWasm }), expect: { module: root.module, invocation },
   })
+  // Only now the programs: reading and lowering up to 256 of them is work nobody without a valid proof may ask for
+  await checkProvedPrograms(cas, partition, executables)
   // A proven output must be the one this runtime records for the run: posix/v1 writes inline.
   if (verdict.statement.outcome === 'exit' && !isInlineWasiProcV3Output(verdict.output!)) throw new Error('WASI_PROCESS_PROOF_OUTPUT_NOT_INLINE')
   const observed = verdict.reads!

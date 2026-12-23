@@ -4,7 +4,7 @@ import { wat } from './wasi-proc-v3-test-fixture.js'
 import { ZK_VERIFY_FUEL } from './wasi-process-verifier.js'
 import { executeWasiProcV3, putWasiProcV3Descriptor, resolveExecutableIdentity, resolveExecutableWasm, WASI_PROC_V3_DESCRIPTOR_FORMAT, WASI_PROC_V3_PROFILE, wasiProcV3Build } from './wasi-proc-v3.js'
 import { CAS_BLOB_CHUNK_BYTES, casRef, computeBlobDagHash, putBlobDag, putPackageDag } from '@chronolog/records'
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
 import { bytesToBase64, bytesToHex, sha256Sync, utf8 } from '@chronolog/canonical'
 import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
 import { FoldInterruptedError } from '@chronolog/kernel'
@@ -14,7 +14,7 @@ import { WASI_PROCESS_ZK_COMMAND_SHA256 } from './receipt-verifier-artifact.js'
 import { WASI_PROCESS_JET_TRANSLATOR, WASI_PROCESS_REFERENCE_IMAGE_ID } from './wasi-process-proof-artifact.js'
 import { lowerWasmExceptions, WASM_EXCEPTION_LOWERING } from './wasm-exception-lowering.js'
 import {
-  adoptWasiProcessProof, parseWasiProcessJournal, putWasiProcessProof, runWasiProcessForProof, verifyWasiProcessProof, wasiProcessJournal, wasiProcessProofBundle, wasiProcessReadsDigest,
+  adoptWasiProcessProof, checkProvedPrograms, parseWasiProcessJournal, putWasiProcessProof, runWasiProcessForProof, verifyWasiProcessProof, wasiProcessJournal, wasiProcessProofBundle, wasiProcessReadsDigest,
   type WasiProcessJetBuild, type WasiProcessProof, type WasiProcessRun,
 } from './wasi-process-proof.js'
 
@@ -272,18 +272,24 @@ describe('a proof of a program that throws or catches', () => {
       adoptWasiProcessProof(st.cas, 'public', descriptor, inputs, await putWasiProcessProof(st.cas, {
         engine: 'reference', image: WASI_PROCESS_REFERENCE_IMAGE_ID, receipt: new Uint8Array([1]), journal: of.journal, executables, output: of.output, reads: of.observed,
       }), { verifierWasm })
-    // Bound to the program: only the receipt, which is none, is left to refuse
+    // Bound to the run: the receipt, which is none, is refused before any program is loaded
+    const get = vi.spyOn(st.cas, 'get')
     await expect(adopt(command, named)).rejects.toThrow('WASI_PROCESS_PROOF_INVALID')
+    expect(get.mock.calls.map(([hash]) => casRef(hash))).not.toContain(cxx)
+    const check = (executables: typeof named) => checkProvedPrograms(st.cas, 'public', executables)
+    await expect(check(named)).resolves.toBeUndefined()
+    expect(get.mock.calls.map(([hash]) => casRef(hash))).toContain(cxx)
+    get.mockRestore()
     // A run of another module, given as what the lowering made: one text of the program is changed
     const at = Buffer.from(lowered).indexOf('caught:'), other = lowered.slice()
     other.set(utf8('CAUGHT:'), at)
     const otherRef = casRef((await putBlobDag(st.cas, other, 'public')).hash)
     const forged = await run(otherRef)
     expect(forged.output).toMatchObject({ exitCode: 0, stdout: expect.stringContaining('CAUGHT:') as string })
-    await expect(adopt(forged, named.map(e => ({ ...e, module: otherRef })))).rejects.toThrow('WASI_PROCESS_EXECUTABLE_MISMATCH')
+    await expect(check(named.map(e => ({ ...e, module: otherRef })))).rejects.toThrow('WASI_PROCESS_EXECUTABLE_MISMATCH')
     await expect(adopt(forged, named)).rejects.toThrow('WASI_PROCESS_MODULE_MISMATCH')
     // The program said to be proved as it is: only the bytes show that it throws and catches
-    await expect(adopt(command, named.map(({ lowering: _, ...e }) => ({ ...e, module: cxx })))).rejects.toThrow('WASI_PROCESS_EXECUTABLE_MISMATCH')
+    await expect(check(named.map(({ lowering: _, ...e }) => ({ ...e, module: cxx })))).rejects.toThrow('WASI_PROCESS_EXECUTABLE_MISMATCH')
     // Another lowering, or the lowered module without the name of one
     await expect(adopt(command, named.map(e => ({ ...e, lowering: 'chronolog-wasm-exception-lowering/v0' })))).rejects.toThrow('WASI_PROCESS_LOWERING_UNKNOWN')
     await expect(adopt(command, named.map(({ lowering: _, ...e }) => e))).rejects.toThrow('WASI_PROCESS_EXECUTABLE_MISMATCH')
@@ -300,6 +306,16 @@ async function provedCertificate(st: ScenarioStore, receipt = read('receipt.bin'
 }
 
 describe('a proved drive, pipe and child-process run', () => {
+  it('is not adopted, though its receipt holds, by a device that cannot load the program', async () => {
+    const st = await scenarioStore(scenario('pipeline')), proof = await provedCertificate(st)
+    const adopt = () => adoptWasiProcessProof(st.cas, 'public', st.descriptor, st.inputs, proof, { verifierWasm })
+    await expect(adopt()).resolves.toMatchObject({ output: { exitCode: 0 } })
+    const program = resolveExecutableIdentity(st.cas, st.descriptor.program, 'public', undefined).wasmHash, get = st.cas.get.bind(st.cas)
+    const without = vi.spyOn(st.cas, 'get').mockImplementation((hash, ...rest) => hash === program ? Promise.resolve(null) : get(hash, ...rest))
+    await expect(adopt()).rejects.toThrow('WASI_PROCESS_PROGRAM_MISSING')
+    without.mockRestore()
+  })
+
   it('verifies with the pinned verifier and rejects a changed receipt', async () => {
     const st = await scenarioStore(scenario('pipeline'))
     const proof = await provedCertificate(st)
