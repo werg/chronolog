@@ -1,0 +1,58 @@
+diff --git a/src/cfg/liveness-traversal.h b/src/cfg/liveness-traversal.h
+index 650ee4f..462fd6e 100644
+--- a/src/cfg/liveness-traversal.h
++++ b/src/cfg/liveness-traversal.h
+@@ -21,6 +21,10 @@
+ #ifndef liveness_traversal_h
+ #define liveness_traversal_h
+ 
++#include <functional>
++#include <set>
++#include <unordered_map>
++
+ #include "cfg-traversal.h"
+ #include "ir/utils.h"
+ #include "support/sorted_vector.h"
+@@ -219,13 +223,20 @@ struct LivenessWalker : public CFGWalker<SubType, VisitorType, Liveness> {
+   }
+ 
+   void flowLiveness() {
+-    // keep working while stuff is flowing
+-    std::unordered_set<BasicBlock*> queue;
+-    for (auto& curr : CFGWalker<SubType, VisitorType, Liveness>::basicBlocks) {
++    // Keep working while stuff is flowing. Liveness flows backwards and blocks
++    // are created in the order of the code, so taking the last block first lets
++    // a block see most of its successors finished. The result is the same in any
++    // order, but a large function takes far fewer steps.
++    auto& basicBlocks = CFGWalker<SubType, VisitorType, Liveness>::basicBlocks;
++    std::set<Index, std::greater<Index>> queue;
++    std::unordered_map<BasicBlock*, Index> indexes;
++    for (Index i = 0; i < basicBlocks.size(); i++) {
++      auto& curr = basicBlocks[i];
+       if (liveBlocks.count(curr.get()) == 0) {
+         continue; // ignore dead blocks
+       }
+-      queue.insert(curr.get());
++      indexes[curr.get()] = i;
++      queue.insert(queue.end(), i);
+       // do the first scan through the block, starting with nothing live at the
+       // end, and updating the liveness at the start
+       scanLivenessThroughActions(curr->contents.actions, curr->contents.start);
+@@ -235,7 +246,7 @@ struct LivenessWalker : public CFGWalker<SubType, VisitorType, Liveness> {
+     // using that
+     while (queue.size() > 0) {
+       auto iter = queue.begin();
+-      auto* curr = *iter;
++      auto* curr = basicBlocks[*iter].get();
+       queue.erase(iter);
+       SetOfLocals live;
+       if (!mergeStartsAndCheckChange(curr->out, curr->contents.end, live)) {
+@@ -252,7 +263,7 @@ struct LivenessWalker : public CFGWalker<SubType, VisitorType, Liveness> {
+       assert(curr->contents.start.size() < live.size());
+       curr->contents.start = live;
+       for (auto* in : curr->in) {
+-        queue.insert(in);
++        queue.insert(indexes.at(in));
+       }
+     }
+   }

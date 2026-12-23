@@ -1,0 +1,189 @@
+--- a/src/passes/CoalesceLocals.cpp
++++ b/src/passes/CoalesceLocals.cpp
+@@ -85,6 +85,13 @@
+   // canonicalized - accesses should check (low, high)
+   sparse_square_matrix<bool> interferences;
+ 
++  // For each local, those it interferes with, and those it has copies with (and
++  // how many).
++  std::vector<std::vector<Index>> interferingLocals;
++  std::vector<std::vector<std::pair<Index, uint8_t>>> copiedLocals;
++
++  void findNeighbors();
++
+   void interfere(Index i, Index j) {
+     if (i == j) {
+       return;
+@@ -113,6 +120,7 @@
+   increaseBackEdgePriorities();
+   // use liveness to find interference
+   calculateInterferences();
++  findNeighbors();
+   // pick new indices
+   std::vector<Index> indices;
+   pickIndices(indices);
+@@ -339,6 +347,21 @@
+ 
+ // Indices decision making
+ 
++void CoalesceLocals::findNeighbors() {
++  interferingLocals.assign(numLocals, {});
++  interferences.forEach([&](Index i, Index j, bool) {
++    interferingLocals[i].push_back(j);
++    interferingLocals[j].push_back(i);
++  });
++  copiedLocals.assign(numLocals, {});
++  copies.forEach([&](Index i, Index j, uint8_t num) {
++    copiedLocals[i].emplace_back(j, num);
++    if (i != j) {
++      copiedLocals[j].emplace_back(i, num);
++    }
++  });
++}
++
+ void CoalesceLocals::pickIndicesFromOrder(std::vector<Index>& order,
+                                           std::vector<Index>& indices) {
+   Index removedCopies;
+@@ -384,19 +407,22 @@
+   // TODO: take into account distribution (99-1 is better than 50-50 with two
+   // registers, for gzip)
+   std::vector<Type> types;
+-  // new index * numLocals => list of all interferences of locals merged to it
+-  sparse_square_matrix<bool> newInterferences;
+-
+-  // new index * numLocals => list of all copies of locals merged to it
+-  sparse_square_matrix<uint8_t> newCopies;
+ 
+   indices.resize(numLocals);
+   types.resize(numLocals);
+ 
+-  auto numParams = getFunction()->getNumParams();
++  auto* func = getFunction();
++  auto numParams = func->getNumParams();
+ 
+-  newInterferences.recreate(numLocals);
+-  newCopies.recreate(numLocals);
++  // What a new index interferes with, and the copies it saves, is the sum over
++  // the locals merged to it. Only the neighbors of a local that have an index
++  // already matter to it, so gather both from them, rather than keep a row of
++  // all locals for each new index.
++  std::vector<bool> assigned(numLocals);
++  // For each new index, the last step at which a neighbor had it.
++  std::vector<Index> interferesAt(numLocals, Index(-1));
++  std::vector<Index> copiesAt(numLocals, Index(-1));
++  std::vector<uint8_t> copiesTo(numLocals);
+ 
+   Index nextFree = 0;
+   removedCopies = 0;
+@@ -405,25 +431,34 @@
+   for (; i < numParams; i++) {
+     assert(order[i] == i); // order must leave the params in place
+     indices[i] = i;
+-    types[i] = getFunction()->getLocalType(i);
+-    for (Index j = numParams; j < numLocals; j++) {
+-      newInterferences.set(i, j, interferes(i, j));
+-      newCopies.set(i, j, getCopies(i, j));
+-    }
++    types[i] = func->getLocalType(i);
++    assigned[i] = true;
+     nextFree++;
+   }
+   for (; i < numLocals; i++) {
+     Index actual = order[i];
++    auto type = func->getLocalType(actual);
++    for (auto other : interferingLocals[actual]) {
++      if (assigned[other]) {
++        interferesAt[indices[other]] = i;
++      }
++    }
++    for (auto& [other, num] : copiedLocals[actual]) {
++      if (assigned[other]) {
++        auto index = indices[other];
++        copiesTo[index] = (copiesAt[index] == i ? copiesTo[index] : 0) + num;
++        copiesAt[index] = i;
++      }
++    }
+     Index found = -1;
+     uint8_t foundCopies = -1;
+     for (Index j = 0; j < nextFree; j++) {
+-      if (!newInterferences.get(j, actual) &&
+-          getFunction()->getLocalType(actual) == types[j]) {
++      if (interferesAt[j] != i && type == types[j]) {
+         // this does not interfere, so it might be what we want. but pick the
+         // one eliminating the most copies (we could stop looking forward when
+         // there are no more items that have copies anyhow, but it doesn't seem
+         // to help)
+-        auto currCopies = newCopies.get(j, actual);
++        uint8_t currCopies = copiesAt[j] == i ? copiesTo[j] : 0;
+         if (found == Index(-1) || currCopies > foundCopies) {
+           indices[actual] = found = j;
+           foundCopies = currCopies;
+@@ -432,23 +467,16 @@
+     }
+     if (found == Index(-1)) {
+       indices[actual] = found = nextFree;
+-      types[found] = getFunction()->getLocalType(actual);
++      types[found] = type;
+       nextFree++;
+       removedCopies += getCopies(found, actual);
+     } else {
+       removedCopies += foundCopies;
+     }
++    assigned[actual] = true;
+ #if CFG_DEBUG
+     std::cerr << "set local $" << actual << " to $" << found << '\n';
+ #endif
+-    // merge new interferences and copies for the new index
+-    for (Index k = i + 1; k < numLocals; k++) {
+-      // go in the order, we only need to update for those we will see later
+-      auto j = order[k];
+-      newInterferences.set(
+-        found, j, newInterferences.get(found, j) || interferes(actual, j));
+-      newCopies.set(found, j, newCopies.get(found, j) + getCopies(actual, j));
+-    }
+   }
+ }
+ 
+--- a/src/support/sparse_square_matrix.h
++++ b/src/support/sparse_square_matrix.h
+@@ -49,7 +49,7 @@
+     if (usingDenseStorage()) {
+       denseStorage[i * N + j] = value;
+     } else {
+-      sparseStorage[i * N + j] = value;
++      sparseStorage[uint64_t(i) * N + j] = value;
+     }
+   }
+ 
+@@ -59,10 +59,30 @@
+     if (usingDenseStorage()) {
+       return denseStorage[i * N + j];
+     }
+-    auto iter = sparseStorage.find(i * N + j);
++    auto iter = sparseStorage.find(uint64_t(i) * N + j);
+     return iter == sparseStorage.end() ? Ty() : iter->second;
+   }
+ 
++  // Calls func(i, j, value) for each entry that is not the default value, in no
++  // particular order.
++  template<typename Func> void forEach(Func func) const {
++    if (usingDenseStorage()) {
++      for (uint32_t i = 0; i < N; i++) {
++        for (uint32_t j = 0; j < N; j++) {
++          if (Ty value = denseStorage[i * N + j]) {
++            func(i, j, value);
++          }
++        }
++      }
++    } else {
++      for (auto& [key, value] : sparseStorage) {
++        if (value) {
++          func(uint32_t(key / N), uint32_t(key % N), value);
++        }
++      }
++    }
++  }
++
+   // Resizes the matrix to a new n*n size, and clears all entries
+   // to the default-initialized value.
+   void recreate(uint32_t n) {
