@@ -986,6 +986,28 @@ export interface SignerSegment {
    * signers and the liars together, in place of the policy's quorum.
    */
   readonly liars?: number
+  /**
+   * Those of `signers` whose votes no longer count (stopped, for a stolen key say). They still weigh
+   * in what a fact needs, so nobody comes to decide alone by stopping others.
+   */
+  readonly stopped?: readonly string[]
+}
+
+/** The weight a vote of the `i`-th signer of `seg` has. */
+export function voteWeight(seg: SignerSegment, i: number): number {
+  return seg.stopped?.includes(seg.signers[i]!) === true ? 0 : signerWeight(seg, i)
+}
+
+/** `segments` with each of `stops` in force from its time on, until its end if it has one. */
+export function withStops(segments: readonly SignerSegment[], stops: readonly { readonly signer: string; readonly fromMs: number; readonly untilMs?: number }[]): SignerSegment[] {
+  const edges = [...new Set(stops.flatMap(s => s.untilMs === undefined ? [s.fromMs] : [s.fromMs, s.untilMs]))].sort((a, b) => a - b)
+  return segments.flatMap((seg, i) => {
+    const end = segments[i + 1]?.from ?? Number.POSITIVE_INFINITY
+    return [seg.from, ...edges.filter(t => t > seg.from && t < end)].map(from => {
+      const out = seg.signers.filter(k => stops.some(s => s.signer === k && s.fromMs <= from && from < (s.untilMs ?? Number.POSITIVE_INFINITY)))
+      return out.length === 0 ? { ...seg, from } : { ...seg, from, stopped: out }
+    })
+  })
 }
 
 /** The weight among `seg`'s signers that may lie: the segment's own, else what the policy tolerates (`equivocatorsOf`). */
@@ -999,9 +1021,9 @@ export function acceptWeight(policy: Pick<ResolvedSettlement, 'quorum' | 'equivo
   return seg.liars === undefined ? quorumOf(policy.quorum, w) : Math.floor((w + seg.liars) / 2) + 1
 }
 
-/** The weight that refuses a fact in `seg`, and that must be past a time's window for the cut to pass it (`refuseQuorumOf`). */
+/** The weight that refuses a fact in `seg`, and that must be past a time's window for the cut to pass it (`refuseQuorumOf`). Where nobody signs it is more than there is. */
 export function refuseWeight(policy: Pick<ResolvedSettlement, 'quorum' | 'equivocators'>, seg: SignerSegment): number {
-  return segmentWeight(seg) - acceptWeight(policy, seg) + 1 + liarsOf(policy, seg)
+  return Math.max(1, segmentWeight(seg) - acceptWeight(policy, seg) + 1 + liarsOf(policy, seg))
 }
 
 /** A segment of `signers` (sorted), weighed as `policy` says. */

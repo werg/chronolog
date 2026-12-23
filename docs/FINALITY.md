@@ -190,30 +190,37 @@ has neither quorum, votes never change, and it stays undecided for good, with ev
 One author can do that on purpose, and a slow connection does it by itself: with two of three
 closers left, one lists a fact and the other signs past it.
 
-So signers close a window in rounds (`window-rounds.ts`). **One vote a round, and nobody starts the
-next round before it has votes of this one from enough others to decide together with it.** With `L`
-the most signers that may lie (`mostLiars`), a window closes `2 (L + 1)` rounds after a signer's
-clock has passed it. While it is open a signer lists whatever it holds. After that it lists a fact
-only on the signed word of others: one of them in the first two rounds, two in the next two, and so
-on (`listersNeeded`). In the last two one of them is honest, and told everybody. So the honest
-signers all list it or none does (after Dolev and Strong), and what one of them had in time gets in.
+So what votes leave open is settled in a second part, by agreement (`vote-closing.ts`). The voters
+agree on one **closing**: a time, and what is in up to it since the closing before. All else is out.
+A consensus engine decides, and a closing is one question to it, however many facts it is about.
 
-- While a connection is down, the rounds stand still. It holds things up for as long as it lasts.
-- After days in which nobody wrote, one round takes a signer to its present clock.
-- A signer that was away enters the round where enough others are, without going through those it
-  missed.
-- A round lasts at least `roundMs`, so that slower signers are heard as well.
-- Whose word a signer goes by includes signers that show two chains (`AnchorBook.listers`): one that
-  could take its word back that way would split the honest signers in the last round.
+- **A proposal names the time and votes:** of each voter one that closes that time, together weighing at
+  least `W - e`. What is in is not in it, everybody works it out from these votes, each with those before
+  it. So all come to the same answer, whatever else they hold, and a voter who is away holds nobody up.
+- **A fact is in** if more than `e` listed it in time, so at least one honest voter, and if nobody can
+  hold it to be refused, however those not named voted and whomever the liars showed something else.
+- **It never contradicts the votes.** What anybody holds to be accepted by votes is in every closing over
+  its time, what anybody holds to be refused is in none, and later votes change nothing about that. For
+  that, the weight that accepts and the weight that refuses must be more than `W + 3e` together
+  (`voteWeights`): `floor((W + 3e) / 2) + 1` accepts, unless the policy asks for more.
+- **More weight than before:** with four voters and one that may lie, votes alone settle a fact only if
+  all four say the same. The second part does it with three.
+- **Less than a third may lie,** or nothing could be settled. If voters leave and the policy's number no
+  longer fits, that many count as may lie as those who remain allow, `floor((W - 1) / 3)` at most
+  (`mayLie`), from the entry on that takes them out. Once enough are back, the policy's number holds
+  again. So a lost device can always be taken out. Each fact goes by the voters of its own time.
+- **A closing lies in one stretch of voters.** The chain of closings begins anew when the voters change.
+  Nobody votes for a closing of the new stretch, and nobody counts one, before all of the stretch before
+  is final. A device that is taken out counts until then.
+- **One that names a vote or a fact not held here** waits for it. Some honest voter has it.
 
-**Decided for certain** is a fact if word between honest signers takes less than a round, or if just
-enough signers are left to decide and none of them lies or stops for good. If more are left and some
-are slower than a round, a fact can still stay undecided. No two replicas ever decide differently.
+**Who holds back:** if voters weighing more than `e` stay away, neither part goes on until one is back.
+Nobody ever decides differently.
 
-**A log that stands still from before stays so.** Its votes are cast. It goes on when a missing
-signer comes back and votes, or by a recovery.
-
-**Not wired yet:** signers do not go by it, and a vote has no field yet for what it closes.
+**Not wired yet:** votes as entries, what counts of them and what makes a closing are built
+(`vote-book.ts`, `vote-decision.ts`, `vote-closing.ts`). The engine isn't asked yet, and signers still
+sign statements. Those count by the policy's quorum alone (`acceptWeight`, `refuseWeight`), and what they
+leave open stays open.
 
 ### Members who validate while present
 
