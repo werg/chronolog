@@ -1,0 +1,370 @@
+//! Whole tree, witness and a model of its own against each other, over many small random states. `TREE_ROUNDS` and `TREE_SEED` make it run longer or
+//! elsewhere.
+mod common;
+use chronolog_tree::{Answer, Error, Id, Kind, Limits, Store};
+use common::*;
+
+const WIDE: Limits = Limits { bytes: 1 << 24, nodes: 1 << 20 };
+fn rounds(some: u64) -> std::ops::Range<u64> {
+    let of = |name: &str| std::env::var(name).ok().map(|s| s.parse::<u64>().unwrap());
+    let seed = of("TREE_SEED").unwrap_or(1) << 32;
+    seed..seed + some * of("TREE_ROUNDS").unwrap_or(1)
+}
+
+/// What a read gives, in a form that the model can give too.
+#[derive(Debug, PartialEq, Clone)]
+enum Seen { Nothing, Value(D, Vec<u8>), Record(D, [u8; 64]), Container(D, Kind, u64), Missing, Refused(Error) }
+fn read(store: &mut Store, tree: Id, path: &[Step]) -> Seen {
+    match store.get(tree, path) {
+        Ok(Answer::Nothing) => Seen::Nothing,
+        Ok(Answer::Value(d, b)) => Seen::Value(d, b.to_vec()),
+        Ok(Answer::Record(d, b)) => Seen::Record(d, *b),
+        Ok(Answer::Container(d, k, n)) => Seen::Container(d, k, n),
+        Err(Error::Missing(_)) => Seen::Missing,
+        Err(e) => Seen::Refused(e),
+    }
+}
+fn truth(v: &Val, path: &[Step], s: Option<Salts>) -> Seen {
+    let Some(x) = v.at(path) else { return Seen::Nothing };
+    let d = x.root(s.map(|s| v.salts_at(path, s)));
+    match x {
+        Val::Plain(b) => Seen::Value(d, b.clone()),
+        Val::Record(b) => Seen::Record(d, *b),
+        Val::Long { text, bytes } => Seen::Container(d, if *text { Kind::Text } else { Kind::Bytes }, bytes.len() as u64),
+        Val::Map(m) => Seen::Container(d, Kind::Map, m.len() as u64),
+        Val::List(l) => Seen::Container(d, Kind::List, l.len() as u64),
+    }
+}
+/// Paths that are there and paths that are not: other keys beside, items past the end, steps of a wrong kind, steps below a plain value.
+fn asked(r: &mut Rng, v: &Val, pool: &[Step], some: usize) -> Vec<Path> {
+    let known = v.paths();
+    let mut out: Vec<Path> = (0..some).map(|_| r.pick(&known).clone()).collect();
+    for _ in 0..some {
+        let mut p = r.pick(&known).clone();
+        p.push(match v.at(&p) { Some(Val::List(l)) => num([l.len() as i64, l.len() as i64 + 1, -1, i64::MAX, i64::MIN, 1 << 32][r.below(6)]), _ => r.pick(pool).clone() });
+        if r.one_in(4) { p.push(r.pick(pool).clone()); }
+        out.push(p);
+    }
+    out
+}
+
+/// The bound that the request alone gives (docs/STATE_TREE.md, How large a proof can get).
+fn bound(v: &Val, path: &[Step], read: bool) -> Limits {
+    let (mut keys, mut items, mut levels) = (0, 0, 0);
+    for i in 0..path.len() {
+        match v.at(&path[..i]) { Some(Val::Map(_)) => keys += 1, Some(Val::List(l)) => { items += 1; levels += depth(l.len() as u64) } _ => break }
+    }
+    let value = match v.at(path) { Some(Val::Plain(b)) if read => b.len(), _ => 0 };
+    Limits::of(1, keys, items, levels, value)
+}
+
+#[test]
+fn whole_witness_and_model_agree() {
+    let pool = pool();
+    let mut count = [0usize; 8];
+    for seed in rounds(3000) {
+        let mut r = Rng::new(seed);
+        let salts = r.one_in(3).then(|| Salts::root(&[seed as u8; 32]));
+        let theirs = salts.map(|s| s.theirs());
+        let most = if r.one_in(50) { 400 } else { 1 + r.below(40) };
+        let mut now = state(&mut r, &pool, most);
+        let mut store = Store::new();
+        let mut tree = store.build(&now.cbor(), theirs.as_ref()).unwrap();
+        // A second store that has only what witnesses showed, and goes on from there
+        let mut few = Store::new();
+        for _ in 0..4 {
+            let root = now.root(salts);
+            assert_eq!(store.digest(tree), root, "seed {seed}");
+            let edits = changes(&mut r, &now, &pool, 5);
+            let after = apply(&now, &edits);
+            let nodes = store.nodes();
+            store.start_recording();
+            let next = with_edits(&edits, |e| store.edit(tree, e, theirs.as_ref()));
+            let witness = store.recorded(tree, theirs.as_ref());
+            assert_eq!(next.is_ok(), after.is_some(), "seed {seed}: {next:?} {edits:?}");
+            let part = few.open_witness(&root, &witness, WIDE).unwrap();
+            let again = with_edits(&edits, |e| few.edit(part, e, theirs.as_ref()));
+            match (&next, &after) {
+                (Ok(next), Some(after)) => {
+                    count[0] += 1;
+                    assert_eq!(store.digest(*next), after.root(salts), "seed {seed}");
+                    assert_eq!(few.digest(again.unwrap()), after.root(salts), "seed {seed}");
+                    if edits.len() == 1 {
+                        count[1] += 1;
+                        let limits = bound(&now, &edits[0].0, false);
+                        assert!(few.open_witness(&root, &witness, limits).is_ok(), "seed {seed}: {} bytes, {limits:?} {edits:?}", witness.len());
+                    }
+                }
+                _ => {
+                    count[2] += 1;
+                    assert!(matches!(next, Err(Error::Edit(_))), "seed {seed}: {next:?}");
+                    assert_eq!(again, next, "seed {seed}");
+                    assert_eq!((store.nodes(), store.digest(tree)), (nodes, root));
+                }
+            }
+            // Fewer nodes: some reads recorded, and then other edits and reads
+            let paths = asked(&mut r, &now, &pool, 4);
+            store.start_recording();
+            let shown = r.below(4);
+            for p in &paths[..shown] { assert_eq!(read(&mut store, tree, p), truth(&now, p, salts)); }
+            let other = changes(&mut r, &now, &pool, 2);
+            if r.one_in(2) { if let Ok(t) = with_edits(&other, |e| store.edit(tree, e, theirs.as_ref())) { store.release(t) } }
+            let witness = store.recorded(tree, theirs.as_ref());
+            let part = few.open_witness(&root, &witness, WIDE).unwrap();
+            for (i, p) in paths.iter().enumerate() {
+                let got = read(&mut few, part, p);
+                let want = truth(&now, p, salts);
+                assert!(got == want || got == Seen::Missing && i >= shown, "seed {seed}: {got:?} for {want:?} at {p:?}");
+                count[if got == Seen::Missing { 3 } else { 4 }] += 1;
+                let proof = store.prove(tree, p, theirs.as_ref()).unwrap();
+                let limits = bound(&now, p, true);
+                let one = few.open_witness(&root, &proof, limits).unwrap_or_else(|e| panic!("seed {seed}: {e:?}, {} bytes, {limits:?}", proof.len()));
+                assert_eq!(read(&mut few, one, p), want, "seed {seed}");
+                few.release(one);
+            }
+            let mut there = (part, now.clone());
+            for _ in 0..3 {
+                let edits = if r.one_in(3) { other.clone() } else { changes(&mut r, &there.1, &pool, 3) };
+                let after = apply(&there.1, &edits);
+                match with_edits(&edits, |e| few.edit(there.0, e, theirs.as_ref())) {
+                    Ok(t) => {
+                        count[5] += 1;
+                        let after = after.unwrap_or_else(|| panic!("seed {seed}: accepted {edits:?}"));
+                        assert_eq!(few.digest(t), after.root(salts), "seed {seed}: {edits:?}");
+                        there = (t, after);
+                    }
+                    Err(Error::Missing(_)) => count[6] += 1,
+                    Err(Error::Edit(_)) => { count[7] += 1; assert!(after.is_none(), "seed {seed}: refused {edits:?}") }
+                    Err(e) => panic!("seed {seed}: {e:?}"),
+                }
+            }
+            if let (Ok(next), Some(after)) = (next, after) {
+                store.release(tree);
+                tree = next;
+                now = after;
+            }
+        }
+        store.release(tree);
+        assert_eq!(store.nodes(), 0, "seed {seed}");
+    }
+    println!("edits {}, single ones within their bound {}, refused {}, reads missing {}, true {}, edits on few nodes made {}, missing {}, refused {}", count[0], count[1], count[2], count[3], count[4], count[5], count[6], count[7]);
+}
+
+#[test]
+fn a_bent_witness_never_tells_a_lie() {
+    let pool = pool();
+    let mut count = [0usize; 6];
+    for seed in rounds(3000) {
+        let mut r = Rng::new(seed ^ 0xbe47);
+        let salts = r.one_in(3).then(|| Salts::root(&[seed as u8; 32]));
+        let theirs = salts.map(|s| s.theirs());
+        let most = r.below(41);
+        let mut now = state(&mut r, &pool, most);
+        let mut store = Store::new();
+        let mut tree = store.build(&now.cbor(), theirs.as_ref()).unwrap();
+        // Records come only by edits
+        let edits = changes(&mut r, &now, &pool, 4);
+        if let Some(after) = apply(&now, &edits) { tree = with_edits(&edits, |e| store.edit(tree, e, theirs.as_ref())).unwrap(); now = after; }
+        let root = store.digest(tree);
+        assert_eq!(root, now.root(salts));
+        let paths = asked(&mut r, &now, &pool, 6);
+        store.start_recording();
+        for p in &paths[..r.below(12)] { let _ = store.get(tree, p); }
+        let witness = store.recorded(tree, theirs.as_ref());
+        let honest = Parse::whole(&witness);
+        assert_eq!((honest.digest(0), honest.bytes(salts.is_some())), (root, witness.clone()), "seed {seed}");
+        let mut few = Store::new();
+        for _ in 0..60 {
+            let mut bent = honest.clone();
+            for _ in 0..1 + r.below(3) { bend(&mut r, &mut bent); }
+            let form = salts.is_some() != r.one_in(20);
+            let mut bytes = bent.bytes(form);
+            if r.one_in(5) { let i = r.below(bytes.len()); match r.below(3) { 0 => bytes[i] = r.next() as u8, 1 => { bytes.remove(i); } _ => bytes.insert(i, r.next() as u8) } }
+            if bytes == witness { continue; }
+            let nodes = few.nodes();
+            match few.open_witness(&root, &bytes, WIDE) {
+                Err(Error::Witness(_)) => { count[0] += 1; assert_eq!(few.nodes(), nodes) }
+                Err(e) => panic!("seed {seed}: {e:?}"),
+                Ok(t) => {
+                    count[1] += 1;
+                    for p in &paths {
+                        let (got, want) = (read(&mut few, t, p), truth(&now, p, salts));
+                        assert!(got == want || got == Seen::Missing, "seed {seed}: {got:?} for {want:?} at {p:?} by {bent:?}");
+                        count[if got == Seen::Missing { 2 } else { 3 }] += 1;
+                    }
+                    let edits = changes(&mut r, &now, &pool, 2);
+                    match with_edits(&edits, |e| few.edit(t, e, theirs.as_ref())) {
+                        Ok(t) => { count[4] += 1; assert_eq!(Some(few.digest(t)), apply(&now, &edits).map(|v| v.root(salts)), "seed {seed}") }
+                        Err(Error::Missing(_)) => {}
+                        Err(e) => assert!(apply(&now, &edits).is_none(), "seed {seed}: {e:?} for {edits:?}"),
+                    }
+                }
+            }
+            // The same bytes under the root they make themselves, as a log with dishonest signers would have it: nothing to compare with, but no crash
+            let own = bent.digest(0);
+            if let Ok(t) = few.open_witness(&own, &bytes, WIDE) {
+                count[5] += 1;
+                for p in &paths { read(&mut few, t, p); }
+                for _ in 0..3 { let edits = changes(&mut r, &now, &pool, 3); let _ = with_edits(&edits, |e| few.edit(t, e, theirs.as_ref())); }
+                assert_eq!(few.digest(t), own);
+            }
+        }
+    }
+    println!("refused {}, opened {}, reads missing {}, true {}, edits made {}, opened under a dishonest root {}", count[0], count[1], count[2], count[3], count[4], count[5]);
+}
+
+/// Bytes that follow the grammar and nothing else, with counts at the edges, opened under the root they make.
+#[test]
+fn bytes_from_a_stranger_do_not_crash_it() {
+    const COUNTS: [u64; 14] = [0, 1, 2, 3, 4, 5, 4096, 4097, 1 << 31, 1 << 32, (1 << 32) + 1, (1 << 53) - 1, 1 << 53, u64::MAX];
+    fn count(r: &mut Rng) -> u64 { if r.one_in(3) { *r.pick(&COUNTS) } else { r.below(12) as u64 } }
+    fn node(r: &mut Rng, room: usize, s: bool) -> N {
+        let salt = s.then_some([r.below(2) as u8; 16]);
+        let c = count(r);
+        match if room == 0 { r.below(3) } else { r.below(8) } {
+            0 => N::Stub([1 + r.below(3) as u8; 32]),
+            1 => N::Value(salt, if r.one_in(4) { (0..r.below(12)).map(|_| r.next() as u8).collect() } else { vec![r.below(24) as u8] }),
+            2 => N::Record([r.below(2) as u8; 64]),
+            3 | 4 => { let root = map(r, room - 1, s, [0; 32], 0); N::Map(if r.one_in(4) { c } else { entries(&root) + r.below(2) as u64 }, salt, Box::new(root)) }
+            5 | 6 => N::List(c, salt, (c > 0).then(|| Box::new(list(r, room - 1, s, depth(c), 0, c)))),
+            _ => N::Long(5 + r.below(2) as u8, c, salt, [r.below(2) as u8; 32]),
+        }
+    }
+    fn entries(n: &N) -> u64 { match n { N::MInner(a, b) => entries(a) + entries(b), N::Nothing => 0, _ => 1 } }
+    fn map(r: &mut Rng, room: usize, s: bool, mut turns: D, at: usize) -> N {
+        match r.below(if at < 12 { 6 } else { 4 }) {
+            0 if at == 0 || r.one_in(6) => N::Nothing,
+            0 | 1 => N::Stub([1 + r.below(3) as u8; 32]),
+            2 | 3 => { if at < 240 { turns[31] = r.next() as u8 }
+                if r.one_in(30) { turns[0] ^= 128 }
+                N::Leaf(turns, Box::new(node(r, room, s))) }
+            _ => { let left = map(r, room, s, turns, at + 1); turns[at / 8] |= 0x80 >> (at % 8); N::MInner(Box::new(left), Box::new(map(r, room, s, turns, at + 1))) }
+        }
+    }
+    fn list(r: &mut Rng, room: usize, s: bool, level: usize, start: u64, c: u64) -> N {
+        if level == 0 { return node(r, room, s); }
+        if r.one_in(5) { return N::Stub([1; 32]); }
+        // Past 2^53 the reader stops at the count, so what follows does not matter
+        let Some(half) = start.checked_add(1 << (level - 1)).filter(|_| level < 60) else { return N::Nothing };
+        let side = |r: &mut Rng, start| if level > 5 && !r.one_in(2) { N::Stub([2; 32]) } else { list(r, room, s, level - 1, start, c) };
+        N::LInner(Box::new(side(r, start)), (half < c).then(|| Box::new(side(r, half))))
+    }
+    let pool = pool();
+    let (mut opened, mut edited, mut read_) = (0, 0, 0);
+    for seed in rounds(60_000) {
+        let mut r = Rng::new(seed ^ 0x57a6);
+        let s = r.one_in(4);
+        let w = node(&mut r, 4, s);
+        let bytes = w.bytes(s);
+        let mut store = Store::new();
+        let Ok(t) = store.open_witness(&w.digest(0), &bytes, WIDE) else { assert_eq!(store.nodes(), 0); continue };
+        opened += 1;
+        let salted = s.then(|| Salts::root(&[1; 32]).theirs());
+        // Paths that go down what is there
+        fn down(r: &mut Rng, w: &N) -> Path {
+            let mut path = vec![];
+            let mut at = w.clone();
+            'down: while let N::List(c, _, _) = at {
+                let i = match r.below(5) { 0 => c.wrapping_sub(1), 1 => c, 2 => i64::MAX as u64, _ => r.next() % c.max(1) };
+                path.push(num(i as i64));
+                if r.one_in(2) { break }
+                // Follow the item if it is shown
+                let (mut n, mut level) = (match &at { N::List(_, _, Some(x)) if i < c => (**x).clone(), _ => break }, depth(c));
+                while level > 0 { level -= 1; n = match n { N::LInner(a, b) => if i >> level & 1 == 1 { match b { Some(b) => *b, None => break 'down } } else { *a }, _ => break 'down } }
+                at = n;
+            }
+            path
+        }
+        for _ in 0..6 {
+            let mut path = down(&mut r, &w);
+            if r.one_in(2) { path.push(r.pick(&pool).clone()) }
+            read(&mut store, t, &path);
+            read_ += 1;
+            let mut edits: Vec<Change> = vec![(path.clone(), if r.one_in(2) { Do::Gone } else { Do::Set(plain(&mut r)) })];
+            if r.one_in(2) { edits.push((down(&mut r, &w), if r.one_in(2) { Do::Gone } else { Do::Set(plain(&mut r)) })) }
+            if with_edits(&edits, |e| store.edit(t, e, salted.as_ref())).is_ok() { edited += 1 }
+        }
+        assert_eq!(store.digest(t), w.digest(0));
+        // Random damage as well
+        let mut bad = bytes.clone();
+        for _ in 0..4 { let i = r.below(bad.len()); bad[i] = [0, 1, 3, 4, 7, 8, 9, 255, r.next() as u8][r.below(9)]; let _ = store.open_witness(&ZERO, &bad, WIDE); }
+    }
+    println!("opened {opened}, edits made {edited}, reads {read_}");
+}
+
+/// Values in CBOR from a stranger: no crash, and only the one form is taken.
+#[test]
+fn cbor_from_a_stranger_has_one_form() {
+    let pool = pool();
+    let (mut taken, mut refused) = (0, 0);
+    for seed in rounds(20_000) {
+        let mut r = Rng::new(seed ^ 0xcb02);
+        let v = value(&mut r, &pool, 3, 5);
+        let good = v.cbor();
+        let mut store = Store::new();
+        let root = store.build(&good, None).map(|t| store.digest(t)).unwrap();
+        assert_eq!(root, v.root(None), "seed {seed}");
+        for _ in 0..6 {
+            let mut bad = good.clone();
+            for _ in 0..1 + r.below(2) {
+                let i = r.below(bad.len());
+                match r.below(4) { 0 => bad[i] = r.next() as u8, 1 => bad[i] ^= 1 << r.below(8), 2 => { if bad.len() > 1 { bad.remove(i); } } _ => bad.insert(i, [0x18, 0x19, 0x1b, 0x9f, 0xff, 0xfb, 0xf9, r.next() as u8][r.below(8)]) }
+            }
+            if bad == good { continue; }
+            match store.build(&bad, None) {
+                // Other bytes are another state
+                Ok(t) => { taken += 1; assert_ne!(store.digest(t), root, "seed {seed}") }
+                Err(e) => { refused += 1; assert!(matches!(e, Error::Value(_))) }
+            }
+        }
+    }
+    println!("taken {taken}, refused {refused}");
+}
+
+/// A few large ones: thousands of changes at once, by the whole tree and by the witness alone.
+#[test]
+fn large_trees_too() {
+    let pool: Vec<Step> = (0..40_000i64).map(num).collect();
+    for seed in rounds(2) {
+        let mut r = Rng::new(seed ^ 0x1a46e);
+        for list in [false, true] {
+            let mut now = if list { Val::List((0..20_000 + r.below(20_000)).map(|_| plain(&mut r)).collect()) } else { Val::Map((0..30_000).map(|_| (r.pick(&pool).clone(), plain(&mut r))).collect()) };
+            let mut store = Store::new();
+            let mut tree = store.build(&now.cbor(), None).unwrap();
+            for round in 0..4 {
+                assert_eq!(store.digest(tree), now.root(None));
+                let mut edits: Vec<Change> = vec![];
+                match &now {
+                    Val::Map(_) => { let mut keys: Vec<_> = (0..3000).map(|_| r.pick(&pool).clone()).collect(); keys.sort(); keys.dedup(); for k in keys { edits.push((vec![k], if r.one_in(2) { Do::Gone } else { Do::Set(plain(&mut r)) })) } }
+                    Val::List(l) => {
+                        let n = l.len();
+                        let end = if round % 2 == 0 { for i in 0..9000 { edits.push((vec![num((n + i) as i64)], Do::Set(plain(&mut r)))) } n } else { for i in 0..9000 { edits.push((vec![num((n - 1 - i) as i64)], Do::Gone)) } n - 9000 };
+                        let mut at: Vec<_> = (0..2000).map(|_| r.below(end)).collect(); at.sort(); at.dedup();
+                        for i in at { edits.push((vec![num(i as i64)], Do::Set(plain(&mut r)))) }
+                    }
+                    _ => unreachable!(),
+                }
+                // The model's `apply` looks at every pair, which is too slow here
+                match &mut now {
+                    Val::Map(m) => for (p, d) in &edits { match d { Do::Set(v) => { m.insert(p[0].clone(), v.clone()); } Do::Gone => { m.remove(&p[0]); } } },
+                    Val::List(l) => {
+                        let mut sorted = edits.clone();
+                        sorted.sort_by_key(|e| index(&e.0[0]));
+                        l.truncate(sorted.iter().find(|e| matches!(e.1, Do::Gone)).map_or(l.len(), |e| index(&e.0[0]).unwrap() as usize));
+                        for (p, d) in sorted { if let Do::Set(v) = d { let i = index(&p[0]).unwrap() as usize; if i < l.len() { l[i] = v } else { l.push(v) } } }
+                    }
+                    _ => unreachable!(),
+                }
+                store.start_recording();
+                let next = with_edits(&edits, |e| store.edit(tree, e, None)).unwrap();
+                let witness = store.recorded(tree, None);
+                let mut few = Store::new();
+                let part = few.open_witness(&store.digest(tree), &witness, WIDE).unwrap();
+                let again = with_edits(&edits, |e| few.edit(part, e, None)).unwrap();
+                assert_eq!((store.digest(next), few.digest(again)), (now.root(None), now.root(None)));
+                store.release(tree);
+                tree = next;
+            }
+        }
+    }
+}
