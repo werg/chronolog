@@ -519,6 +519,7 @@ describe('hosted log service', () => {
         get: key => (count(key), store.get(key)),
         put: (key, value) => store.put(key, value),
         putMany: entries => store.putMany(entries),
+        conditionalBatch: (condition, changes) => store.conditionalBatch(condition, changes),
         deleteMany: keys => store.deleteMany(keys),
         async *iteratePrefix(prefix, options) {
           for await (const e of store.iteratePrefix(prefix, options)) {
@@ -782,7 +783,8 @@ describe('hosted log service', () => {
     await host.putContent(put([keep]))
     vi.spyOn(store, 'conditionalBatch').mockImplementationOnce(async () => {
       // A read while the commit is on its way sees what is stored
-      expect((await store.keys('content/')).length).toBe(1)
+      expect(await store.keys(`content/${keep.hash}/`)).toHaveLength(1)
+      expect(await store.keys(`content/${fresh.hash}/`)).toEqual([])
       throw new Error('store unavailable')
     })
     const retry = put([keep, fresh])
@@ -1381,6 +1383,7 @@ it('runs concurrent public and authenticated boot reads without serializing behi
     get: k => base.get(k),
     put: (k, v) => base.put(k, v),
     delete: k => base.delete(k),
+    conditionalBatch: (condition, changes) => base.conditionalBatch(condition, changes),
     iteratePrefix: async function* (prefix, options) {
       if (barrierPromise !== null && prefix.includes('app')) {
         active.add(prefix + Math.random())

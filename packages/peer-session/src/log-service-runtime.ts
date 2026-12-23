@@ -293,7 +293,7 @@ export function createLogAuthorityCache(maxEntries = 64): LogAuthorityCache {
  */
 export interface SharedContentSource {
   /** The nodes, in the CAS store layout (`cas/pub/<hash>`). */
-  readonly store: BytesStore
+  readonly store: ServiceStore
   /**
    * Whether the whole graph under `hash` is held (an admitted root, or a node under one). Asked of
    * nodes a log lacks; it should answer from an index, never by walking the graph.
@@ -316,7 +316,7 @@ const readOnlySharedWrite = (): Promise<never> => Promise.reject(new Error('SHAR
  */
 export function parentLogSharedContentSource(params: {
   readonly logId: string
-  readonly store: BytesStore
+  readonly store: ServiceStore
 }): SharedContentSource {
   const { logId, store: parent } = params
   const isPubCasKey = (key: string): boolean => key.startsWith('cas/pub/')
@@ -443,6 +443,9 @@ class JointRefusal extends Error {
   }
 }
 
+/** What a service needs of its store: a batch goes in one step, and keys are read in order. */
+type ServiceStore = BytesStore & Required<Pick<BytesStore, 'conditionalBatch' | 'iteratePrefix'>>
+
 export class LogService {
   /** Zero `blindHostMode`: the service is simply a participant holding only `'public'`! */
   readonly heldLabels: ReadonlySet<FactLabel> = new Set<FactLabel>(['public'])
@@ -453,7 +456,7 @@ export class LogService {
     deliver: true,
   })
   readonly identity: LogPrincipalIdentity
-  readonly store: BytesStore
+  readonly store: ServiceStore
   /** The store's content, for the host to read. The service itself reads and writes it within a call (`#cas`). */
   cas: ContentAddressedStore
   #cas: ContentAddressedStore
@@ -510,8 +513,9 @@ export class LogService {
     this.#batchWindowMs = Math.max(0, Math.min(10_000, Math.floor(options?.batchWindowMs ?? 0)))
     this.#suspendedAccount = options?.suspendedAccount ?? null
     this.identity = options?.identity ?? createLogIdentity()
-    this.store = options?.store ?? new MemoryBytesStore()
-    if (!this.store.conditionalBatch || !this.store.iteratePrefix) throw new Error('LOG_SERVICE_STORE: the store must write a batch in one step and iterate prefixes')
+    const store = options?.store ?? new MemoryBytesStore()
+    if (!store.conditionalBatch || !store.iteratePrefix) throw new Error('LOG_SERVICE_STORE: the store must write a batch in one step and iterate prefixes')
+    this.store = store as ServiceStore
     this.cas = new ContentAddressedStore({ store: this.store })
     this.#cas = new ContentAddressedStore({ store: this.#callStore })
     const shared = options?.sharedContent
@@ -548,7 +552,7 @@ export class LogService {
         const tx = this.#tx
         this.#tx = null
         // One step, whatever the size: the store has all of the call or nothing
-        if (tx.size > 0) await this.store.conditionalBatch!(null, [...tx].map(([key, value]) => ({ key, value })))
+        if (tx.size > 0) await this.store.conditionalBatch(null, [...tx].map(([key, value]) => ({ key, value })))
         if (this.#pendingReadNonce !== null) this.#readNonces.set(...this.#pendingReadNonce)
         for (const change of this.#authorityChanges) {
           // The operator's listener never undoes a stored fact
@@ -625,7 +629,7 @@ export class LogService {
   /** The records under `prefix`, in key order, with the call's own writes applied. */
   async #scan(prefix: string): Promise<BytesStoreEntry[]> {
     const out = new Map<string, Uint8Array>()
-    for await (const e of this.store.iteratePrefix!(prefix)) out.set(e.key, e.value)
+    for await (const e of this.store.iteratePrefix(prefix)) out.set(e.key, e.value)
     for (const [key, value] of this.#tx ?? []) {
       if (!key.startsWith(prefix)) continue
       if (value === null) out.delete(key)
@@ -1035,7 +1039,6 @@ export class LogService {
       }
       return null
     }
-    if (!this.store.iteratePrefix) throw new Error('LOG_SERVICE_STORE: the store must iterate prefixes')
     let removed = 0
     for await (const e of this.store.iteratePrefix('nonce-expiry/', { before: LogStoreKeys.nonceExpiry(now, ''), limit: 64 })) {
       const staleAt = Number(e.key.slice('nonce-expiry/'.length, 'nonce-expiry/'.length + 15))
@@ -1383,7 +1386,7 @@ export class LogService {
     const logId = log.genesis.logId
     const cutoff = Math.min(previous.throughMs, this.#now() - retention.minAgeMs)
     if (cutoff < 0) return
-    const scan = this.store.iteratePrefix!.bind(this.store)
+    const scan = this.store.iteratePrefix.bind(this.store)
     let count = 0
     for await (const _ of scan(EntryKeys.entries(logId, domain), {limit: retention.minEntries})) if (++count >= retention.minEntries) break
     if (count < retention.minEntries) return
@@ -1558,7 +1561,7 @@ export class LogService {
       const after = prefix + time[2]!
       let last = time[2]!
       const rows: BytesStoreEntry[] = []
-      for await (const row of this.store.iteratePrefix!(prefix, { after, limit: limit + 2 })) {
+      for await (const row of this.store.iteratePrefix(prefix, { after, limit: limit + 2 })) {
         if (row.key > after) rows.push(row)
         if (rows.length > limit) break
       }
@@ -1584,7 +1587,7 @@ export class LogService {
     const prefix = EntryKeys.entries(logId, domain)
     const after = prefix + seqCursor.slice(1)
     let next = seqCursor
-    for await (const row of this.store.iteratePrefix!(prefix, { after, limit: limit - entries.length + 1 })) {
+    for await (const row of this.store.iteratePrefix(prefix, { after, limit: limit - entries.length + 1 })) {
       if (row.key <= after) continue // A BytesStore may ignore the range hint.
       if (full(row.value.length)) return { entries, more: true, next }
       entries.push(decodeRecord<StoredLogEntry>(row.value))
@@ -1915,7 +1918,6 @@ export class LogService {
 
   async #lockboxesForCommitted(log: HostLogState, principalHex: string): Promise<GroupLockbox[]> {
     const out: GroupLockbox[] = []
-    if (!this.store.iteratePrefix) throw new Error('LOG_SERVICE_STORE: the store must iterate prefixes')
     for await (const e of this.store.iteratePrefix(LogStoreKeys.recipientLockboxes(log.genesis.logId, principalHex))) {
       out.push(decodeRecord<GroupLockbox>(e.value))
     }
@@ -2189,7 +2191,7 @@ export class LogService {
   /** Rows of `prefix` whose key after it lies in `[from, to)` (fixed-width keys), with this transaction's writes. */
   async #scanRange(prefix: string, from: string, to: string): Promise<BytesStoreEntry[]> {
     const out = new Map<string, Uint8Array>()
-    for await (const row of this.store.iteratePrefix!(prefix, { after: prefix + from, before: prefix + to })) {
+    for await (const row of this.store.iteratePrefix(prefix, { after: prefix + from, before: prefix + to })) {
       const rest = row.key.slice(prefix.length)
       if (rest < from) continue
       if (rest >= to) break
@@ -2623,7 +2625,7 @@ export class LogService {
     const anchors: AnchorStatement[] = []
     const ids = new Map<string, string>()
     let size = 0, next = cursor
-    for await (const row of this.store.iteratePrefix!(prefix, { after, ...(!from?.size ? { limit: limit + 1 } : {}) })) {
+    for await (const row of this.store.iteratePrefix(prefix, { after, ...(!from?.size ? { limit: limit + 1 } : {}) })) {
       if (row.key <= after) continue
       if (anchors.length >= limit || (anchors.length > 0 && size + row.value.length > LOG_BATCH_BYTES)) return { anchors, more: true, next }
       const s = decodeRecord<AnchorStatement>(row.value)
@@ -2802,13 +2804,13 @@ export class LogService {
       const prefix = EntryKeys.certificates(logId, domain)
       const certificates: PackedCertificate[] = [], evidence: PackedCertificate[] = []
       let size = 0, more = false
-      for await (const row of this.store.iteratePrefix!(prefix, { after: `${prefix}${logTimeKey(height)}-~`, limit: PULL_PAGE_ENTRIES + 1 })) {
+      for await (const row of this.store.iteratePrefix(prefix, { after: `${prefix}${logTimeKey(height)}-~`, limit: PULL_PAGE_ENTRIES + 1 })) {
         if (certificates.length >= PULL_PAGE_ENTRIES || (certificates.length > 0 && size + row.value.length > LOG_BATCH_BYTES)) { more = true; break }
         certificates.push(decodeRecord<PackedCertificate>(row.value))
         size += row.value.length
       }
       const contested = EntryKeys.contested(logId, domain)
-      for await (const row of this.store.iteratePrefix!(contested, { limit: MAX_EVIDENCE_CERTIFICATES })) {
+      for await (const row of this.store.iteratePrefix(contested, { limit: MAX_EVIDENCE_CERTIFICATES })) {
         const held = await this.#get<PackedCertificate>(prefix + row.key.slice(contested.length))
         if (held) evidence.push(held)
       }
@@ -2960,7 +2962,7 @@ export class LogService {
     duty.deferred.forEach(reach)
     // The first run on a log that others had written to for long takes it in parts, one per call
     let read = 0, more = false
-    for await (const row of this.store.iteratePrefix!(prefix, { after })) {
+    for await (const row of this.store.iteratePrefix(prefix, { after })) {
       if (row.key <= after) continue
       if (++read > WATCH_RUN_ENTRIES) { more = true; break }
       const entry = decodeRecord<StoredLogEntry>(row.value)
@@ -3036,7 +3038,7 @@ export class LogService {
     const prefix = EntryKeys.entries(logId, domain)
     const after = prefix + cursor.slice(1)
     let pendingNew = false
-    for await (const row of this.store.iteratePrefix!(prefix, { after })) {
+    for await (const row of this.store.iteratePrefix(prefix, { after })) {
       if (row.key <= after) continue
       if (now < nextFree) { pendingNew = true; break }
       const entry = decodeRecord<StoredLogEntry>(row.value)
@@ -3608,7 +3610,7 @@ export class LogService {
       if ((meta !== null && !meta.deleted) || (cached !== undefined && !cached.deleted)) {
         throw new Error('LOG_EXISTS: this service holds the log')
       }
-      for await (const e of this.store.iteratePrefix!(LogStoreKeys.log(logId))) {
+      for await (const e of this.store.iteratePrefix(LogStoreKeys.log(logId))) {
         if (e.key !== LogStoreKeys.meta(logId)) throw new Error('RESTORE_STORE_NOT_EMPTY: records of the log remain here')
       }
       this.#put(LogStoreKeys.restoring(logId), {genesis} satisfies StoredRestore)
@@ -3714,7 +3716,7 @@ export class LogService {
         }
       }
       let removed = 0
-      for await (const e of this.store.iteratePrefix!(LogStoreKeys.log(logId))) {
+      for await (const e of this.store.iteratePrefix(LogStoreKeys.log(logId))) {
         if (e.key === LogStoreKeys.restoring(logId) || e.key === LogStoreKeys.meta(logId)) continue
         this.#del(e.key)
         if (++removed >= 5_000) return { done: false }
