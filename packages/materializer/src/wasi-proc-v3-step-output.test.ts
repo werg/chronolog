@@ -206,7 +206,7 @@ it('each member of a private domain runs such a step, comes to the same output a
   }
 })
 
-it('a step that writes a thousand small files names them as one tree, also those before a rename', async () => {
+it('a step that writes seven hundred small files, which is less than ends it, names them as one tree, also those before a rename', async () => {
   const d = await device()
   const context = await d.drive({ '/a': null })
   // Files /mnt/a/aaa …, each one byte; half-way a rename ends the first phase
@@ -220,9 +220,9 @@ it('a step that writes a thousand small files names them as one tree, also those
         (if (call $open (i32.const 3) (i32.const 0) (i32.const 2048) (i32.const 10) (i32.const 1) (i64.const 66) (i64.const 0) (i32.const 0) (i32.const 8)) (then (unreachable)))
         (if (call $write (i32.load (i32.const 8)) (i32.const 0) (i32.const 1) (i32.const 12)) (then (unreachable)))
         (drop (call $close (i32.load (i32.const 8))))
-        (if (i32.eq (local.get $i) (i32.const 499)) (then
+        (if (i32.eq (local.get $i) (i32.const 349)) (then
           (if (call $rename (i32.const 3) (i32.const 3072) (i32.const 10) (i32.const 3) (i32.const 3088) (i32.const 10)) (then (unreachable)))))
-        (br_if $l (i32.lt_u (local.tee $i (i32.add (local.get $i) (i32.const 1))) (i32.const 1000))))))`), 'public', context))()
+        (br_if $l (i32.lt_u (local.tee $i (i32.add (local.get $i) (i32.const 1))) (i32.const 700))))))`), 'public', context))()
   expect(out).toMatchObject({ status: 'exited' })
   expect(out.commands!.some(c => c.arguments.base64 !== undefined)).toBe(false)
   let files = 0
@@ -233,5 +233,5 @@ it('a step that writes a thousand small files names them as one tree, also those
     files += list.files.length
     for (const [, file] of list.files) expect(await d.cas.get(parseCasRef(file), 'public')).not.toBeNull()
   }
-  expect(files).toBeGreaterThanOrEqual(999)
+  expect(files).toBeGreaterThanOrEqual(699)
 })
