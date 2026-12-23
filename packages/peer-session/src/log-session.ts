@@ -7815,29 +7815,31 @@ export class LogSession {
   }
 
   /**
-   * The policy this device signs `domain`'s statements under: the latest binding's, or an earlier
-   * binding segment's it signed for whose end its chain has not closed yet (a rotated verifier's
-   * signers seal the segment they judge; `until` is that segment's end, +Infinity for the latest).
+   * The policy this device signs `domain`'s statements under, and until when (`until`; +Infinity
+   * while it signs now). A signer that was rotated away, removed or demoted seals the time it signed
+   * for: its votes up to then count, and where the others are too few nothing after its last
+   * statement would be final without it. Null once its chain has closed that.
    */
   #signingPolicy(domain: string, tipAtMs: number | undefined): { readonly policy: ResolvedSettlement; readonly until: number } | null {
-    const latest = this.#settlement(domain)
-    if (latest !== null && this.#signsFor(domain, latest)) return { policy: latest, until: Number.POSITIVE_INFINITY }
     const bindings = this.#finalityBindings(domain)
-    for (let i = bindings.length - 2; i >= 0; i--) {
+    for (let i = bindings.length - 1; i >= 0; i--) {
       const policy = resolveSettlement(bindings[i]!.verifier.policy)
-      const until = bindings[i + 1]!.from - 1
-      if (policy !== null && this.#signsFor(domain, policy) && (tipAtMs === undefined || tipAtMs < until + policy.slackMs)) return { policy, until }
+      if (policy === null) continue
+      const until = Math.min(this.#signsUntil(policy), i + 1 < bindings.length ? bindings[i + 1]!.from - 1 : Number.POSITIVE_INFINITY)
+      if (until >= bindings[i]!.from && (tipAtMs === undefined || tipAtMs < until + policy.slackMs)) return { policy, until }
     }
     return null
   }
 
-  /** Whether this device signs statements for `domain` now (a listed key, or a signer role in the latest authority). */
-  #signsFor(domain: string, policy: ResolvedSettlement): boolean {
-    const me = this.identity.publicKeyHex
-    if (policy.keys.includes(me)) return true
-    if (policy.roles.length === 0 || this.#authorityView === null) return false
-    const segments = this.#authorityView.signerSegments(policy, Number.POSITIVE_INFINITY)
-    return segments.at(-1)!.signers.includes(me)
+  /** The last time this device is a signer of `policy` for: +Infinity for a key it lists or a role it holds, -Infinity where it never was one. */
+  #signsUntil(policy: ResolvedSettlement): number {
+    const me = this.identity.publicKeyHex, view = this.#authorityView
+    if (policy.keys.includes(me)) return Number.POSITIVE_INFINITY
+    if (policy.roles.length === 0 || view === null) return Number.NEGATIVE_INFINITY
+    // From where the authority starts here: what lies before its checkpoint is final
+    const segments = view.signerSegments(policy, view.startsAtMs === Number.NEGATIVE_INFINITY ? view.startsAtMs : view.startsAtMs + 1)
+    const last = segments.findLastIndex(s => s.signers.includes(me))
+    return last < 0 ? Number.NEGATIVE_INFINITY : last + 1 < segments.length ? segments[last + 1]!.from - 1 : Number.POSITIVE_INFINITY
   }
 
   /**
@@ -7916,7 +7918,7 @@ export class LogSession {
       }
       const closeThrough = closing.find(c => c.slackMs === policy.slackMs)!.through
       if (Number.isFinite(closeThrough) && (tip === undefined || tip.atMs < closeThrough + policy.slackMs)) needsClose = true
-      // A signer rotated away closes the segment it signed for, once its window ended
+      // A signer that is none any more closes the time it signed for, once its window ended
       if (signing.until + policy.slackMs <= now) needsClose = true
       if (held.length === 0 && !needsClose) continue
       // Facts whose deadline this statement is go first: a later chunk would list them past it
@@ -7974,7 +7976,7 @@ export class LogSession {
       if (signing === null) continue
       const { policy, until } = signing
       const earliest = tip === undefined ? now : tip.atMs + policy.intervalMs
-      // A signer rotated away closes its segment
+      // A signer that is none any more closes its time
       if (Number.isFinite(until)) next = Math.min(next, Math.max(earliest, until + policy.slackMs))
       for (const { t, slack, domain: of, ids } of times) {
         if (tip !== undefined && tip.atMs >= t + policy.slackMs) continue

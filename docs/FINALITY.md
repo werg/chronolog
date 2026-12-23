@@ -409,7 +409,14 @@ and a log creator who wants it puts that key in the policy.
 - **An offline signer** casts no votes. Finality waits only if the signers still online can't reach
   `q` or `v`. Provisional state, writes and replication go on regardless. Removing or demoting a
   signer is an ordinary authority change. It is decided like any other, and the signer is out of
-  `S(t)` for every `t` after it.
+  `S(t)` for every `t` after it. It still is in `S(t)` for the time before, the removal included, so
+  its device goes on signing until it has closed that time, and then stops
+  (`signer-removal.test.ts`). The same goes for a signer that a rotated policy no longer names.
+- **Two signers without a third can block each other.** With the default policy and two
+  administrators, accepting takes both and one alone refuses. If one is gone for good, nothing the
+  other writes from then on turns final, and removing the one who is gone doesn't help, because the
+  removal needs both too. One who works against the other can refuse their own removal, by a
+  statement that leaves it out. What was final stays final, and writes go on, marked as not final.
 - **Joins.** A principal admitted at `t` is a signer only after `t`. Its earlier facts are refused by
   authorization anyway. A self-admission (attestation, invite, open role) is an authority fact of a
   non-signer, so it is accepted only once a quorum of signers covers it in time.
