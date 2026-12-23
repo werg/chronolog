@@ -27,3 +27,17 @@ export async function lyingAbout<B extends Bundle>(bundle: B, topic: string, val
   const { ref, nodes } = new DomainTree().save({ ...rows, states }, log ?? undefined)
   return { ...bundle, base: { ...bundle.base, state: ref, stateRoot: ref.root }, first: nodes.map(node => encodeCasNode(node.bytes, node.links)).reverse() }
 }
+
+/** The checkpoint of `base` by whoever has `key`, whether they are asked to sign roots or tell the truth, or neither. */
+export async function saidBy(key: { readonly publicKey: Uint8Array; readonly signingSeed: Uint8Array }, base: LogCheckpointBase, { under = NO_STEP, atMs = base.cut.throughMs + 1 }: { readonly under?: StepName; readonly atMs?: number } = {}): Promise<LogCheckpoint> {
+  const { domain, throughMs, before, cut, stateRoot } = base
+  const parts: EntryPart[] = [['after', null], ...voteParts({ under, root: { through: cut.throughMs, authority: cut.authorityMs, root: hexToBytes(stateRoot) } })]
+  const { entry } = await signVote({ head: { log: hexToBytes(base.logId), domain: votesDomain(domain), by: authorId('ml-dsa-65', key.publicKey), at: atMs }, parts, key })
+  return { domain, throughMs, before, votes: [showRoot({ entry, sealing: null }, key.publicKey)] }
+}
+
+/** `bundle` of the authority with other registers, and the root they come to. */
+export function otherAuthority(bundle: LogCheckpointBundle, change: Partial<AuthorityRegistersRecord>): LogCheckpointBundle {
+  const { base } = bundle, registers = { ...base.authority!.registers, ...change }
+  return { ...bundle, base: { ...base, stateRoot: authorityRoot(AuthorityRegisters.fromRecord(registers)), authority: { ...base.authority!, registers } } }
+}
