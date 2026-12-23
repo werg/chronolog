@@ -3,7 +3,7 @@ import { readFileSync } from 'node:fs'
 import { blake3 } from '@noble/hashes/blake3'
 import { bytesToHex as hex, hexToBytes, utf8 } from '@chronolog/canonical'
 import { decryptEpochPayload, mldsa65PublicKeyFromSeedSync, verifyMLDSA65Sync } from '@chronolog/crypto'
-import { authorId, decodeEntry, decodeKernelCbor, decodeRun, decodeSentEntry, encodeEntry, encodeKernelCbor, encodeRun, encodeSentEntry, entryCopy, entryId, entryRoot, entrySalt, HISTORY_START, historyAfter, onceMark, onceRefusal, programEntryId, readContents, readRequest, readVote, sealHolds, showPart, stoodFor, voteParts, type EntryHead, type EntryPart } from '@chronolog/kernel'
+import { authorId, closingDigest, closingHolds, decodeEntry, decodeKernelCbor, decodeRun, decodeSentEntry, encodeEntry, encodeKernelCbor, encodeRun, encodeSentEntry, entryCopy, entryId, entryRoot, entrySalt, HISTORY_START, historyAfter, onceMark, onceRefusal, programEntryId, readContents, readRequest, readVote, sealHolds, showPart, stoodFor, voteParts, type EntryHead, type EntryPart } from '@chronolog/kernel'
 import { describe, expect, it } from 'vitest'
 
 /**
@@ -15,6 +15,11 @@ describe('vectors/entry-v2.json', () => {
   const keyed = (use: string, ...bytes: Uint8Array[]) => blake3(Uint8Array.from(bytes.flatMap(b => [...b])), { key: blake3(utf8(`chronolog/entry/v2/${use}`)) })
   const u32 = (n: number) => Uint8Array.of(n & 255, n >> 8 & 255, n >> 16 & 255, n >>> 24)
   const signed = (text: string, ...bytes: Uint8Array[]) => Uint8Array.from([...utf8(text), ...bytes.flatMap(b => [...b])])
+  const tree = (list: Uint8Array[]): Uint8Array => {
+    if (list.length === 1) return list[0]!
+    const k = 2 ** (Math.ceil(Math.log2(list.length)) - 1)
+    return keyed('together', tree(list.slice(0, k)), tree(list.slice(k)))
+  }
   const keyOf = (name: string) => mldsa65PublicKeyFromSeedSync(hexToBytes(file.signers.find(s => s.name === name)!.signingSeed))
 
   it.each([...file.entries, ...file.chain].map(e => [e.name, e] as const))('%s', async (_, v) => {
@@ -64,13 +69,8 @@ describe('vectors/entry-v2.json', () => {
 
   it('signed together', () => {
     const t = file.together, copies = t.copies.map(hexToBytes)
-    const root = (list: Uint8Array[]): Uint8Array => {
-      if (list.length === 1) return list[0]!
-      const k = 2 ** (Math.ceil(Math.log2(list.length)) - 1)
-      return keyed('together', root(list.slice(0, k)), root(list.slice(k)))
-    }
-    expect(hex(root(copies))).toBe(t.root)
-    expect(verifyMLDSA65Sync(keyOf(t.author), signed('chronolog/entries/v2', u32(copies.length), root(copies)), hexToBytes(t.signature))).toBe(true)
+    expect(hex(tree(copies))).toBe(t.root)
+    expect(verifyMLDSA65Sync(keyOf(t.author), signed('chronolog/entries/v2', u32(copies.length), tree(copies)), hexToBytes(t.signature))).toBe(true)
     for (const [index, copy] of copies.entries()) {
       const together = { count: copies.length, index, path: t.paths[index]!.map(hexToBytes) }
       expect(sealHolds({ signatures: [hexToBytes(t.signature)], together }, { id: copy, copy }, keyOf(t.author))).toBe(true)
@@ -86,16 +86,34 @@ describe('vectors/entry-v2.json', () => {
     expect(votes.length).toBe(2)
     for (const parts of votes) {
       const places = readVote({ at: 0 }, parts)!.places
-      // The rows as text sort as they do: ASCII names, digests of one length, dates and rounds of as many figures
-      const rows = places.map(p => `${p.topic} ${hex(p.after)} ${p.from} ${p.round}`)
-      expect(rows.length).toBe(5)
+      // The rows as text sort as they do: ASCII names, digests of one length, dates of as many figures
+      const rows = places.map(p => `${p.topic} ${hex(p.after)} ${p.from}`)
+      expect(rows.length).toBe(4)
       expect(rows).toEqual([...new Set(rows)].sort())
       expect(voteParts({ places: [...places].reverse() }).map(p => hex(encodeKernelCbor(p)))).toEqual(parts.slice(2).map(p => hex(encodeKernelCbor(p))))
     }
-    expect(file.votes.sayNothing.length).toBe(16)
+    expect(file.votes.sayNothing.length).toBe(32)
     for (const r of file.votes.sayNothing) {
       expect(hex(encodeKernelCbor(read(r.json))), r.name).toBe(r.cbor)
       expect(readVote({ at: 1_766_500_000_000 }, read(r.json) as EntryPart[]), r.name).toBeNull()
+    }
+  })
+
+  it('closings, and that one copy is in without the others', () => {
+    expect(file.votes.closings.map(c => c.copies.length)).toEqual([0, 1, 5])
+    for (const c of file.votes.closings) {
+      const copies = c.copies.map(hexToBytes), count = copies.length
+      const digest = keyed('closing', blake3(encodeKernelCbor([c.throughMs, count])), count === 0 ? new Uint8Array(32) : tree(copies))
+      expect(hex(digest)).toBe(c.digest)
+      expect(hex(closingDigest(c.throughMs, copies))).toBe(c.digest)
+      for (const [index, copy] of copies.entries()) {
+        const place = { count, index, path: c.paths[index]!.map(hexToBytes) }
+        expect(closingHolds(digest, c.throughMs, copy, place)).toBe(true)
+        expect(closingHolds(digest, c.throughMs + 1, copy, place)).toBe(false)
+        expect(closingHolds(digest, c.throughMs, new Uint8Array(32), place)).toBe(false)
+        expect(closingHolds(digest, c.throughMs, copy, { ...place, count: count + 1 })).toBe(false)
+        if (count > 1) expect(closingHolds(digest, c.throughMs, copy, { ...place, index: (index + 1) % count })).toBe(false)
+      }
     }
   })
 
@@ -109,6 +127,11 @@ describe('vectors/entry-v2.json', () => {
     expect(said[0]!.closed).toBeNull()
     expect(said[1]!.closed).toBe(votes[1]!.entry.head.at)
     expect(said[1]!.also.map(id => hex(id).slice(0, 2))).toEqual(['91', '92'])
+    expect(said[1]!.seen.map(id => hex(id).slice(0, 2))).toEqual(['94', '95'])
+    expect(said[1]!.agreements.map(a => [a.topic, a.try, a.step, a.answer === null ? null : hex(a.answer).slice(0, 2)])).toEqual([
+      [null, 0, 'propose', file.votes.closings[2]!.digest.slice(0, 2)], ['account/ada', 0, 'precommit', null],
+      ['account/ada', 1, 'propose', '82'], ['account/ada', 1, 'prevote', '82'], ['account/ada', 1, 'precommit', '82']])
+    expect(said[5]).toEqual({ list: [], also: [], closed: null, root: null, seen: [new Uint8Array(32).fill(0x96)], places: [], agreements: [] })
     expect(said[2]!.closed!).toBeLessThan(said[1]!.closed!)
     for (const [i, v] of votes.entries()) if (said[i] !== null) expect(voteParts(said[i]!).map(p => hex(encodeKernelCbor(p)))).toEqual(v.entry.parts.slice(2).map(p => hex(encodeKernelCbor(p))))
   })
@@ -152,10 +175,10 @@ describe('vectors/entry-v2.json', () => {
     expect(new Set(marks.map(m => m.mark)).size).toBe(5)
     const day = 24 * 60 * 60_000
     for (const { at, ends, refused } of dates) {
-      expect(ends === null ? null : ends < at ? 'once:over' : ends - at > 32 * day ? 'once:too_far' : null).toBe(refused)
+      expect(ends === null ? null : ends < at ? 'operation:over' : ends - at > 32 * day ? 'operation:too_far' : null).toBe(refused)
       expect(onceRefusal({ id: 'r', ends }, at)).toBe(refused)
     }
-    expect(dates.map(d => d.refused)).toEqual(['once:over', null, null, 'once:too_far', null])
+    expect(dates.map(d => d.refused)).toEqual(['operation:over', null, null, 'operation:too_far', null])
     // Without an end nothing is ever refused, and nothing remembered
     expect(onceRefusal({ id: 'r' }, 5)).toBeNull()
     expect(parts.map(p => p.reads === null)).toEqual([...Array<boolean>(6).fill(false), ...Array<boolean>(11).fill(true)])
@@ -225,6 +248,7 @@ interface Vectors {
   readonly votes: {
     readonly histories: readonly { readonly entries: readonly string[]; readonly digest: string }[]
     readonly sayNothing: readonly { readonly name: string; readonly json: string; readonly cbor: string }[]
+    readonly closings: readonly { readonly throughMs: number; readonly copies: readonly string[]; readonly digest: string; readonly paths: readonly (readonly string[])[] }[]
   }
   readonly program: { readonly values: HeadValues; readonly head: string; readonly payload: string; readonly id: string }
 }

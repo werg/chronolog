@@ -38,7 +38,7 @@ Everything is canonical kernel CBOR. Hashes, ids and salts are 32 bytes, never h
 | `entry` | a whole entry: taken over from another log of the family, or the one inside a hidden author's | |
 | `family` | the family's root log: the entry may be taken over into its other logs | as today the target `family` |
 | `after` | the id of the same author's entry before it, sections 3 and 6 | everywhere, required in chained domains |
-| `list/0` …, `also`, `closed`, `round`, `root`, `seen`, `place/0` … | section 11 | votes |
+| `list/0` …, `also`, `closed`, `root`, `seen`, `place/0` …, `agree/0` … | section 11 | votes |
 
 Numbered parts stand in their order, from 0 without a gap. `content` is the first part where there is one.
 
@@ -156,7 +156,7 @@ both with every command.
 
 **In a private domain a request with an end also has the number of a key:** `["request", id, ends, n]`, from 1. There the id is made from the name with a key
 of the person, so the service can't test guesses, and that key can change. If one device used the old one and another the new one, the same bill would have
-two ids. So the entry says which key it used, and one with the wrong number is refused (`once:key`) before anything is marked. The mark leaves the number out:
+two ids. So the entry says which key it used, and one with the wrong number is refused (`operation:key`) before anything is marked. The mark leaves the number out:
 it follows from the end or the date. In a public domain, or without an end, there is no number, and one with it is refused.
 
 **Without an end** nothing is remembered. A device signs such a request anew, with a new date, only once the first entry is out for good, so on its own it
@@ -164,10 +164,10 @@ never makes two that count. A person can still do it, for instance on a second d
 place and outcome, and each is withdrawn by itself.
 
 **With an end the domain counts it once.** Of all entries by the same person with the same request, the first in the domain's order that the program accepts
-counts. All others are refused with `once:counted` and the id of that one, before the program runs. A program needs no check of its own.
+counts. All others are refused with `operation:counted` and the id of that one, before the program runs. A program needs no check of its own.
 
 - **The person** is the account that the key belongs to at the entry's date, or the key itself where it has none.
-- **Refused by its date:** an end earlier than the entry's date (`once:over`), or more than 32 days after it (`once:too_far`).
+- **Refused by its date:** an end earlier than the entry's date (`operation:over`), or more than 32 days after it (`operation:too_far`).
 - **Signed anew,** a late entry keeps id and end. If the new date is past the end, it isn't written again, and the person is told that it has ended.
 - **The mark** is `K(once)` over `BLAKE3(CBOR([person, id, ends])) ‖ zeros`, with the id of the entry that counts beside it. It stands under the domain's
   root, or two devices could judge the next entry differently. It goes once nothing dated up to the end can come in any more.
@@ -250,10 +250,10 @@ chained domains.
   couldn't, and then it would depend on the order in which the two arrive.
 - **So an entry whose predecessor is missing, shared with another, or not dated earlier is an entry all the same.** It is held, listed, passed on and
   withdrawn like any other, at once. What a gap, a fork or a wrong date means is up to the program: nothing for most.
-- **For votes:** what a vote *lists* counts as soon as it arrives as word at a window's edge, whatever its author's chain looks like. For accepting an
-  entry it counts only once the chain up to it is there without a gap. Otherwise a liar could take its word back
-  through a second vote and split the honest ones in the last step. A fork or a wrong date is the proof of a lie, and only costs its author the vote for what comes
-  later. A gap only holds up the clock. So votes of forked chains are kept and passed on too, and whoever passes on a late listing sends the votes it rests on along.
+- **For votes:** what a vote lists and closes counts only once the chain up to it is there without a gap; an answer to a question counts at once (section 11).
+  Otherwise a liar could take its word back through a second vote and split the honest ones in the last step. A fork or a wrong date is the proof of a lie, and
+  only costs its author the vote for what comes later. A gap only holds up the clock. So votes of forked chains are kept and passed on too, and whoever
+  passes on a late listing sends the votes it rests on along.
 - **A clock that was wrong:** if a device has dated an entry far ahead, its next one names in `after` the last entry *before* the wrong one. The date
   still rises along each chain, so no exception is needed. A validator needs a new key in that case, or waits until the date has come.
 - Entries of such a domain are **never signed anew** by the device on its own, and one tab writes for a key.
@@ -352,10 +352,10 @@ together with others, so that a shown one stays small.
 | `list/n` = copy, date | The voter lists this copy of an entry. In the order of dates, then of copies. The date is `null` where the entry shows none (a hidden author), and those come first. No copy stands there twice |
 | `also` = [vote, …] | The voter lists what those votes list, by their ids, ascending, each once and at least one |
 | `closed` = T | The voter has listed everything dated up to and including T that it ever will |
-| `round` = number, time | The round the voter is in, and the time it goes by there |
 | `root` = F, A, R | The domain's root R at the cut F, under the authority as of A |
-| `seen` | The root of the list of the others' last votes |
-| `place/n` = topic, `after`, entry, `from`, round | A place in one topic's history |
+| `seen` = [vote, …] | The last votes of others that the voter had: by their ids, ascending, each once, 1 to 16 |
+| `place/n` = topic, `after`, `from`, entry | What comes next in one topic's history |
+| `agree/n` = topic, `after`, `from`, try, step, answer | A step of an agreement on what the first votes left open. For a proposal three more values: `backed`, votes, through |
 
 **A vote with a wrong value in one of these parts says nothing at all, but keeps its place in the chain.** The same goes for one with none of them.
 Otherwise everything after it would wait for good. (`packages/kernel/src/vote.ts`)
@@ -370,9 +370,8 @@ alone.
 **`also`:** what the votes named there state in their own `list/n` counts as if it stood in this vote. What they in turn take over by `also` doesn't. So
 a long list travels once and not once for each validator.
 
-- **As long as a named vote is missing, this one waits, and everything after it in the voter's chain waits too:** it accepts nothing, refuses nothing and
-  closes nothing. Otherwise a liar could name a vote it holds back, and what looked like a refusal would later turn out to be a listing. Only two things
-  count at once: the words of its own `list/n`, for others who go by them at a window's edge, and that a second vote in the same place proves a lie.
+- **As long as a named vote is missing, what this one lists and closes waits, and so does what its voter lists and closes later:** it accepts nothing,
+  refuses nothing and closes nothing. Otherwise a liar could name a vote it holds back, and what looked like a refusal would later turn out to be a listing.
 - An honest validator names only votes it holds, and only when it could list everything in them itself at that moment. Wherever a vote goes, the ones it
   names go along, each once, checkpoints and certificates included.
 - It also names only votes sealed under the same epoch as its own, and otherwise lists the entries singly. Somebody who joined in between might be able
@@ -380,7 +379,7 @@ a long list travels once and not once for each validator.
 - A vote that comes along because another one names it is taken in whoever signed it, also from somebody who no longer has a vote. Then it counts only
   as a list.
 - **A vote may list at most 4,096 entries,** its own `list/n` and those of all named votes added up, doubles included. Over that it takes nothing over,
-  accepts nothing, refuses nothing and closes nothing, and only the words of its own `list/n` still count. It keeps its place in the chain. Otherwise a
+  accepts nothing, refuses nothing and closes nothing. Its `place/n` and `agree/n` still count, and it keeps its place in the chain. Otherwise a
   small vote could name many large ones, and everybody would have to go through all of them. This can only be checked once the named votes are there, so
   it is a rule for counting and not for the format.
 
@@ -391,25 +390,34 @@ is what enough validators have reached together.
 - T is never later than the vote's own date.
 - Along one validator's chain it never goes back: a smaller T changes nothing.
 - **Whether a listing comes before or after a `closed` is decided by the chain, never by which arrived first.** A listing after a `closed` that covers its
-  date never makes the entry accepted, and on a second branch of a chain neither. It only counts as word that others may rely on at a window's edge.
+  date never makes the entry accepted, and on a second branch of a chain neither.
 
-**`round`:** a window's edge closes in rounds, and nobody starts the next without votes of this one from enough others. The number counts from 0 at the
-start of the segment that the vote's date falls in, and several votes may carry the same. Along a chain neither number nor time goes back within a
-segment; one that does says nothing by it. The time may be ahead of the voter's own clock if others had got further, so it isn't the vote's date.
-**Counting never looks at it:** what is accepted or refused follows from `list`, `also` and `closed` alone. It's for the other voters only.
+**What waits for the votes before it, and what doesn't.** `list/n`, `also` and `closed` count only once the voter's chain up to them is there without a
+gap: with a gap nobody can tell "didn't list it" from "I lack the vote that did". `place/n` and `agree/n` say by themselves all there is to say, so **they
+count at once** in a vote that is signed itself, whatever is missing before it. So one lost vote doesn't hold up other questions, and several questions can
+share one vote and its signature. A vote without a signature of its own waits for the later signed one, as always.
 
-**`place/n`:** for finality of one topic. In the history of `topic` (its name) `entry` stands right after what `after` stands for, or with `null` nothing
-does in this round. `after = K(place)` over `after_before ‖ entry_before`, zeros at the start. Two votes with the same `after` agree on everything before
-it, which the last entry's id alone wouldn't say. Ascending by topic, `after`, `from` and round, and never the same four twice.
+**A question** is topic, `after` and `from`: what comes after `after` there? `after` stands for the whole history before, `K(place)` over `after_before ‖
+entry_before`, zeros at the start, with the closing's digest in place of the entry where closings are asked about. Two votes with the same `after` agree on
+everything before it, which the last entry's id alone wouldn't say. `from` is the time in ms since when the set of voters counts, that is the start of its
+segment. Votes are only compared within one segment, and only those who are voters in it answer.
+
+- **With `null` for the topic** it's about the domain's own history, which goes on by closings. A closing is about everything after the closing before it, or
+  from `from` on if there is none, and up to a time T. It says which copies are in, and all others are out. It never goes beyond its segment, and `after` is
+  zeros at the start of each.
+- **A closing's digest** is `K(closing)` over `BLAKE3(CBOR([T, count])) ‖ root`. The root is over the copies that are in, ascending, in the tree for entries
+  signed together (section 3), and zeros if there are none. So one entry can be shown to be in without the others.
+- **Two different signed answers of one voter to one question prove a lie,** wherever they stand in its chain, just as two votes after the same one do. In an
+  agreement that means the same question, try and step.
+
+**`place/n`, the voter's first and only word on a question:** `entry` comes there. In the order of topic, `after` and `from`, and never the same three twice.
 
 - **`entry`, and so `after`, go by the id and not by the copy,** unlike the other lists. A validator has opened the entry before it votes here, since the
   topics come from what is inside, and all good copies have the same inside. By copies the votes would split when the group's key changes. Of a hidden
   author it is the inner id. A validator votes only for an entry of which it holds a copy it could open, and passes that copy on. Whoever sees an id
   become final without holding such a copy waits for one.
-- **`from`** is the time in ms since when the set of validators counts, that is the start of its segment. Two entries for one place can be dated on either
-  side of a change of the set, and `null` has no date at all. Votes are only compared within one segment. Rounds count from 0 in each.
 - **Each place is a part of its own,** so it has its own salt: who is shown one learns nothing of the others. The name stands in clear, since a vote in a
-  private domain is sealed for the same group. A key of an epoch would give one topic two names in the middle of a round.
+  private domain is sealed for the same group. A key of an epoch would give one topic two names while votes are still coming in.
 - Only writes have a place, an add has none, and an entry that writes several topics has one in each. Whether two votes contradict each other is up to
   the program.
 - **Which entries count:** exactly those that stand in `history`, for each topic they write. So also those the program refused: a refusal has to become
@@ -418,3 +426,28 @@ it, which the last entry's id alone wouldn't say. Ascending by topic, `after`, `
 - **Which topics an entry writes,** in a domain that settles its topics singly: those that can be read from the entry alone, since a validator votes on a
   place before the program has run. They are the ones it names, or the one its command goes to. If the program then changes another one, the entry is refused,
   and keeps its places in those it did name. In every other domain the topics its program changed count as well: the order there comes from the domain.
+
+**`agree/n`:** when the first votes leave a question open, the same voters agree on it with Malachite (`docs/CONSENSUS_ENGINES.md`). Its messages are these
+parts and nothing of their own kind. In the order of topic (`null` first), `after`, `from`, try and step, and never the same five twice.
+
+- **try** counts from 0. **step** is `propose`, `prevote` or `precommit`, and they stand in this order. **answer** is an entry's id, or a closing's digest. In
+  the last two steps it can also be `null`: none in this try. It never says that nothing comes there.
+- **A proposal** also has `backed`, the earlier try whose prevotes back the answer, or `null`; the first votes it rests on, by their ids, ascending, each once
+  and at least one; and T for a closing, otherwise `null`.
+- **Everybody judges a proposal by the votes it names,** never by what else they hold. So all come to the same answer, and whoever lacks one of these votes
+  fetches it. Which votes it has to name and which answer they allow is a rule for counting. A voter who sent two different first votes still counts once,
+  with the one that is named: whoever proposes may know only that one, and one liar could otherwise stop every proposal.
+- **For a closing** a named vote speaks for its voter's chain up to it, and the closing follows from the named votes and T. So a list never travels, and
+  whoever comes later checks one against the digest.
+- **What was agreed** is shown by the precommits of one try. Whoever reads them needs neither the engine nor the other steps.
+
+**`seen`** says only "I had these votes". It lists nothing, unlike `also`, and changes nothing about a listing or a place. A named vote stands for every
+earlier one of that voter by `after`. Only voters who voted since the author's vote before are named, and if there are none the part is left out. A vote may
+have it alone. It's for domains where voters can be removed while some are away: there a result is final only once enough voters had the votes for it. Domains
+with more than 16 voters leave it out, since that rule can't be set there.
+
+**Who may write votes** is up to the domain's record and not to the format. A `place/n`, a step or a listing counts only by who is a voter in that segment.
+
+**What stays.** `after` is only an id. So once a closing is agreed or a checkpoint is made, all votes from before it can go, those with steps of an agreement
+too, except the ones that show it. The state keeps each voter's last vote by its id, and a new device goes on from there. Whoever holds the proof of a lie
+enters it in the authority first.

@@ -2,7 +2,7 @@
 import { writeFileSync } from 'node:fs'
 import { bytesToHex as hex, hexToBytes, utf8 } from '@chronolog/canonical'
 import { encryptEpochPayload, mldsa65PublicKeyFromSeedSync, signMLDSA65Sync } from '@chronolog/crypto'
-import { alongMessage, authorId, decodeEntry, encodeEntry, encodeKernelCbor, encodeRun, encodeSentEntry, entryContents, entryCopy, entryId, entryRoot, entrySalt, headBytes, HISTORY_START, historyAfter, MAX_REQUEST_MS, onceMark, programEntryId, sealEntries, showPart, voteParts, type EntryHead, type EntryPart, type EntrySealing } from '@chronolog/kernel'
+import { alongMessage, authorId, closingDigest, copyPath, decodeEntry, encodeEntry, encodeKernelCbor, encodeRun, encodeSentEntry, entryContents, entryCopy, entryId, entryRoot, entrySalt, headBytes, HISTORY_START, historyAfter, MAX_REQUEST_MS, onceMark, programEntryId, sealEntries, showPart, voteParts, type EntryHead, type EntryPart, type EntrySealing } from '@chronolog/kernel'
 
 const fill = (n: number, length = 32) => new Uint8Array(length).fill(n)
 const signers = ['ada', 'ben', 'cleo'].map((name, i) => {
@@ -63,18 +63,25 @@ entries.push(await entry('public, naming the one before it, in a domain without 
 entries.push(await entry('private, the author hidden behind a pseudonym', headOf({ domain: 'secret', by: cleo.id, at: null }), fill(0x69), [innerValue], [first], [], cleo))
 
 const e1 = fill(0x81), e2 = fill(0x82), then = historyAfter(HISTORY_START, e1), cash = { topic: 'account/ada', from: 1_766_400_000_000 }, shop = { ...cash, topic: 'account/ben' }
-const placed = voteParts({ places: [{ ...cash, after: HISTORY_START, entry: e1, round: 0 }, { ...cash, after: then, entry: null, round: 0 }, { ...cash, after: then, entry: e2, round: 1 },
-  { ...cash, after: then, entry: e2, from: cash.from + 60_000, round: 0 }, { ...shop, after: HISTORY_START, entry: e1, round: 0 }] })
+const placed = voteParts({ places: [{ ...cash, after: HISTORY_START, entry: e1 }, { ...cash, after: then, entry: e2 }, { ...cash, after: then, entry: e2, from: cash.from + 60_000 }, { ...shop, after: HISTORY_START, entry: e1 }] })
 const vote: EntryPart[] = [['request', 'v-1'], ['after', null], ...placed]
 entries.push(await entry('public, a vote on places in two topics', headOf({ domain: 'votes/ledger' }), fill(0x6a), vote, [null]),
   await entry('private, the same vote', headOf({ domain: 'votes/secret' }), fill(0x6b), vote, [first]))
 // Votes in one chain: one that closes nothing, one that closes up to its own date and says all there is, one that closes less, and one whose values are wrong
-const at = 1_766_500_000_000, chained: { readonly name: string; readonly parts: EntryPart[]; readonly says: boolean }[] = [
+const at = 1_766_500_000_000, inClosing = [0x84, 0x85, 0x86, 0x87, 0x88].map(n => fill(n)), closing = closingDigest(at - 5, inClosing)
+const place = { ...cash, after: then }, window = { topic: null, after: HISTORY_START, from: cash.from }, firstVotes = [fill(0xa1), fill(0xa2), fill(0xa3)]
+const agreed = voteParts({ agreements: [
+  { ...place, try: 1, step: 'precommit', answer: e2 }, { ...place, try: 1, step: 'prevote', answer: e2 },
+  { ...place, try: 1, step: 'propose', answer: e2, backed: 0, votes: firstVotes, throughMs: null }, { ...place, try: 0, step: 'precommit', answer: null },
+  { ...window, try: 0, step: 'propose', answer: closing, backed: null, votes: firstVotes, throughMs: at - 5 },
+] })
+const chained: { readonly name: string; readonly parts: EntryPart[]; readonly says: boolean }[] = [
   { name: 'a vote that closes nothing', says: true, parts: voteParts({ list: [{ copy: e2, at: at - 9 }, { copy: e1, at: at - 9 }, { copy: fill(0x83), at: null }] }) },
-  { name: 'a vote with every part, closing up to its own date', says: true, parts: voteParts({ list: [{ copy: fill(0x84), at: at - 5 }], also: [fill(0x92), fill(0x91)], closed: at + 1, round: { number: 0, reachedMs: at + 4 }, root: { through: at - 5, authority: at - 7, root: fill(0x93) }, seen: fill(0x94), places: [{ ...cash, after: then, entry: e2, round: 0 }] }) },
+  { name: 'a vote with every part, closing up to its own date', says: true, parts: [...voteParts({ list: [{ copy: fill(0x84), at: at - 5 }], also: [fill(0x92), fill(0x91)], closed: at + 1, root: { through: at - 5, authority: at - 7, root: fill(0x93) }, seen: [fill(0x95), fill(0x94)], places: [{ ...place, entry: e2 }] }), ...agreed] },
   { name: 'the next one, which closes less', says: true, parts: voteParts({ also: [fill(0x91)], closed: at - 5 }) },
   { name: 'one that closes more than its own date: it says nothing, and keeps its place', says: false, parts: voteParts({ closed: at + 9 }) },
   { name: 'one with nothing to say', says: true, parts: [] },
+  { name: 'one that only says which votes it had', says: true, parts: voteParts({ seen: [fill(0x96)] }) },
 ]
 const chain = []
 let before: Uint8Array | null = null
@@ -85,8 +92,8 @@ for (const [n, v] of chained.entries()) {
 }
 // Entry 5 with a broken signature: 6 stands for it if it is by the same author, and signed itself
 const unsigned = async (name: string, domain: string, author: typeof ada, first: EntryPart[]) => {
-  const [h5, h6] = [headOf({ domain, at: at + 5 }), headOf({ domain, at: at + 6, by: author.id })]
-  const parts5: EntryPart[] = [['request', 'c-5'], ...first], id5 = entryId(h5, entryRoot(fill(0xc5), parts5)), parts6: EntryPart[] = [['request', 'c-6'], ['after', id5]]
+  const [h5, h6] = [headOf({ domain, at: at + 6 }), headOf({ domain, at: at + 7, by: author.id })]
+  const parts5: EntryPart[] = [['request', 'c-6'], ...first], id5 = entryId(h5, entryRoot(fill(0xc5), parts5)), parts6: EntryPart[] = [['request', 'c-7'], ['after', id5]]
   const five = await entry('5', h5, fill(0xc5), parts5, [null]), six = await entry('6', h6, fill(0xc6), parts6, [null], [], author)
   const broken = encodeEntry({ head: h5, seed: fill(0xc5), parts: parts5, seal: { signatures: [fill(0x99, 3309)] } })
   return { name, author: author.name, five: { id: five.id, bytes: hex(broken) }, six: { id: six.id, bytes: six.copies[0]!.bytes }, fiveCounts: author === ada,
@@ -96,11 +103,17 @@ const standsFor = [
   await unsigned('votes of one voter', 'votes/ledger', ada, [['after', before]]), await unsigned('votes of two voters', 'votes/ledger', ben, [['after', before]]),
   await unsigned('entries of one author in a domain without chains', 'notes', ada, [one[1]!]), await unsigned('entries of two authors there', 'notes', ben, [one[1]!]),
 ]
-const rowOf = (n: number, row: number, over: Record<number, unknown> = {}): EntryPart => [`place/${n}`, ...placed[row]!.slice(1).map((v, i) => i in over ? over[i] : v)]
+const changed = (list: readonly EntryPart[], name: string) => (n: number, row: number, over: Record<number, unknown> = {}): EntryPart => [`${name}/${n}`, ...list[row]!.slice(1).map((v, i) => i in over ? over[i] : v)]
+const rowOf = changed(placed, 'place'), stepOf = changed(agreed, 'agree')
 const refused = ([
   ['two places in the wrong order', [rowOf(0, 1), rowOf(1, 0)]],
   ['one place twice', [rowOf(0, 0), rowOf(1, 0)]],
-  ['one place with two entries', [rowOf(0, 0), rowOf(1, 0, { 2: e2 })]],
+  ['one place with two entries', [rowOf(0, 0), rowOf(1, 0, { 3: e2 })]],
+  ['a place where nothing comes', [rowOf(0, 0, { 3: null })]],
+  ['a place in the history of closings', [rowOf(0, 0, { 0: null })]],
+  ['a topic without a name', [rowOf(0, 0, { 0: '' })]],
+  ['no start of a segment', [rowOf(0, 0, { 2: null })]],
+  ['an entry of 31 bytes', [rowOf(0, 0, { 3: fill(0x81, 31) })]],
   ['one copy listed twice', [['list/0', e1, 5], ['list/1', e1, 6]]],
   ['a date before a hidden one', [['list/0', e1, 5], ['list/1', e2, null]]],
   ['a listing without its date', [['list/0', e1]]],
@@ -109,11 +122,22 @@ const refused = ([
   ['also, with nothing', [['also', []]]],
   ['a root without the authority', [['root', 5, null, e1]]],
   ['closed without a time', [['closed', null]]],
-  ['round 0.5', [rowOf(0, 0, { 4: 0.5 })]],
-  ['the voter\'s round without its time', [['round', 3]]],
-  ['a round before the first', [['round', -1, 5]]],
-  ['no start of a segment', [rowOf(0, 0, { 3: null })]],
-  ['an entry of 31 bytes', [rowOf(0, 0, { 2: fill(0x81, 31) })]],
+  ['seen, with nothing', [['seen', []]]],
+  ['seen, not ascending', [['seen', [e2, e1]]]],
+  ['seen, 17 of them', [['seen', Array.from({ length: 17 }, (_, i) => fill(i + 1))]]],
+  ['seen as one digest', [['seen', e1]]],
+  ['two steps in the wrong order', [stepOf(0, 3), stepOf(1, 2)]],
+  ['one step with two answers', [stepOf(0, 3), stepOf(1, 3, { 5: e1 })]],
+  ['a step of another name', [stepOf(0, 3, { 4: 'commit' })]],
+  ['try 0.5', [stepOf(0, 3, { 3: 0.5 })]],
+  ['a try before the first', [stepOf(0, 3, { 3: -1 })]],
+  ['a prevote with the values of a proposal', [stepOf(0, 2, { 4: 'prevote' })]],
+  ['a proposal of nothing', [stepOf(0, 2, { 5: null })]],
+  ['a proposal backed by its own try', [stepOf(0, 2, { 6: 1 })]],
+  ['a proposal that rests on no votes', [stepOf(0, 2, { 7: [] })]],
+  ['a proposal that names a vote twice', [stepOf(0, 2, { 7: [e1, e1] })]],
+  ['a proposal for a place with a time', [stepOf(0, 2, { 8: 5 })]],
+  ['a proposal for a closing without a time', [stepOf(0, 0, { 8: null })]],
 ] as [string, EntryPart[]][]).map(([name, parts]) => ({ name, json: json(parts), cbor: hex(encodeKernelCbor(parts)) }))
 
 const plain = headOf(), wire = (format: number, list: unknown, tail: readonly number[] = []) => hex(Uint8Array.of(
@@ -146,7 +170,7 @@ writeFileSync(new URL('../packages/kernel/vectors/entry-v2.json', import.meta.ur
   requests: {
     marks: ([[ada.id, { id: 'fee-2026-12', ends: at + 5 }], [ada.id, { id: 'fee-2026-12', ends: null }], [ada.id, { id: 'fee-2026-12', ends: at + 6 }], [ben.id, { id: 'fee-2026-12', ends: at + 5 }], ['account-1', { id: 'fee-2026-12', ends: at + 5 }]] as const)
       .map(([person, request]) => ({ person: JSON.stringify(typeof person === 'string' ? person : { hex: hex(person) }), ...request, mark: hex(onceMark(person, request)) })),
-    dates: [[at - 1, 'once:over'], [at, null], [at + MAX_REQUEST_MS, null], [at + MAX_REQUEST_MS + 1, 'once:too_far'], [null, null]].map(([ends, refused]) => ({ at, ends, refused })),
+    dates: [[at - 1, 'operation:over'], [at, null], [at + MAX_REQUEST_MS, null], [at + MAX_REQUEST_MS + 1, 'operation:too_far'], [null, null]].map(([ends, refused]) => ({ at, ends, refused })),
     parts: ([
       ['no end', false, ['request', 'r'], { id: 'r' }], ['no end, private', true, ['request', 'r'], { id: 'r' }],
       ['an end', false, ['request', 'r', 5], { id: 'r', ends: 5 }], ['for good', false, ['request', 'r', null], { id: 'r', ends: null }],
@@ -157,6 +181,7 @@ writeFileSync(new URL('../packages/kernel/vectors/entry-v2.json', import.meta.ur
       ['an end that is text', false, ['request', 'r', '5'], null], ['an end before 1970', false, ['request', 'r', -1], null], ['half a ms', false, ['request', 'r', 0.5], null],
     ] as const).map(([name, isPrivate, part, reads]) => ({ name, private: isPrivate, json: json([part]), cbor: hex(encodeKernelCbor([part])), reads })),
   },
-  votes: { histories: [{ entries: [], digest: hex(HISTORY_START) }, { entries: [hex(e1)], digest: hex(then) }, { entries: [e1, e2].map(hex), digest: hex(historyAfter(then, e2)) }], sayNothing: refused },
+  votes: { histories: [{ entries: [], digest: hex(HISTORY_START) }, { entries: [hex(e1)], digest: hex(then) }, { entries: [e1, e2].map(hex), digest: hex(historyAfter(then, e2)) }], sayNothing: refused,
+    closings: [[], inClosing.slice(0, 1), inClosing].map(copies => ({ throughMs: at - 5, copies: copies.map(hex), digest: hex(closingDigest(at - 5, copies)), paths: copies.map((_, i) => copyPath(copies, i).map(hex)) })) },
   program: { values: values(programHead), head: hex(headBytes(programHead)), payload: hex(payload), id: hex(programEntryId(programHead, payload)) },
 }, null, 1) + '\n')

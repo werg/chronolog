@@ -101,8 +101,8 @@ export function entrySalt(seed: Uint8Array, index: number): Uint8Array {
 
 const leafOf = (part: EntryPart, salt: Uint8Array) => hashPair(PART, salt, blake3Sync(encodeKernelCbor(part)))
 
-const NAMES: ReadonlySet<string> = new Set(['request', 'expects', 'content', 'with', 'entry', 'family', 'after', 'also', 'closed', 'round', 'root', 'seen'])
-const NUMBERED: ReadonlySet<string> = new Set(['do', 'say', 'note', 'list', 'place'])
+const NAMES: ReadonlySet<string> = new Set(['request', 'expects', 'content', 'with', 'entry', 'family', 'after', 'also', 'closed', 'root', 'seen'])
+const NUMBERED: ReadonlySet<string> = new Set(['do', 'say', 'note', 'list', 'place', 'agree'])
 
 /** This format's names, each at most once, and the numbered ones in their order. Another name needs another `ENTRY_FORMAT`. */
 function assertNames(parts: readonly EntryPart[]): void {
@@ -184,9 +184,9 @@ export function readRequest(parts: readonly EntryPart[], isPrivate: boolean): En
 }
 
 /** Why a request with an end can't count in an entry dated `at`, or null. */
-export function onceRefusal({ ends }: EntryRequest, at: number): 'once:over' | 'once:too_far' | null {
+export function onceRefusal({ ends }: EntryRequest, at: number): 'operation:over' | 'operation:too_far' | null {
   if (ends === undefined || ends === null) return null
-  return ends < at ? 'once:over' : ends > at + MAX_REQUEST_MS ? 'once:too_far' : null
+  return ends < at ? 'operation:over' : ends > at + MAX_REQUEST_MS ? 'operation:too_far' : null
 }
 
 /** What a domain keeps of a request that counted once, whichever key made its id. `person`: the account at the entry's date, or the key's id, as the authority names it. */
@@ -225,27 +225,29 @@ function split(n: number): number {
   return k
 }
 
-function togetherRoot(copies: readonly Uint8Array[]): Uint8Array {
+/** The root over copies in their order: of those signed together, and of those a closing takes in. */
+export function copiesRoot(copies: readonly Uint8Array[]): Uint8Array {
   if (copies.length === 1) return copies[0]!
   const k = split(copies.length)
-  return hashPair(TOGETHER, togetherRoot(copies.slice(0, k)), togetherRoot(copies.slice(k)))
+  return hashPair(TOGETHER, copiesRoot(copies.slice(0, k)), copiesRoot(copies.slice(k)))
 }
 
-function togetherPath(copies: readonly Uint8Array[], index: number): Uint8Array[] {
+/** The way from one of them to that root, from below. */
+export function copyPath(copies: readonly Uint8Array[], index: number): Uint8Array[] {
   if (copies.length === 1) return []
   const k = split(copies.length)
   return index < k
-    ? [...togetherPath(copies.slice(0, k), index), togetherRoot(copies.slice(k))]
-    : [...togetherPath(copies.slice(k), index - k), togetherRoot(copies.slice(0, k))]
+    ? [...copyPath(copies.slice(0, k), index), copiesRoot(copies.slice(k))]
+    : [...copyPath(copies.slice(k), index - k), copiesRoot(copies.slice(0, k))]
 }
 
-/** The root over `count` entries signed together that `path` leads to from `copy`, or null if it doesn't fit. */
-function rootOfPath(copy: Uint8Array, index: number, count: number, path: readonly Uint8Array[]): Uint8Array | null {
+/** The root over `count` copies that `path` leads to from `copy`, or null if it doesn't fit. */
+export function copiesRootBy(copy: Uint8Array, index: number, count: number, path: readonly Uint8Array[]): Uint8Array | null {
   if (count === 1) return path.length === 0 ? copy : null
   const beside = path.at(-1)
   if (beside === undefined) return null
   const k = split(count), rest = path.slice(0, -1)
-  const own = index < k ? rootOfPath(copy, index, k, rest) : rootOfPath(copy, index - k, count - k, rest)
+  const own = index < k ? copiesRootBy(copy, index, k, rest) : copiesRootBy(copy, index - k, count - k, rest)
   return own === null ? null : index < k ? hashPair(TOGETHER, own, beside) : hashPair(TOGETHER, beside, own)
 }
 
@@ -271,15 +273,15 @@ export function sealEntries(copies: readonly Uint8Array[], signingSeed: Uint8Arr
   const count = copies.length
   if (count === 0) return []
   if (count > MAX_ENTRIES_TOGETHER) throw new EntryError('ENTRY_TOGETHER', `at most ${MAX_ENTRIES_TOGETHER} entries are signed together`)
-  const signatures = [signMLDSA65Sync(signingSeed, entriesMessage(count, togetherRoot(copies)))]
-  return copies.map((_, index) => count === 1 ? { signatures } : { signatures, together: { count, index, path: togetherPath(copies, index) } })
+  const signatures = [signMLDSA65Sync(signingSeed, entriesMessage(count, copiesRoot(copies)))]
+  return copies.map((_, index) => count === 1 ? { signatures } : { signatures, together: { count, index, path: copyPath(copies, index) } })
 }
 
 /** Whether `seal` holds for an entry: the author's signature over its copy, and one over its id by each of `along`, in that order. */
 export function sealHolds(seal: EntrySeal, entry: { readonly id: Uint8Array; readonly copy: Uint8Array }, authorKey: Uint8Array, along: readonly Uint8Array[] = []): boolean {
   if (seal.signatures.length !== 1 + along.length) return false
   const { count, index, path } = seal.together ?? { count: 1, index: 0, path: [] }
-  const root = rootOfPath(entry.copy, index, count, path)
+  const root = copiesRootBy(entry.copy, index, count, path)
   return root !== null && verifyMLDSA65Sync(authorKey, entriesMessage(count, root), seal.signatures[0]!)
     && along.every((key, i) => verifyMLDSA65Sync(key, alongMessage(entry.id), seal.signatures[i + 1]!))
 }
