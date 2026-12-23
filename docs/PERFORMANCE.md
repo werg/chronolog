@@ -211,6 +211,22 @@ memory, one `ObjectLog` per request; "before" is the store of 0.3):
 A service that has the page's packs in memory reads the manifest once per request and nothing else that did
 not change.
 
+## What a page loads
+
+A page's tab starts with 38 KB of Chronolog and its worker with 664 KB (gzip). `page-size.check.ts` holds
+both to a limit and fails when something meant for later is in them:
+
+- **Standard programs.** Their texts (417 KB) are modules of their own. A program a log binds comes from
+  the log's content, by hash. Only a page that binds one itself loads its text
+  (`seedStandardModules(cas, names)`), and the import map it gets names no others, so a new device fetches
+  no program that nothing reaches.
+- **What runs processes** (345 KB): the WASI runtime, its compiler and the derivation table load with the first
+  process. A page that shows a machine calls `preloadProcesses()` at its start, beside everything else.
+- **The server's side of a log** is no part of a page.
+
+Each loads through an `import()` with a fixed name, so a page's service worker can store them all ahead
+for use offline. When a part arrives never changes a result.
+
 ## Lazy builtins
 
 Small builtins (`chronolog:crypto`, `cas`, `wasm`, `pages`, `prolly`) are part of the sandbox.
