@@ -1,5 +1,5 @@
 import { QuickJsSandbox, seedStandardModules } from '@chronolog/materializer'
-import { ContentAddressedStore, encodeGitCommitPayload, MemoryBytesStore, sha1Hex } from '@chronolog/records'
+import { casRef, ContentAddressedStore, contentListNodes, encodeGitCommitPayload, MemoryBytesStore, sha1Hex } from '@chronolog/records'
 import { describe, expect, it } from 'vitest'
 import { LogApplicationSession } from './log-application.js'
 import { computeIntentId, encodeEnvelopeOuterPayload, signFact, verifyEnvelopeOuter, type UnsignedFact } from '@chronolog/kernel'
@@ -49,23 +49,8 @@ async function privatePage(bind: (setup: LogSession, cas: ContentAddressedStore)
   /** Private content on the log (`content.put` puts its ciphertext on the service). */
   const seal = async (text: string): Promise<Ref> =>
     JSON.parse(JSON.stringify(await writer.content.put(utf8(text), { visibility: 'private', deduplicate: true, mediaType: 'text/plain' }))) as Ref
-  // Content this device never puts on the log (`sealUnpublished`)
-  const publish = writer.session.publishContent.bind(writer.session)
-  const hidden = new Set<string>()
-  let holdingBack = false
-  writer.session.publishContent = (roots: readonly string[]) => (holdingBack ? Promise.resolve(0) : publish(roots.filter(r => !hidden.has(r))))
-  const sealUnpublished = async (text: string): Promise<Ref> => {
-    holdingBack = true
-    try {
-      const ref = await seal(text)
-      hidden.add(ref.id)
-      return ref
-    } finally {
-      holdingBack = false
-    }
-  }
-  const write = async (input: unknown) => {
-    const op = await writer.write('t', 'do', input)
+  const write = async (input: unknown, content: readonly string[] = []) => {
+    const op = await writer.submit({ updates: [{ topic: 't', command: 'do', input }], content })
     return { id: op.id, result: await op.finalized() }
   }
   /** Another member device: it fetches what the writes declared and folds to the writer's state. */
@@ -81,7 +66,14 @@ async function privatePage(bind: (setup: LogSession, cas: ContentAddressedStore)
       await reader.close()
     }
   }
-  return { writer, seal, sealUnpublished, write, agree, close: () => writer.close() }
+  /** A directory with the sealed text `text` that names `files`. Its node is in clear, on the log as far as it can be. */
+  const directory = async (text: Ref, files: readonly Ref[] = []): Promise<string> => {
+    const { root, nodes } = contentListNodes(text, files)
+    for (const node of nodes) await writer.cas.put(node.bytes, node.links, 'public')
+    await writer.session.publishContent([root]).catch(() => undefined)
+    return root
+  }
+  return { writer, seal, directory, write, agree, close: () => writer.close() }
 }
 
 const bindSource = async (setup: LogSession, cas: ContentAddressedStore) => {
@@ -94,24 +86,34 @@ const bindModule = (source: string) => async (setup: LogSession, cas: ContentAdd
   expect((await setup.bindTopic({ domain: 'app', topic: 't', module, initialState: null })).ok).toBe(true)
 }
 
-function commit(parents: readonly string[], timestampSec: number, message: string, tree: Ref) {
+function commit(parents: readonly string[], timestampSec: number, message: string, tree: string) {
   const who = { name: 'Dev', email: 'dev@example.com', timestampSec, tzOffset: '+0000' }
   const raw = encodeGitCommitPayload({ treeSha: sha1Hex(utf8(`tree:${message}`)), parents, author: who, committer: who, message })
   const sha = sha1Hex(new Uint8Array([...utf8(`commit ${raw.byteLength}\0`), ...raw]))
-  return { sha, item: { sha, raw: Buffer.from(raw).toString('base64'), treeHash: tree.id, files: 1, bytes: 10, treeRef: tree } }
+  return { sha, item: { sha, raw: Buffer.from(raw).toString('base64'), files: 1, bytes: 10, treeRef: casRef(tree) } }
 }
 
 describe('content a private write brings in', () => {
-  it('a Git push names its sealed trees: settled once they are on the log, and every member folds it', async () => {
+  it('a Git push names the node of its directory: settled once all the node links is on the log, and every member folds it', async () => {
     const page = await privatePage(bindSource)
     try {
-      const c0 = commit([], 1_700_000_000, 'Base\n', await page.seal('tree 0'))
-      expect((await page.write({ action: 'push', ref: 'refs/heads/main', expectedOldSha: null, newSha: c0.sha, commits: [c0.item] })).result).toMatchObject({ outcome: 'accepted' })
-      // A tree that never reached the log: the push is refused, never settled
-      const c1 = commit([c0.sha], 1_700_000_100, 'Lost\n', await page.sealUnpublished('tree 1'))
-      const lost = await page.writer.write('t', 'do', { action: 'push', ref: 'refs/heads/main', expectedOldSha: c0.sha, newSha: c1.sha, commits: [c1.item] })
-      await page.writer.sync()
-      expect(page.writer.session.refusalOf(lost.id)).toMatchObject({ code: 'CONTENT_UNAVAILABLE' })
+      const root = await page.directory(await page.seal('tree 0'), [await page.seal('file 0')])
+      const c0 = commit([], 1_700_000_000, 'Base\n', root)
+      const push = (c: ReturnType<typeof commit>, expectedOldSha: string | null) => ({ action: 'push', ref: 'refs/heads/main', expectedOldSha, newSha: c.sha, commits: [c.item] })
+      // Not declared: the record would keep a reference it may not read
+      expect((await page.write(push(c0, null))).result).toMatchObject({ outcome: 'rejected', rejectionCode: expect.stringMatching(/^content:undeclared/u) })
+      expect((await page.write(push(c0, null), [root])).result).toMatchObject({ outcome: 'accepted' })
+      // A text, or a file, that nobody stored: the push is refused, never settled
+      const lost = [
+        await page.directory({ ...await page.seal('tree 1'), id: 'c0'.repeat(32) }),
+        await page.directory(await page.seal('tree 2'), [{ ...await page.seal('file 2'), id: 'c1'.repeat(32) }]),
+      ]
+      for (const [i, tree] of lost.entries()) {
+        const op = await page.writer.submit({ updates: [{ topic: 't', command: 'do', input: push(commit([c0.sha], 1_700_000_100 + i, 'Lost\n', tree), c0.sha) }], content: [tree] })
+        await page.writer.sync()
+        await Promise.race([op.finalized(), new Promise(resolve => setTimeout(resolve, SLACK_MS + 4_000))])
+        expect(page.writer.session.refusalOf(op.id)).toMatchObject({ code: 'CONTENT_UNAVAILABLE' })
+      }
       await page.agree()
       expect((await page.writer.query<{ sha: string | null }>('t', { kind: 'resolve', ref: 'main' })).sha).toBe(c0.sha)
     } finally {

@@ -48,8 +48,8 @@ async function smallPage(privacy: Privacy, signers: 'one' | 'three') {
   expect((await setup.bindTopic({ domain: 'app', topic: 'count', module, initialState: { n: 0 } })).ok).toBe(true)
   await setup.close()
 
-  /** The service as `writer` meets it: the entries whose bodies it `dropped` behind a checkpoint through `cut`, `down` that it is out of reach, `deaf` that its answers to a write are lost, `mute` that no statement of the page's signers comes. */
-  const link = { dropped: new Set<string>(), cut: 0, down: false, deaf: false, mute: false }
+  /** The service as `writer` meets it: the entries whose bodies it `dropped` behind a checkpoint through `cut`, `down` that it is out of reach, `deaf` that its answers to a write are lost, `mute` that no statement of the page's signers comes, `unoffered` that it names no checkpoint. */
+  const link = { dropped: new Set<string>(), cut: 0, down: false, deaf: false, mute: false, unoffered: false }
   /** Every entry of the page the owner's device read. */
   const read = new Set<string>()
   const drop = (entries: readonly StoredLogEntry[]) => entries.map(e => {
@@ -70,7 +70,7 @@ async function smallPage(privacy: Privacy, signers: 'one' | 'three') {
       }
       if (name === 'boot') {
         const boot = answer as BootResponse
-        return { ...boot, deltaEntries: Object.fromEntries(Object.entries(boot.deltaEntries).map(([d, entries]) => [d, drop(entries)])), ...(link.mute ? { anchors: { ...boot.anchors, app: [] } } : {}) }
+        return { ...boot, deltaEntries: Object.fromEntries(Object.entries(boot.deltaEntries).map(([d, entries]) => [d, drop(entries)])), ...(link.mute ? { anchors: { ...boot.anchors, app: [] } } : {}), ...(link.unoffered ? { bestCheckpoints: { ...boot.bestCheckpoints, app: null } } : {}) }
       }
       return answer
     }
@@ -324,6 +324,119 @@ it('a device waiting for a decision goes on by itself, with its notices coming i
   expect(app.session.checkpointBaseOf('app')!.throughMs).toBeGreaterThan(first)
   await vi.waitFor(async () => { expect((await app.refusals()).map(r => [r.opId, r.code])).toEqual([[mine.id, 'undetermined']]) }, 10_000)
   expect(await seen(app)).toEqual({ before: 1, after: 1, last: 1 })
+}, 60_000)
+
+it.each(['visible', 'hidden'] as const)('a device behind dropped history asks less and less in a %s tab, and takes the checkpoint as soon as its wait ends', async tab => {
+  const p = await smallPage('public', 'one'), store = new MemoryBytesStore()
+  await p.owned.write('count', 'add', { id: 'before' })
+  await p.settle()
+  expect(await p.owned.publishCheckpoint('app')).toHaveLength(1)
+  let app = await p.open(p.writer, store, p.pruning)
+  goOffline(app)
+  p.clock.t += 5
+  await app.write('count', 'add', { id: 'mine' })
+  await app.close()
+  p.clock.t += 5
+  await p.owned.write('count', 'add', { id: 'after' })
+  await p.settle()
+  p.link.dropped = new Set(p.read)
+  p.link.cut = p.owned.session.finality('app').finalThroughMs!
+  p.clock.t += 5
+  await p.owned.write('count', 'add', { id: 'last' })
+  await p.settle()
+  p.link.mute = true
+
+  const syncs: number[] = []
+  const metered = new Proxy(p.pruning, { get(target, name) {
+    const value = Reflect.get(target, name) as unknown
+    if (name === 'watchSignals') return async () => { throw new Error('SIGNAL_WATCH_UNAVAILABLE') }
+    if (typeof value !== 'function') return value
+    return (...args: unknown[]) => { syncs.push(p.clock.t); return (value as (...a: unknown[]) => unknown).apply(target, args) }
+  } })
+  vi.stubGlobal('document', Object.assign(new EventTarget(), { visibilityState: tab }))
+  vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] })
+  onTestFinished(() => { vi.useRealTimers(); vi.unstubAllGlobals() })
+  const pass = async (ms: number) => { for (let gone = 0; gone < ms; gone += 500) { p.clock.t += 500; await vi.advanceTimersByTimeAsync(500) } }
+  // No checkpoint past its base is there: it can only wait for one
+  const opening = p.open(p.writer, store, metered, 2_000)
+  await pass(5_000)
+  app = await opening
+  expect(app.session.prunedBehind()).toEqual(['app'])
+  const from = p.clock.t
+  await pass(3_600_000)
+  expect(app.session.prunedBehind()).toEqual(['app'])
+  expect(new Set(syncs.filter(t => t > from)).size).toBeLessThanOrEqual(tab === 'hidden' ? 30 : 75)
+
+  // One comes. The device's write behind it stays open for a minute, then the device goes on
+  expect(await p.owned.publishCheckpoint('app')).toHaveLength(1)
+  for (let i = 0; app.session.ownWritesDueAt === null; i++) { expect(i).toBeLessThan(700); await pass(500) }
+  const due = app.session.ownWritesDueAt
+  await pass(due - p.clock.t - 1_000)
+  expect(app.session.prunedBehind()).toEqual(['app'])
+  await pass(3_000)
+  expect(app.session.prunedBehind()).toEqual([])
+  expect(await seen(app)).toEqual({ before: 1, after: 1, last: 1 })
+}, 120_000)
+
+it('a checkpoint that is no longer offered is not waited for', async () => {
+  const p = await smallPage('sealed', 'one'), store = new MemoryBytesStore()
+  await p.owned.write('count', 'add', { id: 'before' })
+  await p.settle()
+  expect(await p.owned.publishCheckpoint('app')).toHaveLength(1)
+  let app = await p.open(p.writer, store, p.pruning)
+  await app.close()
+  await makeStale(store)
+  app = await p.open(p.writer, store, p.pruning)
+  goOffline(app)
+  p.clock.t += 5
+  await app.write('count', 'add', { id: 'mine' })
+  await app.close()
+  p.clock.t += 5
+  await p.owned.write('count', 'add', { id: 'after' })
+  await p.settle()
+  expect(await p.owned.publishCheckpoint('app')).toHaveLength(1)
+  p.link.mute = true
+  app = await p.open(p.writer, store, p.pruning)
+  await app.sync()
+  // Offered, it waits for the device's own write, sync after sync
+  expect([app.session.settlingOwnWrites, app.session.staleCheckpointBases()]).toEqual([true, ['app']])
+  p.link.unoffered = true
+  await app.sync()
+  await app.sync()
+  p.clock.t += 61_000
+  await app.sync()
+  expect([app.session.settlingOwnWrites, app.session.ownWritesDueAt, app.session.staleCheckpointBases()]).toEqual([false, null, ['app']])
+}, 60_000)
+
+it('of two domains that wait for their own writes, the one whose time has passed does not hide when the other\'s ends', async () => {
+  const clock = { t: 1_000_000 }, now = () => clock.t, owner = createLogIdentity()
+  const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore(), now, autoAnchor: false })
+  const genesis = await createLog(host, { creator: owner, createdAtMs: clock.t, finality: notaryPolicy(host.identity.publicKeyHex, { slackMs: SLACK, intervalMs: 0 }),
+    domains: [{ domain: 'one', isDefaultDomain: true, topics: ['one'] }, { domain: 'two', topics: ['two'] }] })
+  const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
+  const setup = new LogSession({ logId: genesis.logId, identity: owner, host, domains: genesis.domains, modules: { cas, sandbox: new QuickJsSandbox() }, now })
+  await setup.bootFromHost()
+  const module = `cas:sha256-${await cas.put(new TextEncoder().encode(COUNTER), [], 'public')}`
+  for (const topic of ['one', 'two']) expect((await setup.bindTopic({ domain: topic, topic, module, initialState: { n: 0 } })).ok).toBe(true)
+  await setup.close()
+  const app = await LogApplicationSession.open({ genesis, identity: owner, host, store: new MemoryBytesStore(), syncIntervalMs: 0, now, checkpoints: { publishEvery: 0 } }), session = app.session
+  onTestFinished(() => app.close())
+  for (const topic of ['one', 'two']) await app.write(topic, 'add', { id: topic })
+  await app.sync()
+  const start = clock.t += 5
+  expect([session.settlingOwnWrites, session.ownWritesDueAt]).toEqual([false, null])
+  expect(await session.settleOwnWrites('one', clock.t)).toBe(false)
+  clock.t = start + 40_000
+  expect(await session.settleOwnWrites('two', clock.t)).toBe(false)
+  expect(session.ownWritesDueAt).toBe(start + 60_000)
+  clock.t = start + 61_000
+  expect(session.ownWritesDueAt).toBe(start + 100_000)
+  session.settlingOnly(new Set(['two']))
+  expect([session.settlingOwnWrites, session.ownWritesDueAt]).toEqual([true, start + 100_000])
+  expect(await session.settleOwnWrites('two', clock.t)).toBe(false)
+  clock.t = start + 100_000
+  expect(await session.settleOwnWrites('two', clock.t)).toBe(true)
+  expect([session.settlingOwnWrites, session.ownWritesDueAt]).toEqual([false, null])
 }, 60_000)
 
 /** The device writes, and sends nothing. */

@@ -254,36 +254,6 @@ Page roots are ordinary input links, so the derivation commits them and CAS coll
 
 `wasi-proc-v2` is the versioned canonical contract. It fixes the bytecode instrumentation, NaN handling, instruction accounting, host fuel weights, stack cap, clock/RNG rules, input-image accounting and result format of this implementation. A change that affects accepted computations, observable output or usage requires a new profile version. Applications may additionally pin the exact Chronolog source version they deploy.
 
-### Upgrading from wasi-proc-v1
-
-Version 2 makes guest memory bounds, safe offsets, literal environment names and
-the complete output CAS envelope part of the checked process contract. Some v1
-operations silently truncated out-of-range guest buffers and could return a
-successful result. Reusing the v1 profile name for the corrected outcomes would
-allow the same derivation to mean different computations, so the hardened runner
-and newly granted process descriptors use `wasi-proc-v2`.
-
-For programs with valid guest ranges, ordinary environment maps and outputs
-within the documented bounds, Wasm instrumentation, instruction accounting,
-host fuel weights, clock values, random bytes and output artifacts remain
-unchanged. The RNG intentionally retains its v1 domain separator. Parameter
-encoding remains unchanged for ordinary environments. Descriptor, derivation
-and claim identities do change because they commit the new profile. The
-descriptor and result schemas remain `chronolog-wasi-process-descriptor/v1` and
-`chronolog-wasi-process-result/v1`.
-
-Update runner registries, descriptor grants and process/jet profile identifiers
-to v2, then independently execute the new derivations before using their
-results. A formerly successful invalid-pointer result must be recomputed under
-the upgraded pinned runtime; neither an old memo nor an old execution claim
-establishes its v2 result. Preserve old signed v1 facts and receipts as history.
-
-`wasi-proc-v1` is no derivation profile any more: a v1 derivation node is
-refused when it is stored or decoded (`DRV_PROFILE_INVALID:wasi-proc-v1`), no
-runner or jet can be registered for it, and the reducer table reports
-`DERIVE_RUNTIME_UNAVAILABLE:wasi-proc-v1` for an old descriptor. A v1 claim cannot satisfy a v2 computation. The separate
-`wasi-cas-v1` runner is unchanged.
-
 ### Execution bounds
 
 The adapter always uses sovereign bytecode metering and the canonical executor. It admits no caller-supplied native jet or precompiled module. Internally it keeps at most eight compiled modules and at most 16 MiB of source bytes represented by those entries. Entries are keyed by raw program hash and memory limit under this fixed profile; failed compilations are removed. A fresh WebAssembly instance executes every call. This cache saves validation/compilation work and cannot reuse a process result or skip replay.
@@ -353,11 +323,14 @@ A later package format therefore needs a new execution profile, since this one r
 program.
 
 Content can be held and still contradict itself: a chunk that is not as long as its file says, a page
-tree with a node that is none, a drive entry that gives its file another size or names no blob. As a
-program it is none, as above. A one-shot program that opens, reads, writes or starts such a file gets
-`EIO` from that call, pays for the bytes as if it had read them, and goes on; `dlopen` fails. A
-resident process ends its step as `wasi:run_failed`. Every device reads the same parts in the same
-order, so a part that is missing before the contradiction is met is waited for.
+tree with a node that is none, a drive entry that gives its file another size or names no blob. So
+does a node that names a child it does not link, since the child would not come with it; that holds
+for blobs, page trees, packages, file trees, drives and checkpoints. As a program such content is
+none, as above. A program that opens, reads, changes or starts such a file gets `EIO` from that call,
+in a one-shot run and in a resident process, pays for the bytes as if it had read them, and goes on;
+`dlopen` fails. Renaming the file does not read it. Every device reads the same parts in the same
+order, so a part that is missing before the contradiction is met is waited for. A process is not
+resumed from such a checkpoint (`wasi:invalid_checkpoint`).
 
 ## Results, failures and retention
 
@@ -420,7 +393,8 @@ const input = {
 ```
 
 The optional `expectedProcess` argument also applies to message deliveries,
-signals and resizes. Both fields must match the addressed process before
+signals, resizes and steps, a step's `fence` as well where it names one. Of two
+devices that send the same step, one is accepted. Both fields must match the addressed process before
 forwarding input, changing its inbox or executing a step. Malformed values
 give `proc:invalid_process_expectation`. A changed version gives
 `proc:state_moved`. Show the current prompt and let the user decide again.
@@ -479,42 +453,131 @@ The fixture `packages/materializer/src/fixtures/cxx-exceptions` holds a C++ prog
 
 A process can also load shared libraries with `dlopen`; see [dynamic linking](WASI_DYNAMIC_LINKING.md) for the build flags of a dynamic main and its side modules.
 
+## What a run refuses
+
+What a run records must be the same on every device, so what a program does wrongly has an outcome
+of its own:
+
+- **A call with wrong arguments fails, and the run goes on.** A pointer, length or
+  list of buffers outside the program's memory answers `FAULT` (21), a path or name that is no UTF-8
+  `ILSEQ` (25). A `chronolog_proc` call answers -2 for either, and for a request that is no JSON, no
+  base64, or that no log can record. The call costs what a call costs, with the bytes it read.
+- **A program no device can run is refused.** One that imports a call its kind of run does not have,
+  or has with another type, ends with `wasi:module_rejected`, whether or not it makes the call. So
+  does one that exports no memory for its calls to use or a `_start` that takes arguments, and a run
+  whose image is none. One with a data or element segment outside its memory or table ends with
+  `wasi:trapped`, a resident process with `wasi:wasm_continuation_guest_trap`. Calls and segments are
+  read from the module before an engine compiles it. The calls are in
+  [`wasm-call-types.ts`](../packages/materializer/src/wasm-call-types.ts); a dynamic main may import
+  any WASI call, and one nobody has answers `NOSYS`. After that, a program an engine cannot
+  instantiate is the device's failure; a run whose arguments, environment or standard
+  input have no bytes (half a surrogate pair, no base64) with `wasi:invalid_input`. An entry of a
+  resident process called with arguments it does not take answers `wasi:run_failed`.
+- **A run that asks the log too often is refused.** The first 255 different questions are free.
+  After that the fuel a run had used at each new question, which is what starting again costs, may
+  add up to 4 times its fuel limit and 100,000,000,000 more; then it ends with
+  `wasi:too_many_queries`. The same holds for a resident process's step. Sealed content that `/src`
+  of a private domain reads counts once for each directory in a directory, and for many files of one
+  a few times more: tens of thousands of files, or directories 1,000 deep, are no question of it.
+- **Source that contradicts itself cannot be read.** A directory in `/src` that is no source tree or
+  names content its [list](#content-lists) does not link, or content that is not what its reference
+  says, answers `IO` (29); `rmdir` removes such a directory.
+  Content that is not on the device yet is no such thing: the run waits for it.
+- **JSON deeper than the log takes (32 levels in a value) is no JSON,** wherever a program passes it.
+
+An error of the device (a store that fails, an engine without memory) is never an outcome: the run
+is tried again later. A release that changes what a run records changes the descriptor's format, so
+that no result of the older one is taken for a result of the newer. A new host call does so too: an
+older device would refuse the program, so it must not know the descriptor, and waits for an update.
+
+### How a one-shot run asks the log
+
+A one-shot run cannot wait where it is. At a question without an answer it stops, the host gets the
+answer, and it starts again. So that many questions do not repeat it as many times, the host lets
+such an attempt go on with a likely answer, only to see what is asked next, gets those answers in
+one round, and starts the run again with all of them. Nothing of such an attempt is kept: no write,
+fuel, failure or read, and no program is loaded for it. The output, the read set and the fuel are
+those of a run that had every answer from the start, so a device may do without it.
+
+What is asked ahead goes the way of the run's own questions, with their rights, and its answers are
+shown to the program only if it asks. In vain, a run asks at most 32 questions and as many as it did
+need, and waits for them at most a second in each round, or as long as the one under way takes. An
+attempt goes on for at most as much fuel as it had used and 200,000,000 more; after three rounds
+that brought nothing, only every 16th tries. A run whose reads are recorded for a proof never asks ahead, nor does a
+resident process.
+
 ## Drive files in wasi-proc-v3
 
 A `wasi-proc-v3` run sees the drive (`chronolog-vfs/v2`) under `/mnt` and stages what it changes
 there as drive commands in its output. A file it writes is recorded inline
 (`writeFile { path, base64, mode }`) while, in path order, it fits in what remains of
-`WASI_PROC_V3_INLINE_WRITE_BYTES` (16 KiB); any other file is stored as a `chronolog-blob/v1`
+`WASI_PROC_V3_INLINE_WRITE_BYTES` (16 KiB). Any other file of up to 16 MiB is stored as a `chronolog-blob/v1`
 blob and recorded by reference (`writeFile { path, casRef, mode }`). The output links the blob,
 so it travels with the answer to trusting replicas, and the drive applies it as a file stored by
 reference. A run reads such a file (an entry with a `ref` and no `pageRoot`) through the blob,
-exactly as it reads one stored in pages; its read set binds the blob, so a trusting replica
+exactly as it reads one stored in pages (below); its read set binds the blob, so a trusting replica
 refuses the answer on a drive where the same path and size name other bytes. An entry whose size
 differs from its blob faults the run (`WASI_PROC_V3_REF_FILE_SIZE_MISMATCH`). A proc-tree process
 stages each step's files the same way.
 
 A command for each file would bound how many files a run can write, so files recorded by reference
-(of mode 0o644) go together: those within one scope of the process (`vfsAllow`; without one, one
-top directory) become one `writeTree { path, tree }` of the deepest directory above them all, and
-no `mkdir` is staged for a directory it makes. A run that unpacks a thousand files stages one
-command. A proc-tree process can also put a whole package directory on the drive without copying
+(of mode 0o644) go together: those within one scope of the process (`vfsAllow`; without one, all of
+them) become one `writeTree { path, tree }` of the deepest directory above them all, the root
+included, and no `mkdir` is staged for a directory it makes. A run that unpacks a thousand files
+stages one command. Where an output does not fit with small files inline, every file goes by
+reference. A proc-tree process can also put a whole package directory on the drive without copying
 it: the `/dev/chronolog` call `link` (below) makes every file below a `/pkg` directory a file below
 a drive directory, holding the same blob, and the step stages them as a `writeTree` too. `tree` is a
-`chronolog-file-list/v1` blob, ASCII JSON `{"format", "files": [[path, ref, size], …]}` with the
+[content list](#content-lists) whose text is a `chronolog-file-list/v1` blob, ASCII JSON `{"format", "files": [[path, ref, size], …]}` with the
 paths relative, normalized and strictly increasing, and no file also another's directory, at most
 65,536 files and 8 MiB (a run splits a longer one); the output links it. The drive writes each file as `writeFile { ref, size }`
 would, makes the directories they need, and replaces what stands at their paths: a file where a
 directory goes, a directory and everything below it where a file goes. Each path must pass the
-drive's policy, and under a size bound each blob is checked against it. A list that is none answers
-`vfs:invalid_tree`; nothing is written unless every file is.
+drive's policy, and under a size bound each blob is checked against it. A list that is none, or that
+does not link a file it names, answers `vfs:invalid_tree`; nothing is written unless every file is.
+`path` may be `/`, the drive's root. The rules for admins, locks and homes then hold for each file, as
+for a single write, and the first one refused gives the command its code. A process may stage it only
+where all of the drive is allowed: without `vfsAllow`, or with `/mnt` itself in it.
 
-Each file, on the drive or in `/tmp`, is held whole and may not grow past the descriptor's
-`maxMemoryBytes`: a write beyond it fails with `FBIG` and writes nothing. A file's size is only what
-its author says, so no call makes room for more than 32 GiB of one file: past that the size alone
-decides, before anything is allocated. Writing, resizing and moving a file with its bytes fail with
-`FBIG`, starting it with `ENOEXEC`, and `dlopen` with `file too large`; the call costs what it costs
-without the bytes. A one-shot run still opens such a file and reads parts of it; a resident process,
-which holds a drive file whole from the time it opens it, gets `FBIG` from the open. A run's output must fit
+**A file may be far larger than what a run holds.** A run keeps a file in pages of 64 KiB, and a page
+never written, or written with zeros only, takes no room: `truncate -s 10G disk.img`, a few MB written
+somewhere inside it and a copy of it work on every device. What counts is what the run has written: up
+to `maxMemoryBytes` in each file. A write past that fails with `FBIG` and writes nothing. A file on
+the drive in pages is changed in place whatever its size; one stored as a blob counts with all its
+bytes as soon as it is changed. Files of `/src` and the control files are written whole, so there
+the size itself is held to `maxMemoryBytes`.
+
+**What a run changes in `/src` lands as one commit when it ends.** A resident process keeps its changes
+in its checkpoint until then: each step sees what the earlier ones wrote, on any device, and the
+branch has none of it before the process has ended. The commit's parent is the head the first change was made
+on. When the branch has moved since, the commit is kept under `refs/conflicts/<branch>/`, as for any push.
+
+**A control file sends what is written to it once.** Commands written to `/db/<topic>/exec` or
+`/sys/topics/<topic>/ctl` are sent when the program syncs or closes the file or ends, which empties
+it: what is written afterwards is sent next. A resident process that waits in between keeps what it
+has not sent yet, and nothing it has. Commands that are not text get `INVAL` and are not sent.
+
+A file of more than 16 MiB that a run writes is recorded as `writeFile { path, pageRoot, mode }`: the page tree
+the drive keeps files in, of which only new pages are stored. Its root depends only on the bytes and
+the page size (64 KiB; a file over 16 MiB that is in pages already keeps its own). The drive must be bound to a
+`chronolog/vfs` that takes `pageRoot` (any since Chronolog 0.2.2); an older one writes an empty file.
+A file moved or written again unchanged keeps the content it is recorded by.
+
+Beside what a call costs, a read and a write cost one unit for every 32 KiB, a hole the same as any
+other content, in a one-shot run and in a resident process alike. Making a file larger (`fd_filestat_set_size`,
+`fd_allocate`) costs what writing the added bytes would, so 10 GiB cost 327,680 units. Writing to a
+file of `/src` costs its whole size. The first change of a file costs what reading all that stays of it
+would, unless that is more than 16 MiB and in pages. The first 16 buffers of a read or write,
+descriptors of a `poll_oneoff` or blocks of 32 random bytes are part of the call's own cost; each one
+after them costs 100 units, about what computing for as long costs. A call is paid for before it does anything, from what the program passed. Of a resident
+process a call may cost more than is left of its step (`quantumFuel`): it is carried out and counted in
+full, and the step ends after it.
+
+A file's size is only what its author says, and nothing makes room for it on that word. A program or
+library larger than an engine's module may be is refused without being read: starting it fails with
+`ENOEXEC`, `dlopen` with `file too large`.
+
+A run's output must fit
 `WASI_PROC_V3_OUTPUT_LIMITS` (64 KiB of canonical JSON, the bound its answer is stored under). An
 output that fits is recorded as it is. One that does not records stdout, then stderr, as a blob
 (`stdoutRef`, `stderrRef`, the stream itself then empty) until it fits, so a 300 KB `cat` works.
@@ -522,6 +585,9 @@ A stream that is not UTF-8 text is recorded the same way whatever its size: the 
 A resident process's `stdout` and `stderr` are always text: bytes that are none appear as U+FFFD, as
 on a terminal. A character split between two steps is in the `stdoutDelta` of the step that
 completes it; until then `stdout` ends in one U+FFFD. Its files and pipes carry the bytes.
+The bytes held back belong to the process and are in its checkpoint: a fork has them too, and each of
+the two completes the character in its own output. `stderr` shows such a character once it is complete
+or the process has ended by itself; of a process that is killed, it is missing.
 `stdout` and `stderr` hold all the process printed since it began, `stdoutDelta` what the step added.
 Where a step's output does not fit, the files it writes first go by reference, as one `writeTree`
 where they share a directory. If that is not enough, `stdout`, then `stderr`, then `stdoutDelta` keep
@@ -532,8 +598,20 @@ and beside a cut `stdoutDelta` the blob of the bytes the step wrote (`stdoutDelt
 of each stream. A step that still does not fit is refused as below, and the process stays at the
 step before; the same step would be refused again. `chronolog/proc-tree` keeps the four fields in the
 process's record beside the texts (of several steps in one fact, the blob of the last one cut), and
-shows a child's in the processes above it. A parent reads in
-its next step what its children wrote; of a cut text, its end.
+shows a child's in the processes above it. What a child writes to the standard output or error it
+shares with its parent joins the parent's streams at the parent's next step; of a cut text, its end.
+This is for people to read: no program can read it. What one program reads of another goes
+through a pipe or a file, which lose nothing. At most the last 64 KiB of it wait in the parent's
+inbox. `childBytesSkipped` in the parent's record is how many bytes its streams lack.
+
+A step takes from the inbox, in order, what its inputs hold beside the rest (64 KiB of canonical
+JSON); the rest waits for the next step. Children's output is taken in parts, input
+whole. A `deliver` that would not fit in one step with the input that waits is refused
+(`proc:inbox_full`), as is one past 128 deliveries. 16 KiB of a step's inputs stay free of it, so
+that it still fits once the process holds more pipes. Signals and new window sizes are never
+refused and drop no input; one that still waits is not queued twice.
+The step history keeps the last 8,192 units of `stdout` and, where that is not all, `stdoutBytes`,
+so a fork of an earlier step says that it shows the end.
 A stream past `WASI_PROC_V3_MAX_STDIO_BYTES` (4 MiB), or an output that still does not fit, refuses
 the run as `{ rejected: 'wasi:output_too_large' }`, a deterministic answer that keeps its read
 set, instead of a host fault on every replica. Storing a blob costs no fuel: usage is fixed before
@@ -542,6 +620,49 @@ the output is recorded, so it is the same however a file or stream is recorded.
 A `posix/v1` process proof records every write and stream inline, so a run whose output names a
 blob is not provable (`WASI_PROCESS_NOT_PROVABLE:large_output`), and a proof whose output the
 runtime would record otherwise is not adopted (`WASI_PROCESS_PROOF_OUTPUT_NOT_INLINE`).
+
+### Content lists
+
+A directory of a source repository and the file list of a `writeTree` are texts that name other
+content. What stores or moves content follows the links of CAS nodes and reads no text, so each such
+text stands behind a node that links it and all it names (`contentListNodes` and `openContentList` in
+`@chronolog/records`, exported by `@chronolog/peer-session`). The service takes a write that names the node only when it holds everything
+the node links, at any depth.
+
+- **The root node.** Its bytes are the JSON `{"format":"chronolog-content-list/v1","text":…}`, with
+  `text` the reference of the text: a `cas:` reference, a public blob reference or a sealed one. It
+  links the text (a blob's root, a sealed content's `id`) and each content the text names, without
+  repeats, in ascending order.
+- **Groups.** When the text names more than 64 different contents, the node does not link them itself
+  but groups of them: one for each value of the first hex digit of their hashes. `groups`, the third
+  field, lists the groups' hashes in ascending order, and the node links those and the text. A group
+  is a node with the bytes `{"format":"chronolog-content-list/v1"}` that links its contents, or, if it
+  has more than 64, has `groups` by the next digit. A list may name any number of contents.
+- **A source tree.** The text of a directory is the JSON `{"format":"chronolog-source-tree/v2","entries":[[name, mode, sha, ref], …]}`
+  in Git's order. `ref` is the content reference of a file, the root node of a directory
+  (`"cas:sha256-…"`) or null for a submodule. In a commit pushed to `chronolog/source`, `treeRef` is
+  the root node of its root directory (`"cas:sha256-…"`).
+- **In a private domain** the text and the files are sealed and the nodes are in clear. They show how
+  many pieces there are and which ids belong together, and no names. The root node holds the sealed
+  text's reference, so the size, media type, group and epoch of the text are in clear too. A sealed
+  write declares the root node of its commit by name (`submit({ updates, content: [root] })`).
+
+Store the files, the texts and the nodes first, then submit. What is refused:
+
+| What | Answer |
+| --- | --- |
+| A write that names a list of which the service lacks a part | `CONTENT_UNAVAILABLE` |
+| A sealed write that does not declare the root node | `content:undeclared` |
+| A commit whose `treeRef` is a content reference and no node | `source:tree_not_a_list`: update the tool that pushed it, then push again |
+| Any other `treeRef` that is no `cas:` reference | `source:invalid_tree_ref` |
+| Reading a directory whose node is no list, or that names content its list does not link | `IO` (29) in `/src` |
+| A `writeTree` with such a list | `vfs:invalid_tree` |
+
+A `chronolog/source` topic whose state has another format than `chronolog-source/v3` is an empty
+repository, without branches, protection of `main` or a mirror.
+
+The last two answers are the same on every device: a reader compares all names with all links at once, and
+asks the store for no name.
 
 ### A resident process's /tmp
 
@@ -555,24 +676,24 @@ in it with the same calls as on the drive, and can run or load a program from it
 
 Its bytes are kept in the process's checkpoint, so a step that resumes it sees what the last
 step left, on whichever replica resumes it: one that ran the last step, one that restored the
-checkpoint cold, or a fork. A checkpoint links a `chronolog-proc-tmp/v1` node (canonical JSON
-`{ format, nextIno, dirs: [[path, ino]], files: [[path, ino, ref, size]] }`, paths below
-`/tmp` and strictly increasing, linking each file's blob). A file a step did not change keeps its
-blob, and one restored is read from it only when opened. Reading it back costs no fuel, so a
+checkpoint cold, or a fork. A checkpoint links a `chronolog-proc-tmp/v2` node (canonical JSON
+`{ format, nextIno, dirs: [[path, ino]], files: [[path, ino, ref, size, stored]] }`, paths below
+`/tmp` and strictly increasing, linking each file's content: a blob, or a page tree for more than
+16 MiB). `stored` is what the file counts toward the cap, its holes apart. A file a step did not
+change keeps its content, and one restored is read only when the process reads it. Reading it back costs no fuel, so a
 process cut into slices is charged what it would be charged in one step. A checkpoint whose node
-is not one, names a file outside its directories, does not link its blob or holds more than the
-cap is refused (`wasi:invalid_checkpoint`).
+is not one, names a file outside its directories, does not link its content or holds more than the
+cap is refused (`wasi:invalid_checkpoint`). Open files, and drive files not staged yet, are linked by
+the checkpoint the same way, as `{ size, stored, ref }` or `{ size, stored, pageRoot }`.
 
 The separate canonical directory manifest is limited to 1 MiB and 65,536 JSON nodes.
-A larger manifest cannot be checkpointed (`wasi:run_failed`). Older readers that used
-the event limit cannot resume manifests over 64 KiB or 8,192 nodes. The encoding of
-previously accepted manifests stays identical.
+A larger manifest cannot be checkpointed (`wasi:run_failed`).
 
 Build tools can touch existing temporary paths with `path_filestat_set_times`.
 Temporary timestamps remain fixed at zero. Missing paths and invalid flags are refused.
 The call does not mutate drive or package metadata.
 
-All of `/tmp` together may hold at most the descriptor's `maxMemoryBytes`: a write that would take
+All of `/tmp` together may hold at most the descriptor's `maxMemoryBytes`, holes not counted: a write that would take
 it past that answers `NOSPC` and writes nothing. A process whose environment names no `HOME` gets
 `HOME=/tmp`, so a program that keeps files under `~` (IPython's profile directory, pip's cache)
 finds a writable home that never reaches the drive.
@@ -766,6 +887,12 @@ Every runaway program must be stoppable, so no page waits on a run it cannot sto
   well below its `maxFuel` (`halt.quantumFuel`, for instance 500 M fuel with `fuelPolicy:
   'per-transition'`). Resuming slice after slice gives the same output, fuel and memory as one
   long step. The stop is a fuel count, never a clock, so every replica stops at the same point.
+- **Budgets a spawn does not set.** Without `halt.maxFuel` a process in quanta has 1,000,000,000 fuel
+  for its life, 50,000 of it in each step unless `halt.quantumFuel` says otherwise; with
+  `mode: 'runToCompletion'` it has 1,000,000. An endless loop can therefore take 20,000 steps, each a
+  fact with a checkpoint in the log's history. Whoever steps processes automatically sets a limit of
+  their own: how many steps in a row without output or a wait. `capabilities.fuelBudget` sets a firm
+  ceiling for a process.
 - **Signals land at the next boundary.** A boundary is where a step resumes the program and where
   it stops. A queued signal (a proc-tree `signal`, or Ctrl-C at the terminal) takes effect at the
   next one: a program that exports `raise` runs its handler there (CPython raises

@@ -78,6 +78,19 @@ export function isPublicBlobReference(value: unknown): value is PublicBlobRefere
   return value !== null && typeof value === 'object' && (value as { profile?: unknown }).profile === 'chronolog-blob-v2' &&
     (value as { visibility?: unknown }).visibility === 'public'
 }
+/**
+ * Private content whose bytes are the ones its reference names, and that contradicts itself: its
+ * manifest says something else than the reference, a chunk is no ciphertext of its epoch, or it does
+ * not decrypt with the key the log names. The same on every device that holds the key, unlike content
+ * that did not arrive, or that this device cannot decrypt yet.
+ */
+export class ContentBrokenError extends Error {
+  readonly code = 'CONTENT_BROKEN' as const
+  constructor(cause: unknown) {
+    super(cause instanceof Error ? cause.message : 'CONTENT_BROKEN', { cause })
+    this.name = 'ContentBrokenError'
+  }
+}
 export function isPrivateContentReference(value: unknown): value is ContentReference {
   return value !== null && typeof value === 'object' && (value as { profile?: unknown }).profile === 'authored-content-v1'
 }

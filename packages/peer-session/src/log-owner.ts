@@ -10,6 +10,7 @@ import type { WriteResult } from '@chronolog/kernel'
 import { branchWrite } from './branch-history.js'
 import { errorDetails, operationError, SessionError } from './operation-error.js'
 import { assertKnownOptions, optionKeys, setOwn } from '@chronolog/canonical'
+import { grantsHeld } from './grants-held.js'
 import type { InviteRegister, ReleaseFile, ReleaseRegister } from './datalog-authority.js'
 import type { BlobReference, ContentGetOptions } from './content.js'
 import type {
@@ -1036,7 +1037,7 @@ export async function connectLogApplication(port: LogOwnerPort, options: Connect
           materialized: options => abortableCall<LogMaterialized>('operation.materialized', options ?? {}, w.operationId).catch(error => { throw operationError(error, w.operationId, 'materialized') }),
           finalized: options => abortableCall<LogMaterialized>('operation.finalized', options ?? {}, w.operationId).catch(error => { throw operationError(error, w.operationId, 'finalized') }),
         }
-  const can = (capability: string, principalHex: string = first.publicKeyHex) => (grants[principalHex] ?? []).includes(capability)
+  const can = (capability: string, principalHex: string = first.publicKeyHex) => grantsHeld(grants, principalHex).includes(capability)
   const onChange = (listener: (change: LogChange) => void) => {
     changeListeners.add(listener)
     return () => {
@@ -1202,8 +1203,7 @@ export async function connectLogApplication(port: LogOwnerPort, options: Connect
       },
       can: (capability: string, principalHex = first.publicKeyHex) => {
         if (released) throw new Error('READ_VIEW_RELEASED')
-        const list = opened.grants[principalHex]
-        return list !== undefined && list.includes(capability)
+        return grantsHeld(opened.grants, principalHex).includes(capability)
       },
       release: () => {
         if (released) return
@@ -1303,7 +1303,7 @@ export async function connectLogApplication(port: LogOwnerPort, options: Connect
     isAdministrator: p => can('admin', p),
     isWriter: p => can('write', p),
     isReader: p => can('read', p),
-    isMember: (p = first.publicKeyHex) => Object.hasOwn(grants, p) && grants[p]!.length > 0,
+    isMember: (p = first.publicKeyHex) => grantsHeld(grants, p).length > 0,
     members: () => call('members'),
     invites: () => call('invites'),
     releases: () => call('releases'),

@@ -178,7 +178,7 @@ async function loadRootHeader(
   if (!isHex32(root)) throw new Error(`PROLLY_ROOT_HASH_INVALID: ${root}`)
   const casNode = await store.get(root, partition)
   if (casNode === null) throw new ProllyMissingNodeError(root, 'node')
-  const decoded = decodeProllyNodeCached(store, root, casNode.bytes)
+  const decoded = decodeProllyNodeCached(store, root, casNode)
   if (decoded.kind !== 'root') throw new Error(`PROLLY_ROOT_INVALID: ${root}`)
   return {
     keyMode: decoded.keyMode,
@@ -198,7 +198,7 @@ async function loadLeafOrBranch(
 ): Promise<ProllyLeafNode | ProllyBranchNode> {
   const casNode = await store.get(hash, partition)
   if (casNode === null) throw new ProllyMissingNodeError(hash, 'node')
-  const decoded = decodeProllyNodeCached(store, hash, casNode.bytes)
+  const decoded = decodeProllyNodeCached(store, hash, casNode)
   if (decoded.kind === 'root') throw new Error(`PROLLY_UNEXPECTED_ROOT_NODE: ${hash}`)
   return decoded
 }

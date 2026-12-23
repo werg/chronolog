@@ -1,4 +1,4 @@
-import { resolveSettlement, type ResolvedSettlement } from './log-anchors.js'
+import { settlementOf, type ResolvedSettlement } from './log-anchors.js'
 import { epochKeyCommitment } from '@chronolog/crypto'
 import { importedFactOf, type FactTarget, type SignedFact } from '@chronolog/kernel'
 import { AUTHORITY_DOMAIN, AuthorityRegisters, domainFinalityAt, genesisLogId, type AuthorityGenesis } from './datalog-authority.js'
@@ -209,7 +209,7 @@ export function genesisRegistersOf(genesis: DomainLogGenesis): AuthorityRegister
  */
 export function finalityOf(registers: Pick<AuthorityRegisters, 'domainFinality'>, domain: string, position = Number.MAX_SAFE_INTEGER): ResolvedSettlement | null {
   const binding = domainFinalityAt(registers, domain, position)
-  return binding === undefined ? null : resolveSettlement(binding.policy)
+  return binding === undefined ? null : settlementOf(binding)
 }
 
 /** What can say a domain's privacy at a position: a session (`LogSession.privacyAt`) or an authority view. */

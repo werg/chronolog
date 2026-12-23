@@ -320,8 +320,8 @@ To host Chronolog’s own monorepo (and Tendriller / templates / WASI tools) com
    * Preserve lossless Git SHA-1 commit & tag identity so optional GitHub mirroring
      (`chronolog source mirror --remote github`) remains bit-for-bit identical.
 4. **Monorepo-scale Git ergonomics:**
-   * **Partial/lazy clone (`--filter=blob:none`) & sparse checkout:** Because `chronolog-source-tree/v1`
-     already stores one CAS blob per directory and one per file, `git-remote-chronolog` serves tree
+   * **Partial/lazy clone (`--filter=blob:none`) & sparse checkout:** Because `chronolog-source-tree/v2`
+     stores one text per directory and one per file, `git-remote-chronolog` serves tree
      objects eagerly and fetches file blobs lazily on checkout/diff—making cloning large monorepos
      fast and cheap.
    * **Transparent chunked push + atomic ref move:** Automatically split pushes exceeding
