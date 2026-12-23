@@ -35,8 +35,6 @@ type Export = (...args: number[]) => unknown
 
 export class BatchMachine {
   readonly known = new KnownNodes()
-  /** Whether it was handed a node since it was made. */
-  handed = false
   /** Whether a call before this one has left something in it. */
   used = false
   readonly #memory: WebAssembly.Memory

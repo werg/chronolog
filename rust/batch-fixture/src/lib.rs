@@ -242,6 +242,12 @@ fn balance(value: &Option<Vec<u8>>) -> u64 {
     value.as_ref().and_then(|v| v.get(..8)).map_or(0, |v| u64::from_le_bytes(v.try_into().unwrap()))
 }
 
+/// What is added to a row with this name breaks the program when it is put in, and not before.
+const POISON: &[u8] = b"poison";
+fn put_in(key: &[u8], was: Option<Vec<u8>>, amount: u64) -> Option<Vec<u8>> {
+    assert!(key != POISON);
+    plus(was, Some(amount))
+}
 fn plus(value: Option<Vec<u8>>, amount: Option<u64>) -> Option<Vec<u8>> {
     amount.map_or(value.clone(), |n| Some((balance(&value) + n).to_le_bytes().into()))
 }
@@ -737,7 +743,8 @@ impl Program {
                 Some(value) => value.clone(),
                 None => self.read(topic, &place.1)?,
             };
-            rows.insert(place, plus(was, Some(amount)));
+            let is = put_in(&place.1, was, amount);
+            rows.insert(place, is);
         }
         now.extend(rows.clone());
         Ok(by_topic(rows))
@@ -789,7 +796,8 @@ impl Program {
             for ((topic, key), amount) in owed {
                 if !self.open.as_ref().unwrap().topics[topic].unseen {
                     let was = self.read(topic, &key)?;
-                    rows.insert((topic, key), plus(was, Some(amount)));
+                    let is = put_in(&key, was, amount);
+                    rows.insert((topic, key), is);
                 }
             }
             for (topic, changes) in by_topic(rows) {
@@ -982,7 +990,8 @@ impl Program {
         let mut rows = Rows::new();
         for (key, amount) in owed {
             let was = self.read(0, &key).map_err(|need| self.missing(need))?;
-            rows.insert((0, key), plus(was, Some(amount)));
+            let is = put_in(&key, was, amount);
+            rows.insert((0, key), is);
         }
         self.made(rows)
     }

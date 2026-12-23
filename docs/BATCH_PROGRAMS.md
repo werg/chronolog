@@ -89,30 +89,42 @@ Only what every device decides alike may be recorded. So a call either gives out
 |---|---|---|
 | `MissingPartsError` | Nodes are not on this device. It names them with topic, `level` and `near` | Fetch them and call again |
 | `BatchInterruptedError` | The same, after some facts were finished | Keep `done`, fetch, go on after it |
-| `WrongNodeError` | Somebody's copy of the state holds a wrong node | Take another copy |
+| `WrongNodeError` | Somebody's copy of the state holds a wrong node | Take another copy of it and of the one above it (`parent`) |
 | `HostFaultError` | This device failed: no memory, no stack, a storage error | Try again later. WebKit may end the page instead, see below |
 | `BatchFaultError` | The config, a state or a key is not the program's, a topic was not given, or the facts are in the wrong order | Correct the call |
-| `BatchProgramError` | The module broke the interface | The module is faulty: stop |
+| `BatchProgramError` | The module failed at something that is no fact: a query, a list of changes, a trace, a log's beginning | Go on without it |
 
 **WebKit can end the page's process when memory runs short.** If the system refuses it memory while that of a module grows, WebKit stops the process itself
 (`mprotect failed`), and no code in the page can catch that. Chromium and Firefox give an error, which becomes a `HostFaultError`. In all three a new
 instance that finds no room is one too. So what a page keeps has to be right at every moment, as after a power cut, and `memoryBytes` has to be small
 enough for the smallest device of a log. It is the same on all of them, since a fact may be refused by it.
 
+## A program that fails
+
+**No entry and no mistake of a program stops a log.** Whatever a module does wrong with a batch (it runs out of work or memory, traps, gives an answer that is
+none, counts more than it said), the batch is made smaller until one fact is left. That one is decided alone: in a fresh instance, with twice as much of
+everything. If it fails there too, its outcome is `program:work_limit`, and all others have the outcomes they would have had without it.
+
+- **What a fact comes to is what is decided alone.** It is the same everywhere: every device asks for nothing beyond the outcome, does not look at a topic that
+  is only added to, and has the same nodes, since a program cuts a state in one way and calls any other cut a wrong node.
+- **A batch is a shortcut to that.** With every program whose `bound` is true it comes to the same. With another one, an instance that has the nodes already can pass
+  where a fresh one fails, so two devices may come to different roots. Whoever sees that their root is not the one that was signed runs the facts once more with
+  `alone: true`, which decides each by itself, and then all agree. It is slow, and only for that.
+- **What was added to a topic can't be refused any more,** since the fact counted when its topic was perhaps not even there. If the program fails to put
+  it in, the topic stays as it was, and what was added is in `waiting`. The caller keeps it beside the topic, shows it as arrived and waiting, never as missing, and gives
+  it to `merge` again under the next program.
+- **What it costs:** a fact that makes the module run without end takes four times what a batch may take, about 1.7 × 10^10 instructions, on every device.
+- **Not settled by `judge`:** it runs a step from its evidence and loads no nodes. If the module fails at a fact only while it loads or writes, a judge finds another outcome than
+  `run`. So a vault needs a program whose `bound` is true.
+
 ## Work
 
 All work is counted in instructions of the metered module. The host's own work has prices in the same unit and is paid before it is done.
 
 - **Judging a fact** has a guard: the program's `guard` times what `bound` says of the fact, at most `maxGuard`. The meter starts anew for each fact.
-- If a fact uses up its guard in company, it is run again alone, in a fresh instance and with twice as much. If it does not end there either, its
-  outcome is `program:work_limit`. All other facts of the batch have the outcomes they would have had without it.
+- **Loading and changing** may take 2^32 instructions and 4 verdicts of other modules for a batch, however large it is.
 - **A fact that could need too much memory is refused from its bytes alone.** `bound` says how much memory it can need at most, with all its nodes
-  (`room`). If that is more than `memoryBytes`, the outcome is `program:work_limit`, on every device, before anything is read, and the log goes on. Running
-  out of memory over the nodes themselves could be no outcome: two devices may hold the same state in other nodes. So `room` has to be true, or a
-  fact that needs more stops the log.
-- **Loading and changing** may take 2^31 instructions and 32 for each instruction of the guards. A call about whole states may take 20,000 for each byte of its
-  message instead. That is far more than any fact can need. The sum of the bounds has to cover these steps, so running dry there is a fault of the program. It stops the run, and no entry
-  can bring it about.
+  (`room`). If that is more than `memoryBytes`, the outcome is `program:work_limit`, on every device, before anything is read.
 - **What a log begins with** has to fit into one message and the module's memory. More comes in by entries. With the test module and 128 MiB, 100,000 accounts with a
   topic each fit, and 150,000 don't.
 

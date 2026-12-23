@@ -146,20 +146,20 @@ export interface Ran extends BatchResult {
   readonly names: readonly string[]
   readonly bounds: readonly (BatchBound | null)[]
 }
-export type Options = Setting & Partial<Pick<BatchRun, 'sinceMs' | 'each' | 'trace' | 'neighbours'>> & {
+export type Options = Setting & Partial<Pick<BatchRun, 'sinceMs' | 'alone' | 'each' | 'trace' | 'neighbours'>> & {
   /** Do not give the topics that are only added to. */
   readonly unseen?: boolean
 }
 /** Run facts with the topics that they say they use. Nothing of it is kept in the store. */
 /** What whoever folds does for a batch: `bound`, and `run` with the topics it names. */
 export function calls(program: BatchProgram, world: World, facts: readonly BatchFact[], store: BatchHost, options: Options = PUBLIC): Pick<Ran, 'names' | 'bounds'> & { readonly result: BatchResult } {
-  const { sinceMs = 0, each, trace, neighbours, unseen, ...setting } = options
+  const { sinceMs = 0, alone, each, trace, neighbours, unseen, ...setting } = options
   const bounds = program.bound(setting, facts)
   const names = new Map<string, boolean>()
   for (const { name, how } of bounds.flatMap(b => b?.uses ?? [])) names.set(name, (names.get(name) ?? true) && how === 'add')
   const topics = [...names].map(([name, added]) => added && unseen === true ? { name, state: 'unseen' as const } : topicOf(setting, world, name))
   const call: BatchRun = {
-    topics, sinceMs, facts, bounds, ...(each === undefined ? {} : { each }), ...(trace === undefined ? {} : { trace }), ...(neighbours === undefined ? {} : { neighbours }),
+    topics, sinceMs, facts, bounds, ...(alone === undefined ? {} : { alone }), ...(each === undefined ? {} : { each }), ...(trace === undefined ? {} : { trace }), ...(neighbours === undefined ? {} : { neighbours }),
   }
   return { names: topics.map(t => t.name), bounds, result: program.run(setting, call, store) }
 }

@@ -7,16 +7,23 @@
  * - **Judging** one fact, the message `next`: its guard, which is the program's `guard` times what `bound` says of the fact, and at most
  *   `limits.maxGuard`. The meter is set anew for each fact.
  * - **Reading** the facts, the messages `bound` and `run`: `READING` each, whatever is in the batch.
- * - **Loading and changing**, everything else: far more than any fact can need, so using it up is a fault of the module.
+ * - **Loading and changing**, everything else: `LOADING` and `JUDGES`, whatever is in the batch.
  *
  * ## Alone
- * Where the first two run out, or the module traps or needs more than its share of memory, the batch says nothing about the fact: another
- * device cut it differently. So the fact is run again alone, in a fresh instance on the state before it, with twice as much. If it does
- * not end there either, it is refused (`WORK_LIMIT`). All devices agree on that if whatever passes in company passes alone, and that is
- * why no allowance in company may grow with what else is in the batch.
+ * Whatever the module does wrong in company says nothing about a fact, since another device cut the batch differently: it runs out, traps, takes
+ * more than its share of memory or gives an answer that is none. So the batch is made smaller until one fact is left, and that one is
+ * decided alone: in a fresh instance, on the state before it, with twice as much. If it fails there too, it is refused (`WORK_LIMIT`), and the
+ * log goes on. No mistake of a program stops a log.
  *
- * Outside of judging, only a fact whose instance has been handed no node is refused like that. From then on the cause may lie in how
- * somebody cut the nodes, which differs between devices, and it stops the run instead.
+ * **What a fact comes to is what `#decide` says of it**, and that is the same on every device:
+ * - nothing is asked for beyond the outcome, and a topic that is only added to is not looked at, whether this device has it or not;
+ * - the same state has the same nodes: a program cuts it in one way, and calls any other cut a wrong node.
+ *
+ * Company is a shortcut. It comes to the same with every program that says truly what a fact can need, since no allowance in company grows with what
+ * else is in the batch, so what passes there passes alone. With another program a warm instance can pass where a fresh one fails: it has
+ * the nodes already. Then two devices may come to different roots. Whoever sees that runs the facts again with `BatchRun.alone`.
+ *
+ * What was added to a topic when the fact counted can no longer be refused. If a program fails to put it in, it waits (`BatchWaiting`).
  *
  * ## Instances
  * A warm instance saves loading and nothing else. If one fails outside of judging, the same is tried on a fresh one before the program is blamed.
@@ -35,8 +42,8 @@ import {
 import { MadeNodes, partName, TopicNodes } from './batch-nodes.js'
 import {
   BatchFaultError, BatchInterruptedError, BatchProgramError, MAX_ADOPT_STEPS, MissingPartsError, PROGRAM_FAILED, WORK_LIMIT, WORK_LIMIT_STAGE, WrongNodeError,
-  type BatchAbout, type BatchAdd, type BatchAdopted, type BatchAdoptStep, type BatchBefore, type BatchBound, type BatchBytes, type BatchChanges, type BatchContext, type BatchFact, type BatchHost, type BatchKey, type BatchLimits, type BatchMade, type BatchOutcome,
-  type BatchProgram, type BatchRefused, type BatchResult, type BatchRun, type BatchStarted, type BatchState, type BatchStep, type BatchTopic, type BatchTrace, type BatchTraceKind, type BatchVerdict,
+  type BatchAbout, type BatchAdd, type BatchAdopted, type BatchAdoptStep, type BatchBefore, type BatchBound, type BatchBytes, type BatchChanges, type BatchContext, type BatchFact, type BatchHost, type BatchKey, type BatchLimits, type BatchMade, type BatchMerged, type BatchOutcome,
+  type BatchProgram, type BatchRefused, type BatchResult, type BatchRun, type BatchStarted, type BatchState, type BatchStep, type BatchTopic, type BatchTrace, type BatchTraceKind, type BatchVerdict, type BatchWaiting,
 } from './batch-types.js'
 import { compilePinnedWasmAsync, PinnedWasmRejectedError, type PinnedWasm } from './pinned-wasm.js'
 import { HostFaultError, MissingContentNodesError } from './sandbox-errors.js'
@@ -50,9 +57,10 @@ export { MAX_BATCH_ANSWER_BYTES, MAX_BATCH_MESSAGE_BYTES } from './batch-message
 
 /** For the message `run` with all its facts, and for `bound` with all its facts. Twice as much alone. */
 const READING = 2 ** 29
-/** Loading and changing: a part for any call, and a part for each instruction of the facts' guards. */
-const LOADING = 2 ** 31
-const LOADING_FOR_GUARD = 32
+/** Loading and changing, for a batch of any size. Twice as much alone. */
+const LOADING = 2 ** 32
+/** Verdicts that a batch may ask other modules for. Twice as many alone. */
+const JUDGES = 4
 /** The same for each byte of a node, and of a step to be judged, where no guard says how much a call may need. */
 const LOADING_FOR_BYTE = 2_000
 /** A call about whole states changes a row for every few bytes of its message, such as those a log starts with. */
@@ -74,7 +82,7 @@ const NOTHING = new Uint8Array(0)
 
 /** What a call may still do. */
 class Work {
-  constructor(public left: number) {}
+  constructor(public left: number, public judges = 0) {}
   pay(price: number): void {
     if (price > this.left) throw new Stopped('work', 'loading and changing took more than any fact can need')
     this.left -= price
@@ -102,13 +110,15 @@ interface Call {
 type Phase = 'reading' | 'judging' | 'loading'
 /** A batch that did not come to its end: in which phase, and how many of its facts had been judged. */
 class SegmentStopped extends Error {
-  /** `used`, `handed`: whether its instance had been called before, and whether it had been handed a node. */
-  constructor(readonly stop: Stopped, readonly phase: Phase, readonly judged: number, readonly used: boolean, readonly handed: boolean) { super(stop.message) }
+  /** `used`: whether its instance had been called before. */
+  constructor(readonly stop: Stopped, readonly phase: Phase, readonly judged: number, readonly used: boolean) { super(stop.message) }
 }
 class SegmentMissing extends Error {
   constructor(readonly missing: MissingContentNodesError, readonly judged: number) { super(missing.message) }
 }
 type States = readonly (BatchState | null | 'unseen')[]
+/** `alone`: in a fresh instance, with twice as much. */
+type Company = 'company' | 'alone'
 interface Segment {
   /** By the number of the topic in the run: the states that were given, as they are now. */
   readonly states: readonly (readonly [number, BatchState | null])[]
@@ -252,13 +262,12 @@ class Program implements BatchProgram {
 
   /** Bring what it asked for, all at once, and hand it over. */
   #more(call: Call, needs: BatchNeeds): BatchAnswer {
-    const { machine, work } = call
+    const { work } = call
     work.pay(needs.nodes.length * PRICE.node + needs.signatures.length * PRICE.signature)
     if (call.judge !== undefined && needs.nodes.length > 0) throw new Stopped('message', 'a judge asks for nodes')
     const nodes = this.#nodes(call, needs)
     const signatures = needs.signatures.map(s => verifyMLDSA65Sync(s.key, s.message, s.signature))
     const judges = needs.judges.map(j => call.judge === 'other' ? null : this.#verdict(call, j.module, j.message))
-    if (nodes.length > 0) machine.handed = true
     const message = moreMessage({ nodes, signatures, judges })
     if (call.open !== null) {
       needs.nodes.forEach((need, i) => {
@@ -302,10 +311,11 @@ class Program implements BatchProgram {
   /** What another module says of a step. The same question has the same answer, so it is asked once. */
   #verdict(call: Call, module: string, message: Uint8Array): Uint8Array | null {
     const ceiling = 2 * Math.min(this.limits.judgeFuel * this.about.guard, this.limits.maxGuard)
+    // Also one that is known here counts, since another device has to work it out
+    if (--call.work.judges < 0) throw new Stopped('work', 'it asks for too many verdicts')
     const key = `${module}${bytesToHex(sha256Sync(message))}`
     const known = this.#verdicts.get(key)
     if (known !== undefined) return known
-    call.work.pay(ceiling)
     const step = readJudge(module, message)
     let verdict: Uint8Array | null = null
     if (step !== null) {
@@ -348,20 +358,22 @@ class Program implements BatchProgram {
     return [...used].sort((a, b) => a - b)
   }
 
-  #segment(plan: Plan, context: BatchContext, states: States, at: number, count: number, sinceMs: number, host: BatchHost, made: MadeNodes, alone: boolean): Segment {
+  #segment(plan: Plan, context: BatchContext, states: States, at: number, count: number, sinceMs: number, host: BatchHost, made: MadeNodes, how: Company): Segment {
     const { run } = plan
+    const alone = how === 'alone'
     const facts = run.facts.slice(at, at + count)
     const bounds = run.bounds.slice(at, at + count).map(b => b!.fuel)
     const numbers = this.#topicsOf(plan, at, count)
     const before = numbers.map(n => states[n]!)
     const topics = numbers.map((n, i): BatchRun['topics'][number] => {
       const topic = run.topics[n]!
-      return topic.state === 'unseen' ? topic : { ...topic, state: before[i] as BatchState | null }
+      const state = before[i]!
+      return state === 'unseen' ? { name: topic.name, state } : { ...topic as BatchTopic, state }
     })
     const { machine, topics: known } = this.#machine(context.place, topics.map(t => t.state === 'unseen' ? { name: t.name, state: null } : t))
     const times = alone ? 2 : 1
     const guards = bounds.map(b => times * Math.min(this.about.guard * b, this.limits.maxGuard))
-    const work = new Work(LOADING + LOADING_FOR_GUARD * guards.reduce((sum, g) => sum + g, 0))
+    const work = new Work(times * LOADING, times * JUDGES)
     const call: Call = { machine, host, work, open: null, tops: before.map(s => topOf(s)), topics: known, made }
     const used = machine.used
     const outcomes: BatchOutcome[] = []
@@ -393,7 +405,11 @@ class Program implements BatchProgram {
         if (answer.kind !== 'needs') throw unexpected(answer)
       }
     } catch (error) {
-      if (error instanceof Stopped) throw new SegmentStopped(error, phase, outcomes.length, used, machine.handed)
+      if (error instanceof Stopped) throw new SegmentStopped(error, phase, outcomes.length, used)
+      // What it says of the call can be no more than another mistake: the call is made as `bound` wants it. Only that a key is missing may be true
+      if (error instanceof BatchFaultError && !(error.reason === 'key' && topics.some(t => (t as BatchTopic).keys !== undefined))) {
+        throw new SegmentStopped(new Stopped('message', error.message), phase, outcomes.length, used)
+      }
       if (error instanceof MissingContentNodesError) throw new SegmentMissing(error, outcomes.length)
       throw error
     }
@@ -476,7 +492,6 @@ class Program implements BatchProgram {
       return this.#bounds(new BatchMachine(this.#wasm), context, [fact], 2 * READING)[0]!
     } catch (error) {
       if (!(error instanceof Stopped)) throw error
-      if (error.reason === 'message' || error.reason === 'size') throw this.#blame(error)
       return null
     }
   }
@@ -508,13 +523,14 @@ class Program implements BatchProgram {
     const each: NonNullable<BatchResult['each']>[number][] = []
     const traces: BatchTrace[] = []
     const states = run.topics.map(t => t.state)
+    const waiting: BatchWaiting[] = []
     const finish = (): BatchResult => {
       const tops = new Set<string>()
       const top = (topic: number, state: BatchState | null | 'unseen'): void => { if (state !== null && state !== 'unseen') tops.add(partName(run.topics[topic]!.name, state.top)) }
       states.forEach((state, topic) => { top(topic, state) })
       for (const list of each) for (const { topic, state } of list) top(topic, state)
       return {
-        states, outcomes, adds, nodes: made.under(tops),
+        states, outcomes, adds, waiting, nodes: made.under(tops),
         ...(run.each === true ? { each } : {}), ...(run.trace === undefined ? {} : { traces }),
       }
     }
@@ -533,53 +549,91 @@ class Program implements BatchProgram {
       traces.push({})
     }
 
-    // How many facts the next batch may have, which fact is to be run alone, and whether that is the next one
-    let size = MAX_BATCH_FACTS
+    // How many facts the next batch may have, at most and now, up to where they go one by one, and which fact is to be decided alone
+    let most = MAX_BATCH_FACTS
+    let size = most
+    let singly = 0
     let suspect = -1
     while (outcomes.length < facts.length) {
       const at = outcomes.length
+      if (run.alone === true) suspect = at
       if (bounds[at] === null) { refuse(); continue }
-      const alone = at === suspect
-      const count = alone ? 1 : this.#cut(facts, bounds, at, at < suspect ? Math.min(size, suspect - at) : size)
-      if (alone) { this.#warm = null; batchCounters.alone++ }
+      const count = this.#cut(facts, bounds, at, at < singly ? 1 : at < suspect ? Math.min(size, suspect - at) : size)
       try {
-        keep(this.#segment(plan, context, states, at, count, before(at), host, made, alone))
-        size = alone ? 4 : Math.min(size * 4, MAX_BATCH_FACTS)
+        if (at === suspect) {
+          const decided = this.#decide(plan, context, states, at, before(at), host, made)
+          if (decided === null) refuse()
+          else { keep(decided.segment); waiting.push(...decided.waiting) }
+          size = Math.min(4, most)
+        } else {
+          keep(this.#segment(plan, context, states, at, count, before(at), host, made, 'company'))
+          size = Math.min(size * 4, most)
+        }
       } catch (error) {
         if (error instanceof SegmentMissing) {
           // What came before the fact that needs them is finished by itself, so that the caller can go on from there
           if (error.judged > 0) {
             try {
-              keep(this.#segment(plan, context, states, at, error.judged, before(at), host, made, alone))
+              keep(this.#segment(plan, context, states, at, error.judged, before(at), host, made, 'company'))
             } catch { this.#warm = null }
           }
           throw outcomes.length === 0 ? error.missing : new BatchInterruptedError(error.missing, finish())
         }
         this.#warm = null
         if (!(error instanceof SegmentStopped)) throw error
-        const { stop, phase, judged, used, handed } = error
-        if (alone) {
-          // Judging, or before any node: nothing but this fact, the module and its config can be the cause. What loading may take grows with
-          // the batch, so running out of that decides nothing.
-          const decided = stop.reason === 'trap' || stop.reason === 'memory' ? phase === 'judging' || !handed
-            : stop.reason === 'work' && phase !== 'loading'
-          if (!decided) throw this.#blame(stop)
-          refuse()
-          size = 4
-        } else if (phase === 'judging') {
-          suspect = at + judged
-        } else if (used) {
-          // The same again, on a fresh instance
-        } else if (phase === 'loading' && stop.reason === 'work') {
-          throw this.#blame(stop)
-        } else if (count > 1) {
-          size = count >> 1
-        } else {
-          suspect = at
-        }
+        if (error.phase === 'judging') suspect = at + error.judged
+        else if (error.stop.reason === 'work') {
+          // Dear to try again: each time it is all the work that a batch may take. So many together may also be too much without any being bad
+          if (count === 1) suspect = at
+          else { singly = at + count; most = Math.max(1, count >> 1); size = Math.min(size, most) }
+        } else if (error.used) continue // The same again, on a fresh instance
+        else if (count === 1) suspect = at
+        else size = count >> 1
       }
     }
     return finish()
+  }
+
+  /**
+   * What becomes of one fact, decided as every device decides it. Null: the program fails at it, and it is refused. It is not asked for the
+   * states after it, since they are those it ends with, nor for a trace, and it is not shown a topic that the fact only adds to.
+   */
+  #decide(plan: Plan, context: BatchContext, states: States, at: number, sinceMs: number, host: BatchHost, made: MadeNodes): { segment: Segment; waiting: BatchWaiting[] } | null {
+    const { run } = plan
+    const uses = plan.uses[at]!
+    const hidden = states.map((state, topic) => uses.get(topic) === 'add' ? 'unseen' : state)
+    const { each, trace, neighbours, alone, ...plain } = run
+    this.#warm = null
+    batchCounters.alone++
+    let segment: Segment
+    try {
+      segment = this.#segment({ run: plain, uses: plan.uses }, context, hidden, at, 1, sinceMs, host, made, 'alone')
+    } catch (error) {
+      this.#warm = null
+      if (error instanceof SegmentStopped) return null
+      throw error
+    }
+    if (trace !== undefined) {
+      // It counts. If the program fails only at telling how, this device goes without
+      try {
+        return { segment: this.#segment(plan, context, states, at, 1, sinceMs, host, made, 'alone'), waiting: [] }
+      } catch (error) {
+        this.#warm = null
+        throw error instanceof SegmentStopped ? this.#blame(error.stop) : error
+      }
+    }
+    const written = segment.states.flatMap(([topic, state]) => state === states[topic] ? [] : [{ topic, state }])
+    const waiting: BatchWaiting[] = []
+    const after: Segment['states'][number][] = [...segment.states]
+    for (const topic of uses.keys()) {
+      const state = states[topic]!
+      const own = segment.adds[0]!.filter(a => a.topic === topic)
+      if (own.length === 0 || state === 'unseen') continue
+      const into = this.#merged(context, { ...run.topics[topic] as BatchTopic, state }, own.map(a => a.add), host, made)
+      after.push([topic, into.state])
+      waiting.push(...into.waiting.map(i => ({ fact: at, topic, add: own[i]!.add })))
+    }
+    return { segment: { ...segment, states: after, each: each === true ? [written] : [] }, waiting }
   }
 
   /** How many facts from `at` on go into one message. */
@@ -606,12 +660,16 @@ class Program implements BatchProgram {
     while (answer.kind === 'needs') answer = this.#more(call, answer)
     return answer
   }
-  /** What a call made that has no facts: a state for each of its topics. */
-  #made(call: Call, answer: BatchAnswer, before: readonly (BatchState | null)[], steps = false): BatchMade {
+  #stateOf(call: Call, answer: BatchAnswer, before: readonly (BatchState | null)[], steps = false): (BatchState | null)[] {
     if (answer.kind !== 'done' || (answer.trace !== null && !steps) || answer.adds !== null || answer.each !== null || (answer.next !== null && !steps)) throw unexpected(answer)
     if (answer.topics.length !== before.length || answer.topics.some((t, i) => t.topic !== i)) throw new Stopped('message', 'not the topics that were given')
     const states = this.#done(call, answer, before)(answer.topics).map(t => t.state)
     states.forEach((state, i) => { if (state !== before[i]) this.#madeOf(call.topics[i]!, state) })
+    return states
+  }
+  /** What a call made that has no facts: a state for each of its topics. */
+  #made(call: Call, answer: BatchAnswer, before: readonly (BatchState | null)[], steps = false): BatchMade {
+    const states = this.#stateOf(call, answer, before, steps)
     return { states, nodes: call.made!.under(states.flatMap((s, i) => s === null ? [] : [partName(call.topics[i]!.name, s.top)])) }
   }
 
@@ -669,12 +727,43 @@ class Program implements BatchProgram {
     }
   }
 
-  merge(context: BatchContext, topic: BatchTopic, adds: readonly Uint8Array[], host: BatchHost): BatchMade {
-    const message = mergeMessage(this.module, context, topic, adds)
-    return this.#onWarm(context, [topic], (machine, known) => {
-      const call = this.#open(machine, host, message, known, [topOf(topic.state)], new MadeNodes())
-      return this.#made(call, this.#ask(call, message), [topic.state])
-    })
+  merge(context: BatchContext, topic: BatchTopic, adds: readonly Uint8Array[], host: BatchHost): BatchMerged {
+    const made = new MadeNodes()
+    const { state, waiting } = this.#merged(context, topic, adds, host, made)
+    return { state, waiting, nodes: made.under(state === null || state === topic.state ? [] : [partName(topic.name, state.top)]) }
+  }
+  /** As with facts: in company while that goes well, and what fails alone too is left out. It has counted already, so it waits. */
+  #merged(context: BatchContext, topic: BatchTopic, adds: readonly Uint8Array[], host: BatchHost, made: MadeNodes): { state: BatchState | null; waiting: number[] } {
+    let { state } = topic
+    const waiting: number[] = []
+    let size = MAX_BATCH_FACTS
+    let alone = false
+    for (let at = 0; at < adds.length;) {
+      const some = adds.slice(at, at + (alone ? 1 : size))
+      if (alone) this.#warm = null
+      const { machine, topics } = this.#machine(context.place, [{ ...topic, state }])
+      const used = machine.used
+      try {
+        const message = mergeMessage(this.module, context, { ...topic, state }, some)
+        const call: Call = { machine, host, work: new Work((alone ? 2 : 1) * LOADING), open: null, topics, tops: [topOf(state)], made }
+        const answer = this.#ask(call, message)
+        if (!alone && machine.memoryBytes > this.limits.memoryBytes) throw new Stopped('memory', 'more than its share')
+        state = this.#stateOf(call, answer, [state])[0]!
+        at += some.length
+        size = Math.min(size * 4, MAX_BATCH_FACTS)
+        alone = false
+      } catch (error) {
+        this.#warm = null
+        const failed = error instanceof Stopped || (error instanceof BatchFaultError && !(error.reason === 'key' && topic.keys !== undefined))
+        if (!failed) throw error
+        const work = error instanceof Stopped && error.reason === 'work'
+        if (alone) { waiting.push(at++); alone = false; size = 4 }
+        else if (used && !work) continue // The same again, on a fresh instance
+        else if (some.length === 1) alone = true
+        else size = work ? 1 : some.length >> 1
+      }
+    }
+    return { state, waiting }
   }
 
   query(context: BatchContext, topics: readonly BatchTopic[], name: string, ask: Uint8Array, host: BatchHost): Uint8Array {
@@ -751,7 +840,7 @@ class Program implements BatchProgram {
     const most = ceiling === null ? guard : Math.min(guard, ceiling)
     const call: Call = {
       machine: new BatchMachine(this.#wasm), host, open: new Set(), tops: [], topics: [], judge: ceiling === null ? 'own' : 'other',
-      work: new Work(LOADING + LOADING_FOR_BYTE * message.length + LOADING_FOR_GUARD * guard),
+      work: new Work(2 * LOADING, 2 * JUDGES),
     }
     for (let answer = this.#ask(call, message); ;) {
       // Evidence that is of no use can be seen before the fact is judged; an outcome can not
@@ -760,7 +849,7 @@ class Program implements BatchProgram {
       try {
         answer = send(call, NEXT, most, true)
       } catch (error) {
-        if (!(error instanceof Stopped) || (error.reason !== 'work' && error.reason !== 'trap' && error.reason !== 'memory')) throw error
+        if (!(error instanceof Stopped)) throw error
         return most < guard ? null : limited
       }
       if (answer.kind === 'verdict') {

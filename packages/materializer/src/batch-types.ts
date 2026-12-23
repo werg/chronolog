@@ -160,8 +160,8 @@ export interface BatchOutcome {
 }
 
 /**
- * The host's own refusal: alone, in a fresh instance, the program did not come to an end with this fact. Either it was judging it, with
- * twice its guard, or it was still reading it and had been handed no node, so that nothing but the fact can be the cause.
+ * The host's own refusal: the program fails at this fact also alone, in a fresh instance and with twice as much of everything. Whatever it does
+ * wrong with it comes to this, so that no fact and no mistake of a program stops a log.
  */
 export const WORK_LIMIT = 'program:work_limit'
 /** The stage of `WORK_LIMIT`. */
@@ -192,6 +192,21 @@ export interface BatchMade {
   readonly states: readonly (BatchState | null)[]
   /** The nodes under them that were not there before, the lower ones first (none if nothing changed). */
   readonly nodes: readonly BatchNode[]
+}
+/** What `merge` made of a topic. */
+export interface BatchMerged {
+  readonly state: BatchState | null
+  readonly nodes: readonly BatchNode[]
+  /** Which of the adds the program failed at, by their place in the list. */
+  readonly waiting: readonly number[]
+}
+/**
+ * Something that was added to a topic by a fact that counted, and that the program failed to put in. The topic is as if it had not come, on every
+ * device. The caller keeps it beside the topic, shows it as arrived and waiting, and gives it to `merge` again under the next program.
+ */
+export interface BatchWaiting extends BatchAdd {
+  /** The number of the fact in the call. */
+  readonly fact: number
 }
 /** The first states: the program says which topics there are. */
 export interface BatchStarted {
@@ -237,6 +252,11 @@ export interface BatchRun {
   readonly facts: readonly BatchFact[]
   /** What `bound` says of each fact under this config. */
   readonly bounds: readonly (BatchBound | null)[]
+  /**
+   * Decide each fact by itself, in an instance of its own. That is what its outcome means, and it is much slower. With a program that keeps its word it
+   * changes nothing. It is for those who come to another root than the others: with this all come to the same, whatever the program does.
+   */
+  readonly alone?: boolean
   /** Also give the states after each fact, and their nodes. */
   readonly each?: boolean
   /** Then every topic has to be given with its state. */
@@ -257,7 +277,9 @@ export interface BatchResult {
   readonly outcomes: readonly BatchOutcome[]
   /** One for each fact: what it added, also if it was refused. */
   readonly adds: readonly (readonly BatchAdd[])[]
-  /** With `each`, one for each fact: the topics it wrote, as they were after it. With a `trace` also those it only added to, if their state was given. */
+  /** What of that is not in the states of topics that were given. */
+  readonly waiting: readonly BatchWaiting[]
+  /** With `each`, one for each fact: the topics it wrote, as they were after it. One that it left as it was may be missing. With a `trace` also those it only added to, if their state was given. */
   readonly each?: readonly (readonly { readonly topic: number; readonly state: BatchState | null }[])[]
   /** With `trace`, one for each fact. */
   readonly traces?: readonly BatchTrace[]
@@ -355,7 +377,7 @@ export interface BatchProgram {
    * Put into `topic` what was added to it, all under the one `stateKey` of `context`: with adds from several, one call for each, rising.
    * Among adds of one key the order changes nothing, and the state is the one that `run` gives.
    */
-  merge(context: BatchContext, topic: BatchTopic, adds: readonly Uint8Array[], host: BatchHost): BatchMade
+  merge(context: BatchContext, topic: BatchTopic, adds: readonly Uint8Array[], host: BatchHost): BatchMerged
   /** Run one step again from its evidence alone, that of a fact or of a conversion. No key of the log is needed. */
   judge(context: Pick<BatchContext, 'config' | 'place'>, step: BatchStep | BatchAdoptStep, host: BatchHost): BatchVerdict
   /** If it needs a topic that is not among `topics`, it throws `BatchFaultError` with the reason `topics` and the topic's name. */
@@ -411,6 +433,7 @@ export class BatchInterruptedError extends MissingContentNodesError {
  * The content of a node is here, and is not the node the state names. A root covers digests and no content hashes, so whoever served a
  * state can have put wrong links into it. Nodes that this device made have right ones, but they link what was there before them: the
  * fault may lie in the state from which this one was made, however far back that came from elsewhere.
+ * It may also lie in the node above (`parent`), if that says something of this one that isn't so. Another copy has to bring both.
  */
 export class WrongNodeError extends Error {
   readonly code = 'BATCH_NODE_WRONG' as const
