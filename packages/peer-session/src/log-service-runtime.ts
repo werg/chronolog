@@ -933,7 +933,7 @@ export class LogService {
   async #putLockbox(log: HostLogState, lb: GroupLockbox): Promise<void> {
     const logId = log.genesis.logId
     // A secret that the person's seat no longer names opens nothing any more
-    if (isSeatGroup(lb.group)) for (const old of await this.#lockboxesFor(log, lb.recipientHex)) if (isSeatGroup(old.group) && !seatNames(log.authority, old)) {
+    if (isSeatGroup(lb.group)) for (const old of await this.#keptFor(log, lb.recipientHex)) if (isSeatGroup(old.group) && !this.#inForce(log.authority, old)) {
       this.#del(LogStoreKeys.lockbox(logId, old.group, old.epoch, old.recipientHex))
       this.#del(LogStoreKeys.recipientLockbox(logId, old.recipientHex, old.group, old.epoch))
     }
@@ -1017,9 +1017,10 @@ export class LogService {
    * Whether a kept lockbox still holds the key the log names for its epoch. Two devices may start an
    * epoch at once: the entry that was signed first counts, also when the service took the other one
    * first, and with it the lockboxes of the other key. Those fill no slot and are given to nobody.
+   * Of a person's own secrets, those count that their seat names.
    */
   #inForce(registers: AuthorityRegisters, lb: GroupLockbox): boolean {
-    return registers.groups.get(lb.group)?.commitments.get(lb.epoch) === lb.keyCommitment
+    return isSeatGroup(lb.group) ? seatNames(registers, lb) : registers.groups.get(lb.group)?.commitments.get(lb.epoch) === lb.keyCommitment
   }
 
   /**
@@ -2034,7 +2035,12 @@ export class LogService {
   }
 
   async #lockboxesFor(log: HostLogState, principalHex: PrincipalId): Promise<GroupLockbox[]> {
-    return (await this.#scan(LogStoreKeys.recipientLockboxes(log.genesis.logId, principalHex))).map(e => decodeRecord<GroupLockbox>(e.value)).filter(lb => this.#inForce(log.authority, lb))
+    return (await this.#keptFor(log, principalHex)).filter(lb => this.#inForce(log.authority, lb))
+  }
+
+  /** All that are kept, also those that count no more. */
+  async #keptFor(log: HostLogState, principalHex: PrincipalId): Promise<GroupLockbox[]> {
+    return (await this.#scan(LogStoreKeys.recipientLockboxes(log.genesis.logId, principalHex))).map(e => decodeRecord<GroupLockbox>(e.value))
   }
 
   async #lockboxesForCommitted(log: HostLogState, principalHex: PrincipalId): Promise<GroupLockbox[]> {

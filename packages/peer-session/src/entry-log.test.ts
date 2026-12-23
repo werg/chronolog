@@ -173,6 +173,31 @@ describe('votes as entries in a page log', () => {
     expect(await l.atService()).toHaveLength(1)
   })
 
+  it('sends votes of several domains in one request, and by domain where one of them is refused', async () => {
+    const l = await log(), a = await l.open(l.a, { store: new MemoryBytesStore() }), next = generateEpochKey()
+    const sent = async (give: () => Promise<void>) => {
+      a.setOnline(false)
+      await give()
+      a.setOnline(true)
+      l.calls.length = 0
+      await a.syncWithHost()
+      return l.calls.filter(c => c.startsWith('submit'))
+    }
+    expect(await sent(async () => {
+      for (const domain of ['app', AUTHORITY_DOMAIN]) await a.giveVote(domain, (await l.vote(l.a, domain, `on ${domain}`)).bytes)
+      await a.giveVote('team', (await l.vote(l.a, 'team', 'one', { epoch: 1, key: l.key })).bytes)
+    })).toEqual(['submitTogether'])
+    expect([await l.atService(), await l.atService(AUTHORITY_DOMAIN)].map(v => v.length)).toEqual([1, 1])
+    l.clock.t += 5
+    expect((await a.submitAuthority([{ relation: 'group_epoch', ...groupEpoch(GROUP, next, 2) }])).ok).toBe(true)
+    a.setGroupKey(GROUP, 2, next)
+    expect(await sent(async () => {
+      await a.giveVote('team', (await l.vote(l.a, 'team', 'late', { epoch: 1, key: l.key })).bytes)
+      await a.giveVote('app', (await l.vote(l.a, 'app', 'two')).bytes)
+    })).toEqual(['submitTogether', 'submitEntries', 'submitEntries'])
+    expect(await l.atService()).toHaveLength(2)
+  })
+
   it('seals a vote again when its epoch is over: another copy of the same vote', async () => {
     const l = await log(), a = await l.open(l.a, { store: new MemoryBytesStore() }), next = generateEpochKey()
     a.setOnline(false)

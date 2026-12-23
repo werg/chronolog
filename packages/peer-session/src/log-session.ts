@@ -9550,6 +9550,8 @@ export class LogSession {
         }
       }
     } finally {
+      // Those of all domains in one request
+      if (given.length > 0) this.#votesGoOut()
       if (due.length > 0) await this.#refold(due)
       await this.#refoldVoted()
     }
@@ -9673,10 +9675,12 @@ export class LogSession {
   async voteRoot(domain: string, root: { readonly through: number; readonly authority: number; readonly root: Uint8Array; readonly picture?: Uint8Array }): Promise<OwnVote | null> {
     this.#assertOpen()
     if (!this.#votesRead) return null
-    return this.#votes.vote(domain, atMs => {
+    const vote = await this.#votes.vote(domain, atMs => {
       const signer = this.#authorityView?.latest().registers.signerLists.get('roots')?.signers[this.#votes.self]
       return signer !== undefined && Math.max(atMs, root.through) < signer.until * 60_000 ? { root } : null
     })
+    if (vote !== null) this.#votesGoOut()
+    return vote
   }
 
   /** Whether the votes of this key that others hold were read once: with a service, by a boot or a pull. A device whose store was lost would otherwise begin a second chain. */
@@ -9690,7 +9694,7 @@ export class LogSession {
       logId: this.logId, identity: this.identity, store, clock: { now: () => this.#now(), after: (ms, run) => systemClock.after(ms, run) },
       domains: () => [AUTHORITY_DOMAIN, ...this.#domainSpecs.keys()],
       votesOn: domain => this.votesOn(domain),
-      give: (domain, entry) => this.giveVote(domain, entry),
+      give: (domain, entry) => this.#whileOpen(() => this.#entries.give(votesDomain(domain), entry)),
       seal: async (domain, contents, id) => domainLabel(this.#specOf(domain)) === 'public' ? null : this.sealVote(domain, contents, id),
       under: () => { const step = this.#authorityView?.latest().registers.signers.step; return step === undefined ? NO_STEP : { number: step.number, hash: step.hash } },
       evidence: (domain, e) => { this.#verifiers.evidence(domain, e) },
@@ -11498,8 +11502,13 @@ export class LogSession {
   giveVote(domain: string, entry: Uint8Array): Promise<void> {
     return this.#whileOpen(async () => {
       await this.#entries.give(votesDomain(domain), entry)
-      void this.#whileRunning(() => this.#sendVotes()).catch(() => undefined)
+      this.#votesGoOut()
     })
+  }
+
+  /** Sends the votes without waiting: what the service did not get goes with the next sync. */
+  #votesGoOut(): void {
+    void this.#whileRunning(() => this.#sendVotes()).catch(() => undefined)
   }
 
   /** A vote's contents (`entryContents`) sealed for the readers of `domain` under the newest key held, or null while this device has none. */
@@ -11531,7 +11540,10 @@ export class LogSession {
   async #sendVotes(): Promise<void> {
     const { host } = this
     if (host === null || !this.#online) return
-    await this.#entries.send((domain, items) => this.#withHostClock(() => host.submitEntries(this.logId, { domain, items })))
+    await this.#entries.send({
+      one: (domain, items) => this.#withHostClock(() => host.submitEntries(this.logId, { domain, items })),
+      all: async entries => (await this.#withHostClock(() => host.submitTogether(this.logId, { entries }))).ok,
+    })
   }
 
   /** What this device can give of the votes on `domain` dated after `fromMs`. */
