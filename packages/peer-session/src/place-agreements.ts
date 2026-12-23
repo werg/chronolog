@@ -5,7 +5,7 @@
  */
 import { bytesToHex, compareBytes, hexToBytes } from '@chronolog/canonical'
 import { segmentWeight, voteWeight, type SignerSegment } from './log-anchors.js'
-import { comesNext, placeProposal, type MayComeNext, type PlaceClock, type TopicEntry } from './topic-histories.js'
+import { comesNext, namedByMost, placeProposal, type MayComeNext, type PlaceClock, type TopicEntry } from './topic-histories.js'
 import type { AnswerProposal } from './vote-agreements.js'
 import { mayLie, type VotePolicy } from './vote-decision.js'
 
@@ -70,7 +70,9 @@ export function judgeForPlace(asked: PlaceAsked, proposal: AnswerProposal, voteO
     if (vote === null || votes.has(vote.by)) return { verdict: 'invalid' }
     votes.set(vote.by, vote.entry)
   }
-  for (const id of new Set(votes.values())) {
+  // With all the votes here, one that more than half of them name needs no look at the others
+  const most = missing.votes.length > 0 ? null : namedByMost(asked.segment, votes)
+  for (const id of new Set(most === null ? votes.values() : [most])) {
     const is = standing(asked, id)
     if (is !== 'known') (is === 'missing' ? missing.entries : missing.unjudged).push(id)
   }

@@ -32,13 +32,14 @@ const journal = await ProtocolStepJournal.open({ store, logId: 'aa'.repeat(32), 
 // A try without an answer ends by its timers: they fire when nothing else is to do
 const timers = new Set<() => void>()
 const driver = new VoteAgreements({
-  domain: DOMAIN, self: ids[SELF]!, journal, engine: () => Promise.resolve(engine),
+  domain: DOMAIN, self: ids[SELF]!, voters, journal, engine: () => Promise.resolve(engine),
   clock: { now: () => 0, after: (_, run) => { timers.add(run); return () => { timers.delete(run) } } },
   host: {
     votes: () => log.filter(v => v.by === ids[SELF]),
     propose: () => ({ answer, votes: named, throughMs: null }),
     judge: () => 'valid',
-    vote: steps => { own.push([...steps]); return Promise.resolve(idOf('own', own.length)) },
+    vote: said => { own.push([...said.agreements]); return Promise.resolve(idOf('own', own.length)) },
+    askOwn: heard => { for (const id of ids) heard(id) },
     handOn: () => undefined,
     agreed: (_, a) => { agreed.push(a) },
   },
@@ -52,7 +53,7 @@ async function others(step: AgreementStep['step'], round: number, say: Uint8Arra
     const agreements = questions.filter(q => step !== 'propose' || (first.get(q)! + round) % n === i).map((q): AgreementStep => step === 'propose'
       ? { ...q, try: round, step, answer, backed: null, votes: named, throughMs: null } : { ...q, try: round, step, answer: say })
     if (agreements.length === 0) continue
-    driver.receive({ id: idOf(step, round, i), by, agreements })
+    driver.receive({ id: idOf(step, round, i), by, places: [], agreements })
     received++
     await driver.settled()
   }

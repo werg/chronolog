@@ -236,18 +236,21 @@ segment carries its `L` (`SignerSegment.liars`), and with `n` signers a fact is 
 
 `topic-histories.ts` decides the same question without windows. Signers vote on what comes next in the
 history of each topic an entry writes, each for the first entry it holds. A change of who may write comes
-first, a strong one (two keys) before one by a single key, and then the date decides. More than `(n + 3 L) / 2` of
+first, a strong one (two keys, or switching a device off) before one by a single key, and then the date decides. More than `(n + 3 L) / 2` of
 `n` make it final at once, in one exchange. Only an entry that writes the topic and is dated after the last
 one there can come next, and only if the application lets it stand there (`MayComeNext`), above all because its
-author may write the topic. A voter who can't tell yet asks for what is missing. After a while it goes past that
-entry, or anybody could stop a topic with one that nobody can judge. An entry counts when it is final in every topic it writes. It is out as soon as
-one of them has gone past its date without it, and is then dated anew. An ordinary entry may be dated up to
+author may write the topic. A voter names an entry some time after its date, so that an earlier one can still come.
+Counted from when it arrived, somebody could put that off for good by sending one after another, each dated a little earlier.
+Where a voter can't tell yet whether an entry may come next, it asks for what is missing. Such entries hold up the others only once,
+however many there are, or anybody could stop a topic with some that nobody can judge. An entry counts when it is final in every topic it writes. It is out as soon as
+one of them has gone past its date without it, and is then dated anew.
+An entry that writes two topics can wait up to 10 s after a strong change in one of them: it is dated after that change, and in the other topic nobody votes for it before its date. An ordinary entry may be dated up to
 now or right after the last one, and a change a few seconds ahead, so whoever is to be taken off can't get past it. A closing is an ordinary entry
 that writes every topic: once it is final, everything dated before it is in or out.
 
 If the signers do not agree, they settle that one place with Malachite. A proposal carries the votes of
 just enough signers to leave out no more than may lie, and they leave no choice (`placeProposal`): it is
-the entry with more than `(n - L) / 2` of them, else the first one they name that isn't dated too far ahead by the clock of whoever checks it. So whatever is final by
+the entry with more than half of them, else the first one they name that isn't dated too far ahead by the clock of whoever checks it. So whatever is final by
 votes is all that can be proposed, and a proposer that lies cannot prefer a later entry. Both steps
 together are Bosco (Song and van Renesse, 2008).
 

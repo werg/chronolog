@@ -9,9 +9,13 @@
  *
  * A session tells it nothing but votes it has checked and stored (`receive`). A vote is somebody's
  * word on several questions, so each step counts by whether its author is a voter in that one.
+ *
+ * All a voter ever says on a question goes through here, its first vote too (`first`): one journal
+ * holds it before it goes out. That journal can be lost, or come back from an old copy. So after every
+ * start the voter first asks the others what they have of it (`askOwn`).
  */
 import { bytesToHex, compareBytes, hexToBytes, sha256Sync } from '@chronolog/canonical'
-import { encodeKernelCbor, type AgreementStep, type VoteQuestion } from '@chronolog/kernel'
+import { encodeKernelCbor, overClosing, type AgreementStep, type TopicPlace, type VoteQuestion } from '@chronolog/kernel'
 import type { ProtocolEngineFactory } from '@chronolog/materializer/protocol-engine'
 import type { ProtocolStepJournal } from '@chronolog/materializer/protocol-step-journal'
 import { Agreement, agreementPlace, agreementQuorum, ROUND_WINDOW, sameWord, systemClock, type AgreementKind, type AgreementMessage, type AgreementTiming, type AnswerVerdict, type CommitteeClock } from './agreement.js'
@@ -21,6 +25,8 @@ import { signerWeight, voteWeight, type SignerSegment } from './log-anchors.js'
 export interface AgreeingVote {
   readonly id: Uint8Array
   readonly by: Uint8Array
+  /** Its author's first words on what comes in some places. */
+  readonly places: readonly TopicPlace[]
   readonly agreements: readonly AgreementStep[]
 }
 
@@ -40,8 +46,22 @@ export interface AgreedAnswer {
   readonly throughMs: number | null
 }
 
+/**
+ * What shows that the voters of a newer segment have the say: the closing by which those before ended
+ * theirs. Without it two sets of voters could each answer for the same time.
+ */
+export interface SegmentShown {
+  /** The segment that ended, which this device follows already. */
+  readonly voters: SignerSegment
+  /** The question its last closing answered. */
+  readonly question: VoteQuestion
+  readonly closing: { readonly throughMs: number; readonly count: number; readonly root: Uint8Array }
+  readonly votes: readonly AgreeingVote[]
+}
+
+/** What a call here throws or rejects with stops nothing: it is tried again. */
 export interface VoteAgreementsHost {
-  /** Every vote held with a step on `question`. They have to be there again after a restart. */
+  /** Every vote held with a first word or a step on `question`. They have to be there again after a restart. */
   votes(question: VoteQuestion): Iterable<AgreeingVote>
   /** An answer that the first votes held allow, or null while they allow none. */
   propose(question: VoteQuestion): AnswerProposal | null | Promise<AnswerProposal | null>
@@ -54,11 +74,18 @@ export interface VoteAgreementsHost {
    * holds up nothing else, and with enough others who can judge not even this question.
    */
   judge(question: VoteQuestion, proposal: AnswerProposal, by: Uint8Array): AnswerVerdict | Promise<AnswerVerdict>
-  /** Make one vote of these steps, store it for good and send it. The answer is its id. */
-  vote(steps: readonly AgreementStep[]): Promise<Uint8Array>
+  /** Make one vote of these words, after the last one of its chain, store it for good and send it. The answer is its id. If this fails, the voter says nothing more until a restart. */
+  vote(said: { readonly places: readonly TopicPlace[]; readonly agreements: readonly AgreementStep[] }): Promise<Uint8Array>
+  /**
+   * Ask everybody who holds this log for the votes of this voter since the last closing. Store what is
+   * missing here and give it to `receive`. Then say with `heard` who answered, those too that had
+   * nothing new. Whoever is silent is asked again, until `close`.
+   */
+  askOwn(heard: (by: Uint8Array) => void): void
   /**
    * See that the others get these votes, with the entries they name: a proposal rests on them, or they
-   * made something final here. Somebody may have shown them to this device alone.
+   * made something final here. Somebody may have shown them to this device alone. Done once they are
+   * on their way for sure: until then it is asked again.
    */
   handOn(votes: readonly Uint8Array[]): void | Promise<void>
   /** May be called again after a restart, until `forget`. */
@@ -72,6 +99,8 @@ export interface VoteAgreementsOptions {
   readonly domain: string
   /** This device's own id as a voter. */
   readonly self: Uint8Array
+  /** The segment this device starts from: the log's first one, or that of the checkpoint it took. Others follow (`follow`). */
+  readonly voters: SignerSegment
   /** Asked for once, when this device is a voter in an open question. */
   readonly engine: () => Promise<ProtocolEngineFactory>
   readonly journal: ProtocolStepJournal
@@ -81,13 +110,13 @@ export interface VoteAgreementsOptions {
 }
 
 export interface VoteAgreementStatus {
-  /** `watching`: this device is no voter in it. `stopped`: it gives no more steps here (`error`), and waits for the others' answer. */
-  readonly phase: 'watching' | 'deciding' | 'stopped' | 'agreed'
+  /** `watching`: this device is no voter in it. `asking`: it hasn't heard yet what it said here before (`askOwn`). `stopped`: it gives no more steps here (`error`), and waits for the others' answer. */
+  readonly phase: 'watching' | 'asking' | 'deciding' | 'stopped' | 'agreed'
   readonly try: number | null
   readonly error: string | null
 }
 
-/** `proposeMs` is what a voter gets of whom nothing is known yet; after that see `Pace`. */
+/** `proposeMs` is what a voter gets of whom nothing is known yet, and `voteMs` the most that the rest of a step's votes get; after that see `Pace`. */
 export interface VoteAgreementTiming extends AgreementTiming {
   /** When a proposal that can't be judged yet is looked at again first. */
   readonly askMs: number
@@ -95,23 +124,53 @@ export interface VoteAgreementTiming extends AgreementTiming {
 const DEFAULT_TIMING: VoteAgreementTiming = { proposeMs: 3_000, voteMs: 1_000, roundMs: 500, askMs: 1_000 }
 const MAX_ASK_MS = 60 * 60_000
 const LEAST_WAIT_MS = 500, MOST_WAIT_MS = 6_000
+/**
+ * How long a voter waits after a start before it speaks, while the others say what it said before. More
+ * than two thirds of the weight, its own included, are enough at once: no agreement gets by with less. After
+ * `FEWER_MS` more than half are, so in a log of three one can be away. With two the other one has
+ * to answer, without whom nothing gets final anyway. Whoever has enough weight alone still waits
+ * `ALONE_MS` for somebody who holds the log.
+ */
+const FEWER_MS = 30_000, ALONE_MS = 5_000
 
 /**
- * How long each voter gets for its proposal: half as much again as its last ones took here. So one on
- * a slow line gets through, and one that says nothing holds up less each time. Devices may wait for
- * different times: that costs a try at most, and never changes an answer.
+ * How long each voter gets for its proposal, by how long after this device's own first word on a place
+ * its word came. Those come in every place, proposals only where first votes leave something open. A
+ * proposal needs the way there and back, since its proposer has to have the others' votes, and gets
+ * half as much again.
+ *
+ * Nobody gets more than three times what the middle one of the voters needs. Fewer than a third lie, so the
+ * middle one is no slower than some honest one, and a liar that is always just in time holds up a
+ * place no longer than that. An honest one on a much slower line then has to leave it to the others.
+ * Devices may wait for different times: that costs a try at most, and never changes an answer.
+ * Should all lines get slow at once, the waits grow with each try.
  */
 class Pace {
   readonly #ms = new Map<string, number>()
+  /** How many of its turns to propose went by in silence since its last proposal. */
+  readonly #silent = new Map<string, number>()
   readonly #first: number
-  constructor(first: number) { this.#first = first }
-  of(by: string): number { return this.#ms.get(by) ?? this.#first }
-  /** Its proposal came `ms` after this device began to wait, also if that was too late. */
-  took(by: string, ms: number): void { this.#set(by, Math.max(1.5 * ms, 0.75 * this.of(by))) }
-  silent(by: string): void { this.#set(by, this.of(by) / 2) }
-  #set(by: string, ms: number): void { this.#ms.set(by, Math.round(Math.min(MOST_WAIT_MS, Math.max(LEAST_WAIT_MS, ms)))) }
+  readonly #self: string
+  constructor(first: number, self: string) { this.#first = first; this.#self = self }
+  /** `by` needed `ms` for its first word. */
+  took(by: string, ms: number): void { this.#ms.set(by, clamped(3 * ms)) }
+  silent(by: string): void { this.#silent.set(by, (this.#silent.get(by) ?? 0) + 1) }
+  /** A proposal came, however late. */
+  proposed(by: string): void { this.#silent.delete(by) }
+  /** This device gives itself the most there is: whether it is quick enough is for the others to say. */
+  for(by: string, voters: SignerSegment): number { return by === this.#self ? clamped(2 * this.middle(voters)) : clamped(Math.min(this.#of(by), 2 * this.middle(voters)) / 2 ** (this.#silent.get(by) ?? 0)) }
+  /** What at least half of the weight gets by with. */
+  middle(voters: SignerSegment): number {
+    const waits = voters.signers.map((id, i) => ({ ms: this.#of(id), weight: signerWeight(voters, i) })).sort((a, b) => a.ms - b.ms)
+    let left = waits.reduce((sum, w) => sum + w.weight, 0) / 2
+    for (const w of waits) if ((left -= w.weight) <= 0) return w.ms
+    return this.#first
+  }
+  #of(by: string): number { return this.#ms.get(by) ?? this.#first }
 }
-/** Steps in one vote; more go into the next one. */
+const clamped = (ms: number): number => Math.round(Math.min(MOST_WAIT_MS, Math.max(LEAST_WAIT_MS, ms)))
+const SIGNED_ELSEWHERE = 'CONSENSUS_SIGNED_ELSEWHERE'
+/** Words in one vote; more go into the next one. */
 const MAX_STEPS = 256
 /** Precommits of one voter that are counted at once: a liar can give any number. */
 const MAX_WORDS = 1_024
@@ -139,6 +198,8 @@ interface Open {
   agreement: Agreement<Heard> | null
   /** Proposals found valid, by their answer. An answer that some first votes allow stays allowed. */
   readonly valid: Map<string, HeardProposal>
+  /** This voter knew an answer that the first votes allow. */
+  able: boolean
   /** The proposal the engine is about to ask for. */
   asked: HeardProposal | null
   askTimer: (() => void) | null
@@ -150,16 +211,20 @@ interface Open {
   decided: { readonly answer: string; readonly round: number; readonly votes: readonly Uint8Array[] } | null
   /** The voter that proposes first; the next ones follow in turn. */
   readonly first: number
-  /** When this device began to wait for the proposal of each try, and the tries whose proposal came. */
-  readonly waiting: Map<number, number>
-  readonly proposed: Set<number>
   /** A step was too far ahead to be kept; the host still has it. */
   dropped: boolean
   /** The waiting proposals (`Agreement.unbacked`) for which the votes held were gone through. */
   sought: string | null
   agreed: AgreedAnswer | null
+  /** Its voters haven't said yet what this one said before. */
+  asking: boolean
   error: string | null
+  /** What has to get through and is to be tried again (`#insist`). */
+  readonly insisting: Set<() => void>
 }
+
+/** What waits until this voter knows what it said before a start. */
+interface Unsure { readonly voters: SignerSegment; readonly go: () => void }
 
 /**
  * The voter that proposes first. With every place of a history the turn moves on by one, whoever
@@ -176,6 +241,7 @@ export function questionKey(domain: string, q: VoteQuestion): string {
   return bytesToHex(sha256Sync(encodeKernelCbor(['chronolog/vote-question/v1', domain, q.topic, q.after, q.from])))
 }
 const sameQuestion = (a: VoteQuestion, b: VoteQuestion): boolean => a.topic === b.topic && a.from === b.from && compareBytes(a.after, b.after) === 0
+const sameVoters = (a: SignerSegment, b: SignerSegment): boolean => a === b || a.from === b.from && a.signers.join() === b.signers.join() && weightsOf(a).join() === weightsOf(b).join()
 const weightsOf = (voters: SignerSegment): number[] => voters.signers.map((_, i) => signerWeight(voters, i))
 /** Those whose votes count. The others still weigh in what an answer needs, so nobody decides alone by stopping them. */
 const placesOf = (voters: SignerSegment): Map<string, number> => new Map(voters.signers.map((id, i) => [id, i] as const).filter(([, i]) => voteWeight(voters, i) > 0))
@@ -271,8 +337,20 @@ export class VoteAgreements {
   readonly #open = new Map<string, Open>()
   readonly #pace: Pace
   #engine: Promise<ProtocolEngineFactory> | null = null
-  /** Steps the engines committed to, for the next vote. */
+  /** First words, and steps the engines committed to, for the next vote. */
+  readonly #places: TopicPlace[] = []
   readonly #steps: AgreementStep[] = []
+  /** The segments whose voters have the say, by their start. */
+  readonly #segments = new Map<number, SignerSegment>()
+  /** When it began to ask the others what it said before, who answered, and what waits for that. */
+  #askedMs: number | null = null
+  readonly #heardFrom = new Set<string>()
+  readonly #unsure = new Set<Unsure>()
+  readonly #unsureTimers: (() => void)[] = []
+  /** When it gave its first word on each place, until `forget`. */
+  readonly #saidMs = new Map<string, number>()
+  /** Its votes since the start. */
+  readonly #mine = new Set<string>()
   #flushing = false
   #queue: Promise<void> = Promise.resolve()
   #error: string | null = null
@@ -283,32 +361,96 @@ export class VoteAgreements {
     this.#host = options.host
     this.#clock = options.clock ?? systemClock
     this.#timing = { ...DEFAULT_TIMING, ...options.timing }
-    this.#pace = new Pace(this.#timing.proposeMs)
     this.#self = bytesToHex(options.self)
+    this.#pace = new Pace(this.#timing.proposeMs, this.#self)
+    this.#segments.set(options.voters.from, options.voters)
+  }
+
+  /**
+   * From `voters.from` on these have the say. They begin right behind a closing of the ones before, and
+   * this refuses them until it is shown that one.
+   */
+  follow(voters: SignerSegment, shown: SegmentShown): void {
+    const { question, closing } = shown, before = this.#segments.get(shown.voters.from), agreed = agreedBy(question, shown.voters, shown.votes)
+    if (before === undefined || !sameVoters(before, shown.voters) || question.topic !== null || voters.from <= before.from || closing.throughMs !== voters.from - 1 || agreed === null ||
+      compareBytes(agreed.answer, overClosing(closing.throughMs, closing.count, closing.root)) !== 0) {
+      throw new Error('AGREEMENT_SEGMENT: new voters begin only behind a closing by the ones before, up to where they start')
+    }
+    this.#segments.set(voters.from, voters)
+  }
+
+  #checkVoters(question: VoteQuestion, voters: SignerSegment): void {
+    const { signers, from } = voters
+    if (from !== question.from || signers.length === 0 || signers.some((id, i) => i > 0 && signers[i - 1]! >= id) || weightsOf(voters).some(w => !Number.isSafeInteger(w) || w < 1)) {
+      throw new Error('AGREEMENT_VOTERS: the voters of the question\'s segment, ascending, each with a positive weight')
+    }
+    const known = this.#segments.get(from)
+    if (known === undefined || !sameVoters(known, voters)) throw new Error('AGREEMENT_SEGMENT: nothing shows that these voters have the say then (`follow`)')
+  }
+
+  /**
+   * This voter's first and only word on what comes in a place. `choose` says which entry, once this
+   * voter may speak (`askOwn`). It is written down before it goes out: after a crash the same one goes
+   * out, whatever would be chosen then. The answer is what it said, perhaps long ago, or null if it
+   * is no voter there or `choose` gave none.
+   */
+  first(question: VoteQuestion & { readonly topic: string }, voters: SignerSegment, choose: () => Uint8Array | null): Promise<Uint8Array | null> {
+    this.#checkVoters(question, voters)
+    const key = questionKey(this.#options.domain, question), at = `place/${key}`, journal = this.#options.journal
+    return new Promise((resolve, reject) => {
+      const say = async () => {
+        if (this.#error !== null || !placesOf(voters).has(this.#self)) { resolve(null); return }
+        const out = this.#ownPlace(question) ?? this.#places.find(p => sameQuestion(p, question))?.entry
+        if (out !== undefined) { resolve(out); return }
+        if (!this.#sure(voters)) { this.#unsure.add({ voters, go: () => { this.#enqueue(null, step) } }); return }
+        const written = await journal.get<string>(at), entry = written !== null ? hexToBytes(written) : choose()
+        if (entry !== null) {
+          if (written === null) await journal.write([{ key: at, value: bytesToHex(entry) }])
+          this.#places.push({ topic: question.topic, after: question.after, from: question.from, entry })
+          this.#saidMs.set(key, this.#clock.now())
+          // Whoever spoke before this device is no slower
+          for (const vote of this.#host.votes(question)) if (vote.places.some(p => sameQuestion(p, question))) this.#pace.took(bytesToHex(vote.by), 0)
+        }
+        resolve(entry)
+      }
+      const step = async () => {
+        try { await say() } catch (err) {
+          reject(err instanceof Error ? err : new Error(String(err)))
+          // `choose` failing concerns this place alone, the journal all
+          if (err instanceof Error && err.message.startsWith('CONSENSUS_')) throw err
+        }
+      }
+      this.#enqueue(null, step)
+    })
+  }
+
+  /** What this voter named there in a vote that is out. */
+  #ownPlace(question: VoteQuestion): Uint8Array | undefined {
+    for (const vote of this.#host.votes(question)) if (bytesToHex(vote.by) === this.#self) for (const p of vote.places) if (sameQuestion(p, question)) return p.entry
+    return undefined
   }
 
   /**
    * First votes leave `question` open among `voters`, the segment it names (by `authorId`, as hex).
-   * Everybody has to give the same ones, in one order, and the same `turn`: how many places, or
-   * closings, that history has already.
+   * Everybody has to give the same ones, in one order, and the same `turn`: how many places that
+   * history has, from its beginning on. The signed state says how many it had at the last closing, so
+   * whoever starts from a checkpoint counts alike, and `finalHistory` has those since. A closing is a
+   * place in the domain's own history.
    */
   open(question: VoteQuestion, voters: SignerSegment, turn: number): void {
     const key = questionKey(this.#options.domain, question)
     if (this.#closed || this.#open.has(key)) return
-    const { signers, from } = voters, weights = weightsOf(voters)
-    if (from !== question.from || signers.length === 0 || signers.some((id, i) => i > 0 && signers[i - 1]! >= id) || weights.some(w => !Number.isSafeInteger(w) || w < 1)) {
-      throw new Error('AGREEMENT_VOTERS: the voters of the question\'s segment, ascending, each with a positive weight')
-    }
+    this.#checkVoters(question, voters)
     if (!Number.isSafeInteger(turn) || turn < 0) throw new Error('AGREEMENT_TURN')
-    const places = placesOf(voters)
-    const o: Open = { key, question, voters, places, count: new PrecommitCount(question, weights, places, () => this.#host.votes(question)), agreement: null, valid: new Map(), asked: null, askTimer: null, asks: 0, proposals: new Map(), decided: null, first: firstToPropose(this.#options.domain, question, voters, turn), waiting: new Map(), proposed: new Set(), dropped: false, sought: null, agreed: null, error: null }
+    const places = placesOf(voters), weights = weightsOf(voters)
+    const o: Open = { key, question, voters, places, count: new PrecommitCount(question, weights, places, () => this.#host.votes(question)), agreement: null, valid: new Map(), able: false, asked: null, askTimer: null, asks: 0, proposals: new Map(), decided: null, first: firstToPropose(this.#options.domain, question, voters, turn), dropped: false, sought: null, agreed: null, asking: false, error: null, insisting: new Set() }
     this.#open.set(key, o)
     this.#enqueue(o, () => this.#begin(o))
   }
 
-  /** A checked and stored vote, this device's own ones too. */
+  /** A checked and stored vote, each once. Those that `vote` made here are known. */
   receive(vote: AgreeingVote): void {
-    if (vote.agreements.length === 0) return
+    if (vote.agreements.length === 0 && vote.places.length === 0) return
     this.#enqueue(null, () => this.#take(vote))
   }
 
@@ -317,14 +459,15 @@ export class VoteAgreements {
     for (const o of this.#open.values()) this.#enqueue(o, () => { o.asks = 0; return this.#again(o) })
   }
 
-  /** What `question` was asked for stands in the log for good, and it is never opened again: its record goes. */
+  /** What `question` was asked for stands in the log for good, and nobody asks it again: its record goes, the first word too. */
   forget(question: VoteQuestion): Promise<void> {
     const key = questionKey(this.#options.domain, question)
     return new Promise((resolve, reject) => {
       this.#enqueue(null, async () => {
         try {
-          this.#leave(this.#open.get(key))
+          this.#quit(this.#open.get(key))
           this.#open.delete(key)
+          this.#saidMs.delete(key)
           await this.#drop(key, false)
           resolve()
         } catch (err) { reject(err instanceof Error ? err : new Error(String(err))) }
@@ -336,7 +479,7 @@ export class VoteAgreements {
     const o = this.#open.get(questionKey(this.#options.domain, question))
     if (o === undefined) return null
     const error = o.error ?? this.#error ?? o.agreement?.full ?? null
-    return { phase: o.agreed !== null ? 'agreed' : error !== null ? 'stopped' : o.places.has(this.#self) ? 'deciding' : 'watching', try: o.agreed?.try ?? o.agreement?.round ?? null, error }
+    return { phase: o.agreed !== null ? 'agreed' : error !== null ? 'stopped' : o.asking ? 'asking' : o.places.has(this.#self) ? 'deciding' : 'watching', try: o.agreed?.try ?? o.agreement?.round ?? null, error }
   }
 
   /** Resolves when everything given so far is dealt with. */
@@ -346,13 +489,56 @@ export class VoteAgreements {
 
   close(): void {
     this.#closed = true
-    for (const o of this.#open.values()) this.#leave(o)
+    for (const o of this.#open.values()) this.#quit(o)
+    this.#unsure.clear()
+    for (const cancel of this.#unsureTimers) cancel()
+  }
+
+  // --- What it said before a start ---
+
+  /** Whether enough others said what they have of this voter (`FEWER_MS`). */
+  #sure(voters: SignerSegment): boolean {
+    if (this.#askedMs === null) {
+      this.#askedMs = this.#clock.now()
+      for (const ms of [ALONE_MS, FEWER_MS]) this.#unsureTimers.push(this.#clock.after(ms, () => { this.#lookAgain() }))
+      this.#host.askOwn(by => { this.#heardFrom.add(bytesToHex(by)); this.#lookAgain() })
+    }
+    const weights = weightsOf(voters), waited = this.#clock.now() - this.#askedMs
+    let weight = 0, all = 0
+    for (const [i, id] of voters.signers.entries()) {
+      all += weights[i]!
+      if (id === this.#self || this.#heardFrom.has(id)) weight += weights[i]!
+    }
+    return (weight >= agreementQuorum(weights) || (waited >= FEWER_MS && 2 * weight > all)) && (this.#heardFrom.size > 0 || waited >= ALONE_MS)
+  }
+
+  /** What still can't go comes back by itself. */
+  #lookAgain(): void {
+    if (this.#closed) return
+    const waiting = [...this.#unsure]
+    this.#unsure.clear()
+    for (const u of waiting) if (this.#sure(u.voters)) u.go(); else this.#unsure.add(u)
+  }
+
+  /** What has to get through however often it fails, for as long as `o` is of use. It holds up nothing else. */
+  #insist(o: Open, run: () => void | Promise<void>, failed = 0): void {
+    if (this.#closed || this.#open.get(o.key) !== o) return
+    const again = () => {
+      const cancel = this.#clock.after(Math.min(MAX_ASK_MS, this.#timing.askMs * 2 ** failed), () => { o.insisting.delete(cancel); this.#insist(o, run, failed + 1) })
+      o.insisting.add(cancel)
+    }
+    try { Promise.resolve(run()).catch(again) } catch { again() }
   }
 
   async #again(o: Open): Promise<void> {
     await this.#settle(o)
     o.agreement?.retry()
     await o.agreement?.run()
+    // What it lacked may be here while somebody proposes who is away
+    if (o.agreement !== null && !o.able && await this.#proposal(o) !== null) {
+      o.able = true
+      o.agreement?.hurry()
+    }
     this.#askLater(o)
   }
 
@@ -382,6 +568,7 @@ export class VoteAgreements {
     if (o === null || /^CONSENSUS_(FENCED|JOURNAL|SAFETY|CORE_|SIGNED_ELSEWHERE)/u.test(message)) {
       this.#error = message
       this.#steps.length = 0
+      this.#places.length = 0
       for (const each of this.#open.values()) this.#leave(each)
       return
     }
@@ -395,10 +582,23 @@ export class VoteAgreements {
     if (o !== undefined) { o.agreement = null; o.askTimer = null }
   }
 
+  #quit(o: Open | undefined): void {
+    this.#leave(o)
+    for (const cancel of o?.insisting ?? []) cancel()
+    o?.insisting.clear()
+  }
+
   async #begin(o: Open): Promise<void> {
     const journal = this.#options.journal
     // Agreed before a restart: the votes that show it are still there, and nothing is said any more
     if (!o.places.has(this.#self) || await journal.get(`agree/${o.key}/agreed`) !== null) { await this.#catchUp(o); return }
+    o.asking = !this.#sure(o.voters)
+    if (o.asking) {
+      this.#unsure.add({ voters: o.voters, go: () => { this.#enqueue(o, () => this.#begin(o)) } })
+      await this.#catchUp(o)
+      return
+    }
+    if (o.agreed !== null) return
     this.#engine ??= this.#options.engine()
     const engine = await this.#engine.catch((err: unknown) => { this.#engine = null; throw err })
     const stored = `agree/${o.key}/valid/`
@@ -409,7 +609,8 @@ export class VoteAgreements {
       enter: step => { this.#enqueue(o, step) },
       hooks: {
         propose: async () => {
-          const own = await this.#host.propose(o.question)
+          // It is asked again (`Agreement.retry`)
+          const own = await this.#proposal(o)
           o.asked = own === null ? null : { ...own, by: this.#options.self }
           return own === null ? null : bytesToHex(own.answer)
         },
@@ -428,14 +629,13 @@ export class VoteAgreements {
           if (step.step === 'propose') {
             // A liar may have shown the prevotes it rests on to this device alone
             const prevotes = step.backed === null ? [] : agreement.prevotes(step.backed, m.answer!).map(p => hexToBytes(p.vote))
-            this.#enqueue(o, async () => { await this.#host.handOn([...step.votes, ...prevotes]) })
+            // What decides goes out on its own (`#settle`)
+            this.#insist(o, () => o.agreed === null ? this.#host.handOn([...step.votes, ...prevotes]) : undefined)
           }
           return null
         },
-        waitFor: (round, member) => {
-          if (!o.waiting.has(round)) o.waiting.set(round, this.#clock.now())
-          return this.#pace.of(o.voters.signers[member]!)
-        },
+        waitFor: (_, member) => member === null ? Math.min(this.#timing.voteMs, this.#pace.middle(o.voters)) : this.#pace.for(o.voters.signers[member]!, o.voters),
+        able: () => o.able || o.valid.size > 0,
         silent: (_, member) => { this.#pace.silent(o.voters.signers[member]!) },
         // `#take` counts precommits for voters and others alike
         decided: () => Promise.resolve(),
@@ -448,14 +648,20 @@ export class VoteAgreements {
       for (const step of vote.agreements) {
         if (!sameQuestion(step, o.question)) continue
         const m = this.#heard(vote, step, self)
+        // Said here before the start, and this journal doesn't know: it was lost, or is an old copy. So the others answer this one
+        if (!agreement.committed(m)) { o.error = SIGNED_ELSEWHERE; this.#leave(o); await this.#catchUp(o); return }
         own.set(agreementPlace(m), m)
       }
     }
     await agreement.begin()
-    // Before anything goes out: a vote of its own that this journal doesn't know stops it (`#hear`)
     await this.#catchUp(o)
     await agreement.run()
     this.#askLater(o)
+  }
+
+  /** One of its own. A call that fails is as if there were none yet. */
+  async #proposal(o: Open): Promise<AnswerProposal | null> {
+    try { return await this.#host.propose(o.question) } catch { return null }
   }
 
   /** Everything the log already has on it. */
@@ -468,12 +674,16 @@ export class VoteAgreements {
     if (o.valid.has(answer)) return 'valid'
     const proposal = o.asked
     if (proposal === null || bytesToHex(proposal.answer) !== answer) return 'invalid'
-    const verdict = await this.#host.judge(o.question, proposal, proposal.by)
+    const verdict = await this.#verdict(o, proposal)
     if (verdict !== 'valid') return verdict
     // Whoever is locked on it may have to propose it again, after a restart too
     await this.#options.journal.write([{ key: `agree/${o.key}/valid/${answer}`, value: { votes: proposal.votes.map(bytesToHex), throughMs: proposal.throughMs } satisfies StoredProposal }])
     o.valid.set(answer, proposal)
     return 'valid'
+  }
+
+  async #verdict(o: Open, proposal: HeardProposal): Promise<AnswerVerdict> {
+    try { return await this.#host.judge(o.question, proposal, proposal.by) } catch { return 'wait' }
   }
 
   #stepOf(o: Open, m: AgreementMessage): AgreementStep {
@@ -494,23 +704,20 @@ export class VoteAgreements {
   // --- Votes in ---
 
   async #take(vote: AgreeingVote): Promise<void> {
+    // After it spoke, this is somebody else with the same key, or an answer to `askOwn` that came late. A new start tells which
+    if (this.#mine.size > 0 && bytesToHex(vote.by) === this.#self && !this.#mine.has(bytesToHex(vote.id))) this.#failed(null, new Error(SIGNED_ELSEWHERE))
+    // One place tells how long the vote took
+    const said = vote.places.length === 0 ? undefined : this.#saidMs.get(questionKey(this.#options.domain, vote.places[0]!))
+    if (said !== undefined) this.#pace.took(bytesToHex(vote.by), this.#clock.now() - said)
     const touched = new Set<Open>()
     for (const step of vote.agreements) {
       const o = this.#open.get(questionKey(this.#options.domain, step))
       if (o === undefined) continue
-      if (step.step === 'propose') this.#proposed(o, bytesToHex(vote.by), step.try)
-      await this.#hear(o, vote, step)
+      if (step.step === 'propose') this.#pace.proposed(bytesToHex(vote.by))
+      try { await this.#hear(o, vote, step) } catch (err) { this.#failed(o, err) }
       touched.add(o)
     }
     for (const o of touched) await this.#step(o)
-  }
-
-  /** A proposal came, perhaps after its try, or after others had settled the question. */
-  #proposed(o: Open, by: string, round: number): void {
-    const { signers } = o.voters
-    if (signers[(o.first + round) % signers.length] !== by || o.proposed.has(round) || round > (o.agreement?.round ?? 0) + 4 * ROUND_WINDOW) return
-    o.proposed.add(round)
-    this.#pace.took(by, this.#clock.now() - (o.waiting.get(round) ?? this.#clock.now()))
   }
 
   async #step(o: Open): Promise<void> {
@@ -535,7 +742,7 @@ export class VoteAgreements {
     // A voter of another segment has no say here
     if (member === undefined || o.agreed !== null) return
     const m = this.#heard(vote, step, member), known = o.agreement?.at(agreementPlace(m))
-    if (known !== undefined && !sameWord(known, m) && known.vote !== m.vote) this.#host.lied?.(o.question, vote.by, [hexToBytes(known.vote), vote.id])
+    if (known !== undefined && !sameWord(known, m) && known.vote !== m.vote) this.#insist(o, () => this.#host.lied?.(o.question, vote.by, [hexToBytes(known.vote), vote.id]))
     if (m.proposal !== null && o.question.topic === null) {
       const heard = o.proposals.get(m.answer!) ?? new Map<string, HeardProposal>()
       if (heard.size < MAX_PROPOSALS) o.proposals.set(m.answer!, heard.set(m.vote, m.proposal))
@@ -549,9 +756,9 @@ export class VoteAgreements {
       if (o.agreed !== null) return
     }
     if (o.agreement === null || (known !== undefined && sameWord(known, m))) return
+    // The key is in use twice. That counts in whatever try it was said
+    if (member === o.places.get(this.#self) && !o.agreement.committed(m)) throw new Error(SIGNED_ELSEWHERE)
     if (m.round > (o.agreement.round ?? 0) + 4 * ROUND_WINDOW) { o.dropped = true; return }
-    // This key said something here that this journal doesn't know: it is an old copy, or the key is in use twice
-    if (member === o.places.get(this.#self) && !o.agreement.committed(m)) throw new Error('CONSENSUS_SIGNED_ELSEWHERE')
     o.agreement.offer(m)
   }
   /** Enough precommits: final here. This device says nothing more on it, and sees that the others can know it too. */
@@ -566,20 +773,22 @@ export class VoteAgreements {
       await this.#options.journal.write([{ key: `agree/${o.key}/agreed`, value: answer }])
       await this.#drop(o.key, true)
     }
-    await this.#host.handOn(votes)
-    await this.#host.agreed(o.question, o.agreed)
+    const { agreed } = o
+    this.#insist(o, () => this.#host.agreed(o.question, agreed))
+    this.#insist(o, () => this.#host.handOn(votes))
   }
 
   /** Up to when the closing with this digest goes. A proposal can say so wrongly, thus only one that holds counts. */
   async #throughOf(o: Open, answer: string): Promise<number | null> {
     const known = o.valid.get(answer)
     if (known !== undefined) return known.throughMs
-    for (const proposal of o.proposals.get(answer)?.values() ?? []) if (await this.#host.judge(o.question, proposal, proposal.by) === 'valid') return proposal.throughMs
+    for (const proposal of o.proposals.get(answer)?.values() ?? []) if (await this.#verdict(o, proposal) === 'valid') return proposal.throughMs
     return null
   }
 
   async #drop(key: string, keepAgreed: boolean): Promise<void> {
     const journal = this.#options.journal, old = (await journal.entries(`agree/${key}/`)).filter(e => !keepAgreed || e.key !== `agree/${key}/agreed`)
+    if (!keepAgreed && await journal.get(`place/${key}`) !== null) old.push({ key: `place/${key}`, value: null })
     if (await journal.get(`agree/${key}/core`) !== null) old.push({ key: `agree/${key}/core`, value: null })
     const keys = [...new Set(old.map(e => e.key))]
     for (let i = 0; i < keys.length; i += 100) await journal.write(keys.slice(i, i + 100).map(k => ({ key: k, value: null })))
@@ -589,12 +798,15 @@ export class VoteAgreements {
 
   /** One vote for all that is to say once the steps before it are done. */
   #flushSoon(): void {
-    if (this.#flushing || this.#steps.length === 0) return
+    if (this.#flushing || this.#steps.length + this.#places.length === 0) return
     this.#flushing = true
     this.#enqueue(null, async () => {
       this.#flushing = false
-      const agreements = this.#steps.splice(0, MAX_STEPS)
-      if (agreements.length > 0 && this.#error === null) await this.#take({ id: await this.#host.vote(agreements), by: this.#options.self, agreements })
+      const places = this.#places.splice(0, MAX_STEPS), agreements = this.#steps.splice(0, MAX_STEPS - places.length)
+      if (places.length + agreements.length === 0 || this.#error !== null) return
+      const id = await this.#host.vote({ places, agreements })
+      this.#mine.add(bytesToHex(id))
+      await this.#take({ id, by: this.#options.self, places, agreements })
     })
   }
 }

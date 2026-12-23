@@ -51,17 +51,23 @@ export interface AgreementTiming {
   /** What each further round adds to both. */
   readonly roundMs: number
 }
-const MAX_WAIT_MS = 60_000, MAX_PROPOSE_MS = 24 * 60 * 60_000
+const MAX_WAIT_MS = 60_000, MAX_ROUND_MS = 24 * 60 * 60_000
 /**
  * Rounds that grow evenly: they pass over proposers who are away. If more than those are needed,
- * something is missing for longer, and every further round waits twice as long for its proposal. The
- * engine's record has room for a limited number of rounds, and this way they last for weeks. What
- * makes a waiting proposal valid ends the wait at once.
+ * something is missing for longer. From then on a round lasts twice as long as the one before, up to a
+ * day (`slowRoundMs`), since the engine's record has room for a limited number of them: at least 64,
+ * and this way they last for weeks. What makes a waiting proposal valid ends the wait at once.
+ *
+ * A member that knows a valid answer itself (`able`) gives a proposer who says nothing no more time
+ * than before. Where a proposal is there and too few find it valid yet, it waits for the rest of the
+ * prevotes. So as soon as what was missing arrives, that round decides, or the next one does. Without
+ * the first rule everybody could sit out a day for a proposer who is away, and without the second a
+ * liar could use up all rounds in an hour by saying no in each. No more than `QUICK_ROUNDS` go by in
+ * a row that lasted less than half their time: members don't begin a round at the same moment.
  */
-const EVEN_ROUNDS = 16
-export function roundTimeoutMs(timing: AgreementTiming, round: number, propose: boolean): number {
-  if (!propose) return Math.min(MAX_WAIT_MS, timing.voteMs + round * timing.roundMs)
-  return Math.min(MAX_PROPOSE_MS, (timing.proposeMs + Math.min(round, EVEN_ROUNDS) * timing.roundMs) * 2 ** Math.max(0, round - EVEN_ROUNDS))
+const EVEN_ROUNDS = 16, QUICK_ROUNDS = 2
+export function slowRoundMs(timing: AgreementTiming, round: number): number {
+  return round <= EVEN_ROUNDS ? 0 : Math.min(MAX_ROUND_MS, (timing.proposeMs + EVEN_ROUNDS * timing.roundMs) * 2 ** (round - EVEN_ROUNDS))
 }
 /** Rounds ahead of its own the engine takes messages for (`FUTURE_ROUND_WINDOW`). */
 export const ROUND_WINDOW = 16
@@ -80,8 +86,10 @@ export interface AgreementHooks<M extends AgreementMessage> {
   holds(m: M): boolean
   /** The engine committed to `m`: sign it and tell the others. The answer is what it hears of it, or null if that comes by `receive`. */
   say(m: AgreementMessage): M | null
-  /** The wait for the proposal of `round` begins here: how long `member` gets for it, before what a round adds (`proposeMs` without this). */
-  waitFor?(round: number, member: number): number
+  /** A wait of `round` begins here. How long `member` gets for its proposal, or with null how long the rest of a step's votes get, before what a round adds (`proposeMs` and `voteMs` without this). */
+  waitFor?(round: number, member: number | null): number
+  /** Whether this member knows an answer it finds valid (`EVEN_ROUNDS`); tell `Agreement.hurry` when it comes to. */
+  able?(): boolean
   /** The wait is over, and `member` had said nothing. */
   silent?(round: number, member: number): void
   /** `precommits` decide for `answer`, each member's once. */
@@ -155,6 +163,8 @@ export class Agreement<M extends AgreementMessage> {
   /** This member's turn to propose, and it has no answer that is valid yet. */
   #owed = false
   #askAgain = false
+  /** The round it is in, since when, and how many before it didn't last (`QUICK_ROUNDS`). */
+  #current = { round: -1, ms: 0, quick: 0 }
   #full: string | null = null
   #done = false
   #closed = false
@@ -223,6 +233,7 @@ export class Agreement<M extends AgreementMessage> {
   async begin(): Promise<void> {
     const { round, decision, timers } = this.#state
     if (round === null) { this.#inputs.push({ method: 'start', params: {} }); return }
+    this.#enter(round)
     for (const e of this.#core.effects) if (e.kind === 'proposal' || e.kind === 'vote') this.#say(e.body!)
     const asked = this.#core.effects.some(e => e.kind === 'getValue' && e.round === round)
     if (asked && !this.#core.events.some(e => e.kind === 'propose' && e.round === round)) await this.#propose(round)
@@ -273,6 +284,7 @@ export class Agreement<M extends AgreementMessage> {
       if (result.kind !== 'applied') continue
       if (input.message !== undefined && input.other === undefined) this.#keep(input.message)
       this.#state = result.state!
+      this.#enter(this.#state.round!)
       for (const e of result.effects ?? []) {
         if (e.kind === 'proposal' || e.kind === 'vote') this.#say(e.body!)
         else if (e.kind === 'scheduleTimeout') this.#schedule(e.timeout!)
@@ -281,6 +293,15 @@ export class Agreement<M extends AgreementMessage> {
       }
       if (this.#state.round !== before) this.retry()
     }
+  }
+
+  /** `able` is true from now on: a long wait for a proposal ends. */
+  hurry(): void {
+    const round = this.#state.round, cancel = this.#timers.get(`${round}/propose`)
+    if (round === null || cancel === undefined || round <= EVEN_ROUNDS) return
+    cancel()
+    this.#timers.delete(`${round}/propose`)
+    this.#schedule({ round, kind: 'propose' })
   }
 
   close(): void {
@@ -346,11 +367,39 @@ export class Agreement<M extends AgreementMessage> {
     this.#inputs.push({ method: 'propose', params: { round, value: { id: answer } } })
   }
 
+  #enter(round: number): void {
+    const { round: before, ms, quick } = this.#current, now = this.#options.clock.now()
+    if (round <= before) return
+    this.#current = { round, ms: now, quick: 2 * (now - ms) >= slowRoundMs(this.#options.timing, before) ? 0 : quick + 1 }
+  }
+
+  /** Whether those who haven't given their prevote yet can still make enough for the proposal. A liar that keeps back its own as the proposer holds up nobody. */
+  #undecided(round: number, proposer: number): boolean {
+    const prevote = (member: number) => this.at(agreementPlace({ kind: 'prevote', round, member }))
+    const answer = this.at(agreementPlace({ kind: 'proposal', round, member: proposer }))?.answer ?? null
+    if (answer === null || prevote(proposer)?.answer !== answer) return false
+    let weight = 0
+    for (const [member, w] of this.#options.weights.entries()) {
+      const heard = prevote(member)
+      if (heard === undefined || heard.answer === answer) weight += w
+    }
+    return weight >= this.#quorum
+  }
+
+  /** How long the wait `t` lasts, which gives `ms` in the first round. */
+  #waitMs(t: EngineTimeout, ms: number, proposer: number): number {
+    const propose = t.kind === 'propose', { round, ms: since, quick } = this.#current
+    const even = propose ? ms + Math.min(t.round, EVEN_ROUNDS) * this.#options.timing.roundMs : Math.min(MAX_WAIT_MS, ms + t.round * this.#options.timing.roundMs)
+    if (t.round !== round) return even
+    const lasts = quick >= QUICK_ROUNDS || (propose ? this.#hooks.able?.() !== true : t.kind === 'prevote' && this.#undecided(round, proposer))
+    return lasts ? Math.max(even, since + slowRoundMs(this.#options.timing, round) - this.#options.clock.now()) : even
+  }
+
   #schedule(t: EngineTimeout): void {
     const key = `${t.round}/${t.kind}`, propose = t.kind === 'propose', timing = this.#options.timing
     if (this.#timers.has(key)) return
-    const member = this.#memberOf(1 + t.round), proposeMs = propose ? this.#hooks.waitFor?.(t.round, member) ?? timing.proposeMs : 0
-    this.#timers.set(key, this.#options.clock.after(roundTimeoutMs({ ...timing, proposeMs }, t.round, propose), () => {
+    const member = this.#memberOf(1 + t.round), ms = this.#hooks.waitFor?.(t.round, propose ? member : null) ?? (propose ? timing.proposeMs : timing.voteMs)
+    this.#timers.set(key, this.#options.clock.after(this.#waitMs(t, ms, member), () => {
       this.#timers.delete(key)
       if (propose && this.at(agreementPlace({ kind: 'proposal', round: t.round, member })) === undefined) this.#hooks.silent?.(t.round, member)
       this.#options.enter(async () => {

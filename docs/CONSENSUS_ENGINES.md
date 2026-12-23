@@ -57,26 +57,42 @@ record in the journal, one answer. `SequenceCommittee` asks it for each batch. `
 - **The voters come with each question,** and may be others for the next one. Nobody is named beforehand,
   and they take turns to propose. A vote on one question counts for no other. Whoever has no vote in a question
   counts the precommits and never loads the engine.
+- **The first vote goes through the same journal** (`first`). It is written down before it goes out, so after a
+  crash the same one goes out again and never another.
+- **After every start a voter first asks the others what it said before** (`askOwn`), and says nothing until they answer.
+  Its journal may be lost, or come from an old copy, and several voters restored from one backup would otherwise all
+  contradict themselves at once. Answers of more than two thirds of the weight, its own included, are enough at once, and after 30 s more
+  than half. So in a log of three one can be away. In a log of two the other one has to answer, and without it nothing gets final
+  anyway. Whoever votes alone waits for anybody who holds the log, 5 s at most. Where it learns of words its journal
+  doesn't know, it says nothing more on that question, and votes along on all others. If one turns up only after it has spoken, it says nothing more at all until the next start: somebody else may be using its key.
+- **New voters begin only behind a closing by the ones before,** up to where they start (`follow`). `open` refuses them until
+  that closing is shown. Otherwise two sets of voters could each give an answer for the same time.
 - **A proposal leaves its proposer no choice.** It names the first votes it rests on, and these allow one
   answer (`placeProposal`). A voter who lacks one of those votes, an entry they name, or what tells whether that
   entry may come next gives no vote. The host asks for it, first of all the proposer, who has to have it.
   An entry dated too far ahead by the voter's own clock doesn't count, unless more than half of the named votes are for it. That
   can come out otherwise in the next try, so voters whose clocks differ agree as soon as the slowest is there.
-- **The turn to propose moves on by one with every place** of a history, also with a refused entry, and with every closing. So a
+- **The turn to propose moves on by one with every place** of a history, also with a refused entry, and with every closing in the domain's own. The signed state counts them, so whoever starts from a checkpoint counts the same. A
   liar is first no more often than anybody else, whatever it writes there.
-- **The wait for a proposal follows the voter.** It begins with 3 s and is then half as much again as this voter's
-  proposals take here, between 0.5 and 6 s; one that says nothing gets half as long each time. Every further try adds
-  half a second. So a phone on a slow line gets its turn, and one that is away holds up little.
+- **The wait for a proposal follows the voter.** It begins with 3 s. After that it goes by how long this voter's first
+  votes take to get here, which come in every place: there and back, and half as much again, between 0.5 and 6 s. One that proposes nothing at its turn gets half as long each time, until a proposal of its comes.
+  *Nobody gets more than three times what the middle one of the voters needs,* so a liar that is always just in time
+  holds up little, and one on a far slower line leaves its turn to the others. Every further try adds half a second, so an answer comes also when all lines get slow at once.
 - **Something missing never ends in silence.** The driver looks again when something arrives (`poke`), and by
   itself after 1 s, then after twice as long, up to an hour. When the try is over the voter says "none in this try", and the
   next one proposes. With enough others who can judge, the question is settled without it.
 - **Tries don't run out quickly.** The engine's record has room for a limited number of them, at least 64 by its
-  own count. The first 17 grow evenly, and after that each waits twice as long for its proposal, up to a day. When the record
+  own count. The first 17 grow evenly, and after that each lasts twice as long as the one before, up to a day.
+  A voter that knows a valid answer itself doesn't sit out that time for a proposer who says nothing. It does where a
+  proposal is there that too few find valid, so a liar can't use up the tries by saying no in each. Once what was
+  missing arrives, that try or one right after it answers. Only if more than two proposers in a row are silent by then can
+  it take up to a day. When the record
   is full (`status().phase` is `stopped`) this device gives no more steps on that question, and follows what the others agree on.
 - **A proposal may name an earlier try.** It counts once more than two thirds of the weight prevoted its own
   answer there. The engine waits for these prevotes, and whoever proposes hands them on.
 - **Two answers by one voter in one step are a lie,** and the two votes prove it. Each still counts for the
   answer it names: others may have heard only the one that this device heard second.
+- **What the application is asked for may fail.** It is asked again, and nothing else waits for it. An answer goes to the application first and then to the others.
 - **Whoever sees an answer hands on the votes that show it.** A liar can give its last precommit to one device
   alone, and the others would wait for good.
 - **A vote leaves only after its step is in the journal.** If the log shows a step by this device's key that the journal

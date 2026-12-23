@@ -68,7 +68,10 @@ describe('what first votes allow for a place', () => {
         expect(judgeForPlace(asked(), own, voteOf)).toEqual({ verdict: 'valid' })
         for (const other of [1, 2, 3, 4].map(id)) if (other !== answer) expect(judgeForPlace(asked(), { ...own, answer: hexToBytes(other) }, voteOf).verdict).toBe('invalid')
         // Who lacks something asks for exactly that, and says neither yes nor no
-        const poor = judgeForPlace(poorer, own, voteOf), lacks = new Set(named.map(v => v.entry).filter(e => [...s.missing, ...s.unjudged].some(x => id(x) === e)))
+        const poor = judgeForPlace(poorer, own, voteOf), weightOf = (vs: readonly PlaceVote[]) => vs.reduce((sum, v) => sum + s.weights[signers.indexOf(v.by)]!, 0)
+        // Once more than half of what is named is for one entry, the others don't matter
+        const most = named.filter(v => 2 * weightOf(named.filter(w => w.entry === v.entry)) > weightOf(named))
+        const lacks = new Set((most.length > 0 ? most : named).map(v => v.entry).filter(e => [...s.missing, ...s.unjudged].some(x => id(x) === e)))
         if (lacks.size === 0) expect(poor).toEqual({ verdict: 'valid' })
         else {
           if (poor.verdict !== 'wait') throw new Error('judged without what it lacks')

@@ -1,13 +1,13 @@
 import { bytesToHex } from '@chronolog/canonical'
 import { mldsa65PublicKeyFromSeedSync } from '@chronolog/crypto'
-import { authorId, decodeEntry, encodeEntry, entryId, entryRoot, HISTORY_START, readVote, sealEntries, sealHolds, voteParts, type AgreementStep, type EntryHead, type EntryPart, type VoteQuestion } from '@chronolog/kernel'
+import { authorId, decodeEntry, encodeEntry, entryId, entryRoot, HISTORY_START, overClosing, readVote, sealEntries, sealHolds, voteParts, type AgreementStep, type EntryHead, type EntryPart, type TopicPlace, type VoteQuestion } from '@chronolog/kernel'
 import type { ProtocolEngineFactory } from '@chronolog/materializer/protocol-engine'
 import { ProtocolStepJournal } from '@chronolog/materializer/protocol-step-journal'
 import { MemoryBytesStore } from '@chronolog/records'
 import { Clock } from './committee-network.fixture.js'
 import type { SignerSegment } from './log-anchors.js'
 import { judgeForPlace, proposeForPlace, type PlaceAsked, type PlaceMissing, type PlaceVote } from './place-agreements.js'
-import { firstToPropose, questionKey, VoteAgreements, type AgreedAnswer, type AgreeingVote, type VoteAgreementsHost } from './vote-agreements.js'
+import { firstToPropose, questionKey, VoteAgreements, type AgreedAnswer, type AgreeingVote, type SegmentShown, type VoteAgreementsHost } from './vote-agreements.js'
 
 export const DOMAIN = 'pay', START = 1_766_400_000_000
 const LOG_ID = new Uint8Array(32).fill(0xaa)
@@ -19,9 +19,9 @@ export interface Voter {
   readonly seed: Uint8Array
   readonly key: Uint8Array
   readonly id: Uint8Array
-  readonly store: MemoryBytesStore
+  store: MemoryBytesStore
   /** Every vote it holds, by id, with its bytes. */
-  readonly log: Map<string, AgreeingVote & { readonly places: readonly { readonly question: VoteQuestion; readonly entry: Uint8Array }[]; readonly bytes: Uint8Array }>
+  readonly log: Map<string, AgreeingVote & { readonly bytes: Uint8Array }>
   readonly agreed: Map<string, AgreedAnswer>
   readonly lies: { readonly by: number; readonly votes: readonly [Uint8Array, Uint8Array] }[]
   driver: VoteAgreements | null
@@ -45,11 +45,20 @@ export class VoteNetwork {
   readonly voters: Voter[]
   readonly frames: { readonly from: number; readonly to: number; readonly bytes: Uint8Array }[] = []
   /** Every vote anybody ever signed. */
-  readonly signed: { readonly by: number; readonly bytes: Uint8Array; readonly agreements: readonly AgreementStep[] }[] = []
+  readonly signed: { readonly by: number; readonly bytes: Uint8Array; readonly places: readonly TopicPlace[]; readonly agreements: readonly AgreementStep[] }[] = []
   cut: (from: number, to: number) => boolean = () => false
   handsOn = true
+  /** Those who don't say what they have of others. */
+  readonly silent = new Set<number>()
+  /** Calls to a voter's application that fail, by name and voter: how many still. */
+  readonly failing = new Map<string, number>()
+  /** Segments that follow the first one asked about. */
+  readonly #shown: { readonly voters: SignerSegment; readonly shown: SegmentShown }[] = []
   /** Entries whose authors may not write there. */
   readonly strangers = new Set<number>()
+  /** Voters who don't run, and say "none" in every try they hear of, and at once. */
+  readonly naysayers = new Set<number>()
+  readonly #denied = new Set<string>()
   /** Dates of entries, by their first byte, and those that change who may write, by two keys. */
   readonly dated = new Map<number, number>()
   readonly changes = new Set<number>()
@@ -88,22 +97,29 @@ export class VoteNetwork {
     const seed = new Uint8Array(32).fill(voter.said & 255), id = entryId(head, entryRoot(seed, parts))
     voter.last = id
     const bytes = encodeEntry({ head, seed, parts, seal: sealEntries([id], voter.seed)[0]! })
-    this.signed.push({ by: voter.index, bytes, agreements: vote.agreements ?? [] })
+    this.signed.push({ by: voter.index, bytes, places: vote.places ?? [], agreements: vote.agreements ?? [] })
     return bytes
   }
-  read(bytes: Uint8Array): (AgreeingVote & { readonly places: readonly { readonly question: VoteQuestion; readonly entry: Uint8Array }[]; readonly bytes: Uint8Array }) | null {
+  read(bytes: Uint8Array): (AgreeingVote & { readonly bytes: Uint8Array }) | null {
     const entry = decodeEntry(bytes), id = entryId(entry.head, entryRoot(entry.seed, entry.parts)), voter = this.voters.find(v => bytesToHex(v.id) === bytesToHex(entry.head.by))
     const vote = readVote(entry.head, entry.parts)
     if (voter === undefined || vote === null || !sealHolds(entry.seal, { id, copy: id }, voter.key)) return null
-    return { id, by: voter.id, agreements: vote.agreements, places: vote.places.map(p => ({ question: p, entry: p.entry })), bytes }
+    return { id, by: voter.id, agreements: vote.agreements, places: vote.places, bytes }
   }
   /** `to` gets a vote and stores it, unless it has it. */
   give(to: Voter, bytes: Uint8Array): void {
     const vote = this.read(bytes)
     if (vote === null || to.log.has(bytesToHex(vote.id))) return
     to.log.set(bytesToHex(vote.id), vote)
+    if (vote.by === to.id) to.last = vote.id
     to.driver?.receive(vote)
     if (vote.places.length > 0) to.driver?.poke()
+    if (this.naysayers.has(to.index)) for (const { topic, after, from, try: round } of vote.agreements) {
+      const key = `${to.index}/${round}/${questionKey(DOMAIN, { topic, after, from })}`
+      if (this.#denied.has(key)) continue
+      this.#denied.add(key)
+      this.say(to, { agreements: (['prevote', 'precommit'] as const).map(step => ({ topic, after, from, try: round, step, answer: null })) })
+    }
   }
   send(from: Voter, bytes: Uint8Array, to: readonly Voter[] = this.voters): void {
     for (const other of to) if (other !== from) {
@@ -121,7 +137,7 @@ export class VoteNetwork {
   }
 
   #first(voter: Voter, question: VoteQuestion): PlaceVote[] {
-    return [...voter.log.values()].flatMap(v => v.places.filter(p => questionKey(DOMAIN, p.question) === questionKey(DOMAIN, question)).map(p => ({ id: bytesToHex(v.id), by: bytesToHex(v.by), entry: bytesToHex(p.entry) })))
+    return [...voter.log.values()].flatMap(v => v.places.filter(p => questionKey(DOMAIN, p) === questionKey(DOMAIN, question)).map(p => ({ id: bytesToHex(v.id), by: bytesToHex(v.by), entry: bytesToHex(p.entry) })))
   }
   /** Entries are dated by their first byte, or by `dated`. */
   #asking(voter: Voter, question: VoteQuestion): PlaceAsked {
@@ -134,45 +150,87 @@ export class VoteNetwork {
     }
   }
   host(voter: Voter): VoteAgreementsHost {
+    const fails = (call: string) => {
+      const left = this.failing.get(`${call}/${voter.index}`) ?? 0
+      if (left > 0) { this.failing.set(`${call}/${voter.index}`, left - 1); throw new Error('OFFLINE') }
+    }
     return {
       votes: () => voter.log.values(),
-      propose: q => q.topic === null ? this.closing && { ...this.closing, votes: [voter.log.values().next().value!.id] } : proposeForPlace(this.#asking(voter, q), this.#first(voter, q)),
+      propose: q => {
+        fails('propose')
+        return q.topic === null ? this.closing && { ...this.closing, votes: [voter.log.values().next().value!.id] } : proposeForPlace(this.#asking(voter, q), this.#first(voter, q))
+      },
       judge: (q, proposal, by) => {
+        fails('judge')
         if (q.topic === null) return this.closing !== null && proposal.throughMs === this.closing.throughMs && bytesToHex(proposal.answer) === bytesToHex(this.closing.answer) ? 'valid' : 'invalid'
         const judged = judgeForPlace(this.#asking(voter, q), proposal, id => voter.log.has(id) ? this.#first(voter, q).find(v => v.id === id) ?? null : undefined)
         if (judged.verdict === 'wait') voter.asked.push({ of: this.voters.findIndex(v => bytesToHex(v.id) === bytesToHex(by)), missing: judged.missing })
         return judged.verdict
       },
-      vote: agreements => {
+      vote: said => {
         if (voter.crash === 'before') return new Promise(() => undefined)
-        const bytes = this.sign(voter, { agreements }), vote = this.read(bytes)!
+        const bytes = this.sign(voter, said), vote = this.read(bytes)!
         voter.log.set(bytesToHex(vote.id), vote)
         if (voter.crash === 'after') return new Promise(() => undefined)
         this.send(voter, bytes)
         return Promise.resolve(vote.id)
       },
-      handOn: votes => { if (this.handsOn) for (const id of votes) this.send(voter, voter.log.get(bytesToHex(id))!.bytes) },
-      agreed: (q, answer) => { voter.agreed.set(questionKey(DOMAIN, q), answer) },
-      lied: (_, by, votes) => { voter.lies.push({ by: this.voters.findIndex(v => bytesToHex(v.id) === bytesToHex(by)), votes }) },
+      handOn: votes => { fails('handOn'); if (this.handsOn) for (const id of votes) this.send(voter, voter.log.get(bytesToHex(id))!.bytes) },
+      askOwn: heard => {
+        // Whoever runs or has said something answers, and is asked again until it does
+        const wait = new Set(this.voters.filter(v => v !== voter))
+        const ask = (ms: number) => {
+          for (const other of [...wait]) {
+            if (this.silent.has(other.index) || this.cut(voter.index, other.index) || this.cut(other.index, voter.index) || (other.journal === null && other.said === 0)) continue
+            wait.delete(other)
+            for (const vote of [...other.log.values()]) if (bytesToHex(vote.by) === bytesToHex(voter.id)) this.give(voter, vote.bytes)
+            heard(other.id)
+          }
+          if (wait.size > 0) this.clock.after(ms, () => { ask(Math.min(2 * ms, 60 * 60_000)) })
+        }
+        ask(1_000)
+      },
+      agreed: (q, answer) => { fails('agreed'); voter.agreed.set(questionKey(DOMAIN, q), answer) },
+      lied: (_, by, votes) => { fails('lied'); voter.lies.push({ by: this.voters.findIndex(v => bytesToHex(v.id) === bytesToHex(by)), votes }) },
     }
   }
 
-  async start(index: number, options: { readonly create?: true } = { create: true }): Promise<VoteAgreements> {
+  /** With `create` it has no journal yet. It takes part from the first question on. */
+  async start(index: number, options: { readonly create?: true } = { create: true }): Promise<void> {
     const voter = this.voters[index]!, identity = { store: voter.store, logId: bytesToHex(LOG_ID), signer: bytesToHex(voter.key) }
     voter.crash = null
     // What a crash kept from going out goes out now, as it was
     for (const vote of voter.log.values()) if (vote.by === voter.id) this.send(voter, vote.bytes)
     voter.journal = await ProtocolStepJournal.open({ ...identity, owner: 'test', expectedFence: await ProtocolStepJournal.fenceOf(identity) ?? 0, ...options })
+    voter.driver = null
+    for (const { question, voters, turn } of this.#asked.values()) this.drive(voter, voters).open(question, voters, turn)
+  }
+  /** The driver of a voter that runs; `voters` is the segment it starts from. */
+  drive(voter: Voter, voters: SignerSegment): VoteAgreements {
+    if (voter.driver !== null) return voter.driver
     voter.driver = new VoteAgreements({
-      domain: DOMAIN, self: voter.id, journal: voter.journal, clock: this.clock, host: this.host(voter),
+      domain: DOMAIN, self: voter.id, voters, journal: voter.journal!, clock: this.clock, host: this.host(voter),
       engine: () => { voter.engines++; return this.engine() },
     })
-    for (const { question, voters, turn } of this.#asked.values()) voter.driver.open(question, voters, turn)
+    for (const s of this.#shown) voter.driver.follow(s.voters, s.shown)
     return voter.driver
+  }
+  /** The closing by which `voters` end, up to where the next ones begin. Enough of them agree on it. */
+  close(voters: SignerSegment, until: number): SegmentShown {
+    const question: VoteQuestion = { topic: null, after: HISTORY_START, from: voters.from }, closing = { throughMs: until - 1, count: 0, root: HISTORY_START }
+    const agreements: AgreementStep[] = [{ ...question, try: 0, step: 'precommit', answer: overClosing(closing.throughMs, closing.count, closing.root) }]
+    const votes = this.voters.filter(v => voters.signers.includes(bytesToHex(v.id))).map(v => this.read(this.sign(v, { agreements }))!)
+    return { voters, question, closing, votes }
+  }
+  /** Everybody learns that `voters` go on from where `before` end. */
+  follow(before: SignerSegment, voters: SignerSegment): void {
+    const next = { voters, shown: this.close(before, voters.from) }
+    this.#shown.push(next)
+    for (const v of this.voters) v.driver?.follow(next.voters, next.shown)
   }
   ask(question: VoteQuestion, voters: SignerSegment, turn = 0): void {
     this.#asked.set(questionKey(DOMAIN, question), { question, voters, turn })
-    for (const v of this.voters) v.driver?.open(question, voters, turn)
+    for (const v of this.voters) if (v.journal !== null) this.drive(v, voters).open(question, voters, turn)
   }
   answer(index: number, question: VoteQuestion): string | null {
     const agreed = this.voters[index]!.agreed.get(questionKey(DOMAIN, question))
@@ -207,5 +265,5 @@ export class VoteNetwork {
     }
     return twice
   }
-  close(): void { for (const v of this.voters) v.driver?.close() }
+  stop(): void { for (const v of this.voters) v.driver?.close() }
 }

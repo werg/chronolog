@@ -66,7 +66,8 @@ const PLACE = entryUse('place'), CLOSING = entryUse('closing')
 export const HISTORY_START: Uint8Array = new Uint8Array(32)
 /** What stands for a history that `entry` went on from `after`. */
 export const historyAfter = (after: Uint8Array, entry: Uint8Array): Uint8Array => hashPair(PLACE, after, entry)
-const overClosing = (throughMs: number, count: number, root: Uint8Array): Uint8Array => hashPair(CLOSING, blake3Sync(encodeKernelCbor([throughMs, count])), root)
+/** The digest of a closing from what it says: up to when it goes, how many copies are in and their root (`HISTORY_START` for none). */
+export const overClosing = (throughMs: number, count: number, root: Uint8Array): Uint8Array => hashPair(CLOSING, blake3Sync(encodeKernelCbor([throughMs, count])), root)
 /**
  * A closing: everything of a domain after the closing before it and up to `throughMs`. Of that these
  * copies are in, ascending, and all others are out.

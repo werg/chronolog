@@ -198,6 +198,8 @@ describe('the histories of topics', () => {
     expect([of(['p', 'p', 'q', 'q', null]), of(['q', 'q', 'q', 'p', 'p'])]).toEqual(['p', null])
     may = { q: null }
     expect([of(['p', 'p', 'q', 'q', null]), of(['p', 'p', null, null, null])]).toEqual([null, 'p'])
+    // Once more than half name another, it doesn't matter, in whatever order they stand
+    expect([of(['q', 'q', 'p', 'p', 'p']), of(['p', 'p', 'p', 'unknown', 'q'])]).toEqual(['p', 'p'])
   })
   it('are cast for the earliest entry, once the wait for it is over, and past one that nobody can judge', () => {
     const at = (id: string, atMs: number): TopicEntry => ({ id, atMs, writes: ['A'] }), held = [at('later', 9), at('own', 5), at('strange', 1)]
@@ -209,11 +211,46 @@ describe('the histories of topics', () => {
     expect(vote(100, { later: none, own: none, strange: none })).toEqual(['strange', null])
     expect(vote(100, { later: none, own: none, strange: false })).toEqual(['own', null])
     // It names no later one while it waits, though nothing keeps it from that one
-    expect(vote(100, { later: none, own: { waitMs: 30 }, strange: false })).toEqual([null, 130])
-    expect(vote(130, { later: none, own: { waitMs: 30 }, strange: false })).toEqual(['own', null])
+    expect(vote(100, { later: none, own: { waitMs: 125 }, strange: false })).toEqual([null, 130])
+    expect(vote(130, { later: none, own: { waitMs: 125 }, strange: false })).toEqual(['own', null])
     expect(vote(149, { later: none, own: none, strange: null })).toEqual([null, 150])
     expect(vote(150, { later: none, own: none, strange: null })).toEqual(['own', null])
     expect(vote(100, { later: false, own: false, strange: false })).toEqual([null, null])
+  })
+  it('are cast in time however many entries somebody sends, each dated before the last one', () => {
+    const START = 1_000_000, unknownMs = 2_000, waitMs = 1_100
+    const namedAfter = (kinds: (n: number) => readonly ('judged' | 'unknown')[], change?: 1 | 2): number | null => {
+      const held: TopicEntry[] = [{ id: 'honest', atMs: START, writes: ['A'] }], since = new Map([['honest', START]]), unknown = new Set<string>()
+      for (let nowMs = START, n = 0; nowMs < START + 60_000; nowMs += 100) {
+        if (nowMs > START && (nowMs - START) % 1_000 === 0) {
+          for (const kind of kinds(n++)) {
+            const id = `${kind}${n}`
+            held.push({ id, atMs: START - n, writes: ['A'], ...change === undefined ? {} : { changes: { A: change } } })
+            since.set(id, nowMs)
+            if (kind === 'unknown') unknown.add(id)
+          }
+        }
+        const { entry } = placeVote({ topic: 'A', last: null, held, mayComeNext: e => unknown.has(e.id) ? null : { waitMs }, clock: { nowMs, aheadMs: 5_000 }, sinceMs: id => since.get(id)!, unknownMs })
+        // Somebody who may write there may come first. What counts is that the place goes on
+        if (entry !== null) return nowMs - START
+      }
+      return null
+    }
+    for (const change of [undefined, 2] as const) {
+      const after = [() => ['judged'], () => ['unknown'], (n: number) => [n % 2 === 0 ? 'unknown' : 'judged'], () => ['judged', 'unknown'], () => ['unknown', 'judged']]
+        .map(kinds => namedAfter(kinds as (n: number) => ('judged' | 'unknown')[], change))
+      expect(after).not.toContain(null)
+      expect(Math.max(...after as number[])).toBeLessThanOrEqual(Math.max(waitMs, unknownMs))
+    }
+  })
+  it('go on when two devices with one key wrote at the same moment', () => {
+    // Both name the same entry of theirs as the one before, with the same number. The program lets one count
+    const one: TopicEntry = { id: 'one', atMs: 100, writes: ['A'] }, two: TopicEntry = { id: 'two', atMs: 100, writes: ['A'] }, next: TopicEntry = { id: 'next', atMs: 101, writes: ['A'] }
+    const name = (last: TopicEntry | null, refused: boolean) => placeVote({ topic: 'A', last, held: [two, next, one], mayComeNext: e => refused && e === two ? false : { waitMs: 0 }, clock: { nowMs: 1_000, aheadMs: 5_000 }, sinceMs: () => 100, unknownMs: 2_000 }).entry?.id
+    expect(name(null, true)).toBe('one')
+    // It is passed over, or takes a place and changes nothing there
+    expect(name(one, true)).toBe('next')
+    expect([name(one, false), name(two, false)]).toEqual(['two', 'next'])
   })
   it('take a change of who may write first, but none that is dated too far ahead', () => {
     const at = (id: string, atMs: number, keys?: 1 | 2): TopicEntry => ({ id, atMs, writes: ['A', 'B'], ...keys === undefined ? {} : { changes: { A: keys } } })

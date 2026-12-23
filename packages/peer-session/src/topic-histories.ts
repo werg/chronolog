@@ -27,7 +27,11 @@ export interface TopicEntry {
   readonly atMs: number
   /** The topics it writes. What it only adds to has no place there. */
   readonly writes: readonly string[]
-  /** Where it changes who may write, and how strongly: 1 for a single key, 2 for two at once, enough helpers, or the end of a change that has waited. */
+  /**
+   * Where it changes who may write, and how strongly: 1 for a single key, 2 for two at once, enough
+   * helpers, or the end of a change that has waited. Switching a device off counts 2 also by a single
+   * key: whoever stole one could otherwise put its own change before that.
+   */
   readonly changes?: Readonly<Record<string, 1 | 2>>
 }
 
@@ -52,7 +56,12 @@ export const comesNext = (entry: TopicEntry, topic: string, last: TopicEntry | n
 
 const strength = (e: TopicEntry, topic: string): number => e.changes?.[topic] ?? 0
 
-/** From when on a signer may vote for `entry`. Its date has come, or it is a change and not too far ahead, or it stands right after `last`: else whatever follows a change would wait for that one's date. */
+/**
+ * From when on a signer may vote for `entry`. Its date has come, or it is a change and not too far
+ * ahead, or it stands right after `last`: else whatever follows a change would wait for that one's
+ * date. If it writes a second topic, it still waits there for its own date: right behind a change by
+ * two keys that is up to twice `aheadMs`, 10 s with 5.
+ */
 const dueMs = (entry: TopicEntry, topic: string, last: TopicEntry | null, clock: PlaceClock): number =>
   last !== null && entry.atMs <= last.atMs + 1 ? -Infinity : entry.atMs - strength(entry, topic) * clock.aheadMs
 
@@ -70,8 +79,8 @@ const goesFirst = (a: TopicEntry, b: TopicEntry, topic: string): boolean => {
  * would hold it up. It comes out the same for all who can say.
  * - `false`: it can't come there.
  * - `null`: what tells is missing here. Then it gets no vote, and the application asks for that.
- * - `waitMs`: it can. How long a voter holds it before naming it, so that an earlier one has time to
- *   come. Voters who differ in that are only slower.
+ * - `waitMs`: it can. How long past its date a voter waits before naming it, so that an earlier one has
+ *   time to come. Voters who differ in that are only slower.
  */
 export type MayComeNext = (entry: TopicEntry, topic: string) => { readonly waitMs: number } | false | null
 
@@ -83,7 +92,7 @@ export interface PlaceNaming {
   readonly clock: PlaceClock
   /** Since when this voter holds an entry. */
   readonly sinceMs: (id: string) => number
-  /** How long an entry the application can't judge keeps this voter from naming a later one. Then it goes past it, or anybody could stop a topic with one that nobody can judge. */
+  /** How long entries the application can't judge keep this voter from naming a later one, all of them together. Then it goes past them, or anybody could stop a topic with some that nobody can judge. */
   readonly unknownMs: number
 }
 
@@ -93,20 +102,30 @@ export interface PlaceNaming {
  */
 export function placeVote({ topic, last, held, mayComeNext, clock, sinceMs, unknownMs }: PlaceNaming): { readonly entry: TopicEntry | null; readonly againMs: number | null } {
   const { nowMs } = clock
-  let first: TopicEntry | null = null, known = true, fromMs = 0, dueNext = Infinity
+  // `first` of those the application can judge; the others may go before it
+  let first: TopicEntry | null = null, fromMs = 0, dueNext = Infinity
+  const judged: TopicEntry[] = [], unknown: TopicEntry[] = []
   for (const e of held) {
-    if (!comesNext(e, topic, last) || (first !== null && goesFirst(first, e, topic))) continue
+    if (!comesNext(e, topic, last)) continue
     const due = dueMs(e, topic, last, clock)
     if (due > nowMs) { dueNext = Math.min(dueNext, due); continue }
     const may = mayComeNext(e, topic)
-    if (may === false || (may === null && nowMs >= sinceMs(e.id) + unknownMs)) continue
+    if (may === false) continue
+    if (may === null) { unknown.push(e); continue }
+    judged.push(e)
+    if (first !== null && goesFirst(first, e, topic)) continue
     first = e
-    known = may !== null
-    fromMs = sinceMs(e.id) + (may === null ? unknownMs : may.waitMs)
+    // By its date and not by when it came: whoever sends one after another, each dated earlier, puts nothing off
+    fromMs = due + may.waitMs
   }
-  if (first !== null && known && nowMs >= fromMs) return { entry: first, againMs: null }
-  const againMs = first === null ? dueNext : Math.min(dueNext, fromMs)
-  return { entry: null, againMs: againMs === Infinity ? null : againMs }
+  if (first === null) return { entry: null, againMs: dueNext === Infinity ? null : dueNext }
+  // However many of the others come one after another, they hold up the place once, from when the first that can be judged was here
+  const ahead = first, before = unknown.filter(e => goesFirst(e, ahead, topic))
+  if (before.length > 0) {
+    const sinceFirst = judged.reduce((ms, e) => Math.min(ms, sinceMs(e.id)), Infinity)
+    fromMs = Math.max(fromMs, before.reduce((ms, e) => Math.max(ms, Math.min(sinceFirst, sinceMs(e.id)) + unknownMs), 0))
+  }
+  return nowMs >= fromMs ? { entry: first, againMs: null } : { entry: null, againMs: Math.min(dueNext, fromMs) }
 }
 
 function weightsFor(seg: SignerSegment, votes: PlaceVotes): ReadonlyMap<string, number> {
@@ -131,20 +150,28 @@ export function finalByVotes(policy: VotePolicy, seg: SignerSegment, votes: Plac
   return null
 }
 
+/** The entry that more than half of `votes` name, by weight, or null. What is final by votes already is this one, in any votes that leave out no more than may lie. */
+export function namedByMost(seg: SignerSegment, votes: PlaceVotes): string | null {
+  const weights = weightsFor(seg, votes), all = [...weights.values()].reduce((sum, w) => sum + w, 0)
+  for (const [id, weight] of weights) if (2 * weight > all) return id
+  return null
+}
+
 /**
  * What may be proposed for a place on which the signers did not agree, or null where `votes` do not
  * allow a proposal. They then settle it with a protocol that stands `L` liars of more than `3 L`
  * (Malachite), and a proposal of anything else is not valid. `votes` are those of just enough signers
  * to leave out no more than may lie. Whoever proposes hands on the entries they name (`entryOf`).
  *
- * - An entry with more than `(n - L) / 2` of these votes is the one. What is final by votes for
- *   anybody has more than that in every such set, so nothing else can be proposed, however late
+ * - An entry with more than half of these votes is the one. What is final by votes for
+ *   anybody has more than half in every such set, so nothing else can be proposed, however late
  *   messages are. Both steps together are Bosco (Song and van Renesse, 2008).
  * - Otherwise it is the one that goes first of those named that can come next and are in time. Were
  *   it the proposer's choice, one that lies could take a later entry and put the others out. Nobody
  *   can say while the application can't judge one of them.
  *
- * Each signer asks this with its own clock before it accepts a proposal, and again in the next round.
+ * Each signer asks this with its own clock before it accepts a proposal, and again in the next round:
+ * only by the first rule do all come to the same at once.
  * So a liar who names a change dated a year ahead puts nothing out, and one at the edge is in time for
  * all as soon as the slowest clock is there. The first rule asks no clock: an honest signer is among
  * more than half, and the entry may be final already.
@@ -162,19 +189,21 @@ export function placeProposal(input: {
   const { policy, segment: seg, votes, topic, last } = input, enough = segmentWeight(seg) - mayLie(policy, seg)
   const voted = seg.signers.flatMap((s, i) => votes.has(s) ? [voteWeight(seg, i)] : []), weight = voted.reduce((a, b) => a + b, 0)
   if (voted.length !== votes.size || weight < enough || weight - Math.min(...voted) >= enough) return null
+  const most = namedByMost(seg, votes)
   let first: TopicEntry | null = null
-  for (const [id, w] of weightsFor(seg, votes)) {
+  // One that more than half name is the one, whatever can't be judged beside it
+  for (const id of most === null ? weightsFor(seg, votes).keys() : [most]) {
     const entry = input.entryOf(id)
     if (entry === undefined) return null
     const may = comesNext(entry, topic, last) && input.mayComeNext(entry, topic)
     if (may === null) return null
-    if (2 * w > enough) return may === false ? null : entry
+    if (most !== null) return may === false ? null : entry
     if (may !== false && inTime(entry, topic, last, input.clock) && (first === null || goesFirst(entry, first, topic))) first = entry
   }
   return first
 }
 
-/** The history of a topic as far as it is final, from the state at the last closing on. `next` links an entry to the history before it, and `final` says what is final in the place after a history, by votes or settled. */
+/** The history of a topic as far as it is final, from the state at the last closing on. With the places before that closing, which the signed state counts, the number of `entries` says whose turn it is to propose for the next one (`VoteAgreements.open`). `next` links an entry to the history before it, and `final` says what is final in the place after a history, by votes or settled. */
 export function finalHistory(input: {
   readonly after: string
   readonly next: (after: string, id: string) => string
