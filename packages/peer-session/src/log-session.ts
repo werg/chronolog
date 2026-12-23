@@ -7143,7 +7143,7 @@ export class LogSession {
   /** Whether this device keeps a write of `domain` made now to itself for now: marked so, it can still move. */
   #writesUnsent(domain: string, { id: factId, head }: LogEntry): boolean {
     this.#unsent.set(factId, domain)
-    if (this.host === null || !this.#online || !this.#serviceAnswers || this.#heldBackTimes(domain).has(head.at!) return true
+    if (this.host === null || !this.#online || !this.#serviceAnswers || this.#heldBackTimes(domain).has(head.at!)) return true
     this.#unsent.delete(factId)
     return false
   }
