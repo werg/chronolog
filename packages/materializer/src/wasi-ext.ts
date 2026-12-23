@@ -182,14 +182,18 @@ export class ExtDescriptors<F extends FileDescription> {
    * not close-on-exec, so a process child gets them too.
    */
   readonly passed = new Set<number>()
-  constructor(readonly files: Map<number, F>, readonly net = new LocalNetwork(), readonly pid = 1, readonly ppid = 0) {}
+  constructor(readonly files: Map<number, F>, readonly net = new LocalNetwork(), readonly pid = 1, readonly ppid = 0,
+    /** The first number a new descriptor may have: 0 as POSIX has it, 4 in the other runs. */
+    readonly first = 4) {}
 
-  free(start = 4): number {
-    for (let fd = start; fd < MAX_FDS; fd++) if (!this.files.has(fd) && !this.handles.has(fd)) return fd
+  /** The lowest free number from `start` on. 3 is the root directory's, also when a program closed it: wasi-libc goes on using it. */
+  free(start = this.first): number {
+    for (let fd = start; fd < MAX_FDS; fd++) if (fd !== 3 && !this.files.has(fd) && !this.handles.has(fd)) return fd
     return -1
   }
 
   openSlot(nextFd: number): number {
+    if (this.first === 0) return this.free()
     const slot = this.free(nextFd)
     return slot < 0 && nextFd > 4 ? this.free() : slot
   }
@@ -219,7 +223,7 @@ export class ExtDescriptors<F extends FileDescription> {
 
   /** The same table for the same process, without references of its own: it stands in for this one (`WasiExt.attempt`). */
   clone(): ExtDescriptors<F> {
-    const same = new ExtDescriptors(new Map(this.files), this.net, this.pid, this.ppid)
+    const same = new ExtDescriptors(new Map(this.files), this.net, this.pid, this.ppid, this.first)
     for (const [fd, id] of this.handles) same.handles.set(fd, id)
     for (const fd of this.nonblock) same.nonblock.add(fd)
     for (const fd of this.passed) same.passed.add(fd)
@@ -239,7 +243,7 @@ export class ExtDescriptors<F extends FileDescription> {
   }
 
   inherit(pid = 0): ExtDescriptors<F> {
-    const child = new ExtDescriptors(new Map(this.files), this.net, pid, this.pid)
+    const child = new ExtDescriptors(new Map(this.files), this.net, pid, this.pid, this.first)
     for (const [fd, id] of this.handles) {
       this.net.endpoints.get(id)!.refs++
       child.handles.set(fd, id)

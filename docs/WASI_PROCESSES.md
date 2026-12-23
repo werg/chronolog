@@ -520,6 +520,17 @@ there `fork`, `path_chmod` and `fd_chmod` answer `ENOSYS`.
   them than for its own.
 - **Commands as files.** `/bin` and `/usr/bin` hold the run's commands as read-only executable files,
   so a `PATH` search and `test -x` find them. Spawning `/bin/<name>` is spawning `/pkg/<name>`.
+- **`/nix`.** A directory like `/tmp`: what a run writes there is its own and gone when it ends. The
+  results of Nix derivations name each other by paths in `/nix/store`, so a run that builds one can
+  put them where they belong.
+- **Symbolic links.** `path_symlink` makes one in `/tmp`, `/nix` or on the drive, where it is staged as
+  the `symlink` command. Every call follows them on the way to a name, and at the name itself unless
+  it asks not to; `..` after a link is what is above where it leads. More than 40 for one path are
+  `ELOOP`. (Without the field `path_symlink` is `ENOSYS`, and a drive's link is not followed.)
+- **`/dev/fd/<n>`**, `/dev/stdin`, `/dev/stdout` and `/dev/stderr` open the process's own descriptor again,
+  pipes included, as a shell's `<(command)` needs.
+- **Descriptor numbers.** A new descriptor gets the lowest number that is free, as POSIX has it. 3 stays the
+  root directory's, also when a program closed it. In the other runs `path_open` counts upwards.
 - **Hard links.** `path_link` is `ENOTSUP`. A drive keeps a file under its path, so a second name
   would be a second file, and a write to one would not show in the other. Git then renames, and an
   archiver has to copy. (Without the field it is `ENOSYS`.)

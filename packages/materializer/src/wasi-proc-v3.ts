@@ -215,6 +215,8 @@ const ERRNO_FBIG = 22
 const ERRNO_ILSEQ = 25
 const ERRNO_INVAL = 28
 const ERRNO_ISDIR = 31
+const ERRNO_LOOP = 32
+const ERRNO_NAMETOOLONG = 37
 const ERRNO_NOENT = 44
 const ERRNO_NOEXEC = 45
 const ERRNO_NOMEM = 48
@@ -230,6 +232,9 @@ const ERRNO_XDEV = 75
 const DEVICE_INODES: Readonly<Record<string, number>> = { chronolog: 27, full: 21, null: 22, stderr: 23, stdin: 24, stdout: 25, zero: 26 }
 const DEVICE_NAMES = Object.keys(DEVICE_INODES).sort()
 const STDIO_DEVICE_FDS = new Map([['/dev/stdin', 0], ['/dev/stdout', 1], ['/dev/stderr', 2]])
+/** The descriptor `/dev/fd/<n>` or a standard stream's name stands for, else undefined. */
+const namedDescriptor = (path: string): number | undefined =>
+  STDIO_DEVICE_FDS.get(path) ?? (/^\/dev\/fd\/(?:0|[1-9][0-9]{0,4})$/u.test(path) ? Number(path.slice(8)) : undefined)
 
 const FILETYPE_CHARACTER_DEVICE = 2
 const FILETYPE_DIRECTORY = 3
@@ -977,6 +982,9 @@ interface OverlayNode {
  */
 const modeOf = (node: OverlayNode): number => node.unset === true && node.file !== undefined && isProgramModule(node.file) ? 0o755 : node.mode
 
+/** Links followed for one path, and the longest a link's target may be: Linux's. */
+const MAX_LINKS = 40, MAX_LINK_TARGET = 4095
+
 const normPath = (raw: string): string | null => normalizePosixPath(raw)
 
 function parentOf(p: string): string {
@@ -1055,7 +1063,8 @@ export class DemandVfs {
     this.#timeMs = options.timeMs
     this.#onMissing = options.onMissing
     this.#store = { cas: options.cas, partition: options.partition, onMissingCas: options.onMissing }
-    this.tmpNodes.set('/', { kind: 'dir', ino: 2, mode: 0o777, updatedAtMs: options.timeMs })
+    this.tmpNodes.set('/tmp', { kind: 'dir', ino: 2, mode: 0o777, updatedAtMs: options.timeMs })
+    if (this.#posix) this.tmpNodes.set('/nix', { kind: 'dir', ino: 23, mode: 0o755, updatedAtMs: options.timeMs })
   }
 
   #prollyGet(vfsPath: string): VfsEntry | null {
@@ -1147,7 +1156,7 @@ export class DemandVfs {
     const s = this.#split(rawPath)
     if (s === null) return ERRNO_INVAL
     if (this.stat(rawPath) === null) return ERRNO_NOENT
-    if ((s.ns !== 'tmp' && s.ns !== 'mnt') || s.sub === '/') return ERRNO_ROFS
+    if ((s.ns !== 'tmp' && s.ns !== 'mnt') || this.#isPlace(s.ns, s.sub)) return ERRNO_ROFS
     if (mtimeNs === undefined) this.#ticks++
     const time = mtimeNs ?? this.nowNs()
     const node = (s.ns === 'tmp' ? this.tmpNodes : this.mntOverlay).get(s.sub)
@@ -1208,6 +1217,16 @@ export class DemandVfs {
     await this.#chronologFs?.flushWrites(blobs)
   }
 
+  /** The path to what the run writes at `sub`: the drive's are kept without `/mnt`. */
+  #full(ns: 'tmp' | 'mnt', sub: string): string {
+    return ns === 'tmp' ? sub : sub === '/' ? '/mnt' : `/mnt${sub}`
+  }
+
+  /** Whether it is a place itself: `/tmp`, `/nix` or `/mnt`. */
+  #isPlace(ns: 'tmp' | 'mnt', sub: string): boolean {
+    return ns === 'tmp' ? parentOf(sub) === '/' : sub === '/'
+  }
+
   #split(rawPath: string): { readonly ns: 'root' | 'mnt' | 'pkg' | 'bin' | 'usr' | 'tmp' | 'dev' | 'chronolog'; readonly sub: string } | null {
     const p = normPath(rawPath)
     if (p === null) return null
@@ -1224,8 +1243,8 @@ export class DemandVfs {
     }
     if (p === '/dev') return { ns: 'dev', sub: '/' }
     if (p.startsWith('/dev/')) return { ns: 'dev', sub: p.slice(4) }
-    if (p === '/tmp') return { ns: 'tmp', sub: '/' }
-    if (p.startsWith('/tmp/')) return { ns: 'tmp', sub: p.slice(4) }
+    if (p === '/tmp' || p.startsWith('/tmp/')) return { ns: 'tmp', sub: p }
+    if (this.#posix && (p === '/nix' || p.startsWith('/nix/'))) return { ns: 'tmp', sub: p }
     if (this.#chronologFs !== null && ChronologFs.split(p) !== null) return { ns: 'chronolog', sub: p }
     return null
   }
@@ -1285,6 +1304,7 @@ export class DemandVfs {
         ...(this.#posix ? [{ name: 'bin', kind: 'dir' as const, ino: 22 }] : []),
         { name: 'dev', kind: 'dir', ino: 20 },
         { name: 'mnt', kind: 'dir', ino: 1 },
+        ...(this.#posix ? [{ name: 'nix', kind: 'dir' as const, ino: 23 }] : []),
         { name: 'pkg', kind: 'dir', ino: 3 },
         { name: 'tmp', kind: 'dir', ino: 2 },
         ...(this.#posix ? [{ name: 'usr', kind: 'dir' as const, ino: 21 }] : []),
@@ -1300,7 +1320,7 @@ export class DemandVfs {
     if (s.ns === 'tmp') {
       const dir = this.tmpNodes.get(s.sub)
       if (dir === undefined || dir.kind !== 'dir') return null
-      const prefix = s.sub === '/' ? '/' : `${s.sub}/`
+      const prefix = `${s.sub}/`
       const out: { name: string; kind: 'file' | 'dir' | 'symlink'; ino: number }[] = []
       for (const [p, n] of this.tmpNodes.entries()) {
         if (p !== s.sub && p.startsWith(prefix) && !p.slice(prefix.length).includes('/')) {
@@ -1344,9 +1364,7 @@ export class DemandVfs {
     if (s === null) return ERRNO_INVAL
     if (s.ns === 'chronolog') return !this.room(NODE_BYTES + file.byteLength) ? ERRNO_NOSPC : this.#chronologFs?.writeFile(s.sub, file.bytes(), mode) ?? ERRNO_ROFS
     if (s.ns !== 'tmp' && s.ns !== 'mnt') return ERRNO_ROFS
-    const parent = parentOf(s.sub)
-    const parentFull = `/${s.ns}${parent === '/' ? '' : parent}`
-    const pst = this.stat(parentFull)
+    const pst = this.stat(this.#full(s.ns, parentOf(s.sub)))
     if (pst === null) return ERRNO_NOENT
     if (pst.kind !== 'dir') return ERRNO_NOTDIR
     const cur = this.stat(rawPath)
@@ -1371,10 +1389,8 @@ export class DemandVfs {
     if (s === null) return ERRNO_INVAL
     if (s.ns === 'chronolog') return this.#chronologFs?.mkdir(s.sub) ?? ERRNO_ROFS
     if (s.ns !== 'tmp' && s.ns !== 'mnt') return ERRNO_ROFS
-    if (s.sub === '/') return ERRNO_EXIST
     if (this.stat(rawPath) !== null) return ERRNO_EXIST
-    const parent = parentOf(s.sub)
-    const pst = this.stat(`/${s.ns}${parent === '/' ? '' : parent}`)
+    const pst = this.stat(this.#full(s.ns, parentOf(s.sub)))
     if (pst === null) return ERRNO_NOENT
     if (pst.kind !== 'dir') return ERRNO_NOTDIR
     if (!this.room(NODE_BYTES + 2 * s.sub.length)) return ERRNO_NOSPC
@@ -1387,12 +1403,53 @@ export class DemandVfs {
     return ERRNO_SUCCESS
   }
 
+  /** Make a symbolic link in `/tmp`, `/nix` or on the drive (`posix-processes-v1`). */
+  symlink(target: string, rawPath: string): number {
+    const s = this.#split(rawPath)
+    if (s === null) return ERRNO_INVAL
+    if (s.ns !== 'tmp' && s.ns !== 'mnt') return ERRNO_ROFS
+    if (this.stat(rawPath) !== null) return ERRNO_EXIST
+    const pst = this.stat(this.#full(s.ns, parentOf(s.sub)))
+    if (pst === null) return ERRNO_NOENT
+    if (pst.kind !== 'dir') return ERRNO_NOTDIR
+    if (!this.room(NODE_BYTES + 2 * (s.sub.length + target.length))) return ERRNO_NOSPC
+    const map = s.ns === 'tmp' ? this.tmpNodes : this.mntOverlay
+    map.set(s.sub, { kind: 'symlink', ino: this.#nextIno++, mode: 0o777, target, updatedAtMs: this.#timeMs, ...this.#touched(s.ns, s.sub), ...(s.ns === 'mnt' ? { phase: this.#phase } : {}) })
+    if (s.ns === 'mnt') this.mntDeleted.delete(s.sub)
+    return ERRNO_SUCCESS
+  }
+
+  /**
+   * Where `path` leads through symbolic links (`posix-processes-v1`), the last name's own only with
+   * `follow`. An entry that is there has no link above it, so only a missing one has its folders
+   * looked at. A number is the errno: a link that leads in a circle.
+   */
+  resolve(path: string, follow: boolean): string | number {
+    if (!this.#posix) return path
+    let at = path
+    for (let links = 0; links <= MAX_LINKS; links++) {
+      let link = at
+      let st = this.stat(link)
+      if (st !== null && (st.kind !== 'symlink' || !follow)) return at
+      while (st === null && link !== '/') {
+        link = parentOf(link)
+        st = this.stat(link)
+      }
+      if (st?.kind !== 'symlink') return at
+      const target = st.target ?? ''
+      const next = normPath(`${target.startsWith('/') ? '' : parentOf(link)}/${target}${at.slice(link.length)}`)
+      if (next === null) return ERRNO_NOENT
+      at = next
+    }
+    return ERRNO_LOOP
+  }
+
   unlink(rawPath: string, requireDir: boolean): number {
     const s = this.#split(rawPath)
     if (s === null) return ERRNO_INVAL
     if (s.ns === 'chronolog') return requireDir ? (this.#chronologFs?.rmdir(s.sub) ?? ERRNO_ROFS) : (this.#chronologFs?.unlink(s.sub) ?? ERRNO_ROFS)
     if (s.ns !== 'tmp' && s.ns !== 'mnt') return ERRNO_ROFS
-    if (s.sub === '/') return ERRNO_ACCES
+    if (this.#isPlace(s.ns, s.sub)) return ERRNO_ACCES
     const cur = this.stat(rawPath)
     if (cur === null) return ERRNO_NOENT
     if (requireDir && cur.kind !== 'dir') return ERRNO_NOTDIR
@@ -1425,10 +1482,9 @@ export class DemandVfs {
     const to = this.#split(toRaw)
     if (from === null || to === null) return ERRNO_INVAL
     if (from.ns === 'chronolog' && to.ns === 'chronolog') return this.#chronologFs?.rename(from.sub, to.sub) ?? ERRNO_ROFS
-    const writable = (ns: string) => ns === 'tmp' || ns === 'mnt'
-    if (from.ns !== to.ns) return writable(from.ns) && writable(to.ns) ? ERRNO_XDEV : ERRNO_ROFS
-    if (!writable(from.ns)) return ERRNO_ROFS
-    if (from.sub === '/' || to.sub === '/') return ERRNO_ACCES
+    if ((from.ns !== 'tmp' && from.ns !== 'mnt') || (to.ns !== 'tmp' && to.ns !== 'mnt')) return ERRNO_ROFS
+    if (from.ns !== to.ns) return ERRNO_XDEV
+    if (this.#isPlace(from.ns, from.sub) || this.#isPlace(to.ns, to.sub)) return ERRNO_ACCES
     const st = this.stat(fromRaw)
     if (st === null) return ERRNO_NOENT
     if (from.sub === to.sub) return ERRNO_SUCCESS
@@ -1438,20 +1494,24 @@ export class DemandVfs {
       if (dst !== null && dst.kind !== 'dir') return ERRNO_NOTDIR
       if (to.sub.startsWith(from.sub + '/')) return ERRNO_INVAL
       if (dst !== null && (this.readdir(toRaw)?.length ?? 0) > 0) return ERRNO_NOTEMPTY
-    } else if (st.kind !== 'file') {
+    } else if (st.kind !== 'file' && !(this.#posix && st.kind === 'symlink')) {
       return ERRNO_NOSYS
     } else if (dst?.kind === 'dir') {
       return ERRNO_ISDIR
     }
     if (dst === null) {
-      const parent = parentOf(to.sub)
-      const pst = this.stat(`/${to.ns}${parent === '/' ? '' : parent}`)
+      const pst = this.stat(this.#full(to.ns, parentOf(to.sub)))
       if (pst === null) return ERRNO_NOENT
       if (pst.kind !== 'dir') return ERRNO_NOTDIR
     }
     if (st.kind === 'dir' && from.ns === 'tmp') {
       moveKeys(this.tmpNodes, from.sub, to.sub)
       return ERRNO_SUCCESS
+    }
+    if (st.kind === 'symlink') {
+      if (dst !== null) this.unlink(toRaw, false)
+      const rc = this.symlink(st.target ?? '', toRaw)
+      return rc === ERRNO_SUCCESS ? this.unlink(fromRaw, false) : rc
     }
     const node = from.ns === 'mnt' ? this.mntOverlay.get(from.sub) : undefined
     const phaseOwns = node?.phase === this.#phase || this.#phaseDeleted.has(from.sub)
@@ -1506,7 +1566,9 @@ export class DemandVfs {
   #phaseCommands(blobs: StagedContent[], byReference = false): DriveCommand[] {
     const cmds: DriveCommand[] = []
     for (const p of [...this.#phaseDeleted].sort((a, b) => b.length - a.length || (a < b ? -1 : 1))) {
-      if (this.mntOverlay.has(p)) continue
+      // What replaces it is written over it; a link is not written over a directory
+      const written = this.mntOverlay.get(p)
+      if (written !== undefined && written.kind !== 'symlink') continue
       // Whether the run deletes a path depends on the drive: a committed lookup is recorded.
       if (!this.#atPhaseStart(p)) continue
       cmds.push({ command: 'delete', arguments: { path: p } })
@@ -2202,7 +2264,7 @@ function runSingleWasmInstance(
     [2, { kind: 'stderr', path: '/dev/stderr', writable: true, append: true, offset: 0, data: new Uint8Array(0) }],
     [3, { kind: 'preopen', path: '/', writable: true, append: false, offset: 0, data: new Uint8Array(0) }],
   ])
-  const table = invocation.inherited ?? new ExtDescriptors(fds)
+  const table = invocation.inherited ?? new ExtDescriptors(fds, undefined, undefined, undefined, shared.descriptor.processes === WASI_PROC_V3_PROCESSES_V1 ? 0 : undefined)
   let nextFd = forked?.nextFd ?? 4
 
   const runtime: { memory?: WebAssembly.Memory; fuelGlobal?: WebAssembly.Global; depthGlobal?: WebAssembly.Global } = {}
@@ -2258,12 +2320,24 @@ function runSingleWasmInstance(
     return bytes.byteLength
   }
 
-  const resolveRel = (dirFd: number, relPtr: number, relLen: number): string | null => {
+  /** The path a call names, through the links on its way, the last name's own only with `follow`; or the errno. */
+  const resolveRel = (dirFd: number, relPtr: number, relLen: number, follow = true): string | number => {
     const base = fds.get(dirFd)
-    if (base === undefined || (base.kind !== 'preopen' && base.kind !== 'dir')) return null
+    if (base === undefined || (base.kind !== 'preopen' && base.kind !== 'dir')) return ERRNO_INVAL
     const rel = readStr(relPtr, relLen)
-    const combined = rel.startsWith('/') ? rel : (base.path === '/' ? `/${rel}` : `${base.path}/${rel}`)
-    return normPath(combined)
+    return resolvePath(rel.startsWith('/') ? rel : (base.path === '/' ? `/${rel}` : `${base.path}/${rel}`), follow)
+  }
+  const resolvePath = (path: string, follow: boolean): string | number => {
+    const parts = posixProcesses ? path.split('/') : []
+    // What is above a link is above where it leads
+    for (let up = parts.indexOf('..'); up > 0; up = parts.indexOf('..')) {
+      const above = resolvePath(parts.slice(0, up).join('/') || '/', true)
+      if (typeof above === 'number') return above
+      parts.splice(0, up + 1, ...parentOf(above).split('/').filter((part, i) => i === 0 || part !== ''))
+      path = parts.join('/')
+    }
+    const plain = normPath(path)
+    return plain === null ? ERRNO_INVAL : shared.vfs.resolve(plain, follow)
   }
 
   const writeFilestat = (bufPtr: number, st: NonNullable<ReturnType<DemandVfs['stat']>>) => {
@@ -2375,8 +2449,10 @@ function runSingleWasmInstance(
     write(file, offset, bytes) {
       return changeFile(file, Math.max(fdSize(file), offset + bytes.length), offset, bytes.length, bytes.length, content => { content.write(offset, bytes) })
     },
-    spawn(path, args, inherited, options) {
+    spawn(named, args, inherited, options) {
       if (!mayStart()) return 6
+      const path = readable(() => shared.vfs.resolve(named, true))
+      if (typeof path === 'number') return path
       const name = packageCommand(posixProcesses ? path.replace(/^(?:\/usr)?\/bin\//u, '/pkg/') : path)
       if (name !== null && !Object.hasOwn(shared.packages, name)) return ERRNO_NOENT
       const child = name !== null ? childProgram(shared.packages[name]!, name) ?? ERRNO_NOEXEC : readable(() => fileProgram(path))
@@ -2419,10 +2495,12 @@ function runSingleWasmInstance(
     writeFilestat(outPtr, st)
     return ERRNO_SUCCESS
   }
-  const pathStat = (dirFd: number, _flags: number, pathPtr: number, pathLen: number, outPtr: number, extended = false) => {
+  const pathStat = (dirFd: number, flags: number, pathPtr: number, pathLen: number, outPtr: number, extended = false) => {
     chargeHost(pathLen >>> 0)
-    const full = resolveRel(dirFd, pathPtr, pathLen)
-    if (full === null) return ERRNO_INVAL
+    const full = resolveRel(dirFd, pathPtr, pathLen, (flags & 1) !== 0)
+    if (typeof full === 'number') return full
+    const own = posixProcesses ? namedDescriptor(full) : undefined
+    if (own !== undefined) return fds.has(own) || table.handles.has(own) ? fdStat(own, outPtr, extended) : ERRNO_NOENT
     const st = shared.vfs.stat(full)
     if (st === null) return ERRNO_NOENT
     if (extended) writePosixMode(dv(), outPtr, st)
@@ -2441,7 +2519,7 @@ function runSingleWasmInstance(
       if (!posixProcesses) return ERRNO_NOSYS
       if ((mode >>> 0) > 0o777) return ERRNO_INVAL
       const full = resolveRel(dirFd, pathPtr, pathLen)
-      return full === null ? ERRNO_INVAL : shared.vfs.chmod(full, mode)
+      return typeof full === 'number' ? full : shared.vfs.chmod(full, mode)
     },
     fd_chmod: (fd: number, mode: number) => {
       chargeHost()
@@ -2704,12 +2782,20 @@ function runSingleWasmInstance(
     fd_sync: (fd: number) => flushControl(fds.get(fd)),
     fd_datasync: (fd: number) => flushControl(fds.get(fd)),
     fd_advise: () => ERRNO_SUCCESS,
-    path_open: (dirFd: number, _dirFlags: number, pathPtr: number, pathLen: number, oflags: number, rightsBase: bigint, _rightsInh: bigint, fdflags: number, outFdPtr: number) => {
+    path_open: (dirFd: number, lookup: number, pathPtr: number, pathLen: number, oflags: number, rightsBase: bigint, _rightsInh: bigint, fdflags: number, outFdPtr: number) => {
       chargeHost(pathLen >>> 0)
-      const full = resolveRel(dirFd, pathPtr, pathLen)
-      if (full === null) return ERRNO_INVAL
+      const exclusive = (oflags & 5) === 5
+      const full = resolveRel(dirFd, pathPtr, pathLen, (lookup & 1) !== 0 && !exclusive)
+      if (typeof full === 'number') return full
       const fd = table.openSlot(nextFd)
       if (fd < 0) return 33
+      const own = posixProcesses ? namedDescriptor(full) : undefined
+      if (own !== undefined) {
+        if (table.dup2(own, fd) !== ERRNO_SUCCESS) return ERRNO_NOENT
+        nextFd = fd + 1
+        dv().setUint32(outFdPtr >>> 0, fd, true)
+        return ERRNO_SUCCESS
+      }
       const creat = (oflags & 1) !== 0
       const wantDir = (oflags & 2) !== 0
       const excl = (oflags & 4) !== 0
@@ -2738,6 +2824,7 @@ function runSingleWasmInstance(
         st = shared.vfs.stat(full)
       }
       if (st === null) return ERRNO_NOENT
+      if (posixProcesses && st.kind === 'symlink') return ERRNO_LOOP
       if (wantDir && st.kind !== 'dir') return ERRNO_NOTDIR
       if (st.kind === 'dir') {
         nextFd = fd + 1
@@ -2771,24 +2858,25 @@ function runSingleWasmInstance(
     path_filestat_get: pathStat,
     path_create_directory: (dirFd: number, pathPtr: number, pathLen: number) => {
       chargeHost(pathLen >>> 0)
-      const full = resolveRel(dirFd, pathPtr, pathLen)
-      return full === null ? ERRNO_INVAL : shared.vfs.mkdir(full)
+      const full = resolveRel(dirFd, pathPtr, pathLen, false)
+      return typeof full === 'number' ? full : shared.vfs.mkdir(full)
     },
     path_remove_directory: (dirFd: number, pathPtr: number, pathLen: number) => {
       chargeHost(pathLen >>> 0)
-      const full = resolveRel(dirFd, pathPtr, pathLen)
-      return full === null ? ERRNO_INVAL : shared.vfs.unlink(full, true)
+      const full = resolveRel(dirFd, pathPtr, pathLen, false)
+      return typeof full === 'number' ? full : shared.vfs.unlink(full, true)
     },
     path_unlink_file: (dirFd: number, pathPtr: number, pathLen: number) => {
       chargeHost(pathLen >>> 0)
-      const full = resolveRel(dirFd, pathPtr, pathLen)
-      return full === null ? ERRNO_INVAL : shared.vfs.unlink(full, false)
+      const full = resolveRel(dirFd, pathPtr, pathLen, false)
+      return typeof full === 'number' ? full : shared.vfs.unlink(full, false)
     },
     path_rename: (oldFd: number, oldPtr: number, oldLen: number, newFd: number, newPtr: number, newLen: number) => {
       chargeHost((oldLen >>> 0) + (newLen >>> 0))
-      const from = resolveRel(oldFd, oldPtr, oldLen)
-      const to = resolveRel(newFd, newPtr, newLen)
-      if (from === null || to === null) return ERRNO_INVAL
+      const from = resolveRel(oldFd, oldPtr, oldLen, false)
+      const to = resolveRel(newFd, newPtr, newLen, false)
+      if (typeof from === 'number') return from
+      if (typeof to === 'number') return to
       const rc = shared.vfs.rename(from, to)
       // This invocation's descriptors of what moved go with it
       if (rc === ERRNO_SUCCESS) for (const entry of fds.values()) entry.path = movedPath(entry.path, from, to) ?? entry.path
@@ -2796,8 +2884,8 @@ function runSingleWasmInstance(
     },
     path_readlink: (dirFd: number, pathPtr: number, pathLen: number, bufPtr: number, bufLen: number, outPtr: number) => {
       chargeHost(pathLen >>> 0)
-      const full = resolveRel(dirFd, pathPtr, pathLen)
-      if (full === null) return ERRNO_INVAL
+      const full = resolveRel(dirFd, pathPtr, pathLen, false)
+      if (typeof full === 'number') return full
       const st = shared.vfs.stat(full)
       if (st === null) return ERRNO_NOENT
       if (st.kind !== 'symlink' || st.target === undefined) return ERRNO_INVAL
@@ -2807,16 +2895,23 @@ function runSingleWasmInstance(
       dv().setUint32(outPtr >>> 0, n, true)
       return ERRNO_SUCCESS
     },
-    path_symlink: () => ERRNO_NOSYS,
+    path_symlink: (targetPtr: number, targetLen: number, dirFd: number, pathPtr: number, pathLen: number) => {
+      chargeHost((targetLen >>> 0) + (pathLen >>> 0))
+      if (!posixProcesses) return ERRNO_NOSYS
+      const target = readStr(targetPtr, targetLen)
+      if (target === '' || target.length > MAX_LINK_TARGET) return target === '' ? ERRNO_NOENT : ERRNO_NAMETOOLONG
+      const full = resolveRel(dirFd, pathPtr, pathLen, false)
+      return typeof full === 'number' ? full : shared.vfs.symlink(target, full)
+    },
     // A file is its path, on the drive as in /tmp: two names for one file would be two files, and a
     // write to one would not show in the other
     path_link: () => posixProcesses ? ERRNO_NOTSUP : ERRNO_NOSYS,
     // Without `posix-processes-v1` these change nothing, and always answered success.
-    path_filestat_set_times: (dirFd: number, _lookup: number, pathPtr: number, pathLen: number, _atim: bigint, mtim: bigint, flags: number) => {
+    path_filestat_set_times: (dirFd: number, lookup: number, pathPtr: number, pathLen: number, _atim: bigint, mtim: bigint, flags: number) => {
       if (!posixProcesses) return ERRNO_SUCCESS
       chargeHost(pathLen >>> 0)
-      const full = resolveRel(dirFd, pathPtr, pathLen)
-      return full === null ? ERRNO_INVAL : setTime(full, mtim, flags)
+      const full = resolveRel(dirFd, pathPtr, pathLen, (lookup & 1) !== 0)
+      return typeof full === 'number' ? full : setTime(full, mtim, flags)
     },
     fd_filestat_set_times: (fd: number, _atim: bigint, mtim: bigint, flags: number) => {
       if (!posixProcesses) return ERRNO_SUCCESS
@@ -3171,7 +3266,9 @@ function runSingleWasmInstance(
   runtime.depthGlobal.value = 0
   if (mod.dynamic) {
     const linker = new DynamicLinker({
-      readFile: path => {
+      readFile: named => {
+        const path = shared.vfs.resolve(named, true)
+        if (typeof path === 'number') return null
         const st = shared.vfs.stat(path)
         if (st === null || st.kind !== 'file') return null
         if (st.size > WASM_ENGINE_LIMITS.module_size) throw new DynamicLinkError(`${path}: file too large`)
@@ -3600,7 +3697,7 @@ async function runWasiProcV3(options: ExecuteWasiProcV3Options, builds: RunBuild
           const commands = vfs.stagedVfsCommands(drive)
           await vfs.flushChronologWrites(blobs)
           const reads = readsSoFar(vfs, shared)
-          const cwdFile = vfs.tmpNodes.get('/.chronolog_cwd')?.file
+          const cwdFile = vfs.tmpNodes.get('/tmp/.chronolog_cwd')?.file
           // A path is short (PATH_MAX)
           const rawCwd = cwdFile !== undefined && cwdFile.byteLength <= 4096 ? (recordedText(cwdFile.bytes()) ?? '').trim() : ''
           const finalCwd = rawCwd.startsWith('/') ? (normPath(rawCwd) ?? undefined) : undefined
