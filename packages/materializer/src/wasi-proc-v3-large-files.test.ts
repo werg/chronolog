@@ -129,8 +129,10 @@ describe('large drive files in wasi-proc-v3 runs', () => {
     expect(many.output, 'commands over the output limit refuse the run').toEqual({ rejected: 'wasi:output_too_large' })
   }, 120_000)
 
-  it('refuses a write over the memory ceiling', async () => {
-    const ceiling = await machine({ files: { '/full.txt': text(4 * 1024 * 1024) } }, 4 * 1024 * 1024)
+  it('refuses a write over the memory ceiling, which counts what a run writes and all of a file in a blob', async () => {
+    const full = text(4 * 1024 * 1024)
+    const ceiling = await machine({ files: { '/pages.txt': full }, refs: { '/full.txt': full } }, 4 * 1024 * 1024)
+    expect((await ceiling.run('append', '/mnt/pages.txt', 'x')).output).toMatchObject({ exitCode: 0, commands: [{ command: 'writeFile' }] })
     const grown = await ceiling.run('append', '/mnt/full.txt', 'x')
     expect(grown.output.exitCode).not.toBe(0)
     expect(grown.output.stderr).toMatch(/too large/iu)

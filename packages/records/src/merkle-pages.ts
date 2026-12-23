@@ -227,6 +227,14 @@ function parseManifest(bytes: Uint8Array, expectedPageSize?: MerklePageSize): Ro
   }
 }
 
+const zeroPages = new Map<number, Uint8Array>()
+/** The one page of zeros of a size that every reader of a hole gets: never written to. */
+function zeroPage(size: number): Uint8Array {
+  let page = zeroPages.get(size)
+  if (page === undefined) zeroPages.set(size, page = new Uint8Array(size))
+  return page
+}
+
 function isZeroPage(page: Uint8Array): boolean {
   for (let i = 0; i < page.length; i++) if (page[i] !== 0) return false
   return true
@@ -491,17 +499,10 @@ export class MerklePageFile {
       currentHash = hex === ZERO_HASH ? null : hex
       depth--
     }
-    let page: Uint8Array
-    if (currentHash === null) {
-      page = new Uint8Array(this.#pageSize)
-    } else {
-      const fallback = this.#readLeaf?.(currentHash) ?? null
-      const leafBytes = fallback ?? this.#getNode(currentHash, parentHash).bytes
-      if (leafBytes.byteLength !== this.#pageSize) {
-        throw new CasContentInvalidError('MERKLE_PAGE_LEAF_CORRUPT')
-      }
-      page = leafBytes
-    }
+    // A hole takes no room here either: callers copy a page before they change it
+    if (currentHash === null) return zeroPage(this.#pageSize)
+    const page = this.#readLeaf?.(currentHash) ?? this.#getNode(currentHash, parentHash).bytes
+    if (page.byteLength !== this.#pageSize) throw new CasContentInvalidError('MERKLE_PAGE_LEAF_CORRUPT')
     this.#cacheCleanPage(pageIndex, page)
     return page
   }

@@ -5,6 +5,7 @@ import {
   CasContentInvalidError, casRef, computeBlobDagHash, decodeTreeNode, MerklePageFile, openBlobDagSync, parseCasRef, tryDecodePackageNode,
   type BlobDagReader, type CasPartition, type ContentAddressedStore, type MerklePageSize,
 } from '@chronolog/records'
+import { PagedFile, type PagedFileStore, type StagedContent, type StagedFile, type StoredContent, type StoredFile } from './paged-file.js'
 import { MissingContentNodesError, MissingContentTreeError, type MissingDependencyError } from './sandbox-errors.js'
 
 const CAS_REF_RE = /^cas:sha256-[0-9a-f]{64}$/u
@@ -40,6 +41,11 @@ export interface DriveTree { readonly path: string; readonly files: [string, str
 const MAX_DRIVE_FILE_LIST_BYTES = 4 * 1024 * 1024
 const byFirst = (a: readonly [string, ...unknown[]], b: readonly [string, ...unknown[]]): number => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0)
 
+/** Add what the store may not hold of `file` to `contents`. */
+export function keepContent(contents: StagedContent[], { content }: StagedFile): void {
+  if (content.length > 0 || content instanceof Uint8Array) contents.push(content)
+}
+
 /**
  * The commands that write a run's files (drive paths, sorted): inline (`writeFile { base64 }`)
  * while they fit DRIVE_INLINE_WRITE_BYTES, the rest by reference, their blobs pushed to `blobs`.
@@ -47,37 +53,39 @@ const byFirst = (a: readonly [string, ...unknown[]], b: readonly [string, ...unk
  * one `writeTree` of the deepest directory above them all, so a run that writes a thousand files
  * stages one command; a lone file, or one of another mode, as `writeFile { casRef }`.
  * With `inlineBytes` 0 every file goes by reference.
+ * A file stored in pages goes as them, holes and all (`writeFile { pageRoot }`).
  */
 export function stageDriveFiles(
-  files: readonly (readonly [string, Uint8Array, number])[], scopes: readonly string[] | undefined, blobs: Uint8Array[], inlineBytes = DRIVE_INLINE_WRITE_BYTES,
+  contents: readonly (readonly [string, PagedFile, number])[], scopes: readonly string[] | undefined, blobs: StagedContent[], inlineBytes = DRIVE_INLINE_WRITE_BYTES,
 ): { readonly trees: DriveTree[]; readonly writes: DriveCommand[] } {
   const writes: DriveCommand[] = []
-  const groups = new Map<string, (readonly [string, Uint8Array, number])[]>()
+  const groups = new Map<string, [string, string, number][]>()
   let inline = 0
-  for (const file of files) {
-    const [path, bytes, mode] = file
-    if (inlineBytes > 0 && inline + bytes.byteLength <= inlineBytes) {
-      inline += bytes.byteLength
-      writes.push({ command: 'writeFile', arguments: { path, base64: bytesToBase64(bytes), mode } })
+  for (const [path, content, mode] of contents) {
+    const size = content.byteLength
+    if (inlineBytes > 0 && inline + size <= inlineBytes) {
+      inline += size
+      writes.push({ command: 'writeFile', arguments: { path, base64: bytesToBase64(content.bytes()), mode } })
       continue
     }
-    blobs.push(bytes)
-    if (mode !== 0o644) {
-      writes.push({ command: 'writeFile', arguments: { path, casRef: casRef(computeBlobDagHash(bytes)), mode } })
+    const staged = content.staged()
+    keepContent(blobs, staged)
+    if (staged.pages || mode !== 0o644) {
+      writes.push({ command: 'writeFile', arguments: { path, [staged.pages ? 'pageRoot' : 'casRef']: staged.ref, mode } })
       continue
     }
     const scope = scopes?.filter(r => r !== '/' && path.startsWith(r + '/')).sort((a, b) => b.length - a.length)[0]
     const key = scope ?? '/'
-    groups.set(key, [...(groups.get(key) ?? []), file])
+    groups.set(key, [...(groups.get(key) ?? []), [path, staged.ref, size]])
   }
   const trees: DriveTree[] = []
   for (const group of groups.values()) {
     let dir = group[0]![0].slice(0, group[0]![0].lastIndexOf('/'))
     for (const [p] of group) while (dir !== '' && !p.startsWith(dir + '/')) dir = dir.slice(0, dir.lastIndexOf('/'))
     if (group.length === 1) {
-      for (const [path, bytes, mode] of group) writes.push({ command: 'writeFile', arguments: { path, casRef: casRef(computeBlobDagHash(bytes)), mode } })
+      for (const [path, ref] of group) writes.push({ command: 'writeFile', arguments: { path, casRef: ref, mode: 0o644 } })
     } else {
-      trees.push({ path: dir || '/', files: group.map(([p, bytes]) => [p.slice(dir.length + 1), casRef(computeBlobDagHash(bytes)), bytes.byteLength]) })
+      trees.push({ path: dir || '/', files: group.map(([p, ref, size]) => [p.slice(dir.length + 1), ref, size]) })
     }
   }
   // Single writes in path order, as the files came.
@@ -160,7 +168,7 @@ export function driveTreeDirs(trees: readonly DriveTree[]): Set<string> {
  * `writeTree` commands for `trees`, each list stored in `blobs`: a tree of more files than a list
  * holds (DRIVE_FILE_LIST_MAX_FILES, 4 MiB) goes as several.
  */
-export function driveTreeCommands(trees: readonly DriveTree[], blobs: Uint8Array[]): DriveCommand[] {
+export function driveTreeCommands(trees: readonly DriveTree[], blobs: StagedContent[]): DriveCommand[] {
   const cmds: DriveCommand[] = []
   for (const tree of trees) {
     const sorted = [...tree.files].sort(byFirst)
@@ -368,32 +376,6 @@ export async function prefetchVfsDrive(
   if (missing.length) await fetch(missing, { links: false })
 }
 
-/** A committed file's content: its pages, or the blob it is stored by. */
-export type CommittedVfsFile = MerklePageFile | BlobDagReader
-
-/**
- * The most bytes of one file a run holds at once. A file's size is what its author says, so a run
- * asks before it makes room: past this no browser can, and whether a device could must not decide
- * what is recorded. Reading a part of a larger file is no matter of its size.
- */
-export const WHOLE_FILE_MAX_BYTES = 2 ** 35
-
-/** A call would have to hold more than `WHOLE_FILE_MAX_BYTES` of a file: FBIG to the program that made it. */
-export class FileTooLargeError extends Error {}
-
-/** Room for `length` bytes of a file, refused before anything is allocated. */
-export function wholeFileBytes(length: number): Uint8Array {
-  if (length > WHOLE_FILE_MAX_BYTES) throw new FileTooLargeError('WASI_PROC_V3_FILE_TOO_LARGE')
-  return new Uint8Array(length)
-}
-
-/** The whole content of a committed file; one too large to hold is a `FileTooLargeError`. */
-export function readCommittedVfsFile(file: CommittedVfsFile): Uint8Array {
-  const out = wholeFileBytes(file.byteLength)
-  file.readInto(0, out)
-  return out
-}
-
 /** A fault inside the content tree under `root`: the run loads that tree whole before it restarts. */
 export function missingInTree(root: string): (hash: string) => never {
   return hash => { throw new MissingContentTreeError(hash, root) }
@@ -405,7 +387,7 @@ export function missingInTree(root: string): (hash: string) => never {
  */
 export function openCommittedVfsFile(
   cas: ContentAddressedStore, entry: VfsEntry | null, partition: CasPartition | 'any',
-): CommittedVfsFile | undefined {
+): StoredFile | undefined {
   if (entry?.kind !== 'file' || !entry.size) return undefined
   const ref = contentRef(entry)
   if (ref !== null) {
@@ -428,6 +410,19 @@ export function openCommittedVfsFile(
   })
   if (file.byteLength !== entry.size) throw new CasContentInvalidError('WASI_PROC_V3_PAGE_FILE_SIZE_MISMATCH')
   return file
+}
+
+/** The file a checkpoint keeps as `content` (`isStoredContent`), read as a drive file is. */
+export function keptFile(content: StoredContent, store: PagedFileStore): PagedFile {
+  return PagedFile.kept(content, () => openCommittedVfsFile(store.cas, { kind: 'file', path: '', ...content }, store.partition)!, store)
+}
+
+/** Whether `value` is a file's content among the `links` of what keeps it. */
+export function isStoredContent(value: unknown, links: { has(hash: string): boolean }): value is StoredContent {
+  if (value === null || typeof value !== 'object' || Object.keys(value).length !== 3) return false
+  const { size, stored, ref, pageRoot = ref } = value as Record<string, unknown>
+  return typeof pageRoot === 'string' && CAS_REF_RE.test(pageRoot) && links.has(parseCasRef(pageRoot)) &&
+    Number.isSafeInteger(size) && Number.isSafeInteger(stored) && (stored as number) >= 0 && (stored as number) <= (size as number)
 }
 
 export function isWasmMagic(bytes: Uint8Array): boolean {

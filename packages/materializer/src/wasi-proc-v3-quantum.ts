@@ -29,16 +29,18 @@ import {
 } from '@chronolog/records'
 import {
   committedPathOf, listingDigest, topicAnswerDigest, topicQueryKey, DRIVE_FILE_LIST_MAX_FILES, driveTreeCommands, driveTreeDirs, getCommittedVfsChildren, getCommittedVfsEntry,
-  isWasmMagic, loadWasiFault, missingInTree, movedInNames, moveKeys, openCommittedVfsFile, PackageMounts, type CommittedVfsFile, type DriveCommand, type DriveMove,
-  readCommittedVfsFile, stageDriveFiles, vfsEntryDigest, wasiDriveRoot, FileTooLargeError, WHOLE_FILE_MAX_BYTES, type VfsEntry,
+  isWasmMagic, loadWasiFault, missingInTree, movedInNames, moveKeys, openCommittedVfsFile, PackageMounts, type DriveCommand, type DriveMove,
+  isStoredContent, keepContent, keptFile, stageDriveFiles, vfsEntryDigest, wasiDriveRoot, type VfsEntry,
 } from './wasi-proc-v3-vfs.js'
+import { BLOB_FILE_MAX_BYTES, PagedFile, putStagedContent, type PagedFileStore, type StagedContent, type StoredContent } from './paged-file.js'
+import { WASM_ENGINE_LIMITS } from './wasm-engine-limits.js'
 import { HostFaultError, isHostAllocationFailure, MissingDependencyError, OperationalTimeoutError, PendingWasmCompileError } from './sandbox-errors.js'
 import {
   CHRONOLOG_DEVICE, CHRONOLOG_DEVICE_HTTP_MAX_BYTES, CHRONOLOG_DEVICE_UNAUTHORIZED, chronologDeviceHttpAnswer, chronologDeviceRead,
   chronologDeviceWrite, PendingProcQueryError, type ChronologDeviceReply, type ChronologDeviceRequest,
 } from './wasi-chronolog-device.js'
 import { ChronologFs } from './wasi-chronolog-fs.js'
-import { dispatchChronologDevice, flushChronologControlFd, normalizePosixPath, openChronologVirtualPath, SOURCE_TOPIC_RE, SQL_TOPIC_RE, wasiFileType, writeWasiFilestat } from './wasi-vfs-router.js'
+import { chronologFileContent, dispatchChronologDevice, flushChronologControlFd, normalizePosixPath, openChronologVirtualPath, SOURCE_TOPIC_RE, SQL_TOPIC_RE, wasiFileType, writeWasiFilestat } from './wasi-vfs-router.js'
 import {
   clearWarmContinuationInstances as clearWarmContinuationInstancesCore,
   freezeContinuationProgram,
@@ -94,8 +96,7 @@ export const WASM_CONTINUATION_CAS_FORMAT = 'chronolog-wasm-continuation-program
 const CONTINUATION_ENTRIES_LIMITS = { maxBytes: 16 * 1024 * 1024, maxNodes: 2_097_152, maxDepth: 4 } as const
 export const MAX_CONTINUATION_ENTRIES = 262_144
 const CONTINUATION_NUMERIC_TYPES: ReadonlySet<unknown> = new Set(['i32', 'i64', 'f32', 'f64'])
-export const WASM_LINKED_HOST_CHECKPOINT_FORMAT = 'chronolog-wasm-merkle-checkpoint/v2' as const
-export const WASM_MERKLE_CHECKPOINT_FORMAT = 'chronolog-wasm-merkle-checkpoint/v1' as const
+export const WASM_MERKLE_CHECKPOINT_FORMAT = 'chronolog-wasm-merkle-checkpoint/v3' as const
 const CHECKPOINT_PAGE_SIZE = 4096 as const
 const CAS_REF_RE = /^cas:sha256-[0-9a-f]{64}$/u
 /** The most of one step's output to a stream that the step holds: of more, the last part. */
@@ -157,10 +158,13 @@ interface StoredOpenFd {
   readonly writable: boolean
   readonly append: boolean
   readonly dirty: boolean
-  readonly dataBase64: string
+  /** A file's content, which the checkpoint links. Without it the file is opened again where it is: a package's, or an unchanged Chronolog virtual one. */
+  readonly content?: StoredContent
   readonly directory?: true
   readonly detached?: true
-  /** `/dev/chronolog`: a request written in part (its answer is `dataBase64`, read up to `offset`). */
+  /** `/dev/chronolog`: its answer, read up to `offset`. */
+  readonly answerBase64?: string
+  /** `/dev/chronolog`: a request written in part. */
   readonly requestBase64?: string
   /** `/dev/chronolog`: the HTTP wait whose receipt it reads next. */
   readonly http?: Readonly<Record<string, JsonValue>>
@@ -192,7 +196,8 @@ interface StoredWasiHostState {
   readonly stderrDropped?: number
   readonly rngCounter: number
   readonly inbox: readonly ProcInboxDelivery[]
-  readonly overlayFiles: Readonly<Record<string, string>> // vfs path -> base64
+  /** The files on the drive by path, which the checkpoint links. */
+  readonly overlayFiles: Readonly<Record<string, StoredContent>>
   readonly deletedPaths: readonly string[]
   readonly overlayDirs?: readonly string[]
   readonly flushedPaths?: readonly string[]
@@ -214,6 +219,13 @@ interface StoredWasiHostState {
   readonly clockMs?: number
 }
 
+/** Whether every file `state` keeps has its content among the checkpoint's `links`, or is opened again where it is. */
+function keepsItsFiles(state: StoredWasiHostState, links: ReadonlySet<string>): boolean {
+  return Object.values(state.overlayFiles).every(content => isStoredContent(content, links)) &&
+    (state.openFds ?? []).every(fd => fd.builtin !== undefined || fd.directory === true || (fd.content !== undefined ? isStoredContent(fd.content, links)
+      : !fd.dirty && (fd.path.startsWith('/pkg/') || ChronologFs.split(fd.path) !== null)))
+}
+
 interface StoredTerminal {
   readonly termios: Termios
   readonly lineBase64: string
@@ -221,12 +233,12 @@ interface StoredTerminal {
   readonly breaks: readonly number[]
 }
 
-// The host snapshot includes open file contents. Keep the 64 KiB checkpoint
-// envelope and every existing small checkpoint, and page large snapshots as blobs.
-const HOST_STATE_LIMITS = { maxBytes: 64 * 1024 * 1024, maxNodes: 8192, maxDepth: 31 }
+// What the host keeps of a process, its files' content by reference. It is in the checkpoint's own
+// node while that stays within 64 KiB (`wasiState`), else a blob the node links (`wasiStateRoot`).
+const HOST_STATE_LIMITS = { maxBytes: 64 * 1024 * 1024, maxNodes: 65_536, maxDepth: 31 }
 
 interface StoredMerkleCheckpoint {
-  readonly format: typeof WASM_MERKLE_CHECKPOINT_FORMAT | typeof WASM_LINKED_HOST_CHECKPOINT_FORMAT
+  readonly format: typeof WASM_MERKLE_CHECKPOINT_FORMAT
   readonly commitment: string
   readonly entry: string
   readonly argsBase64: string
@@ -244,7 +256,7 @@ interface StoredMerkleCheckpoint {
    * runtime encodes it, [program ref of each side module, in load order]]`, linking those programs.
    */
   readonly linkRoot?: string
-  /** The process's `/tmp` (`chronolog-proc-tmp/v1`), when it holds anything. */
+  /** The process's `/tmp` (`chronolog-proc-tmp/v2`), when it holds anything. */
   readonly tmpRoot?: string
   readonly wasiState?: StoredWasiHostState
   readonly wasiStateRoot?: string
@@ -1305,9 +1317,12 @@ interface QuantumFd {
   readonly kind: BuiltinFd | 'dir' | 'file'
   /** Where it is open: a rename moves it with its file. */
   path: string
+  /** The answer of `/dev/chronolog`. */
   data: Uint8Array
-  /** A read-only `/pkg` or `/src`/`/db`/`/www`/`/sys` file, read in place: never copied into checkpoints. */
-  reader?: CommittedVfsFile
+  /** A file's content. */
+  readonly content?: PagedFile
+  /** A `/pkg` or `/src`/`/db`/`/www`/`/sys` file, unchanged: a checkpoint opens it again where it is, and never copies it. */
+  inPlace?: boolean
   /** Plan 9 control file (`/db/.../exec`, `/sys/topics/.../ctl`): flushed on close/step end. */
   control?: boolean
   controlFlushed?: boolean
@@ -1332,7 +1347,7 @@ const sharesStdio = (child: ExtDescriptors<QuantumFd>): boolean =>
   STDIO_KINDS.every((kind, fd) => child.handles.has(fd) || !child.files.has(fd) || child.files.get(fd)!.kind === kind)
 /** Children one quantum may start as processes (each is a proc-tree process of its own). */
 const MAX_SPAWNS_PER_QUANTUM = 16
-const fdSize = (entry: QuantumFd): number => entry.reader?.byteLength ?? entry.data.byteLength
+const fdSize = (entry: QuantumFd): number => entry.content?.byteLength ?? entry.data.byteLength
 
 const ERRNO_FBIG = 22
 const ERRNO_NOTCAPABLE = 76
@@ -1340,44 +1355,32 @@ const ERRNO_NOSPC = 51
 const ERRNO_NOTEMPTY = 55
 const ERRNO_XDEV = 75
 
-/** A call's answer, or `refused` where it would have to hold more of a file than a run holds. */
-function holding<T, R>(call: () => T, refused: () => R): T | R {
-  try { return call() } catch (error) {
-    if (error instanceof FileTooLargeError) return refused()
-    throw error
-  }
-}
-/** Host calls that answer FBIG there, as a one-shot run's do. */
-function answering(calls: WebAssembly.ModuleImports): WebAssembly.ModuleImports {
-  return Object.fromEntries(Object.entries(calls).map(([name, call]) => [name, typeof call !== 'function' ? call
-    : (...args: unknown[]): unknown => holding(() => (call as (...args: unknown[]) => unknown)(...args), () => ERRNO_FBIG)]))
-}
-
 /**
  * A resident process's own `/tmp` (docs/WASI_PROCESSES.md#a-resident-processs-tmp): never on the
  * drive or in its history, kept in the process's checkpoint, so a resumed or restored replica sees
- * the same files. A checkpoint links a `chronolog-proc-tmp/v1` node: canonical JSON
- * `{ format, nextIno, dirs: [[path, ino]], files: [[path, ino, ref, size]] }`, paths relative to
- * `/tmp`, each list strictly increasing, linking every file's blob.
+ * the same files. A checkpoint links a `chronolog-proc-tmp/v2` node: canonical JSON
+ * `{ format, nextIno, dirs: [[path, ino]], files: [[path, ino, ref, size, stored]] }`, paths relative
+ * to `/tmp`, each list strictly increasing, linking every file's content: `ref` is a blob, or past
+ * `BLOB_FILE_MAX_BYTES` a page file, and `stored` what it counts toward the cap, its holes apart.
  */
-export const PROC_TMP_FORMAT = 'chronolog-proc-tmp/v1'
+export const PROC_TMP_FORMAT = 'chronolog-proc-tmp/v2'
 // The manifest is its own CAS object. A pip build environment has thousands
 // of paths even when its files are small. Keep the file byte cap separate.
 const TMP_MANIFEST_LIMITS = { maxBytes: 1024 * 1024, maxNodes: 65_536, maxDepth: 32 }
 /** `/tmp`'s inode, as in a one-shot run; its entries count from `TMP_FIRST_INO`, apart from the drive's and the packages'. */
 const TMP_ROOT_INO = 2
 const TMP_FIRST_INO = 2 ** 30
-/** A file of `/tmp`: its bytes, or (restored and not yet read) the blob that holds them. */
-interface TmpFile { bytes?: Uint8Array; readonly ref?: string; readonly size: number; readonly ino: number }
+/** A file of `/tmp`, and what it counts toward the cap. */
+interface TmpFile { readonly file: PagedFile; readonly stored: number; readonly ino: number }
 interface ProcTmp { readonly files: Map<string, TmpFile>; readonly dirs: Map<string, number>; nextIno: number }
 const emptyTmp = (): ProcTmp => ({ files: new Map(), dirs: new Map(), nextIno: TMP_FIRST_INO })
 const tmpParent = (sub: string): string => sub.slice(0, sub.lastIndexOf('/')) || '/'
 
-/** The `/tmp` a checkpoint links, or null when the node is not one (`wasi:invalid_checkpoint`). Files stay in their blobs until read. */
-async function readProcTmp(cas: ContentAddressedStore, ref: string, partition: CasPartition | 'any', cap: number): Promise<ProcTmp | null> {
+/** The `/tmp` a checkpoint links, or null when the node is not one (`wasi:invalid_checkpoint`). Files are opened when they are read. */
+async function readProcTmp(store: PagedFileStore, ref: string, cap: number): Promise<ProcTmp | null> {
   const hash = parseCasRef(ref)
-  const node = await cas.get(hash, partition)
-  if (node === null) throw new MissingDependencyError(hash, 'cas')
+  const node = await store.cas.get(hash, store.partition)
+  if (node === null) return store.onMissingCas(hash)
   if (node.bytes.byteLength > TMP_MANIFEST_LIMITS.maxBytes) return null
   let parsed: { format?: unknown; nextIno?: unknown; dirs?: unknown; files?: unknown }
   try {
@@ -1403,26 +1406,27 @@ async function readProcTmp(cas: ContentAddressedStore, ref: string, partition: C
   let total = 0
   prev = ''
   for (const row of parsed.files) {
-    if (!Array.isArray(row) || row.length !== 4 || !entry(row[0], row[1], prev) || tmp.dirs.has(row[0])) return null
-    const [path, ino, file, size] = row as [string, number, unknown, unknown]
-    if (typeof file !== 'string' || !CAS_REF_RE.test(file) || !links.has(parseCasRef(file)) ||
-        typeof size !== 'number' || !Number.isSafeInteger(size) || size < 0 || (total += size) > cap) return null
-    tmp.files.set(prev = path, { ref: file, size, ino })
+    if (!Array.isArray(row) || row.length !== 5 || !entry(row[0], row[1], prev) || tmp.dirs.has(row[0])) return null
+    const [path, ino, ref, size, stored] = row as [string, number, unknown, unknown, unknown]
+    const content = { size, stored, [(size as number) > BLOB_FILE_MAX_BYTES ? 'pageRoot' : 'ref']: ref }
+    if (!isStoredContent(content, links) || (total += content.stored) > cap) return null
+    tmp.files.set(prev = path, { file: keptFile(content, store), stored: content.stored, ino })
     inodes.add(ino)
   }
   return tmp
 }
 
-/** Store `tmp` for a checkpoint: its node's ref, or undefined when it holds nothing. A file restored unread keeps its blob. */
+/** Store `tmp` for a checkpoint: its node's ref, or undefined when it holds nothing. An unchanged file keeps its content. */
 async function writeProcTmp(cas: ContentAddressedStore, tmp: ProcTmp, partition: CasPartition): Promise<string | null | undefined> {
   if (tmp.files.size === 0 && tmp.dirs.size === 0) return undefined
   const byPath = <T>(map: Map<string, T>): [string, T][] => [...map].sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
   const files: JsonValue[] = []
   const links = new Set<string>()
   for (const [path, file] of byPath(tmp.files)) {
-    const ref = file.ref ?? casRef((await putBlobDag(cas, file.bytes!, partition)).hash)
-    files.push([path, file.ino, ref, file.size])
-    links.add(parseCasRef(ref))
+    const staged = file.file.staged()
+    await putStagedContent(cas, staged.content, partition)
+    files.push([path, file.ino, staged.ref, file.file.byteLength, file.stored])
+    links.add(parseCasRef(staged.ref))
   }
   const node = { format: PROC_TMP_FORMAT, nextIno: tmp.nextIno, dirs: byPath(tmp.dirs).map(([path, ino]) => [path, ino]), files }
   let bytes: Uint8Array
@@ -1537,8 +1541,8 @@ class StepStream {
 /** A step's drive commands with small files inline, and, where it has any such, with every file by reference. */
 interface StagedStep {
   readonly commands: readonly DriveCommand[]
-  readonly blobs: readonly Uint8Array[]
-  readonly byReference?: () => { readonly commands: readonly DriveCommand[]; readonly blobs: readonly Uint8Array[] }
+  readonly blobs: readonly StagedContent[]
+  readonly byReference?: () => { readonly commands: readonly DriveCommand[]; readonly blobs: readonly StagedContent[] }
 }
 
 /**
@@ -1556,8 +1560,8 @@ async function fitStepOutput(
     try { canonicalJson(value as unknown as JsonValue) } catch { return false }
     return true
   }
-  const recorded = async (value: WasiProcV3QuantumOutput, blobs: readonly Uint8Array[]): Promise<JsonValue> => {
-    for (const blob of blobs) await putBlobDag(cas, blob, partition)
+  const recorded = async (value: WasiProcV3QuantumOutput, blobs: readonly StagedContent[]): Promise<JsonValue> => {
+    for (const blob of blobs) await putStagedContent(cas, blob, partition)
     return value as unknown as JsonValue
   }
   if (fits(output)) return recorded(output, staged?.blobs ?? [])
@@ -1649,10 +1653,12 @@ function buildQuantumWasiHost(init: {
   readonly writes: TopicWrites
   readonly waitTimeoutMs: () => number | null
   readonly snapshotState: () => StoredWasiHostState
+  /** The content the state `snapshotState` gave names, for its checkpoint to store and link. */
+  readonly stateContent: () => { readonly blobs: readonly StagedContent[]; readonly links: ReadonlySet<string> }
   /** The process's `/tmp` now, for its checkpoint. */
   readonly tmp: () => ProcTmp
   readonly flushOpenFiles: () => void
-  readonly flushChronologWrites: (blobs: Uint8Array[]) => void
+  readonly flushChronologWrites: (blobs: StagedContent[]) => void
   /** The drive writes of this step, with the blobs they name that the answer stores. */
   readonly stagedCommands: () => StagedStep
   readonly streams: { readonly stdout: StepStream; readonly stderr: StepStream }
@@ -1684,14 +1690,23 @@ function buildQuantumWasiHost(init: {
   const { cas, partition, treeRoot, reads } = init.vfs
   // An initially empty drive can acquire a tree when the first quantum is applied.
   const flushedPaths = new Set(init.state.flushedPaths)
-  const overlay = new Map<string, Uint8Array>(
-    Object.entries(init.state.overlayFiles)
-      .filter(([path]) => allowed(mountPath(path)) && (treeRoot === null || !flushedPaths.has(path)))
-      .map(([path, bytes]) => [path, base64ToBytes(bytes)]),
-  )
+  const pageStore: PagedFileStore = { cas, partition, onMissingCas: hash => { throw new MissingDependencyError(hash, 'cas') } }
+  const emptyFile = (): PagedFile => PagedFile.over(new Uint8Array(0), pageStore)
+  const stateBlobs: StagedContent[] = [], stateLinks = new Set<string>()
+  const saveContent = (file: PagedFile): StoredContent => {
+    const staged = file.staged()
+    keepContent(stateBlobs, staged)
+    stateLinks.add(parseCasRef(staged.ref))
+    const kept = { size: file.byteLength, stored: file.stored() }
+    return staged.pages ? { ...kept, pageRoot: staged.ref } : { ...kept, ref: staged.ref }
+  }
+  // A descriptor writes on in the content it put here
+  const overlay = new Map(Object.entries(init.state.overlayFiles)
+    .filter(([path]) => allowed(mountPath(path)) && (treeRoot === null || !flushedPaths.has(path)))
+    .map(([path, content]) => [path, keptFile(content, pageStore)] as const))
   const deleted = new Set(treeRoot === null ? init.state.deletedPaths.filter(p => allowed(mountPath(p))) : [])
   const overlayDirs = new Set(treeRoot === null ? (init.state.overlayDirs ?? []).filter(p => allowed(mountPath(p))) : [])
-  const quantumWritten = new Map<string, Uint8Array>()
+  const quantumWritten = new Map<string, PagedFile>()
   const quantumDeleted = new Set<string>()
   const quantumDirs = new Set<string>()
   // Files this step put on the drive by reference (`/dev/chronolog` `link`), each staged with the
@@ -1720,8 +1735,8 @@ function buildQuantumWasiHost(init: {
 
   const stat = (sub: string): VfsEntry | null => {
     if (deleted.has(sub)) return null
-    const bytes = overlay.get(sub)
-    if (bytes !== undefined) return { kind: 'file', path: sub, size: bytes.byteLength }
+    const file = overlay.get(sub)
+    if (file !== undefined) return { kind: 'file', path: sub, size: file.byteLength }
     const link = linked.get(sub)
     if (link !== undefined) return { kind: 'file', path: sub, size: link.size, ref: link.ref }
     if (overlayDirs.has(sub)) return { kind: 'dir', path: sub }
@@ -1858,35 +1873,23 @@ function buildQuantumWasiHost(init: {
     : path === '/pkg' ? '/' : path.startsWith('/pkg/') ? path.slice(4) : null
 
   // `/tmp`, the process's own: outside the drive (`vfsAllow` never narrows it), written through on
-  // every write, and its whole size held to `tmpCap`.
+  // every write, and what a store takes for it held to `tmpCap`.
   const tmp = init.tmp
-  let tmpBytes = [...tmp.files.values()].reduce((n, f) => n + f.size, 0)
+  const tmpStored = (sub: string): number => tmp.files.get(sub)?.stored ?? 0
+  let tmpBytes = [...tmp.files.values()].reduce((n, file) => n + file.stored, 0)
   const tmpSub = (path: string): string | null => path === '/tmp' ? '/' : path.startsWith('/tmp/') ? path.slice(4) : null
   const tmpStat = (sub: string): VfsEntry | null => {
     if (sub === '/') return { kind: 'dir', path: '/', ino: TMP_ROOT_INO }
     const dir = tmp.dirs.get(sub)
     if (dir !== undefined) return { kind: 'dir', path: sub, ino: dir }
     const file = tmp.files.get(sub)
-    return file === undefined ? null : { kind: 'file', path: sub, size: file.size, ino: file.ino }
+    return file === undefined ? null : { kind: 'file', path: sub, size: file.file.byteLength, ino: file.ino }
   }
-  /** A file's bytes (a restored one is read from its blob once). */
-  const tmpRead = (sub: string): Uint8Array => {
-    const file = tmp.files.get(sub)!
-    if (file.bytes === undefined) {
-      const bytes = readBlobDagSync(cas, parseCasRef(file.ref!), partition, onMissingCas)
-      if (bytes.byteLength !== file.size) throw new Error('WASI_PROC_V3_TMP_SIZE_MISMATCH')
-      file.bytes = bytes
-    }
-    return file.bytes
-  }
-  /** Make `bytes` the file at `sub` (by reference): ENOSPC when `/tmp` would hold more than its cap. */
-  const tmpPut = (sub: string, bytes: Uint8Array): number => {
-    const old = tmp.files.get(sub)
-    const total = tmpBytes - (old?.size ?? 0) + bytes.byteLength
-    if (total > init.tmpCap) return ERRNO_NOSPC
-    tmpBytes = total
-    tmp.files.set(sub, { bytes, size: bytes.byteLength, ino: old?.ino ?? tmp.nextIno++ })
-    return 0
+  /** Make `file` the one at `sub`. */
+  const tmpPut = (sub: string, file: PagedFile): void => {
+    const stored = file.stored(), ino = tmp.files.get(sub)?.ino ?? tmp.nextIno++
+    tmpBytes += stored - tmpStored(sub)
+    tmp.files.set(sub, { file, stored, ino })
   }
   /** Whether a new entry at `sub` has a directory to go in: 0, ENOENT or ENOTDIR. */
   const tmpPlace = (sub: string): number => {
@@ -1915,7 +1918,7 @@ function buildQuantumWasiHost(init: {
       if (dst?.kind === 'dir') return 31
       const file = tmp.files.get(from)!
       if (dst !== null) {
-        tmpBytes -= dst.size ?? 0
+        tmpBytes -= tmpStored(to)
         detachFds(toFull)
       }
       tmp.files.delete(from)
@@ -1999,21 +2002,20 @@ function buildQuantumWasiHost(init: {
       const inChronolog = !saved.builtin && chronologFs !== null && ChronologFs.split(saved.path) !== null
       // A package or Chronolog virtual file is reopened from content, which the checkpoint does not copy.
       const pkgNode = pkg === null || saved.directory ? null : init.packages.stat(pkg)
-      if (pkg !== null && !saved.directory && pkgNode?.kind !== 'file') continue
       const cfsNode = inChronolog && !saved.directory ? chronologFs.stat(saved.path) : null
-      if (inChronolog && !saved.directory && !saved.dirty && cfsNode === null) continue
       if (saved.builtin || pkg !== null || inChronolog || tmpSub(saved.path) !== null || allowed(saved.path)) {
         const target = saved.fd < 0 ? mappedFiles : fds
-        const restoredData = base64ToBytes(saved.dataBase64)
-        const restoredReader = pkgNode?.kind === 'file'
-          ? pkgNode.reader
-          : (inChronolog && !saved.dirty && restoredData.byteLength === 0 && cfsNode?.kind === 'file' ? cfsNode.reader : undefined)
+        const place = saved.content !== undefined || saved.builtin || saved.directory ? undefined
+          : pkgNode?.kind === 'file' ? pkgNode.reader : cfsNode?.kind === 'file' ? chronologFileContent(cfsNode) : undefined
+        const content = saved.content !== undefined ? keptFile(saved.content, pageStore) : place && PagedFile.over(place, pageStore)
+        if (content === undefined && !saved.builtin && !saved.directory) continue
         const restoredControl = inChronolog && cfsNode?.control !== undefined
         target.set(saved.fd, {
           kind: saved.builtin ?? (saved.directory ? 'dir' : 'file'),
           path: saved.path,
-          data: restoredData,
-          ...(restoredReader !== undefined ? { reader: restoredReader } : {}),
+          data: base64ToBytes(saved.answerBase64 ?? ''),
+          ...(content !== undefined ? { content } : {}),
+          ...(place !== undefined ? { inPlace: true } : {}),
           ...(restoredControl ? { control: true } : {}),
           offset: saved.offset,
           writable: saved.writable,
@@ -2076,10 +2078,10 @@ function buildQuantumWasiHost(init: {
   // applies to the drive as the step saw it. What the drive holds as a phase begins: the committed
   // tree, moved, and what the sealed commands put there or took away.
   const sealed: DriveCommand[] = []
-  const sealedBlobs: Uint8Array[] = []
+  const sealedBlobs: StagedContent[] = []
   /** The same with no file inline: for a step whose output does not fit otherwise (`fitStepOutput`). */
   const sealedByReference: DriveCommand[] = []
-  const sealedByReferenceBlobs: Uint8Array[] = []
+  const sealedByReferenceBlobs: StagedContent[] = []
   const sealedPresent = new Set<string>()
   const sealedGone = new Set<string>()
   let phaseLinks = 0
@@ -2095,7 +2097,7 @@ function buildQuantumWasiHost(init: {
     flushedPaths.delete(sub)
   }
   /** The commands for what the step did in its current phase; `blobs` receives the files by reference. */
-  const phaseCommands = (blobs: Uint8Array[], inlineBytes?: number): DriveCommand[] => {
+  const phaseCommands = (blobs: StagedContent[], inlineBytes?: number): DriveCommand[] => {
     const cmds: DriveCommand[] = []
     // Each link's files that are still its own (not deleted, linked again or written since).
     const lists = links.map(() => [] as [string, string, number][])
@@ -2119,7 +2121,7 @@ function buildQuantumWasiHost(init: {
   const holdsInline = (commands: readonly DriveCommand[]): boolean => commands.some(c => c.arguments.base64 !== undefined)
   /** Stage the phase's commands, and begin the next phase on the drive they leave. */
   const seal = (): void => {
-    const blobs: Uint8Array[] = [], commands = phaseCommands(blobs)
+    const blobs: StagedContent[] = [], commands = phaseCommands(blobs)
     sealed.push(...commands)
     sealedBlobs.push(...blobs)
     const inline = holdsInline(commands)
@@ -2160,10 +2162,36 @@ function buildQuantumWasiHost(init: {
     return null
   }
 
-  const materializeReader = (entry: QuantumFd): void => {
-    if (entry.reader === undefined) return
-    entry.data = readCommittedVfsFile(entry.reader)
-    delete entry.reader
+  /**
+   * `change` the file of `entry` at `offset`, `length` bytes of it, after which it has `size` bytes,
+   * and put it where its path is. A step holds no more of one file than the process's memory
+   * ceiling, whatever the file's size: FBIG past that. A virtual file is written whole, so there the
+   * size counts. `/tmp` is bounded in all by what a store takes for it: NOSPC past that.
+   */
+  const changeFile = (entry: QuantumFd, size: number, offset: number, length: number, change: (file: PagedFile) => void): number => {
+    const file = entry.content!, added = file.added(offset, length)
+    const inTmp = entry.detached ? null : tmpSub(entry.path), virtual = ChronologFs.split(entry.path) !== null
+    if (inTmp !== null) {
+      const room = init.tmpCap - tmpBytes + tmpStored(inTmp)
+      if (file.stored(size, added) > room && file.stored(size, file.filled(offset, length)) > room) return ERRNO_NOSPC
+    }
+    if (size > Number.MAX_SAFE_INTEGER || (virtual ? size : file.held(size, added)) > init.tmpCap) return ERRNO_FBIG
+    change(file)
+    entry.dirty = true
+    delete entry.inPlace
+    if (entry.detached) return 0
+    const sub = stripMnt(entry.path)
+    if (inTmp !== null) tmpPut(inTmp, file)
+    else if (sub !== null) {
+      overlay.set(sub, file)
+      flushedPaths.delete(sub)
+    } else if (virtual && !entry.control) return chronologFs!.writeFile(entry.path, file.bytes())
+    return 0
+  }
+  /** Resize a file: what it gains costs what writing it would, though it takes no room. */
+  const resize = (entry: QuantumFd, size: number): number => {
+    chargeCall(Math.max(0, size - fdSize(entry)))
+    return size === fdSize(entry) ? 0 : changeFile(entry, size, 0, 0, file => { file.truncate(size) })
   }
 
   const flush = (entry: QuantumFd): number => {
@@ -2177,7 +2205,7 @@ function buildQuantumWasiHost(init: {
     }
     if (chronologFs !== null && ChronologFs.split(entry.path) !== null) {
       if (entry.dirty && entry.kind === 'file' && entry.writable && !entry.detached) {
-        const rc = chronologFs.writeFile(entry.path, entry.data)
+        const rc = chronologFs.writeFile(entry.path, entry.content!.bytes())
         entry.dirty = false
         return rc
       }
@@ -2185,9 +2213,9 @@ function buildQuantumWasiHost(init: {
     }
     if (!entry.dirty || entry.detached || entry.kind !== 'file' || !allowed(entry.path)) return 0
     const sub = stripMnt(entry.path)!
-    const bytes = entry.data.slice()
-    overlay.set(sub, bytes)
-    quantumWritten.set(sub, bytes)
+    const file = entry.content!.snapshot()
+    overlay.set(sub, file)
+    quantumWritten.set(sub, file)
     quantumDeleted.delete(sub)
     if (treeRoot === null) flushedPaths.add(sub)
     entry.dirty = false
@@ -2203,32 +2231,12 @@ function buildQuantumWasiHost(init: {
   // A program file run by its path, as in a one-shot run: whoever may read it may run it, and the
   // drive read records its content, so a replay and a fork run the same program.
   const fileProgram = (path: string): ReturnType<ExecuteWasiProcV3QuantumOptions['compileChild']> | number => {
-    const pkg = pkgSub(path)
-    let bytes: Uint8Array
-    if (pkg !== null) {
-      const node = init.packages.stat(pkg)
-      if (node === null) return 44
-      if (node.kind !== 'file') return 2 // EACCES
-      bytes = readCommittedVfsFile(node.reader)
-    } else if (tmpSub(path) !== null) {
-      const entry = tmpStat(tmpSub(path)!)
-      if (entry === null) return 44
-      if (entry.kind !== 'file') return 2
-      bytes = tmpRead(tmpSub(path)!).slice()
-    } else {
-      const sub = stripMnt(path)
-      if (sub === null) return 44
-      if (!allowed(path)) return ERRNO_NOTCAPABLE
-      const entry = stat(sub)
-      if (entry === null) return 44
-      if (entry.kind !== 'file') return 2
-      const local = overlay.get(sub)
-      const file = local === undefined ? openCommittedVfsFile(cas, entry, partition) : undefined
-      bytes = local ?? (file === undefined ? new Uint8Array(0) : readCommittedVfsFile(file))
-    }
+    const file = fileAt(path)
+    if (typeof file === 'number') return file
+    if (file.byteLength > WASM_ENGINE_LIMITS.module_size) return 45 // ENOEXEC
+    const bytes = file.bytes()
     charge(bytes.byteLength)
-    if (!isWasmMagic(bytes)) return 45 // ENOEXEC
-    return init.compileChild(bytes)
+    return isWasmMagic(bytes) ? init.compileChild(bytes) : 45
   }
 
   let fuel: WebAssembly.Global
@@ -2283,10 +2291,9 @@ function buildQuantumWasiHost(init: {
       },
       write(file, offset, bytes) {
         if (!allowed(file.path)) return ERRNO_NOTCAPABLE
-        file.data.set(bytes, offset)
-        file.dirty = true
-        flush(file)
-        return 0
+        const rc = changeFile(file, Math.max(fdSize(file), offset + bytes.length), offset, bytes.length, content => { content.write(offset, bytes) })
+        if (rc === 0) flush(file)
+        return rc
       },
       spawn(path, args, child, options) {
         if (depth >= 16) return 6
@@ -2309,7 +2316,7 @@ function buildQuantumWasiHost(init: {
           })
           return { exitCode: 0, running: true }
         }
-        const program = name !== null ? init.resolveChild(name) : holding(() => fileProgram(path), () => 45)
+        const program = name !== null ? init.resolveChild(name) : fileProgram(path)
         if (typeof program === 'number') return program
         if (!program) return 44
         // The synchronous child gets its own execution frame but the same scoped drive, open
@@ -2322,7 +2329,7 @@ function buildQuantumWasiHost(init: {
         const childExt = makeExt(child)
         const dl = deferredDynamicLinkImports()
         const childImports: WebAssembly.Imports = {
-          wasi_snapshot_preview1: answering(wasi), chronolog_proc: chronologProc, wasi_ext: answering({ ...childExt.imports, ...posixStat }),
+          wasi_snapshot_preview1: wasi, chronolog_proc: chronologProc, wasi_ext: { ...childExt.imports, ...posixStat },
           ...(program.compileSide !== undefined ? { env: dl.env } : {}),
         }
         const instance = instantiateWasm(program.module,
@@ -2378,32 +2385,34 @@ function buildQuantumWasiHost(init: {
       },
     })
   }
-  /** A whole file of the process's view: null when missing, not a file or out of scope. */
-  function readFile(full: string): Uint8Array | null {
-    const pkg = pkgSub(full)
+  /** The file at `full` as the process sees it now, or the errno of running what is there. */
+  function fileAt(full: string): PagedFile | number {
+    const pkg = pkgSub(full), inTmp = tmpSub(full)
     if (pkg !== null) {
       const node = init.packages.stat(pkg)
-      return node?.kind === 'file' ? readCommittedVfsFile(node.reader) : null
+      return node === null ? 44 : node.kind !== 'file' ? 2 : PagedFile.over(node.reader, pageStore) // ENOENT, EACCES
     }
     if (chronologFs !== null && ChronologFs.split(full) !== null) {
       const node = chronologFs.stat(full)
-      if (node === null || node.kind !== 'file') return null
-      if (node.bytes !== undefined) return node.bytes.slice()
-      return node.reader !== undefined ? readCommittedVfsFile(node.reader) : new Uint8Array(0)
+      return node === null ? 44 : node.kind !== 'file' ? 2 : PagedFile.over(chronologFileContent(node), pageStore)
     }
-    const inTmp = tmpSub(full)
-    if (inTmp !== null) return tmp.files.has(inTmp) ? tmpRead(inTmp).slice() : null
-    const sub = allowed(full) ? stripMnt(full) : null
-    const existing = sub === null ? null : stat(sub)
-    if (sub === null || existing?.kind !== 'file') return null
-    const local = overlay.get(sub)
-    if (local !== undefined) return local.slice()
-    const file = openCommittedVfsFile(cas, existing, partition)
-    return file === undefined ? new Uint8Array(0) : readCommittedVfsFile(file)
+    if (inTmp !== null) return tmp.files.get(inTmp)?.file.snapshot() ?? (tmpStat(inTmp) === null ? 44 : 2)
+    const sub = stripMnt(full)
+    if (sub === null) return 44
+    if (!allowed(full)) return ERRNO_NOTCAPABLE
+    const entry = stat(sub)
+    return entry === null ? 44 : entry.kind !== 'file' ? 2 : driveFile(sub, entry)
   }
-  /** `readFile` for the loader, to which a file too large to hold is a library it cannot load. */
+  /** The drive file `entry` at `sub` as it is now, whatever is written there later. */
+  function driveFile(sub: string, entry: VfsEntry | null): PagedFile {
+    return overlay.get(sub)?.snapshot() ?? PagedFile.over(openCommittedVfsFile(cas, entry, partition) ?? new Uint8Array(0), pageStore)
+  }
+  /** The loader's view of a library: null when it is missing, no file or out of scope. */
   function libraryFile(full: string): Uint8Array | null {
-    return holding(() => readFile(full), () => { throw new DynamicLinkError(`${full}: file too large`) })
+    const file = fileAt(full)
+    if (typeof file === 'number') return null
+    if (file.byteLength > WASM_ENGINE_LIMITS.module_size) throw new DynamicLinkError(`${full}: file too large`)
+    return file.bytes()
   }
   let ext = makeExt(new ExtDescriptors(fds, undefined, init.procIds?.pid ?? 1, init.procIds?.ppid ?? 0))
   if (init.state.ext) ext.restore(init.state.ext, id => id < 0 ? mappedFiles.get(id) : fds.get(id))
@@ -2679,12 +2688,12 @@ function buildQuantumWasiHost(init: {
         const avail = Math.max(0, fdSize(entry) - entry.offset)
         const take = Math.min(len, avail)
         if (take > 0) {
-          if (entry.reader !== undefined) entry.reader.readInto(entry.offset, mem.subarray(base, base + take))
-          else mem.set(entry.data.subarray(entry.offset, entry.offset + take), base)
+          entry.content!.readInto(entry.offset, mem.subarray(base, base + take))
           entry.offset += take
           total += take
         }
       }
+      chargeCall(total)
       view.setUint32(nreadPtr >>> 0, total, true)
       return 0
     },
@@ -2693,19 +2702,30 @@ function buildQuantumWasiHost(init: {
       const view = dv()
       const mem = u8()
       let total = 0
-      // A write to a file of `/tmp` that would take it past its cap writes nothing
       const target = fds.get(fd)
-      const inTmp = target?.kind === 'file' && target.writable && target.detached !== true ? tmpSub(target.path) : null
-      if (inTmp !== null) {
+      if (target?.kind === 'file') {
+        if (!target.writable) return 8
         let want = 0
-        for (let i = 0; i < (iovsLen >>> 0); i++) want += view.getUint32((iovsPtr >>> 0) + i * 8 + 4, true)
-        const size = Math.max(target!.data.byteLength, (target!.append ? target!.data.byteLength : target!.offset) + want)
-        if (tmpBytes - (tmp.files.get(inTmp)?.size ?? 0) + size > init.tmpCap) return ERRNO_NOSPC
-      } else if (target?.kind === 'file' && target.writable) {
-        // Every other file is held whole too: one that cannot be is not written to at all
-        let want = 0
-        for (let i = 0; i < (iovsLen >>> 0); i++) want += view.getUint32((iovsPtr >>> 0) + i * 8 + 4, true)
-        if (want > 0 && Math.max(fdSize(target), (target.append ? fdSize(target) : target.offset) + want) > WHOLE_FILE_MAX_BYTES) return ERRNO_FBIG
+        for (let i = 0; i < (iovsLen >>> 0); i++) {
+          const len = view.getUint32((iovsPtr >>> 0) + i * 8 + 4, true)
+          if (view.getUint32((iovsPtr >>> 0) + i * 8, true) + len > mem.byteLength) return 28
+          want += len
+        }
+        // A write there is no room for writes nothing
+        const start = target.append ? fdSize(target) : target.offset, end = start + want
+        const rc = want === 0 ? 0 : changeFile(target, Math.max(fdSize(target), end), start, want, file => {
+          for (let i = 0, at = start; i < (iovsLen >>> 0); i++) {
+            const base = view.getUint32((iovsPtr >>> 0) + i * 8, true)
+            const len = view.getUint32((iovsPtr >>> 0) + i * 8 + 4, true)
+            file.write(at, mem.slice(base, base + len))
+            at += len
+          }
+          target.offset = end
+        })
+        if (rc !== 0) return rc
+        chargeCall(want)
+        view.setUint32(nwrittenPtr >>> 0, want, true)
+        return 0
       }
       for (let i = 0; i < (iovsLen >>> 0); i++) {
         const base = view.getUint32((iovsPtr >>> 0) + i * 8, true)
@@ -2715,30 +2735,7 @@ function buildQuantumWasiHost(init: {
         if (kind === 'stdout' || kind === 'stderr') emit(kind, chunk)
         else if (kind === 'stdin' && fds.get(fd)!.writable) emit('stdout', chunk) // /dev/tty
         else if (kind === 'chronolog') chronologDeviceWrite(fds.get(fd)!, chunk, deviceAnswer)
-        else {
-          const entry = fds.get(fd)
-          if (entry === undefined || entry.kind !== 'file' || !entry.writable) return 8
-          materializeReader(entry)
-          const pos = entry.append ? entry.data.byteLength : entry.offset
-          const end = pos + chunk.byteLength
-          if (end > entry.data.byteLength) {
-            const grown = new Uint8Array(end)
-            grown.set(entry.data)
-            entry.data = grown
-          }
-          entry.data.set(chunk, pos)
-          entry.offset = end
-          entry.dirty = true
-          const sub = stripMnt(entry.path)
-          if (inTmp !== null) tmpPut(inTmp, entry.data)
-          else if (chronologFs !== null && ChronologFs.split(entry.path) !== null && !entry.control && !entry.detached) {
-            const rc = chronologFs.writeFile(entry.path, entry.data)
-            if (rc !== 0) return rc
-          } else if (sub !== null && !entry.detached) {
-            overlay.set(sub, entry.data.slice())
-            flushedPaths.delete(sub)
-          }
-        }
+        else return 8
         total += len
       }
       view.setUint32(nwrittenPtr >>> 0, total, true)
@@ -2766,24 +2763,23 @@ function buildQuantumWasiHost(init: {
       if (ext.table.handles.has(fd) || isStdio(fds.get(fd))) return 70 // ESPIPE
       const entry = fds.get(fd)
       if (entry === undefined || entry.kind !== 'file') return 8
-      if (offset < 0n) return 28
-      const view = dv()
-      const mem = u8()
-      let at = Number(offset)
-      let total = 0
-      for (let i = 0; i < (iovsLen >>> 0); i++) {
-        const base = view.getUint32((iovsPtr >>> 0) + i * 8, true)
-        const len = view.getUint32((iovsPtr >>> 0) + i * 8 + 4, true)
-        const take = Math.min(len, Math.max(0, fdSize(entry) - at))
-        if (take > 0) {
-          if (entry.reader !== undefined) entry.reader.readInto(at, mem.subarray(base, base + take))
-          else mem.set(entry.data.subarray(at, at + take), base)
-        }
-        at += take
-        total += take
-      }
-      view.setUint32(nreadPtr >>> 0, total, true)
-      return 0
+      if (offset < 0n || offset > BigInt(Number.MAX_SAFE_INTEGER)) return 28
+      const saved = entry.offset
+      entry.offset = Number(offset)
+      try {
+        return (wasi.fd_read as (fd: number, iovs: number, count: number, out: number) => number)(fd, iovsPtr, iovsLen, nreadPtr)
+      } finally { entry.offset = saved }
+    },
+    fd_pwrite: (fd: number, iovsPtr: number, iovsLen: number, offset: bigint, nwrittenPtr: number) => {
+      if (ext.table.handles.has(fd) || isStdio(fds.get(fd))) return 70 // ESPIPE
+      const entry = fds.get(fd)
+      if (entry === undefined || entry.kind !== 'file' || !entry.writable) return 8
+      if (offset < 0n || offset > BigInt(Number.MAX_SAFE_INTEGER)) return 28
+      const saved = entry.offset
+      entry.offset = Number(offset)
+      try {
+        return (wasi.fd_write as (fd: number, iovs: number, count: number, out: number) => number)(fd, iovsPtr, iovsLen, nwrittenPtr)
+      } finally { entry.offset = saved }
     },
     // The drive keeps no times a process can set.
     // The resident filesystem has no hard links or symbolic links, like the one-shot runtime.
@@ -2794,29 +2790,16 @@ function buildQuantumWasiHost(init: {
       if (entry === undefined || entry.kind !== 'file') return 8
       if (!entry.writable) return 2
       if (size < 0n || size > BigInt(Number.MAX_SAFE_INTEGER)) return 28
-      const length = Number(size)
-      if (length === fdSize(entry)) return 0
-      const sub = entry.detached ? null : tmpSub(entry.path)
-      // No allocation on refusal. Bound a detached file and a drive file too.
-      const used = sub === null ? 0 : tmpBytes - (tmp.files.get(sub)?.size ?? 0)
-      if (length > init.tmpCap - used) return ERRNO_NOSPC
-      materializeReader(entry)
-      const data = new Uint8Array(length)
-      data.set(entry.data.subarray(0, length))
-      entry.data = data
-      entry.dirty = true
-      if (sub !== null) tmpPut(sub, data)
-      else if (chronologFs !== null && ChronologFs.split(entry.path) !== null && !entry.control && !entry.detached) {
-        const rc = chronologFs.writeFile(entry.path, data)
-        if (rc !== 0) return rc
-      } else if (!entry.detached) {
-        const path = stripMnt(entry.path)
-        if (path !== null) {
-          overlay.set(path, data.slice())
-          flushedPaths.delete(path)
-        }
-      }
-      return 0
+      return resize(entry, Number(size))
+    },
+    fd_allocate: (fd: number, offset: bigint, length: bigint) => {
+      const entry = fds.get(fd)
+      if (entry === undefined || entry.kind !== 'file') return 8
+      if (!entry.writable) return 2
+      if (offset < 0n || length <= 0n) return 28
+      const end = offset + length
+      if (end > BigInt(Number.MAX_SAFE_INTEGER)) return ERRNO_FBIG
+      return end <= BigInt(fdSize(entry)) ? 0 : resize(entry, Number(end))
     },
     fd_filestat_set_times: () => 58, // ENOTSUP
     // Build tools touch unpacked directories. Temporary timestamps, like the
@@ -2879,7 +2862,7 @@ function buildQuantumWasiHost(init: {
         nextFd = fd + 1
         fds.set(fd, {
           kind: node.kind, path: full, data: new Uint8Array(0), offset: 0, writable: false, append: false, dirty: false,
-          ...(node.kind === 'file' ? { reader: node.reader } : {}),
+          ...(node.kind === 'file' ? { content: PagedFile.over(node.reader, pageStore), inPlace: true } : {}),
         })
         dv().setUint32(outFdPtr >>> 0, fd, true)
         return 0
@@ -2895,11 +2878,10 @@ function buildQuantumWasiHost(init: {
         const fd = ext.table.openSlot(nextFd)
         if (fd < 0) return 33
         const kind = existing?.kind === 'dir' ? 'dir' : 'file'
-        let data: Uint8Array = new Uint8Array(0)
-        if (kind === 'file' && (existing === null || trunc)) tmpPut(inTmp, data)
-        else if (kind === 'file') data = tmpRead(inTmp).slice()
+        const content = existing === null || trunc ? emptyFile() : tmp.files.get(inTmp)?.file.snapshot()
+        if (kind === 'file' && (existing === null || trunc)) tmpPut(inTmp, content!)
         nextFd = fd + 1
-        fds.set(fd, { kind, path: full, data, offset: 0, writable: kind === 'file', append, dirty: false })
+        fds.set(fd, { kind, path: full, data: new Uint8Array(0), ...(content !== undefined ? { content } : {}), offset: 0, writable: kind === 'file', append, dirty: false })
         dv().setUint32(outFdPtr >>> 0, fd, true)
         return 0
       }
@@ -2910,8 +2892,9 @@ function buildQuantumWasiHost(init: {
         if (fd < 0) return 33
         nextFd = fd + 1
         fds.set(fd, {
-          kind: opened.kind, path: full, data: opened.data, offset: 0, writable: opened.writable, append, dirty: false,
-          ...(opened.reader !== undefined ? { reader: opened.reader } : {}),
+          kind: opened.kind, path: full, data: new Uint8Array(0), offset: 0, writable: opened.writable, append, dirty: false,
+          ...(opened.kind === 'file' ? { content: PagedFile.over(opened.content, pageStore) } : {}),
+          ...(opened.content instanceof Uint8Array ? {} : { inPlace: true }),
           ...(opened.control ? { control: true } : {}),
         })
         dv().setUint32(outFdPtr >>> 0, fd, true)
@@ -2942,18 +2925,14 @@ function buildQuantumWasiHost(init: {
       if (existing?.kind === 'dir' && (creat || trunc)) return 31 // EISDIR
       const kind = existing?.kind === 'dir' ? 'dir' : 'file'
       const dirty = existing === null || trunc
-      let data: Uint8Array = new Uint8Array(0)
+      const content = kind === 'dir' ? undefined : dirty ? emptyFile() : driveFile(sub, existing)
       if (dirty) {
-        overlay.set(sub, data)
+        overlay.set(sub, content!)
         flushedPaths.delete(sub)
         deleted.delete(sub)
-      } else if (kind === 'file') {
-        const local = overlay.get(sub)
-        const file = local === undefined ? openCommittedVfsFile(cas, existing, partition) : undefined
-        data = local?.slice() ?? (file === undefined ? undefined : readCommittedVfsFile(file)) ?? data
       }
       nextFd = fd + 1
-      fds.set(fd, { kind, path: full, data, offset: 0, writable: kind === 'file', append, dirty })
+      fds.set(fd, { kind, path: full, data: new Uint8Array(0), ...(content !== undefined ? { content } : {}), offset: 0, writable: kind === 'file', append, dirty })
       dv().setUint32(outFdPtr >>> 0, fd, true)
       return 0
     },
@@ -3012,7 +2991,7 @@ function buildQuantumWasiHost(init: {
         const entry = tmpStat(inTmp)
         if (entry === null) return 44
         if (entry.kind === 'dir') return 31
-        tmpBytes -= entry.size ?? 0
+        tmpBytes -= tmpStored(inTmp)
         tmp.files.delete(inTmp)
         detachFds(full)
         return 0
@@ -3125,11 +3104,11 @@ function buildQuantumWasiHost(init: {
         moveFds(from, to)
         return 0
       }
-      const bytes = readFile(from)!
+      const file = driveFile(fromSub, src)
       detachFds(to)
       driveRemoveFile(fromSub)
-      overlay.set(toSub, bytes)
-      quantumWritten.set(toSub, bytes)
+      overlay.set(toSub, file)
+      quantumWritten.set(toSub, file)
       quantumDeleted.delete(toSub)
       deleted.delete(toSub)
       linked.delete(toSub)
@@ -3419,7 +3398,7 @@ function buildQuantumWasiHost(init: {
   }
 
   return {
-    imports: { wasi_snapshot_preview1: answering(wasi), chronolog_proc: chronologProc, wasi_ext: answering({ ...ext.imports, ...posixStat }) },
+    imports: { wasi_snapshot_preview1: wasi, chronolog_proc: chronologProc, wasi_ext: { ...ext.imports, ...posixStat } },
     bindMemory: (m, counter, resident) => { memory = m; fuel = counter; residency = resident },
     shouldYield: () => wantInputYield || httpRequest !== null,
     boundarySignal,
@@ -3440,9 +3419,10 @@ function buildQuantumWasiHost(init: {
     snapshotState: () => {
       const dirtyPaths = new Set([...fds.values()].filter(entry => entry.dirty && !entry.detached)
         .map(entry => stripMnt(entry.path)))
-      const overlayFiles: Record<string, string> = {}
+      const overlayFiles: Record<string, StoredContent> = {}
       for (const [k, v] of [...overlay.entries()].sort(([a], [b]) => (a < b ? -1 : 1))) {
-        if (treeRoot === null || dirtyPaths.has(k)) overlayFiles[k] = bytesToBase64(v)
+        if (treeRoot !== null && !dirtyPaths.has(k)) continue
+        overlayFiles[k] = saveContent(v)
       }
       const openFds: StoredOpenFd[] = [], aliases: [number, number][] = []
       const saved = new Map<QuantumFd, number>()
@@ -3454,7 +3434,9 @@ function buildQuantumWasiHost(init: {
         saved.set(entry, fd)
         openFds.push({
           fd, path: entry.path, offset: entry.offset, writable: entry.writable, append: entry.append,
-          dirty: entry.dirty, dataBase64: bytesToBase64(entry.data),
+          dirty: entry.dirty,
+          ...(entry.content !== undefined && !entry.inPlace ? { content: saveContent(entry.content) } : {}),
+          ...(entry.data.byteLength > 0 ? { answerBase64: bytesToBase64(entry.data) } : {}),
           ...(entry.kind === 'dir' ? { directory: true } : entry.kind === 'file' ? {} : { builtin: entry.kind }),
           ...(entry.detached ? { detached: true } : {}),
           ...(entry.request !== undefined ? { requestBase64: bytesToBase64(entry.request) } : {}),
@@ -3500,8 +3482,9 @@ function buildQuantumWasiHost(init: {
         ...(clockRead ? { clockMs: clockMs() } : {}),
       }
     },
+    stateContent: () => ({ blobs: stateBlobs, links: stateLinks }),
     flushOpenFiles: () => { for (const entry of fds.values()) flush(entry) },
-    flushChronologWrites: (blobs: Uint8Array[]) => { chronologFs?.flushWrites(blobs) },
+    flushChronologWrites: (blobs: StagedContent[]) => { chronologFs?.flushWrites(blobs) },
     stagedCommands: () => {
       const source: Uint8Array[] = []
       chronologFs?.flushWrites(source)
@@ -3797,8 +3780,7 @@ async function runQuantum(
     const ckptNode = await cas.get(ckptHash, readPart)
     if (ckptNode === null) throw new MissingDependencyError(ckptHash, 'cas')
     const ckpt = JSON.parse(decodeUtf8(ckptNode.bytes)) as Partial<StoredMerkleCheckpoint>
-    const expectedFormat = ckpt.wasiStateRoot === undefined ? WASM_MERKLE_CHECKPOINT_FORMAT : WASM_LINKED_HOST_CHECKPOINT_FORMAT
-    if (ckpt.format !== expectedFormat || typeof ckpt.memoryRoot !== 'string' || !CAS_REF_RE.test(ckpt.memoryRoot) || typeof ckpt.stackRoot !== 'string' || !CAS_REF_RE.test(ckpt.stackRoot) || !Number.isSafeInteger(ckpt.memoryBytes)) {
+    if (ckpt.format !== WASM_MERKLE_CHECKPOINT_FORMAT || typeof ckpt.memoryRoot !== 'string' || !CAS_REF_RE.test(ckpt.memoryRoot) || typeof ckpt.stackRoot !== 'string' || !CAS_REF_RE.test(ckpt.stackRoot) || !Number.isSafeInteger(ckpt.memoryBytes)) {
       return { output: { rejected: 'wasi:invalid_checkpoint' }, reads }
     }
     prevMemoryRoot = ckpt.memoryRoot
@@ -3858,9 +3840,10 @@ async function runQuantum(
         prevWasiState = state
       } catch { return invalid }
     }
+    if (prevWasiState !== undefined && !keepsItsFiles(prevWasiState, new Set(ckptNode.links))) return { output: { rejected: 'wasi:invalid_checkpoint' }, reads }
     if (ckpt.tmpRoot !== undefined) {
       const restored = typeof ckpt.tmpRoot === 'string' && CAS_REF_RE.test(ckpt.tmpRoot)
-        ? await readProcTmp(cas, ckpt.tmpRoot, readPart, options.descriptorMaxMemoryBytes) : null
+        ? await readProcTmp({ cas, partition: readPart, onMissingCas: hash => { throw new MissingDependencyError(hash, 'cas') } }, ckpt.tmpRoot, options.descriptorMaxMemoryBytes) : null
       if (restored === null) return { output: { rejected: 'wasi:invalid_checkpoint' }, reads }
       prevTmp = restored
     }
@@ -4175,8 +4158,11 @@ async function runQuantum(
       ...(wasiHost !== null ? { wasiState: wasiHost.snapshotState() } : {}),
     }
     const links = [parseCasRef(memoryRoot), stackHash, ...(linkHash !== undefined ? [linkHash] : []), ...(tmpRoot !== undefined ? [parseCasRef(tmpRoot)] : []), ...chronologBlobHashes]
+    const kept = wasiHost?.stateContent()
+    for (const blob of kept?.blobs ?? []) await putStagedContent(cas, blob, partition)
+    links.push(...kept?.links ?? [])
     let encoded = utf8(canonicalJson(stored as unknown as JsonValue, {
-      maxBytes: HOST_STATE_LIMITS.maxBytes + 65_536, maxNodes: 8192, maxDepth: 32,
+      maxBytes: HOST_STATE_LIMITS.maxBytes + 65_536, maxNodes: HOST_STATE_LIMITS.maxNodes + 64, maxDepth: 32,
     }))
     if (encoded.byteLength > 65_536) {
       if (!stored.wasiState) throw new Error('WASI_CHECKPOINT_HEADER_TOO_LARGE')
@@ -4184,7 +4170,7 @@ async function runQuantum(
       const bytes = utf8(canonicalJson(wasiState as unknown as JsonValue, HOST_STATE_LIMITS))
       const { hash } = await putBlobDag(cas, bytes, partition)
       links.push(hash)
-      encoded = utf8(canonicalJson({ ...header, format: WASM_LINKED_HOST_CHECKPOINT_FORMAT, wasiStateRoot: casRef(hash) }))
+      encoded = utf8(canonicalJson({ ...header, wasiStateRoot: casRef(hash) }))
     }
     const ckptHash = await cas.put(encoded, links, partition)
     const staged = wasiHost?.stagedCommands()

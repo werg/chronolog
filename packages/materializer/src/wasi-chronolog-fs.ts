@@ -24,10 +24,11 @@
 import { base64ToBytes, bytesToBase64, bytesToHex, decodeUtf8, utf8 } from '@chronolog/canonical'
 import type { JsonValue } from '@chronolog/protocol'
 import {
-  computeBlobDagHash, decodeTreeNode, MerklePageFile, openBlobDagSync, parseCasRef,
+  computeBlobDagHash, decodeTreeNode, MerklePageFile, openBlobDagSync, parseCasRef, readBlobDagSync,
   type CasPartition, type ContentAddressedStore,
 } from '@chronolog/records'
-import { digestStr, missingInTree, readCommittedVfsFile, type CommittedVfsFile } from './wasi-proc-v3-vfs.js'
+import type { StagedContent, StoredFile } from './paged-file.js'
+import { digestStr, missingInTree } from './wasi-proc-v3-vfs.js'
 
 const ERRNO_SUCCESS = 0
 const ERRNO_ACCES = 2
@@ -206,7 +207,7 @@ export interface ChronologFsStat {
   readonly updatedAtMs: number
   readonly readOnly: boolean
   /** Lazy demand-paged CAS reader (`BlobDagReader` or `MerklePageFile`) when backed by CAS. */
-  readonly reader?: CommittedVfsFile
+  readonly reader?: StoredFile
   /** Materialized bytes for synthetic virtual files (JSON/CSV/SQL/meta). */
   readonly bytes?: Uint8Array
   /** Control file target: writes stage topic commands rather than storing file content. */
@@ -256,7 +257,7 @@ function refCacheKey(ref: JsonValue | null): string | null {
   return h !== null ? `h:${h}` : null
 }
 
-function bytesReader(bytes: Uint8Array): CommittedVfsFile {
+function bytesReader(bytes: Uint8Array): StoredFile {
   return {
     byteLength: bytes.byteLength,
     readInto(offset: number, target: Uint8Array): number {
@@ -269,7 +270,8 @@ function bytesReader(bytes: Uint8Array): CommittedVfsFile {
 }
 
 interface SrcOverlayFile {
-  bytes: Uint8Array
+  /** What was written, or the committed file a rename put there. */
+  content: Uint8Array | SourceTreeEntry
   mode: number
   updatedAtMs: number
 }
@@ -374,10 +376,10 @@ export class ChronologFs {
     const hash = extractCasHash(ref)
     if (!hash) return null
     const part: CasPartition | 'any' = isRecord(ref) && ref.visibility === 'private' ? 'private' : this.#host.partition
-    return readCommittedVfsFile(openBlobDagSync(this.#host.cas, hash, part, missingInTree(hash)))
+    return readBlobDagSync(this.#host.cas, hash, part, missingInTree(hash))
   }
 
-  #openSourceReader(ref: JsonValue): CommittedVfsFile | null {
+  #openSourceReader(ref: JsonValue): StoredFile | null {
     if (isPrivateContentRef(ref)) {
       const bytes = this.#readSourceBytes(ref)
       return bytes !== null ? bytesReader(bytes) : null
@@ -472,7 +474,9 @@ export class ChronologFs {
     // Check overlay first
     const ov = this.#srcOverlay.get(sub)
     if (ov !== undefined) {
-      return { kind: 'file', ino: stableIno('/src' + sub), size: ov.bytes.byteLength, mode: ov.mode, updatedAtMs: ov.updatedAtMs, readOnly: false, bytes: ov.bytes }
+      const { content } = ov, reader = content instanceof Uint8Array ? null : this.#openSourceReader(content.ref)
+      const held = content instanceof Uint8Array ? { size: content.byteLength, bytes: content } : reader === null ? null : { size: reader.byteLength, reader }
+      return held && { kind: 'file', ino: stableIno('/src' + sub), mode: ov.mode, updatedAtMs: ov.updatedAtMs, readOnly: false, ...held }
     }
     if (this.#srcDirs.has(sub)) {
       return { kind: 'dir', ino: stableIno('/src' + sub), size: 0, mode: 0o755, updatedAtMs: this.#host.timeMs, readOnly: false }
@@ -1110,20 +1114,23 @@ export class ChronologFs {
       if (!this.#host.canWrite(st.control.topic)) return ERRNO_ACCES
       return this.#execControlWrite(st.control, bytes)
     }
-    if (s.ns !== 'src') return ERRNO_ROFS
+    return s.ns === 'src' ? this.#putSrc(s.sub, bytes.slice(), mode) : ERRNO_ROFS
+  }
+
+  #putSrc(sub: string, content: SrcOverlayFile['content'], mode: number): number {
     const base = this.#ensureSrcBase()
     if (base === null) return ERRNO_ROFS
     if (!this.#host.canWrite(base.topic)) return ERRNO_ACCES
-    if (s.sub === '/' || s.sub === '/.meta.json' || s.sub === '/.branches' || s.sub.startsWith('/.branches/')) return ERRNO_ROFS
-    const parentIdx = s.sub.lastIndexOf('/')
-    const parentSub = parentIdx <= 0 ? '/' : s.sub.slice(0, parentIdx)
+    if (sub === '/' || sub === '/.meta.json' || sub === '/.branches' || sub.startsWith('/.branches/')) return ERRNO_ROFS
+    const parentIdx = sub.lastIndexOf('/')
+    const parentSub = parentIdx <= 0 ? '/' : sub.slice(0, parentIdx)
     const pst = this.#statSrc(parentSub)
     if (pst === null) return ERRNO_NOENT
     if (pst.kind !== 'dir') return ERRNO_NOTDIR
-    const existing = this.#statSrc(s.sub)
+    const existing = this.#statSrc(sub)
     if (existing?.kind === 'dir') return ERRNO_ISDIR
-    this.#srcDeleted.delete(s.sub)
-    this.#srcOverlay.set(s.sub, { bytes: bytes.slice(), mode: mode & 0o111 ? 0o755 : 0o644, updatedAtMs: this.#host.timeMs })
+    this.#srcDeleted.delete(sub)
+    this.#srcOverlay.set(sub, { content, mode: mode & 0o111 ? 0o755 : 0o644, updatedAtMs: this.#host.timeMs })
     return ERRNO_SUCCESS
   }
 
@@ -1218,11 +1225,11 @@ export class ChronologFs {
     if (st === null) return ERRNO_NOENT
     if (a.sub === b.sub) return ERRNO_SUCCESS
     if (st.kind !== 'file') return ERRNO_ISDIR
-    let bytes: Uint8Array
-    if (st.bytes !== undefined) bytes = st.bytes
-    else if (st.reader !== undefined) bytes = readCommittedVfsFile(st.reader)
-    else return ERRNO_NOENT
-    const rc = this.writeFile(rawTo, bytes, st.mode)
+    // A committed file moves by reference
+    const written = this.#srcOverlay.get(a.sub), hit = written === undefined ? this.#lookupInSourceTree(this.#ensureSrcBase()!.treeRef, a.sub) : null
+    const content = written?.content ?? (hit?.kind === 'file' ? hit.entry : undefined)
+    if (content === undefined) return ERRNO_ROFS
+    const rc = this.#putSrc(b.sub, content, st.mode)
     if (rc !== ERRNO_SUCCESS) return rc
     return this.unlink(rawFrom)
   }
@@ -1232,7 +1239,7 @@ export class ChronologFs {
    * staged as `source.push`, appending newly written blobs & tree nodes to `blobs` for CAS storage.
    * Unchanged files reuse their existing CAS refs & Git SHA-1s with zero re-hashing or copying!
    */
-  flushWrites(blobs: Uint8Array[]): void {
+  flushWrites(blobs: StagedContent[]): void {
     if (this.#srcOverlay.size === 0 && this.#srcDeleted.size === 0) return
     const base = this.#ensureSrcBase()
     if (base === null || !this.#host.canWrite(base.topic)) return
@@ -1292,9 +1299,10 @@ export class ChronologFs {
 
     for (const [sub, ov] of this.#srcOverlay) {
       const mode = (ov.mode & 0o111) ? '100755' : '100644'
-      const sha = gitObjectSha('blob', ov.bytes)
-      const stored = storeBlob(ov.bytes, 'application/octet-stream')
-      merged.set(sub.slice(1), { mode, sha, ref: stored.ref, bytes: ov.bytes.byteLength })
+      const { content } = ov
+      merged.set(sub.slice(1), content instanceof Uint8Array
+        ? { mode, sha: gitObjectSha('blob', content), ref: storeBlob(content, 'application/octet-stream').ref, bytes: content.byteLength }
+        : { mode, sha: content.sha, ref: content.ref, bytes: content.bytes })
     }
 
     // Build nested directory tree structure bottom-up
