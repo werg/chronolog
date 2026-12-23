@@ -60,7 +60,7 @@ import { preloadMLDSA65 } from '@chronolog/protocol/primitives'
 import { preloadStateTree } from '@chronolog/state-tree'
 import { epochKeyCommitment, hostFaultIn, mldsa65PublicKeyFromSeedSync, throwHostFault, verifyMLDSA65Sync, type HostFaultError } from '@chronolog/crypto'
 import type { IncrementalDatalogViews, RelationDeltaListener } from '@chronolog/datalog'
-import { prewarmSignatures, DomainFoldEngine, FoldInterruptedError, encodeKernelCbor, type FoldRow, type FoldedFact, type AuthorityOracle, type CommandOutcomeRecord, type DomainProgram, type EntrySealing, type EntryCommand, type EntryExpectation, type EntryStatement, type NegentropyItem, type LogEntry, type FoldInterruption, type PendingStep, type WriteResult, RESULTS_MAX, type ComputeRunner, type ComputePriority, type SignatureCheck, type JetRegistry, computeTotalFuel, DEFAULT_COST_SCHEDULE } from '@chronolog/kernel'
+import { decodeAnyEntry, prewarmSignatures, DomainFoldEngine, FoldInterruptedError, encodeKernelCbor, type FoldRow, type FoldedFact, type AuthorityOracle, type CommandOutcomeRecord, type DomainProgram, type EntrySealing, type EntryCommand, type EntryExpectation, type EntryStatement, type NegentropyItem, type LogEntry, type FoldInterruption, type PendingStep, type WriteResult, RESULTS_MAX, type ComputeRunner, type ComputePriority, type SignatureCheck, type JetRegistry, computeTotalFuel, DEFAULT_COST_SCHEDULE } from '@chronolog/kernel'
 import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
 import { CAS_BLOB_ENCODING_HEADER, casNodeHashMatches, computeCasHash, contentResourceHashes, decodeCasNode, encodeCasNode, parseCasRef, tryParseCasRef, plainCasTransferBodies, plainCasTransferBody, putBlobDag, readBlobDag, openBlobDagSync, streamDecodeCasPack, trustedCasNodeLinks, type CasNode } from '@chronolog/records'
 import { FoldedTail } from './folded-tail.js'
@@ -4855,16 +4855,25 @@ export class LogSession {
   /** Waiting writes that are being sealed for a new key: none of them is sent meanwhile. */
   #sealing: Promise<void> = Promise.resolve()
 
-  /** A key of `group` came. Own writes that wait are sealed for it and go to the links: nobody takes a write dated after the rotation under an older one. Where the service has the copy it was given before, the entry still counts once. */
+  /**
+   * A key of `group` came. Own writes that wait are sealed for it and go to the links, where nobody takes the copy there is any more: a service takes none under
+   * an epoch before the last rotation, a link one of an earlier date still. If somebody has the copy before, the entry counts once all the same.
+   */
   #sealWaiting(group: string): void {
     if (!this.#pendingOutbox.some(({ row }) => row.label === group)) return
     this.#sealing = Promise.allSettled([this.#sealing, this.#publishing]).then(() => this.#whileOpen(async () => {
-      const waiting = this.#pendingOutbox.filter(({ factId, row }) => row.label === group && !this.#storing.has(factId)), before = new Map(waiting.map(item => [item, item.row.copy]))
+      const waiting = this.#pendingOutbox.filter(item => item.row.label === group && !this.#storing.has(item.factId) && (this.host !== null || !this.#takenAsSealed(item.row))), before = new Map(waiting.map(item => [item, item.row.copy]))
       await sealForNow(this.#authoringAccess, waiting)
       const fresh = new Map<string, string[]>()
       for (const item of waiting) if (item.row.copy !== before.get(item) && !this.#heldBack.get(item.domain)?.has(item.factId)) fresh.set(item.domain, [...fresh.get(item.domain) ?? [], item.factId])
       for (const [domain, ids] of fresh) this.#emitPeerFacts({ domain, copies: this.#copiesOf(domain, ids), source: 'author' })
     })).catch(() => undefined)
+  }
+
+  /** Whether links take this copy of a private write as it is sealed. */
+  #takenAsSealed({ entry, label, at }: KeptEntry): boolean {
+    const sent = entry === undefined ? null : decodeAnyEntry(entry)
+    return sent !== null && 'sealing' in sent && sent.sealing.epoch >= this.#epochAt(label, at)
   }
 
   readonly #interrupted = new Map<string, FoldInterruption>()
