@@ -10,7 +10,7 @@ import { QuickJsSandbox, type ReducerInvocationInput } from '@chronolog/material
 import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
 import type * as Mldsa65 from '../../protocol/src/mldsa65.js'
 import { genesisRecordOf } from './log-session-genesis.js'
-import { admitAs, AUTHORITY_DOMAIN, createAuthorityEntry, signHostRequest, signJoinAttestation, verifyHostRequestSignature } from './datalog-authority.js'
+import { AUTHORITY_DOMAIN, createAuthorityEntry, signHostRequest, signJoinAttestation, verifyHostRequestSignature } from './datalog-authority.js'
 import { entryHolds, entryRow, keysById, votesRecord } from './entry-log.js'
 import { checkedEntry } from './log-entries.js'
 import type { LogApplicationSession } from './log-application.js'

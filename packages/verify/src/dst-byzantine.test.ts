@@ -1,4 +1,3 @@
-import { give } from '../../peer-session/src/entries.fixture.js'
 import { afterEach, describe, expect, it } from 'vitest'
 import { bytesToHex, sha256Sync, utf8 } from '@chronolog/canonical'
 import { MemoryBytesStore } from '@chronolog/records'

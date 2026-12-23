@@ -55,9 +55,8 @@ import { MAX_SIGNERS } from '@chronolog/authority'
 import { AUTHORITY_DOMAIN } from './datalog-authority.js'
 import { MAX_INTEREST_TOPICS, MAX_INTEREST_TOPIC_CHARS, peerInterestsMatch } from './log-topic-affinity.js'
 import { RESULT_BYTES, RESULT_COUNT, type ResultNode } from './log-result-nodes.js'
-import { KEY_SCHEME, bytesToHex, hexToBytes, principalIdHexSync, principalOf, isPrincipalId, type PrincipalId } from '@chronolog/canonical'
+import { KEY_SCHEME, bytesToHex, hexToBytes, isPrincipalId, type PrincipalId } from '@chronolog/canonical'
 import { domainLabel } from './domain-records.js'
-import { signersOf } from './entry-log.js'
 import { MAX_KEYS_ASKED, idOfKey, type WholeKey } from './log-keys.js'
 import { decodeKernelCbor, encodeKernelCbor, decodeAnyEntry, NegentropyReconciler, type NegentropyMessage } from '@chronolog/kernel'
 import { hashCasNode, type PeerFrameLane } from '@chronolog/records'
@@ -236,7 +235,7 @@ export function decodePeerFactMessage(bytes: Uint8Array): PeerFactMessage {
     case 'votes': {
       const d = domain(), votes = list('votes', BATCH_ITEMS)
       if (!votes.every(v => v instanceof Uint8Array)) fail('PEER_FACT_VOTE_INVALID')
-      return { t: 'votes', d, votes: votes as Uint8Array[], ...beside() }
+      return { t: 'votes', d, votes, ...beside() }
     }
     case 'sequence': {
       const d = domain()

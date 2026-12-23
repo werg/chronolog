@@ -15,7 +15,7 @@ import { decodeKernelCbor, encodeKernelCbor, type LogEntry } from '@chronolog/ke
 import { keptEntry } from './entry-log.js'
 import { commandTopics } from './log-session-derivations.js'
 import { BYTES_STORE_CONDITIONAL_BATCH_LIMIT, deleteBytesMany, readBytesMany, writeBytesMany, type BytesStore, type BytesStoreEntry } from '@chronolog/records'
-import { bytesToHex, principalOf, type PrincipalId } from '@chronolog/canonical'
+import { bytesToHex, type PrincipalId } from '@chronolog/canonical'
 import { CHRONOLOG_PROTOCOL } from '@chronolog/protocol'
 import { genesisBytes } from './genesis-parts.js'
 

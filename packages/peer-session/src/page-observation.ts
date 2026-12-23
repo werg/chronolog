@@ -9,7 +9,7 @@ import { exactNames, needsTrackedBindingSync, syncTrackedBinding } from './relea
 import { decodeWholeEntry, encodeWholeEntry, type WholeEntry } from './entry-log.js'
 import { factFuelOf, foldEngineOptionsOf } from './domain-records.js'
 import { base64ToBytes, bytesToBase64, bytesToHex, sha256Sync, utf8 } from '@chronolog/canonical'
-import { decodeKernelCbor, DomainFoldEngine, type AuthorityOracle } from '@chronolog/kernel'
+import { DomainFoldEngine, type AuthorityOracle } from '@chronolog/kernel'
 import { canonicalJson, normalizeJsonValue, type JsonValue } from '@chronolog/protocol'
 import { casRef, computeCasHash, ContentAddressedStore, decodeCasNode, MemoryBytesStore, parseCasRef } from '@chronolog/records'
 // Each from its own module: the package index brings the process runtimes too
