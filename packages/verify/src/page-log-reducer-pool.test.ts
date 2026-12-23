@@ -275,7 +275,7 @@ describe('reducer pool overhead and workers on demand', () => {
     const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
     const module = (await putPackageDag(cas, { name: 'test/counter', version: '1.0.0', runtime: 'esm-quickjs', files: { 'index.mjs': COUNTER }, exports: { '.': 'index.mjs' }, builtins: [] }, 'public')).ref
     const b = { topic: 'counter', domain: 'app', module, exportName: 'default', imports: {}, builtins: {}, initialState: null, interpreter: DEFAULT_INTERPRETER, interpreterRef: QUICKJS_INTERPRETER_REF }
-    const binding: BindRegister = { ...b, programHash: bindingProgramHash(b), revision: 0, boundMs: 0 }
+    const binding: BindRegister = { ...b, programHash: bindingProgramHash(b), revision: 0, boundMs: 0, sinceMs: 0 }
     type FoldContext = Parameters<ModuleProgram['reduce']>[3]
     const fold = async (sandbox: ReducerSandbox, n: number) => {
       const program = new ModulePrograms({ logId: 'ab'.repeat(32), cas, sandbox }).forBinding(binding)

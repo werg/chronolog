@@ -5237,7 +5237,7 @@ export class LogApplicationSession {
    */
   #checkpointOwed(domain: string): CheckpointOwed | null {
     const tip = this.session.finality(domain)
-    if (tip.finalThroughMs === null) return null
+    if (tip.finalThroughMs === null || tip.sequence?.height === 0) return null
     // After a withdrawal at once: readers that started from a checkpoint wait for one without it
     if (this.#withdrawn(domain) > (this.#checkpointedWithdrawn.get(domain) ?? this.session.checkpointBaseOf(domain)?.withdrawn ?? 0)) {
       return this.session.checkpointStale(domain) ? null : { by: 'facts', atOnce: true }
@@ -5265,8 +5265,9 @@ export class LogApplicationSession {
   #authorityCut(): { readonly throughMs: number; readonly domain: string | null } {
     let throughMs = this.session.finality(AUTHORITY_DOMAIN).finalThroughMs ?? Number.NEGATIVE_INFINITY, held: string | null = null
     for (const { domain } of this.session.domains) {
-      const first = this.session.firstFactAfter(domain, this.#checkpointCut(domain))
-      const limit = first !== null ? first - 1 : this.session.finality(domain).finalThroughMs ?? Number.POSITIVE_INFINITY
+      const first = this.session.firstFactAfter(domain, this.#checkpointCut(domain)), { finalThroughMs, sequence } = this.session.finality(domain)
+      // An ordered domain without a batch holds nothing back
+      const limit = first !== null ? first - 1 : sequence?.height === 0 || finalThroughMs === null ? Number.POSITIVE_INFINITY : finalThroughMs
       if (limit < throughMs) { throughMs = limit; held = first !== null ? domain : held }
     }
     return { throughMs, domain: held }

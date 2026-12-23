@@ -141,7 +141,7 @@ async function programSetup() {
   const stdin = `cas:sha256-${(await putBlobDag(cas, utf8('process input'), 'public')).hash}`
   const bind = (topic: string, module: string, config?: JsonValue): BindRegister => {
     const b = { topic, domain: 'app', module, exportName: 'default', imports: {}, builtins: {}, initialState: null, interpreter: DEFAULT_INTERPRETER, interpreterRef: QUICKJS_INTERPRETER_REF, ...(config === undefined ? {} : { config }) }
-    return { ...b, programHash: bindingProgramHash(b), revision: 0, boundMs: 0 }
+    return { ...b, programHash: bindingProgramHash(b), revision: 0, boundMs: 0, sinceMs: 0 }
   }
   return {
     cas, descriptor, wasiV3, wasiProcess, stdin,

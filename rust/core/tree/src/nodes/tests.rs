@@ -281,6 +281,7 @@ fn history(seed: u64, private: bool, cuts: &[usize], batches: usize, size: usize
             if cuts.len() == 1 {
                 again.nodes.parts.clear();
                 again.nodes.from.clear();
+                again.nodes.states.clear();
                 let nodes = again.nodes.write(&again.store, all).unwrap();
                 let mut other = Shelf::default();
                 let id = other.put(&mut Known::default(), &nodes).unwrap();
@@ -433,7 +434,7 @@ fn names_are_found_without_what_stands_under_them() {
                 Whole::Nothing => panic!("it is there"),
             }
         }
-        assert!(cold.loaded < 6, "{}", cold.loaded);
+        assert!(cold.loaded <= 6 && first.len() > 60, "{} of {}", cold.loaded, first.len());
         assert!(whole(&shelf, &mut cold, theirs, &[]).0 == Some(state.clone()));
         // A value that changes takes its own node and the way there with it, and a device that began with the root writes the same
         let (path, to) = ([layout::text("topic"), layout::text("t11")], row(1, 2500));

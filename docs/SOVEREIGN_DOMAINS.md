@@ -120,6 +120,16 @@ interface SequenceCertificate { v: 1; logId; domain; batch; proof }  // proof: t
   `intervalMs` after it. A certificate dated more than `maxFutureSkewMs` ahead of a replica's clock is
   held until due. In a `bft-qc` committee nobody votes for a batch dated more than `maxLeadMs` (1 s
   by default) ahead of its own clock ([a wrong date](CONSENSUS_ENGINES.md#dates-that-are-ahead)).
+- **Before the first batch.** The state the programs start with is final at height 0 as soon as the
+  authority is final past their bindings. Nobody signs anything for it. `queryFinal` answers with that
+  state and `cut.sequence: { height: 0, head }`, `head` the domain's genesis head, and
+  `finality(domain).sequence.atMs` is the time the domain's topics last got a program or an initial state, the
+  same on every device. The first batch is dated after that time and folds under an authority cut at or past
+  it; no honest member votes for another. Height 0 is the last one only as far as the device knows: it asks its
+  service first, and has no final state while it knows of a batch it cannot settle yet.
+- **A quiet domain's time stands still.** Nobody orders batches by the clock. A write that never got in is
+  settled by sending it again: the orderer takes it in, or dates one batch past its window and it is refused.
+  That one batch ends every write from before it, so later ones from as long ago bring no other.
 - **Refusal.** A fact dated before the floor and not settled is refused (`late`), whether a batch
   names it or not. A fact a batch leaves out is otherwise still pending.
 - **The authority cut.** `authorityMs` is the authority domain's final cut that the batch folds

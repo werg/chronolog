@@ -166,8 +166,9 @@ export async function exportCheckpoint(session: LogSessionCheckpointsAccess, dom
     if (!await session.verifyForRelease(domain, 'checkpoint')) return null
     const base = session.settledEngines.get(domain)
       const spec = session.domainSpecs.get(domain)!
-      const throughMs = session.finality(domain).finalThroughMs
-      if (throughMs === null || !base || session.staleCheckpoints.has(domain)) return null
+      const { finalThroughMs: throughMs, sequence: ordered } = session.finality(domain)
+      // Before an ordered domain's first batch there is nothing to start from that the authority does not say
+      if (throughMs === null || ordered?.height === 0 || !base || session.staleCheckpoints.has(domain)) return null
       const rows = session.settledHistory.get(domain) ?? []
       if (rows.length !== base.applied) return null
       const previous = session.publishedBase(domain)

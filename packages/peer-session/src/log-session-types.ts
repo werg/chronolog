@@ -930,7 +930,10 @@ export interface AppStateCut extends SequenceCut { readonly stateKey: number }
 export interface DomainSequence extends SequenceCut {
   /** The policy that certifies the next height; null while its segment has not started here. */
   readonly policy: SequencePolicy | null
-  /** The authority cut the settled facts fold under, and the last batch's time (null before the first batch). */
+  /**
+   * The authority cut the settled facts fold under, and the last batch's time. Before the first batch both are
+   * the time the domain's topics got their programs, once that is final and no batch is known here; else null.
+   */
   readonly authorityMs: number | null
   readonly atMs: number | null
   /** Why the next height does not settle now. */

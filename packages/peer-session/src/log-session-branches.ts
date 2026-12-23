@@ -216,7 +216,7 @@ export async function openCandidate(session: LogSessionBranchesAccess, domain: s
       ...(p.config !== undefined ? { config: p.config } : {}),
       // A candidate runs under this client's own runtime
       interpreter: DEFAULT_INTERPRETER, interpreterRef: QUICKJS_INTERPRETER_REF,
-      programHash: bindingProgramHash({ ...p, interpreterRef: QUICKJS_INTERPRETER_REF }), revision: 0, boundMs: 0,
+      programHash: bindingProgramHash({ ...p, interpreterRef: QUICKJS_INTERPRETER_REF }), revision: 0, boundMs: 0, sinceMs: 0,
     }
     const program = await session.programFor(binding)
     if (!base.hasProgram(program.hash)) base.registerProgram(program)

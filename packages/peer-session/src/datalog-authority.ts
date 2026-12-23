@@ -144,6 +144,8 @@ export interface BindRegister {
   readonly revision: number
   /** When the log first bound the topic (the author time of its `bind`): a command dated before finds it unbound. */
   readonly boundMs: number
+  /** When it got this program or initial state (the author time of its `bind`, or of the last change). */
+  readonly sinceMs: number
 }
 
 /** Whether two recorded initial states are the same value (canonical CBOR; absent reads as `null`). */
@@ -4151,7 +4153,7 @@ function installTrackedEntry(regs: AuthorityRegisters, tr: TrackRegister, name: 
       imports: Object.hasOwn(bound.imports, spec) ? { ...bound.imports, [spec]: ref } : bound.imports,
     }
     const programHash = bindingProgramHash(updated)
-    if (programHash !== bound.programHash) regs.bindings.set(bound.topic, { ...updated, programHash, revision: bound.revision + 1 })
+    if (programHash !== bound.programHash) regs.bindings.set(bound.topic, { ...updated, programHash, revision: bound.revision + 1, sinceMs: now })
   }
   return true
 }
@@ -4985,6 +4987,7 @@ export function applyAuthorityFact(
             programHash,
             revision: 0,
             boundMs: nowMs,
+            sinceMs: nowMs,
           })
           break
         }
@@ -5019,6 +5022,7 @@ export function applyAuthorityFact(
             ...(bound.migrations ? { migrations: bound.migrations, migrationDepths: { ...bound.migrationDepths, [bound.programHash]: bound.migrations.length } } : {}),
             revision: bound.revision + 1,
             boundMs: bound.boundMs,
+            sinceMs: nowMs,
           })
           // Local override auto-detaches this topic from any release track with `detachOnLocalOverride: true`.
           for (const [trackId, tr] of next.tracks) {
