@@ -1,5 +1,5 @@
 /**
- * Who signs for a log, as rows of the authority's state (docs/AUTHORITY_MODEL.md §12). A log has one chain of
+ * Who signs for a log, as rows of the authority's state (docs/AUTHORITY_MODEL.md §2.11). A log has one chain of
  * steps, and only a step changes who signs:
  *
  *     signers                          `Signers`: the last step, whose keys make the next one, who counts the days
@@ -211,7 +211,7 @@ export const mayStop = (by: OwnerKeys & { readonly device: boolean }): boolean =
  */
 export function goesOver(held: OwnerKeys, heldMs: number, other: OwnerKeys, before: Pick<Signers, 'waitMs'>): boolean {
   const strength = (keys: OwnerKeys): number => 2 * howMany(keys) + Number(bothProofs(keys))
-  return heldMs <= before.waitMs && strength(other) > strength(held)
+  return heldMs < before.waitMs && strength(other) > strength(held)
 }
 
 const bothProofs = ({ passkey, code }: OwnerKeys): boolean => passkey && code

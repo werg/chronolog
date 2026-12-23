@@ -1433,7 +1433,7 @@ export class LogSession {
     this.seatSecrets = new SeatSecrets({
       logId: options.logId, identity: options.identity, store: this.#store,
       registers: () => this.#authorityView?.latest().registers,
-      submit: async commitmentHex => (await this.submitAuthority([{ relation: 'seat_secret', commitmentHex }])).ok,
+      submit: async digests => (await this.submitAuthority([{ relation: 'seat_secret', ...digests }])).ok,
       fetch: group => this.fetchLockbox(group, 1, options.identity.publicKeyHex),
       keep: async boxes => {
         if (!this.host) return false

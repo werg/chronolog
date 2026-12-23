@@ -1,6 +1,6 @@
 /**
  * Who is where: the authority's registers looked up by person, group and cohort
- * (docs/AUTHORITY_MODEL.md §5, §12). It is made from the registers alone and kept from one fact to the
+ * (docs/AUTHORITY_MODEL.md §5, §2.10). It is made from the registers alone and kept from one fact to the
  * next, so a fact costs what it changes and not what the page has. It also says whom and what a fact changed,
  * which is all that seats and audiences are made anew from.
  */

@@ -1,5 +1,5 @@
 /**
- * Rights as rows of the state tree (docs/AUTHORITY_MODEL.md §12), for whoever checks them with one
+ * Rights as rows of the state tree (docs/AUTHORITY_MODEL.md §2.10), for whoever checks them with one
  * short proof: another log, a page, Postgres. It has no other part of Chronolog behind it.
  *
  *     seats             a list of 64-byte records, one for each person and each key that has no account
@@ -42,7 +42,7 @@ export const endMs = (minute: number): number => (minute === NO_END ? Number.MAX
 
 /** What only a proof without a name opens. */
 export interface UnnamedSeat {
-  /** `commitment(secret)`, or `vacant(…)` where no secret counts: which of the two, nobody can tell. */
+  /** `commitment` of the two secrets' digests, or `vacant(…)` where no secret counts: which of the two, nobody can tell. */
   readonly who: Uint8Array
   /** Cohorts without an end, and cohorts that end, by bit. */
   readonly cohorts: bigint

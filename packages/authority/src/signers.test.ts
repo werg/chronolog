@@ -30,8 +30,8 @@ describe("the owner's three keys", () => {
   it('of two steps the one with more keys counts, for as long as the days of the list before it', () => {
     const order = ['p', 'ph', 'pc', 'pch']
     for (const [i, held] of order.entries()) for (const [j, other] of order.entries()) {
-      expect(goesOver(keys(held), 7 * DAY, keys(other), service)).toBe(j > i)
-      expect(goesOver(keys(held), 7 * DAY + 1, keys(other), service)).toBe(false)
+      expect(goesOver(keys(held), 7 * DAY - 1, keys(other), service)).toBe(j > i)
+      expect(goesOver(keys(held), 7 * DAY, keys(other), service)).toBe(false)
     }
     expect([goesOver(keys('ph'), 0, keys('ch'), service), goesOver(keys('p'), 0, keys('h'), service)]).toEqual([false, false])
   })

@@ -1,8 +1,8 @@
-//! A seat (docs/AUTHORITY_MODEL.md §12): one person in a log, as a record of 64 bytes in the list `seats`. It is two digests, one for each way
+//! A seat (docs/AUTHORITY_MODEL.md §2.10): one person in a log, as a record of 64 bytes in the list `seats`. It is two digests, one for each way
 //! to show it: the half without a name, which only hidden proofs open, and the root of a small tree of salted *slots*, of which somebody who
 //! shows a right by name opens two, the device and the cohort asked about. Numbers are little-endian, times in minutes since 1970.
 
-use crate::hash::{node, pair, Block};
+use crate::hash::{bytes, node, pair, Block};
 use crate::{keys, layout, Digest};
 use alloc::vec::Vec;
 
@@ -180,6 +180,59 @@ pub fn shown(root: &Digest, depth: u32, evidence: &Evidence, device: &Digest, co
     record[..32].copy_from_slice(&evidence.unnamed);
     record[32..].copy_from_slice(&evidence.shown);
     climb(&keys::LIST_INNER, layout::record(&record), evidence.seat, &evidence.beside) == Some(*root)
+}
+
+/// The half that only proofs without a name open.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Unnamed {
+    /// `commitment` of the person's secrets, or `vacant` where none counts.
+    pub who: Digest,
+    /// Cohorts without an end, and cohorts that end, by bit.
+    pub cohorts: u64,
+    pub ending: u64,
+    /// The earliest end among those that end, 0 for none.
+    pub end: u32,
+    /// Since when the secret counts, 0 where none does; and since when they are a member.
+    pub secret_since: u32,
+    pub member_since: u32,
+}
+
+impl Unnamed {
+    /// `None` where cohorts end without an end, or the other way round.
+    pub fn bytes(&self) -> Option<[u8; 64]> {
+        let mut out = [0; 64];
+        out[..32].copy_from_slice(&self.who);
+        out[32..40].copy_from_slice(&self.cohorts.to_le_bytes());
+        out[40..48].copy_from_slice(&self.ending.to_le_bytes());
+        for (to, n) in out[48..].chunks_exact_mut(4).zip([self.end, self.secret_since, self.member_since]) {
+            to.copy_from_slice(&n.to_le_bytes());
+        }
+        ((self.ending == 0) == (self.end == 0)).then_some(out)
+    }
+}
+
+/// What the log gets of the secret that changes when a device leaves.
+pub fn changing(secret: &[u8; 32]) -> Digest {
+    bytes(&keys::CHANGING, secret)
+}
+/// What it gets of the one that stays.
+pub fn lasting(stays: &[u8; 32]) -> Digest {
+    bytes(&keys::LASTING, stays)
+}
+/// What stands in a seat for both, from their digests.
+pub fn commitment(changing: &Digest, lasting: &Digest) -> Digest {
+    pair(&keys::COMMITMENT, changing, lasting)
+}
+/// What stands there where no secret counts: from what stood there before (zeros: nothing) and the id of the fact that writes it.
+pub fn vacant(before: &Digest, fact: &Digest) -> Digest {
+    pair(&keys::VACANT, before, fact)
+}
+/// The mark a member leaves for one purpose, from the first 28 bytes of the hash of the log and the purpose. With the number of the seat in it,
+/// whoever got hold of somebody's secret can't make their mark from a seat of their own.
+pub fn mark(secret: &[u8; 32], purpose: &Digest, seat: u32) -> Digest {
+    let mut place = *purpose;
+    place[28..].copy_from_slice(&seat.to_le_bytes());
+    pair(&keys::TAG, secret, &place)
 }
 
 #[cfg(test)]

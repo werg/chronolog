@@ -11,6 +11,7 @@
     "rust/core/tree/src/keys.rs",
     "rust/core/tree/src/layout.rs",
     "rust/core/tree/src/lib.rs",
+    "rust/core/tree/src/seat.rs",
     "rust/core/tree/src/store.rs",
     "rust/core/tree/src/witness.rs",
     "rust/finality-verifiers/Cargo.lock",
@@ -18,7 +19,7 @@
     "rust/finality-verifiers/src/lib.rs",
     "rust/finality-verifiers/src/sequence.rs"
   ],
-  "sourceSha256": "14cf832471c37e3da29a96c636e489b5a452a32be53d5806b9386d3b4045c718",
+  "sourceSha256": "1835c0245e983a1fc887251445bcedbacfbe83b52b56d0c224480f04c84d0fd0",
   "programs": {
     "chronolog/finality/anchor-quorum": {
       "file": "packages/peer-session/wasm/finality-anchor-quorum.wasm",
@@ -29,8 +30,8 @@
     "chronolog/finality/sequence": {
       "file": "packages/peer-session/wasm/finality-sequence.wasm",
       "bytes": 127444,
-      "wasmSha256": "f8a2893160cb9f9b49e5c8ac50b9ac0cadd04bf22f5dd3019a69b8ed7c9cab87",
-      "ref": "cas:sha256-897e764313eaba50073ed84125ba0bffb1973cc366d616ef247ced3e16e81188"
+      "wasmSha256": "5a9ac1ec12c6fdd10aecdcf63893f4d32a8d94f2fc1237a64381e16dbd39afdb",
+      "ref": "cas:sha256-ac2b5483eeaed292f81db08698220980df6c55cc756449ad4c98848ffa2add46"
     }
   }
 }

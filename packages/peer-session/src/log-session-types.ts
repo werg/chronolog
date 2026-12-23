@@ -157,7 +157,7 @@ export interface DomainLogGenesis {
    * signed-in page grants `@signed-in` a role, an open page `@anyone` (docs/AUTHORITY_MODEL.md §4).
    */
   readonly grants: readonly GenesisGrant[]
-  /** Whose keys change who signs for the log, and who counts the days (docs/AUTHORITY_MODEL.md §12). */
+  /** Whose keys change who signs for the log, and who counts the days (docs/AUTHORITY_MODEL.md §2.11). */
   readonly signers: GenesisSigners
   /** What makes the authority domain final (`authorityRecordOf`). */
   readonly authorityFinality: AnchorBinding

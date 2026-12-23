@@ -480,11 +480,11 @@ export class LogSessionStore {
 
   /** This person's two secrets for the log (`SeatSecrets`). */
   putSeatSecret(held: HeldSeatSecret): void {
-    this.#put(`ss/${held.commitmentHex}`, held)
+    this.#put(`ss/${held.digestHex}`, held)
   }
 
-  deleteSeatSecret(commitmentHex: string): void {
-    this.#del(`ss/${commitmentHex}`)
+  deleteSeatSecret(digestHex: string): void {
+    this.#del(`ss/${digestHex}`)
   }
 
   /** A build this device made (`buildKey` to the stored program). */

@@ -4,7 +4,7 @@ import {
   can, cohortUntil, cohortsOf, directCohort,
 } from '@chronolog/authority'
 import { bytesToHex, hexToBytes } from '@chronolog/canonical'
-import { memberCommitment } from '@chronolog/crypto'
+import { memberChanging, memberCommitment, memberLasting } from '@chronolog/crypto'
 import { encodeKernelCbor } from '@chronolog/kernel'
 import { checkRight } from '@chronolog/state-tree/rights'
 import {
@@ -29,7 +29,11 @@ const cut = (target: string, inherit: boolean): AuthorityAssertion => ({ relatio
 const ask = (name: string, target: string, ...caps: string[]): AuthorityAssertion => ({ relation: 'audience', name, question: { caps, target } })
 /** The secret of a person that stays when the other is made anew. */
 const STAYS = new Uint8Array(32).fill(99)
-const secretOf = (n: number): AuthorityAssertion => ({ relation: 'seat_secret', commitmentHex: bytesToHex(memberCommitment(new Uint8Array(32).fill(n), STAYS)) })
+const changing = (n: number): Uint8Array => memberChanging(new Uint8Array(32).fill(n))
+/** What a join says, and a seat's first secret; `next` for every later one. */
+const secretOf = (n: number, stays = STAYS): AuthorityAssertion => ({ relation: 'seat_secret', changingHex: bytesToHex(changing(n)), lastingHex: bytesToHex(memberLasting(stays)) })
+const nextOf = (n: number): AuthorityAssertion => ({ relation: 'seat_secret', changingHex: bytesToHex(changing(n)), lastingHex: null })
+const commitmentTo = (n: number, stays = STAYS): string => bytesToHex(memberCommitment(changing(n), memberLasting(stays)))
 const pid = (who: LogPrincipalIdentity): string => deviceSubjectOf(who.publicKeyHex)
 const only = (list: AuthorityAssertion): AuthorityAssertion[] => [list]
 
@@ -107,7 +111,10 @@ function expectRows(p: Page, devices: readonly LogPrincipalIdentity[], before?: 
   }
   // Seats keep their numbers, and a seat is empty where its person has no device
   for (const [who, seat] of regs.seats) {
-    if (before?.seats.has(who) === true) expect(seat.seat).toBe(before.seats.get(who)!.seat)
+    // Or they got a new one: the old number stands empty beside it
+    if (before?.seats.has(who) === true && seat.seat !== before.seats.get(who)!.seat) {
+      expect([seat.seat, regs.seats.get(`seat:${before.seats.get(who)!.seat}`)?.since]).toEqual([before.seats.size, 0])
+    }
     if (seatDevices(regs, who).length === 0) expect([seat.cohorts.length, seat.since, seat.secretSince]).toEqual([0, 0, 0])
   }
   expect([...regs.seats.values()].map(s => s.seat).sort((a, b) => a - b)).toEqual([...regs.seats.keys()].map((_, i) => i))
@@ -152,7 +159,7 @@ describe('seats and audiences', () => {
         const device = pick(ids)
         const [kind, res] = ((): readonly [string, ReturnType<Page['submit']>] => {
           const own = (kind: string, ...list: AuthorityAssertion[]) => [kind, p.submit(p.owner, list, p.now() + (1 + next(6)) * MIN)] as const
-          switch (next(18)) {
+          switch (next(19)) {
             case 0: case 1: return ['join', p.join(device, pick(accounts), next(2) === 0 ? [secretOf(1 + next(9))] : [], next(3) === 0 ? ['github-org:x'] : undefined)]
             case 2: return own('admit', ...admitAs(device.publicKeyHex, pick(roles), next(2) === 0 ? pick(accounts) : undefined))
             case 3: case 4: return own('grant', grant(someone(), pick(roles), pick(targets), end()))
@@ -164,8 +171,9 @@ describe('seats and audiences', () => {
             case 12: return own('ban', { relation: 'ban', subject: next(2) === 0 ? `account:${pick(accounts)}` : device.publicKeyHex, banned: next(3) > 0 })
             case 13: return own('remove a device', { relation: 'revoke_device', principalHex: device.publicKeyHex })
             case 14: return own('remove a person', { relation: 'remove_person', accountId: pick(accounts) })
-            case 15: return ['secret', p.submit(device, only(secretOf(1 + next(9))))]
-            case 16: return own('refresh', { relation: 'refresh', people: [...before.seats.keys()].sort().slice(0, 1 + next(4)) })
+            case 15: return ['secret', p.submit(device, only(next(3) === 0 ? secretOf(1 + next(9)) : nextOf(1 + next(9))))]
+            case 17: return own('new seat', { relation: 'new_seat', person: pick([...before.seats.keys()].filter(who => !who.startsWith('seat:'))) })
+            case 16: return own('refresh', { relation: 'refresh', people: [...before.seats.keys()].filter(who => !who.startsWith('seat:')).sort().slice(0, 1 + next(4)) })
             default: return next(3) === 0 ? own('take back', { relation: 'audience', name: pick(['writes', 'plans']), question: null }) : own('ask', ask(pick(['writes', 'plans', 'reads']), pick(targets), ...pick([['write'], ['read'], ['read', 'write']])))
           }
         })()
@@ -191,7 +199,7 @@ describe('seats and audiences', () => {
       tree.release()
     }
     // The random facts reach every kind, or this test shows less than it says
-    expect([...kinds.keys()].sort()).toEqual(['admit', 'ask', 'ban', 'cut', 'grant', 'join', 'leave', 'member', 'refresh', 'remove a device', 'remove a person', 'revoke', 'role', 'secret', 'take back'])
+    expect([...kinds.keys()].sort()).toEqual(['admit', 'ask', 'ban', 'cut', 'grant', 'join', 'leave', 'member', 'new seat', 'refresh', 'remove a device', 'remove a person', 'revoke', 'role', 'secret', 'take back'])
     expect(applied).toBeGreaterThan(200)
   }, 240_000)
 
@@ -297,7 +305,7 @@ describe('the secret of a seat', () => {
   it('comes with the first device\'s join, stays when a second one joins, and changes only by a device of the person', () => {
     const p = page({ grants: [{ subject: SIGNED_IN, role: 'writer', target: PAGE }] })
     const [phone, laptop, eve] = [createLogIdentity(), createLogIdentity(), createLogIdentity()]
-    const has = (n: number) => bytesToHex(memberCommitment(new Uint8Array(32).fill(n), STAYS))
+    const has = commitmentTo
     const who = () => bytesToHex(p.seat('acct:ann')!.who)
     expect(p.join(phone, 'ann', [secretOf(1)])).toMatchObject({ ok: true })
     const first = p.seat('acct:ann')!
@@ -306,20 +314,20 @@ describe('the secret of a seat', () => {
     expect(p.join(laptop, 'ann', [secretOf(2)])).toMatchObject({ ok: true })
     expect([who(), p.seat('acct:ann')!.secretSince]).toEqual([has(1), first.secretSince])
     // A device of the person changes it, and nobody else
-    p.ok(laptop, only(secretOf(3)))
+    p.ok(laptop, only(nextOf(3)))
     expect([who(), p.seat('acct:ann')!.secretSince]).toEqual([has(3), p.now() / MIN])
-    expect(p.submit(eve, only(secretOf(4)))).toMatchObject({ ok: false, code: 'AUTHORITY_UNAUTHORIZED' })
+    expect(p.submit(eve, only(nextOf(4)))).toMatchObject({ ok: false, code: 'AUTHORITY_UNAUTHORIZED' })
     // Whoever the page let in, and not only the service's word, removes their own devices
     p.ok(p.owner, [phone, laptop].map(d => ({ relation: 'admit', principalHex: d.publicKeyHex, accountId: 'ann' })))
     // A removed device knows it, so it counts no longer, and stands for nothing anybody knows
     p.ok(phone, [{ relation: 'revoke_device', principalHex: laptop.publicKeyHex }])
     expect([who() === has(3), p.seat('acct:ann')!.secretSince]).toEqual([false, 0])
-    expect(p.submit(laptop, only(secretOf(5)))).toMatchObject({ ok: false, code: 'AUTHORITY_UNAUTHORIZED' })
-    p.ok(phone, only(secretOf(6)))
+    expect(p.submit(laptop, only(nextOf(5)))).toMatchObject({ ok: false, code: 'AUTHORITY_UNAUTHORIZED' })
+    p.ok(phone, only(nextOf(6)))
     expect(who()).toBe(has(6))
     // Removing a device and a new secret go in one fact
     expect(p.join(eve, 'ann')).toMatchObject({ ok: true })
-    p.ok(phone, [{ relation: 'revoke_device', principalHex: eve.publicKeyHex }, secretOf(7)])
+    p.ok(phone, [{ relation: 'revoke_device', principalHex: eve.publicKeyHex }, nextOf(7)])
     expect([who(), p.seat('acct:ann')!.secretSince]).toEqual([has(7), p.now() / MIN])
     expectReplay(p)
   })
@@ -331,7 +339,7 @@ describe('the secret of a seat', () => {
     expect(p.join(ann, 'ann', [secretOf(1), { relation: 'display_name', displayName: 'Ann' }])).toMatchObject({ ok: true })
     expect([p.seat('acct:ann'), p.regs().joinRequests.get(ann.publicKeyHex)?.displayName]).toEqual([undefined, 'Ann'])
     p.ok(p.owner, only({ relation: 'approve_join', principalHex: ann.publicKeyHex, role: 'writer' }))
-    expect([bytesToHex(p.seat('acct:ann')!.who), p.seat('acct:ann')!.secretSince]).toEqual([bytesToHex(memberCommitment(new Uint8Array(32).fill(1), STAYS)), p.now() / MIN])
+    expect([bytesToHex(p.seat('acct:ann')!.who), p.seat('acct:ann')!.secretSince]).toEqual([commitmentTo(1), p.now() / MIN])
     expectReplay(p)
   })
 
@@ -341,13 +349,71 @@ describe('the secret of a seat', () => {
     p.join(phone, 'ann', [secretOf(1)])
     expect(minutes()).toBe(0)
     // Changed within the same minute
-    p.ok(phone, only(secretOf(2)), p.now())
+    p.ok(phone, only(nextOf(2)), p.now())
     expect(minutes()).toBe(1)
     // Gone, and back with a new one
     p.ok(p.owner, [{ relation: 'remove_person', accountId: 'ann' }])
     p.ok(p.owner, only(grant('acct:ann', 'writer')))
-    p.join(laptop, 'ann', [secretOf(3)])
-    expect([bytesToHex(p.seat('acct:ann')!.who), minutes()]).toEqual([bytesToHex(memberCommitment(new Uint8Array(32).fill(3), STAYS)), 1])
+    // Her new device does not know which lasting one she has: the log keeps the first
+    p.join(laptop, 'ann', [secretOf(3, new Uint8Array(32).fill(98))])
+    expect([bytesToHex(p.seat('acct:ann')!.who), minutes()]).toEqual([commitmentTo(3), 1])
+    expectReplay(p)
+  })
+
+  it('has one lasting part, that nobody changes', () => {
+    const p = page({ grants: [{ subject: SIGNED_IN, role: 'writer', target: PAGE }] }), [phone, laptop] = [createLogIdentity(), createLogIdentity()], other = new Uint8Array(32).fill(98)
+    const lasting = () => bytesToHex(p.seat('acct:ann')!.lasting!), refused = { ok: false, code: 'AUTHORITY_SEAT_SECRET' }
+    p.ok(p.owner, [{ relation: 'admit', principalHex: phone.publicKeyHex, accountId: 'ann' }, grant('acct:ann', 'owner')])
+    // The first brings both
+    expect([p.seat('acct:ann')!.secretSince, p.submit(phone, only(nextOf(1)))]).toMatchObject([0, refused])
+    p.ok(phone, only(secretOf(1)))
+    // Neither the same again, nor another, nor two in one fact; an owner no more than anybody
+    for (const say of [[secretOf(1)], [secretOf(2)], [secretOf(2, other)], [nextOf(2), nextOf(3)]]) expect(p.submit(phone, say)).toMatchObject(refused)
+    p.ok(phone, only(nextOf(2)))
+    expect([bytesToHex(p.seat('acct:ann')!.who), lasting()]).toEqual([commitmentTo(2), bytesToHex(memberLasting(STAYS))])
+    // While the seat stands vacant neither
+    p.join(laptop, 'ann')
+    p.ok(phone, only({ relation: 'revoke_device', principalHex: laptop.publicKeyHex }))
+    expect([p.seat('acct:ann')!.changing, lasting(), p.submit(phone, only(secretOf(4, other)))]).toMatchObject([undefined, bytesToHex(memberLasting(STAYS)), refused])
+    p.ok(phone, only(nextOf(4)))
+    expect(bytesToHex(p.seat('acct:ann')!.who)).toBe(commitmentTo(4))
+    // A commitment made elsewhere is no word on secrets
+    const made = { relation: 'seat_secret', commitmentHex: commitmentTo(5) } as unknown as AuthorityAssertion
+    expect((() => { try { return p.submit(phone, only(made)).ok } catch { return false } })()).toBe(false)
+    expectReplay(p)
+  })
+
+  it('is a new one only from somebody else who lets people in, and the old one is empty then', () => {
+    const p = page({ grants: [{ subject: SIGNED_IN, role: 'writer', target: PAGE }] }), [phone, boss, eve] = [createLogIdentity(), createLogIdentity(), createLogIdentity()]
+    p.ok(p.owner, [...admitAs(boss.publicKeyHex, 'admin', 'boss'), ask('writers', PAGE, 'write')])
+    p.join(phone, 'ann', [secretOf(1)])
+    p.join(eve, 'eve', [secretOf(5)])
+    const old = p.seat('acct:ann')!, anew = (person: string): AuthorityAssertion => ({ relation: 'new_seat', person }), n = p.regs().seats.size, live = () => [...p.regs().seats.values()].filter(s => s.since > 0).length, before = live()
+    expect(p.submit(phone, only(anew('acct:ann')))).toMatchObject({ ok: false, code: 'AUTHORITY_UNAUTHORIZED' })
+    expect(p.submit(eve, only(anew('acct:ann')))).toMatchObject({ ok: false, code: 'AUTHORITY_UNAUTHORIZED' })
+    // An owner no more than others for themselves, and an administrator not for an owner
+    expect(p.submit(p.owner, only(anew('acct:owner')))).toMatchObject({ ok: false, code: 'AUTHORITY_UNAUTHORIZED' })
+    expect(p.submit(boss, only(anew('acct:owner')))).toMatchObject({ ok: false, code: 'AUTHORITY_UNAUTHORIZED' })
+    expect(p.submit(boss, only(anew('acct:nobody')))).toMatchObject({ ok: false, code: 'AUTHORITY_MALFORMED' })
+    const at = p.ok(boss, only(anew('acct:ann'))), now = p.seat('acct:ann')!
+    expect(now).toMatchObject({ seat: n, since: at / MIN, secretSince: 0, cohorts: old.cohorts })
+    expect([now.changing, now.lasting]).toEqual([undefined, undefined])
+    expect(p.seat(`seat:${old.seat}`)).toMatchObject({ seat: old.seat, since: 0, secretSince: 0, cohorts: [] })
+    // Everybody with a pass for one of her rights is looked at again, and she has one live seat
+    expect(p.regs().audiences.get('writers')!.lost).toBe(at)
+    expect(live()).toBe(before)
+    p.ok(phone, only(secretOf(2, new Uint8Array(32).fill(98))))
+    expect([bytesToHex(p.seat('acct:ann')!.who), p.seat('acct:ann')!.secretSince - p.seat('acct:ann')!.since]).toEqual([commitmentTo(2, new Uint8Array(32).fill(98)), 1])
+    // Twice is two old ones
+    p.ok(boss, only(anew('acct:ann')))
+    expect(p.seat('acct:ann')!.seat).toBe(n + 1)
+    // Taken off the page in the same fact, she keeps the number she had
+    const tree = AuthorityTree.of(p.regs())
+    p.ok(p.owner, [anew('acct:ann'), { relation: 'remove_person', accountId: 'ann' }])
+    expect(p.seat('acct:ann')).toMatchObject({ seat: n + 1, since: 0, cohorts: [] })
+    const after = tree.next(p.regs()), whole = AuthorityTree.of(p.regs())
+    expect(bytesToHex(after.root)).toBe(bytesToHex(whole.root))
+    for (const t of [tree, after, whole]) t.release()
     expectReplay(p)
   })
 })
@@ -497,7 +563,9 @@ describe('what a change writes', () => {
       removeDevice: write('device', { relation: 'revoke_device', principalHex: device }),
     }
     roots.close()
-    return { writes, ms }
+    const tree = AuthorityTree.of(regs), shown = tree.show('notes', 'acct:p1', deviceSubjectOf(key(1)), at)!
+    tree.release()
+    return { writes, ms, shown: shown.proof.length + shown.slots.length }
   }
 
   it('is the same with 1,000 and with 20,000 members of a group', () => {
@@ -508,6 +576,7 @@ describe('what a change writes', () => {
       grantToGroup: { seats: 0, audiences: 4 }, cut: { seats: 0, audiences: 1 }, open: { seats: 0, audiences: 1 }, roleOfAll: { seats: 0, audiences: 0 },
       revokeFromGroup: { seats: 0, audiences: 3 }, oneMore: { seats: 1, audiences: 0 }, oneLess: { seats: 1, audiences: 1 }, removeDevice: { seats: 1, audiences: 1 },
     })
+    expect(large.shown).toBeLessThan(1_500)
     if (process.env['SEATS_COST'] !== undefined) console.info(JSON.stringify([small, large, measure(Number(process.env['SEATS_COST']))], null, 1))
   }, 300_000)
 })

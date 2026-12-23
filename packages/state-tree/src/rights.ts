@@ -1,5 +1,5 @@
 /**
- * A right shown by name (docs/AUTHORITY_MODEL.md §12), for a reader that keeps no state: it holds a root of the log's authority, and one short proof tells
+ * A right shown by name (docs/AUTHORITY_MODEL.md §2.10), for a reader that keeps no state: it holds a root of the log's authority, and one short proof tells
  * it that the holder of a key may do what an audience of that log is about. The rows are in packages/authority/src/seats.ts.
  */
 import { endMs, rightPaths } from '@chronolog/authority/seats'

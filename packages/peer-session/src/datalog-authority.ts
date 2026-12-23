@@ -96,7 +96,7 @@ import { DEFAULT_INTERPRETER, REGISTRY_NAME, registryEntryAt, SEQUENCE_REGISTRY,
 import { isSequencePolicy, SEQUENCE_KINDS, sequenceMembers } from './settled-sequence.js'
 import { isListed, listedKeys, memberFacts, nextMembers, personOf, type MemberRegisters, type Members } from './authority-members.js'
 import { applySigners, ordersAfter, seedSigners, type GenesisSigners, type SignersAssertion } from './authority-signers.js'
-import { firstCohorts, isSeatGroup, liveDevices, numberCohorts, settleSeats, type AudienceQuestion, type AudienceRegister, type CohortRegister, type SeatRegister } from './authority-seats.js'
+import { firstCohorts, isSeatGroup, liveDevices, numberCohorts, settleSeats, type AudienceQuestion, type AudienceRegister, type CohortRegister, type SeatDigests, type SeatRegister } from './authority-seats.js'
 import { keysChanged, LayeredMap, LayeredSet, layersNow, sameLayers } from './layered-map.js'
 import { compileAuthorityHook, compileAuthorityHookAsync, hookAcceptsPost, hookAuthorizes, type AuthorityHookKind } from './authority-hooks.js'
 import { PinnedWasmRejectedError, type PinnedWasm } from '@chronolog/materializer/pinned-wasm'
@@ -770,7 +770,7 @@ export type AuthorityAssertion =
   | { readonly relation: 'remove_person'; readonly accountId: string }
   /**
    * Ask who has all of `capabilities` on `target`, under a name (needs `govern`), so that members can show it
-   * to others with a short proof (docs/AUTHORITY_MODEL.md §12). Each role asks for itself on the page, by its own name. `null` takes the question back.
+   * to others with a short proof (docs/AUTHORITY_MODEL.md §2.10). Each role asks for itself on the page, by its own name. `null` takes the question back.
    */
   | { readonly relation: 'audience'; readonly name: string; readonly question: AudienceQuestion | null }
   /**
@@ -781,10 +781,15 @@ export type AuthorityAssertion =
   /** Write the seats of these people anew (none named: one's own), where some of their cohorts have ended. Any member may. */
   | { readonly relation: 'refresh'; readonly people: readonly string[] }
   /**
-   * The commitment of the secret that all devices of the author's person hold (`memberCommitment`). In a join
-   * it counts only where their seat has none that counts.
+   * Digests of the secrets that the devices of the author's person hold (`memberChanging`, `memberLasting`). The one that stays
+   * comes with a seat's first and with no later one. A join names both, and they count only where the seat has none.
    */
-  | { readonly relation: 'seat_secret'; readonly commitmentHex: string }
+  | { readonly relation: 'seat_secret'; readonly changingHex: string; readonly lastingHex: string | null }
+  /**
+   * Give a person (`acct:<id>`, or a key without an account) a seat as if they were new here, because they lost the secret that
+   * stays. The old one is emptied. Whoever may let them in does it, and never they themselves: it makes one person more.
+   */
+  | { readonly relation: 'new_seat'; readonly person: string }
   /**
    * Withdraw facts of a domain without an order of its own (needs `moderate`): replicas fold them as
    * if never sent, the service stops serving and keeping them, and they are never sequenced again.
@@ -1467,8 +1472,8 @@ export interface JoinRequest {
   readonly role?: string
   /** The organization groups the device's attestation named, for whoever approves it. */
   readonly groups?: readonly string[]
-  /** The commitment its join carried (`seat_secret`), which counts once it is let in. */
-  readonly commitment?: string
+  /** The digests its join carried (`seat_secret`), which count once it is let in. */
+  readonly secret?: SeatDigests
   /** The name its join carried (`display_name`): approvers see it, and it is the member's once let in. */
   readonly displayName?: string
   readonly requestedAtMs: number
@@ -1679,7 +1684,9 @@ function assertionToPart(a: AuthorityAssertion): FactPart {
     case 'signers_say':
       return { kind: 'assertion', relation: 'signers_say', tuple: [a.ask, a.step.number, a.step.hash, bytesToHex(encodeKernelCbor(a.word))] }
     case 'seat_secret':
-      return { kind: 'assertion', relation: 'seat_secret', tuple: [a.commitmentHex] }
+      return { kind: 'assertion', relation: 'seat_secret', tuple: [a.changingHex, a.lastingHex ?? ''] }
+    case 'new_seat':
+      return { kind: 'assertion', relation: 'new_seat', tuple: [a.person] }
     case 'display_name':
       return { kind: 'assertion', relation: 'display_name', tuple: [a.displayName ?? ''] }
     case 'domain_lane':
@@ -2115,7 +2122,10 @@ export function partToAssertion(part: FactPart): AuthorityAssertion | null {
       if (t.length > MAX_REFRESH || !t.every((who, i) => isStr(who) && isSomebody(who) && (i === 0 || t[i - 1]! < who))) return null
       return { relation: 'refresh', people: t as string[] }
     case 'seat_secret':
-      return t.length === 1 && typeof t[0] === 'string' && HEX32.test(t[0]) ? { relation: 'seat_secret', commitmentHex: t[0] } : null
+      if (t.length !== 2 || typeof t[0] !== 'string' || !HEX32.test(t[0]) || typeof t[1] !== 'string' || (t[1] !== '' && !HEX32.test(t[1]))) return null
+      return { relation: 'seat_secret', changingHex: t[0], lastingHex: t[1] === '' ? null : t[1] }
+    case 'new_seat':
+      return t.length === 1 && isStr(t[0]) && isSomebody(t[0]) ? { relation: 'new_seat', person: t[0] } : null
     case 'display_name':
       if (t.length !== 1 || typeof t[0] !== 'string' || (t[0] !== '' && !validDisplayName(t[0]))) return null
       return { relation: 'display_name', displayName: t[0] === '' ? null : t[0] }
@@ -2657,7 +2667,7 @@ export interface AuthorityRegistersRecord {
   readonly joinGroups: ReadonlyMap<string, readonly string[]>
   /** Accounts that were removed with all their devices (`remove_person`), and when: only somebody's new grant or invite lets them in again. */
   readonly removedPeople: ReadonlyMap<string, number>
-  /** Everybody's seat, by person: an account's subject, or that of a key without one (docs/AUTHORITY_MODEL.md §12). */
+  /** Everybody's seat, by person: an account's subject, or that of a key without one (docs/AUTHORITY_MODEL.md §2.10). */
   readonly seats: ReadonlyMap<string, SeatRegister>
   /** The number of each cohort, by name: a group, an organization, a scope's keyrings, those granted a role directly, a list's. */
   readonly cohorts: ReadonlyMap<string, CohortRegister>
@@ -3926,6 +3936,7 @@ export type AuthorityRejection =
   | 'AUTHORITY_UNAUTHORIZED'
   /** Somebody would have more devices, groups and roles of their own than a seat has room for (`MAX_SLOTS`). */
   | 'AUTHORITY_SEAT_FULL'
+  | 'AUTHORITY_SEAT_SECRET'
   | SignersRefusal['code']
   /** Only a step of who signs does this (`signers_ask`). */
   | 'SIGNERS_BY_STEP'
@@ -4073,6 +4084,9 @@ function withQuorumCaps(state: AuthorityState, author: string, gated: readonly s
 /** What the approvers of a proposal hold together. No list gives a role without a name, so nobody is in it otherwise. */
 const QUORUM = listCohort('', 'quorum')
 
+const digestsOf = (a: { readonly changingHex: string; readonly lastingHex: string | null }): SeatDigests =>
+  ({ changing: hexToBytes(a.changingHex), ...(a.lastingHex !== null ? { lasting: hexToBytes(a.lastingHex) } : {}) })
+
 /**
  * Bring the seats, cohorts and audiences of `next` up to date with a fact, once its rights are worked out
  * (`after`). Returns somebody whose devices and cohorts are more than a seat has room for.
@@ -4081,8 +4095,9 @@ function settleRights(genesis: AuthorityGenesis, before: AuthorityRegisters | un
   readonly id: Uint8Array
   readonly fresh: readonly string[]
   readonly again?: Iterable<string>
-  readonly secrets?: ReadonlyMap<string, Uint8Array>
-  readonly offered?: ReadonlyMap<string, Uint8Array>
+  readonly secrets?: ReadonlyMap<string, SeatDigests>
+  readonly offered?: ReadonlyMap<string, SeatDigests>
+  readonly anew?: ReadonlySet<string>
   readonly declared?: ReadonlyMap<string, AudienceQuestion | undefined>
 }): string | null {
   const members = memberIndex(next)
@@ -4090,9 +4105,10 @@ function settleRights(genesis: AuthorityGenesis, before: AuthorityRegisters | un
   return settleSeats(next, before === undefined ? { state: after, knows: () => false } : seatSide(before), { ...seatSide(next), state: after }, members, {
     id: fact.id,
     atMs: next.timeMs,
-    people: new Set([...people, ...fact.again ?? [], ...fact.secrets?.keys() ?? [], ...fact.offered?.keys() ?? []]),
+    people: new Set([...people, ...fact.again ?? [], ...fact.secrets?.keys() ?? [], ...fact.offered?.keys() ?? [], ...fact.anew ?? []]),
     secrets: fact.secrets ?? new Map(),
     offered: fact.offered ?? new Map(),
+    anew: fact.anew ?? new Set(),
     ways: ways || before === undefined || leadsElsewhere(genesis, before, next),
     fresh: fact.fresh,
     declared: fact.declared ?? new Map(),
@@ -4428,7 +4444,7 @@ export function applyAuthorityFact(
   // Whether this fact applied a proposal (then the quorum consented to what it changes)
   let appliedProposal = false
   // What this fact says of seats and audiences: secrets by person (those of joins only where none counts), seats to write anew, questions
-  const secrets = new Map<string, Uint8Array>(), offered = new Map<string, Uint8Array>()
+  const secrets = new Map<string, SeatDigests>(), offered = new Map<string, SeatDigests>(), anew = new Set<string>()
   const again = new Set<string>()
   const declared = new Map<string, AudienceQuestion | undefined>()
   // Devices this fact recovered (`recover`): the guardians the page set decided their identity
@@ -4853,7 +4869,7 @@ export function applyAuthorityFact(
           if (request.accountId !== undefined) setOrganizations(request.accountId, request.groups ?? [])
           if (role !== undefined) putGrant(subject, role, PAGE)
           adoptRequestName(a.principalHex, request)
-          if (request.commitment !== undefined) offered.set(holderOf(device), hexToBytes(request.commitment))
+          if (request.secret !== undefined) offered.set(holderOf(device), request.secret)
           break
         }
         case 'default_role': {
@@ -5657,7 +5673,21 @@ export function applyAuthorityFact(
         case 'seat_secret': {
           const who = holderOf(me)
           if (!liveDevices(seatSide(next), who).includes(me)) return reject('AUTHORITY_UNAUTHORIZED', 'only a device on the page has a seat')
-          secrets.set(who, hexToBytes(a.commitmentHex))
+          // What was done once stays done: nobody gives a seat another lasting secret, whatever they may do on the page
+          if (secrets.has(who) || (next.seats.get(who)?.lasting === undefined) !== (a.lastingHex !== null)) {
+            return reject('AUTHORITY_SEAT_SECRET', "a seat's lasting secret comes with its first, and with no other")
+          }
+          secrets.set(who, digestsOf(a))
+          break
+        }
+        case 'new_seat': {
+          if (holderOf(me) === a.person || accountSubject(next.accounts.get(author) ?? next.keyringOwners.get(author)?.accountId ?? '') === a.person) return reject('AUTHORITY_UNAUTHORIZED', 'somebody else gives a person a new seat')
+          const devices = liveDevices(seatSide(next), a.person)
+          if (devices.length === 0 || !next.seats.has(a.person)) return reject('AUTHORITY_MALFORMED', `${a.person} has no seat on this page`)
+          let refused = need('admit', PAGE, 'giving a new seat') ?? dominate(a.person, `giving ${a.person} a new seat`)
+          for (const d of devices) refused ??= dominate(d, `giving ${a.person} a new seat`)
+          if (refused !== null) return refused
+          anew.add(a.person)
           break
         }
         case 'display_name': {
@@ -5945,8 +5975,8 @@ export function applyAuthorityFact(
   // So with its secret
   if (joinSecret !== undefined) {
     const request = next.joinRequests.get(author)
-    if (request !== undefined) next.joinRequests.set(author, { ...request, commitment: joinSecret.commitmentHex })
-    else offered.set(holderOf(me), hexToBytes(joinSecret.commitmentHex))
+    if (request !== undefined) next.joinRequests.set(author, { ...request, secret: digestsOf(joinSecret) })
+    else offered.set(holderOf(me), digestsOf(joinSecret))
   }
   // A quorum its approvers cannot reach would lock governance for good. What other logs decide
   // (delegated cuts this fact relays, grants that expired) is never this fact's to refuse: it is
@@ -6001,7 +6031,7 @@ export function applyAuthorityFact(
       }
     }
   }
-  const full = settleRights(genesis, regs, next, after, { id: hexToBytes(factId ?? computeFactId(fact)), fresh, again, secrets, offered, declared })
+  const full = settleRights(genesis, regs, next, after, { id: hexToBytes(factId ?? computeFactId(fact)), fresh, again, secrets, offered, anew, declared })
   if (full !== null) return refuseAfter('AUTHORITY_SEAT_FULL', `${full} would have more than ${MAX_SLOTS} devices, groups and roles of its own`)
   if (assertions.every(a => a.relation === 'refresh') && [...again].every(who => next.seats.get(who) === regs.seats.get(who))) {
     return refuseAfter('AUTHORITY_MALFORMED', 'nothing has ended in these seats')

@@ -4058,6 +4058,12 @@ export class LogApplicationSession {
     if (!keys.has(this.publicKeyHex)) for (const view of options.views ?? []) await this.updateViewSigners(view)
   }
 
+  /**
+   * Give a person (`acct:<id>`, or a key without an account) a new seat, because they lost the secret behind what they did once and for
+   * good (`seatSecrets`): to whoever counts seats they are somebody new. How often is for the page to say. Nobody does it for themselves.
+   */
+  async newSeat(person: string): Promise<void> { await this.#authority([{ relation: 'new_seat', person }]) }
+
   async #removeDevice(principalHex: string): Promise<void> {
     if (this.session.authority?.latest().registers.keyringScopes.has(principalHex) === true) return this.revokeKeyring(principalHex)
     await this.#remove(new Set([principalHex]), { relation: 'revoke_device', principalHex })

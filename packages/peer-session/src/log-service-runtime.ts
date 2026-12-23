@@ -32,7 +32,7 @@ import { declaredContent } from './log-programs.js'
 import { GENESIS_POSITION } from './domain-records.js'
 import { domainFinalityAt, registryAt } from './datalog-authority.js'
 import { isSeatGroup } from './authority-seats.js'
-import { seatBoxProblem } from './seat-secrets.js'
+import { seatBoxProblem, seatNames } from './seat-secrets.js'
 import { laneSegments, SessionLanes, type LaneSegment } from './log-session-lane.js'
 import { isSequencePolicy, packCertificate, sequenceBatchDigest, unpackCertificate, type PackedCertificate, type SequenceCertificate } from './settled-sequence.js'
 import { NOTICE_RESULT_BYTES, NOTICE_RESULT_COUNT, packResults, packResultsFromNodes, type ResultNode } from './log-result-nodes.js'
@@ -908,8 +908,8 @@ export class LogService {
 
   async #putLockbox(log: HostLogState, lb: GroupLockbox): Promise<void> {
     const logId = log.genesis.logId
-    // The person's secrets before these open nothing any more
-    if (isSeatGroup(lb.group)) for (const old of await this.#lockboxesFor(log, lb.recipientHex)) if (isSeatGroup(old.group)) {
+    // A secret that the person's seat no longer names opens nothing any more
+    if (isSeatGroup(lb.group)) for (const old of await this.#lockboxesFor(log, lb.recipientHex)) if (isSeatGroup(old.group) && !seatNames(log.authority, old)) {
       this.#del(LogStoreKeys.lockbox(logId, old.group, old.epoch, old.recipientHex))
       this.#del(LogStoreKeys.recipientLockbox(logId, old.recipientHex, old.group, old.epoch))
     }

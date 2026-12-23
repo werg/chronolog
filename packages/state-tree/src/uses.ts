@@ -1,5 +1,5 @@
 /**
- * What a shown right is for (docs/AUTHORITY_MODEL.md §12): two hashes that whoever checks makes itself, from
+ * What a shown right is for (docs/AUTHORITY_MODEL.md §2.10): two hashes that whoever checks makes itself, from
  * what it asked and what it sees, never taking one from whoever shows. Each is the root of a map with exactly
  * these fields, null where there is nothing, so nothing can be left out unnoticed.
  */

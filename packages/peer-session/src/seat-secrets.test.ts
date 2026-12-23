@@ -1,5 +1,5 @@
 import { bytesToHex, hexToBytes } from '@chronolog/canonical'
-import { memberCommitment, memberTag } from '@chronolog/crypto'
+import { memberChanging, memberCommitment, memberLasting, memberTag } from '@chronolog/crypto'
 import { MemoryBytesStore } from '@chronolog/records'
 import { describe, expect, it } from 'vitest'
 import { deviceSubjectOf, seatDevices, signHostRequest } from './datalog-authority.js'
@@ -37,20 +37,22 @@ async function page(domain: Pick<DomainOptions, 'privacy'> = {}) {
 }
 const has = (app: LogApplicationSession) => {
   const s = app.session.seatSecrets.current
-  return s === null ? null : [bytesToHex(s.secret), bytesToHex(s.stays)]
+  return s === null ? null : [bytesToHex(s.secret), s.stays === null ? null : bytesToHex(s.stays)]
 }
+const commitmentTo = ([secret, stays]: readonly (string | null)[]): string => bytesToHex(memberCommitment(memberChanging(hexToBytes(secret!)), memberLasting(hexToBytes(stays!))))
 const seat = (app: LogApplicationSession, who: string) => app.session.authority!.latest().registers.seats.get(who)!
 
 describe('the secrets of a person', () => {
   it('come with the first device, go to the others once, and outlast a reopened page', async () => {
     const p = await page(), [phone, laptop, tablet] = [createLogIdentity(), createLogIdentity(), createLogIdentity()], disk = new MemoryBytesStore()
     const a = await p.join(phone, 'ann', disk), first = has(a)!
-    expect(bytesToHex(seat(a, 'acct:ann').who)).toBe(bytesToHex(memberCommitment(hexToBytes(first[0]!), hexToBytes(first[1]!))))
+    expect(bytesToHex(seat(a, 'acct:ann').who)).toBe(commitmentTo(first))
     const b = await p.join(laptop, 'ann')
     expect([has(b), b.session.seatSecrets.waits]).toEqual([null, true])
     p.boxes.sent = 0
     await a.sync()
-    expect(p.boxes.sent).toBe(1)
+    // One box for each secret
+    expect(p.boxes.sent).toBe(2)
     // What came is there without anybody looking after the page
     await expect.poll(async () => { await b.sync(); return has(b) }).toEqual(first)
     // The second device hands it on as well as the first, and nobody seals twice, also after a reopening
@@ -98,16 +100,16 @@ describe('the secrets of a person', () => {
 
   it('go by the service to nobody else, and are not taken from anybody else', async () => {
     const p = await page(), [phone, laptop, eve] = [createLogIdentity(), createLogIdentity(), createLogIdentity()]
-    const a = await p.join(phone, 'ann'), b = await p.join(laptop, 'ann'), e = await p.join(eve, 'eve'), group = `seat:${bytesToHex(seat(a, 'acct:ann').who)}`
+    const a = await p.join(phone, 'ann'), b = await p.join(laptop, 'ann'), e = await p.join(eve, 'eve'), group = `seat:${bytesToHex(seat(a, 'acct:ann').changing!)}`
     const box = (to: LogPrincipalIdentity, as = group) => sealGroupLockbox({
-      logId: p.genesis.logId, group: as, epoch: 1, epochKey: new Uint8Array(32).fill(1), pseudonymSeed: new Uint8Array(32).fill(2), recipientPublicKeyHex: to.publicKeyHex, recipientWrapPublicKey: to.wrapPublicKey,
+      logId: p.genesis.logId, group: as, epoch: 1, epochKey: new Uint8Array(32).fill(1), recipientPublicKeyHex: to.publicKeyHex, recipientWrapPublicKey: to.wrapPublicKey,
     })
     const store = async (signer: LogPrincipalIdentity, lockbox: Awaited<ReturnType<typeof box>>) => p.host.storeLockboxes(p.genesis.logId, signHostRequest({ action: 'store_lockboxes', logId: p.genesis.logId, body: { lockboxes: [lockbox] }, issuedAtMs: Date.now(), signer }))
     expect(await store(eve, await box(laptop))).toEqual({ ok: false, reason: 'LOCKBOX_SEAT_UNKNOWN' })
     expect(await store(phone, await box(eve))).toEqual({ ok: false, reason: 'LOCKBOX_UNAUTHORIZED_RECIPIENT' })
     expect(await store(phone, await box(laptop, `seat:${'0'.repeat(64)}`))).toEqual({ ok: false, reason: 'LOCKBOX_SEAT_UNKNOWN' })
     // A box that does not hold what the log says stays unopened
-    await expect(b.session.seatSecrets.open(await box(laptop))).rejects.toThrow('SEAT_SECRET_NOT_ON_LOG')
+    for (const digest of [seat(a, 'acct:ann').changing!, seat(a, 'acct:ann').lasting!]) await expect(b.session.seatSecrets.open(await box(laptop, `seat:${bytesToHex(digest)}`))).rejects.toThrow('SEAT_SECRET_NOT_ON_LOG')
     expect(has(b)).toBe(null)
     for (const app of [a, b, e, p.owner]) await app.close()
   })
@@ -123,15 +125,15 @@ describe('the secrets of a person', () => {
     await a.sync()
     const regs = a.session.authority!.latest().registers, subject = deviceSubjectOf(keyring.publicKeyHex)
     expect([seatDevices(regs, subject), regs.seats.get(subject)?.since ?? 0]).toEqual([[], 0])
-    expect(await a.session.submitAuthorityAs(keyring, [{ relation: 'seat_secret', commitmentHex: 'a'.repeat(64) }])).toMatchObject({ ok: false, code: 'AUTHORITY_UNAUTHORIZED' })
-    // The phone is gone, and the laptop has the secrets from the keyring at once
-    const first = has(a), marks = (app: LogApplicationSession) => has(app)!.map(s => bytesToHex(memberTag(hexToBytes(s), new Uint8Array(32).fill(7)))), before = marks(a), row = seat(a, 'acct:ann')
+    expect(await a.session.submitAuthorityAs(keyring, [{ relation: 'seat_secret', changingHex: 'a'.repeat(64), lastingHex: null }])).toMatchObject({ ok: false, code: 'AUTHORITY_UNAUTHORIZED' })
+    // The phone is gone, and the laptop has the changing secret from the keyring at once. The lasting one went to no keyring
+    const first = has(a)!, mark = (app: LogApplicationSession) => bytesToHex(memberTag(hexToBytes(has(app)![0]!), new Uint8Array(32).fill(7), seat(app, 'acct:ann').seat)), before = mark(a), row = seat(a, 'acct:ann')
     await a.close()
     const b = await p.join(laptop, 'ann')
     await b.session.adoptGroupKeys(keyring)
-    expect(has(b)).toEqual(first)
+    expect(has(b)).toEqual([first[0], null])
     // So one question gets the same mark from both, and no right was lost by the change of device
-    expect([marks(b), bytesToHex(seat(b, 'acct:ann').who), seat(b, 'acct:ann').secretSince]).toEqual([before, bytesToHex(row.who), row.secretSince])
+    expect([mark(b), bytesToHex(seat(b, 'acct:ann').who), seat(b, 'acct:ann').secretSince]).toEqual([before, bytesToHex(row.who), row.secretSince])
     for (const app of [b, p.owner]) await app.close()
   })
 
@@ -148,18 +150,58 @@ describe('the secrets of a person', () => {
     const at = Date.now(), use = { asker: 'another-log', question: 'writers', action: null, account: null, channel: null, until: at + 60_000 }
     const { root, right } = b.session.showRight(use)!
     expect(checkNamedRight(root, { log: p.genesis.logId, use, at }, right)).not.toBe(null)
-    // On the person's word there are new ones, and the next device has them
+    // On the person's word there is a new one, and the next device has it. The lasting one cannot be made anew
+    const lasting = bytesToHex(seat(b, 'acct:ann').lasting!)
     expect(await b.session.seatSecrets.renew()).toBe(true)
     const renewed = has(b)!, tablet = createLogIdentity()
-    expect([b.session.seatSecrets.waits, bytesToHex(seat(b, 'acct:ann').who)]).toEqual([false, bytesToHex(memberCommitment(hexToBytes(renewed[0]!), hexToBytes(renewed[1]!)))])
+    expect([b.session.seatSecrets.waits, renewed[1], bytesToHex(seat(b, 'acct:ann').lasting!), bytesToHex(seat(b, 'acct:ann').who) === who]).toEqual([false, null, lasting, false])
     expect(b.session.authority!.latest().registers.audiences.get('writers')!.lost).toBe(lost)
     const c = await p.join(tablet, 'ann')
     await b.sync()
     await expect.poll(async () => { await c.sync(); return has(c) }).toEqual(renewed)
-    // Renewed where the device has them, the lasting one goes along
-    expect(await c.session.seatSecrets.renew()).toBe(true)
-    expect([has(c)![0] === renewed[0], has(c)![1]]).toEqual([false, renewed[1]])
+    // A new seat, from somebody who lets people in, has both again
+    await p.owner.sync()
+    await p.owner.newSeat('acct:ann')
+    await b.sync()
+    const anew = has(b)!
+    expect([anew[0] === renewed[0], bytesToHex(seat(b, 'acct:ann').who)]).toEqual([false, commitmentTo(anew)])
+    await expect.poll(async () => { await c.sync(); return has(c) }).toEqual(anew)
     for (const app of [b, c, p.owner]) await app.close()
+  })
+
+  it('meet again when a device that was away brings the lasting one', async () => {
+    const p = await page(), disk = new MemoryBytesStore(), phone = createLogIdentity()
+    const a = await p.join(phone, 'ann', disk), first = has(a)!
+    await a.close()
+    const b = await p.join(createLogIdentity(), 'ann')
+    expect(await b.session.seatSecrets.renew()).toBe(true)
+    await b.sync()
+    const again = await p.open(phone, disk)
+    await expect.poll(async () => { await again.sync(); return has(again) }).toEqual([has(b)![0], first[1]])
+    await expect.poll(async () => { await b.sync(); return has(b) }).toEqual(has(again))
+    for (const app of [again, b, p.owner]) await app.close()
+  })
+
+  it('go to a keyring for good only where the person picked it', async () => {
+    const p = await page(), [phone, passkey, other, stranger] = [createLogIdentity(), createLogIdentity(), createLogIdentity(), createLogIdentity()]
+    const a = await p.join(phone, 'ann'), first = has(a)!
+    await p.owner.sync()
+    expect(await p.owner.session.submitAuthority([{ relation: 'admit', principalHex: phone.publicKeyHex, accountId: 'ann' }, { relation: 'grant', subject: 'acct:ann', role: 'admin', target: 'page' }])).toMatchObject({ ok: true })
+    await a.sync()
+    await a.enrollKeyring(passkey, { scope: 'account' })
+    await a.enrollKeyring(other, { scope: 'home' })
+    await a.sync()
+    await expect(a.session.seatSecrets.keepLastingWith([stranger.publicKeyHex])).rejects.toThrow('SEAT_SECRET_KEYRING')
+    await a.session.seatSecrets.keepLastingWith([passkey.publicKeyHex])
+    await a.sync()
+    await a.close()
+    for (const [keyring, stays] of [[other, null], [passkey, first[1]]] as const) {
+      const b = await p.join(createLogIdentity(), 'ann')
+      await b.session.adoptGroupKeys(keyring)
+      expect(has(b)).toEqual([first[0], stays])
+      await b.close()
+    }
+    await p.owner.close()
   })
 })
 

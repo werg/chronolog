@@ -1,5 +1,5 @@
 /**
- * Seats, cohorts and audiences (docs/AUTHORITY_MODEL.md §12): what the fold keeps so that people can
+ * Seats, cohorts and audiences (docs/AUTHORITY_MODEL.md §2.10): what the fold keeps so that people can
  * show a right to others with one short proof. A person's seat has their own cohorts and nothing of
  * what those lead to; an audience's row has, for each cohort, until when it leads there. So a role
  * for a group of any size, a cut or a changed role writes audience rows and nobody's seat.
@@ -11,10 +11,10 @@ import {
   ACCOUNT_COHORT, AGENT_COHORT, ANYONE, COHORT_BITS, MAX_SLOTS, MINUTE, NEVER, NOT_HELD, PAGE, SIGNED_IN, UNNAMED, UNNAMED_COHORT, actsAs, cohortsOf, cohortUntil, directGrant, endMinute,
   isSomebody, startMinute, type AuthorityFacts, type AuthorityState, type RoleDefinition,
 } from '@chronolog/authority'
-import { vacantSeat } from '@chronolog/crypto'
+import { memberCommitment, vacantSeat } from '@chronolog/crypto'
 import type { Members } from './authority-members.js'
 
-/** A lockbox of a group that begins like this has a person's secrets (`SeatSecrets`): their seat's commitment follows. */
+/** A lockbox of a group that begins like this has one of a person's secrets (`SeatSecrets`): its digest in their seat follows. */
 export const SEAT_GROUP = 'seat:'
 export const isSeatGroup = (group: string): boolean => group.startsWith(SEAT_GROUP)
 
@@ -27,10 +27,12 @@ export interface SeatRegister {
   readonly seat: number
   /** The id of the fact that last wrote it. */
   readonly fact: Uint8Array
-  /** The commitment of the person's secret, or `vacantSeat` where none counts. */
+  /** `memberCommitment` of the two digests below, or `vacantSeat` where the first is none. */
   readonly who: Uint8Array
-  /** The last commitment the person's devices sent. It stays where it no longer counts: a device that was away still finds what was sealed under it. */
-  readonly last?: Uint8Array
+  /** Digest of the person's secret that changes, where one counts. */
+  readonly changing?: Uint8Array
+  /** Digest of the one that stays: the first the seat got, for good. */
+  readonly lasting?: Uint8Array
   readonly cohorts: CohortEnds
   /** Since when they are a member, and since when the secret counts (minutes; 0: they are none, or none does). */
   readonly since: number
@@ -92,15 +94,26 @@ export function liveDevices({ state, knows }: SeatSide, who: string): readonly s
   return keys.filter(device => actsAs(state, device) === who).sort()
 }
 
+/** The digests of the secrets somebody's device sent. */
+export interface SeatDigests {
+  readonly changing: Uint8Array
+  readonly lasting?: Uint8Array
+}
+
+/** The name of a seat that nobody has any more: whoever had it got a new one (`new_seat`). */
+const leftSeat = (seat: number): string => `seat:${seat}`
+
 /** What a fact says of seats and audiences beside what it changes in the authority. */
 export interface SeatFact {
   readonly id: Uint8Array
   readonly atMs: number
   /** People whose own part may have changed, and those whose seat it asks to write anew. */
   readonly people: ReadonlySet<string>
-  /** New commitments, by person, and those of joins, which count only where none does. */
-  readonly secrets: ReadonlyMap<string, Uint8Array>
-  readonly offered: ReadonlyMap<string, Uint8Array>
+  /** Digests of new secrets, by person, and those of joins, which count only where none does. */
+  readonly secrets: ReadonlyMap<string, SeatDigests>
+  readonly offered: ReadonlyMap<string, SeatDigests>
+  /** Who gets a seat as if they were new here. */
+  readonly anew: ReadonlySet<string>
   /** Whether cohorts may lead elsewhere now: roles, cuts, groups in groups, grants to sets, a topic's domain, what a list gives. */
   readonly ways: boolean
   /** Cohorts made in this fact. */
@@ -123,28 +136,37 @@ export function settleSeats(next: SeatRegisters, before: SeatSide, after: SeatSi
   const now = Math.floor(fact.atMs / MINUTE)
   const losses: Loss[] = []
   for (const who of [...fact.people].sort()) {
-    const old = next.seats.get(who)
-    const devices = liveDevices(after, who), had = old === undefined || old.since === 0 ? [] : liveDevices(before, who)
+    const devices = liveDevices(after, who), stood = next.seats.get(who)
+    // Somebody whom the same fact takes off the page gets no new one
+    const old = fact.anew.has(who) && devices.length > 0 ? undefined : stood
+    if (stood !== undefined && old === undefined) {
+      // Nobody passes with the old one and the new one: every pass that one of their rights led to is looked at again
+      losses.push({ had: stood.cohorts, has: [] })
+      next.seats.delete(who)
+      next.seats.set(leftSeat(stood.seat), { seat: stood.seat, fact: fact.id, who: vacantSeat(stood.who, fact.id), cohorts: [], since: 0, secretSince: 0 })
+    }
+    const had = old === undefined || old.since === 0 ? [] : liveDevices(before, who)
     if (old === undefined && devices.length === 0) continue
     const gone = had.some(d => !devices.includes(d))
     const cohorts = devices.length === 0 ? [] : ownCohorts(next.cohorts, after.state, who, fact.atMs)
     if (devices.length + cohorts.length > MAX_SLOTS) return who
     const emptied = old === undefined || gone
-    const secret = devices.length === 0 ? undefined : fact.secrets.get(who) ?? (emptied || old.secretSince === 0 ? fact.offered.get(who) : undefined)
-    if (old !== undefined && had.join() === devices.join() && secret === undefined && same(old.cohorts, cohorts)) continue
+    const given = devices.length === 0 ? undefined : fact.secrets.get(who) ?? (emptied || old.secretSince === 0 ? fact.offered.get(who) : undefined)
+    const lasting = old?.lasting ?? given?.lasting, changing = lasting === undefined ? undefined : given?.changing
+    if (old !== undefined && had.join() === devices.join() && changing === undefined && same(old.cohorts, cohorts)) continue
     // Whoever lost a device lost all they had on it
     if (gone || (old?.cohorts ?? []).some(([number, until]) => until >= now && endIn(cohorts, number) < until)) losses.push({ had: old!.cohorts, has: gone ? [] : cohorts })
-    const last = secret ?? old?.last
     const since = devices.length === 0 ? 0 : old === undefined || old.since === 0 ? startMinute(fact.atMs) : old.since
     next.seats.set(who, {
       seat: old?.seat ?? next.seats.size,
       fact: fact.id,
-      who: secret ?? (emptied ? vacantSeat(old?.who ?? NO_ONE, fact.id) : old.who),
-      ...(last !== undefined ? { last } : {}),
+      who: changing !== undefined ? memberCommitment(changing, lasting!) : emptied ? vacantSeat(old?.who ?? NO_ONE, fact.id) : old.who,
+      ...(changing !== undefined ? { changing } : !emptied && old.changing !== undefined ? { changing: old.changing } : {}),
+      ...(lasting !== undefined ? { lasting } : {}),
       cohorts,
       since,
-      // The same minute as `since` means the person's first secret here: no later one gets it, not after a removal either
-      secretSince: secret !== undefined ? Math.max(startMinute(fact.atMs), old?.last === undefined ? 0 : since + 1) : emptied ? 0 : old.secretSince,
+      // The same minute as `since` means the seat's first secret: no later one gets it, not after a removal either
+      secretSince: changing !== undefined ? Math.max(startMinute(fact.atMs), old?.lasting === undefined ? 0 : since + 1) : emptied ? 0 : old.secretSince,
     })
   }
   settleAudiences(next, after.state, members, fact, losses, now)

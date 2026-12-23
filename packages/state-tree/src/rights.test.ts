@@ -30,6 +30,10 @@ describe('a right shown by name', () => {
     }
   })
 
+  it('has the bytes of the vectors for the half without a name', () => {
+    for (const v of vectors.unnamed) expect(encodeUnnamed({ ...v, who: hex(v.who), cohorts: BigInt(v.cohorts), ending: BigInt(v.ending) })).toEqual(hex(v.bytes))
+  })
+
   it('is held until the earlier of two ends, by each device of the person', () => {
     const tree = log(), root = tree.root
     const ask = (device: Uint8Array, at = NOW * MIN) => ({ audience: 'writers', device, at })

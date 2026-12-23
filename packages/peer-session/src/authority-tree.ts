@@ -1,5 +1,5 @@
 /**
- * The state of a log's authority as a state tree (docs/STATE_TREE.md, docs/AUTHORITY_MODEL.md §12): the
+ * The state of a log's authority as a state tree (docs/STATE_TREE.md, docs/AUTHORITY_MODEL.md §2.10): the
  * root whoever signs for the log names, and the short proofs others check under it.
  *
  *     seats, seats/1, …   the records of all seats, in lists by number (`SeatRegister`)

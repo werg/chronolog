@@ -1,5 +1,5 @@
 /**
- * A right somebody shows by name to another log, a page or a Space (docs/AUTHORITY_MODEL.md §12): two rows of
+ * A right somebody shows by name to another log, a page or a Space (docs/AUTHORITY_MODEL.md §2.10): two rows of
  * the log's authority under a root the asker knows from a signed point, and the device's own signature over
  * what it is for. Whoever is shown it learns the device's key, the seat's number and the one cohort.
  */

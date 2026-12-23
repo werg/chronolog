@@ -384,12 +384,13 @@ Every hash is standard BLAKE3 `keyed_hash(key, input)` with 32 bytes of output, 
 | `seat-empty` | salt | 32 | `c5c2e2c43711d5c49c3f161d1c4908ab4e2d651ad5c7f007323907822a908e30` |
 | `seat-inner` | two slots, or two of these | 64 | `e7347d83f35c4c085ceae21fdf4ba53fed4cda9d0dce932d9673bcb32b708586` |
 | `seat-self` | the record of a member without a name | 64 | `8b4dbe8a486a3a62f43a489e68c954ca897dbe9ef1dbe99652c107a84070731c` |
-| `commitment` | a member's secret ‖ `lasting` of the one that stays | 64 | `156a3ca03a9aec11ec0421a8df0239ffa4ca6dc5df5639b534d84441893ed536` |
+| `commitment` | `changing` ‖ `lasting` of a member's two secrets | 64 | `156a3ca03a9aec11ec0421a8df0239ffa4ca6dc5df5639b534d84441893ed536` |
+| `changing` | the secret that changes when a device leaves | 32 | `36938ab6b9b03f76351e5dab5afe3f784ae02181fc0b7181ed3cc23b4f58d892` |
 | `lasting` | the secret that stays | 32 | `09929f622abff5bf0add5c7fcbb13a43afc457df4cff4182dda2a9000c63f839` |
 | `vacant` | what stood in the seat before ‖ id of the fact | 64 | `f6642a14dab601a15ccd6f82c6b5bf61112d3f80b94f41077d5cd2e74e2dfca4` |
-| `tag` | a member's secret ‖ hash of the log and the purpose | 64 | `6a4fbd7cc0051aa777563e8562a042052edb1ba4ecf3f88ad4fac803b7d1b4ed` |
+| `tag` | a member's secret ‖ first 28 bytes of the hash of the log and the purpose ‖ number of the seat (4 bytes) | 64 | `6a4fbd7cc0051aa777563e8562a042052edb1ba4ecf3f88ad4fac803b7d1b4ed` |
 
-The last eleven are no part of the tree: they make what stands in a seat ([Rights, §12](AUTHORITY_MODEL.md)). A seat's inputs are filled with zeros up to 64 bytes. `EMPTY` is 32 zeros and no hash.
+The last twelve are no part of the tree: they make what stands in a seat ([Rights, §2.10](AUTHORITY_MODEL.md)). A seat's inputs are filled with zeros up to 64 bytes. `EMPTY` is 32 zeros and no hash.
 
 ### 8.2 Steps and places
 
