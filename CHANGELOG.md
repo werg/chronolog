@@ -8,6 +8,8 @@ upgrading **On-Log** pinned standard modules / deterministic-core versions.
 
 ### Outer shell
 
+- **A process proof follows the rules of a run, or names what it does not prove:** a changed file over the memory limit or 16 MiB, a drive file that is stored by reference or contradicts itself, a program that opens libraries, one with functions an engine may refuse, and a run that sees the log as files (`/src`, `/db`, `/proc`, `/sys`, `/www`) or opens `/dev/chronolog` ([WASI_PROCESS_PROOFS.md](docs/WASI_PROCESS_PROOFS.md)).
+
 ### On-log modules
 
 ## [0.3.8] - 2026-12-23

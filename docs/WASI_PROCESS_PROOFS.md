@@ -31,7 +31,7 @@ Both proving engines commit the same journal, a fixed-order JSON object:
 | Field | Meaning |
 | --- | --- |
 | `module` | Blob DAG root of the root module's bytes (`cas:sha256-…`), also when the descriptor names a package |
-| `metered` | SHA-256 of the bytes the metering rewriter produced (`instrumentWasmModule`); `null` when it rejected the module |
+| `metered` | SHA-256 of the bytes the metering rewriter produced (`instrumentWasmModule`); `null` when no engine ran them: the module was refused, or a segment lies outside its memory or table |
 | `preState` | `H("chronolog-wasi-pre-state/v2", salt ‖ stableJson{args, cwd, env, executables, intentId, io, maxFuel, maxMemoryBytes, packageInodes, packages, programLimits?, queriesLog, timeMs, writes})` |
 | `input` | `H("chronolog-wasi-input/v1", salt ‖ stdin)` |
 | `reads` | `H("chronolog-wasi-reads/v1", salt ‖ stableJson{entries, dirs, log, pure, users?})`: the read set the run observed, for every outcome |
@@ -357,8 +357,25 @@ the same image id. Proving time grows with segments, so for the 49 KB runs the c
 ## What is not covered
 
 - **Imports outside the profile:** CAS reads (`cas_get`, `cas_put`), `deflate_raw` and
-  `inflate_raw`, sockets, `mmap`, `poll_oneoff`, spawning a program by CAS reference,
-  non-integer JSON numbers in topic answers, and exception handling.
+  `inflate_raw`, sockets, `mmap`, `poll_oneoff`, `fd_stat` and `path_stat`, spawning a program by CAS
+  reference, non-integer JSON numbers in topic answers, and exception handling. A program may import
+  them: the guest refuses the run once one is called.
+- **The log as files.** `/src`, `/db`, `/proc`, `/sys` and `/www`, and the list of `/`, in a run that may
+  ask the log, and an open of `/dev/chronolog` in any run.
+- **Programs.** One that opens libraries (`dynamic_linking`), one with a feature of Wasm that only
+  some engines have (`wasm_features`), and one over the compile budget (`module_too_complex`). Any
+  other program the runtime refuses before it starts is proved to be refused: `admission.rs` checks a
+  program as the runtime does, in the same order.
+- **Large files and outputs.** The guest holds a file whole, and records what the runtime records
+  inline. It refuses, by name, a drive file or a changed file of more than 16 MiB or than the run's
+  memory limit (`large_file`; the runtime counts only what is written, so such a run may well have an
+  outcome), and an output with stdout or stderr that is no text, more than 16 KiB written to the
+  drive, or more than 64 KiB in all (`large_output`).
+- **Many questions.** More than 255 questions to the log, a question of more than 64 KiB, and JSON
+  nested more than 30 deep.
+- **Files by reference.** A drive file that is stored as a blob and not in pages (`file_by_reference`).
+- **Broken files.** A drive file whose pages contradict themselves: a page, or a node's child, that
+  is not among the links of the node naming it. The runtime answers the read with `EIO`.
 - **Quanta.** `wasi-proc-v3` quanta (Asyncify continuations: one quantum from a pre-snapshot
   commitment to a post-snapshot commitment) are refused. The quantum runtime is a separate
   1,655-line path whose snapshot format would need its own port.

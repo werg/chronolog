@@ -70,7 +70,7 @@ if (process.argv[2] === 'fixtures') {
   const run = promisify(execFile)
   const nice = (args: string[]) => run('nice', ['-n', '15', resolve(prover), ...args], { maxBuffer: 64 * 1024 * 1024, env: { RISC0_PROVER: 'ipc', ...process.env } })
   const cases = (JSON.parse(await readFile(resolve(FIXTURES, 'cases.json'), 'utf8')) as Case[])
-    .filter(c => c.journal !== undefined && (only.length === 0 || only.includes(c.name)))
+    .filter(c => c.journal !== undefined && c.refused === undefined && (only.length === 0 || only.includes(c.name)))
   await mkdir(resolve(work, 'inputs'), { recursive: true })
   const failures: string[] = [], refused: string[] = [], matched: string[] = [], unbuilt: string[] = []
   const jets = new Map<string, string | null>()
@@ -92,14 +92,14 @@ if (process.argv[2] === 'fixtures') {
         if (!existsSync(resolve(dir, 'jet.json'))) await nice(['jet-build', modulePath, String(input.maxMemoryBytes), dir])
         jets.set(key, dir)
       } catch (error) {
-        // A module the metering rewriter rejects has no translation; the reference proves that.
+        // A module no engine runs has no translation; the reference proves that.
         jets.set(key, null)
         console.log(`jet-build ${c.scenario.module}: ${(error as { stderr?: string }).stderr?.trim().split('\n').at(-1) ?? String(error)}`)
       }
     }
     const dir = jets.get(key)
     if (dir === null || dir === undefined) {
-      if (!c.journal!.includes('"outcome":"module_rejected"')) failures.push(`${c.name}: no jet for an accepted module`)
+      if (!c.journal!.includes('"metered":null')) failures.push(`${c.name}: no jet for an accepted module`)
       unbuilt.push(c.name)
       continue
     }

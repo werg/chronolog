@@ -59,6 +59,8 @@ export interface Case {
   readonly input?: JsonValue
   readonly journal?: string
   readonly unprovable?: string
+  /** The runtime has an outcome and a witness for the run, and the guest proves nothing: what its refusal names. */
+  readonly refused?: string
 }
 
 export async function seedDrive(cas: ContentAddressedStore, drive: NonNullable<Scenario['drive']>): Promise<string> {
@@ -167,7 +169,7 @@ export async function generateCases(cases: readonly Case[]): Promise<Case[]> {
   for (const c of cases) {
     try {
       const run = await runScenario(c.scenario)
-      out.push({ name: c.name, scenario: c.scenario, input: run.input as unknown as JsonValue, journal: run.journal })
+      out.push({ name: c.name, scenario: c.scenario, input: run.input as unknown as JsonValue, journal: run.journal, ...(c.refused === undefined ? {} : { refused: c.refused }) })
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error)
       if (!message.startsWith('WASI_PROCESS_NOT_PROVABLE:')) throw error
