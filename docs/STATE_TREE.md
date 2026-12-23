@@ -356,6 +356,7 @@ Every hash is standard BLAKE3 `keyed_hash(key, input)` with 32 bytes of output, 
 | `secret` | the same | 32 or 64 | `fbd6f750870c241ac1c5fa94d7db50caf52d503cb4fb9dc0b523d68c5e802f99` |
 | `salt` | secret ‖ digest | 64 | `7a78aba08534ffee4df5d56aa8efb68f8dcea7334628e560af4876970dd7e94c` |
 | `blind` | salt ‖ digest | 64 | `d470e2fa242586636b8da1197755aedb4a7539a1d574f248a990ab8fc85b0c7e` |
+| `edit-keys` | the keys of an edit (§8.8) | any | `7deff59390fad764f5220f868d1cb4b44df7312bd840268821ca87068d74254f` |
 | `commitment` | an unnamed member's secret | 32 | `156a3ca03a9aec11ec0421a8df0239ffa4ca6dc5df5639b534d84441893ed536` |
 | `tag` | that secret ‖ hash of the log and the purpose | 64 | `6a4fbd7cc0051aa777563e8562a042052edb1ba4ecf3f88ad4fac803b7d1b4ed` |
 
@@ -475,8 +476,10 @@ at level 0:       place
 6. No map goes below 256 turns. An entry's place agrees with the turns that lead to it.
 7. Beside an empty part of a map stands an inner node, opened. (An entry alone in its part would have to stand higher, and both sides empty would be one empty part.)
 8. A map's count is the number of its entries if no part is closed, and at least the number of entries and closed parts otherwise.
-9. No place lies more than 256 steps below the root.
+9. No place lies more than 256 steps below the root, and a map or list 256 steps below it has the count 0, also if its part is closed.
 10. The digests made from it by §8.3 to §8.6, with the salts it brings, lead to the root that the reader has.
+
+The first byte alone proves nothing while the root is closed: then both forms open for the same root, and every read and edit is `Missing`.
 
 The reader cannot check a salt without the secret of its place. Whoever has that does, with each edit (§8.8). **The bare digest under a blind has no form here**: a closed place shows the blind's digest, and an open one shows the salt together
 with what stands there. No read and no edit needs the bare digest, and with it anyone could try guesses at a short value. An edited place whose old content nobody looks at stays closed.
@@ -488,6 +491,8 @@ with what stands there. No read and no edit needs the bare digest, and with it a
   - in a map, for each key changed or gone through, the inner nodes on the way to it and the entry they end in; and where the change leaves one side of an inner node empty, the top node of the other side;
   - in a list whose count goes from `c` to `c'`, each inner node over the items `s` to `s + 2^l − 1` that has a changed item which stays or is gone through, or, if the count changes, with `s < min(c, c') < s + 2^l`. If `c'` is 0, none.
 - *An edit at the empty path:* the root's place and nothing in it.
+- *No changes at all:* nothing, so the witness is the root closed, 34 bytes.
+- *An edit that is refused:* at least what this implementation looked at before it refused. Which parts those are is not fixed.
 - An inner node of a map beside an empty part is open always (rule 7).
 
 A witness can be made from a witness, by anybody who holds one, without a secret: it closes parts, and shows salts it was given.
@@ -504,7 +509,7 @@ A reader who does not know the lists' lengths counts every step as a lookup in a
 ### 8.8 Reading and changing
 
 **Reading** a path gives nothing, or what is there with its digest (blinded in a private state): a plain value, a record, or a map, list or long text with its count. A map has nothing at a step whose place it does not have. A list has something only at a whole number from 0 to its count − 1.
-Nothing is below a plain value, a record or a long text. Whatever would have to be opened and is closed is `Missing`, never "nothing".
+Nothing is below a plain value, a record or a long text. Whatever would have to be opened and is closed is `Missing`, never "nothing". A path with bytes in it that are no step is refused (`Edit`), however long it is.
 
 **An edit** is a set of changes, made all at once, whose order says nothing. Each has a path and sets a state in CBOR there, sets a record, or takes away what is there. It is refused (`Edit`) if:
 
@@ -515,14 +520,15 @@ Nothing is below a plain value, a record or a long text. Whatever would have to 
 - in a list, a last step is no whole number from 0 up. With `c` items before: if any are taken away, they must be exactly the last ones, `f` to `c − 1`, and none may be set from `f` on; if none are, those set from `c` on must be `c`, `c + 1` and so on without a gap;
 - a map or list would have more than 2^53 − 1 entries.
 
-Taking away a key that a map does not have changes nothing. A set that would lie deeper than 256 steps is `Value`. No changes at all give the same state, and nothing is looked at.
+Taking away a key that a map does not have changes nothing. A set that would lie deeper than 256 steps is `Value`. No changes at all give the same state: nothing is looked at, so no key is refused either.
 
 **Keys.** An edit of a private state takes either the state key, or the *keys of the edit*:
 
 - the secret of each place it goes through, and of each it sets;
-- the inside of each place that it sets to a map or a list.
+- the inside of each place that it sets to a map or a list with something in it.
 
-Places only taken away need none. A place has the key given for its path; without one, its key comes from the inside of the place around it, if that is known. More keys than needed do no harm.
+Places only taken away need none. A key belongs to a *path*, written as in the edit; whether the last step counts in a map or in a list decides nothing here. For a place that has none given, both keys come from the inside of the place around it, if that is known.
+More keys than needed do no harm, and an inside that is missing matters only where a key has to be made from it.
 At the root's place and at every place the edit goes through, `salt(secret ‖ digest)` must be the salt that stands there. A key that is wrong there, one that is missing anywhere, and any key for a public state are refused (`Edit`).
 An edit at the empty path looks at the root before anything else, by the same rule. If the root is closed, that is `Missing`, for a public state too. So a private state stays private and a public one public.
 
@@ -530,8 +536,18 @@ An edit at the empty path looks at the root before anything else, by the same ru
 - *With the keys of the edit* it is the same if they are right. But a wrong one for a place that is new, or whose old content stays closed, **gives another root and no error**, and so does any wrong inside:
   nothing made with that key is there to compare. So whoever draws a conclusion from the root has to know who answers for the keys.
 
+**The hash of an edit's keys.** Whoever makes a private step commits to `edit-keys(k_1 ‖ k_2 ‖ …)` where the step itself is committed. Readers who sign too compute it themselves, and a judge first compares the keys handed over with it. Each `k` is
+
+```text
+number of steps (4) ‖ for each step: its length (4) ‖ its bytes (§8.2) ‖ 1 ‖ secret (32)
+                                                              or … ‖ 2 ‖ secret (32) ‖ inside (32)
+```
+
+It has exactly the keys listed above, each path once: 2 where the inside is needed and 1 elsewhere, also if whoever makes it knows more. They rise by path: the first step that differs decides, by its bytes, and what is the beginning
+of another comes first, for a step and for a path. `Keys::of_edit` in the crate makes the keys, and `Keys::hash` this hash.
+
 **Neighbours.** In a private state, a witness that shows neighbours is made only if the caller says that it may be (`Neighbour` otherwise). That is one for which, in some map, a key was found missing, put in or taken away
-while the map had, before, more entries than those that this read or edit asked for. The rule goes by counts and not by what happens to stand there, so that a program does not work by luck.
+while the map had, before, more entries than those that this read or edit asked for. The rule goes by counts and not by what happens to stand there, so that a program does not work by luck. For an edit that is refused it may be stricter.
 
 ### 8.9 What an error means
 
