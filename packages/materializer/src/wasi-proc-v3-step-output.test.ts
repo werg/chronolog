@@ -40,7 +40,7 @@ async function cat(d: Device, options: { fd?: 1 | 2 } = {}) {
       (i32.store (i32.const 4) (i32.load (i32.const 8)))
       (if (call $write (i32.const ${options.fd ?? 1}) (i32.const 0) (i32.const 1) (i32.const 12)) (then (unreachable)))
       (br $l))))`))
-  return async (text?: string): Promise<Output> => text === undefined ? step() : step('/mnt/text', await d.drive({ '/text': utf8(text) }))
+  return async (text?: string | Uint8Array): Promise<Output> => text === undefined ? step() : step('/mnt/text', await d.drive({ '/text': typeof text === 'string' ? utf8(text) : text }))
 }
 
 let started = 0
@@ -124,6 +124,36 @@ it.each([['one line of 200,000 bytes', 'p'.repeat(199_999) + '\n'], ['only escap
     expect(next.stdout.endsWith(text.slice(-100) + 'next\n')).toBe(true)
     expect(next.stdoutDeltaRef).toBeUndefined()
   })
+
+it('a character two steps write is whole in the later one, wherever the cut falls', async () => {
+  const d = await device()
+  const bytes = utf8('a\u00e9\u20ac\u{1f600}\ufeffb')
+  for (let cut = 1; cut < bytes.length; cut++) {
+    const step = await cat(d)
+    await step()
+    const first = await step(bytes.slice(0, cut)), second = await step(bytes.slice(cut))
+    // `stdout` shows one U+FFFD for what is missing; a step that begins with a byte order mark tells its text without it
+    const whole = decodeUtf8(bytes)
+    const complete = [...whole].filter((_c, i, all) => utf8(all.slice(0, i + 1).join('')).length <= cut).join('')
+    const split = utf8(complete).length < cut
+    expect([cut, first.stdout, first.stdoutDelta]).toEqual([cut, complete + (split ? '\ufffd' : ''), complete])
+    expect([cut, second.stdout, second.stdoutDelta]).toEqual([cut, whole, whole.slice(complete.length).replace(split ? '' : /^\ufeff/u, '')])
+  }
+})
+
+it('a step whose output just fits is recorded whole, and one character more is cut', async () => {
+  const d = await device()
+  const printed = async (length: number) => { const step = await cat(d); await step(); return step('p'.repeat(length)) }
+  const size = (out: Output) => utf8(canonicalJson(out as unknown as JsonValue)).byteLength
+  const some = await printed(30_000)
+  // Both `stdout` and `stdoutDelta` hold the text
+  const most = 30_000 + Math.floor((65_536 - size(some)) / 2)
+  const out = await printed(most)
+  expect(out).toMatchObject({ stdout: 'p'.repeat(most), stdoutDelta: 'p'.repeat(most) })
+  expect(size(out)).toBeGreaterThan(65_536 - 2)
+  expect(out.stdoutBytes ?? out.stdoutDeltaRef).toBeUndefined()
+  expect(await printed(most + 1)).toMatchObject({ status: 'suspended', stdoutBytes: most + 1 })
+})
 
 it('standard error is cut the same way, without a blob', async () => {
   const d = await device()
