@@ -71,6 +71,13 @@ function readSignature(r: ByteReader): Uint8Array {
   return signature
 }
 
+const frameHead = (kind: keyof typeof FRAME, committee: string, height: number): ByteWriter => new ByteWriter().u8(FRAME[kind]).id(committee).u64(height)
+
+/** The frame that tells the others of a member's signed commit. */
+export function commitFrame(committee: string, height: number, c: { readonly member: number; readonly batch: SequenceBatch; readonly signature: Uint8Array }): Uint8Array {
+  return writeBatch(frameHead('commit', committee, height).u32(c.member), c.batch).bytes(c.signature).done()
+}
+
 /** One member's signed commit. */
 interface Commit { readonly member: number; readonly batch: SequenceBatch; readonly digest: string; readonly signature: Uint8Array }
 type Frame =
@@ -407,7 +414,7 @@ export class CrashCommittee {
 
   // --- Frames ---
 
-  #head(kind: keyof typeof FRAME, height: number): ByteWriter { return new ByteWriter().u8(FRAME[kind]).id(this.#committee).u64(height) }
+  #head(kind: keyof typeof FRAME, height: number): ByteWriter { return frameHead(kind, this.#committee, height) }
 
   #sendRaft(d: Deciding, m: Outbound): void {
     const bytes = Uint8Array.from(m.bytes), to = m.to - 1, keys = (this.#host.stateKeys?.() ?? []).slice(0, MAX_KEYS)
@@ -418,9 +425,7 @@ export class CrashCommittee {
     this.#host.send(writeKeys(this.#head('raft', d.height).u32(this.#self).u32(to), keys).bytes(bytes).bytes(signature).done(), ...(known ? [heard.from] : []))
   }
 
-  #encodeCommit(height: number, c: Commit): Uint8Array {
-    return writeBatch(this.#head('commit', height).u32(c.member), c.batch).bytes(c.signature).done()
-  }
+  #encodeCommit(height: number, c: Commit): Uint8Array { return commitFrame(this.#committee, height, c) }
 
   /** Tell the others this member committed `batch`: written down already. */
   #say(d: Deciding, batch: SequenceBatch): void {
