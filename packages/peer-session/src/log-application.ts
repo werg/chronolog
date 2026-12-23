@@ -4362,8 +4362,11 @@ export class LogApplicationSession {
 
   /**
    * Sync with the log service now: push the outbox, pull the authority and every domain this device
-   * holds. A domain held for its checkpoint is not waited for: its checkpoint is read and installed
-   * in the background, and its data arrives from it (`caughtUp` waits for that too).
+   * holds. What the device holds by then is folded, what a link brought meanwhile included, and
+   * queries show it. A fold that lacks something stops there and is not waited for further:
+   * `status` says what is missing. A domain held for its checkpoint is not waited for: its
+   * checkpoint is read and installed in the background, and its data arrives from it (`caughtUp`
+   * waits for that too).
    */
   async sync(): Promise<void> {
     await this.session.flushDeferredFolds()
@@ -4371,15 +4374,17 @@ export class LogApplicationSession {
     // await it directly instead of queueing a redundant second full pullAfter cycle.
     if (this.#syncing !== null && this.#bootCycleRunning && this.session.pendingCount === 0) {
       while (this.#syncing !== null) await this.#syncing
-      return
+    } else {
+      await this.#cycle()
+      while (this.#syncing !== null) await this.#syncing
     }
-    await this.#cycle()
-    while (this.#syncing !== null) await this.#syncing
+    await this.session.foldsHeld()
   }
 
   /**
    * Sync, then wait for the checkpoints read in the background and the pulls after them: every
-   * domain this device reads then holds what the log held. A domain it cannot read yet stays held.
+   * domain this device reads then holds what the log held, and shows it (`sync`). A domain it
+   * cannot read yet stays held.
    */
   async caughtUp(): Promise<void> {
     await this.sync()
@@ -4389,6 +4394,7 @@ export class LogApplicationSession {
       // Drain that cycle and any queued work without scheduling another full pull.
       while (this.#syncing !== null) await this.#syncing
     }
+    await this.session.foldsHeld()
   }
 
   #needsBoot = true
