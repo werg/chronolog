@@ -236,9 +236,9 @@ describe('pinned authority hooks compile asynchronously before the fold', () => 
       clearPinnedWasmCache()
       clearAuthorityHooks()
       const reader = await open(writer)
-      // The two runs' logs have ids of their own, and with them the facts that wrote the seats
+      // The two runs' logs have ids of their own, and with them the facts, whose ids are in the history and the seats
       const registers = reader.authority!.latest().registers.toRecord()
-      const record = encodeKernelCbor({ ...registers, seats: new Map([...registers.seats].map(([who, seat]) => [who, { ...seat, fact: null, who: null }])) })
+      const record = encodeKernelCbor({ ...registers, history: null, seats: new Map([...registers.seats].map(([who, seat]) => [who, { ...seat, fact: null, who: null }])) })
       await admin.close()
       await reader.close()
       return { codes, record, serviceLarge, sessionLarge: wasmCompileCounters.syncLarge - serviceLarge }

@@ -9,7 +9,7 @@ import { QuickJsSandbox } from '@chronolog/materializer'
 import { describe, expect, it, onTestFinished, vi } from 'vitest'
 import { otherAuthority } from './checkpoint-state-fixture.js'
 import { stateRootOf } from './domain-tree.js'
-import { AUTHORITY_DOMAIN, createAuthorityFact, type AuthorityAssertion } from './datalog-authority.js'
+import { AUTHORITY_DOMAIN, createAuthorityFact, displayNameKey, type AuthorityAssertion } from './datalog-authority.js'
 import { LogApplicationSession } from './log-application.js'
 import { notaryPolicy } from './log-anchors.js'
 import type { LogCheckpointBundle } from './log-session-checkpoint-format.js'
@@ -327,7 +327,7 @@ describe('a change of rights the log refused as late', () => {
     await app.write('counter', 'inc', {})
     await p.settle(app)
     const bundle = (await app.session.exportCheckpoint(AUTHORITY_DOMAIN))!, { displayNames } = bundle.base.authority!.registers
-    await p.publish(app, otherAuthority(bundle, { displayNames: new Map([...displayNames, [`pid:${p.writer.publicKeyHex}`, 'forged']]) }))
+    await p.publish(app, otherAuthority(bundle, { displayNames: new Map([...displayNames, [displayNameKey(p.writer.id, undefined), 'forged']]) }))
     let silent = false
     const mute = new Proxy(p.host, { get(target, key) {
       const value = Reflect.get(target, key) as unknown

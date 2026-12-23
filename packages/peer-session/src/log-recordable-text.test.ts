@@ -30,6 +30,7 @@ export default {
     if (command === 'json') return { ok: true, state: JSON.parse(input.json) };
     if (command === 'twoState') return { ok: true, state: { [text(input.a)]: 1, [text(input.b)]: 2 } };
     if (command === 'state') return { ok: true, state: { n, title: t } };
+    if (command === 'echo') return { ok: true, state: { n }, result: input.text };
   },
   query(state) { return state; }
 }`
@@ -62,6 +63,8 @@ async function setup() {
     clock.ms += 3_000
     await owner.sync()
     await owner.sync()
+    // No two votes of a key have the same date, and the next is one on a root
+    clock.ms++
   }
   /** The outcome of one write as the owner folds it. */
   const run = async (topic: string, input: unknown): Promise<{ status: string; code: string | null; result: unknown }> => {

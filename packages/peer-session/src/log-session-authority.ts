@@ -5,7 +5,6 @@ import type { LogAuthorityView } from './log-authority-view.js'
 import type { LogEntrance, LogJoin } from './log-entrance.js'
 import type { GroupLockbox } from './log-session-identity.js'
 import type { DomainRecord, DomainLogGenesis, BootResponse, SettledCommandRecord } from './log-session-types.js'
-import { domainLabel } from './domain-records.js'
 import type { LogBase } from './log-session-checkpoint-format.js'
 import type { LogSession } from './log-session.js'
 import type { ServiceCursor } from './log-session-store.js'
@@ -167,7 +166,7 @@ export async function bootFromHost(session: LogSessionAuthorityAccess, options?:
     if (options?.checkpoints !== false && response.bestCheckpoints[AUTHORITY_DOMAIN] != null) {
       await options?.beforeAuthorityCatchUp?.(response)
     }
-    // An empty public domain offered a checkpoint gets its programs from the bundle (its working
+    // An empty domain offered a checkpoint gets its programs from the bundle (its working
     // set): bind it once the checkpoint is checked and installed, not from the service before. A
     // refused or unreadable bundle changes nothing: the bindings then fetch what they lack
     const firstPage = (domain: string): PullAfterResponse | undefined => {
@@ -176,7 +175,7 @@ export async function bootFromHost(session: LogSessionAuthorityAccess, options?:
     }
     const deferred = options?.beforeCatchUp !== undefined && options.checkpoints !== false
       ? Object.entries(response.bestCheckpoints).filter(([domain, cp]) => domain !== AUTHORITY_DOMAIN && cp?.bundle !== undefined &&
-        domainLabel(session.domainSpecs.get(domain)) === 'public' && !session.checkpointBases.has(domain) && !(session.knownFacts.get(domain)?.size)).map(([domain]) => domain)
+        session.domainSpecs.has(domain) && !session.checkpointBases.has(domain) && !(session.knownFacts.get(domain)?.size)).map(([domain]) => domain)
       : []
     for (const domain of deferred) session.bindingsAfterCheckpoint.add(domain)
     let statements: Promise<number> | undefined

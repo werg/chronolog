@@ -99,6 +99,8 @@ async function log(byRoles = false) {
     await anchor()
     step(2 * SLACK + 5_000)
     for (let i = 0; i < 2; i++) { await anchor(); for (const app of apps) await app.caughtUp() }
+    // No key votes twice at one date
+    step(1)
   }
   const role = (who: Identity, name: string, on: boolean) => on ? own.grant({ subject: deviceSubjectOf(who.publicKeyHex), role: name })
     : own.revokeGrant({ subject: deviceSubjectOf(who.publicKeyHex), role: name })
@@ -189,6 +191,7 @@ describe('an authority checkpoint newer than a domain\'s', () => {
     const second = await l.open(l.owner)
     await l.own.caughtUp()
     await second.caughtUp()
+    l.clock.ms++
     expect(await second.publishCheckpoint(domain)).toHaveLength(1)
     expect((await agree(l)).session.checkpointBaseOf(domain)?.entryCount).toBe(4)
     await l.close()

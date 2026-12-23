@@ -626,7 +626,7 @@ describe('one pool: compute tasks on worker threads', () => {
       const reader = new LogSession(sessionOptions(genesis, createLogIdentity(), { t: readAt }, pool))
       const authority = await reader.ingestPeerFacts('authority', authorityFacts)
       const facts = await reader.ingestPeerFacts('notes', [...notes, forged(notes[3]!)])
-      const voted = await reader.ingestPeerVotes('notes', [...votes, forgedVote])
+      const voted = await reader.ingestPeerVotes('notes', [forgedVote, ...votes])
       outcomes.push({
         authority, facts, voted,
         state: reader.getEngine('notes').getTopicState('list'),

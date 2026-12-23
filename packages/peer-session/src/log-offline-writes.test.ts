@@ -106,6 +106,8 @@ async function smallPage(privacy: Privacy, signers: 'one' | 'three') {
     if (signers === 'one') await host.vote()
     clock.t += SLACK + 1
     for (let i = 0; i < 2; i++) { if (signers === 'one') await host.vote(); for (const app of all) await app.caughtUp() }
+    // No two votes of a key have the same date, and the next may be one on a root
+    clock.t++
   }
   return { host, pruning, quiet, link, read, owned, writer, open, settle, clock, genesis }
 }

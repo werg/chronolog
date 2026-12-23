@@ -3,17 +3,22 @@ import { encodeEntry, encodeSentEntry, entryContents, entryCopy, entryId, entryR
 import { MemoryBytesStore, type BytesStore } from '@chronolog/records'
 import { describe, expect, it, onTestFinished } from 'vitest'
 import { sealFor, votedOn, votesDomain } from './entry-log.js'
+import { notaryPolicy } from './log-anchors.js'
 import { AUTHORITY_DOMAIN, LogService, LogSession, admitPrincipal, createLog, createLogIdentity, generateEpochKey, groupEpoch, reconcilePeerSessions, type LogPrincipalIdentity, type LogServiceApi } from './index.js'
 
 const T0 = 1_000_000, GROUP = 'ab'.repeat(32)
 const said = (text: string): EntryPart[] => [['request', text]]
 
-/** A log with a public domain `app` and a private one `team`; `a` made it, and those with the role `admin` sign beside them. */
-async function log() {
+/**
+ * A log with a public domain `app` and a private one `team`; `a` made it. A notary that is away closes it, so no session
+ * votes by itself; `a`, and `b` where `both`, are on the list `roots` and so may.
+ */
+async function log({ both = false } = {}) {
   const a = createLogIdentity(), b = createLogIdentity(), clock = { t: T0 }, now = () => clock.t, key = generateEpochKey()
   const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore(), now, autoVote: false })
   const genesis = await createLog(host, {
-    creator: a, createdAtMs: T0, finality: { signers: { roles: ['owner', 'admin'] }, slackMs: 1_000, intervalMs: 0 },
+    creator: a, createdAtMs: T0, finality: notaryPolicy(host.identity.publicKeyHex, { slackMs: 1_000, intervalMs: 0 }),
+    signers: { roots: { keys: [a.id, ...both ? [b.id] : []], quorum: 'any' } },
     domains: [{ domain: 'app', isDefaultDomain: true, topics: ['t'] }, { domain: 'team', topics: ['p'], privacy: { content: { group: GROUP } } }],
     initialGroups: [groupEpoch(GROUP, key)],
   })
@@ -49,7 +54,7 @@ describe('votes as entries in a page log', () => {
   })
 
   it('goes from one device over the service to another, and is there after both open again', async () => {
-    const l = await log(), store = new MemoryBytesStore(), otherStore = new MemoryBytesStore()
+    const l = await log({ both: true }), store = new MemoryBytesStore(), otherStore = new MemoryBytesStore()
     await l.admit(l.b, 'admin')
     const a = await l.open(l.a, { store }), b = await l.open(l.b, { store: otherStore })
     const heard: string[] = []
@@ -125,13 +130,13 @@ describe('votes as entries in a page log', () => {
     expect(l.texts(b, 'team')).toEqual(['secret'])
   })
 
-  it('takes nothing with a wrong signature, from another log or domain, or open in a private domain', async () => {
+  it('takes nothing with a wrong signature or from another log or domain; whoever cannot read a private one votes openly there', async () => {
     const l = await log(), a = await l.open(l.a)
     const good = await l.vote(l.a, 'app', 'good'), forged = good.bytes.slice()
     forged[forged.length - 10]! ^= 1
     const wrong = [forged, new Uint8Array([1, 2, 3]), (await l.vote(l.a, 'team', 'elsewhere', { epoch: 1, key: l.key })).bytes]
     expect(await a.ingestPeerVotes('app', [...wrong, good.bytes])).toMatchObject({ rejected: 3, added: [expect.any(String)] })
-    expect(await a.ingestPeerVotes('team', [(await l.vote(l.a, 'team', 'in the open')).bytes])).toMatchObject({ rejected: 1, added: [] })
+    expect(await a.ingestPeerVotes('team', [(await l.vote(l.a, 'team', 'in the open')).bytes])).toMatchObject({ rejected: 0, added: [expect.any(String)] })
     const own = (await l.vote(l.a, 'app', 'never signed')).bytes
     own[own.length - 10]! ^= 1
     await expect(a.giveVote('app', own)).rejects.toThrow('ENTRY_NOT_TAKEN')
@@ -143,7 +148,7 @@ describe('votes as entries in a page log', () => {
   })
 
   it('waits for the author to be known, also after a start, and counts then', async () => {
-    const l = await log(), store = new MemoryBytesStore(), a = await l.open(l.a, { store })
+    const l = await log({ both: true }), store = new MemoryBytesStore(), a = await l.open(l.a, { store })
     a.setOnline(false)
     await l.admit(l.b, 'admin')
     const vote = await l.vote(l.b, 'app', 'early')

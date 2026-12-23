@@ -93,7 +93,7 @@ describe('signed roots: the fold cursor moves past a cut only with its verified 
     const { finalThroughMs, finalCount } = writer.finality('app')
     expect(finalCount).toBe(20)
     // The owner's word for the first 20 facts, over a root that names no content anywhere
-    const bogus = 'cd'.repeat(32), { base } = (await writer.exportCheckpoint('app'))!, said = await saidBy(owner, { ...base, stateRoot: bogus })
+    const bogus = 'cd'.repeat(32), { base: { state: _, ...base } } = (await writer.exportCheckpoint('app'))!, said = await saidBy(owner, { ...base, stateRoot: bogus })
     expect(base.throughMs).toBe(finalThroughMs)
     expect(await offerSaid(host, base, said, owner, now())).toEqual(said)
     await author(20)
@@ -283,12 +283,12 @@ describe('signed roots: the fold cursor moves past a cut only with its verified 
       expect(stateRootOf(device.session.getEngine('app'))).toBe(stateRootOf(app.session.getEngine('app')))
       const counted = perfCounters()
       // Exactly the tail's work: five reductions; five envelopes and their inner facts checked,
-      // besides each authority fact and the one signed root (a replay: 45 reductions, and 45
-      // envelopes and inner facts)
+      // besides each authority fact and each vote, the one with the signed root among them (a replay:
+      // 45 reductions, and 45 envelopes and inner facts)
       expect(reduces()).toBe(5)
       expect(counted['mldsa65.verify:chronolog/enc-fact-outer/v1']).toBe(5)
       expect(counted['mldsa65.verify:chronolog/fact/v1']).toBe(device.session.authority!.size + 5)
-      expect(counted['mldsa65.verify:chronolog/log-checkpoint/v1']).toBe(1)
+      expect(counted['mldsa65.verify:chronolog/entries/v2']).toBe(device.session.votesOn('authority').length + device.session.votesOn('app').length)
       // Linked after the boot: the history behind the checkpoint is neither opened nor kept
       expect((await reconcilePeerSessions(app.session, device.session)).b.factsReceived).toBe(0)
       expect(counted['mldsa65.verify:chronolog/fact/v1']).toBe(perfCounters()['mldsa65.verify:chronolog/fact/v1'])
