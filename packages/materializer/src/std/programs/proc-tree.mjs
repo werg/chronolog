@@ -255,14 +255,20 @@ const STEP_HISTORY_LIMIT = 64;
 const STEP_STDOUT_LIMIT = 8192;
 const CHECKPOINT_REF = /^cas:sha256-[a-f0-9]{64}$/;
 
-function boundedStdout(raw) {
-  if (typeof raw !== 'string') return '';
-  return raw.length > STEP_STDOUT_LIMIT ? raw.slice(-STEP_STDOUT_LIMIT) : raw;
+// The end of `text`: its last `units` of UTF-16, from the start of a character.
+function lastUnits(text, units) {
+  if (text.length <= units) return text;
+  const end = text.slice(text.length - units);
+  return /^[\udc00-\udfff]/.test(end) ? end.slice(1) : end;
 }
 
+// A step as the history keeps it. Where `stdout` is only the end, the whole length is beside it.
 function stepRecord(proc, tx) {
+  const text = typeof proc.stdout === 'string' ? proc.stdout : '';
+  const stdout = lastUnits(text, STEP_STDOUT_LIMIT);
+  const bytes = proc.stdoutBytes ?? (stdout === text ? undefined : utf8Length(text));
   return { step: proc.step, stepId: tx.opId, checkpointRoot: proc.checkpointRoot,
-    ramRoot: proc.ramRoot, frame: proc.frame, stdout: boundedStdout(proc.stdout), timeMs: proc.lastTimeMs };
+    ramRoot: proc.ramRoot, frame: proc.frame, stdout, ...(bytes === undefined ? {} : { stdoutBytes: bytes }), timeMs: proc.lastTimeMs };
 }
 
 function rememberStep(proc, tx) {
@@ -402,29 +408,27 @@ function lifetimeLimit(proc) {
   return proc.halt.fuelPolicy === 'lifetime' && reservedFuel(proc) > 0n ? BigInt(proc.halt.maxFuel) : null;
 }
 
-// The UTF-8 length of the character that begins at `i`: 3 for half of a surrogate pair, as U+FFFD.
-function charBytes(text, i) {
-  const c = text.codePointAt(i);
-  return c < 0x80 ? 1 : c < 0x800 ? 2 : c < 0x10000 ? 3 : 4;
+// The UTF-8 length of `text`, a U+FFFD counted as `unknown` bytes. (By whole passes: a loop over the
+// characters of a long text costs a step much of its fuel.)
+function utf8Length(text, unknown = 3) {
+  const wide = text.replace(/[^\u0080-\uffff]+/g, '');
+  if (wide === '') return text.length;
+  const wider = wide.replace(/[\x80-\u07ff]+/g, '');
+  const pairs = wider.length - wider.replace(/[\ud800-\udbff][\udc00-\udfff]/g, '-').length;
+  return text.length + wide.length + wider.length - 2 * pairs - (3 - unknown) * (wider.split('\ufffd').length - 1);
 }
 
-function utf8Length(text) {
-  let bytes = 0;
-  for (let i = 0; i < text.length; i++) {
-    bytes += charBytes(text, i);
-    if (text.codePointAt(i) > 0xffff) i++;
-  }
-  return bytes;
-}
-
-// The end of `text`: `bytes` of UTF-8 or what is less, from the start of a character.
+// The end of `text` that holds the last `bytes` of what it was read from, whole characters: a U+FFFD
+// stands for one byte or more there.
 function lastBytes(text, bytes) {
+  if (bytes <= 0) return '';
+  if (bytes >= utf8Length(text, 1)) return text;
+  if (!/[\u0080-\uffff]/.test(text)) return text.slice(text.length - bytes);
   let at = text.length;
-  while (at > 0) {
-    const from = at > 1 && text.codePointAt(at - 2) > 0xffff ? at - 2 : at - 1;
-    bytes -= charBytes(text, from);
-    if (bytes < 0) break;
-    at = from;
+  while (at > 0 && bytes > 0) {
+    at -= at > 1 && text.codePointAt(at - 2) > 0xffff ? 2 : 1;
+    const c = text.codePointAt(at);
+    bytes -= c < 0x80 || c === 0xfffd ? 1 : c < 0x800 ? 2 : c < 0x10000 ? 3 : 4;
   }
   return text.slice(at);
 }
@@ -433,13 +437,16 @@ function lastBytes(text, bytes) {
 // `stdoutDeltaBytes`), or undefined: the text is all of it.
 const wholeBytes = value => Number.isSafeInteger(value) && value > 0 ? value : undefined;
 
-// What a step added to stderr. Of a stderr that holds only its end, as much of it as is there.
+// What a step added to stderr. Of a stderr that holds only its end, as much of it as is there, told by
+// the lengths in bytes. The length of a text that holds all is not known where bytes in it were no
+// text (U+FFFD: one to three of them): it is taken so that nothing added is lost, and a few
+// characters before it may come again.
 function stderrDelta(proc, out) {
   if (typeof out.stderr !== 'string') return '';
   const before = typeof proc.stderr === 'string' ? proc.stderr : '';
   const had = wholeBytes(proc.stderrBytes), has = wholeBytes(out.stderrBytes);
   if (had === undefined && has === undefined) return out.stderr.startsWith(before) ? out.stderr.slice(before.length) : '';
-  return lastBytes(out.stderr, (has ?? utf8Length(out.stderr)) - (had ?? utf8Length(before)));
+  return lastBytes(out.stderr, (has ?? utf8Length(out.stderr, 3)) - (had ?? utf8Length(before, 1)));
 }
 
 // What a step added to stdout: its text and, where that is only the end, the whole length and the
@@ -470,8 +477,7 @@ function lastOutput(deliveries, units) {
     if (d.kind !== 'output') { kept.push(d); continue; }
     units -= 32;
     if (units <= 0) continue;
-    const half = d.data.length > units && /^[\udc00-\udfff]/.test(d.data.slice(-units)) ? 1 : 0;
-    kept.push(d.data.length > units ? { ...d, data: d.data.slice(half - units) } : d);
+    kept.push(d.data.length > units ? { ...d, data: lastUnits(d.data, units) } : d);
     units -= d.data.length;
   }
   return kept.reverse();
@@ -1423,6 +1429,7 @@ export const procTreeComponent = {
           const { stdoutBytes: _stdout, stdoutDeltaBytes: _delta, stdoutDeltaRef: _ref, ...past } = existing;
           source = { ...past, step: selected.step, checkpointRoot: selected.checkpointRoot, ramRoot: selected.ramRoot,
             frame: selected.frame, stdout: typeof selected.stdout === 'string' ? selected.stdout : '',
+            ...(selected.stdoutBytes === undefined ? {} : { stdoutBytes: selected.stdoutBytes }),
             status: 'yielded', waitReason: null, httpRequest: null, nextDeadlineMs: null,
             openFds: [], stdoutDelta: '', resultValue: null, exitCode: null, lastSignal: null };
         }

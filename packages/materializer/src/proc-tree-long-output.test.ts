@@ -91,6 +91,49 @@ it('a child whose output was cut passes on its end, its blob, and what it added 
   expect((proc('p').inbox as Row[])[1]).toEqual({ kind: 'output', fd: 2, data: 'aéaaaé' })
 })
 
+it('a fork of an earlier step says how long the stdout was that it shows the end of', async context => {
+  const { run, proc } = await harness(context)
+  const forked = async (step: number) => {
+    await run('fork', { pid: 'p', childPid: `f${step}`, fromStep: step })
+    return proc(`f${step}`)
+  }
+  await run('spawn', { pid: 'p' }, { stdout: 'ready', stdoutDelta: 'ready', stderr: '' })
+  // Cut by the runtime, and not cut there but longer than the history keeps.
+  await run('step', { pid: 'p' }, { stdout: 'tail', stdoutBytes: 100_005, stdoutDelta: 'tail', stdoutDeltaBytes: 100_000, stdoutDeltaRef: ROOT(7), stderr: '' })
+  const long = 'a\u{1f600}\u00e9\u20ac\ufffd'.repeat(2_000) + 'bbbb'
+  await run('step', { pid: 'p' }, { stdout: long, stdoutDelta: '', stderr: '' })
+  await run('step', { pid: 'p' }, { stdout: 'end', stdoutDelta: '', stderr: '' })
+  const first = await forked(1)
+  expect(first.stdout).toBe('ready')
+  expect(lengths(first)).toEqual({})
+  const cut = await forked(2)
+  expect(cut.stdout).toBe('tail')
+  expect(lengths(cut)).toEqual({ stdoutBytes: 100_005 })
+  const kept = await forked(3)
+  expect(kept.stdout).toBe(long.slice(-8_191)) // 8,192 would begin with half a character
+  expect(lengths(kept)).toEqual({ stdoutBytes: Buffer.byteLength(long) })
+})
+
+it('what a child adds to stderr in the step that first cuts it reaches its parent, also where bytes before were no text', async context => {
+  const { run, proc } = await harness(context)
+  await run('spawn', { pid: 'p', wasi: true, argv: ['p'] }, { ...child, stdout: '', stdoutDelta: '' }, { stdout: '', stdoutDelta: '', stderr: '' })
+  const added = async (stderr: string, stderrBytes?: number) => {
+    const before = (proc('p').inbox as Row[]).map(d => d.data as string).join('')
+    await run('step', { pid: 'p.2' }, { stdout: '', stdoutDelta: '', stderr, ...(stderrBytes === undefined ? {} : { stderrBytes }) })
+    return (proc('p').inbox as Row[]).map(d => d.data as string).join('').slice(before.length)
+  }
+  // 1,000 bytes that are no text, one U+FFFD each: 3,000 bytes as text.
+  const start = 'x'.repeat(5_000) + '\ufffd'.repeat(1_000)
+  expect(await added(start)).toBe(start)
+  expect(await added('x'.repeat(100) + '\ufffd'.repeat(1_000) + 'new'.repeat(500), 7_500)).toBe('new'.repeat(500))
+  // Cut before and after; bytes that are no text among the new ones.
+  expect(await added('w'.repeat(500) + '\ufffd!', 7_502)).toBe('\ufffd!')
+  // The rest of a character of which the step before had three bytes: it is there whole.
+  expect(await added('w'.repeat(500) + '\ufffd!\ufffd', 7_505)).toMatch(/\ufffd$/u)
+  expect(await added('w'.repeat(500) + '\ufffd!\u{1f600}', 7_506)).toBe('\u{1f600}')
+  expect(await added('w'.repeat(500) + '\ufffd!\u{1f600}', 7_506)).toBe('')
+})
+
 it('of steps whose output was not cut it keeps what it kept before', async context => {
   const { run, digest } = await harness(context)
   let out = '', err = ''
