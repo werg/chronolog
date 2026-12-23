@@ -8,6 +8,8 @@ upgrading **On-Log** pinned standard modules / deterministic-core versions.
 
 ### Outer shell
 
+- **A member gets the right key when two devices start a key epoch at once.** The entry signed first counts, also when the other one reached the service first. The service then kept the other one's lockboxes in their slots and answered that the members had theirs, so a member who was away never got the epoch's key, not even from a device that holds it. A lockbox now counts only while it holds the key the log names for its epoch.
+
 ### On-log modules
 
 ## [0.3.8] - 2026-12-23

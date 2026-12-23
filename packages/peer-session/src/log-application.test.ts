@@ -1155,6 +1155,44 @@ describe('a key epoch this device starts', () => {
     expect(b2.session.getGroupKey(p.group)?.epoch).toBe(1)
   }, 60_000)
 
+  it('two devices start an epoch at once: a member who was away opens it by the key the log names, whichever reached the service first', async () => {
+    const p = await rotationPage()
+    const dave = createLogIdentity()
+    await admitPrincipal(p.host, p.genesis.logId, { admitter: p.owner, principalHex: dave.publicKeyHex, role: 'reader' })
+    // Once here, so that the page knows the wrap key
+    await (await p.open(dave)).close()
+    // The admin's removal is signed first and reaches the service last
+    let arrived = () => {}, signed = () => {}, slow = false
+    const late = new Promise<void>(resolve => { arrived = resolve }), first = new Promise<void>(resolve => { signed = resolve })
+    const adminHost = new Proxy(p.host, {
+      get(target, key) {
+        const value = Reflect.get(target, key, target) as unknown
+        if (typeof value !== 'function') return value
+        const fn = (value as (...args: unknown[]) => unknown).bind(target)
+        return key === 'submitAuthorityFact' ? async (...args: unknown[]) => { if (slow) { signed(); await late }; return fn(...args) } : fn
+      },
+    }) as unknown as LogServiceApi
+    const a = await p.open(p.owner), b = await p.open(p.admin, { host: adminHost })
+    slow = true
+    const removing = b.removeMember(p.carol.publicKeyHex)
+    await first
+    await new Promise(resolve => setTimeout(resolve, 5))
+    await a.removeMember(p.carol.publicKeyHex)
+    const lost = p.held(a, 2)
+    arrived()
+    await removing
+    expect(p.held(b, 2)).toBe(p.onLog(b, 2))
+    expect(p.onLog(b, 2)).not.toBe(lost)
+    // Neither of them does anything more: Dave's device finds the right key at the service
+    const d = await LogApplicationSession.open({ genesis: p.genesis, identity: dave, host: p.host, store: new MemoryBytesStore(), syncIntervalMs: 0 })
+    await d.sync()
+    expect(p.held(d, 2)).toBe(p.onLog(b, 2))
+    // The device whose key lost takes the other one too
+    await a.sync()
+    expect(p.held(a, 2)).toBe(p.onLog(b, 2))
+    for (const s of [a, b, d]) await s.close()
+  }, 60_000)
+
   it('a key this device started for an epoch another device took first is gone after a reopen, and the winner\'s key replaces it', async () => {
     const { sealGroupLockbox, generateEpochKey, groupEpoch } = await import('./log-session.js')
     const p = await rotationPage()

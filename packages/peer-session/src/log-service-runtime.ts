@@ -1014,6 +1014,15 @@ export class LogService {
 
   // --- Groups and lockboxes ---
 
+  /**
+   * Whether a kept lockbox still holds the key the log names for its epoch. Two devices may start an
+   * epoch at once: the entry that was signed first counts, also when the service took the other one
+   * first, and with it the lockboxes of the other key. Those fill no slot and are given to nobody.
+   */
+  #inForce(registers: AuthorityRegisters, lb: GroupLockbox): boolean {
+    return registers.groups.get(lb.group)?.commitments.get(lb.epoch) === lb.keyCommitment
+  }
+
   /** Epoch state of a key group, from the authority registers. */
   #groupEpochs(log: HostLogState, group: string): { readonly currentEpoch: number; readonly minWriteEpoch: number } {
     const g = log.authority.groups.get(group)
@@ -1022,9 +1031,10 @@ export class LogService {
 
   /**
    * Check lockboxes against their epochs' on-log key commitments: one that names an unknown epoch
-   * or another key fails the whole batch. A slot (group, epoch, recipient) is written once: a
-   * lockbox for a slot already filled, or filled earlier in the same batch, is answered as present
-   * and the box already kept stays (two devices delivering the same key at once both succeed).
+   * or another key fails the whole batch. A slot (group, epoch, recipient) is written once for a
+   * key: a lockbox for a slot already filled (`#inForce`), or filled earlier in the same batch, is
+   * answered as present and the box already kept stays (two devices delivering the same key at once
+   * both succeed).
    * `fresh` are the lockboxes to keep; `present` the batch indexes of slots already filled.
    */
   async #checkLockboxes(
@@ -1043,7 +1053,8 @@ export class LogService {
       if (commitment === undefined) return { ok: false, reason: `LOCKBOX_EPOCH_UNKNOWN:${lb.group}@${lb.epoch}` }
       if (commitment !== lb.keyCommitment) return { ok: false, reason: `LOCKBOX_COMMITMENT_MISMATCH:${lb.group}@${lb.epoch}` }
       const slot = LogStoreKeys.lockbox(log.genesis.logId, lb.group, lb.epoch, lb.recipientHex)
-      if (slots.has(slot) || (await this.#get<GroupLockbox>(slot)) !== null) {
+      const kept = slots.has(slot) ? lb : await this.#get<GroupLockbox>(slot)
+      if (kept !== null && this.#inForce(registers, kept)) {
         present.push(i)
         continue
       }
@@ -1191,7 +1202,8 @@ export class LogService {
           throw new Error('LOCKBOX_FETCH_UNAUTHORIZED: only the recipient or a key courier')
         }
       }
-      return this.#get<GroupLockbox>(LogStoreKeys.lockbox(logId, group, epoch, recipientHex))
+      const kept = await this.#get<GroupLockbox>(LogStoreKeys.lockbox(logId, group, epoch, recipientHex))
+      return kept !== null && this.#inForce(log.authority, kept) ? kept : null
     })
   }
 
@@ -1245,7 +1257,7 @@ export class LogService {
       for (const { group, epoch, recipients } of asked) {
         // One scan of the epoch's lockboxes, whatever the number of recipients asked about
         const prefix = LogStoreKeys.lockbox(logId, group, epoch, '')
-        const present = new Set((await this.#scan(prefix)).map(e => lockboxRecipientDigest(e.key.slice(prefix.length))))
+        const present = new Set((await this.#scan(prefix)).filter(e => this.#inForce(log.authority, decodeRecord<GroupLockbox>(e.value))).map(e => lockboxRecipientDigest(e.key.slice(prefix.length))))
         held.push(recipients.filter((r): r is string => typeof r === 'string' && present.has(r)))
       }
       return held
@@ -1893,14 +1905,15 @@ export class LogService {
   }
 
   async #lockboxesFor(log: HostLogState, principalHex: string): Promise<GroupLockbox[]> {
-    return (await this.#scan(LogStoreKeys.recipientLockboxes(log.genesis.logId, principalHex))).map(e => decodeRecord<GroupLockbox>(e.value))
+    return (await this.#scan(LogStoreKeys.recipientLockboxes(log.genesis.logId, principalHex))).map(e => decodeRecord<GroupLockbox>(e.value)).filter(lb => this.#inForce(log.authority, lb))
   }
 
   async #lockboxesForCommitted(log: HostLogState, principalHex: string): Promise<GroupLockbox[]> {
     const out: GroupLockbox[] = []
     if (!this.store.iteratePrefix) throw new Error('LOG_SERVICE_STORE: the store must iterate prefixes')
     for await (const e of this.store.iteratePrefix(LogStoreKeys.recipientLockboxes(log.genesis.logId, principalHex))) {
-      out.push(decodeRecord<GroupLockbox>(e.value))
+      const lb = decodeRecord<GroupLockbox>(e.value)
+      if (this.#inForce(log.authority, lb)) out.push(lb)
     }
     return out
   }
