@@ -159,7 +159,7 @@ outer-shell verification** remain split across host-trusted or manual pipelines:
 | Source development & release pipeline | GitHub repo + manual release scripts + host D1 changelog compilation | **Chronolog-as-Git** (`chronolog/source` + `git-remote-chronolog`) with branch-scoped authority, on-log CI derivations, and atomic `dev → staging → production` promotion on Chronolog itself (GitHub optional lossless mirror) |
 | Software & security advisories | Host D1 `system_broadcasts` signed by host-managed keys refreshed from the same origin | Quorum-verified `advisory/*` entries in a **Release Channel Log** (`chronolog-release-view/v1`), verified via Prolly prefix/range proofs (no silent omission at a cut); D1 kept only for host-local operational notices |
 | Outer-shell CLI / kit / `home-bundle` / host bundles | `tendril upgrade` trusts HTTPS `SHA256SUMS`; `home-bundle` requires an out-of-band `manifestHash` | Quorum-settled `shell/*` and `template/home` entries in the pinned Release Channel Log with ≥2 independent reproducible builder claims |
-| Cross-log `import` cuts & verification | Single-signer `ExportedViewCut` (`creatorPublicKeyHex`); `import` only ingests `grants` (`chronolog-delegation-view/v1`) | Unified `ExportedViewCut` (`v: 2`) supporting **both** M-of-N `quorum` (1-of-1 for single-exporter views, with complete signed rotation transcripts) and `chronolog-release-observation/v1` (anchored replay or RISC Zero `page-proof/v1`) + **selective Prolly inclusion and prefix/range proofs** |
+| Cross-log `import` cuts & verification | Single-signer `ExportedViewCut` (`creatorPublicKeyHex`); `import` only ingests `grants` (`chronolog-delegation-view/v1`) | Unified `ExportedViewCut` (`v: 2`) supporting **both** M-of-N `quorum` (1-of-1 for single-exporter views, with complete signed rotation transcripts) and `chronolog-release-observation/v1` (anchored replay) + **selective Prolly inclusion and prefix/range proofs** |
 | Cross-log outbox & followers | `chronolog.outbox` rejects `to: '*'`; `PageFollower` uses ephemeral `MemoryBytesStore` and timer polling | Broadcast `to: '*'` / `channel:<name>` outbox deliveries + shared, durable, checkpointed **`ChannelFollowerPool`** supporting public **and private (encrypted org)** channels with a strict confidentiality boundary, live push, Paranoid polling, and WebRTC cut gossip |
 | Page updates & diverged merges | Fast-forward browser banner + manual CLI/agent handoff for diverged forks and migrations | **Default `policy: 'auto'` across all self-sovereign components** via governed, source-pinned `track` rules + in-VM `wasi-proc-v3` clean 3-way merges/rebuilds and locally instantiated `auto-drv` state migrations |
 | Runtime SDK (`/_tendril/sdk/*`) | Host-served ES modules trusted by origin | CAS-pinned `pkg/tendriller-sdk` (`chronolog-tree/v1`), with host HTTP & Service Worker acting purely as untrusted byte caches |
@@ -429,9 +429,9 @@ export interface ExportedViewCut {
       }
     | {
         readonly kind: 'observation'
-        /** `chronolog-release-observation/v1` certificate ref (anchored replay or risc0-page/v1 proof). */
+        /** `chronolog-release-observation/v1` certificate ref (anchored replay). */
         readonly certificateRef: string
-        readonly profile: 'release-replay/v1' | 'release-proof/v1'
+        readonly profile: 'release-replay/v1'
       }
 }
 ```
@@ -451,9 +451,8 @@ export interface ExportedViewCut {
     and excludes derivations/foreign imports (`PAGE_OBSERVATIONS.md`).
   * Define a dedicated **`chronolog-release-observation/v1`** profile committing to:
     `{ sourceLogId, domain: 'release', viewName, authorityCutThroughMs, domainCutThroughMs, anchorChain, projectionProgramRef, coverage, viewRoot }`,
-    verified by either `release-replay/v1` (replaying the pure `releases` projection over the
-    covered finalized facts, which uses no `chronolog:derive` or foreign imports) or
-    `release-proof/v1` (RISC Zero `page-proof/v1` proof of the exact same projection).
+    verified by `release-replay/v1`: replaying the pure `releases` projection over the
+    covered finalized facts, which uses no `chronolog:derive` or foreign imports.
   * `anchorChain` carries the source settlement signers’ anchor statement chain proving that
     `coverage` equals the **complete accepted prefix** of `domain: 'release'` through
     `domainCutThroughMs` under the source’s finality verifier at `authorityCutThroughMs`.
