@@ -300,6 +300,94 @@ These stop naming roles in their own fields and become grants:
 The admission settings `mode` (`attested`/`approval`) and `approvalScope` remain: they decide how
 keys bind to accounts. They no longer decide what anyone may do.
 
+### 2.9 Changes that wait
+
+A domain can name a waiting time, `noticeMs`. Then nobody changes its rules from one moment to the next, not even everybody together: a
+change that has been decided waits that long, and everybody sees it. That makes the domain a ledger's: people keep something in it, and
+can leave before the rules change.
+
+**Every act of the authority does one of two things in such a domain: it waits, or it reaches no outcome.** There is no third kind. An
+entry can be final before the authority is closed up to its date ([finality](FINALITY.md)), so an act that holds at once and arrives late
+with an earlier date would otherwise turn a payment round that somebody already relies on. Hence:
+
+- **`domainRules` is everything of the authority that can reach an outcome** (`packages/peer-session/src/authority-changes.ts`): the
+  programs, the order, finality, what the domain may use, and who decides about these. An act that changes it waits.
+- **An entry for a batch program is judged by neither the log's `write` nor its guest limits.** The program decides who may do what, by a
+  list of its own. A service may slow down what it lets in, and that is all. So nobody can freeze somebody's money through the page: not
+  by removing a device, not by a ban, not by taking a grant away.
+- **An entry counts whatever epoch it is sealed under.** Whoever joins later is sent the keys of every epoch, not only of the current
+  one. A device that still lacks one of them waits for it, like for any content it lacks, and never comes to another verdict.
+- **A page's own program in such a domain** still asks for `write` and for roles. Its entries are therefore final only behind the
+  authority's cut, never earlier.
+- **Who decides about the rules is itself a rule, and waits.** Otherwise two thirds could first make themselves one and then do as they
+  like. *A stolen key is the exception that needs none:* its own person removes it at once, and so does the governors' quorum. Its
+  account keeps its place, and the number of voices needed is counted from all governors, so nobody gains by removing others.
+
+The table says what becomes of each relation. It is the one in the code, where a relation without a row does not compile, and the test
+goes through every row with an act of each kind.
+
+| Relation | | Why |
+|---|---|---|
+| `bind` | waits | the program of a topic, and its config |
+| `rebind` | waits | the program of a topic, and its config |
+| `registry_entry` | waits if | the domain uses the name; otherwise no program of the domain names it |
+| `domain_uses` | waits | which interpreters and ways of finality the domain may use |
+| `track` | waits if | the rule follows programs or ways of finality; otherwise it follows pages or notes only |
+| `track_activate` | waits if | what it installs is a program or a way of finality; otherwise it installs a page |
+| `import` | waits if | a tracked channel installs a program with it; otherwise a ledger's program reads no other log |
+| `domain_lane` | waits | how the domain is ordered |
+| `domain_finality` | waits | who makes the domain final |
+| `domain_privacy` | waits | who can read the domain |
+| `history_retention` | waits | how long anybody can check the past |
+| `authority_rules` | waits | the rules by which rights are derived, and their hooks |
+| `seal` | waits if | it freezes a rule; otherwise it freezes a page |
+| `quorum` | waits | how many decide, and who |
+| `guardians` | waits | who can give a lost device back its rights |
+| `role` | waits if | somebody who may change the rules holds it, or would by it; otherwise it gives no say over the rules |
+| `capability` | at once | a page's program may ask for it, and a ledger's reads no roles |
+| `grant` | waits if | the role may change the rules; otherwise it gives no say over the rules |
+| `revoke_grant` | waits if | the role may change the rules; otherwise it takes no say over the rules |
+| `group_member` | waits if | the group may change the rules; otherwise the group has no say over the rules |
+| `target_policy` | waits if | it cuts off a say over the rules, or lets it through; otherwise it cuts off no say over the rules |
+| `delegate` | waits if | the other log could name somebody who may change the rules; otherwise the other log can give no say over the rules |
+| `invite` | waits if | whoever takes it may change the rules; otherwise it gives no say over the rules |
+| `approve_join` | waits if | the role it gives may change the rules; otherwise it gives no say, and a device signs in a ledger by the ledger's own list |
+| `ban` | waits if | one alone bans somebody with a say over the rules; the governors' quorum does it at once; otherwise it does not count for a ledger's entries |
+| `revoke_device` | waits if | one alone removes another governor's device; its own person or the governors' quorum does it at once; otherwise a ledger's entries go by the ledger's own list of devices |
+| `recover` | at once | carries out the guardians, whom the log named, give back what the lost device held |
+| `redeem` | at once | carries out the invitation, which waited if it had to |
+| `propose` | at once | carries out nothing by itself: what it proposes has rows of its own |
+| `endorse` | at once | carries out nothing by itself: what was proposed has rows of its own |
+| `withdraw_proposal` | at once | the rules stay as they are |
+| `admit` | at once | it gives no say: that takes a grant, and a device speaks for an account only once its person let it in |
+| `join` | at once | it gives what the account holds already |
+| `open_join` | at once | it gives what everybody holds already |
+| `revoke_invite` | at once | somebody does not come to a say; nobody loses one |
+| `decline_join` | at once | the rules stay as they are |
+| `admission_mode` | at once | how one comes to a page, not what one may do there |
+| `approval_scope` | at once | how one comes to a page, not what one may do there |
+| `default_role` | at once | it gives nobody anything: the approval that uses it has its own row |
+| `guest_limits` | at once | a ledger's entries are not counted against them |
+| `recovery_request` | at once | it only asks |
+| `recovery_share` | at once | it only hands on a share |
+| `cancel_recovery` | at once | the rules stay as they are |
+| `withdraw` | refused | nobody takes an entry out of a ledger, not even its author |
+| `hide` | at once | the content goes and the outcome stays |
+| `release` | at once | the page, not the program |
+| `unrelease` | at once | the page, not the program |
+| `route` | at once | which page somebody sees |
+| `branch_policy` | at once | which page somebody sees |
+| `display_name` | at once | a name decides nothing |
+| `wrap_key` | at once | it decides who can open an entry, not what it does |
+| `member_wrap_key` | at once | it decides who can open an entry, not what it does |
+| `group_epoch` | at once | an entry counts whatever epoch it is sealed under |
+| `group_pseudonyms` | at once | it decides how authors are shown |
+| `bad_notice` | at once | it only reports |
+| `bad_notice_confirm` | at once | it only reports |
+
+*Open:* who validates can be named by a role (`domain_finality` with `roles`). A grant of that role then waits, as the table has it.
+Whether a member who takes a seat by a rule in force needs no waiting is for the consensus to say.
+
 ## 3. Mapping every authority relation
 
 Every assertion has exactly one check, `can(author, cap, target)`, plus dominance where marked
