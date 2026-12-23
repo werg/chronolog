@@ -151,7 +151,8 @@ describe('page-log request identity and capabilities (Layer 3)', () => {
         effectOf.set(n.operationId, n.effect)
       }
       expect(new Set(effectOf.values()).size).toBe(effectOf.size)
-      expect(new Set(notes.map(n => n.opId)).size).toBe(notes.length)
+      // Random numbers go by the request too
+      expect(new Set(notes.map(n => n.opId)).size).toBe(effectOf.size)
     }), { numRuns: 8 })
   }, 600_000)
 })

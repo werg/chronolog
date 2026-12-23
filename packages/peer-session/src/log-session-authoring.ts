@@ -404,6 +404,8 @@ async function stageAuthored(session: LogSessionAuthoringAccess, domain: string,
   // One request, however often the entry is made anew here
   const draft = { ...asked, request: asked.request ?? { id: bytesToHex(globalThis.crypto.getRandomValues(new Uint8Array(32))) } }
   let { open, entry } = openOwn(session, domain, draft)
+  // Its claims go to what it said when it was asked for: the caller may change its objects meanwhile
+  const said = { ...draftOf(entry), at: draft.at }
   const unasked = entry.approved ? undefined : entry.commands.find(({ topic }) => session.engines.get(domain)?.approves(topic) === true)
   if (unasked !== undefined) throw new Error(`ENTRY_NEEDS_APPROVAL:${unasked.topic}`)
   // A write that can still be cancelled is promised to be shown to nobody before it is stored
@@ -417,7 +419,8 @@ async function stageAuthored(session: LogSessionAuthoringAccess, domain: string,
   // Its programs run on a copy, while the domain folds on: other writes wait for none of it
   let prepared: PreparedFold | undefined
   let separateClaims: readonly EntryStatement[] = []
-  const attesting = options.attest === true && session.canIAttest(entry)
+  // What it computes counts in this log alone: a write other logs may take over has its claims beside it
+  const attesting = options.attest === true && session.canIAttest({ ...entry, family: null })
   // One after another on a topic: each claims what it computes on the state the one before it left
   const covering = session.coverAuthority(domain, draft.at)
   if (covering !== undefined) await covering
@@ -436,8 +439,9 @@ async function stageAuthored(session: LogSessionAuthoringAccess, domain: string,
       prepared = initial.prepared
       // Its id changes with the claims in it, and a program may read that: checked with them before anybody gets it.
       // A run that goes by the request finds its answer.
-      for (let tries = 0; executions.size > 0; tries++) {
-        const claiming = openOwn(session, domain, { ...draft, notes: [...draft.notes ?? [], ...claimsOf(executions)] })
+      if (entry.family !== null) separateClaims = claimsOf(executions)
+      else for (let tries = 0; executions.size > 0; tries++) {
+        const claiming = openOwn(session, domain, { ...said, notes: [...said.notes ?? [], ...claimsOf(executions)] })
         const final = await attest(claiming.entry)
         const confirmed = publishable(final.answers)
         if (executions.size === confirmed.size && [...executions].every(([key, a]) => {

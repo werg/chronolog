@@ -330,9 +330,9 @@ describe('sqlite-cas.wasm + RLS', () => {
     const driver = await createSqliteCasDriver()
     const { session } = await pageLog(driver, { db: ATOMIC_PROGRAM, other: ATOMIC_PROGRAM })
     let at = Date.now() + 1
-    const write = (input: unknown, more: { topic: string; input: unknown }[] = [], gasLimit?: number) => session.authorCommand({
+    const write = (input: unknown, more: { topic: string; input: unknown }[] = [], fuel?: number) => session.authorCommand({
       domain: 'app', topic: 'db', command: 'run', input, authorTimeMs: at++,
-      ...(gasLimit === undefined ? {} : { gasLimit }),
+      ...(fuel === undefined ? {} : { fuel }),
       more: more.map(m => ({ ...m, command: 'run' })),
     })
     const init = await write({ action: 'init', v: 'a' }, [{ topic: 'other', input: { action: 'init', v: 'x' } }])

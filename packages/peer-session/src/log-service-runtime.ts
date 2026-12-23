@@ -1068,6 +1068,8 @@ export class LogService {
       return { ok: false, reason: `REQUEST_UNAUTHORIZED:${need}` }
     }
     this.#useNonce(nonceKey, req.issuedAtMs, readOnly)
+    // Whoever writes only under a pseudonym never hands its key in with an entry, and those who read the entry ask for it here
+    if (need !== null) await this.#keepKey(log.genesis.logId, req.signer)
     return { ok: true, signerHex }
   }
 

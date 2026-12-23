@@ -2498,8 +2498,8 @@ export class LogSession {
     return { entries: this.#serviceCursors.get(AUTHORITY_DOMAIN) ?? '', anchors: this.#anchorCursors.get(AUTHORITY_DOMAIN) ?? '', votes: this.#voteCursors.get(AUTHORITY_DOMAIN) ?? '' }
   }
 
-  #pullAfterAuthorityWrite(from: ServiceCursor, entry: Uint8Array, result: Extract<AuthorityFactResult, { ok: true }>): Promise<number> {
-    this.#handIn(AUTHORITY_DOMAIN, result.entry.copy, entry)
+  #pullAfterAuthorityWrite(from: ServiceCursor, given: GivenEntry, result: Extract<AuthorityFactResult, { ok: true }>): Promise<number> {
+    this.#handIn(AUTHORITY_DOMAIN, result.entry.copy, given)
     const page = result.authorityPage === undefined ? undefined : this.#withOwn(AUTHORITY_DOMAIN, result.authorityPage, [])
     // A complete page must cover the write it came back with. Without one (the host could not read it), pull.
     return this.#pullAuthority(page !== undefined && (page.more || page.entries.some(({ id }) => id === result.factId))
@@ -4574,12 +4574,12 @@ export class LogSession {
   async submitAuthorityAs(author: LogPrincipalIdentity, assertions: readonly AuthorityAssertion[]): Promise<AuthorityFactResult> {
     this.#assertOpen()
     if (!this.host) throw new Error('SESSION_NO_HOST')
-    const { entry, keys } = createAuthorityEntry({ logId: this.logId, author, authorTimeMs: this.#authorNow(AUTHORITY_DOMAIN), assertions })
+    const made = createAuthorityEntry({ logId: this.logId, author, authorTimeMs: this.#authorNow(AUTHORITY_DOMAIN), assertions })
     const host = this.host
     return this.#trackAuthorityWrite((async () => {
       const catchUp = this.#authorityCursor()
-      const res = await host.submitAuthorityEntry(this.logId, { entry, keys }, { catchUp })
-      if (res.ok) await this.#pullAfterAuthorityWrite(catchUp, entry, res)
+      const res = await host.submitAuthorityEntry(this.logId, { entry: made.entry, keys: made.keys }, { catchUp })
+      if (res.ok) await this.#pullAfterAuthorityWrite(catchUp, made, res)
       return res
     })())
   }
@@ -4677,7 +4677,7 @@ export class LogSession {
         const submitted = await host.submitAuthorityEntry(this.logId, { entry: made.entry, keys: made.keys }, { catchUp, ...(first.length > 0 ? { lockboxes: first } : {}) })
         if (submitted.ok) {
           for (const chunk of rest) await this.#storeLockboxChunk(chunk)
-          if (rest.length === 0) await this.#pullAfterAuthorityWrite(catchUp, made.entry, submitted)
+          if (rest.length === 0) await this.#pullAfterAuthorityWrite(catchUp, made, submitted)
           else await this.#pullAuthority()
         }
         return submitted
@@ -4855,11 +4855,11 @@ export class LogSession {
   /** Waiting writes that are being sealed for a new key: none of them is sent meanwhile. */
   #sealing: Promise<void> = Promise.resolve()
 
-  /** A key of `group` came. Own writes that wait and the service was never given are sealed for it and go to the links. Of others it says itself which copy it takes. */
+  /** A key of `group` came. Own writes that wait are sealed for it and go to the links: nobody takes a write dated after the rotation under an older one. Where the service has the copy it was given before, the entry still counts once. */
   #sealWaiting(group: string): void {
     if (!this.#pendingOutbox.some(({ row }) => row.label === group)) return
     this.#sealing = Promise.allSettled([this.#sealing, this.#publishing]).then(() => this.#whileOpen(async () => {
-      const waiting = this.#pendingOutbox.filter(({ factId, row }) => row.label === group && (row.entry === undefined || row.unsent === true) && !this.#storing.has(factId)), before = new Map(waiting.map(item => [item, item.row.copy]))
+      const waiting = this.#pendingOutbox.filter(({ factId, row }) => row.label === group && !this.#storing.has(factId)), before = new Map(waiting.map(item => [item, item.row.copy]))
       await sealForNow(this.#authoringAccess, waiting)
       const fresh = new Map<string, string[]>()
       for (const item of waiting) if (item.row.copy !== before.get(item) && !this.#heldBack.get(item.domain)?.has(item.factId)) fresh.set(item.domain, [...fresh.get(item.domain) ?? [], item.factId])
@@ -5351,16 +5351,18 @@ export class LogSession {
     for (const id of wanted) this.#keysWanted.add(id)
     for (const ask of this.#keyHolders) ask(wanted)
     try {
-      if (this.host && this.#online) this.takeKeys(await this.#withHostClock(() => this.host!.keys(this.logId, wanted, { reader: this.#request('pull', this.logId, { domain: AUTHORITY_DOMAIN }) })))
+      if (this.host && this.#online) await this.#takeKeys(await this.#withHostClock(() => this.host!.keys(this.logId, wanted, { reader: this.#request('pull', this.logId, { domain: AUTHORITY_DOMAIN }) })))
     } catch { /* A link may still bring them, and the next that needs one asks again */ }
     finally { setTimeout(() => { for (const id of wanted) this.#keysWanted.delete(id) }, KEYS_WAIT_MS) }
   }
 
   /** Keys somebody sent: those that were asked for are kept. */
-  takeKeys(answer: readonly WholeKey[]): void {
+  takeKeys(answer: readonly WholeKey[]): void { void this.#takeKeys(answer).catch(() => undefined) }
+
+  async #takeKeys(answer: readonly WholeKey[]): Promise<void> {
     if (this.keys.takeAnswer([...this.#keysWanted], answer) === 0) return
-    void this.#lookAgain().catch(() => undefined)
     for (const listener of [...this.#keysCame]) listener()
+    await this.#lookAgain()
   }
 
   /** Learn the service's clock (after a request was refused as stale). */
@@ -6314,8 +6316,10 @@ export class LogSession {
   /** Ask whoever may have them for the keys that held entries wait for. */
   #askForMissingKeys(): void {
     const missing = this.#entries.keysMissing()
-    if (missing.length > 0) void this.wantKeys(missing as PrincipalId[]).catch(() => undefined)
+    if (missing.length > 0) this.#keysComing = Promise.all([this.#keysComing, this.wantKeys(missing as PrincipalId[])]).then(() => undefined, () => undefined)
   }
+  /** Ends when the service has answered every question for keys so far, and what waited for them is taken up. */
+  #keysComing: Promise<void> = Promise.resolve()
 
   /** A key came, the authority went on, or time did: what waited for it is taken up. Folds what it changed; `ask`: the service too, for the groups' keys. */
   async #lookAgain(ask = false): Promise<string[]> {
@@ -6350,18 +6354,18 @@ export class LogSession {
     return checks
   }
 
-  /** What this device handed to the service and didn't get back yet, by the domain it goes with, then by copy: a pull leaves its bytes out. */
-  readonly #handedIn = new Map<string, Map<string, Uint8Array>>()
+  /** What this device handed to the service and didn't get back yet, by the domain it goes with, then by copy: a pull leaves out its bytes, and its signers' keys. */
+  readonly #handedIn = new Map<string, Map<string, GivenEntry>>()
 
-  #handIn(domain: string, copy: string, entry: Uint8Array): void {
-    const on = votedOn(domain) ?? domain, own = this.#handedIn.get(on) ?? new Map<string, Uint8Array>()
-    this.#handedIn.set(on, own.set(copy, entry))
+  #handIn(domain: string, copy: string, given: GivenEntry): void {
+    const on = votedOn(domain) ?? domain, own = this.#handedIn.get(on) ?? new Map<string, GivenEntry>()
+    this.#handedIn.set(on, own.set(copy, given))
   }
 
   /** Hand entries to the service. */
   async #submitEntries(domain: string, items: readonly GivenEntry[], content?: PutContentRequest): Promise<readonly SubmitEntryResult[]> {
     const results = await this.#withHostClock(() => this.host!.submitEntries(this.logId, { domain, items, ...(content !== undefined ? { content } : {}) }))
-    for (const [i, res] of results.entries()) if (res.ok) this.#handIn(domain, res.entry.copy, items[i]!.entry)
+    for (const [i, res] of results.entries()) if (res.ok) this.#handIn(domain, res.entry.copy, items[i]!)
     return results
   }
 
@@ -6378,12 +6382,15 @@ export class LogSession {
   #withOwn(domain: string, page: PullAfterResponse, asked: readonly string[]): PullAfterResponse {
     const own = this.#handedIn.get(domain)
     if (own === undefined) return page
+    const keys = [...page.keys]
     const whole = (rows: readonly StoredLogEntry[]) => rows.map(row => {
-      const entry = own.get(row.copy)
+      const given = own.get(row.copy)
       own.delete(row.copy)
-      return row.entry !== undefined || row.pruned !== undefined || entry === undefined ? row : { ...row, entry }
+      if (row.entry !== undefined || row.pruned !== undefined || given === undefined) return row
+      keys.push(...given.keys)
+      return { ...row, entry: given.entry }
     })
-    const filled = { ...page, entries: whole(page.entries), votes: whole(page.votes) }
+    const filled = { ...page, entries: whole(page.entries), votes: whole(page.votes), keys }
     if (!page.more) for (const copy of asked) own.delete(copy)
     if (own.size === 0) this.#handedIn.delete(domain)
     return filled
@@ -6424,6 +6431,7 @@ export class LogSession {
     }
     this.#pulledStatements = true
     this.#rereading.delete(domain)
+    await this.#keysComing
     if (domain !== AUTHORITY_DOMAIN) {
       await this.#rebuildDomainEngine(domain)
       await this.#pullCertificates(domain)

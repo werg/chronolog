@@ -395,7 +395,8 @@ async function admitImportedAuthors(
   const pending = new Map<string, number[]>()
   for (const { index, entry } of entries) {
     const authorHex = entry.by
-    const member = view !== null && entry.commands.every(({ topic }) => view.guest(entry, topic, t, t) === undefined && view.can(authorHex, 'write', topic, t))
+    const asWritten = { ...entry, head: { ...entry.head, log: hexToBytes(session.logId) }, family: null }
+    const member = view !== null && entry.commands.every(({ topic }) => view.guest(asWritten, topic, t, t) === undefined && view.can(authorHex, 'write', topic, t))
     if (member) continue
     pending.set(authorHex, [...(pending.get(authorHex) ?? []), index])
   }

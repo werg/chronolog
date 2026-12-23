@@ -45,7 +45,7 @@ In particular it doesn't say how often the log has changed who decides or orders
 
 **Approval.** A program can say that its commands count only where their author was asked, as a ledger does for whatever spends. An entry without
 `approved` is refused there with `ENTRY_NEEDS_APPROVAL:<topic>`, at its place, before the program runs and without a fee. The part comes from the app that holds the author's key, after
-it asked them. A page in that app can't get it signed. It names the commands by their leaves, so it is of no use to other commands or to another entry, and
+it asked them. A page in that app can't get it signed. Where the page itself holds the key, as a web page does whose own Worker signs, `approved` is only the page's word: it says something only where the key is held by an app, or by a window of another origin, which asks before it signs. It names the commands by their leaves, so it is of no use to other commands or to another entry, and
 whoever is shown it learns nothing of a command they aren't shown. An entry taken over from another log was approved there at most, never here.
 
 Numbered parts stand in their order, from 0 without a gap. `content` is the first part where there is one.

@@ -291,7 +291,7 @@ export class DstCluster {
     const session = this.peers.get(peerId)!.session
     const out: DstFacts[number][] = []
     for (const spec of session.peerDomains()) {
-      const ids = session.exportNegentropyItems(spec.domain).map(item => item.id)
+      const ids = session.peerItems(spec.domain).map(item => item.id)
       const { entries, keys } = await session.peerEntries(spec.domain, ids)
       const anchors = session.peerAnchors(spec.domain, session.peerAnchorItems(spec.domain).map(item => item.id))
       out.push({ domain: spec.domain, entries: entries.map(({ entry }) => entry), keys, anchors, certificates: session.sequenceCertificates(spec.domain) })

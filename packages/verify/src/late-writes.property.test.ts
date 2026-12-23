@@ -105,7 +105,7 @@ async function run(steps: readonly Step[], intervalMs: number): Promise<void> {
       } else if (s.kind === 'deliver') {
         // A write of its own it keeps back is not among them
         const { session } = apps[s.by]!
-        const facts = await given(session, 'app', session.exportNegentropyItems('app').map(i => i.id))
+        const facts = await given(session, 'app', session.peerItems('app').map(i => i.id))
         for (const entry of facts) await host.submitEntry(genesis.logId, { domain: 'app', ...entry })
       } else {
         await apps[s.by]!.close()

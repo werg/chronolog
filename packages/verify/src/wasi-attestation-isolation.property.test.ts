@@ -148,7 +148,7 @@ describe('Layer 3 — same-fact attestation isolation', () => {
           expect(written.provisionalOutcome?.status).toBe('accepted')
           const claims = claimsIn(written.entry)
           expect(claims).toHaveLength(1)
-          expect(claims[0]).toMatchObject({ runtime: 'wasi-proc-v3', entry: written.factId })
+          expect(claims[0]).toMatchObject({ runtime: 'wasi-proc-v3', entryId: written.factId })
         }
         await writer.syncWithHost()
         const reader = new LogSession({ logId: genesis.logId, identity: createLogIdentity(), host, domains: genesis.domains,

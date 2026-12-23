@@ -155,7 +155,8 @@ export async function verifyLogHistory(
       const at = `${domain}@${e.copy}`
       if (e.entry === undefined) throw historyFailure('entries', `${at}: the entry has no body`)
       const checked = checkedEntry(genesis, spec, e.entry, keys)
-      if (seen.has(at) || checked === null || checked.row.copy !== e.copy) throw historyFailure('entries',at)
+      // What the export says beside the entry's bytes is what they say
+      if (seen.has(at) || checked === null || (['copy', 'id', 'domain', 'label', 'at'] as const).some(name => checked.row[name] !== e[name])) throw historyFailure('entries', at)
       seen.add(at)
       const entry = await read(checked, at), { row, outer: { entry: { head } } } = checked
       const out: VerifiedLogEntry = {

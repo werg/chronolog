@@ -28,9 +28,9 @@ export function said(entry: Uint8Array | undefined): LogEntry | undefined { retu
 
 /** `entry` with another signature than its author's. */
 export function badlySigned<E extends GivenEntry>(entry: E): E {
-  const open = openly(entry.entry)
-  const signatures = open.seal.signatures.map(s => s.map((b, i) => i === 40 ? b ^ 1 : b))
-  return { ...entry, entry: encodeEntry({ ...open, seal: { ...open.seal, signatures } }) }
+  const open = decodeAnyEntry(entry.entry)
+  const seal = { ...open.seal, signatures: open.seal.signatures.map(s => s.map((b, i) => i === 40 ? b ^ 1 : b)) }
+  return { ...entry, entry: 'sealing' in open ? encodeSentEntry({ ...open, seal }) : encodeEntry({ ...open, seal }) }
 }
 
 /** Give `session` entries as a link does. */

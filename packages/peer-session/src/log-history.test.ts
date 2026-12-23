@@ -118,12 +118,12 @@ describe('exporting and verifying a log history', () => {
     expect(fact!.settlement).toMatchObject({ body: 'encrypted', entry: null, entryId: teamFact })
     const reader = await verifyLogHistory(history, { logId: genesis.logId, groupKey: (g, epoch) => (g === group && epoch === 1 ? key1 : null) })
     expect(reader.facts[0]!.settlement).toMatchObject({ factId: teamFact, entry: { commands: [{ topic: 'notes', input: { text: 'team-2' } }] } })
-    // Another sealed write of the same author is not this fact
+    // What another write of the same author says is not what this one sealed
     const both = await memberSession.exportHistory({ factIds: [teamFact, firstTeamFact] })
     expect((await verifyLogHistory(both, { logId: genesis.logId })).facts.map(f => f.settlement!.entryId)).toEqual([teamFact, firstTeamFact])
     const swapped = copy(both)
-    const [a, b] = swapped.facts as unknown as { settled: unknown }[]
-    ;[a!.settled, b!.settled] = [b!.settled, a!.settled]
+    const [a, b] = swapped.facts as unknown as { contents?: Uint8Array }[]
+    ;[a!.contents, b!.contents] = [b!.contents!, a!.contents!]
     expect(await codeOf(verifyLogHistory(swapped, { logId: genesis.logId }))).toBe('LOG_HISTORY_FACT')
   })
 
