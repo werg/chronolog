@@ -65,7 +65,7 @@ interface Tally { added: number; found: number; readonly seen: Seen }
 export function mapWith<T extends Hashed>(node: MapNode<T> | null, changes: readonly MapChange<T>[], seen?: Seen): { readonly root: MapNode<T> | null; readonly added: number; readonly found: number } {
   const sorted = [...changes].sort((a, b) => comparePlaces(a.place, b.place))
   for (let i = 1; i < sorted.length; i++) {
-    if (sameDigest(sorted[i - 1]!.place, sorted[i]!.place)) throw new Error('STATE_TREE_TWICE: one entry is changed twice')
+    if (sameDigest(sorted[i - 1]!.place, sorted[i]!.place)) throw new Error('STATE_TREE_EDIT: one entry is changed twice')
   }
   const tally: Tally = { added: 0, found: 0, seen }
   const root = change(node, 0, sorted, 0, sorted.length, tally)

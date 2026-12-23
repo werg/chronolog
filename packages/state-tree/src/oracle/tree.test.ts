@@ -53,7 +53,7 @@ describe('a map', () => {
     if (tree.type !== 'inner' || next.type !== 'inner') throw new Error('unreachable')
     expect([next.left === tree.left, next.right === tree.right].filter(Boolean)).toHaveLength(1)
     expect(mapWith(tree, [{ place: placeOf('unknown'), value: null }]).root).toBe(tree)
-    expect(() => mapWith(tree, [{ place: places[1]!, value: null }, { place: places[1]!, value: item(1) }])).toThrow('STATE_TREE_TWICE')
+    expect(() => mapWith(tree, [{ place: places[1]!, value: null }, { place: places[1]!, value: item(1) }])).toThrow('STATE_TREE_EDIT')
     // Two places that differ in their last bit alone
     const a = new Uint8Array(32)
     const b = Uint8Array.from({ length: 32 }, (_, i) => (i === 31 ? 1 : 0))
@@ -94,7 +94,7 @@ describe('a list', () => {
     expect(() => listWith(list, 4, [{ index: 3, value: item(3) }])).toThrow('STATE_TREE_GAP')
     expect(() => listWith(list, 4, [{ index: 0, value: item(3) }, { index: 3, value: item(3) }])).toThrow('STATE_TREE_GAP')
     expect(() => listWith(list, 2, [{ index: 2, value: item(3) }])).toThrow('STATE_TREE_INDEX')
-    expect(() => listWith(list, 2, [{ index: 1, value: item(3) }, { index: 1, value: item(3) }])).toThrow('STATE_TREE_TWICE')
+    expect(() => listWith(list, 2, [{ index: 1, value: item(3) }, { index: 1, value: item(3) }])).toThrow('STATE_TREE_EDIT')
   })
 })
 

@@ -219,7 +219,8 @@ impl<'a> Within<'a> {
     /// The place at `path`, which is `at` (its place or number) in this one.
     fn next(&mut self, path: &[Vec<u8>], at: &Digest) -> Result<Self> {
         let given = self.keys.at(path);
-        if let (None, Inside::Of(..)) = (given, self.inside) {
+        // Whatever is not given comes from the inside here
+        if let (true, Inside::Of(..)) = (given.is_none_or(|key| key.inside.is_none()), self.inside) {
             self.inside = Inside::Known(self.inside.get()?);
         }
         let around = match self.inside {
@@ -850,7 +851,7 @@ impl Store {
 
     /// The keys that `edits` need and no more, for someone who is to make this one step again: just those that `covered` asks for.
     pub fn keys_of_edit(&mut self, tree: Id, edits: &[Edit], key: &Key) -> Result<Keys> {
-        paths_ok(edits)?;
+        let sorted = in_order(edits)?;
         let mut all: Vec<(Vec<Vec<u8>>, Key)> = Vec::new();
         for edit in edits {
             let holds = edit.holds_something();
@@ -861,13 +862,13 @@ impl Store {
                 }
             }
         }
-        // One with an inside comes first, and stays
+        // Edits have places on their way in common, and those have the same keys
         let mut all = by_path(all);
         all.dedup_by(|a, b| a.0 == b.0);
         let keys = Keys(all);
         // They cover every edit, as far as anybody has found. If not, the signer learns it here and not from a judge
         let recordings = core::mem::take(&mut self.recordings);
-        let covered = self.covered(tree, edits, Some(&keys));
+        let covered = self.covers_all(tree, &sorted, Some(&keys));
         self.recordings = recordings;
         if covered? { Ok(keys) } else { Err(Error::Edit("the keys made for this edit do not cover it")) }
     }
@@ -876,18 +877,16 @@ impl Store {
     /// sets, and the right one at every place it goes through. A judge asks this before the edit. It looks at every such place, so a closed one is `Missing`
     /// whatever the keys are.
     pub fn covered(&mut self, tree: Id, edits: &[Edit], keys: Option<&Keys>) -> Result<bool> {
-        paths_ok(edits)?;
+        self.covers_all(tree, &in_order(edits)?, keys)
+    }
+
+    fn covers_all(&mut self, tree: Id, edits: &[&Edit], keys: Option<&Keys>) -> Result<bool> {
         if edits.is_empty() {
             return Ok(true);
         }
-        let private = self.private(tree);
-        let mut covered = private == keys.is_some();
-        let mut sorted: Vec<&Edit> = Vec::new();
-        room(&mut sorted, edits.len())?;
-        sorted.extend(edits);
-        sorted.sort_unstable_by(|a, b| a.path.cmp(b.path));
+        let mut covered = self.private(tree) == keys.is_some();
         let within = keys.and_then(|keys| Within::root(keys).ok());
-        self.covers(tree, 0, &sorted, within, &mut covered)?;
+        self.covers(tree, 0, edits, within, &mut covered)?;
         Ok(covered)
     }
 
@@ -900,39 +899,34 @@ impl Store {
             _ => true,
         };
         let private = matches!(self.body(place), Body::Blind { .. });
-        for group in edits.chunk_by(|a, b| a.path.get(depth) == b.path.get(depth)) {
-            let Some(step) = group[0].path.get(depth) else {
-                *covered &= group.iter().all(|e| !private || within.as_ref().is_some_and(|w| w.holds(e)));
-                continue;
-            };
+        if edits[0].path.len() == depth {
+            *covered &= !private || within.is_some_and(|w| w.holds(edits[0]));
+            return Ok(());
+        }
+        for group in edits.chunk_by(|a, b| a.path[depth] == b.path[depth]) {
+            let step = &group[0].path[depth];
+            // An edit that ends here is alone, and what it sets is not looked at
+            let ends = group[0].path.len() == depth + 1;
             let (found, at) = match *self.body(content) {
                 Body::Map { root, .. } => {
                     let at = layout::place(step);
-                    let through = group.iter().any(|e| e.path.len() > depth + 1);
-                    (if through { self.map_get(root, &at)? } else { NONE }, at)
+                    (if ends { NONE } else { self.map_get(root, &at)? }, at)
                 }
                 Body::List { root, count, .. } => match layout::index(step, u64::MAX) {
-                    Some(index) => {
-                        let through = index < count && group.iter().any(|e| e.path.len() > depth + 1);
-                        (if through { self.list_get(root, count, index)? } else { NONE }, layout::item(index))
-                    }
+                    Some(index) => (if ends || index >= count { NONE } else { self.list_get(root, count, index)? }, layout::item(index)),
                     None => continue,
                 },
                 _ => continue,
             };
             let next = within.as_mut().filter(|_| private).and_then(|w| w.next(&group[0].path[..depth + 1], &at).ok());
-            // Those that end here come first
-            let ends = group.partition_point(|e| e.path.len() == depth + 1);
-            let sets = |e: &&Edit| !matches!(e.what, What::Gone);
-            *covered &= !private || group[..ends].iter().filter(|e| sets(e)).all(|e| next.as_ref().is_some_and(|w| w.holds(e)));
-            if ends < group.len() {
-                if found == NONE {
-                    *covered &= !private || next.is_some();
-                    if private && matches!(self.body(content), Body::Map { count: 1.., .. }) {
-                        self.shows_neighbours();
-                    }
-                } else {
-                    self.covers(found, depth + 1, &group[ends..], next, covered)?;
+            if found != NONE {
+                self.covers(found, depth + 1, group, next, covered)?;
+            } else if ends {
+                *covered &= !private || matches!(group[0].what, What::Gone) || next.is_some_and(|w| w.holds(group[0]));
+            } else {
+                *covered &= !private || next.is_some();
+                if private && matches!(self.body(content), Body::Map { count: 1.., .. }) {
+                    self.shows_neighbours();
                 }
             }
         }
@@ -941,24 +935,20 @@ impl Store {
 
     /// The tree after `edits`, all at once. Every place an edit goes through must exist, and no edit may lie inside another. A private state needs `keys`.
     pub fn edit(&mut self, tree: Id, edits: &[Edit], keys: Option<&Keys>) -> Result<Id> {
-        paths_ok(edits)?;
-        let made = self.edit_whole(tree, edits, keys);
-        // The witness of a refused edit has to be enough for `covered`
+        let sorted = in_order(edits)?;
+        let made = self.edit_whole(tree, &sorted, keys);
+        // The witness of a refused edit has to be enough for `covered`, which also notes the neighbours that this shows
         if matches!(made, Err(Error::Edit(_) | Error::Value(_))) && !self.recordings.is_empty() && self.private(tree) {
-            if let Err(Error::Memory) = self.covered(tree, edits, keys) {
+            if let Err(Error::Memory) = self.covers_all(tree, &sorted, keys) {
                 return Err(Error::Memory);
             }
         }
         made
     }
 
-    fn edit_whole(&mut self, tree: Id, edits: &[Edit], keys: Option<&Keys>) -> Result<Id> {
-        let mut sorted: Vec<&Edit> = Vec::new();
-        room(&mut sorted, edits.len())?;
-        sorted.extend(edits);
-        sorted.sort_unstable_by(|a, b| a.path.cmp(b.path));
+    fn edit_whole(&mut self, tree: Id, edits: &[&Edit], keys: Option<&Keys>) -> Result<Id> {
         self.change(|s| {
-            if sorted.is_empty() {
+            if edits.is_empty() {
                 return Ok(tree);
             }
             let mut within = keys.map(Within::root).transpose();
@@ -971,7 +961,7 @@ impl Store {
                 Ok(within) => within.as_mut(),
                 Err(e) => return Err(*e),
             };
-            s.edited(content, 0, &sorted, within)
+            s.edited(content, 0, edits, within)
         })
     }
 
@@ -980,9 +970,6 @@ impl Store {
     fn edited(&mut self, content: Id, depth: usize, edits: &[&Edit], mut within: Option<&mut Within>) -> Result<Id> {
         let secret = within.as_ref().map(|w| w.secret);
         if edits[0].path.len() == depth {
-            if edits.len() > 1 {
-                return Err(Error::Edit("one place is changed twice"));
-            }
             let content = match edits[0].what {
                 What::Value(item) => self.value(item, within.map(|w| &w.inside), MAX_DEPTH - depth)?,
                 What::Record(bytes) => self.add(Body::Record(Box::new(*bytes)))?,
@@ -1003,9 +990,6 @@ impl Store {
             // An edit that ends here sets this member, whatever it was
             let ends = group[0].path.len() == depth + 1;
             let gone = ends && matches!(group[0].what, What::Gone);
-            if gone && group.len() > 1 {
-                return Err(Error::Edit("one place is changed twice"));
-            }
             let (index, at) = if list {
                 let index = layout::index(&path[depth], u64::MAX).ok_or(Error::Edit("an item of a list has a number"))?;
                 (index, layout::item(index))
@@ -1021,9 +1005,6 @@ impl Store {
                 } else {
                     let old = if !list { self.map_get(root, &at)? } else if index < count { self.list_get(root, count, index)? } else { NONE };
                     if old == NONE {
-                        if !list && next.is_some() && count > 0 {
-                            self.shows_neighbours();
-                        }
                         return Err(Error::Edit("an edit goes through a place that is not there"));
                     }
                     self.unlock(old, next.as_ref())?
@@ -1057,21 +1038,30 @@ impl Store {
     }
 }
 
-/// By path, and at one path by the inside, the greatest first. In boxes, because sorting large things in place makes much code.
+/// By path. In boxes, because sorting large things in place makes much code.
 fn by_path(all: Vec<(Vec<Vec<u8>>, Key)>) -> Vec<(Vec<Vec<u8>>, Key)> {
     let mut all: Vec<_> = all.into_iter().map(Box::new).collect();
-    all.sort_unstable_by(|a, b| a.0.cmp(&b.0).then(b.1.inside.cmp(&a.1.inside)));
+    all.sort_unstable_by(|a, b| a.0.cmp(&b.0));
     all.into_iter().map(|one| *one).collect()
 }
 
-fn paths_ok(edits: &[Edit]) -> Result<()> {
+/// The edits by their paths. What makes no sense in any state is refused here, before anything is looked at.
+fn in_order<'e, 'a>(edits: &'e [Edit<'a>]) -> Result<Vec<&'e Edit<'a>>> {
+    let mut sorted: Vec<&Edit> = Vec::new();
+    room(&mut sorted, edits.len())?;
     for edit in edits {
         steps_ok(edit.path)?;
         if edit.path.len() > MAX_DEPTH {
             return Err(Error::Edit("a path is too long"));
         }
+        sorted.push(edit);
     }
-    Ok(())
+    sorted.sort_unstable_by(|a, b| a.path.cmp(b.path));
+    // Between a path and one that begins with it there are only others that do
+    if sorted.windows(2).any(|w| w[1].path.starts_with(w[0].path)) {
+        return Err(Error::Edit("one place is changed twice"));
+    }
+    Ok(sorted)
 }
 
 fn steps_ok(path: &[Vec<u8>]) -> Result<()> {

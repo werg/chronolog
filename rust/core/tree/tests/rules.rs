@@ -255,3 +255,68 @@ fn a_store_that_is_full_says_so_and_keeps_its_trees() {
     store.release(next);
     assert_eq!(store.nodes(), 0);
 }
+
+/// A recording has what was looked into in the tree it is for, and nothing that a node before it left behind.
+#[test]
+fn a_recording_starts_clean_where_a_node_is_used_again() {
+    let mut store = Store::new();
+    store.start_recording();
+    let first = store.build(&[0x82, 5, 6], None).unwrap();
+    for i in 0..2 { store.get(first, &[num(i)]).unwrap(); }
+    store.release(first);
+    let second = store.build(&[0x82, 7, 8], None).unwrap();
+    let root = store.digest(second);
+    assert_eq!(store.recorded(second, false).unwrap(), [&[0, 0][..], &root].concat());
+}
+
+/// Every witness that shows neighbours needs leave: also that of a refused edit, of the question whether keys cover one, and one around another.
+#[test]
+fn leave_is_asked_for_wherever_a_neighbour_is_shown() {
+    let keys = Keys::root(mine());
+    let mut store = Store::new();
+    let tree = store.build(&[0xa1, 0x61, b'a', 1], Some(&mine())).unwrap();
+    let through = [txt("b"), txt("c")];
+    let mut record = |look: &mut dyn FnMut(&mut Store)| {
+        store.start_recording();
+        look(&mut store);
+        store.recorded(tree, false)
+    };
+    assert_eq!(record(&mut |s| { s.covered(tree, &set(&through, ONE), Some(&keys)).unwrap(); }), Err(Error::Neighbour));
+    assert_eq!(record(&mut |s| { s.edit(tree, &set(&through, ONE), Some(&keys)).unwrap_err(); }), Err(Error::Neighbour));
+    assert_eq!(record(&mut |s| { s.prove(tree, &[txt("b")], true).unwrap(); }), Err(Error::Neighbour));
+    assert!(record(&mut |s| { s.get(tree, &[txt("a")]).unwrap(); }).is_ok());
+    // What was looked for in a private state meanwhile says nothing about a public one
+    let public = store.build(&[0x81, 1], None).unwrap();
+    store.start_recording();
+    store.get(tree, &[txt("b")]).unwrap();
+    store.get(public, &[num(0)]).unwrap();
+    assert!(store.recorded(public, false).is_ok());
+}
+
+/// So nobody has to open anything to answer it.
+#[test]
+fn a_path_longer_than_a_state_is_deep_leads_nowhere_also_where_all_is_closed() {
+    let mut store = Store::new();
+    let tree = store.build(&[0x81, 1], None).unwrap();
+    let root = store.digest(tree);
+    let closed = store.open_witness(&root, &[&[0, 0][..], &root].concat(), WIDE).unwrap();
+    assert_eq!(store.get(closed, &vec![num(0); 257]), Ok(Answer::Nothing));
+    assert_eq!(store.get(closed, &vec![num(0); 256]), Err(Error::Missing(root)));
+}
+
+/// The hash is over these bytes, so nobody may write the same keys in two ways.
+#[test]
+fn keys_have_one_spelling() {
+    let one = |path: &[u8]| Keys::places(vec![(path.iter().map(|b| txt(&char::from(*b).to_string())).collect(), mine())]).unwrap().bytes();
+    let (a, ab, b) = (one(b"a"), one(b"ab"), one(b"b"));
+    assert_eq!(Keys::read(&[&a[..], &ab, &b].concat()).unwrap().iter().count(), 3);
+    for bad in [[&b[..], &a].concat(), [&a[..], &a].concat(), [&ab[..], &a].concat(), a[..a.len() - 1].to_vec(), [&a[..], &[0]].concat()] {
+        assert!(matches!(Keys::read(&bad), Err(Error::Edit(_))));
+    }
+    // An unknown form, and a step that is none
+    for (at, byte) in [(4 + 4 + 2, 3), (4 + 4, 9)] {
+        let mut bad = a.clone();
+        bad[at] = byte;
+        assert!(matches!(Keys::read(&bad), Err(Error::Edit(_))));
+    }
+}

@@ -425,6 +425,20 @@ fn keys_cover_an_edit_or_not() {
         assert_eq!(b["covered"], "missing");
         assert!(matches!(with_edits(&c["closed"]["edits"], |e| store.covered(part, e, of(b).as_ref())), Err(Error::Missing(_))));
     }
+    let closed = store.open_witness(&digest(&c["root"]), &[&[1, 0][..], &hex(&c["root"])].concat(), WIDE).unwrap();
+    for case in list(&v["contradictions"]) {
+        for tree in [private, closed] {
+            assert!(matches!(with_edits(&case["edits"], |e| store.edit(tree, e, Some(&Keys::root(key)))), Err(Error::Edit(_))), "{}", case["why"]);
+            assert!(matches!(with_edits(&case["edits"], |e| store.covered(tree, e, None)), Err(Error::Edit(_))), "{}", case["why"]);
+            assert!(matches!(with_edits(&case["edits"], |e| store.keys_of_edit(tree, e, &key)), Err(Error::Edit(_))), "{}", case["why"]);
+        }
+    }
+    for case in list(&v["otherKeys"]) {
+        let keys = of(case);
+        assert_eq!(with_edits(&case["edits"], |e| store.covered(private, e, keys.as_ref())), Ok(true), "{}", case["why"]);
+        let after = with_edits(&case["edits"], |e| store.edit(private, e, keys.as_ref())).unwrap();
+        assert_eq!(store.digest(after), digest(&case["after"]), "{}", case["why"]);
+    }
     let tree = store.build(&hex(&v["randomEdits"]["state"]), Some(&key)).unwrap();
     for case in list(&v["randomEdits"]["cases"]) {
         let keys = with_edits(&case["edits"], |e| store.keys_of_edit(tree, e, &key)).unwrap();

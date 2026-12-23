@@ -34,7 +34,7 @@ export function listWith<T extends Hashed>(list: List<T>, count: number, changes
   const sorted = [...changes].sort((a, b) => a.index - b.index)
   sorted.forEach((c, i) => {
     if (!Number.isSafeInteger(c.index) || c.index < 0 || c.index >= count) throw new Error('STATE_TREE_INDEX: a change past the end of the list')
-    if (sorted[i - 1]?.index === c.index) throw new Error('STATE_TREE_TWICE: one item is changed twice')
+    if (sorted[i - 1]?.index === c.index) throw new Error('STATE_TREE_EDIT: one item is changed twice')
   })
   const grown = count - list.count
   if (grown > 0 && (sorted.length < grown || sorted[sorted.length - grown]!.index !== list.count)) throw new Error('STATE_TREE_GAP: a new item is missing')

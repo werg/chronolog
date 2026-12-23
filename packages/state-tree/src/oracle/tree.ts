@@ -197,11 +197,14 @@ function unlock(place: TreeNode, within: Within | undefined, seen: Seen): Conten
   return content
 }
 
+/** What makes no sense in any state is refused before anything is looked at. */
 function checkPaths(edits: readonly Edit[]): void {
   for (const e of edits) {
     e.path.forEach(keyBytes)
     if (e.path.length > MAX_DEPTH) refuse('a path is too long')
   }
+  const all = new Set(edits.map(e => pathName(e.path)))
+  if (all.size < edits.length || edits.some(e => e.path.some((_, steps) => all.has(pathName(e.path.slice(0, steps)))))) refuse('one place is changed twice')
 }
 
 /** What `step` is in a map or list: its place or number. Nothing if no place can be there. */
@@ -263,7 +266,6 @@ function edited(tree: TreeNode, edits: readonly Edit[], keys: Keys | undefined, 
   for (const e of edits) {
     const end: Change | null = 'gone' in e ? null : 'record' in e ? { kind: 'record', bytes: e.record } : { kind: 'set', value: e.value }
     if (e.path.length === 0) {
-      if (edits.length > 1) throw new Error('STATE_TREE_TWICE: one place is changed twice')
       root = end ?? refuse('a state cannot go')
       break
     }
@@ -272,7 +274,6 @@ function edited(tree: TreeNode, edits: readonly Edit[], keys: Keys | undefined, 
     e.path.forEach((step, i) => {
       const known = at.steps.get(stepName(step))
       const last = i === e.path.length - 1
-      if (known !== undefined && (last || known.change?.kind !== 'steps')) throw new Error('STATE_TREE_TWICE: one place is changed twice')
       const change = known?.change ?? (last ? end : { kind: 'steps', steps: new Map() } as const)
       if (known === undefined) at.steps.set(stepName(step), { step, change })
       if (!last) at = change as Change & { kind: 'steps' }
@@ -359,9 +360,7 @@ export function keysOfEdit(tree: TreeNode, edits: readonly Edit[], root: Require
       }
       if (own && steps > 0 && 'gone' in e) continue
       const { secret, inside } = keyAt(tree, path, root)
-      // Another edit may need the inside of the same place
-      const holds = (own && holdsSomething(e)) || all.get(pathName(path))?.key.inside !== undefined
-      all.set(pathName(path), { path, key: { secret, ...(holds && { inside }) } })
+      all.set(pathName(path), { path, key: { secret, ...(own && holdsSomething(e) && { inside }) } })
     }
   }
   const keys = [...all.values()].sort((a, b) => comparePaths(a.path, b.path))

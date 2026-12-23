@@ -103,6 +103,13 @@ fn a_covered_edit_is_never_refused_for_its_keys() {
             for _ in 0..1 + r.below(2) { let step = pool[r.below(pool.len())].clone(); edits[i].0.push(step); }
         }
         let fine = with_edits(&edits, |e| store.edit(public, e, None)).is_ok();
+        // One in or at the place of another makes no sense in any state, and nothing is looked at
+        if (0..edits.len()).any(|i| (0..edits.len()).any(|j| i != j && edits[j].0.starts_with(&edits[i].0))) {
+            assert!(!fine);
+            assert!(matches!(with_edits(&edits, |e| store.keys_of_edit(private, e, &key)), Err(Error::Edit(_))));
+            assert!(matches!(with_edits(&edits, |e| store.covered(private, e, None)), Err(Error::Edit(_))));
+            continue;
+        }
         let made = with_edits(&edits, |e| store.keys_of_edit(private, e, &key)).unwrap();
         store.start_recording();
         let right = with_edits(&edits, |e| store.edit(private, e, Some(&made)));
@@ -111,6 +118,19 @@ fn a_covered_edit_is_never_refused_for_its_keys() {
         assert_eq!(with_edits(&edits, |e| store.covered(private, e, Some(&made))), Ok(true), "seed {seed}: {edits:?}");
         let mut judge = Store::new();
         let part = judge.open_witness(&store.digest(private), &witness, WIDE).unwrap();
+        // Any keys of the state that are enough give the same root: what is left out follows from an inside further up
+        let mut enough = vec![(vec![], key)];
+        for (path, _) in made.iter().filter(|k| !k.0.is_empty()) {
+            let mut own = store.key_at(private, path, &key).unwrap();
+            if r.one_in(2) { own.inside = None }
+            if r.one_in(2) { enough.push((path.clone(), own)) }
+        }
+        let enough = Keys::places(enough).unwrap();
+        assert_eq!(with_edits(&edits, |e| store.covered(private, e, Some(&enough))), Ok(true), "seed {seed}: {edits:?}");
+        if let Ok(right) = right {
+            let same = with_edits(&edits, |e| store.edit(private, e, Some(&enough))).unwrap();
+            assert_eq!(store.digest(same), store.digest(right), "seed {seed}: {edits:?}");
+        }
         for _ in 0..4 {
             let mut all: Vec<_> = made.iter().cloned().collect();
             for _ in 0..r.below(3) {

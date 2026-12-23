@@ -3607,188 +3607,6 @@
     }
    },
    {
-    "why": "refused: one place twice",
-    "edits": [
-     {
-      "path": [
-       {
-        "text": "n"
-       }
-      ],
-      "state": "02"
-     },
-     {
-      "path": [
-       {
-        "text": "n"
-       }
-      ],
-      "state": "8101"
-     }
-    ],
-    "refused": true,
-    "witness": "010385d97ca2a8f2190aeef91b1a429a8fb7c334664c7908ecccb7b645c4b95aba0d030000000000000000ad4a8e8990bf3400ff3df513f92af47591aa602e7b2363e7aa9a24c511af7095",
-    "by": [
-     {
-      "why": "all",
-      "keys": "00000000015e72d6a5066e314ab5b00f6e8d218f0610156d707d7eb5a3f23c8953cd5ce6560100000002000000016e020faf590ad6a8c236190437a37f80c1ca18174a0fbf4b6a56db26d13bf375e9a7c0d846c2f1daf1c7e4051c282520b225f294cea62240cce362355be83ba96b9a",
-      "covered": true
-     },
-     {
-      "why": "the state key",
-      "keys": "00000000025e72d6a5066e314ab5b00f6e8d218f0610156d707d7eb5a3f23c8953cd5ce6560d8886a8739c5e5791a924188996d9d60cd9ff81482a77b128b9139e175f024c",
-      "covered": true
-     },
-     {
-      "why": "another state key",
-      "keys": "000000000221dfbc191fe6172e3279c3a95b1a6bb2b9a36158d0a1eb6977f890da7063d3b2ae77221c733b1b11f386d2925328a8d45a15e259080776d0514219db0f7933c2",
-      "covered": false
-     },
-     {
-      "why": "no key",
-      "covered": false
-     },
-     {
-      "why": "without key 0",
-      "keys": "0100000002000000016e020faf590ad6a8c236190437a37f80c1ca18174a0fbf4b6a56db26d13bf375e9a7c0d846c2f1daf1c7e4051c282520b225f294cea62240cce362355be83ba96b9a",
-      "covered": false
-     },
-     {
-      "why": "key 0 wrong",
-      "keys": "000000000102fafc1e3915cca04bef50dd52c9adde0b99cca0ee533d8dc40904e0a06212b60100000002000000016e020faf590ad6a8c236190437a37f80c1ca18174a0fbf4b6a56db26d13bf375e9a7c0d846c2f1daf1c7e4051c282520b225f294cea62240cce362355be83ba96b9a",
-      "covered": false
-     },
-     {
-      "why": "without key 1",
-      "keys": "00000000015e72d6a5066e314ab5b00f6e8d218f0610156d707d7eb5a3f23c8953cd5ce656",
-      "covered": false
-     },
-     {
-      "why": "key 1 wrong",
-      "keys": "00000000015e72d6a5066e314ab5b00f6e8d218f0610156d707d7eb5a3f23c8953cd5ce6560100000002000000016e0202fafc1e3915cca04bef50dd52c9adde0b99cca0ee533d8dc40904e0a06212b6c0d846c2f1daf1c7e4051c282520b225f294cea62240cce362355be83ba96b9a",
-      "covered": true
-     },
-     {
-      "why": "key 1 without its inside",
-      "keys": "00000000015e72d6a5066e314ab5b00f6e8d218f0610156d707d7eb5a3f23c8953cd5ce6560100000002000000016e010faf590ad6a8c236190437a37f80c1ca18174a0fbf4b6a56db26d13bf375e9a7",
-      "covered": false
-     }
-    ],
-    "public": {
-     "witness": "000303000000000000000061e40e9a165e41363c403a65c2878dd0fe37c2b7b10c83fe3899953bd3dc6748",
-     "without": true,
-     "with": false
-    }
-   },
-   {
-    "why": "refused: one inside the other",
-    "edits": [
-     {
-      "path": [
-       {
-        "text": "map"
-       },
-       {
-        "number": "5"
-       }
-      ],
-      "state": "02"
-     },
-     {
-      "path": [
-       {
-        "text": "map"
-       },
-       {
-        "number": "5"
-       },
-       {
-        "text": "x"
-       }
-      ],
-      "state": "02"
-     }
-    ],
-    "refused": true,
-    "witness": "010385d97ca2a8f2190aeef91b1a429a8fb7c334664c7908ecccb7b645c4b95aba0d0300000000000000090900e9e6923b5fe99cd0fb5d782356467af79ee63de36f2b67c179d3091195c4d5d60845ac500bb5f51a25d5270a849e66eb6a82d7fb411e7e4367053da7a04ec50a9703c2de10c5ec4b17e07d971eb13ddf6f4baeb25e8a08547853bebdff3c3cb1b76f020000000000000009085e172131b08d836087c0f1365b2d87205d554185f4e9e3cf0b46ff0784f735850307522cc36cf6f1966c31efeeda792797abf463e7606409e01f074a3308003149010000000000000000c41b2a1ac1fb09d3483028cfe8343cb4279e36ca6fbb5c8ae9ade295ce2e2d2c00563d698c01cf08be20cfac92a1849f38c96625f45f80cab28911919f9762915800459dfa5fbade20a4c7adc1b2a5a29f34c7e5a680241403d7675785e29b59779c",
-    "by": [
-     {
-      "why": "all",
-      "keys": "00000000015e72d6a5066e314ab5b00f6e8d218f0610156d707d7eb5a3f23c8953cd5ce6560100000004000000016d6170010f22cacfaaa474a63f210c8618ad3ad68b962849c8d4e2408f84fcc7b82073990200000004000000016d617009000000030500000000000000018978a4effc50575bfbfa3a111640afcc0c1e29b3d99da2a4a2f352bedfec37010300000004000000016d6170090000000305000000000000000200000001780121294412337fc646d9c68fbf4153a43fb9fbd02c507faaee4d971db1b98e0eb6",
-      "covered": true
-     },
-     {
-      "why": "the state key",
-      "keys": "00000000025e72d6a5066e314ab5b00f6e8d218f0610156d707d7eb5a3f23c8953cd5ce6560d8886a8739c5e5791a924188996d9d60cd9ff81482a77b128b9139e175f024c",
-      "covered": true
-     },
-     {
-      "why": "another state key",
-      "keys": "000000000221dfbc191fe6172e3279c3a95b1a6bb2b9a36158d0a1eb6977f890da7063d3b2ae77221c733b1b11f386d2925328a8d45a15e259080776d0514219db0f7933c2",
-      "covered": false
-     },
-     {
-      "why": "no key",
-      "covered": false
-     },
-     {
-      "why": "without key 0",
-      "keys": "0100000004000000016d6170010f22cacfaaa474a63f210c8618ad3ad68b962849c8d4e2408f84fcc7b82073990200000004000000016d617009000000030500000000000000018978a4effc50575bfbfa3a111640afcc0c1e29b3d99da2a4a2f352bedfec37010300000004000000016d6170090000000305000000000000000200000001780121294412337fc646d9c68fbf4153a43fb9fbd02c507faaee4d971db1b98e0eb6",
-      "covered": false
-     },
-     {
-      "why": "key 0 wrong",
-      "keys": "000000000102fafc1e3915cca04bef50dd52c9adde0b99cca0ee533d8dc40904e0a06212b60100000004000000016d6170010f22cacfaaa474a63f210c8618ad3ad68b962849c8d4e2408f84fcc7b82073990200000004000000016d617009000000030500000000000000018978a4effc50575bfbfa3a111640afcc0c1e29b3d99da2a4a2f352bedfec37010300000004000000016d6170090000000305000000000000000200000001780121294412337fc646d9c68fbf4153a43fb9fbd02c507faaee4d971db1b98e0eb6",
-      "covered": false
-     },
-     {
-      "why": "without key 1",
-      "keys": "00000000015e72d6a5066e314ab5b00f6e8d218f0610156d707d7eb5a3f23c8953cd5ce6560200000004000000016d617009000000030500000000000000018978a4effc50575bfbfa3a111640afcc0c1e29b3d99da2a4a2f352bedfec37010300000004000000016d6170090000000305000000000000000200000001780121294412337fc646d9c68fbf4153a43fb9fbd02c507faaee4d971db1b98e0eb6",
-      "covered": false
-     },
-     {
-      "why": "key 1 wrong",
-      "keys": "00000000015e72d6a5066e314ab5b00f6e8d218f0610156d707d7eb5a3f23c8953cd5ce6560100000004000000016d61700102fafc1e3915cca04bef50dd52c9adde0b99cca0ee533d8dc40904e0a06212b60200000004000000016d617009000000030500000000000000018978a4effc50575bfbfa3a111640afcc0c1e29b3d99da2a4a2f352bedfec37010300000004000000016d6170090000000305000000000000000200000001780121294412337fc646d9c68fbf4153a43fb9fbd02c507faaee4d971db1b98e0eb6",
-      "covered": false
-     },
-     {
-      "why": "without key 2",
-      "keys": "00000000015e72d6a5066e314ab5b00f6e8d218f0610156d707d7eb5a3f23c8953cd5ce6560100000004000000016d6170010f22cacfaaa474a63f210c8618ad3ad68b962849c8d4e2408f84fcc7b82073990300000004000000016d6170090000000305000000000000000200000001780121294412337fc646d9c68fbf4153a43fb9fbd02c507faaee4d971db1b98e0eb6",
-      "covered": false
-     },
-     {
-      "why": "key 2 wrong",
-      "keys": "00000000015e72d6a5066e314ab5b00f6e8d218f0610156d707d7eb5a3f23c8953cd5ce6560100000004000000016d6170010f22cacfaaa474a63f210c8618ad3ad68b962849c8d4e2408f84fcc7b82073990200000004000000016d6170090000000305000000000000000102fafc1e3915cca04bef50dd52c9adde0b99cca0ee533d8dc40904e0a06212b60300000004000000016d6170090000000305000000000000000200000001780121294412337fc646d9c68fbf4153a43fb9fbd02c507faaee4d971db1b98e0eb6",
-      "covered": false
-     },
-     {
-      "why": "without key 3",
-      "keys": "00000000015e72d6a5066e314ab5b00f6e8d218f0610156d707d7eb5a3f23c8953cd5ce6560100000004000000016d6170010f22cacfaaa474a63f210c8618ad3ad68b962849c8d4e2408f84fcc7b82073990200000004000000016d617009000000030500000000000000018978a4effc50575bfbfa3a111640afcc0c1e29b3d99da2a4a2f352bedfec3701",
-      "covered": false
-     },
-     {
-      "why": "key 3 wrong",
-      "keys": "00000000015e72d6a5066e314ab5b00f6e8d218f0610156d707d7eb5a3f23c8953cd5ce6560100000004000000016d6170010f22cacfaaa474a63f210c8618ad3ad68b962849c8d4e2408f84fcc7b82073990200000004000000016d617009000000030500000000000000018978a4effc50575bfbfa3a111640afcc0c1e29b3d99da2a4a2f352bedfec37010300000004000000016d6170090000000305000000000000000200000001780102fafc1e3915cca04bef50dd52c9adde0b99cca0ee533d8dc40904e0a06212b6",
-      "covered": true
-     },
-     {
-      "why": "key 2 as in the other kind of container",
-      "keys": "00000000015e72d6a5066e314ab5b00f6e8d218f0610156d707d7eb5a3f23c8953cd5ce6560100000004000000016d6170010f22cacfaaa474a63f210c8618ad3ad68b962849c8d4e2408f84fcc7b82073990200000004000000016d6170090000000305000000000000000114fca108193e0ef39819b4fe09781635a4292646882f7843d5fae058a81261090300000004000000016d6170090000000305000000000000000200000001780121294412337fc646d9c68fbf4153a43fb9fbd02c507faaee4d971db1b98e0eb6",
-      "covered": false
-     },
-     {
-      "why": "key 3 as in the other kind of container",
-      "keys": "00000000015e72d6a5066e314ab5b00f6e8d218f0610156d707d7eb5a3f23c8953cd5ce6560100000004000000016d6170010f22cacfaaa474a63f210c8618ad3ad68b962849c8d4e2408f84fcc7b82073990200000004000000016d617009000000030500000000000000018978a4effc50575bfbfa3a111640afcc0c1e29b3d99da2a4a2f352bedfec37010300000004000000016d6170090000000305000000000000000200000001780191bc224451da388a5024aa42575983c0cb0b461e315b9203041c0cf4f15de66c",
-      "covered": true
-     }
-    ],
-    "public": {
-     "witness": "0003030000000000000009090042dcc856dc3794f840addec3ade0bde50dff3e173d6bb810858a973ff7ca80a80845ac500bb5f51a25d5270a849e66eb6a82d7fb411e7e4367053da7a04ec50a9703020000000000000009085e172131b08d836087c0f1365b2d87205d554185f4e9e3cf0b46ff0784f73585030100000000000000003d027e1475677d5e3de738d52050500ad6b572b01fec018970e336f6c2c3406c0069f57b3b94f837e2ab0d5f0123ae211ae150c3097949d4fadc8bc3191993ea6100144b2112133d4f64514ddb31879208bf9e1f17b28156dfc6a5bdc5a84186590d",
-     "without": true,
-     "with": false
-    }
-   },
-   {
     "why": "refused: the state goes",
     "edits": [
      {
@@ -3891,6 +3709,1034 @@
    ]
   }
  },
+ "contradictions": [
+  {
+   "why": "one place twice",
+   "edits": [
+    {
+     "path": [
+      {
+       "text": "n"
+      }
+     ],
+     "state": "02"
+    },
+    {
+     "path": [
+      {
+       "text": "n"
+      }
+     ],
+     "state": "8101"
+    }
+   ]
+  },
+  {
+   "why": "set and taken away",
+   "edits": [
+    {
+     "path": [
+      {
+       "text": "n"
+      }
+     ],
+     "state": "02"
+    },
+    {
+     "path": [
+      {
+       "text": "n"
+      }
+     ],
+     "gone": true
+    }
+   ]
+  },
+  {
+   "why": "one inside the other",
+   "edits": [
+    {
+     "path": [
+      {
+       "text": "map"
+      },
+      {
+       "number": "5"
+      }
+     ],
+     "state": "02"
+    },
+    {
+     "path": [
+      {
+       "text": "a"
+      }
+     ],
+     "state": "01"
+    },
+    {
+     "path": [
+      {
+       "text": "map"
+      },
+      {
+       "number": "5"
+      },
+      {
+       "text": "x"
+      }
+     ],
+     "state": "02"
+    }
+   ]
+  },
+  {
+   "why": "far inside one that goes",
+   "edits": [
+    {
+     "path": [
+      {
+       "text": "list"
+      },
+      {
+       "number": "5"
+      },
+      {
+       "text": "x"
+      },
+      {
+       "number": "1"
+      },
+      {
+       "number": "2"
+      }
+     ],
+     "state": "01"
+    },
+    {
+     "path": [
+      {
+       "text": "list"
+      }
+     ],
+     "gone": true
+    }
+   ]
+  },
+  {
+   "why": "the whole state and a part",
+   "edits": [
+    {
+     "path": [],
+     "state": "01"
+    },
+    {
+     "path": [
+      {
+       "text": "n"
+      }
+     ],
+     "state": "02"
+    }
+   ]
+  },
+  {
+   "why": "257 steps",
+   "edits": [
+    {
+     "path": [
+      {
+       "number": "0"
+      },
+      {
+       "number": "0"
+      },
+      {
+       "number": "0"
+      },
+      {
+       "number": "0"
+      },
+      {
+       "number": "0"
+      },
+      {
+       "number": "0"
+      },
+      {
+       "number": "0"
+      },
+      {
+       "number": "0"
+      },
+      {
+       "number": "0"
+      },
+      {
+       "number": "0"
+      },
+      {
+       "number": "0"
+      },
+      {
+       "number": "0"
+      },
+      {
+       "number": "0"
+      },
+      {
+       "number": "0"
+      },
+      {
+       "number": "0"
+      },
+      {
+       "number": "0"
+      },
+      {
+       "number": "0"
+      },
+      {
+       "number": "0"
+      },
+      {
+       "number": "0"
+      },
+      {
+       "number": "0"
+      },
+      {
+       "number": "0"
+      },
+      {
+       "number": "0"
+      },
+      {
+       "number": "0"
+      },
+      {
+       "number": "0"
+      },
+      {
+       "number": "0"
+      },
+      {
+       "number": "0"
+      },
+      {
+       "number": "0"
+      },
+      {
+       "number": "0"
+      },
+      {
+       "number": "0"
+      },
+      {
+       "number": "0"
+      },
+      {
+       "number": "0"
+      },
+      {
+       "number": "0"
+      },
+      {
+       "number": "0"
+      },
+      {
+       "number": "0"
+      },
+      {
+       "number": "0"
+      },
+      {
+       "number": "0"
+      },
+      {
+       "number": "0"
+      },
+      {
+       "number": "0"
+      },
+      {
+       "number": "0"
+      },
+      {
+       "number": "0"
+      },
+      {
+       "number": "0"
+      },
+      {
+       "number": "0"
+      },
+      {
+       "number": "0"
+      },
+      {
+       "number": "0"
+      },
+      {
+       "number": "0"
+      },
+      {
+       "number": "0"
+      },
+      {
+       "number": "0"
+      },
+      {
+       "number": "0"
+      },
+      {
+       "number": "0"
+      },
+      {
+       "number": "0"
+      },
+      {
+       "number": "0"
+      },
+      {
+       "number": "0"
+      },
+      {
+       "number": "0"
+      },
+      {
+       "number": "0"
+      },
+      {
+       "number": "0"
+      },
+      {
+       "number": "0"
+      },
+      {
+       "number": "0"
+      },
+      {
+       "number": "0"
+      },
+      {
+       "number": "0"
+      },
+      {
+       "number": "0"
+      },
+      {
+       "number": "0"
+      },
+      {
+       "number": "0"
+      },
+      {
+       "number": "0"
+      },
+      {
+       "number": "0"
+      },
+      {
+       "number": "0"
+      },
+      {
+       "number": "0"
+      },
+      {
+       "number": "0"
+      },
+      {
+       "number": "0"
+      },
+      {
+       "number": "0"
+      },
+      {
+       "number": "0"
+      },
+      {
+       "number": "0"
+      },
+      {
+       "number": "0"
+      },
+      {
+       "number": "0"
+      },
+      {
+       "number": "0"
+      },
+      {
+       "number": "0"
+      },
+      {
+       "number": "0"
+      },
+      {
+       "number": "0"
+      },
+      {
+       "number": "0"
+      },
+      {
+       "number": "0"
+      },
+      {
+       "number": "0"
+      },
+      {
+       "number": "0"
+      },
+      {
+       "number": "0"
+      },
+      {
+       "number": "0"
+      },
+      {
+       "number": "0"
+      },
+      {
+       "number": "0"
+      },
+      {
+       "number": "0"
+      },
+      {
+       "number": "0"
+      },
+      {
+       "number": "0"
+      },
+      {
+       "number": "0"
+      },
+      {
+       "number": "0"
+      },
+      {
+       "number": "0"
+      },
+      {
+       "number": "0"
+      },
+      {
+       "number": "0"
+      },
+      {
+       "number": "0"
+      },
+      {
+       "number": "0"
+      },
+      {
+       "number": "0"
+      },
+      {
+       "number": "0"
+      },
+      {
+       "number": "0"
+      },
+      {
+       "number": "0"
+      },
+      {
+       "number": "0"
+      },
+      {
+       "number": "0"
+      },
+      {
+       "number": "0"
+      },
+      {
+       "number": "0"
+      },
+      {
+       "number": "0"
+      },
+      {
+       "number": "0"
+      },
+      {
+       "number": "0"
+      },
+      {
+       "number": "0"
+      },
+      {
+       "number": "0"
+      },
+      {
+       "number": "0"
+      },
+      {
+       "number": "0"
+      },
+      {
+       "number": "0"
+      },
+      {
+       "number": "0"
+      },
+      {
+       "number": "0"
+      },
+      {
+       "number": "0"
+      },
+      {
+       "number": "0"
+      },
+      {
+       "number": "0"
+      },
+      {
+       "number": "0"
+      },
+      {
+       "number": "0"
+      },
+      {
+       "number": "0"
+      },
+      {
+       "number": "0"
+      },
+      {
+       "number": "0"
+      },
+      {
+       "number": "0"
+      },
+      {
+       "number": "0"
+      },
+      {
+       "number": "0"
+      },
+      {
+       "number": "0"
+      },
+      {
+       "number": "0"
+      },
+      {
+       "number": "0"
+      },
+      {
+       "number": "0"
+      },
+      {
+       "number": "0"
+      },
+      {
+       "number": "0"
+      },
+      {
+       "number": "0"
+      },
+      {
+       "number": "0"
+      },
+      {
+       "number": "0"
+      },
+      {
+       "number": "0"
+      },
+      {
+       "number": "0"
+      },
+      {
+       "number": "0"
+      },
+      {
+       "number": "0"
+      },
+      {
+       "number": "0"
+      },
+      {
+       "number": "0"
+      },
+      {
+       "number": "0"
+      },
+      {
+       "number": "0"
+      },
+      {
+       "number": "0"
+      },
+      {
+       "number": "0"
+      },
+      {
+       "number": "0"
+      },
+      {
+       "number": "0"
+      },
+      {
+       "number": "0"
+      },
+      {
+       "number": "0"
+      },
+      {
+       "number": "0"
+      },
+      {
+       "number": "0"
+      },
+      {
+       "number": "0"
+      },
+      {
+       "number": "0"
+      },
+      {
+       "number": "0"
+      },
+      {
+       "number": "0"
+      },
+      {
+       "number": "0"
+      },
+      {
+       "number": "0"
+      },
+      {
+       "number": "0"
+      },
+      {
+       "number": "0"
+      },
+      {
+       "number": "0"
+      },
+      {
+       "number": "0"
+      },
+      {
+       "number": "0"
+      },
+      {
+       "number": "0"
+      },
+      {
+       "number": "0"
+      },
+      {
+       "number": "0"
+      },
+      {
+       "number": "0"
+      },
+      {
+       "number": "0"
+      },
+      {
+       "number": "0"
+      },
+      {
+       "number": "0"
+      },
+      {
+       "number": "0"
+      },
+      {
+       "number": "0"
+      },
+      {
+       "number": "0"
+      },
+      {
+       "number": "0"
+      },
+      {
+       "number": "0"
+      },
+      {
+       "number": "0"
+      },
+      {
+       "number": "0"
+      },
+      {
+       "number": "0"
+      },
+      {
+       "number": "0"
+      },
+      {
+       "number": "0"
+      },
+      {
+       "number": "0"
+      },
+      {
+       "number": "0"
+      },
+      {
+       "number": "0"
+      },
+      {
+       "number": "0"
+      },
+      {
+       "number": "0"
+      },
+      {
+       "number": "0"
+      },
+      {
+       "number": "0"
+      },
+      {
+       "number": "0"
+      },
+      {
+       "number": "0"
+      },
+      {
+       "number": "0"
+      },
+      {
+       "number": "0"
+      },
+      {
+       "number": "0"
+      },
+      {
+       "number": "0"
+      },
+      {
+       "number": "0"
+      },
+      {
+       "number": "0"
+      },
+      {
+       "number": "0"
+      },
+      {
+       "number": "0"
+      },
+      {
+       "number": "0"
+      },
+      {
+       "number": "0"
+      },
+      {
+       "number": "0"
+      },
+      {
+       "number": "0"
+      },
+      {
+       "number": "0"
+      },
+      {
+       "number": "0"
+      },
+      {
+       "number": "0"
+      },
+      {
+       "number": "0"
+      },
+      {
+       "number": "0"
+      },
+      {
+       "number": "0"
+      },
+      {
+       "number": "0"
+      },
+      {
+       "number": "0"
+      },
+      {
+       "number": "0"
+      },
+      {
+       "number": "0"
+      },
+      {
+       "number": "0"
+      },
+      {
+       "number": "0"
+      },
+      {
+       "number": "0"
+      },
+      {
+       "number": "0"
+      },
+      {
+       "number": "0"
+      },
+      {
+       "number": "0"
+      },
+      {
+       "number": "0"
+      },
+      {
+       "number": "0"
+      },
+      {
+       "number": "0"
+      },
+      {
+       "number": "0"
+      },
+      {
+       "number": "0"
+      },
+      {
+       "number": "0"
+      },
+      {
+       "number": "0"
+      },
+      {
+       "number": "0"
+      },
+      {
+       "number": "0"
+      },
+      {
+       "number": "0"
+      },
+      {
+       "number": "0"
+      },
+      {
+       "number": "0"
+      },
+      {
+       "number": "0"
+      },
+      {
+       "number": "0"
+      },
+      {
+       "number": "0"
+      },
+      {
+       "number": "0"
+      },
+      {
+       "number": "0"
+      },
+      {
+       "number": "0"
+      },
+      {
+       "number": "0"
+      },
+      {
+       "number": "0"
+      },
+      {
+       "number": "0"
+      },
+      {
+       "number": "0"
+      },
+      {
+       "number": "0"
+      },
+      {
+       "number": "0"
+      },
+      {
+       "number": "0"
+      },
+      {
+       "number": "0"
+      },
+      {
+       "number": "0"
+      },
+      {
+       "number": "0"
+      },
+      {
+       "number": "0"
+      },
+      {
+       "number": "0"
+      },
+      {
+       "number": "0"
+      },
+      {
+       "number": "0"
+      },
+      {
+       "number": "0"
+      },
+      {
+       "number": "0"
+      },
+      {
+       "number": "0"
+      },
+      {
+       "number": "0"
+      },
+      {
+       "number": "0"
+      },
+      {
+       "number": "0"
+      },
+      {
+       "number": "0"
+      },
+      {
+       "number": "0"
+      },
+      {
+       "number": "0"
+      },
+      {
+       "number": "0"
+      },
+      {
+       "number": "0"
+      }
+     ],
+     "state": "01"
+    }
+   ]
+  }
+ ],
+ "otherKeys": [
+  {
+   "why": "a member without its inside, which follows from the one around it",
+   "edits": [
+    {
+     "path": [
+      {
+       "text": "map"
+      },
+      {
+       "number": "5"
+      },
+      {
+       "text": "x"
+      }
+     ],
+     "state": "8101"
+    }
+   ],
+   "keys": "00000000025e72d6a5066e314ab5b00f6e8d218f0610156d707d7eb5a3f23c8953cd5ce6560d8886a8739c5e5791a924188996d9d60cd9ff81482a77b128b9139e175f024c0100000004000000016d6170010f22cacfaaa474a63f210c8618ad3ad68b962849c8d4e2408f84fcc7b8207399",
+   "after": "475f83a2ca25b396b697bbbad09340aaf9148d4dbb89f8e22f3c773c3b024f24"
+  },
+  {
+   "why": "the same one step further in",
+   "edits": [
+    {
+     "path": [
+      {
+       "text": "map"
+      },
+      {
+       "number": "5"
+      },
+      {
+       "text": "x"
+      }
+     ],
+     "state": "8101"
+    }
+   ],
+   "keys": "00000000025e72d6a5066e314ab5b00f6e8d218f0610156d707d7eb5a3f23c8953cd5ce6560d8886a8739c5e5791a924188996d9d60cd9ff81482a77b128b9139e175f024c0200000004000000016d617009000000030500000000000000018978a4effc50575bfbfa3a111640afcc0c1e29b3d99da2a4a2f352bedfec3701",
+   "after": "475f83a2ca25b396b697bbbad09340aaf9148d4dbb89f8e22f3c773c3b024f24"
+  },
+  {
+   "why": "both keys in the middle, and only secrets above",
+   "edits": [
+    {
+     "path": [
+      {
+       "text": "map"
+      },
+      {
+       "number": "5"
+      },
+      {
+       "text": "x"
+      }
+     ],
+     "state": "8101"
+    }
+   ],
+   "keys": "00000000015e72d6a5066e314ab5b00f6e8d218f0610156d707d7eb5a3f23c8953cd5ce6560100000004000000016d6170020f22cacfaaa474a63f210c8618ad3ad68b962849c8d4e2408f84fcc7b8207399c7ee337b45d9a3c576f2c6494e8fbbcf9bf32efa74d312554ace8e7897a1d601",
+   "after": "475f83a2ca25b396b697bbbad09340aaf9148d4dbb89f8e22f3c773c3b024f24"
+  },
+  {
+   "why": "a wrong key inside a value that is set",
+   "edits": [
+    {
+     "path": [],
+     "state": "a1616101"
+    }
+   ],
+   "keys": "00000000025e72d6a5066e314ab5b00f6e8d218f0610156d707d7eb5a3f23c8953cd5ce6560d8886a8739c5e5791a924188996d9d60cd9ff81482a77b128b9139e175f024c010000000200000001610202fafc1e3915cca04bef50dd52c9adde0b99cca0ee533d8dc40904e0a06212b6cb1e4ff8739b02feb137d5e86dd8b34dbf32e12533bc62147dc45020c67b2ef0",
+   "after": "40df6837ba8bf898d71fbe559b01ad950cc8a136d2ccbe4e43f7595415397f5d"
+  },
+  {
+   "why": "a wrong key beside the way",
+   "edits": [
+    {
+     "path": [
+      {
+       "text": "map"
+      },
+      {
+       "number": "5"
+      },
+      {
+       "text": "x"
+      }
+     ],
+     "state": "8101"
+    }
+   ],
+   "keys": "00000000025e72d6a5066e314ab5b00f6e8d218f0610156d707d7eb5a3f23c8953cd5ce6560d8886a8739c5e5791a924188996d9d60cd9ff81482a77b128b9139e175f024c0100000005000000016c6973740202fafc1e3915cca04bef50dd52c9adde0b99cca0ee533d8dc40904e0a06212b6cb1e4ff8739b02feb137d5e86dd8b34dbf32e12533bc62147dc45020c67b2ef0",
+   "after": "475f83a2ca25b396b697bbbad09340aaf9148d4dbb89f8e22f3c773c3b024f24"
+  },
+  {
+   "why": "a wrong key for a place that goes",
+   "edits": [
+    {
+     "path": [
+      {
+       "text": "map"
+      },
+      {
+       "number": "5"
+      }
+     ],
+     "gone": true
+    }
+   ],
+   "keys": "00000000025e72d6a5066e314ab5b00f6e8d218f0610156d707d7eb5a3f23c8953cd5ce6560d8886a8739c5e5791a924188996d9d60cd9ff81482a77b128b9139e175f024c0200000004000000016d6170090000000305000000000000000202fafc1e3915cca04bef50dd52c9adde0b99cca0ee533d8dc40904e0a06212b6cb1e4ff8739b02feb137d5e86dd8b34dbf32e12533bc62147dc45020c67b2ef0",
+   "after": "b8f7ec0926d0178249d7145c70fce89d8611eefe7e20aa9ce883b1b26d6e9ad6"
+  }
+ ],
  "randomEdits": {
   "state": "a3616e07636d6170a205a1617801616101646c697374860001020304a1617801",
   "cases": [
@@ -4025,45 +4871,6 @@
      {
       "path": [
        {
-        "text": "map"
-       }
-      ],
-      "state": "8282a061746174"
-     },
-     {
-      "path": [
-       {
-        "text": "map"
-       },
-       {
-        "number": "5"
-       }
-      ],
-      "state": "80"
-     },
-     {
-      "path": [
-       {
-        "text": "map"
-       },
-       {
-        "text": "x"
-       },
-       {
-        "text": "map"
-       }
-      ],
-      "state": "07"
-     }
-    ],
-    "keys": "00000000015e72d6a5066e314ab5b00f6e8d218f0610156d707d7eb5a3f23c8953cd5ce6560100000004000000016d6170020f22cacfaaa474a63f210c8618ad3ad68b962849c8d4e2408f84fcc7b8207399c7ee337b45d9a3c576f2c6494e8fbbcf9bf32efa74d312554ace8e7897a1d6010200000004000000016d617002000000017801722506e379657f82f086cff257e7055e5a736fc59d583c6fb5be07fdc3313e1f0200000004000000016d617009000000030500000000000000018978a4effc50575bfbfa3a111640afcc0c1e29b3d99da2a4a2f352bedfec3701",
-    "keysHash": "7a0f6c86aa5afa7a76505b6d6c66eb0e6014ce8ca00321b72ac641e1d287d4e7"
-   },
-   {
-    "edits": [
-     {
-      "path": [
-       {
         "text": "list"
        },
        {
@@ -4078,42 +4885,6 @@
     ],
     "keys": "00000000015e72d6a5066e314ab5b00f6e8d218f0610156d707d7eb5a3f23c8953cd5ce6560100000005000000016c697374012407df57ce4b92f7d7da733539c955a5650b937605e16232c50832a6aad0d2bd",
     "keysHash": "7c65579af29f7d3e538b6680cde772ae71946c626be2245fd1465b6a4b03ca99"
-   },
-   {
-    "edits": [
-     {
-      "path": [
-       {
-        "text": "new"
-       },
-       {
-        "text": "map"
-       },
-       {
-        "text": "b"
-       }
-      ],
-      "state": "07"
-     },
-     {
-      "path": [
-       {
-        "text": "map"
-       }
-      ],
-      "state": "02"
-     },
-     {
-      "path": [
-       {
-        "text": "map"
-       }
-      ],
-      "state": "a205806178a0"
-     }
-    ],
-    "keys": "00000000015e72d6a5066e314ab5b00f6e8d218f0610156d707d7eb5a3f23c8953cd5ce6560100000004000000016d6170020f22cacfaaa474a63f210c8618ad3ad68b962849c8d4e2408f84fcc7b8207399c7ee337b45d9a3c576f2c6494e8fbbcf9bf32efa74d312554ace8e7897a1d6010100000004000000016e6577015e32b6195b7d33413af1760cec91f0f596247f16626ffa48b78e7bb7ddee4ebc",
-    "keysHash": "56d495fc3e1ae435ad73aaa1a69ad94a67c5aad0d67e457781dcd598401e0ca0"
    },
    {
     "edits": [
@@ -4402,42 +5173,6 @@
      {
       "path": [
        {
-        "text": "map"
-       }
-      ],
-      "gone": true
-     },
-     {
-      "path": [
-       {
-        "text": "map"
-       }
-      ],
-      "gone": true
-     },
-     {
-      "path": [
-       {
-        "text": "n"
-       },
-       {
-        "text": "a"
-       },
-       {
-        "text": "n"
-       }
-      ],
-      "state": "07"
-     }
-    ],
-    "keys": "00000000015e72d6a5066e314ab5b00f6e8d218f0610156d707d7eb5a3f23c8953cd5ce6560100000002000000016e010faf590ad6a8c236190437a37f80c1ca18174a0fbf4b6a56db26d13bf375e9a7",
-    "keysHash": "57cdfe743a1aaa026daa9ad9b23f76ae3b8734262204e6662140402d1d640560"
-   },
-   {
-    "edits": [
-     {
-      "path": [
-       {
         "text": "list"
        }
       ],
@@ -4647,39 +5382,6 @@
      {
       "path": [
        {
-        "text": "n"
-       }
-      ],
-      "state": "a0"
-     },
-     {
-      "path": [
-       {
-        "text": "map"
-       },
-       {
-        "text": "list"
-       }
-      ],
-      "state": "04"
-     },
-     {
-      "path": [
-       {
-        "text": "map"
-       }
-      ],
-      "state": "a0"
-     }
-    ],
-    "keys": "00000000015e72d6a5066e314ab5b00f6e8d218f0610156d707d7eb5a3f23c8953cd5ce6560100000004000000016d6170010f22cacfaaa474a63f210c8618ad3ad68b962849c8d4e2408f84fcc7b82073990200000004000000016d617005000000016c6973740113449c0e51e17611e6c57d0038ffaa2c0dd9a6324db07ad2bb67d0b5b2c70b090100000002000000016e010faf590ad6a8c236190437a37f80c1ca18174a0fbf4b6a56db26d13bf375e9a7",
-    "keysHash": "ac5d1e84ed796c08cff6bced7b5e9eb6770033784022c278153003c28cccc6c1"
-   },
-   {
-    "edits": [
-     {
-      "path": [
-       {
         "text": "map"
        },
        {
@@ -4770,139 +5472,6 @@
     "keys": "00000000015e72d6a5066e314ab5b00f6e8d218f0610156d707d7eb5a3f23c8953cd5ce6560100000004000000016d6170010f22cacfaaa474a63f210c8618ad3ad68b962849c8d4e2408f84fcc7b8207399",
     "keysHash": "f94aa673e2a3abaabdb6f56782eb1ee262cfa999d8bd6c5539a6886d7a1d2c16",
     "after": "9243f3a99b302dba022349eba3dd6cd632d411c9995d572b4dfb6c38857cbb3e"
-   },
-   {
-    "edits": [
-     {
-      "path": [
-       {
-        "text": "n"
-       }
-      ],
-      "state": "6174"
-     },
-     {
-      "path": [
-       {
-        "text": "n"
-       }
-      ],
-      "state": "00"
-     }
-    ],
-    "keys": "00000000015e72d6a5066e314ab5b00f6e8d218f0610156d707d7eb5a3f23c8953cd5ce6560100000002000000016e010faf590ad6a8c236190437a37f80c1ca18174a0fbf4b6a56db26d13bf375e9a7",
-    "keysHash": "57cdfe743a1aaa026daa9ad9b23f76ae3b8734262204e6662140402d1d640560"
-   },
-   {
-    "edits": [
-     {
-      "path": [
-       {
-        "text": "map"
-       }
-      ],
-      "state": "02"
-     },
-     {
-      "path": [
-       {
-        "text": "map"
-       },
-       {
-        "number": "5"
-       },
-       {
-        "number": "0"
-       }
-      ],
-      "state": "a0"
-     },
-     {
-      "path": [
-       {
-        "text": "list"
-       },
-       {
-        "text": "n"
-       }
-      ],
-      "state": "6174"
-     }
-    ],
-    "keys": "00000000015e72d6a5066e314ab5b00f6e8d218f0610156d707d7eb5a3f23c8953cd5ce6560100000005000000016c697374012407df57ce4b92f7d7da733539c955a5650b937605e16232c50832a6aad0d2bd0100000004000000016d6170010f22cacfaaa474a63f210c8618ad3ad68b962849c8d4e2408f84fcc7b82073990200000004000000016d617009000000030500000000000000018978a4effc50575bfbfa3a111640afcc0c1e29b3d99da2a4a2f352bedfec37010300000004000000016d617009000000030500000000000000090000000300000000000000000113e74c54e6dcaad8f93b3ab56d653cead267741fab2b4511d0f24c33af5ac81a",
-    "keysHash": "f0e1ba303ec1b13f16d3b6f271446e61064219902176e285950e7cef6c50a49b"
-   },
-   {
-    "edits": [
-     {
-      "path": [
-       {
-        "text": "list"
-       }
-      ],
-      "state": "02"
-     },
-     {
-      "path": [
-       {
-        "text": "list"
-       },
-       {
-        "text": "map"
-       },
-       {
-        "text": "list"
-       }
-      ],
-      "state": "80"
-     },
-     {
-      "path": [
-       {
-        "text": "map"
-       }
-      ],
-      "state": "02"
-     }
-    ],
-    "keys": "00000000015e72d6a5066e314ab5b00f6e8d218f0610156d707d7eb5a3f23c8953cd5ce6560100000005000000016c697374012407df57ce4b92f7d7da733539c955a5650b937605e16232c50832a6aad0d2bd0100000004000000016d6170010f22cacfaaa474a63f210c8618ad3ad68b962849c8d4e2408f84fcc7b8207399",
-    "keysHash": "e11e776a7060ae6c75b485e8e20d68ad940039975656e312b3e4c8ae1184c9d8"
-   },
-   {
-    "edits": [
-     {
-      "path": [
-       {
-        "text": "n"
-       },
-       {
-        "text": "list"
-       },
-       {
-        "number": "0"
-       }
-      ],
-      "state": "6174"
-     },
-     {
-      "path": [
-       {
-        "text": "list"
-       }
-      ],
-      "gone": true
-     },
-     {
-      "path": [
-       {
-        "text": "list"
-       }
-      ],
-      "state": "80"
-     }
-    ],
-    "keys": "00000000015e72d6a5066e314ab5b00f6e8d218f0610156d707d7eb5a3f23c8953cd5ce6560100000005000000016c697374012407df57ce4b92f7d7da733539c955a5650b937605e16232c50832a6aad0d2bd0100000002000000016e010faf590ad6a8c236190437a37f80c1ca18174a0fbf4b6a56db26d13bf375e9a7",
-    "keysHash": "7f5b50d523745a0021e121099701dde991f6e43fe0f38afd7e0742bf0615ae66"
    },
    {
     "edits": [
@@ -5193,31 +5762,6 @@
      {
       "path": [
        {
-        "text": "map"
-       }
-      ],
-      "gone": true
-     },
-     {
-      "path": [
-       {
-        "text": "map"
-       },
-       {
-        "number": "5"
-       }
-      ],
-      "gone": true
-     }
-    ],
-    "keys": "00000000015e72d6a5066e314ab5b00f6e8d218f0610156d707d7eb5a3f23c8953cd5ce6560100000004000000016d6170010f22cacfaaa474a63f210c8618ad3ad68b962849c8d4e2408f84fcc7b8207399",
-    "keysHash": "f94aa673e2a3abaabdb6f56782eb1ee262cfa999d8bd6c5539a6886d7a1d2c16"
-   },
-   {
-    "edits": [
-     {
-      "path": [
-       {
         "text": "new"
        },
        {
@@ -5252,45 +5796,6 @@
     "keys": "00000000015e72d6a5066e314ab5b00f6e8d218f0610156d707d7eb5a3f23c8953cd5ce6560100000004000000016d6170010f22cacfaaa474a63f210c8618ad3ad68b962849c8d4e2408f84fcc7b8207399",
     "keysHash": "f94aa673e2a3abaabdb6f56782eb1ee262cfa999d8bd6c5539a6886d7a1d2c16",
     "after": "027bcefa3174edb8a3cc2b34dc41383a9254a7d1febc9fd128fb018aa76dcf16"
-   },
-   {
-    "edits": [
-     {
-      "path": [
-       {
-        "text": "map"
-       },
-       {
-        "text": "x"
-       }
-      ],
-      "gone": true
-     },
-     {
-      "path": [
-       {
-        "text": "map"
-       }
-      ],
-      "state": "07"
-     },
-     {
-      "path": [
-       {
-        "text": "list"
-       },
-       {
-        "number": "5"
-       },
-       {
-        "text": "b"
-       }
-      ],
-      "state": "a0"
-     }
-    ],
-    "keys": "00000000015e72d6a5066e314ab5b00f6e8d218f0610156d707d7eb5a3f23c8953cd5ce6560100000005000000016c697374012407df57ce4b92f7d7da733539c955a5650b937605e16232c50832a6aad0d2bd0200000005000000016c697374090000000305000000000000000127a24a726970f3a5b5002453c7520ca3635ec70d9f12d2b74cc35da6420cfb7e0300000005000000016c6973740900000003050000000000000002000000016201513b17f69929959734d3df1601ac8bee95e2fb73b1c840292e32df1e594b0e990100000004000000016d6170010f22cacfaaa474a63f210c8618ad3ad68b962849c8d4e2408f84fcc7b8207399",
-    "keysHash": "a0f6190ea605261d420b43a87cfee7a5b4d1f394d8eaf52c26f08a4af6ce3398"
    },
    {
     "edits": [
@@ -5371,39 +5876,6 @@
     ],
     "keys": "00000000015e72d6a5066e314ab5b00f6e8d218f0610156d707d7eb5a3f23c8953cd5ce6560100000002000000016e010faf590ad6a8c236190437a37f80c1ca18174a0fbf4b6a56db26d13bf375e9a7",
     "keysHash": "57cdfe743a1aaa026daa9ad9b23f76ae3b8734262204e6662140402d1d640560"
-   },
-   {
-    "edits": [
-     {
-      "path": [
-       {
-        "text": "map"
-       }
-      ],
-      "state": "80"
-     },
-     {
-      "path": [
-       {
-        "text": "map"
-       }
-      ],
-      "state": "6174"
-     },
-     {
-      "path": [
-       {
-        "text": "n"
-       },
-       {
-        "text": "map"
-       }
-      ],
-      "state": "04"
-     }
-    ],
-    "keys": "00000000015e72d6a5066e314ab5b00f6e8d218f0610156d707d7eb5a3f23c8953cd5ce6560100000004000000016d6170010f22cacfaaa474a63f210c8618ad3ad68b962849c8d4e2408f84fcc7b82073990100000002000000016e010faf590ad6a8c236190437a37f80c1ca18174a0fbf4b6a56db26d13bf375e9a7",
-    "keysHash": "a31285b3ceab7e6e19366a43e2790bf8822c302829bdc109ace8b32130fb22d0"
    },
    {
     "edits": [
@@ -5627,6 +6099,267 @@
     ],
     "keys": "00000000015e72d6a5066e314ab5b00f6e8d218f0610156d707d7eb5a3f23c8953cd5ce6560100000004000000016d6170010f22cacfaaa474a63f210c8618ad3ad68b962849c8d4e2408f84fcc7b82073990200000004000000016d61700900000003060000000000000001cc386764da63e493c7521727ee07d41b1f45220f8d430b79922e059f07f248480100000004000000016e6577015e32b6195b7d33413af1760cec91f0f596247f16626ffa48b78e7bb7ddee4ebc",
     "keysHash": "4ae612024657c43ede2c612c2ea3ae81a1ed042f187e7a353ab51fff75a40bd7"
+   },
+   {
+    "edits": [
+     {
+      "path": [
+       {
+        "text": "n"
+       },
+       {
+        "text": "n"
+       }
+      ],
+      "gone": true
+     }
+    ],
+    "keys": "00000000015e72d6a5066e314ab5b00f6e8d218f0610156d707d7eb5a3f23c8953cd5ce6560100000002000000016e010faf590ad6a8c236190437a37f80c1ca18174a0fbf4b6a56db26d13bf375e9a7",
+    "keysHash": "57cdfe743a1aaa026daa9ad9b23f76ae3b8734262204e6662140402d1d640560"
+   },
+   {
+    "edits": [
+     {
+      "path": [
+       {
+        "text": "map"
+       }
+      ],
+      "state": "a0"
+     },
+     {
+      "path": [
+       {
+        "text": "n"
+       }
+      ],
+      "state": "80"
+     }
+    ],
+    "keys": "00000000015e72d6a5066e314ab5b00f6e8d218f0610156d707d7eb5a3f23c8953cd5ce6560100000004000000016d6170010f22cacfaaa474a63f210c8618ad3ad68b962849c8d4e2408f84fcc7b82073990100000002000000016e010faf590ad6a8c236190437a37f80c1ca18174a0fbf4b6a56db26d13bf375e9a7",
+    "keysHash": "a31285b3ceab7e6e19366a43e2790bf8822c302829bdc109ace8b32130fb22d0",
+    "after": "e9861143a321f01faf6e3553ef7ad63ca127446628a3d391da2b9cf99527872e"
+   },
+   {
+    "edits": [
+     {
+      "path": [
+       {
+        "text": "map"
+       },
+       {
+        "number": "5"
+       },
+       {
+        "number": "5"
+       }
+      ],
+      "state": "02"
+     }
+    ],
+    "keys": "00000000015e72d6a5066e314ab5b00f6e8d218f0610156d707d7eb5a3f23c8953cd5ce6560100000004000000016d6170010f22cacfaaa474a63f210c8618ad3ad68b962849c8d4e2408f84fcc7b82073990200000004000000016d617009000000030500000000000000018978a4effc50575bfbfa3a111640afcc0c1e29b3d99da2a4a2f352bedfec37010300000004000000016d61700900000003050000000000000009000000030500000000000000012c87e3d488f69c0eafdfe570b3546f8354e78fad39554324c0ffc22630eac6b8",
+    "keysHash": "b826b74954877580533bc0750a307ffbcdc9fe6f24b10b22d74c4b60ffd9e2c8",
+    "after": "71130d7872c18df7dead1a09c75eee4d993997d97276223988ddd53b06401ba1"
+   },
+   {
+    "edits": [
+     {
+      "path": [
+       {
+        "text": "map"
+       },
+       {
+        "number": "5"
+       }
+      ],
+      "state": "03"
+     }
+    ],
+    "keys": "00000000015e72d6a5066e314ab5b00f6e8d218f0610156d707d7eb5a3f23c8953cd5ce6560100000004000000016d6170010f22cacfaaa474a63f210c8618ad3ad68b962849c8d4e2408f84fcc7b82073990200000004000000016d617009000000030500000000000000018978a4effc50575bfbfa3a111640afcc0c1e29b3d99da2a4a2f352bedfec3701",
+    "keysHash": "bcd05d2e543e689a90c4868957e115ee22f04906c6ac5fedfc38bdf22699b524",
+    "after": "d017f8b8a1c3f1995a32b281babc27997fdf72d6ac3c0570ab04bc4ff828d2c8"
+   },
+   {
+    "edits": [
+     {
+      "path": [
+       {
+        "text": "new"
+       },
+       {
+        "text": "list"
+       },
+       {
+        "text": "list"
+       }
+      ],
+      "state": "a205a2056174617861746178820082a000"
+     }
+    ],
+    "keys": "00000000015e72d6a5066e314ab5b00f6e8d218f0610156d707d7eb5a3f23c8953cd5ce6560100000004000000016e6577015e32b6195b7d33413af1760cec91f0f596247f16626ffa48b78e7bb7ddee4ebc",
+    "keysHash": "ab716b52226f7618b89ba2b9c966c04a164de31507ebbc11567bc737058458ca"
+   },
+   {
+    "edits": [
+     {
+      "path": [
+       {
+        "text": "new"
+       },
+       {
+        "text": "map"
+       },
+       {
+        "number": "6"
+       }
+      ],
+      "gone": true
+     },
+     {
+      "path": [
+       {
+        "text": "list"
+       },
+       {
+        "text": "map"
+       }
+      ],
+      "gone": true
+     }
+    ],
+    "keys": "00000000015e72d6a5066e314ab5b00f6e8d218f0610156d707d7eb5a3f23c8953cd5ce6560100000005000000016c697374012407df57ce4b92f7d7da733539c955a5650b937605e16232c50832a6aad0d2bd0100000004000000016e6577015e32b6195b7d33413af1760cec91f0f596247f16626ffa48b78e7bb7ddee4ebc",
+    "keysHash": "762817d4619858d23592db782c067ffc8159a02cd6efa812dbef9be30471c3c5"
+   },
+   {
+    "edits": [
+     {
+      "path": [
+       {
+        "text": "n"
+       }
+      ],
+      "gone": true
+     }
+    ],
+    "keys": "00000000015e72d6a5066e314ab5b00f6e8d218f0610156d707d7eb5a3f23c8953cd5ce656",
+    "keysHash": "d4552c61b6d6e20f0189d49a4bbaa23480180aabc0cdf337dcb3914e352ca3c1",
+    "after": "6b78855a899ec1dfe0969191d2371e6740c31b5d0918e02d5c3430a52c4bb51d"
+   },
+   {
+    "edits": [
+     {
+      "path": [
+       {
+        "text": "map"
+       },
+       {
+        "text": "list"
+       }
+      ],
+      "state": "6174"
+     },
+     {
+      "path": [
+       {
+        "text": "n"
+       },
+       {
+        "text": "list"
+       },
+       {
+        "text": "map"
+       }
+      ],
+      "state": "6174"
+     }
+    ],
+    "keys": "00000000015e72d6a5066e314ab5b00f6e8d218f0610156d707d7eb5a3f23c8953cd5ce6560100000004000000016d6170010f22cacfaaa474a63f210c8618ad3ad68b962849c8d4e2408f84fcc7b82073990200000004000000016d617005000000016c6973740113449c0e51e17611e6c57d0038ffaa2c0dd9a6324db07ad2bb67d0b5b2c70b090100000002000000016e010faf590ad6a8c236190437a37f80c1ca18174a0fbf4b6a56db26d13bf375e9a7",
+    "keysHash": "ac5d1e84ed796c08cff6bced7b5e9eb6770033784022c278153003c28cccc6c1"
+   },
+   {
+    "edits": [
+     {
+      "path": [
+       {
+        "text": "n"
+       },
+       {
+        "text": "map"
+       }
+      ],
+      "state": "8282068080"
+     },
+     {
+      "path": [
+       {
+        "text": "map"
+       }
+      ],
+      "gone": true
+     },
+     {
+      "path": [
+       {
+        "text": "n"
+       },
+       {
+        "text": "list"
+       },
+       {
+        "text": "list"
+       }
+      ],
+      "state": "826174a205a06178a0"
+     }
+    ],
+    "keys": "00000000015e72d6a5066e314ab5b00f6e8d218f0610156d707d7eb5a3f23c8953cd5ce6560100000002000000016e010faf590ad6a8c236190437a37f80c1ca18174a0fbf4b6a56db26d13bf375e9a7",
+    "keysHash": "57cdfe743a1aaa026daa9ad9b23f76ae3b8734262204e6662140402d1d640560"
+   },
+   {
+    "edits": [
+     {
+      "path": [
+       {
+        "text": "map"
+       }
+      ],
+      "gone": true
+     },
+     {
+      "path": [
+       {
+        "text": "list"
+       }
+      ],
+      "state": "80"
+     }
+    ],
+    "keys": "00000000015e72d6a5066e314ab5b00f6e8d218f0610156d707d7eb5a3f23c8953cd5ce6560100000005000000016c697374012407df57ce4b92f7d7da733539c955a5650b937605e16232c50832a6aad0d2bd",
+    "keysHash": "7c65579af29f7d3e538b6680cde772ae71946c626be2245fd1465b6a4b03ca99",
+    "after": "6af4d550d1da5e93f78fcee100e5e7572ee384f11ded5a9bf70ccf330cdc0f6f"
+   },
+   {
+    "edits": [
+     {
+      "path": [
+       {
+        "text": "list"
+       }
+      ],
+      "state": "80"
+     },
+     {
+      "path": [
+       {
+        "text": "map"
+       }
+      ],
+      "state": "80"
+     }
+    ],
+    "keys": "00000000015e72d6a5066e314ab5b00f6e8d218f0610156d707d7eb5a3f23c8953cd5ce6560100000005000000016c697374012407df57ce4b92f7d7da733539c955a5650b937605e16232c50832a6aad0d2bd0100000004000000016d6170010f22cacfaaa474a63f210c8618ad3ad68b962849c8d4e2408f84fcc7b8207399",
+    "keysHash": "e11e776a7060ae6c75b485e8e20d68ad940039975656e312b3e4c8ae1184c9d8",
+    "after": "fda284072ee12a2cf396e5aa25985d314d6a7da42961ebaa49b0737860cab1a3"
    }
   ]
  },
