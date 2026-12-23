@@ -1,5 +1,5 @@
 import { bytesToHex, hexToBytes } from '@chronolog/canonical'
-import { memberCommitment } from '@chronolog/crypto'
+import { memberCommitment, memberTag } from '@chronolog/crypto'
 import { MemoryBytesStore } from '@chronolog/records'
 import { describe, expect, it } from 'vitest'
 import { deviceSubjectOf, seatDevices, signHostRequest } from './datalog-authority.js'
@@ -125,12 +125,41 @@ describe('the secrets of a person', () => {
     expect([seatDevices(regs, subject), regs.seats.get(subject)?.since ?? 0]).toEqual([[], 0])
     expect(await a.session.submitAuthorityAs(keyring, [{ relation: 'seat_secret', commitmentHex: 'a'.repeat(64) }])).toMatchObject({ ok: false, code: 'AUTHORITY_UNAUTHORIZED' })
     // The phone is gone, and the laptop has the secrets from the keyring at once
-    const first = has(a)
+    const first = has(a), marks = (app: LogApplicationSession) => has(app)!.map(s => bytesToHex(memberTag(hexToBytes(s), new Uint8Array(32).fill(7)))), before = marks(a), row = seat(a, 'acct:ann')
     await a.close()
     const b = await p.join(laptop, 'ann')
     await b.session.adoptGroupKeys(keyring)
     expect(has(b)).toEqual(first)
+    // So one question gets the same mark from both, and no right was lost by the change of device
+    expect([marks(b), bytesToHex(seat(b, 'acct:ann').who), seat(b, 'acct:ann').secretSince]).toEqual([before, bytesToHex(row.who), row.secretSince])
     for (const app of [b, p.owner]) await app.close()
+  })
+
+  it('wait where nobody can hand them on, and are not made anew unasked', async () => {
+    const p = await page(), [phone, laptop] = [createLogIdentity(), createLogIdentity()]
+    await p.owner.declareAudience('writers', { caps: ['write'], target: 'page' })
+    const a = await p.join(phone, 'ann'), who = bytesToHex(seat(a, 'acct:ann').who)
+    await a.close()
+    const b = await p.join(laptop, 'ann'), lost = b.session.authority!.latest().registers.audiences.get('writers')!.lost
+    for (let i = 0; i < 3; i++) await b.sync()
+    expect([has(b), b.session.seatSecrets.waits, bytesToHex(seat(b, 'acct:ann').who)]).toEqual([null, true, who])
+    expect(b.session.authority!.latest().registers.audiences.get('writers')!.lost).toBe(lost)
+    // By name the right is shown at once
+    const at = Date.now(), use = { asker: 'another-log', question: 'writers', action: null, account: null, channel: null, until: at + 60_000 }
+    const { root, right } = b.session.showRight(use)!
+    expect(checkNamedRight(root, { log: p.genesis.logId, use, at }, right)).not.toBe(null)
+    // On the person's word there are new ones, and the next device has them
+    expect(await b.session.seatSecrets.renew()).toBe(true)
+    const renewed = has(b)!, tablet = createLogIdentity()
+    expect([b.session.seatSecrets.waits, bytesToHex(seat(b, 'acct:ann').who)]).toEqual([false, bytesToHex(memberCommitment(hexToBytes(renewed[0]!), hexToBytes(renewed[1]!)))])
+    expect(b.session.authority!.latest().registers.audiences.get('writers')!.lost).toBe(lost)
+    const c = await p.join(tablet, 'ann')
+    await b.sync()
+    await expect.poll(async () => { await c.sync(); return has(c) }).toEqual(renewed)
+    // Renewed where the device has them, the lasting one goes along
+    expect(await c.session.seatSecrets.renew()).toBe(true)
+    expect([has(c)![0] === renewed[0], has(c)![1]]).toEqual([false, renewed[1]])
+    for (const app of [b, c, p.owner]) await app.close()
   })
 })
 

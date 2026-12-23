@@ -10,6 +10,7 @@ import fc from 'fast-check'
 import { bytesToHex, sha256Sync, utf8 } from '@chronolog/canonical'
 import { evaluateProgram, tupleKeyHex } from '@chronolog/datalog'
 import {
+  genesisSigners,
   STANDARD_AUTHORITY_RULES_REF,
   STANDARD_ROLES_REF,
   AuthorityRegisters,
@@ -40,7 +41,7 @@ const JOINERS = Array.from({ length: 3 }, () => createLogIdentity())
 function authorityLog(name: string) {
   const genesis: AuthorityGenesis = {
     logId: bytesToHex(sha256Sync(utf8(`authority-incremental:${name}`))),
-    creatorPublicKeyHex: owner.publicKeyHex,
+    creatorPublicKeyHex: owner.publicKeyHex, signers: genesisSigners(owner.publicKeyHex),
     creatorAccountId: 'acct:owner',
     authorityRules: STANDARD_AUTHORITY_RULES_REF,
     roles: STANDARD_ROLES_REF,

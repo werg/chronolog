@@ -135,14 +135,16 @@ export function settleSeats(next: SeatRegisters, before: SeatSide, after: SeatSi
     // Whoever lost a device lost all they had on it
     if (gone || (old?.cohorts ?? []).some(([number, until]) => until >= now && endIn(cohorts, number) < until)) losses.push({ had: old!.cohorts, has: gone ? [] : cohorts })
     const last = secret ?? old?.last
+    const since = devices.length === 0 ? 0 : old === undefined || old.since === 0 ? startMinute(fact.atMs) : old.since
     next.seats.set(who, {
       seat: old?.seat ?? next.seats.size,
       fact: fact.id,
       who: secret ?? (emptied ? vacantSeat(old?.who ?? NO_ONE, fact.id) : old.who),
       ...(last !== undefined ? { last } : {}),
       cohorts,
-      since: devices.length === 0 ? 0 : old === undefined || old.since === 0 ? startMinute(fact.atMs) : old.since,
-      secretSince: secret !== undefined ? startMinute(fact.atMs) : emptied ? 0 : old.secretSince,
+      since,
+      // The same minute as `since` means the person's first secret here: no later one gets it, not after a removal either
+      secretSince: secret !== undefined ? Math.max(startMinute(fact.atMs), old?.last === undefined ? 0 : since + 1) : emptied ? 0 : old.secretSince,
     })
   }
   settleAudiences(next, after.state, members, fact, losses, now)

@@ -2,6 +2,7 @@ import { beforeAll, describe, expect, it } from 'vitest'
 import fc from 'fast-check'
 import { encodeKernelCbor } from '@chronolog/kernel'
 import {
+  genesisSigners,
   STANDARD_AUTHORITY_RULES_REF,
   STANDARD_ROLES,
   STANDARD_ROLES_REF,
@@ -106,7 +107,7 @@ describe('delegation (Layer 3)', () => {
   it('gives exactly the current cut its capped grants, never past a removal, with the grants and the evaluator agreeing', () => {
     fc.assert(fc.property(fc.constantFrom(...DELEGABLE), fc.boolean(), defaultRole, fc.array(step, { minLength: 1, maxLength: 14 }), (initialCap, approval, initialDefault, steps) => {
       const genesis: AuthorityGenesis = {
-        logId: LOG, creatorPublicKeyHex: owner.publicKeyHex, creatorAccountId: 'acct:owner',
+        logId: LOG, creatorPublicKeyHex: owner.publicKeyHex, signers: genesisSigners(owner.publicKeyHex), creatorAccountId: 'acct:owner',
         authorityRules: STANDARD_AUTHORITY_RULES_REF, roles: STANDARD_ROLES_REF,
         grants: initialDefault === null ? [] : [{ subject: '@signed-in', role: initialDefault, target: 'page' }],
         trustedIssuers: [issuer.publicKeyHex], maxAttestationSkewMs: 300_000,

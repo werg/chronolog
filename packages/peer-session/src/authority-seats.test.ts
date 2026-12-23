@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest'
 import {
   ANYONE, NEVER, NOT_HELD, PAGE, SIGNED_IN, STANDARD_AUTHORITY_RULES_REF, STANDARD_ROLES_REF, UNNAMED,
-  can, cohortUntil, cohortsOf, directCohort, onceKeyAt,
+  can, cohortUntil, cohortsOf, directCohort,
 } from '@chronolog/authority'
 import { bytesToHex, hexToBytes } from '@chronolog/canonical'
 import { memberCommitment } from '@chronolog/crypto'
@@ -11,6 +11,7 @@ import {
   AuthorityRegisters, admitAs, applyAuthorityFact, authorityStateOf, createAuthorityFact, deviceSubjectOf, evaluationOf, isMember, replayAuthority, seatDevices,
   signInviteRedeem, signJoinAttestation, inviteAccountDigest, inviteIdOf, type AuthorityAssertion, type AuthorityGenesis,
 } from './datalog-authority.js'
+import { genesisSigners } from './authority-signers.js'
 import { registerRowChanges } from './authority-index.js'
 import { AuthorityRoots } from './authority-roots.js'
 import { AuthorityTree, seatHolds } from './authority-tree.js'
@@ -28,14 +29,14 @@ const cut = (target: string, inherit: boolean): AuthorityAssertion => ({ relatio
 const ask = (name: string, target: string, ...caps: string[]): AuthorityAssertion => ({ relation: 'audience', name, question: { caps, target } })
 /** The secret of a person that stays when the other is made anew. */
 const STAYS = new Uint8Array(32).fill(99)
-const secretOf = (n: number, once?: 'closed' | 'lost'): AuthorityAssertion => ({ relation: 'seat_secret', commitmentHex: bytesToHex(memberCommitment(new Uint8Array(32).fill(n), STAYS)), ...(once !== undefined ? { once } : {}) })
+const secretOf = (n: number): AuthorityAssertion => ({ relation: 'seat_secret', commitmentHex: bytesToHex(memberCommitment(new Uint8Array(32).fill(n), STAYS)) })
 const pid = (who: LogPrincipalIdentity): string => deviceSubjectOf(who.publicKeyHex)
 const only = (list: AuthorityAssertion): AuthorityAssertion[] => [list]
 
 function page(overrides?: Partial<AuthorityGenesis>) {
   const [issuer, owner] = [createLogIdentity(), createLogIdentity()]
   const genesis: AuthorityGenesis = {
-    logId: LOG, creatorPublicKeyHex: owner.publicKeyHex, creatorAccountId: 'owner', authorityRules: STANDARD_AUTHORITY_RULES_REF, roles: STANDARD_ROLES_REF,
+    logId: LOG, creatorPublicKeyHex: owner.publicKeyHex, signers: genesisSigners(owner.publicKeyHex), creatorAccountId: 'owner', authorityRules: STANDARD_AUTHORITY_RULES_REF, roles: STANDARD_ROLES_REF,
     grants: [], trustedIssuers: [issuer.publicKeyHex], maxAttestationSkewMs: 300_000, ...overrides,
   }
   let regs = AuthorityRegisters.initial(genesis)
@@ -138,7 +139,7 @@ describe('seats and audiences', () => {
         domains: [
           { domain: 'public', lane: 'authored-order', privacy: { content: 'public' }, topics: ['notes'], isDefaultDomain: true },
           { domain: 'team', lane: 'authored-order', privacy: { content: 'members' }, topics: ['plans'] },
-        ].map(d => ({ finality: { verifier: 'none', policy: null }, uses: [], ...d })) as unknown as NonNullable<AuthorityGenesis['domains']>,
+        ].map(d => ({ finality: { verifier: 'none', policy: 'none' }, uses: [], ...d })) as unknown as NonNullable<AuthorityGenesis['domains']>,
       })
       const accounts = ['ann', 'ben', 'cleo'], groups = ['grp:a', 'grp:b', 'grp:c'], targets = [PAGE, PAGE, 'domain:team', 'topic:plans', 'topic:notes', G]
       const roles = ['reader', 'writer', 'admin', 'odd', 'chair']
@@ -163,7 +164,7 @@ describe('seats and audiences', () => {
             case 12: return own('ban', { relation: 'ban', subject: next(2) === 0 ? `account:${pick(accounts)}` : device.publicKeyHex, banned: next(3) > 0 })
             case 13: return own('remove a device', { relation: 'revoke_device', principalHex: device.publicKeyHex })
             case 14: return own('remove a person', { relation: 'remove_person', accountId: pick(accounts) })
-            case 15: return ['secret', p.submit(device, only(secretOf(1 + next(9), next(4) === 0 ? pick(['closed', 'lost'] as const) : undefined)))]
+            case 15: return ['secret', p.submit(device, only(secretOf(1 + next(9))))]
             case 16: return own('refresh', { relation: 'refresh', people: [...before.seats.keys()].sort().slice(0, 1 + next(4)) })
             default: return next(3) === 0 ? own('take back', { relation: 'audience', name: pick(['writes', 'plans']), question: null }) : own('ask', ask(pick(['writes', 'plans', 'reads']), pick(targets), ...pick([['write'], ['read'], ['read', 'write']])))
           }
@@ -334,26 +335,19 @@ describe('the secret of a seat', () => {
     expectReplay(p)
   })
 
-  it('says from when on another key makes the ids of things done once', () => {
-    const p = page({ grants: [{ subject: SIGNED_IN, role: 'writer', target: PAGE }] })
-    const [phone, laptop] = [createLogIdentity(), createLogIdentity()]
-    const key = (ends: number | null, at = p.now()) => onceKeyAt(p.regs(), 'acct:ann', ends, at)
-    const DAY = 24 * HOUR
+  it('stands as the first one only where the person never had another here', () => {
+    const p = page({ grants: [{ subject: SIGNED_IN, role: 'writer', target: PAGE }] }), [phone, laptop] = [createLogIdentity(), createLogIdentity()]
+    const minutes = () => { const { since, secretSince } = p.seat('acct:ann')!; return secretSince - since }
     p.join(phone, 'ann', [secretOf(1)])
-    p.join(laptop, 'ann')
-    p.ok(p.owner, [phone, laptop].map(d => ({ relation: 'admit', principalHex: d.publicKeyHex, accountId: 'ann' })))
-    expect(key(null)).toBe(1)
-    // The service holds it no more: what ends within 33 days may be on its way under the old one
-    const closed = p.ok(phone, only(secretOf(2, 'closed')))
-    expect([key(closed + 33 * DAY), key(closed + 33 * DAY + 1), key(null), key(null, closed + 33 * DAY)]).toEqual([1, 2, 1, 2])
-    expect(p.submit(phone, only(secretOf(3, 'closed')))).toMatchObject({ ok: false, code: 'AUTHORITY_MALFORMED' })
-    // A secret alone changes no key
-    p.ok(phone, only(secretOf(3)))
-    expect(key(null)).toBe(1)
-    // `lost` is for the only device left, also when the same fact removes the others, and ends the waiting
-    expect(p.submit(phone, only(secretOf(4, 'lost')))).toMatchObject({ ok: false, code: 'AUTHORITY_MALFORMED' })
-    const lost = p.ok(phone, [{ relation: 'revoke_device', principalHex: laptop.publicKeyHex }, secretOf(4, 'lost')])
-    expect([key(null), key(lost + MIN), key(null, lost - 1), p.regs().onceChanges.get('acct:ann')!.length]).toEqual([2, 2, 1, 1])
+    expect(minutes()).toBe(0)
+    // Changed within the same minute
+    p.ok(phone, only(secretOf(2)), p.now())
+    expect(minutes()).toBe(1)
+    // Gone, and back with a new one
+    p.ok(p.owner, [{ relation: 'remove_person', accountId: 'ann' }])
+    p.ok(p.owner, only(grant('acct:ann', 'writer')))
+    p.join(laptop, 'ann', [secretOf(3)])
+    expect([bytesToHex(p.seat('acct:ann')!.who), minutes()]).toEqual([bytesToHex(memberCommitment(new Uint8Array(32).fill(3), STAYS)), 1])
     expectReplay(p)
   })
 })
@@ -457,7 +451,7 @@ describe('what a change writes', () => {
   const measure = (n: number) => {
     const owner = createLogIdentity(), logId = n.toString(16).padStart(64, 'c')
     const genesis: AuthorityGenesis = {
-      logId, creatorPublicKeyHex: owner.publicKeyHex, creatorAccountId: 'owner', authorityRules: STANDARD_AUTHORITY_RULES_REF, roles: STANDARD_ROLES_REF,
+      logId, creatorPublicKeyHex: owner.publicKeyHex, signers: genesisSigners(owner.publicKeyHex), creatorAccountId: 'owner', authorityRules: STANDARD_AUTHORITY_RULES_REF, roles: STANDARD_ROLES_REF,
       grants: [], trustedIssuers: [], maxAttestationSkewMs: 300_000,
     }
     let regs = AuthorityRegisters.initial(genesis), at = START, from = performance.now()

@@ -41,6 +41,7 @@ import {
   signInviteRedeem,
   signJoinAttestation,
 } from './datalog-authority.js'
+import { genesisSigners } from './authority-signers.js'
 import { MAX_RECOVERY_REQUESTS, RECOVERY_REQUEST_TTL_MS, delegationViewChanges, delegationViewEntries, delegationViewRoot, groupAdmits, keyFingerprint, MAX_JOIN_REQUESTS_PER_ACCOUNT, MAX_PROPOSALS_PER_ACCOUNT, parseQuorum, proposalEndorsements, proposalIdOf, quorumApproverAccounts, signHostRequest } from './datalog-authority.js'
 import type { AuthorityAssertion, AuthorityGenesis, DelegationGrant, DelegationViewChanges, HostRequestAction, QuorumConfig, SourceGenesis } from './datalog-authority.js'
 import { programRef } from './program-bodies.js'
@@ -100,7 +101,7 @@ function setup(overrides?: Partial<AuthorityGenesis>) {
   const owner = createLogIdentity()
   const genesis: AuthorityGenesis = {
     logId: LOG,
-    creatorPublicKeyHex: owner.publicKeyHex,
+    creatorPublicKeyHex: owner.publicKeyHex, signers: genesisSigners(owner.publicKeyHex),
     creatorAccountId: 'acct:owner',
     authorityRules: STANDARD_AUTHORITY_RULES_REF,
     roles: STANDARD_ROLES_REF,
@@ -2364,7 +2365,7 @@ describe('evaluation work', () => {
       // A page of its own (the engine is kept per page), with n writers already in it
       const logId = n.toString(16).padStart(64, 'e')
       const genesis: AuthorityGenesis = {
-        logId, creatorPublicKeyHex: owner.publicKeyHex, creatorAccountId: 'acct:owner',
+        logId, creatorPublicKeyHex: owner.publicKeyHex, signers: genesisSigners(owner.publicKeyHex), creatorAccountId: 'acct:owner',
         authorityRules: STANDARD_AUTHORITY_RULES_REF, roles: STANDARD_ROLES_REF, grants: [], trustedIssuers: [], maxAttestationSkewMs: 300_000,
       }
       const regs = AuthorityRegisters.initial(genesis)
@@ -2406,7 +2407,7 @@ describe('evaluation work', () => {
     const logId = 'c'.repeat(64)
     const genesis: AuthorityGenesis = {
       logId,
-      creatorPublicKeyHex: owner.publicKeyHex,
+      creatorPublicKeyHex: owner.publicKeyHex, signers: genesisSigners(owner.publicKeyHex),
       creatorAccountId: 'owner',
       authorityRules: STANDARD_AUTHORITY_RULES_REF,
       roles: STANDARD_ROLES_REF,

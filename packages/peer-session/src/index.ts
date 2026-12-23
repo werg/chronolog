@@ -209,6 +209,7 @@ export { sequencerPolicy, bftPolicy, crashQuorumPolicy, isSequencePolicy, sequen
 export { AuthorityRoots, authorityRoot, programsRoot } from './authority-roots.js'
 export type { AudienceQuestion, AudienceRegister, CohortRegister, SeatRegister } from './authority-seats.js'
 export { checkNamedRight, signRight, type NamedRight } from './shown-rights.js'
+export { applySigners, genesisSigners, signerId, type GenesisSigners, type SignersAssertion } from './authority-signers.js'
 export { SeatSecrets, type SeatSecret } from './seat-secrets.js'
 export { checkSequenceHeader, type HeaderCheck, type SequenceConflict, type SequenceWait } from './sequence-runtime.js'
 // How an authority fact names a policy (`domain_finality`'s `verifier`)

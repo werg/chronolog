@@ -101,6 +101,19 @@ export class SeatSecrets {
     return this.#made = this.#hold({ ...made, commitmentHex: commitmentOf(made), sealed: [] })
   }
 
+  /**
+   * New secrets because the person says so: no device or keyring is left that could hand on the old ones (`waits`).
+   * Never unasked: a mark made with the old lasting one is not recognised as this person's any more. It takes a right from nobody, so
+   * lost devices are to be removed as well.
+   */
+  async renew(): Promise<boolean> {
+    await this.#running
+    if (this.#seat()?.secretSince !== 0) this.#made = null
+    if (!(await this.#host.submit(this.make()))) return false
+    this.#made = null
+    return true
+  }
+
   /** Whether `group` is this person's last secret on the log. */
   names(group: string): boolean {
     const last = this.#seat()?.last

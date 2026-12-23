@@ -3219,6 +3219,7 @@ export class LogApplicationSession {
    * Let others ask who holds all of `caps` on `target` (needs `govern`), or take the question back
    * (`null`). What a name asks is what everybody who relies on it relies on: declared anew for something
    * else, every right shown under it before ends. The page's roles ask for themselves.
+   * One role or grant has to give all of `caps`: whoever has one by a group and another by a grant of their own is refused, though each alone holds.
    */
   async declareAudience(name: string, question: AudienceQuestion | null): Promise<void> {
     await this.#authority([{ relation: 'audience', name, question }])

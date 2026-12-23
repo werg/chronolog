@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest'
 import fc from 'fast-check'
 import { encodeKernelCbor } from '@chronolog/kernel'
 import {
+  genesisSigners,
   STANDARD_AUTHORITY_RULES_REF,
   STANDARD_ROLES,
   STANDARD_ROLES_REF,
@@ -38,7 +39,7 @@ const ROLES: readonly Role[] = ['reader', 'writer', 'courier', 'admin']
 const CAPS = ['read', 'write', 'decide', 'courier', 'admit', 'bind', 'anchor', 'govern', 'seal', 'moderate'] as const
 const capsOfRole = (r: string): readonly string[] => STANDARD_ROLES.find(d => d.name === r)!.caps
 const genesisWith = (grants: GenesisGrant[]): AuthorityGenesis => ({
-  logId: LOG, creatorPublicKeyHex: owner.publicKeyHex, creatorAccountId: 'acct:owner',
+  logId: LOG, creatorPublicKeyHex: owner.publicKeyHex, signers: genesisSigners(owner.publicKeyHex), creatorAccountId: 'acct:owner',
   authorityRules: STANDARD_AUTHORITY_RULES_REF, roles: STANDARD_ROLES_REF, grants,
   trustedIssuers: [issuer.publicKeyHex], maxAttestationSkewMs: 300_000,
 })

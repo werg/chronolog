@@ -12,6 +12,7 @@ import { assertKnownOptions, hexToBytes, optionKeys, principalIdHexSync } from '
 import { assertSettlementOptions, DEFAULT_SETTLEMENT, settlementPolicyProblem, type SettlementPolicy } from './log-anchors.js'
 import type { AnchorBinding, DomainOptions, DomainPrivacy, DomainRecord, OrderingLane, VerifierBinding } from './log-session-types.js'
 import { REGISTRY_NAME, SEQUENCE_REGISTRY, STANDARD_REGISTRY, STANDARD_USES } from './program-registry.js'
+import { genesisSignersProblem } from './authority-signers.js'
 import { isSequencePolicy, sequenceMembers, sequencePolicyProblem, type SequencePolicy } from './settled-sequence.js'
 
 /** The position the genesis seeds every authority register at (`from` of a register's first segment). */
@@ -195,6 +196,7 @@ export function orderingKeyProblem(policies: Iterable<VerifierBinding['policy']>
 export function genesisRecordsProblem(genesis: {
   readonly authorityRules: unknown
   readonly authorityFinality: unknown
+  readonly signers: unknown
   readonly domains: unknown
   readonly creatorPublicKeyHex: string
   readonly grants: readonly { readonly subject: string }[]
@@ -202,6 +204,8 @@ export function genesisRecordsProblem(genesis: {
   readonly signals: unknown
 }, authorityDomain: string): string | null {
   if (genesis.authorityRules !== STANDARD_AUTHORITY_RULES_REF) return 'AUTHORITY_RULES_UNKNOWN: the genesis starts under the standard rule set'
+  const signers = genesisSignersProblem(genesis.signers)
+  if (signers !== null) return `GENESIS_SIGNERS_INVALID: ${signers}`
   const finality = verifierBindingProblem(genesis.authorityFinality)
   if (finality !== null) return `DOMAIN_FINALITY_INVALID: ${authorityDomain}: ${finality}`
   const authorityBinding = genesisBindingProblem(genesis.authorityFinality as VerifierBinding, STANDARD_USES)

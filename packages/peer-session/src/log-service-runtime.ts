@@ -23,7 +23,8 @@ import {
 } from '@chronolog/records'
 import { guestQuotaExcluded, guestQuotaItem, guestQuotaLookBackMs, guestQuotaNewKey, guestQuotaWindow, type GuestQuotaItem } from './log-guest-quota.js'
 import type { GuestQuotaCarried } from './log-session-checkpoint-format.js'
-import { domainFactKey, factsNamedIn, historyRetentionOf, isBannedSigner, applyAuthorityFact, epochReaderExpired, partToAssertion, prepareAuthorityHooks, AUTHORITY_DOMAIN, domainPrivacyAt, AuthorityRegisters, evaluateAuthority, authorityStateOf, capable, deviceSubjectOf, opensGuestWrites, opensWrites, signsAs, signJoinAttestation, canonicalOrgGroups, validOrgGroups, MAX_ATTESTED_GROUPS, type JoinAttestation, verifyHostRequestSignature, accountBanSubject, guestStanding, guestContentStanding, isJoined, guestLimitsOf, canDecideDerivation, credentialOf, type HostRequestAction, type SignedHostRequest, laterSignedInGuest, guestMaySignal, signedInGuestOf, type SignedInGuest, mayRemove, viewSigners } from './datalog-authority.js'
+import { signerId } from './authority-signers.js'
+import { createAuthorityFact, domainFactKey, factsNamedIn, historyRetentionOf, isBannedSigner, applyAuthorityFact, epochReaderExpired, partToAssertion, prepareAuthorityHooks, AUTHORITY_DOMAIN, domainPrivacyAt, AuthorityRegisters, evaluateAuthority, authorityStateOf, capable, deviceSubjectOf, opensGuestWrites, opensWrites, signsAs, signJoinAttestation, canonicalOrgGroups, validOrgGroups, MAX_ATTESTED_GROUPS, type JoinAttestation, verifyHostRequestSignature, accountBanSubject, guestStanding, guestContentStanding, isJoined, guestLimitsOf, canDecideDerivation, credentialOf, type HostRequestAction, type SignedHostRequest, laterSignedInGuest, guestMaySignal, signedInGuestOf, type SignedInGuest, mayRemove, viewSigners } from './datalog-authority.js'
 import { registerRowAt, registerRowChanges, registerRowPath, registersFromRows } from './authority-index.js'
 import { resourceTarget } from './log-authority-view.js'
 import { can as canOn, PAGE } from '@chronolog/authority'
@@ -78,6 +79,12 @@ interface AuthorityFold {
   readonly latestTimeMs: number
   /** Keys known to hold (or not) an anchoring role at some authority state (`#maySign`). */
   readonly signers: Map<string, boolean>
+}
+
+/** What waits for this service's word (`#countDays`), by ask: since when a key stands behind it, when this service saw that, and whether the log refused its word. And the last step after which it gave one. */
+interface CountedDays {
+  readonly seen: Readonly<Record<string, { readonly since: number; readonly at: number; readonly refused?: true }>>
+  readonly signed: string | null
 }
 
 /** What this service, as a policy signer, has anchored of one domain (`anchor`). */
@@ -161,6 +168,8 @@ const EntryKeys = {
   /** The logs that owe a statement with no further write, and when (service clock): a service that starts wakes just these. */
   owed: 'anchor-owed/',
   nextAnchor: (logId: string) => `anchor-owed/${logId}`,
+  /** What waits for this service's word on who signs (`CountedDays`). */
+  counted: (logId: string) => `${LogStoreKeys.log(logId)}signers-counted`,
   checkpoint: (logId: string, domain: string) => `${LogStoreKeys.log(logId)}cp/${encodeURIComponent(domain)}`,
   /** The entries that keep their body and declare a piece of content, by its root: the content goes with the last of them. */
   names: (logId: string, root: string) => `${LogStoreKeys.log(logId)}nm/${root}/`,
@@ -2804,9 +2813,9 @@ export class LogService {
     return result
   }
 
-  /** Whether this service's key signs any of the log's domains. */
+  /** Whether this service has something to sign for the log: any of its domains, or the days of a change of who signs. */
   #signsFor(log: HostLogState): boolean {
-    return [AUTHORITY_DOMAIN, ...log.genesis.domains.map(d => d.domain)].some(d => this.#dutyPolicy(log, d) !== null)
+    return (log.authority.signersAsks.size > 0 && log.authority.signers.by === signerId(this.identity.publicKeyHex)) || [AUTHORITY_DOMAIN, ...log.genesis.domains.map(d => d.domain)].some(d => this.#dutyPolicy(log, d) !== null)
   }
 
   /** Run the anchoring duty of a log this service signs for, after `delayMs` (an earlier run wins). */
@@ -2864,6 +2873,7 @@ export class LogService {
         // Every domain it signs is sealed past the writes of all: an application domain's cut is
         // bounded by the authority domain's, which may be quiet
         owes(await this.#sealDomains(log, domains, longestMs, signed))
+        owes(await this.#countDays(log))
         // Kept with the log: a host may build a service for one call
         if ((await this.#get<number>(EntryKeys.nextAnchor(id))) !== nextAt) {
           if (nextAt === null) this.#del(EntryKeys.nextAnchor(id)); else this.#put(EntryKeys.nextAnchor(id), nextAt)
@@ -2972,6 +2982,28 @@ export class LogService {
       }
     }
     return nextAt
+  }
+
+  /**
+   * Where the log has this service count the days of what one key alone asks for (`signerChange`): its word once
+   * they are over, for one change after each list. It counts by its own clock from when it saw a key behind the change,
+   * since anybody can date a fact back. Returns when the next is due.
+   */
+  async #countDays(log: HostLogState): Promise<number | null> {
+    const logId = log.genesis.logId, key = EntryKeys.counted(logId), { signers, signersAsks } = log.authority, now = this.#now()
+    const had = (await this.#get<CountedDays>(key)) ?? { seen: {}, signed: null }
+    if (signers.by !== signerId(this.identity.publicKeyHex) || (signersAsks.size === 0 && Object.keys(had.seen).length === 0)) return null
+    const seen: CountedDays['seen'] = Object.fromEntries([...signersAsks].flatMap(([id, { since }]) => (since === null ? [] : [[id, had.seen[id]?.since === since ? had.seen[id] : { since, at: Math.max(now, since) }]])))
+    const due = Object.entries(seen).filter(([, s]) => s.refused !== true).map(([id, { at }]) => ({ id, from: at, to: at + signers.waitMs })).sort((a, b) => a.to - b.to || (a.id < b.id ? -1 : 1))
+    const { number, hash } = signers.step, first = had.signed === hash ? undefined : due[0]
+    this.#put(key, { seen, signed: had.signed } satisfies CountedDays)
+    if (first === undefined) return null
+    if (first.to > now) return first.to
+    const fact = createAuthorityFact({ logId, author: this.identity, authorTimeMs: Math.max(now, log.authority.timeMs), assertions: [{ relation: 'signers_say', ask: first.id, word: { from: first.from, to: first.to }, step: { number, hash } }] })
+    const taken = await this.#submitAuthorityFact(logId, fact)
+    this.#put(key, (taken.ok ? { seen, signed: hash } : { seen: { ...seen, [first.id]: { ...seen[first.id]!, refused: true } }, signed: had.signed }) satisfies CountedDays)
+    // After a step nothing waits, after a refusal perhaps something else does
+    return now
   }
 
   /** Sign what this service owes for one domain now; when it next owes something (null: nothing pending). */

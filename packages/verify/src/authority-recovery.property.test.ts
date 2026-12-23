@@ -3,6 +3,7 @@ import fc from 'fast-check'
 import { combineShares } from '@chronolog/crypto'
 import { encodeKernelCbor } from '@chronolog/kernel'
 import {
+  genesisSigners,
   STANDARD_AUTHORITY_RULES_REF,
   STANDARD_ROLES_REF,
   AuthorityRegisters,
@@ -100,7 +101,7 @@ describe('guardian recovery (Layer 3)', () => {
     fc.assert(fc.property(fc.boolean(), fc.array(step, { minLength: 8, maxLength: 24 }), (withAccount, steps) => {
       // With an account, the owner's guardians recover it: only a device signed in as it asks
       const genesis: AuthorityGenesis = {
-        logId: LOG, creatorPublicKeyHex: owner.publicKeyHex, ...(withAccount ? { creatorAccountId: 'acct:owner' } : {}),
+        logId: LOG, creatorPublicKeyHex: owner.publicKeyHex, signers: genesisSigners(owner.publicKeyHex), ...(withAccount ? { creatorAccountId: 'acct:owner' } : {}),
         authorityRules: STANDARD_AUTHORITY_RULES_REF, roles: STANDARD_ROLES_REF, grants: [],
         trustedIssuers: [issuer.publicKeyHex], maxAttestationSkewMs: 300_000,
       }

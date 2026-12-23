@@ -17,6 +17,7 @@ import { beforeAll, describe, expect, it } from 'vitest'
 import fc from 'fast-check'
 import { bytesToHex, sha256Sync, utf8 } from '@chronolog/canonical'
 import {
+  genesisSigners,
   STANDARD_AUTHORITY_RULES_REF,
   STANDARD_ROLES_REF,
   AuthorityRegisters,
@@ -100,7 +101,7 @@ beforeAll(async () => {
 }, 120_000)
 
 const genesis: AuthorityGenesis = {
-  logId: LOG, creatorPublicKeyHex: owner.publicKeyHex, creatorAccountId: 'acct:owner',
+  logId: LOG, creatorPublicKeyHex: owner.publicKeyHex, signers: genesisSigners(owner.publicKeyHex), creatorAccountId: 'acct:owner',
   authorityRules: STANDARD_AUTHORITY_RULES_REF, roles: STANDARD_ROLES_REF,
   grants: [{ subject: '@signed-in', role: 'writer', target: 'page' }], trustedIssuers: [], maxAttestationSkewMs: 300_000,
 }

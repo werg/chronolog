@@ -37,12 +37,14 @@ import {
   can as canOn,
   capsOf as capsOn,
   capabilityProblem,
+  areSignerChanges,
   checkGrant,
   derivedFromResult,
   directGrant,
   governable,
   isOwnCohort,
   isRuntimeCapability,
+  isSignersWord,
   isSomebody,
   isUnboundedSubject,
   keyringSubject,
@@ -51,7 +53,6 @@ import {
   MAX_GROUP_DEPTH,
   MAX_SLOTS,
   NEVER,
-  ONCE_CLOSES_MS,
   orgSubject,
   PAGE,
   roleProblem,
@@ -67,8 +68,12 @@ import {
   type AuthorityInputData,
   type AuthorityRuleSet,
   type AuthorityState,
-  type OnceChange,
   type RoleDefinition,
+  type SignerList,
+  type Signers,
+  type SignersAsk,
+  type SignersRefusal,
+  type StepRecord,
 } from '@chronolog/authority'
 import { DatalogEnginePoisonedError, evaluateProgram, IncrementalDatalogViews, STANDARD_AUTHORITY_RULES, vInt } from '@chronolog/datalog'
 import type { AnalyzedProgram, DatalogTuple, ReferenceResult } from '@chronolog/datalog'
@@ -90,6 +95,7 @@ import { checkInlineProgram, PROGRAM_INLINE_MAX_BYTES } from './program-bodies.j
 import { DEFAULT_INTERPRETER, REGISTRY_NAME, registryEntryAt, SEQUENCE_REGISTRY, sequenceProfile, STANDARD_REGISTRY, type RegistryKind, type RegistrySegment } from './program-registry.js'
 import { isSequencePolicy, SEQUENCE_KINDS, sequenceMembers } from './settled-sequence.js'
 import { isListed, listedKeys, memberFacts, nextMembers, personOf, type MemberRegisters, type Members } from './authority-members.js'
+import { applySigners, ordersAfter, seedSigners, type GenesisSigners, type SignersAssertion } from './authority-signers.js'
 import { firstCohorts, isSeatGroup, liveDevices, numberCohorts, settleSeats, type AudienceQuestion, type AudienceRegister, type CohortRegister, type SeatRegister } from './authority-seats.js'
 import { keysChanged, LayeredMap, LayeredSet, layersNow, sameLayers } from './layered-map.js'
 import { compileAuthorityHook, compileAuthorityHookAsync, hookAcceptsPost, hookAuthorizes, type AuthorityHookKind } from './authority-hooks.js'
@@ -217,6 +223,8 @@ export interface AuthorityGenesis {
    * `@anyone` (docs/AUTHORITY_MODEL.md §4).
    */
   readonly grants: readonly GenesisGrant[]
+  /** Whose keys change who signs for the log. */
+  readonly signers: GenesisSigners
   /**
    * The initial domain records (the authority domain's included): they seed the lane, finality and
    * privacy registers. Absent: no domain is declared, and domain relations name unknown domains.
@@ -765,14 +773,18 @@ export type AuthorityAssertion =
    * to others with a short proof (docs/AUTHORITY_MODEL.md §12). Each role asks for itself on the page, by its own name. `null` takes the question back.
    */
   | { readonly relation: 'audience'; readonly name: string; readonly question: AudienceQuestion | null }
+  /**
+   * Ask for another list of signers after `step`, and say yes or no to what somebody asked: the owner's passkey and recovery
+   * code and the standing devices do, whether they are members or not. The service that counts the days says from when to when.
+   */
+  | SignersAssertion
   /** Write the seats of these people anew (none named: one's own), where some of their cohorts have ended. Any member may. */
   | { readonly relation: 'refresh'; readonly people: readonly string[] }
   /**
    * The commitment of the secret that all devices of the author's person hold (`memberCommitment`). In a join
-   * it counts only where their seat has none that counts. `once` says when the key for things done once
-   * changes with it (`onceKeyAt`): `closed`, no service holds the old one any more; `lost`, all other devices are gone.
+   * it counts only where their seat has none that counts.
    */
-  | { readonly relation: 'seat_secret'; readonly commitmentHex: string; readonly once?: OnceChange['why'] }
+  | { readonly relation: 'seat_secret'; readonly commitmentHex: string }
   /**
    * Withdraw facts of a domain without an order of its own (needs `moderate`): replicas fold them as
    * if never sent, the service stops serving and keeping them, and they are never sequenced again.
@@ -1199,7 +1211,7 @@ const MAX_PROPOSAL_TTL_MS = 30 * 24 * 60 * 60 * 1000
 const NOT_PROPOSABLE: ReadonlySet<string> = new Set([
   'join', 'open_join', 'redeem', 'wrap_key', 'group_epoch', 'group_pseudonyms',
   'propose', 'endorse', 'withdraw_proposal',
-  'recovery_request', 'recovery_share', 'recover', 'display_name', 'seat_secret', 'refresh',
+  'recovery_request', 'recovery_share', 'recover', 'display_name', 'seat_secret', 'refresh', 'signers_ask', 'signers_say',
 ])
 /** Whether `a` may be part of a proposal. */
 export function isProposable(a: AuthorityAssertion): boolean {
@@ -1662,8 +1674,12 @@ function assertionToPart(a: AuthorityAssertion): FactPart {
       return { kind: 'assertion', relation: 'audience', tuple: a.question === null ? [a.name] : [a.name, a.question.target, ...a.question.caps] }
     case 'refresh':
       return { kind: 'assertion', relation: 'refresh', tuple: [...a.people] }
+    case 'signers_ask':
+      return { kind: 'assertion', relation: 'signers_ask', tuple: [a.step.number, a.step.hash, bytesToHex(encodeKernelCbor(a.changes))] }
+    case 'signers_say':
+      return { kind: 'assertion', relation: 'signers_say', tuple: [a.ask, a.step.number, a.step.hash, bytesToHex(encodeKernelCbor(a.word))] }
     case 'seat_secret':
-      return { kind: 'assertion', relation: 'seat_secret', tuple: [a.commitmentHex, ...(a.once !== undefined ? [a.once] : [])] }
+      return { kind: 'assertion', relation: 'seat_secret', tuple: [a.commitmentHex] }
     case 'display_name':
       return { kind: 'assertion', relation: 'display_name', tuple: [a.displayName ?? ''] }
     case 'domain_lane':
@@ -2086,12 +2102,20 @@ export function partToAssertion(part: FactPart): AuthorityAssertion | null {
       if (!caps.every((c, i) => capabilityProblem(c) === null && (i === 0 || caps[i - 1]! < c!))) return null
       return { relation: 'audience', name, question: { caps: caps as string[], target } }
     }
+    case 'signers_ask': {
+      const changes = t.length === 3 && typeof t[2] === 'string' ? decodedHex(t[2]) : null
+      return !isInt(t[0]) || t[0] < 0 || typeof t[1] !== 'string' || !HEX32.test(t[1]) || !areSignerChanges(changes) ? null : { relation: 'signers_ask', changes, step: { number: t[0], hash: t[1] } }
+    }
+    case 'signers_say': {
+      const word = t.length === 4 && typeof t[3] === 'string' ? decodedHex(t[3]) : null
+      return typeof t[0] !== 'string' || !HEX32.test(t[0]) || !isInt(t[1]) || t[1] < 0 || typeof t[2] !== 'string' || !HEX32.test(t[2]) || !isSignersWord(word) ? null
+        : { relation: 'signers_say', ask: t[0], word, step: { number: t[1], hash: t[2] } }
+    }
     case 'refresh':
       if (t.length > MAX_REFRESH || !t.every((who, i) => isStr(who) && isSomebody(who) && (i === 0 || t[i - 1]! < who))) return null
       return { relation: 'refresh', people: t as string[] }
     case 'seat_secret':
-      if (t.length < 1 || t.length > 2 || typeof t[0] !== 'string' || !HEX32.test(t[0]) || (t.length === 2 && t[1] !== 'closed' && t[1] !== 'lost')) return null
-      return { relation: 'seat_secret', commitmentHex: t[0], ...(t.length === 2 ? { once: t[1] as OnceChange['why'] } : {}) }
+      return t.length === 1 && typeof t[0] === 'string' && HEX32.test(t[0]) ? { relation: 'seat_secret', commitmentHex: t[0] } : null
     case 'display_name':
       if (t.length !== 1 || typeof t[0] !== 'string' || (t[0] !== '' && !validDisplayName(t[0]))) return null
       return { relation: 'display_name', displayName: t[0] === '' ? null : t[0] }
@@ -2633,14 +2657,18 @@ export interface AuthorityRegistersRecord {
   readonly joinGroups: ReadonlyMap<string, readonly string[]>
   /** Accounts that were removed with all their devices (`remove_person`), and when: only somebody's new grant or invite lets them in again. */
   readonly removedPeople: ReadonlyMap<string, number>
-  /** By person, when their key for things done once changed (`onceKeyAt`), in order. */
-  readonly onceChanges: ReadonlyMap<string, readonly OnceChange[]>
   /** Everybody's seat, by person: an account's subject, or that of a key without one (docs/AUTHORITY_MODEL.md §12). */
   readonly seats: ReadonlyMap<string, SeatRegister>
   /** The number of each cohort, by name: a group, an organization, a scope's keyrings, those granted a role directly, a list's. */
   readonly cohorts: ReadonlyMap<string, CohortRegister>
   /** What others may ask of the log, and the answer for each cohort: one for each role, and what `audience` facts declare. */
   readonly audiences: ReadonlyMap<string, AudienceRegister>
+  /** Who signs for the log, by purpose, and whose keys change that (`signers.ts` of `@chronolog/authority`). */
+  readonly signers: Signers
+  readonly signerLists: ReadonlyMap<string, SignerList>
+  readonly signersEnded: ReadonlyMap<string, Readonly<Record<string, readonly string[]>>>
+  readonly signerSteps: ReadonlyMap<string, StepRecord>
+  readonly signersAsks: ReadonlyMap<string, SignersAsk>
   /** The page's governance quorum (`quorum`); none: holders act alone. */
   readonly quorum: QuorumConfig | null
   /** Pending governance proposals by id. */
@@ -3241,6 +3269,7 @@ export function inviteAccountDigest(logId: string, accountId: string): string {
 }
 
 /** Seats, cohorts and audiences that a genesis starts with. */
+const NO_SIGNERS: Signers = { step: { number: 0, hash: '0'.repeat(64), keys: { passkey: false, code: false, half: false } }, former: [], devices: {}, proofs: {}, helpers: null, by: null, waitMs: 0 }
 const FIRST_SEATS = new WeakMap<AuthorityGenesis, Pick<AuthorityRegistersRecord, 'seats' | 'cohorts' | 'audiences'>>()
 
 export class AuthorityRegisters {
@@ -3303,10 +3332,14 @@ export class AuthorityRegisters {
   /** The organization groups each account is in, as the latest join attestation of one of its devices named them. */
   readonly joinGroups: Map<string, readonly string[]>
   readonly removedPeople: Map<string, number>
-  readonly onceChanges: Map<string, readonly OnceChange[]>
   readonly seats: Map<string, SeatRegister>
   readonly cohorts: Map<string, CohortRegister>
   readonly audiences: Map<string, AudienceRegister>
+  signers: Signers = NO_SIGNERS
+  readonly signerLists: Map<string, SignerList>
+  readonly signersEnded: Map<string, Readonly<Record<string, readonly string[]>>>
+  readonly signerSteps: Map<string, StepRecord>
+  readonly signersAsks: Map<string, SignersAsk>
   /** The page's governance quorum (`quorum`); null: holders act alone. */
   quorum: QuorumConfig | null = null
   /** Pending governance proposals by id, oldest first. */
@@ -3376,10 +3409,13 @@ export class AuthorityRegisters {
       this.staleGroups = new LayeredSet()
       this.joinGroups = new LayeredMap()
       this.removedPeople = new LayeredMap()
-      this.onceChanges = new LayeredMap()
       this.seats = new LayeredMap()
       this.cohorts = new LayeredMap()
       this.audiences = new LayeredMap()
+      this.signerLists = new LayeredMap()
+      this.signersEnded = new LayeredMap()
+      this.signerSteps = new LayeredMap()
+      this.signersAsks = new LayeredMap()
       this.proposals = new LayeredMap()
       this.delegations = new LayeredMap()
       this.tracks = new LayeredMap()
@@ -3435,10 +3471,14 @@ export class AuthorityRegisters {
     this.staleGroups = cloneSet(src.staleGroups)
     this.joinGroups = cloneMap(src.joinGroups)
     this.removedPeople = cloneMap(src.removedPeople)
-    this.onceChanges = cloneMap(src.onceChanges)
     this.seats = cloneMap(src.seats)
     this.cohorts = cloneMap(src.cohorts)
     this.audiences = cloneMap(src.audiences)
+    this.signers = src.signers
+    this.signerLists = cloneMap(src.signerLists)
+    this.signersEnded = cloneMap(src.signersEnded)
+    this.signerSteps = cloneMap(src.signerSteps)
+    this.signersAsks = cloneMap(src.signersAsks)
     this.quorum = src.quorum
     this.proposals = cloneMap(src.proposals)
     this.delegations = cloneMap(src.delegations)
@@ -3497,6 +3537,7 @@ export class AuthorityRegisters {
       if (entry !== undefined) r.registry.set(d.finality.verifier, [{ from: GENESIS_POSITION, ...entry }])
     }
     r.authorityRules = [{ from: GENESIS_POSITION, rules: genesis.authorityRules }]
+    seedSigners(r, genesis)
     r.tookGuests = opensGuestWrites(r)
     let first = FIRST_SEATS.get(genesis)
     if (first === undefined) {
@@ -3553,10 +3594,14 @@ export class AuthorityRegisters {
       branchPolicies: this.branchPolicies,
       joinGroups: this.joinGroups,
       removedPeople: this.removedPeople,
-      onceChanges: this.onceChanges,
       seats: this.seats,
       cohorts: this.cohorts,
       audiences: this.audiences,
+      signers: this.signers,
+      signerLists: this.signerLists,
+      signersEnded: this.signersEnded,
+      signerSteps: this.signerSteps,
+      signersAsks: this.signersAsks,
       quorum: this.quorum,
       proposals: this.proposals,
       delegations: this.delegations,
@@ -3611,10 +3656,14 @@ export class AuthorityRegisters {
     for (const v of record.staleGroups) r.staleGroups.add(v)
     for (const [k, v] of record.joinGroups) r.joinGroups.set(k, v)
     for (const [k, v] of record.removedPeople) r.removedPeople.set(k, v)
-    for (const [k, v] of record.onceChanges) r.onceChanges.set(k, v)
     for (const [k, v] of record.seats) r.seats.set(k, v)
     for (const [k, v] of record.cohorts) r.cohorts.set(k, v)
     for (const [k, v] of record.audiences) r.audiences.set(k, v)
+    r.signers = record.signers
+    for (const [k, v] of record.signerLists) r.signerLists.set(k, v)
+    for (const [k, v] of record.signersEnded) r.signersEnded.set(k, v)
+    for (const [k, v] of record.signerSteps) r.signerSteps.set(k, v)
+    for (const [k, v] of record.signersAsks) r.signersAsks.set(k, v)
     r.quorum = record.quorum
     for (const [k, v] of record.proposals) r.proposals.set(k, v)
     for (const [k, v] of record.delegations) r.delegations.set(k, v)
@@ -3877,6 +3926,9 @@ export type AuthorityRejection =
   | 'AUTHORITY_UNAUTHORIZED'
   /** Somebody would have more devices, groups and roles of their own than a seat has room for (`MAX_SLOTS`). */
   | 'AUTHORITY_SEAT_FULL'
+  | SignersRefusal['code']
+  /** Only a step of who signs does this (`signers_ask`). */
+  | 'SIGNERS_BY_STEP'
   /** The device or account is banned (`ban`). */
   | 'AUTHORITY_BANNED'
   | 'AUTHORITY_ATTESTATION_INVALID'
@@ -4345,12 +4397,14 @@ export function applyAuthorityFact(
   if (joinName === null) return reject('AUTHORITY_MALFORMED', 'a join names its device, it does not clear a name')
   // So is its secret, which gives no new one to somebody who has one already
   const joinSecret = (selfAdmission || boundRedemption) && secret?.relation === 'seat_secret' ? secret : undefined
-  if (joinSecret?.once !== undefined) return reject('AUTHORITY_MALFORMED', 'a join changes no key for things done once')
   const ruled = joinSecret !== undefined ? secretless : joinName === undefined ? assertions : named
   if (assertions.length > 1 && assertions.some(a => a.relation === 'propose' || a.relation === 'endorse' || a.relation === 'withdraw_proposal')) {
     return reject('AUTHORITY_MALFORMED', 'a proposal, endorsement or withdrawal stands alone in its fact')
   }
   // What a device that holds nothing yet (a recovering device, a guardian) signs stands alone
+  if (assertions.length > 1 && assertions.some(a => a.relation === 'signers_ask' || a.relation === 'signers_say')) {
+    return reject('AUTHORITY_MALFORMED', 'a word on who signs stands alone in its fact')
+  }
   if (assertions.length > 1 && assertions.some(a => a.relation === 'recovery_request' || a.relation === 'recovery_share')) {
     return reject('AUTHORITY_MALFORMED', 'a recovery request or share stands alone in its fact')
   }
@@ -5585,6 +5639,16 @@ export function applyAuthorityFact(
           if (names.size > MAX_AUDIENCES) return reject('AUTHORITY_MALFORMED', `a page declares at most ${MAX_AUDIENCES} audiences`)
           break
         }
+        case 'signers_ask':
+        case 'signers_say': {
+          const out = applySigners(genesis.logId, next, factId ?? computeFactId(fact), me.slice(4), a, nowMs)
+          if (typeof out === 'string') break
+          if ('code' in out) return reject(out.code, out.reason)
+          const finality = ordersAfter(next, out.orders, out.step, nowMs)
+          if ('code' in finality) return reject(finality.code, finality.reason)
+          for (const [domain, segments] of finality) next.domainFinality.set(domain, segments)
+          break
+        }
         case 'refresh': {
           if (!isJoined(next, author)) return reject('AUTHORITY_UNAUTHORIZED', 'only members write seats anew')
           for (const who of a.people.length > 0 ? a.people.map(holderOf) : [holderOf(me)]) again.add(who)
@@ -5593,12 +5657,6 @@ export function applyAuthorityFact(
         case 'seat_secret': {
           const who = holderOf(me)
           if (!liveDevices(seatSide(next), who).includes(me)) return reject('AUTHORITY_UNAUTHORIZED', 'only a device on the page has a seat')
-          if (a.once !== undefined) {
-            const changes = next.onceChanges.get(who) ?? [], waits = changes.at(-1)?.why === 'closed' && changes.at(-1)!.fromMs > nowMs
-            if (a.once === 'closed' && waits) return reject('AUTHORITY_MALFORMED', 'the last change of this key is not in force yet')
-            // Nobody else has the old one then, so nothing is left to wait for
-            next.onceChanges.set(who, [...(waits ? changes.slice(0, -1) : changes), { why: a.once, fromMs: a.once === 'closed' ? nowMs + ONCE_CLOSES_MS : nowMs }])
-          }
           secrets.set(who, hexToBytes(a.commitmentHex))
           break
         }
@@ -5807,6 +5865,9 @@ export function applyAuthorityFact(
 
   const shared = refinalized || [...enrolled, ...given].some(s => ordersDomain(next, s)) ? orderingKeyRefusal(genesis, regs, next) : null
   if (shared !== null) return shared
+  // A passkey or recovery code that counts for who signs goes by a step only: else a stolen device would take both from the owner at once
+  const gone = (r: AuthorityRegisters, key: string): boolean => { const hex = r.devices.get(`pid:${key}`); return hex !== undefined && (r.revoked.has(hex) || r.banned.has(hex)) }
+  if (Object.keys(next.signers.proofs).some(key => gone(next, key) && !gone(regs, key))) return reject('SIGNERS_BY_STEP', "one of the owner's proofs goes by a step of who signs, and by nothing else")
 
   // Precompute pre-advance `before` queries while `fold.liveLookup` still reflects `regs`.
   const wasGovernable = !governSealed() && governable(before)
@@ -5886,12 +5947,6 @@ export function applyAuthorityFact(
     const request = next.joinRequests.get(author)
     if (request !== undefined) next.joinRequests.set(author, { ...request, commitment: joinSecret.commitmentHex })
     else offered.set(holderOf(me), hexToBytes(joinSecret.commitmentHex))
-  }
-  // Somebody says that all their other devices are lost: then the page has none of them
-  for (const [who, changes] of next.onceChanges) {
-    if (changes !== regs.onceChanges.get(who) && changes.at(-1)!.why === 'lost' && liveDevices(seatSide(next), who).length !== 1) {
-      return refuseAfter('AUTHORITY_MALFORMED', 'a device that says all others are lost removes them in the same fact')
-    }
   }
   // A quorum its approvers cannot reach would lock governance for good. What other logs decide
   // (delegated cuts this fact relays, grants that expired) is never this fact's to refuse: it is
