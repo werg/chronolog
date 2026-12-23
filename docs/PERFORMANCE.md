@@ -205,8 +205,8 @@ memory, one `ObjectLog` per request; "before" is the store of 0.3):
 
 | Page | Reads before | of them one after another | KB | Reads now | one after another | KB |
 |---|---:|---:|---:|---:|---:|---:|
-| 200 notes of 300 bytes | 23 | 11 | 3,867 | 22 | 8 | 3,526 |
-| 2,000 operations | 76 | 61 | 7,449 | 39 | 18 | 4,609 |
+| 200 notes of 300 bytes | 23 | 11 | 3,867 | 18 | 7 | 2,177 |
+| 2,000 operations | 76 | 61 | 7,449 | 36 | 18 | 3,094 |
 
 A service that has the page's packs in memory reads the manifest once per request and nothing else that did
 not change.
