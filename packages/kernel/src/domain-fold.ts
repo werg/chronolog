@@ -838,6 +838,8 @@ export class DomainFoldEngine {
   #boundSince = new SharedMap<number>()
   /** What the caller last brought the bindings to, as it noted it; a copy of this engine stands there too. */
   broughtTo: unknown = undefined
+  /** By name, the last change of a batch program's binding that was tried here, and why that program couldn't take the topics over; null: it did. Whoever starts from a state says it anew. */
+  followed: ReadonlyMap<string, { readonly revision: number; readonly refused: string | null }> = new Map()
   #at = noRows()
   readonly #outcomes = new Map<string, CommandOutcomeRecord>() // `${factId}:${partIdx}` -> outcome
   #under: DomainFoldEngine | null = null // where the outcomes this one lacks are (`#copy`)
@@ -1092,6 +1094,7 @@ export class DomainFoldEngine {
     this.#at = copyRows(rows)
     for (const topic of named) this.#at.topics.add(topic)
     this.broughtTo = undefined
+    this.followed = new Map()
   }
 
   /** Whether this fold took family fact `factId` as an import (`DomainFoldState.imported`). */
@@ -2088,6 +2091,7 @@ export class DomainFoldEngine {
     copy.#at = copyRows(this.#at)
     copy.#boundSince = this.#boundSince.copy()
     copy.broughtTo = this.broughtTo
+    copy.followed = this.followed
     copy.#under = this
     copy.#whole = this.#whole
     copy.#missing = this.#missing

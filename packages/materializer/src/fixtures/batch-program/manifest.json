@@ -6,6 +6,6 @@
     "rust/batch-fixture/src/lib.rs",
     "rust/batch-fixture/src/tree.rs"
   ],
-  "sourceSha256": "1c49f432738ff6b3d0bf4ca2b2c9b984a555a3baf3adb558ca68df0ef003cede",
-  "wasmSha256": "31bfc3fd9e8a4b4a5dbee140413687de59c79b673e1c8035aa3aa65a58c0672b"
+  "sourceSha256": "dae59a307911c7cf431cf73ae17e82c40ddd8ea6690af6987154420270e9ef4a",
+  "wasmSha256": "79de594c21a01aa9bb7eb978a797372f3f314b9066dac185cde3d66ea9e0ad10"
 }

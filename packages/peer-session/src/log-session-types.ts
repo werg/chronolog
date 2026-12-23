@@ -490,9 +490,16 @@ export type AuthorityFactResult =
  */
 export type BindTopicResult = AuthorityFactResult | RebindTopicResult
 
+/**
+ * What the device that binds a batch program finds before it writes anything: the program can't take over what the topics hold now, or it doesn't take what it is
+ * to begin with (or can't run at all). In the log the first would leave the program before in place, and the second a program that begins with nothing.
+ */
+export interface BatchBindRefused { readonly ok: false; readonly code: 'BATCH_PROGRAM_NOT_FOLLOWED' | 'BATCH_GENESIS_REFUSED'; readonly reason: string }
+
 export type RebindTopicResult =
   | { readonly ok: true; readonly submitted: false; readonly programHash: string }
   | { readonly ok: true; readonly submitted: true; readonly programHash: string; readonly factId: string }
+  | BatchBindRefused
   | Extract<AuthorityFactResult, { readonly ok: false }>
 
 export interface LogSessionSnapshot {

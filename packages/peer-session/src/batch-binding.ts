@@ -5,11 +5,11 @@
  * A read of the state that fails is never an outcome. The call ends and gives what was finished before; the parts are fetched and it goes on, or the fold stops
  * there and tries again (`FoldInterruptedError`). The program learns nothing of it.
  */
-import { bytesToHex, hexToBytes, sha256Sync } from '@chronolog/canonical'
+import { bytesToHex, hexToBytes, sha256Sync, templateOf } from '@chronolog/canonical'
 import { FoldInterruptedError, type BatchCommand, type BatchCommandBound, type BatchCommandDone, type BatchDomainProgram, type TopicTree, type TreeMerged, type TreeState } from '@chronolog/kernel'
 import type { StatePart } from '@chronolog/materializer'
 import type * as BatchHostModule from '@chronolog/materializer/batch-program'
-import type { BatchBound, BatchChanges, BatchContext, BatchFact, BatchHost, BatchLimits, BatchPlace, BatchProgram, BatchResult, BatchState, BatchTopic } from '@chronolog/materializer/batch-program'
+import type { BatchAdopted, BatchBefore, BatchBound, BatchChanges, BatchContext, BatchFact, BatchHost, BatchLimits, BatchPlace, BatchProgram, BatchRefused, BatchResult, BatchState, BatchTopic } from '@chronolog/materializer/batch-program'
 import { CasContentInvalidError, CasMissingNodeError, readBlobDag, type CasNode, type ContentAddressedStore } from '@chronolog/records'
 import type { BindRegister } from './datalog-authority.js'
 import { BatchInterfaceUnknownError, type BatchAccess, type BatchBindingConfig, type BatchQuery } from './batch-config.js'
@@ -33,6 +33,9 @@ function configOf(config: unknown): { readonly program: Uint8Array; readonly lim
 /** The state of a topic by its name; undefined where there is none. */
 export type StateOf = (topic: string) => TopicTree | undefined | Promise<TopicTree | undefined>
 
+/** What a program begins with, by topic. */
+export type FirstStates = readonly (readonly [string, TreeState])[]
+
 type Host = typeof BatchHostModule
 /** The host of batch programs. Who runs none never loads it. */
 const batchHost = (): Promise<Host> => import('@chronolog/materializer/batch-program')
@@ -43,6 +46,15 @@ const MODULE = /^cas:sha256-([0-9a-f]{64})$/u
 const BOUNDS_KEPT = 4_096
 /** How often a call may find parts that are wrong before the device gives up for now. */
 const WRONG_PARTS = 16
+
+/** A large ledger is converted in many steps: whoever uses the page meanwhile gets a turn. */
+const PAUSE_AFTER_MS = 12
+let pausedAt = performance.now()
+async function pause(): Promise<void> {
+  if (performance.now() - pausedAt < PAUSE_AFTER_MS) return
+  await new Promise(resolve => { setTimeout(resolve, 0) })
+  pausedAt = performance.now()
+}
 
 const bare = (state: TreeState | null): BatchState | null => state as BatchState | null
 
@@ -128,7 +140,9 @@ export class BatchBinding implements BatchDomainProgram {
   readonly #modules: BatchModules
   #ready: Ready | null | undefined
   #readying: Promise<void> | null = null
-  #first: Promise<readonly (readonly [string, TreeState])[]> | null = null
+  readonly #first = new Map<unknown, Promise<FirstStates | BatchRefused>>()
+  /** What it made of topics of another program, as long as somebody has it: each fold of this device that comes to the change needs the same. */
+  readonly #adopted = new Map<string, WeakRef<TreeState>>()
   readonly #bounds = new Map<string, BatchBound | null>()
 
   constructor(binding: BindRegister, of: { readonly logId: string; readonly modules: BatchModules }) {
@@ -157,14 +171,16 @@ export class BatchBinding implements BatchDomainProgram {
     return this.#ready
   }
 
-  /** The states it begins with, by topic: none if it doesn't take what it is to begin with. */
-  first(): Promise<readonly (readonly [string, TreeState])[]> {
-    this.#first ??= (async () => {
+  /** The states it begins with, by topic. Refused: it can't run, doesn't take `initialState`, or begins with topics that it isn't bound to. */
+  first(initialState: unknown): Promise<FirstStates | BatchRefused> {
+    const known = this.#first.get(initialState)
+    if (known !== undefined) return known
+    const first = (async (): Promise<FirstStates | BatchRefused> => {
       await this.ready()
-      const ready = this.#now(), genesis = MODULE.exec(typeof this.binding.initialState === 'string' ? this.binding.initialState : '')?.[1]
-      if (ready === null || genesis === undefined) return []
-      const bytes = await this.#modules.blob(genesis)
-      if (bytes === null) return []
+      const ready = this.#now(), genesis = MODULE.exec(typeof initialState === 'string' ? initialState : '')?.[1]
+      if (ready === null) return { refused: 'module' }
+      const bytes = genesis === undefined ? null : await this.#modules.blob(genesis)
+      if (bytes === null) return { refused: 'initialState' }
       const { host: { BatchProgramError, BatchFaultError }, program, context } = ready
       const started = await this.#call(ready, call => {
         try { return program.start(context, bytes, call) } catch (error) {
@@ -172,12 +188,62 @@ export class BatchBinding implements BatchDomainProgram {
           throw error
         }
       })
-      if ('refused' in started) return []
+      if ('refused' in started) return started
+      const strange = started.topics.find(({ name }) => ![name, templateOf(name)].some(t => this.binding.topics.includes(t ?? '')))
+      if (strange !== undefined) return { refused: `topics:${strange.name}` }
       const state = this.#access.topics(this.#domain).made(started.nodes)
       return started.topics.map(({ name, state: made }) => [name, state(made)] as const)
     })()
-    this.#first.catch(() => { this.#first = null })
-    return this.#first
+    this.#first.set(initialState, first)
+    first.catch(() => { this.#first.delete(initialState) })
+    return first
+  }
+
+  // ---- going on from another program (topic-tree-adopt.ts) ----
+
+  #before({ module, config }: BindRegister): BatchBefore | null {
+    const of = MODULE.exec(module)?.[1], was = configOf(config)
+    return of === undefined || was === null ? null : { module: of, config: was.program }
+  }
+
+  /** Whether it can go on from what `binding` bound: with its topics as they are, or once `adopt` has converted each. */
+  async follows(binding: BindRegister): Promise<'same' | 'converts' | BatchRefused> {
+    await this.ready()
+    const ready = this.#now(), before = this.#before(binding)
+    if (ready === null || before === null) return { refused: 'module' }
+    try { return ready.program.follows(ready.context, before) } catch (error) { throw this.#fault(error) }
+  }
+
+  /** The state of `topic` as this program keeps it. */
+  async adopt(binding: BindRegister, topic: string, from: TreeState): Promise<{ readonly state: TreeState | null } | BatchRefused> {
+    const ready = this.#now()!, before = this.#before(binding)!, key = `${binding.programHash} ${bytesToHex(from.root)} ${topic}`, known = this.#adopted.get(key)?.deref()
+    if (known !== undefined) return { state: known }
+    const topics = this.#access.topics(this.#domain)
+    let so: BatchAdopted | undefined, state: TreeState | null
+    do {
+      const step: BatchAdopted | BatchRefused = await this.#call(ready, call => ready.program.adopt(ready.context, before, { name: topic, state: bare(from) }, call, so))
+      if ('refused' in step) return step
+      state = step.state === null ? null : topics.made(step.nodes)(step.state)
+      // Its state keeps the nodes of this step for the next one
+      so = { ...step, state: bare(state) }
+      await pause()
+    } while (so.next !== undefined)
+    if (state !== null) this.#adopted.set(key, new WeakRef(state))
+    return { state }
+  }
+
+  /** Why it has no bound for `payload` if that is a fault of the program, for whoever writes one; null if the fact would only need too much. */
+  faultOf(payload: Uint8Array): string | null {
+    const ready = this.#now()
+    let fault: string | null = null
+    try {
+      ready?.program.bound(ready.context, [{ payload, seal: NOTHING }], (reason, detail) => { if (reason !== 'work' && reason !== 'memory') fault = `${reason}: ${detail}` })
+    } catch (error) {
+      if (!(error instanceof ready!.host.BatchFaultError)) throw error
+      // Its config is none it takes: nobody's payload has a bound
+      if (error.reason !== 'config') fault = error.message
+    }
+    return fault
   }
 
   // ---- as the fold runs it ----

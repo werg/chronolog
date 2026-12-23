@@ -55,7 +55,9 @@ await session.query('bank', 'account/*', { name: 'ledger/read/1', ask })        
 
 | Call of `LogSession` | What it gives |
 |---|---|
-| `boundOf` | The topics a payload uses, and its fuel. `null`: it would be refused with `program:work_limit` |
+| `bindTopic`, `rebindTopic` | Tries it first on this device: `BATCH_GENESIS_REFUSED` if the program doesn't take what it is to begin with, `BATCH_PROGRAM_NOT_FOLLOWED` if it can't take the topics over. Then nothing is written |
+| `refusedPrograms` | The bindings in the log whose program couldn't take over, why, and which program goes on instead |
+| `boundOf` | The topics a payload uses, and its fuel. `null`: it would be refused with `program:work_limit`. `BATCH_PROGRAM_FAULT`: the module broke the interface, and says how |
 | `query`, `queryFinal`, `queryAtSnapshot` | The program's answer in bytes. `BATCH_INTERFACE_UNKNOWN` if it doesn't offer that interface, with those that it offers |
 | `batchTopics` | The names of the topics that have something in them |
 | `changes` | What differs between two snapshots or two states that `finalState` gave, topic by topic. From `null` it is everything. `BATCH_CHANGES_OTHER_PROGRAM`: begin again from `null` |
@@ -126,6 +128,11 @@ caller calls again with that.
 - **It can be done in advance.** The result depends on the topic, its name and the two configs, and on nothing else. As long as the topic's root is the
   same, so is the result. Whoever finds the result missing makes it then.
 - **All or none.** If the program refuses one topic, the program before it goes on for all.
+- **A log tries each change once**, at its place in the order, one after the other. A program that comes third follows the second, also on a device that hears
+  of both at once: so the binding lists what was bound before (`earlier`). A refused program isn't tried again. If the topics would let it later, bind it again.
+- **What a program couldn't put in** (`waiting`) is given to the next one's `merge`, as the last one wrote it, after the conversion.
+- **A program that never began** leaves nothing to go on from: it can't run, or didn't take what it was to begin with. The next one begins afresh.
+- **Between a batch program and a module of JavaScript** no topic can go over: one keeps trees and the other values.
 - **`program:failed`** means that the module itself failed: it trapped, did not end, broke the interface or does not take the config. All devices see that
   alike, so it is a refusal. What this device lacks, or fails at, is thrown and tried again.
 

@@ -98,7 +98,7 @@ import {
 } from './domain-records.js'
 import { REQUEST_FRESHNESS_MS } from './log-session-wire-limits.js'
 import { checkInlineProgram, PROGRAM_INLINE_MAX_BYTES } from './program-bodies.js'
-import { DEFAULT_INTERPRETER, REGISTRY_NAME, registryEntryAt, SEQUENCE_REGISTRY, sequenceProfile, STANDARD_REGISTRY, type RegistryKind, type RegistrySegment } from './program-registry.js'
+import { BATCH_INTERPRETER_REF, DEFAULT_INTERPRETER, REGISTRY_NAME, registryEntryAt, SEQUENCE_REGISTRY, sequenceProfile, STANDARD_REGISTRY, type RegistryKind, type RegistrySegment } from './program-registry.js'
 import { isSequencePolicy, SEQUENCE_KINDS, sequenceMembers } from './settled-sequence.js'
 import { isListed, listedKeys, memberFacts, nextMembers, personOf, type MemberRegisters, type Members } from './authority-members.js'
 import { applySigners, ordersAfter, seedSigners, type GenesisSigners, type SignersAssertion } from './authority-signers.js'
@@ -182,6 +182,18 @@ export interface BindRegister {
   readonly boundMs: readonly number[]
   /** When they got this program or initial state (the author time of their `bind`, or of the last change). */
   readonly sinceMs: number
+  /**
+   * Where this or an earlier program is a batch program: what was bound before, in order. A program takes over the state of the one before it, or is refused and
+   * that one goes on, so whoever comes later has to go through all of them.
+   */
+  readonly earlier?: readonly BindRegister[]
+}
+
+/** `BindRegister.earlier` of what replaces `bound`. */
+export function earlierBindings(bound: BindRegister, interpreterRef: string): { readonly earlier?: readonly BindRegister[] } {
+  if (bound.earlier === undefined && bound.interpreterRef !== BATCH_INTERPRETER_REF && interpreterRef !== BATCH_INTERPRETER_REF) return {}
+  const { earlier = [], ...last } = bound
+  return { earlier: [...earlier, last] }
 }
 
 const sameNames = (a: readonly string[], b: readonly string[]): boolean => a.length === b.length && a.every((name, i) => name === b[i])
@@ -4451,7 +4463,7 @@ function installTrackedEntry(regs: AuthorityRegisters, tr: TrackRegister, name: 
       imports: Object.hasOwn(bound.imports, spec) ? { ...bound.imports, [spec]: ref } : bound.imports,
     }
     const programHash = bindingProgramHash(updated)
-    if (programHash !== bound.programHash) regs.bindings.set(bound.topics[0]!, { ...updated, programHash, revision: bound.revision + 1, sinceMs: now })
+    if (programHash !== bound.programHash) regs.bindings.set(bound.topics[0]!, { ...updated, programHash, revision: bound.revision + 1, sinceMs: now, ...earlierBindings(bound, bound.interpreterRef) })
   }
   return true
 }
@@ -5481,6 +5493,7 @@ export function applyAuthorityFact(
             revision: bound.revision + 1,
             boundMs: a.topics.map(t => bound.boundMs[bound.topics.indexOf(t)] ?? nowMs),
             sinceMs: nowMs,
+            ...earlierBindings(bound, interpreterRef),
           })
           // Local override auto-detaches these topics from any release track with `detachOnLocalOverride: true`.
           for (const [trackId, tr] of next.tracks) {

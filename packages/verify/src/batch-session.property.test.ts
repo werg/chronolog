@@ -3,10 +3,10 @@
 import { readFileSync } from 'node:fs'
 import { bytesToHex, encodeCanonicalCbor, hexToBytes, utf8 } from '@chronolog/canonical'
 import { judgeMessage } from '../../materializer/src/batch-messages.js'
-import { config, fact, genesis as rows, get, give, judged, many, pay, put } from '../../materializer/src/batch-program.test-support.js'
+import { bad, config, del, fact, genesis as rows, get, give, judged, many, pay, put, set } from '../../materializer/src/batch-program.test-support.js'
 import { QuickJsSandbox } from '@chronolog/materializer'
 import {
-  admitAs, batchConfig, buildLogGenesis, createLog, createLogIdentity, LogApplicationSession, LogService, LogSession, notaryPolicy, putGenesis, reconcilePeerSessions, stateRootOf, type DomainLogGenesis, type LogPrincipalIdentity, type LogSessionSnapshot, type StateRef,
+  admitAs, batchConfig, buildLogGenesis, createLog, createLogIdentity, LogApplicationSession, LogService, LogSession, notaryPolicy, putGenesis, reconcilePeerSessions, stateRootOf, type BatchChanges, type DomainLogGenesis, type LogPrincipalIdentity, type LogSessionSnapshot, type StateRef,
 } from '@chronolog/peer-session'
 import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
 import { check } from '../../state-tree/src/index.js'
@@ -64,6 +64,34 @@ const send = async (s: LogSession, input: Uint8Array, authorTimeMs?: number) => 
 }
 const balance = async (s: LogSession, name: string): Promise<number> => amountOf(await s.query(DOMAIN, 't0', { name: READ, ask: utf8(name) }) as Uint8Array)
 
+/** The next version of the tests' program: it takes over from these modules, with the state as it is or after converting it. `cured`: it can add to `poison`. */
+async function nextVersion(converts: string | null, same: string | null = null, cured = false): Promise<string> {
+  const bytes = WASM.slice(), at = bytes.findIndex((_, i) => bytes[i] === 0x11 && bytes.subarray(i, i + 32).every(b => b === 0x11) && bytes.subarray(i + 32, i + 64).every(b => b === 0x22))
+  const hash = (module: string | null) => module === null ? new Uint8Array(32) : hexToBytes(module.slice('cas:sha256-'.length))
+  bytes.set([...hash(same), ...hash(converts)], at)
+  // The name of the row that breaks it when something is added
+  const poison = utf8('poison'), name = bytes.findIndex((_, i) => poison.every((b, j) => bytes[i + j] === b))
+  expect([at, name].every(i => i > 0)).toBe(true)
+  if (cured) bytes.set(utf8('cured!'), name)
+  return `cas:sha256-${await cas.put(bytes, [], 'public')}`
+}
+const program = (module: string, own: Uint8Array = config({ split: BigInt(TOPICS.length) })) => ({ topic: TOPICS, interpreter: 'batch', module, config: batchConfig(own) })
+/** Binds it although this device sees that it can't follow, or can't begin, as somebody could who doesn't look. */
+async function bindAnyway(s: LogSession, { topic: topics, ...rest }: ReturnType<typeof program> & { readonly initialState?: string }): Promise<void> {
+  const bound = s.bindings().find(b => b.topics.includes('t0')), own = { topics, exportName: 'default', imports: {}, builtins: {}, ...rest }
+  expect(await s.submitAuthority([bound === undefined ? { relation: 'bind', domain: DOMAIN, initialState: null, ...own }
+    : { relation: 'rebind', ...own, from: { programHash: bound.programHash, revision: bound.revision } }])).toMatchObject({ ok: true })
+}
+/** A device that has just heard of all that `s` holds. */
+async function coldCopy(s: LogSession, open: (identity: LogPrincipalIdentity) => LogSession): Promise<LogSession> {
+  const cold = open(createLogIdentity())
+  await cold.ingestPeerFacts(AUTHORITY, s.heldFacts(AUTHORITY)!)
+  await cold.ingestAnchors(s.anchorStatements(AUTHORITY))
+  await cold.ingestPeerFacts(DOMAIN, s.heldFacts(DOMAIN)!)
+  await cold.ingestAnchors(s.anchorStatements(DOMAIN))
+  return cold
+}
+
 describe('a session with a batch program', () => {
   it('folds a payment, answers what is asked, and tells what changed', async () => {
     const { a, clock } = await setUp()
@@ -79,6 +107,8 @@ describe('a session with a batch program', () => {
     expect(amountOf(await a.queryAtSnapshot(after, DOMAIN, 't0', ask) as Uint8Array)).toBe(965)
     expect(a.requestOf(DOMAIN, factId)).toMatch(/^[0-9a-f]{64}$/u)
     expect(await a.batchTopics(DOMAIN, 't0')).toEqual(['t0'])
+    // A program that breaks the interface: whoever writes hears of it at once
+    await expect(a.boundOf(DOMAIN, 't0', bad('bound', 'garbage'))).rejects.toThrow('BATCH_PROGRAM_FAULT: message')
     await expect(a.query(DOMAIN, 't0', { name: 'none/1', ask: utf8('p1') })).rejects.toMatchObject({ code: 'BATCH_INTERFACE_UNKNOWN', asked: 'none/1', offers: expect.arrayContaining([READ]) })
     await a.close()
   })
@@ -136,10 +166,14 @@ describe('a session with a batch program', () => {
     const log = await createLog(host, {
       creator: owner, finality: notaryPolicy(identity.publicKeyHex, { slackMs: SLACK, intervalMs: 0 }), domains: [{ domain: DOMAIN, isDefaultDomain: true, topics: TOPICS }],
     })
-    const setup = new LogSession({ logId: log.logId, identity: owner, host, domains: log.domains, modules: { cas, sandbox }, now })
-    await setup.bootFromHost()
-    expect((await setup.bindTopic({ domain: DOMAIN, topic: TOPICS, module: `cas:sha256-${await cas.put(WASM, [], 'public')}`, ...await bindingOf(Array.from({ length: 500 }, (_, i) => `p${i}`)) })).ok).toBe(true)
-    await setup.close()
+    const binding = async (bind: (s: LogSession) => Promise<unknown>) => {
+      const s = new LogSession({ logId: log.logId, identity: owner, host, domains: log.domains, modules: { cas, sandbox }, now })
+      await s.bootFromHost()
+      await bind(s)
+      await s.close()
+    }
+    const module = `cas:sha256-${await cas.put(WASM, [], 'public')}`
+    await binding(async s => { expect(await s.bindTopic({ domain: DOMAIN, topic: TOPICS, module, ...await bindingOf(Array.from({ length: 500 }, (_, i) => `p${i}`)) })).toMatchObject({ ok: true }) })
     const apps: LogApplicationSession[] = []
     const open = async (trust: 'admins' | 'none', who = createLogIdentity(), store = new MemoryBytesStore()) => {
       const app = await LogApplicationSession.open({ genesis: log, identity: who, host, store, syncIntervalMs: 0, now, checkpoints: { trust, publishEvery: 0 } })
@@ -166,8 +200,31 @@ describe('a session with a batch program', () => {
         expect([await balance(app.session, 'p0'), await balance(app.session, 'p1')]).toEqual([822, 1_101])
       }
       for (const app of [cold, replayed]) await same(app)
+      const since = cold.session.checkpointBaseOf(DOMAIN)!.throughMs
       await cold.close()
-      await same(await open('admins', reader, store))
+      const reopened = await open('admins', reader, store)
+      await same(reopened)
+      // A change after the last fact, then a checkpoint: it says what became of the change, whether the program took over or not
+      const two = await nextVersion(module), three = await nextVersion(two)
+      for (const [next, refused] of [[two, 0], [three, 1]] as const) {
+        if (refused === 1) await say(set(utf8('no'), utf8('x')))
+        await settle()
+        await binding(async s => { await s.publishContent([next.slice('cas:sha256-'.length)]); await bindAnyway(s, program(next)) })
+        await settle()
+        expect(await publisher.publishCheckpoint(DOMAIN)).toBeTruthy()
+        // Without that row it could, but it was tried already
+        if (refused === 1) await say(del(utf8('no')))
+        await say(pay('p0', 'p1', 1))
+        await settle()
+        await reopened.sync()
+        const fromCheckpoint = await open('admins'), fromStart = await open('none')
+        expect(fromCheckpoint.session.checkpointBaseOf(DOMAIN)!.throughMs).toBeGreaterThan(since)
+        for (const app of [publisher, reopened, fromCheckpoint, fromStart]) {
+          expect(app.session.refusedPrograms(DOMAIN)).toHaveLength(refused)
+          expect(stateRootOf(app.session.getEngine(DOMAIN))).toBe(stateRootOf(publisher.session.getEngine(DOMAIN)))
+          expect((await app.session.finalState(DOMAIN)).binding.module).toBe(two)
+        }
+      }
     } finally { for (const app of apps) await app.close().catch(() => undefined) }
   }, 120_000)
 
@@ -221,6 +278,30 @@ describe('a session with a batch program', () => {
     await a.close()
   })
 
+  it('gives a fact that waited its verdict and its outcome, although its log has gone on to another program meanwhile', async () => {
+    const { a, clock, open, module } = await setUp(), hash = module.slice('cas:sha256-'.length), w = open(writer)
+    await reconcilePeerSessions(a, w)
+    const home = (await a.boundOf(DOMAIN, 't0', get(utf8('p1'))))!.topics[0]!.name, place = { log: hexToBytes(a.logId), domain: DOMAIN, creator: owner.publicKey }
+    const inner = judgeMessage(hash, { config: config(), place }, { topics: [], fact: fact(1, utf8('x')), evidence: encodeCanonicalCbor([]) })
+    // One dated before the change and one after it, and the log hears of both later. They ask the module that ran when they were written
+    const asks = async () => (await w.authorCommand({ domain: DOMAIN, topic: home, command: 'entry', content: [hash], input: judged(hexToBytes(hash), inner, 'p1') })).factId
+    clock.t += 10
+    const early = await asks()
+    clock.t += 10
+    expect(await a.rebindTopic(program(await nextVersion(module)))).toMatchObject({ ok: true })
+    clock.t += 10
+    const late = await asks()
+    await send(w, pay('p1', 'p2', 30))
+    await reconcilePeerSessions(a, w)
+    const cold = await coldCopy(a, open)
+    const all = [a, w, cold], root = stateRootOf(a.getEngine(DOMAIN))
+    for (const s of all) {
+      expect(s.provisionalCommands(DOMAIN).filter(c => [early, late].includes(c.factId)).map(c => c.parts[0]!.reason ?? 'accepted')).toEqual(['accepted', 'accepted'])
+      expect([await balance(s, 'p1'), stateRootOf(s.getEngine(DOMAIN))]).toEqual([970, root])
+    }
+    for (const s of all) await s.close()
+  })
+
   it.each([
     ['its module is none', async () => ({ module: `cas:sha256-${await cas.put(utf8('export default {}'), [], 'public')}` })],
     ['it takes no such config', async () => ({ config: { program: 'zz', limits: {} } })],
@@ -229,7 +310,9 @@ describe('a session with a batch program', () => {
     const { clock, open, module, facts } = await setUp(PEOPLE, undefined, false), s = open(owner)
     await s.ingestPeerFacts(AUTHORITY, facts)
     clock.t += 1
-    expect((await s.bindTopic({ domain: DOMAIN, topic: TOPICS, module, ...await bindingOf(PEOPLE), ...await wrong() })).ok).toBe(true)
+    const binding = { topic: TOPICS, module, ...await bindingOf(PEOPLE), ...await wrong() }
+    expect(await s.bindTopic({ domain: DOMAIN, ...binding })).toMatchObject({ ok: false, code: 'BATCH_GENESIS_REFUSED' })
+    await bindAnyway(s, binding as ReturnType<typeof program>)
     expect(await s.boundOf(DOMAIN, 't0', pay('p1', 'p2', 1))).toBeNull()
     const { factId } = await s.authorCommand({ domain: DOMAIN, topic: 't0', command: 'entry', input: pay('p1', 'p2', 1) }).catch((e: unknown) => ({ factId: String(e) }))
     expect(s.interruptedFolds.size).toBe(0)
@@ -237,11 +320,100 @@ describe('a session with a batch program', () => {
     await s.close()
   })
 
+  it('goes on with the next program from the state of the last, on every device alike', async () => {
+    const { a, clock, open, module } = await setUp(), roots: string[] = []
+    clock.t += 10
+    await send(a, pay('p1', 'p2', 30))
+    const before = a.captureSnapshot(), two = await nextVersion(module), three = await nextVersion(two), four = await nextVersion(null, three)
+    // Nobody writes between the second and the third: one that comes later goes through both all the same, since the third follows no other
+    for (const next of [two, three, four]) {
+      clock.t += 10
+      expect(await a.rebindTopic(program(next))).toMatchObject({ ok: true, submitted: true })
+      expect(a.refusedPrograms(DOMAIN)).toEqual([])
+      expect([await balance(a, 'p1'), await balance(a, 'p2')]).toEqual([970, 1_030])
+      const cold = await coldCopy(a, open)
+      roots.push(stateRootOf(a.getEngine(DOMAIN)))
+      expect(stateRootOf(cold.getEngine(DOMAIN))).toBe(roots.at(-1))
+      await cold.close()
+    }
+    expect(new Set(roots).size).toBe(3)
+    await expect(a.changes(DOMAIN, 't0', 'fixture/rows/1', before, a.captureSnapshot(), () => undefined)).rejects.toThrow('BATCH_CHANGES_OTHER_PROGRAM')
+    clock.t += 10
+    await send(a, give('p1', 'p3', 5))
+    expect([await balance(a, 'p1'), await balance(a, 'p3')]).toEqual([965, 1_005])
+    const cold = await coldCopy(a, open)
+    expect(stateRootOf(cold.getEngine(DOMAIN))).toBe(stateRootOf(a.getEngine(DOMAIN)))
+    await cold.close()
+    await a.close()
+  })
+
+  it('stays with the program it has where the next one can not follow, and tries that once', async () => {
+    const { a, clock, open, module } = await setUp(), stranger = await nextVersion(null), two = await nextVersion(module)
+    clock.t += 10
+    // The program of the tests converts no topic with this row
+    await send(a, set(utf8('no'), utf8('x')))
+    const root = stateRootOf(a.getEngine(DOMAIN))
+    for (const [next, reason] of [[stranger, 'module'], [two, 'row']] as const) {
+      expect(await a.rebindTopic(program(next))).toMatchObject({ ok: false, code: 'BATCH_PROGRAM_NOT_FOLLOWED', reason: expect.stringContaining(reason) })
+      clock.t += 10
+      await bindAnyway(a, program(next))
+      expect(a.refusedPrograms(DOMAIN)).toMatchObject([{ binding: { module: next }, reason }])
+      expect(await balance(a, 'p1')).toBe(1_000)
+    }
+    clock.t += 10
+    await send(a, pay('p1', 'p2', 30))
+    // Now it could, but its turn is over
+    expect(await balance(a, 'p1')).toBe(970)
+    const cold = await coldCopy(a, open)
+    expect(cold.refusedPrograms(DOMAIN)).toMatchObject([{ reason: 'row' }])
+    expect(stateRootOf(cold.getEngine(DOMAIN))).toBe(stateRootOf(a.getEngine(DOMAIN)))
+    expect(stateRootOf(cold.getEngine(DOMAIN))).not.toBe(root)
+    // One in JavaScript keeps no trees
+    expect(await a.rebindTopic({ topic: TOPICS, module: `cas:sha256-${await cas.put(utf8('export default {}'), [], 'public')}` })).toMatchObject({ ok: false, code: 'BATCH_PROGRAM_NOT_FOLLOWED' })
+    for (const s of [a, cold]) await s.close()
+  })
+
+  it('gives what the last program could not put in to the next one', async () => {
+    const { a, clock, open, module } = await setUp()
+    clock.t += 10
+    await send(a, give('p1', 'poison', 5))
+    clock.t += 10
+    expect(await a.rebindTopic(program(await nextVersion(module)))).toMatchObject({ ok: true })
+    expect([await balance(a, 'p1'), await balance(a, 'poison')]).toEqual([995, 0])
+    clock.t += 10
+    expect(await a.rebindTopic(program(await nextVersion(a.bindings()[0]!.module, null, true)))).toMatchObject({ ok: true })
+    const cold = await coldCopy(a, open)
+    for (const s of [a, cold]) expect([await balance(s, 'p1'), await balance(s, 'poison'), stateRootOf(s.getEngine(DOMAIN))]).toEqual([995, 5, stateRootOf(a.getEngine(DOMAIN))])
+    for (const s of [a, cold]) await s.close()
+  })
+
+  it('begins afresh where the program before never began', async () => {
+    const { a, clock, open, module } = await setUp(PEOPLE, undefined, false), { initialState, ...rest } = await bindingOf(PEOPLE)
+    const wrong = { topic: TOPICS, module, ...rest, initialState: `cas:sha256-${await cas.put(utf8('nothing it knows'), [], 'public')}` }
+    expect(await a.bindTopic({ domain: DOMAIN, ...wrong })).toMatchObject({ ok: false, code: 'BATCH_GENESIS_REFUSED' })
+    expect(await a.bindTopics([{ domain: DOMAIN, ...wrong }])).toMatchObject([{ ok: false, code: 'BATCH_GENESIS_REFUSED' }])
+    expect(a.bindings()).toEqual([])
+    await bindAnyway(a, wrong)
+    clock.t += 10
+    expect(await balance(a, 'p1')).toBe(0)
+    // The same program, with what it was meant to begin with
+    expect(await a.rebindTopic({ ...program(module), initialState })).toMatchObject({ ok: true, submitted: true })
+    expect(await balance(a, 'p1')).toBe(1_000)
+    clock.t += 10
+    // Once it has begun, that is never looked at again
+    expect(await a.rebindTopic({ ...program(module), initialState: (await bindingOf(['p1', 'x'])).initialState })).toMatchObject({ ok: true })
+    clock.t += 10
+    await send(a, pay('p1', 'p2', 30))
+    const cold = await coldCopy(a, open)
+    for (const s of [a, cold]) expect([await balance(s, 'p1'), await balance(s, 'x')]).toEqual([970, 0])
+    for (const s of [a, cold]) await s.close()
+  })
+
   it('has the state of one that folds from the start, whatever came late, in however many folds', async () => {
-    const did = { late: 0, refused: 0, final: 0, changed: 0, checkpoints: 0 }
+    const did = { late: 0, refused: 0, final: 0, changed: 0, checkpoints: 0, rebound: 0, left: 0 }
     for (let seed = 1; seed <= 6; seed++) {
       const random = generator(seed), pick = <T>(of: readonly T[]): T => of[random(of.length)]!
-      const { a, clock, open } = await setUp(), w = open(writer), r = open(createLogIdentity()), all = [a, w, r]
+      const { a, clock, open, module } = await setUp(), versions = [module], w = open(writer), r = open(createLogIdentity()), all = [a, w, r]
       const gossip = async (...sessions: LogSession[]) => {
         for (let i = 0; i < sessions.length; i++) for (let j = i + 1; j < sessions.length; j++) await reconcilePeerSessions(sessions[i]!, sessions[j]!)
       }
@@ -250,6 +422,14 @@ describe('a session with a batch program', () => {
       const kept = all.map(() => ({ rows: new Map<string, string>(), at: null as LogSessionSnapshot | null }))
       for (let step = 0; step < 40; step++) {
         clock.t += 5 + random(40)
+        // Some follow only the last version, some the one before, and some come to a row they can't convert that this device hadn't heard of
+        if (random(6) === 0) {
+          const [last, older] = [versions.at(-1)!, versions.at(-2) ?? null], next = random(4) === 0 ? await nextVersion(older) : await nextVersion(last, older)
+          await bindAnyway(a, program(next))
+          versions.push(next)
+          did.rebound++
+        }
+        if (random(25) === 0) await send(w, set(utf8(pick(['no', 'yes'])), utf8('x')))
         const [from, to] = [pick(PEOPLE), pick(PEOPLE)], kind = random(10), late = random(3) === 0
         const input = kind < 4 ? give(from, to, 1 + random(400)) : kind < 7 ? pay(from, to, 1 + random(400)) : kind === 7 ? many(from, 1 + random(20)) : kind === 8 ? put(from, to) : get(utf8(from))
         const at = Math.max(clock.t - random(SLACK * 0.8), 1_000_010)
@@ -261,14 +441,11 @@ describe('a session with a batch program', () => {
         await follow(all[follower]!, kept[follower]!)
         if (step % 8 !== 7) continue
         for (const [i, s] of all.entries()) {
-          const cold = open(createLogIdentity())
-          await cold.ingestPeerFacts(AUTHORITY, s.heldFacts(AUTHORITY)!)
-          await cold.ingestAnchors(s.anchorStatements(AUTHORITY))
-          await cold.ingestPeerFacts(DOMAIN, s.heldFacts(DOMAIN)!)
-          await cold.ingestAnchors(s.anchorStatements(DOMAIN))
+          const cold = await coldCopy(s, open)
           const now = await seen(s)
           expect(now, `seed ${seed}, step ${step}, device ${i}`).toEqual(await seen(cold))
           did.final += now.final.length
+          did.left += s.refusedPrograms(DOMAIN).length
           if (now.checkpoint !== null) did.checkpoints++
           await follow(s, kept[i]!)
           const afresh = { rows: new Map<string, string>(), at: null }
@@ -281,6 +458,8 @@ describe('a session with a batch program', () => {
       for (const s of all) await s.close()
     }
     expect(did.late).toBeGreaterThan(20)
+    expect(did.rebound).toBeGreaterThan(20)
+    expect(did.left).toBeGreaterThan(5)
     expect(did.final).toBeGreaterThan(300)
     expect(did.checkpoints).toBeGreaterThan(20)
     expect(did.changed).toBeGreaterThan(500)
@@ -294,14 +473,20 @@ const generator = (seed: number) => (below: number): number => {
 const sorted = (rows: ReadonlyMap<string, string>) => [...rows].sort(([a], [b]) => a < b ? -1 : 1)
 async function follow(s: LogSession, kept: { readonly rows: Map<string, string>; at: LogSessionSnapshot | null }): Promise<void> {
   const to = s.captureSnapshot()
-  await s.changes(DOMAIN, 't0', 'fixture/rows/1', kept.at, to, (topic, part) => {
+  const take = (topic: string, part: BatchChanges): void => {
     for (const table of part.emptied) for (const name of [...kept.rows.keys()]) if (name.startsWith(`${topic} ${table} `)) kept.rows.delete(name)
     for (const { table, key, value } of part.rows) {
       const name = `${topic} ${table} ${bytesToHex(key)}`
       if (value === undefined) kept.rows.delete(name)
       else kept.rows.set(name, bytesToHex(value))
     }
-  })
+  }
+  try { await s.changes(DOMAIN, 't0', 'fixture/rows/1', kept.at, to, take) } catch (error) {
+    // The next version may write its rows another way: who follows them begins again
+    if ((error as Error).message !== 'BATCH_CHANGES_OTHER_PROGRAM') throw error
+    kept.rows.clear()
+    await s.changes(DOMAIN, 't0', 'fixture/rows/1', null, to, take)
+  }
   kept.at = to
 }
 /** All that has to be the same on two devices that hold the same. */

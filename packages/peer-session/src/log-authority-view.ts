@@ -522,7 +522,7 @@ export class LogAuthorityView {
    */
   bindingOfProgram(domain: string, programHash: string): BindRegister | undefined {
     const find = (registers: AuthorityRegisters) => {
-      for (const b of registers.bindings.values()) if (b.domain === domain && b.programHash === programHash) return b
+      for (const bound of registers.bindings.values()) for (const b of [bound, ...bound.earlier ?? []]) if (b.domain === domain && b.programHash === programHash) return b
       return undefined
     }
     const latest = find(this.#latestRegisters())

@@ -144,6 +144,15 @@ fn op(payload: &[u8]) -> Option<(String, Vec<V>)> {
     let l = v.l()?;
     Some((l.first()?.t()?.into(), l[1..].to_vec()))
 }
+/// The modules that this one follows. A test writes the hash of a real one over it, and so makes the next version of that.
+static FOLLOWS: [[u8; 32]; 2] = [[0x11; 32], [0x22; 32]];
+const SAME: fn() -> [u8; 32] = || follows(0);
+const CONVERTS: fn() -> [u8; 32] = || follows(1);
+/// Read as it stands in the module: the compiler may not put the value in its place.
+fn follows(at: usize) -> [u8; 32] {
+    core::hint::black_box(&FOLLOWS)[at]
+}
+
 /// A verdict is for one fact: another with the same payload may not have declared the module.
 fn asked(number: usize, fact: &Fact) -> Vec<u8> {
     [&(number as u64).to_le_bytes()[..], &fact.payload].concat()
@@ -395,7 +404,7 @@ impl Program {
             "next" => self.go_on(true),
             "about" => Ok(message("about", [
                 ("interfaces", V::L(vec![V::T("fixture/read/1".into()), V::T("fixture/rows/1".into())])),
-                ("adopts", V::L([(0x11, "same"), (0x22, "converts")].map(|(b, how)| map([("module", V::B(vec![b; 32])), ("how", V::T(how.into()))])).into())),
+                ("adopts", V::L([(SAME, "same"), (CONVERTS, "converts")].map(|(of, how)| map([("module", V::B(of().to_vec())), ("how", V::T(how.into()))])).into())),
                 ("guard", V::U(2_000)),
             ])),
             "bound" => {
@@ -938,8 +947,9 @@ impl Program {
         let was = args.get("was").and_then(|w| w.b()).ok_or(MESSAGE)?;
         let so = args.get("so");
         let root = so.map_or(open.topics[0].root, |so| so.get("root").and_then(|r| r.digest()));
-        let what = match args.get("from").and_then(|f| f.b()).and_then(|f| f.first()) {
-            Some(0x22) => "",
+        let from = args.get("from").and_then(|f| f.b()).ok_or(MESSAGE)?;
+        let what = match from.first() {
+            _ if from == CONVERTS() => "",
             Some(0x44) => "trap",
             Some(0x45) => "spin",
             Some(0x46) => "garbage",
@@ -961,6 +971,9 @@ impl Program {
         self.tree(0).after(Need { digest: root, link: None }, 0, at.as_ref(), STEP, &mut rows, &mut missing);
         if !missing.is_empty() {
             return Err(if judging { self.missing((0, missing[0])) } else { self.needs(missing.into_iter().map(|need| (0, need)).collect(), Vec::new()) });
+        }
+        if rows.iter().any(|(_, (key, _))| &key[..] == b"no") {
+            return Ok(if judging { message("verdict", [("says", V::T("none".into()))]) } else { message("refused", [("code", V::T("row".into()))]) });
         }
         let left = match so.and_then(|so| so.get("left")).and_then(|l| l.u()) {
             Some(left) => left - (what != "stay") as u64,

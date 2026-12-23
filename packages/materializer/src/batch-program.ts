@@ -459,7 +459,7 @@ class Program implements BatchProgram {
   }
 
   /** Like the facts of a batch, their bytes are asked about in company, and those of a company that gets no answer one by one. */
-  bound(context: Pick<BatchContext, 'config' | 'place'>, facts: readonly BatchBytes[]): readonly (BatchBound | null)[] {
+  bound(context: Pick<BatchContext, 'config' | 'place'>, facts: readonly BatchBytes[], stopped?: (reason: string, detail: string) => void): readonly (BatchBound | null)[] {
     const out: (BatchBound | null)[] = []
     while (out.length < facts.length) {
       let count = 0
@@ -469,7 +469,7 @@ class Program implements BatchProgram {
       }
       const some = facts.slice(out.length, out.length + count)
       const together = this.#boundsOnWarm(context, some)
-      const bounds = together ?? some.map(f => (count > 1 ? this.#boundsOnWarm(context, [f])?.[0] : undefined) ?? this.#boundAlone(context, f))
+      const bounds = together ?? some.map(f => (count > 1 ? this.#boundsOnWarm(context, [f])?.[0] : undefined) ?? this.#boundAlone(context, f, stopped))
       // Alone it has twice this, and so room for what the module takes for itself
       out.push(...bounds.map(b => b !== null && b.room > this.limits.memoryBytes ? null : b))
     }
@@ -496,11 +496,12 @@ class Program implements BatchProgram {
     return null
   }
   /** Null: a fact that does not end, even in a fresh instance and with twice as much. */
-  #boundAlone(context: Pick<BatchContext, 'config' | 'place'>, fact: BatchBytes): BatchBound | null {
+  #boundAlone(context: Pick<BatchContext, 'config' | 'place'>, fact: BatchBytes, stopped?: (reason: string, detail: string) => void): BatchBound | null {
     try {
       return this.#bounds(new BatchMachine(this.#wasm), context, [fact], 2 * READING)[0]!
     } catch (error) {
       if (!(error instanceof Stopped)) throw error
+      stopped?.(error.reason, error.detail)
       return null
     }
   }

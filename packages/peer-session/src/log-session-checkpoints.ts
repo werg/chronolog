@@ -81,6 +81,8 @@ export interface LogSessionCheckpointsAccess {
   forgetFolds(domain: string): void
   /** Check an installed authority base against the authority history, in the background (`LogSession`). */
   checkAuthorityBase(): void
+  /** `LogSession.#caughtUp`. */
+  caughtUp(engine: DomainFoldEngine, domain: string, atMs: number): Promise<DomainFoldEngine>
   /** Runs a page's first queries on a state as a new device does (`LogSession`). */
   askFirst(domain: string, ref: StateRef, atMs: number, queries: readonly FirstQuery[]): Promise<FirstReads>
   /** Load the authority's history where it starts here after `fromMs` or after a domain (`LogSession`). */
@@ -177,8 +179,9 @@ export async function exportCheckpoint(session: LogSessionCheckpointsAccess, dom
       const standing = standingAt(session, domain, throughMs)
       if (standing === null) return null
       const { position } = standing, isPublic = domainLabel(spec) === 'public'
-      await base.engine.mergeAdds()
-      const state = await session.states.saveWithContent(domain, base.engine.rows(), position), parts = session.states.parts(domain)
+      const engine = await session.caughtUp(base.engine, domain, position)
+      await engine.mergeAdds()
+      const state = await session.states.saveWithContent(domain, engine.rows(), position), parts = session.states.parts(domain)
       // The service must never see the parts of a private state open
       if ((state.epoch === undefined) !== isPublic) return null
       const header = stateHeader(session, domain, throughMs, rows.length, standing, state)

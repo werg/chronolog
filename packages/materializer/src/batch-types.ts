@@ -383,9 +383,9 @@ export interface BatchProgram {
   /**
    * What follows from each fact's bytes alone: the most fuel it can count, the topics it uses, and what it says as an entry of its own. Null
    * for one whose answer does not come in time, or that could need more than `limits.memoryBytes`: such a fact uses nothing and is refused
-   * with `program:work_limit`. Another config may give another answer.
+   * with `program:work_limit`. Another config may give another answer. `stopped` hears why, which is for people alone and never an outcome.
    */
-  bound(context: Pick<BatchContext, 'config' | 'place'>, facts: readonly BatchBytes[]): readonly (BatchBound | null)[]
+  bound(context: Pick<BatchContext, 'config' | 'place'>, facts: readonly BatchBytes[], stopped?: (reason: string, detail: string) => void): readonly (BatchBound | null)[]
   /** The first states. In a private log `keysOf` gives the keys of each topic's place, since only the program knows which topics there will be. */
   start(context: BatchContext, genesis: Uint8Array, host: BatchHost, keysOf?: (name: string) => readonly BatchKey[]): BatchStarted | BatchRefused
   run(context: BatchContext, run: BatchRun, host: BatchHost): BatchResult
