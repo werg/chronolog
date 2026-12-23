@@ -375,7 +375,7 @@ together with others, so that a shown one stays small.
 | `list/n` = copy, date | The voter lists this copy of an entry. In the order of dates, then of copies. The date is `null` where the entry shows none (a hidden author), and those come first. No copy stands there twice |
 | `also` = [vote, …] | The voter lists what those votes list, by their ids, ascending, each once and at least one |
 | `closed` = T | The voter has listed everything dated up to and including T that it ever will |
-| `root` = F, A, R | The domain's root R at the cut F, under the authority as of A. With F = `null` an early one, see below |
+| `root` = F, A, R, P | The domain's root R at the cut F, under the authority as of A. P is the hash of what the signer made of that state for who waits for it (a picture of the page, as it is stored), or `null`. With F = `null` an early one, see below; it has no P |
 | `seen` = [vote, …] | The last votes of others that the voter had: by their ids, ascending, each once, 1 to 16 |
 | `place/n` = topic, `after`, `from`, entry | What comes next in one topic's history |
 | `agree/n` = topic, `after`, `from`, try, step, answer | A step of an agreement on what the first votes left open. For a proposal three more values: `backed`, votes, through |

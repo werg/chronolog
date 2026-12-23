@@ -1,12 +1,12 @@
 import { readFileSync } from 'node:fs'
 import { bytesToHex, hexToBytes, NO_STEP, type StepName } from '@chronolog/canonical'
 import { mldsa65PublicKeyFromSeedSync } from '@chronolog/crypto'
-import { authorId, copyBySealing, entryId, entryRoot, showPart, sealEntries, voteParts, type EntryPart } from '@chronolog/kernel'
+import { authorId, copyBySealing, entryId, entryRoot, showPart, sealEntries, voteParts, type EntryPart, type VoteRoot } from '@chronolog/kernel'
 import { askSigners, firstSigners, saySigners, signerList, USUAL_LIST, USUAL_WAIT_MS, type SignerChange, type SignerList, type SignersState, type SignersWord } from '@chronolog/authority/signers'
 import { NO_END } from '@chronolog/authority/seats'
 import { beforeAll, describe, expect, it } from 'vitest'
 import { Tree, WitnessError } from './index.js'
-import { checkPath, walkSteps, type LogSigners, type PathEvidence, type PathQuestion, type ShownEntry, type ShownStep } from './path-check.js'
+import { checkPath, checkRoot, walkSteps, type LogSigners, type PathEvidence, type PathQuestion, type ShownEntry, type ShownStep } from './path-check.js'
 
 const fill = (n: number): Uint8Array => new Uint8Array(32).fill(n)
 const LOG = fill(0x11), OTHER_LOG = fill(0x12), AT = 1_766_500_000_000, F = AT - 5, A = AT - 7
@@ -43,10 +43,10 @@ const STATE = { notes: { ann: 'hello', ben: 'there' }, account: { ada: 7 } }
 let tree: Tree, root: Uint8Array
 beforeAll(() => { tree = Tree.of(STATE); root = tree.root })
 
-interface VoteSaid { readonly step?: StepName; readonly through?: number | null; readonly authority?: number; readonly over?: Uint8Array; readonly domain?: string; readonly log?: Uint8Array; readonly at?: number; readonly only?: number[]; readonly sealing?: Uint8Array }
+interface VoteSaid { readonly step?: StepName; readonly through?: number | null; readonly authority?: number; readonly over?: Uint8Array; readonly picture?: Uint8Array; readonly domain?: string; readonly log?: Uint8Array; readonly at?: number; readonly only?: number[]; readonly sealing?: Uint8Array }
 /** The parts of a vote: after `request` come `under` and `root`. */
-function vote(by: Person, { step = NO_STEP, through = F, authority = A, over = root, domain = 'votes/app', only = [1, 2], ...rest }: VoteSaid = {}): ShownEntry {
-  const parts: EntryPart[] = [['request', 'r'], ...voteParts({ under: step, root: { through, authority, root: over } })]
+function vote(by: Person, { step = NO_STEP, through = F, authority = A, over = root, domain = 'votes/app', only = [1, 2], picture, ...rest }: VoteSaid = {}): ShownEntry {
+  const parts: EntryPart[] = [['request', 'r'], ...voteParts({ under: step, root: { through, authority, root: over, ...(picture === undefined ? {} : { picture }) } as VoteRoot })]
   expect(parts.map(p => p[0])).toEqual(['request', 'under', 'root'])
   return shown(by, parts, { domain, only, ...rest })
 }
@@ -59,12 +59,12 @@ describe('what a log says at a path', () => {
   it('comes with whom one believes, and as of when', () => {
     const got = checkPath(ask(), shows([vote(phone), vote(service)]))
     expect(got.answer).toMatchObject({ found: 'value', value: 'hello' })
-    expect(got).toMatchObject({ signedBy: { list: 'roots', keys: { [phone.id]: 1, [service.id]: 1 }, weight: 2, need: 2, all: 3 }, asOf: { throughMs: F, authorityMs: A }, step: NO_STEP })
+    expect(got).toMatchObject({ signedBy: { keys: { [phone.id]: 1, [service.id]: 1 }, weight: 2, need: 2, all: 3 }, asOf: { throughMs: F, authorityMs: A }, step: NO_STEP })
   })
 
   it('a single one who signs is named like all others', () => {
     const alone = logSigners([['roots', usual([service, 1])]])
-    expect(checkPath(ask({ from: alone }), shows([vote(service)])).signedBy).toEqual({ list: 'roots', keys: { [service.id]: 1 }, weight: 1, need: 1, all: 1 })
+    expect(checkPath(ask({ from: alone }), shows([vote(service)])).signedBy).toEqual({ keys: { [service.id]: 1 }, weight: 1, need: 1, all: 1 })
   })
 
   it('that nothing stands there is an answer too, and the way to a neighbour is none', () => {
@@ -76,10 +76,18 @@ describe('what a log says at a path', () => {
     expect(() => checkPath(ask(), shows([vote(phone, { over: fill(9) }), vote(laptop, { over: fill(9) })]))).toThrow(WitnessError)
   })
 
-  it('takes a domain\'s own list where it has one, and the weights that stand there', () => {
-    const own = logSigners([['roots', usual([phone, 1], [laptop, 1])], ['roots:app', usual([service, 3], [phone, 1], [laptop, 1])]])
-    expect(checkPath(ask({ from: own }), shows([vote(service)])).signedBy).toMatchObject({ list: 'roots:app', weight: 3, need: 3, all: 5 })
+  it('goes by the weights on the list, and by one list for all domains', () => {
+    const own = logSigners([['roots', usual([service, 3], [phone, 1], [laptop, 1])], ['roots:app', usual([phone, 1])]])
+    expect(checkPath(ask({ from: own }), shows([vote(service)])).signedBy).toMatchObject({ weight: 3, need: 3, all: 5 })
     expect(() => checkPath(ask({ from: own }), shows([vote(phone), vote(laptop)]))).toThrow('PATH_TOO_FEW: signed with weight 2, and it takes 3')
+  })
+
+  it('says what enough of them made of the state, and the root stands without that too', () => {
+    const picture = (...votes: ShownEntry[]) => { const got = checkRoot(from, 'app', votes); expect(got.root).toEqual(root); return got.picture }
+    const p = (n: number) => ({ picture: fill(n) })
+    expect(picture(vote(phone, p(1)), vote(laptop, p(1)))).toEqual(fill(1))
+    expect(picture(vote(phone, p(1)), vote(laptop, p(1)), vote(service, p(2)))).toEqual(fill(1))
+    for (const other of [{}, p(2)]) expect(picture(vote(phone, p(1)), vote(laptop, other))).toBeNull()
   })
 
   it('in a private domain the signature covers what the entry was sealed into', () => {
