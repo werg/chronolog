@@ -302,6 +302,10 @@ describe('a program that cannot be loaded', () => {
     expect((await outcome(wasm(`(module (import "wasi_ext" "no_such_call" (func (param i32) (result i32))) (memory (export "memory") 1) ${starts}`))).stdout).toBe('45')
     expect((await outcome(wasm(`(module (import "env" "missing" (func)) (memory (export "memory") 1) ${starts}`))).stdout).toBe('45')
     expect((await outcome(wasm('(module (memory (export "memory") 1))'))).stdout).toBe('45')
+    // Names that are not UTF-8: an object file or an archive a linker is still writing may hold any bytes
+    const named = (bytes: Uint8Array): Uint8Array => bytes.map((byte, i) => (byte === 0x7e && bytes[i + 1] === 0x7e ? 0xff : byte))
+    expect((await outcome(named(wasm(`(module (memory (export "memory") 1) (func (export "~~")) ${starts}`)))).stdout).toBe('45')
+    expect((await outcome(named(wasm(`(module (import "env" "~~" (func)) (memory (export "memory") 1) ${starts}`)))).stdout).toBe('45')
   })
 
   it('that the run built is compiled in place: the run does not start again', async () => {

@@ -38,7 +38,7 @@ import { ChildWaitsError, posixStatImports, writePosixMode, ExtDescriptors, pack
 import { assertContinuationProgramAdmitted, continuationProgramMemory, executeWasiProcV3Quantum, type QuantumObservations, type QuantumWorkingSet } from './wasi-proc-v3-quantum.js'
 import { wasiProcV3BuildKey, type ProgramBuilds, type WasiProcV3Lowering, type WasiProgramBuilds } from './program-builds.js'
 import { MAX_DERIVE_READ_ENTRIES, type DeriveReadEntry, type DeriveReadSet } from './derive-bridge.js'
-import { completeWasiImports, deferredDynamicLinkImports, DynamicLinker, importsFork, isDynamicMain, isProgramModule, parseSideModule, type SideModule } from './wasm-dynamic-linking.js'
+import { completeWasiImports, deferredDynamicLinkImports, DynamicLinker, importsFork, isDynamicMain, isMalformedModule, isProgramModule, parseSideModule, type SideModule } from './wasm-dynamic-linking.js'
 import { CHRONOLOG_DEVICE, chronologDeviceRead, chronologDeviceWrite, PendingProcQueryError, sqlTopicQuery, type ChronologDeviceAnswer, type ChronologDeviceRequest } from './wasi-chronolog-device.js'
 import { ChronologFs } from './wasi-chronolog-fs.js'
 import { dispatchChronologDevice, flushChronologControlFd, normalizePosixPath, openChronologVirtualPath, SOURCE_TOPIC_RE, SQL_TOPIC_RE, writeWasiFilestat } from './wasi-vfs-router.js'
@@ -1980,12 +1980,13 @@ function deterministicRandomBytes(intentId: string, counter: number, len: number
 }
 
 /**
- * How much work a run may repeat, as a multiple of its fuel limit. Every host stops a run once for
- * each query it has not asked before and does all of it again, so the run counts that work itself
- * (`countQuery`) and is refused past the bound (`wasi:too_many_queries`), on every host alike. Other
- * stops depend on what a host holds: past the same bound that host gives up, and nothing is recorded.
+ * How much work a run under `posix-processes-v1` may repeat, as a multiple of its fuel limit. Every
+ * host stops a run once for each query it has not asked before and does all of it again, so the run
+ * counts that work itself (`countQuery`) and is refused past the bound (`wasi:too_many_queries`). The
+ * query it is refused at is part of the run's result: these numbers may not change under one profile.
+ * Other stops depend on what a host holds: past the same bound that host gives up and records nothing.
  */
-export const WASI_PROC_V3_REPEATED_WORK = 64
+export const WASI_PROC_V3_REPEATED_WORK = 4
 /** What starting a run again costs beside its fuel, and what answering one earlier query again does, in fuel units. */
 const RESTART_FUEL = 5_000_000
 const REPEATED_QUERY_FUEL = 100_000
@@ -2002,7 +2003,10 @@ class TooManyQueriesError extends Error {
   }
 }
 
-/** Count the work the query `key` repeats, the first time this run asks it. A function of the run alone: also counted where the answer is at hand. */
+/**
+ * Count the work the query `key` repeats, the first time this run asks it. The count depends on the
+ * order of the run's distinct queries and the fuel used before each, never on what the host had at hand.
+ */
 function countQuery(shared: SharedProcState, key: string): void {
   const asked = shared.asked
   if (asked === undefined || asked.keys.has(key)) return
@@ -2178,7 +2182,7 @@ function runSingleWasmInstance(
   const loaded = <T>(load: () => T): T | number => {
     if (!posixProcesses) return load()
     try { return load() } catch (error) {
-      if (!(error instanceof WasmModuleRejectedError)) throw error
+      if (!isMalformedModule(error)) throw error
       return ERRNO_NOEXEC
     }
   }

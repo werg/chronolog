@@ -2,7 +2,7 @@ import binaryen from 'binaryen'
 import { utf8 } from '@chronolog/canonical'
 import type { JsonValue } from '@chronolog/protocol'
 import { describe, expect, it } from 'vitest'
-import { casRef, ContentAddressedStore, MemoryBytesStore, putBlobDag, putTreeDag } from '@chronolog/records'
+import { casRef, ContentAddressedStore, MemoryBytesStore, parseCasRef, putBlobDag, putTreeDag } from '@chronolog/records'
 import { executeWasiProcV3, WASI_PROC_V3_DESCRIPTOR_FORMAT, WASI_PROC_V3_PROCESSES_V1, WASI_PROC_V3_PROFILE, type WasiProcV3Descriptor } from './wasi-proc-v3.js'
 import { seedDrive as seed, type Scenario } from './wasi-process-proof-fixture.js'
 
@@ -23,6 +23,30 @@ const DIGITS = `(func $digits (param $n i32) (param $at i32) (param $k i32)
     (local.set $n (i32.div_u (local.get $n) (i32.const 10)))
     (local.set $at (i32.sub (local.get $at) (i32.const 1)))
     (br_if $next (local.tee $k (i32.sub (local.get $k) (i32.const 1))))))`
+
+/**
+ * Reads the file `/mnt/d<nnn>/f<nnnn>` and asks a query, `count` times (the files go round after `files`),
+ * after `work` rounds of 8 fuel.
+ */
+const readAndAsk = (work: number, count: number, files: number, dirs: number): string => `(module
+  (import "chronolog_proc" "log_query" (func $ask (param i32 i32 i32 i32 i32 i32) (result i32)))
+  (import "wasi_snapshot_preview1" "path_open" (func $open (param i32 i32 i32 i32 i32 i64 i64 i32 i32) (result i32)))
+  (import "wasi_snapshot_preview1" "fd_close" (func $close (param i32) (result i32)))
+  (import "wasi_snapshot_preview1" "proc_exit" (func $exit (param i32)))
+  (memory (export "memory") 1) (data (i32.const 64) "/mnt/d000/f0000") (data (i32.const 96) "t0000000")
+  ${DIGITS}
+  (func (export "_start") (local $i i32) (local $file i32)
+    (loop $work (br_if $work (i32.lt_u (local.tee $i (i32.add (local.get $i) (i32.const 1))) (i32.const ${work}))))
+    (local.set $i (i32.const 0))
+    (loop $more
+      (local.set $file (i32.rem_u (i32.mul (local.get $i) (i32.const 379)) (i32.const ${files})))
+      (call $digits (local.get $file) (i32.const 78) (i32.const 4))
+      (call $digits (i32.rem_u (local.get $file) (i32.const ${dirs})) (i32.const 72) (i32.const 3))
+      (if (call $open (i32.const 3) (i32.const 0) (i32.const 64) (i32.const 15) (i32.const 0) (i64.const 2) (i64.const 2) (i32.const 0) (i32.const 200)) (then (call $exit (i32.const 9))))
+      (drop (call $close (i32.load (i32.const 200))))
+      (call $digits (local.get $i) (i32.const 103) (i32.const 7))
+      (drop (call $ask (i32.const 96) (i32.const 8) (i32.const 0) (i32.const 0) (i32.const 300) (i32.const 1000)))
+      (br_if $more (i32.lt_u (local.tee $i (i32.add (local.get $i) (i32.const 1))) (i32.const ${count}))))))`
 
 /** Prints each of `count` files `<dir>/d<nnn>/f<nnnn>` in `dirs` directories, in an order far from that of their paths. */
 const readAll = (dir: string, count: number, dirs: number): string => {
@@ -154,12 +178,39 @@ describe('many queries', () => {
     expect(result.output).toMatchObject({ exitCode: 0 })
     expect(result.reads.log).toHaveLength(300)
     expect(asked).toBe(300)
-    // Nearly all its fuel first, then queries without end: refused after about (64 * 0.1 G + 16 G) of repeated work
-    const late = await ask(11_000_000, 1_000_000)
-    expect(late.result.output).toEqual({ rejected: 'wasi:too_many_queries' })
-    expect(late.asked).toBe((await ask(11_000_000, 1_000_000)).asked)
-    expect(late.asked).toBeLessThan(300)
+    const endless = await ask(1, 1_000_000)
+    expect(endless.result.output).toEqual({ rejected: 'wasi:too_many_queries' })
+    expect(endless.asked).toBeGreaterThan(500)
   }, 60_000)
+
+  it('are counted alike on a host that has everything at hand and on one that has nothing', async () => {
+    const store = new MemoryBytesStore(), warm = new ContentAddressedStore({ store })
+    const context = await seedDrive(warm, Object.fromEntries(names.map((name, i) => [`/${name}`, texts[i]!])))
+    // Nearly all its fuel first, then queries without end: refused after about 4 * 0.1 G + 16 G of repeated work
+    const run = async (cas: CountingStore, count: number) => {
+      const descriptor = await descriptorOf(warm, readAndAsk(11_000_000, count, COUNT, 20), { queriesLog: true, processes: WASI_PROC_V3_PROCESSES_V1 })
+      const asked: string[] = []
+      const queryTopic = async (topic: string): Promise<{ value: JsonValue }> => { asked.push(topic); return { value: null } }
+      return { result: await executeWasiProcV3({ cas, partition: 'public', descriptor, inputs: { args: ['t'] }, context, queryTopic }), asked, stops: cas.stops }
+    }
+    const held = new CountingStore({ store })
+    await run(held, COUNT) // reads what it can: at hand from now on
+    held.stops = 0
+    const release = held.retainReads({ wholeTrees: true })
+    try {
+      await held.hydrateTree(parseCasRef(String((context as { drive: { treeRoot: string } }).drive.treeRoot)), 'public')
+      const cold = await run(new CountingStore({ store }), 1_000_000), again = await run(held, 1_000_000)
+      expect(cold.result.output).toEqual({ rejected: 'wasi:too_many_queries' })
+      expect(again).toMatchObject({ result: cold.result, asked: cold.asked })
+      expect(cold.stops).toBeGreaterThan(again.stops)
+      // One query fewer than the refused one: both end, with the same output, reads and fuel
+      const most = cold.asked.length
+      const last = await run(new CountingStore({ store }), most)
+      expect(last.result.output).toMatchObject({ exitCode: 0 })
+      expect((await run(held, most)).result).toEqual(last.result)
+      expect((await run(held, most + 1)).result.output).toEqual({ rejected: 'wasi:too_many_queries' })
+    } finally { release() }
+  }, 120_000)
 
   it('stops a run without the profile after 256 attempts, as before', async () => {
     expect((await ask(1, 255, false)).result.output).toMatchObject({ exitCode: 0 })

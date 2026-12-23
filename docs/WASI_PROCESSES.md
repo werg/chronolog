@@ -466,13 +466,23 @@ there `fork`, `path_chmod` and `fd_chmod` answer `ENOSYS`.
   builds. A larger one (a compiler) stops the run once.
 - **Repeated work.** What bounds the stops of a run is the work they repeat. Each new topic query
   stops it on every host, so the run counts them itself: for each, the fuel used so far, 5,000,000 for
-  the restart and 100,000 for every query before it. Past 64 times the run's fuel limit plus 16 G the
-  run is refused on every host alike, `{ rejected: 'wasi:too_many_queries' }`: a run asks some 550
-  queries before the 16 G are used up, however little fuel it has. Other stops depend on what
-  a host holds and never change an answer. A host that repeats more than the same bound for them, or
-  stops 256 times for something it already waited for, gives up with
-  `WASI_PROC_V3_MAX_ATTEMPTS_EXCEEDED` and records nothing. Without the field a run stops at most 256
-  times, for whatever reason.
+  the restart and 100,000 for every query before it. Past 4 times the run's fuel limit plus 16 G the
+  run is refused, `{ rejected: 'wasi:too_many_queries' }`. The count depends on the order of the
+  run's distinct queries and the fuel used before each, never on what a host has at hand, so every host
+  refuses at the same one. A program that needs many answers should ask first and compute
+  afterwards: asked at the start, over 500 are always allowed; asked after a run has used nearly
+  all of a large limit, four. Other stops depend on what a host holds and never change an answer. A host that
+  repeats more than the same bound for them, or stops 256 times for something it already waited for,
+  gives up with `WASI_PROC_V3_MAX_ATTEMPTS_EXCEEDED` and records nothing. Without the field a run
+  stops at most 256 times, for whatever reason.
+- **Choosing `maxFuel`.** A device that folds a run cannot stop it, so the limit is what a run may cost
+  each of them: up to 5 times `maxFuel` plus 16 G. Measured in Node on a busy 16-core machine: a loop
+  of plain arithmetic runs about 5.5 G fuel a second, and a program that uses 33.6 G of a limit of
+  40 G and then asks queries without end is refused at the sixth, after 37 s. Real programs spend their
+  fuel more slowly: `./configure && make` of GNU hello took 130 s for 84 G, and configuring and
+  compiling jq with its regular expression library 237 s for 199 G. Each asked one query. So count on
+  0.2 to 2 s for each G. A log that runs programs supplied by others should set a lower `maxFuel` for
+  them than for its own.
 - **Commands as files.** `/bin` and `/usr/bin` hold the run's commands as read-only executable files,
   so a `PATH` search and `test -x` find them. Spawning `/bin/<name>` is spawning `/pkg/<name>`.
 - **Modes and times.** `path_chmod(dirfd, path, len, mode)` and `fd_chmod(fd, mode)` set a mode, and

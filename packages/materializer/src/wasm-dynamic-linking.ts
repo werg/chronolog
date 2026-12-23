@@ -6,7 +6,7 @@
  * Both hosts use the linker below. It keeps the loaded set as plain data (`DynamicLinkState`), so a
  * resumed, forked or replayed process re-instantiates the same modules at the same addresses.
  */
-import { bytesToHex, compileWasmSync, instantiateWasm, sha256Sync } from '@chronolog/canonical'
+import { bytesToHex, CanonicalError, compileWasmSync, instantiateWasm, sha256Sync } from '@chronolog/canonical'
 import { encodeU32, WasmModuleRejectedError, WasmReader } from './wasm-instrumentation.js'
 
 /** The functions a dynamic main imports from `env`, with their (params, results) arity in i32s. */
@@ -122,10 +122,13 @@ function importsFunction(bytes: Uint8Array, matches: (module: string, name: stri
   return false
 }
 
+/** Whether reading a module failed for what it holds: its structure, or a name in it that is not UTF-8. */
+export const isMalformedModule = (error: unknown): boolean => error instanceof WasmModuleRejectedError || error instanceof CanonicalError
+
 /** Whether `bytes` are a linked program: a whole module that exports `_start` (an object file does not). */
 export function isProgramModule(bytes: Uint8Array): boolean {
   try { return exportsStart(bytes) } catch (error) {
-    if (error instanceof WasmModuleRejectedError) return false // a file still being written, say
+    if (isMalformedModule(error)) return false // a file still being written, say
     throw error
   }
 }
