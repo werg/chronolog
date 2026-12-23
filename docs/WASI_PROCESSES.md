@@ -507,6 +507,9 @@ would, makes the directories they need, and replaces what stands at their paths:
 directory goes, a directory and everything below it where a file goes. Each path must pass the
 drive's policy, and under a size bound each blob is checked against it. A list that is none answers
 `vfs:invalid_tree`; nothing is written unless every file is.
+`path` may be `/`, the drive's root. The rules for admins, locks and homes then hold for each file, as
+for a single write, and the first one refused gives the command its code. A process may stage it only
+where all of the drive is allowed: without `vfsAllow`, or with `/mnt` itself in it.
 
 Each file, on the drive or in `/tmp`, is held whole and may not grow past the descriptor's
 `maxMemoryBytes`: a write beyond it fails with `FBIG` and writes nothing. A file's size is only what

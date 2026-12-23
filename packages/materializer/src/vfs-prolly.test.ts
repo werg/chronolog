@@ -333,6 +333,83 @@ it('writes a tree of files by reference in one command, replacing what stands at
   expect(await sub.query('stat', { path: '/v/ok.txt' })).toBeNull()
 })
 
+it('writes a tree at the root by the rules of single writes, all of it or nothing', async () => {
+  const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
+  const blob = async (text: string) => casRef((await putBlobDag(cas, utf8(text), 'public')).hash)
+  const list = async (files: readonly (readonly [string, string, number])[]) => casRef((await putBlobDag(cas, driveFileList(files), 'public')).hash)
+  const alpha = await blob('alpha'), beta = await blob('beta')
+  type Entry = Record<string, JsonValue>
+  const entries = async (h: Awaited<ReturnType<typeof vfsHarness>>, paths: readonly string[]) =>
+    Promise.all(paths.map(path => h.query<Entry | null>('stat', { path })))
+
+  // The same entries, numbers and versions as `spliceTree` gives them in a directory.
+  const files = [['a.txt', alpha, 5], ['b', beta, 4], ['dir/x', beta, 4], ['new/deep/y', alpha, 5], ['z', alpha, 5],
+    // The tree sorts by UTF-8, a list by UTF-16
+    ['\u{1f600}', beta, 4], ['\uff01', beta, 4]] as const
+  const seed = async (at: string) => {
+    const h = await vfsHarness({ maxFuel: 2_000_000, cas })
+    if (at !== '') expect(await h.run('mkdir', { path: at })).toMatchObject({ ok: true })
+    for (const [path, text] of [['/a.txt', 'old'], ['/b/below/c', 'x'], ['/dir', 'a file where a directory goes'], ['/kept', 'k'], ['/\u{1f600}', 'old'], ['/\uff01', 'old']] as const) {
+      expect(await h.run('writeFile', { path: at + path, text })).toMatchObject({ ok: true })
+    }
+    expect(await h.run('writeTree', { path: at === '' ? '/' : at, tree: await list(files) })).toMatchObject({ ok: true })
+    const found = await entries(h, ['/a.txt', '/b', '/b/below', '/b/below/c', '/dir', '/dir/x', '/new', '/new/deep', '/new/deep/y', '/z', '/kept', '/\u{1f600}', '/\uff01'].map(path => at + path))
+    // Below a directory of its own everything is one inode and one write later.
+    return found.map(e => {
+      if (e === null) return null
+      const { path, ino, opId: _op, createdAtMs: _c, updatedAtMs: _u, ...rest } = e
+      return { ...rest, path: (path as string).slice(at.length), ino: (ino as number) - (at === '' ? 0 : 1) }
+    })
+  }
+  const root = await seed('')
+  expect(root[1]).toMatchObject({ kind: 'file', ref: beta, size: 4, version: 1 })
+  expect(root[2]).toBeNull()
+  expect(root).toEqual(await seed('/sub'))
+
+  // Refused where the first single write would be, with its code; then nothing is written.
+  const rules = { ...vfsPolicy, adminPaths: ['/system', '/locked-too/admin'] }
+  const open = (administrator = false) => vfsHarness({ maxFuel: 2_000_000, cas, policy: rules, topics: vfsTopics, administrator })
+  for (const paths of [['a', 'system/x'], ['a', 'demo/x', 'system/x'], ['demo'], ['home/alice/x', 'home/bob/x'], ['home/alice/x', 'z'], ['home'], ['homes', 'systems'], ['locked-too/admin']]) {
+    const singles = await open(), tree = await open()
+    let code: string | undefined
+    for (const path of paths) code ??= (await singles.run('writeFile', { path: '/' + path, casRef: beta }, 'acct-alice')).code
+    const out = await tree.run('writeTree', { path: '/', tree: await list(paths.map(path => [path, beta, 4])) }, 'acct-alice')
+    expect([paths, out.ok, out.code]).toEqual([paths, code === undefined, code])
+    if (code !== undefined) expect((await entries(tree, paths.map(path => '/' + path))).every(e => e === null), String(paths)).toBe(true)
+    expect(await (await open(true)).run('writeTree', { path: '/', tree: await list(paths.map(path => [path, beta, 4])) }), String(paths)).toMatchObject({ ok: true })
+  }
+  // A directory above a protected one is not replaced by a file, as it could not be deleted.
+  const admin = await open(true)
+  expect(await admin.run('writeFile', { path: '/locked-too/admin/x', text: 'x' })).toMatchObject({ ok: true })
+  const member = await vfsHarness({ maxFuel: 2_000_000, cas, policy: rules, topics: vfsTopics, state: admin.state() })
+  expect(await member.run('writeTree', { path: '/', tree: await list([['locked-too', beta, 4]]) })).toMatchObject({ ok: false, code: 'vfs:admin_only' })
+  // Too large, or not the size it says; and lists that are none.
+  const plain = await open()
+  for (const bad of [['a', alpha, 5], ['a', beta, 3]] as const) {
+    expect(await plain.run('writeTree', { path: '/', tree: await list([bad]) })).toMatchObject({ ok: false, code: 'vfs:file_too_large' })
+  }
+  for (const bad of [[['b', beta, 4], ['a', beta, 4]], [['a', beta, 4], ['a/b', beta, 4]], [['../up', beta, 4]], [['', beta, 4]], [['a//b', beta, 4]], [['a', beta, -1]]] as const) {
+    expect(await plain.run('writeTree', { path: '/', tree: await list(bad) }), JSON.stringify(bad)).toMatchObject({ ok: false, code: 'vfs:invalid_tree' })
+  }
+  expect(await plain.run('writeTree', { path: '/', tree: beta })).toMatchObject({ ok: false, code: 'vfs:invalid_tree' })
+  expect(await plain.query('stat', { path: '/a' })).toBeNull()
+})
+
+it('writes 3,000 new files at the root within the fuel a fact has by default', async () => {
+  const h = await vfsHarness({ maxFuel: 1_000_000 })
+  try {
+    const blob = casRef((await putBlobDag(h.cas, utf8('payload'), 'public')).hash)
+    // What stands between and around them costs nothing.
+    for (const path of ['/a', '/n-0500/x', '/n-0500.', '/zz/\u00e9t\u00e9']) expect(await h.run('writeFile', { path, text: 'x' })).toMatchObject({ ok: true })
+    const files = Array.from({ length: 3000 }, (_, i) => [`n-${String(i).padStart(4, '0')}`, blob, 7] as const)
+    const out = await h.run('writeTree', { path: '/', tree: casRef((await putBlobDag(h.cas, driveFileList(files), 'public')).hash) })
+    expect(out).toMatchObject({ ok: true })
+    // One lookup where nothing stood, not one a file
+    expect(out.usage!.pageReads).toBeLessThan(100)
+    expect(await h.query('stat', { path: '/n-2999' })).toMatchObject({ kind: 'file', ref: blob, size: 7 })
+  } finally { h.sandbox.dispose() }
+})
+
 it('writes a 300-file nested tree well within the default QuickJS fuel budget', async () => {
   const h = await vfsHarness()
   try {

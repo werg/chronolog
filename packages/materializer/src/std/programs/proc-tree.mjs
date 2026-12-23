@@ -282,8 +282,10 @@ function canStageDriveCommand(c, allowed) {
     : ['writeFile', 'writeTree', 'delete', 'mkdir'].includes(c?.command) ? [args?.path] : null;
   return paths !== null && paths.every(path => typeof path === 'string' &&
     path.startsWith('/') && !path.includes('\0') && !path.includes('\\') &&
-    !path.slice(1).split('/').some(part => !part || part === '.' || part === '..' || part.length > 255) &&
-    (allowed === undefined || allowed.some(prefix => '/mnt' + path === prefix || ('/mnt' + path).startsWith(prefix + '/'))));
+    // A tree of files may go to the drive's root: anywhere on it, so only where all of it is allowed.
+    (path === '/' ? c.command === 'writeTree' && (allowed === undefined || allowed.includes('/mnt'))
+      : !path.slice(1).split('/').some(part => !part || part === '.' || part === '..' || part.length > 255) &&
+        (allowed === undefined || allowed.some(prefix => '/mnt' + path === prefix || ('/mnt' + path).startsWith(prefix + '/')))));
 }
 
 function stageWrites(cur, ran, tx) {
