@@ -7906,8 +7906,9 @@ export class LogSession {
       const certificates = [...page.evidence, ...page.certificates].flatMap(c => {
         try { return [unpackCertificate(this.logId, domain, c)] } catch { return [] }
       })
-      await this.ingestCertificates(certificates)
+      // First, so that what it brings doesn't count as something the service lacks (`owedCertificate`)
       this.#serviceHeights.set(domain, page.height)
+      await this.ingestCertificates(certificates)
       if (!page.more || this.certificateReach(domain).height <= reach.height) break
     }
     this.#pulledCertificates.add(domain)
@@ -7919,6 +7920,17 @@ export class LogSession {
       if (this.#pulledCertificates.has(domain) || this.#laneSegments(domain) === null) continue
       try { await this.#pullCertificates(domain) } catch (err) { if (!errorMessage(err).startsWith('PULL_UNAUTHORIZED')) throw err }
     }
+  }
+
+  /**
+   * The height of the newest batch of `domain` that this device certifies with others and the service
+   * lacks as far as it knows, and this device's place among the members; else null.
+   */
+  owedCertificate(domain: string): { readonly height: number; readonly member: number } | null {
+    const served = this.#serviceHeights.get(domain), lane = this.#laneRecord(domain)
+    if (served === undefined || lane?.policy == null || lane.chain.height <= served) return null
+    const member = sequenceMembers(lane.policy).findIndex(m => m.key === this.identity.publicKeyHex)
+    return member < 0 ? null : { height: lane.chain.height, member }
   }
 
   /** Give the service the certificates it lacks (it stores and relays them; one that lost its store gets them back). */

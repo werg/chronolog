@@ -1501,6 +1501,7 @@ export class LogApplicationSession {
     // Restored state is readable at once; the host catches it up in the background
     if (app.#intervalMs > 0) app.#visibilityDocument?.addEventListener('visibilitychange', app.#visibilityChanged)
     app.#kick(0)
+    if (app.#intervalMs > 0) app.#detachSequence = app.session.onSequence(domain => { app.#giveCertificate(domain) })
     // A host that pushes keeps a stream open: notices of new facts replace the sync timer
     if (app.session.canWatchSignals && app.#intervalMs > 0) {
       app.#changeWatch = true
@@ -4574,6 +4575,27 @@ export class LogApplicationSession {
     ;(this.#anchorTimer as { unref?: () => void }).unref?.()
   }
 
+  #detachSequence: (() => void) | null = null
+  /** The height of each domain this device last set out to give the service. */
+  readonly #givenHeights = new Map<string, number>()
+
+  /**
+   * A batch this device certified reaches everybody else through the service, and one that settles no
+   * entry (it closes a window) comes with nothing else to sync. One member after another looks whether
+   * the service still lacks it, so usually the first one alone gives it. Once for each height: a
+   * certificate the service refuses waits for the next sync.
+   */
+  #giveCertificate(domain: string): void {
+    const owed = this.session.owedCertificate(domain)
+    if (this.#closed || owed === null || (this.#givenHeights.get(domain) ?? 0) >= owed.height) return
+    this.#givenHeights.set(domain, owed.height)
+    const timer = setTimeout(() => {
+      // The sync under way may give it
+      void (this.#syncing ?? Promise.resolve()).then(() => { if (!this.#closed && this.session.owedCertificate(domain) !== null) this.#kick(0) }, () => undefined)
+    }, Math.min(owed.member, 10) * 100)
+    ;(timer as { unref?: () => void }).unref?.()
+  }
+
   #checkpointTimer: ReturnType<typeof setTimeout> | null = null
   #checkpointTimerAt = Number.POSITIVE_INFINITY
 
@@ -5787,6 +5809,7 @@ export class LogApplicationSession {
     this.#lifetime.abort(new Error('SESSION_CLOSED'))
     await Promise.all([...this.#localBranches].map(branch => branch.close()))
     this.#signalWatchStop?.abort()
+    this.#detachSequence?.()
     if (this.#timer !== null) clearTimeout(this.#timer)
     if (this.#anchorTimer !== null) clearTimeout(this.#anchorTimer)
     if (this.#checkpointTimer !== null) clearTimeout(this.#checkpointTimer)
