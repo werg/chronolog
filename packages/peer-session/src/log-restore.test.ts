@@ -356,7 +356,8 @@ describe('restoring a log onto its service', () => {
       clock.ms++
       const write = await app.write('notes', 'add', { resource: ref(withdrawn) })
       await app.sync()
-      clock.ms += 1_001
+      // The device's own word on its seat came between, and a device dates what it signs one after the other
+      clock.ms += 1_002
       await app.sync()
       await app.sync()
       expect((await write.finalized()).outcome).toBe('accepted')
