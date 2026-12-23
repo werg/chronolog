@@ -104,7 +104,7 @@ async function logSetup() {
   expect((await setup.bindTopic({ domain: 'slow', topic: 'wasi', module: await pkg('test/wasi', WASI_DERIVER, ['chronolog:derive']), imports: {},
     config: { derive: { descriptors: wasi } } })).ok).toBe(true)
   await setup.syncWithHost()
-  // A peer device of the owner, offline: what it writes reaches the session only by `ingestPeerFacts`
+  // A peer device of the owner, offline: what it writes reaches the session only by `ingestPeerEntries`
   const peer = new LogSession({ logId: genesis.logId, identity: owner, host: service, genesis, domains: genesis.domains, modules: { cas, sandbox: setupSandbox } })
   await peer.bootFromHost()
   await peer.syncWithHost()

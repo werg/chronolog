@@ -527,7 +527,7 @@ Update `PAGE_OUTBOX_PROGRAM` (`page-outbox-program.ts`), `PageOutbox.send`, and 
 
 ### 5.4 Shared durable `ChannelFollowerPool` (public + encrypted org channels)
 
-Add `ChannelFollowerPool` (`@chronolog/peer-session`) replacing ephemeral `MemoryBytesStore`
+Add `ChannelFollowerPool` (`@chronolog/peer-session/proofs`) replacing ephemeral `MemoryBytesStore`
 `PageFollower` instances and Tendriller’s duplicated watchers (`upstream.mjs`, `agent.mjs`,
 `runtime/src/broadcasts.ts`):
 

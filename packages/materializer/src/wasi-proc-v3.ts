@@ -54,6 +54,7 @@ import { completeWasiImports, deferredDynamicLinkImports, DynamicLinkError, Dyna
 import { CHRONOLOG_DEVICE, CHRONOLOG_DEVICE_INVALID, chronologDeviceWrite, PendingProcQueryError, sqlTopicQuery, type ChronologDeviceAnswer, type ChronologDeviceRequest } from './wasi-chronolog-device.js'
 import { ChronologFs, type ControlFile, type TopicWrite } from './wasi-chronolog-fs.js'
 import { chronologFileContent, dispatchChronologDevice, flushChronologControlFd, normalizePosixPath, openChronologVirtualPath, SOURCE_TOPIC_RE, SQL_TOPIC_RE, writeWasiFilestat } from './wasi-vfs-router.js'
+import { lowerWasmExceptions } from './wasm-exception-lowering.js'
 import { outOfFrames } from './wasm-instrumentation.js'
 import {
   FuelExhaustedError,
@@ -61,7 +62,6 @@ import {
   HOST_CALL_FUEL,
   hostBytesFuel,
   instrumentWasmModule,
-  lowerWasmExceptions,
   WASM_DEPTH_GLOBAL_EXPORT,
   WASM_FUEL_GLOBAL_EXPORT,
   WASM_GROW_REFUSED_GLOBAL_EXPORT,

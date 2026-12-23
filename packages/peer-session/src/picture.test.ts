@@ -81,7 +81,7 @@ describe('a page draws from a picture', () => {
     ]
     for (const page of pages) {
       const gate = later(session)
-      const live = createLiveView(gate.session, page, { pictures: { sets: Promise.resolve([set]), keep: () => Promise.resolve() } })
+      const live = createLiveView(gate.session, page, { pictures: { ...openPictures({ profileId: 'p1', logId: session.logId, account: 'a', store: memory() }), sets: Promise.resolve([set]) } })
       await new Promise(resolve => setTimeout(resolve, 5))
       expect(live.snapshot).toBeNull()
       live.close(); gate.open()

@@ -218,7 +218,7 @@ describe('restoring a log onto its service', () => {
     client.use(original)
   }, 300_000)
 
-  it('a restored service that signs anchors goes on with its own chain, never equivocating', async () => {
+  it('a restored service that votes never does so again in that log: what was final stays, what comes after stays open', async () => {
     const first = new LogService({ origins: [HERE], identity: sequencer, now, autoVote: false })
     const host = swappable(first)
     // The service is the log's only settlement signer (docs/FINALITY.md)
@@ -247,19 +247,16 @@ describe('restoring a log onto its service', () => {
     clock.ms += 10
     await device.authorCommand({ domain: 'feed', topic: 'feed', command: 'add', input: 'three' })
     await device.syncWithHost()
-    const signed = await replacement.vote(g.logId)
-    // Its next vote follows its last one: it never signs two after the same
-    await device.syncWithHost()
-    expect(signed.find(v => v.domain === 'feed')!.id).toBe(votesBy(device, 'feed', sequencer.publicKeyHex).at(-1)!.id)
-    expect(follows(votesBy(device, 'feed', sequencer.publicKeyHex))).toBe(true)
+    // What it signed beyond this copy it can't know, so it signs nothing after it
+    expect(await replacement.vote(g.logId)).toEqual([])
     clock.ms += 1_001
-    await replacement.vote(g.logId)
+    expect(await replacement.vote(g.logId)).toEqual([])
     await device.syncWithHost()
-    expect(device.finality('feed').forks).toEqual([])
-    expect(device.finality('feed').finalCount).toBe(3)
+    expect(votesBy(device, 'feed', sequencer.publicKeyHex).map(v => v.id)).toEqual(held.map(v => v.id))
+    expect(device.finality('feed')).toMatchObject({ forks: [], finalCount: 2 })
   })
 
-  it('a device holding later votes than the restoring one hands the service its last vote back', async () => {
+  it('a device holding later votes than the restoring one hands the service those votes back', async () => {
     const first = new LogService({ origins: [HERE], identity: sequencer, now, autoVote: false })
     const host = swappable(first)
     const g = await createLog(first, { creator: owner, creatorAccountId: 'acct:owner', finality: notaryPolicy(sequencer.publicKeyHex, { slackMs: 1_000, intervalMs: 0 }), domains: [
@@ -298,14 +295,16 @@ describe('restoring a log onto its service', () => {
     clock.ms += 10
     await later.authorCommand({ domain: 'feed', topic: 'feed', command: 'add', input: 'three' })
     await later.syncWithHost()
-    const signed = await replacement.vote(g.logId)
-    await later.syncWithHost()
-    expect(its(later).at(-1)!.id).toBe(signed.find(v => v.domain === 'feed')!.id)
-    expect([its(later).at(-2)!.id, follows(its(later))]).toEqual([last, true])
+    expect(await replacement.vote(g.logId)).toEqual([])
     clock.ms += 1_001
-    await replacement.vote(g.logId)
+    expect(await replacement.vote(g.logId)).toEqual([])
     await later.syncWithHost()
-    expect(later.finality('feed').forks).toEqual([])
+    expect(later.finality('feed')).toMatchObject({ forks: [], finalCount: 2 })
+    // The service has the votes it had lost: a device that comes now reads them there
+    const fresh = await deviceSession(host.api, g, owner, new MemoryBytesStore())
+    await fresh.bootFromHost()
+    await fresh.syncWithHost()
+    expect([its(fresh).at(-1)!.id, follows(its(fresh))]).toEqual([last, true])
   })
 
   it('a signing device that lost its store signs nothing before it read its votes back', async () => {

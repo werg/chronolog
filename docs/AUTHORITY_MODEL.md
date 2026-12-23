@@ -231,7 +231,8 @@ may (`group_epoch`'s healing rule). A queued write is wrapped again under the ne
 stalls and the expired reader receives nothing written after its `until`.
 Two devices may start the same epoch at once. The entry signed first starts it. The other entry's key
 is none, and the rest of that entry holds: a removal stays a removal, and marks the group for its next
-epoch, since the removed device may hold the key that counts.
+epoch, since the removed device may hold the key that counts. Nobody starts a circle under the name
+of one that ended, whatever the epoch: they would come back to its keys.
 Peers also check `minWriteEpoch`, as the service does, but at the fact's author time. They refuse an
 envelope under an epoch that a rotation closed before the fact was written. History written before
 the rotation still passes from peer to peer. The writer seals its unsettled write again under the
@@ -368,6 +369,10 @@ device of the account the genesis names removes it, and so does the Home keyring
 the page approved for that account does. Other owners do not, and nobody else admits the key again. The account
 keeps its owner grant and is never banned. While the key is in, only it changes that grant; once it is out, the
 account's devices that hold `govern` do. A removed key neither opens nor drops a restore of the page.
+
+**Who gives a service back a log it lost:** any device that governs the page. As long as no device of anybody else who governs was ever let
+in, the one that made the page does too, for an owner who never opened it is not there to do it. What an owner's device holds beyond that
+copy it adds later.
 
 **What a quorum gates besides capabilities.** `gated` may also name people nobody lists: `@anyone`,
 `@signed-in`, one organization (`org:<kind>:<id>`), every one of them (`org:*`), and `@invite`, whoever

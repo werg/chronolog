@@ -1058,9 +1058,9 @@ describe('hosted log service', () => {
 
   it.each(['in process', 'over HTTP'])('takes nothing a suspended account signs, whichever way it comes: %s', async way => {
     const suspended = new Set<string>(), at = Date.now(), [owner, phone, other, laptop] = [createLogIdentity(), createLogIdentity(), createLogIdentity(), createLogIdentity()]
-    const host = openLogServiceHost({ origins: [HERE], identity: createLogIdentity(), store: new MemoryBytesStore(), suspendedAccount: (_logId, accountId) => suspended.has(accountId) })
+    const identity = createLogIdentity(), host = openLogServiceHost({ origins: [HERE], identity, store: new MemoryBytesStore(), suspendedAccount: (_logId, accountId) => suspended.has(accountId) })
     const { logId } = await createLog(host, {
-      creator: owner, creatorAccountId: 'acct:owner', createdAtMs: at - 1_000, trustedIssuers: [host.info().voterKeyHex],
+      creator: owner, creatorAccountId: 'acct:owner', createdAtMs: at - 1_000, trustedIssuers: [identity.publicKeyHex],
       domains: [{ domain: 'feed', isDefaultDomain: true, topics: ['feed'], privacy: { content: { group: 'e'.repeat(64) } } }], initialGroups: [groupEpoch('e'.repeat(64), generateEpochKey())],
       initialAuthority: admitAs(phone.publicKeyHex, 'admin', 'agent:a1'),
     })
