@@ -1105,7 +1105,7 @@ describe('keys of earlier epochs', () => {
     const c = await open(carol)
     await c.sync(); await a.sync(); await c.sync()
     // Removing Carol rotates the key: later notes are under epoch 2
-    await a.removeMember(carol.publicKeyHex)
+    await a.removeDevice(carol.publicKeyHex)
     await (await a.write('notes', 'add', { text: 'epoch two' })).finalized()
     await a.admitMember({ principalHex: dave.publicKeyHex, role: 'reader' })
     const d = await open(dave)
@@ -1165,7 +1165,7 @@ describe('a key epoch this device starts', () => {
     a.onStatus(status => look('status', status))
     a.onChange(() => look('change'))
     a.session.onChange(() => look('session change'))
-    await a.removeMember(carol.publicKeyHex)
+    await a.removeDevice(carol.publicKeyHex)
     expect(a.session.authority!.latest().registers.groups.get(group)!.currentEpoch).toBe(2)
     expect(seen).toEqual([])
     expect(held(a, 2)).toBe(onLog(a, 2))
@@ -1183,8 +1183,8 @@ describe('a key epoch this device starts', () => {
     // Refused by the service: the admin started epoch 2 first, so the owner's stale epoch 2 is refused
     const a = await open(owner)
     const b = await open(admin)
-    await b.removeMember(carol.publicKeyHex)
-    await expect(a.removeMember(carol.publicKeyHex)).rejects.toThrow(/AUTHORITY_/u)
+    await b.removeDevice(carol.publicKeyHex)
+    await expect(a.removeDevice(carol.publicKeyHex)).rejects.toThrow(/AUTHORITY_/u)
     expect(held(a, 2)).toBeNull()
     // It then takes the admin's epoch 2 and its key (sealed to it), never its own key of it
     await a.sync()
@@ -1197,7 +1197,7 @@ describe('a key epoch this device starts', () => {
     const p = await rotationPage()
     const b2 = await p.open(p.admin)
     await new Promise(resolve => setTimeout(resolve, 5))
-    await b2.removeMember(p.carol.publicKeyHex)
+    await b2.removeDevice(p.carol.publicKeyHex)
     expect(p.held(b2, 2)).toBe(p.onLog(b2, 2))
     const rotatedAt = b2.session.authority!.latest().timeMs
     const grant = admitAs(p.admin.publicKeyHex, 'admin').find(x => x.relation === 'grant')!
@@ -1225,7 +1225,7 @@ describe('a key epoch this device starts', () => {
     const store = new MemoryBytesStore()
     const a = await p.open(p.owner, { host: ownerHost, store })
     await new Promise(resolve => setTimeout(resolve, 5))
-    await a.removeMember(p.carol.publicKeyHex)
+    await a.removeDevice(p.carol.publicKeyHex)
     const mine = p.held(a, 2)
     expect(mine).toBe(p.onLog(a, 2))
     // The admin, offline, removed Carol and started its own epoch 2 just before; that fact reaches the owner from a peer
@@ -1265,7 +1265,7 @@ describe('a key epoch this device starts', () => {
     const store = new MemoryBytesStore()
     const a = await p.open(p.owner, { host: ownerHost, store })
     await new Promise(resolve => setTimeout(resolve, 5))
-    await a.removeMember(p.carol.publicKeyHex)
+    await a.removeDevice(p.carol.publicKeyHex)
     const mine = p.held(a, 2)
     expect(mine).toBe(p.onLog(a, 2))
     const rotatedAt = a.session.authority!.latest().timeMs
@@ -1346,7 +1346,7 @@ describe('missing keys', () => {
 
     // Removing Carol starts epoch 2, sealed to Bob; its lockbox has not reached him yet
     withhold = true
-    await a.removeMember(carol.publicKeyHex)
+    await a.removeDevice(carol.publicKeyHex)
     await b.sync()
     expect(b.session.authority!.latest().registers.groups.get(group)!.currentEpoch).toBe(2)
     expect(b.session.getGroupKey(group, 2)).toBeNull()
@@ -1403,7 +1403,7 @@ describe('keyrings', () => {
     expect(a.keyrings({ scope: 'account' })).toEqual([])
     // A rotation seals the next epoch to the keyring like to any member
     await a.admitMember({ principalHex: carol.publicKeyHex, role: 'reader' })
-    await a.removeMember(carol.publicKeyHex)
+    await a.removeDevice(carol.publicKeyHex)
     await (await a.write('notes', 'add', { text: 'epoch two' })).finalized()
     await a.admitMember({ principalHex: dave.publicKeyHex, role: 'reader' })
     await a.close() // nobody online who holds a key
@@ -1442,7 +1442,7 @@ describe('keyrings', () => {
     // Everybody else is offline from here on
     const one = await open(keyring())
     await one.caughtUp()
-    await one.removeMember(carol.publicKeyHex)
+    await one.removeDevice(carol.publicKeyHex)
     expect(one.session.authority!.latest().registers.groups.get(group)!.currentEpoch).toBe(2)
     await (await one.write('notes', 'add', 'under the new key')).finalized()
     await one.close()
@@ -1654,7 +1654,7 @@ describe('enrolling a keyring again', () => {
     await expect(a.enrollKeyring(k3, { scope: 'recovery' })).rejects.toMatchObject({ code: 'KEYRING_ACCOUNT_CONFLICT' })
     // Removing a keyring takes it off the list
     const before = a.keyrings({ scope: 'recovery' }).length
-    await a.removeMember(k4.publicKeyHex)
+    await a.removeDevice(k4.publicKeyHex)
     expect(a.keyrings({ scope: 'recovery' }).length).toBe(before - 1)
     expect(a.keyrings().some(m => m.principalHex === k4.publicKeyHex)).toBe(false)
     await a.close()
@@ -1711,7 +1711,7 @@ describe('guardian recovery', () => {
     expect(a.members().some(m => m.principalHex === first.keyringHex)).toBe(false)
     await (await a.write('notes', 'add', { text: 'epoch two' })).finalized()
     await a.admitMember({ principalHex: carol.publicKeyHex, role: 'reader' })
-    await a.removeMember(carol.publicKeyHex)
+    await a.removeDevice(carol.publicKeyHex)
     await (await a.write('notes', 'add', { text: 'epoch three' })).finalized()
     await a.close() // nobody online who holds a key
 
@@ -1881,7 +1881,7 @@ describe('members and keys over a log service', () => {
     expect(c.topic('notes')).toEqual([{ text: 'from bob' }])
 
     // Carol leaves: a new epoch for Bob and the owner only
-    await a.removeMember(carol.publicKeyHex)
+    await a.removeDevice(carol.publicKeyHex)
     await b.sync()
     expect((await (await b.write('notes', 'add', { text: 'after carol' })).finalized()).outcome).toBe('accepted')
     await a.sync()
@@ -2101,27 +2101,35 @@ describe('approval mode and the owner account', () => {
     await bt.close()
 
     // Approval off: signed-in devices join on their attestation again, holding what their account
-    // holds. The creator lowers its account to writer, keeping owner on this device's own key first
-    // (the page stays governed)
+    // holds. What the creator's key is granted is the account's: no device keeps it back for itself,
+    // so the account is lowered only once somebody else governs the page
     await a.setAdmissionMode('attested')
     await a.grant({ subject: owner.publicKeyHex, role: 'owner' })
     await a.grant({ subject: 'acct:acct:owner', role: 'writer' })
-    await a.revokeGrant({ subject: 'acct:acct:owner', role: 'owner' })
+    await expect(a.revokeGrant({ subject: 'acct:acct:owner', role: 'owner' })).rejects.toThrow('AUTHORITY_UNGOVERNABLE')
+    const second = createLogIdentity()
+    await a.admitMember({ principalHex: second.publicKeyHex, role: 'owner', accountId: 'acct:second' })
+    const bs = await open(second)
+    await bs.sync()
+    await bs.revokeGrant({ subject: 'acct:acct:owner', role: 'owner' })
+    await a.sync()
     const bp = await open(phone)
     await bp.join(attested(phone, 'acct:owner'))
     expect(bp.isWriter()).toBe(true)
     expect(bp.isAdministrator()).toBe(false)
     expect(bp.members().find(m => m.principalHex === phone.publicKeyHex)?.role).toBe('writer')
-    // The creator keeps its role
+    expect(a.isAdministrator()).toBe(false)
+    // Granting the account owner again applies to all its devices
+    await bs.sync()
+    await bs.grant({ subject: 'acct:acct:owner', role: 'owner' })
+    await a.sync()
     expect(a.isAdministrator()).toBe(true)
-    // Granting the account owner again applies to its signed-in devices
-    await a.grant({ subject: 'acct:acct:owner', role: 'owner' })
     await bp.sync()
     expect(bp.isAdministrator()).toBe(true)
     // A writer can change neither
     await expect(bg.setAdmissionMode('attested')).rejects.toThrow('AUTHORITY_UNAUTHORIZED')
     await expect(bg.grant({ subject: 'acct:acct:owner', role: 'owner' })).rejects.toThrow('AUTHORITY_UNAUTHORIZED')
-    for (const s of [a, bg, bh, bp]) await s.close()
+    for (const s of [a, bg, bh, bp, bs]) await s.close()
   }, 120_000)
 
   it('lets an agent require approval but not lift it', async () => {
@@ -2871,9 +2879,9 @@ describe('who holds a key group: an inheritance cut on keys:<g> and read grants 
     // The admin may not remove a holder of the group: removing a key needs everything it holds
     const ad = await open(admin)
     await ad.sync()
-    await expect(ad.removeMember(w2.publicKeyHex)).rejects.toThrow(/AUTHORITY_UNAUTHORIZED: removing this key needs \w+ on keys:/u)
+    await expect(ad.removeDevice(w2.publicKeyHex)).rejects.toThrow(/AUTHORITY_UNAUTHORIZED: removing this key needs \w+ on keys:/u)
     // The owner may, and holds the group: it rotates it with the removal, never leaving it stale
-    await a.removeMember(w2.publicKeyHex)
+    await a.removeDevice(w2.publicKeyHex)
     expect(epoch()).toBe(keyed + 1)
     expect(a.session.authority!.latest().registers.staleGroups.has(personal)).toBe(false)
     // The remaining writer gets the new epoch and writes there with no further rotation; w2 reads nothing new
@@ -2888,14 +2896,14 @@ describe('who holds a key group: an inheritance cut on keys:<g> and read grants 
     for (const s of [a, b1, b2, ad]) await s.close()
   }, 120_000)
 
-  it('keys a group to the one device a grant names by its key, whatever account it signs in as', async () => {
+  it('keys a group to all devices of the account whose key a grant names, and to a key without one alone', async () => {
     const owner = createLogIdentity()
     const { personal, personalKey, sharedKey, shared, open, attested } = await setupLog(owner, 'acct:owner', { keyPersonal: true })
     const a = await open(owner)
     a.session.setGroupKey(shared, 1, sharedKey)
     a.session.setGroupKey(personal, 1, personalKey)
     await a.sync()
-    const [w1, w2] = [createLogIdentity(), createLogIdentity()]
+    const [w1, w2, bare] = [createLogIdentity(), createLogIdentity(), createLogIdentity()]
     const b1 = await open(w1), b2 = await open(w2)
     await b1.join(attested(w1, 'acct:w'))
     await b2.join(attested(w2, 'acct:w'))
@@ -2905,13 +2913,18 @@ describe('who holds a key group: an inheritance cut on keys:<g> and read grants 
     await a.grant({ subject: w1.publicKeyHex, role: 'reader', target: `keys:${personal}` })
     await keysOut(a) // and the grant is final before the keys go to its new holder
     for (const s of [b1, b2, a]) await s.sync()
-    expect(a.grants().filter(g => g.target === `keys:${personal}`)).toEqual([{ subject: deviceSubjectOf(w1.publicKeyHex), role: 'reader', target: `keys:${personal}` }])
+    expect(a.grants().filter(g => g.target === `keys:${personal}`)).toEqual([{ subject: 'acct:acct:w', role: 'reader', target: `keys:${personal}` }])
     // The owner governs, so it holds the group too
-    expect([a.holdsGroup(personal, w1.publicKeyHex), a.holdsGroup(personal, w2.publicKeyHex), a.holdsGroup(personal)]).toEqual([true, false, true])
+    expect([a.holdsGroup(personal, w1.publicKeyHex), a.holdsGroup(personal, w2.publicKeyHex), a.holdsGroup(personal)]).toEqual([true, true, true])
     const epoch = a.session.authority!.latest().registers.groups.get(personal)!.currentEpoch
     expect(b1.session.getGroupKey(personal, epoch)).not.toBeNull()
-    // The other device of the same account holds nothing of it
-    expect(b2.session.getGroupKey(personal, epoch)).toBeNull()
+    expect(b2.session.getGroupKey(personal, epoch)).not.toBeNull()
+    // A key that acts for no account has what it is given by itself
+    await a.admitMember({ principalHex: bare.publicKeyHex, role: 'writer' })
+    expect(a.holdsGroup(personal, bare.publicKeyHex)).toBe(false)
+    await a.grant({ subject: bare.publicKeyHex, role: 'reader', target: `keys:${personal}` })
+    expect(a.grants().filter(g => g.target === `keys:${personal}`).map(g => g.subject)).toContain(deviceSubjectOf(bare.publicKeyHex))
+    expect(a.holdsGroup(personal, bare.publicKeyHex)).toBe(true)
     for (const s of [a, b1, b2]) await s.close()
   }, 120_000)
 
@@ -2956,7 +2969,7 @@ describe('who holds a key group: an inheritance cut on keys:<g> and read grants 
     expect(rotated).toMatchObject({ ok: false, code: 'AUTHORITY_UNAUTHORIZED' })
 
     // Removing the phone rotates the personal group (the owner holds it) and the shared one
-    await a.removeMember(phone.publicKeyHex)
+    await a.removeDevice(phone.publicKeyHex)
     const at = a.session.authority!.latest().registers
     expect(at.groups.get(personal)!.currentEpoch).toBe(2)
     expect(at.groups.get(shared)!.currentEpoch).toBe(2)

@@ -1,7 +1,9 @@
 import { readFileSync } from 'node:fs'
 import { describe, expect, it } from 'vitest'
-import { bytesToHex, utf8 } from '@chronolog/canonical'
-import { PAGE } from '@chronolog/authority'
+import { bytesToHex, principalIdOfKeyHex, utf8 } from '@chronolog/canonical'
+import { PAGE, type SignerChange } from '@chronolog/authority'
+import { signerId } from './authority-signers.js'
+import { circleId } from './circles.js'
 import { CHANGES, changedRules, domainRules, type AuthorityRelation } from './authority-changes.js'
 import {
   admitAs, applyAuthorityFact, AuthorityRegisters, createAuthorityFact, deviceSubjectOf, evaluationOf, inviteIdOf, signInviteRedeem, signJoinAttestation,
@@ -20,8 +22,8 @@ import { STANDARD_AUTHORITY_RULES_REF } from '@chronolog/authority'
 const T0 = 1_000_000
 const LEDGER = 'money'
 const KEYS = 'a'.repeat(64)
-const [owner, second, writer, stranger, phone, issuer, inviteKey, guardian] =
-  Array.from({ length: 8 }, () => createLogIdentity()) as [LogPrincipalIdentity, LogPrincipalIdentity, LogPrincipalIdentity, LogPrincipalIdentity, LogPrincipalIdentity, LogPrincipalIdentity, LogPrincipalIdentity, LogPrincipalIdentity]
+const [owner, second, writer, stranger, phone, issuer, inviteKey, guardian, passkey] =
+  Array.from({ length: 9 }, () => createLogIdentity()) as [LogPrincipalIdentity, LogPrincipalIdentity, LogPrincipalIdentity, LogPrincipalIdentity, LogPrincipalIdentity, LogPrincipalIdentity, LogPrincipalIdentity, LogPrincipalIdentity, LogPrincipalIdentity]
 const pid = (who: LogPrincipalIdentity) => deviceSubjectOf(who.publicKeyHex)
 const PROGRAM = programRef(utf8('export default {}'))
 const OTHER = programRef(utf8('export default { other: true }'))
@@ -33,6 +35,7 @@ class Log {
   readonly genesis = buildLogGenesis({
     creator: owner, creatorAccountId: 'ann', createdAtMs: T0, trustedIssuers: [issuer.publicKeyHex],
     domains: [{ domain: LEDGER, topics: ['ledger'], isDefaultDomain: true }, { domain: 'notes', topics: ['list'] }],
+    signers: { proofs: { [signerId(passkey.publicKeyHex)]: 'passkey' } },
   }).genesis
   readonly rules = authorityGenesisOf(this.genesis)
   regs = AuthorityRegisters.initial(this.rules)
@@ -81,6 +84,8 @@ const redeem: Act = log => {
 }
 const asksToJoin = (log: Log) => log.act(owner, [{ relation: 'admission_mode', mode: 'approval' }])
   .act(stranger, [{ relation: 'join', accountId: 'carol', ...log.attest(stranger, 'carol') }])
+const asks = (...changes: SignerChange[]): AuthorityAssertion => ({ relation: 'signers_ask', changes, step: { number: 0, hash: '0'.repeat(64) } })
+const agrees: Act = log => by(passkey, { relation: 'signers_say', ask: [...log.regs.signersAsks.keys()][0]!, word: { yes: {} }, step: { number: 0, hash: '0'.repeat(64) } })(log)
 const byQuorum = (log: Log) => log.act(owner, [{ relation: 'quorum', quorum: { gated: ['govern'], threshold: 2, approvers: 'holders:govern' } }])
 const proposal = { relation: 'propose' as const, nonce: 'a'.repeat(32), expiresAtMs: T0 + 100_000, assertions: [{ relation: 'default_role' as const, role: 'reader' }] }
 const track = (scopes: readonly ('std' | 'template' | 'verifier')[]): AuthorityAssertion =>
@@ -176,6 +181,21 @@ const CASES: { readonly [R in AuthorityRelation]: { readonly waits?: Case; reado
   revoke_device: {
     waits: by(owner, { relation: 'revoke_device', principalHex: second.publicKeyHex }),
     atOnce: by(second, { relation: 'revoke_device', principalHex: second.publicKeyHex }),
+  },
+  remove_person: {
+    waits: by(owner, { relation: 'remove_person', accountId: 'ben' }),
+    atOnce: after(log => log.act(stranger, [{ relation: 'join', accountId: 'carol', ...log.attest(stranger, 'carol') }]).act(owner, [{ relation: 'grant', subject: 'acct:carol', role: 'writer', target: PAGE }]),
+      by(owner, { relation: 'remove_person', accountId: 'carol' })),
+  },
+  circle: { atOnce: by(second, { relation: 'circle', circle: circleId(principalIdOfKeyHex(second.publicKeyHex), 'a'.repeat(32)), keepers: [principalIdOfKeyHex(second.publicKeyHex)], members: [], gone: [] }) },
+  seat_secret: { atOnce: by(second, { relation: 'seat_secret', changingHex: hex, lastingHex: hex }) },
+  new_seat: { atOnce: by(owner, { relation: 'new_seat', person: 'acct:ben' }) },
+  refresh: { atOnce: after(log => { log.act(owner, [{ relation: 'grant', subject: 'acct:ben', role: 'writer', target: 'topic:list', untilMs: log.time + 10 }]); log.time += 20 }, by(owner, { relation: 'refresh', people: ['acct:ben'] })) },
+  audience: { atOnce: by(owner, { relation: 'audience', name: 'editors', question: { caps: ['write'], target: PAGE } }) },
+  signers_ask: { atOnce: by(owner, asks({ admit: signerId(second.publicKeyHex), lists: { closings: 1 } })) },
+  signers_say: {
+    waits: after(log => log.act(owner, [asks({ admit: signerId(second.publicKeyHex), lists: { closings: 1 } })]), agrees),
+    atOnce: after(log => log.act(owner, [asks({ by: null, waitMs: 30 * 86_400_000 })]), agrees),
   },
   revoke_keyring: {
     waits: after(keyringOf(second), by(owner, { relation: 'revoke_keyring', principalHex: phone.publicKeyHex, keeps: [] })),
@@ -327,7 +347,7 @@ describe('what waits in a domain with a waiting time', () => {
 
   it('stands in the document, row for row', () => {
     const doc = readFileSync(new URL('../../../docs/AUTHORITY_MODEL.md', import.meta.url), 'utf8')
-    const section = doc.slice(doc.indexOf('### 2.9 '), doc.indexOf('## 3. '))
+    const section = doc.slice(doc.indexOf('### 2.9 '), doc.indexOf('### 2.10 '))
     const rows = Object.entries(CHANGES).map(([relation, row]) => {
       if ('waits' in row) return `| \`${relation}\` | waits | ${row.waits} |`
       if ('waitsIf' in row) return `| \`${relation}\` | waits if | ${row.waitsIf}; otherwise ${row.otherwise} |`

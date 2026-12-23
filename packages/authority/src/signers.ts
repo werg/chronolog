@@ -1,0 +1,458 @@
+/**
+ * Who signs for a log, as rows of the authority's state (docs/AUTHORITY_MODEL.md §2.11). A log has one chain of
+ * steps, and only a step changes who signs:
+ *
+ *     signers                          `Signers`: the last step, whose keys make the next one, who counts the days
+ *     signerLists/<purpose>            `SignerList`
+ *     signersEnded/<purpose>/<key>     the last votes of a key that left this list, by domain
+ *     signerSteps/<number>             `StepRecord`
+ *     signersAsks/<ask>                `SignersAsk`: what somebody asked for and is not in force
+ *
+ * Purposes:
+ *
+ *     roots       the roots of the log's state, and with them the views it exports
+ *     closings    what closes a time
+ *     list        Home's list of its owners' keys, any one of them signs. It says nothing of roots or closings:
+ *                 a recovery key kept with the account signs here, so that whoever lost all devices is known to other pages at once
+ *
+ * `roots:<domain>` and `closings:<domain>` where a domain's record names signers of its own.
+ *
+ * Every yes and every no is a fact of its own, and the one that is still missing makes the step. Whoever loses a
+ * right in the authority stays a signer until a step takes them off: else one admin would decide who has more
+ * than half. The fold judges no votes, since those are not in the authority's log, and not which of two steps after the
+ * same list a device holds: whoever checks what is final does (docs/FINALITY.md). No row changes by time alone.
+ * A key stands here by its id, 64 hex digits; whoever signs sends the key itself along.
+ *
+ * One chain means one owner, or one group, for all lists of a log. Where others are to decide who signs for a part, that part is a log of its own.
+ */
+import type { StepName } from './step.js'
+import { bytesToHex, type CborValue, encodeCanonicalCbor, sha256Sync } from '@chronolog/canonical'
+import { NO_END } from './seats.js'
+
+export type SignersQuorum = number | 'majority' | 'all' | 'any'
+export type ProofKind = 'passkey' | 'code'
+
+/** One key of a list. */
+export interface Signer {
+  /** What it counts for, 1 unless the log weighs its signers. */
+  readonly weight: number
+  /** The end of its right in minutes, `NO_END` for none. */
+  readonly until: number
+  /** The number of the step that let it in, 0 for the first list. */
+  readonly since: number
+}
+
+/** What the log says of a list. */
+export interface ListSettings {
+  readonly quorum: SignersQuorum
+  /** With how many left nothing final becomes open again; null: the usual, 1 of 2 and else the quorum. */
+  readonly least: number | null
+  /** The weight of signers that may lie. */
+  readonly liars: number
+  /** How far ahead of a closing a signer may jump (ms); null where the log says nothing of it. */
+  readonly spanMs: number | null
+  /** What an entry gets on equal votes. */
+  readonly tie: 'in' | 'out'
+}
+
+export interface SignerList {
+  /** The settlement rules the list goes by. */
+  readonly rules: string
+  readonly settings: ListSettings
+  readonly signers: Readonly<Record<string, Signer>>
+  /** What the settings come to for these signers: the weight a signature of the list takes, … */
+  readonly need: number
+  readonly least: number
+  readonly liars: number
+}
+
+/** The owner's keys behind a step: the passkey, the recovery code, more than half of the devices. */
+export interface OwnerKeys {
+  readonly passkey: boolean
+  readonly code: boolean
+  readonly half: boolean
+}
+
+/**
+ * People who can stand in for the recovery code: with as much weight as `threshold` they are it, and no third proof
+ * beside it, or whoever has the paper and the helpers had two keys. They sign, each with their own key, so everybody sees who did, nobody
+ * holds the code afterwards, and one who is replaced by a step counts no more.
+ */
+export interface Helpers {
+  readonly weights: Readonly<Record<string, number>>
+  readonly threshold: number
+}
+
+export interface Signers {
+  /** The last step, and the keys behind it, by which it stands against another step after the same list (`goesOver`). */
+  readonly step: StepName & { readonly keys: OwnerKeys }
+  /** The steps without both proofs that can still be gone back over (`goesOver`), and until when (ms). */
+  readonly former: readonly { readonly number: number; readonly untilMs: number }[]
+  /**
+   * The devices that make "more than half", each counted once whatever they sign, with the number of the step that let it in. A key that is on a list and not
+   * here is a service. It votes on results, but is no part of an owner's half: else a stolen laptop and the service were that.
+   */
+  readonly devices: Readonly<Record<string, number>>
+  /** The passkeys and recovery codes that count: those the log's start or a step named. One that a device merely enrols counts for nothing here, or a stolen laptop would enrol its own. */
+  readonly proofs: Readonly<Record<string, ProofKind>>
+  readonly helpers: Helpers | null
+  /** Who counts the days of what waits: the service, or somebody of a group that has no proofs. Null: nobody does, and one key alone changes nothing. */
+  readonly by: string | null
+  /** How long a change by one key alone waits, and how long a device still goes over to a stronger one (ms). */
+  readonly waitMs: number
+}
+
+export type SignerChange =
+  /** Off the devices and every list. */
+  | { readonly remove: readonly string[] }
+  /** One more device, with its weight on each list named. A keyring goes on Home's `list` only and is no device. */
+  | { readonly admit: string; readonly lists: Readonly<Record<string, number>>; readonly until?: number }
+  /** New proofs. They end all there were, and the helpers. */
+  | { readonly proofs: Readonly<Record<string, ProofKind>>; readonly helpers: Helpers | null }
+  /** Another service in place of one, on all its lists and for the days (`with` null: none). */
+  | { readonly service: string; readonly with: string | null }
+  | { readonly by: string | null; readonly waitMs: number }
+  | { readonly list: string; readonly settings: ListSettings }
+  /**
+   * Who orders these domains from now on: the whole new finality of each, in canonical bytes (hex). One step so
+   * replaces several lost members of a committee, makes one of a single orderer, or takes a stolen key out
+   * of all its domains. A key that orders is in no list, only here; a new one never ordered here and never was a device.
+   */
+  | { readonly orders: Readonly<Record<string, string>> }
+
+/** A yes brings, for each key it lets go, the last votes its signer has of it, by domain (null: none). */
+export type SignersWord =
+  | { readonly yes: Readonly<Record<string, Readonly<Record<string, string | null>>>> }
+  | { readonly no: true }
+  /**
+   * The word of whoever counts the days, signed at their end: they had this from `from` to `to`, nobody
+   * stopped it, and after this list it is the only one they sign.
+   */
+  | { readonly from: number; readonly to: number }
+
+/** Something asked for, after the list in force: a step ends all that waits. Without a key behind it, it is a proposal. */
+export interface SignersAsk {
+  readonly changes: readonly SignerChange[]
+  readonly author: string
+  readonly at: number
+  /** Who said yes, with the votes they brought, and who said no. Nobody takes a yes back: else whoever has a copy of the passkey ends what its owner asked for. */
+  readonly yes: Readonly<Record<string, Extract<SignersWord, { yes: unknown }>['yes']>>
+  readonly no: readonly string[]
+  /** Since when one of the owner's keys stands behind it (ms); from then on the days count. */
+  readonly since: number | null
+}
+
+/** What a step was made of. With these a reader who sees one list goes from step to step by the hashes of the others. */
+export interface StepRecord {
+  readonly hash: string
+  /** The fact that asked for it, and when it came into force (ms). Not in the hash: the same changes after the same list are one step, whoever asked and signed. */
+  readonly ask: string
+  readonly at: number
+  /** The hash of the changes. */
+  readonly changes: string
+  /** The hash of each list after it, and of `Signers` without its step (`''`). */
+  readonly lists: Readonly<Record<string, string>>
+}
+
+export interface SignersState {
+  signers: Signers
+  readonly lists: Map<string, SignerList>
+  /** By `<purpose>/<key>`. Several ids for a domain where those who stayed name different ones: the latest of that key's votes counts. */
+  readonly ended: Map<string, Readonly<Record<string, readonly string[]>>>
+  readonly steps: Map<string, StepRecord>
+  readonly asks: Map<string, SignersAsk>
+}
+
+const DAY = 24 * 60 * 60 * 1000
+export const USUAL_WAIT_MS = 7 * DAY
+export const USUAL_LIST: ListSettings = { quorum: 'majority', least: null, liars: 0, spanMs: null, tie: 'in' }
+/** Above so many signers a log always needs its full number. */
+export const MAX_WITHOUT = 16
+/** The most keys a list or the devices have, and changes one ask has. */
+export const MAX_SIGNERS = 256
+export const MAX_SIGNER_CHANGES = 16
+export const MAX_HELPERS = 16
+/**
+ * How many steps without both proofs there are at most while the first of them can be gone back over. A further one is refused, and none of
+ * the former gives way: else a thief made so many that nobody could go back to the owner's list.
+ */
+export const MAX_FORMER = 4
+const START = '0'.repeat(64)
+const NO_KEYS: OwnerKeys = { passkey: false, code: false, half: false }
+
+const howMany = ({ passkey, code, half }: OwnerKeys): number => Number(passkey) + Number(code) + Number(half)
+
+/**
+ * From when a change may be carried out, or null if it can't be, or not yet. What the owner's keys can
+ * do is said in these three functions and nowhere else.
+ *
+ * Any two act at once. One alone waits, since it may be stolen, and the days are the service's to count: a
+ * date of its author's own may be false, and an ask that was kept back is one nobody could stop.
+ */
+export function signerChange(keys: OwnerKeys, at: number, waited: { readonly from: number; readonly to: number } | null, { by, waitMs }: Pick<Signers, 'by' | 'waitMs'>): number | null {
+  const n = howMany(keys)
+  if (n >= 2) return at
+  return n === 1 && by !== null && waited !== null && waited.to - waited.from >= waitMs ? waited.to : null
+}
+
+/** Whether those who said no stop what waits: with any of the keys, and one of the devices. */
+export const mayStop = (by: OwnerKeys & { readonly device: boolean }): boolean => by.device && howMany(by) > 0
+
+/**
+ * Of two steps after the same list, whether a device that has held `held` for `heldMs` goes over to `other`: to the one with more
+ * keys, and to passkey and code rather than one of them with votes. Between equals each keeps what it holds, and after the days
+ * that one key alone waits nobody goes back. They are those of the list `before` both: a step that sets another number could
+ * otherwise make itself one that nobody goes back over.
+ */
+export function goesOver(held: OwnerKeys, heldMs: number, other: OwnerKeys, before: Pick<Signers, 'waitMs'>): boolean {
+  const strength = (keys: OwnerKeys): number => 2 * howMany(keys) + Number(bothProofs(keys))
+  return heldMs < before.waitMs && strength(other) > strength(held)
+}
+
+const bothProofs = ({ passkey, code }: OwnerKeys): boolean => passkey && code
+
+/**
+ * Whether a step may make a list weaker: a shorter wait, and in a ledger higher limits. Never while a former step can be gone back
+ * over, whoever asks: with two keys a thief names proofs of their own, and has both in the next step.
+ */
+export const mayWeaken = (keys: OwnerKeys, waited: boolean, former: number): boolean => former === 0 && (waited || bothProofs(keys))
+
+/** Whether a key has a word in who signs. */
+const hasWord = (key: string, { devices, proofs, helpers }: Pick<Signers, 'devices' | 'proofs' | 'helpers'>): boolean => key in devices || key in proofs || (helpers !== null && key in helpers.weights)
+
+/** The keys behind what `who` say, by the devices, proofs and helpers that stand now. */
+export function keysOf(who: Iterable<string>, { devices, proofs, helpers }: Pick<Signers, 'devices' | 'proofs' | 'helpers'>): OwnerKeys & { readonly device: boolean } {
+  const kinds = new Set<ProofKind>()
+  let n = 0, weight = 0
+  for (const key of who) {
+    if (key in devices) n++
+    else if (proofs[key] !== undefined) kinds.add(proofs[key])
+    else weight += helpers?.weights[key] ?? 0
+  }
+  return { passkey: kinds.has('passkey'), code: kinds.has('code') || (helpers !== null && weight >= helpers.threshold), half: 2 * n > Object.keys(devices).length, device: n > 0 }
+}
+
+const weightOf = (signers: Readonly<Record<string, Signer>>, only: (s: Signer) => boolean = () => true): number =>
+  Object.values(signers).reduce((w, s) => w + (only(s) ? s.weight : 0), 0)
+
+/** A list as its settings and signers make it, or why it can't stand. */
+export function signerList(rules: string, settings: ListSettings, signers: Readonly<Record<string, Signer>>): SignerList | string {
+  const n = Object.keys(signers).length, total = weightOf(signers), { quorum } = settings
+  if (n > MAX_SIGNERS) return `a list has at most ${MAX_SIGNERS} signers`
+  const need = total === 0 || quorum === 'any' ? 1 : quorum === 'all' ? total : quorum === 'majority' ? Math.floor(total / 2) + 1 : Math.min(quorum, total)
+  if (total > 0 && weightOf(signers, s => s.until === NO_END) < need) return 'as many signers as it takes have no end'
+  if (settings.least !== null && n > MAX_WITHOUT && settings.least < need) return `with more than ${MAX_WITHOUT} signers it takes the full number`
+  const least = Math.min(settings.least ?? (n === 2 ? 1 : need), need)
+  return { rules, settings, signers, need, least, liars: Math.max(0, Math.min(settings.liars, Math.floor((total - 1) / 3), need - 1)) }
+}
+
+/** What a step sets, and its hash covers. */
+type SignersNow = Omit<Signers, 'step' | 'former'>
+
+/** The state a log begins with. */
+export function firstSigners(first: SignersNow, lists: Iterable<readonly [string, SignerList]>, into: Pick<SignersState, 'lists'>): Signers {
+  for (const [purpose, list] of lists) into.lists.set(purpose, list)
+  return { step: { number: 0, hash: START, keys: NO_KEYS }, former: [], ...first }
+}
+
+/** A row as canonical CBOR has it: objects are maps by name. */
+const plain = (v: unknown): CborValue => typeof v === 'number' ? BigInt(v) : Array.isArray(v) ? v.map(plain)
+  : v !== null && typeof v === 'object' ? new Map(Object.entries(v).map(([k, x]) => [k, plain(x)])) : v as CborValue
+const hashed = (use: string, value: unknown): string => bytesToHex(sha256Sync(encodeCanonicalCbor([`chronolog/${use}/v1`, plain(value)])))
+/** What a step's hash has of a list. */
+export const signerListHash = (list: SignerList): string => hashed('signer-list', list)
+export const signerChangesHash = (changes: readonly SignerChange[]): string => hashed('signer-changes', changes)
+export const stepHash = (log: string, number: number, before: string, { changes, lists }: Pick<StepRecord, 'changes' | 'lists'>): string => hashed('signers-step', { log, number, before, changes, lists })
+
+/** What is wrong with who stands where, or null. */
+export function signersProblem({ devices, proofs, helpers, by }: SignersNow, lists: ReadonlyMap<string, SignerList>): string | null {
+  const proven = Object.keys(proofs)
+  if (Object.keys(devices).length > MAX_SIGNERS) return `a log has at most ${MAX_SIGNERS} devices that sign`
+  if (proven.some(key => key in devices)) return 'one key is not two: a proof is no device'
+  if (proven.some(key => [...lists].some(([purpose, l]) => purpose !== 'list' && key in l.signers))) return 'a proof signs nothing but the list of keys'
+  if (helpers !== null) {
+    const all = Object.values(helpers.weights)
+    if (all.length > MAX_HELPERS || helpers.threshold > all.reduce((a, b) => a + b, 0)) return `up to ${MAX_HELPERS} helpers who can reach the threshold`
+    if (Object.keys(helpers.weights).some(key => key in devices || key in proofs || key === by)) return 'a helper is somebody else'
+  }
+  if (by !== null && (by in proofs || ((proven.length > 0 || helpers !== null) && by in devices))) return "whoever counts the days is none of the owner's own keys"
+  return null
+}
+
+/** What the log knows a key as now; null: nothing, or it was removed. */
+export type KeyKind = (key: string) => 'device' | 'keyring' | 'orders' | null
+
+/** The lists after `changes`, or why there are none. */
+function changed(state: SignersState, changes: readonly SignerChange[], kindOf: KeyKind): { readonly signers: SignersNow; readonly lists: Map<string, SignerList>; readonly gone: ReadonlySet<string> } | string {
+  let { devices, proofs, helpers, by, waitMs } = state.signers
+  const since = state.signers.step.number + 1
+  const drafts = new Map([...state.lists].map(([purpose, l]) => [purpose, { settings: l.settings, signers: { ...l.signers } }]))
+  const gone = new Set<string>()
+  const leaves = (key: string): boolean => {
+    let was = key in devices
+    devices = Object.fromEntries(Object.entries(devices).filter(([k]) => k !== key))
+    for (const d of drafts.values()) if (key in d.signers) { was = true; delete d.signers[key] }
+    if (was) gone.add(key)
+    return was
+  }
+  for (const c of changes) {
+    if ('remove' in c) {
+      for (const key of c.remove) if (!leaves(key)) return 'only a signer is removed'
+    } else if ('admit' in c) {
+      if (c.admit in devices) return 'this device stands already'
+      const kind = kindOf(c.admit), keyring = kind === 'keyring'
+      if (kind !== 'device' && !keyring) return 'only a device of this log is let in'
+      if (keyring && Object.keys(c.lists).some(purpose => purpose !== 'list')) return 'a keyring signs nothing but the list of keys'
+      if (!keyring) devices = { ...devices, [c.admit]: since }
+      for (const [purpose, weight] of Object.entries(c.lists)) {
+        const d = drafts.get(purpose)
+        if (d === undefined) return `no list ${purpose}`
+        d.signers[c.admit] = { weight, until: c.until ?? NO_END, since }
+      }
+    } else if ('proofs' in c) {
+      ({ proofs, helpers } = c)
+    } else if ('service' in c) {
+      if (c.service in devices || (c.with !== null && kindOf(c.with) !== null)) return 'a service is no device, and orders nothing'
+      if (c.service !== by && ![...drafts.values()].some(d => c.service in d.signers)) return 'this service does nothing here'
+      for (const d of drafts.values()) {
+        const had = d.signers[c.service]
+        if (had === undefined) continue
+        delete d.signers[c.service]
+        if (c.with !== null) d.signers[c.with] = { ...had, since }
+      }
+      gone.add(c.service)
+      if (by === c.service) by = c.with
+    } else if ('waitMs' in c) {
+      ({ by, waitMs } = c)
+    } else if ('list' in c) {
+      const d = drafts.get(c.list)
+      if (d === undefined) return `no list ${c.list}`
+      d.settings = c.settings
+    }
+  }
+  const lists = new Map<string, SignerList>()
+  for (const [purpose, d] of drafts) {
+    const had = state.lists.get(purpose)!, list = signerList(had.rules, d.settings, d.signers)
+    if (typeof list === 'string') return list
+    if (Object.keys(d.signers).length === 0 && Object.keys(had.signers).length > 0) return `nobody would sign ${purpose}`
+    lists.set(purpose, list)
+  }
+  const signers = { devices, proofs, helpers, by, waitMs }
+  return signersProblem(signers, lists) ?? { signers, lists, gone }
+}
+
+export interface SignersRefusal { readonly code: 'SIGNERS_UNAUTHORIZED' | 'SIGNERS_ASK_UNKNOWN' | 'SIGNERS_STEP_TAKEN' | 'SIGNERS_WAITS' | 'SIGNERS_FULL' | 'SIGNERS_INVALID'; readonly reason: string }
+/** What a fact did: it waits, it ended the ask, or it made the step, which may name who orders from now on. */
+export type SignersOutcome = 'waits' | 'stopped' | { readonly step: StepName; readonly orders: Readonly<Record<string, string>> }
+
+const refuse = (code: SignersRefusal['code'], reason: string): SignersRefusal => ({ code, reason })
+const NO_WORD = refuse('SIGNERS_UNAUTHORIZED', "only the owner's proofs, their helpers and the devices that stand decide who signs")
+
+/** `author` asks for changes with the fact `id`, which is its own yes too. */
+export function askSigners(log: string, state: SignersState, id: string, author: string, changes: readonly SignerChange[], named: StepName, at: number, kindOf: KeyKind): SignersOutcome | SignersRefusal {
+  if (!hasWord(author, state.signers)) return NO_WORD
+  const problem = changed(state, changes, kindOf)
+  if (typeof problem === 'string') return refuse('SIGNERS_INVALID', problem)
+  // Of each author one proposal
+  for (const [old, a] of state.asks) if (a.author === author && a.since === null) state.asks.delete(old)
+  state.asks.set(id, { changes, author, at, yes: {}, no: [], since: null })
+  return saySigners(log, state, id, author, { yes: {} }, named, at, kindOf)
+}
+
+/** `author` says a word to an ask. `state` is the caller's own copy: on a refusal it is thrown away. */
+export function saySigners(log: string, state: SignersState, id: string, author: string, word: SignersWord, named: StepName, at: number, kindOf: KeyKind): SignersOutcome | SignersRefusal {
+  const { signers } = state, ask = state.asks.get(id), counts = 'to' in word
+  if (counts && author !== signers.by) return refuse('SIGNERS_UNAUTHORIZED', 'only whoever the log names counts the days')
+  if (!counts && !hasWord(author, signers)) return NO_WORD
+  // Whoever says a word knows the list it is about
+  if (named.number !== signers.step.number || named.hash !== signers.step.hash) return refuse('SIGNERS_STEP_TAKEN', 'another step is in force')
+  if (ask === undefined) return refuse('SIGNERS_ASK_UNKNOWN', 'nothing with this id waits')
+  const no = 'no' in word ? [...new Set([...ask.no, author])].sort() : ask.no
+  if (mayStop(keysOf(no, signers))) {
+    state.asks.delete(id)
+    return 'stopped'
+  }
+  const yes = 'yes' in word ? { ...ask.yes, [author]: word.yes } : ask.yes
+  const { device, ...keys } = keysOf(Object.keys(yes), signers)
+  const now: SignersAsk = { ...ask, yes, no, since: howMany(keys) === 0 ? null : ask.since ?? at }
+  if (counts && (now.since === null || word.from < now.since || word.to > at || word.to - word.from < signers.waitMs)) return refuse('SIGNERS_UNAUTHORIZED', 'the days begin with the first key and are over')
+  if (signerChange(keys, at, counts ? word : null, signers) === null) {
+    // One waits under each key. Whoever could stop the others puts theirs in their place, in one act: else somebody with the same passkey got in between
+    if ('yes' in word) for (const [other, a] of state.asks) {
+      if (other === id || a.since === null) continue
+      const theirs = keysOf(Object.keys(a.yes), signers)
+      if (mayStop({ ...keys, device })) state.asks.delete(other)
+      else if ((keys.passkey && theirs.passkey) || (keys.code && theirs.code)) return refuse('SIGNERS_WAITS', 'something else waits under this key: a device with one of the keys stops it')
+    }
+    state.asks.set(id, now)
+    return 'waits'
+  }
+  const former = signers.former.filter(f => at < f.untilMs)
+  if (!bothProofs(keys) && former.length >= MAX_FORMER) return refuse('SIGNERS_FULL', `after ${MAX_FORMER} steps the next takes passkey and code, until the first cannot be gone back over`)
+  const after = changed(state, ask.changes, kindOf)
+  if (typeof after === 'string') return refuse('SIGNERS_INVALID', after)
+  if (after.signers.waitMs < signers.waitMs && !mayWeaken(keys, counts, former.length)) {
+    return refuse('SIGNERS_INVALID', 'a shorter wait takes passkey and code, or a change that waited, and no former step that can be gone back over')
+  }
+  const number = signers.step.number + 1
+  const record = { ask: id, at, changes: signerChangesHash(ask.changes), lists: { '': hashed('signers', after.signers), ...Object.fromEntries([...after.lists].map(([purpose, l]) => [purpose, signerListHash(l)])) } }
+  const step = { number, hash: stepHash(log, number, signers.step.hash, record) }
+  for (const [purpose, list] of after.lists) {
+    const had = state.lists.get(purpose)!
+    for (const key of Object.keys(list.signers)) state.ended.delete(`${purpose}/${key}`)
+    for (const key of after.gone) if (key in had.signers && !(key in list.signers)) state.ended.set(`${purpose}/${key}`, lastVotes(Object.values(yes).map(votes => votes[key] ?? {})))
+    if (signerListHash(list) !== signerListHash(had)) state.lists.set(purpose, list)
+  }
+  state.steps.set(String(number), { hash: step.hash, ...record })
+  state.signers = { step: { ...step, keys }, former: bothProofs(keys) ? former : [...former, { number, untilMs: at + signers.waitMs }], ...after.signers }
+  // Whoever could stop what still waits may be another one now
+  state.asks.clear()
+  return { step, orders: ask.changes.reduce<Readonly<Record<string, string>>>((all, c) => ('orders' in c ? { ...all, ...c.orders } : all), {}) }
+}
+
+function lastVotes(told: readonly Readonly<Record<string, string | null>>[]): Readonly<Record<string, readonly string[]>> {
+  const out = new Map<string, Set<string>>()
+  for (const votes of told) for (const [domain, id] of Object.entries(votes)) {
+    const ids = out.get(domain) ?? new Set<string>()
+    out.set(domain, id === null ? ids : ids.add(id))
+  }
+  return Object.fromEntries([...out].sort(([a], [b]) => (a < b ? -1 : 1)).map(([domain, ids]) => [domain, [...ids].sort()]))
+}
+
+// What comes in a fact
+
+const KEY = /^[0-9a-f]{64}$/u
+export const isSignerKey = (v: unknown): v is string => typeof v === 'string' && KEY.test(v)
+const isCount = (v: unknown, least = 0): v is number => Number.isSafeInteger(v) && (v as number) >= least
+const isRecord = (v: unknown): v is Record<string, unknown> => v !== null && typeof v === 'object' && !Array.isArray(v) && !(v instanceof Uint8Array) && !(v instanceof Map)
+const has = (v: Record<string, unknown>, ...names: readonly string[]): boolean => Object.keys(v).length === names.length && names.every(n => n in v)
+const every = (v: unknown, name: (k: string) => boolean, value: (x: unknown) => boolean, most: number): boolean =>
+  isRecord(v) && Object.keys(v).length <= most && Object.entries(v).every(([k, x]) => name(k) && value(x))
+const isName = (v: unknown): v is string => typeof v === 'string' && v.length > 0 && v.length <= 256
+
+export function isListSettings(v: unknown): v is ListSettings {
+  return isRecord(v) && has(v, 'quorum', 'least', 'liars', 'spanMs', 'tie') && (['majority', 'all', 'any'].includes(v['quorum'] as string) || isCount(v['quorum'], 1))
+    && (v['least'] === null || isCount(v['least'], 1)) && isCount(v['liars']) && (v['spanMs'] === null || isCount(v['spanMs'])) && (v['tie'] === 'in' || v['tie'] === 'out')
+}
+
+const isHelpers = (v: unknown): boolean => isRecord(v) && has(v, 'weights', 'threshold') && every(v['weights'], isSignerKey, w => isCount(w, 1) && w <= 0xffff, MAX_HELPERS) && isCount(v['threshold'], 1)
+
+function isSignerChange(v: unknown): v is SignerChange {
+  if (!isRecord(v)) return false
+  if ('remove' in v) return has(v, 'remove') && Array.isArray(v['remove']) && v['remove'].length > 0 && v['remove'].length <= MAX_SIGNERS && v['remove'].every(isSignerKey)
+  if ('admit' in v) return (has(v, 'admit', 'lists') || (has(v, 'admit', 'lists', 'until') && isCount(v['until'], 1))) && isSignerKey(v['admit']) && every(v['lists'], isName, w => isCount(w, 1), 64)
+  if ('proofs' in v) return has(v, 'proofs', 'helpers') && every(v['proofs'], isSignerKey, k => k === 'passkey' || k === 'code', 16) && (v['helpers'] === null || isHelpers(v['helpers']))
+  if ('service' in v) return has(v, 'service', 'with') && isSignerKey(v['service']) && (v['with'] === null || isSignerKey(v['with'])) && v['with'] !== v['service']
+  if ('waitMs' in v) return has(v, 'by', 'waitMs') && (v['by'] === null || isSignerKey(v['by'])) && isCount(v['waitMs']) && v['waitMs'] <= 366 * DAY
+  if ('list' in v) return has(v, 'list', 'settings') && isName(v['list']) && isListSettings(v['settings'])
+  return has(v, 'orders') && every(v['orders'], isName, x => typeof x === 'string' && /^(?:[0-9a-f]{2})+$/u.test(x), 256)
+}
+
+export const areSignerChanges = (v: unknown): v is readonly SignerChange[] =>
+  Array.isArray(v) && v.length > 0 && v.length <= MAX_SIGNER_CHANGES && v.every(isSignerChange) && v.filter(c => 'orders' in c).length <= 1
+
+export function isSignersWord(v: unknown): v is SignersWord {
+  if (!isRecord(v)) return false
+  if ('yes' in v) return has(v, 'yes') && every(v['yes'], isSignerKey, votes => every(votes, isName, id => id === null || isSignerKey(id), 256), MAX_SIGNERS)
+  return (has(v, 'no') && v['no'] === true) || (has(v, 'from', 'to') && isCount(v['from']) && isCount(v['to'], v['from']))
+}

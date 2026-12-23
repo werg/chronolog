@@ -37,6 +37,7 @@ import {
 } from '@chronolog/kernel'
 import type { NegentropyItem } from '@chronolog/kernel'
 import {
+  genesisSigners,
   ANYONE,
   PAGE,
   SIGNED_IN,
@@ -267,7 +268,7 @@ function measureAuthorityAdmission(members: number, samples: number): { readonly
   const logId = bytesToHex(sha256Sync(utf8(`bench:authority-admission:${members}`)))
   const genesis: AuthorityGenesis = {
     logId,
-    creatorPublicKeyHex: owner.publicKeyHex,
+    creatorPublicKeyHex: owner.publicKeyHex, signers: genesisSigners(owner.publicKeyHex),
     creatorAccountId: 'acct:owner',
     authorityRules: STANDARD_AUTHORITY_RULES_REF,
     roles: STANDARD_ROLES_REF,
@@ -363,7 +364,7 @@ async function measureDelegationImport(size: number): Promise<{
   const owner = createLogIdentity()
   const logId = bytesToHex(sha256Sync(utf8(`bench:delegation-import:${size}`)))
   const genesis: AuthorityGenesis = {
-    logId, creatorPublicKeyHex: owner.publicKeyHex, creatorAccountId: 'acct:owner',
+    logId, creatorPublicKeyHex: owner.publicKeyHex, signers: genesisSigners(owner.publicKeyHex), creatorAccountId: 'acct:owner',
     authorityRules: STANDARD_AUTHORITY_RULES_REF, roles: STANDARD_ROLES_REF, grants: [{ subject: SIGNED_IN, role: 'writer', target: PAGE }], trustedIssuers: [], maxAttestationSkewMs: 300_000,
   }
   let regs = AuthorityRegisters.initial(genesis)
@@ -473,7 +474,7 @@ async function measureKeyDelivery(members: number): Promise<{ readonly deliver: 
   await again.sync()
   const fresh = take()
   // The removal's rotation seals to every remaining member
-  await again.removeMember(device(0))
+  await again.removeDevice(device(0))
   const rotate = take()
   await again.close()
   return { deliver, fresh, rotate, deliverMs }

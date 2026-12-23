@@ -95,7 +95,7 @@ export {
   type LogCheckpointHeader,
   type LogCheckpointBundle,
   type LogCheckpointBase,
-  removeMemberAndRotateGroup,
+  removeDeviceAndRotateGroup,
   rotateGroupEpoch,
   // What a page needs beside the service: sessions, keys, groups and thin-client checks
   LogSession,
@@ -209,7 +209,7 @@ export function openLogServiceHost(options: {
   readonly autoAnchor?: boolean
   /** Public content shared by the logs of this host, read through (see `LogService`'s `sharedContent`). */
   readonly sharedContent?: SharedContentSource
-  /** Optional isolate-scoped cache of immutable `(logId, authorityRoot)` authority snapshots. */
+  /** Optional isolate-scoped cache of immutable `(logId, authorityVersion)` authority snapshots. */
   readonly authorityCache?: LogAuthorityCache
 }): LogServiceHost {
   assertKnownOptions(options, OPEN_LOG_SERVICE_HOST_OPTIONS, 'openLogServiceHost')

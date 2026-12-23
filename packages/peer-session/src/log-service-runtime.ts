@@ -24,13 +24,17 @@ import {
 import { decodeStateNode } from '@chronolog/materializer/state-node'
 import { guestQuotaExcluded, guestQuotaItem, guestQuotaLookBackMs, guestQuotaNewKey, guestQuotaWindow, type GuestQuotaItem } from './log-guest-quota.js'
 import type { GuestQuotaCarried } from './log-session-checkpoint-format.js'
-import { domainFactKey, factsNamedIn, historyRetentionOf, isBannedSigner, applyAuthorityFact, epochReaderExpired, partToAssertion, prepareAuthorityHooks, AUTHORITY_DOMAIN, domainPrivacyAt, AuthorityRegisters, evaluateAuthority, authorityStateOf, capable, deviceSubjectOf, opensGuestWrites, opensWrites, signsAs, signJoinAttestation, canonicalOrgGroups, validOrgGroups, MAX_ATTESTED_GROUPS, type JoinAttestation, verifyHostRequestSignature, accountBanSubject, guestStanding, guestContentStanding, isJoined, guestLimitsOf, canDecideDerivation, credentialOf, type HostRequestAction, type SignedHostRequest, laterSignedInGuest, guestMaySignal, signedInGuestOf, type SignedInGuest, mayRemove, viewSigners } from './datalog-authority.js'
-import { RegisterRowOrder, registerRowAt, registerRowChanges, registerRowPath, registersFromRows } from './authority-index.js'
+import { signerId } from './authority-signers.js'
+import { createAuthorityFact, domainFactKey, factsNamedIn, historyRetentionOf, isBannedSigner, applyAuthorityFact, epochReaderExpired, partToAssertion, prepareAuthorityHooks, AUTHORITY_DOMAIN, domainPrivacyAt, AuthorityRegisters, evaluateAuthority, authorityStateOf, capable, deviceSubjectOf, opensGuestWrites, opensWrites, signsAs, signJoinAttestation, canonicalOrgGroups, validOrgGroups, MAX_ATTESTED_GROUPS, type JoinAttestation, verifyHostRequestSignature, accountBanSubject, guestStanding, guestContentStanding, isJoined, guestLimitsOf, canDecideDerivation, credentialOf, type HostRequestAction, type SignedHostRequest, laterSignedInGuest, guestMaySignal, signedInGuestOf, type SignedInGuest, mayRemove, viewSigners } from './datalog-authority.js'
+import { registerRowAt, registerRowChanges, registerRowPath, registersFromRows } from './authority-index.js'
 import { resourceTarget } from './log-authority-view.js'
 import { can as canOn, PAGE } from '@chronolog/authority'
 import { declaredContent } from './log-programs.js'
 import { GENESIS_POSITION } from './domain-records.js'
 import { domainFinalityAt, registryAt } from './datalog-authority.js'
+import { inCircle } from './circles.js'
+import { isSeatGroup } from './authority-seats.js'
+import { seatBoxProblem, seatNames } from './seat-secrets.js'
 import { laneSegments, SessionLanes, type LaneSegment } from './log-session-lane.js'
 import { isSequencePolicy, packCertificate, sequenceBatchDigest, unpackCertificate, type PackedCertificate, type SequenceCertificate } from './settled-sequence.js'
 import { NOTICE_RESULT_BYTES, NOTICE_RESULT_COUNT, packResults, packResultsFromNodes, type ResultNode } from './log-result-nodes.js'
@@ -45,8 +49,8 @@ import {
 } from './log-session-identity.js'
 import { assertCreatorKey, assertForkBaseBeforeGenesis, familyAdmission, targetMatchesLog, computeGenesisLogId, authorityGenesisOf, logRecordsOf, genesisRecordOf, finalityOf, genesisRegistersOf } from './log-session-genesis.js'
 import { MAX_LOCKBOX_PRESENCE, lockboxRecipientDigest, MAX_EXPORTED_VIEW_READ, EXPORTED_VIEW_PAGE_BYTES, RESTORE_PAGE_ENTRIES, DEFAULT_INGRESS_WINDOW_MS, REQUEST_FRESHNESS_MS, PULL_PAGE_ENTRIES, BOOT_DELTA_ENTRIES, SUBMIT_BATCH_ENTRIES, LOG_BATCH_BYTES, acceptsDeflate, LOG_SERVICE_CONTENT_BATCH_BYTES, LOG_SERVICE_CONTENT_BATCH_PLAIN_BYTES, LOG_CHANGED_SIGNAL, LOG_SERVICE_CONTENT_CLOSURE_NODES, LOG_SERVICE_CONTENT_READ_AHEAD, LOG_SERVICE_CONTENT_READ_AHEAD_MAX, LOG_SERVICE_HOLDS_CONTENT_HASHES, NOTICE_MAX_ENTRIES, PUT_CERTIFICATES_BATCH, noticeTag, noticeForGuest, type LogChangeNotice } from './log-session-wire-limits.js'
-import { CHRONOLOG_PROTOCOL } from '@chronolog/protocol'
-import { ContentState, contentNamer, LogStoreKeys, type ContentMark, type StoredGenesis, ofThisBuild, encodeRecord, decodeRecord, type StoredAuthority, type StoredRegisterRecord, type StoredRegisters, type StoredLogMeta } from './log-session-storage.js'
+import { CHRONOLOG_PROTOCOL, isCircle } from '@chronolog/protocol'
+import { LogStoreKeys, type StoredGenesis, ofThisBuild, encodeRecord, decodeRecord, type StoredAuthority, type StoredLogMeta, ContentState, contentNamer, type ContentMark } from './log-session-storage.js'
 import {
   LogSignalAuthorUnknownError, atReceiverClock, checkPresenceChain, decodePresenceTick, isPresenceTick, signalClockOffset, signalKeyId, signalRecipientDigest, verifyLogSignalFrame,
   type LogSignalFrame, type PresenceTick,
@@ -62,8 +66,8 @@ interface HostLogState {
   authorityEvalFor: AuthorityRegisters
   /** The authored-order fold behind `authority`, built on first use and dropped when an authority fact arrives. */
   fold: AuthorityFold | null
-  /** The can-index root and the service's claim for it, at the latest authority statement. */
-  authorityRoot: string
+  /** Names the stored state of the authority: the hash of the state before and the rows a statement changed. */
+  authorityVersion: string
   /** Ingress events of the current rate window only. */
   ingressEvents: Array<{ readonly principal: string; readonly eventId: string; readonly time: number }>
   deleted: boolean
@@ -77,6 +81,12 @@ interface AuthorityFold {
   readonly latestTimeMs: number
   /** Keys known to hold (or not) an anchoring role at some authority state (`#maySign`). */
   readonly signers: Map<string, boolean>
+}
+
+/** What waits for this service's word (`#countDays`), by ask: since when a key stands behind it, when this service saw that, and whether the log refused its word. And the last step after which it gave one. */
+interface CountedDays {
+  readonly seen: Readonly<Record<string, { readonly since: number; readonly at: number; readonly refused?: true }>>
+  readonly signed: string | null
 }
 
 /** What this service, as a policy signer, has anchored of one domain (`anchor`). */
@@ -160,6 +170,8 @@ const EntryKeys = {
   /** The logs that owe a statement with no further write, and when (service clock): a service that starts wakes just these. */
   owed: 'anchor-owed/',
   nextAnchor: (logId: string) => `anchor-owed/${logId}`,
+  /** What waits for this service's word on who signs (`CountedDays`). */
+  counted: (logId: string) => `${LogStoreKeys.log(logId)}signers-counted`,
   checkpoint: (logId: string, domain: string) => `${LogStoreKeys.log(logId)}cp/${encodeURIComponent(domain)}`,
   /** Set while the domain's current checkpoint may still hold what the log withdrew or hid since: its bundle goes with the next one. */
   outdatedCheckpoint: (logId: string, domain: string) => `${LogStoreKeys.log(logId)}cpo/${encodeURIComponent(domain)}`,
@@ -274,24 +286,24 @@ export interface LogServiceOptions {
    */
   readonly sharedContent?: SharedContentSource
   /**
-   * Optional bounded cache of immutable `(logId, authorityRoot)` register + evaluation snapshots
+   * Optional bounded cache of immutable `(logId, authorityVersion)` register + evaluation snapshots
    * (`createLogAuthorityCache`), shared across stateless per-request `LogService` instances in one
    * isolate so repeated requests skip scanning register rows and re-evaluating Datalog authority.
    */
   readonly authorityCache?: LogAuthorityCache
 }
 
-/** Opaque isolate-scoped cache of immutable `(logId, authorityRoot)` authority snapshots. */
+/** Opaque isolate-scoped cache of immutable `(logId, authorityVersion)` authority snapshots. */
 export interface LogAuthorityCache {
   readonly maxEntries: number
   readonly entries: Map<string, {
-    readonly stored: StoredRegisters
+    readonly registers: AuthorityRegisters
     readonly authorityEval: ReferenceResult
     fold?: { readonly times: readonly number[]; readonly registers: readonly AuthorityRegisters[]; readonly latestTimeMs: number }
   }>
 }
 
-/** Create a bounded cache of immutable `(logId, authorityRoot)` authority snapshots for stateless hosts. */
+/** Create a bounded cache of immutable `(logId, authorityVersion)` authority snapshots for stateless hosts. */
 export function createLogAuthorityCache(maxEntries = 64): LogAuthorityCache {
   return { maxEntries: Math.max(1, Math.floor(maxEntries)), entries: new Map() }
 }
@@ -683,33 +695,30 @@ export class LogService {
   }
 
   #saveAuthority(log: HostLogState): void {
-    const auth: StoredAuthority = { root: log.authorityRoot }
-    this.#put(LogStoreKeys.auth(log.genesis.logId), auth)
-    this.#storedRegisters.set(log, this.#putRegisterRows(log.genesis.logId, this.#storedRegisters.get(log) ?? null, log.authority))
+    log.authorityVersion = this.#putAuthority(log.genesis.logId, this.#storedRegisters.get(log) ?? null, log.authority, log.authorityVersion)
+    this.#storedRegisters.set(log, log.authority)
+  }
+
+  /** Store the register rows that `registers` has otherwise than `stored` (null: every row). Returns the name of the new state. */
+  #putAuthority(logId: string, stored: AuthorityRegisters | null, registers: AuthorityRegisters, before = ''): string {
+    const changes = registerRowChanges(stored, registers)
+    for (const row of changes) {
+      const key = LogStoreKeys.authorityRow(logId, registerRowPath(row))
+      if (row.value === undefined) this.#del(key)
+      else this.#put(key, row.value)
+    }
+    const version = bytesToHex(sha256Sync(utf8(encodeLogWire([before, changes.map(row => [registerRowPath(row), row.value ?? null])]))))
+    this.#put(LogStoreKeys.auth(logId), { version } satisfies StoredAuthority)
+    return version
   }
 
   /** Registers each cached log's store rows hold (a log stored before this call writes only rows that changed). */
-  readonly #storedRegisters = new WeakMap<HostLogState, StoredRegisters>()
-
-  /** Store the register rows `registers` changed since `stored` (null: every row). */
-  #putRegisterRows(logId: string, stored: StoredRegisters | null, registers: AuthorityRegisters): StoredRegisters {
-    const order = stored?.order ?? new RegisterRowOrder()
-    for (const { row, ordinal } of order.place(registers, registerRowChanges(stored?.registers ?? null, registers))) {
-      const key = LogStoreKeys.authorityRow(logId, registerRowPath(row))
-      if (row.value === undefined) this.#del(key)
-      else this.#put(key, (ordinal === undefined ? { v: row.value } : { o: ordinal, v: row.value }) satisfies StoredRegisterRecord)
-    }
-    return { registers, order }
-  }
+  readonly #storedRegisters = new WeakMap<HostLogState, AuthorityRegisters>()
 
   /** The registers a log's store rows hold. */
-  async #readRegisterRows(logId: string): Promise<StoredRegisters> {
+  async #readRegisterRows(logId: string): Promise<AuthorityRegisters> {
     const prefix = LogStoreKeys.authorityRows(logId)
-    const rows = (await this.#scan(prefix)).map(e => {
-      const rec = decodeRecord<StoredRegisterRecord>(e.value)
-      return { row: registerRowAt(e.key.slice(prefix.length), rec.v), ...(rec.o !== undefined ? { ordinal: rec.o } : {}) }
-    })
-    return { registers: registersFromRows(rows), order: RegisterRowOrder.of(rows) }
+    return registersFromRows((await this.#scan(prefix)).map(e => registerRowAt(e.key.slice(prefix.length), decodeRecord(e.value))))
   }
 
   readonly #appended = new Set<string>()
@@ -792,15 +801,12 @@ export class LogService {
     return log
   }
 
-  #cacheAuthority(logId: string, root: string, stored: StoredRegisters, authorityEval: ReferenceResult): void {
+  #cacheAuthority(logId: string, version: string, registers: AuthorityRegisters, authorityEval: ReferenceResult): void {
     const cache = this.#authorityCache
-    if (cache === null || !root) return
-    const key = `${logId}:${root}`
+    if (cache === null || !version) return
+    const key = `${logId}:${version}`
     cache.entries.delete(key)
-    cache.entries.set(key, {
-      stored: { registers: stored.registers.clone(), order: stored.order.clone() },
-      authorityEval,
-    })
+    cache.entries.set(key, { registers, authorityEval })
     while (cache.entries.size > cache.maxEntries) {
       const oldest = cache.entries.keys().next().value
       if (oldest === undefined) break
@@ -812,7 +818,7 @@ export class LogService {
     let meta: StoredLogMeta | null
     let auth: StoredAuthority | null
     let ingress: HostLogState['ingressEvents'] | null
-    let stored: StoredRegisters
+    let authority: AuthorityRegisters
     let authorityEval: ReferenceResult
     let cachedFold: AuthorityFold | null = null
     if (this.#authorityCache !== null) {
@@ -826,38 +832,37 @@ export class LogService {
       auth = loadedAuth
       ingress = loadedIngress
       if (auth === null) throw new Error(`LOG_STORE_INCOMPLETE:${logId}`)
-      const cacheKey = `${logId}:${auth.root}`
+      const cacheKey = `${logId}:${auth.version}`
       const hit = this.#authorityCache.entries.get(cacheKey)
       if (hit !== undefined) {
         this.#authorityCache.entries.delete(cacheKey)
         this.#authorityCache.entries.set(cacheKey, hit)
-        stored = { registers: hit.stored.registers.clone(), order: hit.stored.order.clone() }
+        authority = hit.registers
         authorityEval = hit.authorityEval
         if (hit.fold !== undefined) {
           cachedFold = { times: hit.fold.times, registers: hit.fold.registers, latestTimeMs: hit.fold.latestTimeMs, signers: new Map() }
         }
       } else {
-        stored = await this.#readRegisterRows(logId)
-        authorityEval = evaluateAuthority(authorityGenesisOf(meta.genesis), stored.registers)
-        this.#cacheAuthority(logId, auth.root, stored, authorityEval)
+        authority = await this.#readRegisterRows(logId)
+        authorityEval = evaluateAuthority(authorityGenesisOf(meta.genesis), authority)
+        this.#cacheAuthority(logId, auth.version, authority, authorityEval)
       }
     } else {
       meta = await this.#meta(logId)
       // A deleted log keeps only its meta record: it is not found until restored (`beginRestore`)
       if (meta === null || meta.deleted) return null
-      const [loadedAuth, loadedIngress, loadedStored] = await readTogether(
+      const [loadedAuth, loadedIngress, loadedRegisters] = await readTogether(
         this.#get<StoredAuthority>(LogStoreKeys.auth(logId)),
         this.#get<HostLogState['ingressEvents']>(LogStoreKeys.ingress(logId)),
         this.#readRegisterRows(logId),
       )
       auth = loadedAuth
       ingress = loadedIngress
-      stored = loadedStored
+      authority = loadedRegisters
       if (auth === null) throw new Error(`LOG_STORE_INCOMPLETE:${logId}`)
-      authorityEval = evaluateAuthority(authorityGenesisOf(meta.genesis), stored.registers)
+      authorityEval = evaluateAuthority(authorityGenesisOf(meta.genesis), authority)
     }
     const genesis = meta.genesis
-    const authority = stored.registers
     const log: HostLogState = {
       genesis,
       authority,
@@ -865,11 +870,11 @@ export class LogService {
       authorityEval,
       authorityEvalFor: authority,
       fold: cachedFold,
-      authorityRoot: auth.root,
+      authorityVersion: auth.version,
       ingressEvents: ingress ?? [],
       deleted: meta.deleted,
     }
-    this.#storedRegisters.set(log, stored)
+    this.#storedRegisters.set(log, authority)
     this.#touched.add(logId)
     this.#logs.set(logId, log)
     // A service that comes up again still owes what it owed: nobody has to write first
@@ -882,8 +887,13 @@ export class LogService {
     return new NegentropyIndex({ get: key => this.#get(key), put: (key, value) => this.#put(key, value) }, LogStoreKeys.negentropy(logId, domain))
   }
 
-  #putLockbox(log: HostLogState, lb: GroupLockbox): void {
+  async #putLockbox(log: HostLogState, lb: GroupLockbox): Promise<void> {
     const logId = log.genesis.logId
+    // A secret that the person's seat no longer names opens nothing any more
+    if (isSeatGroup(lb.group)) for (const old of await this.#lockboxesFor(log, lb.recipientHex)) if (isSeatGroup(old.group) && !seatNames(log.authority, old)) {
+      this.#del(LogStoreKeys.lockbox(logId, old.group, old.epoch, old.recipientHex))
+      this.#del(LogStoreKeys.recipientLockbox(logId, old.recipientHex, old.group, old.epoch))
+    }
     this.#put(LogStoreKeys.lockbox(logId, lb.group, lb.epoch, lb.recipientHex), lb)
     this.#put(LogStoreKeys.recipientLockbox(logId, lb.recipientHex, lb.group, lb.epoch), lb)
   }
@@ -950,12 +960,12 @@ export class LogService {
     const initialEval = evaluateAuthority(authorityGenesisOf(genesis), registers)
     const log: HostLogState = {
       genesis, authority: registers, authorityEval: initialEval, authorityEvalFor: registers, fold: null,
-      authorityRoot: '', ingressEvents: [], deleted: false,
+      authorityVersion: '', ingressEvents: [], deleted: false,
     }
     this.#touched.add(logId)
     this.#logs.set(logId, log)
     this.#saveMeta(log)
-    this.#saveAuthorityRoot(log)
+    this.#saveAuthority(log)
     await this.#nameContent(logId, contentNamer.genesis, contentResourceHashes([genesis]))
     await this.#submitTogether(logId, params)
     return genesis
@@ -980,6 +990,7 @@ export class LogService {
     log: HostLogState,
     registers: AuthorityRegisters,
     lockboxes: readonly GroupLockbox[],
+    senderHex: string,
   ): Promise<
     | { readonly ok: true; readonly fresh: readonly GroupLockbox[]; readonly present: readonly number[] }
     | { readonly ok: false; readonly reason: string }
@@ -988,9 +999,16 @@ export class LogService {
     const present: number[] = []
     const slots = new Set<string>()
     for (const [i, lb] of lockboxes.entries()) {
-      const commitment = registers.groups.get(lb.group)?.commitments.get(lb.epoch)
-      if (commitment === undefined) return { ok: false, reason: `LOCKBOX_EPOCH_UNKNOWN:${lb.group}@${lb.epoch}` }
-      if (commitment !== lb.keyCommitment) return { ok: false, reason: `LOCKBOX_COMMITMENT_MISMATCH:${lb.group}@${lb.epoch}` }
+      if (isSeatGroup(lb.group)) {
+        const reason = seatBoxProblem(registers, senderHex, lb)
+        if (reason !== null) return { ok: false, reason }
+      } else {
+        // Slots are filled once: nobody else takes them from a circle
+        if (isCircle(lb.group) && !inCircle(registers, lb.group, senderHex)) return { ok: false, reason: 'LOCKBOX_UNAUTHORIZED_RECIPIENT' }
+        const commitment = registers.groups.get(lb.group)?.commitments.get(lb.epoch)
+        if (commitment === undefined) return { ok: false, reason: `LOCKBOX_EPOCH_UNKNOWN:${lb.group}@${lb.epoch}` }
+        if (commitment !== lb.keyCommitment) return { ok: false, reason: `LOCKBOX_COMMITMENT_MISMATCH:${lb.group}@${lb.epoch}` }
+      }
       const slot = LogStoreKeys.lockbox(log.genesis.logId, lb.group, lb.epoch, lb.recipientHex)
       if (slots.has(slot) || (await this.#get<GroupLockbox>(slot)) !== null) {
         present.push(i)
@@ -1101,13 +1119,14 @@ export class LogService {
         if (typeof lb?.recipientHex !== 'string' || !/^[0-9a-f]{3904}$/u.test(lb.recipientHex)) {
           return { ok: false, reason: 'LOCKBOX_RECIPIENT_INVALID' }
         }
-        if (!canDistribute && lb.recipientHex !== checked.signerHex) {
+        // A person's secrets go to their own devices, whatever they may do on the page (`seatBoxProblem`)
+        if (!canDistribute && lb.recipientHex !== checked.signerHex && !isSeatGroup(lb.group) && !isCircle(lb.group)) {
           return { ok: false, reason: 'LOCKBOX_UNAUTHORIZED_RECIPIENT' }
         }
       }
-      const boxes = await this.#checkLockboxes(log, log.authority, lockboxes)
+      const boxes = await this.#checkLockboxes(log, log.authority, lockboxes, checked.signerHex)
       if (!boxes.ok) return boxes
-      for (const lb of boxes.fresh) this.#putLockbox(log, lb)
+      for (const lb of boxes.fresh) await this.#putLockbox(log, lb)
       // A member waiting for its key hears of it as of a new fact (it has no timer while pushed)
       if (boxes.fresh.length > 0) {
         this.#appended.add(logId)
@@ -1167,7 +1186,7 @@ export class LogService {
 
   /**
    * Which recipients already hold a lockbox for each group epoch asked about: what a device that
-   * delivers keys (`admit`, `deliver_keys`) checks before sealing, in one request for up to
+   * delivers keys (`admit`, `deliver_keys`; for a circle, a member) checks before sealing, in one request for up to
    * `MAX_LOCKBOX_PRESENCE` recipients (named by `lockboxRecipientDigest`, not by their keys).
    * Returns, for each epoch asked about, the digests that hold one.
    */
@@ -1179,15 +1198,14 @@ export class LogService {
       const log = await this.#getLog(logId)
       const checked = await this.#checkRequest(log, request, 'lockbox_presence', null)
       if (!checked.ok) throw new Error(checked.reason)
-      if (!['admit', 'courier'].some(a => this.#allows(log, checked.signerHex, a, logId))) {
-        throw new Error('LOCKBOX_FETCH_UNAUTHORIZED: only a device that delivers keys')
-      }
+      const courier = ['admit', 'courier'].some(a => this.#allows(log, checked.signerHex, a, logId))
       const epochs: readonly unknown[] = Array.isArray(request.body?.epochs) ? request.body.epochs : []
       const asked = epochs.map(e => {
         const { group, epoch, recipients } = (e ?? {}) as { group?: unknown; epoch?: unknown; recipients?: unknown }
         if (typeof group !== 'string' || typeof epoch !== 'number' || !Number.isSafeInteger(epoch) || !Array.isArray(recipients)) {
           throw new Error('LOCKBOX_PRESENCE_INVALID')
         }
+        if (!(isCircle(group) ? inCircle(log.authority, group, checked.signerHex) : courier)) throw new Error('LOCKBOX_FETCH_UNAUTHORIZED: only a device that delivers keys')
         return { group, epoch, recipients: recipients as readonly unknown[] }
       })
       if (asked.reduce((n, e) => n + e.recipients.length, 0) > MAX_LOCKBOX_PRESENCE) {
@@ -1227,11 +1245,6 @@ export class LogService {
     // a failure reading the page cannot undo the write or hide its accepted receipt.
     const authorityPage = await this.pullAfter(logId, AUTHORITY_DOMAIN, cursor.entries, { anchorsAfter: cursor.anchors }).catch(() => undefined)
     return authorityPage === undefined ? result : { ...result, authorityPage }
-  }
-
-  #saveAuthorityRoot(log: HostLogState): void {
-    log.authorityRoot = bytesToHex(sha256Sync(utf8(encodeLogWire(log.authority.toRecord()))))
-    this.#saveAuthority(log)
   }
 
   /** Store an entry at the next storage position, indexed by fact id and by author time. */
@@ -1456,8 +1469,8 @@ export class LogService {
     const times = [...state.snapshots.keys()].sort((a, b) => a - b)
     const registers = times.map(t => state.snapshots.get(t)!)
     log.fold = { times, registers, latestTimeMs: state.latestTimeMs, signers: new Map() }
-    if (this.#authorityCache !== null && log.authorityRoot) {
-      const cached = this.#authorityCache.entries.get(`${log.genesis.logId}:${log.authorityRoot}`)
+    if (this.#authorityCache !== null && log.authorityVersion) {
+      const cached = this.#authorityCache.entries.get(`${log.genesis.logId}:${log.authorityVersion}`)
       if (cached !== undefined) cached.fold = { times, registers, latestTimeMs: state.latestTimeMs }
     }
     return log.fold
@@ -1689,7 +1702,6 @@ export class LogService {
             ok: true,
             deduplicated: true,
             entry: { domain: AUTHORITY_DOMAIN, label: 'public', factId, authorTime, publicFact: fact },
-            authorityRoot: log.authorityRoot,
             factId,
           }
         }
@@ -1700,7 +1712,6 @@ export class LogService {
             ok: true,
             deduplicated: true,
             entry: { domain: AUTHORITY_DOMAIN, label: 'public', factId, authorTime, publicFact: fact },
-            authorityRoot: log.authorityRoot,
             factId,
           }
         }
@@ -1713,7 +1724,7 @@ export class LogService {
     // checked when admitted, and this one just now)
     const atTip = authorTime > fold.latestTimeMs
     const registers = atTip ? res.registers : evaluateLogAuthority(log.genesis, [...(await this.#authorityFacts(logId)), fact], undefined, true).registers
-    const checked = await this.#checkLockboxes(log, registers, options?.lockboxes ?? [])
+    const checked = await this.#checkLockboxes(log, registers, options?.lockboxes ?? [], bytesToHex(fact.author))
     if (!checked.ok) return { ok: false, code: 'LOCKBOX_REJECTED', reason: checked.reason }
     const entry = await this.#storeEntry(logId, { domain: AUTHORITY_DOMAIN, label: 'public', factId, authorTime, publicFact: fact }, skew)
     log.authority = registers
@@ -1726,15 +1737,15 @@ export class LogService {
     } else {
       log.fold = null
     }
-    this.#saveAuthorityRoot(log)
+    this.#saveAuthority(log)
     await this.#negentropy(logId,AUTHORITY_DOMAIN).insert({timestamp:entry.authorTime,id:entry.factId})
-    for (const lb of checked.fresh) this.#putLockbox(log, lb)
+    for (const lb of checked.fresh) await this.#putLockbox(log, lb)
     if (log.authority.withdrawn.size > before.withdrawn.size || log.authority.hidden.size > before.hidden.size) for (const { domain } of log.genesis.domains) {
       await this.#forgetEntries(log, domain, [...factsNamedIn(log.authority.withdrawn, domain)].filter(id => !before.withdrawn.has(domainFactKey(domain, id))), { withdrawn: true })
       await this.#forgetHidden(log, domain, before)
     }
     this.#authorityChanges.push([logId, { before, after: log.authority, factId, authorTimeMs: authorTime }])
-    return { ok: true, entry, authorityRoot: log.authorityRoot, factId }
+    return { ok: true, entry, factId }
   }
 
   /**
@@ -2818,9 +2829,9 @@ export class LogService {
     return result
   }
 
-  /** Whether this service's key signs any of the log's domains. */
+  /** Whether this service has something to sign for the log: any of its domains, or the days of a change of who signs. */
   #signsFor(log: HostLogState): boolean {
-    return [AUTHORITY_DOMAIN, ...log.genesis.domains.map(d => d.domain)].some(d => this.#dutyPolicy(log, d) !== null)
+    return (log.authority.signersAsks.size > 0 && log.authority.signers.by === signerId(this.identity.publicKeyHex)) || [AUTHORITY_DOMAIN, ...log.genesis.domains.map(d => d.domain)].some(d => this.#dutyPolicy(log, d) !== null)
   }
 
   /** Run the anchoring duty of a log this service signs for, after `delayMs` (an earlier run wins). */
@@ -2878,6 +2889,7 @@ export class LogService {
         // Every domain it signs is sealed past the writes of all: an application domain's cut is
         // bounded by the authority domain's, which may be quiet
         owes(await this.#sealDomains(log, domains, longestMs, signed))
+        owes(await this.#countDays(log))
         // Kept with the log: a host may build a service for one call
         if ((await this.#get<number>(EntryKeys.nextAnchor(id))) !== nextAt) {
           if (nextAt === null) this.#del(EntryKeys.nextAnchor(id)); else this.#put(EntryKeys.nextAnchor(id), nextAt)
@@ -2986,6 +2998,28 @@ export class LogService {
       }
     }
     return nextAt
+  }
+
+  /**
+   * Where the log has this service count the days of what one key alone asks for (`signerChange`): its word once
+   * they are over, for one change after each list. It counts by its own clock from when it saw a key behind the change,
+   * since anybody can date a fact back. Returns when the next is due.
+   */
+  async #countDays(log: HostLogState): Promise<number | null> {
+    const logId = log.genesis.logId, key = EntryKeys.counted(logId), { signers, signersAsks } = log.authority, now = this.#now()
+    const had = (await this.#get<CountedDays>(key)) ?? { seen: {}, signed: null }
+    if (signers.by !== signerId(this.identity.publicKeyHex) || (signersAsks.size === 0 && Object.keys(had.seen).length === 0)) return null
+    const seen: CountedDays['seen'] = Object.fromEntries([...signersAsks].flatMap(([id, { since }]) => (since === null ? [] : [[id, had.seen[id]?.since === since ? had.seen[id] : { since, at: Math.max(now, since) }]])))
+    const due = Object.entries(seen).filter(([, s]) => s.refused !== true).map(([id, { at }]) => ({ id, from: at, to: at + signers.waitMs })).sort((a, b) => a.to - b.to || (a.id < b.id ? -1 : 1))
+    const { number, hash } = signers.step, first = had.signed === hash ? undefined : due[0]
+    this.#put(key, { seen, signed: had.signed } satisfies CountedDays)
+    if (first === undefined) return null
+    if (first.to > now) return first.to
+    const fact = createAuthorityFact({ logId, author: this.identity, authorTimeMs: Math.max(now, log.authority.timeMs), assertions: [{ relation: 'signers_say', ask: first.id, word: { from: first.from, to: first.to }, step: { number, hash } }] })
+    const taken = await this.#submitAuthorityFact(logId, fact)
+    this.#put(key, (taken.ok ? { seen, signed: hash } : { seen: { ...seen, [first.id]: { ...seen[first.id]!, refused: true } }, signed: had.signed }) satisfies CountedDays)
+    // After a step nothing waits, after a refusal perhaps something else does
+    return now
   }
 
   /** Sign what this service owes for one domain now; when it next owes something (null: nothing pending). */
@@ -3427,8 +3461,7 @@ export class LogService {
       }
       await this.#nameContent(logId, contentNamer.genesis, contentResourceHashes([genesis]))
       this.#put(LogStoreKeys.meta(logId),{ protocol: CHRONOLOG_PROTOCOL, genesis, deleted: false } satisfies StoredLogMeta)
-      this.#put(LogStoreKeys.auth(logId),{root: bytesToHex(sha256Sync(utf8(encodeLogWire(state.registers.toRecord()))))} satisfies StoredAuthority)
-      this.#putRegisterRows(logId,null,state.registers)
+      this.#putAuthority(logId, null, state.registers)
       this.#logs.delete(logId)
       this.#del(LogStoreKeys.restoring(logId))
       this.#appended.add(logId)

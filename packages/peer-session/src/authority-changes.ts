@@ -5,7 +5,7 @@
  * then nothing final lies behind it, or it cannot reach the outcome of an entry at all. `domainRules` is everything of the authority that
  * can: an act that changes it waits, and `CHANGES` says for every relation which of the two it is, and why.
  */
-import { keyringSubject, PAGE, SIGNED_IN } from '@chronolog/authority'
+import { keyringSubject, PAGE, SIGNED_IN, type SignerList } from '@chronolog/authority'
 import { AUTHORITY_DOMAIN, delegatedGrants, type AuthorityAssertion, type AuthorityRegisters, type BindRegister } from './datalog-authority.js'
 import type { RegistrySegment } from './program-registry.js'
 import type { DomainPrivacy, OrderingLane, VerifierBinding } from './log-session-types.js'
@@ -38,6 +38,8 @@ export const CHANGES: { readonly [R in AuthorityRelation]: ChangeRow } = {
   // Who orders, and what is seen
   domain_lane: { waits: 'how the domain is ordered' },
   domain_finality: { waits: 'who makes the domain final' },
+  signers_ask: { atOnce: 'it only asks: it takes another key, or days, to make a step of it' },
+  signers_say: { waitsIf: 'it makes the step that changes who closes the domain', otherwise: 'it is one word of several, or the step changes who signs for something else' },
   domain_privacy: { waits: 'who can read the domain' },
   history_retention: { waits: 'how long anybody can check the past' },
   authority_rules: { waits: 'the rules by which rights are derived, and their hooks' },
@@ -56,6 +58,7 @@ export const CHANGES: { readonly [R in AuthorityRelation]: ChangeRow } = {
   approve_join: { waitsIf: 'the role it gives may change the rules, or the page names by it somebody who may change them as anybody signed in', otherwise: "it gives no say, and a device signs in a ledger by the ledger's own list" },
   ban: { waitsIf: "one alone bans somebody with a say over the rules; the governors' quorum does it at once", otherwise: "it does not count for a ledger's entries" },
   revoke_device: { waitsIf: "one alone removes another governor's device; its own person or the governors' quorum does it at once", otherwise: "a ledger's entries go by the ledger's own list of devices" },
+  remove_person: { waitsIf: 'the person has a say over the rules, or would have one as anybody signed in', otherwise: "a ledger's entries go by the ledger's own list of devices" },
   revoke_keyring: { waitsIf: "one alone takes back a keyring of another governor, or one that is nobody's and has a say itself; its own person or the governors' quorum does it at once", otherwise: 'nobody loses a way back to a say over the rules' },
   recover: { carriesOut: 'the guardians, whom the log named, give back what the lost device held' },
   redeem: { carriesOut: 'the invitation, which waited if it had to' },
@@ -75,6 +78,10 @@ export const CHANGES: { readonly [R in AuthorityRelation]: ChangeRow } = {
   recovery_request: { atOnce: 'it only asks' },
   recovery_share: { atOnce: 'it only hands on a share' },
   cancel_recovery: { atOnce: 'the rules stay as they are' },
+  seat_secret: { atOnce: 'it changes how somebody shows a right, not who holds one' },
+  new_seat: { atOnce: 'the person counts as somebody new, and may do what they could before' },
+  refresh: { atOnce: 'it writes anew what holds already' },
+  audience: { atOnce: 'it is a question others may ask, and gives nobody an answer' },
   // What is shown and who can open it
   withdraw: { refused: 'nobody takes an entry out of a ledger, not even its author' },
   hide: { atOnce: 'the content goes and the outcome stays' },
@@ -87,6 +94,7 @@ export const CHANGES: { readonly [R in AuthorityRelation]: ChangeRow } = {
   member_wrap_key: { atOnce: 'it decides who can open an entry, not what it does' },
   group_epoch: { atOnce: 'an entry counts whatever epoch it is sealed under' },
   group_pseudonyms: { atOnce: 'it decides how authors are shown' },
+  circle: { atOnce: 'it decides who can open a cell, and gives no say' },
 }
 
 /** The capabilities with which somebody can change the rules, or sign for what is final. */
@@ -109,6 +117,8 @@ export interface DomainRules {
   readonly programs: readonly BindRegister[]
   readonly lane: OrderingLane | undefined
   readonly finality: VerifierBinding | undefined
+  /** Whose signatures close it, by the log's steps (`signers.ts`). */
+  readonly closers: SignerList | undefined
   readonly privacy: DomainPrivacy | undefined
   readonly uses: readonly string[]
   readonly registry: readonly (readonly [string, RegistrySegment])[]
@@ -176,6 +186,7 @@ export function domainRules(regs: AuthorityRegisters, domain: string): DomainRul
     programs,
     lane: regs.domainLane.get(domain)?.at(-1)?.lane,
     finality: regs.domainFinality.get(domain)?.at(-1)?.verifier,
+    closers: regs.signerLists.get(`closings:${domain}`) ?? regs.signerLists.get('closings'),
     privacy: regs.domainPrivacy.get(domain)?.at(-1)?.privacy,
     uses,
     registry: uses.flatMap(name => { const entry = regs.registry.get(name)?.at(-1); return entry === undefined ? [] : [[name, entry] as const] }),

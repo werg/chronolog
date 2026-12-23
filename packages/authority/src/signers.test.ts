@@ -1,0 +1,353 @@
+import { describe, expect, it } from 'vitest'
+import { NO_END } from './seats.js'
+import {
+  areSignerChanges, askSigners, firstSigners, goesOver, isSignersWord, MAX_FORMER, mayStop, mayWeaken, saySigners, signerChange, signerList, signerListHash, stepHash, USUAL_LIST, USUAL_WAIT_MS,
+  type Helpers, type KeyKind, type OwnerKeys, type SignerChange, type SignerList, type SignersOutcome, type SignersRefusal, type SignersState, type SignersWord,
+} from './signers.js'
+import type { StepName } from './step.js'
+
+const DAY = 24 * 60 * 60 * 1000, LOG = 'log'
+const keys = (which: string): OwnerKeys => ({ passkey: which.includes('p'), code: which.includes('c'), half: which.includes('h') })
+const service = { by: 's', waitMs: USUAL_WAIT_MS }, alone = { by: null, waitMs: USUAL_WAIT_MS }
+const id = (name: string): string => Buffer.from(name.padEnd(32, '.')).toString('hex')
+
+describe("the owner's three keys", () => {
+  it('any two change the list at once, one alone after the days the service counted', () => {
+    const at = 100, from = 500, to = from + 7 * DAY, waited = { from, to }
+    const when = (who: typeof service | typeof alone, word: typeof waited | null) => ['', 'p', 'c', 'h', 'pc', 'ph', 'ch', 'pch'].map(k => signerChange(keys(k), at, word, who))
+    expect(when(service, waited)).toEqual([null, to, to, to, at, at, at, at])
+    expect(when(service, null)).toEqual([null, null, null, null, at, at, at, at])
+    expect(when(service, { from: from + 1, to })).toEqual([null, null, null, null, at, at, at, at])
+    // Without a service nobody counts, whatever somebody says
+    expect(when(alone, waited)).toEqual([null, null, null, null, at, at, at, at])
+  })
+
+  it('any one of them stops what waits, with one of the devices', () => {
+    const stops = (device: boolean) => ['', 'p', 'c', 'h', 'pc'].map(k => mayStop({ ...keys(k), device }))
+    expect(stops(true)).toEqual([false, true, true, true, true])
+    expect(stops(false)).toEqual([false, false, false, false, false])
+  })
+
+  it('of two steps the one with more keys counts, for as long as the days of the list before it', () => {
+    const order = ['p', 'ph', 'pc', 'pch']
+    for (const [i, held] of order.entries()) for (const [j, other] of order.entries()) {
+      expect(goesOver(keys(held), 7 * DAY - 1, keys(other), service)).toBe(j > i)
+      expect(goesOver(keys(held), 7 * DAY, keys(other), service)).toBe(false)
+    }
+    expect([goesOver(keys('ph'), 0, keys('ch'), service), goesOver(keys('p'), 0, keys('h'), service)]).toEqual([false, false])
+  })
+})
+
+function listed(names: readonly string[]): SignerList {
+  const list = signerList('rules', USUAL_LIST, Object.fromEntries(names.map(n => [id(n), { weight: 1, until: NO_END, since: 0 }])))
+  if (typeof list === 'string') throw new Error(list)
+  return list
+}
+/** What a log begins with, where it isn't the usual. */
+interface Begins { readonly lists?: Readonly<Record<string, readonly string[]>>; readonly by?: string | null; readonly proofs?: boolean; readonly helpers?: Helpers | null }
+/** What a fact did, or the code of its refusal. */
+type Did = Exclude<SignersOutcome, string> | 'waits' | 'stopped' | SignersRefusal['code']
+
+/** A log of one owner: `devices` that sign roots and closings together with the service, a passkey and a code. */
+class Owned {
+  state: SignersState
+  readonly known = new Map<string, 'device' | 'keyring' | 'orders'>()
+  now = 1000
+  #facts = 0
+  constructor(readonly devices: readonly string[], { lists = { roots: devices, closings: devices }, by = 'service', proofs = true, helpers = null }: Begins = {}) {
+    for (const d of [...devices, 'new', 'other']) this.known.set(id(d), 'device')
+    this.state = { signers: undefined as never, lists: new Map(), ended: new Map(), steps: new Map(), asks: new Map() }
+    this.state.signers = firstSigners({
+      devices: Object.fromEntries(devices.map(d => [id(d), 0])), proofs: proofs ? { [id('passkey')]: 'passkey', [id('code')]: 'code' } : {}, helpers, by: by === null ? null : id(by), waitMs: USUAL_WAIT_MS,
+    }, Object.entries(lists).map(([purpose, names]) => [purpose, listed(names)] as const), this.state)
+  }
+
+  get step(): StepName { return { number: this.state.signers.step.number, hash: this.state.signers.step.hash } }
+  readonly kind: KeyKind = key => this.known.get(key) ?? null
+  #do(run: (state: SignersState) => SignersOutcome | SignersRefusal): Did {
+    const own: SignersState = { signers: this.state.signers, lists: new Map(this.state.lists), ended: new Map(this.state.ended), steps: new Map(this.state.steps), asks: new Map(this.state.asks) }
+    const out = run(own)
+    if (typeof out === 'object' && 'code' in out) return out.code
+    this.state = own
+    return out
+  }
+  ask(who: string, changes: readonly SignerChange[], step = this.step, name = `ask ${++this.#facts}`): readonly [string, Did] {
+    return [id(name), this.#do(s => askSigners(LOG, s, id(name), id(who), changes, step, ++this.now, this.kind))]
+  }
+  say(who: string, ask: string, word: SignersWord = { yes: {} }, step = this.step): Did {
+    return this.#do(s => saySigners(LOG, s, ask, id(who), word, step, ++this.now, this.kind))
+  }
+  /** The service says it had `ask` since its first key, once the days are over. */
+  waited(ask: string, from = this.state.asks.get(ask)!.since ?? 0): Did {
+    this.now = Math.max(this.now, from + USUAL_WAIT_MS)
+    return this.say('service', ask, { from, to: from + USUAL_WAIT_MS })
+  }
+  on(purpose: string): string[] { return Object.keys(this.state.lists.get(purpose)!.signers).map(k => Buffer.from(k, 'hex').toString().replace(/\.+$/u, '')).sort() }
+}
+
+const made = (out: unknown): boolean => typeof out === 'object' && out !== null && 'step' in out
+const remove = (...names: string[]): SignerChange => ({ remove: names.map(id) })
+const admit = (name: string, lists: Record<string, number> = { roots: 1, closings: 1 }): SignerChange => ({ admit: id(name), lists })
+
+describe('a step of a log', () => {
+  it('comes from the fact that was still missing, and takes a lost device off every list at once', () => {
+    const p = new Owned(['phone', 'laptop', 'tablet'])
+    const [ask, out] = p.ask('laptop', [remove('phone')])
+    expect(out).toBe('waits')
+    expect(p.say('tablet', ask, { yes: { [id('phone')]: { notes: id('vote 7'), plans: null } } })).toBe('waits')
+    expect(made(p.say('passkey', ask, { yes: { [id('phone')]: { notes: id('vote 6') } } }))).toBe(true)
+    expect([p.on('roots'), p.on('closings'), Object.keys(p.state.signers.devices).length]).toEqual([['laptop', 'tablet'], ['laptop', 'tablet'], 2])
+    // What of the lost one's votes counts is for whoever checks: the row has all that those who stay named
+    expect(p.state.ended.get(`roots/${id('phone')}`)).toEqual({ notes: [id('vote 6'), id('vote 7')].sort(), plans: [] })
+    expect(p.state.signers.step).toMatchObject({ number: 1, keys: { passkey: true, code: false, half: true } })
+    expect(p.state.lists.get('roots')).toMatchObject({ need: 2, least: 1 })
+    expect(p.say('code', ask)).toBe('SIGNERS_ASK_UNKNOWN')
+  })
+
+  it('a setting by a passkey alone waits, though it changes no list', () => {
+    for (const change of [{ by: null, waitMs: 0 }, { list: 'roots', settings: { ...USUAL_LIST, quorum: 'any' } }, { proofs: { [id('thief')]: 'passkey' }, helpers: null }] as const) {
+      const p = new Owned(['phone', 'laptop'])
+      expect([p.ask('passkey', [change])[1], p.state.signers.step.number]).toEqual(['waits', 0])
+    }
+  })
+
+  it('a stolen laptop that alone signs a small list has no half, and with a passkey not two keys', () => {
+    const p = new Owned(['laptop', 'phone', 'tablet'], { lists: { roots: ['laptop', 'phone', 'tablet'], closings: ['laptop', 'phone', 'tablet'], 'closings:small': ['laptop'] } })
+    const [ask, out] = p.ask('laptop', [admit('new', { 'closings:small': 1 })])
+    expect([out, p.say('passkey', ask)]).toEqual(['waits', 'waits'])
+    // The owner stops it from one device with the code
+    expect([p.say('phone', ask, { no: true }), p.say('code', ask, { no: true })]).toEqual(['waits', 'stopped'])
+  })
+
+  it("the service's own key is no part of the half, and only it counts the days", () => {
+    const p = new Owned(['laptop'], { lists: { roots: ['service'], closings: ['laptop', 'service'] } })
+    const [ask, out] = p.ask('laptop', [admit('new')])
+    expect(out).toBe('waits')
+    expect(p.say('service', ask)).toBe('SIGNERS_UNAUTHORIZED')
+    expect(p.say('laptop', ask, { from: 0, to: 8 * DAY })).toBe('SIGNERS_UNAUTHORIZED')
+    expect(p.ask('service', [admit('new')])[1]).toBe('SIGNERS_UNAUTHORIZED')
+    expect(made(p.waited(ask))).toBe(true)
+    expect([p.on('roots'), p.on('closings')]).toEqual([['new', 'service'], ['laptop', 'new', 'service']])
+  })
+
+  it('days that began before the first key stood behind it do not count', () => {
+    const p = new Owned(['phone', 'laptop'])
+    const [ask] = p.ask('laptop', [remove('phone')])
+    p.now += 6 * DAY
+    const { now } = p
+    // Half of two is none; the passkey is the first key, and a word on days before it is no word
+    expect(p.waited(ask, now - 6 * DAY)).toBe('SIGNERS_UNAUTHORIZED')
+    p.now = now
+    const [second, out] = p.ask('passkey', [remove('phone')])
+    expect(out).toBe('waits')
+    expect(p.waited(second, now - 6 * DAY)).toBe('SIGNERS_UNAUTHORIZED')
+    expect(made(p.waited(second))).toBe(true)
+  })
+
+  it('one waits under each key, and only who could stop it puts another in its place', () => {
+    const p = new Owned(['phone', 'laptop', 'tablet'])
+    // Somebody with a copy of the passkey was first
+    const [theirs] = p.ask('passkey', [remove('laptop')])
+    expect(p.ask('passkey', [remove('phone')])[1]).toBe('SIGNERS_WAITS')
+    // The code has a place of its own, and a device alone only proposes
+    const [other] = p.ask('code', [admit('new')]), [mine] = p.ask('laptop', [remove('phone')])
+    expect([...p.state.asks.keys()]).toEqual([theirs, other, mine])
+    expect(p.state.asks.get(mine)!.since).toBeNull()
+    // With the passkey behind it there is no moment for the other's next one
+    expect(p.say('passkey', mine)).toBe('waits')
+    expect([...p.state.asks.keys()]).toEqual([mine])
+    expect(p.ask('passkey', [remove('laptop')])[1]).toBe('SIGNERS_WAITS')
+    expect(made(p.waited(mine))).toBe(true)
+  })
+
+  it('a copy of the passkey takes back neither the yes of its owner nor their days', () => {
+    const p = new Owned(['phone', 'laptop', 'tablet'])
+    const [ask] = p.ask('passkey', [remove('phone')]), { since } = p.state.asks.get(ask)!
+    expect([p.say('passkey', ask, { no: true }), p.state.asks.get(ask)!.since, p.say('passkey', ask), p.state.asks.get(ask)!.since]).toEqual(['waits', since, 'waits', since])
+    // The no counts as soon as a device says it too, and stops no other
+    const [other] = p.ask('code', [remove('laptop')])
+    expect([p.say('tablet', ask, { no: true }), [...p.state.asks.keys()]]).toEqual(['stopped', [other]])
+  })
+
+  it('of one author one proposal waits, and none of another gives way to it', () => {
+    const p = new Owned(['phone', 'laptop', 'tablet'])
+    const [owner] = p.ask('tablet', [remove('laptop')])
+    const thief = Array.from({ length: 5 }, () => p.ask('laptop', [remove('phone')])[0])
+    expect([...p.state.asks.keys()]).toEqual([owner, thief[4]])
+  })
+
+  it('a step ends all that waits, and a word names the step in force', () => {
+    const p = new Owned(['phone', 'laptop', 'tablet']), start = p.step
+    const [waits] = p.ask('passkey', [remove('phone')])
+    p.now += 6 * DAY
+    const [first] = p.ask('code', [admit('new')])
+    expect(p.ask('laptop', [admit('other')], { number: 9, hash: p.step.hash })[1]).toBe('SIGNERS_STEP_TAKEN')
+    expect(made(p.say('passkey', first))).toBe(true)
+    expect(p.state.asks.size).toBe(0)
+    // A second step after the same list is none
+    expect([p.say('code', waits, { yes: {} }, start), p.say('code', waits)]).toEqual(['SIGNERS_STEP_TAKEN', 'SIGNERS_ASK_UNKNOWN'])
+    const [again] = p.ask('passkey', [remove('phone')])
+    expect(p.state.asks.get(again)!.since).toBe(p.now)
+  })
+
+  it('new proofs end the old ones', () => {
+    const p = new Owned(['phone', 'laptop'])
+    const [ask] = p.ask('code', [{ proofs: { [id('passkey 2')]: 'passkey', [id('code')]: 'code' }, helpers: null }])
+    p.say('phone', ask)
+    expect(made(p.say('laptop', ask))).toBe(true)
+    expect(p.ask('passkey', [remove('laptop')])[1]).toBe('SIGNERS_UNAUTHORIZED')
+  })
+
+  it('a list gets weaker only by both proofs or after the days, and by nobody while a step can be gone back over', () => {
+    expect([[keys('pc'), false, 0], [keys('ph'), false, 0], [keys('p'), true, 0], [keys('pch'), false, 1], [keys('p'), true, 1]].map(a => mayWeaken(...a as Parameters<typeof mayWeaken>))).toEqual([true, false, true, false, false])
+    const p = new Owned(['phone']), shorter = { by: id('service'), waitMs: 0 }, thiefs = { proofs: { [id('p2')]: 'passkey', [id('c2')]: 'code' }, helpers: null } as const
+    // A thief with phone and passkey: not at once, and not with proofs that they named themselves either
+    const [ask] = p.ask('phone', [shorter])
+    expect(p.say('passkey', ask)).toBe('SIGNERS_INVALID')
+    expect(made(p.say('passkey', p.ask('phone', [thiefs])[0]))).toBe(true)
+    expect(p.say('c2', p.ask('p2', [shorter])[0])).toBe('SIGNERS_INVALID')
+    // A longer one at any time
+    expect(made(p.say('p2', p.ask('c2', [{ by: id('service'), waitMs: 8 * DAY }])[0]))).toBe(true)
+    p.now += 7 * DAY
+    expect(made(p.say('c2', p.ask('p2', [shorter])[0]))).toBe(true)
+    // One key alone, after the days
+    const q = new Owned(['phone'])
+    expect(made(q.waited(q.ask('phone', [shorter])[0]))).toBe(true)
+  })
+
+  it('there are few steps without both proofs in one wait, and none of them pushes the first out', () => {
+    const p = new Owned(['phone'])
+    const weak = (n: number) => p.say('passkey', p.ask('phone', [{ list: 'roots', settings: { ...USUAL_LIST, spanMs: n } }])[0])
+    for (let n = 1; n <= MAX_FORMER; n++) expect(made(weak(n))).toBe(true)
+    expect([weak(9), p.state.signers.former.map(f => f.number)]).toEqual(['SIGNERS_FULL', [1, 2, 3, 4]])
+    // Both proofs take no place and free none
+    expect(made(p.say('code', p.ask('passkey', [admit('new')])[0]))).toBe(true)
+    expect(p.state.signers.former.length).toBe(MAX_FORMER)
+    p.now = p.state.signers.former[0]!.untilMs - 2
+    expect(made(p.say('code', p.ask('passkey', [remove('new')])[0]))).toBe(true)
+    expect(p.state.signers.former.map(f => f.number)).toEqual([2, 3, 4])
+  })
+
+  it('helpers with enough weight are the code, and with the code no second key', () => {
+    const helpers = { weights: { [id('ada')]: 2, [id('ben')]: 1, [id('cem')]: 1 }, threshold: 3 }
+    const p = new Owned(['phone', 'laptop'], { helpers })
+    const [ask, out] = p.ask('ben', [remove('phone')])
+    expect([out, p.say('cem', ask), p.state.asks.get(ask)!.since]).toEqual(['waits', 'waits', null])
+    expect([p.say('ada', ask), p.state.asks.get(ask)!.since !== null]).toEqual(['waits', true])
+    // Somebody with the paper finds its place taken
+    expect(p.ask('code', [remove('laptop')])[1]).toBe('SIGNERS_WAITS')
+    expect([p.say('code', ask), p.say('stranger', ask)]).toEqual(['waits', 'SIGNERS_UNAUTHORIZED'])
+    expect(made(p.say('passkey', ask))).toBe(true)
+    expect(p.state.signers.step.keys).toEqual({ passkey: true, code: true, half: false })
+    // A step replaces them: who was one has no word any more
+    const [next] = p.ask('passkey', [{ proofs: { [id('passkey')]: 'passkey' }, helpers: { weights: { [id('ben')]: 1 }, threshold: 1 } }])
+    expect(made(p.say('code', next))).toBe(true)
+    expect(p.ask('ada', [remove('laptop')])[1]).toBe('SIGNERS_UNAUTHORIZED')
+    for (const bad of [{ weights: { [id('ben')]: 1 }, threshold: 2 }, { weights: { [id('laptop')]: 1 }, threshold: 1 }, { weights: { [id('service')]: 1 }, threshold: 1 }]) {
+      expect(p.ask('passkey', [{ proofs: {}, helpers: bad }])[1]).toBe('SIGNERS_INVALID')
+    }
+  })
+
+  it('has one hash, whoever asked and signed, and a reader follows it without the other lists', () => {
+    const a = new Owned(['phone', 'laptop', 'tablet']), b = new Owned(['phone', 'laptop', 'tablet'])
+    b.now += 5000
+    a.say('code', a.ask('passkey', [remove('phone')])[0])
+    const [ask] = b.ask('laptop', [remove('phone')], b.step, 'asked elsewhere')
+    b.say('tablet', ask)
+    b.say('code', ask)
+    expect(a.step).toEqual(b.step)
+    expect(a.state.signers.step.keys).not.toEqual(b.state.signers.step.keys)
+    const row = a.state.steps.get('1')!
+    expect(stepHash(LOG, 1, '0'.repeat(64), { changes: row.changes, lists: { ...row.lists, closings: signerListHash(a.state.lists.get('closings')!) } })).toBe(a.step.hash)
+    expect(stepHash('other', 1, '0'.repeat(64), row)).not.toBe(a.step.hash)
+  })
+
+  it('a group without proofs has the third key only, and changes nothing where nobody counts', () => {
+    const p = new Owned(['ada', 'ben', 'cem'], { by: null, proofs: false })
+    const [ask] = p.ask('ada', [remove('cem')])
+    expect([p.say('ben', ask), p.say('service', ask, { from: 0, to: 9 * DAY }), p.state.signers.step.number]).toEqual(['waits', 'SIGNERS_UNAUTHORIZED', 0])
+    const q = new Owned(['ada', 'ben', 'cem'], { by: 'ada', proofs: false })
+    const [second] = q.ask('ben', [remove('cem')])
+    q.say('ada', second)
+    const from = q.state.asks.get(second)!.since!
+    q.now = from + 7 * DAY
+    expect(made(q.say('ada', second, { from, to: from + 7 * DAY }))).toBe(true)
+  })
+
+  it('refuses what would leave nobody, mixes the keys, or names what the log does not know', () => {
+    const p = new Owned(['phone', 'laptop'])
+    p.known.set(id('keyring'), 'keyring')
+    p.known.set(id('orderer'), 'orders')
+    const refused: readonly SignerChange[][] = [
+      [remove('phone', 'laptop')], [remove('stranger')], [admit('stranger')], [admit('phone')], [admit('orderer')], [admit('keyring')], [admit('new', { nothing: 1 })],
+      [{ proofs: { [id('phone')]: 'passkey' }, helpers: null }], [{ by: id('phone'), waitMs: DAY }], [{ by: id('code'), waitMs: DAY }],
+      [{ service: id('service'), with: id('new') }], [{ service: id('nobody'), with: null }], [{ list: 'nothing', settings: USUAL_LIST }],
+    ]
+    for (const changes of refused) expect([changes, p.ask('passkey', changes)[1]]).toEqual([changes, 'SIGNERS_INVALID'])
+    expect(p.state.signers.step.number).toBe(0)
+    // One step can take both away and bring another
+    expect(p.ask('passkey', [admit('new'), remove('phone', 'laptop')])[1]).toBe('waits')
+  })
+
+  it('takes only what it knows from a fact', () => {
+    const good: unknown[] = [[remove('a')], [admit('a')], [{ ...admit('a'), until: 5 }], [{ proofs: {}, helpers: null }], [{ proofs: {}, helpers: { weights: { [id('ada')]: 2 }, threshold: 2 } }], [{ service: id('a'), with: null }], [{ by: null, waitMs: 0 }], [{ list: 'roots', settings: USUAL_LIST }], [{ orders: { notes: 'a0' } }]]
+    const bad: unknown[] = [[], {}, null, [{}], [{ remove: [] }], [{ remove: ['a'] }], [{ remove: [id('a')], more: 1 }], [{ admit: id('a') }], [{ admit: id('a'), lists: { roots: 0 } }], [{ proofs: {} }], [{ proofs: { [id('a')]: 'pin' }, helpers: null }], [{ proofs: {}, helpers: { weights: { [id('ada')]: 0 }, threshold: 1 } }],
+      [{ by: null, waitMs: -1 }], [{ by: null, waitMs: 400 * DAY }], [{ list: 'roots', settings: { ...USUAL_LIST, least: 0 } }], [{ orders: { notes: 'xyz' } }], [{ orders: {} }, { orders: {} }], Array.from({ length: 17 }, () => admit('a'))]
+    expect(good.map(areSignerChanges)).toEqual(good.map(() => true))
+    expect(bad.map(areSignerChanges)).toEqual(bad.map(() => false))
+    expect([{ yes: {} }, { no: true }, { from: 1, to: 1 }, { yes: { [id('a')]: { notes: null } } }].map(isSignersWord)).toEqual([true, true, true, true])
+    expect([{}, { no: false }, { from: 2, to: 1 }, { yes: { a: {} } }, { yes: {}, no: true }, { yes: { [id('a')]: { notes: 'x' } } }].map(isSignersWord)).toEqual([false, false, false, false, false, false])
+  })
+})
+
+describe('any order of asks and answers', () => {
+  it('gives a step exactly when two keys, or one and the days, stand behind the same change', () => {
+    let seed = 7
+    const next = (n: number): number => Math.floor((seed = (seed * 48271) % 2147483647) / 2147483647 * n)
+    const seen = new Map<string, number>()
+    for (let run = 0; run < 400; run++) {
+      const devices = ['a', 'b', 'c', 'd', 'e'].slice(0, 1 + next(5)), p = new Owned(devices)
+      // The model: names, in lists without an order
+      interface Asked { author: string; yes: Set<string>; no: Set<string> }
+      let asks = new Map<string, Asked>(), former: number[] = []
+      const has = (names: Set<string>) => ({ p: names.has('passkey'), c: names.has('code'), h: 2 * devices.filter(d => names.has(d)).length > devices.length })
+      const count = (names: Set<string>) => Object.values(has(names)).filter(Boolean).length
+      const stops = (names: Set<string>) => count(names) > 0 && devices.some(d => names.has(d))
+      for (let turn = 0; turn < 25; turn++) {
+        if (next(6) === 0) p.now += next(4) * DAY
+        const who = [...devices, 'passkey', 'code'][next(devices.length + 2)]!, before = p.state.signers.step.number
+        const after = new Map([...asks].map(([k, a]) => [k, { author: a.author, yes: new Set(a.yes), no: new Set(a.no) }]))
+        const asksNew = asks.size === 0 || next(4) === 0, yes = asksNew || next(4) !== 0
+        let ask: string, out: Did
+        if (asksNew) {
+          [ask, out] = p.ask(who, [next(2) === 0 ? { by: id('service'), waitMs: USUAL_WAIT_MS } : { list: 'roots', settings: { ...USUAL_LIST, tie: 'out' } }])
+          for (const [k, a] of after) if (a.author === who && count(a.yes) === 0) after.delete(k)
+          after.set(ask, { author: who, yes: new Set(), no: new Set() })
+        } else {
+          ask = [...asks.keys()][next(asks.size)]!
+          out = p.say(who, ask, yes ? { yes: {} } : { no: true })
+        }
+        const it = after.get(ask)!, mine = (yes ? it.yes : it.no).add(who)
+        former = former.filter(until => p.now < until)
+        let expected = 'waits'
+        if (!yes && stops(mine)) { expected = 'stopped'; after.delete(ask) }
+        else if (count(it.yes) >= 2) {
+          const both = has(it.yes).p && has(it.yes).c
+          if (!both && former.length >= MAX_FORMER) expected = 'SIGNERS_FULL'
+          else { expected = 'step'; after.clear(); if (!both) former.push(p.now + USUAL_WAIT_MS) }
+        } else if (yes) for (const [k, a] of after) {
+          if (k === ask || count(a.yes) === 0) continue
+          if (stops(it.yes)) after.delete(k)
+          else if ((has(it.yes).p && has(a.yes).p) || (has(it.yes).c && has(a.yes).c)) expected = 'SIGNERS_WAITS'
+        }
+        expect(typeof out === 'string' ? out : 'step').toBe(expected)
+        if (!expected.startsWith('SIGNERS_')) asks = after
+        expect([p.state.signers.step.number, [...p.state.asks.keys()].sort()]).toEqual([before + Number(expected === 'step'), [...asks.keys()].sort()])
+        // Whatever happens, one waits under each key
+        for (const key of ['passkey', 'code']) expect([...p.state.asks.values()].filter(a => a.since !== null && id(key) in a.yes).length).toBeLessThanOrEqual(1)
+        seen.set(expected, (seen.get(expected) ?? 0) + 1)
+      }
+    }
+    expect([...seen].filter(([, n]) => n > 50).map(([what]) => what).sort()).toEqual(['SIGNERS_FULL', 'SIGNERS_WAITS', 'step', 'stopped', 'waits'])
+  })
+})

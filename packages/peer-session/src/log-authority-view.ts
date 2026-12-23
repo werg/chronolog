@@ -8,6 +8,7 @@ import type { ReferenceResult } from '@chronolog/datalog'
 import { computeFactId, type GuestStanding, type SignedFact } from '@chronolog/kernel'
 import { bytesToHex, sha256Sync } from '@chronolog/canonical'
 import { logCapabilitiesOf } from '@chronolog/protocol'
+import type { Circles } from './circles.js'
 import { can as canOn, capsOf, PAGE, targetKind, type AuthorityState } from '@chronolog/authority'
 import { domainFactKey,
   AuthorityRegisters,
@@ -233,9 +234,9 @@ export class LogAuthorityView {
     let { registers, evaluation, latestTimeMs } = timeline
     const fold = this.#fold
     const snapshots = new Map(timeline.snapshots)
-    for (const { fact, t } of rows) {
+    for (const { fact, id, t } of rows) {
       latestTimeMs = Math.max(latestTimeMs, t)
-      const result = applyAuthorityFact(rules, registers, evaluation, fact, t, true, fold)
+      const result = applyAuthorityFact(rules, registers, evaluation, fact, t, true, fold, id)
       if (result.ok) {
         registers = result.registers
         if (fold === undefined) evaluation = result.evaluation
@@ -404,29 +405,36 @@ export class LogAuthorityView {
     return out
   }
 
-  /** By evaluation, then by how many rights have ended by the table's time (`expiriesBefore`) and the declared names: declaring one may leave the evaluation as it was. */
-  readonly #grants = new WeakMap<ReferenceResult, Map<string, Readonly<Record<string, readonly string[]>>>>()
+  /**
+   * By evaluation, then by how many rights have ended by the table's time (`expiriesBefore`), and the declared names and the circles it was
+   * made with: these may change and leave the evaluation as it was.
+   */
+  readonly #grants = new WeakMap<ReferenceResult, Map<string, { readonly circles: Circles; readonly table: Readonly<Record<string, readonly string[]>> }>>()
 
   /**
    * Each member's program words at `cutTimeMs` (`LOG_CAPABILITIES`): its capabilities on the page
-   * as actions, the words they grant (`logCapabilitiesOf`), and `agent` for an agent account's devices.
+   * as actions, the words they grant (`logCapabilitiesOf`), `agent` for an agent account's devices, and
+   * each circle it is in by its id.
    */
   grants(cutTimeMs: number): Readonly<Record<string, readonly string[]>> {
     const at = this.atTime(cutTimeMs)
-    const key = `${expiriesBefore(at.registers, at.timeMs)} ${this.declaredCapabilities(cutTimeMs).join()}`
+    const key = `${expiriesBefore(at.registers, at.timeMs)} ${this.declaredCapabilities(cutTimeMs).join()}`, { circles } = at.registers
     let tables = this.#grants.get(at.evaluation)
-    if (tables === undefined) this.#grants.set(at.evaluation, tables = new Map<string, Readonly<Record<string, readonly string[]>>>())
+    if (tables === undefined) this.#grants.set(at.evaluation, tables = new Map<string, { readonly circles: Circles; readonly table: Readonly<Record<string, readonly string[]>> }>())
     const known = tables.get(key)
-    if (known !== undefined) return known
+    if (known?.circles === circles) return known.table
+    const circlesOf = new Map<string, string[]>()
+    for (const [id, circle] of circles) for (const member of circle.keys()) circlesOf.set(member, [...(circlesOf.get(member) ?? []), id])
     const table: Record<string, string[]> = {}
     const principals = authorityPrincipals(at.registers)
     for (const p of [...principals].sort()) {
       const subject = deviceSubjectOf(p)
       const caps = wordsOf(capsOf(at.state, subject, PAGE, at.timeMs), at.state.accountOf(subject), at.registers.capabilities)
+      if (caps.includes('read')) caps.push(...(circlesOf.get(subject.slice(4)) ?? []))
       if (caps.length > 0) table[p] = caps
     }
     Object.freeze(table)
-    tables.set(key, table)
+    tables.set(key, { circles, table })
     return table
   }
 

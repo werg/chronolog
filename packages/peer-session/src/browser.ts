@@ -47,6 +47,7 @@ export {
   type TopicGroupSignals,
   type TopicGroupSignalsSurface,
 } from './log-topic-group.js'
+export { circlesLeftWithoutKeeper, isSealedCell, type LogCircle, type SealedCell } from './circles.js'
 export type { LogTopicInterestsApi, TopicAffinityMode, TopicAffinityOptions } from './log-topic-affinity.js'
 export {
   serveWorkerWebRtcConnections,

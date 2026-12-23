@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest'
 import * as fc from 'fast-check'
 import { signFact } from '@chronolog/kernel'
 import {
+  genesisSigners,
   STANDARD_AUTHORITY_RULES_REF,
   STANDARD_ROLES_REF,
   AuthorityRegisters,
@@ -74,7 +75,7 @@ describe('join-carried display names (Layer 3)', () => {
     // join without an account, or while approval is required, as requests
     await fc.assert(fc.asyncProperty(fc.boolean(), fc.array(action, { minLength: 1, maxLength: 10 }), async (open, actions) => {
       const genesis: AuthorityGenesis = {
-        logId: LOG, creatorPublicKeyHex: owner.publicKeyHex, creatorAccountId: 'acct:owner',
+        logId: LOG, creatorPublicKeyHex: owner.publicKeyHex, signers: genesisSigners(owner.publicKeyHex), creatorAccountId: 'acct:owner',
         authorityRules: STANDARD_AUTHORITY_RULES_REF, roles: STANDARD_ROLES_REF,
         grants: [{ subject: '@signed-in', role: 'writer', target: 'page' }, ...(open ? [{ subject: '@anyone', role: 'writer', target: 'page' }] : [])],
         trustedIssuers: [issuer.publicKeyHex], maxAttestationSkewMs: 300_000,
@@ -168,7 +169,7 @@ describe('join-carried display names (Layer 3)', () => {
 describe('guest names (Layer 3)', () => {
   it('add only a name, and only to a signed-in guest', async () => {
     const genesisFor = (who: 'signed-in' | 'anyone'): AuthorityGenesis => ({
-      logId: LOG, creatorPublicKeyHex: owner.publicKeyHex, creatorAccountId: 'acct:owner',
+      logId: LOG, creatorPublicKeyHex: owner.publicKeyHex, signers: genesisSigners(owner.publicKeyHex), creatorAccountId: 'acct:owner',
       authorityRules: STANDARD_AUTHORITY_RULES_REF, roles: STANDARD_ROLES_REF,
       grants: [{ subject: who === 'anyone' ? '@anyone' : '@signed-in', role: 'writer', target: 'topic:book' }],
       trustedIssuers: [issuer.publicKeyHex], maxAttestationSkewMs: 300_000,

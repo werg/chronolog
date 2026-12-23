@@ -6,6 +6,7 @@ import type { SignedFact } from '@chronolog/kernel'
 import { AUTHORITY_DOMAIN, createAuthorityFact, importSigners, signHostRequest, type DelegationViewChanges, type ImportRegister, type SourceGenesis, type AuthorityAssertion, admitAs } from './datalog-authority.js'
 import { type GroupLockbox, pseudonymHash } from './log-session-identity.js'
 import type { PublishedExportView, LogCheckpoint, DomainLogGenesis, CreateDomainLogOptions, AuthorityFactResult, StoredLogEntry } from './log-session-types.js'
+import { genesisSigners } from './authority-signers.js'
 import { anchorBinding, assertGenesisRecords, domainRecordOf } from './domain-records.js'
 import { PAGE, SIGNED_IN, STANDARD_AUTHORITY_RULES_REF, STANDARD_ROLES_REF } from '@chronolog/authority'
 import { assertCreatorKey, assertForkBaseBeforeGenesis, forkBaseThroughMs, type GroupEpochSpec, computeGenesisLogId } from './log-session-genesis.js'
@@ -34,12 +35,12 @@ async function settleAuthorityFact(
  */
 const CREATE_LOG_OPTIONS = optionKeys<CreateDomainLogOptions>()([
   'finality', 'creator', 'creatorAccountId', 'createdAtMs', 'domains', 'signals', 'trustedIssuers', 'grants', 'maxAttestationSkewMs',
-  'ingressRateLimit', 'origin', 'initialGroups', 'initialLockboxes', 'initialAuthority', 'track',
+  'ingressRateLimit', 'origin', 'initialGroups', 'initialLockboxes', 'initialAuthority', 'track', 'signers',
 ])
 const INGRESS_RATE_LIMIT_OPTIONS = optionKeys<NonNullable<CreateDomainLogOptions['ingressRateLimit']>>()(['maxPerWindow', 'windowMs'])
-const GENESIS_INFO_OPTIONS = optionKeys<GenesisInfo>()(['issuerPublicKeyHex'])
+const GENESIS_INFO_OPTIONS = optionKeys<GenesisInfo>()(['issuerPublicKeyHex', 'anchorKeyHex'])
 
-interface GenesisInfo { readonly issuerPublicKeyHex?: string }
+interface GenesisInfo { readonly issuerPublicKeyHex?: string; readonly anchorKeyHex?: string }
 
 /** Refuse `createLog`/`buildLogGenesis` options with a key they do not know (`OPTION_UNKNOWN:<key>`), at each level. */
 function assertCreateLogOptions(options: CreateDomainLogOptions, where: string): void {
@@ -66,6 +67,7 @@ export function buildLogGenesis(
     authorityRules: STANDARD_AUTHORITY_RULES_REF,
     roles: STANDARD_ROLES_REF,
     grants: [...(options.grants ?? [{ subject: SIGNED_IN, role: 'writer', target: PAGE }])],
+    signers: genesisSigners(options.creator.publicKeyHex, info.anchorKeyHex, options.signers),
     authorityFinality: anchorBinding(finality),
     domains,
     signals: options.signals ?? (domains.find(d => d.isDefaultDomain) ?? domains[0])?.domain ?? '',
@@ -105,7 +107,7 @@ export async function createLog(
   const through = options.origin?.base === undefined ? null : forkBaseThroughMs(options.origin.base)
   const createdAtMs = options.createdAtMs ?? (through === null ? info.nowMs : Math.max(info.nowMs, through + 1))
   const { genesis, facts } = buildLogGenesis({ ...options, createdAtMs },
-    info.issuerPublicKeyHex === undefined ? {} : { issuerPublicKeyHex: info.issuerPublicKeyHex })
+    { ...(info.issuerPublicKeyHex !== undefined ? { issuerPublicKeyHex: info.issuerPublicKeyHex } : {}), ...(info.anchorKeyHex !== undefined ? { anchorKeyHex: info.anchorKeyHex } : {}) })
   if (facts.length === 0 && options.initialLockboxes?.length) throw new Error('LOCKBOX_EPOCH_UNKNOWN: lockboxes need the facts that start their epochs')
   // The lockboxes go with the last fact: by then every epoch is started
   return service.openLog({
@@ -159,7 +161,7 @@ export async function admitPrincipal(
     /** The admitter's author time; defaults to the service clock. */
     readonly authorTimeMs?: number
   },
-): Promise<{ readonly authorityTimeMs: number; readonly authorityRoot: string }> {
+): Promise<{ readonly authorityTimeMs: number }> {
   const fact = createAuthorityFact({
     logId,
     author: params.admitter,
@@ -167,7 +169,7 @@ export async function admitPrincipal(
     assertions: admitAs(params.principalHex, params.role, params.accountId, params.also),
   })
   const res = await settleAuthorityFact(service, logId, fact, params.lockboxes)
-  return { authorityTimeMs: res.entry.authorTime, authorityRoot: res.authorityRoot }
+  return { authorityTimeMs: res.entry.authorTime }
 }
 
 async function rotate(
@@ -227,7 +229,7 @@ export async function rotateGroupEpoch(
  * Remove a device and start the group's next epoch in one signed authority fact, so the removal
  * and the rotation settle together. Writes under earlier epochs stop (`minWriteEpoch`),.
  */
-export async function removeMemberAndRotateGroup(
+export async function removeDeviceAndRotateGroup(
   service: LogServiceApi,
   logId: string,
   params: {

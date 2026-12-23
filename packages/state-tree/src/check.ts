@@ -11,5 +11,12 @@ export const installTreeCheck = (module: WebAssembly.Module): void => host.insta
 /** What the state with this root has at `path`, which must come from whoever asks, not from whoever answers. */
 export const check = (root: Uint8Array, path: Path, proof: Uint8Array): Answer => host.load().check(root, path, proof)
 
+/** The same for several paths in one proof. */
+export const checkAll = (root: Uint8Array, paths: readonly Path[], proof: Uint8Array): readonly Answer[] => host.load().checkAll(root, paths, proof)
+
+/** Whether the seat with this record has the device (its key's id) and the cohort until `until` (minutes), as `slots` shows (`showSeat`). */
+export const seated = (record: Uint8Array, device: Uint8Array, cohort: number, until: number, slots: Uint8Array): boolean =>
+  host.load().seated(record, device, cohort, until, slots)
+
 export { type Answer, TreeDeviceError, WitnessError } from './module.js'
 export type { Path, Plain, Step } from './value.js'

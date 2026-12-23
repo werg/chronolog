@@ -6,6 +6,7 @@ import {
   credentialPart, deviceSubjectOf, evaluationOf, type GenesisGrant, guestStanding, inviteAccountDigest, inviteIdOf, isMember, type JoinAttestation, pageOpensTo,
   replayAuthority, signInviteRedeem, signJoinAttestation,
 } from './datalog-authority.js'
+import { genesisSigners } from './authority-signers.js'
 import { createLogIdentity, type LogPrincipalIdentity } from './log-session.js'
 
 const LOG = 'c'.repeat(64)
@@ -18,7 +19,7 @@ const taken = (subject: string, role: string): AuthorityAssertion => ({ relation
 function page(grants: GenesisGrant[] = EVERYBODY_WRITES) {
   const issuer = createLogIdentity(), owner = createLogIdentity()
   const genesis: AuthorityGenesis = {
-    logId: LOG, creatorPublicKeyHex: owner.publicKeyHex, creatorAccountId: 'owner', authorityRules: STANDARD_AUTHORITY_RULES_REF, roles: STANDARD_ROLES_REF, grants,
+    logId: LOG, creatorPublicKeyHex: owner.publicKeyHex, signers: genesisSigners(owner.publicKeyHex), creatorAccountId: 'owner', authorityRules: STANDARD_AUTHORITY_RULES_REF, roles: STANDARD_ROLES_REF, grants,
     trustedIssuers: [issuer.publicKeyHex], maxAttestationSkewMs: 300_000,
   }
   let regs = AuthorityRegisters.initial(genesis), now = 1_000

@@ -118,6 +118,7 @@ export * from './log-authority-view.js'
 export * from './authority-index.js'
 export * from './log-session-store.js'
 export * from './log-application.js'
+export { circlesLeftWithoutKeeper, isSealedCell, type Circle, type Circles, type CircleAssertion, type LogCircle, type SealedCell } from './circles.js'
 export { DEFAULT_REBASE_ON, MAX_REBASES, type LogRefusal } from './log-own-writes.js'
 export { overBudget, type SessionCostName, type SessionCostSnapshot, type SessionCosts } from './log-costs.js'
 export { DEFAULT_IDLE_PREFETCH_BUDGET, IDLE_PRIORITIES, MAX_IDLE_ALLOWANCE, type IdleHandle, type IdlePrefetchBudget, type IdlePriority } from './idle-prefetch.js'
@@ -208,7 +209,11 @@ export { sequencerPolicy, bftPolicy, crashQuorumPolicy, isSequencePolicy, sequen
   sequenceBatchDigest, sequenceHeader, sequenceHeaderDigest, sequenceHeaderProblem, sequenceIdsRoot, proveBatchId, batchIdAt, headerNamesIds, encodeSequenceHeader, sequenceCommitteeId, sequenceId, certificateProblem, certificateSigners, signSequencerCertificate, bftVoteMessage, crashCommitMessage, encodeQuorumProof,
   packCertificate, unpackCertificate, MAX_BATCH_FACTS, MAX_CERTIFICATE_BYTES, MAX_SEQUENCE_MEMBERS,
   type BatchState, type SequencePolicy, type SequenceKind, type SequenceMember, type SequenceBatch, type SequenceHeader, type SequenceCertificate, type SequenceChain, type PackedCertificate, type MemberSignature } from './settled-sequence.js'
-export { authorityRoot, programsRoot } from './authority-roots.js'
+export { AuthorityRoots, authorityRoot, programsRoot } from './authority-roots.js'
+export type { AudienceQuestion, AudienceRegister, CohortRegister, SeatRegister } from './authority-seats.js'
+export { checkNamedRight, signRight, type NamedRight } from './shown-rights.js'
+export { applySigners, genesisSigners, signerId, type GenesisSigners, type SignersAssertion } from './authority-signers.js'
+export { SeatSecrets, type SeatSecret } from './seat-secrets.js'
 export { checkSequenceHeader, type HeaderCheck, type SequenceConflict, type SequenceWait } from './sequence-runtime.js'
 // How an authority fact names a policy (`domain_finality`'s `verifier`)
 export { finalityBinding } from './domain-records.js'

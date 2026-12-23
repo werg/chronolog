@@ -16,7 +16,7 @@ import { GUEST_QUOTA_CODE, guestQuotaExcluded, guestQuotaItem, guestQuotaLookBac
 import { checkpointPosition, type FirstQuery, type FirstReads, type GuestQuotaCarried } from './log-session-checkpoint-format.js'
 import { certificateProblem, isSequencePolicy, MAX_BATCH_FACTS, packCertificate, sequenceBatchDigest, sequenceMembers, sequencerMessage, signSequencerCertificate, unpackCertificate, type SequenceBatch, type SequenceCertificate, type SequenceChain, type SequencePolicy } from './settled-sequence.js'
 import type { BatchVerdict } from './sequence-committee.js'
-import { authorityRoot, programsRoot } from './authority-roots.js'
+import { AuthorityRoots, programsRoot } from './authority-roots.js'
 import { laneSegments, SessionLanes, type CheckpointSequence, type LaneRecord, type LaneSegment } from './log-session-lane.js'
 import { sequenceBindingRef, type SequenceWait, type SettledBatch } from './sequence-runtime.js'
 import type { StoredCertificate, StoredQuotaRefusal, LoadedSessionState, OwnMove, StoredOutboxItem } from './log-session-store.js'
@@ -60,10 +60,15 @@ import type { IncrementalDatalogViews, RelationDeltaListener } from '@chronolog/
 import { computeFactId, computeIntentId, importedFactOf, prewarmSignatures, verifyEnvelopeOuter, DomainFoldEngine, FoldInterruptedError, encodeKernelCbor, isEvidenceAssertionPart, verifySignedFact, type FoldRow, type AuthorityOracle, type CommandOutcomeRecord, type DomainProgram, type EncryptedFactEnvelope, type FactAssumption, type FactTarget, type NegentropyItem, type DomainFoldHeads, type SignedFact, type FoldInterruption, type PendingStep, type WriteResult, RESULTS_MAX, type FactPart, type UnsignedFact, type ComputeRunner, type ComputePriority, type SignatureCheck, type JetRegistry, computeTotalFuel, DEFAULT_COST_SCHEDULE } from '@chronolog/kernel'
 import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
 import { CAS_BLOB_ENCODING_HEADER, casNodeHashMatches, computeCasHash, contentResourceHashes, decodeCasNode, encodeCasNode, parseCasRef, tryParseCasRef, plainCasTransferBodies, plainCasTransferBody, putBlobDag, readBlobDag, openBlobDagSync, streamDecodeCasPack, trustedCasNodeLinks, type CasNode } from '@chronolog/records'
-import { domainFactKey, factsNamedIn, AUTHORITY_DOMAIN, applyAuthorityFact, epochReaderExpired, prepareAuthorityHooks, bindingProgramHash, guestLimitsOf, opensGuestWrites, opensWrites, registryAt, type BindRegister, createAuthorityFact, signHostRequest, type JoinAttestation, isBindConfig, credentialOf, credentialPart, guestNamePart, type DelegationGrant, type DelegationViewChanges, type AuthorityAssertion, type HostRequestAction, type SignedHostRequest, laterSignedInGuest, signedInGuestOf, type SignedInGuest } from './datalog-authority.js'
+import { domainFactKey, factsNamedIn, AUTHORITY_DOMAIN, applyAuthorityFact, epochReaderExpired, groupAdmits, prepareAuthorityHooks, bindingProgramHash, guestLimitsOf, opensGuestWrites, opensWrites, registryAt, type BindRegister, createAuthorityFact, deviceSubjectOf, signHostRequest, type JoinAttestation, isBindConfig, credentialOf, credentialPart, guestNamePart, type DelegationGrant, type DelegationViewChanges, type AuthorityAssertion, type HostRequestAction, type SignedHostRequest, laterSignedInGuest, signedInGuestOf, type SignedInGuest } from './datalog-authority.js'
 import { LogAuthorityView } from './log-authority-view.js'
 import { bindingDerivations, queryTopics, isDeterministicSandboxCode, ModulePrograms, type ModuleProgram } from './log-programs.js'
-import { loadAfter, LogSessionStore } from './log-session-store.js'
+import { LogSessionStore, loadAfter } from './log-session-store.js'
+import { isSeatGroup } from './authority-seats.js'
+import { SeatSecrets } from './seat-secrets.js'
+import { signRight, type NamedRight } from './shown-rights.js'
+import { personOf } from './authority-members.js'
+import type { Use } from '@chronolog/state-tree'
 import type {
   DerivationAttestation,
   DerivationClaimIndex,
@@ -503,7 +508,7 @@ export {
   buildLogGenesis,
   admitPrincipal,
   rotateGroupEpoch,
-  removeMemberAndRotateGroup,
+  removeDeviceAndRotateGroup,
   addGroupPseudonyms,
   activateForeignImport,
 } from './log-session-authority-commands.js'
@@ -782,6 +787,8 @@ export class LogSession {
   readonly #initialBindings: Array<{ domain: string; topic: string; programHash: string; initialState: unknown }> = []
   readonly #programs = new Map<string, DomainProgram>()
   readonly #groupKeys = new Map<string, Map<number, Uint8Array>>() // group -> epoch -> key
+  /** What this device shows its person's rights with, and hands on to their other devices. */
+  readonly seatSecrets: SeatSecrets
   readonly #pseudonymSeeds = new Map<string, Uint8Array>() // `${group}@${epoch}` -> this member's pseudonym seed
   readonly #knownFacts = new Map<string, Map<string, SignedFact>>() // domain -> factId -> SignedFact
   /** Execution claims in the facts this session knows, by derivation (`chronolog:derive`). */
@@ -1385,6 +1392,7 @@ export class LogSession {
   #rewrappedTotal = 0
   #online = true
   #lastBootResponse: BootResponse | null = null
+  readonly #authorityRoots = new AuthorityRoots()
   /** This session's own fold of the log's authority domain (from the host), once it has the genesis. */
   #authorityView: LogAuthorityView | null = null
   readonly #modulePrograms: ModulePrograms | null
@@ -1443,6 +1451,17 @@ export class LogSession {
     this.#finalityJets = options.finalityJets
     if (options.residentTopics) this.#residentTopics = new Set(options.residentTopics)
     this.#store = options.store === undefined ? null : new LogSessionStore(options.store, options.logId)
+    this.seatSecrets = new SeatSecrets({
+      logId: options.logId, identity: options.identity, store: this.#store,
+      registers: () => this.#authorityView?.latest().registers,
+      submit: async digests => (await this.submitAuthority([{ relation: 'seat_secret', ...digests }])).ok,
+      fetch: group => this.fetchLockbox(group, 1, options.identity.publicKeyHex),
+      keep: async boxes => {
+        if (!this.host) return false
+        await this.storeLockboxes(boxes)
+        return true
+      },
+    })
     this.#signing = options.signing ?? null
     if (this.#signing !== null && this.orderingKey === null) throw new Error('ORDERING_KEY_MISSING: the journal is of what `orderingKey` signed')
     if (this.#genesis !== null) {
@@ -2087,6 +2106,7 @@ export class LogSession {
       await this.#saveFoldsWhole()
       for (const branch of [...this.#openBranches]) branch.close()
       this.#openBranches.clear()
+      this.#authorityRoots.close()
       this.#changeListeners.clear()
       this.#anchorListeners.clear()
       this.#peerFactListeners.clear()
@@ -4476,13 +4496,14 @@ export class LogSession {
     return this.#withHostClock(() => this.host!.watchSignals!(this.#request('signal_poll', this.logId, { ring: params.ring ?? null, after: params.after ?? 0 }), onSignals, signal))
   }
 
-  /** Fetch and open this device's lockbox for each key group's current epoch it lacks; returns how many opened. */
+  /** Fetch and open this device's lockbox for the current epoch it lacks of each key group it may read; returns how many opened. */
   async fetchGroupKeys(): Promise<number> {
     const at = this.#authorityView?.latest()
     if (at === undefined || !this.host) return 0
     let opened = 0
+    const rules = authorityGenesisOf(await this.#logGenesis())
     for (const [group, g] of at.registers.groups) {
-      if (this.getGroupKey(group, g.currentEpoch)?.epoch === g.currentEpoch) continue
+      if (this.getGroupKey(group, g.currentEpoch)?.epoch === g.currentEpoch || !groupAdmits(rules, at.registers, group, this.identity.publicKeyHex, Math.max(this.nowMs(), at.timeMs + 1))) continue
       if ((await this.#obtainGroupKey(group, g.currentEpoch)) !== null) opened += 1
     }
     return opened
@@ -4491,15 +4512,17 @@ export class LogSession {
   /**
    * Take the group keys sealed to another principal whose private keys this device holds (a
    * passkey keyring): open each of that principal's lockboxes, keep only keys the log names for
-   * their epoch, and store copies sealed to this device. Returns how many epoch keys it gained.
+   * their epoch, and store copies sealed to this device. Of its own (the default): every key it
+   * has a box for. Returns how many epoch keys it gained.
    */
-  async adoptGroupKeys(from: LogPrincipalIdentity): Promise<number> {
+  async adoptGroupKeys(from: LogPrincipalIdentity = this.identity): Promise<number> {
     const at = this.#authorityView?.latest()
     if (at === undefined || !this.host) return 0
     let gained = 0
     const mine: GroupLockbox[] = []
     // Every lockbox of `from` in one request, rather than one per group epoch
     const held = new Map((await this.listLockboxes(from.publicKeyHex, from)).map(lb => [`${lb.group}@${lb.epoch}`, lb]))
+    for (const lb of held.values()) if (isSeatGroup(lb.group)) await this.seatSecrets.open(lb, from).catch(() => undefined)
     for (const [group, g] of at.registers.groups) {
       for (let epoch = 1; epoch <= g.currentEpoch; epoch++) {
         if (this.getGroupKey(group, epoch) !== null) continue
@@ -4513,15 +4536,16 @@ export class LogSession {
         }
         if ((await this.#onLogGroupEpoch(group, epoch)).keyCommitment !== epochKeyCommitment(epochKey)) continue
         this.setGroupKey(group, epoch, epochKey)
+        gained += 1
+        if (from.publicKeyHex === this.identity.publicKeyHex) continue
         mine.push(await sealGroupLockbox({
           logId: this.logId, group, epoch, epochKey,
           recipientPublicKeyHex: this.identity.publicKeyHex, recipientWrapPublicKey: this.identity.wrapPublicKey,
         }))
-        gained += 1
       }
     }
     // Copies for this device, so it reopens them from the host like any member (best effort: the keys are held)
-    await this.storeLockboxes(mine).catch(() => {})
+    if (mine.length > 0) await this.storeLockboxes(mine).catch(() => {})
     return gained
   }
 
@@ -4537,6 +4561,22 @@ export class LogSession {
       if (res.ok) await this.#pullAfterAuthorityWrite(catchUp, res)
       return res
     })())
+  }
+
+  /**
+   * Show another log, a page or a Space by name that this device's person has the right of the audience
+   * `use.question` here (`checkNamedRight`): for the root that a signed point names, `placeMs` is the
+   * point's authority time (default: the state this device has now). Null where they have it through no
+   * cohort of their own: what anybody at all may do needs no proof.
+   */
+  showRight(use: Use, placeMs?: number): { readonly root: Uint8Array; readonly right: NamedRight } | null {
+    this.#assertOpen()
+    const view = this.#authorityView
+    if (view === null) return null
+    const registers = placeMs === undefined ? view.latest().registers : view.registersAt(placeMs)
+    const me = deviceSubjectOf(this.identity.publicKeyHex), tree = this.#authorityRoots.treeOf(registers)
+    const right = tree.show(use.question, personOf(registers, me), me, placeMs ?? this.#hostNow())
+    return right === null ? null : { root: Uint8Array.from(tree.root), right: signRight(this.logId, use, right, this.identity) }
   }
 
   /** Store lockboxes of started epochs on the host (members sealing keys for other members). */
@@ -4717,7 +4757,7 @@ export class LogSession {
     await this.#ingestEntriesNow(AUTHORITY_DOMAIN, [entry], [], 'checked')
     await this.#refold([AUTHORITY_DOMAIN])
     this.#emitPeerFacts({ domain: AUTHORITY_DOMAIN, factIds: [factId], source: 'author' })
-    return { ok: true, entry, authorityRoot: '', factId }
+    return { ok: true, entry, factId }
   }
 
   /** Read the group commitment from replayed authority, bound to the pinned genesis. */
@@ -4767,6 +4807,7 @@ export class LogSession {
    */
   async #openLockbox(lb: GroupLockbox, group: string, epoch: number): Promise<Uint8Array> {
     if (lb.group !== group || lb.epoch !== epoch) throw new Error(`LOCKBOX_MISMATCH:${group}@${epoch}`)
+    if (isSeatGroup(group)) return this.seatSecrets.open(lb)
     const { epochKey, pseudonymSeed } = await openGroupLockbox({ logId: this.logId, lockbox: lb, identity: this.identity })
     const onLog = await this.#onLogGroupEpoch(group, epoch)
     if (onLog.keyCommitment !== epochKeyCommitment(epochKey)) throw new Error(`GROUP_KEY_NOT_ON_LOG:${group}@${epoch}`)
@@ -8163,7 +8204,7 @@ export class LogSession {
   #owesState(domain: string, policy: SequencePolicy, chain: SequenceChain, authorityMs: number): boolean {
     if (policy.stateBefore === undefined || chain.height === 0 || authorityMs < this.#authorityView!.startsAtMs) return false
     return this.#quietRoot(domain, policy.stateBefore) === null ||
-      this.#lanes.runtime.lastBatch(domain)!.stateBefore!.authority !== authorityRoot(this.#authorityView!.registersAt(authorityMs))
+      this.#lanes.runtime.lastBatch(domain)!.stateBefore!.authority !== this.#authorityRoots.rootOf(this.#authorityView!.registersAt(authorityMs))
   }
 
   /** The whole batch this device would certify next (`#nextBatch`); `app-state` while it does not know the application's state, or holds no key to write the next one with. */
@@ -8174,7 +8215,7 @@ export class LogSession {
     const batch: SequenceBatch = { ...next, step, programs: programsRoot(registers.bindings, domain) }
     if (format === undefined) return batch
     const key = this.#nextStateKey(domain, chain, next.authorityMs, agreed), root = key === null ? null : this.#appStateFor(domain, chain, format, key)
-    return root === null || key === null ? 'app-state' : { ...batch, stateBefore: { format, root, key, authority: authorityRoot(registers) } }
+    return root === null || key === null ? 'app-state' : { ...batch, stateBefore: { format, root, key, authority: this.#authorityRoots.rootOf(registers) } }
   }
 
   /** The key group of a domain that is private at `authorityMs`; null for a public one. */
@@ -8286,7 +8327,7 @@ export class LogSession {
     const registers = this.#authorityView!.registersAt(batch.authorityMs), state = batch.stateBefore
     if (batch.programs !== programsRoot(registers.bindings, domain)) return 'invalid'
     if (state === undefined) return 'valid'
-    return state.authority !== authorityRoot(registers) ? 'invalid' : this.#judgeStateKey(domain, state.key, chain, batch.authorityMs)
+    return state.authority !== this.#authorityRoots.rootOf(registers) ? 'invalid' : this.#judgeStateKey(domain, state.key, chain, batch.authorityMs)
   }
 
   /**
@@ -10610,9 +10651,14 @@ export class LogSession {
     return { opened: opened.length, rejected }
   }
 
+  /** Whether the log says what a box must hold. */
+  #logNames(lb: GroupLockbox): boolean {
+    return isSeatGroup(lb.group) ? this.seatSecrets.names(lb.group) : this.#authorityView?.latest().registers.groups.get(lb.group)?.commitments.has(lb.epoch) === true
+  }
+
   async #openPeerLockbox(lb: GroupLockbox): Promise<'opened' | 'held' | 'waiting' | 'unopened' | 'forged'> {
     if (this.getGroupKey(lb.group, lb.epoch)?.epoch === lb.epoch) return 'held'
-    if (this.#authorityView?.latest().registers.groups.get(lb.group)?.commitments.has(lb.epoch) !== true) {
+    if (!this.#logNames(lb)) {
       // Bounded: one per group epoch, and only while the log has not committed it
       if (this.#heldPeerLockboxes.size < MAX_HELD_PEER_LOCKBOXES) this.#heldPeerLockboxes.set(`${lb.group}@${lb.epoch}`, lb)
       return 'waiting'
@@ -10632,7 +10678,7 @@ export class LogSession {
     if (this.#heldPeerLockboxes.size === 0) return
     const opened: { group: string; epoch: number }[] = []
     for (const [id, lb] of [...this.#heldPeerLockboxes]) {
-      if (this.#authorityView?.latest().registers.groups.get(lb.group)?.commitments.has(lb.epoch) !== true) continue
+      if (!this.#logNames(lb)) continue
       this.#heldPeerLockboxes.delete(id)
       if (await this.#openPeerLockbox(lb) === 'opened') opened.push({ group: lb.group, epoch: lb.epoch })
     }
@@ -11312,6 +11358,7 @@ export class LogSession {
       get skewMs() { return session.#skewMs },
       set skewMs(value) { session.#skewMs = value },
       openLockbox: (...args) => this.#openLockbox(...args),
+      makeSeatSecret: () => this.seatSecrets.make(),
       pullAuthority: (...args) => this.#pullAuthority(...args),
       bindingsAfterCheckpoint: this.#bindingsAfterCheckpoint,
       applyNewBindings: async () => { this.#onBindings?.(); await this.#applyNewBindings() },
@@ -11555,6 +11602,7 @@ export class LogSession {
       ensureAuthorityView: (...args) => this.#ensureAuthorityView(...args),
       pseudonymSeeds: this.#pseudonymSeeds,
       groupKeys: this.#groupKeys,
+      seatSecrets: this.seatSecrets,
       domainSpecs: this.#domainSpecs,
       knownFacts: this.#knownFacts,
       ingestClaims: (...args) => this.#ingestClaims(...args),

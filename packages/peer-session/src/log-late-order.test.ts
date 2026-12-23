@@ -571,7 +571,7 @@ describe('what a write says of itself', () => {
     await admitPrincipal(p.host, p.logId, { admitter: p.creator, principalHex: carol.publicKeyHex, role: 'reader' })
     await away(p, ['one'])
     await p.b.sync()
-    await p.b.removeMember(carol.publicKeyHex)
+    await p.b.removeDevice(carol.publicKeyHex)
     await p.write(p.b, 'theirs')
     await p.b.sync()
     await p.settle(p.b)
@@ -604,7 +604,7 @@ describe('what a write says of itself', () => {
     const p = await page({ writerAway: true })
     await away(p, ['one', 'two'])
     p.clock.t += 10
-    await p.b.removeMember(p.owner.publicKeyHex)
+    await p.b.removeDevice(p.owner.publicKeyHex)
     p.a.setOnline(true)
     await p.a.sync()
     await p.settle(p.a, p.b)

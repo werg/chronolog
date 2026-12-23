@@ -15,6 +15,8 @@ export interface TreeExports extends CheckExports {
   keys_of_edit(tree: number, size: number): number
   keys_hash(size: number): number
   holds(tree: number, size: number): number
+  seats(size: number): number
+  show_seat(size: number): number
   nodes_new(size: number): number
   nodes_free(nodes: number): void
   nodes_open(nodes: number, size: number): number

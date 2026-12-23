@@ -17,22 +17,19 @@ export const AUTHORITY_RULES_MAX_RELATIONS = 256
  * The base relations the runtime feeds an authority rule set, with their arities. A set reads the
  * ones it declares `base`; the runtime feeds only those, and any other base relation stays empty.
  * - `grant(Subject, Role, Target, Until)`, `role_cap(Role, Cap)`;
- * - `group_member(Group, Member, Until)`, `acts_as(Device, Account)`;
- * - `revoked(Device)`, `banned(Subject)`;
- * - `target_parent(Target, Parent)`, `target_cut(Target)`;
- * - `attested_group(Device, OrgGroup, Until)`.
- * Expiries are authority milliseconds, `NEVER` for none.
+ * - `group_member(Group, Member, Until)`, where the member is a set of people itself;
+ * - `target_parent(Target, Parent)`, `target_cut(Target)`.
+ * A subject is a set of people: a group, `@signed-in`, an organization, keyrings, or those granted a
+ * role on a target directly (`directCohort`). Who is in one is not the rule set's to say, so a set
+ * is evaluated over groups and roles however many members a page has. Expiries are authority
+ * milliseconds, `NEVER` for none.
  */
 export const AUTHORITY_INPUTS: Readonly<Record<string, number>> = Object.freeze({
   grant: 4,
   role_cap: 2,
   group_member: 3,
-  acts_as: 2,
-  revoked: 1,
-  banned: 1,
   target_parent: 2,
   target_cut: 1,
-  attested_group: 3,
 })
 
 /** The relations every rule set derives, with their arities: what the evaluator looks up. */

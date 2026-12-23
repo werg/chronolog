@@ -166,6 +166,7 @@ export function authorityGenesisOf(genesis: DomainLogGenesis): AuthorityGenesis 
     authorityRules: genesis.authorityRules,
     roles: genesis.roles,
     grants: genesis.grants,
+    signers: genesis.signers,
     trustedIssuers: genesis.trustedIssuers,
     maxAttestationSkewMs: genesis.maxAttestationSkewMs,
     domains: [authorityRecordOf(genesis), ...genesis.domains],

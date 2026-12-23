@@ -5,10 +5,12 @@
  * A `Tree` never changes, and shares what stayed the same with the one it was made from. Its nodes are in the module's memory, so whoever
  * holds a tree gives it back with `release`.
  */
+import { rightPaths } from '@chronolog/authority/seats'
 import { changes, type Edit } from './changes.js'
 import { type PlaceKey, putEdits, type TreeExports } from './exports.js'
 import { type Answer, lazily, type NotShown, pathLimits, TreeDeviceError, TreeKeyError, TreeModule, WitnessError, type WitnessLimits } from './module.js'
 import { StateParts } from './parts.js'
+import type { ShownRight } from './rights.js'
 import { TREE_WASM_BASE64 } from './tree-wasm.js'
 import { Bytes, type Path, placesIn } from './value.js'
 
@@ -237,6 +239,53 @@ export function checkWhole(root: Uint8Array, path: Path, proof: Uint8Array, valu
   }
 }
 
+/** What a log knows of one person: the fact that last wrote the seat, the ids of their devices' keys, and their cohorts with ends in minutes. */
+export interface Seated {
+  readonly fact: Uint8Array
+  readonly seat: number
+  readonly devices: readonly Uint8Array[]
+  readonly cohorts: readonly (readonly [number: number, until: number])[]
+}
+
+const compare = (a: Uint8Array, b: Uint8Array): number => {
+  for (let i = 0; i < 32; i++) if (a[i] !== b[i]) return a[i]! - b[i]!
+  return 0
+}
+function putSeated(args: Bytes, person: Seated): Bytes {
+  if (person.fact.length !== 32 || person.devices.some(d => d.length !== 32)) throw new Error('SEAT_RECORD: ids have 32 bytes')
+  args.put(person.fact).u32(person.seat).u32(person.devices.length)
+  for (const device of [...person.devices].sort(compare)) args.put(device)
+  args.u32(person.cohorts.length)
+  for (const [number, until] of [...person.cohorts].sort((a, b) => a[0] - b[0])) args.u32(number).u32(until)
+  return args
+}
+
+/** The records of these seats, 64 bytes each; `unnamed` is the record behind the half without a name (`encodeUnnamed` in packages/authority). */
+export function seatRecords(people: readonly (Seated & { readonly unnamed: Uint8Array })[]): readonly Uint8Array[] {
+  const args = new Bytes()
+  for (const person of people) {
+    if (person.unnamed.length !== 64) throw new Error('SEAT_RECORD: a record has 64 bytes')
+    putSeated(args.put(person.unnamed), person)
+  }
+  const out = ask(host.load(), args, (e, size) => e.seats(size))
+  return people.map((_, i) => out.slice(64 * i, 64 * (i + 1)))
+}
+
+/** The two slots of a seat that show one of its devices and one of its cohorts, or null if it has not both. */
+export function showSeat(person: Seated, device: Uint8Array, cohort: number): Uint8Array | null {
+  if (device.length !== 32) throw new Error('SEAT_RECORD: ids have 32 bytes')
+  const module = host.load()
+  return module.call(putSeated(new Bytes().put(device).u32(cohort), person), (e, size) => e.show_seat(size)) === 1 ? module.output() : null
+}
+
+/** What `person` shows of a right they have through `cohort`, from the tree of the log's authority (`checkRight`), or null if their seat has not both. */
+export function showRight(tree: Tree, audience: string, person: Seated, device: Uint8Array, cohort: number): ShownRight | null {
+  const slots = showSeat(person, device, cohort)
+  if (slots === null) return null
+  const proof = tree.record(t => { for (const path of rightPaths(audience, person.seat, cohort)) t.get(path) })
+  return { seat: person.seat, cohort, until: person.cohorts.find(c => c[0] === cohort)![1], slots, proof }
+}
+
 export { type Answer, changes, type Edit, type NotShown, pathLimits, TreeDeviceError, TreeKeyError, WitnessError, type WitnessLimits }
 /** An empty shelf for states in parts (`StateParts`), of a private state with its keys by number and the number to write with. */
 export const stateParts = (keys?: { readonly all: ReadonlyMap<number, PlaceKey>; readonly write: number }): StateParts => new StateParts(host.load(), keys)
@@ -245,3 +294,4 @@ export { valuesIn } from './values-in.js'
 export type { PlaceKey } from './exports.js'
 export type { NewPart, PartLink, PartPlace, PartsTree, StateParts, WholeAnswer } from './parts.js'
 export type { Path, Plain, Step } from './value.js'
+export { type Scope, scopeOf, type Use, useOf } from './uses.js'

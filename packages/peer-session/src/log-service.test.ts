@@ -1,7 +1,7 @@
 import { CHRONOLOG_PROTOCOL } from '@chronolog/protocol'
 import { computeCasHash, ContentAddressedStore, DEFAULT_CAS_MAX_CHUNK_BYTES, encodeCasNode, MemoryBytesStore, type BytesStore } from '@chronolog/records'
-import { computeFactId, decodeKernelCbor, encodeKernelCbor, signFact, type DomainProgram } from '@chronolog/kernel'
-import { perfCounters, utf8 } from '@chronolog/canonical'
+import { decodeKernelCbor, encodeKernelCbor, signFact, type DomainProgram, computeFactId } from '@chronolog/kernel'
+import { bytesToHex, perfCounters, utf8 } from '@chronolog/canonical'
 import { clearMLDSA65Memo } from '@chronolog/protocol'
 import { describe, expect, it, vi } from 'vitest'
 import { LogApplicationSession } from './log-application.js'
@@ -589,7 +589,7 @@ describe('hosted log service', () => {
     const at45 = await checksFor()
     expect(at45).toEqual(at5)
     // The incrementally kept registers equal a fold from the store: a fresh service over a copy of
-    // the store takes the same facts (one at the tip, then one dated inside the history) to the same root
+    // the store takes the same facts (one at the tip, then one dated inside the history) to the same rows
     const copy = new MemoryBytesStore()
     await copy.putMany(await store.entries())
     const cold = openLogServiceHost({ identity: createLogIdentity(), store: copy })
@@ -597,7 +597,8 @@ describe('hosted log service', () => {
       const warmRes = await service.submitAuthorityFact(genesis.logId, fact)
       const coldRes = await cold.submitAuthorityFact(genesis.logId, fact)
       expect(warmRes.ok && coldRes.ok).toBe(true)
-      expect(warmRes.ok && warmRes.authorityRoot).toBe(coldRes.ok && coldRes.authorityRoot)
+      const rows = async (of: MemoryBytesStore) => (await of.entries()).filter(({ key }) => key.startsWith(LogStoreKeys.authorityRows(genesis.logId))).map(({ key, value }) => [key, bytesToHex(value)]).sort()
+      expect(await rows(store)).toEqual(await rows(copy))
     }
   })
 

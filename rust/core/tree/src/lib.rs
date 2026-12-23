@@ -15,6 +15,7 @@ pub mod hash;
 pub mod keys;
 pub mod layout;
 pub mod nodes;
+pub mod seat;
 mod store;
 mod witness;
 
