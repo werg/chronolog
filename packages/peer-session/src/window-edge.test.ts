@@ -107,5 +107,7 @@ describe('the edge of a window', () => {
     expect(book.add(listing)).toBe('equivocation')
     expect(book.listedBy(liar.publicKeyHex, [id(1)])).toBe(false)
     expect([...book.listers(id(1))]).toEqual([[liar.publicKeyHex, listing]])
+    book.forgetListers([id(1)])
+    expect(book.listers(id(1)).size).toBe(0)
   })
 })

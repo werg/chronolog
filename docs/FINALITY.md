@@ -201,6 +201,16 @@ one that could take its word back that way would split the honest signers in the
 a `stepMs`. **Not wired yet:** no domain's policy can name one, the Rust verifier does not know it,
 and signers do not go by `mayList`.
 
+### Members who validate while present
+
+`presentSegments` (`member-presence.ts`) says who signs in each period, from the authority's final
+entries alone. Each member present signs one list a period of everybody who answered it. Whoever is
+on more lists than may lie is present in the next one, so the liars alone bring nobody in and keep
+nobody out. How many may lie (`L`) is a share of all enrolled, since those who lie may always be
+awake. More than `3 L` must be present; if fewer would be, those of the period before go on. A
+segment carries its `L` (`SignerSegment.liars`), and with `n` signers a fact is in with more than
+`(n + L) / 2` of them. **Not wired yet:** no policy names it, and nobody signs such lists.
+
 ### Equivocating signers
 
 A signer equivocates when it shows two replicas different chains. Replicas detect it once both chains
