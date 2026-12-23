@@ -22,6 +22,8 @@ interface Setting {
   readonly delay: number
   /** What each weighs, the liars last (left out: one each). `reckoned` is a weight then. */
   readonly weights?: readonly number[]
+  /** The voters change at this time: the first honest one votes only from then on, and somebody no longer does. `reckoned` holds before and after. */
+  readonly change?: { readonly at: number; readonly leaves: 'honest' | 'liar' }
 }
 
 /**
@@ -35,24 +37,47 @@ interface Setting {
  * like. One is decided when enough voters come to its answer, the liars to any; the engine sees to it
  * that it is one.
  *
+ * Who leaves at a change of voters goes on voting, a liar with histories nobody has seen by then.
+ *
  * Whoever holds votes may look at any time. What is final there by votes or by a closing must be so
  * for everybody, whatever comes later.
  */
 function run(seed: number, o: Setting) {
   const rnd = random(seed), int = (n: number) => Math.floor(rnd() * n), some = <T>(list: readonly T[], p: number) => list.filter(() => rnd() < p)
   const names = Array.from({ length: o.honest + o.liars }, (_, i) => hash(['voter', i])), honest = names.slice(0, o.honest), liars = names.slice(o.honest)
-  const segments: SignerSegment[] = [{ from: Number.NEGATIVE_INFINITY, signers: names, ...(o.weights === undefined ? {} : { weights: o.weights }) }], policy = { quorum: 'majority', equivocators: o.reckoned } as const, weigh = (i: number) => o.weights?.[i] ?? 1, total = names.reduce((w, _, i) => w + weigh(i), 0), theirs = liars.reduce((w, _, i) => w + weigh(o.honest + i), 0), agree = Math.floor((total + o.reckoned) / 2) + 1
+  const policy = { quorum: 'majority', equivocators: o.reckoned } as const, left = o.change?.leaves === 'liar' ? names.length - 1 : 1
+  const but = (from: number, away: number | null): SignerSegment => ({ from, signers: names.filter((_, i) => i !== away), ...(o.weights === undefined ? {} : { weights: o.weights.filter((_, i) => i !== away) }) })
+  const segments = o.change === undefined ? [but(Number.NEGATIVE_INFINITY, null)] : [but(Number.NEGATIVE_INFINITY, 0), but(o.change.at, left)]
+  const weightOf = (seg: SignerSegment, who: readonly string[]) => seg.signers.reduce((w, by, i) => who.includes(by) ? w + (seg.weights?.[i] ?? 1) : w, 0)
   const facts = Array.from({ length: 5 }, (_, n): HeldFact => { const id = hash(['fact', n]); return { id, aliases: [id], t: 5 + int(60) } }), last = 70
   const post = new Map<number, (() => void)[]>()
   const later = (at: number, act: () => void) => { const due = post.get(at); if (due === undefined) post.set(at, [act]); else due.push(act) }
 
-  const count = { two: 0, differ: 0, byVotes: 0, forks: 0, in: 0, closings: 0, entriesClosed: 0, problems: new Map<ClosingProblem, number>() }
+  const count = { two: 0, differ: 0, byVotes: 0, forks: 0, in: 0, closings: 0, after: 0, entriesClosed: 0, problems: new Map<ClosingProblem, number>() }
   /** What was final somewhere: an entry is in, or a final cut has passed it without it. */
   const was = new Map<string, 'in' | 'out'>()
   const settle = (id: string, is: 'in' | 'out') => { const before = was.get(id); if (before === undefined) was.set(id, is); else if (before !== is) count.two++ }
+  /** Through which time closings went, in each stretch of voters, and all that were decided, in order. */
+  const closedTo = segments.map((): number | null => null), closings: { readonly at: number; readonly throughMs: number; readonly votes: readonly string[] }[] = []
+  const timeIn = (held: ReadonlySet<string>) => (id: string) => held.has(id) ? facts.find(f => f.id === id)!.t : undefined
+  const decide = (book: VoteBook, held: ReadonlySet<string>, floor: number | null) => decideVotes({ votes: book, policy, segments, signersKnownThrough: Number.POSITIVE_INFINITY, facts: facts.filter(f => held.has(f.id) && f.t > (floor ?? -1)), ...(floor === null ? {} : { floor, decidedElsewhere: new Set(facts.filter(f => f.t <= floor).map(f => f.id)) }) })
+  /** What somebody holds to be final who takes each closing as soon as it can tell what is in: everything up to it. */
+  const taken = (book: VoteBook, held: ReadonlySet<string>) => {
+    const to = segments.map((): number | null => null), into: string[] = []
+    let floor: number | null = null, votes = decide(book, held, null)
+    for (const c of closings) {
+      const answer = closingBy({ votes: book, policy, segments, signersKnownThrough: Number.POSITIVE_INFINITY, from: segments[c.at]!.from, afterMs: to[c.at]!, finalThroughMs: votes.finalThroughMs, timeOf: timeIn(held) }, c.throughMs, c.votes)
+      if ('problem' in answer) break
+      to[c.at] = floor = c.throughMs
+      into.push(...answer.closing.in, ...[...votes.decisions].flatMap(([id, d]) => d === 'accepted' ? [id] : []))
+      votes = decide(book, held, floor)
+    }
+    return { floor, into, votes }
+  }
   const look = (book: VoteBook, held: ReadonlySet<string>) => {
-    const r = decideVotes({ votes: book, policy, segments, signersKnownThrough: Number.POSITIVE_INFINITY, facts: facts.filter(f => held.has(f.id)) })
-    for (const f of facts) {
+    const { floor, into, votes } = taken(book, held)
+    for (const [r, from] of [[decide(book, held, null), null], [votes, floor]] as const) for (const f of facts) {
+      if (f.t <= (from ?? -1)) { settle(f.id, into.includes(f.id) ? 'in' : 'out'); continue }
       const decided = r.decisions.get(f.id), passed = (r.finalThroughMs ?? Number.NEGATIVE_INFINITY) >= f.t
       if (decided !== 'accepted' && decided !== 'refused' && !passed) continue
       if (!was.has(f.id)) count.byVotes++
@@ -89,25 +114,31 @@ function run(seed: number, o: Setting) {
   }
   for (const x of liars) for (let n = int(7); n >= 0; n--) { const at = rnd() < 0.7 ? int(120) : 60 + int(300); later(at, () => { lie(x, at) }) }
 
-  let afterMs: number | null = null
-  const question = (m: Honest): ClosingQuestion => ({ votes: m.book, policy, segments, signersKnownThrough: Number.POSITIVE_INFINITY, from: Number.NEGATIVE_INFINITY, afterMs, finalThroughMs: null, timeOf: id => m.facts.has(id) ? facts.find(f => f.id === id)!.t : undefined })
+  /** Asked only where voters change: one stretch has none before it. */
+  const finalHere = (m: Honest) => o.change === undefined ? null : taken(m.book, m.facts).votes.finalThroughMs
+  const question = (m: Honest, at: number): ClosingQuestion => ({ votes: m.book, policy, segments, signersKnownThrough: Number.POSITIVE_INFINITY, from: segments[at]!.from, afterMs: closedTo[at]!, finalThroughMs: finalHere(m), timeOf: timeIn(m.facts) })
   const propose = () => {
-    const m = me[int(me.length)]!, throughMs = Math.min(last, (afterMs ?? 0) + 1 + int(60)), lying = rnd() < liars.length / names.length
+    const m = me[int(me.length)]!, lying = rnd() < liars.length / names.length
+    const at = o.change !== undefined && (lying ? rnd() < 0.5 : (finalHere(m) ?? -1) >= o.change.at - 1) ? 1 : 0, seg = segments[at]!, end = Math.min(last, (segments[at + 1]?.from ?? Number.POSITIVE_INFINITY) - 1), afterMs = closedTo[at] ?? (at === 0 ? 0 : seg.from - 1)
+    if (afterMs >= end) return
+    const throughMs = Math.min(end, afterMs + 1 + int(60))
     // A liar names of each voter any vote that closes the time, and none of some
     const any = () => names.flatMap(by => { const all = [...m.votes.values(), ...made].filter(v => v.by === by && (v.closed ?? 0) >= throughMs); return all.length === 0 || rnd() < 0.2 ? [] : [all[int(all.length)]!.id] }).sort()
-    const votes = lying ? any() : votesToClose(question(m), throughMs)
+    const votes = lying ? any() : votesToClose(question(m, at), throughMs)
     if (votes === null) return
     let came = 0
-    const answers = me.map(other => closingBy(question(other), throughMs, votes)), ids = answers.flatMap((a, i) => {
+    const answers = me.map(other => closingBy(question(other, at), throughMs, votes)), ids = answers.flatMap((a, i) => {
       if ('problem' in a) { count.problems.set(a.problem, (count.problems.get(a.problem) ?? 0) + 1); return [] }
-      came += weigh(i)
+      came += weightOf(seg, [honest[i]!])
       return [a.closing.in]
     })
     if (new Set(ids.map(x => x.join())).size > 1) count.differ++
-    if (ids.length === 0 || came + theirs < agree) return
-    for (const f of facts) if (f.t > (afterMs ?? -1) && f.t <= throughMs) { settle(f.id, ids[0]!.includes(f.id) ? 'in' : 'out'); count.entriesClosed++ }
-    afterMs = throughMs
+    if (ids.length === 0 || came + weightOf(seg, liars) < Math.floor((weightOf(seg, names) + o.reckoned) / 2) + 1) return
+    for (const f of facts) if (f.t > (closedTo[at] ?? seg.from - 1) && f.t <= throughMs) { settle(f.id, ids[0]!.includes(f.id) ? 'in' : 'out'); count.entriesClosed++ }
+    closedTo[at] = throughMs
+    closings.push({ at, throughMs, votes })
     count.closings++
+    if (at > 0) count.after++
   }
 
   let now = 0
@@ -125,7 +156,7 @@ function run(seed: number, o: Setting) {
       for (const other of me) if (other !== m) later(now + 1 + int(o.delay), () => { take(other, all) })
     }
     if (rnd() < 0.1) { const m = me[int(me.length)]!; look(m.book, m.facts) }
-    if ((afterMs ?? 0) < last && rnd() < 0.05) propose()
+    if ((closedTo.at(-1) ?? 0) < last && rnd() < 0.05) propose()
   }
   // At last people who hold all honest votes, and of the liars' what they were shown
   for (let n = 0; n < 4; n++) {
@@ -138,7 +169,7 @@ function run(seed: number, o: Setting) {
 }
 const RUNS = 150
 function tally(o: Setting, runs = RUNS) {
-  const sum = { two: 0, differ: 0, byVotes: 0, forks: 0, in: 0, closings: 0, entriesClosed: 0, open: 0 }, problems: Partial<Record<ClosingProblem, number>> = {}
+  const sum = { two: 0, differ: 0, byVotes: 0, forks: 0, in: 0, closings: 0, after: 0, entriesClosed: 0, open: 0 }, problems: Partial<Record<ClosingProblem, number>> = {}
   for (let seed = 1; seed <= runs; seed++) {
     const r = run(seed, o)
     for (const k of Object.keys(sum) as (keyof typeof sum)[]) sum[k] += r[k]
@@ -157,6 +188,14 @@ describe('voters that lie, vote ahead and keep votes back', () => {
     // Settled by votes and by closings, some in and some out, with voters who showed two histories
     expect(r.byVotes, JSON.stringify(r)).toBeGreaterThan(10)
     for (const n of [r.closings, r.entriesClosed, r.in, 5 * RUNS - r.in - r.open, r.forks]) expect(n, JSON.stringify(r)).toBeGreaterThan(20)
+  })
+  it.each<Setting & Required<Pick<Setting, 'change'>>>([
+    { honest: 5, liars: 1, reckoned: 1, delay: 10, change: { at: 35, leaves: 'honest' } }, { honest: 5, liars: 1, reckoned: 1, delay: 300, change: { at: 35, leaves: 'liar' } },
+    { honest: 8, liars: 2, reckoned: 2, delay: 300, change: { at: 35, leaves: 'liar' } }, { honest: 5, liars: 1, reckoned: 2, delay: 10, change: { at: 35, leaves: 'honest' }, weights: [1, 1, 2, 1, 2, 2] },
+  ])('nor when the voters change: $honest honest, $liars lying, word takes up to $delay, one $change.leaves leaves', o => {
+    const r = tally(o)
+    expect([r.two, r.differ]).toEqual([0, 0])
+    for (const n of [r.byVotes, r.closings, r.after, r.entriesClosed, r.in, 5 * RUNS - r.in - r.open, r.forks, r.problems.before ?? 0]) expect(n, JSON.stringify(r)).toBeGreaterThan(20)
   })
   it('one more that lies than reckoned with can make it two', () => {
     const [a, b, x, y] = Array.from({ length: 4 }, (_, i) => hash(['voter', i])) as [string, string, string, string], id = hash('entry'), t = 10
