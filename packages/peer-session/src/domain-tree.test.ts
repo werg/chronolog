@@ -105,9 +105,10 @@ describe.each([['public', undefined], ['private', stateKeyOf(new Uint8Array(32).
     const kept = store(), maker = new DomainTree(key), topics = topicsOf(3)
     const { ref, nodes } = maker.save(rowsOf(topics))
     kept.keep(nodes)
-    let wrong = true
-    const reader = new DomainTree(key, { ...kept, all: async hashes => (await kept.all(hashes)).map(node => (wrong && hashes[0] !== ref.hash ? kept.nodes.get(ref.hash)! : node)) })
+    let wrong = false
+    const reader = new DomainTree(key, { ...kept, all: async hashes => (await kept.all(hashes)).map(node => (wrong ? kept.nodes.get(ref.hash)! : node)) })
     const opened = await reader.open(ref), page = opened.topics.raw('big-1') as TopicPage
+    wrong = true
     await expect(page.hydrate()).rejects.toThrow()
     wrong = false
     await page.hydrate()
