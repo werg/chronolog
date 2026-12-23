@@ -10719,7 +10719,7 @@ export class LogSession {
     const version = this.#authorityView?.version ?? -1
     if (this.#genesis === null || this.#policyKeysOf === version) return
     this.#policyKeysOf = version
-    for (const domain of this.#domainSpecs.keys()) for (const { verifier } of this.#finalityBindings(domain)) {
+    for (const domain of [AUTHORITY_DOMAIN, ...this.#domainSpecs.keys()]) for (const { verifier } of this.#finalityBindings(domain)) {
       for (const key of isSequencePolicy(verifier.policy) ? sequenceMembers(verifier.policy).map(m => m.key) : keysNamedBy(verifier)) this.keys.add(key)
     }
   }

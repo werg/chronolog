@@ -78,7 +78,7 @@ export async function replayWorkload({ length, repeats, makeRuntime = () => ({})
         if (/** @type {{ rows: { n: number }[] }} */ (await author.query('journal', COUNT)).rows[0].n !== 0) throw Error('Wrong author state')
         author.setOnline(false)
         const id = await write(author, 3 + 2 * (length - distance), 'exec', INSERT)
-        incoming.set(distance, { id, facts: (await author.session.peerFacts('app', [id])).facts })
+        incoming.set(distance, { id, given: await author.session.peerEntries('app', [id]) })
       } finally { await author.close() }
     }
     for (let i = 0; i < length; i++) await write(base, 4 + 2 * i, 'exec', INSERT)
@@ -92,13 +92,13 @@ export async function replayWorkload({ length, repeats, makeRuntime = () => ({})
         try {
           await observer.sync()
           observer.setOnline(false)
-          const { id, facts } = incoming.get(distance)
+          const { id, given } = incoming.get(distance)
           const before = meter.written()
           await begin()
           let elapsed, memory
           try {
             const start = performance.now()
-            const { accepted } = await observer.session.ingestPeerFacts('app', facts)
+            const { accepted } = await observer.session.ingestPeerEntries('app', given.entries.map((/** @type {{ entry: Uint8Array }} */ e) => e.entry), { keys: given.keys })
             if (!accepted.includes(id)) throw Error('Late fact not accepted')
             const rows = /** @type {{ rows: any[] }} */ (await observer.query('journal', COUNT)).rows
             elapsed = performance.now() - start
