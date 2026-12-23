@@ -18,7 +18,7 @@ export async function ledgerPolicy(
   cas: ContentAddressedStore, leanExportBytes: Uint8Array,
   name = 'Chronolog.Verified.ledger.noOverdraft', partition: 'public' | 'private' = 'public',
 ) {
-  const { verdict } = await runNanodaKernelWasi({ cas, leanExportBytes, requiredTheorems: [name], partition })
+  const { verdict } = await runNanodaKernelWasi({ environment: 'trusted', cas, leanExportBytes, requiredTheorems: [name], partition })
   const propositionHash = verdict.theoremTypeDigests?.[name]
   if (!verdict.ok || !verdict.envHash || !propositionHash) throw new Error(verdict.reason ?? 'Missing fixture commitments')
   return {

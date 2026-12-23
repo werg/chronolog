@@ -92,6 +92,7 @@ describe('Phase 4 — Real Rust nanoda_lib Lean 4 Dependent-Type WASI Kernel & O
     ]))
     // 1. Require the entire source inventory inside fuel-metered WASI.
     const valid = await runNanodaKernelWasi({
+      environment: 'trusted',
       cas,
       leanExportBytes: realExport,
       requiredTheorems: coreTheorems,
@@ -108,6 +109,7 @@ describe('Phase 4 — Real Rust nanoda_lib Lean 4 Dependent-Type WASI Kernel & O
     const precompiled = await loadCompiledNanodaKernel()
     const freshCas = new ContentAddressedStore({ store: new MemoryBytesStore() })
     const valid2 = await runNanodaKernelWasi({
+      environment: 'trusted',
       cas: freshCas,
       leanExportBytes: realExport,
       requiredTheorems: coreTheorems,
@@ -132,6 +134,7 @@ describe('Phase 4 — Real Rust nanoda_lib Lean 4 Dependent-Type WASI Kernel & O
     const corruptedLines = [...lines]
     corruptedLines[idxA] = JSON.stringify({ thm: { ...parsedA.thm, value: parsedB.thm.value } })
     const illTyped = await runNanodaKernelWasi({
+      environment: 'trusted',
       cas,
       leanExportBytes: utf8(corruptedLines.join('\n')),
       requiredTheorems: coreTheorems,
@@ -142,6 +145,7 @@ describe('Phase 4 — Real Rust nanoda_lib Lean 4 Dependent-Type WASI Kernel & O
 
     // 4. Disallowed axiom (`propext` omitted from allowedAxioms) -> rejected!
     const badAxiom = await runNanodaKernelWasi({
+      environment: 'trusted',
       cas,
       leanExportBytes: realExport,
       requiredTheorems: ['Chronolog.Core.snapshot_safety_invariants'],
@@ -152,6 +156,7 @@ describe('Phase 4 — Real Rust nanoda_lib Lean 4 Dependent-Type WASI Kernel & O
 
     // 5. Declaring a `def` as a required theorem (`Chronolog.Core.OpKey.Lt`) -> rejected!
     const defAsThm = await runNanodaKernelWasi({
+      environment: 'trusted',
       cas,
       leanExportBytes: realExport,
       requiredTheorems: ['Chronolog.Core.OpKey.Lt'],
@@ -162,6 +167,7 @@ describe('Phase 4 — Real Rust nanoda_lib Lean 4 Dependent-Type WASI Kernel & O
 
     // 6. Tight fuel budget MUST halt deterministically with WASI_FUEL_EXHAUSTED!
     await expect(runNanodaKernelWasi({
+      environment: 'trusted',
       cas,
       leanExportBytes: realExport,
       requiredTheorems: ['Chronolog.Core.snapshot_safety_invariants'],
@@ -178,10 +184,11 @@ describe('Phase 4 — Real Rust nanoda_lib Lean 4 Dependent-Type WASI Kernel & O
     for (const [target, names] of Object.entries(inventory)) {
       if (target === 'chronolog-core.export') continue
       const leanExportBytes = await readFile(resolve(repoRoot, 'specs/lean', target))
-      const { verdict } = await runNanodaKernelWasi({ cas, leanExportBytes, requiredTheorems: names })
+      const { verdict } = await runNanodaKernelWasi({ environment: 'trusted', cas, leanExportBytes, requiredTheorems: names })
       expect(verdict).toMatchObject({ ok: true, checkedTheorems: [...names].sort() })
       const absent = 'Chronolog.Verified.ledger.zzMissing'
       const incomplete = await runNanodaKernelWasi({
+        environment: 'trusted',
         cas, leanExportBytes, requiredTheorems: [...names, absent],
       })
       expect(incomplete.verdict).toMatchObject({
@@ -277,6 +284,7 @@ describe('Phase 4 — Real Rust nanoda_lib Lean 4 Dependent-Type WASI Kernel & O
 
     // 1. Tampered wasmBytes MUST be rejected at runtime with NANODA_WASM_DIGEST_MISMATCH!
     await expect(runNanodaKernelWasi({
+      environment: 'trusted',
       cas,
       leanExportBytes: ledgerExportV1,
       requiredTheorems: ['Chronolog.Verified.ledger.noOverdraft'],

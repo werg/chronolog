@@ -71,6 +71,7 @@ describe('proof certificate v2', () => {
     const program = (body: string) => encodeCanonicalCbor(['chronolog-crl-ast/v1', 1n, bool, bool, [body]])
     const ast = program('accept')
     const { verdict } = await runNanodaKernelWasi({
+      environment: 'trusted',
       cas, leanExportBytes, requiredTheorems: [theorem.name], allowedAxioms: [],
       requiredAstDecl: { name: crl.astDeclName, hash: bytesToHex(sha256Sync(ast)) },
     })
@@ -100,20 +101,20 @@ describe('proof certificate v2', () => {
   it('compares checked types and the full environment in both kernel loading modes', async () => {
     const name = 'Chronolog.Verified.ledger.noOverdraft'
     const leanExportBytes = await readFile(new URL('../../../specs/lean/ledger-v1.export', import.meta.url))
-    const input = { cas: store(), leanExportBytes, requiredTheorems: [name], requiredTheoremTypes: {} }
+    const input = { environment: 'trusted' as const, cas: store(), leanExportBytes, requiredTheorems: [name], requiredTheoremTypes: {} }
     const { verdict } = await runNanodaKernelWasi(input)
     expect(verdict.ok).toBe(true)
     const env = verdict.envHash!, prop = verdict.theoremTypeDigests![name]!
     expect(env).toMatch(/^[a-f0-9]{64}$/)
     expect(prop).toMatch(/^[a-f0-9]{64}$/)
-    const pinned = { ...input, requiredTheoremTypes: { [name]: prop }, requiredEnvHash: env,
+    const pinned = { ...input, requiredTheoremTypes: { [name]: prop }, environment: { hash: env },
       precompiledKernel: await loadCompiledNanodaKernel() }
     expect((await runNanodaKernelWasi(pinned)).verdict.ok).toBe(true)
     expect((await runNanodaKernelWasi({ ...pinned, allowedAxioms: [] })).verdict.reason).toMatch(/^disallowed_axiom:/u)
     const spoof = await runNanodaKernelWasi({ ...input,
       requiredAstDecl: { name: 'Chronolog.Verified.ledger.contractHash', hash: hex('copied') } })
     expect(spoof.verdict.reason).toBe('ast_type_mismatch')
-    expect((await runNanodaKernelWasi({ ...pinned, requiredEnvHash: hex('other') })).verdict.reason).toBe('environment_mismatch')
+    expect((await runNanodaKernelWasi({ ...pinned, environment: { hash: hex('other') } })).verdict.reason).toBe('environment_mismatch')
     expect((await runNanodaKernelWasi({ ...pinned, requiredTheoremTypes: { [name]: hex('True') } })).verdict.reason)
       .toBe('theorem_type_mismatch:' + name)
   }, 60_000)

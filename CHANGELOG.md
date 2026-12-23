@@ -8,6 +8,8 @@ upgrading **On-Log** pinned standard modules / deterministic-core versions.
 
 ### Outer shell
 
+- **The Lean checker runs only over a pinned or trusted environment.** Breaking for direct callers of `runNanodaKernelWasi`: `requiredEnvHash` is gone, and `environment` is required. Pass `{ hash }` for an export from anyone else, and `'trusted'` only for one that you made yourself. `verifyLeanCertificate` and `verifyCrlProofCertV2` always required the pin and work as before.
+
 - **A domain's state is a tree, stored and loaded in parts.** Breaking. Its root is what a checkpoint names, and a device loads the parts it looks into and checks each one against that root (docs/STATE_TREE.md). So a new device starts without the topics nobody looks at, and the next checkpoint uploads only the parts that changed. In a private domain every part is sealed by itself.
   - *Breaking:* a checkpoint has another form and holds the root in place of the state. `DomainFoldEngine.computeStateRoot()` is gone, `stateRootOf(engine)` of `@chronolog/peer-session` gives the root.
   - *A checkpoint is published by any device whose role may vouch for the log's state.* The admin role has that right, but until now only owners' devices published.

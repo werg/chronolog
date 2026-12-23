@@ -220,6 +220,13 @@ export interface NanodaKernelVerdict {
 }
 
 /**
+ * What stands behind the definitions that a proof uses. `hash` pins every definition to a reference
+ * export; `'trusted'` says that the caller made the export, as when the hash of a reference export is
+ * first read. A verdict over definitions that nobody pinned says nothing.
+ */
+export type LeanEnvironmentTrust = { readonly hash: string } | 'trusted'
+
+/**
  * Execute the real Rust `nanoda_lib` Lean 4 dependent-type kernel (`nanoda-lean4.wasm`) inside
  * Chronolog's deterministic, fuel-metered `wasi-cas-v1` sandbox on a real Lean 4 NDJSON export!
  *
@@ -227,12 +234,12 @@ export interface NanodaKernelVerdict {
  * declaration, beta/delta/iota reduction, defeq constraint, inductive eliminator, and axiom set.
  */
 export async function runNanodaKernelWasi(options: {
+  readonly environment: LeanEnvironmentTrust
   readonly cas: ContentAddressedStore
   readonly leanExportBytes: Uint8Array
   readonly requiredTheorems: readonly string[]
   /** Structural SHA-256 commitments to the checked Lean types. An empty map requests digest discovery. */
   readonly requiredTheoremTypes?: Readonly<Record<string, string>>
-  readonly requiredEnvHash?: string
   /** SHA-256 of the quoted chronolog-crl-ast/v1 bytes, distinct from the framed CAS node hash. */
   readonly requiredAstDecl?: { readonly name: string; readonly hash: string }
   readonly programAstBytes?: Uint8Array
@@ -249,6 +256,11 @@ export async function runNanodaKernelWasi(options: {
   readonly precompiledKernel?: WebAssembly.Module
   readonly wasmBytes?: Uint8Array
 }): Promise<{ readonly verdict: NanodaKernelVerdict; readonly outputRef: string; readonly drvRef: string }> {
+  const environment: unknown = options.environment // callers without types reach this too
+  const pin = (environment as { readonly hash?: unknown } | undefined)?.hash
+  if (environment !== 'trusted' && (typeof pin !== 'string' || !/^[0-9a-f]{64}$/u.test(pin))) {
+    throw new Error('LEAN_ENVIRONMENT_UNPINNED: give the hash of the environment, or say that it is trusted')
+  }
   const partition = options.partition ?? 'public'
   const allowedAxioms = [...new Set(options.allowedAxioms ?? DEFAULT_ALLOWED_LEAN_AXIOMS)].sort()
   const theorems = [...new Set(options.requiredTheorems)].sort()
@@ -256,7 +268,7 @@ export async function runNanodaKernelWasi(options: {
     allowed_axioms: allowedAxioms,
     required_theorems: theorems,
     required_theorem_types: options.requiredTheoremTypes ?? {},
-    required_env_hash: options.requiredEnvHash ?? null,
+    required_env_hash: typeof pin === 'string' ? pin : null,
     required_ast_decl: options.requiredAstDecl ? [options.requiredAstDecl.name, options.requiredAstDecl.hash] : null,
     compare_program_bytes: options.programAstBytes !== undefined,
   })
@@ -378,7 +390,7 @@ export async function verifyCrlProofCertV2(options: VerifyCrlProofCertV2Options)
     cas, partition, leanExportBytes, allowedAxioms,
     requiredTheorems: cert.theorems.map(t => t.name),
     requiredTheoremTypes: propositionMap(cert.theorems),
-    requiredEnvHash: expectedSemanticsEnvHash,
+    environment: { hash: expectedSemanticsEnvHash },
     requiredAstDecl: { name: cert.target.astDeclName, hash: astHash },
     programAstBytes: ast.bytes,
     ...(maxFuel === undefined ? {} : { maxFuel }),
@@ -618,7 +630,7 @@ async function verifyOpenedCertificate(options: VerifyLeanCertOptions, sourceCom
       leanExportBytes: exportBytes,
       requiredTheorems: cert.theorems.map(t => t.name),
       requiredTheoremTypes: propositionMap(cert.theorems),
-      requiredEnvHash: options.expectedEnvHash,
+      environment: { hash: options.expectedEnvHash },
       allowedAxioms,
       partition: workPartition,
       ...(options.maxFuel === undefined ? {} : { maxFuel: options.maxFuel }),

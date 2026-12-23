@@ -314,7 +314,7 @@ async function leanProbe(leanExportBytes, wasmBytes) {
     wasmBytes, precompiledKernel: await compileInstrumentedWasiModule(wasmBytes, { maxMemoryBytes: DEFAULT_NANODA_MAX_MEMORY_BYTES }),
   } : {};
   const cas = new ContentAddressedStore({ store: new MemoryBytesStore() });
-  const check = requiredTheorems => runNanodaKernelWasi({ cas, leanExportBytes, requiredTheorems, ...kernel });
+  const check = requiredTheorems => runNanodaKernelWasi({ environment: 'trusted', cas, leanExportBytes, requiredTheorems, ...kernel });
   const theorem = 'Chronolog.Verified.ledger.noOverdraft';
   const absent = 'Chronolog.Verified.ledger.zzMissing';
   const valid = await check([theorem]);
