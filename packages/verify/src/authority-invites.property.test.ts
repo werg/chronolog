@@ -199,7 +199,8 @@ describe('approval scope (Layer 3)', () => {
  * Layer 3: what the page grants anyone (`@anyone`), organization groups (`org:<kind>:<id>`) and
  * accounts changes after genesis, and each device holds exactly the union of the grants to the
  * subjects it acts as, while they stand: anyone's (which also lets it `open_join`), and once signed
- * in, its account's and its attested groups'. A sign-in the page gives nothing waits as a request, a
+ * in, its account's and those of the groups its latest sign-in names: who has left an organization
+ * loses what it gave. A sign-in that gives nothing to somebody who holds nothing waits as a request, a
  * removed device holds nothing and joins no more, and the role view (`pageRoleOf`, what hosts and
  * apps show) is the strongest standard role within those capabilities.
  */
@@ -288,7 +289,8 @@ describe('open pages and organization group grants (Layer 3)', () => {
           const ok = submit(device, [{ relation: 'join', accountId: body.accountId, issuerHex: issuer.publicKeyHex, issuedAtMs: body.issuedAtMs, expiresAtMs: body.expiresAtMs, signatureHex: signJoinAttestation(issuer.signingSeed, body), ...(groups.length > 0 ? { groups } : {}) }])
           // A removed device joins no more; a sign-in the page gives nothing waits as a request
           expect(ok, label).toBe(!removed.has(s.device))
-          if (ok && capsFor(s.device, as).has('read')) joined.set(s.device, as)
+          const held = capsFor(s.device, joined.get(s.device)).has('read')
+          if (ok && (held || capsFor(s.device, as).has('read'))) joined.set(s.device, as)
           else if (ok) expect(regs.joinRequests.get(device.publicKeyHex)?.accountId, label).toBe(as.account)
         }
         for (const [i, device] of devices.entries()) {
@@ -310,7 +312,7 @@ describe('open pages and organization group grants (Layer 3)', () => {
  * approver view agrees with the authority rules (`can admit`); and a replay reaches the same registers.
  * The approvers are whoever holds `admit` (`holders:admit`). Adversarial admissions by one
  * administrator (spare keys it controls, bound to its own account, a fresh one or none, with any
- * role) never mint an approver: granting admin is refused (`AUTHORITY_QUORUM_REQUIRED`), and the
+ * role) never mint an approver: granting admin, or a further device of an approver, is refused (`AUTHORITY_QUORUM_REQUIRED`), and the
  * spares' proposals and endorsements are refused.
  */
 describe('quorum governance (Layer 3)', () => {
@@ -388,8 +390,8 @@ describe('quorum governance (Layer 3)', () => {
         } else if (s.kind === 'admit') {
           const spare = spares[s.spare]!
           const res = submit(actors[s.by]!, admitAs(spare.publicKeyHex, s.role, s.account !== 'none' ? s.account : undefined))
-          // Day to day unless it would grant admin (admit: an approver)
-          const gated = s.role === 'admin'
+          // Day to day unless it makes an approver: by the role, or by an account that is one already
+          const gated = s.role === 'admin' || s.account === 'acct:x'
           expect(res.ok).toBe(member.has(s.by) && !gated)
           if (member.has(s.by) && gated) expect(res).toMatchObject({ code: 'AUTHORITY_QUORUM_REQUIRED' })
           expect(quorumApproves(genesis, regs, spare.publicKeyHex)).toBe(false)
@@ -423,14 +425,14 @@ describe('quorum governance (Layer 3)', () => {
 
 /**
  * Layer 3: a grant names a device by its principal id (`pid:<64 hex>`, `deviceSubjectOf`): a grant on
- * a cut key group to listed devices' ids gives exactly those devices its keys, whatever their page
- * role and account; the whole 3,904-hex key is never a subject (the fact is refused and changes
- * nothing); and the subject grammar takes `pid:<entry>` as a device exactly when the entry is 64
+ * a cut key group to listed devices' ids gives exactly those people its keys, whatever their page
+ * role: a device with an account stands for it, so its other devices have them too; the whole
+ * 3,904-hex key is never a subject (the fact is refused and changes nothing); and the subject grammar takes `pid:<entry>` as a device exactly when the entry is 64
  * lowercase hex.
  */
 describe('grants name device keys by principal id (Layer 3)', () => {
   const G = 'b'.repeat(64)
-  it('admits exactly the listed keys; a whole key is refused', () => {
+  it('admits exactly those whose key is listed; a whole key is refused', () => {
     fc.assert(fc.property(
       fc.subarray([0, 1, 2]),
       fc.array(fc.record({ role: fc.constantFrom(...ROLES), account: fc.option(fc.constantFrom(...ACCOUNTS), { nil: undefined }) }), { minLength: 3, maxLength: 3 }),
@@ -458,7 +460,9 @@ describe('grants name device keys by principal id (Layer 3)', () => {
         }
         const grants = listed.map(i => ({ relation: 'grant' as const, subject: deviceSubjectOf(devices[i]!.publicKeyHex), role: 'reader', target: `keys:${G}` }))
         if (grants.length > 0) expect(submit(grants)).toBe(true)
-        devices.forEach((d, i) => expect(groupAdmits(genesis, regs, G, d.publicKeyHex)).toBe(listed.includes(i)))
+        const accountOf = (i: number) => members[i]!.account
+        devices.forEach((d, i) => expect(groupAdmits(genesis, regs, G, d.publicKeyHex))
+          .toBe(listed.includes(i) || (accountOf(i) !== undefined && listed.some(j => accountOf(j) === accountOf(i)))))
         // A stranger is not listed: a grant gives nothing to a key it does not name
         expect(groupAdmits(genesis, regs, G, issuer.publicKeyHex)).toBe(false)
       },

@@ -32,14 +32,14 @@ const issuer = createLogIdentity()
 const owner = createLogIdentity()
 const devices = Array.from({ length: 4 }, () => createLogIdentity())
 
-/** Registers as comparable data, with every display name (the registers' and the join requests') left out. */
+/** Registers as comparable data, without display names (the registers' and the join requests'), and without the fact that made a seat, which is another one with a name in it. */
 function withoutNames(regs: AuthorityRegisters): string {
   const plain = (v: unknown): unknown => {
     if (v instanceof Map) return [...v.entries()].map(([k, x]) => [k, plain(x)]).sort((a, b) => String(a[0]).localeCompare(String(b[0])))
     if (v instanceof Set) return [...v].map(plain).sort()
     if (Array.isArray(v)) return v.map(plain)
     if (v !== null && typeof v === 'object') {
-      return Object.fromEntries(Object.entries(v).filter(([k]) => k !== 'displayName').sort(([a], [b]) => a.localeCompare(b)).map(([k, x]) => [k, plain(x)]))
+      return Object.fromEntries(Object.entries(v).filter(([k]) => k !== 'displayName' && !('seat' in v && (k === 'fact' || k === 'who'))).sort(([a], [b]) => a.localeCompare(b)).map(([k, x]) => [k, plain(x)]))
     }
     return v
   }
@@ -118,7 +118,7 @@ describe('join-carried display names (Layer 3)', () => {
         if (a.kind === 'rename') {
           const before = new Map(regs.displayNames)
           const res = commit(device, [{ relation: 'display_name', displayName: a.name }])
-          if (!res.ok) expect(regs.displayNames).toEqual(before)
+          if (!res.ok) expect(new Map(regs.displayNames)).toEqual(before)
           continue
         }
         const join: AuthorityAssertion = a.account === null
@@ -151,7 +151,7 @@ describe('join-carried display names (Layer 3)', () => {
         for (const [k, v] of before.displayNames) if (k !== key) expect(regs.displayNames.get(k)).toBe(v)
         for (const k of regs.displayNames.keys()) if (k !== key) expect(before.displayNames.has(k)).toBe(true)
       }
-      expect(replayAuthority(genesis, history).registers.displayNames).toEqual(regs.displayNames)
+      expect(new Map(replayAuthority(genesis, history).registers.displayNames)).toEqual(new Map(regs.displayNames))
     }), {
       numRuns: 40,
       // seed 102724640, path 25:2:4:3:3:4: an open page that requires approval holds a named open
