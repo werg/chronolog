@@ -124,8 +124,6 @@ export { overBudget, type SessionCostName, type SessionCostSnapshot, type Sessio
 export { DEFAULT_IDLE_PREFETCH_BUDGET, IDLE_PRIORITIES, MAX_IDLE_ALLOWANCE, type IdleHandle, type IdlePrefetchBudget, type IdlePriority } from './idle-prefetch.js'
 export {
   TopicAffinityController,
-  factCommandTopics,
-  isAssertionOnlyFact,
   peerInterestsMatch,
   DEFAULT_BACKGROUND_FLUSH_MS,
   DEFAULT_BACKGROUND_FOLD_MS,

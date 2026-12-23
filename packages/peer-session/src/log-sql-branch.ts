@@ -8,6 +8,7 @@
  * since the base: where it applies, it folds the same command onto the same state, so the topic
  * ends exactly where the branch is (merge equivalence by construction).
  */
+import type { EntryExpectation } from '@chronolog/kernel'
 import { parseCasRef, diffMerklePageRoots, type ContentAddressedStore } from '@chronolog/records'
 import type { JsonValue } from '@chronolog/protocol'
 import type { CandidateState, DomainCandidate } from './log-session.js'

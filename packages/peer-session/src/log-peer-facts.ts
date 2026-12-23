@@ -3,10 +3,10 @@
  * `facts` lane (`log-peer-mesh.ts` runs one per link).
  *
  * On open, for each domain both sides may read (the authority domain included), the two reconcile
- * two sets with Negentropy: the facts each holds, keyed `(authorTime, fact id)`, and the anchor
+ * two sets with Negentropy: the entries each holds, keyed by date and copy (docs/ENTRY_FORMAT.md), and the anchor
  * statements each holds, keyed `(atMs, statement hash)`. Negentropy finds the exact difference in
  * O(difference · log n) rounds whatever the holdings look like. Each side then sends what the other
- * lacks (`facts`, `envelopes`, `anchors`) and asks for what it lacks (`want`).
+ * lacks (`entries`, `anchors`) and asks for what it lacks (`want`).
  *
  * After that, each side pushes new facts and statements as they arrive (its own writes and
  * statements, and what other links gave it), at most once per link and item. A member who keys a
@@ -29,8 +29,8 @@
  * prefix, the claimer an owner or admin there, and the bundle hashing to the claimed root. A peer
  * is asked only for a domain both may read, and serves only a checkpoint it installed or published.
  *
- * A public fact can carry cached declared nodes and immediate children. The receiver checks the
- * fact, reachability and node hashes before folding. An envelope never carries these attachments.
+ * Entries of a public domain can come with cached nodes they declare and immediate children. The receiver checks the
+ * entry, reachability and node hashes before folding. Sealed ones never carry these attachments.
  *
  * Content nodes (docs/PERFORMANCE.md, "Shared content"): a device that misses a public content
  * node at the host (the host is down, or sent bytes that do not hash to the node's name) asks its
@@ -39,8 +39,8 @@
  * per link as bodies; it never fetches a node to serve it. The asker takes a node only if it asked
  * for it and it hashes to its name: any other answer is a violation, and the link closes.
  *
- * Nothing from a peer is trusted: public facts need their author's signature, private facts travel
- * only as envelopes (ciphertext) and are opened with the group's key, statements need their
+ * Nothing from a peer is trusted: entries need their author's signature, those of private domains travel
+ * only sealed and are opened with the group's key, statements need their
  * signer's signature and chain. A member sends a domain only to a peer the log lets read it (a
  * private domain only to holders of its key group). Finality comes from the statements of the
  * domain's signers (docs/FINALITY.md), wherever they travel.
@@ -48,10 +48,11 @@
  * Wire: each message is CBOR binary (`encodeKernelCbor`), `{ t, ... }`, at most `PEER_FACT_MAX_MESSAGE_BYTES`.
  * It names no version: a link opens only between two devices of one `CHRONOLOG_PROTOCOL` (`log-link.ts`).
  *
- * Key ids (`LinkKeyIds`): a fact's or envelope's author key and a statement's signer key go whole
- * the first time the link carries them, then as the key's 32-byte id (its principal id). Both ends
+ * Keys: an entry names its signers by their ids. Their whole keys go beside the first of their entries a link carries
+ * (`keys`), and are asked for where they are missing (`key-want`). A statement carries its signer's key itself: it goes whole
+ * the first time, then as its 32-byte id (`LinkKeyIds`). Both ends
  * start knowing the two linked devices' keys. The receiver puts each key back before anything else
- * reads the message, so what is checked, stored and re-shared is the fact as signed; an id it never
+ * reads the message, so what is checked, stored and re-shared is the statement as signed; an id it never
  * received is a violation.
  */
 import { AUTHORITY_DOMAIN } from './datalog-authority.js'
@@ -59,8 +60,9 @@ import { MAX_INTEREST_TOPICS, MAX_INTEREST_TOPIC_CHARS, peerInterestsMatch } fro
 import { RESULT_BYTES, RESULT_COUNT, type ResultNode } from './log-result-nodes.js'
 import { KEY_SCHEME, bytesToHex, hexToBytes, principalIdHexSync, principalOf, isPrincipalId, type PrincipalId } from '@chronolog/canonical'
 import { domainLabel } from './domain-records.js'
+import { signersOf } from './entry-log.js'
 import { MAX_KEYS_ASKED, idOfKey, type WholeKey } from './log-keys.js'
-import { decodeKernelCbor, encodeKernelCbor, NegentropyReconciler, type EncryptedFactEnvelope, type NegentropyMessage, type SignedFact } from '@chronolog/kernel'
+import { decodeKernelCbor, encodeKernelCbor, decodeAnyEntry, NegentropyReconciler, type NegentropyMessage } from '@chronolog/kernel'
 import { hashCasNode, type PeerFrameLane } from '@chronolog/records'
 import { programRef } from './program-bodies.js'
 import type { LogSession, OperationHint, PeerEarlier } from './log-session.js'
@@ -73,7 +75,7 @@ import type { LogCheckpoint, PeerAnchorCursor, TransferredCasNode } from './log-
 
 /** Largest message on the lane (below the framed lane's 1 MiB + 64 KiB frame bound). */
 export const PEER_FACT_MAX_MESSAGE_BYTES = 1_048_576
-/** Batch bounds for one `facts` / `envelopes` / `anchors` message. */
+/** Batch bounds for one `entries` / `votes` / `anchors` message. */
 const BATCH_ITEMS = 256
 const BATCH_BYTES = 512 * 1024
 const MAX_WANT_IDS = 4096
@@ -122,7 +124,7 @@ export interface CheckpointNodeSlice {
   readonly bytes: Uint8Array
 }
 
-/** `f`: facts; `a`: anchor statements; `v`: the votes on the domain. */
+/** `f`: entries; `a`: anchor statements; `v`: the votes on the domain. */
 type ItemSet = 'f' | 'a' | 'v'
 const ITEM_SETS: readonly unknown[] = ['f', 'a', 'v'] satisfies ItemSet[]
 /**
@@ -135,14 +137,14 @@ const MAX_HINT_BYTES = 16 * 1024
 const MAX_SEATS = 256
 const MAX_SEAT_CHARS = 128
 export type PeerFactMessage =
-  | { readonly t: 'hint'; readonly d: string; readonly intentId: string; readonly commands: OperationHint['commands']; readonly assumes: OperationHint['assumes'] }
+  | { readonly t: 'hint'; readonly d: string; readonly request: string; readonly commands: OperationHint['commands']; readonly expects: OperationHint['expects'] }
   /** Advertised topic affinity filter (`'*'` for all topics, or the peer's active topic set). */
   | { readonly t: 'interests'; readonly topics: readonly string[] | '*' }
   /** A Negentropy round; `m: null` ends the reconciliation (the sender found nothing more to compare). The first one says what is compared (`PeerSpan`). */
   | { readonly t: 'neg'; readonly d: string; readonly s: ItemSet; readonly m: NegentropyMessage | null; readonly round: number; readonly span?: PeerSpan }
   | { readonly t: 'want'; readonly d: string; readonly s: ItemSet; readonly ids: readonly string[] }
-  | { readonly t: 'facts'; readonly d: string; readonly facts: readonly SignedFact[]; readonly results?: readonly ResultNode[] }
-  | { readonly t: 'envelopes'; readonly d: string; readonly envelopes: readonly EncryptedFactEnvelope[] }
+  /** Entries of `d` as they were signed, and sealed in a private domain. `keys`: whole keys of signers the link has not carried yet. */
+  | { readonly t: 'entries'; readonly d: string; readonly entries: readonly Uint8Array[]; readonly keys?: readonly WholeKey[]; readonly results?: readonly ResultNode[] }
   | { readonly t: 'anchors'; readonly d: string; readonly statements: readonly AnchorStatement[] }
   /** Votes on `d`, each an entry as it was signed and sealed (docs/ENTRY_FORMAT.md). */
   | { readonly t: 'votes'; readonly d: string; readonly votes: readonly Uint8Array[] }
@@ -266,11 +268,11 @@ export function decodePeerFactMessage(bytes: Uint8Array): PeerFactMessage {
     case 'hint': {
       const d = domain()
       const commands = list('commands', 16)
-      const assumes = list('assumes', 64)
-      if (bytes.length > MAX_HINT_BYTES || typeof value.intentId !== 'string' || !NODE_HASH.test(value.intentId) ||
+      const expects = list('expects', 64)
+      if (bytes.length > MAX_HINT_BYTES || typeof value.request !== 'string' || value.request.length === 0 || value.request.length > 128 ||
         !commands.length || !commands.every(c => isRecord(c) && typeof c.topic === 'string' && typeof c.command === 'string') ||
-        !assumes.every(a => isRecord(a) && typeof a.topic === 'string' && (a.lastOpId === null || (typeof a.lastOpId === 'string' && NODE_HASH.test(a.lastOpId))))) fail('PEER_HINT_INVALID')
-      return { t: 'hint', d, intentId: value.intentId, commands: commands as OperationHint['commands'], assumes: assumes as OperationHint['assumes'] }
+        !expects.every(e => isRecord(e) && typeof e.topic === 'string' && (e.entry === null || (typeof e.entry === 'string' && NODE_HASH.test(e.entry))))) fail('PEER_HINT_INVALID')
+      return { t: 'hint', d, request: value.request, commands: commands as OperationHint['commands'], expects: expects as unknown as OperationHint['expects'] }
     }
     case 'interests': {
       if (value.topics === '*') return { t: 'interests', topics: '*' }
@@ -278,23 +280,18 @@ export function decodePeerFactMessage(bytes: Uint8Array): PeerFactMessage {
       if (!topics.every(t => typeof t === 'string' && t.length > 0 && t.length <= MAX_INTEREST_TOPIC_CHARS)) fail('PEER_FACT_INTERESTS_INVALID')
       return { t: 'interests', topics: topics as string[] }
     }
-    case 'facts': {
-      const d = domain()
-      const facts = list('facts', BATCH_ITEMS)
-      if (!facts.every(isRecord)) fail('PEER_FACT_FACT_INVALID')
+    case 'entries': {
+      const d = domain(), entries = list('entries', BATCH_ITEMS)
+      if (!entries.every(e => e instanceof Uint8Array)) fail('PEER_FACT_FACT_INVALID')
+      const keys = value.keys === undefined ? [] : list('keys', MAX_KEYS_ASKED)
+      if (!keys.every(k => idOfKey(k) !== null)) fail('PEER_FACT_KEY_INVALID')
       const results = value.results === undefined ? [] : list('results', RESULT_COUNT)
       let left = RESULT_BYTES
       for (const n of results) {
         if (!isRecord(n) || typeof n.hash !== 'string' || !NODE_HASH.test(n.hash) ||
           !(n.bytes instanceof Uint8Array) || (left -= n.bytes.length) < 0) fail('PEER_FACT_NODE_INVALID')
       }
-      return { t: 'facts', d, facts: facts as unknown as SignedFact[], ...(results.length ? { results: results as ResultNode[] } : {}) }
-    }
-    case 'envelopes': {
-      const d = domain()
-      const envelopes = list('envelopes', BATCH_ITEMS)
-      if (!envelopes.every(isRecord)) fail('PEER_FACT_ENVELOPE_INVALID')
-      return { t: 'envelopes', d, envelopes: envelopes as unknown as EncryptedFactEnvelope[] }
+      return { t: 'entries', d, entries, ...(keys.length ? { keys: keys as unknown as WholeKey[] } : {}), ...(results.length ? { results: results as ResultNode[] } : {}) }
     }
     case 'presence': {
       const frames = list('frames', MAX_PRESENCE_FRAMES)
@@ -451,15 +448,8 @@ export class LinkKeyIds {
       if (this.#peerHolds.size + carried.size < LINK_KEY_IDS) carried.add(id)
       return null
     }
-    const bytes = (key: Uint8Array | null | undefined): Uint8Array | null | undefined => {
-      if (!(key instanceof Uint8Array) || key.length !== KEY_BYTES) return key
-      const id = short(bytesToHex(key))
-      return id === null ? key : hexToBytes(id)
-    }
     let out: PeerFactMessage = message
-    if (message.t === 'facts') out = { ...message, facts: message.facts.map(f => ({ ...f, author: bytes(f.author) as Uint8Array })) }
-    else if (message.t === 'envelopes') out = { ...message, envelopes: message.envelopes.map(e => ({ ...e, author: bytes(e.author) ?? null })) }
-    else if (message.t === 'anchors') out = { ...message, statements: message.statements.map(a => ({ ...a, signer: short(a.signer) ?? a.signer })) }
+    if (message.t === 'anchors') out = { ...message, statements: message.statements.map(a => ({ ...a, signer: short(a.signer) ?? a.signer })) }
     return { message: out, carried: [...carried] }
   }
 
@@ -477,12 +467,6 @@ export class LinkKeyIds {
       if (known === undefined) fail('PEER_FACT_KEY_UNKNOWN')
       return known
     }
-    const bytes = (value: unknown): unknown => {
-      if (!(value instanceof Uint8Array) || (value.length !== KEY_BYTES && value.length !== KEY_ID_BYTES)) return value
-      return hexToBytes(key(bytesToHex(value)))
-    }
-    if (message.t === 'facts') return { ...message, facts: message.facts.map(f => ({ ...f, author: bytes(f.author) as Uint8Array })) }
-    if (message.t === 'envelopes') return { ...message, envelopes: message.envelopes.map(e => ({ ...e, author: bytes(e.author) as Uint8Array | null })) }
     if (message.t === 'anchors') return { ...message, statements: message.statements.map(a => ({ ...a, signer: typeof a.signer === 'string' ? key(a.signer) : a.signer })) }
     return message
   }
@@ -573,11 +557,11 @@ interface BodyRequest {
 
 /**
  * One link's fact protocol. `start()` reads the lane and begins reconciling; `push()` sends new
- * facts; `settled()` resolves once no reconciliation or send is outstanding.
+ * entries, by copy; `settled()` resolves once no reconciliation or send is outstanding.
  */
 export class PeerFactLink {
   readonly #o: PeerFactLinkOptions
-  /** What the peer holds as far as this device knows: `f:<fact id>`, `a:<statement hash>`. */
+  /** What the peer holds as far as this device knows: `f:<copy>`, `v:<copy>`, `a:<statement hash>`. */
   readonly #peerHas = new Set<string>()
   /** Per domain, how far its anchor statements were looked through for ones to push. */
   readonly #anchorsPushed = new Map<string, PeerAnchorCursor>()
@@ -620,11 +604,14 @@ export class PeerFactLink {
   #backgroundTimer: ReturnType<typeof setTimeout> | null = null
 
   readonly #keys: LinkKeyIds
+  /** Signers whose whole keys this link has brought the peer beside an entry, or that it has anyway. */
+  readonly #keysSent = new Set<string>()
 
   constructor(options: PeerFactLinkOptions) {
     this.#o = options
     // Both ends know who the other is only from a handshake: without one, nothing is assumed
     this.#keys = new LinkKeyIds(options.peer === undefined ? undefined : { own: options.session.identity.publicKeyHex, peer: options.peer })
+    if (options.peer !== undefined) this.#keysSent.add(options.peer)
     // What this device could not judge without the authority's history was passed over: the peer sends it again
     this.#stopChecked = options.session.onAuthorityCheckpointChecked(() => this.reconcileShared())
     const stopKeys = options.session.askForKeys(ids => { if (!this.#closed) this.#send({ t: 'key-want', ids }) })
@@ -850,10 +837,10 @@ export class PeerFactLink {
       this.#send({ t: 'interests', topics: this.#o.session.interests.wireTopics() })
     }
     const detachInterests = this.#o.session.interests.onChange(sendInterests)
-    const detachHint = this.#o.session.onOperationHint(({ source, domain, intentId, commands, assumes }) => {
+    const detachHint = this.#o.session.onOperationHint(({ source, domain, request, commands, expects }) => {
       if (source !== 'author' || !this.#accepts(domain) || domainLabel(this.#o.session.peerDomain(domain)) !== 'public') return
       if (!peerInterestsMatch(this.#peerInterests, commands.map(c => c.topic))) return
-      this.#send({ t: 'hint', d: domain, intentId, commands, assumes })
+      this.#send({ t: 'hint', d: domain, request, commands, expects })
     })
     const detachCommittee = this.#o.session.attachCommitteeLink(this)
     const detach = () => { detachBody(); detachHint(); detachInterests(); detachCommittee() }
@@ -971,9 +958,9 @@ export class PeerFactLink {
   }
 
   /** Send the peer facts it is not known to hold (fast-exchanged when matching its topic interests, else queued for sparing background trickle). */
-  push(domain: string, factIds: readonly string[]): void {
+  push(domain: string, copies: readonly string[]): void {
     if (this.#closed || !this.#o.selfReads(domain) || !this.#o.peerMayRead(domain)) return
-    const ids = factIds.filter(id => !this.#peerHas.has(`f:${id}`))
+    const ids = copies.filter(id => !this.#peerHas.has(`f:${id}`))
     if (ids.length === 0) return
     if (domain === AUTHORITY_DOMAIN || this.#peerInterests === '*') {
       void this.#sendItems(domain, 'f', ids, true)
@@ -983,13 +970,13 @@ export class PeerFactLink {
     const slow: string[] = []
     let lastBucket: 'fast' | 'slow' = 'fast'
     for (const id of ids) {
-      const topics = this.#o.session.peerFactTopics(domain, id)
+      const topics = this.#o.session.peerEntryTopics(domain, id)
       if (topics === null) {
-        // Private envelope or unknown metadata: send immediately (topics are hidden).
+        // Of a private domain or unknown: send immediately (topics are hidden).
         fast.push(id)
         lastBucket = 'fast'
       } else if (topics.length === 0) {
-        // Companion assertion/claim-only fact follows the command fact it accompanied in the batch.
+        // Without commands (claims alone): follows the entry it came after in the batch.
         if (lastBucket === 'fast') fast.push(id)
         else slow.push(id)
       } else if (peerInterestsMatch(this.#peerInterests, topics)) {
@@ -1030,7 +1017,7 @@ export class PeerFactLink {
         let lastMatched = false
         for (const id of [...set]) {
           if (this.#peerHas.has(`f:${id}`)) { set.delete(id); continue }
-          const topics = this.#o.session.peerFactTopics(domain, id)
+          const topics = this.#o.session.peerEntryTopics(domain, id)
           const matches = topics === null ? true : topics.length === 0 ? lastMatched : peerInterestsMatch(onlyMatching, topics)
           if (matches) {
             send.push(id)
@@ -1125,14 +1112,15 @@ export class PeerFactLink {
     const { message: wire, carried } = this.#keys.compress(message)
     try {
       bytes = encodePeerFactMessage(wire)
-      if (wire.t === 'facts') for (const node of wire.results ?? []) {
+      if (wire.t === 'entries') for (const node of wire.results ?? []) {
         this.#budgetUsed += node.bytes.length
         this.#bodyBytesSent += node.bytes.length
       }
     } catch {
-      // A large signed fact may fit the lane only without the optional result.
-      if (wire.t !== 'facts' || !wire.results) return
-      try { bytes = encodePeerFactMessage({ t: 'facts', d: wire.d, facts: wire.facts }) } catch { return }
+      // A large entry may fit the lane only without the optional result.
+      if (wire.t !== 'entries' || !wire.results) return
+      const { results: _left, ...rest } = wire
+      try { bytes = encodePeerFactMessage(rest) } catch { return }
     }
     this.#keys.commit(carried)
     this.#sendTail = this.#track(this.#sendTail.then(async () => {
@@ -1159,23 +1147,24 @@ export class PeerFactLink {
         for (const batch of batches(statements)) this.#send({ t: 'anchors', d: domain, statements: batch })
         return
       }
-      const { facts: rawFacts, envelopes, keptBack } = await session.peerFacts(domain, ids), earlier = this.#earlier.get(`f:${domain}`)
-      for (const id of ids) {
-        const held = earlier?.held.get(id)
-        if (held !== undefined) (earlier!.isPublic ? rawFacts : envelopes as unknown[]).push(held)
-      }
-      // On unsolicited live push, never echo a peer's own signed fact back to it (e.g. learned via
-      // host `$log` notice). Explicit `neg`/`want` reconciliation still restores a peer's own facts.
-      const facts = skipOwnAuthor && this.#o.peer !== undefined ? rawFacts.filter(f => principalOf(bytesToHex(f.author)) !== this.#o.peer) : rawFacts
-      for (const id of ids) if (keptBack?.has(id) !== true) this.#peerHas.add(`f:${id}`)
-      this.#factsSent += facts.length + envelopes.length
-      for (const batch of batches(facts)) {
-        const budget = this.#remainingBudget()
-        const results = domain === AUTHORITY_DOMAIN ? [] : session.peerResults(batch, budget, this.#peerHasNodes)
+      const { entries: held, keptBack } = await session.peerEntries(domain, ids), earlier = this.#earlier.get(`f:${domain}`)
+      const all = [...held, ...earlier === undefined ? [] : ids.flatMap(copy => { const entry = earlier.held.get(copy); return entry === undefined ? [] : [{ copy, entry }] })]
+      // On unsolicited live push, never echo a peer's own entry back to it (e.g. learned via
+      // host `$log` notice). Explicit `neg`/`want` reconciliation still restores a peer's own.
+      const entries = skipOwnAuthor && this.#o.peer !== undefined ? all.filter(({ entry }) => bytesToHex(decodeAnyEntry(entry).head.by) !== this.#o.peer) : all
+      for (const id of ids) if (!keptBack.has(id)) this.#peerHas.add(`f:${id}`)
+      this.#factsSent += entries.length
+      for (const batch of batches(entries)) {
+        const bytes = batch.map(({ entry }) => entry), results = session.peerResults(domain, batch.map(({ copy }) => copy), this.#remainingBudget(), this.#peerHasNodes)
         for (const node of results) this.#notePeerNode(node.hash)
-        this.#send({ t: 'facts', d: domain, facts: batch, ...(results.length ? { results } : {}) })
+        const keys = signersOf(bytes).flatMap((by): WholeKey[] => {
+          const id = bytesToHex(by), key = this.#keysSent.has(id) ? null : session.keys.get(id as PrincipalId)
+          if (key === null) return []
+          this.#keysSent.add(id)
+          return [[KEY_SCHEME, hexToBytes(key)]]
+        })
+        this.#send({ t: 'entries', d: domain, entries: bytes, ...(keys.length ? { keys } : {}), ...(results.length ? { results } : {}) })
       }
-      for (const batch of batches(envelopes)) this.#send({ t: 'envelopes', d: domain, envelopes: batch })
     })())
   }
 
@@ -1202,7 +1191,7 @@ export class PeerFactLink {
           continue
         }
         // Stream large checkpoint transfers directly when no fold is in flight.
-        if (queued === 0 && message.t !== 'facts' && message.t !== 'envelopes' && message.t !== 'anchors' && message.t !== 'votes' && message.t !== 'certificates' && message.t !== 'lockboxes') {
+        if (queued === 0 && message.t !== 'entries' && message.t !== 'anchors' && message.t !== 'votes' && message.t !== 'certificates' && message.t !== 'lockboxes') {
           await this.#track(this.#handle(message))
           continue
         }
@@ -1234,7 +1223,7 @@ export class PeerFactLink {
     const session = this.#o.session
     switch (message.t) {
       case 'hint':
-        if (this.#accepts(message.d)) session.receiveOperationHint({ domain: message.d, intentId: message.intentId, commands: message.commands, assumes: message.assumes })
+        if (this.#accepts(message.d)) session.receiveOperationHint({ domain: message.d, request: message.request, commands: message.commands, expects: message.expects })
         return
       case 'interests': {
         this.#peerInterests = message.topics === '*' ? '*' : new Set(message.topics)
@@ -1388,21 +1377,15 @@ export class PeerFactLink {
       case 'committee':
         if (this.#accepts(message.d)) session.receiveCommitteeFrame(message.d, message.frame, this)
         return
-      case 'facts': {
+      case 'entries': {
         if (!this.#accepts(message.d)) return
         for (const node of message.results ?? []) {
           this.#bodyBytesReceived += node.bytes.length
           this.#notePeerNode(node.hash)
         }
-        const result = await session.ingestPeerFacts(message.d, message.facts, this, message.results)
-        for (const id of result.accepted) this.#peerHas.add(`f:${id}`)
-        this.#factsReceived += result.added.length
-        this.#reject(result.rejected)
-        return
-      }
-      case 'envelopes': {
-        if (!this.#accepts(message.d)) return
-        const result = await session.ingestPeerEnvelopes(message.d, message.envelopes, this)
+        const { keys, results } = message
+        for (const key of keys ?? []) this.#keysSent.add(idOfKey(key)!)
+        const result = await session.ingestPeerEntries(message.d, message.entries, { from: this, ...(keys === undefined ? {} : { keys }), ...(results === undefined ? {} : { results }) })
         for (const id of result.accepted) this.#peerHas.add(`f:${id}`)
         this.#factsReceived += result.added.length
         this.#reject(result.rejected)
@@ -1586,7 +1569,7 @@ function batches<T>(items: readonly T[]): T[][] {
   let current: T[] = []
   let bytes = 0
   for (const item of items) {
-    const size = encodeKernelCbor(item).byteLength
+    const size = item instanceof Uint8Array ? item.byteLength + 5 : encodeKernelCbor(item).byteLength
     if (current.length > 0 && (current.length >= BATCH_ITEMS || bytes + size > BATCH_BYTES)) {
       out.push(current)
       current = []

@@ -454,7 +454,7 @@ describe('the peer mesh of a page log', () => {
       signals.map(s => (s.publicBatch === undefined ? s : (() => { const { publicBatch: _drop, ...rest } = s; return rest })()))
     const makeGuestHost = (pauseReads: () => boolean) => new Proxy(page.service, {
       get(target, key) {
-        if (key === 'pullAfter' || key === 'boot' || key === 'getEntriesByFactIds') {
+        if (key === 'pullAfter' || key === 'boot' || key === 'getEntriesByCopies') {
           return (...args: unknown[]) => pauseReads()
             ? Promise.reject(new Error('PULL_PAUSED'))
             : (target[key as keyof typeof target] as (...a: unknown[]) => unknown)(...args)

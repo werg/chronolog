@@ -42,8 +42,7 @@
  */
 import { bytesToHex, concatBytes, hexToBytes, sha256Sync } from '@chronolog/canonical'
 import { decodeAnyEntry, decodeKernelCbor, encodeKernelCbor, entryId, entryRoot, readEntry, type LogEntry } from '@chronolog/kernel'
-import { entryHolds } from './entry-log.js'
-import type { WholeKey } from './log-keys.js'
+import { decodeWholeEntry, encodeWholeEntry, type WholeEntry } from './entry-log.js'
 import { buildProllyTree, prollyTreeRoot, rangeProllyEntries, type ProllyEntry } from '@chronolog/prolly'
 import { casRef, computeCasHash, parseCasRef, type ContentAddressedStore } from '@chronolog/records'
 import { AUTHORITY_DOMAIN, factsNamedIn, prepareAuthorityHooks, genesisLogId, opensGuestWrites } from './datalog-authority.js'
@@ -57,9 +56,6 @@ import { AnchorBook, decideDomain, resolveSettlement, verifyAnchorStatement, typ
 import { LogAuthorityView } from './log-authority-view.js'
 import { authorityGenesisOf, genesisRecordOf } from './log-session-genesis.js'
 import type { DomainLogGenesis } from './log-session-types.js'
-
-/** An entry in clear with the whole keys of those who signed it, its author's first: whoever checks it needs nothing else. */
-export interface WholeEntry { readonly entry: LogEntry; readonly bytes: Uint8Array; readonly keys: readonly WholeKey[] }
 
 /** v3: entries with their signers' keys. `quota` carries the other public domains (`peers`) and the shared cut (`window`), and commits only exclusions at or before it. */
 export const FINALITY_CERTIFICATE_FORMAT = 'chronolog-finality-certificate/v3'
@@ -695,18 +691,15 @@ async function readGenesis(cas: ContentAddressedStore, r: string): Promise<Domai
 }
 
 const putFacts = async (cas: ContentAddressedStore, facts: readonly WholeEntry[]): Promise<string[]> =>
-  [...new Set(await Promise.all(facts.map(async f => casRef(await cas.put(encodeKernelCbor([f.bytes, f.keys]), [], 'public')))))].sort()
+  [...new Set(await Promise.all(facts.map(async f => casRef(await cas.put(encodeWholeEntry(f), [], 'public')))))].sort()
 
 async function readFacts(cas: ContentAddressedStore, genesis: DomainLogGenesis, domain: string, refs: readonly string[], why = 'authority-fact'): Promise<WholeEntry[]> {
   const out: WholeEntry[] = []
   for (const r of new Set(refs)) {
-    const kept = decodeKernelCbor((await node(cas, r, why)).bytes)
-    if (!Array.isArray(kept) || kept.length !== 2 || !(kept[0] instanceof Uint8Array) || !Array.isArray(kept[1])) return fail(why)
-    const [bytes, keys] = kept as [Uint8Array, WholeKey[]], open = decodeAnyEntry(bytes)
-    if ('sealing' in open || open.head.at === null || open.head.domain !== domain || bytesToHex(open.head.log) !== genesis.logId) return fail(why)
-    const id = entryId(open.head, entryRoot(open.seed, open.parts))
-    if (!entryHolds({ entry: open, id, copy: id }, keys)) fail(why === 'authority-fact' ? 'authority-signature' : `${why}-signature`)
-    out.push({ entry: readEntry(open, { id, copy: id }), bytes, keys })
+    const whole = await decodeWholeEntry((await node(cas, r, why)).bytes, genesis.logId, domain)
+    // Only what everybody may read is certified by its entries
+    if (whole === null || whole.contents !== undefined) return fail(why)
+    out.push(whole)
   }
   return out
 }

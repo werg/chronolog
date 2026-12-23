@@ -3,7 +3,7 @@ import { checkPullProgress, checkedEntry, compareAuthored } from './log-entries.
 import { briefCut, signExportedViewCutQuorum, signQuorumRotationCert, type QuorumState } from './log-signatures.js'
 import { deriveInitialQuorumFromGenesis } from './release-track.js'
 import type { GivenEntry, SubmitEntryResult, DomainRecord, DomainLogGenesis, PublishedExportView } from './log-session-types.js'
-import { bytesToHex, hexToBytes, KEY_SCHEME } from '@chronolog/canonical'
+import { bytesToHex, hexToBytes, KEY_SCHEME, principalOf, type PrincipalId } from '@chronolog/canonical'
 import { decodeEntry, encodeEntry, readEntry, signDrafts, type CommandOutcomeRecord, type LogEntry } from '@chronolog/kernel'
 import { entryHolds, keysById, signerKeys, type EntryLogs, type KeyOf } from './entry-log.js'
 import type { WholeKey } from './log-keys.js'

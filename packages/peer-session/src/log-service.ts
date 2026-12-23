@@ -19,7 +19,9 @@ import {
   type BytesStore,
   type BytesStoreEntry,
 } from '@chronolog/records'
-import { decodeKernelCbor, encodeKernelCbor, verifyEnvelopeOuter, verifySignedFact, type EncryptedFactEnvelope, type SignedFact } from '@chronolog/kernel'
+import { checksGiven } from './entry-log.js'
+import { decodeKernelCbor, encodeKernelCbor, signatureHolds, type SignatureCheck } from '@chronolog/kernel'
+import type { GivenEntry } from './log-session-types.js'
 import { CHRONOLOG_PROTOCOL, PROTOCOL_MISMATCH_CLOSE, protocolMismatch } from '@chronolog/protocol'
 import { acceptMLDSA65Receipts, collectMLDSA65Receipts } from '@chronolog/protocol/primitives'
 import { hostFaultIn } from '@chronolog/crypto'
@@ -149,7 +151,6 @@ export {
   DEFAULT_GUEST_LIMITS,
   canDecideDerivation,
   credentialOf,
-  credentialPart,
   guestLimitsOf,
   guestStanding,
   parseGuestLimits,
@@ -239,39 +240,31 @@ export function openLogServiceHost(options: {
 // ---------------------------------------------------------------------------
 
 /**
- * Check the signatures of a call's facts ahead of the service, in a stateless tier in front of it
+ * Check the signatures of a call's entries ahead of the service, in a stateless tier in front of it
  * (an edge Worker before a page's Durable Object), and return receipts for the ones that verified.
  * The service's tier takes them (`acceptLogCallReceipts`) and does not check those signatures again;
- * every other rule it still checks itself. Only calls that carry facts are looked at
- * (`submitEntry`, `submitEntries`, `submitTogether`, `submitAuthorityFact`), and nothing at all when the call carries
+ * every other rule it still checks itself. Only calls that carry entries are looked at
+ * (`submitEntry`, `submitEntries`, `submitTogether`, `submitAuthorityEntry`), and nothing at all when the call carries
  * more than `maxSignatures` signatures (default 1: one ML-DSA-65 check is about 4 ms of CPU, and an
  * edge tier may have a small CPU budget per request), so a large batch goes to the service unchecked.
  */
 export function edgeCheckLogCall(method: string, args: readonly unknown[], options?: { readonly maxSignatures?: number }): readonly string[] {
   const max = options?.maxSignatures ?? 1
-  const facts: SignedFact[] = []
-  const envelopes: EncryptedFactEnvelope[] = []
-  const item = (x: unknown) => {
-    if (x === null || typeof x !== 'object') return
-    const { publicFact, encryptedEnvelope } = x as { publicFact?: SignedFact; encryptedEnvelope?: EncryptedFactEnvelope }
-    if (publicFact !== undefined) facts.push(publicFact)
-    if (encryptedEnvelope !== undefined) envelopes.push(encryptedEnvelope)
-  }
-  if (method === 'submitEntry') item(args[1])
+  const given: GivenEntry[] = []
+  const item = (x: unknown) => { if ((x as GivenEntry | null)?.entry instanceof Uint8Array && Array.isArray((x as GivenEntry).keys)) given.push(x as GivenEntry) }
+  if (method === 'submitEntry' || method === 'submitAuthorityEntry') item(args[1])
   else if (method === 'submitEntries' || method === 'submitTogether') {
     const items = (args[1] as Record<string, unknown> | undefined)?.[method === 'submitEntries' ? 'items' : 'entries']
     if (!Array.isArray(items)) return []
     for (const x of items) item(x)
-  } else if (method === 'submitAuthorityFact') {
-    if (args[1] !== null && typeof args[1] === 'object') facts.push(args[1] as SignedFact)
   } else return []
-  const count = facts.length + envelopes.length
-  if (count === 0 || count > max) return []
+  let checks: readonly SignatureCheck[]
+  // What can't be read is refused by the service
+  try { checks = given.flatMap(checksGiven) } catch { return [] }
+  if (checks.length === 0 || checks.length > max) return []
   return collectMLDSA65Receipts(() => {
     try {
-      for (const f of facts) verifySignedFact(f)
-      // The service decides which mailbox keys it lists; a receipt only says the tag verified
-      for (const e of envelopes) verifyEnvelopeOuter(e, () => true)
+      checks.forEach(signatureHolds)
     } catch (error) {
       // This tier could not check them all: the service does
       if (hostFaultIn(error) === null) throw error
@@ -1149,7 +1142,7 @@ export function connectLogService(
   const call = async (method: LogServiceMethod, args: readonly unknown[]): Promise<unknown> => {
     let trimmed = args.length
     while (trimmed > 0 && args[trimmed - 1] === undefined) trimmed--
-    if (method === 'submitEntry' || method === 'submitEntries' || method === 'submitTogether' || method === 'submitAuthorityFact') writes += 1
+    if (method === 'submitEntry' || method === 'submitEntries' || method === 'submitTogether' || method === 'submitAuthorityEntry') writes += 1
     const options3 = args[3] as { reader?: unknown } | undefined
     const unsigned = options3 === undefined || (options3 !== null && typeof options3 === 'object' && options3.reader === undefined)
     const publicPull = method === 'pullAfter' && unsigned

@@ -91,7 +91,7 @@ export interface LogSessionBranchesAccess {
   /** The entries the live fold holds beyond the final prefix, in authored order. */
   provisionalFacts(domain: string): readonly LogEntry[]
   /** Every entry of the domain this device holds and can read, by id. */
-  heldFacts(domain: string): ReadonlyMap<string, LogEntry>
+  entriesOf(domain: string): ReadonlyMap<string, LogEntry>
   readonly groupKeys: Map<string, Map<number, Uint8Array>>
   onLogGroupEpoch(group: string, epoch: number): Promise<{ readonly keyCommitment: string; readonly pseudonyms: readonly string[] }>
   readonly pseudonymSeeds: Map<string, Uint8Array>
@@ -135,7 +135,7 @@ async function foldIsolated(
     const outcomes = await session.fold(engine, [{ entry, authorityPosition: Number.MAX_SAFE_INTEGER, authority: policy.authority }], undefined, scratch)
     signal?.throwIfAborted()
     // Each with what its command answered (`CommandOutcomeRecord.result`)
-    return { factId, outcomes: outcomes.map(o => engine.getOutcome(o.factId, o.partIndex) ?? o), key }
+    return { factId, outcomes: outcomes.map(o => engine.getOutcome(o.factId, o.index) ?? o), key }
   } catch (error) {
     signal?.throwIfAborted()
     throw error
@@ -558,7 +558,7 @@ export function heldForkBaseTail(session: LogSessionBranchesAccess, base: ForkBa
   const rows: { readonly t: number; readonly id: string; readonly entry: LogEntry }[] = []
   if (base.tailThrough !== null) {
     const through = { t: base.tailThrough.authorTimeMs, id: base.tailThrough.factId }
-    for (const [id, entry] of session.heldFacts(base.domain)) {
+    for (const [id, entry] of session.entriesOf(base.domain)) {
       const t = entry.head.at!
       if (base.finalThroughMs !== null && t <= base.finalThroughMs) continue
       if (compareAuthored({ t, id }, through) > 0) continue

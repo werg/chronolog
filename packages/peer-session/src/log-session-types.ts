@@ -419,8 +419,13 @@ export interface PutContentBody {
 export type PutContentRequest = SignedHostRequest<PutContentBody>
 
 /** An admitted entry waiting to be stored. */
-export interface PendingEntry extends Omit<StoredLogEntry, 'pruned' | 'domain'> {
+export interface PendingEntry {
   readonly pendingIndex: number
+  readonly row: StoredLogEntry
+  /** What it says, where it is in clear. */
+  readonly said: LogEntry | null
+  /** The whole keys of those who signed it. */
+  readonly keys: readonly WholeKey[]
 }
 
 /** A relayed signal as a reader receives it. */
@@ -959,7 +964,7 @@ export interface SettledCommand {
     readonly command: string
     readonly input?: unknown
     /** Its outcome in the settled fold; absent until the fold reached it. */
-    readonly outcome?: 'accepted' | 'rejected' | 'fuel_exhausted'
+    readonly outcome?: 'accepted' | 'rejected' | 'fuel_exhausted' | 'yielded'
     readonly reason?: string
   }[]
 }

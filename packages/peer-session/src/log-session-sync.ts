@@ -1,3 +1,4 @@
+import { equalBytes } from '@chronolog/canonical'
 import { domainLabel } from './domain-records.js'
 import type { AnchorStatement } from './log-anchors.js'
 import type { StoredLogEntry } from './log-session-types.js'

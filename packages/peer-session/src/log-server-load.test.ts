@@ -33,7 +33,7 @@ const DO_METHODS = new Set(['relaySignalFrame'])
 /** Calls that may store facts (each such commit has the page DO push a change notice to the sockets). */
 const COMMIT_METHODS = new Set(['submitEntry', 'submitEntries', 'submitAuthorityFact', 'selfAdmit', 'publishCheckpoint', 'putAnchors', 'storeLockboxes'])
 /** Requests that serve nothing the member did itself: pulls of others' facts and anchors, plain relay reads. */
-const BACKGROUND_METHODS = new Set(['pullAfter', 'anchorsAfter', 'reconcileUnsequenced', 'getEntriesByFactIds', 'info'])
+const BACKGROUND_METHODS = new Set(['pullAfter', 'anchorsAfter', 'reconcileUnsequenced', 'getEntriesByCopies', 'info'])
 
 /**
  * Cloudflare Workers Paid list prices (developers.cloudflare.com, Durable Objects and Workers

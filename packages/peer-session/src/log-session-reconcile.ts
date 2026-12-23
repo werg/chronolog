@@ -12,7 +12,7 @@ export interface LogSessionReconcileAccess {
   withHostClock<T>(call: () => Promise<T>): Promise<T>
   readonly logId: LogSession['logId']
   request<B>(action: HostRequestAction, logId: string, body: B): SignedHostRequest<B>
-  ingestEntries(domain: string, entries: readonly StoredLogEntry[]): Promise<{ added: number; locked: boolean }>
+  ingestEntries(domain: string, entries: readonly StoredLogEntry[], keys: readonly WholeKey[]): Promise<TakenEntries>
   rebuildDomainEngine(domain: string): Promise<void>
 }
 
@@ -45,13 +45,13 @@ export async function reconcileWithHost(session: LogSessionReconcileAccess,
     msg = localRes.nextMessage
   }
 
-  const missingEntries =
+  const missing =
     needFromHost.size === 0
-      ? []
-      : await session.withHostClock(() => session.host!.getEntriesByFactIds(session.logId, domain, [...needFromHost], {
+      ? { entries: [], keys: [] }
+      : await session.withHostClock(() => session.host!.getEntriesByCopies(session.logId, domain, [...needFromHost], {
           reader: session.request('pull', session.logId, { domain }),
         }))
-  const {added:downloaded} = await session.ingestEntries(domain,missingEntries)
+  const downloaded = (await session.ingestEntries(domain, missing.entries, missing.keys)).added.length
   if (downloaded > 0) {
     await session.rebuildDomainEngine(domain)
   }

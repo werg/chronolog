@@ -22,7 +22,7 @@ import {
   type TrackRule,
 } from './release-track.js'
 /** Authority changes are signed facts with notary receipts. Replay in receipt-time and fact-id order derives the registers used by admission. */
-import { bytesToHex, decodeUtf8, hexToBytes, principalOf, sha256Sync, utf8, type PrincipalId, templateOf, NO_STEP, type StepName } from '@chronolog/canonical'
+import { KEY_SCHEME, bytesToHex, decodeUtf8, hexToBytes, principalOf, sha256Sync, utf8, type PrincipalId, templateOf, NO_STEP, type StepName } from '@chronolog/canonical'
 import { signMLDSA65Sync, throwHostFault, verifyMLDSA65Sync } from '@chronolog/crypto'
 import {
   accountSubject,
@@ -5045,7 +5045,7 @@ function applyStatements(genesis: AuthorityGenesis, regs: AuthorityRegisters, cu
     if (settled.stranger !== undefined) return refuseAfter('AUTHORITY_UNAUTHORIZED', `${settled.stranger.slice(0, 16)} does not read this page, so it is in no circle`)
     next.circles = settled.circles
     // (a key its maker may not hold any more is no new one)
-    for (const id of settled.changed) if (next.groups.has(id) && (!rotated.has(id) || next.circles.get(id)?.has(principalOf(bytesToHex(fact.author))) !== true)) next.staleGroups.add(id)
+    for (const id of settled.changed) if (next.groups.has(id) && (!rotated.has(id) || next.circles.get(id)?.has(author) !== true)) next.staleGroups.add(id)
   }
   // The non-bricking probe: a fact that leaves no one governing for good is refused (unless the
   // authority is sealed: then nothing changes it anyway)

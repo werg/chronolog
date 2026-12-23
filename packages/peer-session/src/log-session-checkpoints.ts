@@ -342,7 +342,7 @@ async function installCheckpointsNow(session: LogSessionCheckpointsAccess,
           // A device that follows the authority goes on from what it holds, `rebase` or not: a later
           // checkpoint would tell it nothing, and take what answers for the time before it
           if (session.checkpointBases.has(AUTHORITY_DOMAIN)
-            || [...(existingAuth?.facts().values() ?? [])].some(entry => entry.head.at! <= claim.throughMs)) {
+            || [...(existingAuth?.entries().values() ?? [])].some(entry => entry.head.at! <= claim.throughMs)) {
             throw new Error('CHECKPOINT_DOMAIN_NOT_EMPTY')
           }
           const base = { ...header, stateRoot: claim.stateRoot, log: NO_LOG_ROWS }

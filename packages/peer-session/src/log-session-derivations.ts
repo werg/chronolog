@@ -58,7 +58,7 @@ export interface LogSessionDerivationsAccess {
   readonly abortable: Map<string, AbortSignal>
   fold(engine: DomainFoldEngine, rows: readonly FoldRow[], tried?: Set<string>, scratch?: FoldScratch): Promise<readonly CommandOutcomeRecord[]>
   makeAuthorityOracle(): AuthorityOracle
-  readonly pendingAttestations: Map<string, { readonly domain: string; readonly answer: DerivationAnswer; readonly intentId?: string }>
+  readonly pendingAttestations: Map<string, { readonly domain: string; readonly answer: DerivationAnswer; readonly factId?: string }>
   /** Side module builds compiled here to claim, by build key (`sideBuildKey`). */
   readonly pendingBuildClaims: Map<string, { readonly domain: string; readonly programRef: string; readonly format: string }>
   readonly domainSpecs: Map<string, DomainRecord>
@@ -103,14 +103,14 @@ export function claimAllowed(session: LogSessionDerivationsAccess, claim: { read
   return session.authorityView.canDecideDerivation(
     claim.signerHex,
     Number.MAX_SAFE_INTEGER,
-    meta?.entry,
+    meta === undefined ? undefined : { entry: meta.entry },
   )
 }
 
 /** Whether this session's signer holds `decide` on the page, so it may publish execution claims. */
-export function canIAttest(session: LogSessionDerivationsAccess, entry: Pick<LogEntry, 'by' | 'notes' | 'commands'> & { readonly head: { readonly at: number | null } }): boolean {
+export function canIAttest(session: LogSessionDerivationsAccess, entry: GuestEntry): boolean {
   if (session.authorityView === null) return true
-  return session.authorityView.canDecideDerivation(session.identity.id, Number.MAX_SAFE_INTEGER, entry)
+  return session.authorityView.canDecideDerivation(session.identity.id, Number.MAX_SAFE_INTEGER, { entry })
 }
 
 /** Load `chronolog:derive` (once), and index the claims seen so far. */
@@ -260,7 +260,7 @@ export function claimContext(a: Pick<DerivationAnswer, 'readsRoot' | 'hotPagesRe
 export async function publishAttestations(session: LogSessionDerivationsAccess): Promise<number> {
   const mine = session.identity.id
   const byDomain = new Map<string, EntryStatement[]>()
-  for (const [key, { domain, answer: a, intentId }] of session.pendingAttestations) {
+  for (const [key, { domain, answer: a, factId }] of session.pendingAttestations) {
     if (session.derivationUses.has(domain)) continue
     session.pendingAttestations.delete(key)
     const spec = session.domainSpecs.get(domain)
@@ -276,8 +276,8 @@ export async function publishAttestations(session: LogSessionDerivationsAccess):
       derivationHash: a.keys.drvHash,
       outputRoot: a.outputRoot,
       runtime: a.profile,
-      ...(intentId !== undefined ? { intentId } : {}),
-      context: claimContext(a),
+      // Which entry's command it ran: who is no member claims only for their own (`#guestOf` in the service)
+      context: { ...claimContext(a), ...(factId === undefined ? {} : { of: factId }) },
     }))
   }
   // A build is a derivation too: its key, the program it gave, the build format
@@ -293,7 +293,7 @@ export async function publishAttestations(session: LogSessionDerivationsAccess):
   let queued = 0
   for (const [domain, claims] of byDomain) {
     const at = session.now(), notes = [...claims, ...session.guestCredentialNotes(session.domainSpecs.get(domain)!)]
-    if (!canIAttest(session, { by: mine, notes, commands: [], head: { at } })) continue
+    if (!canIAttest(session, { by: mine, head: { log: hexToBytes(session.logId), domain, by: hexToBytes(mine), at }, notes, family: null })) continue
     await session.commitAuthored(domain, { at, notes }, { attest: false })
     queued += claims.length
   }

@@ -26,8 +26,8 @@ import type { LogSignalBody } from './log-signal-frame.js'
 import { LogPeerMesh, type LogImportCutSource, type LogPeerInfo, type LogPeerLinkConnection, type LogPeersIce, type LogPeersOptions } from './log-peer-mesh.js'
 import { assertProcessProofOptions, captureLogDeriveOptions } from './log-derive-options.js'
 import { ContentAddressedStore, MemoryBytesStore, writeBytesMany, type BytesStore, type BytesStoreEntry } from '@chronolog/records'
-import type { CommandOutcomeRecord, WriteResult, FactAssumption, FactTarget, FoldInterruption, DomainRows } from '@chronolog/kernel'
-import { COMMAND_ID_RE, computeIntentId, getDefaultJetRegistry, isComputeRunner, JetRegistry } from '@chronolog/kernel'
+import type { CommandOutcomeRecord, WriteResult, EntryExpectation, FoldInterruption, DomainRows, LogEntry } from '@chronolog/kernel'
+import { decodeEntry, readEntry, getDefaultJetRegistry, isComputeRunner, JetRegistry } from '@chronolog/kernel'
 import { assertKnownOptions, bytesToHex, decodeUtf8, hexToBytes, optionKeys, perfCount, perfTimeAsync, sha256Sync, utf8, isPrincipalId, principalOf, type KeyHex, type PrincipalId, isTemplate } from '@chronolog/canonical'
 import { canonicalJson, importSigningPrivateKey, isCircle, LOG_CAPABILITIES, preloadMLDSA65, type JsonValue } from '@chronolog/protocol'
 import { preloadStateTree } from '@chronolog/state-tree'
@@ -43,10 +43,10 @@ import { normalizeVerifiedCasNode, type CasMirrorClient, type MirrorCasNode } fr
 import { MAX_WITHDRAW_FACTS } from './authority-relations.js'
 import { factsNamedIn, AUTHORITY_DOMAIN, DEFAULT_HISTORY_RETENTION, historyRetentionOf, epochReaderExpired, guestLimitsOf, guestMaySignal, opensWrites, type GuestLimits, type HistoryRetention, admitAs, admitKeyringAs, isKeyringScope, deviceSubjectOf, pageOpensTo, pageRoleOf, displayNameKey, validDisplayName, recoveryShareCount, groupAdmits, inviteAccountDigest, inviteIdOf, isProposable, oldestFirst, proposalEndorsements, proposalIdOf, quorumApproverAccounts, signInviteRedeem, type DelegationGrant, type DelegationRegister, type DelegationViewChanges, type GrantRegister, type GroupMemberRegister, type QuorumConfig, type ProposalRegister, type BranchPolicy, type AdmissionMode, type ApprovalScope, type AuthorityAssertion, type InviteRegister, type JoinAttestation, type JoinRequest, type ReleaseFile, type ReleaseRegister, quorumApproves, approvalByProposal, cameInThrough, capable, type ApprovalByProposal, type KeyringOwner, type RemovedKeyring, type ReturnRegister, type GroupEpochRegister } from './datalog-authority.js'
 import type { FirstQuery } from './log-session-checkpoint-format.js'
-import { authorityGenesisOf, familyTarget } from './log-session-genesis.js'
+import { authorityGenesisOf } from './log-session-genesis.js'
 import { circleId, inCircle, isSealedCell, type LogCircle, type SealedCell } from './circles.js'
 import { openCell, sealCell } from './sealed-cell.js'
-import { requestIdOf } from './log-session-derivations.js'
+import { commandsOf, commandTopics } from './log-session-derivations.js'
 import { ANYONE, PAGE, type RoleDefinition } from '@chronolog/authority'
 import { createSessionEffects, type LogSessionEffects } from './effect-release.js'
 import { openLogSqlBranch, type LogSqlBranch } from './log-sql-branch.js'
@@ -92,8 +92,7 @@ import {
   publishCheckpointClaim,
 } from './log-session.js'
 import type { IdleHandle } from './idle-prefetch.js'
-import type { SignedFact } from '@chronolog/kernel'
-import type { AuthorityFactResult, DomainFinality, DomainReadEvidence, FactStatus, LogMoment, LogMomentCost, LogMomentTarget, LogSessionSnapshot, StartingEpochKey } from './log-session-types.js'
+import type { GivenEntry, AuthorityFactResult, DomainFinality, DomainReadEvidence, FactStatus, LogMoment, LogMomentCost, LogMomentTarget, LogSessionSnapshot, StartingEpochKey } from './log-session-types.js'
 import { backoffMs } from './backoff.js'
 import { unpackCertificate } from './settled-sequence.js'
 import { forkStateDigest } from './log-session-branches.js'
@@ -271,11 +270,8 @@ export interface LogTopicUpdate {
   readonly command?: string
 }
 
-/**
- * A write's assumption (`LogSubmission.assumes`): `topic`'s last accepted write is still `lastOpId`
- * (as a read view's `topicLastOpId` gave it; `null`: no write changed the topic yet).
- */
-export type LogTopicAssumption = FactAssumption
+/** The names a caller may give its writes (`LogSubmission.operationId`). */
+const OPERATION_ID = /^[A-Za-z0-9][A-Za-z0-9_.:#-]{0,127}$/u
 
 /** What a submission would do (`LogApplicationSession.simulate`). */
 export interface LogSimulation {
@@ -294,16 +290,16 @@ export interface LogSimulation {
 export interface LogSubmission {
   readonly updates: readonly LogTopicUpdate[]
   /**
-   * The caller's stable id for this write (`COMMAND_ID_RE`): submitting the same id again (after a
+   * The caller's stable id for this write (letters, digits and `_.:#-`, at most 128): submitting the same id again (after a
    * reload, a lost reply) returns the write already made instead of making another. It is signed
-   * into the write as its command id, so programs see it as `tx.operationId` and a retry signed
+   * into the write as its request's id, so programs see it as `tx.operationId` and a retry signed
    * elsewhere (another device of the author) is the same request to them.
    */
   readonly operationId?: string
   readonly authorTimeMs?: number
   /**
    * Carry this write's reducer derivation claims (`chronolog:derive`):
-   * - `true`: attach inline execution claims in the same signed fact (blocking local preflight).
+   * - `true`: attach inline execution claims in the entry itself (blocking local preflight).
    * - `'deferred'`: shared-machine fast path — enqueue the intent immediately without waiting for
    *   local VM/Wasm execution; once settled in global order, execute once (or take a faster peer's
    *   claim) and publish the claim asynchronously via `publishAttestations()`.
@@ -319,14 +315,15 @@ export interface LogSubmission {
   readonly target?: 'log' | 'family'
   /**
    * Optimistic concurrency: the topics' last writes this write was made from (each a topic of the
-   * write's domain). Signed into the write; wherever it folds, a topic that moved since refuses
+   * write's domain), each by its entry's id as a read view's `topicLastOpId` gave it (`null`: no write
+   * changed the topic yet). Signed into the write; wherever it folds, a topic that moved since refuses
    * the whole write (`ASSUMPTION_FAILED:<topic>`), so it never applies over a change its author
    * did not see.
    */
-  readonly assumes?: readonly LogTopicAssumption[]
+  readonly expects?: readonly EntryExpectation[]
   /**
    * Content ids (64-hex) the write declares beyond the content references its updates carry
-   * (`UnsignedFact.content`): what its programs may read, which the service holds before it settles
+   * (`LogEntry.content`): what its programs may read, which the service holds before it settles
    * the write. A write to a private domain declares its private content references itself; name
    * here a `cas:` reference it should read (one whose node is on the log).
    */
@@ -465,7 +462,7 @@ export interface LogReadView {
   query<T = unknown>(topic: string, input?: unknown): Promise<T>
   /** Execute multiple topic queries against this pinned snapshot in one round trip. */
   queryMany(requests: readonly LogReadViewQuery[]): Promise<readonly LogReadViewQueryResult[]>
-  /** The fact id of `topic`'s last accepted write at this revision (`null`: none yet): what `LogSubmission.assumes` names. */
+  /** The fact id of `topic`'s last accepted write at this revision (`null`: none yet): what `LogSubmission.expects` names. */
   topicLastOpId(topic: string): string | null
   /** The cryptographic state commitment digest of `topic` at this revision (changes on any state mutation, including out-of-order concurrent writes). */
   topicStateRoot?(topic: string): string | null
@@ -495,7 +492,7 @@ export interface LogEvent {
   readonly id: string
   /** The write's fact id (`LogOperation.id`). */
   readonly opId: string
-  /** The request it carries (`LogOperation.operationId`): the caller's operation id, else the fact id. */
+  /** The request it carries (`LogOperation.operationId`): the caller's operation id, else a random one. */
   readonly operationId: string
   readonly partIndex: number
   /** Who wrote it, by the id of their key. */
@@ -973,7 +970,7 @@ function foldedEvents(commands: readonly FoldedCommand[]): readonly LogEvent[] {
   const out: LogEvent[] = []
   for (const { c } of sorted) {
     c.parts.forEach((part, partIndex) => {
-      if (part.kind === 'assertion' || part.outcome === undefined) return
+      if (part.outcome === undefined) return
       out.push(Object.freeze({
         id: `${c.factId}:${partIndex}`,
         opId: c.factId,
@@ -982,7 +979,7 @@ function foldedEvents(commands: readonly FoldedCommand[]): readonly LogEvent[] {
         author: c.authorHex,
         authorTimeMs: c.authorTimeMs,
         topic: part.topic,
-        command: part.command ?? part.kind,
+        command: part.command,
         payload: part.input === undefined ? null : structuredClone(part.input),
         outcome: part.outcome,
         reason: part.reason ?? null,
@@ -1882,7 +1879,7 @@ export class LogApplicationSession {
     return this.session.results(topic, options) as Promise<readonly WriteResult<T>[]>
   }
 
-  /** The fact id of `topic`'s last accepted write in the current state (`null`: none yet), for `LogSubmission.assumes`. */
+  /** The fact id of `topic`'s last accepted write in the current state (`null`: none yet), for `LogSubmission.expects`. */
   topicLastOpId(topic: string): string | null {
     if (this.session.domainOfTopic(topic) === undefined) throw new Error(`UNKNOWN_TOPIC:${topic}`)
     return this.session.topicLastOp(topic)
@@ -2023,11 +2020,11 @@ export class LogApplicationSession {
     submission.signal?.throwIfAborted()
     const operationId = submission.operationId
     if (operationId !== undefined) {
-      if (!COMMAND_ID_RE.test(operationId)) throw Object.assign(new Error('OPERATION_ID_INVALID'), { code: 'OPERATION_ID_INVALID' })
+      if (!OPERATION_ID.test(operationId)) throw Object.assign(new Error('OPERATION_ID_INVALID'), { code: 'OPERATION_ID_INVALID' })
       const existing = await this.operations.get(operationId)
       if (existing !== null) return existing
       // Stored, but its record not (the page closed between the two): the same request, not a second one
-      const lost = await this.session.ownFactOfCommand(operationId)
+      const lost = await this.session.ownEntryFor(operationId)
       if (lost !== null) return this.#recoverOperation(operationId, lost, submission)
     }
     const [first, ...rest] = submission.updates
@@ -2044,7 +2041,7 @@ export class LogApplicationSession {
     for (const u of rest) {
       if (this.session.domainOfTopic(u.topic) !== domain) throw new Error(`CROSS_DOMAIN_WRITE:${first.topic},${u.topic}`)
     }
-    this.#checkAssumptions(domain, submission.assumes)
+    this.#checkExpectations(domain, submission.expects)
     // A member writes only to the groups it holds (others' keys never reach it)
     const group = this.groupOfTopic(first.topic)
     if (group !== null && this.session.authority !== null && this.isMember() && !this.holdsGroup(group)) {
@@ -2063,40 +2060,36 @@ export class LogApplicationSession {
     const commandOf = commandOfUpdate
     // This device's clock, kept above the newest anchor statement (no service clock is trusted)
     const authorTimeMs = submission.authorTimeMs ?? this.session.nextAuthorTime(domain)
-    let target: Extract<FactTarget, { kind: 'family' }> | undefined
     const publicDomain = domainLabel(this.genesis.domains.find(d => d.domain === domain)) === 'public'
     if (submission.target === 'family' && !publicDomain) {
       throw Object.assign(new Error(`FAMILY_WRITE_PRIVATE:${first.topic}`), { code: 'FAMILY_WRITE_PRIVATE' })
     }
     // A session that writes to its family by default keeps private domains to this log
-    if ((submission.target ?? this.#writeTarget) === 'family' && publicDomain) {
-      target = familyTarget(this.genesis)
-    }
+    const family = (submission.target ?? this.#writeTarget) === 'family' && publicDomain ? familyRootOf(this.genesis) : null
     let preview: PreviewAttachment | undefined
     if (submission.preview !== undefined) {
       const { bytes, mediaType, topic = first.topic } = submission.preview
       if (!publicDomain) throw Object.assign(new Error(`PREVIEW_PRIVATE_DOMAIN:${domain}`), { code: 'PREVIEW_PRIVATE_DOMAIN' })
       if (bytes.byteLength < 1 || bytes.byteLength > PREVIEW_MAX_BYTES) throw Object.assign(new Error('PREVIEW_TOO_LARGE'), { code: 'PREVIEW_TOO_LARGE' })
       // One leaf (at most one chunk): store locally now and let publishOutbox upload it
-      // alongside the fact's declared content without blocking signing or local broadcast.
+      // alongside the entry's declared content without blocking signing or local broadcast.
       const ref = `cas:sha256-${await this.cas.put(bytes, [], 'public')}`
       preview = { topic, ref, bytes: bytes.byteLength, mediaType }
     }
     const visibility: StoredOperation['visibility'] = domainLabel(this.genesis.domains.find(d => d.domain === domain)) === 'public' ? 'public' : 'encrypted'
-    const recordOf = (factId: string, fact: SignedFact): StoredOperation => ({
+    const recordOf = (entry: LogEntry): StoredOperation => ({
       domain,
-      factId,
-      // Its commands (a guest's credential, an evidence part, comes after them and has no outcome)
-      parts: fact.parts.filter(p => p.kind !== 'assertion').length,
+      factId: entry.id,
+      parts: commandTopics(entry).length,
       authorTimeMs,
       visibility,
     })
     // Known by its operation id before the fold shows it: a change that shows the write is never
     // ahead of `operations.get` (a page reads the write's fact id as soon as it renders it)
     let early: string | null = null
-    const onFactId = (factId: string, fact: SignedFact) => {
-      early = requestIdOf(fact)
-      this.#operations.set(early, recordOf(factId, fact))
+    const onFactId = (_: string, entry: LogEntry) => {
+      early = entry.request!.id
+      this.#operations.set(early, recordOf(entry))
     }
     let authored: Awaited<ReturnType<LogSession['authorCommand']>>
     try {
@@ -2104,16 +2097,16 @@ export class LogApplicationSession {
         onFactId,
         domain,
         topic: first.topic,
-        ...(target !== undefined ? { target } : {}),
+        family,
         command: commandOf(first),
         input: first.input,
         authorTimeMs,
         ...(datedByClock ? { datedByClock } : {}),
         ...(rest.length > 0 ? { more: rest.map(u => ({ topic: u.topic, command: commandOf(u), input: u.input })) } : {}),
-        // The caller's operation id is the request's command id: programs see it as `tx.operationId`
-        ...(operationId !== undefined ? { commandId: operationId } : {}),
+        // Programs see it as `tx.operationId`
+        ...(operationId !== undefined ? { request: { id: operationId } } : {}),
         ...((submission.attest ?? this.#attests) !== false ? { attest: submission.attest ?? this.#attests } : {}),
-        ...(submission.assumes !== undefined ? { assumes: submission.assumes } : {}),
+        ...(submission.expects !== undefined ? { expects: submission.expects } : {}),
         ...(submission.content !== undefined && submission.content.length > 0 ? { content: submission.content } : {}),
         ...(submission.signal !== undefined ? { signal: submission.signal } : {}),
         ...(preview !== undefined ? { previews: [preview] } : {}),
@@ -2124,13 +2117,11 @@ export class LogApplicationSession {
       throw error
     }
     this.#hints?.authored([first, ...rest])
-    const record = recordOf(authored.factId, authored.fact)
-    const id = requestIdOf(authored.fact)
+    const record = recordOf(authored.entry), id = authored.entry.request!.id
     this.#operations.set(id, record)
     // Start network push/broadcast immediately while own-write tracking persists to IndexedDB.
     this.#publicationDue()
-    // Kept by the caller's operation id, by fact id and by intent id: what a program sees as the
-    // write (`tx.opId`: the intent id) finds it again, as do writes made without an operation id
+    // Kept by its request's id, which programs see (`tx.opId`), and by its fact id
     // Followed until final: refused later, it is rebased or reported, never lost unseen
     const folded = this.#outcomes(record)
     await this.#own.track({
@@ -2138,16 +2129,16 @@ export class LogApplicationSession {
       domain,
       parts: record.parts,
       updates: encodeLogWire(submission.updates.map(u => ({ topic: u.topic, command: commandOf(u), input: u.input }))),
-      assumes: (submission.assumes ?? []).map(a => a.topic),
+      expects: (submission.expects ?? []).map(e => e.topic),
       onLateRefusal,
       rebaseOn: submission.rebaseOn ?? DEFAULT_REBASE_ON,
-      ...(target !== undefined ? { family: true as const } : {}),
+      ...(family !== null ? { family: true as const } : {}),
       ...((submission.attest ?? this.#attests) !== false ? { attest: submission.attest ?? this.#attests } : {}),
       ...(submission.content !== undefined && submission.content.length > 0 ? { content: submission.content } : {}),
       first: folded === null ? null : folded.outcome,
       attempts: [authored.factId],
       authorTimeMs,
-    }, this.#operationIndexes(operationId, record, authored.fact))
+    }, this.#operationIndexes(id, record))
       .catch(error => { throw operationError(error, id, 'track') })
     this.#own.schedule()
     return this.#operation(id, record)
@@ -2155,36 +2146,36 @@ export class LogApplicationSession {
 
   /**
    * The operation record of a write this device stored under `operationId` without its record (and
-   * without being followed): written now from the stored fact, followed from here as `#submit`
+   * without being followed): written now from the stored entry, followed from here as `#submit`
    * follows a new write, with the retry's options (the same request).
    */
-  async #recoverOperation(operationId: string, lost: { readonly domain: string; readonly factId: string; readonly fact: SignedFact }, submission: LogSubmission): Promise<LogOperation> {
-    const { domain, factId, fact } = lost
+  async #recoverOperation(operationId: string, lost: { readonly domain: string; readonly entry: LogEntry }, submission: LogSubmission): Promise<LogOperation> {
+    const { domain, entry } = lost, commands = commandsOf(entry), factId = entry.id
     const record: StoredOperation = {
       domain,
       factId,
-      parts: fact.parts.filter(p => p.kind !== 'assertion').length,
-      authorTimeMs: fact.authorTime ?? 0,
+      parts: commands.length,
+      authorTimeMs: entry.head.at!,
       visibility: domainLabel(this.genesis.domains.find(d => d.domain === domain)) === 'public' ? 'public' : 'encrypted',
     }
     this.#operations.set(operationId, record)
-    const updates = fact.parts.flatMap(p => p.kind === 'command' ? [{ topic: p.topic, command: p.command, input: p.input }] : [])
+    const updates = commands.map(({ topic, command, input }) => ({ topic, command, input }))
     const folded = this.#outcomes(record)
     await this.#own.track({
       operationId,
       domain,
       parts: record.parts,
       updates: encodeLogWire(updates),
-      assumes: (fact.assumes ?? []).map(a => a.topic),
+      expects: entry.expects.map(e => e.topic),
       onLateRefusal: submission.onLateRefusal ?? 'report',
       rebaseOn: submission.rebaseOn ?? DEFAULT_REBASE_ON,
-      ...(fact.target.kind === 'family' ? { family: true as const } : {}),
+      ...(entry.family !== null ? { family: true as const } : {}),
       ...((submission.attest ?? this.#attests) !== false ? { attest: submission.attest ?? this.#attests } : {}),
       ...(submission.content !== undefined && submission.content.length > 0 ? { content: submission.content } : {}),
       first: folded === null ? null : folded.outcome,
       attempts: [factId],
       authorTimeMs: record.authorTimeMs,
-    }, this.#operationIndexes(operationId, record, fact))
+    }, this.#operationIndexes(operationId, record))
       .catch(error => { throw operationError(error, operationId, 'track') })
     this.#own.schedule()
     perfCount('app.operation.recovered')
@@ -2270,11 +2261,11 @@ export class LogApplicationSession {
       authorTimeMs,
       datedByClock: true,
       ...(rest.length > 0 ? { more: rest } : {}),
-      ...(own.family === true ? { target: familyTarget(this.genesis) } : {}),
-      commandId: own.operationId,
+      ...(own.family === true ? { family: familyRootOf(this.genesis) } : {}),
+      request: { id: own.operationId },
       ...(own.attest !== undefined ? { attest: own.attest } : {}),
-      // Re-planned: each topic it assumed, as it stands now
-      ...(own.assumes.length > 0 ? { assumes: own.assumes.map(topic => ({ topic, lastOpId: this.session.topicLastOp(topic) })) } : {}),
+      // Planned anew: each topic it relied on, as it stands now
+      expects: own.expects.map(topic => ({ topic, entry: this.session.topicLastOp(topic) })),
       ...(own.content !== undefined ? { content: own.content } : {}),
     })
     perfCount('app.ownWrite.rebased')
@@ -2289,7 +2280,7 @@ export class LogApplicationSession {
       revisions: [...(known?.revisions ?? []), { factId: refused.factId, code: refused.code }],
     }
     this.#operations.set(own.operationId, record)
-    await writeBytesMany(this.#store, this.#operationIndexes(own.operationId, record, authored.fact))
+    await writeBytesMany(this.#store, this.#operationIndexes(own.operationId, record))
     this.#publicationDue()
     return authored.factId
   }
@@ -2318,10 +2309,10 @@ export class LogApplicationSession {
    * an abort rejects it with the signal's reason: at once for a one-shot run on a run lane
    * (`derive.runLane`), otherwise once the run in progress returns.
    */
-  async simulate(submission: Pick<LogSubmission, 'updates' | 'operationId' | 'authorTimeMs' | 'assumes' | 'content' | 'signal'>): Promise<LogSimulation> {
+  async simulate(submission: Pick<LogSubmission, 'updates' | 'operationId' | 'authorTimeMs' | 'expects' | 'content' | 'signal'>): Promise<LogSimulation> {
     if (this.#closed) throw new Error('SESSION_CLOSED')
     submission.signal?.throwIfAborted()
-    if (submission.operationId !== undefined && !COMMAND_ID_RE.test(submission.operationId)) {
+    if (submission.operationId !== undefined && !OPERATION_ID.test(submission.operationId)) {
       throw Object.assign(new Error('OPERATION_ID_INVALID'), { code: 'OPERATION_ID_INVALID' })
     }
     const [first, ...rest] = submission.updates
@@ -2331,7 +2322,7 @@ export class LogApplicationSession {
     for (const u of rest) {
       if (this.session.domainOfTopic(u.topic) !== domain) throw new Error(`CROSS_DOMAIN_WRITE:${first.topic},${u.topic}`)
     }
-    this.#checkAssumptions(domain, submission.assumes)
+    this.#checkExpectations(domain, submission.expects)
     const parts = submission.updates.map(u => ({ topic: u.topic, command: commandOfUpdate(u), input: u.input }))
     // Without the caller's, an id and a time chosen here: the matching submit can run as this did
     const chosen = submission.operationId === undefined && submission.authorTimeMs === undefined
@@ -2339,10 +2330,10 @@ export class LogApplicationSession {
     const authorTimeMs = submission.authorTimeMs ?? this.session.nextAuthorTime(domain)
     this.#simulated = null
     const { outcomes, topicStates } = await this.session.simulateCommand({
-      domain, parts, commandId: operationId, authorTimeMs,
+      domain, parts, request: { id: operationId }, authorTimeMs,
       ...(this.#writeTarget === 'family' && domainLabel(this.genesis.domains.find(d => d.domain === domain)) === 'public'
-        ? { target: familyTarget(this.genesis) } : {}),
-      ...(submission.assumes !== undefined ? { assumes: submission.assumes } : {}),
+        ? { family: familyRootOf(this.genesis) } : {}),
+      ...(submission.expects !== undefined ? { expects: submission.expects } : {}),
       ...(submission.content !== undefined && submission.content.length > 0 ? { content: submission.content } : {}),
       ...(submission.signal !== undefined ? { signal: submission.signal } : {}),
     })
@@ -2380,11 +2371,11 @@ export class LogApplicationSession {
     return openLogSqlBranch({ topic, candidate, cas: this.cas, session: { submit: submission => this.submit(submission) } })
   }
 
-  /** A write assumes only topics of its own domain: what it cannot read, it cannot assume. */
-  #checkAssumptions(domain: string, assumes: readonly LogTopicAssumption[] | undefined): void {
-    for (const a of assumes ?? []) {
-      if (this.session.domainOfTopic(a.topic) !== domain) {
-        throw Object.assign(new Error(`ASSUMPTION_CROSS_DOMAIN:${a.topic}`), { code: 'ASSUMPTION_CROSS_DOMAIN' })
+  /** A write relies only on topics of its own domain: not on what it cannot read. */
+  #checkExpectations(domain: string, expects: readonly EntryExpectation[] | undefined): void {
+    for (const { topic } of expects ?? []) {
+      if (this.session.domainOfTopic(topic) !== domain) {
+        throw Object.assign(new Error(`ASSUMPTION_CROSS_DOMAIN:${topic}`), { code: 'ASSUMPTION_CROSS_DOMAIN' })
       }
     }
   }
@@ -2399,14 +2390,9 @@ export class LogApplicationSession {
     })
   }
 
-  #operationIndexes(operationId: string | undefined, record: StoredOperation, fact: SignedFact): BytesStoreEntry[] {
+  #operationIndexes(operationId: string, record: StoredOperation): BytesStoreEntry[] {
     const value = utf8(JSON.stringify(record))
-    const rows: BytesStoreEntry[] = []
-    if (operationId !== undefined) rows.push({ key: this.#operationKey(operationId), value })
-    rows.push({ key: this.#factOperationKey(record.factId), value })
-    const intent = computeIntentId(fact)
-    if (intent !== record.factId) rows.push({ key: this.#factOperationKey(intent), value })
-    return rows
+    return [{ key: this.#operationKey(operationId), value }, { key: this.#factOperationKey(record.factId), value }]
   }
 
   #operationKey(operationId: string): string {
@@ -2576,7 +2562,7 @@ export class LogApplicationSession {
   readonly operations = {
     get: async (operationId: string): Promise<LogOperation | null> => {
       let record = this.#operations.get(operationId)
-      if (record === undefined && COMMAND_ID_RE.test(operationId)) {
+      if (record === undefined && OPERATION_ID.test(operationId)) {
         const raw = (await this.#store.get(this.#operationKey(operationId)))
           ?? (FACT_ID.test(operationId) ? await this.#store.get(this.#factOperationKey(operationId)) : null)
         if (raw !== null) {
@@ -2662,8 +2648,8 @@ export class LogApplicationSession {
     for (let next = this.session.revisedWrite(record.factId); next !== undefined && next !== record.factId; next = this.session.revisedWrite(record.factId)) {
       // Refused by the service or as late (`quota`, `late`), or rebased after a refusal in the fold
       revisions.push({ factId: record.factId, code: this.session.refusalOf(record.factId)?.code ?? this.#outcomes(record)?.rejectionCode ?? 'quota' })
-      const fact = this.session.knownFact(record.domain, next)
-      record = { ...record, factId: next, authorTimeMs: fact?.authorTime ?? record.authorTimeMs, revisions }
+      const entry = this.session.knownFact(record.domain, next)
+      record = { ...record, factId: next, authorTimeMs: entry?.head.at ?? record.authorTimeMs, revisions }
     }
     if (record !== known) {
       this.#operations.set(operationId, record)
@@ -4704,16 +4690,16 @@ export class LogApplicationSession {
    * per-domain place a previous call returned (`next`).
    */
   familyFacts(after: Readonly<Record<string, { readonly authorTimeMs: number; readonly factId: string }>> = {}, limit = 256): {
-    readonly facts: readonly { readonly domain: string; readonly factId: string; readonly fact: SignedFact }[]
+    readonly facts: readonly { readonly domain: string; readonly factId: string; readonly entry: GivenEntry }[]
     readonly next: Readonly<Record<string, { readonly authorTimeMs: number; readonly factId: string }>>
   } {
-    const facts: { domain: string; factId: string; fact: SignedFact }[] = []
+    const facts: { domain: string; factId: string; entry: GivenEntry }[] = []
     const next: Record<string, { authorTimeMs: number; factId: string }> = { ...after }
     for (const { domain, privacy } of this.genesis.domains) {
       if (privacy.content !== 'public') continue
       const page = this.session.familyFacts(domain, { ...(after[domain] !== undefined ? { after: after[domain] } : {}), limit })
       for (const f of page) {
-        facts.push({ domain, factId: f.factId, fact: f.fact })
+        facts.push({ domain, factId: f.factId, entry: { entry: f.entry, keys: f.keys } })
         next[domain] = { authorTimeMs: f.authorTimeMs, factId: f.factId }
       }
     }
@@ -4726,16 +4712,16 @@ export class LogApplicationSession {
    * following and merging use, since a session holds only the facts after the state it started from.
    */
   async fetchFamilyFacts(after: Readonly<Record<string, { readonly authorTimeMs: number; readonly factId: string }>> = {}, limit = 256): Promise<{
-    readonly facts: readonly { readonly domain: string; readonly factId: string; readonly fact: SignedFact }[]
+    readonly facts: readonly { readonly domain: string; readonly factId: string; readonly entry: GivenEntry }[]
     readonly next: Readonly<Record<string, { readonly authorTimeMs: number; readonly factId: string }>>
   }> {
-    const facts: { domain: string; factId: string; fact: SignedFact }[] = []
+    const facts: { domain: string; factId: string; entry: GivenEntry }[] = []
     const next: Record<string, { authorTimeMs: number; factId: string }> = { ...after }
     for (const { domain, privacy } of this.genesis.domains) {
       if (privacy.content !== 'public') continue
       const page = await this.session.fetchFamilyFacts(domain, { ...(after[domain] !== undefined ? { after: after[domain] } : {}), limit })
       for (const f of page) {
-        facts.push({ domain, factId: f.factId, fact: f.fact })
+        facts.push({ domain, factId: f.factId, entry: { entry: f.entry, keys: f.keys } })
         next[domain] = { authorTimeMs: f.authorTimeMs, factId: f.factId }
       }
     }
@@ -4743,28 +4729,28 @@ export class LogApplicationSession {
   }
 
   /**
-   * Admit another family log's command facts with their original signatures (following a parent,
+   * Admit another family log's commands (`familyFacts`' `entry`) with their original signatures (following a parent,
    * merging from a copy): each enters as an import this device signs now, folded at the import's
    * place under this log's own rules, so an author it does not let write is refused, and a command
-   * final in its own log is never refused here as late. Facts are grouped by the domain of their
+   * final in its own log is never refused here as late. They are grouped by the domain of their
    * topic here. `admitAuthors` (an admin's choice, a copy keeping its parent's writers) first admits,
    * as that role, each author that does not write here as a member (`LogSession.importFamilyFacts`).
    * A result is `ok` only when this log keeps the fact.
    */
-  async importFamilyFacts(facts: readonly SignedFact[], options?: { readonly admitAuthors?: string }): Promise<readonly { readonly factId: string; readonly ok: boolean; readonly known?: boolean; readonly importId?: string; readonly code?: string; readonly reason?: string }[]> {
+  async importFamilyFacts(given: readonly GivenEntry[], options?: { readonly admitAuthors?: string }): Promise<readonly { readonly factId: string; readonly ok: boolean; readonly known?: boolean; readonly importId?: string; readonly code?: string; readonly reason?: string }[]> {
     if (this.#closed) throw new Error('SESSION_CLOSED')
-    const byDomain = new Map<string, { index: number; fact: SignedFact }[]>()
-    const results = Array.from<unknown, { factId: string; ok: boolean; known?: boolean; importId?: string; code?: string; reason?: string }>(facts, () => ({ factId: '', ok: false }))
-    facts.forEach((fact, index) => {
-      const part = fact.parts[0]
-      const domain = part?.kind === 'command' ? this.session.domainOfTopic(part.topic) : undefined
-      if (domain === undefined) { results[index] = { factId: '', ok: false, code: 'FAMILY_IMPORT_TOPIC', reason: 'no domain of this log has the fact\'s topic' }; return }
+    const byDomain = new Map<string, { index: number; entry: GivenEntry }[]>()
+    const results = Array.from<unknown, { factId: string; ok: boolean; known?: boolean; importId?: string; code?: string; reason?: string }>(given, () => ({ factId: '', ok: false }))
+    given.forEach((entry, index) => {
+      const topic = readEntry(decodeEntry(entry.entry)).commands[0]?.topic
+      const domain = topic === undefined ? undefined : this.session.domainOfTopic(topic)
+      if (domain === undefined) { results[index] = { factId: '', ok: false, code: 'FAMILY_IMPORT_TOPIC', reason: 'no domain of this log has its topic' }; return }
       const list = byDomain.get(domain) ?? []
-      list.push({ index, fact })
+      list.push({ index, entry })
       byDomain.set(domain, list)
     })
     for (const [domain, list] of byDomain) {
-      const out = await this.session.importFamilyFacts(domain, list.map(l => l.fact), options)
+      const out = await this.session.importFamilyFacts(domain, list.map(l => l.entry), options)
       out.forEach((res, i) => { results[list[i]!.index] = { ...res } })
     }
     await this.sync()
@@ -5803,9 +5789,9 @@ export class LogApplicationSession {
             // incomplete hint leaves missing tags and triggers normal catch-up.
             if (batch && !this.#closed && !this.#paused && this.session.online && !this.#needsBoot &&
               batch.domain !== AUTHORITY_DOMAIN &&
-              Array.isArray(batch.facts) && batch.facts.length > 0 && batch.facts.length <= NOTICE_MAX_ENTRIES) {
+              Array.isArray(batch.entries) && batch.entries.length > 0 && batch.entries.length <= NOTICE_MAX_ENTRIES) {
               try {
-                await this.session.ingestPeerFacts(batch.domain, batch.facts, undefined, batch.results)
+                await this.session.ingestPeerEntries(batch.domain, batch.entries.map(e => e.entry), { keys: batch.entries.flatMap(e => e.keys), ...(batch.results === undefined ? {} : { results: batch.results }) })
               } catch { this.#moved() }
             }
             this.#heardChange(relayed.payload)
@@ -6038,7 +6024,7 @@ export class LogApplicationSession {
       journal, follow, onRebase: options.onRebase,
       submit: options.scratchpad ? undefined : submission => this.submit(submission),
       domainOfTopic: topic => this.session.domainOfTopic(topic),
-      checkAssumptions: assumes => this.#checkAssumptions(domain, assumes),
+      checkExpectations: expects => this.#checkExpectations(domain, expects),
       onChange: listener => this.onChange(listener),
       closed: () => this.#closed,
       release: handle => this.#localBranches.delete(handle),
@@ -6130,18 +6116,18 @@ export class LogApplicationSession {
         const page = await child.history({ ...(cursor !== undefined ? { cursor } : {}), limit: 256 })
         for (const cmd of page.commands) {
           if (cmd.domain !== domain || cmd.hidden === true || promotedFactIds.has(cmd.factId) || seen.has(cmd.factId)) continue
-          const acceptedParts = cmd.parts.filter(p => p.kind === 'command' && p.outcome === 'accepted')
-          if (acceptedParts.length === 0 || acceptedParts.length !== cmd.parts.filter(p => p.kind === 'command').length) continue
+          const acceptedParts = cmd.parts.filter(p => p.outcome === 'accepted')
+          if (acceptedParts.length === 0 || acceptedParts.length !== cmd.parts.length) continue
           seen.add(cmd.factId)
           out.push({
             factId: cmd.factId,
             submission: {
-              updates: acceptedParts.map(p => ({ topic: p.topic, ...(p.command !== undefined ? { command: p.command } : {}), input: p.input })),
+              updates: acceptedParts.map(p => ({ topic: p.topic, command: p.command, input: p.input })),
               ...(cmd.authorTimeMs !== null ? { authorTimeMs: cmd.authorTimeMs } : {}),
             },
             outcomes: acceptedParts.map(p => ({
               topic: p.topic,
-              command: p.command ?? null,
+              command: p.command,
               outcome: 'accepted' as const,
               reason: null,
               fuel: 0,
@@ -6274,10 +6260,10 @@ export class LogApplicationSession {
   }
 }
 
-/** What makes a submission the one a simulation ran: its updates and assumptions (null: not JSON). */
-function simulationKey(submission: Pick<LogSubmission, 'updates' | 'assumes'>): string | null {
+/** What makes a submission the one a simulation ran: its updates and what it relies on (null: not JSON). */
+function simulationKey(submission: Pick<LogSubmission, 'updates' | 'expects'>): string | null {
   try {
-    return canonicalJson({ updates: submission.updates.map(u => ({ topic: u.topic, command: commandOfUpdate(u), input: u.input })), assumes: submission.assumes ?? null } as unknown as JsonValue)
+    return canonicalJson({ updates: submission.updates.map(u => ({ topic: u.topic, command: commandOfUpdate(u), input: u.input })), expects: submission.expects ?? null } as unknown as JsonValue)
   } catch { return null }
 }
 

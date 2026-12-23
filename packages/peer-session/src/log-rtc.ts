@@ -241,7 +241,7 @@ export function logPeerSignaling(app: LogApplicationSession, peer: PrincipalId, 
   void (async () => {
     try {
       for await (const s of app.signals.subscribe({ topics: [LOG_RTC_SIGNAL_TOPIC], signal: done })) {
-        accept(s.s.session, s.payload, s.sentAtMs)
+        accept(s.authorId, s.session, s.payload, s.sentAtMs)
         if (done.aborted) break
       }
     } catch { /* the session closed */ }

@@ -253,12 +253,12 @@ export class LogPeerMesh {
     host.lifetime.addEventListener('abort', () => { void this.close() }, { once: true })
     this.#unsubscribe.push(host.signals.presence.onChange(() => this.#reconcileSoon()))
     this.#unsubscribe.push(host.session.onPeerFacts(event => {
-      const ids = event.source === 'service' ? event.factIds.filter(id => host.session.isOwnFact(event.domain, id))
-        : event.source === 'store' ? [] : event.factIds
-      if (ids.length === 0) return
+      const copies = event.source === 'service' ? event.copies.filter(copy => host.session.isOwnEntry(event.domain, copy))
+        : event.source === 'store' ? [] : event.copies
+      if (copies.length === 0) return
       const on = votedOn(event.domain)
       // Not back over the link they came by: it already holds them
-      for (const link of this.#links.values()) if (link.facts !== event.from) { if (on === null) link.facts.push(event.domain, ids); else link.facts.pushVotes(on, ids) }
+      for (const link of this.#links.values()) if (link.facts !== event.from) { if (on === null) link.facts.push(event.domain, copies); else link.facts.pushVotes(on, copies) }
     }))
     this.#unsubscribe.push(host.session.onAnchors((domains, from) => {
       for (const link of this.#links.values()) if (link.facts !== from) for (const d of domains) link.facts.pushAnchors(d)
@@ -645,7 +645,7 @@ export class LogPeerMesh {
     // The hello dials another session of this device (the relay hands each of them the frame)
     if (body.peerSession !== undefined && body.peerSession !== this.#host.signals.session) return
     if (s.authorId === this.#host.id || !this.#host.isReader(s.authorId)) return
-    const peer = signalMember(s.s.session)
+    const peer = signalMember(s.authorId, s.session)
     if (this.#links.has(peer) || this.#dialing.has(peer)) return
     if (!this.#wanted.has(peer) && this.#links.size + this.#dialing.size >= this.#maxLinks) return
     // Negotiations in flight are bounded too (the peer's hellos keep coming: it is answered later)

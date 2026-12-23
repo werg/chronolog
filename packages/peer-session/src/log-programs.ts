@@ -1,4 +1,3 @@
-import { TopicState, lazyRecord, topicView } from '@chronolog/kernel'
 /**
  * Pinned programs for the domain fold: a topic's on-log `bind` register names a content-addressed
  * ES module (QuickJS, with `chronolog:sqlite`, `chronolog:wasm`, `chronolog:cas` builtins and the
@@ -6,7 +5,8 @@ import { TopicState, lazyRecord, topicView } from '@chronolog/kernel'
  * contract: `reduce(state, tx, ctx)` gets the command's input as `tx.payload` and answers
  * `{ ok, state }` or `{ ok: false, code }`; `query(state, input, ctx)` answers reads.
  */
-import { type WriteResult, FoldInterruptedError, RESULTS_MAX, ProgramRejectedError, WASM_INSTRUCTIONS_PER_FUEL, type DomainFoldContext, type EntryDraft, type DomainFoldHeads, type DomainProgram, type LogEntry, type UsageCounterKind } from '@chronolog/kernel'
+import { bytesToHex } from '@chronolog/canonical'
+import { decodeAnyEntry, lazyRecord, readEntry, TopicState, topicView, type WriteResult, FoldInterruptedError, RESULTS_MAX, ProgramRejectedError, WASM_INSTRUCTIONS_PER_FUEL, type DomainFoldContext, type EntryDraft, type DomainFoldHeads, type DomainProgram, type LogEntry, type UsageCounterKind } from '@chronolog/kernel'
 import type { DeriveHost, ReducerInvocationInput, ReducerSandbox } from '@chronolog/materializer'
 import { programStart, type ProgramStart } from '@chronolog/materializer/program-start'
 import { DEFAULT_RUNTIME_MANIFEST, type JsonValue } from '@chronolog/protocol'

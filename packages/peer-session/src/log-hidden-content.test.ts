@@ -68,7 +68,7 @@ async function page(domain: Partial<DomainOptions> | 'authored' = {}) {
 }
 
 /** The service's calls that hand out entries. */
-const SERVES = new Set(['boot', 'pullAfter', 'getEntriesByFactIds'])
+const SERVES = new Set(['boot', 'pullAfter', 'getEntriesByCopies'])
 /** `answer` without the entry `id`, in whichever of its lists. */
 const without = (answer: unknown, id: string): unknown =>
   Array.isArray(answer) ? answer.filter(e => (e as { factId?: string } | null)?.factId !== id).map(e => without(e, id))
