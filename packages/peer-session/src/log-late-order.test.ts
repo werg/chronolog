@@ -7,7 +7,7 @@ import { notaryPolicy } from './log-anchors.js'
 import { LogApplicationSession } from './log-application.js'
 import { reconcilePeerSessions } from './log-peer-facts.js'
 import { LogSessionStore } from './log-session-store.js'
-import { LogService, LogSession, admitPrincipal, createLog, createLogIdentity, generateEpochKey, groupEpoch } from './log-session.js'
+import { LogService, LogSession, admitPrincipal, buildLogGenesis, createLog, createLogIdentity, generateEpochKey, groupEpoch } from './log-session.js'
 
 /**
  * Writes made offline on one topic, hours apart: only the last is still in time when the device is
@@ -390,7 +390,7 @@ describe('while a later write may be with somebody', () => {
   // Two kinds of waiting on one topic: for the signers of the domain, and for those of the authority
   it.each([['one', 'taken'], ['one', 'refused'], ['two', 'taken'], ['two', 'refused']] as const)('the withdrawal of `%s` is open meanwhile, and then %s: nothing falls between the two', async (which, outcome) => {
     const p = await waiting()
-    const withdraw = createAuthorityFact({ logId: p.logId, author: p.creator, authorTimeMs: p.clock.t, assertions: [{ relation: 'withdraw', factIds: [p[which].id] }] })
+    const withdraw = createAuthorityFact({ logId: p.logId, author: p.creator, authorTimeMs: p.clock.t, assertions: [{ relation: 'withdraw', domain: 'app', factIds: [p[which].id] }] })
     // The device hears of it before the signers do
     await p.a.session.ingestPeerFacts('authority', [withdraw])
     await p.write(p.a, 'three')
@@ -662,7 +662,7 @@ describe('a move is whole, whatever happens to the device', () => {
   }, 590_000)
 
   it('killed while it stores many of them: all are the old ones or all the new ones', async () => {
-    const me = createLogIdentity(), logId = 'b'.repeat(64)
+    const me = createLogIdentity(), { genesis } = buildLogGenesis({ creator: me, creatorAccountId: 'me', createdAtMs: 1, finality: { signers: { roles: ['owner'] }, slackMs: 1, intervalMs: 0 }, domains: [{ domain: 'app', isDefaultDomain: true, topics: ['list'] }] }), { logId } = genesis
     const write = (n: number, authorTime: number) => {
       const fact = decodeSignedFact(encodeSignedFact(signFact({ v: 1, author: me.publicKey, authorTime, target: { kind: 'log', logId }, label: 'public', commandId: `op${n}`, parts: [{ kind: 'command', topic: 'list', command: 'add', input: `w${n}` }] }, me.signingSeed)))
       return { domain: 'app', fact, factId: computeFactId(fact) }
@@ -672,7 +672,7 @@ describe('a move is whole, whatever happens to the device', () => {
     for (let at = 0; ; at++) {
       const device = failing()
       const first = new LogSessionStore(device.store, logId)
-      first.putGenesis(null)
+      first.putGenesis(genesis)
       for (const item of old) first.putAuthored([{ ...item, unsent: true }], 1_000)
       await first.flush()
       device.killAfter(at)

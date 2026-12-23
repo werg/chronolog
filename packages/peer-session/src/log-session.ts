@@ -6461,7 +6461,7 @@ export class LogSession {
     // (behind this device's base it was settled before that was installed: what was kept of it stands)
     if (!this.#behindBase(domain, fact)) this.#refusedWrites.delete(factId)
     const isNew = !known.has(factId)
-    if (!isNew && !signaturesChecked) this.#noteHeld(domain, factId)
+    if (!isNew && source === 'service') this.#noteHeld(domain, factId)
     known.set(factId, fact)
     this.#ingestClaims(domain, fact, fact.authorTime ?? 0)
     if (isNew && source !== 'store') this.#store?.putFact(domain, factId, fact, bytesToHex(fact.author) === this.identity.publicKeyHex)
@@ -7431,7 +7431,6 @@ export class LogSession {
       const now = this.#ownWritesAfter(domain, factId)
       if (following.length > 0 && (now.length !== after.length || now.some((w, i) => w.id !== after[i]!.id || w.standing !== after[i]!.standing))) return []
       const renamed = new Map<string, string>(), moves: OwnMove[] = [], groups: PendingOutboxItem[][] = []
-      const queued = new Map(this.#pendingOutbox.map(item => [item.factId, item]))
       // By date, the facts that serve a write (previews, claims): they carry its date
       const serving = new Map<number, string[]>()
       for (const { domain: d, factId: id, fact } of this.#pendingOutbox) {
@@ -7448,7 +7447,7 @@ export class LogSession {
         let busySince = Date.now()
         for (const [i, id] of ids.entries()) {
           if (Date.now() - busySince > SIGN_SLICE_MS) { await new Promise<void>(resolve => { setTimeout(resolve, 0) }); busySince = Date.now() }
-          const fact = facts.get(id), authorTime = first + i, sent = queued.get(id)
+          const fact = facts.get(id), authorTime = first + i
           if (fact === undefined) return []
           // A group's write goes out under the group's current epoch
           const epoch = fact.label === 'public' ? undefined : (this.getGroupKey(fact.label)?.epoch ?? fact.epoch ?? 1)
@@ -7464,7 +7463,7 @@ export class LogSession {
             nonce: globalThis.crypto.getRandomValues(new Uint8Array(12)),
           // A write for the fork family carries its previews in a companion naming its intent id: the
           // new write gets a companion of its own, the old one names a write that is gone
-          }, fact.target.kind === 'log' ? [] : this.#companionPreviews(domain, fact), sent)
+          }, fact.target.kind === 'log' ? [] : this.#companionPreviews(domain, fact))
           groups.push(group)
           renamed.set(id, group[0]!.factId)
           const late = this.#decisions.get(domain)?.decisions.get(id) === 'refused'
@@ -7490,7 +7489,7 @@ export class LogSession {
         for (const [i, group] of groups.entries()) for (const item of group) {
           const seq = seqs[made.length]
           facts.set(item.factId, item.fact)
-          this.#ingestClaims(item.fact)
+          this.#ingestClaims(domain, item.fact)
           if (item.fact.parts.some(p => p.kind === 'command')) this.#noteOwnWrite(domain, item.factId, moves[i]!.origin)
           this.#unsent.set(item.factId, domain)
           this.#pendingOutbox.push(seq === undefined ? item : { ...item, seq })
@@ -9930,7 +9929,9 @@ export class LogSession {
       let settled: { engine: DomainFoldEngine; applied: number } | null = null
       let interruption: FoldInterruptedError | null = null
       if (start.count >= finalCount) {
-        const from = start.whole === true && start.count === finalCount && this.#programs.size === 0 && !this.#interrupted.has(domain) && !(reuseCached && cached.applied === finalCount)
+        // The live engine runs what is bound now: nothing may have been bound after the last final fact
+        const lastFinal = final.at(-1), boundBefore = lastFinal !== undefined && [...view?.latest().registers.bindings.values() ?? []].every(b => b.domain !== domain || b.sinceMs <= positionOf(lastFinal))
+        const from = boundBefore && start.whole === true && start.count === finalCount && this.#programs.size === 0 && !this.#interrupted.has(domain) && !(reuseCached && cached.applied === finalCount)
           ? { engine: (await start.engine()).clone(), applied: finalCount }
           : resumed?.kept.filter(k => k.count <= finalCount && k.count > (kept?.applied ?? (reuseCached ? cached.applied : -1))).map(k => ({ engine: k.engine.clone(), applied: k.count })).at(-1) ??
             (kept !== null ? { engine: kept.settled, applied: kept.applied } : reuseCached ? { engine: cached.engine, applied: cached.applied } : { engine: await fresh(), applied: 0 })

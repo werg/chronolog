@@ -1,4 +1,5 @@
-import { DEFAULT_RUNTIME_MANIFEST, type JsonValue } from '@chronolog/protocol'
+import { createHash } from 'node:crypto'
+import { canonicalJson, DEFAULT_RUNTIME_MANIFEST, type JsonValue } from '@chronolog/protocol'
 import { casRef, ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
 import { expect, it, type TestContext } from 'vitest'
 import { QuickJsSandbox } from './quickjs-sandbox.js'

@@ -5,7 +5,7 @@
 //! state only: 4 bytes, the number of the state key with which the place was written.
 //!
 //! ```text
-//! node:            1 part of a map | 2 place (the top one: the root) | 3 a piece's bytes | 4 part of a list | 5 row
+//! node:            1 part of a map | 2 place (the top one: the root; an item of a list too) | 3 a piece's bytes | 4 part of a list | 5 row
 //! place:           1 [k] length (4) bytes          a plain value
 //!                  2 [k] 64 bytes                  a record
 //!                  3 [k] count (8) part of a map, unless empty
@@ -258,10 +258,9 @@ impl Nodes {
             let mut reader = Reader { nodes: self, store, input: bytes, at: 1, found: &mut found, left: MAX_PARTS };
             let part = match (bytes.first(), spot) {
                 (Some(&TOP), Spot::Top) => reader.place(None)?,
-                // An item of a list can be alike
-                (Some(&(TOP | LIST_PART)), Spot::State { around, at }) => reader.place(Some((around, at)))?,
+                (Some(&TOP), Spot::State { around, at }) => reader.place(Some((around, at)))?,
                 (Some(&MAP_PART), Spot::Map { around, depth, turns, .. }) => reader.map(around, depth, turns)?,
-                (Some(&kind), Spot::List { around, level, start, count }) if kind == LIST_PART || (kind == TOP && level == 0) => reader.list(around, level, start, count)?,
+                (Some(&kind), Spot::List { around, level, start, count }) if kind == if level == 0 { TOP } else { LIST_PART } => reader.list(around, level, start, count)?,
                 _ => return Err(Error::Witness("another kind of node")),
             };
             need(reader.at == bytes.len(), "something follows its end")?;
@@ -279,6 +278,11 @@ impl Nodes {
             // `made` itself is no link, so every one of these stays where it is
             self.closed.entry(store.digest(id)).or_default().push((id, spot));
         }
+        // An item of a list can be the same as a value that was cut off, whose link tells no size. Either way it is counted as when it was written
+        let (level, size) = found.links.iter().fold((0, bytes.len() - 1), |(level, size), (_, cut)| match cut {
+            Some(cut) => (level.max(cut.level.saturating_add(1)), size + LINK - 36),
+            None => (level, size + LINK - 33),
+        });
         self.named(digest, found.links);
         for (place, number) in found.older {
             if let Body::Blind { salt, .. } = store.body(if place == made { stub } else { place }) {
@@ -288,7 +292,7 @@ impl Nodes {
         self.states.extend(found.states);
         self.steps.extend(found.steps);
         self.long.extend(found.long);
-        self.parts.entry(*digest).or_insert(Cut { level: 0, size: bytes.len() });
+        self.parts.entry(*digest).or_insert(Cut { level, size });
         Ok(())
     }
 
@@ -814,7 +818,7 @@ impl Writer<'_> {
                     continue;
                 };
                 if !part.linked && !(fits && part.cut.level == level) {
-                    let kind = if matches!(of, Of::Map) { MAP_PART } else { LIST_PART };
+                    let kind = match of { Of::Map => MAP_PART, Of::List(0) => TOP, _ => LIST_PART };
                     self.near = begin;
                     self.cut_off(kind, self.store.digest(id), part, to)?;
                     self.near = near;
@@ -883,10 +887,12 @@ impl Writer<'_> {
             return Ok(Cut { level: 0, size: cut.size });
         }
         let digest = self.store.digest(id);
-        self.seal(TOP, digest, Cut { level: cut.level, size: cut.size - own }, from, links)?;
-        // No link of the other kind leads here
-        if let Some((_, cut)) = self.new.get_mut(&digest).filter(|(n, _)| self.made[*n as usize].0.bytes[0] == TOP) {
-            *cut = None;
+        // An item of a list can be the same, and have its node already
+        if self.nodes.parts.contains_key(&digest) {
+            self.out.truncate(from);
+            self.links.truncate(links);
+        } else {
+            self.seal(TOP, digest, Cut { level: cut.level, size: cut.size - own }, from, links)?;
         }
         self.values.push(digest);
         self.out.push(STATE);
@@ -970,6 +976,16 @@ impl Writer<'_> {
     }
     fn container(&mut self, count: u64, root: Id, of: Of, own: usize) -> Result<Cut> {
         self.out.extend(count.to_le_bytes());
-        if count == 0 { Ok(Cut { level: 0, size: own }) } else { self.with(own, &[root], of) }
+        if count == 0 {
+            return Ok(Cut { level: 0, size: own });
+        }
+        // Behind a list nothing stands in the outermost map any more
+        let entries = self.entries;
+        if let Of::List(_) = of {
+            self.entries = 2;
+        }
+        let cut = self.with(own, &[root], of);
+        self.entries = entries;
+        cut
     }
 }

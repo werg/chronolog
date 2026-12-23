@@ -1179,8 +1179,8 @@ export class LogApplicationSession {
   readonly #checkpointThrough = new Map<string, number>()
   /** Each domain's cut when this device last tried to publish one, whatever came of it. */
   readonly #checkpointTried = new Map<string, number>()
-  /** Each domain's settled entry count, and since when it has been that (`#quietIn`). */
-  readonly #settledSince = new Map<string, { readonly count: number; readonly atMs: number }>()
+  /** How many entries of the log have settled, and since when it has been that many (`#quietIn`). */
+  #settledSince = { count: -1, atMs: 0 }
   /** Whether somebody new is about to read the log: what settled is published without waiting for quiet. */
   #newReader = false
   /** Why the last checkpoint install or publish did not happen, by domain (diagnostics). */
@@ -5273,16 +5273,15 @@ export class LogApplicationSession {
     return this.session.finality(domain).finalCount - (this.#checkpointedAt.get(domain) ?? this.session.checkpointBaseOf(domain)?.entryCount ?? 0)
   }
 
-  /** How long until what settled past `domain`'s last checkpoint waits for nothing more to settle (`quietMs`); null when nothing did. */
+  /** How long until what settled past `domain`'s last checkpoint is published, for nothing more settles in the log (`quietMs`); null when nothing did. */
   #quietIn(domain: string): number | null {
     if (this.#settledPast(domain) <= 0) return null
-    const { finalCount: count } = this.session.finality(domain), now = this.#clock()
-    let since = this.#settledSince.get(domain)
-    if (since?.count !== count) this.#settledSince.set(domain, since = { count, atMs: now })
+    const now = this.#clock(), count = [AUTHORITY_DOMAIN, ...this.session.domains.map(d => d.domain)].reduce((sum, d) => sum + this.session.finality(d).finalCount, 0)
+    if (this.#settledSince.count !== count) this.#settledSince = { count, atMs: now }
     if (this.#newReader) return 0
     // The others only when those before them did not
     const turn = this.members().filter(m => m.capabilities.includes('admin')).map(m => m.principalHex).sort().indexOf(this.publicKeyHex)
-    return Math.max(0, since.atMs + this.#checkpointQuietMs * (1 + Math.min(Math.max(turn, 0), CHECKPOINT_TURNS - 1)) - now)
+    return Math.max(0, this.#settledSince.atMs + this.#checkpointQuietMs * (1 + Math.min(Math.max(turn, 0), CHECKPOINT_TURNS - 1)) - now)
   }
 
   /** Somebody new will read the log: they start from what is published by then. */
@@ -5359,7 +5358,7 @@ export class LogApplicationSession {
     try {
       if (this.#withdrawn(domain) <= (this.#checkpointedWithdrawn.get(domain) ?? this.session.checkpointBaseOf(domain)?.withdrawn ?? 0) && await this.#publishedElsewhere(domain)) return
       // Nothing to publish yet: asked again after as long a quiet
-      if ((await this.publishCheckpoint(domain)).length === 0) this.#settledSince.set(domain, { count: tip.finalCount, atMs: this.#clock() })
+      if ((await this.publishCheckpoint(domain)).length === 0) this.#settledSince = { ...this.#settledSince, atMs: this.#clock() }
       this.#checkpointedWithdrawn.set(domain, withdrawn)
       this.checkpointNotes.delete(domain)
     } catch (err) {

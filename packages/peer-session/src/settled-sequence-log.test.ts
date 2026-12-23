@@ -206,10 +206,9 @@ describe('a domain its sequencer orders', () => {
     for (let i = 0; i < 3; i++) await settle(clock, WINDOW + 10, a, q)
     expect(finalTexts(a)).toEqual(['x'])
     await gossip(a, w, q)
-    for (const s of [a, w, q]) {
-      expect(s.factStatus('notes', held)).toBe('refused')
-      expect(live(s)).toEqual(['x'])
-    }
+    // It lies before what the orderer has as final: they compare only what comes after, so it never hears of it
+    expect([a, w, q].map(s => s.factStatus('notes', held))).toEqual(['refused', 'refused', 'unknown'])
+    for (const s of [a, w, q]) expect(live(s)).toEqual(['x'])
   }, 120_000)
 
   it('decides a fact dated at the very edge of the window the last batch left: no later batch can take it, one refuses it', async () => {

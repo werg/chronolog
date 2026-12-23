@@ -575,14 +575,13 @@ function companionOf(session: LogSessionAuthoringAccess, write: UnsignedFact, in
   }
 }
 
-/** Sign a write of this device again (`LogSession.#writeAgain`): its new outbox items, the write first, then its previews' companion. `before`: its item so far. */
-export function signAgain(session: LogSessionAuthoringAccess, domain: string, write: UnsignedFact, previews: readonly PreviewAttachment[], before?: PendingOutboxItem): PendingOutboxItem[] {
-  const view = before?.authoredView ?? session.activeNotificationView ?? undefined
+/** Sign a write of this device again (`LogSession.#writeAgain`): its new outbox items, the write first, then its previews' companion. */
+export function signAgain(session: LogSessionAuthoringAccess, domain: string, write: UnsignedFact, previews: readonly PreviewAttachment[]): PendingOutboxItem[] {
   const sign = (unsigned: UnsignedFact, extra: readonly string[]): PendingOutboxItem => {
     const content = declarations(session, unsigned, extra)
     // As every replica reads it: decoded from its canonical bytes
     const fact = decodeSignedFact(encodeSignedFact(signFact(content.length > 0 ? { ...unsigned, content } : unsigned, session.identity.signingSeed)))
-    return { domain, fact, factId: computeFactId(fact), ...(write.epoch !== undefined ? { authoredEpoch: write.epoch } : {}), ...(view !== undefined ? { authoredView: view } : {}) }
+    return { domain, fact, factId: computeFactId(fact), ...(write.epoch !== undefined ? { authoredEpoch: write.epoch } : {}) }
   }
   const { content, ...bare } = write
   const signed = sign(bare, content ?? [])
