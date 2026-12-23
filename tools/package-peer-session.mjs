@@ -243,6 +243,25 @@ for (const entry of ['index', 'browser', 'worker', 'log-service', 'webrtc']) {
   inspect(outputName(entryOut[0]));
 }
 
+// What runs processes and the standard programs' texts load with their first use, and who only reads a
+// log's rules gets no session (docs/PERFORMANCE.md, "What a page loads").
+const processes = /^packages\/materializer\/src\/(?:wasi-proc|derivation-(?:table|job)\.ts|wasm-continuation|std\/text\/)/u;
+for (const [entry, later] of Object.entries({
+  index: processes, worker: processes, 'log-service': processes, effects: processes,
+  rules: /^packages\/(?:peer-session\/src\/log-(?:session|application|service-runtime)\.ts|materializer\/src\/(?:quickjs|wasi))/u,
+})) {
+  const visited = new Set();
+  const inspect = path => {
+    if (visited.has(path)) return;
+    visited.add(path);
+    const mod = runtimeModules[path];
+    assert(mod, `Missing emitted module: ${path}`);
+    for (const input of mod.inputs) assert(!later.test(input), `Entry ${entry} loads at once what it needs later: ${input}`);
+    for (const dependency of mod.imports) if (!dependency.external && dependency.kind !== 'dynamic-import') inspect(dependency.path);
+  };
+  inspect(outputName(Object.entries(allOutputs).find(([, value]) => value.entryPoint === relative(root, entries[entry]).replaceAll('\\', '/'))[0]));
+}
+
 // One ML-DSA-65 module for every entry (shared chunks): a copy per entry would mean a page and its
 // Worker hold several wasm instances and verification memos, and a workerd host installs only one
 const mldsaCopies = Object.entries(runtimeModules)

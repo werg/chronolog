@@ -3830,11 +3830,11 @@ export class LogService {
     const mine: string[] = [], others = new Set<string>()
     for (const { key, value } of await this.#scan('content/')) {
       const [, hash, holder] = key.split('/') as [string, string, string]
-      if (holder === logId) mine.push(hash)
-      else if (decodeRecord<ContentMark>(value)[0] !== ContentState.NONE) others.add(hash)
+      const held = decodeRecord<ContentMark>(value)[0] !== ContentState.NONE
+      if (holder === logId) this.#del(key)
+      if (held) { if (holder === logId) mine.push(hash); else others.add(hash) }
     }
     for (const hash of mine) {
-      this.#del(LogStoreKeys.content(logId, hash))
       if (others.has(hash)) shared++
       else { this.#del(`cas/pub/${hash}`); deleted++ }
     }

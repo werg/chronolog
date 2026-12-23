@@ -13,6 +13,7 @@ import type { DomainLogGenesis, JointEntry } from './log-session-types.js'
 const DAY = 86_400_000
 /** The least history a log may ask its service to keep. */
 const MIN_ENTRIES = 1_000
+const DAY_MS = 86_400_000
 
 function sqlStore(): BytesStore {
   const db = new DatabaseSync(':memory:')
@@ -50,7 +51,7 @@ async function setup(store: BytesStore, logs = 1) {
   const naming = (roots: readonly Node[], logId = ids[0]!, signer: LogPrincipalIdentity = owner): SignedFact => {
     clock.ms++
     return signFact({ v: 1, author: signer.publicKey, authorTime: clock.ms, target: { kind: 'log', logId }, label: 'public',
-      parts: [{ kind: 'command', topic: 'book', command: 'add', input: { n: serial++ } }], content: roots.map(r => r.hash).sort() }, signer.signingSeed)
+      parts: [{ kind: 'command', topic: 'book', command: 'add', input: { n: serial++ } }], ...(roots.length > 0 ? { content: roots.map(r => r.hash).sort() } : {}) }, signer.signingSeed)
   }
   const write = async (roots: readonly Node[], logId = ids[0]!) => {
     const publicFact = naming(roots, logId)
@@ -338,12 +339,13 @@ it('a withdrawal takes no content of entries whose bodies the history let go', a
     await publishCheckpointClaim(t.host, logId, { domain: 'app', throughMs: t.clock.ms, stateRoot: bundle.hash, signer: t.owner,
       bundle: { refs: [bundle.hash], roots: [bundle.hash] }, content: content.map(n => n.hash) })
   }
-  await authority({ relation: 'history_retention', retention: { keep: 'auto', minEntries: MIN_ENTRIES, minAgeMs: 0 } })
+  await authority({ relation: 'history_retention', retention: { keep: 'auto', minEntries: MIN_ENTRIES, minAgeMs: DAY_MS } })
   const [mine, theirs] = [node(), node()] as const
   await t.host.putContent(t.put([mine, theirs], [mine, theirs]))
   const entry = await t.write([mine])
   await t.write([theirs])
   for (let i = 0; i < MIN_ENTRIES; i++) await t.write([])
+  t.clock.ms += 2 * DAY_MS
   await publish([mine, theirs])
   await publish([mine, theirs])
   await publish([mine, theirs])

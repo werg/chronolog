@@ -464,9 +464,9 @@ describe('object-bytes-store', () => {
       expect(sweeps.length).toBeLessThanOrEqual(3)
     }
     const stored = [...mem.objects.values()].map(o => Buffer.from(o.bytes).toString())
-    const found = new Set(stored.flatMap(text => [...text.matchAll(/"data":"([^"]+)"/g)].map(m => Number(Buffer.from(m[1]!, 'base64').toString().slice(7, 12)))))
+    const found = new Set(stored.flatMap(text => [...text.matchAll(/secret-(\d{5})!/g)].map(m => Number(m[1]))))
     expect([...found].sort((a, b) => a - b)).toEqual([...live].sort((a, b) => a - b))
-    const rows = [...live].reduce((sum, i) => sum + secret(i).length * 4 / 3 + 60, 0)
+    const rows = [...live].reduce((sum, i) => sum + secret(i).length + 60, 0)
     expect(stored.reduce((sum, text) => sum + text.length, 0)).toBeLessThan(1.5 * rows)
     expect((await (await open(mem.process(), prefix)).store.keys!('c/')).length).toBe(live.size)
   }, 60_000)
