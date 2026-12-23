@@ -33,7 +33,7 @@ import { readStatement } from './authority-relations.js'
 import { contentOf } from './log-programs.js'
 import { commandTopics } from './log-session-derivations.js'
 import { GENESIS_POSITION } from './domain-records.js'
-import { entryHolds, entryRow, keysById, outerEntry, signerKeys, signersOf as entrySigners, votedOn, votesDomain, votesRecord, type OuterEntry } from './entry-log.js'
+import { entryHolds, entryRow, keysById, outerEntry, signerKeys, signersIn, signersOf as entrySigners, votedOn, votesDomain, votesRecord, type OuterEntry } from './entry-log.js'
 import { LISTED_AT_ONCE, signVote, type OwnVote } from './own-votes.js'
 import { domainFinalityAt, registryAt } from './datalog-authority.js'
 import { inCircle } from './circles.js'
@@ -295,7 +295,7 @@ export interface LogServiceOptions {
   readonly origins?: readonly string[] | ((origin: string) => boolean)
   /**
    * Accounts this service no longer serves on a log (say, an agent whose grant was revoked):
-   * requests signed by their devices and writes they author are refused at once
+   * requests signed by their devices and entries they sign, changes of the authority and votes included, are refused at once
    * (`PRINCIPAL_SUSPENDED`), before an administrator removes them on the log itself.
    */
   readonly suspendedAccount?: (logId: string, accountId: string) => boolean
@@ -495,6 +495,7 @@ const isStub = (spec: DomainRecord, { domain, label, id, copy, at }: StoredLogEn
 const SIGNATURE_WRONG = 'The entry\'s signatures do not hold for the keys given with it'
 /** What an entry of somebody who has not joined may say beside its commands. */
 const GUEST_NOTES: ReadonlySet<string> = new Set(['credential', 'guest_name', 'preview', 'claim'])
+const suspended = (id: PrincipalId) => ({ ok: false, code: 'PRINCIPAL_SUSPENDED', reason: `Principal ${id.slice(0, 12)} is suspended on this service` } as const)
 const STRANGER = Object.freeze({ ok: false, code: 'UNAUTHORIZED', reason: 'not on this log' } as const)
 /** Undoes a joint write (`submitTogether`): the entry refused, and why. */
 class JointRefusal extends Error {
@@ -1102,11 +1103,21 @@ export class LogService {
     return { ok: true, signerHex }
   }
 
-  /** Whether the host suspended the account `principalHex` acts for on this log. */
-  #isSuspended(log: HostLogState, principalHex: PrincipalId): boolean {
+  /** Whether the host suspended the account `principalHex` acts for on this log, by `authority`. */
+  #isSuspended(log: HostLogState, principalHex: PrincipalId, { accounts }: Pick<AuthorityRegisters, 'accounts'> = log.authority): boolean {
     if (this.#suspendedAccount === null) return false
-    const account = log.authority.accounts.get(principalHex)
+    const account = accounts.get(principalHex)
     return account !== undefined && this.#suspendedAccount(log.genesis.logId, account)
+  }
+
+  /**
+   * Why nothing signed like this is taken, or null: a signature is wrong, or somebody who signed acts for an account the host
+   * suspended. Every entry comes through here, votes and those of the authority included, as every request comes through `#takeRequest`.
+   */
+  #refusedSigners(log: HostLogState, { outer, said, holds }: ReadEntry): { readonly ok: false; readonly code: 'INVALID_SIGNATURE' | 'PRINCIPAL_SUSPENDED'; readonly reason: string } | null {
+    if (!holds()) return { ok: false, code: 'INVALID_SIGNATURE', reason: SIGNATURE_WRONG }
+    const by = (said === null ? [outer.entry.head.by] : signersIn(said)).map(id => bytesToHex(id) as PrincipalId).find(id => this.#isSuspended(log, id))
+    return by === undefined ? null : suspended(by)
   }
 
   /** Why a request issued then is refused: too old or too new by this clock, whose time it is told, or, where it counts `once`, here before. */
@@ -1793,7 +1804,8 @@ export class LogService {
     if (await this.#storedCopy(logId, AUTHORITY_DOMAIN, factId) !== null) {
       return { ok: false, code: 'DUPLICATE_FACT', reason: 'this entry of the authority is already held' }
     }
-    if (!checked.holds()) return { ok: false, code: 'INVALID_SIGNATURE', reason: SIGNATURE_WRONG }
+    const refused = this.#refusedSigners(log, checked)
+    if (refused !== null) return refused
     // A binding declares its module, imports, config and initial state: folds read them from here
     const absent = await this.#absentContent(logId, contentOf(row))
     if (absent !== null) {
@@ -1822,6 +1834,8 @@ export class LogService {
     await prepareAuthorityHooks({ entries: [said], registers: prior })
     const res = applyAuthorityEntry(genesis, prior, evaluateAuthority(genesis, prior), said, authorTime)
     if (!res.ok) return res
+    // A key that comes to the log for such an account
+    if (this.#isSuspended(log, said.by, res.registers)) return suspended(said.by)
     // Chunk-aware host ingress coalescing for idempotent `import` / `track_activate` relays (§5.6).
     if (said.says.length === 1) {
       const decoded = readStatement(said.says[0]!.relation, said.says[0]!.value), authorHex = said.by
@@ -2419,8 +2433,7 @@ export class LogService {
    * to, is for the replicas.
    */
   async #admitEntry(log: HostLogState, spec: DomainRecord | undefined, on: string | null, given: GivenEntry, batch: Map<string, PendingEntry>, own: OuterEntry[], evaluations: Map<number, AuthorityRegisters>): Promise<SubmitEntryResult | PendingEntry> {
-    const refuse = (code: 'ENTRY_INVALID' | 'INVALID_SIGNATURE' | 'UNAUTHORIZED' | 'PRINCIPAL_SUSPENDED' | 'BEFORE_GENESIS' | FamilyRefusal, reason: string): SubmitEntryResult => ({ ok: false, code, reason })
-    const suspended = (id: PrincipalId) => refuse('PRINCIPAL_SUSPENDED', `Principal ${id.slice(0, 12)} is suspended on this service`)
+    const refuse = (code: 'ENTRY_INVALID' | 'INVALID_SIGNATURE' | 'UNAUTHORIZED' | 'BEFORE_GENESIS' | FamilyRefusal, reason: string): SubmitEntryResult => ({ ok: false, code, reason })
     const read = spec === undefined ? { ok: false, code: 'UNKNOWN_DOMAIN', reason: `Domain ${on === null ? '' : 'of the votes on '}${on ?? ''} not found` } as const : this.#readGiven(log, spec, given)
     if ('ok' in read) return await this.#tells(log, on, given) ? read : STRANGER
     const { row, outer, said, keys } = read, { genesis } = log, { logId, createdAtMs } = genesis, { domain, label } = row
@@ -2436,7 +2449,8 @@ export class LogService {
     if (held !== null) return { ok: true, entry: receiptOf(held) }
 
     if (!await this.#tells(log, on, given)) return STRANGER
-    if (!read.holds()) return refuse('INVALID_SIGNATURE', SIGNATURE_WRONG)
+    const signedBy = this.#refusedSigners(log, read)
+    if (signedBy !== null) return signedBy
     // What a vote says is for those who count: also one that says nothing has its place in its voter's chain
     if (on === null && said !== null) {
       const other = familyAdmission(said, genesis)
@@ -2472,7 +2486,6 @@ export class LogService {
     // Either way its execution claims need `decide`.
     let guest: { readonly account: string | null } | undefined
     if (on !== null) {
-      if (this.#isSuspended(log, by)) return suspended(by)
       if (!await this.#mayVote(log, on, by)) return refuse('UNAUTHORIZED', `Principal ${by.slice(0, 12)} signs nothing for ${on}`)
     } else if (!hidden) {
       // One that takes another over: its importer writes as a member. The command's author is judged as if it
@@ -2480,7 +2493,6 @@ export class LogService {
       const taken = said === null || said.takes === null ? null : writingOf(said), writers = [{ by, entry: said }, ...taken === null ? [] : [{ by: taken.by, entry: taken }]]
       const registers = await this.#registersAt(log, row.at, evaluations)
       for (const writer of writers) {
-        if (this.#isSuspended(log, writer.by)) return suspended(writer.by)
         if (isJoined(registers, writer.by) && this.#allowsIn(log, registers, writer.by, 'write', logId)) continue
         const standing = writer.entry !== null ? await this.#guestOf(log, registers, domain, writer.entry) : undefined
         if (standing === undefined) return refuse('UNAUTHORIZED', `Principal ${writer.by.slice(0, 12)} lacks write capability`)

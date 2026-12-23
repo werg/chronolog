@@ -40,7 +40,8 @@ import {
   signHostRequest,
   type LogServiceHost,
 } from './log-service.js'
-import { rootSaidBy } from './votes.fixture.js'
+import { rootSaidBy, signedVote } from './votes.fixture.js'
+import { votesDomain } from './entry-log.js'
 
 const notes: DomainProgram = {
   hash: 'd'.repeat(64),
@@ -1053,6 +1054,42 @@ describe('hosted log service', () => {
     suspended.delete('agent:a1')
     await expect(pull()).resolves.toBeDefined()
     expect(await host.service.canReadLog(genesis.logId, owner.id)).toBe(true)
+  })
+
+  it.each(['in process', 'over HTTP'])('takes nothing a suspended account signs, whichever way it comes: %s', async way => {
+    const suspended = new Set<string>(), at = Date.now(), [owner, phone, other, laptop] = [createLogIdentity(), createLogIdentity(), createLogIdentity(), createLogIdentity()]
+    const host = openLogServiceHost({ origins: [HERE], identity: createLogIdentity(), store: new MemoryBytesStore(), suspendedAccount: (_logId, accountId) => suspended.has(accountId) })
+    const { logId } = await createLog(host, {
+      creator: owner, creatorAccountId: 'acct:owner', createdAtMs: at - 1_000, trustedIssuers: [host.info().voterKeyHex],
+      domains: [{ domain: 'feed', isDefaultDomain: true, topics: ['feed'], privacy: { content: { group: 'e'.repeat(64) } } }], initialGroups: [groupEpoch('e'.repeat(64), generateEpochKey())],
+      initialAuthority: admitAs(phone.publicKeyHex, 'admin', 'agent:a1'),
+    })
+    const service: LogServiceApi = way === 'in process' ? host.service : overHttp(host).client
+    let n = 0
+    const change = (signer = phone) => createAuthorityEntry({ logId, author: signer, authorTimeMs: at + n++, assertions: admitAs(createLogIdentity().publicKeyHex, 'writer') })
+    const vote = async (signer = phone) => signedVote(signer, { logId, domain: 'authority', at: at + n++ })
+    const attestation = host.service.issueJoinAttestation(logId, { deviceHex: laptop.publicKeyHex, accountId: 'agent:a1', issuedAtMs: at })
+    const join = () => createAuthorityEntry({ logId, author: laptop, authorTimeMs: Date.now(), assertions: [{ relation: 'join', accountId: 'agent:a1', ...attestation }] })
+    suspended.add('agent:a1')
+    const refused = { ok: false, code: 'PRINCIPAL_SUSPENDED' }
+    expect(await service.submitAuthorityEntry(logId, change())).toMatchObject(refused)
+    expect(await service.selfAdmit(logId, { join: change() })).toMatchObject(refused)
+    expect(await service.submitTogether(logId, { entries: [{ domain: 'authority', ...change(owner) }, { domain: 'authority', ...change() }] })).toMatchObject({ ok: false, index: 1, refusal: refused })
+    expect(await service.submitEntries(logId, { domain: votesDomain('authority'), items: [await vote()] })).toMatchObject([refused])
+    // A new device of theirs
+    expect(await service.selfAdmit(logId, { join: join() })).toMatchObject(refused)
+    expect(await host.service.canReadLog(logId, phone.id)).toBe(false)
+    // Whoever doesn't read the log hears nothing of it
+    const stranger = await service.submitAuthorityEntry(logId, change(other)) as { ok: false; code: string; reason: string }
+    expect(stranger).toEqual({ ok: false, code: stranger.code, reason: stranger.code })
+    expect(JSON.stringify(await service.submitAuthorityEntry(logId, change()))).not.toMatch(/agent:a1|standing/u)
+    expect((await service.pullAfter(logId, 'authority', '', { reader: signHostRequest({ to: service.address, action: 'read', logId, body: null, issuedAtMs: Date.now(), signer: owner }) })).entries.filter(e => said(e.entry!).by === phone.id)).toEqual([])
+    // Others go on, and so does this one once the host serves it again
+    expect(await service.submitAuthorityEntry(logId, change(owner))).toMatchObject({ ok: true })
+    suspended.clear()
+    expect(await service.submitAuthorityEntry(logId, change())).toMatchObject({ ok: true })
+    expect(await service.submitEntries(logId, { domain: votesDomain('authority'), items: [await vote()] })).toMatchObject([{ ok: true }])
+    expect(await service.selfAdmit(logId, { join: join() })).toMatchObject({ ok: true })
   })
 
   it('answers a retry of a fact it holds with that entry, though the author was suspended since', async () => {
