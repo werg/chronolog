@@ -32,12 +32,15 @@ import {
 } from '@chronolog/materializer'
 import type { WorkerReducerHost } from '@chronolog/materializer/reducer-host'
 import { DerivationTable } from '@chronolog/materializer/derivation-table'
-import { COMPUTE_PRIORITIES, DEFAULT_COST_SCHEDULE, FoldInterruptedError, JetRegistry, ProgramRejectedError, SovereignFuelMeter, type ComputePriority } from '@chronolog/kernel'
+import { COMPUTE_PRIORITIES, DEFAULT_COST_SCHEDULE, FoldInterruptedError, JetRegistry, ProgramRejectedError, registerTopicMirror, SovereignFuelMeter, TopicPage, type ComputePriority } from '@chronolog/kernel'
 import { ContentAddressedStore, MemoryBytesStore, MerklePageFile, putBlobDag, putPackageDag, type ChronologBuiltinName } from '@chronolog/records'
 import {
   clearPureWasiProcV3Memo, putWasiProcV3Descriptor, WASI_PROC_V3_DESCRIPTOR_FORMAT, WASI_PROC_V3_PROFILE,
 } from '../../materializer/src/wasi-proc-v3.js'
 import { putWasiProcessDescriptor, WASI_PROCESS_DESCRIPTOR_FORMAT, WASI_PROCESS_PROFILE } from '../../materializer/src/wasi-process-derivation.js'
+import { createSqliteCasDriver } from '../../sqlite-cas/src/driver.js'
+import { wat } from '../../materializer/src/wasi-proc-v3-test-fixture.js'
+import { topicDigest } from '../../kernel/src/topic-state.js'
 import { buildInvocationWasiProcWasm } from '../../materializer/src/wasi-process-test-fixture.js'
 import { wasiLogQueryWasm, wasiSpinWasm } from './wasi-spin-fixture.js'
 import { registerIdleMachineJet, registerSpinJet } from './worker-jets-fixture.js'
@@ -115,6 +118,31 @@ export default {
   },
   query(state) { return state; },
 };`
+/** Reads another topic in every way SQL and queries offer; `careful` catches what that throws. */
+const ASKER = `import { openDb } from 'chronolog:sqlite';
+const ways = {
+  query: ctx => ctx.query('files', null),
+  sqlTopic: () => openDb(null).query("SELECT chronolog_topic('files')").rows[0][0],
+  sqlQuery: () => openDb(null).query("SELECT chronolog_topic_query('files', 'null')").rows[0][0],
+  sqlTable: () => openDb(null).query("SELECT state_json FROM chronolog_topics WHERE topic = 'files'").rows[0][0],
+};
+export default {
+  reduce(state, tx, ctx) {
+    if (!tx.payload.careful) return { ok: true, state: ways[tx.payload.way](ctx) };
+    try { return { ok: true, state: ways[tx.payload.way](ctx) }; } catch (e) { return { ok: true, state: { caught: String(e && e.message) } }; }
+  },
+};`
+/** A pure WASM reducer: gets every topic with its input and answers the same whatever they hold. */
+const PURE_WASM = `(module (memory (export "memory") 2 2) (data (i32.const 16) "{\\"ok\\":true,\\"state\\":42}")
+  (func (export "alloc") (param i32) (result i32) (i32.const 1024))
+  (func (export "reduce") (param i32 i32) (result i64) (i64.const ${(16n << 32n) | 22n})))`
+/** Reads another topic, and catches what that throws when asked to. */
+const READER = `export default {
+  reduce(state, tx, ctx) {
+    if (!tx.payload.careful) return { ok: true, state: { entry: ctx.topic('files')[tx.payload.path] } };
+    try { return { ok: true, state: { entry: ctx.topic('files')[tx.payload.path] } }; } catch (e) { return { ok: true, state: { caught: String(e && e.message) } }; }
+  },
+};`
 /** Holds its worker until the gate opens: a host read the session answers late. */
 const GATE = `export default { reduce(state, tx, ctx) { ctx.importLocalView('gate', 'gate', 'open'); return { ok: true, state: 1 }; } };`
 
@@ -147,6 +175,12 @@ async function programSetup() {
     wasi: bind('wasi', await pkg('test/wasi', WASI_DERIVER, ['chronolog:derive']), { derive: { descriptors: [wasiV3, wasiProcess] } }),
     counter: bind('counter', await pkg('test/counter', COUNTER, [])),
     viewer: bind('viewer', await pkg('test/viewer', VIEWER, [])),
+    reader: bind('reader', await pkg('test/reader', READER, [])),
+    asker: bind('asker', await pkg('test/asker', ASKER, ['chronolog:sqlite'])),
+    pureWasm: bind('pureWasm', (await putPackageDag(cas, {
+      name: 'test/pure', version: '1.0.0', runtime: 'wasm-pure', files: { 'main.wasm': wat(PURE_WASM) },
+      wasm: { entry: 'main.wasm', abi: 'chronolog-wasm/v1' }, builtins: [],
+    }, 'public')).ref),
     deriver: bind('calc', await pkg('test/calc', DERIVER, ['chronolog:derive']), { derive: { descriptors: [descriptor] } }),
     gate: bind('gate', await pkg('test/gate', GATE, [])),
   }
@@ -161,8 +195,23 @@ interface FoldCase {
   readonly state?: unknown
   readonly topics?: Record<string, unknown>
   readonly localView?: (domain: string, view: string, key: string) => unknown
+  /** Topics whose state is loaded when it is first read. */
+  readonly paged?: () => Readonly<Record<string, TopicPage>>
   readonly derive?: (s: Setup, sandbox: ReducerSandbox) => DeriveHost
 }
+
+/** The topics a case may read, as a fold hands them over: a page is asked for its state only when read. */
+function readable(c: Pick<FoldCase, 'topics' | 'paged'>): Record<string, JsonValue> {
+  const topics: Record<string, JsonValue> = { ...c.topics as Record<string, JsonValue> }
+  for (const [name, page] of Object.entries(c.paged?.() ?? {})) {
+    Object.defineProperty(topics, name, { enumerable: true, get: () => page.read() as JsonValue })
+    registerTopicMirror(topics, name, page)
+  }
+  return topics
+}
+
+/** A topic state that is loaded when it is first read. */
+const paged = (value: JsonValue, load: () => Promise<JsonValue> = () => Promise.resolve(value)): TopicPage => new TopicPage(topicDigest(value), load)
 
 /** Fold one fact's command through a program on `sandbox`, as `log-programs.ts` does: outcome, meter and usage. */
 async function foldOn(s: Setup, sandbox: ReducerSandbox, c: FoldCase) {
@@ -171,9 +220,10 @@ async function foldOn(s: Setup, sandbox: ReducerSandbox, c: FoldCase) {
   const programs = new ModulePrograms({ logId: LOG_ID, cas: s.cas, sandbox, ...(derive === undefined ? {} : { deriveHost: () => derive }) })
   const program = programs.forBinding(c.binding(s))
   const meter = new SovereignFuelMeter({ budget: 200_000_000, schedule: DEFAULT_COST_SCHEDULE })
+  const topics = readable(c)
   const ctx = {
     label: 'public', domain: 'app', topic: c.binding(s).topic, settled: true, meter,
-    beforeWork: () => undefined, resultOf: () => undefined, readableTopics: () => c.topics ?? {},
+    beforeWork: () => undefined, resultOf: () => undefined, readableTopics: () => topics,
     topicPrograms: () => new Map<string, string>(),
     authorityGrants: () => undefined,
     foldHeads: () => undefined,
@@ -197,6 +247,9 @@ function wasiTable(s: Setup, sandbox: ReducerSandbox): DeriveHost {
 
 const VFS: Record<string, JsonValue> = { '/etc/motd': [['/etc/motd', 'ino-7', 'sha256-abc']] }
 
+const FILES: Record<string, JsonValue> = { '/etc/motd': ['ino-7', 'sha256-abc'] }
+const unreadable = (): TopicPage => paged(FILES, () => Promise.reject(new Error('NOT_NOW')))
+
 const CASES: Readonly<Record<string, FoldCase>> = {
   'plain write': { binding: s => s.counter, payload: { by: 5 }, state: { n: 2 } },
   'derive-enabled binding': {
@@ -211,6 +264,18 @@ const CASES: Readonly<Record<string, FoldCase>> = {
     binding: s => s.viewer, payload: { path: '/nope' },
     localView: (domain, view, key) => domain === 'vfs' && view === 'dentry' ? VFS[key] : undefined,
   },
+  'a topic not loaded yet': { binding: s => s.reader, payload: { path: '/etc/motd' }, paged: () => ({ files: paged(FILES) }) },
+  'a topic that cannot be loaded': { binding: s => s.reader, payload: { path: '/etc/motd' }, paged: () => ({ files: unreadable() }) },
+  'a topic that cannot be loaded, and a program that catches': {
+    binding: s => s.reader, payload: { path: '/etc/motd', careful: true }, paged: () => ({ files: unreadable() }),
+  },
+  ...Object.fromEntries(['query', 'sqlTopic', 'sqlQuery', 'sqlTable'].flatMap(way => [
+    [`${way}: a topic not loaded yet`, { binding: (s: Setup) => s.asker, payload: { way }, paged: () => ({ files: paged(FILES) }) }],
+    ...[false, true].map(careful => [`${way}: a topic that cannot be loaded${careful ? ', caught' : ''}`,
+      { binding: (s: Setup) => s.asker, payload: { way, careful }, paged: () => ({ files: unreadable() }) }] as const),
+  ])),
+  'WASM: a topic not loaded yet': { binding: s => s.pureWasm, payload: {}, paged: () => ({ files: paged(FILES) }) },
+  'WASM: a topic that cannot be loaded': { binding: s => s.pureWasm, payload: {}, paged: () => ({ files: unreadable() }) },
   'refused: durable importLocalView': {
     binding: s => s.viewer, payload: { path: '/etc/motd', strict: true },
     localView: () => { throw new ProgramRejectedError('LOCAL_VIEW_IN_DURABLE_REDUCE', 'ctx.importLocalView is for ephemeral topics only') },
@@ -295,10 +360,10 @@ async function foldAlike(s: Setup, c: FoldCase, inProcess: ReducerSandbox, sandb
 describe('page-log programs fold alike in process, on a reducer worker and on a spill worker', () => {
   it('outcome, state and fuel agree for writes, derivations, local-view reads and their refusals', async () => {
     const s = await programSetup()
-    const inProcess = new QuickJsSandbox()
+    const inProcess = new QuickJsSandbox({ sqliteDriver: await createSqliteCasDriver() })
     sandboxes.push(inProcess)
     const host = await readyWorkerHost()
-    const onWorker = host.sandbox({})
+    const onWorker = host.sandbox({ sqliteDriver: await createSqliteCasDriver() })
     sandboxes.push(onWorker)
 
     const results: Record<string, unknown> = {}
@@ -327,6 +392,13 @@ describe('page-log programs fold alike in process, on a reducer worker and on a 
     expect(results['derive-enabled binding']).toMatchObject({ outcome: { state: { out: { sum: 42 }, k: 1 } } })
     expect(results['ephemeral local-view read']).toMatchObject({ outcome: { state: { seen: [{ path: '/etc/motd', entry: VFS['/etc/motd'], caught: null }] } } })
     expect(results['ephemeral local-view miss']).toMatchObject({ outcome: { state: { seen: [{ path: '/nope', entry: null, caught: null }] } } })
+    expect(results['a topic not loaded yet']).toMatchObject({ outcome: { state: { entry: FILES['/etc/motd'] } } })
+    expect(results['WASM: a topic not loaded yet']).toMatchObject({ outcome: { state: 42 } })
+    expect(results['query: a topic not loaded yet']).toMatchObject({ outcome: { state: FILES } })
+    for (const way of ['sqlTopic', 'sqlQuery', 'sqlTable']) expect(results[`${way}: a topic not loaded yet`], way).toMatchObject({ outcome: { state: JSON.stringify(FILES) } })
+    for (const name of Object.keys(CASES).filter(n => n.includes('cannot be loaded'))) {
+      expect(results[name], name).toMatchObject({ outcome: { error: 'thrown', message: 'NOT_NOW' } })
+    }
     expect(results['refused: durable importLocalView']).toMatchObject({ outcome: { error: 'rejected', message: expect.stringContaining('LOCAL_VIEW_IN_DURABLE_REDUCE') } })
     expect(results['refused: a derivation this device cannot run']).toMatchObject({ outcome: { error: 'interrupted', name: 'FoldInterruptedError' } })
     expect(results['wasi-proc-v3 derivation']).toMatchObject({ outcome: { state: { out: { exitCode: 0, stdout: 'hello from wasi' } } } })
@@ -343,12 +415,12 @@ describe('page-log programs fold alike in process, on a reducer worker and on a 
   // the session answers. A local-view read, a refused one and a derivation check those proxies here.
   it('the in-process endpoint (a host without workers) folds alike too: a host read waits for the session and the guest never catches it pending, a session refusal rethrows, a derivation\'s answer comes back', async () => {
     const s = await programSetup()
-    const inProcess = new QuickJsSandbox()
+    const inProcess = new QuickJsSandbox({ sqliteDriver: await createSqliteCasDriver() })
     sandboxes.push(inProcess)
     const { createWorkerReducerHost } = await import('@chronolog/materializer/reducer-host')
     const host = createWorkerReducerHost()
     hosts.push(host)
-    const sandbox = host.sandbox({})
+    const sandbox = host.sandbox({ sqliteDriver: await createSqliteCasDriver() })
     sandboxes.push(sandbox)
     for (const [name, c] of Object.entries(CASES)) await foldAlike(s, c, inProcess, sandbox, name)
     expect(host.poolStats()).toMatchObject({ spawned: 0, workerCalls: 0 })
@@ -357,7 +429,7 @@ describe('page-log programs fold alike in process, on a reducer worker and on a 
 
   it('where the pool runs a call never changes it: each priority, waiting at the cap, and own work run in process beside a long one', async () => {
     const s = await programSetup()
-    const inProcess = new QuickJsSandbox()
+    const inProcess = new QuickJsSandbox({ sqliteDriver: await createSqliteCasDriver() })
     sandboxes.push(inProcess)
     /** `sandbox` with every call it makes (and the derivations it runs) under `priority`. */
     const under = (sandbox: ReducerSandbox, priority: ComputePriority): ReducerSandbox => new Proxy(sandbox, {
@@ -369,7 +441,7 @@ describe('page-log programs fold alike in process, on a reducer worker and on a 
     })
     const host = createSourceReducerHost({ maxWorkers: 1, spareAfterMs: 0 })
     hosts.push(host)
-    const sandbox = host.sandbox({})
+    const sandbox = host.sandbox({ sqliteDriver: await createSqliteCasDriver() })
     sandboxes.push(sandbox)
     for (let i = 0; i < 3_000 && !host.workersReady && !host.degraded; i++) await new Promise(resolve => setTimeout(resolve, 10))
     expect([host.workersReady, host.degraded]).toEqual([true, false])
@@ -383,7 +455,7 @@ describe('page-log programs fold alike in process, on a reducer worker and on a 
     // process (it never waits behind a long call), backlog work waits at the cap; both fold alike
     const phone = createSourceReducerHost({ maxWorkers: 1, spareAfterMs: 0 })
     hosts.push(phone)
-    const one = phone.sandbox({})
+    const one = phone.sandbox({ sqliteDriver: await createSqliteCasDriver() })
     sandboxes.push(one)
     for (let i = 0; i < 3_000 && !phone.workersReady && !phone.degraded; i++) await new Promise(resolve => setTimeout(resolve, 10))
     let open!: () => void
@@ -433,13 +505,14 @@ describe('page-log programs fold alike in process, on a reducer worker and on a 
     const s = await programSetup()
     const REFUSER = `export default { reduce(state) { return { ok: true, state }; }, query(state, q) { throw new Error('refused ' + q.key); } };`
     const refuser = (await putPackageDag(s.cas, { name: 'test/refuser', version: '1.0.0', runtime: 'esm-quickjs', files: { 'index.mjs': REFUSER }, exports: { '.': 'index.mjs' }, builtins: [] }, 'public')).ref
-    const view: DeriveView = {
-      topics: { kv: { n: 7 }, raw: { b: 1 } },
+    // Two topics still in storage: one is loaded when it is asked for, one cannot be
+    const view = (): DeriveView => ({
+      topics: readable({ topics: { kv: { n: 7 }, raw: { b: 1 } }, paged: () => ({ stored: paged({ c: 3 }), lost: unreadable() }) }),
       topicBindings: { kv: { module: s.counter.module }, refuser: { module: refuser } },
       imports: {},
-    }
+    })
     // A bound topic through its program; an unbound one (its raw state, or none); a query its program refuses
-    const queries: Record<string, [string, string]> = { bound: ['kv', '{}'], unbound: ['raw', '{}'], absent: ['missing', '{}'], refused: ['refuser', '{"key":"x"}'] }
+    const queries: Record<string, [string, string]> = { bound: ['kv', '{}'], unbound: ['raw', '{}'], absent: ['missing', '{}'], refused: ['refuser', '{"key":"x"}'], stored: ['stored', '{}'], lost: ['lost', '{}'] }
     const fns: Record<string, string> = {}
     for (const [name, [topic, query]] of Object.entries(queries)) {
       fns[name] = await putWasiProcV3Descriptor(s.cas, {
@@ -456,8 +529,9 @@ describe('page-log programs fold alike in process, on a reducer worker and on a 
         clearPureWasiProcV3Memo()
         // A job that throws is compared by its error, as `foldOn` compares a fold's
         try {
-          await table.resolve(request, view)
-          out[name] = table.answer(request, view)
+          const v = view()
+          await table.resolve(request, v)
+          out[name] = table.answer(request, v)
         } catch (error) {
           out[name] = { thrown: (error as Error).name, message: (error as Error).message }
         }
@@ -473,17 +547,19 @@ describe('page-log programs fold alike in process, on a reducer worker and on a 
     const before = host.poolStats()
     const runsBefore = wasiRuns()
     expect(await run(onWorker)).toEqual(reference)
-    // Four jobs and the two queries a program answers ran on workers, none in process; each job's program really ran
+    // Six jobs and the two queries a program answers ran on workers, none in process; each job's program really ran
     const runsAfter = wasiRuns()
-    expect([runsAfter.ran - runsBefore.ran, runsAfter.memo - runsBefore.memo]).toEqual([4, 0])
+    expect([runsAfter.ran - runsBefore.ran, runsAfter.memo - runsBefore.memo]).toEqual([6, 0])
     const after = host.poolStats()
-    expect(after.workerCalls - before.workerCalls).toBe(6)
+    expect(after.workerCalls - before.workerCalls).toBe(8)
     expect(after.inProcessCalls).toBe(before.inProcessCalls)
 
     const stdout = (name: string): unknown => JSON.parse((reference[name] as { output: { stdout: string } }).output.stdout)
     expect(stdout('bound')).toEqual({ ok: true, value: { n: 7 } })
     expect(stdout('unbound')).toEqual({ ok: true, value: { b: 1 } })
     expect(stdout('absent')).toEqual({ ok: true, value: null })
+    expect(stdout('stored')).toEqual({ ok: true, value: { c: 3 } })
+    expect(reference['lost']).toMatchObject({ thrown: expect.any(String), message: expect.stringContaining('NOT_NOW') })
     expect(stdout('refused')).toEqual({ ok: false, error: expect.stringContaining('refused x') })
     expect((reference['bound'] as { output: { usage: { wasmOps: number } } }).output.usage.wasmOps).toBeGreaterThan(0)
   }, 120_000)

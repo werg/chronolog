@@ -1,6 +1,6 @@
 import { base64ToBytes, bytesToBase64, perfCount, utf8 } from '@chronolog/canonical'
 import { extractClaimAssertions } from '@chronolog/derivations'
-import { FoldInterruptedError, jetRunsOnWorkers, type ChronologJet, type ComputePriority, type ExecutionProfileId, type JetRegistry, type PendingStep, type SignedFact, type UsageVector } from '@chronolog/kernel'
+import { FoldInterruptedError, loadedTopic, jetRunsOnWorkers, type ChronologJet, type ComputePriority, type ExecutionProfileId, type JetRegistry, type PendingStep, type SignedFact, type UsageVector } from '@chronolog/kernel'
 import { canonicalJson, type JsonValue } from '@chronolog/protocol'
 import { casRef, computeCasHash, contentResourceHashes, parseCasRef, prefetchMerklePages, type CasNode, type CasPartition, type ContentAddressedStore } from '@chronolog/records'
 import { CONTINUATION_PROFILE, readContinuationDescriptor, type ContinuationDescriptor,
@@ -1808,7 +1808,7 @@ export class DerivationTable implements DeriveHost {
         }
         throw new FoldInterruptedError({ reason: 'host-fault', detail: 'PRIVATE_CONTENT_UNAVAILABLE' })
       }
-      const topicState: JsonValue = Object.hasOwn(view.topics, topicName) ? view.topics[topicName]! : null
+      const topicState = Object.hasOwn(view.topics, topicName) ? await loadedTopic(view.topics, topicName) as JsonValue : null
       const binding = view.topicBindings?.[topicName]
       if (binding === undefined) return { value: topicState }
       const res = await this.#options.sandbox.invoke({
