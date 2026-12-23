@@ -8,6 +8,8 @@ upgrading **On-Log** pinned standard modules / deterministic-core versions.
 
 ### Outer shell
 
+- **Known limit.** If this device discards content (another tab, or the content cache making room) that a program's run has just produced on it, and no one else has it yet, the state can name content that is missing. Running the program again brings it back.
+
 ### On-log modules
 
 ## [0.3.6] - 2026-12-23
