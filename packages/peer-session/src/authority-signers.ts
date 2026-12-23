@@ -6,10 +6,11 @@ import {
   areSignerChanges, askSigners, firstSigners, isSignerKey, MAX_SIGNERS, NO_END, saySigners, signerList, signersProblem, USUAL_LIST, USUAL_WAIT_MS,
   type Helpers, type KeyKind, type ProofKind, type SignerChange, type SignerList, type Signers, type SignersOutcome, type SignersRefusal, type SignersState, type SignersWord, type StepName,
 } from '@chronolog/authority'
-import { bytesToHex, principalIdOfKeyHex } from '@chronolog/canonical'
-import { encodeKernelCbor } from '@chronolog/kernel'
-import type { AuthorityRegisters } from './datalog-authority.js'
+import { bytesToHex, hexToBytes, principalIdOfKeyHex } from '@chronolog/canonical'
+import { decodeKernelCbor, encodeKernelCbor } from '@chronolog/kernel'
+import type { AuthorityRegisters, FinalitySegment } from './datalog-authority.js'
 import type { VerifierBinding } from './log-session-types.js'
+import { hasOrder, verifierBindingProblem, whoOrders } from './domain-records.js'
 import { settlementOf } from './log-anchors.js'
 import { isSequencePolicy, sequenceMembers } from './settled-sequence.js'
 
@@ -96,11 +97,49 @@ export function applySigners(log: string, regs: AuthorityRegisters, id: string, 
   return out
 }
 
-/** The ids of all keys that order a domain or did. */
-const orderingIds = (regs: AuthorityRegisters): ReadonlySet<string> =>
-  new Set([...regs.domainFinality.values()].flatMap(segments => segments.flatMap(({ verifier: { policy } }) => (isSequencePolicy(policy) ? sequenceMembers(policy).map(m => signerId(m.key)) : []))))
+const orderersOf = (segments: readonly FinalitySegment[]): string[] =>
+  segments.flatMap(({ verifier: { policy } }) => (isSequencePolicy(policy) ? sequenceMembers(policy).map(m => m.key) : []))
 
-/** The finality of each domain whose orderer `step` changes, or why it can't. Asked after every step, also one that names none. */
-export function ordersAfter(_regs: AuthorityRegisters, orders: Readonly<Record<string, string>>, _step: StepName, _nowMs: number): AuthorityRegisters['domainFinality'] | SignersRefusal {
-  return Object.keys(orders).length === 0 ? new Map() : { code: 'SIGNERS_INVALID', reason: 'no step changes who orders' }
+/** The ids of all keys that order a domain or did. */
+const orderingIds = (regs: AuthorityRegisters): ReadonlySet<string> => new Set([...regs.domainFinality.values()].flatMap(orderersOf).map(signerId))
+
+/** Segments with `segment` appended; a later change from the same position replaces the earlier one. */
+export function withSegment<S extends { readonly from: number }>(segments: readonly S[], segment: S): readonly S[] {
+  return segments.at(-1)?.from === segment.from ? [...segments.slice(0, -1), segment] : [...segments, segment]
+}
+
+/** The finality that stands in a step as canonical bytes, or why it can't. */
+function finalityIn(hex: string): VerifierBinding | string {
+  let value: unknown
+  try { value = decodeKernelCbor(hexToBytes(hex)) } catch { return 'malformed' }
+  return verifierBindingProblem(value) ?? (bytesToHex(encodeKernelCbor(value)) === hex ? value as VerifierBinding : 'not in canonical bytes')
+}
+
+/**
+ * The finality segments of each domain that `step` begins a new one in, or why it can't: those `orders` names, and every other that has
+ * an order. Whoever orders names the log's last step in each batch, so a step that keeps them counts too.
+ */
+export function ordersAfter(regs: AuthorityRegisters, orders: Readonly<Record<string, string>>, step: StepName, nowMs: number): ReadonlyMap<string, readonly FinalitySegment[]> | SignersRefusal {
+  const refuse = (reason: string): SignersRefusal => ({ code: 'SIGNERS_INVALID', reason })
+  const out = new Map<string, readonly FinalitySegment[]>(), from = nowMs + 1
+  const all = [...regs.domainFinality.values()]
+  const ordering = new Set(all.flatMap(segments => orderersOf(segments.slice(-1)))), ordered = new Set(all.flatMap(orderersOf))
+  for (const [domain, hex] of Object.entries(orders)) {
+    const segments = regs.domainFinality.get(domain)
+    if (segments === undefined) return refuse(`no domain ${domain}`)
+    if (regs.isSealed('finality', domain)) return refuse(`the finality of ${domain} is sealed`)
+    const verifier = finalityIn(hex)
+    if (typeof verifier === 'string') return refuse(`the finality of ${domain}: ${verifier}`)
+    if (whoOrders(verifier) === whoOrders(segments.at(-1)!.verifier)) return refuse(`${domain} keeps who orders it: its times and formats change by domain_finality`)
+    const here = new Set(orderersOf(segments)), now = new Set(orderersOf(segments.slice(-1)))
+    // Its old batches would stand beside its new ones, and it was let go for a reason
+    const back = orderersOf([{ from, verifier, step }]).find(key => !now.has(key) && (here.has(key) || (ordered.has(key) && !ordering.has(key))))
+    if (back !== undefined) return refuse(`${back.slice(0, 16)} ordered here before and was replaced`)
+    out.set(domain, withSegment(segments, { from, verifier, step }))
+  }
+  for (const [domain, segments] of regs.domainFinality) {
+    const last = segments.at(-1)!
+    if (!out.has(domain) && hasOrder([last])) out.set(domain, withSegment(segments, { from, verifier: last.verifier, step }))
+  }
+  return out
 }

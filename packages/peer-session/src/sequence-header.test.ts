@@ -1,5 +1,6 @@
 import { readFileSync } from 'node:fs'
 import { bytesToHex } from '@chronolog/canonical'
+import { NO_STEP, type StepName } from '@chronolog/authority'
 import { mldsa65PublicKeyFromSeedSync, signMLDSA65Sync } from '@chronolog/crypto'
 import { describe, expect, it } from 'vitest'
 import { SEQUENCE_PROGRAM } from './finality-sequence.js'
@@ -21,25 +22,26 @@ const vectors = JSON.parse(readFileSync(new URL('../../../test/fixtures/sequence
 const LOG = 'a'.repeat(64), DOMAIN = 'trades'
 const id = (n: number) => n.toString(16).padStart(64, '0')
 const FORMAT = 'test/list/v1'
+const ONE: StepName = { number: 1, hash: id(66) }
 const keys = Array.from({ length: 4 }, (_, i) => {
   const signingSeed = new Uint8Array(32).fill(i + 1)
   return { signingSeed, hex: bytesToHex(mldsa65PublicKeyFromSeedSync(signingSeed)) }
 })
 const solo = sequencerPolicy(keys[0]!.hex), soloApp = sequencerPolicy(keys[0]!.hex, { stateBefore: FORMAT })
 const four = bftPolicy(keys.map(k => k.hex), { stateBefore: FORMAT })
-const batch: SequenceBatch = { height: 3, prev: id(77), atMs: 1000, recovery: 1, authorityMs: 990, programs: id(600), ids: [id(1), id(2)], stateBefore: { format: FORMAT, root: id(500), key: 3, authority: id(700) } }
+const batch: SequenceBatch = { height: 3, prev: id(77), atMs: 1000, step: ONE, authorityMs: 990, programs: id(600), ids: [id(1), id(2)], stateBefore: { format: FORMAT, root: id(500), key: 3, authority: id(700) } }
 const state = batch.stateBefore!
 const { stateBefore: _, ...plain } = batch
 const header = sequenceHeader(batch)
 
 /** Three of the four members' precommits for `digest`. */
-function precommits(digest: string, options: { logId?: string; domain?: string; epoch?: number; height?: number } = {}): Uint8Array {
-  const committee = sequenceCommitteeId(options.logId ?? LOG, options.domain ?? DOMAIN, four, options.epoch ?? 0)
+function precommits(digest: string, options: { logId?: string; domain?: string; epoch?: number; step?: StepName; height?: number } = {}): Uint8Array {
+  const committee = sequenceCommitteeId(options.logId ?? LOG, options.domain ?? DOMAIN, four, options.step ?? ONE, options.epoch ?? 0)
   const message = bftVoteMessage(committee, { type: 'precommit', height: options.height ?? batch.height, round: 0, digest })
   return encodeQuorumProof('bft-qc', [0, 1, 2].map(member => ({ member, signature: signMLDSA65Sync(keys[member]!.signingSeed, message) })))
 }
-const valid = async (h: SequenceHeader, proof: Uint8Array, of: { logId?: string; domain?: string; epoch?: number; recovery?: number; policy?: SequencePolicy } = {}) =>
-  (await checkSequenceHeader({ logId: LOG, domain: DOMAIN, policy: four, epoch: 0, recovery: 1, ...of, header: h, proof })).valid
+const valid = async (h: SequenceHeader, proof: Uint8Array, of: { logId?: string; domain?: string; epoch?: number; step?: StepName; policy?: SequencePolicy } = {}) =>
+  (await checkSequenceHeader({ logId: LOG, domain: DOMAIN, policy: four, epoch: 0, step: ONE, ...of, header: h, proof })).valid
 
 describe('the header a batch is signed by', () => {
   it('has one encoding and digest in TypeScript, in the pinned verifier and in the vectors', async () => {
@@ -48,15 +50,15 @@ describe('the header a batch is signed by', () => {
       const h = sequenceHeader(v.batch)
       expect([v.name, h.ids, bytesToHex(encodeSequenceHeader(h)), sequenceBatchDigest(v.logId, v.domain, v.batch)]).toEqual([v.name, v.idsRoot, v.header, v.digest])
       const { proof } = signSequencerCertificate(keys[0]!, v.logId, v.domain, v.batch)
-      expect(await checkSequenceHeader({ logId: v.logId, domain: v.domain, policy: v.batch.stateBefore === undefined ? solo : sequencerPolicy(keys[0]!.hex, { stateBefore: v.batch.stateBefore.format }), epoch: 0, recovery: v.batch.recovery, header: h, proof })).toEqual({ valid: true, digest: v.digest })
+      expect(await checkSequenceHeader({ logId: v.logId, domain: v.domain, policy: v.batch.stateBefore === undefined ? solo : sequencerPolicy(keys[0]!.hex, { stateBefore: v.batch.stateBefore.format }), epoch: 0, step: v.batch.step, header: h, proof })).toEqual({ valid: true, digest: v.digest })
     }
     expect(new Set(vectors.map(v => v.digest)).size).toBe(vectors.length)
   })
 
-  it('is 129 bytes, or 229 with the application’s state, however many facts the batch names', () => {
+  it('is 161 bytes, or 261 with the application’s state, however many facts the batch names', () => {
     const many = { ...plain, ids: Array.from({ length: 4096 }, (_, i) => id(i + 1)) }
-    expect(encodeSequenceHeader(sequenceHeader(many))).toHaveLength(129)
-    expect(encodeSequenceHeader(sequenceHeader({ ...many, stateBefore: state }))).toHaveLength(229)
+    expect(encodeSequenceHeader(sequenceHeader(many))).toHaveLength(161)
+    expect(encodeSequenceHeader(sequenceHeader({ ...many, stateBefore: state }))).toHaveLength(261)
   })
 })
 
@@ -65,7 +67,7 @@ describe('a certificate checked from its header alone', () => {
 
   it('stands on its signatures, and names its ids to whoever has them', async () => {
     expect(digest).toBe(sequenceBatchDigest(LOG, DOMAIN, batch))
-    expect(await checkSequenceHeader({ logId: LOG, domain: DOMAIN, policy: four, epoch: 0, recovery: 1, header, proof })).toEqual({ valid: true, digest })
+    expect(await checkSequenceHeader({ logId: LOG, domain: DOMAIN, policy: four, epoch: 0, step: ONE, header, proof })).toEqual({ valid: true, digest })
     expect(headerNamesIds(header, batch.ids)).toBe(true)
     // Other ids, another order, one left out, one added, and a count that is not theirs
     for (const ids of [[id(1), id(3)], [id(2), id(1)], [id(1)], [id(1), id(2), id(3)], []]) expect(headerNamesIds(header, ids)).toBe(false)
@@ -80,7 +82,7 @@ describe('a certificate checked from its header alone', () => {
     ]
     for (const h of changed) expect([h, await valid(h, proof)]).toEqual([h, false])
     // One member short
-    expect(await valid(header, encodeQuorumProof('bft-qc', [0, 1].map(member => ({ member, signature: signMLDSA65Sync(keys[member]!.signingSeed, bftVoteMessage(sequenceCommitteeId(LOG, DOMAIN, four, 0), { type: 'precommit', height: 3, round: 0, digest })) }))))).toBe(false)
+    expect(await valid(header, encodeQuorumProof('bft-qc', [0, 1].map(member => ({ member, signature: signMLDSA65Sync(keys[member]!.signingSeed, bftVoteMessage(sequenceCommitteeId(LOG, DOMAIN, four, ONE, 0), { type: 'precommit', height: 3, round: 0, digest })) }))))).toBe(false)
   })
 
   it('is no certificate of another log, domain, binding or height', async () => {
@@ -91,14 +93,18 @@ describe('a certificate checked from its header alone', () => {
     expect(await valid(header, precommits(sequenceHeaderDigest(LOG, 'other', header)))).toBe(false)
   })
 
-  it('names the recovery its chain stands after: a lower number is refused, a higher one is asked about, whoever signs', async () => {
-    const at = (recovery: number) => { const h = { ...header, recovery }; return valid(h, precommits(sequenceHeaderDigest(LOG, DOMAIN, h))) }
-    expect(await at(1)).toBe(true)
-    expect(await at(0)).toBe(false)
-    await expect(at(2)).rejects.toThrow('SEQUENCE_RECOVERY_UNKNOWN')
-    // The same signatures under the number of the reader's own binding
-    expect(await valid(header, proof, { recovery: 2 })).toBe(false)
-    await expect(valid(header, proof, { recovery: 0 })).rejects.toThrow('SEQUENCE_RECOVERY_UNKNOWN')
+  it('names the step it was made under: under another one than the binding’s it is an error of its own, whoever signs', async () => {
+    const steps: readonly StepName[] = [NO_STEP, { number: 1, hash: id(67) }, { number: 2, hash: id(68) }]
+    for (const step of steps) {
+      const h = { ...header, step }
+      await expect(valid(h, precommits(sequenceHeaderDigest(LOG, DOMAIN, h), { step }))).rejects.toThrow('SEQUENCE_STEP_OTHER')
+      await expect(valid(header, proof, { step })).rejects.toThrow('SEQUENCE_STEP_OTHER')
+      expect(await valid(h, precommits(sequenceHeaderDigest(LOG, DOMAIN, h), { step }), { step })).toBe(true)
+    }
+  })
+
+  it('is no certificate by votes that the same members gave under another step', async () => {
+    for (const step of [NO_STEP, { number: 1, hash: id(67) }]) expect(await valid(header, precommits(digest, { step }))).toBe(false)
   })
 
   it('shows one of its ids without the others', () => {
@@ -126,9 +132,10 @@ describe('a certificate checked from its header alone', () => {
   })
 
   it('says what is wrong with a header that is none, instead of judging it', async () => {
-    for (const bad of [{ ...header, count: 4097 }, { ...header, height: 0 }, { ...header, ids: 'xy' }, { ...header, programs: 'xy' }, { ...header, recovery: -1 }, { ...header, recovery: undefined }, { ...header, stateBefore: null }, { ...header, stateBefore: { ...state, format: 'X' } }, { ...header, stateBefore: { ...state, root: 'xy' } },
+    for (const bad of [{ ...header, count: 4097 }, { ...header, height: 0 }, { ...header, ids: 'xy' }, { ...header, programs: 'xy' }, { ...header, step: undefined }, { ...header, step: null }, { ...header, step: { number: -1, hash: id(66) } }, { ...header, step: { number: 2 ** 32, hash: id(66) } }, { ...header, step: { number: 1, hash: 'xy' } }, { ...header, step: { ...ONE, keys: 2 } },
+      { ...header, step: { number: 0, hash: id(66) } }, { ...header, step: { ...NO_STEP, number: 1 } }, { ...header, stateBefore: null }, { ...header, stateBefore: { ...state, format: 'X' } }, { ...header, stateBefore: { ...state, root: 'xy' } },
       { ...header, stateBefore: { ...state, authority: 'xy' } }, { ...header, stateBefore: { ...state, key: 2 ** 32 } }, { ...header, stateBefore: { format: FORMAT, root: id(500) } }]) {
-      await expect(checkSequenceHeader({ logId: LOG, domain: DOMAIN, policy: four, epoch: 0, recovery: 1, header: bad as unknown as SequenceHeader, proof })).rejects.toThrow('SEQUENCE_HEADER_INVALID')
+      await expect(checkSequenceHeader({ logId: LOG, domain: DOMAIN, policy: four, epoch: 0, step: ONE, header: bad as unknown as SequenceHeader, proof })).rejects.toThrow('SEQUENCE_HEADER_INVALID')
     }
   })
 
@@ -136,7 +143,7 @@ describe('a certificate checked from its header alone', () => {
     const packed = packCertificate({ v: 1, logId: LOG, domain: DOMAIN, batch, proof })
     expect(unpackCertificate(LOG, DOMAIN, packed).batch).toEqual(batch)
     await prepareProgram(SEQUENCE_PROGRAM, undefined)
-    const binding: SequenceBinding = { from: 0, policy: four, program: SEQUENCE_PROGRAM, recovery: 1 }
+    const binding: SequenceBinding = { from: 0, policy: four, program: SEQUENCE_PROGRAM, step: ONE }
     const take = (b: SequenceBatch) => new SequenceRuntime({ logId: LOG }).take({ v: 1, logId: LOG, domain: DOMAIN, batch: b, proof }, [binding])
     expect(await take(batch)).toBe('added')
     expect(await take({ ...batch, ids: [id(1), id(3)] })).toBe('unjudged')
@@ -147,14 +154,14 @@ describe('a certificate checked from its header alone', () => {
 })
 
 describe('the time of a chain', () => {
-  const key = keys[0]!, policy = sequencerPolicy(key.hex, { windowMs: 100 }), binding: SequenceBinding = { from: 0, policy, program: SEQUENCE_PROGRAM, recovery: 0 }
+  const key = keys[0]!, policy = sequencerPolicy(key.hex, { windowMs: 100 }), binding: SequenceBinding = { from: 0, policy, program: SEQUENCE_PROGRAM, step: NO_STEP }
   it('goes up with every batch: no two heights share one', async () => {
     await prepareProgram(SEQUENCE_PROGRAM, undefined)
     const genesis = sequenceGenesis(LOG, DOMAIN)
     for (const [step, height] of [[-1, 1], [0, 1], [1, 2]] as const) {
       const r = new SequenceRuntime({ logId: LOG })
-      const first: SequenceBatch = { height: 1, prev: genesis.head, recovery: 0, programs: id(600), atMs: 1000, authorityMs: 900, ids: [] }
-      const second: SequenceBatch = { height: 2, prev: sequenceBatchDigest(LOG, DOMAIN, first), recovery: 0, programs: id(600), atMs: 1000 + step, authorityMs: 900, ids: [] }
+      const first: SequenceBatch = { height: 1, prev: genesis.head, step: NO_STEP, programs: id(600), atMs: 1000, authorityMs: 900, ids: [] }
+      const second: SequenceBatch = { height: 2, prev: sequenceBatchDigest(LOG, DOMAIN, first), step: NO_STEP, programs: id(600), atMs: 1000 + step, authorityMs: 900, ids: [] }
       for (const b of [first, second]) await r.take(signSequencerCertificate(key, LOG, DOMAIN, b), [binding])
       const segment = { from: Number.NEGATIVE_INFINITY, until: Number.POSITIVE_INFINITY, bindings: [binding] }
       expect([step, r.evaluate(DOMAIN, { segment, held: [], ceiling: 5000 }).chain.height]).toEqual([step, height])

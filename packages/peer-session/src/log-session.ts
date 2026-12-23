@@ -6,7 +6,7 @@ import { needsTrackedBindingSync, syncTrackedBinding } from './release-migration
 import { PULL_PAGE_ENTRIES, PUT_CERTIFICATES_BATCH, PUT_CERTIFICATES_BYTES } from './log-session-wire-limits.js'
 import type { FoldScratch, PeerAnchorCursor } from './log-session-types.js'
 import { authorityGenesisOf, authorityRecordOf, genesisRecordOf, metadataHiddenAt } from './log-session-genesis.js'
-import { anchorBinding, domainLabel, factFuelOf, foldEngineOptionsOf, GENESIS_POSITION } from './domain-records.js'
+import { anchorBinding, domainLabel, factFuelOf, foldEngineOptionsOf, GENESIS_POSITION, hasOrder } from './domain-records.js'
 import { checkPullProgress, compareAuthored, entryFactId, logEntrySignatureHolds, validLogEntry, wellFormedLogEntry } from './log-entries.js'
 import { GUEST_QUOTA_CODE, guestQuotaExcluded, guestQuotaItem, guestQuotaLookBackMs, guestQuotaWindow, type GuestQuotaItem } from './log-guest-quota.js'
 import { checkpointPosition, registerCheckpointTopicPage, type GuestQuotaCarried } from './log-session-checkpoint-format.js'
@@ -50,12 +50,13 @@ import type { LogCheckpointBase } from './log-session-store.js'
 import { assertKnownOptions, bytesToHex, equalBytes, optionKeys, perfCount, perfTime, perfTimeAsync, sha256Sync } from '@chronolog/canonical'
 import { preloadMLDSA65 } from '@chronolog/protocol/primitives'
 import { preloadStateTree } from '@chronolog/state-tree'
+import { NO_STEP, sameStep, type StepName } from '@chronolog/authority'
 import { epochKeyCommitment } from '@chronolog/crypto'
 import type { IncrementalDatalogViews, RelationDeltaListener } from '@chronolog/datalog'
 import { computeFactId, computeIntentId, importedFactOf, prewarmSignatures, verifyEnvelopeOuter, DomainFoldEngine, FoldInterruptedError, encodeKernelCbor, isEvidenceAssertionPart, verifySignedFact, type FoldRow, type AuthorityOracle, type CommandOutcomeRecord, type DomainProgram, type EncryptedFactEnvelope, type FactAssumption, type FactTarget, type NegentropyItem, type DomainFoldHeads, type SignedFact, type FoldInterruption, type PendingStep, type WriteResult, RESULTS_MAX, type FactPart, type UnsignedFact, type ComputeRunner, type ComputePriority, type SignatureCheck, type JetRegistry, computeTotalFuel, DEFAULT_COST_SCHEDULE } from '@chronolog/kernel'
 import type { ContentAddressedStore } from '@chronolog/records'
 import { CAS_BLOB_ENCODING_HEADER, casNodeHashMatches, computeCasHash, contentResourceHashes, decodeCasNode, encodeCasNode, parseCasRef, tryParseCasRef, plainCasTransferBodies, plainCasTransferBody, putBlobDag, readBlobDag, openBlobDagSync, streamDecodeCasPack, trustedCasNodeLinks, type CasNode } from '@chronolog/records'
-import { domainFactKey, factsNamedIn, AUTHORITY_DOMAIN, applyAuthorityFact, epochReaderExpired, prepareAuthorityHooks, bindingProgramHash, guestLimitsOf, opensGuestWrites, opensWrites, registryAt, type BindRegister, createAuthorityFact, deviceSubjectOf, signHostRequest, type JoinAttestation, isBindConfig, credentialOf, credentialPart, guestNamePart, type DelegationGrant, type DelegationViewChanges, type AuthorityAssertion, type HostRequestAction, type SignedHostRequest, laterSignedInGuest, signedInGuestOf, type SignedInGuest } from './datalog-authority.js'
+import { domainFactKey, factsNamedIn, AUTHORITY_DOMAIN, applyAuthorityFact, epochReaderExpired, prepareAuthorityHooks, bindingProgramHash, guestLimitsOf, opensGuestWrites, opensWrites, registryAt, type BindRegister, createAuthorityFact, deviceSubjectOf, signHostRequest, type JoinAttestation, isBindConfig, credentialOf, credentialPart, guestNamePart, type DelegationGrant, type DelegationViewChanges, type AuthorityAssertion, type HostRequestAction, type SignedHostRequest, laterSignedInGuest, signedInGuestOf, type SignedInGuest, type FinalitySegment } from './datalog-authority.js'
 import { LogAuthorityView } from './log-authority-view.js'
 import { bindingDerivations, queryTopics, isDeterministicSandboxCode, ModulePrograms, type ModuleProgram } from './log-programs.js'
 import { LogSessionStore } from './log-session-store.js'
@@ -244,8 +245,11 @@ const LIVE_KEEP_EVERY = 8
 /** How long a device holds a new group key before it proposes to write a domain's state under it, and how long it waits after the first time in vain. */
 const STATE_KEY_SETTLE_MS = 60_000
 const STATE_KEY_RETRY_MAX_MS = 3_600_000
-/** Whether the chain only waits for its next certificate. One that names an unknown recovery may be a forgery, and holds nobody up. */
-const awaitsBatch = (waiting: SequenceWait | null): boolean => waiting?.kind === 'certificate' || waiting?.kind === 'recovery'
+/** Whether the chain only waits for its next certificate. One that names an unknown step may be a forgery, and holds nobody up. */
+const awaitsBatch = (waiting: SequenceWait | null): boolean => waiting?.kind === 'certificate' || waiting?.kind === 'step'
+/** Where a batch stands: of two at one place, one is a lie. */
+const batchPlace = (domain: string, { step, height }: Pick<SequenceBatch, 'step' | 'height'>): string => `${stepPlace(domain, step)}${height}`
+const stepPlace = (domain: string, step: StepName): string => `${domain}\0${step.hash}\0`
 /** How often work that needs a domain at rest lets writes go first. */
 const DOMAIN_LOCK_YIELDS = 3
 /** How often a fold still going on tells the page what it shows by now. */
@@ -5903,10 +5907,8 @@ export class LogSession {
   #laneSegments(domain: string): readonly LaneSegment[] | null {
     const genesis = this.#genesis
     if (domain === AUTHORITY_DOMAIN || genesis === null) return null
-    const stated = this.#authorityView?.latest().registers.domainLane.get(domain)
-    const record = genesisRecordOf(genesis, domain)
-    const lanes = stated !== undefined && stated.length > 0 ? stated : record === undefined ? [] : [{ from: GENESIS_POSITION, lane: record.lane }]
-    return lanes.some(l => l.lane === 'settled-sequence') ? laneSegments(lanes, this.#finalityBindings(domain)) : null
+    const bindings = this.#finalityBindings(domain)
+    return hasOrder(bindings) ? laneSegments(bindings) : null
   }
 
   /** The lane record of `domain` as last decided; undefined for a domain never on the `settled-sequence` lane. */
@@ -6074,13 +6076,13 @@ export class LogSession {
   }
 
   /** The binding segments of `domain` (`domain_finality`; the genesis seeds the first). */
-  #finalityBindings(domain: string): readonly { readonly from: number; readonly verifier: VerifierBinding }[] {
+  #finalityBindings(domain: string): readonly FinalitySegment[] {
     const genesis = this.#genesis
     if (genesis === null) return []
     const segments = this.#authorityView?.latest().registers.domainFinality?.get(domain)
     if (segments !== undefined && segments.length > 0) return segments
     const binding = genesisRecordOf(genesis, domain)?.finality
-    return binding === undefined ? [] : [{ from: Number.NEGATIVE_INFINITY, verifier: binding }]
+    return binding === undefined ? [] : [{ from: Number.NEGATIVE_INFINITY, verifier: binding, step: NO_STEP }]
   }
 
   /** The decision record of `domain`: per binding segment its cut, decided ids and binding, and the verifier state roots. */
@@ -6649,6 +6651,7 @@ export class LogSession {
     const record = this.#lanes.decide(domain, {
       segments, held, ceiling, resolve,
       isVoid: id => voided?.has(id) === true || withdrawn(id),
+      certifies: policy => this.#seatIn(policy) >= 0,
       ...(this.#genesis !== null ? { genesisMs: this.#genesis.createdAtMs } : {}),
       ...(base !== undefined ? { base } : {}),
       authored: segment => this.#decideRaw(domain, authority, null, true, segment),
@@ -8016,6 +8019,8 @@ export class LogSession {
     const segments = this.#laneSegments(domain)
     if (lane === undefined || segments === null || lane.policy === null || !awaitsBatch(lane.waiting) || this.#certifiesBlind(domain)) return null
     const { chain, policy } = lane
+    // The first batch under this step is out: the ones it goes on from are still to come here
+    if (!lane.begun && this.#signedUnder(domain, lane.step)) return null
     const ceiling = this.#authorityFinal(this.#decisions.get(AUTHORITY_DOMAIN) ?? null)
     if (!Number.isFinite(ceiling)) return null
     const segment = segments.find(s => s.lane === 'settled-sequence' && s.until > chain.authorityMs && (s.until === Number.POSITIVE_INFINITY || !this.#lanes.runtime.ended(domain, s.until)))
@@ -8047,8 +8052,8 @@ export class LogSession {
     const ids = open.filter(f => f.t <= authorityMs).slice(0, MAX_BATCH_FACTS).map(f => f.id)
     if (ids.length === 0) {
       const passes = (position: number) => Number.isFinite(position) && chain.authorityMs < position && authorityMs >= position
-      // The segment's first binding is in force already: nothing turns there
-      const turns = passes(segment.until) || segment.bindings.slice(1).some(b => passes(b.from - 1))
+      // The segment's first binding is in force already, and a step's with its first batch: nothing turns there
+      const turns = !lane.begun || passes(segment.until) || segment.bindings.some((b, i) => i > 0 && sameStep(b.step, segment.bindings[i - 1]!.step) && passes(b.from - 1))
       const closes = Number.isFinite(lastSettled) && lastSettled >= chain.floorMs && atMs - policy.windowMs > lastSettled
       const shows = atMs >= chain.atMs + policy.quietMs && this.#owesState(domain, policy, chain, authorityMs)
       if (!turns && !closes && !expires && !shows) return null
@@ -8071,8 +8076,8 @@ export class LogSession {
   #ownBatch(domain: string, agreed?: (key: number) => boolean): SequenceBatch | 'app-state' | null {
     const next = this.#nextBatch(domain)
     if (next === null) return null
-    const { chain, policy, recovery } = this.#laneRecord(domain)!, format = policy!.stateBefore, registers = this.#authorityView!.registersAt(next.authorityMs)
-    const batch: SequenceBatch = { ...next, recovery, programs: programsRoot(registers.bindings, domain) }
+    const { chain, policy, step } = this.#laneRecord(domain)!, format = policy!.stateBefore, registers = this.#authorityView!.registersAt(next.authorityMs)
+    const batch: SequenceBatch = { ...next, step, programs: programsRoot(registers.bindings, domain) }
     if (format === undefined) return batch
     const key = this.#nextStateKey(domain, chain, next.authorityMs, agreed), root = key === null ? null : this.#appStateFor(domain, chain, format, key)
     return root === null || key === null ? 'app-state' : { ...batch, stateBefore: { format, root, key, authority: this.#authorityRoots.rootOf(registers) } }
@@ -8161,8 +8166,8 @@ export class LogSession {
     const policy = lane?.policy
     if (lane === undefined || policy === undefined || policy === null || lane.chain.height !== chain.height || lane.chain.head !== chain.head) return 'wait'
     if (lane.conflicts.length > 0 && lane.waiting?.kind === 'conflict') return 'invalid'
-    // A later number: the acts of that recovery are still to come here
-    if (batch.recovery !== lane.recovery) return batch.recovery > lane.recovery ? 'wait' : 'invalid'
+    // The facts that made its step may still be to come here, and a lower number is no sign of an earlier step (`StepName`)
+    if (!sameStep(batch.step, lane.step)) return 'wait'
     const quiet = this.#quietRoot(domain, policy.stateBefore)
     if (quiet !== null && batch.stateBefore?.root !== quiet) return 'invalid'
     const known = this.#knownFacts.get(domain)
@@ -8197,7 +8202,7 @@ export class LogSession {
    */
   sequenceHost(domain: string): {
     readonly now: () => number
-    readonly seat: () => { readonly policy: SequencePolicy; readonly epoch: number } | null
+    readonly seat: () => { readonly policy: SequencePolicy; readonly step: StepName; readonly epoch: number } | null
     readonly dueAt: () => number | null
     readonly chain: () => SequenceChain
     /** `agreed`: whether enough members hold a new state key, where the driver knows. */
@@ -8217,7 +8222,7 @@ export class LogSession {
       seat: () => {
         const lane = this.#laneRecord(domain)
         const policy = lane?.policy ?? null, epoch = lane?.epoch ?? null
-        return policy !== null && epoch !== null && this.#seatIn(policy) >= 0 ? { policy, epoch } : null
+        return lane !== undefined && policy !== null && epoch !== null && this.#seatIn(policy) >= 0 ? { policy, step: lane.step, epoch } : null
       },
       dueAt: () => this.#batchDueAt(domain),
       chain: () => this.#lanes.runtime.position(domain).chain,
@@ -8412,7 +8417,7 @@ export class LogSession {
 
   /**
    * Whether this session certifies batches of `domain`, alone or with others: the next one, or those
-   * after a rotation the chain has not passed yet (whose last batch the old members still certify).
+   * after a change the chain has not passed yet.
    */
   #certifies(domain: string): boolean {
     return [this.#laneRecord(domain)?.policy, this.#sequencePolicy(domain)].some(policy => policy != null && this.#seatIn(policy) >= 0)
@@ -8456,10 +8461,11 @@ export class LogSession {
       try {
         const batch = this.#ownBatch(domain)
         if (batch === null || batch === 'app-state') continue
-        // Never a second batch at a height this device signed, whatever its chain says
-        if (this.#signedBatches.has(`${domain}\0${batch.height}`) || this.sequenceCertificates(domain).some(c => c.batch.height === batch.height)) continue
+        // Never a second batch at a height this device signed under this step, whatever its chain says
+        const place = batchPlace(domain, batch)
+        if (this.#signedBatches.has(place) || this.sequenceCertificates(domain).some(c => batchPlace(domain, c.batch) === place)) continue
         const certificate = signSequencerCertificate(this.orderingKey!, this.logId, domain, batch)
-        this.#signedBatches.add(`${domain}\0${batch.height}`)
+        this.#signedBatches.add(place)
         this.#store?.putCertificate({ certificate, digest: sequenceBatchDigest(this.logId, domain, batch), by: [] })
         await this.#store?.flush()
         const { accepted } = await this.ingestCertificates([certificate])
@@ -8470,8 +8476,13 @@ export class LogSession {
   }
 
   readonly #signingBatch = new Set<string>()
-  /** Heights this device signed a batch at, before the batch is judged and held like any other. */
+  /** Places (`batchPlace`) this device signed a batch at, before the batch is judged and held like any other. */
   readonly #signedBatches = new Set<string>()
+
+  /** Whether a batch under `step` is held here, or was signed. */
+  #signedUnder(domain: string, step: StepName): boolean {
+    return this.sequenceCertificates(domain).some(c => sameStep(c.batch.step, step)) || [...this.#signedBatches].some(p => p.startsWith(stepPlace(domain, step)))
+  }
 
   /** Whether a write of this device's own, dated and still being signed or folded, would fall behind the window of a batch made now. */
   #writingBehind(domain: string): boolean {
@@ -8578,7 +8589,7 @@ export class LogSession {
       if (!this.#domainSpecs.has(certificate.domain)) continue
       this.#lanes.runtime.restoreCertificate(certificate, by)
       // Stored unjudged is this device's own, signed just before it stopped
-      if (by.length === 0) this.#signedBatches.add(`${certificate.domain}\0${certificate.batch.height}`)
+      if (by.length === 0) this.#signedBatches.add(batchPlace(certificate.domain, certificate.batch))
       changed.add(certificate.domain)
     }
     for (const [domain, settled] of batches) if (this.#domainSpecs.has(domain)) this.#lanes.runtime.restore(domain, settled)

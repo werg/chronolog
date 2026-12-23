@@ -1,3 +1,4 @@
+import { NO_STEP, type StepName } from '@chronolog/authority'
 import { bytesToHex, sha256Sync, utf8 } from '@chronolog/canonical'
 import { mldsa65PublicKeyFromSeedSync, signMLDSA65Sync } from '@chronolog/crypto'
 import { cachedPinnedWasm, pinnedWasmCounters } from '@chronolog/materializer/pinned-wasm'
@@ -26,7 +27,7 @@ const keyAt = (n: number) => {
 }
 const keys = Array.from({ length: 5 }, (_, i) => keyAt(i))
 const [alice, bob] = keys as [typeof keys[0], typeof keys[0]]
-const binding = (policy: SequencePolicy, from = 0, recovery = 0): SequenceBinding => ({ from, policy, program: SEQUENCE_PROGRAM, recovery })
+const binding = (policy: SequencePolicy, from = 0, step = NO_STEP): SequenceBinding => ({ from, policy, program: SEQUENCE_PROGRAM, step })
 const whole = (...bindings: SequenceBinding[]): SequenceInput['segment'] => ({ from: Number.NEGATIVE_INFINITY, until: Number.POSITIVE_INFINITY, bindings })
 const digestOf = (batch: SequenceBatch, domain = DOMAIN) => sequenceBatchDigest(LOG, domain, batch)
 const genesis = sequenceGenesis(LOG, DOMAIN)
@@ -35,7 +36,7 @@ const genesis = sequenceGenesis(LOG, DOMAIN)
 function chainOf(batches: readonly (Pick<SequenceBatch, 'atMs' | 'authorityMs' | 'ids'> & Partial<SequenceBatch>)[], start = { height: 0, head: genesis.head }): SequenceBatch[] {
   let { height, head } = start
   return batches.map(b => {
-    const batch = { height: ++height, prev: head, recovery: 0, programs: id(0xc0de), ...b }
+    const batch = { height: ++height, prev: head, step: NO_STEP, programs: id(0xc0de), ...b }
     head = digestOf(batch)
     return batch
   })
@@ -157,38 +158,40 @@ describe('a contradicted chain', () => {
     expect(two!.prev).toBe(digestOf(one!))
   })
 
-  it('goes on from the batch governance names, under its new members', async () => {
-    const r = await runtime()
+  it('goes on after the next step, from the batch its first one names', async () => {
+    const r = await runtime(), step: StepName = { number: 1, hash: id(66) }
     const [one, two] = chainOf([{ atMs: 1000, authorityMs: 1000, ids: [id(1)] }, { atMs: 1010, authorityMs: 1010, ids: [id(2)] }])
     const other: SequenceBatch = { ...two!, ids: [id(3)] }
     for (const b of [one!, two!, other]) await r.take(sign(alice, b), [solo])
     r.evaluate(DOMAIN, { segment: whole(solo), held, ceiling: 2000 })
-    const next = binding(sequencerPolicy(bob.hex, { windowMs: WINDOW, start: { height: 1, head: digestOf(one!) } }), 1501)
-    const [mine] = chainOf([{ atMs: 1600, authorityMs: 1600, ids: [id(4)] }], { height: 1, head: digestOf(one!) })
+    const next = binding(sequencerPolicy(bob.hex, { windowMs: WINDOW }), 1501, step)
+    const [mine] = chainOf([{ atMs: 1600, authorityMs: 1600, ids: [id(4)], step }], { height: 1, head: digestOf(one!) })
     const segment = whole(solo, next)
     await r.take(sign(bob, mine!), segment.bindings)
-    // Not before the authority domain is final through the rotation
+    // Not before the authority domain is final through the step
     expect(r.evaluate(DOMAIN, { segment, held, ceiling: 1499 }).waiting).toEqual({ kind: 'conflict' })
     const record = r.evaluate(DOMAIN, { segment, held: [...held, fact(4, 1550)], ceiling: 1600 })
     expect(record).toMatchObject({ order: [id(1), id(4)], chain: { height: 2, head: digestOf(mine!) } })
-    // A replica that settled past the named batch cannot go back: it stops and says where
+    // A replica that settled past that batch cannot go back: it stops and says where
     const ahead = await runtime()
     for (const b of [one!, two!]) await ahead.take(sign(alice, b), [solo])
     expect(ahead.evaluate(DOMAIN, { segment: whole(solo), held, ceiling: 1499 }).chain.height).toBe(2)
-    expect(ahead.evaluate(DOMAIN, { segment, held, ceiling: 1600 })).toMatchObject({ chain: { height: 2 }, waiting: { kind: 'start', height: 1 } })
+    await ahead.take(sign(bob, mine!), segment.bindings)
+    expect(ahead.evaluate(DOMAIN, { segment, held, ceiling: 1600 })).toMatchObject({ chain: { height: 2 }, waiting: { kind: 'back', height: 1 } })
   })
 })
 
-describe('a recovery', () => {
+describe('a step', () => {
+  const step: StepName = { number: 1, hash: id(66) }, other: StepName = { number: 1, hash: id(67) }
   const held = [fact(1, 990), fact(2, 995), fact(3, 1000)]
   const [one, two] = chainOf([{ atMs: 1000, authorityMs: 1000, ids: [id(1)] }, { atMs: 1010, authorityMs: 1010, ids: [id(2)] }])
-  const [after] = chainOf([{ atMs: 1600, authorityMs: 1600, ids: [id(3)], recovery: 1 }], { height: 1, head: digestOf(one!) })
-  const next = binding(sequencerPolicy(bob.hex, { windowMs: 1000, start: { height: 1, head: digestOf(one!) } }), 1501, 1)
+  const [after] = chainOf([{ atMs: 1600, authorityMs: 1600, ids: [id(3)], step }], { height: 1, head: digestOf(one!) })
+  const next = binding(sequencerPolicy(bob.hex, { windowMs: 1000 }), 1501, step)
 
   it('is unknown to a replica that was not told: it says so, goes on with what it knows, and takes the batch once it is told', async () => {
     const r = await runtime(), segment = whole(solo)
     for (const [key, b] of [[alice, one!], [bob, after!]] as const) await r.take(sign(key, b), [solo])
-    expect(r.evaluate(DOMAIN, { segment, held, ceiling: 1600 })).toMatchObject({ order: [id(1)], waiting: { kind: 'recovery', recovery: 1 } })
+    expect(r.evaluate(DOMAIN, { segment, held, ceiling: 1600 })).toMatchObject({ order: [id(1)], waiting: { kind: 'step', step } })
     // Whoever made that batch up holds nobody up
     const forged = await runtime()
     for (const [key, b] of [[alice, one!], [bob, after!], [alice, two!]] as const) await forged.take(sign(key, b), [solo])
@@ -197,13 +200,71 @@ describe('a recovery', () => {
     expect(r.evaluate(DOMAIN, { segment: whole(solo, next), held, ceiling: 1600 })).toMatchObject({ order: [id(1), id(3)], waiting: { kind: 'certificate' } })
   })
 
-  it('puts an end to every batch under an older number', async () => {
-    const r = await runtime(), stale = { ...after!, recovery: 0 }
+  it('is unknown too where the replica holds another one in its place', async () => {
+    const r = await runtime(), mine = binding(sequencerPolicy(bob.hex, { windowMs: 1000 }), 1501, other), segment = whole(solo, mine)
+    await r.take(sign(alice, one!), [solo, mine])
+    r.evaluate(DOMAIN, { segment, held, ceiling: 1499 })
+    expect(await r.take(sign(bob, after!), [solo, mine])).toBe('unjudged')
+    expect(r.evaluate(DOMAIN, { segment, held, ceiling: 1600 })).toMatchObject({ order: [id(1)], waiting: { kind: 'step', step } })
+    // The same key makes the same height again under the step held here: one of the two settles, and none proves a lie
+    const again = { ...after!, step: other }
+    expect(await r.take(sign(bob, again), [solo, mine])).toBe('added')
+    expect(r.evaluate(DOMAIN, { segment, held, ceiling: 1600 })).toMatchObject({ order: [id(1), id(3)], conflicts: [] })
+  })
+
+  it('puts an end to every batch under an earlier one', async () => {
+    const r = await runtime(), stale = { ...after!, step: NO_STEP }
     await r.take(sign(alice, one!), [solo, next])
+    r.evaluate(DOMAIN, { segment: whole(solo, next), held, ceiling: 1499 })
     expect(await r.take(sign(bob, stale), [solo, next])).toBe('unjudged')
     expect(r.evaluate(DOMAIN, { segment: whole(solo, next), held, ceiling: 1600 })).toMatchObject({ order: [id(1)], waiting: { kind: 'certificate' } })
-    // A number that stands under no binding any more
-    expect(await r.take(sign(bob, stale), [next])).toBe('invalid')
+  })
+
+  it('begins with one batch: until it comes nothing settles, then all that leads to it', async () => {
+    const r = await runtime(), segment = whole(solo, next)
+    for (const b of [one!, two!]) await r.take(sign(alice, b), segment.bindings)
+    // Who orders from now on takes in what it was shown, and is to go on from there
+    const own = await runtime()
+    for (const b of [one!, two!]) await own.take(sign(alice, b), segment.bindings)
+    expect(own.evaluate(DOMAIN, { segment, held, ceiling: 1600, certifies: p => p === next.policy })).toMatchObject({ order: [id(1), id(2)], begun: false, active: next })
+    expect(r.evaluate(DOMAIN, { segment, held, ceiling: 1600 })).toMatchObject({ order: [], begun: false, active: next, waiting: { kind: 'certificate' } })
+    const [first] = chainOf([{ atMs: 1600, authorityMs: 1600, ids: [id(3)], step }], { height: 2, head: digestOf(two!) })
+    await r.take(sign(bob, first!), segment.bindings)
+    expect(r.evaluate(DOMAIN, { segment, held, ceiling: 1600 })).toMatchObject({ order: [id(1), id(2), id(3)], begun: true })
+    // One without the batches that lead to its first one waits for them
+    const gap = await runtime()
+    for (const [key, b] of [[alice, one!], [bob, first!]] as const) await gap.take(sign(key, b), segment.bindings)
+    expect(gap.evaluate(DOMAIN, { segment, held, ceiling: 1600 })).toMatchObject({ order: [], waiting: { kind: 'certificate' } })
+  })
+
+  it('has one first batch: whoever goes on from two is proven to lie, whichever comes first', async () => {
+    const segment = whole(solo, next), [later] = chainOf([{ atMs: 1700, authorityMs: 1700, ids: [], step }], { height: 2, head: digestOf(two!) })
+    const all = [[alice, one!], [alice, two!], [bob, after!], [bob, later!]] as const
+    for (const order of [all, [...all].reverse()]) {
+      const r = await runtime()
+      for (const [key, b] of order) await r.take(sign(key, b), segment.bindings)
+      const record = r.evaluate(DOMAIN, { segment, held, ceiling: 1700 })
+      expect(record).toMatchObject({ waiting: { kind: 'conflict' }, conflicts: [{ height: 2, a: { batch: after }, b: { batch: later } }] })
+    }
+  })
+
+  it('that keeps the orderer needs a first batch too, and the next one names it alone', async () => {
+    const same = binding(solo.policy, 1501, step), segment = whole(solo, same), r = await runtime()
+    const [first] = chainOf([{ atMs: 1600, authorityMs: 1600, ids: [], step }], { height: 2, head: digestOf(two!) })
+    for (const b of [one!, two!, first!]) await r.take(sign(alice, b), segment.bindings)
+    expect(r.evaluate(DOMAIN, { segment, held, ceiling: 1600 })).toMatchObject({ order: [id(1), id(2)], chain: { height: 3 }, conflicts: [] })
+    const [stale] = chainOf([{ atMs: 1700, authorityMs: 1700, ids: [] }], { height: 3, head: digestOf(first!) })
+    await r.take(sign(alice, stale!), segment.bindings)
+    expect(r.evaluate(DOMAIN, { segment, held, ceiling: 1700 }).chain.height).toBe(3)
+  })
+
+  it('may have a lower number than one known here, after a replica went over from a longer chain: its batch waits for the facts', async () => {
+    const third: StepName = { number: 3, hash: id(68) }, r = await runtime()
+    const mine = binding(sequencerPolicy(bob.hex, { windowMs: 1000 }), 1501, third)
+    await r.take(sign(alice, one!), [solo, mine])
+    expect(await r.take(sign(bob, after!), [solo, mine])).toBe('unjudged')
+    expect((await r.rejudge(DOMAIN, [solo, next])).map(c => c.batch)).toEqual([after])
+    expect(r.evaluate(DOMAIN, { segment: whole(solo, next), held, ceiling: 1600 }).order).toEqual([id(1), id(3)])
   })
 })
 
@@ -270,7 +331,7 @@ describe('committees', () => {
   const held = [fact(1, 990)]
   const certificate = (kind: 'bft-qc' | 'crash-quorum', policy: SequencePolicy, signers: readonly number[], options: { round?: number; signed?: number; domain?: string; epoch?: number; of?: SequenceBatch; type?: 'prevote' | 'precommit' } = {}): SequenceCertificate => {
     const of = options.of ?? batch, digest = digestOf(of)
-    const committee = sequenceCommitteeId(LOG, options.domain ?? DOMAIN, policy, options.epoch ?? 0)
+    const committee = sequenceCommitteeId(LOG, options.domain ?? DOMAIN, policy, NO_STEP, options.epoch ?? 0)
     const message = kind === 'crash-quorum' ? crashCommitMessage(committee, digest)
       : bftVoteMessage(committee, { type: options.type ?? 'precommit', height: of.height, round: options.signed ?? options.round ?? 0, digest })
     return { v: 1, logId: LOG, domain: DOMAIN, batch: of, proof: encodeQuorumProof(kind, signers.map(member => ({ member, signature: signMLDSA65Sync(keys[member]!.secretKey, message) })), options.round ?? 0) }
@@ -328,7 +389,7 @@ describe('committees', () => {
   it('checks a committee of 100 within the budget', async () => {
     const many = Array.from({ length: 100 }, (_, i) => keys[i] ?? keyAt(i))
     const policy = bftPolicy(many.map(k => k.hex))
-    const committee = sequenceCommitteeId(LOG, DOMAIN, policy, 0)
+    const committee = sequenceCommitteeId(LOG, DOMAIN, policy, NO_STEP, 0)
     const message = bftVoteMessage(committee, { type: 'precommit', height: 1, round: 0, digest: digestOf(batch) })
     const proof = encodeQuorumProof('bft-qc', many.slice(0, sequenceQuorum(policy)).map((k, member) => ({ member, signature: signMLDSA65Sync(k.secretKey, message) })))
     const fuel = pinnedWasmCounters.verifierFuel, began = performance.now()
@@ -374,7 +435,6 @@ describe('policies', () => {
     expect(sequencePolicyProblem(ok)).toBeNull()
     expect(sequencePolicyProblem({ ...ok, members: [alice.hex, bob.hex] })).toMatch('one key')
     expect(sequencePolicyProblem({ ...ok, extra: 1 })).toMatch('malformed')
-    expect(sequencePolicyProblem({ ...ok, start: { height: -1, head: id(1) } })).toMatch('start')
     expect(sequencePolicyProblem({ ...ok, windowMs: -1 })).toMatch('windowMs')
     expect(() => bftPolicy([alice.hex, alice.hex])).toThrow('distinct')
   })

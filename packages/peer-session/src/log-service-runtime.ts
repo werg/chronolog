@@ -1372,7 +1372,7 @@ export class LogService {
     const logId = log.genesis.logId, spec = genesisRecordOf(log.genesis, domain)
     for (const [at, ids] of byHeight) {
       if (at === 0) {
-        const from = log.authority.domainLane.get(domain)?.find(s => s.lane === 'settled-sequence')?.from ?? Number.POSITIVE_INFINITY
+        const from = log.authority.domainFinality.get(domain)?.find(s => isSequencePolicy(s.verifier.policy))?.from ?? Number.POSITIVE_INFINITY
         const checkpoint = await this.#get<LogCheckpoint>(EntryKeys.checkpoint(logId, domain))
         if (checkpoint !== null && checkpoint.throughMs >= from - 1) await this.#forgetEntries(log, domain, ids)
         continue
@@ -2706,7 +2706,7 @@ export class LogService {
 
   #laneSegmentsOf(log: HostLogState, domain: string): readonly LaneSegment[] {
     if (domain === AUTHORITY_DOMAIN || !log.genesis.domains.some(d => d.domain === domain)) throw new Error(`UNKNOWN_DOMAIN:${domain}`)
-    const segments = laneSegments(log.authority.domainLane.get(domain) ?? [], log.authority.domainFinality.get(domain) ?? [])
+    const segments = laneSegments(log.authority.domainFinality.get(domain) ?? [])
     if (!segments.some(s => s.lane === 'settled-sequence')) throw new Error(`DOMAIN_LANE_AUTHORED: ${domain} settles no batches`)
     return segments
   }

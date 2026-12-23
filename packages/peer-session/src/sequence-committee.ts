@@ -26,6 +26,7 @@
  * batch only when that names the same one: another value is an invalid batch, shown in the status. A
  * member that does not know its own state yet waits, as for a missing fact, and proposes nothing.
  */
+import type { StepName } from '@chronolog/authority'
 import { assertKnownOptions, base64ToBytes, bytesToBase64, hexToBytes, optionKeys, utf8 } from '@chronolog/canonical'
 import { signMLDSA65Sync, verifyMLDSA65Sync } from '@chronolog/crypto'
 import type { ProtocolEffectKind, ProtocolEngineFactory } from '@chronolog/materializer/protocol-engine'
@@ -103,8 +104,9 @@ const MAX_TIMEOUT_MS = 60_000
 export interface SequenceCommitteeOptions {
   readonly logId: string
   readonly domain: string
-  /** A policy of the driver's kind, and the authority position its binding is in force from. */
+  /** A policy of the driver's kind, the log's last step under it, and the authority position its binding is in force from. */
   readonly policy: SequencePolicy
+  readonly step: StepName
   readonly epoch: number
   /** This member's signing seed. Its public key must be in the policy. */
   readonly signer: { readonly key: string; readonly signingSeed: Uint8Array }
@@ -121,7 +123,7 @@ export interface SequenceCommitteeOptions {
   readonly clock?: CommitteeClock
   readonly timing?: Partial<CommitteeTiming>
 }
-const OPTIONS = optionKeys<SequenceCommitteeOptions>()(['logId', 'domain', 'policy', 'epoch', 'signer', 'engine', 'store', 'owner', 'create', 'host', 'clock', 'timing'])
+const OPTIONS = optionKeys<SequenceCommitteeOptions>()(['logId', 'domain', 'policy', 'step', 'epoch', 'signer', 'engine', 'store', 'owner', 'create', 'host', 'clock', 'timing'])
 const TIMING = optionKeys<CommitteeTiming>()(['proposeMs', 'voteMs', 'roundMs', 'wantMs', 'tickMs'])
 
 /** A batch this member gave no vote, because it names another application state than this device's. */
@@ -220,16 +222,16 @@ function readRound(r: ByteReader): number {
 /** A batch in a frame, whose head states the height. */
 export function writeBatch(w: ByteWriter, b: SequenceBatch): ByteWriter {
   const s = b.stateBefore
-  w.id(b.prev).u32(b.recovery).time(b.atMs).time(b.authorityMs).id(b.programs).u32(b.ids.length)
+  w.id(b.prev).u32(b.step.number).id(b.step.hash).time(b.atMs).time(b.authorityMs).id(b.programs).u32(b.ids.length)
   for (const id of b.ids) w.id(id)
   return s === undefined ? w.u8(0) : w.u8(1).bytes(utf8(s.format)).id(s.root).u32(s.key).id(s.authority)
 }
 export function readBatch(r: ByteReader, height: number): SequenceBatch {
-  const prev = r.id(), recovery = r.u32(), atMs = r.time(), authorityMs = r.time(), programs = r.id()
+  const prev = r.id(), step = { number: r.u32(), hash: r.id() }, atMs = r.time(), authorityMs = r.time(), programs = r.id()
   const ids = Array.from({ length: r.count(32) }, () => r.id())
   const flag = r.u8()
   if (flag > 1) throw new Error('COMMITTEE_FRAME_INVALID: batch')
-  return { height, prev, recovery, atMs, authorityMs, programs, ids, ...(flag === 1 ? { stateBefore: { format: new TextDecoder().decode(r.bytes()), root: r.id(), key: r.u32(), authority: r.id() } } : {}) }
+  return { height, prev, step, atMs, authorityMs, programs, ids, ...(flag === 1 ? { stateBefore: { format: new TextDecoder().decode(r.bytes()), root: r.id(), key: r.u32(), authority: r.id() } } : {}) }
 }
 
 /** Decode a frame of `committee` (its signature unchecked), or throw. */
@@ -433,7 +435,7 @@ export class SequenceCommittee {
     this.#clock = options.clock ?? systemClock
     this.#timing = { ...DEFAULT_COMMITTEE_TIMING, ...options.timing }
     this.#journal = journal
-    this.#committee = sequenceCommitteeId(options.logId, options.domain, options.policy, options.epoch)
+    this.#committee = sequenceCommitteeId(options.logId, options.domain, options.policy, options.step, options.epoch)
     this.#members = members
     this.#keys = members.map(m => hexToBytes(m.key))
     this.#quorum = sequenceQuorum(options.policy)
@@ -444,7 +446,7 @@ export class SequenceCommittee {
   static async open(options: SequenceCommitteeOptions): Promise<SequenceCommittee> {
     checkCommitteeOptions(options, { kind: 'bft-qc', profile: 'tendermint-bft', name: 'SequenceCommittee.open' })
     const journal = await openCommitteeJournal(options)
-    const committee = sequenceCommitteeId(options.logId, options.domain, options.policy, options.epoch)
+    const committee = sequenceCommitteeId(options.logId, options.domain, options.policy, options.step, options.epoch)
     const driver = new SequenceCommittee(options, journal, await journal.get<number>(`${committee}/height`) ?? 1)
     driver.poke()
     return driver

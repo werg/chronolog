@@ -60,8 +60,8 @@ facts.
 If no quorum agrees, the domain stands still. In a `bft-qc` committee rounds go on, and the height
 settles as soon as enough members agree. In a `crash-quorum` committee a leader that finds no majority
 gives way after a while, so members that agree settle under another leader. But each member commits to
-one batch a height. If all of them committed to different ones, governance must name where to go on
-(`start` in a new policy).
+one batch a height. If all of them committed to different ones, a step of the log's signers has to
+name another committee.
 
 ### Dates that are ahead
 

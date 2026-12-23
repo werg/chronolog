@@ -134,7 +134,6 @@ const CASES: { readonly [R in AuthorityRelation]: { readonly waits?: Case; reado
     waits: installs,
     atOnce: log => { log.as(regs => regs.imports.set('news', { sourceLogId: hex, viewName: 'v', exporterHex: owner.publicKeyHex, cutTimeMs: T0, root: hex })); return owner },
   },
-  domain_lane: { waits: log => { log.as(regs => regs.domainLane.set(LEDGER, [{ from: 0, lane: 'settled-sequence' }])); return owner } },
   domain_finality: { waits: by(owner, { relation: 'domain_finality', domain: LEDGER, verifier: { verifier: 'anchor-quorum', policy: notaryPolicy(owner.publicKeyHex) } }) },
   domain_privacy: { waits: by(owner, { relation: 'domain_privacy', domain: LEDGER, privacy: { ...DEFAULT_DOMAIN_PRIVACY, disclosure: { exports: 'public' } } }) },
   history_retention: { waits: by(owner, { relation: 'history_retention', retention: { keep: 'auto', minAgeMs: 86_400_000 } }) },

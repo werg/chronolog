@@ -15,6 +15,7 @@ import { generateEpochKey } from './log-session-identity.js'
 import type { DomainLogGenesis, DomainOptions } from './log-session-types.js'
 import { signCheckpointClaim } from './log-signatures.js'
 import { orderingKeyOf } from './ordering-key.fixture.js'
+import { nameOrderers, withPasskey } from './ordering-step.fixture.js'
 import { SEQUENCE_REGISTRY, STANDARD_USES } from './program-registry.js'
 import { joinCommittee, type CommitteeMember } from './sequence-member.js'
 import {
@@ -149,7 +150,7 @@ async function committeeLog(count: number, domains: (keys: readonly string[]) =>
   const clock = new Clock()
   const ids = Array.from({ length: count }, () => createLogIdentity())
   const { genesis, facts } = buildLogGenesis({
-    creator: ids[0]!, creatorAccountId: 'owner', createdAtMs: clock.t, finality: POLICY, domains: domains(ids.map(i => orderingKeyOf(i).publicKeyHex)),
+    creator: ids[0]!, creatorAccountId: 'owner', signers: withPasskey(ids[0]!), createdAtMs: clock.t, finality: POLICY, domains: domains(ids.map(i => orderingKeyOf(i).publicKeyHex)),
     initialAuthority: ids.slice(1).flatMap(i => admitAs(i.publicKeyHex, 'writer')), ...(groups !== undefined ? { initialGroups: groups } : {}),
   })
   const sessions = ids.map(i => open(genesis, i, clock))
@@ -178,11 +179,10 @@ describe('a crash-quorum domain in a log session', () => {
     clock.t += 10
     const next = bftPolicy([0, 2, 3].map(i => orderingKeyOf(ids[i]!).publicKeyHex), TIMING)
     // The log was founded with the Raft verifier alone: it names the other as the domain turns to it
-    expect(await sessions[0]!.submitAuthority([
+    await nameOrderers(sessions[0]!, { pay: finalityBinding(next) }, clock.t, [
       { relation: 'registry_entry', name: 'bft-qc', ...SEQUENCE_REGISTRY.get('bft-qc')! },
       { relation: 'domain_uses', domain: 'pay', uses: [...STANDARD_USES, 'bft-qc', 'crash-quorum'].sort() },
-      { relation: 'domain_finality', domain: 'pay', verifier: finalityBinding(next) },
-    ])).toMatchObject({ ok: true })
+    ])
     for (let i = 0; i < 3; i++) { await mesh.exchange(); await mesh.settle() }
     await write(sessions[1]!, 'pay', 'four')
     await mesh.exchange()
@@ -238,8 +238,8 @@ describe('a bft-qc domain in a log session', () => {
     await mesh.close()
   }, 240_000)
 
-  it('refuses a seat without the journal, runs no driver for a key that has none, and changes committees with a rotation', async () => {
-    const { sessions, mesh, clock, ids, genesis } = await committeeLog(5, keys => [{ domain: 'pay', isDefaultDomain: true, topics: ['pay'], finality: bftPolicy(keys.slice(0, 3), TIMING) }])
+  it('refuses a seat without the journal, runs no driver for a key that has none, and changes committees with a step', async () => {
+    const { sessions, mesh, clock, ids } = await committeeLog(5, keys => [{ domain: 'pay', isDefaultDomain: true, topics: ['pay'], finality: bftPolicy(keys.slice(0, 3), TIMING) }])
     mesh.all(...sessions)
     await expect(joinCommittee(sessions[0]!, { domain: 'pay', engine, store: new MemoryBytesStore(), owner: 'test', clock })).rejects.toThrow('CONSENSUS_SAFETY_STATE_MISSING')
     for (const s of sessions) await mesh.seat(s, 'pay')
@@ -250,7 +250,7 @@ describe('a bft-qc domain in a log session', () => {
     for (const s of sessions) expect(finalTexts(s, 'pay')).toEqual(['old members'])
     clock.t += 10
     const next = bftPolicy([{ key: orderingKeyOf(ids[2]!).publicKeyHex, weight: 2 }, orderingKeyOf(ids[3]!).publicKeyHex, orderingKeyOf(ids[4]!).publicKeyHex], TIMING)
-    expect(await sessions[0]!.submitAuthority([{ relation: 'domain_finality', domain: 'pay', verifier: finalityBinding(next) }])).toMatchObject({ ok: true })
+    await nameOrderers(sessions[0]!, { pay: finalityBinding(next) }, clock.t)
     for (let i = 0; i < 3; i++) { await mesh.exchange(); await mesh.settle() }
     expect(mesh.members.map(m => m.status().committee === null)).toEqual([true, true, false, false, false])
     await write(sessions[0]!, 'pay', 'new members')
@@ -258,7 +258,6 @@ describe('a bft-qc domain in a log session', () => {
     await mesh.settle()
     for (const s of sessions) expect(finalTexts(s, 'pay')).toEqual(['old members', 'new members'])
     expect(sessions[0]!.finality('pay').sequence!.policy).toEqual(next)
-    expect(genesis.domains[0]!.lane).toBe('settled-sequence')
     await mesh.close()
   }, 240_000)
 })
@@ -548,9 +547,9 @@ describe('a private domain one member orders, beside a public committee', () => 
     const blind = open(genesis, ids[1]!, clock)
     await reconcilePeerSessions(owner!, blind)
     expect(blind.finality('secret').sequence!.waiting).toEqual({ kind: 'key' })
-    // Not even the empty batch that would take the chain past a rotation
+    // Not even the empty batch that would take the chain past a change of the rules
     clock.t += 10
-    expect(await owner!.submitAuthority([{ relation: 'domain_finality', domain: 'secret', verifier: finalityBinding(sequencerPolicy(orderingKeyOf(ids[2]!).publicKeyHex, TIMING)) }])).toMatchObject({ ok: true })
+    expect(await owner!.submitAuthority([{ relation: 'domain_finality', domain: 'secret', verifier: finalityBinding(sequencerPolicy(orderingKeyOf(ids[1]!).publicKeyHex, { ...TIMING, windowMs: TIMING.windowMs + 1 })) }])).toMatchObject({ ok: true })
     clock.t += SLACK + 10
     await owner!.publishAnchors()
     await reconcilePeerSessions(owner!, blind)

@@ -3,7 +3,7 @@ import { resolve } from 'node:path'
 import { describe, expect, it } from 'vitest'
 import { bytesToHex, utf8 } from '@chronolog/canonical'
 import { STANDARD_AUTHORITY_RULES } from '@chronolog/datalog'
-import { ANYONE, PAGE, SIGNED_IN, STANDARD_AUTHORITY_RULES_REF, STANDARD_ROLES_REF } from '@chronolog/authority'
+import { ANYONE, NO_STEP, PAGE, SIGNED_IN, STANDARD_AUTHORITY_RULES_REF, STANDARD_ROLES_REF, USUAL_WAIT_MS } from '@chronolog/authority'
 import { encodeKernelCbor, signFact, type DomainProgram, type FactPart } from '@chronolog/kernel'
 import { QuickJsSandbox } from '@chronolog/materializer'
 import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
@@ -30,6 +30,7 @@ import { buildLogGenesis, createLog, createLogIdentity, LogService, LogSession, 
 import type { DomainLogGenesis, DomainPrivacy, VerifierBinding } from './log-session-types.js'
 import { decodeLogWire, encodeLogWire } from './log-wire.js'
 import { orderingKeyOf } from './ordering-key.fixture.js'
+import { stepFacts, withPasskey } from './ordering-step.fixture.js'
 import { PROGRAM_INLINE_MAX_BYTES, programRef } from './program-bodies.js'
 import { ANCHOR_QUORUM_PROFILE, DEFAULT_INTERPRETER, QUICKJS_INTERPRETER_REF, REDUCER_SANDBOX_PROFILE, SEQUENCE_REGISTRY, STANDARD_REGISTRY, STANDARD_USES } from './program-registry.js'
 import { sequencerPolicy } from './settled-sequence.js'
@@ -48,7 +49,7 @@ const NOTARY: VerifierBinding = { verifier: 'anchor-quorum', policy: notaryPolic
 
 function genesisOf(): DomainLogGenesis {
   return buildLogGenesis({
-    creator: owner, creatorAccountId: 'owner',
+    creator: owner, creatorAccountId: 'owner', signers: withPasskey(owner),
     createdAtMs: T0,
     domains: [
       { domain: 'notes', topics: ['list'], isDefaultDomain: true },
@@ -105,9 +106,9 @@ describe('genesis v2', () => {
     expect(genesis.roles).toBe(STANDARD_ROLES_REF)
     expect(genesis.grants).toEqual([{ subject: SIGNED_IN, role: 'writer', target: PAGE }])
     expect(genesis.authorityFinality.verifier).toBe('anchor-quorum')
-    expect(genesis.domains.map(d => [d.domain, d.lane, d.isDefaultDomain, d.privacy.content])).toEqual([
-      ['notes', 'authored-order', true, 'public'],
-      ['team', 'authored-order', false, { group: 'ab'.repeat(32) }],
+    expect(genesis.domains.map(d => [d.domain, d.isDefaultDomain, d.privacy.content])).toEqual([
+      ['notes', true, 'public'],
+      ['team', false, { group: 'ab'.repeat(32) }],
     ])
     expect(genesis.domains[0]!.privacy).toEqual(DEFAULT_DOMAIN_PRIVACY)
     expect(computeGenesisLogId(genesis)).toBe(genesis.logId)
@@ -145,12 +146,10 @@ describe('genesis v2', () => {
     expect(finalityOf(regs, 'nope')).toBeNull()
   })
 
-  it('refuses an unknown lane, a lane its verifier does not order, an invalid fact fuel and a malformed privacy, at creation and in the genesis check', async () => {
+  it('refuses a field it does not know, an invalid fact fuel and a malformed privacy, at creation and in the genesis check', async () => {
     const service = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
     const base = { creator: owner, creatorAccountId: 'owner', domains: [{ domain: 'app', topics: ['t'], isDefaultDomain: true }] }
-    await expect(createLog(service, { ...base, domains: [{ domain: 'app', topics: ['t'], lane: 'sideways' as never }] })).rejects.toThrow('DOMAIN_LANE_INVALID')
-    await expect(createLog(service, { ...base, domains: [{ domain: 'app', topics: ['t'], lane: 'settled-sequence' }] })).rejects.toThrow('DOMAIN_LANE_FINALITY_MISMATCH')
-    await expect(createLog(service, { ...base, domains: [{ domain: 'app', topics: ['t'], lane: 'authored-order', finality: sequencerPolicy(orderingKeyOf(owner).publicKeyHex) }] })).rejects.toThrow('DOMAIN_LANE_FINALITY_MISMATCH')
+    await expect(createLog(service, { ...base, domains: [{ domain: 'app', topics: ['t'], lane: 'settled-sequence' } as never] })).rejects.toThrow('OPTION_UNKNOWN')
     for (const factFuel of [0, -5, 1.5, MAX_FACT_FUEL + 1]) {
       await expect(createLog(service, { ...base, domains: [{ domain: 'app', topics: ['t'], factFuel }] })).rejects.toThrow('DOMAIN_FACT_FUEL_INVALID')
     }
@@ -162,7 +161,7 @@ describe('genesis v2', () => {
       const body = { ...genesis, nonce: bytesToHex(globalThis.crypto.getRandomValues(new Uint8Array(16))), domains: [{ ...genesis.domains[0]!, ...domain }] }
       return { ...body, logId: computeGenesisLogId(body) }
     }
-    await expect(service.openLog({ genesis: forge({ lane: 'settled-sequence' }) })).rejects.toThrow('DOMAIN_LANE_FINALITY_MISMATCH')
+    await expect(service.openLog({ genesis: forge({ lane: 'settled-sequence' }) })).rejects.toThrow('DOMAIN_RECORD_INVALID')
     await expect(service.openLog({ genesis: forge({ factFuel: MAX_FACT_FUEL + 1 }) })).rejects.toThrow('DOMAIN_FACT_FUEL_INVALID')
     // A verifier the standard registry does not name, or one the domain does not list
     await expect(service.openLog({ genesis: forge({ finality: { verifier: 'bft-qc', policy: 'none' } }) })).rejects.toThrow('REGISTRY_NAME_UNKNOWN')
@@ -209,9 +208,8 @@ describe('domain relations', () => {
     // A domain that names no list uses every standard name
     expect(domainRecordOf({ domain: 'plain', topics: ['t'] }).uses).toEqual(STANDARD_USES)
     const { base, genesis } = authority()
-    expect(base.domainLane.get('notes')).toEqual([{ from: GENESIS_POSITION, lane: 'authored-order' }])
     expect(base.domainPrivacy.get('team')).toEqual([{ from: GENESIS_POSITION, privacy: genesis.domains[1]!.privacy }])
-    expect(base.domainFinality.get('authority')).toEqual([{ from: GENESIS_POSITION, verifier: genesis.authorityFinality }])
+    expect(base.domainFinality.get('authority')).toEqual([{ from: GENESIS_POSITION, verifier: genesis.authorityFinality, step: NO_STEP }])
     expect(base.authorityRules).toEqual([{ from: GENESIS_POSITION, rules: STANDARD_AUTHORITY_RULES_REF }])
     // The standard registry entries, and every domain's list of the names it uses (default: all of them)
     expect([...base.registry]).toEqual([...STANDARD_REGISTRY].map(([name, entry]) => [name, [{ from: GENESIS_POSITION, ...entry }]]))
@@ -243,7 +241,7 @@ describe('domain relations', () => {
     const { apply, applyParts, genesis } = authority()
     const t = T0 + 700
     const regs = ok(apply(owner, t, [{ relation: 'domain_finality', domain: 'notes', verifier: NOTARY }]))
-    expect(regs.domainFinality.get('notes')!.at(-1)).toEqual({ from: t + 1, verifier: NOTARY })
+    expect(regs.domainFinality.get('notes')!.at(-1)).toEqual({ from: t + 1, verifier: NOTARY, step: { ...NO_STEP } })
     expect(finalityOf(regs, 'notes', t)?.keys).toEqual([])
     expect(finalityOf(regs, 'notes', t + 1)?.keys).toEqual([owner.publicKeyHex])
     // The authority domain's own finality rotates the same way
@@ -303,7 +301,7 @@ describe('domain relations', () => {
     expect(refused(apply(writer, t + 2, [{ relation: 'domain_uses', domain: 'notes', uses: ['anchor-quorum', 'aq-2'] }], listed))).toBe('AUTHORITY_UNAUTHORIZED')
     const both = ok(apply(owner, t + 2, [{ relation: 'domain_uses', domain: 'notes', uses: ['anchor-quorum', 'aq-2'] }], listed))
     const bound = ok(apply(owner, t + 3, [{ relation: 'domain_finality', domain: 'notes', verifier: { verifier: 'aq-2', policy: 'none' } }], both))
-    expect(bound.domainFinality.get('notes')!.at(-1)).toEqual({ from: t + 4, verifier: { verifier: 'aq-2', policy: 'none' } })
+    expect(bound.domainFinality.get('notes')!.at(-1)).toEqual({ from: t + 4, verifier: { verifier: 'aq-2', policy: 'none' }, step: { ...NO_STEP } })
     // Rotating the entry leaves the ref that held at every earlier position
     const later = ok(apply(owner, t + 10, [{ relation: 'registry_entry', registry: 'finality', name: 'aq-2', ref: rotated, profile: ANCHOR_QUORUM_PROFILE }], bound))
     expect(registryAt(later, 'aq-2', t + 4)?.ref).toBe(other)
@@ -366,27 +364,54 @@ describe('domain relations', () => {
     expect(source).toContain('next.seals.add(')
   })
 
-  it('domain_lane: authored order is accepted, the settled-sequence lane only with a verifier that orders it in the same fact, and an unknown lane is malformed', () => {
-    const { apply, applyParts } = authority()
-    const t = T0 + 900
-    expect(ok(apply(owner, t, [{ relation: 'domain_lane', domain: 'notes', lane: 'authored-order' }])).domainLane.get('notes')!.at(-1)).toEqual({ from: t + 1, lane: 'authored-order' })
-    expect(refused(apply(owner, t, [{ relation: 'domain_lane', domain: 'notes', lane: 'settled-sequence' }]))).toBe('DOMAIN_LANE_FINALITY_MISMATCH')
-    const sequenced = [
+  it('a step of the signers says who orders a domain: domain_finality changes its rules and nothing else of it', () => {
+    const { genesis, base, apply } = authority(), rules = authorityGenesisOf(genesis)
+    const key = () => orderingKeyOf(createLogIdentity()).publicKeyHex, [one, two] = [key(), key()], ordered = (k: string, windowMs = 1000) => finalityBinding(sequencerPolicy(k, { windowMs }))
+    let regs = ok(apply(owner, T0 + 900, [
       { relation: 'registry_entry', name: 'sequencer', ...SEQUENCE_REGISTRY.get('sequencer')! },
-      { relation: 'domain_uses', domain: 'notes', uses: [...STANDARD_USES, 'sequencer'].sort() },
-      { relation: 'domain_finality', domain: 'notes', verifier: finalityBinding(sequencerPolicy(orderingKeyOf(owner).publicKeyHex)) },
-    ] as const
-    expect(refused(apply(owner, t, [...sequenced]))).toBe('DOMAIN_LANE_FINALITY_MISMATCH')
-    const both = ok(apply(owner, t, [...sequenced, { relation: 'domain_lane', domain: 'notes', lane: 'settled-sequence' }]))
-    expect(both.domainLane.get('notes')!.at(-1)).toEqual({ from: t + 1, lane: 'settled-sequence' })
-    // The authority domain itself never leaves authored order
-    expect(refused(apply(owner, t, [{ relation: 'domain_lane', domain: 'authority', lane: 'settled-sequence' }]))).toBe('AUTHORITY_MALFORMED')
-    expect(refused(apply(writer, t, [{ relation: 'domain_lane', domain: 'notes', lane: 'authored-order' }]))).toBe('AUTHORITY_UNAUTHORIZED')
-    const sealed = ok(apply(owner, t, [{ relation: 'seal', action: 'lane', resource: 'notes' }]))
-    expect(refused(apply(owner, t + 1, [{ relation: 'domain_lane', domain: 'notes', lane: 'authored-order' }], sealed))).toBe('AUTHORITY_SEALED')
-    expect(refused(apply(owner, t, [{ relation: 'domain_lane', domain: 'nope', lane: 'authored-order' }]))).toBe('AUTHORITY_UNKNOWN_DOMAIN')
-    expect(refused(applyParts(owner, t, [{ kind: 'assertion', relation: 'domain_lane', tuple: ['notes', 'sideways'] }]))).toBe('AUTHORITY_MALFORMED')
-    expect(refused(applyParts(owner, t, [{ kind: 'assertion', relation: 'domain_lane', tuple: ['notes'] }]))).toBe('AUTHORITY_MALFORMED')
+      ...['notes', 'team'].map(domain => ({ relation: 'domain_uses' as const, domain, uses: [...STANDARD_USES, 'sequencer'].sort() })),
+    ])), at = T0 + 1000
+    const named = (orders: Readonly<Record<string, VerifierBinding>>): string => {
+      // By then nobody goes back over the step before any more (`MAX_FORMER`)
+      const [ask, say] = stepFacts(genesis.logId, owner, regs.signers.step, orders, at += USUAL_WAIT_MS)
+      const asked = applyAuthorityFact(rules, regs, evaluationOf(rules, regs), ask, at)
+      if (!asked.ok) return asked.code
+      const said = applyAuthorityFact(rules, asked.registers, evaluationOf(rules, asked.registers), say, at + 1)
+      if (!said.ok) return `${said.code}: ${said.reason}`
+      regs = said.registers
+      return 'ok'
+    }
+    const last = (domain: string) => regs.domainFinality.get(domain)!.at(-1)!
+    const change = (domain: string, verifier: VerifierBinding) => apply(owner, at += 10, [{ relation: 'domain_finality', domain, verifier }], regs)
+    expect(base.domainFinality.get('notes')!.map(s => s.step)).toEqual([NO_STEP])
+    expect(refused(change('notes', ordered(one)))).toBe('SIGNERS_BY_STEP')
+    expect(named({ notes: ordered(one) })).toBe('ok')
+    const first = regs.signers.step
+    expect(last('notes')).toEqual({ from: at + 2, verifier: ordered(one), step: { number: 1, hash: first.hash } })
+    // Its times change by whoever governs, under the same step
+    regs = ok(change('notes', ordered(one, 2000)))
+    expect(last('notes')).toEqual({ from: at + 1, verifier: ordered(one, 2000), step: { number: 1, hash: first.hash } })
+    for (const other of [ordered(two), NOTARY]) expect(refused(change('notes', other))).toBe('SIGNERS_BY_STEP')
+    // A step that names another domain counts here too
+    expect(named({ team: ordered(two) })).toBe('ok')
+    expect([last('notes'), last('team')].map(s => [s.from, s.step.number])).toEqual([[at + 2, 2], [at + 2, 2]])
+    expect(last('notes').verifier).toEqual(ordered(one, 2000))
+    // A key that orders one domain may take another; one that was replaced never comes back
+    expect(named({ notes: ordered(two) })).toBe('ok')
+    expect(named({ notes: ordered(one) })).toMatch('SIGNERS_INVALID')
+    expect(named({ notes: ordered(two, 3000) })).toMatch('SIGNERS_INVALID')
+    expect(named({ nope: ordered(key()) })).toMatch('SIGNERS_INVALID')
+    expect(named({ authority: ordered(key()) })).toMatch('AUTHORITY_MALFORMED')
+    expect(named({ notes: ordered(owner.publicKeyHex) })).toMatch('ORDERING_KEY_IN_USE')
+    expect(named({ notes: { ...ordered(key()), verifier: 'anchor-quorum' } })).toMatch('DOMAIN_LANE_FINALITY_MISMATCH')
+    // A sealed finality stays, and its orderer names the last step as every other does
+    regs = ok(apply(owner, at += 10, [{ relation: 'seal', action: 'finality', resource: 'notes' }], regs))
+    expect(named({ notes: ordered(key()) })).toMatch('sealed')
+    const count = regs.signers.step.number
+    expect(named({ team: NOTARY })).toBe('ok')
+    expect([last('notes').step.number, last('team').step.number, last('notes').verifier]).toEqual([count + 1, count + 1, ordered(two)])
+    expect(named({})).toBe('ok')
+    expect([last('notes').step.number, last('team').step.number]).toEqual([count + 2, count + 1])
   })
 
   it('registry_entry: an admin names a program; rules and hooks carry a body that hashes to their ref', () => {
@@ -493,7 +518,6 @@ describe('registers at a cut', () => {
       assertions: [
         { relation: 'domain_privacy', domain: 'notes', privacy: SEALED },
         { relation: 'domain_finality', domain: 'notes', verifier: NOTARY },
-        { relation: 'domain_lane', domain: 'notes', lane: 'authored-order' },
         { relation: 'registry_entry', registry: 'rules', name: 'mine', ref: programRef(source), profile: 'datalog/v1', body: source },
       ],
     })])

@@ -54,8 +54,7 @@ domain:
 interface DomainRecord {
   readonly domain: string
   readonly topics: readonly string[]
-  readonly lane: OrderingLane                // §2
-  readonly finality: VerifierBinding         // §3
+  readonly finality: VerifierBinding         // §3: also says how the domain is ordered (§2)
   readonly privacy: DomainPrivacy            // §6
   readonly uses: readonly string[]           // §4: the registry names the domain uses (default: every standard name)
 }
@@ -66,12 +65,17 @@ New authority relations, each needing `govern` (docs/AUTHORITY_MODEL.md §2.3) a
 
 | Relation | Sets | Seal action |
 | --- | --- | --- |
-| `domain_lane` | `{ domain, lane }` | `lane` |
 | `domain_finality` | `{ domain, verifier: VerifierBinding }` | `finality` |
 | `domain_privacy` | `{ domain, privacy: DomainPrivacy }` | `privacy` |
 | `domain_uses` | `{ domain, uses: registry names }` (§4) | `uses` |
 | `registry_entry` | `{ registry: 'interpreter' \| 'proof' \| 'finality' \| 'rules' \| 'hook', name, ref, profile, body? }` | `registry:<name>` |
 | `authority_rules` | `{ rules: cas ref, source?, hooks? }` (§5) | `authority_rules` |
+
+**Who orders a domain is changed by none of these**, only by a step of the log's signers
+([authority model](AUTHORITY_MODEL.md) §2.11): `{ orders: { <domain>: <its whole new finality> } }`. `domain_finality`
+changes everything else about it: times, the state's format, the verifier's version, and who closes a domain in
+authored order. If it names other keys that order, or gives a domain an order or takes it away, it is refused (`SIGNERS_BY_STEP`).
+Where `finality` is sealed, no step changes the domain's either.
 
 The genesis keeps only what must exist before the first authority fact:
 - the creator;
@@ -84,7 +88,8 @@ initial domain records and the initial rule set. This is a breaking change, and 
 
 ## 2. Ordering lanes
 
-A domain declares one lane.
+A domain has one of two lanes, and its finality says which: a policy whose keys certify batches makes it
+`settled-sequence`, any other `authored-order`.
 
 ### `authored-order` (today)
 
@@ -103,7 +108,7 @@ Order is decided by evidence: certified batches of fact ids. The settled prefix 
 heights `1..H`, one after the other, in the certificates' order and not by author time.
 
 ```ts
-interface SequenceBatch { height; prev; recovery; atMs; authorityMs; programs; ids; stateBefore? }   // height from 1; prev: the batch before, or the domain's genesis head
+interface SequenceBatch { height; prev; step; atMs; authorityMs; programs; ids; stateBefore? }   // height from 1; prev: the batch before, or the domain's genesis head
 interface SequenceCertificate { v: 1; logId; domain; batch; proof }  // proof: the signatures the domain's policy asks for
 ```
 
@@ -131,19 +136,28 @@ interface SequenceCertificate { v: 1; logId; domain; batch; proof }  // proof: t
   `authorityMs`, not at their own author times. So a program changes between two batches and never
   inside one. `programs` names what ran: the root of the domain's topics with the program each is
   bound to at that cut. A member that finds another root there refuses the batch.
-- **Recoveries are counted.** `recovery` is 0 until governance recovers the domain from a committee that
-  is lost, and each recovery adds one. A header with a lower number than the binding's is refused. One
-  with a higher number is not judged: the reader lacks the acts of that recovery
-  (`waiting: { kind: 'recovery', recovery }`, and `SEQUENCE_RECOVERY_UNKNOWN` from
-  `checkSequenceHeader`). A forged one costs nothing, because the chain goes on meanwhile.
+- **Every batch names the log's last step.** A step changes who signs or orders in the log. `step` is
+  `{ number, hash }`: how many there were, and the hash over the last one and all before it. Before the
+  first step they are 0 and 32 zero bytes. A header under another step than the binding's settles nothing there. If the
+  reader knows no such step, the facts that made it are missing here (`waiting: { kind: 'step', step }`). From
+  `checkSequenceHeader` it is an error of its own (`SEQUENCE_STEP_OTHER`). A forged one costs nothing,
+  because the chain goes on meanwhile.
+- **The hash tells steps apart, the number does not.** Two steps can follow the same one, and both can keep
+  the orderer. If it goes over from one to the other, it makes a batch of the same height under each,
+  and that is no contradiction. A device that goes over can also come from a longer chain of steps, so a lower
+  number is no sign of an earlier step.
 - **Facts first.** A replica that lacks a fact a batch names waits for it and does not decide without
   it. `finality(domain).sequence.waiting` says what the chain waits for: a certificate, the authority
-  domain, named facts, a verifier program, a conflict, a start height, a recovery it was not told of, the
-  group's key, or the application's state (below).
+  domain, named facts, a verifier program, a conflict, a step that goes on from further back, a step it was not
+  told of, the group's key, or the application's state (below).
 - **Two batches for one height** that both verify are a conflict. The replica keeps what it settled
-  and stops there. Governance goes on with a binding whose policy names a `start` (`{ height, head }`):
-  a replica that was not past that height follows the batches leading to that head. One that settled
-  the other batch stays stopped (`waiting: { kind: 'start' }`), because settled history does not change.
+  and stops there. The next step ends it, with another key.
+- **Every step needs a first batch**, also one that keeps the orderer. Its `prev` says which batch it goes on
+  from. Once a replica holds a step as final, nothing made under an earlier one settles there, but for the
+  batches that lead to that first one. Whoever orders from then on goes on from the newest batch it was shown.
+  If it names two batches to go on from, that is a conflict too, at whatever heights they are.
+- **A replica that settled more than the first batch goes on from** stops there
+  (`waiting: { kind: 'back', height }`), because settled history does not change.
 - **Batch atomicity is per fact.** A batch is an order, not a transaction. Reducers see facts one at
   a time. A multi-resource transaction is *one fact* with several parts, which every lane folds
   all-or-nothing.
@@ -282,14 +296,15 @@ seeds an entry only when one of its domains binds it (`SEQUENCE_REGISTRY`). Ther
 
 #### What the members sign
 
-The members sign the digest of a batch's header. The header is 129 bytes, or 229 with the
+The members sign the digest of a batch's header. The header is 161 bytes, or 261 with the
 root of the application's state, however many facts the batch names. Numbers are little-endian:
 
 | Bytes | Field |
 | --- | --- |
 | 8 | `height`, u64 |
 | 32 | `prev`, the digest of the batch before (`sequenceGenesisHead` at height 1) |
-| 4 | `recovery`, u32 |
+| 4 | `step.number`, u32 |
+| 32 | `step.hash` |
 | 8 | `atMs`, i64 |
 | 8 | `authorityMs`, i64 |
 | 32 | `programs`, the root of the domain's topics with the program each is bound to |
@@ -307,11 +322,11 @@ sequenceId = SHA-256("chronolog/sequence/v1" ‖ CBOR([logId, domain]))
 ```
 
 A sequencer signs the digest. A committee's members sign it with their committee's id, which covers
-the kind, log, domain, members with weights, and the position the binding is in force from.
+the kind, log, domain, the step's hash, members with weights, and the position the binding is in force from.
 
-`checkSequenceHeader({ logId, domain, policy, epoch, recovery, header, proof })` checks a certificate from its
+`checkSequenceHeader({ logId, domain, policy, epoch, step, header, proof })` checks a certificate from its
 header with the pinned verifier. It needs neither the ids nor the chain below. The caller must know
-that `policy` was in force at that height after `recovery` recoveries, and that the height follows a chain it trusts. Whoever has
+that `policy` was in force at that height under `step`, and that the height follows a chain it trusts. Whoever has
 the ids checks them with `headerNamesIds(header, ids)`. A header alone cannot show that the ids are
 distinct: a full replica checks that and refuses a batch with a duplicate. `proveBatchId(ids, index)`
 shows one id of a batch in at most about 0.5 KB, and `batchIdAt(header, index, proof)` reads it.
@@ -539,7 +554,7 @@ from the genesis and keeps no second switch.
   `finality(domain).sequence.waiting` is `{ kind: 'key' }`. A genesis cannot refuse this, because it
   does not say who will hold the key. A member that holds the sequencer's key works, also beside public
   domains with other verifiers in the same log. A blind orderer is not supported.
-- **What the lane shows of a private domain.** The domain record is public: name, topics, lane, the
+- **What the lane shows of a private domain.** The domain record is public: name, topics, the
   certifying keys, timing and the group's label. A certificate shows the domain, height, `prev`,
   `atMs`, `authorityMs`, the roots of the programs and of the authority, how many facts it orders, their ids, the root of the
   application's state and its key's number if the policy asks for them, and who signed. A header without its ids shows the same, less the ids. Peers send it only to
@@ -572,12 +587,14 @@ application domain's signer sets come from the authority domain's final cut:
   `from = r + 1` (for `authored-order`), or from the next height after the batch that settles the
   rotation's authority cut (for `settled-sequence`).
 - On `settled-sequence` that means: a rotation takes effect after the batch whose `authorityMs`
-  includes it, or at the height the new policy's `start` names. The old binding certifies that last
-  batch, without facts if there are none. A committee's id covers its members and the position of its
+  includes it. The old binding certifies that last batch, without facts if there are none. After a step it is the
+  new orderer's first batch that counts (§2), and nobody waits for the old one. A committee's id covers its members and the position of its
   binding, so votes of one committee mean nothing in the next.
-- A change of lane is `domain_lane` and `domain_finality` in one authority fact
-  (`DOMAIN_LANE_FINALITY_MISMATCH` otherwise). A log that did not bind the verifier at its genesis also
-  adds its `registry_entry` and `domain_uses`, which may be in the same fact.
+- A change of lane is a step that names the domain's new finality. A log that did not bind the verifier at its
+  genesis adds its `registry_entry` and `domain_uses` first. When a domain leaves its order, the last batch is still its
+  orderer's: if that one is lost, a step names another first.
+- **Every segment of a finality names the log's last step** (`step`, by number and hash). Each step begins a new segment
+  in every domain that has an order, also where the domain's finality stays the same.
 - The authority domain itself always folds in authored order under an anchor quorum. That is what lets
   a rotation reach every other domain, whatever their lanes, at one position.
 - A segment is known only once the authority domain is final through it (`signersKnownThrough`

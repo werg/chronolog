@@ -1,4 +1,5 @@
 import { expect } from 'vitest'
+import { NO_STEP } from '@chronolog/authority'
 import { bytesToHex } from '@chronolog/canonical'
 import { mldsa65PublicKeyFromSeedSync } from '@chronolog/crypto'
 import type { ProtocolEngineFactory } from '@chronolog/materializer/protocol-engine'
@@ -73,7 +74,7 @@ export const PROGRAMS = 'c'.repeat(64), AUTHORITY = 'd'.repeat(64)
 export const stateNamed = (root: string, format = 'test/state/v1'): BatchState => ({ format, root, key: 0, authority: AUTHORITY })
 /** The next batch over `chain`. */
 export const batchOver = (chain: Pick<SequenceChain, 'height' | 'head'>, batch: Pick<SequenceBatch, 'atMs' | 'ids'> & Partial<SequenceBatch>): SequenceBatch =>
-  ({ height: chain.height + 1, prev: chain.head, recovery: 0, authorityMs: batch.atMs, programs: PROGRAMS, ...batch })
+  ({ height: chain.height + 1, prev: chain.head, step: NO_STEP, authorityMs: batch.atMs, programs: PROGRAMS, ...batch })
 
 /** A committee over a network that loses whatever `cut` says, with every member's chain kept as a session would. */
 export class Network<D extends Driver> {
@@ -91,11 +92,11 @@ export class Network<D extends Driver> {
       index, store: new MemoryBytesStore(), chain: sequenceGenesis(LOG, DOMAIN), settled: [], certificates: [], facts: new Set(), equivocations: [], driver: null, appState: stateAt, skew: 0, ahead: 0,
     }))
   }
-  get committee() { return sequenceCommitteeId(LOG, DOMAIN, this.policy, 0) }
+  get committee() { return sequenceCommitteeId(LOG, DOMAIN, this.policy, NO_STEP, 0) }
   async start(index: number, options: { create?: true; seed?: number } = { create: true }): Promise<D> {
     const m = this.members[index]!, signer = keys[index]!
     m.driver = await this.kind.open({
-      logId: LOG, domain: DOMAIN, policy: m.ahead > 0 ? { ...this.policy, maxLeadMs: this.policy.maxFutureSkewMs } : this.policy, epoch: 0, signer, engine: this.kind.engine(), store: m.store, owner: 'test', clock: { now: () => this.clock.now() + m.skew, after: this.clock.after },
+      logId: LOG, domain: DOMAIN, policy: m.ahead > 0 ? { ...this.policy, maxLeadMs: this.policy.maxFutureSkewMs } : this.policy, step: NO_STEP, epoch: 0, signer, engine: this.kind.engine(), store: m.store, owner: 'test', clock: { now: () => this.clock.now() + m.skew, after: this.clock.after },
       ...(options.create === true ? { create: true as const } : {}),
       host: {
         chain: () => m.chain,
@@ -150,6 +151,6 @@ export class Network<D extends Driver> {
 
 /** The pinned verifier's answer: nothing the driver says about itself counts. */
 export async function verified(net: { readonly policy: SequencePolicy }, c: SequenceCertificate): Promise<boolean> {
-  const binding: SequenceBinding = { from: 0, policy: net.policy, program: SEQUENCE_PROGRAM, recovery: 0 }
+  const binding: SequenceBinding = { from: 0, policy: net.policy, program: SEQUENCE_PROGRAM, step: NO_STEP }
   return await new SequenceRuntime({ logId: LOG }).take(c, [binding]) === 'added'
 }

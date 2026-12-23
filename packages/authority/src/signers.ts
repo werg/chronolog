@@ -27,6 +27,7 @@
  */
 import { bytesToHex, type CborValue, encodeCanonicalCbor, sha256Sync } from '@chronolog/canonical'
 import { NO_END } from './seats.js'
+import { NO_STEP, type StepName } from './step.js'
 
 export type SignersQuorum = number | 'majority' | 'all' | 'any'
 export type ProofKind = 'passkey' | 'code'
@@ -80,12 +81,6 @@ export interface OwnerKeys {
 export interface Helpers {
   readonly weights: Readonly<Record<string, number>>
   readonly threshold: number
-}
-
-/** A step by its place: how many there were, and the hash over it and the one before. 0 and zeros at the start. */
-export interface StepName {
-  readonly number: number
-  readonly hash: string
 }
 
 export interface Signers {
@@ -182,7 +177,6 @@ export const MAX_HELPERS = 16
  * the former gives way: else a thief made so many that nobody could go back to the owner's list.
  */
 export const MAX_FORMER = 4
-const START = '0'.repeat(64)
 const NO_KEYS: OwnerKeys = { passkey: false, code: false, half: false }
 
 const howMany = ({ passkey, code, half }: OwnerKeys): number => Number(passkey) + Number(code) + Number(half)
@@ -257,7 +251,7 @@ type SignersNow = Omit<Signers, 'step' | 'former'>
 /** The state a log begins with. */
 export function firstSigners(first: SignersNow, lists: Iterable<readonly [string, SignerList]>, into: Pick<SignersState, 'lists'>): Signers {
   for (const [purpose, list] of lists) into.lists.set(purpose, list)
-  return { step: { number: 0, hash: START, keys: NO_KEYS }, former: [], ...first }
+  return { step: { ...NO_STEP, keys: NO_KEYS }, former: [], ...first }
 }
 
 /** A row as canonical CBOR has it: objects are maps by name. */

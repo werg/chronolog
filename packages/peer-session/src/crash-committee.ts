@@ -168,7 +168,7 @@ export class CrashCommittee {
     // Raft counts members: with weights, those it needs and those a certificate needs would differ
     if (sequenceMembers(options.policy).some(m => m.weight !== 1)) throw new Error('COMMITTEE_POLICY_UNSUPPORTED: members of a crash-quorum committee weigh the same')
     const journal = await openCommitteeJournal(options)
-    const committee = sequenceCommitteeId(options.logId, options.domain, options.policy, options.epoch)
+    const committee = sequenceCommitteeId(options.logId, options.domain, options.policy, options.step, options.epoch)
     const driver = new CrashCommittee(options, journal, committee, await journal.get<number>(`${committee}/height`) ?? 1)
     driver.poke()
     return driver
