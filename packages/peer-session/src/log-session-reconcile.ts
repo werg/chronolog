@@ -2,6 +2,7 @@ import { NegentropyReconciler, type NegentropyMessage } from '@chronolog/kernel'
 import type { HostRequestAction, SignedHostRequest } from './datalog-authority.js'
 import type { StoredLogEntry } from './log-session-types.js'
 import type { LogSession } from './log-session.js'
+import { PULL_PAGE_ENTRIES } from './log-session-wire-limits.js'
 
 /** Rounds one reconciliation runs at most; a result with `complete: false` is continued by the next. */
 const MAX_NEGENTROPY_ROUNDS = 64
@@ -45,12 +46,15 @@ export async function reconcileWithHost(session: LogSessionReconcileAccess,
     msg = localRes.nextMessage
   }
 
-  const missingEntries =
-    needFromHost.size === 0
-      ? []
-      : await session.withHostClock(() => session.host!.getEntriesByFactIds(session.logId, domain, [...needFromHost], {
-          reader: session.request('pull', session.logId, { domain }),
-        }))
+  const missingEntries: StoredLogEntry[] = []
+  for (let names = [...needFromHost]; names.length > 0;) {
+    const asked = names.slice(0, PULL_PAGE_ENTRIES)
+    const given = await session.withHostClock(() => session.host!.entriesNamed(session.logId, domain, asked, { reader: session.request('pull', session.logId, { domain }) }))
+    missingEntries.push(...given)
+    // What a full answer left out is asked for again. After one with nothing new the rest isn't there
+    const had = new Set(given.map(e => e.factId)), rest = names.filter(name => !had.has(name))
+    names = rest.length < names.length ? rest : names.slice(asked.length)
+  }
   const {added:downloaded} = await session.ingestEntries(domain,missingEntries)
   if (downloaded > 0) {
     await session.rebuildDomainEngine(domain)

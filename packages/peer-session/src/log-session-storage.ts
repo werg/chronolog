@@ -21,7 +21,6 @@ export const LogStoreKeys = {
   authorityRows: (logId: string) => `log/${logId}/ar/`,
   ingress: (logId: string) => `log/${logId}/ingress`,
   domain: (logId: string, domain: string) => `log/${logId}/d/${seg(domain)}`,
-  factIndex: (logId: string, domain: string) => `log/${logId}/d/${seg(domain)}/f/`,
   fact: (logId: string, domain: string, factId: string) => `log/${logId}/d/${seg(domain)}/f/${factId}`,
   lockbox: (logId: string, group: string, epoch: number, recipientHex: string) =>
     `log/${logId}/lb/${seg(group)}/${pad(epoch)}/${recipientHex}`,

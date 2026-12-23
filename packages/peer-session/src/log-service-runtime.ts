@@ -6,7 +6,7 @@ import { DEFAULT_SETTLEMENT, resolveSettlement, type ResolvedSettlement } from '
 import { assertKnownOptions, bytesToHex, compareBytes, hexToBytes, optionKeys, perfCount, perfMax, sha256Sync, throwHostFault, utf8, sameStep, type StepName } from '@chronolog/canonical'
 import { LOG_PRESENCE_TOPIC, logSignalDomain } from './log-signals.js'
 import type { ReferenceResult } from '@chronolog/datalog'
-import { authorId, computeFactId, decodeAnyEntry, encodeKernelCbor, importedFactOf, readVote, voteParts, type EntryHead, type EntryPart, verifyEnvelopeOuter, validateDeclaredContent, flowRulePermitsRead, verifySignedFact, type EncryptedFactEnvelope, type FactPart, type FactLabel, type NegentropyMessage, type SignedFact } from '@chronolog/kernel'
+import { authorId, computeFactId, decodeAnyEntry, encodeKernelCbor, entryId, entryRoot, importedFactOf, readVote, voteParts, type EntryHead, type EntryPart, verifyEnvelopeOuter, validateDeclaredContent, flowRulePermitsRead, verifySignedFact, type EncryptedFactEnvelope, type FactPart, type FactLabel, type NegentropyMessage, type SignedFact } from '@chronolog/kernel'
 import { buildProllyTree, diffProllyTreeHashes, mutateProllyTree, proveProllyLookup, proveProllyRange, rangeProllyEntries, type ProllyKeyMode, type ProveProllyRangeQuery } from '@chronolog/prolly'
 import {
   ContentAddressedStore,
@@ -244,6 +244,12 @@ function requestProblem(req: SignedHostRequest, action: HostRequestAction, logId
 function shownAuthorTime(entry: Partial<StoredLogEntry>): number | null {
   const t = entry.entry === undefined ? entry.publicFact?.authorTime ?? entry.encryptedEnvelope?.authorTime : entry.authorTime
   return typeof t === 'number' && Number.isSafeInteger(t) && t >= 0 ? t : null
+}
+
+/** An entry's own id, whatever copy this is, in hex. */
+function ownId(bytes: Uint8Array): string {
+  const entry = decodeAnyEntry(bytes)
+  return bytesToHex(entryId(entry.head, 'sealing' in entry ? entry.root : entryRoot(entry.seed, entry.parts)))
 }
 
 /** One of a call's entries: a fact, a sealed one, or an entry of a domain of votes with its author's key. */
@@ -1254,6 +1260,9 @@ export class LogService {
     const key = EntryKeys.entries(logId, entry.domain) + logTimeKey(seq)
     this.#put(key, entry)
     this.#put(LogStoreKeys.fact(logId, entry.domain, entry.factId), key)
+    // A sealed vote goes by the digest of its copy, and other votes name it by its own id (`entriesNamed`)
+    const own = entry.entry === undefined || entry.label === 'public' ? entry.factId : ownId(entry.entry)
+    if (own !== entry.factId) this.#put(LogStoreKeys.fact(logId, entry.domain, own), key)
     const content = entryContent(entry)
     if (content.length > 0) await this.#nameContent(logId, contentNamer.entry(entry.factId), content)
     // A hidden author time is at most what this clock allows ahead: index it there, so a reader
@@ -3089,10 +3098,15 @@ export class LogService {
     })
   }
 
-  getEntriesByFactIds(
+  /**
+   * The entries of `domain` that go by these names, each a copy's or an entry's own id: at most `PULL_PAGE_ENTRIES` names, and
+   * no more bytes than a page has, but always one. Those left out are missing here or have to be asked for again. For whoever
+   * may pull the domain, a domain of votes included. Whoever asks checks each by its digest, so nobody's word counts.
+   */
+  entriesNamed(
     logId: string,
     domain: string,
-    factIds: readonly string[],
+    names: readonly string[],
     options?: {
       /** Required for a non-public domain: a signed `pull` request by a reader of the log. */
       readonly reader?: SignedHostRequest<{ readonly domain: string }>
@@ -3100,19 +3114,17 @@ export class LogService {
   ): Promise<readonly StoredLogEntry[]> {
     return this.#run(async () => {
       const log = await this.#getLog(logId)
-      const dom = genesisRecordOf(log.genesis, domain)
-      if (!dom) throw new Error(`UNKNOWN_DOMAIN:${domain}`)
-      if (domainLabel(dom) !== 'public' || options?.reader !== undefined) {
-        if (options?.reader === undefined || options.reader.body.domain !== domain) throw new Error('PULL_UNAUTHORIZED')
-        const checked = await this.#checkRequest(log, options.reader, 'pull', 'read')
-        if (!checked.ok) throw new Error(`PULL_UNAUTHORIZED:${checked.reason}`)
+      await this.#checkDomainRead(log, domain, options?.reader)
+      if (!Array.isArray(names) || names.length > PULL_PAGE_ENTRIES) throw new Error(`ENTRY_NAMES_INVALID: at most ${PULL_PAGE_ENTRIES} names`)
+      const out = new Map<string, StoredLogEntry>()
+      let size = 0
+      for (let i = 0; i < names.length; i += 64) for (const entry of await Promise.all(names.slice(i, i + 64).map(name => this.#stored(logId, domain, name)))) {
+        if (entry === null || out.has(entry.factId)) continue
+        size += encodeRecord(entry).length
+        if (out.size > 0 && size > LOG_BATCH_BYTES) return [...out.values()]
+        out.set(entry.factId, entry)
       }
-      const out: StoredLogEntry[] = []
-      for (const id of factIds) {
-        const e = await this.#stored(logId, domain, id)
-        if (e !== null) out.push(e)
-      }
-      return out
+      return [...out.values()]
     })
   }
 
@@ -4435,7 +4447,7 @@ export const LOG_SERVICE_METHODS = [
   'submitEntries',
   'submitTogether',
   'reconcileUnsequenced',
-  'getEntriesByFactIds',
+  'entriesNamed',
   'publishExportedView',
   'draftExportedView',
   'proveExportedViewLookup',

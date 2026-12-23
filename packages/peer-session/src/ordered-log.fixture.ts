@@ -42,7 +42,7 @@ export async function orderedLog(authority: (keys: Keys) => SettlementPolicy) {
   const settle = async (...on: LogSession[]) => {
     for (let round = 0; round < 4; round++) {
       clock.t += TIMES.slackMs + 10
-      for (const s of on) await s.publishAnchors()
+      for (const s of on) await s.publishVotes()
       await gossip(...on)
       for (const s of on) await s.publishBatches()
       await gossip(...on)
