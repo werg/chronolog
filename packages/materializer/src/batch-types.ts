@@ -340,6 +340,11 @@ export interface BatchAbout {
   readonly adopts: readonly { readonly module: string; readonly how: 'same' | 'converts' }[]
   /** Instructions for each unit of fuel, before a fact is run alone. */
   readonly guard: number
+  /**
+   * Its commands count only in an entry whose part `approved` says that its author was asked about exactly them. The host sees to
+   * that, at the entry's place, before the program runs. The module writes the field only as `true`.
+   */
+  readonly approves: boolean
 }
 
 /** What a call may ask of the caller. Both answer at once, or throw one of the errors above. */
