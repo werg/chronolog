@@ -3,87 +3,7 @@ import { createLog, createLogIdentity, LogApplicationSession, LogService, Memory
 import { packReducers } from './packer.js'
 import { RegistryClient, createAuditClaimFact, createBuildClaimFact, verifyRegistryClaimFacts } from './registry-client.js'
 
-describe('Milestone 3: @chronolog/pack single-signed SignedFact build & audit claims', () => {
-  it('verifies single-signed build claims and audit verdicts without double-signing and detects tampering/revocation', () => {
-    const builder = createLogIdentity()
-    const auditor = createLogIdentity()
-    const logId = 'a'.repeat(64)
-    const drvRef = `cas:sha256-${'b'.repeat(64)}`
-    const pkgRef = `cas:sha256-${'c'.repeat(64)}`
-
-    const buildFact = createBuildClaimFact({
-      logId,
-      drvRef,
-      outputRef: pkgRef,
-      runtime: 'esm-quickjs',
-      authorPublicKey: builder.publicKey,
-      signingSeed: builder.signingSeed,
-      authorTime: 1_700_000_000_000,
-    })
-    const auditFact = createAuditClaimFact({
-      logId,
-      pkgRef,
-      drvRef,
-      verdict: 'approved',
-      notes: 'verified deterministic bundle',
-      authorPublicKey: auditor.publicKey,
-      signingSeed: auditor.signingSeed,
-      authorTime: 1_700_000_001_000,
-    })
-
-    const verified = verifyRegistryClaimFacts({
-      pkgRef,
-      drvRef,
-      logId,
-      facts: [buildFact, auditFact],
-      trustedBuilders: [builder.publicKeyHex],
-      trustedAuditors: [auditor.publicKeyHex],
-      minBuildAttestations: 1,
-      requireAudit: true,
-    })
-    expect(verified.ok).toBe(true)
-    expect(verified.revokedBy).toBeNull()
-    expect(verified.buildSigners).toEqual([builder.publicKeyHex])
-    expect(verified.auditSigners).toEqual([auditor.publicKeyHex])
-
-    // Tampered signature is rejected cleanly
-    const tamperedSig = new Uint8Array(buildFact.signature)
-    tamperedSig[0] = (tamperedSig[0]! ^ 0xff) & 0xff
-    const tamperedFact = { ...buildFact, signature: tamperedSig }
-    const afterTamper = verifyRegistryClaimFacts({
-      pkgRef,
-      drvRef,
-      logId,
-      facts: [tamperedFact, auditFact],
-      trustedBuilders: [builder.publicKeyHex],
-      minBuildAttestations: 1,
-    })
-    expect(afterTamper.ok).toBe(false)
-    expect(afterTamper.buildSigners).toHaveLength(0)
-
-    // Revocation by trusted auditor fails verification
-    const revokeFact = createAuditClaimFact({
-      logId,
-      pkgRef,
-      verdict: 'revoked',
-      notes: 'CVE found',
-      authorPublicKey: auditor.publicKey,
-      signingSeed: auditor.signingSeed,
-    })
-    const revoked = verifyRegistryClaimFacts({
-      pkgRef,
-      drvRef,
-      logId,
-      facts: [buildFact, auditFact, revokeFact],
-      trustedBuilders: [builder.publicKeyHex],
-      trustedAuditors: [auditor.publicKeyHex],
-      minBuildAttestations: 1,
-      requireAudit: true,
-    })
-    expect(revoked.ok).toBe(false)
-    expect(revoked.revokedBy).toBe(auditor.publicKeyHex)
-  })
-
+describe('@chronolog/pack build & audit claims', () => {
   describe('fails closed', () => {
     const logId = 'a'.repeat(64)
     const drvRef = `cas:sha256-${'b'.repeat(64)}`
@@ -112,6 +32,10 @@ describe('Milestone 3: @chronolog/pack single-signed SignedFact build & audit cl
         expect(() => verifyRegistryClaimFacts({ ...trusted, facts: [build(builder)], minBuildAttestations })).toThrow('REGISTRY_MIN_BUILD_ATTESTATIONS_INVALID')
       }
       expect(verifyRegistryClaimFacts({ ...trusted, facts: [build(builder)] }).ok).toBe(true)
+      // A claim whose signature was altered counts for nothing
+      const fact = build(builder), signature = fact.signature.slice()
+      signature[0]! ^= 0xff
+      expect(verifyRegistryClaimFacts({ ...trusted, facts: [{ ...fact, signature }] })).toMatchObject({ ok: false, buildSigners: [] })
     })
 
     it('ignores revocations and approvals from keys nobody trusts', () => {

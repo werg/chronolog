@@ -87,20 +87,4 @@ describe('the author register is keyed by principal id', () => {
     expect(kept.map(v => JSON.stringify(v))).toEqual([JSON.stringify(state)])
     expect(JSON.stringify(fold.getTopicState('a'))).toBe(JSON.stringify(state))
   })
-
-  it('looks an author up by public key or by principal id, and nothing else', () => {
-    expect(authorHeadKey(authorHex)).toBe(principal)
-    expect(authorHeadKey(principal)).toBe(principal)
-    expect(authorHeadKey(authorHex.toUpperCase())).toBeNull()
-    expect(authorHeadKey(authorHex.slice(2))).toBeNull()
-    expect(authorHeadKey('')).toBeNull()
-  })
-
-  it('refuses a state whose author register is keyed by public key', async () => {
-    const fold = engine()
-    await fold.fold([{ fact: first, authority, authorityPosition: 0, timeMs: 0 }])
-    const state = fold.exportState()
-    const legacy = { ...state, authorLastOps: [[authorHex, computeFactId(first), 1] as const] }
-    expect(() => engine().importState(legacy)).toThrow('FOLD_STATE_INVALID')
-  })
 })

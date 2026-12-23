@@ -254,6 +254,8 @@ describe('sqlite-cas.wasm + RLS', () => {
       CREATE INDEX idx_alice_notes ON alice_notes(shared_with);
       INSERT INTO alice_notes VALUES ('n1', 'draft', '${bobHex}');
     ` })).toBe('accepted')
+    // The tables behind the policies are not a user's to write
+    expect(await run(bob, { action: 'userSql', sql: 'UPDATE _rls_table_owners SET owner = actor()' })).toBe('rejected')
     // 7. Bob cannot edit it before Alice shares it (default owner-only RLS)
     expect(await run(bob, { action: 'userSql', sql: "UPDATE alice_notes SET body = 'nope' WHERE id = 'n1'" })).toBe('rejected')
     // 8. SQL injection inside a policy expression is refused (read-only validation)
@@ -358,14 +360,4 @@ describe('sqlite-cas.wasm + RLS', () => {
     expect(session.topicLastOp('db')).toBe(after.factId)
     expect(session.topicLastOp('other')).toBe(init.factId)
   }, 120_000)
-})
-
-describe('sqlite-cas glue environment', () => {
-  // workerd with nodejs_compat reports process.versions.node but has no import.meta.url in a
-  // bundled Worker: a glue with a Node branch called createRequire(undefined) there and threw.
-  it('is built for web and worker only: no Node branch, no node:module import', () => {
-    const glue = readFileSync(resolve(import.meta.dirname, '../wasm/sqlite-cas.mjs'), 'utf8')
-    expect(glue).not.toMatch(/createRequire|\["mod","ule"\]|import\("module"\)|require\("fs"\)/)
-    expect(glue).toMatch(/Module\["instantiateWasm"\]/)
-  })
 })

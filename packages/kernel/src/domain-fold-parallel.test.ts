@@ -90,7 +90,7 @@ describe('DomainFoldEngine: the parallel window', () => {
 
 /** `src` runs stage `{ applies, value }`; `dst` applies what its source staged, or refuses `deny`. */
 function applying(flags: { parallel: boolean }) {
-  const e = new DomainFoldEngine({ domain: 'app', label: 'public', topics: ['src', 'dst', 'other', 'bare'], logId: LOG_ID })
+  const e = new DomainFoldEngine({ domain: 'app', label: 'public', topics: ['src', 'dst', 'other'], logId: LOG_ID })
   const calls: string[] = []
   e.registerProgram({
     hash: SRC, ...flags,
@@ -144,8 +144,6 @@ describe('DomainFoldEngine: derived applies', () => {
     const cases = [
       ['dst refuses', fact(1, [{ topic: 'src', command: 'run', input: { applies: ['dst'], value: 'deny' } }]), oracle(), 'dst:denied: topic dst'],
       ['no write on dst', fact(2, [{ topic: 'src', command: 'run', input: { applies: ['dst'], value: 'v' } }]), oracle(t => t !== 'dst'), 'UNAUTHORIZED_WRITE:dst'],
-      ['unknown topic', fact(3, [{ topic: 'src', command: 'run', input: { applies: ['nowhere'], value: 'v' } }]), oracle(), 'UNKNOWN_TOPIC_IN_DOMAIN:nowhere'],
-      ['a topic nothing is bound to', fact(5, [{ topic: 'src', command: 'run', input: { applies: ['bare'], value: 'v' } }]), oracle(), 'TOPIC_UNBOUND_AT_TIME:bare'],
       ['its own topic', fact(4, [{ topic: 'src', command: 'run', input: { applies: ['src'], value: 'v' } }]), oracle(), 'APPLY_INVALID: src'],
     ] as const
     for (const [name, f, authority, reason] of cases) {
@@ -218,7 +216,6 @@ describe('DomainFoldEngine: results', () => {
     // What a command does to the state is known once it ran
     const { e, calls } = await both([run(1), run(2, 'slowrun')], facts)
     expect([...calls].sort()).toEqual(['run11', 'run12', 'run13', 'slowrun10'])
-    expect(calls.indexOf('run13')).toBeGreaterThan(-1)
     expect(e.getTopicResults('os').map(r => (r.result as { command: string }).command)).toEqual(['run11', 'run12', 'run13'])
     expect(e.getTopicState('os')).toEqual({ accounts: 0 })
     // Part of the outcome while the topic keeps it

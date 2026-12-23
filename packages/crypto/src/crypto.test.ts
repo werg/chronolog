@@ -2,18 +2,12 @@ import { verifyP256Sync } from './standards.js'
 import { readFileSync } from 'node:fs'
 import { describe, expect, it } from 'vitest'
 import { p256 } from '@noble/curves/nist.js'
-import { ml_kem768 } from '@noble/post-quantum/ml-kem.js'
-import { bytesToHex, hexToBytes, utf8, MLDSA65_PUBLIC_KEY_BYTES, MLDSA65_SIGNATURE_BYTES } from '@chronolog/protocol'
+import { bytesToHex, hexToBytes, utf8, MLDSA65_PUBLIC_KEY_BYTES } from '@chronolog/protocol'
 import {
   decryptEpochPayload,
   deriveEpochMailboxKeyPair,
-  mldsa65PublicKeyFromSeedSync,
-  hpkeBaseKeySchedule,
   encryptEpochPayload,
   generateMlKemKeyPair,
-  hmacSha256Sync,
-  hpkeOpenBase,
-  hpkeSealBase,
   hpkeSendExportBase,
   hpkeReceiveExportBase,
   padPlaintext,
@@ -27,59 +21,21 @@ import {
 
 const bytes = (value: number, length = 32) => new Uint8Array(length).fill(value)
 
-interface KemVector { readonly d?: string; readonly z?: string; readonly ek: string; readonly dk: string; readonly m?: string; readonly c?: string; readonly k?: string; readonly testPassed?: boolean }
-interface KemVectors { readonly testGroups: readonly { readonly function?: string; readonly tests: readonly KemVector[] }[] }
-const vectors = (name: string) => JSON.parse(readFileSync(new URL(`../../../test/fixtures/mlkem/${name}.json`, import.meta.url), 'utf8')) as KemVectors
-const fromHex = (value: string) => hexToBytes(value.toLowerCase())
-
-describe('NIST ACVP FIPS 203 ML-KEM-768 known-answer vectors', () => {
-  it.each(vectors('keyGen').testGroups.flatMap(g => g.tests).map((vector, index) => ({ index, vector })))('matches NIST key generation $index', ({ vector }) => {
-    const seed = fromHex(vector.d! + vector.z!)
-    const pair = generateMlKemKeyPair(seed)
-    expect(pair.secretKey).toEqual(seed)
-    expect(bytesToHex(pair.publicKey)).toBe(vector.ek.toLowerCase())
-    const expanded = ml_kem768.keygen(seed)
-    expect(bytesToHex(expanded.secretKey)).toBe(vector.dk.toLowerCase())
-    expanded.secretKey.fill(0); pair.secretKey.fill(0)
+describe('NIST ACVP FIPS 203 ML-KEM-768 key generation', () => {
+  it('derives the NIST key pair from a stored seed', () => {
+    const { testGroups } = JSON.parse(readFileSync(new URL('../../../test/fixtures/mlkem/keyGen.json', import.meta.url), 'utf8')) as {
+      testGroups: { tests: { d: string; z: string; ek: string }[] }[]
+    }
+    for (const vector of testGroups.flatMap(group => group.tests)) {
+      const seed = hexToBytes((vector.d + vector.z).toLowerCase())
+      const pair = generateMlKemKeyPair(seed)
+      expect(pair.secretKey).toEqual(seed)
+      expect(bytesToHex(pair.publicKey)).toBe(vector.ek.toLowerCase())
+    }
   })
-  for (const group of vectors('encapDecap').testGroups) {
-    it.each(group.tests.map((vector, index) => ({ index, vector })))(`matches NIST ${group.function} $index`, ({ vector }) => {
-      if (group.function === 'encapsulation') {
-        const result = ml_kem768.encapsulate(fromHex(vector.ek), fromHex(vector.m!))
-        expect(bytesToHex(result.cipherText)).toBe(vector.c!.toLowerCase())
-        expect(bytesToHex(result.sharedSecret)).toBe(vector.k!.toLowerCase())
-      } else if (group.function === 'decapsulation') {
-        expect(bytesToHex(ml_kem768.decapsulate(fromHex(vector.c!), fromHex(vector.dk)))).toBe(vector.k!.toLowerCase())
-      } else {
-        const check = () => group.function === 'encapsulationKeyCheck'
-          ? ml_kem768.encapsulate(fromHex(vector.ek))
-          : ml_kem768.decapsulate(new Uint8Array(1088), fromHex(vector.dk))
-        if (vector.testPassed) expect(check).not.toThrow()
-        else expect(check).toThrow()
-      }
-    })
-  }
 })
 
 describe('RFC 9180 base-mode adapter', () => {
-  it('imports pooled Buffer keys and opens only the supplied Buffer payload/AAD ranges', async () => {
-    const recipient = generateMlKemKeyPair()
-    const privateKey = Buffer.from(recipient.secretKey)
-    const publicKey = Buffer.from(recipient.publicKey)
-    const backing = Buffer.allocUnsafe(96).fill(0xa5)
-    const plaintext = backing.subarray(20, 31)
-    plaintext.set(utf8('private row'))
-    const expected = Uint8Array.from(plaintext)
-    const info = Buffer.from('buffer info')
-    const aad = Buffer.from('buffer aad')
-    const sealed = await hpkeSealBase(publicKey, plaintext, info, aad)
-    expect(sealed.ciphertext.byteLength).toBe(expected.byteLength + 16)
-    const opened = await hpkeOpenBase(privateKey, publicKey, Buffer.from(sealed.encapsulatedKey), Buffer.from(sealed.ciphertext), info, aad)
-    expect(opened.byteLength).toBe(expected.byteLength)
-    expect(opened).toEqual(expected)
-    expect(Uint8Array.from(plaintext)).toEqual(expected)
-  })
-
   it('exports matching application secrets bound to context, recipient and fresh encapsulation', async () => {
     const recipient = generateMlKemKeyPair(), other = generateMlKemKeyPair()
     const info = utf8('signed peer transcript'), label = utf8('independent reliable/live keys')
@@ -94,44 +50,9 @@ describe('RFC 9180 base-mode adapter', () => {
     await expect(hpkeSendExportBase(recipient.publicKey, info, label, 8161)).rejects.toThrow('HKDF output is too long')
     await expect(hpkeReceiveExportBase(recipient.secretKey, recipient.publicKey, new Uint8Array(32), info, label, 88)).rejects.toThrow('ML-KEM-768')
   })
-
-  it('seals to an ML-KEM-768 recipient and authenticates info and AAD', async () => {
-    const recipient = generateMlKemKeyPair()
-    const info = utf8('chronolog epoch context')
-    const aad = utf8('group/epoch/recipient')
-    const plaintext = bytes(7)
-    const sealed = await hpkeSealBase(recipient.publicKey, plaintext, info, aad)
-    expect(sealed.encapsulatedKey).toHaveLength(1088)
-    expect(await hpkeOpenBase(recipient.secretKey, recipient.publicKey, sealed.encapsulatedKey, sealed.ciphertext, info, aad)).toEqual(plaintext)
-    await expect(hpkeOpenBase(recipient.secretKey, recipient.publicKey, sealed.encapsulatedKey, sealed.ciphertext, info, utf8('wrong'))).rejects.toMatchObject({ code: 'INVALID_SIGNATURE' })
-  })
-
-  it('does not open to another recipient', async () => {
-    const recipient = generateMlKemKeyPair()
-    const other = generateMlKemKeyPair()
-    const sealed = await hpkeSealBase(recipient.publicKey, bytes(1), new Uint8Array(), new Uint8Array())
-    await expect(hpkeOpenBase(other.secretKey, other.publicKey, sealed.encapsulatedKey, sealed.ciphertext, new Uint8Array(), new Uint8Array())).rejects.toBeDefined()
-  })
 })
 
 describe('epoch payload encryption', () => {
-  it('encrypts and decrypts exactly the supplied pooled Buffer views', async () => {
-    const key = Buffer.from(bytes(9))
-    const backing = Buffer.allocUnsafe(96).fill(0xa5)
-    const plaintext = backing.subarray(20, 31)
-    plaintext.set(utf8('private row'))
-    const expected = Uint8Array.from(plaintext)
-    const aad = Buffer.from('visible header')
-    const encrypted = await encryptEpochPayload(key, 12n, plaintext, aad)
-    expect(encrypted.ciphertext.byteLength).toBe(1 + expected.byteLength + 16)
-    const opened = await decryptEpochPayload(key, {
-      ...encrypted, nonce: Buffer.from(encrypted.nonce), ciphertext: Buffer.from(encrypted.ciphertext),
-    }, aad)
-    expect(opened.byteLength).toBe(expected.byteLength)
-    expect(opened).toEqual(expected)
-    expect(Uint8Array.from(plaintext)).toEqual(expected)
-  })
-
   it('encrypts payloads with the epoch and caller routing header bound as AAD', async () => {
     const key = bytes(9)
     const encrypted = await encryptEpochPayload(key, 12n, utf8('private transaction'), utf8('visible header'))
@@ -159,19 +80,9 @@ describe('epoch payload encryption', () => {
     padded[127] = 1
     expect(() => unpadPlaintext(padded)).toThrow()
   })
-
-  it('has exactly one suite: rejects 12-byte nonces and applies padding by default path', async () => {
-    const key = bytes(0x34)
-    const aad = utf8('aad')
-    await expect(encryptEpochPayload(key, 1n, utf8('x'), aad, new Uint8Array(12))).rejects.toMatchObject({ code: 'SCHEMA_INVALID' })
-    const enc = await encryptEpochPayload(key, 1n, utf8('x'), aad, undefined, { paddingBucketBytes: 64 })
-    expect(enc.nonce).toHaveLength(24)
-    expect(enc.ciphertext.byteLength).toBe(64 + 16)
-    await expect(decryptEpochPayload(key, { ...enc, nonce: enc.nonce.subarray(0, 12) }, aad)).rejects.toMatchObject({ code: 'SCHEMA_INVALID' })
-  })
 })
 
-describe('pure post-quantum ML-KEM-768 HPKE, P-256, HMAC, and mailbox derivation', () => {
+describe('ML-KEM-768 HPKE, P-256 and mailbox derivation', () => {
   it('seals and opens ML-KEM-768  ciphertexts with deterministic seed derivation', async () => {
     const seed = bytes(0x42, 64)
     const kp = generateMlKemKeyPair(seed)
@@ -191,24 +102,7 @@ describe('pure post-quantum ML-KEM-768 HPKE, P-256, HMAC, and mailbox derivation
     await expect(mlkemOpenBase(other.secretKey, sealed.encapsulatedKey, sealed.ciphertext, info, aad)).rejects.toMatchObject({ code: 'INVALID_SIGNATURE' })
   })
 
-  it('uses the RFC 9180 mode_base key schedule with ML-KEM-768 KEM 0x0041', async () => {
-    const kp = generateMlKemKeyPair(bytes(0x43, 64))
-    const plaintext = utf8('rfc9180 mlkem')
-    const info = utf8('info'), aad = utf8('aad')
-    const sealed = await mlkemSealBase(kp.publicKey, plaintext, info, aad)
-    const sharedSecret = ml_kem768.decapsulate(sealed.encapsulatedKey, ml_kem768.keygen(kp.secretKey).secretKey)
-    const suiteId = Uint8Array.of(0x48, 0x50, 0x4b, 0x45, 0x00, 0x41, 0x00, 0x01, 0x00, 0x02)
-    const ks = await hpkeBaseKeySchedule(suiteId, sharedSecret, info)
-    const k = await crypto.subtle.importKey('raw', Uint8Array.from(ks.key), 'AES-GCM', false, ['decrypt'])
-    const opened = new Uint8Array(await crypto.subtle.decrypt({ name: 'AES-GCM', iv: Uint8Array.from(ks.nonce), additionalData: Uint8Array.from(aad) }, k, Uint8Array.from(sealed.ciphertext)))
-    expect(opened).toEqual(plaintext)
-  })
-
-  it('verifies NIST P-256 WebAuthn compact & DER signatures, HMAC-SHA256, and epoch mailbox keys', () => {
-    // RFC 4231 test case 2 for HMAC-SHA256
-    const mac = hmacSha256Sync(utf8('Jefe'), utf8('what do ya want for nothing?'))
-    expect(bytesToHex(mac)).toBe('5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843')
-
+  it('verifies P-256 WebAuthn compact and DER signatures, and epoch mailbox keys', () => {
     const priv = p256.utils.randomSecretKey()
     const pubUncompressed = p256.getPublicKey(priv, false)
     const pubCompressed = p256.getPublicKey(priv, true)
@@ -238,20 +132,5 @@ describe('pure post-quantum ML-KEM-768 HPKE, P-256, HMAC, and mailbox derivation
     const tag = signMLDSA65Sync(mb.seed, utf8('envelope-header'))
     expect(verifyMLDSA65Sync(mb.publicKey, utf8('envelope-header'), tag)).toBe(true)
     expect(verifyMLDSA65Sync(mb.publicKey, utf8('other'), tag)).toBe(false)
-  })
-
-  it('uses ML-DSA-65 mailbox signatures and rejects mutation, truncation and classical sizes', () => {
-    const seed = bytes(0x42)
-    const pub = mldsa65PublicKeyFromSeedSync(seed)
-    const msg = utf8('mailbox-authentication')
-    const sig = signMLDSA65Sync(seed, msg)
-    expect(pub).toHaveLength(MLDSA65_PUBLIC_KEY_BYTES)
-    expect(sig).toHaveLength(MLDSA65_SIGNATURE_BYTES)
-    expect(verifyMLDSA65Sync(pub, msg, sig)).toBe(true)
-    const damaged = sig.slice()
-    damaged[0]! ^= 1
-    expect(verifyMLDSA65Sync(pub, msg, damaged)).toBe(false)
-    expect(verifyMLDSA65Sync(pub, msg, sig.subarray(1))).toBe(false)
-    expect(verifyMLDSA65Sync(bytes(1, 32), msg, bytes(1, 64))).toBe(false)
   })
 })

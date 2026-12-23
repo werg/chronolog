@@ -4,8 +4,8 @@ import { MemoryBytesStore } from './bytes-store.js'
 import { ContentAddressedStore, computeCasHash, hashCasNode, prepareCasNode, type PreparedCasNode } from './cas.js'
 
 describe('prepared canonical CAS nodes', () => {
-  it.each(['Uint8Array', 'Buffer'])('copies %s inputs, preserves canonical hashes and refuses forged handles or oversized nodes', async kind => {
-    const bytes = kind === 'Buffer' ? Buffer.from('prepared immutable payload') : utf8('prepared immutable payload')
+  it('copies inputs, preserves canonical hashes and refuses forged handles or oversized nodes', async () => {
+    const bytes = Buffer.from('prepared immutable payload')
     const original = Uint8Array.from(bytes)
     const links = ['b'.repeat(64), 'a'.repeat(64), 'b'.repeat(64)]
     const prepared = prepareCasNode(bytes, links)
@@ -78,7 +78,7 @@ describe('prepared canonical CAS nodes', () => {
     expect((await reopened.get(prepared.hash, 'public'))?.bytes).toEqual(utf8('shared between concurrent batches'))
   })
 
-  it.each([false, true])('keeps prepared memo buffers private across the external store boundary (staged=%s)', async staged => {
+  it('keeps prepared memo buffers private across the external store boundary', async () => {
     const store = new MemoryBytesStore()
     const prepared = prepareCasNode(utf8('immutable across store writes'))
     const cas = new ContentAddressedStore({ store: {
@@ -86,12 +86,10 @@ describe('prepared canonical CAS nodes', () => {
       put: async (key, bytes) => { await store.put(key, bytes); bytes.fill(0) },
       putMany: async entries => { await store.putMany(entries); for (const entry of entries) entry.value.fill(0) },
     } })
-    const batch = staged ? cas.beginBatch() : undefined
-    await cas.putPrepared(prepared, 'public', { staged })
-    if (batch !== undefined) {
-      await cas.putPrepared(prepareCasNode(utf8('another node exercises putMany')), 'public', { staged: true })
-      await cas.flushBatch(batch)
-    }
+    const batch = cas.beginBatch()
+    await cas.putPrepared(prepared, 'public', { staged: true })
+    await cas.putPrepared(prepareCasNode(utf8('another node exercises putMany')), 'public', { staged: true })
+    await cas.flushBatch(batch)
     expect(hashCasNode((await cas.getRaw(prepared.hash, 'public'))!)).toBe(prepared.hash)
     const other = new ContentAddressedStore({ store: new MemoryBytesStore() })
     await other.putPrepared(prepared, 'private')

@@ -115,16 +115,14 @@ describe(`ML-DSA-65 wasm against noble (seed ${SEED})`, () => {
   })
 })
 
-describe('ML-DSA-65 signing keys held by the module', () => {
-  it('destroying a key handle drops its expanded key from the module; signing again with the seed expands it anew', async () => {
-    const seed = generator('destroy')(32)
-    const handle = await importSigningPrivateKey(seed)
-    handle.sign(utf8('first'))
-    const held = mldsa65KeyExpansions()
-    handle.sign(utf8('second'))
-    expect(mldsa65KeyExpansions()).toBe(held)
-    destroySigningPrivateKey(handle)
-    signMLDSA65Sync(seed, utf8('third'))
-    expect(mldsa65KeyExpansions()).toBe(held + 1)
-  })
+it('destroying a key handle drops its expanded key from the module', async () => {
+  const seed = new Uint8Array(32).fill(91)
+  const handle = await importSigningPrivateKey(seed)
+  handle.sign(utf8('first'))
+  const held = mldsa65KeyExpansions()
+  handle.sign(utf8('second'))
+  expect(mldsa65KeyExpansions()).toBe(held)
+  destroySigningPrivateKey(handle)
+  signMLDSA65Sync(seed, utf8('third'))
+  expect(mldsa65KeyExpansions()).toBe(held + 1)
 })

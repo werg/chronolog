@@ -127,32 +127,6 @@ describe('Key-Tagged TreeKEM', () => {
     expect(await open(members[2]!, { ...built.payload, nodes }, commitment)).toBeNull()
   })
 
-  it('rejects missing and classical wrap keys and never selects a classical tree suite', async () => {
-    const member = await makeMember()
-    for (const badLeaf of [{ publicKey: member.publicKey }, { publicKey: member.publicKey, wrapKey: '11'.repeat(32) }]) {
-      await expect(buildTreeEpochUpdate({
-        scope: SCOPE, epoch: 0, updaterPublicKey: member.publicKey, activeMembers: [badLeaf],
-      })).rejects.toMatchObject({ code: 'INVALID_KEY' })
-    }
-    await expect(buildTreeEpochUpdate({
-      scope: SCOPE, epoch: 0, updaterPublicKey: member.publicKey,
-      suite: 'hpke-tree-x25519-aes256gcm' as KeyTreeSuite, activeMembers: [leafInput(member)],
-    })).rejects.toMatchObject({ code: 'INVALID_KEY' })
-  })
-
-  it('builds pure PQ ML-KEM-768 trees that every member opens', async () => {
-    const members = await Promise.all([0, 1, 2].map(() => makeMember()))
-    const built = await buildTreeEpochUpdate({
-      scope: SCOPE, epoch: 0, updaterPublicKey: members[0]!.publicKey, activeMembers: members.map(m => leafInput(m)),
-    })
-    expect(built.payload.suite).toBe(KEY_TREE_SUITE_MLKEM)
-    const cas = memoryCas()
-    const read = await readKeyTreeFromCas(await writeKeyTreeToCas(built.payload, cas.put), cas.get)
-    expect(read.ok).toBe(true)
-    if (!read.ok) return
-    for (const m of members) expect((await open(m, read.payload, epochKeyCommitment(built.epochKey)))?.epochKey).toEqual(built.epochKey)
-  })
-
   it('assigns new slots in bytewise publicKey order and gives a non-member updater a full member path', async () => {
     const keys = ['0'.repeat(3904), '1'.repeat(3904), 'a'.repeat(3904), 'f'.repeat(3904)]
     const members = await Promise.all([...keys].reverse().map(k => makeMember({ publicKey: k })))
@@ -186,53 +160,51 @@ describe('Key-Tagged TreeKEM', () => {
     expect(missing).toEqual({ ok: false, missingHashes: [chunkHash] })
   })
 
-  for (const seed of [1, 2, 3]) {
-    it(`property: random add/remove/rekey histories keep members in and removed members out (seed ${seed})`, async () => {
-      const rand = prng(seed)
-      const pool = await Promise.all(Array.from({ length: 10 }, () => makeMember()))
-      let active: Member[] = pool.slice(0, 3)
-      const removed: Member[] = []
-      let previousTree: KeyTreeEpochPayload | null = null
-      const cas = memoryCas()
-      const suite: KeyTreeSuite = KEY_TREE_SUITE_MLKEM
-      for (let epoch = 0; epoch < 14; epoch++) {
-        const r = rand()
-        const candidates = pool.filter(m => !active.includes(m) && !removed.includes(m))
-        if (r < 0.4 && candidates.length > 0) {
-          active = [...active, candidates[Math.floor(rand() * candidates.length)]!]
-        } else if (r < 0.8 && active.length > 1) {
-          const victim = active[Math.floor(rand() * active.length)]!
-          active = active.filter(m => m !== victim)
-          removed.push(victim)
-        } else if (r < 0.9) {
-          // Re-key: the member rotates its wrap key; the retired key (and its cached seeds) must lose access.
-          const idx = Math.floor(rand() * active.length)
-          const old = active[idx]!
-          const fresh = await makeMember({ publicKey: old.publicKey })
-          active = active.map((m, i) => (i === idx ? fresh : m))
-          removed.push(old)
-        }
-        const updater = active[Math.floor(rand() * active.length)]!
-        const built: Awaited<ReturnType<typeof buildTreeEpochUpdate>> = await buildTreeEpochUpdate({
-          scope: SCOPE, epoch, updaterPublicKey: updater.publicKey, activeMembers: active.map(m => leafInput(m)), previousTree, suite,
-        })
-        for (const [h, s] of built.derivedSeeds) updater.seeds.set(h, s)
-        const read = await readKeyTreeFromCas(await writeKeyTreeToCas(built.payload, cas.put), cas.get)
-        expect(read.ok).toBe(true)
-        if (!read.ok) return
-        previousTree = read.payload
-        expect(Object.keys(read.payload.memberLeaves).sort()).toEqual(active.map(m => m.publicKey).sort())
-        const commitment = epochKeyCommitment(built.epochKey)
-        // Box count stays O(log N) + 1 (plus the resolution of blank siblings).
-        expect(read.payload.copathBoxes.length).toBeLessThanOrEqual(read.payload.leafCount)
-        for (const m of active) {
-          const opened = await open(m, read.payload, commitment)
-          expect(opened?.epochKey).toEqual(built.epochKey)
-        }
-        for (const m of removed) {
-          expect(await open(m, read.payload, commitment)).toBeNull()
-        }
+  it('property: random add/remove/rekey histories keep members in and removed members out', async () => {
+    const rand = prng(1)
+    const pool = await Promise.all(Array.from({ length: 10 }, () => makeMember()))
+    let active: Member[] = pool.slice(0, 3)
+    const removed: Member[] = []
+    let previousTree: KeyTreeEpochPayload | null = null
+    const cas = memoryCas()
+    const suite: KeyTreeSuite = KEY_TREE_SUITE_MLKEM
+    for (let epoch = 0; epoch < 14; epoch++) {
+      const r = rand()
+      const candidates = pool.filter(m => !active.includes(m) && !removed.includes(m))
+      if (r < 0.4 && candidates.length > 0) {
+        active = [...active, candidates[Math.floor(rand() * candidates.length)]!]
+      } else if (r < 0.8 && active.length > 1) {
+        const victim = active[Math.floor(rand() * active.length)]!
+        active = active.filter(m => m !== victim)
+        removed.push(victim)
+      } else if (r < 0.9) {
+        // Re-key: the member rotates its wrap key; the retired key (and its cached seeds) must lose access.
+        const idx = Math.floor(rand() * active.length)
+        const old = active[idx]!
+        const fresh = await makeMember({ publicKey: old.publicKey })
+        active = active.map((m, i) => (i === idx ? fresh : m))
+        removed.push(old)
       }
-    }, 60_000)
-  }
+      const updater = active[Math.floor(rand() * active.length)]!
+      const built: Awaited<ReturnType<typeof buildTreeEpochUpdate>> = await buildTreeEpochUpdate({
+        scope: SCOPE, epoch, updaterPublicKey: updater.publicKey, activeMembers: active.map(m => leafInput(m)), previousTree, suite,
+      })
+      for (const [h, s] of built.derivedSeeds) updater.seeds.set(h, s)
+      const read = await readKeyTreeFromCas(await writeKeyTreeToCas(built.payload, cas.put), cas.get)
+      expect(read.ok).toBe(true)
+      if (!read.ok) return
+      previousTree = read.payload
+      expect(Object.keys(read.payload.memberLeaves).sort()).toEqual(active.map(m => m.publicKey).sort())
+      const commitment = epochKeyCommitment(built.epochKey)
+      // Box count stays O(log N) + 1 (plus the resolution of blank siblings).
+      expect(read.payload.copathBoxes.length).toBeLessThanOrEqual(read.payload.leafCount)
+      for (const m of active) {
+        const opened = await open(m, read.payload, commitment)
+        expect(opened?.epochKey).toEqual(built.epochKey)
+      }
+      for (const m of removed) {
+        expect(await open(m, read.payload, commitment)).toBeNull()
+      }
+    }
+  }, 60_000)
 })

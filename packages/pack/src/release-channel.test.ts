@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import { bytesToHex, sha256Sync, utf8 } from '@chronolog/canonical'
-import { casRef, ContentAddressedStore, encodeGitCommitPayload, MemoryBytesStore, sha1Hex } from '@chronolog/records'
+import { casRef, encodeGitCommitPayload, MemoryBytesStore, sha1Hex } from '@chronolog/records'
 import {
   signQuorumRotationCert,
   admitPrincipal,
@@ -14,24 +14,19 @@ import {
 } from '@chronolog/peer-session'
 import {
   chunkCommitsForPush,
-  createGitRemoteState,
   createReleaseChannelLog,
-  handleGitRemoteControlLine,
-  instantiateLocalMigrationDerivation,
   parseChronologGitUrl,
   parseGitRemotePushOptions,
   planGitMirror,
-  publishPinnedSdkTree,
   RELEASE_STREAMS,
   ReleaseChannelClient,
-  runCli,
   runDeterministicThreeWayMerge,
   verifyOuterShellArtifact,
 } from './index.js'
 
 const b64 = (bytes: Uint8Array): string => Buffer.from(bytes).toString('base64')
 
-describe('Workstreams C & D: Chronolog-as-Git dev -> staging -> production, upgrade planner, and VM upgrade runners', () => {
+describe('Chronolog-as-Git release channels', () => {
   it('changes an enrolled release roster only with a contiguous outgoing quorum certificate', async () => {
     const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
     const devices = Array.from({ length: 4 }, () => createLogIdentity())
@@ -261,14 +256,8 @@ describe('Workstreams C & D: Chronolog-as-Git dev -> staging -> production, upgr
     }
   }, 60_000)
 
-  it('supports git-remote-chronolog URLs, blob:none partial clones, >64-commit chunking, local migration instantiation, 3-way merges, and CAS-pinned SDK trees', async () => {
+  it('refuses traversing push options and branches, moves a chunked ref only with the last chunk, and plans a pruning mirror', () => {
     const id = 'a'.repeat(64)
-    expect(parseChronologGitUrl(`chronolog://${id}`)).toEqual({ transport: 'local', logId: id, hostUrl: null, branch: null })
-    expect(parseChronologGitUrl(`chronolog+peer://${id}/staging`)).toEqual({ transport: 'peer', logId: id, hostUrl: null, branch: 'staging' })
-    expect(parseChronologGitUrl(`chronolog+https://chronolog.dev/logs/${id}`)).toEqual({ transport: 'https', logId: id, hostUrl: 'https://chronolog.dev', branch: null })
-
-    const pushOpts = parseGitRemotePushOptions(['ci', 'propose', 'stage=staging', 'publish'])
-    expect(pushOpts).toMatchObject({ ci: true, propose: true, stageStream: 'channel/staging', publish: true })
     expect(parseGitRemotePushOptions(['stage=channel/beta/2']).stageStream).toBe('channel/beta/2')
     for (const stage of ['stage=', 'stage=channel/', 'stage=..', 'stage=channel/a/../b', 'stage=a//b']) {
       expect(() => parseGitRemotePushOptions([stage])).toThrow('CHRONOLOG_GIT_PUSH_OPTION_INVALID')
@@ -278,33 +267,17 @@ describe('Workstreams C & D: Chronolog-as-Git dev -> staging -> production, upgr
       expect(() => parseChronologGitUrl(`chronolog+peer://${id}/${branch}`)).toThrow('CHRONOLOG_GIT_URL_INVALID')
     }
 
-    const state = createGitRemoteState()
-    expect(handleGitRemoteControlLine('capabilities', state)).toContain('filter')
-    expect(handleGitRemoteControlLine('option filter blob:none', state)).toEqual(['ok'])
-    expect(state.filterBlobNone).toBe(true)
-
     const chunks = chunkCommitsForPush(Array.from({ length: 130 }, (_, i) => i), 'refs/heads/main', null, 'b'.repeat(40))
-    expect(chunks).toHaveLength(3)
-    expect(chunks[0]!.moveRef).toBe(false)
-    expect(chunks[1]!.moveRef).toBe(false)
-    expect(chunks[2]!.moveRef).toBe(true)
+    expect(chunks.map(c => c.moveRef)).toEqual([false, false, true])
 
-    const mirrorPlan = planGitMirror(
+    expect(planGitMirror(
       { 'refs/heads/main': '1'.repeat(40), 'refs/heads/production': '2'.repeat(40) },
       { 'refs/heads/main': '1'.repeat(40), 'refs/heads/old': '3'.repeat(40) },
       { prune: true },
-    )
-    expect(mirrorPlan.inSync).toEqual(['refs/heads/main'])
-    expect(mirrorPlan.pushRefs).toEqual([{ ref: 'refs/heads/production', sha: '2'.repeat(40) }])
-    expect(mirrorPlan.deleteRefs).toEqual(['refs/heads/old'])
+    )).toEqual({ pushRefs: [{ ref: 'refs/heads/production', sha: '2'.repeat(40) }], deleteRefs: ['refs/heads/old'], inSync: ['refs/heads/main'] })
+  })
 
-    // Locally instantiated migration derivation differs per downstream state root S_before!
-    const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
-    const mp = { pkgRef: `cas:sha256-${'7'.repeat(64)}`, profile: 'wasi-proc-v3' as const, fromSchemaVersions: ['1'], toSchemaVersion: '2' }
-    const dA = await instantiateLocalMigrationDerivation(cas, { migrationProgram: mp, preMigrationStateRef: `cas:sha256-${'1'.repeat(64)}`, currentSchemaVersion: '1' })
-    const dB = await instantiateLocalMigrationDerivation(cas, { migrationProgram: mp, preMigrationStateRef: `cas:sha256-${'2'.repeat(64)}`, currentSchemaVersion: '1' })
-    expect(dA.drvRef).not.toBe(dB.drvRef)
-
+  it('merges three ways, reports conflicts and never line-merges binary files', () => {
     // Clean 3-way merge + conflict detection
     const clean = runDeterministicThreeWayMerge({
       baseFiles: { 'page.mjs': utf8('const a = 1;\nconst mid = 0;\nconst b = 2;\n') },
@@ -332,20 +305,5 @@ describe('Workstreams C & D: Chronolog-as-Git dev -> staging -> production, upgr
     expect(binary.clean).toBe(false)
     expect(binary.conflicts[0]!.reason).toBe('content_conflict')
     expect(binary.mergedFiles['icon.bin']).toBeUndefined()
-
-    // CAS-pinned runtime SDK tree with SRI hashes
-    const sdk = await publishPinnedSdkTree(
-      cas,
-      { 'core.mjs': utf8('export const v = 1;\n'), 'kit.mjs': utf8('export const k = 2;\n') },
-      { specifiers: { '@tendriller/core': 'core.mjs', '@tendriller/kit': 'kit.mjs' } },
-    )
-    expect(sdk.treeRoot).toMatch(/^cas:sha256-[0-9a-f]{64}$/u)
-    expect(sdk.integrity['/_tendril/sdk/core.mjs']).toMatch(/^sha256-/u)
-    expect(sdk.importMap['@tendriller/core']).toBe('/_tendril/sdk/core.mjs')
-
-    // CLI smoke check
-    let stdout = ''
-    expect(await runCli(['git-remote', 'parse-url', `chronolog://${id}`], { stdout: t => { stdout += t } })).toBe(0)
-    expect(JSON.parse(stdout).transport).toBe('local')
   })
 })

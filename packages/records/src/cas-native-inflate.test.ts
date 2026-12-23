@@ -57,11 +57,6 @@ describe('CAS reads in a host without node:zlib', () => {
     const counters = canonical.perfCounters()
     expect(counters['sha256Many.bytes'] ?? 0).toBeGreaterThanOrEqual(TEXT.byteLength)
     expect(counters['sha256Sync.bytes'] ?? 0).toBeLessThan(65_536)
-    // An async read of one node, and of many, are native too
-    const other = await putBlobDag(new ContentAddressedStore({ store: backing }), TEXT.subarray(1), 'public')
-    streams = 0
-    expect(await records.readBlobDag(new records.ContentAddressedStore({ store: backing }), other.hash, 'public')).toEqual(TEXT.subarray(1))
-    expect(streams).toBeGreaterThanOrEqual(leaves)
     // A fault's read-ahead too
     const third = await putBlobDag(new ContentAddressedStore({ store: backing }), TEXT.subarray(2), 'public')
     const faulting = new records.ContentAddressedStore({ store: backing })

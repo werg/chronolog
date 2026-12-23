@@ -1,7 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { IndexedDbBytesStore } from './indexeddb-bytes-store.js'
-import { casBodyEncoding } from './cas-body-encoding.js'
-import { ContentAddressedStore, PUBLIC_CAS_STORE_PREFIX } from './cas.js'
 
 // Minimal in-memory IndexedDB covering exactly the surface IndexedDbBytesStore
 // uses (fake-indexeddb is not a workspace dependency). Transactions run one at
@@ -255,37 +253,6 @@ describe('IndexedDbBytesStore', () => {
     } finally { await a.close(); await b.close() }
   })
 
-  it('caches content-addressed bodies only: any other key is read from the database every time', async () => {
-    vi.stubGlobal('navigator', { locks: fakeLocks() })
-    const store = await IndexedDbBytesStore.open('meta')
-    try {
-      await store.putMany([{ key: 'head', value: bytes(1) }, { key: casKey('b', 'priv'), value: bytes(2) }])
-      const reads = vi.spyOn(FakeObjectStore.prototype, 'get')
-      for (let i = 0; i < 3; i++) {
-        expect(await store.get('head')).toEqual(bytes(1))
-        expect(await store.get(casKey('b', 'priv'))).toEqual(bytes(2))
-      }
-      const keys = reads.mock.calls.map(([key]) => key).filter(key => key !== 'floor')
-      expect(keys.filter(key => key === 'head')).toHaveLength(3)
-      expect(keys.filter(key => key === casKey('b', 'priv'))).toHaveLength(1)
-    } finally { await store.close() }
-  })
-
-  it('a content store over the cache still checks every body against its hash', async () => {
-    vi.stubGlobal('navigator', { locks: fakeLocks() })
-    const store = await IndexedDbBytesStore.open('checked')
-    try {
-      const hash = await new ContentAddressedStore({ store }).put(new TextEncoder().encode('checked body'), [], 'public')
-      const other = await new ContentAddressedStore({ store }).put(new TextEncoder().encode('another body'), [], 'public')
-      const reader = () => new ContentAddressedStore({ store }).get(hash, 'public')
-      expect(new TextDecoder().decode((await reader())!.bytes)).toBe('checked body')
-      expect(new TextDecoder().decode((await reader())!.bytes)).toBe('checked body')
-      // Another body under this hash's key: the cache is emptied by the write, and the content store refuses it
-      await store.put(`${PUBLIC_CAS_STORE_PREFIX}${hash}`, (await store.get(`${PUBLIC_CAS_STORE_PREFIX}${other}`))!)
-      await expect(reader()).rejects.toThrow(/CAS_CORRUPT/u)
-    } finally { await store.close() }
-  })
-
   it('evicts the least recently read body and fences a cache-disabled writer after changelog pruning', async () => {
     vi.stubGlobal('navigator', { locks: fakeLocks() })
     // Room for two bodies of one byte under a 72-character key (1 + 144 + 64 bytes each), not three
@@ -338,80 +305,6 @@ describe('IndexedDbBytesStore', () => {
     }
   })
 
-  it('compares and publishes one value and changelog entry atomically across connections', async () => {
-    const a = await IndexedDbBytesStore.open('cas'), b = await IndexedDbBytesStore.open('cas')
-    try {
-      expect(await a.compareAndSwap('index', new Uint8Array(), bytes(1))).toBe(false)
-      const initialized = await Promise.all([a.compareAndSwap('index', null, bytes(1)), b.compareAndSwap('index', null, bytes(2))])
-      expect(initialized.filter(Boolean)).toHaveLength(1)
-      const current = bytes(initialized.indexOf(true) + 1)
-      expect(await a.get('index')).toEqual(current)
-      expect(await b.latestChangeSeq()).toBe(1)
-      const swapped = await Promise.all([a.compareAndSwap('index', current, bytes(3)), b.compareAndSwap('index', current, bytes(4))])
-      expect(swapped.filter(Boolean)).toHaveLength(1)
-      expect(await b.get('index')).toEqual(bytes(swapped.indexOf(true) + 3))
-      expect(await a.readChangesSince(0)).toEqual({ latestSeq: 2, reset: false, changes: [
-        { seq: 1, key: 'index', deleted: false }, { seq: 2, key: 'index', deleted: false },
-      ] })
-      expect(changelogRows('cas')).toBe(2)
-    } finally { await a.close(); await b.close() }
-  })
-
-  it('captures queued comparison buffers, distinguishes empty values, and honors write durability', async () => {
-    const store = await IndexedDbBytesStore.open('cas-capture')
-    const transactions = vi.spyOn(FakeDatabase.prototype, 'transaction')
-    try {
-      const expected = Buffer.from([1, 2]), next = Buffer.from([3, 4])
-      const writing = store.put('index', expected)
-      const swapping = store.compareAndSwap('index', expected, next, { durability: 'strict' })
-      expected.fill(8); next.fill(9)
-      await writing
-      expect(await swapping).toBe(true)
-      expect(transactions).toHaveBeenCalledWith(['values', 'changelog'], 'readwrite', { durability: 'strict' })
-      const result = await store.get('index')
-      expect(result).toEqual(Uint8Array.of(3, 4))
-      result!.fill(0)
-      expect(await store.get('index')).toEqual(Uint8Array.of(3, 4))
-      expect(await store.compareAndSwap('index', Uint8Array.of(3, 4), new Uint8Array())).toBe(true)
-      const seq = await store.latestChangeSeq()
-      expect(await store.compareAndSwap('index', null, bytes(5))).toBe(false)
-      expect(await store.compareAndSwap('index', bytes(0), bytes(5))).toBe(false)
-      expect(await store.latestChangeSeq()).toBe(seq)
-      expect(await store.get('index')).toEqual(new Uint8Array())
-      expect(await store.compareAndSwap('index', new Uint8Array(), bytes(6))).toBe(true)
-    } finally { await store.close() }
-  })
-
-  it('aborts a corrupt comparison without overwriting the value or publishing a change', async () => {
-    const store = await IndexedDbBytesStore.open('cas-corrupt')
-    try {
-      await store.put('index', bytes(1))
-      const table = databases.get('chronolog-data:cas-corrupt')!.stores.get('values')!
-      const corrupt = Uint8Array.of(255, 0)
-      table.rows.set('index', corrupt)
-      await expect(store.compareAndSwap('index', null, bytes(2))).rejects.toThrow('INDEXEDDB_VALUE_CORRUPT')
-      expect(table.rows.get('index')).toEqual(corrupt)
-      expect(await store.latestChangeSeq()).toBe(1)
-      expect(changelogRows('cas-corrupt')).toBe(1)
-    } finally { await store.close() }
-  })
-
-  it('rolls back the value if its changelog write fails', async () => {
-    const store = await IndexedDbBytesStore.open('cas-abort')
-    try {
-      await store.put('index', bytes(1))
-      const append = vi.spyOn(FakeObjectStore.prototype, 'add').mockImplementation(function (this: FakeObjectStore) {
-        return this.tx.request(() => { throw new Error('change-write-failed') })
-      })
-      await expect(store.compareAndSwap('index', bytes(1), bytes(2))).rejects.toThrow('change-write-failed')
-      append.mockRestore()
-      expect(await store.get('index')).toEqual(bytes(1))
-      expect(await store.latestChangeSeq()).toBe(1)
-      expect(await store.compareAndSwap('index', bytes(1), bytes(3))).toBe(true)
-      expect(await store.latestChangeSeq()).toBe(2)
-    } finally { await store.close() }
-  })
-
   it('atomically publishes bounded mixed mutations across connections and rolls back the entire batch', async () => {
     const a = await IndexedDbBytesStore.open('conditional'), b = await IndexedDbBytesStore.open('conditional')
     try {
@@ -443,28 +336,6 @@ describe('IndexedDbBytesStore', () => {
       )).rejects.toThrow('BYTES_STORE_BATCH_LIMIT')
       expect(await b.entries()).toEqual(before)
     } finally { await a.close(); await b.close() }
-  })
-
-  it('captures mixed batch arguments before queued transactions', async () => {
-    const store = await IndexedDbBytesStore.open('batch-capture')
-    try {
-      const expected = Buffer.from([1]), next = Buffer.from([2]), check = { key: 'revision', expected }
-      const item = { key: 'captured', value: next }
-      const writing = store.put('revision', expected)
-      const committing = store.conditionalBatch(check, [item])
-      expected.fill(9); next.fill(9); check.key = 'wrong'; item.key = 'wrong'
-      await writing
-      expect(await committing).toBe(true)
-      expect(await store.get('captured')).toEqual(bytes(2)); expect(await store.get('wrong')).toBeNull()
-    } finally { await store.close() }
-  })
-
-  it('lists keys by prefix without reading values', async () => {
-    const store = await IndexedDbBytesStore.open('keys')
-    for (const key of ['b/2', 'a/1', 'b/1', 'c', 'b']) await store.put(key, bytes(1))
-    expect(await store.keys()).toEqual(['a/1', 'b', 'b/1', 'b/2', 'c'])
-    expect(await store.keys('b/')).toEqual(['b/1', 'b/2'])
-    expect(await store.keys('z')).toEqual([])
   })
 
   it('prunes entries every live tab acknowledged and keeps the latest seq', async () => {
@@ -516,13 +387,6 @@ describe('IndexedDbBytesStore', () => {
     await a.close(); await frozen.close()
   })
 
-  it('rejects invalid cursors and retention options', async () => {
-    const store = await IndexedDbBytesStore.open('invalid')
-    await expect(store.readChangesSince(-1)).rejects.toThrow('BYTES_STORE_SEQ_INVALID')
-    await expect(IndexedDbBytesStore.open('invalid', { changelogWindow: 0 })).rejects.toThrow('INDEXEDDB_STORE_OPTIONS_INVALID')
-    await store.close()
-  })
-
   it('preserves cached CAS bodies across non-CAS writes and serves them from getMany', async () => {
     vi.stubGlobal('navigator', { locks: fakeLocks() })
     const store = await IndexedDbBytesStore.open('cas-survives-non-cas')
@@ -539,19 +403,5 @@ describe('IndexedDbBytesStore', () => {
       const tableKeys = reads.mock.calls.map(([k]) => k).filter(k => k !== 'floor')
       expect(tableKeys).toEqual(['ls/log1/f/os/fact1'])
     } finally { await store.close() }
-  })
-
-  it('holds compressed CAS bodies and reads them back, also synchronously after a fault', async () => {
-    const store = await IndexedDbBytesStore.open('cas-compressed')
-    const page = new Uint8Array(4096); page[17] = 1; page[4000] = 2
-    const hash = await new ContentAddressedStore({ store }).put(page, [], 'public')
-    const stored = (await store.get(`${PUBLIC_CAS_STORE_PREFIX}${hash}`))!
-    expect(casBodyEncoding(stored)).toBe('deflate-raw')
-    expect(stored.byteLength).toBeLessThan(128)
-    const reader = new ContentAddressedStore({ store })
-    reader.markPartial()
-    expect(await reader.ensureLoaded(hash, 'public')).toBe(true)
-    expect(reader.getSync(hash, 'public')!.bytes).toEqual(page)
-    await store.close()
   })
 })

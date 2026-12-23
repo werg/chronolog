@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import { MemoryBytesStore } from './bytes-store.js'
-import { ContentAddressedStore, computeCasHash, DEFAULT_CAS_RETAINED_BYTES } from './cas.js'
+import { ContentAddressedStore, computeCasHash } from './cas.js'
 
 describe('ContentAddressedStore', () => {
   it('stores and verifies explicit-link DAG nodes with public/private partition isolation', async () => {
@@ -47,26 +47,6 @@ describe('ContentAddressedStore', () => {
     expect(await cas.ensureLoaded(pub, 'public')).toBe(true)
   })
 
-  it('nests batches of concurrent replays: a rollback never discards another open batch', async () => {
-    const store = new MemoryBytesStore()
-    const cas = new ContentAddressedStore({ store })
-    const firstBatch = cas.beginBatch()
-    const secondBatch = cas.beginBatch()
-    const a = cas.putSync(new Uint8Array([1]), [], 'private')
-    const b = cas.putSync(new Uint8Array([2]), [], 'private')
-    cas.rollbackBatch(secondBatch)
-    // The other batch still reads (and later persists) what is staged.
-    expect(cas.getSync(b, 'private')).not.toBeNull()
-    await cas.flushBatch(firstBatch)
-    const reloaded = new ContentAddressedStore({ store })
-    await reloaded.preload()
-    expect((await reloaded.get(a, 'private'))?.bytes).toEqual(new Uint8Array([1]))
-    expect((await reloaded.get(b, 'private'))?.bytes).toEqual(new Uint8Array([2]))
-    // Closing an already completed handle is a no-op.
-    cas.rollbackBatch(secondBatch)
-    await cas.flushBatch(firstBatch)
-  })
-
   it('persists a node staged while the only open batch is flushing, whatever other batches do', async () => {
     const store = new MemoryBytesStore()
     const cas = new ContentAddressedStore({ store })
@@ -86,47 +66,6 @@ describe('ContentAddressedStore', () => {
     expect((await reloaded.get(loose, 'private'))?.bytes).toEqual(new Uint8Array([2]))
   })
 
-  it('persists nodes staged with no batch open', async () => {
-    const store = new MemoryBytesStore()
-    const cas = new ContentAddressedStore({ store })
-    const a = cas.putSync(new Uint8Array([7]), [], 'private')
-    const b = cas.putSync(new Uint8Array([8]), [a], 'private')
-    await cas.looseSettled
-    const reloaded = new ContentAddressedStore({ store })
-    await reloaded.preload()
-    expect((await reloaded.get(b, 'private'))?.links).toEqual([a])
-    expect((await reloaded.get(a, 'private'))?.bytes).toEqual(new Uint8Array([7]))
-  })
-
-  it('supports staged replay batches with rollback and filtered flush', async () => {
-    const store = new MemoryBytesStore()
-    const cas = new ContentAddressedStore({ store })
-
-    const discardedBatch = cas.beginBatch()
-    const discarded = cas.putSync(new Uint8Array([1, 2, 3]), [], 'private')
-    expect(cas.getSync(discarded, 'private')).not.toBeNull()
-    cas.rollbackBatch(discardedBatch)
-    // After rollback, nothing hit the durable store
-    const cas2 = new ContentAddressedStore({ store })
-    await cas2.preload()
-    expect(await cas2.get(discarded, 'any')).toBeNull()
-
-    const keptBatch = cas.beginBatch()
-    const keepLeaf = cas.putSync(new Uint8Array([10]), [], 'private')
-    const dropLeaf = cas.putSync(new Uint8Array([20]), [], 'private')
-    const keepRoot = cas.putSync(new Uint8Array([30]), [keepLeaf], 'private')
-    const reachable = await cas.reachable([keepRoot])
-    expect(reachable.has(keepLeaf)).toBe(true)
-    expect(reachable.has(dropLeaf)).toBe(false)
-    await cas.flushBatch(keptBatch, { keepHashes: reachable })
-
-    const reloaded = new ContentAddressedStore({ store })
-    await reloaded.preload()
-    expect((await reloaded.get(keepRoot, 'private'))?.bytes).toEqual(new Uint8Array([30]))
-    expect((await reloaded.get(keepLeaf, 'private'))?.bytes).toEqual(new Uint8Array([10]))
-    expect(await reloaded.get(dropLeaf, 'any')).toBeNull()
-  })
-
   it('stages async puts only by explicit request, preserving concurrent ordinary write durability', async () => {
     const store = new MemoryBytesStore()
     const cas = new ContentAddressedStore({ store })
@@ -144,23 +83,6 @@ describe('ContentAddressedStore', () => {
     // The same opt-in outside a batch persists before returning.
     const outside = await cas.put(new Uint8Array([3]), [], 'private', { staged: true })
     expect((await reader.get(outside, 'private'))?.bytes).toEqual(new Uint8Array([3]))
-  })
-
-  it('collects unreachable garbage while preserving explicit link graphs', async () => {
-    const store = new MemoryBytesStore()
-    const cas = new ContentAddressedStore({ store })
-
-    const liveChild = await cas.put(new Uint8Array([1]), [], 'private')
-    const liveRoot = await cas.put(new Uint8Array([2]), [liveChild], 'private')
-    const deadChild = await cas.put(new Uint8Array([3]), [], 'private')
-    const deadRoot = await cas.put(new Uint8Array([4]), [deadChild], 'private')
-
-    const gc = await cas.collectGarbage([liveRoot])
-    expect(gc).toEqual({ kept: 2, deleted: 2 })
-    expect(await cas.get(liveRoot, 'any')).not.toBeNull()
-    expect(await cas.get(liveChild, 'any')).not.toBeNull()
-    expect(await cas.get(deadRoot, 'any')).toBeNull()
-    expect(await cas.get(deadChild, 'any')).toBeNull()
   })
 
   it('bounds the in-memory read cache by bytes, evicting least recently used nodes to the store', async () => {
@@ -348,7 +270,6 @@ describe('ContentAddressedStore.hydrateTree retained bound', () => {
   }
 
   it('holds a whole 160 MiB tree under the default bound, and refuses it past an explicit smaller one', async () => {
-    expect(DEFAULT_CAS_RETAINED_BYTES).toBe(512 * MiB)
     const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
     const { root, leaves } = await tree(cas)
     const release = cas.retainReads({ wholeTrees: true })

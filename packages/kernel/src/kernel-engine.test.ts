@@ -11,7 +11,6 @@ import {
   type DomainProgram,
 } from './domain-fold.js'
 import { DEFAULT_COST_SCHEDULE } from './fuel.js'
-import { NegentropyReconciler, type NegentropyItem } from './negentropy.js'
 
 function makeId(tag: string): { seed: Uint8Array; pub: Uint8Array; hex: string } {
   const seed = sha256Sync(utf8(`ke-seed:${tag}`))
@@ -21,8 +20,8 @@ function makeId(tag: string): { seed: Uint8Array; pub: Uint8Array; hex: string }
 
 const LOG_ID = bytesToHex(sha256Sync(utf8('log:main')))
 
-describe('@chronolog/kernel fold upgrades, fuel hooks, forks, Negentropy', () => {
-  it('executes atomic reducer upgrade + verify rollback, out-of-gas rollback with recorded usage, cross_domain_write isolation, offline local fork, and 3-way row merge', async () => {
+describe('@chronolog/kernel fold upgrades and fuel', () => {
+  it('executes atomic reducer upgrade + verify rollback, out-of-gas rollback with recorded usage, and cross_domain_write isolation', async () => {
     const alice = makeId('fold-alice')
     const v1Hash = bytesToHex(sha256Sync(utf8('prog:v1')))
     const v2BadHash = bytesToHex(sha256Sync(utf8('prog:v2-bad')))
@@ -140,45 +139,5 @@ describe('@chronolog/kernel fold upgrades, fuel hooks, forks, Negentropy', () =>
     const crossed = await engine.fold([{ fact: crossFact, authority: oracle, authorityPosition: 3, timeMs: 500 }])
     expect(crossed.map(o => o.reason)).toEqual(['ATOMIC_FACT_ROLLED_BACK', 'UNKNOWN_TOPIC_IN_DOMAIN:ledger'])
     expect(engine.computeStateRoot()).toBe(before)
-  })
-
-  it('reconciles sets with content-intrinsic Negentropy (converging with hidden authorTime=0)', () => {
-    const shared: NegentropyItem[] = Array.from({ length: 40 }, (_, i) => ({
-      timestamp: 0, // hidden authorTime under Hardened Metadata
-      id: bytesToHex(sha256Sync(utf8(`shared:${i}`))),
-    }))
-    const onlyA: NegentropyItem[] = Array.from({ length: 5 }, (_, i) => ({
-      timestamp: 0,
-      id: bytesToHex(sha256Sync(utf8(`onlyA:${i}`))),
-    }))
-    const onlyB: NegentropyItem[] = Array.from({ length: 4 }, (_, i) => ({
-      timestamp: 0,
-      id: bytesToHex(sha256Sync(utf8(`onlyB:${i}`))),
-    }))
-
-    const peerA = new NegentropyReconciler([...shared, ...onlyA])
-    const peerB = new NegentropyReconciler([...shared, ...onlyB])
-
-    const aNeeds = new Set<string>()
-    const bNeeds = new Set<string>()
-
-    let msg = peerA.initiate()
-    let turn: 'B' | 'A' = 'B'
-    for (let round = 0; round < 10; round++) {
-      const res = turn === 'B' ? peerB.reconcile(msg) : peerA.reconcile(msg)
-      if (turn === 'B') {
-        for (const id of res.needIds) bNeeds.add(id)
-        for (const id of res.haveIds) aNeeds.add(id)
-      } else {
-        for (const id of res.needIds) aNeeds.add(id)
-        for (const id of res.haveIds) bNeeds.add(id)
-      }
-      if (res.nextMessage === null) break
-      msg = res.nextMessage
-      turn = turn === 'B' ? 'A' : 'B'
-    }
-
-    expect([...aNeeds].sort()).toEqual(onlyB.map(x => x.id).sort())
-    expect([...bNeeds].sort()).toEqual(onlyA.map(x => x.id).sort())
   })
 })

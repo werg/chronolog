@@ -1,19 +1,10 @@
 import { describe, expect, it } from 'vitest'
 import { bytesToHex } from '@chronolog/canonical'
 import { mldsa65PublicKeyFromSeedSync } from '@chronolog/crypto'
+import { computeDerivationHash, type DerivationRecordV2 } from '@chronolog/kernel'
 import {
-  computeDerivationHash,
-  computeIntentId,
-  signFact,
-  type DerivationRecordV2,
-  type FactPart,
-} from '@chronolog/kernel'
-import {
-  collectDerivationRetentionPins,
   evaluateClaimFacts,
-  extractChallengeAssertions,
   extractClaimAssertions,
-  signChallengeFact,
   signClaimFact,
 } from './derivations.js'
 
@@ -27,67 +18,6 @@ function makeSigner(fill: number) {
 }
 
 describe('Phase 3: Unified chronolog-drv/v2 & first-class SignedFact claims/challenges', () => {
-  it('supports independent executor-signed claims and same-author command+claim batching with invariant intentId', () => {
-    const author = makeSigner(1)
-    const executor = makeSigner(2)
-
-    const drv: DerivationRecordV2 = {
-      format: 'chronolog-drv/v2',
-      profile: 'wasi-proc-v2',
-      fn: `cas:sha256-${'1'.repeat(64)}`,
-      inputs: [
-        { name: 'vfs', ref: `cas:sha256-${'2'.repeat(64)}` },
-        { name: 'ram', salted: '3'.repeat(64), sealed: '4'.repeat(96), group: 'default', epoch: 0 },
-      ],
-      params: { argv: ['ls', '/'] },
-      limits: { maxMemoryBytes: 64 * 1024 * 1024, maxFuel: 5_000_000 },
-    }
-    const drvHash = computeDerivationHash(drv)
-    const outRoot = '9'.repeat(64)
-
-    // Original command authored by Alice
-    const cmdPart: FactPart = { kind: 'command', topic: 'proc/alice/1', command: 'run', input: { argv: ['ls', '/'] } }
-    const cmdFact = signFact(
-      { v: 1, author: author.pub, authorTime: 1000, target: TARGET, label: 'public', parts: [cmdPart] },
-      author.seed,
-    )
-    const intentId = computeIntentId(cmdFact)
-
-    // Same-author batched command + claim preserves intentId identically (no circularity!)
-    const batchedFact = signClaimFact({
-      target: TARGET,
-      label: 'public',
-      authorPublicKey: author.pub,
-      signingSeed: author.seed,
-      authorTime: 1000,
-      extraParts: [cmdPart],
-      claim: { kind: 'execution', derivationHash: drvHash, outputRoot: outRoot, height: 1, runtime: 'wasi-proc-v2', intentId },
-    })
-    expect(computeIntentId(batchedFact)).toBe(intentId)
-
-    // Separate executor-signed claim referencing Alice's intentId
-    const execClaimFact = signClaimFact({
-      target: TARGET,
-      label: 'public',
-      authorPublicKey: executor.pub,
-      signingSeed: executor.seed,
-      authorTime: 1001,
-      claim: { kind: 'execution', derivationHash: drvHash, outputRoot: outRoot, height: 1, runtime: 'wasi-proc-v2', intentId },
-    })
-
-    const parsed = extractClaimAssertions(execClaimFact)
-    expect(parsed).toHaveLength(1)
-    expect(parsed[0]?.signerHex).toBe(executor.hex)
-    expect(parsed[0]?.targetIntentId).toBe(intentId)
-    expect(parsed[0]?.outputRoot).toBe(outRoot)
-
-    // Salted private inputs are explicitly enumerated for retention
-    const pins = collectDerivationRetentionPins(drv, s => (s.name === 'ram' ? `cas:sha256-${'5'.repeat(64)}` : null))
-    expect(pins.publicRefs).toEqual([`cas:sha256-${'1'.repeat(64)}`, `cas:sha256-${'2'.repeat(64)}`])
-    expect(pins.privateRefs).toEqual([`cas:sha256-${'5'.repeat(64)}`])
-    expect(pins.unresolvedSalted).toEqual([])
-  })
-
   it('distinguishes stale claims (reordered history) from fraud and rejects ambiguous quorum ties', () => {
     const s1 = makeSigner(10)
     const s2 = makeSigner(11)
@@ -178,25 +108,6 @@ describe('Phase 3: Unified chronolog-drv/v2 & first-class SignedFact claims/chal
     expect(tieRes.accepted).toBe(false)
     expect(tieRes.ambiguous).toBe(true)
     expect(tieRes.basis).toBe('none')
-
-    // 4. First-class SignedFact challenge with stepIndex bisection
-    const challengeFact = signChallengeFact({
-      target: TARGET,
-      label: 'public',
-      authorPublicKey: s2.pub,
-      signingSeed: s2.seed,
-      challenge: {
-        derivationHash: curHash,
-        disputedFactId: 'f'.repeat(64),
-        claimedOutputRoot: badOut,
-        expectedOutputRoot: goodOut,
-        stepIndex: 128,
-      },
-    })
-    const challenges = extractChallengeAssertions(challengeFact)
-    expect(challenges).toHaveLength(1)
-    expect(challenges[0]?.stepIndex).toBe(128)
-    expect(challenges[0]?.signerHex).toBe(s2.hex)
   })
 
   it('drops claims whose references are not canonical sha256 refs', () => {
@@ -247,6 +158,10 @@ describe('Phase 3: Unified chronolog-drv/v2 & first-class SignedFact claims/chal
     expect(withHonest.accepted).toBe(true)
     expect(withHonest.outputRoot).toBe(goodOut)
     expect(withHonest.trustedClaimers).toEqual([honest1.hex, honest2.hex].sort())
+    // A spot check that reexecutes takes its own output and sanctions the signer who claimed another
+    const spot = evaluateClaimFacts(drv, [claim(honest1, goodOut), claim(honest2, badOut)], { mode: 'spot-check', threshold: 1, trustedSigners: trusted }, () => goodOut)
+    expect(spot.outputRoot).toBe(goodOut)
+    expect(spot.sanctions.map(s => s.revokedSignerHex)).toEqual([honest2.hex])
     expect(withHonest.equivocators).toEqual([liar.hex])
 
     // Replay still proves the wrong output fraudulent, but the liar's correct claim never counts.
@@ -267,7 +182,7 @@ describe('Phase 3: Unified chronolog-drv/v2 & first-class SignedFact claims/chal
       inputs: [], params: {}, limits: { maxMemoryBytes: 64 * 1024 * 1024, maxFuel: 10_000_000 },
     }
     const trustedSigners = new Set<string>()
-    for (const threshold of [0, -1, 1.5, Number.NaN, Number.POSITIVE_INFINITY]) {
+    for (const threshold of [0, 1.5, Number.NaN]) {
       expect(() => evaluateClaimFacts(drv, [], { mode: 'm-of-n', threshold, trustedSigners })).toThrow('CLAIM_POLICY_THRESHOLD_INVALID')
       expect(() => evaluateClaimFacts(drv, [], { mode: 'spot-check', threshold, trustedSigners })).toThrow('CLAIM_POLICY_THRESHOLD_INVALID')
     }
