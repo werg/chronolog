@@ -1,0 +1,102 @@
+// A device that has a log's entries compares the roots others signed with its own (docs/FINALITY.md): a false one
+// is said loudly (`status.wrongRoots`), on a page with one signer as with several, and a true one never is.
+import { bytesToHex } from '@chronolog/canonical'
+import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
+import { QuickJsSandbox } from '@chronolog/materializer'
+import { expect, it, onTestFinished, vi } from 'vitest'
+import { AUTHORITY_DOMAIN } from './datalog-authority.js'
+import { notaryPolicy } from './log-anchors.js'
+import { LogApplicationSession } from './log-application.js'
+import { admitPrincipal, createLog, createLogIdentity, generateEpochKey, groupEpoch, LogService, LogSession, type LogPrincipalIdentity } from './log-session.js'
+
+const TALLY = 'export default { reduce(state, tx) { const s = { ...state }; s[tx.payload] = (s[tx.payload] ?? 0) + 1; return { ok: true, state: s } }, query(state) { return state } }'
+const SLACK = 1_000, GROUP = 'c4'.repeat(32), FALSE = new Uint8Array(32).fill(7)
+
+/** A page of a vote: its owner alone signs its states, and counts it. */
+async function page(sealed = false) {
+  const clock = { t: 1_000_000 }, now = () => clock.t, owner = createLogIdentity(), voter = createLogIdentity(), key = generateEpochKey()
+  const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore(), now, autoVote: false })
+  const genesis = await createLog(host, {
+    creator: owner, createdAtMs: clock.t, finality: notaryPolicy(host.identity.publicKeyHex, { slackMs: SLACK, intervalMs: 0 }),
+    domains: [{ domain: 'app', isDefaultDomain: true, topics: ['tally'], ...(sealed ? { privacy: { content: { group: GROUP } } } : {}) }],
+    ...(sealed ? { initialGroups: [groupEpoch(GROUP, key)] } : {}),
+  })
+  await admitPrincipal(host, genesis.logId, { admitter: owner, principalHex: voter.publicKeyHex, role: 'writer' })
+  const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
+  const setup = new LogSession({ logId: genesis.logId, identity: owner, host, domains: genesis.domains, modules: { cas, sandbox: new QuickJsSandbox() }, now })
+  if (sealed) setup.setGroupKey(GROUP, 1, key)
+  await setup.bootFromHost()
+  expect((await setup.bindTopic({ domain: 'app', topic: 'tally', module: `cas:sha256-${await cas.put(new TextEncoder().encode(TALLY), [], 'public')}`, initialState: {} })).ok).toBe(true)
+  await setup.close()
+  const open = async (identity: LogPrincipalIdentity) => {
+    const app = await LogApplicationSession.open({ genesis, identity, host, store: new MemoryBytesStore(), now, syncIntervalMs: 0, checkpoints: { publishEvery: 0 } })
+    if (sealed) app.session.setGroupKey(GROUP, 1, key)
+    onTestFinished(() => app.close())
+    await app.caughtUp()
+    return app
+  }
+  const settle = async (...apps: LogApplicationSession[]) => {
+    for (const app of apps) await app.sync()
+    clock.t += SLACK + 1
+    await host.vote()
+    for (const app of apps) await app.sync()
+    clock.t += SLACK + 1
+    await host.vote()
+    for (const app of apps) await app.sync()
+  }
+  /** Sign a root for `domain` as it is final now, true or not. */
+  const sign = (app: LogApplicationSession, domain: string, root: Uint8Array) => {
+    const through = app.session.finality(domain).finalThroughMs!
+    return app.session.voteRoot(domain, { through, authority: through, root })
+  }
+  return { clock, owner, voter, open, settle, sign }
+}
+const compared = (session: LogSession) => vi.waitFor(() => { expect(session.rootsCompared).toBeGreaterThan(0) }, { timeout: 10_000 })
+
+for (const sealed of [false, true]) it(`a false tally signed by the page's only signer is named by any device that has the votes (${sealed ? 'private' : 'public'})`, async () => {
+  const p = await page(sealed), owner = await p.open(p.owner), voter = await p.open(p.voter)
+  const heard: string[] = []
+  voter.session.onWrongRoot(w => { heard.push(w.domain) })
+  await voter.write('tally', 'vote', 'yes')
+  await owner.write('tally', 'vote', 'no')
+  await p.settle(owner, voter)
+  const through = owner.session.finality('app').finalThroughMs!
+  expect(await p.sign(owner, 'app', FALSE)).not.toBeNull()
+  await owner.sync()
+  await voter.sync()
+  await vi.waitFor(() => { expect(voter.status.wrongRoots).toHaveLength(1) }, { timeout: 10_000 })
+  expect(voter.status.wrongRoots).toEqual([{ domain: 'app', stateRoot: bytesToHex(FALSE), throughMs: through, authorityMs: through, signedBy: [p.owner.id] }])
+  expect(heard).toEqual(['app'])
+  // Its own state is what the entries say
+  expect(await voter.query('tally', null)).toEqual({ yes: 1, no: 1 })
+}, 60_000)
+
+it('also one of the past, and one of who has which rights', async () => {
+  const p = await page(), owner = await p.open(p.owner), voter = await p.open(p.voter)
+  await voter.write('tally', 'vote', 'yes')
+  await p.settle(owner, voter)
+  const past = owner.session.finality('app').finalThroughMs!
+  for (const domain of ['app', AUTHORITY_DOMAIN]) await p.sign(owner, domain, FALSE)
+  // It reaches the other only when that has gone on
+  await voter.write('tally', 'vote', 'maybe')
+  await p.settle(voter)
+  await owner.sync()
+  await voter.sync()
+  expect(voter.session.finality('app').finalThroughMs).toBeGreaterThan(past)
+  await vi.waitFor(() => { expect(voter.status.wrongRoots.map(w => w.domain).sort()).toEqual(['app', AUTHORITY_DOMAIN]) }, { timeout: 10_000 })
+}, 60_000)
+
+for (const sealed of [false, true]) it(`says nothing of true ones, now and of the past (${sealed ? 'private' : 'public'})`, async () => {
+  const p = await page(sealed), owner = await p.open(p.owner), voter = await p.open(p.voter)
+  for (let i = 0; i < 4; i++) {
+    await voter.write('tally', 'vote', i % 2 ? 'yes' : 'no')
+    await p.settle(owner, voter)
+    expect((await owner.publishCheckpoint()).length).toBeGreaterThan(0)
+    // Every other one is compared once more was written
+    if (i % 2) { await owner.sync(); await voter.sync(); await compared(voter.session) }
+  }
+  await owner.sync()
+  await voter.sync()
+  await vi.waitFor(() => { expect(voter.session.rootsCompared).toBeGreaterThanOrEqual(6) }, { timeout: 20_000 })
+  expect(voter.status.wrongRoots).toEqual([])
+}, 60_000)

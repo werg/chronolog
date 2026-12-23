@@ -1,4 +1,4 @@
-import { said, badlySigned, written } from './entries.fixture.js'
+import { badlySigned, written } from './entries.fixture.js'
 import { MemoryBytesStore } from '@chronolog/records'
 import type { DomainProgram } from '@chronolog/kernel'
 import { beforeAll, describe, expect, it } from 'vitest'
@@ -15,7 +15,6 @@ import {
   type DomainLogGenesis,
   type LogHistoryExport,
   type LogPrincipalIdentity,
-  type StoredLogEntry,
 } from './log-session.js'
 
 /**

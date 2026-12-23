@@ -14,6 +14,8 @@ import type { VoteEvidence } from './vote-decision.js'
 
 /** So long a session leaves the voting to another one that took the journal over (another tab), before it looks whether anything it owes is still undone. */
 export const VOTES_LEFT_MS = 30_000
+/** So long a vote waits for the clock to pass the date of this key's last one. A clock that was set back further says nothing for now, and holds nobody up. */
+const DATE_WAIT_MS = 1_000
 
 export interface SessionVotesHost {
   readonly logId: string
@@ -84,9 +86,9 @@ export class SessionVotes {
   /** Whether this session may vote now. */
   get votes(): boolean { return this.#error === null && this.#host.clock.now() >= this.#leftUntil }
 
-  /** One vote on `domain` with what `say` gives, durable and on its way; null when it had nothing to say, or another session votes for this key. */
+  /** One vote on `domain` with what `say` gives, durable and on its way; null when it had nothing to say, another session votes for this key, or the clock is behind this key's last vote. */
   async vote(domain: string, say: SayVote): Promise<OwnVote | null> {
-    if (!this.votes) return null
+    if (!this.votes || !await this.#pastLast(domain)) return null
     try {
       return await (await this.#ownVotes(domain)).vote(say)
     } catch (err) {
@@ -101,6 +103,16 @@ export class SessionVotes {
       if (/^CONSENSUS_/u.test(why)) this.#error = why
       throw err
     }
+  }
+
+  /** No two votes of a key have the same date, and none is dated ahead of the clock. */
+  async #pastLast(domain: string): Promise<boolean> {
+    const { clock } = this.#host, behind = (): number => (this.book(domain).tip(this.self)?.atMs ?? -1) + 1 - Math.floor(clock.now())
+    const ms = behind()
+    if (ms <= 0) return true
+    if (ms > DATE_WAIT_MS) return false
+    await new Promise<void>(resolve => { clock.after(ms, resolve) })
+    return behind() <= 0
   }
 
   #ownVotes(domain: string): Promise<OwnVotes> {

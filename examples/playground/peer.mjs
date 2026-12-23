@@ -1,6 +1,6 @@
 /* global self, WebAssembly, fetch */
 import {
-  AUTHORITY_DOMAIN, computeFactId, createBuiltinRuntime, createLog, createLogIdentity,
+  AUTHORITY_DOMAIN, createBuiltinRuntime, createLog, createLogIdentity,
   LogApplicationSession, LogService, MemoryBytesStore, sqliteProvider,
   admitAs,
 } from '@chronolog/peer-session'

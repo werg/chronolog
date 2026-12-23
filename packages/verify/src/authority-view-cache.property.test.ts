@@ -10,7 +10,6 @@ import {
   createLog,
   LogService,
   admitAs,
-  type AuthoredEntry,
 } from '@chronolog/peer-session'
 import type { LogEntry } from '@chronolog/kernel'
 

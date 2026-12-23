@@ -21,7 +21,6 @@ import {
   type AuthorityAssertion,
   type AuthorityGenesis,
   type LogPrincipalIdentity,
-  type AuthoredEntry,
 } from '@chronolog/peer-session'
 import type { LogEntry } from '@chronolog/kernel'
 
@@ -34,7 +33,7 @@ const issuer = createLogIdentity()
 const owner = createLogIdentity()
 const devices = Array.from({ length: 4 }, () => createLogIdentity())
 
-/** Registers as comparable data, without display names (the registers' and the join requests'), and without the fact that made a seat, which is another one with a name in it. */
+/** Registers as comparable data, without display names (the registers' and the join requests'), and without what names facts (the history, and who made a seat): with a name in it a fact is another one. */
 function withoutNames(regs: AuthorityRegisters): string {
   const plain = (v: unknown): unknown => {
     if (v instanceof Map) return [...v.entries()].map(([k, x]) => [k, plain(x)]).sort((a, b) => String(a[0]).localeCompare(String(b[0])))
@@ -45,7 +44,7 @@ function withoutNames(regs: AuthorityRegisters): string {
     }
     return v
   }
-  const { displayNames: _names, ...rest } = regs.toRecord()
+  const { displayNames: _names, history: _history, ...rest } = regs.toRecord()
   return JSON.stringify(plain(rest))
 }
 

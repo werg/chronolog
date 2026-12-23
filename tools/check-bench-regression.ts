@@ -32,7 +32,6 @@ import {
 import type { DelegationWorkloadInput, WorkloadGrant } from '@chronolog/datalog'
 import {
   NegentropyReconciler,
-  encodeKernelCbor,
 } from '@chronolog/kernel'
 import type { NegentropyItem } from '@chronolog/kernel'
 import {

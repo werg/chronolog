@@ -60,8 +60,9 @@ const scenario: fc.Arbitrary<Scenario> = fc.record({
   signers: fc.integer({ min: 1, max: 5 }),
   // Mostly small weights, now and then one past 2^32 (the ABI's u64)
   weights: fc.option(fc.array(fc.oneof({ weight: 6, arbitrary: fc.integer({ min: 1, max: 5 }) }, { weight: 1, arbitrary: fc.constantFrom(2 ** 33, 2 ** 40 + 1) }), { minLength: 6, maxLength: 6 }), { nil: null }),
-  quorum: fc.oneof(fc.constantFrom('majority' as const, 'all' as const, 'any' as const), fc.integer({ min: 1, max: 5 }), fc.integer({ min: 6, max: 30 }), fc.constant(2 ** 34)),
-  liars: fc.oneof(fc.integer({ min: 0, max: 2 }), fc.constant(2 ** 35)),
+  // Mostly numbers that can be reached, or most scenarios would decide nothing
+  quorum: fc.oneof({ weight: 6, arbitrary: fc.constantFrom('majority' as const, 'all' as const, 'any' as const) }, { weight: 4, arbitrary: fc.integer({ min: 1, max: 5 }) }, { weight: 1, arbitrary: fc.integer({ min: 6, max: 30 }) }, { weight: 1, arbitrary: fc.constant(2 ** 34) }),
+  liars: fc.oneof({ weight: 6, arbitrary: fc.constant(0) }, { weight: 3, arbitrary: fc.integer({ min: 1, max: 2 }) }, { weight: 1, arbitrary: fc.constant(2 ** 35) }),
   stopped: fc.option(fc.record({ at: fc.integer({ min: 0, max: 60 }), mask: fc.integer({ min: 1, max: 31 }) }), { nil: null, freq: 1 }),
   rotation: fc.option(fc.record({ at: fc.integer({ min: 0, max: 60 }), mask: fc.integer({ min: 1, max: 31 }) }), { nil: null }),
   knownThrough: fc.oneof(fc.constant(Number.POSITIVE_INFINITY), fc.integer({ min: 0, max: 80 })),

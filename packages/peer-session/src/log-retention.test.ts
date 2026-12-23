@@ -1,4 +1,3 @@
-import { said } from './entries.fixture.js'
 import { MemoryBytesStore, ContentAddressedStore } from '@chronolog/records'
 import { QuickJsSandbox } from '@chronolog/materializer'
 import { describe, expect, it, vi } from 'vitest'
@@ -47,8 +46,8 @@ async function writeMany(app: LogApplicationSession, n: number): Promise<void> {
 /** Let every write's window pass (a burst is dated 1 ms apart) and have the owner's device close it: what it wrote is final. */
 async function settle(app: LogApplicationSession, clock: { ms: number }): Promise<void> {
   clock.ms += 2_000 + SLACK
-  await app.sync()
-  await app.sync()
+  // No key votes twice at one date, and a vote lists only so many
+  for (let i = 0; i < 3; i++) { await app.sync(); clock.ms++ }
 }
 
 const count = async (app: LogApplicationSession) => (await app.query<{ n: number }>('count', null)).n

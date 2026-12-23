@@ -4,7 +4,7 @@ import { written, held } from './entries.fixture.js'
 import { keysById } from './entry-log.js'
 import { perfCounters } from '@chronolog/canonical'
 import { MemoryBytesStore } from '@chronolog/records'
-import { type DomainProgram } from '@chronolog/kernel'
+import type { DomainProgram } from '@chronolog/kernel'
 import { describe, expect, it } from 'vitest'
 import { LogService, LogSession, createLog, createLogIdentity } from './log-session.js'
 

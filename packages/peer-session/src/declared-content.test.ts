@@ -6,6 +6,7 @@ import { PROTOCOL_ENGINE_MANIFESTS } from '@chronolog/materializer/protocol-arti
 import { createWasiProtocolEngine } from '@chronolog/materializer/protocol-wasi'
 import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
 import { describe, expect, it, onTestFinished, vi } from 'vitest'
+import { journalIn } from './committee-network.fixture.js'
 import { admitAs, AUTHORITY_DOMAIN, createAuthorityEntry } from './datalog-authority.js'
 import { DeclaredContent } from './declared-content.js'
 import { give, written } from './entries.fixture.js'
@@ -32,7 +33,7 @@ async function committee() {
   })
   const apps: LogApplicationSession[] = [], members: CommitteeMember[] = [], stops: AbortController[] = []
   for (const identity of ids) {
-    const app = await LogApplicationSession.open({ genesis, identity, orderingKey: orderingKeyOf(identity), host, store: new MemoryBytesStore() })
+    const app = await LogApplicationSession.open({ genesis, identity, orderingKey: orderingKeyOf(identity), signing: await journalIn(new MemoryBytesStore(), orderingKeyOf(identity).publicKeyHex, true, genesis.logId), host, store: new MemoryBytesStore() })
     onTestFinished(() => app.close())
     apps.push(app)
   }
@@ -57,7 +58,7 @@ async function committee() {
     onTestFinished(() => member.close())
     members.push(member)
   }
-  const list = async (app: LogApplicationSession) => await app.query('pay', null) as string[] | null
+  const list = (app: LogApplicationSession) => app.query('pay', null) as Promise<string[] | null>
   const settled = (app: LogApplicationSession, id: string) => app.session.sequenceCertificates('pay').some(c => c.batch.ids.includes(id))
   /** An entry by `by` that names `content`, given over links alone: a service would refuse it. */
   const naming = async (by: number, input: string, content: readonly string[], to = apps) => {

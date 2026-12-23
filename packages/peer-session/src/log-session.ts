@@ -215,6 +215,7 @@ import {
   importFamilyFacts,
   type FamilyImportResult,
 } from './log-session-foreign.js'
+import { type GivenRoot, MAX_ROOTS } from './vote-book.js'
 import { laterSigners, type LogSigners, rootNamed, showRoot, type ShownStep, signersOf, type WrongRoot } from './signed-root.js'
 import type { RootAnswer } from '@chronolog/state-tree/path-check'
 import { type BlobReference, contentRootOf } from './content-bytes.js'
@@ -230,7 +231,6 @@ import {
   signAgain,
   publishDeclaredContent,
   unpublishedDeclaredRoots,
-  declarations,
 } from './log-session-authoring.js'
 import { entriesNamed, type LogSessionReconcileAccess, reconcileWithHost } from './log-session-reconcile.js'
 import { type LogSessionPersistenceAccess, restore, syncFromStore, takeOutbox } from './log-session-persistence.js'
@@ -308,6 +308,8 @@ import type { LogHistoryRequest, LogHistoryExport } from './log-session-history.
 
 /** The live fold keeps a copy of its engine every this many entries, and the last LIVE_KEPT_COPIES copies. */
 const LIVE_KEEP_EVERY = 8
+/** So long after it folded or heard votes a session compares the roots that others signed with its own, and at most so many of a domain, the latest ones. */
+const COMPARE_AFTER_MS = 1_000, MAX_COMPARED = 16
 /** How long a device holds a new group key before it proposes to write a domain's state under it, and how long it waits after the first time in vain. */
 const STATE_KEY_SETTLE_MS = 60_000
 const STATE_KEY_RETRY_MAX_MS = 3_600_000
@@ -637,8 +639,6 @@ const MAX_LATE_REWRITES = 3
 const OWN_WRITES_WAIT_MS = 60_000
 /** Newer writes of this device a late one is tried against (`#undoesNewer`) before all of them move with it: with more, they do untried. */
 const MAX_LATE_CHECKS = 256
-/** Signing many writes again gives way to the page after this long. */
-const SIGN_SLICE_MS = 20
 const NO_IDS: ReadonlySet<string> = new Set()
 const NO_TIMES: ReadonlySet<number> = new Set()
 
@@ -1513,7 +1513,7 @@ export class LogSession {
     this.keys.add(options.identity.publicKeyHex)
     this.#entries = new EntryLogs(this.#entryHost())
     this.#votes = new SessionVotes(this.#votesHost(options.store ?? null), this.identity.id)
-    this.#entries.on((domain, votes) => { const on = votedOn(domain)!; if (this.#votes.take(on, votes)) this.#votesMoved.add(on) })
+    this.#entries.on((domain, votes) => { const on = votedOn(domain)!; if (this.#votes.take(on, votes)) { this.#votesMoved.add(on); this.#compareSoon() } })
     this.seatSecrets = new SeatSecrets({
       logId: options.logId, identity: options.identity, store: this.#store,
       registers: () => this.#authorityView?.latest().registers,
@@ -2086,7 +2086,7 @@ export class LogSession {
 
   async #answerOfModule(engine: DomainFoldEngine, domain: string, topic: string, input: unknown, position: number): Promise<{ readonly value: unknown; readonly program: LogProgram } | null> {
     const hash = engine.getBinding(topic)
-    // A topic bound since the fold's last entry has no entry of its program yet: its initial state
+    // A topic that a template makes has none before its first command: its initial state
     const latest = this.#authorityView?.atTime(position).registers.bindingOf(topic)
     const program = hash !== undefined ? this.#modulePrograms?.get(hash, domain)
       : latest !== undefined && latest.domain === domain && this.#modulePrograms !== null ? await this.#programFor(latest) : undefined
@@ -2185,6 +2185,7 @@ export class LogSession {
       clearTimeout(this.#deferredFoldTimer)
       this.#deferredFoldTimer = null
     }
+    if (this.#compareTimer !== null) { clearTimeout(this.#compareTimer); this.#compareTimer = null }
     this.#deferredFoldDomains.clear()
     this.#completePublicTrees = new WeakMap()
     if (this.#derivations !== null) {
@@ -2651,7 +2652,7 @@ export class LogSession {
   heldEntries(domain: string): readonly WholeEntry[] | null {
     this.#assertOpen()
     const whole = (entries: Iterable<LogEntry>): WholeEntry[] => [...entries].map(entry => {
-      return { ...shownOpenly(this.#rowOf(domain, entry.id)!), keys: wholeKeys(signersIn(entry), this.#keyOf), said: entry }
+      return { ...shownOpenly(this.#rowOf(domain, entry.id)), keys: wholeKeys(signersIn(entry), this.#keyOf), said: entry }
     })
     if (domain === AUTHORITY_DOMAIN) return whole(this.#authorityView?.entries().values() ?? [])
     const known = this.#entries.known.get(domain)
@@ -2739,14 +2740,14 @@ export class LogSession {
     if (!restoring) engine.broughtTo = { bindings: bindingsAtCut, since, programs, ran: engine.topicPrograms() } satisfies BroughtTo
   }
 
-  /** Whether `domain`'s bindings as of `atMs` have a change for a batch program that wasn't tried in `engine`. */
+  /** Whether something was bound in `domain` by `atMs` that `engine` doesn't run yet: a fold does that at the next fact only. */
   #lagsBehind(engine: DomainFoldEngine, domain: string, atMs: number): boolean {
-    return [...this.#authorityView?.bindings(atMs).values() ?? []].some(b => b.domain === domain && runsBatch(b) && needsTrackedBindingSync(engine, b))
+    return [...this.#authorityView?.bindings(atMs).values() ?? []].some(b => b.domain === domain && needsTrackedBindingSync(engine, b))
   }
 
   /**
-   * `engine`, or a copy in which each such change was tried: a fold does that at the next fact only. A state that is written down for `atMs` needs it, since who
-   * starts from there takes every change until then for tried (`#startFrom`).
+   * `engine`, or a copy that runs what was bound by `atMs`. A state that is written down or read for `atMs` is the one there, whoever folded it and
+   * whenever: each device comes to the same root, and who starts from there takes every change until then for tried (`#startFrom`).
    */
   async #caughtUp(engine: DomainFoldEngine, domain: string, atMs: number): Promise<DomainFoldEngine> {
     if (!this.#lagsBehind(engine, domain, atMs)) return engine
@@ -9339,6 +9340,79 @@ export class LogSession {
     }
   }
 
+  #compareTimer: ReturnType<typeof setTimeout> | null = null
+  /** The roots that were compared with this device's own, and those that never can be. */
+  readonly #compared = new Set<string>()
+
+  /** How many roots that others signed were compared with this device's own. */
+  get rootsCompared(): number { return this.#rootsCompared }
+  #rootsCompared = 0
+
+  /** Compare the roots that others signed with this device's own (`#compareRoots`), once nothing else goes on. */
+  #compareSoon(): void {
+    if (this.#compareTimer !== null || this.#closing !== null) return
+    this.#compareTimer = setTimeout(() => {
+      this.#compareTimer = null
+      // What it lacks today it may have at the next look
+      void this.#whileRunning(() => this.#compareRoots()).catch((error: unknown) => { throwHostFault(error); perfCount('session.root.not-compared') })
+    }, COMPARE_AFTER_MS)
+    ;(this.#compareTimer as { unref?: () => void }).unref?.()
+  }
+
+  /**
+   * Whether the entries come to the roots that others signed, for each cut up to which this device has them all. Whoever signed another
+   * one said of the log what it doesn't hold (`wrongRoots`), and any one device that has the entries finds that out, on a page with one
+   * signer as with a committee. Nothing waits for this. Of the past it folds one state at a time, the latest cut first.
+   */
+  async #compareRoots(): Promise<void> {
+    if (this.#foreground > 0 || this.#folding.size > 0) { this.#compareSoon(); return }
+    const signers = Object.entries(this.#signers().lists.get('roots')?.signers ?? {}).filter(([by]) => by !== this.identity.id)
+    for (const domain of signers.length === 0 ? [] : [AUTHORITY_DOMAIN, ...this.#domainSpecs.keys()]) {
+      const given = new Map<string, { readonly at: GivenRoot; readonly by: string[] }>()
+      for (const [by, { since, until }] of signers) for (const at of this.#votes.held(domain)?.rootsBy(by) ?? []) {
+        if (at.under.number < since || Math.max(at.atMs, at.through) >= until * 60_000) continue
+        const key = `${domain}\0${at.through}/${at.authority}/${at.root}`, one = given.get(key)
+        if (one !== undefined) one.by.push(by)
+        else if (!this.#compared.has(key)) given.set(key, { at, by: [by] })
+      }
+      for (const [key, { at, by }] of [...given].sort(([, a], [, b]) => b.at.through - a.at.through || b.at.authority - a.at.authority).slice(0, MAX_COMPARED)) {
+        const own = await this.#rootAsOf(domain, at.through, at.authority)
+        if (own === 'later') continue
+        if (this.#compared.size >= MAX_ROOTS) this.#compared.clear()
+        this.#compared.add(key)
+        if (own.root !== null) this.#rootsCompared++
+        if (own.root !== null && own.root !== at.root) this.#noteWrongRoot({ domain, stateRoot: at.root, throughMs: at.through, authorityMs: at.authority, signedBy: by })
+        if (own.folded) { this.#compareSoon(); return }
+      }
+    }
+  }
+
+  /** What this device's own entries give as `domain`'s root at a cut. Null where they never will: they lie before what it started from, or what the state left out then is not known any more. `later`: not yet. */
+  async #rootAsOf(domain: string, throughMs: number, authorityMs: number): Promise<{ readonly root: string | null; readonly folded: boolean } | 'later'> {
+    const view = this.#authorityView, decided = this.#decisions.get(AUTHORITY_DOMAIN)?.finalThroughMs ?? null, never = { root: null, folded: false }
+    if (view === null || decided === null || decided < authorityMs) return 'later'
+    if (authorityMs < view.startsAtMs || (this.#checkpointBases.get(domain)?.throughMs ?? Number.NEGATIVE_INFINITY) >= throughMs) return never
+    if (domain === AUTHORITY_DOMAIN) return throughMs !== authorityMs ? never : { root: this.#authorityRoots.rootOf(view.atTime(throughMs).registers), folded: false }
+    // What was withdrawn since is in that state and not in this device's
+    if (view.lastWithdrawalMs(domain) > authorityMs) return never
+    const past = await this.#pastProgramsReady()
+    return this.#withDomainLock(domain, async () => {
+      const settled = this.#settledEngines.get(domain), rows = this.#settledHistory.get(domain) ?? [], through = this.#decisions.get(domain)?.finalThroughMs ?? null
+      if (settled === undefined || through === null || settled.applied !== rows.length || this.#lacksHistory(domain) !== null || this.#checkpointStale.has(domain)) return 'later'
+      const chain = this.#laneRecord(domain) === undefined ? this.#checkpointBases.get(domain)?.log.chain ?? null : this.#lanes.chainRow(domain), ordered = chain?.throughMs != null
+      if (ordered ? chain.atMs < throughMs : through < throughMs) return 'later'
+      const count = ordered ? (chain.atMs === throughMs ? rows.length : 0) : rows.findLastIndex(r => (r.entry.head.at ?? 0) <= throughMs) + 1, now = count === rows.length
+      // Where somebody orders the domain, or did, only the state as it stands is at hand
+      if (!now && chain !== null) return never
+      const positionMs = Math.max(throughMs, chain?.authorityMs ?? throughMs), at = now ? null : await this.#foldAt(domain, { t: throughMs, id: 'g' }, past)
+      if (at !== null && at.pending !== null) return { root: null, folded: true }
+      const engine = await this.#caughtUp(at?.engine ?? settled.engine, domain, positionMs)
+      await engine.mergeAdds()
+      const root = engine.whole === engine ? this.#states.signedRoot(domain, engine.rows(), positionMs, this.#logRows(domain, count)) : null
+      return root === null && now ? 'later' : { root: root === null ? null : bytesToHex(root), folded: !now }
+    })
+  }
+
   /** What a chain of steps shown to this device came to, where that is later than what its authority says. */
   #shownSigners: LogSigners | null = null
 
@@ -9865,9 +9939,7 @@ export class LogSession {
 
   /** Whether the live engine, whose last fact is `last`, can fold more: it runs what is bound now, and a batch program that took over since doesn't give its topics back. */
   #liveStands(domain: string, last: FoldItem | undefined): boolean {
-    if (last !== undefined) return this.#bindingsStand(domain, positionOf(last))
-    const base = this.#checkpointBases.get(domain), since = base === undefined ? Number.NEGATIVE_INFINITY : base.positionMs
-    return [...this.#authorityView?.bindings(Number.MAX_SAFE_INTEGER).values() ?? []].every(b => b.domain !== domain || b.earlier === undefined || b.sinceMs <= since)
+    return this.#bindingsStand(domain, last !== undefined ? positionOf(last) : Math.max(this.#checkpointBases.get(domain)?.positionMs ?? 0, this.#authorityView?.startsAtMs ?? 0))
   }
 
   /**
@@ -10375,6 +10447,7 @@ export class LogSession {
    * ends first.
    */
   async #foldHeld(domain: string): Promise<{ readonly done: Promise<void>; held?(): Promise<void> } | null> {
+    this.#compareSoon()
     const view = this.#authorityView
     const { rows, finalCount, base } = this.#heldRows(domain)
     const going = this.#runs.get(domain)
@@ -10492,7 +10565,8 @@ export class LogSession {
         interruption = stopped ?? interruption
         if (count < going.committed) perfCount(start !== resumed ? 'session.live-fold.refolded' : 'session.live-fold.extended', going.committed - count)
         settled ??= { engine: going.engine.clone(), applied: Math.min(going.committed, finalCount) }
-        if (view && !interruption) {
+        // Before the checkpoint that a boot is installing, whose bundle carries the programs, there is nothing to run them on
+        if (view && !interruption && !this.#bindingsAfterCheckpoint.has(domain)) {
           try { await this.#syncBindings(going.engine, domain, Number.MAX_SAFE_INTEGER) }
           catch (err) {
             if (!(err instanceof FoldInterruptedError)) throw err

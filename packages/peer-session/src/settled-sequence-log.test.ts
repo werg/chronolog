@@ -1,7 +1,7 @@
 import { give } from './entries.fixture.js'
 import { describe, expect, it, vi } from 'vitest'
 import { bytesToHex, sha256Sync, utf8, NO_STEP } from '@chronolog/canonical'
-import { type DomainProgram } from '@chronolog/kernel'
+import type { DomainProgram } from '@chronolog/kernel'
 import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
 import { authorityRoot, programsRoot } from './authority-roots.js'
 import { AUTHORITY_DOMAIN, admitAs, createAuthorityEntry } from './datalog-authority.js'

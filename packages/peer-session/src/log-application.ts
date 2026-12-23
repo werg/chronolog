@@ -4115,6 +4115,8 @@ export class LogApplicationSession {
         if (res.refused.some(r => r.reason === 'CHECKPOINT_AUTHORITY_AHEAD')) waits = true
       }
       if (installed) {
+        // The service is asked by a boot where to go on from there: a pull would read the domain from its first entry
+        this.#needsBoot = true
         this.#peerOffers.delete(domain)
         released.push(domain)
       } else if (waits) {
@@ -5495,6 +5497,7 @@ export class LogApplicationSession {
       const published = await this.session.publishCheckpoint(bundle, { roots, refs }, picture)
       this.#checkpointedAt.set(d, bundle.count)
       this.#checkpointCovers.set(d, bundle.count)
+      this.#checkpointedWithdrawn.set(d, bundle.base.withdrawn)
       this.#checkpointThrough.set(d, bundle.base.throughMs)
       if (bundle.base.height !== undefined) this.#checkpointedHeight.set(d, bundle.base.height)
       this.#checkpointTime.set(d, (this.#openOptions.now ?? Date.now)())
@@ -5588,8 +5591,10 @@ export class LogApplicationSession {
     return true
   }
 
+  /** How many entries of `domain` were withdrawn for good: a root leaves out what is final, so none is owed before. */
   #withdrawn(domain: string): number {
-    return factsNamedIn(this.session.authority?.latest().registers.withdrawn ?? new Map(), domain).size
+    const { authority } = this.session, finalMs = this.session.finality(AUTHORITY_DOMAIN).finalThroughMs
+    return authority == null || finalMs === null ? 0 : factsNamedIn(authority.atTime(finalMs).registers.withdrawn, domain).size
   }
 
   /**
@@ -5643,14 +5648,13 @@ export class LogApplicationSession {
   }
 
   async #tryCheckpoint(domain: string): Promise<void> {
-    const tip = this.session.finality(domain), withdrawn = this.#withdrawn(domain)
+    const tip = this.session.finality(domain)
     if (tip.finalThroughMs === null) return
     this.#checkpointTried.set(domain, domain === AUTHORITY_DOMAIN ? this.#authorityCut().throughMs : tip.finalThroughMs)
     try {
       if (this.#withdrawn(domain) <= (this.#checkpointedWithdrawn.get(domain) ?? this.session.checkpointBaseOf(domain)?.withdrawn ?? 0) && await this.#publishedElsewhere(domain)) return
       // Nothing to publish yet: asked again after as long a quiet
       if ((await this.publishCheckpoint(domain)).length === 0) this.#settledSince = { ...this.#settledSince, atMs: this.#clock() }
-      this.#checkpointedWithdrawn.set(domain, withdrawn)
       this.checkpointNotes.delete(domain)
     } catch (err) {
       // A checkpoint is an optimization for readers: a failed one never fails the sync
@@ -5923,8 +5927,9 @@ export class LogApplicationSession {
             if (batch && !this.#closed && !this.#paused && this.session.online && !this.#needsBoot &&
               batch.domain !== AUTHORITY_DOMAIN &&
               Array.isArray(batch.entries) && batch.entries.length > 0 && batch.entries.length <= NOTICE_MAX_ENTRIES) {
+              const entries: readonly GivenEntry[] = batch.entries
               try {
-                await this.session.ingestPeerEntries(batch.domain, batch.entries.map(e => e.entry), { keys: batch.entries.flatMap(e => e.keys), ...(batch.results === undefined ? {} : { results: batch.results }) })
+                await this.session.ingestPeerEntries(batch.domain, entries.map(e => e.entry), { keys: entries.flatMap(e => e.keys), ...(batch.results === undefined ? {} : { results: batch.results }) })
               } catch { this.#moved() }
             }
             this.#heardChange(relayed.payload)

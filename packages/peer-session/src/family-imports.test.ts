@@ -2,7 +2,7 @@
 // in every log of it, so following a parent and merging from a copy admit the original signed facts,
 // with their authors and author times, under the destination's own rules.
 import { give, written, said } from './entries.fixture.js'
-import { principalIdHexSync, utf8, bytesToHex } from '@chronolog/canonical'
+import { utf8, bytesToHex } from '@chronolog/canonical'
 import { QuickJsSandbox } from '@chronolog/materializer'
 import { DomainFoldEngine, type AuthorityOracle, type DomainProgram } from '@chronolog/kernel'
 import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
