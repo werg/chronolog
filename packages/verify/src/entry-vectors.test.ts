@@ -3,7 +3,7 @@ import { readFileSync } from 'node:fs'
 import { blake3 } from '@noble/hashes/blake3'
 import { bytesToHex as hex, hexToBytes, utf8 } from '@chronolog/canonical'
 import { decryptEpochPayload, mldsa65PublicKeyFromSeedSync, verifyMLDSA65Sync } from '@chronolog/crypto'
-import { authorId, byStep, closingDigest, closingHolds, decodeEntry, decodeKernelCbor, decodeRun, decodeSentEntry, effectId, encodeEntry, encodeKernelCbor, encodeRun, encodeSentEntry, entryCopy, entryId, entryRoot, entrySalt, headBytes, HISTORY_START, historyAfter, onceMark, onceRefusal, programEntryId, readContents, readRequest, requestId, readVote, sameStep, shownPartRoot, sealHolds, showPart, stoodFor, voteParts, type EntryHead, type EntryPart } from '@chronolog/kernel'
+import { authorId, byStep, closingDigest, closingHolds, decodeEntry, decodeKernelCbor, decodeRun, decodeSentEntry, effectId, encodeEntry, encodeKernelCbor, encodeRun, encodeSentEntry, entryCopy, entryId, entryRoot, entrySalt, headBytes, HISTORY_START, historyAfter, onceMark, onceRefusal, programEntryId, readContents, readRequest, requestId, readVote, sameLogStep, shownPartRoot, sealHolds, showPart, stoodFor, voteParts, type EntryHead, type EntryPart } from '@chronolog/kernel'
 import { describe, expect, it } from 'vitest'
 
 /**
@@ -176,7 +176,7 @@ describe('vectors/entry-v2.json', () => {
     expect([said[8]!, said[1]!].map(v => byStep(v.agreements[0]!))).toEqual([true, false])
     // Neither the same number nor a lower one makes it the same step or a wrong one
     expect([said[9]!, said[10]!].map(v => v.places)).toEqual([[{ ...said[1]!.places[0], under: other }], [{ ...said[7]!.places[0], under: first }]])
-    expect([[step, { ...step }], [step, other], [step, first], [step, null], [null, null]].map(([a, b]) => sameStep(a!, b!))).toEqual([true, false, false, false, true])
+    expect([[step, { ...step }], [step, other], [step, first], [step, null], [null, null]].map(([a, b]) => sameLogStep(a!, b!))).toEqual([true, false, false, false, true])
     expect(() => voteParts({ places: [...said[1]!.places, ...said[7]!.places] })).toThrow('VOTE_STEP')
     expect(() => voteParts({ under: { ...step, hash: new Uint8Array(32) }, places: said[7]!.places })).toThrow('VOTE_STEP')
     expect(said[2]!.closed!).toBeLessThan(said[1]!.closed!)

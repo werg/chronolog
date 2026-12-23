@@ -107,7 +107,7 @@ const STEPS = ['propose', 'prevote', 'precommit'] as const
 const isCount = (value: unknown): value is number => Number.isSafeInteger(value) && (value as number) >= 0
 const compareQuestions = (a: VoteQuestion, b: VoteQuestion) => Number(a.topic !== null) - Number(b.topic !== null) || compareBytes(utf8(a.topic ?? ''), utf8(b.topic ?? '')) ||
   compareBytes(a.after, b.after) || a.from - b.from
-export const sameStep = (a: LogStep | null, b: LogStep | null): boolean => a === b || (a !== null && b !== null && a.number === b.number && compareBytes(a.hash, b.hash) === 0)
+export const sameLogStep = (a: LogStep | null, b: LogStep | null): boolean => a === b || (a !== null && b !== null && a.number === b.number && compareBytes(a.hash, b.hash) === 0)
 const compareSteps = (a: AgreementStep, b: AgreementStep) => compareQuestions(a, b) || a.try - b.try || STEPS.indexOf(a.step) - STEPS.indexOf(b.step)
 /** Those without a date first. */
 const compareListings = (a: VoteListing, b: VoteListing) => (a.at ?? -1) - (b.at ?? -1) || compareBytes(a.copy, b.copy)
@@ -124,7 +124,7 @@ const SAYS = /^(?:(?:list|place|agree)\/|(?:also|closed|root|seen)$)/
 export function voteParts(vote: Partial<Vote>): EntryPart[] {
   const { list = [], also = [], closed = null, root = null, seen = [], places = [], agreements = [] } = vote, questions = [...places, ...agreements]
   const under = vote.under ?? questions[0]?.under ?? null
-  if (questions.some(q => !sameStep(q.under, under))) throw new Error('VOTE_STEP: one vote is given under one step of the log')
+  if (questions.some(q => !sameLogStep(q.under, under))) throw new Error('VOTE_STEP: one vote is given under one step of the log')
   return [
     under === null ? ['under', null] : ['under', under.number, under.hash],
     ...[...list].sort(compareListings).map((l, n): EntryPart => [`list/${n}`, l.copy, l.at]),
