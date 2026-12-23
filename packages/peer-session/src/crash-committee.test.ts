@@ -6,7 +6,7 @@ import { PROTOCOL_ENGINE_MANIFESTS } from '@chronolog/materializer/protocol-arti
 import type { ProtocolEngineFactory } from '@chronolog/materializer/protocol-engine'
 import { createWasiProtocolEngine } from '@chronolog/materializer/protocol-wasi'
 import { MemoryBytesStore } from '@chronolog/records'
-import { DOMAIN, factId, keys, LOG, Network, verified, type Kind } from './committee-network.fixture.js'
+import { batchOver, DOMAIN, factId, keys, LOG, Network, verified, type Kind } from './committee-network.fixture.js'
 import { CrashCommittee } from './crash-committee.js'
 import { ByteWriter } from './finality-call.js'
 import { SEQUENCE_PROGRAM } from './finality-sequence.js'
@@ -171,9 +171,9 @@ describe('a crash-tolerant committee orders a domain', () => {
     const net = new Net(3)
     const driver = await net.start(0)
     const commit = (id: number, signer: number) => {
-      const batch = { height: 1, prev: sequenceGenesisHead(LOG, DOMAIN), atMs: 1_000_000, authorityMs: 1_000_000, ids: [factId(id)] }
+      const batch = batchOver({ height: 0, head: sequenceGenesisHead(LOG, DOMAIN) }, { atMs: 1_000_000, ids: [factId(id)] })
       const signature = signMLDSA65Sync(keys[signer]!.signingSeed, crashCommitMessage(net.committee, sequenceBatchDigest(LOG, DOMAIN, batch)))
-      return new ByteWriter().u8(2).id(net.committee).u64(1).u32(1).id(batch.prev).time(batch.atMs).time(batch.authorityMs).u32(1).id(factId(id)).u8(0).bytes(signature).done()
+      return new ByteWriter().u8(2).id(net.committee).u64(1).u32(1).id(batch.prev).u32(0).time(batch.atMs).time(batch.authorityMs).id(batch.programs).u32(1).id(factId(id)).u8(0).bytes(signature).done()
     }
     driver.receive(commit(7, 2), 1)
     await driver.settled()

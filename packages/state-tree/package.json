@@ -1,0 +1,21 @@
+{
+  "name": "@chronolog/state-tree",
+  "version": "0.3.3",
+  "type": "module",
+  "exports": {
+    ".": "./src/index.ts",
+    "./check": "./src/check.ts",
+    "./rights": "./src/rights.ts",
+    "./tree.wasm": "./wasm/tree.wasm",
+    "./tree-check.wasm": "./wasm/tree-check.wasm"
+  },
+  "dependencies": {
+    "@chronolog/authority": "workspace:*",
+    "@chronolog/canonical": "workspace:*"
+  },
+  "devDependencies": {
+    "@chronolog/datalog": "workspace:*",
+    "@noble/hashes": "1.8.0",
+    "fast-check": "4.11.0"
+  }
+}

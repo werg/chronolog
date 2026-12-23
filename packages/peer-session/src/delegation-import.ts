@@ -4,6 +4,7 @@
  * of bounded size. Every fact but the last is `partial`; the last completes the cut, and the
  * authority checks the changed tree's root against the one the source sequencer signed.
  */
+import { decodeUtf8 } from '@chronolog/canonical'
 import {
   delegationGrantKey,
   delegationViewChanges,
@@ -74,7 +75,7 @@ export async function readDelegationImport(
       const set: DelegationGrant[] = []
       const removed: string[] = []
       for (const e of changed.entries) {
-        if (e.value === null) removed.push(new TextDecoder().decode(e.key))
+        if (e.value === null) removed.push(decodeUtf8(e.key))
         else set.push(parseDelegationViewEntry(e.key, e.value))
       }
       return { cut: changed.cut, facts: chunkDelegationChanges({ set, removed }) }

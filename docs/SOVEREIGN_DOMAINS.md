@@ -103,7 +103,7 @@ Order is decided by evidence: certified batches of fact ids. The settled prefix 
 heights `1..H`, one after the other, in the certificates' order and not by author time.
 
 ```ts
-interface SequenceBatch { height; prev; atMs; authorityMs; ids; stateBefore? }   // height from 1; prev: the batch before, or the domain's genesis head
+interface SequenceBatch { height; prev; recovery; atMs; authorityMs; programs; ids; stateBefore? }   // height from 1; prev: the batch before, or the domain's genesis head
 interface SequenceCertificate { v: 1; logId; domain; batch; proof }  // proof: the signatures the domain's policy asks for
 ```
 
@@ -127,10 +127,19 @@ interface SequenceCertificate { v: 1; logId; domain; batch; proof }  // proof: t
   domain does: with the default slack that is ten minutes, and a log that wants fast batches gives
   its authority domain a short slack, for example `notaryPolicy(key, { slackMs: 1_000, intervalMs: 250 })`.
   A sequencer never closes the window of a timely fact it holds while it waits.
+- **One authority for a whole batch.** Settled facts fold under the programs bound at their batch's
+  `authorityMs`, not at their own author times. So a program changes between two batches and never
+  inside one. `programs` names what ran: the root of the domain's topics with the program each is
+  bound to at that cut. A member that finds another root there refuses the batch.
+- **Recoveries are counted.** `recovery` is 0 until governance recovers the domain from a committee that
+  is lost, and each recovery adds one. A header with a lower number than the binding's is refused. One
+  with a higher number is not judged: the reader lacks the acts of that recovery
+  (`waiting: { kind: 'recovery', recovery }`, and `SEQUENCE_RECOVERY_UNKNOWN` from
+  `checkSequenceHeader`). A forged one costs nothing, because the chain goes on meanwhile.
 - **Facts first.** A replica that lacks a fact a batch names waits for it and does not decide without
   it. `finality(domain).sequence.waiting` says what the chain waits for: a certificate, the authority
-  domain, named facts, a verifier program, a conflict, a start height, the group's key, or the application's
-  state (below).
+  domain, named facts, a verifier program, a conflict, a start height, a recovery it was not told of, the
+  group's key, or the application's state (below).
 - **Two batches for one height** that both verify are a conflict. The replica keeps what it settled
   and stops there. Governance goes on with a binding whose policy names a `start` (`{ height, head }`):
   a replica that was not past that height follows the batches leading to that head. One that settled
@@ -142,9 +151,10 @@ interface SequenceCertificate { v: 1; logId; domain; batch; proof }  // proof: t
 #### The application's state in a batch
 
 A batch can carry a root over the application's state. `stateBefore` is
-`{ format, root }`: a name for the kind of root, and 32 bytes. The committee's signature covers both,
-so one header proves that state to whoever checks it, for example another log's ledger. Chronolog
-does not know what the bytes mean.
+`{ format, root, key, authority }`. `format` is a name for the kind of root, and `root` its 32 bytes. The
+committee's signature covers all of it, so one header proves that state to whoever checks it, for example
+another log's ledger. Chronolog does not know what the bytes of `root` mean. `authority` is the root of the
+[state tree](STATE_TREE.md) of the authority's registers at `authorityMs`, which every member computes for itself.
 
 **Which state.** The batch at height `h` carries the state at height `h - 1`: everything the batches
 below it settled, and nothing it settles itself. At height 1 that is the state with nothing settled.
@@ -156,11 +166,22 @@ Under such a policy the verifier refuses a batch without a root or with one in a
 whoever signed it. Under any other policy it refuses a batch with one. A new kind of root is a new
 name, and a domain changes to it with a new policy (§7).
 
+**Which key.** `key` is the number (epoch) of the group key that what this batch writes is written under: 0 in a
+public domain, never 0 in a private one. The number only goes up while the domain keeps its group.
+- A member checks a new key against the commitment in the log *before it votes* for the first batch that names
+  its number. Without the key it does not vote. That says nothing about the batch: it follows the others, and
+  votes again when the key arrives.
+- A device names a new number only once it has held the key for a minute. If the committee does not settle that
+  batch, it goes on under the old key and tries the new one after a minute, then two, up to an hour. So a
+  key that was sealed to nobody, or to too few, does not stop the domain.
+- Where no batch named a state before, the whole state is written under the key the first one names.
+
 Two guarantees hold for every domain with such a policy:
 
 1. **A log that goes quiet names its last state.** After the last batch with facts, the members
    certify one more batch without facts, which carries the state those facts led to. The same happens
-   when a new policy asks for another format and nobody writes. It takes what any batch takes: a
+   when a new policy asks for another format and nobody writes, and when the authority changed. It waits until
+   `quietMs` (1 s by default) after the last batch, so a busy domain makes none. It takes what any batch takes: a
    quorum of members that know their state. The exception is a domain that leaves this lane: the
    batch that ends the lane can carry facts, and none follows it.
 2. **A batch without facts leaves the root as it is.** If the batch at `h` has no facts, the batch at
@@ -171,7 +192,7 @@ Two guarantees hold for every domain with such a policy:
 A device that certifies the domain supplies the root:
 
 ```ts
-const app = session.attachAppState('ledger', async (at, format) => {
+const app = session.attachAppState('ledger', async (at, format) => {   // at: { height, head, stateKey }
   if (at.height === 0) return EMPTY_STATE_ROOT
   const r = await session.queryFinal('ledger', 'accounts', { root: true })
   return r.kind === 'final' && r.cut.sequence?.head === at.head ? r.value : null
@@ -183,7 +204,8 @@ over a batch without facts. Until it answers, the device neither proposes nor vo
 `{ kind: 'app-state' }` (with `error`, if it threw). Call `app.again()` when an earlier `null` would be
 an answer now. The root must be a function of the final state alone and must not depend on how the
 device got there (a restart, a checkpoint). A device that answers something else than before over a
-batch without facts gets `APP_STATE_CHANGED` and certifies nothing. Do not pair `finality(domain)`
+batch without facts gets `APP_STATE_CHANGED` and certifies nothing. In a private domain the root is made with the
+group key `at.stateKey` names. Do not pair `finality(domain)`
 with `finalCommands(domain)` elsewhere to compute the root: the chain moves before the fold does.
 
 Replicas that certify nothing supply nothing and do not compare the root.
@@ -260,35 +282,41 @@ seeds an entry only when one of its domains binds it (`SEQUENCE_REGISTRY`). Ther
 
 #### What the members sign
 
-The members sign the digest of a batch's header. The header is 93 bytes, or 157 with the
+The members sign the digest of a batch's header. The header is 129 bytes, or 229 with the
 root of the application's state, however many facts the batch names. Numbers are little-endian:
 
 | Bytes | Field |
 | --- | --- |
 | 8 | `height`, u64 |
 | 32 | `prev`, the digest of the batch before (`sequenceGenesisHead` at height 1) |
+| 4 | `recovery`, u32 |
 | 8 | `atMs`, i64 |
 | 8 | `authorityMs`, i64 |
+| 32 | `programs`, the root of the domain's topics with the program each is bound to |
 | 4 | `count`, u32: how many ids, at most 4,096 |
-| 32 | `idsHash` = SHA-256(`"chronolog/sequence-ids/v1"` ‖ `count` u32 ‖ the ids, 32 bytes each, in order) |
+| 32 | `ids`, the root of their list in the [state tree](STATE_TREE.md), each a byte string of 32 |
 | 1 | 1 if a state root follows, else 0 |
 | 32 or 0 | `stateBefore.format`: its characters, then zeros |
 | 32 or 0 | `stateBefore.root`: the state at `height - 1`, before this batch |
+| 4 or 0 | `stateBefore.key`, u32 |
+| 32 or 0 | `stateBefore.authority`: the authority's state at `authorityMs` |
 
 ```
-digest     = SHA-256("chronolog/sequence-header/v1" ‖ sequenceId ‖ header)
+digest     = SHA-256("chronolog/sequence-header/v2" ‖ sequenceId ‖ header)
 sequenceId = SHA-256("chronolog/sequence/v1" ‖ CBOR([logId, domain]))
 ```
 
 A sequencer signs the digest. A committee's members sign it with their committee's id, which covers
 the kind, log, domain, members with weights, and the position the binding is in force from.
 
-`checkSequenceHeader({ logId, domain, policy, epoch, header, proof })` checks a certificate from its
+`checkSequenceHeader({ logId, domain, policy, epoch, recovery, header, proof })` checks a certificate from its
 header with the pinned verifier. It needs neither the ids nor the chain below. The caller must know
-that `policy` was in force at that height, and that the height follows a chain it trusts. Whoever has
+that `policy` was in force at that height after `recovery` recoveries, and that the height follows a chain it trusts. Whoever has
 the ids checks them with `headerNamesIds(header, ids)`. A header alone cannot show that the ids are
-distinct: a full replica checks that and refuses a batch with a duplicate. `idsHash` is one flat
-hash, so proving that one id is in a batch takes the whole list.
+distinct: a full replica checks that and refuses a batch with a duplicate. `proveBatchId(ids, index)`
+shows one id of a batch in at most about 0.5 KB, and `batchIdAt(header, index, proof)` reads it.
+The verifier does not judge `programs`, `stateBefore.authority` and the order of the key numbers: like the
+state's root, they rest on the committee, whose members check them before they sign.
 
 `test/fixtures/sequence/headers.json` holds vectors from a separate implementation (`headers.py`).
 
@@ -494,8 +522,8 @@ from the genesis and keeps no second switch.
   domains with other verifiers in the same log. A blind orderer is not supported.
 - **What the lane shows of a private domain.** The domain record is public: name, topics, lane, the
   certifying keys, timing and the group's label. A certificate shows the domain, height, `prev`,
-  `atMs`, `authorityMs`, how many facts it orders, their ids, the application's state if the policy
-  asks for it, and who signed. A header without its ids shows the same, less the ids. Peers send it only to
+  `atMs`, `authorityMs`, the roots of the programs and of the authority, how many facts it orders, their ids, the root of the
+  application's state and its key's number if the policy asks for them, and who signed. A header without its ids shows the same, less the ids. Peers send it only to
   holders of the key and a service only to readers it may serve, but the service itself sees it. A
   checkpoint's bundle is sealed; its claim shows the domain, `throughMs` and state root.
 - **Pseudonymous authors.** Anchors, rate limits and admission checks that need the principal run
@@ -727,5 +755,3 @@ The coordinator's defaults, pending the owner's review:
   signatures certifies the state after `h`. No agreement protocol is needed, because the settled order
   already determines the state. A slow member would delay this proof and never the order. It costs
   one more signature per member and height, and a second kind of certificate for the verifier.
-- **One id in a batch.** `idsHash` is one flat hash, so a short proof that one fact is in a batch
-  does not exist yet (§3).

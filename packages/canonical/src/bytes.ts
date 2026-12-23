@@ -1,8 +1,10 @@
 import { CanonicalError } from './errors.js'
 
 const textEncoder = new TextEncoder()
-const fatalTextDecoder = new TextDecoder('utf-8', { fatal: true })
+/** `ignoreBOM`: U+FEFF at the start is a character like any other, not dropped. */
+const fatalTextDecoder = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true })
 
+/** The UTF-8 of `value`, which `decodeUtf8` reads back exactly; text with an unpaired surrogate has none (`INVALID_UTF8`). */
 export function utf8(value: string): Uint8Array {
   // ASCII (keys, hex, base64url: nearly every canonical string) is its own UTF-8 and has no surrogates.
   if (value.length <= 256) {

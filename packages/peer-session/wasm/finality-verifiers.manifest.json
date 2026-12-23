@@ -3,12 +3,22 @@
   "toolchain": "1.94.1",
   "target": "wasm32-unknown-unknown",
   "sources": [
+    "rust/core/Cargo.toml",
+    "rust/core/tree/Cargo.toml",
+    "rust/core/tree/src/cbor.rs",
+    "rust/core/tree/src/dense.rs",
+    "rust/core/tree/src/hash.rs",
+    "rust/core/tree/src/keys.rs",
+    "rust/core/tree/src/layout.rs",
+    "rust/core/tree/src/lib.rs",
+    "rust/core/tree/src/store.rs",
+    "rust/core/tree/src/witness.rs",
     "rust/finality-verifiers/Cargo.lock",
     "rust/finality-verifiers/Cargo.toml",
     "rust/finality-verifiers/src/lib.rs",
     "rust/finality-verifiers/src/sequence.rs"
   ],
-  "sourceSha256": "38cd596794327cec61389e94ba0aa54f96605bca65881a5528b7f90902b61688",
+  "sourceSha256": "14cf832471c37e3da29a96c636e489b5a452a32be53d5806b9386d3b4045c718",
   "programs": {
     "chronolog/finality/anchor-quorum": {
       "file": "packages/peer-session/wasm/finality-anchor-quorum.wasm",
@@ -18,9 +28,9 @@
     },
     "chronolog/finality/sequence": {
       "file": "packages/peer-session/wasm/finality-sequence.wasm",
-      "bytes": 117792,
-      "wasmSha256": "1639b17ce0aaeddceec986591994897a4a9b8dbe35afe1ae3cc20e81e556fdc2",
-      "ref": "cas:sha256-cacaddd4ad30980ba9316e57043e7f823e6b0c2c7b1719d3420435020d0d7032"
+      "bytes": 127444,
+      "wasmSha256": "f8a2893160cb9f9b49e5c8ac50b9ac0cadd04bf22f5dd3019a69b8ed7c9cab87",
+      "ref": "cas:sha256-897e764313eaba50073ed84125ba0bffb1973cc366d616ef247ced3e16e81188"
     }
   }
 }

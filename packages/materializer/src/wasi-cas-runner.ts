@@ -36,6 +36,9 @@ import {
   WasmStackExhaustedError,
 } from './wasm-sandbox.js'
 
+/** Paths as the module names them (U+FEFF at the start is part of the name). */
+const pathText = new TextDecoder('utf-8', { ignoreBOM: true })
+
 const ERRNO_SUCCESS = 0
 const ERRNO_BADF = 8
 const ERRNO_INVAL = 28
@@ -282,7 +285,7 @@ export function createWasiCasRunner(options: WasiCasRunnerOptions = {}): Derivat
       ): number {
         const dir = fds.get(dirFd)
         if (dir === undefined || dir.kind !== 'preopen') return ERRNO_BADF
-        const rawPath = new TextDecoder().decode(memU8().subarray(pathPtr, pathPtr + pathLen))
+        const rawPath = pathText.decode(memU8().subarray(pathPtr, pathPtr + pathLen))
         const norm = resolvePath(dir.path, rawPath)
         if (norm === null) return ERRNO_INVAL
         const wantsCreate = (oflags & 1) !== 0
@@ -876,7 +879,7 @@ export async function runWasiProcess(options: WasiProcessOptions): Promise<WasiP
       guestRange(outFdPtr, 4)
       const dir = fds.get(dirFd)
       if (dir === undefined || dir.kind !== 'preopen') return ERRNO_BADF
-      const rawPath = new TextDecoder().decode(pathBytes(pathPtr, pathLen))
+      const rawPath = pathText.decode(pathBytes(pathPtr, pathLen))
       const norm = resolvePath(dir.path, rawPath)
       if (norm === null || norm.length === 0) return ERRNO_INVAL
       const wantsCreate = (oflags & 1) !== 0
@@ -1007,7 +1010,7 @@ export async function runWasiProcess(options: WasiProcessOptions): Promise<WasiP
       guestRange(bufPtr, 64)
       const dir = fds.get(dirFd)
       if (dir === undefined || dir.kind !== 'preopen') return ERRNO_BADF
-      const rawPath = new TextDecoder().decode(pathBytes(pathPtr, pathLen))
+      const rawPath = pathText.decode(pathBytes(pathPtr, pathLen))
       const norm = resolvePath(dir.path, rawPath)
       if (norm === null) return ERRNO_INVAL
       const data = vfs.get(norm)
@@ -1025,7 +1028,7 @@ export async function runWasiProcess(options: WasiProcessOptions): Promise<WasiP
     path_unlink_file(dirFd: number, pathPtr: number, pathLen: number): number {
       const dir = fds.get(dirFd)
       if (dir === undefined || dir.kind !== 'preopen') return ERRNO_BADF
-      const rawPath = new TextDecoder().decode(pathBytes(pathPtr, pathLen))
+      const rawPath = pathText.decode(pathBytes(pathPtr, pathLen))
       const norm = resolvePath(dir.path, rawPath)
       if (norm === null) return ERRNO_INVAL
       if (!vfs.delete(norm)) return ERRNO_NOENT
@@ -1132,8 +1135,8 @@ export async function runWasiProcess(options: WasiProcessOptions): Promise<WasiP
     path_rename(oldFd: number, oldPathPtr: number, oldPathLen: number, newFd: number, newPathPtr: number, newPathLen: number): number {
       const d1 = fds.get(oldFd); const d2 = fds.get(newFd)
       if (d1 === undefined || d1.kind !== 'preopen' || d2 === undefined || d2.kind !== 'preopen') return ERRNO_BADF
-      const p1 = resolvePath(d1.path, new TextDecoder().decode(pathBytes(oldPathPtr, oldPathLen)))
-      const p2 = resolvePath(d2.path, new TextDecoder().decode(pathBytes(newPathPtr, newPathLen)))
+      const p1 = resolvePath(d1.path, pathText.decode(pathBytes(oldPathPtr, oldPathLen)))
+      const p2 = resolvePath(d2.path, pathText.decode(pathBytes(newPathPtr, newPathLen)))
       if (p1 === null || p2 === null) return ERRNO_INVAL
       const data = vfs.get(p1)
       if (data === undefined) return ERRNO_NOENT

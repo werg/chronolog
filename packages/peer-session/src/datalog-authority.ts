@@ -26,7 +26,7 @@ import {
   type TrackRule,
 } from './release-track.js'
 /** Authority changes are signed facts with notary receipts. Replay in receipt-time and fact-id order derives the registers used by admission. */
-import { bytesToHex, hexToBytes, principalIdHexSync, sha256Sync, utf8, setOwn } from '@chronolog/canonical'
+import { bytesToHex, decodeUtf8, hexToBytes, principalIdHexSync, sha256Sync, utf8, setOwn } from '@chronolog/canonical'
 import { signMLDSA65Sync, verifyMLDSA65Sync } from '@chronolog/crypto'
 import {
   ANYONE,
@@ -1313,7 +1313,7 @@ export function parseGuestLimits(raw: unknown): GuestLimits | null {
   if (raw === null || typeof raw !== 'object' || Array.isArray(raw)) return null
   const out: Record<string, number> = {}
   for (const [k, value] of Object.entries(raw as Record<string, unknown>)) {
-    if (!(k in DEFAULT_GUEST_LIMITS) || !isInt(value) || value < 0) return null
+    if (!(Object.hasOwn(DEFAULT_GUEST_LIMITS, k)) || !isInt(value) || value < 0) return null
     if (k === 'windowMs' && (value < 1_000 || value > 86_400_000)) return null
     if (k === 'maxFactBytes' && value > 4 * 1024 * 1024) return null
     out[k] = value
@@ -2354,7 +2354,7 @@ export function delegationViewRoot(viewName: string, grants: readonly Delegation
 
 /** The grant one delegation view entry holds; throws when it is not one (its value encoded canonically included). */
 export function parseDelegationViewEntry(key: Uint8Array | string, value: Uint8Array): DelegationGrant {
-  const k = typeof key === 'string' ? key : new TextDecoder().decode(key)
+  const k = typeof key === 'string' ? key : decodeUtf8(key)
   let v: unknown
   try {
     v = decodeKernelCbor(value)

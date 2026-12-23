@@ -2030,7 +2030,7 @@ export class QuickJsSandbox {
                 const bounds = { maxBytes: 2 * 1024 * 1024, maxNodes: 65_536, maxDepth: 32 }
                 if (Object.keys(limits).length !== 3 || Object.entries(bounds).some(([key, bound]) =>
                   !Number.isSafeInteger(limits[key]) || (limits[key] as number) < 1 || (limits[key] as number) > bound)) throw new Error('CANONICAL_JSON_LIMITS_INVALID')
-                text = canonicalJson(exactDump(valH) as JsonValue, limits as unknown as typeof bounds)
+                text = canonicalJson(normalizeJsonValue(exactDump(valH)), limits as unknown as typeof bounds)
               }
               chargeBytes(text.length)
               return ctx.newString(text)
@@ -2281,7 +2281,7 @@ export class QuickJsSandbox {
           if (builtin === 'chronolog:pages') {
             if ((registeredBuiltins & 16) !== 0) return
             registeredBuiltins |= 16
-            const lenientUtf8 = new TextDecoder()
+            const lenientUtf8 = new TextDecoder('utf-8', { ignoreBOM: true })
             const pageFile = (idH: QuickJSHandle): { readonly file: MerklePageFile; readonly readOnly: boolean } => {
               const entry = openPageFiles?.get(ctx.getNumber(idH))
               if (entry === undefined) throw new Error('PAGES_HANDLE_CLOSED')

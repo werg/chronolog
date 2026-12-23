@@ -1007,6 +1007,8 @@ export interface FinalCut {
 
 /** A height of a `settled-sequence` domain and the digest of the batch settled there. */
 export interface SequenceCut { readonly height: number; readonly head: string }
+/** Where a domain's application is asked for its state, and the number of the key that state is written under (0: a public domain). */
+export interface AppStateCut extends SequenceCut { readonly stateKey: number }
 
 /** Where a `settled-sequence` domain stands (`DomainFinality.sequence`). */
 export interface DomainSequence extends SequenceCut {

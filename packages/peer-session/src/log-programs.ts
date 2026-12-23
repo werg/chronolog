@@ -265,6 +265,7 @@ export function createModuleProgram(binding: BindRegister, options: ModuleProgra
     ...(Array.isArray(instances) && instances.every((v): v is string => typeof v === 'string') ? { instanceCommands: instances } : {}),
     hash: binding.programHash,
     parallel: true,
+    wellFormed: true,
     ...(Number.isSafeInteger(results) && (results as number) >= 0 && (results as number) <= RESULTS_MAX ? { results: results as number } : {}),
     binding,
     async reduce(state, command, input, ctx) {

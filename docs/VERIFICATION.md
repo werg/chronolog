@@ -207,7 +207,7 @@ acknowledgment schedules, including an unsafe publication-order mutation, and `b
 the TypeScript journal. An engine model alone does not qualify what surrounds it. The drivers have
 their own tests over a faulty network (`sequence-committee.test.ts`, `crash-committee.test.ts`,
 `committee-app-state.test.ts`, `committee-time.test.ts`), the lane has `sequence-header.test.ts` (one
-header in TypeScript, the pinned verifier and Python vectors, and attacks on it),
+header in TypeScript, the pinned verifier and Python vectors, one of them after a recovery, and attacks on it),
 `sequence-runtime.test.ts`, `settled-sequence-log.test.ts` and
 `settled-sequence-committees.test.ts`, `settled-sequence.property.test.ts` compares sessions under
 drops, partitions and crashes with an independent oracle, and `SettledSequence.tla` models the lane's

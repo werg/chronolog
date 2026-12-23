@@ -257,6 +257,9 @@ importers:
       '@chronolog/records':
         specifier: workspace:*
         version: link:../records
+      '@chronolog/state-tree':
+        specifier: workspace:*
+        version: link:../state-tree
       '@chronolog/transport-webrtc':
         specifier: workspace:*
         version: link:../transport-webrtc
@@ -309,6 +312,25 @@ importers:
       '@chronolog/records':
         specifier: workspace:*
         version: link:../records
+
+  packages/state-tree:
+    dependencies:
+      '@chronolog/authority':
+        specifier: workspace:*
+        version: link:../authority
+      '@chronolog/canonical':
+        specifier: workspace:*
+        version: link:../canonical
+    devDependencies:
+      '@chronolog/datalog':
+        specifier: workspace:*
+        version: link:../datalog
+      '@noble/hashes':
+        specifier: 1.8.0
+        version: 1.8.0
+      fast-check:
+        specifier: 4.11.0
+        version: 4.11.0
 
   packages/transport-webrtc:
     dependencies:

@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { base64ToBytes, bytesToBase64, bytesToHex, hexToBytes, utf8 } from './bytes.js'
+import { base64ToBytes, bytesToBase64, bytesToHex, decodeUtf8, hexToBytes, utf8 } from './bytes.js'
 import { decodeCanonicalCbor, DEFAULT_DECODE_LIMITS, encodeCanonicalCbor } from './cbor.js'
 import { CanonicalError } from './errors.js'
 it('encodes every byte and offset view identically to the original hex codec without changing accepted hex input', () => {
@@ -25,6 +25,14 @@ describe('utf8 and CBOR string heads', () => {
     }
     expect(() => utf8('a\ud800')).toThrow(CanonicalError)
     expect(() => utf8('\udfff' + 'a'.repeat(300))).toThrow(CanonicalError)
+  })
+
+  it('decodeUtf8 reads back every text without an unpaired surrogate, U+FEFF at the start included', () => {
+    for (const s of ['\ufeff', '\ufeffa', '\ufeff\ufeff', 'a\ufeff', '\ufffe', '\uffff', '\0', '\u{1f600}', '\ufeff' + 'x'.repeat(300)]) {
+      expect(decodeUtf8(utf8(s))).toBe(s)
+      expect(decodeCanonicalCbor(encodeCanonicalCbor(new Map([[s, s]])), DEFAULT_DECODE_LIMITS)).toEqual(new Map([[s, s]]))
+    }
+    for (const bytes of [[0xef, 0xbb, 0xbf], [0xef, 0xbb, 0xbf, 0x61]]) expect(utf8(decodeUtf8(Uint8Array.from(bytes)))).toEqual(Uint8Array.from(bytes))
   })
 
   it('give text, byte strings, arrays and maps their shortest canonical heads at every boundary', () => {

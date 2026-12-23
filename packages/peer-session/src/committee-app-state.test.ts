@@ -1,6 +1,6 @@
 import { beforeAll, describe, expect, it } from 'vitest'
 import type { ProtocolEngineFactory } from '@chronolog/materializer/protocol-engine'
-import { DOMAIN, LOG, Network, stateAt, verified, type Driver, type Kind } from './committee-network.fixture.js'
+import { DOMAIN, LOG, Network, stateAt, stateNamed, verified, type Driver, type Kind } from './committee-network.fixture.js'
 import { CrashCommittee } from './crash-committee.js'
 import { SEQUENCE_PROGRAM } from './finality-sequence.js'
 import { prepareProgram } from './finality-runtime.js'
@@ -23,7 +23,7 @@ const BFT: Kind<Driver> = { policy: bftPolicy, open: o => SequenceCommittee.open
 const RAFT: Kind<Driver> = { policy: crashQuorumPolicy, open: o => CrashCommittee.open(o), engine: () => engines.get('crash-quorum')! }
 const OTHER = 'f'.repeat(64)
 const FORMAT = 'test/state/v1'
-const named = (root: string | null) => ({ format: FORMAT, root })
+const named = (root: string | null) => ({ ...stateNamed('', FORMAT), root })
 
 /** `size` members, one of which the committee can do without. */
 async function committee(kind: Kind<Driver>, size: number, options: SequencePolicyOptions = { stateBefore: FORMAT }): Promise<Network<Driver>> {

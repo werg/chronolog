@@ -19,6 +19,11 @@
  * A leader whose batch the others will not sign (their application's state is another) gives way after
  * a while: the next leader proposes its own, and a majority that agrees signs that one.
  *
+ * ## New state keys
+ * A member without a new group key signs no batch that names it, and the others signed it already: with
+ * too few of either, the height would settle nothing. So every Raft message says which new keys its
+ * sender holds, and a leader names one only once a majority does.
+ *
  * ## Loss
  * Raft repeats its own messages. Signed commits are asked for again (`want`). Raft messages are not
  * passed on by others: every member needs a link to every other.
@@ -30,7 +35,7 @@ import { ProtocolStepController } from '@chronolog/materializer/protocol-step-co
 import type { ProtocolStepJournal } from '@chronolog/materializer/protocol-step-journal'
 import { ByteReader, ByteWriter } from './finality-call.js'
 import {
-  appStateStatus, batchVerdict, beginsIn, checkCommitteeOptions, DEFAULT_COMMITTEE_TIMING, enterHeight, openCommitteeJournal, otherAppState, ownBatch, readBatch, readHeight, systemClock, writeBatch,
+  appStateStatus, batchVerdict, beginsIn, checkCommitteeOptions, DEFAULT_COMMITTEE_TIMING, enterHeight, openCommitteeJournal, otherAppState, readBatch, readHeight, systemClock, writeBatch,
   type AppStateMismatch, type CommitteeClock, type CommitteeTiming, type SequenceCommitteeHost, type SequenceCommitteeOptions, type SequenceCommitteeStatus,
 } from './sequence-committee.js'
 import {
@@ -41,14 +46,22 @@ import {
 const FRAME = { raft: 1, commit: 2, want: 3 } as const
 const SIGNATURE_BYTES = 3309
 const MAX_QUEUED_FRAMES = 4_096
+/** More new state keys than this at once are not told: the newest are. */
+const MAX_KEYS = 16
 /** The core's election timeout, in ticks: one of `[10, 20)`, drawn for each member and term. */
 const ELECTION_TICKS = 10
 /** How long a leader whose batch gets no majority keeps the lead at first (twice as long each time after), and then leaves it to others. */
 const LEAD_TICKS = 4 * ELECTION_TICKS, YIELD_TICKS = 2 * ELECTION_TICKS + 2
 
+function writeKeys(w: ByteWriter, keys: readonly number[]): ByteWriter {
+  w.u32(keys.length)
+  for (const key of keys) w.u32(key)
+  return w
+}
+
 /** What a member signs to send a Raft message: only its author, its reader and its height take it. */
-export function raftFrameMessage(committee: string, m: { readonly height: number; readonly from: number; readonly to: number; readonly bytes: Uint8Array }): Uint8Array {
-  return new ByteWriter().raw(utf8('chronolog/raft-frame/v1')).id(committee).u64(m.height).u32(m.from).u32(m.to).raw(sha256Sync(m.bytes)).done()
+export function raftFrameMessage(committee: string, m: { readonly height: number; readonly from: number; readonly to: number; readonly keys: readonly number[]; readonly bytes: Uint8Array }): Uint8Array {
+  return writeKeys(new ByteWriter().raw(utf8('chronolog/raft-frame/v2')).id(committee).u64(m.height).u32(m.from).u32(m.to), m.keys).raw(sha256Sync(m.bytes)).done()
 }
 
 function readSignature(r: ByteReader): Uint8Array {
@@ -60,7 +73,7 @@ function readSignature(r: ByteReader): Uint8Array {
 /** One member's signed commit. */
 interface Commit { readonly member: number; readonly batch: SequenceBatch; readonly digest: string; readonly signature: Uint8Array }
 type Frame =
-  | { readonly kind: 'raft'; readonly height: number; readonly member: number; readonly to: number; readonly bytes: Uint8Array; readonly signature: Uint8Array }
+  | { readonly kind: 'raft'; readonly height: number; readonly member: number; readonly to: number; readonly keys: readonly number[]; readonly bytes: Uint8Array; readonly signature: Uint8Array }
   | ({ readonly kind: 'commit'; readonly height: number } & Commit)
   | { readonly kind: 'want'; readonly height: number; readonly held: ReadonlySet<number> }
 
@@ -124,6 +137,8 @@ export class CrashCommittee {
   readonly #answered = new Map<unknown, number>()
   /** Where each member was last heard, to send it what is only for it. */
   readonly #heard = new Map<number, { readonly from: unknown; readonly at: number }>()
+  /** The new state keys each other member said it holds. */
+  readonly #keysOf = new Map<number, readonly number[]>()
   #startTimer: (() => void) | null = null
   #queue: Promise<void> = Promise.resolve()
   #frames = 0
@@ -279,7 +294,7 @@ export class CrashCommittee {
   /** The last height's leader does not wait for an election timeout once it has something to settle. */
   async #lead(d: Deciding): Promise<void> {
     if (!this.#leads || d.asked || d.leader || this.#deciding !== d || d.certificate !== null) return
-    const batch = await ownBatch(this.#options, d.chain)
+    const batch = await this.#proposal(d)
     if (batch === null || batch === 'app-state' || this.#deciding !== d) return
     d.asked = true
     await this.#step(d, 'campaign', {})
@@ -330,11 +345,17 @@ export class CrashCommittee {
       return false
     }
     if (!d.leader || (d.proposed?.term === d.term && d.proposed.committed === d.committed.length)) return false
-    const batch = await ownBatch(this.#options, d.chain)
+    const batch = await this.#proposal(d)
     if (batch === null || batch === 'app-state' || this.#deciding !== d || await this.#verdict(d, batch) !== 'valid') return false
     d.proposed = { term: d.term, committed: d.committed.length }
+    this.#options.host.proposed?.(batch)
     await this.#step(d, 'propose', { value: Array.from(writeBatch(new ByteWriter(), batch).done()) })
     return true
+  }
+
+  #proposal(d: Deciding) {
+    const own = this.#host.stateKeys?.() ?? []
+    return this.#host.propose(d.chain, key => (own.includes(key) ? 1 : 0) + [...this.#keysOf.values()].filter(keys => keys.includes(key)).length >= this.#quorum)
   }
 
   #verdict(d: Deciding, batch: SequenceBatch) { return batchVerdict(this.#options, this.#clock.now(), d.chain, batch, { mismatch: m => { this.#mismatch = m } }) }
@@ -377,12 +398,12 @@ export class CrashCommittee {
   #head(kind: keyof typeof FRAME, height: number): ByteWriter { return new ByteWriter().u8(FRAME[kind]).id(this.#committee).u64(height) }
 
   #sendRaft(d: Deciding, m: Outbound): void {
-    const bytes = Uint8Array.from(m.bytes), to = m.to - 1
-    const signature = signMLDSA65Sync(this.#options.signer.signingSeed, raftFrameMessage(this.#committee, { height: d.height, from: this.#self, to, bytes }))
+    const bytes = Uint8Array.from(m.bytes), to = m.to - 1, keys = (this.#host.stateKeys?.() ?? []).slice(0, MAX_KEYS)
+    const signature = signMLDSA65Sync(this.#options.signer.signingSeed, raftFrameMessage(this.#committee, { height: d.height, from: this.#self, to, keys, bytes }))
     const heard = this.#heard.get(to)
     // To its reader alone while that one answers there; links change, so to all otherwise
     const known = heard !== undefined && heard.from !== undefined && this.#clock.now() - heard.at < 2 * this.#timing.wantMs
-    this.#host.send(this.#head('raft', d.height).u32(this.#self).u32(to).bytes(bytes).bytes(signature).done(), ...(known ? [heard.from] : []))
+    this.#host.send(writeKeys(this.#head('raft', d.height).u32(this.#self).u32(to), keys).bytes(bytes).bytes(signature).done(), ...(known ? [heard.from] : []))
   }
 
   #encodeCommit(height: number, c: Commit): Uint8Array {
@@ -410,9 +431,9 @@ export class CrashCommittee {
     const member = r.u32()
     if (member >= this.#members.length || (type !== FRAME.raft && type !== FRAME.commit)) throw new Error('COMMITTEE_FRAME_INVALID: sender')
     if (type === FRAME.raft) {
-      const to = r.u32(), message = r.bytes(), signature = readSignature(r)
+      const to = r.u32(), keys = Array.from({ length: r.count(4) }, () => r.u32()), message = r.bytes(), signature = readSignature(r)
       r.done()
-      return { kind: 'raft', height, member, to, bytes: message, signature }
+      return { kind: 'raft', height, member, to, keys, bytes: message, signature }
     }
     const { logId, domain } = this.#options, batch = readBatch(r, height), signature = readSignature(r)
     r.done()
@@ -432,7 +453,7 @@ export class CrashCommittee {
     const known = frame.kind === 'commit' ? this.#deciding?.commits.get(member) : undefined
     if (known !== undefined && frame.kind === 'commit' && known.digest === frame.digest) return
     const signed = frame.kind === 'raft'
-      ? raftFrameMessage(this.#committee, { height: frame.height, from: member, to: frame.to, bytes: frame.bytes })
+      ? raftFrameMessage(this.#committee, { height: frame.height, from: member, to: frame.to, keys: frame.keys, bytes: frame.bytes })
       : crashCommitMessage(this.#committee, frame.digest)
     if (!verifyMLDSA65Sync(this.#keys[member]!, signed, frame.signature)) return
     // Another member is at work on this height
@@ -441,6 +462,7 @@ export class CrashCommittee {
     if (d === null || d.certificate !== null) return
     if (frame.kind === 'raft') {
       this.#heard.set(member, { from, at: this.#clock.now() })
+      this.#keysOf.set(member, frame.keys)
       await this.#step(d, 'receive', { bytes: Array.from(frame.bytes), authenticatedSender: member + 1 })
       await this.#run(d)
       return

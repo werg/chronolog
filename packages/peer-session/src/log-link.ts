@@ -455,7 +455,7 @@ function sealStream(raw: PeerDataStream, keys: LinkLaneKeys, options: LinkCipher
   let opener: LinkOpener | null = null
   let pending = 0
   let tail: Promise<void> = Promise.resolve()
-  const encoder = new TextEncoder(), decoder = new TextDecoder()
+  const encoder = new TextEncoder(), decoder = new TextDecoder('utf-8', { ignoreBOM: true })
   return {
     get label() { return raw.label },
     get ordered() { return raw.ordered },

@@ -3,7 +3,7 @@ import { bytesToHex, perfTimeAsync, sha256Sync, setOwn } from '@chronolog/canoni
 import { verifyCheckpointClaim } from './log-signatures.js'
 import { validAnchorHeads, validSettledTail, type AnchorChainHead, type DomainDecisions } from './log-anchors.js'
 import type { CheckpointTopicPage, GuestQuotaCarried, LogCheckpointBase, LogCheckpointHeader } from './log-session-checkpoint-format.js'
-import { encodeKernelCbor, hasNoEncoding, TopicPage, unrecordableAt, type DomainFoldEngine, type SignedFact } from '@chronolog/kernel'
+import { encodeKernelCbor, TopicPage, type DomainFoldEngine, type SignedFact } from '@chronolog/kernel'
 import { contentResourceHashes, decodeCasNode, sealedContentIds } from '@chronolog/records'
 import { factsNamedIn, AUTHORITY_DOMAIN, AuthorityRegisters, capable, type BindRegister } from './datalog-authority.js'
 import { authorityGenesisOf, metadataHiddenAt } from './log-session-genesis.js'
@@ -76,20 +76,6 @@ export interface LogSessionCheckpointsAccess {
   checkAuthorityBase(): void
   /** Load the authority's history where it starts here after `fromMs` or after a domain (`LogSession`). */
   coverAuthority(fromMs: number): Promise<void>
-}
-
-/**
- * Why a domain has no checkpoint: a topic's state holds something that has no encoding
- * (`hasNoEncoding`). A program's state is accepted with it, so nothing here changes it: the domain
- * has a checkpoint again once a write replaces it.
- */
-function unwritableState(engine: DomainFoldEngine | undefined, domain: string, error: unknown): unknown {
-  if (!hasNoEncoding(error)) return error
-  for (const [topic, , value] of engine?.exportState(true).topics ?? []) {
-    const at = value instanceof TopicPage ? null : unrecordableAt(value)
-    if (at !== null) return new Error(`CHECKPOINT_STATE_TEXT: ${domain} has no checkpoint while the state of ${topic} holds, at ${at === '' ? 'its top' : JSON.stringify(at)}, half of a character, text that begins with U+FEFF or an object whose only key is $f64; a write that replaces it brings checkpoints back`, { cause: error })
-  }
-  return error
 }
 
 /** Export the final fold and referenced content at the domain's final cut (the authority's at `atMostMs`, when that is earlier). */
@@ -227,7 +213,7 @@ export async function exportCheckpoint(session: LogSessionCheckpointsAccess, dom
         ...(heads.length > 0 ? { anchorHeads: heads } : {}), ...(settled !== undefined ? { settled } : {}), ...(sequence !== undefined ? { sequence } : {}) }
       const named = [state, ...Object.values(topicPages ?? {}).map(page => page.ref)]
       return { header, nodes, externalPublicRoots: allExternalRoots, content: [...new Set([...contentResourceHashes(named), ...sealedContentIds(named)])].sort(), stateRoot: checkpointStateRoot(header) }
-  }).catch((error: unknown) => { throw unwritableState(session.settledEngines.get(domain)?.engine, domain, error) })
+  })
 }
 
 /** The bytes of working-set nodes a public checkpoint carries at most (`contentClosure`). */

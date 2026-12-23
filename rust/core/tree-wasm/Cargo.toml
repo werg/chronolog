@@ -1,0 +1,18 @@
+[package]
+name = "chronolog-tree-wasm"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+license.workspace = true
+description = "The state tree as a WebAssembly module without imports"
+
+[lib]
+crate-type = ["cdylib"]
+
+[features]
+default = ["change"]
+# Building, changing and recording. Without it the module only opens witnesses and reads them.
+change = []
+
+[dependencies]
+chronolog-tree = { path = "../tree", default-features = false, features = ["simd"] }

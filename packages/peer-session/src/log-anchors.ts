@@ -15,6 +15,7 @@
 import { assertKnownOptions, bytesToHex, concatBytes, equalBytes, hexToBytes, optionKeys, sha256Sync, utf8 } from '@chronolog/canonical'
 import { signMLDSA65Sync, verifyMLDSA65Sync } from '@chronolog/crypto'
 import { encodeKernelCbor } from '@chronolog/kernel'
+import { check as checkTree, Tree, TreeDeviceError, WitnessError } from '@chronolog/state-tree'
 
 export type SettlementSignerRole = 'owner' | 'admin'
 export type SettlementQuorum = number | 'majority' | 'all' | 'any'
@@ -253,9 +254,36 @@ export interface AnchorStatement {
 
 export type AnchorStatementBody = Omit<AnchorStatement, 'v' | 'signature'>
 
-function statementBytes(s: AnchorStatementBody): Uint8Array {
-  return concatBytes(utf8('chronolog/anchor/v1'), encodeKernelCbor([s.logId, s.domain, s.signer, s.seq, s.prev, s.atMs, s.covers.map(c => [c[0], c[1]])]))
+/** What a signer signs: its statement with the list by root and length, so that the signature can be checked without the list. */
+export interface AnchorHeader extends Omit<AnchorStatement, 'covers'> {
+  /** The root of the list as a state tree (docs/STATE_TREE.md): a path of it shows one entry. */
+  readonly covers: string
 }
+
+/** A listed entry as an item of that list: its id, then its author time (8 bytes, little-endian) unless hidden. */
+function coverItem([id, t]: AnchorCover): Uint8Array {
+  const item = new Uint8Array(t === null ? 32 : 40)
+  item.set(hexToBytes(id))
+  if (t !== null) new DataView(item.buffer).setBigUint64(32, BigInt(t), true)
+  return item
+}
+
+const coverRoots = new WeakMap<readonly AnchorCover[], string>()
+function coversRoot(covers: readonly AnchorCover[]): string {
+  let root = coverRoots.get(covers)
+  if (root === undefined) {
+    const list = Tree.of(covers.map(coverItem))
+    root = bytesToHex(list.root)
+    list.release()
+    coverRoots.set(covers, root)
+  }
+  return root
+}
+
+function headerBytes(h: Omit<AnchorHeader, 'v' | 'signature'>): Uint8Array {
+  return concatBytes(utf8('chronolog/anchor/v2'), encodeKernelCbor([h.logId, h.domain, h.signer, h.seq, h.prev, h.atMs, h.covers]))
+}
+const statementBytes = (s: AnchorStatementBody): Uint8Array => headerBytes({ ...s, covers: coversRoot(s.covers) })
 
 /** Why the statement's fields are malformed, or null (the signature is checked separately). */
 export function anchorStatementProblem(s: AnchorStatement): string | null {
@@ -301,8 +329,40 @@ export function anchorSignatureCheck(s: AnchorStatement): { readonly mldsa: { re
 export function verifyAnchorStatement(s: AnchorStatement): boolean {
   try {
     return anchorStatementProblem(s) === null && verifyMLDSA65Sync(hexToBytes(s.signer), statementBytes(s), s.signature)
-  } catch {
+  } catch (error) {
+    // This device could not tell: no verdict about the statement
+    if (error instanceof TreeDeviceError) throw error
     return false
+  }
+}
+
+/** The statement for whoever needs its signature and not its list. */
+export function anchorHeader({ covers, ...s }: AnchorStatement): AnchorHeader {
+  return { ...s, covers: coversRoot(covers) }
+}
+
+export function verifyAnchorHeader(h: AnchorHeader): boolean {
+  if (typeof h.covers !== 'string' || !HASH.test(h.covers) || anchorStatementProblem({ ...h, covers: [] }) !== null) return false
+  return verifyMLDSA65Sync(hexToBytes(h.signer), headerBytes(h), h.signature)
+}
+
+/** Shows that `statement` lists its entry number `index`. */
+export function proveAnchorCover(statement: AnchorStatement, index: number): Uint8Array {
+  const list = Tree.of(statement.covers.map(coverItem))
+  try { return list.prove([index]) } finally { list.release() }
+}
+
+/** The entry a header lists as number `index`, by its proof; null when the proof shows none. */
+export function anchorCoverAt(header: AnchorHeader, index: number, proof: Uint8Array): AnchorCover | null {
+  try {
+    const answer = checkTree(hexToBytes(header.covers), [index], proof)
+    if (answer.found !== 'value' || !(answer.value instanceof Uint8Array)) return null
+    const item = answer.value
+    if (item.length !== 32 && item.length !== 40) return null
+    return [bytesToHex(item.subarray(0, 32)), item.length === 32 ? null : Number(new DataView(item.buffer, item.byteOffset).getBigUint64(32, true))]
+  } catch (error) {
+    if (error instanceof WitnessError) return null
+    throw error
   }
 }
 

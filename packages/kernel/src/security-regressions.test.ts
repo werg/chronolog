@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { bytesToHex, sha256Sync, utf8 } from '@chronolog/canonical'
+import { bytesToHex, encodeCanonicalCbor, sha256Sync, utf8, type CborValue } from '@chronolog/canonical'
 import { mldsa65PublicKeyFromSeedSync } from '@chronolog/crypto'
 import {
   NegentropyReconciler,
@@ -77,7 +77,7 @@ describe('kernel security & consensus regressions', () => {
 })
 
 describe('kernel CBOR value mapping round-trips application data exactly', () => {
-  it('keeps prototype-named keys and refuses the reserved $f64 shape', async () => {
+  it('keeps prototype-named keys, and tells data under the key $f64 from a number', async () => {
     const { encodeKernelCbor, decodeKernelCbor } = await import('./cbor-helper.js')
     const value = { constructor: 1, prototype: 'p', __proto__x: true, x: 2, nested: { constructor: { a: 1 } } }
     const decoded = decodeKernelCbor(encodeKernelCbor(value)) as Record<string, unknown>
@@ -87,8 +87,9 @@ describe('kernel CBOR value mapping round-trips application data exactly', () =>
     const proto = decodeKernelCbor(encodeKernelCbor(JSON.parse('{"__proto__":{"polluted":1}}'))) as Record<string, unknown>
     expect(({} as Record<string, unknown>).polluted).toBeUndefined()
     expect(Object.getPrototypeOf(proto)).toBe(null)
-    expect(() => encodeKernelCbor({ $f64: '1.5' })).toThrow('CBOR_RESERVED_F64_KEY')
-    expect(() => encodeKernelCbor(new Map([['$f64', '1.5']]))).toThrow('CBOR_RESERVED_F64_KEY')
+    for (const value of [1.5, { $f64: '1.5' }, { $f64: ['1.5'] }, { $f64: { $f64: 1.5 } }]) expect(decodeKernelCbor(encodeKernelCbor(value))).toEqual(value)
+    const written = (value: CborValue) => encodeCanonicalCbor(new Map([['$f64', value]]))
+    for (const value of ['1', '1.50', '01.5', '1e3', 'x', 'Infinity', 1n, [], ['1.5', '1.5']] as CborValue[]) expect(() => decodeKernelCbor(written(value))).toThrow(/^CBOR_/u)
     expect(decodeKernelCbor(encodeKernelCbor({ v: 1.5, w: { $f64: 1, y: 2 } }))).toEqual({ v: 1.5, w: { $f64: 1, y: 2 } })
   })
 })

@@ -4,6 +4,7 @@ import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
 import { describe, expect, it, vi } from 'vitest'
 import { bindingProgramHash } from './datalog-authority.js'
 import { programRef } from './program-bodies.js'
+import { sequencerPolicy } from './settled-sequence.js'
 import { DEFAULT_INTERPRETER, QUICKJS_INTERPRETER_REF, REDUCER_SANDBOX_PROFILE, STANDARD_USES } from './program-registry.js'
 import {
   LogService,
@@ -15,9 +16,9 @@ import {
   type LogPrincipalIdentity,
 } from './log-session.js'
 
-async function device(host: LogService, genesis: DomainLogGenesis, who: LogPrincipalIdentity) {
+async function device(host: LogService, genesis: DomainLogGenesis, who: LogPrincipalIdentity, now?: () => number) {
   const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
-  const session = await LogSession.open({ logId: genesis.logId, identity: who, host, domains: genesis.domains, modules: { cas, sandbox: new QuickJsSandbox() } })
+  const session = await LogSession.open({ logId: genesis.logId, identity: who, host, domains: genesis.domains, modules: { cas, sandbox: new QuickJsSandbox() }, ...(now !== undefined ? { now } : {}) })
   await session.bootFromHost()
   await session.syncWithHost()
   return { session, cas }
@@ -90,6 +91,37 @@ describe('rebinding a topic to another pinned program through the authority', ()
     expect(cold.session.getEngine('board').getTopicState('board')).toEqual(a.session.getEngine('board').getTopicState('board'))
     expect(cold.session.getEngine('board').computeStateRoot()).toBe(a.session.getEngine('board').computeStateRoot())
     expect(boundHash(cold.session)).toBe(boundHash(a.session))
+  }, 120_000)
+
+  it('takes effect in an ordered domain between two batches: what a batch settles runs under the programs at its cut', async () => {
+    const clock = { t: 1_700_000_000_000 }, now = () => clock.t
+    const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore(), now, autoAnchor: false }), owner = createLogIdentity()
+    const genesis = await createLog(host, {
+      creator: owner, finality: { signers: { roles: ['owner'] }, slackMs: 200, intervalMs: 0 },
+      domains: [{ domain: 'board', isDefaultDomain: true, topics: ['board'], finality: sequencerPolicy(owner.publicKeyHex, { windowMs: 10_000, intervalMs: 0 }) }],
+    })
+    const a = await device(host, genesis, owner, now), state = (s: LogSession) => s.getEngine('board').getTopicState('board')
+    expect((await a.session.bindTopic({ domain: 'board', topic: 'board', module: await put(a.cas, 1), initialState: [] })).ok).toBe(true)
+    const settle = async () => { clock.t += 210; await a.session.publishAnchors(); await a.session.publishBatches(); await a.session.syncWithHost() }
+    const say = async (text: string) => { clock.t += 1; await post(a.session, text) }
+    await say('one')
+    await settle()
+    await say('two')
+    await say('three')
+    expect(state(a.session)).toEqual([1, 1, 1].map((v, i) => ({ v, text: ['one', 'two', 'three'][i] })))
+    clock.t += 1
+    expect(await a.session.rebindTopic({ topic: 'board', module: await put(a.cas, 2) })).toMatchObject({ ok: true, submitted: true })
+    await say('four')
+    await settle()
+    // Two of them were written before the change and settle after it
+    const folded = [1, 2, 2, 2].map((v, i) => ({ v, text: ['one', 'two', 'three', 'four'][i] }))
+    expect(a.session.sequenceCertificates('board').map(c => c.batch.ids.length)).toEqual([1, 3])
+    expect(state(a.session)).toEqual(folded)
+    const [before, after] = a.session.sequenceCertificates('board').map(c => c.batch.programs)
+    expect(before).not.toBe(after)
+    const cold = await device(host, genesis, owner, now)
+    expect(state(cold.session)).toEqual(folded)
+    expect(cold.session.getEngine('board').computeStateRoot()).toBe(a.session.getEngine('board').computeStateRoot())
   }, 120_000)
 
   it('converges when two admins race the same rebind, and refuses the loser of a race to different programs', async () => {

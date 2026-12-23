@@ -3,7 +3,7 @@
  * chunked pending-import assembly, private-channel confidentiality boundary, and deterministic
  * activation evaluation (docs/SOVEREIGN_UPDATES.md §4–§6).
  */
-import { bytesToHex, sha256Sync, utf8 } from '@chronolog/canonical'
+import { bytesToHex, decodeUtf8, sha256Sync, utf8 } from '@chronolog/canonical'
 import { encodeKernelCbor } from '@chronolog/kernel'
 import {
   decodeProllyProof,
@@ -407,9 +407,7 @@ export function verifyImportProofBundle(
     const res = verifyProllyRangeProof(viewRoot, decoded, { expectedPrefix: utf8(item.prefix), expectedDomain })
     if (!res.valid) return { ok: false, reason: `invalid Prolly range proof for ${item.prefix}: ${res.reason ?? 'unknown'}` }
     const map = new Map<string, Uint8Array>()
-    for (const e of decoded.entries) {
-      map.set(new TextDecoder().decode(e.key), e.value)
-    }
+    try { for (const e of decoded.entries) map.set(decodeUtf8(e.key), e.value) } catch { return { ok: false, reason: `a key under ${item.prefix} is not text` } }
     ranges.set(item.prefix, map)
   }
   return { ok: true, entries, ranges, chunkDigest }
