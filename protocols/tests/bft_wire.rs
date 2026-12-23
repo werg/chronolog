@@ -332,18 +332,16 @@ fn restart_after_the_frontier_moves_past_a_journaled_proposal_recovers() {
         assert!(!restarted.authentications.is_empty());
     }
 
-    // A transcript journaled before verdicts were recorded still re-validates on replay.
-    let mut legacy = durable.clone();
-    let event = legacy["events"]
+    // A journaled proposal always carries its verdict.
+    let mut unjudged = durable.clone();
+    let event = unjudged["events"]
         .as_array_mut()
         .unwrap()
         .iter_mut()
         .find(|event| event["body"]["kind"] == "proposal")
         .unwrap();
     event.as_object_mut().unwrap().remove("validity");
-    let mut restarted = Engine::new();
-    assert_eq!(restarted.recover(2, legacy)["kind"], "ready");
-    assert_eq!(restarted.validations.len(), 1);
+    assert_eq!(Engine::new().recover(2, unjudged)["kind"], "invalid");
 }
 
 #[test]
