@@ -8,6 +8,8 @@ upgrading **On-Log** pinned standard modules / deterministic-core versions.
 
 ### Outer shell
 
+- **The engine of `bft-qc` committees is stricter about proposals.** Every member of a committee should take this version. The wire format is the same.
+
 - **The form of a signed entry for 0.4.0, with vectors.** `docs/ENTRY_FORMAT.md` describes it, `packages/kernel/src/entry.ts` computes its hashes, ids, seals and bytes, `vote.ts` reads what a vote says, and `packages/kernel/vectors/entry-v2.json` has vectors for other implementations. No log writes or reads it yet, so nothing changes for an application.
 
 - **A batch certificate can be checked from a small header.** Breaking for a domain on the `settled-sequence` lane. Members sign a header of 93 bytes that holds the ids by their hash, instead of all ids (up to 128 KB). `checkSequenceHeader` checks a header and its signatures with the pinned verifier, and `headerNamesIds` checks the ids against it. The digest is new (`chronolog/sequence-header/v1`), and batches certified before are not read: start such a domain anew. Domains in authored order are not affected. See docs/SOVEREIGN_DOMAINS.md §3.
