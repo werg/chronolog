@@ -341,14 +341,14 @@ describe('wasi-proc-v3: demand-paged VFS, direct host imports, /pkg store, spawn
 
   it('runs a program it compiled for a private domain in a public one only where that domain holds it', async () => {
     clearPureWasiProcV3Memo()
-    const wasm = buildHelloWasm('private'), group = 'c'.repeat(64)
+    const wasm = buildHelloWasm('private')
     const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
-    const own = await putPackageDag(cas, { runtime: 'wasi-proc-v3', wasm: { entry: 'bin/main.wasm', abi: 'wasi-proc-v3' }, files: { 'bin/main.wasm': wasm } }, group)
-    const run = (partition: string) => executeWasiProcV3({ cas, partition, inputs: {}, context: {},
+    const own = await putPackageDag(cas, { runtime: 'wasi-proc-v3', wasm: { entry: 'bin/main.wasm', abi: 'wasi-proc-v3' }, files: { 'bin/main.wasm': wasm } }, 'private')
+    const run = (partition: 'public' | 'private') => executeWasiProcV3({ cas, partition, inputs: {}, context: {},
       descriptor: { format: WASI_PROC_V3_DESCRIPTOR_FORMAT, profile: WASI_PROC_V3_PROFILE, program: own.ref, maxMemoryBytes: 4 * 1024 * 1024, maxFuel: 1_000_000 } })
-    expect((await run(group)).output).toMatchObject({ stdout: 'private', exitCode: 0 })
+    expect((await run('private')).output).toMatchObject({ stdout: 'private', exitCode: 0 })
     // A public package may name any hash
-    const node = (await cas.get(parseCasRef(own.ref), group))!
+    const node = (await cas.get(parseCasRef(own.ref), 'private'))!
     await cas.put(node.bytes, node.links, 'public')
     await expect(run('public')).rejects.toBeInstanceOf(MissingDependencyError)
     await cas.put(wasm, [], 'public')
