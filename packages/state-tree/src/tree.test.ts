@@ -26,7 +26,7 @@ const outcome = (run: () => unknown): unknown => {
 /** The state an edit made. With two things wrong, one place hidden and another not there, either may be named: both refuse. */
 const made = <T extends object>(state: T | oracle.NotShown | ReturnType<Tree['get']>): T => {
   if ('found' in state) throw new Error('STATE_TREE_MISSING')
-  return state as T
+  return state
 }
 const plainAnswer = (a: oracle.Answer | oracle.NotShown | ReturnType<Tree['get']>): object =>
   ('digest' in a ? { ...a, digest: hex(a.digest) } : a)

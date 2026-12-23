@@ -13,7 +13,7 @@
 import {
   areSignerChanges, askSigners, isSignersWord, MAX_SIGNERS, saySigners, type SignerChange, type SignerList, type Signers, type SignersState, type SignersWord,
 } from '@chronolog/authority/signers'
-import { bytesToHex, compareBytes, NO_STEP, sameStep, type StepName } from '@chronolog/canonical'
+import { bytesToHex, compareBytes, sameStep, type StepName } from '@chronolog/canonical'
 import { verifyMLDSA65Sync } from '@chronolog/crypto'
 import { authorId, copiesRootBy, copyBySealing, entriesMessage, entryId, readVote, shownPartRoot, type EntryHead, type EntryPart, type EntrySeal, type ShownPart } from '@chronolog/kernel'
 import { type Answer, check } from './check.js'
@@ -188,7 +188,7 @@ export function checkPath({ from, domain, path, seen }: PathQuestion, { steps, v
     if (vote.head.domain !== `votes/${domain}`) throw no('it is about another domain')
     const said = readVote(vote.head, opened(vote, from.log).parts), root = said?.root
     if (said === null || root === undefined || root === null || root.through === null) throw no('it has to show the step it stands under and a root up to a time')
-    if (!sameStep(said.under === null ? NO_STEP : { number: said.under.number, hash: bytesToHex(said.under.hash) }, step)) throw no('it stands under another step')
+    if (!sameStep(said.under, step)) throw no('it stands under another step')
     if (vote.head.at === null || Math.max(vote.head.at, root.through) >= signer.until * 60_000) throw no('its signer\'s right had ended')
     if (agreed !== undefined && (root.through !== agreed.through || root.authority !== agreed.authority || compareBytes(root.root, agreed.root) !== 0)) throw no('they do not agree on one root')
     agreed = root

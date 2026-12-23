@@ -46,8 +46,7 @@ beforeAll(() => { tree = Tree.of(STATE); root = tree.root })
 interface VoteSaid { readonly step?: StepName; readonly through?: number | null; readonly authority?: number; readonly over?: Uint8Array; readonly domain?: string; readonly log?: Uint8Array; readonly at?: number; readonly only?: number[]; readonly sealing?: Uint8Array }
 /** The parts of a vote: after `request` come `under` and `root`. */
 function vote(by: Person, { step = NO_STEP, through = F, authority = A, over = root, domain = 'votes/app', only = [1, 2], ...rest }: VoteSaid = {}): ShownEntry {
-  const under = step.number === 0 ? null : { number: step.number, hash: hash(step) }
-  const parts: EntryPart[] = [['request', 'r'], ...voteParts({ under, root: { through, authority, root: over } })]
+  const parts: EntryPart[] = [['request', 'r'], ...voteParts({ under: step, root: { through, authority, root: over } })]
   expect(parts.map(p => p[0])).toEqual(['request', 'under', 'root'])
   return shown(by, parts, { domain, only, ...rest })
 }
