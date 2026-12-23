@@ -79,6 +79,7 @@ function connection(frames: readonly Uint8Array[], closeAfterMs: number | null =
 function host(connect: () => LogPeerLinkConnection, lifetime: AbortSignal, overrides: Partial<Pick<LogPeerMeshHost, 'isReader' | 'linkValidUntil'>> = {}): LogPeerMeshHost {
   const off = () => () => undefined
   const session = {
+    heardFrom: () => undefined,
     identity: { publicKeyHex: SELF },
     onPeerFacts: off, onAnchors: off, onPeerKeys: off, onAuthorityCheckpointChecked: off, attachBodyPeer: off, onOperationHint: off, attachCommitteeLink: off, onSequenceLane: () => false,
     interests: { onChange: off, joined: () => [], mode: 'all', wireTopics: () => '*' },

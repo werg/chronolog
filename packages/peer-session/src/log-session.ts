@@ -8087,7 +8087,8 @@ export class LogSession {
         this.#store?.dropFoldSnapshot(domain)
         this.#dropBase(domain)
       })
-      if (this.host !== null) await this.#pullDomain(domain)
+      // Out of the service's reach, peers may have it all: the next pull reads it from the start
+      if (this.host !== null) await this.#pullDomain(domain).catch(() => { this.#rereading.delete(domain) })
       await this.#rebuildDomainEngine(domain)
       this.#notifyChange([domain])
       const gone = this.givenUp(domain)

@@ -4,9 +4,10 @@ import { AUTHORITY_DOMAIN, admitAs } from './datalog-authority.js'
 import { finalityBinding } from './domain-records.js'
 import { signCheckpointClaim } from './log-signatures.js'
 import { notaryPolicy } from './log-anchors.js'
+import { reconcilePeerSessions } from './log-peer-facts.js'
 import { LogApplicationSession } from './log-application.js'
 import { connectLogApplication, serveLogApplication } from './log-owner.js'
-import { createLog, createLogIdentity, encodeCheckpointBundle, LogService, LogSession } from './log-session.js'
+import { createLog, createLogIdentity, encodeCheckpointBundle, LogService, LogSession, type LogServiceApi } from './log-session.js'
 import type { LogSessionOptions } from './log-session-types.js'
 import { finalTexts, LIST, orderedLog, TIMES } from './ordered-log.fixture.js'
 import { orderingKeyOf } from './ordering-key.fixture.js'
@@ -140,7 +141,7 @@ describe('a log that goes on from before what was final here', () => {
       domains: [{ domain: 'notes', isDefaultDomain: true, topics: ['list'], finality: orders(orderer) }],
       initialAuthority: [writer, orderer, next].flatMap(i => admitAs(i.publicKeyHex, 'writer')),
     })
-    const open = (identity: typeof owner, host: LogService | null = service) => new LogSession({
+    const open = (identity: typeof owner, host: LogServiceApi | null = service) => new LogSession({
       logId: genesis.logId, genesis, identity, orderingKey: orderingKeyOf(identity), domains: genesis.domains, programs: [LIST], host, now, gatherMs: 0,
       initialBindings: [{ domain: 'notes', topic: 'list', programHash: LIST.hash, initialState: [] }],
     })
@@ -175,6 +176,17 @@ describe('a log that goes on from before what was final here', () => {
     await fresh.ingestAnchors(a.anchorStatements(AUTHORITY_DOMAIN))
     expect((await fresh.installCheckpoints([{ checkpoint, bundle: encodeCheckpointBundle(bundle) }])).installed).toEqual(['notes'])
     await sync(fresh)
+    // One that the service answers no more by then, and that hears of the change from a peer
+    let gone = false
+    const alone = open(createLogIdentity(), new Proxy(service, { get: (target, name) => {
+      const value = Reflect.get(target, name, target) as unknown
+      return typeof value !== 'function' ? value : (...args: unknown[]) => gone ? Promise.reject(new Error('offline')) : (value as (...a: unknown[]) => unknown).apply(target, args)
+    } }))
+    await alone.ingestPeerFacts(AUTHORITY_DOMAIN, a.heldFacts(AUTHORITY_DOMAIN)!)
+    await alone.ingestAnchors(a.anchorStatements(AUTHORITY_DOMAIN))
+    expect((await alone.installCheckpoints([{ checkpoint, bundle: encodeCheckpointBundle(bundle) }])).installed).toEqual(['notes'])
+    await sync(alone)
+    gone = true
     expect(fresh.finality('notes').sequence!.head).toBe(a.finality('notes').sequence!.head)
 
     for (const fact of stepFacts(genesis.logId, owner, a.authority!.latest().registers.signers.step, { notes: finalityBinding(orders(next)) }, clock.t)) {
@@ -187,7 +199,8 @@ describe('a log that goes on from before what was final here', () => {
     await a.ingestCertificates(n.sequenceCertificates('notes'))
     await sync(a, w, fresh)
     const { head } = n.finality('notes').sequence!
-    for (const s of [a, w, fresh]) expect([finalTexts(s), s.finality('notes').sequence!.head]).toEqual([['before', 'stolen'], head])
+    for (let i = 0; i < 3; i++) await reconcilePeerSessions(alone, a)
+    for (const s of [a, w, fresh, alone]) expect([finalTexts(s), s.finality('notes').sequence!.head]).toEqual([['before', 'stolen'], head])
     expect(n.sequenceCertificates('notes').at(-1)!.batch.step.number).toBe(1)
 
     await app.sync()
