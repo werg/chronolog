@@ -70,6 +70,43 @@ describe('anchor statements', () => {
     expect(book.add({ ...bobs, signature: s0.signature })).toBe('invalid')
   })
 
+  it('hands out each statement held once to a reader that goes on from where it was, and after a restart the new chain', () => {
+    const book = new AnchorBook(logId, domain), a = chain(alice), b = chain(bob)
+    const s = [a.next(10), a.next(20), a.next(30), a.next(40)], hashes = s.map(anchorStatementHash)
+    let at = 0
+    const read = () => { const since = book.heldSince(at); at = since.at; return since.hashes }
+    book.add(s[0]!)
+    book.add(s[2]!)
+    expect(read()).toEqual([hashes[0], hashes[2]])
+    // The one that waited is linked now, and is not new
+    book.add(s[1]!)
+    book.add(s[1]!)
+    expect(read()).toEqual([hashes[1]])
+    expect(read()).toEqual([])
+    const other = anchorStatementHash(b.next(15))
+    book.add(b.out[0]!)
+    book.add(s[3]!)
+    expect(read()).toEqual([other, hashes[3]])
+    expect([...book.held().keys()].sort()).toEqual(book.statements().map(anchorStatementHash).sort())
+    // From a later checkpoint only what is past its head is held, whoever asks
+    expect(book.restartAt({ signer: alice.publicKeyHex, seq: 2, hash: hashes[2]!, carried: [] })).toBe(true)
+    expect([...book.held().keys()].sort()).toEqual([other, hashes[2]!, hashes[3]!].sort())
+    expect([...book.heldSince(0).hashes].sort()).toEqual([...book.held().keys()].sort())
+    // However often a later checkpoint takes the place of one, nothing is kept of statements no longer held
+    const more = Array.from({ length: 40 }, () => a.next(100)), before = book.heldSince(0).at
+    for (const m of more) {
+      book.add(m)
+      expect(book.restartAt({ signer: alice.publicKeyHex, seq: m.seq, hash: anchorStatementHash(m), carried: [] })).toBe(true)
+      expect([...book.heldSince(0).hashes].sort()).toEqual([other, anchorStatementHash(m)].sort())
+    }
+    // One that went on from before hears of what is held now
+    expect(book.heldSince(before).hashes).toEqual([anchorStatementHash(more.at(-1)!)])
+    // A statement that does not link is not held
+    const backwards = signAnchorStatement(alice, { logId, domain, seq: more.at(-1)!.seq + 1, prev: anchorStatementHash(more.at(-1)!), atMs: 5, covers: [] })
+    expect(book.add(backwards)).toBe('invalid')
+    expect(book.held().has(anchorStatementHash(backwards))).toBe(false)
+  })
+
   it('a copy of a held statement is known without a signature check; a copy with other signature bytes, or a stranger\'s forgery, changes nothing', () => {
     const book = new AnchorBook(logId, domain)
     const a = chain(alice)

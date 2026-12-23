@@ -383,9 +383,31 @@ export async function wasiProcV3Packages(
 
 // --- Pure derivation global memoization (Fix 2) --------------------------------------------------
 
-const pureMemoCache = new Map<string, { readonly output: JsonValue; readonly reads: WasiProcV3Reads }>()
+interface PureMemo {
+  readonly result: WasiProcV3RunResult
+  /** The content the output names (a checkpoint, the blob of a stream), and the store the run left it in. */
+  readonly roots: readonly string[]
+  /** The nodes written during the run. */
+  readonly written: ReadonlySet<string>
+  /** Stores found to have it all (`ContentAddressedStore.readCacheIdentity`: a new one once a store drops content). */
+  readonly holders: WeakSet<object>
+  readonly from: WeakRef<ContentAddressedStore>
+}
 
-export function lookupPureWasiProcV3Memo(drvHash: string): { readonly output: JsonValue; readonly reads: WasiProcV3Reads } | undefined {
+const pureMemoCache = new Map<string, PureMemo>()
+/** The most `written` hashes the memo holds in all; the oldest answers go first. */
+const MAX_MEMO_WRITTEN = 100_000
+let memoWritten = 0
+function forgetPureMemo(drvHash: string): void {
+  memoWritten -= pureMemoCache.get(drvHash)?.written.size ?? 0
+  pureMemoCache.delete(drvHash)
+}
+
+export function lookupPureWasiProcV3Memo(drvHash: string): WasiProcV3RunResult | undefined {
+  return pureMemo(drvHash)?.result
+}
+
+function pureMemo(drvHash: string): PureMemo | undefined {
   const hit = pureMemoCache.get(drvHash)
   if (hit !== undefined) {
     pureMemoCache.delete(drvHash)
@@ -394,13 +416,25 @@ export function lookupPureWasiProcV3Memo(drvHash: string): { readonly output: Js
   return hit
 }
 
-export function storePureWasiProcV3Memo(drvHash: string, entry: { readonly output: JsonValue; readonly reads: WasiProcV3Reads }): void {
-  if (!entry.reads.pure) return
-  if (pureMemoCache.size >= MAX_PURE_MEMO && !pureMemoCache.has(drvHash)) {
-    const oldest = pureMemoCache.keys().next().value
-    if (oldest !== undefined) pureMemoCache.delete(oldest)
-  }
+/** Remember a pure run's answer. On a public domain another log of this process may take it (`holdMemoContent`). */
+async function storePureWasiProcV3Memo(drvHash: string, result: WasiProcV3RunResult, cas: ContentAddressedStore, partition: CasPartition, writes: RunWrites | undefined): Promise<void> {
+  if (!result.reads.pure) return
+  // Of a private run only an answer without content of its own is remembered. A text may look like a
+  // reference: only what the store has counts.
+  const named = partition === 'public' ? contentResourceHashes([result.output]) : []
+  const held = await cas.getMany(named, 'public', { view: true })
+  const written = new Set(writes?.hashes), holders = new WeakSet<object>()
+  // Its own store has what the run wrote, unless it dropped something since the run began
+  if (writes?.store === cas.readCacheIdentity) holders.add(writes.store)
+  const entry: PureMemo = { result, roots: named.filter((_, i) => held[i] !== null), written, holders, from: new WeakRef(cas) }
+  forgetPureMemo(drvHash)
+  if (written.size > MAX_MEMO_WRITTEN) return
   pureMemoCache.set(drvHash, entry)
+  memoWritten += written.size
+  for (const oldest of pureMemoCache.keys()) {
+    if (pureMemoCache.size <= MAX_PURE_MEMO && memoWritten <= MAX_MEMO_WRITTEN) break
+    forgetPureMemo(oldest)
+  }
 }
 
 /** Tests: forget every compiled module (the next run compiles its modules again). */
@@ -411,7 +445,58 @@ export function clearCompiledWasiProcV3Modules(): void {
   takenSideCache.clear()
 }
 
+/**
+ * Whether `cas` has the content a remembered answer names, once what it lacks is copied from the store
+ * of the run: a log's store is its own, and may also have dropped a node since. Without the copy the
+ * next step would look for content nobody can send it, since only that run made it. So every node the
+ * run wrote is looked for, also below one `cas` has. A node the run did not write is one its inputs
+ * name (a page it never touched): the log has it or can fetch it, and it is copied only below a
+ * node that is.
+ */
+async function holdMemoContent(cas: ContentAddressedStore, memo: PureMemo): Promise<boolean> {
+  const from = memo.from.deref(), store = cas.readCacheIdentity
+  const known = memo.holders.has(store)
+  const made = (hash: string): boolean => memo.written.has(hash) || memo.roots.includes(hash)
+  const seen = new Set(memo.roots), copy: string[] = []
+  for (let next = memo.roots; next.length > 0;) {
+    const held = await cas.getMany(next, 'public', { view: true })
+    if (known && next === memo.roots && !held.includes(null)) return true
+    const lacking = next.filter((_, i) => held[i] === null)
+    const found = from === undefined || from === cas || lacking.length === 0 ? [] : await from.getMany(lacking, 'public', { view: true })
+    const others = new Map(lacking.map((hash, i) => [hash, found[i] ?? null]))
+    const links: string[] = []
+    for (const [i, hash] of next.entries()) {
+      const node = held[i] ?? others.get(hash) ?? null
+      if (node === null) {
+        if (made(hash)) return false
+        continue
+      }
+      const copied = held[i] === null
+      if (copied) copy.push(hash)
+      for (const link of node.links) {
+        if (seen.has(link) || !(copied || memo.written.has(link))) continue
+        seen.add(link)
+        links.push(link)
+      }
+    }
+    next = links
+  }
+  // What a node links goes in before it
+  copy.reverse()
+  for (let at = 0; at < copy.length; at += 128) {
+    const hashes = copy.slice(at, at + 128)
+    const raw = await from!.getRawMany(hashes.map(hash => ({ hash, partition: 'public' as const })))
+    if (raw.includes(null)) return false
+    await cas.putManyVerified(hashes.map((hash, i) => ({ hash, bytes: raw[i]!, partition: 'public' as const })))
+  }
+  // A store that dropped something meanwhile has another identity, and is looked through again
+  memo.holders.add(store)
+  if (copy.length > 0) perfCount('wasi-proc-v3.memo-copied', copy.length)
+  return true
+}
+
 export function clearPureWasiProcV3Memo(): void {
+  memoWritten = 0
   pureMemoCache.clear()
 }
 
@@ -2569,7 +2654,7 @@ function runSingleWasmInstance(
       if (err instanceof WasiExitSignal) {
         exitCode = err.code
       } else if (err instanceof PendingProcQueryError || err instanceof ZkVerifierPendingError || err instanceof MissingDependencyError || err instanceof PendingWasmCompileError ||
-          err instanceof FuelExhaustedError || err instanceof ProgramFuelLimitError || err instanceof TooManyQueriesError || err instanceof WasmStackExhaustedError || err instanceof WasmModuleRejectedError) {
+          err instanceof FuelExhaustedError || err instanceof ProgramFuelLimitError || err instanceof TooManyQueriesError || err instanceof WasmStackExhaustedError || err instanceof WasmModuleRejectedError || err instanceof HostFaultError) {
         throw err
       } else {
         // The host could not grow the memory below the program's maximum: its own fault, never an outcome.
@@ -2606,12 +2691,18 @@ export async function executeWasiProcV3(options: ExecuteWasiProcV3Options): Prom
   const pinned = await descriptorPins(cas, descriptor, readPart)
   // With nothing to ask (no caller's builds, no pin), a run asks nothing and never stops to.
   const builds = options.programBuilds === undefined && pinned.size === 0 ? undefined : new RunBuilds(options.programBuilds, pinned, cas, partition)
-  const result = await runWasiProcV3(options, builds)
+  // What a public run writes goes with its remembered answer to another log's store
+  const writes = partition === 'public' && options.drvHash !== undefined ? { ...cas.recordWrites(), store: cas.readCacheIdentity } : undefined
+  let result: WasiProcV3RunResult
+  try { result = await runWasiProcV3(options, builds, writes) } finally { writes?.stop() }
   // The builds a run made are kept once it ends, whatever its outcome: each is what lowering and
   // metering its source give.
   await builds?.flush()
   return result
 }
+
+/** What a run wrote so far, and the store it began with (`PureMemo.holders`). */
+interface RunWrites { readonly hashes: ReadonlySet<string>; readonly store: object }
 
 type WasiProcV3RunResult = {
   readonly output: JsonValue
@@ -2620,7 +2711,7 @@ type WasiProcV3RunResult = {
   readonly workingSet?: QuantumWorkingSet
 }
 
-async function runWasiProcV3(options: ExecuteWasiProcV3Options, builds: RunBuilds | undefined): Promise<WasiProcV3RunResult> {
+async function runWasiProcV3(options: ExecuteWasiProcV3Options, builds: RunBuilds | undefined, writes: RunWrites | undefined): Promise<WasiProcV3RunResult> {
   const { cas, descriptor, inputs, context, partition, queryTopic, jetRegistry, auditMode } = options
   const readPart: CasPartition | 'any' = partition === 'public' ? 'public' : 'any'
   const quantumDrive = isRecord(inputs) && isRecord(inputs.quantum) ? wasiDriveRoot(context) : null
@@ -2635,10 +2726,8 @@ async function runWasiProcV3(options: ExecuteWasiProcV3Options, builds: RunBuild
     ? (memoScope === 'public' ? drvHash : `${memoScope}:${drvHash}`)
     : undefined
   if (memoKey !== undefined && auditMode !== true) {
-    const memo = lookupPureWasiProcV3Memo(memoKey)
-    // The run may have been another session's, and what it stored is not in this one's store: then this one runs it too
-    const held = memo === undefined ? [] : await Promise.all(contentResourceHashes([memo.output]).map(hash => cas.get(hash, readPart, { cache: false })))
-    if (memo !== undefined && !held.includes(null)) { perfCount('wasi-proc-v3.memo-hit'); return memo }
+    const memo = pureMemo(memoKey)
+    if (memo !== undefined && await holdMemoContent(cas, memo)) { perfCount('wasi-proc-v3.memo-hit'); return memo.result }
   }
 
   if (!isRecord(inputs)) {
@@ -2696,7 +2785,7 @@ async function runWasiProcV3(options: ExecuteWasiProcV3Options, builds: RunBuild
       partition,
       ...(options.builds !== undefined ? { builds: options.builds } : {}),
     })
-    if (memoKey !== undefined && qRes.reads.pure && partition === 'public') storePureWasiProcV3Memo(memoKey, qRes)
+    if (memoKey !== undefined && qRes.reads.pure && partition === 'public') await storePureWasiProcV3Memo(memoKey, qRes, cas, partition, writes)
     return qRes
   }
   const args = Array.isArray(inputs.args) ? inputs.args.map(String) : []
@@ -2831,8 +2920,9 @@ async function runWasiProcV3(options: ExecuteWasiProcV3Options, builds: RunBuild
             queriesLog: true,
             askTopic: (topic, query) => askSharedTopic(shared, topic, query),
             canWrite: topic => shared.writesAllowed.has(topic),
-            stageWrite: (topic, command, args) => {
-              ;(shared.stagedWrites[topic] ??= []).push({ command, arguments: args })
+            stageWrites: (topic, writes) => {
+              ;(shared.stagedWrites[topic] ??= []).push(...writes)
+              return ERRNO_SUCCESS
             },
             isAdmittedCas: hash => shared.admittedCas.has(hash),
             ...(typeof cfsHints.sourceTopic === 'string' ? { sourceTopic: cfsHints.sourceTopic } : {}),
@@ -2902,7 +2992,7 @@ async function runWasiProcV3(options: ExecuteWasiProcV3Options, builds: RunBuild
           // A candidate must never enter the shared cache before audit. For private groups, memoize only
           // blob-free pure runs so a cache hit never references uncopied private CAS nodes.
           if (memoKey !== undefined && instantiate === undefined && reads.pure && (partition === 'public' || blobs.length === 0)) {
-            storePureWasiProcV3Memo(memoKey, result)
+            await storePureWasiProcV3Memo(memoKey, result, cas, partition, writes)
           }
           return result
         } catch (err) {
@@ -2963,7 +3053,7 @@ async function runWasiProcV3(options: ExecuteWasiProcV3Options, builds: RunBuild
         return oracle
       }
     }
-    if (memoKey !== undefined && partition === 'public' && candidate.reads.pure) storePureWasiProcV3Memo(memoKey, candidate)
+    if (memoKey !== undefined && partition === 'public' && candidate.reads.pure) await storePureWasiProcV3Memo(memoKey, candidate, cas, partition, writes)
     return candidate
   }
 

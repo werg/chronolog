@@ -107,8 +107,10 @@ export interface WasmContinuationQuantumOptions {
   /**
    * Optional callback receiving the live guest linear memory right after instantiation. With
    * `lazyMemory`, `residency` is how the host makes a range resident before it reads or writes it.
+   * `stopNext`, called from a host import, has a program under `polls: 'io+fuel'` ask `shouldYield`
+   * at its next slice stop; one under `polls: 'io'` asks only where it waits.
    */
-  readonly onMemory?: (memory: WebAssembly.Memory, fuel: WebAssembly.Global, residency?: ContinuationResidency) => void
+  readonly onMemory?: (memory: WebAssembly.Memory, fuel: WebAssembly.Global, residency: ContinuationResidency | undefined, stopNext: () => void) => void
   /**
    * Resume a resident program (`WASM_CONTINUATION_RESIDENT_TRANSFORM`) without its memory image:
    * the checkpoint's memory is empty and each page is filled from here when the program or the host
@@ -890,7 +892,7 @@ function assertContinuationAdmitted(bytes: Uint8Array): void {
     throw error
   }
   // What another module name offers is the caller's (`extraImports`): see `assertImportsGiven`.
-  assertCallsOffered({ imports: calls.imports.filter(call => offersModule(call.module)) }, 'resident', isDynamicMain(bytes))
+  assertCallsOffered({ ...calls, imports: calls.imports.filter(call => offersModule(call.module)) }, 'resident', isDynamicMain(bytes))
   if (!segmentsFit(bytes)) fail('GUEST_TRAP')
 }
 
@@ -1233,7 +1235,10 @@ export async function runContinuationParts(
   const sidePrograms = new Map<string, WasmContinuationProgram>()
   const loaded = (hash: string): WasmContinuationProgram => sidePrograms.get(hash) ?? fail('CHECKPOINT_LIBRARY')
   try {
-    options.onMemory?.(memory, globalExport(instance, WASM_FUEL_GLOBAL_EXPORT), residency)
+    options.onMemory?.(memory, globalExport(instance, WASM_FUEL_GLOBAL_EXPORT), residency, () => {
+      const slice = instance.exports[WASM_CONTINUATION_SLICE]
+      if (slice instanceof WebAssembly.Global) slice.value = 2n ** 63n - 1n
+    })
     if (promotedFromWarm !== undefined) {
       // One-time promotion from a fully-resident guarded warm instance to the unguarded variant:
       // copy linear memory, Asyncify stack, and globals once; subsequent quanta reuse this instance.

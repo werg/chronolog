@@ -73,6 +73,8 @@ describe('whether a module\'s segments fit', () => {
       const own = segmentsFit(bytes, { memoryBytes: 65_536, tableLength: 2, global: (_, name) => (name === 'base' ? base : slots) })
       expect([base, slots, own, engine]).toEqual([base, slots, fits, fits])
     }
+    // Nor does it matter what else is passed in
+    expect(segmentsFit(wasm('(module (import "env" "tag" (tag (param i32))) (memory 1) (data (i32.const 65532) "last"))'))).toBe(true)
     // A value nobody gave is no answer
     expect(() => segmentsFit(bytes, { memoryBytes: 65_536, tableLength: 2 })).toThrow('segment_offset')
   })

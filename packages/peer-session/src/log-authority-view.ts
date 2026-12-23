@@ -21,6 +21,7 @@ import {
   domainLaneAt,
   domainPrivacyAt,
   evaluationOf,
+  expiriesBefore,
   guestStanding,
   isJoined,
   opensGuestWrites,
@@ -349,7 +350,8 @@ export class LogAuthorityView {
     return canOn(at.state, deviceSubjectOf(principalHex), cap, resourceTarget(this.#genesis.logId, resource), at.timeMs)
   }
 
-  readonly #grants = new WeakMap<ReferenceResult, Readonly<Record<string, readonly string[]>>>()
+  /** By evaluation, then by how many rights have ended by the table's time (`expiriesBefore`). */
+  readonly #grants = new WeakMap<ReferenceResult, Map<number, Readonly<Record<string, readonly string[]>>>>()
 
   /**
    * Each member's program words at `cutTimeMs` (`LOG_CAPABILITIES`): its capabilities on the page
@@ -357,8 +359,11 @@ export class LogAuthorityView {
    */
   grants(cutTimeMs: number): Readonly<Record<string, readonly string[]>> {
     const at = this.atTime(cutTimeMs)
-    let out = this.#grants.get(at.evaluation)
-    if (out !== undefined) return out
+    const ended = expiriesBefore(at.registers, at.timeMs)
+    let tables = this.#grants.get(at.evaluation)
+    if (tables === undefined) this.#grants.set(at.evaluation, tables = new Map<number, Readonly<Record<string, readonly string[]>>>())
+    const known = tables.get(ended)
+    if (known !== undefined) return known
     const table: Record<string, string[]> = {}
     const principals = authorityPrincipals(at.registers)
     for (const p of [...principals].sort()) {
@@ -366,9 +371,9 @@ export class LogAuthorityView {
       const caps = wordsOf(capsOf(at.state, subject, PAGE, at.timeMs), at.state.accountOf(subject))
       if (caps.length > 0) table[p] = caps
     }
-    out = Object.freeze(table)
-    this.#grants.set(at.evaluation, out)
-    return out
+    Object.freeze(table)
+    tables.set(ended, table)
+    return table
   }
 
   /**

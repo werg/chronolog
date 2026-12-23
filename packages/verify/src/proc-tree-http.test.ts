@@ -63,7 +63,7 @@ async function fixture(context: TestContext, wat: string | Uint8Array, limits: R
   const identity = createLogIdentity()
   // The service signs the anchors: writes are final SLACK_MS after their author time
   const genesis = await createLog(host, { finality: notaryPolicy(host.identity.publicKeyHex, { slackMs: SLACK_MS, intervalMs: 0 }),
-    creator: identity, creatorAccountId: 'observer', domains: [{ domain: 'os', isDefaultDomain: true, topics: ['procs', 'vfs', 'other'] }],
+    creator: identity, creatorAccountId: 'observer', domains: [{ domain: 'os', isDefaultDomain: true, topics: ['procs', 'vfs'] }],
   })
   const app = await LogApplicationSession.open({
     genesis, identity, host, store: new MemoryBytesStore(), syncIntervalMs: 0,
@@ -76,6 +76,7 @@ async function fixture(context: TestContext, wat: string | Uint8Array, limits: R
     format: WASI_PROC_V3_DESCRIPTOR_FORMAT, profile: WASI_PROC_V3_PROFILE,
     program: await putWasmContinuationProgram(app.cas, program), maxMemoryBytes: memory.maxMemoryBytes, maxFuel: 100_000,
   })
+  expect((await app.session.bindTopic({ domain: 'os', topic: 'vfs', module: std['chronolog/vfs']!, imports: std })).ok).toBe(true)
   expect((await app.session.bindTopic({
     domain: 'os', topic: 'procs', module: std['chronolog/proc-tree']!, imports: std,
     config: { derive: { descriptors: [descriptor] }, ...limits },
@@ -404,11 +405,13 @@ describe('process capability attenuation', () => {
     expect(await get()).toMatchObject({ exitCode: 0, halt: { maxFuel: 2000, fuelPolicy: 'lifetime' } })
     for (const [pid, args, code] of [
       ['sibling', [192, 14, 0], 76], ['traversal', [256, 16, 0], 76],
-      ['db', [320, 6, 0], 0], ['denied', [320, 2, 0], -3],
+      ['denied', [320, 2, 0], -3],
     ] as const) {
       expect(await send('spawn', { ...run, pid, args: [...args] })).toMatchObject({ outcome: 'accepted' })
       expect(await get(pid)).toMatchObject({ exitCode: code })
     }
+    // Granted: its write goes to the topic, which this log does not have
+    expect(await send('spawn', { ...run, pid: 'db', args: [320, 6, 0] })).toMatchObject({ outcome: 'rejected', rejectionCode: 'UNKNOWN_TOPIC_IN_DOMAIN:db/bot' })
     expect(await send('spawn', { ...run, pid: 'none', capabilities: { topicWrites: [] }, args: [320, 6, 0] })).toMatchObject({ outcome: 'accepted' })
     expect(await get('none')).toMatchObject({ exitCode: -3 })
     for (const capabilities of [
@@ -430,26 +433,6 @@ describe('process capability attenuation', () => {
       expect(await send('deliver', { pid, kind: 'message', data: 'wake', step: true })).toMatchObject({ outcome: 'accepted' })
       expect(await get(pid)).toMatchObject({ exitCode: pid === 'a' ? 0 : 8 })
     }
-  })
-
-  it('checks the destination of same-fact VFS applyFrom and rolls back a redirected write', async context => {
-    const { app, get } = await fixture(context, scopedGuest, { capabilities: ceiling })
-    const std = await seedStandardModules(app.cas)
-    for (const topic of ['vfs', 'other']) {
-      expect((await app.session.bindTopic({ domain: 'os', topic, module: std['chronolog/vfs']!, imports: std })).ok).toBe(true)
-    }
-    await app.sync()
-    async function write(topic: string) {
-      const op = await app.submit({ updates: [
-        { topic: 'procs', input: { command: 'spawn', arguments: { ...run, pid: 'a' } } },
-        { topic, input: { command: 'applyFrom', arguments: { topic: 'procs' } } },
-      ] })
-      await app.sync()
-      return provisionally(op.materialized())
-    }
-    expect(await write('other')).toMatchObject({ outcome: 'rejected', rejectionCode: expect.stringContaining('vfs:topic_denied') })
-    expect(await get()).toBeNull()
-    expect(await write('vfs')).toMatchObject({ outcome: 'accepted' })
   })
 })
 

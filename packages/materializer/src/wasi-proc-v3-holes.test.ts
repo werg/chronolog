@@ -257,7 +257,6 @@ it('a drive takes the pages a run recorded, and a peer that joins later reads th
   const update = (topic: string, command: string, args: JsonValue): TopicUpdate => ({ topic, input: { command, arguments: args } })
   const operation = await app.submit({ attest: true, updates: [
     update('procs', 'spawn', { pid: 'disk', capabilities: { vfsAllow: ['/mnt'] }, spec: { format: 'chronolog-proc-spec/v1', program: { descriptor, entry: '_start' } }, halt: { mode: 'runToCompletion', maxFuel: 50_000_000 } }),
-    update('vfs', 'applyFrom', { topic: 'procs' }),
   ] })
   await app.sync()
   expect(await operation.finalized()).toMatchObject({ outcome: 'accepted' })

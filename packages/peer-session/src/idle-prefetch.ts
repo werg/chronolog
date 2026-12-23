@@ -3,9 +3,10 @@
  * the content it will likely need, at full speed. Prefetching changes only what the device's store
  * holds, never what any fold, run, key or claim computes.
  *
- * What makes it safe is that anything else comes first: a demand read or a fold preempts the job in
- * flight at once (it stops before its next request and goes back in its queue), and no job starts
- * while the session is busy or the page is hidden. The only other limits are a storage ceiling and
+ * What makes it safe is that anything else comes first: the job in flight stops before its next
+ * request and goes back in its queue. A demand read also cancels the request it waits on; a sync or
+ * a fold lets that one end, so a slow download is not begun again at every sync. No job starts while
+ * the session is busy or the page is hidden. The only other limits are a storage ceiling and
  * the user's data-saver signal, which turns off everything but the fill of an image this session
  * resumed.
  */
@@ -21,6 +22,12 @@ export interface IdlePrefetchBudget {
 
 /** The most one image fill (`IdleJob.allowance`) fetches: 256 MiB. */
 export const MAX_IDLE_ALLOWANCE = 256 * 1024 * 1024
+
+/**
+ * The most a reference in a recent fact brings of what it links: a program or a document, and the
+ * start of anything larger, such as a source tree somebody installed, whose readers read parts.
+ */
+export const IDLE_CONTENT_LIMIT = 4 * 1024 * 1024
 
 /** 1 GiB per session; no rate: idle prefetch runs at whatever the link gives while nothing else needs it. */
 export const DEFAULT_IDLE_PREFETCH_BUDGET: IdlePrefetchBudget = Object.freeze({ totalBytes: 1024 * 1024 * 1024 })
@@ -49,6 +56,16 @@ export interface IdleJob {
    * is speculative.
    */
   readonly allowance?: number
+  /**
+   * The most bytes a speculative job fetches in all, over every time it runs. Nobody asked for its
+   * content, and a reference does not say how much it links.
+   */
+  readonly limit?: number
+  /**
+   * The bytes the store already holds of what this job fetches, up to `limit`: asked once, before
+   * the job first runs, and counted towards `limit`. So a page opened many times takes no more.
+   */
+  readonly held?: (signal: AbortSignal) => Promise<number>
 }
 
 export interface IdleHandle {
@@ -60,8 +77,11 @@ export interface IdleHandle {
 
 export interface IdlePrefetcherOptions {
   readonly onError?: (error: unknown) => void
-  /** The underlying fetch: stops between requests once `signal` aborts; reports the plain bytes of what it stored. */
-  readonly fetch: (hashes: readonly string[], options: { readonly links?: false; readonly closure?: false | 'adaptive'; readonly priority: IdlePriority; readonly signal: AbortSignal; readonly onBytes: (bytes: number) => void }) => Promise<unknown>
+  /**
+   * The underlying fetch: cancels its request once `signal` aborts, and sends no further one once
+   * `yielded` does; reports the plain bytes of what it stored.
+   */
+  readonly fetch: (hashes: readonly string[], options: { readonly links?: false; readonly closure?: false | 'adaptive'; readonly priority: IdlePriority; readonly signal: AbortSignal; readonly yielded: AbortSignal; readonly onBytes: (bytes: number) => void }) => Promise<unknown>
   /** Whether anything else is going on that should hold back a job of `priority`. */
   readonly busy: (priority: IdlePriority) => boolean
   /** Whether the user asks to save data (read at every step and request): no speculative job runs then. */
@@ -113,9 +133,10 @@ export class IdlePrefetcher {
   #ceilingRead = false
   #estimating = false
   #spent = 0
-  /** Bytes each image fill fetched, by key. */
+  /** Bytes each job with a limit of its own fetched, by key. */
   readonly #ownSpent = new Map<string, number>()
-  #current: { rank: number; readonly key: string; readonly controller: AbortController } | null = null
+  /** `controller` stops the job and its request; `yielding` stops it before its next request. */
+  #current: { rank: number; readonly key: string; readonly controller: AbortController; readonly yielding: AbortController } | null = null
   #pending = false
   #closed = false
 
@@ -171,13 +192,21 @@ export class IdlePrefetcher {
     } }
   }
 
-  /** Something else needs the network or the fold: stop the job in flight before its next request. */
-  preempt(scope: 'all' | 'speculative' = 'all'): void {
+  /**
+   * Something else needs the network or the fold: stop the job in flight before its next request.
+   * Where someone waits for content (`cancel`), the request in flight ends too. A sync or a fold
+   * lets it go on (`finish`): a pack starts again from its root, and one that takes longer than the
+   * time between two syncs would never arrive.
+   */
+  preempt(scope: 'all' | 'speculative' = 'all', request: 'cancel' | 'finish' = 'cancel'): void {
     const current = this.#current
     if (current === null || current.controller.signal.aborted) return
     // Routine folds/queries (`speculative`) never abort user-initiated `active`/`explicit` prefetches.
     if (scope === 'speculative' && current.rank <= 1) return
-    current.controller.abort(new IdleStop('preempted'))
+    const stop = new IdleStop('preempted')
+    if (request === 'cancel') current.controller.abort(stop)
+    if (current.yielding.signal.aborted) return
+    current.yielding.abort(stop)
     this.#options.onPreempt?.()
   }
 
@@ -198,10 +227,11 @@ export class IdlePrefetcher {
     this.#current?.controller.abort(new IdleStop('closed'))
   }
 
-  /** Whether `job` may ever fetch more: under the ceiling, and an image fill within its allowance. */
+  /** Whether `job` may ever fetch more: under the ceiling and its own limit. */
   #within(job: IdleJob): boolean {
     if (this.#spent >= this.#ceiling) return false
-    return job.allowance === undefined || (this.#ownSpent.get(job.key) ?? 0) < Math.min(job.allowance, MAX_IDLE_ALLOWANCE)
+    const most = job.allowance !== undefined ? Math.min(job.allowance, MAX_IDLE_ALLOWANCE) : job.limit
+    return most === undefined || (this.#ownSpent.get(job.key) ?? 0) < most
   }
 
   /** Whether `job` may fetch now: within its limits, and speculative work only without data saver. */
@@ -247,40 +277,56 @@ export class IdlePrefetcher {
       return
     }
     const job = next.job
-    const controller = new AbortController()
-    this.#current = { key: job.key, controller, rank: next.rank }
-    const signal = controller.signal
-    const fetch: IdleFetch = async (hashes, options = {}) => {
+    const controller = new AbortController(), yielding = new AbortController()
+    this.#current = { key: job.key, controller, yielding, rank: next.rank }
+    const signal = controller.signal, yielded = yielding.signal
+    const going = new Set<Promise<unknown>>()
+    const goOn = (): void => {
       if (signal.aborted) throw signal.reason
+      if (yielded.aborted) throw yielded.reason
+    }
+    const fetch: IdleFetch = async (hashes, options = {}) => {
+      goOn()
       // Before each request: the session is still idle for this priority (limits stop a job as its bytes come)
       if (!this.#allowed(job)) { controller.abort(new IdleStop('limit')); throw signal.reason }
       if (this.#options.busy(job.priority)) { controller.abort(new IdleStop('preempted')); this.#options.onPreempt?.(); throw signal.reason }
-      await this.#options.fetch(hashes, {
+      const request = this.#options.fetch(hashes, {
         ...(options.links === false ? { links: false } : {}),
         ...(options.closure !== undefined ? { closure: options.closure } : {}),
         priority: job.priority,
         signal,
+        yielded,
         onBytes: bytes => {
           this.#spent += bytes
-          if (job.allowance !== undefined) this.#ownSpent.set(job.key, (this.#ownSpent.get(job.key) ?? 0) + bytes)
+          if (job.allowance !== undefined || job.limit !== undefined) this.#ownSpent.set(job.key, (this.#ownSpent.get(job.key) ?? 0) + bytes)
           this.#options.onBytes?.(bytes)
           // Past a limit, or data saver turned on: stop at the next request, not after the whole job
           if (!this.#allowed(job)) controller.abort(new IdleStop('limit'))
         },
       })
-      if (signal.aborted) throw signal.reason
+      going.add(request)
+      try { await request } finally { going.delete(request) }
+      goOn()
     }
     try {
-      await job.run(fetch)
+      if (job.held !== undefined && !this.#ownSpent.has(job.key)) {
+        const held = await job.held(signal)
+        goOn()
+        this.#ownSpent.set(job.key, held)
+        if (!this.#within(job)) controller.abort(new IdleStop('limit'))
+      }
+      if (!signal.aborted) await job.run(fetch)
     } catch (error) {
-      if (!signal.aborted || !(signal.reason instanceof IdleStop)) this.#report(error)
+      if (!(signal.aborted && signal.reason instanceof IdleStop) && !(error instanceof IdleStop)) this.#report(error)
+      // Asked to yield, the job's other requests in flight end too
+      if (error === yielded.reason) await Promise.allSettled(going)
       // A rejected parallel task can leave siblings issuing requests.
       if (!signal.aborted) controller.abort(error)
     } finally {
       this.#current = null
     }
     // Stopped, even by a job that swallowed the stop: it runs again later, from the start
-    const stop = signal.aborted && signal.reason instanceof IdleStop ? signal.reason.reason : null
+    const stop = signal.aborted && signal.reason instanceof IdleStop ? signal.reason.reason : yielded.aborted ? 'preempted' : null
     const queued = this.#queue.get(job.key)
     if (stop === null && queued?.job === job) {
       this.#queue.delete(job.key)

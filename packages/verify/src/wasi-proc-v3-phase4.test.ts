@@ -688,8 +688,6 @@ describe('Phase 4: resumable proc/<id> continuations, O(1) CoW fork, and cross-l
       updates: [{
         topic: 'procs',
         input: { command: 'deliver', arguments: { pid: 'fd-worker', kind: 'message', data: 'go', step: true } },
-      }, {
-        topic: 'vfs', input: { command: 'applyFrom', arguments: { topic: 'procs' } },
       }],
     })
     await app.sync()

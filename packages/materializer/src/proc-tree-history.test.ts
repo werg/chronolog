@@ -36,9 +36,9 @@ async function harness(context: { onTestFinished(fn: () => void): void }, capabi
           request = asked
           const extra = once
           once = {}
-          return { output: { ...extra, status: 'suspended', checkpointRoot: ROOT(time), memoryRoot: ROOT(time + 100),
+          return { output: { status: 'suspended', checkpointRoot: ROOT(time), memoryRoot: ROOT(time + 100),
             commands, cumulativeFuelUsed: String(fuel?.cumulative ?? time), quantumFuelUsed: fuel?.quantum ?? 1, frame: { n: time },
-            ...(stdoutFn ? { stdout: stdoutFn(time) } : {}), waitReason: 'quantum' } }
+            ...(stdoutFn ? { stdout: stdoutFn(time) } : {}), waitReason: 'quantum', ...extra } }
         },
         resolve: () => Promise.reject(new Error('unexpected pending derivation')),
       },
@@ -59,6 +59,33 @@ async function harness(context: { onTestFinished(fn: () => void): void }, capabi
 }
 
 describe('chronolog/proc-tree checkpoint history and staged writes', () => {
+  it('stages what a step sends with that step, and tells the first step of a fork that it is one', async context => {
+    const { run, state, next, request } = await harness(context, { topicWrites: ['db'] })
+    const writes = { db: [{ command: 'exec', arguments: { statements: [] } }] }
+    const staged = () => (state() as unknown as { staged?: { topics: JsonValue } }).staged?.topics
+    const forked = () => (request()!.inputs.quantum as { forked?: boolean }).forked
+    const forks = () => (request()!.inputs.quantum as { forks?: object }).forks
+    next({ writes })
+    expect(await run('spawn', { pid: 'a' })).toMatchObject({ ok: true })
+    expect(staged()).toEqual(writes)
+    // The nearest refusal: a topic it may not write to
+    next({ writes: { other: writes.db } })
+    expect(await run('step', { pid: 'a' })).toMatchObject({ code: 'proc:topic_denied' })
+    expect(await run('fork', { pid: 'a', childPid: 'b' })).toMatchObject({ ok: true })
+    for (const [pid, expected, its] of [['b', true], ['b', undefined], ['a', undefined, { here: true }], ['a', undefined]] as const) {
+      expect(await run('step', { pid })).toMatchObject({ ok: true })
+      expect(forked()).toBe(expected)
+      expect(forks()).toEqual(its)
+    }
+    // A step given up is still to come
+    expect(await run('fork', { pid: 'a', childPid: 'c' })).toMatchObject({ ok: true })
+    next({ rewound: true, waitReason: 'pipe', checkpointRoot: (state().procs.a as unknown as { checkpointRoot: string }).checkpointRoot })
+    for (const expected of [true, true, undefined]) {
+      expect(await run('deliver', { pid: 'c', kind: 'message', data: 'go', step: true })).toMatchObject({ ok: true })
+      expect(forked()).toBe(expected)
+    }
+  })
+
   it('forks the recorded checkpoint in constant space and spawns from roots without running a quantum', async context => {
     const { run, proc, executions } = await harness(context)
     expect(await run('spawn', { pid: 'parent' })).toMatchObject({ ok: true })
@@ -149,6 +176,24 @@ describe('chronolog/proc-tree checkpoint history and staged writes', () => {
     }
     bounded.commands([{ command: 'move', arguments: { from: '/bot/p', to: '/bot/q' } }])
     expect(await bounded.run('spawn', { pid: 'mover' })).toMatchObject({ ok: true })
+  })
+
+  it('stages a tree at the root of the drive only where all of the drive is allowed', async context => {
+    const tree = { command: 'writeTree', arguments: { path: '/', tree: ROOT(1) } }
+    for (const [vfsAllow, ok] of [[undefined, true], [['/mnt'], true], [['/mnt/bot', '/mnt'], true], [['/mnt/bot'], false], [[], false]] as const) {
+      const h = await harness(context, vfsAllow === undefined ? {} : { vfsAllow: [...vfsAllow] })
+      h.commands([tree])
+      expect(await h.run('spawn', { pid: 'p' }), JSON.stringify(vfsAllow)).toMatchObject(ok ? { ok } : { code: 'proc:path_denied' })
+    }
+    const h = await harness(context, { vfsAllow: ['/mnt'] })
+    h.commands([tree])
+    expect(await h.run('spawn', { pid: 'narrowed', capabilities: { vfsAllow: ['/mnt/bot'] } })).toMatchObject({ code: 'proc:path_denied' })
+    // Nothing else goes to the root itself
+    for (const command of [{ command: 'writeFile', arguments: { path: '/' } }, { command: 'mkdir', arguments: { path: '/' } }, { command: 'delete', arguments: { path: '/' } },
+      { command: 'move', arguments: { from: '/', to: '/a' } }, { command: 'move', arguments: { from: '/a', to: '/' } }]) {
+      h.commands([command])
+      expect(await h.run('spawn', { pid: 'p' }), JSON.stringify(command)).toMatchObject({ code: 'proc:path_denied' })
+    }
   })
 
   it('records bounded ANSI stdout per step, restores it on historical fork, and accepts bounded initialStdout on spawn', async context => {

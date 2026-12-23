@@ -254,36 +254,6 @@ Page roots are ordinary input links, so the derivation commits them and CAS coll
 
 `wasi-proc-v2` is the versioned canonical contract. It fixes the bytecode instrumentation, NaN handling, instruction accounting, host fuel weights, stack cap, clock/RNG rules, input-image accounting and result format of this implementation. A change that affects accepted computations, observable output or usage requires a new profile version. Applications may additionally pin the exact Chronolog source version they deploy.
 
-### Upgrading from wasi-proc-v1
-
-Version 2 makes guest memory bounds, safe offsets, literal environment names and
-the complete output CAS envelope part of the checked process contract. Some v1
-operations silently truncated out-of-range guest buffers and could return a
-successful result. Reusing the v1 profile name for the corrected outcomes would
-allow the same derivation to mean different computations, so the hardened runner
-and newly granted process descriptors use `wasi-proc-v2`.
-
-For programs with valid guest ranges, ordinary environment maps and outputs
-within the documented bounds, Wasm instrumentation, instruction accounting,
-host fuel weights, clock values, random bytes and output artifacts remain
-unchanged. The RNG intentionally retains its v1 domain separator. Parameter
-encoding remains unchanged for ordinary environments. Descriptor, derivation
-and claim identities do change because they commit the new profile. The
-descriptor and result schemas remain `chronolog-wasi-process-descriptor/v1` and
-`chronolog-wasi-process-result/v1`.
-
-Update runner registries, descriptor grants and process/jet profile identifiers
-to v2, then independently execute the new derivations before using their
-results. A formerly successful invalid-pointer result must be recomputed under
-the upgraded pinned runtime; neither an old memo nor an old execution claim
-establishes its v2 result. Preserve old signed v1 facts and receipts as history.
-
-`wasi-proc-v1` is no derivation profile any more: a v1 derivation node is
-refused when it is stored or decoded (`DRV_PROFILE_INVALID:wasi-proc-v1`), no
-runner or jet can be registered for it, and the reducer table reports
-`DERIVE_RUNTIME_UNAVAILABLE:wasi-proc-v1` for an old descriptor. A v1 claim cannot satisfy a v2 computation. The separate
-`wasi-cas-v1` runner is unchanged.
-
 ### Execution bounds
 
 The adapter always uses sovereign bytecode metering and the canonical executor. It admits no caller-supplied native jet or precompiled module. Internally it keeps at most eight compiled modules and at most 16 MiB of source bytes represented by those entries. Entries are keyed by raw program hash and memory limit under this fixed profile; failed compilations are removed. A fresh WebAssembly instance executes every call. This cache saves validation/compilation work and cannot reuse a process result or skip replay.
@@ -462,7 +432,7 @@ A one-shot run and a proc-tree process can make the `chronolog_proc` calls `sql_
 - Open `/dev/chronolog` read-write. Every open is its own descriptor state; `O_DIRECTORY` answers `NOTDIR`, `O_CREAT|O_EXCL` answers `EXIST`, and other open flags are ignored.
 - Write one request, in as many writes as you like: a JSON object `{"call": "sql_query" | "sql_exec" | "log_query" | "http" | "link", "topic": …, "request": …}` that ends at a newline, or as soon as the bytes written form one whole object. SQL calls default `topic` to `db`; `log_query` needs one. `sql_query` takes `{"sql", "params"}` and asks the topic `{"query": "sql", "arguments": {"sql", "params"}}`, as the import does; `sql_exec` stages `{"command": "exec", "arguments": request}`; `log_query` asks the topic `request`. A request holds at most 64 KiB. Blank space between requests is ignored; a second request after the newline in the same bytes makes neither run.
 - The host makes the call before the write that completes the request returns. Read the answer: one JSON object and a newline, `{"value": …}` (`null` for `sql_exec`) or `{"error": "<code>"}`. Reads past it return 0 (end of file). Then write the next request to the same descriptor; a new request discards whatever is left of the last answer.
-- Codes: `chronolog:unauthorized` for a query by a descriptor without `queriesLog`, or a SQL write to a topic outside the run's `writes` (one-shot) or `topicWrites` (proc-tree); `chronolog:invalid_request`, `chronolog:unknown_call`, `db:invalid_topic`, `vm:read_after_write` (a query of a topic the run has written), `chronolog:too_many_writes` (proc-tree, past 64 staged writes), and a topic's own query error. A refused call asks nothing and records no read.
+- Codes: `chronolog:unauthorized` for a query by a descriptor without `queriesLog`, or a SQL write to a topic outside the run's `writes` (one-shot) or `topicWrites` (proc-tree); `chronolog:invalid_request`, `chronolog:unknown_call`, `db:invalid_topic`, `vm:read_after_write` (a query of a topic the run has written), `chronolog:too_many_writes` (proc-tree, when [the step has no room](#drive-files-in-wasi-proc-v3) for it), and a topic's own query error. A refused call asks nothing and records no read.
 - Each request costs what the matching one-shot import costs: one host call plus its bytes (`HOST_CALL_FUEL + hostBytesFuel(request bytes)`), refused or not. Bytes that make no request cost only the write. In a proc-tree process a `sql_exec` request keeps the import's bounds (128-byte topic, 8 KiB request).
 - `http` is `await_http` ([process HTTP](PROC_HTTP.md)): `request` holds the import's fields without `format`: `method`, `url`, optional `body` or `bodyRef`, `secret`, and `id`. Without an `id` the host makes one from the operation that writes the request and the request itself, so a replay asks under the same id. The host checks the request as the import does (`chronolog:invalid_request` otherwise). A read before the owner's `chronolog-http-response/v2` receipt is delivered answers `AGAIN` and suspends the process at its next poll point with the import's wait: `httpRequest` is the import's request and `waitReason` is `http:<id>`, so the OS sees and serves it as any other wait. Retry the read after the resume. Once the receipt is in the inbox, the read takes it and the descriptor holds the answer: a JSON line `{"value": {"status", "headers", "sha256", "length"}}` followed by exactly `length` raw response bytes, then end of file. An inline receipt (`base64`) and a stored one (`bodyRef`, a content-addressed blob of up to 8 MiB that the host reads from the store by its hash) read the same way; a stream reader needs no base64 and no second call. A receipt that refused or failed the request answers `{"error": "http:<receipt error>"}` (`http:denied`, `http:network`, …), and bytes that do not hash to the receipt's `sha256` answer `http:body_mismatch`. The wait and its receipt are the process's inputs, so a trusting replica and a replay read the same bytes. A one-shot run has no `await_http` and answers `chronolog:unavailable`.
 - `link` (proc-tree only) takes `{"from": "/pkg/<package>/<dir>", "to": "/mnt/<dir>"}` and answers `{"value": {"files": n}}`. Every file below `from` is at once a file below `to` for the process, read through its blob, and the step stages them as one `writeTree` ([drive files](#drive-files-in-wasi-proc-v3)); a later write, delete or link of the same path wins. The call costs one host call and the bytes of each file's path. Codes: `link:no_source` when `from` is no package directory, `chronolog:unauthorized` when `to` is outside the process's scope, `link:not_a_directory` when `to` or a directory above it is a file, `link:too_many_files` past 65,536, and `chronolog:unavailable` in a one-shot run (whose output names each file it writes) or a process without a drive tree.
@@ -565,6 +535,9 @@ would, makes the directories they need, and replaces what stands at their paths:
 directory goes, a directory and everything below it where a file goes. Each path must pass the
 drive's policy, and under a size bound each blob is checked against it. A list that is none, or that
 does not link a file it names, answers `vfs:invalid_tree`; nothing is written unless every file is.
+`path` may be `/`, the drive's root. The rules for admins, locks and homes then hold for each file, as
+for a single write, and the first one refused gives the command its code. A process may stage it only
+where all of the drive is allowed: without `vfsAllow`, or with `/mnt` itself in it.
 
 **A file may be far larger than what a run holds.** A run keeps a file in pages of 64 KiB, and a page
 never written, or written with zeros only, takes no room: `truncate -s 10G disk.img`, a few MB written
@@ -576,13 +549,55 @@ the size itself is held to `maxMemoryBytes`.
 
 **What a run changes in `/src` lands as one commit when it ends.** A resident process keeps its changes
 in its checkpoint until then: each step sees what the earlier ones wrote, on any device, and the
-branch has none of it before the process has ended. The commit's parent is the head the first change was made
-on. When the branch has moved since, the commit is kept under `refs/conflicts/<branch>/`, as for any push.
+branch has none of it before the process has ended. The changes are those since the head the first of them
+was made on. When the branch has moved since, they are compared with it, file by file, and go on top of
+it; what both sides changed alike is committed once. If both changed a file differently (its content or
+its mode, or one deleted it, or has a directory there), the whole commit is kept under
+`refs/conflicts/<branch>/`, on the head it was made on, and the branch stays as it is. The step that ends
+the process reads the branch where the log has it, so every device decides the same.
+A fork sees what was changed before it. It makes a commit of all it sees only when it goes on changing
+`/src`; the process it is a fork of commits its own. A process that is killed commits nothing.
+
+**A process and its fork start from the files they had in common.** Whichever ends first, the version of the
+side that changed a file after the fork is the branch's; if both changed it, that is a conflict. A side
+that changed such a file makes two commits: the files as they were at the fork, then its own changes. Both
+land, or both are kept under `refs/conflicts/`. The other side finds in the branch's commits since its own
+start which version it goes on from, forks of forks alike. What cannot be told from them stays a conflict.
+That is so for a file the process changed or deleted between an earlier step and the fork of that step
+(`fromStep`), and where a branch has moved by more than 4,096 commits, which the commit's message then says.
+
+**A `git push` onto a branch that has moved is not refused.** Unlike the commit of a run, what a client or a
+program pushes itself is never compared file by file: its commits are kept under
+`refs/conflicts/<branch>/<start of the operation's ID>`, the branch stays as it is, and the push answers with
+`outcome: 'conflict'` and that name as `conflictRef`. To bring them in, fetch that name, merge it and push again.
+`non_fast_forward` is the answer only to commits that leave out some of a branch that has not moved.
 
 **A control file sends what is written to it once.** Commands written to `/db/<topic>/exec` or
 `/sys/topics/<topic>/ctl` are sent when the program syncs or closes the file or ends, which empties
-it: what is written afterwards is sent next. A resident process that waits in between keeps what it
-has not sent yet, and nothing it has. Commands that are not text get `INVAL` and are not sent.
+it: what is written afterwards is sent next. The commands of one sync are sent all or none. Those
+that are not text or that no log can record get `INVAL` and are not sent. A resident process that
+waits in between keeps what it has not sent yet, and sends it once: a fork of it does not.
+
+**A resident process sends what it writes with the step that wrote it**, its drive files and its
+commands to topics alike. The step's fact names none of them: `chronolog/proc-tree` names its drive when
+a process wrote files, and each topic one wrote to, and the fold runs their `applyFrom` right after the
+step, as its author ([derived applies](PARALLEL_FOLDS.md#derived-applies)). A fact with an `applyFrom` of
+its own from the tree after it is refused (`proc:applies_itself`): it would apply the writes twice. A
+topic that refuses a write (its reason, then the topic's name), one the log does not have
+(`UNKNOWN_TOPIC_IN_DOMAIN:<topic>`) or has bound to nothing yet (`TOPIC_UNBOUND_AT_TIME:<topic>`), and one the author may not write to (`UNAUTHORIZED_WRITE:<topic>`)
+refuse the whole step: the process stands where it was before it, so it
+never goes on as if it had written, and the refusal is the caller's to see, not the program's. The
+commands of one sync are one transaction, also when they were written over several steps: a process
+killed before it syncs sends none of them. A SQL topic takes no `BEGIN` or `COMMIT`, which would leave
+a transaction open between two commands: it refuses the step.
+
+Within that step the topic then answers `vm:read_after_write`, and from the next on it answers with
+the write. There is no limit on the number of commands. Those of one step hold at most 56 KiB of JSON
+(7,168 values). A process that wrote 16 KiB (2,048 values) goes on in a next step at the next place it
+can stop: a loop or a call under `polls: 'io+fuel'`, where it waits under `'io'`. A call there is no
+room for says so: `NOSPC` for a control file, which keeps the commands for its next sync, `-4` or
+`chronolog:too_many_writes` for a call. Commands of one sync that alone hold more get `FBIG`. What a
+process sends as it ends is not refused, though the step is, as any whose output does not fit.
 
 A file of more than 16 MiB that a run writes is recorded as `writeFile { path, pageRoot, mode }`: the page tree
 the drive keeps files in, of which only new pages are stored. Its root depends only on the bytes and
@@ -625,8 +640,20 @@ and beside a cut `stdoutDelta` the blob of the bytes the step wrote (`stdoutDelt
 of each stream. A step that still does not fit is refused as below, and the process stays at the
 step before; the same step would be refused again. `chronolog/proc-tree` keeps the four fields in the
 process's record beside the texts (of several steps in one fact, the blob of the last one cut), and
-shows a child's in the processes above it. A parent reads in
-its next step what its children wrote; of a cut text, its end.
+shows a child's in the processes above it. What a child writes to the standard output or error it
+shares with its parent joins the parent's streams at the parent's next step; of a cut text, its end.
+This is for people to read: no program can read it. What one program reads of another goes
+through a pipe or a file, which lose nothing. At most the last 64 KiB of it wait in the parent's
+inbox. `childBytesSkipped` in the parent's record is how many bytes its streams lack.
+
+A step takes from the inbox, in order, what its inputs hold beside the rest (64 KiB of canonical
+JSON); the rest waits for the next step. Children's output is taken in parts, input
+whole. A `deliver` that would not fit in one step with the input that waits is refused
+(`proc:inbox_full`), as is one past 128 deliveries. 16 KiB of a step's inputs stay free of it, so
+that it still fits once the process holds more pipes. Signals and new window sizes are never
+refused and drop no input; one that still waits is not queued twice.
+The step history keeps the last 8,192 units of `stdout` and, where that is not all, `stdoutBytes`,
+so a fork of an earlier step says that it shows the end.
 A stream past `WASI_PROC_V3_MAX_STDIO_BYTES` (4 MiB), or an output that still does not fit, refuses
 the run as `{ rejected: 'wasi:output_too_large' }`, a deterministic answer that keeps its read
 set, instead of a host fault on every replica. Storing a blob costs no fuel: usage is fixed before
@@ -976,7 +1003,9 @@ fact where the job spawned it.
   less than what the job has left, else the rest, as for a child inside the step. A job with a
   lifetime budget (`capabilities.fuelBudget`, or `fuelPolicy: 'lifetime'`) sets that much aside
   (`reserved`) while the child runs and pays what the child used when it ends. A job whose
-  budget renews each step (`per-transition`) gives a child at most its `maxFuel`. A child that
+  budget renews each step (`per-transition`) sets nothing aside: each step of its child may use the
+  job's `maxFuel`, and the child has a budget for its life only where its package has one, so a long
+  build runs to its end and Ctrl-C stops an endless one. A child that
   uses its own budget ends with SIGXCPU and the job's `waitpid` reports it; one that uses a
   budget it shared with the job leaves the job none, and both end with SIGXCPU.
 - **Process IDs.** A job's tree numbers its processes from one counter: the job is PID 1 with

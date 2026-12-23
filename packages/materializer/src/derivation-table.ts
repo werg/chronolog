@@ -1,4 +1,4 @@
-import { base64ToBytes, bytesToBase64, utf8 } from '@chronolog/canonical'
+import { base64ToBytes, bytesToBase64, perfCount, utf8 } from '@chronolog/canonical'
 import { extractClaimAssertions } from '@chronolog/derivations'
 import { FoldInterruptedError, jetRunsOnWorkers, type ChronologJet, type ComputePriority, type ExecutionProfileId, type JetRegistry, type PendingStep, type SignedFact, type UsageVector } from '@chronolog/kernel'
 import { canonicalJson, type JsonValue } from '@chronolog/protocol'
@@ -40,6 +40,29 @@ function isWasiQuantum(inputs: JsonValue): boolean {
   if (inputs === null || typeof inputs !== 'object' || !('quantum' in inputs)) return false
   const quantum = inputs.quantum
   return quantum != null && typeof quantum === 'object' && !Array.isArray(quantum)
+}
+
+/** A granted ref names content that is no descriptor. The reducer sees `DERIVE_DESCRIPTOR_INVALID`. */
+class NoDescriptorError extends Error {
+  constructor(fn: string) {
+    super(`DERIVE_DESCRIPTOR_INVALID:${fn}`)
+    this.name = 'NoDescriptorError'
+  }
+}
+
+/**
+ * A descriptor's fields, or null where the content can be no descriptor in any version: it is not
+ * JSON, or not an object. Only that is an outcome every version agrees on. An object this version
+ * cannot read (a format, profile, field or value it does not know) stops the fold instead: a later
+ * version may run it.
+ */
+function parseDescriptor(bytes: Uint8Array): { readonly profile?: unknown } | null {
+  let raw: unknown
+  try { raw = JSON.parse(new TextDecoder().decode(bytes)) } catch (error) {
+    if (error instanceof SyntaxError) return null
+    throw error
+  }
+  return raw !== null && typeof raw === 'object' && !Array.isArray(raw) ? raw : null
 }
 
 // The terminal consumes only the bytes of a stdin delivery. Every other delivery can be
@@ -397,6 +420,8 @@ function jetStaysHere(job: DerivationJob, registry: JetRegistry | undefined, run
 
 /** How many contexts' answers of one derivation a table keeps for `#sameRun`. */
 const SAME_RUN_KEPT = 4
+/** Runs of one request while its store keeps losing content (`#stored`). */
+const MAX_STORE_ATTEMPTS = 4
 
 function doesQueryLog(d: DerivationDescriptor): boolean {
   return (d.profile === MACHINE_PROFILE || d.profile === WASI_PROC_V3_PROFILE) && d.queriesLog === true
@@ -567,9 +592,13 @@ export class DerivationTable implements DeriveHost {
     return `${this.logId ?? ''}/${scope}`
   }
 
+  /** The granted refs whose content is no descriptor in any version (`parseDescriptor`). */
+  readonly #noDescriptors = new Set<string>()
+
   #refusal(request: DeriveRequest): DeriveRefusal | null {
     if (this.#options.refuse !== undefined) return { error: this.#options.refuse }
     if (!this.#options.allowed.has(request.fn)) return { error: 'DERIVE_FN_NOT_GRANTED' }
+    if (this.#noDescriptors.has(request.fn)) return { error: 'DERIVE_DESCRIPTOR_INVALID' }
     return null
   }
 
@@ -672,11 +701,14 @@ export class DerivationTable implements DeriveHost {
         if (node !== null) this.#descriptorAlone.add(fn)
       }
       if (node === null) throw new MissingDependencyError(hash, 'cas')
-      const raw = JSON.parse(new TextDecoder().decode(node.bytes)) as { profile?: unknown } | null
-      if (raw?.profile === 'wasi-proc-v1') throw new Error('DERIVE_RUNTIME_UNAVAILABLE:wasi-proc-v1')
-      if (raw?.profile === CONTINUATION_PROFILE) d = await readContinuationDescriptor(this.#options.cas, fn, 'public')
-      else if (raw?.profile === WASI_PROC_V3_PROFILE) d = await readWasiProcV3Descriptor(this.#options.cas, fn, readPart)
-      else if (raw?.profile === WASI_PROCESS_PROFILE) d = await readWasiProcessDescriptor(this.#options.cas, fn, readPart)
+      const raw = parseDescriptor(node.bytes)
+      if (raw === null) {
+        this.#noDescriptors.add(fn)
+        throw new NoDescriptorError(fn)
+      }
+      if (raw.profile === CONTINUATION_PROFILE) d = await readContinuationDescriptor(this.#options.cas, fn, 'public')
+      else if (raw.profile === WASI_PROC_V3_PROFILE) d = await readWasiProcV3Descriptor(this.#options.cas, fn, readPart)
+      else if (raw.profile === WASI_PROCESS_PROFILE) d = await readWasiProcessDescriptor(this.#options.cas, fn, readPart)
       else d = await readMachineDescriptor(this.#options.cas, fn, readPart)
       this.#descriptors.set(fn, d)
     }
@@ -696,8 +728,13 @@ export class DerivationTable implements DeriveHost {
   /** `run`: how the runs it starts are scheduled (the asking call's priority; whether it waits on them). */
   async resolve(request: DeriveRequest, view?: DeriveView, factId?: string, run?: DeriveScheduling): Promise<void> {
     if (this.#refusal(request) !== null) return
-    await this.#resolve(this.#capture(request), view, factId, run)
-    if (request.reads === true) await this.#describeReads(request)
+    try {
+      await this.#resolve(this.#capture(request), view, factId, run)
+      if (request.reads === true) await this.#describeReads(request)
+    } catch (error) {
+      // Known now: `answer` refuses the request
+      if (!(error instanceof NoDescriptorError)) throw error
+    }
   }
 
   /** Whether the request under `execKey`, asked for while folding `factId`, stays unexecuted for now. */
@@ -962,17 +999,12 @@ export class DerivationTable implements DeriveHost {
       d.profile === WASI_PROC_V3_PROFILE && this.#options.prefetchRun !== undefined ? Promise.resolve() : this.#prefetchProgram(request.fn),
       this.#prefetchRun(d, request),
     ])
-    const run = await this.#execute(d, request, maxReplaySteps, view, signal, scheduling, factId)
-    signal?.throwIfAborted()
     const partition = this.#options.partition ?? 'public'
-    // Each node links the content it names (machine checkpoints, drive pages): a claim declares the
-    // two roots, so whoever settles it holds, and every replica can fetch, all that its output names
-    const outputBytes = utf8(canonicalJson(run.output))
-    const readsBytes = utf8(canonicalJson(run.reads, READ_SET_LIMITS))
-    const outputLinks = contentResourceHashes([run.output])
-    const readsLinks = contentResourceHashes([run.reads])
-    const outputRoot = `cas:sha256-${await this.#options.cas.put(outputBytes, outputLinks, partition)}`
-    const readsRoot = `cas:sha256-${await this.#options.cas.put(readsBytes, readsLinks, partition)}`
+    const { run, outputBytes, readsBytes, outputLinks, outputRoot, readsRoot } = await this.#stored(partition, async () => {
+      const ran = await this.#execute(d, request, maxReplaySteps, view, signal, scheduling, factId)
+      signal?.throwIfAborted()
+      return ran
+    })
     // On private domains, seal output & reads JSON as private content when all linked CAS refs are
     // already publicly retrievable (e.g. ciphertext manifests or none) so peers with `derive: 'submitters'`
     // can adopt the encrypted claim without re-executing locally.
@@ -1013,6 +1045,32 @@ export class DerivationTable implements DeriveHost {
     const node = continuationStepNode(run.output as unknown as ContinuationOutput, answer)
     const continuationStepRef = casRef(await this.cas.put(node.bytes, node.links, partition))
     return { ...answer, continuationStepRef }
+  }
+
+  /**
+   * What `execute` answers, its output and reads stored. A worker leaves out of its answer the nodes
+   * it holds to be in this store, and a remembered run names nodes it stored before. Another tab may
+   * have deleted them, and nobody else has them. Storing the output goes by the store's catalogue, so
+   * by then this store has seen every deletion and has another identity: the run is asked for again,
+   * under that one, and brings all of its content.
+   */
+  async #stored<R extends { readonly output: JsonValue; readonly reads: JsonValue }>(partition: CasPartition, execute: () => Promise<R>) {
+    const cas = this.#options.cas
+    for (let attempt = 1; attempt <= MAX_STORE_ATTEMPTS; attempt++) {
+      const store = cas.readCacheIdentity
+      const run = await execute()
+      // Each node links the content it names (machine checkpoints, drive pages): a claim declares the
+      // two roots, so whoever settles it holds, and every replica can fetch, all that its output names
+      const outputBytes = utf8(canonicalJson(run.output))
+      const readsBytes = utf8(canonicalJson(run.reads, READ_SET_LIMITS))
+      const outputLinks = contentResourceHashes([run.output])
+      const outputRoot = casRef(await cas.put(outputBytes, outputLinks, partition))
+      const readsRoot = casRef(await cas.put(readsBytes, contentResourceHashes([run.reads]), partition))
+      if (cas.readCacheIdentity === store) return { run, outputBytes, readsBytes, outputLinks, outputRoot, readsRoot }
+      perfCount('derivation.content-deleted')
+    }
+    // This device's fault, not the run's outcome: the fold waits and tries again
+    throw new FoldInterruptedError({ reason: 'host-fault', detail: 'DERIVATION_CONTENT_DELETED' })
   }
 
   /**

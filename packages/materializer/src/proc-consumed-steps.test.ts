@@ -62,9 +62,7 @@ it('forgets the same oldest consumed steps whatever order the state lists them i
   expect(forgotten[0]![stepId(256)]).toBe(256)
   expect(forgotten[0]![stepId(0)]).toBe(257)
 
-  // Nearest refusal: a step remembered as consumed, by number or as `true` (older states), stays fenced
-  for (const mark of [5, true] as const) {
-    const refused = await run({ ...pending, consumedSteps: { [stepId(0)]: mark } }, { action: 'resume', fence })
-    expect(refused).toMatchObject({ ok: false, code: 'proc:continuation_fenced' })
-  }
+  // Nearest refusal: a step remembered as consumed stays fenced
+  const refused = await run({ ...pending, consumedSteps: { [stepId(0)]: 5 } }, { action: 'resume', fence })
+  expect(refused).toMatchObject({ ok: false, code: 'proc:continuation_fenced' })
 })

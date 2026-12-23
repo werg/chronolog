@@ -9,7 +9,7 @@ import { casRef, ContentAddressedStore, MemoryBytesStore, parseCasRef, putTreeDa
 import { HostFaultError, MissingDependencyError } from './sandbox-errors.js'
 import { WasmModuleRejectedError } from './wasm-instrumentation.js'
 import { compileWasmContinuation, compileWasmContinuationSide, compileWasmContinuationSync } from './wasm-continuation-compiler.js'
-import { WASM_CONTINUATION_COMPILER } from './wasm-continuation-prototype.js'
+import { isContinuationAdmitted, WASM_CONTINUATION_COMPILER } from './wasm-continuation-prototype.js'
 import { clearSideBuilds, putWasmContinuationProgram } from './wasi-proc-v3-quantum.js'
 import { sideBuildKey, type ProgramBuilds } from './program-builds.js'
 import { linksIn } from './wasi-proc-v3-test-fixture.js'
@@ -270,7 +270,7 @@ describe('dynamic linking', () => {
     expect(open(MAX_LOADED_MODULES - 1)).toEqual([0, '/lib/liba.so: symbol not found: malloc'])
   })
 
-  it('fails a dlopen when the compiler refuses the library, and never when the device fails while building it', () => {
+  it('fails a dlopen when the library is refused, and never when the device fails while building it', () => {
     const memory = new WebAssembly.Memory({ initial: 1 })
     const main = { exports: { memory, __indirect_function_table: new WebAssembly.Table({ initial: 1, element: 'anyfunc' }) } }
     new TextEncoder().encodeInto('/lib/x.so\0', new Uint8Array(memory.buffer, 64))
@@ -285,14 +285,61 @@ describe('dynamic linking', () => {
     }
     const refusal = new WasmModuleRejectedError('simd')
     expect(open(refusal)).toEqual([0, `/lib/x.so: refused (${refusal.message})`])
-    // The program reads the text, so the engine's own refusal is named, never quoted
-    expect(open(new WebAssembly.CompileError('words of some engine'))).toEqual([0, '/lib/x.so: refused (WASM_MODULE_INVALID)'])
-    // A store not loaded yet, a host fault, the engine's stack or a missing compiler: the step
-    // stops with the fault, which no replica records, and runs again.
+    // A store not loaded yet, a host fault, the engine's stack, a missing compiler or an engine that
+    // does not compile what was admitted: the step stops with the fault, which no replica records, and runs again.
     for (const fault of [
       new MissingDependencyError('ab'.repeat(32), 'cas'), new HostFaultError('disk'),
       new RangeError('Maximum call stack size exceeded'), new Error('WASM_CONTINUATION_COMPILER_NOT_LOADED'),
+      new WebAssembly.CompileError('words of some engine'),
     ]) expect(() => open(fault)).toThrow(fault)
+  })
+
+  it('fails a dlopen of a library that is no module, or that does not fit its place, and goes on', async () => {
+    const library = fixture('liba.so')
+    const name = library.findIndex((_, i) => new TextDecoder().decode(library.subarray(i, i + 13)) === '__memory_base')
+    // The fixture opens libunresolved.so for the `u` it reads, prints the error and goes on to `q`
+    const opens = async (bytes: Uint8Array) => (await runMain('uq', { 'libunresolved.so': bytes })).stdout
+    for (const broken of [library.subarray(0, library.byteLength - 40), library.map((byte, i) => (i === name ? 0xff : byte))]) {
+      expect(await opens(broken)).toBe('start\ndlopen libunresolved.so: /pkg/lib/libunresolved.so: malformed module\n')
+    }
+    const slot = (at: number) => sideFromText(`(module (import "env" "memory" (memory 1)) (import "env" "__indirect_function_table" (table 0 funcref))
+      (import "env" "__memory_base" (global $m i32)) (import "env" "__table_base" (global $t i32))
+      (func $f) (elem (offset (i32.add (global.get $t) (i32.const ${at}))) $f) (func (export "nobody")))`)
+    expect(await opens(slot(100_000))).toBe('start\ndlopen libunresolved.so: /pkg/lib/libunresolved.so: a segment is out of bounds\n')
+  })
+
+  it('records nothing when the engine has no memory for a library, and loads it once it has', async () => {
+    const libraries = Object.fromEntries(LIBRARIES.map(name => [name, fixture(name)])), whole = await runMain('aq', libraries)
+    expect(whole.stdout).toContain('start')
+    const Real = WebAssembly.Instance
+    // How an engine says so is its own affair
+    for (const failure of [new WebAssembly.RuntimeError('could not allocate memory'), new RangeError('could not allocate memory')]) {
+      WebAssembly.Instance = class extends Real {
+        constructor(module: WebAssembly.Module, imports?: WebAssembly.Imports) {
+          if (WebAssembly.Module.exports(module).every(e => e.name !== '_start')) throw failure
+          super(module, imports)
+        }
+      }
+      try { expect((await runMain('aq', libraries)).rejected).toBe('threw:HOST_FAULT: wasi: the engine could not instantiate a library') } finally { WebAssembly.Instance = Real }
+    }
+    expect(await runMain('aq', libraries)).toEqual(whole)
+  })
+
+  it('refuses a program that opens libraries and has no memory or table for them, in both kinds of run', async () => {
+    const run = async (exported: string): Promise<unknown> => {
+      const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
+      const bytes = wasmFromText(`(module (import "env" "dlclose" (func $c (param i32) (result i32))) ${exported} (func (export "_start")))`)
+      const program = casRef(await cas.put(bytes, [], 'public'))
+      return [(await executeWasiProcV3({
+        cas, partition: 'public', context: {}, inputs: {},
+        descriptor: { format: WASI_PROC_V3_DESCRIPTOR_FORMAT, profile: WASI_PROC_V3_PROFILE, program, maxMemoryBytes: 4 * 1024 * 1024, maxFuel: 20_000_000 },
+      })).output, isContinuationAdmitted((await compileWasmContinuation(bytes, { maxMemoryBytes: 4 * 1024 * 1024, stackMemoryBytes: 64 * 1024 })).bytes)]
+    }
+    const memory = '(memory (export "memory") 1)', table = '(table (export "__indirect_function_table") 1 funcref)'
+    expect(await run(`${memory} ${table}`)).toMatchObject([{ exitCode: 0 }, true])
+    for (const lacking of [memory, `(memory 1) ${table}`, `(memory (export "memory") 1) (table (export "table") 1 funcref)`]) {
+      expect(await run(lacking)).toEqual([{ rejected: 'wasi:module_rejected' }, false])
+    }
   })
 
   it('refuses a module without dylink.0 and data beyond its declared size', () => {

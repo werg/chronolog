@@ -12,7 +12,7 @@ import {
   type QuickJSWASMModule,
 } from 'quickjs-emscripten-core'
 import baseVariant from '@jitl/quickjs-ng-wasmfile-release-sync'
-import { base64ToBytes, bytesToBase64, bytesToHex, decodeUtf8, hexToBytes, perfCount, sha256Sync, utf8 } from '@chronolog/canonical'
+import { base64ToBytes, bytesToBase64, bytesToHex, compareBytes, decodeUtf8, hexToBytes, perfCount, sha256Sync, utf8 } from '@chronolog/canonical'
 import { hmacSha256Sync, verifyMLDSA65Sync } from '@chronolog/crypto'
 import { clearMLDSA65Memo, LOG_PROGRAM_CAPABILITY_NAMES } from '@chronolog/protocol'
 import {
@@ -2523,7 +2523,7 @@ export class QuickJsSandbox {
               const TREE_REF_RE = /^cas:sha256-[0-9a-f]{64}$/u
               const VALID_CONC = new Set(['conflict-fork', 'strict-cas', 'append-only', 'lww'])
               const basePath = typeof spec.path === 'string' ? spec.path : ''
-              if (!basePath.startsWith('/') || basePath === '/' || basePath.endsWith('/') || basePath.includes('\0') || basePath.includes('\\')) {
+              if (!basePath.startsWith('/') || (basePath !== '/' && basePath.endsWith('/')) || basePath.includes('\0') || basePath.includes('\\')) {
                 return ctx.newString(JSON.stringify({ ok: false, code: 'vfs:invalid_path' }))
               }
               if (typeof spec.tree !== 'string' || !TREE_REF_RE.test(spec.tree)) {
@@ -2671,31 +2671,49 @@ export class QuickJsSandbox {
                 return JSON.parse(decodeUtf8(raw)) as Record<string, unknown>
               }
 
-              const pathPrefix = basePath + '/'
-              const rootExisting = getEntry(basePath)
-              const existingRaw = new Map<string, string>()
-              if (rootExisting !== null && rootExisting.kind === 'dir') {
-                const prefixBytes = utf8(pathPrefix)
-                const prefixEnd = nextPrefixEnd(prefixBytes)
-                const rangeEntries = metered.run(meterNodes, () => rangeProllyEntriesSync(metered.cas, root, {
+              const rangeFrom = (start: Uint8Array, bounds: { readonly end?: Uint8Array | undefined; readonly limit?: number }) => {
+                const entries = metered.run(meterNodes, () => rangeProllyEntriesSync(metered.cas, root, {
                   partition: readPartition,
-                  start: prefixBytes,
-                  ...(prefixEnd !== undefined ? { end: prefixEnd } : {}),
+                  start,
+                  ...(bounds.end !== undefined ? { end: bounds.end } : {}),
+                  ...(bounds.limit !== undefined ? { limit: bounds.limit } : {}),
                   onMissingCas: h => tripMissing(h, 'cas'),
                 }))
-                for (const entry of rangeEntries) {
-                  noteValueRefs(entry.value)
-                  existingRaw.set(decodeUtf8(entry.key), decodeUtf8(entry.value))
+                for (const entry of entries) noteValueRefs(entry.value)
+                return entries
+              }
+              const entriesBelow = (dir: string) => {
+                const prefix = utf8(dir + '/')
+                return rangeFrom(prefix, { end: nextPrefixEnd(prefix) })
+              }
+
+              // What a directory holds is read at once. The whole drive may be too much for that: at the
+              // root, the first entry from a file's path on, which also answers for the files up to it.
+              const atRoot = basePath === '/'
+              const pathPrefix = atRoot ? '/' : basePath + '/'
+              const rootExisting = getEntry(basePath)
+              const existingRaw = new Map<string, string>()
+              if (!atRoot && rootExisting !== null && rootExisting.kind === 'dir') {
+                for (const entry of entriesBelow(basePath)) existingRaw.set(decodeUtf8(entry.key), decodeUtf8(entry.value))
+              }
+              let seen: { readonly from: Uint8Array; readonly next: { readonly key: Uint8Array; readonly value: Uint8Array } | undefined } | null = null
+              const seekEntry = (p: string): Record<string, unknown> | null => {
+                const key = utf8(p)
+                if (seen === null || compareBytes(key, seen.from) < 0 || (seen.next !== undefined && compareBytes(key, seen.next.key) > 0)) {
+                  seen = { from: key, next: rangeFrom(key, { limit: 1 })[0] }
                 }
+                return seen.next !== undefined && compareBytes(seen.next.key, key) === 0
+                  ? JSON.parse(decodeUtf8(seen.next.value)) as Record<string, unknown>
+                  : null
+              }
+              const heldEntry = (p: string): Record<string, unknown> | null => {
+                const raw = existingRaw.get(p)
+                return raw === undefined ? null : JSON.parse(raw) as Record<string, unknown>
               }
 
               const lookupEntry = (p: string): Record<string, unknown> | null => {
                 if (p === basePath) return rootExisting
-                if (p.startsWith(pathPrefix)) {
-                  const raw = existingRaw.get(p)
-                  return raw === undefined ? null : JSON.parse(raw) as Record<string, unknown>
-                }
-                return getEntry(p)
+                return !atRoot && p.startsWith(pathPrefix) ? heldEntry(p) : getEntry(p)
               }
 
               let nextIno = typeof spec.nextIno === 'number' && Number.isSafeInteger(spec.nextIno) ? spec.nextIno : 1
@@ -2732,23 +2750,17 @@ export class QuickJsSandbox {
               }
 
               dirAt(basePath)
-              const hasExisting = existingRaw.size > 0
               for (const [rel, blobRef, size] of files) {
                 const target = pathPrefix + rel
-                let existing: Record<string, unknown> | null = null
-                if (hasExisting) {
-                  const raw = existingRaw.get(target)
-                  if (raw !== undefined) existing = JSON.parse(raw) as Record<string, unknown>
-                }
+                let existing = atRoot ? seekEntry(target) : heldEntry(target)
                 if (existing !== null && existing.kind === 'dir') {
                   if (hasSubtreeRule) {
                     const code = checkDenial(target, true)
                     if (code !== null) return ctx.newString(JSON.stringify({ ok: false, code }))
                   }
-                  const subPrefix = target + '/'
-                  for (const key of existingRaw.keys()) {
-                    if (key.startsWith(subPrefix)) muts.push({ type: 'delete', key: utf8(key) })
-                  }
+                  const below = atRoot ? entriesBelow(target).map(e => e.key)
+                    : [...existingRaw.keys()].filter(key => key.startsWith(target + '/')).map(utf8)
+                  for (const key of below) muts.push({ type: 'delete', key })
                   existing = null
                 } else if (hasSubtreeRule) {
                   const code = checkDenial(target, false)
