@@ -2,8 +2,8 @@
 // those of a device that folds what it holds from the start; and a part of the state that can't be read is never an outcome.
 import { readFileSync } from 'node:fs'
 import { bytesToHex, encodeCanonicalCbor, hexToBytes, utf8 } from '@chronolog/canonical'
-import { judgeMessage } from '../../materializer/src/batch-messages.js'
-import { bad, config, del, fact, genesis as rows, get, give, judged, many, pay, put, set } from '../../materializer/src/batch-program.test-support.js'
+import { ABOUT, judgeMessage } from '../../materializer/src/batch-messages.js'
+import { asking, bad, config, del, fact, genesis as rows, get, give, judged, many, pay, put, set } from '../../materializer/src/batch-program.test-support.js'
 import { QuickJsSandbox } from '@chronolog/materializer'
 import {
   admitAs, batchConfig, buildLogGenesis, createAuthorityEntry, createLog, createLogIdentity, generateEpochKey, groupEpoch, LogApplicationSession, LogService, LogSession, notaryPolicy, putGenesis, reconcilePeerSessions, stateRootOf, type BatchChanges, type DomainLogGenesis, type LogPrincipalIdentity, type LogSessionSnapshot, type StateRef,
@@ -11,7 +11,8 @@ import {
 import { decodeAnyEntry } from '@chronolog/kernel'
 import { ContentAddressedStore, MemoryBytesStore, putBlobDag, readBlobDag } from '@chronolog/records'
 import { check } from '../../state-tree/src/index.js'
-import { afterAll, describe, expect, it } from 'vitest'
+import { afterAll, describe, expect, it, onTestFinished, vi } from 'vitest'
+import { BatchModules } from '../../peer-session/src/batch-binding.js'
 import { give as giveTo, held, sealed as sealedBy } from '../../peer-session/src/entries.fixture.js'
 import type { AuthoredEntry } from '../../peer-session/src/datalog-authority.js'
 
@@ -323,6 +324,26 @@ describe.each([['public', false], ['private', true]])('a session with a batch pr
     expect(a.interruptedFolds.size).toBe(0)
     expect(a.provisionalCommands(DOMAIN).map(c => c.parts[0]!.reason ?? 'accepted').sort()).toEqual(['accepted', 'no_verdict', 'no_verdict', 'no_verdict'])
     await a.close()
+  })
+
+  it('asks a program that it brings along only where the author agreed to the command', async () => {
+    // The program of the tests, but one that wants to have its commands approved
+    const load = BatchModules.prototype.load, spy = vi.spyOn(BatchModules.prototype, 'load').mockImplementation(async function (this: BatchModules, ...args) {
+      const program = await load.apply(this, args)
+      if (program !== null) Object.assign(program, { about: { ...program.about, approves: true } })
+      return program
+    })
+    onTestFinished(() => { spy.mockRestore() })
+    const { a, clock, open } = await setUp(sealed), input = asking(utf8('no program'), ABOUT, 1_000_000)
+    const ask = async (approved: boolean) => {
+      clock.t += 10
+      return a.authorCommand({ domain: DOMAIN, topic: (await a.boundOf(DOMAIN, 't0', input))!.topics[0]!.name, command: 'entry', input, approved })
+    }
+    await expect(ask(false)).rejects.toThrow('ENTRY_NEEDS_APPROVAL:')
+    expect((await ask(true)).foldedFact).toMatchObject({ status: 'rejected', reason: 'no_answer' })
+    const cold = await coldCopy(a, open)
+    expect(stateRootOf(cold.getEngine(DOMAIN))).toBe(stateRootOf(a.getEngine(DOMAIN)))
+    for (const s of [a, cold]) await s.close()
   })
 
   it('gives a fact that waited its verdict and its outcome, although its log has gone on to another program meanwhile', async () => {
