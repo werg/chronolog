@@ -599,7 +599,8 @@ resident process.
 A `wasi-proc-v3` run sees the drive (`chronolog-vfs/v2`) under `/mnt` and stages what it changes
 there as drive commands in its output. A file it writes is recorded inline
 (`writeFile { path, base64, mode }`) while, in path order, it fits in what remains of
-`WASI_PROC_V3_INLINE_WRITE_BYTES` (16 KiB). Any other file of up to 16 MiB is stored as a `chronolog-blob/v1`
+`WASI_PROC_V3_INLINE_WRITE_BYTES` (16 KiB). A run that writes more than 64 files records none inline:
+they go by reference, as one `writeTree`, however small they are. Any other file of up to 16 MiB is stored as a `chronolog-blob/v1`
 blob and recorded by reference (`writeFile { path, casRef, mode }`). The output links the blob,
 so it travels with the answer to trusting replicas, and the drive applies it as a file stored by
 reference. A run reads such a file (an entry with a `ref` and no `pageRoot`) through the blob,
