@@ -1571,7 +1571,7 @@ export class LogSession {
           epochForFact: factId => {
             if (factId === undefined) return undefined
             const at = this.#entries.known.get(binding.domain)?.get(factId)?.head.at ?? this.#attestingAt.get(factId)
-            return at == null || label === undefined || label === 'public' ? undefined : this.#epochAt(label, at)
+            return at == null || label === undefined || label === 'public' ? undefined : this.#lowestEpochAt(label, at)
           },
           ...(isPrivate ? {
             privateContent: {
@@ -2432,11 +2432,12 @@ export class LogSession {
       if (this.#closing !== null) throw new Error('SESSION_CLOSED')
       const page = await this.#pull(AUTHORITY_DOMAIN, { entries: cursor, votes: this.#voteCursors.get(AUTHORITY_DOMAIN) ?? '' })
       const given = page.entries.flatMap(({ entry, at }) => entry !== undefined && at <= base.throughMs ? [entry] : [])
+      const keyOf = keysById(page.keys)
       await this.#prewarm(checksOf(this.logId, spec, given, page.keys), 'ingest')
       for (const bytes of given) {
-        const checked = checkedEntry(genesis, spec, bytes, page.keys)
+        const checked = checkedEntry(genesis, spec, bytes, keyOf)
         if (checked?.entry == null) continue
-        for (const [, key] of signerKeys([bytes], keysById(page.keys))) this.keys.learn(key)
+        for (const [, key] of signerKeys([bytes], keyOf)) this.keys.learn(key)
         out.push({ row: checked.row, entry: checked.entry })
       }
       if (!page.more) return out
@@ -2551,8 +2552,8 @@ export class LogSession {
     return { entries: this.#serviceCursors.get(AUTHORITY_DOMAIN) ?? '', votes: this.#voteCursors.get(AUTHORITY_DOMAIN) ?? '' }
   }
 
-  #pullAfterAuthorityWrite(from: ServiceCursor, entry: Uint8Array, result: Extract<AuthorityFactResult, { ok: true }>): Promise<number> {
-    this.#handIn(AUTHORITY_DOMAIN, result.entry.copy, entry)
+  #pullAfterAuthorityWrite(from: ServiceCursor, given: GivenEntry, result: Extract<AuthorityFactResult, { ok: true }>): Promise<number> {
+    this.#handIn(AUTHORITY_DOMAIN, result.entry.copy, given)
     const page = result.authorityPage === undefined ? undefined : this.#withOwn(AUTHORITY_DOMAIN, result.authorityPage, [])
     // A complete page must cover the write it came back with. Without one (the host could not read it), pull.
     return this.#pullAuthority(page !== undefined && (page.more || page.entries.some(({ id }) => id === result.factId))
@@ -4742,7 +4743,7 @@ export class LogSession {
     return this.#trackAuthorityWrite((async () => {
       const catchUp = this.#authorityCursor()
       const res = await host.submitAuthorityEntry(this.logId, { entry, keys }, { catchUp })
-      if (res.ok) await this.#pullAfterAuthorityWrite(catchUp, entry, res)
+      if (res.ok) await this.#pullAfterAuthorityWrite(catchUp, { entry, keys }, res)
       return res
     })())
   }
@@ -4847,7 +4848,7 @@ export class LogSession {
         const submitted = await host.submitAuthorityEntry(this.logId, { entry: made.entry, keys: made.keys }, { catchUp, ...(first.length > 0 ? { lockboxes: first } : {}) })
         if (submitted.ok) {
           for (const chunk of rest) await this.#storeLockboxChunk(chunk)
-          if (rest.length === 0) await this.#pullAfterAuthorityWrite(catchUp, made.entry, submitted)
+          if (rest.length === 0) await this.#pullAfterAuthorityWrite(catchUp, made, submitted)
           else await this.#pullAuthority()
         }
         return submitted
@@ -6524,7 +6525,7 @@ export class LogSession {
   /** Hand entries to the service. */
   async #submitEntries(domain: string, items: readonly GivenEntry[], content?: PutContentRequest): Promise<readonly SubmitEntryResult[]> {
     const results = await this.#withHostClock(() => this.host!.submitEntries(this.logId, { domain, items, ...(content !== undefined ? { content } : {}) }))
-    for (const [i, res] of results.entries()) if (res.ok) this.#handIn(domain, res.entry.copy, items[i]!.entry)
+    for (const [i, res] of results.entries()) if (res.ok) this.#handIn(domain, res.entry.copy, items[i]!)
     return results
   }
 
@@ -9888,7 +9889,7 @@ export class LogSession {
       const { id, entry, t } = row, kept = tail?.get(id)
       const taken = kept !== undefined && this.#sameBindings(domain, kept.at, positionOf(row)) ? kept.folded : undefined
       return {
-        entry, authority, authorityPosition: t, timeMs: t, placeMs: positionOf(row),
+        entry, authority, authorityPosition: t, placeMs: positionOf(row),
         ...(options.live === true && options.shown !== undefined ? { basis: view?.version ?? -1 } : {}),
         ...(taken !== undefined ? { folded: taken } : {}),
         // What this fold of the entry uses replaces what an earlier fold of it used
@@ -11189,11 +11190,11 @@ export class LogSession {
     // entry's time, the same on every device: one written before the rotation still passes on, as the history it is
     if (at < view.startsAtMs) try { await this.#coverAuthority([], at) } catch { return 'later' }
     const registers = view.registersAt(at), label = domainLabel(this.#specOf(domain))!
-    return epoch < this.#epochAt(label, at) || epochReaderExpired(() => view.atTime(at).state, registers, label, epoch, at) ? 'refuse' : 'take'
+    return epoch < this.#lowestEpochAt(label, at) || epochReaderExpired(() => view.atTime(at).state, registers, label, epoch, at) ? 'refuse' : 'take'
   }
 
   /** The lowest epoch of a group that the log takes a write of `atMs` under. */
-  #epochAt(label: string, atMs: number): number {
+  #lowestEpochAt(label: string, atMs: number): number {
     return this.#authorityView?.registersAt(atMs).groups.get(label)?.minWriteEpoch ?? 1
   }
 
@@ -11842,7 +11843,7 @@ export class LogSession {
       domainSpecs: this.#domainSpecs,
       now: this.#now,
       getGroupKey: (...args) => this.getGroupKey(...args),
-      lowestEpochAt: (...args) => this.#epochAt(...args),
+      lowestEpochAt: (...args) => this.#lowestEpochAt(...args),
       get authorityView() { return session.#authorityView },
       authorityAllowsMe: (...args) => this.#authorityAllowsMe(...args),
       guestCredentialNotes: spec => this.#guestCredentialNotes(spec),

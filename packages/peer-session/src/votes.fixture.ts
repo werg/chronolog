@@ -1,7 +1,7 @@
-import { bytesToHex, hexToBytes, principalIdSync, principalOf } from '@chronolog/canonical'
-import { readVote, voteParts, type Vote } from '@chronolog/kernel'
+import { bytesToHex, hexToBytes, KEY_SCHEME, principalIdSync, principalOf } from '@chronolog/canonical'
+import { readVote, voteParts, type LogEntry, type Vote } from '@chronolog/kernel'
 import { AUTHORITY_DOMAIN, signHostRequest, type SignedHostRequest } from './datalog-authority.js'
-import { votesDomain, type LogEntry } from './entry-log.js'
+import { votesDomain } from './entry-log.js'
 import { signVote } from './own-votes.js'
 import { voteOf } from './vote-book.js'
 import type { LogSession } from './log-session.js'
@@ -31,7 +31,7 @@ export const votesFor = async (session: LogSession, domain: string) =>
 export async function signedVote({ publicKey, signingSeed }: Voter, { logId, domain, at, after = null, list = [], ...vote }: Partial<Omit<Vote, 'list'>> & { readonly logId: string; readonly domain: string; readonly at: number; readonly after?: string | null | undefined; readonly list?: readonly (readonly [string, number | null])[] }): Promise<GivenEntry & { readonly id: string; readonly at: number }> {
   const head = { log: hexToBytes(logId), domain: votesDomain(domain), by: principalIdSync(publicKey), at }
   const { id, entry } = await signVote({ publicKey, signingSeed }, head, [['after', after === null ? null : hexToBytes(after)], ...voteParts({ ...vote, list: list.map(([copy, at]) => ({ copy: hexToBytes(copy), at })) })])
-  return { id: bytesToHex(id), at, entry, key: publicKey }
+  return { id: bytesToHex(id), at, entry, keys: [[KEY_SCHEME, publicKey]] }
 }
 /** A checkpoint with this root, said by `signer` alone, on its way to the service `to`: right in form, whoever signs and whatever the log holds. */
 export async function rootSaidBy(signer: Voter, to: string, { logId, domain, throughMs, root, now = throughMs, bundle }: { readonly logId: string; readonly domain: string; readonly throughMs: number; readonly root: string; readonly now?: number; readonly bundle?: LogCheckpoint['bundle'] }): Promise<SignedHostRequest<PublishedCheckpoint>> {

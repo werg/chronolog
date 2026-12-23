@@ -3,7 +3,7 @@ import type { FoldScratch, VerificationPolicy, VerifySetting } from './log-sessi
 import { hexToBytes, sha256Sync, utf8 } from '@chronolog/canonical'
 import { commandRequestKey } from '@chronolog/protocol'
 import { FoldInterruptedError, type DomainFoldEngine, type FoldedFact, type PendingStep } from '@chronolog/kernel'
-import type { AuthorityOracle, CommandOutcomeRecord, EntryDraft, EntryStatement, FoldRow, LogEntry } from '@chronolog/kernel'
+import type { AuthorityOracle, CommandOutcomeRecord, EntryDraft, EntryStatement, FactLabel, FoldRow, LogEntry } from '@chronolog/kernel'
 import type { GuestEntry } from './datalog-authority.js'
 import type { LogAuthorityView } from './log-authority-view.js'
 import type {

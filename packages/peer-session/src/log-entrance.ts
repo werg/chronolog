@@ -14,8 +14,7 @@ import { openRecoveryShare, rebuildRecoveryKeyring, recoveryMatchCode, sealRecov
 import { isGenesisOf } from './genesis-parts.js'
 import type { GroupLockbox, LogPrincipalIdentity } from './log-session-identity.js'
 import type { NewSeatSecret } from './seat-secrets.js'
-import type { AuthorityFactResult, DomainLogGenesis } from './log-session-types.js'
-import type { GivenEntry } from './log-keys.js'
+import type { AuthorityFactResult, DomainLogGenesis, GivenEntry } from './log-session-types.js'
 import type { LogServiceApi } from './log-service-runtime.js'
 
 /** How a device not yet a member joins a log. */

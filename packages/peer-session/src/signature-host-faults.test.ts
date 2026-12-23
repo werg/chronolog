@@ -53,9 +53,9 @@ describe('a signature that this device could not check', () => {
     const entry = written(me, { logId: genesis.logId, domain: AUTHORITY_DOMAIN, at: now, says: [{ relation: 'admit', value: {} }] })
     const signed: SignedClaim = { payload: { format: CLAIM_FORMAT, kind: 'audit', outputRef: `cas:sha256-${'ab'.repeat(32)}`, verdict: 'approved' }, signer: me.publicKeyHex, signature: '00'.repeat(3309) }
     const askers: [string, () => unknown, unknown][] = [
-      ['entry', () => entryHolds(vote, me.publicKey), true],
+      ['entry', () => entryHolds(vote, () => me.publicKey), true],
       ['request', () => verifyHostRequestSignature(request), true],
-      ['entry', () => checkedEntry(genesis, genesisRecordOf(genesis, AUTHORITY_DOMAIN)!, entry.entry, entry.keys) !== null, true],
+      ['entry', () => checkedEntry(genesis, genesisRecordOf(genesis, AUTHORITY_DOMAIN)!, entry.entry, keysById(entry.keys)) !== null, true],
       ['claim', () => verifyClaim(signed), false],
     ]
     for (const [name, ask, answer] of askers) {

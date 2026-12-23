@@ -3,6 +3,7 @@ import type { DomainProgram } from '@chronolog/kernel'
 import { AUTHORITY_DOMAIN, admitAs } from './datalog-authority.js'
 import { anchorBinding, finalityBinding } from './domain-records.js'
 import { notaryPolicy, type SettlementPolicy } from './log-anchors.js'
+import { give } from './entries.fixture.js'
 import { reconcilePeerSessions } from './log-peer-facts.js'
 import { buildLogGenesis, createLogIdentity, LogSession } from './log-session.js'
 import { orderingKeyOf } from './ordering-key.fixture.js'
@@ -22,7 +23,7 @@ interface Keys { readonly orderer: string; readonly owner: string; readonly seco
 export async function orderedLog(authority: (keys: Keys) => SettlementPolicy) {
   const clock = { t: 1_000_000 }
   const [owner, writer, orderer, next, second] = [createLogIdentity(), createLogIdentity(), createLogIdentity(), createLogIdentity(), createLogIdentity()]
-  const { genesis, facts } = buildLogGenesis({
+  const { genesis, entries: facts } = buildLogGenesis({
     creator: owner, creatorAccountId: 'owner', signers: withPasskey(owner), createdAtMs: clock.t, finality: authority({ orderer: orderer.publicKeyHex, owner: owner.publicKeyHex, second: second.publicKeyHex }),
     domains: [{ domain: 'notes', isDefaultDomain: true, topics: ['list'], finality: sequencerPolicy(orderingKeyOf(orderer).publicKeyHex, BATCHES) }],
     initialAuthority: [writer, orderer, next, second].flatMap(i => admitAs(i.publicKeyHex, 'writer')),
@@ -35,7 +36,7 @@ export async function orderedLog(authority: (keys: Keys) => SettlementPolicy) {
   /** A device that comes back to its own store. */
   const reopen = (...of: Parameters<typeof settings>) => LogSession.open(settings(...of))
   const [a, w, q, n, s2] = [open(owner), open(writer), open(orderer), open(next), open(second)]
-  await a.ingestPeerFacts(AUTHORITY_DOMAIN, facts)
+  await give(a, AUTHORITY_DOMAIN, facts)
   const write = async (s: LogSession, text: string) => (await s.authorCommand({ domain: 'notes', topic: 'list', command: 'add', input: text })).factId
   clock.t += 10
   const gossip = async (...on: LogSession[]) => { for (const [i, x] of on.entries()) for (const y of on.slice(i + 1)) await reconcilePeerSessions(x, y) }

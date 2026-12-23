@@ -118,7 +118,7 @@ export function keysById(keys: readonly WholeKey[]): KeyOf {
 }
 
 /** Whether they hold with `keys`: each has to be the whole key of whom the entry names. */
-export const entryHolds = (outer: OuterEntry, keys: readonly WholeKey[]): boolean => hold(outerChecks(outer, keysById(keys)))
+export const entryHolds = (outer: OuterEntry, keyOf: KeyOf): boolean => hold(outerChecks(outer, keyOf))
 
 /** What an entry of a private domain says, opened. */
 export interface InnerEntry {

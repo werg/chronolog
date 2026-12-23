@@ -864,7 +864,7 @@ export class DomainFoldEngine {
   }
 
   /** Whether commands to `topic` count only with their author's approval, as far as this engine's bindings say. */
-  approves(topic: string): boolean { return this.#batches.get(this.#programAt(topic) ?? '')?.approves === true }
+  approves(topic: string): boolean { return this.#batches.get(this.programAt(topic) ?? '')?.approves === true }
 
   /** The topics of batch programs, in order, each with its state. Merges what was added first (`mergeAdds`). */
   async batchTopics(): Promise<(readonly [string, TopicTree])[]> {

@@ -241,12 +241,13 @@ export async function fetchFamilyFacts(session: LogSessionForeignAccess,
   for (let pages = 0; pages < 10_000; pages++) {
     const page = await session.host.pullAfter(session.logId, domain, cursor, { votesAfter })
     checkPullProgress(page, cursor, votesAfter)
+    const keyOf = keysById(page.keys)
     for (const e of page.entries) {
       // The log took it back, or a checkpoint stands for it
       if (e.entry === undefined || e.at > base.throughMs) continue
-      const checked = checkedEntry(genesis, spec, e.entry, page.keys)
+      const checked = checkedEntry(genesis, spec, e.entry, keyOf)
       if (checked?.entry == null) throw new Error('FAMILY_HISTORY_INVALID')
-      const listed = familyListing(checked.entry, e.entry, keysById(page.keys))
+      const listed = familyListing(checked.entry, e.entry, keyOf)
       if (listed === null) continue
       if (after && compareAuthored({ t: listed.authorTimeMs, id: listed.factId }, { t: after.authorTimeMs, id: after.factId }) <= 0) continue
       behind.push(listed)
@@ -311,7 +312,7 @@ export async function importFamilyFacts(session: LogSessionForeignAccess,
     const refuse = (code: string, reason: string) => results.push({ factId, ok: false, code, reason })
     if (entry.family !== root) refuse('FAMILY_IMPORT_TARGET', 'the entry does not name this log\'s fork family')
     else if (entry.wrong !== null || entry.commands.length === 0 || entry.says.length > 0) refuse('FAMILY_IMPORT_PARTS', 'only entries with commands are taken over')
-    else if (!entryHolds({ entry: signed, id, copy: id }, one.keys)) refuse('INVALID_SIGNATURE', 'the entry\'s signature does not hold')
+    else if (!entryHolds({ entry: signed, id, copy: id }, keysById(one.keys))) refuse('INVALID_SIGNATURE', 'the entry\'s signature does not hold')
     else if (known?.has(factId) || session.importedHere(domain, factId)) results.push({ factId, ok: true, known: true })
     else if (t < genesis.createdAtMs) refuse('BEFORE_GENESIS', `BEFORE_GENESIS: written at ${t}, before the log was created at ${genesis.createdAtMs}`)
     else {

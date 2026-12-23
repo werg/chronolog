@@ -150,7 +150,7 @@ export async function verifyLogHistory(
     for (const e of entries) {
       const at = `${domain}@${e.copy}`
       if (e.entry === undefined) throw historyFailure('entries', `${at}: the entry has no body`)
-      const checked = checkedEntry(genesis, spec, e.entry, keys)
+      const checked = checkedEntry(genesis, spec, e.entry, keyOf)
       if (seen.has(at) || checked === null || checked.row.copy !== e.copy) throw historyFailure('entries',at)
       seen.add(at)
       const entry = await read(checked, at), { row, outer: { entry: { head } } } = checked
@@ -170,13 +170,13 @@ export async function verifyLogHistory(
     if (f === null || typeof f !== 'object' || typeof f.domain !== 'string' || !(f.entry instanceof Uint8Array)) throw historyFailure('format', 'a named entry is not a domain and an entry')
     const { domain } = f, record = genesis.domains.find(d => d.domain === domain)
     // One shown in clear out of a private domain stood inside another: its author hid
-    const checked = record === undefined ? null : checkedEntry(genesis, record, f.entry, keys) ?? checkedEntry(genesis, { ...record, privacy: { ...record.privacy, content: 'public' } }, f.entry, keys)
+    const checked = record === undefined ? null : checkedEntry(genesis, record, f.entry, keyOf) ?? checkedEntry(genesis, { ...record, privacy: { ...record.privacy, content: 'public' } }, f.entry, keyOf)
     const entry = checked === null ? null : await read(checked, domain, f.contents).catch(() => null)
     if (entry === null) throw historyFailure('fact', `a named entry of ${domain} is not one its author signed for this log`)
     facts.push({ factId: entry.id, domain, entry, author: entry.by, authorTimeMs: entry.head.at, operationId: entry.request!.id, settlement: byId.get(`${domain}@${entry.id}`) ?? null })
   }
 
-  const votes = (isList(h.votes) ? h.votes : []).flatMap(vote => givenVote(genesis, vote, keys) ?? [])
+  const votes = (isList(h.votes) ? h.votes : []).flatMap(vote => givenVote(genesis, vote, keyOf) ?? [])
   return {
     logId,
     genesis,
@@ -187,12 +187,12 @@ export async function verifyLogHistory(
 }
 
 /** The row of a vote, or null for anything else. */
-function givenVote(genesis: DomainLogGenesis, entry: Uint8Array, keys: KeyOf): StoredLogEntry | null {
+function givenVote(genesis: DomainLogGenesis, entry: Uint8Array, keyOf: KeyOf): StoredLogEntry | null {
   try {
     const { domain } = decodeAnyEntry(entry).head, record = votedOn(domain) === null ? undefined : genesisRecordOf(genesis, domain)
     if (record === undefined) return null
     const { row, outer } = entryRow(genesis.logId, record, entry)
-    return entryHolds(outer, keys) ? row : null
+    return entryHolds(outer, keyOf) ? row : null
   } catch (err) {
     throwHostFault(err)
     return null

@@ -1,6 +1,6 @@
 import type { LogCheckpoint, PullAfterResponse, StoredLogEntry, TransferredCasNode } from './log-session-types.js'
 import type { DomainFoldEngine } from '@chronolog/kernel'
-import type { EntryLogs, TakenEntries } from './entry-log.js'
+import { entryRow, type EntryLogs, type TakenEntries } from './entry-log.js'
 import type { WholeKey } from './log-keys.js'
 import { factsNamedIn, AUTHORITY_DOMAIN, type SignedHostRequest } from './datalog-authority.js'
 import type { LogAuthorityView } from './log-authority-view.js'
@@ -101,7 +101,7 @@ export async function foldWithoutWithdrawn(session: LogSessionAuthorityAccess): 
  */
 function repairServiceVotes(session: LogSessionAuthorityAccess, response: BootResponse): void {
   for (const [domain, { more }] of Object.entries(response.firstPages)) {
-    if (!more) session.repairServiceVotes(domain, new Set((response.votes[domain] ?? []).map(v => v.factId)))
+    if (!more) session.repairServiceVotes(domain, new Set((response.votes[domain] ?? []).map(v => v.copy)))
   }
 }
 
@@ -240,7 +240,7 @@ export async function selfAdmit(session: LogSessionAuthorityAccess, how: LogJoin
   if (genesis === null) return { unwrappedLockboxCount: 0 }
   session.takeGenesis(genesis)
   session.ensureAuthorityView(genesis)
-  await session.ingestEntries(AUTHORITY_DOMAIN, [{ entry: entry.entry }], entry.keys)
+  await session.ingestEntries(AUTHORITY_DOMAIN, [entryRow(genesis.logId, genesisRecordOf(genesis, AUTHORITY_DOMAIN)!, entry.entry).row], entry.keys)
   await session.pullAuthority()
   for (const lb of lockboxes) await session.openLockbox(lb, lb.group, lb.epoch)
   return { unwrappedLockboxCount: lockboxes.length }

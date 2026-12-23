@@ -1,5 +1,6 @@
 /** What whoever binds or asks a batch program (docs/BATCH_PROGRAMS.md) writes. What runs one is in batch-binding.ts, which only a log with such a binding loads. */
 import { bytesToHex } from '@chronolog/canonical'
+import type { FactLabel } from '@chronolog/kernel'
 import type { BatchLimits } from '@chronolog/materializer/batch-program'
 import { putBlobDag, type CasNode, type ContentAddressedStore } from '@chronolog/records'
 import type { BatchBinding } from './batch-binding.js'

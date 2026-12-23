@@ -33,7 +33,7 @@ import { readStatement } from './authority-relations.js'
 import { contentOf } from './log-programs.js'
 import { commandTopics } from './log-session-derivations.js'
 import { GENESIS_POSITION } from './domain-records.js'
-import { entryHolds, entryRow, keysById, outerEntry, signerKeys, signersOf, votedOn, votesDomain, votesRecord, type OuterEntry } from './entry-log.js'
+import { entryHolds, entryRow, keysById, outerEntry, signerKeys, signersOf as signersIn, votedOn, votesDomain, votesRecord, type OuterEntry } from './entry-log.js'
 import { LISTED_AT_ONCE, signVote, type OwnVote } from './own-votes.js'
 import { domainFinalityAt, registryAt } from './datalog-authority.js'
 import { inCircle } from './circles.js'
@@ -1252,13 +1252,14 @@ export class LogService {
    * A key that was removed gets the rights' entries since `sinceMs` up to its removal. It was entitled to those, and with them its
    * device sees for itself that it was removed.
    */
-  standing(logId: string, request: SignedHostRequest<{ readonly sinceMs?: number }>): Promise<LogStanding & { readonly nowMs: number; readonly removal: readonly StoredLogEntry[] }> {
+  standing(logId: string, request: SignedHostRequest<{ readonly sinceMs?: number }>): Promise<LogStanding & { readonly nowMs: number; readonly removal: readonly StoredLogEntry[]; readonly keys: readonly WholeKey[] }> {
     return this.#run(async () => {
       const log = await this.#getLog(logId)
       const checked = await this.#checkRequest(log, request, 'standing', null)
       if (!checked.ok) throw new Error(checked.reason)
       const standing = this.#standingOf(log, checked.signerHex)
-      return { ...standing, nowMs: this.#now(), removal: standing.removed && !standing.reads ? await this.#removalOf(log, checked.signerHex, request.body.sinceMs ?? 0) : [] }
+      const removal = standing.removed && !standing.reads ? await this.#removalOf(log, checked.signerHex, request.body.sinceMs ?? 0) : []
+      return { ...standing, nowMs: this.#now(), removal, keys: await this.#signerKeys(logId, removal) }
     })
   }
 
@@ -1276,7 +1277,7 @@ export class LogService {
     const genesis = authorityGenesisOf(log.genesis), before = at === 0 ? AuthorityRegisters.initial(genesis) : registers[at - 1]!, removedAtMs = times[at]!
     if (!capable(genesis, before, principalHex, 'read', PAGE, removedAtMs)) return []
     return (await this.#scan(EntryKeys.entries(log.genesis.logId, AUTHORITY_DOMAIN))).map(e => decodeRecord<StoredLogEntry>(e.value))
-      .filter(e => e.authorTime >= sinceMs && e.authorTime <= removedAtMs).sort((a, b) => a.authorTime - b.authorTime).slice(0, PULL_PAGE_ENTRIES)
+      .filter(e => e.at >= sinceMs && e.at <= removedAtMs).sort((a, b) => a.at - b.at).slice(0, PULL_PAGE_ENTRIES)
   }
 
   // --- Authority ---
@@ -1569,7 +1570,7 @@ export class LogService {
 
   /** The whole keys of those who signed `rows`, each once: whoever gets them can check them at once. */
   async #signerKeys(logId: string, rows: readonly StoredLogEntry[]): Promise<WholeKey[]> {
-    const ids = signersOf(rows.flatMap(({ entry }) => entry ?? [])).map(id => bytesToHex(id) as PrincipalId)
+    const ids = signersIn(rows.flatMap(({ entry }) => entry ?? [])).map(id => bytesToHex(id) as PrincipalId)
     const missing = ids.filter(id => !this.#keysById.has(id))
     const found = missing.length === 0 ? [] : await this.#getMany<WholeKey>(missing.map(id => LogStoreKeys.key(logId, id)))
     const read = new Map(missing.map((id, i) => [id, found[i] ?? null]))
@@ -2229,10 +2230,10 @@ export class LogService {
   }
 
   /** What somebody gave, read and found to belong in `spec`'s domain; nothing of it is checked yet but its form. `holds`: whether its signatures do. */
-  #readGiven(log: HostLogState, spec: DomainRecord, given: GivenEntry): { readonly ok: false; readonly code: 'ENTRY_INVALID'; readonly reason: string } | ReadEntry {
+  #readGiven({ genesis: { logId } }: Pick<HostLogState, 'genesis'>, spec: DomainRecord, given: GivenEntry): { readonly ok: false; readonly code: 'ENTRY_INVALID'; readonly reason: string } | ReadEntry {
     try {
-      const { row, outer } = entryRow(log.genesis.logId, spec, given.entry), said = 'sealing' in outer.entry ? null : readEntry(outer.entry, outer)
-      return { row, outer, said, keys: signerKeys([given.entry], keysById(given.keys)), holds: () => entryHolds(outer, given.keys) }
+      const { row, outer } = entryRow(logId, spec, given.entry), keyOf = keysById(given.keys), said = 'sealing' in outer.entry ? null : readEntry(outer.entry, outer)
+      return { row, outer, said, keys: signerKeys([given.entry], keyOf), holds: () => entryHolds(outer, keyOf) }
     } catch (err) { throwHostFault(err); return { ok: false, code: 'ENTRY_INVALID', reason: errorMessage(err) } }
   }
 
@@ -2401,7 +2402,7 @@ export class LogService {
   async #tells(log: HostLogState, on: string | null, given: GivenEntry): Promise<boolean> {
     if (isOpen(log.genesis)) return true
     let outer: OuterEntry
-    try { outer = outerEntry(given.entry); if (!entryHolds(outer, given.keys)) return false } catch (err) { throwHostFault(err); return false }
+    try { outer = outerEntry(given.entry); if (!entryHolds(outer, keysById(given.keys))) return false } catch (err) { throwHostFault(err); return false }
     const { head } = outer.entry, by = bytesToHex(head.by) as PrincipalId
     if (head.at === null && 'sealing' in outer.entry) {
       const { group, epoch } = outer.entry.sealing, key = keysById(given.keys)(head.by), listed = log.authority.groups.get(bytesToHex(group))?.pseudonyms.get(epoch)
@@ -2650,7 +2651,7 @@ export class LogService {
     )
     const have = haveOf(options?.have), rest = (rows: readonly StoredLogEntry[]) => have.size === 0 ? rows : rows.map(row => have.has(row.copy) ? withoutBytes(row) : row)
     const entries = rest(page.entries), votesLeft = rest(votes.entries)
-    const keys = await this.#signerKeys(logId, [...entries, ...votesLeft])
+    const keys = await this.#signerKeys(log.genesis.logId, [...entries, ...votesLeft])
     return { entries, votes: votesLeft, keys, more: page.more || votes.more, next: page.next, nextVotes: votes.next }
   }
 
@@ -3448,7 +3449,7 @@ export class LogService {
       }
       for (const entry of entries as readonly StoredLogEntry[]) {
         // Of one whose content the log took back there is the place alone
-        const checked = entry?.entry instanceof Uint8Array ? checkedEntry(staged.genesis, spec, entry.entry, page.keys) : null
+        const checked = entry?.entry instanceof Uint8Array ? checkedEntry(staged.genesis, spec, entry.entry, keyOf) : null
         if (entry?.domain !== page.domain || (entry.entry === undefined ? !isStub(spec, entry) : checked === null)) throw new Error('RESTORE_ENTRY_INVALID')
         const row = checked?.row ?? { domain: entry.domain, label: entry.label, id: entry.id, copy: entry.copy, at: entry.at, ...(entry.pruned === true ? { pruned: true as const } : {}) }
         if (await this.#storedCopy(logId, page.domain, row.copy)) continue

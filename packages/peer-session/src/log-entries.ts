@@ -1,7 +1,6 @@
 import { throwHostFault } from '@chronolog/canonical'
 import { readEntry, type LogEntry } from '@chronolog/kernel'
-import { entryHolds, entryRow, type OuterEntry } from './entry-log.js'
-import type { WholeKey } from './log-keys.js'
+import { entryHolds, entryRow, type KeyOf, type OuterEntry } from './entry-log.js'
 import { AuthorityFoldSession, AuthorityRegisters, applyAuthorityEntry } from './datalog-authority.js'
 import type { ReferenceResult } from '@chronolog/datalog'
 import { authorityGenesisOf, familyAdmission } from './log-session-genesis.js'
@@ -64,9 +63,9 @@ export function evaluateLogAuthority(genesis: DomainLogGenesis, entries: readonl
 export interface CheckedEntry { readonly row: StoredLogEntry; readonly outer: OuterEntry; /** What it says, where it is in clear. */ readonly entry: LogEntry | null }
 
 /** `bytes` as an entry of `spec`'s domain on this log, whoever sent them; null where they are none, or not signed by those they name. */
-export function checkedEntry(genesis: DomainLogGenesis, spec: DomainRecord, bytes: Uint8Array, keys: readonly WholeKey[]): CheckedEntry | null {
+export function checkedEntry(genesis: DomainLogGenesis, spec: DomainRecord, bytes: Uint8Array, keyOf: KeyOf): CheckedEntry | null {
   try {
     const { row, outer } = entryRow(genesis.logId, spec, bytes), entry = 'sealing' in outer.entry ? null : readEntry(outer.entry, outer)
-    return (entry !== null && familyAdmission(entry, genesis) !== null) || !entryHolds(outer, keys) ? null : { row, outer, entry }
+    return (entry !== null && familyAdmission(entry, genesis) !== null) || !entryHolds(outer, keyOf) ? null : { row, outer, entry }
   } catch (err) { throwHostFault(err); return null }
 }

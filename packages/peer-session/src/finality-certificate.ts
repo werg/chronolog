@@ -40,7 +40,7 @@
  * batches below it, so a new committee stands only on what the one before it certified. A domain that
  * changed lanes is not covered (`FINALITY_CERTIFICATE_UNSUPPORTED:lane`).
  */
-import { bytesToHex, concatBytes, hexToBytes, sha256Sync } from '@chronolog/canonical'
+import { bytesToHex, concatBytes, hexToBytes, sha256Sync, type PrincipalId } from '@chronolog/canonical'
 import { decodeAnyEntry, decodeKernelCbor, encodeKernelCbor, entryId, entryRoot, readEntry, type LogEntry } from '@chronolog/kernel'
 import { decodeWholeEntry, encodeWholeEntry, type WholeEntry } from './entry-log.js'
 import { buildProllyTree, prollyTreeRoot, rangeProllyEntries, type ProllyEntry } from '@chronolog/prolly'
@@ -387,7 +387,7 @@ function voteIn(item: OpenedEntry, logId: string, domain: string, voters: Readon
   try {
     const opened = readOpened(logId, votesDomain(domain), item)
     if (!voters.has(bytesToHex(opened.entry.head.by) as PrincipalId)) return null
-    vote = entryHolds(opened, item.key) ? voteOf({ id: opened.id, head: opened.entry.head, parts: opened.entry.parts }) : null
+    vote = entryHolds(opened, () => item.key) ? voteOf({ id: opened.id, head: opened.entry.head, parts: opened.entry.parts }) : null
   } catch { vote = null }
   if (vote === null) return fail('evidence-vote')
   CHECKED.set(item, vote)

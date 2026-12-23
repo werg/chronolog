@@ -11,6 +11,7 @@ import { bindingProgramHash, earlierBindings, type AuthorityAssertion, type Bind
 import type { StateKey, StateNode, StateRef } from './domain-tree.js'
 import { DEFAULT_INTERPRETER } from './program-registry.js'
 import type { LogProgram, ModulePrograms } from './log-programs.js'
+import type { LogRows } from './log-rows.js'
 import { openBody, sealedEpoch } from './log-sealed-content.js'
 import type { DomainStates } from './log-session-states.js'
 import type { BatchBindRefused, BatchFinalState, BatchPayloadBound, FinalCut, LogSessionSnapshot } from './log-session-types.js'
