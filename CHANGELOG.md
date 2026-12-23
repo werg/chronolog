@@ -8,11 +8,15 @@ upgrading **On-Log** pinned standard modules / deterministic-core versions.
 
 ### Outer shell
 
+- **The key that orders a domain signs nothing else.** Breaking for a domain on the `settled-sequence` lane. `LogSession` and `LogApplicationSession.open` take an `orderingKey` beside `identity`: it signs the batches or committee votes, `identity` everything else. Until now it was the device's own key, so whoever stole it could also write as that device. A sequence policy that names a device of the log, a key with a role, a trusted issuer or a signer of anchor statements is refused (`ORDERING_KEY_IN_USE`), and so is letting in a key that orders or has ordered. `joinCommittee` needs a session with an `orderingKey` (`ORDERING_KEY_MISSING`). `LogSession.certifies` is gone. See [the key that orders](docs/SOVEREIGN_DOMAINS.md#the-key-that-orders).
+
 - **One protocol number for everything.** Breaking. `CHRONOLOG_PROTOCOL` (4) names what two builds have to agree on: requests, links between devices, the messages between a tab and its Worker, and both stores. A build speaks and reads its own number only and refuses everything else with an error that begins with `PROTOCOL_MISMATCH`. It replaces `CHRONOLOG_PROTOCOL_VERSIONS` and `PEER_FACT_PROTOCOL_VERSION`.
   - *Requests* carry `?protocol=4`. A service answers any other with 409 before it reads the request. A signal stream is accepted and closed with 4009 (`PROTOCOL_MISMATCH_CLOSE`), since a browser shows a page no reason for a refused one.
   - *A session* says so in `status.syncError`, opens no stream to that service again, and goes on by itself once a sync goes through.
   - *A host with its own router or cache* must keep the `protocol` parameter as part of the address.
   - *Stores* carry the number too, so a tab that is still open on another build never writes into this one's. `LOG_STORE_LAYOUT_UNSUPPORTED` is gone, this check covers it.
+
+- **The form of a signed entry for 0.4.0, with vectors.** `docs/ENTRY_FORMAT.md` describes it, `packages/kernel/src/entry.ts` computes its hashes, ids, seals and bytes, `vote.ts` reads what a vote says, and `packages/kernel/vectors/entry-v2.json` has vectors for other implementations. No log writes or reads it yet, so nothing changes for an application.
 
 - **Forms of earlier versions, and what only they needed, are gone.** Breaking.
   - *Standard programs:* `chronolog/groups`, `chronolog/keybox`, `chronolog/observations`, `chronolog/exports` and `chronolog/retention`, and `sealRecipientsPolicy` and `groupBoxPolicy` of `chronolog/rls`. A log's key groups are part of its authority, as before; observations of a page don't need the program.
@@ -71,7 +75,9 @@ upgrading **On-Log** pinned standard modules / deterministic-core versions.
 
 - **A withdrawn write no longer holds up finality.** Signers who disagreed about a write for good kept their domain from becoming final, also after an administrator had withdrawn it. Now it counts for nothing once the withdrawal is final, on devices that hold it and on those that don't.
 
-- **Any text a program makes is recorded, the same way in state, results and keys.** Half of an emoji (`title.slice(0, 80)` can leave one) becomes U+FFFD. A state could hold one until now, and then its domain had no checkpoints (`CHECKPOINT_STATE_TEXT`, which is gone). U+FEFF at the start of a text stays, in a write's input too, so a file that begins with a byte order mark keeps it. An object whose only key is `$f64` is stored like any other. Two keys of one object that become the same text refuse the write with `vm:invalid_output`. `@chronolog/kernel` no longer exports `mapText`, `withoutByteOrderMark` and `unrecordableAt`.
+- **A log can import any exported view.** `importExportedView` failed with `EXPORT_VIEW_NOT_ENUMERABLE` for a view whose keys are hashed, which is the default. `readExportedView` with `limit: 0` gives the newest cut of any view without its entries.
+
+- **Any text a program makes is recorded, the same way in state, results and keys.** Half of an emoji (`title.slice(0, 80)` can leave one) becomes U+FFFD. A state could hold one until now, and then its domain had no checkpoints (`CHECKPOINT_STATE_TEXT`, which is gone). U+FEFF at the start of a text stays, in a write's input and in what a process prints too, so a file that begins with a byte order mark keeps it. An object whose only key is `$f64` is stored like any other. Two keys of one object that become the same text refuse the write with `vm:invalid_output`. `@chronolog/kernel` no longer exports `mapText`, `withoutByteOrderMark` and `unrecordableAt`.
 
 - **A signer's statement can be checked without its list.** Breaking. A statement signs the root and length of its list, not up to 4,096 ids. With `anchorHeader` whoever holds no entries checks the signature, and `proveAnchorCover`/`anchorCoverAt` show one listed entry in about 0.5 KB. Before, both took the whole list, about 170 KB. A runtime that compiles no WebAssembly itself (Cloudflare Workers) imports `/state-tree.wasm` and calls `installStateTree` once, as with `installMLDSA65Module`.
 

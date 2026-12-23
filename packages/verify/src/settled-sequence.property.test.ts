@@ -47,16 +47,16 @@ describe('a sequenced domain over a faulty network', () => {
     clusters.push(cluster)
     const { rng } = cluster
     const service = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore(), now: () => cluster.virtualTimeMs })
-    const owner = createLogIdentity(), sequencer = createLogIdentity(), writers = [createLogIdentity(), createLogIdentity()]
+    const owner = createLogIdentity(), sequencer = createLogIdentity(), orderingKey = createLogIdentity(), writers = [createLogIdentity(), createLogIdentity()]
     const genesis = await createLog(service, {
       creator: owner, creatorAccountId: 'acct:owner', createdAtMs: cluster.virtualTimeMs,
       finality: { signers: { roles: ['owner'] }, slackMs: 200, intervalMs: 0 },
-      domains: [{ domain: 'app', isDefaultDomain: true, topics: ['list'], finality: sequencerPolicy(sequencer.publicKeyHex, { windowMs: WINDOW, intervalMs: 100 }) }],
+      domains: [{ domain: 'app', isDefaultDomain: true, topics: ['list'], finality: sequencerPolicy(orderingKey.publicKeyHex, { windowMs: WINDOW, intervalMs: 100 }) }],
     })
     for (const w of [...writers, sequencer]) await admitPrincipal(service, genesis.logId, { admitter: owner, principalHex: w.publicKeyHex, role: 'writer' })
     const base = { host: service, genesis, programs: [LIST], initialBindings: [{ domain: 'app', topic: 'list', programHash: LIST.hash, initialState: [] }] }
     const ids = ['owner', 'sequencer', 'w0', 'w1']
-    for (const [i, identity] of [owner, sequencer, ...writers].entries()) await cluster.addPeer({ ...base, id: ids[i]!, identity })
+    for (const [i, identity] of [owner, sequencer, ...writers].entries()) await cluster.addPeer({ ...base, id: ids[i]!, identity, ...(identity === sequencer ? { orderingKey } : {}) })
     for (const p of cluster.peers.values()) await p.session.syncWithHost()
     cluster.setOnline(false)
 

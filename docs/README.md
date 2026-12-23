@@ -29,6 +29,7 @@
 - [Packages and the content store](PACKAGES_AND_DERIVATIONS.md): the content-addressed storage formats, reducer packages and their dependencies, cross-log mounts, content mirrors and the package registry.
 - [Lazy replicas](LAZY_REPLICAS.md): a replica pays only for what its user observes or acts on: demand leases, verification policy, cost counters and the audit of eager work.
 - [Post-quantum cryptography](POST_QUANTUM_CRYPTOGRAPHY.md): the signature and encryption schemes, the threat assessment and the remaining deployment work.
+- [The signed entry](ENTRY_FORMAT.md): the one signed form planned for 0.4.0, its hashes, id, seal and vectors. No log uses it yet.
 - [Post-quantum signing at scale](PQC_AT_SCALE.md): measured ML-DSA-65 costs, what a page signs, and what keeps signing cheap for pages of tens of members.
 - [Performance](PERFORMANCE.md): the sync protocol, the cost of replay, and the benchmark harness. Its measurements predate the post-quantum cutover.
 - [Verification architecture](VERIFICATION.md): how Chronolog and its applications are checked, from model checking and property tests to machine-checked proofs.

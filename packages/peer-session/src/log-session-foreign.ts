@@ -83,7 +83,7 @@ async function racing<T>(publish: () => Promise<T>): Promise<T> {
 /** The signers of `viewName` its latest cut names (before the first cut: the log's creator), and that cut's domain. */
 async function signersHeld(session: LogSessionForeignAccess, viewName: string): Promise<{ readonly held: QuorumState; readonly domain: string | null }> {
   const genesis = await session.logGenesis()
-  const latest = await session.host!.readExportedView(session.logId, viewName, { limit: 1 }).catch((err: unknown) => {
+  const latest = await session.host!.readExportedView(session.logId, viewName, { limit: 0 }).catch((err: unknown) => {
     if (/EXPORT_VIEW_NOT_FOUND/u.test(String(err))) return null
     throw err
   })
@@ -169,9 +169,9 @@ export async function importExportedView(session: LogSessionForeignAccess, param
     })
   } catch (err) {
     // Not a delegation view: imported as an ordinary one, unless a delegation gives roles through it
-    if (registers?.delegations.has(params.alias) === true || !/DELEGATION_VIEW_INVALID|AUTHORITY_MALFORMED/u.test(String(err))) throw err
+    if (registers?.delegations.has(params.alias) === true || !/DELEGATION_VIEW_INVALID|EXPORT_VIEW_NOT_ENUMERABLE|AUTHORITY_MALFORMED/u.test(String(err))) throw err
   }
-  const cut = delegation?.cut ?? (await params.sourceHost.readExportedView(sourceLogId, viewName, { ...(params.cutTimeMs !== undefined ? { cutTimeMs: params.cutTimeMs } : {}), limit: 1 }))
+  const cut = delegation?.cut ?? (await params.sourceHost.readExportedView(sourceLogId, viewName, { ...(params.cutTimeMs !== undefined ? { cutTimeMs: params.cutTimeMs } : {}), limit: 0 }))
   let sourceGenesis: DomainLogGenesis | undefined
   if (!relay) {
     sourceGenesis = await params.sourceHost.genesisOf(sourceLogId)

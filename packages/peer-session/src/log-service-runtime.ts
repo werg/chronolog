@@ -3232,7 +3232,7 @@ export class LogService {
    * A page of an `order-keyed` exported view at a cut (the latest by default, or `cutTimeMs`), with
    * the statement settling it: its entries in key order after `after`, or with `since` only those
    * that changed since the cut at that height (O(changed) to find). What a target needs to import a
-   * delegation view, and to follow it. Public, as lookups of the view are.
+   * delegation view, and to follow it. With `limit` 0 the cut alone, of any view. Public, as lookups of the view are.
    */
   readExportedView(
     logId: string,
@@ -3242,6 +3242,7 @@ export class LogService {
     return this.#run(async () => {
       await this.#getLog(logId)
       const view = await this.#exportedView(logId, viewName, options.cutTimeMs)
+      if (options.limit === 0) return { ...view, entries: [], next: null }
       if (view.keyMode !== 'order-keyed') throw new Error(`EXPORT_VIEW_NOT_ENUMERABLE:${viewName} is hash-keyed`)
       const cas = this.#views(logId)
       const limit = Math.max(1, Math.min(options.limit ?? MAX_EXPORTED_VIEW_READ, MAX_EXPORTED_VIEW_READ))

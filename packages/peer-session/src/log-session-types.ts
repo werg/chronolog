@@ -17,6 +17,7 @@ import type { ModuleProgram } from './log-programs.js'
 import type { DerivationTableOptions, DerivePolicy } from '@chronolog/materializer/derivation-table'
 import type {
   LogPrincipalIdentity,
+  OrderingKey,
   GroupLockbox,
 } from './log-session-identity.js'
 import type { GroupEpochSpec } from './log-session-genesis.js'
@@ -683,6 +684,13 @@ export type VerifySetting = VerificationPolicy | {
 export interface LogSessionOptions {
   readonly logId: string
   readonly identity: LogPrincipalIdentity
+  /**
+   * The key this session orders with, when a domain's sequence policy names it: it signs the batches of
+   * a sequencer, or a committee member's votes, and nothing else. It is no device of the log and holds
+   * no role (`ORDERING_KEY_IN_USE`). `identity` signs everything else and reads the facts, so in a
+   * private domain it has to be a member that holds the group's key.
+   */
+  readonly orderingKey?: OrderingKey
   readonly host?: LogServiceApi | null
   /**
    * The log's genesis (checked against `logId`). Without a service the session needs it here; with

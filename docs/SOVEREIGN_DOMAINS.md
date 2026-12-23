@@ -296,6 +296,25 @@ state's root, they rest on the committee, whose members check them before they s
 
 `test/fixtures/sequence/headers.json` holds vectors from a separate implementation (`headers.py`).
 
+#### The key that orders
+
+The keys a sequence policy names sign batches and committee votes, and nothing else. Such a key is no
+device of the log, holds no role and belongs to no account. Whoever steals one can order, leave out,
+fork, and date batches a little early, but writes for nobody and changes no rights. And it is replaced
+without touching anybody's device.
+
+- A session that orders gets it beside its identity: `new LogSession({ identity, orderingKey, … })`,
+  and likewise `LogApplicationSession.open`. Make one with `createLogIdentity()`. `identity` signs
+  everything else: writes, anchor statements and checkpoints. It also reads, so in a private domain it
+  must hold the group's key.
+- `ORDERING_KEY_IN_USE` refuses a genesis or an authority fact that would mix the two: a policy that names
+  a device of the log (also a removed one), a key with a role or in a group, a trusted issuer, or a key
+  that makes a domain in authored order final. It also refuses to admit a key that orders or has ordered,
+  to give it a role, or to remove it as a device: replace it in the policy instead. A delegation from another
+  log that lists such a key gives it nothing.
+- It protects against a stolen key, not against a stolen machine: there both keys are gone, and the
+  device has to be removed too.
+
 `DEFAULT_SETTLEMENT` becomes `anchor-quorum` with owners and admins, a majority, and the same
 windows. `notaryPolicy`, `sharedPolicy` and `committeePolicy` stay as *constructors* of verifier bindings, so the
 app-facing API keeps its shape.
@@ -346,8 +365,9 @@ whose local device is a committee member. It produces batch certificates as ordi
 publishes them like anchor statements. Every replica, members included, accepts them only through
 the `bft-qc` verifier. [Consensus engines](CONSENSUS_ENGINES.md#the-drivers) describes both drivers.
 
-A sequencer needs no driver: a session that holds the sequencer's key and the domain's facts signs
-the batches itself (`publishBatches`). Two devices must not share that key, as with anchors.
+A sequencer needs no driver: a session whose `orderingKey` is the sequencer's and that holds the
+domain's facts signs the batches itself (`publishBatches`). Two devices must not share that key, as
+with anchors.
 
 ### One finality answer
 
@@ -482,7 +502,7 @@ Exports and consent live in the page outbox program.
 - **`settled-sequence`.** Who orders a private domain must hold its group's key. Without it a device
   can read no author time and cannot tell a fact from junk, so it orders nothing and its
   `finality(domain).sequence.waiting` is `{ kind: 'key' }`. A genesis cannot refuse this, because it
-  does not say who will hold the key. A member that is the sequencer works, also beside public
+  does not say who will hold the key. A member that holds the sequencer's key works, also beside public
   domains with other verifiers in the same log. A blind orderer is not supported.
 - **What the lane shows of a private domain.** The domain record is public: name, topics, lane, the
   certifying keys, timing and the group's label. A certificate shows the domain, height, `prev`,

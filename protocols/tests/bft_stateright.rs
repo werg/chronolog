@@ -623,14 +623,14 @@ fn authenticated_equivocation_and_wrong_signatures_cannot_replace_a_decision() {
             phase: VoteType::Precommit,
             author: Peer(4),
         };
-        assert!(
-            network.nodes[node]
-                .step(
-                    BftEvent::Vote(SignedMessage::new(bad.clone(), 4)),
-                    &VerifiedFixture,
-                    &mut network.journals[node],
-                )
-                .is_err()
+        let output = network.nodes[node].step(
+            BftEvent::Vote(SignedMessage::new(bad.clone(), 4)),
+            &VerifiedFixture,
+            &mut network.journals[node],
+        );
+        assert_eq!(
+            output,
+            Err(BftError::Missing(vec!["protocol/first-votes".into()]))
         );
         assert_eq!(network.nodes[node].decided().unwrap().1, Revision(1));
         assert!(
@@ -676,6 +676,8 @@ fn model_host(deliveries: &[u8], crashed: bool) -> BftHost<Ctx> {
         &mut journal,
     )
     .unwrap();
+    // What can't be taken yet is offered again after every step, as a host does
+    let mut waiting: Vec<BftEvent<Ctx>> = Vec::new();
     for code in deliveries {
         let author = u64::from(code % 4) + 1;
         let phase = if *code < 4 {
@@ -691,13 +693,17 @@ fn model_host(deliveries: &[u8], crashed: bool) -> BftHost<Ctx> {
             phase,
             author: Peer(author),
         };
-        let result = host.step(
-            BftEvent::Vote(SignedMessage::new(vote, author)),
-            &VerifiedFixture,
-            &mut journal,
-        );
-        if let Err(error) = result {
-            assert_eq!(error, BftError::Invalid("equivocating vote".into()));
+        waiting.push(BftEvent::Vote(SignedMessage::new(vote, author)));
+        let mut before = usize::MAX;
+        while waiting.len() < before {
+            before = waiting.len();
+            waiting.retain(|event| {
+                match host.step(event.clone(), &VerifiedFixture, &mut journal) {
+                    Ok(_) => false,
+                    Err(BftError::Missing(_)) => true,
+                    Err(error) => panic!("{error:?}"),
+                }
+            });
         }
     }
     if crashed {
@@ -767,4 +773,161 @@ fn stateright_checks_production_malachite_with_reordered_votes_and_recovery() {
         checker.unique_state_count(),
         checker.max_depth()
     );
+}
+
+#[test]
+fn a_member_adds_nothing_to_the_journal_with_answers_it_makes_up() {
+    let mut journal = MemoryBftJournal::default();
+    let mut host = open(2, &journal);
+    let vote = |value: u64, phase: VoteType, author: u64| {
+        BftEvent::Vote(SignedMessage::new(
+            VoteRecord {
+                height: H(1),
+                round: Round::ZERO,
+                value: NilOrVal::Val(value),
+                phase,
+                author: Peer(author),
+            },
+            author,
+        ))
+    };
+    host.step(BftEvent::Start, &VerifiedFixture, &mut journal)
+        .unwrap();
+    for phase in [VoteType::Prevote, VoteType::Precommit] {
+        host.step(vote(1, phase, 4), &VerifiedFixture, &mut journal)
+            .unwrap();
+    }
+    let before = (journal.0.revision, journal.0.events.len());
+    for value in 2..500_002 {
+        for phase in [VoteType::Prevote, VoteType::Precommit] {
+            assert_eq!(
+                host.step(vote(value, phase, 4), &VerifiedFixture, &mut journal),
+                Err(BftError::Missing(vec!["protocol/first-votes".into()]))
+            );
+        }
+    }
+    assert_eq!((journal.0.revision, journal.0.events.len()), before);
+    // One of them was true after all: it counts once others said it first
+    for author in [1, 3] {
+        host.step(
+            vote(7, VoteType::Precommit, author),
+            &VerifiedFixture,
+            &mut journal,
+        )
+        .unwrap();
+    }
+    host.step(
+        vote(7, VoteType::Precommit, 4),
+        &VerifiedFixture,
+        &mut journal,
+    )
+    .unwrap();
+    assert_eq!(journal.0.events.len(), before.1 + 3);
+}
+
+/// Four members; what 2 says is written by hand and differs from member to member.
+#[test]
+fn members_agree_whatever_one_of_four_says() {
+    let mut network = Network::new();
+    network.withhold = vec![2];
+    let proposal = |round: u32, value: u64, pol: Round, author: u64| {
+        BftEvent::Proposal(SignedMessage::new(
+            ProposalRecord {
+                height: H(1),
+                round: round.into(),
+                value: Revision(value),
+                pol,
+                author: Peer(author),
+            },
+            author,
+        ))
+    };
+    let vote = |round: u32, phase: VoteType, value: NilOrVal<u64>, author: u64| {
+        let (height, round, author_id) = (H(1), round.into(), Peer(author));
+        let vote = if phase == VoteType::Prevote {
+            Ctx.new_prevote(height, round, value, author_id)
+        } else {
+            Ctx.new_precommit(height, round, value, author_id)
+        };
+        BftEvent::Vote(SignedMessage::new(vote, author))
+    };
+    let give = |network: &mut Network, node: usize, event: BftEvent<Ctx>| {
+        // Whether it takes it is up to the member
+        let _ = network.nodes[node].step(event, &VerifiedFixture, &mut network.journals[node]);
+    };
+    let honest = [0usize, 2, 3];
+    for node in honest {
+        give(&mut network, node, BftEvent::Start);
+    }
+    give(&mut network, 0, BftEvent::Propose(Round::ZERO, Revision(1)));
+    for node in honest {
+        give(&mut network, node, proposal(0, 1, Round::Nil, 1));
+        for author in [1, 3, 4] {
+            give(
+                &mut network,
+                node,
+                vote(0, VoteType::Prevote, NilOrVal::Val(1), author),
+            );
+        }
+    }
+    for author in [1, 3, 4] {
+        give(
+            &mut network,
+            0,
+            vote(0, VoteType::Precommit, NilOrVal::Val(1), author),
+        );
+    }
+    assert_eq!(network.nodes[0].decided().unwrap().1, Revision(1));
+    for node in [2usize, 3] {
+        for author in [3, 4] {
+            give(
+                &mut network,
+                node,
+                vote(0, VoteType::Precommit, NilOrVal::Val(1), author),
+            );
+        }
+        give(
+            &mut network,
+            node,
+            vote(0, VoteType::Precommit, NilOrVal::Nil, 2),
+        );
+        give(
+            &mut network,
+            node,
+            BftEvent::Timeout(H(1), Timeout::precommit(Round::ZERO)),
+        );
+        assert_eq!(network.nodes[node].round(), Round::new(1));
+        give(&mut network, node, proposal(1, 2, Round::ZERO, 2));
+    }
+    // Everybody hears what the two say from here on
+    for step in [VoteType::Prevote, VoteType::Precommit] {
+        for node in [2usize, 3] {
+            give(&mut network, node, vote(1, step, NilOrVal::Val(2), 2));
+        }
+        let said: Vec<_> = [2usize, 3]
+            .iter()
+            .flat_map(|node| network.journals[*node].0.effects.clone())
+            .filter_map(|effect| match effect {
+                Output::Vote(vote) if vote.round == Round::new(1) && vote.phase == step => {
+                    Some(vote)
+                }
+                _ => None,
+            })
+            .collect();
+        for vote in said {
+            for node in [2usize, 3] {
+                let author = vote.author.0;
+                give(
+                    &mut network,
+                    node,
+                    BftEvent::Vote(SignedMessage::new(vote.clone(), author)),
+                );
+            }
+        }
+    }
+    for node in [2usize, 3] {
+        if let Some((_, value)) = network.nodes[node].decided() {
+            assert_eq!(value, Revision(1), "member {}", node + 1);
+        }
+    }
 }

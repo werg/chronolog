@@ -2,7 +2,7 @@
  * This device's seat in the committees of a `settled-sequence` domain (docs/CONSENSUS_ENGINES.md).
  *
  * `joinCommittee` runs the committee driver of whichever `bft-qc` (Malachite) or `crash-quorum`
- * (Raft) binding certifies the session's next height while the session's key is in it, and none
+ * (Raft) binding certifies the session's next height while the session's ordering key is in it, and none
  * otherwise. A rotation closes the driver of the old committee and opens one for the new. A driver and
  * its engine load when the device first takes such a seat: a session that joins no committee loads none.
  *
@@ -51,7 +51,7 @@ export interface CommitteeMemberOptions {
 const OPTIONS = optionKeys<CommitteeMemberOptions>()(['domain', 'engine', 'store', 'owner', 'create', 'clock', 'timing', 'onEquivocation'])
 
 export interface CommitteeMember {
-  /** The driver's state (`appState` tells a member that does not know its application's state, or saw another one); null while the session's key has no seat at the next height. `error` says why a seat could not be taken. */
+  /** The driver's state (`appState` tells a member that does not know its application's state, or saw another one); null while the session's ordering key has no seat at the next height. `error` says why a seat could not be taken. */
   status(): { readonly committee: SequenceCommitteeStatus | null; readonly error: string | null }
   /** Resolves when everything given to the driver so far is dealt with. */
   settled(): Promise<void>
@@ -64,10 +64,11 @@ const after = (ms: number, run: () => void): (() => void) => {
   return () => clearTimeout(timer)
 }
 
-/** Take part in `options.domain`'s committees as `session`'s key. Rejects when a seat it has now cannot be taken. */
+/** Take part in `options.domain`'s committees with `session`'s ordering key (`ORDERING_KEY_MISSING` without one). Rejects when a seat it has now cannot be taken. */
 export async function joinCommittee(session: LogSession, options: CommitteeMemberOptions): Promise<CommitteeMember> {
   assertKnownOptions(options, OPTIONS, 'joinCommittee')
-  const { domain } = options
+  const { domain } = options, { orderingKey } = session
+  if (orderingKey === null) throw new Error('ORDERING_KEY_MISSING: a session votes with its orderingKey')
   const side = session.sequenceHost(domain)
   const clock = options.clock ?? { now: side.now, after }
   let driver: SequenceCommittee | CrashCommittee | null = null
@@ -91,7 +92,7 @@ export async function joinCommittee(session: LogSession, options: CommitteeMembe
     if (closed) return
     const opened = await Driver.open({
       logId: session.logId, domain, policy, epoch, engine, store: options.store, owner: options.owner, clock,
-      signer: { key: session.identity.publicKeyHex, signingSeed: session.identity.signingSeed },
+      signer: { key: orderingKey.publicKeyHex, signingSeed: orderingKey.signingSeed },
       ...(create ? { create: true as const } : {}), ...(options.timing !== undefined ? { timing: options.timing } : {}),
       host: {
         chain: side.chain, propose: side.propose, proposed: side.proposed, stateKeys: side.stateKeys, appState: side.appState, validate: side.validate, decided: side.decided, send: frames.send,
