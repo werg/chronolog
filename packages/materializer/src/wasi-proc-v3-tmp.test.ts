@@ -36,7 +36,7 @@ const PROGRAM = (() => {
     (import "wasi_snapshot_preview1" "environ_sizes_get" (func $envSizes (param i32 i32) (result i32)))
     (import "wasi_snapshot_preview1" "environ_get" (func $env (param i32 i32) (result i32)))
     (import "chronolog_proc" "await_input" (func $wait (param i32) (result i32)))
-    (memory (export "memory") 1)
+    (memory (export "memory") 4)
     (data (i32.const 100) "tmp/d")
     (data (i32.const 120) "tmp/d/x")
     (data (i32.const 140) "tmp/big")
@@ -230,8 +230,8 @@ describe('a resident process\'s /tmp', () => {
     const ckpt = await checkpointOf(cas, first.checkpointRoot!)
     expect(ckpt.tmpRoot).toBeDefined()
     expect(ckpt.tmpRoot).toMatch(/^cas:sha256-[0-9a-f]{64}$/u)
-    const tmp = JSON.parse(decodeUtf8((await cas.get(ckpt.tmpRoot!.slice('cas:sha256-'.length), 'public'))!.bytes)) as { format: string; dirs: unknown[]; files: [string, number, string, number][] }
-    expect(tmp).toMatchObject({ format: PROC_TMP_FORMAT, dirs: [['/d', expect.any(Number)]], files: [['/d/x', expect.any(Number), expect.any(String), 9]] })
+    const tmp = JSON.parse(decodeUtf8((await cas.get(ckpt.tmpRoot!.slice('cas:sha256-'.length), 'public'))!.bytes)) as { format: string; dirs: unknown[]; files: [string, number, string, number, number][] }
+    expect(tmp).toMatchObject({ format: PROC_TMP_FORMAT, dirs: [['/d', expect.any(Number)]], files: [['/d/x', expect.any(Number), expect.any(String), 9, 9]] })
     expect(JSON.stringify(ckpt.wasiState)).not.toContain(btoa('hello tmp'))
 
     const second = await run({ checkpointRoot: first.checkpointRoot!, deliveries: GO })
@@ -266,7 +266,7 @@ describe('a resident process\'s /tmp', () => {
     expect(env).not.toContain('HOME=/tmp')
   })
 
-  it('resizes a compiler output without moving its offset or exceeding the temporary budget', async () => {
+  it('resizes a compiler output without moving its offset, past the temporary budget too, which holes do not count toward', async () => {
     const module = binaryen.parseText(`(module
       (import "wasi_snapshot_preview1" "path_open" (func $open (param i32 i32 i32 i32 i32 i64 i64 i32 i32) (result i32)))
       (import "wasi_snapshot_preview1" "fd_write" (func $write (param i32 i32 i32 i32) (result i32)))
@@ -297,7 +297,7 @@ describe('a resident process\'s /tmp', () => {
     module.dispose()
     const { run, cold } = await setup(bytes)
     const result = await run()
-    expect([...utf8(result.stdout!)]).toEqual([0, 0, 51, 28, 8, 52, 52, 5, 116, 109, 0, 0, 4])
+    expect([...utf8(result.stdout!)]).toEqual([0, 0, 0, 28, 8, 52, 52, 5, 116, 109, 0, 0, 5])
     expect(result.commands ?? []).toEqual([])
     expect(await cold()()).toEqual(result)
   })
@@ -340,9 +340,9 @@ describe('a resident process\'s /tmp', () => {
     const blob = await putBlobDag(cas, utf8('hello tmp'), 'public')
     const ref = casRef(blob.hash)
     const ino = 2 ** 30
-    const files = Array.from({ length: 1800 }, (_, i) => ['/d/pkg' + String(i).padStart(4, '0'), ino + i + 2, ref, 9])
+    const files = Array.from({ length: 1800 }, (_, i) => ['/d/pkg' + String(i).padStart(4, '0'), ino + i + 2, ref, 9, 9])
     const encoded = utf8(canonicalJson({
-      format: PROC_TMP_FORMAT, nextIno: ino + files.length + 2, dirs: [['/d', ino]], files: [...files, ['/d/x', ino + 1, ref, 9]],
+      format: PROC_TMP_FORMAT, nextIno: ino + files.length + 2, dirs: [['/d', ino]], files: [...files, ['/d/x', ino + 1, ref, 9, 9]],
     }, { maxBytes: 1024 * 1024, maxNodes: 65536, maxDepth: 32 }))
     expect(encoded.length).toBeGreaterThan(171477)
     const checkpoint = async (data: Uint8Array) => {
@@ -366,7 +366,7 @@ describe('a resident process\'s /tmp', () => {
     const first = await run()
     const ckpt = await checkpointOf(cas, first.checkpointRoot!)
     expect(ckpt.tmpRoot).toBeDefined()
-    const tmp = JSON.parse(decodeUtf8((await cas.get(ckpt.tmpRoot!.slice('cas:sha256-'.length), 'public'))!.bytes)) as { files: [string, number, string, number][] }
+    const tmp = JSON.parse(decodeUtf8((await cas.get(ckpt.tmpRoot!.slice('cas:sha256-'.length), 'public'))!.bytes)) as { files: [string, number, string, number, number][] }
     const blob = await putBlobDag(cas, utf8('hello tmp'), 'public')
     const forge = async (node: Record<string, JsonValue>, links = [blob.hash]) => {
       const tmpRoot = casRef(await cas.put(utf8(canonicalJson(node)), links, 'public'))
@@ -375,13 +375,13 @@ describe('a resident process\'s /tmp', () => {
     }
     const base = { format: PROC_TMP_FORMAT, nextIno: 2 ** 30 + 2, dirs: [['/d', 2 ** 30]] }
     // The node as stored resumes
-    expect(await forge({ ...base, files: [['/d/x', 2 ** 30 + 1, casRef(blob.hash), 9]] })).toMatchObject({ status: 'exited', exitCode: 0 })
+    expect(await forge({ ...base, files: [['/d/x', 2 ** 30 + 1, casRef(blob.hash), 9, 9]] })).toMatchObject({ status: 'exited', exitCode: 0 })
     expect(tmp.files[0]![2]).toBe(casRef(blob.hash))
     const invalid = { rejected: 'wasi:invalid_checkpoint' }
     // More than the cap, a file in no directory, a blob it does not link
-    expect(await forge({ ...base, files: [['/d/x', 2 ** 30 + 1, casRef(blob.hash), CAP + 1]] })).toEqual(invalid)
-    expect(await forge({ ...base, files: [['/e/x', 2 ** 30 + 1, casRef(blob.hash), 9]] })).toEqual(invalid)
-    expect(await forge({ ...base, files: [['/d/x', 2 ** 30 + 1, casRef(blob.hash), 9]] }, [])).toEqual(invalid)
+    expect(await forge({ ...base, files: [['/d/x', 2 ** 30 + 1, casRef(blob.hash), CAP + 1, CAP + 1]] })).toEqual(invalid)
+    expect(await forge({ ...base, files: [['/e/x', 2 ** 30 + 1, casRef(blob.hash), 9, 9]] })).toEqual(invalid)
+    expect(await forge({ ...base, files: [['/d/x', 2 ** 30 + 1, casRef(blob.hash), 9, 9]] }, [])).toEqual(invalid)
   })
 })
 

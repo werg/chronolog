@@ -97,6 +97,15 @@ describe('pinned WASM programs (authority hooks and finality verifiers)', () => 
       (func (export "alloc") (param i32) (result i32) (i32.const 0))
       (func (export "sum") (param i32 i32) (result i32) (i32.trunc_f64_s (f64.const 1.5))))`)
     expect(() => compilePinnedWasm(ref(6), floats, { ...OPTIONS, exports: ['sum'] })).toThrow(PinnedWasmRejectedError)
+    // A body that is no program, in our words; and one with more locals than engines take
+    const body = (...code: number[]): Uint8Array => {
+      const section = (id: number, bytes: number[]) => [id, bytes.length, ...bytes]
+      return new Uint8Array([0, 0x61, 0x73, 0x6d, 1, 0, 0, 0, ...section(1, [2, 0x60, 1, 0x7f, 1, 0x7f, 0x60, 2, 0x7f, 0x7f, 1, 0x7f]), ...section(3, [2, 0, 1]), ...section(5, [1, 1, 1, 1]),
+        ...section(7, [3, 6, ...Buffer.from('memory'), 2, 0, 5, ...Buffer.from('alloc'), 0, 0, 3, ...Buffer.from('sum'), 0, 1]),
+        ...section(10, [2, 4, 0, 0x41, 0, 0x0b, code.length, ...code])])
+    }
+    expect(() => compilePinnedWasm(ref(7), body(0, 0x42, 0, 0x0b), { ...OPTIONS, exports: ['sum'] })).toThrow(`PINNED_WASM_REJECTED: ${ref(7)}: WASM_MODULE_REJECTED:invalid_module`)
+    expect(() => compilePinnedWasm(ref(8), body(1, 0xd0, 0x86, 0x03, 0x7f, 0x41, 0, 0x0b), { ...OPTIONS, exports: ['sum'] })).toThrow(/PINNED_WASM_REJECTED.*WASM_MODULE_REJECTED/u)
     expect(pinnedWasmCounters.loads).toBe(0)
   })
 })

@@ -12,7 +12,7 @@ import {
   type ChronologDeviceReply, type ChronologDeviceRequest,
 } from './wasi-chronolog-device.js'
 import type { ChronologFs, ChronologFsStat } from './wasi-chronolog-fs.js'
-import type { CommittedVfsFile } from './wasi-proc-v3-vfs.js'
+import type { PagedFile, StoredFile } from './paged-file.js'
 
 export const SQL_TOPIC_RE = /^db(\/[A-Za-z0-9_.-]+)?$/u
 export const SOURCE_TOPIC_RE = /^source(\/[A-Za-z0-9_.-]+)?$/u
@@ -60,7 +60,7 @@ export function writeWasiFilestat(mem: Uint8Array, view: DataView, outPtr: numbe
 
 export interface ControlFdLike {
   readonly path: string
-  readonly data: Uint8Array
+  readonly content?: PagedFile
   control?: boolean
   controlFlushed?: boolean
   dirty?: boolean
@@ -71,10 +71,10 @@ export function flushChronologControlFd(
   entry: ControlFdLike | undefined,
   writeControl: (path: string, data: Uint8Array) => number,
 ): number {
-  if (!entry?.control || entry.controlFlushed || entry.data.byteLength === 0) return 0
+  if (!entry?.control || entry.controlFlushed || !entry.content?.byteLength) return 0
   entry.controlFlushed = true
   if (entry.dirty !== undefined) entry.dirty = false
-  return writeControl(entry.path, entry.data)
+  return writeControl(entry.path, entry.content.bytes())
 }
 
 /** Normalize a POSIX absolute path (collapsing `.`, `..`, and repeated `/`); null on NUL bytes or overlong segments. */
@@ -153,11 +153,16 @@ export type ChronologOpenResult =
     readonly ok: true
     readonly kind: 'file' | 'dir'
     readonly writable: boolean
-    readonly data: Uint8Array
-    readonly reader?: CommittedVfsFile
+    /** A file's content: bytes, or what is read in place. */
+    readonly content: Uint8Array | StoredFile
     readonly control: boolean
     readonly stat: ChronologFsStat
   }
+
+/** The content of a virtual file: bytes the host made, or what is read in place. */
+export function chronologFileContent(node: ChronologFsStat): Uint8Array | StoredFile {
+  return node.reader ?? node.bytes ?? new Uint8Array(0)
+}
 
 /**
  * Shared `path_open` semantics for the unified Chronolog virtual mounts (`/src`, `/db`, `/www`,
@@ -188,20 +193,16 @@ export function openChronologVirtualPath(
   if (trunc && node.readOnly) return { ok: false, errno: ERRNO_ROFS }
 
   const isControl = node.control !== undefined
-  const reader = trunc || isControl ? undefined : node.reader
-  const data = trunc || isControl || reader !== undefined
-    ? new Uint8Array(0)
-    : (node.bytes !== undefined ? node.bytes.slice() : new Uint8Array(0))
+  const content = trunc || isControl ? new Uint8Array(0) : chronologFileContent(node)
   if (trunc && !isControl && node.kind === 'file') {
-    const rc = fs.writeFile(full, data)
+    const rc = fs.writeFile(full, new Uint8Array(0))
     if (rc !== 0) return { ok: false, errno: rc }
   }
   return {
     ok: true,
     kind: node.kind,
     writable: !node.readOnly && node.kind === 'file',
-    data,
-    ...(reader !== undefined ? { reader } : {}),
+    content,
     control: isControl,
     stat: node,
   }
