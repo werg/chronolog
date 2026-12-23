@@ -1,4 +1,4 @@
-import { bytesToHex, equalBytes, sha256Sync } from '@chronolog/canonical'
+import { bytesToHex, equalBytes, hexToBytes, sha256Sync } from '@chronolog/canonical'
 import { canonicalJson, interpretationCommitment, type JsonValue } from '@chronolog/protocol'
 import { BYTES_STORE_CONDITIONAL_BATCH_LIMIT, type BytesStore, type BytesStoreMutation } from '@chronolog/records'
 import { applyProtocolPersistence, type ProtocolPersistenceEffect } from './protocol-delta.js'
@@ -21,6 +21,17 @@ function unwrap(bytes: Uint8Array): unknown {
 }
 
 /**
+ * Where a key signs for a domain: the batch at a height, or an entry at its position in this key's
+ * own chain there. A key signs one thing at a place, and one place after another.
+ */
+export interface SigningPlace { readonly domain: string; readonly kind: 'batch' | 'entry'; readonly n: number }
+/** What was signed. `id` names it whatever its signature: signed anew it would still be the same. */
+export interface SignedThere { readonly id: string; readonly bytes: Uint8Array }
+/** The last place of a domain and kind. `bytes` is null for one that was taken over from the log. */
+export interface LastSigned { readonly n: number; readonly id: string; readonly bytes: Uint8Array | null; readonly settled: boolean }
+interface PlaceRecord { readonly n: number; readonly id: string; readonly bytes: string | null; readonly settled: boolean }
+
+/**
  * One strict fence for a session driver across all of its epochs. Engine transitions append
  * bounded deltas; periodic checkpoints bound recovery without copying history into every write.
  * Signatures and live deliveries are independent records, so a batch of recipients shares one
@@ -34,10 +45,19 @@ export class ProtocolStepJournal {
   #bytes: Uint8Array
   #failed = false
   readonly #coreIndices = new Map<string, CoreIndex>()
-  private constructor(store: BytesStore, prefix: string, head: Head, bytes: Uint8Array) {
-    this.#store = store; this.#prefix = prefix; this.#headKey = prefix + 'head'; this.#head = head; this.#bytes = bytes
+  /** The drivers of several domains write here: one after another. */
+  #writing: Promise<unknown> = Promise.resolve()
+  readonly #placing = new Map<string, Promise<unknown>>()
+  readonly #fromLog: boolean
+  private constructor(store: BytesStore, prefix: string, head: Head, bytes: Uint8Array, fromLog: boolean) {
+    this.#fromLog = fromLog; this.#store = store; this.#prefix = prefix; this.#headKey = prefix + 'head'; this.#head = head; this.#bytes = bytes
   }
-  static async open(options: { readonly store: BytesStore; readonly logId: string; readonly signer: string; readonly owner: string; readonly expectedFence: number; readonly create?: true }): Promise<ProtocolStepJournal> {
+  /**
+   * `create`: this key never signed here. `fromLog`: whoever opens it says that nothing was signed
+   * beyond what the log holds, so `settled` may go past what this journal knows. Neither is ever a
+   * standing setting: a copy of a journal that is started again would sign a second thing at a place.
+   */
+  static async open(options: { readonly store: BytesStore; readonly logId: string; readonly signer: string; readonly owner: string; readonly expectedFence: number; readonly create?: true; readonly fromLog?: true }): Promise<ProtocolStepJournal> {
     if (options.store.conditionalBatch === undefined || options.store.keys === undefined) throw new Error('CONSENSUS_ATOMIC_ENUMERABLE_STORE_REQUIRED')
     if (!/^[0-9a-f]{64}$/u.test(options.logId) || !/^[0-9a-f]{3904}$/u.test(options.signer) || options.owner.length === 0 || options.owner.length > 256 ||
         !Number.isSafeInteger(options.expectedFence) || options.expectedFence < 0) throw new Error('CONSENSUS_JOURNAL_IDENTITY')
@@ -52,7 +72,7 @@ export class ProtocolStepJournal {
     const head: Head = { format: 'chronolog-consensus-journal/v1', identity, owner: options.owner, fence: options.expectedFence + 1, revision: (old?.revision ?? -1) + 1 }
     const bytes = wrap(head)
     if (!await options.store.conditionalBatch({ key, expected: before }, [{ key, value: bytes }], { durability: 'strict' })) throw new Error('CONSENSUS_FENCED')
-    return new ProtocolStepJournal(options.store, prefix, head, bytes)
+    return new ProtocolStepJournal(options.store, prefix, head, bytes, options.fromLog === true)
   }
   /** The fence a journal stands at, or null if there is none: what a sole writer passes to take it over. */
   static async fenceOf(options: { readonly store: BytesStore; readonly logId: string; readonly signer: string }): Promise<number | null> {
@@ -61,7 +81,9 @@ export class ProtocolStepJournal {
     return bytes === null ? null : (unwrap(bytes) as Head).fence
   }
   get fence(): number { return this.#head.fence }
-  async assertCurrent(): Promise<void> {
+  /** After the writes before it: one that is under way is not somebody else's. */
+  assertCurrent(): Promise<void> { return this.#writing.then(() => this.#assertCurrent()) }
+  async #assertCurrent(): Promise<void> {
     if (this.#failed) throw new Error('CONSENSUS_JOURNAL_RECOVERY_REQUIRED')
     const current = await this.#store.get(this.#headKey)
     if (current === null || !equalBytes(current, this.#bytes)) { this.#failed = true; throw new Error('CONSENSUS_FENCED') }
@@ -82,7 +104,64 @@ export class ProtocolStepJournal {
     }
     return result
   }
-  async write(changes: readonly { readonly key: string; readonly value: unknown }[]): Promise<void> {
+  write(changes: readonly { readonly key: string; readonly value: unknown }[]): Promise<void> {
+    const run = this.#writing.then(() => this.#write(changes))
+    this.#writing = run.catch(() => undefined)
+    return run
+  }
+  /**
+   * The bytes signed at `place`. `make` signs, and what it returns is durable before anybody gets it.
+   * A place that was signed keeps what it has: the same bytes come back and `make` does not run.
+   * The next place opens once the log holds the one before (`settled`).
+   */
+  sign(place: SigningPlace, make: () => SignedThere | Promise<SignedThere>): Promise<SignedThere> {
+    return this.#at(place, async (key, last) => {
+      if (last !== null && place.n < last.n) throw new Error('CONSENSUS_PLACE_PASSED')
+      if (last !== null && place.n === last.n) {
+        if (last.bytes === null) throw new Error('CONSENSUS_PLACE_PASSED')
+        return { id: last.id, bytes: last.bytes }
+      }
+      if (last !== null && !last.settled) throw new Error('CONSENSUS_PLACE_OPEN')
+      const made = await make()
+      if (!/^[0-9a-f]{64}$/u.test(made.id)) throw new Error('CONSENSUS_PLACE_ID')
+      const bytes = made.bytes.slice(), record: PlaceRecord = { n: place.n, id: made.id, bytes: bytesToHex(bytes), settled: false }
+      await this.write([{ key, value: record }])
+      return { id: made.id, bytes }
+    })
+  }
+  /** The last thing signed for a domain, or null. After a start, what is not settled is sent again. */
+  last(domain: string, kind: SigningPlace['kind']): Promise<LastSigned | null> {
+    return this.#at({ domain, kind, n: 0 }, (_key, last) => Promise.resolve(last))
+  }
+  /**
+   * The log holds `id` by this key at `place`. Something else than was signed here means that the key
+   * is in use elsewhere, and more than was signed here that this journal is a copy from before:
+   * either way this process must not go on.
+   */
+  settled(place: SigningPlace, id: string): Promise<void> {
+    return this.#at(place, async (key, last) => {
+      if (!/^[0-9a-f]{64}$/u.test(id)) throw new Error('CONSENSUS_PLACE_ID')
+      if (last !== null && place.n < last.n) return
+      if (last !== null && place.n === last.n && last.id !== id) throw new Error('CONSENSUS_SIGNED_ELSEWHERE')
+      if (last?.n === place.n && last.settled) return
+      if (last?.n !== place.n && !this.#fromLog) throw new Error('CONSENSUS_JOURNAL_BEHIND')
+      const record: PlaceRecord = { n: place.n, id, bytes: last?.n === place.n && last.bytes !== null ? bytesToHex(last.bytes) : null, settled: true }
+      await this.write([{ key, value: record }])
+    })
+  }
+  #at<T>(place: SigningPlace, act: (key: string, last: LastSigned | null) => Promise<T>): Promise<T> {
+    if (place.domain.length === 0 || place.domain.length > 256 || !Number.isSafeInteger(place.n) || place.n < 0) return Promise.reject(new Error('CONSENSUS_PLACE_INVALID'))
+    const key = `place/${place.kind}/${place.domain}`
+    const run = (this.#placing.get(key) ?? Promise.resolve()).then(async () => {
+      // After a write whose outcome is unknown nothing here can be trusted until it is opened again
+      await this.assertCurrent()
+      const record = await this.get<PlaceRecord>(key)
+      return act(key, record === null ? null : { ...record, bytes: record.bytes === null ? null : hexToBytes(record.bytes) })
+    })
+    this.#placing.set(key, run.catch(() => undefined))
+    return run
+  }
+  async #write(changes: readonly { readonly key: string; readonly value: unknown }[]): Promise<void> {
     if (this.#failed) throw new Error('CONSENSUS_JOURNAL_RECOVERY_REQUIRED')
     if (changes.length > BYTES_STORE_CONDITIONAL_BATCH_LIMIT - 1) throw new Error('CONSENSUS_JOURNAL_BATCH_CAPACITY')
     const head = { ...this.#head, revision: this.#head.revision + 1 }

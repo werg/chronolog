@@ -7,6 +7,7 @@ import type { CleanForkReconstructionResult } from '@chronolog/derivations'
 import type { ComputeRunner, DomainFoldEngine, JetRegistry } from '@chronolog/kernel'
 import type { WriteResult, CommandOutcomeRecord, DomainProgram, EncryptedFactEnvelope, FactAssumption, FactLabel, FactTarget, DomainFoldHeads, SignedFact } from '@chronolog/kernel'
 import type { SqliteBuiltinDriver, ReducerSandbox } from '@chronolog/materializer'
+import type { ProtocolStepJournal } from '@chronolog/materializer/protocol-step-journal'
 import type { ProllyKeyMode, ProllyProof, ProllyRangeProof } from '@chronolog/prolly'
 import type { ContentAddressedStore } from '@chronolog/records'
 import type { BytesStore } from '@chronolog/records'
@@ -779,6 +780,14 @@ export interface LogSessionOptions {
    * and keys there, and `LogSession.open` restores them, so it authors offline and survives reloads.
    */
   readonly store?: BytesStore
+  /**
+   * What `orderingKey` signed, opened for this log and that key: a sequencer's batches are written
+   * there before anyone sees them, and none is signed that the journal can't answer for. A key found
+   * in use elsewhere, or a journal that is a copy from before, makes `publishBatches` throw
+   * (`CONSENSUS_SIGNED_ELSEWHERE`, `CONSENSUS_JOURNAL_BEHIND`), and nothing is signed. Without a
+   * journal only `store` remembers what was signed, so a copy of it that is started again can sign twice.
+   */
+  readonly signing?: ProtocolStepJournal
   /**
    * Idle prefetch (docs/LAZY_MEMORY.md#idle-prefetch): while nothing else runs, fetch at full speed
    * what this replica will likely need (the rest of an image it resumed, the working sets of

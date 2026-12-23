@@ -819,7 +819,7 @@ export interface LogApplicationStatus {
 }
 
 const OPEN_LOG_APPLICATION_OPTIONS = optionKeys<OpenLogApplicationOptions>()([
-  'genesis', 'identity', 'orderingKey', 'host', 'store', 'cas', 'sandbox', 'reducerHost', 'jetRegistry', 'auditMode', 'builtins', 'prefetch', 'idlePrefetch', 'residentTopics', 'topicAffinity',
+  'genesis', 'identity', 'orderingKey', 'host', 'store', 'signing', 'cas', 'sandbox', 'reducerHost', 'jetRegistry', 'auditMode', 'builtins', 'prefetch', 'idlePrefetch', 'residentTopics', 'topicAffinity',
   'derive', 'syncIntervalMs', 'now', 'writeTarget', 'checkpoints', 'firstQueries', 'peers', 'presence', 'bootAuthenticated',
 ])
 const LOG_DERIVE_OPTIONS = optionKeys<NonNullable<OpenLogApplicationOptions['derive']>>()([
@@ -853,6 +853,8 @@ export interface OpenLogApplicationOptions {
   readonly host?: LogServiceApi | null
   /** The device's store: session state and content (programs, SQLite pages). */
   readonly store: BytesStore
+  /** What `orderingKey` signed (`LogSessionOptions.signing`): give it wherever that key settles a domain's batches alone. */
+  readonly signing?: LogSessionOptions['signing']
   /** Content store (defaults to one over `store`). */
   readonly cas?: ContentAddressedStore
   /**
@@ -1530,6 +1532,7 @@ export class LogApplicationSession {
       domains: options.genesis.domains,
       modules: { cas, sandbox, ...(derive !== undefined ? { derive } : {}) },
       store: options.store,
+      ...(options.signing !== undefined ? { signing: options.signing } : {}),
       // Working sets can be enabled independently of speculative builtin downloads.
       ...(options.residentTopics && { residentTopics: options.residentTopics }),
       ...(options.topicAffinity !== undefined ? { topicAffinity: options.topicAffinity } : {}),

@@ -9,6 +9,7 @@
     "./browser": "./src/browser.ts",
     "./worker": "./src/worker.ts",
     "./webrtc": "./src/webrtc.ts",
+    "./link-stream": "./src/link-stream.ts",
     "./webrtc-native": "./src/webrtc-native.ts",
     "./kernel": "./src/kernel.ts",
     "./mirror": "./src/mirror.ts",

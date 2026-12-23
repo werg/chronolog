@@ -174,6 +174,7 @@ in the device store so it survives a reopen. A refused write is never lost unsee
 | `/kernel` | Sandboxes, derivations, CAS codecs, branch access and control reference collection |
 | `/mirror` | CAS mirror handlers and clients, build caches and log service HTTP |
 | `/webrtc`, `/webrtc-native` | Browser and Node transports |
+| `/link-stream` | A link to another member over a byte stream, such as TCP between two services |
 | `/effects` | Bind the closed effects program and deliver verified releases |
 | `/testing` | Create log session fixtures with `createLogSessionTest`; connect two sessions in one process with `memoryFrameLanePair` and a `PeerFactLink` on each end |
 | `/reducer-worker`, `/reducer-types`, `/reducer-env` | Worker entry, reducer types and ambient module declarations |
