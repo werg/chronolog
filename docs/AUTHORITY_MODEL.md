@@ -370,6 +370,10 @@ the page approved for that account does. Other owners do not, and nobody else ad
 keeps its owner grant and is never banned. While the key is in, only it changes that grant; once it is out, the
 account's devices that hold `govern` do. A removed key neither opens nor drops a restore of the page.
 
+**Who gives a service back a log it lost:** any device that governs the page. As long as no device of anybody else who governs was ever let
+in, the one that made the page does too, for an owner who never opened it is not there to do it. What an owner's device holds beyond that
+copy it adds later.
+
 **What a quorum gates besides capabilities.** `gated` may also name people nobody lists: `@anyone`,
 `@signed-in`, one organization (`org:<kind>:<id>`), every one of them (`org:*`), and `@invite`, whoever
 takes an invitation. A fact that would give them more than they hold is then refused

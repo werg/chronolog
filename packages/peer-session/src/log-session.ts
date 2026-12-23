@@ -24,7 +24,7 @@ import { AuthorityRoots, programsRoot } from './authority-roots.js'
 import { laneSegments, SessionLanes, type LaneRecord, type LaneSegment } from './log-session-lane.js'
 import { CONTACT_MS, ContactClock, type ContactTime, type GivenUp } from './contact-clock.js'
 import { sequenceBindingRef, type HeldSince, type SequenceWait, type Since, type SettledBatch, type ChainEnd, type HeldCertificate } from './sequence-runtime.js'
-import type { ServiceCursor, StoredCertificate, StoredQuotaRefusal, LoadedSessionState, OwnMove, StoredOutboxItem } from './log-session-store.js'
+import type { AddedToRestored, ServiceCursor, StoredCertificate, StoredQuotaRefusal, LoadedSessionState, OwnMove, StoredOutboxItem } from './log-session-store.js'
 import { systemClock } from './agreement.js'
 import { SessionVotes, type SessionVotesHost } from './log-session-votes.js'
 import { LISTED_AT_ONCE, type OwnVote } from './own-votes.js'
@@ -69,7 +69,7 @@ import { computeFactId, computeIntentId, importedFactOf, prewarmSignatures, veri
 import { ContentAddressedStore, MemoryBytesStore, type BytesStore } from '@chronolog/records'
 import { CAS_BLOB_ENCODING_HEADER, casNodeHashMatches, computeCasHash, contentResourceHashes, decodeCasNode, encodeCasNode, parseCasRef, tryParseCasRef, plainCasTransferBodies, plainCasTransferBody, putBlobDag, readBlobDag, openBlobDagSync, streamDecodeCasPack, trustedCasNodeLinks, type CasNode } from '@chronolog/records'
 import { FoldedTail } from './folded-tail.js'
-import { AuthorityRegisters, domainFactKey, factsNamedIn, AUTHORITY_DOMAIN, applyAuthorityFact, epochReaderExpired, groupAdmits, prepareAuthorityHooks, bindingProgramHash, guestLimitsOf, opensGuestWrites, opensWrites, registryAt, createAuthorityFact, deviceSubjectOf, isReadRefused, signHostRequest, isBindConfig, credentialOf, credentialPart, guestNamePart, laterSignedInGuest, signedInGuestOf, type BindRegister, type JoinAttestation, type DelegationGrant, type DelegationViewChanges, type AuthorityAssertion, type HostRequestAction, type SignedHostRequest, type SignedInGuest, type FinalitySegment, earlierBindings } from './datalog-authority.js'
+import { AuthorityRegisters, domainFactKey, factsNamedIn, AUTHORITY_DOMAIN, applyAuthorityFact, epochReaderExpired, groupAdmits, mayRestore, prepareAuthorityHooks, bindingProgramHash, guestLimitsOf, opensGuestWrites, opensWrites, registryAt, createAuthorityFact, deviceSubjectOf, isReadRefused, signHostRequest, isBindConfig, credentialOf, credentialPart, guestNamePart, laterSignedInGuest, signedInGuestOf, type BindRegister, type JoinAttestation, type DelegationGrant, type DelegationViewChanges, type AuthorityAssertion, type HostRequestAction, type SignedHostRequest, type SignedInGuest, type FinalitySegment, earlierBindings } from './datalog-authority.js'
 import { LogAuthorityView } from './log-authority-view.js'
 import { BatchSource, bindingDerivations, queryTopics, isDeterministicSandboxCode, ModulePrograms, type LogProgram, type ProgramQueryOptions } from './log-programs.js'
 import type { BatchBinding } from './batch-binding.js'
@@ -194,7 +194,7 @@ import {
   type DerivationModule, requestHash, requestIdOf, commandTopics, sameCommands } from './log-session-derivations.js'
 import { type LogSessionSyncAccess, publishOutbox, syncWithHostOnce } from './log-session-sync.js'
 import { type LogSessionAuthorityAccess, foldWithoutWithdrawn, pullAuthorityNow, bootFirstPage, bootFromHost, selfAdmit } from './log-session-authority.js'
-import { type LogSessionRecoveryAccess, exportHistory, restoreHost } from './log-session-recovery.js'
+import { type LogSessionRecoveryAccess, addToRestored, exportHistory, restoreHost } from './log-session-recovery.js'
 import type { FamilyImportResult, LogSessionForeignAccess } from './log-session-foreign.js'
 import { type GivenRoot, MAX_ROOTS } from './vote-book.js'
 import { laterSigners, type LogSigners, rootNamed, showRoot, type ShownStep, signersOf, type WrongRoot } from './signed-root.js'
@@ -211,7 +211,7 @@ import {
   unpublishedDeclaredRoots,
   declarations,
 } from './log-session-authoring.js'
-import { entriesNamed, type LogSessionReconcileAccess, reconcileWithHost } from './log-session-reconcile.js'
+import { entriesNamed, type LogSessionReconcileAccess } from './log-session-reconcile.js'
 import { type LogSessionPersistenceAccess, restore, syncFromStore, takeOutbox } from './log-session-persistence.js'
 import { OutboxWriters, platformLocks } from './outbox-writers.js'
 import { compareFolded, FOLD_SNAPSHOT_MIN_FACTS, LOG_FOLD_SNAPSHOT_FORMAT, foldDigest, positioned, positionOf, outcomeParts, earlierParts, OWN_BASE_EVERY, OWN_BASE_TAIL, partsNamed, readableFoldSnapshot, readEarlier, readOutcomes, type FoldAuthority, type FoldItem, type FoldSnapshotPart, type KeptFactSteps, type LogFoldSnapshot, type OwnBase } from './log-session-fold-snapshot.js'
@@ -4892,9 +4892,17 @@ export class LogSession {
     if (!res.ok) throw new Error(`LOCKBOXES_REJECTED:${res.reason}`)
   }
 
-  /** Whether this device can offer its locally held history from genesis for restoration. Nothing proves completeness. */
+  /**
+   * Whether this device can give its service back a log it lost: it holds a history from the genesis
+   * (nothing proves it is complete), by which it may (`mayRestore`).
+   */
   get canRestoreHost(): boolean {
-    return this.#unrestorable() === null
+    return this.#unrestorable() === null && this.#mayRestore()
+  }
+
+  #mayRestore(): boolean {
+    const view = this.#authorityView
+    return view !== null && mayRestore(authorityGenesisOf(this.#genesis!), view.latest().registers, this.identity.id, this.#hostNow())
   }
 
   #unrestorable(): string | null {
@@ -4915,6 +4923,43 @@ export class LogSession {
   /** Restore the locally held verified entries onto a service with the genesis notary key. Checkpoints, other recipients’ lockboxes and exported views are not reconstructed. */
   restoreHost(): Promise<{ readonly restored: boolean; readonly entries: number; readonly lockboxes: number }> {
     return this.#whileOpen(() => restoreHost(this.#recoveryAccess))
+  }
+
+  #hostRestored: string | null = null
+  #added: AddedToRestored | null = null
+
+  /** The service got this log back from a device and signs nothing in it, so nothing new becomes final: the name of its store (`StoredLogMeta.store`), or null. */
+  get hostRestored(): string | null { return this.#outside === null ? this.#hostRestored : this.#outside.restored ?? null }
+
+  /** Whether this device still has to compare what it holds with the restored log its service has (`addToRestored`). */
+  get owesRestored(): boolean { return this.hostRestored !== null && this.#store !== null && this.#added?.store !== this.hostRestored }
+
+  /** Of the entries held here, how many the service lost with its log and isn't known to have again. */
+  get onlyHere(): number { return this.#added?.onlyHere ?? 0 }
+
+  /** Whether the service stored entries since this device last counted what it lacks: those may be among them, new to this device or not. */
+  get onlyHereMoved(): boolean { return this.onlyHere > 0 && this.#countedAt !== this.#cursorsNow() }
+
+  #countedAt = ''
+  #cursorsNow(): string { return JSON.stringify([...this.#serviceCursors]) }
+
+  /**
+   * Give a log that its service got back from another copy (`hostRestored`) what this device has beyond it. One that
+   * governs the log gives all it holds, whoever wrote it, also where that copy doesn't know this device yet; any other
+   * member its own entries. `onlyHere` says what the service lacks still.
+   */
+  addToRestored(): Promise<void> {
+    return this.#whileOpen(async () => {
+      const store = this.hostRestored
+      if (store === null) return
+      if (await addToRestored(this.#recoveryAccess)) this.#noteAdded({ store, onlyHere: this.onlyHere })
+    })
+  }
+
+  #noteAdded(added: AddedToRestored): void {
+    this.#added = added
+    this.#countedAt = this.#cursorsNow()
+    this.#store?.putAddedToRestored(added)
   }
 
   /**
@@ -6817,6 +6862,7 @@ export class LogSession {
         ...this.#reader(domain) }))
       initialPage = undefined
       checkPullProgress(response, cursor, votesAfter)
+      this.#hostRestored = response.restored ?? null
       const page = await this.#ingestEntries(domain, response.entries)
       perfCount('session.pull.pages')
       perfCount('session.pull.entries', response.entries.length)
@@ -12127,17 +12173,6 @@ export class LogSession {
     if (took && this.#online && this.host !== null) await this.publishPending().catch(() => {})
   }
 
-  /** Reconcile unsequenced set with `LogService.reconcileUnsequenced` using content-intrinsic keys. */
-  reconcileWithHost(
-    domain: string,
-  ): Promise<{ readonly rounds: number; readonly downloaded: number; readonly hostMissingIds: readonly string[]; readonly complete: boolean }> {
-    return this.#whileOpen(async () => {
-      await this.flushDeferredFolds(domain)
-      await this.holdEarlier(domain)
-      return reconcileWithHost(this.#reconcileAccess, domain)
-    })
-  }
-
   /**
    * Publish this log's delegation view (`chronolog-delegation-view/v1`, needs `bind`): the accounts
    * and device keys that hold roles on logs delegating to it (`delegate`). Each publication is a new
@@ -12402,6 +12437,12 @@ export class LogSession {
       voterKey: (domain, by) => { const id = bytesToHex(by) as PrincipalId, key = this.#votersOf(domain).has(id) ? this.keys.get(id) : null; return key === null ? null : hexToBytes(key) },
       handOut: (...args) => this.#handOut(...args),
       unrestorable: (...args) => this.#unrestorable(...args),
+      mayRestore: () => this.#mayRestore(),
+      governs: () => this.#authorityAllowsMe('govern'),
+      registers: () => this.#authorityView!.latest().registers,
+      reads: () => this.#outside === null,
+      // Not done yet: it names no store, so the next sync compares again
+      noteOnlyHere: count => this.#noteAdded({ store: '', onlyHere: count }),
       syncClock: (...args) => this.#syncClock(...args),
       withHostClock: (...args) => this.#withHostClock(...args),
       request: (action, logId, body) => this.#request(action, logId, body),
@@ -12583,13 +12624,10 @@ export class LogSession {
     if (this.#reconcileAccessView !== undefined) return this.#reconcileAccessView
     const session = this
     return this.#reconcileAccessView = {
-      exportNegentropyItems: (...args) => this.exportNegentropyItems(...args),
       get host() { return session.host },
       withHostClock: (...args) => this.#withHostClock(...args),
       logId: this.logId,
       readRequest: () => this.#readRequest(),
-      ingestEntries: (domain, entries) => this.#ingestEntries(domain, entries),
-      rebuildDomainEngine: (...args) => this.#rebuildDomainEngine(...args),
     }
   }
 
@@ -12600,6 +12638,7 @@ export class LogSession {
     const session = this
     return this.#persistenceAccessView = {
       states: this.#states, checkpointBases: this.#checkpointBases, serviceCursors: this.#serviceCursors, voteCursors: this.#voteCursors,
+      addedToRestored: added => { this.#added = added },
       takeStoredVotes: async (domain, votes) => { if (votes.length > 0) await this.#entries.take(votesDomain(domain), votes, 'store') },
       peerCheckpoints: this.#peerCheckpoints,
       foldSnapshots: this.#foldSnapshots,

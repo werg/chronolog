@@ -6,7 +6,7 @@ import { MAX_KEYS_ASKED, type WholeKey } from './log-keys.js'
 import { KEY_SCHEME, assertKnownOptions, bytesToHex, compareBytes, hexToBytes, optionKeys, perfCount, perfMax, sha256Sync, throwHostFault, utf8, isPrincipalId, principalOf, type KeyHex, type PrincipalId, sameStep, type StepName } from '@chronolog/canonical'
 import { LOG_PRESENCE_TOPIC, logSignalDomain } from './log-signals.js'
 import type { ReferenceResult } from '@chronolog/datalog'
-import { computeFactId, decodeAnyEntry, encodeKernelCbor, entryId, entryRoot, importedFactOf, readVote, voteParts, type EntryHead, type EntryPart, verifyEnvelopeOuter, validateDeclaredContent, flowRulePermitsRead, verifySignedFact, type EncryptedFactEnvelope, type FactPart, type FactLabel, type NegentropyMessage, type SignedFact } from '@chronolog/kernel'
+import { computeFactId, decodeAnyEntry, encodeKernelCbor, entryId, entryRoot, importedFactOf, voteParts, type EntryHead, type EntryPart, verifyEnvelopeOuter, validateDeclaredContent, flowRulePermitsRead, verifySignedFact, type EncryptedFactEnvelope, type FactPart, type FactLabel, type NegentropyMessage, type SignedFact } from '@chronolog/kernel'
 import { buildProllyTree, diffProllyTreeHashes, mutateProllyTree, proveProllyLookup, proveProllyRange, rangeProllyEntries, type ProllyKeyMode, type ProveProllyRangeQuery } from '@chronolog/prolly'
 import {
   ContentAddressedStore,
@@ -23,13 +23,13 @@ import {
 } from '@chronolog/records'
 import { decodeStateNode } from '@chronolog/materializer/state-node'
 import { guestQuotaExcluded, guestQuotaItem, guestQuotaLookBackMs, guestQuotaNewKey, guestQuotaWindow, type GuestQuotaItem } from './log-guest-quota.js'
-import { createAuthorityFact, domainFactKey, factsNamedIn, historyRetentionOf, isBannedSigner, applyAuthorityFact, epochReaderExpired, partToAssertion, prepareAuthorityHooks, AUTHORITY_DOMAIN, AuthorityRegisters, evaluateAuthority, authorityStateOf, capable, deviceSubjectOf, opensGuestWrites, opensWrites, signsAs, signJoinAttestation, canonicalOrgGroups, validOrgGroups, MAX_ATTESTED_GROUPS, type JoinAttestation, verifyHostRequestSignature, guestStanding, guestContentStanding, isJoined, guestLimitsOf, canDecideDerivation, credentialOf, type HostRequestAction, type SignedHostRequest, laterSignedInGuest, guestMaySignal, signedInGuestOf, type SignedInGuest, mayRemove, viewSigners } from './datalog-authority.js'
+import { createAuthorityFact, domainFactKey, factsNamedIn, historyRetentionOf, isBannedSigner, applyAuthorityFact, epochReaderExpired, partToAssertion, prepareAuthorityHooks, AUTHORITY_DOMAIN, AuthorityRegisters, evaluateAuthority, authorityStateOf, capable, deviceSubjectOf, opensGuestWrites, opensWrites, signsAs, signJoinAttestation, canonicalOrgGroups, validOrgGroups, MAX_ATTESTED_GROUPS, type JoinAttestation, verifyHostRequestSignature, guestStanding, guestContentStanding, isJoined, guestLimitsOf, canDecideDerivation, credentialOf, type HostRequestAction, type SignedHostRequest, laterSignedInGuest, guestMaySignal, signedInGuestOf, type SignedInGuest, mayRemove, mayRestore, viewSigners } from './datalog-authority.js'
 import { registerRowAt, registerRowChanges, registerRowPath, registersFromRows } from './authority-index.js'
 import { resourceTarget } from './log-authority-view.js'
 import { accountSubject, can as canOn, PAGE } from '@chronolog/authority'
 import { declaredContent } from './log-programs.js'
 import { GENESIS_POSITION } from './domain-records.js'
-import { entryHolds, entryRow, votedOn, votesDomain, votesRecord, type OuterEntry } from './entry-log.js'
+import { entryHolds, entryRow, votedOn, votesDomain, votesRecord } from './entry-log.js'
 import { LISTED_AT_ONCE, signVote, type OwnVote } from './own-votes.js'
 import { domainFinalityAt, registryAt } from './datalog-authority.js'
 import { inCircle } from './circles.js'
@@ -81,6 +81,8 @@ interface HostLogState {
   /** Ingress events of the current rate window only. */
   ingressEvents: Array<{ readonly principal: string; readonly eventId: string; readonly time: number }>
   deleted: boolean
+  /** `StoredLogMeta.restored`. */
+  restored: boolean
 }
 
 /** The authority domain folded in authored order: the registers after each author time. */
@@ -732,7 +734,7 @@ export class LogService {
   }
 
   #saveMeta(log: HostLogState): void {
-    const meta: StoredLogMeta = { protocol: CHRONOLOG_PROTOCOL, genesis: genesisBytes(log.genesis), store: log.store, deleted: log.deleted }
+    const meta: StoredLogMeta = { protocol: CHRONOLOG_PROTOCOL, genesis: genesisBytes(log.genesis), store: log.store, deleted: log.deleted, ...(log.restored ? { restored: true } : {}) }
     this.#put(LogStoreKeys.meta(log.genesis.logId), meta)
   }
 
@@ -916,6 +918,7 @@ export class LogService {
       authorityVersion: auth.version,
       ingressEvents: ingress ?? [],
       deleted: meta.deleted,
+      restored: meta.restored === true,
     }
     this.#storedRegisters.set(log, authority)
     this.#touched.add(logId)
@@ -1000,7 +1003,7 @@ export class LogService {
     const initialEval = evaluateAuthority(authorityGenesisOf(genesis), registers)
     const log: HostLogState = {
       genesis, store: newStoreName(), authority: registers, authorityEval: initialEval, authorityEvalFor: registers, fold: null,
-      authorityVersion: '', ingressEvents: [], deleted: false,
+      authorityVersion: '', ingressEvents: [], deleted: false, restored: false,
     }
     this.#touched.add(logId)
     this.#logs.set(logId, log)
@@ -1263,7 +1266,7 @@ export class LogService {
 
   #standingOf(log: HostLogState, principalHex: PrincipalId): LogStanding {
     const standing = standingOf(authorityGenesisOf(log.genesis), log.authority, principalHex, this.#now())
-    return { ...standing, reads: standing.reads || isOpen(log.genesis) }
+    return { ...standing, reads: standing.reads || isOpen(log.genesis), ...(log.restored ? { restored: log.store } : {}) }
   }
 
   /** The rights' entries dated from `sinceMs` through the fact that removed `principalHex`, the last page of them, where it read them until then. */
@@ -1573,8 +1576,9 @@ export class LogService {
   }
 
   /** The authored-order fold of a log's authority facts (`evaluateLogAuthority`), at `time` if given. */
-  async #authorityAt(log: Pick<HostLogState, 'genesis'>, time?: number) {
-    return evaluateLogAuthority(log.genesis, await this.#authorityFacts(log.genesis.logId), time, true)
+  async #authorityAt(log: Pick<HostLogState, 'genesis'>, time?: number, more: readonly SignedFact[] = []) {
+    if (more.length > 0) await prepareAuthorityHooks({ facts: more })
+    return evaluateLogAuthority(log.genesis, [...await this.#authorityFacts(log.genesis.logId), ...more], time, true)
   }
 
   /** The fold behind `log.authority`, rebuilt after an authority fact arrives. */
@@ -1865,10 +1869,7 @@ export class LogService {
     this.#saveAuthority(log)
     await this.#negentropy(logId,AUTHORITY_DOMAIN).insert({timestamp:entry.authorTime,id:entry.factId})
     for (const lb of checked.fresh) await this.#putLockbox(log, lb)
-    if (log.authority.withdrawn.size > before.withdrawn.size || log.authority.hidden.size > before.hidden.size) for (const { domain } of log.genesis.domains) {
-      await this.#forgetEntries(log, domain, [...factsNamedIn(log.authority.withdrawn, domain)].filter(id => !before.withdrawn.has(domainFactKey(domain, id))), { withdrawn: true })
-      await this.#forgetHidden(log, domain, before)
-    }
+    await this.#forgetWithdrawn(log, before)
     this.#authorityChanges.push([logId, { before, after: log.authority, factId, authorTimeMs: authorTime }])
     return { ok: true, entry, factId }
   }
@@ -2028,7 +2029,7 @@ export class LogService {
       }
       return {
         authenticated, principalHex, genesis: log.genesis,
-        firstPages, bestCheckpoints, content, deltaEntries, cursors, votes, voteCursors, nowMs: this.#now(), groupEpochs, ...(prefetch ? { prefetch } : {}),
+        firstPages, bestCheckpoints, content, deltaEntries, cursors, votes, voteCursors, nowMs: this.#now(), groupEpochs, ...(prefetch ? { prefetch } : {}), ...(log.restored ? { restored: log.store } : {}),
         lockboxes,
       }
     })()
@@ -2193,8 +2194,8 @@ export class LogService {
       log.authorityEvalFor = log.authority
     }
     const evaluations = new Map<number, AuthorityRegisters>()
-    const admitted: (SubmitEntryResult | PendingEntry)[] = [], own: OuterEntry[] = []
-    for (const item of items) admitted.push(on === null ? await this.#admitEntry(log, logId, spec, { domain, ...item }, batch, evaluations) : await this.#admitVote(log, spec, on, item, batch, own, evaluations))
+    const admitted: (SubmitEntryResult | PendingEntry)[] = []
+    for (const item of items) admitted.push(on === null ? await this.#admitEntry(log, logId, spec, { domain, ...item }, batch, evaluations) : await this.#admitVote(log, spec, on, item, batch, evaluations))
     const pending = [...batch.values()]
     if (pending.length === 0) return admitted as SubmitEntryResult[]
     if (inlineNodes !== undefined && inlineNodes.size > 0) {
@@ -2208,7 +2209,6 @@ export class LogService {
     for (const entry of entries) {
       await this.#negentropy(logId, domain).insert({timestamp:entry.authorTime, id:entry.factId})
     }
-    for (const vote of own) await this.#adoptOwnVote(logId, on!, vote)
     return admitted.map(a => 'pendingIndex' in a ? { ok: true, entry: entries[a.pendingIndex]! } : a)
   }
 
@@ -2216,7 +2216,7 @@ export class LogService {
    * Check one entry of the votes on `on`: whoever a policy of that domain ever let vote may write there. Which votes
    * count for which times, and what they come to, is for the replicas.
    */
-  async #admitVote(log: HostLogState, spec: DomainRecord | undefined, on: string, { entry: bytes, key }: SubmitItem, batch: Map<string, PendingEntry>, own: OuterEntry[], evaluations: Map<number, AuthorityRegisters>): Promise<SubmitEntryResult | PendingEntry> {
+  async #admitVote(log: HostLogState, spec: DomainRecord | undefined, on: string, { entry: bytes, key }: SubmitItem, batch: Map<string, PendingEntry>, evaluations: Map<number, AuthorityRegisters>): Promise<SubmitEntryResult | PendingEntry> {
     const refuse = (code: 'INVALID_SIGNATURE' | 'UNAUTHORIZED' | 'PRINCIPAL_SUSPENDED' | 'BEFORE_GENESIS', reason: string) => ({ ok: false, code, reason }) as const
     // Of a private log, nobody hears more who has not shown that they may vote or are on it
     const telling = isOpen(log.genesis)
@@ -2243,7 +2243,8 @@ export class LogService {
     await this.#keepKey(logId, key)
     const { domain: _domain, ...pending } = row, admitted = { pendingIndex: batch.size, ...pending }
     batch.set(row.factId, admitted)
-    if (by === this.identity.id) own.push(outer)
+    // A vote of its own that it doesn't have: its store isn't the one it voted from
+    if (by === this.identity.id && !log.restored) { log.restored = true; this.#saveMeta(log) }
     return admitted
   }
 
@@ -2756,7 +2757,7 @@ export class LogService {
       this.#entryPage(log, domain, cursor, limit, committedOnly),
       this.#votePage(log, domain, options?.votesAfter, limit, committedOnly),
     )
-    return { entries: page.entries, votes: votes.entries, more: page.more || votes.more, next: page.next, nextVotes: votes.next }
+    return { entries: page.entries, votes: votes.entries, more: page.more || votes.more, next: page.next, nextVotes: votes.next, ...(log.restored ? { restored: log.store } : {}) }
   }
 
   /** The votes on `domain` after a cursor of their own. Nothing is read where nobody was asked for them, or nobody ever votes. */
@@ -2910,15 +2911,6 @@ export class LogService {
     })
   }
 
-  /** Go on after a vote of this service that it doesn't remember (its store was lost and given back), unless it is past it. */
-  async #adoptOwnVote(logId: string, domain: string, { entry, id }: OuterEntry): Promise<void> {
-    const key = EntryKeys.duty(logId, domain), duty = (await this.#get<VoteDuty>(key)) ?? NO_DUTY, atMs = entry.head.at!
-    if (duty.lastAtMs !== null && atMs <= duty.lastAtMs) return
-    // Its own are open: it reads no domain's group
-    const closed = 'parts' in entry ? readVote(entry.head, entry.parts)?.closed ?? -1 : -1
-    this.#put(key, { ...duty, after: bytesToHex(id), lastAtMs: atMs, closed: Math.max(duty.closed, closed) } satisfies VoteDuty)
-  }
-
   /**
    * The settlement policies of every binding `domain` ever had, latest first. Not the latest alone: the
    * voters a rotation replaces still close what lies before it, and replicas may refuse the
@@ -2950,8 +2942,9 @@ export class LogService {
     return result
   }
 
-  /** Whether this service has something to sign for the log: any of its domains, or the days of a change of who signs. */
+  /** Whether this service has something to sign for the log: any of its domains, or the days of a change of who signs. Nothing in a restored one (`StoredLogMeta.restored`). */
   #signsFor(log: HostLogState): boolean {
+    if (log.restored) return false
     return (log.authority.signersAsks.size > 0 && log.authority.signers.by === principalOf(this.identity.publicKeyHex)) || [AUTHORITY_DOMAIN, ...log.genesis.domains.map(d => d.domain)].some(d => this.#dutyPolicy(log, d) !== null)
   }
 
@@ -2999,7 +2992,7 @@ export class LogService {
         const log = await this.#getLog(id)
         let nextAt: number | null = null
         const owes = (at: number | null) => { if (at !== null) nextAt = nextAt === null ? at : Math.min(nextAt, at) }
-        const domains = this.#votedDomains(log)
+        const domains = log.restored ? [] : this.#votedDomains(log)
         // How far back a write can still wait to be closed past
         const longestMs = Math.max(0, ...domains.map(d => Math.max(d.windowMs, d.signs?.slackMs ?? 0)))
         for (const { domain, signs } of domains) {
@@ -3009,7 +3002,7 @@ export class LogService {
         // Every domain it votes on is closed past the writes of all: an application domain's cut is
         // bounded by the authority domain's, which may be quiet
         owes(await this.#closeDomains(log, domains, longestMs, given))
-        owes(await this.#countDays(log))
+        if (!log.restored) owes(await this.#countDays(log))
         // Kept with the log: a host may build a service for one call
         if ((await this.#get<number>(EntryKeys.nextVote(id))) !== nextAt) {
           if (nextAt === null) this.#del(EntryKeys.nextVote(id)); else this.#put(EntryKeys.nextVote(id), nextAt)
@@ -3486,7 +3479,7 @@ export class LogService {
     })
   }
 
-  async #checkRestoreRequest(logId: string, request: SignedHostRequest<{ readonly step: RestoreStep }> | undefined, step: RestoreStep): Promise<string> {
+  async #checkRestoreRequest(logId: string, request: SignedHostRequest<{ readonly step: RestoreStep }> | undefined, step: RestoreStep): Promise<PrincipalId> {
     if (request === undefined) throw new Error('RESTORE_UNAUTHORIZED: a signed restore_log request is required')
     const problem = request.body?.step !== step ? 'REQUEST_MISMATCH' : this.#requestProblem(request, 'restore_log', logId)
     if (problem !== null) throw new Error(`RESTORE_UNAUTHORIZED: ${problem}`)
@@ -3518,6 +3511,8 @@ export class LogService {
         return this.#restoreProgress(existing.genesis)
       }
       const meta = await this.#meta(logId)
+      // What this device has beyond a restored log is added to it. Nobody hears yet how much is there
+      if (meta?.restored === true && !meta.deleted) return {}
       const cached = this.#logs.get(logId)
       if ((meta !== null && !meta.deleted) || (cached !== undefined && !cached.deleted)) {
         throw new Error('LOG_EXISTS: this service holds the log')
@@ -3536,46 +3531,148 @@ export class LogService {
    */
   restoreRecords(logId: string, page: RestorePage, request: SignedHostRequest<{ readonly step: RestoreStep }>): Promise<RestoreProgress> {
     return this.#run(async () => {
-      await this.#checkRestoreRequest(logId,request,'records')
+      const by = await this.#checkRestoreRequest(logId,request,'records')
       const staged = await this.#restoring(logId)
-      if (!staged) throw new Error('RESTORE_NOT_BEGUN')
-      const spec = logRecordsOf(staged.genesis).find(d=>d.domain===page.domain)
-      const entries = page.entries ?? [], votes = page.votes ?? []
-      if (!spec || !Array.isArray(entries) || !Array.isArray(votes) || entries.length + votes.length > RESTORE_PAGE_ENTRIES) throw new Error('RESTORE_PAGE_INVALID')
-      const skew = this.#maxFutureSkewMs(staged.genesis, page.domain), records = votesRecord(spec)
-      for (const { entry, key } of votes as readonly GivenEntry[]) {
-        let read: ReturnType<typeof entryRow>
-        try { read = entryRow(logId, records, entry) } catch (err) { throwHostFault(err); throw new Error('RESTORE_ENTRY_INVALID', { cause: err }) }
-        const { row, outer } = read
-        if (!(key instanceof Uint8Array) || !entryHolds(outer, key)) throw new Error('RESTORE_ENTRY_INVALID')
-        if (await this.#stored(logId, records.domain, row.factId)) continue
-        await this.#keepKey(logId, key)
-        await this.#storeEntry(logId, row, skew)
-        await this.#negentropy(logId, records.domain).insert({ timestamp: row.authorTime, id: row.factId })
+      if (!staged) {
+        const log = await this.#restored(logId)
+        if (log === null) throw new Error('RESTORE_NOT_BEGUN')
+        return this.#addRecords(log, page, by)
       }
-      for (const entry of entries as readonly StoredLogEntry[]) {
-        if (entry?.domain !== page.domain || !validLogEntry(staged.genesis,spec,entry)) throw new Error('RESTORE_ENTRY_INVALID')
-        if (await this.#stored(logId,page.domain,entry.factId)) continue
-        await this.#storeEntry(logId, entry, skew)
-        await this.#negentropy(logId,page.domain).insert({timestamp:entry.authorTime,id:entry.factId})
-      }
+      const { entries, votes } = this.#checkedPage(staged.genesis, page)
+      await this.#storeRestored(staged.genesis, votes)
+      await this.#storeRestored(staged.genesis, entries)
       return this.#restoreProgress(staged.genesis)
     })
   }
 
+  /** The page's entries, and the votes on them as entries of their own domain with the keys they are by: every one verified. */
+  #checkedPage(genesis: DomainLogGenesis, page: RestorePage): { readonly entries: readonly (readonly [StoredLogEntry])[]; readonly votes: readonly (readonly [StoredLogEntry, Uint8Array])[] } {
+    const spec = logRecordsOf(genesis).find(d=>d.domain===page.domain)
+    const entries = page.entries ?? [], votes = page.votes ?? []
+    if (!spec || !Array.isArray(entries) || !Array.isArray(votes) || entries.length + votes.length > RESTORE_PAGE_ENTRIES) throw new Error('RESTORE_PAGE_INVALID')
+    const records = votesRecord(spec)
+    return {
+      votes: (votes as readonly GivenEntry[]).map(({ entry, key }) => {
+        let read: ReturnType<typeof entryRow>
+        try { read = entryRow(genesis.logId, records, entry) } catch (err) { throwHostFault(err); throw new Error('RESTORE_ENTRY_INVALID', { cause: err }) }
+        if (!(key instanceof Uint8Array) || !entryHolds(read.outer, key)) throw new Error('RESTORE_ENTRY_INVALID')
+        return [read.row, key] as const
+      }),
+      entries: (entries as readonly StoredLogEntry[]).map(entry => {
+        if (entry?.domain !== page.domain || !validLogEntry(genesis,spec,entry)) throw new Error('RESTORE_ENTRY_INVALID')
+        return [entry] as const
+      }),
+    }
+  }
+
+  /** Store the checked ones that aren't here yet, each at a fresh position; answers with those. */
+  async #storeRestored(genesis: DomainLogGenesis, rows: readonly (readonly [entry: StoredLogEntry, key?: Uint8Array])[]): Promise<StoredLogEntry[]> {
+    const { logId } = genesis, fresh: StoredLogEntry[] = []
+    for (const [entry, key] of rows) {
+      if (await this.#stored(logId, entry.domain, entry.factId)) continue
+      if (key !== undefined) await this.#keepKey(logId, key)
+      await this.#storeEntry(logId, entry, this.#maxFutureSkewMs(genesis, votedOn(entry.domain) ?? entry.domain))
+      await this.#negentropy(logId, entry.domain).insert({ timestamp: entry.authorTime, id: entry.factId })
+      fresh.push(entry)
+    }
+    return fresh
+  }
+
+  /** The log, if it is one that a device gave back and that still takes what others have beyond it. */
+  async #restored(logId: string): Promise<HostLogState | null> {
+    const log = this.#logs.get(logId) ?? await this.#load(logId)
+    return log !== null && !log.deleted && log.restored ? log : null
+  }
+
+  #governs(log: HostLogState, by: PrincipalId): boolean {
+    return capable(authorityGenesisOf(log.genesis), log.authority, by, 'govern', PAGE, this.#now())
+  }
+
   /**
-   * Open the staged log. This service's own votes among the staged ones are taken up as it opens, so its
-   * chain goes on after its last one rather than anew (which replicas would take as a lie).
+   * Add a page to a restored log, from a device that governs it. The log may have been given back by an older copy that
+   * doesn't know this device yet. Then its authority entries wait apart, for this device alone, until together with the
+   * log's own they show that it governs: they join the log then, and the other domains follow.
+   */
+  async #addRecords(log: HostLogState, page: RestorePage, by: PrincipalId): Promise<RestoreProgress> {
+    const { genesis } = log, { logId } = genesis, waiting = LogStoreKeys.adding(logId, by)
+    const { entries, votes } = this.#checkedPage(genesis, page)
+    if (!this.#governs(log, by)) {
+      if (page.domain !== AUTHORITY_DOMAIN) throw new Error('RESTORE_UNAUTHORIZED: only a device that governs the log adds to it')
+      for (const [entry] of entries) if (!await this.#stored(logId, AUTHORITY_DOMAIN, entry.factId)) this.#put(waiting + entry.factId, entry)
+      const rows = await this.#scan(waiting), added = rows.map(row => decodeRecord<StoredLogEntry>(row.value))
+      const { registers } = await this.#authorityAt(log, undefined, added.flatMap(e => e.publicFact ?? []))
+      if (!capable(authorityGenesisOf(genesis), registers, by, 'govern', PAGE, this.#now())) return {}
+      for (const row of rows) this.#del(row.key)
+      await this.#addAuthority(log, added.map(entry => [entry]))
+    } else if (page.domain === AUTHORITY_DOMAIN) {
+      await this.#addAuthority(log, entries)
+    } else {
+      const { withdrawn, hidden } = log.authority
+      const bare = entries.map(([entry]): readonly [StoredLogEntry] => {
+        const at = domainFactKey(page.domain, entry.factId)
+        if (withdrawn.has(at)) { const { publicFact: _fact, encryptedEnvelope: _envelope, ...stub } = entry; return [stub] }
+        if (!entry.publicFact && !entry.encryptedEnvelope && entry.pruned !== true && !hidden.has(at)) throw new Error('RESTORE_ENTRY_INVALID')
+        return [entry]
+      })
+      for (const entry of await this.#storeRestored(genesis, bare)) await this.#countGuest(log, entry)
+    }
+    await this.#storeRestored(genesis, votes)
+    return this.#restoreProgress(genesis)
+  }
+
+  /** Authority entries that a restored log lacked, whatever their dates: all of it is folded again, and what they withdraw or hide goes. */
+  async #addAuthority(log: HostLogState, entries: readonly (readonly [StoredLogEntry])[]): Promise<void> {
+    if ((await this.#storeRestored(log.genesis, entries)).length === 0) return
+    const before = log.authority, { registers } = await this.#authorityAt(log)
+    log.authority = registers
+    log.authorityEval = evaluateAuthority(authorityGenesisOf(log.genesis), registers)
+    log.authorityEvalFor = registers
+    log.fold = null
+    this.#saveAuthority(log)
+    await this.#forgetWithdrawn(log, before)
+  }
+
+  /** What the authority withdrew or hid since `before` goes from every domain. */
+  async #forgetWithdrawn(log: HostLogState, before: AuthorityRegisters): Promise<void> {
+    if (log.authority.withdrawn.size <= before.withdrawn.size && log.authority.hidden.size <= before.hidden.size) return
+    for (const { domain } of log.genesis.domains) {
+      await this.#forgetEntries(log, domain, [...factsNamedIn(log.authority.withdrawn, domain)].filter(id => !before.withdrawn.has(domainFactKey(domain, id))), { withdrawn: true })
+      await this.#forgetHidden(log, domain, before)
+    }
+  }
+
+  /** Index a guest's fact that came with a restore: the limits count it (log-guest-quota.ts), and it may carry a sign-in (signals). */
+  async #countGuest(log: HostLogState, { domain, publicFact: fact }: StoredLogEntry): Promise<void> {
+    const { genesis } = log, { logId } = genesis, spec = genesisRecordOf(genesis, domain)
+    if (fact === undefined || spec === undefined || domainLabel(spec) !== 'public') return
+    const id = computeFactId(fact), item = await this.#guestQuotaItemAt(log, id, fact)
+    if (item === null) return
+    this.#put(EntryKeys.guests(logId) + logTimeKey(item.t) + '-' + id, { id, domain, t: item.t, key: item.key, account: item.account, bytes: item.bytes } satisfies HeldGuestFact)
+    const signedIn = item.account != null ? signedInGuestOf(fact) : null
+    if (signedIn === null) return
+    const key = EntryKeys.signedInGuest(logId, idOf(fact.author))
+    this.#put(key, laterSignedInGuest(await this.#get<SignedInGuest>(key), signedIn))
+  }
+
+  /**
+   * Open the staged log, as one that takes what other devices have beyond it and in which this service signs
+   * nothing (`StoredLogMeta.restored`). For a device that added to such a log it is the end of that: nothing is staged.
    */
   completeRestore(logId: string, request: SignedHostRequest<{ readonly step: RestoreStep }>): Promise<DomainLogGenesis> {
     return this.#run(async () => {
       const staged = await this.#restoring(logId)
-      if (staged === null) throw new Error('RESTORE_NOT_BEGUN: call beginRestore first')
+      const added = staged === null ? await this.#restored(logId) : null
+      if (staged === null && added === null) throw new Error('RESTORE_NOT_BEGUN: call beginRestore first')
       const signerHex = await this.#checkRestoreRequest(logId, request, 'complete')
-      const { genesis } = staged
+      if (added !== null) {
+        for (const row of await this.#scan(LogStoreKeys.adding(logId, signerHex))) this.#del(row.key)
+        if (!this.#governs(added, signerHex)) throw new Error('RESTORE_UNAUTHORIZED: only a device that governs the log adds to it')
+        return added.genesis
+      }
+      const { genesis } = staged!
       const state = await this.#authorityAt({genesis})
-      if (!capable(authorityGenesisOf(genesis), state.registers, signerHex, 'govern', PAGE, this.#now())) {
-        throw new Error('RESTORE_UNAUTHORIZED: only who governs the restored log opens it')
+      if (!mayRestore(authorityGenesisOf(genesis), state.registers, signerHex, this.#now())) {
+        throw new Error('RESTORE_UNAUTHORIZED: only who governs the restored log opens it, or who made it while nobody who governs it was there')
       }
       for (const {domain} of genesis.domains) {
         for (const row of await this.#scan(EntryKeys.entries(logId,domain))) {
@@ -3588,7 +3685,7 @@ export class LogService {
         }
       }
       await this.#nameContent(logId, contentNamer.genesis, contentResourceHashes([genesis]))
-      this.#put(LogStoreKeys.meta(logId),{ protocol: CHRONOLOG_PROTOCOL, genesis: genesisBytes(genesis), store: newStoreName(), deleted: false } satisfies StoredLogMeta)
+      this.#put(LogStoreKeys.meta(logId),{ protocol: CHRONOLOG_PROTOCOL, genesis: genesisBytes(genesis), store: newStoreName(), deleted: false, restored: true } satisfies StoredLogMeta)
       this.#putAuthority(logId, null, state.registers)
       this.#logs.delete(logId)
       this.#del(LogStoreKeys.restoring(logId))
@@ -3597,30 +3694,8 @@ export class LogService {
       restored.entries = null
       restored.sealed = null
       const log = await this.#getLog(logId)
-      // The guest facts the limits count, indexed again (log-guest-quota.ts)
       for (const spec of genesis.domains) {
-        if (domainLabel(spec) !== 'public') continue
-        const domain = spec.domain
-        for (const row of await this.#scan(EntryKeys.entries(logId, domain))) {
-          const fact = decodeRecord<StoredLogEntry>(row.value).publicFact
-          if (fact === undefined) continue
-          const id = computeFactId(fact)
-          const item = await this.#guestQuotaItemAt(log, id, fact)
-          if (item !== null) this.#put(EntryKeys.guests(logId) + logTimeKey(item.t) + '-' + id, { id, domain, t: item.t, key: item.key, account: item.account, bytes: item.bytes } satisfies HeldGuestFact)
-          // And the sign-ins the restored guest facts carried (signals)
-          const signedIn = item?.account != null ? signedInGuestOf(fact) : null
-          if (signedIn !== null) {
-            const key = EntryKeys.signedInGuest(logId, idOf(fact.author))
-            this.#put(key, laterSignedInGuest(await this.#get<SignedInGuest>(key), signedIn))
-          }
-        }
-      }
-      for (const spec of logRecordsOf(genesis)) {
-        const records = votesRecord(spec)
-        for (const row of await this.#scan(EntryKeys.entries(logId, records.domain))) {
-          const { outer } = entryRow(logId, records, decodeRecord<StoredLogEntry>(row.value).entry!)
-          if (bytesToHex(outer.entry.head.by) === this.identity.id) await this.#adoptOwnVote(logId, spec.domain, outer)
-        }
+        if (domainLabel(spec) === 'public') for (const row of await this.#scan(EntryKeys.entries(logId, spec.domain))) await this.#countGuest(log, decodeRecord<StoredLogEntry>(row.value))
       }
       return genesis
     })
@@ -3637,7 +3712,7 @@ export class LogService {
       const signerHex = await this.#checkRestoreRequest(logId, request, 'abort')
       if (signerHex !== this.identity.id) {
         const state = await this.#authorityAt(staged)
-        if (!capable(authorityGenesisOf(staged.genesis), state.registers, signerHex, 'govern', PAGE, this.#now())) {
+        if (!mayRestore(authorityGenesisOf(staged.genesis), state.registers, signerHex, this.#now())) {
           throw new Error('RESTORE_UNAUTHORIZED')
         }
       }

@@ -444,7 +444,7 @@ describe('log session robustness', () => {
     offset = 0
     expect((await skewed.syncWithHost()).rejected).toEqual([])
     offset = -60 * 60_000
-    expect((await skewed.reconcileWithHost('team')).complete).toBe(true)
+    await expect(skewed.addToRestored()).resolves.toBeUndefined()
     offset = 60 * 60_000
     // A signal stream's signed request is fresh on the host's clock too
     const heard = new AbortController()

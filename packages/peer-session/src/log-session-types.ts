@@ -321,6 +321,8 @@ export interface BootResponse {
    * A hint, never a grant: what programs may use is what their bindings say.
    */
   readonly prefetch?: readonly string[]
+  /** As in `PullAfterResponse`. */
+  readonly restored?: string
 }
 
 export interface PublishedExportView {
@@ -1038,6 +1040,8 @@ export interface PullAfterResponse {
   readonly votes: readonly StoredLogEntry[]
   /** Pass back as `votesAfter`. */
   readonly nextVotes: string
+  /** Where the service has the log back from a device, and signs nothing in it (`StoredLogMeta.restored`): the name of its store. */
+  readonly restored?: string
 }
 
 /** A domain's finality as this replica sees it (`LogSession.finality`). */
