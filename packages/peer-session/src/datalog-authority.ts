@@ -3765,6 +3765,21 @@ export function epochReaderExpired(stateOf: () => AuthorityState, regs: Authorit
   return t > first
 }
 
+/**
+ * How many expiries of `regs` lie before authority time `at` (a right holds through its own expiry).
+ * Between two authority facts, rights change only where this number does.
+ */
+export function expiriesBefore(regs: AuthorityRegisters, at: number): number {
+  const { expiries } = indexesOf(regs)
+  let lo = 0
+  for (let hi = expiries.length; lo < hi;) {
+    const mid = (lo + hi) >> 1
+    if (expiries[mid]! < at) lo = mid + 1
+    else hi = mid
+  }
+  return lo
+}
+
 /** Whether some expiry `u` in sorted `expiries` passed between authority times `from` and `to`: `from <= u < to`. */
 function expiryPassed(expiries: readonly number[], from: number, to: number): boolean {
   if (from >= to) return false

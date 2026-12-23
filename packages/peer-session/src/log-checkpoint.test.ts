@@ -7,7 +7,7 @@ import { describe, expect, it, vi } from 'vitest'
 import * as checkpointInstaller from './log-session-checkpoints.js'
 import { LogApplicationSession } from './log-application.js'
 import { notaryPolicy, type AnchorStatement } from './log-anchors.js'
-import { AUTHORITY_DOMAIN } from './datalog-authority.js'
+import { AUTHORITY_DOMAIN, deviceSubjectOf } from './datalog-authority.js'
 import { signCheckpointClaim } from './log-signatures.js'
 import {
   LogService, LogSession, admitPrincipal, buildLogGenesis, createLog, createLogIdentity, encodeCheckpointBundle, groupEpoch, generateEpochKey, publishCheckpointClaim, publishExportedView,
@@ -601,6 +601,40 @@ describe('checkpoints: a reader starts from the newest trusted checkpoint, not f
     expect((await reopened.query<{ n: number }>('counter', null)).n).toBe(53)
     await reopened.close()
     await app.close()
+  }, 120_000)
+
+  it('a role ends between two entries: a device that was there all along and one that starts after it fold the same', async () => {
+    const { host, now, settlement, settle, clock } = anchoringService()
+    const owner = createLogIdentity(), member = createLogIdentity()
+    const genesis = await createLog(host, { creator: owner, finality: settlement, domains: [{ domain: 'app', isDefaultDomain: true, topics: ['who'] }] })
+    await admitPrincipal(host, genesis.logId, { admitter: owner, principalHex: member.publicKeyHex, role: 'writer' })
+    const open = (identity: LogPrincipalIdentity, checkpoints?: { readonly publishEvery?: number, readonly trust?: 'none' }) =>
+      LogApplicationSession.open({ genesis, identity, host, store: new MemoryBytesStore(), syncIntervalMs: 0, now, ...(checkpoints !== undefined ? { checkpoints } : {}) })
+    const there = await open(owner, { publishEvery: 5 })
+    const program = 'export default { reduce(state, tx, ctx) { return { ok: true, state: [...(state ?? []), ctx.can("administrator", tx.author)] } }, query(state) { return state } }'
+    const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
+    const setup = new LogSession({ logId: genesis.logId, identity: owner, host, domains: genesis.domains, modules: { cas, sandbox: new QuickJsSandbox() }, now })
+    await setup.bootFromHost()
+    expect((await setup.bindTopic({ domain: 'app', topic: 'who', module: `cas:sha256-${await cas.put(new TextEncoder().encode(program), [], 'public')}`, initialState: [] })).ok).toBe(true)
+    const endsAtMs = now() + 3_600_000
+    expect((await setup.submitAuthority([{ relation: 'grant', subject: deviceSubjectOf(member.publicKeyHex), role: 'admin', target: 'page', untilMs: endsAtMs }])).ok).toBe(true)
+    const writer = await open(member)
+    for (let i = 0; i < 6; i++) await writer.write('who', 'ask', { i })
+    await settle(writer, there)
+    clock.offsetMs += 3_600_001
+    await writer.write('who', 'ask', { i: 6 })
+    // Starts at the checkpoint, so the entry after the end is the first it folds
+    const later = await open(createLogIdentity())
+    const replaying = await open(createLogIdentity(), { trust: 'none' })
+    await settle(writer, there, later, replaying)
+    expect(later.session.checkpointBaseOf('app')?.entryCount).toBe(6)
+    expect(replaying.session.checkpointBaseOf('app')).toBeUndefined()
+    const states = await Promise.all([there, writer, later, replaying].map(app => app.query('who', {})))
+    const expected = [true, true, true, true, true, true, false]
+    expect(states).toEqual([expected, expected, expected, expected])
+    expect(new Set([there, writer, later, replaying].map(app => app.session.getEngine('app').computeStateRoot())).size).toBe(1)
+    for (const app of [there, writer, later, replaying]) await app.close()
+    setup.dispose?.()
   }, 120_000)
 
   it('read evidence: a reader started from a checkpoint reads checkpoint-trusted computation and checkpoint availability, one that trusts none replays the whole history, and all count the same final facts, across reopen', async () => {
