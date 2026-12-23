@@ -131,7 +131,7 @@ Kernel : (State, Operation) -> State
 ```
 
 - **Offline authoring:** devices sign and persist operations before any network I/O and materialize them locally at once.
-- **Partitioned state roots:** each topic hash is recomputed only when the topic changes. Topic hashes combine into one root per partition (the `public` partition plus one per key group), and partition roots combine into the log's `stateRoot` (`chronolog/state/v4`); history digests work the same way. A blind host and every full replica agree on the `public` partition, whatever groups they can decrypt (`session.partitionRoots()`).
+- **State roots:** each domain's state is one tree with one root (docs/STATE_TREE.md): its topics, programs and last writes, each author's last write and the imported facts. A new root costs what changed. A device without a private domain's key computes no root for it and folds the others the same.
 - **Changed plans:** the kernel compares exact command sequences and reuses only a valid common prefix. For the chronological program, a late earlier-timestamped operation rewinds and replays the affected suffix. A local open-profile success is provisional until the selected authority policy establishes acceptance ([measured chronological replay costs](PERFORMANCE.md#ordered-sqlite-insertion)).
 - **One CAS object model:** every artifact is a canonical explicit-link `CasNode`, `hash = hashDomain('cas', cbor([bytes, sortedUniqueLinks]))`:
 
@@ -364,7 +364,7 @@ pnpm package:pack        # @chronolog/pack
 
 ## Documentation
 
-- [Chronolog CRDT Contract](CRDT_CONTRACT.md): formal invariants for ordering, partitioned state roots, the public/encrypted partition, reducers, SQLite-CAS, key groups, admission, seals, builders, signals and snapshot verification.
+- [Chronolog CRDT Contract](CRDT_CONTRACT.md): formal invariants for ordering, state roots, the public/encrypted partition, reducers, SQLite-CAS, key groups, admission, seals, builders, signals and snapshot verification.
 - [Chronolog Datalog Formal Specification](DATALOG_SPEC.md): normative semantics, canonical encoding, prolly-tree proof keys and multi-evaluator parity law for `@chronolog/datalog`.
 - [Unified CAS, Packages, Derivations & Registry](PACKAGES_AND_DERIVATIONS.md): CAS formats, fuel and WASM instrumentation, mirrors, `$builders`, `@chronolog/pack` and the registry log.
 - [Derivations, claims, challenges and sanctions](DERIVATIONS.md): one derivation model, salted private inputs, independent computation verification, quorum-resolved challenges and sanctions.
