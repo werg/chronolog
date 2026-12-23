@@ -1,5 +1,5 @@
 import { bytesToHex } from '@chronolog/canonical'
-import { residentValue, TopicState, type DomainRows, type TopicPage } from '@chronolog/kernel'
+import { residentValue, TopicPage, TopicState, type DomainRows } from '@chronolog/kernel'
 import { MemoryBytesStore } from '@chronolog/records'
 import { describe, expect, it } from 'vitest'
 import { DomainTree, stateKeyOf, type StateNode } from './domain-tree.js'
@@ -140,6 +140,44 @@ describe.each([['public', undefined], ['private', stateKeyOf(new Uint8Array(32).
     await (back.topics.raw('big-1') as TopicPage).hydrate()
     expect(back.topics.get('big-1')).toEqual(topics['big-1'])
   })
+})
+
+it.each([['public', undefined], ['private', stateKeyOf(new Uint8Array(32).fill(7), 3, id(1), 'app')]] as const)('a %s state that was opened and changed, topics gone with it, is saved as the same state made anew', async (_name, key) => {
+  let seed = 7
+  const random = (n: number): number => { seed = (seed + 0x6D2B79F5) | 0; let t = Math.imul(seed ^ (seed >>> 15), 1 | seed); t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t; return Math.floor(((t ^ (t >>> 14)) >>> 0) / 2 ** 32 * n) }
+  for (let round = 0; round < 100; round++) {
+    const topics: Record<string, unknown> = Object.fromEntries(Array.from({ length: 1 + random(60) }, (_, t) => {
+      const size = [20, 200, 900, 1_300][random(4)]!
+      return [`topic-${t}`, Object.fromEntries(Array.from({ length: random(random(4) === 0 ? 60 : 6) }, (_, i) => [`k${i}`, random(2) === 0 ? 'x'.repeat(random(size)) : { text: 'y'.repeat(random(size)), tags: { a: i } }]))]
+    }))
+    const kept = store(), maker = new DomainTree(key), made = maker.save(rowsOf(topics))
+    kept.keep(made.nodes)
+    const tree = new DomainTree(key, kept)
+    let rows = await tree.open(made.ref)
+    for (let step = 0; step < 4; step++) {
+      const names = [...rows.topics.keys()], changed = names[random(names.length)], many = random(3) === 0
+      const next = { ...rows, topics: new TopicState(), programs: new Map(rows.programs), writes: new Map(rows.writes) }
+      for (const name of names) {
+        if (many && random(10) < 8) { next.programs.delete(name); next.writes.delete(name); delete topics[name] }
+        else if (name !== changed) next.topics.set(name, rows.topics.raw(name))
+        else {
+          const page = rows.topics.raw(name)
+          if (page instanceof TopicPage) await page.hydrate()
+          next.topics.set(name, topics[name] = Object.fromEntries(Object.entries(stateOf(rows, name) as object).filter(() => random(10) < 2)))
+        }
+      }
+      rows = next
+      const saved = tree.save(rows), anew = new DomainTree(key), all = anew.save({ ...rows, topics: rowsOf(topics).topics })
+      kept.keep(saved.nodes)
+      expect(saved.ref).toEqual(all.ref)
+      // Every part of it was handed out at some time
+      const reached = new Set<string>(), way = [saved.ref.hash]
+      for (let hash = way.pop(); hash !== undefined; hash = way.pop()) if (!reached.has(hash)) { reached.add(hash); way.push(...kept.nodes.get(hash)!.links) }
+      expect(reached).toEqual(new Set(all.nodes.map(node => node.hash)))
+      anew.close()
+    }
+    maker.close(); tree.close()
+  }
 })
 
 it('a private state has another root under each key, and none without its key', async () => {
