@@ -1,3 +1,4 @@
+import { principalOf } from '@chronolog/canonical'
 import { describe, expect, it } from 'vitest'
 import { committeePolicy, equivocatorsOf, MAX_SETTLEMENT_WEIGHT, quorumOf, refuseQuorumOf, resolveSettlement, settlementPolicyProblem, staticSignerSegments } from './log-anchors.js'
 import { createLogIdentity } from './log-session-identity.js'

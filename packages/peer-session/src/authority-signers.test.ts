@@ -144,7 +144,7 @@ describe('who signs for a log', () => {
     const [owner, tablet, passkey, code] = Array.from({ length: 4 }, createLogIdentity) as [LogPrincipalIdentity, LogPrincipalIdentity, LogPrincipalIdentity, LogPrincipalIdentity]
     const p = await log(owner, { signers: passkeys(passkey, code) }), step = async () => (await p.regs()).signers.step.number
     expect(await p.submit(owner, [{ relation: 'admit', principalHex: tablet.publicKeyHex, accountId: 'owner' }])).toBe('ok')
-    expect(await p.ask(owner, { admit: signerId(tablet.publicKeyHex), lists: { roots: 1, closings: 1 } })).toBe('ok')
+    expect(await p.ask(owner, { admit: tablet.id, lists: { roots: 1, closings: 1 } })).toBe('ok')
     await p.vote()
     // Somebody with the passkey dates theirs back by six days: it does not count from then
     p.pass(6 * DAY)

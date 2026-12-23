@@ -48,7 +48,7 @@ describe('the keys a log keeps by their ids', () => {
   })
 })
 
-const quickFinality = (service: LogService) => notaryPolicy(service.info().anchorKeyHex, { slackMs: 1_000, intervalMs: 0 })
+const quickFinality = (service: LogService) => notaryPolicy(service.info().voterKeyHex, { slackMs: 1_000, intervalMs: 0 })
 const PRIVATE = [{ domain: 'notes', privacy: { content: { group: 'c'.repeat(64) } }, isDefaultDomain: true, topics: ['notes'] }]
 
 describe('asking the service for keys', () => {

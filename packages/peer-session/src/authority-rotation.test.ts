@@ -8,7 +8,7 @@ import {
 } from './index.js'
 import { certifyDomain, putFinalityCertificate, verifyFinalityCertificate } from './finality-certificate.js'
 import type { OpenedEntry } from './entry-log.js'
-import { giveVotes, signedVote, voterOf, votesBy, votesFor, votesOf } from './votes.fixture.js'
+import { giveVotes, signedVote, votesBy, votesFor, votesOf } from './votes.fixture.js'
 
 /**
  * A `domain_finality` fact for the authority domain itself: the signers it replaces decide it and
@@ -247,7 +247,7 @@ it('a device that starts from a checkpoint past the rotation follows the new sig
     // Only what lies past the checkpoint is sent to it: nothing the old signer signed
     for (const domain of ['authority', 'd']) {
       await joiner.ingestPeerFacts(domain, own.heldFacts(domain)!.filter(f => f.authorTime! > cut))
-      await joiner.ingestPeerVotes(domain, votesOf(own, domain, v => youngs.some(y => voterOf(y.identity.publicKeyHex) === bytesToHex(v.head.by))))
+      await joiner.ingestPeerVotes(domain, votesOf(own, domain, v => youngs.some(y => y.identity.id === bytesToHex(v.head.by))))
     }
   }
   expect(through(joiner)).toBeGreaterThanOrEqual(later)
@@ -286,18 +286,18 @@ it('an offline certificate follows the rotation from the genesis alone; the repl
   }
 
   // The old signers alone, closing on and on over what they hold: nothing past the rotation is final by them
-  const olders = olds.map(s => s.identity), theirs = (vote: OpenedEntry) => olders.some(o => voterOf(o.publicKeyHex) === bytesToHex(decodeEntry(vote.entry).head.by))
+  const olders = olds.map(s => s.identity), theirs = (vote: OpenedEntry) => olders.some(o => o.id === bytesToHex(decodeEntry(vote.entry).head.by))
   const opened = (await own.openedVotes('authority')).filter(theirs), late = clock.t + 100_000
   const goesOn = (o: Identity, after?: string) => signedVote(o, { logId: genesis.logId, domain: 'authority', at: late, after, closed: late - SLACK })
   const more = await Promise.all(olders.map(o => goesOn(o, votesBy(own, 'authority', o.publicKeyHex).at(-1)?.id)))
-  const stale = await certifyDomain(cas, { ...held, domain: 'authority', votes: [], authorityVotes: [...opened, ...more.map(({ entry }) => ({ entry, sealing: null }))] })
+  const stale = await certifyDomain(cas, { ...held, domain: 'authority', votes: [], authorityVotes: [...opened, ...more.map(({ entry, key }) => ({ entry, key, sealing: null }))] })
   expect(stale.certificate.cut).toEqual({ lane: 'authored-order', finalThroughMs: at })
 
   // Second votes that never list the rotation, after those before it: a reader with the genesis alone cannot tell
   const hiding = await Promise.all(olders.map(o => goesOn(o, votesBy(own, 'authority', o.publicKeyHex).filter(v => v.head.at! < at).at(-1)?.id)))
   const hidden = await certifyDomain(cas, {
     ...held, domain: 'authority', authorityFacts: before, votes: [],
-    authorityVotes: [...opened.filter(v => decodeEntry(v.entry).head.at! < at), ...hiding.map(({ entry }) => ({ entry, sealing: null }))],
+    authorityVotes: [...opened.filter(v => decodeEntry(v.entry).head.at! < at), ...hiding.map(({ entry, key }) => ({ entry, key, sealing: null }))],
   })
   expect(hidden.certificate.segments).toHaveLength(1)
   expect((hidden.certificate.cut as { finalThroughMs: number }).finalThroughMs).toBeGreaterThan(at)

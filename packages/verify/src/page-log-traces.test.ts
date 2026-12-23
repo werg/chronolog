@@ -25,10 +25,10 @@ import { lyingAbout } from '../../peer-session/src/checkpoint-state-fixture.js'
 import {
   admitAs, admitPrincipal, createLog, createLogIdentity, encodeCheckpointBundle, generateEpochKey, groupEpoch,
   LogApplicationSession, LogService, LogSession, notaryPolicy, removeDeviceAndRotateGroup,
-  sealGroupLockbox, type LogCheckpoint, type LogPrincipalIdentity,
+  sealGroupLockbox, type LogPrincipalIdentity,
 } from '@chronolog/peer-session'
 import { DstCluster } from './dst.js'
-import { rootSaidBy, voterOf } from '../../peer-session/src/votes.fixture.js'
+import { rootSaidBy } from '../../peer-session/src/votes.fixture.js'
 import { runTlaTraceValidation, type TraceRecorder } from './tla.js'
 
 const REPO_ROOT = resolve(import.meta.dirname, '../../..')
@@ -194,7 +194,7 @@ describe('live page-log traces against the TLA+ specifications', () => {
       closes.push(() => app.close())
       return app
     }
-    const sealerOf = (checkpoint: LogCheckpoint | null) => checkpoint === null ? 'none' : bytesToHex(checkpoint.votes[0]!.head.by) === voterOf(owner.publicKeyHex) ? 's1' : 's2'
+    const sealerOf = (checkpoint: Awaited<ReturnType<LogService['getLatestCheckpoint']>>) => checkpoint === null ? 'none' : bytesToHex(checkpoint.votes[0]!.head.by) === owner.id ? 's1' : 's2'
     const WRITES = 12
     const base = { adoptedKind: 'none', adoptedSealer: 'none', adoptedFrontier: 0, adoptedForged: false, ownCacheSealed: false, checkpointSigned: false, rejectedMem: { $tlaSet: [] }, factsHeld: false }
     const frontiers = new Map<number, number>()

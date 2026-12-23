@@ -10,8 +10,6 @@ import { reconcilePeerSessions } from './log-peer-facts.js'
 import { buildLogGenesis, createLog, createLogIdentity, encodeCheckpointBundle, LogService, LogSession } from './log-session.js'
 import type { LogServiceApi } from './log-service-runtime.js'
 import type { DomainLogGenesis, DomainOptions } from './log-session-types.js'
-import { checkpointStateRoot } from './log-session-checkpoint-format.js'
-import { signCheckpointClaim } from './log-signatures.js'
 import { anchorBinding, finalityBinding } from './domain-records.js'
 import { orderingKeyOf } from './ordering-key.fixture.js'
 import { nameOrderers, withPasskey } from './ordering-step.fixture.js'
@@ -218,7 +216,7 @@ describe('a domain its sequencer orders', () => {
     await gossip(a, cold)
     expect([live(cold), finalTexts(cold)]).toEqual([['x', 'wait'], ['x', 'wait']])
     expect([live(r), finalTexts(r)]).toEqual([['x', 'wait'], ['x', 'wait']])
-    expect((await r.exportCheckpoint('notes'))!.stateRoot).toBe((await cold.exportCheckpoint('notes'))!.stateRoot)
+    expect((await r.exportCheckpoint('notes'))!.base.stateRoot).toBe((await cold.exportCheckpoint('notes'))!.base.stateRoot)
   }, 120_000)
 
   it.each(['in authored order', 'in its sequencer’s order'])('runs a fact’s program once on each device, though it turns final under newer writes, %s', async order => {
@@ -347,9 +345,8 @@ describe('a domain its sequencer orders', () => {
     for (let i = 0; i < 3; i++) await settle(clock, WINDOW + 10, a, w, q)
     const bundle = (await a.exportCheckpoint('notes'))!
     const { height, head } = a.finality('notes').sequence!
-    expect(bundle.header.sequence).toMatchObject({ height, head })
-    const claim = signCheckpointClaim(owner, { logId: genesis.logId, domain: 'notes', throughMs: bundle.header.throughMs, stateRoot: bundle.stateRoot })
-    const checkpoint = { domain: 'notes', throughMs: bundle.header.throughMs, stateRoot: bundle.stateRoot, claim }
+    expect(bundle.base.height).toBe(height)
+    const checkpoint = (await a.signCheckpoint(bundle.base))!
     const fresh = open(genesis, createLogIdentity(), clock)
     await fresh.ingestPeerFacts(AUTHORITY_DOMAIN, facts)
     await giveVotes(a, fresh)
@@ -361,15 +358,6 @@ describe('a domain its sequencer orders', () => {
     await settle(clock, SLACK + 10, a, w, q, fresh)
     for (const s of [a, w, q, fresh]) expect(live(s)).toEqual(['late', 'x', 'after'])
     expect(fresh.finality('notes').sequence!.head).toBe(a.finality('notes').sequence!.head)
-    // A header that states no height for a domain on the lane is no checkpoint of it
-    const { sequence: _, ...header } = bundle.header
-    const bare = { ...bundle, header, stateRoot: checkpointStateRoot(header) }
-    const bareClaim = signCheckpointClaim(owner, { logId: genesis.logId, domain: 'notes', throughMs: header.throughMs, stateRoot: bare.stateRoot })
-    const other = open(genesis, createLogIdentity(), clock)
-    await other.ingestPeerFacts(AUTHORITY_DOMAIN, facts)
-    await giveVotes(a, other)
-    expect(await other.installCheckpoints([{ checkpoint: { ...checkpoint, stateRoot: bare.stateRoot, claim: bareClaim }, bundle: encodeCheckpointBundle(bare) }]))
-      .toEqual({ installed: [], refused: [{ domain: 'notes', reason: 'CHECKPOINT_SEQUENCE_INVALID' }] })
   }, 180_000)
 
   it('is certified offline: a stranger replays the certificates and gets the settled order', async () => {

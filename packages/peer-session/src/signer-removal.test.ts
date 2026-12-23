@@ -8,7 +8,7 @@ import { describe, expect, it, onTestFinished } from 'vitest'
 import { AUTHORITY_DOMAIN, LogApplicationSession, LogService, LogSession, createLog, createLogIdentity, deviceSubjectOf, sharedPolicy, type LogPrincipalIdentity, type SettlementPolicy } from './index.js'
 import { votesDomain } from './entry-log.js'
 import type { GivenEntry } from './log-session-types.js'
-import { signedVote, voterOf, votesBy } from './votes.fixture.js'
+import { signedVote, votesBy } from './votes.fixture.js'
 
 const SLACK = 1_000, T0 = 1_000_000
 const PROGRAM = 'export default { reduce(s, tx) { return { ok: true, state: (s || 0) + 1 } }, query(s) { return s } }'

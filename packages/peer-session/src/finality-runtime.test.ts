@@ -216,16 +216,16 @@ describe('the finality guard drops a violating decision, reports it and keeps th
   })
 })
 
-/** The anchor-quorum program: one signer, quorum 1, slack 10; fact 1 at 5 listed in time, then closed at 100. */
+/** The anchor-quorum program: one signer, quorum 1; fact 1 at 5 listed in time, then closed through 90. */
 const wasm = readFileSync(resolve(import.meta.dirname, '../wasm/finality-anchor-quorum.wasm'))
 const a = bytesToHex(sha256Sync(utf8('signer a'))) as PrincipalId
 const binding: BindingSegmentInput = {
   from: Number.NEGATIVE_INFINITY, bindingRef: 'b0', program: ANCHOR_QUORUM_PROGRAM,
-  context: () => ({ quorum: 1, equivocators: null, slackMs: 10, segments: [{ from: Number.NEGATIVE_INFINITY, signers: [a] }], signersKnownThrough: Number.POSITIVE_INFINITY, selfDetermined: false }),
+  context: () => ({ quorum: 1, equivocators: null, segments: [{ from: Number.NEGATIVE_INFINITY, signers: [a] }], signersKnownThrough: Number.POSITIVE_INFINITY, selfDetermined: false }),
 }
 const evidence: VoteEvidence[] = [
-  { kind: 'statement', signer: a, seq: 0, atMs: 6, covers: [[id(1), 5]] },
-  { kind: 'statement', signer: a, seq: 1, atMs: 100, covers: [] },
+  { kind: 'vote', by: a, place: 0, at: 6, closed: Number.NEGATIVE_INFINITY, lists: [[id(1), 5]] },
+  { kind: 'vote', by: a, place: 1, at: 100, closed: 90, lists: [] },
 ]
 const input = (seed: () => readonly VoteEvidence[] = () => evidence) => ({ held: [fact(1, 5)], bindings: [binding], ceiling: Number.POSITIVE_INFINITY, seed })
 

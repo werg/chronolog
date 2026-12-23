@@ -14,7 +14,6 @@ import { memoryFrameLanePair, PeerFactLink, reconcilePeerSessions } from './log-
 import { buildLogGenesis, createLogIdentity, encodeCheckpointBundle, groupEpoch, LogSession } from './log-session.js'
 import { generateEpochKey } from './log-session-identity.js'
 import type { DomainLogGenesis, DomainOptions } from './log-session-types.js'
-import { signCheckpointClaim } from './log-signatures.js'
 import { orderingKeyOf } from './ordering-key.fixture.js'
 import { nameOrderers, withPasskey } from './ordering-step.fixture.js'
 import { SEQUENCE_REGISTRY, STANDARD_USES } from './program-registry.js'
@@ -340,13 +339,11 @@ describe.each(['bft-qc', 'crash-quorum'] as const)('a %s domain whose batches na
     for (let i = 0; i < 2; i++) await mesh.settle()
     clock.t += 61_000
     for (let i = 0; i < 3; i++) await mesh.settle()
-    const bundle = (await owner.exportCheckpoint('pay'))!, { throughMs } = bundle.header, { stateRoot } = bundle
-    const claim = signCheckpointClaim(ids[0]!, { logId: genesis.logId, domain: 'pay', throughMs, stateRoot })
+    const bundle = (await owner.exportCheckpoint('pay'))!, checkpoint = (await owner.signCheckpoint(bundle.base))!
     mesh.cut(sessions[last]!)
     const fresh = await open(genesis, ids[last]!, clock)
     await fresh.ingestPeerFacts(AUTHORITY_DOMAIN, facts)
     await giveVotes(owner, fresh)
-    const checkpoint = { domain: 'pay', throughMs, stateRoot, claim }
     expect(await fresh.installCheckpoints([{ checkpoint, bundle: encodeCheckpointBundle(bundle) }])).toEqual({ installed: ['pay'], refused: [] })
     expect(finalTexts(fresh, 'pay')).toEqual([])
     for (const s of sessions) if (s !== sessions[last]) mesh.link(s, fresh)
@@ -624,9 +621,8 @@ describe('different orderings in one log', () => {
     const bundles = []
     for (const domain of ['notes', 'seq']) {
       const bundle = (await owner!.exportCheckpoint(domain))!
-      expect(bundle.header.sequence === undefined).toBe(domain === 'notes')
-      const { throughMs } = bundle.header, { stateRoot } = bundle
-      bundles.push({ checkpoint: { domain, throughMs, stateRoot, claim: signCheckpointClaim(ids[0]!, { logId: genesis.logId, domain, throughMs, stateRoot }) }, bundle: encodeCheckpointBundle(bundle) })
+      expect(bundle.base.height === undefined).toBe(domain === 'notes')
+      bundles.push({ checkpoint: (await owner!.signCheckpoint(bundle.base))!, bundle: encodeCheckpointBundle(bundle) })
     }
     expect(await quick.installCheckpoints(bundles)).toEqual({ installed: ['notes', 'seq'], refused: [] })
     await reconcilePeerSessions(owner!, quick)
