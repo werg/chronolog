@@ -779,7 +779,7 @@ export const vfsComponent = {
         { name: 'writeRange', description: 'Write a sparse byte range (base64, text or bytes) into a Merkle-paged file', input: anyObj },
         { name: 'append', description: 'Atomically append bytes to EOF of a Merkle-paged file', input: anyObj },
         { name: 'truncate', description: 'Truncate or extend a Merkle-paged file', input: anyObj },
-        { name: 'writeTree', description: 'Write many files by reference: { path, tree } puts each file of the chronolog-file-list/v1 blob `tree` below path', input: anyObj },
+        { name: 'writeTree', description: 'Write many files by reference: { path, tree } puts each file of the content list `tree` (chronolog-file-list/v1) below path', input: anyObj },
         { name: 'symlink', description: 'Create a symbolic link', input: anyObj },
         { name: 'chmod', description: 'Update POSIX mode bits (metadata only: projected to Git and guests, never enforced)', input: anyObj },
         { name: 'utimes', description: 'Set modification times: { times: { path: nanoseconds as a decimal string } }', input: anyObj },

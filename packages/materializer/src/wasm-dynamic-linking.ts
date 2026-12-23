@@ -7,9 +7,9 @@
  * resumed, forked or replayed process re-instantiates the same modules at the same addresses.
  */
 import { bytesToHex, CanonicalError, compileWasmSync, instantiateWasm, sha256Sync } from '@chronolog/canonical'
-import { HostFaultError } from './sandbox-errors.js'
+import { HostFaultError, programErrorText } from './sandbox-errors.js'
 import { encodeU32, WasmModuleRejectedError, WasmReader } from './wasm-instrumentation.js'
-import { segmentsFit } from './wasm-segments.js'
+import { segmentsFit, type SegmentHost } from './wasm-segments.js'
 
 /** The functions a dynamic main imports from `env`, with their (params, results) arity in i32s. */
 export const DYNAMIC_LINK_FUNCTIONS: Readonly<Record<string, readonly [number, number]>> = {
@@ -89,12 +89,13 @@ export interface SideModule {
 export const APPLY_GLOBAL_RELOCS = '__wasm_apply_global_relocs'
 
 /**
- * Whether a side module's compiler refused the module itself, as it does on every device, so the
- * `dlopen` fails. Any other error while building (a store not loaded yet, memory the host could not
- * allocate, the compiler missing) is the device's and must never be recorded as the outcome.
+ * Whether a side module was refused for what it holds, as it is on every device, so the `dlopen`
+ * fails: its structure, a name in it that is not UTF-8, an instruction. Any other error while building
+ * (a store not loaded yet, memory the host could not allocate, the compiler missing, an engine that
+ * does not compile what was admitted) is the device's and must never be recorded as the outcome.
  */
 export function isModuleRefusal(error: unknown): boolean {
-  return error instanceof WasmModuleRejectedError || error instanceof WebAssembly.CompileError ||
+  return error instanceof WasmModuleRejectedError || error instanceof CanonicalError ||
     (error instanceof Error && /^WASM_CONTINUATION_(?:UNSUPPORTED|LIMIT_INVALID|NO_CHECKPOINT_SITES|TRANSFORM_INVALID)\b/u.test(error.message))
 }
 
@@ -124,28 +125,51 @@ function importsFunction(bytes: Uint8Array, matches: (module: string, name: stri
   return false
 }
 
-/** Whether reading a module failed for what it holds: its structure, or a name in it that is not UTF-8. */
-export const isMalformedModule = (error: unknown): boolean => error instanceof WasmModuleRejectedError || error instanceof CanonicalError
+/** Of a file that is a module, the sections looked at for its exports, and the longest list of them. */
+const EXPORTS_AMONG = 16, MAX_EXPORTS_BYTES = 1024 * 1024
 
-/** Whether `bytes` are a linked program: a whole module that exports `_start` (an object file does not). */
-export function isProgramModule(bytes: Uint8Array): boolean {
-  try { return exportsStart(bytes) } catch (error) {
-    if (isMalformedModule(error)) return false // a file still being written, say
-    throw error
-  }
-}
-
-function exportsStart(bytes: Uint8Array): boolean {
-  for (const s of sections(bytes, false)) {
-    if (s.id !== 7) continue
-    const r = new WasmReader(s.body)
-    for (let n = r.u32(), i = 0; i < n; i++) {
-      const name = r.name(), kind = r.byte()
-      r.u32()
-      if (kind === 0 && name === '_start') return true
+/**
+ * Whether a file is a linked program: a module that exports `_start` (an object file does not). Its
+ * exports are among its first sections, so no more of it is read, whatever its size.
+ */
+export function isProgramModule(file: { readonly byteLength: number; readInto(offset: number, target: Uint8Array): number }): boolean {
+  const head = new Uint8Array(8)
+  if (file.readInto(0, head) < 8 || new DataView(head.buffer).getUint32(0) !== 0x0061736d) return false
+  try {
+    for (let at = 8, i = 0; at < file.byteLength && i < EXPORTS_AMONG; i++) {
+      const r = new WasmReader(head.subarray(0, file.readInto(at, head)))
+      const id = r.byte(), size = r.u32()
+      at += r.pos
+      if (id === 7) {
+        if (size > MAX_EXPORTS_BYTES || at + size > file.byteLength) return false
+        const body = new Uint8Array(size)
+        file.readInto(at, body)
+        return exportsStart(new WasmReader(body))
+      }
+      at += size
     }
+  } catch (error) {
+    if (!isModuleRefusal(error)) throw error // else a file still being written, say
   }
   return false
+}
+
+function exportsStart(r: WasmReader): boolean {
+  for (let n = r.u32(); n > 0; n--) {
+    const name = r.name(), kind = r.byte()
+    r.u32()
+    if (kind === 0 && name === '_start') return true
+  }
+  return false
+}
+
+
+/** `segmentsFit`; a segment whose place cannot be worked out fits nowhere. */
+function fits(bytes: Uint8Array, host: SegmentHost): boolean {
+  try { return segmentsFit(bytes, host) } catch (error) {
+    if (error instanceof WasmModuleRejectedError) return false
+    throw error
+  }
 }
 
 interface Section { readonly id: number; readonly body: Uint8Array; readonly start: number; readonly end: number }
@@ -523,7 +547,7 @@ export function emptyDynamicLinkState(): DynamicLinkState {
 
 /** What a host gives the linker. */
 export interface DynamicLinkHost {
-  /** The bytes of an absolute path in the process's file view, or null. The host records the read. */
+  /** The bytes of an absolute path in the process's file view, or null. The host records the read, and charges for it first. */
   readonly readFile: (path: string) => Uint8Array | null
   readonly cwd: () => string
   /** The directories of `LD_LIBRARY_PATH`, in order. */
@@ -538,12 +562,6 @@ export interface DynamicLinkHost {
   readonly extraImports?: WebAssembly.Imports
   /** Run guest code from inside a host call: allocation, relocations, constructors. */
   readonly callGuest: <T>(call: () => T) => T
-  /**
-   * Whether a library that cannot be read as a module (cut short, a name in it that is not UTF-8,
-   * a segment out of bounds) fails its `dlopen` (`posix-processes-v1`), and what the engine throws
-   * while it instantiates one is the host's fault. Without it either ends the run.
-   */
-  readonly refuseMalformed?: boolean
   /**
    * A lazily resumed process (docs/LAZY_MEMORY.md, B): make a range of memory resident before the
    * linker reads or writes it.
@@ -724,13 +742,12 @@ export class DynamicLinker {
       if (known >= 0) return known
       if (visiting.has(file.path)) throw new DynamicLinkError(`${file.path}: circular dependency`)
       visiting.add(file.path)
-      this.#host.charge(file.bytes.length)
       let side: SideModule
       try {
         side = parseSideModule(file.bytes)
       } catch (error) {
         if (error instanceof DynamicLinkError) throw new DynamicLinkError(`${file.path}: ${error.message}`)
-        if (this.#host.refuseMalformed === true && isMalformedModule(error)) throw new DynamicLinkError(`${file.path}: malformed module`)
+        if (isModuleRefusal(error)) throw new DynamicLinkError(`${file.path}: malformed module`)
         throw error
       }
       const dir = file.path.slice(0, file.path.lastIndexOf('/')) || '/'
@@ -790,10 +807,9 @@ export class DynamicLinker {
         // Only the compiler refusing this module, as every device does, fails the dlopen. Anything
         // else is the device's failure (a store not loaded yet, a host fault, the engine's stack):
         // it interrupts the step, which runs again, and is never a refused dlopen.
-        if (!isModuleRefusal(error) && !(this.#host.refuseMalformed === true && isMalformedModule(error))) throw error
+        if (!isModuleRefusal(error)) throw error
         // The instrumentation's refusal, such as a forbidden instruction.
-        const reason = error instanceof Error ? error.message : String(error)
-        throw new DynamicLinkError(`${p.path}: refused (${reason})`)
+        throw new DynamicLinkError(`${p.path}: refused (${programErrorText(error)})`)
       }
     }
 
@@ -806,7 +822,7 @@ export class DynamicLinker {
       if (memSize !== 0 && memoryBase === 0) throw new DynamicLinkError(`${p.path}: out of memory`)
       const pad = (-this.state.tableSize >>> 0) % 2 ** tableAlign
       const tableBase = this.state.tableSize + pad
-      if (tableBase + tableSize - this.#table.length > MAX_DYNAMIC_TABLE_SLOTS) throw new DynamicLinkError(`${p.path}: table over the limit`)
+      if (tableBase + tableSize - this.#mainTableEnd > MAX_DYNAMIC_TABLE_SLOTS) throw new DynamicLinkError(`${p.path}: table over the limit`)
       this.#grow(tableBase + tableSize)
       this.#host.touch?.(memoryBase, memSize)
       const memory = new Uint8Array(this.#memory.buffer)
@@ -885,7 +901,7 @@ export class DynamicLinker {
     if (Object.keys(gotMem).length > 0) imports['GOT.mem'] = gotMem
     if (Object.keys(gotFunc).length > 0) imports['GOT.func'] = gotFunc
     // Asked of the module, never of the engine: what traps below is this device's
-    if (this.#host.refuseMalformed === true && side !== undefined && !segmentsFit(side.prepared, {
+    if (side !== undefined && !fits(side.prepared, {
       memoryBytes: this.#memory.buffer.byteLength, tableLength: this.#table.length,
       global: (from, name) => {
         const global = from === 'GOT.mem' ? gotMem[name] : from === 'GOT.func' ? gotFunc[name] : env[name]
@@ -896,7 +912,7 @@ export class DynamicLinker {
       return instantiateWasm(module, imports)
     } catch (error) {
       // Nothing of the library runs here: the host ran out of something
-      if (this.#host.refuseMalformed === true && (error instanceof WebAssembly.RuntimeError || error instanceof RangeError)) throw new HostFaultError('wasi: the host could not instantiate a library', { cause: error })
+      if (error instanceof WebAssembly.RuntimeError || error instanceof RangeError) throw new HostFaultError('wasi: the engine could not instantiate a library', { cause: error })
       if (error instanceof WebAssembly.LinkError) {
         const name = side === undefined ? undefined : wrongTypeImport(side.imports, env)
         throw new DynamicLinkError(`${record.path}: ${name === undefined ? 'an import has the wrong type' : `symbol of another type: ${name}`}`)
@@ -947,7 +963,7 @@ export class DynamicLinker {
       if (own !== undefined) { this.#slotOf.set(key, own); return own }
     }
     const index = this.state.tableSize
-    if (index + 1 - this.#table.length > MAX_DYNAMIC_TABLE_SLOTS) throw new DynamicLinkError('table over the limit')
+    if (index + 1 - this.#mainTableEnd > MAX_DYNAMIC_TABLE_SLOTS) throw new DynamicLinkError('table over the limit')
     this.#grow(index + 1)
     this.#table.set(index, fn)
     this.state.slots.push([index, provider, name])

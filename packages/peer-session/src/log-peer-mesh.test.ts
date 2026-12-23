@@ -3,7 +3,7 @@ import { describe, expect, it, vi } from 'vitest'
 import { ANYONE, PAGE } from '@chronolog/authority'
 import { MemoryBytesStore } from '@chronolog/records'
 import { LogApplicationSession } from './log-application.js'
-import { createLogIdentity, type RelayedSignal } from './log-session.js'
+import { LOG_CHANGED_SIGNAL, createLogIdentity, type RelayedSignal } from './log-session.js'
 import { notaryPolicy } from './log-anchors.js'
 import { admitAs, deviceSubjectOf } from './datalog-authority.js'
 import { closePagesAfterEach, expectedLinks, meshPage, query, held, SECRET } from './log-peer-mesh-fixture.js'
@@ -216,6 +216,15 @@ describe('the peer mesh of a page log', () => {
     member.onStatus(status => heard.push(status.canAuthor))
     page.gates[0]!.paused = true
     page.gates[1]!.paused = true
+    // The service's change notices are held back: a device whose links take longer than a moment to
+    // bring what a notice names asks the service, as it should, and on a busy machine they do. What
+    // arrives below came over a link alone. Then every request a notice heard before still causes is let pass
+    for (const gate of page.gates) gate.relay = signals => signals.filter(s => s.topic !== LOG_CHANGED_SIGNAL)
+    const asked = () => page.gates.reduce((n, gate) => n + gate.requests.length, 0)
+    for (let last = -1; last !== asked();) {
+      last = asked()
+      await new Promise(resolve => setTimeout(resolve, 1_000))
+    }
     const before = page.gates.map(gate => gate.requests.length)
 
     // The admin's device makes the member a writer of the page, and delivers nothing itself (a bare
@@ -239,12 +248,14 @@ describe('the peer mesh of a page log', () => {
 
     // The key is the group's: the member's note under it reaches the owner. (The owner's earlier
     // note comes with the domain's checkpoint, which an empty domain starts from: the service's)
+    for (const gate of page.gates) delete gate.relay
     page.gates[0]!.paused = false
     page.gates[1]!.paused = false
     await member.write('notes', 'add', 'from the member')
     await member.sync()
     await owner.sync()
-    expect(await query(owner, 'notes')).toEqual(['for writers', 'from the member'])
+    // The link may bring the note while the owner syncs: the sync then ends before the note is shown
+    await expect.poll(() => query(owner, 'notes'), { timeout: 10_000 }).toEqual(['for writers', 'from the member'])
   }, 120_000)
 
   it('redials a dropped link and the retried write (same operation id) arrives once', async () => {

@@ -1,31 +1,30 @@
 import { bytesToHex } from '@chronolog/canonical'
+import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
 import { describe, expect, it } from 'vitest'
-import { BytesMarks, resizeFd, writeFd, type OpenBytes } from './wasi-held.js'
+import { PagedFile } from './paged-file.js'
+import { ENTRY_BYTES } from './wasi-held.js'
 import { ProgramCache } from './wasi-proc-v3.js'
 
 // Undoing what a child did to an open file, against a model that copies the file at each mark.
 
-const opened = (): OpenBytes & { marks: BytesMarks } => ({ data: new Uint8Array(0), marks: new BytesMarks(() => {}) })
+const PAGE = 65_536
+const store = { cas: new ContentAddressedStore({ store: new MemoryBytesStore() }), partition: 'public' as const, onMissingCas: (hash: string): never => { throw new Error(hash) } }
 const filled = (length: number, value: number) => new Uint8Array(length).fill(value)
 
 describe('the marks on an open file', () => {
-  it('undo a page an inner level kept that goes on past the end the file had', () => {
-    const file = opened()
-    writeFd(file, 0, filled(5000, 1))
-    writeFd(file, 5000, filled(100, 1))
-    const before = file.data
-    file.marks.mark(file.data)
-    writeFd(file, 8500, filled(100, 2))
-    expect(file.data.buffer).toBe(before.buffer) // written in the room past the end
-    file.marks.mark(file.data)
-    writeFd(file, 4096, filled(10, 3))
-    file.marks.keep()
-    file.marks.undo()
-    file.data = before
-    expect(file.data).toEqual(filled(5100, 1))
-    // The room is zeros again: a write further on leaves a hole that reads as zeros
-    writeFd(file, 9000, filled(1, 4))
-    expect(file.data.subarray(5100, 9000).every(byte => byte === 0)).toBe(true)
+  it('give back what a write past its end, in room it had, went over', () => {
+    const file = PagedFile.over(new Uint8Array(0), store)
+    file.write(0, filled(5000, 1))
+    file.write(5000, filled(100, 1))
+    const outer = file.snapshot()
+    file.write(8500, filled(100, 2))
+    file.snapshot() // an inner child's, kept
+    file.write(4096, filled(10, 3))
+    file.restore(outer)
+    expect(file.bytes()).toEqual(filled(5100, 1))
+    // A write further on leaves a hole that reads as zeros
+    file.write(9000, filled(1, 4))
+    expect(file.bytes().subarray(5100, 9000).every(byte => byte === 0)).toBe(true)
   })
 
   it('give back every file as it was, whatever was written, cut, kept and undone', () => {
@@ -36,50 +35,59 @@ describe('the marks on an open file', () => {
       t = t + Math.imul(t ^ t >>> 7, 61 | t) ^ t
       return ((t ^ t >>> 14) >>> 0) % n
     }
-    // About one history in a thousand keeps a page that goes on past an outer level's end
-    for (let history = 1; history <= 10_000; history++) {
+    // Places on both sides of a page's end, in three pages
+    const place = (): number => below(3) * PAGE + (below(2) > 0 ? below(300) : Math.max(0, PAGE - 1 - below(300)))
+    for (let history = 1; history <= 1500; history++) {
       state = history * 7919
-      const file = opened(), marks: { data: Uint8Array; model: Uint8Array }[] = [], log: string[] = []
-      // Written twice, so its buffer has room past its end
-      writeFd(file, 0, filled(5000, 1))
-      writeFd(file, 5000, filled(100, 1))
-      let model: Uint8Array = file.data.slice()
+      // Every other one had content before the run
+      let model: Uint8Array = history % 2 === 0 ? new Uint8Array(0) : filled(1 + place(), 7)
+      const file = PagedFile.over(model.slice(), store), marks: { before: PagedFile; model: Uint8Array }[] = [], log: string[] = []
       for (let step = 0; step < 30; step++) {
         const what = below(10)
         if (what < 5) {
-          const at = below(4) > 0 ? below(10_200) : file.data.length, bytes = filled(1 + below(100), 1 + below(255))
+          const at = below(4) > 0 ? place() : file.byteLength, bytes = filled(1 + below(100), below(4) > 0 ? 1 + below(255) : 0)
           log.push(`write ${at}+${bytes.length}`)
-          writeFd(file, at, bytes)
+          file.write(at, bytes)
           const next = new Uint8Array(Math.max(model.length, at + bytes.length))
           next.set(model)
           next.set(bytes, at)
           model = next
         } else if (what === 5) {
-          const length = below(10_200)
+          const length = place()
           log.push(`cut ${length}`)
-          resizeFd(file, length)
+          file.truncate(length)
           const next = new Uint8Array(length)
           next.set(model.subarray(0, length))
           model = next
         } else if (what < 8) {
           log.push('mark')
-          file.marks.mark(file.data)
-          marks.push({ data: file.data, model })
+          marks.push({ before: file.snapshot(), model })
         } else if (marks.length > 0) {
           const mark = marks.pop()!
           if (below(2) > 0) {
             log.push('undo')
-            file.marks.undo()
-            file.data = mark.data
+            file.restore(mark.before)
             model = mark.model
-          } else {
-            log.push('keep')
-            file.marks.keep()
-          }
+          } else log.push('keep')
         }
-        if (Buffer.compare(file.data, model) !== 0) expect(bytesToHex(file.data), `${history}: ${log.join('; ')}`).toBe(bytesToHex(model))
+        if (file.byteLength !== model.length || Buffer.compare(file.bytes(), model) !== 0) expect(bytesToHex(file.bytes()), `${history}: ${log.join('; ')}`).toBe(bytesToHex(model))
       }
     }
+  })
+
+  it('say what a change will allocate: a page it has room in nothing, one a mark shows too all of it again', () => {
+    const file = PagedFile.over(new Uint8Array(0), store)
+    expect(file.allocates(3, 0, 3)).toBe(4 + ENTRY_BYTES)
+    file.write(0, filled(PAGE, 1))
+    expect(file.allocates(PAGE, 0, PAGE)).toBe(0)
+    const before = file.snapshot()
+    expect(file.allocates(PAGE, 10, 1)).toBe(PAGE)
+    expect(file.allocates(10, 10, 0)).toBe(PAGE)
+    file.write(10, filled(1, 2))
+    expect(file.allocates(PAGE, 10, 1)).toBe(0)
+    const held = new Set<ArrayBufferLike>()
+    for (const one of [file, before]) one.walk({ first: () => true, bytes() {}, buffer: ({ buffer }) => { held.add(buffer) } })
+    expect([...held].map(buffer => buffer.byteLength)).toEqual([PAGE, PAGE])
   })
 })
 

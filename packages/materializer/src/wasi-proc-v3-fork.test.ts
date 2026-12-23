@@ -275,14 +275,12 @@ describe('the processes profile', () => {
     expect((await run(cas, plain)).exitCode).toBe(128)
   })
 
-  it('keeps output that is not UTF-8 as a blob; without the profile it ends the run', async () => {
+  it('keeps output that is not UTF-8 as a blob', async () => {
     const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
     const descriptor = await descriptorOf(cas, wasm(`(module ${NO_FORK} (data (i32.const 96) "caf\\e9")
       (func (export "_start") (call $put (i32.const 1) (i32.const 96) (i32.const 4)) (call $put (i32.const 2) (i32.const 80) (i32.const 6))))`))
     const latin1 = casRef((await putBlobDag(cas, new Uint8Array([0x63, 0x61, 0x66, 0xe9]), 'public')).hash)
     expect(await run(cas, descriptor)).toMatchObject({ exitCode: 0, stdout: '', stdoutRef: latin1, stderr: 'parent' })
-    const { processes: _, ...plain } = descriptor
-    await expect(run(cas, plain)).rejects.toThrow()
   })
 
   it('is part of the descriptor, refuses another value, and makes a run unprovable', async () => {
@@ -310,7 +308,7 @@ describe('a program that cannot be loaded', () => {
     (data (i32.const 90) "\\ff")
     (func (export "_start") (local $errno i32) (local $i i32)
       ;; A name that is not UTF-8 is an errno
-      (if (i32.ne (i32.const 28) (call $open (i32.const 3) (i32.const 0) (i32.const 90) (i32.const 1) (i32.const 9) (i64.const 66) (i64.const 66) (i32.const 0) (i32.const 40))) (then (unreachable)))
+      (if (i32.ne (i32.const 25) (call $open (i32.const 3) (i32.const 0) (i32.const 90) (i32.const 1) (i32.const 9) (i64.const 66) (i64.const 66) (i32.const 0) (i32.const 40))) (then (unreachable)))
       (drop (call $open (i32.const 3) (i32.const 0) (i32.const 64) (i32.const 6) (i32.const 9) (i64.const 66) (i64.const 66) (i32.const 0) (i32.const 40)))
       ;; In pieces: the file is part of a module for a while
       (loop $more
@@ -390,27 +388,21 @@ describe('a program that cannot be loaded', () => {
   })
 
   it('is not one that ran: what it asks for badly is answered, and it goes on', async () => {
-    // Calls `name` with bytes that are not UTF-8, then text that is no JSON; prints "ran " and each answer
-    const asks = (name: string, args: string, params: number, answers: boolean): Uint8Array => wasm(`(module
+    // Calls `name` with bytes that are not UTF-8 or text that is no JSON, prints "ran " and how it was refused
+    const asks = (name: string, args: string, params: number): Uint8Array => wasm(`(module
       (import "chronolog_proc" "${name}" (func $ask (param ${'i32 '.repeat(params)}) (result i32)))
       (import "wasi_snapshot_preview1" "fd_write" (func $write (param i32 i32 i32 i32) (result i32)))
-      (memory (export "memory") 1) (data (i32.const 64) "ran ") (data (i32.const 80) "\\ff{") (data (i32.const 96) "db") (data (i32.const 112) "{\\22command\\22:\\22\\5cud800\\22}")
+      (memory (export "memory") 1) (data (i32.const 64) "ran ") (data (i32.const 80) "\\ff{")
       (func $put (param $at i32) (param $n i32)
         (i32.store (i32.const 0) (local.get $at)) (i32.store (i32.const 4) (local.get $n))
         (drop (call $write (i32.const 1) (i32.const 0) (i32.const 1) (i32.const 8))))
-      (func (export "_start") (local $n i32)
+      (func (export "_start")
         (call $put (i32.const 64) (i32.const 4))
-        ${args.split('|').map(one => `(local.set $n (call $ask ${one.trim().split(' ').map(n => `(i32.const ${n})`).join(' ')}))
-        ${answers ? '(call $put (i32.const 300) (local.get $n))' : '(i32.store8 (i32.const 300) (i32.sub (i32.const 48) (local.get $n))) (call $put (i32.const 300) (i32.const 1))'}`).join('\n')}))`)
-    const ran = (answers: string): string => `ran ${answers}00 00 ${WENT_ON}`
-    const refused = '{"ok":false,"error":"chronolog:invalid_request"}'
-    const out = '300 200'
-    expect(await goesOn(asks('log_query', `80 1 0 0 ${out}|96 2 81 1 ${out}|96 2 112 20 ${out}`, 6, true))).toBe(ran(refused.repeat(3)))
-    expect(await goesOn(asks('sql_query', `96 2 81 1 ${out}`, 6, true))).toBe(ran(refused))
-    expect(await goesOn(asks('spawn', `81 1 ${out}|112 20 ${out}`, 4, true))).toBe(ran('{"ok":false,"code":"proc:invalid_request"}{"ok":false,"code":"proc:invalid_request"}'))
-    expect(await goesOn(asks('cas_get', `80 1 ${out}`, 4, false))).toBe(ran('2'))
-    expect(await goesOn(asks('cas_put', '64 4 81 1 300', 5, false))).toBe(ran('2'))
-    expect(await goesOn(asks('topic_write', '80 1 112 20', 4, false))).toBe(ran('2'))
+        (i32.store8 (i32.const 300) (i32.sub (i32.const 48) (call $ask ${args.split(' ').map(n => `(i32.const ${n})`).join(' ')})))
+        (call $put (i32.const 300) (i32.const 1))))`)
+    for (const [name, args, params] of [['log_query', '80 1 0 0 300 200', 6], ['spawn', '81 1 300 200', 4], ['cas_get', '80 1 300 200', 4], ['cas_put', '64 4 81 1 300', 5]] as const) {
+      expect([name, await goesOn(asks(name, args, params))]).toEqual([name, `ran 200 00 ${WENT_ON}`])
+    }
   })
 
   it('is not one that loads a broken library: its dlopen fails', async () => {

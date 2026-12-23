@@ -35,8 +35,7 @@ export class MissingDependencyError extends Error {
  */
 export class PendingWasmCompileError extends Error {
   readonly code = 'PENDING_WASM_COMPILE' as const
-  /** `waitsFor`: what it waits for, so a runner can tell a stop for something new from one for the same again. */
-  constructor(readonly compile: () => Promise<void>, readonly compileSync: () => void, readonly waitsFor?: string) {
+  constructor(readonly compile: () => Promise<void>, readonly compileSync: () => void) {
     super('PENDING_WASM_COMPILE')
     this.name = 'PendingWasmCompileError'
   }
@@ -121,6 +120,33 @@ export class HostFaultError extends Error {
 /** A host allocation that failed (`RangeError` from an engine that could not allocate). */
 export function isHostAllocationFailure(err: unknown): boolean {
   return err instanceof RangeError && /allocation failed|could not allocate|cannot allocate|out of memory/iu.test(err.message)
+}
+
+/** How Chronolog's own errors begin: a code in capitals (`WASM_EXPORT_NOT_FOUND:run`). */
+const OWN_ERROR = /^[A-Z][A-Z0-9]*_[A-Z0-9_]+(?![A-Za-z0-9_])/u
+
+/**
+ * An error's text as a program may see it. Chronolog's own errors keep theirs. An error the engine
+ * raised is named by what it is: V8, SpiderMonkey and JavaScriptCore word the same failure
+ * differently, and a program can print, store or measure the text, so replicas would disagree.
+ */
+export function programErrorText(error: unknown): string {
+  if (error instanceof WebAssembly.RuntimeError) return 'WASM_TRAP'
+  if (error instanceof WebAssembly.CompileError || error instanceof WebAssembly.LinkError) return 'WASM_MODULE_INVALID'
+  const message = error instanceof Error ? error.message : String(error)
+  if (OWN_ERROR.test(message)) return message
+  if (error instanceof SyntaxError) return 'HOST_CALL_SYNTAX_INVALID'
+  if (error instanceof TypeError || error instanceof RangeError) return 'HOST_CALL_ARGUMENT_INVALID'
+  return message
+}
+
+/** `error` as a program may catch it (`programErrorText`): the same name, the same class of failure. */
+export function programError(error: unknown): unknown {
+  const text = programErrorText(error)
+  if (!(error instanceof Error) || text === error.message) return error
+  const neutral = new Error(text, { cause: error })
+  neutral.name = error.name
+  return neutral
 }
 
 /**

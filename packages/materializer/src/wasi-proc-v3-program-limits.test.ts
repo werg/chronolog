@@ -257,6 +257,6 @@ describe('memory the host cannot give', () => {
     await expect(run.attempt.resident()).rejects.toBeInstanceOf(HostFaultError)
     // The same trap without the host's refusal is the program's own.
     vi.restoreAllMocks()
-    await expect(run.attempt.once()).rejects.not.toBeInstanceOf(HostFaultError)
+    expect((await run.attempt.once()).output).toEqual({ rejected: 'wasi:trapped' })
   })
 })

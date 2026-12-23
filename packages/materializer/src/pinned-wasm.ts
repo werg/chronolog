@@ -28,11 +28,14 @@
  *   the program's answer: a caller must not decide anything from it.
  */
 import { assertKnownOptions, optionKeys, perfCount, compileWasm, compileWasmSync, instantiateWasm } from '@chronolog/canonical'
+import { HostFaultError } from './sandbox-errors.js'
+import { assertWasmCompilable } from './wasm-compile-budget.js'
 import {
   instrumentWasmModule,
   WASM_DEPTH_GLOBAL_EXPORT,
   WASM_FUEL_GLOBAL_EXPORT,
   WASM_GROW_REFUSED_GLOBAL_EXPORT,
+  WasmModuleRejectedError,
 } from './wasm-instrumentation.js'
 
 /** What one kind of pinned program is for: counted separately. */
@@ -59,7 +62,7 @@ export function resetPinnedWasmCounters(): void {
   for (const key of Object.keys(pinnedWasmCounters) as (keyof typeof pinnedWasmCounters)[]) pinnedWasmCounters[key] = 0
 }
 
-/** A module the pinned profile refuses (malformed, imports, missing exports, outside the profile). */
+/** A module the pinned profile refuses (malformed, imports, missing exports, outside the profile), alike on every replica. */
 export class PinnedWasmRejectedError extends Error {
   readonly code = 'PINNED_WASM_REJECTED' as const
   constructor(readonly ref: string, readonly reason: string) {
@@ -109,16 +112,23 @@ const pinnedKey = (ref: string, options: PinnedWasmOptions, where: string): stri
   return `${ref}|${options.memoryMaxBytes}|${options.forbidFloats === true ? 'nofloat' : 'float'}|${[...options.exports].sort().join(',')}`
 }
 
+/** Everything that makes a module one no replica may use is decided here, from its bytes: the checks every sandboxed program gets. */
 function instrumentPinned(ref: string, bytes: Uint8Array, options: PinnedWasmOptions): Uint8Array<ArrayBuffer> {
   try {
-    return instrumentWasmModule(bytes, {
+    const instrumented = instrumentWasmModule(bytes, {
       memoryMaxBytes: options.memoryMaxBytes,
       ...(options.forbidFloats === true ? { forbidFloats: true } : {}),
     }).bytes
+    assertWasmCompilable(instrumented)
+    return instrumented
   } catch (err) {
-    throw new PinnedWasmRejectedError(ref, err instanceof Error ? err.message : String(err))
+    if (err instanceof WasmModuleRejectedError) throw new PinnedWasmRejectedError(ref, err.message)
+    throw err
   }
 }
+
+/** The engine failed at a module that is valid and within every limit: this device's failure, never the module's. */
+const compileFault = (ref: string, cause: unknown): HostFaultError => new HostFaultError(`pinned program ${ref} did not compile`, { cause })
 
 /** Check a compiled module against the profile, count the load and cache it. */
 function admitPinned(key: string, ref: string, module: WebAssembly.Module, options: PinnedWasmOptions): PinnedWasm {
@@ -145,12 +155,9 @@ export function compilePinnedWasm(ref: string, bytes: Uint8Array, options: Pinne
   const key = pinnedKey(ref, options, 'compilePinnedWasm')
   const cached = COMPILED.get(key)
   if (cached !== undefined) return cached
+  const instrumented = instrumentPinned(ref, bytes, options)
   let module: WebAssembly.Module
-  try {
-    module = compileWasmSync(instrumentPinned(ref, bytes, options), 'pinned')
-  } catch (err) {
-    throw err instanceof PinnedWasmRejectedError ? err : new PinnedWasmRejectedError(ref, err instanceof Error ? err.message : String(err))
-  }
+  try { module = compileWasmSync(instrumented, 'pinned') } catch (err) { throw compileFault(ref, err) }
   return admitPinned(key, ref, module, options)
 }
 
@@ -169,11 +176,7 @@ export function compilePinnedWasmAsync(ref: string, bytes: Uint8Array, options: 
     pending = (async () => {
       const instrumented = instrumentPinned(ref, bytes, options)
       let module: WebAssembly.Module
-      try {
-        module = await compileWasm(instrumented, 'pinned')
-      } catch (err) {
-        throw new PinnedWasmRejectedError(ref, err instanceof Error ? err.message : String(err))
-      }
+      try { module = await compileWasm(instrumented, 'pinned') } catch (err) { throw compileFault(ref, err) }
       return COMPILED.get(key) ?? admitPinned(key, ref, module, options)
     })()
     COMPILING.set(key, pending)

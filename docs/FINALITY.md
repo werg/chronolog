@@ -246,8 +246,14 @@ fast finality. A domain that needs fast finality, for example process timers, se
 
 With `q` of `n` signers, finality stays live while at least `max(q, v)` of them are online and
 honest. It stays safe while at most `e` of them equivocate; a fact whose votes split short of both
-quorums stays pending (see [Equivocating signers](#equivocating-signers)). A single notary
-(`n = q = v = 1`) is trusted for liveness and can censor: it can refuse any fact by not listing it in
+quorums stays pending (see [Equivocating signers](#equivocating-signers)).
+
+A replica that lacks a withdrawn fact takes its time from the signers' listings, but only where the
+signers naming that time weigh at least `q`. So one signer that lists a wrong time doesn't move the
+cut. If too few of the others name the right one, because one of them is away as well, the listing
+blocks the cut of such a replica until `v` signers have refused it or `q` name one time.
+
+A single notary (`n = q = v = 1`) is trusted for liveness and can censor: it can refuse any fact by not listing it in
 time. This is the trust the old notary had over inclusion, minus order and authority positions. A
 log that doesn't want that names its admins, or its admins and the notary.
 
@@ -338,6 +344,17 @@ wait). A sweep from `banTime - slackMs` run once the slack has passed after the 
 fact, since no fact dated before the ban is taken after that (it is `late`). A withdrawn fact never
 happened: it does not fold when delivered again, and the service never sequences it.
 
+Withdrawing takes away a fact's effect. It doesn't recall its content everywhere:
+
+- In a public domain the service drops the fact's body and hands out only its id and position.
+- In a private domain the sealed entry stays with the service for now, which still hands it out.
+  Whoever holds the group's key of that epoch can read it.
+- Devices that already hold the fact keep their copy.
+
+On the `settled-sequence` lane, a device that joins after a withdrawal may settle the batch before the
+withdrawn fact reaches it. The fact then stays `provisional` there for good. The state is the same as
+everywhere, but `whenFinal()` may not return on that device.
+
 ## Policies
 
 Each domain's record binds a verifier and its policy (`DomainRecord.finality`, a `VerifierBinding`;
@@ -423,9 +440,10 @@ and a log creator who wants it puts that key in the policy.
 
 ### Server load
 
-Server load is one statement per log and domain per `intervalMs`, only while the log changes, plus
-one closing statement, not one signature per fact. A domain without writes of its own costs a service
-that signs for it about eight statements per `slackMs` while the log's other domains are written to.
+Server load is at most one statement per domain per `intervalMs`, only while the log changes, plus
+one closing statement, not one signature per fact. A statement that lists new writes also seals the
+windows that have passed. A domain without writes of its own costs a service that signs for it about
+eight statements per `slackMs` while the log's other domains are written to.
 A host with its own alarm (`autoAnchor: false`) runs `anchor(logId)` after a write and again at
 `await nextAnchorAt(logId)`. That time is stored, so a service with timers of its own goes on where
 an earlier one on the same store stopped, with no need for a write or for anyone to open the log.
@@ -545,6 +563,56 @@ late, hidden and mistimed listings):
   decides;
 - the bound a listing puts on a hidden time (`vetoesThrough`) stays at or below the cut either
   way, and the device's floor lifts it to the cut.
+
+A quiet domain gets statements for as long as others are written to, and no facts. So an owner's or
+admin's device renews a domain's checkpoint for the statements behind its cut too
+(`CHECKPOINT_STATEMENTS`, `AUTHORITY_CHECKPOINT_STATEMENTS`), and what opening costs does not grow
+with the log's age.
+
+The authority's checkpoint says how the authority stands at its cut, not how it stood before. A
+device that holds a write of a domain dated before that cut, and past the domain's own, therefore
+reads the authority's history (`LogAuthorityView.takeHistory`), checks that it folds to the
+checkpoint's registers, keeps it, and judges the write by the authority at the write's time. Until it
+has the history nothing of that domain past its base is final or refused, and it publishes no
+checkpoint of it (`lacksAuthorityHistory`, `DomainFinality.lacking`). So that few devices need it, a
+publisher cuts the authority's checkpoint before the first write that no checkpoint of its own domain
+covers.
+
+The history leaves out what the log refused as late, as a replica's fold does. The registers alone
+would not show such a fact folded by mistake, since a later one can overwrite what it did. The
+checkpoint names the facts the log took by a digest over their ids in log order (`authority.accepted`,
+`acceptedDigest`): when what the service gives through the cut has the same, none was refused and none
+is missing. Otherwise a session of its own, starting from no checkpoint, decides the authority by its
+statements (`LogSession.#decidedAuthority`), and the device keeps the digest of those taken and the ids
+of those refused with its base (`LogCheckpointBase.decided`), so it decides again only when the service
+then holds another fact dated before the cut. The background check of an authority checkpoint folds the
+same decided history.
+
+A domain's checkpoint says `judged` when its whole state was folded so; one without it is replaced by
+an owner's or admin's device that folded the domain from the log's start. A device whose base lacks
+the mark takes a checkpoint that has it, also at the same cut, once its own writes there are decided
+(`hasOwnUndecided`); left open, it asks for the newest checkpoints when it syncs, at most once a
+minute, until then.
+
+**A device's own writes before its base is replaced.** A rebase forgets the facts behind its cut. A
+device rebases when its base lacks `judged` or `settled`, and when the service dropped the bodies of
+entries it had not read (`prunedBehind`). First it settles what it wrote itself behind the cut
+(`LogSession.settleOwnWrites`), and the installer refuses while something is open there
+(`CHECKPOINT_OWN_WRITES_UNDECIDED`):
+
+- It reads the signers' statements it lacks. They decide a fact without any other fact's body, and the
+  service keeps them when it drops bodies.
+- A write they took is in the checkpoint's state, also when the device never heard so.
+- A write refused as late is written again now, on the state the device still holds, and stored before
+  the old fact goes. One at a date the person chose is not moved; its refusal is kept.
+- After a minute without a decision (no key to send it, a signer with two chains), the device goes on: a device behind the kept history can go on only from
+  the checkpoint. The write stays in the store, outside the fold, and reads as refused with the code
+  `undetermined`. It is not written again by itself, since the checkpoint may hold it. On the
+  `settled-sequence` lane this is how every write behind dropped history ends: the batches decide
+  there, and a device cannot take one that names a fact it does not hold.
+
+An entry whose body the service dropped shows the time the service indexed it by. A hidden author time
+would show as 0, which a device takes for one behind its base, and it would go on without the entry.
 
 So a device that started from a checkpoint decides as a replica of the whole history, and its
 verifier calls and statement checks follow the tail after the cut: the head and the statements

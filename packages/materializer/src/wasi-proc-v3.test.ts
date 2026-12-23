@@ -649,7 +649,7 @@ describe('wasi-proc-v3 exception isolation', () => {
     ['trapped', buildEhWasi([0x00]), 2],
   ] as const)('reports wasi:%s for an uncatchable failure (%#)', async (reason, source, fuel) => {
     expect(await runEhWasi(source, fuel)).toEqual({
-      output: { rejected: `wasi:${reason}` }, reads: { entries: {}, dirs: {}, log: [], pure: false },
+      output: { rejected: `wasi:${reason}` }, reads: { entries: {}, dirs: {}, log: [], pure: true },
     })
   })
 
@@ -904,29 +904,15 @@ describe('wasi-proc-v3: private-domain $content bridge and private memo scope', 
     program: casRef(await cas.put(wasm, [], 'public')), ...(queriesLog ? { queriesLog: true } : {}), maxMemoryBytes: 65_536, maxFuel: 200_000,
   } as const)
 
-  it('never memoizes a private run that asked $content (its answer depends on local keys); public $content stays a recorded topic read', async () => {
-    clearPureWasiProcV3Memo()
+  it('a program asks $content itself only in a public domain, where it is a topic like any other', async () => {
     const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
-    const descriptor = await descriptorFor(cas, buildLogQueryWasm('$content', { action: 'get', ref: { id: 'ab'.repeat(32) } }))
-    const asked: string[] = []
-    const queryTopic = async (topic: string) => { asked.push(topic); return { value: 'c2VjcmV0' as JsonValue } }
-    const drvHash = 'e'.repeat(64)
-    const run = () => executeWasiProcV3({ cas, descriptor, inputs: {}, context: {}, partition: 'private', drvHash, memoScope: 'log/default', queryTopic })
-    const first = await run()
-    expect((first.output as unknown as WasiProcV3Output).stdout).toBe(JSON.stringify({ ok: true, value: 'c2VjcmV0' }))
-    // Outside the read set, but not pure: never in the process-wide memo
-    expect(first.reads.log).toEqual([])
-    expect(first.reads.pure).toBe(false)
-    expect(lookupPureWasiProcV3Memo(`log/default:${drvHash}`)).toBeUndefined()
-    const second = await run()
-    expect(second).toEqual(first)
-    expect(asked).toEqual(['$content', '$content'])
-
-    const pub = await executeWasiProcV3({ cas, descriptor, inputs: {}, context: {}, partition: 'public', drvHash: 'f'.repeat(64), queryTopic })
-    expect(pub.reads.pure).toBe(false)
-    expect(pub.reads.log).toHaveLength(1)
-    expect(pub.reads.log[0]).toMatchObject({ topic: '$content', query: { action: 'get', ref: { id: 'ab'.repeat(32) } } })
-    expect(lookupPureWasiProcV3Memo('f'.repeat(64))).toBeUndefined()
+    const query = { action: 'get', ref: { id: 'ab'.repeat(32) } }
+    const descriptor = await descriptorFor(cas, buildLogQueryWasm('$content', query))
+    const run = (partition: 'public' | 'private') => executeWasiProcV3({ cas, descriptor, inputs: {}, context: {}, partition, queryTopic: async () => ({ value: 'c2VjcmV0' }) })
+    const [inPublic, inPrivate] = [await run('public'), await run('private')]
+    expect((inPublic.output as unknown as WasiProcV3Output).stdout).toBe(JSON.stringify({ ok: true, value: 'c2VjcmV0' }))
+    expect(inPublic.reads).toMatchObject({ pure: false, log: [{ topic: '$content', query }] })
+    expect((inPrivate.output as unknown as WasiProcV3Output).stdout).toBe(JSON.stringify({ ok: false, error: 'content:unavailable' }))
   })
 
   it('keys a private pure memo by log: another log with the same group id runs again, the same log reuses it', async () => {
@@ -956,87 +942,9 @@ describe('wasi-proc-v3: private-domain $content bridge and private memo scope', 
     expect(other.answer.outputRoot).toBe(a.answer.outputRoot)
   })
 
-  it("reads only this private domain's own key group through the $content bridge", async () => {
-    clearPureWasiProcV3Memo()
-    const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
-    const groupA = 'c3'.repeat(32), groupB = 'd4'.repeat(32)
-    const gets: JsonValue[] = []
-    const privateContent = { get: async (ref: JsonValue) => { gets.push(ref); return utf8('plaintext') } }
-    const view = { topics: {}, imports: {} }
-    const ask = async (ref: JsonValue) => {
-      const fn = await putWasiProcV3Descriptor(cas, await descriptorFor(cas, buildLogQueryWasm('$content', { action: 'get', ref })), 'public')
-      const t = new DerivationTable({ cas, sandbox: { invoke: () => Promise.reject(new Error('unexpected reducer')) }, allowed: new Set([fn]),
-        policy: { mode: 'execute' }, partition: 'private', memoScope: groupA, logId: 'a'.repeat(64), privateContent })
-      const request = { fn, inputs: { intentId: '4'.repeat(64) }, context: {} }
-      await t.resolve(request, view)
-      return JSON.parse((t.known(request)!.output as unknown as WasiProcV3Output).stdout) as JsonValue
-    }
-    const own = { profile: 'authored-content-v1', id: '01'.repeat(32), group: groupA }
-    expect(await ask(own)).toEqual({ ok: true, value: Buffer.from('plaintext').toString('base64') })
-    expect(gets).toEqual([own])
-    // Another group this replica may hold keys for, or the default group: refused the same way everywhere
-    expect(await ask({ profile: 'authored-content-v1', id: '02'.repeat(32), group: groupB })).toEqual({ ok: false, error: 'content:out_of_scope' })
-    expect(await ask({ profile: 'authored-content-v1', id: '03'.repeat(32) })).toEqual({ ok: false, error: 'content:out_of_scope' })
-    expect(gets).toEqual([own])
-  })
-
-  const keyMissing = () => Object.assign(new Error('CONTENT_KEY_MISSING'), { code: 'CONTENT_KEY_MISSING' })
   const privateTable = (cas: ContentAddressedStore, fn: string, privateContent: ConstructorParameters<typeof DerivationTable>[0]['privateContent'], extra: Partial<ConstructorParameters<typeof DerivationTable>[0]> = {}) =>
     new DerivationTable({ cas, sandbox: { invoke: () => Promise.reject(new Error('unexpected reducer')) }, allowed: new Set([fn]),
       policy: { mode: 'execute' }, partition: 'private', memoScope: 'default', logId: 'a'.repeat(64), ...(privateContent === undefined ? {} : { privateContent }), ...extra })
-
-  it('waits for an epoch key this device lacks (a device fault, the fact stays pending) and answers not_found only for content nobody holds', async () => {
-    clearPureWasiProcV3Memo()
-    const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
-    const ref = { profile: 'authored-content-v1', id: '05'.repeat(32), epoch: 2 }
-    const fn = await putWasiProcV3Descriptor(cas, await descriptorFor(cas, buildLogQueryWasm('$content', { action: 'get', ref })), 'public')
-    const request = { fn, inputs: { intentId: '6'.repeat(64) }, context: {} }
-    const view = { topics: {}, imports: {} }
-    let held: 'none' | 'key-missing' | 'closed' | 'yes' = 'key-missing'
-    const t = privateTable(cas, fn, { get: async () => {
-      if (held === 'key-missing') throw keyMissing()
-      if (held === 'closed') throw Object.assign(new Error('CONTENT_CLOSED'), { code: 'CONTENT_CLOSED' })
-      return held === 'yes' ? utf8('sealed-source') : null
-    } })
-    // Shown as waiting for access to that epoch's key, not as a fault
-    await expect(t.resolve(request, view)).rejects.toMatchObject({ code: 'FOLD_INTERRUPTED', reason: 'key-missing', key: { group: 'default', epoch: 2 },
-      message: 'FOLD_INTERRUPTED: waiting for the key of group default epoch 2 (PRIVATE_CONTENT_GET:CONTENT_KEY_MISSING)' })
-    expect(t.known(request)).toBeUndefined()
-    // A closing session is a fault of this device that no key cures
-    held = 'closed'
-    const closed = await t.resolve(request, view).then(() => null, (error: unknown) => error)
-    expect(closed).toMatchObject({ code: 'FOLD_INTERRUPTED', reason: 'host-fault' })
-    expect((closed as { key?: unknown }).key).toBeUndefined()
-    // The key arrives: the same request now runs and reads the plaintext
-    held = 'yes'
-    await t.resolve(request, view)
-    expect(JSON.parse((t.known(request)!.output as unknown as WasiProcV3Output).stdout)).toEqual({ ok: true, value: Buffer.from('sealed-source').toString('base64') })
-    // Nearest refusal: content no source holds is an answer, the same on every replica
-    held = 'none'
-    const absent = privateTable(cas, fn, { get: async () => null })
-    await absent.resolve(request, view)
-    expect(JSON.parse((absent.known(request)!.output as unknown as WasiProcV3Output).stdout)).toEqual({ ok: false, error: 'content:not_found' })
-  })
-
-  it('seals under the fact epoch and stops the run when this device cannot seal, never answering seal_unavailable for a missing key', async () => {
-    clearPureWasiProcV3Memo()
-    const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
-    const fn = await putWasiProcV3Descriptor(cas, await descriptorFor(cas, buildLogQueryWasm('$content', { action: 'seal', base64: Buffer.from('tree').toString('base64'), mediaType: 'text/plain' })), 'public')
-    const request = { fn, inputs: { intentId: '7'.repeat(64) }, context: {} }
-    const view = { topics: {}, imports: {} }
-    const sealedCalls: { mediaType: string; epoch: number | undefined }[] = []
-    const factId = 'f'.repeat(64)
-    const sealed = privateTable(cas, fn, { get: async () => null, seal: async (_bytes, mediaType, epoch) => { sealedCalls.push({ mediaType, epoch }); return { id: `e${epoch}` } } },
-      { epochForFact: id => id === factId ? 3 : undefined })
-    await sealed.resolve(request, view, factId)
-    // Guest's $content seal + DerivationTable's private claim output/reads seals all use the fact's epoch.
-    expect(sealedCalls.filter(c => c.mediaType === 'text/plain')).toEqual([{ mediaType: 'text/plain', epoch: 3 }])
-    expect(sealedCalls.every(c => c.epoch === 3)).toBe(true)
-    expect(JSON.parse((sealed.known(request)!.output as unknown as WasiProcV3Output).stdout)).toEqual({ ok: true, value: { id: 'e3' } })
-    const lacking = privateTable(cas, fn, { get: async () => null, seal: async () => { throw keyMissing() } }, { epochForFact: () => 3 })
-    await expect(lacking.resolve(request, view, factId)).rejects.toMatchObject({ code: 'FOLD_INTERRUPTED', reason: 'key-missing', key: { group: 'default', epoch: 3 } })
-    expect(lacking.known(request)).toBeUndefined()
-  })
 
   it('takes a sealed private claim only from a counted signer, trying the next when one copy is missing or wrong', async () => {
     clearPureWasiProcV3Memo()

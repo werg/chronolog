@@ -2,7 +2,7 @@
 use bincode::Options;
 use risc0_zkvm::{InnerReceipt, Receipt};
 #[path = "profile.rs"] mod profile;
-#[cfg(test)] use crate::IMAGE_ID;
+
 const MAX_RECEIPT: usize = profile::MAX_RECEIPT_BYTES;
 const MAX_JOURNAL: usize = profile::MAX_JOURNAL_BYTES;
 
@@ -49,8 +49,9 @@ pub unsafe extern "C" fn chronolog_zk_verify(receipt: *const u8, receipt_len: us
 mod tests {
     #[test]
     fn dev_receipts_never_authorize_even_with_the_current_image_and_journal() {
-        let journal = br#"{"format":"chronolog-sequence-projection/v1","valid":true}"#.to_vec();
-        let claim = risc0_zkvm::ReceiptClaim::ok(super::IMAGE_ID, journal.clone());
+        let journal = br#"{"format":"chronolog-wasi-process-run/v2","valid":true}"#.to_vec();
+        let image = crate::expected_image(&journal).expect("every verifier knows this format");
+        let claim = risc0_zkvm::ReceiptClaim::ok(image, journal.clone());
         let fake = risc0_zkvm::Receipt::new(
             risc0_zkvm::InnerReceipt::Fake(risc0_zkvm::FakeReceipt::new(claim)),
             journal.clone(),

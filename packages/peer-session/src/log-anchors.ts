@@ -488,6 +488,19 @@ export class AnchorBook {
     return out
   }
 
+  /**
+   * How many statements dated after `afterMs` and at or before `throughMs` a checkpoint at
+   * `throughMs` leaves behind (`anchorHeadsAt`; a forked chain is read whole), counted up to `limit`.
+   */
+  countBetween(afterMs: number, throughMs: number, limit: number): number {
+    let n = 0
+    for (const c of this.#chains.values()) {
+      if (c.forkedAt !== null) continue
+      for (let i = c.statements.length - 1; i >= 0 && n < limit && c.statements[i]!.atMs > afterMs; i--) if (c.statements[i]!.atMs <= throughMs) n++
+    }
+    return n
+  }
+
   /** The signer's last usable statement. */
   tip(signer: string): { readonly seq: number; readonly hash: string; readonly atMs: number } | undefined {
     const u = this.#usable(signer)
@@ -555,6 +568,16 @@ export class AnchorBook {
       else lo = mid + 1
     }
     return lo < length ? lo : null
+  }
+
+  /** The times usable chains list `id` at, each with the signers that name it (a hidden time names none). */
+  listedAt(id: string): ReadonlyMap<number, readonly string[]> {
+    const out = new Map<number, string[]>()
+    for (const signer of this.#chains.keys()) {
+      const u = this.#usable(signer)!, at = u.c.listed.get(id)
+      if (at !== undefined && at.seq < u.length && at.t !== null) out.set(at.t, [...out.get(at.t) ?? [], signer])
+    }
+    return out
   }
 
   /** Every id any usable chain lists, with the times listed for it. */

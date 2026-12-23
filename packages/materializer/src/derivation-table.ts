@@ -2,7 +2,7 @@ import { base64ToBytes, bytesToBase64, utf8 } from '@chronolog/canonical'
 import { extractClaimAssertions } from '@chronolog/derivations'
 import { FoldInterruptedError, jetRunsOnWorkers, type ChronologJet, type ComputePriority, type ExecutionProfileId, type JetRegistry, type PendingStep, type SignedFact, type UsageVector } from '@chronolog/kernel'
 import { canonicalJson, type JsonValue } from '@chronolog/protocol'
-import { casRef, computeCasHash, contentResourceHashes, parseCasRef, prefetchMerklePages, type CasPartition, type ContentAddressedStore } from '@chronolog/records'
+import { casRef, computeCasHash, contentResourceHashes, parseCasRef, prefetchMerklePages, type CasNode, type CasPartition, type ContentAddressedStore } from '@chronolog/records'
 import { CONTINUATION_PROFILE, readContinuationDescriptor, type ContinuationDescriptor,
   type ContinuationRunner, type ContinuationRunners } from './continuation-descriptor.js'
 import { checkedContinuationOutput, continuationStepNode, MAX_CONTINUATION_STEPS_PER_CALL,
@@ -13,8 +13,8 @@ import type { MachineWorkingSet } from './machine-bridge.js'
 import { encodeMachineHotPages, parseMachineHotPages } from './machine-hot-pages.js'
 import { readWasiProcessDescriptor, WASI_PROCESS_PROFILE, type WasiProcessDescriptor } from './wasi-process-derivation.js'
 import {
-  describeWasiProcV3Reads, readWasiProcV3Descriptor, validateWasiProcV3Reads, wasiProcV3Packages,
-  WASI_PROC_V3_PROFILE, type ProcTopicQueryFn, type WasiProcV3Descriptor,
+  describeWasiProcV3Reads, fitsWasiProcV3Output, readWasiProcV3Descriptor, validateWasiProcV3Reads, wasiProcV3Packages,
+  storedWasiProcV3Reads, WASI_PROC_V3_PROFILE, WASI_PROC_V3_READ_SET_LIMITS, type ProcTopicQueryFn, type WasiProcV3Descriptor,
 } from './wasi-proc-v3.js'
 import { runDerivationJob, type DerivationJob, type DerivationJobEnv, type DerivationJobResult } from './derivation-job.js'
 export { runDerivationJob }
@@ -31,7 +31,7 @@ export { readWasiProcV3Descriptor, wasiProcV3Packages } from './wasi-proc-v3.js'
 export { clearWarmContinuationInstances, warmMerkleMemoryFromStream, warmWasiContinuationProgram, warmWasiContinuationProgramFromStream } from './wasi-proc-v3-quantum.js'
 export { buildContinuationProgram } from './wasi-proc-v3-quantum.js'
 export type { WasmContinuationCompileOptions } from './wasm-continuation-compiler.js'
-import { WASM_LINKED_HOST_CHECKPOINT_FORMAT, WASM_MERKLE_CHECKPOINT_FORMAT, warmMerkleMemoryFromStream, warmWasiContinuationProgramFromStream } from './wasi-proc-v3-quantum.js'
+import { WASM_MERKLE_CHECKPOINT_FORMAT, warmMerkleMemoryFromStream, warmWasiContinuationProgramFromStream } from './wasi-proc-v3-quantum.js'
 import { adoptWasiProcessProof, type WasiProcessProof, type WasiProcessProofOptions } from './wasi-process-proof.js'
 import type { WasiProcessVerifierSource } from './wasi-process-verifier.js'
 import { MissingDependencyError } from './sandbox-errors.js'
@@ -285,6 +285,8 @@ export interface DerivationTableOptions {
   readonly privateContent?: {
     readonly get: (ref: JsonValue) => Promise<Uint8Array | null>
     readonly seal?: (bytes: Uint8Array, mediaType: string, epoch?: number) => Promise<JsonValue | null>
+    /** Store and publish the nodes of a content list, the root last. They are in clear. */
+    readonly putList?: (nodes: readonly CasNode[]) => Promise<void>
   }
   /** Envelope epoch of a fact being folded (pins private convergent sealing across epoch rotations). */
   readonly epochForFact?: (factId: string | undefined) => number | undefined
@@ -430,7 +432,7 @@ function remember<K, V>(map: Map<K, V>, key: K, value: V): void {
 }
 // A request context is bounded independently. Its recorded read-set adds exactly one
 // object, one depth level and twelve JSON bytes ({"context":...}).
-const READ_SET_LIMITS = { maxBytes: 65_536 + 12, maxNodes: 8192 + 1, maxDepth: 32 + 1 }
+const READ_SET_LIMITS = WASI_PROC_V3_READ_SET_LIMITS
 
 /**
  * The host of `chronolog:derive` for a binding: answers requests from what it knows, and learns
@@ -438,33 +440,26 @@ const READ_SET_LIMITS = { maxBytes: 65_536 + 12, maxNodes: 8192 + 1, maxDepth: 3
  * the descriptor. Answers are kept per (derivation, context), so a fold that re-runs a reducer, or a
  * later part of the same fact asking the same question, gets the same answer without new work.
  */
-/**
- * Errors of a private content read or seal that come from this device rather than from the
- * reference or bytes the guest named: an epoch key it does not hold (yet), a session that is no
- * reader or is closing, an aborted read. Any other error is the same on every replica.
- */
-const DEVICE_CONTENT_ERRORS = new Set(['CONTENT_KEY_MISSING', 'CONTENT_READER_REQUIRED', 'CONTENT_CLOSED'])
-/** Of those, the ones that wait for access (an epoch key another member shares): `key-missing`. */
+/** Errors of private content that wait for access (an epoch key another member shares): `key-missing`. */
 const KEY_CONTENT_ERRORS = new Set(['CONTENT_KEY_MISSING', 'CONTENT_READER_REQUIRED'])
+/** Content that is not here, or not yet: `missing-content`. */
+const CONTENT_MISSING = /^CONTENT_(?:MANIFEST_|CHUNK_)?MISSING\b/u
 
 /**
- * A device fault of a `$content` bridge call stops the fold before its fact; anything else answers
- * null. A missing key is `key-missing` (naming the group and epoch when known), so the page shows
- * it as waiting for access rather than as a fault.
+ * The interruption for private content this device could not read or seal: the fold stops before its
+ * fact. A missing key is `key-missing` (naming the group and epoch when known), so the page shows it
+ * as waiting for access rather than as a fault.
  */
-function contentFault(error: unknown, action: 'get' | 'seal', group: string, epoch: unknown): null {
-  if (error instanceof FoldInterruptedError) throw error
-  const code = error instanceof Error ? ((error as { code?: unknown }).code ?? error.message) : undefined
-  if (error instanceof Error && (error.name === 'AbortError' || (typeof code === 'string' && DEVICE_CONTENT_ERRORS.has(code)))) {
-    const codeStr = typeof code === 'string' ? code : error.name
-    const detail = `PRIVATE_CONTENT_${action.toUpperCase()}:${codeStr}`
-    if (typeof code === 'string' && KEY_CONTENT_ERRORS.has(code)) {
-      const key = Number.isSafeInteger(epoch) ? { key: { group, epoch: epoch as number } } : {}
-      throw new FoldInterruptedError({ reason: 'key-missing', ...key, detail, cause: error })
-    }
-    throw new FoldInterruptedError({ reason: 'host-fault', detail, cause: error })
+function contentFault(error: unknown, action: 'get' | 'seal', group: string, { id, epoch }: { readonly id?: unknown; readonly epoch?: unknown }): FoldInterruptedError {
+  if (error instanceof FoldInterruptedError) return error
+  const code = error instanceof Error ? (error as { code?: unknown }).code ?? error.message : undefined
+  const detail = `PRIVATE_CONTENT_${action.toUpperCase()}:${typeof code === 'string' ? code : 'UNKNOWN'}`
+  if (typeof code === 'string' && KEY_CONTENT_ERRORS.has(code)) {
+    const key = Number.isSafeInteger(epoch) ? { key: { group, epoch: epoch as number } } : {}
+    return new FoldInterruptedError({ reason: 'key-missing', ...key, detail, cause: error })
   }
-  return null
+  if (typeof id === 'string' && typeof code === 'string' && CONTENT_MISSING.test(code)) return new FoldInterruptedError({ reason: 'missing-content', missing: [id], detail, cause: error })
+  return new FoldInterruptedError({ reason: 'host-fault', detail, cause: error })
 }
 
 export class DerivationTable implements DeriveHost {
@@ -639,9 +634,8 @@ export class DerivationTable implements DeriveHost {
     const d = await this.#descriptor(request.fn)
     const a = this.#answers.get(this.#keys(request, d).execKey)
     if (a === undefined || this.#readSets.has(a)) return
-    const reads = d.profile === WASI_PROC_V3_PROFILE
-      ? await describeWasiProcV3Reads(this.#options.cas, this.#readPartition, request.context, a.reads)
-      : null
+    const reads = d.profile !== WASI_PROC_V3_PROFILE ? null
+      : await describeWasiProcV3Reads(this.#options.cas, this.#readPartition, request.context, a.reads)
     this.#readSets.set(a, reads)
   }
 
@@ -943,7 +937,7 @@ export class DerivationTable implements DeriveHost {
         const adopted = await adoptWasiProcessProof(this.#options.cas, readPart, d, request.inputs, proof, await this.#proofOptions())
         if (!(await this.#valid(d, request, adopted.observed as unknown as JsonValue, view, run))) throw new Error('WASI_PROCESS_READS_STALE')
         const store = (v: JsonValue, reads = false) => this.#options.cas.put(utf8(canonicalJson(v, reads ? READ_SET_LIMITS : undefined)), contentResourceHashes([v]), partition)
-        const reads = adopted.reads as unknown as JsonValue
+        const reads = storedWasiProcV3Reads(adopted.reads as unknown as JsonValue, request.context)
         return {
           profile: d.profile, request, keys, output: adopted.output,
           outputRoot: `cas:sha256-${await store(adopted.output)}`,
@@ -1166,7 +1160,7 @@ export class DerivationTable implements DeriveHost {
       } catch {
         return
       }
-      if (parsed.format !== WASM_MERKLE_CHECKPOINT_FORMAT && parsed.format !== WASM_LINKED_HOST_CHECKPOINT_FORMAT) return
+      if (parsed.format !== WASM_MERKLE_CHECKPOINT_FORMAT) return
       const metaRefs = [parsed.stackRoot, parsed.wasiStateRoot, parsed.tmpRoot, parsed.linkRoot]
         .filter((ref): ref is string => typeof ref === 'string' && CAS_REF.test(ref))
         .map(parseCasRef)
@@ -1699,7 +1693,7 @@ export class DerivationTable implements DeriveHost {
     if (node === null || node.bytes.byteLength > HOT_PAGES_NODE_BYTES * 16) return []
     try {
       const parsed = JSON.parse(new TextDecoder().decode(node.bytes)) as { readonly format?: unknown; readonly memoryRoot?: unknown; readonly memoryBytes?: unknown }
-      const root = (parsed.format === WASM_MERKLE_CHECKPOINT_FORMAT || parsed.format === WASM_LINKED_HOST_CHECKPOINT_FORMAT) && typeof parsed.memoryRoot === 'string' ? CAS_REF.exec(parsed.memoryRoot)?.[1] : undefined
+      const root = parsed.format === WASM_MERKLE_CHECKPOINT_FORMAT && typeof parsed.memoryRoot === 'string' ? CAS_REF.exec(parsed.memoryRoot)?.[1] : undefined
       const bytes = typeof parsed.memoryBytes === 'number' && Number.isSafeInteger(parsed.memoryBytes) && parsed.memoryBytes >= 0 ? parsed.memoryBytes : 0
       return root === undefined ? [] : [{ root, bytes }]
     } catch {
@@ -1723,33 +1717,38 @@ export class DerivationTable implements DeriveHost {
       }
       if (topicName === '$content' && partition !== 'public') {
         const bridge = this.#options.privateContent
-        if (bridge === undefined || query === null || typeof query !== 'object' || Array.isArray(query)) {
-          return { error: 'content:unavailable' }
-        }
+        if (bridge === undefined || query === null || typeof query !== 'object' || Array.isArray(query)) throw new FoldInterruptedError({ reason: 'host-fault', detail: 'PRIVATE_CONTENT_UNAVAILABLE' })
         const q = query as Record<string, JsonValue>
         if (q.action === 'get' && q.ref !== undefined) {
           // Only this domain's group: another group's content (which this replica may or may not
           // decrypt) would leak into this partition and make its state depend on local keys.
           if (!this.#contentInScope(q.ref)) return { error: 'content:out_of_scope' }
-          // Content of this group that is here but whose epoch key this device does not hold (yet) is
-          // a fault of the device: the fold waits for the key. A reference nobody holds, a malformed
-          // or foreign one answers `content:not_found` alike on every replica.
-          const group = this.#options.memoScope ?? 'default'
-          const bytes = await bridge.get(q.ref).catch((error: unknown) => contentFault(error, 'get', group, (q.ref as Record<string, JsonValue>).epoch))
-          return bytes !== null ? { value: bytesToBase64(bytes) } : { error: 'content:not_found' }
+          try {
+            const bytes = await bridge.get(q.ref)
+            if (bytes === null) throw new Error('CONTENT_MISSING')
+            return { value: bytesToBase64(bytes) }
+          } catch (error) {
+            // Its bytes are here and contradict themselves: the same on every device
+            if (error instanceof Error && (error as { code?: unknown }).code === 'CONTENT_BROKEN') return { error: 'content:broken' }
+            // Not here, or not readable yet: the fold waits, and goes on once it is
+            throw contentFault(error, 'get', this.#options.memoScope ?? 'default', q.ref as Record<string, JsonValue>)
+          }
         }
         if (q.action === 'seal' && typeof q.base64 === 'string' && typeof q.mediaType === 'string') {
-          if (bridge.seal === undefined) return { error: 'content:seal_unavailable' }
           const epoch = this.#options.epochForFact?.(factId)
           // Convergent: the same bytes, media type, group and epoch give the same reference on every
           // replica (its id commits to the epoch key and the plaintext digest), so a run seals
-          // identically wherever it runs and a repeated seal stores nothing new. A device fault (an
-          // epoch it cannot name, a key it lacks) stops the run, never answers the guest differently:
-          // `content:seal_unavailable` then would make it write an unsealed tree instead.
-          const ref = await bridge.seal(base64ToBytes(q.base64), q.mediaType, epoch).catch((error: unknown) => contentFault(error, 'seal', this.#options.memoScope ?? 'default', epoch))
-          return ref !== null ? { value: ref } : { error: 'content:seal_unavailable' }
+          // identically wherever it runs and a repeated seal stores nothing new. One that fails is a
+          // fault of the device (an epoch it cannot name, a key it lacks), and stops the run.
+          const ref = await bridge.seal?.(base64ToBytes(q.base64), q.mediaType, epoch).catch((error: unknown) => { throw contentFault(error, 'seal', this.#options.memoScope ?? 'default', { epoch }) })
+          if (ref !== undefined && ref !== null) return { value: ref }
         }
-        return { error: 'content:invalid_request' }
+        if (q.action === 'list' && Array.isArray(q.nodes) && bridge.putList !== undefined) {
+          await bridge.putList((q.nodes as unknown as readonly { readonly base64: string; readonly links: readonly string[] }[])
+            .map(({ base64, links }) => ({ bytes: base64ToBytes(base64), links })))
+          return { value: null }
+        }
+        throw new FoldInterruptedError({ reason: 'host-fault', detail: 'PRIVATE_CONTENT_UNAVAILABLE' })
       }
       const topicState: JsonValue = Object.hasOwn(view.topics, topicName) ? view.topics[topicName]! : null
       const binding = view.topicBindings?.[topicName]
@@ -1829,8 +1828,9 @@ export class DerivationTable implements DeriveHost {
 
   /**
    * Run it: the descriptor's host `derive`, which answers `{ output, reads }`. A run that fails in
-   * the guest is an output too (it fails for everyone); it read nothing anyone can rely on, so its
-   * read set is the whole context.
+   * the guest is an output too (it fails for everyone who reads the same). A one-shot WASI run
+   * names what it had read by then; a machine host that fails names nothing, so its read set is the
+   * whole context.
    */
   async #execute(d: DerivationDescriptor, request: DeriveRequest, maxReplaySteps: number, view?: DeriveView, signal?: AbortSignal, run?: DeriveScheduling, factId?: string): Promise<{ output: JsonValue; reads: JsonValue; observed?: DerivationJobResult['observed']; workingSets?: readonly MachineWorkingSet[] }> {
     if (d.profile === CONTINUATION_PROFILE) {
@@ -1882,6 +1882,8 @@ export class DerivationTable implements DeriveHost {
         : res.reads!
       const usage = (res.output as { usage?: UsageVector } | null)?.usage
       if (usage !== undefined && typeof usage === 'object') this.#options.onUsage?.(usage)
+      // A resident process's step whose output is past the limits is refused, as a one-shot run is
+      if (!fitsWasiProcV3Output(res.output)) return { output: { rejected: 'wasi:output_too_large' }, reads: storedWasiProcV3Reads(reads as JsonValue, request.context) }
       // A resident process that resumed with no advice: the rest of its image may come while idle
       if ('workingSet' in res && res.workingSet !== undefined) {
         for (const r of resume) if (!advised.has(r.root)) this.#options.onBlindResume?.(r.root, r.bytes)
@@ -1889,7 +1891,7 @@ export class DerivationTable implements DeriveHost {
       // No cross-view reuse for a quantum that queried a log topic.
       const log = (res.reads as { log?: unknown } | undefined)?.log
       const observed = 'observed' in res && Array.isArray(log) && log.length === 0 ? res.observed : undefined
-      return { output: res.output, reads: reads as JsonValue, observed, ...('workingSet' in res && res.workingSet !== undefined ? { workingSets: [res.workingSet] } : {}) }
+      return { output: res.output, reads: storedWasiProcV3Reads(reads as JsonValue, request.context), observed, ...('workingSet' in res && res.workingSet !== undefined ? { workingSets: [res.workingSet] } : {}) }
     }
     if (d.profile === WASI_PROCESS_PROFILE) {
       const res = await this.#runJob({ kind: 'wasi-process', descriptor: d, input: request.inputs, partition: this.#options.partition ?? 'public' }, undefined, run)

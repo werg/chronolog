@@ -1,5 +1,5 @@
 import { isModuleRejection } from './wasm-compile-budget.js'
-import { assertKnownOptions, base64ToBytes, bytesToBase64, bytesToHex, concatBytes, decodeUtf8, hexToBytes, optionKeys, sha256Sync, utf8, compileAsyncFirst, instantiateWasm, WasmModuleCache } from '@chronolog/canonical'
+import { assertKnownOptions, base64ToBytes, bytesToBase64, bytesToHex, concatBytes, decodeUtf8, hexToBytes, optionKeys, setOwn, sha256Sync, utf8, compileAsyncFirst, instantiateWasm, WasmModuleCache } from '@chronolog/canonical'
 import { JetRegistry, ZERO_USAGE } from '@chronolog/kernel'
 import { canonicalJson, type JsonValue } from '@chronolog/protocol'
 import {
@@ -181,7 +181,7 @@ export function normalizeWasiProcessInvocation(
   const packages: Record<string, string> = { ...(descriptor.packages ?? {}) }
   if (isRecord(inputs.packages)) {
     for (const [k, v] of Object.entries(inputs.packages)) {
-      if (PKG_NAME_RE.test(k) && typeof v === 'string' && CAS_REF_RE.test(v)) packages[k] = v
+      if (PKG_NAME_RE.test(k) && typeof v === 'string' && CAS_REF_RE.test(v)) setOwn(packages, k, v)
     }
   }
   return {
@@ -782,7 +782,7 @@ export interface AdoptedWasiProcess {
   readonly output: JsonValue
   /** The read set the run observed (what the journal commits): validate it against the context. */
   readonly observed: WasiProcV3Reads
-  /** The read set executing it reports: the observed one for an exit, none for a rejection. */
+  /** The read set executing it reports: the observed one, for every outcome. */
   readonly reads: WasiProcV3Reads
 }
 
@@ -831,6 +831,5 @@ export async function adoptWasiProcessProof(
   if (verdict.statement.outcome === 'exit' && !isInlineWasiProcV3Output(verdict.output!)) throw new Error('WASI_PROCESS_PROOF_OUTPUT_NOT_INLINE')
   const observed = verdict.reads!
   if (!isRecord(observed) || !isRecord(observed.entries) || !isRecord(observed.dirs) || !Array.isArray(observed.log) || typeof observed.pure !== 'boolean') throw new Error('WASI_PROCESS_READS_INVALID')
-  const reads: WasiProcV3Reads = verdict.statement.outcome === 'exit' ? observed : { entries: {}, dirs: {}, log: [], pure: false }
-  return { statement: verdict.statement, output: verdict.output!, observed, reads }
+  return { statement: verdict.statement, output: verdict.output!, observed, reads: observed }
 }

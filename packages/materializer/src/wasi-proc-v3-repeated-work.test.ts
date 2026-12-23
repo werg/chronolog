@@ -164,9 +164,9 @@ describe('many files a host has not loaded', () => {
 })
 
 describe('many queries', () => {
-  const ask = async (work: number, count: number, profiled = true) => {
+  const ask = async (work: number, count: number) => {
     const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
-    const descriptor = await descriptorOf(cas, askAll(work, count), { queriesLog: true, ...(profiled ? { processes: WASI_PROC_V3_PROCESSES_V1 } : {}) })
+    const descriptor = await descriptorOf(cas, askAll(work, count), { queriesLog: true, processes: WASI_PROC_V3_PROCESSES_V1 })
     let asked = 0
     const queryTopic = async (): Promise<{ value: JsonValue }> => { asked++; return { value: null } }
     const result = await executeWasiProcV3({ cas, partition: 'public', descriptor, inputs: { args: ['t'] }, context: {}, queryTopic })
@@ -211,9 +211,4 @@ describe('many queries', () => {
       expect((await run(held, most + 1)).result.output).toEqual({ rejected: 'wasi:too_many_queries' })
     } finally { release() }
   }, 120_000)
-
-  it('stops a run without the profile after 256 attempts, as before', async () => {
-    expect((await ask(1, 255, false)).result.output).toMatchObject({ exitCode: 0 })
-    await expect(ask(1, 256, false)).rejects.toThrow('WASI_PROC_V3_MAX_ATTEMPTS_EXCEEDED')
-  }, 60_000)
 })

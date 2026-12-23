@@ -1,10 +1,11 @@
 import { perfCounters } from '@chronolog/canonical'
-import { DomainFoldEngine, decodeKernelCbor, encodeKernelCbor } from '@chronolog/kernel'
+import { computeFactId, DomainFoldEngine, decodeKernelCbor, encodeKernelCbor } from '@chronolog/kernel'
 import { QuickJsSandbox } from '@chronolog/materializer'
 import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
 import { describe, expect, it } from 'vitest'
 import { FoldPages } from './log-fold-pages.js'
 import { LOG_FOLD_SNAPSHOT_FORMAT, type LogFoldSnapshot, type FoldWrite } from './log-session-fold-snapshot.js'
+import { createAuthorityFact } from './datalog-authority.js'
 import { LogApplicationSession } from './log-application.js'
 import { notaryPolicy } from './log-anchors.js'
 import { LogService, LogSession, admitPrincipal, createLog, createLogIdentity } from './log-session.js'
@@ -21,8 +22,8 @@ const counter = (name: string) => perfCounters()[`session.fold-snapshot.${name}`
 
 async function page(sibling = false) {
   const identity = createLogIdentity()
-  const clock = { offsetMs: 0 }
-  const now = () => Date.now() + clock.offsetMs
+  const clock: { offsetMs: number; stoppedAt?: number } = { offsetMs: 0 }
+  const now = () => (clock.stoppedAt ?? Date.now()) + clock.offsetMs
   const host = new LogService({ identity, store: new MemoryBytesStore(), now, autoAnchor: false })
   const owner = createLogIdentity()
   const writer = createLogIdentity()
@@ -46,7 +47,7 @@ async function page(sibling = false) {
     for (const app of apps) { await app.sync(); await app.sync() }
   }
   const open = (store: MemoryBytesStore, who = writer, residentTopics?: string[]) => LogApplicationSession.open({ ...(residentTopics && { residentTopics }), genesis, identity: who, host, store, syncIntervalMs: 0, now, checkpoints: { publishEvery: 0 } })
-  return { open, settle, owner }
+  return { open, settle, owner, writer, genesis, host, clock, now }
 }
 
 /** A copy of a device store without its kept folds: reopening it folds every fact again. */
@@ -96,6 +97,40 @@ describe('a device keeps its own fold across reopen', () => {
       expect(await app.query('other', null)).toMatchObject({ n: 11 })
       cut.release()
     } finally { await app.close() }
+  }, 60_000)
+
+  it('drops a fold kept from before an authority fact it was judged by was refused', async () => {
+    const { open, owner, writer, genesis, host, clock, now } = await page()
+    const store = new MemoryBytesStore(), other = await open(new MemoryBytesStore())
+    let device = await open(store, owner)
+    await device.sync(); await other.sync()
+    clock.stoppedAt = Date.now()
+    // Dated before the write, and heard of by this device only until it is too late
+    const revoked = createAuthorityFact({ logId: genesis.logId, author: owner, authorTimeMs: now(), assertions: [{ relation: 'revoke_device', principalHex: writer.publicKeyHex }] })
+    clock.offsetMs += SLACK + 500
+    for (let i = 0; i < FACTS; i++) await other.write('counter', 'inc', { i })
+    await other.sync()
+    await device.session.ingestPeerFacts('authority', [revoked])
+    await device.sync()
+    expect(await device.query('counter', null)).toEqual({ n: 0 })
+    await device.close()
+    const before = new Map<string, Uint8Array>()
+    for (const key of await store.keys()) if (/\/fs\/|^fold-pages\//u.test(key)) before.set(key, (await store.get(key))!)
+    expect(before.size).toBeGreaterThan(0)
+    // The cut falls between the two: the writes are no more final than before
+    await host.anchor()
+    device = await open(store, owner)
+    await device.sync(); await device.sync()
+    expect(device.session.factStatus('authority', computeFactId(revoked))).toBe('refused')
+    expect(device.session.finalCommands('app')).toEqual([])
+    await device.close(); await other.close()
+    // It stopped before it could save the fold again
+    for (const [key, bytes] of before) await store.put(key, bytes)
+    const reopened = await open(store, owner), cold = await open(await withoutKeptFolds(store), owner)
+    try {
+      expect(await cold.query('counter', null)).toEqual({ n: FACTS, last: { i: FACTS - 1 } })
+      expect(foldOf(reopened)).toEqual(foldOf(cold))
+    } finally { await reopened.close(); await cold.close() }
   }, 60_000)
 
   for (const settled of [true, false]) {

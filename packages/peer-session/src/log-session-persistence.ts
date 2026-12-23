@@ -4,7 +4,7 @@ import type { AnchorChainHead, AnchorStatement } from './log-anchors.js'
 import { computeFactId, type SignedFact } from '@chronolog/kernel'
 import { AUTHORITY_DOMAIN, AuthorityRegisters } from './datalog-authority.js'
 import type { LogAuthorityView } from './log-authority-view.js'
-import type { LogSessionStore, StoredCertificate } from './log-session-store.js'
+import type { LogSessionStore, StoredCertificate, StoredQuotaRefusal } from './log-session-store.js'
 import type { CheckpointSequence } from './log-session-lane.js'
 import type { SettledBatch } from './sequence-runtime.js'
 import type { DomainRecord, LogChangeSource, DomainLogGenesis, LogCheckpoint, PendingOutboxItem } from './log-session-types.js'
@@ -24,6 +24,8 @@ export interface LogSessionPersistenceAccess {
   keepPastCheckpoint(base: LogCheckpointBase): void
   /** This device's own folds as reopened, each tried once by the domain's first fold. */
   readonly foldSnapshots: Map<string, LogFoldSnapshot>
+  /** Judge by the kept history behind the authority base `stateRoot`; false when it is not that base's. */
+  takeAuthorityHistory(stateRoot: string, facts: readonly SignedFact[]): boolean
   ingestEntries(domain: string, entries: readonly StoredLogEntry[], source?: 'service' | 'store'): Promise<{ added: number; locked: boolean }>
   /** Take statements from the store into their books without folding (signatures not checked again); returns the domains that took any. */
   takeStoredAnchors(statements: readonly AnchorStatement[]): Set<string>
@@ -46,7 +48,7 @@ export interface LogSessionPersistenceAccess {
   /** Claims this device disproved (`StoredDisproof.disproof`), never taken again. */
   readonly disproved: Set<string>
   /** A quota refusal read back from the store (`StoredQuotaRefusal`): re-authored unless it was. */
-  restoreQuotaRefusal(domain: string, factId: string, fact: SignedFact, requeued: boolean): void
+  restoreQuotaRefusal(item: StoredQuotaRefusal): void
   /** A fact read back from this device's store: one this device wrote is looked at once its signers decide it. */
   restoreOwnWrite(domain: string, factId: string, fact: SignedFact, origin: number | null): void
   rebuildDomainEngine(domain: string): Promise<void>
@@ -112,6 +114,7 @@ export async function restore(session: LogSessionPersistenceAccess): Promise<voi
       }
       else { session.serviceCursors.delete(d); session.anchorCursors.delete(d); session.store?.dropCheckpointBase(d) }
     }
+    if (loaded.authorityHistory !== null && !session.takeAuthorityHistory(loaded.authorityHistory.stateRoot, loaded.authorityHistory.facts)) session.store?.dropAuthorityHistory()
     // Offered to peers as stored: a peer checks the claim and the bundle itself
     for (const [d, c] of loaded.peerCheckpoints) if (session.domainSpecs.has(d)) session.peerCheckpoints.set(d, c)
     // A kept starting point for the past this version cannot read, or whose state no longer hashes
@@ -151,7 +154,7 @@ export async function restore(session: LogSessionPersistenceAccess): Promise<voi
       ...(item.envelope !== undefined ? { envelope: item.envelope } : {}),
     })
   }
-  for (const q of loaded.quotaRefusals) if (storedFactIntact(q.factId, q.fact)) session.restoreQuotaRefusal(q.domain, q.factId, q.fact, q.requeued)
+  for (const q of loaded.quotaRefusals) if (storedFactIntact(q.factId, q.fact)) session.restoreQuotaRefusal(q)
   for (const domain of session.domainSpecs.keys()) await session.rebuildDomainEngine(domain)
 }
 

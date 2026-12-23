@@ -1,4 +1,4 @@
-import { assertWasmCompileBudget } from './wasm-compile-budget.js'
+import { assertWasmCompilable } from './wasm-compile-budget.js'
 import {
   instrumentWasmModule, WasmModuleRejectedError,
   WASM_MAX_CALL_DEPTH,
@@ -13,7 +13,7 @@ export {
 export type { WasmInstrumentationOptions, InstrumentWasmOptions, InstrumentedWasm } from './wasm-instrumentation.js'
 export { lowerWasmExceptions } from './wasm-exception-lowering.js'
 
-import { bytesToHex, decodeUtf8, hexToBytes, sha256Sync, utf8, compileAsyncFirst, compileWasm, compileWasmSync, instantiateWasm } from '@chronolog/canonical'
+import { bytesToHex, decodeUtf8, hexToBytes, sha256Sync, utf8, compileAsyncFirst, compileWasm, compileWasmSync, instantiateWasm, setOwn } from '@chronolog/canonical'
 import { canonicalJson, normalizeJsonValue, type JsonValue } from '@chronolog/protocol'
 import {
   isJetOutcome,
@@ -167,7 +167,7 @@ function jetComparable(value: unknown): JsonValue {
   if (Array.isArray(value)) return value.map(jetComparable)
   if (value !== null && typeof value === 'object') {
     const out: Record<string, JsonValue> = {}
-    for (const [k, v] of Object.entries(value)) if (v !== undefined) out[k] = jetComparable(v)
+    for (const [k, v] of Object.entries(value)) if (v !== undefined) setOwn(out, k, jetComparable(v))
     return out
   }
   return value as JsonValue
@@ -314,7 +314,7 @@ export class WasmSandbox {
     }
     const bytes = readBlobDagSync(host.cas, wasmHash, host.readPartition, host.onMissingCas)
     const instrumented = instrumentWasmModule(bytes, { forbidFloats })
-    assertWasmCompileBudget(instrumented.bytes)
+    assertWasmCompilable(instrumented.bytes)
     if (compileAsyncFirst(instrumented.bytes) && !this.#compileSync.has(key)) {
       // Never compiled in the call: a `PendingWasmCompileError`, whose `compile()` the caller awaits
       // before running the call again (which finds the entry here)
@@ -340,8 +340,9 @@ export class WasmSandbox {
     let mod: WebAssembly.Module
     try {
       mod = compileWasmSync(instrumented.bytes, 'wasm-sandbox')
-    } catch (err) {
-      throw new WasmModuleRejectedError(`invalid:${err instanceof Error ? err.message : String(err)}`)
+    } catch {
+      // The reason is recorded with the refusal, so it is never the engine's words
+      throw new WasmModuleRejectedError('invalid')
     }
     const entry: CompiledWasmEntry = { module: mod, byteLength: bytes.byteLength, maxMemoryBytes: instrumented.maxMemoryBytes }
     this.#remember(key, entry)

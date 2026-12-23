@@ -2,7 +2,7 @@ import { describe, expect, it } from 'vitest'
 import { bytesToHex, sha256Sync, utf8 } from '@chronolog/canonical'
 import type { DomainProgram } from '@chronolog/kernel'
 import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
-import { AUTHORITY_DOMAIN, admitAs } from './datalog-authority.js'
+import { AUTHORITY_DOMAIN, admitAs, createAuthorityFact } from './datalog-authority.js'
 import { certifyDomain, verifyFinalityCertificate } from './finality-certificate.js'
 import type { SettlementPolicy } from './log-anchors.js'
 import { reconcilePeerSessions } from './log-peer-facts.js'
@@ -115,6 +115,43 @@ describe('a domain its sequencer orders', () => {
       await settle(clock, 1, a, q)
     }
     expect(finalTexts(q).length).toBeGreaterThanOrEqual(15)
+  }, 120_000)
+
+  it('folds again what an authority fact judged that turns out refused, though a fold was going on meanwhile', async () => {
+    let gate: Promise<void> | null = null, open_ = () => {}
+    const slow: DomainProgram = { ...LIST, async reduce(state, command, input, ctx) { if (input === 'wait') await gate; return LIST.reduce(state, command, input, ctx) } }
+    const { clock, genesis, facts, owner, writer, a, w } = await sequencedLog({ domain: { finality: POLICY } })
+    const r = new LogSession({ ...options(genesis, createLogIdentity(), clock), programs: [slow] })
+    await gossip(a, w, r)
+    for (let i = 0; i < 2; i++) await settle(clock, SLACK + 10, a, w, r)
+    clock.t += 10
+    const from = clock.t
+    await write(w, 'x', from + 5)
+    await gossip(a, w)
+    // An owner's device takes the writer's role away, dated back; only `r` hears of it before it is too late
+    const revoked = createAuthorityFact({ logId: genesis.logId, author: owner, authorTimeMs: from, assertions: [{ relation: 'revoke_device', principalHex: writer.publicKeyHex }] })
+    await r.ingestPeerFacts(AUTHORITY_DOMAIN, [revoked])
+    await r.ingestPeerFacts('notes', a.heldFacts('notes')!)
+    expect(live(r)).toEqual([])
+    gate = new Promise(resolve => { open_ = resolve })
+    await write(a, 'wait', from + 8)
+    const taken = r.ingestPeerFacts('notes', a.heldFacts('notes')!)
+    // The signers closed that time without it: it never counted. The fold that judged by it still runs
+    clock.t += SLACK + 10
+    await a.publishAnchors()
+    clock.t += SLACK + 10
+    await a.publishAnchors()
+    const heard = r.ingestAnchors(a.anchorStatements(AUTHORITY_DOMAIN))
+    await new Promise(resolve => setTimeout(resolve, 20))
+    open_()
+    await Promise.all([taken, heard])
+    await gossip(a, r)
+    const cold = open(genesis, createLogIdentity(), clock)
+    await cold.ingestPeerFacts(AUTHORITY_DOMAIN, facts)
+    await gossip(a, cold)
+    expect([live(cold), finalTexts(cold)]).toEqual([['x', 'wait'], ['x', 'wait']])
+    expect([live(r), finalTexts(r)]).toEqual([['x', 'wait'], ['x', 'wait']])
+    expect((await r.exportCheckpoint('notes'))!.stateRoot).toBe((await cold.exportCheckpoint('notes'))!.stateRoot)
   }, 120_000)
 
   it('refuses a fact dated before a closed window everywhere, with no new batch, and the others stay', async () => {

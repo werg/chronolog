@@ -1329,9 +1329,14 @@ export class LogService {
     return entry
   }
 
-  #stripBody(key: string, entry: StoredLogEntry, pruned = false): void {
+  /**
+   * `prunedAt`: the time the entry is indexed by. A hidden author time shows as 0, which a reader
+   * would take for one behind whatever checkpoint it started from; the time it was indexed by is no
+   * earlier than its own, and behind the checkpoint that let the body go.
+   */
+  #stripBody(key: string, entry: StoredLogEntry, prunedAt?: number): void {
     const {publicFact, encryptedEnvelope, ...stub} = entry
-    this.#put(key, pruned ? {...stub, pruned: true} : stub)
+    this.#put(key, prunedAt !== undefined ? {...stub, authorTime: prunedAt, pruned: true} : stub)
   }
 
   /**
@@ -1359,7 +1364,7 @@ export class LogService {
       const key = decodeRecord<string>(row.value)
       const entry = await this.#get<StoredLogEntry>(key)
       const body = entry?.publicFact ?? entry?.encryptedEnvelope
-      if (entry && body && body.target.kind !== 'family') this.#stripBody(key, entry, true)
+      if (entry && body && body.target.kind !== 'family') this.#stripBody(key, entry, Number(row.key.slice(prefix.length).split('-')[0]))
       last = row.key
       if (++visited === 256) break
     }
@@ -2875,8 +2880,9 @@ export class LogService {
   /**
    * Seal every domain this service signs past each marked write, once the window of the write's domain
    * and the signed domain's own have passed: a cut follows `slackMs` behind its signer's statement, so a
-   * statement made when only a shorter window had passed would leave it before the write. Returns when
-   * the next is owed (null: nothing is).
+   * statement made when only a shorter window had passed would leave it before the write. A domain gets
+   * no second statement within its `intervalMs`: the seal waits, and the statement that then lists new
+   * writes serves for both. Returns when the next is owed (null: nothing is).
    */
   async #sealDomains(log: HostLogState, domains: readonly AnchoredDomain[], longestMs: number, signed: AnchorStatement[]): Promise<number | null> {
     const logId = log.genesis.logId
@@ -2887,28 +2893,37 @@ export class LogService {
       held.push({ ...d, duty, marks: duty.marks ?? [] })
     }
     let nextAt: number | null = null
-    for (const { domain, signs, duty, marks } of held) {
-      let next = duty
-      if (signs !== null) {
-        const { slackMs } = signs
-        let sealThrough = Number.NEGATIVE_INFINITY
-        for (const other of held) for (const t of other.marks) {
-          const at = t + Math.max(slackMs, other.windowMs)
-          if (at <= now) sealThrough = Math.max(sealThrough, t + slackMs)
-          else nextAt = nextAt === null ? at : Math.min(nextAt, at)
-        }
-        if (Number.isFinite(sealThrough) && (duty.lastAtMs === null || duty.lastAtMs < sealThrough)) {
-          const atMs = Math.max(now, duty.lastAtMs ?? 0)
+    const signedBy: { readonly lastAtMs: number | null; readonly slackMs: number }[] = [], next = new Map<string, AnchorDuty>()
+    for (const { domain, signs, duty } of held) {
+      if (signs === null) continue
+      const { slackMs, intervalMs } = signs
+      let { lastAtMs } = duty, sealThrough = Number.NEGATIVE_INFINITY, sealAt = Infinity
+      for (const other of held) for (const t of other.marks) {
+        const at = t + Math.max(slackMs, other.windowMs)
+        if (at <= now) sealThrough = Math.max(sealThrough, t + slackMs)
+        else sealAt = Math.min(sealAt, at)
+      }
+      if (Number.isFinite(sealThrough) && (lastAtMs === null || lastAtMs < sealThrough)) {
+        // Too soon after its last statement: the next one, which lists what is new, seals too
+        if (lastAtMs !== null && now < lastAtMs + intervalMs) sealAt = now
+        else {
+          const atMs = Math.max(now, lastAtMs ?? 0)
           const statement = signAnchorStatement(this.identity, { logId, domain, seq: duty.seq, prev: duty.prev, atMs, covers: [] })
           const reason = await this.#putAnchor(log, statement, true)
           if (reason !== null) throw new Error(`ANCHOR_SELF_REJECTED: ${reason}`)
           signed.push(statement)
-          next = { ...duty, seq: duty.seq + 1, prev: anchorStatementHash(statement), lastAtMs: atMs }
+          lastAtMs = atMs
+          next.set(domain, { ...duty, seq: duty.seq + 1, prev: anchorStatementHash(statement), lastAtMs })
         }
       }
-      // A mark every window has passed is sealed everywhere by now
-      const open = marks.filter(t => t + longestMs > now)
-      if (next !== duty || open.length !== marks.length) this.#put(EntryKeys.duty(logId, domain), { ...next, marks: open } satisfies AnchorDuty)
+      if (Number.isFinite(sealAt)) nextAt = Math.min(nextAt ?? Infinity, lastAtMs === null ? sealAt : Math.max(sealAt, lastAtMs + intervalMs))
+      signedBy.push({ lastAtMs, slackMs })
+    }
+    for (const { domain, duty, marks } of held) {
+      // A mark every window has passed goes once every domain this service signs is sealed past it
+      const open = marks.filter(t => t + longestMs > now || signedBy.some(d => d.lastAtMs === null || d.lastAtMs < t + d.slackMs))
+      const kept = next.get(domain) ?? duty
+      if (kept !== duty || open.length !== marks.length) this.#put(EntryKeys.duty(logId, domain), { ...kept, marks: open } satisfies AnchorDuty)
     }
     return nextAt
   }

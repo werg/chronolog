@@ -217,8 +217,8 @@ instead of running it, under every policy (no signer is trusted; basis `proven`)
 - output and read set must be disclosed.
 
 The table then validates the observed read set against the request's context, as it validates a
-claimed one. The answer's read set is what executing it reports (the observed set for an exit,
-none for a rejection), so executing and adopting replicas store the same roots. A proof that does
+claimed one. The answer's read set is what executing it reports (the observed set, for a rejection
+too), so executing and adopting replicas store the same roots. A proof that does
 not bind or verify is reported (`onProofRejected`) and the derivation resolves as before: an
 executing replica runs it, and a claims-only replica waits.
 

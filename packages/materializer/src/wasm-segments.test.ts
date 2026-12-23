@@ -43,6 +43,25 @@ describe('whether a module\'s segments fit', () => {
     }
   })
 
+  it('reads types of several bytes, and a table that says what its entries start with', () => {
+    const section = (id: number, ...body: number[]): number[] => [id, body.length, ...body]
+    for (const at of [1, 2]) {
+      const bytes = Uint8Array.from([
+        0, 0x61, 0x73, 0x6d, 1, 0, 0, 0,
+        ...section(1, 1, 0x60, 0, 0), ...section(3, 1, 0),
+        // (table 2 (ref null 0)) (table 3 (ref 0) (ref.func 0))
+        ...section(4, 2, 0x63, 0, 0, 2, 0x40, 0, 0x64, 0, 0, 3, 0xd2, 0, 0x0b),
+        ...section(5, 1, 0, 1),
+        // (global (ref 0) (ref.func 0))
+        ...section(6, 1, 0x64, 0, 0, 0xd2, 0, 0x0b),
+        // (elem (table 1) (offset (i32.const at)) (ref 0) (ref.func 0) (ref.func 0))
+        ...section(9, 1, 6, 1, 0x41, at, 0x0b, 0x64, 0, 2, 0xd2, 0, 0x0b, 0xd2, 0, 0x0b),
+        ...section(10, 1, 2, 0, 0x0b),
+      ])
+      expect([at, segmentsFit(bytes), engineTakes(bytes)]).toEqual([at, at === 1, at === 1])
+    }
+  })
+
   it('goes by the values of the globals, the memory and the table passed in', () => {
     const bytes = wasm(`(module (import "env" "memory" (memory 1)) (import "env" "table" (table 0 funcref)) (import "env" "base" (global $base i32)) (import "env" "slots" (global $slots i32))
       (func $f) (data (global.get $base) "data") (elem (global.get $slots) $f))`)
@@ -54,6 +73,8 @@ describe('whether a module\'s segments fit', () => {
       const own = segmentsFit(bytes, { memoryBytes: 65_536, tableLength: 2, global: (_, name) => (name === 'base' ? base : slots) })
       expect([base, slots, own, engine]).toEqual([base, slots, fits, fits])
     }
+    // Nor does it matter what else is passed in
+    expect(segmentsFit(wasm('(module (import "env" "tag" (tag (param i32))) (memory 1) (data (i32.const 65532) "last"))'))).toBe(true)
     // A value nobody gave is no answer
     expect(() => segmentsFit(bytes, { memoryBytes: 65_536, tableLength: 2 })).toThrow('segment_offset')
   })

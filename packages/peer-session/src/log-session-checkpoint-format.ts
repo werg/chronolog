@@ -64,6 +64,13 @@ export interface LogCheckpointHeader {
   readonly nodes: readonly string[]
   readonly withdrawn?: number
   /**
+   * Every fact of the state was judged by the authority as it stood at the fact's time. Absent on a
+   * domain's checkpoint from before 0.3.5: a device that had started from an authority checkpoint
+   * newer than the domain's could then publish a state that lacks the writes between the two.
+   * On the authority's: it names the facts the log took (`authority.accepted`).
+   */
+  readonly judged?: true
+  /**
    * The guest facts at or before `throughMs` that the guest limits counted in a window reaching
    * past it (log-guest-quota.ts): a device starting from the checkpoint counts them with the facts
    * after the cut.
@@ -92,6 +99,12 @@ export interface LogCheckpointHeader {
   /** For `domain === 'authority'`: lossless `AuthorityRegisters.toRecord()` snapshot and active inline program bodies at `throughMs`. */
   readonly authority?: {
     readonly registers: AuthorityRegistersRecord
+    /**
+     * Which authority facts the log took through the cut (`acceptedDigest`; `entryCount` of them):
+     * a reader that finds others in the service's history knows that a refused one is among them or
+     * that one is missing. Set with `judged`.
+     */
+    readonly accepted?: string
     readonly inlineBodies?: Readonly<Record<string, Uint8Array>>
     /**
      * Bindings of programs the bindings at the cut no longer name but a topic still runs: a
@@ -122,7 +135,34 @@ export interface LogCheckpointBundle {
 }
 
 /** Where a domain's final fold starts when it booted from a checkpoint. */
-export interface LogCheckpointBase extends LogCheckpointHeader { readonly stateRoot: string }
+export interface LogCheckpointBase extends LogCheckpointHeader {
+  readonly stateRoot: string
+  /** For the authority, what this device decided itself and keeps beside the checkpoint. */
+  decided?: DecidedAuthority
+}
+
+/** The authority facts through a base's cut as a device decided them: those the log took (how many, `acceptedDigest`), and the ids of those it refused. */
+export interface DecidedAuthority { readonly count: number; readonly accepted: string; readonly refused: readonly string[] }
+
+/**
+ * The digest of authority facts the log took: SHA-256 over the digest so far and the next fact id,
+ * in log order (`(authorTime, factId)`), from `''` on. So a device that started from a checkpoint
+ * goes on from its digest without the facts behind it.
+ */
+export function acceptedDigest(ids: Iterable<string>, from = ''): string {
+  let digest = from
+  for (const id of ids) digest = bytesToHex(sha256Sync(utf8(`chronolog/authority-accepted/v1\0${digest}\0${id}`)))
+  return digest
+}
+
+function decidedOf(value: unknown): DecidedAuthority | undefined {
+  const d = value as Partial<DecidedAuthority> | null | undefined
+  return d != null && Number.isSafeInteger(d.count) && typeof d.accepted === 'string' && Array.isArray(d.refused) && d.refused.every(id => typeof id === 'string')
+    ? { count: d.count!, accepted: d.accepted, refused: d.refused } : undefined
+}
+
+/** The header a base was made from. */
+export function checkpointHeaderOf({ stateRoot: _root, decided: _decided, ...header }: LogCheckpointBase): LogCheckpointHeader { return header }
 
 /** The position of the bindings a checkpoint's fold stands under. */
 export function checkpointPosition(base: Pick<LogCheckpointHeader, 'throughMs' | 'sequence'>): number {
@@ -149,6 +189,8 @@ export function checkpointStateRoot(header: LogCheckpointHeader | string): strin
 export interface CheckpointBaseRecord {
   readonly stateRoot: string
   readonly header: string
+  /** `LogCheckpointBase.decided`. */
+  readonly decided?: DecidedAuthority
 }
 
 export function checkpointBaseRecord(stateRoot: string, headerText: string): CheckpointBaseRecord {
@@ -162,10 +204,11 @@ export function checkpointBaseRecord(stateRoot: string, headerText: string): Che
  */
 export function readCheckpointBaseRecord(record: unknown): LogCheckpointBase | null {
   try {
-    const { stateRoot, header } = record as Partial<CheckpointBaseRecord>
+    const { stateRoot, header, decided } = record as Partial<CheckpointBaseRecord>
     if (typeof stateRoot !== 'string' || typeof header !== 'string' || checkpointStateRoot(header) !== stateRoot) return null
     const decoded = decodeLogWire(header) as LogCheckpointHeader | null
-    return decoded !== null && typeof decoded === 'object' ? { ...decoded, stateRoot } : null
+    const own = decidedOf(decided)
+    return decoded !== null && typeof decoded === 'object' ? { ...decoded, stateRoot, ...(own !== undefined ? { decided: own } : {}) } : null
   } catch { return null }
 }
 

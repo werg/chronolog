@@ -250,6 +250,26 @@ describe('chronolog/proc-tree permissions on a running process', () => {
     expect(await run('deliver', { pid, kind: 'message', data: 'ok', expectedProcess: position() })).toMatchObject({ ok: true })
   })
 
+  it('takes one of two equal steps that name the process they expect, and the fence of a step besides', async context => {
+    const { run, state, executions } = await harness(context), pid = 'job'
+    const at = () => state().procs[pid] as unknown as { stateRoot: string; incarnation: number; step: number; checkpointRoot: string; pendingContinuation: { stepId: string } }
+    expect(await run('spawn', { pid, permissions: { compute: 'anyone' } })).toMatchObject({ ok: true })
+    const seen = at(), expectedProcess = { stateRoot: seen.stateRoot, incarnation: seen.incarnation }
+    expect(await run('step', { pid, expectedProcess })).toMatchObject({ ok: true })
+    const moved = structuredClone(at()), ran = executions()
+    expect(await run('step', { pid, expectedProcess }, 'c'.repeat(64))).toMatchObject({ ok: false, code: 'proc:state_moved' })
+    expect(await run('step', { pid, expectedProcess: null })).toMatchObject({ ok: false, code: 'proc:invalid_process_expectation' })
+    const now = { stateRoot: moved.stateRoot, incarnation: moved.incarnation }
+    const fence = { incarnation: moved.incarnation, expectedCheckpointRoot: moved.checkpointRoot, consumedStepId: moved.pendingContinuation.stepId }
+    const stale = { ...fence, expectedCheckpointRoot: seen.checkpointRoot, consumedStepId: seen.pendingContinuation.stepId }
+    expect(await run('step', { pid, expectedProcess, fence })).toMatchObject({ ok: false, code: 'proc:state_moved' })
+    expect(await run('step', { pid, expectedProcess: now, fence: stale })).toMatchObject({ ok: false, code: 'proc:continuation_fenced' })
+    expect(at()).toEqual(moved)
+    expect([moved.step, executions()]).toEqual([seen.step + 1, ran])
+    expect(await run('step', { pid, expectedProcess: now, fence })).toMatchObject({ ok: true })
+    expect(at().step).toBe(seen.step + 2)
+  })
+
   it('appends typed input from every tab, and lands input naming the one it follows only right after it; resizes, steps and other processes move nothing', async context => {
     const { run, state } = await harness(context)
     const room = { compute: 'anyone', deliver: 'anyone', signal: 'owner', fork: 'anyone' }

@@ -11,6 +11,8 @@ export interface Mark {
 export interface HeldVisitor {
   readonly buffer: (bytes: Uint8Array) => void
   readonly bytes: (count: number) => void
+  /** Whether `holder`, which more than one may hold, has not been visited. */
+  readonly first: (holder: object) => boolean
 }
 export type HeldWalk = (visit: HeldVisitor) => void
 
@@ -41,11 +43,12 @@ export class HeldMemory {
   fits(bytes: number): boolean {
     const others = this.processes() + bytes
     if (others + this.#most <= this.limit) return true
-    const buffers = new Map<ArrayBufferLike, number>()
+    const buffers = new Map<ArrayBufferLike, number>(), holders = new Set<object>()
     let held = 0, walked = 0
     this.walk({
       buffer: ({ buffer }) => { walked++; buffers.set(buffer, buffer.byteLength) },
       bytes: count => { walked++; held += count },
+      first: holder => holders.size < holders.add(holder).size,
     })
     for (const size of buffers.values()) held += size
     this.#most = held
@@ -176,113 +179,6 @@ export class UndoSet extends Set<string> {
     if (value === undefined) super.delete(key)
     else super.add(key)
   }
-}
-
-const PAGE = 4096
-
-/** A file's bytes at a mark: those of `data`, with the pages overwritten since as they were. */
-interface BytesMark {
-  readonly data: Uint8Array
-  readonly pages: Map<number, Uint8Array>
-  /** Where the bytes written past the end of `data` in its buffer end. */
-  high: number
-}
-
-/** The marks on the bytes of an open file, which a write changes in place. */
-export class BytesMarks {
-  readonly #levels: BytesMark[] = []
-  constructor(private readonly note: (bytes: number) => void) {}
-
-  mark(data: Uint8Array): void { this.#levels.push({ data, pages: new Map(), high: data.byteLength }) }
-
-  /** `[at, end)` of `data` is about to be written in place. */
-  writing(data: Uint8Array, at: number, end: number): void {
-    const level = this.#levels.at(-1)
-    if (level === undefined || level.data.buffer !== data.buffer) return
-    level.high = Math.max(level.high, end)
-    const size = level.data.byteLength
-    for (let page = at - at % PAGE; page < Math.min(end, size); page += PAGE) {
-      if (level.pages.has(page)) continue
-      level.pages.set(page, level.data.slice(page, Math.min(page + PAGE, size)))
-      this.note(PAGE + ENTRY_BYTES)
-    }
-  }
-
-  undo(): void {
-    const { data, pages, high } = this.#levels.pop()!
-    for (const [at, bytes] of pages) data.set(bytes, at)
-    // The room past the end is zeros, for a write that leaves a hole
-    new Uint8Array(data.buffer).fill(0, data.byteLength, high)
-  }
-
-  keep(): void {
-    const level = this.#levels.pop()!, outer = this.#levels.at(-1)
-    if (outer === undefined || outer.data.buffer !== level.data.buffer) return
-    outer.high = Math.max(outer.high, level.high)
-    for (const [at, bytes] of level.pages) if (at < outer.data.byteLength && !outer.pages.has(at)) {
-      // A page of the inner file may go on past the outer one's end, where `undo` leaves zeros
-      outer.pages.set(at, bytes.subarray(0, outer.data.byteLength - at))
-    }
-  }
-
-  walk(visit: HeldVisitor): void {
-    for (const { data, pages } of this.#levels) {
-      visit.buffer(data)
-      for (const bytes of pages.values()) visit.bytes(bytes.buffer.byteLength + ENTRY_BYTES)
-    }
-  }
-}
-
-/** The bytes of an open file. A committed drive file is read through `reader` until its first change. */
-export interface OpenBytes {
-  data: Uint8Array
-  reader?: { readonly byteLength: number; readInto(at: number, into: Uint8Array): unknown }
-  /** What undoing a child needs of them. */
-  marks?: BytesMarks
-}
-
-export function fdSize(entry: OpenBytes): number {
-  return entry.reader?.byteLength ?? entry.data.byteLength
-}
-
-// A committed drive file keeps the snapshot it had at open, until the first mutation.
-export function resizeFd(entry: OpenBytes, length: number, capacity = length): void {
-  const next = new Uint8Array(capacity).subarray(0, length)
-  if (entry.reader !== undefined) {
-    entry.reader.readInto(0, next.subarray(0, entry.reader.byteLength))
-    delete entry.reader
-  } else {
-    next.set(entry.data.subarray(0, length))
-  }
-  entry.data = next
-}
-
-// Geometric growth avoids recopying the full prefix on each successive write(2).
-// Explicit truncation always allocates a fresh backing store, so new holes are zero-filled.
-const grownSize = (oldSize: number, length: number): number => Math.max(length, Math.min(oldSize * 2, oldSize + 16 * 1024 * 1024))
-
-/** The bytes `prepareWrite` allocates. */
-export function writeAllocates(entry: OpenBytes, end: number): number {
-  const oldSize = fdSize(entry), length = Math.max(oldSize, end)
-  return entry.reader === undefined && length <= entry.data.buffer.byteLength ? 0 : grownSize(oldSize, length)
-}
-
-export function prepareWrite(entry: OpenBytes, end: number): void {
-  const oldSize = fdSize(entry)
-  if (entry.reader === undefined && end <= oldSize) return
-  const length = Math.max(oldSize, end)
-  if (entry.reader === undefined && length <= entry.data.buffer.byteLength) {
-    entry.data = new Uint8Array(entry.data.buffer, 0, length)
-    return
-  }
-  resizeFd(entry, length, grownSize(oldSize, length))
-}
-
-/** Write `bytes` at `at` of an open file. */
-export function writeFd(entry: OpenBytes, at: number, bytes: Uint8Array): void {
-  prepareWrite(entry, at + bytes.byteLength)
-  entry.marks?.writing(entry.data, at, at + bytes.byteLength)
-  entry.data.set(bytes, at)
 }
 
 export type OutputStream = 'stdout' | 'stderr'

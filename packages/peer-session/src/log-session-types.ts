@@ -253,7 +253,8 @@ export interface LogCheckpoint {
   readonly throughMs: number
   readonly stateRoot: string
   readonly claim: LogCheckpointClaim
-  readonly bundle?: { readonly roots: readonly string[]; readonly refs: readonly unknown[] }
+  /** `judged`: the publisher's word that the state is `LogCheckpointHeader.judged`, to be had without the bundle. */
+  readonly bundle?: { readonly roots: readonly string[]; readonly refs: readonly unknown[]; readonly judged?: true }
 }
 export type BootCheckpoint = LogCheckpoint
 export interface BootResponse {
@@ -1034,6 +1035,12 @@ export interface DomainFinality {
   readonly signers: readonly string[]
   /** Signers whose statements would move the cut. */
   readonly waitingOn: readonly string[]
+  /**
+   * What this device lacks to decide anything past the domain's base: `authority-history`, the
+   * authority's facts behind the authority checkpoint it started from (`LogSession.lacksAuthorityHistory`).
+   * Until it has them nothing there is final or refused.
+   */
+  readonly lacking?: 'authority-history'
   /** Facts refused as late. */
   readonly refused: number
   readonly equivocations: readonly AnchorEquivocation[]

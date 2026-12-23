@@ -731,6 +731,97 @@ describe('checkpoints: a reader starts from the newest trusted checkpoint, not f
     await app.close()
   }, 300_000)
 
+  it('opening costs the same however long the page was written to: a checkpoint is renewed for the statements of a quiet domain too, cold and warm', async context => {
+    const notary = createLogIdentity(), owner = createLogIdentity(), clock = { t: 1_000_000 }, now = () => clock.t, intervalMs = 5_000, slackMs = 10_000
+    const host = new LogService({ identity: notary, store: new MemoryBytesStore(), now, autoAnchor: false })
+    const genesis = await createLog(host, { creator: owner, createdAtMs: clock.t, finality: notaryPolicy(notary.publicKeyHex, { slackMs, intervalMs }), domains: [{ domain: 'app', isDefaultDomain: true, topics: ['counter'] }] })
+    const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
+    const setup = new LogSession({ logId: genesis.logId, identity: owner, host, domains: genesis.domains, modules: { cas, sandbox: new QuickJsSandbox() }, now })
+    await setup.bootFromHost()
+    const module = `cas:sha256-${await cas.put(new TextEncoder().encode(COUNTER), [], 'public')}`
+    expect((await setup.bindTopic({ domain: 'app', topic: 'counter', module, initialState: { n: 0 } })).ok).toBe(true)
+    const app = await LogApplicationSession.open({ genesis, identity: owner, host, store: new MemoryBytesStore(), syncIntervalMs: 0, now, checkpoints: { publishEvery: 32, minIntervalMs: 60_000 } })
+    context.onTestFinished(() => app.close())
+    let writes = 0
+    // As a host with an alarm of its own, and an owner's device that hears of each statement
+    const until = async (end: number) => {
+      for (let at = await host.nextAnchorAt(genesis.logId); at !== null && at <= end; at = await host.nextAnchorAt(genesis.logId)) { clock.t = at; await host.anchor(genesis.logId); await app.caughtUp() }
+      if (end < Number.MAX_SAFE_INTEGER) clock.t = end
+    }
+    const busy = async (intervals: number) => {
+      for (let i = 0; i < 2 * intervals; i++) { await until(clock.t + intervalMs / 2); await app.write('counter', 'inc', { i }); writes++; await app.caughtUp(); await host.anchor(genesis.logId) }
+      await until(Number.MAX_SAFE_INTEGER)
+      clock.t += 60_000
+      await app.caughtUp()
+      // The app's domain up to the last write; the authority's is whatever the device renewed by itself
+      await app.publishCheckpoint('app')
+      expect(app.checkpointedCount('app')).toBe(writes)
+    }
+    const checked = () => perfCounters()['mldsa65.verify:chronolog/anchor/v1'] ?? 0
+    const visit = async () => {
+      const store = new MemoryBytesStore(), identity = createLogIdentity(), cost: number[] = []
+      for (const _ of ['cold', 'warm']) {
+        clearMLDSA65Memo()
+        resetPerfCounters()
+        const reader = await LogApplicationSession.open({ genesis, identity, host, store, syncIntervalMs: 0, now })
+        await reader.caughtUp()
+        expect((await reader.query<{ n: number }>('counter', null)).n).toBe(writes)
+        expect(reader.session.finality('app').finalCount).toBe(writes)
+        cost.push(checked(), perfCounters()['finality.verifierCalls'] ?? 0, perfCounters()['cbor.encode'] ?? 0, perfCounters()['cbor.decode'] ?? 0)
+        await reader.close()
+      }
+      return cost
+    }
+    for (const intervals of [20, 200]) {
+      await busy(intervals)
+      const cost = await visit(), [coldChecked, coldCalls, coldEncodes, coldDecodes, warmChecked, warmCalls, warmEncodes, warmDecodes] = cost
+      const at = `after ${intervals} intervals: ${cost.join()}`
+      expect(coldChecked, at).toBeLessThanOrEqual(24)
+      expect(coldCalls, at).toBeLessThanOrEqual(40)
+      expect(warmChecked, at).toBe(0)
+      expect(warmCalls, at).toBeLessThanOrEqual(40)
+      expect(Math.max(coldEncodes!, warmEncodes!), at).toBeLessThanOrEqual(240)
+      expect(Math.max(coldDecodes!, warmDecodes!), at).toBeLessThanOrEqual(48)
+    }
+    // The authority domain, where nothing was written, was signed at most once per interval
+    const quiet = (await host.anchorsAfter(genesis.logId, AUTHORITY_DOMAIN, '', { limit: 1000 })).anchors
+    expect(quiet.every((a, i) => i === 0 || a.atMs - quiet[i - 1]!.atMs >= intervalMs)).toBe(true)
+  }, 300_000)
+
+  it('a new reader decides as one that replays while the authority\'s checkpoint is renewed after a permission change', async context => {
+    const { host, owner, writer, genesis, now, settle } = await publicPage({ extraDomains: ['quiet'] })
+    const open = async (identity: LogPrincipalIdentity, checkpoints: NonNullable<Parameters<typeof LogApplicationSession.open>[0]['checkpoints']>) => {
+      const app = await LogApplicationSession.open({ genesis, identity, host, store: new MemoryBytesStore(), syncIntervalMs: 0, now, checkpoints })
+      context.onTestFinished(() => app.close())
+      return app
+    }
+    const app = await open(owner, { publishEvery: 20 }), member = await open(writer, { publishEvery: 0 })
+    for (let i = 0; i < 20; i++) await app.write('counter', 'inc', { i })
+    await settle(app, member)
+    const first = (await host.getLatestCheckpoint(genesis.logId, 'app'))!
+    // The member's writes and then its removal, all past the domain's checkpoint
+    for (let i = 0; i < 3; i++) await member.write('counter', 'inc', { member: i })
+    await settle(app, member)
+    await app.removeMember(writer.publicKeyHex)
+    await settle(app)
+    // Others write on: the quiet authority's statements pile up until its checkpoint is owed
+    let renewed = false
+    for (let round = 0; round < 40 && !renewed; round++) {
+      await app.write('counter', 'inc', { round })
+      await settle(app)
+      const authority = await host.getLatestCheckpoint(genesis.logId, AUTHORITY_DOMAIN)
+      renewed = authority !== null && (await host.getLatestCheckpoint(genesis.logId, 'app'))!.throughMs > first.throughMs
+      if (round % 8 === 7 || renewed) {
+        const cold = await open(createLogIdentity(), {}), whole = await open(createLogIdentity(), { trust: 'none' })
+        await cold.caughtUp()
+        await whole.caughtUp()
+        expect(await cold.query('counter', null), `round ${round}`).toEqual(await whole.query('counter', null))
+        expect((await whole.query<{ n: number }>('counter', null)).n).toBe(24 + round)
+      }
+    }
+    expect(renewed).toBe(true)
+  }, 300_000)
+
   it('reopens a domain started from a checkpoint with its kept fold, and installing that checkpoint again keeps the live fold', async context => {
     const { host, owner, genesis, now, settle } = await publicPage()
     const app = await LogApplicationSession.open({ genesis, identity: owner, host, store: new MemoryBytesStore(), syncIntervalMs: 0, now, checkpoints: { publishEvery: 0 } })

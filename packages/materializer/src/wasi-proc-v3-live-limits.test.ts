@@ -57,6 +57,12 @@ const program = (body: string, pages = 2): string => `(module
   (func $poke (param $fd i32) (param $at i64) (param $byte i32) (result i32)
     (i32.store8 (i32.const 700) (local.get $byte)) (i32.store (i32.const 0) (i32.const 700)) (i32.store (i32.const 4) (i32.const 1))
     (call $pwrite (local.get $fd) (i32.const 0) (i32.const 1) (local.get $at) (i32.const 8)))
+  ;; Fill $count pages of 64 KiB of the file, a byte in each: a hole would take no room; answers the first errno
+  (func $fill (param $fd i32) (param $count i32) (result i32) (local $i i32) (local $errno i32)
+    (loop $more
+      (local.set $errno (call $poke (local.get $fd) (i64.add (i64.mul (i64.extend_i32_u (local.get $i)) (i64.const 65536)) (i64.const 65535)) (i32.const 1)))
+      (br_if $more (i32.and (i32.eqz (local.get $errno)) (i32.lt_u (local.tee $i (i32.add (local.get $i) (i32.const 1))) (local.get $count)))))
+    (local.get $errno))
   (func $peek (param $fd i32) (param $at i64) (result i32)
     (i32.store8 (i32.const 700) (i32.const 0)) (i32.store (i32.const 0) (i32.const 700)) (i32.store (i32.const 4) (i32.const 1))
     (drop (call $pread (local.get $fd) (i32.const 0) (i32.const 1) (local.get $at) (i32.const 8)))
@@ -217,17 +223,17 @@ describe('what the processes of a run may hold', () => {
       (call $num (local.get $n)) (call $num (local.get $errno))
       (if (i32.eq (local.get $n) (i32.const -1)) (then (drop (call $dofork)))))`))
     expect((await fill('')).stdout).toBe('1024 6 ')
-    // 16 files of 64 MiB, and one of 48: a pipe grows to 8 MiB, not to 16
-    expect((await fill(`${files('(i64.const 67108864)', 16)} (drop (call $truncate (call $open (i32.const 50) (i32.const 1)) (i64.const 50331648)))`)).stdout).toBe('128 48 ')
+    // 16 files of 64 MiB, and one of 44: a pipe grows to 8 MiB, not to 16
+    expect((await fill(`${files(16)} (drop (call $fill (call $open (i32.const 50) (i32.const 1)) (i32.const 704)))`)).stdout).toBe('128 48 ')
   })
 
-  // Files `/tmp/f00` on, each made `size` long without writing its bytes; `$i` counts them
-  const files = (size: string, count: number, each = ''): string => `(local.set $i (i32.const 0))
+  // Files `/tmp/f00` on, each 64 MiB or `pages`; `$i` counts them
+  const files = (count: number, pages = 1024, each = ''): string => `(local.set $i (i32.const 0))
     (loop $file
-      (drop (call $truncate (call $open (local.get $i) (i32.const 1)) ${size})) ${each}
+      (drop (call $fill (call $open (local.get $i) (i32.const 1)) (i32.const ${pages}))) ${each}
       (br_if $file (i32.lt_u (local.tee $i (i32.add (local.get $i) (i32.const 1))) (i32.const ${count}))))`
 
-  it('refuses a file past the memory cap, and files past the limit together: grown, or written far past their end', async () => {
+  it('refuses a file past the memory cap, and files past the limit together; a hole takes no room', async () => {
     // How many files take `grow` before one does not, and its errno
     const count = (grow: string, after = '') => run(program(`(func (export "_start") (local $i i32) (local $fd i32) (local $errno i32)
       (loop $file
@@ -237,23 +243,22 @@ describe('what the processes of a run may hold', () => {
         (if (i32.eqz (local.get $errno)) (then (local.set $i (i32.add (local.get $i) (i32.const 1))) (br $file))))
       (call $num (local.get $i)) (call $num (local.get $errno))
       (if (i32.eq (local.get $i) (i32.const -1)) (then (drop (call $dofork)))))`))
-    expect((await count('(call $truncate (local.get $fd) (i64.const 67108864))')).stdout).toBe('16 51 ')
-    expect((await count('(call $poke (local.get $fd) (i64.const 67108863) (i32.const 1))')).stdout).toBe('16 51 ')
+    const full = '(call $fill (local.get $fd) (i32.const 1024))', closed = '(drop (call $close (local.get $fd))) (if (i32.eq (local.get $i) (i32.const 60)) (then (local.set $errno (i32.const 99))))'
+    expect((await count(full)).stdout).toBe('16 51 ')
     // Unlinked but open they are held all the same; closed they are free, and any number fits
-    expect((await count('(call $truncate (local.get $fd) (i64.const 67108864))', '(drop (call $unlink (local.get $i)))')).stdout).toBe('16 51 ')
-    expect((await count('(call $truncate (local.get $fd) (i64.const 67108864))',
-      '(drop (call $unlink (local.get $i))) (drop (call $close (local.get $fd))) (if (i32.eq (local.get $i) (i32.const 60)) (then (local.set $errno (i32.const 99))))')).stdout).toBe('60 99 ')
-    expect((await count('(call $truncate (local.get $fd) (i64.const 67108865))')).stdout).toBe('0 22 ')
-    expect((await count('(call $poke (local.get $fd) (i64.const 1099511627776) (i32.const 1))')).stdout).toBe('0 22 ')
+    expect((await count(full, '(drop (call $unlink (local.get $i)))')).stdout).toBe('16 51 ')
+    expect((await count(full, `(drop (call $unlink (local.get $i))) ${closed}`)).stdout).toBe('60 99 ')
+    expect((await count('(call $fill (local.get $fd) (i32.const 1025))')).stdout).toBe('0 22 ')
+    expect((await count('(call $truncate (local.get $fd) (i64.const 67108864))', closed)).stdout).toBe('60 99 ')
   })
 
   it('counts writes staged for a topic, and refuses one past the limit', async () => {
-    // 17 files leave about 20 KB; each write is a text of 2,000 characters, two bytes each
+    // 17 files leave about 65 KB; each write is a text of 2,000 characters, two bytes each
     const stage = (files: number) => run(program(`(import "chronolog_proc" "topic_write" (func $stage (param i32 i32 i32 i32) (result i32)))
       (data (i32.const 1100) "t{\\"command\\":\\"c\\",\\"arguments\\":\\"")
       (func (export "_start") (local $i i32) (local $answer i32)
         (loop $file
-          (if (call $truncate (call $open (local.get $i) (i32.const 1)) (select (i64.const 67108864) (i64.const 66870000) (i32.lt_u (local.get $i) (i32.const 16)))) (then (unreachable)))
+          (if (call $fill (call $open (local.get $i) (i32.const 1)) (select (i32.const 1024) (i32.const 952) (i32.lt_u (local.get $i) (i32.const 16)))) (then (unreachable)))
           (br_if $file (i32.lt_u (local.tee $i (i32.add (local.get $i) (i32.const 1))) (i32.const ${files}))))
         (memory.copy (i32.const 65536) (i32.const 1101) (i32.const 28))
         (memory.fill (i32.const 65564) (i32.const 120) (i32.const 2000))
@@ -261,11 +266,11 @@ describe('what the processes of a run may hold', () => {
         (local.set $i (i32.const 0))
         (loop $more
           (local.set $answer (call $stage (i32.const 1100) (i32.const 1) (i32.const 65536) (i32.const 2030)))
-          (if (i32.eqz (local.get $answer)) (then (br_if $more (i32.lt_u (local.tee $i (i32.add (local.get $i) (i32.const 1))) (i32.const 6))))))
+          (if (i32.eqz (local.get $answer)) (then (br_if $more (i32.lt_u (local.tee $i (i32.add (local.get $i) (i32.const 1))) (i32.const 30))))))
         (call $num (local.get $i)) (call $num (i32.sub (i32.const 0) (local.get $answer)))
         (if (i32.eq (local.get $i) (i32.const -1)) (then (drop (call $dofork)))))`, 3), {}, ['t'])
-    expect((await stage(1)).stdout).toBe('6 0 ')
-    expect((await stage(17)).stdout).toBe('4 4 ')
+    expect((await stage(1)).stdout).toBe('30 0 ')
+    expect((await stage(17)).stdout).toBe('13 4 ')
   })
 
   // Processes one below the other, each a child that may wait for a pipe of its parent, `levels` deep:
@@ -284,12 +289,12 @@ describe('what the processes of a run may hold', () => {
     ${last})`)
 
   it('shares a large open file between the levels that change it, and counts one each level writes anew', async () => {
-    const open = '(local.set $fd (call $open (i32.const 0) (i32.const 1))) (drop (call $truncate (local.get $fd) (i64.const 50331648)))'
+    const open = '(local.set $fd (call $open (i32.const 0) (i32.const 1))) (drop (call $fill (local.get $fd) (i32.const 768)))'
     const shared = await run(levels(40, open, '(drop (call $poke (local.get $fd) (i64.extend_i32_u (i32.mul (local.get $i) (i32.const 5000))) (local.get $i)))',
       '(call $num (call $peek (local.get $fd) (i64.const 5000))) (call $num (call $peek (local.get $fd) (i64.const 200000)))'))
     expect(shared.stdout).toBe('1 40 ')
-    // Each level cuts it to a new length, which leaves the levels above their own copy
-    const copied = await run(levels(40, open, `(if (call $truncate (local.get $fd) (i64.sub (i64.const 50331648) (i64.extend_i32_u (local.get $i)))) (then (call $num (local.get $i)) (call $exit (i32.const 0))))`, ''))
+    // Each level writes to every page, which leaves the levels above their own copy
+    const copied = await run(levels(40, open, `(if (call $fill (local.get $fd) (i32.const 768)) (then (call $num (local.get $i)) (call $exit (i32.const 0))))`, ''))
     expect(copied.stdout).toBe('22 ')
   })
 
@@ -344,7 +349,7 @@ describe('what the processes of a run may hold', () => {
   })
 
   it('does not copy or charge for the files there are at each level, whose changes alone it keeps', async () => {
-    const used = async (count: number) => (await run(levels(40, files('(i64.const 1)', count, '(drop (call $close (i32.load (i32.const 44))))'), '', '(call $num (i32.const 1))'))).usage!.wasmOps
+    const used = async (count: number) => (await run(levels(40, files(count, 1, '(drop (call $close (i32.load (i32.const 44))))'), '', '(call $num (i32.const 1))'))).usage!.wasmOps
     const few = await used(1), many = await used(99)
     // 98 files more cost their own calls; a copy per level cost as much again for each of the 40
     expect(many - few).toBeLessThan(98 * 6 * 20_000)
@@ -365,8 +370,8 @@ describe('what the processes of a run may hold', () => {
     // An output this long is recorded by reference, both streams
     const stored = (text: string) => casRef(computeBlobDagHash(utf8(text)))
     expect(await bytes(300_000)).toMatchObject({ exitCode: 0, stdoutRef: stored('0 '), stderrRef: stored('t'.repeat(300_000)) })
-    // All but about 200 KiB is taken by files
-    expect((await bytes(300_000, `${files('(i64.const 67108864)', 16)} (drop (call $truncate (call $open (i32.const 50) (i32.const 1)) (i64.const 66600000)))`)).stdoutRef).toBe(stored('51 '))
+    // All but a few hundred KiB is taken by files
+    expect((await bytes(300_000, `${files(16)} (drop (call $fill (call $open (i32.const 50) (i32.const 1)) (i32.const 946)))`)).stdoutRef).toBe(stored('51 '))
   })
 
   // The child reads the pipe to its end, so it is undone and run again after each byte

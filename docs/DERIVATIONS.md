@@ -44,7 +44,7 @@ A `chronolog-drv/v2` node is canonical CBOR in the CAS:
 
 `evaluateDerivation()` runs a node deterministically (CAS to CAS) and memoizes `drvHash -> outputHash` only for complete recomputations. `derivationInputRefs(node)` and `derivationInput(node, name)` read public inputs.
 
-The `wasi-proc-v3` profile (`putWasiProcV3Descriptor`, format `chronolog-wasi-process-descriptor/v2`) is the primary Chronolog-native Wasm process and process-tree runtime:
+The `wasi-proc-v3` profile (`putWasiProcV3Descriptor`, format `chronolog-wasi-process-descriptor/v3`) is the primary Chronolog-native Wasm process and process-tree runtime:
 - Mounts `chronolog/vfs` demand-paged at `/mnt` with fine-grained path/directory read-set digests (`validateWasiProcV3Reads`), immutable CAS `/pkg/<name>` tool packages (`chronolog-pkg/v1`, `runtime: 'wasi-proc-v3'`, including lazy CAS `tool.libRoot` trees), and ephemeral `/tmp`.
 - Exposes direct `chronolog_proc` host imports (`log_query`, `sql_query`, `sql_exec`, `source_query`, `source_push`, `cas_get`, `cas_put`, `sha256`, `sha1`, `deflate_raw`, `inflate_raw`, `spawn`, `await_input`, `poll_event`) and supports Asyncify 4 KiB Merkle-paged resumable continuations inside `chronolog/proc-tree` (`chronolog-proc-spec/v1`).
 - Supports `JetRegistry` local acceleration with deterministic differential audit & quarantine, global context-free cross-log memoization when `reads.pure === true`, and non-blocking `attest: 'deferred'` execution claims for low-contention shared computers.
@@ -58,7 +58,9 @@ there. The entry never carries an inode, version or modification time, so writin
 again later gives the same entry. The replica builds it from the answer's stored read set and the
 request's drive, so an executing replica and one that took a claim report the same read set. The
 flag is not part of the derivation's key, and the answer is charged by its bytes like any other.
-A descriptor whose read set names no drive paths (a machine, a pinned process) reports `null`.
+A descriptor whose read set names no drive paths (a machine, a pinned process) reports `null`, and so
+does a run that read more than a read set holds, whose read set names the drive as a whole.
+A refused run (`{ rejected }`) reports no entries and `pure: false`, unless its output was too large.
 The content the entries name is readable by the reducer, as the drive it came from is.
 
 `chronolog_proc.user_lookup(namePtr, nameLen, uid, outPtr, outCap) -> i32` looks up

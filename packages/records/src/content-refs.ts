@@ -2,6 +2,15 @@ import { parseCasRef } from './cas-objects.js'
 
 const HASH = /^[0-9a-f]{64}$/u
 
+/** The hash or id of the content `value` is the reference of: null when it is none, whatever it holds. */
+export function contentHash(value: unknown): string | null {
+  if (typeof value === 'string') return /^cas:sha256-[0-9a-f]{64}$/u.test(value) ? parseCasRef(value) : null
+  if (value === null || typeof value !== 'object') return null
+  const { profile, applicationId, id, hash } = value as Record<string, unknown>
+  if (profile === 'authored-content-v1') return typeof applicationId === 'string' && HASH.test(applicationId) && typeof id === 'string' && HASH.test(id) ? id : null
+  return profile === 'chronolog-blob-v2' && typeof hash === 'string' && HASH.test(hash) ? hash : null
+}
+
 /**
  * Explicit content references in immutable values: `cas:sha256-` references and authored-content
  * and blob descriptors. What retention follows, what a replay counts as its inputs, and what a
@@ -10,14 +19,9 @@ const HASH = /^[0-9a-f]{64}$/u
 export function contentResourceHashes(values: readonly unknown[]): readonly string[] {
   const hashes = new Set<string>()
   const scan = (value: unknown): void => {
-    if (typeof value === 'string' && /^cas:sha256-[0-9a-f]{64}$/u.test(value)) hashes.add(parseCasRef(value))
-    else if (Array.isArray(value)) for (const child of value) scan(child)
-    else if (value !== null && typeof value === 'object') {
-      const record = value as Record<string, unknown>
-      if (record.profile === 'authored-content-v1' && typeof record.applicationId === 'string' && HASH.test(record.applicationId) && typeof record.id === 'string' && HASH.test(record.id)) hashes.add(record.id)
-      if (record.profile === 'chronolog-blob-v2' && typeof record.hash === 'string' && HASH.test(record.hash)) hashes.add(record.hash)
-      for (const child of Object.values(value)) scan(child)
-    }
+    const own = contentHash(value)
+    if (own !== null) hashes.add(own)
+    if (value !== null && typeof value === 'object') for (const child of Object.values(value)) scan(child)
   }
   for (const value of values) scan(value)
   return [...hashes].sort()
@@ -31,12 +35,10 @@ export function contentResourceHashes(values: readonly unknown[]): readonly stri
 export function sealedContentIds(values: readonly unknown[]): readonly string[] {
   const ids = new Set<string>()
   const scan = (value: unknown): void => {
-    if (Array.isArray(value)) for (const child of value) scan(child)
-    else if (value !== null && typeof value === 'object') {
-      const record = value as Record<string, unknown>
-      if (record.profile === 'authored-content-v1' && typeof record.applicationId === 'string' && HASH.test(record.applicationId) && typeof record.id === 'string' && HASH.test(record.id)) ids.add(record.id)
-      for (const child of Object.values(value)) scan(child)
-    }
+    if (value === null || typeof value !== 'object') return
+    const own = contentHash(value)
+    if (own !== null && (value as { profile?: unknown }).profile === 'authored-content-v1') ids.add(own)
+    for (const child of Object.values(value)) scan(child)
   }
   for (const value of values) scan(value)
   return [...ids].sort()

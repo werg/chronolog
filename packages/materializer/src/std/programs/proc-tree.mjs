@@ -20,8 +20,9 @@ import { componentProgram } from 'chronolog/reducer';
  *   nothing; a `deliver` naming `inputAfter` (that fact, or null for none) lands only right after
  *   it (`proc:input_moved` otherwise), for input whose meaning depends on the prompt it was typed
  *   at. A resize, a step, or any other process's write moves nothing it names.
- * - A non-HTTP delivery, signal or resize may name `expectedProcess` (the addressed PID's
- *   stateRoot and incarnation). Check it after permissions, before forwarding or stepping.
+ * - A step, non-HTTP delivery, signal or resize may name `expectedProcess` (the addressed PID's
+ *   stateRoot and incarnation). Check it after permissions, before forwarding or stepping. A step's
+ *   `fence` must hold as well.
  * - Catchable interrupts & hard kills via `signal` (`SIGINT`, `SIGTERM`, `SIGUSR1`, `SIGHUP`, `SIGKILL`); the
  *   interrupt keys' signals (`SIGINT`, `SIGQUIT`) follow the `deliver` rule as well, like typed input.
  * - Permissioned continuation stepping (`step`) with continuation fencing and 4 KiB Merkle-paged
@@ -189,11 +190,13 @@ function resolveDescriptor(ctx, requested) {
   return typeof list[0] === 'string' ? list[0] : null;
 }
 
+// A process in quanta may use 20,000 of the default ones. Who steps one without being asked bounds
+// how often it does (docs/WASI_PROCESSES.md): each step is a fact with a checkpoint.
 function parseHalt(raw) {
   const h = raw && typeof raw === 'object' && !Array.isArray(raw) ? raw : {};
   const mode = h.mode === 'runToCompletion' ? 'runToCompletion' : 'quantum';
   const fuelPolicy = h.fuelPolicy === 'per-transition' ? 'per-transition' : 'lifetime';
-  const maxFuel = Number.isSafeInteger(h.maxFuel) && h.maxFuel > 0 ? h.maxFuel : 1_000_000;
+  const maxFuel = Number.isSafeInteger(h.maxFuel) && h.maxFuel > 0 ? h.maxFuel : mode === 'quantum' ? 1_000_000_000 : 1_000_000;
   const quantumFuel = mode === 'runToCompletion'
     ? maxFuel
     : (Number.isSafeInteger(h.quantumFuel) && h.quantumFuel > 0 ? Math.min(h.quantumFuel, maxFuel) : Math.min(50_000, maxFuel));
@@ -402,9 +405,64 @@ function lifetimeLimit(proc) {
   return proc.halt.fuelPolicy === 'lifetime' && reservedFuel(proc) > 0n ? BigInt(proc.halt.maxFuel) : null;
 }
 
+// The UTF-8 length of the character that begins at `i`: 3 for half of a surrogate pair, as U+FFFD.
+function charBytes(text, i) {
+  const c = text.codePointAt(i);
+  return c < 0x80 ? 1 : c < 0x800 ? 2 : c < 0x10000 ? 3 : 4;
+}
+
+function utf8Length(text) {
+  let bytes = 0;
+  for (let i = 0; i < text.length; i++) {
+    bytes += charBytes(text, i);
+    if (text.codePointAt(i) > 0xffff) i++;
+  }
+  return bytes;
+}
+
+// The end of `text`: `bytes` of UTF-8 or what is less, from the start of a character.
+function lastBytes(text, bytes) {
+  let at = text.length;
+  while (at > 0) {
+    const from = at > 1 && text.codePointAt(at - 2) > 0xffff ? at - 2 : at - 1;
+    bytes -= charBytes(text, from);
+    if (bytes < 0) break;
+    at = from;
+  }
+  return text.slice(at);
+}
+
+// The whole length of a stream whose text is only the end of it (`stdoutBytes`, `stderrBytes`,
+// `stdoutDeltaBytes`), or undefined: the text is all of it.
+const wholeBytes = value => Number.isSafeInteger(value) && value > 0 ? value : undefined;
+
+// What a step added to stderr. Of a stderr that holds only its end, as much of it as is there.
 function stderrDelta(proc, out) {
+  if (typeof out.stderr !== 'string') return '';
   const before = typeof proc.stderr === 'string' ? proc.stderr : '';
-  return typeof out.stderr === 'string' && out.stderr.startsWith(before) ? out.stderr.slice(before.length) : '';
+  const had = wholeBytes(proc.stderrBytes), has = wholeBytes(out.stderrBytes);
+  if (had === undefined && has === undefined) return out.stderr.startsWith(before) ? out.stderr.slice(before.length) : '';
+  return lastBytes(out.stderr, (has ?? utf8Length(out.stderr)) - (had ?? utf8Length(before)));
+}
+
+// What a step added to stdout: its text and, where that is only the end, the whole length and the
+// blob of the bytes.
+function shownBy(out) {
+  const shown = { text: typeof out.stdoutDelta === 'string' ? out.stdoutDelta : '' };
+  const bytes = wholeBytes(out.stdoutDeltaBytes);
+  return bytes !== undefined && typeof out.stdoutDeltaRef === 'string' && CAS_REF_RE.test(out.stdoutDeltaRef)
+    ? { ...shown, bytes, ref: out.stdoutDeltaRef } : shown;
+}
+
+// `proc` showing `shown` after what it showed earlier in this fact. `stdoutDeltaRef` is the blob of
+// the last step of the fact whose text was cut, `stdoutDeltaBytes` the length of all the fact showed.
+function showing(proc, shown, tx) {
+  const { stdoutDelta: text, stdoutDeltaBytes: bytes, stdoutDeltaRef: blob, ...rest } = proc;
+  const before = proc.deltaOp === tx.opId ? { text, bytes, ref: blob } : { text: '' };
+  const ref = shown.ref ?? before.ref;
+  return { ...rest, stdoutDelta: before.text + shown.text, deltaOp: tx.opId,
+    ...(ref === undefined ? {} : { stdoutDeltaRef: ref,
+      stdoutDeltaBytes: (before.bytes ?? utf8Length(before.text)) + (shown.bytes ?? utf8Length(shown.text)) }) };
 }
 
 // A process and the children it waits for, down to the one that runs: the foreground chain that
@@ -509,8 +567,8 @@ function afterQuantum(cur, ran, tx, ctx, events, chain) {
   numberPids(cur, self, out);
   const nowMs = Number(tx.authorTimestampMs || 0);
   if (self.command && self.parentPid !== null && cur.procs[self.parentPid] && !ended(cur.procs[self.parentPid])) {
-    const shown = typeof out.stdoutDelta === 'string' ? out.stdoutDelta : '';
-    if (shown || ran.stderrDelta) forwardOutput(cur, self, shown, ran.stderrDelta, tx);
+    const shown = shownBy(out);
+    if (shown.text || ran.stderrDelta) forwardOutput(cur, self, shown, ran.stderrDelta, tx);
   }
   const signals = Array.isArray(out.ttySignals) ? out.ttySignals.filter(n => Number.isSafeInteger(n) && n > 0 && n < 65) : [];
   for (let p = self, i = 0; signals.length > 0 && p.command && p.parentPid !== null && i < 16; i++) {
@@ -577,7 +635,7 @@ function signalName(signo) {
 function forwardOutput(cur, child, shown, err, tx) {
   const p = cur.procs[child.parentPid];
   const inbox = p.inbox.slice();
-  for (const [fd, data] of [[1, shown], [2, err]]) {
+  for (const [fd, data] of [[1, shown.text], [2, err]]) {
     if (!data) continue;
     const last = inbox.length > 0 ? inbox[inbox.length - 1] : null;
     if (last && last.kind === 'output' && last.fd === fd) inbox[inbox.length - 1] = { ...last, data: last.data + data };
@@ -587,10 +645,10 @@ function forwardOutput(cur, child, shown, err, tx) {
   parent.stateRoot = computeProcRoot(parent);
   cur.procs[p.pid] = parent;
   // Every process above it that waits shows it too: a terminal follows the job it started.
-  for (let c = child, i = 0; shown && c.parentPid !== null && i < 16; i++) {
+  for (let c = child, i = 0; shown.text && c.parentPid !== null && i < 16; i++) {
     const a = cur.procs[c.parentPid];
     if (!a || ended(a)) break;
-    cur.procs[a.pid] = { ...a, stdoutDelta: (a.deltaOp === tx.opId ? a.stdoutDelta : '') + shown, deltaOp: tx.opId };
+    cur.procs[a.pid] = showing(a, shown, tx);
     c = cur.procs[a.pid];
   }
 }
@@ -893,8 +951,13 @@ function runOneQuantum(cur, proc, tx, ctx, opts) {
   // Checkpoint rewind restores memory, not the process capability's fuel ledger.
   const fuelUsed = actual > accounted ? actual : accounted;
   if (budget !== undefined && fuelUsed > BigInt(budget)) return { ok: false, code: 'proc:fuel_budget' };
+  const { stdoutBytes, stderrBytes, ...kept } = proc;
+  // A step given up leaves both streams as they were.
+  const wholeStdout = typeof out.stdout === 'string' && out.rewound !== true ? wholeBytes(out.stdoutBytes) : stdoutBytes;
+  const wholeStderr = typeof out.stderr === 'string' && out.rewound !== true ? wholeBytes(out.stderrBytes) : stderrBytes;
   const next = {
-    ...proc,
+    // What a terminal shows of this fact: also what processes before it in the fact showed here.
+    ...showing(kept, shownBy(out), tx),
     inbox: [],
     httpRequest: null,
     fuelUsed: fuelUsed.toString(),
@@ -903,10 +966,10 @@ function runOneQuantum(cur, proc, tx, ctx, opts) {
     lastTimeMs: nowMs,
     ramRoot: typeof out.memoryRoot === 'string' ? out.memoryRoot : proc.ramRoot,
     stdout: typeof out.stdout === 'string' ? out.stdout : proc.stdout,
-    // What a terminal shows of this fact: also what processes before it in the fact showed here.
-    stdoutDelta: (proc.deltaOp === tx.opId ? proc.stdoutDelta : '') + (typeof out.stdoutDelta === 'string' ? out.stdoutDelta : ''),
-    deltaOp: tx.opId,
     stderr: typeof out.stderr === 'string' ? out.stderr : proc.stderr,
+    // Of a stream too long for a step's output the text is its end, and this the whole length.
+    ...(wholeStdout === undefined ? {} : { stdoutBytes: wholeStdout }),
+    ...(wholeStderr === undefined ? {} : { stderrBytes: wholeStderr }),
     frame: out.frame !== undefined ? out.frame : (proc.frame ?? null),
     tty: withMode(proc.tty, out.tty),
   };
@@ -1163,6 +1226,8 @@ export const procTreeComponent = {
       if (existing.status === 'exited' || existing.status === 'killed') {
         return { ok: false, code: 'proc:terminated' };
       }
+      const refused = checkExpectedProcess(existing, input.expectedProcess);
+      if (refused) return refused;
       let proc = { ...existing, consumedSteps: { ...existing.consumedSteps } };
       if (proc.httpRequest) return { ok: false, code: 'proc:http_pending' };
       if (input.deadlineMs !== undefined) {
@@ -1327,7 +1392,8 @@ export const procTreeComponent = {
             (input.fromCheckpointRoot === undefined || input.fromCheckpointRoot === existing.checkpointRoot)) selected = existing;
         if (!selected) return { ok: false, code: 'proc:unknown_checkpoint' };
         if (selected.step !== existing.step || selected.checkpointRoot !== existing.checkpointRoot) {
-          source = { ...existing, step: selected.step, checkpointRoot: selected.checkpointRoot, ramRoot: selected.ramRoot,
+          const { stdoutBytes: _stdout, stdoutDeltaBytes: _delta, stdoutDeltaRef: _ref, ...past } = existing;
+          source = { ...past, step: selected.step, checkpointRoot: selected.checkpointRoot, ramRoot: selected.ramRoot,
             frame: selected.frame, stdout: typeof selected.stdout === 'string' ? selected.stdout : '',
             status: 'yielded', waitReason: null, httpRequest: null, nextDeadlineMs: null,
             openFds: [], stdoutDelta: '', resultValue: null, exitCode: null, lastSignal: null };

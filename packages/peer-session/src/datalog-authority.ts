@@ -26,7 +26,7 @@ import {
   type TrackRule,
 } from './release-track.js'
 /** Authority changes are signed facts with notary receipts. Replay in receipt-time and fact-id order derives the registers used by admission. */
-import { bytesToHex, hexToBytes, principalIdHexSync, sha256Sync, utf8 } from '@chronolog/canonical'
+import { bytesToHex, hexToBytes, principalIdHexSync, sha256Sync, utf8, setOwn } from '@chronolog/canonical'
 import { signMLDSA65Sync, verifyMLDSA65Sync } from '@chronolog/crypto'
 import {
   ANYONE,
@@ -78,7 +78,7 @@ import { checkInlineProgram, PROGRAM_INLINE_MAX_BYTES } from './program-bodies.j
 import { DEFAULT_INTERPRETER, REGISTRY_NAME, registryEntryAt, SEQUENCE_REGISTRY, sequenceProfile, STANDARD_REGISTRY, type RegistryKind, type RegistrySegment } from './program-registry.js'
 import { isSequencePolicy, SEQUENCE_KINDS } from './settled-sequence.js'
 import { compileAuthorityHook, compileAuthorityHookAsync, hookAcceptsPost, hookAuthorizes, type AuthorityHookKind } from './authority-hooks.js'
-import type { PinnedWasm } from '@chronolog/materializer/pinned-wasm'
+import { PinnedWasmRejectedError, type PinnedWasm } from '@chronolog/materializer/pinned-wasm'
 import type { DomainPrivacy, DomainRecord, OrderingLane, VerifierBinding } from './log-session-types.js'
 
 export const AUTHORITY_DOMAIN = 'authority' as const
@@ -1589,7 +1589,7 @@ function sortedFiles(files: Readonly<Record<string, ReleaseFile>>): Record<strin
   const out: Record<string, ReleaseFile> = {}
   for (const path of Object.keys(files).sort()) {
     const f = files[path]!
-    out[path] = { hash: f.hash, size: f.size, type: f.type }
+    setOwn(out, path, { hash: f.hash, size: f.size, type: f.type })
   }
   return out
 }
@@ -5067,7 +5067,8 @@ export function applyAuthorityFact(
             if (hooks?.authorize !== undefined) authorityHook('authorize', hooks.authorize)
             if (hooks?.post !== undefined) authorityHook('post', hooks.post)
           } catch (err) {
-            return reject('AUTHORITY_MALFORMED', `hook: ${err instanceof Error ? err.message : String(err)}`)
+            if (!(err instanceof PinnedWasmRejectedError)) throw err
+            return reject('AUTHORITY_MALFORMED', `hook: ${err.message}`)
           }
           // A rule set under which no one governs would brick the page for good. The probe reads a
           // copy: the per-register caches (state, evaluation, indexes, delegations) must not keep

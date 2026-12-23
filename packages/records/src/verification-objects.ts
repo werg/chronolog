@@ -1,4 +1,4 @@
-import { utf8 } from '@chronolog/canonical'
+import { utf8, setOwn } from '@chronolog/canonical'
 import { canonicalJson, type JsonValue } from '@chronolog/protocol'
 import type { CasPartition, ContentAddressedStore } from './cas.js'
 import { casRef, parseCasRef } from './cas-objects.js'
@@ -115,7 +115,7 @@ export function encodeVerifyEngineDescriptor(desc: VerifyEngineDescriptor): Uint
   const files: Record<string, string> = {}
   for (const [k, v] of Object.entries(desc.files).sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0)) {
     if (k.length === 0 || k.length > 256 || !HEX32.test(v)) throw new Error('VERIFY_ENGINE_INVALID_FILE_HASH')
-    files[k] = v
+    setOwn(files, k, v)
   }
   return utf8(canonicalJson({
     format: desc.format,

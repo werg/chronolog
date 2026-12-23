@@ -1,5 +1,5 @@
-import { assertWasmCompileBudget } from './wasm-compile-budget.js'
-import { assertKnownOptions, bytesToHex, concatBytes, optionKeys, sha256Sync, utf8, compareEntryKeys, compileWasm, instantiateWasmAsync } from '@chronolog/canonical'
+import { assertWasmCompilable } from './wasm-compile-budget.js'
+import { assertKnownOptions, bytesToHex, concatBytes, optionKeys, sha256Sync, utf8, compareEntryKeys, compileWasm, instantiateWasmAsync, setOwn } from '@chronolog/canonical'
 import { isJetOutcome, USAGE_COUNTER_KINDS, type HostCapabilityProfile, type JetRegistry, type MeteringPolicy, type UsageCounterKind, type UsageVector } from '@chronolog/kernel'
 import { canonicalJson, type JsonValue } from '@chronolog/protocol'
 import {
@@ -86,7 +86,7 @@ export async function compileInstrumentedWasiModule(
   options: { readonly maxMemoryBytes: number },
 ): Promise<WebAssembly.Module> {
   const instrumented = instrumentWasmModule(wasmBytes, { allowWasiImports: true, memoryMaxBytes: options.maxMemoryBytes })
-  assertWasmCompileBudget(instrumented.bytes)
+  assertWasmCompilable(instrumented.bytes)
   const mod = await compileWasm(instrumented.bytes, 'wasi-cas')
   for (const imp of WebAssembly.Module.imports(mod)) {
     if (imp.module !== 'wasi_snapshot_preview1') {
@@ -139,7 +139,7 @@ export function createWasiCasRunner(options: WasiCasRunnerOptions = {}): Derivat
 
       // Builder can be a raw .wasm blob OR a chronolog-pkg/v1 with `wasm.entry`
       try {
-        const pkg = decodePackageNode(builderNode.bytes)
+        const pkg = decodePackageNode(builderNode.bytes, builderNode.links)
         const entryPath = pkg.wasm?.entry ?? pkg.exports['.']
         if (entryPath === undefined || pkg.files[entryPath] === undefined) {
           throw new Error(`WASI_BUILDER_ENTRY_MISSING:${drv.fn}`)
@@ -165,7 +165,7 @@ export function createWasiCasRunner(options: WasiCasRunnerOptions = {}): Derivat
       if (node === null) throw new Error(`WASI_INPUT_MISSING:${inputName}:${ref}`)
       let loadedTree = false
       try {
-        const tree = decodeTreeNode(node.bytes)
+        const tree = decodeTreeNode(node.bytes, node.links)
         for (const [relPath, fileRef] of Object.entries(tree.entries)) {
           const fBytes = await readBlobDag(cas, parseCasRef(fileRef), partition)
           if (fBytes === null) throw new Error(`WASI_INPUT_FILE_MISSING:${relPath}`)
@@ -444,7 +444,7 @@ export function createWasiCasRunner(options: WasiCasRunnerOptions = {}): Derivat
     }
     const filesRecord: Record<string, Uint8Array> = {}
     for (const [k, v] of [...outFiles.entries()].sort(compareEntryKeys)) {
-      filesRecord[k] = v
+      setOwn(filesRecord, k, v)
     }
     const tree = await putTreeDag(cas, filesRecord, partition)
     return tree.ref
@@ -639,7 +639,7 @@ export async function compileWasiProcessModule(
     throw new WasiProcessRejectedError('wasi:module_rejected', 'WASI_INVALID_MODULE')
   }
   checkProcessSignatures(compileBytes)
-  assertWasmCompileBudget(compileBytes)
+  assertWasmCompilable(compileBytes)
   const mod = await compileWasm(compileBytes, 'wasi-process')
   checkProcessImports(mod)
   return mod

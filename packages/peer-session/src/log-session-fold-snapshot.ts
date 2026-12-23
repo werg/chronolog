@@ -14,7 +14,7 @@ import type { LogCheckpointBase } from './log-session-checkpoint-format.js'
  * it; any difference discards it and the domain is folded again from the start. Each fact is
  * checked once, when it arrives; the snapshot spares the fold, not a check.
  */
-export const LOG_FOLD_SNAPSHOT_FORMAT = 'chronolog/fold-snapshot/v3'
+export const LOG_FOLD_SNAPSHOT_FORMAT = 'chronolog/fold-snapshot/v4'
 
 /**
  * A domain with at least this many folded facts is kept. Every domain that folded a fact is: a
@@ -69,7 +69,7 @@ export interface KeptFactSteps {
 
 /** What the fold of a list of facts depends on besides the facts: the authority up to the last one. */
 export interface FoldAuthority {
-  /** Authority facts by id (the session's authority view). */
+  /** The authority facts that count, by id. */
   readonly facts: ReadonlyMap<string, SignedFact>
   /** The latest withdrawals: a withdrawn fact never happened, wherever it stands. */
   readonly withdrawn: ReadonlySet<string>

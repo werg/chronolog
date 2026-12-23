@@ -45,6 +45,9 @@ export interface StoredQuotaRefusal {
   readonly factId: string
   readonly fact: SignedFact
   readonly requeued: boolean
+  /** Another refusal than the guest limits', kept because a later checkpoint took the fact's place (`LogSession.settleOwnWrites`). */
+  readonly code?: string
+  readonly reason?: string
 }
 
 /** A claim this device disproved by running it: never taken again, also after a reopen. */
@@ -62,6 +65,8 @@ export interface StoredCertificate { readonly certificate: SequenceCertificate; 
 /** Where this device's pulls from the service got to in a domain (the service's own opaque cursors). */
 export interface ServiceCursor { readonly entries: string; readonly anchors: string }
 export interface LoadedSessionState {
+  /** The authority facts behind the authority base `stateRoot`, checked against it when they were kept. */
+  readonly authorityHistory: { readonly stateRoot: string; readonly facts: readonly SignedFact[] } | null
   readonly received: readonly StoredLogEntry[]
   readonly anchors: readonly AnchorStatement[]
   /** Certificates of `settled-sequence` domains, and each domain's settled batches (`SessionLanes`). */
@@ -193,6 +198,9 @@ export class LogSessionStore {
   }
 
   putCheckpointBase(domain: string, record: CheckpointBaseRecord): void { this.#put(`cb/${seg(domain)}`, record) }
+  /** The authority facts behind the authority base `stateRoot` (`LogAuthorityView.takeHistory`), checked against it. */
+  putAuthorityHistory(stateRoot: string, facts: readonly SignedFact[]): void { this.#put('ah', { stateRoot, facts: facts.map(f => encodeSignedFact(f)) }) }
+  dropAuthorityHistory(): void { this.#del('ah') }
   dropCheckpointBase(domain: string): void { this.#del(`sc/${seg(domain)}`); this.#del(`cb/${seg(domain)}`) }
   /** A published checkpoint kept as a starting point for reads of the past. */
   putPastCheckpoint(domain: string, throughMs: number, record: CheckpointBaseRecord): void { this.#put(`pc/${seg(domain)}/${throughMs}`, record) }
@@ -334,6 +342,7 @@ export class LogSessionStore {
     const disproofs: StoredDisproof[] = []
     const groupKeys: LoadedSessionState['groupKeys'][number][] = []
     const builds = new Map<string, string>()
+    let authorityHistory: LoadedSessionState['authorityHistory'] = null
     for await (const e of this.#store.iteratePrefix!(this.#prefix)) {
       const rest = e.key.slice(this.#prefix.length)
       const value = decodeKernelCbor(e.value)
@@ -354,6 +363,11 @@ export class LogSessionStore {
           const list = voidEntries.get(domain)
           if (list === undefined) voidEntries.set(domain, [parts[2]!])
           else list.push(parts[2]!)
+          break
+        }
+        case 'ah': {
+          const { stateRoot, facts: kept } = value as { stateRoot: string; facts: readonly Uint8Array[] }
+          authorityHistory = { stateRoot, facts: kept.map(f => decodeSignedFact(f)) }
           break
         }
         case 'cb': checkpointBases.set(decodeURIComponent(parts[1]!), readCheckpointBaseRecord(value)); break
@@ -397,7 +411,7 @@ export class LogSessionStore {
     outbox.sort((a, b) => a.seq - b.seq)
     this.#outboxSeq = Math.max(this.#outboxSeq, outbox.at(-1)?.seq ?? 0)
     return {
-      received, anchors, certificates, batches, voidEntries, checkpointBases, pastCheckpoints, peerCheckpoints, foldSnapshots, serviceCursors,
+      authorityHistory, received, anchors, certificates, batches, voidEntries, checkpointBases, pastCheckpoints, peerCheckpoints, foldSnapshots, serviceCursors,
       genesis: decodeKernelCbor(genesisBytes),
       facts,
       outbox,

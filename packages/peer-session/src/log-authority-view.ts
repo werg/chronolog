@@ -1,4 +1,4 @@
-import { perfTime } from '@chronolog/canonical'
+import { perfTime, setOwn } from '@chronolog/canonical'
 import { authorityGenesisOf } from './log-session-genesis.js'
 import { compareAuthored, foldLogAuthority } from './log-entries.js'
 import type { DomainLogGenesis } from './log-session-types.js'
@@ -83,6 +83,8 @@ export class LogAuthorityView {
   readonly #genesis: DomainLogGenesis
   readonly #initial: AuthorityRegisters
   #base: AuthorityCheckpointBase | null = null
+  /** The facts at or before the base's cut and their fold, once read (`takeHistory`): without them nothing before the cut can be judged. */
+  #history: { readonly facts: ReadonlyMap<string, SignedFact>; readonly snapshots: ReadonlyMap<number, AuthorityRegisters> } | null = null
   /** Every authority fact this replica holds, by fact id. */
   readonly #facts = new Map<string, SignedFact>()
   /** Facts refused as late (`decideDomain`): never folded. */
@@ -111,10 +113,15 @@ export class LogAuthorityView {
   latest(): AuthorityAt { return this.atTime(this.latestTimeMs) }
   /** The authority facts held (refused ones included). */
   facts(): ReadonlyMap<string, SignedFact> { return this.#facts }
+  /** Those the fold takes: without the ones refused as late, and the ones the base stands for. */
+  counted(): ReadonlyMap<string, SignedFact> {
+    return new Map([...this.#facts].filter(([id, f]) => !this.#excluded.has(id) && (this.#base === null || (f.authorTime ?? 0) > this.#base.throughMs)))
+  }
 
   /** Start this authority view from a verified checkpoint base; facts after `base.throughMs` fold on top. */
   installBase(base: AuthorityCheckpointBase): void {
     this.#base = base
+    this.#history = null
     if (base.inlineBodies !== undefined) {
       for (const [ref, bytes] of Object.entries(base.inlineBodies)) {
         try {
@@ -129,6 +136,32 @@ export class LogAuthorityView {
       if ((fact.authorTime ?? 0) <= base.throughMs) this.#facts.delete(id)
     }
     this.#refold()
+  }
+
+  /** The facts behind the base's cut, or null: this view starts from the genesis, or has not read them. */
+  get history(): ReadonlyMap<string, SignedFact> | null { return this.#history?.facts ?? null }
+
+  /**
+   * Keep the history the base stands for: `facts` at or before its cut and their fold, which the
+   * caller found to end in the base's registers. The base alone says how the authority stands at its
+   * cut; with these the view answers for any time before it as one that starts from the genesis does.
+   */
+  takeHistory(facts: readonly SignedFact[], snapshots: ReadonlyMap<number, AuthorityRegisters>): void {
+    this.#history = { facts: new Map(facts.map(f => [computeFactId(f), f])), snapshots }
+    for (const fact of facts) this.#keepInlineBodies(fact)
+    this.#times.clear()
+    this.#version++
+  }
+
+  /** The state before the first of `#snapshots`. */
+  #firstRegisters(): AuthorityRegisters {
+    return this.#history !== null ? this.#initial : this.#startRegisters()
+  }
+
+  /** The registers after the facts of each time, ascending: from the genesis, or from the base's cut while its history is not read. */
+  *#snapshots(): Generator<readonly [number, AuthorityRegisters]> {
+    if (this.#history !== null) yield* this.#history.snapshots
+    for (const s of this.#timeline?.snapshots ?? []) if (this.#history === null || s[0] > this.#base!.throughMs) yield s
   }
 
   /** Take authority facts whose signatures the caller verified (they are not checked again on any refold); returns how many were new. */
@@ -258,8 +291,8 @@ export class LogAuthorityView {
       for (const p of authorityPrincipals(regs)) if (signsAs(genesis, regs, p, roles, at)) out.add(p)
       return withWeights(Number.NEGATIVE_INFINITY, [...out].sort(), policy.weights)
     }
-    const segments: SignerSegment[] = [setOf(this.#startRegisters(), this.#base?.throughMs ?? 0)]
-    for (const [ms, regs] of this.#timeline?.snapshots ?? []) {
+    const segments: SignerSegment[] = [setOf(this.#firstRegisters(), this.#history === null ? this.#base?.throughMs ?? 0 : 0)]
+    for (const [ms, regs] of this.#snapshots()) {
       const { signers, weights } = setOf(regs, ms)
       const last = segments.at(-1)!
       if (signers.length === last.signers.length && signers.every((s, i) => s === last.signers[i])) continue
@@ -275,8 +308,8 @@ export class LogAuthorityView {
 
   /** The registers through `timeMs` (`atTime` without evaluating them). */
   registersAt(timeMs: number): AuthorityRegisters {
-    let registers = this.#startRegisters()
-    for (const [ms, snapshot] of this.#timeline?.snapshots ?? []) {
+    let registers = this.#firstRegisters()
+    for (const [ms, snapshot] of this.#snapshots()) {
       if (ms > timeMs) break
       registers = snapshot
     }
@@ -285,8 +318,8 @@ export class LogAuthorityView {
 
   /** Whether the log took guest writes at any time (a grant opening a topic to non-members, `opensGuestWrites`). */
   everTookGuests(): boolean {
-    if (opensGuestWrites(this.#startRegisters())) return true
-    for (const [, snapshot] of this.#timeline?.snapshots ?? []) if (opensGuestWrites(snapshot)) return true
+    if (opensGuestWrites(this.#firstRegisters())) return true
+    for (const [, snapshot] of this.#snapshots()) if (opensGuestWrites(snapshot)) return true
     return false
   }
 
@@ -294,8 +327,8 @@ export class LogAuthorityView {
     if (timeMs === Number.MAX_SAFE_INTEGER) timeMs = this.latestTimeMs
     const cached = this.#times.get(timeMs)
     if (cached) return cached
-    let registers = this.#startRegisters()
-    for (const [ms, snapshot] of this.#timeline?.snapshots ?? []) {
+    let registers = this.#firstRegisters()
+    for (const [ms, snapshot] of this.#snapshots()) {
       if (ms > timeMs) break
       registers = snapshot
     }
@@ -399,7 +432,7 @@ export class LogAuthorityView {
     const latest = find(this.#latestRegisters())
     if (latest !== undefined) return latest
     const snapshots: AuthorityRegisters[] = []
-    for (const [, registers] of this.#timeline?.snapshots ?? []) snapshots.push(registers)
+    for (const [, registers] of this.#snapshots()) snapshots.push(registers)
     for (let i = snapshots.length - 1; i >= 0; i--) {
       const b = find(snapshots[i]!)
       if (b !== undefined) return b
@@ -424,7 +457,7 @@ export class LogAuthorityView {
     if (this.#boundSince?.version !== this.#version) {
       const initial = new Set([...this.#initial.bindings.values()].map(b => `${b.domain}\0${b.topic}`))
       const byDomain = new Map<string, Map<string, number>>()
-      for (const [ms, snapshot] of this.#timeline?.snapshots ?? []) {
+      for (const [ms, snapshot] of this.#snapshots()) {
         for (const b of snapshot.bindings.values()) {
           if (initial.has(`${b.domain}\0${b.topic}`)) continue
           let times = byDomain.get(b.domain)
@@ -457,7 +490,7 @@ function canonicalForm(value: unknown): unknown {
     const out: Record<string, unknown> = {}
     for (const key of Object.keys(value).sort()) {
       const v = (value as Record<string, unknown>)[key]
-      if (v !== undefined) out[key] = canonicalForm(v)
+      if (v !== undefined) setOwn(out, key, canonicalForm(v))
     }
     return out
   }
