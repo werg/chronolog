@@ -32,7 +32,7 @@ import type { DerivePolicy } from '@chronolog/materializer/derivation-table'
 import type { BindRegister } from './datalog-authority.js'
 import type { BootResponse, LogSession } from './log-session.js'
 import { bindingDerivations, DEFAULT_PROGRAM_BUILTINS } from './log-programs.js'
-import { moduleBuiltins } from './builtin-need.js'
+import { moduleBuiltins } from '@chronolog/materializer/builtin-need'
 
 /** How long a builtin this device used on a log keeps counting as recent use. */
 export const RECENT_USE_MS = 14 * 24 * 60 * 60 * 1000
@@ -248,7 +248,7 @@ export class LogBuiltinHints {
       // Read the modules the program imports, each fetched alone as the walk reaches it: never the
       // rest of its import map (a map can name every standard module)
       const granted = Object.keys(b.builtins).length > 0 ? b.builtins : DEFAULT_PROGRAM_BUILTINS
-      const need = await moduleBuiltins(this.#o.cas, b.module, b.imports, granted,
+      const need = await moduleBuiltins(this.#o.cas, b.module, b.imports, Object.hasOwn(granted, 'chronolog:sqlite') ? ['chronolog:sqlite'] : [],
         hash => this.#o.session.fetchContent([hash], undefined, { links: false, signal: this.#lifetime.signal }))
       for (const name of need.builtins) found.add(name)
       if (!need.incomplete && machines.complete) this.#scanned.add(b.programHash)

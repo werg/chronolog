@@ -72,7 +72,8 @@ import { JsonBridge, VIEW_PRELUDE } from './vm-json-bridge.js'
 import { contentResourceHashes } from '@chronolog/records'
 import { meteredCasOf, PAGES_MODULE_SHIM, PROLLY_MODULE_SHIM, type CasNodeMeter } from './pages-bridge.js'
 import { MACHINE_BUILTIN_ID, MACHINE_CYCLES_PER_FUEL, MACHINE_MODULE_SHIM, MACHINE_PAGE_SIZE, MachineCallLog, MachineInstance, MachineReplayDivergedError, machineEmulatorModule, type MachineCallOutcome, type MachineCharge, type MachineGrant, type MachineWorkingSet, type PendingMachineCall } from './machine-bridge.js'
-import { PROVIDED_BUILTINS, type BuiltinRuntime } from './builtin-runtime.js'
+import { PROVIDED_BUILTINS, type BuiltinRuntime, type ProvidedBuiltin } from './builtin-runtime.js'
+import { moduleBuiltins } from './builtin-need.js'
 import { DERIVE_MODULE_SHIM, DerivationPendingError, type DeriveHost, type DeriveRequest, type DeriveView } from './derive-bridge.js'
 import { jsonDigest } from './json-tree.js'
 import { ensureVmImageSlot, hasVmImageSlot, retainVmImage, retireVmImageSlot, touchVmImage, vmImageSlot } from './quickjs-images.js'
@@ -1023,6 +1024,39 @@ export class QuickJsSandbox {
     if (this.#sqliteDriver === undefined) this.#sqliteDriver = this.#builtins?.ready('chronolog:sqlite')
   }
 
+  /** Programs (module and import map) seen to import no provided builtin that is still missing here. */
+  readonly #needNothing = new Set<string>()
+
+  /**
+   * Before the first run of a program that imports a provided builtin this sandbox has not loaded:
+   * load it, so that no run is interrupted and thrown away for it. What the program imports is read
+   * from its module graph as far as this store holds it, and decides nothing: a run that needs more
+   * is interrupted as ever (`#provide`). False when a load failed (that run ends as unsupported).
+   */
+  async #provideAhead(input: ReducerInvocationInput): Promise<boolean> {
+    const builtins = this.#builtins
+    if (builtins === undefined) return true
+    const missing: ProvidedBuiltin[] = []
+    if (this.#sqliteDriver === undefined && Object.hasOwn(input.builtins, 'chronolog:sqlite') && builtins.provides('chronolog:sqlite', input.builtins['chronolog:sqlite']!)) missing.push('chronolog:sqlite')
+    if (input.machine !== undefined && builtins.provides('chronolog:machine', MACHINE_BUILTIN_ID) && builtins.ready('chronolog:machine') === undefined) missing.push('chronolog:machine')
+    if (missing.length === 0) return true
+    const program = `${missing.join()}\u0000${input.moduleSpecifier}\u0000${configJson(input.imports)}`
+    if (this.#needNothing.has(program)) return true
+    const need = await moduleBuiltins(input.cas, input.moduleSpecifier, input.imports, missing)
+    if (need.builtins.size === 0) {
+      if (!need.incomplete) this.#needNothing.add(program)
+      return true
+    }
+    const logId = input.logId ?? null
+    try {
+      for (const name of need.builtins) {
+        if (name === 'chronolog:sqlite') this.#sqliteDriver = await builtins.load(name, { logId })
+        else await builtins.load(name, { logId })
+      }
+      return true
+    } catch { return false }
+  }
+
   /**
    * Load the provided builtins an interrupted invocation required; true when the sandbox now has
    * every one of them (the caller runs the invocation again from the start). A failed load leaves
@@ -1162,6 +1196,7 @@ export class QuickJsSandbox {
     // One count per call, however many attempts it took
     perfCount(`vm.${input.method}`)
     this.#adoptReady()
+    if (!await this.#provideAhead(input)) provisions = PROVIDED_BUILTINS.length
     const release = input.cas.retainReads()
     // Machine calls across the attempts: a missing node costs the reducer's JS again, never the guest's cycles
     this.#machineLogs.set(input, new MachineCallLog())

@@ -67,11 +67,33 @@ describe('chronolog:sqlite from a provider', () => {
         lazyState = (l.value as { state: unknown }).state
       }
       expect(loads()).toBe(1)
-      // One count per call, though the lazy sandbox's first call ran twice
+      // One count per call, however many attempts it took
       expect((perfCounters()['vm.reduce'] ?? 0) - before).toBe(6)
       expect(builtins.state()).toEqual([expect.objectContaining({ key: 'chronolog:sqlite', phase: 'ready', reason: 'required', error: null })])
       expect(builtins.usedBy('ab'.repeat(32))).toEqual(['chronolog:sqlite'])
     } finally { eager.dispose(); lazy.dispose() }
+  })
+
+  it('is loaded before the first run of a program that imports it: no run is started and thrown away', async () => {
+    const input = await fixture(SQL_SOURCE)
+    const cas = input(null, 'a').cas
+    // Reached through a module of the import map, as the page topics' standard programs are
+    const entry = await cas.put(utf8(`export { default } from 'app/m'`), [], 'private')
+    const through = (state: unknown, payload: string): ReducerInvocationInput => {
+      const one = input(state, payload)
+      return { ...one, imports: { ...one.imports, 'app/entry': `cas:sha256-${entry}` }, moduleSpecifier: 'app/entry' }
+    }
+    for (const make of [input, through]) {
+      const { provider, loads } = countingProvider()
+      const sandbox = new QuickJsSandbox({ builtins: new BuiltinRuntime({ providers: [provider] }), vmImages: false })
+      const contexts = (): number => perfCounters()['vm.newContext'] ?? 0
+      try {
+        const before = contexts()
+        expect((await sandbox.invoke(make(null, 'a'))).ok).toBe(true)
+        expect(contexts() - before).toBe(1)
+        expect(loads()).toBe(1)
+      } finally { sandbox.dispose() }
+    }
   })
 
   it('never loads for a program that does not import it', async () => {
