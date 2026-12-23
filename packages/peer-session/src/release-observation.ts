@@ -2,7 +2,7 @@
  * Anchored release-channel observation profile (`chronolog-release-observation/v1`,
  * docs/SOVEREIGN_UPDATES.md §5.1).
  *
- * Bridges Chronolog's offline finality certificates (`chronolog-finality-certificate/v2`) and
+ * Bridges Chronolog's offline finality certificates (`chronolog-finality-certificate/v3`) and
  * verified page observations (`chronolog-page-observation/v1`) for Release Channel Logs:
  *
  * 1. `finalityCertRef` proves that the source log's `domain` (`release`) reached a finalized cut
@@ -41,7 +41,7 @@ export interface ReleaseObservationCertificate {
   readonly viewRoot: string
   readonly cutTimeMs: number
   readonly profile: 'release-replay/v1'
-  /** CAS ref of `chronolog-finality-certificate/v2` for `domain` (which chains to authority). */
+  /** CAS ref of `chronolog-finality-certificate/v3` for `domain` (which chains to authority). */
   readonly finalityCertRef: string
   /** CAS ref of the underlying `chronolog-page-observation/v1` replay certificate. */
   readonly observationCertRef: string
@@ -106,7 +106,7 @@ export async function putReleaseObservationCertificate(
 
 /**
  * Verify a `chronolog-release-observation/v1` certificate from CAS:
- *  1. Verifies the `chronolog-finality-certificate/v2` (and its chained authority finality cert),
+ *  1. Verifies the `chronolog-finality-certificate/v3` (and its chained authority finality cert),
  *     checking sourceLogId, domain, cut timestamps, and `acceptedFactsRoot`.
  *  2. Verifies the underlying `chronolog-page-observation/v1` packet by replay,
  *     ensuring the projection outputs `viewRoot` for `viewName` and covers the complete finalized
@@ -182,7 +182,7 @@ export async function verifyReleaseObservation(
     }
   }
 
-  // 1. Verify the domain's finality certificate (`chronolog-finality-certificate/v2`).
+  // 1. Verify the domain's finality certificate (`chronolog-finality-certificate/v3`).
   let finCert: FinalityCertificate
   let finVerified: FinalityVerdict
   let authFin: FinalityCertificate

@@ -173,13 +173,13 @@ export class SessionFinality {
 }
 
 /** Voters list copies, and each counts by itself. */
-const copiesOf = (held: readonly HeldFact[]) => held.flatMap(f => f.copies.map(id => ({ id, t: f.t, aliases: [id] })))
+export const copiesOf = (held: readonly HeldFact[]) => held.flatMap(f => f.copies.map(id => ({ id, t: f.t, aliases: [id] })))
 
 /**
  * What is decided of each fact: one copy that is in brings it in. With several copies it is refused only once
  * the domain is final past it, since voters may have listed one that isn't here yet.
  */
-function byFact(held: readonly HeldFact[], { decisions: byCopy, finalThroughMs, waitingOn }: Pick<DomainDecisionRecord, 'decisions' | 'finalThroughMs' | 'waitingOn'>): DomainDecisions {
+export function byFact(held: readonly HeldFact[], { decisions: byCopy, finalThroughMs, waitingOn }: Pick<DomainDecisions, 'decisions' | 'finalThroughMs' | 'waitingOn'>): DomainDecisions {
   const decisions = new Map<string, FactDecision>()
   for (const { id, copies, t } of held) {
     const said = copies.map(copy => byCopy.get(copy))

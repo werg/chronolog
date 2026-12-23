@@ -11,7 +11,7 @@ import { PULL_PAGE_ENTRIES, PUT_CERTIFICATES_BATCH, PUT_CERTIFICATES_BYTES } fro
 import type { FoldScratch } from './log-session-types.js'
 import { authorityGenesisOf, authorityRecordOf, genesisRecordOf, metadataHiddenAt } from './log-session-genesis.js'
 import { anchorBinding, domainLabel, factFuelOf, foldEngineOptionsOf, GENESIS_POSITION, hasOrder } from './domain-records.js'
-import { EntryLogs, sealFor, votedOn, votesDomain, votesRecord, type EntryLogHost, type LogEntry } from './entry-log.js'
+import { EntryLogs, sealFor, votedOn, votesDomain, votesRecord, type EntryLogHost, type LogEntry, type OpenedEntry } from './entry-log.js'
 import { checkPullProgress, compareAuthored, entryFactId, logEntrySignatureHolds, validLogEntry, wellFormedLogEntry } from './log-entries.js'
 import { GUEST_QUOTA_CODE, guestQuotaExcluded, guestQuotaItem, guestQuotaWindow, type GuestQuotaItem } from './log-guest-quota.js'
 import { checkpointPosition, type FirstQuery, type FirstReads, type LogBase } from './log-session-checkpoint-format.js'
@@ -6856,6 +6856,7 @@ export class LogSession {
     const instance = segment === undefined || !Number.isFinite(segment.from) ? domain : `${domain}\0${segment.from}`
     const floors = [...(base ? [base.throughMs] : []), ...(segment !== undefined && Number.isFinite(segment.from) ? [segment.from - 1] : [])]
     const segmentsOf = (policy: ResolvedSettlement) => view?.signerSegments(policy, floors.length > 0 ? Math.max(...floors) + 1 : Number.NEGATIVE_INFINITY) ?? staticSignerSegments(policy)
+    let decidedHere = excluded
     // A withdrawn fact has no effect, and a replica that lacks it never gets it. So its listings hold
     // nothing, at whatever time they name (one it may be sealed under names none): on every replica,
     // whether it holds the fact or not, it counts as decided under each binding
@@ -9223,14 +9224,16 @@ export class LogSession {
 
   /**
    * Sign `root` as `domain`'s as of `root.through` (docs/FINALITY.md): in this key's one chain of votes there, and in one vote with
-   * the listings due in the same moment. Null where this key signs none, being no signer of the domain for that time, or
-   * while another session votes for it.
+   * the listings due in the same moment. Null where this key signs no roots for the domain by the log's last step (its list
+   * `roots`, which has nothing to do with who closes the domain), and while another session votes for it.
    */
   async voteRoot(domain: string, root: { readonly through: number; readonly authority: number; readonly root: Uint8Array }): Promise<OwnVote | null> {
     this.#assertOpen()
-    const binding = this.#finalityBindings(domain).findLast(b => b.from <= root.through), policy = binding === undefined ? null : settlementOf(binding.verifier)
-    if (policy === null || this.#signsUntil(policy) < root.through || !this.#votesRead) return null
-    return this.#votes.vote(domain, () => ({ root }))
+    if (!this.#votesRead) return null
+    return this.#votes.vote(domain, atMs => {
+      const lists = this.#authorityView?.latest().registers.signerLists, signer = (lists?.get(`roots:${domain}`) ?? lists?.get('roots'))?.signers[this.#votes.self]
+      return signer !== undefined && Math.max(atMs, root.through) < signer.until * 60_000 ? { root } : null
+    })
   }
 
   /** Whether the votes of this key that others hold were read once: with a service, by a boot or a pull. A device whose store was lost would otherwise begin a second chain. */
@@ -9246,7 +9249,7 @@ export class LogSession {
       votesOn: domain => this.votesOn(domain),
       give: (domain, entry) => this.giveVote(domain, entry),
       seal: async (domain, contents, id) => domainLabel(this.#specOf(domain)) === 'public' ? null : this.sealVote(domain, contents, id),
-      under: () => NO_STEP,
+      under: () => { const step = this.#authorityView?.latest().registers.signers.step; return step === undefined ? NO_STEP : { number: step.number, hash: step.hash } },
       evidence: (domain, e) => { this.#verifiers.evidence(domain, e) },
     }
   }
@@ -11027,6 +11030,9 @@ export class LogSession {
 
   /** The votes on `domain` held here whose signature holds and that this device can read, in no order. One sealed twice is here twice: `id` is the same. */
   votesOn(domain: string): readonly LogEntry[] { return this.#entries.of(votesDomain(domain)) }
+
+  /** The same as somebody without the group's key can check them: for a certificate, a history given away. */
+  openedVotes(domain: string): Promise<OpenedEntry[]> { return this.#entries.opened(votesDomain(domain)) }
 
   /** Drop these copies of votes on `domain`, here and in the store: no link is offered them any more. */
   forgetVotes(domain: string, copies: readonly string[]): void {

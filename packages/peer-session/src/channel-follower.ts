@@ -742,10 +742,9 @@ export async function activateMatureTracks(page: LogApplicationSession, id: stri
   const due = [...track.soaking].filter(([, item]) => item.readyAtMs <= through)
   if (!due.length) return
   const { certifyDomain } = await import('./finality-certificate.js')
-  const authorityStatements = page.session.anchorStatements(domain)
   const anchor = await certifyDomain(page.cas, {
     genesis: page.genesis, domain, facts: [], authorityFacts: page.session.heldFacts(domain) ?? [],
-    statements: [], authorityStatements,
+    votes: [], authorityVotes: await page.session.openedVotes(domain),
   })
   const finality = await collectReleaseEvidence(page.cas, anchor.ref)
   for (const [key, { seq }] of due) {

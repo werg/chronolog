@@ -645,7 +645,7 @@ come from the authority domain's final cut:
   recomputed decision matches. This is the "Carol" path from the ledger specs, and it uses exactly
   the runtime's programs.
 
-  The format is `chronolog-finality-certificate/v2`, in kernel canonical CBOR with every program,
+  The format is `chronolog-finality-certificate/v3`, in kernel canonical CBOR with every program,
   fact and evidence item a CAS ref in the packet closure:
   - `genesis`, `domain`, and `cut` (`{ lane: 'authored-order', finalThroughMs }` or
     `{ lane: 'settled-sequence', height, head, atMs, authorityMs }`, whose evidence is the batch

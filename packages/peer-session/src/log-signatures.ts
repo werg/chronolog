@@ -89,7 +89,7 @@ export interface ExportedViewCutObservationAuth {
   /** CAS ref of the `chronolog-release-observation/v1` certificate. */
   readonly certificateRef: string
   readonly profile: 'release-replay/v1'
-  /** CAS ref of the `chronolog-finality-certificate/v2` proving complete finalized coverage. */
+  /** CAS ref of the `chronolog-finality-certificate/v3` proving complete finalized coverage. */
   readonly finalityCertRef: string
   /** CAS ref of the pinned pure projection program (`chronolog/release-channel`). */
   readonly projectionProgramRef: string

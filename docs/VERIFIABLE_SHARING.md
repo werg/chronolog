@@ -152,7 +152,7 @@ Implemented:
   `tools/build-page-replay-wasm.mjs`). Its `replay_projection` checks every signature and states
   exactly the journal the projection guest commits, over up to 8192 facts. The receiver runs its
   own copy (`replayPageSequence`); a module with another hash is refused.
-- **Finality certificates** (`chronolog-finality-certificate/v2`,
+- **Finality certificates** (`chronolog-finality-certificate/v3`,
   `packages/peer-session/src/finality-certificate.ts`, agreed with the ledger track as the
   reference format of SOVEREIGN_DOMAINS §8): genesis, domain, the nested authority certificate,
   the cut, the segments with their bindings and authority facts, the evidence in feed order, the
