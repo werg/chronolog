@@ -15,7 +15,7 @@ import type { BatchVerdict } from './sequence-committee.js'
 import { laneSegments, SessionLanes, type CheckpointSequence, type LaneRecord, type LaneSegment } from './log-session-lane.js'
 import { sequenceBindingRef, type SettledBatch } from './sequence-runtime.js'
 import type { StoredCertificate, StoredQuotaRefusal } from './log-session-store.js'
-import { AnchorBook, anchorHeadsAt, settledTailAt, anchorSignatureCheck, type AnchorChainHead, anchorStatementHash, anchorStatementProblem, verifyAnchorStatement, type AnchorAddResult, DEFAULT_SETTLEMENT, MAX_ANCHOR_COVERS, resolveSettlement, signAnchorStatement, staticSignerSegments, type AnchorStatement, type FactDecision, type DomainDecisions, type HeldFact, type ResolvedSettlement } from './log-anchors.js'
+import { AnchorBook, anchorHeadsAt, settledTailAt, anchorSignatureCheck, type AnchorChainHead, anchorStatementHash, anchorStatementProblem, verifyAnchorStatement, type AnchorAddResult, DEFAULT_SETTLEMENT, MAX_ANCHOR_COVERS, resolveSettlement, quorumOf, segmentWeight, signAnchorStatement, signerWeight, staticSignerSegments, type AnchorStatement, type FactDecision, type DomainDecisions, type HeldFact, type ResolvedSettlement, type SignerSegment } from './log-anchors.js'
 import { ANCHOR_QUORUM_PROGRAM_REF } from './finality-programs.generated.js'
 import type { CertificatePage, DomainFinality, FactStatus, LogCheckpoint, StoredLogEntry, VerifierBinding } from './log-session-types.js'
 import { SessionFinality } from './log-session-finality.js'
@@ -6561,9 +6561,12 @@ export class LogSession {
       facts.push({ id, aliases: this.#aliases(domain, id), t })
     }
     const book = this.#anchorBook(domain)
+    // A segment after another lane's has a verifier instance of its own, seeded from the one book
+    const instance = segment === undefined || !Number.isFinite(segment.from) ? domain : `${domain}\0${segment.from}`
+    const segmentsOf = (policy: ResolvedSettlement) => view?.signerSegments(policy) ?? staticSignerSegments(policy)
     // A withdrawn fact this replica lacks never comes: nobody hands it out. It is put to the same
     // votes, at the time its signers name, as where it is held, so the cut is the same on both
-    for (const { id, t } of this.#withdrawnListed(domain, book, authorityFinal)) {
+    for (const { id, t } of this.#withdrawnListed(domain, instance, book, bindings, segmentsOf, authorityFinal)) {
       if ((base && t <= base.throughMs) || (segment !== undefined && (t < segment.from || t > segment.until))) continue
       facts.push({ id, aliases: [id], t })
     }
@@ -6577,8 +6580,6 @@ export class LogSession {
       for (const id of settled) facts.push({ id, aliases: [id], t: base.throughMs })
       decidedHere = new Set([...(excluded ?? []), ...settled])
     }
-    // A segment after another lane's has a verifier instance of its own, seeded from the one book
-    const instance = segment === undefined || !Number.isFinite(segment.from) ? domain : `${domain}\0${segment.from}`
     if (instance !== domain && this.#segmentSeeds.get(instance) !== book.version) {
       this.#verifiers.forget(instance)
       this.#segmentSeeds.set(instance, book.version)
@@ -6587,7 +6588,7 @@ export class LogSession {
     const result = this.#verifiers.decide(instance, {
       resolve: (name, position) => this.#resolveRegistry(name, position),
       bindings, isAuthority: false, authorityFinal, held: facts, seed: () => book.evidence(),
-      segmentsOf: policy => view?.signerSegments(policy) ?? staticSignerSegments(policy),
+      segmentsOf,
       ...(floors.length > 0 ? { floor: Math.max(...floors) } : {}),
       ...(this.#genesis !== null ? { genesisMs: this.#genesis.createdAtMs } : {}),
       ...(decidedHere !== null ? { excluded: decidedHere } : {}),
@@ -6607,22 +6608,40 @@ export class LogSession {
     return { ...result, decisions, finalThroughMs }
   }
 
-  /** Per domain, `#withdrawnListed` before the facts held are left out, and what it was read from. */
-  readonly #withdrawnIn = new Map<string, { readonly version: number; readonly book: AnchorBook; readonly withdrawn: ReadonlySet<string>; readonly listed: readonly { readonly id: string; readonly t: number }[] }>()
+  /** Per verifier instance, `#withdrawnListed` before the facts held are left out, and what it was read from. */
+  readonly #withdrawnIn = new Map<string, { readonly version: number; readonly book: AnchorBook; readonly authorityVersion: number; readonly withdrawn: ReadonlySet<string>; readonly listed: readonly { readonly id: string; readonly t: number }[] }>()
 
   /**
-   * The facts `domain`'s signers list, with their times, that the log withdrew and this replica
-   * lacks. Only withdrawals final in the authority: one that may still be refused moves no cut.
+   * The facts `domain`'s signers list that the log withdrew and this replica lacks, each at the time
+   * signers enough to accept it name. A signer may name a wrong one, and a replica that holds the
+   * fact goes by the fact's own: with no such time it stays a listed fact this replica lacks, which
+   * holds the cut until it is refused. Only withdrawals final in the authority count: one that may
+   * still be refused moves no cut.
    */
-  #withdrawnListed(domain: string, book: AnchorBook, authorityFinal: number): { readonly id: string; readonly t: number }[] {
+  #withdrawnListed(domain: string, instance: string, book: AnchorBook, bindings: readonly { readonly from: number; readonly verifier: VerifierBinding }[],
+    segmentsOf: (policy: ResolvedSettlement) => readonly SignerSegment[], authorityFinal: number): { readonly id: string; readonly t: number }[] {
     const view = this.#authorityView
     if (view === null || view.latest().registers.withdrawn.size === 0) return []
     const { withdrawn } = view.atTime(authorityFinal).registers
     if (withdrawn.size === 0) return []
-    let known = this.#withdrawnIn.get(domain)
-    if (known === undefined || known.book !== book || known.version !== book.version || known.withdrawn !== withdrawn) {
-      const listed = [...withdrawn].flatMap(id => { const t = book.listedAt(id); return t === null ? [] : [{ id, t }] })
-      this.#withdrawnIn.set(domain, known = { version: book.version, book, withdrawn, listed })
+    let known = this.#withdrawnIn.get(instance)
+    if (known === undefined || known.book !== book || known.version !== book.version || known.authorityVersion !== view.version || known.withdrawn !== withdrawn) {
+      const governs = bindings.map(b => {
+        const policy = resolveSettlement(b.verifier.policy)
+        return { from: b.from, policy, segments: policy === null ? [] : segmentsOf(policy) }
+      })
+      const listed: { id: string; t: number }[] = []
+      for (const id of withdrawn) {
+        let best: { t: number; weight: number } | null = null
+        for (const [t, by] of book.listedAt(id)) {
+          const at = governs.findLast((g, i) => i === 0 || g.from <= t), seg = at?.segments.findLast(g => g.from <= t)
+          if (at === undefined || at.policy === null || seg === undefined) continue
+          const weight = seg.signers.reduce((w, s, i) => w + (by.includes(s) ? signerWeight(seg, i) : 0), 0)
+          if (weight >= quorumOf(at.policy.quorum, segmentWeight(seg)) && (best === null || weight > best.weight || (weight === best.weight && t < best.t))) best = { t, weight }
+        }
+        if (best !== null) listed.push({ id, t: best.t })
+      }
+      this.#withdrawnIn.set(instance, known = { version: book.version, book, authorityVersion: view.version, withdrawn, listed })
     }
     const held = this.#knownFacts.get(domain)
     return known.listed.filter(f => held?.has(f.id) !== true)

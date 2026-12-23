@@ -6,7 +6,7 @@ import { generateEpochKey } from './log-session-identity.js'
 import { computeFactId, DomainFoldEngine, signFact, type DomainProgram } from '@chronolog/kernel'
 import { QuickJsSandbox } from '@chronolog/materializer'
 import { ContentAddressedStore, MemoryBytesStore, parseCasRef, putBlobDag, readBlobDag } from '@chronolog/records'
-import { committeePolicy, notaryPolicy, signAnchorStatement, type SettlementPolicy } from './log-anchors.js'
+import { anchorStatementHash, committeePolicy, notaryPolicy, signAnchorStatement, type SettlementPolicy } from './log-anchors.js'
 import { memoryFrameLanePair, PEER_BODY_TIMEOUT_MS, PeerFactLink, reconcilePeerSessions } from './log-peer-facts.js'
 import { buildLogGenesis, createLog, createLogIdentity, groupEpoch, LogService, LogSession } from './log-session.js'
 import type { LogServiceApi } from './log-service-runtime.js'
@@ -872,6 +872,60 @@ describe('the cut and equivocating signers', () => {
     expect(a.finality('authority').finalThroughMs!).toBeGreaterThan(clock.t - 3 * SLACK)
     expect(without.finality('notes').finalThroughMs).toBe(a.finality('notes').finalThroughMs)
   }, 120_000)
+
+  it.each([3, 2].flatMap(listers => (['too early', 'too late', 'far too late'] as const).map(lie => [listers, lie] as const)))('a withdrawn fact %i of three honest members list, and one lies about as dated %s, moves the cut of a device without it as of one with it', async (listers, lie) => {
+    const clock = { t: 170_000 }
+    const owner = createLogIdentity()
+    const k = [createLogIdentity(), createLogIdentity(), createLogIdentity(), createLogIdentity()]
+    const { genesis, facts } = buildLogGenesis({
+      creator: owner, creatorAccountId: 'owner', createdAtMs: clock.t, domains: [DOMAIN],
+      finality: committeePolicy(k.map(x => x.publicKeyHex), 'majority', { slackMs: SLACK, intervalMs: 0 }),
+    })
+    const a = open(genesis, owner, clock)
+    const honest = k.slice(0, 3).map(x => open(genesis, x, clock))
+    await a.ingestPeerFacts('authority', facts)
+    await gossip(a, ...honest)
+    clock.t += 100
+    const id = await write(a, 'x'), t = a.knownFact('notes', id)!.authorTime!
+    // The fourth member's own chain: it lists the fact at another time, then only seals
+    let head: Parameters<typeof signAnchorStatement>[1] | null = null
+    const lies = async (covers: readonly (readonly [string, number])[] = []) => {
+      const prev = head === null ? null : anchorStatementHash(signAnchorStatement(k[3]!, head))
+      head = { logId: genesis.logId, domain: 'notes', seq: head === null ? 0 : head.seq + 1, prev, atMs: clock.t, covers }
+      expect(await a.ingestAnchors([signAnchorStatement(k[3]!, head)])).toBe(1)
+    }
+    // The others hear of a later write alone, so they close the window of the first without it
+    const heard = honest.slice(0, listers), deaf = honest.slice(listers)
+    clock.t += 1
+    const y = await write(a, 'y')
+    for (const s of deaf) await s.ingestPeerFacts('notes', [a.knownFact('notes', y)!])
+    await gossip(a, ...heard)
+    await settle(clock, 0, ...heard)
+    await lies([[id, lie === 'too early' ? t - 50 : lie === 'too late' ? t + SLACK / 2 : t + 20 * SLACK]])
+    for (const s of deaf) await s.publishAnchors()
+    clock.t += SLACK + 10
+    for (const s of deaf) await s.publishAnchors()
+    const all = [a, ...honest]
+    await gossip(...all)
+    expect(await a.submitAuthority([{ relation: 'withdraw', factIds: [id] }])).toMatchObject({ ok: true })
+    await gossip(...all)
+    for (let i = 0; i < 4; i++) {
+      await settle(clock, SLACK + 10, ...all)
+      await lies()
+      const without = open(genesis, createLogIdentity(), clock)
+      await without.ingestPeerFacts('authority', [...a.authority!.facts().values()])
+      await without.ingestPeerFacts('notes', [a.knownFact('notes', y)!])
+      for (const domain of ['authority', 'notes']) await without.ingestPeerAnchors(domain, a.anchorStatements(domain))
+      expect(without.knownFact('notes', id)).toBeUndefined()
+      // From the round on in which the withdrawal is final
+      const final = a.authority!.atTime(a.finality('authority').finalThroughMs!).registers.withdrawn.has(id)
+      expect(final || i === 0).toBe(true)
+      if (final) expect([liveState(without), without.finality('notes').finalThroughMs]).toEqual([['y'], a.finality('notes').finalThroughMs])
+    }
+    // Two of the honest ones against one: its votes stay split, and the cut waits before it on both
+    expect([a.factStatus('notes', id), a.factStatus('notes', y)]).toEqual(listers === 3 ? ['final', 'final'] : ['provisional', 'accepted'])
+    expect(a.finality('notes').finalThroughMs! < t).toBe(listers === 2)
+  }, 60_000)
 })
 
 describe('facts dated before the genesis', () => {
