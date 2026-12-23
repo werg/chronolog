@@ -2860,7 +2860,7 @@ export class LogSession {
   /** The published checkpoint a domain started from, if it did. */
   checkpointBaseOf(domain: string) {
     const base = this.#publishedBase(domain)
-    if (base) return { throughMs: base.throughMs, entryCount: base.log.count, withdrawn: base.withdrawn }
+    if (base) return { throughMs: base.throughMs, entryCount: base.authority?.entryCount ?? base.log.count, withdrawn: base.withdrawn }
   }
 
   /** The time of the state this session starts `domain` from, a published one or its own (-1: from the genesis). It holds what is dated later (`holdEarlier`). */

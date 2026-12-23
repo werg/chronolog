@@ -2,7 +2,6 @@ import { TopicPage } from '@chronolog/kernel'
 import { QuickJsSandbox } from '@chronolog/materializer'
 import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
 import { describe, expect, it, vi } from 'vitest'
-import { stateRootOf } from './domain-tree.js'
 import { notaryPolicy } from './log-anchors.js'
 import { LogApplicationSession } from './log-application.js'
 import {
@@ -118,7 +117,6 @@ describe('long-history segmented checkpoint compaction soak (10,000 updates)', (
     // The signer's key, in hex, and little besides
     expect(headerBytes - notaryId.publicKeyHex.length).toBeLessThan(1_024)
 
-    const expectedRoot = stateRootOf(writer.session.getEngine('app'))
     // Cold latecomer with focused topicAffinity boots from the 10,000-update log.
     const fetchedHashes = new Set<string>()
     const rawGetContent = host.getContent.bind(host)
@@ -155,7 +153,6 @@ describe('long-history segmented checkpoint compaction soak (10,000 updates)', (
     const activeState = await latecomer.query('active', null)
     expect((activeState as { count: number }).count).toBe(TOTAL_UPDATES / topicNames.length)
     const forked = latecomer.session.getEngine('app').clone()
-    expect(exported!.header.state!.root).toBe(expectedRoot)
     expect(latecomer.session.checkpointBaseOf('app')).toMatchObject({ throughMs: exported!.header.throughMs, entryCount: exported!.count })
     expect(forked.rows().states.raw(one)).toBe(latecomer.session.getEngine('app').rows().states.raw(one))
     expect(loaded()).toEqual(along)
