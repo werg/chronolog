@@ -26,7 +26,7 @@ import {
   type ContentAddressedStore,
 } from '@chronolog/records'
 import {
-  committedPathOf, digestStr, DRIVE_FILE_LIST_MAX_FILES, driveTreeCommands, driveTreeDirs, getCommittedVfsChildren, getCommittedVfsEntry,
+  committedPathOf, digestStr, DRIVE_FILE_LIST_MAX_FILES, driveTreeCommands, driveTreeDirs, entryTime, getCommittedVfsChildren, getCommittedVfsEntry,
   isWasmMagic, loadWasiFault, missingInTree, movedInNames, moveKeys, openCommittedVfsFile, PackageMounts, type CommittedVfsFile, type DriveCommand, type DriveMove,
   readCommittedVfsFile, stageDriveFiles, vfsEntryDigest, wasiDriveRoot, type VfsEntry,
 } from './wasi-proc-v3-vfs.js'
@@ -1566,7 +1566,8 @@ function buildQuantumWasiHost(init: {
     return lookup(sub)
   }
   const writeFilestat = (outPtr: number, entry: VfsEntry): void => {
-    writeWasiFilestat(u8(), dv(), outPtr, entry)
+    const { mtimeNs: _, ...st } = entry, mtimeNs = entryTime(entry)
+    writeWasiFilestat(u8(), dv(), outPtr, mtimeNs === undefined ? st : { ...st, mtimeNs })
   }
   const writes = Object.fromEntries(Object.entries(init.state.writes ?? {}).filter(([topic]) => init.topicWrites.includes(topic)))
   let writeCount = Object.values(writes).reduce((n, list) => n + list.length, 0)
@@ -2150,7 +2151,7 @@ function buildQuantumWasiHost(init: {
         const childExt = makeExt(child)
         const dl = deferredDynamicLinkImports()
         const childImports: WebAssembly.Imports = {
-          wasi_snapshot_preview1: wasi, chronolog_proc: chronologProc, wasi_ext: { ...childExt.imports, ...posixStat },
+          wasi_snapshot_preview1: wasi, chronolog_proc: chronologProc, wasi_ext: { ...childExt.imports, ...posixStat, fork: () => 52, path_chmod: () => 52, fd_chmod: () => 52 },
           ...(program.compileSide !== undefined ? { env: dl.env } : {}),
         }
         const instance = instantiateWasm(program.module,
@@ -3238,7 +3239,7 @@ function buildQuantumWasiHost(init: {
   }
 
   return {
-    imports: { wasi_snapshot_preview1: wasi, chronolog_proc: chronologProc, wasi_ext: { ...ext.imports, ...posixStat } },
+    imports: { wasi_snapshot_preview1: wasi, chronolog_proc: chronologProc, wasi_ext: { ...ext.imports, ...posixStat, fork: () => 52, path_chmod: () => 52, fd_chmod: () => 52 } },
     bindMemory: (m, counter, resident) => { memory = m; fuel = counter; residency = resident },
     shouldYield: () => wantInputYield || httpRequest !== null,
     boundarySignal,

@@ -8,7 +8,11 @@ upgrading **On-Log** pinned standard modules / deterministic-core versions.
 
 ### Outer shell
 
+- **Runs can fork and hold as many processes as their fuel pays for.** A one-shot WASI descriptor may set `processes: 'posix-processes-v1'`. Shells, `make` and `configure` scripts then run as they expect to: `wasi_ext.fork` (for a program built with the new `compileWasmFork`), children that wait on a pipe, file modes and modification times, and commands under `/bin`. What a run holds at one time is bounded, and past the bound a call gets `EAGAIN`, `ENOMEM` or `ENOSPC`, the same on every replica. A descriptor without the field runs as before, with the same output, reads and fuel. Such a run cannot be proved yet, and resident programs do not have the profile. See `docs/WASI_PROCESSES.md`.
+
 ### On-log modules
+
+- **`vfs` keeps modification times.** It takes `utimes`, and an entry may have `mtimeNs`, which its digest covers. Entries without one keep their digests.
 
 ## [0.3.4] - 2026-12-22
 

@@ -101,13 +101,43 @@ export function isModuleRefusal(error: unknown): boolean {
  * `dlerror`): such a program is linked dynamically. It may import any subset of them.
  */
 export function isDynamicMain(bytes: Uint8Array): boolean {
+  return importsFunction(bytes, (module, name) => module === 'env' && Object.hasOwn(DYNAMIC_LINK_FUNCTIONS, name))
+}
+
+/** Whether a program imports `wasi_ext.fork`: the host then copies its instances itself. */
+export function importsFork(bytes: Uint8Array): boolean {
+  return importsFunction(bytes, (module, name) => module === 'wasi_ext' && name === 'fork')
+}
+
+function importsFunction(bytes: Uint8Array, matches: (module: string, name: string) => boolean): boolean {
   for (const s of sections(bytes, false)) {
     if (s.id !== 2) continue
     const r = new WasmReader(s.body)
     for (let n = r.u32(), i = 0; i < n; i++) {
       const module = r.name(), name = r.name(), kind = r.byte()
-      if (kind === 0 && module === 'env' && Object.hasOwn(DYNAMIC_LINK_FUNCTIONS, name)) return true
+      if (kind === 0 && matches(module, name)) return true
       skipImportDesc(r, kind)
+    }
+  }
+  return false
+}
+
+/** Whether `bytes` are a linked program: a whole module that exports `_start` (an object file does not). */
+export function isProgramModule(bytes: Uint8Array): boolean {
+  try { return exportsStart(bytes) } catch (error) {
+    if (error instanceof WasmModuleRejectedError) return false // a file still being written, say
+    throw error
+  }
+}
+
+function exportsStart(bytes: Uint8Array): boolean {
+  for (const s of sections(bytes, false)) {
+    if (s.id !== 7) continue
+    const r = new WasmReader(s.body)
+    for (let n = r.u32(), i = 0; i < n; i++) {
+      const name = r.name(), kind = r.byte()
+      r.u32()
+      if (kind === 0 && name === '_start') return true
     }
   }
   return false

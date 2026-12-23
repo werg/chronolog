@@ -191,6 +191,13 @@ export interface VfsEntry {
   readonly ref?: string
   readonly target?: string
   readonly updatedAtMs?: number
+  /** Its modification time in nanoseconds (decimal), when it is not `updatedAtMs` (vfs `utimes`). */
+  readonly mtimeNs?: string
+}
+
+/** The modification time a drive entry records beside its operation's, if any. */
+export function entryTime(e: VfsEntry): bigint | undefined {
+  return typeof e.mtimeNs === 'string' && /^[0-9]{1,19}$/u.test(e.mtimeNs) ? BigInt(e.mtimeNs) : undefined
 }
 
 export function digestStr(s: string): string {
@@ -220,6 +227,7 @@ export function vfsEntryDigest(e: VfsEntry | null): string | null {
     pageRoot: e.pageRoot ?? null,
     target: e.target ?? null,
     updatedAtMs: e.updatedAtMs ?? 0,
+    ...(e.mtimeNs === undefined ? {} : { mtimeNs: e.mtimeNs }),
   }))
 }
 
@@ -440,6 +448,9 @@ interface PkgFileIndex {
   readonly lib?: string
   /** Set until the library's files are indexed. */
   libRoot?: string
+  /** The program file each of the package's commands runs, and the one any other name runs. */
+  readonly bin?: Readonly<Record<string, string>>
+  readonly entry?: string
 }
 
 function indexFiles(idx: PkgFileIndex, entries: Readonly<Record<string, string>>, prefix = ''): void {
@@ -545,7 +556,10 @@ export class PackageMounts {
       if (node === null) return this.#unheldRoots(hash)
       const pkg = tryDecodePackageNode(node.bytes)
       const lib = pkg?.tool?.libRoot === undefined ? undefined : parseCasRef(pkg.tool.libRoot)
-      idx = { files: new Map(), dirs: new Set(['/']), ...(lib !== undefined ? { lib, libRoot: lib } : {}) }
+      idx = {
+        files: new Map(), dirs: new Set(['/']), ...(lib !== undefined ? { lib, libRoot: lib } : {}),
+        ...(pkg?.tool?.bin !== undefined ? { bin: pkg.tool.bin } : {}), ...(pkg?.wasm !== undefined ? { entry: pkg.wasm.entry } : {}),
+      }
       if (pkg !== null) {
         indexFiles(idx, pkg.files)
         if (lib !== undefined) idx.dirs.add('/lib')
@@ -568,6 +582,15 @@ export class PackageMounts {
       delete idx.libRoot
     }
     return idx
+  }
+
+  /** The program the command `name` runs (`/pkg/<name>` spawned), as a file; null when no such command is mounted. */
+  command(name: string): Extract<PackageMountNode, { kind: 'file' }> | null {
+    const idx = this.#index(name, false)
+    if (idx === null) return null
+    const rel = '/' + (idx.bin !== undefined && Object.hasOwn(idx.bin, name) ? idx.bin[name]! : idx.entry ?? `${name}.wasm`)
+    const hash = idx.files.get(rel)
+    return hash === undefined ? null : { kind: 'file', ino: this.#inode(`/${name}${rel}`, 5), reader: this.#open(idx, rel, hash, rel) }
   }
 
   /** The node at `sub` (normalized, relative to `/pkg`), or null when there is none. */

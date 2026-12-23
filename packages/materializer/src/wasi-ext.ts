@@ -1,26 +1,41 @@
 import { base64ToBytes, bytesToBase64, decodeUtf8 } from '@chronolog/canonical'
 import { readTtyRecord, TTY_RECORD_BYTES, writeTtyRecord, type Termios } from './wasi-tty.js'
+import { ENTRY_BYTES, type HeldMemory, type HeldVisitor, type Mark } from './wasi-held.js'
 
 // WASI preview1 errno values. All operations are synchronous and non-blocking.
 const ACCES = 2, ADDRINUSE = 3, AGAIN = 6, BADF = 8, CHILD = 12, CONNREFUSED = 14
 const FAULT = 21, INVAL = 28, ISCONN = 30, MFILE = 33, MSGSIZE = 35, NOENT = 44
-const NOMEM = 48, NOTCONN = 53, NOTSOCK = 57, NOTTY = 59, PIPE = 64
+const DEADLK = 16, NOMEM = 48, NOTCONN = 53, NOTSOCK = 57, NOTTY = 59, PIPE = 64
 // Children run to completion inside posix_spawn, so a pipe holds a child's whole output. A pipe
 // between processes (`SharedPipeState`) holds what Linux's does by default.
 const MAX_FDS = 1024, MAX_ENDPOINTS = 128, CAPACITY = 65536, PIPE_CAPACITY = 4 * 1024 * 1024, MAX_DATAGRAMS = 256
 export const SHARED_PIPE_CAPACITY = 65536
+/** In a `posix-processes-v1` run: the unpacked archive one process writes before `tar` starts to read it. */
+const POSIX_PIPE_CAPACITY = 64 * 1024 * 1024
 const PAGE = 4096, MAX_MAPPINGS = 128, MAX_MAPPING_BYTES = 16 * 1024 * 1024
 const POLLIN = 1, POLLOUT = 4, POLLERR = 8, POLLHUP = 16, POLLNVAL = 32
 const STREAM = 1, DGRAM = 2
 const FILETYPE_UNKNOWN = 0, FILETYPE_SOCKET_DGRAM = 5, FILETYPE_SOCKET_STREAM = 6
 const RIGHTS_FD_READ = 2n, RIGHTS_FD_WRITE = 64n, RIGHTS_POLL = 1n << 27n
 const FDFLAGS_NONBLOCK = 4
-const MAX_ENV_BYTES = 65536, MAX_CWD_BYTES = 4096
+const MAX_CWD_BYTES = 4096
+/** What one start may pass a child: argument bytes, arguments and environment bytes. */
+export interface ExtSpawnLimits {
+  readonly argBytes: number
+  readonly args: number
+  readonly envBytes: number
+  /** Children a process may have that it has not reaped. */
+  readonly children: number
+}
+const MAX_CHILDREN = 128
+const SPAWN_LIMITS: ExtSpawnLimits = { argBytes: 65536, args: 1024, envBytes: 65536, children: MAX_CHILDREN }
+/** A `posix-processes-v1` run's: Linux's `ARG_MAX` by default, for a link line or a `configure` with long lists. */
+export const POSIX_SPAWN_LIMITS: ExtSpawnLimits = { argBytes: 2 * 1024 * 1024, args: 65536, envBytes: 2 * 1024 * 1024, children: 4096 }
 /**
- * Children a process may have that it has not reaped, and the PID past the last one a namespace
- * gives (Linux's `PID_MAX_LIMIT`). A job's process tree numbers its processes from one counter.
+ * The PID past the last one a namespace gives (Linux's `PID_MAX_LIMIT`). A job's process tree
+ * numbers its processes from one counter.
  */
-const MAX_CHILDREN = 128, PID_MAX = 4_194_304
+const PID_MAX = 4_194_304
 /**
  * The lowest descriptor a process child can be passed beyond its standard streams (3 is its
  * preopened root), and how many it can be passed.
@@ -46,8 +61,12 @@ interface Endpoint {
   pending: number[]
   packets: number[]
   buffer: Uint8Array
+  /** `buffer` is also one a child's undoing needs (`LocalNetwork.mark`): the next write copies it. */
+  frozen?: boolean
   start: number
   used: number
+  /** Most bytes it holds, when that is not `PIPE_CAPACITY`. */
+  capacity?: number
   /** A pipe between processes: its id (`ownerPid:n`). Its bytes live outside this process between steps. */
   shared?: string
 }
@@ -116,6 +135,35 @@ class LocalNetwork {
     return ep
   }
 
+  /** The endpoints as they were at each mark: at most `MAX_ENDPOINTS`, with as many connections waiting in all. */
+  readonly #marks: Endpoint[][] = []
+
+  /** Remember every pipe and socket. PIDs given since stay given. */
+  mark(): Mark {
+    const copy = (ep: Endpoint): Endpoint => {
+      ep.frozen = true
+      return { ...ep, pending: [...ep.pending], packets: [...ep.packets] }
+    }
+    const saved = [...this.endpoints.values()].map(copy), nextId = this.nextId
+    this.#marks.push(saved)
+    return {
+      undo: () => {
+        this.#marks.pop()
+        this.endpoints.clear()
+        for (const ep of saved) this.endpoints.set(ep.id, ep)
+        this.nextId = nextId
+      },
+      keep: () => { this.#marks.pop() },
+    }
+  }
+
+  walk(visit: HeldVisitor): void {
+    for (const endpoints of [this.endpoints.values(), ...this.#marks]) for (const ep of endpoints) {
+      visit.buffer(ep.buffer)
+      visit.bytes(ENTRY_BYTES + 16 * (ep.pending.length + ep.packets.length))
+    }
+  }
+
   release(id: number): void {
     const ep = this.endpoints.get(id)!
     if (--ep.refs !== 0) return
@@ -169,6 +217,27 @@ export class ExtDescriptors<F extends FileDescription> {
     return 0
   }
 
+  /** The same table for the same process, without references of its own: it stands in for this one (`WasiExt.attempt`). */
+  clone(): ExtDescriptors<F> {
+    const same = new ExtDescriptors(new Map(this.files), this.net, this.pid, this.ppid)
+    for (const [fd, id] of this.handles) same.handles.set(fd, id)
+    for (const fd of this.nonblock) same.nonblock.add(fd)
+    for (const fd of this.passed) same.passed.add(fd)
+    return same
+  }
+
+  holds(id: number, net: unknown): boolean {
+    if (net !== this.net) return false
+    for (const held of this.handles.values()) if (held === id) return true
+    return false
+  }
+
+  /** Close every pipe and socket descriptor. */
+  closeHandles(): void {
+    for (const id of this.handles.values()) this.net.release(id)
+    this.handles.clear()
+  }
+
   inherit(pid = 0): ExtDescriptors<F> {
     const child = new ExtDescriptors(new Map(this.files), this.net, pid, this.pid)
     for (const [fd, id] of this.handles) {
@@ -216,8 +285,72 @@ export interface ExtSpawnResult {
 /** A child that started as a process of its own and has not been reaped (its stored wait status). */
 const RUNNING = -1
 
+/** A wait status as POSIX encodes it: the exit code in the second byte, or the signal. */
+const waitStatus = (result: ExtSpawnResult): number =>
+  result.running ? RUNNING : result.signal !== undefined ? result.signal & 0x7f : (result.exitCode & 255) << 8
+
+/**
+ * A process that would wait for bytes only a process above it can still write (docs/WASI_PROCESSES.md,
+ * "Children that wait"): what it did is undone, and its parent runs it again later.
+ */
+export class ChildWaitsError extends Error {
+  constructor(readonly read: number, readonly writer: number) { super('WASI_CHILD_WAITS') }
+}
+
+/** The processes of a run that are running, outermost first, and how to undo what one did. */
+export interface ExtWaits<F extends FileDescription> {
+  readonly chain: WasiExt<F>[]
+  /** Remember the run's files, the open `files` among them. */
+  readonly mark: (files: Iterable<F>) => Mark
+  /** What the run holds: its processes' memories (`liveMemory`), pipes and files. */
+  readonly held: HeldMemory
+  readonly limits: ExtLiveLimits
+}
+
+/**
+ * What the processes of a run may hold at one time: those that run (each but the innermost waits
+ * for a child) and those that wait to run again. A start past a limit is refused as Linux refuses
+ * one, and depends on the run's own state alone, so it is refused on every replica.
+ */
+export interface ExtLiveLimits {
+  readonly processes: number
+  /**
+   * Call-depth units (`WASM_MAX_CALL_DEPTH`) below a new process: the frames of the processes there,
+   * which share the host's stack, and `processDepth` for what the host itself has there for each.
+   */
+  readonly callDepth: number
+  readonly processDepth: number
+}
+
+/** Run a child with its descriptors to its end; an errno when it cannot start. */
+type ChildRun<F extends FileDescription> = (table: ExtDescriptors<F>) => ExtSpawnResult | number
+
+/** How to run a child, and the bytes that keeps while the child runs, and while it waits to run again. */
+interface ChildStart<F extends FileDescription> {
+  readonly run: ChildRun<F>
+  readonly bytes: number
+}
+
+/** A child to run again: with its descriptors as they were, once the pipe it read holds other bytes than `held`, or its write end fewer descriptors than `writers`. */
+interface WaitingChild<F extends FileDescription> {
+  readonly table: ExtDescriptors<F>
+  readonly start: ChildStart<F>
+  readonly read: number
+  readonly writer: number
+  readonly held: number
+  readonly writers: number
+  /**
+   * The write ends it and its own children held where it stopped. `table` holds those of its start,
+   * which keep the pipes there for it to run again, but nobody writes to an end it has closed since.
+   */
+  readonly holds: ReadonlySet<number>
+}
+
 /** The signal that stops a program which used its fuel budget, as `RLIMIT_CPU` does on Linux. */
 export const SIGXCPU = 24
+/** The signals that end a process whose program trapped, and one whose call stack ran out. */
+export const SIGILL = 4, SIGSEGV = 11
+const SIGKILL = 9
 
 interface ExtHost<F extends FileDescription> {
   readonly memory: () => Uint8Array
@@ -227,6 +360,7 @@ interface ExtHost<F extends FileDescription> {
   /**
    * Run `path`: a package's command (`packageCommand`) or the program file at that absolute path.
    * A child stopped by a signal (`SIGXCPU` when it used its program's fuel budget) reports it.
+   * Answers an errno when it cannot start.
    */
   readonly spawn: (path: string, args: string[], child: ExtDescriptors<F>, options: ExtSpawnOptions) => ExtSpawnResult | number
   readonly write: (file: F, offset: number, bytes: Uint8Array) => number
@@ -239,24 +373,37 @@ interface ExtHost<F extends FileDescription> {
   readonly childEnded?: (pid: number) => number | undefined
   /** Wait for a running child: the process stops at its next poll until the child ends. */
   readonly waitChild?: (pid: number) => void
+  /** The call-depth units the process's frames take now. */
+  readonly callDepth?: () => number
+  /** Set when a child that would wait for this process runs again later, instead of reading EAGAIN. */
+  readonly waits?: ExtWaits<F>
+  /** What a start may pass a child (`SPAWN_LIMITS` by default). */
+  readonly spawnLimits?: ExtSpawnLimits
 }
 
-const capacity = (ep: Endpoint): number => ep.kind === 'socket' ? CAPACITY : ep.shared !== undefined ? SHARED_PIPE_CAPACITY : PIPE_CAPACITY
+const capacity = (ep: Endpoint): number => ep.kind === 'socket' ? CAPACITY : ep.shared !== undefined ? SHARED_PIPE_CAPACITY : ep.capacity ?? PIPE_CAPACITY
+
+/** The bytes a write of `length` into `ep`, which has room for it, allocates. */
+function ringGrows(ep: Endpoint, length: number): number {
+  if (ep.used + length <= ep.buffer.length) return ep.frozen === true ? ep.buffer.length : 0
+  // Sockets keep one fixed ring. Pipes grow, linearizing the queued bytes, up to their capacity.
+  return ep.kind === 'socket' ? CAPACITY : Math.min(capacity(ep), Math.max(4096, 2 ** Math.ceil(Math.log2(ep.used + length))))
+}
+
+/** Move `ep`'s bytes into a new buffer of `size`. */
+function ringReserve(ep: Endpoint, size: number): void {
+  const next = new Uint8Array(size), used = ep.used, head = Math.min(used, ep.buffer.length - ep.start)
+  next.set(ep.buffer.subarray(ep.start, ep.start + head))
+  next.set(ep.buffer.subarray(0, used - head), head)
+  ep.buffer = next
+  ep.start = 0
+  delete ep.frozen
+}
 
 function ringCopy(ep: Endpoint, bytes: Uint8Array, write: boolean): void {
   if (!bytes.length) return
   if (write && ep.used + bytes.length > ep.buffer.length) {
-    // Sockets keep one fixed ring. Pipes grow, linearizing the queued bytes, up to their capacity.
-    const size = ep.kind === 'socket' ? CAPACITY
-      : Math.min(capacity(ep), Math.max(4096, 2 ** Math.ceil(Math.log2(ep.used + bytes.length))))
-    const next = new Uint8Array(size)
-    if (ep.used) {
-      const head = Math.min(ep.used, ep.buffer.length - ep.start)
-      next.set(ep.buffer.subarray(ep.start, ep.start + head))
-      next.set(ep.buffer.subarray(0, ep.used - head), head)
-    }
-    ep.buffer = next
-    ep.start = 0
+    ringReserve(ep, ringGrows(ep, bytes.length))
   }
   const size = ep.buffer.length
   const pos = (ep.start + (write ? ep.used : 0)) % size
@@ -453,6 +600,224 @@ export class WasiExt<F extends FileDescription> {
     return reports
   }
 
+  /**
+   * Start a copy of this process (`fork`): it gets the next PID, the parent's descriptors with
+   * their flags and its memory mappings, and none of its children. `run` runs the copy to its end
+   * with that table (`adopt` its mappings into the copy's own `WasiExt`). Answers the PID, or an
+   * errno when the process may not start another. `bytes` is the memory the copy starts from.
+   */
+  fork(run: ChildRun<F>, bytes: number): { readonly pid: number } | number {
+    if (this.children.size >= (this.host.spawnLimits ?? SPAWN_LIMITS).children || this.net.nextPid >= PID_MAX) return AGAIN
+    const pid = this.net.nextPid++
+    const table = this.table.inherit(pid)
+    for (const fd of this.table.nonblock) table.nonblock.add(fd)
+    // Only a copy that may wait keeps the memory as it was at the call; another starts from its parent's
+    const child = this.attempt(pid, table, { run, bytes: this.childMayWait(table) ? bytes : 0 })
+    if (child.errno !== undefined) return child.errno
+    this.children.set(pid, child.status)
+    return { pid }
+  }
+
+  /** Children that would have waited, by PID, oldest first. */
+  readonly #waiting = new Map<number, WaitingChild<F>>()
+  /** What the start of the child that runs now keeps. */
+  #starting = 0
+
+  /** Charge this process what the host did for it. */
+  charge(bytes: number): void { this.host.charge(bytes) }
+
+  /** The linear memories of the run's processes, and what the waiting ones and the one that starts now keep. */
+  liveMemory(): number {
+    let bytes = 0
+    for (const process of this.host.waits!.chain) {
+      bytes += process.host.memory().length + process.#starting
+      for (const { start } of process.#waiting.values()) bytes += start.bytes
+    }
+    return bytes
+  }
+
+  /** What the processes' descriptors keep. */
+  walkHeld(visit: HeldVisitor, file: (file: F) => void): void {
+    const tables = new Set<ExtDescriptors<F>>()
+    for (const process of this.host.waits!.chain) {
+      tables.add(process.table)
+      for (const { table } of process.#waiting.values()) tables.add(table)
+    }
+    for (const { files, handles } of tables) {
+      visit.bytes(ENTRY_BYTES * (1 + files.size + handles.size))
+      for (const open of files.values()) file(open)
+    }
+    this.net.walk(visit)
+  }
+
+  /** The errno of a start that would take the run's processes past what they may be together (`ExtLiveLimits`), or 0. */
+  refused(bytes: number): number {
+    const { chain, limits, held } = this.host.waits!
+    let processes = chain.length + 1, depth = 0
+    for (const process of chain) {
+      depth += limits.processDepth + (process.host.callDepth?.() ?? 0)
+      processes += process.#waiting.size
+    }
+    return processes > limits.processes || depth > limits.callDepth ? AGAIN : held.fits(bytes) ? 0 : NOMEM
+  }
+
+  /** Whether a process other than the one `table` is for holds the write end of a pipe it can read. */
+  childMayWait(table: ExtDescriptors<F>): boolean {
+    for (const id of table.handles.values()) {
+      const ep = this.endpoints.get(id)!
+      const writer = ep.kind === 'read' ? this.peer(ep) : undefined
+      if (writer === undefined) continue
+      let own = 0
+      for (const held of table.handles.values()) if (held === writer.id) own++
+      if (writer.refs > own) return true
+    }
+    return false
+  }
+
+  /**
+   * Run child `pid` to its end and answer its wait status, its descriptors closed. A child that
+   * would wait for bytes only a process above it can write is undone instead (`RUNNING`): files,
+   * pipes and output are as before it started, and it runs again from its start later
+   * (`runWaiting`). What it used of the budget stays used. One that no longer fits what the run's
+   * processes may hold (`refused`) is not started; run again, it ends as one out of memory does.
+   */
+  private attempt(pid: number, table: ExtDescriptors<F>, start: ChildStart<F>, again = false): { readonly status: number; readonly errno?: number } {
+    const waits = this.host.waits
+    if (waits === undefined) return this.ended(table, start.run(table))
+    const errno = this.refused(start.bytes)
+    if (errno !== 0) return this.ended(table, again ? { exitCode: 0, signal: SIGKILL } : errno)
+    this.#starting = start.bytes
+    try {
+      return this.childMayWait(table) ? this.runOrWait(pid, table, start, waits) : this.ended(table, start.run(table))
+    } finally { this.#starting = 0 }
+  }
+
+  private ended(table: ExtDescriptors<F>, result: ExtSpawnResult | number): { readonly status: number; readonly errno?: number } {
+    table.closeHandles()
+    return typeof result === 'number' ? { status: 127 << 8, errno: result } : { status: waitStatus(result) }
+  }
+
+  private runOrWait(pid: number, table: ExtDescriptors<F>, start: ChildStart<F>, waits: ExtWaits<F>): { readonly status: number; readonly errno?: number } {
+    const before = table.clone(), pipes = this.net.mark(), files = waits.mark(table.files.values()), depth = waits.chain.length
+    let result: ExtSpawnResult | number
+    try {
+      result = start.run(table)
+    } catch (error) {
+      if (!(error instanceof ChildWaitsError)) throw error
+      const holds = new Set<number>()
+      for (const process of waits.chain.slice(depth)) for (const id of process.writeEnds()) holds.add(id)
+      waits.chain.length = depth
+      files.undo()
+      pipes.undo()
+      this.#waiting.set(pid, { table: before, start, read: error.read, writer: error.writer, held: this.endpoints.get(error.read)?.used ?? 0, writers: this.endpoints.get(error.writer)?.refs ?? 0, holds })
+      table.handles.clear() // its references are `before`'s now
+      return { status: RUNNING }
+    }
+    files.keep()
+    pipes.keep()
+    return this.ended(table, result)
+  }
+
+  /** Run the waiting children again whose pipe changed, oldest first, until none can go on. Answers whether one ended. */
+  private runWaiting(): boolean {
+    let ended = false
+    for (let again = true; again;) {
+      again = false
+      for (const pid of [...this.#waiting.keys()].sort((a, b) => a - b)) {
+        const child = this.#waiting.get(pid)!
+        if (this.endpoints.get(child.read)?.used === child.held && this.endpoints.get(child.writer)?.refs === child.writers) continue
+        this.#waiting.delete(pid)
+        const { status } = this.attempt(pid, child.table, child.start, true)
+        again = true
+        if (status === RUNNING) continue
+        ended = true
+        // An orphan (`end`) is nobody's to wait for.
+        if (this.children.has(pid)) this.children.set(pid, status)
+      }
+    }
+    return ended
+  }
+
+  private holds(id: number, net: unknown): boolean {
+    return this.table.holds(id, net) || [...this.#waiting.values()].some(child => child.holds.has(id))
+  }
+
+  /** The write ends this process holds, and those its waiting children hold. */
+  private *writeEnds(): Generator<number> {
+    for (const id of this.table.handles.values()) if (this.endpoints.get(id)?.kind === 'write') yield id
+    for (const child of this.#waiting.values()) yield* child.holds
+  }
+
+  /** The other end of the empty pipe or socket `ep`: none for a pipe nobody can write to any more. */
+  private writer(ep: Endpoint): Endpoint | undefined {
+    const peer = this.peer(ep)
+    if (peer === undefined || ep.kind !== 'read' || this.host.waits === undefined) return peer
+    return this.host.waits.chain.some(process => process.holds(peer.id, this.net)) ? peer : undefined
+  }
+
+  /** Whether a process above this one can still write to the pipe end `writer`, itself or through a child of this one that waits for it. */
+  private heldAbove(writer: number, seen = new Set<number>()): boolean {
+    const chain = this.host.waits!.chain
+    for (let i = chain.indexOf(this) - 1; i >= 0; i--) if (chain[i]!.holds(writer, this.net)) return true
+    if (seen.has(writer)) return false
+    seen.add(writer)
+    return [...this.#waiting.values()].some(child => child.holds.has(writer) && this.heldAbove(child.writer, seen))
+  }
+
+  /**
+   * A blocking read of the empty pipe `read` (its write end `writer` is open): the children that wait
+   * run first. Answers whether to look again; false when nothing can ever write to it. Throws when a
+   * process above can (`ChildWaitsError`).
+   */
+  private waitFor(read: number, writer: number): boolean {
+    if (this.host.waits === undefined) return false
+    const used = this.endpoints.get(read)!.used
+    this.runWaiting()
+    const ep = this.endpoints.get(read)!
+    if (ep.used !== used || this.writer(ep) === undefined) return true
+    if (this.heldAbove(writer)) throw new ChildWaitsError(read, writer)
+    return false
+  }
+
+  /** `waitFor` for a poll that found nothing: its first empty pipe a write end of which is open. */
+  waitForPoll(inPtr: number, count: number): boolean {
+    if (this.host.waits === undefined) return false
+    if (this.runWaiting()) return true
+    const view = this.view()
+    for (let i = 0; i < count; i++) {
+      const at = (inPtr >>> 0) + i * 48
+      if (view.getUint8(at + 8) !== 1) continue
+      const ep = this.endpoint(view.getInt32(at + 16, true))
+      if (ep?.kind === 'read' && ep.peer !== undefined && this.writer(ep) !== undefined && this.waitFor(ep.id, ep.peer)) return true
+    }
+    return false
+  }
+
+  /**
+   * The process ended: its pipes close, and the children it left waiting go on. One that waits for
+   * a process further up is left to the parent, as an orphan is to `init`.
+   */
+  end(): void {
+    const waits = this.host.waits
+    if (waits === undefined) return
+    this.table.closeHandles()
+    this.children.clear()
+    this.runWaiting()
+    const parent = waits.chain[waits.chain.indexOf(this) - 1]
+    for (const [pid, child] of this.#waiting) if (parent?.net === this.net) parent.#waiting.set(pid, child)
+    this.#waiting.clear()
+  }
+
+  /** The process's memory mappings now, for a copy of its memory (`adopt`). */
+  copyMappings(): readonly Mapping<F>[] {
+    return [...this.mappings.values()].map(m => ({ ...m }))
+  }
+
+  /** Take over the mappings of the process this one is a copy of. */
+  adopt(mappings: readonly Mapping<F>[]): void {
+    for (const m of mappings) this.mappings.set(m.addr, { ...m })
+  }
+
   private valid(ptr: number, length: number): boolean {
     return length >= 0 && (ptr >>> 0) + length <= this.host.memory().length
   }
@@ -491,8 +856,18 @@ export class WasiExt<F extends FileDescription> {
     const target = write ? peer! : ep
     let size = Math.min(total, write ? capacity(target) - target.used : packet ? target.packets[0] ?? 0 : target.used)
     if (packet && (write ? size < total || target.packets.length >= MAX_DATAGRAMS : !target.packets.length)) return AGAIN
-    if (!packet && !size && total && peer) return AGAIN
+    const other = write || size ? peer : this.writer(ep)
+    if (!packet && !size && total && other) {
+      if (!write && ep.kind === 'read' && !this.table.nonblock.has(fd) && this.waitFor(ep.id, other.id)) return this.transfer(fd, ptr, count, out, write)
+      return AGAIN
+    }
     this.host.charge(size + count * 8)
+    // All at once, since each vector would allocate for itself
+    if (write && size > 0 && this.host.waits !== undefined) {
+      const grows = ringGrows(target, size)
+      if (!this.host.waits.held.take(grows)) return NOMEM
+      if (grows > 0) ringReserve(target, grows)
+    }
     const transferred = size
     const discard = !write && packet ? target.packets.shift()! - size : 0
     if (write && packet) target.packets.push(size)
@@ -513,7 +888,7 @@ export class WasiExt<F extends FileDescription> {
     const ep = this.endpoint(fd)
     if (!ep) return this.table.files.has(fd) ? POLLIN | POLLOUT : POLLNVAL
     if (ep.backlog !== undefined) return ep.pending.length ? POLLIN : 0
-    const peer = this.peer(ep)
+    const peer = ep.used ? this.peer(ep) : this.writer(ep)
     let mask = ep.used || ep.packets.length ? POLLIN : 0
     if (ep.peer !== undefined && !peer) mask |= ep.kind === 'write' ? POLLERR : POLLHUP
     if (peer && ep.kind !== 'read' && peer.used < capacity(peer) && peer.packets.length < MAX_DATAGRAMS) mask |= POLLOUT
@@ -557,9 +932,10 @@ export class WasiExt<F extends FileDescription> {
 
   private spawn(pathPtr: number, pathLen: number, argv: number, len: number, actions: number, count: number, out: number): number {
     this.host.charge()
-    if (pathLen < 1 || pathLen > MAX_CWD_BYTES || len < 0 || len > 65536 || count < 0 || count > 256) return INVAL
+    const limits = this.host.spawnLimits ?? SPAWN_LIMITS
+    if (pathLen < 1 || pathLen > MAX_CWD_BYTES || len < 0 || len > limits.argBytes || count < 0 || count > 256) return INVAL
     if (!this.valid(pathPtr, pathLen) || !this.valid(argv, len) || !this.valid(actions, count * 12) || !this.valid(out, 4)) return FAULT
-    if (this.children.size >= MAX_CHILDREN || this.net.nextPid >= PID_MAX) return AGAIN
+    if (this.children.size >= limits.children || this.net.nextPid >= PID_MAX) return AGAIN
     this.host.charge(pathLen + len + count * 12)
     const path = this.text(pathPtr, pathLen)
     if (path === undefined) return INVAL
@@ -569,10 +945,10 @@ export class WasiExt<F extends FileDescription> {
     if (argText === undefined) return INVAL
     const args = len ? argText.split('\0') : [path]
     if (args.at(-1) === '') args.pop()
-    if (args.length > 1024) return INVAL
+    if (args.length > limits.args) return INVAL
     const pid = this.net.nextPid
     const child = this.table.inherit(pid), view = this.view()
-    const options: { env?: Record<string, string>; cwd?: string } = {}
+    const options: { env?: Record<string, string>; cwd?: string; bytes: number } = { bytes: 0 }
     try {
       // LE triples in caller order: (1, oldfd, newfd) dup2, (2, fd, 0) close,
       // (3, ptr, len) replace the environment with NUL-terminated KEY=VALUE entries,
@@ -591,19 +967,20 @@ export class WasiExt<F extends FileDescription> {
         if (rc) return rc
       }
       this.net.nextPid++
-      const result = this.host.spawn(path, args, child, options)
-      if (typeof result === 'number') { this.net.nextPid--; return result }
-      // A wait status as POSIX encodes it: the exit code in the second byte, or the signal.
-      this.children.set(pid, result.running ? RUNNING : result.signal !== undefined ? result.signal & 0x7f : (result.exitCode & 255) << 8)
+      // Text of two bytes a unit, and what a string takes besides
+      const bytes = 2 * len + 32 * args.length + options.bytes
+      const started = this.attempt(pid, child, { run: table => this.host.spawn(path, args, table, options), bytes })
+      if (started.errno !== undefined) { this.net.nextPid--; return started.errno }
+      this.children.set(pid, started.status)
       this.put(out, pid)
       return 0
     } finally {
-      for (const id of child.handles.values()) this.net.release(id)
+      child.closeHandles()
     }
   }
 
-  private launchOption(op: number, ptr: number, len: number, options: { env?: Record<string, string>; cwd?: string }): number {
-    if (len < 0 || len > (op === 3 ? MAX_ENV_BYTES : MAX_CWD_BYTES) || (op === 4 && len < 1)) return INVAL
+  private launchOption(op: number, ptr: number, len: number, options: { env?: Record<string, string>; cwd?: string; bytes: number }): number {
+    if (len < 0 || len > (op === 3 ? (this.host.spawnLimits ?? SPAWN_LIMITS).envBytes : MAX_CWD_BYTES) || (op === 4 && len < 1)) return INVAL
     if (!this.valid(ptr, len)) return FAULT
     this.host.charge(len)
     const text = this.text(ptr, len)
@@ -620,6 +997,7 @@ export class WasiExt<F extends FileDescription> {
       env.set(entry.slice(0, eq), entry.slice(eq + 1))
     }
     options.env = Object.fromEntries(env)
+    options.bytes = 2 * len + 64 * env.size
     return 0
   }
 
@@ -666,9 +1044,16 @@ export class WasiExt<F extends FileDescription> {
     const view = this.view(), p = ptr >>> 0
     this.host.memory().fill(0, p, p + 24)
     view.setUint8(p, ep.kind !== 'socket' ? FILETYPE_UNKNOWN : ep.type === DGRAM ? FILETYPE_SOCKET_DGRAM : FILETYPE_SOCKET_STREAM)
-    view.setUint16(p + 2, FDFLAGS_NONBLOCK, true)
+    view.setUint16(p + 2, this.host.waits === undefined || this.table.nonblock.has(fd) ? FDFLAGS_NONBLOCK : 0, true)
     const rights = RIGHTS_POLL | (ep.kind !== 'write' ? RIGHTS_FD_READ : 0n) | (ep.kind !== 'read' ? RIGHTS_FD_WRITE : 0n)
     view.setBigUint64(p + 8, rights, true)
+    return 0
+  }
+
+  /** Preview 1 `fd_fdstat_set_flags` for a pipe or socket: only whether it blocks can change. */
+  setFlags(fd: number, flags: number): number {
+    if (flags & FDFLAGS_NONBLOCK) this.table.nonblock.add(fd)
+    else this.table.nonblock.delete(fd)
     return 0
   }
 
@@ -761,6 +1146,7 @@ export class WasiExt<F extends FileDescription> {
       const reader = this.net.create('read'), writer = this.net.create('write')
       reader.peer = writer.id
       writer.peer = reader.id
+      if (this.host.waits !== undefined) reader.capacity = POSIX_PIPE_CAPACITY
       this.table.handles.set(r, reader.id)
       this.table.handles.set(w, writer.id)
       this.put(ptr, r)
@@ -783,7 +1169,17 @@ export class WasiExt<F extends FileDescription> {
       let status = this.children.get(pid)
       if (status === undefined) return CHILD
       if (status === RUNNING) {
-        const ended = this.host.childEnded?.(pid)
+        const waiting = this.#waiting.get(pid)
+        if (waiting !== undefined) {
+          this.runWaiting()
+          const still = this.#waiting.get(pid)
+          if (still !== undefined) {
+            if (options & 1) return AGAIN
+            if (this.heldAbove(still.writer)) throw new ChildWaitsError(still.read, still.writer)
+            return DEADLK // it waits for this process, which waits for it
+          }
+        }
+        const ended = waiting !== undefined ? this.children.get(pid) : this.host.childEnded?.(pid)
         if (ended === undefined) {
           // WNOHANG answers AGAIN while it runs; a blocking wait stops here until it ends.
           if (!(options & 1)) this.host.waitChild?.(pid)
