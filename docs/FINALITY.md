@@ -574,8 +574,23 @@ same decided history.
 A domain's checkpoint says `judged` when its whole state was folded so; one without it is replaced by
 an owner's or admin's device that folded the domain from the log's start. A device whose base lacks
 the mark takes a checkpoint that has it, also at the same cut, once its own writes there are decided
-(`hasOwnUndecided`): a rebase forgets the facts behind its cut, and a write refused as late is written
-again from its fact.
+(`hasOwnUndecided`); left open, it asks for the newest checkpoints every minute until then.
+
+**A device's own writes before its base is replaced.** A rebase forgets the facts behind its cut. A
+device rebases when its base lacks `judged` or `settled`, and when the service dropped the bodies of
+entries it had not read (`prunedBehind`). First it settles what it wrote itself behind the cut
+(`LogSession.settleOwnWrites`), and the installer refuses while something is open there
+(`CHECKPOINT_OWN_WRITES_UNDECIDED`):
+
+- It reads the signers' statements it lacks. They decide a fact without any other fact's body, and the
+  service keeps them when it drops bodies.
+- A write they took is in the checkpoint's state, also when the device never heard so.
+- A write refused as late is written again now, on the state the device still holds, and stored before
+  the old fact goes. One at a date the person chose is not moved; its refusal is kept.
+- After a minute without a decision (no key to send it, a signer with two chains, an order still to
+  come on a sequenced lane), the device goes on: a device behind the kept history can go on only from
+  the checkpoint. The write stays in the store, outside the fold, and reads as refused with the code
+  `undetermined`. It is not written again by itself, since the checkpoint may hold it.
 
 So a device that started from a checkpoint decides as a replica of the whole history, and its
 verifier calls and statement checks follow the tail after the cut: the head and the statements

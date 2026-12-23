@@ -742,7 +742,7 @@ export interface LogApplicationStatus {
   readonly links: number
   /** Whether the service's signal stream is open (signals, presence and change notices arrive on it). */
   readonly signalStream: boolean
-  /** Writes authored here the service has not settled yet. */
+  /** Writes of this device the log does not have yet: not sent, or refused as late or past a guest limit and about to be written again. */
   readonly pendingOperations: number
   readonly lastSyncAtMs: number | null
   readonly syncError: string | null
@@ -1095,7 +1095,7 @@ export interface LogContent {
   readonly store: ApplicationContent
 }
 
-/** How often a device whose checkpoint base is stale (`LogSession.staleCheckpointBases`) asks for the newest checkpoints. */
+/** How often a device whose checkpoint base is stale (`LogSession.staleCheckpointBases`) or unjudged (`LogSession.unjudgedBase`) asks for the newest checkpoints. */
 const STALE_BASE_REBOOT_MS = 60_000
 
 export class LogApplicationSession {
@@ -4192,7 +4192,7 @@ export class LogApplicationSession {
       network: this.#paused ? 'paused' : this.session.online ? 'online' : 'offline',
       links: this.#mesh?.list().length ?? 0,
       signalStream: this.#pushed,
-      pendingOperations: this.session.pendingCount,
+      pendingOperations: this.session.pendingCount + this.session.rewritesDue,
       lastSyncAtMs: this.#lastSyncAtMs,
       syncError: this.#syncError,
       ...(this.#contentPublishError !== null && { contentPublishError: this.#contentPublishError }),
@@ -4411,9 +4411,10 @@ export class LogApplicationSession {
       this.#timer = null
     }
     // A stale base asks again for the newest checkpoints (one may name what holds its cut) every
-    // `STALE_BASE_REBOOT_MS`, until one replaces it
+    // `STALE_BASE_REBOOT_MS`, until one replaces it; so does one that may lack writes, which would
+    // otherwise show them only once the app is opened again
     const boot = this.#needsBoot || this.#checkpointDue() ||
-      (this.session.staleCheckpointBases().length > 0 && this.#clock() - this.#bootedAtMs >= STALE_BASE_REBOOT_MS)
+      ((this.session.staleCheckpointBases().length > 0 || this.session.domains.some(d => this.session.unjudgedBase(d.domain))) && this.#clock() - this.#bootedAtMs >= STALE_BASE_REBOOT_MS)
     this.#bootCycleRunning = boot && this.#needsBoot
     this.#syncing = this.#runSync(boot).finally(async () => {
       while (this.#foregroundPush !== null) await this.#foregroundPush
@@ -4834,7 +4835,11 @@ export class LogApplicationSession {
     const candidates: { checkpoint: BootCheckpoint; bundle: Uint8Array }[] = []
     for (const result of results) {
       if (result === undefined) continue
-      if (result.error !== undefined) this.checkpointNotes.set(result.domain, result.error)
+      if (result.error !== undefined) { this.checkpointNotes.set(result.domain, result.error); continue }
+      // Read, so it can take the base's place: first what this device wrote behind its cut. Until
+      // that is settled the base stays, and the next sync tries the same checkpoint again
+      const { domain, throughMs } = result.checkpoint.claim
+      if (rebase !== undefined && domain !== AUTHORITY_DOMAIN && !await this.session.settleOwnWrites(domain, throughMs)) this.#staleTried.delete(domain)
       else candidates.push(result)
     }
     if (candidates.length === 0) return

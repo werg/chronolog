@@ -14,7 +14,7 @@ import { certificateProblem, isSequencePolicy, MAX_BATCH_FACTS, packCertificate,
 import type { BatchVerdict } from './sequence-committee.js'
 import { laneSegments, SessionLanes, type CheckpointSequence, type LaneRecord, type LaneSegment } from './log-session-lane.js'
 import { sequenceBindingRef, type SettledBatch } from './sequence-runtime.js'
-import type { StoredCertificate } from './log-session-store.js'
+import type { StoredCertificate, StoredQuotaRefusal } from './log-session-store.js'
 import { AnchorBook, anchorHeadsAt, settledTailAt, anchorSignatureCheck, type AnchorChainHead, anchorStatementHash, anchorStatementProblem, verifyAnchorStatement, type AnchorAddResult, DEFAULT_SETTLEMENT, MAX_ANCHOR_COVERS, resolveSettlement, signAnchorStatement, staticSignerSegments, type AnchorStatement, type FactDecision, type DomainDecisions, type HeldFact, type ResolvedSettlement } from './log-anchors.js'
 import { ANCHOR_QUORUM_PROGRAM_REF } from './finality-programs.generated.js'
 import type { CertificatePage, DomainFinality, FactStatus, LogCheckpoint, StoredLogEntry, VerifierBinding } from './log-session-types.js'
@@ -589,6 +589,8 @@ class TaggedFacts extends Map<string, SignedFact> {
  * far off that every new date is late again ends there, the write refused for good.
  */
 const MAX_LATE_REWRITES = 3
+/** How long a checkpoint that would replace a domain's base waits for this device's own writes behind its cut (`settleOwnWrites`). */
+const OWN_WRITES_WAIT_MS = 60_000
 /** Newer writes of this device a late one is tried against (`#undoesNewer`); after more, it stays refused. */
 const MAX_LATE_CHECKS = 256
 
@@ -6240,7 +6242,8 @@ export class LogSession {
     const factId = computeFactId(fact)
     // A write of this device the service refused on a retry, though an earlier attempt's answer was
     // lost after it stored it: the log holds it, as every replica will, so it is no refusal here
-    this.#refusedWrites.delete(factId)
+    // (behind this device's base it was settled before that was installed: what was kept of it stands)
+    if (!this.#behindBase(domain, fact)) this.#refusedWrites.delete(factId)
     const isNew = !known.has(factId)
     known.set(factId, fact)
     this.#ingestClaims(fact, fact.authorTime ?? 0)
@@ -6768,9 +6771,143 @@ export class LogSession {
    */
   readonly #ownUndecided = new Map<string, Set<string>>()
 
-  /** Whether a write of this device in `domain` is unsent, or sent and not decided by the signers yet. */
-  hasOwnUndecided(domain: string): boolean {
-    return (this.#ownUndecided.get(domain)?.size ?? 0) > 0 || this.#pendingOutbox.some(item => item.domain === domain)
+  /**
+   * This device's writes in `domain` dated at or before `throughMs` that are not settled: unsent,
+   * sent and not decided by the signers yet, or refused as late or past a guest limit and to be
+   * written again.
+   */
+  #ownUnsettled(domain: string, throughMs: number): Map<string, SignedFact> {
+    const facts = this.#knownFacts.get(domain), decided = this.#decisions.get(domain)?.decisions
+    const out = new Map<string, SignedFact>()
+    const overLimit = new Set(this.#overLimitDue())
+    const note = (id: string) => {
+      const fact = facts?.get(id)
+      // The service refused it for good: its fact is gone already
+      if (fact === undefined || (fact.authorTime ?? 0) > throughMs) return
+      // Settled before the base was installed (an entry with a hidden time is read again all the same)
+      if (this.#behindBase(domain, fact)) return
+      if (decided?.get(id) === 'refused' && !this.#lateRewritable(domain, id) && !overLimit.has(id)) return
+      out.set(id, fact)
+    }
+    for (const id of overLimit) note(id)
+    for (const id of this.#ownUndecided.get(domain) ?? []) note(id)
+    for (const item of this.#pendingOutbox) if (item.domain === domain && item.fact.parts.some(p => p.kind === 'command')) note(item.factId)
+    return out
+  }
+
+  /** This device's writes the fold holds past the guest limits, still to be written again. */
+  #overLimitDue(): string[] {
+    // Others' facts are most of these: only this device's own are looked up further
+    return [...this.#quotaRefused].filter(id => this.#origins.has(id) && this.requeuePending(id))
+  }
+
+  /**
+   * How many writes of this device were refused and are about to be written again (as late, or past
+   * the guest limits): they left the outbox, and no other device has them in the state yet.
+   */
+  get rewritesDue(): number {
+    const due = new Set(this.#quotaBounced.keys())
+    for (const [domain, ids] of this.#ownUndecided) for (const id of ids) if (this.#lateRewritable(domain, id)) due.add(id)
+    for (const id of this.#overLimitDue()) due.add(id)
+    for (const item of this.#pendingOutbox) due.delete(item.factId)
+    return due.size
+  }
+
+  /** Whether a write of this device in `domain` dated at or before `throughMs` is not settled yet (`settleOwnWrites`). */
+  hasOwnUndecided(domain: string, throughMs = Number.POSITIVE_INFINITY): boolean {
+    return this.#ownUnsettled(domain, throughMs).size > 0
+  }
+
+  /** Whether `fact` is dated at or before the cut of the checkpoint `domain` started from. */
+  #behindBase(domain: string, fact: SignedFact): boolean {
+    const base = this.#checkpointBases.get(domain)
+    return base !== undefined && (fact.authorTime ?? 0) <= base.throughMs
+  }
+
+  /** Per domain, since when a checkpoint waits for this device's own writes (`settleOwnWrites`). */
+  readonly #settlingSince = new Map<string, number>()
+
+  /**
+   * Before a checkpoint through `throughMs` replaces `domain`'s base, and with it every fact behind
+   * its cut: find out what became of this device's own writes there, and write again those that came
+   * too late. The signers' statements alone decide that, and the service keeps them when it drops
+   * the bodies before a checkpoint, so this also works for a device behind the kept history. A write
+   * they took is in the checkpoint's state. One refused as late is written again on the state held
+   * now (`#requeueNow`), so it is stored under its new time before the old fact goes. False when
+   * that is not done yet: the base stays, and the next sync goes on.
+   *
+   * It never waits for good, since a device behind the kept history can go on only from the
+   * checkpoint: a write still open after `OWN_WRITES_WAIT_MS` (no key to send it, a signer that
+   * signed two chains, a program that does not load) is kept in the store, outside the fold, and
+   * reads as refused (`refusalOf`), so the person hears of it. It is not written again by itself:
+   * it may be in the checkpoint's state, and would count twice.
+   */
+  settleOwnWrites(domain: string, throughMs: number): Promise<boolean> {
+    return this.#whileOpen(async () => {
+      const done = (): true => { this.#settlingSince.delete(domain); return true }
+      if (!this.hasOwnUndecided(domain, throughMs)) return done()
+      await this.#pullStatements(domain)
+      await this.#rebuildDomainEngine(domain)
+      this.#sweepOwnWrites(domain)
+      await this.requeueQuotaWrites()
+      const open = this.#ownUnsettled(domain, throughMs)
+      if (open.size === 0) return done()
+      const since = this.#settlingSince.get(domain) ?? this.#now()
+      this.#settlingSince.set(domain, since)
+      if (this.#now() - since < OWN_WRITES_WAIT_MS) return false
+      for (const [id, fact] of open) {
+        this.#keepRefusal(domain, id, fact, this.refusalOf(id) ?? { code: 'undetermined', reason: 'the log went on from a later state before its signers decided this write; it may be in it' })
+        this.#ownUndecided.get(domain)?.delete(id)
+        this.#leaveOutbox(id)
+        this.#knownFacts.get(domain)?.delete(id)
+        this.#store?.deleteFact(domain, id)
+        perfCount('session.ownWrite.refused:undetermined')
+      }
+      return done()
+    })
+  }
+
+  #leaveOutbox(factId: string): void {
+    const at = this.#pendingOutbox.findIndex(item => item.factId === factId)
+    if (at < 0) return
+    this.#pendingOutbox.splice(at, 1)
+    this.#store?.deleteOutbox(factId)
+  }
+
+  /** The signers' statements of `domain` the service holds past those read, without its entries. */
+  async #pullStatements(domain: string): Promise<void> {
+    if (this.host === null) return
+    const entries = this.#serviceCursors.get(domain) ?? ''
+    for (;;) {
+      const after = this.#anchorCursors.get(domain) ?? '', from = this.#anchorsFrom.get(domain)
+      const page = await this.#withHostClock(() => this.host!.pullAfter(this.logId, domain, entries, { limit: PULL_PAGE_ENTRIES, anchorsAfter: after,
+        ...(from !== undefined && from.size > 0 ? { anchorsFrom: [...from] } : {}),
+        ...(domain === AUTHORITY_DOMAIN || domainLabel(this.#domainSpecs.get(domain)) === 'public' ? {} : { reader: this.#request('pull', this.logId, { domain }) }) }))
+      if (page.anchors.length > 0) {
+        await this.#prewarm(this.#anchorChecks(page.anchors), 'ingest')
+        this.#takeAnchors(page.anchors)
+      }
+      if (page.nextAnchors === after) return
+      this.#anchorCursors.set(domain, page.nextAnchors)
+    }
+  }
+
+  /** Remember a refusal past its fact, which a later checkpoint takes the place of; also after a restart. */
+  #keepRefusal(domain: string, factId: string, fact: SignedFact, refusal: { readonly code: string; readonly reason?: string }): void {
+    const { code, reason } = refusal
+    this.#refusedWrites.set(factId, { domain, code, ...(reason !== undefined ? { reason } : {}), commandId: fact.commandId ?? factId })
+    this.#store?.putQuotaRefusal({ domain, factId, fact, requeued: true, code, ...(reason !== undefined ? { reason } : {}) })
+  }
+
+  /** Keep why this device's writes of `domain` at or before `throughMs` were refused (`refusalOf`), before their facts go. */
+  #keepRefusals(domain: string, throughMs: number): void {
+    for (const [id, fact] of this.#knownFacts.get(domain) ?? []) {
+      if ((fact.authorTime ?? 0) > throughMs || !this.#origins.has(id)) continue
+      const refusal = this.refusalOf(id)
+      if (refusal !== undefined) this.#keepRefusal(domain, id, fact, refusal)
+      // One written again under a new time need not go out any more
+      this.#leaveOutbox(id)
+    }
   }
 
   #noteOwnWrite(domain: string, factId: string, origin: number | null): void {
@@ -6923,8 +7060,8 @@ export class LogSession {
   }
 
   /** A quota refusal read back from the store: its write is written again unless it was. */
-  #restoreQuotaRefusal(domain: string, factId: string, fact: SignedFact, requeued: boolean): void {
-    this.#refusedWrites.set(factId, { domain, code: GUEST_QUOTA_CODE, reason: 'past the log\'s guest limits in its window', commandId: fact.commandId ?? factId })
+  #restoreQuotaRefusal({ domain, factId, fact, requeued, code = GUEST_QUOTA_CODE, reason = code === GUEST_QUOTA_CODE ? 'past the log\'s guest limits in its window' : undefined }: StoredQuotaRefusal): void {
+    this.#refusedWrites.set(factId, { domain, code, ...(reason !== undefined ? { reason } : {}), commandId: fact.commandId ?? factId })
     if (requeued) return
     this.#quotaBounced.set(factId, { domain, fact })
     this.#scheduleRequeue()
@@ -9950,6 +10087,8 @@ export class LogSession {
       genesisMs: () => this.#genesis?.createdAtMs ?? Number.POSITIVE_INFINITY,
       settledTail: (domain, throughMs, heads) => this.#settledTail(domain, throughMs, heads),
       unjudgedBase: domain => this.unjudgedBase(domain),
+      hasOwnUndecided: (domain, throughMs) => this.hasOwnUndecided(domain, throughMs),
+      keepRefusals: (domain, throughMs) => this.#keepRefusals(domain, throughMs),
       staleCheckpointBase: domain => this.staleCheckpointBases().includes(domain),
       startChains: (domain, heads) => this.#startChains(domain, heads),
       restartChains: (domain, heads) => this.#restartChains(domain, heads),
@@ -10123,7 +10262,7 @@ export class LogSession {
       domainSpecs: this.#domainSpecs,
       knownFacts: this.#knownFacts,
       ingestClaims: (...args) => this.#ingestClaims(...args),
-      restoreQuotaRefusal: (domain, factId, fact, requeued) => this.#restoreQuotaRefusal(domain, factId, fact, requeued),
+      restoreQuotaRefusal: item => this.#restoreQuotaRefusal(item),
       restoreOwnWrite: (domain, factId, fact, origin) => {
         if (fact.parts.some(p => p.kind === 'command') && bytesToHex(fact.author) === this.identity.publicKeyHex) this.#noteOwnWrite(domain, factId, origin)
       },

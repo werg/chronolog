@@ -8,6 +8,10 @@ upgrading **On-Log** pinned standard modules / deterministic-core versions.
 
 ### Outer shell
 
+- **What a device wrote offline is no longer lost when it starts again from a newer checkpoint.** A device does that when it was away so long that the service dropped history it had not read (by default after 30 days, in a domain with 10,000 entries or more), or when its checkpoint is an old version's. It then forgot every write behind the new checkpoint, its own unsent ones included: on a public domain they were gone without a word. Earlier versions did this too, 0.3.1 among them. The device now first finds out from the signers' statements what became of its own writes, writes those that came too late again, and only then goes on. A write at a date the person chose is not moved; `refusals()` names it, also after a restart. A write that stays undecided for a minute is kept and named with the new code `undetermined`.
+- **A device left open leaves a checkpoint that may lack writes by itself**, within about a minute of a right one being published. It used to do so only when the app was opened again.
+- **`status.pendingOperations` counts writes about to be written again**, refused as late or past a guest limit. It could be 0 for a moment before such a write was sent, so an app could say "saved" too early.
+
 ### On-log modules
 
 ## [0.3.6] - 2026-12-23

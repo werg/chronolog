@@ -804,7 +804,10 @@ describe('guest limits in the fold', () => {
     // Locally first: all three show, provisionally
     expect(await texts(guest)).toEqual(['a', 'b', 'c'])
     await guest.sync()
+    // Refused, or written again and waiting for its window: the log does not have it yet
+    expect(guest.status.pendingOperations).toBe(1)
     await guest.session.requeueQuotaWrites()
+    expect(guest.status.pendingOperations).toBe(1)
     // The service refused the third for good; the session wrote it again at the next window's start
     const third = await ops[2]!.inspect()
     expect(third.revisions).toEqual([{ factId: ops[2]!.id, code: 'quota' }])

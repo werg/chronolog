@@ -344,6 +344,33 @@ describe('an authority checkpoint newer than a domain\'s', () => {
     expect([await p.count(whole), await p.count(device), device.session.pendingCount]).toEqual([p.writes + 4, p.writes + 4, 0])
   }, 60_000)
 
+  it('a device left open moves to the right checkpoint by itself within a minute or so, and asks no more once it has', async () => {
+    const p = await pair('removed', false)
+    const store = new MemoryBytesStore(), kept = await p.open(p.owner, { trust: 'none', publishEvery: 0 }, store)
+    await kept.close()
+    await wrongState(p)
+    let boots = 0
+    const counting = new Proxy(p.host, { get(target, key) {
+      const value = Reflect.get(target, key) as unknown
+      if (key === 'boot') boots++
+      return typeof value === 'function' ? (value as (...a: unknown[]) => unknown).bind(target) : value
+    } })
+    const open = await p.open(p.admin, { publishEvery: 0 }, new MemoryBytesStore(), counting)
+    expect([await p.count(open), open.session.unjudgedBase('app')]).toEqual([1, true])
+    await (await p.open(p.owner, { publishEvery: 256 }, store)).caughtUp()
+    expect((await p.host.getLatestCheckpoint(p.genesis.logId, 'app'))!.bundle!.judged).toBe(true)
+    // Not at every sync
+    boots = 0
+    await open.sync()
+    expect([boots, open.session.unjudgedBase('app')]).toEqual([0, true])
+    p.clock.t += 61_000
+    await open.sync()
+    expect([await p.count(open), open.session.unjudgedBase('app')]).toEqual([p.writes, false])
+    boots = 0
+    for (let i = 0; i < 3; i++) { p.clock.t += 61_000; await open.sync() }
+    expect(boots).toBe(0)
+  }, 60_000)
+
   it('an owner\'s new device that replays the whole log (`trust: \'none\'`) replaces a wrong checkpoint, though its cut is no later', async () => {
     const p = await pair('none', false), wrong = await wrongState(p)
     const replaying = await p.open(p.owner, { trust: 'none', publishEvery: 0 })
