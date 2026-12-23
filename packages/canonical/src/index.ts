@@ -1,3 +1,4 @@
+export * from './blake3.js'
 export * from './bytes.js'
 export * from './cbor.js'
 export * from './errors.js'

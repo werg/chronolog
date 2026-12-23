@@ -1,6 +1,8 @@
 export * from './cbor-helper.js'
 export { unrecordableAt, withoutByteOrderMark, mapText } from './recordable-text.js'
 export * from './codec.js'
+export { alongMessage, authorId, decodeEntry, decodeRun, decodeSentEntry, encodeEntry, encodeRun, encodeSentEntry, ENTRY_FORMAT, entriesMessage, entryContents, entryCopy, EntryError, entryId, entryRoot, entrySalt, headBytes, MAX_ENTRIES_TOGETHER, MAX_ENTRY_PARTS, MAX_REQUEST_MS, onceMark, onceRefusal, programEntryId, readContents, readRequest, sealEntries, sealHolds, showPart, shownPartRoot, stoodFor, type Entry, type EntryHead, type EntryPart, type EntryRequest, type EntrySeal, type EntrySealing, type SentEntry, type RunEntry, type ShownPart } from './entry.js'
+export { HISTORY_START, historyAfter, readVote, voteParts, type TopicPlace, type Vote, type VoteListing } from './vote.js'
 export { MAX_FACT_BATCH, decodeFactBatchProof, type FactBatchProof } from './fact-batch.js'
 export * from './contracts.js'
 export * from './fuel.js'

@@ -8,6 +8,8 @@ upgrading **On-Log** pinned standard modules / deterministic-core versions.
 
 ### Outer shell
 
+- **The form of a signed entry for 0.4.0, with vectors.** `docs/ENTRY_FORMAT.md` describes it, `packages/kernel/src/entry.ts` computes its hashes, ids, seals and bytes, `vote.ts` reads what a vote says, and `packages/kernel/vectors/entry-v2.json` has vectors for other implementations. No log writes or reads it yet, so nothing changes for an application.
+
 - **A batch certificate can be checked from a small header.** Breaking for a domain on the `settled-sequence` lane. Members sign a header of 93 bytes that holds the ids by their hash, instead of all ids (up to 128 KB). `checkSequenceHeader` checks a header and its signatures with the pinned verifier, and `headerNamesIds` checks the ids against it. The digest is new (`chronolog/sequence-header/v1`), and batches certified before are not read: start such a domain anew. Domains in authored order are not affected. See docs/SOVEREIGN_DOMAINS.md §3.
 
 - **A batch can name the application's state.** A domain's sequence policy can name a format, `stateBefore: 'accounts/smt/v1'`. Every batch must then carry a 32-byte root in that format over the state before it (everything the earlier batches settled), so one committee signature proves that state to another log. A log that goes quiet gets one more batch without facts, which names its last state. The host supplies the root with `session.attachAppState(domain, compute)`. A member votes only for its own root; `joinCommittee`'s `status()` and `finality(domain).sequence.waiting` show a mismatch or a missing root. See docs/SOVEREIGN_DOMAINS.md §2 and docs/CONSENSUS_ENGINES.md.
