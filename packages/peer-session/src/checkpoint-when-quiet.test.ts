@@ -108,29 +108,31 @@ it('an invitation waits for no quiet', async () => {
   await a.close()
 }, 120_000)
 
-/** 600 notes in one map, far more than goes along with a checkpoint, and a query for one of them. */
+/** 30 notes in one map, about 30 KB, and a query for some of them. */
 const NOTES = `export default {
-  reduce(state, tx) { const notes = { ...state?.notes }; for (let i = 0; i < 100; i++) notes['n' + (tx.payload * 100 + i)] = ('note ' + (tx.payload * 100 + i) + ' ').repeat(100); return { ok: true, state: { notes } } },
+  reduce(state, tx) { const notes = { ...state?.notes }; for (let i = 0; i < 30; i++) notes['n' + i] = ('note ' + i + ' ' + tx.payload + ' ').repeat(70); return { ok: true, state: { notes } } },
   query(state, input) { if (input.bad) throw new Error('BAD'); return Object.keys(state.notes).filter(key => input.of.includes(key)).map(key => state.notes[key].slice(0, 12)) },
 }`
 
-it.each([['names what a page asks', [{ topic: 'big', input: { of: ['n7'] } }], true], ['names nothing that helps', [{ topic: 'none', input: null }, { topic: 'big', input: { bad: true } }], false]] as const)('a list that %s', async (_, firstQueries, helps) => {
-  const { clock, host, owner, genesis, settle } = await page({ big: NOTES })
+it.each([['names what a page asks', [{ topic: 'asked', input: { of: ['n7'] } }], true], ['names nothing that helps', [{ topic: 'none', input: null }, { topic: 'asked', input: { bad: true } }], false]] as const)('a list that %s', async (_, firstQueries, helps) => {
+  // Together far more than goes along with a checkpoint, and `asked` is the last of them in the tree
+  const topics = ['wanted', 'small', 'found', 'rare', 'big', 'other', 'asked']
+  const { clock, host, owner, genesis, settle } = await page(Object.fromEntries(topics.map(topic => [topic, NOTES])))
   const open = (identity = createLogIdentity()) => LogApplicationSession.open({ genesis, identity, host, store: new MemoryBytesStore(), now: () => clock.t, syncIntervalMs: 0, prefetch: false, residentTopics: [], topicAffinity: { mode: 'focused', always: [] }, firstQueries })
   const a = await open(owner)
-  for (let i = 0; i < 6; i++) {
+  for (const topic of topics) {
     clock.t += 1
-    expect(await (await a.write('big', 'add', i)).materialized()).toMatchObject({ outcome: 'accepted' })
+    expect(await (await a.write(topic, 'add', topic)).materialized()).toMatchObject({ outcome: 'accepted' })
   }
   await settle(a)
   const bundle = (await a.session.exportCheckpoint('app', { firstQueries }))!
-  expect(bundle.header.entryCount).toBe(6)
-  expect(bundle.answers).toEqual(helps ? [{ topic: 'big', input: { of: ['n7'] }, program: expect.stringMatching(/^[0-9a-f]{64}$/u) as string, result: ['note 7 note '] }] : [])
+  expect(bundle.header.entryCount).toBe(7)
+  expect(bundle.answers).toEqual(helps ? [{ topic: 'asked', input: { of: ['n7'] }, program: expect.stringMatching(/^[0-9a-f]{64}$/u) as string, result: ['note 7 asked'] }] : [])
   await a.publishCheckpoint('app')
   const content = vi.spyOn(host, 'getContent'), n = await open()
   await n.caughtUp()
   content.mockClear()
-  expect(await n.query('big', { of: ['n7'] })).toEqual(['note 7 note '])
+  expect(await n.query('asked', { of: ['n7'] })).toEqual(['note 7 asked'])
   // Told the same either way, and with the right list it had to ask nobody
   expect(content.mock.calls.length > 0).toBe(!helps)
   for (const app of [a, n]) await app.close()

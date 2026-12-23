@@ -208,8 +208,9 @@ A state lies in the content store in **parts** of a few KB, and a device loads t
 parts begin. It has the *keys* of its entries, not only their hashes, or nobody could make the state from it again. `rust/core/tree/src/nodes.rs` has the form.
 
 - **Where it is cut follows from the content.** From below, a piece of at most 4,096 bytes becomes a part where the next piece above has more; then the same again with
-  links in its place. In a map that stands in the outermost map, such as the topics by name, every value of more than 512 bytes is a part of its own. So a device
-  finds the names of all topics close together, without having loaded one of them. A reader refuses any other cut, so everybody loads the same parts, whoever served them. **No root depends on the cut.**
+  links in its place. In any map, a value of more than 1,024 bytes that itself holds a map or a list is a part of its own. So a device
+  finds the names of all topics close together, without having loaded the large ones. The cut looks only at the content and never at where it stands, so the same content has the same parts everywhere.
+  A reader refuses any other cut, so everybody loads the same parts, whoever served them. **No root depends on the cut.**
 - **A part has two names.** The tree calls it by its digest, and the store by the SHA-256 of its bytes, like any content. `state-node.ts` keeps the store's names of the
   parts below beside the bytes. So the service follows them as links of content, and knows what is still needed. Two versions of a state share every part that did not change.
 - **Who checks:** the store, that the bytes are those of the name asked for. The reader, that the digests made from them lead to the one above. A part that fails is

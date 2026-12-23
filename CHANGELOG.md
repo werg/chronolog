@@ -8,6 +8,10 @@ upgrading **On-Log** pinned standard modules / deterministic-core versions.
 
 ### Outer shell
 
+- **A domain's state is a tree, stored and loaded in parts.** Breaking. Its root is what a checkpoint names, and a device loads the parts it looks into and checks each one against that root (docs/STATE_TREE.md). So a new device starts without the topics nobody looks at, and the next checkpoint uploads only the parts that changed. In a private domain every part is sealed by itself.
+  - *Breaking:* a checkpoint has another form and holds the root in place of the state. `DomainFoldEngine.computeStateRoot()` is gone, `stateRootOf(engine)` of `@chronolog/peer-session` gives the root.
+  - *A checkpoint is published by any device whose role may vouch for the log's state.* The admin role has that right, but until now only owners' devices published.
+
 - **Opening a saved log no longer takes longer because the log got longer.** A device keeps a state of its own fold and starts from it, so it reads and decrypts only the entries that follow. The rest stays in its store and is read when somebody asks for it: `history()`, a read of the past, an observation, a fork. Two linked devices no longer compare the past that both have for certain.
   - *Breaking:* `LogApplicationSession.history()` and `LogSession.ownFactOfCommand()` return promises. `heldFacts()` is `null` until `holdEarlier(domain)` has read the earlier entries.
   - *The device store* has another layout: the log stands under `le/`, in the order of its times.
