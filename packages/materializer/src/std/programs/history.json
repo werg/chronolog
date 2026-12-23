@@ -2,8 +2,10 @@
   "format": "chronolog-std-history/v1",
   "programs": {
     "chronolog/accounts": {
-      "current": "cas:sha256-995b8945d5e62af01a0492beb1a6b65b72ea2d8180ef2c7c66bf140ac5991512",
-      "superseded": []
+      "current": "cas:sha256-10a80cf0387b5b101c18cbc17562ff5371fecc0d387f7382eba496faae4dc9dd",
+      "superseded": [
+        "cas:sha256-995b8945d5e62af01a0492beb1a6b65b72ea2d8180ef2c7c66bf140ac5991512"
+      ]
     },
     "chronolog/admission": {
       "current": "cas:sha256-0b635613b3a50e4d568649e61ecfc10339fdc0334d3145c6c17bac12336aeb89",

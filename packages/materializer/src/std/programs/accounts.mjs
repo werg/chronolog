@@ -3,12 +3,15 @@ function hasCap(ctx, cap, author) {
   return ctx.can(cap, author);
 }
 
+/** Ids are data: none is found that was not put there, `constructor` neither. */
+const byId = entries => Object.assign(Object.create(null), entries);
+
 function normalizeState(state) {
   const s = state && typeof state === 'object' ? state : {};
   return {
-    accounts: s.accounts && typeof s.accounts === 'object' ? { ...s.accounts } : {},
-    holds: s.holds && typeof s.holds === 'object' ? { ...s.holds } : {},
-    allowances: s.allowances && typeof s.allowances === 'object' ? { ...s.allowances } : {},
+    accounts: byId(s.accounts),
+    holds: byId(s.holds),
+    allowances: byId(s.allowances),
     entries: Array.isArray(s.entries) ? s.entries.slice() : [],
   };
 }
@@ -72,7 +75,7 @@ export const doubleEntryAccountsComponent = {
       if (!Array.isArray(input.postings) || input.postings.length < 2) return { ok: false, code: 'accounts:postings_required' };
       let sum = 0;
       const currencies = new Set();
-      const deltas = {};
+      const deltas = byId();
       for (const p of input.postings) {
         if (!p || typeof p.account !== 'string' || !Number.isSafeInteger(p.delta) || p.delta === 0) {
           return { ok: false, code: 'accounts:invalid_posting' };
@@ -126,7 +129,6 @@ export const doubleEntryAccountsComponent = {
       }
       const expiresAtMs = input.expiresAtMs === undefined || input.expiresAtMs === null ? null : Number(input.expiresAtMs);
       if (expiresAtMs !== null && !Number.isSafeInteger(expiresAtMs)) return { ok: false, code: 'accounts:invalid_expiry' };
-      if (expiresAtMs !== null && !Number.isSafeInteger(expiresAtMs)) return { ok: false, code: 'accounts:invalid_expiry' };
       cur.holds[holdId] = {
         holdId,
         from: fromAcct.id,
@@ -149,6 +151,9 @@ export const doubleEntryAccountsComponent = {
       const captureAmt = input.amount === undefined ? h.amount : Number(input.amount);
       if (!Number.isSafeInteger(captureAmt) || captureAmt <= 0 || captureAmt > h.amount) {
         return { ok: false, code: 'accounts:invalid_amount' };
+      }
+      if (!Number.isSafeInteger(cur.accounts[h.from].balance - captureAmt) || !Number.isSafeInteger(cur.accounts[h.to].balance + captureAmt)) {
+        return { ok: false, code: 'accounts:balance_overflow' };
       }
       cur.accounts[h.from] = { ...cur.accounts[h.from], balance: cur.accounts[h.from].balance - captureAmt };
       cur.accounts[h.to] = { ...cur.accounts[h.to], balance: cur.accounts[h.to].balance + captureAmt };
@@ -257,7 +262,7 @@ export const doubleEntryAccountsComponent = {
       return { allowances: typeof q.grantee === 'string' ? list.filter(a => a.grantee === q.grantee) : list };
     }
     if (kind === 'entries') return { entries: cur.entries };
-    const balances = {};
+    const balances = byId();
     for (const id of Object.keys(cur.accounts).sort()) {
       const a = cur.accounts[id];
       balances[id] = { currency: a.currency, balance: a.balance, available: availableBalance(cur, id, atMs) };

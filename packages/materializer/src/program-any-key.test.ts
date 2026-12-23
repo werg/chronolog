@@ -64,14 +64,14 @@ it('a program that brings the accessor back does so for its own call alone', asy
   }
 })
 
-it.each(['__proto__', 'constructor'])('standard programs keep an entry and an anchor called %s (and an account called __proto__), alike on two replicas', async name => {
+it.each(['__proto__', 'constructor'])('standard programs keep an entry, an anchor and an account called %s, alike on two replicas', async name => {
   const run = async () => {
     const reduce = await programs()
     const map = await reduce('chronolog/crdt', 'lwwMap', null, { action: 'set', key: name, value: 1 })
-    const book = await reduce('chronolog/accounts', 'doubleEntryAccounts', null, { action: 'createAccount', id: '__proto__' })
+    const book = await reduce('chronolog/accounts', 'doubleEntryAccounts', null, { action: 'createAccount', id: name })
     const text = await reduce('chronolog/text', 'collaborativeText', null, { action: 'setAnchor', name, nodeId: null })
     const { entries } = map.state as { entries: object }, { accounts } = book.state as { accounts: object }, { anchors } = text.state as { anchors: object }
-    expect([entries, accounts, anchors].map(record => Object.keys(record))).toEqual([[name], ['__proto__'], [name]])
+    expect([entries, accounts, anchors].map(record => Object.keys(record))).toEqual([[name], [name], [name]])
     return JSON.stringify([map.state, book.state, text.state])
   }
   expect(await run()).toBe(await run())
