@@ -23,7 +23,8 @@ async function page(programs: Readonly<Record<string, string>> = { notes: LIST }
   const setup = new LogSession({ logId: genesis.logId, identity: owner, host, domains: genesis.domains, modules: { cas, sandbox: new QuickJsSandbox() }, now })
   await setup.bootFromHost()
   for (const [topic, source] of Object.entries(programs)) expect((await setup.bindTopic({ domain: 'app', topic, module: `cas:sha256-${await cas.put(utf8(source), [], 'public')}`, initialState: null })).ok).toBe(true)
-  clock.t += 1
+  // Behind the bindings, which come one after another
+  clock.t += 100
   const open = (identity = createLogIdentity()) => LogApplicationSession.open({ genesis, identity, host, store: new MemoryBytesStore(), now, syncIntervalMs: 0 })
   const settle = async (...apps: LogApplicationSession[]) => {
     for (const app of apps) await app.sync()
