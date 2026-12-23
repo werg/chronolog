@@ -9,6 +9,7 @@ upgrading **On-Log** pinned standard modules / deterministic-core versions.
 ### Outer shell
 
 - **`@chronolog/peer-session/live-view`** has `createLiveView` alone: 5 kB (2 kB gzipped) in a page that needs nothing else of `./browser`, where a bundler kept 32 kB (13 kB gzipped) for it.
+- **What a closed tab had not sent, another open tab sends.** A write made offline in a tab that was then closed waited until the page was opened again, though other tabs of it were open and showed it. Each session now holds a Web Lock and puts its name on its unsent writes; when the browser frees the lock, one of the others takes them. Without Web Locks it is as before.
 
 ### On-log modules
 

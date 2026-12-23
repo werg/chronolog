@@ -941,6 +941,8 @@ export interface PendingOutboxItem {
   readonly overrideNoticeTags?: readonly string[]
   /** Its key in the session's store, when it has one. */
   readonly seq?: number
+  /** The session that wrote it, when its store is shared (`StoredOutboxItem.writer`). */
+  readonly writer?: string
   /**
    * The envelope a private write was sealed in before this session opened (the store keeps it,
    * `StoredOutboxItem.envelope`): sent again as is while its epoch is the one to write under.
