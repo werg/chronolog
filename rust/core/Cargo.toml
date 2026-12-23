@@ -9,7 +9,8 @@ publish = false
 license = "MIT"
 
 [profile.release]
-opt-level = 3
+# A new device loads the module before it shows anything: `s` is a third smaller, and as fast within what a run varies
+opt-level = "s"
 lto = true
 codegen-units = 1
 panic = "abort"

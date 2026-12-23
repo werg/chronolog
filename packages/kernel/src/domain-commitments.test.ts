@@ -27,10 +27,10 @@ describe('an exported state', () => {
     }
     const fold = fresh(), restored = fresh()
     restored.importState(fold.exportState())
-    expect(restored.computeStateRoot()).toBe(fold.computeStateRoot())
+    expect(restored.exportState()).toEqual(fold.exportState())
     for (const engine of [fold, restored]) engine.rebind('a', '8'.repeat(64), { n: 5 })
     expect([fold.getTopicState('a'), restored.getTopicState('a')]).toEqual([{ n: 5 }, { n: 5 }])
-    expect(restored.computeStateRoot()).toBe(fold.computeStateRoot())
+    expect(restored.exportState()).toEqual(fold.exportState())
   })
 })
 

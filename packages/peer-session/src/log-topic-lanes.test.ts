@@ -1,6 +1,7 @@
 import { ContentAddressedStore, MemoryBytesStore, putPackageDag } from '@chronolog/records'
 import { QuickJsSandbox } from '@chronolog/materializer'
 import { describe, expect, it, vi, type TestContext } from 'vitest'
+import { stateRootOf } from './domain-tree.js'
 import { notaryPolicy } from './log-anchors.js'
 import { LogService, LogSession, admitPrincipal, createLog, createLogIdentity } from './log-session.js'
 
@@ -126,6 +127,6 @@ describe('topics of one domain', () => {
     const b = await device(writer)
     await b.session.syncWithHost()
     expect(await b.session.results('answers')).toEqual(results)
-    expect(b.session.getEngine('d').computeStateRoot()).toBe(a.session.getEngine('d').computeStateRoot())
+    expect(stateRootOf(b.session.getEngine('d'))).toBe(stateRootOf(a.session.getEngine('d')))
   }, 30_000)
 })

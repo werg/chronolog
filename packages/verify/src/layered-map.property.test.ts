@@ -13,8 +13,8 @@ const step: fc.Arbitrary<Step> = fc.oneof(
 )
 
 describe('layered maps and sets', () => {
-  it('are maps and sets in every way that can be read, over copies of copies, and leave what they were made from alone', () => {
-    fc.assert(fc.property(fc.array(fc.tuple(key, key), { maxLength: 60 }), fc.array(step, { maxLength: 200 }), (first, steps) => {
+  it('are maps and sets in every way that can be read, over copies of copies, and leave what they were made from alone', async () => {
+    await fc.assert(fc.asyncProperty(fc.array(fc.tuple(key, key), { maxLength: 60 }), fc.array(step, { maxLength: 200 }), async (first, steps) => {
       const versions: { map: LayeredMap<number, number>; plain: Map<number, number>; set: LayeredSet<number>; plainSet: Set<number>; touched: Set<number> }[] =
         [{ map: new LayeredMap(first), plain: new Map(first), set: new LayeredSet(first.map(e => e[0])), plainSet: new Set(first.map(e => e[0])), touched: new Set() }]
       for (const s of steps) {

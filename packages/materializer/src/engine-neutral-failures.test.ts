@@ -122,7 +122,7 @@ describe('engine-neutral failure outcomes', () => {
       const reduce = () => sandbox.invoke({
         imports: { 'app/main': reducer.ref }, builtins: { 'chronolog:wasm': WASM_BUILTIN_ID }, moduleSpecifier: 'app/main', exportName: 'default', method: 'reduce',
         logId: 'ab'.repeat(32), tx: { opId: '0'.repeat(64), author: '1'.repeat(64), operationId: 'run', authorTimestampMs: 1 }, state: null, payload: null,
-        topics: {}, cas, casPartition: 'public', readOnly: false, publicOnly: true, executionState: null, maxMemoryBytes: 32 << 20, maxFuel: 500_000,
+        topics: {}, cas, casPartition: 'public', readOnly: false, maxMemoryBytes: 32 << 20, maxFuel: 500_000,
       })
       expect(await reduce()).toMatchObject({ ok: true, value: { state: ['Error', 'WASM_EXPORT_NOT_FOUND:run'] } })
       for (const [make, state] of [

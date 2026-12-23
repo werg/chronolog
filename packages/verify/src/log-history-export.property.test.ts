@@ -1,5 +1,5 @@
 import { beforeAll, describe, expect, it } from 'vitest'
-import fc from 'fast-check'
+import * as fc from 'fast-check'
 import { MemoryBytesStore } from '@chronolog/records'
 import {
   LogService,
@@ -17,7 +17,7 @@ import type { DomainProgram, LogHistoryExport, LogPrincipalIdentity, StoredLogEn
 
 /** Author signatures authenticate each presented entry, not the completeness of an author-time range. */
 const notes: DomainProgram = {
-  hash: 'n'.repeat(64),
+  hash: 'd'.repeat(64),
   reduce: (state, _command, input) => ({ state: [...(Array.isArray(state) ? state : []), input] }),
 }
 const group = 'c'.repeat(64)

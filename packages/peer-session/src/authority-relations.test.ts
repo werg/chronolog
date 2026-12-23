@@ -1,9 +1,10 @@
 import { readFileSync, writeFileSync } from 'node:fs'
 import { PAGE } from '@chronolog/authority'
-import { bytesToHex, principalIdHexSync, sha256Sync, utf8 } from '@chronolog/canonical'
+import { bytesToHex, principalIdHexSync, sha256Sync, utf8, type PrincipalId } from '@chronolog/canonical'
 import { decodeKernelCbor, encodeKernelCbor } from '@chronolog/kernel'
 import { describe, expect, it } from 'vitest'
 import { readStatement, writeStatement } from './authority-relations.js'
+import { circleId } from './circles.js'
 import type { AuthorityAssertion } from './datalog-authority.js'
 import { DEFAULT_DOMAIN_PRIVACY } from './domain-records.js'
 
@@ -16,7 +17,7 @@ const FILE = new URL('../vectors/statements-v1.json', import.meta.url)
 const hash = (name: string): string => bytesToHex(sha256Sync(utf8(name)))
 const some = (length: number, fill: number): string => bytesToHex(new Uint8Array(length).fill(fill))
 const whole = some(1952, 7), id = principalIdHexSync(new Uint8Array(1952).fill(7))
-const [ann, ben, log, entry] = ['ann', 'ben', 'log', 'entry'].map(hash) as [string, string, string, string]
+const [ann, ben, log, entry] = ['ann', 'ben', 'log', 'entry'].map(hash) as [PrincipalId, PrincipalId, string, string]
 const MODULE = `cas:sha256-${hash('program')}`, T0 = 1_800_000_000_000
 const program = { module: MODULE, exportName: 'default', imports: { 'app/more': MODULE }, builtins: {} }
 const attested = { issuerHex: whole, issuedAtMs: T0, expiresAtMs: T0 + 1, signatureHex: some(3309, 9) }
@@ -82,10 +83,10 @@ const SAID: { readonly [R in Relation]: readonly Omit<Extract<AuthorityAssertion
   }, { id: 'main', rule: null }],
   track_activate: [{ trackId: 'main', key: 'stable', seq: 1 }],
   delegate: [{ alias: 'home', delegation: { map: { admin: 'writer' }, max: 'writer' } }, { alias: 'home', delegation: null }],
-  bind: [{ topic: 'notes', domain: 'app', ...program, interpreter: 'quickjs', initialState: { n: [1, 'a', null] } }, { topic: 'notes', domain: 'app', ...program, interpreter: 'quickjs', config: { fee: 1 }, initialState: null }],
+  bind: [{ topics: ['notes'], domain: 'app', ...program, interpreter: 'quickjs', initialState: { n: [1, 'a', null] } }, { topics: ['notes'], domain: 'app', ...program, interpreter: 'quickjs', config: { fee: 1 }, initialState: null }],
   rebind: [
-    { topic: 'notes', ...program, interpreter: 'quickjs', from: { programHash: hash('program'), revision: 0 } },
-    { topic: 'notes', ...program, interpreter: 'quickjs', from: { programHash: hash('program'), revision: 0 }, initialState: null },
+    { topics: ['notes'], ...program, interpreter: 'quickjs', from: { programHash: hash('program'), revision: 0 } },
+    { topics: ['notes'], ...program, interpreter: 'quickjs', from: { programHash: hash('program'), revision: 0 }, initialState: null },
   ],
   seal: [{ action: 'bind', resource: 'notes' }],
   wrap_key: [{ wrapKeyHex: some(1184, 4) }],
@@ -111,7 +112,7 @@ const SAID: { readonly [R in Relation]: readonly Omit<Extract<AuthorityAssertion
   cancel_recovery: [{ principalHex: ann }],
   recover: [{ principalHex: ann }],
   display_name: [{ displayName: 'Ann' }, { displayName: null }],
-  domain_lane: [{ domain: 'app', lane: 'settled-sequence' }],
+  circle: [{ circle: circleId(ann, '01'.repeat(16)), keepers: [ann], members: [], gone: [] }, { circle: circleId(ann, '01'.repeat(16)), keepers: [], members: [ben], gone: [ann] }],
   domain_finality: [{ domain: 'app', verifier: { verifier: 'anchor-quorum', policy: { signers: { keys: [whole] }, quorum: 'majority', slackMs: 1, intervalMs: 1, maxFutureSkewMs: 1 } } }],
   domain_privacy: [{ domain: 'app', privacy: DEFAULT_DOMAIN_PRIVACY }],
   domain_uses: [{ domain: 'app', uses: ['quickjs'] }],

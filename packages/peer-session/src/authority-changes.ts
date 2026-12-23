@@ -5,11 +5,11 @@
  * then nothing final lies behind it, or it cannot reach the outcome of an entry at all. `domainRules` is everything of the authority that
  * can: an act that changes it waits, and `CHANGES` says for every relation which of the two it is, and why.
  */
-import type { PrincipalId } from '@chronolog/canonical'
+import { templateOf, type PrincipalId } from '@chronolog/canonical'
 import { keyringSubject, PAGE, SIGNED_IN, type SignerList } from '@chronolog/authority'
 import { AUTHORITY_DOMAIN, delegatedGrants, type AuthorityAssertion, type AuthorityRegisters, type BindRegister } from './datalog-authority.js'
 import type { RegistrySegment } from './program-registry.js'
-import type { DomainPrivacy, OrderingLane, VerifierBinding } from './log-session-types.js'
+import type { DomainPrivacy, VerifierBinding } from './log-session-types.js'
 
 export type AuthorityRelation = AuthorityAssertion['relation']
 
@@ -37,7 +37,6 @@ export const CHANGES: { readonly [R in AuthorityRelation]: ChangeRow } = {
   track_activate: { waitsIf: 'what it installs is a program or a way of finality', otherwise: 'it installs a page' },
   import: { waitsIf: 'a tracked channel installs a program with it, or it names somebody whom the page lets change the rules only as anybody signed in', otherwise: "a ledger's program reads no other log" },
   // Who orders, and what is seen
-  domain_lane: { waits: 'how the domain is ordered' },
   domain_finality: { waits: 'who makes the domain final' },
   signers_ask: { atOnce: 'it only asks: it takes another key, or days, to make a step of it' },
   signers_say: { waitsIf: 'it makes the step that changes who closes the domain', otherwise: 'it is one word of several, or the step changes who signs for something else' },
@@ -95,6 +94,7 @@ export const CHANGES: { readonly [R in AuthorityRelation]: ChangeRow } = {
   member_wrap_key: { atOnce: 'it decides who can open an entry, not what it does' },
   group_epoch: { atOnce: 'an entry counts whatever epoch it is sealed under' },
   group_pseudonyms: { atOnce: 'it decides how authors are shown' },
+  circle: { atOnce: 'it decides who can open a cell, and gives no say' },
 }
 
 /** The capabilities with which somebody can change the rules, or sign for what is final. */
@@ -115,7 +115,6 @@ interface Governor {
 /** All of the authority that can reach the outcome of an entry of `domain`. A ledger is judged by this and by nothing else of it. */
 export interface DomainRules {
   readonly programs: readonly BindRegister[]
-  readonly lane: OrderingLane | undefined
   readonly finality: VerifierBinding | undefined
   /** Whose signatures close it, by the log's steps (`signers.ts`). */
   readonly closers: SignerList | undefined
@@ -143,6 +142,9 @@ function sayOf(regs: AuthorityRegisters, role: string): readonly string[] {
   return SAY.filter(cap => caps.includes(cap))
 }
 
+/** Whether one of a domain's bindings stands for `topic`: by its name, or by one like `account/*`. */
+const names = (bound: ReadonlySet<string>, topic: string): boolean => bound.has(topic) || bound.has(templateOf(topic) ?? topic)
+
 /** Who has a say on `domain`: groups taken apart, each with the time after which it ends. */
 function governorsOf(regs: AuthorityRegisters, domain: string, topics: ReadonlySet<string>): Governor[] {
   const out = new Map<string, Governor>()
@@ -155,7 +157,7 @@ function governorsOf(regs: AuthorityRegisters, domain: string, topics: ReadonlyS
     for (const m of regs.groupMembers.values()) if (m.group === subject) take(m.member, role, target, least(untilMs, m.untilMs), new Set([...seen, subject]))
   }
   for (const g of regs.grants.values()) {
-    const reaches = g.target === 'page' || g.target === `domain:${domain}` || (g.target.startsWith('topic:') && topics.has(g.target.slice(6)))
+    const reaches = g.target === 'page' || g.target === `domain:${domain}` || (g.target.startsWith('topic:') && names(topics, g.target.slice(6)))
     if (reaches && sayOf(regs, g.role).length > 0) take(g.subject, g.role, g.target, g.untilMs, new Set())
   }
   // Whoever approves a proposal has a say through that alone
@@ -174,15 +176,14 @@ const hasSay = (governors: readonly Governor[], account: string): boolean =>
   governors.some(g => g.subject === `acct:${account}` || (g.subject === SIGNED_IN && g.except?.includes(`acct:${account}`) !== true))
 
 export function domainRules(regs: AuthorityRegisters, domain: string): DomainRules {
-  const programs = [...regs.bindings.values()].filter(b => b.domain === domain).sort((a, b) => (a.topic < b.topic ? -1 : 1))
-  const topics = new Set(programs.map(b => b.topic))
+  const programs = [...regs.bindings.values()].filter(b => b.domain === domain).sort((a, b) => (a.topics[0]! < b.topics[0]! ? -1 : 1))
+  const topics = new Set(programs.flatMap(b => b.topics))
   const uses = regs.domainUses.get(domain)?.at(-1)?.uses ?? []
   const governors = governorsOf(regs, domain, topics)
-  const cutHere = (target: string) => target === `domain:${domain}` || (target.startsWith('topic:') && topics.has(target.slice(6)))
+  const cutHere = (target: string) => target === `domain:${domain}` || (target.startsWith('topic:') && names(topics, target.slice(6)))
   const roles = new Set(governors.map(g => g.role))
   return {
     programs,
-    lane: regs.domainLane.get(domain)?.at(-1)?.lane,
     finality: regs.domainFinality.get(domain)?.at(-1)?.verifier,
     closers: regs.signerLists.get(`closings:${domain}`) ?? regs.signerLists.get('closings'),
     privacy: regs.domainPrivacy.get(domain)?.at(-1)?.privacy,

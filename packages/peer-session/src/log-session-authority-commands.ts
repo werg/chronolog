@@ -10,7 +10,11 @@ import { genesisSigners } from './authority-signers.js'
 import { anchorBinding, assertGenesisRecords, domainRecordOf } from './domain-records.js'
 import { PAGE, SIGNED_IN, STANDARD_AUTHORITY_RULES_REF, STANDARD_ROLES_REF } from '@chronolog/authority'
 import { assertCreatorKey, assertForkBaseBeforeGenesis, forkBaseThroughMs, type GroupEpochSpec, computeGenesisLogId } from './log-session-genesis.js'
-import { type LogServiceApi, type ExportedViewBody, authorTimeOf } from './log-service-runtime.js'
+import type { LogServiceApi, ExportedViewBody } from './log-service-runtime.js'
+
+async function authorTimeOf(service: LogServiceApi, authorTimeMs: number | undefined): Promise<number> {
+  return authorTimeMs ?? (await service.info()).nowMs
+}
 
 async function settleAuthorityFact(
   service: LogServiceApi,
@@ -94,25 +98,22 @@ export function buildLogGenesis(
  */
 export async function createLog(
   service: LogServiceApi,
-  options: CreateDomainLogOptions & {
-    /** For a fork: roots of the parent log the child keeps (`OpenLogParams.retain`). */
-    readonly retain?: readonly string[]
-  },
+  options: CreateDomainLogOptions,
 ): Promise<DomainLogGenesis> {
-  const { retain, ...given } = options
-  assertCreateLogOptions(given, 'createLog')
+  assertCreateLogOptions(options, 'createLog')
   const info = await service.info()
   // A copy is dated after every fact of its base (`assertForkBaseBeforeGenesis`): a base fact of
   // this same millisecond, or from a parent clock ahead of the service's, is never the copy's fact
   const through = options.origin?.base === undefined ? null : forkBaseThroughMs(options.origin.base)
   const createdAtMs = options.createdAtMs ?? (through === null ? info.nowMs : Math.max(info.nowMs, through + 1))
-  const { genesis, facts } = buildLogGenesis({ ...given, createdAtMs },
+  const { genesis, facts } = buildLogGenesis({ ...options, createdAtMs },
     { ...(info.issuerPublicKeyHex !== undefined ? { issuerPublicKeyHex: info.issuerPublicKeyHex } : {}), ...(info.anchorKeyHex !== undefined ? { anchorKeyHex: info.anchorKeyHex } : {}) })
+  if (facts.length === 0 && options.initialLockboxes?.length) throw new Error('LOCKBOX_EPOCH_UNKNOWN: lockboxes need the facts that start their epochs')
+  // The lockboxes go with the last fact: by then every epoch is started
   return service.openLog({
     genesis,
-    facts,
-    ...(options.initialLockboxes !== undefined ? { lockboxes: options.initialLockboxes } : {}),
-    ...(retain !== undefined && retain.length > 0 ? { retain } : {}),
+    entries: facts.map((publicFact, i) => ({ domain: AUTHORITY_DOMAIN, publicFact,
+      ...(options.initialLockboxes !== undefined && i === facts.length - 1 ? { lockboxes: options.initialLockboxes } : {}) })),
   })
 }
 
@@ -130,16 +131,16 @@ export async function publishCheckpointClaim(
     readonly signer: { readonly publicKey: Uint8Array; readonly signingSeed: Uint8Array }
     /** Where readers fetch the state (`LogSession.exportCheckpoint`'s bundle, put as content in parts). */
     readonly bundle?: { readonly roots: readonly string[]; readonly refs: readonly unknown[] }
-    /** The content the state names (`LogCheckpointBundle.content`). */
-    readonly content: readonly string[]
+    /** The top part of its state (`PublishedCheckpoint.state`). */
+    readonly state: string | null
   },
 ): Promise<LogCheckpoint> {
   const genesis = await service.genesisOf(logId)
   const validDomain = params.domain === AUTHORITY_DOMAIN || genesis.domains.some(d => d.domain === params.domain)
   if (!validDomain) throw new Error(`UNKNOWN_DOMAIN:${params.domain}`)
-  const { domain, stateRoot, throughMs, bundle, content } = params
+  const { domain, stateRoot, throughMs, bundle, state } = params
   const claim = signCheckpointClaim(params.signer, { logId, domain, stateRoot, throughMs })
-  return service.publishCheckpoint(logId, { domain, stateRoot, throughMs, claim, content, ...(bundle ? { bundle } : {}) })
+  return service.publishCheckpoint(logId, { domain, stateRoot, throughMs, claim, state, ...(bundle ? { bundle } : {}) })
 }
 
 /**

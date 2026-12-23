@@ -1,7 +1,7 @@
 import { domainLabel } from './domain-records.js'
 import type { FoldScratch, VerificationPolicy, VerifySetting } from './log-session-types.js'
 import { bytesToHex, sha256Sync, utf8 } from '@chronolog/canonical'
-import { FoldInterruptedError, type DomainFoldEngine, type PendingStep } from '@chronolog/kernel'
+import { FoldInterruptedError, type DomainFoldEngine, type FoldedFact, type PendingStep } from '@chronolog/kernel'
 import {
   computeFactId,
   computeIntentId,
@@ -35,6 +35,14 @@ const loadDerivationModule = (): Promise<DerivationModule> => {
   derivationModule ??= import('@chronolog/materializer/derivation-table')
   derivationModule.catch(() => { derivationModule = null })
   return derivationModule
+}
+
+/**
+ * Load ahead what runs processes. A page that shows a machine calls it at its start, so that the first
+ * run waits for nothing; any other page never loads it.
+ */
+export async function preloadProcesses(): Promise<void> {
+  await loadDerivationModule()
 }
 
 export interface LogSessionDerivationsAccess {
@@ -77,7 +85,8 @@ export interface LogSessionDerivationsAccess {
   }>
   readonly derivationTables: Map<string, Set<DerivationTable>>
   readonly overturnedDomains: Set<string>
-  rebuildDomainEngineNow(domain: string): Promise<void>
+  /** Fold a domain again after an answer proved false, under the caller's lock. */
+  foldAnew(domain: string): Promise<void>
   /** Run the steps left pending that the domain's fold (or `until`) waits on, folding on, under the caller's lock. */
   actOnPending(domain: string, until?: ActUntil): Promise<boolean>
   /** The steps each stopped fold waits for. */
@@ -138,6 +147,7 @@ export interface PreparedFold {
   readonly engine: DomainFoldEngine
   readonly authorityVersion: number
   readonly result: readonly CommandOutcomeRecord[]
+  readonly folded: FoldedFact
   readonly tables: Map<string, DerivationTable>
 }
 
@@ -180,6 +190,7 @@ async function attestNow(session: LogSessionDerivationsAccess, domain: string, f
   const factId = computeFactId(fact)
   const tables = new Map<string, DerivationTable>()
   let result: readonly CommandOutcomeRecord[]
+  const folded: FoldedFact[] = []
   session.derivationUses.set(factId, { answers: used, tables })
   if (signal !== undefined) session.abortable.set(factId, signal)
   try {
@@ -191,6 +202,7 @@ async function attestNow(session: LogSessionDerivationsAccess, domain: string, f
       authorityPosition: position,
       authority: session.makeAuthorityOracle(),
       timeMs: at,
+      committed: one => { folded.push(one) },
     }])
   } finally {
     session.derivationUses.delete(factId)
@@ -199,8 +211,8 @@ async function attestNow(session: LogSessionDerivationsAccess, domain: string, f
   for (const [key, answer] of used) if (answer.basis !== 'executed') used.delete(key)
   // Claim ingestion may change a trusted answer. Only executed answers
   // are stable across admission of this very fact.
-  return { answers: used, ...(current && items !== null && tables.size === used.size && {
-    prepared: { factId, base: live, items, engine, result, tables, authorityVersion },
+  return { answers: used, ...(current && items !== null && folded[0] !== undefined && tables.size === used.size && {
+    prepared: { factId, base: live, items, engine, result, folded: folded[0], tables, authorityVersion },
   }) }
 }
 
@@ -350,7 +362,7 @@ export async function verifyForRelease(session: LogSessionDerivationsAccess, dom
       await session.withContent(() => table.verifyClaimed(policy === 'always' ? undefined : answer => sampled(seed, answer.keys.drvHash, policy.sample)))
     }
     if (!session.overturnedDomains.has(domain)) return true
-    await session.rebuildDomainEngineNow(domain)
+    await session.foldAnew(domain)
     session.overturnedDomains.delete(domain)
   }
 }

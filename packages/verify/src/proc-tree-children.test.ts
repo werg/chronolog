@@ -74,6 +74,14 @@ const LOOP = wasm(`(module
   (memory (export "memory") 1)
   (func (export "_start") (local $i i32) (loop $l (local.set $i (i32.add (local.get $i) (i32.const 1))) (br $l))))`)
 
+// Counts to 2,000,000, more than one step of a desktop's terminal may use, and exits with 5.
+const COUNT = wasm(`(module
+  (import "wasi_snapshot_preview1" "proc_exit" (func $exit (param i32)))
+  (memory (export "memory") 1)
+  (func (export "_start") (local $i i32)
+    (loop $l (br_if $l (i32.lt_u (local.tee $i (i32.add (local.get $i) (i32.const 1))) (i32.const 2000000))))
+    (call $exit (i32.const 5))))`)
+
 // Exits with ten times its PID plus its parent's, as `proc_ids` gives them.
 const WHO = wasm(`(module
   (import "wasi_ext" "proc_ids" (func $ids (param i32) (result i32)))
@@ -139,6 +147,7 @@ async function fixture(context: TestContext) {
     inline: await pkg('inline', HELLO, { build: false }),
     loop: await pkg('loop', LOOP),
     short: await pkg('short', LOOP, { maxFuel: 3 * QUANTUM }),
+    count: await pkg('count', COUNT),
     who: await pkg('who', WHO),
     whoin: await pkg('whoin', WHO, { build: false }),
     mid: await pkg('mid', parent('who', 'none')),
@@ -146,7 +155,7 @@ async function fixture(context: TestContext) {
   const descriptors: Record<string, string> = {}
   for (const [name, bytes] of Object.entries({
     hello: parent('hello', 'none'), inline: parent('inline', 'none'), loop: parent('loop', 'none'),
-    deaf: parent('loop', 'ignore'), short: parent('short', 'ignore'),
+    deaf: parent('loop', 'ignore'), count: parent('count', 'none'), short: parent('short', 'ignore'),
     who: parent('who', 'none'), mid: parent('mid', 'none'), whoin: parent('whoin', 'none'), many: MANY,
   })) {
     descriptors[name] = await putWasiProcV3Descriptor(app.cas, {
@@ -275,6 +284,35 @@ describe("a job's children are processes", () => {
     }
     expect(await row('shared.2')).toMatchObject({ status: 'killed', signal: 24 })
     expect(await row('shared')).toMatchObject({ status: 'killed', signal: 24 })
+    const final = await tree()
+    for (const mode of ['execute', 'trust'] as const) expect(await tree(await reopen(mode))).toEqual(final)
+  })
+
+  it('gives each step of a child what a step of its parent may use, where that renews, and no budget for its life', async context => {
+    const { tree, row, get, send, spawn, reopen } = await fixture(context)
+    const terminal = { maxFuel: 12_000_000, quantumFuel: 6_000_000 }
+    const stepped = async (pid: string, most: number) => {
+      for (let i = 0; i < most && (await row(pid))?.status === 'yielded'; i++) expect(await send('step', { pid })).toMatchObject({ outcome: 'accepted' })
+    }
+    expect(await spawn('build', 'count', terminal)).toMatchObject({ outcome: 'accepted' })
+    await stepped('build.2', 8)
+    expect(await row('build.2')).toMatchObject({ status: 'exited', exitCode: 5 })
+    expect(await row('build')).toMatchObject({ status: 'exited', exitCode: 5 })
+    const used = BigInt((await get('build.2')).fuelUsed as string)
+    expect(used).toBeGreaterThan(12_000_000n)
+    expect(BigInt((await get('build')).fuelUsed as string)).toBeGreaterThan(used)
+    // One that never ends goes on past that too, a step at a time, until Ctrl-C: its parent then goes on.
+    expect(await spawn('endless', 'deaf', { maxFuel: 2 * QUANTUM })).toMatchObject({ outcome: 'accepted' })
+    await stepped('endless.2', 4)
+    expect(await get('endless.2')).toMatchObject({ status: 'yielded', step: 5 })
+    expect(await send('signal', { pid: 'endless', signal: 'SIGINT', step: true })).toMatchObject({ outcome: 'accepted' })
+    expect(await row('endless')).toMatchObject({ status: 'exited', exitCode: 66 })
+    // The nearest refusal: its package's budget is for its life, over any number of steps, and is not its parent's.
+    expect(await spawn('limited', 'short', { maxFuel: 2 * QUANTUM })).toMatchObject({ outcome: 'accepted' })
+    expect(await get('limited')).toMatchObject({ reserved: '0' })
+    await stepped('limited.2', 5)
+    expect(await row('limited.2')).toMatchObject({ status: 'killed', signal: 24 })
+    expect(await row('limited')).toMatchObject({ status: 'exited', exitCode: 88 })
     const final = await tree()
     for (const mode of ['execute', 'trust'] as const) expect(await tree(await reopen(mode))).toEqual(final)
   })

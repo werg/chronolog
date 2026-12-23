@@ -5,7 +5,8 @@
  * (`createWasiRunLane`) when started as one: named `chronolog-reducer:run`, or given
  * `workerData: { lane: 'run' }` in Node.
  */
-import { serveReducerWorker, serveWasiRunWorker, type ReducerWorkerPort } from '@chronolog/materializer'
+import { serveReducerWorker, type ReducerWorkerPort } from '@chronolog/materializer/reducer-worker'
+import { serveWasiRunWorker } from '@chronolog/materializer/wasi-run-lane'
 
 /** The lane name a run-lane worker is started with. */
 export const RUN_LANE = 'run'

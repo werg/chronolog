@@ -1,6 +1,6 @@
 import { base64ToBytes, bytesToBase64, getOwn, utf8, perfCount } from '@chronolog/canonical'
 import { extractClaimAssertions } from '@chronolog/derivations'
-import { FoldInterruptedError, jetRunsOnWorkers, type ChronologJet, type ComputePriority, type ExecutionProfileId, type JetRegistry, type PendingStep, type SignedFact, type UsageVector } from '@chronolog/kernel'
+import { FoldInterruptedError, loadedTopic, jetRunsOnWorkers, type ChronologJet, type ComputePriority, type ExecutionProfileId, type JetRegistry, type PendingStep, type SignedFact, type UsageVector } from '@chronolog/kernel'
 import { canonicalJson, type JsonValue } from '@chronolog/protocol'
 import { casRef, computeCasHash, contentResourceHashes, parseCasRef, prefetchMerklePages, type CasNode, type CasPartition, type ContentAddressedStore } from '@chronolog/records'
 import { CONTINUATION_PROFILE, readContinuationDescriptor, type ContinuationDescriptor,
@@ -11,7 +11,6 @@ import { DeriveKeyMemo, deriveInputsRef, deriveRecord, type DeriveAnswer, type D
 import { MACHINE_PROFILE, readMachineDescriptor, type MachineDescriptor } from './machine-derivation.js'
 import type { MachineWorkingSet } from './machine-bridge.js'
 import { encodeMachineHotPages, parseMachineHotPages } from './machine-hot-pages.js'
-import { readWasiProcessDescriptor, WASI_PROCESS_PROFILE, type WasiProcessDescriptor } from './wasi-process-derivation.js'
 import {
   describeWasiProcV3Reads, fitsWasiProcV3Output, readWasiProcV3Descriptor, validateWasiProcV3Reads, wasiProcV3Packages,
   storedWasiProcV3Reads, WASI_PROC_V3_PROFILE, WASI_PROC_V3_READ_SET_LIMITS, type ProcTopicQueryFn, type WasiProcV3Descriptor,
@@ -398,7 +397,7 @@ export interface DerivationAttestation {
   readonly claimers: readonly string[]
 }
 
-export type DerivationDescriptor = MachineDescriptor | WasiProcessDescriptor | WasiProcV3Descriptor | ContinuationDescriptor
+export type DerivationDescriptor = MachineDescriptor | WasiProcV3Descriptor | ContinuationDescriptor
 
 /**
  * Whether `job` must run on this thread for its jet: `registry` would answer it with a live jet
@@ -426,11 +425,6 @@ function doesQueryLog(d: DerivationDescriptor): boolean {
 
 function descriptorLimits(d: DerivationDescriptor) {
   return { profile: d.profile, maxMemoryBytes: d.profile === MACHINE_PROFILE ? d.maxRamBytes : d.maxMemoryBytes, maxFuel: d.maxFuel }
-}
-
-function queryPrograms(view: DeriveView): string {
-  // Maps are rebuilt for each invocation. Key just the programs, never the (large) topic states.
-  return JSON.stringify([view.imports, view.topicBindings])
 }
 
 function claimKey(keys: DeriveKeys, readsRoot: string, outputRoot: string): string {
@@ -495,8 +489,8 @@ export class DerivationTable implements DeriveHost {
   readonly #continuationRunners = new Map<string, ContinuationRunner>()
   readonly #pendingContinuations = new Map<string, Promise<void>>()
   readonly #executedSteps = new Set<string>()
-  /** Query answers are valid for a topics snapshot and the programs answering its queries. */
-  readonly #validIn = new Map<string, WeakMap<object, string>>()
+  /** Query answers are valid for a topics snapshot and the programs answering its queries: the views' own objects, one set for each invocation. */
+  readonly #validIn = new Map<string, WeakMap<object, DeriveView>>()
   /** A newer view may displace a claim that already contributed to a provisional fold. */
   readonly #displaced = new Set<DerivationAnswer>()
   readonly #disproved = new Set<string>()
@@ -647,7 +641,7 @@ export class DerivationTable implements DeriveHost {
     const a = this.#answers.get(execKey)
     if (a === undefined || (a.basis === 'claimed' && !this.#hasCurrentClaimQuorum(a)) || this.#disprovedSince(a)) return undefined
     const view = typeof viewOrFactId === 'string' ? undefined : viewOrFactId
-    if (doesQueryLog(d) && (view === undefined || this.#validIn.get(execKey)?.get(view.topics) !== queryPrograms(view))) return undefined
+    if (doesQueryLog(d) && (view === undefined || !this.#isValidIn(execKey, view))) return undefined
     // A read set not made yet: `resolve` makes it
     const reads = request.reads === true ? this.#readSets.get(a) : null
     if (reads === undefined) return undefined
@@ -705,7 +699,6 @@ export class DerivationTable implements DeriveHost {
       }
       if (raw.profile === CONTINUATION_PROFILE) d = await readContinuationDescriptor(this.#options.cas, fn, 'public')
       else if (raw.profile === WASI_PROC_V3_PROFILE) d = await readWasiProcV3Descriptor(this.#options.cas, fn, readPart)
-      else if (raw.profile === WASI_PROCESS_PROFILE) d = await readWasiProcessDescriptor(this.#options.cas, fn, readPart)
       else d = await readMachineDescriptor(this.#options.cas, fn, readPart)
       this.#descriptors.set(fn, d)
     }
@@ -790,13 +783,12 @@ export class DerivationTable implements DeriveHost {
       }
       if (!doesQueryLog(d)) return
       if (view === undefined) throw new Error('DERIVE_VIEW_REQUIRED')
-      const programs = queryPrograms(view)
-      if (this.#validIn.get(keys.execKey)?.get(view.topics) === programs) return
+      if (this.#isValidIn(keys.execKey, view)) return
       const valid = await this.#valid(d, request, known.reads, view, run)
       // A concurrent fold may have installed another answer while the query was running.
       if (this.#answers.get(keys.execKey) !== known) continue
       if (valid) {
-        this.#validIn.get(keys.execKey)!.set(view.topics, programs)
+        this.#validIn.get(keys.execKey)!.set(view.topics, view)
         return
       }
       // What it queried answers differently here: it is another run
@@ -1575,8 +1567,13 @@ export class DerivationTable implements DeriveHost {
     const previous = this.#answers.get(a.keys.execKey)
     if (previous?.basis === 'claimed' && previous.view !== undefined) this.#displaced.add(previous)
     this.#answers.set(a.keys.execKey, a)
-    if (a.view !== undefined) this.#validIn.set(a.keys.execKey, new WeakMap([[a.view.topics, queryPrograms(a.view)]]))
+    if (a.view !== undefined) this.#validIn.set(a.keys.execKey, new WeakMap([[a.view.topics, a.view]]))
     this.#options.onAnswer?.(a)
+  }
+
+  #isValidIn(execKey: string, view: DeriveView): boolean {
+    const seen = this.#validIn.get(execKey)?.get(view.topics)
+    return seen !== undefined && seen.topicBindings === view.topicBindings && seen.imports === view.imports
   }
 
   /**
@@ -1616,7 +1613,7 @@ export class DerivationTable implements DeriveHost {
     const log = d.queriesLog === true ? view : undefined
     if (d.queriesLog === true && log === undefined) throw new Error('DERIVE_VIEW_REQUIRED')
     return this.#options.sandbox.invoke({
-      contentReads: { declared: contentResourceHashes([state, payload, d.emulator, d.host.module, d.host.imports, ...(log === undefined ? [] : [log.topics as JsonValue, log.imports as JsonValue])]) },
+      contentReads: { declared: contentResourceHashes([state, payload, d.emulator, d.host.module, d.host.imports, ...(log === undefined ? [] : [log.imports as JsonValue])]) },
       imports: { ...log?.imports, ...d.host.imports, [HOST_SPECIFIER]: d.host.module },
       ...(log?.topicBindings === undefined ? {} : { topicBindings: log.topicBindings }),
       builtins: DEFAULT_RUNTIME_MANIFEST.builtins,
@@ -1629,9 +1626,6 @@ export class DerivationTable implements DeriveHost {
       state,
       payload,
       topics: log?.topics ?? {},
-      executionState: null,
-      // The view is already what the asking reducer may read (its domain's readable topics)
-      publicOnly: log === undefined && partition === 'public',
       cas: this.#options.cas,
       casPartition: partition,
       readOnly: method === 'query',
@@ -1805,7 +1799,7 @@ export class DerivationTable implements DeriveHost {
         }
         throw new FoldInterruptedError({ reason: 'host-fault', detail: 'PRIVATE_CONTENT_UNAVAILABLE' })
       }
-      const topicState: JsonValue = Object.hasOwn(view.topics, topicName) ? view.topics[topicName]! : null
+      const topicState = Object.hasOwn(view.topics, topicName) ? await loadedTopic(view.topics, topicName) as JsonValue : null
       const binding = getOwn(view.topicBindings, topicName)
       if (binding === undefined) return { value: topicState }
       const res = await this.#options.sandbox.invoke({
@@ -1820,8 +1814,6 @@ export class DerivationTable implements DeriveHost {
         state: topicState,
         payload: query,
         topics: view.topics,
-        executionState: null,
-        publicOnly: partition === 'public',
         ...(binding.config !== undefined ? { config: binding.config } : {}),
         cas: this.#options.cas,
         casPartition: partition,
@@ -1845,7 +1837,6 @@ export class DerivationTable implements DeriveHost {
    */
   async #valid(d: DerivationDescriptor, request: DeriveRequest, reads: JsonValue, view?: DeriveView, run?: DeriveScheduling): Promise<boolean> {
     if (d.profile === CONTINUATION_PROFILE) return false
-    if (d.profile === WASI_PROCESS_PROFILE) return canonicalJson(reads, READ_SET_LIMITS) === canonicalJson({ context: request.context }, READ_SET_LIMITS)
     if (d.profile === WASI_PROC_V3_PROFILE) {
       if (isWasiQuantum(request.inputs)) {
         const mounted = wasiDriveRoot(request.context) !== null
@@ -1947,12 +1938,6 @@ export class DerivationTable implements DeriveHost {
       const log = (res.reads as { log?: unknown } | undefined)?.log
       const observed = 'observed' in res && Array.isArray(log) && log.length === 0 ? res.observed : undefined
       return { output: res.output, reads: storedWasiProcV3Reads(reads as JsonValue, request.context), observed, ...('workingSet' in res && res.workingSet !== undefined ? { workingSets: [res.workingSet] } : {}) }
-    }
-    if (d.profile === WASI_PROCESS_PROFILE) {
-      const res = await this.#runJob({ kind: 'wasi-process', descriptor: d, input: request.inputs, partition: this.#options.partition ?? 'public' }, undefined, run)
-      const usage = (res.output as { usage?: UsageVector } | null)?.usage
-      if (usage !== undefined && typeof usage === 'object') this.#options.onUsage?.(usage)
-      return { output: res.output, reads: { context: request.context } }
     }
     await this.#prefetchPages(this.#keys(request, d), contentResourceHashes([request.inputs, request.context]))
     let workingSets: readonly MachineWorkingSet[] = []

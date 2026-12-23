@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest'
 import {
-  BuiltinRuntime, createWasiCasRunner, createWasiProcessRunner, evaluateDerivation, verifyPageSequenceProof, verifyWasiProcessProof,
-  verifyWasiProcessReceipt, type PageSequenceProgram, type WasiProcessProof,
+  BuiltinRuntime, createWasiCasRunner, evaluateDerivation, verifyWasiProcessProof,
+  verifyWasiProcessReceipt, type WasiProcessProof,
 } from '@chronolog/materializer'
 import { cachedPinnedWasm, callPinnedWasm, compilePinnedWasm, compilePinnedWasmAsync, type PinnedWasm } from '@chronolog/materializer/pinned-wasm'
 import { createWorkerReducerHost } from '@chronolog/materializer/reducer-host'
@@ -49,7 +49,7 @@ describe('unknown option keys are refused: OPTION_UNKNOWN', () => {
     expect(() => buildLogGenesis({ creator }, loose({ issuer: 'x' }))).toThrow(unknown('issuer', 'buildLogGenesis info'))
     // Known keys holding undefined are no mistake (a JavaScript caller's; the types say leave them out)
     expect(buildLogGenesis(loose({ creator, finality: undefined, domains: [{ ...domain, privacy: undefined, finality: undefined }] })).genesis.v).toBe(2)
-    await expect(createLog(service, loose({ creator, retain: undefined }))).resolves.toMatchObject({ v: 2 })
+    await expect(createLog(service, loose({ creator, ingressRateLimit: undefined }))).resolves.toMatchObject({ v: 2 })
   })
 
   it('LogSession, its modules, fork and openBranch', async () => {
@@ -148,7 +148,6 @@ describe('unknown option keys are refused: OPTION_UNKNOWN', () => {
   it('derivations, the WASI runners, pinned programs and the proof verifiers', async () => {
     const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
     await expect(evaluateDerivation(loose({ drvRefOrHash: 'ab'.repeat(32), cas, memoize: false }))).rejects.toThrow(unknown('memoize', 'evaluateDerivation'))
-    expect(() => createWasiProcessRunner(loose({ validate: () => {} }))).toThrow(unknown('validate', 'createWasiProcessRunner'))
     expect(() => createWasiCasRunner(loose({ modules: {} }))).toThrow(unknown('modules', 'createWasiCasRunner'))
     // A misspelt `forbidFloats` would have compiled, and cached, a program that may use floats
     const pinned = { memoryMaxBytes: 65536, exports: ['f'], forbidFloat: true }
@@ -157,10 +156,6 @@ describe('unknown option keys are refused: OPTION_UNKNOWN', () => {
     expect(() => cachedPinnedWasm('ref', loose(pinned))).toThrow(unknown('forbidFloat', 'cachedPinnedWasm'))
     expect(() => callPinnedWasm(loose<PinnedWasm>({ exports: ['f'] }), 'f', new Uint8Array(), loose({ kind: 'hook', maxInstructions: 1, result: 'i32', fuel: 1 }))).toThrow(unknown('fuel', 'callPinnedWasm'))
     expect(cachedPinnedWasm('ref', loose({ memoryMaxBytes: 65536, exports: ['f'], forbidFloats: undefined }))).toBeUndefined()
-    const bundle = { projection: { receipt: new Uint8Array(), journal: new Uint8Array() }, authentication: [] }
-    const requirement = { source: 'ab'.repeat(32), label: 'public', program: loose<PageSequenceProgram>({}) }
-    await expect(verifyPageSequenceProof(bundle, loose({ ...requirement, coverage: [] }))).rejects.toThrow(unknown('coverage', 'verifyPageSequenceProof requirement'))
-    await expect(verifyPageSequenceProof(bundle, requirement, loose({ verifierWasm: new Uint8Array() }))).rejects.toThrow(unknown('verifierWasm', 'verifyPageSequenceProof'))
     const proof = loose<WasiProcessProof>({})
     await expect(verifyWasiProcessProof(cas, proof, loose({ trustedJets: new Set() }))).rejects.toThrow(unknown('trustedJets', 'verifyWasiProcessProof'))
     // A misspelt expectation would have checked nothing

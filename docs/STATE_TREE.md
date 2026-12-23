@@ -1,6 +1,6 @@
 # One state tree for every domain
 
-Status: 2026-12-23. The tree is built and tested as a library of its own; nothing uses it yet, and storage (§3) and checkpoints (§4) are design. It is the first step of
+Status: 2026-12-23. The state of every domain is such a tree: its root is what checkpoints name, and its parts are what devices store and load (§3, §4). The exports in §5 are design. It is the first step of
 [What one log can believe about another](PROVEN_LOGS.md), and useful without the rest: smaller checkpoints,
 pages that open by loading only what they show, and short paths to single values. The layout is the joint
 recommendation of this design and the study of fast proofs in chronolog-ledger.
@@ -44,9 +44,24 @@ Its depth follows from its length. Appending touches only the right edge.
 canonical CBOR. A number that is no whole number, or too large for one, is a CBOR double of eight bytes, so nobody has to print numbers alike. There is no size limit below which an object stays whole: one rule, and a path
 to one member shows no other. A string or byte value over 4 KB is a list of 4 KB pieces.
 
-**`history`** is a list too, with one item for each batch that had facts: the root of its entries, as in the header, and the root of a list
-of outcomes in the same order. An outcome is a small map: accepted or why not, author, topic, command, input. So one field can be shown
-without the others. A list finds an entry by number, so whoever shows an outcome must know its place.
+**`history`** is a list with one item for each entry that folded, in the order of the fold, those included that the program refused. Not in it: what the signers refused as
+late, what a guest's limit refused, what was withdrawn, and any further sealing of an entry that is there already. A device may never have received those, so two honest
+ones would have two roots.
+
+- An item is a small map: the entry's id, who signed it, and the outcome of each part: topic, command, input, and the answer or why it was refused. So one field can be shown
+  without the others. A list finds an item by its number, so whoever shows an outcome must know its place.
+- Whoever goes on with the list needs only its right edge, one digest a level. The state holds that beside the list's root, 100 to 300 bytes, and not the items. Payer and payee
+  keep the path of their own entry; whoever has the entries can make any path.
+- A path stays good under later closed roots only in a domain without `withdraw`. A path from an early root is good for that root alone, because an entry with an earlier date
+  moves all items behind it.
+
+**The topics of a [batch program](BATCH_PROGRAMS.md)** stand under a member of their own, `tree`, each by the root of its own tree. The others stand under `topic`, and no topic
+under both. What a program failed to put into a topic stands under `waiting`, by topic, in the order of the log; a topic for which nothing waits is not there.
+
+- The digest of the member `tree` is the root of a tree that has these topics and nothing else. So a path through all topics of a program needs nothing of the rest of the domain.
+- Nobody but the program's module looks into such a topic. Only the module knows which content its rows name; a value that looks like the name of content is none by itself.
+- What waits is part of the state: two domains that differ in nothing else have two roots.
+- When a topic goes over from one kind of program to the other, one step takes it out of the one member and puts it into the other.
 
 **The authority state** is a tree of the same kind. Its registers map onto maps and lists with two small changes, and the
 kernel adds maps with what each key holds and where, so that a permission is a few short paths. See
@@ -204,39 +219,45 @@ SHA-256 needs two steps for 64 bytes, because of its padding:
 
 ## 3. Storage
 
-A part of the tree makes one **page** in the content store, with small values inside it. A part goes into the page above it until that would pass
-about 16 KB; then the largest parts get pages of their own. This follows from the content alone, and does not change the root. A page has
-the *keys* of its entries, not only their hashes, or nobody could make the state from it again. A page's address is the digest of its own top node. So the tree that proves is also the tree that syncs: two
-versions share every page that did not change, and two devices compare roots and descend where they differ.
+A state lies in the content store in **parts** of a few KB, and a device loads those it looks into. A part is one piece of the tree, written out down to where the next
+parts begin. It has the *keys* of its entries, not only their hashes, or nobody could make the state from it again. `rust/core/tree/src/nodes.rs` has the form.
 
-- A store checks a page by hashing its nodes again. This is a new kind of address (`cas:tree1-…`), because it is not
-  the hash of the page's bytes.
-- In a private domain each page is encrypted by itself, under a name that only readers can compute. The host
-  cannot check it. The reader does, after decrypting. The host sees which pages are read, and their sizes.
-- **The host must still know which pages are in use**, or it would delete live ones or keep them all: it cannot read the links
-  between encrypted pages. So each checkpoint brings a list of its pages' names *in the clear*: what is new and what
-  fell away since the last one, and every so often the whole list. The list says no more than the host sees anyway. Readers
-  check it too: a page that the tree needs and the list lacks makes the checkpoint invalid.
-- **Pages travel in bundles.** Object stores charge by request, so the pages that one checkpoint changes are written as one
-  object with an index, and read by range (today one write makes 10 to 17 objects, §7). A bundle is deleted when none of its pages is in use, and one that is mostly
-  dead is written again. §7 has the numbers.
+- **Where it is cut follows from the content.** From below, a piece of at most 4,096 bytes becomes a part where the next piece above has more; then the same again with
+  links in its place. Level and size are counted within one map or list: whatever stands in an entry or an item is of level 0 there. In any map, a value of more than 1,024 bytes
+  that itself holds a map or a list is a part of its own, so a device finds the names of all topics close together, without having loaded the large ones. A link tells
+  the level and size of what lies behind it, and in the level's bit 0x80 whether a map or a list stands there. So the cut can be found again without loading any further.
+  It looks only at the content and never at where it stands, so the same content has the same parts everywhere. A reader refuses a part that is cut in any other way:
+  everybody loads the same parts, whoever served them. **No root depends on the cut.**
+- **A part has two names.** The tree calls it by its digest, and the store by the SHA-256 of its bytes, like any content. `state-node.ts` keeps the store's names of the
+  parts below beside the bytes. So the service follows them as links of content, and knows what is still needed. Two versions of a state share every part that did not change.
+- **A part also leads to the content that its own values name,** such as a file: to all of it and to nothing else, or it is a wrong part. So whoever keeps a state's top part keeps
+  what the state needs, and no list of it stands anywhere else. A reference is a text, or an object with at most 16 plain fields and 1,024 characters in them. Such an object is
+  never cut in two. When content is withdrawn, the parts that lead to it go from the service with it, and the rest of the state waits for the next one.
+- **Who checks:** the store, that the bytes are those of the name asked for. The reader, that the digests made from them lead to the one above. A part that fails is
+  fetched once more from elsewhere. It is a bad copy, and never says anything about an entry.
+- **In a private domain** each part is sealed by itself, under a key that follows from the group's key, the part's digest and where its content lies. Content that a program wrote
+  there lies at the service as a sealed copy, and only inside the part it says which copy belongs to which name. The host sees how many parts and copies there are, how large
+  they are, which one names which, and which are read. A state is written under the group's key of its time. After a new key all of it is written once more, and until a
+  device holds that key or has loaded all of the state, it goes on under the key before and signs no root.
+  With 200 small topics that is 50 KB in 20 parts, with 100,000 it is 25 MB in 8,578 parts and 5.5 to 6.7 s of work (Node on dgx, two cores). That's nothing for a page. In a public
+  domain, a ledger's for instance, it never happens: its parts are under no key.
+- **On a device** the parts lie under `state-parts/`, apart from what a session reads when it opens. A part is written before the record that names its state. When as much was written as the
+  states still named take up, what nobody names goes.
+
+**A device starts from a state of its own fold.** It keeps one every 64 settled entries, at least 32 of them back, with what became of each entry before it. Opened again, it reads the
+entries that follow. What lies before stays in its store, and is read when somebody asks for the past. Opening costs the same with 20 and with 800 entries (docs/PERFORMANCE.md).
 
 ## 4. Checkpoints
 
-Checkpoints v3 and v4 go in the same commit that brings this form, with their readers. A log has the tree from its first fact.
+A checkpoint is a header with the root of a domain's state at its final cut, signed by whoever may vouch for it, and the parts under that root. A log has the tree from its first entry.
 
-| | Today (v4) | Then |
-|---|---|---|
-| Root | SHA-256 of the header, with all small topics inside | Root of the tree, in a signed header |
-| Who signs | Any one owner or admin | The domain's finality signers; where these cannot read, an owner's or admin's device beside them |
-| Public domain | Topics of 8 KB and more are one node each | Pages |
-| Private domain | One encrypted block, read whole | Encrypted pages, read as needed |
-| Next checkpoint | Every changed topic whole; a private one whole | Changed pages only |
-| One value | Load the topic | A path |
-
-- The default stays: a device starts from a checkpoint and does not replay history.
-- Programs and files a domain needs travel beside the tree, as now. So does what a device needs to go on
-  with the signers' statements: it can differ between devices, so it must not be in the root.
+- **A device starts from the root alone.** It loads the names of the topics and the rows for judging the next entry, then the topics somebody looks at. It does not replay history.
+- **The first parts travel with the header**, up to 96 KB: those that the page's first queries read, in that order (`firstQueries`), then from the top down. They are a hint. A useless one costs
+  a new device another request, and changes nothing it shows.
+- **The next checkpoint** uploads the parts that are new.
+- **Nothing under a root changes by time alone.** The same entries give the same root, however late somebody makes it. What has to grow old, such as the statement that a quiet log is
+  still up to date, stands in the signed header and not under the root.
+- Beside the root the header has what a device needs to go on with the signers' statements (docs/FINALITY.md). It can differ between two devices, so it is not under the root.
 
 ## 5. What a page author or an agent notices
 
@@ -573,16 +594,22 @@ Nothing is below a plain value, a record or a long text. Whatever would have to 
 members in the order of their places from left to right, or the items by number, each with all that is in it, up to the first difference. So the answer needs all of the place open, or, for "no", what was looked at until then; that may show other entries
 (`Neighbour`). A long text is compared by its count and digest. A record is no value, not even the byte string with the same bytes.
 
-**An edit** is a set of changes, made all at once, whose order says nothing. Each has a path and sets a state in CBOR there, sets a record, or takes away what is there. It is refused (`Edit`) if:
+**An edit** is a set of changes, made all at once, whose order says nothing. Each has a path and sets a state in CBOR there, sets a record, puts in a state of its own by its root (`Known`), or takes away what is there. It is refused (`Edit`) if:
 
 - a step is no step, or a path has more than 256;
 - one path is another's, or its beginning;
 - something is taken away at the empty path;
+- a state is put in by its root at the empty path or as an item of a list, or it is said to be private and goes into a public state, or the reverse;
 - without its last step, a path does not lead to a map or a list in the *old* state;
 - in a list, a last step is no whole number from 0 up. With `c` items before: if any are taken away, they must be exactly the last ones, `f` to `c − 1`, and none may be set from `f` on; if none are, those set from `c` on must be `c`, `c + 1` and so on without a gap;
 - a map or list would have more than 2^53 − 1 entries.
 
 The first two make no sense in any state. They are refused before anything is looked at, also by `covered` and by the function that makes keys (both below).
+**A state of its own, by its root.** Somebody can keep one part of a state by itself, a topic of a domain for example, and put only its new root into the whole. The root of the whole is then the same as if all of that part
+had been set there, and one path leads from it through both. Whoever puts it in has nothing of what is inside: every look and every edit there is `Missing`, never "nothing". In a private state the part has to be a private state with the keys
+of the place where it stands (`keysAt`), one pair for each state key, and no root made straight from the state key. The place needs its new secret like every other one that is set, and no inside.
+The tree cannot check any of this. A root is 32 bytes that say nothing about themselves, so it has to come from whoever made the part, or from somebody who made it again; and a part that lies deeper than 256 steps in the whole cannot be read there.
+
 Taking away a key that a map does not have changes nothing. A set that would lie deeper than 256 steps is `Value`. No changes at all give the same state: nothing is looked at, so no key is refused either.
 
 **Keys.** An edit of a private state takes either the *state keys*, or the *keys of the edit*. It writes as §8.6 says. An edit of a public state takes none, and is refused with any.
@@ -662,3 +689,38 @@ while the map had, before, more entries than those that were asked for and are t
 
 A judge gives a verdict on a step only by `Edit` and `Value`, and only with a witness that was taken and keys that somebody answers for (§8.8). After any error the state is as it was.
 If several errors apply to one call, which of them comes is not fixed. **So the verdict is only "refused"**: nobody may record or sign which error it was, or two honest judges would differ.
+
+## 9. A path for somebody without the log
+
+`checkPath` in `@chronolog/state-tree/path-check` says what a log has at a path. It needs neither the log nor storage nor a connection, so a Worker, a program and
+another log can all use it. (In workerd install `tree-check.wasm` and the ML-DSA module first.)
+
+**Whoever asks brings:** the log's first signers, from its genesis, the domain and the path. **Whoever answers brings:**
+
+- *The log's steps,* each with the entries that made it: the ask and the words to it. The function takes them by the same rule as the log (`askSigners`, `saySigners`), so in the end it knows who signs now.
+- *Votes* under the last step, each with only its parts `under` and `root` ([The format of an entry, §11](ENTRY_FORMAT.md)). Who counts is on the domain's list `roots:<domain>`, or on `roots` where it has none of its own.
+- *The path's proof* against the root that the votes agree on (§8.7).
+
+In a domain that a committee orders in batches it is the same: its members sign such votes too, and the cut is the date of a batch. They may leave some out, so the cut can be older than the last batch.
+
+**The answer never comes alone.** With what stands at the path, or that nothing does, comes:
+
+| | |
+|---|---|
+| `signedBy` | Whose word it is: the keys, what they count for together, how much it takes, and how much there is |
+| `asOf` | The state has everything dated up to `throughMs`, by the rights as of `authorityMs` |
+| `step` | The step of the log that names these signers |
+| `signers` | Where the next check can start, so that a long chain is walked once |
+
+**The steps alone:** `walkSteps(from, steps)` gives who signs after them, for whoever has no path yet, such as a new device. `checkPath` calls the same function. Before anybody believes that list, enough
+of its signers have to have signed a root under its step.
+
+**What it doesn't show:**
+
+- **That it is true.** Enough signers said so. If a log has a single one, it is one key's word. So a text about it says "signed by 1 of 1", never "proven".
+- **That it is still so.** Something later may have changed it, and whoever answers can keep a later step quiet.
+- **Whoever asks for the first time can be led to an old end of the chain** by a thief with enough *old* keys, of devices that were removed since. Whoever has asked before hands in the step and the time they
+  saw then (`seen`): what doesn't go through that step, or is older, is refused.
+
+**What the function takes on trust is only a hint.** Whether an admitted key is a device or a keyring, and whether a key was removed before, only the log knows. A wrong hint gives other lists, so another step, and no
+vote stands under that. Enough signers of exactly this list signed a root under this step, and honest ones do that only under one that their log has taken.

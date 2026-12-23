@@ -136,10 +136,15 @@ describe('@chronolog/kernel fold upgrades, fuel hooks, forks, Negentropy', () =>
       },
       alice.seed,
     )
-    const before = engine.computeStateRoot()
+    const before = engine.exportState()
     const crossed = await engine.fold([{ fact: crossFact, authority: oracle, authorityPosition: 3, timeMs: 500 }])
     expect(crossed.map(o => o.reason)).toEqual(['ATOMIC_FACT_ROLLED_BACK', 'UNKNOWN_TOPIC_IN_DOMAIN:ledger'])
-    expect(engine.computeStateRoot()).toBe(before)
+    expect(engine.exportState()).toEqual(before)
+  })
+
+  it('refuses a program whose hash is none, before anything names it', () => {
+    const engine = new DomainFoldEngine({ domain: 'app', label: 'public', topics: ['notes'], logId: LOG_ID })
+    for (const hash of ['notes/v1', 'n'.repeat(64), 'A'.repeat(64), 'a'.repeat(63)]) expect(() => { engine.registerProgram({ hash, reduce: state => ({ state }) }) }, hash).toThrow('PROGRAM_HASH_INVALID')
   })
 
   it('reconciles sets with content-intrinsic Negentropy (converging with hidden authorTime=0)', () => {

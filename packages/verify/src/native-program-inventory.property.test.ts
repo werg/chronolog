@@ -1,5 +1,5 @@
 import binaryen from 'binaryen'
-import fc from 'fast-check'
+import * as fc from 'fast-check'
 import { expect, it } from 'vitest'
 import { bytesToHex, sha256Sync } from '@chronolog/canonical'
 import { compilePinnedNativeWasmContinuation } from '../../../tools/prototypes/compile-native-wasm-continuation.js'
@@ -24,8 +24,8 @@ function prepare(values: readonly number[]) {
   })
 }
 
-it('independently reconstructed control and original aliases select the real engine state', () => {
-  fc.assert(fc.property(fc.array(fc.integer(), { minLength: 1, maxLength: 10 }), values => {
+it('independently reconstructed control and original aliases select the real engine state', async () => {
+  await fc.assert(fc.asyncProperty(fc.array(fc.integer(), { minLength: 1, maxLength: 10 }), async values => {
     const { bytes, inventory, ...manifest } = prepare(values)
     const inspected = validateNativeContinuationInventory(JSON.parse(JSON.stringify(manifest)), bytes)
     expect(inspected).toEqual(inventory)
@@ -62,10 +62,10 @@ it('independently reconstructed control and original aliases select the real eng
   }), { numRuns: 12, seed: 270_419 })
 })
 
-it('never accepts lost, duplicated or misassigned state in decoded manifests', () => {
+it('never accepts lost, duplicated or misassigned state in decoded manifests', async () => {
   const { bytes, ...manifest } = prepare([1, 2, 3, 4])
-  fc.assert(fc.property(fc.integer({ min: 0, max: manifest.globals.length - 1 }), fc.integer({ min: 0, max: 3 }),
-    (slot, role) => {
+  await fc.assert(fc.asyncProperty(fc.integer({ min: 0, max: manifest.globals.length - 1 }), fc.integer({ min: 0, max: 3 }),
+    async (slot, role) => {
       const other = (slot + 1) % manifest.globals.length
       const globals = [...manifest.globals]
       globals[slot] = globals[other]!

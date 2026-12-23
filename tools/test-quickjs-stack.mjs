@@ -107,6 +107,7 @@ const w :Workerd.Worker = (
   let stderr = ''
   child.stderr.on('data', d => { stderr += d })
   try {
+    /** @type {string | null} */
     let text = null
     for (let i = 0; i < 100 && text === null; i++) {
       try { text = await (await fetch(`http://127.0.0.1:${port}/`, { signal: AbortSignal.timeout(120_000) })).text() } catch (e) { console.error('workerd fetch', i, String(e.cause ?? e)); await new Promise(r => setTimeout(r, 200)) }

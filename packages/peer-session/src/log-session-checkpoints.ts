@@ -1,25 +1,29 @@
 import { domainLabel } from './domain-records.js'
-import { bytesToHex, perfTimeAsync, principalOf, sha256Sync, setOwn, type PrincipalId } from '@chronolog/canonical'
+import { bytesToHex, perfTimeAsync, principalOf, type PrincipalId } from '@chronolog/canonical'
 import { verifyCheckpointClaim } from './log-signatures.js'
 import { validAnchorHeads, validSettledTail, type AnchorChainHead, type DomainDecisions } from './log-anchors.js'
-import type { CheckpointTopicPage, GuestQuotaCarried, LogCheckpointBase, LogCheckpointHeader } from './log-session-checkpoint-format.js'
-import { encodeKernelCbor, TopicPage, type DomainFoldEngine, type SignedFact } from '@chronolog/kernel'
-import { contentResourceHashes, decodeCasNode, sealedContentIds } from '@chronolog/records'
+import type { FirstQuery, FirstReads, LogBase, LogCheckpointBase, LogCheckpointHeader } from './log-session-checkpoint-format.js'
+import type { DomainFoldEngine, SignedFact } from '@chronolog/kernel'
+import type { StateRef } from './domain-tree.js'
+import { type LogRows, NO_LOG_ROWS } from './log-rows.js'
+import type { DomainStates } from './log-session-states.js'
+import { decodeStateNode } from '@chronolog/materializer'
+import { contentResourceHashes, decodeCasNode, encodeCasNode, hashCasNode } from '@chronolog/records'
 import { factsNamedIn, AUTHORITY_DOMAIN, AuthorityRegisters, capable, type BindRegister } from './datalog-authority.js'
 import { authorityGenesisOf, metadataHiddenAt } from './log-session-genesis.js'
 import { PAGE } from '@chronolog/authority'
 import type { LogAuthorityView } from './log-authority-view.js'
 import { bindingDerivations, type ModulePrograms } from './log-programs.js'
-import type { LogSessionStore } from './log-session-store.js'
-import type { BootCheckpoint, DomainRecord, DomainLogGenesis, TransferredCasNode } from './log-session-types.js'
+import { loadAfter, type LogSessionStore } from './log-session-store.js'
+import type { BootCheckpoint, DomainRecord, DomainLogGenesis } from './log-session-types.js'
 import {
-  CHECKPOINT_TOPIC_PAGE_INLINE_BYTES,
+  FIRST_PARTS_BYTES,
+  PROGRAMS_BYTES,
   LOG_CHECKPOINT_FORMAT,
   type LogCheckpointBundle,
   checkpointPosition,
   checkpointBaseRecord,
   checkpointStateRoot,
-  checkpointTopicPageHash,
   decodeCheckpointBundle,
 } from './log-session-checkpoint-format.js'
 import type { LogSession } from './log-session.js'
@@ -27,7 +31,7 @@ import { validCheckpointSequence, type CheckpointSequence } from './log-session-
 
 export interface LogSessionCheckpointsAccess {
   readonly prunedBehind: Set<string>
-  readonly checkpointBases: Map<string, LogCheckpointBase>
+  readonly checkpointBases: Map<string, LogBase>
   readonly serviceCursors: Map<string, string>
   readonly settledHistory: Map<string, readonly { readonly factId: string }[]>
   finality: LogSession['finality']
@@ -45,11 +49,11 @@ export interface LogSessionCheckpointsAccess {
   readonly logId: LogSession['logId']
   readonly modulePrograms: ModulePrograms | null
   readonly host: LogSession['host']
-  fetchContent: LogSession['fetchContent']
+  readonly states: DomainStates
   logGenesis(): Promise<DomainLogGenesis>
   readonly store: LogSessionStore | null
-  /** The counted guest facts of `domain` at or before `throughMs` whose window reaches past it. */
-  guestQuotaCarry(domain: string, throughMs: number): readonly GuestQuotaCarried[]
+  /** What the log goes by once the first `count` settled facts of `domain` since its base are folded. */
+  logRows(domain: string, count: number): LogRows
   /** The chain heads a checkpoint of `domain` through `throughMs` names (`anchorHeadsAt`). */
   anchorHeads(domain: string, throughMs: number): readonly AnchorChainHead[]
   /** The facts a checkpoint naming `heads` settles past them (`LogCheckpointHeader.settled`): undefined for none to name, null past the bound. */
@@ -63,23 +67,48 @@ export interface LogSessionCheckpointsAccess {
   /** Start them again at a later checkpoint's heads, the chains held already included (a rebase). */
   restartChains(domain: string, heads: readonly AnchorChainHead[] | undefined): void
   /** Start the domain's heights at a checkpoint's position on the `settled-sequence` lane. */
-  startLane(domain: string, sequence: CheckpointSequence | undefined): void
-  /** `LogCheckpointHeader.sequence` at `throughMs`: undefined for a domain never on the lane, null past the bound. */
-  checkpointSequence(domain: string, throughMs: number): CheckpointSequence | null | undefined
+  startLane(domain: string, base: LogBase): void
+  /** `LogCheckpointHeader.sequence` at `throughMs`: undefined for a domain never on the lane. */
+  checkpointSequence(domain: string, throughMs: number): CheckpointSequence | undefined
   /** Whether the authority states a domain was ever on the lane. */
   onSequenceLane(domain: string): boolean
+  /** Stand on this device's own base for `domain` no more (`OwnBase`): another took its place. */
+  leaveOwnBase(domain: string): void
+  /** The published checkpoint `domain` starts from, whatever own base lies on it. */
+  publishedBase(domain: string): LogBase | undefined
   /** Keep a checked checkpoint as a starting point for reads of the past. */
   keepPastCheckpoint(base: LogCheckpointBase): void
   /** Drop the folds of `domain`, one going on included (a device writes while it installs), and the copies reads of the past kept of it. */
   forgetFolds(domain: string): void
   /** Check an installed authority base against the authority history, in the background (`LogSession`). */
   checkAuthorityBase(): void
+  /** Runs a page's first queries on a state as a new device does (`LogSession`). */
+  askFirst(domain: string, ref: StateRef, atMs: number, queries: readonly FirstQuery[]): Promise<FirstReads>
   /** Load the authority's history where it starts here after `fromMs` or after a domain (`LogSession`). */
   coverAuthority(fromMs: number): Promise<void>
+  /** Settles once the authority's pulls under way have ended. */
+  authorityPulled(): Promise<void>
 }
 
-/** Export the final fold and referenced content at the domain's final cut (the authority's at `atMostMs`, when that is earlier). */
-export async function exportCheckpoint(session: LogSessionCheckpointsAccess, domain: string, atMostMs = Number.POSITIVE_INFINITY): Promise<LogCheckpointBundle | null> {
+/** What a header says of a domain's log at the cut `throughMs`, beside the state; null where a device could not go on from there. */
+export function standingAt(session: Pick<LogSessionCheckpointsAccess, 'checkpointSequence' | 'anchorHeads' | 'settledTail'>, domain: string, throughMs: number) {
+  const sequence = session.checkpointSequence(domain, throughMs), heads = session.anchorHeads(domain, throughMs)
+  // More facts than a header names may still be listed past its heads: a later cut will do
+  const settled = session.settledTail(domain, throughMs, heads)
+  if (settled === null) return null
+  return { heads, settled, sequence, position: checkpointPosition({ throughMs, ...(sequence !== undefined ? { sequence } : {}) }) }
+}
+
+/** The header of a domain's `state` at a cut. */
+export function stateHeader(session: Pick<LogSessionCheckpointsAccess, 'logId' | 'authorityView'>, domain: string, throughMs: number, { heads, settled, sequence }: NonNullable<ReturnType<typeof standingAt>>, state: StateRef): LogCheckpointHeader {
+  return { format: LOG_CHECKPOINT_FORMAT, domain, logId: session.logId,
+    state, throughMs,
+    withdrawn: factsNamedIn(session.authorityView!.latest().registers.withdrawn, domain).size,
+    ...(heads.length > 0 ? { anchorHeads: heads } : {}), ...(settled !== undefined ? { settled } : {}), ...(sequence !== undefined ? { sequence } : {}) }
+}
+
+/** Export the final fold at the domain's final cut (the authority's at `atMostMs`, when that is earlier). */
+export async function exportCheckpoint(session: LogSessionCheckpointsAccess, domain: string, atMostMs = Number.POSITIVE_INFINITY, firstQueries: readonly FirstQuery[] = []): Promise<LogCheckpointBundle | null> {
   if (domain === AUTHORITY_DOMAIN) {
     const view = session.authorityView
     if (view === null) return null
@@ -94,7 +123,7 @@ export async function exportCheckpoint(session: LogSessionCheckpointsAccess, dom
     let entryCount = session.finality(AUTHORITY_DOMAIN).finalCount
     for (const [id, fact] of view.facts()) if ((fact.authorTime ?? 0) > throughMs && decided.decisions.get(id) === 'accepted') entryCount--
     const previous = session.checkpointBases.get(AUTHORITY_DOMAIN)
-    if (previous !== undefined && previous.throughMs >= throughMs && entryCount <= previous.entryCount) return null
+    if (previous !== undefined && previous.throughMs >= throughMs && entryCount <= previous.authority!.entryCount) return null
     const anchorHeads = session.anchorHeads(AUTHORITY_DOMAIN, throughMs)
     const inlineBodies = view.programs.snapshot()
     // Programs topics still run that the bindings at the cut no longer name (a template's instances
@@ -120,19 +149,17 @@ export async function exportCheckpoint(session: LogSessionCheckpointsAccess, dom
       logId: session.logId,
       domain: AUTHORITY_DOMAIN,
       throughMs,
-      entryCount,
-      state: { topics: [], lastOps: [], authorLastOps: [] },
-      nodes: [],
       withdrawn: 0,
       ...(anchorHeads.length > 0 ? { anchorHeads } : {}),
       authority: {
         registers: at.registers.toRecord(),
+        entryCount,
         history: view.historyThrough(throughMs),
         ...(Object.keys(inlineBodies).length > 0 ? { inlineBodies } : {}),
         ...(programBindings.length > 0 ? { programBindings } : {}),
       },
     }
-    return { header, stateRoot: checkpointStateRoot(header), nodes: [], externalPublicRoots: [], content: [] }
+    return { header, count: entryCount, stateRoot: checkpointStateRoot(header), first: [], answers: [], programs: [] }
   }
   if (!session.domainSpecs.has(domain)) throw new Error(`SESSION_UNKNOWN_DOMAIN:${domain}`)
   if (session.authorityView === null) return null
@@ -141,153 +168,44 @@ export async function exportCheckpoint(session: LogSessionCheckpointsAccess, dom
     if (!await session.verifyForRelease(domain, 'checkpoint')) return null
     const base = session.settledEngines.get(domain)
       const spec = session.domainSpecs.get(domain)!
-      const throughMs = session.finality(domain).finalThroughMs
-      if (throughMs === null || !base || session.staleCheckpoints.has(domain)) return null
+      const { finalThroughMs: throughMs, sequence: ordered } = session.finality(domain)
+      // Before an ordered domain's first batch there is nothing to start from that the authority does not say
+      if (throughMs === null || ordered?.height === 0 || !base || session.staleCheckpoints.has(domain)) return null
       const rows = session.settledHistory.get(domain) ?? []
       if (rows.length !== base.applied) return null
-      const previous = session.checkpointBases.get(domain)
-      if (previous !== undefined && previous.throughMs >= throughMs && rows.length === 0) return null
-      const sequence = session.checkpointSequence(domain, throughMs)
-      if (sequence === null) return null
-      const position = checkpointPosition({ throughMs, ...(sequence !== undefined ? { sequence } : {}) })
-      const isPublic = domainLabel(spec) === 'public'
-      const cas = session.modulePrograms?.options.cas
-      let state: LogCheckpointHeader['state']
-      let topicPages: Record<string, CheckpointTopicPage> | undefined
-      const segmentedRoots: string[] = []
-      if (isPublic && cas !== undefined) {
-        // Segment large/cold public topics into independent CAS nodes so checkpoint headers stay
-        // compact and cold readers never download historical topics they do not query.
-        const rest = base.engine.exportState(true)
-        const packedTopics: [string, string | null, unknown][] = []
-        const pages: Record<string, CheckpointTopicPage> = {}
-        for (const [topic, binding, rawValue] of rest.topics) {
-          if (rawValue instanceof TopicPage) {
-            const existingHash = checkpointTopicPageHash(rawValue)
-            if (existingHash !== undefined && await cas.get(existingHash, 'public') !== null) {
-              setOwn(pages, topic, { ref: `cas:sha256-${existingHash}`, digest: rawValue.digest })
-              segmentedRoots.push(existingHash)
-              packedTopics.push([topic, binding, null])
-              continue
-            }
-            await rawValue.hydrate()
+      const previous = session.publishedBase(domain)
+      if (previous !== undefined && previous.throughMs >= throughMs) return null
+      const standing = standingAt(session, domain, throughMs)
+      if (standing === null) return null
+      const { position } = standing, isPublic = domainLabel(spec) === 'public'
+      const log = session.logRows(domain, rows.length), state = await session.states.saveWithContent(domain, base.engine.rows(), position, log), parts = session.states.parts(domain)
+      // The service must never see the parts of a private state open
+      if ((state.epoch === undefined) !== isPublic) return null
+      const header = stateHeader(session, domain, throughMs, standing, state)
+      // What the page asks first, then from the top down as much as there is room for
+      const asked = firstQueries.length > 0 ? await session.askFirst(domain, state, position, firstQueries) : { parts: [], answers: [] }
+      const first = new Map<string, Uint8Array>()
+      let bytes = 0
+      const take = async (hashes: readonly string[]): Promise<string[]> => {
+        const nodes = await parts.read(hashes), below: string[] = []
+        nodes.forEach((node, i) => {
+          if (node === null) return
+          const hash = hashes[i]!, encoded = first.get(hash) ?? encodeCasNode(node.bytes, node.links)
+          if (!first.has(hash)) {
+            if (bytes + encoded.length > FIRST_PARTS_BYTES) return
+            bytes += encoded.length
+            first.set(hash, encoded)
           }
-          const value = rawValue instanceof TopicPage ? rawValue.read() : rawValue
-          const encoded = encodeKernelCbor(value)
-          if (encoded.byteLength >= CHECKPOINT_TOPIC_PAGE_INLINE_BYTES) {
-            const links = contentResourceHashes([value])
-            const hash = await cas.put(encoded, links, 'public')
-            setOwn(pages, topic, { ref: `cas:sha256-${hash}`, digest: bytesToHex(sha256Sync(encoded)) })
-            segmentedRoots.push(hash)
-            packedTopics.push([topic, binding, null])
-          } else {
-            packedTopics.push([topic, binding, value])
-          }
-        }
-        state = { ...rest, topics: packedTopics }
-        if (Object.keys(pages).length > 0) topicPages = pages
-      } else {
-        await base.engine.hydrateTopics()
-        state = base.engine.exportState()
+          below.push(...decodeStateNode(node)?.links.map(link => link.hash) ?? [])
+        })
+        return below
       }
-      // A public checkpoint carries its domain's working set too: the modules, imports and
-      // configuration its bindings name at the cut, so a reader runs the domain from the bundle alone
-      const bindings = isPublic ? [...session.authorityView!.bindings(position).values()].filter(b => b.domain === domain) : []
-      const workingSet = contentResourceHashes(bindings.flatMap(b => [b.module, b.imports, b.config]))
-      // A derivation descriptor the configuration names rides alone: a reader that takes claims
-      // keys them by it and never needs the program, image or packages it names, and one that runs
-      // the step fetches those with their closure when it runs it
-      const descriptors = new Set(bindings.flatMap(b => bindingDerivations(b) ?? []).map(ref => ref.slice('cas:sha256-'.length)))
-      const heads = session.anchorHeads(domain, throughMs)
-      // More facts than a checkpoint names may still be listed past its heads: the next cut publishes
-      const settled = session.settledTail(domain, throughMs, heads)
-      if (settled === null) return null
-      const { nodes, externalPublicRoots } = await contentClosure(session, state, isPublic, workingSet, descriptors)
-      const allExternalRoots = segmentedRoots.length > 0
-        ? [...new Set([...externalPublicRoots, ...segmentedRoots])].sort()
-        : externalPublicRoots
-      const header: LogCheckpointHeader = { format: LOG_CHECKPOINT_FORMAT, domain, logId: session.logId,
-        state, ...(topicPages !== undefined ? { topicPages } : {}), nodes: nodes.map(n => n.hash), throughMs, entryCount: rows.length + (previous?.entryCount ?? 0),
-        withdrawn: factsNamedIn(session.authorityView!.latest().registers.withdrawn, domain).size,
-        ...(carry => carry.length > 0 ? { guestQuota: carry } : {})(session.guestQuotaCarry(domain, throughMs)),
-        ...(heads.length > 0 ? { anchorHeads: heads } : {}), ...(settled !== undefined ? { settled } : {}), ...(sequence !== undefined ? { sequence } : {}) }
-      const named = [state, ...Object.values(topicPages ?? {}).map(page => page.ref)]
-      return { header, nodes, externalPublicRoots: allExternalRoots, content: [...new Set([...contentResourceHashes(named), ...sealedContentIds(named)])].sort(), stateRoot: checkpointStateRoot(header) }
+      await take(asked.parts)
+      for (let next = [state.hash]; next.length > 0 && bytes < FIRST_PARTS_BYTES;) next = await take(next)
+      const cas = session.modulePrograms?.options.cas
+      const programs = cas === undefined ? [] : await programsOf(session, domain, position, hash => cas.getRaw(hash, 'public'))
+      return { header, count: log.count, first: [...first.values()], answers: asked.answers, programs, stateRoot: checkpointStateRoot(header) }
   })
-}
-
-/** The bytes of working-set nodes a public checkpoint carries at most (`contentClosure`). */
-const PAYLOAD_BUDGET = 2 * 1024 * 1024
-
-/**
- * The content a checkpoint carries besides its state. A public checkpoint carries none of what its
- * state references: its state names content by reference (`cas:sha256-…`), and a reader fetches
- * what it reads when it reads it (a fold or a query faults the node in), so a visitor pays for what
- * it looks at and never for a process image, memory page or program it does not touch. Its
- * publisher puts those roots on the log before the checkpoint (`externalPublicRoots`). It carries
- * its domain's working set instead (`workingSet`: the modules, imports and configuration its
- * bindings name at the cut, with every node they link, public nodes only, within
- * `PAYLOAD_BUDGET`; a derivation descriptor in it (`alone`) without what it links: the program a
- * trusting reader never runs): what any reader needs at once to run the domain, listed in the header so the
- * claimed root covers it, and hash-checked on install. A private checkpoint carries everything its
- * state references, sealed with it: its content is readable only through the bundle. What this
- * device never read (a tool of an OS, say) it fetches from the log first.
- */
-async function contentClosure(session: LogSessionCheckpointsAccess, state: LogCheckpointHeader['state'], isPublic: boolean, workingSet: readonly string[], alone: ReadonlySet<string>): Promise<Pick<LogCheckpointBundle, 'nodes' | 'externalPublicRoots'>> {
-  const cas = session.modulePrograms?.options.cas
-  if (cas === undefined) return { nodes: [], externalPublicRoots: [] }
-  const roots = new Set<string>()
-  const scan = (v: unknown): void => {
-    if (typeof v === 'string') {
-      const m = /^cas:sha256-([0-9a-f]{64})$/u.exec(v)
-      if (m !== null) roots.add(m[1]!)
-    } else if (Array.isArray(v)) for (const x of v) scan(x)
-    else if (v !== null && typeof v === 'object') for (const x of Object.values(v as Record<string, unknown>)) scan(x)
-  }
-  for (const [, , value] of state.topics) scan(value)
-  scan(state.results)
-  const out: TransferredCasNode[] = []
-  if (isPublic) {
-    let inlineBytes = 0
-    const working = new Set(workingSet)
-    for (const hash of working) {
-      if (inlineBytes >= PAYLOAD_BUDGET) break
-      const encoded = await cas.getRaw(hash, 'public')
-      if (encoded === null || encoded.length > PAYLOAD_BUDGET - inlineBytes) continue
-      out.push({ hash, encoded, partition: 'public' })
-      inlineBytes += encoded.length
-      if (!alone.has(hash)) for (const link of decodeCasNode(encoded).links) working.add(link)
-    }
-    out.sort((a, b) => (a.hash < b.hash ? -1 : a.hash > b.hash ? 1 : 0))
-    return { nodes: out, externalPublicRoots: [...roots].sort() }
-  }
-  const held = async (hash: string): Promise<{ readonly encoded: Uint8Array; readonly partition: 'public' | 'private' } | null> => {
-    const open = await cas.getRaw(hash, 'public')
-    if (open !== null) return { encoded: open, partition: 'public' }
-    const sealed = await cas.getRaw(hash, 'private')
-    return sealed === null ? null : { encoded: sealed, partition: 'private' }
-  }
-  // All of them in one request; one the log lacks must not keep the others back
-  const missing: string[] = []
-  for (const hash of roots) if (await held(hash) === null) missing.push(hash)
-  if (missing.length > 1) await session.fetchContent(missing).catch(() => undefined)
-  const seen = new Set<string>()
-  const queue = [...roots]
-  for (let cursor = 0; cursor < queue.length; cursor++) {
-    const hash = queue[cursor]!
-    if (seen.has(hash)) continue
-    seen.add(hash)
-    let node = await held(hash)
-    if (node === null) {
-      const cause = await session.fetchContent([hash]).then(() => undefined, (error: unknown) => error)
-      node = await held(hash)
-      if (node === null) throw new Error(`CHECKPOINT_CONTENT_MISSING:${hash}`, { cause })
-    }
-    out.push({ hash, ...node })
-    for (const link of decodeCasNode(node.encoded).links) if (!seen.has(link)) queue.push(link)
-  }
-  out.sort((a, b) => (a.hash < b.hash ? -1 : a.hash > b.hash ? 1 : 0))
-  return { nodes: out, externalPublicRoots: [] }
 }
 
 /**
@@ -304,7 +222,7 @@ type CheckpointCandidate = { readonly checkpoint: BootCheckpoint; readonly bundl
  * Throws the reason otherwise.
  */
 function checkPublished(session: LogSessionCheckpointsAccess, trustedCap: string, { checkpoint, bundle }: CheckpointCandidate, named: (domain: string) => void) {
-  const { header, nodes, headerText } = decodeCheckpointBundle(bundle)
+  const { header, first, programs, headerText } = decodeCheckpointBundle(bundle)
   const domain = header.domain
   named(domain)
   if (header.format !== LOG_CHECKPOINT_FORMAT || header.logId !== session.logId || !session.domainSpecs.has(domain)) throw new Error('CHECKPOINT_NOT_THIS_LOG')
@@ -323,27 +241,42 @@ function checkPublished(session: LogSessionCheckpointsAccess, trustedCap: string
   if (!(header.withdrawn >= factsNamedIn(session.authorityView!.latest().registers.withdrawn, domain).size)) throw new Error('CHECKPOINT_WITHDRAWN')
   if (header.anchorHeads !== undefined && !validAnchorHeads(header.anchorHeads)) throw new Error('CHECKPOINT_HEADS_INVALID')
   if (metadataHiddenAt(session.authorityView!, domain, header.throughMs) ? !validSettledTail(header.settled) : header.settled !== undefined) throw new Error('CHECKPOINT_HEADS_INVALID')
-  if (header.topicPages !== undefined) {
-    if (header.topicPages === null || typeof header.topicPages !== 'object' || Array.isArray(header.topicPages)) {
-      throw new Error('CHECKPOINT_TOPIC_PAGES_INVALID')
-    }
-    const topicNames = new Set(header.state.topics.map(([name]) => name))
-    for (const [name, page] of Object.entries(header.topicPages)) {
-      if (!topicNames.has(name) || !page || typeof page !== 'object' ||
-          !/^cas:sha256-[0-9a-f]{64}$/u.test(page.ref) || !/^[0-9a-f]{64}$/u.test(page.digest)) {
-        throw new Error('CHECKPOINT_TOPIC_PAGES_INVALID')
-      }
-    }
-  }
-  return { domain, header, nodes, headerText, claim }
+  const { state } = header, isPublic = domainLabel(session.domainSpecs.get(domain)!) === 'public'
+  if (state === undefined || !HASH.test(state.root) || !HASH.test(state.hash) || (isPublic ? state.epoch !== undefined : !Number.isSafeInteger(state.epoch))) throw new Error('CHECKPOINT_STATE_INVALID')
+  return { domain, header, first, programs, headerText, claim }
 }
 
-/** The bundle carries every content node its header names, and its count is a count. */
-async function takeContent(session: LogSessionCheckpointsAccess, header: LogCheckpointHeader, nodes: readonly TransferredCasNode[]): Promise<void> {
-  if (!Number.isSafeInteger(header.entryCount) || header.entryCount < 0) throw new Error('CHECKPOINT_COUNT_INVALID')
-  const hashes = new Set(nodes.map(n => n.hash))
-  if (nodes.length !== header.nodes.length || header.nodes.some(h => !hashes.has(h))) throw new Error('CHECKPOINT_CONTENT_INCOMPLETE')
-  await session.modulePrograms?.options.cas.putManyVerified(nodes.map(n => ({ hash: n.hash, bytes: n.encoded, partition: n.partition })))
+const HASH = /^[0-9a-f]{64}$/u
+
+/** What the programs that `domain` runs as of `atMs` are made of: modules, imports and configuration, with all they link, as far as `read` has it. */
+async function programsOf(session: LogSessionCheckpointsAccess, domain: string, atMs: number, read: (hash: string) => Promise<Uint8Array | null>): Promise<Uint8Array[]> {
+  const bindings = [...session.authorityView!.bindings(atMs).values()].filter(b => b.domain === domain)
+  // A step's descriptor alone: who takes its answer needs none of what it names, and who runs it fetches that then
+  const alone = new Set(bindings.flatMap(b => bindingDerivations(b) ?? []).map(ref => ref.slice('cas:sha256-'.length)))
+  const out: Uint8Array[] = []
+  let bytes = 0
+  const names = new Set(contentResourceHashes(bindings.flatMap(b => [b.module, b.imports, b.config])))
+  for (const hash of names) {
+    const encoded = await read(hash)
+    if (encoded === null || bytes + encoded.length > PROGRAMS_BYTES) continue
+    bytes += encoded.length
+    out.push(encoded)
+    if (!alone.has(hash)) for (const link of decodeCasNode(encoded).links) names.add(link)
+  }
+  return out
+}
+
+/** Keeps what came along, and opens the state: whatever it takes from now on is loaded when it is asked for, and checked against the root. */
+async function takeState(session: LogSessionCheckpointsAccess, domain: string, state: StateRef, first: readonly Uint8Array[], atMs: number, programs: readonly Uint8Array[]): Promise<LogRows> {
+  const cas = session.modulePrograms?.options.cas, came = new Map(programs.map(encoded => [hashCasNode(encoded), encoded]))
+  if (cas !== undefined && came.size > 0) {
+    const named = await programsOf(session, domain, atMs, hash => Promise.resolve(came.get(hash) ?? null))
+    await cas.putManyVerified(named.map(encoded => ({ hash: hashCasNode(encoded), bytes: encoded, partition: 'public' })))
+  }
+  session.states.parts(domain).put(first.map(encoded => ({ hash: hashCasNode(encoded), ...decodeCasNode(encoded) })))
+  const { log } = await session.states.open(domain, state)
+  if (log === null) throw new Error('CHECKPOINT_STATE_INVALID')
+  return log
 }
 
 export async function installCheckpoints(...args: Parameters<typeof installCheckpointsNow>): ReturnType<typeof installCheckpointsNow> {
@@ -377,7 +310,7 @@ async function installCheckpointsNow(session: LogSessionCheckpointsAccess,
       let domain = '?'
       try {
         if (candidate.checkpoint?.claim?.domain === AUTHORITY_DOMAIN) {
-          const { header, nodes, headerText } = decodeCheckpointBundle(candidate.bundle)
+          const { header, first, headerText } = decodeCheckpointBundle(candidate.bundle)
           domain = header.domain
           if (header.format !== LOG_CHECKPOINT_FORMAT || header.logId !== session.logId || domain !== AUTHORITY_DOMAIN || !header.authority) {
             throw new Error('CHECKPOINT_NOT_THIS_LOG')
@@ -391,8 +324,8 @@ async function installCheckpointsNow(session: LogSessionCheckpointsAccess,
           const claimer = principalOf(bytesToHex(claim.signer))
           if (options?.trustedClaimers !== undefined && !options.trustedClaimers.has(claimer)) throw new Error('CHECKPOINT_CLAIMER_UNTRUSTED')
           if (header.anchorHeads !== undefined && !validAnchorHeads(header.anchorHeads)) throw new Error('CHECKPOINT_HEADS_INVALID')
-          if (nodes.length !== 0 || header.nodes.length !== 0) throw new Error('CHECKPOINT_CONTENT_INCOMPLETE')
-          if (!Number.isSafeInteger(header.entryCount) || header.entryCount < 0) throw new Error('CHECKPOINT_COUNT_INVALID')
+          if (first.length !== 0 || header.state !== undefined) throw new Error('CHECKPOINT_CONTENT_INCOMPLETE')
+          if (!Number.isSafeInteger(header.authority.entryCount) || header.authority.entryCount < 0) throw new Error('CHECKPOINT_COUNT_INVALID')
           const registers = AuthorityRegisters.fromRecord(header.authority.registers)
           if (registers.approvalScope === 'every') throw new Error('CHECKPOINT_PARANOID_LOG')
           if (typeof header.authority.history !== 'string' || !/^[0-9a-f]{64}$/u.test(header.authority.history)) throw new Error('CHECKPOINT_HISTORY_INVALID')
@@ -411,11 +344,11 @@ async function installCheckpointsNow(session: LogSessionCheckpointsAccess,
             || [...(existingAuth?.facts().values() ?? [])].some(fact => (fact.authorTime ?? 0) <= claim.throughMs)) {
             throw new Error('CHECKPOINT_DOMAIN_NOT_EMPTY')
           }
-          const base = { ...header, stateRoot: claim.stateRoot }
+          const base = { ...header, stateRoot: claim.stateRoot, log: NO_LOG_ROWS }
           const view = session.ensureAuthorityView(genesis)
           view.installBase({
             throughMs: header.throughMs,
-            entryCount: header.entryCount,
+            entryCount: header.authority.entryCount,
             history: header.authority.history,
             registers,
             ...(header.authority.inlineBodies !== undefined ? { inlineBodies: header.authority.inlineBodies } : {}),
@@ -432,7 +365,15 @@ async function installCheckpointsNow(session: LogSessionCheckpointsAccess,
         domain = candidate.checkpoint?.claim?.domain ?? '?'
         // Judged by the authority at its cut, which may lie before the authority's own checkpoint
         await session.coverAuthority(candidate.checkpoint.claim.throughMs)
-        const { header, nodes, headerText, claim } = checkPublished(session, trustedCap, candidate, d => { domain = d })
+        const check = () => checkPublished(session, trustedCap, candidate, d => { domain = d })
+        let checked: ReturnType<typeof check>
+        try { checked = check() } catch (err) {
+          if (!(err instanceof Error) || err.message !== 'CHECKPOINT_AUTHORITY_AHEAD') throw err
+          // How far the authority is final may be on its way
+          await session.authorityPulled()
+          checked = check()
+        }
+        const { header, first, programs, headerText, claim } = checked
         if (rebase.has(domain)) {
           if (!session.prunedBehind.has(domain) || claim.throughMs <= (session.checkpointBases.get(domain)?.throughMs ?? -1)) throw new Error('CHECKPOINT_NOT_AHEAD')
           // The facts behind its cut go: never one of this device's whose fate it does not know yet
@@ -442,18 +383,17 @@ async function installCheckpointsNow(session: LogSessionCheckpointsAccess,
           // while it reads the checkpoint); one at or before it is history the base would hide
           throw new Error('CHECKPOINT_DOMAIN_NOT_EMPTY')
         }
-        await takeContent(session, header, nodes)
-        const base = { ...header, stateRoot: claim.stateRoot }
+        const base: LogBase = { ...header, stateRoot: claim.stateRoot, log: await takeState(session, domain, header.state!, first, checkpointPosition(header), programs) }
         if (rebase.has(domain)) {
           // One may have been written while the content came
           if (session.hasOwnUndecided(domain, claim.throughMs)) throw new Error('CHECKPOINT_OWN_WRITES_UNDECIDED')
           session.keepRefusals(domain, claim.throughMs)
           for (const [id, fact] of session.knownFacts.get(domain) ?? []) if ((fact.authorTime ?? 0) <= claim.throughMs) {
             session.knownFacts.get(domain)?.delete(id)
-            session.store?.deleteFact(domain,id)
           }
           session.prunedBehind.delete(domain)
-          // The base it leaves stays a starting point for reads of the past, at its own cut
+          // The published base it leaves stays a starting point for reads of the past, at its own cut. What this device kept over it goes
+          session.leaveOwnBase(domain)
           const previous = session.checkpointBases.get(domain)
           if (previous !== undefined) session.keepPastCheckpoint(previous)
         }
@@ -465,11 +405,12 @@ async function installCheckpointsNow(session: LogSessionCheckpointsAccess,
         session.forgetFolds(domain)
         session.checkpointBases.set(domain, base)
         session.store?.putCheckpointBase(domain, checkpointBaseRecord(claim.stateRoot, headerText))
+        if (rebase.has(domain)) session.store?.forgetThrough(domain, loadAfter(base))
         // Its statements from the heads it names on (a chain held already goes on as it is, but on a
         // rebase, which drops the facts the new base settles, starts again at the new head)
         if (rebase.has(domain)) session.restartChains(domain, header.anchorHeads)
         else session.startChains(domain, header.anchorHeads)
-        session.startLane(domain, header.sequence)
+        session.startLane(domain, base)
         await session.rebuildDomainEngine(domain)
         installed.push(domain)
       } catch (err) { refused.push({ domain, reason: err instanceof Error ? err.message : String(err) }) }
@@ -491,8 +432,8 @@ export async function addPastCheckpoints(session: LogSessionCheckpointsAccess, c
     try {
       domain = candidate.checkpoint?.claim?.domain ?? '?'
       await session.coverAuthority(candidate.checkpoint.claim.throughMs)
-      const { header, nodes, claim } = checkPublished(session, 'anchor', candidate, d => { domain = d })
-      await takeContent(session, header, nodes)
+      const { header, first, programs, claim } = checkPublished(session, 'anchor', candidate, d => { domain = d })
+      await takeState(session, domain, header.state!, first, checkpointPosition(header), programs)
       session.keepPastCheckpoint({ ...header, stateRoot: claim.stateRoot })
       kept.push(domain)
     } catch (err) { refused.push({ domain, reason: err instanceof Error ? err.message : String(err) }) }

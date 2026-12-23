@@ -1,15 +1,15 @@
 {
   "format": "chronolog-jet-manifest/v1",
   "jetId": "chronolog/mldsa65-batch-stark",
-  "version": "v1+93880e697bd0",
-  "targetProgram": "2fdd593e0d74891ab09cbbd759dd752e5314a41350197fbc63999a702468bea2",
+  "version": "v1+8990defdfcb3",
+  "targetProgram": "8d90010691b26440566bbb198eeb30f0d693c2940f37a38a9bd5489c941bcaa5",
   "profile": "wasm-pure",
   "abi": "stark-verifier-wasm-v1",
-  "artifact": "cas:sha256-c394aaa0e09442ea9f6563ca996bc9d2eca43d849a3b7780317c89dae935c4d8",
+  "artifact": "cas:sha256-70e706692644c7ce8e65b16377e924d5d6ae6580156ce7d0dc9b91250c4e99a8",
   "usageParity": "bounded-oracle",
   "buildAttestation": {
     "builder": "proofs/mldsa-air/wasm/build.mjs (chronolog-mldsa-air-build/v1)",
-    "sourceCommit": "tree-sha256:edf5fae640d07bdd6347a6abec287b00366cf4fecb1e5065e040ed4af559cd57",
+    "sourceCommit": "tree-sha256:983575d185cdb710b93fb043ef606194adcc243aca6300c32655327385b038ad",
     "reproducible": true
   }
 }

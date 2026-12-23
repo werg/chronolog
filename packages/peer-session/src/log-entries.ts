@@ -8,11 +8,11 @@ import type { DomainLogGenesis, DomainRecord, StoredLogEntry, PullAfterResponse 
 
 export * from './log-signatures.js'
 
-// Entry and statement pages share one more flag. Either cursor can advance
+// Pages of entries, statements and votes share one more flag. Each cursor can advance
 // alone, including when a checkpoint filters every statement in the page.
-export function checkPullProgress(page: PullAfterResponse, cursor: string, anchorsAfter: string): void {
-  if (typeof page.next !== 'string' || typeof page.nextAnchors !== 'string') throw new Error('LOG_PULL_INVALID')
-  if (page.more && page.next === cursor && page.nextAnchors === anchorsAfter) throw new Error('LOG_PAGE_STALLED')
+export function checkPullProgress(page: PullAfterResponse, cursor: string, anchorsAfter: string, votesAfter = ''): void {
+  if (typeof page.next !== 'string' || typeof page.nextAnchors !== 'string' || typeof page.nextVotes !== 'string') throw new Error('LOG_PULL_INVALID')
+  if (page.more && page.next === cursor && page.nextAnchors === anchorsAfter && page.nextVotes === votesAfter) throw new Error('LOG_PAGE_STALLED')
 }
 
 /** Authored order: author time, then fact id. */

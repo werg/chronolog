@@ -13,7 +13,7 @@ import type {
   SqliteQueryResult,
 } from '@chronolog/materializer/sqlite-driver'
 
-export const SQLITE_CAS_BUILTIN_ID = 'sqlite-cas@1#sha256-7ff49700d37c1eae4adbb14ed1397f9ae862fb31bef9f236e510dfd13ce23c3b'
+export const SQLITE_CAS_BUILTIN_ID = 'sqlite-cas@1#sha256-e0ef8e77c18dac39329ea9fc5f80ae37f2a25a4106515ee66cf739398db34b60'
 import type { JsonValue } from '@chronolog/protocol'
 import { MerklePageFile } from '@chronolog/records'
 
@@ -51,7 +51,7 @@ interface EmscriptenSqliteModule {
   _free(ptr: number): void
   _chronolog_init(): number
   _chronolog_set_context(actorPtr: number, opIdPtr: number, factIdPtr: number, opTimeMs: number): void
-  _chronolog_set_tx_meta(operationIdPtr: number, visibilityPtr: number, isReadOnly: number): void
+  _chronolog_set_tx_meta(operationIdPtr: number, visibilityPtr: number): void
   _chronolog_set_mode(mode: number): void
   _chronolog_open(): number
   _chronolog_close(db: number): number
@@ -83,14 +83,10 @@ interface EmscriptenSqliteModule {
     ddlAuthorize(action: number, arg1: string, arg2: string): number
     topicJson?(name: string): string | null
     topicLastOpId?(name: string): string | null
-    opOutcome?(opId: string): string | null
     authorLastOpId?(author: string): string | null
     topicQueryJson?(topic: string, inputJson: string): string | null
     topicsCount?(): number
     topicsCol?(row: number, col: number): string | null
-    historyCount?(): number
-    historyCol?(row: number, col: number): string | null
-    historyNum?(row: number, col: number): number
     can?(capability: string, actor: string): boolean
     /** Called every 1000 VDBE opcodes; nonzero interrupts the statement (fuel exhausted). */
     progress?(): number
@@ -267,9 +263,6 @@ export async function createSqliteCasDriver(options: CreateSqliteCasDriverOption
       topicLastOpId(name) {
         return readIntrospection(() => activeIntrospection?.topicLastOpId?.(name) ?? null, null)
       },
-      opOutcome(opId) {
-        return readIntrospection(() => activeIntrospection?.opOutcome?.(opId) ?? null, null)
-      },
       authorLastOpId(author) {
         return readIntrospection(() => activeIntrospection?.authorLastOpId?.(author) ?? null, null)
       },
@@ -316,31 +309,23 @@ export async function createSqliteCasDriver(options: CreateSqliteCasDriverOption
           return null
         }, null)
       },
-      historyCount() {
-        return activeIntrospection?.history?.length ?? 0
-      },
-      historyCol(row, col) {
-        const item = activeIntrospection?.history?.[row]
-        if (item === undefined) return null
-        if (col === 1) return item.opId
-        if (col === 2) return item.author
-        if (col === 3) return item.operationId
-        if (col === 5) return item.visibility
-        if (col === 6) return item.outcome
-        if (col === 7) return item.rejectionCode
-        return null
-      },
       progress() {
         if (activeFuel === null) return 0
         try { activeFuel.meter.chargeResource('sqlSteps', 1000, 1); return 0 } catch { return 1 }
       },
-      historyNum(row, col) {
-        const item = activeIntrospection?.history?.[row]
-        if (item === undefined) return 0
-        if (col === 0) return item.seq
-        if (col === 4) return item.authorTimestampMs
-        return 0
-      },
+    }
+
+    /** What the module's statements read as the caller now (null: unknown, set it again). */
+    let contextInModule: { readonly actor: string; readonly opId: string; readonly factId: string; readonly opTimeMs: number; readonly operationId: string; readonly visibility: string } | null = null
+    /** The last author's key as a C string: a few thousand characters that seldom change between commands. */
+    let actorInModule: { readonly actor: string; readonly ptr: number } | null = null
+    const actorPointer = (actor: string): number => {
+      if (actorInModule?.actor === actor) return actorInModule.ptr
+      if (actorInModule !== null) mod._free(actorInModule.ptr)
+      actorInModule = null
+      const ptr = allocCString(mod, actor)
+      actorInModule = { actor, ptr }
+      return ptr
     }
 
     const initRc = mod._chronolog_init()
@@ -421,19 +406,26 @@ export async function createSqliteCasDriver(options: CreateSqliteCasDriverOption
         activeIntrospection = openOpts.introspection
         activeFuel = fuelState
 
+        const { actor, opId } = openOpts
+        const factId = openOpts.factId ?? opId, opTimeMs = Number(openOpts.opTimeMs)
+        const operationId = openOpts.introspection?.operationId ?? '', visibility = openOpts.introspection?.visibility ?? ''
+        // Before every statement; copied into the module only when another handle's context is there
         const setContext = (): void => {
-          withCString(mod, openOpts.actor, actorPtr => {
-            withCString(mod, openOpts.opId, opIdPtr => {
-              withCString(mod, openOpts.factId ?? openOpts.opId, factIdPtr => {
-                mod._chronolog_set_context(actorPtr, opIdPtr, factIdPtr, Number(openOpts.opTimeMs))
-              })
+          const at = contextInModule
+          if (at !== null && at.opId === opId && at.factId === factId && at.opTimeMs === opTimeMs && at.actor === actor &&
+              at.operationId === operationId && at.visibility === visibility) return
+          contextInModule = null
+          withCString(mod, opId, opIdPtr => {
+            withCString(mod, factId, factIdPtr => {
+              mod._chronolog_set_context(actorPointer(actor), opIdPtr, factIdPtr, opTimeMs)
             })
           })
-          withCString(mod, openOpts.introspection?.operationId ?? '', opNamePtr => {
-            withCString(mod, openOpts.introspection?.visibility ?? '', visPtr => {
-              mod._chronolog_set_tx_meta(opNamePtr, visPtr, openOpts.readOnly ? 1 : 0)
+          withCString(mod, operationId, opNamePtr => {
+            withCString(mod, visibility, visPtr => {
+              mod._chronolog_set_tx_meta(opNamePtr, visPtr)
             })
           })
+          contextInModule = { actor, opId, factId, opTimeMs, operationId, visibility }
         }
         const restoreHandle = (): void => {
           activeFile = pageFile

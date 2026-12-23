@@ -10,7 +10,7 @@ import { runTlaCheck, runTlaTraceValidation, TraceRecorder } from './tla.js'
 import { verifyReducerPackage, verifyReducerInvariants } from './reducer.js'
 
 describe('Phase 0 — Stateful fast-check equivalence suites', () => {
-  it('jsonDigest computes identical Merkle hash and exact canonical CBOR size across shared vs fresh trees', () => {
+  it('jsonDigest computes identical Merkle hash and exact canonical CBOR size across shared vs fresh trees', async () => {
     const jsonArb: fc.Arbitrary<JsonValue> = fc.letrec<{ tree: JsonValue }>(tie => ({
       tree: fc.oneof(
         { depthSize: 'small' },
@@ -23,8 +23,8 @@ describe('Phase 0 — Stateful fast-check equivalence suites', () => {
       ),
     })).tree
 
-    fc.assert(
-      fc.property(jsonArb, jsonArb, (sharedSubtree, sibling) => {
+    await fc.assert(
+      fc.asyncProperty(jsonArb, jsonArb, async (sharedSubtree, sibling) => {
         const sharedObj: JsonValue = { a: sharedSubtree, b: sharedSubtree, c: sibling }
         const freshObj = JSON.parse(JSON.stringify(sharedObj)) as JsonValue
         const dShared = jsonDigest(sharedObj)
@@ -37,7 +37,7 @@ describe('Phase 0 — Stateful fast-check equivalence suites', () => {
     )
   })
 
-  it('verifyReducerInvariants catches invariant violations and verifies pure counter reducer', () => {
+  it('verifyReducerInvariants catches invariant violations and verifies pure counter reducer', async () => {
     const counter = {
       reduce(state: number, input: { readonly delta: number }) {
         const next = state + input.delta
@@ -45,7 +45,7 @@ describe('Phase 0 — Stateful fast-check equivalence suites', () => {
         return { ok: true as const, state: next }
       },
     }
-    verifyReducerInvariants(counter, {
+    await verifyReducerInvariants(counter, {
       initialState: 10,
       inputArbitrary: fc.record({ delta: fc.integer({ min: -20, max: 20 }) }),
       invariants: {

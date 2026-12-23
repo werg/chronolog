@@ -1,7 +1,7 @@
 /**
  * The producer of `crash-quorum` batches (docs/CONSENSUS_ENGINES.md): one member of a committee
  * running Raft over the batches of one `settled-sequence` domain, for servers that may stop but do
- * not lie. The host is the same as `SequenceCommittee`'s, and so is what it ends a height with: a
+ * not lie. The host is the same as `BatchVoter`'s, and so is what it ends a height with: a
  * `SequenceCertificate`, here a majority of the members' signed commits.
  *
  * ## What the certificate rests on
@@ -22,7 +22,8 @@
  * ## New state keys
  * A member without a new group key signs no batch that names it, and the others signed it already: with
  * too few of either, the height would settle nothing. So every Raft message says which new keys its
- * sender holds, and a leader names one only once a majority does.
+ * sender holds, and a leader names one only once a majority does. A leader that lacks such a key can
+ * never name it, so it doesn't ask for the next height, and stands back in the election.
  *
  * ## Loss
  * Raft repeats its own messages. Signed commits are asked for again (`want`). Raft messages are not
@@ -68,6 +69,13 @@ function readSignature(r: ByteReader): Uint8Array {
   const signature = r.bytes()
   if (signature.length !== SIGNATURE_BYTES) throw new Error('COMMITTEE_FRAME_INVALID: signature')
   return signature
+}
+
+const frameHead = (kind: keyof typeof FRAME, committee: string, height: number): ByteWriter => new ByteWriter().u8(FRAME[kind]).id(committee).u64(height)
+
+/** The frame that tells the others of a member's signed commit. */
+export function commitFrame(committee: string, height: number, c: { readonly member: number; readonly batch: SequenceBatch; readonly signature: Uint8Array }): Uint8Array {
+  return writeBatch(frameHead('commit', committee, height).u32(c.member), c.batch).bytes(c.signature).done()
 }
 
 /** One member's signed commit. */
@@ -168,7 +176,7 @@ export class CrashCommittee {
     // Raft counts members: with weights, those it needs and those a certificate needs would differ
     if (sequenceMembers(options.policy).some(m => m.weight !== 1)) throw new Error('COMMITTEE_POLICY_UNSUPPORTED: members of a crash-quorum committee weigh the same')
     const journal = await openCommitteeJournal(options)
-    const committee = sequenceCommitteeId(options.logId, options.domain, options.policy, options.epoch)
+    const committee = sequenceCommitteeId(options.logId, options.domain, options.policy, options.step, options.epoch)
     const driver = new CrashCommittee(options, journal, committee, await journal.get<number>(`${committee}/height`) ?? 1)
     driver.poke()
     return driver
@@ -179,7 +187,7 @@ export class CrashCommittee {
     const d = this.#deciding
     const phase = this.#closed ? (this.#error === null ? 'closed' : 'failed')
       : this.#behind ? 'behind' : d === null ? 'idle' : d.certificate !== null ? 'decided' : 'deciding'
-    return { height: d?.height ?? this.#host.chain().height + 1, phase, round: d?.term ?? null, error: this.#error, appState: appStateStatus(this.#options, this.#mismatch) }
+    return { height: d?.height ?? this.#host.chain().height + 1, phase, round: d?.term ?? null, error: this.#error, waiting: null, appState: appStateStatus(this.#options, this.#mismatch) }
   }
 
   /** Look again: the chain moved, facts or authority cuts arrived, or there is something to settle. */
@@ -244,7 +252,9 @@ export class CrashCommittee {
   async #look(): Promise<void> {
     const chain = this.#host.chain(), height = chain.height + 1
     if (this.#deciding !== null && this.#deciding.height !== height) {
-      this.#leads = this.#deciding.leader
+      // The others said which keys were new before that one
+      if (chain.stateKey !== this.#deciding.chain.stateKey) this.#keysOf.clear()
+      this.#leads = this.#deciding.leader && !this.#lacksKey()
       this.#leave()
     }
     this.#behind = height < this.#floor
@@ -354,8 +364,16 @@ export class CrashCommittee {
   }
 
   #proposal(d: Deciding) {
+    return this.#host.propose(d.chain, key => this.#hold(key) >= this.#quorum)
+  }
+  /** How many members hold a new state key, as far as they said. */
+  #hold(key: number): number {
+    return [this.#host.stateKeys?.() ?? [], ...this.#keysOf.values()].filter(keys => keys.includes(key)).length
+  }
+  /** Whether a majority holds a new state key that this member lacks. */
+  #lacksKey(): boolean {
     const own = this.#host.stateKeys?.() ?? []
-    return this.#host.propose(d.chain, key => (own.includes(key) ? 1 : 0) + [...this.#keysOf.values()].filter(keys => keys.includes(key)).length >= this.#quorum)
+    return [...this.#keysOf.values()].some(keys => keys.some(key => !own.includes(key) && this.#hold(key) >= this.#quorum))
   }
 
   #verdict(d: Deciding, batch: SequenceBatch) { return batchVerdict(this.#options, this.#clock.now(), d.chain, batch, { mismatch: m => { this.#mismatch = m } }) }
@@ -381,8 +399,9 @@ export class CrashCommittee {
     if (d.led > d.patience + YIELD_TICKS) { d.led = 0; d.patience *= 2 }
     return false
   }
-  /** Another for each member and term, so that a split vote is not repeated. */
+  /** Another for each member and term, so that a split vote is not repeated. The longest for one that lacks a key: one that holds it leads then, if there is one. */
   #electionTicks(d: Deciding): number {
+    if (this.#lacksKey()) return 2 * ELECTION_TICKS - 1
     return ELECTION_TICKS + sha256Sync(new ByteWriter().id(this.#committee).u64(d.height).u32(this.#self).u64(d.term).done())[0]! % ELECTION_TICKS
   }
 
@@ -395,7 +414,7 @@ export class CrashCommittee {
 
   // --- Frames ---
 
-  #head(kind: keyof typeof FRAME, height: number): ByteWriter { return new ByteWriter().u8(FRAME[kind]).id(this.#committee).u64(height) }
+  #head(kind: keyof typeof FRAME, height: number): ByteWriter { return frameHead(kind, this.#committee, height) }
 
   #sendRaft(d: Deciding, m: Outbound): void {
     const bytes = Uint8Array.from(m.bytes), to = m.to - 1, keys = (this.#host.stateKeys?.() ?? []).slice(0, MAX_KEYS)
@@ -406,14 +425,12 @@ export class CrashCommittee {
     this.#host.send(writeKeys(this.#head('raft', d.height).u32(this.#self).u32(to), keys).bytes(bytes).bytes(signature).done(), ...(known ? [heard.from] : []))
   }
 
-  #encodeCommit(height: number, c: Commit): Uint8Array {
-    return writeBatch(this.#head('commit', height).u32(c.member), c.batch).bytes(c.signature).done()
-  }
+  #encodeCommit(height: number, c: Commit): Uint8Array { return commitFrame(this.#committee, height, c) }
 
   /** Tell the others this member committed `batch`: written down already. */
   #say(d: Deciding, batch: SequenceBatch): void {
     const digest = sequenceBatchDigest(this.#options.logId, this.#options.domain, batch)
-    const commit: Commit = { member: this.#self, batch, digest, signature: signMLDSA65Sync(this.#options.signer.signingSeed, crashCommitMessage(this.#committee, digest)) }
+    const commit: Commit = { member: this.#self, batch, digest, signature: signMLDSA65Sync(this.#options.signer.signingSeed, crashCommitMessage(this.#committee, digest), this.#keys[this.#self]) }
     d.commits.set(this.#self, commit)
     this.#host.send(this.#encodeCommit(d.height, commit))
   }

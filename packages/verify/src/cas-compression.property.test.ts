@@ -4,7 +4,7 @@
  * compression on, off, and mixed between the writer, the transfer and the receiver.
  */
 import { expect, it } from 'vitest'
-import fc from 'fast-check'
+import * as fc from 'fast-check'
 import { utf8 } from '@chronolog/canonical'
 import {
   computeCasHash,

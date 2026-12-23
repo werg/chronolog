@@ -5,7 +5,7 @@
  * some seat with a right is theirs without saying which, and each purpose gives them one mark.
  * They are uses of the state tree's hash with keys of their own (docs/STATE_TREE.md §8.1).
  */
-import { blake3 } from '@noble/hashes/blake3'
+import { blake3 } from '@noble/hashes/blake3.js'
 
 const use = (name: string): Uint8Array => blake3(new TextEncoder().encode(`chronolog/state-tree/v1/${name}`))
 const KEYS = { commitment: use('commitment'), changing: use('changing'), lasting: use('lasting'), vacant: use('vacant'), tag: use('tag') }

@@ -16,8 +16,8 @@ const descriptorCas = new ContentAddressedStore({ store: new MemoryBytesStore() 
 const DESCRIPTOR = descriptorCas.putSync(MACHINE_DESCRIPTOR, [], 'public')
 const IMAGE = hex(2), RAM_S1 = hex(3), RAM_S2 = hex(4), HOT = hex(5)
 
-function binding(b: Omit<BindRegister, 'programHash' | 'exportName' | 'initialState' | 'builtins' | 'revision' | 'boundMs' | 'interpreter' | 'interpreterRef'> & Partial<BindRegister>): BindRegister {
-  const full = { exportName: 'default', builtins: {}, initialState: null, revision: 0, boundMs: 0, interpreter: DEFAULT_INTERPRETER, interpreterRef: QUICKJS_INTERPRETER_REF, ...b }
+function binding({ topic, ...b }: { readonly topic: string } & Omit<BindRegister, 'topics' | 'programHash' | 'exportName' | 'initialState' | 'builtins' | 'revision' | 'boundMs' | 'sinceMs' | 'interpreter' | 'interpreterRef'> & Partial<BindRegister>): BindRegister {
+  const full = { exportName: 'default', builtins: {}, initialState: null, revision: 0, boundMs: [0], sinceMs: 0, interpreter: DEFAULT_INTERPRETER, interpreterRef: QUICKJS_INTERPRETER_REF, ...b, topics: [topic] }
   return { ...full, programHash: bindingProgramHash(full) }
 }
 
@@ -116,7 +116,7 @@ describe('page-log builtin hints', () => {
     expect(declared.sqliteLoads()).toBe(1)
     expect(declared.builtins.state().find(s => s.key === 'chronolog:sqlite')).toMatchObject({ reason: 'declared', phase: 'ready' })
     // A binding that names its builtins and leaves SQLite out declares none
-    const denied = await hintsFor({ bindings: [binding({ ...sql, builtins: { 'chronolog:crypto': 'crypto@5' } })], cas })
+    const denied = await hintsFor({ bindings: [binding({ ...sql, topic: sql.topics[0]!, builtins: { 'chronolog:crypto': 'crypto@5' } })], cas })
     expect(denied.sqliteLoads()).toBe(0)
   })
 
@@ -180,7 +180,7 @@ describe('page-log builtin hints', () => {
     const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
     const wasm = cas.putSync(new Uint8Array([0, 97, 115, 109]), [], 'public')
     const descriptor = cas.putSync(new TextEncoder().encode(JSON.stringify({
-      format: 'chronolog-wasi-process-descriptor/v1', profile: 'wasi-proc-v2',
+      format: 'chronolog-wasi-process-descriptor/v3', profile: 'wasi-proc-v3',
       program: `cas:sha256-${wasm}`, maxMemoryBytes: 65_536, maxFuel: 1000,
     })), [wasm], 'public')
     const wasi = binding({ ...vmBinding, topic: 'wasi', config: { derive: { descriptors: [`cas:sha256-${descriptor}`] } } })
@@ -192,7 +192,7 @@ describe('page-log builtin hints', () => {
     expect(builtins.progress('chronolog:machine').phase).toBe('idle')
     expect(fetched).toEqual([])
 
-    const mixed = binding({ ...wasi, config: { derive: { descriptors: [`cas:sha256-${descriptor}`, `cas:sha256-${DESCRIPTOR}`] } } })
+    const mixed = binding({ ...wasi, topic: wasi.topics[0]!, config: { derive: { descriptors: [`cas:sha256-${descriptor}`, `cas:sha256-${DESCRIPTOR}`] } } })
     const both = await hintsFor({ bindings: [mixed], cas })
     expect(fetchedRoots(both.fetched)).toEqual([DESCRIPTOR])
     expect(both.builtins.progress('chronolog:machine').phase).toBe('ready')

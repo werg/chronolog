@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import fc from 'fast-check'
+import * as fc from 'fast-check'
 import { encodeKernelCbor } from '@chronolog/kernel'
 import {
   genesisSigners,
@@ -57,13 +57,13 @@ const devices = Array.from({ length: 3 }, () => createLogIdentity())
  * requires approval); every other redemption is refused and changes nothing.
  */
 describe('account-bound invitations (Layer 3)', () => {
-  it('admit only the invited account, with the invite role, in either admission mode', () => {
-    fc.assert(fc.property(
+  it('admit only the invited account, with the invite role, in either admission mode', async () => {
+    await fc.assert(fc.asyncProperty(
       fc.constantFrom(...ACCOUNTS),
       fc.constantFrom(...ROLES),
       fc.boolean(),
       fc.array(fc.record({ device: fc.nat({ max: devices.length - 1 }), account: fc.option(fc.constantFrom(...ACCOUNTS), { nil: undefined }) }), { minLength: 1, maxLength: 4 }),
-      (bound, role, approval, attempts) => {
+      async (bound, role, approval, attempts) => {
         const genesis = genesisWith([])
         let regs = AuthorityRegisters.initial(genesis)
         let t = 1_000
@@ -117,12 +117,12 @@ describe('account-bound invitations (Layer 3)', () => {
  * (a member's key, or its account) and the page's governors.
  */
 describe('key groups follow their target (Layer 3)', () => {
-  it('admits by the page role while inheriting, and by a grant on the group below a cut', () => {
+  it('admits by the page role while inheriting, and by a grant on the group below a cut', async () => {
     const G = 'a'.repeat(64)
-    fc.assert(fc.property(
+    await fc.assert(fc.asyncProperty(
       fc.array(fc.record({ role: fc.constantFrom(...ROLES), direct: fc.constantFrom<'none' | 'key' | 'account'>('none', 'key', 'account') }), { minLength: 3, maxLength: 3 }),
       fc.boolean(),
-      (members, cut) => {
+      async (members, cut) => {
         const genesis = genesisWith([])
         let regs = AuthorityRegisters.initial(genesis)
         let t = 1_000
@@ -157,11 +157,11 @@ describe('key groups follow their target (Layer 3)', () => {
  * page) joins on its attestation, and an unnamed one (which reads only as `@signed-in`) waits.
  */
 describe('approval scope (Layer 3)', () => {
-  it('under every, no attestation alone admits; under unnamed, exactly named accounts are admitted', () => {
-    fc.assert(fc.property(
+  it('under every, no attestation alone admits; under unnamed, exactly named accounts are admitted', async () => {
+    await fc.assert(fc.asyncProperty(
       fc.constantFrom<'unnamed' | 'every'>('unnamed', 'every'),
       fc.array(fc.record({ device: fc.nat({ max: devices.length - 1 }), account: fc.constantFrom('acct:owner', 'mail:ada', 'mail:eve') }), { minLength: 1, maxLength: 4 }),
-      (scope, attempts) => {
+      async (scope, attempts) => {
         const genesis = genesisWith([{ subject: '@signed-in', role: 'reader', target: 'page' }])
         let regs = AuthorityRegisters.initial(genesis)
         let t = 1_000
@@ -223,8 +223,8 @@ describe('open pages and organization group grants (Layer 3)', () => {
     fc.record({ kind: fc.constant('accountRole' as const), device: fc.nat({ max: devices.length - 1 }), role: fc.constantFrom<'reader' | 'writer' | null>(null, 'reader', 'writer') }),
   )
 
-  it('each device holds exactly its subjects\' standing grants, and the role view agrees', () => {
-    fc.assert(fc.property(fc.array(step, { minLength: 1, maxLength: 10 }), steps => {
+  it('each device holds exactly its subjects\' standing grants, and the role view agrees', async () => {
+    await fc.assert(fc.asyncProperty(fc.array(step, { minLength: 1, maxLength: 10 }), async steps => {
       const genesis = genesisWith([])
       let regs = AuthorityRegisters.initial(genesis)
       let t = 1_000
@@ -339,8 +339,8 @@ describe('quorum governance (Layer 3)', () => {
     },
   )
 
-  it('applies a proposal iff its distinct eligible endorsing accounts reach the threshold', () => {
-    fc.assert(fc.property(fc.integer({ min: 1, max: 3 }), fc.array(step, { minLength: 1, maxLength: 12 }), (threshold, steps) => {
+  it('applies a proposal iff its distinct eligible endorsing accounts reach the threshold', async () => {
+    await fc.assert(fc.asyncProperty(fc.integer({ min: 1, max: 3 }), fc.array(step, { minLength: 1, maxLength: 12 }), async (threshold, steps) => {
       const genesis = genesisWith([])
       let regs = AuthorityRegisters.initial(genesis)
       const history: { fact: ReturnType<typeof createAuthorityFact>; timeMs: number }[] = []
@@ -432,12 +432,12 @@ describe('quorum governance (Layer 3)', () => {
  */
 describe('grants name device keys by principal id (Layer 3)', () => {
   const G = 'b'.repeat(64)
-  it('admits exactly those whose key is listed; a whole key is refused', () => {
-    fc.assert(fc.property(
+  it('admits exactly those whose key is listed; a whole key is refused', async () => {
+    await fc.assert(fc.asyncProperty(
       fc.subarray([0, 1, 2]),
       fc.array(fc.record({ role: fc.constantFrom(...ROLES), account: fc.option(fc.constantFrom(...ACCOUNTS), { nil: undefined }) }), { minLength: 3, maxLength: 3 }),
       fc.option(fc.nat({ max: devices.length - 1 }), { nil: undefined }),
-      (listed, members, whole) => {
+      async (listed, members, whole) => {
         const genesis = genesisWith([])
         let regs = AuthorityRegisters.initial(genesis)
         let t = 1_000
@@ -469,14 +469,14 @@ describe('grants name device keys by principal id (Layer 3)', () => {
     ), { numRuns: 40 })
   })
 
-  it('takes pid:<entry> as a device exactly when the entry is 64 lowercase hex', () => {
+  it('takes pid:<entry> as a device exactly when the entry is 64 lowercase hex', async () => {
     const entry = fc.oneof(
       fc.stringMatching(/^[0-9a-f]{64}$/u),
       fc.stringMatching(/^[0-9a-fA-F]{1,80}$/u),
       fc.constant(owner.publicKeyHex),
       fc.string({ maxLength: 70 }),
     )
-    fc.assert(fc.property(entry, e => {
+    await fc.assert(fc.asyncProperty(entry, async e => {
       expect(subjectKind(`pid:${e}`) === 'device').toBe(/^[0-9a-f]{64}$/u.test(e))
     }))
     expect(deviceSubjectOf(owner.id)).toMatch(/^pid:[0-9a-f]{64}$/u)

@@ -5,8 +5,8 @@ import { describe, expect, it, vi, type TestContext } from 'vitest'
 import { utf8 } from '@chronolog/canonical'
 import { ContentAddressedStore, MemoryBytesStore, casRef, putBlobDag, putPackageDag } from '@chronolog/records'
 import {
-  WASI_PROCESS_DESCRIPTOR_FORMAT, WASI_PROCESS_PROFILE, WASI_PROC_V3_DESCRIPTOR_FORMAT, WASI_PROC_V3_PROFILE,
-  clearPureWasiProcV3Memo, createWasiRunLane, putWasiProcessDescriptor, putWasiProcV3Descriptor,
+  WASI_PROC_V3_DESCRIPTOR_FORMAT, WASI_PROC_V3_PROFILE,
+  clearPureWasiProcV3Memo, createWasiRunLane, putWasiProcV3Descriptor,
 } from '@chronolog/materializer'
 import { nodeReducerEndpoint } from './reducer-host-node.js'
 import { buildInvocationWasiProcWasm } from '../../materializer/src/wasi-process-test-fixture.js'
@@ -45,14 +45,9 @@ import { put, get } from 'chronolog:cas';
 export default {
   reduce(state, tx, ctx) {
     const stdin = 'cas:sha256-' + put(tx.payload.stdin);
-    const result = derive({ fn: ctx.config.derive.descriptors[0], inputs: {
-      inputs: { stdin },
-      params: { args: ['echo'], env: {}, intentId: tx.opId, authorTimestampMs: tx.authorTimestampMs, pageRoots: [] },
-    }, context: null });
+    const result = derive({ fn: ctx.config.derive.descriptors[0], inputs: { args: ['echo'], stdinRef: stdin, intentId: tx.opId, timeMs: tx.authorTimestampMs }, context: null });
     if (result.rejected) return { ok: false, code: result.rejected };
-    const node = JSON.parse(get(result.stdoutRef));
-    let text = '';
-    for (let i = 0; i < node.bytesHex.length; i += 2) text += String.fromCharCode(parseInt(node.bytesHex.slice(i, i + 2), 16));
+    const text = result.stdout;
     return { ok: true, state: { runs: (state?.runs ?? 0) + 1, last: text } };
   },
   query(state) { return state; },
@@ -339,9 +334,9 @@ describe('LogApplicationSession.branch', () => {
     context.onTestFinished(() => app.close())
     await app.sync()
     const wasm = await putBlobDag(app.cas, buildInvocationWasiProcWasm(), 'public')
-    const descriptor = await putWasiProcessDescriptor(app.cas, {
-      format: WASI_PROCESS_DESCRIPTOR_FORMAT,
-      profile: WASI_PROCESS_PROFILE,
+    const descriptor = await putWasiProcV3Descriptor(app.cas, {
+      format: WASI_PROC_V3_DESCRIPTOR_FORMAT,
+      profile: WASI_PROC_V3_PROFILE,
       program: casRef(wasm.hash),
       maxMemoryBytes: 1024 * 1024,
       maxFuel: 1_000_000,
@@ -835,7 +830,7 @@ describe('LogApplicationSession.branch', () => {
     }, 'public')
     const bound = await ownerApp.session.bindTopic({
       domain: 'app',
-      topic: 'jobs',
+      topic: 'jobs/*',
       module: mod.ref,
       config: { instanceCommands: ['spawn'] },
     })

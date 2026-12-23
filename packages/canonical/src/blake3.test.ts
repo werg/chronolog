@@ -1,4 +1,4 @@
-import { blake3 } from '@noble/hashes/blake3'
+import { blake3 } from '@noble/hashes/blake3.js'
 import { describe, expect, it } from 'vitest'
 import { blake3Key, blake3Keyed, blake3Sync } from './blake3.js'
 import { bytesToHex, utf8 } from './bytes.js'

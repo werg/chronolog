@@ -10,7 +10,7 @@
  *   - the stored rows, read back in any order, are the same registers and take the next fact the same way.
  */
 import { describe, expect, it } from 'vitest'
-import fc from 'fast-check'
+import * as fc from 'fast-check'
 import { bytesToHex, sha256Sync, utf8 } from '@chronolog/canonical'
 import {
   genesisSigners,

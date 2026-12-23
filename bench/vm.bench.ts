@@ -36,8 +36,8 @@ export default {
 }`
 const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
 const hash = await cas.put(utf8(SOURCE), [], 'private')
-const stdHash = await cas.put(utf8(standardProgramSource('chronolog/crdt')), [], 'public')
-const reducerHash = await cas.put(utf8(standardProgramSource('chronolog/reducer')), [], 'public')
+const stdHash = await cas.put(utf8(await standardProgramSource('chronolog/crdt')), [], 'public')
+const reducerHash = await cas.put(utf8(await standardProgramSource('chronolog/reducer')), [], 'public')
 const sqlHash = await cas.put(utf8(SQL_SOURCE), [], 'private')
 
 type Case = readonly [label: string, run: () => unknown]
@@ -58,7 +58,7 @@ async function measure(title: string, cases: readonly Case[], n = N): Promise<vo
 
 const base = {
   builtins: {}, exportName: 'default', logId: 'ab'.repeat(32), topics: {}, cas, casPartition: 'private' as const, readOnly: false,
-  executionState: null, publicOnly: false, maxMemoryBytes: 64 * 1024 * 1024, maxFuel: 200_000,
+  maxMemoryBytes: 64 * 1024 * 1024, maxFuel: 200_000,
   tx: { opId: '0'.repeat(64), author: '1'.repeat(64), authorTimestampMs: 1, operationId: 'x' },
 }
 const kvInput: ReducerInvocationInput = {
@@ -87,7 +87,8 @@ const rt = qjs.newRuntime()
 rt.setMemoryLimit(64 * 1024 * 1024)
 rt.setMaxStackSize(512 * 1024)
 rt.setInterruptHandler(() => false)
-rt.setModuleLoader((name: string) => name === 'std' ? standardProgramSource('chronolog/quotas') : SOURCE)
+const QUOTAS = await standardProgramSource('chronolog/quotas')
+rt.setModuleLoader((name: string) => name === 'std' ? QUOTAS : SOURCE)
 // quickjs-emscripten DefaultIntrinsics minus Date (what QuickJsSandbox uses).
 const NO_DATE = { intrinsics: { BaseObjects: true, Date: false, Eval: true, StringNormalize: true, RegExp: true, JSON: true, Proxy: true, MapSet: true, TypedArrays: true, Promise: true } }
 type QuickJSContext = ReturnType<typeof rt.newContext>

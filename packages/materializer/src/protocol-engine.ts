@@ -4,7 +4,7 @@ import { assertInterpretationRef, interpretationCommitment } from '@chronolog/pr
 export type ProtocolEngineProfile = 'raft-cft' | 'tendermint-bft'
 export const PROTOCOL_ENGINE_WIRE = 'chronolog-consensus-step/v1'
 export const PROTOCOL_ENGINE_MAX_BYTES = 16 * 1024 * 1024
-export const PROTOCOL_ENGINE_CORES = Object.freeze({ 'raft-cft': 'raft-rs@0.7.0', 'tendermint-bft': 'malachite-driver@0.5.0' })
+export const PROTOCOL_ENGINE_CORES = Object.freeze({ 'raft-cft': 'raft-rs@0.7.0', 'tendermint-bft': 'malachite-driver@0.9.0' })
 
 /** Every permitted artifact is pinned by the on-log driver's configuration. */
 export interface ProtocolEngineManifest {

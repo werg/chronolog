@@ -3,7 +3,7 @@
  * makes it run longer, `TREE_SEED` elsewhere. The harder attacks on the core are in rust/core/tree/tests/attack.rs.
  */
 import { expect, it } from 'vitest'
-import { type Edit, keyOf, Tree, treeNodes } from './index.js'
+import { keyOf, Tree, treeNodes } from './index.js'
 import { check as checkAlone } from './check.js'
 import * as oracle from './oracle/index.js'
 import { modelKey, modelWritten } from './oracle/model.test-support.js'
@@ -62,7 +62,7 @@ it('one answer and one next root, by the whole tree, by a witness, by the oracle
       expect(hex(root)).toBe(hex(modelWritten(state, models, by)))
       // Edits that make sense, on the plain value too
       const next: State = state instanceof Map ? new Map(state) : [...state]
-      const edits: Edit[] = []
+      const edits: oracle.Edit[] = []
       if (next instanceof Map) {
         for (const step of new Set(Array.from({ length: 1 + roll(5) }, () => (next.size > 0 && roll(3) ? pick([...next.keys()]) : pick(near))))) {
           if (roll(2)) { next.delete(step); edits.push({ path: [step], gone: true }) } else { const v = value(1, 4); next.set(step, v); edits.push({ path: [step], value: v }) }

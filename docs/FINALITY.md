@@ -242,6 +242,105 @@ own clock before the binding arrived is folded and refused like any other write.
 This needs no consensus: each fact gets its own yes-or-no decision, and the two quorums intersect.
 Signers never have to agree on a sequence, because the order is authored.
 
+### The edge of a window
+
+A fact that reaches half of the signers just before its window closes and the other half just after
+has neither quorum, votes never change, and it stays undecided for good, with everything after it.
+One author can do that on purpose, and a slow connection does it by itself: with two of three
+closers left, one lists a fact and the other signs past it.
+
+So what votes leave open is settled in a second part, by agreement (`vote-closing.ts`). The voters
+agree on one **closing**: a time, and what is in up to it since the closing before. All else is out.
+A consensus engine decides, and a closing is one question to it, however many facts it is about.
+
+- **A proposal names the time and votes:** of each voter one that closes that time, together weighing at
+  least `W - e`. What is in is not in it, everybody works it out from these votes, each with those before
+  it. So all come to the same answer, whatever else they hold, and a voter who is away holds nobody up.
+- **The answer is a digest** over the time and the copies that are in ([ENTRY_FORMAT.md](ENTRY_FORMAT.md) §11). So one entry can be shown to be in
+  without the others. Each copy counts by itself: an entry sealed twice for two keys of its group is listed twice.
+- **A fact is in** if more than `e` listed it in time, so at least one honest voter, and if nobody can
+  hold it to be refused, however those not named voted and whomever the liars showed something else.
+- **It never contradicts the votes.** What anybody holds to be accepted by votes is in every closing over
+  its time, what anybody holds to be refused is in none, and later votes change nothing about that. For
+  that, the weight that accepts and the weight that refuses must be more than `W + 3e` together
+  (`voteWeights`): `floor((W + 3e) / 2) + 1` accepts, unless the policy asks for more.
+- **More weight than before:** with four voters and one that may lie, votes alone settle a fact only if
+  all four say the same. The second part does it with three.
+- **Less than a third may lie,** or nothing could be settled. If voters leave and the policy's number no
+  longer fits, that many count as may lie as those who remain allow, `floor((W - 1) / 3)` at most
+  (`mayLie`), from the entry on that takes them out. Once enough are back, the policy's number holds
+  again. So a lost device can always be taken out. Each fact goes by the voters of its own time.
+- **A closing lies in one stretch of voters.** The chain of closings begins anew when the voters change.
+  Nobody votes for a closing of the new stretch, and nobody counts one, before all of the stretch before
+  is final. A device that is taken out counts until then. What keeps it to one result is the check when it is counted.
+  The one before voting only saves an answer that nobody could use yet.
+- **One that names a vote or a copy not held here** waits for it, and says which (`judgeClosing`). Some honest voter has it.
+
+**Who holds back:** if voters weighing more than `e` stay away, neither part goes on until one is back.
+Nobody ever decides differently.
+
+**Roots stand beside all that.** A signer's root with a cut counts as soon as its vote is here, whatever is missing before it in the
+chain, and a lie in the chain takes no root away. The latest cut counts for which signers with enough weight give the same root, under the same step of
+the log and the same state of the authority (`VoteBook.latestRoot`). Of a signer that gives one cut two roots, neither counts there.
+
+**Not wired yet:** votes as entries, what counts of them and what makes a closing are built
+(`vote-book.ts`, `vote-decision.ts`, `vote-closing.ts`), and so is the driver that asks the engine
+([one question at a time](CONSENSUS_ENGINES.md#one-question-at-a-time)). No session uses them yet, and signers
+still sign statements. Those count by the policy's quorum alone, and what they leave open stays open.
+
+### Members who validate while present
+
+`presentSegments` (`member-presence.ts`) says who signs in each period, from the authority's final
+entries alone. Each member present signs one list a period of everybody who answered it. Whoever is
+on more lists than may lie is present in the next one, so the liars alone bring nobody in and keep
+nobody out. How many may lie (`L`) is a share of all enrolled, since those who lie may always be
+awake. More than `3 L` must be present; if fewer would be, those of the period before go on. A
+segment carries its `L` (`SignerSegment.liars`), and with `n` signers a fact is in with more than
+`(n + L) / 2` of them. **Not wired yet:** no policy names it, and nobody signs such lists.
+
+### Histories by topic
+
+`topic-histories.ts` decides the same question without windows. Signers vote on what comes next in the
+history of each topic an entry writes, each for the first entry it holds. A change of who may write comes
+first, a strong one (two keys, or switching a device off) before one by a single key, and then the date decides. More than `(n + 3 L) / 2` of
+`n` make it final at once, in one exchange. Only an entry that writes the topic and is dated after the last
+one there can come next, and only if the application lets it stand there (`MayComeNext`), above all because its
+author may write the topic. A voter names an entry some time after its date, so that an earlier one can still come.
+Counted from when it arrived, somebody could put that off for good by sending one after another, each dated a little earlier.
+Where only the first one gets anything, as with a thing that is sold whole, it names one at once.
+An entry that may be much work waits longer (`workMs`), and smaller ones go past it meanwhile, so nobody else's payment stands behind it.
+Where a voter can't tell yet whether an entry may come next, it asks for what is missing. Such entries hold up the others only once,
+however many there are, or anybody could stop a topic with some that nobody can judge. The same goes for an entry that the voter has named in its author's topic
+and that isn't decided there yet, also where nothing else waits: otherwise whoever watches a buyer could be quicker each time.
+Once an entry over several things had a place there and came to nothing, whoever wants just this one goes first. An entry counts when it is final in every topic it writes. It is out as soon as
+one of them has gone past its date without it, and is then dated anew.
+An entry that writes two topics can wait up to 10 s after a strong change in one of them: it is dated after that change, and in the other topic nobody votes for it before its date. An ordinary entry may be dated up to
+now or right after the last one, and a change a few seconds ahead, so whoever is to be taken off can't get past it. A closing
+stands in the topics' order like an entry that writes all of them: once it is final, everything dated before it is in or out. It is no entry
+itself, but the next place in the domain's own history, and its digest says which copies are in ([the edge of a window](#the-edge-of-a-window)).
+A voter doesn't name one as long as an entry before it is being decided in its author's topic, or the closing would overtake a payment.
+
+If the signers do not agree, they settle that one place with Malachite. A proposal carries the votes of
+just enough signers to leave out no more than may lie, and they leave no choice (`placeProposal`): it is
+the entry with more than half of them, else the first one they name that isn't dated too far ahead by the clock of whoever checks it. So whatever is final by
+votes is all that can be proposed, and a proposer that lies cannot prefer a later entry. Both steps
+together are Bosco (Song and van Renesse, 2008).
+
+One exchange needs `n > 5 L` where the liars do not help, the second step `n > 3 L`. There are never two
+results, however late votes are, since nothing that keeps them apart goes by time. Clocks only say from
+when an entry may be voted for. **Not wired yet:** the
+second step has its driver ([one question at a time](CONSENSUS_ENGINES.md#one-question-at-a-time)), and no session opens it. A domain that takes entries written long ago keeps its windows, since a
+history does not go back.
+
+### The draw
+
+With many members each topic is decided by a group of them (`member-groups.ts`). Whoever enrols fixes a
+hash chain with a number for each period. Once the list of those present is closed, eight openers drawn
+from all of them publish their next numbers, and the next seed is the hash of the last one and of the
+numbers that are in. Keeping numbers back is all a liar can do, which gives at most 256 seeds to choose
+from, and the groups are large enough for that. **Not wired yet.** A domain that takes entries written long
+ago keeps its windows, since a history does not go back.
+
 ### Equivocating signers
 
 A signer equivocates when it shows two replicas different chains. Replicas detect it once both chains
@@ -434,6 +533,9 @@ What goes, for both:
 
 - The service hands out neither the body nor any content that only this fact declared. In a private
   domain that is the sealed entry, so an old copy of the group's key gets nothing from the service.
+- It deletes the bytes in the same commit, with everything only that content linked. What another fact
+  names, or another log in the same store, stays. In a bucket the objects themselves go later: after the
+  grace for readers, and packs at the next sweep ([deleting](PERFORMANCE.md#a-log-in-a-bucket)).
 - The service drops the domain's earlier checkpoints as soon as there is a new one, since their state
   may hold the content.
 - Devices no longer pass the fact on, neither over links nor in exports nor when they give a service
@@ -441,11 +543,21 @@ What goes, for both:
 
 What can't be recalled:
 
-- Copies on devices that already have the fact, and in HTTP caches on the way.
+- Copies on devices that already have the fact or its content, and in their browsers' caches. A device
+  hands content it holds on to the peers linked to it, by its hash.
+- Copies in a host's cache in front of the service, unless the host sees to it. Content is served as
+  unchangeable, for a year. A host keeps a number per log that rises with every `withdraw` and `hide`
+  (`authorityListener` tells it) and puts it into the cache's keys: then no older copy is found.
+- Content somebody sends again. It is there again once a new fact names it.
 - What a program keeps of it in its state. The state must stay the same everywhere, so only a command
   of the program can remove that.
-- The stored bytes, until the operator's next sweep (`sweepUnretainedRoots`). Nobody gets them from the
-  service in the meantime, unless another log on it holds the same content.
+
+**Removing a person** is something else. It takes nothing back, but they get nothing new: the groups they
+were in go on with a new key, and what is written from then on is sealed with that one. The address of a
+page stays the same. Whoever knows it and a piece of content's hash can still fetch it; content of a private
+domain comes sealed, so an old key opens what it opened before and nothing later. The service asks for no
+right on each read of content, since that would cost page loads a request. Whoever could read something
+once may have kept it anyway.
 
 No program can fold a fact without its body. A device that never had a hidden fact therefore starts
 from a checkpoint past it. An owner's or administrator's device publishes one when it hides something,
@@ -680,7 +792,7 @@ of it.
 A device that starts a domain from a checkpoint reads the anchor statements after it, not every
 statement since the page began. The checkpoint's header (`anchorHeads`, signed through the
 claimed root) names each signer's chain head: the signer's last statement dated at or before the
-cut, by seq and hash, with the listings its earlier statements made that the checkpoint does not
+cut, by seq, time and hash, with the listings its earlier statements made that the checkpoint does not
 settle (`carried`: the first listing of each id its publisher cannot place as a fact dated at or
 before the cut, at the time the listing shows). The device starts each such chain there
 (`AnchorBook.startAt`):
@@ -824,8 +936,8 @@ authority starts from the genesis the page was opened with, so the device knows 
 before anything arrives.
 
 Links carry facts, statements, keys, registry program bodies and checkpoints, not other content:
-a topic's reducer module that is not already in the device's store (a public checkpoint carries its
-working set) and blobs are still fetched from the service by hash. A device that reaches no service
+a topic's reducer module that is not already in the device's store (a checkpoint brings its
+programs along) and blobs are still fetched from the service by hash. A device that reaches no service
 at all reads a domain over its links only once those are held.
 
 ### Service connection: one hibernating socket
@@ -846,36 +958,33 @@ signed.
 
 ## Time-sensitive features
 
-Each feature, the clock it read before, and what it needs now. "Fold" means every replica must agree.
-"Local" means one node decides alone.
+What each feature reads. "Fold" means every replica must agree. "Local" means one node decides alone.
 
-| Feature | Where | Clock before | Fold or local | Needs now |
-| --- | --- | --- | --- | --- |
-| Authority order and permission positions | `log-authority-view.ts`, `domain-fold.ts` | Notary receipt | Fold | Author time, with anchors bounding backdating (the revocation window) |
-| Finality (watermark), `queryFinal`, settled history | `log-session.ts` | Service clock − 5 s | Fold boundary | The final cut from anchors |
-| Arrival-order domains | `log-session.ts` | Notary receipt | Fold | Removed |
-| Join attestation freshness (`IssuedAt − skew <= Now <= Expires`) | `datalog-authority.ts` | Receipt time vs issuer clock | Fold | Author time. The issuer's `issuedAtMs` is a lower bound, and anchors bound expiry stretching to `slackMs` |
-| Guest attestation (`guestStanding`, 30 s PoP skew) | `datalog-authority.ts` | Author time (data fold), receipt time (service) | Fold | Author time in both. Anchors bound expiry |
-| Invites (`expiresAtMs`, `maxUses`) | `datalog-authority.ts` | Receipt time | Fold | Author time with anchors. Use counts are order-only |
-| Proposals (expiry, lapse) | `datalog-authority.ts` | Receipt time | Fold | Author time with anchors |
-| Recovery delay (`requestedAtMs + delayMs`) | `datalog-authority.ts` | Receipt time | Fold | Author time. A not-before check is bounded by the hold rule. Choose `delayMs >> maxFutureSkewMs` |
-| Delegation `expiresAtMs`, `maxStalenessMs` | `datalog-authority.ts` | Target receipt time vs source cut | Fold | Author time with anchors. The source cut must be final (signed exported cut at `F`) |
-| Key epochs, `minWriteEpoch` | `datalog-authority.ts` | Receipt position | Fold | Authored position with anchors. `maxOpsPerEpoch` counts facts and needs no clock |
-| Token-bucket quotas | `chronolog/quotas` (`std/programs/quotas.mjs`) | Author time | Fold | Author time with anchors and the hold rule (future dating refills a bucket by at most `maxFutureSkewMs`) |
-| Reducer clock (`op_time()`, `ctx.authorTimeMs`, proc-tree deadlines) | materializer, `log-programs.ts` | Author time | Fold | Unchanged |
-| Sudo vote deadlines (request author time + 120 s) | chronolog-os `os-services-topic.mjs` | Author time | Fold | Author time with anchors. A late vote can be backdated only within the open window, so sensitive domains use `slackMs` below the vote period |
-| Proc timers (fire when `authorTime >= nextDeadlineMs`) | proc-tree std program | Author time | Fold | Author time and the hold rule. Firing early is bounded by `maxFutureSkewMs` |
-| Tendriller `TENDRIL_PROC_TIMERS` | `tools/cli/lib/proc-timers.mjs` in the Tendriller repository | Author time (`session.nextAuthorTime`) | Fold | Unchanged. A timer reads the process tree as the device holds it and never waits for finality |
-| Tendriller key delivery | `server/src/log-service.ts` | Watermark | Local | Authority finality: trigger on a new final cut |
-| Checkpoint claims | `log-service-runtime.ts` | Watermark | Fold-relevant | The final cut `F`. When to publish stays local |
-| Pruning (`HISTORY_PRUNED`) | `log-service-runtime.ts` | Service clock and watermark | Local | Behind a checkpoint at a final cut. The age floor stays local |
-| Exported view cuts, foreign import staleness | `log-service-runtime.ts`, `log-session-foreign.ts` | Notary-signed service time | Fold | Exporter-signed cut at `F` |
-| Request freshness, signal nonces | `log-service-runtime.ts` | Service clock | Local | Unchanged (a service guarding its own API) |
-| Ingress rate limit | `log-service-runtime.ts` | Service clock | Local | Unchanged (a service guarding its storage) |
-| Guest limits on facts | `log-guest-quota.ts`, `log-session.ts`, `log-service-runtime.ts` | Service clock (in-memory windows) | Local | Author-time windows in authored order, decided in the fold; refused as `quota` ([guest limits](#guest-limits)) |
-| Guest limits on content uploads | `log-service-runtime.ts` | Service clock | Local | Unchanged, with the window's guest facts counted |
-| Signal frames (TTL 120 s, skew 30 s), presence TTL | `log-signal-frame.ts`, `log-signals.ts` | Issuer vs receiver clock | Local | Read on the receiver's clock: a frame from a device whose clock is off by more than 30 s, up to the request freshness (5 min), counts as issued on arrival and lives as long as its sender gave it (`signalClockOffset`). Devices further apart than 30 s used to drop each other's frames and never linked |
-| Game simulation ticks | none found | | | A reducer tick is a fact. It reads author time like proc timers |
+| Feature | Where | Fold or local | Time it reads |
+| --- | --- | --- | --- |
+| Authority order and permission positions | `log-authority-view.ts`, `domain-fold.ts` | Fold | Author time, with anchors bounding backdating (the revocation window) |
+| Finality, `queryFinal`, settled history | `log-session.ts` | Fold boundary | The final cut from anchors |
+| Join attestation freshness (`IssuedAt − skew <= Now <= Expires`) | `datalog-authority.ts` | Fold | Author time. The issuer's `issuedAtMs` is a lower bound, and anchors bound expiry stretching to `slackMs` |
+| Guest attestation (`guestStanding`, 30 s PoP skew) | `datalog-authority.ts` | Fold | Author time in both. Anchors bound expiry |
+| Invites (`expiresAtMs`, `maxUses`) | `datalog-authority.ts` | Fold | Author time with anchors. Use counts are order-only |
+| Proposals (expiry, lapse) | `datalog-authority.ts` | Fold | Author time with anchors |
+| Recovery delay (`requestedAtMs + delayMs`) | `datalog-authority.ts` | Fold | Author time. A not-before check is bounded by the hold rule. Choose `delayMs >> maxFutureSkewMs` |
+| Delegation `expiresAtMs`, `maxStalenessMs` | `datalog-authority.ts` | Fold | Author time with anchors. The source cut must be final (signed exported cut at `F`) |
+| Key epochs, `minWriteEpoch` | `datalog-authority.ts` | Fold | Authored position with anchors. `maxOpsPerEpoch` counts facts and needs no clock |
+| Token-bucket quotas | `chronolog/quotas` (`std/programs/quotas.mjs`) | Fold | Author time with anchors and the hold rule (future dating refills a bucket by at most `maxFutureSkewMs`) |
+| Reducer clock (`op_time()`, `ctx.authorTimeMs`, proc-tree deadlines) | materializer, `log-programs.ts` | Fold | Author time |
+| Sudo vote deadlines (request author time + 120 s) | chronolog-os `os-services-topic.mjs` | Fold | Author time with anchors. A late vote can be backdated only within the open window, so sensitive domains use `slackMs` below the vote period |
+| Proc timers (fire when `authorTime >= nextDeadlineMs`) | proc-tree std program | Fold | Author time and the hold rule. Firing early is bounded by `maxFutureSkewMs` |
+| Tendriller `TENDRIL_PROC_TIMERS` | `tools/cli/lib/proc-timers.mjs` in the Tendriller repository | Fold | Author time (`session.nextAuthorTime`). A timer reads the process tree as the device holds it and never waits for finality |
+| Tendriller key delivery | `server/src/log-service.ts` | Local | Authority finality: a new final cut triggers it |
+| Checkpoints | `log-service-runtime.ts` | Fold-relevant | The final cut `F`. When to publish stays local |
+| Pruning (`HISTORY_PRUNED`) | `log-service-runtime.ts` | Local | Behind a checkpoint at a final cut. The age floor stays local |
+| Exported view cuts, foreign import staleness | `log-service-runtime.ts`, `log-session-foreign.ts` | Fold | The exporter's signed cut at `F` |
+| Request freshness, signal nonces | `log-service-runtime.ts` | Local | The service's clock (it guards its own API) |
+| Ingress rate limit | `log-service-runtime.ts` | Local | The service's clock (it guards its storage) |
+| Guest limits on facts | `log-guest-quota.ts`, `log-session.ts`, `log-service-runtime.ts` | Fold | Author-time windows in authored order; refused as `quota` ([guest limits](#guest-limits)) |
+| Guest limits on content uploads | `log-service-runtime.ts` | Local | The service's clock, with the window's guest facts counted |
+| Signal frames (TTL 120 s, skew 30 s), presence TTL | `log-signal-frame.ts`, `log-signals.ts` | Local | The receiver's clock: a frame from a device whose clock is off by more than 30 s, up to the request freshness (5 min), counts as issued on arrival and lives as long as its sender gave it (`signalClockOffset`) |
 
 Nothing on this list needs trusted time. Expiries need anchors to bound backdating, not-before checks
 need the hold rule, and the rest is local.

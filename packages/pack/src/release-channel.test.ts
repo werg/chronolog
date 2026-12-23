@@ -300,7 +300,7 @@ describe('Workstreams C & D: Chronolog-as-Git dev -> staging -> production, upgr
 
     // Locally instantiated migration derivation differs per downstream state root S_before!
     const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
-    const mp = { pkgRef: `cas:sha256-${'7'.repeat(64)}`, profile: 'wasi-proc-v3' as const, fromSchemaVersions: ['1'], toSchemaVersion: '2' }
+    const mp = { pkgRef: `cas:sha256-${'7'.repeat(64)}`, profile: 'quickjs-inline' as const, fromSchemaVersions: ['1'], toSchemaVersion: '2' }
     const dA = await instantiateLocalMigrationDerivation(cas, { migrationProgram: mp, preMigrationStateRef: `cas:sha256-${'1'.repeat(64)}`, currentSchemaVersion: '1' })
     const dB = await instantiateLocalMigrationDerivation(cas, { migrationProgram: mp, preMigrationStateRef: `cas:sha256-${'2'.repeat(64)}`, currentSchemaVersion: '1' })
     expect(dA.drvRef).not.toBe(dB.drvRef)

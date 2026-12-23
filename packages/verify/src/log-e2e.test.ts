@@ -24,13 +24,14 @@ import {
   notaryPolicy,
   ProgramRejectedError,
   reconcilePeerSessions,
+  stateRootOf,
 } from '@chronolog/peer-session'
 import type { DomainProgram, HostRequestAction, LogPrincipalIdentity } from '@chronolog/peer-session'
 
 const signed = <B>(signer: LogPrincipalIdentity, action: HostRequestAction, logId: string, body: B) =>
   signHostRequest({ action, logId, body, issuedAtMs: clock.ms, signer })
 import { QuickJsSandbox, seedStandardModules } from '@chronolog/materializer'
-import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
+import { computeCasHash, ContentAddressedStore, encodeCasNode, MemoryBytesStore } from '@chronolog/records'
 
 /** Manual clock for the service and devices: tests set the time rather than pass it to each call. */
 const clock = { ms: 0, now: (): number => clock.ms, set(ms: number): void { clock.ms = ms } }
@@ -135,7 +136,7 @@ describe('End-to-End Log Service & Session Acceptance Suite', () => {
     clock.set(1_700_000_001_000)
     await ownerSession.syncWithHost()
     const pubCpRoot = await host.cas.put(utf8('public-cp-h1'), [], 'public')
-    const publicCheckpoint = await publishCheckpointClaim(host, genesis.logId, { domain: 'public', throughMs: clock.ms, stateRoot: pubCpRoot, content: [], signer: owner })
+    const publicCheckpoint = await publishCheckpointClaim(host, genesis.logId, { domain: 'public', throughMs: clock.ms, stateRoot: pubCpRoot, state: null, signer: owner })
 
     await ownerSession.authorCommand({ domain: 'public', topic: 'feed', command: 'add', input: { text: 'pub-2-delta' }, authorTimeMs: 1_700_000_002_000 })
     await ownerSession.authorCommand({ domain: 'private', topic: 'notes', command: 'add', input: { text: 'priv-secret' }, authorTimeMs: 1_700_000_002_500 })
@@ -312,7 +313,7 @@ describe('End-to-End Log Service & Session Acceptance Suite', () => {
     expect(p2p.a.factsSent).toBeGreaterThanOrEqual(6)
     expect(p2p.a.factsReceived).toBe(6)
     expect(p2p.b.factsReceived).toBe(p2p.a.factsSent)
-    expect(peerB.getEngine('app').computeStateRoot()).toBe(peerC.getEngine('app').computeStateRoot())
+    expect(stateRootOf(peerB.getEngine('app'))).toBe(stateRootOf(peerC.getEngine('app')))
 
     // Sealed author times: Negentropy strictly keys by (0, factId)
     const hiddenPeer = makePeer(carol, true)
@@ -331,9 +332,9 @@ describe('End-to-End Log Service & Session Acceptance Suite', () => {
     const hostRec = await peerA.reconcileWithHost('app')
     expect(hostRec.hostMissingIds).toHaveLength(0)
 
-    const rootA = peerA.getEngine('app').computeStateRoot()
-    const rootB = peerB.getEngine('app').computeStateRoot()
-    const rootC = peerC.getEngine('app').computeStateRoot()
+    const rootA = stateRootOf(peerA.getEngine('app'))
+    const rootB = stateRootOf(peerB.getEngine('app'))
+    const rootC = stateRootOf(peerC.getEngine('app'))
     expect(rootA).toBe(rootB)
     expect(rootB).toBe(rootC)
 
@@ -656,7 +657,7 @@ describe('End-to-End Log Service & Session Acceptance Suite', () => {
   // =========================================================================
   // 6. Per-log reference-counted O(1) fork retention (+ local provisional cut)
   // =========================================================================
-  it('6. Per-log reference-counted retention, settled forks from the replayed state (never a checkpoint claim), and clean forks', async () => {
+  it('6. Settled forks from the replayed state (never a checkpoint claim), and clean forks', async () => {
     const host = new LogService({ now: clock.now })
     const alice = createLogIdentity()
     const groupId = bytesToHex(sha256Sync(utf8('group:private-repo')))
@@ -686,14 +687,11 @@ describe('End-to-End Log Service & Session Acceptance Suite', () => {
 
     const sharedLeaf = await host.cas.put(utf8('shared-repo-tree-blob'), [], 'public')
     const sharedCpRoot = await host.cas.put(utf8('shared-checkpoint-manifest'), [sharedLeaf], 'public')
-    await publishCheckpointClaim(host, parentGenesis.logId, { domain: 'repo', throughMs: clock.ms, stateRoot: sharedCpRoot, content: [], signer: alice })
+    await publishCheckpointClaim(host, parentGenesis.logId, { domain: 'repo', throughMs: clock.ms, stateRoot: sharedCpRoot, state: null, signer: alice })
 
-    // Also store a parent-only CAS blob that only the parent retains
-    const parentOnlyBlob = await host.cas.put(utf8('parent-only-ephemeral-artifact'), [], 'public')
-    await host.retainRoot(parentGenesis.logId, parentOnlyBlob)
-
-    expect(await host.getRootRefCount(sharedCpRoot)).toBe(1)
-    expect(await host.getRootRefCount(parentOnlyBlob)).toBe(1)
+    // Content of the parent alone
+    const bytes = utf8('parent-only-ephemeral-artifact'), parentOnlyBlob = computeCasHash(bytes)
+    await host.putContent(signed(alice, 'put_content', parentGenesis.logId, { nodes: [{ hash: parentOnlyBlob, encoded: encodeCasNode(bytes), partition: 'public' as const }], roots: [parentOnlyBlob] }))
 
     // 6a. Persistent full-history fork from the current view, unsynced offline edits included, inherits epoch keys
     parentSession.setOnline(false)
@@ -709,22 +707,19 @@ describe('End-to-End Log Service & Session Acceptance Suite', () => {
     const forkBase = persistentFork.childGenesis!.origin!.base!
     expect(forkBase).toMatchObject({ domain: 'repo', tailCount: 2, tailThrough: { authorTimeMs: 1500 } })
     // The fork goes on from the state the parent folds from that base, never from a root a
-    // checkpoint claim names: this claim's root is not that state, so the fork neither adopts nor retains it
+    // checkpoint claim names: this claim's root is not that state, so the fork does not adopt it
     const refolded = await parentSession.foldForkBase(forkBase)
     expect(refolded.kind).toBe('folded')
-    expect(persistentFork.descriptor.stateRoot).toBe(refolded.kind === 'folded' ? refolded.engine.computeStateRoot() : null)
+    expect(persistentFork.descriptor.stateRoot).toBe(refolded.kind === 'folded' ? stateRootOf(refolded.engine) : null)
     expect(persistentFork.descriptor.stateRoot).not.toBe(sharedCpRoot)
     expect(persistentFork.childLogId).toBeDefined()
     expect(persistentFork.inheritedGroupKeys?.get(groupId)?.get(1)).toEqual(epoch1Key)
-    expect(await host.getRootRefCount(sharedCpRoot)).toBe(1)
 
-    // Deleting the parent sweeps what only the parent retained; the child log lives on
-    await host.deleteLog(signed(alice, 'delete_log', parentGenesis.logId, {}))
-    expect(await host.getRootRefCount(parentOnlyBlob)).toBe(0)
+    // Deleting the parent takes its content; the child log in the same store goes on
+    expect(await host.hasCasNode(parentOnlyBlob)).toBe(true)
+    expect(await host.deleteLog(signed(alice, 'delete_log', parentGenesis.logId, {}))).toMatchObject({ deletedNodes: 1, sharedNodes: 0 })
     expect(await host.hasCasNode(parentOnlyBlob)).toBe(false)
-    expect(await host.getRootRefCount(sharedCpRoot)).toBe(0)
     expect((await host.genesisOf(persistentFork.childLogId!)).logId).toBe(persistentFork.childLogId)
-    await host.deleteLog(signed(alice, 'delete_log', persistentFork.childLogId!, {}))
 
     // 6b. Clean-fork disclosure-scoped SQLite-CAS reconstruction via session.fork + @chronolog/derivations!
     const sqliteDriver = await createSqliteCasDriver()
@@ -773,7 +768,6 @@ describe('End-to-End Log Service & Session Acceptance Suite', () => {
     expect(cleanFork.cleanForkResult?.rowsCopied).toBe(1)
     expect(cleanFork.inheritedGroupKeys).toBeUndefined() // Clean forks NEVER inherit parent epoch keys!
     expect(cleanFork.childLogId).toBeDefined()
-    expect(await cleanHost.getRootRefCount(cleanFork.cleanForkResult!.cleanDbRoot)).toBe(1)
   })
 
   // =========================================================================

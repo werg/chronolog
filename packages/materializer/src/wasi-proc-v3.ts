@@ -14,7 +14,9 @@ import {
   inflateRawBounded,
   parseCasRef,
   CasContentInvalidError,
+  CasMissingNodeError,
   readBlobDagSync,
+  statBlobDag,
   tryDecodeBlobTreeNode,
   openBlobDagSync,
   DEFAULT_CAS_MAX_CHUNK_BYTES,
@@ -25,7 +27,7 @@ import {
   type ContentAddressedStore,
 } from '@chronolog/records'
 import { HostFaultError, MissingContentNodesError, MissingDependencyError, PendingWasmCompileError } from './sandbox-errors.js'
-import { wasiProcessReceiptVerifier, WASI_PROCESS_VERIFIER_MEMORY, ZK_VERIFY_BUDGET, ZK_VERIFY_FUEL, type WasiProcessReceiptVerifier, type WasiProcessVerifierSource } from './wasi-process-verifier.js'
+import { isWasiProcessJournal, wasiProcessReceiptVerifier, WASI_PROCESS_VERIFIER_MEMORY, ZK_VERIFY_BUDGET, ZK_VERIFY_FUEL, type WasiProcessReceiptVerifier, type WasiProcessVerifierSource } from './wasi-process-verifier.js'
 import {
   committedPathOf, listingDigest, topicAnswerDigest, topicQueryKey, DRIVE_INLINE_WRITE_BYTES, driveTreeCommands, driveTreeDirs, getCommittedVfsChildren, getCommittedVfsEntry, INVALID_READ, isWasmMagic, loadWasiFault,
   missingInTree, movedInNames, movedPath, moveKeys, openCommittedVfsFile, PackageMounts, readDigest, recordedRead, stageDriveFiles, vfsEntryDigest, wasiDriveRoot,
@@ -66,8 +68,7 @@ import {
 /**
  * `wasi-proc-v3`: Chronolog-native Wasm process & process-tree derivation profile.
  *
- * Bridges the barbell between monolithic emulated Linux VMs (`vm/<name>`) and eager-copy WASI
- * filters (`wasi-proc-v2`):
+ * Runs a command, or a resident process step by step:
  * - Demand-paged `/mnt` mounted directly over `chronolog/vfs` Prolly + 4 KiB MerklePageFile,
  *   tracking fine-grained path/directory read digests so unrelated VFS edits keep claims valid.
  * - Immutable read-only CAS `/pkg/<name>` mounts (zero bytes copied into checkpoints).
@@ -2389,9 +2390,10 @@ function runSingleWasmInstance(
       return n
     },
     // zk_verify(receipt, receiptLen, journal, journalLen, image) -> 1 valid, 0 invalid, -2 bad
-    // arguments, -3 over the fixed verifier budget. `image` is 0 (the pinned reference image) or
-    // 32 bytes naming a jet image the caller has already decided to trust. The pinned verifier
-    // runs natively for a fixed charge: the verdict depends on the bytes alone.
+    // arguments, -3 over the fixed verifier budget, -4 a process proof (none is taken at present).
+    // `image` is 0 (the image pinned for the journal's format) or 32 bytes naming a jet image the
+    // caller has already decided to trust. The pinned verifier runs natively for a fixed charge:
+    // the verdict depends on the bytes alone.
     zk_verify: (receiptPtr: number, receiptLen: number, journalPtr: number, journalLen: number, imagePtr: number) => {
       const rl = receiptLen >>> 0, jl = journalLen >>> 0, size = u8().byteLength
       if (rl === 0 || rl > 1024 * 1024 || jl > 32768 || (receiptPtr >>> 0) + rl > size || (journalPtr >>> 0) + jl > size ||
@@ -2400,6 +2402,7 @@ function runSingleWasmInstance(
       syncFuelFromWasm()
       chargeUnits(ZK_VERIFY_FUEL)
       syncFuelToWasm()
+      if (isWasiProcessJournal(readMem(journalPtr, jl))) return -4
       if (shared.zkVerifier === undefined) {
         if (shared.zkLoadable) throw new ZkVerifierPendingError()
         throw new HostFaultError('chronolog_proc.zk_verify: the pinned process-proof verifier is not loaded')
@@ -2702,6 +2705,42 @@ export async function executeWasiProcV3(options: ExecuteWasiProcV3Options): Prom
   return result
 }
 
+/**
+ * A run's standard input: the blob that `stdinRef` names, or the bytes in `stdinBase64`, or the text in `stdin`. Null if it is
+ * none of these (no reference, no base64, text without UTF-8, content that contradicts itself) or more than a stream holds
+ * (`WASI_PROC_V3_MAX_STDIO_BYTES`).
+ */
+export async function wasiProcV3Stdin(cas: ContentAddressedStore, inputs: Readonly<Record<string, unknown>>, partition: CasPartition | 'any'): Promise<Uint8Array | null> {
+  if (inputs.stdinRef === undefined) {
+    try {
+      if (typeof inputs.stdinBase64 === 'string') return base64ToBytes(inputs.stdinBase64)
+      return typeof inputs.stdin === 'string' ? utf8(inputs.stdin) : new Uint8Array(0)
+    } catch (error) {
+      if (error instanceof CanonicalError) return null
+      throw error
+    }
+  }
+  if (typeof inputs.stdinRef !== 'string' || !CAS_REF_RE.test(inputs.stdinRef)) return null
+  const root = parseCasRef(inputs.stdinRef)
+  try {
+    const size = await statBlobDag(cas, root, partition)
+    if (size === null) throw new MissingDependencyError(root, 'cas')
+    return size.bytes > MAX_STDIO_BYTES ? null : await readBlobDag(cas, root, partition, { maxBytes: MAX_STDIO_BYTES, canonical: true })
+  } catch (error) {
+    if (error instanceof CasMissingNodeError) throw new MissingDependencyError(error.hash, 'cas', root)
+    if (error instanceof CasContentInvalidError) return null
+    throw error
+  }
+}
+
+/** The bytes a run wrote to its standard output, from what is recorded of it: the text itself, or the blob that `stdoutRef` names. */
+export async function wasiProcV3Stdout(cas: ContentAddressedStore, output: JsonValue, partition: CasPartition | 'any'): Promise<Uint8Array> {
+  if (!isRecord(output) || typeof output.stdout !== 'string') throw new Error('WASI_PROC_V3_NO_OUTPUT')
+  const bytes = typeof output.stdoutRef === 'string' ? await wasiProcV3Stdin(cas, { stdinRef: output.stdoutRef }, partition) : utf8(output.stdout)
+  if (bytes === null) throw new Error('WASI_PROC_V3_NO_OUTPUT')
+  return bytes
+}
+
 /** What a run wrote so far, and the store it began with (`PureMemo.holders`). */
 interface RunWrites { readonly hashes: ReadonlySet<string>; readonly store: object }
 
@@ -2794,18 +2833,16 @@ async function runWasiProcV3(options: ExecuteWasiProcV3Options, builds: RunBuild
     ? Object.fromEntries(Object.entries(inputs.env).map(([k, v]) => [k, typeof v === 'string' ? v : JSON.stringify(v)]))
     : {}
   const cwd = typeof inputs.cwd === 'string' && inputs.cwd.startsWith('/') ? inputs.cwd : '/mnt'
-  const inputStdin = (): Uint8Array => typeof inputs.stdinBase64 === 'string'
-    ? base64ToBytes(inputs.stdinBase64)
-    : typeof inputs.stdin === 'string' ? utf8(inputs.stdin) : new Uint8Array(0)
-  let stdin: Uint8Array
+  const unusable: WasiProcV3RunResult = { output: { rejected: 'wasi:invalid_input' }, reads: { entries: {}, dirs: {}, log: [], pure: true } }
   try {
     for (const text of [...args, ...Object.entries(env).flat(), cwd]) utf8(text)
-    stdin = inputStdin()
   } catch (error) {
-    // Text that has no UTF-8, or no base64: whoever asked for the run passed it
+    // Text that has no UTF-8: whoever asked for the run passed it
     if (!(error instanceof CanonicalError)) throw error
-    return { output: { rejected: 'wasi:invalid_input' }, reads: { entries: {}, dirs: {}, log: [], pure: true } }
+    return unusable
   }
+  const stdin = await wasiProcV3Stdin(cas, inputs, readPart)
+  if (stdin === null) return unusable
   const timeMs = typeof inputs.timeMs === 'number' && Number.isSafeInteger(inputs.timeMs) ? inputs.timeMs : 0
   const intentId = typeof inputs.intentId === 'string' ? inputs.intentId : '0'.repeat(64)
   const writesAllowed = new Set<string>(Array.isArray(inputs.writes) ? inputs.writes.filter((w): w is string => typeof w === 'string') : [])
@@ -2921,8 +2958,9 @@ async function runWasiProcV3(options: ExecuteWasiProcV3Options, builds: RunBuild
             queriesLog: true,
             askTopic: (topic, query) => askSharedTopic(shared, topic, query),
             canWrite: topic => shared.writesAllowed.has(topic),
-            stageWrite: (topic, command, args) => {
-              ;(shared.stagedWrites[topic] ??= []).push({ command, arguments: args })
+            stageWrites: (topic, writes) => {
+              ;(shared.stagedWrites[topic] ??= []).push(...writes)
+              return ERRNO_SUCCESS
             },
             isAdmittedCas: hash => shared.admittedCas.has(hash),
             ...(typeof cfsHints.sourceTopic === 'string' ? { sourceTopic: cfsHints.sourceTopic } : {}),

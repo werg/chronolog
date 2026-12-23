@@ -3,6 +3,7 @@ import { QuickJsSandbox, seedStandardModules } from '@chronolog/materializer'
 import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
 import { createSqliteCasDriver } from 'chronolog-db'
 import { describe, expect, it } from 'vitest'
+import { stateRootOf } from './domain-tree.js'
 import { deviceSubjectOf } from './datalog-authority.js'
 import { notaryPolicy } from './log-anchors.js'
 import {
@@ -83,7 +84,7 @@ describe('topics bound on-log to pinned modules', () => {
     await b.session.syncWithHost()
     await a.session.syncWithHost()
     expect(await count(a.session)).toBe(6)
-    expect(a.session.getEngine('tasks').computeStateRoot()).toBe(b.session.getEngine('tasks').computeStateRoot())
+    expect(stateRootOf(a.session.getEngine('tasks'))).toBe(stateRootOf(b.session.getEngine('tasks')))
 
     // A reload: a new session over the same content store, and one over an empty store
     for (const store of [a.store, new MemoryBytesStore()]) {
@@ -91,7 +92,7 @@ describe('topics bound on-log to pinned modules', () => {
       await reloaded.session.bootFromHost()
       await reloaded.session.syncWithHost()
       expect(await count(reloaded.session)).toBe(6)
-      expect(reloaded.session.getEngine('tasks').computeStateRoot()).toBe(a.session.getEngine('tasks').computeStateRoot())
+      expect(stateRootOf(reloaded.session.getEngine('tasks'))).toBe(stateRootOf(a.session.getEngine('tasks')))
     }
 
     // A writer cannot rebind; the owner seals the binding and then cannot either
@@ -191,7 +192,7 @@ describe('topics bound on-log to pinned modules', () => {
     await r.session.bootFromHost()
     await r.session.syncWithHost()
     expect(await r.session.query('deals', 'deals', {})).toEqual([false, true, true, false])
-    expect(r.session.getEngine('deals').computeStateRoot()).toBe(a.session.getEngine('deals').computeStateRoot())
+    expect(stateRootOf(r.session.getEngine('deals'))).toBe(stateRootOf(a.session.getEngine('deals')))
   }, 120_000)
 
   it('gives a program its binding config as a deep-frozen ctx.config that every replica folds alike', async () => {
@@ -243,7 +244,7 @@ describe('topics bound on-log to pinned modules', () => {
     await b.session.syncWithHost()
     expect(b.session.programOf('board', 'board')!.hash).toBe(second.hash)
     expect(b.session.getEngine('board').getTopicState('board')).toEqual(a.session.getEngine('board').getTopicState('board'))
-    expect(b.session.getEngine('board').computeStateRoot()).toBe(a.session.getEngine('board').computeStateRoot())
+    expect(stateRootOf(b.session.getEngine('board'))).toBe(stateRootOf(a.session.getEngine('board')))
   }, 120_000)
 
   it('gives each part of a multi-part write its own tx.updateIndex and the whole tx.updates', async () => {
@@ -336,10 +337,9 @@ describe('topics bound on-log to pinned modules', () => {
       return { sql: { counter: r[0], probe: r[1], author: r[2] },
         vm: { counter: ctx.topicLastOpId('counter'), probe: ctx.topicLastOpId('probe'), author: ctx.authorLastOpId(who), time: ctx.authorLastOpTime(who) } };
     };
-    const outcome = (input, ctx) => input.sql ? openDb(null).query('SELECT chronolog_op(?)', [input.id]).rows : ctx.opOutcome(input.id);
     export default {
-      reduce(state, tx, ctx) { return { ok: true, state: tx.payload.id !== undefined ? outcome(tx.payload, ctx) : heads(tx.payload.who, ctx) }; },
-      query(state, input, ctx) { return input.id !== undefined ? outcome(input, ctx) : heads(input.who, ctx); },
+      reduce(state, tx, ctx) { return { ok: true, state: heads(tx.payload.who, ctx) }; },
+      query(state, input, ctx) { return heads(input.who, ctx); },
     };`
     for (const [topic, source] of [['counter', counter], ['probe', probe]] as const) {
       const module = `cas:sha256-${await a.cas.put(utf8(source), [], 'public')}`
@@ -361,14 +361,6 @@ describe('topics bound on-log to pinned modules', () => {
     expect(await a.session.query('app', 'probe', { who: owner.id })).toEqual({ sql: after, vm: { ...after, time: t0 + 2 } })
     const never = { counter: tick.factId, probe: asked.factId, author: null }
     expect(await a.session.query('app', 'probe', { who: stranger.id })).toEqual({ sql: never, vm: { ...never, time: null } })
-
-    // A fact's outcome is not state on a page log: an error, never a null
-    for (const sql of [false, true]) {
-      const refused = await a.session.authorCommand({ domain: 'app', topic: 'probe', command: 'ask', input: { id: tick.factId, sql } })
-      expect(refused.provisionalOutcome).toMatchObject({ status: 'rejected' })
-      expect(refused.provisionalOutcome?.reason).toMatch(/op_outcome:unavailable/u)
-      await expect(a.session.query('app', 'probe', { id: tick.factId, sql })).rejects.toThrow(/op_outcome:unavailable/u)
-    }
   }, 120_000)
 
   it('keeps offline writes across a reload and delivers them when back online', async () => {
@@ -418,6 +410,6 @@ describe('topics bound on-log to pinned modules', () => {
     // And a third open finds nothing left to send, with the same settled state
     const again = await device(host, genesis, owner, disk, local)
     expect((await again.session.syncWithHost()).pushedCount).toBe(0)
-    expect(again.session.getEngine('tasks').computeStateRoot()).toBe(other.session.getEngine('tasks').computeStateRoot())
+    expect(stateRootOf(again.session.getEngine('tasks'))).toBe(stateRootOf(other.session.getEngine('tasks')))
   }, 120_000)
 })

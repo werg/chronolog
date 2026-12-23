@@ -4,6 +4,7 @@ import { QuickJsSandbox, seedStandardModules } from '@chronolog/materializer'
 import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
 import { canonicalJson, type JsonValue } from '@chronolog/protocol'
 import { expect, it, onTestFinished } from 'vitest'
+import { stateRootOf } from './domain-tree.js'
 import { LogApplicationSession, LogService, LogSession, createLog, createLogIdentity, notaryPolicy } from './index.js'
 import { connectLogApplication, serveLogApplication } from './log-owner.js'
 import { decodeLogWire, encodeLogWire } from './log-wire.js'
@@ -78,7 +79,7 @@ async function sameEverywhere(app: LogApplicationSession, open: Awaited<ReturnTy
   const whole = async (device: LogApplicationSession) => {
     const said = [await read(device), await device.results('t'), await device.results('db'), device.topic('t')]
     nothingInherited(said)
-    return JSON.stringify([said, device.session.getEngine('app').computeStateRoot()])
+    return JSON.stringify([said, stateRootOf(device.session.getEngine('app'))])
   }
   const said = await whole(app)
   expect(await whole(await open())).toBe(said)

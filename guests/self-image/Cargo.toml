@@ -1,0 +1,9 @@
+[package]
+name = "chronolog-self-image"
+version = "0.0.0"
+edition = "2024"
+publish = false
+license = "MIT"
+description = "A WASI program writes itself out as a module that already has its present memory"
+
+[workspace]

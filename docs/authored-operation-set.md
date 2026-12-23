@@ -22,7 +22,7 @@ A provisional outcome can change when an earlier-authored write arrives later. A
 
 ## 3. Ordering and folding
 
-Each domain's sequencer settles its facts into an order (the domain's `lane`), and the domain fold runs each bound topic's pinned program over them. Facts carry no causal links, so the same facts and bindings give the same state whatever order they were discovered in. `app.history({ cursor, topics, final })` lists the log's commands in authored order with each part's outcome and whether it is final.
+Each domain's sequencer settles its facts into an order, and the domain fold runs each bound topic's pinned program over them. Facts carry no causal links, so the same facts and bindings give the same state whatever order they were discovered in. `app.history({ cursor, topics, final })` lists the log's commands in authored order with each part's outcome and whether it is final.
 
 ## 4. Reactive views and side effects
 
@@ -34,4 +34,4 @@ Late earlier writes can revise topic states, SQL rows and events, so:
 
 ## 5. Checkpoints
 
-An owner or admin device publishes a checkpoint of each domain as facts settle (`checkpoints.publishEvery`). A new device starts from an acceptable checkpoint and folds only the facts after it; replay from the genesis is opt-in (`checkpoints: { trust: 'none' }`). See [page-log checkpoints](CRDT_CONTRACT.md#page-log-checkpoints-readers-start-from-them).
+An owner or admin device publishes a checkpoint of each domain as facts settle: after `checkpoints.publishEvery` of them, or after any number once nothing more settles for `checkpoints.quietMs` (15 s). So a small page has one too. A new device starts from an acceptable checkpoint and folds only the facts after it; replay from the genesis is opt-in (`checkpoints: { trust: 'none' }`). See [page-log checkpoints](CRDT_CONTRACT.md#page-log-checkpoints-readers-start-from-them).

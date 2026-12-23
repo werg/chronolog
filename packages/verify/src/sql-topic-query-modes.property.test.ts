@@ -1,5 +1,5 @@
 import { afterAll, describe, expect, it } from 'vitest'
-import fc from 'fast-check'
+import * as fc from 'fast-check'
 import { utf8 } from '@chronolog/canonical'
 import type { JsonValue } from '@chronolog/protocol'
 import { createSqliteCasDriver } from 'chronolog-db'

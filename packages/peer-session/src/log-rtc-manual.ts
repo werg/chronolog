@@ -473,8 +473,7 @@ export async function createManualPeerOffer(
         logId: app.logId,
         offerer: { key: app.id, session: offererSession, nonce },
         answerer: { key: answererId, session: answer.answererSession, nonce: answer.answererNonce },
-        offerSdp,
-        answerSdp: answer.sdp,
+        carrier: { kind: 'rtc', offerSdp, answerSdp: answer.sdp },
         ciphertext: answer.kem,
       })
       channel.deliver({ type: 'answer', sdp: answer.sdp })
@@ -551,8 +550,7 @@ export async function acceptManualPeerOffer(
     logId: app.logId,
     offerer: { key: offererId, session: offer.offererSession, nonce: offer.nonce },
     answerer: { key: app.id, session: answererSession, nonce: answererNonce },
-    offerSdp: offer.sdp,
-    answerSdp,
+    carrier: { kind: 'rtc', offerSdp: offer.sdp, answerSdp },
     encapsulationKey: offer.kem,
   })
   const issuedAtMs = Date.now()

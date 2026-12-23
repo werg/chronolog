@@ -1,34 +1,44 @@
 import { utf8 } from '@chronolog/canonical'
 import {
-  computeCasHash,
   parseCasRef,
   putPackageDag,
+  type CasPartition,
   type ChronologBuiltinName,
   type ContentAddressedStore,
 } from '@chronolog/records'
-import { STANDARD_PROGRAM_BUILTINS, STANDARD_PROGRAM_SOURCES } from './std-programs.generated.js'
+import { STANDARD_PROGRAMS } from './std-programs.generated.js'
 import { standardProgramRelease } from './std-release.js'
 
 export { releaseStandardProgram } from './std-release.js'
+export { STANDARD_PROGRAMS }
 
-/** Every standard `chronolog/*` program source (compiled from `std/programs`, see its manifest). */
-export const STANDARD_MODULE_SOURCES: Readonly<Record<string, string>> = STANDARD_PROGRAM_SOURCES
-
-/** The exact builtins each standard program may import. */
-export const STANDARD_MODULE_BUILTINS: Readonly<Record<string, readonly ChronologBuiltinName[]>> = STANDARD_PROGRAM_BUILTINS
-
-/** The pinned source of one standard program. */
-export function standardProgramSource(name: string): string {
-  const source = STANDARD_PROGRAM_SOURCES[name]
-  if (source === undefined) throw new Error(`STANDARD_PROGRAM_UNKNOWN:${name}`)
-  return source
+/** A standard `chronolog/*` program (`std/programs`, see its manifest). Its text loads on demand. */
+export interface StandardProgram {
+  readonly ref: string
+  /** `null`: a pinned program, but no module other programs import. */
+  readonly release: number | null
+  /** The standard programs its text imports. */
+  readonly imports: readonly string[]
+  /** The exact builtins it may import. */
+  readonly builtins: readonly ChronologBuiltinName[]
+  readonly load: () => Promise<{ readonly default: string }>
 }
 
-export const STANDARD_MODULE_IMPORTS: Readonly<Record<string, string>> = Object.freeze(
-  Object.fromEntries(
-    Object.entries(STANDARD_MODULE_SOURCES).map(([spec, src]) => [spec, `cas:sha256-${computeCasHash(utf8(src))}`]),
-  ),
-)
+/** Every standard module's ref under the name it is imported by, without loading any. */
+export const STANDARD_MODULE_IMPORTS: Readonly<Record<string, string>> = Object.freeze(Object.fromEntries(
+  Object.entries(STANDARD_PROGRAMS).filter(([, program]) => program.release !== null).map(([name, { ref }]) => [name, ref])))
+
+/** Load the pinned text of one standard program. */
+export async function standardProgramSource(name: string): Promise<string> {
+  if (!Object.hasOwn(STANDARD_PROGRAMS, name)) throw new Error(`STANDARD_PROGRAM_UNKNOWN:${name}`)
+  return (await STANDARD_PROGRAMS[name]!.load()).default
+}
+
+/** The standard modules a program's text names in quotes: all it imports, and at most a few more. */
+export function standardModulesIn(source: string): string[] {
+  return [...new Set([...source.matchAll(/['"`](chronolog\/[a-z0-9-]+)['"`]/gu)].map(match => match[1]!))]
+    .filter(name => Object.hasOwn(STANDARD_MODULE_IMPORTS, name))
+}
 
 /**
  * How a program a topic is bound to under a standard specifier stands to this build's:
@@ -50,9 +60,9 @@ export interface StandardProgramHost {
 
 /** Compare the program at `ref`, bound as standard program `specifier`, with this build's. */
 export async function standardProgramStanding(host: StandardProgramHost, specifier: string, ref: string): Promise<StandardProgramStanding> {
-  const own = STANDARD_PROGRAM_SOURCES[specifier]
-  if (own === undefined) return 'foreign'
-  if (STANDARD_MODULE_IMPORTS[specifier] === ref) return 'current'
+  if (!Object.hasOwn(STANDARD_MODULE_IMPORTS, specifier)) return 'foreign'
+  const own = STANDARD_PROGRAMS[specifier]!
+  if (own.ref === ref) return 'current'
   const hash = parseCasRef(ref)
   let node = await host.cas.get(hash, 'public')
   if (node === null && host.session !== undefined) {
@@ -62,35 +72,38 @@ export async function standardProgramStanding(host: StandardProgramHost, specifi
   if (node === null) return 'unread'
   const bound = standardProgramRelease(specifier, node.bytes)
   if (bound === null) return 'foreign'
-  const release = standardProgramRelease(specifier, utf8(own))!
-  return bound < release ? 'older' : bound > release ? 'newer' : 'differs'
+  return bound < own.release! ? 'older' : bound > own.release! ? 'newer' : 'differs'
 }
 
-/** Seed all standard audited ES modules into CAS (public partition) and return their pinned import map entries. */
-export async function seedStandardModules(cas: ContentAddressedStore): Promise<Record<string, string>> {
-  // Persist the public leaves together. Even a warm seed must check
-  // the retention revision, but it need only do that once for the set.
-  await cas.putManyVerified(Object.entries(STANDARD_MODULE_SOURCES).map(([name, source]) => ({
-    hash: STANDARD_MODULE_IMPORTS[name]!.slice('cas:sha256-'.length),
-    bytes: utf8(source),
-    partition: 'public',
-  })))
-  return { ...STANDARD_MODULE_IMPORTS }
+/**
+ * Put standard programs with all they import into a content store and return the import map that reaches
+ * them. It loads only their texts; without `names` those of every standard module.
+ */
+export async function seedStandardModules(cas: ContentAddressedStore, names: Iterable<string> = Object.keys(STANDARD_MODULE_IMPORTS), partition: CasPartition = 'public'): Promise<Record<string, string>> {
+  const wanted = new Set(names)
+  // A set also visits what is added while it is walked
+  for (const name of wanted) for (const imported of STANDARD_PROGRAMS[name]?.imports ?? []) wanted.add(imported)
+  const sources = await Promise.all([...wanted].map(standardProgramSource))
+  const imports = Object.fromEntries([...wanted].map(name => [name, STANDARD_PROGRAMS[name]!.ref]))
+  // Persist the leaves together. Even a warm seed must check the retention revision, but it need only
+  // do that once for the set.
+  await cas.putManyVerified(Object.values(imports).map((ref, i) => ({ hash: parseCasRef(ref), bytes: utf8(sources[i]!), partition })))
+  return imports
 }
 
-/** Seed all standard audited modules as capability-attenuated chronolog-pkg/v1 DAG packages in public CAS. */
+/** Seed all standard modules as capability-attenuated chronolog-pkg/v1 DAG packages in public CAS. */
 export async function seedStandardPackages(cas: ContentAddressedStore): Promise<Record<string, string>> {
   const imports: Record<string, string> = {}
-  for (const [spec, src] of Object.entries(STANDARD_MODULE_SOURCES)) {
+  for (const name of Object.keys(STANDARD_MODULE_IMPORTS)) {
     const pkg = await putPackageDag(cas, {
-      name: spec,
+      name,
       version: '1.0.0',
       runtime: 'esm-quickjs',
-      files: { 'index.js': src },
+      files: { 'index.js': await standardProgramSource(name) },
       exports: { '.': 'index.js' },
-      builtins: STANDARD_MODULE_BUILTINS[spec] ?? [],
+      builtins: STANDARD_PROGRAMS[name]!.builtins,
     }, 'public')
-    imports[spec] = pkg.ref
+    imports[name] = pkg.ref
   }
   return imports
 }

@@ -6,7 +6,7 @@ import {
   type ReducerInvocationInput, type ReducerSandbox,
 } from '@chronolog/materializer'
 import {
-  putWasiProcessDescriptor, seedStandardModules, WASI_PROCESS_DESCRIPTOR_FORMAT, WASI_PROCESS_PROFILE,
+  putWasiProcV3Descriptor, seedStandardModules, WASI_PROC_V3_DESCRIPTOR_FORMAT, WASI_PROC_V3_PROFILE,
 } from '@chronolog/materializer'
 import { MemoryBytesStore, casRef, putBlobDag, putPackageDag } from '@chronolog/records'
 import { buildInvocationWasiProcWasm } from '../../materializer/src/wasi-process-test-fixture.js'
@@ -24,13 +24,9 @@ import { put, get } from 'chronolog:cas';
 export default {
   reduce(state, tx, ctx) {
     const stdin = 'cas:sha256-' + put(tx.payload.stdin);
-    const out = derive({ fn: ctx.config.derive.descriptors[0], inputs: {
-      inputs: { stdin }, params: { args: ['echo'], env: {}, intentId: tx.opId, authorTimestampMs: tx.authorTimestampMs, pageRoots: [] },
-    }, context: null });
+    const out = derive({ fn: ctx.config.derive.descriptors[0], inputs: { args: ['echo'], stdinRef: stdin, intentId: tx.opId, timeMs: tx.authorTimestampMs }, context: null });
     if (out.rejected) return { ok: false, code: out.rejected };
-    const node = JSON.parse(get(out.stdoutRef));
-    let text = '';
-    for (let i = 0; i < node.bytesHex.length; i += 2) text += String.fromCharCode(parseInt(node.bytesHex.slice(i, i + 2), 16));
+    const text = out.stdout;
     return { ok: true, state: { runs: (state?.runs ?? 0) + 1, text } };
   },
   query(state) { return state; },
@@ -70,8 +66,8 @@ describe('reading the machine at a past moment', () => {
     const writer = await open(alice, { mode: 'execute' }, writerStore)
     const std = await seedStandardModules(writer.cas)
     const wasm = await putBlobDag(writer.cas, buildInvocationWasiProcWasm(), 'public')
-    const descriptor = await putWasiProcessDescriptor(writer.cas, {
-      format: WASI_PROCESS_DESCRIPTOR_FORMAT, profile: WASI_PROCESS_PROFILE, program: casRef(wasm.hash), maxMemoryBytes: 1024 * 1024, maxFuel: 1_000_000,
+    const descriptor = await putWasiProcV3Descriptor(writer.cas, {
+      format: WASI_PROC_V3_DESCRIPTOR_FORMAT, profile: WASI_PROC_V3_PROFILE, program: casRef(wasm.hash), maxMemoryBytes: 1024 * 1024, maxFuel: 1_000_000,
     })
     const module = await putPackageDag(writer.cas, {
       name: 'test/process', version: '1.0.0', runtime: 'esm-quickjs', files: { 'index.mjs': PROCESS }, exports: { '.': 'index.mjs' }, builtins: ['chronolog:derive', 'chronolog:cas'],
@@ -110,10 +106,11 @@ describe('reading the machine at a past moment', () => {
     await expectMoments(writer)
     // The latest moment goes on from the live fold; the first folds one write again
     const costsBefore = writer.costs()
-    expect((await writer.readViewAt({ factId: moments[3]!.id })).cost).toEqual({ reused: 4, folded: 0 })
+    // (four writes, and after them this device's claim on the program it compiled)
+    expect((await writer.readViewAt({ atMs: Date.now() + 1000 })).cost).toEqual({ reused: 5, folded: 0 })
     expect((await writer.readViewAt({ factId: moments[0]!.id })).cost).toEqual({ reused: 0, folded: 1 })
     // The session's costs count them too: two reads, what each took and what each folded again
-    expect(writer.costs().since(costsBefore)).toMatchObject({ pastReads: 2, pastReusedFacts: 4, pastFoldedFacts: 1 })
+    expect(writer.costs().since(costsBefore)).toMatchObject({ pastReads: 2, pastReusedFacts: 5, pastFoldedFacts: 1 })
     // A time between writes shows the last write at or before it
     const t1 = (await writer.readViewAt({ factId: moments[1]!.id })).at.authorTimeMs
     const between = await writer.readViewAt({ atMs: t1 })
@@ -234,7 +231,7 @@ describe('reading the machine at a past moment', () => {
         if (key === 'invoke') return (input: ReducerInvocationInput) => {
           if (input.method !== 'derive') return target.invoke(input)
           runs.count++
-          return runs.failing ? Promise.resolve({ ok: false, code: 'vm:prelude_failed' }) : target.invoke(input)
+          return runs.failing ? Promise.resolve({ ok: false, code: 'vm:something_new' }) : target.invoke(input)
         }
         const v = (target as unknown as Record<string | symbol, unknown>)[key]
         return typeof v === 'function' ? (v as (...a: unknown[]) => unknown).bind(target) : v
@@ -262,7 +259,7 @@ export default { reduce(state, tx, ctx) { return { ok: true, state: derive({ fn:
     runs.failing = true
     const step = computeFactId((await session.authorCommand({ domain: 'd', topic: 'calc', command: 'calc', input: { a: 21 } })).fact)
     await session.syncWithHost()
-    expect(session.interruptedFolds.get('d')?.message).toMatch(/vm:prelude_failed/u)
+    expect(session.interruptedFolds.get('d')?.message).toMatch(/vm:something_new/u)
     runs.failing = false
     const before = runs.count
     // The read of the past goes on from the live fold's engines, but with programs that never run:

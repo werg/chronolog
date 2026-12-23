@@ -1,9 +1,9 @@
 import type { SignedFact } from '@chronolog/kernel'
 import { MemoryBytesStore } from '@chronolog/records'
 import { describe, expect, it } from 'vitest'
-import { AUTHORITY_DOMAIN, admitAs, authorityEvaluationCounters, createAuthorityFact } from './datalog-authority.js'
+import { AUTHORITY_DOMAIN, admitAs, authorityEvaluationCounters, createAuthorityFact, deviceSubjectOf } from './datalog-authority.js'
 import { LogAuthorityView } from './log-authority-view.js'
-import { LogService, createLog, createLogIdentity } from './log-session.js'
+import { LogService, buildLogGenesis, createLog, createLogIdentity } from './log-session.js'
 import { encodeLogWire } from './log-wire.js'
 
 /** A replica's authority fold (`LogAuthorityView`): facts at the tip extend it, others fold it again. */
@@ -50,5 +50,31 @@ describe('the authority view', () => {
     expect(view.version).toBe(version + 1)
     expect(inside).toBeGreaterThan(at45)
     same()
+  })
+  it('answers for the time asked, whichever time was asked first: a role with an end, a membership with an end', () => {
+    const owner = createLogIdentity(), [ada, ben] = [createLogIdentity(), createLogIdentity()], t = 1_800_000_000_000
+    const { genesis } = buildLogGenesis({ creator: owner, createdAtMs: t, grants: [], domains: [{ domain: 'feed', isDefaultDomain: true, topics: ['feed'] }] })
+    const facts = [
+      [...admitAs(ada.publicKeyHex, 'reader'), ...admitAs(ben.publicKeyHex, 'reader')],
+      [{ relation: 'grant' as const, subject: deviceSubjectOf(ada.publicKeyHex), role: 'admin', target: 'page', untilMs: t + 100 }],
+      [{ relation: 'grant' as const, subject: 'grp:helpers', role: 'writer', target: 'page' }],
+      [{ relation: 'group_member' as const, group: 'grp:helpers', member: deviceSubjectOf(ben.publicKeyHex), untilMs: t + 200 }],
+    ].map((assertions, i) => createAuthorityFact({ logId: genesis.logId, author: owner, authorTimeMs: t + 1 + i, assertions }))
+    const at = [t + 50, t + 100, t + 101, t + 200, t + 201]
+    const held = [[true, true], [true, true], [false, true], [false, true], [false, false]]
+    const order = [0, 1, 2, 3, 4]
+    for (const asked of [order, [...order].reverse(), [2, 4, 0, 3, 1]]) {
+      const view = new LogAuthorityView(genesis)
+      view.ingest(facts)
+      for (const i of [...asked, ...asked]) {
+        const table = view.grants(at[i]!)
+        expect([table[ada.id]?.includes('administrator'), table[ben.id]?.includes('writer')], `${asked.join()} at ${i}`).toEqual(held[i])
+        // As the check of a single right says
+        expect([view.can(ada.publicKeyHex, 'bind', 'page', at[i]!), view.can(ben.publicKeyHex, 'write', 'page', at[i]!)]).toEqual(held[i])
+      }
+      // A table for each stretch between two ends, not one for each time asked
+      expect(new Set(at.map(a => view.grants(a))).size).toBe(3)
+      expect(view.grants(t + 60)).toBe(view.grants(t + 50))
+    }
   })
 })

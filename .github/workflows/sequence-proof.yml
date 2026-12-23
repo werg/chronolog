@@ -6,7 +6,6 @@ on:
       - 'proofs/sequence/**'
       - 'proofs/common/**'
       - 'packages/materializer/src/sequence-*'
-      - 'packages/materializer/src/page-*'
       - 'packages/materializer/src/wasm-sandbox.ts'
       - 'packages/materializer/src/wasm-instrumentation.ts'
       - 'packages/materializer/assets/sequence-*.wasm'
@@ -68,14 +67,4 @@ jobs:
           git diff --exit-code -- proofs/sequence/build-inputs.json proofs/sequence/verifier/src/image-id.rs packages/materializer/src/sequence-proof-artifact.ts packages/materializer/assets/sequence-verifier.wasm packages/materializer/assets/sequence-verifier-metered.wasm
           cargo test --locked --manifest-path proofs/sequence/Cargo.toml -p chronolog-sequence-verifier
           cargo test --locked --release --manifest-path proofs/sequence/page/Cargo.toml -p chronolog-sequence-page-core
-          pnpm exec vitest run packages/verify/src/sequence-proof-pins.test.ts packages/verify/src/page-sequence-proof.test.ts packages/verify/src/page-sequence-differential.test.ts packages/verify/src/authority-profile-differential.test.ts packages/verify/src/proof-keccak.test.ts
-      - name: Verify genuine committed receipts across runtimes
-        run: |
-          pnpm exec playwright install --with-deps chromium
-          npm install --ignore-scripts --no-audit --no-fund --prefix "$RUNNER_TEMP/sequence-workerd" workerd@1.20261110.1
-          export CHRONOLOG_WORKERD="$(node -p "require('$RUNNER_TEMP/sequence-workerd/node_modules/workerd').default")"
-          node tools/test-sequence-proof.mjs
-      - uses: actions/upload-artifact@v6
-        with:
-          name: sequence-verification-${{ matrix.layout }}
-          path: ${{ matrix.layout }}/artifacts/sequence-proof/report.json
+          pnpm exec vitest run packages/verify/src/sequence-proof-pins.test.ts packages/verify/src/authority-profile-differential.test.ts packages/verify/src/proof-keccak.test.ts

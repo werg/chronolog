@@ -104,7 +104,7 @@ Tables can carry row-level write policies, and rows can be sealed to selected re
 
 **Consensus engines.** Rust raft-rs and Malachite (Tendermint-family BFT) cores order domains whose order a committee agrees on, beside domains in authored order in the same log ([consensus engines](docs/CONSENSUS_ENGINES.md)).
 
-[Chronolog architecture](docs/ARCHITECTURE.md) is the full reference: formats, control topics, APIs, the [standard modules](docs/ARCHITECTURE.md#standard-modules) and [runtime portability](docs/ARCHITECTURE.md#runtime-architecture-and-portability). The [CRDT contract](docs/CRDT_CONTRACT.md) states the invariants every replica upholds.
+[Chronolog architecture](docs/ARCHITECTURE.md) is the full reference: formats, APIs, the [standard modules](docs/ARCHITECTURE.md#standard-modules) and [runtime portability](docs/ARCHITECTURE.md#runtime-architecture-and-portability). The [CRDT contract](docs/CRDT_CONTRACT.md) states the invariants every replica upholds.
 
 ## Runtimes
 

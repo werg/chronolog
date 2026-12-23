@@ -18,8 +18,6 @@ const SIGNATURE = 3309
 export interface EntryHead {
   readonly log: Uint8Array
   readonly domain: string
-  /** The log's recovery number as the author knew it. */
-  readonly recovery: number
   /** The author's id. */
   readonly by: Uint8Array
   /** The author's date; `null` only for the pseudonym's entry around a hidden author's. */
@@ -62,7 +60,7 @@ export class EntryError extends Error {
 /** The key of one use of BLAKE3 in this format. */
 export const entryUse = (name: string) => blake3Key(blake3Sync(utf8(`chronolog/entry/v2/${name}`)))
 const SALT = entryUse('salt'), PART = entryUse('part'), EMPTY = entryUse('empty'), INNER = entryUse('inner'), ID = entryUse('id'), PROGRAM_ID = entryUse('id/program'),
-  ONCE = entryUse('once'), SENT = entryUse('sent'), TOGETHER = entryUse('together')
+  REQUEST = entryUse('request'), ONCE = entryUse('once'), EFFECT = entryUse('effect'), SENT = entryUse('sent'), TOGETHER = entryUse('together')
 const ENTRIES = utf8('chronolog/entries/v2'), ALONG = utf8('chronolog/entry-with/v2')
 
 export const isDigest = (value: unknown): value is Uint8Array => value instanceof Uint8Array && value.length === DIGEST
@@ -78,9 +76,8 @@ export function hashPair(key: Blake3Key, left: Uint8Array, right: Uint8Array): U
 function headValue(head: EntryHead): unknown[] {
   if (!isDigest(head.log) || !isDigest(head.by)) throw new EntryError('ENTRY_HEAD', 'log and author are ids of 32 bytes')
   if (typeof head.domain !== 'string' || head.domain.length === 0) throw new EntryError('ENTRY_HEAD', 'an entry names its domain')
-  if (!Number.isSafeInteger(head.recovery) || head.recovery < 0) throw new EntryError('ENTRY_HEAD', 'the recovery number counts from 0')
   if (head.at !== null && (!Number.isSafeInteger(head.at) || head.at < 0)) throw new EntryError('ENTRY_HEAD', 'the date is in whole ms since 1970')
-  return [ENTRY_FORMAT, head.log, head.domain, head.recovery, head.by, head.at]
+  return [ENTRY_FORMAT, head.log, head.domain, head.by, head.at]
 }
 
 /** The head's bytes as they are hashed. */
@@ -96,7 +93,7 @@ export function entrySalt(seed: Uint8Array, index: number): Uint8Array {
 
 const leafOf = (part: EntryPart, salt: Uint8Array) => hashPair(PART, salt, blake3Sync(encodeKernelCbor(part)))
 
-const NAMES: ReadonlySet<string> = new Set(['request', 'expects', 'content', 'with', 'entry', 'family', 'after', 'also', 'closed', 'root', 'seen'])
+const NAMES: ReadonlySet<string> = new Set(['request', 'expects', 'content', 'with', 'entry', 'family', 'after', 'under', 'also', 'closed', 'root', 'seen'])
 const NUMBERED: ReadonlySet<string> = new Set(['do', 'say', 'note', 'list', 'place', 'agree'])
 
 /** This format's names, each at most once, and the numbered ones in their order. Another name needs another `ENTRY_FORMAT`. */
@@ -116,11 +113,13 @@ function assertNames(parts: readonly EntryPart[]): void {
   }
 }
 
-/** The parts' tree, level by level from the sorted leaves to the root, and each part's place among the leaves. */
-function partsTree(seed: Uint8Array, parts: readonly EntryPart[]): { readonly levels: Uint8Array[][]; readonly places: number[] } {
+/**
+ * The parts' tree, level by level from the sorted leaves to the root, and each part's place among the
+ * leaves. Whoever calls it checks the names: an entry and a genesis have different ones.
+ */
+export function partsTree(seed: Uint8Array, parts: readonly EntryPart[]): { readonly levels: Uint8Array[][]; readonly places: number[] } {
   if (!isDigest(seed)) throw new EntryError('ENTRY_SEED', 'a seed has 32 bytes')
-  if (parts.length === 0 || parts.length > MAX_ENTRY_PARTS) throw new EntryError('ENTRY_PARTS', `an entry has 1 to ${MAX_ENTRY_PARTS} parts`)
-  assertNames(parts)
+  if (parts.length === 0 || parts.length > MAX_ENTRY_PARTS) throw new EntryError('ENTRY_PARTS', `there are 1 to ${MAX_ENTRY_PARTS} parts`)
   let size = 4
   while (size < parts.length) size *= 2
   const leaves = Array.from({ length: size }, (_, index) => {
@@ -140,6 +139,7 @@ function partsTree(seed: Uint8Array, parts: readonly EntryPart[]): { readonly le
 
 /** The root over all parts: in a private entry it stands in clear, and the parts don't. */
 export function entryRoot(seed: Uint8Array, parts: readonly EntryPart[]): Uint8Array {
+  assertNames(parts)
   return partsTree(seed, parts).levels.at(-1)![0]!
 }
 
@@ -154,28 +154,34 @@ export function programEntryId(head: EntryHead, payload: Uint8Array): Uint8Array
   return hashPair(PROGRAM_ID, blake3Sync(headBytes(head)), blake3Sync(encodeKernelCbor(['do/0', payload])))
 }
 
-/** What an entry asks for, by the name its author gave it. */
+/** What an entry asks for. */
 export interface EntryRequest {
+  /** Random, or made of the name its author gave it (`requestId`). */
   readonly id: string
   /** With an end it counts once: up to then (ms), or `null` for good. Without one the log remembers nothing of it. */
   readonly ends?: number | null
-  /** In a private domain, with an end: which of the person's keys made the id out of the name, from 1. */
-  readonly key?: number
 }
 
 /** How long after an entry's date its request may end. */
 export const MAX_REQUEST_MS = 32 * 24 * 60 * 60_000
 
-/** The part `request` in a private domain or a public one, or null: there is none, or its values are wrong, and the entry is refused. */
-export function readRequest(parts: readonly EntryPart[], isPrivate: boolean): EntryRequest | null {
+/**
+ * The id of a request that its author named, on every device of `person` the same (`onceMark` says who
+ * that is). Two people, or two pseudonyms of one, get different ones for the same name. Whoever can
+ * guess the name can check the guess.
+ */
+export const requestId = (log: Uint8Array, person: string | Uint8Array, name: string, ends: number | null): string =>
+  bytesToHex(hashPair(REQUEST, blake3Sync(encodeKernelCbor([log, person, name, ends])), new Uint8Array(DIGEST)))
+
+/** The part `request`, or null: there is none, or its values are wrong, and the entry is refused. */
+export function readRequest(parts: readonly EntryPart[]): EntryRequest | null {
   const part = parts.find(p => p[0] === 'request')
-  if (part === undefined || (part.length !== 2 && part.length !== (isPrivate ? 4 : 3))) return null
-  const [, id, ends, key] = part as readonly unknown[]
+  if (part === undefined || part.length < 2 || part.length > 3) return null
+  const [, id, ends] = part as readonly unknown[]
   if (typeof id !== 'string' || id.length === 0 || id.length > 128) return null
   if (part.length === 2) return { id }
   if (ends !== null && !(Number.isSafeInteger(ends) && (ends as number) >= 0)) return null
-  if (!isPrivate) return { id, ends: ends as number | null }
-  return Number.isSafeInteger(key) && (key as number) >= 1 ? { id, ends: ends as number | null, key: key as number } : null
+  return { id, ends: ends as number | null }
 }
 
 /** Why a request with an end can't count in an entry dated `at`, or null. */
@@ -184,19 +190,25 @@ export function onceRefusal({ ends }: EntryRequest, at: number): 'operation:over
   return ends < at ? 'operation:over' : ends > at + MAX_REQUEST_MS ? 'operation:too_far' : null
 }
 
-/** What a domain keeps of a request that counted once, whichever key made its id. `person`: the account at the entry's date, or the key's id, as the authority names it. */
+/** What a domain keeps of a request that counted once. `person`: the account at the entry's date, or the key's id, as the authority names it. */
 export function onceMark(person: string | Uint8Array, request: { readonly id: string; readonly ends: number | null }): Uint8Array {
   return hashPair(ONCE, blake3Sync(encodeKernelCbor([person, request.id, request.ends])), new Uint8Array(DIGEST))
 }
 
+/** The id of an effect: which command of which entry it comes from (`do/n`), and the slot its program names it by. */
+export const effectId = (entry: Uint8Array, command: number, slot: string): Uint8Array => hashPair(EFFECT, entry, blake3Sync(encodeKernelCbor([command, slot])))
+
 /** What lists, votes and stores name: a private entry's copy, so its every byte. In a public domain that is the id itself. */
 export function entryCopy(id: Uint8Array, sealing: EntrySealing | null): Uint8Array {
-  if (sealing === null) return id
-  return hashPair(SENT, id, blake3Sync(encodeKernelCbor([sealing.group, sealing.epoch, sealing.nonce, blake3Sync(sealing.ciphertext)])))
+  return sealing === null ? id : copyBySealing(id, blake3Sync(encodeKernelCbor([sealing.group, sealing.epoch, sealing.nonce, blake3Sync(sealing.ciphertext)])))
 }
+
+/** The same for somebody who gets only the sealing's digest. */
+export const copyBySealing = (id: Uint8Array, sealing: Uint8Array): Uint8Array => hashPair(SENT, id, sealing)
 
 /** Part `index` as somebody is shown it who doesn't get the others. */
 export function showPart(seed: Uint8Array, parts: readonly EntryPart[], index: number): ShownPart {
+  assertNames(parts)
   const { levels, places } = partsTree(seed, parts)
   const place = places[index]
   if (place === undefined) throw new EntryError('ENTRY_PARTS', `no part ${index}`)
@@ -302,9 +314,9 @@ function sealOf(value: unknown): EntrySeal {
 function headOf(value: unknown): EntryHead {
   if (!Array.isArray(value)) throw bad('an entry starts with its head')
   if (value[0] !== ENTRY_FORMAT) throw new EntryError('ENTRY_FORMAT_UNKNOWN', `this version reads format ${ENTRY_FORMAT}, the entry has ${String(value[0])}`)
-  if (value.length !== 6) throw bad('a head has six values')
-  const [, log, domain, recovery, by, at] = value as [unknown, Uint8Array, string, number, Uint8Array, number | null]
-  const head = { log, domain, recovery, by, at }
+  if (value.length !== 5) throw bad('a head has five values')
+  const [, log, domain, by, at] = value as [unknown, Uint8Array, string, Uint8Array, number | null]
+  const head = { log, domain, by, at }
   headValue(head)
   return head
 }
@@ -397,6 +409,12 @@ function sentOf(value: unknown): Omit<SentEntry, 'seal'> {
   const [group, epoch, nonce, ciphertext] = sealing as unknown[]
   if (!isDigest(group) || !Number.isSafeInteger(epoch) || (epoch as number) < 0 || !(nonce instanceof Uint8Array) || nonce.length !== 24 || !(ciphertext instanceof Uint8Array)) throw bad('a sealing has group, epoch, nonce and ciphertext')
   return { head, root, content, sealing: { group, epoch: epoch as number, nonce, ciphertext } }
+}
+
+/** An entry as it lies in a store or came from somebody: open, or sealed (`'sealing' in entry`). */
+export function decodeAnyEntry(bytes: Uint8Array): Entry | SentEntry {
+  const value = decodeKernelCbor(bytes), open = !Array.isArray(value) || value.length !== 5
+  return { ...open ? entryOf(value) : sentOf(value), seal: sealOf((value as unknown[]).at(-1)) }
 }
 
 // ── Runs: one signature for many of one author's entries ──

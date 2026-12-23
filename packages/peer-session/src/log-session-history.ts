@@ -2,6 +2,7 @@ import { domainLabel } from './domain-records.js'
 import { validLogEntry } from './log-entries.js'
 import { verifyAnchorStatement, type AnchorStatement } from './log-anchors.js'
 import { bytesToHex, equalBytes, principalOf, type PrincipalId } from '@chronolog/canonical'
+import { throwHostFault } from '@chronolog/crypto'
 import { computeFactId, encodeKernelCbor, verifySignedFact, type SignedFact } from '@chronolog/kernel'
 import { decryptFactFromGroup } from './log-session-identity.js'
 import { admitsFact, computeGenesisLogId, genesisRecordOf } from './log-session-genesis.js'
@@ -167,6 +168,7 @@ export async function verifyLogHistory(
           try {
             fact = await decryptFactFromGroup(env, key)
           } catch (err) {
+            throwHostFault(err)
             throw historyFailure('entries', `${at}: the sealed entry does not open to its author's fact (${errorMessage(err)})`)
           }
           if (!admitsFact(fact, genesis)) throw historyFailure('entries', `${at}: the sealed fact is not for this log`)
@@ -205,7 +207,8 @@ export async function verifyLogHistory(
     try {
       factId = computeFactId(fact)
       if (spec === undefined || fact.label !== domainLabel(spec) || !admitsFact(fact, genesis) || !verifySignedFact(fact)) throw new Error('invalid')
-    } catch {
+    } catch (err) {
+      throwHostFault(err)
       throw historyFailure('fact', `a named fact of ${f.domain} is not one its author signed for this log`)
     }
     let settlement: VerifiedLogFact['settlement'] = null

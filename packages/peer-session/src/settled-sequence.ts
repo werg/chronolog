@@ -9,12 +9,12 @@
  * which batch may settle a fact, and orders what no batch has settled yet.
  *
  * The members sign the digest of the batch's header (`SequenceHeader`), which holds the ids by the root
- * of their list: at most 229 bytes and the signatures prove a batch to someone who holds none of its
+ * of their list: at most 261 bytes and the signatures prove a batch to someone who holds none of its
  * facts, and a path of at most 12 steps that one id is in it. Where the policy says so
  * (`SequencePolicy.stateBefore`) the header also names the application's state before the batch and the
  * authority's, so the same signatures prove both.
  */
-import { assertKnownOptions, bytesToHex, concatBytes, hexToBytes, optionKeys, sha256Sync, utf8 } from '@chronolog/canonical'
+import { assertKnownOptions, bytesToHex, concatBytes, hexToBytes, optionKeys, sha256Sync, utf8, NO_STEP, type StepName } from '@chronolog/canonical'
 import { signMLDSA65Sync } from '@chronolog/crypto'
 import { encodeKernelCbor } from '@chronolog/kernel'
 import { check as checkTree, Tree, WitnessError } from '@chronolog/state-tree'
@@ -23,9 +23,6 @@ import { MAX_SETTLEMENT_WEIGHT, type SettlementKey } from './log-anchors.js'
 
 export type SequenceKind = 'sequencer' | 'bft-qc' | 'crash-quorum'
 export const SEQUENCE_KINDS: readonly SequenceKind[] = Object.freeze(['sequencer', 'bft-qc', 'crash-quorum'])
-
-/** A chain position governance names: the binding judges from the height after it, over this batch. */
-export interface SequenceStart { readonly height: number; readonly head: string }
 
 /** Who certifies a `settled-sequence` domain's batches, and its times (`VerifierBinding.policy` on that lane). */
 export interface SequencePolicy {
@@ -55,15 +52,9 @@ export interface SequencePolicy {
    * under any other. The name is the application's to choose: what its root is, and how it is made.
    */
   readonly stateBefore?: string
-  /**
-   * The chain position this binding starts at, for a rotation the certifying members cannot settle
-   * themselves (they are gone, or certified two batches at one height). Without it a rotation takes
-   * effect at the height after the batch that settles its authority cut.
-   */
-  readonly start?: SequenceStart
 }
 
-export type SequencePolicyOptions = Partial<Pick<SequencePolicy, 'windowMs' | 'intervalMs' | 'quietMs' | 'maxFutureSkewMs' | 'maxLeadMs' | 'stateBefore' | 'start'>>
+export type SequencePolicyOptions = Partial<Pick<SequencePolicy, 'windowMs' | 'intervalMs' | 'quietMs' | 'maxFutureSkewMs' | 'maxLeadMs' | 'stateBefore'>>
 
 export const DEFAULT_SEQUENCE_TIMING = Object.freeze({ windowMs: 600_000, intervalMs: 1_000, quietMs: 1_000, maxFutureSkewMs: 60_000 })
 export const DEFAULT_MAX_LEAD_MS = 1_000
@@ -73,7 +64,7 @@ export function maxLeadOf({ kind, maxLeadMs = DEFAULT_MAX_LEAD_MS, maxFutureSkew
   return kind === 'bft-qc' ? Math.min(maxLeadMs, maxFutureSkewMs) : maxFutureSkewMs
 }
 
-const TIMING_OPTIONS = optionKeys<SequencePolicyOptions>()(['windowMs', 'intervalMs', 'quietMs', 'maxFutureSkewMs', 'maxLeadMs', 'stateBefore', 'start'])
+const TIMING_OPTIONS = optionKeys<SequencePolicyOptions>()(['windowMs', 'intervalMs', 'quietMs', 'maxFutureSkewMs', 'maxLeadMs', 'stateBefore'])
 
 const canonicalMember = (m: SettlementKey): SettlementKey => typeof m !== 'string' && m?.weight === 1 ? m.key : m
 
@@ -132,7 +123,7 @@ export function isSequencePolicy(policy: unknown): policy is SequencePolicy {
 export function sequencePolicyProblem(policy: unknown): string | null {
   if (policy === null || typeof policy !== 'object' || Array.isArray(policy)) return 'malformed policy'
   const p = policy as Record<string, unknown>
-  if (Object.keys(p).some(k => !['kind', 'members', 'windowMs', 'intervalMs', 'quietMs', 'maxFutureSkewMs', 'maxLeadMs', 'stateBefore', 'start'].includes(k))) return 'malformed policy'
+  if (Object.keys(p).some(k => !['kind', 'members', 'windowMs', 'intervalMs', 'quietMs', 'maxFutureSkewMs', 'maxLeadMs', 'stateBefore'].includes(k))) return 'malformed policy'
   if (!SEQUENCE_KINDS.includes(p['kind'] as SequenceKind)) return `kind is one of ${SEQUENCE_KINDS.join(', ')}`
   const members = p['members']
   if (!Array.isArray(members) || members.length === 0 || members.length > MAX_SEQUENCE_MEMBERS) return `1 to ${MAX_SEQUENCE_MEMBERS} members`
@@ -158,12 +149,6 @@ export function sequencePolicyProblem(policy: unknown): string | null {
     if (!Number.isSafeInteger(p['maxLeadMs']) || (p['maxLeadMs'] as number) < 0 || (p['maxLeadMs'] as number) > (p['maxFutureSkewMs'] as number)) return 'maxLeadMs must be a non-negative integer of at most maxFutureSkewMs'
   }
   if ('stateBefore' in p && !isStateFormat(p['stateBefore'])) return `stateBefore names a format: ${STATE_FORMAT}`
-  if ('start' in p) {
-    const s = p['start'] as Record<string, unknown> | null
-    if (s === null || typeof s !== 'object' || Object.keys(s).length !== 2 || !Number.isSafeInteger(s['height']) || (s['height'] as number) < 0 || typeof s['head'] !== 'string' || !HASH.test(s['head'])) {
-      return 'start is { height, head }'
-    }
-  }
   return null
 }
 
@@ -193,8 +178,8 @@ export interface SequenceBatch {
   readonly height: number
   /** The digest of the batch before it (`sequenceGenesisHead` at height 1). */
   readonly prev: string
-  /** How often the log was taken from its signers by a recovery before this batch (`SequenceBinding.recovery`). */
-  readonly recovery: number
+  /** The log's last step it was made under (`SequenceBinding.step`). */
+  readonly step: StepName
   /** The batch's time: later than that of the batch before it. */
   readonly atMs: number
   /** The authority domain's final cut its facts fold under: every fact it settles is dated at or before it. */
@@ -284,9 +269,9 @@ export function encodeStateFormat(format: string): Uint8Array {
   return out
 }
 
-/** A header's one encoding (little-endian): 129 bytes, or 229 with a state. */
+/** A header's one encoding (little-endian): 161 bytes, or 261 with a state. */
 export function encodeSequenceHeader(h: SequenceHeader): Uint8Array {
-  const w = new ByteWriter().u64(h.height).id(h.prev).u32(h.recovery).time(h.atMs).time(h.authorityMs).id(h.programs).u32(h.count).id(h.ids), s = h.stateBefore
+  const w = new ByteWriter().u64(h.height).id(h.prev).u32(h.step.number).id(h.step.hash).time(h.atMs).time(h.authorityMs).id(h.programs).u32(h.count).id(h.ids), s = h.stateBefore
   return (s === undefined ? w.u8(0) : w.u8(1).raw(encodeStateFormat(s.format)).id(s.root).u32(s.key).id(s.authority)).done()
 }
 
@@ -320,7 +305,8 @@ function placeProblem(b: Omit<SequenceBatch, 'ids'>): string | null {
   if (!isHash(b.prev)) return 'prev'
   for (const t of [b.atMs, b.authorityMs]) if (!Number.isSafeInteger(t) || t < 0 || t >= 1e15) return 'time'
   if (b.authorityMs > b.atMs) return 'time'
-  if (!isU32(b.recovery)) return 'recovery'
+  const step = b.step as StepName | null | undefined
+  if (step === null || typeof step !== 'object' || Object.keys(step).length !== 2 || !isU32(step.number) || !isHash(step.hash) || (step.number === 0) !== (step.hash === NO_STEP.hash)) return 'step'
   if (!isHash(b.programs)) return 'programs'
   if (b.stateBefore !== undefined) {
     const s = b.stateBefore as BatchState | null
@@ -350,7 +336,7 @@ export function certificateProblem(c: unknown): string | null {
   const place = placeProblem(batch)
   if (place !== null) return place
   if (!Array.isArray(batch.ids) || batch.ids.length > MAX_BATCH_FACTS || !batch.ids.every(id => typeof id === 'string' && HASH.test(id)) || new Set(batch.ids).size !== batch.ids.length) return 'ids'
-  if (!(proof instanceof Uint8Array) || proof.length + 32 * batch.ids.length + 256 > MAX_CERTIFICATE_BYTES) return 'proof'
+  if (!(proof instanceof Uint8Array) || proof.length + 32 * batch.ids.length + 320 > MAX_CERTIFICATE_BYTES) return 'proof'
   return null
 }
 
@@ -368,10 +354,10 @@ export function packCertificate({ batch, proof }: SequenceCertificate): PackedCe
 /** The certificate a packed one stands for in `domain`; throws when it is malformed. */
 export function unpackCertificate(logId: string, domain: string, packed: unknown): SequenceCertificate {
   if (packed === null || typeof packed !== 'object') throw new Error('SEQUENCE_CERTIFICATE_INVALID: packed')
-  const { height, prev, recovery, atMs, authorityMs, programs, ids: bytes, stateBefore, proof } = packed as PackedCertificate
+  const { height, prev, step, atMs, authorityMs, programs, ids: bytes, stateBefore, proof } = packed as PackedCertificate
   if (!(bytes instanceof Uint8Array) || bytes.length % 32 !== 0 || bytes.length > 32 * MAX_BATCH_FACTS) throw new Error('SEQUENCE_CERTIFICATE_INVALID: ids')
   const ids = Array.from({ length: bytes.length / 32 }, (_, i) => bytesToHex(bytes.subarray(32 * i, 32 * (i + 1))))
-  const certificate: SequenceCertificate = { v: 1, logId, domain, batch: { height, prev, recovery, atMs, authorityMs, programs, ids, ...(stateBefore !== undefined ? { stateBefore } : {}) }, proof }
+  const certificate: SequenceCertificate = { v: 1, logId, domain, batch: { height, prev, step, atMs, authorityMs, programs, ids, ...(stateBefore !== undefined ? { stateBefore } : {}) }, proof }
   const problem = certificateProblem(certificate)
   if (problem !== null) throw new Error(`SEQUENCE_CERTIFICATE_INVALID: ${problem}`)
   return certificate
@@ -379,10 +365,10 @@ export function unpackCertificate(logId: string, domain: string, packed: unknown
 
 const KIND_BYTE: Record<SequenceKind, number> = { sequencer: 0, 'bft-qc': 1, 'crash-quorum': 2 }
 
-/** A committee's id under one binding: what its votes name, so none counts anywhere else. */
-export function sequenceCommitteeId(logId: string, domain: string, policy: SequencePolicy, epoch: number): string {
+/** A committee's id under one binding and the log's last step: what its votes name, so none counts anywhere else. */
+export function sequenceCommitteeId(logId: string, domain: string, policy: SequencePolicy, step: StepName, epoch: number): string {
   const members = sequenceMembers(policy)
-  const w = new ByteWriter().raw(utf8('chronolog/sequence-committee/v1')).u8(KIND_BYTE[policy.kind]).id(sequenceId(logId, domain)).time(epoch).u32(members.length)
+  const w = new ByteWriter().raw(utf8('chronolog/sequence-committee/v1')).u8(KIND_BYTE[policy.kind]).id(sequenceId(logId, domain)).id(step.hash).time(epoch).u32(members.length)
   for (const m of members) w.raw(hexToBytes(m.key)).u64(m.weight)
   return bytesToHex(sha256Sync(w.done()))
 }
@@ -466,11 +452,11 @@ export function encodeSequenceState(chain: SequenceChain): Uint8Array {
   return writeChain(new ByteWriter().u8(1), chain).done()
 }
 
-export function encodeSequenceContext(logId: string, domain: string, policy: SequencePolicy, recovery: number, epoch: number, start: SequenceChain): Uint8Array {
+export function encodeSequenceContext(logId: string, domain: string, policy: SequencePolicy, step: StepName, epoch: number, start: SequenceChain): Uint8Array {
   const members = sequenceMembers(policy)
   const form = new ByteWriter().u8(KIND_BYTE[policy.kind]).u8(policy.stateBefore === undefined ? 0 : 1)
   if (policy.stateBefore !== undefined) form.raw(encodeStateFormat(policy.stateBefore))
-  const w = writeChain(form.id(sequenceId(logId, domain)).u32(recovery).time(epoch).time(policy.windowMs), start).u32(members.length)
+  const w = writeChain(form.id(sequenceId(logId, domain)).u32(step.number).id(step.hash).time(epoch).time(policy.windowMs), start).u32(members.length)
   for (const m of members) w.raw(hexToBytes(m.key)).u64(m.weight)
   return w.done()
 }

@@ -14,6 +14,7 @@
  *   fires or a local reader queries or joins that topic (zero stale reads).
  * - **Default (`'all'`):** every topic is fast-exchanged and folded eagerly.
  */
+import { isTemplate, templateOf } from '@chronolog/canonical'
 import { importedFactOf, type SignedFact } from '@chronolog/kernel'
 
 export type TopicAffinityMode = 'all' | 'focused'
@@ -36,7 +37,7 @@ export interface LogTopicInterestsApi {
   active(): readonly string[]
   /** Topics configured as always active in `'focused'` mode. */
   always(): readonly string[]
-  /** Whether `topic` is fast-exchanged right now (always true in `'all'` mode). */
+  /** Whether `topic`, or a topic that `account/*` stands for, is fast-exchanged right now (always true in `'all'` mode). */
   isInterested(topic: string): boolean
   /** Mark `topic` as actively focused (ref-counted); returns the matching leave callback. */
   join(topic: string): () => void
@@ -133,7 +134,8 @@ export class TopicAffinityController implements LogTopicInterestsApi {
   }
 
   isInterested(topic: string): boolean {
-    return this.#mode === 'all' || this.#always.has(topic) || this.#joined.has(topic)
+    if (this.#mode === 'all' || this.#always.has(topic) || this.#joined.has(topic)) return true
+    return isTemplate(topic) && [...this.#always, ...this.#joined.keys()].some(t => templateOf(t) === topic)
   }
 
   /** Whether a fact with `topics` (from `factCommandTopics`) should be handled on the fast path. */

@@ -44,7 +44,8 @@ export type {
   RuntimeManifest,
   TopicUpdate,
 } from '@chronolog/protocol'
-export { STANDARD_MODULE_SOURCES, STANDARD_MODULE_IMPORTS } from '@chronolog/materializer/std-modules'
+export { preloadProcesses } from './log-session-derivations.js'
+export { STANDARD_MODULE_IMPORTS, standardModulesIn, standardProgramSource } from '@chronolog/materializer/std-modules'
 export { createWorkerReducerHost, WorkerReducerHost, HOST_READS, type HostRead, type HostReadContext, type HostReadKind, type HostReadPayloads, type HostReadReply, type ReducerHost, type ReducerPoolStats, type ReducerSandbox, type ReducerWorkerEndpoint, type WorkerReducerHostOptions } from '@chronolog/materializer/reducer-host'
 export { defaultReducerHost, setDefaultReducerHost } from './reducer-host-default.js'
 export type { FramedPeerConnection, PeerLiveLane } from '@chronolog/records'
@@ -97,6 +98,7 @@ export {
 
 /** workerd compiles no wasm at run time: import this package's `mldsa65.wasm` and install it before any signature. */
 export { installMLDSA65Module, preloadMLDSA65 } from '@chronolog/protocol'
+export { stateRootOf } from './domain-tree.js'
 export { installStateTree, preloadStateTree } from '@chronolog/state-tree'
 export { SIGNING_ALGORITHM, SIGNING_CONTEXT, MLDSA65_PUBLIC_KEY_BYTES, MLDSA65_SIGNATURE_BYTES, MLDSA65_SEED_BYTES, isSigningPublicKeyHex, isSignatureHex, generateSigningKeyPair, importSigningPrivateKey, exportSigningPrivateKey, importSigningPublicKey, signingPublicKey, destroySigningPrivateKey, signMLDSA65, verifyMLDSA65, signMLDSA65Sync, mldsa65PublicKeyFromSeedSync, type SigningPrivateKey, type SigningKeyPair } from '@chronolog/protocol'
 
@@ -116,6 +118,7 @@ export * from './log-authority-view.js'
 export * from './authority-index.js'
 export * from './log-session-store.js'
 export * from './log-application.js'
+export { circlesLeftWithoutKeeper, isSealedCell, type Circle, type Circles, type CircleAssertion, type LogCircle, type SealedCell } from './circles.js'
 export { DEFAULT_REBASE_ON, MAX_REBASES, type LogRefusal } from './log-own-writes.js'
 export { overBudget, type SessionCostName, type SessionCostSnapshot, type SessionCosts } from './log-costs.js'
 export { DEFAULT_IDLE_PREFETCH_BUDGET, IDLE_PRIORITIES, MAX_IDLE_ALLOWANCE, type IdleHandle, type IdlePrefetchBudget, type IdlePriority } from './idle-prefetch.js'
@@ -183,7 +186,6 @@ export {
 } from './effect-delivery.js'
 export * from './datalog-authority.js'
 export * from './program-registry.js'
-export { PAGE_PROOF_VERIFIER, proofVerifierAt } from './page-observation-registry.js'
 export * from './delegation-import.js'
 export * from './negentropy-index.js'
 export * from '@chronolog/derivations'
@@ -214,9 +216,11 @@ export { SeatSecrets, type SeatSecret } from './seat-secrets.js'
 export { checkSequenceHeader, type HeaderCheck, type SequenceConflict, type SequenceWait } from './sequence-runtime.js'
 // How an authority fact names a policy (`domain_finality`'s `verifier`)
 export { finalityBinding } from './domain-records.js'
+// The votes of this device's key on a domain, one chain
+export { OwnVotes, type OwnVote, type OwnVotesHost, type OwnVotesOptions, type SayVote } from './own-votes.js'
 // A member of a `bft-qc` or `crash-quorum` committee (docs/CONSENSUS_ENGINES.md): the driver loads when a device takes its seat
 export { joinCommittee, createCommitteeEngine, type CommitteeKind, type CommitteeMember, type CommitteeMemberOptions } from './sequence-member.js'
-export type { AppStateMismatch, CommitteeClock, CommitteeTiming, MemberEquivocation, SequenceCommitteeStatus } from './sequence-committee.js'
+export type { AppStateMismatch, CommitteeClock, CommitteeTiming, CommitteeWaiting, MemberEquivocation, SequenceCommitteeStatus } from './sequence-committee.js'
 export { PageObservations, PageOutbox, PageFollower, PAGE_OUTBOX_TOPIC, PAGE_OUTBOX_PROGRAM, pageConsentProjection, type PageExport, type PageConnection, type PageObservationState } from './log-observations.js'
 
 export { instantiateLocalMigrationDerivation, type LocalMigrationDerivation } from './release-migration.js'

@@ -3,6 +3,7 @@ import { epochKeyCommitment } from '@chronolog/crypto'
 import { importedFactOf, type FactTarget, type SignedFact } from '@chronolog/kernel'
 import { AUTHORITY_DOMAIN, AuthorityRegisters, domainFinalityAt, genesisLogId, type AuthorityGenesis } from './datalog-authority.js'
 import { DEFAULT_DOMAIN_PRIVACY } from './domain-records.js'
+import { votedOn, votesRecord } from './entry-log.js'
 import { STANDARD_USES } from './program-registry.js'
 import { pseudonymHash } from './log-session-identity.js'
 import type { DomainLogGenesis, DomainPrivacy, DomainRecord, ForkBase } from './log-session-types.js'
@@ -158,8 +159,12 @@ export function computeGenesisLogId(genesis: Omit<DomainLogGenesis, 'logId'> | D
   return genesisLogId(genesis as unknown as { readonly [field: string]: unknown })
 }
 
+const AUTHORITY_GENESES = new WeakMap<DomainLogGenesis, AuthorityGenesis>()
+
+/** What the authority reads of a genesis: one object for each, since what the rules make of it is kept with that. */
 export function authorityGenesisOf(genesis: DomainLogGenesis): AuthorityGenesis {
-  return {
+  let own = AUTHORITY_GENESES.get(genesis)
+  if (own === undefined) AUTHORITY_GENESES.set(genesis, own = {
     logId: genesis.logId,
     creatorPublicKeyHex: genesis.creatorPublicKeyHex,
     ...(genesis.creatorAccountId !== undefined ? { creatorAccountId: genesis.creatorAccountId } : {}),
@@ -170,7 +175,8 @@ export function authorityGenesisOf(genesis: DomainLogGenesis): AuthorityGenesis 
     trustedIssuers: genesis.trustedIssuers,
     maxAttestationSkewMs: genesis.maxAttestationSkewMs,
     domains: [authorityRecordOf(genesis), ...genesis.domains],
-  }
+  })
+  return own
 }
 
 /** The authority domain's record: public, in authored order, final under the genesis's `authorityFinality`. */
@@ -179,7 +185,6 @@ export function authorityRecordOf(genesis: { readonly authorityFinality: DomainR
     domain: AUTHORITY_DOMAIN,
     topics: ['authority'],
     isDefaultDomain: true,
-    lane: 'authored-order',
     finality: genesis.authorityFinality,
     privacy: DEFAULT_DOMAIN_PRIVACY,
     uses: STANDARD_USES,
@@ -191,8 +196,10 @@ export function logRecordsOf(genesis: Pick<DomainLogGenesis, 'authorityFinality'
   return [authorityRecordOf(genesis), ...genesis.domains]
 }
 
-/** The initial record of `domain` as the genesis states it (the authority domain's included). */
+/** The initial record of `domain` as the genesis states it (the authority domain's included), or as it follows from that for a domain of votes. */
 export function genesisRecordOf(genesis: Pick<DomainLogGenesis, 'authorityFinality' | 'domains'>, domain: string): DomainRecord | undefined {
+  const on = votedOn(domain)
+  if (on !== null) { const record = genesisRecordOf(genesis, on); return record && votesRecord(record) }
   return domain === AUTHORITY_DOMAIN ? authorityRecordOf(genesis) : genesis.domains.find(d => d.domain === domain)
 }
 

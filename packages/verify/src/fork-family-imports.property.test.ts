@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import fc from 'fast-check'
+import * as fc from 'fast-check'
 import { MemoryBytesStore } from '@chronolog/records'
 import {
   LogService,
@@ -30,7 +30,6 @@ describe('fork-family command imports (Layer 3)', () => {
       parentLogId: parent.logId,
       ...(familyRootOf(parent) !== parent.logId ? { familyRootLogId: familyRootOf(parent) } : {}),
       parentThroughMs: 0,
-      bootstrapDerivationHash: '00'.repeat(32),
       forkMode: 'clean-fork' as const,
     })
     // Two families: a root with two copies and a copy of a copy, and an unrelated log with one copy

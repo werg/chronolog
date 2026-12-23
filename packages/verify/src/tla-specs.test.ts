@@ -33,50 +33,6 @@ const mutations: Record<string, readonly [Mutation, ...Mutation[]]> = {
     ['a tail that leaves out what the head lists', 'InTail(f) == Head # 0 /\\ (cov[Head][f] # "none" \\/ (AT[f] + Slack > at[Head] /\\ FirstIn(f, 1, Head) = 0))', 'InTail(f) == Head # 0 /\\ (AT[f] + Slack > at[Head] /\\ FirstIn(f, 1, Head) = 0)', 'SettledTailCovers'],
     ['a tail of the facts a signer can no longer list', 'AT[f] + Slack > at[Head]', 'AT[f] + Slack <= at[Head]', 'SettledTailCovers'],
   ],
-  AuthorityAndTakeover: [
-    [
-      'weakening monotonic recovery fence (revoked standby self-resurrection)',
-      '/\\ (~standbyRevoked \\/ anchor < revokedAtHeight)\n  /\\ anchor >= recoveryFence',
-      '/\\ (~standbyRevoked \\/ anchor < revokedAtHeight)\n  /\\ TRUE',
-      'MonotonicRecoveryFence',
-    ],
-    [
-      'advancing height despite competing takeover conflict',
-      'CommitStatement ==\n  /\\ ~takeoverConflict',
-      'CommitStatement ==\n  /\\ TRUE',
-      'CompetingTakeoverHaltsAdvancement',
-    ],
-    [
-      'weaker standby takeover superseding committee domain after irreversible effect',
-      '/\\ ~(contractKind = "committee" /\\ effectReleased)',
-      '/\\ TRUE',
-      'CommitteeFinalityProtection',
-    ],
-    [
-      'governed takeover superseding certified committee prefix after irreversible effect',
-      '/\\ ((contractKind = "committee" /\\ effectReleased) => anchor >= certifiedHeight)',
-      '/\\ TRUE',
-      'CommitteeFinalityProtection',
-    ],
-    [
-      'mutating already-committed historical dependency cuts on new source activation',
-      "/\\ committedCut' = committedCut",
-      "/\\ committedCut' = [h \\in 1..MaxHeight |-> IF h <= height THEN activeSourceCut + 1 ELSE committedCut[h]]",
-      'CommittedDependencyCutImmutable',
-    ],
-    [
-      'falsely slashing superseded old primary without same-epoch equivocation',
-      "/\\ primarySlashed' = primarySlashed",
-      "/\\ primarySlashed' = TRUE",
-      'NoFalseSlashOnSupersession',
-    ],
-    [
-      'self-authorizing circular verification against height h+1 instead of h',
-      "CommitStatement ==\n  /\\ ~takeoverConflict\n  /\\ ~sameEpochEquivocation\n  /\\ height < MaxHeight\n  /\\ lastVerifiedHeight' = height",
-      "CommitStatement ==\n  /\\ ~takeoverConflict\n  /\\ ~sameEpochEquivocation\n  /\\ height < MaxHeight\n  /\\ lastVerifiedHeight' = height + 1",
-      'HeightStratifiedVerification',
-    ],
-  ],
   AuthorityModel: [
     ['a grant without dominance', '  /\\ \\A c \\in RoleCaps(RoleOf(v)) : Can(p, c, slot[2])\n  /\\ GovernableIn', '  /\\ GovernableIn', 'NoEscalation'],
     ['a group member added without dominance over the group', '  /\\ Dominates(p, G)\n  /\\ members\' = members \\cup {q}', '  /\\ members\' = members \\cup {q}', 'NoEscalation'],
@@ -373,13 +329,14 @@ const mutations: Record<string, readonly [Mutation, ...Mutation[]]> = {
     ['approvers holding a day-to-day capability', 'Eligible(M, d) == (d \\in M /\\ Acct(d) \\in ApproverAccounts) = TRUE', 'Eligible(M, d) == (d \\in M /\\ (Acct(d) \\in ApproverAccounts \\/ "write" \\in Caps(d))) = TRUE', 'NoUnilateralGovernance'],
   ],
   ChildProcesses: [
-    ['a child budget past what the job has left', "/\\ cBudget' = IF pkg < Left THEN pkg ELSE Left\n  /\\ reserved' = IF pkg < Left THEN pkg ELSE Left", "/\\ cBudget' = pkg\n  /\\ reserved' = pkg", 'WithinBudget'],
-    ['a child run without a reservation', "/\\ reserved' = IF pkg < Left THEN pkg ELSE Left", "/\\ reserved' = 0", 'ReservedCoversChild'],
+    ['a child budget past what the job has left', "/\\ cBudget' = IF own' THEN pkg ELSE Left", "/\\ cBudget' = pkg", 'WithinBudget'],
+    ['a child run without a reservation', "/\\ reserved' = IF renews THEN 0 ELSE cBudget'", "/\\ reserved' = 0", 'ReservedCoversChild'],
     ['a job that never pays what its child used', "/\\ pUsed' = pUsed + cUsed'", "/\\ pUsed' = pUsed", 'WithinBudget'],
     ['a reservation kept after the child ended', "  /\\ reserved' = 0\n  /\\ pUsed' = pUsed + cUsed'", "  /\\ UNCHANGED reserved\n  /\\ pUsed' = pUsed + cUsed'", 'Released'],
     ['a job left waiting for a child that ended', 'ELSE IF pStatus = "waiting" THEN IF pQueued > 0', 'ELSE IF FALSE THEN IF pQueued > 0', 'NoWaitOnEnded'],
     ['Ctrl-C that reaches only the job', "/\\ cQueued' = IF pStatus = \"waiting\" /\\ cStatus = \"running\" THEN cQueued + 1 ELSE cQueued", "/\\ cQueued' = cQueued", 'ChainGetsCtrlC'],
     ['a shared budget used up that spares the job', "/\\ pStatus' = IF how = \"xcpu\" /\\ ~own THEN \"ended\"", "/\\ pStatus' = IF FALSE THEN \"ended\"", 'SharedEndsBoth'],
+    ['a budget each step renews that is shared', "own' = (renews \\/ pkg < Left)", "own' = (pkg < Left)", 'RenewsSharesNone'],
   ],
   ProcessPipes: [
     ['a write that does not wake a waiting reader', "buf' = buf + 1 /\\ sent' = sent + 1 /\\ WakeR", "buf' = buf + 1 /\\ sent' = sent + 1 /\\ UNCHANGED r", 'NoLostWakeup'],
@@ -405,9 +362,12 @@ const mutations: Record<string, readonly [Mutation, ...Mutation[]]> = {
   ],
   SealRatchet: [
     ['the revision check dropped: a stale rebind applied once its program hash is current again', '  /\\ binding[t].rev = fr\n', '', 'FromFresh'],
-    ['a changed bind replacing a bound topic', 'Bind(t, p, i) ==\n  /\\ t \\notin sealedB\n  /\\ binding[t] = NoBind', 'Bind(t, p, i) ==\n  /\\ t \\notin sealedB', 'FromFresh'],
-    ['a rebind past the seal', 'Rebind(t, f, fr, p, io) ==\n  /\\ ~(t \\in sealedB)', 'Rebind(t, f, fr, p, io) ==\n  /\\ TRUE', 'SealedBindingFrozen'],
-    ['a bind past the seal of an unbound topic', 'Bind(t, p, i) ==\n  /\\ t \\notin sealedB', 'Bind(t, p, i) ==\n  /\\ TRUE', 'SealedBindingFrozen'],
+    ['a changed bind replacing a bound topic', '  /\\ \\A t \\in ts : binding[t] = NoBind\n', '', 'FromFresh'],
+    ['a rebind past the seal', 'Rebind(t, ts, f, fr, p, io) ==\n  /\\ ts \\cap sealedB = {}', 'Rebind(t, ts, f, fr, p, io) ==\n  /\\ TRUE', 'SealedBindingFrozen'],
+    ['a rebind that looks only at the seal of the topic it changes', 'Rebind(t, ts, f, fr, p, io) ==\n  /\\ ts \\cap sealedB = {}', 'Rebind(t, ts, f, fr, p, io) ==\n  /\\ t \\notin sealedB', 'SealedBindingFrozen'],
+    ['a rebind of only some of the topics bound together', '  /\\ binding[t].with \\subseteq ts\n', '', 'OneBinding'],
+    ['a rebind that takes a topic out of another binding', '  /\\ \\A u \\in ts \\ binding[t].with : binding[u] = NoBind\n', '', 'FromFresh'],
+    ['a bind past the seal of an unbound topic', 'Bind(ts, p, i) ==\n  /\\ ts \\cap sealedB = {}', 'Bind(ts, p, i) ==\n  /\\ TRUE', 'SealedBindingFrozen'],
     ['a registry entry rotated past its seal', 'Entry(n, r) ==\n  /\\ n \\notin sealedR', 'Entry(n, r) ==\n  /\\ TRUE', 'SealedEntryFrozen'],
   ],
   SequenceProofComposition: [
@@ -423,9 +383,6 @@ const mutations: Record<string, readonly [Mutation, ...Mutation[]]> = {
   SpeculativePresentation: [
     ['preview-authorized exports', "authority' = IF originals THEN 1 ELSE 0", "authority' = IF originals \\/ candidate # 0 THEN 1 ELSE 0", 'NoAuthorityFromPreview'],
     ['persisted speculative data', "cached' = Verified", "cached' = shown", 'NoCandidateExport'],
-  ],
-  StrictReplayAncestry: [
-    ['a signed claim replacing independent replay', "accepted' = recomputed", "accepted' = (recomputed \\/ signedClaim)", 'StrictRequiresRoot'],
   ],
   VerifierFinality: [
     // The anchor-quorum instance (mode "aq"): AnchorFinality's mutations, with the same verdicts

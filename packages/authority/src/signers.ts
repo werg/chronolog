@@ -10,12 +10,12 @@
  *
  * Purposes:
  *
- *     roots       the roots of the log's state, and with them the views it exports
+ *     roots       the roots of the log's state, and with them the views it exports. The first list is the creator's key alone
  *     closings    what closes a time
  *     list        Home's list of its owners' keys, any one of them signs. It says nothing of roots or closings:
  *                 a recovery key kept with the account signs here, so that whoever lost all devices is known to other pages at once
  *
- * `roots:<domain>` and `closings:<domain>` where a domain's record names signers of its own.
+ * `closings:<domain>` where a domain's record names signers of its own.
  *
  * Every yes and every no is a fact of its own, and the one that is still missing makes the step. Whoever loses a
  * right in the authority stays a signer until a step takes them off: else one admin would decide who has more
@@ -25,7 +25,7 @@
  *
  * One chain means one owner, or one group, for all lists of a log. Where others are to decide who signs for a part, that part is a log of its own.
  */
-import { bytesToHex, type CborValue, encodeCanonicalCbor, sha256Sync } from '@chronolog/canonical'
+import { bytesToHex, encodeCanonicalCbor, sha256Sync, NO_STEP, type StepName, type CborValue } from '@chronolog/canonical'
 import { NO_END } from './seats.js'
 
 export type SignersQuorum = number | 'majority' | 'all' | 'any'
@@ -80,12 +80,6 @@ export interface OwnerKeys {
 export interface Helpers {
   readonly weights: Readonly<Record<string, number>>
   readonly threshold: number
-}
-
-/** A step by its place: how many there were, and the hash over it and the one before. 0 and zeros at the start. */
-export interface StepName {
-  readonly number: number
-  readonly hash: string
 }
 
 export interface Signers {
@@ -182,7 +176,6 @@ export const MAX_HELPERS = 16
  * the former gives way: else a thief made so many that nobody could go back to the owner's list.
  */
 export const MAX_FORMER = 4
-const START = '0'.repeat(64)
 const NO_KEYS: OwnerKeys = { passkey: false, code: false, half: false }
 
 const howMany = ({ passkey, code, half }: OwnerKeys): number => Number(passkey) + Number(code) + Number(half)
@@ -257,7 +250,7 @@ type SignersNow = Omit<Signers, 'step' | 'former'>
 /** The state a log begins with. */
 export function firstSigners(first: SignersNow, lists: Iterable<readonly [string, SignerList]>, into: Pick<SignersState, 'lists'>): Signers {
   for (const [purpose, list] of lists) into.lists.set(purpose, list)
-  return { step: { number: 0, hash: START, keys: NO_KEYS }, former: [], ...first }
+  return { step: { ...NO_STEP, keys: NO_KEYS }, former: [], ...first }
 }
 
 /** A row as canonical CBOR has it: objects are maps by name. */

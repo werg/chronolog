@@ -2,6 +2,7 @@ import { perfCounters } from '@chronolog/canonical'
 import { QuickJsSandbox } from '@chronolog/materializer'
 import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
 import { describe, expect, it, vi } from 'vitest'
+import { stateRootOf } from './domain-tree.js'
 import { LogApplicationSession } from './log-application.js'
 import { notaryPolicy } from './log-anchors.js'
 import { deviceSubjectOf } from './datalog-authority.js'
@@ -94,14 +95,14 @@ async function refoldedCopy(store: MemoryBytesStore): Promise<MemoryBytesStore> 
 function foldOf(app: LogApplicationSession) {
   const engine = app.session.getEngine('app')
   const outcomes = [...engine.listOutcomes()].sort((a, b) => `${a.factId}:${a.partIndex}`.localeCompare(`${b.factId}:${b.partIndex}`))
-  return { root: engine.computeStateRoot(), state: engine.exportState(), outcomes }
+  return { root: stateRootOf(engine), state: engine.exportState(), outcomes }
 }
 
 async function allHistory(app: LogApplicationSession) {
   const commands = []
   let cursor: string | undefined
   for (;;) {
-    const page = app.history({ limit: 256, ...(cursor !== undefined ? { cursor } : {}) })
+    const page = await app.history({ limit: 256, ...(cursor !== undefined ? { cursor } : {}) })
     commands.push(...page.commands)
     if (!page.more) return commands
     cursor = page.next
@@ -183,7 +184,7 @@ describe('the live fold goes on from itself', () => {
     expect(app.session.unfinalFacts('app')).toBe(0)
     expect(counter('refolded') - refolded2).toBe(0)
     expect(reduces() - r2).toBeLessThanOrEqual(200)
-    expect(app.history({ limit: 1, final: true }).commands[0]?.final).toBe(true)
+    expect((await app.history({ limit: 1, final: true })).commands[0]?.final).toBe(true)
     const r3 = reduces()
     await writes(app, 200, 3)
     expect(reduces() - r3).toBe(3)
@@ -195,6 +196,8 @@ describe('the live fold goes on from itself', () => {
     await app.close()
     const r4 = reduces()
     const restored = await open(store)
+    expect(reduces() - r4).toBe(0)
+    await restored.session.holdEarlier('app')
     expect(reduces() - r4).toBe(0)
     expect(foldOf(restored)).toEqual(expected)
     await restored.close()
@@ -208,16 +211,15 @@ describe('the live fold goes on from itself', () => {
     await app.sync()
     expect((await app.query<{ n: number }>('ledger', null)).n).toBe(200)
 
-    // This device authors one between its 151st and 152nd writes: the 49 after it fold again,
-    // from a kept engine at most one keeping interval before it, not all 200 from the start
+    // This device authors one between its 151st and 152nd writes: it and the 49 after it run, which
+    // all read what it changed. Those between the kept engine it goes on from and it are taken over
     const behind = 151
     let r = reduces()
-    const refolded = counter('refolded') + counter('extended')
+    const refolded = counter('refolded') + counter('extended') - counter('taken')
     await app.write('ledger', 'add', { v: -1 }, { authorTimeMs: times[behind - 1]! + STEP_MS / 2 })
     const refoldedNow = reduces() - r
-    expect(refoldedNow).toBeGreaterThanOrEqual(200 - behind + 1)
-    expect(refoldedNow).toBeLessThanOrEqual(200 - behind + 1 + 64)
-    expect(counter('refolded') + counter('extended') - refolded).toBe(refoldedNow)
+    expect(refoldedNow).toBe(200 - behind + 1)
+    expect(counter('refolded') + counter('extended') - counter('taken') - refolded).toBe(refoldedNow)
     await app.sync()
     await app.session.flush()
     await expectSameFold(app, store, open, 201)
@@ -230,8 +232,7 @@ describe('the live fold goes on from itself', () => {
     await other.sync()
     r = reduces()
     await app.sync()
-    expect(reduces() - r).toBeGreaterThanOrEqual(202 - 22)
-    expect(reduces() - r).toBeLessThanOrEqual(202 - 22 + 64)
+    expect(reduces() - r).toBe(201 - 21 + 1)
     await writes(other, 1000, 1)
     await other.sync()
     r = reduces()
@@ -251,6 +252,8 @@ describe('the live fold goes on from itself', () => {
     r = reduces()
     const restored = await open(store)
     expect(reduces() - r).toBe(0)
+    await restored.session.holdEarlier('app')
+    expect(reduces() - r).toBe(0)
     expect(foldOf(restored)).toEqual(expected)
     for (const s of [restored, other]) await s.close()
   }, 240_000)
@@ -262,14 +265,13 @@ describe('the live fold goes on from itself', () => {
     const times = await writes(app, 0, 300)
     await app.sync()
     // The dense copies cover the last 64 facts (from 240 on); the sparse ones are every 64 (64, 128,
-    // 192). One authored between the 200th and 201st write folds again from the copy at 192:
-    // 300 - 192 + 1 folds, where 128-fact spacing folds from 128 and no sparse copy folds all 301
-    // from the start (nothing is final here)
+    // 192). One authored between the 200th and 201st write goes on from the copy at 192: 8 are taken
+    // over, and only it and the 100 after it run
     const behind = 200
-    const r = reduces()
+    const r = reduces(), taken = counter('taken')
     await app.write('ledger', 'add', { v: -1 }, { authorTimeMs: times[behind - 1]! + STEP_MS / 2 })
-    expect(reduces() - r).toBeGreaterThanOrEqual(300 - behind + 1)
-    expect(reduces() - r).toBeLessThanOrEqual(300 - 192 + 1)
+    expect(reduces() - r).toBe(300 - behind + 1)
+    expect(counter('taken') - taken).toBe(200 - 192)
     await app.sync()
     await app.session.flush()
     await expectSameFold(app, store, open, 301)
@@ -313,7 +315,7 @@ describe('the live fold goes on from itself', () => {
     const bound = app.session.authority!.bindings(Number.MAX_SAFE_INTEGER)
     const bindTime = Math.max(...[...app.session.authority!.facts().values()].map(f => f.authorTime ?? 0))
     expect(bindTime).toBeGreaterThan(tip + STEP_MS)
-    expect([...bound.values()].some(b => b.topic === 'ledger')).toBe(true)
+    expect([...bound.values()].some(b => b.topics.includes('ledger'))).toBe(true)
     // A live engine holding the newer binding cannot append this older write.
     // Rebuilding later would mask an incorrect append at the time of writing.
     const appended = counter('appended')

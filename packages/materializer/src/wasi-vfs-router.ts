@@ -22,6 +22,7 @@ const ERRNO_ISDIR = 31
 const ERRNO_NOENT = 44
 const ERRNO_NOTDIR = 54
 const ERRNO_ROFS = 69
+const ERRNO_NOSPC = 51
 
 const FILETYPE_CHARACTER_DEVICE = 2
 const FILETYPE_DIRECTORY = 3
@@ -64,13 +65,19 @@ interface ControlFd {
   offset: number
 }
 
-/** Send what was written to a control file since it last was: that empties it, so nothing is sent twice. */
+/**
+ * Send what was written to a control file since it last was: that empties it, so nothing is sent
+ * twice. What this step has no room for (NOSPC) it keeps, for the next sync.
+ */
 export function flushChronologControlFd(entry: ControlFd, send: (control: ControlFile, bytes: Uint8Array) => number): number {
   if (entry.control === undefined || !entry.content?.byteLength) return 0
   const bytes = entry.content.bytes()
-  entry.content.truncate(0)
-  entry.offset = 0
-  return send(entry.control, bytes)
+  const rc = send(entry.control, bytes)
+  if (rc !== ERRNO_NOSPC) {
+    entry.content.truncate(0)
+    entry.offset = 0
+  }
+  return rc
 }
 
 /** Normalize a POSIX absolute path (collapsing `.`, `..`, and repeated `/`); null on NUL bytes or overlong segments. */

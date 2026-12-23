@@ -1,6 +1,6 @@
 import { readFileSync } from 'node:fs'
 import { describe, expect, it, vi } from 'vitest'
-import { utf8 } from '@chronolog/canonical'
+import { perfCounters, utf8 } from '@chronolog/canonical'
 import {
   clearPureWasiProcV3Memo,
   putWasiProcV3Descriptor,
@@ -259,6 +259,50 @@ describe('wasi-proc-v3 end-to-end on LogApplicationSession', () => {
     expect(await truster.query('tool', null)).toMatchObject({ runs: 1, last: 'live-prolly-input', exitCode: 0 })
     expect(await truster.query('vfs', { query: 'readRange', arguments: { path: '/out.txt', encoding: 'utf8' } })).toMatchObject({ text: 'hello-v3' })
     expect(await truster.cas.get(wasmRef.replace(/^cas:sha256-/u, ''), 'public')).toBeNull()
+  }, 30_000)
+
+  it('runs a command once: neither the device that ran it nor one that trusts it runs it again, also after reopening', async () => {
+    const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
+    const alice = createLogIdentity(), bob = createLogIdentity()
+    const genesis = await createLog(host, { finality: quickFinality(host), creator: alice, creatorAccountId: 'alice', domains: [{ domain: 'os', isDefaultDomain: true, topics: ['vfs', 'tool'] }] })
+    await admitPrincipal(host, genesis.logId, { admitter: alice, principalHex: bob.publicKeyHex, role: 'writer', accountId: 'bob' })
+    const stores = new Map([[alice, new MemoryBytesStore()], [bob, new MemoryBytesStore()]])
+    const ran = (): number => {
+      const counted = perfCounters()
+      return (counted['wasi-proc-v3.run.canonical'] ?? 0) + (counted['wasi-proc-v3.run.engine'] ?? 0)
+    }
+    /** `use` on a session of `id` over its own store, as a page that opens and closes; answers how many programs ran meanwhile. */
+    const visit = async (id: typeof alice, use: (app: LogApplicationSession) => Promise<void>): Promise<number> => {
+      // Nothing this process remembers may answer in a store's place
+      clearPureWasiProcV3Memo()
+      const before = ran()
+      const app = await LogApplicationSession.open({
+        genesis, identity: id, host, store: stores.get(id)!, syncIntervalMs: 0,
+        derive: id === alice ? { policy: { mode: 'execute' }, attest: true } : { policy: { mode: 'trust', trustedSigners: new Set([alice.publicKeyHex]), threshold: 1 }, attest: false },
+      })
+      try {
+        await app.sync()
+        await use(app)
+        await app.session.flush()
+      } finally { await app.close() }
+      return ran() - before
+    }
+    const shown = async (app: LogApplicationSession): Promise<void> => {
+      expect(await app.query('tool', null)).toMatchObject({ runs: 1, last: 'live-prolly-input', exitCode: 0 })
+    }
+    expect(await visit(alice, async app => {
+      const std = await seedStandardModules(app.cas)
+      const program = casRef(await app.cas.put(buildVfsCopyWasm(), [], 'public'))
+      const descriptor = await putWasiProcV3Descriptor(app.cas, { format: WASI_PROC_V3_DESCRIPTOR_FORMAT, profile: WASI_PROC_V3_PROFILE, program, maxMemoryBytes: 4 * 1024 * 1024, maxFuel: 10_000_000 })
+      const module = casRef(await app.cas.put(utf8(TOOL_REDUCER), [], 'public'))
+      expect((await app.session.bindTopic({ domain: 'os', topic: 'vfs', module: std['chronolog/vfs']!, imports: std })).ok).toBe(true)
+      expect((await app.session.bindTopic({ domain: 'os', topic: 'tool', module, config: { derive: { descriptors: [descriptor] } } })).ok).toBe(true)
+      await app.sync()
+      expect((await (await app.write('vfs', 'writeFile', { command: 'writeFile', arguments: { path: '/in.txt', text: 'live-prolly-input' } })).finalized()).outcome).toBe('accepted')
+      expect((await (await app.write('tool', 'run', {})).finalized()).outcome).toBe('accepted')
+      await shown(app)
+    })).toBe(1)
+    expect([await visit(alice, shown), await visit(bob, shown), await visit(bob, shown)]).toEqual([0, 0, 0])
   }, 30_000)
 
   it('fetches a cold executing replica\'s program and package in a few closure answers, not one request per tree level', async context => {

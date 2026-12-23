@@ -1,6 +1,6 @@
 import { readFileSync } from 'node:fs'
 import { DEFAULT_DECODE_LIMITS, decodeCanonicalCbor } from '@chronolog/canonical'
-import fc from 'fast-check'
+import * as fc from 'fast-check'
 import { describe, expect, it } from 'vitest'
 import { changes, check, checkWhole, type Edit, type EditKeys, editKeysHash, keyOf, type StateKeys, Tree, TreeKeyError, treeNodes } from './index.js'
 import { check as checkAlone } from './check.js'
@@ -23,18 +23,24 @@ const hex = (d: Uint8Array | oracle.Digest): string => Buffer.from(d instanceof 
 const outcome = (run: () => unknown): unknown => {
   try { return run() } catch (error) { return `threw ${/^STATE_TREE/u.exec((error as Error).message)?.[0] ?? String(error)}` }
 }
+/** The state an edit made. With two things wrong, one place hidden and another not there, either may be named: both refuse. */
+const made = <T extends object>(state: T | oracle.NotShown | ReturnType<Tree['get']>): T => {
+  if ('found' in state) throw new Error('STATE_TREE_MISSING')
+  return state
+}
 const plainAnswer = (a: oracle.Answer | oracle.NotShown | ReturnType<Tree['get']>): object =>
   ('digest' in a ? { ...a, digest: hex(a.digest) } : a)
 
 const step = fc.constantFrom<Step>('a', 'b', 'c', 'a/b', '1', '', 'é', 0, 1, 2, 5, -1, 1n, Uint8Array.of(1))
 const path = fc.array(step, { maxLength: 4 })
-const edit: fc.Arbitrary<Edit> = fc.oneof(
+const edit: fc.Arbitrary<oracle.Edit> = fc.oneof(
   fc.record({ path, value: anyValue }), fc.record({ path, gone: fc.constant(true as const) }), fc.record({ path, record: fc.constant(new Uint8Array(64).fill(7)) }),
+  fc.record({ path, known: fc.constant(new Uint8Array(32).fill(9)), private: fc.boolean() }),
 )
 
 describe('the module and the oracle', () => {
-  it('build one tree, prove with the same bytes and read the same answers', () => {
-    fc.assert(fc.property(anyValue, fc.array(path, { maxLength: 4 }), fc.boolean(), (value, paths, isPrivate) => {
+  it('build one tree, prove with the same bytes and read the same answers', async () => {
+    await fc.assert(fc.asyncProperty(anyValue, fc.array(path, { maxLength: 4 }), fc.boolean(), async (value, paths, isPrivate) => {
       const mine = Tree.of(value, isPrivate ? first : undefined)
       const theirs = oracle.treeOf(value, isPrivate ? theirFirst[0] : undefined)
       expect(hex(mine.root)).toBe(hex(theirs.digest))
@@ -52,9 +58,9 @@ describe('the module and the oracle', () => {
     expect(treeNodes()).toBe(0)
   })
 
-  it('change the same way, refuse the same edits, and leave the same witness', () => {
+  it('change the same way, refuse the same edits, and leave the same witness', async () => {
     let changed = 0
-    fc.assert(fc.property(anyValue, fc.array(edit, { maxLength: 5 }), fc.boolean(), fc.option(fc.array(edit, { maxLength: 2 }), { nil: undefined }), (value, edits, isPrivate, before) => {
+    await fc.assert(fc.asyncProperty(anyValue, fc.array(edit, { maxLength: 5 }), fc.boolean(), fc.option(fc.array(edit, { maxLength: 2 }), { nil: undefined }), async (value, edits, isPrivate, before) => {
       let mine = Tree.of(value, isPrivate ? first : undefined)
       let theirs = oracle.treeOf(value, isPrivate ? theirFirst[0] : undefined)
       // Often some of it was written with a second key before
@@ -71,8 +77,8 @@ describe('the module and the oracle', () => {
         expect(hex(mine.root)).toBe(hex(theirs.digest))
       }
       let root: unknown, expected: unknown, after: Tree | undefined
-      const witness = outcome(() => mine.record(t => { after = t.with(edits) as Tree; root = hex(after.root) }, ANY))
-      const theirWitness = outcome(() => oracle.recordWitness(theirs, t => { expected = hex((t.with(edits) as oracle.StateView).root) }, isPrivate ? { state: theirBoth } : undefined, true))
+      const witness = outcome(() => mine.record(t => { after = made<Tree>(t.with(edits)); root = hex(after.root) }, ANY))
+      const theirWitness = outcome(() => oracle.recordWitness(theirs, t => { expected = hex(made<oracle.StateView>(t.with(edits)).root) }, isPrivate ? { state: theirBoth } : undefined, true))
       expect(root).toBe(expected)
       expect(witness instanceof Uint8Array ? hex(witness) : witness).toBe(theirWitness instanceof Uint8Array ? hex(theirWitness) : theirWitness)
       if (after !== undefined) {
@@ -92,8 +98,8 @@ describe('the module and the oracle', () => {
     expect(treeNodes()).toBe(0)
   })
 
-  it('agree on a tree that went through many states', () => {
-    fc.assert(fc.property(fc.array(anyValue, { minLength: 2, maxLength: 6 }), fc.boolean(), (values, isPrivate) => {
+  it('agree on a tree that went through many states', async () => {
+    await fc.assert(fc.asyncProperty(fc.array(anyValue, { minLength: 2, maxLength: 6 }), fc.boolean(), async (values, isPrivate) => {
       let tree = Tree.of(values[0], isPrivate ? first : undefined)
       for (let i = 1; i < values.length; i++) {
         const next = tree.next(values[i - 1], values[i])
@@ -106,12 +112,12 @@ describe('the module and the oracle', () => {
     expect(treeNodes()).toBe(0)
   })
 
-  it('refuse the same damaged witnesses', () => {
+  it('refuse the same damaged witnesses', async () => {
     const value = { a: { b: [1, 2, 3], c: 'x' }, d: null, long: 'x'.repeat(5000) }
     const mine = Tree.of(value)
     const root = oracle.digestOf(mine.root)
     const proof = mine.prove(['a', 'b', 1])
-    fc.assert(fc.property(fc.nat(proof.length - 1), fc.nat(255), fc.constantFrom('change', 'cut', 'add', 'drop'), (at, byte, how) => {
+    await fc.assert(fc.asyncProperty(fc.nat(proof.length - 1), fc.nat(255), fc.constantFrom('change', 'cut', 'add', 'drop'), async (at, byte, how) => {
       const bad = how === 'change' ? proof.with(at, byte) : how === 'cut' ? proof.slice(0, at)
         : Uint8Array.from([...proof.slice(0, at), ...(how === 'add' ? [byte] : []), ...proof.slice(how === 'add' ? at : at + 1)])
       const run = (f: () => object): unknown => outcome(() => plainAnswer(f() as oracle.Answer))
@@ -218,6 +224,42 @@ describe('the wrapper', () => {
     expect([bare.covered(edits), open.covered(edits)]).toEqual([false, true])
     expect(() => bare.with(edits)).toThrow('STATE_TREE_EDIT')
     for (const t of [tree, judge, made, other, whole, bare, open, after!]) t.release()
+  })
+
+  it('takes a state of its own by its root, and gives the root it has with the whole content', () => {
+    const made: Tree[] = [], mine = (tree: unknown): Tree => { made.push(tree as Tree); return tree as Tree }
+    for (const keys of [undefined, both]) {
+      const topics = { 'account/1': { a: 5, b: [6] } }, at = ['topics', 'account/1']
+      const tree = mine(Tree.of({ topics: {}, x: 1 }, keys))
+      const put = mine(tree.with([{ path: at, value: topics['account/1'] }]))
+      // The keys of its place are those of the state on its own
+      const alone = mine(Tree.of(topics['account/1'], keys && tree.keysAt(at)))
+      const known: Edit[] = [{ path: at, known: alone.root, private: keys !== undefined }]
+      const byRoot = mine(tree.with(known))
+      expect(hex(byRoot.root)).toBe(hex(put.root))
+      // What is in it is missing, and never nothing
+      expect(byRoot.get([...at, 'a'])).toMatchObject({ found: 'missing', digest: alone.root })
+      expect(byRoot.with([{ path: [...at, 'a'], value: 6 }])).toMatchObject({ found: 'missing', digest: alone.root })
+      expect(check(byRoot.root, [...at, 'a'], put.prove([...at, 'a'], ANY))).toMatchObject({ value: 5 })
+      // It goes on as a state of its own, and the state around it follows by the new root alone
+      const next = mine(alone.with([{ path: ['a'], value: 6 }]))
+      const followed = mine(byRoot.with([{ path: at, known: next.root, private: keys !== undefined }]))
+      expect(hex(followed.root)).toBe(hex(mine(put.with([{ path: [...at, 'a'], value: 6 }])).root))
+      if (keys) {
+        const judge = mine(Tree.open(tree.root, tree.record(t => { mine(t.with(known)) }, ANY), LIMITS, tree.keysFor(known)))
+        expect(judge.covered(known)).toBe(true)
+        expect(hex(mine(judge.with(known)).root)).toBe(hex(put.root))
+      }
+      // Not of the other kind, not in place of the whole, not as a list's item, and no other length
+      const list = mine(Tree.of([{}], keys))
+      expect(() => tree.with([{ path: at, known: alone.root, private: keys === undefined }])).toThrow('STATE_TREE_EDIT')
+      expect(() => tree.with([{ path: [], known: alone.root, private: keys !== undefined }])).toThrow('STATE_TREE_EDIT')
+      expect(() => list.with([{ path: [0], known: alone.root, private: keys !== undefined }])).toThrow('STATE_TREE_EDIT')
+      expect(() => list.with([{ path: [1], known: alone.root, private: keys !== undefined }])).toThrow('STATE_TREE_EDIT')
+      expect(() => tree.with([{ path: at, known: alone.root.slice(1), private: keys !== undefined }])).toThrow('STATE_TREE_DIGEST')
+    }
+    for (const tree of made) tree.release()
+    expect(treeNodes()).toBe(0)
   })
 
   it('tells what is missing instead of guessing, and stays usable', () => {

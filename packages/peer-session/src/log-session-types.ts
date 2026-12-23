@@ -8,6 +8,7 @@ import type { CleanForkReconstructionResult } from '@chronolog/derivations'
 import type { ComputeRunner, DomainFoldEngine, JetRegistry } from '@chronolog/kernel'
 import type { WriteResult, CommandOutcomeRecord, DomainProgram, EncryptedFactEnvelope, FactAssumption, FactLabel, FactTarget, DomainFoldHeads, SignedFact } from '@chronolog/kernel'
 import type { SqliteBuiltinDriver, ReducerSandbox } from '@chronolog/materializer'
+import type { ProtocolStepJournal } from '@chronolog/materializer/protocol-step-journal'
 import type { ProllyKeyMode, ProllyProof, ProllyRangeProof } from '@chronolog/prolly'
 import type { ContentAddressedStore } from '@chronolog/records'
 import type { BytesStore } from '@chronolog/records'
@@ -76,13 +77,12 @@ export interface DomainPrivacy {
 
 /**
  * A domain's declaration (§1). The genesis lists each domain's initial record; on-log governance
- * rotates its lane, finality and privacy at a cut (`domain_lane`, `domain_finality`, `domain_privacy`).
+ * rotates its finality and privacy at a cut (a step of its signers, `domain_finality`, `domain_privacy`).
  */
 export interface DomainRecord {
   readonly domain: string
   readonly topics: readonly string[]
   readonly isDefaultDomain: boolean
-  readonly lane: OrderingLane
   readonly finality: VerifierBinding
   readonly privacy: DomainPrivacy
   /** Most fuel one fact may spend folding (`ctx.meter` units); absent: `DEFAULT_FACT_FUEL`. */
@@ -99,8 +99,6 @@ export interface DomainOptions {
   readonly domain: string
   readonly topics: readonly string[]
   readonly isDefaultDomain?: boolean
-  /** Default `authored-order`, or `settled-sequence` when `finality` is a sequence policy. */
-  readonly lane?: OrderingLane
   /** Who anchors the domain, or certifies its order; default the log's `finality`. */
   readonly finality?: SettlementPolicy | SequencePolicy
   /** Default `DEFAULT_DOMAIN_PRIVACY` (public, times and authors shown, stored and relayed, no exports). */
@@ -116,7 +114,6 @@ export interface ForkOriginMetadata {
   /** The root of the fork family (`familyRootOf` of the parent); absent when the parent is the root. */
   readonly familyRootLogId?: string
   readonly parentThroughMs: number
-  readonly bootstrapDerivationHash: string
   readonly forkMode: 'full-history' | 'clean-fork'
   readonly inheritedGroups?: readonly string[]
   /** What the child forked from, so every participant starts from the same base (`ForkBase`). */
@@ -224,6 +221,15 @@ export interface StoredLogEntry {
   readonly authorTime: number
   readonly publicFact?: SignedFact
   readonly encryptedEnvelope?: EncryptedFactEnvelope
+  /** An entry in its own form (docs/ENTRY_FORMAT.md), open or sealed: what a domain of votes holds (`entry-log.ts`). `factId` is the digest of this copy. */
+  readonly entry?: Uint8Array
+}
+
+/** Entries of a domain of votes as they are given to a service. */
+export interface GivenEntry {
+  readonly entry: Uint8Array
+  /** The author's whole key, which the entry names by its id alone. */
+  readonly key: Uint8Array
 }
 
 /** Facts a session learned (`LogSession.onPeerFacts`): inner fact ids of one domain, and where they came from. */
@@ -270,15 +276,17 @@ export interface LogCheckpoint {
 /** A checkpoint as its publisher hands it to the service. */
 export interface PublishedCheckpoint extends LogCheckpoint {
   readonly domain: string
-  /** The content its state names, by root: what the service goes on handing out when the entries that brought it are gone. */
-  readonly content: readonly string[]
+  /** The top part of its state, which leads to all others and to the content they name: the service goes on handing it out when the entries that brought it are gone. Null for the authority. */
+  readonly state: string | null
 }
 export type BootCheckpoint = LogCheckpoint
 export interface BootResponse {
-  /** For complete first pages only, the paired entry and statement positions and row counts. */
-  readonly completePages?: Readonly<Record<string, { readonly next: string; readonly nextAnchors: string; readonly entries: number; readonly anchors: number }>>
-  /** For every first page (complete or partial), the paired entry/statement cursors, counts and continuation flag. */
-  readonly bootPages?: Readonly<Record<string, { readonly next: string; readonly nextAnchors: string; readonly entries: number; readonly anchors: number; readonly more: boolean }>>
+  /**
+   * The domains answered from their beginning: how many entries, anchor statements and votes this answer
+   * carries of them (an answer cut short on its way is not taken for the page), and whether more
+   * follow `cursors`, `anchorCursors` and `voteCursors`.
+   */
+  readonly firstPages: Readonly<Record<string, { readonly entries: number; readonly anchors: number; readonly votes: number; readonly more: boolean }>>
   readonly deltaEntries: Readonly<Record<string, readonly StoredLogEntry[]>>
   /** Where each domain's delta ended (pass back as `BootRequest.cursors` or to `pullAfter`). */
   readonly cursors: Readonly<Record<string, string>>
@@ -290,7 +298,12 @@ export interface BootResponse {
    * from the heads the checkpoint names once it starts from it (docs/FINALITY.md).
    */
   readonly anchors: Readonly<Record<string, readonly AnchorStatement[]>>
+  /** The votes on each domain, as `anchors`, and where they ended (`pullAfter`'s `votesAfter`). */
+  readonly votes: Readonly<Record<string, readonly StoredLogEntry[]>>
+  readonly voteCursors: Readonly<Record<string, string>>
   readonly bestCheckpoints: Readonly<Record<string, LogCheckpoint | null>>
+  /** The content those checkpoints consist of, as `getContent` answers for it, for the domains a device has no cursor in: it starts from them without asking again. What is missing here is fetched as any content. */
+  readonly content: readonly TransferredCasNode[]
   readonly authenticated: boolean
   readonly principalHex: string | null
   readonly genesis: DomainLogGenesis
@@ -396,14 +409,9 @@ export interface PutContentBody {
 
 export type PutContentRequest = SignedHostRequest<PutContentBody>
 
-/** An admitted fact waiting to be stored. */
-export interface PendingEntry {
+/** An admitted fact or entry waiting to be stored. */
+export interface PendingEntry extends Omit<StoredLogEntry, 'pruned' | 'domain'> {
   readonly pendingIndex: number
-  readonly factId: string
-  readonly label: FactLabel
-  readonly authorTime: number
-  readonly publicFact?: SignedFact
-  readonly encryptedEnvelope?: EncryptedFactEnvelope
 }
 
 /** A relayed signal as a reader receives it. */
@@ -440,13 +448,25 @@ export interface LogServiceInfo {
 /** A genesis the creator built (`createLog`), with the signed authority facts that settle with it. */
 export interface OpenLogParams {
   readonly genesis: DomainLogGenesis
-  /** The creator's authority facts (say, `group_epoch` for its first key groups), settled in order. */
-  readonly facts?: readonly SignedFact[]
-  /** Lockboxes of the epochs those facts start; kept with the last fact. */
-  readonly lockboxes?: readonly GroupLockbox[]
-  /** Roots a fork keeps so they outlive its parent log (at most `MAX_FORK_RETAINED_ROOTS`). */
-  readonly retain?: readonly string[]
+  /** The log's first entries (say, the `group_epoch` of its first key groups, then what it seals under it), stored with it or not at all. */
+  readonly entries?: readonly JointEntry[]
+  /** Content those entries name. */
+  readonly content?: PutContentRequest
 }
+
+/** One entry of a joint write (`LogService.submitTogether`), of any domain, `authority` too. */
+export interface JointEntry {
+  readonly domain: string
+  readonly publicFact?: SignedFact
+  readonly encryptedEnvelope?: EncryptedFactEnvelope
+  /** Lockboxes of the epochs an authority fact starts or lists. */
+  readonly lockboxes?: readonly GroupLockbox[]
+}
+
+/** All entries of a joint write as stored, in order; or which one was refused and why, and nothing is stored. */
+export type SubmitTogetherResult =
+  | { readonly ok: true; readonly entries: readonly StoredLogEntry[] }
+  | { readonly ok: false; readonly index: number; readonly refusal: Extract<SubmitEntryResult | AuthorityFactResult, { readonly ok: false }> }
 
 /** The key of an epoch a `group_epoch` assertion starts, with this member's pseudonym seed of it (`LogSession.submitAuthority`'s `epochKeys`). */
 export interface StartingEpochKey {
@@ -482,20 +502,22 @@ export interface LogSessionSnapshot {
   readonly authorityRoot: string | null
   readonly bindingsRoot: string
   readonly importedViewRoots: Readonly<Record<string, string>>
-  readonly topicToDomain: ReadonlyMap<string, string>
+  /** The domain a topic is in. */
+  domainOf(topic: string): string | undefined
   readonly domains: ReadonlyMap<string, {
     readonly label: string
     readonly stateRoot: string
     readonly states: ReadonlyMap<string, unknown>
-    readonly programs: ReadonlyMap<string, ModuleProgram | undefined>
-    /** Each written topic's last accepted write (fact id), as `UnsignedFact.assumes` names it. */
-    readonly lastOps: ReadonlyMap<string, string>
+    /** The program hash each bound topic runs. */
+    readonly topicPrograms: ReadonlyMap<string, string>
+    /** The program a topic runs, if this device can run it. */
+    programOf(topic: string): ModuleProgram | undefined
     /** Each topic's cryptographic state commitment digest (changes on any state mutation, including out-of-order concurrent inserts). */
     readonly topicRoots: ReadonlyMap<string, string>
-    /** The fold's topic and author heads at the capture, as programs read them. */
+    /** The fold's topic and author heads at the capture, as programs read them: `topics` has each written topic's last accepted write, as `UnsignedFact.assumes` names it. */
     readonly foldHeads: DomainFoldHeads
     /** The results each topic keeps at the capture. */
-    readonly results: ReadonlyMap<string, readonly WriteResult[]>
+    readonly results: (topic: string) => readonly WriteResult[]
     /** The commands this state folded, in fold order (`LogSession.foldedCommands`). */
     readonly folded: FoldedCut
     /** What this state rests on (`LogReadView.evidenceForDomain`), as of the capture. */
@@ -788,6 +810,14 @@ export interface LogSessionOptions {
    */
   readonly store?: BytesStore
   /**
+   * What `orderingKey` signed, opened for this log and that key: a sequencer's batches are written
+   * there before anyone sees them, and none is signed that the journal can't answer for. A key found
+   * in use elsewhere, or a journal that is a copy from before, makes `publishBatches` throw
+   * (`CONSENSUS_SIGNED_ELSEWHERE`, `CONSENSUS_JOURNAL_BEHIND`), and nothing is signed. Without a
+   * journal only `store` remembers what was signed, so a copy of it that is started again can sign twice.
+   */
+  readonly signing?: ProtocolStepJournal
+  /**
    * Idle prefetch (docs/LAZY_MEMORY.md#idle-prefetch): while nothing else runs, fetch at full speed
    * what this replica will likely need (the rest of an image it resumed, the working sets of
    * processes and machines it follows, their programs, the content recent facts name, and what
@@ -947,7 +977,10 @@ export interface AppStateCut extends SequenceCut { readonly stateKey: number }
 export interface DomainSequence extends SequenceCut {
   /** The policy that certifies the next height; null while its segment has not started here. */
   readonly policy: SequencePolicy | null
-  /** The authority cut the settled facts fold under, and the last batch's time (null before the first batch). */
+  /**
+   * The authority cut the settled facts fold under, and the last batch's time. Before the first batch both are
+   * the time the domain's topics got their programs, once that is final and no batch is known here; else null.
+   */
   readonly authorityMs: number | null
   readonly atMs: number | null
   /** Why the next height does not settle now. */
@@ -979,6 +1012,10 @@ export interface PullAfterResponse {
   readonly next: string
   /** Pass back as `anchorsAfter`. */
   readonly nextAnchors: string
+  /** The votes on the domain that the service holds past `votesAfter` (docs/ENTRY_FORMAT.md §11): they come along, so they cost no request of their own. */
+  readonly votes: readonly StoredLogEntry[]
+  /** Pass back as `votesAfter`. */
+  readonly nextVotes: string
 }
 
 /** A domain's finality as this replica sees it (`LogSession.finality`). */
@@ -1011,11 +1048,11 @@ export interface DomainFinality {
 export interface CertificatePage {
   /** By height, those above the height asked for. */
   readonly certificates: readonly PackedCertificate[]
-  /** Certificates that contradict one another at one height, whatever height was asked for. */
+  /** Certificates that contradict one another, whatever height was asked for. */
   readonly evidence: readonly PackedCertificate[]
   readonly more: boolean
-  /** The highest certificate the service holds (0: none). */
-  readonly height: number
+  /** The end of the longest chain the service holds, under the log's last step if it has a batch of it; null: none. */
+  readonly tip: { readonly height: number; readonly head: string } | null
 }
 
 /** Whether anything can make the domain final: anchor signers, or a verifier that certifies its batches. */
@@ -1025,4 +1062,3 @@ export function canBeFinal(finality: Pick<DomainFinality, 'policy' | 'sequence'>
 
 export type FactStatus = 'provisional' | 'accepted' | 'final' | 'refused' | 'unknown'
 
-export interface ForeignImportCut { readonly cutTimeMs: number; readonly root: string }

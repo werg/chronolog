@@ -1,6 +1,6 @@
 
 import { afterEach, describe, expect, it } from 'vitest'
-import fc from 'fast-check'
+import * as fc from 'fast-check'
 import { utf8 } from '@chronolog/canonical'
 import type { JsonValue } from '@chronolog/protocol'
 import {
@@ -279,8 +279,6 @@ describe('Verification Island 8 — Bridge Descriptors', () => {
           state,
           payload: { keys: probeKeys },
           tx: { opId: '1'.repeat(64), author: '2'.repeat(3904), authorTimestampMs: 1_000, operationId: 'gopd', visibility: 'public' },
-          executionState: null,
-          publicOnly: true,
           topics: { probe: state },
           cas,
           casPartition: 'public',

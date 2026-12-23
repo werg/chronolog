@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import fc from 'fast-check'
+import * as fc from 'fast-check'
 import { utf8 } from '@chronolog/canonical'
 import { checkedApplicationInputSchema, type ApplicationInputSchema } from '@chronolog/authority'
 import { DEFAULT_RUNTIME_MANIFEST, type JsonValue } from '@chronolog/protocol'
@@ -15,7 +15,7 @@ async function fixture() {
   const invoke = async (moduleSpecifier: string, exportName: string, method: 'reduce' | 'query' | 'describe', state: JsonValue, payload: JsonValue, sequence = 1) => {
     const result = await sandbox.invoke({
       moduleSpecifier, exportName, method, state, payload, imports, builtins: { ...DEFAULT_RUNTIME_MANIFEST.builtins, 'chronolog:sqlite': sqliteDriver.builtinId },
-      config: { allowPublicWrite: true }, logId: '11'.repeat(32), executionState: null, publicOnly: false,
+      config: { allowPublicWrite: true }, logId: '11'.repeat(32),
       tx: { logId: '11'.repeat(32), opId: sequence.toString(16).padStart(64, '0'), author: '22'.repeat(1952), authorTimestampMs: sequence, operationId: `request-${sequence}` },
       topics: {}, cas, casPartition: 'public', readOnly: method !== 'reduce', maxFuel: 2_000_000, maxMemoryBytes: 32 * 1024 * 1024,
     })

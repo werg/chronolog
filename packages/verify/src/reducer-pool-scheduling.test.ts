@@ -83,7 +83,7 @@ class ScriptedWorker {
     const message = this.heldInvokes.shift()
     expect(message, 'a held invocation to answer').toBeDefined()
     if (message === undefined) return
-    this.#toHost!({ t: 'done', id: message.id, value: { ok: true, value: 'held' }, puts: [], reads: [], perf: {}, ...(jets === undefined ? {} : { jets }) })
+    this.#toHost!({ t: 'done', id: message.id, value: { ok: true, value: 'held' }, puts: [], reads: [], topics: [], perf: {}, ...(jets === undefined ? {} : { jets }) })
   }
 
   readonly endpoint: ReducerWorkerEndpoint = {
@@ -103,7 +103,7 @@ class ScriptedWorker {
         this.started.push(`job:${message.job.kind}`)
         // A job whose inputs are `hold` runs until the test ends: long work holding its worker
         if ((message.job as { inputs?: unknown }).inputs === 'hold') return
-        queueMicrotask(() => { this.#toHost!({ t: 'done', id: message.id, value: { output: 'scripted job' }, puts: [], reads: [], perf: {} }) })
+        queueMicrotask(() => { this.#toHost!({ t: 'done', id: message.id, value: { output: 'scripted job' }, puts: [], reads: [], topics: [], perf: {} }) })
       } else if (message.t === 'read') {
         const resolve = this.#asks.get(message.rid)
         this.#asks.delete(message.rid)
@@ -117,7 +117,7 @@ class ScriptedWorker {
 
   #answer(message: Extract<ToWorker, { t: 'compute' }>): void {
     const value = message.kind === 'echo' ? message.input : runComputeTask(TASKS, message.kind, message.input)
-    this.#toHost!({ t: 'done', id: message.id, value, puts: [], reads: [], perf: { 'scripted.task': 1 } })
+    this.#toHost!({ t: 'done', id: message.id, value, puts: [], reads: [], topics: [], perf: { 'scripted.task': 1 } })
   }
 
   /** Answer the oldest held task. */
@@ -132,10 +132,10 @@ class ScriptedWorker {
     if (message.input.hostReads.includes('derive')) {
       const rid = ++this.#rid
       const reply = new Promise<unknown>(resolve => { this.#asks.set(rid, resolve) })
-      this.#toHost!({ t: 'read', rid, id: message.id, read: { kind: 'derive', payload: { request: { level: message.input.rest.perfLabel } } } })
+      this.#toHost!({ t: 'read', rid, id: message.id, read: { kind: 'derive', payload: { request: { level: message.input.rest.perfLabel } } }, topics: [] })
       value = { ok: true, value: await reply as never }
     }
-    this.#toHost!({ t: 'done', id: message.id, value, puts: [], reads: [], perf: {} })
+    this.#toHost!({ t: 'done', id: message.id, value, puts: [], reads: [], topics: [], perf: {} })
   }
 }
 
@@ -508,13 +508,13 @@ describe('one pool: scheduling', () => {
     const me = 'd'.repeat(64)
     const peer = 'e'.repeat(64)
     const programs = new ModulePrograms({ logId: 'f'.repeat(64), cas, sandbox, localAuthor: me })
-    const spec = { domain: 'app', topic: 'list', module: `cas:sha256-${'0'.repeat(64)}`, exportName: 'default', imports: {}, builtins: {}, initialState: null, interpreter: DEFAULT_INTERPRETER, interpreterRef: QUICKJS_INTERPRETER_REF }
-    const program = programs.forBinding({ ...spec, programHash: bindingProgramHash(spec), revision: 0, boundMs: 0 })
+    const spec = { domain: 'app', topics: ['list'], module: `cas:sha256-${'0'.repeat(64)}`, exportName: 'default', imports: {}, builtins: {}, initialState: null, interpreter: DEFAULT_INTERPRETER, interpreterRef: QUICKJS_INTERPRETER_REF }
+    const program = programs.forBinding({ ...spec, programHash: bindingProgramHash(spec), revision: 0, boundMs: [0], sinceMs: 0 })
     // `reduce` may answer synchronously (MaybePromise): an async wrapper calls it at once and catches either way
     const fold = (authorHex: string) => (async () => program.reduce(null, 'add', authorHex, {
       label: 'public', meter: { remaining: 1_000 }, beforeWork: () => undefined, resultOf: () => undefined, readableTopics: () => ({}), topicPrograms: () => new Map(), authorityGrants: () => undefined, declaredCapabilities: () => undefined, foldHeads: () => undefined,
-      importLocalView: () => undefined, intentId: '2'.repeat(64), factId: '3'.repeat(64), authorHex, commandId: 'c', effectiveTimeMs: 1,
-      updates: [{ topic: 'list', command: 'add', input: authorHex }], updateIndex: 0, content: [],
+      intentId: '2'.repeat(64), factId: '3'.repeat(64), authorHex, commandId: 'c', effectiveTimeMs: 1,
+      updates: [{ topic: 'list', command: 'add', input: authorHex }], updateIndex: 0, expects: [], content: [],
     } as unknown as DomainFoldContext))().catch(() => undefined)
     // Long work holds the only worker; the peer's fact queues first, then this device's write
     const long = started(host.runTask('echo', 'linux-boot', { priority: 'long' }))

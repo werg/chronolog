@@ -43,6 +43,23 @@ already holds a node keeps one copy (content addressing), so a thousand logs fro
 share their program bytes. Genesis itself is cheap: creating one log per unit of work is a normal
 pattern, not something to batch.
 
+## Bind many topics with one name
+
+`account/*` stands for every topic of that name. The commands in `config.instanceCommands` make
+one with their first accepted use, and it starts from the state `{}`:
+
+```ts
+await app.bindTopic({ topic: 'account/*', module, config: { instanceCommands: ['open'] } })
+await app.write('account/7f3a', 'open', { name: 'Ada' })
+```
+
+Every part after the first is `*`, so `totals/*/*` is a name and `totals/eur/*` is none. A topic
+can't be bound by itself once `account/*` is bound and fits it. One bound before keeps its own binding.
+
+`topic` may also be a list, for topics that one program reads and writes together. They stay
+together: a later bind names all of them, and may add more. A seal on one of them holds for the
+whole binding.
+
 ## Upgrade logs when the template changes
 
 An upgrade rebinds the topic to the new module and imports. It takes effect at its authority
@@ -67,7 +84,8 @@ already runs changes nothing, so two devices racing the same upgrade converge. A
 flip a topic back, even after the topic returned to the program it saw (A→B→A). An unbound topic is refused (`AUTHORITY_REBIND_UNBOUND`; create it with
 `bindTopic`), as are a sealed binding (`AUTHORITY_SEALED`) and an author without `bind`
 (`AUTHORITY_UNAUTHORIZED`). A rebind may also record a new `initialState` for the binding; the
-topic's live state is kept all the same, since a binding change never re-seeds a topic.
+topic's live state is kept all the same, since a binding change never re-seeds a topic. The topics
+that `account/*` made go over together, at the same place in the domain's order.
 
 A `bind` fact only creates a topic: the log accepts the same binding again as a no-op and refuses
 a different one (`AUTHORITY_BIND_EXISTS`). `bindTopic` on a topic that is already bound therefore

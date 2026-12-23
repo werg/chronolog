@@ -1,6 +1,6 @@
 //! Port of `instrumentWasmModule` (`packages/materializer/src/wasm-instrumentation.ts`) for the
-//! `wasi-proc-v3` admission: production policy, WASI + `chronolog_proc` + `wasi_ext` +
-//! `chronolog_pages` imports, no exception handling, memory clamped to `maxMemoryBytes`.
+//! `wasi-proc-v3` admission: production policy, WASI + `chronolog_proc` + `wasi_ext`
+//! imports, no exception handling, memory clamped to `maxMemoryBytes`.
 //!
 //! The output must be byte-identical to the TypeScript rewriter: the metered module, not the
 //! source, is what every engine runs, so fuel, call depth, `memory.grow` refusal and NaN
@@ -30,7 +30,6 @@ fn rej<T>(reason: &str) -> R<T> {
 }
 
 const ALLOWED_CHRONOLOG_IMPORTS: &[&str] = &["sha256", "cas_put", "cas_get"];
-const ALLOWED_PAGES_IMPORTS: &[&str] = &["open", "size", "read", "write", "truncate", "commit", "close"];
 const ALLOWED_PROC_IMPORTS: &[&str] = &[
     "log_query", "sql_query", "sql_exec", "source_query", "source_push", "user_lookup", "topic_write",
     "cas_get", "cas_put", "sha256", "sha1", "deflate_raw", "inflate_raw",
@@ -515,8 +514,8 @@ pub struct Metered {
     pub max_memory_bytes: u64,
 }
 
-/// `instrumentWasmModule(bytes, { allowWasiImports, allowPagesImports, allowProcImports,
-/// allowExceptions: false, memoryMaxBytes })`. `validate` stands in for `WebAssembly.validate`.
+/// `instrumentWasmModule(bytes, { allowWasiImports, allowProcImports, memoryMaxBytes })`.
+/// `validate` stands in for `WebAssembly.validate`.
 pub fn instrument(bytes: &[u8], memory_max_bytes: u64, validate: impl Fn(&[u8]) -> bool) -> R<Metered> {
     let clamp_pages: u64 = memory_max_bytes / 65_536;
     if bytes.len() < 8 || bytes[0..4] != [0x00, 0x61, 0x73, 0x6d] {
@@ -612,10 +611,9 @@ pub fn instrument(bytes: &[u8], memory_max_bytes: u64, validate: impl Fn(&[u8]) 
                     }
                     let allowed_chronolog = module == "chronolog" && kind == 0 && ALLOWED_CHRONOLOG_IMPORTS.contains(&field);
                     let allowed_wasi = module == "wasi_snapshot_preview1" && kind == 0;
-                    let allowed_pages = module == "chronolog_pages" && kind == 0 && ALLOWED_PAGES_IMPORTS.contains(&field);
                     let allowed_ext = module == "wasi_ext" && kind == 0;
                     let allowed_proc = module == "chronolog_proc" && kind == 0 && ALLOWED_PROC_IMPORTS.contains(&field);
-                    if !allowed_chronolog && !allowed_wasi && !allowed_pages && !allowed_proc && !allowed_ext {
+                    if !allowed_chronolog && !allowed_wasi && !allowed_proc && !allowed_ext {
                         return Err(Rejected(format!("import_forbidden:{module}.{field}")));
                     }
                     let ty = s.u32()? as usize;

@@ -65,6 +65,7 @@ function stateOf(page: Page): AuthorityState {
     roleCaps: r => roles.find(x => x.name === r)?.caps,
     isPrivateDomain: d => page.privateDomains?.includes(d) ?? false,
     grantsOf: (s, t) => grants.filter(g => g[0] === s && g[2] === t).map(g => [g[1], g[3]] as const),
+    circleOf: () => undefined,
     accountKind: a => (page.agents?.includes(a) ? 'agent' : 'person'),
   }
 }

@@ -17,7 +17,10 @@ import { utf8 } from '@chronolog/canonical'
 import { QuickJsSandbox } from '@chronolog/materializer'
 import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { LogApplicationSession, wantedNeighbours } from './log-application.js'
+import { AUTHORITY_DOMAIN } from './datalog-authority.js'
+import { DEFAULT_CHECKPOINT_QUIET_MS, LogApplicationSession, wantedNeighbours } from './log-application.js'
+// Loaded now: the mesh imports it lazily at its first dial, in real time, while the simulated clock runs on
+import './log-rtc.js'
 import { LOG_SERVICE_METHODS, LogService, LogSession, admitPrincipal, createLog, createLogIdentity, type LogPrincipalIdentity, type LogServiceApi, type RelayedSignal } from './log-session.js'
 import { createMemoryRtcNetwork } from './memory-rtc.js'
 
@@ -260,7 +263,8 @@ async function scenario(members: number) {
   expect(missing()).toBe(0)
   const opened = totals(meters, now, started)
 
-  // The idle page: once the windows of the facts that made it pass (and the signer closed them), nothing is owed
+  // The idle page: once the windows of the facts that made it pass (and the signer closed them), and it was
+  // quiet long enough to be published once for whoever opens it next, nothing is owed
   if (idle) {
     // Match log-idle-page: advancing the fake clock in a single jump
     // can put setup's closing statement inside the measured idle period.
@@ -271,6 +275,8 @@ async function scenario(members: number) {
       else if ((app.status.lastSyncAtMs ?? -Infinity) > owedAt) break
       await advance(1_000)
     }
+    for (let waited = 0; waited < 2 * DEFAULT_CHECKPOINT_QUIET_MS; waited += 1_000) await advance(1_000)
+    expect(await service.getLatestCheckpoint(genesis.logId, AUTHORITY_DOMAIN)).not.toBeNull()
     expect(app.session.nextAnchorDueAt()).toBeNull()
     expect(app.status.lastSyncAtMs).toBeGreaterThan(owedAt)
   }

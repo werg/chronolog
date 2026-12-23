@@ -1,5 +1,5 @@
 /** BLAKE3's keyed hash, by a library. Digests are eight little-endian words. */
-import { blake3 } from '@noble/hashes/blake3'
+import { blake3 } from '@noble/hashes/blake3.js'
 
 export type Digest = Int32Array
 

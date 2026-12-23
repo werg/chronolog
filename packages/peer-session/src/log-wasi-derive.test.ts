@@ -2,8 +2,8 @@ import { describe, expect, it, vi } from 'vitest'
 import { bytesToHex, perfCounters } from '@chronolog/canonical'
 import { extractClaimAssertions } from '@chronolog/derivations'
 import {
-  QuickJsSandbox, WASI_PROCESS_DESCRIPTOR_FORMAT, WASI_PROCESS_PROFILE,
-  putWasiProcessDescriptor,
+  QuickJsSandbox, WASI_PROC_V3_DESCRIPTOR_FORMAT, WASI_PROC_V3_PROFILE,
+  putWasiProcV3Descriptor,
 } from '@chronolog/materializer'
 import { ContentAddressedStore, MemoryBytesStore, casRef, putBlobDag, putPackageDag } from '@chronolog/records'
 import { buildInvocationWasiProcWasm } from '../../materializer/src/wasi-process-test-fixture.js'
@@ -17,16 +17,10 @@ import { put, get } from 'chronolog:cas';
 export default {
   reduce(state, tx, ctx) {
     const stdin = 'cas:sha256-' + put(tx.payload.stdin);
-    derive({ fn: ctx.config.derive.descriptors[0], inputs: {
-      inputs: { stdin: 'cas:sha256-' + put('first') }, params: { args: ['echo'], env: {}, intentId: tx.opId, authorTimestampMs: tx.authorTimestampMs, pageRoots: [] },
-    }, context: null });
-    const out = derive({ fn: ctx.config.derive.descriptors[0], inputs: {
-      inputs: { stdin }, params: { args: ['echo'], env: {}, intentId: tx.opId, authorTimestampMs: tx.authorTimestampMs, pageRoots: [] },
-    }, context: null });
+    derive({ fn: ctx.config.derive.descriptors[0], inputs: { args: ['echo'], stdinRef: 'cas:sha256-' + put('first'), intentId: tx.opId, timeMs: tx.authorTimestampMs }, context: null });
+    const out = derive({ fn: ctx.config.derive.descriptors[0], inputs: { args: ['echo'], stdinRef: stdin, intentId: tx.opId, timeMs: tx.authorTimestampMs }, context: null });
     if (out.rejected) return { ok: false, code: out.rejected };
-    const node = JSON.parse(get(out.stdoutRef));
-    let text = '';
-    for (let i = 0; i < node.bytesHex.length; i += 2) text += String.fromCharCode(parseInt(node.bytesHex.slice(i, i + 2), 16));
+    const text = out.stdout;
     return { ok: true, state: { count: (state?.count ?? 0) + 1, out, text } };
   },
   query(state) { return state; },
@@ -40,8 +34,8 @@ describe('bounded native Wasm commands as page-log reducers', () => {
     const sandbox = new QuickJsSandbox()
     try {
       const wasm = await putBlobDag(cas, buildInvocationWasiProcWasm(), 'public')
-      const descriptor = await putWasiProcessDescriptor(cas, {
-        format: WASI_PROCESS_DESCRIPTOR_FORMAT, profile: WASI_PROCESS_PROFILE, program: casRef(wasm.hash),
+      const descriptor = await putWasiProcV3Descriptor(cas, {
+        format: WASI_PROC_V3_DESCRIPTOR_FORMAT, profile: WASI_PROC_V3_PROFILE, program: casRef(wasm.hash),
         maxMemoryBytes: 1024 * 1024, maxFuel: 1_000_000,
       })
       const module = await putPackageDag(cas, {
@@ -105,7 +99,7 @@ describe('bounded native Wasm commands as page-log reducers', () => {
       expect(promotions() - beforeWrite).toBe(1)
       try {
         expect(written.provisionalOutcome?.status).toBe('accepted')
-        expect(extractClaimAssertions(written.fact)).toMatchObject(Array(2).fill({ kind: 'execution', runtime: 'wasi-proc-v2' }))
+        expect(extractClaimAssertions(written.fact)).toMatchObject(Array(2).fill({ kind: 'execution', runtime: 'wasi-proc-v3' }))
         await vi.waitFor(() => expect(links.every(link => link.receive.stats.factsReceived === 1)).toBe(true), { timeout: 5000 })
         expect(order.slice(0, 2)).toEqual(['hint', 'fact'])
         expect(intents).toMatchObject([{ source: 'peer', domain: 'os', commands: [
@@ -139,8 +133,8 @@ describe('bounded native Wasm commands as page-log reducers', () => {
       const fetches = vi.spyOn(host, 'getContent')
       await follower.ingestPeerFacts('os', [written.fact])
       expect(await follower.query('os', 'process', null)).toEqual(expected)
-      // One batch of claim evidence, then the stdout node the reducer actually reads.
-      expect(fetches.mock.calls.length).toBeLessThanOrEqual(2)
+      // One batch of claim evidence, with all the reducer reads
+      expect(fetches.mock.calls.length).toBeLessThanOrEqual(1)
       fetches.mockRestore()
 
       const coldCas = new ContentAddressedStore({ store, maxCacheEntries: 1, maxCacheBytes: 1 })

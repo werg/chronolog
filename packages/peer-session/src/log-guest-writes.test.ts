@@ -3,6 +3,7 @@ import { perfCounters } from '@chronolog/canonical'
 import { QuickJsSandbox, seedStandardModules } from '@chronolog/materializer'
 import { computeFactId, signFact } from '@chronolog/kernel'
 import { describe, expect, it } from 'vitest'
+import { stateRootOf } from './domain-tree.js'
 import { LogApplicationSession, type LogMaterialized, type LogOperation } from './log-application.js'
 import { LogService, LogSession, createLog, createLogIdentity, restoreLog, type DomainLogGenesis, type StoredLogEntry } from './log-session.js'
 import { ANYONE, SIGNED_IN } from '@chronolog/authority'
@@ -247,12 +248,12 @@ describe('guest writes: writing to a public log without joining it', () => {
 
     // Withdrawn: it never happened. The owner's device, which holds the history, folds again
     // without it; its next sync publishes a checkpoint without it, which a new reader starts from
-    const settled = owned.history().commands.find(c => c.authorHex === k1.id)!
+    const settled = (await owned.history()).commands.find(c => c.authorHex === k1.id)!
     expect(settled.parts.map(p => p.topic)).toEqual(['book'])
     expect(settled.credentialAccount).toBe('acct:spam')
     const body = (await owned.session.peerFacts('app', [settled.factId])).facts[0]!
     expect(await owned.withdrawBy('acct:acct:spam')).toEqual([settled.factId])
-    expect(owned.history().commands.some(c => c.factId === settled.factId)).toBe(false)
+    expect((await owned.history()).commands.some(c => c.factId === settled.factId)).toBe(false)
     expect(await owned.withdrawBy('acct:acct:spam')).toEqual([])
     expect(owned.session.authority!.latest().registers.withdrawn.has(domainFactKey('app', settled.factId))).toBe(true)
     expect((await book(owned)).n).toBe(0)
@@ -367,8 +368,8 @@ describe('guest writes: writing to a public log without joining it', () => {
     const att = host.issueJoinAttestation(genesis.logId, { deviceHex: visitor.publicKeyHex, accountId: 'acct:attest-guest', issuedAtMs: now })
     const cred = credentialPart('acct:attest-guest', att)
     const cmd = { kind: 'command' as const, topic: 'book', command: 'sign', input: { ok: true } }
-    const execClaim = { kind: 'assertion' as const, relation: 'claim', tuple: ['execution', 'a'.repeat(64), `cas:sha256-${outHash}`, null, 'wasi-proc-v3', null, null, null] }
-    const ckptClaim = { kind: 'assertion' as const, relation: 'claim', tuple: ['checkpoint', 'a'.repeat(64), `cas:sha256-${outHash}`, 1, null, null, null, null] }
+    const execClaim = { kind: 'assertion' as const, relation: 'claim', tuple: ['execution', 'a'.repeat(64), `cas:sha256-${outHash}`, null, 'wasi-proc-v3', null, null] }
+    const ckptClaim = { kind: 'assertion' as const, relation: 'claim', tuple: ['checkpoint', 'a'.repeat(64), `cas:sha256-${outHash}`, 1, null, null, null] }
     const mk = (parts: Parameters<typeof signFact>[0]['parts']) =>
       signFact({ v: 1, author: visitor.publicKey, authorTime: now, target: { kind: 'log', logId: genesis.logId }, label: 'public', parts, nonce: globalThis.crypto.getRandomValues(new Uint8Array(12)) }, visitor.signingSeed)
 
@@ -451,7 +452,7 @@ describe('guest writes: writing to a public log without joining it', () => {
     const hash = await first.cas.put(new TextEncoder().encode('after two facts'), [], 'public')
     await expect(first.session.publishContent([hash])).rejects.toThrow(/CONTENT_RATE_LIMITED:INGRESS_RATE_LIMITED/u)
     expect(await host.cas.get(hash, 'public')).toBeNull()
-    expect(await host.getRootRefCount(hash)).toBe(0)
+    expect(await host.holdsContent(genesis.logId, [hash])).toEqual({ held: [] })
 
     // Content first: two uploads use another key's upload budget, and leave its facts theirs (an
     // upload is no part of the log, so no replica could count it against a fact)
@@ -597,7 +598,7 @@ describe('a visitor\'s first write', () => {
     // Service ingress judges a fresh key the same way, from the grants: its command is taken (as a
     // member's, past the guest budget), and the role's limits hold: no decide, so no execution claim
     expect((await host.submitEntry(genesis.logId, { domain: 'app', publicFact: unjoinedFact(genesis, [sign]) })).ok).toBe(true)
-    const claim = { kind: 'assertion' as const, relation: 'claim', tuple: ['execution', 'a'.repeat(64), 'cas:sha256-' + 'b'.repeat(64), 'wasi-proc-v2', 'c'.repeat(64), 'd'.repeat(64)] }
+    const claim = { kind: 'assertion' as const, relation: 'claim', tuple: ['execution', 'a'.repeat(64), 'cas:sha256-' + 'b'.repeat(64), null, 'wasi-proc-v3', null, null] }
     expect(await host.submitEntry(genesis.logId, { domain: 'app', publicFact: unjoinedFact(genesis, [sign, claim]) })).toMatchObject({ ok: false, code: 'UNAUTHORIZED' })
     await Promise.all([visitor.close(), owned.close()])
   }, 120_000)
@@ -1044,7 +1045,7 @@ describe('guest limits in the fold', () => {
     const foldOf = async (app: LogApplicationSession, ids: readonly string[]) => {
       const engine = app.session.getEngine('app')
       const outcomes = [...engine.listOutcomes()].sort((a, b) => `${a.factId}:${a.partIndex}`.localeCompare(`${b.factId}:${b.partIndex}`))
-      return { root: engine.computeStateRoot(), outcomes, book: await texts(app), quota: ids.filter(id => app.session.refusalOf(id)?.code === 'quota') }
+      return { root: stateRootOf(engine), outcomes, book: await texts(app), quota: ids.filter(id => app.session.refusalOf(id)?.code === 'quota') }
     }
     /** Facts folded again by a rebuild, from a kept engine or from the start. */
     const refoldedFacts = () => counter('live-fold.refolded') + counter('live-fold.extended')
@@ -1233,7 +1234,7 @@ describe('guest limits in the fold', () => {
     await owned.sync()
     expect(((await finalTexts(owned)) as string[]).slice().sort()).toEqual(['d1-1', 'd1-2', 'd1-3', 'd2-1', 'd2-2', 'd2-3'])
     const perWindow = new Map<number, number>()
-    for (const c of owned.history({ final: true }).commands) {
+    for (const c of (await owned.history({ final: true })).commands) {
       if (c.parts[0]?.outcome !== 'accepted') continue
       const w = Math.floor(c.authorTimeMs! / WINDOW)
       perWindow.set(w, (perWindow.get(w) ?? 0) + 1)
@@ -1552,7 +1553,7 @@ describe('a guest admitted while its write is on its way', () => {
     expect(await book(guest)).toEqual({ n: 1, last: 'acct:bob' })
     expect(await book(owned)).toEqual({ n: 1, last: 'acct:bob' })
     expect((await host.pullAfter(genesis.logId, 'app', '', { anchorsAfter: '' })).entries.map(e => e.factId)).toContain(inFlight)
-    for (const app of [guest, owned]) expect(app.history({ topics: ['book'] }).commands.map(c => c.factId)).toContain(inFlight)
+    for (const app of [guest, owned]) expect((await app.history({ topics: ['book'] })).commands.map(c => c.factId)).toContain(inFlight)
     // Its next write is a member's, under the role it was admitted with
     await guest.write('book', 'sign', { fork: 2 })
     await guest.sync()

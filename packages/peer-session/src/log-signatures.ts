@@ -1,5 +1,5 @@
 import { concatBytes, isPrincipalId, principalIdHexSync, utf8, type PrincipalId } from '@chronolog/canonical'
-import { signMLDSA65Sync, verifyMLDSA65Sync } from '@chronolog/crypto'
+import { signMLDSA65Sync, throwHostFault, verifyMLDSA65Sync } from '@chronolog/crypto'
 import { encodeKernelCbor } from '@chronolog/kernel'
 
 type Signer = { readonly publicKey: Uint8Array; readonly signingSeed: Uint8Array }
@@ -33,7 +33,10 @@ export function signCheckpointClaim(signer: Signer, body: CheckpointBody): LogCh
   return { ...body, v: 1, signer: signer.publicKey, signature: signMLDSA65Sync(signer.signingSeed, checkpointBytes(body)) }
 }
 export function verifyCheckpointClaim(claim: LogCheckpointClaim): boolean {
-  try { return claim.v === 1 && verifyMLDSA65Sync(claim.signer, checkpointBytes(claim), claim.signature) } catch { return false }
+  try { return claim.v === 1 && verifyMLDSA65Sync(claim.signer, checkpointBytes(claim), claim.signature) } catch (error) {
+    throwHostFault(error)
+    return false
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -78,7 +81,7 @@ export interface ExportedViewCutObservationAuth {
   readonly kind: 'observation'
   /** CAS ref of the `chronolog-release-observation/v1` certificate. */
   readonly certificateRef: string
-  readonly profile: 'release-replay/v1' | 'release-proof/v1'
+  readonly profile: 'release-replay/v1'
   /** CAS ref of the `chronolog-finality-certificate/v2` proving complete finalized coverage. */
   readonly finalityCertRef: string
   /** CAS ref of the pinned pure projection program (`chronolog/release-channel`). */
@@ -135,7 +138,8 @@ function countSigned(state: QuorumState, payload: Uint8Array, signatures: readon
     if (!(s?.key instanceof Uint8Array) || !(s.signature instanceof Uint8Array)) return null
     const id = principalIdHexSync(s.key)
     if (!state.signers.includes(id) || verified.has(id)) continue
-    try { if (verifyMLDSA65Sync(s.key, payload, s.signature)) verified.add(id) } catch { /* no signature */ }
+    // A malformed one counts for nobody; a fault of this device is no answer about it
+    try { if (verifyMLDSA65Sync(s.key, payload, s.signature)) verified.add(id) } catch (error) { throwHostFault(error) }
   }
   return verified.size
 }
@@ -376,7 +380,7 @@ export function isWellFormedObservationCut(cut: ExportedViewCut): boolean {
     && CAS_REF.test(a.certificateRef)
     && CAS_REF.test(a.finalityCertRef)
     && CAS_REF.test(a.projectionProgramRef)
-    && (a.profile === 'release-replay/v1' || a.profile === 'release-proof/v1')
+    && a.profile === 'release-replay/v1'
     && Number.isSafeInteger(a.authorityCutThroughMs) && a.authorityCutThroughMs >= 0
     && Number.isSafeInteger(a.domainCutThroughMs) && a.domainCutThroughMs >= 0
     && Number.isSafeInteger(a.coverageCount) && a.coverageCount >= 0

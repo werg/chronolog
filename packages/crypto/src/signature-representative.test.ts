@@ -1,6 +1,6 @@
 import { readFile } from 'node:fs/promises'
 import { describe, expect, it } from 'vitest'
-import { generateSigningKeyPair, signDomain, signingDomainBytes, DOMAINS, hexToBytes, utf8, destroySigningPrivateKey } from '@chronolog/protocol'
+import { generateSigningKeyPair, signMLDSA65, hexToBytes, utf8, destroySigningPrivateKey } from '@chronolog/protocol'
 import { mldsa65Representative, verifyMLDSA65Representative } from './signatures.js'
 
 describe('ML-DSA representative verification', () => {
@@ -11,14 +11,14 @@ describe('ML-DSA representative verification', () => {
     for (const test of fixture.tests) expect(verifyMLDSA65Representative(hexToBytes(test.pk), hexToBytes(test.mu), hexToBytes(test.signature)), `NIST tcId ${test.tcId}`).toBe(test.testPassed)
   })
 
-  it('binds original signatures to the exact key, external context, domain and message', async () => {
+  it('binds original signatures to the exact key, external context and message', async () => {
     const signer = await generateSigningKeyPair(), other = await generateSigningKeyPair()
     try {
-      const payload = utf8('private operation contents'), domain = DOMAINS.transaction
-      const signature = await signDomain(domain, payload, signer.privateKey)
-      const mu = mldsa65Representative(signer.publicKeyBytes, signingDomainBytes(domain, payload))
+      const payload = utf8('private operation contents')
+      const signature = await signMLDSA65(signer.privateKey, payload)
+      const mu = mldsa65Representative(signer.publicKeyBytes, payload)
       expect(verifyMLDSA65Representative(signer.publicKeyBytes, mu, signature)).toBe(true)
-      for (const message of [payload, signingDomainBytes(DOMAINS.materializedLog, payload), signingDomainBytes(domain, utf8('changed'))]) {
+      for (const message of [payload.subarray(1), utf8('changed')]) {
         expect(verifyMLDSA65Representative(signer.publicKeyBytes, mldsa65Representative(signer.publicKeyBytes, message), signature)).toBe(false)
       }
       expect(verifyMLDSA65Representative(other.publicKeyBytes, mu, signature)).toBe(false)

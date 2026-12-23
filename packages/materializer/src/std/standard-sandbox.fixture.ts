@@ -25,7 +25,7 @@ export async function standardSandbox(initial: Record<string, JsonValue>, grants
       imports, builtins: { 'chronolog:crypto': CRYPTO_BUILTIN_ID, 'chronolog:cas': CAS_BUILTIN_ID },
       topicBindings, moduleSpecifier: binding.module, exportName: binding.export, method, logId,
       state: topics[topic] ?? null, payload, topics, authorityGrants: grants, ...(tx === undefined ? {} : { tx }),
-      cas, casPartition: 'public', readOnly: method !== 'reduce', publicOnly: true, executionState: null,
+      cas, casPartition: 'public', readOnly: method !== 'reduce',
       maxMemoryBytes: 32 * 1024 * 1024, maxFuel: 500_000,
     })
     if (!result.ok) throw new Error(`${result.code}: ${result.detail ?? ''}`)

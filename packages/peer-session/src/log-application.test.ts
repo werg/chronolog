@@ -46,7 +46,7 @@ const rowsOf = async (app: LogApplicationSession) =>
   (await app.query<{ rows: { id: string }[] }>('tasks', { query: 'sql', arguments: { sql: 'SELECT id FROM tasks ORDER BY id', format: 'objects' } })).rows.map(r => r.id)
 
 describe('the application session over a log service', () => {
-  it.each(['public', 'private', 'legacy'])('uses complete boot pages once and still polls every domain on explicit sync (%s)', async variant => {
+  it.each(['public', 'private'])('uses complete boot pages once and still polls every domain on explicit sync (%s)', async variant => {
     const sealed = variant !== 'public'
     const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
     const identity = createLogIdentity()
@@ -60,12 +60,6 @@ describe('the application session over a log service', () => {
     // to return the authority page with the owner's wrap key submission.
     const pulls = vi.fn(host.pullAfter.bind(host))
     const link = new Proxy(host, { get(target, key) {
-      if (key === 'boot' && variant === 'legacy') return async (request: Parameters<typeof host.boot>[0]) => {
-        const response = await host.boot(request)
-        const { completePages, bootPages: _bootPages, ...legacy } = response
-        expect(completePages).toBeDefined()
-        return legacy
-      }
       if (key === 'pullAfter') return pulls
       const value = Reflect.get(target, key, target) as unknown
       return typeof value === 'function' ? value.bind(target) : value
@@ -74,7 +68,7 @@ describe('the application session over a log service', () => {
     if (sealed) app.session.setGroupKey(group, 1, secret)
     await app.caughtUp()
     const domains = [AUTHORITY_DOMAIN, 'os', 'tasks'].sort()
-    expect(pulls.mock.calls.map(call => call[1]).sort()).toEqual(variant === 'legacy' ? domains : [])
+    expect(pulls.mock.calls.map(call => call[1]).sort()).toEqual([])
     pulls.mockClear()
     await app.sync()
     expect(pulls.mock.calls.map(call => call[1]).sort()).toEqual(domains)
@@ -231,26 +225,26 @@ describe('the application session over a log service', () => {
     const second = await app.write('notes', 'add', 'second', { authorTimeMs: at + 50 })
     const first = await app.write('notes', 'add', 'first', { authorTimeMs: at })
     expect(await app.query('notes', null)).toEqual(['settled', 'first', 'second'])
-    const shown = app.history()
+    const shown = await app.history()
     expect(shown.commands.map(c => [c.parts[0]!.input, c.authorTimeMs, c.final, c.parts[0]!.outcome])).toEqual([
       ['settled', expect.any(Number), true, 'accepted'], ['first', at, false, 'accepted'], ['second', at + 50, false, 'accepted'],
     ])
-    expect(app.history({ final: true }).commands.map(c => c.parts[0]!.input)).toEqual(['settled'])
+    expect((await app.history({ final: true })).commands.map(c => c.parts[0]!.input)).toEqual(['settled'])
     // Paged: the provisional commands follow the final ones
-    const page = app.history({ limit: 2 })
+    const page = await app.history({ limit: 2 })
     expect(page.commands.map(c => c.parts[0]!.input)).toEqual(['settled', 'first'])
-    expect(app.history({ cursor: page.next }).commands.map(c => c.parts[0]!.input)).toEqual(['second'])
+    expect((await app.history({ cursor: page.next })).commands.map(c => c.parts[0]!.input)).toEqual(['second'])
     app.setOnline(true)
     await app.sync()
     expect((await first.finalized()).outcome).toBe('accepted')
     expect((await second.finalized()).outcome).toBe('accepted')
-    expect(app.history().commands.map(c => [c.parts[0]!.input, c.final])).toEqual([['settled', true], ['first', true], ['second', true]])
+    expect((await app.history()).commands.map(c => [c.parts[0]!.input, c.final])).toEqual([['settled', true], ['first', true], ['second', true]])
     // A time behind a window the signer closed: refused as late (the time was signed as asked).
     // After the topic's binding (before it, the write is refused at submit: AUTHOR_TIME_BEFORE_BINDING)
-    const old = await app.write('notes', 'add', 'old', { authorTimeMs: app.history().commands[0]!.authorTimeMs! + 1 })
+    const old = await app.write('notes', 'add', 'old', { authorTimeMs: (await app.history()).commands[0]!.authorTimeMs! + 1 })
     await app.sync()
     expect(await old.finalized()).toMatchObject({ outcome: 'rejected', rejectionCode: 'late' })
-    expect(app.history().commands.map(c => c.parts[0]!.input)).toEqual(['settled', 'first', 'second'])
+    expect((await app.history()).commands.map(c => c.parts[0]!.input)).toEqual(['settled', 'first', 'second'])
     await app.close()
   }, 60_000)
 
@@ -541,8 +535,8 @@ describe('final outcomes', () => {
     await app.sync()
     const before = await app.write('notes', 'add', 'before')
     expect((await before.materialized()).outcome).toBe('accepted')
-    expect(app.history().commands).toHaveLength(1)
-    const between = Math.max(Date.now(), app.history().commands[0]!.authorTimeMs!) + 1
+    expect((await app.history()).commands).toHaveLength(1)
+    const between = Math.max(Date.now(), (await app.history()).commands[0]!.authorTimeMs!) + 1
     await new Promise(resolve => setTimeout(resolve, 30))
     expect((await setup.rebindTopic({ topic: 'notes', module: await moduleOf('B') })).ok).toBe(true)
     await app.sync()
@@ -841,21 +835,27 @@ describe('an idle owner device publishes the checkpoint it owes once its facts t
 
   it('publishes what the interval held back once it ends, with no write or notice then', async () => {
     const { owner, service, genesis, host, listeners, slackMs } = await pushedNotesLog()
-    const app = await LogApplicationSession.open({ genesis, identity: owner, host, store: new MemoryBytesStore(), syncIntervalMs: 60_000, checkpoints: { publishEvery: 2, minIntervalMs: 4_000 } })
+    const minIntervalMs = 6_000, publishedAt: number[] = []
+    const publish = service.publishCheckpoint.bind(service)
+    vi.spyOn(service, 'publishCheckpoint').mockImplementation(async (logId, claim, ...rest) => {
+      const answer = await publish(logId, claim, ...rest)
+      if (claim.domain === 'notes') publishedAt.push(Date.now())
+      return answer
+    })
+    const app = await LogApplicationSession.open({ genesis, identity: owner, host, store: new MemoryBytesStore(), syncIntervalMs: 60_000, checkpoints: { publishEvery: 2, minIntervalMs } })
     try {
       await app.sync()
       await expect.poll(() => listeners.size).toBe(1)
-      const latest = async () => (await service.getLatestCheckpoint(genesis.logId, 'notes'))?.throughMs ?? null
       for (let i = 0; i < 2; i++) await (await app.write('notes', 'add', { i })).materialized()
-      await expect.poll(latest, { timeout: 4 * slackMs + 6_000, interval: 250 }).not.toBeNull()
-      const first = (await latest())!
-      expect(app.checkpointedCount('notes')).toBe(2)
+      await expect.poll(() => publishedAt.length, { timeout: 4 * slackMs + 6_000, interval: 50 }).toBe(1)
+      // One write or both: the authority's checkpoint asks for this one as soon as anything is final
+      const covered = app.checkpointedCount('notes')
       // Two more turn final inside the interval: held back, and nothing comes after them
       for (let i = 2; i < 4; i++) await (await app.write('notes', 'add', { i })).materialized()
-      await expect.poll(() => app.session.finality('notes').finalCount, { timeout: 4 * slackMs + 6_000, interval: 250 }).toBe(4)
-      expect(await latest()).toBe(first)
-      await vi.waitFor(async () => expect(await latest()).toBeGreaterThan(first), { timeout: 10_000, interval: 250 })
-      expect(app.checkpointedCount('notes')).toBe(4)
+      await expect.poll(() => app.session.finality('notes').finalCount, { timeout: 4 * slackMs + 6_000, interval: 50 }).toBe(4)
+      await expect.poll(() => publishedAt.length, { timeout: minIntervalMs + 10_000, interval: 50 }).toBe(2)
+      expect(publishedAt[1]! - publishedAt[0]!).toBeGreaterThanOrEqual(minIntervalMs - 100)
+      expect(app.checkpointedCount('notes') - covered).toBeGreaterThanOrEqual(2)
     } finally { await app.close() }
   }, 40_000)
 })
@@ -1113,7 +1113,7 @@ describe('keys of earlier epochs', () => {
     expect(d.topic('notes') ?? []).toEqual([])
     expect(d.status.awaitingKeys).toBe(true)
     await keysOut(a) // seals epochs 1 and 2 to Dave once his admission and wrap key are final
-    await d.sync()
+    await d.caughtUp()
     expect(d.topic('notes')).toEqual([{ text: 'epoch one' }, { text: 'epoch two' }])
     expect(d.status.awaitingKeys).toBe(false)
     for (const s of [a, c, d]) await s.close()
@@ -1412,12 +1412,47 @@ describe('keyrings', () => {
     expect(d.status.awaitingKeys).toBe(true)
     // The same secret derives the same keyring on Dave's device
     expect(await d.unlockWith(createLogIdentity(keyringSeeds))).toBe(2)
+    await d.caughtUp()
     expect(d.topic('notes')).toEqual([{ text: 'epoch one' }, { text: 'epoch two' }])
     expect(d.status.awaitingKeys).toBe(false)
     // A wrong secret opens nothing
     expect(await d.unlockWith(createLogIdentity())).toBe(0)
     await d.close()
   }, 60_000)
+  it('a session that acts as a keyring gets the keys it makes itself, so the next one that comes in as it has them', async () => {
+    const { QuickJsSandbox } = await import('@chronolog/materializer')
+    const { utf8 } = await import('@chronolog/canonical')
+    const { generateEpochKey, groupEpoch } = await import('./log-session.js')
+    const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
+    const owner = createLogIdentity(), carol = createLogIdentity(), keyring = () => createLogIdentity({ signingSeed: new Uint8Array(32).fill(11), wrapSeed: new Uint8Array(64).fill(12) })
+    const group = 'e'.repeat(64), key = generateEpochKey()
+    const genesis = await createLog(host, { finality: quickFinality(host), creator: owner, domains: [{ domain: 'notes', privacy: { content: { group } }, isDefaultDomain: true, topics: ['notes'] }], initialGroups: [groupEpoch(group, key)] })
+    const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
+    const setup = new LogSession({ logId: genesis.logId, identity: owner, host, domains: genesis.domains, modules: { cas, sandbox: new QuickJsSandbox() } })
+    await setup.bootFromHost()
+    const module = `cas:sha256-${await cas.put(utf8('export default { reduce(s, tx) { return { ok: true, state: [...(s ?? []), tx.payload] } } }'), [], 'public')}`
+    expect((await setup.bindTopic({ domain: 'notes', topic: 'notes', module, initialState: [] })).ok).toBe(true)
+    const open = (identity: typeof owner) => LogApplicationSession.open({ genesis, identity, host, store: new MemoryBytesStore(), syncIntervalMs: 0 })
+    const a = await open(owner)
+    a.session.setGroupKey(group, 1, key)
+    await a.sync()
+    await a.enrollKeyring(keyring(), { scope: 'home', role: 'owner' })
+    await a.admitMember({ principalHex: carol.publicKeyHex, role: 'reader' })
+    await a.close()
+    // Everybody else is offline from here on
+    const one = await open(keyring())
+    await one.caughtUp()
+    await one.removeDevice(carol.publicKeyHex)
+    expect(one.session.authority!.latest().registers.groups.get(group)!.currentEpoch).toBe(2)
+    await (await one.write('notes', 'add', 'under the new key')).finalized()
+    await one.close()
+    const two = await open(keyring())
+    await two.caughtUp()
+    expect(await two.query('notes', null).catch(() => two.topic('notes'))).toEqual(['under the new key'])
+    expect(two.status.awaitingKeys).toBe(false)
+    await two.close()
+  }, 60_000)
+
   // Home recovery as Tendriller runs it (session/log-home.mjs): on an open Home the owner's new device
   // joins on its sign-in and takes the keys sealed to the code's keyring; on an approval-required Home
   // (every device waits, the owner's too) the keyring, an owner there, approves the device first. The
@@ -2523,7 +2558,7 @@ describe('a member who gets the key after writes were made', () => {
     await b.sync()
     expect(b.topic('notes')).toEqual([])
     await keysOut(a) // seals the key to its published wrap key once final
-    await b.sync()
+    await b.caughtUp()
     expect(b.topic('notes')).toEqual(['one', 'two', 'three'])
     await a.close()
     await b.close()
@@ -2693,7 +2728,7 @@ describe('history on the log', () => {
     await (await a.write('notes', 'add', { text: 'third' })).finalized()
     await r.sync()
 
-    const all = r.history()
+    const all = await r.history()
     expect(all.commands.map(c => c.parts.map(p => [p.topic, p.command, (p.input as { text: string }).text, p.outcome]))).toEqual([
       [['notes', 'add', 'first', 'accepted']],
       [['tags', 'add', 'a tag', 'accepted']],
@@ -2703,21 +2738,21 @@ describe('history on the log', () => {
     expect(all.commands.every(c => c.authorHex === owner.id && c.domain === 'app')).toBe(true)
     expect(all.more).toBe(false)
     // Nothing after the end; a later write is the next page
-    expect(r.history({ cursor: all.next }).commands).toEqual([])
+    expect((await r.history({ cursor: all.next })).commands).toEqual([])
     await (await a.write('notes', 'add', { text: 'fourth' })).finalized()
     await r.sync()
-    expect(r.history({ cursor: all.next }).commands.map(c => (c.parts[0]!.input as { text: string }).text)).toEqual(['fourth'])
+    expect((await r.history({ cursor: all.next })).commands.map(c => (c.parts[0]!.input as { text: string }).text)).toEqual(['fourth'])
     // By topic, two at a time
-    const first = r.history({ topics: ['notes'], limit: 2 })
+    const first = await r.history({ topics: ['notes'], limit: 2 })
     expect(first.commands.map(c => (c.parts[0]!.input as { text: string }).text)).toEqual(['first', 'refused'])
     expect(first.more).toBe(true)
-    const second = r.history({ topics: ['notes'], limit: 2, cursor: first.next })
+    const second = await r.history({ topics: ['notes'], limit: 2, cursor: first.next })
     expect(second.commands.map(c => (c.parts[0]!.input as { text: string }).text)).toEqual(['third', 'fourth'])
     // Commands the filter skipped move the cursor on: the next page never scans them again
-    const none = r.history({ topics: ['absent'] })
+    const none = await r.history({ topics: ['absent'] })
     expect(none).toMatchObject({ commands: [], more: false })
-    expect(r.history({ cursor: none.next }).commands).toEqual([])
-    expect(() => r.history({ cursor: 'not a cursor' })).toThrow(/HISTORY_CURSOR_INVALID/u)
+    expect((await r.history({ cursor: none.next })).commands).toEqual([])
+    await expect(r.history({ cursor: 'not a cursor' })).rejects.toThrow(/HISTORY_CURSOR_INVALID/u)
     await a.close()
     await r.close()
   })
@@ -2944,7 +2979,7 @@ describe('who holds a key group: an inheritance cut on keys:<g> and read grants 
     // A grant lets the guest's account in: it gets every epoch of the personal group
     await a.grant({ subject: 'acct:acct:guest', role: 'reader', target: `keys:${personal}` })
     await keysOut(a) // once the grant is final
-    await gu.sync()
+    await gu.caughtUp()
     expect(gu.topic('diary')).toEqual([{ text: 'mine' }])
     // Revoked again: the group rotates (granting did not), and the guest's later diary is closed to it
     await a.revokeGrant({ subject: 'acct:acct:guest', role: 'reader', target: `keys:${personal}` })

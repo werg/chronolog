@@ -781,7 +781,7 @@ async function cmdPlanUpgrade(args: readonly string[], cwd: string, out: (s: str
     throw new Error('PLAN_UPGRADE_CURRENT_REQUIRED: pass --current <reducers-state.json>')
   }
   // Accept an exported session.bindings() array or a single binding's import map.
-  type Binding = Pick<BindRegister, 'topic' | 'module' | 'imports'>
+  type Binding = Pick<BindRegister, 'topics' | 'module' | 'imports'>
   const current = JSON.parse(await readFile(resolve(cwd, parsed.values.current), 'utf8')) as Binding[] | Pick<Binding, 'imports'>
   const bindings = Array.isArray(current) ? current : []
   const maps = Array.isArray(current) ? bindings.map(binding => binding.imports) : [current.imports]
@@ -815,7 +815,7 @@ async function cmdPlanUpgrade(args: readonly string[], cwd: string, out: (s: str
   }).sort()
   const changedTopics: string[] = []
   for (const binding of bindings) {
-    if (changedImports.some(alias => Object.hasOwn(binding.imports, alias) && binding.imports[alias] !== wanted.get(alias))) changedTopics.push(binding.topic)
+    if (changedImports.some(alias => Object.hasOwn(binding.imports, alias) && binding.imports[alias] !== wanted.get(alias))) changedTopics.push(...binding.topics)
   }
   const report = {
     upToDate: changedImports.length === 0, changedImports, changedTopics,
@@ -918,16 +918,16 @@ async function inspectSqliteDevice(
       }
       return { kind: 'device', path: devicePath, logs }
     }
-    const state = await new LogSessionStore(store, logId).load()
+    const state = await new LogSessionStore(store, logId).load(() => undefined)
     if (state === null) throw new Error(`INSPECT_LOG_NOT_FOUND:${logId}`)
     const genesis = state.genesis
     if (genesis.logId !== logId || computeGenesisLogId(genesis) !== logId) throw new Error('INSPECT_GENESIS_MISMATCH')
     const domains = genesis.domains.map(({ domain }) => ({
-      domain, facts: state.facts.get(domain)?.size ?? 0, checkpoint: state.checkpointBases.has(domain),
+      domain, facts: state.domains.get(domain)?.facts.size ?? 0, checkpoint: state.checkpointBases.has(domain),
     }))
     const info: Record<string, unknown> = { kind: 'device', path: devicePath, logId, domains, pending: state.outbox.length }
     if (opId !== undefined) {
-      for (const [domain, facts] of state.facts) {
+      for (const [domain, { facts }] of state.domains) {
         const fact = facts.get(opId)
         if (fact === undefined || computeFactId(fact) !== opId) continue
         info.operation = { opId, domain, authorTimeMs: fact.authorTime, pending: state.outbox.some(entry => entry.factId === opId) }

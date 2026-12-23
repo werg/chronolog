@@ -22,6 +22,7 @@ import {
 import { decodeKernelCbor, encodeKernelCbor, verifyEnvelopeOuter, verifySignedFact, type EncryptedFactEnvelope, type SignedFact } from '@chronolog/kernel'
 import { CHRONOLOG_PROTOCOL, PROTOCOL_MISMATCH_CLOSE, protocolMismatch } from '@chronolog/protocol'
 import { acceptMLDSA65Receipts, collectMLDSA65Receipts } from '@chronolog/protocol/primitives'
+import { hostFaultIn } from '@chronolog/crypto'
 import {
   LOG_CHANGED_SIGNAL,
   LOG_SERVICE_METHODS,
@@ -40,21 +41,17 @@ export {
   OBJECT_STORE_STAGE_WRITE_PARALLEL,
   OBJECT_STORE_TAIL_BYTES,
   OBJECT_STORE_PAGE_READ_PARALLEL,
-  OBJECT_STORE_CAS_IO_PARALLEL,
-  OBJECT_STORE_CAS_BLOOM_BYTES,
   clearObjectStoreCaches,
-  openObjectLogSnapshot,
-  transactObjectLogStore,
-  createObjectLogStore,
-  createReadOnlyObjectLogStore,
-  sweepObjectLogGarbage,
+  ObjectLog,
   type ObjectStorageObject,
   type ObjectStorageListedObject,
   type ObjectStorageListResult,
+  type ObjectStorageGetOptions,
   type ObjectStoragePutOptions,
   type ObjectStorageBucket,
   type ObjectStoreTransactStats,
-  type ObjectLogStoreOptions,
+  type ObjectLogOptions,
+  type ObjectLogSweep,
   type ObjectLogSnapshot,
 } from './object-bytes-store.js'
 
@@ -125,7 +122,7 @@ export {
   type TransferredCasNode,
   type SettledCommand,
 } from './log-session.js'
-export { ModulePrograms, createModuleProgram, DEFAULT_PROGRAM_BUILTINS, isDeterministicSandboxCode, type ModuleProgram } from './log-programs.js'
+export { ModulePrograms, createModuleProgram, DEFAULT_PROGRAM_BUILTINS, isDeterministicSandboxCode, startPrograms, type ModuleProgram, type NamedProgram } from './log-programs.js'
 export { FoldInterruptedError, ProgramRejectedError, type FoldInterruption, type FoldInterruptionReason } from '@chronolog/kernel'
 export { LogAuthorityView, type AuthorityAt } from './log-authority-view.js'
 export { LogSessionStore } from './log-session-store.js'
@@ -188,19 +185,17 @@ export interface LogServiceHost extends LogServiceApi {
 }
 
 const OPEN_LOG_SERVICE_HOST_OPTIONS = optionKeys<Parameters<typeof openLogServiceHost>[0]>()([
-  'identity', 'store', 'casStore', 'now', 'suspendedAccount', 'batchWindowMs', 'prefetch', 'autoAnchor', 'sharedContent', 'authorityCache',
+  'identity', 'store', 'now', 'suspendedAccount', 'batchWindowMs', 'prefetch', 'autoAnchor', 'sharedContent', 'authorityCache',
 ])
 
 /**
- * Host a log service over `store`, optionally keeping CAS content in `casStore`. A host
- * opened again over the same stores (a Durable Object woken from storage or a
+ * Host a log service over `store`. A host
+ * opened again over the same store (a Durable Object woken from storage or a
  * restarted process) goes on at once: each log's head records load when it is first used.
  */
 export function openLogServiceHost(options: {
   readonly identity: LogPrincipalIdentity
   readonly store: BytesStore
-  /** CAS bodies and per-log content markers (defaults to store). Must support deletion when separate. */
-  readonly casStore?: BytesStore
   readonly now?: () => number
   /** Accounts the service no longer serves on a log (see `LogService`'s `suspendedAccount`). */
   readonly suspendedAccount?: (logId: string, accountId: string) => boolean
@@ -219,7 +214,6 @@ export function openLogServiceHost(options: {
   const service = new LogService({
     identity: options.identity,
     store: options.store,
-    ...(options.casStore !== undefined ? { casStore: options.casStore } : {}),
     ...(options.now ? { now: options.now } : {}),
     ...(options.batchWindowMs !== undefined ? { batchWindowMs: options.batchWindowMs } : {}),
     ...(options.suspendedAccount ? { suspendedAccount: options.suspendedAccount } : {}),
@@ -249,7 +243,7 @@ export function openLogServiceHost(options: {
  * (an edge Worker before a page's Durable Object), and return receipts for the ones that verified.
  * The service's tier takes them (`acceptLogCallReceipts`) and does not check those signatures again;
  * every other rule it still checks itself. Only calls that carry facts are looked at
- * (`submitEntry`, `submitEntries`, `submitAuthorityFact`), and nothing at all when the call carries
+ * (`submitEntry`, `submitEntries`, `submitTogether`, `submitAuthorityFact`), and nothing at all when the call carries
  * more than `maxSignatures` signatures (default 1: one ML-DSA-65 check is about 4 ms of CPU, and an
  * edge tier may have a small CPU budget per request), so a large batch goes to the service unchecked.
  */
@@ -264,8 +258,8 @@ export function edgeCheckLogCall(method: string, args: readonly unknown[], optio
     if (encryptedEnvelope !== undefined) envelopes.push(encryptedEnvelope)
   }
   if (method === 'submitEntry') item(args[1])
-  else if (method === 'submitEntries') {
-    const items = (args[1] as { items?: unknown } | undefined)?.items
+  else if (method === 'submitEntries' || method === 'submitTogether') {
+    const items = (args[1] as Record<string, unknown> | undefined)?.[method === 'submitEntries' ? 'items' : 'entries']
     if (!Array.isArray(items)) return []
     for (const x of items) item(x)
   } else if (method === 'submitAuthorityFact') {
@@ -274,9 +268,14 @@ export function edgeCheckLogCall(method: string, args: readonly unknown[], optio
   const count = facts.length + envelopes.length
   if (count === 0 || count > max) return []
   return collectMLDSA65Receipts(() => {
-    for (const f of facts) verifySignedFact(f)
-    // The service decides which mailbox keys it lists; a receipt only says the tag verified
-    for (const e of envelopes) verifyEnvelopeOuter(e, () => true)
+    try {
+      for (const f of facts) verifySignedFact(f)
+      // The service decides which mailbox keys it lists; a receipt only says the tag verified
+      for (const e of envelopes) verifyEnvelopeOuter(e, () => true)
+    } catch (error) {
+      // This tier could not check them all: the service does
+      if (hostFaultIn(error) === null) throw error
+    }
   }).receipts
 }
 
@@ -370,7 +369,7 @@ export function createSqlLogStorage(sql: LogSqlRunner): BytesStore {
     conditionalBatch: (condition, changes) =>
       Promise.resolve(
         atomically(() => {
-          if (!same(get(condition.key), condition.expected)) return false
+          if (condition && !same(get(condition.key), condition.expected)) return false
           for (const c of changes) {
             if (c.value === null) del(c.key)
             else put(c.key, c.value)
@@ -585,11 +584,14 @@ export interface LogServiceHandlerOptions {
   readonly maxStreamPackNodes?: number
 }
 
+/** Calls sent as CBOR, since they may carry content. */
+const CARRIES_CONTENT: ReadonlySet<string> = new Set(['putContent', 'submitEntries', 'submitTogether'])
+
 const LOG_SERVICE_HANDLER_OPTIONS = optionKeys<LogServiceHandlerOptions>()(['prefix', 'methods', 'maxBodyBytes', 'maxStreamPackBytes', 'maxStreamPackNodes'])
 
 /**
  * Serve `POST {prefix}/{method}` for each allowed method: CBOR binary (`application/cbor`) for
- * `putContent` (required) and `submitEntries`, wire JSON otherwise. `getContent` is compact `GET`-only
+ * `putContent` (required), `submitEntries` and `submitTogether`, wire JSON otherwise. `getContent` is compact `GET`-only
  * (`Accept: application/cbor`, immutable edge/browser cacheable); public `pullAfter` also accepts `GET`.
  * Every request names its protocol (`?protocol=<CHRONOLOG_PROTOCOL>`); another one is answered 409 `PROTOCOL_MISMATCH`.
  * Unmatched paths return `null`.
@@ -628,9 +630,9 @@ export function createLogServiceHandler(
     if (method === 'putContent' && !isCbor) {
       return reply(415, { error: 'LOG_CONTENT_CBOR_REQUIRED: putContent requires Content-Type: application/cbor' })
     }
-    // Allow one 4 MiB node, its link envelope, and signed root list (or inline submitEntries content).
+    // Allow one 4 MiB node, its link envelope, and signed root list (or the content sent with entries).
     // Explicit deployment limits still take precedence for every method.
-    const maxBody = options?.maxBodyBytes ?? (method === 'putContent' || method === 'submitEntries' ? 6 * 1024 * 1024 : LOG_SERVICE_MAX_BODY_BYTES)
+    const maxBody = options?.maxBodyBytes ?? (CARRIES_CONTENT.has(method) || method === 'openLog' ? 6 * 1024 * 1024 : LOG_SERVICE_MAX_BODY_BYTES)
     const declaredHeader = request.headers.get('content-length')
     if (declaredHeader !== null) {
       const declared = Number(declaredHeader)
@@ -1029,7 +1031,7 @@ async function pullByGet(host: { call(method: LogServiceMethod, args: readonly u
   const args = getArguments(url)
   if (!Array.isArray(args) || args.length < 3 || args.length > 4) return reply(400, { error: 'LOG_WIRE_MALFORMED: a GET pull carries its arguments in a' })
   const options = args[3] as { reader?: unknown; limit?: unknown } | undefined
-  if (options !== undefined && (options === null || typeof options !== 'object' || options.reader !== undefined || Object.keys(options).some(k => k !== 'limit' && k !== 'anchorsAfter' && k !== 'anchorsFrom'))) {
+  if (options !== undefined && (options === null || typeof options !== 'object' || options.reader !== undefined || Object.keys(options).some(k => k !== 'limit' && k !== 'anchorsAfter' && k !== 'anchorsFrom' && k !== 'votesAfter'))) {
     return reply(400, { error: 'LOG_WIRE_MALFORMED: a signed pull is a POST' })
   }
   try {
@@ -1147,7 +1149,7 @@ export function connectLogService(
   const call = async (method: LogServiceMethod, args: readonly unknown[]): Promise<unknown> => {
     let trimmed = args.length
     while (trimmed > 0 && args[trimmed - 1] === undefined) trimmed--
-    if (method === 'submitEntry' || method === 'submitEntries' || method === 'submitAuthorityFact') writes += 1
+    if (method === 'submitEntry' || method === 'submitEntries' || method === 'submitTogether' || method === 'submitAuthorityFact') writes += 1
     const options3 = args[3] as { reader?: unknown } | undefined
     const unsigned = options3 === undefined || (options3 !== null && typeof options3 === 'object' && options3.reader === undefined)
     const publicPull = method === 'pullAfter' && unsigned
@@ -1237,7 +1239,7 @@ export function connectLogService(
     let response: Response
     let payload: string | Uint8Array
     try {
-      const cborPost = method === 'putContent' || method === 'submitEntries'
+      const cborPost = CARRIES_CONTENT.has(method)
       if (cborPost) {
         response = await doFetch(`${base}/${method}?protocol=${CHRONOLOG_PROTOCOL}`, {
           method: 'POST', cache: 'no-store',
@@ -1433,7 +1435,9 @@ const SIGNAL_STREAM_WAIT_MS = 5_000
 export const LOG_SIGNAL_PROTOCOL = 'chronolog-log-signals.v1'
 export { LOG_OWNER_PROTOCOL, connectLogApplication, serveLogApplication, type ConnectLogApplicationOptions, type LogOwnerAccess, type LogOwnerPort, type RemoteLogApplication, type RemoteLogBranch, type RemoteLogOperation } from './log-owner.js'
 // What a page's Worker or a native owner needs to open a log application session
-export { QuickJsSandbox, seedStandardModules, standardProgramStanding, type StandardProgramHost, type StandardProgramStanding } from '@chronolog/materializer'
+export { preloadProcesses } from './log-session-derivations.js'
+export { QuickJsSandbox } from '@chronolog/materializer/quickjs-sandbox'
+export { seedStandardModules, STANDARD_MODULE_IMPORTS, standardModulesIn, standardProgramStanding, type StandardProgramHost, type StandardProgramStanding } from '@chronolog/materializer/std-modules'
 export { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
 export { IndexedDbBytesStore } from '@chronolog/records/indexeddb-browser'
 export { createBuiltinRuntime, fetchWasmModule, sqliteProvider, SQLITE_PROVIDER_ID, type CreateBuiltinRuntimeOptions, type SqliteProviderSource } from './builtin-providers.js'
@@ -1444,5 +1448,5 @@ export { type LogCheckpointClaim, signCheckpointClaim, verifyCheckpointClaim, ty
 export { type AnchorStatement, signAnchorStatement, verifyAnchorStatement, type AnchorHeader, anchorHeader, verifyAnchorHeader, proveAnchorCover, anchorCoverAt, DEFAULT_SETTLEMENT, notaryPolicy, sharedPolicy, committeePolicy, type SettlementPolicy } from './log-anchors.js'
 export { installStateTree } from '@chronolog/state-tree'
 export { PageObservations, PageOutbox, PageFollower, PAGE_OUTBOX_TOPIC, PAGE_OUTBOX_PROGRAM, pageConsentProjection, type PageExport, type PageConnection, type PageObservationState } from './log-observations.js'
-export { verifyPageObservation, createPageObservation, createPageProofObservation, createPageSequenceReplayObservation, createPageAttestedObservation, attestPageSequence, pageAttestationStatement, holdersAt, pageProofWitnesses, decodePageProofBundle, pageExportDigest, encodePageObservationPacket, decodePageObservationPacket, normalizePageCertificate, normalizePageProjection, normalizeExportProjection, pageObservationId, pageCoverageStatus, pageKnowledgeKey,
-  type PageObservationPacket, type PageObservationVerdict, type PageObservationCertificate, type PageReplayCertificate, type PageProofCertificate, type PageSequenceReplayCertificate, type PageAttestedCertificate, type PageAttestationStatement, type PageObservationProjection, type PageExportProjection, type PageSequenceProjection, type PageConsent, type PageProofWitnesses, type VerifyPageObservationOptions } from './page-observation.js'
+export { verifyPageObservation, createPageObservation, pageExportDigest, encodePageObservationPacket, decodePageObservationPacket, normalizePageCertificate, normalizePageProjection, pageObservationId, pageCoverageStatus, pageKnowledgeKey,
+  type PageObservationPacket, type PageObservationVerdict, type PageObservationCertificate, type PageObservationProjection, type PageConsent, type VerifyPageObservationOptions } from './page-observation.js'

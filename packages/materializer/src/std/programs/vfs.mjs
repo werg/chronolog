@@ -338,7 +338,9 @@ export const vfsComponent = {
           return source != null && Object.hasOwn(source, flag) && Boolean(source[flag]);
         })
         .map(l => l.prefix);
+      /** @type {string | null} */
       let homePrefix = null;
+      /** @type {string | null} */
       let homeUserPrefix = null;
       if (!isAdmin && policy.home !== undefined && beneath(policy.home, path)) {
         homePrefix = policy.home;

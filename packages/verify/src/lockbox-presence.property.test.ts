@@ -9,7 +9,7 @@
  *   - only devices that deliver keys learn presence, and only the recipient or a key courier lists.
  */
 import { beforeAll, describe, expect, it } from 'vitest'
-import fc from 'fast-check'
+import * as fc from 'fast-check'
 import { epochKeyCommitment } from '@chronolog/crypto'
 import {
   LogService,
@@ -89,8 +89,8 @@ describe('batched lockbox questions (Layer 3)', () => {
       const body = { epochs: byEpoch.map(e => ({ group: e.group, epoch: e.epoch, recipients: e.cells.map(c => members[c.m]!.id) })) }
       const present = await host.lockboxPresence(logId, req(owner, 'lockbox_presence', body))
       expect(present).toEqual(byEpoch.map(e => e.cells.filter(c => has.has(`${c.e}:${c.m}`)).map(c => members[c.m]!.id)))
-      // Only a device that delivers keys learns who holds one
-      for (const who of [writer, members[0]!, outsider]) {
+      // Only a device that delivers keys learns who holds one. Each group is judged by itself, so who asks of none learns nothing
+      if (byEpoch.length > 0) for (const who of [writer, members[0]!, outsider]) {
         await expect(host.lockboxPresence(logId, req(who, 'lockbox_presence', body))).rejects.toThrow(/LOCKBOX_FETCH_UNAUTHORIZED|REQUEST_UNAUTHORIZED/u)
       }
 

@@ -214,7 +214,7 @@ it('replays the moves on a fresh peer, which reaches the same drive with the mov
       halt: { mode: 'quantum', quantumFuel: 200_000, awaitInput: true },
     },
   })
-  expect((await submit(spawn, update('vfs', 'applyFrom', { topic: 'procs' }))).outcome).toBe('accepted')
+  expect((await submit(spawn)).outcome).toBe('accepted')
   // The moved file keeps its pages: the drive moved its entry
   expect(await stat(app, '/note/d/a')).toMatchObject({ kind: 'file', size: 1, ...(before.pageRoot !== undefined ? { pageRoot: before.pageRoot } : { ref: before.ref }) })
   expect(await stat(app, '/note/a')).toBeNull()

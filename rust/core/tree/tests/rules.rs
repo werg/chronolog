@@ -475,3 +475,49 @@ fn an_item_never_has_a_members_keys() {
         assert!(item.secret != member.secret && item.inside != member.inside);
     }
 }
+
+/// One state in the place of another: whoever knows only its root comes to the same as whoever puts in all of it.
+#[test]
+fn a_state_put_in_by_its_root_is_the_state() {
+    let names = [txt("topics"), txt("account/1")];
+    let whole = [0xa2, 0x61, b'a', 5, 0x61, b'b', 0x81, 6];
+    let state = all(&[1]);
+    for private in [false, true] {
+        let mut store = Store::new();
+        // { topics: {}, x: 1 }
+        let tree = store.build(&[0xa2, 0x61, b'x', 1, 0x66, b't', b'o', b'p', b'i', b'c', b's', 0xa0], private.then(mine).as_ref()).unwrap();
+        let keys = private.then_some(Keys::State(&state));
+        let put = store.edit(tree, &set(&names, What::Value(&whole)), keys).unwrap();
+        // The keys of its place do for a state of its own
+        let own = private.then(|| store.keys_at(tree, &names, &state).unwrap());
+        let alone = store.build(&whole, own.as_ref().map(StateKeys::last)).unwrap();
+        let root = store.digest(alone);
+        let known = [Edit { path: &names, what: What::Known { root: &root, private } }];
+        let by_root = store.edit(tree, &known, keys).unwrap();
+        assert_eq!(store.digest(by_root), store.digest(put));
+        // One who makes the step again needs no more than the keys of this edit
+        if private {
+            let step = store.keys_of_edit(tree, &known, &state).unwrap();
+            assert_eq!(store.covered(tree, &known, Some(Keys::Edit(&step))), Ok(true));
+            assert!(step.iter().last().unwrap().1.inside.is_none());
+            let again = store.edit(tree, &known, Some(Keys::Edit(&step))).unwrap();
+            assert_eq!(store.digest(again), store.digest(put));
+        }
+        assert_eq!(store.root_at(by_root, &names), Ok(Some(root)));
+        assert_eq!(store.root_at(by_root, &[txt("topics"), txt("account/2")]), Ok(None));
+        // What is in it is missing, and never "nothing"
+        let inside = [&names[..], &[txt("a")]].concat();
+        assert_eq!(store.get(by_root, &inside), Err(Error::Missing(root)));
+        assert_eq!(store.edit(by_root, &set(&inside, ONE), keys), Err(Error::Missing(root)));
+        // It can be read from the state it stands in
+        let proof = store.prove(put, &inside, false).unwrap();
+        let opened = store.open_witness(&store.digest(by_root), &proof, WIDE).unwrap();
+        assert!(matches!(store.get(opened, &inside), Ok(Answer::Value(..))));
+        let list = store.build(&[0x81, 0xa0], private.then(mine).as_ref()).unwrap();
+        assert!(matches!(store.edit(list, &[Edit { path: &[num(0)], what: What::Known { root: &root, private } }], keys), Err(Error::Edit(_))));
+        // Not the other kind of state, and not in place of the whole
+        for (path, private) in [(&names[..], !private), (&[], private)] {
+            assert!(matches!(store.edit(tree, &[Edit { path, what: What::Known { root: &root, private } }], keys), Err(Error::Edit(_))));
+        }
+    }
+}

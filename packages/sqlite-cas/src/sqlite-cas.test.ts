@@ -4,7 +4,7 @@ import { afterEach, describe, expect, it } from 'vitest'
 import { utf8 } from '@chronolog/canonical'
 import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
 import { QuickJsSandbox, seedStandardModules } from '@chronolog/materializer'
-import { LogService, LogSession, admitPrincipal, createLog, createLogIdentity } from '@chronolog/peer-session'
+import { LogService, LogSession, admitPrincipal, createLog, createLogIdentity, stateRootOf } from '@chronolog/peer-session'
 import { createSqliteCasDriver } from './driver.js'
 
 type Identity = ReturnType<typeof createLogIdentity>
@@ -215,7 +215,7 @@ describe('sqlite-cas.wasm + RLS', () => {
     const cold = await open(createLogIdentity(), await createSqliteCasDriver({ wasmModule: new WebAssembly.Module(wasmBytes) }))
     await cold.syncWithHost()
     expect((cold.getEngine('app').getTopicState('db') as { dbRoot: string }).dbRoot).toBe(warmRoot)
-    expect(cold.getEngine('app').computeStateRoot()).toBe(warm.computeStateRoot())
+    expect(stateRootOf(cold.getEngine('app'))).toBe(stateRootOf(warm))
     expect((await cold.query('app', 'db', { kind: 'all' }) as { rows: unknown[][] }).rows.length).toBe(11)
   }, 120_000)
 
@@ -303,7 +303,7 @@ describe('sqlite-cas.wasm + RLS', () => {
       cas,
       casPartition: 'private',
       readOnly: false,
-      executionState: null, publicOnly: false, maxMemoryBytes: 32 * 1024 * 1024,
+      maxMemoryBytes: 32 * 1024 * 1024,
       maxFuel,
     })
     const a = new QuickJsSandbox({ sqliteDriver: driver })

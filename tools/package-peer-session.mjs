@@ -243,6 +243,39 @@ for (const entry of ['index', 'browser', 'worker', 'log-service', 'webrtc']) {
   inspect(outputName(entryOut[0]));
 }
 
+// The tab's entry is one file, so a page's bundler drops only single statements from it. What is left when
+// a page uses nothing of it is what runs by itself, and every tab pays for that.
+if (browserBundled !== null) {
+  const whole = browserBundled.outputFiles.find(file => file.path.endsWith('browser.mjs'))?.text;
+  assert(whole, 'The browser entry was not bundled');
+  const left = await build({
+    stdin: { contents: whole.replace(/^export \{[^}]*\};?$/mu, ''), resolveDir: root }, bundle: true, minify: true, format: 'esm', write: false, external: pureExternals,
+  });
+  const bytes = left.outputFiles[0].contents.length;
+  assert(bytes <= 40 * 1024, `The browser entry keeps ${Math.round(bytes / 1024)} KB in every page (at most 40): something runs at the top of a module`);
+}
+
+// What runs processes and the standard programs' texts load with their first use, and who only reads a
+// log's rules gets no session (docs/PERFORMANCE.md, "What a page loads").
+const processes = /^packages\/materializer\/src\/(?:wasi-proc|derivation-(?:table|job)\.ts|wasm-continuation|std\/text\/)/u;
+for (const [entry, later] of Object.entries({
+  index: processes, worker: processes, 'log-service': processes, effects: processes,
+  rules: /^packages\/(?:peer-session\/src\/log-(?:session|application|service-runtime)\.ts|materializer\/src\/(?:quickjs|wasi))/u,
+})) {
+  const visited = new Set();
+  const inspect = path => {
+    if (visited.has(path)) return;
+    visited.add(path);
+    const mod = runtimeModules[path];
+    assert(mod, `Missing emitted module: ${path}`);
+    for (const input of mod.inputs) assert(!later.test(input), `Entry ${entry} loads at once what it needs later: ${input}`);
+    for (const dependency of mod.imports) if (!dependency.external && dependency.kind !== 'dynamic-import') inspect(dependency.path);
+  };
+  const output = Object.entries(allOutputs).find(([, value]) => value.entryPoint === relative(root, entries[entry]).replaceAll('\\', '/'));
+  assert(output, `No output for entry ${entry}`);
+  inspect(outputName(output[0]));
+}
+
 // One ML-DSA-65 module for every entry (shared chunks): a copy per entry would mean a page and its
 // Worker hold several wasm instances and verification memos, and a workerd host installs only one
 const mldsaCopies = Object.entries(runtimeModules)

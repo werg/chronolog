@@ -37,6 +37,7 @@
  * frames reach its sibling sessions alone. Resuming announces its presence again.
  */
 import { bytesToHex, hexToBytes, principalOf, sha256Sync, type KeyHex, type PrincipalId } from '@chronolog/canonical'
+import type { DomainLogGenesis, DomainRecord } from './log-session-types.js'
 import { CHRONOLOG_PROTOCOL } from '@chronolog/protocol'
 import { decodeLogWire, encodeLogWire } from './log-wire.js'
 import {
@@ -45,6 +46,12 @@ import {
   MAX_PRESENCE_CHAIN_STEPS, checkPresenceChain, createPresenceChain, decodePresenceTick, encodePresenceTick, isPresenceTick,
   type DecodedLogSignalFrame, type SignalKeyResolver, type PresenceChain, type PresenceTick, type LogSignalBody, type LogSignalFrame, type LogSignalFrameFields,
 } from './log-signal-frame.js'
+
+/** The record of the domain the genesis names for signals: who may listen, and which group they are sealed for. */
+export function logSignalDomain(genesis: Pick<DomainLogGenesis, 'domains' | 'signals'>): DomainRecord {
+  // `genesisRecordsProblem` refuses a genesis that names none of its domains
+  return genesis.domains.find(d => d.domain === genesis.signals)!
+}
 
 /** The live-signal topic page-log WebRTC signalling uses (the rendezvous: always through the relay). */
 export const LOG_RTC_SIGNAL_TOPIC = 'rtc'

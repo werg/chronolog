@@ -149,7 +149,7 @@ export function logPeerSignaling(app: LogApplicationSession, peer: PrincipalId, 
           logId: app.logId,
           offerer: party(peer, offered.session, peerNonce),
           answerer: party(app.id, app.signals.session, nonce),
-          offerSdp: offered.sdp, answerSdp: body.message.sdp, encapsulationKey: offered.encapsulationKey,
+          carrier: { kind: 'rtc', offerSdp: offered.sdp, answerSdp: body.message.sdp }, encapsulationKey: offered.encapsulationKey,
         })
         keys = answer.keys
         linkSession = offered.session
@@ -178,7 +178,7 @@ export function logPeerSignaling(app: LogApplicationSession, peer: PrincipalId, 
           logId: app.logId,
           offerer: party(app.id, app.signals.session, nonce),
           answerer: party(peer, session, peerNonce),
-          offerSdp, answerSdp: message.sdp, ciphertext: kem,
+          carrier: { kind: 'rtc', offerSdp, answerSdp: message.sdp }, ciphertext: kem,
         })
         linkSession = session
       } catch { refuse('LINK_KEM_INVALID'); return false }

@@ -27,7 +27,7 @@ import { getOwn } from '../../../../canonical/src/own-key.ts';
  * - Catchable interrupts & hard kills via `signal` (`SIGINT`, `SIGTERM`, `SIGUSR1`, `SIGHUP`, `SIGKILL`); the
  *   interrupt keys' signals (`SIGINT`, `SIGQUIT`) follow the `deliver` rule as well, like typed input.
  * - Permissioned continuation stepping (`step`) with continuation fencing and 4 KiB Merkle-paged
- *   `ramRoot` + `checkpointRoot` + optional atomic `vfs.applyFrom` (`driveOutput`).
+ *   `ramRoot` + `checkpointRoot`; what a step writes is applied to its topics with it (`appliesOf`).
  * - O(1) CoW `fork` cloning a child PID sharing `checkpointRoot` & `ramRoot` with zero bytes copied.
  * - Optional `spawn` `packages` (name -> content ref): mounted read-only at `/pkg/<name>` over the
  *   descriptor's own, as for a one-shot run. They are part of the process (`stateRoot`) and of
@@ -117,7 +117,7 @@ function withMode(tty, mode) {
     ...(tty.blockingStdin === false ? { blockingStdin: false } : {}) });
 }
 
-function normalizeState(state) {
+function normalizeState(state, tx) {
   if (!state || typeof state !== 'object' || state.format !== PROC_TREE_FORMAT) {
     return {
       format: PROC_TREE_FORMAT,
@@ -132,7 +132,8 @@ function normalizeState(state) {
     drive: typeof state.drive === 'string' ? state.drive : 'vfs',
     procs: { ...(state.procs || {}) },
     order: Array.isArray(state.order) ? state.order.slice() : [],
-    driveOutput: null,
+    driveOutput: tx && ofPart(state.driveOutput, tx) ? state.driveOutput : null,
+    ...(tx && ofPart(state.staged, tx) ? { staged: state.staged } : {}),
     // Only a tree with pipes between processes keeps them.
     ...(state.pipes && typeof state.pipes === 'object' && Object.keys(state.pipes).length > 0 ? { pipes: { ...state.pipes } } : {}),
   };
@@ -285,20 +286,39 @@ function canStageDriveCommand(c, allowed) {
         (allowed === undefined || allowed.some(prefix => '/mnt' + path === prefix || ('/mnt' + path).startsWith(prefix + '/')))));
 }
 
+// What processes wrote in this part of the operation, the files for the drive and the commands for
+// other topics: the runs of one part add up, in order, and the next part starts with none.
+const partOf = tx => ({ opId: tx.opId, part: tx.updateIndex ?? 0 });
+const ofPart = (output, tx) => !!output && output.opId === tx.opId && output.part === (tx.updateIndex ?? 0);
+
 function stageWrites(cur, ran, tx) {
   const topics = ran.proc.capabilities?.topicWrites;
-  // Several processes may run in one fact (a job and its children): their writes apply in order.
   if (ran.driveCommands.length > 0) {
-    const before = cur.driveOutput?.opId === tx.opId ? cur.driveOutput.commands : [];
-    cur.driveOutput = { opId: tx.opId, commands: [...before, ...ran.driveCommands], ...(topics ? { topics } : {}) };
+    cur.driveOutput = { ...partOf(tx), commands: [...(cur.driveOutput?.commands ?? []), ...ran.driveCommands], ...(topics ? { topics } : {}) };
   }
   if (ran.writes) {
-    const before = cur.staged?.opId === tx.opId ? cur.staged.topics : {};
-    const merged = { ...before };
-    for (const [topic, list] of Object.entries(ran.writes)) merged[topic] = [...(merged[topic] ?? []), ...list];
-    cur.staged = { opId: tx.opId, topics: merged };
+    // A topic may have any name, `__proto__` too.
+    const merged = new Map(Object.entries(cur.staged?.topics ?? {}));
+    for (const [topic, list] of Object.entries(ran.writes)) merged.set(topic, [...(merged.get(topic) ?? []), ...list]);
+    cur.staged = { ...partOf(tx), topics: Object.fromEntries(merged) };
   }
 }
+
+// The topics that take what processes wrote in this part: the drive, and each they sent commands.
+// The fold runs their `applyFrom` right after the part (docs/PARALLEL_FOLDS.md), and one that
+// refuses, or that the writer may not write to, refuses it. A program that runs processes with
+// `procTreeComponent` returns them as its `applies`.
+export function appliesOf(state, tx) {
+  const topics = ofPart(state?.staged, tx) ? Object.keys(state.staged.topics).filter(t => state.staged.topics[t].length > 0) : [];
+  return (ofPart(state?.driveOutput, tx) ? [state.drive, ...topics] : topics).sort();
+}
+
+// Whether a later part applies from this tree itself, which would apply what the fold applies again.
+const appliesItself = tx => {
+  const self = tx.updates?.[tx.updateIndex]?.topic;
+  return self !== undefined && tx.updates.slice(tx.updateIndex + 1).some(u =>
+    (u?.input?.command ?? u?.input?.action) === 'applyFrom' && (u.input.arguments ?? u.input).topic === self);
+};
 
 function computeProcRoot(p) {
   return sha256(JSON.stringify({
@@ -749,9 +769,11 @@ function forwardOutput(cur, child, shown, err, tx) {
   }
 }
 
-// Start a child a quantum spawned as a process. Its budget is its package's when less than what
-// the parent has left, else the rest; a parent with a lifetime budget sets it aside until the
-// child ends and then pays what the child used.
+// Start a child a quantum spawned as a process. Of a parent with a lifetime budget its budget is
+// its package's when less than what the parent has left, else the rest; the parent sets it aside
+// until the child ends and then pays what the child used. A parent whose budget each step renews
+// (`per-transition`) sets nothing aside: each step of the child may use what one of its parent's
+// may, and the child has a budget for its life only where its package has one.
 function startChild(cur, parent, spawn, tx, ctx, events, chain) {
   if (!spawn || typeof spawn !== 'object' || !Number.isSafeInteger(spawn.pid) || spawn.pid < 2 ||
       typeof spawn.command !== 'string' || !PKG_NAME_RE.test(spawn.command) || !Array.isArray(spawn.argv) ||
@@ -772,9 +794,12 @@ function startChild(cur, parent, spawn, tx, ctx, events, chain) {
   if (cur.procs[pid] !== undefined) return { ok: false, code: 'proc:pid_exists' };
   const nowMs = Number(tx.authorTimestampMs || 0);
   const limit = lifetimeLimit(parent) ?? (parent.halt.fuelPolicy === 'lifetime' ? BigInt(parent.halt.maxFuel) : null);
-  const left = limit === null ? BigInt(parent.halt.maxFuel) : limit - BigInt(parent.fuelUsed) - reservedFuel(parent);
-  const own = spawn.maxFuel !== undefined && BigInt(spawn.maxFuel) < left;
+  const renews = limit === null;
+  const left = renews ? null : limit - BigInt(parent.fuelUsed) - reservedFuel(parent);
+  const own = spawn.maxFuel !== undefined && (left === null || BigInt(spawn.maxFuel) < left);
+  // Its budget for its life; null when it has none.
   const budget = own ? BigInt(spawn.maxFuel) : left;
+  const stepFuel = Math.max(1, Number(renews && (budget === null || budget > BigInt(parent.halt.maxFuel)) ? parent.halt.maxFuel : budget));
   let child = {
     specFormat: PROC_SPEC_FORMAT,
     pid,
@@ -787,14 +812,15 @@ function startChild(cur, parent, spawn, tx, ctx, events, chain) {
     command: spawn.command,
     guestPid: spawn.pid,
     group: parent.group ?? parent.pid,
-    ownBudget: own,
+    // Whether its parent goes on when it used its budget: not when the two shared it.
+    ownBudget: own || renews,
     // What the parent sets aside for it: nothing when the parent's budget renews each step.
-    reservation: limit === null || budget <= 0n ? '0' : budget.toString(),
+    reservation: renews || budget === null || budget <= 0n ? '0' : budget.toString(),
     reserved: '0',
     lifecycle: parent.lifecycle,
-    halt: { mode: 'quantum', fuelPolicy: 'lifetime', maxFuel: Math.max(1, Number(budget)),
-      quantumFuel: Math.max(1, Math.min(parent.halt.quantumFuel, Number(budget))), onSuspend: 'checkpoint' },
-    capabilities: { ...parent.capabilities, fuelBudget: Math.max(0, Number(budget)) },
+    halt: { mode: 'quantum', fuelPolicy: renews ? 'per-transition' : 'lifetime', maxFuel: stepFuel,
+      quantumFuel: Math.min(parent.halt.quantumFuel, stepFuel), onSuspend: 'checkpoint' },
+    capabilities: { ...(parent.capabilities ?? {}), ...(budget === null ? {} : { fuelBudget: Math.max(0, Number(budget)) }) },
     ...(parent.packages ? { packages: parent.packages } : {}),
     permissions: parent.permissions,
     entry: '_start',
@@ -848,7 +874,7 @@ function startChild(cur, parent, spawn, tx, ctx, events, chain) {
   }
   events.push({ type: 'proc.spawned', payload: { pid, parentPid: parent.pid, lifecycle: child.lifecycle, haltMode: 'quantum', command: spawn.command } });
   // Nothing left for it: it ends before it starts, as a program over its budget does.
-  if (budget <= 0n) return killGroup(cur, pid, 'SIGXCPU', SIGXCPU, tx, ctx, events, chain);
+  if (budget !== null && budget <= 0n) return killGroup(cur, pid, 'SIGXCPU', SIGXCPU, tx, ctx, events, chain);
   return { ok: true, pid };
 }
 
@@ -1002,6 +1028,8 @@ function stepInputs(cur, proc, quantumFuel, tx) {
     quantum: {
       inspect: true,
       ...capabilities,
+      // The drive takes its files alone, and a process tree nothing of its own processes.
+      ...(capabilities.topicWrites ? { topicWrites: capabilities.topicWrites.filter(t => t !== cur.drive && t !== tx.updates?.[tx.updateIndex]?.topic) } : {}),
       entry: proc.entry,
       args: proc.args,
       ...(proc.command ? { command: proc.command } : {}),
@@ -1016,6 +1044,10 @@ function stepInputs(cur, proc, quantumFuel, tx) {
       maxFuel: proc.halt.maxFuel,
       quantumFuel,
       ...(proc.checkpointRoot !== null ? { checkpointRoot: proc.checkpointRoot } : {}),
+      // What the process it is a fork of had written and not sent yet, that one sends.
+      ...(proc.forked ? { forked: true } : {}),
+      // And one that was forked keeps what its files in /src were then.
+      ...(proc.forks ? { forks: proc.forks } : {}),
     },
     // The packages are inputs: a replay or a fork reads the same `/pkg` bytes.
     ...(proc.packages ? { packages: proc.packages } : {}),
@@ -1050,7 +1082,7 @@ function runOneQuantum(cur, proc, tx, ctx, opts) {
   // Checkpoint rewind restores memory, not the process capability's fuel ledger.
   const fuelUsed = actual > accounted ? actual : accounted;
   if (budget !== undefined && fuelUsed > BigInt(budget)) return { ok: false, code: 'proc:fuel_budget' };
-  const { stdoutBytes, stderrBytes, ...kept } = proc;
+  const { stdoutBytes, stderrBytes, forked, forks, ...kept } = proc;
   // A step given up leaves both streams as they were.
   const wholeStdout = typeof out.stdout === 'string' && out.rewound !== true ? wholeBytes(out.stdoutBytes) : stdoutBytes;
   const wholeStderr = typeof out.stderr === 'string' && out.rewound !== true ? wholeBytes(out.stderrBytes) : stderrBytes;
@@ -1069,6 +1101,8 @@ function runOneQuantum(cur, proc, tx, ctx, opts) {
     // Of a stream too long for a step's output the text is its end, and this the whole length.
     ...(wholeStdout === undefined ? {} : { stdoutBytes: wholeStdout }),
     ...(wholeStderr === undefined ? {} : { stderrBytes: wholeStderr }),
+    ...(forked && out.rewound === true ? { forked } : {}),
+    ...(forks && out.rewound === true ? { forks } : {}),
     frame: out.frame !== undefined ? out.frame : proc.frame,
     tty: withMode(proc.tty, out.tty),
   };
@@ -1120,6 +1154,7 @@ function runOneQuantum(cur, proc, tx, ctx, opts) {
       out,
       stderrDelta: stderrDelta(proc, out),
       driveCommands,
+      writes: out.writes,
       event: { type: 'proc.suspended', payload: { pid: next.pid, status: next.status, waitReason, stepId: tx.opId, checkpointRoot: next.checkpointRoot, ramRoot: next.ramRoot } },
     };
   }
@@ -1156,10 +1191,17 @@ function runOneQuantum(cur, proc, tx, ctx, opts) {
 
 export const procTreeComponent = {
   reduce(state, tx, ctx) {
+    const out = procTreeComponent.run(state, tx, ctx);
+    const applies = out.ok === true ? appliesOf(out.state, tx) : [];
+    return applies.length > 0 ? { ...out, applies } : out;
+  },
+
+  run(state, tx, ctx) {
     const input = tx.payload;
     if (!input || typeof input !== 'object') return { ok: false, code: 'invalid_input' };
     const action = typeof input.action === 'string' ? input.action : 'step';
-    const cur = normalizeState(state);
+    if (appliesItself(tx)) return { ok: false, code: 'proc:applies_itself' };
+    const cur = normalizeState(state, tx);
     const nowMs = Number(tx.authorTimestampMs || 0);
 
     if (action === 'spawn') {
@@ -1265,6 +1307,7 @@ export const procTreeComponent = {
       /** @type {({ type: string, payload: Record<string, unknown> } | undefined)[]} */
       const events = [{ type: 'proc.spawned', payload: { pid, parentPid, lifecycle, haltMode: halt.mode } }];
       const runFirst = input.runFirstQuantum !== false;
+      /** @type {ReturnType<typeof runOneQuantum> | null} */
       let ran = null;
       if (runFirst) {
         ran = runOneQuantum(cur, proc, tx, ctx, input);
@@ -1477,6 +1520,7 @@ export const procTreeComponent = {
       let source = existing;
       if (historical) {
         const records = existing.stepHistory;
+        /** @type {typeof existing | null} */
         let selected = null;
         for (let i = records.length - 1; i >= 0; i--) {
           const record = records[i];
@@ -1522,6 +1566,7 @@ export const procTreeComponent = {
         // It has no children of its own yet, and nothing set aside for them.
         ...(source.reserved !== undefined ? { reserved: '0' } : {}),
         ...(source.reservation !== undefined ? { reservation: '0' } : {}),
+        ...(source.checkpointRoot !== null ? { forked: true } : {}),
         owner: principalOf(tx),
         ownerKey: String(tx.author),
         incarnation: existing.incarnation + 1,
@@ -1541,7 +1586,9 @@ export const procTreeComponent = {
       };
       rememberStep(child, tx);
       child.stateRoot = computeProcRoot(child);
-      cur.procs[pid] = { ...existing, children: [...existing.children, childPid] };
+      const running = source.checkpointRoot !== null && existing.status !== 'exited' && existing.status !== 'killed';
+      cur.procs[pid] = { ...existing, children: [...existing.children, childPid],
+        ...(running ? { forks: { ...existing.forks, [source === existing ? 'here' : 'earlier']: true } } : {}) };
       if (guestPid !== undefined && cur.procs[leaderPid] !== undefined) cur.procs[leaderPid] = { ...cur.procs[leaderPid], nextGuestPid: guestPid + 1 };
       cur.procs[childPid] = child;
       cur.order.push(childPid);

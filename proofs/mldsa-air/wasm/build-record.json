@@ -1,6 +1,6 @@
 {
   "format": "chronolog-mldsa-air-build/v1",
-  "targetProgram": "2fdd593e0d74891ab09cbbd759dd752e5314a41350197fbc63999a702468bea2",
+  "targetProgram": "8d90010691b26440566bbb198eeb30f0d693c2940f37a38a9bd5489c941bcaa5",
   "statement": "chronolog/mldsa65-batch/v1",
   "params": [
     {
@@ -30,10 +30,24 @@
       "zk": false,
       "logBlowup": 1,
       "queries": 100
+    },
+    {
+      "id": 5,
+      "name": "zk-b2-ha",
+      "zk": true,
+      "logBlowup": 2,
+      "queries": 120
+    },
+    {
+      "id": 6,
+      "name": "public-b2-ha",
+      "zk": false,
+      "logBlowup": 2,
+      "queries": 120
     }
   ],
   "maxN": 16,
-  "keys": "sha256:93880e697bd0687642c046222fc6fb5c8e6eafe539fff3a49235823af3fb1843",
+  "keys": "sha256:8990defdfcb3d5c93b16b4584c7c8c37b980d3cb0ef6ff842bb778eb02626058",
   "toolchain": "1.94.1",
   "target": "wasm32-unknown-unknown",
   "sources": [
@@ -54,13 +68,14 @@
     "proofs/mldsa-air/src/tables/sib.rs",
     "proofs/mldsa-air/src/tables/sponge.rs",
     "proofs/mldsa-air/src/tables/unpack.rs",
+    "proofs/mldsa-air/src/threads.rs",
     "proofs/mldsa-air/src/vk.rs",
     "proofs/mldsa-air/wasm/Cargo.lock",
     "proofs/mldsa-air/wasm/Cargo.toml",
     "proofs/mldsa-air/wasm/src/lib.rs",
     "rust-toolchain.toml"
   ],
-  "sourceSha256": "edf5fae640d07bdd6347a6abec287b00366cf4fecb1e5065e040ed4af559cd57",
-  "verifier": "cas:sha256-c394aaa0e09442ea9f6563ca996bc9d2eca43d849a3b7780317c89dae935c4d8",
-  "verifierBytes": 800127
+  "sourceSha256": "983575d185cdb710b93fb043ef606194adcc243aca6300c32655327385b038ad",
+  "verifier": "cas:sha256-70e706692644c7ce8e65b16377e924d5d6ae6580156ce7d0dc9b91250c4e99a8",
+  "verifierBytes": 801543
 }

@@ -1,8 +1,8 @@
 /** Portable PQ interoperability workload. All seeds here are public test fixtures. */
 import { bytesToHex, concatBytes, hexToBytes, utf8 } from '@chronolog/canonical'
 import {
-  DOMAINS, destroySigningPrivateKey, importSigningPrivateKey, MLDSA65_PUBLIC_KEY_BYTES, MLDSA65_SIGNATURE_BYTES,
-  signDomain, signingPublicKey, verifyDomain,
+  destroySigningPrivateKey, importSigningPrivateKey, MLDSA65_PUBLIC_KEY_BYTES, MLDSA65_SIGNATURE_BYTES,
+  signingPublicKey, signMLDSA65, verifyMLDSA65Sync,
 } from '@chronolog/protocol'
 import { generateMlKemKeyPair, hpkeOpenBase, hpkeSealBase, MLKEM_ENCAPSULATED_KEY_BYTES, MLKEM_PUBLIC_KEY_BYTES } from '@chronolog/crypto'
 
@@ -27,7 +27,7 @@ export interface PlatformResponse {
 
 export const PLATFORM_CHECKS = [
   'node-signature-verified', 'platform-signature-verified-by-node',
-  'wrong-signature-purpose-rejected', 'mutated-signature-rejected', 'wrong-signing-key-rejected',
+  'wrong-signed-message-rejected', 'mutated-signature-rejected', 'wrong-signing-key-rejected',
   'node-mlkem-box-opened', 'platform-mlkem-box-opened-by-node',
   'wrong-mlkem-recipient-rejected', 'mlkem-recipient-key-pair-binding',
   'mutated-encapsulation-rejected', 'mutated-ciphertext-rejected', 'wrong-info-rejected', 'wrong-aad-rejected',
@@ -56,7 +56,7 @@ export async function createPlatformFixture(): Promise<PlatformFixture> {
     return {
       format: 'chronolog-pq-platform-fixture/v1', message: bytesToHex(message),
       nodeSigningPublicKey: bytesToHex(signingPublicKey(nodeSigner)),
-      nodeSignature: bytesToHex(await signDomain(DOMAINS.transaction, message, nodeSigner)),
+      nodeSignature: bytesToHex(await signMLDSA65(nodeSigner, message)),
       nodeRecipientPublicKey: bytesToHex(nodeWrap.publicKey),
       platformSigningPublicKey: bytesToHex(signingPublicKey(platformSigner)),
       platformRecipientPublicKey: bytesToHex(platformWrap.publicKey),
@@ -86,10 +86,10 @@ async function verifyBox(box: Box, privateKey: Uint8Array, publicKey: Uint8Array
 
 async function verifySignature(publicKey: Uint8Array, message: Uint8Array, signature: Uint8Array): Promise<void> {
   check(publicKey.length === MLDSA65_PUBLIC_KEY_BYTES && signature.length === MLDSA65_SIGNATURE_BYTES, 'signature-shape')
-  check(verifyDomain(DOMAINS.transaction, message, signature, publicKey), 'signature-verify')
-  check(!verifyDomain(DOMAINS.snapshotBundle, message, signature, publicKey), 'signature-purpose')
-  check(!verifyDomain(DOMAINS.transaction, message, mutate(signature), publicKey), 'signature-mutation')
-  check(!verifyDomain(DOMAINS.transaction, message, signature, mutate(publicKey)), 'signature-key-binding')
+  check(verifyMLDSA65Sync(publicKey, message, signature), 'signature-verify')
+  check(!verifyMLDSA65Sync(publicKey, mutate(message), signature), 'signature-message')
+  check(!verifyMLDSA65Sync(publicKey, message, mutate(signature)), 'signature-mutation')
+  check(!verifyMLDSA65Sync(mutate(publicKey), message, signature), 'signature-key-binding')
 }
 
 /** Runs unchanged in Node, a real Chromium page, and workerd's request context. */
@@ -104,7 +104,7 @@ export async function runPlatformProbe(fixture: PlatformFixture, platform: Platf
     await verifyBox(fixture.toPlatform, platformWrap.secretKey, platformWrap.publicKey, message)
     const reply = responseMessage(platform, message)
     return { platform, signingPublicKey: fixture.platformSigningPublicKey,
-      signature: bytesToHex(await signDomain(DOMAINS.transaction, reply, platformSigner)),
+      signature: bytesToHex(await signMLDSA65(platformSigner, reply)),
       toNode: encodeBox(await hpkeSealBase(hexToBytes(fixture.nodeRecipientPublicKey), reply, INFO, AAD)) }
   } finally { destroySigningPrivateKey(platformSigner); platformWrap.secretKey.fill(0) }
 }

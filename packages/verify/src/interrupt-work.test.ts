@@ -1,4 +1,4 @@
-import fc from 'fast-check'
+import * as fc from 'fast-check'
 import { describe, expect, it } from 'vitest'
 import {
   createContinuationWorkMeter, createInterruptWorkMeter, MAX_INTERRUPT_DEPTH,
@@ -73,10 +73,10 @@ describe('Layer 3 — reentrant scheduling work', () => {
     expect(() => full.snapshot()).toThrow('FAILED_CANDIDATE')
   })
 
-  it('replays generated nested callbacks under arbitrary checkpoint boundaries', () => {
-    fc.assert(fc.property(fc.array(fc.record({ units: fc.integer({ min: 1, max: 35 }),
+  it('replays generated nested callbacks under arbitrary checkpoint boundaries', async () => {
+    await fc.assert(fc.asyncProperty(fc.array(fc.record({ units: fc.integer({ min: 1, max: 35 }),
       taskId: fc.integer({ min: 0, max: 2 }), returns: fc.boolean(), pause: fc.boolean() }),
-    { minLength: 1, maxLength: 100 }), steps => {
+    { minLength: 1, maxLength: 100 }), async steps => {
       const run = (pause: boolean) => {
         let meter = begin()
         const tasks = Array.from({ length: 3 }, () => ({ total: 0, debt: 0, issued: 0, stack: [] as number[] }))

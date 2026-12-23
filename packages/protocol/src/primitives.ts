@@ -1,11 +1,11 @@
 import { bytesToHex, equalBytes, perfCount, sha256Sync } from '@chronolog/canonical'
-import { mldsa65ForgetSeed, mldsa65KeyExpansions, mldsa65PublicKey, mldsa65Sign, mldsa65Traps, mldsa65Verify, mldsa65VerifyMu } from './mldsa65.js'
+import { mldsa65ForgetSeed, mldsa65KeyExpansions, mldsa65PublicKey, mldsa65Sign, mldsa65Verify, mldsa65VerifyMu } from './mldsa65.js'
 export { installMLDSA65Module, mldsa65ForgetKeys, preloadMLDSA65 } from './mldsa65.js'
 
 import { concatBytes, utf8 } from './bytes.js'
-import { ProtocolError, protocolInvariant } from './errors.js'
+import { ProtocolError, protocolInvariant, throwHostFault } from './errors.js'
 import { MLDSA65_PUBLIC_KEY_BYTES, MLDSA65_SIGNATURE_BYTES, MLDSA65_SEED_BYTES } from './standard-constants.js'
-export { MLDSA65_PUBLIC_KEY_BYTES, MLDSA65_SIGNATURE_BYTES, MLDSA65_SEED_BYTES } from './standard-constants.js'
+export { MLDSA65_PUBLIC_KEY_BYTES, MLDSA65_SIGNATURE_BYTES, MLDSA65_SEED_BYTES, isCircle } from './standard-constants.js'
 
 /** Chronolog has one signature scheme; there is no algorithm negotiation or classical fallback. */
 export const SIGNING_ALGORITHM = 'ML-DSA-65' as const
@@ -36,19 +36,6 @@ export function isSigningPublicKeyHex(value: unknown): value is string {
 }
 export function isSignatureHex(value: unknown): value is string {
   return typeof value === 'string' && isLowerHexExact(value, SIGNATURE_HEX_LEN)
-}
-
-export const DOMAINS = {
-  transaction: 'chronolog/transaction-core/v1',
-  materializedLog: 'chronolog/materialized-log/v1',
-  publication: 'chronolog/publication/v1',
-  snapshotBundle: 'chronolog/snapshot-bundle/v6',
-} as const
-export type ProtocolDomain = (typeof DOMAINS)[keyof typeof DOMAINS]
-
-/** What a protocol signature covers: the domain name, a zero byte, the payload (not `@chronolog/canonical`'s length-prefixed hash framing). */
-export function signingDomainBytes(domain: ProtocolDomain, payload: Uint8Array): Uint8Array {
-  return concatBytes(utf8(domain), Uint8Array.of(0), payload)
 }
 
 /**
@@ -137,7 +124,10 @@ export async function signMLDSA65(privateKey: SigningPrivateKey, message: Uint8A
   assertPrivateKey(privateKey)
   const start = perfNow()
   try { return privateKey.sign(message) }
-  catch { throw new ProtocolError('INVALID_KEY', 'Unable to sign with ML-DSA-65 key') }
+  catch (error) {
+    throwHostFault(error)
+    throw new ProtocolError('INVALID_KEY', 'Unable to sign with ML-DSA-65 key')
+  }
   finally { countMLDSA65('sign', message, start) }
 }
 const perfNow: () => number = typeof globalThis.performance?.now === 'function' ? () => globalThis.performance.now() : () => Date.now()
@@ -187,22 +177,26 @@ function hedgedSign(seed: Uint8Array, message: Uint8Array): Uint8Array {
   }
 }
 function countExpansions(before: number): void {
-  const expanded = (mldsa65KeyExpansions() - before) >>> 0
+  const expanded = mldsa65KeyExpansions() - before
   if (expanded > 0) perfCount('mldsa65.keygen', expanded)
 }
-export function signMLDSA65Sync(seed: Uint8Array, message: Uint8Array): Uint8Array {
+/**
+ * `publicKey`, the seed's own: this device will meet the signature again (its vote inside a
+ * certificate, its statement in its own book), and `verifyMLDSA65Sync` then knows it as accepted.
+ */
+export function signMLDSA65Sync(seed: Uint8Array, message: Uint8Array, publicKey?: Uint8Array): Uint8Array {
   protocolInvariant(seed.length === MLDSA65_SEED_BYTES, 'INVALID_KEY', 'ML-DSA-65 private seed must contain 32 bytes')
   const start = perfNow()
-  try { return hedgedSign(seed, message) }
+  let signature: Uint8Array
+  try { signature = hedgedSign(seed, message) }
   finally { countMLDSA65('sign', message, start) }
+  if (publicKey !== undefined) remember(head(signature, 48), publicKey, message, signature, true)
+  return signature
 }
 export function mldsa65PublicKeyFromSeedSync(seed: Uint8Array): Uint8Array {
   protocolInvariant(seed.length === MLDSA65_SEED_BYTES, 'INVALID_KEY', 'ML-DSA-65 private seed must contain 32 bytes')
   perfCount('mldsa65.keygen')
   return mldsa65PublicKey(seed)
-}
-export async function signDomain(domain: ProtocolDomain, payload: Uint8Array, privateKey: SigningPrivateKey): Promise<Uint8Array> {
-  return signMLDSA65(privateKey, signingDomainBytes(domain, payload))
 }
 
 const VERIFY_MEMO_ENTRIES = 4096
@@ -294,7 +288,10 @@ export function acceptMLDSA65Receipts(list: readonly string[]): number {
   return count
 }
 
-/** The one deterministic signature acceptance rule used by every host, reducer and replica. */
+/**
+ * The one deterministic signature acceptance rule used by every host, reducer and replica. Throws `HostFaultError` if this device could not
+ * carry out the check. That is no answer: whoever records an outcome or refuses something for good lets it through (`throwHostFault`).
+ */
 export function verifyMLDSA65Sync(publicKey: Uint8Array, message: Uint8Array, signature: Uint8Array): boolean {
   if (publicKey.length !== MLDSA65_PUBLIC_KEY_BYTES || signature.length !== MLDSA65_SIGNATURE_BYTES) return false
   const at = head(signature, 48)
@@ -317,12 +314,9 @@ export function verifyMLDSA65Sync(publicKey: Uint8Array, message: Uint8Array, si
   }
   const start = perfNow()
   const before = mldsa65KeyExpansions()
-  const trapsBefore = mldsa65Traps()
   const ok = mldsa65Verify(publicKey, message, signature, signingContext)
   countExpansions(before)
   countMLDSA65('verify', message, start)
-  // A trap refuses (fail closed) but says nothing about the signature: not remembered
-  if (mldsa65Traps() !== trapsBefore) return false
   if (ok) receipts?.push(receiptOf(publicKey, message, signature))
   remember(at, publicKey, message, signature, ok)
   return ok
@@ -341,7 +335,4 @@ export function verifyMLDSA65MuSync(publicKey: Uint8Array, mu: Uint8Array, signa
 }
 export async function verifyMLDSA65(publicKey: Uint8Array, message: Uint8Array, signature: Uint8Array): Promise<boolean> {
   return verifyMLDSA65Sync(publicKey, message, signature)
-}
-export function verifyDomain(domain: ProtocolDomain, payload: Uint8Array, signature: Uint8Array, publicKey: Uint8Array): boolean {
-  return verifyMLDSA65Sync(publicKey, signingDomainBytes(domain, payload), signature)
 }

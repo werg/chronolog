@@ -1,5 +1,5 @@
 import { protocolMismatch } from '@chronolog/protocol'
-import { decodeLogWire, encodeLogWire } from './log-wire.js'
+import { decodeLogValue, encodeLogValue } from './log-wire.js'
 import type { DomainLogGenesis } from './log-session-types.js'
 
 /** Where a log service keeps each record in its `BytesStore`. */
@@ -34,18 +34,38 @@ export const LogStoreKeys = {
   latestView: (logId: string, viewName: string) => `log/${logId}/xvl/${seg(viewName)}`,
   nonce: (key: string) => `nonce/${seg(key)}`,
   nonceExpiry: (staleAt: number, key: string) => `nonce-expiry/${pad(staleAt)}/${seg(key)}`,
-  rootHolder: (root: string, logId: string) => `retain/root/${root}/${logId}`,
-  rootHolders: (root: string) => `retain/root/${root}/`,
-  logRoot: (logId: string, root: string) => `retain/log/${logId}/${root}`,
-  logRoots: (logId: string) => `retain/log/${logId}/`,
-  /** Public content a participant put for the log (`putContent`): served to anyone who reads it. */
-  content: (logId: string, hash: string) => `log/${logId}/c/${hash}`,
-  /** A content root whose every node the log holds (checked once, when a fact first declares it). */
-  contentComplete: (logId: string, root: string) => `log/${logId}/cc/${root}`,
+  /** A public content node a log holds (`ContentMark`): served to anyone who reads the log. By node first, so the logs holding one stand together. */
+  content: (logId: string, hash: string) => `content/${hash}/${logId}`,
+  contentHolders: (hash: string) => `content/${hash}/`,
+  /** The content roots an entry or a checkpoint names, by who names them (`contentNamer`). */
+  contentNames: (logId: string, namer: string) => `log/${logId}/n/${namer}`,
+  /** Content nodes of the log whose bytes a read found missing, until a device sends them again. */
+  lostContent: (logId: string) => `log/${logId}/lost`,
+  /** Nodes put ahead of the root that takes them in, by when: what is still loose a day later goes (`sweepContent`). */
+  looseContent: (atMs: number, logId: string, hash: string) => `loose/${pad(atMs)}/${logId}/${hash}`,
+  /** A log's exported views (their trees and values), apart from its content: nobody fetches them by hash. */
+  viewNodes: (logId: string) => `log/${logId}/x/`,
   /** A log being restored from a replica's history (`beginRestore`), until `completeRestore`. */
   restoring: (logId: string) => `log/${logId}/restoring`,
   seq: 'service/seq',
 } as const
+
+/** Who names content: the genesis, an entry, a checkpoint for its bundle, and the state a domain's current checkpoint holds. */
+export const contentNamer = {
+  genesis: 'g',
+  entry: (factId: string) => `e/${factId}`,
+  state: (domain: string) => `s/${seg(domain)}`,
+  checkpoints: (domain: string) => `cp/${seg(domain)}/`,
+  checkpoint: (domain: string, throughMs: number) => `cp/${seg(domain)}/${pad(throughMs)}`,
+} as const
+
+/** What a log has of a content node. `LEAF` and `WHOLE`: everything under it too; a leaf links nothing. */
+export const ContentState = { NONE: 0, NODE: 1, WHOLE: 2, LEAF: 3 } as const
+/**
+ * A log's record of a content node: its `ContentState`; how many entries, checkpoints and whole nodes
+ * of the log name it; and 1 if it was put as a root that no entry has named yet, which keeps it.
+ */
+export type ContentMark = readonly [state: number, uses: number, kept: 0 | 1]
 
 /** What stands first of a log in a store: the number of the build that wrote it (`CHRONOLOG_PROTOCOL`), beside its genesis. */
 export interface StoredGenesis {
@@ -61,13 +81,9 @@ export function ofThisBuild<T extends { readonly protocol: number }>(record: T |
   return record
 }
 
-const textEncoder = new TextEncoder()
+export const encodeRecord = encodeLogValue
 
-const textDecoder = new TextDecoder()
-
-export const encodeRecord = (value: unknown): Uint8Array => textEncoder.encode(encodeLogWire(value))
-
-export const decodeRecord = <T>(bytes: Uint8Array): T => decodeLogWire(textDecoder.decode(bytes)) as T
+export const decodeRecord = <T>(bytes: Uint8Array): T => decodeLogValue(bytes) as T
 
 /** Which state of the authority is stored; its registers are there row by row (`LogStoreKeys.authorityRow`). */
 export interface StoredAuthority {

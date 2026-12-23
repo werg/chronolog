@@ -1,6 +1,7 @@
 import { QuickJsSandbox, seedStandardModules } from '@chronolog/materializer'
 import { casRef, ContentAddressedStore, contentListNodes, encodeGitCommitPayload, MemoryBytesStore, sha1Hex } from '@chronolog/records'
 import { describe, expect, it } from 'vitest'
+import { stateRootOf } from './domain-tree.js'
 import { LogApplicationSession } from './log-application.js'
 import { computeIntentId, encodeEnvelopeOuterPayload, signFact, verifyEnvelopeOuter, type UnsignedFact } from '@chronolog/kernel'
 import { signMLDSA65Sync } from '@chronolog/protocol/primitives'
@@ -60,7 +61,7 @@ async function privatePage(bind: (setup: LogSession, cas: ContentAddressedStore)
     try {
       expect(reader.status.interruptedFolds).toEqual([])
       expect(writer.status.interruptedFolds).toEqual([])
-      expect(reader.session.getEngine('app').computeStateRoot()).toBe(writer.session.getEngine('app').computeStateRoot())
+      expect(stateRootOf(reader.session.getEngine('app'))).toBe(stateRootOf(writer.session.getEngine('app')))
       return await reader.query<unknown>('t', query)
     } finally {
       await reader.close()

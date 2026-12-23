@@ -1,0 +1,156 @@
+/**
+ * A state in parts of a few KB (rust/core/tree/src/nodes.rs), for a store that keeps each by itself. A state is opened from its root alone, and only the
+ * parts that somebody looks into are loaded. After a change only the new parts are written. No root depends on where the parts are cut.
+ */
+import type { Edit } from './changes.js'
+import type { NotShown, TreeModule } from './module.js'
+import { Bytes, decodeValue, type Path } from './value.js'
+import { type PlaceKey, putEdits, type TreeExports } from './exports.js'
+
+/** Where a part that is needed is found: what link `at` of the part `node` names. The root's own part is named by nobody. */
+export interface PartPlace { readonly node: Uint8Array; readonly at: number }
+
+/** What a new part names, by its digest, and where that is found: a part made with it by its number, one that link `at` of a known part names, or else the
+ * top part of a state of its own. */
+export type PartLink = { readonly digest: Uint8Array } & ({ readonly made: number } | PartPlace | { readonly own: true })
+
+/** A new part. Parts come with the ones they name first, and the root's own last. */
+export interface NewPart {
+  readonly digest: Uint8Array
+  readonly bytes: Uint8Array
+  readonly links: readonly PartLink[]
+  /** 0 for the lowest, and rising. */
+  readonly level: number
+  /** Where in the outermost map it begins: the first 16 bits of the place. */
+  readonly near: number
+}
+
+/** What a place holds as a whole, or the parts to load before that can be said. */
+export type WholeAnswer = { readonly found: false } | { readonly found: 'value'; readonly value: unknown } | { readonly found: 'lacking'; readonly digests: readonly Uint8Array[] }
+
+/** A state in parts. Its number is only good with the `StateParts` that made it. */
+export interface PartsTree { readonly root: Uint8Array; readonly id: number }
+
+export class StateParts {
+  readonly #module: TreeModule<TreeExports>
+  #id: number
+
+  /** `keys`: those that a private state has had, by number, and which one to write with. */
+  constructor(module: TreeModule<TreeExports>, keys?: { readonly all: ReadonlyMap<number, PlaceKey>; readonly write: number }) {
+    this.#module = module
+    const args = new Bytes()
+    if (keys !== undefined) {
+      args.u32(keys.write)
+      for (const [number, key] of keys.all) args.u32(number).put(key.secret).put(key.inside)
+    }
+    this.#id = module.call(args, (e, size) => e.nodes_new(size)) as number
+  }
+
+  get #at(): number {
+    if (this.#id < 0) throw new Error('STATE_TREE_RELEASED: these parts were given back')
+    return this.#id
+  }
+  #tree(id: number | NotShown): PartsTree | NotShown {
+    if (typeof id !== 'number') return id
+    this.#module.run(e => { e.digest(id) })
+    return { id, root: this.#module.output() }
+  }
+
+  /** The state with this root, of which nothing is loaded. */
+  open(root: Uint8Array): PartsTree {
+    const at = this.#at
+    return this.#tree(this.#module.call(new Bytes().put(root), (e, size) => e.nodes_open(at, size))) as PartsTree
+  }
+
+  /** The state with this value. */
+  of(value: unknown): PartsTree {
+    const at = this.#at, args = new Bytes()
+    args.value(value)
+    return this.#tree(this.#module.call(args, (e, size) => e.nodes_build(at, size))) as PartsTree
+  }
+
+  /** The state after `edits`, all at once, or a part that it takes to make them. */
+  with(tree: PartsTree, edits: readonly Edit[]): PartsTree | NotShown {
+    const at = this.#at
+    return this.#tree(this.#module.call(putEdits(new Bytes(), edits), (e, size) => e.nodes_edit(at, tree.id, size)))
+  }
+
+  /** All that stands at `path`. What it lacks comes in one answer as far as it can be told, so it is loaded side by side. */
+  whole(tree: PartsTree, path: Path): WholeAnswer { return this.#look(path, (e, at, size) => e.nodes_whole(at, tree.id, size)) }
+
+  /** The digest of what stands at `path`, loaded or not, or null; or a part on the way there that is not loaded. */
+  digest(tree: PartsTree, path: Path): Uint8Array | null | NotShown {
+    const kind = this.#module.call(new Bytes().path(path), (e, size) => e.nodes_digest(tree.id, size))
+    return typeof kind !== 'number' ? kind : kind === 0 ? null : this.#module.output()
+  }
+
+  /** The keys of the map at `path` as a list in no order that means anything, without what stands under them. Otherwise like `whole`. */
+  keys(tree: PartsTree, path: Path): WholeAnswer { return this.#look(path, (e, at, size) => e.nodes_keys(at, tree.id, size)) }
+
+  #look(path: Path, look: (exports: TreeExports, at: number, size: number) => number): WholeAnswer {
+    const at = this.#at
+    const kind = this.#module.call(new Bytes().path(path), (e, size) => look(e, at, size)) as number
+    if (kind === 0) return { found: false }
+    const out = this.#module.output()
+    if (kind === 1) return { found: 'value', value: decodeValue(out) }
+    return { found: 'lacking', digests: Array.from({ length: out.length / 32 }, (_, i) => out.slice(32 * i, 32 * (i + 1))) }
+  }
+
+  /** Where the part with this digest is found, or null for the top one. */
+  placeOf(digest: Uint8Array): PartPlace | null {
+    const at = this.#at
+    if (this.#module.call(new Bytes().put(digest), (e, size) => e.nodes_place(at, size)) === 0) return null
+    const out = this.#module.output()
+    return { node: out.slice(0, 32), at: new DataView(out.buffer, out.byteOffset).getUint32(32, true) }
+  }
+
+  /** Takes a part that was asked for. Throws a `WitnessError` if these are not its bytes, and then waits for the right ones. */
+  load(digest: Uint8Array, bytes: Uint8Array): void {
+    const at = this.#at
+    this.#module.call(new Bytes().put(digest).put(bytes), (e, size) => e.nodes_load(at, size))
+  }
+
+  /** The parts of `tree` that nobody has yet: those not given since `begin`, and not part of the state it began with. */
+  write(tree: PartsTree): readonly NewPart[] | NotShown {
+    const at = this.#at
+    const count = this.#module.result(e => e.nodes_write(at, tree.id))
+    return typeof count === 'number' ? readParts(this.#module.output(), count) : count
+  }
+
+  /** From here on all parts of `tree` are kept somewhere, and of the others that were made here nobody has to have kept any. */
+  begin(tree: PartsTree | null): NotShown | null {
+    const at = this.#at
+    const done = this.#module.result(e => e.nodes_begin(at, tree?.id ?? -1))
+    return typeof done === 'number' ? null : done
+  }
+
+  /** Gives a state back that nobody needs any more. */
+  release(tree: PartsTree): void {
+    const at = this.#at
+    if (!this.#module.lost) this.#module.run(e => { e.nodes_release(at, tree.id) })
+  }
+
+  /** Gives all of it back. The states made with it have to be given back before. */
+  close(): void {
+    const at = this.#at
+    if (!this.#module.lost) this.#module.run(e => { e.nodes_free(at) })
+    this.#id = -1
+  }
+}
+
+function readParts(out: Uint8Array, count: number): NewPart[] {
+  const view = new DataView(out.buffer, out.byteOffset, out.length)
+  let at = 0
+  const take = (size: number): Uint8Array => out.slice(at, at += size)
+  const u32 = (): number => { at += 4; return view.getUint32(at - 4, true) }
+  return Array.from({ length: count }, () => {
+    const digest = take(32), level = out[at++]!, near = view.getUint16(at, true)
+    at += 2
+    const names = u32(), size = u32()
+    const links = Array.from({ length: names }, (): PartLink => {
+      const digest = take(32), kind = out[at++]
+      return kind === 0 ? { digest, made: u32() } : kind === 1 ? { digest, node: take(32), at: u32() } : { digest, own: true }
+    })
+    return { digest, bytes: take(size), links, level, near }
+  })
+}
