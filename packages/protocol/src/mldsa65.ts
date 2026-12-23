@@ -15,7 +15,7 @@ import { MLDSA65_WASM_BASE64 } from './mldsa65-wasm.js'
 import { MLDSA65_PUBLIC_KEY_BYTES, MLDSA65_SEED_BYTES, MLDSA65_SIGNATURE_BYTES } from './standard-constants.js'
 
 // IO region layout: rust/mldsa-wasm/src/lib.rs
-const PUB = 0, SIG = 2048, CTX = 5376, SEED = 5632, RND = 5664, MU = 5696, OUT = 5760
+const PUB = 0, SIG = 2048, CTX = 5376, SEED = 5632, RND = 5664, OUT = 5760
 const CHUNK_BYTES = 65536
 
 interface MLDSA65Exports {
@@ -28,7 +28,6 @@ interface MLDSA65Exports {
   sign_end(): number
   verify_begin(contextLength: number): number
   verify_end(): number
-  verify_mu(): number
   forget_signer(): void
   forget(): void
   key_expansions(): number
@@ -192,18 +191,6 @@ export function mldsa65Verify(publicKey: Uint8Array, message: Uint8Array, signat
     absorbMessage(m, message)
     memory(m).set(signature, m.io + SIG)
     return m.exports.verify_end() === 1
-  })
-}
-
-/** FIPS 204 ML-DSA.Verify with an externally computed 64-byte µ. Throws like `mldsa65Verify`. */
-export function mldsa65VerifyMu(publicKey: Uint8Array, mu: Uint8Array, signature: Uint8Array): boolean {
-  if (publicKey.length !== MLDSA65_PUBLIC_KEY_BYTES || signature.length !== MLDSA65_SIGNATURE_BYTES || mu.length !== 64) return false
-  return check(m => {
-    const mem = memory(m)
-    mem.set(publicKey, m.io + PUB)
-    mem.set(mu, m.io + MU)
-    mem.set(signature, m.io + SIG)
-    return m.exports.verify_mu() === 1
   })
 }
 

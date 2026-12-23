@@ -140,10 +140,10 @@ export interface ForkBase {
 export type LogChangeSource = 'local' | 'store'
 
 export interface DomainLogGenesis {
-  readonly v: 2
-  /** Hash of every other genesis field (`computeGenesisLogId`): the log id commits to them all. */
+  /** Over the parts all the others are (`genesisLogId`). */
   readonly logId: string
-  readonly nonce: string
+  /** 32 random bytes (hex) that the parts' salts are made of: whoever is shown one part learns nothing of the others. */
+  readonly seed: string
   readonly creatorPublicKeyHex: string
   readonly createdAtMs: number
   /** The authority rule set the log starts under (a CAS ref: `STANDARD_AUTHORITY_RULES_REF`). */
@@ -159,7 +159,7 @@ export interface DomainLogGenesis {
   readonly signers: GenesisSigners
   /** What makes the authority domain final (`authorityRecordOf`). */
   readonly authorityFinality: AnchorBinding
-  /** The application domains' initial records (the authority domain's is `authorityRecordOf`). */
+  /** The application domains' initial records, by name (the authority domain's is `authorityRecordOf`). Exactly one is the default. */
   readonly domains: readonly DomainRecord[]
   /** The domain whose readers get the log's live signals, sealed under its key group when it has one. */
   readonly signals: string
@@ -767,7 +767,7 @@ export interface LogSessionOptions {
        */
       readonly attest?: boolean | 'deferred' | 'own'
       /**
-       * Chronolog's pinned receipt verifier (`assets/sequence-verifier.wasm`, refused
+       * Chronolog's pinned receipt verifier (`assets/receipt-verifier.wasm`, refused
        * unless it hashes to the pinned digest) and the jet images this replica trusts. With it, a
        * `wasi-proc-v3` derivation can verify a process proof in-process (`chronolog_proc.zk_verify`,
        * a fixed charge: `zk verify` in a shell); without it such a run faults and this replica

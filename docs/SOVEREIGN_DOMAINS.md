@@ -462,8 +462,8 @@ Two registries live in the authority domain as `registry_entry` facts: `name -> 
   (`QUICKJS_INTERPRETER_REF`, the ref of `DEFAULT_RUNTIME_MANIFEST.js`, profile
   `reducer-sandbox/v1`). A binding pinned to any other ref has its writes and reads refused as
   `vm:module_rejected`, on every replica of this build.
-- **Proof-verifier registry.** Pinned proof verifiers by profile. The pinned sequence verifier
-  (`SEQUENCE_VERIFIER_CAS_REF`) is the first entry, and the Lean/nanoda checker is another.
+- **Proof-verifier registry.** Pinned proof verifiers by profile. The pinned receipt verifier
+  (`RECEIPT_VERIFIER_CAS_REF`) is the first entry, and the Lean/nanoda checker is another.
   Observations, finality verifiers (zk validity, fraud proofs) and the
   evidence framework call a verifier only through the registry.
 
@@ -472,7 +472,7 @@ The registries are keyed by name, and each entry keeps its kind (`interpreter`, 
 the standard entries (`STANDARD_REGISTRY` in `program-registry.ts`), at the genesis position and in
 the committed registers like any other entry:
 - `anchor-quorum` (finality);
-- `risc0-sequence` (proof, `SEQUENCE_VERIFIER_CAS_REF`);
+- `risc0` (proof, `RECEIPT_VERIFIER_CAS_REF`);
 - `lean-kernel` (proof, the nanoda checker's `NANODA_VERIFIER_REF`);
 - `quickjs` (interpreter, `QUICKJS_INTERPRETER_REF`).
 
@@ -710,7 +710,7 @@ come from the authority domain's final cut:
   Carol replays the authority facts, checks each binding, runs the pinned verifiers from `start`, and
   requires a cut at least `cut` with the same accepted and refused sets. One codec and
   `verifyFinalityCertificate(cert, cas)` live in `packages/peer-session/src/finality-certificate.ts`.
-  Replay observations (docs/VERIFIABLE_SHARING.md, Tier R) carry this certificate to say "complete
+  Page observations (docs/PAGE_OBSERVATIONS.md) carry this certificate to say "complete
   through cut".
 - **Checkpoints (`chronolog-checkpoint/v4`).** In addition to the state, the header records:
   - the decision record at the checkpoint: the cut or height, plus segment refs and verifier state

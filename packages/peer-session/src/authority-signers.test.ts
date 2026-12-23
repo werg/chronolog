@@ -52,7 +52,7 @@ describe('who signs for a log', () => {
     expect(await lists({})).toEqual({ roots: [1, { [o]: 1 }], closings: [1, { [o]: 1 }], list: [1, { [o]: 1 }] })
     expect(await lists({ finality: sharedPolicy(a.publicKeyHex) })).toEqual({ roots: [1, { [o]: 1 }], closings: [2, { [o]: 2, [x]: 1 }], list: [1, { [o]: 1 }] })
     const committee = committeePolicy([a.publicKeyHex, { key: b.publicKeyHex, weight: 3 }], 'majority')
-    expect(await lists({ finality: notaryPolicy(a.publicKeyHex), domains: [{ domain: 'app', topics: ['app'] }, { domain: 'votes', topics: ['votes'], finality: committee }, { domain: 'draft', topics: ['draft'], finality: 'none' }], signals: 'app' }))
+    expect(await lists({ finality: notaryPolicy(a.publicKeyHex), domains: [{ domain: 'app', topics: ['app'], isDefaultDomain: true }, { domain: 'votes', topics: ['votes'], finality: committee }, { domain: 'draft', topics: ['draft'], finality: 'none' }], signals: 'app' }))
       .toEqual({ roots: [1, { [o]: 1 }], closings: [1, { [x]: 1 }], list: [1, { [o]: 1 }], 'closings:votes': [3, { [x]: 1, [y]: 3 }] })
     // Also where nobody closes anything
     expect(await lists({ finality: 'none' })).toEqual({ roots: [1, { [o]: 1 }], list: [1, { [o]: 1 }] })

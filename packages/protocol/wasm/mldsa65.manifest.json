@@ -8,6 +8,6 @@
     "rust/mldsa-wasm/Cargo.toml",
     "rust/mldsa-wasm/src/lib.rs"
   ],
-  "sourceSha256": "0c5e13616c194e0d7e7b9376524911f32aaf1d9f2a73d46796cfbf7de63d3c80",
-  "wasmSha256": "8d90010691b26440566bbb198eeb30f0d693c2940f37a38a9bd5489c941bcaa5"
+  "sourceSha256": "77bc2173950d4a102cd8879c5ac6d3eae9751a5397885f4d2502b098cf16b97f",
+  "wasmSha256": "438920c1399d3727a3fbf54942552fe68e5df961c5cd937997722e2c1c631a5c"
 }

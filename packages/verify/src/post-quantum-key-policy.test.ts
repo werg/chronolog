@@ -5,7 +5,7 @@ import { KEY_BOX_SUITE_MLKEM, hpkeOpenBase, hpkeSealBase } from '@chronolog/cryp
 import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
 import { QuickJsSandbox } from '@chronolog/materializer'
 import {
-  LogService, LogSession, buildLogGenesis, computeGenesisLogId, createLog, createLogIdentity, createWrapKeyPair, importWrapPrivateKey, openGroupLockbox, sealGroupLockbox,
+  LogService, LogSession, buildLogGenesis, genesisLogId, createLog, createLogIdentity, createWrapKeyPair, importWrapPrivateKey, openGroupLockbox, sealGroupLockbox,
   type GroupLockbox,
 } from '@chronolog/peer-session'
 
@@ -91,7 +91,7 @@ describe('Post-quantum key policy — ciphertext integrity and mandatory ML-KEM-
     // A genesis built by hand around the check is refused by the service that would open it
     const built = buildLogGenesis({ creator: real, domains })
     const { logId: _logId, ...body } = { ...built.genesis, creatorPublicKeyHex: classical.publicKeyHex }
-    const forged = { ...body, logId: computeGenesisLogId(body) }
+    const forged = { ...body, logId: genesisLogId(body) }
     await expect(host.openLog({ genesis: forged })).rejects.toThrow('GENESIS_CREATOR_KEY_INVALID')
     // The nearest accepted case: a post-quantum creator creates and boots its log
     const genesis = await createLog(host, { creator: real, domains })

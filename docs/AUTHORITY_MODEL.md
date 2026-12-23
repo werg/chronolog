@@ -314,7 +314,7 @@ These stop naming roles in their own fields and become grants:
 | `guest_writes` (`who`, `topics`, `limits`) | `grant(@signed-in\|@anyone, <role>, topic:<t>)`. A key that has not joined and holds `write` only on topics is a guest: its write lands at once as a guest's (`tx.guest`, its credential's account) and joins nothing. `guest_limits` (rate limits per key, account and log) stays host-enforced intake data, not authority. Whether a visitor's write is a member's or a guest's is read from the grants (page or topics), never from whether the key joined before; either way its execution claims need `decide`. |
 | `derivation_deciders` | `decide` |
 | `delegate(alias, maxRole)` + view `{role}` | `delegate(alias, map: {sourceRole: localRole}, max: role)`. Imported entries become grants with the source's expiry, capped by dominance under `max`. Tendriller's team roster, Home people and agents all arrive this way. |
-| `quorum` with `approvers.roles`, `QUORUM_APPROVER_ROLES` | `quorum({gated: [caps], threshold, approvers: <subject>})`. An assertion whose required capability is in `gated` becomes a proposal. Giving or taking back a role, or an invitation to one, requires `admit` and every capability of the role. `approvers` is a group or `holders:<cap>`. Each account counts once. The default is `gated: ['govern']`, `approvers: 'holders:govern'`. |
+| `quorum` with `approvers.roles`, `QUORUM_APPROVER_ROLES` | `quorum({gated: [caps], threshold, approvers: <subject>})`. An assertion whose required capability is in `gated` becomes a proposal. `gated` may also name `@anyone`, `@signed-in`, organizations and `@invite` (below). Giving or taking back a role, or an invitation to one, requires `admit` and every capability of the role. `approvers` is a group or `holders:<cap>`. Each account counts once. The default is `gated: ['govern']`, `approvers: 'holders:govern'`. |
 | `guardians.role` | Deleted. A recovered device joins its account and gets the account's grants. A key-only principal's grants move to the recovered key with `recover`. |
 | keyring `accountId` (`keyring:<scope>`) | Becomes `keyringScope`. A keyring (`enrollKeyring(keyring, { scope, role? })`: keys derived from a passkey's secret or a recovery code, held for a later device) is a backup holder, not an account's device: `admit` names its scope (`recovery`, `invite:<id>`) instead of an account, as a label through which it holds nothing (`keyrings({ scope, accountId })` lists them; `revokeKeyring` takes one back). It is `reader` unless told otherwise; another role (an owner keyring) the enroller must be able to grant, through the quorum where the page has one. A key never is both a keyring and an account's device (`AUTHORITY_KEYRING_ACCOUNT`: no account binding, no sign-in), and keeps its scope until removed (`AUTHORITY_KEYRING_SCOPE`). Grants and group memberships name a scope's keyrings as `keyring:<scope>`. `keyring:` names no account: an `admit` under a `keyring:<scope>` account is refused (`AUTHORITY_KEYRING_ACCOUNT`), and `enrollKeyring` with an account label throws `KEYRING_SCOPE_REQUIRED`. No log carries the old form (ledger-cr starts a fresh storage revision), so nothing migrates it. |
 
@@ -365,6 +365,20 @@ device of the account the genesis names removes it, and so does the Home keyring
 the page approved for that account does. Other owners do not, and nobody else admits the key again. The account
 keeps its owner grant and is never banned. While the key is in, only it changes that grant; once it is out, the
 account's devices that hold `govern` do. A removed key neither opens nor drops a restore of the page.
+
+**What a quorum gates besides capabilities.** `gated` may also name people nobody lists: `@anyone`,
+`@signed-in`, one organization (`org:<kind>:<id>`), every one of them (`org:*`), and `@invite`, whoever
+takes an invitation. A fact that would give them more than they hold is then refused
+(`AUTHORITY_QUORUM_REQUIRED`) unless it is an approved proposal's. What counts is what they hold on
+each target before and after the fact, whatever it does: grant something, put a group into another, add a
+capability to a role, let inheritance through, move a topic to another domain, make a right last longer,
+or let people in without approval. So of two changes that open a page only together, each harmless
+alone, the later one needs the quorum. For `@invite` it is a new invitation, one for more people or a
+longer time, and whatever gives an open one's role more. Taking something away never needs the quorum.
+
+- Whoever signs in with an organization is signed in: what `@signed-in` gets, the organization gets.
+- While a page has a quorum, only a proposal changes or lifts it, whatever it gates. The proposal is
+  judged as its proposer's, so that person holds `govern` or the quorum gates it.
 
 **When only the quorum lets a device in**, `approvalByProposal()` says so, to the waiting device about itself
 and to approvers about any device:

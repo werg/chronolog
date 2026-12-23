@@ -246,7 +246,7 @@ describe('Workstream A: Quorum cuts, selective Prolly import, pending chunks, an
       logId: pageGenesis.logId,
       author: admin,
       authorTimeMs: clock + 1,
-      assertions: [{ relation: 'import', alias: 'release', sourceLogId: channelGenesis.logId, viewName: 'channel/dev', sourceGenesis: channelGenesis as never, cut: rogueCut }],
+      assertions: [{ relation: 'import', alias: 'release', sourceLogId: channelGenesis.logId, viewName: 'channel/dev', sourceGenesis: channelGenesis, cut: rogueCut }],
     }))
     expect(redirectRes.ok).toBe(false)
     if (!redirectRes.ok) expect(redirectRes.code).toBe('AUTHORITY_TRACK_PINNED')
@@ -257,7 +257,7 @@ describe('Workstream A: Quorum cuts, selective Prolly import, pending chunks, an
       logId: pageGenesis.logId,
       author: admin,
       authorTimeMs: clock + 2,
-      assertions: [{ relation: 'import', alias: 'release', sourceLogId: channelGenesis.logId, viewName: 'channel/production', sourceGenesis: channelGenesis as never, cut: singleCut }],
+      assertions: [{ relation: 'import', alias: 'release', sourceLogId: channelGenesis.logId, viewName: 'channel/production', sourceGenesis: channelGenesis, cut: singleCut }],
     }))
     expect(singleRes.ok).toBe(false)
     if (!singleRes.ok) expect(singleRes.code).toBe('AUTHORITY_MALFORMED')
@@ -271,7 +271,7 @@ describe('Workstream A: Quorum cuts, selective Prolly import, pending chunks, an
       logId: pageGenesis.logId,
       author: admin,
       authorTimeMs: clock + 3,
-      assertions: [{ relation: 'import', alias: 'release', sourceLogId: channelGenesis.logId, viewName: 'channel/production', sourceGenesis: channelGenesis as never, cut: cut1, proofs: incompleteBundle }],
+      assertions: [{ relation: 'import', alias: 'release', sourceLogId: channelGenesis.logId, viewName: 'channel/production', sourceGenesis: channelGenesis, cut: cut1, proofs: incompleteBundle }],
     }))
     expect(incRes.ok).toBe(false)
     if (!incRes.ok) expect(incRes.code).toBe('AUTHORITY_IMPORT_INCOMPLETE')
@@ -295,7 +295,7 @@ describe('Workstream A: Quorum cuts, selective Prolly import, pending chunks, an
         alias: 'release',
         sourceLogId: channelGenesis.logId,
         viewName: 'channel/production',
-        sourceGenesis: channelGenesis as never,
+        sourceGenesis: channelGenesis,
         cut: cut1,
         proofs: { ...chunk0Payload, chunk: { chunkIndex: 0, chunkCount: 2, chunkDigest: chunk0Digest, partial: true } },
       }],

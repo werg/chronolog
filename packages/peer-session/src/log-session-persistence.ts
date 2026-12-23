@@ -12,7 +12,8 @@ import { loadAfter, type LoadedSessionState, type LogSessionStore, type StoredCe
 import type { ContactTime, GivenUp } from './contact-clock.js'
 import type { SettledBatch } from './sequence-runtime.js'
 import type { DomainRecord, LogChangeSource, DomainLogGenesis, LogCheckpoint, PendingOutboxItem } from './log-session-types.js'
-import { assertGenesisV2, computeGenesisLogId } from './log-session-genesis.js'
+import { assertGenesis } from './log-session-genesis.js'
+import { isGenesisOf } from './genesis-parts.js'
 import { entryFactId } from './log-entries.js'
 import type { LogSession } from './log-session.js'
 import { readableFoldSnapshot, type LogFoldSnapshot, type OwnBase } from './log-session-fold-snapshot.js'
@@ -99,8 +100,8 @@ export async function restore(session: LogSessionPersistenceAccess): Promise<voi
   const loaded = await session.store?.load()
   if (loaded === undefined || loaded === null) return
   const { genesis } = loaded
-  assertGenesisV2(genesis)
-  if (genesis.logId !== session.logId || computeGenesisLogId(genesis) !== session.logId) throw new Error('SESSION_STORE_GENESIS_MISMATCH')
+  if (genesis.logId !== session.logId) throw new Error('SESSION_STORE_GENESIS_MISMATCH')
+  assertGenesis(genesis, session.logId)
   session.genesis = genesis
   for (const [key, programRef] of loaded.builds) session.ownBuilds.set(key, programRef)
   for (const k of loaded.groupKeys) {
@@ -216,7 +217,7 @@ export async function syncFromStore(session: LogSessionPersistenceAccess): Promi
   session.changeSource = 'store'
   try {
     session.genesis ??= loaded.genesis
-    if (session.genesis.logId !== session.logId || computeGenesisLogId(session.genesis) !== session.logId) throw new Error('SESSION_STORE_GENESIS_MISMATCH')
+    if (!isGenesisOf(session.genesis, session.logId)) throw new Error('SESSION_STORE_GENESIS_MISMATCH')
     const rows = [...loaded.domains.values()]
     // A sibling's settled batches are its own fold's record: this session settles its certificates itself
     session.restoreOrderChanges(loaded.contactTime, loaded.givenUp)

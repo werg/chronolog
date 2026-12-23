@@ -3,7 +3,7 @@
 > **Process proofs are off.** No runtime takes one until a new guest is pinned: the pinned guest,
 > and each jet of it, follows the rules of an earlier runtime. A host that passes one in gets
 > `WASI_PROCESS_PROOFS_OFF`, `chronolog_proc.zk_verify` answers -4, and a derivation is run instead,
-> or waited for. Page proofs are not affected. What follows describes the proofs themselves.
+> or waited for. What follows describes the proofs themselves.
 
 Status: implemented for the `posix/v1` profile of `wasi-proc-v3`: drive, pipes, child processes
 and recorded reads. See [What is not covered](#what-is-not-covered).
@@ -181,7 +181,7 @@ certificates, so a certificate is small and its blobs travel as CAS nodes:
   format: 'chronolog-wasi-process-proof/v2',
   proof: {
     profile: 'risc0-wasi/v1', engine: 'reference' | 'jet',
-    verifierRef: string,             // the pinned verifier (SEQUENCE_VERIFIER_CAS_REF)
+    verifierRef: string,             // the pinned verifier (RECEIPT_VERIFIER_CAS_REF)
     image: string,                   // RISC Zero image id (claim)
     receiptRef: string, journalRef: string,
     jet?: { format: 'chronolog-wasi-jet-build/v2', modules, maxMemoryBytes, translator, imageId },
@@ -198,7 +198,7 @@ form `{ certificate, blobs }` that `zk verify` reads. `chronolog-wasi-prover pro
 `receipt.bin`, `journal.json`, `output.json`, `reads.json` and `proof.json`;
 `tools/wasi-process-proof.ts certify` turns them into a certificate and a bundle.
 
-The receipt profile is the one every Chronolog receipt uses (`proofs/common`): one succinct
+The receipt profile (`proofs/wasi/verifier/src/profile.rs`): one succinct
 STARK under the pinned recursion root, Poseidon2 only, no fake, composite or Groth16 receipts.
 `verifyWasiProcessProof()` checks, in this order:
 1. the certificate format and pinned verifier reference;
@@ -230,13 +230,14 @@ executing replica runs it, and a claims-only replica waits.
 ## Verifier
 
 Process receipts verify with Chronolog's one receipt verifier, the import-free library the
-TypeScript runtime meters (`assets/sequence-verifier.wasm`, built by `tools/build-sequence-proof.mjs`,
-its metered form and digests pinned in `sequence-proof-artifact.ts`). It compiles in the WASI
-reference image (`proofs/wasi/verifier/src/image-id.rs`) beside the sequence and page-fact images,
-selects it by the `chronolog-wasi-process-run/v2` journal prefix in `chronolog_zk_verify`, and takes
-an explicitly named jet image in `chronolog_zk_verify_image` (WASI process journals only). A new
-reference image therefore needs `tools/build-wasi-process-proof.mjs` and then
-`tools/build-sequence-proof.mjs`.
+TypeScript runtime meters (`assets/receipt-verifier.wasm`, built from `proofs/wasi/verifier` by
+`tools/build-receipt-verifier.mjs`, its metered form and digests pinned in
+`receipt-verifier-artifact.ts`). Every log's registry names it as `risc0`. It takes only
+`chronolog-wasi-process-run/v2` journals. The reference image is compiled in
+(`proofs/wasi/verifier/src/image-id.rs`, `chronolog_zk_verify`), and `chronolog_zk_verify_image`
+takes an explicitly named jet image. `tools/build-wasi-process-proof.mjs` pins a new reference image
+and rebuilds the checker with it. `tools/test-receipt-verifier.mjs` checks the committed receipts
+with the same fuel in Node, Chromium and workerd.
 
 `proofs/wasi/verifier` builds the `zk` WASI command Chronolog OS installs as `/pkg/zk`.
 
@@ -253,7 +254,7 @@ about 70 M in all:
 
 Derivations get the verifier from `DerivationTable`'s `processProofs` (its `verifierWasm`),
 which a log session takes from `modules.derive.processProofs`; the embedder supplies the pinned
-bytes (`assets/sequence-verifier.wasm`). A reducer can then run `zk verify` on a proof file
+bytes (`assets/receipt-verifier.wasm`). A reducer can then run `zk verify` on a proof file
 in its drive, as a shell does. Every replica holding the verifier folds the same verdict; a
 replica without it stops the fold with a host fault before that fact
 (`log-zk-verify.test.ts`), so none folds a different one.

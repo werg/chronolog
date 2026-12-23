@@ -10,7 +10,7 @@ import {
   LogService,
   LogSession,
   admitPrincipal,
-  computeGenesisLogId,
+  genesisLogId,
   createLog,
   createLogIdentity,
   familyRootOf,
@@ -321,7 +321,7 @@ describe('a copy and the base facts its genesis names', () => {
       const at = fact!.authorTime!
       await expect(createLog(host, { creator: owner, domains: DOMAINS, createdAtMs: at, origin: childGenesis.origin! })).rejects.toThrow('FORK_BASE_AFTER_GENESIS')
       const { logId: _id, ...body } = { ...childGenesis, createdAtMs: at }
-      const dated = { ...body, logId: computeGenesisLogId(body) }
+      const dated = { ...body, logId: genesisLogId(body) }
       await expect(host.openLog({ genesis: dated })).rejects.toThrow('FORK_BASE_AFTER_GENESIS')
       const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
       await expect(LogSession.open({ logId: dated.logId, genesis: dated, identity: owner, host, domains: dated.domains, modules: { cas, sandbox: new QuickJsSandbox() } })).rejects.toThrow('FORK_BASE_AFTER_GENESIS')

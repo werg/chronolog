@@ -16,6 +16,7 @@ import { decodeKernelCbor, decodeSignedFact, encodeKernelCbor, encodeSignedFact 
 import { BYTES_STORE_CONDITIONAL_BATCH_LIMIT, deleteBytesMany, readBytesMany, writeBytesMany, type BytesStore, type BytesStoreEntry } from '@chronolog/records'
 import { bytesToHex, principalOf, sha256Sync, type PrincipalId } from '@chronolog/canonical'
 import { CHRONOLOG_PROTOCOL } from '@chronolog/protocol'
+import { genesisBytes } from './genesis-parts.js'
 
 const seg = (s: string): string => encodeURIComponent(s)
 const pad = (n: number): string => String(n).padStart(15, '0')
@@ -261,7 +262,7 @@ export class LogSessionStore {
   putGenesis(genesis: DomainLogGenesis): void {
     const key = this.#prefix + 'g'
     this.#write(async () => {
-      if (await this.#store.get(key) === null) await this.#store.put(key, encodeKernelCbor({ protocol: CHRONOLOG_PROTOCOL, genesis } satisfies StoredGenesis))
+      if (await this.#store.get(key) === null) await this.#store.put(key, encodeKernelCbor({ protocol: CHRONOLOG_PROTOCOL, genesis: genesisBytes(genesis) } satisfies StoredGenesis))
     })
   }
 
@@ -627,10 +628,10 @@ export class LogSessionStore {
   async load(after?: (domain: string) => LoadAfter | undefined): Promise<LoadedSessionState | null> {
     await this.flush()
     if (!this.#closed) await this.#run(() => this.#finishMove())
-    const genesisBytes = await this.#store.get(this.#prefix + 'g')
-    if (genesisBytes === null) return null
+    const stored = await this.#store.get(this.#prefix + 'g')
+    if (stored === null) return null
     // Before anything else is read: the rest of another build's store may not even decode here
-    const { genesis } = ofThisBuild(decodeKernelCbor(genesisBytes) as StoredGenesis)!
+    const { genesis } = ofThisBuild(decodeKernelCbor(stored) as StoredGenesis)!
     const voidEntries = new Map<string, string[]>()
     const givenUp: GivenUp[] = []
     let contactTime: ContactTime | null = null

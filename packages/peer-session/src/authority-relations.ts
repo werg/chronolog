@@ -14,10 +14,11 @@ import type { AudienceQuestion } from './authority-seats.js'
 import {
   canonicalChanges, canonicalDelegation, canonicalOrgGroups, delegationGrantKey, grantOf, isBindConfig, isKeyringScope, isProposable, isStringRecord, parseBranchPolicy, policyByIds, parseDelegation, parseGuestLimits, parseHistoryRetention, parseQuorum, MAX_BIND_TOPICS, MAX_DELEGATION_GRANTS, validDisplayName, validOrgGroups, validSeal,
 } from './authority-values.js'
-import type { AuthorityAssertion, AuthorityHookBody, BranchPolicy, DelegationRegister, DelegationViewChanges, GuestLimits, HistoryRetention, JoinAttestation, LogGuardian, LogGuardiansConfig, QuorumConfig, ReleaseFile, SealableAction, SealedRecoveryShare, SourceGenesis } from './datalog-authority.js'
+import type { AuthorityAssertion, AuthorityHookBody, BranchPolicy, DelegationRegister, DelegationViewChanges, GuestLimits, HistoryRetention, JoinAttestation, LogGuardian, LogGuardiansConfig, QuorumConfig, ReleaseFile, SealableAction, SealedRecoveryShare } from './datalog-authority.js'
+import { genesisBytes, readGenesis } from './genesis-parts.js'
 import { domainPrivacyProblem, usesProblem, verifierBindingProblem } from './domain-records.js'
 import type { ExportedViewCut, ExportedViewCutObservationAuth, ExportedViewCutQuorumAuth, KeyedSignature, QuorumRotationCert } from './log-signatures.js'
-import type { DomainPrivacy, VerifierBinding } from './log-session-types.js'
+import type { DomainLogGenesis, DomainPrivacy, VerifierBinding } from './log-session-types.js'
 import { DEFAULT_INTERPRETER, REGISTRY_NAME } from './program-registry.js'
 import { canonicalTrackRule, decodeImportProofBundleCbor, encodeImportProofBundleCbor, parseTrackRule, validTrackId, type ReleaseEvidence, type TrackRule } from './release-track.js'
 
@@ -283,7 +284,7 @@ const TABLE: { readonly [R in Relation]: Kind<Omit<Of<R>, 'relation'>> } = {
     circle: must('circle', matching(isCircle)), keepers: must('keepers', inCircle), members: must('members', inCircle), gone: must('gone', inCircle),
   }, ({ keepers, members, gone }) => { const all = [...keepers, ...members, ...gone]; return all.length > 0 && new Set(all).size === all.length }),
   import: record({
-    alias: must('alias', name), sourceLogId: must('log', hash), viewName: must('view', name), sourceGenesis: may('genesis', of(isObject<SourceGenesis>)), cut: must('cut', viewCut),
+    alias: must('alias', name), sourceLogId: must('log', hash), viewName: must('view', name), sourceGenesis: may('genesis', own<DomainLogGenesis>(genesisBytes, v => (v instanceof Uint8Array ? readGenesis(v) : null))), cut: must('cut', viewCut),
     grants: may('grants', listChanges), proofs: may('proofs', own(encodeImportProofBundleCbor, decodeImportProofBundleCbor)),
   }),
   track: record({ id: must('id', of(validTrackId)), rule: orNull('rule', own<TrackRule>(canonicalTrackRule, parseTrackRule)) }),

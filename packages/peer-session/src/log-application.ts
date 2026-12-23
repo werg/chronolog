@@ -45,7 +45,7 @@ import { MAX_WITHDRAW_FACTS } from './authority-relations.js'
 import { answerWith, askedFor, changeSigners, letIn, signersWaiting, signsHere, type SignersAnswer, type SignersDesk, type SignersWaiting, type WhoSigns } from './signer-steps.js'
 import { factsNamedIn, AUTHORITY_DOMAIN, DEFAULT_HISTORY_RETENTION, historyRetentionOf, epochReaderExpired, guestLimitsOf, guestMaySignal, opensWrites, type GuestLimits, type HistoryRetention, admitAs, admitKeyringAs, isKeyringScope, deviceSubjectOf, pageOpensTo, pageRoleOf, displayNameKey, validDisplayName, recoveryShareCount, groupAdmits, inviteAccountDigest, inviteIdOf, isProposable, oldestFirst, proposalEndorsements, proposalIdOf, quorumApproverAccounts, quorumThreshold, signInviteRedeem, type DelegationGrant, type DelegationRegister, type DelegationViewChanges, type GrantRegister, type GroupMemberRegister, type QuorumConfig, type ProposalRegister, type BranchPolicy, type AdmissionMode, type ApprovalScope, type AuthorityAssertion, type InviteRegister, type JoinAttestation, type JoinRequest, type ReleaseFile, type ReleaseRegister, quorumApproves, approvalByProposal, cameInThrough, capable, type ApprovalByProposal, type KeyringOwner, type RemovedKeyring, type ReturnRegister, type GroupEpochRegister } from './datalog-authority.js'
 import type { FirstQuery } from './log-session-checkpoint-format.js'
-import { authorityGenesisOf, familyTarget } from './log-session-genesis.js'
+import { authorityGenesisOf, defaultDomainOf, familyTarget } from './log-session-genesis.js'
 import { circleId, inCircle, isSealedCell, type LogCircle, type SealedCell } from './circles.js'
 import { openCell, sealCell } from './sealed-cell.js'
 import { requestIdOf } from './log-session-derivations.js'
@@ -1305,8 +1305,7 @@ export class LogApplicationSession {
       const target = (domain !== undefined && domain.length > 0
         ? options.genesis.domains.find(d => d.domain === domain)
         : undefined)
-        ?? options.genesis.domains.find(d => d.isDefaultDomain)
-        ?? options.genesis.domains[0]
+        ?? defaultDomainOf(options.genesis)
       return domainLabel(target) === 'public' ? 'public' : 'private'
     }
     this.content = {
@@ -2577,7 +2576,7 @@ export class LogApplicationSession {
   }
 
   #defaultDomain(): string {
-    return (this.genesis.domains.find(d => d.isDefaultDomain) ?? this.genesis.domains[0]!).domain
+    return defaultDomainOf(this.genesis).domain
   }
 
   /**
@@ -3701,11 +3700,10 @@ export class LogApplicationSession {
    */
   async bindTopic(params: Omit<Parameters<LogSession['bindTopic']>[0], 'domain'> & { readonly domain?: string }): Promise<void> {
     const domains = this.genesis.domains
-    // A new topic goes to the log's default domain (else its only one) unless the caller names one
+    // A new topic goes to the log's default domain unless the caller names one
     const names = typeof params.topic === 'string' ? [params.topic] : params.topic
     const domain = params.domain ?? names.map(t => this.session.domainOfTopic(t)).find(d => d !== undefined)
-      ?? domains.find(d => d.isDefaultDomain)?.domain ?? (domains.length === 1 ? domains[0]!.domain : undefined)
-    if (domain === undefined) throw Object.assign(new Error(`BIND_DOMAIN_REQUIRED:${names.join(',')}`), { code: 'BIND_DOMAIN_REQUIRED' })
+      ?? defaultDomainOf(this.genesis).domain
     if (!domains.some(d => d.domain === domain)) throw Object.assign(new Error(`BIND_DOMAIN_UNKNOWN:${domain}`), { code: 'BIND_DOMAIN_UNKNOWN' })
     const res = await this.session.bindTopic({ ...params, domain })
     if (!res.ok) throw Object.assign(new Error(`${res.code}: ${'reason' in res ? String(res.reason) : ''}`), { code: res.code })
@@ -6112,7 +6110,7 @@ export class LogApplicationSession {
   async branch(options: LogBranchOptions = {}): Promise<LogBranch> {
     assertKnownOptions(options, LOG_BRANCH_OPTIONS, 'LogApplicationSession.branch')
     if (this.#closed) throw new Error('SESSION_CLOSED')
-    const domain = options.domain ?? this.genesis.domains.find(d => d.isDefaultDomain)?.domain ?? this.genesis.domains[0]!.domain
+    const domain = options.domain ?? defaultDomainOf(this.genesis).domain
     // A branch from a past moment starts from that moment and stays there: following the log
     // would rebase it onto now
     if (options.at !== undefined && options.follow === true) throw new SessionError('BRANCH_AT_FOLLOW_UNSUPPORTED')
@@ -6199,7 +6197,7 @@ export class LogApplicationSession {
   /** Join an existing shared branch created by `app.branch({ shared: true })`. */
   async joinBranch(genesis: DomainLogGenesis, options: { readonly domain?: string } = {}): Promise<LogBranch> {
     if (this.#closed) throw new Error('SESSION_CLOSED')
-    const domain = options.domain ?? genesis.domains.find(d => d.isDefaultDomain)?.domain ?? genesis.domains[0]!.domain
+    const domain = options.domain ?? defaultDomainOf(genesis).domain
     const { sandbox: _parentSandbox, ...childOpts } = this.#openOptions
     const child = await LogApplicationSession.open({
       ...childOpts,

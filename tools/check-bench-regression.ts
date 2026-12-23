@@ -61,7 +61,7 @@ import {
   replayAuthority,
   delegationViewEntries,
 } from '@chronolog/peer-session'
-import type { AuthorityAssertion, AuthorityGenesis, DelegationGrant, SourceGenesis } from '@chronolog/peer-session'
+import type { AuthorityAssertion, AuthorityGenesis, DelegationGrant } from '@chronolog/peer-session'
 import {
   buildProllyTree,
   diffProllyTreeHashes,
@@ -387,7 +387,7 @@ async function measureDelegationImport(size: number): Promise<{
         logId, author: owner, authorTimeMs: t,
         assertions: [{
           relation: 'import', alias: 'home', sourceLogId: home.logId, viewName: 'delegation',
-          ...(held === undefined && i === 0 ? { sourceGenesis: home as unknown as SourceGenesis } : {}),
+          ...(held === undefined && i === 0 ? { sourceGenesis: home } : {}),
           cut: cut.cut, grants,
         }],
       })

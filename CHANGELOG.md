@@ -21,6 +21,10 @@ upgrading **On-Log** pinned standard modules / deterministic-core versions.
   - A verdict and a connection's state have no `evidence` and no `finality` any more. A release observation is always `release-replay/v1`.
   - A tally over a private domain's votes that shows no vote is a topic that the page's program keeps, shown by its path. It was a proof or a statement of members before.
 
+- **One checker for receipts, and it is for process proofs.** Breaking. `receipt-verifier.wasm` and `receipt-verifier-metered.wasm` replace `sequence-verifier.wasm` and `sequence-verifier-metered.wasm`, also in the package's paths, and a log's registry names the checker `risc0`, before `risc0-sequence`. `RECEIPT_VERIFIER_CAS_REF`, `RECEIPT_VERIFIER_SHA256` and `RECEIPT_VERIFIER_METERED_SHA256` replace `SEQUENCE_VERIFIER_CAS_REF`, `SEQUENCE_VERIFIER_SHA256` and `SEQUENCE_METERED_VERIFIER_SHA256`. It takes journals of process runs only.
+  - Gone with the page proofs: their guests and prover (`proofs/sequence`), the circuit for batches of ML-DSA-65 signatures (`proofs/mldsa-air`, last in v0.3.7), the module that ran the counting programs again, and the one that counted members' attestations (`verifyAttestationQuorum`).
+  - Gone because nothing used them any more: checking an ML-DSA-65 signature over a representative made elsewhere (`mldsa65Representative`, `verifyMLDSA65Representative`, `verifyMLDSA65MuSync`), and `auditProvingForm` with the `stark-verifier-wasm-v1` form of an accelerator.
+
 - **A page log keeps and carries votes as signed entries** (docs/ENTRY_FORMAT.md §11). The votes on a domain lie in `votes/<domain>`, sealed for the same readers. `giveVote(domain, entry)` keeps one of this device's own and sends it, `votesOn(domain)` and `onVotes(listener)` give those that were checked and can be read. They come along with a boot's answer and with each pull, so nobody asks for them separately.
   - `submitEntries` takes `{ entry, key }` in such a domain, `key` being the author's whole key. A service takes votes only of those whom a policy of the domain names or ever named.
   - `pullAfter` gives votes after `votesAfter` and answers with `votes` and `nextVotes`; a boot answers with `votes` and `voteCursors`.
@@ -32,6 +36,15 @@ upgrading **On-Log** pinned standard modules / deterministic-core versions.
   - Breaking for code that takes a `LogSessionSnapshot`'s domains apart: `domainOf(topic)`, `topicPrograms` and `programOf(topic)` replace `topicToDomain` and `programs`, and `foldHeads.topics` replaces `lastOps`.
   - Breaking for branches: the `states` that `submit` on a branch gives back are those of the topics it names, as `app.simulate` does it. They were all topics of the domain. `branch.topicState(topic)` gives any other.
   - Breaking for WASM programs: a pure WASM reducer is handed the states of the topics its entry names, no longer of all. A write that needs another topic's state names it in `assumes`.
+
+- **A quorum can keep a page from being opened to people nobody lists.** `gated` also takes `@anyone`, `@signed-in`, `org:<kind>:<id>`, `org:*` and `@invite`. A change that gives any of them more than they hold then needs the quorum, however it comes about, also where two changes open the page only together. Closing it never does.
+  - *Breaking:* while a page has a quorum, only a proposal changes or lifts it. Until now a governor could do so alone where the quorum didn't gate `govern`.
+
+- **A log's genesis is made of parts.** Breaking: every log id differs. The id is a hash over a tree of the genesis's parts, so somebody can show one part of it, such as who may sign or one domain, and prove it by the log id without the rest (`showGenesisPart`, `shownGenesisValue`). `docs/ENTRY_FORMAT.md`, section 2, describes it, and `packages/kernel/vectors/genesis-v1.json` has vectors for a second implementation.
+  - *What the genesis holds:* `seed` (32 random bytes) in place of `nonce`, and no `v`. Everything else is as before, `signers` with a Home's list included.
+  - *`computeGenesisLogId` is gone.* `genesisLogId(genesis)` gives the id, `isGenesisOf(genesis, logId)` says whether a genesis is that log's, and `genesisBytes` and `readGenesis` write and read its one form.
+  - *A log has exactly one default domain.* An only domain is it without saying so; with several, one says `isDefaultDomain: true`, or `createLog` refuses. `BIND_DOMAIN_REQUIRED` and `DELEGATION_VIEW_NO_DOMAIN` are gone.
+  - *Its domains are kept by name*, in whatever order they are given, and there are at most 1,000.
 
 - **Circles: cells that only a few members can read.** A few members of a page share a key that nobody else has, not even whoever governs the page. `startCircle`, `changeCircle`, `sealFor`, `openSealed`, `shareCircleHistory` and `circles`, also on a tab's client. A program asks with `ctx.can('circle:…')` or `chronolog_can` whether the writer is in one. A circle is a key group like a private domain's, whose members its own keepers list. See `docs/AUTHORITY_MODEL.md`, 2.12.
 

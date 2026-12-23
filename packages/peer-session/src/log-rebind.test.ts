@@ -364,10 +364,10 @@ describe('bind on a bound topic', () => {
     expect(w.session.bindings().flatMap(b => b.topics).sort()).toEqual(['board', 'notes', 'tags'])
   })
 
-  it('refuses to open a session on a genesis that is not v2, GENESIS_INVALID', async () => {
+  it('refuses to open a session on a genesis that is not the log\'s, GENESIS_INVALID', async () => {
     const { genesis, owner } = await log()
-    const old = { ...genesis, v: 1 } as unknown as DomainLogGenesis
-    expect(() => new LogSession({ logId: genesis.logId, identity: owner, domains: genesis.domains, genesis: old })).toThrow(/GENESIS_INVALID/u)
+    const other = { ...genesis, createdAtMs: genesis.createdAtMs + 1 }
+    expect(() => new LogSession({ logId: genesis.logId, identity: owner, domains: genesis.domains, genesis: other })).toThrow(/GENESIS_INVALID/u)
     expect(() => new LogSession({ logId: genesis.logId, identity: owner, domains: genesis.domains, genesis })).not.toThrow()
   })
 })

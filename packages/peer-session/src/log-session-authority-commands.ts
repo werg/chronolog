@@ -3,14 +3,15 @@ import { defaultTrackRule, type ImportProofBundle } from './release-track.js'
 import { assertSettlementOptions, DEFAULT_SETTLEMENT } from './log-anchors.js'
 import { assertKnownOptions, bytesToHex, optionKeys } from '@chronolog/canonical'
 import type { SignedFact } from '@chronolog/kernel'
-import { AUTHORITY_DOMAIN, createAuthorityFact, importSigners, signHostRequest, type DelegationViewChanges, type ImportRegister, type SourceGenesis, type AuthorityAssertion, admitAs } from './datalog-authority.js'
+import { AUTHORITY_DOMAIN, createAuthorityFact, importSigners, signHostRequest, type DelegationViewChanges, type ImportRegister, type AuthorityAssertion, admitAs } from './datalog-authority.js'
 import { type GroupLockbox, pseudonymHash } from './log-session-identity.js'
 import type { PublishedExportView, LogCheckpoint, DomainLogGenesis, CreateDomainLogOptions, AuthorityFactResult, StoredLogEntry } from './log-session-types.js'
 import { genesisSigners } from './authority-signers.js'
 import { anchorBinding, assertGenesisRecords, domainRecordOf } from './domain-records.js'
 import { PAGE, SIGNED_IN, STANDARD_AUTHORITY_RULES_REF, STANDARD_ROLES_REF } from '@chronolog/authority'
-import { assertCreatorKey, assertForkBaseBeforeGenesis, forkBaseThroughMs, type GroupEpochSpec, computeGenesisLogId } from './log-session-genesis.js'
+import { assertCreatorKey, assertForkBaseBeforeGenesis, forkBaseThroughMs, type GroupEpochSpec } from './log-session-genesis.js'
 import type { LogServiceApi, ExportedViewBody } from './log-service-runtime.js'
+import { genesisBytes, readGenesis } from './genesis-parts.js'
 
 async function authorTimeOf(service: LogServiceApi, authorTimeMs: number | undefined): Promise<number> {
   return authorTimeMs ?? (await service.info()).nowMs
@@ -29,7 +30,7 @@ async function settleAuthorityFact(
 
 /**
  * Build a log's genesis and the creator's first authority facts, with no service: its domain
- * records, its rule set, a fresh nonce and the log id hashing it all. `issuerPublicKeyHex` is the default trusted
+ * records, its rule set, a fresh seed and the log id over all of it. `issuerPublicKeyHex` is the default trusted
  * guest-attestation issuer. Members pass the genesis to `LogSession` (`genesis`) and exchange the
  * facts over the peer fabric (`ingestPeerFacts`), or open it on a service (`openLog`).
  */
@@ -58,10 +59,12 @@ export function buildLogGenesis(
   assertCreatorKey(options.creator.publicKeyHex)
   const createdAtMs = options.createdAtMs ?? Date.now()
   const finality = options.finality ?? DEFAULT_SETTLEMENT
-  const domains = (options.domains ?? [{ domain: 'public', isDefaultDomain: true, topics: ['app'] }]).map(d => domainRecordOf(d, finality))
+  const wanted = options.domains ?? [{ domain: 'public', topics: ['app'] }]
+  // An only domain is the default without saying so
+  const domains = wanted.map(d => domainRecordOf(wanted.length === 1 ? { isDefaultDomain: true, ...d } : d, finality))
+    .sort((a, b) => a.domain < b.domain ? -1 : 1)
   const body: Omit<DomainLogGenesis, 'logId'> = {
-    v: 2,
-    nonce: bytesToHex(globalThis.crypto.getRandomValues(new Uint8Array(16))),
+    seed: bytesToHex(globalThis.crypto.getRandomValues(new Uint8Array(32))),
     creatorPublicKeyHex: options.creator.publicKeyHex,
     createdAtMs,
     authorityRules: STANDARD_AUTHORITY_RULES_REF,
@@ -70,7 +73,7 @@ export function buildLogGenesis(
     signers: genesisSigners(options.creator.publicKeyHex, info.voterKeyHex, options.signers),
     authorityFinality: anchorBinding(finality),
     domains,
-    signals: options.signals ?? (domains.find(d => d.isDefaultDomain) ?? domains[0])?.domain ?? '',
+    signals: options.signals ?? domains.find(d => d.isDefaultDomain)?.domain ?? '',
     trustedIssuers: options.trustedIssuers ? [...options.trustedIssuers] : info.issuerPublicKeyHex !== undefined ? [info.issuerPublicKeyHex] : [],
     ...(options.creatorAccountId !== undefined ? { creatorAccountId: options.creatorAccountId } : {}),
     maxAttestationSkewMs: options.maxAttestationSkewMs ?? 300_000,
@@ -79,7 +82,8 @@ export function buildLogGenesis(
   }
   assertGenesisRecords(body, AUTHORITY_DOMAIN)
   assertForkBaseBeforeGenesis(body)
-  const genesis: DomainLogGenesis = { ...body, logId: computeGenesisLogId(body) }
+  // As every device reads it, its fields in the same order: what is derived from it is the same bytes on all of them
+  const genesis = readGenesis(genesisBytes(body))
   const initial: AuthorityAssertion[] = [
     ...(options.track && options.track !== 'none' ? [{ relation: 'track' as const, id: 'main', rule: defaultTrackRule(options.track) }] : []),
     ...(options.initialAuthority ?? []),
@@ -92,8 +96,8 @@ export function buildLogGenesis(
 }
 
 /**
- * Create a log on `service`: build its genesis here (its domain records and finality, a fresh nonce, the log
- * id hashing it all), sign the creator's facts for its first key groups, and open it. The service is
+ * Create a log on `service`: build its genesis here (its domain records and finality, a fresh seed, the log
+ * id over all of it), sign the creator's facts for its first key groups, and open it. The service is
  * only a store: it votes only if the policy names its key (`notaryPolicy(info.voterKeyHex)`).
  */
 export async function createLog(
@@ -291,7 +295,7 @@ export async function activateForeignImport(
         alias: params.alias,
         sourceLogId: params.sourceLogId,
         viewName: params.viewName,
-        ...(params.sourceGenesis !== undefined ? { sourceGenesis: params.sourceGenesis as unknown as SourceGenesis } : {}),
+        ...(params.sourceGenesis !== undefined ? { sourceGenesis: params.sourceGenesis } : {}),
         cut: signers === undefined ? params.cut : briefCut(params.cut, signers),
         ...(params.grants !== undefined ? { grants: params.grants } : {}),
         ...(params.proofs !== undefined ? { proofs: params.proofs } : {}),

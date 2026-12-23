@@ -8,7 +8,7 @@ use std::path::Path;
 use std::time::Instant;
 
 #[allow(dead_code)]
-#[path = "../../../common/profile.rs"]
+#[path = "../../verifier/src/profile.rs"]
 mod profile;
 
 /// Smallest segment size that fits the guests' working set; small segments keep proving
@@ -78,7 +78,7 @@ pub fn verify_receipt(receipt: &Receipt, image: Digest, journal: &[u8]) -> Resul
     if receipt.journal.bytes != journal {
         return Err("RECEIPT_JOURNAL_MISMATCH".into());
     }
-    receipt.verify_with_context(&profile::context(profile::RECURSION_ROOT), image).map_err(|e| format!("RECEIPT_INVALID: {e}"))
+    receipt.verify_with_context(&profile::context(), image).map_err(|e| format!("RECEIPT_INVALID: {e}"))
 }
 
 /// The native reference run of the same request: the output to disclose, and a cross-check

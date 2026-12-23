@@ -1,0 +1,69 @@
+name: Process proofs
+
+on:
+  pull_request:
+    paths:
+      - 'proofs/**'
+      - 'packages/materializer/assets/receipt-verifier*.wasm'
+      - 'packages/materializer/src/receipt-*'
+      - 'packages/materializer/src/wasi-process-*'
+      - 'packages/materializer/src/wasm-sandbox.ts'
+      - 'packages/materializer/src/wasm-instrumentation.ts'
+      - 'packages/canonical/**'
+      - 'test/receipt-verifier/**'
+      - 'tools/*receipt-verifier*'
+      - 'tools/lib/receipt-verifier-inputs.ts'
+      - 'tools/install-proof-toolchain.sh'
+      - 'package.json'
+      - 'pnpm-lock.yaml'
+      - '.github/workflows/process-proof.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: process-proof-${{ github.ref }}
+  cancel-in-progress: true # a newer push replaces the run of an older one
+
+jobs:
+  qualify:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        # Two paths of different length: the build must not depend on where it runs
+        layout: [reference, independent-path]
+    defaults:
+      run:
+        working-directory: ${{ matrix.layout }}
+    env:
+      CARGO_BUILD_JOBS: '2'
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          path: ${{ matrix.layout }}
+      - uses: pnpm/action-setup@v6
+        with:
+          package_json_file: ${{ matrix.layout }}/package.json
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 24
+          cache: pnpm
+          cache-dependency-path: ${{ matrix.layout }}/pnpm-lock.yaml
+      - run: pnpm install --frozen-lockfile --ignore-scripts
+      - run: tools/install-proof-toolchain.sh "$RUNNER_TEMP/chronolog-risc0" all
+      - name: Rebuild the pinned receipt checker
+        run: |
+          source "$RUNNER_TEMP/chronolog-risc0/env.sh"
+          node tools/build-receipt-verifier.mjs
+          git diff --exit-code -- packages/materializer/src/receipt-verifier-artifact.ts packages/materializer/assets
+          cargo test --locked --release --manifest-path proofs/wasi/Cargo.toml -p chronolog-wasi-verifier
+          pnpm exec vitest run packages/verify/src/receipt-verifier-pins.test.ts
+      - name: Check the committed process receipts in Node, Chromium and workerd
+        run: |
+          pnpm exec playwright install --with-deps chromium
+          npm install --ignore-scripts --no-audit --no-fund --prefix "$RUNNER_TEMP/workerd" workerd@1.20261110.1
+          export CHRONOLOG_WORKERD="$(node -p "require('$RUNNER_TEMP/workerd/node_modules/workerd').default")"
+          node tools/test-receipt-verifier.mjs

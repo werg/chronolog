@@ -1049,7 +1049,7 @@ genesis directly (`buildLogGenesis` makes one), and `host` is optional. Facts an
 
 ## Observation coverage and anchors
 
-Verifiable sharing (observations, outboxes, computation certificates, sequence proofs) needs to say
+Verifiable sharing (observations, outboxes, computation certificates) needs to say
 which facts a statement covers. Coverage is always the exact signed fact set: a list of fact ids, or
 a digest of the frontier those ids form under authored order `(authorTime, author, factId)`. It never
 needs a notary and never rests on a service's word.

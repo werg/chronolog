@@ -51,10 +51,11 @@ import {
   type GroupLockbox,
   pseudonymHash,
 } from './log-session-identity.js'
-import { assertCreatorKey, assertForkBaseBeforeGenesis, familyAdmission, targetMatchesLog, computeGenesisLogId, authorityGenesisOf, logRecordsOf, genesisRecordOf, finalityOf, genesisRegistersOf } from './log-session-genesis.js'
+import { assertCreatorKey, assertForkBaseBeforeGenesis, familyAdmission, targetMatchesLog, authorityGenesisOf, logRecordsOf, genesisRecordOf, finalityOf, genesisRegistersOf } from './log-session-genesis.js'
 import { MAX_LOCKBOX_PRESENCE, MAX_EXPORTED_VIEW_READ, EXPORTED_VIEW_PAGE_BYTES, RESTORE_PAGE_ENTRIES, DEFAULT_INGRESS_WINDOW_MS, REQUEST_FRESHNESS_MS, PULL_PAGE_ENTRIES, BOOT_DELTA_ENTRIES, SUBMIT_BATCH_ENTRIES, LOG_BATCH_BYTES, acceptsDeflate, LOG_SERVICE_CONTENT_BATCH_BYTES, LOG_SERVICE_CONTENT_BATCH_PLAIN_BYTES, LOG_CHANGED_SIGNAL, LOG_SERVICE_CONTENT_CLOSURE_NODES, LOG_SERVICE_CONTENT_READ_AHEAD, LOG_SERVICE_CONTENT_READ_AHEAD_MAX, LOG_SERVICE_HOLDS_CONTENT_HASHES, NOTICE_MAX_ENTRIES, PUT_CERTIFICATES_BATCH, noticeTag, noticeForGuest, type LogChangeNotice, errorMessage } from './log-session-wire-limits.js'
 import { CHRONOLOG_PROTOCOL, isCircle } from '@chronolog/protocol'
-import { LogStoreKeys, type StoredGenesis, ofThisBuild, encodeRecord, decodeRecord, type StoredAuthority, type StoredLogMeta, ContentState, contentNamer, type ContentMark } from './log-session-storage.js'
+import { LogStoreKeys, type StoredGenesis, ofThisBuild, type OfThisBuild, encodeRecord, decodeRecord, type StoredAuthority, type StoredLogMeta, ContentState, contentNamer, type ContentMark } from './log-session-storage.js'
+import { genesisBytes, isGenesisOf, readGenesis } from './genesis-parts.js'
 import {
   LogSignalAuthorUnknownError, atReceiverClock, checkPresenceChain, decodePresenceTick, isPresenceTick, signalClockOffset, checkLogSignalFrame, decodeLogSignalFrame,
   type LogSignalFrame, type PresenceTick,
@@ -476,6 +477,12 @@ class JointRefusal extends Error {
   }
 }
 
+/** A genesis somebody sent, as it will be read from the store: its own fields and no others, each in its place. */
+function asRead(genesis: DomainLogGenesis): DomainLogGenesis {
+  if (!isGenesisOf(genesis, genesis.logId)) throw new Error('GENESIS_INVALID: the log id does not hash the genesis')
+  return readGenesis(genesisBytes(genesis))
+}
+
 /** What a service needs of its store: a batch goes in one step, and keys are read in order. */
 type ServiceStore = BytesStore & Required<Pick<BytesStore, 'conditionalBatch' | 'iteratePrefix'>>
 
@@ -692,17 +699,17 @@ export class LogService {
   }
 
   /** What stands first of the log, or null when this service holds none; another build's is refused (`ofThisBuild`). */
-  async #meta(logId: string): Promise<StoredLogMeta | null> {
+  async #meta(logId: string): Promise<OfThisBuild<StoredLogMeta> | null> {
     return ofThisBuild(await this.#get<StoredLogMeta>(LogStoreKeys.meta(logId)))
   }
 
   /** The log being restored under this id, if one is. */
-  async #restoring(logId: string): Promise<StoredGenesis | null> {
+  async #restoring(logId: string): Promise<OfThisBuild<StoredGenesis> | null> {
     return ofThisBuild(await this.#get<StoredGenesis>(LogStoreKeys.restoring(logId)))
   }
 
   #saveMeta(log: HostLogState): void {
-    const meta: StoredLogMeta = { protocol: CHRONOLOG_PROTOCOL, genesis: log.genesis, deleted: log.deleted }
+    const meta: StoredLogMeta = { protocol: CHRONOLOG_PROTOCOL, genesis: genesisBytes(log.genesis), deleted: log.deleted }
     this.#put(LogStoreKeys.meta(log.genesis.logId), meta)
   }
 
@@ -827,7 +834,7 @@ export class LogService {
   }
 
   async #load(logId: string): Promise<HostLogState | null> {
-    let meta: StoredLogMeta | null
+    let meta: OfThisBuild<StoredLogMeta> | null
     let auth: StoredAuthority | null
     let ingress: HostLogState['ingressEvents'] | null
     let authority: AuthorityRegisters
@@ -937,10 +944,7 @@ export class LogService {
   }
 
   async #openLog(params: OpenLogParams): Promise<DomainLogGenesis> {
-    const { genesis } = params
-    if (genesis.v !== 2 || computeGenesisLogId(genesis) !== genesis.logId) {
-      throw new Error('GENESIS_INVALID: the log id does not hash the genesis')
-    }
+    const genesis = asRead(params.genesis)
     assertCreatorKey(genesis.creatorPublicKeyHex)
     // Every domain record valid (lane, finality, privacy, fuel), names distinct, a standard rule set
     assertGenesisRecords(genesis, AUTHORITY_DOMAIN)
@@ -3402,7 +3406,7 @@ export class LogService {
     return view
   }
 
-  /** A log's genesis: anyone checks it against the log id with `computeGenesisLogId`. */
+  /** A log's genesis: anyone checks it against the log id with `isGenesisOf`. */
   genesisOf(logId: string): Promise<DomainLogGenesis> {
     return this.#run(async () => (await this.#getLog(logId)).genesis)
   }
@@ -3432,9 +3436,7 @@ export class LogService {
     readonly request: SignedHostRequest<{ readonly step: RestoreStep }>
   }): Promise<RestoreProgress> {
     return this.#run(async () => {
-      const { genesis } = params
-      const logId = genesis.logId
-      if (genesis.v !== 2 || computeGenesisLogId(genesis) !== logId) throw new Error('GENESIS_INVALID: the log id does not hash the genesis')
+      const genesis = asRead(params.genesis), logId = genesis.logId
       assertGenesisRecords(genesis, AUTHORITY_DOMAIN)
       assertForkBaseBeforeGenesis(genesis)
       await this.#checkRestoreRequest(logId, params.request, 'begin')
@@ -3450,7 +3452,7 @@ export class LogService {
       for await (const e of this.store.iteratePrefix(LogStoreKeys.log(logId))) {
         if (e.key !== LogStoreKeys.meta(logId)) throw new Error('RESTORE_STORE_NOT_EMPTY: records of the log remain here')
       }
-      this.#put(LogStoreKeys.restoring(logId), { protocol: CHRONOLOG_PROTOCOL, genesis } satisfies StoredGenesis)
+      this.#put(LogStoreKeys.restoring(logId), { protocol: CHRONOLOG_PROTOCOL, genesis: genesisBytes(genesis) } satisfies StoredGenesis)
       return this.#restoreProgress(genesis)
     })
   }
@@ -3504,7 +3506,7 @@ export class LogService {
         }
       }
       await this.#nameContent(logId, contentNamer.genesis, contentResourceHashes([genesis]))
-      this.#put(LogStoreKeys.meta(logId),{ protocol: CHRONOLOG_PROTOCOL, genesis, deleted: false } satisfies StoredLogMeta)
+      this.#put(LogStoreKeys.meta(logId),{ protocol: CHRONOLOG_PROTOCOL, genesis: genesisBytes(genesis), deleted: false } satisfies StoredLogMeta)
       this.#putAuthority(logId, null, state.registers)
       this.#logs.delete(logId)
       this.#del(LogStoreKeys.restoring(logId))

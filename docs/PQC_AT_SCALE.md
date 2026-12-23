@@ -207,16 +207,6 @@ intrinsic cost and the ratios between implementations are stable. A mid-range la
   queued when the current microtasks have run: one batch per session and label. There are no
   timers and no waiting for more writes, and a lone write gets a plain signature. Writes that
   `await` one another are signed one by one. Offline queues and envelopes are not batched.
-- **Proof core.** `proofs/sequence/page/core` accepts batch proofs (`fact_signature`) and states
-  each distinct signature check once, so a batch's facts are one ML-DSA statement entry, under the
-  domain `chronolog/fact-batch/v1`. `page-signature-rows.ts` discloses one row per root, and a
-  statement may hold fewer checks than facts. The TS reference uses `verifySignedFact`. Five
-  differential vectors (`page-imports.json`) cover:
-  - own batches;
-  - family batches;
-  - imported batches;
-  - a changed path;
-  - a changed imported path.
 - Threat model:
   - ML-DSA-65 over the root, SHA-256 for the tree, both post-quantum.
   - The count is signed, and with the index fixes the path's shape, so a fact cannot move within

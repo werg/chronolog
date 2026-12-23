@@ -3,4 +3,4 @@ export type { ReceiptProof, ReceiptLimits } from '../../materializer/src/receipt
 /** The outsider verifier of page observations: a packet, nothing else (docs/PAGE_OBSERVATIONS.md). */
 export { verifyPageObservation, decodePageObservationPacket, encodePageObservationPacket, normalizePageCertificate, pageObservationId, pageExportDigest,
   type PageObservationPacket, type PageObservationVerdict, type PageObservationCertificate, type PageConsent, type VerifyPageObservationOptions } from './page-observation.js'
-export { SEQUENCE_VERIFIER_CAS_REF, SEQUENCE_VERIFIER_SHA256 } from '../../materializer/src/sequence-proof-artifact.js'
+export { RECEIPT_VERIFIER_CAS_REF, RECEIPT_VERIFIER_SHA256 } from '../../materializer/src/receipt-verifier-artifact.js'

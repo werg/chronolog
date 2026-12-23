@@ -4,7 +4,7 @@
  */
 import { REGISTRY_NAME } from './program-registry.js'
 import { validTrackId } from './release-track.js'
-import { accountSubject, capabilityProblem, PAGE, subjectKind, targetKind } from '@chronolog/authority'
+import { accountSubject, capabilityProblem, isUnboundedSubject, PAGE, subjectKind, targetKind } from '@chronolog/authority'
 import { isPrincipalId, principalOf, utf8, type PrincipalId } from '@chronolog/canonical'
 import type { AuthorityAssertion, BranchPolicy, DelegationGrant, DelegationRegister, DelegationViewChanges, GuestLimits, HistoryRetention, QuorumConfig } from './datalog-authority.js'
 
@@ -101,7 +101,13 @@ export function isProposable(a: AuthorityAssertion): boolean {
   return !NOT_PROPOSABLE.has(a.relation)
 }
 
-/** A quorum in canonical form (gated capabilities sorted and distinct), or null when malformed. */
+/** Whoever redeems an invitation, and every organization: words of `QuorumConfig.gated` alone, to which nothing is granted. */
+export const INVITED = '@invite', EVERY_ORG = 'org:*'
+/** Whether a word of `gated` names people, and no capability. */
+export const isGatedSubject = (word: string): boolean => word === INVITED || word === EVERY_ORG || isUnboundedSubject(word)
+export const gatedCaps = (quorum: QuorumConfig): readonly string[] => quorum.gated.filter(word => !isGatedSubject(word))
+
+/** A quorum in canonical form (what is gated sorted and distinct), or null when malformed. */
 export function parseQuorum(raw: unknown): QuorumConfig | null {
   if (raw === null || typeof raw !== 'object' || Array.isArray(raw)) return null
   const v = raw as Record<string, unknown>
@@ -111,7 +117,7 @@ export function parseQuorum(raw: unknown): QuorumConfig | null {
   // The signers have a number of their own
   if (approvers === 'signers' ? threshold !== undefined : !isInt(threshold) || threshold < 1 || threshold > MAX_QUORUM_THRESHOLD) return null
   if (approvers !== 'signers' && (approvers.startsWith('holders:') ? capabilityProblem(approvers.slice(8)) !== null : subjectKind(approvers) === null)) return null
-  const gated = sortedStrings(v.gated ?? ['govern'], x => capabilityProblem(x) === null, 64)
+  const gated = sortedStrings(v.gated ?? ['govern'], x => isGatedSubject(x) || (x.length <= 64 && capabilityProblem(x) === null))
   if (gated === null || gated.length === 0) return null
   return { gated, ...(threshold !== undefined ? { threshold: threshold as number } : {}), approvers }
 }
