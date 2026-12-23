@@ -1034,7 +1034,7 @@ async function pullByGet(host: { call(method: LogServiceMethod, args: readonly u
   const args = getArguments(url)
   if (!Array.isArray(args) || args.length < 3 || args.length > 4) return reply(400, { error: 'LOG_WIRE_MALFORMED: a GET pull carries its arguments in a' })
   const options = args[3] as { reader?: unknown; limit?: unknown } | undefined
-  if (options !== undefined && (options === null || typeof options !== 'object' || options.reader !== undefined || Object.keys(options).some(k => k !== 'limit' && k !== 'anchorsAfter' && k !== 'anchorsFrom'))) {
+  if (options !== undefined && (options === null || typeof options !== 'object' || options.reader !== undefined || Object.keys(options).some(k => k !== 'limit' && k !== 'anchorsAfter' && k !== 'anchorsFrom' && k !== 'votesAfter'))) {
     return reply(400, { error: 'LOG_WIRE_MALFORMED: a signed pull is a POST' })
   }
   try {

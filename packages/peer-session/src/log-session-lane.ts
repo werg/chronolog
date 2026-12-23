@@ -10,6 +10,7 @@
 import { NO_STEP, type StepName } from '@chronolog/canonical'
 import { compareAuthored } from './log-entries.js'
 import { SEQUENCE_PROGRAM } from './finality-sequence.js'
+import { laneOfPolicy } from './domain-records.js'
 import type { DomainDecisions, FactDecision, HeldFact } from './log-anchors.js'
 import type { FinalityVerifierReport } from './finality-runtime.js'
 import type { ResolveRegistry } from './log-session-finality.js'
@@ -18,7 +19,7 @@ import { sequenceProfile } from './program-registry.js'
 import { SequenceRuntime, type SequenceBinding, type SequenceConflict, type SequenceProgram, type SequenceRecord, type SequenceWait, type SettledBatch } from './sequence-runtime.js'
 import { isSequencePolicy, type SequenceCertificate, type SequenceChain, type SequencePolicy } from './settled-sequence.js'
 
-export interface BindingAt { readonly from: number; readonly verifier: VerifierBinding }
+export interface BindingAt { readonly from: number; readonly verifier: VerifierBinding; readonly step: StepName }
 
 /** One stretch of a domain's history on one lane, in the authority domain's positions. */
 export interface LaneSegment {
@@ -30,8 +31,9 @@ export interface LaneSegment {
   readonly bindings: readonly BindingAt[]
 }
 
-/** A domain's segments, from its lane and finality registers; neighbours on one lane are one segment. */
-export function laneSegments(lanes: readonly { readonly from: number; readonly lane: OrderingLane }[], bindings: readonly BindingAt[]): readonly LaneSegment[] {
+/** A domain's segments, from its finality register; neighbours on one lane are one segment. */
+export function laneSegments(bindings: readonly BindingAt[]): readonly LaneSegment[] {
+  const lanes = bindings.map(b => ({ from: b.from, lane: laneOfPolicy(b.verifier.policy) }))
   const starts = lanes.filter((l, i) => i === 0 || lanes[i - 1]!.lane !== l.lane)
   return starts.map(({ lane, from }, i) => {
     const until = i + 1 < starts.length ? starts[i + 1]!.from - 1 : Number.POSITIVE_INFINITY
@@ -49,7 +51,7 @@ export interface CheckpointSequence {
   readonly floorMs: number | null
   /** The number of the key its last batch with a state wrote under (`BatchState.key`). */
   readonly stateKey: number
-  /** The binding in force at that height (`sequenceBindingRef`); null while none is. */
+  /** The binding that judged the batch at that height (`sequenceBindingRef`); null before the first. */
   readonly bindingRef: string | null
   /** The bindings' position the fold reached: the latest author time it folded. */
   readonly positionMs: number
@@ -96,6 +98,8 @@ export interface LaneRecord extends DomainDecisions {
   readonly epoch: number | null
   /** The log's last step at that position (`SequenceBinding.step`). */
   readonly step: StepName
+  /** Whether a batch under that step settled here (`SequenceRecord.begun`). */
+  readonly begun: boolean
 }
 
 export interface LaneInput {
@@ -107,6 +111,8 @@ export interface LaneInput {
   readonly genesisMs?: number
   readonly resolve: ResolveRegistry
   readonly isVoid: (id: string) => boolean
+  /** Whether this device certifies batches under `policy`. */
+  readonly certifies?: (policy: SequencePolicy) => boolean
   readonly base?: { readonly throughMs: number; readonly sequence?: CheckpointSequence }
   /** Decide one authored-order segment over the facts dated in it. */
   readonly authored: (segment: LaneSegment, held: readonly HeldFact[]) => DomainDecisions | null
@@ -161,7 +167,7 @@ export class SessionLanes {
   #certifying(segment: LaneSegment, resolve: ResolveRegistry): readonly SequenceBinding[] {
     return segment.bindings.flatMap(b => {
       const { verifier, policy } = b.verifier
-      return isSequencePolicy(policy) ? [{ from: b.from, policy, program: this.#programFor(verifier, policy, resolve(verifier, b.from)), step: NO_STEP }] : []
+      return isSequencePolicy(policy) ? [{ from: b.from, policy, program: this.#programFor(verifier, policy, resolve(verifier, b.from)), step: b.step }] : []
     })
   }
 
@@ -209,7 +215,7 @@ export class SessionLanes {
         if (cut !== null) through = Math.max(through ?? cut, Math.min(cut, segment.until))
         if (cut === null || cut < segment.until) break
       } else {
-        const record = this.runtime.evaluate(domain, { segment: { from: segment.from, until: segment.until, bindings: this.#certifying(segment, input.resolve) }, held, ceiling: input.ceiling, isVoid: input.isVoid })
+        const record = this.runtime.evaluate(domain, { segment: { from: segment.from, until: segment.until, bindings: this.#certifying(segment, input.resolve) }, held, ceiling: input.ceiling, isVoid: input.isVoid, ...(input.certifies !== undefined ? { certifies: input.certifies } : {}) })
         const end = record.ends.get(segment.until)
         const settled = record.order.slice(taken, end)
         cuts.push(...record.cuts.slice(taken, end))
@@ -228,7 +234,7 @@ export class SessionLanes {
     }
     const record: LaneRecord = {
       decisions, finalThroughMs: through, waitingOn, order, cuts, chain: this.runtime.position(domain).chain,
-      waiting: last?.waiting ?? null, conflicts: last?.conflicts ?? [], policy: last?.active?.policy ?? null, epoch: last?.active?.from ?? null, step: last?.active?.step ?? NO_STEP,
+      waiting: last?.waiting ?? null, conflicts: last?.conflicts ?? [], policy: last?.active?.policy ?? null, epoch: last?.active?.from ?? null, step: last?.active?.step ?? NO_STEP, begun: last?.begun ?? true,
     }
     this.#records.set(domain, record)
     return record

@@ -85,6 +85,8 @@ export interface LogSessionCheckpointsAccess {
   askFirst(domain: string, ref: StateRef, atMs: number, queries: readonly FirstQuery[]): Promise<FirstReads>
   /** Load the authority's history where it starts here after `fromMs` or after a domain (`LogSession`). */
   coverAuthority(fromMs: number): Promise<void>
+  /** Settles once the authority's pulls under way have ended. */
+  authorityPulled(): Promise<void>
 }
 
 /** What a header says of a domain's log at the cut `throughMs`, beside the state; null where a device could not go on from there. */
@@ -363,7 +365,15 @@ async function installCheckpointsNow(session: LogSessionCheckpointsAccess,
         domain = candidate.checkpoint?.claim?.domain ?? '?'
         // Judged by the authority at its cut, which may lie before the authority's own checkpoint
         await session.coverAuthority(candidate.checkpoint.claim.throughMs)
-        const { header, first, programs, headerText, claim } = checkPublished(session, trustedCap, candidate, d => { domain = d })
+        const check = () => checkPublished(session, trustedCap, candidate, d => { domain = d })
+        let checked: ReturnType<typeof check>
+        try { checked = check() } catch (err) {
+          if (!(err instanceof Error) || err.message !== 'CHECKPOINT_AUTHORITY_AHEAD') throw err
+          // How far the authority is final may be on its way
+          await session.authorityPulled()
+          checked = check()
+        }
+        const { header, first, programs, headerText, claim } = checked
         if (rebase.has(domain)) {
           if (!session.prunedBehind.has(domain) || claim.throughMs <= (session.checkpointBases.get(domain)?.throughMs ?? -1)) throw new Error('CHECKPOINT_NOT_AHEAD')
           // The facts behind its cut go: never one of this device's whose fate it does not know yet

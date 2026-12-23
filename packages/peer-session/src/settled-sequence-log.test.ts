@@ -14,6 +14,7 @@ import { checkpointStateRoot } from './log-session-checkpoint-format.js'
 import { signCheckpointClaim } from './log-signatures.js'
 import { anchorBinding, finalityBinding } from './domain-records.js'
 import { orderingKeyOf } from './ordering-key.fixture.js'
+import { nameOrderers, withPasskey } from './ordering-step.fixture.js'
 import { SEQUENCE_REGISTRY, STANDARD_USES } from './program-registry.js'
 import { sequenceBatchDigest, sequencerPolicy, signSequencerCertificate, type BatchState, type SequenceBatch, type SequencePolicy } from './settled-sequence.js'
 
@@ -43,6 +44,12 @@ const FORMAT = 'test/list/v1'
 const stateOf = (list: unknown, format = FORMAT) => bytesToHex(sha256Sync(utf8(JSON.stringify(format === FORMAT ? list : [format, list]))))
 /** What a host does for a domain whose batches name its state: here the hash of the final list. */
 const namesState = (s: LogSession, domain: string) => s.attachAppState(domain, (_at, format) => stateOf(finalTexts(s, domain), format))
+
+/** What a log founded without a sequencer states before it names one. */
+const SEQUENCER = [
+  { relation: 'registry_entry', name: 'sequencer', ...SEQUENCE_REGISTRY.get('sequencer')! },
+  { relation: 'domain_uses', domain: 'notes', uses: [...STANDARD_USES, 'sequencer'].sort() },
+] as const
 
 type Identity = ReturnType<typeof createLogIdentity>
 interface Clock { t: number }
@@ -78,7 +85,7 @@ async function sequencedLog(extra: { domain?: Partial<DomainOptions>; policy?: P
   const owner = createLogIdentity(), writer = createLogIdentity(), sequencer = createLogIdentity()
   const domain: DomainOptions = { domain: 'notes', isDefaultDomain: true, topics: ['list'], finality: sequencerPolicy(orderingKeyOf(sequencer).publicKeyHex, TIMING), ...extra.domain }
   const { genesis, facts } = buildLogGenesis({
-    creator: owner, creatorAccountId: 'owner', createdAtMs: clock.t, finality: POLICY, domains: [domain],
+    creator: owner, creatorAccountId: 'owner', createdAtMs: clock.t, finality: POLICY, domains: [domain], signers: withPasskey(owner),
     initialAuthority: [...admitAs(writer.publicKeyHex, 'writer'), ...admitAs(sequencer.publicKeyHex, 'reader')],
   })
   const a = open(genesis, owner, clock), w = open(genesis, writer, clock), q = open(genesis, sequencer, clock, extra.store !== undefined ? { store: extra.store } : {})
@@ -98,10 +105,7 @@ describe('a domain its sequencer orders', () => {
     const withdraw = [{ relation: 'withdraw', domain: 'notes', factIds: [x] }] as const
     expect(await a.submitAuthority(withdraw)).toMatchObject({ ok: false, code: 'AUTHORITY_WITHDRAW_ORDERED' })
     // What a sequencer settled stands after the domain goes back to authored order
-    expect(await a.submitAuthority([
-      { relation: 'domain_lane', domain: 'notes', lane: 'authored-order' },
-      { relation: 'domain_finality', domain: 'notes', verifier: anchorBinding(POLICY) },
-    ])).toMatchObject({ ok: true })
+    await nameOrderers(a, { notes: anchorBinding(POLICY) }, clock.t)
     for (let i = 0; i < 4; i++) await settle(clock, SLACK + 10, a, q)
     expect(await a.submitAuthority(withdraw)).toMatchObject({ ok: false, code: 'AUTHORITY_WITHDRAW_ORDERED' })
     // An author that does not check it itself: every replica gets the fact, and none counts it
@@ -311,6 +315,8 @@ describe('a domain its sequencer orders', () => {
     const x = await write(a, 'x')
     await gossip(a, w, q)
     await settle(clock, SLACK + 10, a, w, q)
+    const next = createLogIdentity(), n = open(genesis, next, clock)
+    await gossip(a, n)
     const good = q.sequenceCertificates('notes')
     const { batch } = good[0]!
     const other: SequenceBatch = { ...batch, ids: [] }
@@ -324,12 +330,9 @@ describe('a domain its sequencer orders', () => {
       expect(s.finality('notes').sequence!.waiting).toEqual({ kind: 'conflict' })
       expect([s.factStatus('notes', x), s.factStatus('notes', y)]).toEqual(['final', 'provisional'])
     }
-    // The owner names the settled batch as the one to go on from, under another key
-    const next = createLogIdentity()
-    const n = open(genesis, next, clock)
-    const { height, head } = a.finality('notes').sequence!
+    // The owner names another key, which goes on from what is settled
     clock.t += 10
-    expect(await a.submitAuthority([{ relation: 'domain_finality', domain: 'notes', verifier: finalityBinding(sequencerPolicy(orderingKeyOf(next).publicKeyHex, { ...TIMING, windowMs: 10_000, start: { height, head } })) }])).toMatchObject({ ok: true })
+    await nameOrderers(a, { notes: finalityBinding(sequencerPolicy(orderingKeyOf(next).publicKeyHex, { ...TIMING, windowMs: 10_000 })) }, clock.t)
     await gossip(a, w, q, n)
     for (let i = 0; i < 3; i++) await settle(clock, SLACK + 10, a, w, q, n)
     for (const s of [a, w, q, n]) expect([finalTexts(s), s.finality('notes').sequence]).toMatchObject([['x', 'y'], { waiting: { kind: 'certificate' }, policy: { members: [orderingKeyOf(next).publicKeyHex] } }])
@@ -398,7 +401,7 @@ describe('a domain its sequencer orders', () => {
 })
 
 describe('a certificate over changes of the certifying key', () => {
-  it('carries each change, certified by the key before it, and stands offline; no key certifies past its time', async () => {
+  it('carries each change, and stands offline; no key certifies past its time', async () => {
     const { clock, genesis, sequencer, a, w, q } = await sequencedLog()
     const second = createLogIdentity(), third = createLogIdentity()
     const n = open(genesis, second, clock), o = open(genesis, third, clock), all = [a, w, q, n, o]
@@ -406,15 +409,14 @@ describe('a certificate over changes of the certifying key', () => {
     await gossip(...all)
     await settle(clock, SLACK + 10, ...all)
     clock.t += 10
-    expect(await a.submitAuthority([{ relation: 'domain_finality', domain: 'notes', verifier: finalityBinding(sequencerPolicy(orderingKeyOf(second).publicKeyHex, TIMING)) }])).toMatchObject({ ok: true })
+    await nameOrderers(a, { notes: finalityBinding(sequencerPolicy(orderingKeyOf(second).publicKeyHex, TIMING)) }, clock.t)
     for (let i = 0; i < 3; i++) await settle(clock, SLACK + 10, ...all)
     const y = await write(w, 'y')
     await gossip(...all)
     await settle(clock, SLACK + 10, ...all)
-    // The second key is gone: governance names the height the third goes on from
-    const { height, head } = a.finality('notes').sequence!
+    // The second key is gone: nobody has to ask it for anything
     clock.t += 10
-    expect(await a.submitAuthority([{ relation: 'domain_finality', domain: 'notes', verifier: finalityBinding(sequencerPolicy(orderingKeyOf(third).publicKeyHex, { ...TIMING, start: { height, head } })) }])).toMatchObject({ ok: true })
+    await nameOrderers(a, { notes: finalityBinding(sequencerPolicy(orderingKeyOf(third).publicKeyHex, TIMING)) }, clock.t)
     const rest = [a, w, q, o]
     await gossip(...rest)
     const z = await write(w, 'z')
@@ -596,12 +598,7 @@ describe('a domain whose batches name the application’s state', () => {
     for (let i = 0; i < 3; i++) await settle(clock, SLACK + 10, a, q)
     expect(await a.submitAuthority([{ relation: 'withdraw', domain: 'notes', factIds: [x] }])).toMatchObject({ ok: true })
     clock.t += 10
-    expect(await a.submitAuthority([
-      { relation: 'registry_entry', name: 'sequencer', ...SEQUENCE_REGISTRY.get('sequencer')! },
-      { relation: 'domain_uses', domain: 'notes', uses: [...STANDARD_USES, 'sequencer'].sort() },
-      { relation: 'domain_lane', domain: 'notes', lane: 'settled-sequence' },
-      { relation: 'domain_finality', domain: 'notes', verifier: finalityBinding(sequencerPolicy(orderingKeyOf(sequencer).publicKeyHex, { ...TIMING, stateBefore: FORMAT })) },
-    ])).toMatchObject({ ok: true })
+    await nameOrderers(a, { notes: finalityBinding(sequencerPolicy(orderingKeyOf(sequencer).publicKeyHex, { ...TIMING, stateBefore: FORMAT })) }, clock.t, SEQUENCER)
     q.attachAppState('notes', () => stateOf(live(q)))
     await gossip(a, q)
     for (let i = 0; i < 4; i++) await settle(clock, SLACK + 10, a, q)
@@ -671,7 +668,7 @@ describe('a domain that changes lanes', () => {
     const clock = { t: 1_000_000 }
     const owner = createLogIdentity(), writer = createLogIdentity(), sequencer = createLogIdentity()
     const { genesis, facts } = buildLogGenesis({
-      creator: owner, creatorAccountId: 'owner', createdAtMs: clock.t, finality: POLICY, domains: [{ domain: 'notes', isDefaultDomain: true, topics: ['list'] }],
+      creator: owner, creatorAccountId: 'owner', createdAtMs: clock.t, finality: POLICY, domains: [{ domain: 'notes', isDefaultDomain: true, topics: ['list'] }], signers: withPasskey(owner),
       initialAuthority: [...admitAs(writer.publicKeyHex, 'writer'), ...admitAs(sequencer.publicKeyHex, 'reader')],
     })
     const a = open(genesis, owner, clock), w = open(genesis, writer, clock), q = open(genesis, sequencer, clock)
@@ -683,15 +680,10 @@ describe('a domain that changes lanes', () => {
     await write(w, 'authored 1', clock.t + 1)
     await settle(clock, 20, a, w, q)
     const policy = sequencerPolicy(orderingKeyOf(sequencer).publicKeyHex, { ...TIMING, windowMs: 5_000 })
-    // The lane alone names no verifier for it
-    expect(await a.submitAuthority([{ relation: 'domain_lane', domain: 'notes', lane: 'settled-sequence' }])).toMatchObject({ ok: false })
+    // Whoever governs the page doesn't give a domain its order
+    expect(await a.submitAuthority([...SEQUENCER, { relation: 'domain_finality', domain: 'notes', verifier: finalityBinding(policy) }])).toMatchObject({ ok: false, code: 'SIGNERS_BY_STEP' })
     clock.t += 10
-    expect(await a.submitAuthority([
-      { relation: 'registry_entry', name: 'sequencer', ...SEQUENCE_REGISTRY.get('sequencer')! },
-      { relation: 'domain_uses', domain: 'notes', uses: [...STANDARD_USES, 'sequencer'].sort() },
-      { relation: 'domain_lane', domain: 'notes', lane: 'settled-sequence' },
-      { relation: 'domain_finality', domain: 'notes', verifier: finalityBinding(policy) },
-    ])).toMatchObject({ ok: true })
+    await nameOrderers(a, { notes: finalityBinding(policy) }, clock.t, SEQUENCER)
     clock.t += 10
     await write(a, 'sequenced 2', clock.t + 5)
     await write(w, 'sequenced 1', clock.t + 1)
@@ -701,10 +693,7 @@ describe('a domain that changes lanes', () => {
       expect(s.finality('notes').sequence!.height).toBeGreaterThan(0)
     }
     clock.t += 10
-    expect(await a.submitAuthority([
-      { relation: 'domain_lane', domain: 'notes', lane: 'authored-order' },
-      { relation: 'domain_finality', domain: 'notes', verifier: anchorBinding(POLICY) },
-    ])).toMatchObject({ ok: true })
+    await nameOrderers(a, { notes: anchorBinding(POLICY) }, clock.t)
     clock.t += 10
     await write(w, 'authored 3')
     for (let i = 0; i < 4; i++) await settle(clock, SLACK + 10, a, w, q)

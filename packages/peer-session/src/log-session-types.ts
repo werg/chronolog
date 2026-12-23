@@ -76,13 +76,12 @@ export interface DomainPrivacy {
 
 /**
  * A domain's declaration (§1). The genesis lists each domain's initial record; on-log governance
- * rotates its lane, finality and privacy at a cut (`domain_lane`, `domain_finality`, `domain_privacy`).
+ * rotates its finality and privacy at a cut (a step of its signers, `domain_finality`, `domain_privacy`).
  */
 export interface DomainRecord {
   readonly domain: string
   readonly topics: readonly string[]
   readonly isDefaultDomain: boolean
-  readonly lane: OrderingLane
   readonly finality: VerifierBinding
   readonly privacy: DomainPrivacy
   /** Most fuel one fact may spend folding (`ctx.meter` units); absent: `DEFAULT_FACT_FUEL`. */
@@ -99,8 +98,6 @@ export interface DomainOptions {
   readonly domain: string
   readonly topics: readonly string[]
   readonly isDefaultDomain?: boolean
-  /** Default `authored-order`, or `settled-sequence` when `finality` is a sequence policy. */
-  readonly lane?: OrderingLane
   /** Who anchors the domain, or certifies its order; default the log's `finality`. */
   readonly finality?: SettlementPolicy | SequencePolicy
   /** Default `DEFAULT_DOMAIN_PRIVACY` (public, times and authors shown, stored and relayed, no exports). */
@@ -223,6 +220,15 @@ export interface StoredLogEntry {
   readonly authorTime: number
   readonly publicFact?: SignedFact
   readonly encryptedEnvelope?: EncryptedFactEnvelope
+  /** An entry in its own form (docs/ENTRY_FORMAT.md), open or sealed: what a domain of votes holds (`entry-log.ts`). `factId` is the digest of this copy. */
+  readonly entry?: Uint8Array
+}
+
+/** Entries of a domain of votes as they are given to a service. */
+export interface GivenEntry {
+  readonly entry: Uint8Array
+  /** The author's whole key, which the entry names by its id alone. */
+  readonly key: Uint8Array
 }
 
 /** Facts a session learned (`LogSession.onPeerFacts`): inner fact ids of one domain, and where they came from. */
@@ -274,11 +280,11 @@ export interface PublishedCheckpoint extends LogCheckpoint {
 export type BootCheckpoint = LogCheckpoint
 export interface BootResponse {
   /**
-   * The domains answered from their beginning: how many entries and anchor statements this answer
+   * The domains answered from their beginning: how many entries, anchor statements and votes this answer
    * carries of them (an answer cut short on its way is not taken for the page), and whether more
-   * follow `cursors` and `anchorCursors`.
+   * follow `cursors`, `anchorCursors` and `voteCursors`.
    */
-  readonly firstPages: Readonly<Record<string, { readonly entries: number; readonly anchors: number; readonly more: boolean }>>
+  readonly firstPages: Readonly<Record<string, { readonly entries: number; readonly anchors: number; readonly votes: number; readonly more: boolean }>>
   readonly deltaEntries: Readonly<Record<string, readonly StoredLogEntry[]>>
   /** Where each domain's delta ended (pass back as `BootRequest.cursors` or to `pullAfter`). */
   readonly cursors: Readonly<Record<string, string>>
@@ -290,7 +296,12 @@ export interface BootResponse {
    * from the heads the checkpoint names once it starts from it (docs/FINALITY.md).
    */
   readonly anchors: Readonly<Record<string, readonly AnchorStatement[]>>
+  /** The votes on each domain, as `anchors`, and where they ended (`pullAfter`'s `votesAfter`). */
+  readonly votes: Readonly<Record<string, readonly StoredLogEntry[]>>
+  readonly voteCursors: Readonly<Record<string, string>>
   readonly bestCheckpoints: Readonly<Record<string, LogCheckpoint | null>>
+  /** The content those checkpoints consist of, as `getContent` answers for it, for the domains a device has no cursor in: it starts from them without asking again. What is missing here is fetched as any content. */
+  readonly content: readonly TransferredCasNode[]
   readonly authenticated: boolean
   readonly principalHex: string | null
   readonly genesis: DomainLogGenesis
@@ -396,14 +407,9 @@ export interface PutContentBody {
 
 export type PutContentRequest = SignedHostRequest<PutContentBody>
 
-/** An admitted fact waiting to be stored. */
-export interface PendingEntry {
+/** An admitted fact or entry waiting to be stored. */
+export interface PendingEntry extends Omit<StoredLogEntry, 'pruned' | 'domain'> {
   readonly pendingIndex: number
-  readonly factId: string
-  readonly label: FactLabel
-  readonly authorTime: number
-  readonly publicFact?: SignedFact
-  readonly encryptedEnvelope?: EncryptedFactEnvelope
 }
 
 /** A relayed signal as a reader receives it. */
@@ -1002,6 +1008,10 @@ export interface PullAfterResponse {
   readonly next: string
   /** Pass back as `anchorsAfter`. */
   readonly nextAnchors: string
+  /** The votes on the domain that the service holds past `votesAfter` (docs/ENTRY_FORMAT.md §11): they come along, so they cost no request of their own. */
+  readonly votes: readonly StoredLogEntry[]
+  /** Pass back as `votesAfter`. */
+  readonly nextVotes: string
 }
 
 /** A domain's finality as this replica sees it (`LogSession.finality`). */
@@ -1034,11 +1044,11 @@ export interface DomainFinality {
 export interface CertificatePage {
   /** By height, those above the height asked for. */
   readonly certificates: readonly PackedCertificate[]
-  /** Certificates that contradict one another at one height, whatever height was asked for. */
+  /** Certificates that contradict one another, whatever height was asked for. */
   readonly evidence: readonly PackedCertificate[]
   readonly more: boolean
-  /** The highest certificate the service holds (0: none). */
-  readonly height: number
+  /** The end of the longest chain the service holds, under the log's last step if it has a batch of it; null: none. */
+  readonly tip: { readonly height: number; readonly head: string } | null
 }
 
 /** Whether anything can make the domain final: anchor signers, or a verifier that certifies its batches. */

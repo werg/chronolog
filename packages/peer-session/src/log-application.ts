@@ -4892,19 +4892,19 @@ export class LogApplicationSession {
   }
 
   #detachSequence: (() => void) | null = null
-  /** The height of each domain this device last set out to give the service. */
-  readonly #givenHeights = new Map<string, number>()
+  /** The batch of each domain this device last set out to give the service. */
+  readonly #given = new Map<string, string>()
 
   /**
    * A batch this device certified reaches everybody else through the service, and one that settles no
    * entry (it closes a window) comes with nothing else to sync. One member after another looks whether
-   * the service still lacks it, so usually the first one alone gives it. Once for each height: a
+   * the service still lacks it, so usually the first one alone gives it. Once for each batch: a
    * certificate the service refuses waits for the next sync.
    */
   #giveCertificate(domain: string): void {
     const owed = this.session.owedCertificate(domain)
-    if (this.#closed || owed === null || (this.#givenHeights.get(domain) ?? 0) >= owed.height) return
-    this.#givenHeights.set(domain, owed.height)
+    if (this.#closed || owed === null || this.#given.get(domain) === owed.head) return
+    this.#given.set(domain, owed.head)
     const timer = setTimeout(() => {
       // The sync under way may give it
       void (this.#syncing ?? Promise.resolve()).then(() => { if (!this.#closed && this.session.owedCertificate(domain) !== null) this.#kick(0) }, () => undefined)
@@ -5475,9 +5475,11 @@ export class LogApplicationSession {
     let throughMs = this.session.finality(AUTHORITY_DOMAIN).finalThroughMs ?? Number.NEGATIVE_INFINITY, held: string | null = null
     for (const { domain } of this.session.domains) {
       const first = this.session.firstFactAfter(domain, this.#checkpointCut(domain)), { finalThroughMs, sequence } = this.session.finality(domain)
-      // An ordered domain without a batch holds nothing back
-      const limit = first !== null ? first - 1 : sequence?.height === 0 || finalThroughMs === null ? Number.POSITIVE_INFINITY : finalThroughMs
-      if (limit < throughMs) { throughMs = limit; held = first !== null ? domain : held }
+      const published = this.#checkpointCut(domain)
+      // An ordered domain without a batch holds nothing back. Where nothing came after the domain's checkpoint, the authority's goes no further than it: a
+      // new device judges the first by the second, and would read the authority's history for a later one
+      const limit = first !== null ? first - 1 : sequence?.height === 0 || finalThroughMs === null ? Number.POSITIVE_INFINITY : published === Number.NEGATIVE_INFINITY ? finalThroughMs : published
+      if (limit < throughMs) { throughMs = limit; held = first !== null || published !== Number.NEGATIVE_INFINITY ? domain : held }
     }
     return { throughMs, domain: held }
   }
@@ -5486,14 +5488,20 @@ export class LogApplicationSession {
   async #checkpointIfDue(): Promise<void> {
     // A Paranoid log's readers replay: nothing to publish for them
     if (this.#checkpointEvery === 0 || !this.#signsStates() || this.approvalScope === 'every') return
-    for (const { domain } of this.session.domains) if (this.#checkpointDueNow(domain) !== null) await this.#tryCheckpoint(domain)
+    let renewed = false
+    for (const { domain } of this.session.domains) if (this.#checkpointDueNow(domain) !== null) {
+      const before = this.#checkpointCut(domain)
+      await this.#tryCheckpoint(domain)
+      renewed ||= this.#checkpointCut(domain) > before
+    }
     // The authority's too: a cold reader then starts it from its registers (checked against the
     // history in the background, `LogSession.authorityCheckpointChecked`) instead of reading it all.
-    // Last, since the domains' own say how far it may reach
+    // Last, since the domains' own say how far it may reach; and with each of theirs, or a new device
+    // would first ask how the authority stood at their cut
     const owed = this.#checkpointDueNow(AUTHORITY_DOMAIN)
-    if (owed === null) { this.#newReader = false; return }
+    if (owed === null && !renewed) { this.#newReader = false; return }
     // Enough authority facts to be worth a checkpoint of each domain that holds it back
-    for (const _ of owed.by === 'facts' ? this.session.domains : []) {
+    for (const _ of owed?.by === 'facts' ? this.session.domains : []) {
       const { domain } = this.#authorityCut()
       if (domain === null || (this.#checkpointTried.get(domain) ?? Number.NEGATIVE_INFINITY) >= (this.session.finality(domain).finalThroughMs ?? Number.NEGATIVE_INFINITY)) break
       await this.#tryCheckpoint(domain)

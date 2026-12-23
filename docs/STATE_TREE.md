@@ -681,3 +681,38 @@ while the map had, before, more entries than those that were asked for and are t
 
 A judge gives a verdict on a step only by `Edit` and `Value`, and only with a witness that was taken and keys that somebody answers for (§8.8). After any error the state is as it was.
 If several errors apply to one call, which of them comes is not fixed. **So the verdict is only "refused"**: nobody may record or sign which error it was, or two honest judges would differ.
+
+## 9. A path for somebody without the log
+
+`checkPath` in `@chronolog/state-tree/path-check` says what a log has at a path. It needs neither the log nor storage nor a connection, so a Worker, a program and
+another log can all use it. (In workerd install `tree-check.wasm` and the ML-DSA module first.)
+
+**Whoever asks brings:** the log's first signers, from its genesis, the domain and the path. **Whoever answers brings:**
+
+- *The log's steps,* each with the entries that made it: the ask and the words to it. The function takes them by the same rule as the log (`askSigners`, `saySigners`), so in the end it knows who signs now.
+- *Votes* under the last step, each with only its parts `under` and `root` ([The format of an entry, §11](ENTRY_FORMAT.md)). Who counts is on the domain's list `roots:<domain>`, or on `roots` where it has none of its own.
+- *The path's proof* against the root that the votes agree on (§8.7).
+
+In a domain that a committee orders in batches it is the same: its members sign such votes too, and the cut is the date of a batch. They may leave some out, so the cut can be older than the last batch.
+
+**The answer never comes alone.** With what stands at the path, or that nothing does, comes:
+
+| | |
+|---|---|
+| `signedBy` | Whose word it is: the keys, what they count for together, how much it takes, and how much there is |
+| `asOf` | The state has everything dated up to `throughMs`, by the rights as of `authorityMs` |
+| `step` | The step of the log that names these signers |
+| `signers` | Where the next check can start, so that a long chain is walked once |
+
+**The steps alone:** `walkSteps(from, steps)` gives who signs after them, for whoever has no path yet, such as a new device. `checkPath` calls the same function. Before anybody believes that list, enough
+of its signers have to have signed a root under its step.
+
+**What it doesn't show:**
+
+- **That it is true.** Enough signers said so. If a log has a single one, it is one key's word. So a text about it says "signed by 1 of 1", never "proven".
+- **That it is still so.** Something later may have changed it, and whoever answers can keep a later step quiet.
+- **Whoever asks for the first time can be led to an old end of the chain** by a thief with enough *old* keys, of devices that were removed since. Whoever has asked before hands in the step and the time they
+  saw then (`seen`): what doesn't go through that step, or is older, is refused.
+
+**What the function takes on trust is only a hint.** Whether an admitted key is a device or a keyring, and whether a key was removed before, only the log knows. A wrong hint gives other lists, so another step, and no
+vote stands under that. Enough signers of exactly this list signed a root under this step, and honest ones do that only under one that their log has taken.

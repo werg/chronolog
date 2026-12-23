@@ -3,7 +3,7 @@ import { evaluateLogAuthority, isWellFormedObservationCut, logTimeKey, validLogE
 import { deriveInitialQuorumFromGenesis } from './release-track.js'
 import { verifyReleaseObservation } from './release-observation.js'
 import { anchorStatementHash, DEFAULT_SETTLEMENT, MAX_ANCHOR_COVERS, resolveSettlement, signAnchorStatement, verifyAnchorStatement, type AnchorCover, type AnchorStatement, type ResolvedSettlement } from './log-anchors.js'
-import { assertKnownOptions, bytesToHex, compareBytes, hexToBytes, optionKeys, perfCount, perfMax, sha256Sync, utf8 } from '@chronolog/canonical'
+import { assertKnownOptions, bytesToHex, compareBytes, hexToBytes, optionKeys, perfCount, perfMax, sha256Sync, throwHostFault, utf8, sameStep, type StepName } from '@chronolog/canonical'
 import { LOG_PRESENCE_TOPIC, logSignalDomain } from './log-signals.js'
 import type { ReferenceResult } from '@chronolog/datalog'
 import { computeFactId, encodeKernelCbor, importedFactOf, verifyEnvelopeOuter, validateDeclaredContent, flowRulePermitsRead, verifySignedFact, type EncryptedFactEnvelope, type FactPart, type FactLabel, type NegentropyMessage, type SignedFact } from '@chronolog/kernel'
@@ -31,16 +31,17 @@ import { resourceTarget } from './log-authority-view.js'
 import { can as canOn, PAGE } from '@chronolog/authority'
 import { declaredContent } from './log-programs.js'
 import { GENESIS_POSITION } from './domain-records.js'
+import { entryHolds, entryRow, votedOn, votesDomain } from './entry-log.js'
 import { domainFinalityAt, registryAt } from './datalog-authority.js'
 import { inCircle } from './circles.js'
 import { isSeatGroup } from './authority-seats.js'
 import { seatBoxProblem, seatNames } from './seat-secrets.js'
 import { laneSegments, SessionLanes, type LaneSegment } from './log-session-lane.js'
-import { isSequencePolicy, packCertificate, sequenceBatchDigest, unpackCertificate, type PackedCertificate, type SequenceCertificate } from './settled-sequence.js'
+import { isSequencePolicy, packCertificate, sequenceBatchDigest, sequenceMembers, unpackCertificate, type PackedCertificate, type SequenceCertificate } from './settled-sequence.js'
 import { NOTICE_RESULT_BYTES, NOTICE_RESULT_COUNT, packResults, packResultsFromNodes, type ResultNode } from './log-result-nodes.js'
 import { encodeLogWire } from './log-wire.js'
 import { NegentropyIndex } from './negentropy-index.js'
-import type { AuthorityChange, JointEntry, SubmitTogetherResult, DomainRecord, DomainLogGenesis, StoredLogEntry, LogCheckpoint, PublishedCheckpoint, PullAfterResponse, BootRequest, BootCheckpoint, BootResponse, PublishedExportView, ExportedViewPage, ExportedViewLookupBundle, ExportedViewRangeBundle, SubmitEntryResult, RestoreStep, RestoreProgress, RestorePage, TransferredCasNode, PutContentRequest, PendingEntry, RelayedSignal, LogServiceInfo, OpenLogParams, AuthorityFactResult, CertificatePage } from './log-session-types.js'
+import type { AuthorityChange, GivenEntry, JointEntry, SubmitTogetherResult, DomainRecord, DomainLogGenesis, StoredLogEntry, LogCheckpoint, PublishedCheckpoint, PullAfterResponse, BootRequest, BootCheckpoint, BootResponse, PublishedExportView, ExportedViewPage, ExportedViewLookupBundle, ExportedViewRangeBundle, SubmitEntryResult, RestoreStep, RestoreProgress, RestorePage, TransferredCasNode, PutContentRequest, PendingEntry, RelayedSignal, LogServiceInfo, OpenLogParams, AuthorityFactResult, CertificatePage } from './log-session-types.js'
 import {
   type LogPrincipalIdentity,
   createLogIdentity,
@@ -48,7 +49,7 @@ import {
   pseudonymHash,
 } from './log-session-identity.js'
 import { assertCreatorKey, assertForkBaseBeforeGenesis, familyAdmission, targetMatchesLog, computeGenesisLogId, authorityGenesisOf, logRecordsOf, genesisRecordOf, finalityOf, genesisRegistersOf } from './log-session-genesis.js'
-import { MAX_LOCKBOX_PRESENCE, lockboxRecipientDigest, MAX_EXPORTED_VIEW_READ, EXPORTED_VIEW_PAGE_BYTES, RESTORE_PAGE_ENTRIES, DEFAULT_INGRESS_WINDOW_MS, REQUEST_FRESHNESS_MS, PULL_PAGE_ENTRIES, BOOT_DELTA_ENTRIES, SUBMIT_BATCH_ENTRIES, LOG_BATCH_BYTES, acceptsDeflate, LOG_SERVICE_CONTENT_BATCH_BYTES, LOG_SERVICE_CONTENT_BATCH_PLAIN_BYTES, LOG_CHANGED_SIGNAL, LOG_SERVICE_CONTENT_CLOSURE_NODES, LOG_SERVICE_CONTENT_READ_AHEAD, LOG_SERVICE_CONTENT_READ_AHEAD_MAX, LOG_SERVICE_HOLDS_CONTENT_HASHES, NOTICE_MAX_ENTRIES, PUT_CERTIFICATES_BATCH, noticeTag, noticeForGuest, type LogChangeNotice } from './log-session-wire-limits.js'
+import { MAX_LOCKBOX_PRESENCE, lockboxRecipientDigest, MAX_EXPORTED_VIEW_READ, EXPORTED_VIEW_PAGE_BYTES, RESTORE_PAGE_ENTRIES, DEFAULT_INGRESS_WINDOW_MS, REQUEST_FRESHNESS_MS, errorMessage, PULL_PAGE_ENTRIES, BOOT_DELTA_ENTRIES, SUBMIT_BATCH_ENTRIES, LOG_BATCH_BYTES, acceptsDeflate, LOG_SERVICE_CONTENT_BATCH_BYTES, LOG_SERVICE_CONTENT_BATCH_PLAIN_BYTES, LOG_CHANGED_SIGNAL, LOG_SERVICE_CONTENT_CLOSURE_NODES, LOG_SERVICE_CONTENT_READ_AHEAD, LOG_SERVICE_CONTENT_READ_AHEAD_MAX, LOG_SERVICE_HOLDS_CONTENT_HASHES, NOTICE_MAX_ENTRIES, PUT_CERTIFICATES_BATCH, noticeTag, noticeForGuest, type LogChangeNotice } from './log-session-wire-limits.js'
 import { CHRONOLOG_PROTOCOL, isCircle } from '@chronolog/protocol'
 import { LogStoreKeys, type StoredGenesis, ofThisBuild, encodeRecord, decodeRecord, type StoredAuthority, type StoredLogMeta, ContentState, contentNamer, type ContentMark } from './log-session-storage.js'
 import {
@@ -161,10 +162,14 @@ const EntryKeys = {
     `${LogStoreKeys.domain(logId, domain)}/as/${bytesToHex(sha256Sync(utf8(signer))).slice(0, 32)}/${logTimeKey(seq)}`,
   /** Certificates of a `settled-sequence` domain, by height and batch digest. */
   certificates: (logId: string, domain: string) => `${LogStoreKeys.domain(logId, domain)}/qc/`,
-  /** The certificates one height holds (two prove the members' fault). */
-  certificateSlot: (logId: string, domain: string, height: number) => `${LogStoreKeys.domain(logId, domain)}/qs/${logTimeKey(height)}`,
+  certificate: (logId: string, domain: string, height: number, digest: string) => `${LogStoreKeys.domain(logId, domain)}/qc/${logTimeKey(height)}-${digest}`,
+  /** The certificates of one step at one height (two prove the members' fault). */
+  certificateSlot: (logId: string, domain: string, step: string, height: number) => `${LogStoreKeys.domain(logId, domain)}/qs/${step}/${logTimeKey(height)}`,
+  /** The certificates that go on from another step's batch, of one step: two prove the fault of whoever orders under it. */
+  certificateFirsts: (logId: string, domain: string, step: string) => `${LogStoreKeys.domain(logId, domain)}/qf/${step}`,
+  /** `CertificateTip`. */
   certificateTip: (logId: string, domain: string) => `${LogStoreKeys.domain(logId, domain)}/qt`,
-  /** The heights that hold certificates of two batches (evidence), as the keys of both. */
+  /** The certificates that contradict another one (evidence), by their keys. */
   contested: (logId: string, domain: string) => `${LogStoreKeys.domain(logId, domain)}/qe/`,
   duty: (logId: string, domain: string) => `${LogStoreKeys.domain(logId, domain)}/duty`,
   /** The logs that owe a statement with no further write, and when (service clock): a service that starts wakes just these. */
@@ -199,6 +204,9 @@ function entryContent(entry: StoredLogEntry): readonly string[] {
   return entry.publicFact !== undefined ? declaredContent(entry.publicFact) : entry.encryptedEnvelope?.content ?? []
 }
 
+
+/** The end of the longest chain held, by its last batch: under the log's last step once a batch of it came. */
+interface CertificateTip { readonly height: number; readonly head: string; readonly step: StepName }
 
 /** Most contradicting certificates one page carries. */
 const MAX_EVIDENCE_CERTIFICATES = 8
@@ -243,14 +251,17 @@ function requestProblem(req: SignedHostRequest, action: HostRequestAction, logId
 }
 
 /** The author time an entry shows, or null when its envelope hides it. */
-function shownAuthorTime(entry: Pick<StoredLogEntry, 'publicFact' | 'encryptedEnvelope'>): number | null {
-  const t = entry.publicFact?.authorTime ?? entry.encryptedEnvelope?.authorTime
+function shownAuthorTime(entry: Partial<StoredLogEntry>): number | null {
+  const t = entry.entry === undefined ? entry.publicFact?.authorTime ?? entry.encryptedEnvelope?.authorTime : entry.authorTime
   return typeof t === 'number' && Number.isSafeInteger(t) && t >= 0 ? t : null
 }
 
+/** One of a call's entries: a fact, a sealed one, or an entry of a domain of votes with its author's key. */
+type SubmitItem = { readonly publicFact?: SignedFact; readonly encryptedEnvelope?: EncryptedFactEnvelope } & Partial<GivenEntry>
+
 /** A `submitEntries` call waiting in its domain's queue. */
 interface SubmitWaiter {
-  readonly items: readonly { readonly publicFact?: SignedFact; readonly encryptedEnvelope?: EncryptedFactEnvelope }[]
+  readonly items: readonly SubmitItem[]
   readonly resolve: (results: readonly SubmitEntryResult[]) => void
   readonly reject: (err: unknown) => void
 }
@@ -1235,15 +1246,15 @@ export class LogService {
       /** Lockboxes of epochs the fact starts or lists; kept only if the fact settles, and it settles only if they are all kept. */
       readonly lockboxes?: readonly GroupLockbox[]
       /** Entry and statement cursors for an optional authority pull in the same round trip. */
-      readonly catchUp?: { readonly entries: string; readonly anchors: string }
+      readonly catchUp?: { readonly entries: string; readonly anchors: string; readonly votes: string }
     },
   ): Promise<AuthorityFactResult> {
     const result = await this.#run(() => this.#submitAuthorityFact(logId, fact, options))
     const cursor = options?.catchUp
-    if (!result.ok || typeof cursor?.entries !== 'string' || typeof cursor.anchors !== 'string') return result
+    if (!result.ok || typeof cursor?.entries !== 'string' || typeof cursor.anchors !== 'string' || typeof cursor.votes !== 'string') return result
     // Pull through the ordinary reader after the write commits. The pull is an optional shortcut:
     // a failure reading the page cannot undo the write or hide its accepted receipt.
-    const authorityPage = await this.pullAfter(logId, AUTHORITY_DOMAIN, cursor.entries, { anchorsAfter: cursor.anchors }).catch(() => undefined)
+    const authorityPage = await this.pullAfter(logId, AUTHORITY_DOMAIN, cursor.entries, { anchorsAfter: cursor.anchors, votesAfter: cursor.votes }).catch(() => undefined)
     return authorityPage === undefined ? result : { ...result, authorityPage }
   }
 
@@ -1265,9 +1276,10 @@ export class LogService {
     const genesis = this.#logs.get(logId)?.genesis
     const spec = genesis === undefined ? undefined : genesisRecordOf(genesis, entry.domain)
     if (spec !== undefined && domainLabel(spec) === 'public') {
+      // Votes go by their tags alone: what they decide is no part of a write's group.
       // A bounded, complete group only. Never include authority, ciphertext,
       // private domains, or partial groups such as a command without its claim.
-      if (announced.publicBatch !== null && (this.signalListener !== null || this.#watchers.size > 0)) {
+      if (entry.entry === undefined && announced.publicBatch !== null && (this.signalListener !== null || this.#watchers.size > 0)) {
         const batch = announced.publicBatch ??= { domain: entry.domain, facts: [], bytes: 0 }
         if (!entry.publicFact || entry.domain === AUTHORITY_DOMAIN || entry.domain !== batch.domain ||
           batch.facts.length >= NOTICE_MAX_ENTRIES ||
@@ -1296,7 +1308,7 @@ export class LogService {
    * earlier than its own, and behind the checkpoint that let the body go.
    */
   #stripBody(key: string, entry: StoredLogEntry, prunedAt?: number): void {
-    const {publicFact, encryptedEnvelope, ...stub} = entry
+    const {publicFact, encryptedEnvelope, entry: _entry, ...stub} = entry
     this.#put(key, prunedAt !== undefined ? {...stub, authorTime: prunedAt, pruned: true} : stub)
   }
 
@@ -1388,15 +1400,14 @@ export class LogService {
     const logId = log.genesis.logId, spec = genesisRecordOf(log.genesis, domain), again = typeof which === 'number'
     for (const [at, ids] of byHeight) {
       if (at === 0) {
-        const from = log.authority.domainLane.get(domain)?.find(s => s.lane === 'settled-sequence')?.from ?? Number.POSITIVE_INFINITY
+        const from = log.authority.domainFinality.get(domain)?.find(s => isSequencePolicy(s.verifier.policy))?.from ?? Number.POSITIVE_INFINITY
         const checkpoint = await this.#get<LogCheckpoint>(EntryKeys.checkpoint(logId, domain))
         if (checkpoint !== null && checkpoint.throughMs >= from - 1) await this.#forgetEntries(log, domain, ids, { again })
         continue
       }
       const settled = new Set<string>()
-      for (const key of (await this.#get<readonly string[]>(EntryKeys.certificateSlot(logId, domain, at))) ?? []) {
-        const packed = await this.#get<PackedCertificate>(EntryKeys.certificates(logId, domain) + key)
-        if (packed !== null) for (const id of unpackCertificate(logId, domain, packed).batch.ids) settled.add(id)
+      for (const { value } of await this.#scan(`${EntryKeys.certificates(logId, domain)}${logTimeKey(at)}-`)) {
+        for (const id of unpackCertificate(logId, domain, decodeRecord<PackedCertificate>(value)).batch.ids) settled.add(id)
       }
       if (settled.size === 0) continue
       // A private batch may name the facts inside the sealed entries, which only members can match
@@ -1858,6 +1869,8 @@ export class LogService {
       const cursors: Record<string, string> = {}
       const anchorCursors: Record<string, string> = {}
       const anchors: Record<string, readonly AnchorStatement[]> = {}
+      const votes: Record<string, readonly StoredLogEntry[]> = {}
+      const voteCursors: Record<string, string> = {}
       const logId = request.logId
       const firstPages: Record<string, BootResponse['firstPages'][string]> = {}
       const visibleSpecs = logRecordsOf(log.genesis).filter(spec => domainLabel(spec) === 'public' || authenticated)
@@ -1879,32 +1892,38 @@ export class LogService {
           // Read independent indexes together from committed storage without holding the write queue.
           // A checkpoint starts from its own signer heads, never the beginning of each chain.
           const skipAnchors = known === undefined && best !== null
-          const [page, statements] = await readTogether(
+          const [page, statements, voted] = await readTogether(
             this.#entryPage(logId, domain, cursor, BOOT_DELTA_ENTRIES, true),
             skipAnchors || this.#policiesOf(log, domain).length === 0
               ? Promise.resolve({ anchors: [], more: false, next: '' })
               : this.#anchorPage(logId, domain, '', PULL_PAGE_ENTRIES, anchorsFromOf(request.anchorsFrom?.[domain])),
+            // As the entries: past the checkpoint's cut. A device that holds a cursor pulls them from its own
+            this.#votePage(log, domain, known === undefined ? cursor : undefined, BOOT_DELTA_ENTRIES, true),
           )
-          return { domain, best, known, skipAnchors, page, statements }
+          return { domain, best, known, skipAnchors, page, statements, voted }
         })),
         principalHex ? this.#lockboxesForCommitted(log, principalHex) : Promise.resolve([]),
       )
-      for (const { domain, best, known, skipAnchors, page, statements } of domainResults) {
+      const roots = domainResults.flatMap(({ best, known }) => known === undefined ? best?.bundle?.roots ?? [] : [])
+      // Without it the device asks for the same, one round later
+      const content = roots.length === 0 ? [] : (await this.getContent(logId, roots, { encodings: ['deflate-raw'], closure: true }).catch(() => ({ nodes: [] }))).nodes
+      for (const { domain, best, known, skipAnchors, page, statements, voted } of domainResults) {
         bestCheckpoints[domain] = best
         deltaEntries[domain] = page.entries
         cursors[domain] = page.next
+        if (known === undefined) { votes[domain] = voted.entries; voteCursors[domain] = voted.next }
         if (skipAnchors) continue
         anchors[domain] = statements.anchors
         anchorCursors[domain] = statements.next
         // Completeness belongs to a domain. A partial sibling must not force another
         // authority read, or another pull of a complete application history.
         if (known === undefined && best === null && request.anchorsFrom?.[domain] === undefined) {
-          firstPages[domain] = { entries: page.entries.length, anchors: statements.anchors.length, more: page.more || statements.more }
+          firstPages[domain] = { entries: page.entries.length, anchors: statements.anchors.length, votes: voted.entries.length, more: page.more || statements.more || voted.more }
         }
       }
       return {
         authenticated, principalHex, genesis: log.genesis,
-        firstPages, bestCheckpoints, deltaEntries, cursors, anchorCursors, anchors, nowMs: this.#now(), groupEpochs, ...(prefetch ? { prefetch } : {}),
+        firstPages, bestCheckpoints, content, deltaEntries, cursors, anchorCursors, anchors, votes, voteCursors, nowMs: this.#now(), groupEpochs, ...(prefetch ? { prefetch } : {}),
         lockboxes,
       }
     })()
@@ -1935,9 +1954,7 @@ export class LogService {
     logId: string,
     params: {
       readonly domain: string
-      readonly publicFact?: SignedFact
-      readonly encryptedEnvelope?: EncryptedFactEnvelope
-    },
+    } & SubmitItem,
   ): Promise<SubmitEntryResult> {
     return this.submitEntries(logId, { domain: params.domain, items: [params] }).then(r => r[0]!)
   }
@@ -1947,7 +1964,7 @@ export class LogService {
     logId: string,
     params: {
       readonly domain: string
-      readonly items: readonly { readonly publicFact?: SignedFact; readonly encryptedEnvelope?: EncryptedFactEnvelope }[]
+      readonly items: readonly SubmitItem[]
       readonly content?: PutContentRequest
     },
   ): Promise<readonly SubmitEntryResult[]> {
@@ -2051,13 +2068,13 @@ export class LogService {
   async #submitEntries(
     logId: string,
     domain: string,
-    items: readonly { readonly publicFact?: SignedFact; readonly encryptedEnvelope?: EncryptedFactEnvelope }[],
+    items: readonly SubmitItem[],
     inlineNodes?: ReadonlyMap<string, Uint8Array>,
   ): Promise<SubmitEntryResult[]> {
     this.#touched.add(logId)
     const log = this.#logs.get(logId) ?? (await this.#load(logId))
     if (!log || log.deleted) return items.map(() => ({ ok: false, code: 'UNKNOWN_LOG', reason: `Log ${logId} not found` }))
-    const spec = log.genesis.domains.find(d => d.domain === domain)
+    const spec = genesisRecordOf(log.genesis, domain), on = votedOn(domain)
     if (!spec || domain === AUTHORITY_DOMAIN) return items.map(() => ({ ok: false, code: 'UNKNOWN_DOMAIN', reason: `Domain ${domain} not found` }))
     if (items.length > SUBMIT_BATCH_ENTRIES) throw new Error(`SUBMIT_BATCH_TOO_LARGE: at most ${SUBMIT_BATCH_ENTRIES} entries`)
     const batch = new Map<string, PendingEntry>()
@@ -2067,7 +2084,7 @@ export class LogService {
     }
     const evaluations = new Map<number, AuthorityRegisters>()
     const admitted: (SubmitEntryResult | PendingEntry)[] = []
-    for (const item of items) admitted.push(await this.#admitEntry(log, logId, spec, { domain, ...item }, batch, evaluations))
+    for (const item of items) admitted.push(on === null ? await this.#admitEntry(log, logId, spec, { domain, ...item }, batch, evaluations) : await this.#admitVote(log, spec, on, item, batch, evaluations))
     const pending = [...batch.values()]
     if (pending.length === 0) return admitted as SubmitEntryResult[]
     if (inlineNodes !== undefined && inlineNodes.size > 0) {
@@ -2075,16 +2092,55 @@ export class LogService {
       const map = announced.inlineNodes ??= new Map<string, Uint8Array>()
       for (const [h, b] of inlineNodes) map.set(h, b)
     }
-    const skew = this.#maxFutureSkewMs(log.genesis, domain)
+    const skew = this.#maxFutureSkewMs(log.genesis, on ?? domain)
     const entries: StoredLogEntry[] = []
-    for (const p of pending) {
-      entries.push(await this.#storeEntry(logId, { domain, label: p.label, factId: p.factId, authorTime: p.authorTime,
-        ...(p.publicFact ? { publicFact: p.publicFact } : {}), ...(p.encryptedEnvelope ? { encryptedEnvelope: p.encryptedEnvelope } : {}) }, skew))
-    }
+    for (const { pendingIndex: _index, ...p } of pending) entries.push(await this.#storeEntry(logId, { domain, ...p }, skew))
     for (const entry of entries) {
       await this.#negentropy(logId, domain).insert({timestamp:entry.authorTime, id:entry.factId})
     }
     return admitted.map(a => 'pendingIndex' in a ? { ok: true, entry: entries[a.pendingIndex]! } : a)
+  }
+
+  /**
+   * Check one entry of the votes on `on`: whoever a policy of that domain ever let vote may write there. Which votes
+   * count for which times, and what they come to, is for the replicas.
+   */
+  async #admitVote(log: HostLogState, spec: DomainRecord, on: string, { entry: bytes, key }: SubmitItem, batch: Map<string, PendingEntry>, evaluations: Map<number, AuthorityRegisters>): Promise<SubmitEntryResult | PendingEntry> {
+    const refuse = (code: 'INVALID_SIGNATURE' | 'UNAUTHORIZED' | 'PRINCIPAL_SUSPENDED' | 'BEFORE_GENESIS', reason: string) => ({ ok: false, code, reason }) as const
+    if (!(bytes instanceof Uint8Array) || !(key instanceof Uint8Array)) return refuse('INVALID_SIGNATURE', `${spec.domain} holds entries, each given with its author's key`)
+    let read: ReturnType<typeof entryRow>
+    try { read = entryRow(log.genesis.logId, spec, bytes) } catch (err) { throwHostFault(err); return refuse('INVALID_SIGNATURE', errorMessage(err)) }
+    const { row, outer } = read, { logId, createdAtMs } = log.genesis, keyHex = bytesToHex(key)
+    const held = batch.get(row.factId) ?? await this.#stored(logId, spec.domain, row.factId)
+    if (held !== null) return 'pendingIndex' in held ? held : { ok: true, entry: held }
+    if (!entryHolds(outer, key)) return refuse('INVALID_SIGNATURE', 'The entry\'s signature does not hold for this key')
+    if (this.#isSuspended(log, keyHex)) return refuse('PRINCIPAL_SUSPENDED', `Principal ${keyHex.slice(0, 12)} is suspended on this service`)
+    if (!await this.#mayVote(log, on, keyHex)) return refuse('UNAUTHORIZED', `Principal ${keyHex.slice(0, 12)} signs nothing for ${on}`)
+    if (row.authorTime < createdAtMs) return refuse('BEFORE_GENESIS', `BEFORE_GENESIS: dated ${row.authorTime}, before the log was created at ${createdAtMs}`)
+    const skew = this.#maxFutureSkewMs(log.genesis, on)
+    if (row.authorTime > this.#now() + skew) return { ok: false, code: 'FACT_FROM_FUTURE', retryAtMs: row.authorTime - skew, reason: `FACT_FROM_FUTURE: dated more than ${skew} ms ahead; retry at ${row.authorTime - skew}` }
+    if ('sealing' in outer.entry) {
+      const { epoch } = outer.entry.sealing, epochs = log.authority.groups.get(row.label)
+      if (epochs?.commitments.has(epoch) !== true) return refuse('UNAUTHORIZED', `Group ${row.label} has no epoch ${epoch} on the log`)
+      if (epoch < epochs.minWriteEpoch) return { ok: false, code: 'EPOCH_ROTATION_REQUIRED', group: row.label, minWriteEpoch: epochs.minWriteEpoch, receivedEpoch: epoch }
+      if (await this.#epochOver(log, row.label, epoch, row.authorTime, evaluations)) return { ok: false, code: 'EPOCH_EXPIRED', group: row.label, epoch, reason: `EPOCH_EXPIRED: a reader of ${row.label}@${epoch} lost read before ${row.authorTime}; start the next epoch and seal it again` }
+    }
+    const { domain: _domain, ...pending } = row, admitted = { pendingIndex: batch.size, ...pending }
+    batch.set(row.factId, admitted)
+    return admitted
+  }
+
+  /** Whether a policy of `domain` names this key, or a role that it held at some state of the authority. */
+  async #mayVote(log: HostLogState, domain: string, keyHex: string): Promise<boolean> {
+    if ((log.authority.domainFinality.get(domain) ?? []).some(({ verifier: { policy } }) => isSequencePolicy(policy) && sequenceMembers(policy).some(m => m.key === keyHex))) return true
+    for (const policy of this.#policiesOf(log, domain)) if (await this.#maySign(log, policy, keyHex)) return true
+    return false
+  }
+
+  /** Whether a reader of `label`'s epoch had lost read by `atMs`: what is sealed for it then would still reach them. */
+  async #epochOver(log: HostLogState, label: string, epoch: number, atMs: number, evaluations: Map<number, AuthorityRegisters>): Promise<boolean> {
+    const registers = await this.#registersAt(log, atMs, evaluations)
+    return epochReaderExpired(() => authorityStateOf(authorityGenesisOf(log.genesis), registers, registers === log.authority ? log.authorityEval : undefined), registers, label, epoch, atMs)
   }
 
   /**
@@ -2351,9 +2407,7 @@ export class LogService {
     if (params.encryptedEnvelope !== undefined) {
       const env = params.encryptedEnvelope
       const judgedAt = shown ?? this.#now()
-      const registers = await this.#registersAt(log, judgedAt, evaluations)
-      const stateOf = () => authorityStateOf(authorityGenesisOf(log.genesis), registers, registers === log.authority ? log.authorityEval : undefined)
-      if (epochReaderExpired(stateOf, registers, env.label, env.epoch, judgedAt)) {
+      if (await this.#epochOver(log, env.label, env.epoch, judgedAt, evaluations)) {
         return { ok: false, code: 'EPOCH_EXPIRED', group: env.label, epoch: env.epoch, reason: `EPOCH_EXPIRED: a reader of ${env.label}@${env.epoch} lost read before ${judgedAt}; start the next epoch and rewrap` }
       }
     }
@@ -2516,7 +2570,7 @@ export class LogService {
 
   /** Check a read of `domain`: public, or a signed `pull` request by a reader of the log. */
   async #checkDomainRead(log: HostLogState, domain: string, reader: SignedHostRequest<{ readonly domain: string }> | undefined): Promise<DomainRecord> {
-    const spec = logRecordsOf(log.genesis).find(d => d.domain === domain)
+    const spec = genesisRecordOf(log.genesis, domain)
     if (!spec) throw new Error(`UNKNOWN_DOMAIN:${domain}`)
     if (domainLabel(spec) !== 'public' || reader !== undefined) {
       if (reader === undefined || reader.body.domain !== domain) throw new Error('PULL_UNAUTHORIZED')
@@ -2528,28 +2582,36 @@ export class LogService {
 
   /**
    * A page of a domain's entries after `cursor` ('' from the start; `next` of the last page or of
-   * `boot`), with the anchor statements held after `anchorsAfter`. Cursors are the service's own:
+   * `boot`), with the anchor statements held after `anchorsAfter` and the votes after `votesAfter`. Cursors are the service's own:
    * they page, they order nothing.
    */
   async #pullAfterPage(
-    logId: string,
+    log: HostLogState,
     domain: string,
     cursor: string,
     options: {
       readonly anchorsAfter?: string
       readonly anchorsFrom?: readonly (readonly [string, number])[]
+      readonly votesAfter?: string
       readonly limit?: number
     } | undefined,
     committedOnly: boolean,
   ): Promise<PullAfterResponse> {
-    if (typeof cursor !== 'string') throw new Error('PULL_CURSOR_INVALID')
-    const limit = Math.max(1, Math.min(PULL_PAGE_ENTRIES, Math.floor(options?.limit ?? PULL_PAGE_ENTRIES)))
+    if (typeof cursor !== 'string' || !['undefined', 'string'].includes(typeof options?.votesAfter)) throw new Error('PULL_CURSOR_INVALID')
+    const logId = log.genesis.logId, limit = Math.max(1, Math.min(PULL_PAGE_ENTRIES, Math.floor(options?.limit ?? PULL_PAGE_ENTRIES)))
     const from = anchorsFromOf(options?.anchorsFrom)
-    const [page, anchors] = await readTogether(
+    const [page, anchors, votes] = await readTogether(
       this.#entryPage(logId, domain, cursor, limit, committedOnly),
       this.#anchorPage(logId, domain, options?.anchorsAfter ?? '', limit, from),
+      this.#votePage(log, domain, options?.votesAfter, limit, committedOnly),
     )
-    return { entries: page.entries, anchors: anchors.anchors, more: page.more || anchors.more, next: page.next, nextAnchors: anchors.next }
+    return { entries: page.entries, anchors: anchors.anchors, votes: votes.entries, more: page.more || anchors.more || votes.more, next: page.next, nextAnchors: anchors.next, nextVotes: votes.next }
+  }
+
+  /** The votes on `domain` after a cursor of their own. Nothing is read where nobody was asked for them, or nobody ever votes. */
+  #votePage(log: HostLogState, domain: string, cursor: string | undefined, limit: number, committedOnly: boolean): Promise<{ entries: StoredLogEntry[]; more: boolean; next: string }> {
+    if (cursor === undefined || (log.authority.domainFinality.get(domain) ?? []).length === 0) return Promise.resolve({ entries: [], more: false, next: cursor ?? '' })
+    return this.#entryPage(log.genesis.logId, votesDomain(domain), cursor, limit, committedOnly)
   }
 
   pullAfter(
@@ -2567,6 +2629,8 @@ export class LogService {
        * came before (docs/FINALITY.md "Statements from a checkpoint").
        */
       readonly anchorsFrom?: readonly (readonly [string, number])[]
+      /** The cursor of the votes on the domain (`nextVotes` of the last page), '' from the first; absent: none are given. */
+      readonly votesAfter?: string
       readonly limit?: number
     },
   ): Promise<PullAfterResponse> {
@@ -2576,13 +2640,13 @@ export class LogService {
         let log = this.#logs.get(logId)
         if (log === undefined || log.deleted) log = await this.#run(() => this.#getLog(logId))
         await this.#checkDomainRead(log, domain, undefined)
-        return this.#pullAfterPage(logId, domain, cursor, options, true)
+        return this.#pullAfterPage(log, domain, cursor, options, true)
       })()
     }
     return this.#run(async () => {
       const log = await this.#getLog(logId)
       await this.#checkDomainRead(log, domain, options?.reader)
-      return this.#pullAfterPage(logId, domain, cursor, options, false)
+      return this.#pullAfterPage(log, domain, cursor, options, false)
     })
   }
 
@@ -2695,28 +2759,33 @@ export class LogService {
   /**
    * Keep and relay certificates of `domain`'s batches, given by anyone: each must be valid by the
    * domain's own verifier under a binding the authority states, and not be dated past that binding's
-   * future skew. Two different batches at one height are both kept (evidence); a third is refused.
-   * `accepted` counts those kept or held already.
+   * future skew. Two different batches at one height under one step are both kept (evidence); a third is refused.
+   * `accepted` counts those kept or held already. `lacks` is the lowest height whose batch the ones
+   * given here go on from and this service does not hold; null if there is none.
    */
-  putCertificates(logId: string, domain: string, certificates: readonly PackedCertificate[]): Promise<{ readonly accepted: number; readonly rejected: readonly { readonly index: number; readonly reason: string }[] }> {
+  putCertificates(logId: string, domain: string, certificates: readonly PackedCertificate[]): Promise<{ readonly accepted: number; readonly lacks: number | null; readonly rejected: readonly { readonly index: number; readonly reason: string }[] }> {
     return this.#run(async () => {
       if (!Array.isArray(certificates) || certificates.length > PUT_CERTIFICATES_BATCH) throw new Error(`CERTIFICATES_BATCH_INVALID: at most ${PUT_CERTIFICATES_BATCH} certificates`)
       const log = await this.#getLog(logId)
       const segments = this.#laneSegmentsOf(log, domain)
-      let accepted = 0
+      const accepted: PackedCertificate[] = []
       const rejected: { index: number; reason: string }[] = []
       for (const [index, packed] of (certificates as readonly PackedCertificate[]).entries()) {
         const reason = await this.#putCertificate(log, domain, segments, packed)
-        if (reason === null) accepted += 1
+        if (reason === null) accepted.push(packed)
         else rejected.push({ index, reason })
       }
-      return { accepted, rejected }
+      let lacks: number | null = null
+      for (const { height, prev } of accepted) {
+        if (height > 1 && height - 1 < (lacks ?? height) && (await this.#getBytes(EntryKeys.certificate(logId, domain, height - 1, prev))) === null) lacks = height - 1
+      }
+      return { accepted: accepted.length, rejected, lacks }
     })
   }
 
   #laneSegmentsOf(log: HostLogState, domain: string): readonly LaneSegment[] {
     if (domain === AUTHORITY_DOMAIN || !log.genesis.domains.some(d => d.domain === domain)) throw new Error(`UNKNOWN_DOMAIN:${domain}`)
-    const segments = laneSegments(log.authority.domainLane.get(domain) ?? [], log.authority.domainFinality.get(domain) ?? [])
+    const segments = laneSegments(log.authority.domainFinality.get(domain) ?? [])
     if (!segments.some(s => s.lane === 'settled-sequence')) throw new Error(`DOMAIN_LANE_AUTHORED: ${domain} settles no batches`)
     return segments
   }
@@ -2725,9 +2794,8 @@ export class LogService {
     const { logId } = log.genesis
     let c: SequenceCertificate
     try { c = unpackCertificate(logId, domain, packed) } catch { return 'CERTIFICATE_INVALID' }
-    const prefix = EntryKeys.certificates(logId, domain)
-    const at = `${logTimeKey(c.batch.height)}-`
-    const key = prefix + at + sequenceBatchDigest(logId, domain, c.batch)
+    const { height, prev, step } = c.batch, digest = sequenceBatchDigest(logId, domain, c.batch)
+    const key = EntryKeys.certificate(logId, domain, height, digest)
     if ((await this.#getBytes(key)) !== null) return null
     const lanes = new SessionLanes({ logId, onReady: () => undefined, loadBody: ref => this.#verifierBody(ref) })
     const bindings = lanes.bindings(segments, (name, position) => registryAt(log.authority, name, Math.max(position, GENESIS_POSITION)))
@@ -2735,18 +2803,33 @@ export class LogService {
     if (c.batch.atMs > this.#now() + skew) return 'CERTIFICATE_FROM_FUTURE'
     // The verifier alone says whose certificate it is: the service holds no rule of its own
     if ((await lanes.runtime.take(c, bindings)) !== 'added') return 'CERTIFICATE_UNVERIFIED'
-    const slot = EntryKeys.certificateSlot(logId, domain, c.batch.height)
-    const others = (await this.#get<readonly string[]>(slot)) ?? []
-    if (others.length >= 2) return 'CERTIFICATE_HEIGHT_FULL'
-    this.#put(slot, [...others, key.slice(prefix.length)])
+    if (!(await this.#noteCertificate(EntryKeys.certificateSlot(logId, domain, step.hash, height), logId, domain, key))) return 'CERTIFICATE_HEIGHT_FULL'
     this.#put(key, packCertificate(c))
-    const tip = EntryKeys.certificateTip(logId, domain)
-    if (c.batch.height > ((await this.#get<number>(tip)) ?? 0)) this.#put(tip, c.batch.height)
-    if (others.length === 1) for (const k of [...others, key.slice(prefix.length)]) this.#put(EntryKeys.contested(logId, domain) + k, 1)
+    // One that goes on from another step's batch is the first of its own, whichever of the two came sooner
+    const below = height === 1 ? null : await this.#get<PackedCertificate>(EntryKeys.certificate(logId, domain, height - 1, prev))
+    const firsts = height === 1 || (below !== null && !sameStep(below.step, step)) ? [{ key, step }] : []
+    for (const row of await this.#scan(`${EntryKeys.certificates(logId, domain)}${logTimeKey(height + 1)}-`)) {
+      const above = decodeRecord<PackedCertificate>(row.value)
+      if (above.prev === digest && !sameStep(above.step, step)) firsts.push({ key: row.key, step: above.step })
+    }
+    for (const first of firsts) await this.#noteCertificate(EntryKeys.certificateFirsts(logId, domain, first.step.hash), logId, domain, first.key)
+    const tipKey = EntryKeys.certificateTip(logId, domain), tip = await this.#get<CertificateTip>(tipKey), last = bindings.at(-1)!.step
+    const later = tip !== null && sameStep(tip.step, step) ? height > tip.height : sameStep(step, last) || tip === null || (!sameStep(tip.step, last) && height > tip.height)
+    if (later) this.#put(tipKey, { height, head: digest, step } satisfies CertificateTip)
     this.#appended.add(logId)
     this.#announce(logId).statements = true
     await this.#forgetHidden(log, domain, c.batch.height)
     return null
+  }
+
+  /** Note a certificate where at most one may be; false if two are there. The second makes both evidence. */
+  async #noteCertificate(at: string, logId: string, domain: string, key: string): Promise<boolean> {
+    const keys = (await this.#get<readonly string[]>(at)) ?? [], own = key.slice(EntryKeys.certificates(logId, domain).length)
+    if (keys.includes(own)) return true
+    if (keys.length >= 2) return false
+    this.#put(at, [...keys, own])
+    if (keys.length === 1) for (const k of [...keys, own]) this.#put(EntryKeys.contested(logId, domain) + k, 1)
+    return true
   }
 
   async #verifierBody(ref: string): Promise<Uint8Array> {
@@ -2757,7 +2840,8 @@ export class LogService {
 
   /**
    * `domain`'s certificates above `height`, by height, with those that contradict one another. A
-   * height is all a reader names: it goes on from its own chain, with any service holding the log.
+   * height is all a reader names: it goes on from its own chain, with any service holding the log. If it can't
+   * reach `tip` from there, the chain branched off below, and the reader asks again from further down (`SequenceRuntime.lacks`).
    */
   certificatesAfter(
     logId: string,
@@ -2785,8 +2869,8 @@ export class LogService {
         const held = await this.#get<PackedCertificate>(prefix + row.key.slice(contested.length))
         if (held) evidence.push(held)
       }
-      const last = await this.#get<number>(EntryKeys.certificateTip(logId, domain))
-      return { certificates, evidence, more, height: last ?? 0 }
+      const tip = await this.#get<CertificateTip>(EntryKeys.certificateTip(logId, domain))
+      return { certificates, evidence, more, tip: tip === null ? null : { height: tip.height, head: tip.head } }
     })
   }
 
@@ -3104,7 +3188,7 @@ export class LogService {
   }> {
     return this.#run(async () => {
       const log = await this.#getLog(logId)
-      const dom = logRecordsOf(log.genesis).find(d=>d.domain===domain)
+      const dom = genesisRecordOf(log.genesis, domain)
       if (!dom) throw new Error(`UNKNOWN_DOMAIN:${domain}`)
       if (domainLabel(dom) !== 'public' || options?.reader !== undefined) {
         if (options?.reader === undefined || options.reader.body.domain !== domain) throw new Error('PULL_UNAUTHORIZED')
@@ -3126,7 +3210,7 @@ export class LogService {
   ): Promise<readonly StoredLogEntry[]> {
     return this.#run(async () => {
       const log = await this.#getLog(logId)
-      const dom = logRecordsOf(log.genesis).find(d=>d.domain===domain)
+      const dom = genesisRecordOf(log.genesis, domain)
       if (!dom) throw new Error(`UNKNOWN_DOMAIN:${domain}`)
       if (domainLabel(dom) !== 'public' || options?.reader !== undefined) {
         if (options?.reader === undefined || options.reader.body.domain !== domain) throw new Error('PULL_UNAUTHORIZED')
@@ -3201,7 +3285,7 @@ export class LogService {
       const checked = await this.#checkRequest(log, request, 'publish_export', 'bind')
       if (!checked.ok) throw new Error(checked.reason)
       const { domain, viewName } = request.body
-      const dom = logRecordsOf(log.genesis).find(d=>d.domain===domain)
+      const dom = log.genesis.domains.find(d => d.domain === domain)
       if (!dom || domain === AUTHORITY_DOMAIN) throw new Error(`UNKNOWN_DOMAIN:${domain}`)
       const keyMode: ProllyKeyMode = request.body.keyMode ?? 'hash-keyed'
       const signed = request.body.cut

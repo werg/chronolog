@@ -416,6 +416,12 @@ function sentOf(value: unknown): Omit<SentEntry, 'seal'> {
   return { head, root, content, sealing: { group, epoch: epoch as number, nonce, ciphertext } }
 }
 
+/** An entry as it lies in a store or came from somebody: open, or sealed (`'sealing' in entry`). */
+export function decodeAnyEntry(bytes: Uint8Array): Entry | SentEntry {
+  const value = decodeKernelCbor(bytes), open = !Array.isArray(value) || value.length !== 5
+  return { ...open ? entryOf(value) : sentOf(value), seal: sealOf((value as unknown[]).at(-1)) }
+}
+
 // ── Runs: one signature for many of one author's entries ──
 
 /** An entry in a run: `null` where a later one's seal stands for it. One that others signed along has its whole seal. */

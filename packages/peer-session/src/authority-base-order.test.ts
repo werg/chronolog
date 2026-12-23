@@ -303,7 +303,7 @@ describe('an authority checkpoint newer than a domain\'s', () => {
     let pages = 0
     const endless = through(l.host, async (args, answer) => {
       if (args[1] !== AUTHORITY_DOMAIN || (args[2] !== '' && !args[2].startsWith('more'))) return answer()
-      return { entries: [], anchors: [], nextAnchors: args[3]?.anchorsAfter ?? '', more: true, next: `more${++pages}`, nowMs: l.clock.ms }
+      return { entries: [], anchors: [], nextAnchors: args[3]?.anchorsAfter ?? '', votes: [], nextVotes: '', more: true, next: `more${++pages}`, nowMs: l.clock.ms }
     })
     const app = await l.open(l.reader, { host: endless })
     expect(app.session.interruptedFolds.get('a')?.message).toContain('AUTHORITY_HISTORY_INCOMPLETE')

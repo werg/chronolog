@@ -243,7 +243,7 @@ content = [ part, salt, place, way ]                            as any shown par
 - **The author's signature covers the id, the group, the epoch and the hash of the ciphertext.** So the service can check everything it acts on, and
   learns nothing about the other parts, not even whether a guess is right.
 - **Sealed again** under a newer epoch it is another copy of the same entry, with a new signature by the author. Those who sign along aren't needed.
-- The group stands there, since a domain's record can change and each group counts its epochs by itself.
+- The group stands there, since a domain's record can change and each group counts its epochs by itself. The group `default` is 32 zero bytes.
 - **Somebody outside** can be shown a part without the group's key, since the id covers the parts in clear. They get 32 bytes more, the digest of the
   sealing.
 - **A hidden author:** the entry outside is signed by the pseudonym, has `at: null`, and its only sealed part is `entry`, the real one. The log goes by

@@ -40,6 +40,8 @@ export interface LogSessionSyncAccess {
   publishBatches(): Promise<readonly unknown[]>
   /** Give the service the certificates it lacks. */
   pushCertificates(): Promise<void>
+  /** Give the service this device's own votes it has not got yet. */
+  sendVotes(): Promise<void>
   /** Statements signed here the service has not taken yet. */
   readonly pendingAnchors: AnchorStatement[]
   readonly logId: LogSession['logId']
@@ -320,6 +322,7 @@ async function pushAnchors(session: LogSessionSyncAccess): Promise<void> {
   if (session.host && session.online) await session.pullCertificates()
   await session.publishBatches()
   await session.pushCertificates()
+  await session.sendVotes()
   const pending = session.pendingAnchors.splice(0)
   if (pending.length === 0 || !session.host) return
   try {

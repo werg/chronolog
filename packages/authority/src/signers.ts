@@ -25,8 +25,7 @@
  *
  * One chain means one owner, or one group, for all lists of a log. Where others are to decide who signs for a part, that part is a log of its own.
  */
-import type { StepName } from '@chronolog/canonical'
-import { bytesToHex, type CborValue, encodeCanonicalCbor, sha256Sync } from '@chronolog/canonical'
+import { bytesToHex, encodeCanonicalCbor, sha256Sync, NO_STEP, type StepName, type CborValue } from '@chronolog/canonical'
 import { NO_END } from './seats.js'
 
 export type SignersQuorum = number | 'majority' | 'all' | 'any'
@@ -177,7 +176,6 @@ export const MAX_HELPERS = 16
  * the former gives way: else a thief made so many that nobody could go back to the owner's list.
  */
 export const MAX_FORMER = 4
-const START = '0'.repeat(64)
 const NO_KEYS: OwnerKeys = { passkey: false, code: false, half: false }
 
 const howMany = ({ passkey, code, half }: OwnerKeys): number => Number(passkey) + Number(code) + Number(half)
@@ -252,7 +250,7 @@ type SignersNow = Omit<Signers, 'step' | 'former'>
 /** The state a log begins with. */
 export function firstSigners(first: SignersNow, lists: Iterable<readonly [string, SignerList]>, into: Pick<SignersState, 'lists'>): Signers {
   for (const [purpose, list] of lists) into.lists.set(purpose, list)
-  return { step: { number: 0, hash: START, keys: NO_KEYS }, former: [], ...first }
+  return { step: { ...NO_STEP, keys: NO_KEYS }, former: [], ...first }
 }
 
 /** A row as canonical CBOR has it: objects are maps by name. */

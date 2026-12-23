@@ -1,4 +1,5 @@
 import { LOG_CHECKPOINT_FORMAT, type LogCheckpointBase, sameCheckpointBase } from './log-session-checkpoint-format.js'
+import type { KeptEntry } from './entry-log.js'
 import type { StoredLogEntry } from './log-session-types.js'
 import type { SeatSecrets } from './seat-secrets.js'
 import type { AnchorChainHead, AnchorStatement } from './log-anchors.js'
@@ -19,6 +20,9 @@ export interface LogSessionPersistenceAccess {
   readonly ownBuilds: Map<string, string>
   readonly serviceCursors: Map<string, string>
   readonly anchorCursors: Map<string, string>
+  readonly voteCursors: Map<string, string>
+  /** Take the votes on `domain` that this device's store kept. */
+  takeStoredVotes(domain: string, votes: readonly KeptEntry[]): Promise<void>
   readonly checkpointBases: Map<string, LogCheckpointBase>
   /** The checkpoints this device offers peers (`LogSession.peerCheckpoint`). */
   readonly peerCheckpoints: Map<string, LogCheckpoint>
@@ -103,13 +107,13 @@ export async function restore(session: LogSessionPersistenceAccess): Promise<voi
   session.seatSecrets.restore(loaded.seatSecrets)
   // Before any fold: a claim disproved in an earlier session is never shown again
   for (const d of loaded.disproofs) if (typeof d.disproof === 'string') session.disproved.add(d.disproof)
-  for (const [d, c] of loaded.serviceCursors) { session.serviceCursors.set(d, c.entries); session.anchorCursors.set(d, c.anchors) }
+  for (const [d, c] of loaded.serviceCursors) { session.serviceCursors.set(d, c.entries); session.anchorCursors.set(d, c.anchors); session.voteCursors.set(d, c.votes) }
     // A base is the state the domain's cursor stands on: one this version cannot read, or whose
     // state no longer hashes to its root, goes with its cursor (the domain is read from the start)
     for (const [d, b] of loaded.checkpointBases) {
       if (b !== null && b.format === LOG_CHECKPOINT_FORMAT && b.logId === session.logId && b.domain === d) {
         if (d === AUTHORITY_DOMAIN) {
-          if (!b.authority) { session.serviceCursors.delete(d); session.anchorCursors.delete(d); session.store?.dropCheckpointBase(d); continue }
+          if (!b.authority) { session.serviceCursors.delete(d); session.anchorCursors.delete(d); session.voteCursors.delete(d); session.store?.dropCheckpointBase(d); continue }
           try {
             const registers = AuthorityRegisters.fromRecord(b.authority.registers)
             session.ensureAuthorityView(genesis).installBase({
@@ -121,13 +125,13 @@ export async function restore(session: LogSessionPersistenceAccess): Promise<voi
               ...(Array.isArray(b.authority.programBindings) ? { programBindings: b.authority.programBindings } : {}),
             })
           } catch {
-            session.serviceCursors.delete(d); session.anchorCursors.delete(d); session.store?.dropCheckpointBase(d); continue
+            session.serviceCursors.delete(d); session.anchorCursors.delete(d); session.voteCursors.delete(d); session.store?.dropCheckpointBase(d); continue
           }
         }
         session.checkpointBases.set(d, b)
         if (!loaded.ownBases.has(d)) { session.startChains(d, b.anchorHeads); session.startLane(d, b.sequence) }
       }
-      else { session.serviceCursors.delete(d); session.anchorCursors.delete(d); session.store?.dropCheckpointBase(d) }
+      else { session.serviceCursors.delete(d); session.anchorCursors.delete(d); session.voteCursors.delete(d); session.store?.dropCheckpointBase(d) }
     }
     for (const [d, own] of loaded.ownBases) {
       session.startFromOwn(d, own, loaded.foldSnapshots.get(d)!.own!, session.checkpointBases.get(d))
@@ -146,6 +150,7 @@ export async function restore(session: LogSessionPersistenceAccess): Promise<voi
     for (const { anchors } of rows) session.takeStoredAnchors(anchors)
     session.restoreLanes(rows.flatMap(d => d.certificates), new Map([...loaded.domains].map(([d, { batches }]) => [d, batches])), loaded.voidEntries)
     for (const [domain, { received }] of loaded.domains) await session.ingestEntries(domain, received, 'store')
+    for (const [domain, { votes }] of loaded.domains) await session.takeStoredVotes(domain, votes)
   for (const [domain, { facts, origins }] of loaded.domains) {
     const known = session.knownFacts.get(domain)
     if (!known) continue
@@ -219,8 +224,10 @@ export async function syncFromStore(session: LogSessionPersistenceAccess): Promi
       if (stored === null || !sameCheckpointBase(stored, session.publishedBase(domain))) return false
       session.serviceCursors.set(domain, next.entries)
       session.anchorCursors.set(domain, next.anchors)
+      session.voteCursors.set(domain, next.votes)
       return true
     }
+    for (const [domain, { votes }] of loaded.domains) await session.takeStoredVotes(domain, votes)
     const authorityAdvanced = advance(AUTHORITY_DOMAIN) || anchored.has(AUTHORITY_DOMAIN)
     // A claim a sibling disproved is not taken here either: its domain folds again without it
     const disproved = new Set<string>()
