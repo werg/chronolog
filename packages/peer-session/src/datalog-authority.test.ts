@@ -1183,10 +1183,10 @@ describe('open grants, organization groups and join requests', () => {
     expect(s.submit(admin, [{ relation: 'approve_join', principalHex: boss.publicKeyHex }])).toMatchObject({ ok: false, code: 'AUTHORITY_UNAUTHORIZED' })
     expect(s.submit(s.owner, [{ relation: 'approve_join', principalHex: boss.publicKeyHex }]).ok).toBe(true)
     expect(s.role(boss)).toBe('owner')
-    // Only an owner takes an owner grant away; the device keeps the default its approval granted
+    // Only an owner takes an owner grant away. The approval gave no default beside it: that is for whom the page does not name
     expect(s.submit(admin, [revokeGrant(account('acct:boss'), 'owner')])).toMatchObject({ ok: false, code: 'AUTHORITY_UNAUTHORIZED' })
     expect(s.submit(s.owner, [revokeGrant(account('acct:boss'), 'owner')]).ok).toBe(true)
-    expect(s.role(boss)).toBe('reader')
+    expect(s.role(boss)).toBe(null)
 
     // Membership and role agree for every device, and replay agrees with the registers
     for (const d of [before, stranger, ownerTablet, colleague, late, boss, admin]) {

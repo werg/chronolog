@@ -8,7 +8,7 @@
  *
  * The named fields are always written, so that asking for one never shows what stands beside it.
  */
-import { type AuthorityState, can, type Until } from '@chronolog/authority/evaluator'
+import { type AuthorityState, can, namedOnPage, type Until } from '@chronolog/authority/evaluator'
 import { accountSubject, ANYONE, domainTarget, keyringSubject, NEVER, PAGE, SIGNED_IN, subjectKind, targetKind, targetName } from '@chronolog/authority/model'
 
 export interface TargetRow { readonly domain: string | null; readonly cut: boolean; readonly private: boolean }
@@ -32,8 +32,12 @@ export function heldRow(state: AuthorityState, subject: string): HeldRow {
   const scope = kind === 'device' ? state.keyringScopeOf(subject) : undefined
   if (scope !== undefined) base.push([keyringSubject(scope), NEVER])
   const row: Record<string, Record<string, number>> = {}
+  // What every account has on the page is not for one that the page names
+  const own = account !== undefined ? accountSubject(account) : kind === 'account' ? subject : undefined
+  const named = own !== undefined && namedOnPage(state, own)
   const put = (as: string, until: number): void => {
     for (const [cap, target, end] of state.subjectCapsOf(as)) {
+      if (named && as === SIGNED_IN && target === PAGE) continue
       const caps = row[target] ??= {}
       caps[cap] = Math.max(caps[cap] ?? 0, Math.min(until, end))
     }
@@ -73,7 +77,12 @@ export function canByPaths(shown: ShownRow, subject: string, cap: string, target
   const row = (name: string, field: keyof TargetRow): unknown => (name === PAGE ? undefined : once([RIGHTS.target, name, field]))
   const gone = (s: string): boolean => once([RIGHTS.held, s, 'gone']) === true
   const state: AuthorityState = {
-    subjectCap: (s, c, t) => { const until = once([RIGHTS.held, s, t, c]); return typeof until === 'number' ? [until] : [] },
+    subjectCap: (s, c, t) => {
+      // An account's own row has what every account has, as far as that counts for it. Only one without a row goes by the row for all
+      if (s === SIGNED_IN && s !== subject && once([RIGHTS.held, subject, 'gone']) !== undefined) return []
+      const until = once([RIGHTS.held, s, t, c])
+      return typeof until === 'number' ? [until] : []
+    },
     // The kernel asks the first for a device only. A device's own ban, and its account's, are in the same field
     isRevoked: gone,
     isBanned: s => subjectKind(s) === 'account' && gone(s),

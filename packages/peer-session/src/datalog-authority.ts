@@ -33,6 +33,7 @@ import {
   authorityInputFacts,
   authorityRuleSet,
   can as canOn,
+  accountSubject,
   capsOf as capsOn,
   capabilityProblem,
   checkGrant,
@@ -42,6 +43,7 @@ import {
   isUnboundedSubject,
   keyringSubject,
   MAX_GROUP_DEPTH,
+  namedOnPage,
   NEVER,
   PAGE,
   roleProblem,
@@ -227,6 +229,11 @@ export interface JoinAttestationBody {
    * Workspace domain, …): sorted, distinct. Grants to `org:<group>` reach the account's devices.
    */
   readonly groups?: readonly string[]
+  /**
+   * The invitation the account was let in by, where nothing else lets it in: a join with this attestation counts only in one fact with
+   * that invitation's redemption. So whoever was invited to read cannot leave the invitation out and come in as anyone signed in.
+   */
+  readonly inviteId?: string
 }
 
 /**
@@ -326,9 +333,11 @@ export interface JoinAttestation {
   readonly expiresAtMs: number
   readonly signatureHex: string
   readonly groups?: readonly string[]
+  /** The invitation it is for (`JoinAttestationBody.inviteId`). */
+  readonly inviteId?: string
 }
 
-const JOIN_ATTESTATION_DOMAIN = utf8('chronolog/join-attestation/v4:')
+const JOIN_ATTESTATION_DOMAIN = utf8('chronolog/join-attestation/v5:')
 /** Organization groups one attestation names at most, and the longest group name. */
 export const MAX_ATTESTED_GROUPS = 64
 const ORG_GROUP = /^[a-z][a-z0-9-]*:[^\s\0,]{1,200}$/u
@@ -349,6 +358,7 @@ function joinAttestationMessage(body: JoinAttestationBody): Uint8Array {
     issuedAtMs: body.issuedAtMs,
     expiresAtMs: body.expiresAtMs,
     groups: [...(body.groups ?? [])],
+    invite: body.inviteId ?? null,
   })
   const out = new Uint8Array(JOIN_ATTESTATION_DOMAIN.length + encoded.length)
   out.set(JOIN_ATTESTATION_DOMAIN, 0)
@@ -359,7 +369,8 @@ function joinAttestationMessage(body: JoinAttestationBody): Uint8Array {
 /**
  * A guest's sign-in credential, carried in each fact it writes as a `credential` evidence part: a
  * join attestation for its key and this log (`LogService.issueJoinAttestation`), which never makes
- * it a member. Evidence, so the fact's intent id is the same with or without it.
+ * it a member. Evidence, so the fact's intent id is the same with or without it. An attestation for
+ * an invitation (`inviteId`) is no credential: it is good for that invitation's redemption only.
  */
 export function credentialPart(accountId: string, attestation: JoinAttestation): FactPart {
   return {
@@ -670,6 +681,8 @@ export type AuthorityAssertion =
       readonly issuedAtMs: number
       readonly expiresAtMs: number
       readonly signatureHex: string
+      /** The invitation the attestation is for: its redemption follows in the same fact (`JoinAttestationBody.inviteId`). */
+      readonly inviteId?: string
       /** The organization groups the attestation names (sorted, distinct). */
       readonly groups?: readonly string[]
     }
@@ -1435,7 +1448,7 @@ function assertionToPart(a: AuthorityAssertion): FactPart {
       return {
         kind: 'assertion',
         relation: 'join',
-        tuple: [a.accountId, a.issuerHex, a.issuedAtMs, a.expiresAtMs, a.signatureHex, (a.groups ?? []).join(',')],
+        tuple: [a.accountId, a.issuerHex, a.issuedAtMs, a.expiresAtMs, a.signatureHex, (a.groups ?? []).join(','), a.inviteId ?? null],
       }
     case 'open_join':
       return { kind: 'assertion', relation: 'open_join', tuple: [] }
@@ -1711,7 +1724,8 @@ export function partToAssertion(part: FactPart): AuthorityAssertion | null {
       return { relation: 'target_policy', target: t[0] as string, inherit: t[1] === 1 }
     }
     case 'join': {
-      if (t.length !== 6 || !isStr(t[0]) || !isStr(t[1]) || !isInt(t[2]) || !isInt(t[3]) || !isStr(t[4]) || typeof t[5] !== 'string') return null
+      if (t.length !== 7 || !isStr(t[0]) || !isStr(t[1]) || !isInt(t[2]) || !isInt(t[3]) || !isStr(t[4]) || typeof t[5] !== 'string') return null
+      if (t[6] !== null && !(typeof t[6] === 'string' && /^[0-9a-f]{64}$/u.test(t[6]))) return null
       const groups = t[5] === '' ? [] : t[5].split(',')
       if (!validOrgGroups(groups)) return null
       return {
@@ -1722,6 +1736,7 @@ export function partToAssertion(part: FactPart): AuthorityAssertion | null {
         expiresAtMs: t[3],
         signatureHex: t[4],
         ...(groups.length > 0 ? { groups } : {}),
+        ...(t[6] !== null ? { inviteId: t[6] } : {}),
       }
     }
     case 'open_join':
@@ -2974,14 +2989,19 @@ function queueProposal(proposals: Map<string, ProposalRegister>, id: string, pro
 
 export interface InviteRegister {
   readonly publicKeyHex: string
-  /** The role a redeemer is granted on the page (dominated by the inviter when it was created). */
+  /** The role it gives on the page (dominated by the inviter when it was created). */
   readonly role: string
   readonly maxUses: number
   readonly expiresAtMs: number
   readonly uses: number
   readonly revoked: boolean
-  /** Devices that redeemed it: redeeming again (a retried join) is a no-op, never a second use. */
+  /**
+   * Whom it gave its role: the account of whoever redeemed it (`acct:<id>`), or a device that is signed in as none (`pid:<id>`). Redeeming it
+   * again, on another device too, is no second use and gives nothing back that was taken away since.
+   */
   readonly redeemers: readonly string[]
+  /** Who redeemed it and waits for approval, in the same form. */
+  readonly waiting: readonly string[]
   /** Bound to one account (`inviteAccountDigest`): it redeems only with that account's attested join. */
   readonly accountDigest?: string
 }
@@ -3841,6 +3861,9 @@ const NARROWING: ReadonlySet<string> = new Set([
   'guardians', 'authority_rules', 'recover', 'domain_privacy', 'propose', 'endorse',
 ])
 
+/** Whether some device of `account` is in already. */
+const isIn = (state: AuthorityState, account: string): boolean => state.devicesOf(account).some(d => !state.isRevoked(d))
+
 /** The grant `invite` creation checks dominance for: the invite's role, to a key not yet known. */
 const INVITEE = `pid:${'0'.repeat(64)}`
 
@@ -4006,8 +4029,10 @@ export function applyAuthorityFact(
   const touchedMembers = new Set<string>()
   let rolesChanged = false
   let fullSync = false
+  let narrowed = false
   let pendingJoin: PendingJoin | undefined
-  let boundInvite: { readonly inviteId: string; readonly role: string; readonly grants: boolean } | undefined
+  /** An invitation redeemed together with the join before it: decided with that join, below. `given`: it gave the account its role before. */
+  let redeemed: { readonly inviteId: string; readonly role: string; readonly given: boolean } | undefined
   // Whether this fact applied a proposal (then the quorum consented to what it changes)
   let appliedProposal = false
   // Devices this fact recovered (`recover`): the guardians the page set decided their identity
@@ -4040,6 +4065,30 @@ export function applyAuthorityFact(
     const k = grantKey(subject, role, target)
     next.grants.set(k, { subject, role, target, ...(untilMs !== undefined ? { untilMs } : {}) })
     touchedGrants.add(k)
+    // What an account gets here replaces what every signed-in account may do: without `read` it reads no more
+    if (target === PAGE && subjectKind(subject) === 'account' && next.roleDefs.get(role)?.caps.includes('read') !== true) narrowed = true
+  }
+
+  /** `who` (an account or, signed in as none, a device) has the role of invitation `inviteId`: they redeemed it and wait no longer. */
+  const giveInvited = (inviteId: string, who: string, role: string): void => {
+    putGrant(who, role, PAGE)
+    const inv = next.invites.get(inviteId)
+    if (inv === undefined) return
+    next.invites.set(inviteId, { ...inv, waiting: inv.waiting.filter(w => w !== who), redeemers: inv.redeemers.includes(who) ? inv.redeemers : [...inv.redeemers, who] })
+  }
+  /** A device that was let in without an account signs in as one: what invitations gave the device is the account's from now on. */
+  const inviteesAccount = (device: string, account: string): void => {
+    const was = deviceSubjectOf(device), who = accountSubject(account)
+    for (const [id, inv] of next.invites) {
+      if (!inv.redeemers.includes(was)) continue
+      next.invites.set(id, { ...inv, redeemers: [...inv.redeemers.filter(r => r !== was && r !== who), who] })
+      const key = grantKey(was, inv.role, PAGE)
+      const held = next.grants.get(key)
+      if (held === undefined) continue
+      next.grants.delete(key)
+      touchedGrants.add(key)
+      putGrant(who, inv.role, PAGE, held.untilMs)
+    }
   }
 
   /** How one run checks: the state it judges by, and the capability check (quorum-gated for a fact's own assertions). */
@@ -4070,6 +4119,19 @@ export function applyAuthorityFact(
       const verdict = checkGrant(state, me, grant, at, { revoke })
       if (!verdict.ok) return reject(verdict.code === 'AUTHORITY_ROLE_UNKNOWN' ? 'AUTHORITY_MALFORMED' : verdict.code, verdict.reason)
       for (const cap of state.roleCaps(grant.role) ?? []) if (gated.includes(cap)) { const r = need(cap, grant.target, what); if (r !== null) return r }
+      return null
+    }
+    /**
+     * The first role an account gets on the page replaces what every signed-in account has there (`namedOnPage`). What it loses by that is the
+     * granter's to take, as with a revocation.
+     */
+    const naming = (subject: string, role: string): AuthorityRejected | null => {
+      if (subjectKind(subject) !== 'account' || namedOnPage(state, subject)) return null
+      for (const [cap, until] of state.subjectCapsOn(SIGNED_IN, PAGE)) {
+        if (at > until || state.roleCaps(role)?.includes(cap) === true) continue
+        const refused = need(cap, PAGE, `giving ${subject} the role ${role} alone`)
+        if (refused !== null) return refused
+      }
       return null
     }
     const governs = (what: string): AuthorityRejected | null =>
@@ -4155,6 +4217,7 @@ export function applyAuthorityFact(
           }
           const refused = grantable(a, `${revoke ? 'revoking' : 'granting'} ${a.role}`, revoke)
           if (refused !== null) return refused
+          if (!revoke && a.target === PAGE) { const taken = naming(a.subject, a.role); if (taken !== null) return taken }
           if (!revoke && subjectKind(a.subject) === 'device' && !next.devices.has(a.subject) && !/^pid:[0-9a-f]{64}$/u.test(a.subject)) {
             return reject('AUTHORITY_MALFORMED', `not a device key: ${a.subject}`)
           }
@@ -4253,23 +4316,30 @@ export function applyAuthorityFact(
         case 'approve_join': {
           const request = next.joinRequests.get(a.principalHex)
           if (request === undefined) return reject('AUTHORITY_MALFORMED', 'no such join request')
-          const role = a.role ?? request.role ?? next.defaultRole ?? undefined
+          // The role is the person's, on all their devices: their account's, or the key's if it signed in as none
+          const device = deviceSubjectOf(a.principalHex)
+          const subject = request.accountId !== undefined ? accountSubject(request.accountId) : device
+          // An account that has a role here keeps it: another device of a reader does not make it what newcomers are by default
+          const named = namedOnPage(state, subject)
+          const had = request.inviteId !== undefined && next.invites.get(request.inviteId)?.redeemers.includes(subject) === true
+          const role = a.role ?? (named && had ? undefined : request.role) ?? (named ? undefined : next.defaultRole ?? undefined)
           if (role === undefined && request.accountId === undefined) return reject('AUTHORITY_MALFORMED', 'approving a key that signed in as no account names a role')
-          const subject = deviceSubjectOf(a.principalHex)
           let refused = need('admit', PAGE, 'approving a join')
           // What it inherits through its account, and the role it is granted, are the approver's to give
           if (refused === null && request.accountId !== undefined) refused = dominate(`acct:${request.accountId}`, `letting in a device of ${request.accountId}`)
-          if (refused === null && role !== undefined) refused = grantable({ subject, role, target: PAGE }, `approving a join as ${role}`)
+          if (refused === null && role !== undefined) refused = grantable({ subject, role, target: PAGE }, `approving a join as ${role}`) ?? naming(subject, role)
           if (refused !== null) return refused
           next.joinRequests.delete(a.principalHex)
-          next.devices.set(subject, a.principalHex)
+          next.devices.set(device, a.principalHex)
           if (request.accountId !== undefined) {
+            if (regs.devices.has(device) && !regs.accounts.has(a.principalHex)) inviteesAccount(a.principalHex, request.accountId)
             next.settledJoins.set(a.principalHex, request.accountId)
             next.accounts.set(a.principalHex, request.accountId)
           }
           if (request.groups !== undefined && request.groups.length > 0) next.joinGroups.set(a.principalHex, request.groups)
           else next.joinGroups.delete(a.principalHex)
-          if (role !== undefined) putGrant(subject, role, PAGE)
+          if (role !== undefined && request.inviteId !== undefined) giveInvited(request.inviteId, subject, role)
+          else if (role !== undefined) putGrant(subject, role, PAGE)
           adoptRequestName(a.principalHex, request)
           break
         }
@@ -4295,6 +4365,11 @@ export function applyAuthorityFact(
             issuedAtMs: a.issuedAtMs,
             expiresAtMs: a.expiresAtMs,
             groups: a.groups ?? [],
+            ...(a.inviteId !== undefined ? { inviteId: a.inviteId } : {}),
+          }
+          const second = list[1]
+          if (a.inviteId !== undefined && !(second?.relation === 'redeem' && second.inviteId === a.inviteId)) {
+            return reject('AUTHORITY_INVITE_INVALID', 'this account was attested for an invitation: the same fact redeems it')
           }
           if (!genesis.trustedIssuers.includes(a.issuerHex) || a.issuedAtMs - genesis.maxAttestationSkewMs > nowMs || nowMs > a.expiresAtMs) {
             return reject('AUTHORITY_SELF_ADMISSION_REJECTED', 'the attestation is not from a trusted issuer, or is not fresh at the authority clock')
@@ -4778,7 +4853,7 @@ export function applyAuthorityFact(
           if (sealedGrants(PAGE)) return reject('AUTHORITY_SEALED', 'grants on the page are sealed')
           const id = inviteIdOf(a.publicKeyHex)
           if (next.invites.has(id)) return reject('AUTHORITY_MALFORMED', 'this invite key is already used')
-          next.invites.set(id, { publicKeyHex: a.publicKeyHex, role: a.role, maxUses: a.maxUses, expiresAtMs: a.expiresAtMs, uses: 0, revoked: false, redeemers: [], ...(a.accountDigest !== undefined ? { accountDigest: a.accountDigest } : {}) })
+          next.invites.set(id, { publicKeyHex: a.publicKeyHex, role: a.role, maxUses: a.maxUses, expiresAtMs: a.expiresAtMs, uses: 0, revoked: false, redeemers: [], waiting: [], ...(a.accountDigest !== undefined ? { accountDigest: a.accountDigest } : {}) })
           break
         }
         case 'revoke_invite': {
@@ -4798,15 +4873,19 @@ export function applyAuthorityFact(
           if (inv.accountDigest !== undefined && (pendingJoin === undefined || inviteAccountDigest(genesis.logId, pendingJoin.account) !== inv.accountDigest)) {
             return reject('AUTHORITY_INVITE_ACCOUNT', 'this invitation is for another account: sign in as the invited account')
           }
-          // A device that redeemed it already (a join retried after its answer was lost, or waiting
-          // for approval) spends nothing again
-          const retried = inv.redeemers.includes(author) && !next.revoked.has(author)
-          // and, once let in, gains nothing again: the invite's grant was given at its first
-          // redemption, so a grant revoked since stays revoked (a redemption is no standing grant)
-          const settled = retried && next.devices.has(me)
-          if (!retried) {
+          if (next.revoked.has(author)) return reject('AUTHORITY_UNAUTHORIZED', 'this device was removed; an admitter re-admits it')
+          // The role goes to the person: to their account, so that every device of theirs comes in by it, or to the key of somebody signed in as none
+          const account = pendingJoin?.account ?? next.accounts.get(author)
+          const who = account !== undefined ? accountSubject(account) : me
+          // Whoever redeemed it before (a join sent again after its answer was lost, another device of theirs) spends nothing again
+          const given = inv.redeemers.includes(who) || inv.redeemers.includes(me)
+          if (who !== me && inv.waiting.includes(me)) {
+            // It waited as a key and signs in now: the account waits in its place
+            next.invites.set(a.inviteId, { ...inv, waiting: [...inv.waiting.filter(w => w !== me && w !== who), who] })
+          } else if (!given && !inv.waiting.includes(who)) {
+            // An invitation gives and never takes: whoever is in and has all that its role has stays what they are
+            if (account !== undefined && isIn(state, account) && state.roleCaps(inv.role)?.every(cap => canOn(state, who, cap, PAGE, at)) === true) break
             if (nowMs > inv.expiresAtMs) return reject('AUTHORITY_INVITE_EXPIRED', 'the invite expired')
-            if (next.revoked.has(author)) return reject('AUTHORITY_UNAUTHORIZED', 'this device was removed; an admitter re-admits it')
             let valid: boolean
             try {
               valid = verifyMLDSA65Sync(hexToBytes(inv.publicKeyHex), inviteRedeemMessage({ logId: genesis.logId, inviteId: a.inviteId, deviceHex: author }), hexToBytes(a.signatureHex))
@@ -4815,22 +4894,25 @@ export function applyAuthorityFact(
             }
             if (!valid) return reject('AUTHORITY_INVITE_INVALID', 'the invite signature does not cover this device and log')
             if (inv.uses >= inv.maxUses) return reject('AUTHORITY_INVITE_EXHAUSTED', 'the invite has no uses left')
-            next.invites.set(a.inviteId, { ...inv, uses: inv.uses + 1, redeemers: [...inv.redeemers, author] })
+            next.invites.set(a.inviteId, { ...inv, uses: inv.uses + 1, waiting: [...inv.waiting, who] })
           }
-          // A bound invite's grant follows once its join is accepted (below)
-          if (inv.accountDigest !== undefined) {
-            boundInvite = { inviteId: a.inviteId, role: inv.role, grants: !settled }
+          if (pendingJoin !== undefined) {
+            redeemed = { inviteId: a.inviteId, role: inv.role, given }
             break
           }
-          if (settled) break
+          // Once let in, it gives nothing again: a role taken away since stays away (a redemption is no standing grant)
+          if (next.devices.has(me)) {
+            if (!given) giveInvited(a.inviteId, who, inv.role)
+            break
+          }
           // A page that requires approval keeps the redemption as a request: a forwarded invite link
           // lets no one in unseen. An admitter approves it with the invite's role
-          if (next.admissionMode === 'approval' && !next.devices.has(me)) {
+          if (next.admissionMode === 'approval') {
             queueJoinRequest(next.joinRequests, author, { inviteId: a.inviteId, role: inv.role, requestedAtMs: nowMs })
             break
           }
           next.devices.set(me, author)
-          putGrant(me, inv.role, PAGE)
+          giveInvited(a.inviteId, who, inv.role)
           break
         }
         case 'guest_limits': {
@@ -5197,15 +5279,22 @@ export function applyAuthorityFact(
     const join = pendingJoin
     // What the device would hold once signed in as its account (its organization groups included)
     const signedIn = guestState(before, me, join.account, join.groups)
-    const reads = canOn(signedIn, me, 'read', PAGE, at) || boundInvite !== undefined
+    const who = accountSubject(join.account)
+    const named = namedOnPage(before, who)
+    // An invitation gives its role once. Whoever lost that role since asks for approval, where the page has that, or needs a new invitation
+    const gives = redeemed !== undefined && !redeemed.given
+    const reads = canOn(signedIn, me, 'read', PAGE, at) || gives
     const held = next.admissionMode === 'approval' && !next.settledJoins.has(author) &&
       (next.approvalScope === 'every' || !namesAccount(signedIn, me, at))
+    if (redeemed?.given === true && !named && !held && !next.grants.has(grantKey(me, redeemed.role, PAGE))) {
+      return reject('AUTHORITY_INVITE_EXHAUSTED', 'this account has used the invitation already, and its role was taken away since')
+    }
     if (held || !reads) {
       // A page that requires approval, or that gives the account nothing yet, keeps a valid join as a request
       queueJoinRequest(next.joinRequests, author, {
         accountId: join.account,
         requestedAtMs: nowMs,
-        ...(boundInvite !== undefined ? { inviteId: boundInvite.inviteId, role: boundInvite.role } : {}),
+        ...(redeemed !== undefined ? { inviteId: redeemed.inviteId, role: redeemed.role } : {}),
         ...(join.groups.length > 0 ? { groups: join.groups } : {}),
       })
     } else {
@@ -5214,7 +5303,8 @@ export function applyAuthorityFact(
       next.accounts.set(author, join.account)
       if (join.groups.length > 0) next.joinGroups.set(author, join.groups)
       else next.joinGroups.delete(author)
-      if (boundInvite?.grants === true) putGrant(me, boundInvite.role, PAGE)
+      if (regs.devices.has(me) && !regs.accounts.has(author)) inviteesAccount(author, join.account)
+      if (gives) giveInvited(redeemed!.inviteId, who, redeemed!.role)
     }
   }
 
@@ -5225,7 +5315,7 @@ export function applyAuthorityFact(
   // membership whose `until` passed since then narrowed read as a revocation does, and the first
   // fact past it marks the group, the same on every replica
   const beforeAt = Math.min(regs.timeMs, at)
-  const checkNarrowingGroups = next.groups.size > 0 && (ruled.some(a => NARROWING.has(a.relation)) || expiryPassed(indexesOf(regs).expiries, beforeAt, at))
+  const checkNarrowingGroups = next.groups.size > 0 && (narrowed || ruled.some(a => NARROWING.has(a.relation)) || expiryPassed(indexesOf(regs).expiries, beforeAt, at))
   let priorGroupReaders: Map<string, string[]> | undefined
   if (checkNarrowingGroups && fold !== undefined) {
     priorGroupReaders = new Map()

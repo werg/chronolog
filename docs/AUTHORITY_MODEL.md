@@ -185,6 +185,25 @@ group `G` means holding every capability `G` holds (`subject_cap(G, …)`, which
 Invites (`invite` with role, target, `maxUses`, expiry) and join approval follow the same rule
 when they are created.
 
+**An account the page names has the role named there, and nothing beside it from `@signed-in`.** A grant to `acct:<id>` on the page
+names it. From then on what `@signed-in` is granted *on the page* no longer counts for that account. It goes by the grant, not by the clock:
+whoever was let in until Friday is no mere visitor from Saturday on. Three things follow:
+
+- What `@signed-in` is granted on a topic, a branch or a domain is for every account, named or not. A group or an organization names nobody.
+- Naming an account that so far had more through `@signed-in` takes that away, so the granter has to hold it, as with a revocation.
+- Revoking an account's last role on the page makes it one like any other that signs in. To keep somebody out, ban the account in the same fact.
+
+**An accepted invitation is the account's.** The fact that uses it up (`[join, redeem]`) gives its role to the account, not to the device. Every
+further device of that person comes in with a plain `join`, and nobody else has to be online for it.
+
+- The host's attestation can name the invitation (`inviteId`, signed with the rest). Such a `join` counts only in one fact with that redemption,
+  so nobody comes in as a mere visitor with an attestation that was given for an invitation.
+- An account uses an invitation once, on however many devices. Afterwards it gives nothing again: a role taken away stays away.
+- It gives and never takes. Whoever is in already and has all that its role has uses nothing up and isn't named by it.
+- Somebody without an account has the role as a key. Once that device signs in, the role goes to the account.
+- Where the page approves who comes in, the request keeps the account, the invitation and its role, and the approval gives it to the account. The
+  default role is only for an account that the page doesn't name.
+
 This reproduces every `STRONG_ROLES` branch:
 
 | Today | Rule |
@@ -237,6 +256,7 @@ group_closure(G, Ancestor, Until)        // bounded: depth ≤ 4, acyclic by fol
 The evaluator (§5) answers `can(P, C, T, at)` by lookup:
 
 ```
+# without @signed-in's grants on the page where the page names acct(P) (§2.5)
 subjects(P, at) = {P} ∪ {acct(P)} ∪ groups(P or acct(P)) closed over group_closure
                   ∪ attested org groups ∪ {@signed-in if attested} ∪ {@anyone}
 can(P, C, T, at) = P not revoked/banned at at
@@ -285,7 +305,7 @@ These stop naming roles in their own fields and become grants:
 | attested preset with `defaultSelfAdmitRole` | `grant(@signed-in, writer, page)` |
 | `account_role(A, R)` | `grant(acct:A, R, page)` |
 | `owner_grant` | the creator account's `owner` grant (genesis) |
-| `default_join_role` | admission setting `defaultRole`: the role an approval grants when the approver names none |
+| `default_join_role` | admission setting `defaultRole`: the role an approval grants when the approver names none and the page doesn't name the account yet |
 | open preset with `openRoles`, `open_roles`, `open_join` | `grant(@anyone\|@signed-in, <role>, page)`. A visitor's first write lands at once and joins the page: replicas and the service judge it a member's write under the role (no guest budget) because a grant on the page itself gives it `write`, and the visitor's session sends its `join` beside that write (never ahead of it) so it is listed and sealed keys. No approval step and no wait. |
 | `org_group_role(G, R)` | `grant(org:G, R, page)` |
 | `group_policy` (roles/owners/accounts/principals/prefixes) | `target_policy(keys:<g>, inherit:false)` plus `read` grants on `keys:<g>` (the cut limits read on a key group, §2.2). Account prefixes become an attested org group or a named group. |
