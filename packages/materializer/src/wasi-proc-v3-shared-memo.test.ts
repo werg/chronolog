@@ -1,7 +1,7 @@
 // A pure run's answer is remembered in the process and serves another log's store too. The content it
 // names (a checkpoint, the blob of a long stream) then has to be in that store: nobody could send it.
 import { beforeEach, expect, it } from 'vitest'
-import { perfCounters, resetPerfCounters, utf8 } from '@chronolog/canonical'
+import { decodeUtf8, perfCounters, resetPerfCounters, utf8 } from '@chronolog/canonical'
 import type { JsonValue } from '@chronolog/protocol'
 import { ContentAddressedStore, MemoryBytesStore, parseCasRef, readBlobDag } from '@chronolog/records'
 import { DerivationTable } from './derivation-table.js'
@@ -80,6 +80,33 @@ it('a remembered answer whose content is gone is run again', async () => {
   expect(await a.has(first.output.checkpointRoot!)).toBe(false)
   expect(await step()).toMatchObject({ output: first.output, remembered: 0 })
   expect(await a.has(first.output.checkpointRoot!)).toBe(true)
+})
+
+it('a store that holds the checkpoint and lacks a page below it gets the page', async () => {
+  const a = log(0), b = log(0)
+  const stepA = await counter(a), stepB = await counter(b)
+  const { output: { checkpointRoot } } = await stepA()
+  await stepB()
+  // The memory page the run wrote: the only leaf below the checkpoint's memory.
+  const { memoryRoot } = JSON.parse(decodeUtf8((await b.cas.get(parseCasRef(checkpointRoot!), 'public'))!.bytes)) as { memoryRoot: string }
+  const leaves: string[] = []
+  const walk = async (hash: string): Promise<void> => {
+    const { links } = (await b.cas.get(hash, 'public'))!
+    if (links.length === 0) leaves.push(hash)
+    for (const link of links) await walk(link)
+  }
+  await walk(parseCasRef(memoryRoot))
+  const page = leaves.at(-1)!
+  const tree = (await b.cas.get(parseCasRef(memoryRoot), 'public'))!.links[0]!
+  await b.cas.deleteNodes([page], 'public')
+  expect([await b.has(checkpointRoot!), await b.has(memoryRoot), await b.has('cas:sha256-' + page)]).toEqual([true, true, false])
+  expect(await stepB()).toMatchObject({ remembered: 1, copied: 1 })
+  expect(await b.has('cas:sha256-' + page)).toBe(true)
+  expect(await stepB(checkpointRoot, 'x\n')).toMatchObject({ output: { stdout: '01' }, remembered: 0 })
+  // Gone from the run's store as well (which keeps the node it read last in memory): the program runs again.
+  for (const l of [a, b]) await l.cas.deleteNodes([page, tree], 'public')
+  expect(await stepB()).toMatchObject({ remembered: 0, copied: 0 })
+  expect(await b.has('cas:sha256-' + page)).toBe(true)
 })
 
 it('a second log has the blob of a one-shot run\'s long stdout', async () => {

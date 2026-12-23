@@ -721,6 +721,19 @@ export class ContentAddressedStore {
   /** Record written hashes from now on, for `collectGarbage({ spareRecent: true })`. Idempotent. */
   trackRecentWrites(): void { this.#recent ??= new Set() }
 
+  /** The sets `recordWrites` fills. */
+  readonly #writeRecords = new Set<Set<string>>()
+
+  /**
+   * Note the hash of every node written through this instance from now on, also one it already
+   * holds, until `stop`. Writes of others in between are noted too.
+   */
+  recordWrites(): { readonly hashes: ReadonlySet<string>; stop(): void } {
+    const hashes = new Set<string>()
+    this.#writeRecords.add(hashes)
+    return { hashes, stop: () => { this.#writeRecords.delete(hashes) } }
+  }
+
   /** Encoded bytes this instance has written to its store (a monotonic counter; GC never lowers it). */
   get bytesWritten(): number { return this.#bytesWritten }
 
@@ -875,6 +888,7 @@ export class ContentAddressedStore {
     if (publication !== undefined && (!publication.active || publication.closing)) throw new Error('CAS_PUBLICATION_CLOSED')
     if (this.#scope !== null && !this.retention.supported && input.some(node => node.partition === 'private')) throw new Error('CAS_SCOPE_REQUIRES_ATOMIC_STORE')
     if (publication !== undefined) publication.pending++
+    for (const hashes of this.#writeRecords) for (const node of input) hashes.add(node.hash)
     const task = this.#writeTail.then(() => this.#persistNodesInLane(input, publication))
     this.#writeTail = task.then(() => {}, () => {})
     try { return await task } finally {
@@ -1134,6 +1148,7 @@ export class ContentAddressedStore {
       else existing.partitions.add(partition)
     }
     put(this.#staged)
+    for (const hashes of this.#writeRecords) hashes.add(hash)
     let adopted = false
     for (const batch of this.#batches.values()) if (!batch.flushing) { put(batch.items); adopted = true }
     if (!adopted) { put(this.#loose); this.#persistLoose() }
