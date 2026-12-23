@@ -75,9 +75,11 @@ function run(seed: number, o: Setting): FactDecision[] {
   })
 }
 const RUNS = 1_500
-const tally = (o: Setting, runs = RUNS) => {
+const tally = async (o: Setting, runs = RUNS) => {
   let undecided = 0, two = 0, accepted = 0
   for (let seed = 1; seed <= runs; seed++) {
+    // Lets the test runner speak in between
+    if (seed % 50 === 0) await new Promise(resolve => setImmediate(resolve))
     const seen = new Set(run(seed, o))
     if (seen.has('undecided')) undecided++
     if (seen.has('accepted') && seen.has('refused')) two++
@@ -87,8 +89,8 @@ const tally = (o: Setting, runs = RUNS) => {
 }
 
 describe('closing a window in rounds', () => {
-  it.each<Setting>([{ honest: 3, liars: 1, reckoned: 1 }, { honest: 5, liars: 2, reckoned: 2 }, { honest: 7, liars: 1, reckoned: 1 }])('decides every fact, the same for everybody: $honest honest, $liars lying', o => {
-    const r = tally(o)
+  it.each<Setting>([{ honest: 3, liars: 1, reckoned: 1 }, { honest: 5, liars: 2, reckoned: 2 }, { honest: 7, liars: 1, reckoned: 1 }])('decides every fact, the same for everybody: $honest honest, $liars lying', async o => {
+    const r = await tally(o)
     expect(r).toMatchObject({ undecided: 0, two: 0 })
     // Both results come about, or the runs show nothing
     expect(r.accepted).toBeGreaterThan(RUNS / 20)
@@ -96,15 +98,15 @@ describe('closing a window in rounds', () => {
   })
   it.each<Setting>([
     { honest: 2, gone: 1, liars: 0, reckoned: 0 }, { honest: 3, gone: 1, liars: 0, reckoned: 0 }, { honest: 3, gone: 1, liars: 0, reckoned: 1 }, { honest: 5, gone: 2, liars: 0, reckoned: 2 },
-  ])('gets over broken connections with just enough signers left: $honest there, $gone gone, $reckoned reckoned with', o => {
-    expect(tally({ ...o, breaks: true }, 500)).toMatchObject({ undecided: 0, two: 0 })
+  ])('gets over broken connections with just enough signers left: $honest there, $gone gone, $reckoned reckoned with', async o => {
+    expect(await tally({ ...o, breaks: true }, 500)).toMatchObject({ undecided: 0, two: 0 })
   })
-  it('leaves facts undecided if signers go on without hearing each other', () => {
-    const r = tally({ honest: 2, gone: 1, liars: 0, reckoned: 0, breaks: true, alone: true }, 500)
+  it('leaves facts undecided if signers go on without hearing each other', async () => {
+    const r = await tally({ honest: 2, gone: 1, liars: 0, reckoned: 0, breaks: true, alone: true }, 500)
     expect(r.undecided).toBeGreaterThan(25)
   })
-  it('never gives two results, however late messages are and whatever breaks', () => {
-    expect(tally({ honest: 5, liars: 2, reckoned: 2, delay: 120, breaks: true }, 500).two).toBe(0)
+  it('never gives two results, however late messages are and whatever breaks', async () => {
+    expect((await tally({ honest: 5, liars: 2, reckoned: 2, delay: 120, breaks: true }, 500)).two).toBe(0)
   })
 
   it('needs one listing more every two rounds after the window, and closes after the last', () => {

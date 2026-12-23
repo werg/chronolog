@@ -13,7 +13,7 @@
  * entries in by listings of its own did.
  *
  * Nothing here reads a clock or checks a signature. Votes are those of one stretch of signers, and
- * none of a signer that showed two chains.
+ * none of a signer that showed two chains or was stopped; its weight still counts in what is needed.
  */
 import { liarsOf, segmentWeight, signerWeight, type ResolvedSettlement, type SignerSegment } from './log-anchors.js'
 
@@ -33,10 +33,7 @@ export type PlaceVotes = ReadonlyMap<string, readonly (string | null | undefined
 export const comesBefore = (a: Pick<TopicEntry, 'atMs' | 'id'>, b: Pick<TopicEntry, 'atMs' | 'id'>): boolean =>
   a.atMs < b.atMs || (a.atMs === b.atMs && a.id < b.id)
 
-/**
- * The weight that makes an entry final in a place: more than `(n + 3 L) / 2`. Then whoever holds the
- * votes of all but `L` can tell which entry somebody may already hold to be final.
- */
+/** The weight that makes an entry final in a place: more than `(n + 3 L) / 2`. Then whoever holds the votes of all but `L` sees more than `(n - L) / 2` for it, and for no other. */
 export function placeWeight(policy: Quorums, seg: SignerSegment): number {
   return Math.floor((segmentWeight(seg) + 3 * liarsOf(policy, seg)) / 2) + 1
 }
@@ -53,7 +50,10 @@ function tally(seg: SignerSegment, votes: PlaceVotes, round: number): { readonly
   return { weight, voted }
 }
 
-/** The entry that is final in a place, or null. More votes never change it. */
+/**
+ * The entry that is final in a place, or null. More votes never change it. It is dated after the last
+ * one of the history, since honest signers vote for no other and liars alone are too few.
+ */
 export function finalInPlace(policy: Quorums, seg: SignerSegment, votes: PlaceVotes): string | null {
   const need = placeWeight(policy, seg), rounds = Math.max(0, ...[...votes.values()].map(v => v.length))
   for (let round = 0; round < rounds; round++) for (const [id, weight] of tally(seg, votes, round).weight) if (weight >= need) return id
@@ -61,46 +61,55 @@ export function finalInPlace(policy: Quorums, seg: SignerSegment, votes: PlaceVo
 }
 
 /**
- * `me`'s next vote for a place, or null while there is none to cast. In the first round it takes the
- * earliest of `candidates`: the entries it holds that could come next. In a later one it goes by the
- * votes of the round before, in the order of the dates: it takes the first entry that has, together with all
- * before it, enough votes that one of these may be final already. It
- * goes on only if that round can decide nothing any more, or `handedOn`: the rounds have passed after
- * which every honest signer holds the same votes (`closingRounds`).
+ * `me`'s next vote for a place, or null while there is none to cast. Each round is one of Bosco (Song
+ * and van Renesse, 2008): more than `(n + 3 L) / 2` votes decide, and whoever sees more than
+ * `(n - L) / 2` for an entry goes on with that one. There is at most one such entry, and one that is
+ * final for anybody is always such a one. If there is none, nothing was final, and the signer takes
+ * the earliest entry it knows of.
+ *
+ * It goes on when everybody has voted and there is such an entry, or else when `handedOn`: the rounds
+ * have passed after which every honest signer holds the same votes and entries (`closingRounds`). Then all of them
+ * take the same entry, and it is final. Before that nothing false happens, but nobody can say how many
+ * rounds it takes.
+ *
+ * Only an entry that writes the topic and is dated after `last` can come next. A vote for any other
+ * counts as one for none. So the dates rise in every topic's history, one order fits them all, and
+ * what a history has passed never comes back.
  */
 export function nextPlaceVote(input: {
   readonly policy: Quorums
   readonly segment: SignerSegment
   readonly me: string
+  readonly topic: string
+  /** The last entry of the history before the place, or null. */
+  readonly last: TopicEntry | null
   readonly votes: PlaceVotes
-  readonly candidates: readonly TopicEntry[]
-  readonly entry: (id: string) => TopicEntry | undefined
+  /** The entries `me` holds that are in no history yet. */
+  readonly held: ReadonlyMap<string, TopicEntry>
   readonly handedOn: boolean
 }): { readonly round: number; readonly entry: string | null } | null {
-  const { policy, segment: seg, votes } = input, round = votes.get(input.me)?.length ?? 0
-  const earliest = (of: readonly TopicEntry[]) => of.reduce<TopicEntry | null>((a, b) => a === null || comesBefore(b, a) ? b : a, null)
+  const { policy, segment: seg, votes, held, last } = input, round = votes.get(input.me)?.length ?? 0
+  const comesNext = (e: TopicEntry) => e.writes.includes(input.topic) && (last === null || comesBefore(last, e))
+  let first: TopicEntry | null = null
+  for (const e of held.values()) if (comesNext(e) && (first === null || comesBefore(e, first))) first = e
+  const all = segmentWeight(seg), liars = liarsOf(policy, seg)
   if (round === 0) {
-    const first = earliest(input.candidates)
-    // Others are in a later round already: it says that it had voted for none
-    if (first === null) return [...votes.values()].some(v => v.length > 1) ? { round, entry: null } : null
-    return { round, entry: first.id }
+    if (first !== null) return { round, entry: first.id }
+    // An honest signer has voted, and what it voted for has not come: it says that it has none
+    return input.handedOn && tally(seg, votes, 0).voted > liars ? { round, entry: null } : null
   }
   if (finalInPlace(policy, seg, votes) !== null) return null
-  const all = segmentWeight(seg), liars = liarsOf(policy, seg), need = placeWeight(policy, seg), { weight, voted } = tally(seg, votes, round - 1)
-  if (voted < all - liars) return null
-  if (!input.handedOn && voted < all) return null
-  // Those named that it does not hold: it waits for them, and at last takes them for the earliest
-  let upTo = 0
-  const held: { readonly entry: TopicEntry; readonly w: number }[] = []
+  const { weight, voted } = tally(seg, votes, round - 1)
+  if (voted < all - liars || (!input.handedOn && voted < all)) return null
   for (const [id, w] of weight) {
-    const entry = input.entry(id)
-    if (entry !== undefined) held.push({ entry, w })
-    else if (!input.handedOn) return null
-    else upTo += w
+    if (2 * w <= all - liars) continue
+    const entry = held.get(id)
+    // An honest signer voted for it, so it comes
+    if (entry === undefined) return null
+    if (comesNext(entry)) return { round, entry: id }
   }
-  held.sort((a, b) => comesBefore(a.entry, b.entry) ? -1 : 1)
-  const pick = held.find(k => (upTo += k.w) + 2 * liars >= need)?.entry ?? held[0]?.entry
-  return { round, entry: pick?.id ?? null }
+  // Which entry is the earliest all agree on only once they hold the same ones
+  return input.handedOn ? { round, entry: first?.id ?? null } : null
 }
 
 /** The history of a topic as far as it is final, from the state at the last cut on. `next` links an entry to the history before it, `votes` gives those for the place after a history. */

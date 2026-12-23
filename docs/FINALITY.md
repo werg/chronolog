@@ -229,14 +229,23 @@ segment carries its `L` (`SignerSegment.liars`), and with `n` signers a fact is 
 
 `topic-histories.ts` decides the same question without windows. Signers vote on what comes next in the
 history of each topic an entry writes. More than `(n + 3 L) / 2` of `n` make it final at once, in one
-exchange. If they do not agree, a further round takes the first entry, by date, that has enough votes
-together with all before it for one of them to be final already. An entry counts when it is final in
+exchange. These are the rounds of Bosco (Song and van Renesse, 2008): if they do not agree, whoever sees
+more than `(n - L) / 2` for an entry goes on with it, and otherwise with the earliest it knows of. Only an
+entry that writes the topic and is dated after the last one there can come next. An entry counts when it is final in
 every topic it writes. It is out as soon as one of them has gone past its date without it, and is then
 dated anew. A closing is an ordinary entry that writes every topic: once it is final, everything dated
 before it is in or out.
 
-It needs `n > 5 L` where the liars do not help. Never two results, however late votes are. Two rounds
-decide if votes are handed on between them. **Not wired yet.** A domain that takes entries written long
+It needs `n > 5 L` where the liars do not help. Never two results, however late votes are: no step
+that keeps them apart goes by time. Two rounds decide if votes are handed on between them.
+
+### The draw
+
+With many members each topic is decided by a group of them (`member-groups.ts`). Whoever enrols fixes a
+hash chain with a number for each period. Once the list of those present is closed, eight openers drawn
+from all of them publish their next numbers, and the next seed is the hash of the last one and of the
+numbers that are in. Keeping numbers back is all a liar can do, which gives at most 256 seeds to choose
+from, and the groups are large enough for that. **Not wired yet.** A domain that takes entries written long
 ago keeps its windows, since a history does not go back.
 
 ### Equivocating signers

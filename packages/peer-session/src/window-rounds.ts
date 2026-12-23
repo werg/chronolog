@@ -26,7 +26,7 @@ function roundsPast(reached: readonly number[], endMs: number): number {
 /**
  * The times `me` reaches in the rounds it enters now: none while it has to wait, one as a rule.
  * `reached` are the times of its rounds so far, `startedMs` when the last one began, `heard` the times
- * of each other signer's rounds, from its votes. It has to hold votes of this round, or a later one,
+ * of each other signer's rounds, from its votes (none of a signer that was stopped). It has to hold votes of this round, or a later one,
  * from others who make up an accepting quorum with it, and `roundMs` must have passed. It goes to its
  * own clock, or to what others had reached if that is later (at most `leadMs`), so that no two signers
  * are more than a round apart.
