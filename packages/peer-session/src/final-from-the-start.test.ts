@@ -1,4 +1,5 @@
 import { describe, expect, it } from 'vitest'
+import { NO_STEP } from '@chronolog/authority'
 import { utf8 } from '@chronolog/canonical'
 import { QuickJsSandbox } from '@chronolog/materializer'
 import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
@@ -107,7 +108,7 @@ describe('an ordered domain before its first batch', () => {
     await a.bindTopic({ domain: 'pay', topic: 'pay', module, initialState: [] })
     await anchor(w, q)
     const host = w.sequenceHost('pay'), chain = host.chain()
-    const batch = (authorityMs: number) => ({ height: 1, prev: chain.head, recovery: 0, atMs: clock.t, authorityMs, programs: programsRoot(w.authority!.bindings(authorityMs), 'pay'), ids: [] })
+    const batch = (authorityMs: number) => ({ height: 1, prev: chain.head, step: NO_STEP, atMs: clock.t, authorityMs, programs: programsRoot(w.authority!.bindings(authorityMs), 'pay'), ids: [] })
     expect([boundMs - 1, boundMs].map(at => host.validate(batch(at), chain))).toEqual(['invalid', 'valid'])
   }, 120_000)
 
