@@ -11,7 +11,6 @@ import { DeriveKeyMemo, deriveInputsRef, deriveRecord, type DeriveAnswer, type D
 import { MACHINE_PROFILE, readMachineDescriptor, type MachineDescriptor } from './machine-derivation.js'
 import type { MachineWorkingSet } from './machine-bridge.js'
 import { encodeMachineHotPages, parseMachineHotPages } from './machine-hot-pages.js'
-import { readWasiProcessDescriptor, WASI_PROCESS_PROFILE, type WasiProcessDescriptor } from './wasi-process-derivation.js'
 import {
   describeWasiProcV3Reads, fitsWasiProcV3Output, readWasiProcV3Descriptor, validateWasiProcV3Reads, wasiProcV3Packages,
   storedWasiProcV3Reads, WASI_PROC_V3_PROFILE, WASI_PROC_V3_READ_SET_LIMITS, type ProcTopicQueryFn, type WasiProcV3Descriptor,
@@ -398,7 +397,7 @@ export interface DerivationAttestation {
   readonly claimers: readonly string[]
 }
 
-export type DerivationDescriptor = MachineDescriptor | WasiProcessDescriptor | WasiProcV3Descriptor | ContinuationDescriptor
+export type DerivationDescriptor = MachineDescriptor | WasiProcV3Descriptor | ContinuationDescriptor
 
 /**
  * Whether `job` must run on this thread for its jet: `registry` would answer it with a live jet
@@ -705,7 +704,6 @@ export class DerivationTable implements DeriveHost {
       }
       if (raw.profile === CONTINUATION_PROFILE) d = await readContinuationDescriptor(this.#options.cas, fn, 'public')
       else if (raw.profile === WASI_PROC_V3_PROFILE) d = await readWasiProcV3Descriptor(this.#options.cas, fn, readPart)
-      else if (raw.profile === WASI_PROCESS_PROFILE) d = await readWasiProcessDescriptor(this.#options.cas, fn, readPart)
       else d = await readMachineDescriptor(this.#options.cas, fn, readPart)
       this.#descriptors.set(fn, d)
     }
@@ -1840,7 +1838,6 @@ export class DerivationTable implements DeriveHost {
    */
   async #valid(d: DerivationDescriptor, request: DeriveRequest, reads: JsonValue, view?: DeriveView, run?: DeriveScheduling): Promise<boolean> {
     if (d.profile === CONTINUATION_PROFILE) return false
-    if (d.profile === WASI_PROCESS_PROFILE) return canonicalJson(reads, READ_SET_LIMITS) === canonicalJson({ context: request.context }, READ_SET_LIMITS)
     if (d.profile === WASI_PROC_V3_PROFILE) {
       if (isWasiQuantum(request.inputs)) {
         const mounted = wasiDriveRoot(request.context) !== null
@@ -1942,12 +1939,6 @@ export class DerivationTable implements DeriveHost {
       const log = (res.reads as { log?: unknown } | undefined)?.log
       const observed = 'observed' in res && Array.isArray(log) && log.length === 0 ? res.observed : undefined
       return { output: res.output, reads: storedWasiProcV3Reads(reads as JsonValue, request.context), observed, ...('workingSet' in res && res.workingSet !== undefined ? { workingSets: [res.workingSet] } : {}) }
-    }
-    if (d.profile === WASI_PROCESS_PROFILE) {
-      const res = await this.#runJob({ kind: 'wasi-process', descriptor: d, input: request.inputs, partition: this.#options.partition ?? 'public' }, undefined, run)
-      const usage = (res.output as { usage?: UsageVector } | null)?.usage
-      if (usage !== undefined && typeof usage === 'object') this.#options.onUsage?.(usage)
-      return { output: res.output, reads: { context: request.context } }
     }
     await this.#prefetchPages(this.#keys(request, d), contentResourceHashes([request.inputs, request.context]))
     let workingSets: readonly MachineWorkingSet[] = []

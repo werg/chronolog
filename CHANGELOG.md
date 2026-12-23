@@ -30,6 +30,31 @@ upgrading **On-Log** pinned standard modules / deterministic-core versions.
   - *`@chronolog/derivations`:* `CheckpointLadder` and `computeCleanForkDerivationHash`. *`@chronolog/kernel`:* the record `chronolog-drv/v1` (`DerivationRecordV2` is `DerivationRecord` now) and the types `InvocationIntent`, `AttenuatedCapability` and `EvidenceRecord`. A fork's genesis no longer carries `bootstrapDerivationHash`; `origin.base` says what it started from.
   - *`@chronolog/protocol`:* `signDomain`, `verifyDomain`, `signingDomainBytes` and `DOMAINS`; what is signed carries its own prefix. *`@chronolog/canonical`:* the hash domains nothing hashes under.
 
+- **One profile for WASI programs.** Breaking. `wasi-proc-v2` and the standard program `chronolog/proc` are gone; `wasi-proc-v3` and `chronolog/proc-tree` do what they did. A log that uses either is made anew. A program needs no new build unless it imports `chronolog_pages`.
+
+  | Until now | Now |
+  | --- | --- |
+  | `putWasiProcessDescriptor` with a program and its limits | `putWasiProcV3Descriptor`, the same fields |
+  | `derive` with `inputs: { inputs: { stdin }, params: { args, env, intentId, authorTimestampMs, pageRoots } }` | `derive` with `inputs: { args, env, stdinRef, intentId, timeMs }`. `stdinRef` is new; text also goes in `stdin`, bytes in `stdinBase64` |
+  | A run outside a log: `putDerivationNode` with the profile, and `createWasiProcessRunner()` in `runners` | `putWasiProcV3Derivation`, with no `runners`. `evaluateDerivation` and `verifyDerivationOutput` come to the output a log records |
+  | Salted private inputs, a run in the private partition | the same |
+  | `runWasiProcess` on bytes in memory | `putBlobDag`, then one of the two above |
+  | A tree of input files the program may change | a drive in `context`, or packages under `/pkg` to read only. A builder with a tree in and a tree out: `wasi-cas-v1` |
+  | The result node with `filesRef` (`readWasiProcessResultNode`) | the output's `commands`: the changed files |
+  | `stdoutRef`, `stderrRef`, always | `stdout` and `stderr` as text; long output, or output that is no text, in `stdoutRef` and `stderrRef`. `wasiProcV3Stdout` reads either |
+  | `usage`, limits on fuel and memory, native jets with an audit | the same |
+  | `wasi:trap`; `wasi:input_limit`, `wasi:output_limit`, `wasi:host_limit` | `wasi:trapped`; `wasi:invalid_input`, `wasi:output_too_large`, `wasi:fuel_exhausted` (host calls are paid from the same fuel) |
+  | An exception of the runner for a run that came to no end | `DerivationRefusedError` with `rejected` and `refusalRef` |
+  | A guest buffer outside the program's memory ends the run | the call answers `FAULT` |
+  | `chronolog_pages`: page files by slot number | files of the drive by their path; those over 16 MiB are kept in pages |
+  | `compileWasiProcessModule`, a ready-made module, runs without metering or with a time limit | nothing. The canonical engine compiles and meters what it runs |
+  | `chronolog/proc`: `spawn`, `step`, `fork`, `signal`, `status`, `describe` | the same of `chronolog/proc-tree`, which runs the program itself |
+  | `chronolog/proc`: `exit` | the program's own end, which `chronolog/proc-tree` records |
+  | `chronolog/proc`: `yield` and `resume` with a fence and the state expected | `fence` and `expectedProcess` in `chronolog/proc-tree` |
+  | `chronolog/proc`: a record of a process that runs elsewhere, with a clock that may not go back | nothing |
+
+- **A program's download goes on where it was stopped.** A page fetches the program of a process it follows while nothing else happens. When a read of the user's stopped that halfway, it never went on by itself, and the first use of the program then waited for the rest. It goes on now as soon as the page is idle again.
+
 - **A boot says which pages it carries.** Breaking. `BootResponse.firstPages` replaces `completePages` and `bootPages`.
 
 - **Opening a log is a signed request like any other.** Breaking. `boot` takes `reader: signHostRequest({ action: 'boot', … })` in place of `authProof`. `createBootAuthProof` and `verifyBootAuthProof` are gone, and the refusals `BOOT_AUTH_PROOF_*` are `REQUEST_*` like everywhere else.

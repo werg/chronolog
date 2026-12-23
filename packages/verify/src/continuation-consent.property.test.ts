@@ -6,7 +6,7 @@ import { CONTINUATION_PROFILE, continuationRequest, type ContinuationFrontier, t
 import { pinnedFixture } from '../../materializer/src/pinned-continuation-fixture.js'
 
 const signer = 'a'.repeat(64)
-const profiles = [CONTINUATION_PROFILE, 'riscv-linux-v1', 'wasi-proc-v2'] as const
+const profiles = [CONTINUATION_PROFILE, 'riscv-linux-v1', 'wasi-proc-v3'] as const
 
 describe('Layer 3 continuation execution consent', () => {
   it('resumes a direct reducer prefix and independently reproduces its exact steps from the seed', async () => {

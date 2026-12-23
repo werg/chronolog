@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import {
-  BuiltinRuntime, createWasiCasRunner, createWasiProcessRunner, evaluateDerivation, verifyPageSequenceProof, verifyWasiProcessProof,
+  BuiltinRuntime, createWasiCasRunner, evaluateDerivation, verifyPageSequenceProof, verifyWasiProcessProof,
   verifyWasiProcessReceipt, type PageSequenceProgram, type WasiProcessProof,
 } from '@chronolog/materializer'
 import { cachedPinnedWasm, callPinnedWasm, compilePinnedWasm, compilePinnedWasmAsync, type PinnedWasm } from '@chronolog/materializer/pinned-wasm'
@@ -148,7 +148,6 @@ describe('unknown option keys are refused: OPTION_UNKNOWN', () => {
   it('derivations, the WASI runners, pinned programs and the proof verifiers', async () => {
     const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
     await expect(evaluateDerivation(loose({ drvRefOrHash: 'ab'.repeat(32), cas, memoize: false }))).rejects.toThrow(unknown('memoize', 'evaluateDerivation'))
-    expect(() => createWasiProcessRunner(loose({ validate: () => {} }))).toThrow(unknown('validate', 'createWasiProcessRunner'))
     expect(() => createWasiCasRunner(loose({ modules: {} }))).toThrow(unknown('modules', 'createWasiCasRunner'))
     // A misspelt `forbidFloats` would have compiled, and cached, a program that may use floats
     const pinned = { memoryMaxBytes: 65536, exports: ['f'], forbidFloat: true }

@@ -39,10 +39,10 @@ export type DerivationRunner = (
   partition: CasPartition,
 ) => Promise<string>
 
-/** The profiles a host registers runners for. `quickjs-inline` and `wasi-proc-v3` are built in and cannot be replaced. */
-export type RegisteredDerivationProfile = Extract<DerivationProfile, 'wasi-cas-v1' | 'wasi-proc-v2'>
+/** The profile a host registers runners for. `quickjs-inline` and `wasi-proc-v3` are built in and cannot be replaced. */
+export type RegisteredDerivationProfile = Extract<DerivationProfile, 'wasi-cas-v1'>
 
-/** A wildcard applies within a WASI profile. */
+/** By profile and program; `'*'` stands for every program of the profile. */
 export type DerivationRunnerRegistry = Readonly<Partial<Record<RegisteredDerivationProfile, Readonly<Record<string, DerivationRunner>>>>>
 
 export interface DerivationMemoCache {
@@ -117,8 +117,7 @@ export async function evaluateDerivation(options: EvaluateDerivationOptions): Pr
   if (drvNode === null) throw new MissingDependencyError(drvHash, 'cas')
   const drv = decodeDerivationNode(drvNode.bytes, drvNode.links)
   if (!drv.verifiable) throw new DerivationNotVerifiableError(drvHash)
-  const registrations = drv.profile === 'wasi-cas-v1' || drv.profile === 'wasi-proc-v2'
-    ? options.runners?.[drv.profile] : undefined
+  const registrations = drv.profile === 'wasi-cas-v1' ? options.runners?.[drv.profile] : undefined
   const runner = registrations?.[drv.fn] ?? registrations?.['*']
   const hasCustomImports = options.imports !== undefined && Object.keys(options.imports).length > 0
   const memoEligible = !hasCustomImports

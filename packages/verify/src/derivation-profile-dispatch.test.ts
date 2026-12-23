@@ -1,25 +1,27 @@
 import fc from 'fast-check'
 import { describe, expect, it } from 'vitest'
-import { encodeCanonicalCbor, utf8, type CborMapKey, type CborValue } from '@chronolog/canonical'
-import { casRef, ContentAddressedStore, decodeDerivationNode, decodeTreeNode, MemoryBytesStore, MerklePageFile, parseCasRef, putBlobDag, putDerivationNode, putTreeDag, readBlobDag } from '@chronolog/records'
-import { createWasiProcessRunner, evaluateDerivation, readWasiProcessResultNode, verifyDerivationOutput, type DerivationRunner, type RegisteredDerivationProfile } from '@chronolog/materializer'
-import { buildTestWasiProcWasm } from '../../materializer/src/wasi-process-test-fixture.js'
+import { concatBytes, decodeUtf8, encodeCanonicalCbor, utf8, type CborMapKey, type CborValue } from '@chronolog/canonical'
+import type { JsonValue } from '@chronolog/protocol'
+import { casRef, ContentAddressedStore, decodeDerivationNode, decodeTreeNode, MemoryBytesStore, parseCasRef, putBlobDag, putDerivationNode, putTreeDag, readBlobDag } from '@chronolog/records'
+import {
+  evaluateDerivation, putWasiProcV3Derivation, putWasiProcV3Descriptor, verifyDerivationOutput, WASI_PROC_V3_DESCRIPTOR_FORMAT, WASI_PROC_V3_PROFILE, wasiProcV3Stdout,
+  type DerivationRunner,
+} from '@chronolog/materializer'
+import { buildInvocationWasiProcWasm } from '../../materializer/src/wasi-process-test-fixture.js'
 
 describe('Layer 3 — derivation profile and invocation isolation', () => {
-  it('cannot route a computation through another profile or authorize it with a forged persisted memo', async () => {
-    const profiles = fc.constantFrom<RegisteredDerivationProfile>('wasi-cas-v1', 'wasi-proc-v2')
+  it('cannot route a computation around its runner or authorize it with a forged persisted memo', async () => {
     await fc.assert(fc.asyncProperty(
-      fc.tuple(profiles, profiles).filter(([a, b]) => a !== b),
       fc.uint8Array({ minLength: 1, maxLength: 64 }),
-      async ([profile, other], payload) => {
+      async payload => {
         const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
         const fn = casRef(await cas.put(utf8('profile-bound runtime'), [], 'public'))
         const spec = {
           format: 'chronolog-drv/v2' as const, fn, inputs: [], params: {},
           limits: { maxFuel: 1000, maxMemoryBytes: 65_536 }, verifiable: true,
         }
-        const drv = await putDerivationNode(cas, { ...spec, profile })
-        const differentProfile = await putDerivationNode(cas, { ...spec, profile: other })
+        const drv = await putDerivationNode(cas, { ...spec, profile: 'wasi-cas-v1' })
+        const differentProfile = await putDerivationNode(cas, { ...spec, profile: 'wasi-proc-v3' })
         expect(drv.ref).not.toBe(differentProfile.ref)
         const forged = await cas.put(utf8('unexecuted memo claim'), [], 'public')
         const memo = { get: async () => forged, set: async () => {} }
@@ -31,20 +33,19 @@ describe('Layer 3 — derivation profile and invocation isolation', () => {
         const options = { cas, drvRefOrHash: drv.ref, memo }
         const rawDrv = (await cas.get(drv.hash, 'public'))!
         const unlinkedDrv = await cas.put(rawDrv.bytes, [], 'public')
-        await expect(evaluateDerivation({ ...options, drvRefOrHash: unlinkedDrv, runners: { [profile]: { '*': run } } }))
+        await expect(evaluateDerivation({ ...options, drvRefOrHash: unlinkedDrv, runners: { 'wasi-cas-v1': { '*': run } } }))
           .rejects.toThrow('DRV_NODE_LINKS_INVALID')
         expect(executions).toBe(0)
-        await expect(evaluateDerivation({ ...options, runners: { [other]: { '*': run, [fn]: run } } }))
-          .rejects.toThrow(`DERIVATION_RUNNER_MISSING:${profile}`)
+        await expect(evaluateDerivation({ ...options, runners: { 'wasi-cas-v1': { [differentProfile.ref]: run } } }))
+          .rejects.toThrow('DERIVATION_RUNNER_MISSING:wasi-cas-v1')
         expect(executions).toBe(0)
         const registry = { [fn]: run }
-        const result = await evaluateDerivation({ ...options, runners: { [profile]: registry } })
+        const result = await evaluateDerivation({ ...options, runners: { 'wasi-cas-v1': registry } })
         expect(result.outputHash).not.toBe(forged)
         expect(result.fromCache).toBe(false)
         expect(executions).toBe(1)
-        expect((await evaluateDerivation({ ...options, runners: { [profile]: registry } })).fromCache).toBe(true)
-        await expect(evaluateDerivation({ ...options, runners: { [other]: registry } }))
-          .rejects.toThrow(`DERIVATION_RUNNER_MISSING:${profile}`)
+        expect((await evaluateDerivation({ ...options, runners: { 'wasi-cas-v1': registry } })).fromCache).toBe(true)
+        await expect(evaluateDerivation({ ...options, runners: {} })).rejects.toThrow('DERIVATION_RUNNER_MISSING:wasi-cas-v1')
         expect(executions).toBe(1)
       },
     ), { numRuns: 32 })
@@ -64,11 +65,11 @@ describe('Layer 3 — derivation profile and invocation isolation', () => {
       }
       const params = {
         args: ['process'], env: Object.fromEntries([['__proto__', value], ['constructor', value]]),
-        intentId: 'generated-input', authorTimestampMs: 0, pageRoots: [],
+        intentId: 'generated-input', timeMs: 0,
       }
       const fn = casRef(await cas.put(utf8('program'), [], 'public'))
       const drv = await putDerivationNode(cas, {
-        format: 'chronolog-drv/v2', profile: 'wasi-proc-v2', fn,
+        format: 'chronolog-drv/v2', profile: 'wasi-proc-v3', fn,
         inputs: [{ name: 'files', ref: tree.ref }], params,
         limits: { maxFuel: 1000, maxMemoryBytes: 65_536 }, verifiable: true,
       })
@@ -81,51 +82,43 @@ describe('Layer 3 — derivation profile and invocation isolation', () => {
   it('independently reexecutes generated process inputs after CAS transfer, preserving partition and result identity', async () => {
     await fc.assert(fc.asyncProperty(
       fc.uint8Array({ maxLength: 128 }), fc.integer({ min: 0, max: 1_000_000 }), fc.boolean(),
-      async (bytes, timestamp, privatePartition) => {
+      async (bytes, timeMs, privatePartition) => {
         const partition = privatePartition ? 'private' : 'public'
         const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
-        const program = await putBlobDag(cas, buildTestWasiProcWasm(), partition)
-        const files = await putTreeDag(cas, Object.fromEntries([['__proto__', bytes], ['input.bin', bytes]]), partition)
+        const program = await putBlobDag(cas, buildInvocationWasiProcWasm(), partition)
+        const fn = await putWasiProcV3Descriptor(cas, { format: WASI_PROC_V3_DESCRIPTOR_FORMAT, profile: WASI_PROC_V3_PROFILE,
+          program: casRef(program.hash), maxFuel: 100_000, maxMemoryBytes: 2 * 1024 * 1024 }, partition)
         const stdin = await putBlobDag(cas, bytes, partition)
-        const drv = await putDerivationNode(cas, {
-          format: 'chronolog-drv/v2', profile: 'wasi-proc-v2', fn: casRef(program.hash),
-          inputs: [{ name: 'files', ref: files.ref }, { name: 'stdin', ref: casRef(stdin.hash) }],
-          params: { args: ['process'], env: {}, intentId: `generated-${timestamp}`, authorTimestampMs: timestamp, pageRoots: [] },
-          limits: { maxFuel: 100_000, maxMemoryBytes: 2 * 1024 * 1024 }, verifiable: true,
-        }, partition)
-        const runners = { 'wasi-proc-v2': { '*': createWasiProcessRunner() } }
-        const evaluated = await evaluateDerivation({ cas, drvRefOrHash: drv.ref, runners, partition })
-        const result = await readWasiProcessResultNode(cas, evaluated.outputRef, partition)
-        expect(result.exitCode).toBe(0)
-        expect(Object.keys(result.committedPageRoots)).toHaveLength(1)
-        const resultTree = decodeTreeNode((await cas.get(parseCasRef(result.filesRef), partition))!.bytes)
-        expect(Object.hasOwn(resultTree.entries, '__proto__')).toBe(true)
-        expect(await readBlobDag(cas, parseCasRef(resultTree.entries.__proto__!), partition)).toEqual(bytes)
+        const inputs = { args: ['process'], env: Object.fromEntries([['__proto__', 'x']]), stdinRef: casRef(stdin.hash), intentId: `generated-${timeMs}`, timeMs }
+        const drv = await putWasiProcV3Derivation(cas, { fn, inputs }, partition)
+        const evaluated = await evaluateDerivation({ cas, drvRefOrHash: drv.ref, partition })
+        const output = JSON.parse(decodeUtf8((await cas.get(evaluated.outputHash, partition))!.bytes)) as JsonValue
+        expect(output).toMatchObject({ exitCode: 0, stderr: 'PWD=/mnt\0__proto__=x\0' })
+        expect(await wasiProcV3Stdout(cas, output, partition)).toEqual(concatBytes(utf8('process\0'), bytes))
 
         const copy = new ContentAddressedStore({ store: new MemoryBytesStore() })
         await copy.putManyVerified(await cas.collectSubgraph([drv.hash, evaluated.outputHash], { allowedPartition: partition }))
-        const repeated = await evaluateDerivation({ cas: copy, drvRefOrHash: drv.ref, runners, partition })
-        expect(repeated.outputRef).toBe(evaluated.outputRef)
-        expect(repeated.fromCache).toBe(false)
+        const repeated = await evaluateDerivation({ cas: copy, drvRefOrHash: drv.ref, partition })
+        expect(repeated).toMatchObject({ outputRef: evaluated.outputRef, fromCache: false })
         if (privatePartition) {
           expect(copy.listKnownHashes('public')).toEqual([])
           expect(cas.listKnownHashes('public')).toEqual([])
         }
         const forged = casRef(await copy.put(utf8('signed or hashed claims cannot replace execution'), [], partition))
-        const checked = await verifyDerivationOutput({
-          cas: copy, drvRefOrHash: drv.ref, expectedOutputRef: forged, runners, partition,
-        })
-        expect(checked).toEqual({ valid: false, expectedOutputRef: forged, actualOutputRef: evaluated.outputRef })
+        expect(await verifyDerivationOutput({ cas: copy, drvRefOrHash: drv.ref, expectedOutputRef: forged, partition }))
+          .toEqual({ valid: false, expectedOutputRef: forged, actualOutputRef: evaluated.outputRef })
       },
     ), { numRuns: 12 })
   })
 
-  it('rejects repeated zero-byte input DAGs before execution or output publication', async () => {
+  it('refuses repeated zero-byte input DAGs without reading them through', async () => {
     await fc.assert(fc.asyncProperty(
       fc.integer({ min: 1, max: 8 }), fc.integer({ min: 2, max: 64 }),
       async (depth, fanout) => {
         const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
-        const program = await putBlobDag(cas, buildTestWasiProcWasm())
+        const program = await putBlobDag(cas, buildInvocationWasiProcWasm())
+        const fn = await putWasiProcV3Descriptor(cas, { format: WASI_PROC_V3_DESCRIPTOR_FORMAT, profile: WASI_PROC_V3_PROFILE,
+          program: casRef(program.hash), maxFuel: 100_000, maxMemoryBytes: 2 * 1024 * 1024 })
         let input = await cas.put(new Uint8Array(), [], 'public')
         for (let level = 0; level < depth; level++) {
           const bytes = encodeCanonicalCbor(new Map<CborMapKey, CborValue>([
@@ -134,47 +127,9 @@ describe('Layer 3 — derivation profile and invocation isolation', () => {
           ]))
           input = await cas.put(bytes, [input], 'public')
         }
-        const drv = await putDerivationNode(cas, {
-          format: 'chronolog-drv/v2', profile: 'wasi-proc-v2', fn: casRef(program.hash),
-          inputs: [{ name: 'stdin', ref: casRef(input) }],
-          params: { args: ['process'], env: {}, intentId: 'hostile-input', authorTimestampMs: 0, pageRoots: [] },
-          limits: { maxFuel: 100_000, maxMemoryBytes: 2 * 1024 * 1024 }, verifiable: true,
-        })
-        const before = cas.listKnownHashes('public').slice().sort()
-        await expect(evaluateDerivation({
-          cas, drvRefOrHash: drv.ref, runners: { 'wasi-proc-v2': { '*': createWasiProcessRunner() } },
-        })).rejects.toThrow('CAS_BLOB_CANONICAL_INVALID')
-        expect(cas.listKnownHashes('public').slice().sort()).toEqual(before)
+        const drv = await putWasiProcV3Derivation(cas, { fn, inputs: { stdinRef: casRef(input) } })
+        await expect(evaluateDerivation({ cas, drvRefOrHash: drv.ref })).rejects.toThrow('DERIVATION_REFUSED:wasi:invalid_input')
       },
     ), { numRuns: 16 })
-  })
-
-  it('cannot borrow missing page links from a second declared input after a cold graph transfer', async () => {
-    await fc.assert(fc.asyncProperty(fc.integer({ min: 0, max: 80 }), async index => {
-      const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
-      const program = await putBlobDag(cas, buildTestWasiProcWasm())
-      const page = new MerklePageFile({
-        dbRoot: null, cas, partition: 'public',
-        onMissingCas(hash): never { throw new Error(`missing:${hash}`) },
-      })
-      page.writeFrom(index * 4096 + 5, Uint8Array.of(7))
-      const legitimate = page.commit()
-      const manifest = (await cas.get(legitimate, 'public'))!
-      const unlinked = await cas.put(manifest.bytes, [], 'public')
-      expect(unlinked).not.toBe(legitimate)
-      const drv = await putDerivationNode(cas, {
-        format: 'chronolog-drv/v2', profile: 'wasi-proc-v2', fn: casRef(program.hash),
-        inputs: [{ name: 'bad', ref: casRef(unlinked) }, { name: 'good', ref: casRef(legitimate) }],
-        params: { args: ['process'], env: {}, intentId: 'page-ancestry', authorTimestampMs: 0, pageRoots: ['bad', 'good'] },
-        limits: { maxFuel: 100_000, maxMemoryBytes: 2 * 1024 * 1024 }, verifiable: true,
-      })
-      const copy = new ContentAddressedStore({ store: new MemoryBytesStore(), maxCacheBytes: 1 })
-      await copy.putManyVerified(await cas.collectSubgraph([drv.hash], { allowedPartition: 'public' }))
-      const before = copy.listKnownHashes('public').slice().sort()
-      await expect(evaluateDerivation({
-        cas: copy, drvRefOrHash: drv.ref, runners: { 'wasi-proc-v2': { '*': createWasiProcessRunner() } },
-      })).rejects.toThrow('MERKLE_PAGE_GRAPH_INVALID')
-      expect(copy.listKnownHashes('public').slice().sort()).toEqual(before)
-    }), { numRuns: 12 })
   })
 })

@@ -7,14 +7,14 @@ import { CONTINUATION_PROFILE, putContinuationDescriptor, readContinuationDescri
 import { CONTINUATION_STEP_FORMAT, continuationRequest, putContinuationSeed } from './continuation-chain.js'
 import { pinnedFixture } from './pinned-continuation-fixture.js'
 import { MissingDependencyError } from './sandbox-errors.js'
-import { putWasiProcessDescriptor, WASI_PROCESS_DESCRIPTOR_FORMAT, WASI_PROCESS_PROFILE } from './wasi-process-derivation.js'
+import { putWasiProcV3Descriptor, WASI_PROC_V3_DESCRIPTOR_FORMAT, WASI_PROC_V3_PROFILE } from './wasi-proc-v3.js'
 import { buildInvocationWasiProcWasm } from './wasi-process-test-fixture.js'
 
 describe('pinned public continuation descriptors', () => {
   it('requires canonical metadata, exact links and a present public program', async () => {
     const { cas, descriptor, fn } = await pinnedFixture()
     expect(await readContinuationDescriptor(cas, fn)).toEqual(descriptor)
-    for (const invalid of [{ extra: true }, { profile: 'wasi-proc-v2' }, { maxMemoryBytes: 1 }, { maxFuel: NaN },
+    for (const invalid of [{ extra: true }, { profile: 'wasi-proc-v3' }, { maxMemoryBytes: 1 }, { maxFuel: NaN },
       { program: 'https://example.invalid' }, { maxFuel: Number.MAX_SAFE_INTEGER + 1 }]) {
       expect(() => validateContinuationDescriptor({ ...descriptor, ...invalid })).toThrow('CONTINUATION_DESCRIPTOR')
     }
@@ -43,12 +43,11 @@ describe('pinned public continuation descriptors', () => {
     await privTable.resolve(e.request)
     expect(privTable.answer(e.request)).toEqual({ error: expect.stringContaining('DERIVE_PRIVATE_DOMAIN_UNSUPPORTED') })
     const program = casRef(await e.cas.put(buildInvocationWasiProcWasm(), [], 'public'))
-    const wasi = await putWasiProcessDescriptor(e.cas, { format: WASI_PROCESS_DESCRIPTOR_FORMAT,
-      profile: WASI_PROCESS_PROFILE, program, maxMemoryBytes: 1 << 20, maxFuel: 1_000_000 })
+    const wasi = await putWasiProcV3Descriptor(e.cas, { format: WASI_PROC_V3_DESCRIPTOR_FORMAT,
+      profile: WASI_PROC_V3_PROFILE, program, maxMemoryBytes: 1 << 20, maxFuel: 1_000_000 })
     const ordinary = e.table({ allowed: new Set([wasi]), continuationRunners: { [wasi]: e.runner } })
-    const result = await ordinary.verifyRequest({ fn: wasi, context: null, inputs: { inputs: {}, params: {
-      args: ['tick'], env: {}, intentId: 'wasi', authorTimestampMs: 1, pageRoots: [] } } })
-    expect(result?.profile).toBe(WASI_PROCESS_PROFILE)
+    const result = await ordinary.verifyRequest({ fn: wasi, context: null, inputs: { args: ['tick'], intentId: 'wasi', timeMs: 1 } })
+    expect(result?.profile).toBe(WASI_PROC_V3_PROFILE)
     expect(result?.output).toMatchObject({ exitCode: 0 })
     expect(e.executed).toEqual([])
   })

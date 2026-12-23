@@ -138,7 +138,7 @@ Kernel : (State, Operation) -> State
 | `chronolog-tree/v1` | Canonical directory tree | Sorted POSIX path to `cas:sha256-...` map for build inputs, `$publications` releases (`treeRoot`) and HTTP tree serving. |
 | `chronolog-blob/v1` | Public chunked blob | 64 KiB leaves, 64-way fanout; the same hash for single-chunk files and streamed assets. |
 | `chronolog-enc-blob/v1` | Encrypted chunked blob | Chunks encrypted under a key-group epoch key in `private` CAS, pulled lazily over P2P. |
-| `chronolog-drv/v2` | Derivation | Pure `CAS -> CAS` spec: pinned `fn`, `inputs[]` (private ones salted per key-group epoch), canonical `params`, memory and fuel `limits`, `verifiable`; `quickjs-inline`, `wasi-cas-v1`, `wasi-proc-v2`, `wasi-proc-v3` or `external` profile. |
+| `chronolog-drv/v2` | Derivation | Pure `CAS -> CAS` spec: pinned `fn`, `inputs[]` (private ones salted per key-group epoch), canonical `params`, memory and fuel `limits`, `verifiable`; `quickjs-inline`, `wasi-cas-v1`, `wasi-proc-v3` or `external` profile. |
 | `chronolog-attestation/v1` | Signed claim | ML-DSA-65 claim binding `drvRef -> outputRef` (`kind`: `build`, `publication`) or an `audit` verdict on an output. |
 
 ### 3. Self-Describing Kernel, Scoped Packages & Pure WASM

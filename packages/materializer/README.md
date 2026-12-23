@@ -26,11 +26,11 @@ Runs standalone `runtime: 'wasm-pure'` reducers (`chronolog-wasm/v1` ABI) and `c
 
 `FuelMeter`, `FuelExhaustedError` and the host bridges' fuel prices (`HOST_CALL_FUEL`, `HOST_BYTES_PER_FUEL`, `hostBytesFuel`) live in `fuel.ts`, and the interfaces a `chronolog:sqlite` driver implements (`SqliteBuiltinDriver` and its handle, options and results) in `sqlite-driver.ts`, types only. Both are subpaths of their own, so a driver such as `chronolog-db` charges an invocation's fuel without loading the sandbox, the compiler or the standard programs the package index loads. The index exports them too.
 
-## Derivations and attestations (`derivation.ts`, `wasi-cas-runner.ts`, `wasi-process-runner.ts`)
+## Derivations and attestations (`derivation.ts`, `wasi-cas-runner.ts`, `wasi-proc-v3-derivation.ts`)
 
-`evaluateDerivation()`, `verifyDerivationOutput()`, `createBytesStoreDerivationMemo()`, `createWasiCasRunner()`, `createWasiProcessRunner()`, salted private inputs (`derivationInputs`, `openSaltedDerivationInput`). Execution adapters register by profile and pinned function in `runners[profile][fn]`; a wildcard stays inside its profile. See [Derivations, claims, challenges and sanctions](../../docs/DERIVATIONS.md).
+`evaluateDerivation()`, `verifyDerivationOutput()`, `createBytesStoreDerivationMemo()`, `createWasiCasRunner()`, `putWasiProcV3Derivation()`, salted private inputs (`derivationInputs`, `openSaltedDerivationInput`). Execution adapters register by profile and pinned function in `runners[profile][fn]`; a wildcard stays inside its profile. See [Derivations, claims, challenges and sanctions](../../docs/DERIVATIONS.md).
 
-`wasi-proc-v2` derivations bind a command's Wasm bytes, explicit argv/environment, input files/stdin/page roots, logical time, RNG intent and limits. The canonical runner returns streams, final files, committed page roots, exit code and usage in one linked CAS result. It isolates failed guest writes, bounds input hydration, and reuses only a bounded private compilation cache. `putWasiProcessDescriptor()` grants that same execution to a reducer through `chronolog:derive`, so the reducer can commit the result in its ordinary atomic transition. The shared derivation table preserves claim verification and effect boundaries. See [Deterministic WASI processes](../../docs/WASI_PROCESSES.md).
+`putWasiProcV3Derivation()` stores one run of a Wasm program (arguments, environment, standard input, drive, time and random seed) that `evaluateDerivation()` runs on the canonical engine with the output a log records for the same request. A run the program or its limits refused throws `DerivationRefusedError`. See [Deterministic WASI processes](../../docs/WASI_PROCESSES.md).
 
 ## Finite computation prefixes (`continuation-chain.ts`)
 

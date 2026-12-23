@@ -13,7 +13,7 @@ import { describe, expect, it, type TestContext } from 'vitest'
 import { buildClaimPart } from '@chronolog/derivations'
 import { signFact } from '@chronolog/kernel'
 import {
-  QuickJsSandbox, WASI_PROCESS_DESCRIPTOR_FORMAT, WASI_PROCESS_PROFILE, putWasiProcessDescriptor,
+  QuickJsSandbox, WASI_PROC_V3_DESCRIPTOR_FORMAT, WASI_PROC_V3_PROFILE, putWasiProcV3Descriptor,
 } from '@chronolog/materializer'
 import { MemoryBytesStore, casRef, putBlobDag, putPackageDag } from '@chronolog/records'
 import { LogApplicationSession, notaryPolicy } from '@chronolog/peer-session'
@@ -37,13 +37,9 @@ import { put, get } from 'chronolog:cas';
 export default {
   reduce(state, tx, ctx) {
     const stdin = 'cas:sha256-' + put(tx.payload.stdin);
-    const result = derive({ fn: ctx.config.derive.descriptors[0], inputs: {
-      inputs: { stdin }, params: { args: ['echo'], env: {}, intentId: tx.payload.stable ? '0'.repeat(64) : tx.opId, authorTimestampMs: tx.payload.stable ? 0 : tx.authorTimestampMs, pageRoots: [] },
-    }, context: null });
+    const result = derive({ fn: ctx.config.derive.descriptors[0], inputs: { args: ['echo'], stdinRef: stdin, intentId: tx.payload.stable ? '0'.repeat(64) : tx.opId, timeMs: tx.payload.stable ? 0 : tx.authorTimestampMs }, context: null });
     if (result.rejected) return { ok: false, code: result.rejected };
-    const node = JSON.parse(get(result.stdoutRef));
-    let text = '';
-    for (let i = 0; i < node.bytesHex.length; i += 2) text += String.fromCharCode(parseInt(node.bytesHex.slice(i, i + 2), 16));
+    const text = result.stdout;
     return { ok: true, state: { count: (state?.count ?? 0) + 1, text } };
   },
   query(state) { return state; },
@@ -75,9 +71,9 @@ async function setup(context: TestContext) {
   context.onTestFinished(() => app.close())
   await app.sync()
   const wasm = await putBlobDag(app.cas, buildInvocationWasiProcWasm(), 'public')
-  const descriptor = await putWasiProcessDescriptor(app.cas, {
-    format: WASI_PROCESS_DESCRIPTOR_FORMAT,
-    profile: WASI_PROCESS_PROFILE,
+  const descriptor = await putWasiProcV3Descriptor(app.cas, {
+    format: WASI_PROC_V3_DESCRIPTOR_FORMAT,
+    profile: WASI_PROC_V3_PROFILE,
     program: casRef(wasm.hash),
     maxMemoryBytes: 1024 * 1024,
     maxFuel: 1_000_000,
@@ -175,7 +171,7 @@ describe('who decides derivations (the decide capability), end to end', () => {
           kind: 'execution',
           derivationHash: '1'.repeat(64),
           outputRoot: casRef(fixture.programHash),
-          runtime: 'wasi-proc-v2',
+          runtime: 'wasi-proc-v3',
           intentId: '2'.repeat(64),
           context: { reads: casRef(fixture.programHash) },
         }),

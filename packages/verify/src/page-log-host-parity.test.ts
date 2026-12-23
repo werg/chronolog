@@ -7,7 +7,7 @@
  *    (`chronolog:derive` resolved through the session, its run on another worker), the state of a
  *    topic that is not loaded yet (read through the host-read channel), and the nearest refusals:
  *    a topic whose stored state is damaged, and a derivation the session cannot run. WASI
- *    derivations (`wasi-proc-v3`, `wasi-process`) run as derivation jobs where the host runs calls
+ *    derivations (`wasi-proc-v3`) run as derivation jobs where the host runs calls
  *    (`ReducerSandbox.runJob`), and fold alike too, with their refusals (invalid input, fuel
  *    exhausted) and an interrupted run (an input the device does not hold).
  * 2. End to end: the same through `LogSession` folds.
@@ -32,11 +32,10 @@ import {
 import type { WorkerReducerHost } from '@chronolog/materializer/reducer-host'
 import { DerivationTable } from '@chronolog/materializer/derivation-table'
 import { COMPUTE_PRIORITIES, DEFAULT_COST_SCHEDULE, FoldInterruptedError, JetRegistry, ProgramRejectedError, registerTopicMirror, SovereignFuelMeter, TopicPage, type ComputePriority } from '@chronolog/kernel'
-import { ContentAddressedStore, MemoryBytesStore, MerklePageFile, putBlobDag, putPackageDag, type ChronologBuiltinName } from '@chronolog/records'
+import { computeCasHash, ContentAddressedStore, MemoryBytesStore, MerklePageFile, putBlobDag, putPackageDag, type ChronologBuiltinName } from '@chronolog/records'
 import {
   clearPureWasiProcV3Memo, putWasiProcV3Descriptor, WASI_PROC_V3_DESCRIPTOR_FORMAT, WASI_PROC_V3_PROFILE,
 } from '../../materializer/src/wasi-proc-v3.js'
-import { putWasiProcessDescriptor, WASI_PROCESS_DESCRIPTOR_FORMAT, WASI_PROCESS_PROFILE } from '../../materializer/src/wasi-process-derivation.js'
 import { createSqliteCasDriver } from '../../sqlite-cas/src/driver.js'
 import { wat } from '../../materializer/src/wasi-proc-v3-test-fixture.js'
 import { topicDigest } from '../../kernel/src/topic-state.js'
@@ -150,8 +149,8 @@ async function programSetup() {
     program: `cas:sha256-${await cas.put(wasiSpinWasm('hello from wasi', 1_000), [], 'public')}`,
     maxMemoryBytes: 2 * 1024 * 1024, maxFuel: 10_000_000,
   })
-  const wasiProcess = await putWasiProcessDescriptor(cas, {
-    format: WASI_PROCESS_DESCRIPTOR_FORMAT, profile: WASI_PROCESS_PROFILE,
+  const wasiProcess = await putWasiProcV3Descriptor(cas, {
+    format: WASI_PROC_V3_DESCRIPTOR_FORMAT, profile: WASI_PROC_V3_PROFILE,
     program: `cas:sha256-${(await putBlobDag(cas, buildInvocationWasiProcWasm(0), 'public')).hash}`,
     maxMemoryBytes: 1024 * 1024, maxFuel: 1_000_000,
   })
@@ -266,17 +265,17 @@ const CASES: Readonly<Record<string, FoldCase>> = {
   'wasi-proc-v3 derivation': {
     binding: s => s.wasi, payload: { which: 0, inputs: { args: ['main'], timeMs: 1, intentId: '1'.repeat(64) } }, derive: wasiTable,
   },
-  'wasi-process derivation': {
+  'wasi-proc-v3 derivation with an input': {
     binding: s => s.wasi, derive: wasiTable,
-    payload: s => ({ which: 1, inputs: { inputs: { stdin: s.stdin }, params: { args: ['echo'], env: { LANG: 'C' }, intentId: 'invocation-1', authorTimestampMs: 42, pageRoots: [] } } }),
+    payload: s => ({ which: 1, inputs: { args: ['echo'], env: { LANG: 'C' }, stdinRef: s.stdin, intentId: 'invocation-1', timeMs: 42 } }),
   },
   'refused: wasi-proc-v3 invalid input': { binding: s => s.wasi, payload: { which: 0, inputs: 5 }, derive: wasiTable },
   'refused: wasi-proc-v3 out of fuel': {
     binding: s => s.wasi, payload: { which: 0, inputs: { args: ['main'], timeMs: 1, intentId: '2'.repeat(64), maxFuel: 500 } }, derive: wasiTable,
   },
-  'interrupted: wasi-process input missing': {
+  'interrupted: wasi-proc-v3 input missing': {
     binding: s => s.wasi, derive: wasiTable,
-    payload: { which: 1, inputs: { inputs: { stdin: `cas:sha256-${'e'.repeat(64)}` }, params: { args: ['echo'], env: {}, intentId: 'invocation-2', authorTimestampMs: 42, pageRoots: [] } } },
+    payload: { which: 1, inputs: { args: ['echo'], stdinRef: `cas:sha256-${'e'.repeat(64)}`, intentId: 'invocation-2', timeMs: 42 } },
   },
 }
 
@@ -292,7 +291,7 @@ function fresh(c: FoldCase): FoldCase {
     ...c,
     payload: (s: Setup): JsonValue => {
       const payload = typeof c.payload === 'function' ? c.payload(s) : c.payload
-      if (!isJsonObject(payload) || payload['which'] !== 0) return payload
+      if (!isJsonObject(payload) || payload['which'] === undefined) return payload
       const inputs = payload['inputs']
       if (inputs === undefined || !isJsonObject(inputs) || typeof inputs['intentId'] !== 'string') return payload
       return { ...payload, inputs: { ...inputs, intentId: salt } }
@@ -346,7 +345,7 @@ describe('page-log programs fold alike in process, on a reducer worker and on a 
     const before = wasiRuns()
     for (const [name, c] of Object.entries(CASES)) results[name] = await foldAlike(s, c, inProcess, onWorker, name)
     // Each WASI case that runs a program ran it twice (in process, on the worker): the comparison is real
-    expect(wasiRuns().ran - before.ran).toBe(2 * 2)
+    expect(wasiRuns().ran - before.ran).toBe(2 * 3)
     // The calls crossed: a reducer worker ran them, not the in-process endpoint
     expect(host.poolStats()).toMatchObject({ inProcessCalls: 0 })
     expect(host.poolStats().workerCalls).toBeGreaterThanOrEqual(Object.keys(CASES).length)
@@ -376,9 +375,9 @@ describe('page-log programs fold alike in process, on a reducer worker and on a 
     expect(results['refused: a topic whose stored state is damaged']).toMatchObject({ outcome: { message: expect.stringContaining('FOLD_PAGE_CORRUPT') } })
     expect(results['refused: a derivation this device cannot run']).toMatchObject({ outcome: { error: 'interrupted', name: 'FoldInterruptedError' } })
     expect(results['wasi-proc-v3 derivation']).toMatchObject({ outcome: { state: { out: { exitCode: 0, stdout: 'hello from wasi' } } } })
-    expect(results['wasi-process derivation']).toMatchObject({ outcome: { state: { out: { exitCode: 0 } } } })
+    expect(results['wasi-proc-v3 derivation with an input']).toMatchObject({ outcome: { state: { out: { exitCode: 0, stdout: 'echo\0process input', stderr: 'LANG=C\0PWD=/mnt\0' } } } })
     expect(results['refused: wasi-proc-v3 invalid input']).toMatchObject({ outcome: { state: { out: { rejected: 'wasi:invalid_input' } } } })
-    console.log('[host-parity] wasi refusals', JSON.stringify({ fuel: results['refused: wasi-proc-v3 out of fuel'], missing: results['interrupted: wasi-process input missing'] }))
+    console.log('[host-parity] wasi refusals', JSON.stringify({ fuel: results['refused: wasi-proc-v3 out of fuel'], missing: results['interrupted: wasi-proc-v3 input missing'] }))
     for (const name of ['plain write', 'derive-enabled binding', 'a topic not loaded yet']) {
       expect((results[name] as { totalFuel: number }).totalFuel, name).toBeGreaterThan(0)
     }
@@ -443,7 +442,7 @@ describe('page-log programs fold alike in process, on a reducer worker and on a 
     for (const [name, c] of cases) await foldAlike(s, c, inProcess, under(one, 'own'), ['own', name])
     const fellBack = phone.poolStats()
     expect(fellBack.longInProcess - before.longInProcess).toBeGreaterThanOrEqual(cases.length)
-    // The two WASI derivations that run (and the wasi-process one) went in process, never queued
+    // The three WASI derivations that run went in process, never queued
     expect(fellBack.nestedInProcess - before.nestedInProcess).toBeGreaterThanOrEqual(3)
     expect(fellBack).toMatchObject({ spawned: before.spawned, workerCalls: before.workerCalls, waited: before.waited })
     const plain = await foldOn(s, inProcess, CASES['plain write']!)
@@ -462,16 +461,17 @@ describe('page-log programs fold alike in process, on a reducer worker and on a 
     sandboxes.push(onWorker)
     const inProcess = new QuickJsSandbox()
     sandboxes.push(inProcess)
-    const c = CASES['wasi-process derivation']!
+    const stdinRef = `cas:sha256-${computeCasHash(Uint8Array.of(0xff, 0xfe), [])}`
+    const c: FoldCase = { ...CASES['wasi-proc-v3 derivation with an input']!, payload: { which: 1, inputs: { args: ['echo'], stdinRef } } }
     // Each run on a CAS of its own: the session's must hold the run's result and streams afterwards
     const [w, p] = [await programSetup(), await programSetup()]
+    // No text: the program writes it back, and the run records it as content
+    for (const s of [w, p]) await s.cas.put(Uint8Array.of(0xff, 0xfe), [], 'public')
     const worker = await foldOn(w, onWorker, c)
     const local = await foldOn(p, inProcess, c)
     expect(worker).toEqual(local)
-    const out = (worker.outcome as { state: { out: { resultRef: string; derivationRef: string; stdoutRef: string } } }).state.out
-    for (const ref of [out.resultRef, out.derivationRef, out.stdoutRef]) {
-      expect(await w.cas.get(ref.slice('cas:sha256-'.length), 'public'), ref).not.toBeNull()
-    }
+    const { stdoutRef } = (worker.outcome as { state: { out: { stdoutRef: string } } }).state.out
+    expect((await w.cas.get(stdoutRef.slice('cas:sha256-'.length), 'public'))!.bytes).toEqual(Uint8Array.from([...utf8('echo\0'), 0xff, 0xfe]))
     expect(host.poolStats().inProcessCalls).toBe(0)
   }, 120_000)
 
