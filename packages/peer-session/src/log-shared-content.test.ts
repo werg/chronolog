@@ -4,6 +4,7 @@ import { clearPureWasiProcV3Memo, putWasiImage, putWasiProcV3Descriptor, WASI_PR
 import { casRef, ContentAddressedStore, MemoryBytesStore, putTreeDag, type BytesStore } from '@chronolog/records'
 import { describe, expect, it, vi } from 'vitest'
 import { CONTENT_PROBE_MIN_NODES, contentToPublish } from './log-content-probe.js'
+import { LOG_SERVICE_HOLDS_CONTENT_HASHES } from './log-session-wire-limits.js'
 import { memoryFrameLanePair, PeerFactLink } from './log-peer-facts.js'
 import {
   LogService,
@@ -241,6 +242,18 @@ describe('an image every page of a host shares', () => {
     expect(held2).toEqual(new Set([img.nano]))
     expect(sent2.length).toBe(leaves.length + 3)
     expect(new Set(sent2)).toEqual(new Set([wide, mid, deep, ...leaves]))
+  })
+
+  it('asks about everything it lacks, however much that is, in requests the host takes', async () => {
+    const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
+    // A state that was opened: this device holds the top and one part it changed, and none of the others
+    const elsewhere = Array.from({ length: 2 * LOG_SERVICE_HOLDS_CONTENT_HASHES + 10 }, (_, i) => i.toString(16).padStart(64, '0'))
+    const changed = await cas.put(utf8('changed'), [], 'public'), top = await cas.put(utf8('top'), [...elsewhere, changed], 'public')
+    const asked: string[][] = []
+    const sent = await contentToPublish(cas, [top], new Set(), async hashes => { asked.push([...hashes]); return hashes.filter(hash => elsewhere.includes(hash)) })
+    expect(new Set(sent)).toEqual(new Set([top, changed]))
+    expect(Math.max(...asked.map(hashes => hashes.length))).toBeLessThanOrEqual(LOG_SERVICE_HOLDS_CONTENT_HASHES)
+    expect(new Set(asked.flat()).size).toBe(asked.flat().length)
   })
 })
 

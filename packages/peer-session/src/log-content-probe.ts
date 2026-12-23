@@ -67,16 +67,17 @@ async function walk(cas: ContentToSend, roots: readonly string[], except: Readon
 }
 
 /**
- * Ask about `candidates` (at most one probe's worth) and add what the host holds whole to `held`,
+ * Ask about `candidates` (`most` of them, one request's worth) and add what the host holds whole to `held`,
  * with what this device holds under it: `held` stays closed under links, so no other path into a
  * held graph sends a node of it. Returns how many nodes the host said it holds.
  */
-async function ask(cas: ContentToSend, probe: HeldContentProbe, candidates: readonly string[], held: Set<string>): Promise<number> {
-  const asked = candidates.slice(0, LOG_SERVICE_HOLDS_CONTENT_HASHES)
+async function ask(cas: ContentToSend, probe: HeldContentProbe, candidates: readonly string[], held: Set<string>, most = LOG_SERVICE_HOLDS_CONTENT_HASHES): Promise<number> {
+  const asked = candidates.slice(0, most)
   if (asked.length === 0) return 0
   let answer: readonly string[]
   try {
-    answer = await probe(asked)
+    const requests = Array.from({ length: Math.ceil(asked.length / LOG_SERVICE_HOLDS_CONTENT_HASHES) }, (_, i) => asked.slice(i * LOG_SERVICE_HOLDS_CONTENT_HASHES, (i + 1) * LOG_SERVICE_HOLDS_CONTENT_HASHES))
+    answer = (await Promise.all(requests.map(probe))).flat()
   } catch {
     // A host that cannot say holds nothing for this publication: everything new is sent
     return 0
@@ -119,6 +120,7 @@ export async function contentToPublish(
     : (firstHeld > 0 && all.order.length >= CONTENT_PROBE_MIN_NODES
       ? all.order.filter(hash => !all.leaves.has(hash) && !asked.has(hash))
       : [])
-  if (second.length === 0 || (await ask(cas, probe, second, held)) === 0) return [...all.order]
+  // What this device lacks it can't send, so it asks about all of that: a state it opened is here only as far as somebody looked
+  if (second.length === 0 || (await ask(cas, probe, second, held, unaskedMissing.length > 0 ? Infinity : undefined)) === 0) return [...all.order]
   return [...(await walk(cas, roots, held)).order]
 }

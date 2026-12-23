@@ -3,6 +3,7 @@ import { QuickJsSandbox } from '@chronolog/materializer'
 import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
 import { expect, it, vi } from 'vitest'
 import { AUTHORITY_DOMAIN } from './datalog-authority.js'
+import { stateRootOf } from './domain-tree.js'
 import { notaryPolicy } from './log-anchors.js'
 import { DEFAULT_CHECKPOINT_QUIET_MS, LogApplicationSession } from './log-application.js'
 import { LogService, LogSession, admitPrincipal, createLog, createLogIdentity } from './log-session.js'
@@ -137,4 +138,33 @@ it.each([['names what a page asks', [{ topic: 'other', input: { of: ['n7'] } }],
   // Told the same either way, and with the right list it had to ask nobody
   expect(content.mock.calls.length > 0).toBe(!helps)
   for (const app of [a, n]) await app.close()
+}, 120_000)
+
+it('publishing loads no topic that nobody looked at, and whoever starts from it has the same state', async () => {
+  // Each entry holds a list, so it lies in a part of its own
+  const BIG = "export default { reduce(state, tx) { return { ok: true, state: Object.fromEntries(Array.from({ length: 400 }, (_, i) => ['row ' + i, { text: String(i).repeat(600), tags: [tx.payload] }])) } }, query(state) { return state } }"
+  const { host, open, owner, second, settle } = await page({ notes: LIST, big: BIG })
+  const a = await open(owner)
+  await a.write('big', 'fill', 'first')
+  await settle(a)
+  await a.publishCheckpoint('app')
+
+  const b = await open(second)
+  await b.caughtUp()
+  await b.write('notes', 'add', 'from b')
+  await settle(b)
+  await settle(b)
+  const asked = vi.spyOn(host, 'getContent')
+  expect(await b.publishCheckpoint('app')).toHaveLength(1)
+  expect(asked).not.toHaveBeenCalled()
+  expect(b.session.getEngine('app').rows().topics.raw('big')).toMatchObject({ resident: false })
+  await settle(a)
+
+  const n = await open()
+  await n.caughtUp()
+  expect(n.session.checkpointBaseOf('app')?.entryCount).toBe(2)
+  expect(await n.query('notes', null)).toEqual(['from b'])
+  expect(await n.query('big', null)).toEqual(await a.query('big', null))
+  expect(stateRootOf(n.session.getEngine('app'))).toBe(stateRootOf(a.session.getEngine('app')))
+  for (const app of [a, b, n]) await app.close()
 }, 120_000)
