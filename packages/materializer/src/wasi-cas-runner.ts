@@ -343,8 +343,15 @@ export function createWasiCasRunner(options: WasiCasRunnerOptions = {}): Derivat
           const current = dataOf(entry)
           const offset = entry.append === true ? current.length : entry.offset
           const end = offset + slice.length
-          const data = end > current.length ? new Uint8Array(end) : current
-          if (data !== current) data.set(current)
+          let data = current
+          if (end > current.length) {
+            // With room to spare, or a file written in many pieces is copied once for each of them
+            if (current.byteOffset === 0 && current.buffer.byteLength >= end) data = new Uint8Array(current.buffer, 0, end)
+            else {
+              data = new Uint8Array(new ArrayBuffer(Math.max(end, 2 * current.length)), 0, end)
+              data.set(current)
+            }
+          }
           data.set(slice, offset)
           if (entry.kind === 'file') outFiles.set(entry.path.slice('out/'.length), data)
           else entry.data = data
@@ -439,6 +446,7 @@ export function createWasiCasRunner(options: WasiCasRunnerOptions = {}): Derivat
 
     // Check output files
     if (outFiles.size === 0) throw new Error('WASI_NO_OUTPUT_PRODUCED')
+    for (const [name, data] of outFiles) if (data.buffer.byteLength > data.length) outFiles.set(name, data.slice())
     if (outFiles.size === 1 && outFiles.has('output')) {
       const stored = await putBlobDag(cas, outFiles.get('output')!, partition)
       return casRef(stored.hash)
