@@ -109,6 +109,33 @@ describe('a device joins and writes with no other device online', () => {
     expect(calls.length, calls.join(' ')).toBeLessThanOrEqual(SOLO_JOIN_HOST_REQUESTS)
   }, 60_000)
 
+  it('an invitation accepted by an account: its next device comes in by signing in, with the invitation\'s role, though everybody signed in may write', async () => {
+    for (const role of ['reader', 'writer', 'admin'] as const) {
+      const page = await ownerGone([{ subject: SIGNED_IN, role: 'writer', target: 'page' }], owner => owner.createInvite({ role, maxUses: 1 }))
+      const { token, inviteId } = page.prepared as { readonly token: string; readonly inviteId: string }
+      const attested = (deviceHex: string, forInvite?: string) => ({
+        accountId: 'acct:ann',
+        attestation: page.host.issueJoinAttestation(page.genesis.logId, { deviceHex, accountId: 'acct:ann', issuedAtMs: Date.now(), ...(forInvite !== undefined ? { inviteId: forInvite } : {}) }),
+      })
+      for (const [device, how] of [
+        ['first', (hex: string) => ({ inviteToken: token, ...attested(hex, inviteId) })],
+        ['second', (hex: string) => attested(hex)],
+      ] as const) {
+        const { proxy, calls } = countedHost(page.host)
+        const identity = createLogIdentity()
+        // Closed again before the next one comes: at no time is another device there
+        const app = await LogApplicationSession.open({ genesis: page.genesis, identity, host: proxy, store: new MemoryBytesStore(), syncIntervalMs: 0 })
+        try {
+          await app.join(how(identity.publicKeyHex))
+          expect([app.can('read'), app.can('write'), app.can('admit')], `${role}, ${device} device`).toEqual([true, role !== 'reader', role === 'admin'])
+          expect(calls.length, calls.join(' ')).toBeLessThanOrEqual(SOLO_JOIN_HOST_REQUESTS)
+        } finally {
+          await app.close()
+        }
+      }
+    }
+  }, 60_000)
+
   it('a private page whose host seals the joiner the keys in its join\'s answer: it reads at once and asks for no lockbox', async () => {
     // A host that keeps a key courier (Tendriller's central access) answers the join with the page
     // keys sealed to the new device; the device opens them before it pulls on, so nothing it reads

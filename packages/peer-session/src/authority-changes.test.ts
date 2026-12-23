@@ -1,0 +1,358 @@
+import { readFileSync } from 'node:fs'
+import { describe, expect, it } from 'vitest'
+import { bytesToHex, utf8 } from '@chronolog/canonical'
+import { PAGE, type SignerChange } from '@chronolog/authority'
+import { signerId } from './authority-signers.js'
+import { CHANGES, changedRules, domainRules, type AuthorityRelation } from './authority-changes.js'
+import {
+  admitAs, applyAuthorityFact, AuthorityRegisters, createAuthorityFact, deviceSubjectOf, evaluationOf, inviteIdOf, signInviteRedeem, signJoinAttestation,
+  type AuthorityAssertion,
+} from './datalog-authority.js'
+import { DEFAULT_DOMAIN_PRIVACY } from './domain-records.js'
+import { notaryPolicy } from './log-anchors.js'
+import { createGuardians, openRecoveryShare, rebuildRecoveryKeyring, sealRecoveryShare } from './log-recovery.js'
+import { authorityGenesisOf } from './log-session-genesis.js'
+import { buildLogGenesis, createLogIdentity, type LogPrincipalIdentity } from './log-session.js'
+import { programRef } from './program-bodies.js'
+import { REDUCER_SANDBOX_PROFILE, STANDARD_USES } from './program-registry.js'
+import { defaultTrackRule } from './release-track.js'
+import { STANDARD_AUTHORITY_RULES_REF } from '@chronolog/authority'
+
+const T0 = 1_000_000
+const LEDGER = 'money'
+const KEYS = 'a'.repeat(64)
+const [owner, second, writer, stranger, phone, issuer, inviteKey, guardian, passkey] =
+  Array.from({ length: 9 }, () => createLogIdentity()) as [LogPrincipalIdentity, LogPrincipalIdentity, LogPrincipalIdentity, LogPrincipalIdentity, LogPrincipalIdentity, LogPrincipalIdentity, LogPrincipalIdentity, LogPrincipalIdentity, LogPrincipalIdentity]
+const pid = (who: LogPrincipalIdentity) => deviceSubjectOf(who.publicKeyHex)
+const PROGRAM = programRef(utf8('export default {}'))
+const OTHER = programRef(utf8('export default { other: true }'))
+const program = (module: string) => ({ module, exportName: 'default', imports: {}, builtins: {}, initialState: null })
+const hex = 'c'.repeat(64)
+
+/** A log with a ledger and a page: two people decide about the rules, and somebody writes. */
+class Log {
+  readonly genesis = buildLogGenesis({
+    creator: owner, creatorAccountId: 'ann', createdAtMs: T0, trustedIssuers: [issuer.publicKeyHex],
+    domains: [{ domain: LEDGER, topics: ['ledger'], isDefaultDomain: true }, { domain: 'notes', topics: ['list'] }],
+    signers: { proofs: { [signerId(passkey.publicKeyHex)]: 'passkey' } },
+  }).genesis
+  readonly rules = authorityGenesisOf(this.genesis)
+  regs = AuthorityRegisters.initial(this.rules)
+  time = T0
+
+  constructor() {
+    this.act(owner, [{ relation: 'bind', topic: 'ledger', domain: LEDGER, ...program(PROGRAM) }])
+    this.act(owner, [...admitAs(second.publicKeyHex, null, 'ben'), { relation: 'grant', subject: 'acct:ben', role: 'owner', target: PAGE }])
+    this.act(owner, admitAs(writer.publicKeyHex, 'writer'))
+  }
+
+  /** Applies a fact, which has to be accepted. */
+  act(by: LogPrincipalIdentity, assertions: readonly AuthorityAssertion[], after = 1): this {
+    this.time += after
+    const fact = createAuthorityFact({ logId: this.genesis.logId, author: by, authorTimeMs: this.time, assertions })
+    const result = applyAuthorityFact(this.rules, this.regs, evaluationOf(this.rules, this.regs), fact, this.time)
+    if (!result.ok) throw new Error(`${assertions.map(a => a.relation).join()}: ${result.code}: ${result.reason}`)
+    this.regs = result.registers
+    return this
+  }
+
+  /** For what takes evidence from another log: the registers as the fold leaves them. */
+  as(change: (regs: AuthorityRegisters) => void): this {
+    this.regs = this.regs.clone()
+    change(this.regs)
+    return this
+  }
+
+  attest(device: LogPrincipalIdentity, accountId: string) {
+    const claim = { issuedAtMs: this.time, expiresAtMs: this.time + 60_000 }
+    return { issuerHex: issuer.publicKeyHex, ...claim, signatureHex: signJoinAttestation(issuer.signingSeed, { logId: this.genesis.logId, deviceHex: device.publicKeyHex, accountId, ...claim }) }
+  }
+}
+
+/** What happens beforehand, and then the act itself, with who did it. */
+type Act = (log: Log) => LogPrincipalIdentity | Promise<LogPrincipalIdentity>
+const by = (who: LogPrincipalIdentity, ...assertions: AuthorityAssertion[]): Act => log => { log.act(who, assertions); return who }
+const after = (before: (log: Log) => unknown, act: Act): { readonly before: (log: Log) => unknown; readonly act: Act } => ({ before, act })
+type Case = Act | { readonly before: (log: Log) => unknown; readonly act: Act }
+
+const invite = (role: string): AuthorityAssertion => ({ relation: 'invite', publicKeyHex: inviteKey.publicKeyHex, role, maxUses: 1, expiresAtMs: T0 + 100_000 })
+const redeem: Act = log => {
+  const inviteId = inviteIdOf(inviteKey.publicKeyHex)
+  log.act(stranger, [{ relation: 'redeem', inviteId, signatureHex: signInviteRedeem(inviteKey.signingSeed, { logId: log.genesis.logId, inviteId, deviceHex: stranger.publicKeyHex }) }])
+  return stranger
+}
+const asksToJoin = (log: Log) => log.act(owner, [{ relation: 'admission_mode', mode: 'approval' }])
+  .act(stranger, [{ relation: 'join', accountId: 'carol', ...log.attest(stranger, 'carol') }])
+const asks = (...changes: SignerChange[]): AuthorityAssertion => ({ relation: 'signers_ask', changes, step: { number: 0, hash: '0'.repeat(64) } })
+const agrees: Act = log => by(passkey, { relation: 'signers_say', ask: [...log.regs.signersAsks.keys()][0]!, word: { yes: {} }, step: { number: 0, hash: '0'.repeat(64) } })(log)
+const byQuorum = (log: Log) => log.act(owner, [{ relation: 'quorum', quorum: { gated: ['govern'], threshold: 2, approvers: 'holders:govern' } }])
+const proposal = { relation: 'propose' as const, nonce: 'a'.repeat(32), expiresAtMs: T0 + 100_000, assertions: [{ relation: 'default_role' as const, role: 'reader' }] }
+const track = (scopes: readonly ('std' | 'template' | 'verifier')[]): AuthorityAssertion =>
+  ({ relation: 'track', id: 'main', rule: defaultTrackRule({ sourceLogId: hex, scopes }) })
+const installs = (log: Log): LogPrincipalIdentity => {
+  log.as(regs => regs.bindings.set('ledger', { ...regs.bindings.get('ledger')!, module: OTHER, programHash: hex, revision: 1 }))
+  return writer
+}
+const publishes = (log: Log): LogPrincipalIdentity => {
+  log.as(regs => regs.releases.set('main', { treeRoot: hex, entry: 'index.html', files: {}, author: owner.publicKeyHex }))
+  return writer
+}
+const releases: AuthorityAssertion = { relation: 'release', branch: 'main', treeRoot: `cas:sha256-${hex}`, entry: 'index.html', files: { 'index.html': { hash: hex, size: 1, type: 'text/html' } } }
+
+async function withGuardian(log: Log): Promise<Log> {
+  const config = await createGuardians({ logId: log.genesis.logId, threshold: 1, delayMs: 0, guardians: [{ publicKeyHex: guardian.publicKeyHex, wrapPublicKey: guardian.wrapPublicKey, label: 'g' }] })
+  return log.act(owner, [{ relation: 'guardians', guardians: config }])
+}
+const asksBack = async (log: Log) => (log.regs.guardians === null ? await withGuardian(log) : log).act(phone, [{
+  relation: 'recovery_request', wrapKeyHex: bytesToHex(phone.wrapPublicKey), label: 'new', attestation: log.attest(phone, 'ann'),
+}])
+const share: Act = async log => {
+  const g = log.regs.guardians!
+  const mine = g.guardians[0]!
+  const at = { logId: log.genesis.logId, keyringHex: g.keyringHex, shareIndex: mine.shareIndex }
+  const opened = await openRecoveryShare({ ...at, sealed: mine.sealedShare, recipient: guardian })
+  const sealedShare = await sealRecoveryShare({ ...at, share: opened, recipientHex: phone.publicKeyHex, recipientWrapPublicKey: phone.wrapPublicKey })
+  log.act(guardian, [{ relation: 'recovery_share', principalHex: phone.publicKeyHex, sealedShare }])
+  return guardian
+}
+
+/** For every relation what waits and what holds at once. One without a case does not compile. */
+const CASES: { readonly [R in AuthorityRelation]: { readonly waits?: Case; readonly atOnce?: Case } } = {
+  bind: { waits: by(owner, { relation: 'bind', topic: 'points', domain: LEDGER, ...program(PROGRAM) }) },
+  rebind: { waits: log => by(owner, { relation: 'rebind', topic: 'ledger', ...program(PROGRAM), config: { fee: 1 }, from: { programHash: log.regs.bindings.get('ledger')!.programHash, revision: 0 } })(log) },
+  registry_entry: {
+    waits: by(owner, { relation: 'registry_entry', registry: 'interpreter', name: 'quickjs', ref: OTHER, profile: REDUCER_SANDBOX_PROFILE }),
+    atOnce: by(owner, { relation: 'registry_entry', registry: 'interpreter', name: 'other-js', ref: OTHER, profile: REDUCER_SANDBOX_PROFILE }),
+  },
+  domain_uses: {
+    waits: after(log => log.act(owner, [{ relation: 'registry_entry', registry: 'interpreter', name: 'other-js', ref: OTHER, profile: REDUCER_SANDBOX_PROFILE }]),
+      by(owner, { relation: 'domain_uses', domain: LEDGER, uses: [...STANDARD_USES, 'other-js'].sort() })),
+  },
+  track: { waits: by(owner, track(['std'])), atOnce: by(owner, track(['template'])) },
+  track_activate: { waits: installs, atOnce: publishes },
+  import: {
+    waits: installs,
+    atOnce: log => { log.as(regs => regs.imports.set('news', { sourceLogId: hex, viewName: 'v', exporterHex: owner.publicKeyHex, cutTimeMs: T0, root: hex })); return owner },
+  },
+  domain_lane: { waits: log => { log.as(regs => regs.domainLane.set(LEDGER, [{ from: 0, lane: 'settled-sequence' }])); return owner } },
+  domain_finality: { waits: by(owner, { relation: 'domain_finality', domain: LEDGER, verifier: { verifier: 'anchor-quorum', policy: notaryPolicy(owner.publicKeyHex) } }) },
+  domain_privacy: { waits: by(owner, { relation: 'domain_privacy', domain: LEDGER, privacy: { ...DEFAULT_DOMAIN_PRIVACY, disclosure: { exports: 'public' } } }) },
+  history_retention: { waits: by(owner, { relation: 'history_retention', retention: { keep: 'auto', minAgeMs: 86_400_000 } }) },
+  authority_rules: { waits: by(owner, { relation: 'authority_rules', rules: STANDARD_AUTHORITY_RULES_REF }) },
+  seal: { waits: by(owner, { relation: 'seal', action: 'bind', resource: 'ledger' }), atOnce: by(owner, { relation: 'seal', action: 'release', resource: 'main' }) },
+  quorum: { waits: by(owner, { relation: 'quorum', quorum: { gated: ['govern'], threshold: 2, approvers: 'holders:govern' } }) },
+  guardians: { waits: withGuardianBy() },
+  role: {
+    waits: after(log => log.act(owner, [{ relation: 'role', name: 'helper', label: 'Helper', caps: ['read'] }]).act(owner, [{ relation: 'grant', subject: pid(writer), role: 'helper', target: PAGE }]),
+      by(owner, { relation: 'role', name: 'helper', label: 'Helper', caps: ['read', 'bind'] })),
+    atOnce: by(owner, { relation: 'role', name: 'helper', label: 'Helper', caps: ['read', 'bind'] }),
+  },
+  capability: { atOnce: by(owner, { relation: 'capability', name: 'escrow.arbiter', label: 'Arbiter', defaultRoles: ['writer'] }) },
+  grant: {
+    waits: by(owner, { relation: 'grant', subject: pid(writer), role: 'owner', target: PAGE }),
+    atOnce: by(owner, { relation: 'grant', subject: 'acct:carol', role: 'writer', target: PAGE }),
+  },
+  revoke_grant: {
+    waits: by(owner, { relation: 'revoke_grant', subject: 'acct:ben', role: 'owner', target: PAGE }),
+    atOnce: by(owner, { relation: 'revoke_grant', subject: pid(writer), role: 'writer', target: PAGE }),
+  },
+  group_member: {
+    waits: after(log => log.act(owner, [{ relation: 'grant', subject: 'grp:board', role: 'owner', target: PAGE }]), by(owner, { relation: 'group_member', group: 'grp:board', member: 'acct:carol' })),
+    atOnce: by(owner, { relation: 'group_member', group: 'grp:choir', member: 'acct:carol' }),
+  },
+  target_policy: {
+    waits: by(owner, { relation: 'target_policy', target: 'topic:ledger', inherit: false }),
+    atOnce: by(owner, { relation: 'target_policy', target: 'topic:list', inherit: false }),
+  },
+  delegate: {
+    waits: delegateBy({ boss: 'owner' }, 'owner'),
+    atOnce: delegateBy({ staff: 'reader' }, 'reader'),
+  },
+  invite: { waits: by(owner, invite('owner')), atOnce: by(owner, invite('writer')) },
+  approve_join: {
+    waits: after(asksToJoin, by(owner, { relation: 'approve_join', principalHex: stranger.publicKeyHex, role: 'owner' })),
+    atOnce: after(asksToJoin, by(owner, { relation: 'approve_join', principalHex: stranger.publicKeyHex, role: 'reader' })),
+  },
+  ban: {
+    waits: by(owner, { relation: 'ban', subject: 'account:ben', banned: true }),
+    atOnce: by(owner, { relation: 'ban', subject: writer.publicKeyHex, banned: true }),
+  },
+  revoke_device: {
+    waits: by(owner, { relation: 'revoke_device', principalHex: second.publicKeyHex }),
+    atOnce: by(second, { relation: 'revoke_device', principalHex: second.publicKeyHex }),
+  },
+  remove_person: {
+    waits: by(owner, { relation: 'remove_person', accountId: 'ben' }),
+    atOnce: after(log => log.act(stranger, [{ relation: 'join', accountId: 'carol', ...log.attest(stranger, 'carol') }]).act(owner, [{ relation: 'grant', subject: 'acct:carol', role: 'writer', target: PAGE }]),
+      by(owner, { relation: 'remove_person', accountId: 'carol' })),
+  },
+  seat_secret: { atOnce: by(second, { relation: 'seat_secret', changingHex: hex, lastingHex: hex }) },
+  new_seat: { atOnce: by(owner, { relation: 'new_seat', person: 'acct:ben' }) },
+  refresh: { atOnce: after(log => { log.act(owner, [{ relation: 'grant', subject: 'acct:ben', role: 'writer', target: 'topic:list', untilMs: log.time + 10 }]); log.time += 20 }, by(owner, { relation: 'refresh', people: ['acct:ben'] })) },
+  audience: { atOnce: by(owner, { relation: 'audience', name: 'editors', question: { caps: ['write'], target: PAGE } }) },
+  signers_ask: { atOnce: by(owner, asks({ admit: signerId(second.publicKeyHex), lists: { closings: 1 } })) },
+  signers_say: {
+    waits: after(log => log.act(owner, [asks({ admit: signerId(second.publicKeyHex), lists: { closings: 1 } })]), agrees),
+    atOnce: after(log => log.act(owner, [asks({ by: null, waitMs: 30 * 86_400_000 })]), agrees),
+  },
+  revoke_keyring: {
+    waits: after(keyringOf(second), by(owner, { relation: 'revoke_keyring', principalHex: phone.publicKeyHex, keeps: [] })),
+    atOnce: after(keyringOf(second), by(second, { relation: 'revoke_keyring', principalHex: phone.publicKeyHex, keeps: [] })),
+  },
+  recover: {
+    atOnce: after(async log => { await asksBack(log); await share(log) }, async log => {
+      const keyring = await rebuildRecoveryKeyring({ logId: log.genesis.logId, guardians: log.regs.guardians!, shares: log.regs.recoveryRequests.get(phone.publicKeyHex)!.shares, recipient: phone })
+      log.act(keyring, [{ relation: 'recover', principalHex: phone.publicKeyHex }])
+      return keyring
+    }),
+  },
+  redeem: { atOnce: after(log => log.act(owner, [invite('writer')]), redeem) },
+  propose: { atOnce: after(byQuorum, by(owner, proposal)) },
+  endorse: { atOnce: after(log => byQuorum(log).act(owner, [proposal]), log => by(second, { relation: 'endorse', proposalId: [...log.regs.proposals.keys()][0]! })(log)) },
+  withdraw_proposal: { atOnce: after(log => byQuorum(log).act(owner, [proposal]), log => by(owner, { relation: 'withdraw_proposal', proposalId: [...log.regs.proposals.keys()][0]! })(log)) },
+  admit: { atOnce: by(owner, { relation: 'admit', principalHex: stranger.publicKeyHex, accountId: 'carol' }) },
+  join: { atOnce: log => { log.act(stranger, [{ relation: 'join', accountId: 'ben', ...log.attest(stranger, 'ben') }]); return stranger } },
+  open_join: { atOnce: after(log => log.act(owner, [{ relation: 'grant', subject: '@anyone', role: 'reader', target: PAGE }]), by(stranger, { relation: 'open_join' })) },
+  revoke_invite: { atOnce: after(log => log.act(owner, [invite('owner')]), by(owner, { relation: 'revoke_invite', inviteId: inviteIdOf(inviteKey.publicKeyHex) })) },
+  decline_join: { atOnce: after(asksToJoin, by(owner, { relation: 'decline_join', principalHex: stranger.publicKeyHex })) },
+  admission_mode: { atOnce: by(owner, { relation: 'admission_mode', mode: 'approval' }) },
+  approval_scope: { atOnce: by(owner, { relation: 'approval_scope', scope: 'every' }) },
+  default_role: { atOnce: by(owner, { relation: 'default_role', role: 'owner' }) },
+  guest_limits: { atOnce: by(owner, { relation: 'guest_limits', limits: { perKey: 1 } }) },
+  recovery_request: { atOnce: after(withGuardian, async log => { await asksBack(log); return phone }) },
+  recovery_share: { atOnce: after(asksBack, share) },
+  cancel_recovery: { atOnce: after(asksBack, by(owner, { relation: 'cancel_recovery', principalHex: phone.publicKeyHex })) },
+  withdraw: {},
+  hide: { atOnce: log => { log.as(regs => regs.hidden.set(`${LEDGER}:${hex}`, 1)); return owner } },
+  release: { atOnce: by(owner, releases) },
+  unrelease: { atOnce: after(log => log.act(owner, [releases]), by(owner, { relation: 'unrelease', branch: 'main' })) },
+  route: { atOnce: by(owner, { relation: 'route', key: 'default', branch: 'main' }) },
+  branch_policy: { atOnce: by(owner, { relation: 'branch_policy', branch: 'main', policy: { read: { mode: 'members' } } }) },
+  display_name: { atOnce: by(writer, { relation: 'display_name', displayName: 'Wren' }) },
+  wrap_key: { atOnce: by(writer, { relation: 'wrap_key', wrapKeyHex: bytesToHex(writer.wrapPublicKey) }) },
+  member_wrap_key: { atOnce: by(owner, { relation: 'member_wrap_key', principalHex: writer.publicKeyHex, wrapKeyHex: bytesToHex(writer.wrapPublicKey) }) },
+  group_epoch: { atOnce: by(owner, { relation: 'group_epoch', group: KEYS, epoch: 1, keyCommitment: 'c1', pseudonyms: [] }) },
+  group_pseudonyms: { atOnce: after(log => log.act(owner, [{ relation: 'group_epoch', group: KEYS, epoch: 1, keyCommitment: 'c1', pseudonyms: [] }]), by(owner, { relation: 'group_pseudonyms', group: KEYS, epoch: 1, pseudonyms: [hex] })) },
+}
+function keyringOf(who: LogPrincipalIdentity) { return (log: Log) => log.act(who, [{ relation: 'admit', principalHex: phone.publicKeyHex, keyringScope: 'recovery' }]) }
+function withGuardianBy(): Act { return async log => { await withGuardian(log); return owner } }
+function delegateBy(map: Record<string, string>, max: string): Case {
+  return after(log => log.as(regs => regs.imports.set('staff', { sourceLogId: hex, viewName: 'v', exporterHex: owner.publicKeyHex, cutTimeMs: T0, root: hex, grants: new Map() })),
+    by(owner, { relation: 'delegate', alias: 'staff', delegation: { map, max } }))
+}
+
+async function changedBy(c: Case): Promise<{ readonly changed: readonly string[]; readonly did: boolean }> {
+  const log = new Log()
+  if (typeof c !== 'function') await c.before(log)
+  const was = log.regs
+  const who = await (typeof c === 'function' ? c : c.act)(log)
+  return { changed: changedRules(was, log.regs, LEDGER, who.publicKeyHex), did: was !== log.regs }
+}
+
+describe('what waits in a domain with a waiting time', () => {
+  for (const relation of Object.keys(CHANGES) as AuthorityRelation[]) {
+    it(relation, async () => {
+      const row = CHANGES[relation]
+      const { waits, atOnce } = CASES[relation]
+      // Each answer the row gives has its case, and no other
+      expect([waits !== undefined, atOnce !== undefined]).toEqual(['waits' in row || 'waitsIf' in row, 'waitsIf' in row || 'atOnce' in row || 'carriesOut' in row])
+      if (waits !== undefined) {
+        const { changed } = await changedBy(waits)
+        expect(changed).not.toEqual([])
+      }
+      if (atOnce !== undefined) expect(await changedBy(atOnce)).toEqual({ changed: [], did: true })
+    })
+  }
+
+  it("a governor's stolen key is stopped at once by the quorum, and the place of its account stays", async () => {
+    for (const stop of [{ relation: 'ban', subject: 'account:ben', banned: true }, { relation: 'revoke_device', principalHex: second.publicKeyHex }] as const) {
+      const log = new Log()
+      const was = log.regs
+      log.act(owner, [stop])
+      expect(changedRules(was, log.regs, LEDGER, owner.publicKeyHex)).toEqual([stop.relation === 'ban' ? 'silenced' : 'devices'])
+      expect(changedRules(was, log.regs, LEDGER, owner.publicKeyHex, true)).toEqual([])
+      expect(domainRules(log.regs, LEDGER).governors.map(g => g.subject)).toEqual(['acct:ann', 'acct:ben'])
+      // The quorum gets no other rule past the waiting time
+      await (CASES.rebind.waits as Act)(log)
+      expect(changedRules(was, log.regs, LEDGER, owner.publicKeyHex, true)).toEqual(['programs'])
+    }
+  })
+
+  it("a keyring of nobody's waits only where its scope has a say, and a reader's keyring never does", () => {
+    const takesBack = (log: Log) => {
+      const was = log.regs
+      log.act(owner, [{ relation: 'revoke_keyring', principalHex: phone.publicKeyHex, keeps: [] }])
+      return changedRules(was, log.regs, LEDGER, owner.publicKeyHex)
+    }
+    // The writer has no account, so a keyring of theirs is nobody's
+    const nobodys = (role: string) => {
+      const log = new Log().act(owner, [{ relation: 'grant', subject: 'keyring:recovery', role, target: PAGE }]).act(owner, [{ relation: 'grant', subject: pid(writer), role: 'owner', target: PAGE }])
+      keyringOf(writer)(log)
+      expect(log.regs.keyringOwners.get(phone.publicKeyHex)?.accountId).toBeUndefined()
+      return log
+    }
+    expect([takesBack(nobodys('owner')), takesBack(nobodys('reader'))]).toEqual([['devices'], []])
+    const carols = new Log().act(owner, [{ relation: 'role', name: 'host', label: 'Host', caps: ['admit', 'read', 'write'] }])
+      .act(owner, [{ relation: 'admit', principalHex: stranger.publicKeyHex, accountId: 'carol' }, { relation: 'grant', subject: 'acct:carol', role: 'host', target: PAGE }])
+    keyringOf(stranger)(carols)
+    expect([carols.regs.keyringOwners.get(phone.publicKeyHex)?.accountId, takesBack(carols)]).toEqual(['carol', []])
+  })
+
+  /** Everybody signed in has `role` on the page; carol is in and named by nothing. */
+  const everybody = (role: string): Log => {
+    const log = new Log().act(owner, [{ relation: 'role', name: 'cook', label: 'Cook', caps: ['bind', 'read', 'write'] }]).act(owner, [{ relation: 'grant', subject: '@signed-in', role, target: PAGE }])
+    return log.act(stranger, [{ relation: 'join', accountId: 'carol', ...log.attest(stranger, 'carol') }])
+  }
+  const harmless: { readonly [what: string]: { readonly before?: AuthorityAssertion; readonly act: AuthorityAssertion } } = {
+    'a role that names somebody': { act: { relation: 'grant', subject: 'acct:carol', role: 'reader', target: PAGE } },
+    'the last role taken from somebody': { before: { relation: 'grant', subject: 'acct:carol', role: 'reader', target: PAGE }, act: { relation: 'revoke_grant', subject: 'acct:carol', role: 'reader', target: PAGE } },
+    'an invitation to read': { act: invite('reader') },
+    'a role on a topic, which names nobody': { act: { relation: 'grant', subject: 'acct:carol', role: 'reader', target: 'topic:list' } },
+    'a group, which names nobody': { before: { relation: 'grant', subject: 'grp:choir', role: 'reader', target: PAGE }, act: { relation: 'group_member', group: 'grp:choir', member: 'acct:carol' } },
+    'a ban': { act: { relation: 'ban', subject: 'account:carol', banned: true } },
+    "somebody else's device": { act: { relation: 'revoke_device', principalHex: stranger.publicKeyHex } },
+  }
+  const changes = (log: Log, { before, act }: { readonly before?: AuthorityAssertion; readonly act: AuthorityAssertion }) => {
+    if (before !== undefined) log.act(owner, [before])
+    const was = log.regs
+    log.act(owner, [act])
+    return changedRules(was, log.regs, LEDGER, owner.publicKeyHex)
+  }
+  it('where everybody signed in may change the rules, whatever names somebody or no longer does waits; where they only write, nothing of it does', () => {
+    expect(Object.fromEntries(Object.entries(harmless).map(([what, h]) => [what, [changes(everybody('cook'), h), changes(everybody('writer'), h)]]))).toEqual({
+      'a role that names somebody': [['governors'], []],
+      'the last role taken from somebody': [['governors'], []],
+      'an invitation to read': [['invitations'], []],
+      'a role on a topic, which names nobody': [[], []],
+      'a group, which names nobody': [[], []],
+      'a ban': [['silenced'], []],
+      "somebody else's device": [['devices'], []],
+    })
+  })
+
+  it('an accepted invitation carries out what waited: the account has the say of its role, on all its devices, and no other', () => {
+    for (const role of ['reader', 'owner']) {
+      const log = everybody('cook').act(owner, [invite(role)])
+      const inviteId = inviteIdOf(inviteKey.publicKeyHex)
+      expect(domainRules(log.regs, LEDGER).governors.find(g => g.subject === '@signed-in')?.except).toEqual(['acct:ann', 'acct:ben'])
+      log.act(phone, [{ relation: 'join', accountId: 'dave', ...log.attest(phone, 'dave') },
+        { relation: 'redeem', inviteId, signatureHex: signInviteRedeem(inviteKey.signingSeed, { logId: log.genesis.logId, inviteId, deviceHex: phone.publicKeyHex }) }])
+      const { governors } = domainRules(log.regs, LEDGER)
+      expect(governors.find(g => g.subject === '@signed-in')?.except).toEqual(['acct:ann', 'acct:ben', 'acct:dave'])
+      expect(governors.some(g => g.subject === 'acct:dave')).toBe(role === 'owner')
+    }
+  })
+
+  it('stands in the document, row for row', () => {
+    const doc = readFileSync(new URL('../../../docs/AUTHORITY_MODEL.md', import.meta.url), 'utf8')
+    const section = doc.slice(doc.indexOf('### 2.9 '), doc.indexOf('## 3. '))
+    const rows = Object.entries(CHANGES).map(([relation, row]) => {
+      if ('waits' in row) return `| \`${relation}\` | waits | ${row.waits} |`
+      if ('waitsIf' in row) return `| \`${relation}\` | waits if | ${row.waitsIf}; otherwise ${row.otherwise} |`
+      if ('atOnce' in row) return `| \`${relation}\` | at once | ${row.atOnce} |`
+      if ('carriesOut' in row) return `| \`${relation}\` | at once | carries out ${row.carriesOut} |`
+      return `| \`${relation}\` | refused | ${row.refused} |`
+    })
+    expect(section.split('\n').filter(l => /^\| `/u.test(l))).toEqual(rows)
+  })
+})

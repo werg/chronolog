@@ -117,7 +117,7 @@ export function cohortsOf(state: AuthorityFacts, subject: string): readonly Unti
   const kind = subjectKind(who)
   const out: Until[] = [[who, NEVER]]
   if (kind === 'account') out.push([SIGNED_IN, NEVER], ...state.attestedGroupsOf(who.slice(5)))
-  if (who === SIGNED_IN || (kind === 'account' && !isNamed(state, who))) out.push([UNNAMED, NEVER])
+  if (who === SIGNED_IN || (kind === 'account' && !namedOnPage(state, who))) out.push([UNNAMED, NEVER])
   // A keyring acts for no account, only as the page's keyrings of its scope
   const scope = kind === 'device' ? state.keyringScopeOf(who) : undefined
   if (scope !== undefined) out.push([keyringSubject(scope), NEVER])
@@ -132,7 +132,7 @@ export function cohortsOf(state: AuthorityFacts, subject: string): readonly Unti
  * its end: whoever was let in until Friday is no visitor from Saturday on, and no clock changes who is in
  * which cohort.
  */
-function isNamed(state: AuthorityFacts, account: string): boolean {
+export function namedOnPage(state: AuthorityFacts, account: string): boolean {
   return state.directOf(account).some(([cohort]) => {
     const direct = directGrant(cohort)
     return direct !== null ? direct.target === PAGE : state.grantsOf(cohort, PAGE).length > 0
@@ -417,7 +417,8 @@ export function checkGrant(
  */
 export function undominated(state: AuthorityState, author: string, subject: string, at: number): { readonly cap: string; readonly target: string } | null {
   const held = new Map<string, Set<string>>()
-  for (const s of subjectsOf(state, subject, at)) {
+  const subjects = subjectsOf(state, subject, at)
+  for (const s of subjects) {
     authorityCounters.lookups += 1
     for (const [cap, target, until] of state.subjectCapsOf(s === UNNAMED ? SIGNED_IN : s)) {
       if (at > until || granteeOn(s, target) === null) continue

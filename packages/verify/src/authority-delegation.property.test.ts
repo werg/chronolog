@@ -85,8 +85,9 @@ beforeAll(async () => {
  * mapped one to one and passed on only when `max` holds every capability of it (a role above the cap
  * holds nothing), unless the page removed it or no delegation is set. An earlier cut never replaces
  * a later one. Page devices sign in past approval only when the delegation names their account; on
- * an attested page they sign in when anything gives them read, and also hold what the page grants
- * every signed-in account (`@signed-in`, a grant that may be none and changes at random). A device
+ * an attested page they sign in when anything gives them read. What the page grants every signed-in
+ * account (`@signed-in`, a grant that may be none and changes at random) they hold only while the
+ * delegation gives their account no role: a role the page names is all an account has. A device
  * the page keeps as a request holds nothing. The delegated grants and the evaluator (`capable`)
  * agree with the model throughout, and a replay of the settled facts reaches the same registers.
  */
@@ -163,8 +164,9 @@ describe('delegation (Layer 3)', () => {
       const expectedCaps = (i: number): Set<string> => {
         const caps = new Set<string>()
         if (revoked.has(i)) return caps
-        for (const r of expectedDelegated(i)) for (const c of capsOfRole(r)) caps.add(c)
-        if (admitted.has(i) && joinDefault !== null) for (const c of capsOfRole(joinDefault)) caps.add(c)
+        const named = expectedDelegated(i)
+        for (const r of named) for (const c of capsOfRole(r)) caps.add(c)
+        if (admitted.has(i) && named.length === 0 && joinDefault !== null) for (const c of capsOfRole(joinDefault)) caps.add(c)
         return caps
       }
       const check = (label: string) => {
