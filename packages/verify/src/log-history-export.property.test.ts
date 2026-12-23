@@ -1,4 +1,4 @@
-import { said, badlySigned } from '../../peer-session/src/entries.fixture.js'
+import { badlySigned } from '../../peer-session/src/entries.fixture.js'
 import { beforeAll, describe, expect, it } from 'vitest'
 import * as fc from 'fast-check'
 import { MemoryBytesStore } from '@chronolog/records'

@@ -230,7 +230,6 @@ import {
   signAgain,
   publishDeclaredContent,
   unpublishedDeclaredRoots,
-  declarations,
 } from './log-session-authoring.js'
 import { entriesNamed, type LogSessionReconcileAccess, reconcileWithHost } from './log-session-reconcile.js'
 import { type LogSessionPersistenceAccess, restore, syncFromStore, takeOutbox } from './log-session-persistence.js'
@@ -637,8 +636,6 @@ const MAX_LATE_REWRITES = 3
 const OWN_WRITES_WAIT_MS = 60_000
 /** Newer writes of this device a late one is tried against (`#undoesNewer`) before all of them move with it: with more, they do untried. */
 const MAX_LATE_CHECKS = 256
-/** Signing many writes again gives way to the page after this long. */
-const SIGN_SLICE_MS = 20
 const NO_IDS: ReadonlySet<string> = new Set()
 const NO_TIMES: ReadonlySet<number> = new Set()
 
@@ -2651,7 +2648,7 @@ export class LogSession {
   heldEntries(domain: string): readonly WholeEntry[] | null {
     this.#assertOpen()
     const whole = (entries: Iterable<LogEntry>): WholeEntry[] => [...entries].map(entry => {
-      return { ...shownOpenly(this.#rowOf(domain, entry.id)!), keys: wholeKeys(signersIn(entry), this.#keyOf), said: entry }
+      return { ...shownOpenly(this.#rowOf(domain, entry.id)), keys: wholeKeys(signersIn(entry), this.#keyOf), said: entry }
     })
     if (domain === AUTHORITY_DOMAIN) return whole(this.#authorityView?.entries().values() ?? [])
     const known = this.#entries.known.get(domain)

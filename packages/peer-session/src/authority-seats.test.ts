@@ -24,7 +24,6 @@ import {
   inviteIdOf,
   type AuthorityAssertion,
   type AuthorityGenesis,
-  type AuthoredEntry,
 } from './datalog-authority.js'
 import { genesisSigners } from './authority-signers.js'
 import { registerRowChanges } from './authority-index.js'

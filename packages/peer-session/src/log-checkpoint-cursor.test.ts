@@ -1,5 +1,5 @@
 import { decodeAnyEntry } from '@chronolog/kernel'
-import { give, given } from './entries.fixture.js'
+import { give } from './entries.fixture.js'
 import { perfCounters, resetPerfCounters } from '@chronolog/canonical'
 import { SIGNATURE_RECEIPTS_TASK, type ComputeRunner, type DomainProgram, type SignatureCheck } from '@chronolog/kernel'
 import { QuickJsSandbox } from '@chronolog/materializer'

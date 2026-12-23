@@ -1,4 +1,3 @@
-import { equalBytes } from '@chronolog/canonical'
 import { domainLabel } from './domain-records.js'
 import { isReadRefused } from './datalog-authority.js'
 import type { LogStanding } from './authority-standing.js'

@@ -1,4 +1,3 @@
-import { written } from './entries.fixture.js'
 import { readFileSync } from 'node:fs'
 import { bytesToHex, concatBytes, encodeCanonicalCbor, sha256Sync, utf8, principalIdSync } from '@chronolog/canonical'
 import { mldsa65PublicKeyFromSeedSync } from '@chronolog/crypto'

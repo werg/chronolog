@@ -21,7 +21,6 @@ import {
   type AuthorityAssertion,
   type AuthorityGenesis,
   type LogPrincipalIdentity,
-  type AuthoredEntry,
 } from '@chronolog/peer-session'
 import type { LogEntry } from '@chronolog/kernel'
 

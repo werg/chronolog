@@ -22,7 +22,6 @@ import {
   type AuthorityGenesis,
   type LogGuardiansConfig,
   type LogPrincipalIdentity,
-  type AuthoredEntry,
 } from '@chronolog/peer-session'
 
 const LOG = 'c'.repeat(64)

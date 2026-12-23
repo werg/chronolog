@@ -1,7 +1,7 @@
 import { said } from './entries.fixture.js'
 import { MemoryBytesStore } from '@chronolog/records'
 import { describe, expect, it } from 'vitest'
-import { AUTHORITY_DOMAIN, admitAs, authorityEvaluationCounters, createAuthorityEntry, deviceSubjectOf, type AuthoredEntry } from './datalog-authority.js'
+import { AUTHORITY_DOMAIN, admitAs, authorityEvaluationCounters, createAuthorityEntry, deviceSubjectOf } from './datalog-authority.js'
 import { LogAuthorityView } from './log-authority-view.js'
 import { LogService, buildLogGenesis, createLog, createLogIdentity } from './log-session.js'
 import { encodeLogWire } from './log-wire.js'

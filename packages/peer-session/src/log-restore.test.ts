@@ -1,5 +1,5 @@
 import type { WholeKey } from './log-keys.js'
-import { said, badlySigned } from './entries.fixture.js'
+import { badlySigned } from './entries.fixture.js'
 import { DatabaseSync } from 'node:sqlite'
 import { MemoryBytesStore } from '@chronolog/records'
 import { bytesToHex, utf8 } from '@chronolog/canonical'

@@ -1,6 +1,6 @@
 import { give, held } from './entries.fixture.js'
 import { describe, expect, it, vi } from 'vitest'
-import { bytesToHex, perfCounters } from '@chronolog/canonical'
+import { perfCounters } from '@chronolog/canonical'
 import {
   QuickJsSandbox, WASI_PROC_V3_DESCRIPTOR_FORMAT, WASI_PROC_V3_PROFILE,
   putWasiProcV3Descriptor,

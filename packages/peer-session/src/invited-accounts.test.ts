@@ -21,7 +21,6 @@ import {
   replayAuthority,
   signInviteRedeem,
   signJoinAttestation,
-  type AuthoredEntry,
   credentialNote,
 } from './datalog-authority.js'
 import { genesisSigners } from './authority-signers.js'
