@@ -18,6 +18,22 @@ describe('principal ids (chronolog-ledger spec 00 §2.2)', () => {
   })
 })
 
+describe('an exported state', () => {
+  it('leaves a topic nothing was bound to without a state, so its first binding still brings the initial one', () => {
+    const fresh = () => {
+      const fold = new DomainFoldEngine({ domain: 'app', label: 'public', topics: ['a'], logId: 'a'.repeat(64) })
+      fold.registerProgram({ hash: '8'.repeat(64), reduce: state => ({ state }) })
+      return fold
+    }
+    const fold = fresh(), restored = fresh()
+    restored.importState(fold.exportState())
+    expect(restored.computeStateRoot()).toBe(fold.computeStateRoot())
+    for (const engine of [fold, restored]) engine.rebind('a', '8'.repeat(64), { n: 5 })
+    expect([fold.getTopicState('a'), restored.getTopicState('a')]).toEqual([{ n: 5 }, { n: 5 }])
+    expect(restored.computeStateRoot()).toBe(fold.computeStateRoot())
+  })
+})
+
 describe('the author register is keyed by principal id', () => {
   const seed = new Uint8Array(32).fill(11)
   const author = mldsa65PublicKeyFromSeedSync(seed)

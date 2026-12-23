@@ -866,6 +866,8 @@ export class DomainFoldEngine {
     }
     for (const [topic, binding, value] of state.topics) {
       if (!this.topics.has(topic)) (this.topics as Set<string>).add(topic)
+      // A topic nothing was bound to has no state yet: its first binding brings the initial one
+      if (binding === null && value === null) continue
       if (binding !== null) this.#bindings.set(topic, binding)
       this.#state.set(topic, value instanceof TopicPage ? value : structuredClone(value))
     }

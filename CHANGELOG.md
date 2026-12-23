@@ -17,6 +17,7 @@ upgrading **On-Log** pinned standard modules / deterministic-core versions.
 - **After a withdrawal, new devices get finality again.** The signers' statements go on listing a withdrawn fact that the service no longer hands out. A device that started after the withdrawal waited for it: it showed everything, but nothing after the fact became final until it started from a later checkpoint. Such a fact is now decided by the same statements as on a device that holds it, once the withdrawal is final.
 - **A withdrawn write does not come back.** A write that was withdrawn and that the signers also refused as late was written again by its author's device under a new id. It now stays out. While the withdrawal is not final, the write waits: if the signers refuse the withdrawal, it goes out after all.
 - **Data may have any key.** An object with a key named `constructor`, `prototype` or `__proto__` now reaches the service and every device as it was written, and checkpoints keep it. In a program, `copy[key] = value` and `Object.assign` keep `__proto__` as an ordinary field as well; `Object.getPrototypeOf` and `{ __proto__: … }` work as before.
+- **A new device starts an unused topic from its initial state.** In rare cases a checkpoint of a domain without final writes gave it `null` instead.
 - **Known limit.** On a domain ordered by a sequencer or a committee (`settled-sequence`), a device that joins after a withdrawal may show the withdrawn fact as `provisional` for good. Its state is right, but `whenFinal()` may not return there.
 
 ### On-log modules
