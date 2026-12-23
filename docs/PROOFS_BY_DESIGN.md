@@ -73,7 +73,7 @@ that shape **before** anybody asks. This page says which shape, for which exchan
 
 ## 3. What must change in which format
 
-**Order of urgency.** 1 to 4 change what 0.4.0 fixes. All numbers in records are little-endian, as in the tree. Times are whole minutes since 1970 in 32 bits; an end is rounded down, a beginning up.
+**Order of urgency.** 1 to 4 change what 0.4.0 fixes. All numbers in records are little-endian, as in the tree. Times are whole minutes since 1970 in 32 bits; an end is rounded down, a beginning up. Where an order decides something (`lost`), it is a place and not a time.
 
 ### 3.1 `seats` and `audience` in the authority state — `a11b`, ecosystem session
 
@@ -98,15 +98,15 @@ Replaces `held`, `target`, `role/…`, `word/…` and `unnamed/<role>` of LOGS_A
 **`audience/<name>`**, one row for each question others may ask. Always there: one for each role on the page. An owner adds others with a fact `audience { name, cap, target }`:
 
 ```text
-{ cap, target, anyone: bool, circles: [[bit, until]], lost: minute }
+{ cap, target, anyone: bool, circles: [[bit, until]], lost: place }
 ```
 
 - The kernel works out `circles` with its own `can`: climbing, cuts, nested groups and the ends of grants are all in here. The asker drops circles whose end has passed. No reader climbs.
-- `lost` is the last minute at which anybody lost this right. Passes rest on it (§6.3).
+- `lost` is the place (height, or cut in ms) of the last act by which anybody lost this right: removed, banned, taken out of a circle, a grant or role taken back, or a new secret because a device was removed. An end that passes is none, since every proof and pass has its own end. Passes rest on it (§6.3).
 - **The statement:** the member's circles and the audience's have one in common; if it is one with an end, that end is not before the time asked for.
 - Something nobody declared cannot be asked (`AUDIENCE_UNKNOWN`). That is the moment when people choose what outsiders may learn.
 
-**Two rules of the authority change with it**, because a circle has to be enough by itself:
+**Two rules of the authority change with it** (decided by main, 2026-12-23), because a circle has to be enough by itself:
 1. A grant above a cut counts below it only if the **same** group or role also gives `govern`. Today the two may come from different grants.
 2. Organization groups from a join attestation belong to the account. Today they belong to the one device that brought them.
 
@@ -124,7 +124,7 @@ If several circles end at different times, the earliest counts for all of them, 
 - The account's key group (0.4.0, account groups) holds **one random secret of 32 bytes for the person**, the same one Spec 13 §10 needs for repeatable command ids. Each use derives its own: `BLAKE3 derive_key("chronolog/proof-secret/v1", secret ‖ log id)`. So rows in two logs cannot be compared.
 - The join fact, and a fact `seat_secret { commitment }`, carry 32 bytes. Devices do it unasked.
 - **Several devices:** they share it, so they make the same mark. **Removed device:** the group makes a new secret, and each log gets a new commitment.
-- **A new secret must not be a second vote.** A question names a time, and the proof shows "since when this secret counts" is not after it. Whoever renewed later takes part by name, or in the next question.
+- **A new secret must not be a second vote.** A question names a time `T`. It takes only proofs under a point whose own time is **not before** `T`, and only secrets that count since **before** `T`; at equal minutes the answer is no. A point from `T` on already has every renewal before `T`, so the old secret is not under it any more. Whoever renewed later takes part by name, or in the next question.
 - **Mark** = `tag(secret ‖ H(log, purpose))`, as the tree has it now. The same purpose gives the same mark, two purposes cannot be linked. Whoever gets hold of the secret can work out all marks made with it.
 
 ### 3.3 Messages between logs — ecosystem session
@@ -205,10 +205,22 @@ Sizes are a key and a signature (5,261 bytes each) and about 0.3 KB (c).
 
 | If this one lies | It can | It cannot |
 |---|---|---|
-| The host, about rights | say yes or no wrongly, and leave entries out. **It can do so today**, since it issues the attestations people join with. On a page that keeps its host out, an owner signs instead | name content it cannot read |
+| The host, about rights | say yes or no wrongly, and leave entries out. **It can do so today**, since it issues the attestations people join with. A member's device can notice a right that no entry gives, by computing the authority itself; an outsider cannot. A source can therefore ask for an owner's signature beside the host's, and on a page that keeps its host out an owner signs alone | name content it cannot read |
 | The owner's device, about content | name any value. Only somebody who reads the log can notice. Two roots for one place are proof against them | pass as a second person, or go on after their removal is known |
 | Host and owner together | the same, and show two histories | |
 | The orderer, a committee | as in PROVEN_LOGS §7 | |
+
+**One key and a committee are the same to every rule here.** An ordered log with one key, such as ku at first, has the same headers, points, paths, seats, messages, totals, passes and tables. Only the number of signatures in the header differs, and the word an app shows. The same exchanges, by who signs:
+
+| Exchange | Ordinary page | Home, roster | Ordered, one key | Ordered, committee |
+|---|---|---|---|---|
+| Right, by name or not; vote | host's word; 5 min, early if asked | 5 s | about 1 s | when agreed |
+| Right taken away | seconds | seconds | about 1 s | when agreed; early by an owner |
+| Value, balance, total, poll result | owner's word; early at once, closed in 5 min | - | about 1 s | when agreed |
+| Message out and in | closed, 5 min | - | about 1 s | when agreed |
+| Receipt used once | closed, 5 min | - | about 1 s | when agreed, plus the span of a recovery for large sums |
+| Vault: exit | owner's word is too little by itself; a claim that stood, or `k` people | - | the same | the same |
+| Table in Namlu | early or closed, the app says | roster: 5 s | about 1 s | when agreed |
 
 A value that lets money out for good should ask for more than one owner's word: `k` people, or a claim that stood. That is the reader's choice for each source, not a property of the log.
 
@@ -234,9 +246,9 @@ He found seven obstacles; with them the requirements are:
 1. **One form of point for all logs:** `{ log, recovery, atMs, authority: { place, root }, domains: { name: { place, root } }, decided }`. `place` is a height where there are batches, else the cut in ms. `decided` names each anchor signer's last statement by number and **hash**, so a signer who shows two histories is caught. A batch header is this form with the batch's own fields.
 2. **The root is the tree's root and nothing else.** Entry counts, anchor heads and guest counts stand beside it.
 3. **The state at a cut follows from the cut of the domain and that of the authority**, always both. One function makes it, also for `stateBefore`.
-4. **An anchor statement signs the root of its list, not the list.** Today a reader outside needs all of up to 4,096 entry ids to check one signature, some 170 KB at 42 bytes each (c), and sees every id. With the list as a list of the tree it is 0.3 KB, and one entry in it is a path of 12 steps.
+4. **An anchor statement signs the root of its list, not the list.** Today a reader outside needs all of up to 4,096 entry ids to check one signature, some 170 KB at 42 bytes each (c), and sees every id. With the list as a list of the tree it is 0.3 KB, and one entry in it is a path of 12 steps. Devices still get the whole list beside it; a statement whose list is missing counts as missing, never as a verdict.
 5. **A domain with `out` knows no `withdraw`**, only `hide`, which names a cut or a height. Elsewhere a withdrawal is an act of the authority; since the point names the authority's cut, the root before it and the root after it do not contradict each other.
-6. **The state key in a private domain without batches:** each entry is written under the *highest* epoch of any accepted entry up to and including it. That follows from the order alone, so all devices agree wherever they cut, and nobody writes under an old key again. Entries in a row under one key are one edit, so the cost is one more edit for each change of key.
+6. **The state key in a private domain without batches:** each entry is written under the *highest* epoch of any accepted entry up to and including it. The epoch is the one signed in the entry (`fact.epoch`), not the envelope's, and counts only if the group had it at the entry's place in the authority; otherwise a writer could name a key nobody holds. That follows from the order alone, so all devices agree wherever they cut, and nobody writes under an old key again. Entries in a row under one key are one edit, so the cost is one more edit for each change of key.
 7. **The host signs no root of a private domain.** That one entry may lie in two envelopes does no harm then.
 8. **Who may sign roots is an audience** (`roots`; by default owners and admins). **The reader looks the signer up in the point it already holds, never in the one being signed**, or anybody could name themselves. The first point comes from whoever makes the connection, or from genesis.
 
@@ -252,7 +264,18 @@ He found seven obstacles; with them the requirements are:
 A page holds a point of Home and rows only for people who have come to it. With their first write a person brings one path to their seat in Home; the page gives them a seat with the circle "from Home". When Home removes somebody, Home's early header and the path to the emptied seat go to the
 pages, removals first, and the page empties its own. Home's `lost` tells a page that missed the push that something is gone; it then asks for its own people's seats.
 
-A page of a Home with 100,000 people then holds as many rows as it has visitors. **Open:** a *private* page has to seal its key to everybody who may read, also before they come. Either somebody seals it at the first visit, or such a page follows the whole list. The ecosystem session has to say which.
+A page of a Home with 100,000 people then holds as many rows as it has visitors.
+
+**A private page seals its key once, to a group of Home** (main's proposal, 2026-12-23; the ecosystem session is asked). Each key group has a public key for sealing (ML-KEM-768, 1,184 bytes) whose secret part follows from the group's present key. It stands beside the group's key in Home's authority state. So everybody in the group opens the page, also on
+a first visit with nobody else there. For each new key of the page that is one box of 1,136 bytes, whatever the size of the group.
+
+| | |
+|---|---|
+| Somebody is removed from Home | Home's group gets a new key, as today. The page needs a new one too |
+| Who makes it, if no device of the page is open? | **Nobody has to.** Only what is written later needs it, and whoever writes makes it first: any writer may start a new key of a group today (`group_epoch`). The host refuses entries under the old key once it knows the removal |
+| What does the removed person read? | What was there while they belonged, as today; and what a writer sealed who had not heard yet, if somebody hands it to them, for the host no longer serves them |
+| A newcomer to Home | Opens boxes made for older keys of Home, since newcomers get those keys too |
+| Only some of Home may read the page | Home needs a key group for them. A page for one person outside seals to that person, as today |
 
 ## 6. Namlu
 
@@ -284,12 +307,23 @@ A pass is `(question, holder, until, point)`. For each newer point the follower 
 
 | | |
 |---|---|
-| `lost` is not after the pass's point | Nobody lost this right since. **The follower extends the pass by itself; no page has to be open** |
-| Named, `lost` is newer | The follower asks for that seat's path and ends or keeps the pass |
-| Unnamed, `lost` is newer | Nobody can say whose it was. All unnamed passes of this question end after a time the app chooses (0 to 1 hour, default 1 hour), and open pages prove anew in the background: 0.18 s in a tab, 5 ms at Namlu |
+| `lost` is before the pass's point (compared as places, exactly) | Nobody lost this right since. **The follower extends the pass by itself; no page has to be open** |
+| Named, `lost` is at the pass's point or after it | The follower asks for that seat's path and ends or keeps the pass |
+| Unnamed, the same | Nobody can say whose it was. All unnamed passes of this question end after a time the app chooses (0 to 1 hour, default 1 hour), and open pages prove anew in the background: 0.18 s in a tab, 5 ms at Namlu |
 | No newer point within `max_age` | The pass ends |
+| The pass was made under an early point | It is checked against the next closed one: named by the seat's path, unnamed by a new proof |
 
 So a right taken away by name ends in seconds. Unnamed, it is a choice: at once, and everybody proves again, or within the hour. **A group that removes people every few minutes should not use unnamed passes.**
+
+**While something is only known early** (§4.1), up to 5 minutes on an ordinary page, about a second with one orderer:
+
+| | `log_can` answers |
+|---|---|
+| A right was taken away | No, at once. Always |
+| A right was given | No, until it is closed. Yes, if the app's description says `"early": true` |
+| Both, in this order | As the last one says, by the two lines above |
+
+`log_can_why('editors')` gives the reason, so that an app can say "You will be let in at 14:05" instead of "No".
 
 ### 6.4 Whole tables
 
