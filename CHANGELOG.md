@@ -9,6 +9,7 @@ upgrading **On-Log** pinned standard modules / deterministic-core versions.
 ### Outer shell
 
 - **A member gets the right key when two devices start a key epoch at once.** The entry signed first counts, also when the other one reached the service first. The service then kept the other one's lockboxes in their slots and answered that the members had theirs, so a member who was away never got the epoch's key, not even from a device that holds it. A lockbox now counts only while it holds the key the log names for its epoch.
+- **Two devices that each remove somebody at the same moment remove both.** Breaking for a log where this happened: its rights are read anew. A removal and the key epoch it starts are one entry. When another entry had started that epoch, the whole entry fell, and the removed member was back without anybody being told. Now only its key falls: the removal holds, and the group is marked for its next epoch, which the next device that writes starts.
 
 ### On-log modules
 

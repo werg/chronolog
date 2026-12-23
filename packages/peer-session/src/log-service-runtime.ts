@@ -1686,6 +1686,14 @@ export class LogService {
     // checked when admitted, and this one just now)
     const atTip = authorTime > fold.latestTimeMs
     const registers = atTip ? res.registers : evaluateLogAuthority(log.genesis, [...(await this.#authorityFacts(logId)), fact], undefined, true).registers
+    // An entry whose key epoch another one took stays valid where it is held already (`applyAuthorityFact`).
+    // One that comes only now is asked for again, with a key for the epoch after
+    for (const part of fact.parts) {
+      const a = part.kind === 'assertion' ? partToAssertion(part) : null
+      if (a?.relation === 'group_epoch' && registers.groups.get(a.group)?.commitments.get(a.epoch) !== a.keyCommitment) {
+        return { ok: false, code: 'AUTHORITY_MALFORMED', reason: `group ${a.group} already has an epoch ${a.epoch}` }
+      }
+    }
     const checked = await this.#checkLockboxes(log, registers, options?.lockboxes ?? [])
     if (!checked.ok) return { ok: false, code: 'LOCKBOX_REJECTED', reason: checked.reason }
     const entry = await this.#storeEntry(logId, { domain: AUTHORITY_DOMAIN, label: 'public', factId, authorTime, publicFact: fact }, skew)
