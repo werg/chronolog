@@ -4156,8 +4156,8 @@ export class LogSession {
     const missing: string[] = []
     for (const hash of lacking) if (await cas.getRaw(hash) === null) missing.push(hash)
     if (missing.length > 0) await this.fetchContent(missing)
-    let known = this.#sealed.get(`${domain}@${epoch}`)
-    if (known === undefined) this.#sealed.set(`${domain}@${epoch}`, known = new Map())
+    const known = this.#sealed.get(`${domain}@${epoch}`) ?? new Map<string, string>()
+    this.#sealed.set(`${domain}@${epoch}`, known)
     const parts = this.#states.parts(domain)
     await sealContent(cas, this.#states.key(domain, epoch), lacking, known, nodes => { parts.put(nodes) })
     return Object.fromEntries(lacking.map(hash => [hash, known.get(hash)!]))

@@ -24,13 +24,13 @@ async function ordered(committee = false) {
   const clock = { t: 1_000_000 }, now = () => clock.t
   const ids = Array.from({ length: 5 }, () => createLogIdentity()), [owner, writer, orderer] = ids as [typeof ids[0], typeof ids[0], typeof ids[0]]
   const { genesis, facts } = buildLogGenesis({
-    creator: owner!, creatorAccountId: 'owner', createdAtMs: clock.t, finality: POLICY,
-    domains: [{ domain: 'pay', isDefaultDomain: true, topics: ['pay', 'other'], finality: committee ? bftPolicy(ids.slice(1).map(i => orderingKeyOf(i!).publicKeyHex), TIMING) : sequencerPolicy(orderingKeyOf(orderer!).publicKeyHex, TIMING) }],
-    initialAuthority: [writer, orderer].flatMap(i => admitAs(i!.publicKeyHex, 'writer')),
+    creator: owner, creatorAccountId: 'owner', createdAtMs: clock.t, finality: POLICY,
+    domains: [{ domain: 'pay', isDefaultDomain: true, topics: ['pay', 'other'], finality: committee ? bftPolicy(ids.slice(1).map(i => orderingKeyOf(i).publicKeyHex), TIMING) : sequencerPolicy(orderingKeyOf(orderer).publicKeyHex, TIMING) }],
+    initialAuthority: [writer, orderer].flatMap(i => admitAs(i.publicKeyHex, 'writer')),
   })
   const cas = new ContentAddressedStore({ store: new MemoryBytesStore() }), module = `cas:sha256-${await cas.put(utf8(LIST), [], 'public')}`
   const other = `cas:sha256-${await cas.put(utf8(`${LIST} // 2`), [], 'public')}`
-  const open = (identity = createLogIdentity()) => new LogSession({ logId: genesis.logId, genesis, identity, orderingKey: orderingKeyOf(identity!), domains: genesis.domains, modules: { cas, sandbox: new QuickJsSandbox() }, now })
+  const open = (identity = createLogIdentity()) => new LogSession({ logId: genesis.logId, genesis, identity, orderingKey: orderingKeyOf(identity), domains: genesis.domains, modules: { cas, sandbox: new QuickJsSandbox() }, now })
   const a = open(owner), w = open(writer), q = open(orderer)
   await a.ingestPeerFacts(AUTHORITY_DOMAIN, facts)
   const gossip = async (...sessions: LogSession[]) => { for (const [i, x] of sessions.entries()) for (const y of sessions.slice(i + 1)) await reconcilePeerSessions(x, y) }

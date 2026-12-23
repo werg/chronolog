@@ -82,7 +82,7 @@ export class TopicState implements ReadonlyMap<string, unknown> {
   }
   get(key: string): unknown {
     const raw = this.raw(key)
-    const value = raw instanceof TopicPage ? raw.read() : raw
+    const value = residentValue<unknown>(raw)
     return this.#copy ? structuredClone(value) : value
   }
   keys() { return this.#index.keys() }

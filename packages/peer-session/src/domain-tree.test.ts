@@ -1,5 +1,5 @@
 import { bytesToHex } from '@chronolog/canonical'
-import { residentValue, TopicPage, TopicState, type DomainRows } from '@chronolog/kernel'
+import { residentValue, TopicState, type DomainRows, type TopicPage } from '@chronolog/kernel'
 import { MemoryBytesStore } from '@chronolog/records'
 import { describe, expect, it } from 'vitest'
 import { DomainTree, stateKeyOf, type StateNode } from './domain-tree.js'
