@@ -172,7 +172,8 @@ describe('presence hash chains', () => {
       logId, author: owner.id, session, seq: 1, issuedAtMs, expiresAtMs: issuedAtMs + 4 * stepMs + 1_500,
       topic: LOG_PRESENCE_TOPIC, to: null, body: { kind: 'clear', text: encodeLogWire({ online: true, state: null, topics: [], links: [] }) }, chain,
     })
-    await service.relaySignalFrame(logId, anchor.bytes)
+    // Nothing the owner signed came before, so their key comes along
+    await service.relaySignalFrame(logId, anchor.bytes, undefined, [[KEY_SCHEME, owner.publicKey]])
     await expect(service.relaySignalFrame(logId, tick(2, values[3]))).rejects.toThrow('SIGNAL_REQUEST_INVALID')
     await expect(service.relaySignalFrame(logId, tick(2))).resolves.toMatchObject({ seq: 2 })
     await expect(service.relaySignalFrame(logId, tick(2))).rejects.toThrow('SIGNAL_REQUEST_REPLAYED')

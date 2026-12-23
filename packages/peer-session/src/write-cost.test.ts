@@ -68,9 +68,16 @@ it.each(['open', 'team'])('a write goes up once and the writer gets a receipt, a
   const got = second.calls.filter(c => c.method === 'pullAfter')
   expect(got.reduce((n, c) => n + c.down, 0)).toBeGreaterThan(size)
   expect(got.reduce((n, c) => n + withoutSigners(c), 0)).toBeLessThan(size + 1_800)
-  // It is the writer's own key, which this device has
-  expect(got.flatMap(c => (c.answer as { result: { keys: WholeKey[] } }).result.keys).filter(([, key]) => bytesToHex(key) === p.owner.publicKeyHex)).toEqual([])
+  // Their first entry brings their key along, and no later one does
+  const theirKey = () => second.calls.filter(c => c.method === 'pullAfter').flatMap(c => (c.answer as { result: { keys: WholeKey[] } }).result.keys).filter(([, key]) => bytesToHex(key) === p.owner.publicKeyHex)
+  expect(theirKey()).toHaveLength(1)
   expect(second.session.knownFact(domain, factId)).toEqual(writer.session.knownFact(domain, factId))
+  p.clock.t += 10
+  await writer.session.authorCommand({ domain, topic: domain === 'open' ? 'a' : 'b', command: 'add', input: 1 })
+  await writer.session.syncWithHost()
+  second.calls.length = 0
+  await second.session.syncWithHost()
+  expect([second.session.heldEntries(domain)!.length, theirKey()]).toEqual([2, []])
 })
 
 it('a change of the authority comes back with the answer, without its bytes, and counts for its writer at once', async () => {

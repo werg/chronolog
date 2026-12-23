@@ -1,6 +1,6 @@
 import { give } from './entries.fixture.js'
 import { expect, it } from 'vitest'
-import { bytesToHex, sha256Sync, utf8 } from '@chronolog/canonical'
+import { bytesToHex, KEY_SCHEME, sha256Sync, utf8 } from '@chronolog/canonical'
 import { decodeEntry, type DomainProgram } from '@chronolog/kernel'
 import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
 import {
@@ -32,10 +32,15 @@ async function log(old: readonly Identity[], young: readonly Identity[]) {
     creator: owner, createdAtMs: clock.t, finality: policyOf(old), domains: [{ domain: 'd', topics: ['list'], isDefaultDomain: true }],
     initialAuthority: [...old, ...young].flatMap(k => admitAs(k.publicKeyHex, 'writer')),
   })
-  const open = (identity: Identity, store?: MemoryBytesStore) => new LogSession({
-    logId: genesis.logId, genesis, identity, domains: genesis.domains, programs: [LIST], now: () => clock.t,
-    initialBindings: [{ domain: 'd', topic: 'list', programHash: LIST.hash, initialState: [] }], ...(store !== undefined ? { store } : {}),
-  })
+  const open = (identity: Identity, store?: MemoryBytesStore) => {
+    const session = new LogSession({
+      logId: genesis.logId, genesis, identity, domains: genesis.domains, programs: [LIST], now: () => clock.t,
+      initialBindings: [{ domain: 'd', topic: 'list', programHash: LIST.hash, initialState: [] }], ...(store !== undefined ? { store } : {}),
+    })
+    // As a link does before it gives votes or a checkpoint
+    session.passKeys([owner, ...old, ...young].map(({ publicKey }) => [KEY_SCHEME, publicKey]))
+    return session
+  }
   const own = open(owner), olds = old.map(k => open(k)), youngs = young.map(k => open(k))
   await give(own, 'authority', facts)
   /** Everyone syncs through the first and signs what is due, twice. */
