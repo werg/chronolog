@@ -106,7 +106,7 @@ function gatedHost(service: LogService, watchers: ReturnType<typeof pushHub>, ga
     })
     watchers.delete(w)
   }
-  return methods as unknown as LogServiceApi
+  return { ...methods, address: service.address } as unknown as LogServiceApi
 }
 
 export const SECRET = 'c3'.repeat(32)

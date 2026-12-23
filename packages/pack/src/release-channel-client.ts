@@ -298,7 +298,7 @@ export class ReleaseChannelClient {
     const body = { domain: this.domain, viewName: stream, keyMode: 'order-keyed' as const, entries }
     const draft = await host.draftExportedView(
       this.session.logId,
-      signHostRequest({ logId: this.session.logId, action: 'publish_export', body, signer: options.publisher, issuedAtMs: nowMs }),
+      signHostRequest({ logId: this.session.logId, to: host.address, action: 'publish_export', body, signer: options.publisher, issuedAtMs: nowMs }),
     )
     const cut = signExportedViewCutQuorum(options.approvers, {
       logId: this.session.logId,
@@ -311,7 +311,7 @@ export class ReleaseChannelClient {
     })
     const published = await host.publishExportedView(
       this.session.logId,
-      signHostRequest({ logId: this.session.logId, action: 'publish_export', body: { ...body, cut }, signer: options.publisher, issuedAtMs: nowMs }),
+      signHostRequest({ logId: this.session.logId, to: host.address, action: 'publish_export', body: { ...body, cut }, signer: options.publisher, issuedAtMs: nowMs }),
     )
     return { published, cut }
   }

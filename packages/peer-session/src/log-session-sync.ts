@@ -1,5 +1,7 @@
 import { domainLabel } from './domain-records.js'
 import { entryFactId } from './log-entries.js'
+import { isReadRefused } from './datalog-authority.js'
+import type { LogStanding } from './authority-standing.js'
 import type { StoredLogEntry } from './log-session-types.js'
 import type { EncryptedFactEnvelope, SignedFact } from '@chronolog/kernel'
 import type { LogAuthorityView } from './log-authority-view.js'
@@ -69,7 +71,8 @@ export interface LogSessionSyncAccess {
   noteHostHolds(hashes: readonly string[]): void
   clearHostHolds(): void
   obtainGroupKey(group: string, epoch: number): Promise<Uint8Array | null>
-  pullAuthority(): Promise<number>
+  refreshAuthority(): Promise<boolean>
+  readonly outside: LogStanding | null
   readonly authorityView: LogAuthorityView | null
   authorityAllowsMe(action: string): boolean
   rewrappedTotal: number
@@ -237,9 +240,9 @@ export async function publishOutbox(session: LogSessionSyncAccess, checkedAt: nu
               // (the push runs before this sync's authority pull)
               if (!authorityRefreshed) {
                 authorityRefreshed = true
-                await session.pullAuthority()
+                await session.refreshAuthority()
               }
-              if (session.authorityView !== null && !session.authorityAllowsMe('write')) {
+              if (session.outside?.removed === true || session.authorityView !== null && !session.authorityAllowsMe('write')) {
                 for (const item of list) refuse(domain, item, 'MEMBER_REMOVED_NO_KEY', `No key for epoch ${epoch}`)
               } else {
                 for (const item of list) rejected.push({ factId: item.factId, code: 'AWAITING_GROUP_KEY', reason: `${domainLabel(spec)}@${epoch}` })
@@ -296,7 +299,7 @@ export async function syncWithHostOnce(session: LogSessionSyncAccess, published:
       await session.store?.flush()
       return {pulledCount:0, pushedCount, rewrappedCount, rejected}
     }
-    await session.pullAuthority()
+    if (!await session.refreshAuthority()) return { pulledCount: 0, pushedCount, rewrappedCount, rejected }
     let pulledCount = 0
     // A key-group domain is a read of the log's readers: a device the authority names no reader
     // (a visitor, a device still joining) would only be refused it, on every sync.
@@ -304,7 +307,7 @@ export async function syncWithHostOnce(session: LogSessionSyncAccess, published:
     const readable = [...session.domainSpecs].filter(([, spec]) => reader || domainLabel(spec) === 'public').map(([domain]) => domain)
     await Promise.all(readable.map(async domain => {
       try { const added = await session.pullDomain(domain); pulledCount += added } catch (err) {
-        if (!errorMessage(err).startsWith('PULL_UNAUTHORIZED')) throw err
+        if (!isReadRefused(err)) throw err
         rejected.push({ factId: `domain:${domain}`, code: 'PULL_UNAUTHORIZED', reason: errorMessage(err) })
       }
     }))

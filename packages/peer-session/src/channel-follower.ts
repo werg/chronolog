@@ -416,15 +416,14 @@ export class ChannelFollowerPool {
           entry.checkedAtMs = this.#now()
           return this.#snapshot(entry)
         }
+        // Read the latest exported view cut and fetch selective proofs for all wanted keys/prefixes
+        const page = await host.readExportedView(entry.spec.sourceLogId, entry.spec.viewName, { limit: 0 })
         if (entry.genesis === null) {
-          const genesis = await host.genesisOf(entry.spec.sourceLogId)
+          const { genesis } = page
           if (!isGenesisOf(genesis, entry.spec.sourceLogId)) throw new Error('CHANNEL_GENESIS_MISMATCH')
           entry.genesis = genesis
           entry.quorumState = deriveInitialQuorumFromGenesis(entry.genesis, entry.spec.viewName)
         }
-
-        // Read the latest exported view cut and fetch selective proofs for all wanted keys/prefixes
-        const page = await host.readExportedView(entry.spec.sourceLogId, entry.spec.viewName, { limit: 0 })
         const cut = page.cut
         if (entry.cut !== null && cut.cutTimeMs === entry.cut.cutTimeMs && cut.viewRoot === entry.cut.viewRoot) {
           entry.checkedAtMs = this.#now()

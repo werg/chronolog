@@ -107,7 +107,7 @@ async function pageLog() {
     all: (sql, params) => db.prepare(sql).all(...(params as never[])) as Record<string, unknown>[],
     transaction: fn => { db.exec('BEGIN'); try { const r = fn(); db.exec('COMMIT'); return r } catch (e) { db.exec('ROLLBACK'); throw e } },
   })
-  const host = openLogServiceHost({ identity: createLogIdentity(), store })
+  const host = openLogServiceHost({ origins: ['http://page.test'], identity: createLogIdentity(), store })
   const owner = createLogIdentity()
   const genesis = await createLog(host, {
     creator: owner,

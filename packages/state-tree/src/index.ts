@@ -11,13 +11,13 @@ import { type PlaceKey, putEdits, type TreeExports } from './exports.js'
 import { type Answer, lazily, type NotShown, pathLimits, TreeKeyError, TreeModule, WitnessError, type WitnessLimits } from './module.js'
 import { StateParts } from './parts.js'
 import type { ShownRight } from './rights.js'
-import { TREE_WASM_BASE64 } from './tree-wasm.js'
+import { TREE_WASM } from './tree-wasm.js'
 import { Bytes, type Path, placesIn } from './value.js'
 
 /** The name signed beside a root. */
 export const TREE_FORMAT = 'chronolog/state-tree/v1'
 
-const host = /* @__PURE__ */ lazily('tree', TREE_WASM_BASE64, module => new TreeModule<TreeExports>(module))
+const host = /* @__PURE__ */ lazily('tree', TREE_WASM, module => new TreeModule<TreeExports>(module))
 /** Loads the module before its first use, without blocking. */
 export const preloadStateTree = (): Promise<void> => host.preload()
 /** Takes `tree.wasm` ready compiled, for a runtime that compiles none itself (workerd). */

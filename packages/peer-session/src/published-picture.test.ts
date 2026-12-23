@@ -1,0 +1,281 @@
+import { afterEach, describe, expect, it } from 'vitest'
+import { authorId, bytesToHex, hexToBytes, utf8 } from '@chronolog/canonical'
+import { decodeEntry, showPart } from '@chronolog/kernel'
+import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
+import { QuickJsSandbox } from '@chronolog/materializer'
+import { contentRootOf } from './content-bytes.js'
+import { signHostRequest } from './datalog-authority.js'
+import { notaryPolicy } from './log-anchors.js'
+import { LogApplicationSession } from './log-application.js'
+import { LogService, LogSession, createLog, createLogIdentity, generateEpochKey, groupEpoch, type LogPrincipalIdentity, type LogServiceApi } from './log-session.js'
+import { openPictures, type Picture, type PictureQuestion, type PictureSet } from './picture.js'
+import { encodePicture, signedPicture } from './published-picture.js'
+import { offerSaid, saidBy } from './checkpoint-state-fixture.js'
+import type { LogCheckpoint } from './log-session-types.js'
+import { signVote } from './own-votes.js'
+import { rootNamed, type ShownStep } from './signed-root.js'
+
+/** A page's first answers come with the log's first answer, from whoever publishes its checkpoints. */
+
+const SLACK = 1_000, GROUP = '7'.repeat(64)
+// The list is far larger than what goes along with a checkpoint
+const LIST = `export default {
+  reduce(state, tx) { return { ok: true, state: [...(state ?? []), { title: tx.payload.title, text: tx.payload.title.repeat(4000) }] } },
+  query(state, input) { return input.all ? state : (state ?? []).map(note => note.title) },
+}`
+const ASKED: readonly PictureQuestion[] = [{ topic: 'notes', input: { all: false } }]
+const opened: LogApplicationSession[] = []
+const NO_STEP_SAID = { number: 0, hash: new Uint8Array(32) }
+/** The hash of the picture that the first vote names. */
+const namedIn = ({ votes: [vote] }: LogCheckpoint): unknown => vote!.parts.find(({ part }) => part[0] === 'root')!.part[4]
+afterEach(async () => { await Promise.all(opened.splice(0).map(app => app.close())) })
+
+async function page({ sealed = false, asked = ASKED }: { readonly sealed?: boolean; readonly asked?: readonly PictureQuestion[] } = {}) {
+  const clock = { t: Date.now() }, now = () => clock.t, key = generateEpochKey()
+  const [owner, admin, reader] = [createLogIdentity(), createLogIdentity(), createLogIdentity()]
+  const kept = new MemoryBytesStore(), host = new LogService({ identity: createLogIdentity(), store: kept, now, autoVote: false })
+  const genesis = await createLog(host, {
+    creator: owner, createdAtMs: clock.t, finality: notaryPolicy(host.identity.publicKeyHex, { slackMs: SLACK, intervalMs: 0 }),
+    domains: [{ domain: 'app', isDefaultDomain: true, topics: ['notes'], ...(sealed ? { privacy: { content: { group: GROUP } } } : {}) }],
+    ...(sealed ? { initialGroups: [groupEpoch(GROUP, key)] } : {}),
+  })
+  const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
+  const setup = new LogSession({ logId: genesis.logId, identity: owner, host, domains: genesis.domains, modules: { cas, sandbox: new QuickJsSandbox() }, now })
+  await setup.bootFromHost()
+  expect((await setup.bindTopic({ domain: 'app', topic: 'notes', module: `cas:sha256-${await cas.put(utf8(LIST), [], 'public')}`, initialState: null })).ok).toBe(true)
+  await setup.close()
+  clock.t += 100
+  const open = async (identity: LogPrincipalIdentity, { at = host, onPictures }: { readonly at?: LogServiceApi; readonly onPictures?: (set: PictureSet) => void } = {}) => {
+    const app = await LogApplicationSession.open({ genesis, identity, host: at, store: new MemoryBytesStore(), now, syncIntervalMs: 0, firstQueries: asked, ...(onPictures ? { onPictures } : {}) })
+    opened.push(app)
+    return app
+  }
+  const a = await open(owner)
+  if (sealed) a.session.setGroupKey(GROUP, 1, key)
+  for (const [who, role] of [[admin, 'admin'], [reader, 'reader']] as const) await a.admitMember({ principalHex: who.id, role, wrapKeyHex: bytesToHex(who.wrapPublicKey) })
+  const settle = async (...apps: LogApplicationSession[]) => {
+    for (let i = 0; i < 2; i++) {
+      for (const app of [a, ...apps]) await app.sync()
+      clock.t += SLACK + 1
+      await host.vote()
+    }
+    for (const app of [a, ...apps]) await app.sync()
+  }
+  const add = async (title: string) => { const op = await a.write('notes', 'add', { title }); await settle(); return op.id }
+  const latest = async () => (await host.getLatestCheckpoint(genesis.logId, 'app', { reader: signHostRequest({ action: 'read', to: host.address, logId: genesis.logId, body: null, issuedAtMs: clock.t, signer: owner }) }))!
+  return { clock, now, owner, admin, reader, kept, host, genesis, key, a, open, settle, add, latest }
+}
+
+/** `host`, and which calls it answered. After its first answer it gives none until `goOn`. */
+function slow(host: LogServiceApi) {
+  const calls: string[] = []
+  let goOn = (): void => undefined
+  const held = new Promise<void>(done => { goOn = done })
+  const at = new Proxy(host, { get(target, name) {
+    const value = Reflect.get(target, name, target) as unknown
+    if (typeof value !== 'function') return value
+    return async (...args: unknown[]) => {
+      if (name !== 'boot') await held
+      const answer = await (value as (...a: unknown[]) => unknown).apply(target, args)
+      calls.push(String(name))
+      return answer
+    }
+  } })
+  return { at, calls, goOn }
+}
+
+describe('the picture beside a checkpoint', () => {
+  it.each([{ sealed: false }, { sealed: true }])('comes with the first answer and costs no request: sealed $sealed', async ({ sealed }) => {
+    const p = await page({ sealed })
+    // The first time a member opens the page it stores its person's secret, whatever it asks for
+    await (await p.open(p.reader)).caughtUp()
+    for (const title of ['one', 'two', 'three']) await p.add(title)
+    await p.a.publishCheckpoint()
+    expect(p.a.pictureGaps.size).toBe(0)
+
+    const { at, calls, goOn } = slow(p.host), sets: PictureSet[] = []
+    let shown: (set: PictureSet) => void = () => undefined
+    const first = new Promise<PictureSet>(done => { shown = done })
+    const opening = p.open(p.reader, { at, onPictures: set => { sets.push(set); shown(set) } })
+    const set = await first
+    // It waited for nothing else
+    expect(calls).toEqual(['boot'])
+    expect(set).toMatchObject({ by: 'page', pictures: [{ domain: 'app', answers: [{ topic: 'notes', input: { all: false }, value: ['one', 'two', 'three'] }] }] })
+    const [best] = await openPictures({ profileId: 'p', logId: p.genesis.logId, account: 'x', published: set, store: { get: () => Promise.resolve(null), put: () => Promise.resolve() } }).sets
+    expect(best).toEqual(set)
+    goOn()
+    const app = await opening
+    await app.caughtUp()
+    expect(await app.query('notes', { all: false })).toEqual(['one', 'two', 'three'])
+    expect(sets).toHaveLength(1)
+
+    // A device that draws from none makes the same requests, and gets none
+    const plain = slow(p.host)
+    plain.goOn()
+    const without = await p.open(p.reader, { at: plain.at })
+    await without.caughtUp()
+    await without.query('notes', { all: false })
+    expect(calls).toEqual(plain.calls)
+  })
+
+  it('is sealed like its domain, and whoever does not read the domain gets none', async () => {
+    const p = await page({ sealed: true })
+    await p.add('the plan')
+    await p.a.publishCheckpoint('app')
+    const root = contentRootOf((await p.latest()).picture!)
+    expect((await p.host.holdsContent(p.genesis.logId, [root])).held).toEqual([root])
+    const all = await Promise.all((await p.kept.keys('')).map(async key => Buffer.from((await p.kept.get(key))!).toString('latin1')))
+    expect(all.filter(text => text.includes('the plan'))).toEqual([])
+    await expect(p.host.boot({ logId: p.genesis.logId, pictures: true })).rejects.toThrow(/^LOG_PRIVATE/u)
+    expect(await p.host.publishedPictures(p.genesis.logId)).toBeNull()
+  })
+
+  it('has the same bytes from every publisher, whatever their role', async () => {
+    const p = await page()
+    await p.add('one')
+    const b = await p.open(p.admin)
+    await p.settle(b)
+    const [mine, theirs] = await Promise.all([p.a, b].map(async app => (await app.session.exportCheckpoint('app', { firstQueries: ASKED }))!.picture!))
+    expect(bytesToHex(encodePicture(theirs!))).toBe(bytesToHex(encodePicture(mine!)))
+  })
+
+  it('goes with an entry that is withdrawn, and the service keeps nothing of it', async () => {
+    const p = await page()
+    const secret = await p.add('a secret')
+    await p.a.publishCheckpoint('app')
+    const before = await p.latest(), root = contentRootOf(before.picture!)
+    expect((await p.host.holdsContent(p.genesis.logId, [root])).held).toEqual([root])
+    await p.a.withdraw([secret])
+    await p.settle()
+    // The next checkpoint has one without it
+    const after = await p.latest()
+    expect(after.picture === undefined ? null : contentRootOf(after.picture)).not.toBe(root)
+    expect((await p.host.holdsContent(p.genesis.logId, [root])).held).toEqual([])
+    const seen: PictureSet[] = [], app = await p.open(p.reader, { onPictures: set => seen.push(set) })
+    await app.caughtUp()
+    expect(JSON.stringify(seen)).not.toContain('a secret')
+  })
+
+  it('that is too large is left out whole, and the publisher is told', async () => {
+    const p = await page({ asked: [{ topic: 'notes', input: { all: true } }] })
+    for (const title of ['one', 'two', 'three', 'four']) await p.add(title)
+    await p.a.publishCheckpoint('app')
+    expect(p.a.pictureGaps.get('app')).toEqual([{ topic: 'notes', code: 'PICTURE_TOO_LARGE', bytes: expect.any(Number) as number }])
+    expect([(await p.latest()).picture, namedIn((await p.latest()))]).toEqual([undefined, null])
+  })
+
+  it('is taken only for the root whose votes name it', async () => {
+    const p = await page()
+    await p.add('one')
+    await p.a.publishCheckpoint('app')
+    const { votes, picture, throughMs } = await p.latest(), bytes = await p.a.content.get(picture!) as Uint8Array, { logId } = p.genesis
+    const { stateRoot, cut } = rootNamed(votes)!, said = { root: hexToBytes(stateRoot), picture: hexToBytes(contentRootOf(picture!)), asOf: cut }
+    const take = (change: Partial<typeof said> = {}, { log = logId, domain = 'app', of = bytes, ref = picture! } = {}) => signedPicture({ ...said, ...change }, log, domain, ref, () => Promise.resolve(of))
+    const taken = await take()
+    expect(taken).toMatchObject({ domain: 'app', root: stateRoot, throughMs, answers: [{ value: ['one'] }] })
+    // What the host puts into the page is the same
+    expect(await p.host.publishedPictures(logId)).toEqual({ by: 'page', pictures: [taken] })
+    // Of another root, log or domain, of a later time than the root, or another one than the votes name
+    for (const no of [take({ root: new Uint8Array(32) }), take({ picture: new Uint8Array(32) }), take({ picture: null as never }), take({ asOf: { ...cut, throughMs: throughMs - 1 } }),
+      take({}, { log: 'b'.repeat(64) }), take({}, { domain: 'abc' }), take({}, { of: utf8('{}') }), take({}, { of: utf8('no picture') })]) expect(await no).toBeNull()
+
+    // The service checks that the votes, the picture and its content belong together, and who signs
+    await p.add('two')
+    const { base } = (await p.a.session.exportCheckpoint('app'))!
+    await p.a.session.publishState('app', base.state!.hash)
+    const give = async (key: LogPrincipalIdentity, named: typeof picture, brought: typeof picture = named) => {
+      const { picture: _, ...said } = await saidBy(key, base, named === undefined ? {} : { picture: named })
+      return offerSaid(p.host, base, { ...said, ...(brought === undefined ? {} : { picture: brought }) }, key, p.now())
+    }
+    const nowhere = { ...picture as { hash: string }, hash: 'c'.repeat(64) } as never
+    await expect(give(p.owner, nowhere)).rejects.toThrow('CHECKPOINT_PICTURE_UNKNOWN')
+    await expect(give(p.owner, undefined, picture)).rejects.toThrow('CHECKPOINT_PICTURE_INVALID')
+    await expect(give(p.reader, picture)).rejects.toThrow('CHECKPOINT_UNAUTHORIZED')
+  })
+})
+
+describe('a service that lies', () => {
+  const MADE_UP = 'made up'
+  type Boot = Awaited<ReturnType<LogServiceApi['boot']>>
+  type Key = LogPrincipalIdentity
+
+  /** A page with a checkpoint and its picture, and a made-up one that the service has too. */
+  async function prepared() {
+    const p = await page(), service = createLogIdentity()
+    await p.add('one')
+    const { base } = (await p.a.session.exportCheckpoint('app'))!
+    await p.a.publishCheckpoint()
+    const right = await p.latest(), picture = JSON.parse(new TextDecoder().decode((await p.a.content.get(right.picture!))!)) as Picture
+    const forged = await p.a.content.put(encodePicture({ ...picture, answers: picture.answers.map(a => ({ ...a, value: [MADE_UP] })) }), { visibility: 'public', mediaType: 'application/json' })
+    expect((await p.host.holdsContent(p.genesis.logId, [contentRootOf(forged)])).held).toHaveLength(1)
+    return { ...p, service, right, forged, base }
+  }
+
+  /** What a new device is shown, at any time, by a service that answers its opening with `lie` of the right answer, and what it reads in the end. */
+  async function shownBy(p: Awaited<ReturnType<typeof page>>, lie: (right: Boot) => Boot | Promise<Boot>) {
+    const shown: PictureSet[] = [], at = new Proxy(p.host as LogServiceApi, { get(target, name) {
+      const value = Reflect.get(target, name, target) as unknown
+      if (typeof value !== 'function') return value
+      return name === 'boot' ? async (...args: Parameters<LogServiceApi['boot']>) => lie(await target.boot(...args)) : (...args: unknown[]) => (value as (...a: unknown[]) => unknown).apply(target, args)
+    } })
+    const app = await p.open(p.reader, { at, onPictures: set => shown.push(set) })
+    await app.caughtUp()
+    return { shown, read: await app.query('notes', { all: false }).catch((error: unknown) => error) }
+  }
+  const beside = (checkpoint: LogCheckpoint, authority?: Partial<LogCheckpoint>) => (right: Boot): Boot => ({ ...right, bestCheckpoints: {
+    ...right.bestCheckpoints, app: { ...right.bestCheckpoints['app']!, ...checkpoint }, ...(authority === undefined ? {} : { authority: { ...right.bestCheckpoints['authority']!, ...authority } }),
+  } })
+
+  /** A step of the log that lets `key` sign its roots, as `key` alone says it. */
+  async function ownStep(p: Awaited<ReturnType<typeof prepared>>, key: Key): Promise<ShownStep> {
+    const head = { log: hexToBytes(p.genesis.logId), domain: 'authority', by: authorId('ml-dsa-65', key.publicKey), at: p.now() }
+    const { entry } = await signVote(key, head, [['say/0', 'signers_ask', { changes: [{ admit: key.id, lists: { roots: 1 } }], step: NO_STEP_SAID }]] as never)
+    const { head: said, seed, parts, seal: { signatures } } = decodeEntry(entry)
+    return { ask: { head: said, key: key.publicKey, parts: [showPart(seed, parts, 0)], seal: { signatures: [signatures[0]!] } }, words: [], kinds: { [key.id]: 'device' } } as never
+  }
+
+  it('shows nobody a picture it made up, not for a moment', async () => {
+    const p = await prepared(), { service, right, forged, base } = p
+    // The right answer shows the right one: what follows is refused for the lie in it
+    expect((await shownBy(p, answer => answer)).shown).toMatchObject([{ pictures: [{ answers: [{ value: ['one'] }] }] }])
+    const own = await saidBy(service, base, { picture: forged }), lies: Record<string, (answer: Boot) => Boot> = {
+      'beside the right votes': beside({ ...right, picture: forged }),
+      'signed with its own key': beside(own),
+      'signed with its own key beside the right votes': beside({ ...right, picture: forged, votes: [...own.votes, ...right.votes] }),
+      'the other way around': beside({ ...right, picture: forged, votes: [...right.votes, ...own.votes] }),
+      'and called itself one who signs': beside(own, { steps: [await ownStep(p, service)] }),
+      'for a page of its own under this name': answer => ({ ...beside(own)(answer), genesis: { ...answer.genesis, creatorPublicKeyHex: service.publicKeyHex } }),
+      'as the picture of another domain': answer => ({ ...answer, bestCheckpoints: { ...answer.bestCheckpoints, app: { ...answer.bestCheckpoints['app']!, domain: 'authority', votes: answer.bestCheckpoints['authority']!.votes, picture: forged } } }),
+    }
+    for (const [name, lie] of Object.entries(lies)) {
+      const { shown, read } = await shownBy(p, lie)
+      expect(shown, name).toEqual([])
+      expect(JSON.stringify(read), name).not.toContain(MADE_UP)
+      // The page opens all the same, from the state that counts
+      if (!name.startsWith('for a page')) expect(read, name).toEqual(['one'])
+    }
+  }, 120_000)
+
+  it('shows an older one with its age, and never beside a newer root or before what the device knows better', async () => {
+    const p = await prepared()
+    let earlier: Boot | undefined
+    await shownBy(p, answer => earlier = answer)
+    await p.add('two')
+    await p.a.publishCheckpoint()
+    const now = await p.latest()
+    expect(now.throughMs).toBeGreaterThan(p.right.throughMs)
+    const { shown: [old], read } = await shownBy(p, () => earlier!)
+    expect(old).toMatchObject({ by: 'page', pictures: [{ throughMs: p.right.throughMs, answers: [{ value: ['one'] }] }] })
+    expect(read).toEqual(['one', 'two'])
+    expect((await shownBy(p, beside({ ...now, picture: p.right.picture! }))).shown).toEqual([])
+
+    // A device that has been here draws from its own, which is newer
+    const { shown: [newer] } = await shownBy(p, answer => answer), kept = JSON.stringify({ pictures: newer!.pictures, unsent: false })
+    const sets = await openPictures({ profileId: 'p', logId: p.genesis.logId, account: 'x', published: old!, store: { get: () => Promise.resolve(kept), put: () => Promise.resolve() } }).sets
+    expect(sets.map(set => [set.by, set.pictures[0]!.throughMs])).toEqual([['device', now.throughMs], ['page', p.right.throughMs]])
+    // And one that has the state takes no word for an older one
+    const there = await p.open(p.reader)
+    await there.caughtUp()
+    await expect(there.session.signedRoot(p.right)).rejects.toThrow('PATH_OLDER')
+  }, 60_000)
+})

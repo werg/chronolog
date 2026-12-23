@@ -1,8 +1,8 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { createLiveView, type LiveViewSnapshot, type LiveViewSnapshotStorage, type ReactiveSession } from './live-view.js'
+import { createLiveView, type ReactiveSession } from './live-view.js'
 import {
   browserProfileDatabases,
-  createIndexedDbSnapshotStorage,
+  profilePictures,
   wipeBrowserProfile,
 } from './browser-profile.js'
 import { BrowserMetadataStore } from './browser-metadata.js'
@@ -74,60 +74,6 @@ afterEach(() => { vi.unstubAllGlobals() })
 const revision = (n: number): LogRevision => ({ digest: `d${n}`, stateRoot: `s${n}`, evidence: `e${n}` })
 const delay = (ms: number) => new Promise(resolve => setTimeout(resolve, ms))
 
-/** A reactive session whose first read resolves when the test says so. */
-function fakeSession(value: () => number) {
-  let gate: Promise<void> = Promise.resolve(), open: () => void = () => {}
-  const session: ReactiveSession<{ revision: LogRevision; n: number; release(): void }> = {
-    async readView() { await gate; const n = value(); return { revision: revision(n), n, release() {} } },
-    onChange: () => () => {},
-    onStatus: (_listener: (status: LogApplicationStatus) => void) => () => {},
-  }
-  return { session, hold() { gate = new Promise(resolve => { open = resolve }) }, release() { open() } }
-}
-
-function slowStorage(initial: Record<string, string>, readMs: number): LiveViewSnapshotStorage & { writes: string[] } {
-  const rows = new Map<string, string>(Object.entries(initial)), writes: string[] = []
-  return {
-    writes,
-    async getItem(key) { await delay(readMs); return rows.get(key) ?? null },
-    async setItem(key, value) { writes.push(value); rows.set(key, value) },
-  }
-}
-
-const persisted = (n: number, value: unknown = n): string => JSON.stringify({ revision: revision(n), value })
-
-describe('createLiveView persisted snapshots', () => {
-  it('paints the stored snapshot, marked stale, before a slower first read, then the fresh one', async () => {
-    const f = fakeSession(() => 2); f.hold()
-    const storage = slowStorage({ k: persisted(1, 'old') }, 5)
-    const live = createLiveView(f.session, view => `v${view.n}`, { persistKey: 'k', storage })
-    const seen: LiveViewSnapshot<string>[] = []
-    live.subscribe(snap => seen.push(snap))
-    await delay(20)
-    expect(seen).toEqual([{ revision: revision(1), value: 'old', stale: true }])
-    f.release()
-    expect((await live.ready()).value).toBe('v2')
-    expect(seen.map(s => s.value)).toEqual(['old', 'v2'])
-    await delay(5)
-    expect(JSON.parse(storage.writes.at(-1)!)).toEqual({ revision: revision(2), value: 'v2' })
-    live.close()
-  })
-
-  it('never emits a stored snapshot that resolves after a fresher derivation', async () => {
-    const f = fakeSession(() => 3)
-    const storage = slowStorage({ k: persisted(1, 'old') }, 30)
-    const live = createLiveView(f.session, view => view.n, { persistKey: 'k', storage })
-    const seen: unknown[] = []
-    live.subscribe(snap => seen.push(snap.value))
-    expect((await live.ready()).value).toBe(3)
-    await delay(50)
-    expect(seen).toEqual([3])
-    expect(live.snapshot).toMatchObject({ value: 3 })
-    expect(live.snapshot?.stale).toBeUndefined()
-    live.close()
-  })
-})
-
 describe('createLiveView on evidence', () => {
   it('rederives when only the evidence changed (a fact turned final at the same state), and not for a repeat of both', async () => {
     let evidence = 'provisional', change: () => void = () => {}, reads = 0
@@ -177,7 +123,7 @@ describe('createLiveView under a steady fact stream', () => {
 })
 
 describe('wipeBrowserProfile', () => {
-  it('deletes keys, journal/CAS and view snapshots of one profile only, with no session open', async () => {
+  it('deletes keys, journal/CAS and pictures of one profile only, with no session open', async () => {
     useFakeIndexedDb()
     for (const name of [...browserProfileDatabases('p1'), ...browserProfileDatabases('p2')]) (await createDatabase(name)).close()
     await wipeBrowserProfile('p1')
@@ -185,12 +131,13 @@ describe('wipeBrowserProfile', () => {
     await wipeBrowserProfile('p1') // idempotent
   })
 
-  it('closes connections still open in this context (device identity store, snapshot store)', async () => {
+  it('closes connections still open in this context (device identity store, picture store)', async () => {
     useFakeIndexedDb()
     const metadata = await BrowserMetadataStore.open('p1')
     await metadata.put('k', Uint8Array.of(1))
-    const snapshots = createIndexedDbSnapshotStorage('p1')
-    await snapshots.setItem('view', 'x')
+    const pictures = profilePictures('p1')
+    await pictures.put('page', 'x')
+    expect(await pictures.get('page')).toBe('x')
     await wipeBrowserProfile('p1')
     expect(await fakeIndexedDb.databases()).toEqual([])
     await expect(metadata.get('k')).rejects.toThrow('BROWSER_METADATA_CLOSED')

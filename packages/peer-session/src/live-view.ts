@@ -1,6 +1,6 @@
 import { MAX_READ_VIEW_QUERY_MANY } from './read-view-limits.js'
-import type { LogApplicationStatus, LogReadView, LogReadViewQuery, LogReadViewQueryResult, LogRevision } from './log-application.js'
-import { createIndexedDbSnapshotStorage, type LiveViewSnapshotStorage } from './browser-profile.js'
+import type { LogApplicationStatus, LogReadView, LogReadViewQuery, LogReadViewQueryResult, LogRevision, ReadTopicSource } from './log-application.js'
+import { askedOf, pictureView, takePictures, type Picture, type PictureQuestion, type PictureSet } from './picture.js'
 
 export interface ReactiveRevision {
   readonly digest: string
@@ -8,10 +8,30 @@ export interface ReactiveRevision {
   /** What the state rests on (`LogRevision.evidence`): a change of it is a new revision, even at the same digest. */
   readonly evidence?: string
 }
-export interface ReactiveStatus { readonly phase: string; readonly database?: string; readonly presentation?: unknown }
+export interface ReactiveStatus { readonly phase: string; readonly database?: string; readonly presentation?: unknown; readonly pendingOperations?: number }
 /** What a live view reads of a change notice (`ApplicationChange`, `LogChange`). */
 export interface ReactiveChange { readonly kind: string; readonly changedTopics?: readonly string[]; readonly changedTables?: readonly string[] }
-export interface LiveViewSnapshot<Value, Revision extends ReactiveRevision = LogRevision> { readonly revision: Revision; readonly value: Value; readonly stale?: boolean }
+export interface LiveViewSnapshot<Value, Revision extends ReactiveRevision = LogRevision> {
+  readonly revision: Revision
+  readonly value: Value
+  /** Drawn from a picture, before the log is open: the live state follows. */
+  readonly stale?: boolean
+  readonly picture?: {
+    /** Whose picture (`PictureSet.by`). */
+    readonly by: string
+    /** Up to when it has everything final: a time of the log. */
+    readonly throughMs: number | null
+    /** For a write somebody makes from it (`LogSubmission.assumes`): refused if one of its topics has moved on. */
+    readonly assumes: readonly { readonly topic: string; readonly lastOpId: string | null }[]
+  }
+}
+/** The pictures a page draws from first (`openPictures`). */
+export interface PagePictures {
+  /** The sets to try, best first. */
+  readonly sets: Promise<readonly PictureSet[]>
+  /** Keep this device's own for the next opening. */
+  keep(own: { readonly pictures: readonly Picture[]; readonly unsent: boolean }): Promise<void>
+}
 export interface LiveView<Value, Revision extends ReactiveRevision = LogRevision, Status extends ReactiveStatus = LogApplicationStatus> { readonly snapshot: LiveViewSnapshot<Value, Revision> | null; readonly status: Status | null; readonly error: unknown; ready(options?: { readonly signal?: AbortSignal; readonly timeoutMs?: number }): Promise<LiveViewSnapshot<Value, Revision>>; refresh(): Promise<LiveViewSnapshot<Value, Revision>>; subscribe(listener: (value: LiveViewSnapshot<Value, Revision>) => void): () => void
   /**
    * Stop rederiving on changes while nobody looks (a hidden panel, a scrolled-away feed): changes
@@ -25,33 +45,14 @@ export interface LiveView<Value, Revision extends ReactiveRevision = LogRevision
 export interface ReactiveReadView<Revision extends ReactiveRevision = ReactiveRevision> { readonly revision: Revision; release(): void | Promise<void> }
 /** A session a live view follows: a page log's `LogApplicationSession` or a client of one. */
 export interface ReactiveSession<View extends ReactiveReadView = LogReadView, Status extends ReactiveStatus = LogApplicationStatus> { readView(options?: { readonly provisional?: boolean }): Promise<View>; onChange(listener: (change: ReactiveChange) => void): () => void; onStatus(listener: (value: Status) => void): () => void }
-export type { LiveViewSnapshotStorage } from './browser-profile.js'
 
-/** Serialized snapshots above this size are not persisted. */
-const MAX_PERSISTED_SNAPSHOT_CHARS = 512 * 1024
-
-function parsePersistedSnapshot<Value, Revision extends ReactiveRevision>(raw: string | null): LiveViewSnapshot<Value, Revision> | null {
-  try {
-    if (!raw) return null
-    const parsed = JSON.parse(raw) as { readonly revision?: Revision; readonly value?: Value }
-    if (!parsed || typeof parsed !== 'object' || !parsed.revision || typeof parsed.revision.digest !== 'string') return null
-    return { revision: parsed.revision, value: parsed.value as Value, stale: true }
-  } catch {
-    return null
-  }
-}
-
-function serializeSnapshot<Value, Revision extends ReactiveRevision>(snap: LiveViewSnapshot<Value, Revision>): string | null {
-  try {
-    const serialized = JSON.stringify({ revision: snap.revision, value: snap.value })
-    return serialized.length <= MAX_PERSISTED_SNAPSHOT_CHARS ? serialized : null
-  } catch { return null /* non-JSON value: not persisted */ }
-}
+/** How long the state rests before this device's own pictures are taken again; not at all while it has unsent writes. */
+const PICTURE_REST_MS = 500
 
 /**
- * Invalidation rederives a coherent captured snapshot. With `persistKey`, the last derived
- * snapshot is stored and painted (marked `stale: true`) before the first real read finishes:
- * the stored read starts at creation and is emitted only if no derivation has landed yet.
+ * Invalidation rederives a coherent captured snapshot. With `pictures`, `derive` first runs on a
+ * picture, and what it gives is delivered with `stale: true` until the live state is read. If the
+ * picture lacks one answer, nothing is delivered early.
  */
 export function createLiveView<Value, View extends ReactiveReadView = LogReadView, Status extends ReactiveStatus = LogApplicationStatus>(
   session: ReactiveSession<View, Status>,
@@ -64,15 +65,12 @@ export function createLiveView<Value, View extends ReactiveReadView = LogReadVie
     readonly watchTopics?: readonly string[]
     /** Optional SQL table filter: skip re-derivation when a forward SQL update only touched unrelated tables. */
     readonly watchTables?: readonly string[]
-    /** Storage key for instant stale-while-revalidate paint before the Worker and WASM boot. */
-    readonly persistKey?: string
     /**
-     * Browser profile whose `chronolog-views:<profileId>` IndexedDB database holds the snapshot
-     * (removed by `wipeBrowserProfile`). Required with `persistKey` unless `storage` is given.
+     * What to draw from before the log is open (`openPictures`), for the view a page shows first.
+     * `derive` must then ask queries and topic states only: a picture knows no events, rights or
+     * list of topics.
      */
-    readonly profileId?: string
-    /** Caller-supplied sync or async snapshot storage; replaces the IndexedDB default. */
-    readonly storage?: LiveViewSnapshotStorage
+    readonly pictures?: PagePictures
     /**
      * Automatically pause re-derivation while the browser document is hidden and perform one
      * coalesced catch-up when it becomes visible again. Defaults to `false`.
@@ -87,24 +85,54 @@ export function createLiveView<Value, View extends ReactiveReadView = LogReadVie
   } = {},
 ): LiveView<Value, View['revision'], Status> {
   type Snapshot = LiveViewSnapshot<Value, View['revision']>
-  const persistKey = options.persistKey
-  let persistStorage: LiveViewSnapshotStorage | undefined
-  if (persistKey !== undefined) {
-    if (options.storage !== undefined) persistStorage = options.storage
-    else if (options.profileId === undefined) throw new Error('LIVE_VIEW_PROFILE_REQUIRED')
-    else if (typeof indexedDB !== 'undefined') persistStorage = createIndexedDbSnapshotStorage(options.profileId)
-  }
+  const pictures = options.pictures
   let snapshot: Snapshot | null = null
-  /** A derivation has landed: a stored snapshot read must never overwrite it. */
-  let derived = false
-  let writes: Promise<void> = Promise.resolve()
-  const persist = (snap: Snapshot): void => {
-    if (persistKey === undefined || persistStorage === undefined) return
-    const serialized = serializeSnapshot(snap)
-    if (serialized === null) return
-    const storage = persistStorage
-    // Chain writes so an older snapshot never lands after a newer one.
-    writes = writes.then(() => storage.setItem(persistKey, serialized)).catch(() => { /* quota: best effort */ })
+  /** The first live derivation has begun: a picture is no longer drawn. */
+  let begun = false
+  let painting: Promise<void> = Promise.resolve()
+  /** What the first live derivation asked: the questions of this device's next opening. */
+  let first: { readonly questions: readonly PictureQuestion[]; readonly without: readonly string[] } | null = null
+  let resting: ReturnType<typeof setTimeout> | undefined
+  let kept: Promise<void> = Promise.resolve()
+  const paint = async (sets: readonly PictureSet[]): Promise<void> => {
+    for (const { by, pictures: list } of sets) {
+      if (begun || closed) return
+      const { view, missed } = pictureView(list)
+      let value: Value
+      try { value = await derive(view as unknown as View) } catch { continue }
+      if (missed() !== null) continue
+      if (closed) return
+      const through = list.map(p => p.throughMs)
+      const delivered: Snapshot = {
+        revision: view.revision, value, stale: true,
+        picture: {
+          by,
+          throughMs: through.includes(null) ? null : Math.min(...through as number[]),
+          assumes: [...new Map(list.flatMap(p => p.answers).map(({ topic, lastOpId }) => [topic, { topic, lastOpId }])).values()],
+        },
+      }
+      snapshot = delivered
+      for (const listener of listeners) notify(() => listener(delivered))
+      return
+    }
+  }
+  /** Take this device's own pictures of the newest state, one after another. */
+  const take = (): void => {
+    kept = kept.then(async () => {
+      if (closed || first === null || pictures === undefined) return
+      const unsent = (status?.pendingOperations ?? 0) > 0
+      const view = await session.readView()
+      try {
+        const own = await takePictures(view as unknown as LogReadView, first.questions, first.without)
+        if (own.gaps.length === 0) await pictures.keep({ pictures: own.pictures, unsent })
+      } finally { await view.release() }
+    }).catch(() => { /* No picture: the next opening waits for the live state */ })
+  }
+  const rest = (): void => {
+    if (pictures === undefined || first === null) return
+    clearTimeout(resting)
+    if ((status?.pendingOperations ?? 0) > 0) take()
+    else resting = setTimeout(take, PICTURE_REST_MS)
   }
   let status: Status | null = null, error: unknown = null, closed = false, dirty = false, running = false, manualPaused = false, hiddenPaused = false, missed = false
   const isPaused = (): boolean => manualPaused || hiddenPaused
@@ -122,8 +150,12 @@ export function createLiveView<Value, View extends ReactiveReadView = LogReadVie
         const generation = refreshGeneration
         let view: View | undefined
         try {
-          view = await session.readView(); const value = await derive(view)
+          view = await session.readView()
+          if (!begun) { begun = true; await painting }
+          const questions = pictures !== undefined && first === null ? askedOf(view as unknown as LogReadView) : null
+          const value = await derive(questions === null ? view : questions.view as unknown as View)
           if (closed) return
+          if (questions !== null) first = questions.asked()
           if (generation !== refreshGeneration) continue
           // Publish every completed derive even when newer facts arrived meanwhile: it is coherent
           // at its own revision, and dropping it would starve first paint under a steady fact
@@ -134,10 +166,10 @@ export function createLiveView<Value, View extends ReactiveReadView = LogReadVie
           const prev = snapshot?.revision, next = view.revision
           const repeat = snapshot !== null && snapshot.stale !== true && prev !== undefined && prev.digest === next.digest &&
             prev.eventsFrom === next.eventsFrom && prev.evidence === next.evidence
-          error = null; derived = true
+          error = null
           if (!repeat) {
             snapshot = { revision: view.revision, value }
-            persist(snapshot)
+            rest()
             const delivered = snapshot
             for (const listener of listeners) notify(() => listener(delivered))
           }
@@ -159,7 +191,7 @@ export function createLiveView<Value, View extends ReactiveReadView = LogReadVie
   const invalidate = (): void => { dirty = true; missed = false; void run() }
   /** A change: rederive now, or when resumed. */
   const changed = (): void => { if (isPaused()) missed = true; else invalidate() }
-  const close = (): void => { if (closed) return; closed = true; stopChange(); stopStatus(); stopVisibility(); options.signal?.removeEventListener('abort', close); for (const waiter of waiters) waiter.reject(new Error('LIVE_VIEW_CLOSED')); waiters.clear(); listeners.clear() }
+  const close = (): void => { if (closed) return; closed = true; clearTimeout(resting); stopChange(); stopStatus(); stopVisibility(); options.signal?.removeEventListener('abort', close); for (const waiter of waiters) waiter.reject(new Error('LIVE_VIEW_CLOSED')); waiters.clear(); listeners.clear() }
   const ready = (input: { readonly signal?: AbortSignal; readonly timeoutMs?: number } = {}): Promise<Snapshot> => {
     if (closed) return Promise.reject(new Error('LIVE_VIEW_CLOSED')); if (input.signal?.aborted) return Promise.reject(input.signal.reason); if (snapshot !== null && snapshot.stale !== true) return Promise.resolve(snapshot)
     const timeoutMs = input.timeoutMs ?? 30_000
@@ -201,20 +233,7 @@ export function createLiveView<Value, View extends ReactiveReadView = LogReadVie
     }
   }
   options.signal?.addEventListener('abort', close, { once: true }); if (options.signal?.aborted) close(); else if (isPaused()) missed = true; else invalidate()
-  if (persistKey !== undefined && persistStorage !== undefined && !closed) {
-    const paint = (raw: string | null): void => {
-      const stale = parsePersistedSnapshot<Value, View['revision']>(raw)
-      if (stale === null || closed || derived || snapshot !== null) return
-      snapshot = stale
-      for (const listener of listeners) notify(() => listener(stale))
-    }
-    try {
-      const pending = persistStorage.getItem(persistKey)
-      // A synchronous store paints before createLiveView returns; an async one as soon as it resolves.
-      if (typeof pending === 'string' || pending === null) paint(pending)
-      else void Promise.resolve(pending).then(paint, () => { /* unreadable: no warm paint */ })
-    } catch { /* unreadable: no warm paint */ }
-  }
+  if (pictures !== undefined && !closed) void pictures.sets.then(sets => { if (!begun) painting = paint(sets) }, () => { /* unreadable: no early paint */ })
   const pause = (): void => { manualPaused = true }
   const resume = (): void => { if (!manualPaused) return; manualPaused = false; if (!isPaused() && missed) invalidate() }
   return { get snapshot() { return snapshot }, get status() { return status }, get error() { return error }, get paused() { return isPaused() }, pause, resume, ready, refresh() { refreshGeneration++; snapshot = null; invalidate(); return ready() }, subscribe(listener) { if (closed) throw new Error('LIVE_VIEW_CLOSED'); listeners.add(listener); if (snapshot !== null) notify(() => listener(snapshot!)); return () => { listeners.delete(listener) } }, close }
@@ -226,8 +245,7 @@ export interface TopicReaderView extends ReactiveReadView {
   readonly authorityRoot: string | null
   readonly bindingsRoot: string
   readonly topics: readonly string[]
-  topicLastOpId(topic: string): string | null
-  topicStateRoot?(topic: string): string | null
+  topicSource(topic: string): Pick<ReadTopicSource, 'stateRoot' | 'lastOpId'> | null
   query<T = unknown>(topic: string, input?: unknown): Promise<T>
   queryMany?(requests: readonly LogReadViewQuery[]): Promise<readonly LogReadViewQueryResult[]>
 }
@@ -247,7 +265,7 @@ export interface TopicQuerySpec<Value = unknown> {
   /** Set false to retry rejected queries on the next derive, even at the same root.
    * Known absence of an optional topic remains cacheable. */
   readonly cacheFallback?: boolean
-  /** When `true`, skip querying if the topic is absent from `view.topics` and return `fallback`. */
+  /** When `true`, return `fallback` without a query while the log has no such topic. */
   readonly optional?: boolean
 }
 
@@ -344,7 +362,6 @@ export function createTopicReader<Snapshot, View extends TopicReaderView = Topic
     }
 
     const current = ++generation
-    const topicSet = new Set(view.topics)
     const values = new Map<string, unknown>()
     const nextKeys = new Map<string, { rev: string; topic: string }>()
     const staged = new Map<string, Cached>()
@@ -356,7 +373,7 @@ export function createTopicReader<Snapshot, View extends TopicReaderView = Topic
       const misses: Array<{ readonly key: string; readonly rev: string; readonly spec: TopicQuerySpec }> = []
       for (const spec of specs) {
         const key = spec.key ?? spec.topic
-        const present = topicSet.has(spec.topic)
+        const source = view.topicSource(spec.topic), present = source !== null
         const revision = `${view.bindingsRoot}\0${view.authorityRoot ?? ''}\0${spec.topic}`
         if (!present && spec.optional === true) {
           const rev = `missing\0${revision}`
@@ -376,11 +393,7 @@ export function createTopicReader<Snapshot, View extends TopicReaderView = Topic
           }
           continue
         }
-        const topicRev = present
-          ? (typeof view.topicStateRoot === 'function'
-            ? (view.topicStateRoot(spec.topic) ?? view.topicLastOpId(spec.topic) ?? '')
-            : (view.topicLastOpId(spec.topic) ?? ''))
-          : 'missing'
+        const topicRev = source === null ? 'missing' : source.stateRoot ?? source.lastOpId ?? ''
         const rev = `${revision}\0${topicRev}`
         nextKeys.set(key, { rev, topic: spec.topic })
         const cached = cache.get(key)

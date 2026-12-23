@@ -312,7 +312,7 @@ describe('a domain its sequencer orders', () => {
     const bundle = (await a.exportCheckpoint('notes'))!
     const { height, head } = a.finality('notes').sequence!
     expect(bundle.header.sequence).toMatchObject({ height, head })
-    const claim = signCheckpointClaim(owner, { logId: genesis.logId, domain: 'notes', throughMs: bundle.header.throughMs, stateRoot: bundle.stateRoot })
+    const claim = signCheckpointClaim(owner, { picture: null, logId: genesis.logId, domain: 'notes', throughMs: bundle.header.throughMs, stateRoot: bundle.stateRoot })
     const checkpoint = { domain: 'notes', throughMs: bundle.header.throughMs, stateRoot: bundle.stateRoot, claim }
     const fresh = open(genesis, createLogIdentity(), clock)
     await fresh.ingestPeerFacts(AUTHORITY_DOMAIN, facts)
@@ -328,7 +328,7 @@ describe('a domain its sequencer orders', () => {
     // A header that states no height for a domain on the lane is no checkpoint of it
     const { sequence: _, ...header } = bundle.header
     const bare = { ...bundle, header, stateRoot: checkpointStateRoot(header) }
-    const bareClaim = signCheckpointClaim(owner, { logId: genesis.logId, domain: 'notes', throughMs: header.throughMs, stateRoot: bare.stateRoot })
+    const bareClaim = signCheckpointClaim(owner, { picture: null, logId: genesis.logId, domain: 'notes', throughMs: header.throughMs, stateRoot: bare.stateRoot })
     const other = open(genesis, createLogIdentity(), clock)
     await other.ingestPeerFacts(AUTHORITY_DOMAIN, facts)
     await other.ingestAnchors(a.anchorStatements(AUTHORITY_DOMAIN))

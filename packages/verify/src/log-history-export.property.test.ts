@@ -74,7 +74,7 @@ beforeAll(async () => {
   await replica.syncWithHost()
   for (const domain of ['feed', 'team', 'authority']) {
     const page = await service.pullAfter(genesis.logId, domain, '', domain !== 'team' ? {} : {
-      reader: signHostRequest({ action: 'pull', logId: genesis.logId, body: { domain }, issuedAtMs: now(), signer: owner }),
+      reader: signHostRequest({ to: service.address, action: 'read', logId: genesis.logId, body: null, issuedAtMs: now(), signer: owner }),
     })
     expect(page.entries).toHaveLength(domain === 'authority' ? 2 : 9)
     expected.set(domain, page.entries.map(e => ({ id: e.factId, ms: e.authorTime })))

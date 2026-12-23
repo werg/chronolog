@@ -1577,9 +1577,10 @@ export async function reconcilePeerSessions(a: LogSession, b: LogSession, option
     const spec = session.peerDomain(domain)
     return spec !== undefined && (domainLabel(spec) === 'public' || session.getGroupKey(domainLabel(spec)) !== null)
   }
+  const shows = (from: LogSession, to: LogSession) => (domain: string) => reads(to)(domain) && (domain !== AUTHORITY_DOMAIN || from.showsRightsTo(to.identity.id))
   const aLower = a.identity.id < b.identity.id
-  const la = new PeerFactLink({ session: a, lane: left, peerMayRead: reads(b), selfReads: reads(a), initiator: aLower, signal, peer: b.identity.id })
-  const lb = new PeerFactLink({ session: b, lane: right, peerMayRead: reads(a), selfReads: reads(b), initiator: !aLower, signal, peer: a.identity.id })
+  const la = new PeerFactLink({ session: a, lane: left, peerMayRead: shows(a, b), selfReads: reads(a), initiator: aLower, signal, peer: b.identity.id })
+  const lb = new PeerFactLink({ session: b, lane: right, peerMayRead: shows(b, a), selfReads: reads(b), initiator: !aLower, signal, peer: a.identity.id })
   la.start()
   lb.start()
   try {

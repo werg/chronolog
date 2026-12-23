@@ -2,7 +2,7 @@
  * The state tree's WebAssembly module (rust/core/tree-wasm): how calls get in and answers out. Two builds share it. `tree.wasm` has everything;
  * `tree-check.wasm` only opens witnesses and reads them, for a reader that keeps no state.
  */
-import { compileWasm, compileWasmSync, HostFaultError, instantiateWasm } from '@chronolog/canonical'
+import { compileWasm, compileWasmSync, HostFaultError, instantiateWasm, unpack, unpackAhead, type PackedBytes } from '@chronolog/canonical'
 import { Bytes, decodePlain, type Path, type Plain } from './value.js'
 
 /** What a state has at a path. Digests are 32 bytes. */
@@ -147,30 +147,21 @@ export class TreeModule<E extends CheckExports = CheckExports> {
   }
 }
 
-function decodeBase64(text: string): Uint8Array<ArrayBuffer> {
-  const fromBase64 = (Uint8Array as { fromBase64?: (s: string) => Uint8Array<ArrayBuffer> }).fromBase64
-  if (typeof fromBase64 === 'function') return fromBase64(text)
-  const binary = globalThis.atob(text)
-  const out = new Uint8Array(binary.length)
-  for (let i = 0; i < binary.length; i++) out[i] = binary.charCodeAt(i)
-  return out
-}
-
 /**
  * One instance for the whole program, compiled from the embedded copy on first use, or before that by `preload` without blocking. When it breaks off, the next
  * use starts another one.
  */
-export function lazily<T extends { readonly lost: boolean }>(name: string, base64: string, make: (module: WebAssembly.Module) => T): { readonly load: () => T; readonly preload: () => Promise<void>; readonly install: (module: WebAssembly.Module) => void } {
+export function lazily<T extends { readonly lost: boolean }>(name: string, wasm: PackedBytes, make: (module: WebAssembly.Module) => T): { readonly load: () => T; readonly preload: () => Promise<void>; readonly install: (module: WebAssembly.Module) => void } {
   let compiled: WebAssembly.Module | undefined
   let loaded: T | undefined
   return {
     load: () => {
-      if (loaded === undefined || loaded.lost) loaded = make(compiled ??= compileWasmSync(decodeBase64(base64), name))
+      if (loaded === undefined || loaded.lost) loaded = make(compiled ??= compileWasmSync(unpack(wasm), name))
       return loaded
     },
     preload: async () => {
       if (compiled !== undefined) return
-      const ready = await compileWasm(decodeBase64(base64), name)
+      const ready = await compileWasm(await unpackAhead(wasm), name)
       loaded ??= make(compiled ??= ready)
     },
     // A runtime that refuses to compile WebAssembly hands over the module it was built with, before the first use

@@ -124,7 +124,7 @@ export { FoldInterruptedError, ProgramRejectedError, type FoldInterruption, type
 export { LogAuthorityView, type AuthorityAt } from './log-authority-view.js'
 export { LogSessionStore } from './log-session-store.js'
 export { deriveRecoveryKeyring, recoveryMatchCode, RECOVERY_KEYRING_INFO, type RecoveryGuardianSpec } from './log-recovery.js'
-export { LogApplicationSession, DEFAULT_CHECKPOINT_EVERY, DEFAULT_RECOVERY_DELAY_MS, type LogGuardians, type LogGuardiansSetup, type LogRecoveryRequest, type LogApplicationStatus, type LogHistoryCommand, type LogHistoryPage, type LogSimulation, type LogContent, type LogContentGetOptions, type LogInvitation, type LogJoin, type LogMember, type KeyringEnrollment, type LogOperation, type LogSubmission, type OpenLogApplicationOptions } from './log-application.js'
+export { LogApplicationSession, DEFAULT_CHECKPOINT_EVERY, DEFAULT_RECOVERY_DELAY_MS, type LogGuardians, type LogGuardiansSetup, type LogRecoveryRequest, type LogApplicationStatus, type LogHistoryCommand, type LogHistoryPage, type LogSimulation, type LogContent, type LogContentGetOptions, type LogInvitation, type LogMember, type KeyringEnrollment, type LogOperation, type LogSubmission, type OpenLogApplicationOptions } from './log-application.js'
 export {
   // Grants: what a principal holds where (docs/AUTHORITY_MODEL.md)
   capable,
@@ -182,7 +182,7 @@ export interface LogServiceHost extends LogServiceApi {
 }
 
 const OPEN_LOG_SERVICE_HOST_OPTIONS = optionKeys<Parameters<typeof openLogServiceHost>[0]>()([
-  'identity', 'store', 'now', 'suspendedAccount', 'batchWindowMs', 'prefetch', 'autoVote', 'sharedContent', 'authorityCache',
+  'identity', 'store', 'now', 'origins', 'suspendedAccount', 'batchWindowMs', 'prefetch', 'autoVote', 'sharedContent', 'authorityCache',
 ])
 
 /**
@@ -194,6 +194,8 @@ export function openLogServiceHost(options: {
   readonly identity: LogPrincipalIdentity
   readonly store: BytesStore
   readonly now?: () => number
+  /** The web origins this service is reached at (see `LogService`'s `origins`): without them it takes no signed request over a network. */
+  readonly origins?: LogServiceOptions['origins']
   /** Accounts the service no longer serves on a log (see `LogService`'s `suspendedAccount`). */
   readonly suspendedAccount?: (logId: string, accountId: string) => boolean
   /** Storage batch window; does not change what is stored or its order. */
@@ -212,6 +214,7 @@ export function openLogServiceHost(options: {
     identity: options.identity,
     store: options.store,
     ...(options.now ? { now: options.now } : {}),
+    ...(options.origins !== undefined ? { origins: options.origins } : {}),
     ...(options.batchWindowMs !== undefined ? { batchWindowMs: options.batchWindowMs } : {}),
     ...(options.suspendedAccount ? { suspendedAccount: options.suspendedAccount } : {}),
     ...(options.prefetch ? { prefetch: options.prefetch } : {}),
@@ -228,7 +231,7 @@ export function openLogServiceHost(options: {
   // In process, the service's own stream (a host serving sockets pushes from `service.signalListener`)
   const watchSignals: LogServiceHost['watchSignals'] = (request, onSignals, signal) => service.watchSignals(request, onSignals, signal)
   const relaySignalFrame: LogServiceHost['relaySignalFrame'] = (logId, frame, to = null) => service.relaySignalFrame(logId, frame, to)
-  return Object.assign(api, { service, call, relaySignalFrame, watchSignals })
+  return Object.assign(api, { address: service.address, service, call, relaySignalFrame, watchSignals })
 }
 
 // ---------------------------------------------------------------------------
@@ -1301,7 +1304,7 @@ export function connectLogService(
     }
     return response
   }
-  const baseClient = { ...methods, fetchBlob }
+  const baseClient = { ...methods, address: new URL(base, globalThis.location?.href).origin, fetchBlob }
   const Socket = options?.signals === false ? undefined : (options?.signals ?? (globalThis as { WebSocket?: new (url: string, protocols?: string | string[]) => WebSocket }).WebSocket)
   if (Socket === undefined || !/^https?:/u.test(base)) return baseClient as unknown as LogServiceApi
   // The open signal streams. One the service answered (its first batch) carries this connection's

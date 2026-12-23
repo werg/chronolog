@@ -10,6 +10,7 @@ import { genesisSigners } from './authority-signers.js'
 import { anchorBinding, assertGenesisRecords, domainRecordOf } from './domain-records.js'
 import { PAGE, SIGNED_IN, STANDARD_AUTHORITY_RULES_REF, STANDARD_ROLES_REF } from '@chronolog/authority'
 import { assertCreatorKey, assertForkBaseBeforeGenesis, forkBaseThroughMs, type GroupEpochSpec } from './log-session-genesis.js'
+import { contentRootOf } from './content-bytes.js'
 import type { LogServiceApi, ExportedViewBody } from './log-service-runtime.js'
 import { genesisBytes, readGenesis } from './genesis-parts.js'
 
@@ -160,7 +161,7 @@ async function rotate(
     readonly removedPrincipalHex?: string
     readonly authorTimeMs?: number
   },
-): Promise<{ readonly authorityTimeMs: number; readonly minWriteEpoch: number }> {
+): Promise<{ readonly authorityTimeMs: number }> {
   const { next } = params
   const lockboxes = params.newLockboxes.filter(lb => lb.group === next.group && lb.epoch === next.epoch)
   if (lockboxes.length === 0 || lockboxes.length !== params.newLockboxes.length) {
@@ -179,8 +180,7 @@ async function rotate(
     assertions,
   })
   const res = await settleAuthorityFact(service, logId, fact, lockboxes)
-  const epochs = await service.getGroupEpochInfo(logId, next.group)
-  return { authorityTimeMs: res.entry.authorTime, minWriteEpoch: epochs.minWriteEpoch }
+  return { authorityTimeMs: res.entry.authorTime }
 }
 
 /** Start a group's next epoch with a signed `group_epoch` fact (needs `admit`), storing its lockboxes with it. */
@@ -194,7 +194,7 @@ export async function rotateGroupEpoch(
     readonly newLockboxes: readonly GroupLockbox[]
     readonly authorTimeMs?: number
   },
-): Promise<{ readonly authorityTimeMs: number; readonly minWriteEpoch: number }> {
+): Promise<{ readonly authorityTimeMs: number }> {
   return rotate(service, logId, {
     signer: params.rotator,
     next: params.next,
@@ -217,7 +217,7 @@ export async function removeDeviceAndRotateGroup(
     readonly newLockboxes: readonly GroupLockbox[]
     readonly authorTimeMs?: number
   },
-): Promise<{ readonly authorityTimeMs: number; readonly minWriteEpoch: number }> {
+): Promise<{ readonly authorityTimeMs: number }> {
   return rotate(service, logId, {
     signer: params.remover,
     next: params.next,
@@ -319,8 +319,8 @@ export async function publishExportedView(
   options: { readonly nowMs?: () => number } = {},
 ): Promise<PublishedExportView> {
   const now = async () => options.nowMs?.() ?? (await service.info()).nowMs
-  const draft = await service.draftExportedView(logId, signHostRequest({ logId, action: 'publish_export', body, signer: creator, issuedAtMs: await now() }))
+  const draft = await service.draftExportedView(logId, signHostRequest({ logId, to: service.address, action: 'publish_export', body, signer: creator, issuedAtMs: await now() }))
   const cutTimeMs = await now()
   const cut = signExportedViewCut(creator, { logId, domain: body.domain, viewName: body.viewName, cutTimeMs, viewRoot: draft.viewRoot })
-  return service.publishExportedView(logId, signHostRequest({ logId, action: 'publish_export', body: { ...body, cut }, signer: creator, issuedAtMs: await now() }))
+  return service.publishExportedView(logId, signHostRequest({ logId, to: service.address, action: 'publish_export', body: { ...body, cut }, signer: creator, issuedAtMs: await now() }))
 }

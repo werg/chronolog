@@ -172,7 +172,7 @@ export async function importExportedView(session: LogSessionForeignAccess, param
   const cut = delegation?.cut ?? (await params.sourceHost.readExportedView(sourceLogId, viewName, { ...(params.cutTimeMs !== undefined ? { cutTimeMs: params.cutTimeMs } : {}), limit: 0 }))
   let sourceGenesis: DomainLogGenesis | undefined
   if (!relay) {
-    sourceGenesis = await params.sourceHost.genesisOf(sourceLogId)
+    sourceGenesis = cut.genesis
     if (!isGenesisOf(sourceGenesis, sourceLogId)) throw new Error('FOREIGN_SOURCE_GENESIS_MISMATCH')
   }
   const signed = briefCut(cut.cut, importSigners(registers ?? { imports: new Map() }, { alias: params.alias, sourceLogId, viewName }, sourceGenesis)!)

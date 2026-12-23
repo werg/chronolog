@@ -47,11 +47,14 @@ const statementPages: [Op, boolean][] = [[{ kind: 'lag' }, true], [{ kind: 'expo
 const group = 'd'.repeat(64)
 const canon = (v: unknown) => bytesToHex(encodeKernelCbor(v))
 
+/** Where each service of a run is reached: what the requests are made out to. */
+const HERE = 'http://service.test'
+
 function swappable(initial: LogService): { api: LogServiceApi; use(service: LogService): void } {
   let current = initial
-  const api = Object.fromEntries(
+  const api = { address: HERE, ...Object.fromEntries(
     LOG_SERVICE_METHODS.map(m => [m, (...args: unknown[]) => (current[m] as (...a: unknown[]) => unknown).apply(current, args)]),
-  ) as unknown as LogServiceApi
+  ) } as unknown as LogServiceApi
   return { api, use: service => { current = service } }
 }
 
@@ -66,7 +69,7 @@ async function served(service: LogService, genesis: DomainLogGenesis, reader: Lo
     for (;;) {
       const page = await service.pullAfter(genesis.logId, domain, cursor, {
         limit: 2, anchorsAfter,
-        ...(privateDomain ? { reader: signHostRequest({ action: 'pull', logId: genesis.logId, body: { domain }, issuedAtMs: now(), signer: reader }) } : {}),
+        ...(privateDomain ? { reader: signHostRequest({ to: service.address, action: 'read', logId: genesis.logId, body: null, issuedAtMs: now(), signer: reader }) } : {}),
       })
       expect(page.entries.length).toBeLessThanOrEqual(2)
       entries.push(...page.entries)
@@ -89,7 +92,7 @@ describe('restoring a log from a replica (Layer 3)', () => {
         const serviceKey = createLogIdentity()
         const owner = createLogIdentity()
         const member = createLogIdentity()
-        const original = new LogService({ identity: serviceKey, store: new MemoryBytesStore(), now })
+        const original = new LogService({ origins: [HERE], identity: serviceKey, store: new MemoryBytesStore(), now })
         const host = swappable(original)
         const keys = [generateEpochKey()]
         const genesis = await createLog(original, {
@@ -141,7 +144,7 @@ describe('restoring a log from a replica (Layer 3)', () => {
         expect(replica.canRestoreHost).toBe(true)
 
         // The service loses the log; the replica (reopened from its store) gives it back
-        const restored = new LogService({ identity: serviceKey, store: new MemoryBytesStore(), now })
+        const restored = new LogService({ origins: [HERE], identity: serviceKey, store: new MemoryBytesStore(), now })
         host.use(restored)
         const device = await open(owner, replicaStore)
         expect((await device.restoreHost()).restored).toBe(true)

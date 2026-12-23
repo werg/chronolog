@@ -1,6 +1,6 @@
 # Browser record storage
 
-A browser device keeps two IndexedDB databases per device name (the profile id): a small identity store and a record store. Persisted live-view snapshots live in a third. All Chronolog state (signed operations, encrypted envelopes, admission evidence, retention receipts, key-group keys, the materialized cache, and every CAS node including `chronolog-db` SQLite pages) lives in the record store. Several tabs of the same profile open the same databases at the same time without an exclusive storage lock.
+A browser device keeps two IndexedDB databases per device name (the profile id): a small identity store and a record store. The pictures a page draws from first live in a third. All Chronolog state (signed operations, encrypted envelopes, admission evidence, retention receipts, key-group keys, the materialized cache, and every CAS node including `chronolog-db` SQLite pages) lives in the record store. Several tabs of the same profile open the same databases at the same time without an exclusive storage lock.
 
 ## Databases
 
@@ -8,7 +8,7 @@ A browser device keeps two IndexedDB databases per device name (the profile id):
 | --- | --- | --- |
 | `chronolog-metadata:<name>` | ML-DSA-65 signer identity, one ML-KEM-768 wrap key, device binding, retirement marker | `openBrowserDevice({ name })` |
 | `chronolog-data:<name>` | `IndexedDbBytesStore`: values, an atomic delta changelog, and per-tab changelog cursors | First durable access (`device.openStorage()`) |
-| `chronolog-views:<name>` | Persisted `createLiveView` snapshots | `createLiveView({ persistKey, profileId })` |
+| `chronolog-views:<name>` | Per log and account, answers to the queries the page asked first ([Pictures](ARCHITECTURE.md#pictures)) | `openPictures({ profileId, logId, account })` |
 
 `wipeBrowserProfile(name)` deletes all three, with or without a session open. Open Chronolog connections close themselves on the deletion.
 

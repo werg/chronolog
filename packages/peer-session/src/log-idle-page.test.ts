@@ -72,7 +72,7 @@ function meteredHost(service: LogService, watchers: Watchers, calls: Map<string,
       sockets.open -= 1
     }
   }
-  return methods as unknown as LogServiceApi
+  return { ...methods, address: service.address } as unknown as LogServiceApi
 }
 
 describe('an idle page', () => {

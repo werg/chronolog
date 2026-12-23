@@ -30,6 +30,7 @@ import {
   type LogPrincipalIdentity,
   type LogServiceApi,
 } from '@chronolog/peer-session'
+import { keptLockbox } from '@chronolog/peer-session/testing'
 
 const GROUP = 'd'.repeat(64)
 const MEMBERS = 3
@@ -187,11 +188,11 @@ describe('concurrent key delivery (Layer 3)', () => {
           }
         }
         for (const lb of first.values()) {
-          const kept = await host.fetchLockbox(genesis.logId, lb.group, lb.epoch, lb.recipientHex)
+          const kept = await keptLockbox(host, genesis.logId, lb.group, lb.epoch, lb.recipientHex, owner)
           expect(kept).toEqual(lb)
         }
         for (const lb of answeredPresent) {
-          const kept = await host.fetchLockbox(genesis.logId, lb.group, lb.epoch, lb.recipientHex)
+          const kept = await keptLockbox(host, genesis.logId, lb.group, lb.epoch, lb.recipientHex, owner)
           expect(kept).not.toBeNull()
           if (first.has(slotOf(lb))) expect(kept).toEqual(first.get(slotOf(lb)))
         }
@@ -201,11 +202,11 @@ describe('concurrent key delivery (Layer 3)', () => {
         const holders = [...[...admitted].filter(m => !removed.has(m)).map(m => members[m]!), ...(enrolled ? [keyring] : []), admin]
         for (const holder of holders) {
           for (let epoch = 1; epoch <= epochs; epoch++) {
-            expect(await host.fetchLockbox(genesis.logId, GROUP, epoch, holder.id)).not.toBeNull()
+            expect(await keptLockbox(host, genesis.logId, GROUP, epoch, holder.id, owner)).not.toBeNull()
           }
         }
         for (const m of removed) {
-          expect(await host.fetchLockbox(genesis.logId, GROUP, epochs, members[m]!.id)).toBeNull()
+          expect(await keptLockbox(host, genesis.logId, GROUP, epochs, members[m]!.id, owner)).toBeNull()
         }
         // A member device opens with them
         const reader = [...admitted].find(m => !removed.has(m))

@@ -3,18 +3,12 @@
  * (docs/SOVEREIGN_DOMAINS.md §3): its bytes, and its jet. What goes in and out is in
  * `vote-decision.ts`, byte for byte as `rust/finality-verifiers` reads and writes it.
  */
+import { fromBase64 } from '@chronolog/canonical'
 import { ANCHOR_QUORUM_PROGRAM_REF } from './finality-programs.generated.js'
 import { verifierJet, type VerifierJet, type VerifierProgram } from './finality-runtime.js'
 import { decodeVoteState, encodeVoteContext, encodeVoteEvidence, encodeVoteState, VoteChains, voteJetCall, type VoteContext, type VoteEvidence } from './vote-decision.js'
 
 export { ANCHOR_QUORUM_PROGRAM_REF }
-
-export function fromBase64(text: string): Uint8Array {
-  const binary = atob(text)
-  const out = new Uint8Array(binary.length)
-  for (let i = 0; i < binary.length; i++) out[i] = binary.charCodeAt(i)
-  return out
-}
 
 export type AnchorQuorumProgram = VerifierProgram<VoteChains, VoteEvidence, VoteContext>
 

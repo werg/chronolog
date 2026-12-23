@@ -2,6 +2,7 @@
 import { decodeCasNode, encodeCasNode, hashCasNode } from '@chronolog/records'
 import { authorId, hexToBytes, NO_STEP, type StepName } from '@chronolog/canonical'
 import { type EntryPart, TopicPage, voteParts, type DomainRows } from '@chronolog/kernel'
+import { type BlobReference, contentRootOf } from './content-bytes.js'
 import { authorityRoot } from './authority-roots.js'
 import { AuthorityRegisters, signHostRequest, type AuthorityRegistersRecord } from './datalog-authority.js'
 import { DomainTree, type StateKey, type StateNode } from './domain-tree.js'
@@ -37,11 +38,11 @@ export async function lyingAbout<B extends Bundle>(bundle: B, topic: string, val
 }
 
 /** The checkpoint of `base` by whoever has `key`, whether they are asked to sign roots or tell the truth, or neither. */
-export async function saidBy(key: { readonly publicKey: Uint8Array; readonly signingSeed: Uint8Array }, base: LogCheckpointBase, { under = NO_STEP, atMs = base.cut.throughMs + 1 }: { readonly under?: StepName; readonly atMs?: number } = {}): Promise<LogCheckpoint> {
+export async function saidBy(key: { readonly publicKey: Uint8Array; readonly signingSeed: Uint8Array }, base: LogCheckpointBase, { under = NO_STEP, atMs = base.cut.throughMs + 1, picture }: { readonly under?: StepName; readonly atMs?: number; readonly picture?: BlobReference } = {}): Promise<LogCheckpoint> {
   const { domain, throughMs, before, cut, stateRoot } = base
-  const parts: EntryPart[] = [['after', null], ...voteParts({ under, root: { through: cut.throughMs, authority: cut.authorityMs, root: hexToBytes(stateRoot) } })]
+  const parts: EntryPart[] = [['after', null], ...voteParts({ under, root: { through: cut.throughMs, authority: cut.authorityMs, root: hexToBytes(stateRoot), ...(picture === undefined ? {} : { picture: hexToBytes(contentRootOf(picture)) }) } })]
   const { entry } = await signVote(key, { log: hexToBytes(base.logId), domain: votesDomain(domain), by: authorId('ml-dsa-65', key.publicKey), at: atMs }, parts)
-  return { domain, throughMs, before, votes: [showRoot({ entry, sealing: null, key: key.publicKey })] }
+  return { domain, throughMs, before, votes: [showRoot({ entry, sealing: null, key: key.publicKey })], ...(picture === undefined ? {} : { picture }) }
 }
 
 /** `bundle` of the authority with other registers, and the root they come to. */
@@ -51,5 +52,5 @@ export function otherAuthority(bundle: LogCheckpointBundle, change: Partial<Auth
 }
 
 /** Give `said` (`saidBy`) to the service, as the device of `key` would. */
-export const offerSaid = (host: Pick<LogServiceApi, 'publishCheckpoint'>, base: LogCheckpointBase, said: LogCheckpoint, key: { readonly publicKey: Uint8Array; readonly signingSeed: Uint8Array }, nowMs: number): Promise<BootCheckpoint | null> =>
-  host.publishCheckpoint(base.logId, signHostRequest({ action: 'publish_checkpoint', logId: base.logId, body: { ...said, state: base.state?.hash ?? null }, issuedAtMs: nowMs, signer: key }))
+export const offerSaid = (host: Pick<LogServiceApi, 'publishCheckpoint' | 'address'>, base: LogCheckpointBase, said: LogCheckpoint, key: { readonly publicKey: Uint8Array; readonly signingSeed: Uint8Array }, nowMs: number): Promise<BootCheckpoint | null> =>
+  host.publishCheckpoint(base.logId, signHostRequest({ action: 'publish_checkpoint', to: host.address, logId: base.logId, body: { ...said, state: base.state?.hash ?? null }, issuedAtMs: nowMs, signer: key }))

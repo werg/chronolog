@@ -102,9 +102,11 @@ describe('input to a guest-made fork survives admission and reopen', () => {
     expect(await final(fork)).toMatchObject({ outcome: 'accepted' })
     // What an admitted device writes by itself (its secret) is out, so nothing else sends the input along
     await tabB.caughtUp()
+    // A sync may be running still, and would take the write along
+    tabB.session.setOnline(false)
     const beta = await write(tabB, 'deliver', { pid: 'bob-fork', kind: 'stdin', data: BETA })
     const opId = (await beta.inspect()).opId
-    const atHost = async () => (await host.pullAfter(genesis.logId, 'os', '', { anchorsAfter: '' })).entries.some(entry => entry.factId === opId)
+    const atHost = async () => (await host.pullAfter(genesis.logId, 'os', '', { votesAfter: '' })).entries.some(entry => entry.factId === opId)
     expect(await atHost()).toBe(false)
     // The tab reloads: its session is abandoned, neither synced nor closed
     const reloaded = await open(genesis, page.bob, host, page.bobStore)

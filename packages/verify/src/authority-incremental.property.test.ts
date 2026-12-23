@@ -128,17 +128,22 @@ describe('page-log authority: incremental evaluation', () => {
     )
   })
 
-  it('charges the rules nothing for one more member who holds what others hold, whatever the membership', () => {
-    const admissionFuel = (members: number): number => {
+  it('charges the rules nothing for one more member who holds what others hold, or one change of the rules, whatever the membership', () => {
+    /** What a key admitted by name costs, and what a role given to a set of people does. */
+    const fuel = (members: number): readonly number[] => {
       const log = authorityLog(`fuel:${members}`)
       for (let i = 0; i < members; i += 25) {
         const batch = Array.from({ length: Math.min(25, members - i) }, (_, k) => admitAs(deviceHex(`fuel:${members}:${i + k}`), 'writer')).flat()
         expect(log.submit(batch).ok).toBe(true)
       }
-      const res = log.submit(admitAs(deviceHex(`fuel:${members}:new`), 'writer'))
-      expect(res.ok).toBe(true)
-      return res.ok ? res.evaluation.totalFuel : -1
+      return [log.submit(admitAs(deviceHex(`fuel:${members}:new`), 'writer')), log.submit([{ relation: 'grant', subject: 'grp:crew', role: 'writer', target: 'page' }])]
+        .map(res => { expect(res.ok).toBe(true); return res.ok ? res.evaluation.totalFuel : -1 })
     }
-    for (const members of [10, 200]) expect(admissionFuel(members), `${members} members`).toBe(0)
+    const small = fuel(10)
+    // Somebody's own role is read where it stands: only a role given to a set of people is a row of the rules
+    expect(small[0]).toBe(0)
+    expect(small[1]).toBeGreaterThan(0)
+    expect(fuel(60)).toEqual(small)
+    expect(fuel(200)).toEqual(small)
   })
 })

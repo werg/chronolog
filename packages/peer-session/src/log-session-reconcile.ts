@@ -1,5 +1,5 @@
 import { NegentropyReconciler, type NegentropyMessage } from '@chronolog/kernel'
-import type { HostRequestAction, SignedHostRequest } from './datalog-authority.js'
+import type { SignedHostRequest } from './datalog-authority.js'
 import type { StoredLogEntry } from './log-session-types.js'
 import type { LogSession } from './log-session.js'
 import { PULL_PAGE_ENTRIES } from './log-session-wire-limits.js'
@@ -12,17 +12,17 @@ export interface LogSessionReconcileAccess {
   readonly host: LogSession['host']
   withHostClock<T>(call: () => Promise<T>): Promise<T>
   readonly logId: LogSession['logId']
-  request<B>(action: HostRequestAction, logId: string, body: B): SignedHostRequest<B>
+  readRequest(): SignedHostRequest<null>
   ingestEntries(domain: string, entries: readonly StoredLogEntry[]): Promise<{ added: number; locked: boolean }>
   rebuildDomainEngine(domain: string): Promise<void>
 }
 
 /** Those of the entries of `domain` with these names that the service has. */
-export async function entriesNamed(session: Pick<LogSessionReconcileAccess, 'host' | 'withHostClock' | 'logId' | 'request'>, domain: string, wanted: readonly string[]): Promise<StoredLogEntry[]> {
+export async function entriesNamed(session: Pick<LogSessionReconcileAccess, 'host' | 'withHostClock' | 'logId' | 'readRequest'>, domain: string, wanted: readonly string[]): Promise<StoredLogEntry[]> {
   const out: StoredLogEntry[] = []
   for (let names = wanted; names.length > 0;) {
     const asked = names.slice(0, PULL_PAGE_ENTRIES)
-    const given = await session.withHostClock(() => session.host!.entriesNamed(session.logId, domain, asked, { reader: session.request('pull', session.logId, { domain }) }))
+    const given = await session.withHostClock(() => session.host!.entriesNamed(session.logId, domain, asked, { reader: session.readRequest() }))
     out.push(...given)
     // What a full answer left out is asked for again. After one with nothing new the rest isn't there
     const had = new Set(given.map(e => e.factId)), rest = names.filter(name => !had.has(name))
@@ -46,7 +46,7 @@ export async function reconcileWithHost(session: LogSessionReconcileAccess,
     rounds += 1
     const sent = msg
     const hostRes = await session.withHostClock(() => session.host!.reconcileUnsequenced(session.logId, domain, sent, {
-      reader: session.request('pull', session.logId, { domain }),
+      reader: session.readRequest(),
     }))
     for (const id of hostRes.haveIds) needFromHost.add(id)
     for (const id of hostRes.needIds) hostNeeds.add(id)

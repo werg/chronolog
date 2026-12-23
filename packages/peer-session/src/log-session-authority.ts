@@ -1,8 +1,9 @@
 import type { LogCheckpoint, PullAfterResponse, StoredLogEntry, TransferredCasNode } from './log-session-types.js'
-import { bytesToHex, type PrincipalId } from '@chronolog/canonical'
+import type { PrincipalId } from '@chronolog/canonical'
 import type { DomainFoldEngine, SignedFact } from '@chronolog/kernel'
-import { factsNamedIn, AUTHORITY_DOMAIN, createAuthorityFact, signHostRequest, type JoinAttestation, type AuthorityAssertion } from './datalog-authority.js'
+import { factsNamedIn, AUTHORITY_DOMAIN, type SignedHostRequest } from './datalog-authority.js'
 import type { LogAuthorityView } from './log-authority-view.js'
+import type { LogEntrance, LogJoin } from './log-entrance.js'
 import type { GroupLockbox } from './log-session-identity.js'
 import type { DomainRecord, DomainLogGenesis, BootResponse, SettledCommandRecord } from './log-session-types.js'
 import { domainLabel } from './domain-records.js'
@@ -23,6 +24,7 @@ export interface LogSessionAuthorityAccess {
   readonly serviceCursors: Map<string, string>
   readonly host: LogSession['host']
   ensureAuthorityView(genesis: DomainLogGenesis): LogAuthorityView
+  takeGenesis(genesis: DomainLogGenesis): void
   logGenesis(): Promise<DomainLogGenesis>
   readonly logId: LogSession['logId']
   readonly authorityView: LogAuthorityView | null
@@ -45,8 +47,10 @@ export interface LogSessionAuthorityAccess {
   takeCheckpointContent(nodes: readonly TransferredCasNode[]): Promise<void>
   skewMs: number
   openLockbox(lb: GroupLockbox, group: string, epoch: number): Promise<Uint8Array>
-  /** New secrets for the seat of whoever joins; their digests (`SeatSecrets.make`). */
-  readonly makeSeatSecret: () => { readonly changingHex: string; readonly lastingHex: string | null }
+  readRequest(): SignedHostRequest<null>
+  boxesListed(boxes: readonly GroupLockbox[]): void
+  readonly entrance: LogEntrance
+  readonly seatSecrets: LogSession['seatSecrets']
   pullAuthority(reply?: { readonly from: ServiceCursor; readonly page: PullAfterResponse }): Promise<number>
   /**
    * Domains whose bindings wait for the boot answer's checkpoint (`bootFromHost`): an authority pull
@@ -114,6 +118,8 @@ export async function bootFromHost(session: LogSessionAuthorityAccess, options?:
   readonly authenticated?: boolean
   /** `false`: replay from the genesis; the boot answer offers no checkpoints. */
   readonly checkpoints?: boolean
+  /** Bring the pictures beside the checkpoints along (`BootRequest.pictures`). */
+  readonly pictures?: boolean
   /**
    * Optional hook invoked right after `boot()` answers (before `pullAuthority`) so the caller can
    * fetch and install an offered `authority` checkpoint (`response.bestCheckpoints.authority`).
@@ -138,11 +144,12 @@ export async function bootFromHost(session: LogSessionAuthorityAccess, options?:
   for (const [d, cursor] of session.serviceCursors) cursors[d] = cursor
 
   const bootOnce = (): Promise<BootResponse> => {
-    const reader = wantAuth ? signHostRequest({ action: 'boot', logId: session.logId, body: null, issuedAtMs: session.hostNow(), signer: session.identity }) : undefined
+    const reader = wantAuth ? session.readRequest() : undefined
     return session.host!.boot({
       logId: session.logId,
       ...(reader !== undefined ? { reader } : {}),
       ...(options?.checkpoints === false ? { checkpoints: false } : {}),
+      ...(options?.pictures === true ? { pictures: true } : {}),
       cursors,
     })
   }
@@ -198,6 +205,7 @@ export async function bootFromHost(session: LogSessionAuthorityAccess, options?:
     for (const lb of response.lockboxes) {
       try { await session.openLockbox(lb, lb.group, lb.epoch); unwrappedLockboxCount++ } catch { /* not our lockbox */ }
     }
+    if (wantAuth) session.boxesListed(response.lockboxes)
     let installing: Promise<void> | undefined
     try {
       installing = (await options?.beforeCatchUp?.(response))?.installing
@@ -226,78 +234,14 @@ export async function bootFromHost(session: LogSessionAuthorityAccess, options?:
     await statements
     return { response, unwrappedLockboxCount }
 }
-export async function selfAdmit(session: LogSessionAuthorityAccess, params: (
-  | {
-      readonly accountId: string
-      readonly attestation: {
-        readonly issuerHex: string
-        readonly issuedAtMs: number
-        readonly expiresAtMs: number
-        readonly signatureHex: string
-      }
-    }
-  /**
-   * Join with an invitation: the invite key's signature over this log, the invite and this device.
-   * An invite bound to an account also needs that account's attested join, sent in the same fact.
-   */
-  | {
-      readonly invite: { readonly inviteId: string; readonly signatureHex: string }
-      readonly accountId?: string
-      readonly attestation?: JoinAttestation
-    }
-  /** Join an open page (one that grants `@anyone` read): the device makes its key known. */
-  | { readonly open: true }
-) & {
-  readonly lockboxes?: readonly GroupLockbox[]
-  /** The name the device's person confirmed (`validDisplayName`): it rides with the join (`display_name`). */
-  readonly displayName?: string
-}): Promise<{
-  readonly ok: boolean
-  readonly unwrappedLockboxCount: number
-  readonly reason?: string
-}> {
-  if (!session.host) throw new Error('SESSION_NO_HOST')
-  const joinFact = createAuthorityFact({
-    logId: session.logId,
-    author: session.identity,
-    authorTimeMs: session.authorNow(AUTHORITY_DOMAIN),
-    assertions: (() => {
-      const join = (accountId: string, attestation: JoinAttestation): AuthorityAssertion => ({
-        relation: 'join',
-        accountId,
-        issuerHex: attestation.issuerHex,
-        issuedAtMs: attestation.issuedAtMs,
-        expiresAtMs: attestation.expiresAtMs,
-        signatureHex: attestation.signatureHex,
-        ...(attestation.groups !== undefined && attestation.groups.length > 0 ? { groups: attestation.groups } : {}),
-        ...(attestation.inviteId !== undefined ? { inviteId: attestation.inviteId } : {}),
-      })
-      // The join carries this device's wrap key: an admitter's next sync (or an approval) seals it
-      // the group keys without waiting for this device to come back and publish it
-      // then a secret for its seat, which counts where its person has none yet, so that they can show
-      // rights without a name from their first minute, and, last, the name its person confirmed, so the others know it by name from its first fact
-      const tail: AuthorityAssertion[] = [
-        { relation: 'wrap_key', wrapKeyHex: bytesToHex(session.identity.wrapPublicKey) },
-        { relation: 'seat_secret', ...session.makeSeatSecret() },
-        ...(params.displayName !== undefined ? [{ relation: 'display_name' as const, displayName: params.displayName }] : []),
-      ]
-      if ('invite' in params) {
-        const redeem: AuthorityAssertion = { relation: 'redeem', inviteId: params.invite.inviteId, signatureHex: params.invite.signatureHex }
-        return params.accountId !== undefined && params.attestation !== undefined ? [join(params.accountId, params.attestation), redeem, ...tail] : [redeem, ...tail]
-      }
-      if ('open' in params) return [{ relation: 'open_join' }, ...tail]
-      return [join(params.accountId, params.attestation), ...tail]
-    })(),
-  })
-  const res = await session.host.selfAdmit(session.logId, {
-    joinFact,
-    ...(params.lockboxes !== undefined ? { lockboxes: params.lockboxes } : {}),
-  })
-  if (!res.ok) {
-    return { ok: false, unwrappedLockboxCount: 0, reason: res.reason }
-  }
-    await session.ingestEntries(AUTHORITY_DOMAIN, [res.entry]); await session.pullAuthority()
-    let unwrappedLockboxCount = 0
-    for (const lb of res.lockboxes) { await session.openLockbox(lb, lb.group, lb.epoch); unwrappedLockboxCount++ }
-    return { ok: true, unwrappedLockboxCount }
+/** Join as this device (`LogEntrance.join`), and take what the answer brings where the log is open to it now. */
+export async function selfAdmit(session: LogSessionAuthorityAccess, how: LogJoin & { readonly lockboxes?: readonly GroupLockbox[] }): Promise<{ readonly unwrappedLockboxCount: number }> {
+  const { genesis, entry, lockboxes } = await session.entrance.join(how, session.seatSecrets)
+  if (genesis === null) return { unwrappedLockboxCount: 0 }
+  session.takeGenesis(genesis)
+  session.ensureAuthorityView(genesis)
+  await session.ingestEntries(AUTHORITY_DOMAIN, [entry])
+  await session.pullAuthority()
+  for (const lb of lockboxes) await session.openLockbox(lb, lb.group, lb.epoch)
+  return { unwrappedLockboxCount: lockboxes.length }
 }

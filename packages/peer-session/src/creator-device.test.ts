@@ -124,7 +124,7 @@ describe('the device that made the page', () => {
     await p.phone.removeDevice(p.laptop.publicKeyHex)
     const authority = await p.host.pullAfter(logId, AUTHORITY_DOMAIN, '')
     const other = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
-    const request = (step: 'begin' | 'records' | 'complete' | 'abort', by: LogPrincipalIdentity) => signHostRequest({ action: 'restore_log', logId, body: { step }, issuedAtMs: Date.now(), signer: by })
+    const request = (step: 'begin' | 'records' | 'complete' | 'abort', by: LogPrincipalIdentity) => signHostRequest({ to: other.address, action: 'restore_log', logId, body: { step }, issuedAtMs: Date.now(), signer: by })
     await other.beginRestore({ genesis: p.genesis, request: request('begin', p.laptop) })
     await other.restoreRecords(logId, { domain: AUTHORITY_DOMAIN, entries: authority.entries }, request('records', p.laptop))
     await expect(other.completeRestore(logId, request('complete', p.laptop))).rejects.toThrow(/RESTORE_UNAUTHORIZED/u)
@@ -212,7 +212,7 @@ describe('a list other pages follow', () => {
       const rotationChain = Array.from({ length: steps }, (_, i) => signQuorumRotationCert([h.home.laptop], { logId, authoritySeq: seq + 1 + i, nextSigners: i === steps - 1 ? nextSigners : all, nextThreshold: options.threshold ?? 1, effectiveAtMs: cutTimeMs }))
       const cut = signExportedViewCutQuorum([h.home.laptop], { logId, domain: 'app', viewName, cutTimeMs, viewRoot: view.viewRoot, authoritySeq: seq + steps, rotationChain })
       const body = { domain: 'app', viewName, changes: { set: [], removed: [] }, keyMode: 'order-keyed' as const, cut }
-      return host.publishExportedView(logId, signHostRequest({ action: 'publish_export', logId, body, issuedAtMs: Date.now(), signer: h.home.laptop })).then(() => 'done', (e: Error) => e.message.split(':')[0])
+      return host.publishExportedView(logId, signHostRequest({ to: host.address, action: 'publish_export', logId, body, issuedAtMs: Date.now(), signer: h.home.laptop })).then(() => 'done', (e: Error) => e.message.split(':')[0])
     }
     expect(await step([...all, stranger.id])).toBe('EXPORT_SIGNERS_INVALID')
     expect(await step([laptop.id, stranger.id])).toBe('EXPORT_SIGNERS_INVALID')
