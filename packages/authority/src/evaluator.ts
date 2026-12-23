@@ -146,10 +146,27 @@ function ancestry(state: AuthorityFacts, target: string): readonly (readonly [st
 /** Whether a capability from above a cut is limited there: non-read ones always, `read` below a read-limiting cut. */
 const limited = (cap: string, aboveCut: boolean, aboveReadCut: boolean): boolean => (cap === 'read' ? aboveReadCut : aboveCut)
 
+/**
+ * Whether the page names `account` (`acct:<id>`): a grant on the page itself gives it a role. Then it has that role there and not what every
+ * signed-in account has there as well (`@signed-in`). It goes by the grant, also past its end: whoever was let in until Friday is not a mere
+ * visitor from Saturday on. What `@signed-in` is granted below the page (a topic, a domain) is for every account.
+ */
+export function namedOnPage(state: AuthorityState, account: string): boolean {
+  authorityCounters.lookups += 1
+  return (state.grantsOf?.(account, PAGE) ?? state.subjectCapsOn(account, PAGE)).length > 0
+}
+
+/** Whether `subject`'s grants on `target` count for someone acting as `subjects`: all do, but `@signed-in`'s on the page, for an account the page names. */
+function counts(state: AuthorityState, subjects: readonly string[], subject: string, target: string): boolean {
+  if (subject !== SIGNED_IN || target !== PAGE) return true
+  const account = subjects.find(s => subjectKind(s) === 'account')
+  return account === undefined || !namedOnPage(state, account)
+}
+
 function holdsOn(state: AuthorityState, subjects: readonly string[], cap: string, target: string, at: number): string | null {
   for (const s of subjects) {
     authorityCounters.lookups += 1
-    if (state.subjectCap(s, cap, target).some(u => at <= u)) return s
+    if (state.subjectCap(s, cap, target).some(u => at <= u) && counts(state, subjects, s, target)) return s
   }
   return null
 }
@@ -191,7 +208,9 @@ export function capsOf(state: AuthorityState, principal: string, target: string,
     if (aboveCut) governs ??= holdsOn(state, subjects, 'govern', PAGE, at) !== null
     for (const s of subjects) {
       authorityCounters.lookups += 1
-      for (const [cap, until] of state.subjectCapsOn(s, t)) {
+      const held = state.subjectCapsOn(s, t)
+      if (held.length === 0 || !counts(state, subjects, s, t)) continue
+      for (const [cap, until] of held) {
         if (at > until) continue
         if (limited(cap, aboveCut, aboveReadCut) && governs !== true) continue
         caps.add(cap)
@@ -342,10 +361,11 @@ export function checkGrant(
  */
 export function undominated(state: AuthorityState, author: string, subject: string, at: number): { readonly cap: string; readonly target: string } | null {
   const held = new Map<string, Set<string>>()
-  for (const s of subjectsOf(state, subject, at)) {
+  const subjects = subjectsOf(state, subject, at)
+  for (const s of subjects) {
     authorityCounters.lookups += 1
     for (const [cap, target, until] of state.subjectCapsOf(s)) {
-      if (at > until) continue
+      if (at > until || !counts(state, subjects, s, target)) continue
       let caps = held.get(target)
       if (caps === undefined) held.set(target, (caps = new Set()))
       caps.add(cap)

@@ -1767,6 +1767,8 @@ export class LogService {
       readonly ttlMs?: number
       /** Organization groups the host verified the account belongs to (grants to `org:<kind>:<id>` read them). */
       readonly groups?: readonly string[]
+      /** The invitation that lets the account in, where nothing else does: the attestation is then good for its redemption only. */
+      readonly inviteId?: string
     },
   ): JoinAttestation {
     const expiresAtMs = params.issuedAtMs + (params.ttlMs ?? 600_000)
@@ -1779,8 +1781,12 @@ export class LogService {
       issuedAtMs: params.issuedAtMs,
       expiresAtMs,
       groups,
+      ...(params.inviteId !== undefined ? { inviteId: params.inviteId } : {}),
     })
-    return { issuerHex: this.identity.publicKeyHex, issuedAtMs: params.issuedAtMs, expiresAtMs, signatureHex, ...(groups.length > 0 ? { groups } : {}) }
+    return {
+      issuerHex: this.identity.publicKeyHex, issuedAtMs: params.issuedAtMs, expiresAtMs, signatureHex,
+      ...(groups.length > 0 ? { groups } : {}), ...(params.inviteId !== undefined ? { inviteId: params.inviteId } : {}),
+    }
   }
 
   /**

@@ -69,9 +69,10 @@ describe('Milestone 3: narrow courier role', () => {
     })
     await ownerApp.sync()
 
-    // Owner grants `agent:helper` the narrow `courier` role (NOT `admin`!). It writes as every
-    // signed-in account does here (the page's default `@signed-in` writer grant): a courier alone does not
+    // Owner grants `agent:helper` the narrow `courier` role (NOT `admin`!), and `writer` beside it: a courier alone
+    // does not write, and an account the page names has nothing from the page's `@signed-in` writer grant
     await ownerApp.grant({ subject: 'acct:agent:helper', role: 'courier' })
+    await ownerApp.grant({ subject: 'acct:agent:helper', role: 'writer' })
 
     // Agent joins via issuer attestation
     const agentApp = await LogApplicationSession.open({
