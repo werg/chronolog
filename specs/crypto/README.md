@@ -51,12 +51,11 @@ using their upstream instructions, then place `tamarin-prover`, `maude` and
 ## Coverage
 
 When changing a model, update the per-file obligation counts in
-[`verify-crypto.mjs`](../../tools/verify-crypto.mjs), the native output fixtures in
-[`verify-crypto.test.ts`](../../tools/verify-crypto.test.ts) and this table.
+[`verify-crypto.mjs`](../../tools/verify-crypto.mjs) and this table.
 The runner checks the inventory against every `.spthy` and `.pv` file under
 this directory, even in diagnostic mode. Use one obligation per ProVerif
 `query` declaration, or a `choice` process for observational equivalence.
-Extend the parser and its tests before introducing additional syntax.
+Extend the parser before introducing additional syntax.
 
 The pinned native tools verified all nine Tamarin lemmas and eight ProVerif
 obligations on 2026-12-11. Both negative controls produced the expected

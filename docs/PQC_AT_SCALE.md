@@ -95,10 +95,10 @@ Findings:
 
 ### Signature census of a page
 
-`packages/peer-session/src/log-signature-census.test.ts` runs a page of N members, each with the
-peer mesh on the in-memory WebRTC network and the service's pushed stream, and counts ML-DSA-65
-operations per page operation with `perfCounters()` (the counters now carry the protocol purpose
-and the signal topic: `mldsa65.sign:chronolog/fact/v1`, `signal.sign:rtc`, and CPU time `.ms`).
+The census ran a page of N members, each with the peer mesh on the in-memory WebRTC network and
+the service's pushed stream, and counted ML-DSA-65 operations per page operation with
+`perfCounters()` (the counters carry the protocol purpose and the signal topic:
+`mldsa65.sign:chronolog/fact/v1`, `signal.sign:rtc`, and CPU time `.ms`).
 Peer traffic was counted on Track R's `mailbox-rendezvous` at 85353064 (rtc wire v3), facts on
 main (2207779f); both trees give the same fact counts (main signs two anchor statements after a
 write where 85353064 signs one).
@@ -212,8 +212,7 @@ presence hash chain and 6 are implemented below.
   message, external µ, bounded caches of expanded signing keys and of verifying keys with their
   matrix Â, signing keys zeroized when dropped). `tools/build-mldsa-wasm.mjs` builds it with the
   pinned toolchain (byte-identical on rebuild), records source and artifact hashes in
-  `packages/protocol/wasm/mldsa65.manifest.json` and embeds the bytes in `mldsa65-wasm.ts`;
-  `mldsa65-artifact.test.ts` runs its `--check`.
+  `packages/protocol/wasm/mldsa65.manifest.json` and embeds the bytes in `mldsa65-wasm.ts`.
 - `packages/protocol/src/mldsa65.ts` loads it on first use. workerd compiles no wasm at run time:
   a Worker imports `@chronolog/protocol/mldsa65.wasm` statically and calls `installMLDSA65Module`
   (as `test/post-quantum-platforms/worker.ts` does; `pnpm test:pq-platforms` passes in Node,
@@ -225,7 +224,7 @@ presence hash chain and 6 are implemented below.
 - `mldsa65-noble.test.ts` is the permanent differential against noble: equal public keys, byte-equal
   signatures for equal randomness, 600 altered signatures, every hint-byte class, other keys,
   messages and contexts, malformed input, external µ and messages past one chunk, from a seeded
-  generator. The OpenSSL differential (`mldsa65-differential.test.ts`) passes unchanged.
+  generator.
 
 Node 24 (`bench/results/mldsa-node24-production-wasm.json`, load ≈ 18 on 16 threads, medians):
 sign 7.4 ms (noble 16.8 ms in the same run), verify 0.70 ms with the key held, 1.39 ms with the key
@@ -280,7 +279,7 @@ expanded per call (noble 4.4 ms), public key from a seed 1.7 ms, memo hit 30 µs
   (the KEM adds 3 KB per link, one keygen + one decapsulation on the offerer, one encapsulation on
   the answerer). The relay-path `presenceUpdate` and `signalFrame` stay at 1 sign and ~2.1 KB
   signed; item 5's key ids lower them.
-- Tests: `log-link.test.ts` (tamper, replay, reorder, another link's key, another lane's key,
+- Tests: `log-link.test.ts` (tamper, replay, another link's key, another lane's key,
   spliced transcripts, downgrade by offerer and by answerer, rekey on both lane kinds, link frames
   never relayed, forwarded or re-shared, unsigned when every recipient is linked and signed once
   otherwise); `log-rtc.test.ts` (native WebRTC, direct and Worker, streams sealed).
@@ -321,7 +320,7 @@ expanded per call (noble 4.4 ms), public key from a seed 1.7 ms, memo hit 30 µs
   - a resolver returning another key;
   - another key signing under a listed id;
   - the relay's refusal;
-  - the fact lane's whole-once-then-id rule, an uncarried id, and an unsent message.
+  - the fact lane's uncarried id and unsent message.
 
   `log-rtc-signaling.property.test.ts` runs the rendezvous adversary over id frames.
 
@@ -359,7 +358,6 @@ expanded per call (noble 4.4 ms), public key from a seed 1.7 ms, memo hit 30 µs
   still goes by its key). `signalFrameAddressed` sends 4,864 bytes up the signal stream instead of
   8,704.
 - Tests: `log-presence-chain.test.ts` covers:
-  - chain checks;
   - ticks keeping presence for four TTLs on one signature;
   - loss and reorder;
   - made-up and early steps;
@@ -492,8 +490,8 @@ per key, as the cached verifier does today).
   context, hedged signing (32 fresh random bytes from `crypto.getRandomValues` per signature,
   written into the module before each call). Verification is deterministic and fully specified by
   FIPS 204, but implementations can still differ on malformed inputs, so acceptance must be one
-  implementation everywhere: the WASM module is the acceptance rule, its hash is pinned, and the existing differential tests (`mldsa65-differential.test.ts` against
-  OpenSSL, `mldsa65-verify.test.ts` against noble on altered and malformed inputs) run against it,
+  implementation everywhere: the WASM module is the acceptance rule, its hash is pinned, and the existing differential tests (`mldsa65-noble.test.ts`, against
+  noble on altered and malformed inputs) run against it,
   plus the Wycheproof ML-DSA vectors the crate already passes. Native `node:crypto` and WebCrypto
   are not acceptance paths (WebCrypto is async and missing in Firefox and Safari; a second
   acceptance implementation is a consensus risk for a ~1.5× gain).
@@ -790,5 +788,4 @@ nice -n 5 pnpm tsx bench/mldsa.bench.ts [--json out.json]   # Node 24 for node:c
 nice -n 5 node bench/mldsa-browser.mjs --chrome-channel chrome
 node tools/build-mldsa-wasm.mjs [--check]                     # rebuild (or check) the pinned module
 pnpm tsx bench/pqc-bytes.bench.ts
-CHRONOLOG_CENSUS_SIZES=2,6,30 pnpm vitest run packages/peer-session/src/log-signature-census.test.ts
 ```

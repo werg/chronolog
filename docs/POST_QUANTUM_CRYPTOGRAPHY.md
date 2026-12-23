@@ -96,8 +96,8 @@ branch policies, event origins, checkpoint metadata and retained operation
 references retain the full signer. Local source handles remain bounded opaque
 identifiers, with authentication checked against the complete key.
 
-The verification tree includes official NIST ACVP ML-KEM-768 key-generation, encapsulation, decapsulation and key-validation vectors
-in `test/fixtures/mlkem/`, ML-DSA differential checks against Node/OpenSSL, and
+The verification tree includes official NIST ACVP ML-KEM-768 key-generation vectors
+in `test/fixtures/mlkem/`, ML-DSA differential checks against noble, and
 seeded properties for mutation rejection, message-purpose binding, cached
 verification parity and deterministic replay from an isolated signed CAS graph.
 The mandatory-suite TLA+ model and adversarial key-box properties cover downgrade

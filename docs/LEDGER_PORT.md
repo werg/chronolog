@@ -16,7 +16,7 @@ Main changed the ground under most of this work after the branch point:
   (`log-anchors.ts`, `decideDomain`), with `notaryPolicy`, `committeePolicy`, owners and admins,
   or `'none'`. The final cut never moves back, and late facts are refused as `late`.
 - `DomainSettlementTracker` (`kernel/consensus-state.ts`) is no longer used by any runtime path.
-  Only kernel tests and `verify/log-chaos.test.ts` import it.
+  Only kernel tests import it.
 - ApplicationSpace was removed (`9151d96b`).
 - Proofs go through one pinned sequence verifier (`03e999cb`).
 - The checkpoint is `chronolog-log-checkpoint/v2`: a final fold through `throughMs`, with a header
@@ -149,7 +149,7 @@ The capability matrix in spec 00 §3 maps onto main as follows:
 - `application-space.ts`: already deleted.
 - `consensus-driver.ts`: deleted. `protocols/`: kept as settled-sequence drivers (owner decision 1).
 - `browser-consensus` and `native-consensus-chaos`: their qualification moves to anchor finality
-  (`log-chaos`, `VerifierFinality`). The engines are qualified as settled-sequence drivers (DST and the Stateright model).
+  (`VerifierFinality`). The engines are qualified as settled-sequence drivers (DST and the Stateright model).
 - `dst.ts` (`DstCluster`): ported onto `LogSession`.
 - `pack` registry client and scaffold: ported to emit `LogApplicationSession` apps.
 - `examples/`: ported onto `LogApplicationSession`.
@@ -172,7 +172,7 @@ The capability matrix in spec 00 §3 maps onto main as follows:
    7. Per-domain read evidence (CR-5 reduced). **Done.**
    8. `forbidFloats`.
    9. `chronolog-proof-cert/v2` and the rebuilt nanoda checker with a reproducible build script.
-3. Validation: targeted tests per commit, `pnpm typecheck`, `pnpm lint`, `pnpm test` (Node 24), `pnpm docs:check`, and `cargo` tests for the checker.
+3. Validation: targeted tests per commit, `pnpm typecheck`, `pnpm lint`, `pnpm test` (Node 24), and `cargo` tests for the checker.
 
 ## Owner decisions (2026-12-14)
 
@@ -215,7 +215,7 @@ deleted. Where it does not, the piece is ported onto page-log facts.
 | `observations.ts`, `observation-context.ts`, `observation-verifier.ts` (replay certificates, coverage, knowledge join) | `createPageObservation` / `verifyPageObservation`; exact coverage by fact id; per-source knowledge with `sufficient` / `behind` / `incomparable` / `conflict` (`log-observations.test.ts`, `page-observation-proof.test.ts`, `observation-coverage.test.ts`) | Covered. The pure projection helpers move to `materializer/observation-projection.ts`. |
 | `execution-witness.ts` (authenticated input, explicitly not zero knowledge) | `PageReplayCertificate` packets carry the signed facts and content nodes, and receivers replay them | Covered. |
 | `observation-proof-verifier.ts`, `observation-sequence-verifier.ts`, `operation-sequence.ts`, `replay-sequence.ts` (zk receipts over v2 operation sequences) | `createPageProofObservation`, `verifyPageSequenceProof` over page-fact guests through the one pinned sequence verifier | Covered. |
-| The v2 records-proof stack: `proofs/sequence/{core,guest,host,methods,external}`, its fixtures and `template-genesis.cbor`, `sequence-proof.ts`, `sequence-external-auth.ts`, `sequence-program.ts`, `sequence-proof-cas.ts`, `std/sequence-records.ts` and the `chronolog/sequence-records` program, the verifier's three v2 images, `verify/sequence-records-reference.ts` and the Rust/QuickJS records differential | Page guests (`proofs/sequence/page`): `signed-updates` and `records` profiles with tally, sum, threshold and salted snapshot (`page-sequence-proof.test.ts`); the unresolved receipt and another batch's genuine authentication refused; cold, warm and precompiled metered fuel parity; disclosed signature rows at 20 fuel each (`page-signature-rows.ts`); authority-profile refusal (`proof-authority-qualification.test.ts`); the page differential (`page-sequence-differential.test.ts`); cross-runtime qualification (`tools/test-sequence-proof.mjs`, Node, static module, Chromium, workerd) on page receipts; `Expr`, `hash` and `snapshot_commitment` moved into the page core with their byte vectors | Deleted after the port. `tools/prove-sequence.mjs` keeps `page-authenticate` and `page-project`. |
+| The v2 records-proof stack: `proofs/sequence/{core,guest,host,methods,external}`, its fixtures and `template-genesis.cbor`, `sequence-proof.ts`, `sequence-external-auth.ts`, `sequence-program.ts`, `sequence-proof-cas.ts`, `std/sequence-records.ts` and the `chronolog/sequence-records` program, the verifier's three v2 images, `verify/sequence-records-reference.ts` and the Rust/QuickJS records differential | Page guests (`proofs/sequence/page`): `signed-updates` and `records` profiles with tally, sum, threshold and salted snapshot (`page-sequence-proof.test.ts`); the unresolved receipt and another batch's genuine authentication refused; cold, warm and precompiled metered fuel parity; disclosed signature rows at 20 fuel each (`page-signature-rows.ts`); the page differential (`page-sequence-differential.test.ts`); cross-runtime qualification (`tools/test-sequence-proof.mjs`, Node, static module, Chromium, workerd) on page receipts; `Expr`, `hash` and `snapshot_commitment` moved into the page core with their byte vectors | Deleted after the port. `tools/prove-sequence.mjs` keeps `page-authenticate` and `page-project`. |
 | `protocol/src/v2.ts` (`chronolog/op/v1` operation and genesis codec, `LogGenesis`, `SignedOperation`, history inclusion, assumptions), `protocol/src/forks.ts` (fork lineages) | Page logs sign `SignedFact`s (`@chronolog/kernel`) and name copies by `ForkOriginMetadata` and `ForkBase` | Deleted. Bounded JSON moves to `protocol/src/json.ts`, the `$reducers` schema, control topics and runtime manifest to `protocol/src/reducers.ts`. `$admission` is no longer a control topic. |
 | `specs/tla/BranchingAndInclusion.tla` (`$admission.logTargets`, cherry-pick, atomic `historyInclusion`) | Page-log copies and fork-family imports | Reworked onto page logs: one entry per fact id, a genesis-named base, every fact applied once (from the base or as one entry), only covering targets admitted, every entry folded. A base fact dated at or after the child's creation (the same millisecond, or a parent clock ahead) is modelled: a copy's genesis is dated after its base's newest fact (`createLog`; every replica refuses another genesis with `FORK_BASE_AFTER_GENESIS`), so the fact is refused again as `BEFORE_GENESIS`. A family command of another log enters only as an import folded at the import's place, applied once however many imports carry it, a checkpoint carrying which were taken, and never refused as late. Every copy follows these rules; there is no mode for copies made before imports. |
 | `observation-outbox-verifier.ts` | Page outbox program, `follow` and consent (`log-observations.ts`) | Covered. |

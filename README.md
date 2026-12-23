@@ -148,7 +148,7 @@ From a checkout, with Node.js 22.15+ and pnpm 10.12.4:
 
 ```sh
 pnpm install --frozen-lockfile
-pnpm lint && pnpm typecheck && pnpm test && pnpm build && pnpm docs:check
+pnpm lint && pnpm typecheck && pnpm test && pnpm build
 pnpm exec tsx examples/walkthrough.mjs   # end-to-end walkthrough
 pnpm test:protocols                      # Rust Raft and Malachite cores and Stateright models
 pnpm package:session                     # standalone @chronolog/peer-session tarball

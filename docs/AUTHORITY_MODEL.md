@@ -837,7 +837,7 @@ authority domain).
 - New `specs/tla/PrincipalNames.tla` covers handle claims, renames, retirement and uid assignment
   across replicas with different arrival orders.
 
-**Defects the tests must catch** (for the models, the mutations in `tla-specs.test.ts`):
+**Defects the models' invariants must catch:**
 
 - granting without the dominance check, and revoking a stronger subject;
 - adding to a group without dominance over the group;

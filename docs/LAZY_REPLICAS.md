@@ -285,7 +285,6 @@ const stop = app.onContentProgress(({ ref, received, total, done }) => {
   - it never releases a pending step, and under `always` never releases a claimed one;
   - what it executes equals the eager replica's result.
 
-  Seven mutations, one per guard, must each be refuted (`packages/verify/src/tla-specs.test.ts`).
   The model adds the demand transitions next to `DerivedCommands.tla`, which keeps the eligibility
   rules (deciders, read sets, bans). The two compose: eligibility decides whether a claim is
   acceptable, and this model decides when work happens.

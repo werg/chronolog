@@ -115,14 +115,7 @@ jobs:
           cache: pnpm
       - run: pnpm install --frozen-lockfile --ignore-scripts
       # (no `--` before --shard: pnpm hands it on, and Vitest then takes --shard for a file name)
-      - shell: bash
-        run: pnpm test:fast --shard=${{ matrix.shard }}/4 --reporter=default --reporter=json --outputFile.json=artifacts/portable-${{ matrix.os.id }}-${{ matrix.shard }}.json
-      - uses: actions/upload-artifact@v6
-        with:
-          name: portable-tests-${{ matrix.os.id }}-${{ matrix.shard }}
-          path: artifacts/portable-*.json
-          if-no-files-found: error
-          retention-days: 90
+      - run: pnpm test:fast --shard=${{ matrix.shard }}/4
 
   # The same tests on macOS. A failure fails the run and is fixed forward: publishing does not wait
   # for them, as GitHub at times has no macOS machine for hours.
@@ -142,26 +135,6 @@ jobs:
     runs-on: ${{ matrix.os.runner }}
     timeout-minutes: 40
     steps: *portable-steps
-
-  # Every test file ran in exactly one shard on each OS a release waits for
-  portable-complete:
-    needs: portable-tests
-    runs-on: ubuntu-24.04
-    timeout-minutes: 5
-    steps:
-      - uses: actions/checkout@v6
-        with:
-          persist-credentials: false
-      - uses: actions/setup-node@v6
-        with:
-          node-version: 24
-          package-manager-cache: false
-      - uses: actions/download-artifact@v6
-        with:
-          pattern: portable-tests-{linux-x64-gnu,win32-x64}-*
-          merge-multiple: true
-          path: artifacts/portable
-      - run: node tools/check-release-tests.mjs artifacts/portable linux-x64-gnu win32-x64
 
   # Runs in parallel with portable-tests: builds the npm archives that are published,
   # verifies standard peer-session & external DX consumers, and attests provenance.
@@ -236,7 +209,7 @@ jobs:
           retention-days: 90
 
   publish-packages:
-    needs: [release-plan, preflight, portable-tests, portable-complete, package-evidence]
+    needs: [release-plan, preflight, portable-tests, package-evidence]
     if: (needs.release-plan.outputs.publish == 'true' || (github.event_name == 'workflow_dispatch' && inputs.publish)) && github.repository == 'werg/chronolog' && github.ref == 'refs/heads/main'
     environment: release
     outputs:

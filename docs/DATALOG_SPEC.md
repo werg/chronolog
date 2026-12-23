@@ -415,9 +415,3 @@ stratification and pass strict `enforceIngressProfile: true` classification:
    `fuel_budget` defaults, the `unmetered` allowlist, tumbling fuel quotas, the prepaid gas check,
    tumbling ingress rate windows with bucket GC, and the `notify` capability with `bad_notice`
    K-confirmation revocation. It is host intake data, not authority.
-
-The engine tests and benches also run richer workload programs
-(`packages/datalog/src/engine-workloads.ts`: ranked invites, M-of-N approval, releases and routes,
-three-axis configuration with `reject` checks) so the Reference interpreter and SQL/DBSP stay
-compared on rank, windows, `min_val` and checks. These are the rule sets authority used before the
-capability model; nothing at runtime loads them and the package does not export them.
