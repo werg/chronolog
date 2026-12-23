@@ -15,7 +15,7 @@
 //! part of a map:   link | 7 empty | 8 length (4) the key's step, then a place | 9 left part, right part
 //! part of a list:  link | 9 left part, right part unless it lies past the end | at the bottom a place
 //! row:             for each piece `0 digest`; with more than 128 pieces for each 128 of them `0 digest`, a row in a node of its own
-//! link:            0 level (1) size (2) digest     a part in a node of its own
+//! link:            0 level (1) size (2) digest     a part in a node of its own. In the level 128 if a map or a list stands in it
 //! ```
 //!
 //! **The links of a node** are the parts, rows, pieces and states it names, in this order. A node never names another one's content hash: whoever stores
@@ -23,12 +23,21 @@
 //!
 //! **The cut follows from the content.** `size` is a part's bytes, with 64 for each link in it. From below, every part of at most 4,096
 //! whose next part above has more becomes a node, and so does an entry of any size; then the same again with links in their place, which is the next
-//! `level`. A link tells level and size, so the cut is found again without looking behind it. A reader takes any other cut.
+//! `level`. It is counted within one map or list: an entry or item is of the lowest, whatever is in it. A link tells level and size, so the cut is found
+//! again without looking behind it.
 //!
-//! In a map that stands in the outermost one, a value of more than an eighth of that is a node of its own whatever lies beside it, and no value there counts
-//! for a level. So the names in such a map are found close together: a page knows its topics without having loaded one.
+//! In any map, a value of more than a quarter of that is a node of its own if it holds a map or a list. So what stands beside it is found without it: a page knows
+//! its topics without having loaded one. This asks only what the value is and never where it stands, since the same part
+//! can stand in several places of a public state, and a digest names one node.
 //!
-//! **Nothing here is trusted.** A node counts only if the digests made from it lead to the one that names it. No root depends on the cut.
+//! **Nothing here is trusted.** A node counts only if the digests made from it lead to the one that names it, and if it is cut as it would be here: then
+//! whoever reads a state loads the same nodes and has the same work, whoever served them. No root depends on the cut.
+//!
+//! That a link lied about level or size shows once the node behind it is loaded. Which of the two is wrong nobody can tell, so whoever takes another
+//! copy takes both.
+//!
+//! **A place in a node of its own (10) is a value that was cut off,** and is refused where none would be. A state by its root could as well be written out
+//! where it stands, so such a one is refused too, unless whoever opened the tree says that some stand in it (`with_states`). There 10 is taken for either.
 
 use crate::layout::{self, At, Key, Kind, MAX_COUNT, PIECE, ROW};
 use crate::store::{Body, Edit, Id, Keys, Long, StateKeys, Store, What, NONE};
@@ -41,6 +50,9 @@ use alloc::vec::Vec;
 /// What a node holds as a rule, and what a link in it counts.
 pub const CUT: usize = 4096;
 const LINK: usize = 64;
+const OTHER: &str = "it is not cut as the tree cuts it";
+/// In a link's level: whether a map or a list stands in the part.
+const HOLDS: u8 = 0x80;
 /// A longer node is none.
 pub const MAX_NODE: usize = 8192;
 /// So long a text can be: as many rows as a row has pieces, 64 MiB.
@@ -79,7 +91,7 @@ pub struct Node {
     pub digest: Digest,
     pub bytes: Vec<u8>,
     pub links: Vec<Link>,
-    /// For whoever wants to keep together what is read together: how many levels of nodes lie below it, counted as links do, and where it begins, by the first 16 bits
+    /// For whoever wants to keep together what is read together: how many levels of nodes of the same map or list lie below it, and where it begins, by the first 16 bits
     /// of the places in the outermost map. Not more of them, since a place tells which key it belongs to.
     pub level: u8,
     pub near: u16,
@@ -99,6 +111,13 @@ pub enum Link {
 struct Cut {
     level: u8,
     size: usize,
+    /// Of a place: whether it is a map or a list. Of a part of one: whether such a place stands in it.
+    holds: bool,
+}
+impl Cut {
+    fn plain(size: usize) -> Self {
+        Self { level: 0, size, holds: false }
+    }
 }
 
 /// A map or list on the way to a place, for the keys of a private state.
@@ -112,8 +131,8 @@ struct Around {
 #[derive(Clone, Copy)]
 enum Spot {
     Top,
-    /// A state of its own in the map `around`.
-    State { around: usize, at: At },
+    /// A place in the map `around`: a value that was `cut` off, or a state of its own.
+    State { around: usize, at: At, cut: bool },
     /// `turns` lead here through the map `around`. `alone`: the part beside it is empty, so it is no single entry.
     Map { around: usize, depth: usize, turns: Digest, alone: bool },
     /// `2^level` items from `start`, as far as there are any.
@@ -132,10 +151,11 @@ pub struct Nodes {
     closed: BTreeMap<Digest, Vec<(Id, Spot)>>,
     /// Every part that has a node of its own.
     parts: BTreeMap<Digest, Cut>,
-    /// Roots of the states that stand in this one with nodes of their own.
+    /// Roots of the states that stand in this one with nodes of their own, and whether a node may name one.
     states: BTreeSet<Digest>,
     /// Those of them that are values cut off here (`Writer::entry`).
     values: BTreeSet<Digest>,
+    takes_states: bool,
     /// Nodes that were made here with what they name, and that nobody may have kept.
     made: BTreeMap<Digest, Vec<Digest>>,
     /// Where a part, a row or a piece was first named.
@@ -153,7 +173,7 @@ impl Nodes {
     /// For a public state.
     pub fn public() -> Self {
         Self {
-            keys: None, cut: CUT, around: Vec::new(), inner: BTreeMap::new(), closed: BTreeMap::new(), parts: BTreeMap::new(), states: BTreeSet::new(), values: BTreeSet::new(), made: BTreeMap::new(), from: BTreeMap::new(),
+            keys: None, cut: CUT, around: Vec::new(), inner: BTreeMap::new(), closed: BTreeMap::new(), parts: BTreeMap::new(), states: BTreeSet::new(), takes_states: false, values: BTreeSet::new(), made: BTreeMap::new(), from: BTreeMap::new(),
             steps: BTreeMap::new(), older: BTreeMap::new(), long: BTreeMap::new(), pieces: BTreeMap::new(),
         }
     }
@@ -169,7 +189,12 @@ impl Nodes {
         nodes.keys = Some((known, write, StateKeys::new(&all)?));
         Ok(nodes)
     }
-    /// Cuts smaller parts, for tests: no root and no reader may depend on it.
+    /// For a state in which others stand that have nodes of their own (`What::Known`).
+    pub fn with_states(mut self) -> Self {
+        self.takes_states = true;
+        self
+    }
+    /// Cuts smaller parts, for tests: no root may depend on it. Whoever reads them has to cut alike.
     #[doc(hidden)]
     pub fn with_cut(mut self, cut: usize) -> Self {
         self.cut = cut;
@@ -254,35 +279,43 @@ impl Nodes {
 
     fn fill(&mut self, store: &mut Store, digest: &Digest, bytes: &[u8], stub: Id, spot: Spot) -> Result<()> {
         let mut found = Found::default();
+        let mut cut = Cut::plain(0);
         let made = store.change(|store| {
             let mut reader = Reader { nodes: self, store, input: bytes, at: 1, found: &mut found, left: MAX_PARTS };
             let part = match (bytes.first(), spot) {
-                (Some(&TOP), Spot::Top) => reader.place(None)?,
-                (Some(&TOP), Spot::State { around, at }) => reader.place(Some((around, at)))?,
+                (Some(&TOP), Spot::Top) => reader.place(None, 0)?.0,
+                (Some(&TOP), Spot::State { around, at, cut }) => {
+                    let (place, alone) = reader.place(Some((around, at)), 0)?;
+                    need(!cut || reader.nodes.cuts_off(alone), OTHER)?;
+                    place
+                }
+                (Some(&TOP), Spot::List { around, level: 0, start, .. }) => reader.place(Some((around, At::Item(start))), 0)?.0,
                 (Some(&MAP_PART), Spot::Map { around, depth, turns, .. }) => reader.map(around, depth, turns)?,
-                (Some(&kind), Spot::List { around, level, start, count }) if kind == if level == 0 { TOP } else { LIST_PART } => reader.list(around, level, start, count)?,
+                (Some(&LIST_PART), Spot::List { around, level, start, count }) if level > 0 => reader.list(around, level, start, count)?,
                 _ => return Err(Error::Witness("another kind of node")),
             };
             need(reader.at == bytes.len(), "something follows its end")?;
-            let single = matches!(spot, Spot::Map { alone: true, .. }) && !matches!(reader.store.body(part_ok(part)?), Body::MapInner { .. });
+            let single = matches!(spot, Spot::Map { alone: true, .. }) && !matches!(reader.store.body(part_ok(part.id)?), Body::MapInner { .. });
             need(!single, "an entry that is alone in its part is not written as one")?;
-            need(!matches!(reader.store.body(part), Body::Stub { .. }), "a node has nothing but a link")?;
-            Ok(part)
+            need(!part.linked, "a node has nothing but a link")?;
+            cut = part.cut;
+            Ok(part_ok(part.id)?)
         })?;
-        if store.digest(made) != *digest {
+        let known = found.links.iter().all(|(link, cut)| cut.is_none() || self.parts.get(link).is_none_or(|known| Some(*known) == *cut));
+        let right = if store.digest(made) != *digest {
+            Err(Error::Witness("it is not the node that was asked for"))
+        } else {
+            need(self.parts.get(digest).is_none_or(|told| *told == cut) && known, OTHER)
+        };
+        if let Err(error) = right {
             store.release(made);
-            return Err(Error::Witness("it is not the node that was asked for"));
+            return Err(error);
         }
         store.fill(stub, made);
         for (id, spot) in found.closed {
             // `made` itself is no link, so every one of these stays where it is
             self.closed.entry(store.digest(id)).or_default().push((id, spot));
         }
-        // An item of a list can be the same as a value that was cut off, whose link tells no size. Either way it is counted as when it was written
-        let (level, size) = found.links.iter().fold((0, bytes.len() - 1), |(level, size), (_, cut)| match cut {
-            Some(cut) => (level.max(cut.level.saturating_add(1)), size + LINK - 36),
-            None => (level, size + LINK - 33),
-        });
         self.named(digest, found.links);
         for (place, number) in found.older {
             if let Body::Blind { salt, .. } = store.body(if place == made { stub } else { place }) {
@@ -292,7 +325,7 @@ impl Nodes {
         self.states.extend(found.states);
         self.steps.extend(found.steps);
         self.long.extend(found.long);
-        self.parts.entry(*digest).or_insert(Cut { level, size });
+        self.parts.insert(*digest, cut);
         Ok(())
     }
 
@@ -379,7 +412,7 @@ impl Nodes {
                     let (id, way) = store.state_at(made, edit.path)?;
                     let (last, up) = way.split_last().ok_or(Error::Edit("a whole state"))?;
                     let around = up.iter().fold(0, |around, at| self.within(around, *at));
-                    self.closed.entry(*root).or_default().push((id, Spot::State { around, at: *last }));
+                    self.closed.entry(*root).or_default().push((id, Spot::State { around, at: *last, cut: false }));
                     self.states.insert(*root);
                     self.values.remove(root);
                 }
@@ -434,13 +467,13 @@ impl Nodes {
         if self.parts.contains_key(&store.digest(tree)) {
             return Ok(Vec::new());
         }
-        let mut writer = Writer { nodes: self, store, out: Vec::new(), links: Vec::new(), made: Vec::new(), new: BTreeMap::new(), left: MAX_PARTS, near: 0, turns: None, entries: 0, values: Vec::new() };
+        let mut writer = Writer { nodes: self, store, out: Vec::new(), links: Vec::new(), made: Vec::new(), new: BTreeMap::new(), left: MAX_PARTS, near: 0, turns: None, values: Vec::new() };
         if let Body::Map { .. } = store.body(store.content(tree)) {
             writer.turns = Some(0);
         }
-        let cut = writer.place(tree, 0)?;
+        let (cut, inside) = writer.place(tree, 0)?;
         writer.near = 0;
-        writer.seal(TOP, store.digest(tree), cut, 0, 0)?;
+        writer.seal(TOP, store.digest(tree), cut, inside.level, 0, 0)?;
         let Writer { made, new, values, .. } = writer;
         let mut nodes = Vec::with_capacity(made.len());
         for (node, links) in made {
@@ -459,6 +492,10 @@ impl Nodes {
     // ----------------------------------------------------------------------------------------
     // Keys of a private state
 
+    /// Whether an entry's value has to be a node of its own, by what is in it.
+    fn cuts_off(&self, inside: Cut) -> bool {
+        inside.holds && inside.size > self.cut / 4
+    }
     /// The map or list at the place `at` of another one.
     fn within(&mut self, up: usize, at: At) -> usize {
         if self.keys.is_none() {
@@ -531,6 +568,13 @@ struct Reader<'a, 'n> {
     left: usize,
 }
 
+/// A part as it was read. `linked`: only a link to its node is there.
+struct Seen {
+    id: Id,
+    cut: Cut,
+    linked: bool,
+}
+
 impl<'a> Reader<'a, '_> {
     fn take(&mut self, size: usize) -> Result<&'a [u8]> {
         let to = self.at.checked_add(size).filter(|to| *to <= self.input.len());
@@ -559,32 +603,54 @@ impl<'a> Reader<'a, '_> {
         result
     }
 
-    fn link(&mut self, spot: Spot) -> Result<Id> {
+    fn link(&mut self, spot: Spot) -> Result<Seen> {
         let level = self.tag()?;
+        let (level, holds) = (level & !HOLDS, level & HOLDS > 0);
         let size = u16::from_le_bytes(self.take(2)?.try_into().unwrap()) as usize;
         let digest = self.digest()?;
         need(digest != EMPTY, "an empty part is written out")?;
         let private = self.nodes.keys.is_some();
         let id = self.store.add_known(Body::Stub { private }, digest)?;
-        self.found.links.push((digest, Some(Cut { level, size })));
+        let cut = Cut { level, size, holds };
+        // Two links to the same part in one node
+        let other = self.found.links.iter().any(|(link, told)| *link == digest && told.is_some_and(|told| told != cut));
+        need(!other, OTHER)?;
+        self.found.links.push((digest, Some(cut)));
         self.found.closed.push((id, spot));
-        Ok(id)
+        Ok(Seen { id, cut, linked: true })
+    }
+    /// The cut of a part with `own` bytes beside those in it: what has to be a node of its own is a link, and nothing else is.
+    fn around(&self, own: usize, inside: &[Seen]) -> Result<Cut> {
+        let (cut, fits) = around(own, inside.iter().filter(|part| part.id != NONE).map(|part| part.cut), self.nodes.cut);
+        let right = inside.iter().all(|part| part.id == NONE || part.linked != (fits && part.cut.level == cut.level));
+        need(right, OTHER)?;
+        Ok(cut)
     }
 
     /// The part of the map `around` to which the first `depth` bits of `turns` lead.
-    fn map(&mut self, around: usize, depth: usize, turns: Digest) -> Result<Id> {
+    fn map(&mut self, around: usize, depth: usize, turns: Digest) -> Result<Seen> {
         match self.tag()? {
             CLOSED => self.link(Spot::Map { around, depth, turns, alone: false }),
-            NOTHING => Ok(NONE),
+            NOTHING => Ok(Seen { id: NONE, cut: Cut::plain(0), linked: false }),
             LEAF => {
                 let size = self.u32()? as usize;
                 let step = self.take(size)?;
                 need(layout::step_ok(step), "a key is text, bytes or a whole number")?;
                 let place = layout::place(step);
                 need(agree(&place, &turns, depth), "an entry stands where its key does not belong")?;
-                let value = self.deeper(|r| r.place(Some((around, At::Member(place)))))?;
                 self.found.steps.push((place, step.into()));
-                self.store.add(Body::Leaf { place, value })
+                let at = At::Member(place);
+                let own = 5 + size;
+                let mut value = if self.input.get(self.at) == Some(&STATE) {
+                    self.at += 1;
+                    self.state(around, at, own)?
+                } else {
+                    let (value, alone) = self.deeper(|r| r.place(Some((around, at)), own))?;
+                    need(!self.nodes.cuts_off(alone), OTHER)?;
+                    value
+                };
+                value.id = self.store.add(Body::Leaf { place, value: value.id })?;
+                Ok(value)
             }
             INNER => {
                 need(depth < 256, "a map is too deep")?;
@@ -592,87 +658,98 @@ impl<'a> Reader<'a, '_> {
                 let mut other = turns;
                 other[depth >> 3] |= 128 >> (depth & 7);
                 let right = self.deeper(|r| r.map(around, depth + 1, other))?;
-                if left == NONE || right == NONE {
+                let mut own = 1;
+                if left.id == NONE || right.id == NONE {
+                    own += 1;
                     // Beside an empty part there must be more than one entry. Behind a link that shows only when it is loaded
-                    let one = part_ok(if left == NONE { right } else { left })?;
+                    let one = part_ok(if left.id == NONE { right.id } else { left.id })?;
                     need(matches!(self.store.body(one), Body::MapInner { .. } | Body::Stub { .. }), "an entry that is alone in its part is not written as one")?;
                     if let Some((_, Spot::Map { alone, .. })) = self.found.closed.last_mut().filter(|(id, _)| *id == one) {
                         *alone = true;
                     }
                 }
-                self.store.add(Body::MapInner { left, right })
+                let id = self.store.add(Body::MapInner { left: left.id, right: right.id })?;
+                Ok(Seen { id, cut: self.around(own, &[left, right])?, linked: false })
             }
             _ => Err(Error::Witness("unknown part")),
         }
     }
 
     /// The part of the list `around` that has `2^level` items from `start`, as far as there are `count`.
-    fn list(&mut self, around: usize, level: u32, start: u64, count: u64) -> Result<Id> {
+    fn list(&mut self, around: usize, level: u32, start: u64, count: u64) -> Result<Seen> {
         let spot = Spot::List { around, level, start, count };
         if self.input.get(self.at) == Some(&CLOSED) {
             self.at += 1;
             return self.link(spot);
         }
         if level == 0 {
-            return self.deeper(|r| r.place(Some((around, At::Item(start)))));
+            return self.deeper(|r| r.place(Some((around, At::Item(start))), 0)).map(|(item, _)| item);
         }
         need(self.tag()? == INNER, "unknown part")?;
         let half = start + (1 << (level - 1));
         let left = self.deeper(|r| r.list(around, level - 1, start, count))?;
-        let right = if half < count { self.deeper(|r| r.list(around, level - 1, half, count))? } else { NONE };
-        self.store.add(Body::ListInner { left, right, level: level as u8 })
+        let right = if half < count { Some(self.deeper(|r| r.list(around, level - 1, half, count))?) } else { None };
+        let id = self.store.add(Body::ListInner { left: left.id, right: right.as_ref().map_or(NONE, |part| part.id), level: level as u8 })?;
+        let inside: Vec<Seen> = core::iter::once(left).chain(right).collect();
+        Ok(Seen { id, cut: self.around(1, &inside)?, linked: false })
     }
 
-    /// A place: `at` in the map or list around it, or the root.
-    fn place(&mut self, at: Option<(usize, At)>) -> Result<Id> {
+    /// A place in a node of its own, by its digest.
+    fn state(&mut self, around: usize, at: At, own: usize) -> Result<Seen> {
+        let digest = self.digest()?;
+        let id = self.store.add_known(Body::Stub { private: self.nodes.keys.is_some() }, digest)?;
+        self.found.links.push((digest, None));
+        self.found.states.push(digest);
+        self.found.closed.push((id, Spot::State { around, at, cut: !self.nodes.takes_states }));
+        Ok(Seen { id, cut: Cut { level: 0, size: own + LINK, holds: true }, linked: false })
+    }
+    /// A place with `own` bytes before it in the same part: `at` in the map or list around it, or the root. Also what is in it, counted without those bytes.
+    fn place(&mut self, at: Option<(usize, At)>, own: usize) -> Result<(Seen, Cut)> {
         let tag = self.tag()?;
-        if let (STATE, Some((around, at @ At::Member(_)))) = (tag, at) {
-            let digest = self.digest()?;
-            let id = self.store.add_known(Body::Stub { private: self.nodes.keys.is_some() }, digest)?;
-            self.found.links.push((digest, None));
-            self.found.states.push(digest);
-            self.found.closed.push((id, Spot::State { around, at }));
-            return Ok(id);
-        }
         need((VALUE..=BYTES).contains(&tag), "unknown part")?;
         let number = if self.nodes.keys.is_some() { Some(self.u32()?) } else { None };
+        let head = if number.is_some() { 4 } else { 0 };
+        let whole = |size: usize| (Cut::plain(own + head + size), Cut::plain(head + size));
         // A device that lacks a key says nothing about the state
         let secret = number.map(|n| self.nodes.secret(at, n).ok_or(Error::Key(EMPTY))).transpose()?;
-        let content = match tag {
+        let (content, (cut, alone)) = match tag {
             VALUE => {
                 let size = self.u32()? as usize;
                 let bytes = self.take(size)?;
                 need(cbor::plain(bytes) && !long(bytes), "a value is not written as a plain value is")?;
-                self.store.plain(bytes)?
+                (self.store.plain(bytes)?, whole(5 + size))
             }
             RECORD => {
                 let bytes: [u8; 64] = self.take(64)?.try_into().unwrap();
-                self.store.add(Body::Record(Box::new(bytes)))?
+                (self.store.add(Body::Record(Box::new(bytes)))?, whole(65))
             }
             MAP | LIST => {
                 let count = self.u64()?;
                 need(count <= MAX_COUNT, "a number is too large")?;
-                let around = match at {
+                let here = match at {
                     None => 0,
                     Some((up, at)) => self.nodes.within(up, at),
                 };
                 // The places inside are made with the key that wrote each of them, so this one's number says nothing about theirs
-                let root = match (count, tag) {
-                    (0, _) => NONE,
-                    (_, MAP) => part_ok(self.deeper(|r| r.map(around, 0, EMPTY))?)?,
-                    _ => self.deeper(|r| r.list(around, layout::depth(count), 0, count))?,
+                let (root, (cut, alone)) = if count == 0 {
+                    (NONE, whole(9))
+                } else {
+                    let part = if tag == MAP { self.deeper(|r| r.map(here, 0, EMPTY))? } else { self.deeper(|r| r.list(here, layout::depth(count), 0, count))? };
+                    let root = part_ok(part.id)?;
+                    (root, (self.around(own + head + 9, core::slice::from_ref(&part))?, around(head + 9, core::iter::once(part.cut), self.nodes.cut).0))
                 };
-                self.store.add(if tag == MAP { Body::Map { root, count } } else { Body::List { root, count } })?
+                (self.store.add(if tag == MAP { Body::Map { root, count } } else { Body::List { root, count } })?, (Cut { level: 0, size: cut.size, holds: true }, alone))
             }
             _ => {
                 let count = self.u64()?;
                 need(count > PIECE as u64 && count <= MAX_LONG, "a short text or byte string is cut in pieces")?;
                 let each = if in_rows(count) { ROW * PIECE } else { PIECE } as u64;
                 let all = pieces_of(self.take(count.div_ceil(each) as usize * 33)?)?;
+                let cut = whole(9 + all.len() * LINK);
                 self.found.links.extend(all.iter().map(|one| (*one, None)));
                 let root = if in_rows(count) { layout::rows_root(all.clone()) } else { layout::list_root(all.clone()) };
                 self.found.long.push((root, all));
-                self.store.add(Body::Long(Box::new(Long { kind: if tag == TEXT { Kind::Text } else { Kind::Bytes }, count, root })))?
+                (self.store.add(Body::Long(Box::new(Long { kind: if tag == TEXT { Kind::Text } else { Kind::Bytes }, count, root })))?, cut)
             }
         };
         let place = self.store.blinded(content, secret.as_ref())?;
@@ -681,8 +758,18 @@ impl<'a> Reader<'a, '_> {
                 self.found.older.push((place, number));
             }
         }
-        Ok(place)
+        Ok((Seen { id: place, cut, linked: false }, alone))
     }
+}
+
+/// The cut of a part that has these in it and `own` bytes beside them, and whether they fit into one node with it: then those of the highest level are
+/// written out. All others are nodes of their own.
+fn around(own: usize, inside: impl Iterator<Item = Cut> + Clone, most: usize) -> (Cut, bool) {
+    let level = inside.clone().map(|cut| cut.level).max().unwrap_or(0);
+    let size = own + inside.clone().map(|cut| if cut.level == level { cut.size } else { LINK }).sum::<usize>();
+    let fits = size <= most;
+    let holds = inside.clone().any(|cut| cut.holds);
+    (if fits { Cut { level, size, holds } } else { Cut { level: level + 1, size: own + inside.count() * LINK, holds } }, fits)
 }
 
 /// What a part belongs to.
@@ -713,8 +800,6 @@ struct Writer<'a> {
     /// Where it is in the outermost map: the turns that lead there, and how many. None inside an entry, whose place `near` then is.
     near: u16,
     turns: Option<u32>,
-    /// How many entries of maps it is in.
-    entries: usize,
     values: Vec<Digest>,
 }
 
@@ -733,7 +818,7 @@ impl Writer<'_> {
         self.left -= 1;
         let cut = match (self.store.body(id), of) {
             (Body::Stub { .. }, _) => Err(Error::Missing(digest)),
-            (_, Of::List(0)) => self.place(id, 0),
+            (_, Of::List(0)) => self.place(id, 0).map(|(cut, _)| cut),
             (&Body::MapInner { left, right }, Of::Map) => {
                 self.out.push(INNER);
                 self.with(1, &[left, right], Of::Map)
@@ -748,9 +833,7 @@ impl Writer<'_> {
                 if turns.is_some() {
                     self.near = u16::from_be_bytes([place[0], place[1]]);
                 }
-                self.entries += 1;
-                let cut = if self.entries == 2 { self.entry(value, own) } else { self.place(value, own) };
-                self.entries -= 1;
+                let cut = self.entry(value, own);
                 self.turns = turns;
                 cut
             }
@@ -767,7 +850,7 @@ impl Writer<'_> {
 
     fn link(&mut self, digest: &Digest, cut: Cut) {
         self.out.push(CLOSED);
-        self.out.push(cut.level);
+        self.out.push(cut.level | if cut.holds { HOLDS } else { 0 });
         self.out.extend((cut.size.min(u16::MAX as usize) as u16).to_le_bytes());
         self.out.extend(digest);
         self.links.push(*digest);
@@ -796,14 +879,12 @@ impl Writer<'_> {
                 }
             }
             (self.near, self.turns) = (near, turns);
-            let level = parts.iter().flatten().map(|p| p.cut.level).max().unwrap_or(0);
             let empty = inside.iter().filter(|id| **id == NONE).count();
-            let size: usize = parts.iter().flatten().map(|p| if p.cut.level == level { p.cut.size } else { LINK }).sum();
-            let fits = own + empty + size <= self.nodes.cut;
+            let (cut, fits) = around(own + empty, parts.iter().flatten().map(|part| part.cut), self.nodes.cut);
             // What has a node now and needs none any more is written out
             let mut again = false;
             for (part, open) in parts.iter().zip(&mut open) {
-                if part.as_ref().is_some_and(|p| fits && p.linked && p.cut.level == level) {
+                if part.as_ref().is_some_and(|p| fits && p.linked && p.cut.level == cut.level) {
                     (*open, again) = (true, true);
                 }
             }
@@ -817,16 +898,15 @@ impl Writer<'_> {
                     to.0 -= 1;
                     continue;
                 };
-                if !part.linked && !(fits && part.cut.level == level) {
-                    let kind = match of { Of::Map => MAP_PART, Of::List(0) => TOP, _ => LIST_PART };
+                if !part.linked && !(fits && part.cut.level == cut.level) {
+                    let kind = match of { Of::Map => MAP_PART, Of::List(0) => TOP, Of::List(_) => LIST_PART };
                     self.near = begin;
                     self.cut_off(kind, self.store.digest(id), part, to)?;
                     self.near = near;
                 }
                 to = (part.from, part.links);
             }
-            let whole = own + empty + parts.iter().flatten().count() * LINK;
-            return Ok(if fits { Cut { level, size: own + empty + size } } else { Cut { level: level.saturating_add(1), size: whole } });
+            return Ok(cut);
         }
     }
 
@@ -841,7 +921,7 @@ impl Writer<'_> {
                 cut
             }
             None => {
-                self.seal(kind, digest, part.cut, part.from, part.links)?;
+                self.seal(kind, digest, part.cut, part.cut.level, part.from, part.links)?;
                 part.cut
             }
         };
@@ -851,8 +931,8 @@ impl Writer<'_> {
         Ok(())
     }
 
-    /// Makes a node of all bytes and links from here on.
-    fn seal(&mut self, kind: u8, digest: Digest, cut: Cut, from: usize, links: usize) -> Result<()> {
+    /// Makes a node of all bytes and links from here on. `level`: of what is in it.
+    fn seal(&mut self, kind: u8, digest: Digest, cut: Cut, level: u8, from: usize, links: usize) -> Result<()> {
         let mut bytes = Vec::with_capacity(1 + self.out.len() - from);
         bytes.push(kind);
         bytes.extend(self.out.drain(from..));
@@ -860,10 +940,10 @@ impl Writer<'_> {
         if bytes.len() > MAX_NODE {
             return Err(Error::Value("a key or a value is too long for a node"));
         }
-        self.add(digest, bytes, links, Some(cut));
+        self.add(digest, bytes, links, Some(cut), level);
         Ok(())
     }
-    fn add(&mut self, digest: Digest, bytes: Vec<u8>, links: Vec<Digest>, cut: Option<Cut>) {
+    fn add(&mut self, digest: Digest, bytes: Vec<u8>, links: Vec<Digest>, cut: Option<Cut>, level: u8) {
         // Two parts of a public state can be alike
         if self.new.contains_key(&digest) {
             return;
@@ -874,44 +954,43 @@ impl Writer<'_> {
             // Every other link leads to a node that is there or was just made
             (None, None) => Link::Root(*link),
         });
-        let node = Node { digest, bytes, links: named.collect(), level: cut.map_or(0, |cut| cut.level), near: self.near };
+        let node = Node { digest, bytes, links: named.collect(), level, near: self.near };
         self.new.insert(digest, (self.made.len() as u32, cut));
         self.made.push((node, links));
     }
 
-    /// Writes the place of a value in a map that stands in the outermost one: as a node of its own, unless it is short.
+    /// Writes the place of an entry's value. A state of its own is only named, and so is what the cut takes off.
     fn entry(&mut self, id: Id, own: usize) -> Result<Cut> {
-        let (from, links) = (self.out.len(), self.links.len());
-        let cut = self.place(id, own)?;
-        if self.out[from] == STATE || cut.size - own <= self.nodes.cut / 8 {
-            return Ok(Cut { level: 0, size: cut.size });
+        let (digest, from, links) = (self.store.digest(id), self.out.len(), self.links.len());
+        if !self.nodes.states.contains(&digest) {
+            // Counted without the key: in a node of its own there is none
+            let (cut, alone) = self.place(id, 0)?;
+            if !self.nodes.cuts_off(alone) {
+                if own + cut.size <= self.nodes.cut {
+                    return Ok(Cut { size: own + cut.size, ..cut });
+                }
+                self.out.truncate(from);
+                self.links.truncate(links);
+                return Ok(self.place(id, own)?.0);
+            }
+            // An item of a list can be the same, and have its node already
+            if self.nodes.parts.contains_key(&digest) {
+                self.out.truncate(from);
+                self.links.truncate(links);
+            } else {
+                self.seal(TOP, digest, cut, alone.level, from, links)?;
+            }
+            self.values.push(digest);
         }
-        let digest = self.store.digest(id);
-        // An item of a list can be the same, and have its node already
-        if self.nodes.parts.contains_key(&digest) {
-            self.out.truncate(from);
-            self.links.truncate(links);
-        } else {
-            self.seal(TOP, digest, Cut { level: cut.level, size: cut.size - own }, from, links)?;
-        }
-        self.values.push(digest);
         self.out.push(STATE);
         self.out.extend(digest);
         self.links.push(digest);
-        Ok(Cut { level: 0, size: own + LINK })
+        Ok(Cut { level: 0, size: own + LINK, holds: true })
     }
 
-    /// Writes a place that has `own` bytes before it in the same part.
-    fn place(&mut self, id: Id, own: usize) -> Result<Cut> {
+    /// Writes a place that has `own` bytes before it in the same part. Its cut, and with `own` 0 that of what is in it.
+    fn place(&mut self, id: Id, own: usize) -> Result<(Cut, Cut)> {
         let mut own = own;
-        let digest = self.store.digest(id);
-        // Only in the entry of a map: this whole state, or an item of a list, can be the same as one of them
-        if own > 0 && self.nodes.states.contains(&digest) {
-            self.out.push(STATE);
-            self.out.extend(digest);
-            self.links.push(digest);
-            return Ok(Cut { level: 0, size: own + LINK });
-        }
         let (content, tag) = (self.store.content(id), self.out.len());
         self.out.push(0);
         if let Body::Blind { salt, .. } = self.store.body(id) {
@@ -926,7 +1005,7 @@ impl Writer<'_> {
             Body::Long(long) => if long.kind == Kind::Text { TEXT } else { BYTES },
             _ => VALUE,
         };
-        let whole = |size: usize| Ok(Cut { level: 0, size });
+        let whole = |size: usize| Ok((Cut::plain(size), Cut::plain(size)));
         match self.store.body(content) {
             Body::Short { size, bytes } => { self.value(&bytes[..*size as usize]); whole(own + 5 + *size as usize) }
             Body::Value(bytes) => { self.value(bytes); whole(own + 5 + bytes.len()) }
@@ -962,7 +1041,7 @@ impl Writer<'_> {
                     self.out.extend(&**self.nodes.pieces.get(one).ok_or(Error::Missing(*one))?);
                 }
                 let (bytes, links) = (self.out.split_off(from), self.links.split_off(links));
-                self.add(*one, bytes, links, None);
+                self.add(*one, bytes, links, None, 0);
             }
             self.out.push(CLOSED);
             self.out.extend(one);
@@ -974,18 +1053,9 @@ impl Writer<'_> {
         self.out.extend((bytes.len() as u32).to_le_bytes());
         self.out.extend(bytes);
     }
-    fn container(&mut self, count: u64, root: Id, of: Of, own: usize) -> Result<Cut> {
+    fn container(&mut self, count: u64, root: Id, of: Of, own: usize) -> Result<(Cut, Cut)> {
         self.out.extend(count.to_le_bytes());
-        if count == 0 {
-            return Ok(Cut { level: 0, size: own });
-        }
-        // Behind a list nothing stands in the outermost map any more
-        let entries = self.entries;
-        if let Of::List(_) = of {
-            self.entries = 2;
-        }
-        let cut = self.with(own, &[root], of);
-        self.entries = entries;
-        cut
+        let inside = if count == 0 { Cut::plain(own) } else { self.with(own, &[root], of)? };
+        Ok((Cut { level: 0, size: inside.size, holds: true }, inside))
     }
 }
