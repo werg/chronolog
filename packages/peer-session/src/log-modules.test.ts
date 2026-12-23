@@ -336,10 +336,9 @@ describe('topics bound on-log to pinned modules', () => {
       return { sql: { counter: r[0], probe: r[1], author: r[2] },
         vm: { counter: ctx.topicLastOpId('counter'), probe: ctx.topicLastOpId('probe'), author: ctx.authorLastOpId(who), time: ctx.authorLastOpTime(who) } };
     };
-    const outcome = (input, ctx) => input.sql ? openDb(null).query('SELECT chronolog_op(?)', [input.id]).rows : ctx.opOutcome(input.id);
     export default {
-      reduce(state, tx, ctx) { return { ok: true, state: tx.payload.id !== undefined ? outcome(tx.payload, ctx) : heads(tx.payload.who, ctx) }; },
-      query(state, input, ctx) { return input.id !== undefined ? outcome(input, ctx) : heads(input.who, ctx); },
+      reduce(state, tx, ctx) { return { ok: true, state: heads(tx.payload.who, ctx) }; },
+      query(state, input, ctx) { return heads(input.who, ctx); },
     };`
     for (const [topic, source] of [['counter', counter], ['probe', probe]] as const) {
       const module = `cas:sha256-${await a.cas.put(utf8(source), [], 'public')}`
@@ -361,14 +360,6 @@ describe('topics bound on-log to pinned modules', () => {
     expect(await a.session.query('app', 'probe', { who: owner.publicKeyHex })).toEqual({ sql: after, vm: { ...after, time: t0 + 2 } })
     const never = { counter: tick.factId, probe: asked.factId, author: null }
     expect(await a.session.query('app', 'probe', { who: stranger.publicKeyHex })).toEqual({ sql: never, vm: { ...never, time: null } })
-
-    // A fact's outcome is not state on a page log: an error, never a null
-    for (const sql of [false, true]) {
-      const refused = await a.session.authorCommand({ domain: 'app', topic: 'probe', command: 'ask', input: { id: tick.factId, sql } })
-      expect(refused.provisionalOutcome).toMatchObject({ status: 'rejected' })
-      expect(refused.provisionalOutcome?.reason).toMatch(/op_outcome:unavailable/u)
-      await expect(a.session.query('app', 'probe', { id: tick.factId, sql })).rejects.toThrow(/op_outcome:unavailable/u)
-    }
   }, 120_000)
 
   it('keeps offline writes across a reload and delivers them when back online', async () => {

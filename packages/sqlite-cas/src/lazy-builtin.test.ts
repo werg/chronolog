@@ -23,7 +23,7 @@ async function fixture(source: string) {
     imports: { 'app/m': `cas:sha256-${hash}` }, builtins: { 'chronolog:sqlite': SQLITE_CAS_BUILTIN_ID }, moduleSpecifier: 'app/m', exportName: 'default',
     logId: 'ab'.repeat(32), method: 'reduce', state: state as never, payload, topics: {},
     tx: { opId: 'c'.repeat(64), author: 'd'.repeat(64), authorTimestampMs: 1, operationId: 'op', payload } as never,
-    cas, casPartition: 'private', readOnly: false, executionState: null, publicOnly: false,
+    cas, casPartition: 'private', readOnly: false,
     maxMemoryBytes: 32 * 1024 * 1024, maxFuel: 2_000_000, reportUsage: true,
   })
 }

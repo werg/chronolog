@@ -85,7 +85,7 @@ async function harness() {
     imports: { 'app/m': `cas:sha256-${module}` }, builtins, moduleSpecifier: 'app/m', exportName: 'default', logId: 'ab'.repeat(32),
     method: 'reduce', state: null, payload, tx: TX, topics: { other: null, sqlOther: null }, cas, casPartition: 'private', readOnly: false,
     topicBindings: { other: { module: `cas:sha256-${other}`, export: 'default' }, sqlOther: { module: `cas:sha256-${sqlOther}`, export: 'default' } },
-    executionState: null, publicOnly: false, maxMemoryBytes: 64 * 1024 * 1024, maxFuel: 5_000_000, ...over,
+    maxMemoryBytes: 64 * 1024 * 1024, maxFuel: 5_000_000, ...over,
   })
   const sandbox = new QuickJsSandbox({ sqliteDriver })
   const setup = await sandbox.invoke(input({ kind: 'setup' }))
@@ -130,7 +130,7 @@ describe('sandbox host callbacks: a storage error is a host fault, whatever the 
     const input: ReducerInvocationInput = {
       imports: { 'app/m': `cas:sha256-${entry}` }, builtins: {}, moduleSpecifier: 'app/m', exportName: 'default', logId: 'ab'.repeat(32),
       method: 'reduce', state: null, payload: null, tx: TX, topics: {}, cas, casPartition: 'private', readOnly: false,
-      executionState: null, publicOnly: false, maxMemoryBytes: 16 * 1024 * 1024, maxFuel: 200_000,
+      maxMemoryBytes: 16 * 1024 * 1024, maxFuel: 200_000,
     }
     failing.add(dep)
     await expect(new QuickJsSandbox().invoke(input)).rejects.toBeInstanceOf(HostFaultError)

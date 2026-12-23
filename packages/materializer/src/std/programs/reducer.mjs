@@ -100,12 +100,6 @@ export function componentProgram(component) {
       }
       return program.query(state, envelope, ctx);
     },
-    ...(typeof component.onConflict !== 'function' ? {} : {
-      onConflict(state, tx, ctx, failure) {
-        const { args } = invocation(tx.payload, 'command', commands, ctx);
-        return component.onConflict(state, { ...tx, payload: { ...argumentsObject(args, ctx), action: tx.payload.command } }, ctx, failure);
-      },
-    }),
   };
 }
 export default defineReducer;

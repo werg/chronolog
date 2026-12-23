@@ -468,29 +468,6 @@ export const sqlDatabaseComponent = {
     return { ok: false, code: 'unknown_action' };
   },
 
-  onConflict(state, tx, ctx, failure) {
-    const cur = normalizeSqlState(state, ctx.config);
-    const cfg = ctx.config && typeof ctx.config === 'object' ? ctx.config : {};
-    const allowPublicWrite = cfg.allowPublicWrite === true;
-    const isAdmin = hasCapability(ctx, 'administrator', tx.author);
-    const isWriter = tx.guest !== undefined || allowPublicWrite || isAdmin || hasCapability(ctx, 'writer', tx.author);
-    if (!isWriter) return { ok: false, code: 'writer_required' };
-    const db = openDb(cur.dbRoot);
-    try {
-      recordConflict(db, tx, failure);
-      const dbRoot = db.commit();
-      return {
-        ok: true,
-        state: { ...cur, dbRoot },
-        events: [{ topic: 'sql.conflict_recorded', payload: { opId: tx.opId, code: (failure && failure.code) || 'assumption:failed', detail: (failure && failure.detail) || null } }],
-      };
-    } catch (err) {
-      return { ok: false, code: extractSqlErrorCode(err), detail: String(err && err.message ? err.message : err) };
-    } finally {
-      db.close();
-    }
-  },
-
   query(state, input, ctx) {
     const cur = normalizeSqlState(state, ctx.config);
     if (input === null || input === undefined) {

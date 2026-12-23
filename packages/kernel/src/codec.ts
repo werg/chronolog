@@ -166,7 +166,7 @@ export type UnifiedDerivationInput = UnifiedDerivationInputPublic | UnifiedDeriv
 
 export interface DerivationRecordV2 {
   readonly format: 'chronolog-drv/v2'
-  readonly profile: 'quickjs-inline' | 'wasi-cas-v1' | 'chronolog-replay-v1' | 'wasi-proc-v2' | 'wasi-proc-v3' | 'riscv-linux-v1' | 'wasm-continuation-v1' | 'external'
+  readonly profile: 'quickjs-inline' | 'wasi-cas-v1' | 'wasi-proc-v2' | 'wasi-proc-v3' | 'riscv-linux-v1' | 'wasm-continuation-v1' | 'external'
   readonly fn: string
   readonly inputs: readonly UnifiedDerivationInput[]
   readonly params: Readonly<Record<string, unknown>>
@@ -612,18 +612,6 @@ export function verifyEnvelopeOuter(
   } catch {
     return { ok: false, reason: 'ENVELOPE_MALFORMED' }
   }
-}
-
-export function isAnonymousAuthor(author: Uint8Array): boolean {
-  if (author.length !== MLDSA65_PUBLIC_KEY_BYTES) return false
-  for (let i = 0; i < author.length; i++) {
-    if (author[i] !== 0) return false
-  }
-  return true
-}
-
-export function makeAnonymousAuthor(): Uint8Array {
-  return new Uint8Array(MLDSA65_PUBLIC_KEY_BYTES)
 }
 
 export { bytesToHex, hexToBytes }

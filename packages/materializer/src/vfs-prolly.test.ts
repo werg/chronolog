@@ -37,8 +37,6 @@ async function vfsHarness(options: { readonly maxFuel?: number; readonly cas?: C
     topics: options.topics ?? {},
     config: { allowPublicWrite: true, ...(options.policy === undefined ? {} : { policy: options.policy }) },
     ...(options.administrator === true ? { authorityGrants: { ['c'.repeat(64)]: ['administrator'] } } : {}),
-    executionState: null,
-    publicOnly: false,
     cas,
     casPartition: 'public' as const,
     maxMemoryBytes: 256 * 1024 * 1024,
@@ -563,7 +561,7 @@ it('serves chronolog:blob blob@2 with read, and blob-stat@1 with size only', asy
   const reduce = async (builtins: Record<string, string>) => {
     const res = await sandbox.invoke({
       imports: { 'test/blob': module }, builtins, moduleSpecifier: 'test/blob', exportName: 'default', logId: LOG, topics: {}, config: {},
-      executionState: null, publicOnly: false, cas, casPartition: 'public', maxMemoryBytes: 64 * 1024 * 1024, maxFuel: 10_000,
+      cas, casPartition: 'public', maxMemoryBytes: 64 * 1024 * 1024, maxFuel: 10_000,
       method: 'reduce', state: null, payload: { ref }, readOnly: false,
       tx: { logId: LOG, opId: '1'.padStart(64, '0'), author: 'c'.repeat(64), authorTimestampMs: 1, operationId: '1'.padStart(64, '0') },
     })

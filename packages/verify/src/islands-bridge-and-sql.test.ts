@@ -139,8 +139,6 @@ describe('Verification Islands 1 & 2 — vm-json-bridge & sqlite-cas/RLS', () =>
               operationId: 'op-bridge',
               visibility: 'public',
             },
-            executionState: null,
-            publicOnly: true,
             topics: { probe: state },
             cas,
             casPartition: 'public',

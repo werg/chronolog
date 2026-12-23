@@ -13,7 +13,7 @@ import type {
   SqliteQueryResult,
 } from '@chronolog/materializer/sqlite-driver'
 
-export const SQLITE_CAS_BUILTIN_ID = 'sqlite-cas@1#sha256-972cd7a37ab329d2fcfd6abfa0db71407b70324b4c79730f69949669420f4e63'
+export const SQLITE_CAS_BUILTIN_ID = 'sqlite-cas@1#sha256-3194a5d9adf2129344a250066c47924e67bd96d0f0a4499c81dbbcbefd9079b2'
 import type { JsonValue } from '@chronolog/protocol'
 import { MerklePageFile } from '@chronolog/records'
 
@@ -51,7 +51,7 @@ interface EmscriptenSqliteModule {
   _free(ptr: number): void
   _chronolog_init(): number
   _chronolog_set_context(actorPtr: number, opIdPtr: number, factIdPtr: number, opTimeMs: number): void
-  _chronolog_set_tx_meta(operationIdPtr: number, visibilityPtr: number, isReadOnly: number): void
+  _chronolog_set_tx_meta(operationIdPtr: number, visibilityPtr: number): void
   _chronolog_set_mode(mode: number): void
   _chronolog_open(): number
   _chronolog_close(db: number): number
@@ -83,14 +83,10 @@ interface EmscriptenSqliteModule {
     ddlAuthorize(action: number, arg1: string, arg2: string): number
     topicJson?(name: string): string | null
     topicLastOpId?(name: string): string | null
-    opOutcome?(opId: string): string | null
     authorLastOpId?(author: string): string | null
     topicQueryJson?(topic: string, inputJson: string): string | null
     topicsCount?(): number
     topicsCol?(row: number, col: number): string | null
-    historyCount?(): number
-    historyCol?(row: number, col: number): string | null
-    historyNum?(row: number, col: number): number
     can?(capability: string, actor: string): boolean
     /** Called every 1000 VDBE opcodes; nonzero interrupts the statement (fuel exhausted). */
     progress?(): number
@@ -267,9 +263,6 @@ export async function createSqliteCasDriver(options: CreateSqliteCasDriverOption
       topicLastOpId(name) {
         return readIntrospection(() => activeIntrospection?.topicLastOpId?.(name) ?? null, null)
       },
-      opOutcome(opId) {
-        return readIntrospection(() => activeIntrospection?.opOutcome?.(opId) ?? null, null)
-      },
       authorLastOpId(author) {
         return readIntrospection(() => activeIntrospection?.authorLastOpId?.(author) ?? null, null)
       },
@@ -316,30 +309,9 @@ export async function createSqliteCasDriver(options: CreateSqliteCasDriverOption
           return null
         }, null)
       },
-      historyCount() {
-        return activeIntrospection?.history?.length ?? 0
-      },
-      historyCol(row, col) {
-        const item = activeIntrospection?.history?.[row]
-        if (item === undefined) return null
-        if (col === 1) return item.opId
-        if (col === 2) return item.author
-        if (col === 3) return item.operationId
-        if (col === 5) return item.visibility
-        if (col === 6) return item.outcome
-        if (col === 7) return item.rejectionCode
-        return null
-      },
       progress() {
         if (activeFuel === null) return 0
         try { activeFuel.meter.chargeResource('sqlSteps', 1000, 1); return 0 } catch { return 1 }
-      },
-      historyNum(row, col) {
-        const item = activeIntrospection?.history?.[row]
-        if (item === undefined) return 0
-        if (col === 0) return item.seq
-        if (col === 4) return item.authorTimestampMs
-        return 0
       },
     }
 
@@ -431,7 +403,7 @@ export async function createSqliteCasDriver(options: CreateSqliteCasDriverOption
           })
           withCString(mod, openOpts.introspection?.operationId ?? '', opNamePtr => {
             withCString(mod, openOpts.introspection?.visibility ?? '', visPtr => {
-              mod._chronolog_set_tx_meta(opNamePtr, visPtr, openOpts.readOnly ? 1 : 0)
+              mod._chronolog_set_tx_meta(opNamePtr, visPtr)
             })
           })
         }

@@ -123,23 +123,17 @@ export interface WasmCallHostContext extends WasmPolicy {
 
 export interface WasmReducerInvocationInput {
   readonly wasmHash: string
-  readonly method: 'reduce' | 'query' | 'describe' | 'onConflict'
+  readonly method: 'reduce' | 'query' | 'describe'
   /** Lowercase-hex log id (envelope `logId`). */
   readonly logId: string
   readonly state: JsonValue
   readonly payload: JsonValue
   readonly tx?: {
     readonly logId?: string
-    readonly importedFrom?: JsonValue
     readonly opId: string
     readonly author: string
     readonly authorTimestampMs: number
     readonly operationId: string
-  }
-  readonly conflict?: {
-    readonly code: string
-    readonly detail?: string
-    readonly checkIndex?: number
   }
   readonly topics: Readonly<Record<string, JsonValue>>
   readonly config?: JsonValue
@@ -545,7 +539,6 @@ export class WasmSandbox {
         state: input.state,
         payload: input.payload,
         tx: input.tx === undefined ? null : { ...input.tx, payload: input.payload },
-        conflict: input.conflict ?? null,
         topics: input.topics,
         config: input.config ?? null,
         logId: input.logId,

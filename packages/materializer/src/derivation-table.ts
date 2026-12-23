@@ -1629,9 +1629,6 @@ export class DerivationTable implements DeriveHost {
       state,
       payload,
       topics: log?.topics ?? {},
-      executionState: null,
-      // The view is already what the asking reducer may read (its domain's readable topics)
-      publicOnly: log === undefined && partition === 'public',
       cas: this.#options.cas,
       casPartition: partition,
       readOnly: method === 'query',
@@ -1820,8 +1817,6 @@ export class DerivationTable implements DeriveHost {
         state: topicState,
         payload: query,
         topics: view.topics,
-        executionState: null,
-        publicOnly: partition === 'public',
         ...(binding.config !== undefined ? { config: binding.config } : {}),
         cas: this.#options.cas,
         casPartition: partition,

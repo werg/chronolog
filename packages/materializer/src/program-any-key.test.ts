@@ -32,7 +32,7 @@ async function programs() {
     const res = await sandbox.invoke({
       imports, builtins: {}, moduleSpecifier: spec, exportName, method: 'reduce', logId: 'cd'.repeat(32), state, payload, topics: {},
       tx: { logId: 'cd'.repeat(32), author: AUTHOR, authorTimestampMs: seq, operationId: opId, opId, updates: [{ topic: 't', input: payload }], updateIndex: 0, visibility: 'public' },
-      authorityGrants: { [AUTHOR]: ['read', 'write', 'reader', 'writer', 'admin', 'administrator'] }, cas, casPartition: 'public', readOnly: false, publicOnly: false, executionState: null,
+      authorityGrants: { [AUTHOR]: ['read', 'write', 'reader', 'writer', 'admin', 'administrator'] }, cas, casPartition: 'public', readOnly: false,
       maxMemoryBytes: 32 * 1024 * 1024, maxFuel: 500_000,
     })
     if (!res.ok) throw new Error(`${res.code}: ${res.detail ?? ''}`)

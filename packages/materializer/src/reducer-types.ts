@@ -20,14 +20,6 @@ export type ReducerCapability =
   /** A capability the log declares (`capability`), such as `escrow.arbiter`. */
   | `${string}.${string}`
 
-export interface ReducerCommandRequestIdentity {
-  readonly logId: string
-  readonly topic: string
-  readonly partition: string
-  readonly author: string
-  readonly commandId: string
-}
-
 export interface ReducerEvent {
   readonly topic: string
   readonly type?: string
@@ -45,12 +37,7 @@ export interface ReducerTx<TPayload extends ReducerJsonValue = ReducerJsonValue>
   readonly logId?: string
   readonly visibility?: 'public' | 'encrypted'
   readonly updateIndex?: number
-  readonly request?: ReducerCommandRequestIdentity
-  readonly requestKey?: string
   readonly intent?: string
-  readonly importedFrom?: ReducerJsonValue
-  readonly historyInclusion?: ReducerJsonValue
-  readonly attestation?: { readonly payload: ReducerJsonValue; readonly signature: string }
   readonly updates?: readonly { readonly topic: string; readonly input: ReducerJsonValue }[]
   /**
    * Present when the author wrote without joining (a guest: a grant to `@anyone`, `@signed-in` or its key gives it `write`): the account its
@@ -71,8 +58,6 @@ export interface ReducerContext<TConfig extends ReducerJsonValue = ReducerJsonVa
   readonly logId: string | null
   /** The topic's binding configuration, deep-frozen. */
   readonly config: TConfig
-  /** Deep-frozen immutable views/context produced by the pinned interpretation program. */
-  readonly views: ReducerJsonValue
   /** Read another visible topic's current state (deep-frozen). */
   topic<T extends ReducerJsonValue = ReducerJsonValue>(name: string): T | undefined
   /** Execute a nested read-only query against another visible topic. */
@@ -81,8 +66,6 @@ export interface ReducerContext<TConfig extends ReducerJsonValue = ReducerJsonVa
   can(capability: ReducerCapability, actor?: string): boolean
   /** Immediately reject the current operation with a deterministic machine code. */
   reject(code: string, detail?: string): never
-  /** Look up a prior operation's committed outcome in the visible partition. */
-  opOutcome(opId: string): 'accepted' | 'rejected' | null
   /** Look up the last accepted operation ID that mutated `topic`. */
   topicLastOpId(topic: string): string | null
   /** Look up the last accepted operation ID authored by `author`. */
@@ -147,12 +130,6 @@ export interface ReducerDescription {
   readonly queries?: readonly ReducerCommandDescription[]
 }
 
-export interface ReducerAssumptionFailure {
-  readonly code: string
-  readonly detail?: string
-  readonly checkIndex?: number
-}
-
 export interface ReducerModule<
   TState extends ReducerJsonValue = ReducerJsonValue,
   TPayload extends ReducerJsonValue = ReducerJsonValue,
@@ -163,12 +140,6 @@ export interface ReducerModule<
   reduce(state: TState | null, tx: ReducerTx<TPayload>, ctx: ReducerContext<TConfig>): ReducerOutcome<TState>
   query?(state: TState | null, input: TQueryInput | null, ctx: ReducerContext<TConfig>): TQueryOutput
   describe?(state: TState | null, ctx: ReducerContext<TConfig>): ReducerDescription
-  onConflict?(
-    state: TState | null,
-    tx: ReducerTx<TPayload>,
-    ctx: ReducerContext<TConfig>,
-    failure: ReducerAssumptionFailure,
-  ): ReducerOutcome<TState>
 }
 
 export interface ChronologInputSchema {
@@ -276,35 +247,10 @@ export interface ChronologDefinedReducerSpec<
     | readonly ((nextState: TState, args: ReducerJsonValue, tx: ReducerTx, ctx: ReducerContext<TConfig>, prevState: TState) => boolean | ReducerOutcome<TState> | void)[]
 }
 
-export interface InterpretationFact {
-  readonly opId: string
-  readonly author: string
-  readonly authorTimestampMs: number
-  readonly operationId: string
-  readonly visibility: 'public' | 'encrypted'
-  readonly group?: string
-  readonly epoch?: number
-  readonly updates?: readonly { readonly topic: string; readonly input: ReducerJsonValue }[]
-}
-
-export interface DeriveInterpretation<TConfig extends ReducerJsonValue = ReducerJsonValue> {
-  derive(
-    input: {
-      readonly facts: readonly InterpretationFact[]
-      readonly proposal?: ReducerJsonValue
-      readonly dependencies?: Readonly<Record<string, ReducerJsonValue>>
-    },
-    ctx: ReducerContext<TConfig>,
-  ): {
-    readonly order: readonly string[]
-    readonly context?: ReducerJsonValue
-  }
-}
-
 /**
  * Zero-overhead TypeScript helper for raw Chronolog reducer modules.
  * Compiles away to an identity return while giving full type inference for
- * `state`, `tx`, `ctx`, `query`, `describe`, and `onConflict`.
+ * `state`, `tx`, `ctx`, `query` and `describe`.
  */
 export function typedReducer<
   TState extends ReducerJsonValue = ReducerJsonValue,

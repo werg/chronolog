@@ -75,7 +75,7 @@ describe('QuickJS string marshalling', () => {
       const res = await sandbox.invoke({
         imports: { 'test/strings': `cas:sha256-${hash}` }, builtins: { 'chronolog:crypto': CRYPTO_BUILTIN_ID }, moduleSpecifier: 'test/strings',
         exportName: 'default', logId: 'ab'.repeat(32), method: 'query', state: { units, strings, byKey }, payload: null, topics: {}, cas,
-        casPartition: 'public', readOnly: true, executionState: null, publicOnly: false, maxMemoryBytes: 64 * 1024 * 1024, maxFuel: 2_000_000,
+        casPartition: 'public', readOnly: true, maxMemoryBytes: 64 * 1024 * 1024, maxFuel: 2_000_000,
       })
       if (!res.ok) throw new Error(`${res.code}: ${res.detail ?? ''}`)
       const { out, received, lookedUp } = res.value as { out: [string, string, string, string][]; received: [string, string, string][]; lookedUp: JsonValue[] }

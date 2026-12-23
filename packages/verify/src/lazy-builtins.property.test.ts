@@ -54,7 +54,7 @@ describe('heavy builtins: loading never changes replay', () => {
       imports: { 'app/m': `cas:sha256-${hash}` }, builtins: { 'chronolog:sqlite': SQLITE_CAS_BUILTIN_ID }, moduleSpecifier: 'app/m', exportName: 'default',
       logId: 'ab'.repeat(32), method: 'reduce', state: state as never, payload: payload, topics: {},
       tx: { opId: i.toString(16).padStart(64, '0'), author: 'd'.repeat(64), authorTimestampMs: i, operationId: `op${i}` },
-      cas, casPartition: 'private', readOnly: false, executionState: null, publicOnly: false,
+      cas, casPartition: 'private', readOnly: false,
       maxMemoryBytes: 32 * 1024 * 1024, maxFuel: 2_000_000, reportUsage: true,
     })
     /** Replay `ops`, retrying an interrupted call as a fold does on its next pass. */

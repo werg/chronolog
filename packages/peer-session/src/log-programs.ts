@@ -148,8 +148,8 @@ function namedValues(parts: readonly FactPart[]): unknown[] {
     if (part.kind === 'command') named.push(part.input)
     // An import names what the command it carries names
     else if (part.kind === 'import') named.push(...namedValues(part.fact.parts))
-    // [kind, derivationHash, outputRoot, height, runtime, targetIntentId, stepsRef, context]
-    else if (part.kind === 'assertion' && part.relation === 'claim') named.push(part.tuple[2], part.tuple[7])
+    // [kind, derivationHash, outputRoot, height, runtime, targetIntentId, context]
+    else if (part.kind === 'assertion' && part.relation === 'claim') named.push(part.tuple[2], part.tuple[6])
     else if (part.kind === 'assertion' && part.relation === 'bind') {
       const a = partToAssertion(part)
       if (a?.relation === 'bind') named.push(a.module, a.imports, a.config ?? null, a.initialState ?? null)
@@ -240,13 +240,7 @@ export function createModuleProgram(binding: BindRegister, options: ModuleProgra
       ...(binding.config !== undefined ? { config: binding.config as JsonValue } : {}),
       logId: options.logId,
       topics: topics as Readonly<Record<string, JsonValue>>,
-      // The fold's own history is its heads: a page log keeps no execution state
-      executionState: null,
       foldHeads,
-      // The fold already hands a program only the topics its domain may read (`readableTopics`), so
-      // a public domain's programs read and query each other (`publicOnly` is the v2 private-log
-      // rule that public operations read `$*` topics alone)
-      publicOnly: false,
       cas: options.cas,
       casPartition: partitionOf(label),
       maxMemoryBytes,
@@ -272,7 +266,6 @@ export function createModuleProgram(binding: BindRegister, options: ModuleProgra
       if (unrunnable !== null) throw unrunnable
       const invocation: ReducerInvocationInput = {
         ...base({ label: ctx.label, topics: ctx.readableTopics(), topicPrograms: ctx.topicPrograms(), authorityGrants: ctx.authorityGrants(), declaredCapabilities: ctx.declaredCapabilities(), foldHeads: ctx.foldHeads() }),
-        localViewReader: (d, v, k) => ctx.importLocalView(d, v, k) as JsonValue | undefined,
         // A step runs only on state that stays: where the fold may still change what this read, it reads again first
         ...(derive === undefined ? {} : { derive: {
           answer: (request, view, factId) => derive.answer(request, view, factId),

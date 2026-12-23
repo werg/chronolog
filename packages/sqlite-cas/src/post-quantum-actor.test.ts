@@ -39,7 +39,7 @@ describe('SQLite ML-DSA-65 identity boundary', () => {
           moduleSpecifier: 'app/actor', exportName: 'default', method: 'reduce',
           logId: 'd'.repeat(64), state: null, payload: null, topics: {},
           tx: { author, opId, operationId: 'actor-check', authorTimestampMs: 1 },
-          cas, casPartition: 'private', readOnly: false, executionState: null, publicOnly: false,
+          cas, casPartition: 'private', readOnly: false,
           maxMemoryBytes: 16 * 1024 * 1024, maxFuel: 100_000,
         })
         expect(result).toEqual({ ok: true, value: { ok: true, state: [author, author, opId] } })

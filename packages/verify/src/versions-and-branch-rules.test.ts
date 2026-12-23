@@ -125,8 +125,6 @@ describe('Version, sandbox and branch rules (fast-check)', () => {
             },
             topics: {},
             readOnly: false,
-            executionState: null,
-            publicOnly: true,
             maxMemoryBytes: 32 * 1024 * 1024,
             maxFuel: 50_000,
           })

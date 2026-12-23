@@ -41,7 +41,7 @@ it('accepts and rejects the same bounded schema language in tools and actual pin
     const result = await sandbox.invoke({
       imports: { 'app/schema-test': `cas:sha256-${program}`, ...std }, builtins: {}, moduleSpecifier: 'app/schema-test', exportName: 'default',
       method: 'query', state: null, payload: vectors, tx: { opId: '0'.repeat(64), author: '1'.repeat(3904), authorTimestampMs: 1, operationId: 'validate' }, topics: {}, cas, casPartition: 'public', readOnly: true,
-      executionState: null, publicOnly: false, maxMemoryBytes: 16 * 1024 * 1024, maxFuel: 50_000_000, logId: 'ab'.repeat(32),
+      maxMemoryBytes: 16 * 1024 * 1024, maxFuel: 50_000_000, logId: 'ab'.repeat(32),
     })
     expect(result).toEqual({ ok: true, value: vectors.map(item => validateInput(item.schema, item.value)) })
     for (const item of vectors) {
@@ -79,7 +79,7 @@ it('applies the same full input byte boundary inside pinned execution', async ()
     const result = await sandbox.invoke({
       imports: { 'app/schema-boundary': `cas:sha256-${program}`, ...std }, builtins: {}, moduleSpecifier: 'app/schema-boundary', exportName: 'default',
       method: 'query', state: null, payload: null, tx: { opId: '0'.repeat(64), author: '1'.repeat(3904), authorTimestampMs: 1, operationId: 'boundary' }, topics: {}, cas, casPartition: 'public', readOnly: true,
-      executionState: null, publicOnly: false, maxMemoryBytes: 128 * 1024 * 1024, maxFuel: 1_000_000_000, logId: 'ab'.repeat(32),
+      maxMemoryBytes: 128 * 1024 * 1024, maxFuel: 1_000_000_000, logId: 'ab'.repeat(32),
     })
     expect(result).toEqual({ ok: true, value: [true, false] })
     expect(parseApplicationInput(true, 'x'.repeat(JSON_VALUE_LIMITS.maxBytes - 2))).toHaveLength(JSON_VALUE_LIMITS.maxBytes - 2)

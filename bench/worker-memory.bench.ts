@@ -40,7 +40,7 @@ export default { reduce(state, tx) {
     const reducer = await cas.put(utf8(await standardProgramSource('chronolog/reducer')), [], 'public')
     const base = {
       builtins: {}, exportName: 'default', logId: 'ab'.repeat(32), topics: {}, cas, casPartition: 'private' as const, readOnly: false,
-      executionState: null, publicOnly: false, maxMemoryBytes: 64 * 1024 * 1024, maxFuel: 2_000_000,
+      maxMemoryBytes: 64 * 1024 * 1024, maxFuel: 2_000_000,
       tx: { opId: '0'.repeat(64), author: '1'.repeat(64), authorTimestampMs: 1, operationId: 'x' },
     }
     const sandbox = new QuickJsSandbox({ sqliteDriver: await createSqliteCasDriver() })

@@ -30,8 +30,6 @@ async function harness(app: Record<string, string> = {}) {
       tx: { logId: LOG, opId, author, authorTimestampMs: 1_700_000_000_000 + seq, operationId: opId },
       topics: {},
       authorityGrants: { [ADMIN]: ['reader', 'writer', 'administrator', 'publisher'], [PUBLISHER]: ['reader', 'writer', 'publisher'] },
-      executionState: null,
-      publicOnly: true,
       cas,
       casPartition: 'public',
       readOnly: method !== 'reduce',

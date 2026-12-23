@@ -22,7 +22,6 @@ import {
   canonicalEventPayload,
   canonicalJson,
   DEFAULT_RUNTIME_MANIFEST,
-  isControlTopic,
   normalizeJsonValue,
   type JsonValue,
   type CommandRequestIdentity,
@@ -78,7 +77,6 @@ import { PROVIDED_BUILTINS, type BuiltinRuntime } from './builtin-runtime.js'
 import { DERIVE_MODULE_SHIM, DerivationPendingError, type DeriveHost, type DeriveRequest, type DeriveView } from './derive-bridge.js'
 import { jsonDigest } from './json-tree.js'
 import { ensureVmImageSlot, hasVmImageSlot, retainVmImage, retireVmImageSlot, touchVmImage, vmImageSlot } from './quickjs-images.js'
-import { executionAuthorHead, executionReceipt, executionTopicHead, publicExecutionView, type ExecutionStateView } from './execution-view.js'
 import { HostFaultError, MissingContentNodesError, MissingDependencyError, MissingPageFileError, OperationalTimeoutError, PendingWasmCompileError, programError, programErrorText, UnsupportedReducerRuntimeError } from './sandbox-errors.js'
 import { guardedCasOf, hostFaultOf } from './cas-fault-guard.js'
 export { HostFaultError, MissingDependencyError, OperationalTimeoutError, UnsupportedReducerRuntimeError, UnsupportedInterpretationScopeError } from './sandbox-errors.js'
@@ -301,9 +299,6 @@ export interface QuickJsSandboxOptions {
 /** A domain fold's topic and author heads; authors by principal id (`authorHeadKey`), asked by public key or principal id. */
 export type InvocationFoldHeads = DomainFoldHeads
 
-/** What a page-log program gets for a fact's outcome (`ctx.opOutcome`, SQL `chronolog_op`). */
-export const OP_OUTCOME_UNAVAILABLE = 'op_outcome:unavailable: a page-log program cannot read a fact\'s outcome (a checkpoint carries none); read topic or author last writes'
-
 /** A history lookup a page-log fold cannot answer: the program gets it as an ordinary error. */
 class FoldHistoryUnavailableError extends Error {}
 
@@ -311,7 +306,7 @@ const HOST_READ_PENDING_BRAND = Symbol.for('chronolog.host-read-pending')
 
 /**
  * A synchronous read the invocation's host answers asynchronously is not held yet (on a reducer
- * worker: `ctx.importLocalView`, answered by the session, see `HOST_READS` in `reducer-host.ts`).
+ * worker: a topic state page, answered by the session, see `HOST_READS` in `reducer-host.ts`).
  * Like a pending derivation it is uncatchable: the attempt ends, `load()` fetches what it needs,
  * and the invocation runs again from the start. Only the final attempt's meter and result are
  * reported, so outcome and fuel are those of a host that answered at once.
@@ -332,19 +327,7 @@ function unknownFoldHead(kind: 'topic' | 'author', key: string): string {
   return `fold_heads:unknown: this fold keeps no history, so it does not know the last write of ${kind} ${key.slice(0, 16)}`
 }
 
-export interface AssumptionFailureInfo {
-  readonly code: string
-  readonly detail?: string
-  readonly checkIndex?: number
-}
-
 export interface ReducerInvocationInput {
-  /** Immutable genesis dependency restriction, inherited by every nested invocation. */
-  readonly executionEnvironment?: 'on-log' | undefined
-  /** Exact immutable context produced by the interpretation program; never ambient host state. */
-  readonly interpretationContext?: JsonValue | undefined
-  /** Public context for a nested control query originating in a private interpreter domain. */
-  readonly publicInterpretationContext?: JsonValue | undefined
   /** Logical request identity for pure stable effect IDs; never a release authorization. */
   readonly effectIdentity?: InvocationEffectIdentity | undefined
   /**
@@ -356,13 +339,11 @@ export interface ReducerInvocationInput {
   /** The capabilities the log declares (`capability` facts), sorted: programs may ask for these besides the standard words. */
   readonly declaredCapabilities?: readonly string[] | undefined
   /**
-   * A page-log domain fold's own history as data (`DomainFoldHeads` of `@chronolog/kernel`), read
-   * instead of `executionState`: `ctx.topicLastOpId` / SQL `chronolog_topic_last_op` and
-   * `ctx.authorLastOpId` / `ctx.authorLastOpTime` / SQL `chronolog_author_last_op` answer from it,
-   * and a fold that keeps no history (`known` false: an ephemeral topic) throws
-   * (`fold_heads:unknown`) rather than answering null. A page log keeps no outcome per fact as
-   * state (a reader starting from a checkpoint holds none before it), so with it `ctx.opOutcome`
-   * / SQL `chronolog_op` throw (`op_outcome:unavailable`).
+   * The domain fold's last writes as data (`DomainFoldHeads` of `@chronolog/kernel`):
+   * `ctx.topicLastOpId` / SQL `chronolog_topic_last_op` and `ctx.authorLastOpId` /
+   * `ctx.authorLastOpTime` / SQL `chronolog_author_last_op` answer from them. A fold that keeps
+   * none (`known` false: an ephemeral topic) throws (`fold_heads:unknown`) rather than answering
+   * null; without a fold they are null.
    */
   readonly foldHeads?: InvocationFoldHeads | undefined
   /**
@@ -372,8 +353,6 @@ export interface ReducerInvocationInput {
   readonly results?: JsonValue | undefined
   /** `ctx.resultOf(i)`: what the updates before this one in its write answered, by their place. */
   readonly earlierResults?: readonly JsonValue[]
-  /** Optional local incremental Datalog/Prolly view lookup callback (`ctx.importLocalView`). */
-  readonly localViewReader?: ((domain: string, viewName: string, key: string) => JsonValue | undefined) | undefined
   readonly imports: Readonly<Record<string, string>>
   readonly builtins: Readonly<Record<string, string>>
   /**
@@ -397,9 +376,9 @@ export interface ReducerInvocationInput {
   /** When true, module resolution forbids fallback to ambient `$reducers.imports`. */
   readonly closedImports?: boolean
   readonly exportName: string
-  readonly method: 'reduce' | 'query' | 'describe' | 'onConflict' | 'derive'
+  readonly method: 'reduce' | 'query' | 'describe' | 'derive'
   /**
-   * Lowercase-hex log id exposed read-only as `ctx.logId` on every reduce/query/describe/onConflict
+   * Lowercase-hex log id exposed read-only as `ctx.logId` on every reduce/query/describe
    * invocation. `null` only for log-independent derivations (`derive`).
    */
   readonly logId: string | null
@@ -407,13 +386,8 @@ export interface ReducerInvocationInput {
   readonly payload: JsonValue
   readonly tx?: {
     readonly logId?: string
-    readonly request?: CommandRequestIdentity
-    readonly requestKey?: string
     readonly intent?: string
     readonly updateIndex?: number
-    readonly importedFrom?: JsonValue
-    readonly historyInclusion?: JsonValue
-    readonly attestation?: { readonly payload: JsonValue; readonly signature: string }
     readonly opId: string
     /**
      * Page log: the fact id of the write being folded (every part of a multi-part write shares
@@ -427,32 +401,6 @@ export interface ReducerInvocationInput {
     readonly visibility?: 'public' | 'encrypted'
     readonly updates?: readonly { readonly topic: string; readonly input: JsonValue }[]
   }
-  readonly conflict?: AssumptionFailureInfo
-  /** In-memory heads and outcomes for standalone calls. A page log supplies foldHeads instead. */
-  readonly executionState: ExecutionStateView | null
-  /** Restrict visible topics to controls, independently of whether CAS access is public-only. */
-  readonly publicOnly: boolean
-  readonly txVisibility?: 'public' | 'encrypted'
-  /** Local top-level query diagnostics only. Never available to reductions or nested queries. */
-  readonly historyRows?: readonly {
-    readonly seq: number
-    readonly opId: string
-    readonly author: string
-    readonly operationId: string
-    readonly authorTimestampMs: number
-    readonly visibility: 'public' | 'encrypted'
-    readonly outcome: 'accepted' | 'rejected'
-    readonly rejectionCode: string | null
-  }[] | (() => readonly {
-    readonly seq: number
-    readonly opId: string
-    readonly author: string
-    readonly operationId: string
-    readonly authorTimestampMs: number
-    readonly visibility: 'public' | 'encrypted'
-    readonly outcome: 'accepted' | 'rejected'
-    readonly rejectionCode: string | null
-  }[])
   /** Visible topic states; read lazily by `ctx.topic()` / `ctx.query()` through host calls. */
   readonly topics: Readonly<Record<string, JsonValue>>
   /**
@@ -535,14 +483,6 @@ export function put(bytes, links = []) { return _casPut(bytes instanceof Uint8Ar
 export function get(hash) { return _casGet(hash); }
 `
 
-/** `blob-stat@1`: a blob's size. */
-const BLOB_STAT_V1_ID = 'blob-stat@1'
-const BLOB_STAT_V1_SHIM = `
-const _h = globalThis.__chronologHost;
-const _size = _h.blobSize;
-delete _h.blobSize; delete _h.blobRead;
-export function size(ref) { return _size(ref); }
-`
 
 /** `blob@2`: a blob's size, and a range of its bytes. */
 const BLOB_MODULE_SHIM = `
@@ -645,7 +585,7 @@ ${REDUCER_REJECTION_PRELUDE}
 const _stringify = JSON.stringify;
 ${VIEW_PRELUDE}
 [JSON, JSON.parse, _stringify, String, Object.is,
-  (topic, query, can, opOutcome, topicLastOpId, authorLastOpId, authorLastOpTime, effectId, importLocalView, results, resultOf, config, logId, views) => _freeze({ views, logId, topic, query, can, reject: __reject, opOutcome, topicLastOpId, authorLastOpId, authorLastOpTime, importLocalView, results, resultOf, config,
+  (topic, query, can, topicLastOpId, authorLastOpId, authorLastOpTime, effectId, results, resultOf, config, logId) => _freeze({ logId, topic, query, can, reject: __reject, topicLastOpId, authorLastOpId, authorLastOpTime, results, resultOf, config,
     effectId(slot, generation = 0) {
       const result = effectId(slot, generation);
       if (result.code) __reject(result.code);
@@ -707,8 +647,8 @@ function nestedQueryMemoKey(input: ReducerInvocationInput, depth: number, payloa
   // The state enters by its (memoized) Merkle hash, so building the key costs O(1) in its size.
   // The enclosing runtimes' stack decides the nested one's (`quickjsNestedStackBytes`).
   return JSON.stringify([
-    depth, enclosingStackBytes, input.local === true, input.closedImports === true, input.executionEnvironment, input.moduleSpecifier, input.exportName, input.logId, input.casPartition,
-    input.maxMemoryBytes, jsonDigest(input.state).hash, configJson(input.publicInterpretationContext === undefined ? input.interpretationContext : [input.interpretationContext ?? null, input.publicInterpretationContext]),
+    depth, enclosingStackBytes, input.local === true, input.closedImports === true, input.moduleSpecifier, input.exportName, input.logId, input.casPartition,
+    input.maxMemoryBytes, jsonDigest(input.state).hash,
   ]) + '\u0000' + configJson(input.imports) + '\u0000' + configJson(input.builtins) + '\u0000' + configJson(input.config) +
     '\u0000' + configJson(input.authorityGrants) + '\u0000' + configJson(input.declaredCapabilities) + '\u0000' + payloadJson
 }
@@ -728,7 +668,7 @@ function entryModuleSource(moduleSpecifier: string, exportName: string): string 
 type HostBuiltin = 'chronolog:crypto' | 'chronolog:cas' | 'chronolog:blob' | 'chronolog:wasm' | 'chronolog:sqlite' | 'chronolog:pages' | 'chronolog:prolly' | 'chronolog:machine' | 'chronolog:derive'
 
 /** `ctx` members implemented by host functions, in the prelude's `makeCtx` argument order. */
-const CTX_MEMBER_NAMES = ['topic', 'query', 'can', 'opOutcome', 'topicLastOpId', 'authorLastOpId', 'authorLastOpTime', 'effectId', 'importLocalView', 'results', 'resultOf'] as const
+const CTX_MEMBER_NAMES = ['topic', 'query', 'can', 'topicLastOpId', 'authorLastOpId', 'authorLastOpTime', 'effectId', 'results', 'resultOf'] as const
 type CtxMemberName = typeof CTX_MEMBER_NAMES[number]
 
 /** The per-invocation host side every VM callback of a (possibly restored) phase 1 goes through. */
@@ -800,8 +740,7 @@ const HOST_BUILTIN_FUNCTIONS: Readonly<Record<HostBuiltin, readonly string[]>> =
 /** The `tx` argument as the reducer sees it (`payload` included), or null. */
 function txJson(input: ReducerInvocationInput): JsonValue {
   if (input.tx === undefined) return null
-  const { request, ...tx } = input.tx
-  return { ...tx, payload: input.payload, ...(request === undefined ? {} : { request: { ...request } }) }
+  return { ...input.tx, payload: input.payload }
 }
 
 /**
@@ -812,7 +751,6 @@ function txJson(input: ReducerInvocationInput): JsonValue {
  * `FinalizationRegistry` in `DETERMINISM_PRELUDE`.
  */
 
-const EMPTY_INTERPRETATION_CONTEXT: Readonly<Record<string, JsonValue>> = Object.freeze({})
 
 let defaultQuickJsPromise: Promise<QuickJSWASMModule> | null = null
 let defaultQuickJsResolved: QuickJSWASMModule | null = null
@@ -1110,7 +1048,7 @@ export class QuickJsSandbox {
   }
 
   /**
-   * Execute one deterministic reduce/query/describe/onConflict/derive call.
+   * Execute one deterministic reduce/query/describe/derive call.
    * Automatically dispatches runtime === 'wasm-pure' packages to WasmSandbox and
    * JS/hybrid packages to a fresh isolated QuickJSContext with 2-arg scoped resolution.
    */
@@ -1191,7 +1129,6 @@ export class QuickJsSandbox {
                 state: input.state,
                 payload: input.payload,
                 ...(input.tx === undefined ? {} : { tx: input.tx }),
-                ...(input.conflict === undefined ? {} : { conflict: input.conflict }),
                 topics: input.topics,
                 ...(input.config === undefined ? {} : { config: input.config }),
                 host: {
@@ -1293,20 +1230,13 @@ export class QuickJsSandbox {
   #nestedQuery(qjs: QuickJSWASMModule, input: ReducerInvocationInput, depth: number, fuel: FuelMeter, stack: StackLatch, topicName: string, inputJson: string): JsonValue {
     const rawQueryInput = JSON.parse(inputJson) as unknown
     const local = input.local === true
-    const readPartition: CasPartition | 'any' = input.casPartition === 'public' ? 'public' : 'any'
     if (depth >= 4) throw new Error('TOPIC_QUERY_DEPTH_EXCEEDED')
-    if (input.publicOnly && !isControlTopic(topicName)) {
-      return null
-    }
     const topicState: JsonValue = Object.hasOwn(input.topics, topicName) ? input.topics[topicName]! : null
     const binding = getOwn(input.topicBindings, topicName)
     if (binding === undefined) {
       return topicState
     }
-    const nestedPartition: CasPartition = (readPartition === 'public' || isControlTopic(topicName)) ? 'public' : input.casPartition
-    const nestedPublicOnly = input.publicOnly || (input.casPartition !== 'public' && nestedPartition === 'public')
     const nestedInput: ReducerInvocationInput = {
-      executionEnvironment: input.executionEnvironment,
       imports: binding.imports ?? input.imports,
       builtins: input.builtins,
       ...(input.topicBindings === undefined ? {} : { topicBindings: input.topicBindings }),
@@ -1315,22 +1245,17 @@ export class QuickJsSandbox {
       exportName: binding.export ?? 'default',
       method: 'query',
       logId: input.logId,
-      interpretationContext: nestedPublicOnly ? input.publicInterpretationContext ?? input.interpretationContext : input.interpretationContext,
-      publicInterpretationContext: input.publicInterpretationContext,
       effectIdentity: input.effectIdentity,
       ...(input.authorityGrants === undefined ? {} : { authorityGrants: input.authorityGrants }),
       ...(input.declaredCapabilities === undefined ? {} : { declaredCapabilities: input.declaredCapabilities }),
-      ...(input.localViewReader === undefined ? {} : { localViewReader: input.localViewReader }),
       ...(input.foldHeads === undefined ? {} : { foldHeads: input.foldHeads }),
       ...(input.contentReads === undefined ? {} : { contentReads: input.contentReads }),
       state: topicState,
       payload: normalizeJsonValue(rawQueryInput),
       topics: input.topics,
-      publicOnly: nestedPublicOnly,
-      executionState: input.executionState,
       ...(binding.config === undefined ? {} : { config: binding.config }),
       cas: input.cas,
-      casPartition: nestedPartition,
+      casPartition: input.casPartition,
       readOnly: true,
       maxMemoryBytes: input.maxMemoryBytes,
       maxFuel: input.maxFuel,
@@ -1552,12 +1477,10 @@ export class QuickJsSandbox {
       stateRoots ??= new Set(contentResourceHashes([input.state]))
       if (!stateRoots.has(hash)) input.onCasRead(hash)
     }
-    // Scope standalone history here for both top-level and nested invocations.
-    const executionState = readPartition === 'public' || input.publicOnly ? publicExecutionView(input.executionState) : input.executionState
-    // One lookup per question for SQL and `ctx` alike: a page-log fold's heads, else the execution state
+    // One lookup per question for SQL and `ctx` alike: the fold's heads
     const foldHeads = input.foldHeads
     const authorHead = (author: string) => {
-      if (foldHeads === undefined) return executionAuthorHead(executionState, author)
+      if (foldHeads === undefined) return null
       const key = authorHeadKey(author)
       if (key === null) return null
       const head = foldHeads.authors.get(key)
@@ -1565,18 +1488,12 @@ export class QuickJsSandbox {
       if (!foldHeads.known) throw new FoldHistoryUnavailableError(unknownFoldHead('author', author))
       return null
     }
-    const opOutcome = (opId: string): 'accepted' | 'rejected' | null => {
-      if (foldHeads !== undefined) throw new FoldHistoryUnavailableError(OP_OUTCOME_UNAVAILABLE)
-      return executionReceipt(executionState, opId)
-    }
     const topicLastOpId = (topic: string): string | null => {
-      if (foldHeads !== undefined) {
-        const head = foldHeads.topics.get(topic)
-        if (head !== undefined) return head
-        if (!foldHeads.known) throw new FoldHistoryUnavailableError(unknownFoldHead('topic', topic))
-        return null
-      }
-      return input.publicOnly && !isControlTopic(topic) ? null : executionTopicHead(executionState, topic)
+      if (foldHeads === undefined) return null
+      const head = foldHeads.topics.get(topic)
+      if (head !== undefined) return head
+      if (!foldHeads.known) throw new FoldHistoryUnavailableError(unknownFoldHead('topic', topic))
+      return null
     }
     const authorLastOpId = (author: string): string | null => authorHead(author)?.opId ?? null
     const authorLastOpTime = (author: string): number | null => authorHead(author)?.authorTimestampMs ?? null
@@ -1616,26 +1533,7 @@ export class QuickJsSandbox {
       // the heap is measured at fixed tick counts of this context (`ticks`), never at positions of
       // the shared meter, so the checks fall alike whatever the caller or cost schedule charged
       // before. Wall clock only for local reads.
-      const onLogOnly = input.executionEnvironment === 'on-log'
-      const interrupt = onLogOnly
-        ? (): boolean => {
-          settleGrowth()
-          if (interruption !== null || stack.hostFault !== null || fuel.exhausted || stack.exhausted || memoryExceeded || stack.undeclaredContent !== undefined) return true
-          try { fuel.chargeResource('jsTicks', 1, 1) } catch { return true }
-          const n = ++ticks
-          if ((n <= MEMORY_CHECK_TICKS ? (n & (n - 1)) === 0 : n % MEMORY_CHECK_TICKS === 0) &&
-              heapUsedBytes(runtime) > input.maxMemoryBytes &&
-              !(collectGarbage(runtime, ctx, input.maxMemoryBytes) && heapUsedBytes(runtime) <= input.maxMemoryBytes)) {
-            memoryExceeded = true
-            return true
-          }
-          if (local && Date.now() > deadline) {
-            timedOut = true
-            return true
-          }
-          return false
-        }
-        : (): boolean => {
+      const interrupt = (): boolean => {
           settleGrowth()
           if (interruption !== null || stack.hostFault !== null || fuel.exhausted || stack.exhausted || memoryExceeded || stack.undeclaredContent !== undefined) return true
           try { fuel.chargeResource('jsTicks', 1, 1) } catch { return true }
@@ -1668,9 +1566,9 @@ export class QuickJsSandbox {
           }
           if (moduleName === 'chronolog:blob') {
             const blobId = input.builtins['chronolog:blob']
-            if (blobId !== DEFAULT_RUNTIME_MANIFEST.builtins['chronolog:blob'] && blobId !== BLOB_STAT_V1_ID) return { error: new Error('BUILTIN_NOT_ENABLED:chronolog:blob') }
+            if (blobId !== DEFAULT_RUNTIME_MANIFEST.builtins['chronolog:blob']) return { error: new Error('BUILTIN_NOT_ENABLED:chronolog:blob') }
             installHost('chronolog:blob')
-            return blobId === BLOB_STAT_V1_ID ? BLOB_STAT_V1_SHIM : BLOB_MODULE_SHIM
+            return BLOB_MODULE_SHIM
           }
           if (moduleName === 'chronolog:wasm') {
             if (!Object.hasOwn(input.builtins, 'chronolog:wasm')) return { error: new Error('BUILTIN_NOT_ENABLED:chronolog:wasm') }
@@ -2168,17 +2066,12 @@ export class QuickJsSandbox {
             let cachedTopicsList: readonly { readonly topic: string; readonly lastOpId: string | null; readonly stateJson: string }[] | undefined
             const introspection: SqliteIntrospectionHooks = {
               ...(input.tx?.operationId === undefined ? {} : { operationId: input.tx.operationId }),
-              ...(input.txVisibility === undefined ? {} : { visibility: input.txVisibility }),
+              ...(input.tx?.visibility === undefined ? {} : { visibility: input.tx.visibility }),
               topicJson: (name: string) => {
-                if (input.publicOnly && !isControlTopic(name)) return null
                 if (!Object.hasOwn(input.topics, name)) return null
                 return JSON.stringify(input.topics[name] ?? null)
               },
-              topicLastOpId: (name: string) => {
-                if (input.publicOnly && !isControlTopic(name)) return null
-                return topicLastOpId(name)
-              },
-              opOutcome,
+              topicLastOpId,
               authorLastOpId,
               topicQueryJson: (topic: string, inputJson: string) => {
                 try { return JSON.stringify(queryTopic(topic, inputJson)) } catch (err) {
@@ -2190,10 +2083,7 @@ export class QuickJsSandbox {
               can: (capability: string, actor: string) => programCan(input, capability, actor),
               get topics() {
                 if (cachedTopicsList === undefined) {
-                  const names = Object.keys(input.topics)
-                    .filter(name => !input.publicOnly || isControlTopic(name))
-                    .sort()
-                  cachedTopicsList = names.map(name => ({
+                  cachedTopicsList = Object.keys(input.topics).sort().map(name => ({
                     topic: name,
                     get lastOpId() { return topicLastOpId(name) },
                     stateJson: JSON.stringify(input.topics[name] ?? null),
@@ -2201,13 +2091,6 @@ export class QuickJsSandbox {
                 }
                 return cachedTopicsList
               },
-              ...(depth === 0 && input.local === true && input.method === 'query' && input.readOnly && input.historyRows !== undefined
-                ? {
-                  get history() {
-                    return typeof input.historyRows === 'function' ? input.historyRows() : input.historyRows!
-                  },
-                }
-                : {}),
             }
             bindFn('sqlOpen', (rootH) => {
               const rawRoot = exactDump(rootH)
@@ -3168,7 +3051,6 @@ export class QuickJsSandbox {
         }
         let topicCache: Map<string, QuickJSHandle> | null = null
         const readTopicCached = (key: string): QuickJSHandle => {
-          if (input.publicOnly && !isControlTopic(key)) return ctx.null
           let cached = topicCache?.get(key)
           if (cached === undefined) {
             const res = vmView(Object.hasOwn(input.topics, key) ? input.topics[key]! : null)
@@ -3193,14 +3075,6 @@ export class QuickJsSandbox {
               try { return vmView({ id: invocationEffectId(input.effectIdentity, slot, generation) }) }
               catch { return vmView({ code: 'effect:identity_invalid' }) }
             }
-            case 'importLocalView': {
-              const domain = vmString(args[0])
-              const viewName = vmString(args[1])
-              const key = vmString(args[2])
-              fuel.charge(hostBytesFuel(utf8(domain).length + utf8(viewName).length + utf8(key).length))
-              const val = input.localViewReader?.(domain, viewName, key)
-              return val === undefined ? ctx.undefined : vmView(val)
-            }
             case 'results':
               return input.results === undefined ? ctx.null : vmView(input.results)
             case 'resultOf': {
@@ -3224,10 +3098,6 @@ export class QuickJsSandbox {
               try { held = programCan(input, capability, actor) } catch (error) { throw new VmThrow(ctx.newError((error as Error).message)) }
               fuel.charge(hostBytesFuel(utf8(capability).length + utf8(actor).length))
               return held ? ctx.true : ctx.false
-            }
-            case 'opOutcome': {
-              const outcome = opOutcome(vmString(args[0]))
-              return outcome === null ? ctx.null : ctx.newString(outcome)
             }
             case 'topicLastOpId': {
               const opId = topicLastOpId(vmString(args[0]))
@@ -3364,9 +3234,7 @@ export class QuickJsSandbox {
         // Phase 2.
         const configRes = vmView(input.config ?? null)
         if (configRes.error) { configRes.error.dispose(); return preludeFailure() }
-        const viewsRes = vmView(input.interpretationContext ?? EMPTY_INTERPRETATION_CONTEXT)
-        if (viewsRes.error) { viewsRes.error.dispose(); return preludeFailure() }
-        const ctxMembers: QuickJSHandle[] = [...members, own(configRes.value), input.logId === null ? ctx.null : own(ctx.newString(input.logId)), own(viewsRes.value)]
+        const ctxMembers: QuickJSHandle[] = [...members, own(configRes.value), input.logId === null ? ctx.null : own(ctx.newString(input.logId))]
         const ctxRes = ctx.callFunction(makeCtxH, ctx.undefined, ...ctxMembers)
         if (ctxRes.error) { ctxRes.error.dispose(); return preludeFailure() }
         const ctxObj = own(ctxRes.value)
@@ -3389,17 +3257,16 @@ export class QuickJsSandbox {
           own(fnRes)
           if (ctx.typeof(fnRes) !== 'function') return { kind: 'missing' }
           const argsJson = input.method === 'reduce' ? [input.state, txJson(input)]
-            : input.method === 'onConflict' ? [input.state, txJson(input), (input.conflict ?? null) as JsonValue]
-              : input.method === 'query' ? [input.state, input.payload]
-                : input.method === 'derive' ? [input.payload]
-                  : [input.state]
+            : input.method === 'query' ? [input.state, input.payload]
+              : input.method === 'derive' ? [input.payload]
+                : [input.state]
           const args: QuickJSHandle[] = []
           for (const value of argsJson) {
             const argRes = vmView(value)
             if (argRes.error) return { kind: 'error', error: argRes.error }
             args.push(own(argRes.value))
           }
-          // ctx position: 1 for derive/describe, 2 for reduce/onConflict/query.
+          // ctx position: 1 for derive/describe, 2 for reduce/query.
           const ctxIndex = input.method === 'derive' || input.method === 'describe' ? 1 : 2
           args.splice(ctxIndex, 0, ctxObj)
           const callRes = ctx.callFunction(fnRes, ctx.undefined, ...args)

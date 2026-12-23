@@ -55,7 +55,7 @@ async function setup() {
     topicBindings: { other: { module: 'app/o' } },
     moduleSpecifier: 'app/w', exportName: 'default', logId: 'ab'.repeat(32),
     method: 'reduce', state: null, payload: null, tx: TX, topics: { other: 7 }, cas, casPartition: 'private', readOnly: false,
-    executionState: null, publicOnly: false, maxMemoryBytes: 8 * 1024 * 1024, maxFuel: 200_000, ...over,
+    maxMemoryBytes: 8 * 1024 * 1024, maxFuel: 200_000, ...over,
   })
   return input
 }

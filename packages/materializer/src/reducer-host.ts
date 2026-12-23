@@ -153,11 +153,11 @@ export interface WireTopics {
 
 /**
  * A reducer input without its CAS object and callbacks; shared config objects travel once per
- * sandbox. A callback the session answers (`derive`, `localViewReader`) is named in `hostReads`
+ * sandbox. A callback the session answers (`derive`) is named in `hostReads`
  * instead, and the worker gives the sandbox a proxy that asks the session (`HOST_READS`).
  */
 export interface WireInvocation {
-  readonly rest: Omit<ReducerInvocationInput, 'cas' | 'onCasRead' | 'onMachineWorkingSets' | 'topics' | 'state' | 'imports' | 'builtins' | 'topicBindings' | 'derive' | 'localViewReader'>
+  readonly rest: Omit<ReducerInvocationInput, 'cas' | 'onCasRead' | 'onMachineWorkingSets' | 'topics' | 'state' | 'imports' | 'builtins' | 'topicBindings' | 'derive'>
   readonly hostReads: readonly HostReadKind[]
   readonly state: { readonly topic: string } | { readonly value: JsonValue }
   readonly topics: WireTopics
@@ -226,9 +226,6 @@ export type FromWorker =
  * - `derive`: `chronolog:derive`. The session runs `input.derive.resolve(request, view)`, then
  *   answers `input.derive.answer(request, view, input.tx?.factId)`, with `view` the invocation's
  *   `{ topics, topicBindings, imports }`. The sandbox's pending-derivation retry runs it again.
- * - `localView`: `ctx.importLocalView`, answered by `input.localViewReader(domain, view, key)`. The
- *   read is synchronous: a miss ends the attempt (`HostReadPendingError`), the answer is fetched,
- *   and the call runs again.
  * - `topicQuery`: a WASI derivation job's `chronolog_proc.log_query`, answered by the job's
  *   `queryTopic(topic, query)` (the asking reducer's view, through the topic's program).
  * - `programBuild`: a WASI derivation job's one-shot builds (`WasiProgramBuilds`): with `key` (and
@@ -246,7 +243,6 @@ export type FromWorker =
 export interface HostReadPayloads {
   readonly derive: { readonly request: DeriveRequest }
   readonly topicState: { readonly name: string }
-  readonly localView: { readonly domain: string; readonly view: string; readonly key: string }
   readonly topicQuery: { readonly topic: string; readonly query: JsonValue }
   readonly programBuild: { readonly key: string; readonly pinned?: string; readonly programRef?: string }
   readonly zkVerifier: Record<string, never>
@@ -311,12 +307,6 @@ export const HOST_READS: { readonly [K in HostReadKind]: HostReadHandler<K> } = 
         await error.page.hydrate()
         return input.topics[name]
       }
-    },
-  },
-  localView: {
-    offered: (context: HostReadContext): boolean => context.input?.localViewReader !== undefined,
-    async serve({ input }: HostReadContext, { domain, view, key }: HostReadPayloads['localView']): Promise<unknown> {
-      return input?.localViewReader?.(domain, view, key)
     },
   },
   topicQuery: {
@@ -986,10 +976,7 @@ function answer(reply: Done, hostFailure: Pending['hostFailure']): unknown {
 
 function encodeInvocation(input: ReducerInvocationInput, mirror: SandboxMirror, runtime: QuickJsSandboxOptions['builtins']): WireInvocation {
   // Session callbacks never cross: the worker gets proxies for the host reads they answer
-  const { cas: _cas, onCasRead: _onCasRead, onMachineWorkingSets: _onMachineWorkingSets, derive: _derive, localViewReader: _localViewReader, priority: _priority, nested: _nested, topics, state, imports, builtins, topicBindings, historyRows, ...rest } = input
-  const wireRest: WireInvocation['rest'] = historyRows === undefined
-    ? rest
-    : { ...rest, historyRows: typeof historyRows === 'function' ? historyRows() : historyRows }
+  const { cas: _cas, onCasRead: _onCasRead, onMachineWorkingSets: _onMachineWorkingSets, derive: _derive, priority: _priority, nested: _nested, topics, state, imports, builtins, topicBindings, ...rest } = input
   const delta = topicDelta(mirror.topics, mirror.keys, topics)
   mirror.keys = delta.keys
   let stateRef: WireInvocation['state'] = { value: state }
@@ -997,7 +984,7 @@ function encodeInvocation(input: ReducerInvocationInput, mirror: SandboxMirror, 
     for (const key of delta.keys) if (mirror.topics.get(key) === state) { stateRef = { topic: key }; break }
   }
   const out: { -readonly [K in keyof WireInvocation]: WireInvocation[K] } = {
-    rest: wireRest,
+    rest,
     hostReads: hostReadKinds({ input, builtins: runtime }),
     state: stateRef,
     topics: delta.wire,

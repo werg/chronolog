@@ -230,7 +230,7 @@ export default {
         imports: { 'app/r': reducer }, builtins: {}, derive: table, moduleSpecifier: 'app/r', exportName: 'default', method: 'reduce',
         logId: 'a'.repeat(64), state: null, payload,
         tx: { logId: 'a'.repeat(64), opId: 'b'.repeat(64), author: 'c'.repeat(64), authorTimestampMs: 1, operationId: 'b'.repeat(64) },
-        topics: {}, executionState: null, publicOnly: true, cas, casPartition: 'public', readOnly: false,
+        topics: {}, cas, casPartition: 'public', readOnly: false,
         maxMemoryBytes: 32 * 1024 * 1024, maxFuel: 1_000_000,
         // As the page-log fold scopes a public fact's write: what its payload declares
         contentReads: { declared: contentResourceHashes([payload]) },
@@ -303,7 +303,7 @@ it('direct result hints admit only named public bytes and immediate links, withi
   const fact = signFact({
     v: 1, author: author.publicKey, authorTime: 1, label: 'public',
     target: { kind: 'log', logId: 'aa'.repeat(32) }, nonce: utf8('evidence'),
-    parts: [{ kind: 'assertion', relation: 'claim', tuple: ['execution', 'aa'.repeat(32), casRef(root), null, null, null, null, { reads: casRef(hidden) }] }],
+    parts: [{ kind: 'assertion', relation: 'claim', tuple: ['execution', 'aa'.repeat(32), casRef(root), null, null, null, { reads: casRef(hidden) }] }],
   }, author.signingSeed)
   const nodes = packResults(source, [fact], 65536)
   expect(nodes.map(n => n.hash)).toEqual([root, leaf])
@@ -344,7 +344,7 @@ it('execution claim hints include leaf outputs but never push interior process c
   const claimFact = signFact({
     v: 1, author: author.publicKey, authorTime: 1, label: 'public',
     target: { kind: 'log', logId: 'bb'.repeat(32) }, nonce: utf8('claim-checkpoint'),
-    parts: [{ kind: 'assertion', relation: 'claim', tuple: ['execution', 'bb'.repeat(32), casRef(outputRoot), null, null, null, null, null] }],
+    parts: [{ kind: 'assertion', relation: 'claim', tuple: ['execution', 'bb'.repeat(32), casRef(outputRoot), null, null, null, null] }],
   }, author.signingSeed)
 
   const packed = packResults(source, [claimFact], 65536)

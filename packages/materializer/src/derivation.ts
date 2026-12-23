@@ -144,8 +144,6 @@ export async function evaluateDerivation(options: EvaluateDerivationOptions): Pr
         moduleSpecifier: '__builder__',
         exportName: 'default',
         method: 'derive',
-        executionState: null,
-        publicOnly: false,
         logId: null,
         state: null,
         payload: {

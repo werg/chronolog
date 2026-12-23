@@ -66,15 +66,16 @@ export class HostReads {
   }
 
   /**
-   * A synchronous read: the value the session answered, the error its callback threw (thrown here,
-   * where the callback would have thrown in process), or, not asked yet, `HostReadPendingError`:
-   * the attempt ends, `load` runs, and the call runs again.
+   * A synchronous read: the value the session answered, or, not asked yet, `HostReadPendingError`:
+   * the attempt ends, the session is asked, and the call runs again, or ends with the session's error.
    */
   read(read: HostRead): unknown {
     const reply = this.peek(read)
-    if (reply === undefined) throw new HostReadPendingError(read.kind, async () => { await this.load(read) })
-    if ('error' in reply) throw fromWireError(reply.error)
-    return reply.value
+    if (reply !== undefined && 'value' in reply) return reply.value
+    throw new HostReadPendingError(read.kind, async () => {
+      const answered = await this.load(read)
+      if ('error' in answered) throw fromWireError(answered.error)
+    })
   }
 }
 
@@ -82,7 +83,7 @@ export class HostReads {
  * The sandbox-side proxy of each invocation host-read kind: the invocation field it stands in for.
  * (`topicQuery` is a job's, `JOB_READ_PROXIES`; `builtin` is asked by the worker's own runtime.)
  */
-export const HOST_READ_PROXIES: { readonly [K in 'derive' | 'localView']: (reads: HostReads) => Partial<ReducerInvocationInput> } = Object.freeze({
+export const HOST_READ_PROXIES: { readonly [K in 'derive']: (reads: HostReads) => Partial<ReducerInvocationInput> } = Object.freeze({
   derive: (reads: HostReads): Partial<ReducerInvocationInput> => {
     const derive: DeriveHost = {
       // Known once the session resolved it; until then the sandbox ends the attempt and resolves
@@ -97,9 +98,6 @@ export const HOST_READ_PROXIES: { readonly [K in 'derive' | 'localView']: (reads
     }
     return { derive }
   },
-  localView: (reads: HostReads): Partial<ReducerInvocationInput> => ({
-    localViewReader: (domain: string, view: string, key: string) => reads.read({ kind: 'localView', payload: { domain, view, key } }) as JsonValue | undefined,
-  }),
 })
 
 /** The job-side proxy of each job host-read kind: the `DerivationJobEnv` field it stands in for. */
