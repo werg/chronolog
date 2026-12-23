@@ -1,10 +1,11 @@
+import { deviceSubscriptionId } from './log-session-identity.js'
 import { assertGenesisRecords, domainLabel } from './domain-records.js'
 import { evaluateLogAuthority, isWellFormedObservationCut, logTimeKey, validLogEntry, verifyCheckpointClaim, verifyExportedViewCutQuorum, type ExportedViewCut, type QuorumState } from './log-entries.js'
 import { deriveInitialQuorumFromGenesis } from './release-track.js'
 import { verifyReleaseObservation } from './release-observation.js'
 import { anchorStatementHash, DEFAULT_SETTLEMENT, MAX_ANCHOR_COVERS, resolveSettlement, signAnchorStatement, verifyAnchorStatement, type AnchorCover, type AnchorStatement, type ResolvedSettlement } from './log-anchors.js'
 import { assertKnownOptions, bytesToHex, compareBytes, equalBytes, hexToBytes, optionKeys, perfCount, perfMax, sha256Sync, utf8 } from '@chronolog/canonical'
-import { LOG_PRESENCE_TOPIC } from './log-signals.js'
+import { LOG_PRESENCE_TOPIC, logSignalDomain } from './log-signals.js'
 import { vInt, vString, type ReferenceResult } from '@chronolog/datalog'
 import { computeFactId, encodeKernelCbor, importedFactOf, verifyEnvelopeOuter, validateDeclaredContent, flowRulePermitsRead, verifyOuterNoticeHeader, verifySignedFact, type EncryptedFactEnvelope, type FactPart, type FactLabel, type NegentropyMessage, type OuterNoticeHeader, type SignedFact } from '@chronolog/kernel'
 import { buildProllyTree, diffProllyTreeHashes, mutateProllyTree, proveProllyLookup, proveProllyRange, rangeProllyEntries, type ProllyKeyMode, type ProveProllyRangeQuery } from '@chronolog/prolly'
@@ -410,6 +411,7 @@ export function composeSharedContentSources(sources: readonly SharedContentSourc
   }
 }
 
+const TRANSFER_CACHE_MAX_BYTES = 16 * 1024 * 1024
 const LOG_SERVICE_OPTIONS = optionKeys<LogServiceOptions>()(['identity', 'store', 'now', 'suspendedAccount', 'batchWindowMs', 'prefetch', 'autoAnchor', 'sharedContent', 'authorityCache'])
 
 /**
@@ -1508,7 +1510,6 @@ export class LogService {
     this.#transferCache.clear()
     this.#transferCacheBytes = 0
   }
-  static readonly #TRANSFER_CACHE_MAX_BYTES = 16 * 1024 * 1024
 
   #transferCacheGet(key: string): { readonly body: Uint8Array; readonly plainByteLength: number; readonly links: readonly string[] } | undefined {
     const hit = this.#transferCache.get(key)
@@ -1520,13 +1521,13 @@ export class LogService {
 
   #transferCacheSet(key: string, entry: { readonly body: Uint8Array; readonly plainByteLength: number; readonly links: readonly string[] }): void {
     const size = entry.body.byteLength + 128 + entry.links.length * 64
-    if (size > LogService.#TRANSFER_CACHE_MAX_BYTES / 2) return
+    if (size > TRANSFER_CACHE_MAX_BYTES / 2) return
     const existing = this.#transferCache.get(key)
     if (existing !== undefined) {
       this.#transferCacheBytes -= existing.body.byteLength + 128 + existing.links.length * 64
       this.#transferCache.delete(key)
     }
-    while (this.#transferCacheBytes + size > LogService.#TRANSFER_CACHE_MAX_BYTES && this.#transferCache.size > 0) {
+    while (this.#transferCacheBytes + size > TRANSFER_CACHE_MAX_BYTES && this.#transferCache.size > 0) {
       const oldestKey = this.#transferCache.keys().next().value!
       const oldest = this.#transferCache.get(oldestKey)!
       this.#transferCacheBytes -= oldest.body.byteLength + 128 + oldest.links.length * 64
@@ -4566,11 +4567,6 @@ export class LogService {
 
 }
 
-/** Relay admission and signal sealing use the same domain, even on a mixed public/private log. */
-export function logSignalDomain(genesis: DomainLogGenesis): DomainRecord | undefined {
-  return genesis.domains.find(d => d.isDefaultDomain) ?? genesis.domains[0]
-}
-
 /** What a log's next change notice names (`LogService.#announced`). */
 interface Announced {
   publicBatch?: { domain: string; facts: SignedFact[]; bytes: number } | null
@@ -4615,14 +4611,6 @@ export const SIGNAL_TTL_MS = 120_000
  * sweeping) are left out; a host exposes them only to its own operator. Signals are not requests:
  * a session sends and hears them on its signal stream (`LogServiceApi.watchSignals`).
  */
-/**
- * The id of the notice subscription a device holds for `group` (`registerSubscription` with
- * `device`): the same on every reopen of that device, different for another device of the signer.
- */
-export function deviceSubscriptionId(subscriberHex: string, logId: string, group: string, device: string): string {
-  return `sub-${bytesToHex(sha256Sync(utf8(`device-subscription:${subscriberHex}:${logId}:${group}:${device}`))).slice(0, 32)}`
-}
-
 export const LOG_SERVICE_METHODS = [
   'info',
   'openLog',
@@ -4712,8 +4700,4 @@ export type LogServiceApi = {
       readonly signal?: AbortSignal
     },
   ) => Promise<Response | null>
-}
-
-export async function authorTimeOf(service: LogServiceApi, authorTimeMs: number | undefined): Promise<number> {
-  return authorTimeMs ?? (await service.info()).nowMs
 }

@@ -1,5 +1,4 @@
 export * from './std-modules.js'
-export { EFFECTS_PROGRAM_SOURCE } from './std-programs.generated.js'
 export * from './quickjs-sandbox.js'
 export * from './builtin-runtime.js'
 export * from './machine-bridge.js'

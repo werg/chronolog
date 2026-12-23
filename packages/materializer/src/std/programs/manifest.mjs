@@ -2,7 +2,8 @@
  * Every standard Chronolog program, one ordinary ES module source file each.
  *
  * `tools/compile-std-programs.mjs` compiles this list, in order, into
- * `src/std-programs.generated.ts` (sources and granted builtins) and the exact program refs into
+ * `src/std/text/` (one module per program's text), `src/std-programs.generated.ts` (their refs,
+ * releases, imports and builtins, without the text) and the exact program refs into
  * `protocol/src/std-program-refs.generated.ts`. Nothing else holds reducer source text.
  *
  * - A file with no relative imports is pinned verbatim, so its audited text is its program, less
@@ -13,7 +14,7 @@
  * - `chronolog/*` imports stay runtime imports of the other standard programs, except in a
  *   `closed` program, which inlines its whole closure so `ref` (its CAS hash) pins every line it
  *   executes. Closed programs are compiled after the open ones they inline.
- * - `standard: false` programs are pinned and exported but not seeded as `chronolog/*` modules.
+ * - `standard: false` programs are pinned but no `chronolog/*` module a program can import.
  *
  * `release` is the program's number, compiled into the first line of its source with a hash of both. Raise it by one with
  * every change to the program (the generator refuses a change without it): devices move a bound

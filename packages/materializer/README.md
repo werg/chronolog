@@ -49,8 +49,11 @@ API does not register native Linux. See [verified finite computation prefixes](.
 
 ## Standard modules (`@chronolog/materializer/std-modules`)
 
-`STANDARD_MODULE_SOURCES`, `STANDARD_MODULE_IMPORTS`, `STANDARD_MODULE_BUILTINS`,
-`seedStandardModules()` and `seedStandardPackages()` expose pinned application, control and
-interpretation modules. Application exports use named commands/queries and the shared executable
+`STANDARD_MODULE_IMPORTS` pins the application, control and interpretation modules without loading
+one, and `STANDARD_PROGRAMS` tells of each its release, imports and builtins. A program's text loads on
+demand: `standardProgramSource()` gives one, `seedStandardModules(cas, names)` puts the named ones with all
+they import into a content store and returns their import map (without names: all), and
+`standardModulesIn(source)` names those a program of your own uses. `seedStandardPackages()` seeds them as
+packages. Application exports use named commands/queries and the shared executable
 schema validator; explicit `*Component` exports provide reusable internal logic. See the
 [standard module catalog](../../docs/ARCHITECTURE.md#standard-modules) for the complete list.

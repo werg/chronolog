@@ -6,7 +6,7 @@ import { casRef, ContentAddressedStore, MemoryBytesStore, putBlobDag } from '@ch
 import { PAGES_BUILTIN_ID, PROLLY_BUILTIN_ID } from './pages-bridge.js'
 import { QuickJsSandbox } from './quickjs-sandbox.js'
 import { contentResourceHashes } from '@chronolog/records'
-import { STANDARD_MODULE_SOURCES } from './std-modules.js'
+import { seedStandardModules } from './std-modules.js'
 import { driveFileList, prefetchVfsDrive } from './wasi-proc-v3-vfs.js'
 
 const LOG = 'a'.repeat(64)
@@ -14,10 +14,7 @@ const LOG = 'a'.repeat(64)
 /** A `chronolog/vfs` topic driven straight through the sandbox, one invocation per command. */
 async function vfsHarness(options: { readonly maxFuel?: number; readonly cas?: ContentAddressedStore; readonly state?: JsonValue; readonly policy?: JsonValue; readonly topics?: Record<string, JsonValue>; readonly administrator?: boolean } = {}) {
   const cas = options.cas ?? new ContentAddressedStore({ store: new MemoryBytesStore() })
-  const imports: Record<string, string> = {}
-  for (const name of ['chronolog/vfs', 'chronolog/reducer', 'chronolog/schema']) {
-    imports[name] = casRef(await cas.put(utf8(STANDARD_MODULE_SOURCES[name]!), [], 'public'))
-  }
+  const imports = await seedStandardModules(cas, ['chronolog/vfs'])
   const moduleRoots = Object.values(imports).map(ref => ref.slice('cas:sha256-'.length))
   const sandbox = new QuickJsSandbox()
   let state: JsonValue = options.state ?? null

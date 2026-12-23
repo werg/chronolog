@@ -37,6 +37,7 @@
  * frames reach its sibling sessions alone. Resuming announces its presence again.
  */
 import { bytesToHex, hexToBytes } from '@chronolog/canonical'
+import type { DomainLogGenesis, DomainRecord } from './log-session-types.js'
 import { decodeLogWire, encodeLogWire } from './log-wire.js'
 import {
   LOG_SIGNAL_MAX_CLOCK_OFFSET_MS, LOG_SIGNAL_MAX_SKEW_MS, LOG_SIGNAL_MAX_TTL_MS, LogSignalAuthorUnknownError, atReceiverClock, signalClockOffset, LogSignalFrameError, checkLogSignalFrame, decodeLinkSignalFrame, decodeLogSignalFrame, encodeLinkSignalFrame,
@@ -44,6 +45,11 @@ import {
   MAX_PRESENCE_CHAIN_STEPS, checkPresenceChain, createPresenceChain, decodePresenceTick, encodePresenceTick, isPresenceTick,
   type DecodedLogSignalFrame, type PresenceChain, type PresenceTick, type LogSignalBody, type LogSignalFrame, type LogSignalFrameFields,
 } from './log-signal-frame.js'
+
+/** Relay admission and signal sealing use the same domain, even on a mixed public/private log. */
+export function logSignalDomain(genesis: DomainLogGenesis): DomainRecord | undefined {
+  return genesis.domains.find(d => d.isDefaultDomain) ?? genesis.domains[0]
+}
 
 /** The live-signal topic page-log WebRTC signalling uses (the rendezvous: always through the relay). */
 export const LOG_RTC_SIGNAL_TOPIC = 'rtc'

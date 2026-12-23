@@ -4,7 +4,7 @@ import type { JsonValue } from '@chronolog/protocol'
 import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
 import { checkedApplicationInputSchema, parseApplicationInput } from '../../authority/src/definition.js'
 import { validateInput, type ApplicationInputSchema } from '../../authority/src/input-schema.js'
-import { standardProgramSource } from './std-modules.js'
+import { seedStandardModules } from './std-modules.js'
 import { QuickJsSandbox } from './quickjs-sandbox.js'
 
 const vectors: readonly { readonly schema: JsonValue; readonly value: JsonValue }[] = [
@@ -34,12 +34,12 @@ const vectors: readonly { readonly schema: JsonValue; readonly value: JsonValue 
 
 it('accepts and rejects the same bounded schema language in tools and actual pinned QuickJS execution', async () => {
   const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
-  const schema = await cas.put(utf8(standardProgramSource('chronolog/schema')), [], 'public')
+  const std = await seedStandardModules(cas, ['chronolog/schema'])
   const program = await cas.put(utf8("import { validate } from 'chronolog/schema'; export default { query(_state, input) { return input.map(item => validate(item.schema, item.value)); } };"), [], 'public')
   const sandbox = new QuickJsSandbox()
   try {
     const result = await sandbox.invoke({
-      imports: { 'app/schema-test': `cas:sha256-${program}`, 'chronolog/schema': `cas:sha256-${schema}` }, builtins: {}, moduleSpecifier: 'app/schema-test', exportName: 'default',
+      imports: { 'app/schema-test': `cas:sha256-${program}`, ...std }, builtins: {}, moduleSpecifier: 'app/schema-test', exportName: 'default',
       method: 'query', state: null, payload: vectors, tx: { opId: '0'.repeat(64), author: '1'.repeat(3904), authorTimestampMs: 1, operationId: 'validate' }, topics: {}, cas, casPartition: 'public', readOnly: true,
       executionState: null, publicOnly: false, maxMemoryBytes: 16 * 1024 * 1024, maxFuel: 50_000_000, logId: 'ab'.repeat(32),
     })
@@ -70,14 +70,14 @@ it('normalizes closed defaults without mutating input schemas and rejects non-JS
 
 it('applies the same full input byte boundary inside pinned execution', async () => {
   const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
-  const schema = await cas.put(utf8(standardProgramSource('chronolog/schema')), [], 'public')
+  const std = await seedStandardModules(cas, ['chronolog/schema'])
   const program = await cas.put(utf8(`import { validate } from 'chronolog/schema';
     export default { query() { const n = ${JSON_VALUE_LIMITS.maxBytes};
       return [validate(true, 'x'.repeat(n - 2)).ok, validate(true, 'x'.repeat(n - 1)).ok]; } };`), [], 'public')
   const sandbox = new QuickJsSandbox()
   try {
     const result = await sandbox.invoke({
-      imports: { 'app/schema-boundary': `cas:sha256-${program}`, 'chronolog/schema': `cas:sha256-${schema}` }, builtins: {}, moduleSpecifier: 'app/schema-boundary', exportName: 'default',
+      imports: { 'app/schema-boundary': `cas:sha256-${program}`, ...std }, builtins: {}, moduleSpecifier: 'app/schema-boundary', exportName: 'default',
       method: 'query', state: null, payload: null, tx: { opId: '0'.repeat(64), author: '1'.repeat(3904), authorTimestampMs: 1, operationId: 'boundary' }, topics: {}, cas, casPartition: 'public', readOnly: true,
       executionState: null, publicOnly: false, maxMemoryBytes: 128 * 1024 * 1024, maxFuel: 1_000_000_000, logId: 'ab'.repeat(32),
     })

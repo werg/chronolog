@@ -5,6 +5,7 @@ import type { HostRequestAction, SignedHostRequest } from './datalog-authority.j
 import {
   deriveNotifyKey,
   computeOpaqueNoticeTag,
+  deviceSubscriptionId,
   type NotificationViewSpec,
   decryptFactFromGroup,
 } from './log-session-identity.js'
@@ -12,7 +13,6 @@ import type { DomainRecord, StoredLogEntry, NoticeSubscription, ProcessedNoticeR
 import { entryFactId } from './log-entries.js'
 import { reportBadNotice, confirmBadNotice } from './log-session-authority-commands.js'
 import { errorMessage } from './log-session-wire-limits.js'
-import { deviceSubscriptionId } from './log-service-runtime.js'
 import type { LogSession } from './log-session.js'
 
 export interface LogSessionNoticesAccess {

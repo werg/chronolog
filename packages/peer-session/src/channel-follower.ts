@@ -725,8 +725,8 @@ async function relayChannel(page: LogApplicationSession, id: string, entry: Pool
     if (!verified.ok) throw new Error(verified.reason)
     const bound = page.session.bindings().find(b => b.topic === topic)
     if (!bound) {
-      const { seedStandardModules } = await import('@chronolog/materializer')
-      const module = (await seedStandardModules(page.cas))['chronolog/private-track']!
+      const { seedStandardModules } = await import('@chronolog/materializer/std-modules')
+      const module = (await seedStandardModules(page.cas, ['chronolog/private-track']))['chronolog/private-track']!
       await page.session.publishContent([module.slice('cas:sha256-'.length)])
       const result = await page.session.bindTopic({ domain, topic, module, initialState: {} })
       if (!result.ok) throw new Error(result.reason)

@@ -2,7 +2,7 @@ import { utf8 } from '@chronolog/canonical'
 import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
 import { describe, expect, it } from 'vitest'
 import { effectPayloadDigest, type EffectProgramConfig } from '../../protocol/src/effect-values.js'
-import { bindLogEffects, EFFECTS_PROGRAM_SOURCE, readSessionEffects } from './log-effects.js'
+import { bindLogEffects, readSessionEffects, seedStandardModules } from './log-effects.js'
 import { reconcilePeerSessions } from './log-peer-facts.js'
 import { createTransactionalEffectSink, type EffectSink } from './effect-delivery.js'
 import { LogApplicationSession } from './log-application.js'
@@ -182,7 +182,8 @@ describe('effects on the page log', () => {
   it('reads the same verified releases on a replica with no service, synced from a peer', async () => {
     const { app, genesis } = await setup()
     const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
-    for (const source of [PAYMENTS, EFFECTS_PROGRAM_SOURCE]) await cas.put(utf8(source), [], 'public')
+    await cas.put(utf8(PAYMENTS), [], 'public')
+    await seedStandardModules(cas, ['chronolog/effects'])
     const { QuickJsSandbox } = await import('@chronolog/materializer')
     const { createBuiltinRuntime, sqliteProvider } = await import('./index.js')
     const sandbox = new QuickJsSandbox({ builtins: createBuiltinRuntime({ providers: [sqliteProvider()] }) })

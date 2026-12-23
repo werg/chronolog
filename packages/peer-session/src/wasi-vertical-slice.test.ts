@@ -2,7 +2,7 @@ import { describe, expect, it } from 'vitest'
 import { base64ToBytes, bytesToBase64, bytesToHex, decodeUtf8, sha256Sync, utf8 } from '@chronolog/canonical'
 import { evaluateClaimFacts, signClaimFact } from '@chronolog/derivations'
 import { computeDerivationHash, type DerivationRecordV2 } from '@chronolog/kernel'
-import { QuickJsSandbox, runWasiProcess, STANDARD_MODULE_SOURCES } from '@chronolog/materializer'
+import { QuickJsSandbox, runWasiProcess, seedStandardModules } from '@chronolog/materializer'
 import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
 import { LogApplicationSession } from './log-application.js'
 import { createLog, createLogIdentity, LogService, LogSession } from './log-session.js'
@@ -121,15 +121,9 @@ describe('Phase 6: End-to-End WASI Vertical Slice (vfs + proc + SnapshotHandle +
     // Seed standard `chronolog/schema`, `chronolog/reducer`, `chronolog/vfs`, and `chronolog/proc` into CAS
     const setupCas = new ContentAddressedStore({ store: new MemoryBytesStore() })
     const sandbox = new QuickJsSandbox()
-    const schemaRef = `cas:sha256-${await setupCas.put(utf8(STANDARD_MODULE_SOURCES['chronolog/schema']!), [], 'public')}`
-    const reducerRef = `cas:sha256-${await setupCas.put(utf8(STANDARD_MODULE_SOURCES['chronolog/reducer']!), [], 'public')}`
-    const vfsRef = `cas:sha256-${await setupCas.put(utf8(STANDARD_MODULE_SOURCES['chronolog/vfs']!), [], 'public')}`
-    const procRef = `cas:sha256-${await setupCas.put(utf8(STANDARD_MODULE_SOURCES['chronolog/proc']!), [], 'public')}`
+    const std = await seedStandardModules(setupCas, ['chronolog/vfs', 'chronolog/proc'])
     const sharedImports = {
-      'chronolog/schema': schemaRef,
-      'chronolog/reducer': reducerRef,
-      'chronolog/vfs': vfsRef,
-      'chronolog/proc': procRef,
+      ...std,
     }
 
     const setup = new LogSession({
@@ -140,8 +134,8 @@ describe('Phase 6: End-to-End WASI Vertical Slice (vfs + proc + SnapshotHandle +
       modules: { cas: setupCas, sandbox },
     })
     await setup.bootFromHost()
-    expect((await setup.bindTopic({ domain: 'os', topic: 'vfs', module: vfsRef, imports: sharedImports })).ok).toBe(true)
-    expect((await setup.bindTopic({ domain: 'os', topic: 'proc/1', module: procRef, imports: sharedImports })).ok).toBe(true)
+    expect((await setup.bindTopic({ domain: 'os', topic: 'vfs', module: std['chronolog/vfs']!, imports: sharedImports })).ok).toBe(true)
+    expect((await setup.bindTopic({ domain: 'os', topic: 'proc/1', module: std['chronolog/proc']!, imports: sharedImports })).ok).toBe(true)
 
     // Open live application session & sync bindings + CAS modules
     const app = await LogApplicationSession.open({

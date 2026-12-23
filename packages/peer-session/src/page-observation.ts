@@ -11,11 +11,21 @@ import { computeFactId, decodeKernelCbor, decodeSignedFact, DomainFoldEngine, en
   type AuthorityOracle, type SignedFact } from '@chronolog/kernel'
 import { canonicalJson, normalizeJsonValue, type JsonValue } from '@chronolog/protocol'
 import { casRef, computeCasHash, ContentAddressedStore, decodeCasNode, MemoryBytesStore, parseCasRef } from '@chronolog/records'
+// Each from its own module: the package index brings the process runtimes too
+import type { ReducerSandbox } from '@chronolog/materializer'
+import { verifyAttestationQuorum, type Attestation } from '@chronolog/materializer/attest-quorum'
+import { ATTEST_QUORUM_CAS_REF } from '@chronolog/materializer/attest-quorum-artifact'
+import { FuelMeter } from '@chronolog/materializer/fuel'
+import { normalizeObservationProjection, observationCoverageRelation, projectObservation, type ObservationProjection } from '@chronolog/materializer/observation-projection'
+import { PAGE_REPLAY_CAS_REF } from '@chronolog/materializer/page-replay-artifact'
 import {
-  ATTEST_QUORUM_CAS_REF, FuelMeter, MissingDependencyError, normalizeObservationProjection, verifyAttestationQuorum, type Attestation, normalizePageSequenceProgram, observationCoverageRelation, PAGE_REPLAY_CAS_REF, projectObservation,
-  normalizePageSignatureRows, putPageSequenceProof, readPageSequenceJournal, readPageSequenceProof, replayPageSequence, SEQUENCE_VERIFIER_CAS_REF, verifyPageSequenceProof,
-  type ObservationProjection, type PageSequenceProgram, type PageSequenceProofBundle, type ReducerSandbox,
-} from '@chronolog/materializer'
+  normalizePageSequenceProgram, putPageSequenceProof, readPageSequenceJournal, readPageSequenceProof, verifyPageSequenceProof,
+  type PageSequenceProgram, type PageSequenceProofBundle,
+} from '@chronolog/materializer/page-sequence-proof'
+import { replayPageSequence } from '@chronolog/materializer/page-sequence-replay'
+import { normalizePageSignatureRows } from '@chronolog/materializer/page-signature-rows'
+import { MissingDependencyError } from '@chronolog/materializer/sandbox-errors'
+import { SEQUENCE_VERIFIER_CAS_REF } from '@chronolog/materializer/sequence-proof-artifact'
 import { AUTHORITY_DOMAIN, authorityPrincipals, genesisLogId, groupAdmits, prepareAuthorityHooks, type BindRegister } from './datalog-authority.js'
 import { compareAuthored } from './log-entries.js'
 import { LogAuthorityView } from './log-authority-view.js'
@@ -777,7 +787,7 @@ let defaultSandbox: Promise<ReducerSandbox> | null = null
 async function sandboxFor(sandbox: ReducerSandbox | undefined): Promise<ReducerSandbox> {
   if (sandbox !== undefined) return sandbox
   defaultSandbox ??= (async () => {
-    const [{ QuickJsSandbox }, { createBuiltinRuntime, sqliteProvider }] = await Promise.all([import('@chronolog/materializer'), import('./builtin-providers.js')])
+    const [{ QuickJsSandbox }, { createBuiltinRuntime, sqliteProvider }] = await Promise.all([import('@chronolog/materializer/quickjs-sandbox'), import('./builtin-providers.js')])
     return new QuickJsSandbox({ builtins: createBuiltinRuntime({ providers: [sqliteProvider()] }) })
   })()
   return defaultSandbox

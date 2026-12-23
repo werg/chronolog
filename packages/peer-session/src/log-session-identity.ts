@@ -232,6 +232,14 @@ export function pseudonymHash(publicKey: Uint8Array): string {
   return bytesToHex(sha256Sync(concatBytes(utf8('chronolog/pseudonym/v3:'), publicKey)))
 }
 
+/**
+ * The id of the notice subscription a device holds for `group` (`registerSubscription` with
+ * `device`): the same on every reopen of that device, different for another device of the signer.
+ */
+export function deviceSubscriptionId(subscriberHex: string, logId: string, group: string, device: string): string {
+  return `sub-${bytesToHex(sha256Sync(utf8(`device-subscription:${subscriberHex}:${logId}:${group}:${device}`))).slice(0, 32)}`
+}
+
 export function deriveNotifyKey(epochKey: Uint8Array, group: string, epoch: number): Uint8Array {
   return hmacSha256Sync(epochKey, utf8(`chronolog/notify-key/v1:${group}:${epoch}`))
 }

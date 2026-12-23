@@ -1428,7 +1428,9 @@ const SIGNAL_STREAM_WAIT_MS = 5_000
 export const LOG_SIGNAL_PROTOCOL = 'chronolog-log-signals.v1'
 export { LOG_OWNER_PROTOCOL, connectLogApplication, serveLogApplication, type ConnectLogApplicationOptions, type LogOwnerAccess, type LogOwnerPort, type RemoteLogApplication, type RemoteLogBranch, type RemoteLogOperation } from './log-owner.js'
 // What a page's Worker or a native owner needs to open a log application session
-export { QuickJsSandbox, seedStandardModules, standardProgramStanding, type StandardProgramHost, type StandardProgramStanding } from '@chronolog/materializer'
+export { preloadProcesses } from './log-session-derivations.js'
+export { QuickJsSandbox } from '@chronolog/materializer/quickjs-sandbox'
+export { seedStandardModules, STANDARD_MODULE_IMPORTS, standardModulesIn, standardProgramStanding, type StandardProgramHost, type StandardProgramStanding } from '@chronolog/materializer/std-modules'
 export { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
 export { IndexedDbBytesStore } from '@chronolog/records/indexeddb-browser'
 export { createBuiltinRuntime, fetchWasmModule, sqliteProvider, SQLITE_PROVIDER_ID, type CreateBuiltinRuntimeOptions, type SqliteProviderSource } from './builtin-providers.js'

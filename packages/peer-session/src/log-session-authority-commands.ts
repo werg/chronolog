@@ -9,7 +9,11 @@ import type { PublishedExportView, LogCheckpoint, DomainLogGenesis, CreateDomain
 import { anchorBinding, assertGenesisRecords, domainRecordOf } from './domain-records.js'
 import { PAGE, SIGNED_IN, STANDARD_AUTHORITY_RULES_REF, STANDARD_ROLES_REF } from '@chronolog/authority'
 import { assertCreatorKey, assertForkBaseBeforeGenesis, forkBaseThroughMs, type GroupEpochSpec, computeGenesisLogId } from './log-session-genesis.js'
-import { type LogServiceApi, type ExportedViewBody, authorTimeOf } from './log-service-runtime.js'
+import type { LogServiceApi, ExportedViewBody } from './log-service-runtime.js'
+
+async function authorTimeOf(service: LogServiceApi, authorTimeMs: number | undefined): Promise<number> {
+  return authorTimeMs ?? (await service.info()).nowMs
+}
 
 async function settleAuthorityFact(
   service: LogServiceApi,

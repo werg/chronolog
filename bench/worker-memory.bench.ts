@@ -36,8 +36,8 @@ export default { reduce(state, tx) {
   db.exec('INSERT INTO notes (id, body) VALUES (?, ?)', [tx.payload.key, tx.payload.body], { mode: 'admin' });
   return { ok: true, state: db.commit() };
 } }`), [], 'private')
-    const std = await cas.put(utf8(standardProgramSource('chronolog/crdt')), [], 'public')
-    const reducer = await cas.put(utf8(standardProgramSource('chronolog/reducer')), [], 'public')
+    const std = await cas.put(utf8(await standardProgramSource('chronolog/crdt')), [], 'public')
+    const reducer = await cas.put(utf8(await standardProgramSource('chronolog/reducer')), [], 'public')
     const base = {
       builtins: {}, exportName: 'default', logId: 'ab'.repeat(32), topics: {}, cas, casPartition: 'private' as const, readOnly: false,
       executionState: null, publicOnly: false, maxMemoryBytes: 64 * 1024 * 1024, maxFuel: 2_000_000,

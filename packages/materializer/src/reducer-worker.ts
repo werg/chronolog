@@ -14,6 +14,7 @@ import { ContentAddressedStore, type BytesStore, type BytesStoreEntry, type CasP
 import { BuiltinRuntime, type BuiltinProvider, type MachineBuiltinDriver } from './builtin-runtime.js'
 import type { DeriveHost } from './derive-bridge.js'
 import type { DerivationJobEnv } from './derivation-job.js'
+import type * as Continuations from './wasm-continuation-prototype.js'
 import type { WasiProcessVerifierSource } from './wasi-process-verifier.js'
 import { MACHINE_BUILTIN_ID } from './machine-bridge.js'
 import { HostReadPendingError, QuickJsSandbox, type QuickJsSandboxOptions, type ReducerInvocationInput, type SqliteBuiltinDriver } from './quickjs-sandbox.js'
@@ -21,8 +22,6 @@ import {
   fromWireError, parseCasStoreKey, toWireError,
   type FromWorker, type HostRead, type HostReadKind, type HostReadReply, type ReducerWorkerEndpoint, type ToWorker, type WireDurablePut, type WireInvocation, type WirePut, type WireSandboxOptions, type WireTopics,
 } from './reducer-host.js'
-import { installCompiledWasmContinuation, setWasmContinuationCompiledListener } from './wasm-continuation-prototype.js'
-import { installStreamedMerkleMemory } from './wasi-proc-v3-quantum.js'
 
 /** The worker's end of its channel (`self` in a browser Worker, `parentPort` in Node). */
 export interface ReducerWorkerPort {
@@ -372,16 +371,28 @@ export function serveReducerWorker(port: ReducerWorkerPort, options: ServeReduce
       [...puts.map(put => put.bytes.buffer as ArrayBuffer), ...durable.map(put => put.bytes.buffer as ArrayBuffer)])
   }
 
+  /** What runs a process loads with the first one. A worker tells its host of each program it compiled. */
+  let continuationModule: Promise<typeof Continuations> | undefined
+  const continuations = (): Promise<typeof Continuations> => {
+    const loading = continuationModule ??= import('./wasm-continuation-prototype.js').then(module => {
+      if (!loopback) module.setWasmContinuationCompiledListener((moduleHash, compiled) => { post({ t: 'wasm-continuation', moduleHash, module: compiled }) })
+      return module
+    })
+    // One that did not load is asked for again
+    loading.catch(() => { if (continuationModule === loading) continuationModule = undefined })
+    return loading
+  }
+
   const handle = async (message: Exclude<ToWorker, { t: 'cas' }>): Promise<void> => {
     switch (message.t) {
       case 'sqlite':
         if (message.module !== sqliteModule) { sqliteModule = message.module; sqlite = null }
         return
       case 'wasm-continuation':
-        installCompiledWasmContinuation(message.moduleHash, message.module)
+        (await continuations()).installCompiledWasmContinuation(message.moduleHash, message.module)
         return
       case 'merkle-memory':
-        installStreamedMerkleMemory(message.rootHash, message.bytes, message.leafPages)
+        (await import('./wasi-proc-v3-quantum.js')).installStreamedMerkleMemory(message.rootHash, message.bytes, message.leafPages)
         return
       case 'open': {
         if (message.quickjs !== undefined) quickjs = message.quickjs
@@ -443,7 +454,7 @@ export function serveReducerWorker(port: ReducerWorkerPort, options: ServeReduce
           }
         }
         const call = (cas: ContentAddressedStore, registry?: DerivationJobEnv['jetRegistry']) => async () => {
-          const { runDerivationJob } = await import('./derivation-job.js')
+          const [{ runDerivationJob }] = await Promise.all([import('./derivation-job.js'), continuations()])
           return runDerivationJob(message.job, { ...hosted, cas, ...(registry === undefined ? {} : { jetRegistry: registry }) })
         }
         if (message.loopback !== undefined) {
@@ -481,12 +492,7 @@ export function serveReducerWorker(port: ReducerWorkerPort, options: ServeReduce
     tail = tail.then(() => handle(message)).catch(() => undefined)
   })
   // ML-DSA (signature-receipt tasks) compiles asynchronously, not on the first check
-  if (!loopback) {
-    void preloadMLDSA65().catch(() => undefined)
-    setWasmContinuationCompiledListener((moduleHash, module) => {
-      post({ t: 'wasm-continuation', moduleHash, module })
-    })
-  }
+  if (!loopback) void preloadMLDSA65().catch(() => undefined)
   // Announce this worker: until then the host treats a failure as workers being unavailable here.
   post({ t: 'ready' })
 }
