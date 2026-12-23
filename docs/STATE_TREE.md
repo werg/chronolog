@@ -492,12 +492,12 @@ with what stands there. No read and no edit needs the bare digest, and with it a
   - in a list whose count goes from `c` to `c'`, each inner node over the items `s` to `s + 2^l − 1` that has a changed item which stays or is gone through, or, if the count changes, with `s < min(c, c') < s + 2^l`. If `c'` is 0, none.
 - *An edit at the empty path:* the root's place and nothing in it.
 - *No changes at all:* nothing, so the witness is the root closed, 34 bytes.
-- *An edit that is refused:* at least what this implementation looked at before it refused. Which parts those are is not fixed.
+- *An edit that is refused:* what the implementation looked at before it refused, and in a private state all that `covered` looks at (§8.8). What else is open is not fixed.
 - An inner node of a map beside an empty part is open always (rule 7).
 
 A witness can be made from a witness, by anybody who holds one, without a secret: it closes parts, and shows salts it was given.
 
-**Limits that follow from a request.** With `k` lookups of a key in a map, `i` of an item in a list, `L` levels of those lists together, `p` paths, and `v` bytes of plain values read, an honest witness has at most
+**Limits that follow from a request.** With `k` lookups of a key in a map, `i` of an item in a list, `L` levels of those lists together, `p` paths, and `v` bytes of plain values in which paths end (also a path that asks for something *inside* a plain value ends there), an honest witness has at most
 
 ```text
 bytes  1 + k · (41 + 256 · 34 + 66) + 41 · i + 34 · L + 97 · p + v
@@ -527,7 +527,7 @@ Taking away a key that a map does not have changes nothing. A set that would lie
 - the secret of each place it goes through, and of each it sets;
 - the inside of each place that it sets to a map or a list with something in it.
 
-Places only taken away need none. A key belongs to a *path*, written as in the edit; whether the last step counts in a map or in a list decides nothing here. For a place that has none given, both keys come from the inside of the place around it, if that is known.
+Places only taken away need none. A key belongs to a *path*, written as in the edit; whether the last step counts in a map or in a list decides nothing here. Where one of the two keys of a place is not given, it comes from the inside of the place around it, if that is known.
 More keys than needed do no harm, and an inside that is missing matters only where a key has to be made from it.
 At the root's place and at every place the edit goes through, `salt(secret ‖ digest)` must be the salt that stands there. A key that is wrong there, one that is missing anywhere, and any key for a public state are refused (`Edit`).
 An edit at the empty path looks at the root before anything else, by the same rule. If the root is closed, that is `Missing`, for a public state too. So a private state stays private and a public one public.
@@ -535,6 +535,18 @@ An edit at the empty path looks at the root before anything else, by the same ru
 - *With the state key* the check at the root covers all other keys, which follow from it. The result is the private form, under the same key, of what the edit makes of the public state.
 - *With the keys of the edit* it is the same if they are right. But a wrong one for a place that is new, or whose old content stays closed, **gives another root and no error**, and so does any wrong inside:
   nothing made with that key is there to compare. So whoever draws a conclusion from the root has to know who answers for the keys.
+
+**Whether keys cover an edit** (`covered`) is a question of its own, about a state or a witness. The answer is yes, no or `Missing`; "yes" says that if the edit is refused, it is not because of its keys.
+It goes along the path of every edit, from the root on. At each place on the way, and at each that is set, also inside a value that is set, a secret has to be known: a given one, or one made from the inside around it.
+At a place the edit goes *through*, it must also make the salt that stands there. A place only taken away needs none.
+
+- A way ends where nothing can be: under a place that is not there or that is neither a map nor a list, and at a step in a list that is no whole number from 0 up. What the path says beyond that needs no secret; the edit is refused anyway.
+- All of these places are looked at, whatever was found before. So one that is closed on any way is `Missing`, also if a secret is unknown or wrong elsewhere.
+- A public state is covered without keys and by none. No edits at all are always covered, and nothing is looked at.
+- Two edits at one place, a gap in a list and a value that is none do not matter here. Of a value in CBOR only its head counts: a map or a list with something in it needs the inside of its place. A path with bytes that are no step, or with more than 256 steps, is `Edit` here too.
+
+A judge asks this after comparing the hash below and before the edit. "No" for the keys that the signer committed to is the signer's own fault, as a bad step is. A judge who only makes the edit cannot tell the two apart.
+**The witness of a private edit also opens what is needed to tell whether its keys cover it.** For an edit that is made this adds nothing. For one that is refused it is the least its witness has to open.
 
 **The hash of an edit's keys.** Whoever makes a private step commits to `edit-keys(k_1 ‖ k_2 ‖ …)` where the step itself is committed. Readers who sign too compute it themselves, and a judge first compares the keys handed over with it. Each `k` is
 
