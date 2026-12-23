@@ -3,7 +3,7 @@
  * step it stands under and the root, and nothing else of the vote: neither what it lists nor, in a private domain, the key it was sealed with.
  */
 import { bytesToHex, compareBytes, type StepName } from '@chronolog/canonical'
-import { decodeEntry, readVoteRoot, showPart } from '@chronolog/kernel'
+import { decodeEntry, readVoteRoot, showParts } from '@chronolog/kernel'
 import { type LogSigners, type ShownEntry, type ShownStep, walkSteps } from '@chronolog/state-tree/path-check'
 import type { OpenedEntry } from './entry-log.js'
 import type { AuthorityRegisters } from './datalog-authority.js'
@@ -26,7 +26,7 @@ export interface WrongRoot {
 export function showRoot({ entry, sealing }: Pick<OpenedEntry, 'entry' | 'sealing'>): ShownEntry {
   const { head, seed, parts, seal: { signatures, together } } = decodeEntry(entry)
   return {
-    head, parts: ['under', 'root'].map(name => showPart(seed, parts, parts.findIndex(p => p[0] === name))),
+    head, parts: showParts(seed, parts, ['under', 'root'].map(name => parts.findIndex(p => p[0] === name))),
     seal: { signatures: [signatures[0]!], ...(together === undefined ? {} : { together }) }, ...(sealing === null ? {} : { sealing }),
   }
 }

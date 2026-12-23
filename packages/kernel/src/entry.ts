@@ -215,14 +215,19 @@ export const sealingDigest = ({ group, epoch, nonce, ciphertext }: EntrySealing)
 /** The same for somebody who gets only the sealing's digest. */
 export const copyBySealing = (id: Uint8Array, sealing: Uint8Array): Uint8Array => hashPair(SENT, id, sealing)
 
-/** Part `index` as somebody is shown it who doesn't get the others. */
-export function showPart(seed: Uint8Array, parts: readonly EntryPart[], index: number): ShownPart {
+/** The parts at `indexes`, each as somebody is shown it who doesn't get the others. */
+export function showParts(seed: Uint8Array, parts: readonly EntryPart[], indexes: readonly number[]): ShownPart[] {
   assertNames(parts)
   const { levels, places } = partsTree(seed, parts)
-  const place = places[index]
-  if (place === undefined) throw new EntryError('ENTRY_PARTS', `no part ${index}`)
-  return { part: parts[index]!, salt: entrySalt(seed, index), place, way: levels.slice(0, -1).map((level, up) => level[place >> up ^ 1]!) }
+  return indexes.map(index => {
+    const place = places[index]
+    if (place === undefined) throw new EntryError('ENTRY_PARTS', `no part ${index}`)
+    return { part: parts[index]!, salt: entrySalt(seed, index), place, way: levels.slice(0, -1).map((level, up) => level[place >> up ^ 1]!) }
+  })
 }
+
+/** One of them. */
+export const showPart = (seed: Uint8Array, parts: readonly EntryPart[], index: number): ShownPart => showParts(seed, parts, [index])[0]!
 
 /** The root a shown part leads to, or null if it isn't one, or not the one called `name`. */
 export function shownPartRoot(shown: ShownPart, name: string): Uint8Array | null {

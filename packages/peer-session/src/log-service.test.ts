@@ -815,7 +815,7 @@ describe('hosted log service', () => {
     served.state.hold = new Promise<void>(resolve => { release = resolve })
     const stop = new AbortController()
     const watching = client.watchSignals!(poll(), () => {}, stop.signal)
-    const early = client.relaySignalFrame!(logId, frame(), null)
+    const early = client.relaySignalFrame!(logId, frame(), null, [[KEY_SCHEME, owner.publicKey]])
     await new Promise(resolve => setTimeout(resolve, 20))
     release()
     await expect(early).resolves.toMatchObject({ seq: 1 })

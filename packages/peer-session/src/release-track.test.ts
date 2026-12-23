@@ -431,7 +431,7 @@ describe('Workstream A: Quorum cuts, selective Prolly import, pending chunks, an
   it('derives a channel quorum by count from a key committee only: a weighted committee goes to the creator, as a roles-only policy does', () => {
     const [owner, m1, m2, m3] = [createLogIdentity(), createLogIdentity(), createLogIdentity(), createLogIdentity()]
     const genesis = (keys: readonly unknown[]) => ({ creator: owner.id, settlement: { signers: { keys }, quorum: 2 } })
-    const keys = [m1, m2, m3].map(m => m.publicKeyHex)
+    const keys = [m1, m2, m3].map(m => m.id)
     expect(deriveInitialQuorumFromGenesis(genesis(keys), 'channel/main')).toEqual({ authoritySeq: 0, signers: [m1.id, m2.id, m3.id].sort(), threshold: 2 })
     // One key weighs 3: two of three by count is not this committee's quorum
     expect(deriveInitialQuorumFromGenesis(genesis([{ key: keys[0], weight: 3 }, keys[1], keys[2]]), 'channel/main'))

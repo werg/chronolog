@@ -55,15 +55,18 @@ function entryIds(entry: Entry | SentEntry): { readonly id: Uint8Array; readonly
   return { id, copy: entryCopy(id, sealed ? entry.sealing : null) }
 }
 
+/** What `checksOf` found of entries that are about to be taken: `entryRow` hashes them no second time. */
+const AHEAD = new WeakMap<Uint8Array, OuterEntry>()
+
 /** The row of an entry in `record`'s domain, and what everybody can read of it. Throws where it doesn't belong there. The signature is not looked at. */
 export function entryRow(logId: string, record: DomainRecord, bytes: Uint8Array): { readonly row: StoredLogEntry; readonly outer: OuterEntry } {
-  const entry = decodeAnyEntry(bytes), sealing = 'sealing' in entry ? entry.sealing : null, label = domainLabel(record), { head } = entry
+  const outer = AHEAD.get(bytes) ?? outerEntry(bytes), { entry } = outer, sealing = 'sealing' in entry ? entry.sealing : null, label = domainLabel(record), { head } = entry
   if (bytesToHex(head.log) !== logId || head.domain !== record.domain) throw new Error('ENTRY_ELSEWHERE: it names another log or domain')
   if (head.at === null && (sealing === null || votedOn(record.domain) !== null)) throw new Error('ENTRY_HIDDEN: this domain shows who writes and when')
   // A voter that can't read the domain votes openly: it only knows what everybody may see
   if (sealing === null ? label !== 'public' && votedOn(record.domain) === null : label === 'public' || !equalBytes(sealing.group, groupOf(label))) throw new Error(`ENTRY_GROUP: this domain holds entries for ${label}`)
-  const { id, copy } = entryIds(entry)
-  return { row: { domain: record.domain, label, id: bytesToHex(id), copy: bytesToHex(copy), at: head.at ?? 0, entry: bytes }, outer: { entry, id, copy } }
+  AHEAD.delete(bytes)
+  return { row: { domain: record.domain, label, id: bytesToHex(outer.id), copy: bytesToHex(outer.copy), at: head.at ?? 0, entry: bytes }, outer }
 }
 
 /** What has to hold of an entry's signatures: null where none could, `missing` where a signer's key isn't known here. */
@@ -96,7 +99,8 @@ export function checksOf(logId: string, record: DomainRecord, entries: readonly 
   const keyOf = keysBeside(keys)
   return entries.flatMap(bytes => {
     try {
-      const checks = outerChecks(entryRow(logId, record, bytes).outer, keyOf)
+      const { outer } = entryRow(logId, record, bytes), checks = outerChecks(outer, keyOf)
+      AHEAD.set(bytes, outer)
       return checks === null || 'missing' in checks ? [] : checks
     } catch (err) { throwHostFault(err); return [] }
   })

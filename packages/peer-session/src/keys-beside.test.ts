@@ -188,6 +188,7 @@ it('the key of a pseudonym is stored like any other, and with nothing of the mem
     creator: owner, createdAtMs: clock.t, initialAuthority: admitAs(member.id, 'writer'), initialGroups: [groupEpoch(GROUP, KEY, 1, [ours.publicKey])],
     domains: [{ domain: 'open', isDefaultDomain: true, topics: ['b'], privacy: { content: { group: GROUP } } }, { domain: 'hidden', topics: ['a'], privacy: { content: { group: GROUP }, authorTime: 'sealed', author: 'pseudonym' } }],
   }), { logId } = genesis
+  clock.t += 10
   await addGroupPseudonyms(host, logId, { admitter: owner, group: GROUP, epoch: 1, pseudonyms: [theirs.publicKey] })
   const seal = { group: GROUP, epoch: 1, key: KEY }, by = (domain: string, topic: string) => written(member, { logId, domain, at: clock.t += 10, commands: [{ topic, command: 'add', input: 1 }] })
   expect(await host.submitEntry(logId, { domain: 'hidden', ...await sealed(by('hidden', 'a'), member, { ...seal, hidden: theirs.seed }) })).toMatchObject({ ok: true })

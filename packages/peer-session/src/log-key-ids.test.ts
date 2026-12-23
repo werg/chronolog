@@ -112,7 +112,10 @@ describe('signal frames by key id', () => {
     const service = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
     const owner = createLogIdentity(), stranger = createLogIdentity()
     const { logId } = await createLog(service, { creator: owner })
-    await expect(service.relaySignalFrame(logId, signLogSignalFrame(owner.signingSeed, fields(owner, 1, 'hi', logId)).bytes)).resolves.toMatchObject({ seq: 1 })
+    // Nothing signed by the owner came yet, so the service has the id alone: the first frame brings the key, and it stays
+    await expect(service.relaySignalFrame(logId, signLogSignalFrame(owner.signingSeed, fields(owner, 1, 'hi', logId)).bytes)).rejects.toThrow('SIGNAL_AUTHOR_UNKNOWN')
+    await expect(service.relaySignalFrame(logId, signLogSignalFrame(owner.signingSeed, fields(owner, 1, 'hi', logId)).bytes, null, [[KEY_SCHEME, owner.publicKey]])).resolves.toMatchObject({ seq: 1 })
+    await expect(service.relaySignalFrame(logId, signLogSignalFrame(owner.signingSeed, fields(owner, 2, 'hi', logId)).bytes)).resolves.toMatchObject({ seq: 2 })
     await expect(service.relaySignalFrame(logId, signLogSignalFrame(stranger.signingSeed, fields(stranger, 1, 'hi', logId)).bytes)).rejects.toThrow('SIGNAL_AUTHOR_UNKNOWN')
     // With its key beside the frame the stranger is known, and refused for what it is: not a reader
     await expect(service.relaySignalFrame(logId, signLogSignalFrame(stranger.signingSeed, fields(stranger, 2, 'hi', logId)).bytes, null, [[KEY_SCHEME, stranger.publicKey]])).rejects.toThrow('SIGNAL_UNAUTHORIZED')

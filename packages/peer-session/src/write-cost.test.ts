@@ -1,10 +1,12 @@
 /** What a write costs on the wire: up once, and nothing of it comes back but that the service has it. */
+import { bytesToHex } from '@chronolog/canonical'
 import { MemoryBytesStore } from '@chronolog/records'
 import { expect, it, onTestFinished } from 'vitest'
 import { admitAs } from './datalog-authority.js'
 import { said } from './entries.fixture.js'
 import { connectLogService, createLogServiceHandler, openLogServiceHost } from './log-service.js'
 import { createLog, createLogIdentity, groupEpoch, LogSession, type LogPrincipalIdentity } from './log-session.js'
+import type { WholeKey } from './log-keys.js'
 import { decodeLogValue, encodeLogValue } from './log-wire.js'
 
 const GROUP = 'c5'.repeat(32), KEY = new Uint8Array(32).fill(5)
@@ -65,7 +67,9 @@ it.each(['open', 'team'])('a write goes up once and the writer gets a receipt, a
   await second.session.syncWithHost()
   const got = second.calls.filter(c => c.method === 'pullAfter')
   expect(got.reduce((n, c) => n + c.down, 0)).toBeGreaterThan(size)
-  expect(got.reduce((n, c) => n + c.down, 0)).toBeLessThan(size + 1_952 + 1_800)
+  expect(got.reduce((n, c) => n + withoutSigners(c), 0)).toBeLessThan(size + 1_800)
+  // It is the writer's own key, which this device has
+  expect(got.flatMap(c => (c.answer as { result: { keys: WholeKey[] } }).result.keys).filter(([, key]) => bytesToHex(key) === p.owner.publicKeyHex)).toEqual([])
   expect(second.session.knownFact(domain, factId)).toEqual(writer.session.knownFact(domain, factId))
 })
 
