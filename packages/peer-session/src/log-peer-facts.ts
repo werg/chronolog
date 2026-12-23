@@ -54,6 +54,7 @@
  * reads the message, so what is checked, stored and re-shared is the fact as signed; an id it never
  * received is a violation.
  */
+import { MAX_SIGNERS } from '@chronolog/authority'
 import { AUTHORITY_DOMAIN } from './datalog-authority.js'
 import { MAX_INTEREST_TOPICS, MAX_INTEREST_TOPIC_CHARS, peerInterestsMatch } from './log-topic-affinity.js'
 import { RESULT_BYTES, RESULT_COUNT, type ResultNode } from './log-result-nodes.js'
@@ -168,7 +169,7 @@ export type PeerFactMessage =
   | { readonly t: 'lockboxes'; readonly lockboxes: readonly GroupLockbox[] }
   /** Ask for the checkpoint the peer offers of domain `d`. */
   | { readonly t: 'ckpt-want'; readonly d: string }
-  /** The checkpoint of `d`: its claim and bundle location, then `count` content nodes in `ckpt-nodes` messages. */
+  /** The checkpoint of `d`: its votes and bundle location, then `count` content nodes in `ckpt-nodes` messages. */
   | { readonly t: 'ckpt'; readonly d: string; readonly cp: LogCheckpoint; readonly count: number }
   | { readonly t: 'ckpt-nodes'; readonly d: string; readonly nodes: readonly CheckpointNodeSlice[] }
   /** The peer offers no checkpoint of `d` (none held, the domain is not one the asker may read, or the budget is spent). */
@@ -360,11 +361,8 @@ export function decodePeerFactMessage(bytes: Uint8Array): PeerFactMessage {
 
 /** The shape of a checkpoint a peer sent (its content is checked on install). */
 function isLogCheckpoint(cp: unknown): cp is LogCheckpoint {
-  if (!isRecord(cp) || !isRecord(cp.claim) || !isRecord(cp.bundle) || !Number.isSafeInteger(cp.throughMs) || typeof cp.stateRoot !== 'string') return false
-  const { claim, bundle } = cp
-  if (claim.v !== 1 || typeof claim.logId !== 'string' || typeof claim.domain !== 'string' || !Number.isSafeInteger(claim.throughMs) ||
-    typeof claim.stateRoot !== 'string' || !(claim.signer instanceof Uint8Array) || !(claim.signature instanceof Uint8Array)) return false
-  const { roots, refs } = bundle
+  if (!isRecord(cp) || !Array.isArray(cp.votes) || cp.votes.length === 0 || cp.votes.length > MAX_SIGNERS || !cp.votes.every(isRecord) || !isRecord(cp.bundle) || !Number.isSafeInteger(cp.throughMs) || typeof cp.domain !== 'string') return false
+  const { roots, refs } = cp.bundle
   return Array.isArray(roots) && Array.isArray(refs) && roots.length >= 1 && roots.length <= MAX_CHECKPOINT_PARTS && refs.length === roots.length &&
     roots.every(r => typeof r === 'string' && FACT_ID.test(r))
 }
@@ -595,7 +593,7 @@ export class PeerFactLink {
     // Both ends know both keys only from a handshake that named the peer: without one, nothing is assumed
     this.#keys = new LinkKeyIds(options.peerKey === undefined ? [] : [options.session.identity.publicKeyHex, options.peerKey])
     // What this device could not judge without the authority's history was passed over: the peer sends it again
-    this.#stopChecked = options.session.onAuthorityCheckpointChecked(() => this.reconcileShared())
+    this.#stopChecked = options.session.onAuthorityHistory(() => this.reconcileShared())
     options.signal.addEventListener('abort', () => { this.#closed = true; this.#stopChecked(); this.#clearBackground(); this.#endBodies(); this.#wakeIdle() }, { once: true })
   }
 
@@ -1236,7 +1234,7 @@ export class PeerFactLink {
       case 'ckpt': {
         const request = this.#checkpoints.get(message.d)
         if (request === undefined || request.checkpoint !== null) fail('PEER_FACT_CHECKPOINT_UNASKED')
-        if (message.cp.claim.domain !== message.d) {
+        if (message.cp.domain !== message.d) {
           this.#checkpoints.delete(message.d)
           request.waiting?.(null)
           fail('PEER_FACT_CHECKPOINT_INVALID')

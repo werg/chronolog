@@ -83,7 +83,7 @@ import {
 } from '@chronolog/authority'
 import { DatalogEnginePoisonedError, evaluateProgram, IncrementalDatalogViews, STANDARD_AUTHORITY_RULES, vInt } from '@chronolog/datalog'
 import type { AnalyzedProgram, DatalogTuple, ReferenceResult } from '@chronolog/datalog'
-import { computeFactId, decodeKernelCbor, encodeKernelCbor, signFact, verifySignedFact } from '@chronolog/kernel'
+import { computeFactId, decodeKernelCbor, encodeKernelCbor, HISTORY_START, historyAfter, signFact, verifySignedFact } from '@chronolog/kernel'
 import type { FactPart, SignedFact } from '@chronolog/kernel'
 import { ProllyMemoryTree, prollyTreeRoot } from '@chronolog/prolly'
 import {
@@ -356,9 +356,9 @@ export function historyRetentionOf(regs: Pick<AuthorityRegisters, 'historyRetent
 export function domainFactKey(domain: string, factId: string): string { return `${domain}/${factId}` }
 
 /** The ids of `domain` that `domainFactKey`s name. */
-export function factsNamedIn(keys: Iterable<string>, domain: string): ReadonlySet<string> {
+export function factsNamedIn(named: ReadonlyMap<string, unknown>, domain: string): ReadonlySet<string> {
   const out = new Set<string>()
-  for (const key of keys) if (key.length === domain.length + 65 && key.startsWith(domain)) out.add(key.slice(-64))
+  for (const key of named.keys()) if (key.length === domain.length + 65 && key.startsWith(domain)) out.add(key.slice(-64))
   return out
 }
 
@@ -2680,6 +2680,8 @@ export interface AuthorityRegistersRecord {
   readonly guestLimits: GuestLimits | null
   /** The authority time of the last fact applied. */
   readonly timeMs: number
+  /** Every fact applied, one after the other, as one digest (`historyAfter`, hex). */
+  readonly history: string
   readonly groups: ReadonlyMap<string, GroupEpochRegister>
   readonly imports: ReadonlyMap<string, ImportRegister>
   readonly bindings: ReadonlyMap<string, BindRegister>
@@ -2730,7 +2732,7 @@ export interface AuthorityRegistersRecord {
   /** Banned keys and accounts (`ban`). */
   readonly banned: ReadonlySet<string>
   /** Withdrawn facts (`withdraw`), by `domainFactKey`. */
-  readonly withdrawn: ReadonlySet<string>
+  readonly withdrawn: ReadonlyMap<string, number>
   /** The height that settled each fact whose content is hidden (`hide`), by `domainFactKey`. */
   readonly hidden: ReadonlyMap<string, number>
   /** Members' display names, by `displayNameKey`. */
@@ -3335,6 +3337,8 @@ const NO_SIGNERS: Signers = { step: { number: 0, hash: '0'.repeat(64), keys: { p
 /** Seats, cohorts and audiences that a genesis starts with. */
 const FIRST_SEATS = new WeakMap<AuthorityGenesis, Pick<AuthorityRegistersRecord, 'seats' | 'cohorts' | 'audiences'>>()
 
+const NO_HISTORY = bytesToHex(HISTORY_START)
+
 export class AuthorityRegisters {
   /** Every device key the page knows, by subject (`pid:<principal id>`), as hex. */
   readonly devices: Map<string, string>
@@ -3363,6 +3367,11 @@ export class AuthorityRegisters {
   guestLimits: GuestLimits | null = null
   /** The authority time of the last fact applied (expiry is judged against it). */
   timeMs = 0
+  /**
+   * Every fact applied, one after the other, as one digest (`historyAfter`, hex): whoever is given a history knows whether it is all of it. The rows alone
+   * don't show that: somebody let in and removed again leaves none.
+   */
+  history = NO_HISTORY
   /** Key groups: current epoch, the oldest epoch still writable, and each epoch's key commitment. */
   readonly groups: Map<string, GroupEpochRegister>
   /** Active imports by alias. */
@@ -3424,7 +3433,7 @@ export class AuthorityRegisters {
   /** Banned guest keys and accounts (`ban`: a key's hex, or `account:<id>`). */
   readonly banned: Set<string>
   /** Withdrawn facts (`withdraw`), by `domainFactKey`. */
-  readonly withdrawn: Set<string>
+  readonly withdrawn: Map<string, number>
   /** The height that settled each fact whose content is hidden (`hide`), by `domainFactKey`. */
   readonly hidden: Map<string, number>
   /** Members' display names (`display_name`), by `displayNameKey`. */
@@ -3484,7 +3493,7 @@ export class AuthorityRegisters {
       this.tracks = new LayeredMap()
       this.recoveryRequests = new LayeredMap()
       this.banned = new LayeredSet()
-      this.withdrawn = new LayeredSet()
+      this.withdrawn = new LayeredMap()
       this.hidden = new LayeredMap()
       this.displayNames = new LayeredMap()
       this.domainFinality = new LayeredMap()
@@ -3515,6 +3524,7 @@ export class AuthorityRegisters {
     this.defaultRole = src.defaultRole
     this.guestLimits = src.guestLimits
     this.timeMs = src.timeMs
+    this.history = src.history
     this.groups = new LayeredMap()
     for (const [k, v] of src.groups) {
       this.groups.set(k, { currentEpoch: v.currentEpoch, minWriteEpoch: v.minWriteEpoch, startedMs: v.startedMs, commitments: new Map(v.commitments), pseudonyms: new Map(v.pseudonyms) })
@@ -3561,7 +3571,7 @@ export class AuthorityRegisters {
     this.historyRetention = src.historyRetention
     this.tookGuests = src.tookGuests
     this.banned = cloneSet(src.banned)
-    this.withdrawn = cloneSet(src.withdrawn)
+    this.withdrawn = cloneMap(src.withdrawn)
     this.hidden = cloneMap(src.hidden)
     this.displayNames = cloneMap(src.displayNames)
     this.domainFinality = cloneMap(src.domainFinality)
@@ -3655,6 +3665,7 @@ export class AuthorityRegisters {
       defaultRole: this.defaultRole,
       guestLimits: this.guestLimits,
       timeMs: this.timeMs,
+      history: this.history,
       groups: this.groups,
       imports: this.imports,
       bindings: this.bindings,
@@ -3717,6 +3728,7 @@ export class AuthorityRegisters {
     r.defaultRole = record.defaultRole
     r.guestLimits = record.guestLimits
     r.timeMs = record.timeMs
+    r.history = record.history
     for (const [k, v] of record.groups) r.groups.set(k, v)
     for (const [k, v] of record.imports) r.imports.set(k, v)
     for (const [k, v] of record.bindings) r.bindings.set(k, v)
@@ -3761,7 +3773,7 @@ export class AuthorityRegisters {
     r.historyRetention = record.historyRetention
     r.tookGuests = record.tookGuests
     for (const v of record.banned) r.banned.add(v)
-    for (const v of record.withdrawn) r.withdrawn.add(v)
+    for (const [k, v] of record.withdrawn) r.withdrawn.set(k, v)
     for (const [k, v] of record.hidden) r.hidden.set(k, v)
     for (const [k, v] of record.displayNames) r.displayNames.set(k, v)
     for (const [k, v] of record.domainFinality) r.domainFinality.set(k, v)
@@ -4533,6 +4545,7 @@ export function applyAuthorityFact(
   const before = fold !== undefined ? buildAuthorityState(genesis, regs, fold.liveLookup) : authorityStateOf(genesis, regs, current)
   const next = regs.clone()
   next.timeMs = nowMs
+  next.history = bytesToHex(historyAfter(hexToBytes(regs.history), hexToBytes(factId ?? computeFactId(fact))))
   const creator = deviceSubjectOf(genesis.creatorPublicKeyHex)
   const creatorSubjects = new Set([creator, ...(genesis.creatorAccountId !== undefined ? [`acct:${genesis.creatorAccountId}`] : [])])
   // Key groups this fact starts an epoch of (their keys go only to members entitled now)
@@ -5644,7 +5657,7 @@ export function applyAuthorityFact(
           if (!ordered && a.relation === 'hide') return reject('AUTHORITY_HIDE_UNORDERED', `${a.domain} has no order of its own: withdraw the fact`)
           for (const id of a.factIds) {
             const key = domainFactKey(a.domain, id)
-            if (a.relation === 'withdraw') next.withdrawn.add(key)
+            if (a.relation === 'withdraw') { if (!next.withdrawn.has(key)) next.withdrawn.set(key, nowMs) }
             else next.hidden.set(key, a.height)
           }
           break
@@ -6349,6 +6362,7 @@ export type HostRequestAction =
   | 'store_lockboxes'
   | 'pull'
   | 'publish_export'
+  | 'publish_checkpoint'
   | 'delete_log'
   | 'restore_log'
   | 'put_content'

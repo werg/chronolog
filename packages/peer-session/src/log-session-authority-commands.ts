@@ -1,4 +1,4 @@
-import { briefCut, signCheckpointClaim, signExportedViewCut, type ExportedViewCut } from './log-signatures.js'
+import { briefCut, signExportedViewCut, type ExportedViewCut } from './log-signatures.js'
 import { defaultTrackRule, type ImportProofBundle } from './release-track.js'
 import { assertSettlementOptions, DEFAULT_SETTLEMENT } from './log-anchors.js'
 import { assertKnownOptions, bytesToHex, optionKeys } from '@chronolog/canonical'
@@ -115,32 +115,6 @@ export async function createLog(
     entries: facts.map((publicFact, i) => ({ domain: AUTHORITY_DOMAIN, publicFact,
       ...(options.initialLockboxes !== undefined && i === facts.length - 1 ? { lockboxes: options.initialLockboxes } : {}) })),
   })
-}
-
-/**
- * Sign and publish a checkpoint of a domain's final state through `throughMs` (its final cut, as
- * `LogSession.finality` reports it). The service keeps it only if `signer` is an owner or admin.
- */
-export async function publishCheckpointClaim(
-  service: LogServiceApi,
-  logId: string,
-  params: {
-    readonly domain: string
-    readonly throughMs: number
-    readonly stateRoot: string
-    readonly signer: { readonly publicKey: Uint8Array; readonly signingSeed: Uint8Array }
-    /** Where readers fetch the state (`LogSession.exportCheckpoint`'s bundle, put as content in parts). */
-    readonly bundle?: { readonly roots: readonly string[]; readonly refs: readonly unknown[] }
-    /** The top part of its state (`PublishedCheckpoint.state`). */
-    readonly state: string | null
-  },
-): Promise<LogCheckpoint> {
-  const genesis = await service.genesisOf(logId)
-  const validDomain = params.domain === AUTHORITY_DOMAIN || genesis.domains.some(d => d.domain === params.domain)
-  if (!validDomain) throw new Error(`UNKNOWN_DOMAIN:${params.domain}`)
-  const { domain, stateRoot, throughMs, bundle, state } = params
-  const claim = signCheckpointClaim(params.signer, { logId, domain, stateRoot, throughMs })
-  return service.publishCheckpoint(logId, { domain, stateRoot, throughMs, claim, state, ...(bundle ? { bundle } : {}) })
 }
 
 /**

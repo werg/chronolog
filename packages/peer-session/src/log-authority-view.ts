@@ -10,7 +10,7 @@ import { bytesToHex, sha256Sync } from '@chronolog/canonical'
 import { logCapabilitiesOf } from '@chronolog/protocol'
 import type { Circles } from './circles.js'
 import { can as canOn, capsOf, PAGE, targetKind, type AuthorityState } from '@chronolog/authority'
-import { domainFactKey,
+import { domainFactKey, factsNamedIn,
   AuthorityRegisters,
   applyAuthorityFact,
   bindingProgramHash,
@@ -72,23 +72,10 @@ function wordsOf(caps: readonly string[], account: string | undefined, declared:
 export interface AuthorityCheckpointBase {
   readonly throughMs: number
   readonly entryCount: number
-  /** `LogCheckpointHeader.authority.history`. */
-  readonly history: string
   readonly registers: AuthorityRegisters
   readonly inlineBodies?: Readonly<Record<string, Uint8Array>>
-  /** Bindings before the cut whose programs topics still run (`LogCheckpointHeader.authority.programBindings`). */
+  /** Bindings before the cut whose programs topics still run (`AuthorityHint.programBindings`). */
   readonly programBindings?: readonly BindRegister[]
-}
-
-const NO_HISTORY = '0'.repeat(64)
-
-/**
- * `from` carried on over `facts`, one hash per fact in authored order: however many checkpoints lie
- * between, the same facts give the same digest.
- */
-function historyDigest(from: string, facts: readonly (readonly [string, SignedFact])[]): string {
-  return facts.map(([id, fact]) => ({ id, t: fact.authorTime ?? 0 })).sort(compareAuthored)
-    .reduce((digest, { id }) => bytesToHex(sha256Sync(utf8(`chronolog/authority-history/v1\n${digest}\n${id}`))), from)
 }
 
 /**
@@ -189,36 +176,24 @@ export class LogAuthorityView {
   pastFacts(): readonly SignedFact[] { return [...this.#past.values()] }
 
   /**
-   * Whether the facts kept (`keepPast`) are the history the base stands for: the facts it names,
-   * and they fold to its very registers. From then on this view answers for every time. Any other
-   * facts answer nothing: the base was forged, or one is missing (the admission of a member removed
-   * since leaves no trace in the registers, so those alone do not show it).
+   * Take the facts kept (`keepPast`) for the history the base stands for. `complete`: they are, and from then on this view answers for every
+   * time. `other`: they aren't those it was made of, by the digest in its registers. `wrong`: they are, and come to other registers.
    */
-  completeHistory(facts = this.pastFacts()): boolean {
+  completeHistory(facts = this.pastFacts()): 'complete' | 'other' | 'wrong' {
     const base = this.#base
-    if (base === null || this.#pastSnapshots !== null) return true
-    if (!this.isHistory(facts)) return false
+    if (base === null || this.#pastSnapshots !== null) return 'complete'
     const history = foldLogAuthority(this.#genesis, facts, undefined, true)
-    if (authorityRegistersDigest(history.registers) !== authorityRegistersDigest(base.registers)) return false
+    if (history.registers.history !== base.registers.history) return 'other'
+    if (authorityRegistersDigest(history.registers) !== authorityRegistersDigest(base.registers)) return 'wrong'
     this.#past.clear()
     for (const fact of facts) { this.#past.set(computeFactId(fact), fact); this.#keepInlineBodies(fact) }
     this.#pastSnapshots = history.snapshots
     this.#times.clear()
-    return true
+    return 'complete'
   }
 
-  /** Whether `facts` are the very ones the base names, whatever they fold to. */
-  isHistory(facts: readonly SignedFact[]): boolean {
-    return this.#base === null || historyDigest(NO_HISTORY, facts.map(f => [computeFactId(f), f])) === this.#base.history
-  }
-
-  /**
-   * The digest of every fact that counts through `throughMs`: without the ones refused as late, those
-   * the base stands for included, all of them (`LogCheckpointHeader.authority.history`).
-   */
-  historyThrough(throughMs: number): string {
-    return historyDigest(this.#base?.history ?? NO_HISTORY, [...this.#facts].filter(([id, f]) => (f.authorTime ?? 0) <= throughMs && !this.#excluded.has(id)))
-  }
+  /** The digest of every fact applied through `throughMs` (`AuthorityRegisters.history`), or through the start where that is later. */
+  historyThrough(throughMs: number): string { return this.registersAt(Math.max(throughMs, this.startsAtMs, 0)).history }
 
   /** Take authority facts whose signatures the caller verified (they are not checked again on any refold); returns how many were new. */
   ingest(facts: readonly SignedFact[]): number {
@@ -494,6 +469,12 @@ export class LogAuthorityView {
   withdrawn(domain: string, id: string, cutTimeMs?: number): boolean {
     const { withdrawn } = cutTimeMs === undefined ? this.latest().registers : this.atTime(cutTimeMs).registers
     return withdrawn.size > 0 && withdrawn.has(domainFactKey(domain, id))
+  }
+
+  /** When something of `domain` was withdrawn last. */
+  lastWithdrawalMs(domain: string): number {
+    const { withdrawn } = this.latest().registers
+    return Math.max(...[...factsNamedIn(withdrawn, domain)].map(id => withdrawn.get(domainFactKey(domain, id))!), Number.NEGATIVE_INFINITY)
   }
 
   /** The height that settled the fact or entry `id` of `domain` whose content is hidden (`hide`) now; undefined: it is not. */

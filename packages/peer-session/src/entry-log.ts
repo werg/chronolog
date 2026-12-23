@@ -129,11 +129,11 @@ export class EntryLogs {
   /** Everything here that was checked and could be read, in no order. */
   of(domain: string): readonly LogEntry[] { return [...this.#held.get(domain)?.values() ?? []].flatMap(({ entry }) => entry ?? []) }
 
-  /** The same as somebody can check them who lacks the group's key. */
-  async opened(domain: string): Promise<OpenedEntry[]> {
+  /** The same as somebody can check them who lacks the group's key: all, or those of `only` by their ids. */
+  async opened(domain: string, only?: ReadonlySet<string>): Promise<OpenedEntry[]> {
     const record = this.#host.record(domain), keyOf = this.#keysOf(record, false), out: OpenedEntry[] = []
     for (const { row, entry } of this.#held.get(domain)?.values() ?? []) {
-      if (entry === null) continue
+      if (entry === null || only?.has(entry.id) === false) continue
       const { entry: sent, id } = entryRow(this.#host.logId, record, row.entry!).outer
       if (!('sealing' in sent)) { out.push({ entry: row.entry!, sealing: null }); continue }
       const key = await keyOf(sent.sealing.epoch), contents = key === null ? null : await openSealing(sent, id, key), inside = contents === null ? null : readContents(sent, contents)

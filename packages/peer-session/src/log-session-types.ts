@@ -1,5 +1,7 @@
 import type { defaultTrackRule } from './release-track.js'
-import type { LogCheckpointClaim, ExportedViewCut, QuorumState } from './log-signatures.js'
+import type { EarlierVotes } from './log-session-checkpoint-format.js'
+import type { ShownEntry, ShownStep } from '@chronolog/state-tree/path-check'
+import type { ExportedViewCut, QuorumState } from './log-signatures.js'
 import type { ResolvedSettlement, SettlementPolicy } from './log-anchors.js'
 import type { VoteFork } from './vote-book.js'
 import type { PackedCertificate, SequencePolicy } from './settled-sequence.js'
@@ -250,23 +252,31 @@ export interface BootRequest {
   readonly logId: string
   /** Who asks, signed for this request alone (`boot`): a member's answer holds what it may read. Without it, or from someone who may read nothing, the public part. */
   readonly reader?: SignedHostRequest<null>
-  readonly trustedClaimers?: ReadonlySet<string>
   /** The service cursor this device holds per domain: the answer's delta starts after it. */
   readonly cursors?: Readonly<Record<string, string>>
   /** `false`: the reader replays from the genesis, so the answer offers no checkpoints (and its delta starts where the reader stands). */
   readonly checkpoints?: boolean
 }
 
-/** A checkpoint of a domain's final state through `throughMs`, signed by its publisher. */
+/**
+ * A state of a domain that others start from: its root as the log's signers signed it, in their votes, and where to find what goes along with it.
+ * Who takes it checks the votes first (`checkRoot`), and all else against the root.
+ */
 export interface LogCheckpoint {
+  readonly domain: string
+  /** Up to when the state has everything: who starts there needs the entries dated later. Nobody signs it here, it stands under the root as well. */
   readonly throughMs: number
-  readonly stateRoot: string
-  readonly claim: LogCheckpointClaim
+  /** One of each signer, enough of them, all with the same root. */
+  readonly votes: readonly ShownEntry[]
+  /** Votes from before the state's cut that who starts there still needs: the service gives them with the later ones. */
+  readonly before: EarlierVotes
+  /** The authority's comes with the log's steps, from the genesis to the one these votes stand under. */
+  readonly steps?: readonly ShownStep[]
+  /** Where its hints are (`encodeCheckpointBundle`). */
   readonly bundle?: { readonly roots: readonly string[]; readonly refs: readonly unknown[] }
 }
-/** A checkpoint as its publisher hands it to the service. */
+/** A checkpoint as a signer hands it to the service. */
 export interface PublishedCheckpoint extends LogCheckpoint {
-  readonly domain: string
   /** The top part of its state, which leads to all others and to the content they name: the service goes on handing it out when the entries that brought it are gone. Null for the authority. */
   readonly state: string | null
 }

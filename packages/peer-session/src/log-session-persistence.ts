@@ -122,9 +122,9 @@ export async function restore(session: LogSessionPersistenceAccess): Promise<voi
       let base: LogBase
       try {
         if (d === AUTHORITY_DOMAIN) {
-          const { registers, history, entryCount, inlineBodies, programBindings } = b.authority!
+          const { registers, entryCount, inlineBodies, programBindings } = b.authority!
           session.ensureAuthorityView(genesis).installBase({
-            throughMs: b.throughMs, entryCount, history, registers: AuthorityRegisters.fromRecord(registers),
+            throughMs: b.throughMs, entryCount, registers: AuthorityRegisters.fromRecord(registers),
             ...(inlineBodies !== undefined ? { inlineBodies } : {}),
             ...(Array.isArray(programBindings) ? { programBindings } : {}),
           })

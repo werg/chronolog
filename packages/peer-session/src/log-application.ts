@@ -1,3 +1,5 @@
+import { signerId } from './authority-signers.js'
+import { rootNamed, type WrongRoot } from './signed-root.js'
 import { openLocalBranch } from './local-branch.js'
 import type { AudienceQuestion } from './authority-seats.js'
 import { BranchHistory, branchEntry, branchWrite } from './branch-history.js'
@@ -88,7 +90,6 @@ import {
   type LogHistoryRequest,
   type LogSessionOptions,
   encodeCheckpointBundle,
-  publishCheckpointClaim,
 } from './log-session.js'
 import type { IdleHandle } from './idle-prefetch.js'
 import type { SignedFact } from '@chronolog/kernel'
@@ -799,13 +800,10 @@ export interface LogApplicationStatus {
    */
   readonly interruptedFolds: readonly (FoldInterruption & { readonly domain: string })[]
   /**
-   * Why this device dropped an authority checkpoint it had started from
-   * (`LogSession.authorityCheckpointWarnings`, `AUTHORITY_CHECKPOINT_MISMATCH: ...`): its registers
-   * were not what the authority history folds to, so the device read the history and folded every
-   * domain again. Nothing waits and nothing is lost: show it as a notice that a checkpoint a page
-   * admin signed was wrong. Empty while every checkpoint taken checked out (or is still checked).
+   * States that enough of the log's signers signed and that this device's own reading of the log contradicts (`LogSession.wrongRoots`).
+   * Somebody who signs for the log lied or lost their key: this has to be shown to people.
    */
-  readonly authorityCheckpointWarnings: readonly string[]
+  readonly wrongRoots: readonly WrongRoot[]
 
   /**
    * The service answered that it does not hold the log (`LOG_NOT_FOUND`: its store was lost, or the
@@ -1457,8 +1455,8 @@ export class LogApplicationSession {
     })
     const stopKeys = session.onPeerKeys(() => this.#emitStatus())
     const stopGivenUp = session.onGivenUp(entries => { void this.#followGivenUp(entries).catch(() => undefined) })
-    // A dropped authority checkpoint shows in the status at once (`authorityCheckpointWarnings`), not at the next sync
-    const stopChecked = session.onAuthorityCheckpointChecked(outcome => { if (outcome === 'replayed' && !this.#closed) this.#emitStatus() })
+    // A wrong root shows in the status at once, not at the next sync
+    const stopChecked = session.onWrongRoot(() => { if (!this.#closed) this.#emitStatus() })
     const stopChanges = this.#unsubscribe
     this.#unsubscribe = () => { stopChanges(); stopAuthority(); stopKeys(); stopGivenUp(); stopChecked() }
   }
@@ -4027,7 +4025,7 @@ export class LogApplicationSession {
     const sources = this.session.checkpointPeers()
     // No link: nothing can arrive, so the domains stay held until a link or the service comes
     if (sources.length === 0) return
-    // The authority first: a claim is checked against the authority's final prefix at its cut
+    // The authority first: a checkpoint is checked against the authority's final prefix at its cut
     let settleTimer: ReturnType<typeof setTimeout> | undefined
     await Promise.race([
       Promise.all(sources.map(source => source.settled().catch(() => undefined))),
@@ -4042,7 +4040,10 @@ export class LogApplicationSession {
         const answers = await Promise.all(sources.map(source => source.fetchCheckpoint(domain, { signal: this.signal }).catch(() => null)))
         // Newest first; one checkpoint offered by several peers is tried once
         const byRoot = new Map<string, BootCheckpoint>()
-        for (const cp of answers) if (cp !== null && !byRoot.has(`${cp.throughMs}:${cp.stateRoot}`)) byRoot.set(`${cp.throughMs}:${cp.stateRoot}`, cp)
+        for (const cp of answers) {
+          const root = cp === null ? null : rootNamed(cp.votes), key = root === null ? '' : `${root.cut.throughMs}:${root.cut.authorityMs}:${root.stateRoot}`
+          if (root !== null && !byRoot.has(key)) byRoot.set(key, cp!)
+        }
         offers = [...byRoot.values()].sort((a, b) => b.throughMs - a.throughMs)
         if (offers.length > 0) this.#peerOffers.set(domain, offers)
       }
@@ -4089,8 +4090,8 @@ export class LogApplicationSession {
     this.#readingCheckpoints += 1
     try {
       for (let i = 0; i < refs.length; i += partConcurrency) {
-        // Drain the wave before leaving checkpoint read scope, even on failure. Inspect in claim
-        // order so the bundle and the first diagnostic are independent of network timing.
+        // Drain the wave before leaving checkpoint read scope, even on failure. Inspect in the order
+        // they are named so the bundle and the first diagnostic are independent of network timing.
         const wave = await Promise.allSettled(refs.slice(i, i + partConcurrency).map(ref => localOnly
           ? this.#contentStore.get(ref as BlobReference, { localOnly: true }).catch(() => null)
           : this.content.get(ref as BlobReference)))
@@ -4632,7 +4633,7 @@ export class LogApplicationSession {
       awaitingKeys: missingKeys.length > 0,
       missingKeys,
       interruptedFolds: [...this.session.interruptedFolds].map(([domain, i]) => ({ domain, ...i })),
-      authorityCheckpointWarnings: [...this.session.authorityCheckpointWarnings],
+      wrongRoots: [...this.session.wrongRoots],
 
       hostMissing: this.#syncError?.startsWith('LOG_NOT_FOUND') === true,
       hostGone: this.#hostGone,
@@ -5313,13 +5314,13 @@ export class LogApplicationSession {
     const candidates: { checkpoint: BootCheckpoint; bundle: Uint8Array }[] = []
     const refused: { domain: string; reason: string }[] = []
     for (const checkpoint of checkpoints) {
-      if (checkpoint.bundle === undefined) { refused.push({ domain: checkpoint.claim.domain, reason: 'CHECKPOINT_BUNDLE_UNAVAILABLE' }); continue }
+      if (checkpoint.bundle === undefined) { refused.push({ domain: checkpoint.domain, reason: 'CHECKPOINT_BUNDLE_UNAVAILABLE' }); continue }
       try {
         const bundle = await this.#readBundle(checkpoint, false)
         if (bundle === null) throw new Error('CHECKPOINT_BUNDLE_UNAVAILABLE')
         candidates.push({ checkpoint, bundle })
       } catch (err) {
-        refused.push({ domain: checkpoint.claim.domain, reason: err instanceof Error ? err.message : String(err) })
+        refused.push({ domain: checkpoint.domain, reason: err instanceof Error ? err.message : String(err) })
       }
     }
     const res = await this.session.addPastCheckpoints(candidates)
@@ -5349,7 +5350,7 @@ export class LogApplicationSession {
       if (result.error !== undefined) { this.checkpointNotes.set(result.domain, result.error); continue }
       // Read, so it can take the base's place: first what this device wrote behind its cut. Until
       // that is settled the base stays, and the next sync tries the same checkpoint again
-      const { domain, throughMs } = result.checkpoint.claim
+      const { domain, throughMs } = result.checkpoint
       if (rebase === undefined || domain === AUTHORITY_DOMAIN || await this.session.settleOwnWrites(domain, throughMs)) candidates.push(result)
     }
     if (candidates.length === 0) return
@@ -5358,8 +5359,8 @@ export class LogApplicationSession {
 
   /**
    * Publish a checkpoint of each domain (or of `domain`) at its verified chain tip: the state as
-   * content on the log (encrypted under the domain's group on a private domain), and a claim this
-   * device signs. Needs an owner or admin device. Returns the checkpoints published.
+   * content on the log (encrypted under the domain's group on a private domain), and its root in this
+   * device's next vote. Needs a device that signs roots for the log. Returns the checkpoints enough of them signed.
    */
   async publishCheckpoint(domain?: string): Promise<readonly BootCheckpoint[]> {
     const host = this.session.host
@@ -5375,7 +5376,7 @@ export class LogApplicationSession {
       const bundle = await this.session.exportCheckpoint(d, isAuthority ? { throughMs: this.#authorityCut().throughMs } : { firstQueries: this.#firstQueries })
       if (bundle === null) continue
       // Before anybody can start from it, the state is there with everything it names: a program can make content that no input declared
-      const state = bundle.header.state?.hash ?? null
+      const state = bundle.base.state?.hash ?? null
       if (state !== null) await this.session.publishState(d, state)
       const bytes = encodeCheckpointBundle(bundle)
       const roots: string[] = []
@@ -5394,22 +5395,17 @@ export class LogApplicationSession {
         refs.push(ref)
         if (bytes.byteLength === 0) break
       }
-      const published = await publishCheckpointClaim(host, this.logId, {
-        domain: d,
-        throughMs: bundle.header.throughMs,
-        stateRoot: bundle.stateRoot,
-        signer: this.identity,
-        bundle: { roots, refs },
-        state,
-      })
+      const published = await this.session.publishCheckpoint(bundle, { roots, refs })
+      this.#checkpointedAt.set(d, bundle.count)
+      this.#checkpointCovers.set(d, bundle.count)
+      this.#checkpointThrough.set(d, bundle.base.throughMs)
+      if (bundle.base.height !== undefined) this.#checkpointedHeight.set(d, bundle.base.height)
+      this.#checkpointTime.set(d, (this.#openOptions.now ?? Date.now)())
+      // Waits at the service for the word of other signers
+      if (published === null) continue
       // Offered to linked peers too: a device that cannot reach the service starts from it
       this.session.notePeerCheckpoint(published)
       out.push(published)
-      this.#checkpointedAt.set(d, bundle.count)
-      this.#checkpointCovers.set(d, bundle.count)
-      this.#checkpointThrough.set(d, bundle.header.throughMs)
-      if (bundle.header.sequence !== undefined) this.#checkpointedHeight.set(d, bundle.header.sequence.height)
-      this.#checkpointTime.set(d, (this.#openOptions.now ?? Date.now)())
     }
     return out
   }
@@ -5423,7 +5419,7 @@ export class LogApplicationSession {
   #checkpointCut(domain: string): number {
     const offered = this.session.lastBootResponse?.bestCheckpoints[domain]
     return Math.max(this.#checkpointThrough.get(domain) ?? this.session.checkpointBaseOf(domain)?.throughMs ?? Number.NEGATIVE_INFINITY,
-      offered?.bundle !== undefined ? offered.claim.throughMs : Number.NEGATIVE_INFINITY)
+      offered?.bundle !== undefined ? offered.throughMs : Number.NEGATIVE_INFINITY)
   }
 
   /**
@@ -5464,10 +5460,10 @@ export class LogApplicationSession {
     return Math.max(0, this.#settledSince.atMs + this.#checkpointQuietMs * (1 + Math.min(Math.max(turn, 0), CHECKPOINT_TURNS - 1)) - now)
   }
 
-  /** Whether `principalHex` may sign a state that others start from: `anchor` on the page, which owners and administrators have. */
+  /** Whether `principalHex` is one of those who sign the states that others start from (the log's list `roots`). */
   #signsStates(principalHex: string = this.publicKeyHex): boolean {
-    const at = this.session.authority?.latest()
-    return at !== undefined && capable(this.#authorityGenesis, at.registers, principalHex, 'anchor', PAGE, this.#keyTime(at))
+    const signer = this.session.authority?.latest().registers.signerLists.get('roots')?.signers[signerId(principalHex)]
+    return signer !== undefined && this.#clock() < signer.until * 60_000
   }
 
   /** The devices that may, in the order of their turns. A keyring is no device: nobody can wait for it. */
@@ -5487,16 +5483,16 @@ export class LogApplicationSession {
     if (this.#stateSigners().length < 2) return false
     const latest = await this.session.host!.getLatestCheckpoint(this.logId, domain)
     const from = domain === AUTHORITY_DOMAIN ? this.#authorityCut().throughMs : this.session.finality(domain).finalThroughMs!
-    if (latest?.bundle === undefined || latest.claim.throughMs <= this.#checkpointCut(domain)) return false
-    const first = domain === AUTHORITY_DOMAIN ? null : this.session.firstFactAfter(domain, latest.claim.throughMs)
-    if (domain === AUTHORITY_DOMAIN ? latest.claim.throughMs < from : first !== null && first <= from) return false
-    this.#checkpointThrough.set(domain, latest.claim.throughMs)
+    if (latest?.bundle === undefined || latest.throughMs <= this.#checkpointCut(domain)) return false
+    const first = domain === AUTHORITY_DOMAIN ? null : this.session.firstFactAfter(domain, latest.throughMs)
+    if (domain === AUTHORITY_DOMAIN ? latest.throughMs < from : first !== null && first <= from) return false
+    this.#checkpointThrough.set(domain, latest.throughMs)
     this.#checkpointedAt.set(domain, this.session.finality(domain).finalCount)
     return true
   }
 
   #withdrawn(domain: string): number {
-    return factsNamedIn(this.session.authority?.latest().registers.withdrawn ?? [], domain).size
+    return factsNamedIn(this.session.authority?.latest().registers.withdrawn ?? new Map(), domain).size
   }
 
   /**
@@ -5528,8 +5524,7 @@ export class LogApplicationSession {
       await this.#tryCheckpoint(domain)
       renewed ||= this.#checkpointCut(domain) > before
     }
-    // The authority's too: a cold reader then starts it from its registers (checked against the
-    // history in the background, `LogSession.authorityCheckpointChecked`) instead of reading it all.
+    // The authority's too: a cold reader then starts it from its registers instead of reading it all.
     // Last, since the domains' own say how far it may reach; and with each of theirs, or a new device
     // would first ask how the authority stood at their cut
     const owed = this.#checkpointDueNow(AUTHORITY_DOMAIN)

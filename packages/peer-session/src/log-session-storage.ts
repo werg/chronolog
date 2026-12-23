@@ -52,6 +52,8 @@ export const contentNamer = {
   genesis: 'g',
   entry: (factId: string) => `e/${factId}`,
   state: (domain: string) => `s/${seg(domain)}`,
+  /** What one signer offers as a domain's checkpoint, until enough of them signed the same. */
+  offered: (domain: string, by: string) => `co/${seg(domain)}/${by}`,
   checkpoints: (domain: string) => `cp/${seg(domain)}/`,
   checkpoint: (domain: string, throughMs: number) => `cp/${seg(domain)}/${pad(throughMs)}`,
 } as const

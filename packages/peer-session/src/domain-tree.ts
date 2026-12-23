@@ -10,7 +10,7 @@
  * | `results` | by topic: the results it keeps, by their numbers |
  * | `last` | by author (principal id): id and time of the last accepted write |
  * | `imported` | ids of the family facts folded as imports |
- * | `log` | what the log goes by to judge the next entry beside all that (log-rows.ts): `count`, `guests` and `settled` by id, `floor` once a batch settled something. Not there in a state that is still going on: it is nobody's to sign |
+ * | `log` | what the log goes by to judge the next entry beside all that (log-rows.ts): `count`, `guests` and `settled` by id, how many were `withdrawn`, and `chain` where the domain ever had an orderer. Not there in a state that is still going on: it is nobody's to sign |
  *
  * A device opens it from the root alone. It loads the rows for judging the next fact, and of the topics only their names: a state is loaded when somebody
  * asks for it (`TopicPage`). After that a new root costs what changed. The parts of a batch program's topic are never looked into here: only its module knows
@@ -21,7 +21,7 @@ import { aes256GcmOpenSync, aes256GcmSealSync, hkdfSha256, throwHostFault } from
 import { decodeStateNode, encodeStateNode, type StatePart } from '@chronolog/materializer'
 import { contentResourceHashes, sealedContentIds, type CasNode } from '@chronolog/records'
 import { noRows, residentValue, SharedMap, SharedSet, TopicPage, TopicState, TopicTree, type DomainAuthorHead, type DomainRows, type TopicResults, type TreeState, type WriteResult } from '@chronolog/kernel'
-import type { GuestRow, LogRows } from './log-rows.js'
+import type { ChainRow, GuestRow, LogRows } from './log-rows.js'
 import { changes, type Edit, type NewPart, type PartLink, type PartsTree, type Path, type PlaceKey, stateParts, type StateParts, valuesIn } from '@chronolog/state-tree'
 import { TopicNodes, type StateNode } from './topic-nodes.js'
 
@@ -84,16 +84,22 @@ function topicEdits(topic: string, before: TopicState, after: TopicState, out: E
 
 const LIMITS = ['windowMs', 'perKey', 'perAccount', 'perLog', 'maxFactBytes', 'perNewKey', 'newKeyMs'] as const
 /** `log` as a value. The limits stand in the order of `LIMITS`. */
-const logValue = ({ count, guests, settled, floorMs }: LogRows): unknown => ({
+const logValue = ({ count, guests, settled, withdrawn, chain }: LogRows): unknown => ({
   count, guests: new Map([...guests].map(([id, g]) => [hexToBytes(id), [g.t, hexToBytes(g.key), g.account, g.bytes, LIMITS.map(name => g.limits[name])]])),
-  settled: new Map([...settled].map(([id, t]) => [hexToBytes(id), t])), ...(floorMs === null ? {} : { floor: floorMs }),
+  settled: new Map([...settled].map(([id, t]) => [hexToBytes(id), t])), withdrawn,
+  ...(chain === null ? {} : { chain: { ...chain, head: hexToBytes(chain.head), binding: hexToBytes(chain.binding) } }),
 })
 
 function readLog(value: unknown): LogRows {
-  const { count, guests, settled, floor, ...more } = value as Record<string, unknown>, isTime = (t: unknown): t is number => Number.isSafeInteger(t)
-  if (!isTime(count) || count < 0 || (floor !== undefined && !isTime(floor)) || Object.keys(more).length > 0) throw damaged('what the log goes by')
+  const { count, guests, settled, withdrawn, chain, ...more } = value as Record<string, unknown>, isTime = (t: unknown): t is number => Number.isSafeInteger(t), isCount = (n: unknown): n is number => isTime(n) && n >= 0
+  if (!isCount(count) || !isCount(withdrawn) || Object.keys(more).length > 0) throw damaged('what the log goes by')
+  const readChain = (): ChainRow => {
+    const { height, head, atMs, authorityMs, floorMs, stateKey, binding, throughMs, ...rest } = chain as Record<string, unknown>
+    if (!isCount(height) || height === 0 || !isTime(atMs) || !isTime(authorityMs) || !isTime(floorMs) || !isCount(stateKey) || !(throughMs === null || isTime(throughMs)) || Object.keys(rest).length > 0) throw damaged('where the chain stands')
+    return { height, head: hexOf(head), atMs, authorityMs, floorMs, stateKey, binding: hexOf(binding), throughMs }
+  }
   return {
-    count, floorMs: floor ?? null,
+    count, withdrawn, chain: chain === undefined ? null : readChain(),
     guests: new Map(entriesOf(guests).map(([id, row]): [string, GuestRow] => {
       const [t, key, account, bytes, limits] = Array.isArray(row) ? row as unknown[] : []
       if (!isTime(t) || !(key instanceof Uint8Array) || (account !== null && typeof account !== 'string') || !isTime(bytes) || !Array.isArray(limits) || limits.length !== LIMITS.length || !limits.every(isTime)) throw damaged('a guest\'s write')

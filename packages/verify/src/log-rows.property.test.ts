@@ -15,7 +15,8 @@ const folds = fc.record({ steps: fc.array(fc.record({ dt: fc.integer({ min: 0, m
   const out: FoldedEntry[] = []
   let t = 10_000
   for (const [i, { dt, key, size }] of steps.entries()) {
-    t += dt
+    // A batch takes nothing dated before the orderer's time began
+    t += i === ordered ? dt + 501 : dt
     if (i < ordered) { out.push({ id: idOf(out.length + 1), t, guest: key === 0 ? null : { t, key: idOf(key), account: key === 1 ? 'someone' : null, bytes: 100, limits } }); continue }
     const floorMs = t - 500, reachedMs = floorMs - 1
     for (let n = 0; n < size; n++) out.push({ id: idOf(out.length + 1), t: floorMs + (n * 137) % 500, guest: null, batch: { floorMs, reachedMs } })

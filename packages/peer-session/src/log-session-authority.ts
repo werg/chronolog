@@ -71,7 +71,7 @@ export async function pullAuthorityNow(session: LogSessionAuthorityAccess, initi
 /**
  * The log withdrew more facts: a withdrawn fact folds as if it was never sent, wherever it stands
  * in history. A domain whose history this device holds is folded again from its base without them;
- * one whose checkpoint base predates the withdrawal (`withdrawn` in its header) waits for an
+ * one whose checkpoint base predates the withdrawal (its `withdrawn`) waits for an
  * administrator's checkpoint that leaves them out (`checkpointStale`).
  */
 export async function foldWithoutWithdrawn(session: LogSessionAuthorityAccess): Promise<void> {
@@ -112,7 +112,6 @@ export function bootFirstPage(response: BootResponse, domain: string): PullAfter
 /** 1-RTT Boot against the host service (unauthenticated brand-new device OR returning authenticated principal). */
 export async function bootFromHost(session: LogSessionAuthorityAccess, options?: {
   readonly authenticated?: boolean
-  readonly trustedClaimers?: ReadonlySet<string>
   /** `false`: replay from the genesis; the boot answer offers no checkpoints. */
   readonly checkpoints?: boolean
   /**
@@ -143,7 +142,6 @@ export async function bootFromHost(session: LogSessionAuthorityAccess, options?:
     return session.host!.boot({
       logId: session.logId,
       ...(reader !== undefined ? { reader } : {}),
-      ...(options?.trustedClaimers !== undefined ? { trustedClaimers: options.trustedClaimers } : {}),
       ...(options?.checkpoints === false ? { checkpoints: false } : {}),
       cursors,
     })

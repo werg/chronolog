@@ -194,7 +194,7 @@ export * from './release-track.js'
 export * from './release-observation.js'
 export * from './channel-follower.js'
 export {
-  type LogCheckpointClaim, signCheckpointClaim, verifyCheckpointClaim,
+
   type ExportedViewCut, type ExportedViewCutAuth, type ExportedViewCutQuorumAuth, type ExportedViewCutObservationAuth,
   type QuorumState, type QuorumRotationCert,
   signExportedViewCut, verifyExportedViewCut,

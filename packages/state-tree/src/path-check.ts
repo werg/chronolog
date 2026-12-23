@@ -72,8 +72,6 @@ export interface PathAnswer {
   readonly answer: Answer
   /** Whom one believes with it. */
   readonly signedBy: {
-    /** The list they are on (`roots`, or `roots:<domain>`). */
-    readonly list: string
     readonly keys: Readonly<Record<string, number>>
     /** What they count for together, what it takes, and what all on the list come to. */
     readonly weight: number
@@ -173,9 +171,15 @@ export function walkSteps(from: LogSigners, steps: readonly ShownStep[], through
   return signers
 }
 
-/** Checks all of it and gives the answer with whom it rests on. Throws if anything is wrong or missing. */
-export function checkPath({ from, domain, path, seen }: PathQuestion, { steps, votes, proof }: PathEvidence): PathAnswer {
-  const signers = walkSteps(from, steps, seen?.step), { step } = signers.signers, name = signers.lists.has(`roots:${domain}`) ? `roots:${domain}` : 'roots', list = signers.lists.get(name)
+/** What enough of a log's signers signed of a domain. */
+export interface RootAnswer extends Omit<PathAnswer, 'answer' | 'signers'> {
+  /** The root of its state (docs/STATE_TREE.md §2). */
+  readonly root: Uint8Array
+}
+
+/** The root that `votes` stand for, by who signs for the log now. `seenMs`: how new one was that was seen before. Throws if they aren't enough, or one is wrong. */
+export function checkRoot({ log, signers: { step }, lists }: LogSigners, domain: string, votes: readonly ShownEntry[], seenMs = Number.NEGATIVE_INFINITY): RootAnswer {
+  const list = lists.get('roots')
   if (list === undefined) throw new PathError('PATH_TOO_FEW', 'nobody signs roots here')
   const no = (reason: string) => new PathError('PATH_VOTE', reason)
   const keys: Record<string, number> = {}
@@ -186,7 +190,7 @@ export function checkPath({ from, domain, path, seen }: PathQuestion, { steps, v
     if (signer === null) throw no('it is by somebody who is not on the list')
     if (Object.hasOwn(keys, by)) throw no('two are by the same signer')
     if (vote.head.domain !== `votes/${domain}`) throw no('it is about another domain')
-    const said = readVote(vote.head, opened(vote, from.log).parts), root = said?.root
+    const said = readVote(vote.head, opened(vote, log).parts), root = said?.root
     if (said === null || root === undefined || root === null || root.through === null) throw no('it has to show the step it stands under and a root up to a time')
     if (!sameStep(said.under, step)) throw no('it stands under another step')
     if (vote.head.at === null || Math.max(vote.head.at, root.through) >= signer.until * 60_000) throw no('its signer\'s right had ended')
@@ -196,12 +200,17 @@ export function checkPath({ from, domain, path, seen }: PathQuestion, { steps, v
   }
   const sum = (weights: readonly number[]): number => weights.reduce((a, b) => a + b, 0), weight = sum(Object.values(keys))
   if (agreed === undefined || weight < list.need) throw new PathError('PATH_TOO_FEW', `signed with weight ${weight}, and it takes ${list.need}`)
-  if (seen !== undefined && agreed.through < seen.throughMs) throw new PathError('PATH_OLDER', 'an answer before was newer')
+  if (agreed.through < seenMs) throw new PathError('PATH_OLDER', 'an answer before was newer')
   return {
-    answer: check(agreed.root, path, proof),
-    signedBy: { list: name, keys, weight, need: list.need, all: sum(Object.values(list.signers).map(s => s.weight)) },
+    root: agreed.root,
+    signedBy: { keys, weight, need: list.need, all: sum(Object.values(list.signers).map(s => s.weight)) },
     asOf: { throughMs: agreed.through, authorityMs: agreed.authority },
     step: { number: step.number, hash: step.hash },
-    signers,
   }
+}
+
+/** Checks all of it and gives the answer with whom it rests on. Throws if anything is wrong or missing. */
+export function checkPath({ from, domain, path, seen }: PathQuestion, { steps, votes, proof }: PathEvidence): PathAnswer {
+  const signers = walkSteps(from, steps, seen?.step), { root, ...rest } = checkRoot(signers, domain, votes, seen?.throughMs)
+  return { answer: check(root, path, proof), ...rest, signers }
 }
