@@ -55,6 +55,14 @@ ones would have two roots.
 - A path stays good under later closed roots only in a domain without `withdraw`. A path from an early root is good for that root alone, because an entry with an earlier date
   moves all items behind it.
 
+**The topics of a [batch program](BATCH_PROGRAMS.md)** stand under a member of their own, `tree`, each by the root of its own tree. The others stand under `topic`, and no topic
+under both. What a program failed to put into a topic stands under `waiting`, by topic, in the order of the log; a topic for which nothing waits is not there.
+
+- The digest of the member `tree` is the root of a tree that has these topics and nothing else. So a path through all topics of a program needs nothing of the rest of the domain.
+- Nobody but the program's module looks into such a topic. Only the module knows which content its rows name; a value that looks like the name of content is none by itself.
+- What waits is part of the state: two domains that differ in nothing else have two roots.
+- When a topic goes over from one kind of program to the other, one step takes it out of the one member and puts it into the other.
+
 **The authority state** is a tree of the same kind. Its registers map onto maps and lists with two small changes, and the
 kernel adds maps with what each key holds and where, so that a permission is a few short paths. See
 [Between a log and Namlu's Postgres, §2](LOGS_AND_POSTGRES.md#2-permissions-as-paths).

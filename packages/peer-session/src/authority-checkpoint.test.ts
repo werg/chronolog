@@ -176,7 +176,7 @@ describe('authority checkpointing & partial boot reuse', () => {
     expect(probeChecks).toEqual(['verified'])
     expect(probe.checkpointBaseOf(AUTHORITY_DOMAIN)).toEqual({
       throughMs: adminBundle!.header.throughMs,
-      entryCount: adminBundle!.header.entryCount,
+      entryCount: adminBundle!.count,
       withdrawn: 0,
     })
 

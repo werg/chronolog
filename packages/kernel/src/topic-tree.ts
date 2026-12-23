@@ -8,22 +8,39 @@ export interface TreeState {
   readonly top: unknown
 }
 
+const NONE: readonly Uint8Array[] = []
+const sameBytes = (a: readonly Uint8Array[], b: readonly Uint8Array[]): boolean => a === b || a.length === b.length && a.every((bytes, i) => equalBytes(bytes, b[i]!))
+
+/** What `merge` of a program made of a topic. */
+export interface TreeMerged {
+  readonly state: TreeState | null
+  /** Which of the adds the program failed to put in, by their place in the list. */
+  readonly waiting: readonly number[]
+}
+
 /**
  * The state of a topic of a batch program, in a fold (docs/BATCH_PROGRAMS.md). What commands only
  * added is kept beside the last state and merged when somebody needs the sum: a topic that every
  * payment adds to costs nothing until then. The object stands for the value, as any topic state does:
  * whoever has the same one has the same state.
+ *
+ * What the program failed to put in is `waiting`, in the order of the log. It is part of the value: the program doesn't
+ * get it again, and the next one gets it before anything else.
  */
 export class TopicTree {
   /** Null: nothing is in it. Undefined until what was added is merged. */
   #state: TreeState | null | undefined
+  #waiting: readonly Uint8Array[]
   #before: TopicTree | null = null
   #added: readonly Uint8Array[] = []
-  #merging: Promise<TreeState | null> | null = null
+  #merging: Promise<void> | null = null
   /** What `with` gave, as long as somebody has what was added: two folds that add the same come to the same object, merged once. */
   readonly #next = new WeakMap<readonly Uint8Array[], TopicTree>()
 
-  constructor(state: TreeState | null) { this.#state = state }
+  constructor(state: TreeState | null, waiting: readonly Uint8Array[] = NONE) {
+    this.#state = state
+    this.#waiting = waiting
+  }
 
   get merged(): boolean { return this.#state !== undefined }
   /** Its state, once `merged`. */
@@ -31,6 +48,13 @@ export class TopicTree {
     if (this.#state === undefined) throw new Error('TOPIC_ADDS_UNMERGED')
     return this.#state
   }
+  /** What was added and could not be put in, once `merged`. */
+  get waiting(): readonly Uint8Array[] {
+    if (this.#state === undefined) throw new Error('TOPIC_ADDS_UNMERGED')
+    return this.#waiting
+  }
+  /** Nothing is in it: it is as one that never was. */
+  get empty(): boolean { return this.#state === null && this.#waiting.length === 0 }
   get digest(): string | null { return this.state === null ? null : bytesToHex(this.state.root) }
 
   with(added: readonly Uint8Array[]): TopicTree {
@@ -45,28 +69,28 @@ export class TopicTree {
     return tree
   }
 
-  /** The state with all that was added, in the order of the log; `merge` puts it in. */
-  async merge(merge: (state: TreeState | null, added: readonly Uint8Array[]) => MaybePromise<TreeState | null>): Promise<TreeState | null> {
-    if (this.#state !== undefined) return this.#state
-    return this.#merging ??= (async () => {
+  /** Puts in all that was added, in the order of the log. */
+  async merge(merge: (state: TreeState | null, added: readonly Uint8Array[]) => MaybePromise<TreeMerged>): Promise<void> {
+    if (this.#state !== undefined) return
+    await (this.#merging ??= (async () => {
       const added: (readonly Uint8Array[])[] = []
       let from: TopicTree = this
       while (from.#state === undefined) { added.push(from.#added); from = from.#before! }
-      this.#state = await merge(from.#state, added.reverse().flat())
+      const all = added.reverse().flat(), { state, waiting } = await merge(from.#state, all)
+      this.#waiting = waiting.length === 0 ? from.#waiting : [...from.#waiting, ...waiting.map(i => all[i]!)]
+      this.#state = state
       this.#before = null
       this.#added = []
-      return this.#state
-    })().finally(() => { this.#merging = null })
+    })().finally(() => { this.#merging = null }))
   }
 
   /** Whether both are known to be the same: by their roots, or as the same added to the same. */
   same(other: TopicTree): boolean {
     let a: TopicTree = this, b = other
     while (a !== b) {
-      if (a.#state !== undefined && b.#state !== undefined) return a.#state === null || b.#state === null ? a.#state === b.#state : equalBytes(a.#state.root, b.#state.root)
+      if (a.#state !== undefined && b.#state !== undefined) return sameBytes(a.#waiting, b.#waiting) && (a.#state === null || b.#state === null ? a.#state === b.#state : equalBytes(a.#state.root, b.#state.root))
       if (a.#state !== undefined || b.#state !== undefined) return false
-      const x = a.#added, y = b.#added
-      if (x !== y && (x.length !== y.length || x.some((add, i) => !equalBytes(add, y[i]!)))) return false
+      if (!sameBytes(a.#added, b.#added)) return false
       a = a.#before!
       b = b.#before!
     }
@@ -97,6 +121,8 @@ export interface BatchCommandDone {
   /** The topics it wrote, as they are after it. */
   readonly states: readonly (readonly [string, TreeState | null])[]
   readonly adds: readonly (readonly [string, Uint8Array])[]
+  /** What of that the program failed to put into a topic whose state it was given: it is in none of the states from here on. */
+  readonly waiting: readonly (readonly [string, Uint8Array])[]
 }
 
 /**
@@ -114,5 +140,5 @@ export interface BatchDomainProgram {
    * Where it rejects, those it was called for stay done.
    */
   run(commands: readonly BatchCommand[], topics: ReadonlyMap<string, TreeState | null>, sinceMs: number, done: (result: BatchCommandDone) => void): Promise<void>
-  merge(topic: string, state: TreeState | null, adds: readonly Uint8Array[]): MaybePromise<TreeState | null>
+  merge(topic: string, state: TreeState | null, adds: readonly Uint8Array[]): MaybePromise<TreeMerged>
 }

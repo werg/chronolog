@@ -23,7 +23,6 @@ import {
 } from '@chronolog/records'
 import { decodeStateNode } from '@chronolog/materializer/state-node'
 import { guestQuotaExcluded, guestQuotaItem, guestQuotaLookBackMs, guestQuotaNewKey, guestQuotaWindow, type GuestQuotaItem } from './log-guest-quota.js'
-import type { GuestQuotaCarried } from './log-session-checkpoint-format.js'
 import { signerId } from './authority-signers.js'
 import { createAuthorityFact, domainFactKey, factsNamedIn, historyRetentionOf, isBannedSigner, applyAuthorityFact, epochReaderExpired, partToAssertion, prepareAuthorityHooks, AUTHORITY_DOMAIN, domainPrivacyAt, AuthorityRegisters, evaluateAuthority, authorityStateOf, capable, deviceSubjectOf, opensGuestWrites, opensWrites, signsAs, signJoinAttestation, canonicalOrgGroups, validOrgGroups, MAX_ATTESTED_GROUPS, type JoinAttestation, verifyHostRequestSignature, accountBanSubject, guestStanding, guestContentStanding, isJoined, guestLimitsOf, canDecideDerivation, credentialOf, type HostRequestAction, type SignedHostRequest, laterSignedInGuest, guestMaySignal, signedInGuestOf, type SignedInGuest, mayRemove, viewSigners } from './datalog-authority.js'
 import { registerRowAt, registerRowChanges, registerRowPath, registersFromRows } from './authority-index.js'
@@ -57,7 +56,7 @@ import {
   type LogSignalFrame, type PresenceTick,
 } from './log-signal-frame.js'
 /** A guest fact the service counts (`EntryKeys.guests`); its limits are those of the authority as it stands when it is counted. */
-type HeldGuestFact = Omit<GuestQuotaCarried, 'limits'> & { readonly domain: string }
+type HeldGuestFact = Omit<GuestQuotaItem, 'limits' | 'decided'> & { readonly domain: string }
 
 interface HostLogState {
   readonly genesis: DomainLogGenesis

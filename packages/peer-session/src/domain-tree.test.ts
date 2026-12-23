@@ -65,7 +65,7 @@ describe.each([['public', undefined], ['private', stateKeyOf(new Uint8Array(32).
     expect(ref.root).toBe(bytesToHex(maker.root(rows)))
     expect(ref.epoch).toBe(key?.epoch)
 
-    const reader = new DomainTree(key, kept), opened = await reader.open(ref)
+    const reader = new DomainTree(key, kept), opened = (await reader.open(ref)).rows
     const first = kept.read.length
     expect(first).toBeLessThan(nodes.length / 4)
     expect([...opened.topics.keys()].sort()).toEqual([...rows.topics.keys()].sort())
@@ -86,12 +86,12 @@ describe.each([['public', undefined], ['private', stateKeyOf(new Uint8Array(32).
   it('loads what is here, and asks nobody for the rest', async () => {
     const kept = store(), maker = new DomainTree(key), rows = rowsOf(topicsOf(4), { small: 4 }), { ref, nodes } = maker.save(rows)
     kept.keep(nodes)
-    const whole = new DomainTree(key, kept), all = await whole.open(ref), asked = kept.read.length
+    const whole = new DomainTree(key, kept), all = (await whole.open(ref)).rows, asked = kept.read.length
     await whole.loadHere(all)
     expect(DomainTree.whole(all)).toBe(true)
     expect(Object.fromEntries(all.states)).toEqual(Object.fromEntries(rows.states))
     expect(kept.read.length).toBe(asked)
-    const some = new DomainTree(key, { ...kept, here: async hashes => hashes.map(() => null) }), first = await some.open(ref)
+    const some = new DomainTree(key, { ...kept, here: async hashes => hashes.map(() => null) }), first = (await some.open(ref)).rows
     await some.loadHere(first)
     expect((first.states.raw('small') as TopicPage).resident).toBe(true)
     expect((first.states.raw('big-1') as TopicPage).resident).toBe(false)
@@ -102,7 +102,7 @@ describe.each([['public', undefined], ['private', stateKeyOf(new Uint8Array(32).
     const kept = store(), maker = new DomainTree(key), topics = topicsOf(6)
     const { ref, nodes } = maker.save(rowsOf(topics, { small: 4 }))
     kept.keep(nodes)
-    const reader = new DomainTree(key, kept), opened = await reader.open(ref)
+    const reader = new DomainTree(key, kept), opened = (await reader.open(ref)).rows
     await (opened.states.raw('big-0') as TopicPage).hydrate()
     await (opened.results.get('small') as TopicPage).hydrate()
     const state = opened.states.snapshot(), changed = { ...topics['big-0'] as object, 't0-5': { text: 'other', n: -1 } }
@@ -115,7 +115,7 @@ describe.each([['public', undefined], ['private', stateKeyOf(new Uint8Array(32).
     expect(bytesToHex(anew.root(rowsOf({ ...topics, 'big-0': changed }, { small: 5 })))).toBe(next.ref.root)
 
     // What nobody loaded yet is found from the later state, though the parts of the one before are gone
-    const later = new DomainTree(key, kept), again = await later.open(next.ref)
+    const later = new DomainTree(key, kept), again = (await later.open(next.ref)).rows
     expect(reader.topicRoots(after).get('big-0')).toBe(later.topicRoots(again).get('big-0'))
     expect(reader.topicRoots(after).get('big-0')).not.toBe(maker.topicRoots(rowsOf(topics, { small: 4 })).get('big-0'))
     kept.nodes.delete(ref.hash)
@@ -130,7 +130,7 @@ describe.each([['public', undefined], ['private', stateKeyOf(new Uint8Array(32).
     kept.keep(nodes)
     let wrong = false
     const reader = new DomainTree(key, { ...kept, all: async hashes => (await kept.all(hashes)).map(node => (wrong ? kept.nodes.get(ref.hash)! : node)) })
-    const opened = await reader.open(ref), page = opened.states.raw('big-1') as TopicPage
+    const opened = (await reader.open(ref)).rows, page = opened.states.raw('big-1') as TopicPage
     wrong = true
     await expect(page.hydrate()).rejects.toThrow()
     wrong = false
@@ -153,14 +153,14 @@ describe.each([['public', undefined], ['private', stateKeyOf(new Uint8Array(32).
     const stayed = tree.onlyKept(after)
     parts.keep([saved.ref.hash], async () => [], stayed)
     const read = async (hashes: readonly string[]) => (await parts.read(hashes)).map(node => { if (node === null) throw new Error('gone'); return node })
-    const opened = await new DomainTree(key, { all: read, here: parts.read.bind(parts), bad: parts.bad.bind(parts) }).open(saved.ref)
+    const { rows: opened } = await new DomainTree(key, { all: read, here: parts.read.bind(parts), bad: parts.bad.bind(parts) }).open(saved.ref)
     await Promise.all([...opened.states.keys()].map(topic => (opened.states.raw(topic) as TopicPage).hydrate()))
     expect(Object.fromEntries(opened.states)).toEqual(Object.fromEntries(after.states))
     expect(await parts.read([old.hash])).toEqual([null])
     expect(parts.size).toEqual({ needed: expect.any(Number) as number, since: 0 })
     // Back to the state before: its parts come once more
     parts.put(tree.save(before).nodes)
-    const back = await new DomainTree(key, { all: read, here: parts.read.bind(parts), bad: parts.bad.bind(parts) }).open(old)
+    const { rows: back } = await new DomainTree(key, { all: read, here: parts.read.bind(parts), bad: parts.bad.bind(parts) }).open(old)
     await (back.states.raw('big-1') as TopicPage).hydrate()
     expect(back.states.get('big-1')).toEqual(topics['big-1'])
   })
@@ -177,7 +177,7 @@ it.each([['public', undefined], ['private', stateKeyOf(new Uint8Array(32).fill(7
     const kept = store(), maker = new DomainTree(key), made = maker.save(rowsOf(topics))
     kept.keep(made.nodes)
     const tree = new DomainTree(key, kept)
-    let rows = await tree.open(made.ref)
+    let rows = (await tree.open(made.ref)).rows
     for (let step = 0; step < 4; step++) {
       const names = [...rows.states.keys()], changed = names[random(names.length)], many = random(3) === 0
       const next = { ...rows, topics: new SharedSet(), states: new TopicState(), programs: rows.programs.copy(), writes: rows.writes.copy() }
@@ -243,7 +243,7 @@ describe.each([['public', undefined], ['private', stateKeyOf(new Uint8Array(32).
   it('is found again by a device that opens the state, once it has read who names it', async () => {
     const kept = store(), { tree, saved: { ref, nodes } } = made(), reader = new DomainTree(key, kept)
     kept.keep(nodes)
-    const opened = await reader.open(ref)
+    const opened = (await reader.open(ref)).rows
     await (opened.states.raw('files') as TopicPage).hydrate()
     if (key !== undefined) for (const hash of names) expect(reader.placeOf(hash)).toBe(hash === names[7] ? hash : sealedAt(hash))
     // It goes on without asking where they lie
@@ -261,7 +261,7 @@ describe.each([['public', undefined], ['private', stateKeyOf(new Uint8Array(32).
       const kept = store(), wrong = encodeStateNode({ ...part, content })
       kept.keep(nodes)
       kept.nodes.set(right.hash, { hash: right.hash, bytes: wrong.bytes, links: wrong.links })
-      const reader = new DomainTree(key, kept), opened = await reader.open(ref).catch((error: unknown) => error as Error)
+      const reader = new DomainTree(key, kept), opened = await reader.open(ref).then(o => o.rows, (error: unknown) => error as Error)
       if (!(opened instanceof Error)) await expect((opened.states.raw('files') as TopicPage).hydrate()).rejects.toThrow('DOMAIN_STATE_INVALID')
       else expect(opened.message).toContain('DOMAIN_STATE_INVALID')
       reader.close()

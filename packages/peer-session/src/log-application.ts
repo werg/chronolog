@@ -5371,8 +5371,8 @@ export class LogApplicationSession {
       // Offered to linked peers too: a device that cannot reach the service starts from it
       this.session.notePeerCheckpoint(published)
       out.push(published)
-      this.#checkpointedAt.set(d, bundle.header.entryCount)
-      this.#checkpointCovers.set(d, bundle.header.entryCount)
+      this.#checkpointedAt.set(d, bundle.count)
+      this.#checkpointCovers.set(d, bundle.count)
       this.#checkpointThrough.set(d, bundle.header.throughMs)
       if (bundle.header.sequence !== undefined) this.#checkpointedHeight.set(d, bundle.header.sequence.height)
       this.#checkpointTime.set(d, (this.#openOptions.now ?? Date.now)())

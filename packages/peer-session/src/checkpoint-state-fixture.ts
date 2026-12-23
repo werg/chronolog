@@ -14,7 +14,7 @@ const treeOf = (bundle: Bundle, key?: StateKey): DomainTree => {
 
 /** All rows of the state. */
 export async function rowsIn(bundle: Bundle, key?: StateKey): Promise<DomainRows> {
-  const rows = await treeOf(bundle, key).open(bundle.header.state!)
+  const { rows } = await treeOf(bundle, key).open(bundle.header.state!)
   for (const topic of rows.states.keys()) for (const page of [rows.states.raw(topic), rows.results.get(topic)]) if (page instanceof TopicPage) await page.hydrate()
   return rows
 }

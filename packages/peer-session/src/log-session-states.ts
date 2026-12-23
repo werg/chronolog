@@ -2,7 +2,9 @@
 import type { DomainRows, SharedMap } from '@chronolog/kernel'
 import { MemoryBytesStore, type CasNode } from '@chronolog/records'
 import { ContentPlaceMissing, DomainTree, stateKeyOf, type StateKey, type StateNode, type StateRef } from './domain-tree.js'
+import type { LogRows } from './log-rows.js'
 import { KeptParts } from './kept-parts.js'
+import { TopicNodes } from './topic-nodes.js'
 
 export interface DomainStatesAccess {
   logId(): string
@@ -25,6 +27,7 @@ export class DomainStates {
   /** By domain and by the epoch of the key. A private state is written anew under each key: its root says nothing of the keys before. */
   readonly #trees = new Map<string, Map<number, DomainTree>>()
   readonly #memory = new Map<string, KeptParts>()
+  readonly #topics = new Map<string, TopicNodes>()
 
   constructor(access: DomainStatesAccess) { this.#at = access }
 
@@ -47,6 +50,13 @@ export class DomainStates {
     return hashes.map((hash, i) => here[i] ?? fetched.get(hash)!)
   }
 
+  /** The nodes of batch programs' topics in `domain`. One for all its trees: a fold's states outlive a tree that is forgotten. */
+  topics(domain: string): TopicNodes {
+    let topics = this.#topics.get(domain)
+    if (topics === undefined) this.#topics.set(domain, topics = new TopicNodes())
+    return topics
+  }
+
   /** The keys of a private domain's state of one epoch. */
   key(domain: string, epoch: number): StateKey {
     const key = this.#at.epochKey(domain, epoch)
@@ -59,7 +69,7 @@ export class DomainStates {
     if (trees === undefined) this.#trees.set(domain, trees = new Map<number, DomainTree>())
     let tree = trees.get(epoch)
     if (tree === undefined) {
-      tree = new DomainTree(epoch === PUBLIC ? undefined : this.key(domain, epoch), { all: hashes => this.nodes(domain, hashes), here: hashes => this.parts(domain).read(hashes), bad: hash => { this.parts(domain).bad(hash) } })
+      tree = new DomainTree(epoch === PUBLIC ? undefined : this.key(domain, epoch), { all: hashes => this.nodes(domain, hashes), here: hashes => this.parts(domain).read(hashes), bad: hash => { this.parts(domain).bad(hash) } }, this.topics(domain))
       trees.set(epoch, tree)
       // The final state may still stand under the key before, and the one shown under this
       for (const old of [...trees.keys()].filter(e => e !== epoch).sort((a, b) => a - b).slice(0, -1)) { trees.get(old)!.close(); trees.delete(old) }
@@ -83,12 +93,14 @@ export class DomainStates {
   topicRoots(domain: string, rows: DomainRows, atMs: number): SharedMap<string> { return this.#for(domain, rows, atMs).topicRoots(rows) }
   /** Loads what is on this device of a state that was opened here. */
   loadHere(domain: string, ref: StateRef, rows: DomainRows): Promise<void> { return this.#tree(domain, ref.epoch ?? PUBLIC).loadHere(rows) }
-  open(domain: string, ref: StateRef): Promise<DomainRows> { return this.#tree(domain, ref.epoch ?? PUBLIC).open(ref) }
+  open(domain: string, ref: StateRef): ReturnType<DomainTree['open']> { return this.#tree(domain, ref.epoch ?? PUBLIC).open(ref) }
+  /** What the log goes by there. */
+  log(domain: string, ref: StateRef): Promise<LogRows> { return this.#tree(domain, ref.epoch ?? PUBLIC).log(ref) }
 
   /** The state `ref` in a tree of its own, which tells of every part it reads. Whoever asked closes it. */
   alone(domain: string, ref: StateRef, read: (hash: string) => void): DomainTree {
     const nodes = (hashes: readonly string[]) => { hashes.forEach(read); return this.nodes(domain, hashes) }
-    return new DomainTree(ref.epoch === undefined ? undefined : this.key(domain, ref.epoch), { all: nodes, here: hashes => this.parts(domain).read(hashes), bad: hash => { this.parts(domain).bad(hash) } })
+    return new DomainTree(ref.epoch === undefined ? undefined : this.key(domain, ref.epoch), { all: nodes, here: hashes => this.parts(domain).read(hashes), bad: hash => { this.parts(domain).bad(hash) } }, this.topics(domain))
   }
 
   /** Whether the state as of `atMs` is still to be written under a new key. */
@@ -104,9 +116,9 @@ export class DomainStates {
   }
 
   /** Like `save`, and seals before that what new content a private state names. */
-  async saveWithContent(domain: string, rows: DomainRows, atMs: number): Promise<StateRef> {
+  async saveWithContent(domain: string, rows: DomainRows, atMs: number, log: LogRows | null): Promise<StateRef> {
     for (;;) {
-      try { return this.save(domain, rows, atMs) } catch (error) { if (!(error instanceof ContentPlaceMissing)) throw error }
+      try { return this.save(domain, rows, atMs, log) } catch (error) { if (!(error instanceof ContentPlaceMissing)) throw error }
       await this.placeContent(domain)
     }
   }
@@ -126,9 +138,9 @@ export class DomainStates {
     }
   }
 
-  /** Keeps `rows` and says where they lie. It throws `ContentPlaceMissing` where that takes `saveWithContent`. */
-  save(domain: string, rows: DomainRows, atMs: number): StateRef {
-    const { ref, nodes } = this.#for(domain, rows, atMs).save(rows)
+  /** Keeps `rows` and says where they lie, with what the log goes by there if others are to start from it. It throws `ContentPlaceMissing` where that takes `saveWithContent`. */
+  save(domain: string, rows: DomainRows, atMs: number, log: LogRows | null = null): StateRef {
+    const { ref, nodes } = this.#for(domain, rows, atMs).save(rows, log)
     this.parts(domain).put(nodes)
     return ref
   }
@@ -142,7 +154,7 @@ export class DomainStates {
     if ([...trees?.values() ?? []].some(tree => tree.owes)) return
     if (trees?.has(epoch) === true) for (const old of [...trees.keys()]) if (old < epoch) { trees.get(old)!.close(); trees.delete(old) }
     const stayed = this.#for(domain, final, atMs).onlyKept(final)
-    parts.keep(tops, more, stayed)
+    parts.keep(tops, async () => [...await more(), ...this.topics(domain).needed()], stayed)
   }
 
   forget(domain: string): void {
