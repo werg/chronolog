@@ -3,7 +3,7 @@ import { QuickJsSandbox } from '@chronolog/materializer'
 import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
 import { describe, expect, it } from 'vitest'
 import {
-  admitAs, buildLogGenesis, createLogIdentity, deviceSubjectOf, LogSession, PAGE, reconcilePeerSessions, sequencerPolicy,
+  admitAs, buildLogGenesis, createLogIdentity, deviceSubjectOf, LogSession, PAGE, reconcilePeerSessions, sequencerPolicy, stateRootOf,
   type DomainLogGenesis, type LogPrincipalIdentity,
 } from '@chronolog/peer-session'
 
@@ -40,7 +40,7 @@ const seen = async (s: LogSession) => {
   // Before the first final fact there is no final state to compare
   const checkpoint = final.length === 0 ? null : await s.exportCheckpoint(DOMAIN)
   return {
-    live: engine.computeStateRoot(), state: engine.getTopicState(TOPIC),
+    live: stateRootOf(engine), state: engine.getTopicState(TOPIC),
     final,
     checkpoint: checkpoint === null ? null : [checkpoint.header.throughMs, checkpoint.stateRoot],
   }

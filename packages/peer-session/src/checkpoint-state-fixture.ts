@@ -15,14 +15,14 @@ const treeOf = (bundle: Bundle, key?: StateKey): DomainTree => {
 /** All rows of the state. */
 export async function rowsIn(bundle: Bundle, key?: StateKey): Promise<DomainRows> {
   const rows = await treeOf(bundle, key).open(bundle.header.state!)
-  for (const topic of rows.topics.keys()) for (const page of [rows.topics.raw(topic), rows.results.get(topic)]) if (page instanceof TopicPage) await page.hydrate()
+  for (const topic of rows.states.keys()) for (const page of [rows.states.raw(topic), rows.results.get(topic)]) if (page instanceof TopicPage) await page.hydrate()
   return rows
 }
 
 /** The same checkpoint with `topic` in another state. */
 export async function lyingAbout<B extends Bundle>(bundle: B, topic: string, value: unknown): Promise<B & { readonly stateRoot: string }> {
-  const rows = await rowsIn(bundle), topics = rows.topics.snapshot()
-  topics.set(topic, value)
-  const { ref, nodes } = new DomainTree().save({ ...rows, topics }), header = { ...bundle.header, state: ref }
+  const rows = await rowsIn(bundle), states = rows.states.snapshot()
+  states.set(topic, value)
+  const { ref, nodes } = new DomainTree().save({ ...rows, states }), header = { ...bundle.header, state: ref }
   return { ...bundle, header, stateRoot: checkpointStateRoot(header), first: nodes.map(node => encodeCasNode(node.bytes, node.links)).reverse() }
 }

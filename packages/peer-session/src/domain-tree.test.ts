@@ -1,5 +1,5 @@
 import { bytesToHex, sha256Sync, utf8 } from '@chronolog/canonical'
-import { residentValue, TopicPage, TopicState, type DomainRows } from '@chronolog/kernel'
+import { noRows, residentValue, SharedMap, SharedSet, TopicPage, TopicState, type DomainRows } from '@chronolog/kernel'
 import { decodeStateNode, encodeStateNode } from '@chronolog/materializer'
 import { MemoryBytesStore } from '@chronolog/records'
 import { describe, expect, it } from 'vitest'
@@ -9,16 +9,16 @@ import { DomainStates } from './log-session-states.js'
 
 const id = (n: number): string => n.toString(16).padStart(64, '0')
 const AUTHOR = id(0xa)
-const stateOf = (rows: DomainRows, topic: string): unknown => rows.topics.get(topic)
+const stateOf = (rows: DomainRows, topic: string): unknown => rows.states.get(topic)
 
 /** A state with a few topics, `big` of them with 400 entries each. */
 function rowsOf(topics: Record<string, unknown>, results: Record<string, number> = {}): DomainRows {
-  const state = new TopicState()
-  for (const [topic, value] of Object.entries(topics)) state.set(topic, value)
+  const states = new TopicState()
+  for (const [topic, value] of Object.entries(topics)) states.set(topic, value)
   return {
-    topics: state, programs: new Map(Object.keys(topics).map(t => [t, id(1)])), writes: new Map(Object.keys(topics).map((t, i) => [t, id(100 + i)])),
-    results: new Map(Object.entries(results).map(([topic, first]) => [topic, { first, kept: [0, 1].map(i => ({ factId: id(first + i), operationId: `op-${first + i}`, authorHex: 'ab'.repeat(8), timeMs: 5, result: { n: first + i } })) }])),
-    authors: new Map([[AUTHOR, { opId: id(7), authorTimestampMs: 9 }]]), imported: new Set([id(3)]),
+    ...noRows(), topics: new SharedSet(Object.keys(topics)), states, programs: new SharedMap(Object.keys(topics).map(t => [t, id(1)])), writes: new SharedMap(Object.keys(topics).map((t, i) => [t, id(100 + i)])),
+    results: new SharedMap(Object.entries(results).map(([topic, first]) => [topic, { first, kept: [0, 1].map(i => ({ factId: id(first + i), operationId: `op-${first + i}`, authorHex: 'ab'.repeat(8), timeMs: 5, result: { n: first + i } })) }])),
+    authors: new SharedMap([[AUTHOR, { opId: id(7), authorTimestampMs: 9 }]]), imported: new SharedSet([id(3)]),
   }
 }
 const big = (of: string): Record<string, unknown> => Object.fromEntries(Array.from({ length: 400 }, (_, i) => [`${of}-${i}`, { text: `${of} says ${i}`.repeat(3), n: i }]))
@@ -53,11 +53,11 @@ describe.each([['public', undefined], ['private', stateKeyOf(new Uint8Array(32).
     expect(bytesToHex(reader.root(opened))).toBe(ref.root)
     expect(kept.read.length).toBe(first)
 
-    await (opened.topics.raw('big-3') as TopicPage).hydrate()
-    expect(stateOf(opened, 'big-3')).toEqual(rows.topics.get('big-3'))
+    await (opened.states.raw('big-3') as TopicPage).hydrate()
+    expect(stateOf(opened, 'big-3')).toEqual(rows.states.get('big-3'))
     await (opened.results.get('big-2') as TopicPage).hydrate()
     expect(residentValue(opened.results.get('big-2')!)).toEqual(rows.results.get('big-2'))
-    expect((opened.topics.raw('big-4') as TopicPage).resident).toBe(false)
+    expect((opened.states.raw('big-4') as TopicPage).resident).toBe(false)
     expect(new Set(kept.read).size).toBe(kept.read.length)
     maker.close(); reader.close()
   })
@@ -68,12 +68,12 @@ describe.each([['public', undefined], ['private', stateKeyOf(new Uint8Array(32).
     const whole = new DomainTree(key, kept), all = await whole.open(ref), asked = kept.read.length
     await whole.loadHere(all)
     expect(DomainTree.whole(all)).toBe(true)
-    expect(Object.fromEntries(all.topics)).toEqual(Object.fromEntries(rows.topics))
+    expect(Object.fromEntries(all.states)).toEqual(Object.fromEntries(rows.states))
     expect(kept.read.length).toBe(asked)
     const some = new DomainTree(key, { ...kept, here: async hashes => hashes.map(() => null) }), first = await some.open(ref)
     await some.loadHere(first)
-    expect((first.topics.raw('small') as TopicPage).resident).toBe(true)
-    expect((first.topics.raw('big-1') as TopicPage).resident).toBe(false)
+    expect((first.states.raw('small') as TopicPage).resident).toBe(true)
+    expect((first.states.raw('big-1') as TopicPage).resident).toBe(false)
     maker.close(); whole.close(); some.close()
   })
 
@@ -82,7 +82,7 @@ describe.each([['public', undefined], ['private', stateKeyOf(new Uint8Array(32).
     const { ref, nodes } = maker.save(rowsOf(topics, { small: 4 }))
     kept.keep(nodes)
     const reader = new DomainTree(key, kept), opened = await reader.open(ref)
-    await (opened.topics.raw('big-0') as TopicPage).hydrate()
+    await (opened.states.raw('big-0') as TopicPage).hydrate()
     await (opened.results.get('small') as TopicPage).hydrate()
     const state = opened.topics.snapshot(), changed = { ...topics['big-0'] as object, 't0-5': { text: 'other', n: -1 } }
     state.set('big-0', changed)
@@ -98,7 +98,7 @@ describe.each([['public', undefined], ['private', stateKeyOf(new Uint8Array(32).
     expect(reader.topicRoot(after, 'big-0')).toBe(later.topicRoot(again, 'big-0'))
     expect(reader.topicRoot(after, 'big-0')).not.toBe(maker.topicRoot(rowsOf(topics, { small: 4 }), 'big-0'))
     kept.nodes.delete(ref.hash)
-    await (opened.topics.raw('big-5') as TopicPage).hydrate()
+    await (opened.states.raw('big-5') as TopicPage).hydrate()
     expect(after.topics.get('big-5')).toEqual(topics['big-5'])
     for (const tree of [maker, reader, anew, later]) tree.close()
   })
@@ -109,7 +109,7 @@ describe.each([['public', undefined], ['private', stateKeyOf(new Uint8Array(32).
     kept.keep(nodes)
     let wrong = false
     const reader = new DomainTree(key, { ...kept, all: async hashes => (await kept.all(hashes)).map(node => (wrong ? kept.nodes.get(ref.hash)! : node)) })
-    const opened = await reader.open(ref), page = opened.topics.raw('big-1') as TopicPage
+    const opened = await reader.open(ref), page = opened.states.raw('big-1') as TopicPage
     wrong = true
     await expect(page.hydrate()).rejects.toThrow()
     wrong = false
@@ -133,14 +133,14 @@ describe.each([['public', undefined], ['private', stateKeyOf(new Uint8Array(32).
     parts.keep([saved.ref.hash], async () => [], stayed)
     const read = async (hashes: readonly string[]) => (await parts.read(hashes)).map(node => { if (node === null) throw new Error('gone'); return node })
     const opened = await new DomainTree(key, { all: read, here: parts.read.bind(parts), bad: parts.bad.bind(parts) }).open(saved.ref)
-    await Promise.all([...opened.topics.keys()].map(topic => (opened.topics.raw(topic) as TopicPage).hydrate()))
+    await Promise.all([...opened.topics.keys()].map(topic => (opened.states.raw(topic) as TopicPage).hydrate()))
     expect(Object.fromEntries(opened.topics)).toEqual(Object.fromEntries(after.topics))
     expect(await parts.read([old.hash])).toEqual([null])
     expect(parts.size).toEqual({ needed: expect.any(Number) as number, since: 0 })
     // Back to the state before: its parts come once more
     parts.put(tree.save(before).nodes)
     const back = await new DomainTree(key, { all: read, here: parts.read.bind(parts), bad: parts.bad.bind(parts) }).open(old)
-    await (back.topics.raw('big-1') as TopicPage).hydrate()
+    await (back.states.raw('big-1') as TopicPage).hydrate()
     expect(back.topics.get('big-1')).toEqual(topics['big-1'])
   })
 })
@@ -158,19 +158,19 @@ it.each([['public', undefined], ['private', stateKeyOf(new Uint8Array(32).fill(7
     const tree = new DomainTree(key, kept)
     let rows = await tree.open(made.ref)
     for (let step = 0; step < 4; step++) {
-      const names = [...rows.topics.keys()], changed = names[random(names.length)], many = random(3) === 0
-      const next = { ...rows, topics: new TopicState(), programs: new Map(rows.programs), writes: new Map(rows.writes) }
+      const names = [...rows.states.keys()], changed = names[random(names.length)], many = random(3) === 0
+      const next = { ...rows, topics: new SharedSet(), states: new TopicState(), programs: rows.programs.copy(), writes: rows.writes.copy() }
       for (const name of names) {
         if (many && random(10) < 8) { next.programs.delete(name); next.writes.delete(name); delete topics[name] }
-        else if (name !== changed) next.topics.set(name, rows.topics.raw(name))
+        else if (name !== changed) next.states.set(name, rows.states.raw(name))
         else {
-          const page = rows.topics.raw(name)
+          const page = rows.states.raw(name)
           if (page instanceof TopicPage) await page.hydrate()
-          next.topics.set(name, topics[name] = Object.fromEntries(Object.entries(stateOf(rows, name) as object).filter(() => random(10) < 2)))
+          next.states.set(name, topics[name] = Object.fromEntries(Object.entries(stateOf(rows, name) as object).filter(() => random(10) < 2)))
         }
       }
       rows = next
-      const saved = tree.save(rows), anew = new DomainTree(key), all = anew.save({ ...rows, topics: rowsOf(topics).topics })
+      const saved = tree.save(rows), anew = new DomainTree(key), all = anew.save({ ...rows, states: rowsOf(topics).states })
       kept.keep(saved.nodes)
       expect(saved.ref).toEqual(all.ref)
       // Every part of it was handed out at some time
@@ -223,7 +223,7 @@ describe.each([['public', undefined], ['private', stateKeyOf(new Uint8Array(32).
     const kept = store(), { tree, saved: { ref, nodes } } = made(), reader = new DomainTree(key, kept)
     kept.keep(nodes)
     const opened = await reader.open(ref)
-    await (opened.topics.raw('files') as TopicPage).hydrate()
+    await (opened.states.raw('files') as TopicPage).hydrate()
     if (key !== undefined) for (const hash of names) expect(reader.placeOf(hash)).toBe(hash === names[7] ? hash : sealedAt(hash))
     // It goes on without asking where they lie
     const topics = opened.topics.snapshot()
@@ -241,7 +241,7 @@ describe.each([['public', undefined], ['private', stateKeyOf(new Uint8Array(32).
       kept.keep(nodes)
       kept.nodes.set(right.hash, { hash: right.hash, bytes: wrong.bytes, links: wrong.links })
       const reader = new DomainTree(key, kept), opened = await reader.open(ref).catch((error: unknown) => error as Error)
-      if (!(opened instanceof Error)) await expect((opened.topics.raw('files') as TopicPage).hydrate()).rejects.toThrow('DOMAIN_STATE_INVALID')
+      if (!(opened instanceof Error)) await expect((opened.states.raw('files') as TopicPage).hydrate()).rejects.toThrow('DOMAIN_STATE_INVALID')
       else expect(opened.message).toContain('DOMAIN_STATE_INVALID')
       reader.close()
     }

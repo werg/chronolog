@@ -7,6 +7,9 @@ import { describe, expect, it } from 'vitest'
 // time, and an older one that arrives runs again only what read something else. State, outcomes and
 // fees are those of a small ledger in plain maps that goes through the entries one by one.
 
+/** All a domain holds, as one digest. */
+const digestOf = (e: DomainFoldEngine): string => bytesToHex(sha256Sync(encodeKernelCbor(e.exportState())))
+
 const LOG_ID = 'a9'.repeat(32), LEDGER = 'b9'.repeat(32), OTHER = 'c9'.repeat(32), FEES = 'account/fees'
 const people = [createLogIdentity(), createLogIdentity(), createLogIdentity()]
 const banned = principalIdHexSync(createLogIdentity().publicKey)
@@ -175,7 +178,7 @@ describe('a program over several topics', () => {
         const cold = device(random)
         await cold.e.fold(entries.map(x => row(x.fact)))
         await cold.e.mergeAdds()
-        expect(e.computeStateRoot(), where).toBe(cold.e.computeStateRoot())
+        expect(digestOf(e), where).toBe(digestOf(cold.e))
       }
     }
     // Most stay, hardly one runs that reads the same (another way to the same sum shows only once it is merged), and some refused ones become possible
@@ -212,7 +215,7 @@ describe('a program over several topics', () => {
     const calm = device(() => 0.5)
     const right: (string | undefined)[] = []
     for (const part of parts) right.push(...(await calm.e.fold(part.map(f => row(f)))).map(o => o.reason ?? o.status))
-    const root = await calm.e.mergeAdds().then(() => calm.e.computeStateRoot()), reads = calm.program.reads
+    const root = await calm.e.mergeAdds().then(() => digestOf(calm.e)), reads = calm.program.reads
     expect(right).toEqual(entries.map(x => whole.outcome.get(x.id)))
     expect(reads).toBeGreaterThan(10)
     for (let failAt = 1; failAt <= reads; failAt++) {
@@ -230,7 +233,7 @@ describe('a program over several topics', () => {
         from += told.length - before
       }
       try { await e.mergeAdds() } catch { ended++; await e.mergeAdds() }
-      expect([ended, told, e.computeStateRoot()], `read ${failAt}`).toEqual([1, right, root])
+      expect([ended, told, digestOf(e)], `read ${failAt}`).toEqual([1, right, root])
     }
   })
 
@@ -252,9 +255,9 @@ describe('a program over several topics', () => {
       [two, 'topic:one_command'],
       [factOf(1010, pay, { assumes: [{ topic: 'account/1', lastOpId: 'e'.repeat(64) }] }), 'ASSUMPTION_FAILED:account/1'],
     ]
-    const root = e.computeStateRoot()
+    const root = digestOf(e)
     expect((await e.fold(refused.map(([f]) => ({ ...row(f), authority: alone })))).map(o => o.reason)).toEqual(refused.map(([, why]) => why))
-    expect([program.calls, e.computeStateRoot(), e.foldHeads().authors.size]).toEqual([0, root, 0])
+    expect([program.calls, digestOf(e), e.foldHeads().authors.size]).toEqual([0, root, 0])
   })
 
   it('a refused command takes its fee and is nobody\'s last write', async () => {
@@ -281,6 +284,6 @@ describe('a program over several topics', () => {
     next.e.importState(e.exportState())
     for (const one of [e, next.e]) { await one.fold(entries.slice(12).map(x => row(x.fact))); await one.mergeAdds() }
     expect(await held(next.e, next.program)).toEqual(ledger(entries, begin).held)
-    expect(next.e.computeStateRoot()).toBe(e.computeStateRoot())
+    expect(digestOf(next.e)).toBe(digestOf(e))
   })
 })

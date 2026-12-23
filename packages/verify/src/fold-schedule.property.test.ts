@@ -237,7 +237,7 @@ describe('a parallel fold is the fold of its facts one by one', () => {
       if (share === 1) { expect(ran, `seed ${seed}`).toEqual([]); all += folded.size }
       expect(again).toEqual(outcomes)
       expect(second.e.exportState()).toEqual(first.exportState())
-      expect(second.e.computeStateRoot()).toBe(first.computeStateRoot())
+      expect(stateRootOf(second.e)).toBe(stateRootOf(first))
       taken += [...folded.keys()].filter(id => !ran.includes(id)).length
       foldedAgain += ran.length
     }

@@ -157,7 +157,7 @@ describe('long-history segmented checkpoint compaction soak (10,000 updates)', (
     const forked = latecomer.session.getEngine('app').clone()
     expect(exported!.header.state!.root).toBe(expectedRoot)
     expect(latecomer.session.checkpointBaseOf('app')).toMatchObject({ throughMs: exported!.header.throughMs, entryCount: exported!.header.entryCount })
-    expect(forked.rows().topics.raw(one)).toBe(latecomer.session.getEngine('app').rows().topics.raw(one))
+    expect(forked.rows().states.raw(one)).toBe(latecomer.session.getEngine('app').rows().states.raw(one))
     expect(loaded()).toEqual(along)
     expect(fetchedHashes.size).toBe(asked)
 

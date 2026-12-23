@@ -72,7 +72,7 @@ describe('a topic that is loaded when a program first reads it', () => {
     const texts = async (app: LogApplicationSession, topic: string) => (await app.query<Notes>(topic, null)).items.map(i => i.text.slice(0, 20))
     const root = async (app: LogApplicationSession) => {
       const rows = app.session.getEngine('app').rows()
-      for (const topic of rows.topics.keys()) for (const held of [rows.topics.raw(topic), rows.results.get(topic)]) if (held instanceof TopicPage) await held.hydrate()
+      for (const topic of rows.states.keys()) for (const held of [rows.states.raw(topic), rows.results.get(topic)]) if (held instanceof TopicPage) await held.hydrate()
       return stateRootOf({ rows: () => rows })
     }
 

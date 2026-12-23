@@ -1,4 +1,4 @@
-import { TopicPage, TopicState } from '@chronolog/kernel'
+import { SharedMap, TopicPage, TopicState } from '@chronolog/kernel'
 import { QuickJsSandbox, seedStandardModules } from '@chronolog/materializer'
 import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
 import { describe, expect, it, vi } from 'vitest'
@@ -236,20 +236,20 @@ describe('per-topic segmented checkpoints and focused builtin hints', () => {
     const { DomainFoldEngine } = await import('@chronolog/kernel')
     const coldValue = { items: Array.from({ length: 16 }, (_, i) => `item-${i}`) }
     const loadSpy = vi.fn(async () => coldValue)
-    const coldPage = new TopicPage<unknown>('cold', loadSpy), topics = new TopicState()
+    const coldPage = new TopicPage<unknown>('cold', loadSpy), states = new TopicState()
     const engine = new DomainFoldEngine({
       domain: 'app',
       label: 'public',
       topics: ['active', 'cold'],
       logId: 'a'.repeat(64),
     })
-    topics.set('active', { count: 1 })
-    topics.set('cold', coldPage)
-    engine.start({ ...engine.rows(), topics, programs: new Map([['active', '1'.repeat(64)], ['cold', '2'.repeat(64)]]) })
+    states.set('active', { count: 1 })
+    states.set('cold', coldPage)
+    engine.start({ ...engine.rows(), states, programs: new SharedMap([['active', '1'.repeat(64)], ['cold', '2'.repeat(64)]]) })
 
     const forked = engine.clone()
     expect(loadSpy).not.toHaveBeenCalled()
     // Cold topic remains lazy until explicitly hydrated
-    expect(forked.rows().topics.raw('cold')).toBe(coldPage)
+    expect(forked.rows().states.raw('cold')).toBe(coldPage)
   })
 })

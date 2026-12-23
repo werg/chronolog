@@ -1,6 +1,6 @@
 import { computeFactId, DomainFoldEngine, ProgramRejectedError, signFact, type AuthorityOracle, type DomainProgram, type FoldedFact, type FoldRow, type SignedFact } from '@chronolog/kernel'
 import { principalIdHexSync } from '@chronolog/canonical'
-import { createLogIdentity } from '@chronolog/peer-session'
+import { createLogIdentity, stateRootOf } from '@chronolog/peer-session'
 import { describe, expect, it } from 'vitest'
 
 // docs/PARALLEL_FOLDS.md "Older facts": an entry that arrives late, or one that goes, runs again only
@@ -124,7 +124,7 @@ describe('an older entry', () => {
         kept.clear()
         const cold = await fold(entries)
         expect(e.exportState(), where).toEqual(cold.e.exportState())
-        expect(e.computeStateRoot(), where).toBe(cold.e.computeStateRoot())
+        expect(stateRootOf(e), where).toBe(stateRootOf(cold.e))
         expect(outcomes, where).toEqual(cold.outcomes)
         again += ran.size - 1
         left += entries.length - ran.size
