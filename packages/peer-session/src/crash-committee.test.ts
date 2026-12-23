@@ -173,7 +173,7 @@ describe('a crash-tolerant committee orders a domain', () => {
     const commit = (id: number, signer: number) => {
       const batch = batchOver({ height: 0, head: sequenceGenesisHead(LOG, DOMAIN) }, { atMs: 1_000_000, ids: [factId(id)] })
       const signature = signMLDSA65Sync(keys[signer]!.signingSeed, crashCommitMessage(net.committee, sequenceBatchDigest(LOG, DOMAIN, batch)))
-      return new ByteWriter().u8(2).id(net.committee).u64(1).u32(1).id(batch.prev).u32(0).time(batch.atMs).time(batch.authorityMs).id(batch.programs).u32(1).id(factId(id)).u8(0).bytes(signature).done()
+      return new ByteWriter().u8(2).id(net.committee).u64(1).u32(1).id(batch.prev).u32(batch.step.number).id(batch.step.hash).time(batch.atMs).time(batch.authorityMs).id(batch.programs).u32(1).id(factId(id)).u8(0).bytes(signature).done()
     }
     driver.receive(commit(7, 2), 1)
     await driver.settled()
