@@ -293,7 +293,7 @@ export function createLogAuthorityCache(maxEntries = 64): LogAuthorityCache {
  */
 export interface SharedContentSource {
   /** The nodes, in the CAS store layout (`cas/pub/<hash>`). */
-  readonly store: ServiceStore
+  readonly store: BytesStore
   /**
    * Whether the whole graph under `hash` is held (an admitted root, or a node under one). Asked of
    * nodes a log lacks; it should answer from an index, never by walking the graph.
@@ -316,7 +316,7 @@ const readOnlySharedWrite = (): Promise<never> => Promise.reject(new Error('SHAR
  */
 export function parentLogSharedContentSource(params: {
   readonly logId: string
-  readonly store: ServiceStore
+  readonly store: BytesStore
 }): SharedContentSource {
   const { logId, store: parent } = params
   const isPubCasKey = (key: string): boolean => key.startsWith('cas/pub/')
