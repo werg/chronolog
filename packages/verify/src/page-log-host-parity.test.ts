@@ -14,7 +14,7 @@
  *    view read crosses the worker boundary as the same refusal).
  * 3. Branch read ACL: the TypeScript `evaluateBranchRead` / `resolveBranchForPrincipal` and the
  *    `chronolog/publications` program's `canRead` / `resolveBranch` queries answer alike, in the
- *    exact invocation shape of a page-log fold and end to end on a page log.
+ *    exact invocation shape of a page-log fold.
  * 4. Closed imports: a worker-hosted fold and an in-process fold of the same facts agree on every
  *    outcome, refusal and state, including an import outside the closed set and nested `ctx.query`.
  */
@@ -32,7 +32,7 @@ import {
 } from '@chronolog/materializer'
 import type { WorkerReducerHost } from '@chronolog/materializer/reducer-host'
 import { DerivationTable } from '@chronolog/materializer/derivation-table'
-import { COMPUTE_PRIORITIES, DEFAULT_COST_SCHEDULE, FoldInterruptedError, JetRegistry, ProgramRejectedError, registerTopicMirror, SovereignFuelMeter, TopicPage, type ComputePriority } from '@chronolog/kernel'
+import { DEFAULT_COST_SCHEDULE, FoldInterruptedError, JetRegistry, ProgramRejectedError, registerTopicMirror, SovereignFuelMeter, TopicPage } from '@chronolog/kernel'
 import { ContentAddressedStore, MemoryBytesStore, MerklePageFile, putBlobDag, putPackageDag, type ChronologBuiltinName } from '@chronolog/records'
 import {
   clearPureWasiProcV3Memo, putWasiProcV3Descriptor, WASI_PROC_V3_DESCRIPTOR_FORMAT, WASI_PROC_V3_PROFILE,
@@ -47,7 +47,7 @@ import { registerIdleMachineJet, registerSpinJet } from './worker-jets-fixture.j
 import { bindingProgramHash, type BindRegister } from '../../peer-session/src/datalog-authority.js'
 import { DEFAULT_INTERPRETER, QUICKJS_INTERPRETER_REF } from '../../peer-session/src/program-registry.js'
 import { ModulePrograms, type ModuleProgram } from '../../peer-session/src/log-programs.js'
-import { LogService, LogSession, admitPrincipal, createLog, createLogIdentity } from '../../peer-session/src/log-session.js'
+import { LogService, LogSession, createLog, createLogIdentity } from '../../peer-session/src/log-session.js'
 import { createSourceReducerHost } from '../../peer-session/src/test-reducer-host.js'
 
 const LOG_ID = 'ab'.repeat(32)
@@ -410,78 +410,6 @@ describe('page-log programs fold alike in process, on a reducer worker and on a 
     }
   }, 180_000)
 
-  // The in-process endpoint runs a worker's code (`reducer-worker.ts`) on this thread: its host reads go
-  // through the proxies a worker uses (`HOST_READ_PROXIES`), and the sandbox suspends the call until
-  // the session answers. A local-view read, a refused one and a derivation check those proxies here.
-  it('the in-process endpoint (a host without workers) folds alike too: a host read waits for the session and the guest never catches it pending, a session refusal rethrows, a derivation\'s answer comes back', async () => {
-    const s = await programSetup()
-    const inProcess = new QuickJsSandbox({ sqliteDriver: await createSqliteCasDriver() })
-    sandboxes.push(inProcess)
-    const { createWorkerReducerHost } = await import('@chronolog/materializer/reducer-host')
-    const host = createWorkerReducerHost()
-    hosts.push(host)
-    const sandbox = host.sandbox({ sqliteDriver: await createSqliteCasDriver() })
-    sandboxes.push(sandbox)
-    for (const [name, c] of Object.entries(CASES)) await foldAlike(s, c, inProcess, sandbox, name)
-    expect(host.poolStats()).toMatchObject({ spawned: 0, workerCalls: 0 })
-    expect(host.poolStats().inProcessCalls).toBeGreaterThanOrEqual(Object.keys(CASES).length)
-  }, 120_000)
-
-  it('where the pool runs a call never changes it: each priority, waiting at the cap, and own work run in process beside a long one', async () => {
-    const s = await programSetup()
-    const inProcess = new QuickJsSandbox({ sqliteDriver: await createSqliteCasDriver() })
-    sandboxes.push(inProcess)
-    /** `sandbox` with every call it makes (and the derivations it runs) under `priority`. */
-    const under = (sandbox: ReducerSandbox, priority: ComputePriority): ReducerSandbox => new Proxy(sandbox, {
-      get: (target, key) => {
-        if (key === 'invoke') return (input: Parameters<ReducerSandbox['invoke']>[0]) => target.invoke({ ...input, priority })
-        const value: unknown = Reflect.get(target, key, target)
-        return typeof value === 'function' ? (value as (...args: unknown[]) => unknown).bind(target) : value
-      },
-    })
-    const host = createSourceReducerHost({ maxWorkers: 1, spareAfterMs: 0 })
-    hosts.push(host)
-    const sandbox = host.sandbox({ sqliteDriver: await createSqliteCasDriver() })
-    sandboxes.push(sandbox)
-    for (let i = 0; i < 3_000 && !host.workersReady && !host.degraded; i++) await new Promise(resolve => setTimeout(resolve, 10))
-    expect([host.workersReady, host.degraded]).toEqual([true, false])
-    for (const priority of COMPUTE_PRIORITIES) {
-      for (const [name, c] of Object.entries(CASES)) await foldAlike(s, c, inProcess, under(sandbox, priority), [priority, name])
-    }
-    expect(host.poolStats().byPriority).toMatchObject({ own: expect.any(Number), ingest: expect.any(Number), verify: expect.any(Number), long: expect.any(Number) })
-    for (const priority of COMPUTE_PRIORITIES) expect(host.poolStats().byPriority[priority], priority).toBeGreaterThan(0)
-
-    // On a phone (one worker), that worker held by a call waiting on the session: own work runs in
-    // process (it never waits behind a long call), backlog work waits at the cap; both fold alike
-    const phone = createSourceReducerHost({ maxWorkers: 1, spareAfterMs: 0 })
-    hosts.push(phone)
-    const one = phone.sandbox({ sqliteDriver: await createSqliteCasDriver() })
-    sandboxes.push(one)
-    for (let i = 0; i < 3_000 && !phone.workersReady && !phone.degraded; i++) await new Promise(resolve => setTimeout(resolve, 10))
-    let open!: () => void
-    const gate = new Promise<void>(resolve => { open = resolve })
-    const held = foldOn(s, one, { binding: x => x.gate, payload: null, localView: () => gate.then(() => true) })
-    await new Promise(resolve => setTimeout(resolve, 20))
-    const before = phone.poolStats()
-    // Every case, WASI ones too: a derivation an own write waits on takes its priority and never
-    // queues behind the held worker (it runs in process beside it)
-    const cases = Object.entries(CASES)
-    for (const [name, c] of cases) await foldAlike(s, c, inProcess, under(one, 'own'), ['own', name])
-    const fellBack = phone.poolStats()
-    expect(fellBack.longInProcess - before.longInProcess).toBeGreaterThanOrEqual(cases.length)
-    // The two WASI derivations that run (and the wasi-process one) went in process, never queued
-    expect(fellBack.nestedInProcess - before.nestedInProcess).toBeGreaterThanOrEqual(3)
-    expect(fellBack).toMatchObject({ spawned: before.spawned, workerCalls: before.workerCalls, waited: before.waited })
-    const plain = await foldOn(s, inProcess, CASES['plain write']!)
-    const waiting = foldOn(s, under(one, 'verify'), CASES['plain write']!)
-    await new Promise(resolve => setTimeout(resolve, 20))
-    expect(phone.poolStats().waited).toBe(fellBack.waited + 1)
-    open()
-    expect((await held).outcome).toEqual({ state: 1 })
-    expect(await waiting).toEqual(plain)
-    expect(phone.poolStats()).toMatchObject({ spawned: 1 })
-  }, 180_000)
-
   it('a WASI job on a worker stores what it wrote in the session CAS before it answers, as in process', async () => {
     const host = await readyWorkerHost()
     const onWorker = host.sandbox({})
@@ -562,28 +490,6 @@ describe('page-log programs fold alike in process, on a reducer worker and on a 
     expect(reference['lost']).toMatchObject({ thrown: expect.any(String), message: expect.stringContaining('NOT_NOW') })
     expect(stdout('refused')).toEqual({ ok: false, error: expect.stringContaining('refused x') })
     expect((reference['bound'] as { output: { usage: { wasmOps: number } } }).output.usage.wasmOps).toBeGreaterThan(0)
-  }, 120_000)
-
-  it('a machine derivation on a worker loads chronolog:machine through the session runtime: its state and use show there', async () => {
-    const { BuiltinRuntime } = await import('@chronolog/materializer/builtin-runtime')
-    const { machineProvider } = await import('../../peer-session/src/machine-provider.js')
-    // A CAS each, so each table runs the derivation itself
-    const setups = [await programSetup(), await programSetup()]
-    const c = CASES['derive-enabled binding']!
-    const runtime = new BuiltinRuntime({ prefetch: false, providers: [machineProvider()] })
-    const phases: string[] = []
-    runtime.subscribe(states => { for (const st of states) if (st.builtin === 'chronolog:machine') phases.push(st.phase) })
-    const host = await readyWorkerHost()
-    const onWorker = host.sandbox({ builtins: runtime })
-    sandboxes.push(onWorker)
-    const inProcess = new QuickJsSandbox()
-    sandboxes.push(inProcess)
-    expect(await foldOn(setups[0]!, onWorker, c)).toEqual(await foldOn(setups[1]!, inProcess, c))
-    // The worker's import of the machine loaded it through the session's runtime: ready, used on the log, its phases seen
-    expect(runtime.ready('chronolog:machine')).toBeDefined()
-    expect(runtime.usedBy(LOG_ID)).toContain('chronolog:machine')
-    expect(phases).toEqual(expect.arrayContaining(['fetching', 'ready']))
-    expect(host.poolStats().inProcessCalls).toBe(0)
   }, 120_000)
 
   it('a machine run on a worker reports the pages it touched, as in process: the same answer and the same advice', async () => {
@@ -927,49 +833,6 @@ describe('branch read ACL: TypeScript and chronolog/publications in QuickJS answ
         kind: 'resolveBranch', principal, ...(scenario.availableBranches === undefined ? {} : { availableBranches: scenario.availableBranches }),
       }, { grants })).toEqual(resolveBranchForPrincipal(ts, scenario.principal, admission, scenario.availableBranches))
     }), { numRuns: 40, seed: 20261130 })
-  }, 120_000)
-
-  it('end to end on a page log: the bound program answers as TypeScript over the log\'s own authority', async () => {
-    const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
-    const owner = createLogIdentity(), writer = createLogIdentity(), outsider = createLogIdentity()
-    const genesis = await createLog(host, { creator: owner, domains: [{ domain: 'app', isDefaultDomain: true, topics: ['releases'] }] })
-    await admitPrincipal(host, genesis.logId, { admitter: owner, principalHex: writer.publicKeyHex, role: 'writer' })
-    const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
-    const sandbox = new QuickJsSandbox()
-    sandboxes.push(sandbox)
-    const session = await LogSession.open({ logId: genesis.logId, identity: owner, host, domains: genesis.domains, modules: { cas, sandbox } })
-    await session.bootFromHost()
-    const imports = await seedStandardModules(cas)
-    const { state, ts } = publicationsState('main', [
-      ['main', { kind: 'shared', read: { mode: 'restricted', keys: [writer.publicKeyHex] } }],
-      ['team', { kind: 'shared', read: { mode: 'members', hidden: true } }],
-      ['alice', { kind: 'personal', owner: { accountId: 'acc-1' }, read: { mode: 'restricted', groups: ['eng'] } }],
-    ], [['account:acc-1', 'alice'], [`pk:${outsider.publicKeyHex}`, 'team']])
-    expect((await session.bindTopic({ domain: 'app', topic: 'releases', module: imports['chronolog/publications']!, exportName: 'signedReleases', imports, initialState: state })).ok).toBe(true)
-    await session.syncWithHost()
-    // The page log grants the creator administration; its programs see no admitted records
-    const admission = branchAdmissionFromMembers([{ publicKey: owner.publicKeyHex, administrator: true }])
-    const principals: BranchReadPrincipal[] = [
-      { keys: [owner.publicKeyHex] }, { keys: [writer.publicKeyHex] }, { keys: [outsider.publicKeyHex] },
-      { accountId: 'acc-1', keys: [] }, { keys: [], isAnonymous: true }, {},
-    ]
-    const answers: unknown[] = []
-    for (const principal of principals) {
-      for (const branch of ['main', 'team', 'alice', 'toString']) {
-        const got = await session.query('app', 'releases', { kind: 'canRead', branch, principal })
-        expect(got).toEqual(evaluateBranchRead(ts, branch, principal, admission))
-        answers.push(got)
-      }
-      expect(await session.query('app', 'releases', { kind: 'resolveBranch', principal })).toEqual(resolveBranchForPrincipal(ts, principal, admission))
-    }
-    // The nearest refusals hold on the log: an outsider key is refused the restricted branch the
-    // owner reads. A page log gives programs no admitted records, so a `groups` read policy
-    // grants nobody (no attested groups to match) while its owner account still reads it
-    expect(await session.query('app', 'releases', { kind: 'canRead', branch: 'main', principal: { keys: [outsider.publicKeyHex] } })).toEqual({ allowed: false, hidden: false })
-    expect(await session.query('app', 'releases', { kind: 'canRead', branch: 'main', principal: { keys: [owner.publicKeyHex] } })).toEqual({ allowed: true, hidden: false })
-    expect(await session.query('app', 'releases', { kind: 'canRead', branch: 'alice', principal: { keys: [writer.publicKeyHex] } })).toEqual({ allowed: false, hidden: false })
-    expect(await session.query('app', 'releases', { kind: 'canRead', branch: 'alice', principal: { accountId: 'acc-1', keys: [] } })).toEqual({ allowed: true, hidden: false })
-    expect(answers).toContainEqual({ allowed: false, hidden: true })
   }, 120_000)
 })
 

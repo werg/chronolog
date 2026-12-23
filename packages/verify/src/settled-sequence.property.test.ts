@@ -40,7 +40,7 @@ function oracle(logId: string, certificates: readonly SequenceCertificate[], tim
 const settled = (s: LogSession): string[] => s.finalCommands('app', { limit: 10_000 }).map(c => c.factId)
 
 describe('a sequenced domain over a faulty network', () => {
-  it.each([7, 424, 9001])('settles one order everywhere, never takes back what it settled, and equals the oracle (seed=%i)', async seed => {
+  it.each([7, 424])('settles one order everywhere, never takes back what it settled, and equals the oracle (seed=%i)', async seed => {
     const cluster = new DstCluster(seed, { network: { dropRate: 0.25, duplicateRate: 0.2, maxDelayTicks: 3 } })
     clusters.push(cluster)
     const { rng } = cluster

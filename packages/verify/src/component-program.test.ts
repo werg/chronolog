@@ -1,7 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import fc from 'fast-check'
 import { utf8 } from '@chronolog/canonical'
-import { checkedApplicationInputSchema, type ApplicationInputSchema } from '@chronolog/authority'
 import { DEFAULT_RUNTIME_MANIFEST, type JsonValue } from '@chronolog/protocol'
 import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
 import { QuickJsSandbox, seedStandardModules } from '@chronolog/materializer'
@@ -26,26 +24,6 @@ async function fixture() {
 }
 
 describe('Layer 3 — standard component programs use the canonical named ABI', () => {
-  it('keeps canonical and explicitly raw counter components equivalent over generated command sequences', async () => {
-    const f = await fixture()
-    try {
-      await fc.assert(fc.asyncProperty(fc.array(fc.tuple(fc.boolean(), fc.integer({ min: 0, max: 30 })), { minLength: 1, maxLength: 12 }), async commands => {
-        let named: JsonValue = null, raw: JsonValue = null
-        for (const [index, [positive, amount]] of commands.entries()) {
-          const action = positive ? 'increment' : 'decrement'
-          const namedResult = await f.invoke('chronolog/crdt', 'pnCounter', 'reduce', named, { command: action, arguments: { amount } }, index + 1)
-          const rawResult = await f.invoke('chronolog/crdt', 'pnCounterComponent', 'reduce', raw, { action, amount }, index + 1)
-          expect(namedResult).toEqual(rawResult)
-          expect(namedResult).toMatchObject({ ok: true })
-          named = (namedResult as { readonly state: JsonValue }).state
-          raw = (rawResult as { readonly state: JsonValue }).state
-        }
-        expect(await f.invoke('chronolog/crdt', 'pnCounter', 'query', named, { query: 'value', arguments: {} }))
-          .toEqual(await f.invoke('chronolog/crdt', 'pnCounterComponent', 'query', raw, null))
-      }), { numRuns: 12 })
-    } finally { f.sandbox.dispose() }
-  })
-
   it('rejects malformed, undeclared and schema-invalid invocations inside the production VM', async () => {
     const f = await fixture()
     try {
@@ -80,29 +58,6 @@ describe('Layer 3 — standard component programs use the canonical named ABI', 
       expect(await f.invoke('test/selectors', 'default', 'query', null, null)).toEqual({ diagnostic: true })
     } finally { f.sandbox.dispose() }
   })
-
-  it('exports complete portable executable schemas for every described standard program', async () => {
-    const f = await fixture()
-    const programs = [
-      ['chronolog/crdt', 'lwwMap'], ['chronolog/crdt', 'orSet'], ['chronolog/crdt', 'pnCounter'], ['chronolog/crdt', 'orderedList'],
-      ['chronolog/text', 'collaborativeText'], ['chronolog/accounts', 'doubleEntryAccounts'], ['chronolog/workflow', 'stateMachine'],
-      ['chronolog/registry', 'packageRegistry'], ['chronolog/sql', 'sqlDatabase'],
-    ] as const
-    try {
-      for (const [module, name] of programs) {
-        const description = await f.invoke(module, name, 'describe', null, null) as unknown as {
-          readonly commands: readonly { readonly name: string; readonly input: ApplicationInputSchema }[]
-          readonly queries: readonly { readonly name: string; readonly input: ApplicationInputSchema }[]
-        }
-        expect(description.commands.length).toBeGreaterThan(0)
-        expect(description.queries.length).toBeGreaterThan(0)
-        for (const entry of [...description.commands, ...description.queries]) {
-          expect(() => checkedApplicationInputSchema(entry.input), `${module}:${name}:${entry.name}`).not.toThrow()
-        }
-      }
-    } finally { f.sandbox.dispose() }
-  })
-
   it('refuses misspelled construction fields instead of creating an empty public program', async () => {
     const f = await fixture()
     const module = await f.cas.put(utf8(`

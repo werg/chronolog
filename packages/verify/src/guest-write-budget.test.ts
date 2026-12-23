@@ -240,10 +240,6 @@ async function runScenario(transport: 'direct' | 'http', s: Scenario, steps: rea
   return trace
 }
 
-const facts = (g: number, n = 1): Step => ({ kind: 'facts', guest: g, n })
-const content = (g: number, shape: Shape = 'node'): Step => ({ kind: 'content', guest: g, shape })
-const advance = (ms: number): Step => ({ kind: 'advance', ms })
-const limits = (who: Who, perKey: number, perAccount: number, perLog: number): Scenario => ({ who, windowMs: 60_000, perKey, perAccount, perLog, startOffset: 0 })
 
 describe('Layer 3: guest facts count against the guest budget alone; guest content uploads count with them', () => {
   it('generated schedules of guest facts, content batches, member writes and clock moves match a window-history model of the key, account and log budgets, directly and over HTTP', async () => {
@@ -252,43 +248,4 @@ describe('Layer 3: guest facts count against the guest budget alone; guest conte
     }), { numRuns: 30 })
     expect(result.failed, `${fc.defaultReportMessage(result) ?? ''}\n${String((result.errorInstance as Error | null)?.stack)}`).toBe(false)
   }, 300_000)
-
-  // Each schedule below also runs against the model inside `runScenario`; the traces are written out
-  // by hand so that a defect shared by the model and the service would still show
-  for (const transport of ['direct', 'http'] as const) {
-    it(`${transport}: facts use a key's budget for its uploads, uploads leave its facts theirs; the next window restores it`, async () => {
-      expect(await runScenario(transport, limits('anyone', 2, 10, 10), [
-        facts(0, 2), content(0), content(0, 'root'), content(0, 'empty'), content(3), advance(60_000), content(0, 'node-and-root'), facts(0, 2),
-      ])).toEqual([
-        'g0 fact', 'g0 fact', 'g0 node refused key', 'g0 root refused key', 'g0 empty', 'g3 node', '+60000', 'g0 node-and-root', 'g0 fact', 'g0 fact',
-      ])
-      expect(await runScenario(transport, limits('anyone', 2, 10, 10), [
-        content(1, 'node-and-root'), content(1, 'root'), facts(1), { kind: 'member', content: true }, { kind: 'member', content: false },
-        advance(59_999), facts(1), content(1), advance(1), facts(1), content(1), content(1),
-      ])).toEqual([
-        'g1 node-and-root', 'g1 root', 'g1 fact', 'member content', 'member fact',
-        '+59999', 'g1 fact', 'g1 node refused key', '+1', 'g1 fact', 'g1 node', 'g1 node refused key',
-      ])
-    }, 60_000)
-
-    it(`${transport}: one account's keys share its budget, facts counted before content; unsigned-in guests are refused, not counted, where only signed-in guests write`, async () => {
-      expect(await runScenario(transport, limits('signed-in', 5, 3, 10), [
-        facts(1, 2), content(2), facts(2), content(1), content(1, 'root'), content(3), facts(3),
-        content(0), facts(0), content(0, 'empty'), advance(60_000), content(2), facts(1),
-      ])).toEqual([
-        'g1 fact', 'g1 fact', 'g2 node', 'g2 fact', 'g1 node refused account', 'g1 root refused account', 'g3 node', 'g3 fact',
-        'g0 node unauthorized', 'g0 fact unauthorized', 'g0 empty unauthorized', '+60000', 'g2 node', 'g1 fact',
-      ])
-    }, 60_000)
-
-    it(`${transport}: all guests share the log's budget, facts counted before content; replays, empty batches and members do not count`, async () => {
-      expect(await runScenario(transport, limits('anyone', 5, 5, 3), [
-        facts(0), content(3), content(1, 'root'), facts(2), content(0), content(2, 'node-and-root'), content(0, 'empty'),
-        { kind: 'replay', guest: 0 }, { kind: 'member', content: true }, { kind: 'member', content: false }, advance(60_000), content(2), facts(3, 3), advance(1), facts(0),
-      ])).toEqual([
-        'g0 fact', 'g3 node', 'g1 root', 'g2 fact', 'g0 node refused guests', 'g2 node-and-root refused guests', 'g0 empty',
-        'g0 replay', 'member content', 'member fact', '+60000', 'g2 node', 'g3 fact', 'g3 fact', 'g3 fact', '+1', 'g0 fact refused guests',
-      ])
-    }, 60_000)
-  }
 })

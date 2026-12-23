@@ -1,6 +1,3 @@
-import { readFile } from 'node:fs/promises'
-import { dirname, resolve } from 'node:path'
-import { fileURLToPath } from 'node:url'
 import { describe, expect, it } from 'vitest'
 import { utf8 } from '@chronolog/canonical'
 import {
@@ -18,16 +15,6 @@ import {
   runTlaCheck,
 } from './tla.js'
 import { verifyReducerPackage } from './reducer.js'
-import {
-  buildProofCertBundle,
-  createLeanCertDerivationRunner,
-  DEFAULT_NANODA_MAX_FUEL,
-  NANODA_VERIFIER_REF,
-} from './lean.js'
-import { ledgerPolicy } from './lean.fixture.js'
-
-const HERE = dirname(fileURLToPath(import.meta.url))
-const REAL_LEAN_EXPORT_PATH = resolve(HERE, '../../../specs/lean/ledger-v1.export')
 
 const BOUNDED_COUNTER_TLA = `---- MODULE BoundedCounter ----
 EXTENDS Naturals
@@ -176,92 +163,6 @@ export default {
       expect(resPriv.verdict).toBe('proved')
       expect(resPriv.specRef.startsWith('salted:sha256-')).toBe(true)
       expect(resPriv.counterexampleRef).toBeNull()
-    } finally {
-      sandbox.dispose()
-    }
-  })
-
-  it('lean-cert Stage A + Stage B verifies contractHash + bodyHash + exportName and rejects body tampering or disallowed axioms', async () => {
-    const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
-    const sandbox = new QuickJsSandbox()
-    const runner = createLeanCertDerivationRunner()
-    try {
-      const source = `
-//@ requires Number.isSafeInteger(state) && state >= 0
-//@ ensures res.ok => res.state >= 0
-export const ledger = {
-  reduce(state, tx) {
-    const d = Number.isSafeInteger(tx.payload?.delta) ? tx.payload.delta : 0;
-    if (state + d < 0) return { ok: false, code: 'overdraft' };
-    return { ok: true, state: state + d };
-  }
-};
-`
-      const realExport = new Uint8Array(await readFile(REAL_LEAN_EXPORT_PATH))
-      const policy = await ledgerPolicy(cas, realExport)
-      const srcTree = await putTreeDag(cas, { 'ledger.ts': source })
-      const { extracted, certRef } = await buildProofCertBundle({
-        cas,
-        srcRef: srcTree.ref,
-        entrySource: source,
-        exportName: 'ledger',
-        leanExportBytes: realExport,
-        theorems: policy.requiredTheorems,
-        axioms: policy.axioms,
-      })
-
-      const drv = await putDerivationNode(cas, {
-        format: 'chronolog-drv/v2',
-        profile: 'wasi-cas-v1',
-        fn: NANODA_VERIFIER_REF,
-        inputs: [
-          { name: 'cert', ref: certRef },
-          { name: 'src', ref: srcTree.ref },
-        ],
-        params: {
-          entryPath: 'ledger.ts',
-          exportName: 'ledger',
-          contractHash: extracted.contractHash,
-          theorems: policy.requiredTheorems,
-          envHash: policy.expectedEnvHash,
-          axioms: policy.axioms,
-        },
-        limits: { maxMemoryBytes: 64 * 1024 * 1024, maxFuel: DEFAULT_NANODA_MAX_FUEL },
-        verifiable: true,
-      })
-
-      const ev = await evaluateDerivation({ drvRefOrHash: drv.ref, cas, sandbox, runners: { 'wasi-cas-v1': { [NANODA_VERIFIER_REF]: runner } } })
-      const res = decodeVerifyResultNode((await cas.get(ev.outputHash, 'public'))!.bytes)
-      expect(res.verdict).toBe('proved')
-      expect(res.specRef).toBe(extracted.contractRef)
-      expect(res.obligations).toEqual([{ name: 'Chronolog.Verified.ledger.noOverdraft', status: 'proved' }])
-
-      // Tampering with implementation body while keeping the exact same `//@` contract MUST be refuted!
-      const tamperedSrc = source.replace('if (state + d < 0)', 'if (false)')
-      const tamperedTree = await putTreeDag(cas, { 'ledger.ts': tamperedSrc })
-      const drvTampered = await putDerivationNode(cas, {
-        format: 'chronolog-drv/v2',
-        profile: 'wasi-cas-v1',
-        fn: NANODA_VERIFIER_REF,
-        inputs: [
-          { name: 'cert', ref: certRef },
-          { name: 'src', ref: tamperedTree.ref },
-        ],
-        params: {
-          entryPath: 'ledger.ts',
-          exportName: 'ledger',
-          contractHash: extracted.contractHash,
-          theorems: policy.requiredTheorems,
-          envHash: policy.expectedEnvHash,
-          axioms: policy.axioms,
-        },
-        limits: { maxMemoryBytes: 64 * 1024 * 1024, maxFuel: DEFAULT_NANODA_MAX_FUEL },
-        verifiable: true,
-      })
-      const evTampered = await evaluateDerivation({ drvRefOrHash: drvTampered.ref, cas, sandbox, runners: { 'wasi-cas-v1': { [NANODA_VERIFIER_REF]: runner } } })
-      const resTampered = decodeVerifyResultNode((await cas.get(evTampered.outputHash, 'public'))!.bytes)
-      expect(resTampered.verdict).toBe('refuted')
-      expect(resTampered.reason).toBe('body_lean_mismatch')
     } finally {
       sandbox.dispose()
     }

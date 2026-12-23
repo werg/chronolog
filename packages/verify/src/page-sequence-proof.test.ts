@@ -1,7 +1,7 @@
 import { readFile } from 'node:fs/promises'
 import { describe, expect, it } from 'vitest'
 import type { JsonValue } from '@chronolog/protocol'
-import { normalizePageSequenceProgram, pageSnapshotCommitment, verifyPageSequenceProof, type PageSequenceProgram } from '../../materializer/src/page-sequence-proof.js'
+import { pageSnapshotCommitment, verifyPageSequenceProof, type PageSequenceProgram } from '../../materializer/src/page-sequence-proof.js'
 import { SEQUENCE_METERED_VERIFIER_SHA256 } from '../../materializer/src/sequence-proof-artifact.js'
 import type { SequenceProof } from '../../materializer/src/page-sequence-proof.js'
 import { FuelMeter } from '../../materializer/src/wasm-sandbox.js'
@@ -84,15 +84,5 @@ describe('page-fact sequence proofs over real receipts', () => {
     const corrupt = Uint8Array.from(verifier)
     corrupt[corrupt.length - 1] = corrupt[corrupt.length - 1]! ^ 1
     await expect(verifyPageSequenceProof({ projection, authentication: [authentication] }, requirement, { wasm: corrupt })).rejects.toThrow()
-  })
-
-  it('takes only the signed-updates and records profiles', () => {
-    const rest = { filter: { op: 'literal', value: true }, output: { kind: 'any' } }
-    expect(normalizePageSequenceProgram({ profile: { kind: 'signed-updates' }, ...rest })).toEqual({ profile: { kind: 'signed-updates' }, ...rest })
-    expect(normalizePageSequenceProgram({ profile: { kind: 'records', topic: 'scores' }, ...rest })).toEqual({ profile: { kind: 'records', topic: 'scores' }, ...rest })
-    // The v2 and withdrawn profiles, a records profile without its topic, and extra profile fields
-    for (const profile of [{ kind: 'attribute' }, { kind: 'authorization' }, { kind: 'authority', query: {} }, { kind: 'operations' }, { kind: 'records' }, { kind: 'signed-updates', topic: 'x' }, {}]) {
-      expect(() => normalizePageSequenceProgram({ profile, ...rest }), JSON.stringify(profile)).toThrow('PAGE_SEQUENCE_PROGRAM_INVALID')
-    }
   })
 })

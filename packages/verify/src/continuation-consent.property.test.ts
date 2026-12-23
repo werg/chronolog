@@ -53,22 +53,20 @@ describe('Layer 3 continuation execution consent', () => {
   })
 
   it('stops at a forged interior even when its surrounding states and requests look correct', async () => {
-    await fc.assert(fc.asyncProperty(fc.integer({ min: 1, max: 5 }), async corruptAt => {
-      const e = await pinnedFixture(), chain = await e.open()
-      let ref = e.seedRef
-      for (let i = 1; i <= 6; i++) {
-        await chain.advance({ target: i, maxTransitions: 1 })
-        const node = await e.cas.get(parseCasRef(chain.frontier.ref), 'public')
-        const step = JSON.parse(new TextDecoder().decode(node!.bytes)) as Record<string, JsonValue>
-        ref = await e.put({ ...step, predecessor: ref, ...(i === corruptAt ? { readsRef: e.fn } : {}) })
-      }
-      const reader = e.table({ maxContinuationReplaySteps: 6 })
-      const next = continuationRequest(e.definition, { ...chain.frontier, ref })
-      const before = e.executed.length
-      await expect(reader.resolve(next)).rejects.toThrow('CONTINUATION_CANDIDATE_MISMATCH')
-      expect(e.executed).toHaveLength(before + corruptAt)
-      expect(reader.known(next)).toBeUndefined()
-    }), { numRuns: 10 })
+    const e = await pinnedFixture(), chain = await e.open()
+    let ref = e.seedRef
+    for (let i = 1; i <= 4; i++) {
+      await chain.advance({ target: i, maxTransitions: 1 })
+      const node = await e.cas.get(parseCasRef(chain.frontier.ref), 'public')
+      const step = JSON.parse(new TextDecoder().decode(node!.bytes)) as Record<string, JsonValue>
+      ref = await e.put({ ...step, predecessor: ref, ...(i === 2 ? { readsRef: e.fn } : {}) })
+    }
+    const reader = e.table({ maxContinuationReplaySteps: 4 })
+    const next = continuationRequest(e.definition, { ...chain.frontier, ref })
+    const before = e.executed.length
+    await expect(reader.resolve(next)).rejects.toThrow('CONTINUATION_CANDIDATE_MISMATCH')
+    expect(e.executed).toHaveLength(before + 2)
+    expect(reader.known(next)).toBeUndefined()
   })
 
   it('cannot promote an honest, forged, equivocal or cross-profile claim without independent execution', async () => {

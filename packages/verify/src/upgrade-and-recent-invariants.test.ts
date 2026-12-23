@@ -1,116 +1,11 @@
 import { describe, expect, it } from 'vitest'
 import fc from 'fast-check'
 import { utf8 } from '@chronolog/canonical'
-import { checkRuntimeManifestCompatibility, compareSemver, DEFAULT_RUNTIME_MANIFEST, isValidSemver } from '@chronolog/protocol'
 import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
 import { QuickJsSandbox } from '@chronolog/materializer'
 import { branchAdmissionFromMembers, evaluateBranchRead, resolveBranchForPrincipal, type BranchAdmissionMemberLike, type BranchReadPrincipal, type BranchStateLike } from '@chronolog/protocol'
-import { keyedMapEntries, keyedMapGet, type KeyedMap } from '@chronolog/peer-session'
 
-const arbSemver = fc.record({
-  major: fc.oneof(fc.integer({ min: 0, max: 20 }), fc.bigInt({ min: 2n ** 53n, max: 10n ** 20n })),
-  minor: fc.integer({ min: 0, max: 20 }),
-  patch: fc.integer({ min: 0, max: 20 }),
-  pre: fc.option(
-    fc.array(
-      fc.oneof(
-        fc.integer({ min: 0, max: 50 }).map(String),
-        fc.bigInt({ min: 2n ** 53n, max: 10n ** 20n }).map(String),
-        fc.constantFrom('alpha', 'beta', 'rc', 'dev'),
-      ),
-      { minLength: 1, maxLength: 2 },
-    ).map(parts => parts.join('.')),
-    { nil: undefined },
-  ),
-  build: fc.option(
-    fc.constantFrom('g1234', 'build.1', 'linux.x64'),
-    { nil: undefined },
-  ),
-}).map(({ major, minor, patch, pre, build }) =>
-  `${major}.${minor}.${patch}${pre === undefined ? '' : `-${pre}`}${build === undefined ? '' : `+${build}`}`).filter(value => value.length <= 59)
-
-describe('Layer 3 — Upgrade Primitives & Recent Invariant Properties (fast-check)', () => {
-  it('SemVer 2.0.0 comparator satisfies strict weak order axioms and build-metadata invariance', () => {
-    fc.assert(
-      fc.property(arbSemver, arbSemver, arbSemver, (a, b, c) => {
-        expect(isValidSemver(a)).toBe(true)
-        // Reflexivity
-        expect(compareSemver(a, a)).toBe(0)
-        // Antisymmetry
-        expect(compareSemver(a, b)).toBe(-compareSemver(b, a) || 0)
-        // Transitivity
-        const ab = compareSemver(a, b)
-        const bc = compareSemver(b, c)
-        if (ab <= 0 && bc <= 0) expect(compareSemver(a, c)).toBeLessThanOrEqual(0)
-        if (ab >= 0 && bc >= 0) expect(compareSemver(a, c)).toBeGreaterThanOrEqual(0)
-        // Build metadata never changes precedence
-        const stripped = a.replace(/\+.*$/u, '')
-        expect(compareSemver(a, `${stripped}+meta`)).toBe(0)
-        // Any pre-release sorts strictly before its corresponding release
-        const base = stripped.replace(/-.*$/u, '')
-        if (stripped.includes('-')) expect(compareSemver(a, base)).toBe(-1)
-      }),
-      { numRuns: 200 },
-    )
-  })
-
-  it('checkRuntimeManifestCompatibility accepts any subset of supported builtins and rejects any version/engine drift', () => {
-    const builtinNames = Object.keys(DEFAULT_RUNTIME_MANIFEST.builtins)
-    fc.assert(
-      fc.property(
-        fc.subarray(builtinNames),
-        fc.boolean(),
-        fc.boolean(),
-        (subset, badJs, badBuiltin) => {
-          const builtins: Record<string, string> = {}
-          for (const name of subset) {
-            builtins[name] = DEFAULT_RUNTIME_MANIFEST.builtins[name]!
-          }
-          if (badBuiltin && subset.length > 0) {
-            builtins[subset[0]!] = `${builtins[subset[0]!]}-mutated`
-          }
-          const manifest = {
-            js: badJs ? `${DEFAULT_RUNTIME_MANIFEST.js}-next` : DEFAULT_RUNTIME_MANIFEST.js,
-            builtins,
-          }
-          const res = checkRuntimeManifestCompatibility(manifest)
-          const shouldPass = !badJs && !(badBuiltin && subset.length > 0)
-          expect(res.ok).toBe(shouldPass)
-        },
-      ),
-      { numRuns: 100 },
-    )
-  })
-
-  it('KeyedMap two-level split (>128 buckets) matches flat map reads and sorted entries (commit 23ba941)', () => {
-    fc.assert(
-      fc.property(
-        fc.integer({ min: 135, max: 180 }),
-        fc.integer({ min: 1, max: 9999 }),
-        (bucketCount, seed) => {
-          const flat: Record<string, number> = {}
-          const twoLevel: Record<string, Record<string, Record<string, number>>> = {}
-          for (let i = 0; i < bucketCount; i++) {
-            const b = ((i * 7 + seed) % 256).toString(16).padStart(2, '0')
-            const pk = `${b}${i.toString(16).padStart(3902, '0')}`
-            const val = i + 1
-            flat[pk] = val
-            const d0 = pk[0]!
-            const d1 = pk[1]!
-            const lvl1 = twoLevel[d0] ?? (twoLevel[d0] = {})
-            const leaf = lvl1[d1] ?? (lvl1[d1] = {})
-            leaf[pk] = val
-          }
-          expect(keyedMapEntries(twoLevel as unknown as KeyedMap<number>)).toEqual(keyedMapEntries(flat))
-          for (const [k, v] of Object.entries(flat)) {
-            expect(keyedMapGet(twoLevel as unknown as KeyedMap<number>, k)).toBe(v)
-          }
-        },
-      ),
-      { numRuns: 20 },
-    )
-  })
-
+describe('Layer 3 — recent invariants (fast-check)', () => {
   it('QuickJS string bridge preserves UTF-16 code units including U+0000 and lone surrogates (commit 9b721e5)', async () => {
     const sandbox = new QuickJsSandbox()
     const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })

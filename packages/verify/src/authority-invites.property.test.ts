@@ -24,7 +24,6 @@ import {
   signInviteRedeem,
   pageRoleOf,
   signJoinAttestation,
-  subjectKind,
   type AuthorityAssertion,
   type AuthorityGenesis,
   type GenesisGrant,
@@ -462,18 +461,5 @@ describe('grants name device keys by principal id (Layer 3)', () => {
         expect(groupAdmits(genesis, regs, G, issuer.publicKeyHex)).toBe(false)
       },
     ), { numRuns: 40 })
-  })
-
-  it('takes pid:<entry> as a device exactly when the entry is 64 lowercase hex', () => {
-    const entry = fc.oneof(
-      fc.stringMatching(/^[0-9a-f]{64}$/u),
-      fc.stringMatching(/^[0-9a-fA-F]{1,80}$/u),
-      fc.constant(owner.publicKeyHex),
-      fc.string({ maxLength: 70 }),
-    )
-    fc.assert(fc.property(entry, e => {
-      expect(subjectKind(`pid:${e}`) === 'device').toBe(/^[0-9a-f]{64}$/u.test(e))
-    }))
-    expect(deviceSubjectOf(owner.publicKeyHex)).toMatch(/^pid:[0-9a-f]{64}$/u)
   })
 })

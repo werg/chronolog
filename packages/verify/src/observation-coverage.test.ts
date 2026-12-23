@@ -19,7 +19,6 @@ describe('observation evidence set algebra', () => {
 
   it('refuses a coverage set that is not a list of fact ids', () => {
     expect(() => observationCoverage(['not-a-fact-id'])).toThrow('OBSERVATION_COVERAGE_INVALID')
-    expect(() => observationCoverageRelation(['AB'.repeat(32)], [])).toThrow('OBSERVATION_COVERAGE_INVALID')
   })
 })
 

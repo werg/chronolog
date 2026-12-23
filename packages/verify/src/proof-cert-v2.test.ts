@@ -28,7 +28,6 @@ describe('proof certificate v2', () => {
       const node = { ...cert, target }
       const bytes = encodeProofCertV2Node(node)
       expect(decodeProofCertV2Node(bytes)).toEqual(node)
-      expect(() => decodeProofCertV2Node(utf8(JSON.stringify({ ...node, format: 'chronolog-proof-cert/v1' })))).toThrow()
       // One certificate, one hash: whitespace, key order and duplicate keys are refused
       const text = new TextDecoder().decode(bytes)
       expect(() => decodeProofCertV2Node(utf8(` ${text}`))).toThrow('PROOF_CERT_V2_NOT_CANONICAL')

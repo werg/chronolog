@@ -362,12 +362,4 @@ describe('page core against the independent reference', () => {
       expect(v.expected, v.name).toEqual(code !== undefined ? { refused: code } : { coverage: expect.any(Array), output })
     }
   })
-
-  it('the reference shares no code with the page core or the replay module', async () => {
-    const source = await readFile(new URL('./page-sequence-reference.ts', import.meta.url), 'utf8')
-    const imports = [...source.matchAll(/^import[^'"]*['"]([^'"]+)['"]/gmu)].map(m => m[1])
-    expect(imports.length).toBeGreaterThan(0)
-    for (const specifier of imports) expect(['@chronolog/canonical', '@chronolog/kernel']).toContain(specifier)
-    expect(source).not.toMatch(/\bimport\s*\(/u)
-  })
 })

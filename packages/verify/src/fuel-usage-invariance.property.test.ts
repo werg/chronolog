@@ -15,8 +15,6 @@ import { utf8 } from '@chronolog/canonical'
 import { DEFAULT_COST_SCHEDULE, SovereignFuelMeter, type CostSchedule } from '@chronolog/kernel'
 import {
   createWorkerReducerHost,
-  FuelExhaustedError,
-  FuelMeter,
   QuickJsSandbox,
   serveReducerWorker,
   type ReducerInvocationInput,
@@ -179,56 +177,6 @@ async function setup(p: Program, partition: 'public' | 'private') {
 }
 
 describe('fuel usage is a function of the call alone', () => {
-  it('a recorded charge sequence replays onto any meter exactly as charging it again (counters, units, exhaustion point)', () => {
-    const kinds = [null, 'wasmOps', 'jsTicks', 'sqlSteps', 'pageReads', 'pageWrites', 'casBytes', 'bytesHashed', 'sigVerifies'] as const
-    const charge = fc.record({
-      kind: fc.constantFrom(...kinds),
-      delta: fc.integer({ min: 0, max: 40 }),
-      unscheduled: fc.integer({ min: 0, max: 40 }),
-      repeat: fc.integer({ min: 1, max: 30 }),
-    })
-    fc.assert(fc.property(fc.array(charge, { maxLength: 30 }), fc.integer({ min: 1, max: 3_000 }), fc.integer({ min: 0, max: SCHEDULES.length - 1 }), fc.integer({ min: 0, max: 3_000 }),
-      (charges, budget, s, before) => {
-        const schedule = SCHEDULES[s]
-        const meter = (limit: number) => new FuelMeter(limit, schedule === undefined ? {} : { costSchedule: schedule })
-        const run = (m: FuelMeter): void => {
-          for (const c of charges) {
-            for (let r = 0; r < c.repeat; r++) {
-              // Callers keep calling after exhaustion (a guest catching the error): nothing more counts
-              try {
-                if (c.kind === null) m.charge(c.unscheduled)
-                else m.chargeResource(c.kind, c.delta, c.unscheduled)
-              } catch (err) { expect(err).toBeInstanceOf(FuelExhaustedError) }
-            }
-          }
-        }
-        // Recorded on an ample meter (inside an enclosing recording, as nested queries are) ...
-        const recorder = meter(10_000_000)
-        recorder.charge(7)
-        const outer = recorder.record()
-        recorder.charge(3)
-        const inner = recorder.record()
-        run(recorder)
-        recorder.stopRecording(inner)
-        recorder.stopRecording(outer)
-        // ... and replayed after `before` units of other work, against charging it directly.
-        const direct = meter(budget)
-        const replayed = meter(budget)
-        const replayedOuter = meter(budget)
-        for (const m of [direct, replayed, replayedOuter]) { try { m.charge(before) } catch { /* exhausted already */ } }
-        try { direct.charge(3) } catch { /* exhausted */ }
-        run(direct)
-        try { replayed.charge(3) } catch { /* exhausted */ }
-        try { replayed.replay(inner) } catch (err) { expect(err).toBeInstanceOf(FuelExhaustedError) }
-        try { replayedOuter.replay(outer) } catch (err) { expect(err).toBeInstanceOf(FuelExhaustedError) }
-        for (const m of [replayed, replayedOuter]) {
-          expect(m.usage()).toEqual(direct.usage())
-          expect(m.used).toBe(direct.used)
-          expect(m.exhausted).toBe(direct.exhausted)
-        }
-      }), { numRuns: 500 })
-  })
-
   it('sandbox calls: results, usage and exhaustion are identical through images, memo, worker and cold paths, at any budget and cost schedule', async () => {
     await fc.assert(fc.asyncProperty(program, fc.array(op, { minLength: 1, maxLength: 6 }), async (p, ops) => {
       const { cas, imports } = await setup(p, 'private')

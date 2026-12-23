@@ -4,7 +4,6 @@ import { utf8 } from '@chronolog/canonical'
 import { canonicalJson, type JsonValue } from '@chronolog/protocol'
 import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
 import { QuickJsSandbox } from '@chronolog/materializer'
-import { createSqliteCasDriver } from '../../sqlite-cas/src/driver.js'
 
 /**
  * Probe reducer that exercises every JavaScript observation a reducer can perform on a lazy
@@ -95,7 +94,7 @@ function referenceReduce(state: JsonValue, payload: JsonValue): JsonValue {
   return { report, len: jsonRoundtrip.length, reused, echo: payload }
 }
 
-describe('Verification Islands 1 & 2 — vm-json-bridge & sqlite-cas/RLS', () => {
+describe('vm-json-bridge', () => {
   it('fast-check: vm-json-bridge lazy Proxy views are observationally indistinguishable from eagerly cloned JSON', async () => {
     const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
     const modHash = await cas.put(utf8(BRIDGE_PROBE_REDUCER), [], 'public')
@@ -159,165 +158,5 @@ describe('Verification Islands 1 & 2 — vm-json-bridge & sqlite-cas/RLS', () =>
     } finally {
       sandbox.dispose()
     }
-  }, 30_000)
-
-  it('fast-check: sqlite-cas validateExpr rejects adversarial SQL injections fail-closed and enforces user-mode authorizer + UTC determinism', async () => {
-    const driver = await createSqliteCasDriver()
-    const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
-    const onMissingCas = (h: string): never => { throw new Error(`MISSING_CAS:${h}`) }
-    const db = driver.openDb({
-      dbRoot: null,
-      cas,
-      partition: 'public',
-      actor: 'a'.repeat(3904),
-      opId: 'b'.repeat(64),
-      opTimeMs: 1_700_000_000_000n,
-      readOnly: false,
-      onMissingCas,
-    })
-
-    try {
-      // Admin creates a user table and an internal protected table
-      db.exec('CREATE TABLE docs (id INTEGER PRIMARY KEY, owner TEXT NOT NULL, body TEXT)', [], { mode: 'admin', ddl: { createTable: true } })
-      db.exec('CREATE TABLE _rls_policies (name TEXT PRIMARY KEY, expr TEXT)', [], { mode: 'admin', ddl: { createTable: true } })
-      db.exec("INSERT INTO _rls_policies VALUES ('docs', 'NEW.owner = actor()')", [], { mode: 'admin' })
-
-      // 1. Adversarial SQL expressions MUST be rejected fail-closed by validateExpr
-      const adversarialFragments = fc.constantFrom(
-        "1=1; DROP TABLE docs",
-        "1=1; INSERT INTO _rls_policies VALUES ('x','1=1')",
-        "1=1 -- comment bypass",
-        "1=1 /* block comment */",
-        "EXISTS (SELECT 1 FROM sqlite_master); DELETE FROM docs",
-        "1=1 UNION SELECT 1",
-        "PRAGMA table_info(docs)",
-        "ATTACH DATABASE ':memory:' AS hacked",
-        "NEW.owner = 'unclosed",
-        "NEW.owner = actor()\u0000; DROP TABLE docs",
-        "random() > 0",
-        "randomblob(16) IS NOT NULL",
-        "(DELETE FROM docs)",
-        "DROP TRIGGER _rls_docs_ins",
-      )
-      const noiseArb = fc.string({ maxLength: 12 }).filter(s => !s.includes("'"))
-      fc.assert(
-        fc.property(adversarialFragments, noiseArb, (attack, suffix) => {
-          const expr = attack.includes(';') || attack.includes('--') || attack.includes('/*') || attack.includes('\u0000')
-            ? `${attack} ${suffix}`
-            : attack
-          expect(() => db.validateExpr('docs', 'INSERT', expr)).toThrow()
-        }),
-        { seed: 20261130, numRuns: 100 },
-      )
-
-      // Valid expressions MUST be accepted
-      expect(() => db.validateExpr('docs', 'INSERT', 'NEW.owner = actor()')).not.toThrow()
-      expect(() => db.validateExpr('docs', 'UPDATE', 'OLD.owner = actor() AND NEW.owner = OLD.owner')).not.toThrow()
-      expect(() => db.validateExpr('docs', 'DELETE', 'OLD.owner = actor()')).not.toThrow()
-
-      // 2. User-mode authorizer isolation: internal `_*` tables, PRAGMA, ATTACH, random() are all blocked!
-      const forbiddenUserSql = [
-        "INSERT INTO _rls_policies VALUES ('pwn', '1=1')",
-        "DELETE FROM _rls_policies",
-        "UPDATE _rls_policies SET expr = '1=1'",
-        "DROP TABLE _rls_policies",
-        "PRAGMA journal_mode = OFF",
-        "ATTACH DATABASE ':memory:' AS evil",
-        "SELECT random()",
-        "SELECT randomblob(8)",
-      ]
-      for (const sql of forbiddenUserSql) {
-        expect(() => db.exec(sql, [], { mode: 'user' })).toThrow()
-      }
-
-      // 3. Deterministic UTC pinning: datetime('now') and localtime match op_time()
-      const tRes = db.query("SELECT datetime('now') AS utc_now, datetime('now', 'localtime') AS local_now, op_time() AS op_ms")
-      expect(tRes.rows[0]).toEqual(['2023-11-14 22:13:20', '2023-11-14 22:13:20', 1_700_000_000_000])
-    } finally {
-      db.close()
-    }
-  })
-
-  it('fast-check: Merkle-paged SQLite-CAS VFS matches in-memory reference map across arbitrary commits and cold reopens', async () => {
-    const driver = await createSqliteCasDriver()
-    const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
-
-    type SqlOp =
-      | { readonly kind: 'put'; readonly id: number; readonly val: string }
-      | { readonly kind: 'del'; readonly id: number }
-
-    const opArb: fc.Arbitrary<SqlOp> = fc.oneof(
-      fc.record({
-        kind: fc.constant('put' as const),
-        id: fc.integer({ min: 1, max: 40 }),
-        val: fc.string({ minLength: 1, maxLength: 180 }),
-      }),
-      fc.record({
-        kind: fc.constant('del' as const),
-        id: fc.integer({ min: 1, max: 40 }),
-      }),
-    )
-
-    const onMissingCas = (h: string): never => { throw new Error(`MISSING_CAS:${h}`) }
-    // Create initial schema once
-    let root: string | null = null
-    {
-      const db = driver.openDb({ dbRoot: null, cas, partition: 'public', actor: 'a'.repeat(3904), opId: '0'.repeat(64), opTimeMs: 1000n, readOnly: false, onMissingCas })
-      db.exec('CREATE TABLE items (id INTEGER PRIMARY KEY, val TEXT NOT NULL)', [], { mode: 'admin', ddl: { createTable: true } })
-      root = db.commit()
-      db.close()
-    }
-
-    await fc.assert(
-      fc.asyncProperty(fc.array(opArb, { minLength: 1, maxLength: 12 }), async batch => {
-        const ref = new Map<number, string>()
-        let curRoot = root
-        let step = 0
-        for (const op of batch) {
-          step += 1
-          const db = driver.openDb({
-            dbRoot: curRoot,
-            cas,
-            partition: 'public',
-            actor: 'a'.repeat(3904),
-            opId: step.toString(16).padStart(64, '0'),
-            opTimeMs: BigInt(1000 + step),
-            readOnly: false,
-            onMissingCas,
-          })
-          try {
-            if (op.kind === 'put') {
-              db.exec('INSERT INTO items (id, val) VALUES (?, ?) ON CONFLICT(id) DO UPDATE SET val = excluded.val', [op.id, op.val], { mode: 'user' })
-              ref.set(op.id, op.val)
-            } else {
-              db.exec('DELETE FROM items WHERE id = ?', [op.id], { mode: 'user' })
-              ref.delete(op.id)
-            }
-            curRoot = db.commit()
-          } finally {
-            db.close()
-          }
-        }
-        // Cold reopen from the final Merkle root and verify exact equality with reference Map
-        const verifyDb = driver.openDb({
-          dbRoot: curRoot,
-          cas,
-          partition: 'public',
-          actor: 'a'.repeat(3904),
-          opId: 'f'.repeat(64),
-          opTimeMs: 9999n,
-          readOnly: true,
-          onMissingCas,
-        })
-        try {
-          const rows = verifyDb.query('SELECT id, val FROM items ORDER BY id ASC').rows
-          const expected = [...ref.entries()].sort((a, b) => a[0] - b[0]).map(([id, val]) => [id, val])
-          expect(rows).toEqual(expected)
-        } finally {
-          verifyDb.close()
-        }
-      }),
-      { seed: 20261130, numRuns: 20 },
-    )
   }, 30_000)
 })

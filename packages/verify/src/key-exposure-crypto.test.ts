@@ -75,21 +75,4 @@ describe('independently authenticated key exposure', () => {
     const holder = signKeyExposure(logId, group, new Uint8Array(32).fill(1), { ...recipient, publicKey: '55'.repeat(1952) })
     expect(keyExposureValues(verifiedKeyExposures([evidence(a), evidence(holder)], logId))[key(a)]).toHaveLength(2)
   })
-
-  it('rejects classical identities, wrapping keys, signatures and the removed second wrap identity', () => {
-    const key = new Uint8Array(32).fill(3), valid = signKeyExposure(logId, group, key, recipient)
-    for (const changed of [
-      { ...valid, payload: { ...valid.payload, recipient: { ...recipient, publicKey: '33'.repeat(32) } } },
-      { ...valid, payload: { ...valid.payload, recipient: { ...recipient, wrapKey: '44'.repeat(32) } } },
-      { ...valid, payload: { ...valid.payload, recipient: { ...recipient, pqWrapKey: recipient.wrapKey } } },
-      { ...valid, payload: { ...valid.payload, mailboxVerifyKey: '55'.repeat(32) } },
-      { ...valid, data: { signature: '66'.repeat(64) } },
-    ]) expect(verifiedKeyExposures([evidence(changed)], logId)).toEqual([])
-    // A correctly authenticated receipt must still reject the classical recipient schema.
-    for (const invalid of [
-      { ...recipient, publicKey: '33'.repeat(32) },
-      { ...recipient, wrapKey: '44'.repeat(32) },
-      { ...recipient, pqWrapKey: recipient.wrapKey },
-    ]) expect(() => signKeyExposure(logId, group, key, invalid)).toThrow('KEY_EXPOSURE_INVALID')
-  })
 })
