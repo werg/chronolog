@@ -99,6 +99,7 @@ const CALLS: Readonly<Record<string, Readonly<Record<string, string>>>> = {
     pipe: 'i', dup2: 'ii', posix_spawn: 'iiiiiii', waitpid: 'iii', mmap: 'iiiiiIi', munmap: 'ii', mprotect: 'iii', msync: 'iii',
     sock_open: 'iii', sock_bind: 'iii', sock_listen: 'ii', sock_accept: 'ii', sock_connect: 'iii', sock_poll: 'iii',
     fd_stat: 'ii', path_stat: 'iiiii', tty_get: 'ii', tty_set: 'iii', sig_next: 'i', proc_ids: 'i',
+    fork: 'ii', path_chmod: 'iiii', fd_chmod: 'ii',
   },
 }
 /** The calls only one of the hosts has. */
@@ -141,6 +142,16 @@ export function assertCallsOffered(calls: Pick<DeclaredCalls, 'imports' | 'holds
     const fits = params.length === expected.length && params.every((t, i) => t === (expected[i] === 'I' ? I64 : I32)) &&
       (name === 'proc_exit' ? results.length === 0 : results.length === 1 && results[0] === I32)
     if (!fits) throw new WasmModuleRejectedError(`import_type:${module}.${name}`)
+  }
+}
+
+/** Whether a program starts with a floating-point number: a host passes nothing, a NaN whose bits the engine chooses. */
+export function startsWithFloat(program: Uint8Array): boolean {
+  try {
+    return declaredCalls(program, '_start').start?.params.some(t => t === F32 || t === F64) === true
+  } catch (error) {
+    if (error instanceof WasmModuleRejectedError) return false
+    throw error
   }
 }
 

@@ -4,7 +4,8 @@ import { canonicalJson, type JsonValue } from '@chronolog/protocol'
 import { casRef, parseCasRef, putBlobDag, putDerivationNode, ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
 import type { MigrationProgramSpec } from './release-track.js'
 import type { BindRegister } from './datalog-authority.js'
-import type { ModulePrograms } from './log-programs.js'
+import type { LogProgram, ModulePrograms } from './log-programs.js'
+import { BATCH_INTERPRETER_REF } from './program-registry.js'
 
 export interface LocalMigrationDerivation {
   readonly drvRef: string
@@ -131,8 +132,12 @@ async function runStep(programs: ModulePrograms, engine: DomainFoldEngine, step:
   return after
 }
 
+/** Whether a batch program runs or ran under `binding`. */
+export const runsBatch = (binding: BindRegister): boolean => binding.interpreterRef === BATCH_INTERPRETER_REF || binding.earlier !== undefined
+
 /** Whether `engine` doesn't run `binding`'s program where it was bound. */
 export function needsTrackedBindingSync(engine: DomainFoldEngine, binding: BindRegister): boolean {
+  if (runsBatch(binding)) return (engine.followed.get(binding.topics[0]!)?.revision ?? -1) < binding.revision
   return !engine.hasProgram(binding.programHash) || binding.topics.some(t => engine.getBinding(t) !== binding.programHash)
 }
 
@@ -147,7 +152,13 @@ export async function syncTrackedBinding(
   binding: BindRegister,
   programs: ModulePrograms,
   exact: Pick<ReadonlySet<string>, 'has'>,
+  program: (binding: BindRegister) => Promise<LogProgram> = b => programs.prepare(b),
 ): Promise<void> {
+  if (!runsBatch(binding)) { await syncModule(engine, binding, programs, exact); return }
+  await (await import('./topic-tree-adopt.js')).followBindings(engine, binding, { program, module: b => syncModule(engine, b, programs, exact) })
+}
+
+async function syncModule(engine: DomainFoldEngine, binding: BindRegister, programs: ModulePrograms, exact: Pick<ReadonlySet<string>, 'has'>): Promise<void> {
   const steps = binding.migrations ?? []
   for (const name of binding.topics) {
     const held = engine.getBinding(name)

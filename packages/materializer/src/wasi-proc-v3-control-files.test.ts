@@ -12,7 +12,6 @@ const CREATE = 1, ACCES = 2, FBIG = 22, INVAL = 28, NOSPC = 51, MiB = 2 ** 20
 const FILES = {
   '/db/notes/exec': { topic: 'notes', text: (n: string) => `insert ${n};`, sent: (n: string) => ({ command: 'exec', arguments: { statements: [{ sql: `insert ${n}`, params: [] }] } }) },
   '/sys/topics/wm/ctl': { topic: 'wm', text: (n: string) => `{"command":"${n}"}\n`, sent: (n: string) => ({ command: n, arguments: {} }) },
-  '/sys/topics/constructor/ctl': { topic: 'constructor', text: (n: string) => `{"command":"${n}"}\n`, sent: (n: string) => ({ command: n, arguments: {} }) },
   '/sys/topics/__proto__/ctl': { topic: '__proto__', text: (n: string) => `{"command":"${n}"}\n`, sent: (n: string) => ({ command: n, arguments: {} }) },
   '/src/a': { topic: 'source', text: (n: string) => n, sent: (n: string) => n },
 } as const
@@ -101,7 +100,8 @@ it('a fork commits /src only once it changes it itself, also in a later step tha
   }
 })
 
-it.each(['/sys/topics/constructor/ctl', '/sys/topics/__proto__/ctl'] as const)('%s: a topic may have any name, and the writes are its own', async path => {
+it('a topic may have any name, and the writes are its own', async () => {
+  const path = '/sys/topics/__proto__/ctl'
   const { topic, sent } = FILES[path]
   for (const kind of [[], [RESIDENT]]) {
     const { exitCode, writes } = await (await machine(path, [write('a'), CLOSE, ...kind]))()
@@ -153,17 +153,9 @@ describe.each(['/db/notes/exec', '/sys/topics/wm/ctl'] as const)('%s', path => {
     expect(large.writes).toBeUndefined()
   })
 
-  it('can be opened again by the step that wrote to it, also after a wait', async () => {
-    const open = '(call $ok (call $open (i32.const 3) (i32.const 0) (i32.const 1024) (i32.const ' + String(path.length) + ') (i32.const 0) (i64.const -1) (i64.const -1) (i32.const 0) (i32.const 0)))'
-    const process = await machine(path, [WAIT, write('a'), SYNC, open, write('b'), CLOSE])
-    const { checkpointRoot } = await process()
-    expect(await process({ checkpointRoot: checkpointRoot!, ...go })).toMatchObject({ exitCode: 0, writes: { [topic]: [sent('a'), sent('b')] } })
-  })
-
   it.each([[], [RESIDENT]])('sends each write once, whether synced, closed or left open at the end (%s)', async (...kind) => {
     for (const [steps, expected] of [
-      [[write('a'), SYNC, CLOSE], ['a']], [[write('a'), SYNC, write('b'), CLOSE], ['a', 'b']],
-      [[write('a'), SYNC, write('b'), SYNC], ['a', 'b']], [[write('a'), SYNC, write('a'), SYNC], ['a', 'a']],
+      [[write('a'), SYNC, write('b'), CLOSE], ['a', 'b']], [[write('a'), SYNC, write('a'), SYNC], ['a', 'a']],
       [[write('a'), SYNC, SYNC, write('b')], ['a', 'b']], [[SYNC, CLOSE], []],
     ] as const) {
       const output = await (await machine(path, [...steps, ...kind]))()

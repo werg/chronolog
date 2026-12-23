@@ -48,9 +48,8 @@ class Log {
   }
 }
 
-async function journal(store: MemoryBytesStore, start: { create?: true; fromLog?: true } = {}): Promise<ProtocolStepJournal> {
-  const who = { store, logId: LOG, signer: key.publicKeyHex }
-  return ProtocolStepJournal.open({ ...who, owner: 'test', expectedFence: await ProtocolStepJournal.fenceOf(who) ?? 0, ...start })
+async function journal(store: MemoryBytesStore, start: { create?: true | 'lost'; fromLog?: true } = {}): Promise<ProtocolStepJournal> {
+  return ProtocolStepJournal.open({ store, logId: LOG, signer: key.publicKeyHex, owner: 'test', ...start })
 }
 async function copied(from: MemoryBytesStore): Promise<MemoryBytesStore> {
   const to = new MemoryBytesStore()

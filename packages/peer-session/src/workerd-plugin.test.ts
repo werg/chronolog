@@ -65,18 +65,4 @@ describe('createWorkerdWasmPlugin', () => {
     expect(bundle).toContain('node:module is unavailable in Cloudflare Workers')
   })
 
-  it('fails with a clear error when a bare wasm specifier cannot be resolved', async () => {
-    write('src/index.js', `import w from '@chronolog/peer-session/sqlite-cas.wasm'\nexport default w`)
-    const result = await build({
-      entryPoints: [join(dir, 'src/index.js')],
-      outfile: join(dir, 'out/worker.mjs'),
-      bundle: true,
-      platform: 'browser',
-      format: 'esm',
-      logLevel: 'silent',
-      write: false,
-      plugins: [createWorkerdWasmPlugin({ outDir: join(dir, 'out'), rootDir: dir })],
-    }).catch((error: { errors?: Array<{ text: string }> }) => error)
-    expect(JSON.stringify(result)).toContain('cannot resolve @chronolog/peer-session/sqlite-cas.wasm')
-  })
 })

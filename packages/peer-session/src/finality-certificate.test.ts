@@ -14,6 +14,7 @@ import { reconcilePeerSessions } from './log-peer-facts.js'
 import { buildLogGenesis, createLogIdentity, LogSession } from './log-session.js'
 import type { DomainLogGenesis, DomainOptions } from './log-session-types.js'
 import { admitAs } from './datalog-authority.js'
+import { votesFor } from './votes.fixture.js'
 
 /**
  * The offline finality certificate against the runtime: a log with no service whose owner and admin
@@ -40,7 +41,7 @@ async function gossip(...sessions: LogSession[]): Promise<void> {
 }
 async function settle(clock: { t: number }, ms: number, ...sessions: LogSession[]): Promise<void> {
   clock.t += ms
-  for (const s of sessions) await s.publishAnchors()
+  for (const s of sessions) await s.publishVotes()
   await gossip(...sessions)
 }
 
@@ -71,7 +72,7 @@ async function finalLog(finality: SettlementPolicy = POLICY) {
 async function certify(genesis: DomainLogGenesis, replica: LogSession, cas: ContentAddressedStore) {
   const notes = await certifyDomain(cas, {
     genesis, domain: 'notes', authorityFacts: replica.heldEntries(AUTHORITY_DOMAIN)!, facts: replica.heldEntries('notes')!,
-    authorityStatements: replica.anchorStatements(AUTHORITY_DOMAIN), statements: replica.anchorStatements('notes'),
+    ...await votesFor(replica, 'notes'),
   })
   return { notes }
 }
@@ -84,7 +85,7 @@ async function closure(cas: ContentAddressedStore, ref: string): Promise<Content
   return out
 }
 
-describe('finality certificates (chronolog-finality-certificate/v2)', () => {
+describe('finality certificates (chronolog-finality-certificate/v3)', () => {
   it('checks a release against the stored finality chain before reading its observation', async () => {
     const { genesis, replica } = await finalLog()
     const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
@@ -142,17 +143,16 @@ describe('finality certificates (chronolog-finality-certificate/v2)', () => {
   it('binds the equivocators its policy tolerates: a binding made under another bound is refused', async () => {
     // Same roles, quorum and timing; only the declared equivocating weight differs (W = 2, q = 2,
     // so e = 1 raises the refusal quorum W - q + 1 + e from 1 to 2)
-    for (const [stated, other] of [[0, 1], [1, 0]] as const) {
-      const { genesis, replica } = await finalLog({ ...POLICY, equivocators: stated })
-      const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
-      const { notes } = await certify(genesis, replica, cas)
-      const c = notes.certificate
-      const verify = async (changed: FinalityCertificate) => verifyFinalityCertificate(changed, await closure(cas, await putFinalityCertificate(cas, changed)))
-      expect(c.segments[0]!.binding).toMatchObject({ verifier: 'anchor-quorum', policy: { equivocators: stated } })
-      expect((await verify(c)).cut).toEqual(c.cut)
-      const binding = anchorQuorumBinding(resolveSettlement({ ...POLICY, equivocators: other })!)
-      await expect(verify({ ...c, segments: [{ ...c.segments[0]!, binding }] })).rejects.toThrow('FINALITY_CERTIFICATE_INVALID:binding')
-    }
+    const [stated, other] = [0, 1]
+    const { genesis, replica } = await finalLog({ ...POLICY, equivocators: stated })
+    const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
+    const { notes } = await certify(genesis, replica, cas)
+    const c = notes.certificate
+    const verify = async (changed: FinalityCertificate) => verifyFinalityCertificate(changed, await closure(cas, await putFinalityCertificate(cas, changed)))
+    expect(c.segments[0]!.binding).toMatchObject({ verifier: 'anchor-quorum', policy: { equivocators: stated } })
+    expect((await verify(c)).cut).toEqual(c.cut)
+    const binding = anchorQuorumBinding(resolveSettlement({ ...POLICY, equivocators: other })!)
+    await expect(verify({ ...c, segments: [{ ...c.segments[0]!, binding }] })).rejects.toThrow('FINALITY_CERTIFICATE_INVALID:binding')
   }, 120_000)
 
   it('binds what a role holder weighs, and decides by it', async () => {

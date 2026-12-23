@@ -455,7 +455,7 @@ impl Outcome {
 pub struct ModuleIdentity {
     /// Blob DAG root of the executed module bytes.
     pub module: [u8; 32],
-    /// SHA-256 of the metered bytes; `None` when the rewriter rejected the module.
+    /// SHA-256 of the metered bytes; `None` when no engine ran it: it was refused, or its segments do not fit.
     pub metered: Option<[u8; 32]>,
 }
 
@@ -486,7 +486,19 @@ fn writes_json(writes: &[(String, Vec<Json>)]) -> Json {
 }
 
 /// The runtime's output JSON for this run (stable form).
-pub fn output_json(r: &RunResult) -> String {
+/// `fitsWasiProcV3Output`: an output past it is recorded in part by reference, or refused.
+fn fits(output: &Json, text: &str) -> bool {
+    text.len() <= 65_536 && output.within(&mut 8192, 32)
+}
+
+/// The output the runtime records inline, or `None` when it does not fit.
+pub fn output_json(r: &RunResult) -> Option<String> {
+    let output = output_value(r);
+    let text = output.canonical_string();
+    fits(&output, &text).then_some(text)
+}
+
+fn output_value(r: &RunResult) -> Json {
     match &r.outcome {
         Outcome::Exit(code) => {
             let mut fields = alloc::vec![
@@ -500,9 +512,9 @@ pub fn output_json(r: &RunResult) -> String {
             fields.push(("commands", Json::Array(r.commands.clone())));
             fields.push(("writes", writes_json(&r.writes)));
             fields.push(("usage", usage(r.wasm_ops)));
-            obj(fields).canonical_string()
+            obj(fields)
         }
-        other => obj(alloc::vec![("rejected", Json::Str(alloc::format!("wasi:{}", other.name())))]).canonical_string(),
+        other => obj(alloc::vec![("rejected", Json::Str(alloc::format!("wasi:{}", other.name())))]),
     }
 }
 
@@ -553,8 +565,8 @@ impl Invocation {
     }
 }
 
-/// Build the journal bytes. Both guests and the TypeScript statement builder must agree on them.
-pub fn journal(inv: &Header, id: &ModuleIdentity, r: &RunResult) -> Vec<u8> {
+/// Build the journal bytes of a run with the recorded `output` (`output_json`). Both guests and the TypeScript statement builder must agree on them.
+pub fn journal(inv: &Header, id: &ModuleIdentity, r: &RunResult, output: &str) -> Vec<u8> {
     let mut j = String::with_capacity(720);
     j.push_str("{\"format\":\"");
     j.push_str(JOURNAL_FORMAT);
@@ -577,7 +589,7 @@ pub fn journal(inv: &Header, id: &ModuleIdentity, r: &RunResult) -> Vec<u8> {
         ("input", inv.input),
         ("reads", digest("chronolog-wasi-reads/v1", Some(&inv.salt), &r.reads.canonical_string())),
         ("postState", digest("chronolog-wasi-post-state/v1", None, &post_state_json(r))),
-        ("outputs", digest("chronolog-wasi-outputs/v1", None, &output_json(r))),
+        ("outputs", digest("chronolog-wasi-outputs/v1", None, output)),
     ] {
         j.push_str(&alloc::format!(",\"{key}\":\"{}\"", hex(&value)));
     }

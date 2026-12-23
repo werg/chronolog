@@ -1,6 +1,7 @@
 import { equalBytes } from '@chronolog/canonical'
 import { domainLabel } from './domain-records.js'
-import type { AnchorStatement } from './log-anchors.js'
+import { isReadRefused } from './datalog-authority.js'
+import type { LogStanding } from './authority-standing.js'
 import type { StoredLogEntry } from './log-session-types.js'
 import type { LogEntry } from '@chronolog/kernel'
 import { signerKeys, type EntryLogs, type KeyOf, type TakenEntries } from './entry-log.js'
@@ -28,7 +29,7 @@ export interface LogSessionSyncAccess {
   ingestEntries(domain: string, entries: readonly StoredLogEntry[], keys?: readonly WholeKey[]): Promise<TakenEntries>
   submitEntries(domain: string, items: readonly GivenEntry[], content?: PutContentRequest): Promise<readonly SubmitEntryResult[]>
   pullDomain(domain: string): Promise<number>
-  publishAnchors(): Promise<readonly AnchorStatement[]>
+  publishVotes(): Promise<readonly unknown[]>
   /** Read the service's certificates not read yet since the session opened. */
   pullCertificates(): Promise<void>
   /** Settle what is due in the `settled-sequence` domains this device sequences. */
@@ -37,8 +38,6 @@ export interface LogSessionSyncAccess {
   pushCertificates(): Promise<void>
   /** Give the service this device's own votes it has not got yet. */
   sendVotes(): Promise<void>
-  /** Statements signed here the service has not taken yet. */
-  readonly pendingAnchors: AnchorStatement[]
   readonly logId: LogSession['logId']
   readonly host: LogSession['host']
   readonly domainSpecs: Map<string, DomainRecord>
@@ -70,7 +69,8 @@ export interface LogSessionSyncAccess {
   noteHostHolds(hashes: readonly string[]): void
   clearHostHolds(): void
   obtainGroupKey(group: string, epoch: number): Promise<Uint8Array | null>
-  pullAuthority(): Promise<number>
+  refreshAuthority(): Promise<boolean>
+  readonly outside: LogStanding | null
   readonly authorityView: LogAuthorityView | null
   authorityAllowsMe(action: string): boolean
   rewrappedTotal: number
@@ -205,9 +205,9 @@ export async function publishOutbox(session: LogSessionSyncAccess, checkedAt: nu
               // (the push runs before this sync's authority pull)
               if (!authorityRefreshed) {
                 authorityRefreshed = true
-                await session.pullAuthority()
+                await session.refreshAuthority()
               }
-              if (session.authorityView !== null && !session.authorityAllowsMe('write')) {
+              if (session.outside?.removed === true || session.authorityView !== null && !session.authorityAllowsMe('write')) {
                 for (const item of list) refuse(domain, item, 'MEMBER_REMOVED_NO_KEY', `No key for epoch ${epoch}`)
               } else {
                 for (const item of list) rejected.push({ factId: item.factId, code: 'AWAITING_GROUP_KEY', reason: `${domainLabel(spec)}@${epoch}` })
@@ -263,11 +263,11 @@ export async function syncWithHostOnce(session: LogSessionSyncAccess, published:
     const { pushedCount, rewrappedCount } = published
     const rejected = [...published.rejected]
     if (afterBoot) {
-      await pushAnchors(session)
+      await giveFinality(session)
       await session.store?.flush()
       return {pulledCount:0, pushedCount, rewrappedCount, rejected}
     }
-    await session.pullAuthority()
+    if (!await session.refreshAuthority()) return { pulledCount: 0, pushedCount, rewrappedCount, rejected }
     let pulledCount = 0
     // A key-group domain is a read of the log's readers: a device the authority names no reader
     // (a visitor, a device still joining) would only be refused it, on every sync.
@@ -275,29 +275,23 @@ export async function syncWithHostOnce(session: LogSessionSyncAccess, published:
     const readable = [...session.domainSpecs].filter(([, spec]) => reader || domainLabel(spec) === 'public').map(([domain]) => domain)
     await Promise.all(readable.map(async domain => {
       try { const added = await session.pullDomain(domain); pulledCount += added } catch (err) {
-        if (!errorMessage(err).startsWith('PULL_UNAUTHORIZED')) throw err
+        if (!isReadRefused(err)) throw err
         rejected.push({ factId: `domain:${domain}`, code: 'PULL_UNAUTHORIZED', reason: errorMessage(err) })
       }
     }))
-    await pushAnchors(session)
+    await giveFinality(session)
     await session.store?.flush()
     return { pulledCount, pushedCount, rewrappedCount, rejected }
 }
 
-/** Sign what this device owes as a signer and hand the service every statement it has not taken (it only stores and relays them). */
-async function pushAnchors(session: LogSessionSyncAccess): Promise<void> {
-  await session.publishAnchors()
+/** Give the votes and batches this device owes, and hand the service all it has not taken (it only stores and relays them). */
+async function giveFinality(session: LogSessionSyncAccess): Promise<void> {
+  await session.publishVotes()
   if (session.host && session.online) await session.pullCertificates()
   await session.publishBatches()
   await session.pushCertificates()
-  await session.sendVotes()
-  const pending = session.pendingAnchors.splice(0)
-  if (pending.length === 0 || !session.host) return
-  try {
-    for (let at = 0; at < pending.length; at += 64) await session.host.putAnchors(session.logId, pending.slice(at, at + 64))
-  } catch (err) {
-    session.pendingAnchors.unshift(...pending)
-    if ((err as { status?: unknown } | null)?.status === 429) return
-    throw err
+  try { await session.sendVotes() } catch (err) {
+    // They stay unsent, and go with the next sync
+    if ((err as { status?: unknown } | null)?.status !== 429) throw err
   }
 }

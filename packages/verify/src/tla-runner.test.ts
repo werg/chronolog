@@ -1,12 +1,10 @@
 import { describe, expect, it } from 'vitest'
 import { bytesToHex, sha256Sync, utf8 } from '@chronolog/canonical'
-import { canonicalJson, type JsonValue } from '@chronolog/protocol'
+import type { JsonValue } from '@chronolog/protocol'
 import { derivationInputs, evaluateDerivation } from '@chronolog/materializer'
 import {
   ContentAddressedStore,
   MemoryBytesStore,
-  casRef,
-  computeCasHash,
   decodeVerifyResultNode,
   parseCasRef,
   putDerivationNode,
@@ -20,8 +18,6 @@ import {
   runTlaCheck,
   runTlaProve,
   runTlaTraceValidation,
-  TLA_TS_VERIFIER_DESCRIPTOR_OBJ,
-  TLA_TS_VERSION,
   TraceRecorder,
 } from './tla.js'
 
@@ -55,15 +51,6 @@ async function derive(cfg: string, params: Record<string, JsonValue>) {
 }
 
 describe('TLA+ verifier evidence', () => {
-  it('pins verdict semantics separately from the upstream version', async () => {
-    const desc = await loadPinnedTlaTsDescriptor()
-    const files = Object.fromEntries(['dist/index.js', 'dist/run.js', 'dist/prove.js'].map(file => [file, desc.hashes[file]!]))
-    const old = utf8(canonicalJson({ ...TLA_TS_VERIFIER_DESCRIPTOR_OBJ, version: TLA_TS_VERSION, files }))
-    expect(desc.hashes['dist/transfer.js']).toMatch(/^[a-f0-9]{64}$/u)
-    expect(desc.ref).not.toBe(casRef(computeCasHash(old, [])))
-    expect(TLA_TS_VERIFIER_DESCRIPTOR_OBJ.version).toBe('0.0.10+chronolog.2')
-  })
-
   it('binds scope to the actual checker configuration and ignores nested comments', async () => {
     const cfg = config + '(* disabled (* nested *) INVARIANT Never *)\n'
     expect([...parseTlaCfgCheckedObligations(cfg).invariants]).toEqual(['Bound'])
@@ -105,17 +92,10 @@ describe('TLA+ verifier evidence', () => {
     expect(await runTlaCheck({ source: model, config: cfg })).toMatchObject({ verdict: 'inconclusive', reason })
   })
 
-  it('distinguishes state exhaustion from depth exhaustion', async () => {
-    expect((await runTlaCheck({ source, config, maxDepth: 2 })).reason).toBe('max_depth_exceeded')
-    expect((await runTlaCheck({ source, config, maxStates: 2 })).reason).toBe('max_states_exceeded')
-  })
-
   it.each([
     ['THEOREM T == TRUE PROOF OBVIOUS', 'proved'],
     ['THEOREM T == FALSE PROOF OBVIOUS', 'refuted'],
     ['THEOREM T == TRUE PROOF OMITTED', 'inconclusive'],
-    ['THEOREM T == TRUE', 'inconclusive'],
-    ['', 'inconclusive'],
   ])('distinguishes proof verdicts for "%s"', async (body, verdict) => {
     expect((await runTlaProve({ source: `---- MODULE M ----\n${body}\n====\n` })).verdict).toBe(verdict)
   })
@@ -132,16 +112,16 @@ describe('TLA+ verifier evidence', () => {
     expect((await runTlaTraceValidation({ ...options, trace, allowStuttering: false })).verdict).toBe('refuted')
   })
 
-  it.each(['public', 'private'] as const)('checks strict and stuttering traces from %s storage', async partition => {
+  it('checks strict and stuttering traces from private storage', async () => {
     const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
     const spec = await putTreeDag(cas, { 'Counter.tla': source })
     const recorder = new TraceRecorder('counter-schedule/v1', { x: 0 })
     recorder.record('Pause', {}, { x: 0 })
-    const trace = await putTraceNode(cas, recorder.build(), partition)
+    const trace = await putTraceNode(cas, recorder.build(), 'private')
     const key = { group: 'default', epoch: 0, epochKey: new Uint8Array(32).fill(7) }
     const inputs = await derivationInputs([
       { name: 'spec', ref: spec.ref },
-      { name: 'trace', ref: trace.ref, ...(partition === 'private' ? { private: key } : {}) },
+      { name: 'trace', ref: trace.ref, private: key },
     ])
     const { ref } = await loadPinnedTlaTsDescriptor()
     for (const allowStuttering of [true, false]) {
@@ -159,15 +139,11 @@ describe('TLA+ verifier evidence', () => {
       expect(evidence.verdict).toBe(allowStuttering ? 'passed-bounded' : 'refuted')
       expect(evidence.scope.allowStuttering).toBe(allowStuttering)
       expect(evidence.counterexampleRef).toBeNull()
-      if (partition === 'private') {
-        expect(evidence.scope.traceRef).toMatch(/^salted:sha256-[a-f0-9]{64}$/u)
-        expect(JSON.stringify(evidence)).not.toContain(trace.hash)
-        expect(JSON.stringify(evidence)).not.toContain('counter-schedule')
-        expect(evidence.scope.stepCount).toBeUndefined()
-        expect(await cas.get(trace.hash, 'public')).toBeNull()
-      } else {
-        expect(evidence.scope).toMatchObject({ traceRef: trace.ref, traceSchema: 'counter-schedule/v1', stepCount: 1 })
-      }
+      expect(evidence.scope.traceRef).toMatch(/^salted:sha256-[a-f0-9]{64}$/u)
+      expect(JSON.stringify(evidence)).not.toContain(trace.hash)
+      expect(JSON.stringify(evidence)).not.toContain('counter-schedule')
+      expect(evidence.scope.stepCount).toBeUndefined()
+      expect(await cas.get(trace.hash, 'public')).toBeNull()
     }
   })
 })

@@ -153,7 +153,8 @@ export interface BatchNeeds {
   readonly kind: 'needs'
   readonly nodes: readonly NodeNeed[]
   readonly signatures: readonly BatchSignature[]
-  readonly judges: readonly { readonly module: string; readonly message: Uint8Array }[]
+  /** `fact`: the one that asks, by its number in the call. */
+  readonly judges: readonly { readonly fact: number; readonly module: string; readonly message: Uint8Array }[]
 }
 /** The root of topic number `topic`, or null if nothing is in it any more. */
 export interface NewRoot { readonly topic: number; readonly root: Uint8Array | null }
@@ -380,7 +381,7 @@ function body(r: Reader): BatchAnswer {
           return { topic: n.whole('topic'), digest, link, wrong: n.has('wrong') }
         }, { max: MAX_BATCH_NEEDS, optional: true }),
         signatures: r.maps('signatures', signatureOf, { optional: true }),
-        judges: r.maps('judges', j => ({ module: j.hex('module'), message: j.bytes('message') }), { optional: true }),
+        judges: r.maps('judges', j => ({ fact: j.whole('fact'), module: j.hex('module'), message: j.bytes('message') }), { optional: true }),
       }
       if (needs.nodes.length + needs.signatures.length + needs.judges.length === 0) throw new BatchMessageError('it needs nothing')
       return needs

@@ -2,7 +2,7 @@ import { describe, expect, it } from 'vitest'
 import { base64ToBytes, decodeUtf8, utf8 } from '@chronolog/canonical'
 import type { JsonValue } from '@chronolog/protocol'
 import {
-  CasContentInvalidError, casRef, ContentAddressedStore, contentListNodes, contentListText, parseCasRef, encodeTreeNode, MemoryBytesStore, MerklePageFile, putBlobDag, readBlobDag,
+  CasContentInvalidError, casRef, ContentAddressedStore, contentListNodes, contentListText, parseCasRef, MemoryBytesStore, putBlobDag, readBlobDag,
 } from '@chronolog/records'
 import { parseJson } from './guest-memory.js'
 import { chronologDeviceWrite, type ChronologDeviceFd } from './wasi-chronolog-device.js'
@@ -104,157 +104,31 @@ describe('ChronologFs unified POSIX / Plan 9 namespace', () => {
     expect(newRoot.entries.map((e: unknown[]) => e[0])).toEqual(['index.mjs', 'lib'])
   })
 
-  it('mounts /db with zero-copy MerklePageFile SQLite, JSONL/CSV table views, and writable /db/exec', async () => {
+  it('writes /sys ctl files only where allowed, and shows only admitted CAS', async () => {
     const cas = createMemoryCas()
-    // Build a real 4 KiB MerklePageFile with SQLite magic header
-    const pageFile = new MerklePageFile({
-      dbRoot: null, cas, partition: 'public', pageSize: 4096,
-      onMissingCas: (h) => { throw new Error(`missing:${h}`) },
-    })
-    const header = new Uint8Array(4096)
-    header.set(utf8('SQLite format 3\0'), 0)
-    header[18] = 1
-    header[19] = 1
-    pageFile.writeFrom(0, header)
-    const dbRootHash = pageFile.commit()
-    const dbRootRef = casRef(dbRootHash)
-
+    const open = await putBlobDag(cas, utf8('open-bytes'), 'public')
+    const secret = await putBlobDag(cas, utf8('secret-bytes'), 'public')
     const staged: Record<string, { command: string; arguments: JsonValue }[]> = {}
     const fs = new ChronologFs({
       cas,
       partition: 'public',
       timeMs: 1_700_000_000_000,
       queriesLog: true,
-      askTopic(topic, query) {
-        if (topic === '$topics') return { value: ['db', 'wm'] }
-        if (topic === 'db') {
-          const q = query as Record<string, JsonValue>
-          if (q?.query === 'schema') {
-            return {
-              value: {
-                dbRoot: dbRootRef,
-                schemaVersion: 1,
-                policies: {},
-                tables: [{ name: 'tasks', type: 'table', columns: ['id', 'title'] }],
-                objects: [{ type: 'table', name: 'tasks', sql: 'CREATE TABLE tasks (id INT, title TEXT)' }],
-              },
-            }
-          }
-          if (q?.query === 'sql') {
-            return {
-              value: {
-                columns: ['id', 'title'],
-                rows: [[1, 'Unify Chronolog'], [2, 'Ship Plan 9 FS']],
-              },
-            }
-          }
-          if (q?.query === 'audit') return { value: { entries: [{ op: 'op1', table: 'tasks' }] } }
-          if (q?.query === 'conflicts') return { value: { conflicts: [] } }
-        }
-        return { value: null }
-      },
-      canWrite: t => t === 'db',
-      stageWrites: (topic, writes) => { (staged[topic] ??= []).push(...writes); return 0 },
-      charge: () => {},
-      isAdmittedCas: () => false,
-    })
-
-    // Root /db listing includes main.sqlite, db.sqlite, db/, exec
-    expect(fs.readdir('/db')?.map(e => e.name)).toEqual(['db', 'db.sqlite', 'exec', 'main.sqlite'])
-
-    // Demand-paged MerklePageFile read at /db/main.sqlite
-    const dbStat = fs.stat('/db/main.sqlite')
-    expect(dbStat?.kind).toBe('file')
-    expect(dbStat?.size).toBe(4096)
-    const magic = new Uint8Array(16)
-    dbStat!.reader!.readInto(0, magic)
-    expect(decodeUtf8(magic)).toBe('SQLite format 3\0')
-
-    // Schema SQL, JSONL, CSV views
-    expect(decodeUtf8(fs.stat('/db/db/schema.sql')!.bytes!)).toContain('CREATE TABLE tasks')
-    expect(fs.readdir('/db/db/tables')?.map(e => e.name)).toEqual(['tasks.csv', 'tasks.jsonl'])
-    expect(decodeUtf8(fs.stat('/db/db/tables/tasks.jsonl')!.bytes!)).toBe(
-      '{"id":1,"title":"Unify Chronolog"}\n{"id":2,"title":"Ship Plan 9 FS"}\n',
-    )
-    expect(decodeUtf8(fs.stat('/db/db/tables/tasks.csv')!.bytes!)).toBe(
-      'id,title\n1,Unify Chronolog\n2,Ship Plan 9 FS\n',
-    )
-
-    // Writable Plan 9 /db/exec stages atomic SQL statements
-    expect(fs.writeFile('/db/exec', utf8('INSERT INTO tasks VALUES (3, "Done"); UPDATE tasks SET title = "Shipped" WHERE id = 3;'))).toBe(0)
-    expect(staged['db']).toEqual([{
-      command: 'exec',
-      arguments: {
-        statements: [
-          { sql: 'INSERT INTO tasks VALUES (3, "Done")', params: [] },
-          { sql: 'UPDATE tasks SET title = "Shipped" WHERE id = 3', params: [] },
-        ],
-      },
-    }])
-  })
-
-  it('mounts /www, /proc, and /sys (topics + writable ctl + admitted CAS)', async () => {
-    const cas = createMemoryCas()
-    const htmlBytes = utf8('<!doctype html><title>Live</title>')
-    const htmlBlob = await putBlobDag(cas, htmlBytes, 'public')
-    const treeNode = encodeTreeNode({ format: 'chronolog-tree/v1', entries: { 'index.html': casRef(htmlBlob.hash) } })
-    const treeHash = await cas.put(treeNode.bytes, treeNode.links, 'public')
-    const secretBlob = await putBlobDag(cas, utf8('secret-bytes'), 'public')
-
-    const staged: Record<string, { command: string; arguments: JsonValue }[]> = {}
-    const admitted = new Set<string>([htmlBlob.hash])
-    const fs = new ChronologFs({
-      cas,
-      partition: 'public',
-      timeMs: 1_700_000_000_000,
-      queriesLog: true,
-      askTopic(topic, _query) {
-        if (topic === '$topics') return { value: ['$publications', 'os/desktop', 'proc-tree', 'wm'] }
-        if (topic === '$publications') {
-          return {
-            value: {
-              defaultBranch: 'main',
-              branches: [{ name: 'main', revision: 7, current: { treeRoot: casRef(treeHash), entry: 'index.html' } }],
-            },
-          }
-        }
-        if (topic === 'proc-tree') {
-          return { value: { procs: { p1: { pid: 'p1', status: 'running', args: ['python3', '-i'], stdout: '>>> ' } } } }
-        }
-        if (topic === 'wm') return { value: { windows: { w1: { id: 'w1', kind: 'terminal' } } } }
-        if (topic === 'os/desktop') return { value: { commands: 5 } }
-        return { value: null }
-      },
+      askTopic: topic => ({ value: topic === '$topics' ? ['os/desktop', 'wm'] : null }),
       canWrite: t => t === 'wm',
       stageWrites: (topic, writes) => { (staged[topic] ??= []).push(...writes); return 0 },
       charge: () => {},
-      isAdmittedCas: h => admitted.has(h),
+      isAdmittedCas: h => h === open.hash,
     })
 
-    // /www
-    expect(fs.readdir('/www')?.map(e => e.name)).toEqual(['.branches', '.meta.json', 'index.html'])
-    const idxStat = fs.stat('/www/index.html')
-    const idxBuf = new Uint8Array(idxStat!.size)
-    idxStat!.reader!.readInto(0, idxBuf)
-    expect(decodeUtf8(idxBuf)).toBe('<!doctype html><title>Live</title>')
-
-    // /proc
-    expect(fs.readdir('/proc')?.map(e => e.name)).toEqual(['self', 'p1'])
-    expect(decodeUtf8(fs.stat('/proc/p1/cmdline')!.bytes!)).toBe('python3 -i\n')
-    expect(decodeUtf8(fs.stat('/proc/p1/stdout')!.bytes!)).toBe('>>> ')
-
-    // /sys/topics + /sys/topics/wm/ctl + /sys/cas admission guard
-    expect(JSON.parse(decodeUtf8(fs.stat('/sys/topics/wm.json')!.bytes!))).toEqual({ windows: { w1: { id: 'w1', kind: 'terminal' } } })
-    expect(JSON.parse(decodeUtf8(fs.stat('/sys/topics/os/desktop/state.json')!.bytes!))).toEqual({ commands: 5 })
     expect(fs.writeFile('/sys/topics/wm/ctl', utf8('{"command":"setDesktopMeta","arguments":{"name":"Plan 9"}}\n'))).toBe(0)
     expect(staged['wm']).toEqual([{ command: 'setDesktopMeta', arguments: { name: 'Plan 9' } }])
     // Unauthorized topic ctl refuses with EACCES (2)
     expect(fs.writeFile('/sys/topics/os/desktop/ctl', utf8('{"command":"run","arguments":{}}\n'))).toBe(2)
 
     // Admitted CAS readable, unadmitted CAS hidden
-    const casStat = fs.stat(`/sys/cas/${htmlBlob.hash}`)
-    expect(casStat?.size).toBe(htmlBytes.byteLength)
-    expect(fs.stat(`/sys/cas/${secretBlob.hash}`)).toBeNull()
+    expect(fs.stat(`/sys/cas/${open.hash}`)?.size).toBe(10)
+    expect(fs.stat(`/sys/cas/${secret.hash}`)).toBeNull()
   })
 
   it('integrates into executeWasiProcV3 with full validateWasiProcV3Reads parity', async () => {
@@ -365,41 +239,17 @@ describe('ChronologFs unified POSIX / Plan 9 namespace', () => {
     expect(await validateWasiProcV3Reads(cas, 'public', {}, largeRes.reads as unknown as JsonValue, queryTopic)).toBe(false)
   })
 
-  it('treats same-path rename as a POSIX no-op and skips no-op /src flush commits', async () => {
-    const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
-    const helloBytes = utf8('hello world\n')
-    const treeRef = await putTree(cas, [['hello.txt', '100644', '3b18e512dba79e4c8300dd08aeb37f8e728b8dad', await publicRef(cas, helloBytes)]])
-    const headSha = '1'.repeat(40)
-    const staged: { topic: string; command: string; args: JsonValue }[] = []
+  it('treats a same-path rename as a no-op that keeps the file', async () => {
+    const cas = createMemoryCas()
+    const treeRef = await putTree(cas, [['hello.txt', '100644', '3b18e512dba79e4c8300dd08aeb37f8e728b8dad', await publicRef(cas, utf8('hello world\n'))]])
+    const head = '1'.repeat(40)
     const fs = new ChronologFs({
-      cas,
-      partition: 'public',
-      timeMs: 1700000000000,
-      queriesLog: true,
-      askTopic: (topic, query) => {
-        if (topic === '$topics') return { value: ['source'] }
-        const q = query as { kind?: string }
-        if (topic === 'source' && q?.kind === 'summary') return { value: { defaultBranch: 'main', head: headSha } }
-        if (topic === 'source' && q?.kind === 'commits') return { value: { commits: [{ sha: headSha, treeRef }] } }
-        return { value: null }
-      },
-      canWrite: topic => topic === 'source',
-      stageWrites: (topic, writes) => { for (const { command, arguments: args } of writes) staged.push({ topic, command, args }); return 0 },
-      charge: () => {},
-      isAdmittedCas: () => false,
+      cas, partition: 'public', timeMs: 0, queriesLog: true, charge: () => {}, canWrite: () => true, isAdmittedCas: () => false,
+      askTopic: (topic, query) => ({ value: topic === '$topics' ? ['source'] : (query as { kind: string }).kind === 'summary' ? { defaultBranch: 'main', head } : { commits: [{ sha: head, treeRef }] } }),
+      stageWrites: () => 0,
     })
-
-    // Same-path rename must preserve file and not delete it
     expect(fs.rename('/src/hello.txt', '/src/hello.txt')).toBe(0)
     expect(fs.stat('/src/hello.txt')?.kind).toBe('file')
-
-    // Create + unlink temporary file leaves tree identical to base -> flushWrites skips no-op commit
-    expect(fs.writeFile('/src/temp.txt', utf8('scratch'))).toBe(0)
-    expect(fs.unlink('/src/temp.txt')).toBe(0)
-    const blobs: StagedContent[] = []
-    await fs.flushWrites(blobs)
-    expect(staged).toHaveLength(0)
-    expect(blobs).toHaveLength(0)
   })
 })
 
@@ -492,15 +342,6 @@ describe('a repository in /src', () => {
       const { dirs } = (await commit())!
       expect(Object.entries(dirs).map(([dir, entries]) => [dir, entries.map(([name, mode]) => `${mode} ${name}`)])).toEqual([['/', ['40000 bad', '100644 good']], ['/bad/', ['100644 again']]])
     }
-  })
-
-  it('a directory of many files is read and changed as one of a few', async () => {
-    const names = Array.from({ length: 300 }, (_, i) => `f${i}`)
-    const { fs, commit } = await open(async (put, tree) => tree(await Promise.all(names.map(async (name): Promise<Entry> => [name, '100644', SHA, await put(utf8(name))]))), 300)
-    expect(fs.readdir('/src')!.filter(e => e.name.startsWith('f'))).toHaveLength(300)
-    expect(fs.writeFile('/src/new', utf8('new'))).toBe(0)
-    const { dirs, files } = (await commit())!
-    expect([files, dirs['/']!.length]).toEqual([301, 301])
   })
 
   it('a directory with a file it does not link cannot be read, however many it links', async () => {

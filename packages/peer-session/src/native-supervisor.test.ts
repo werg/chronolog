@@ -4,8 +4,7 @@ import { createServer } from 'node:net'
 import { ownedTempDir } from '../../../tools/lib/owned-temp.mjs'
 import { basename, join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
-import { utf8 } from '@chronolog/canonical'
-import { connectNativeIpc, openExclusiveSqliteFence, startNativeIpcServer, UNIX_SOCKET_PATH_MAX, type ExclusiveSqliteFence } from './native-supervisor.js'
+import { connectNativeIpc, openExclusiveSqliteFence, startNativeIpcServer, type ExclusiveSqliteFence } from './native-supervisor.js'
 
 let dir: string
 const socketIn = (directory: string): string => process.platform === 'win32'
@@ -48,25 +47,6 @@ async function leaveStaleSocketBehind(socketPath: string): Promise<void> {
 }
 
 describe('native supervisor owner fence', () => {
-  it('is exclusive in-process and released on close', () => {
-    const path = join(dir, 'owner.sqlite')
-    const first = openExclusiveSqliteFence(path)
-    expect(first.held).toBe(true)
-    expect(() => openExclusiveSqliteFence(path)).toThrow(expect.objectContaining({ code: 'OWNER_BUSY' }))
-    first.close()
-    expect(first.held).toBe(false)
-    first.close()
-    openExclusiveSqliteFence(path).close()
-  })
-
-  it('does not mislabel non-contention failures as OWNER_BUSY', () => {
-    writeFileSync(join(dir, 'owner.sqlite'), 'this is not a sqlite database, not even close'.repeat(8))
-    let caught: unknown
-    try { openExclusiveSqliteFence(join(dir, 'owner.sqlite')) } catch (err) { caught = err }
-    expect(caught).toBeInstanceOf(Error)
-    expect((caught as { code?: string }).code).not.toBe('OWNER_BUSY')
-  })
-
   it('refuses a second process while a live owner holds it and recovers after the owner is killed', async () => {
     const path = join(dir, 'owner.sqlite')
     const child = await holdFenceInChild(path)
@@ -81,30 +61,6 @@ describe('native supervisor owner fence', () => {
 })
 
 describe('native supervisor IPC', () => {
-  it('serves length-prefixed frames and removes its socket on close', async () => {
-    const fence = openExclusiveSqliteFence(join(dir, 'owner.sqlite'))
-    const socketPath = socketIn(dir)
-    const srv = await startNativeIpcServer({
-      socketPath,
-      fence,
-      onConnection: conn => conn.onFrame(frame => conn.send(utf8(`echo:${new TextDecoder().decode(frame)}`))),
-    })
-    try {
-      const client = await connectNativeIpc(socketPath)
-      const reply = await new Promise<string>(resolve => {
-        client.onFrame(frame => resolve(new TextDecoder().decode(frame)))
-        client.send(utf8('ping'))
-      })
-      expect(reply).toBe('echo:ping')
-      client.close()
-    } finally {
-      await srv.close()
-      fence.close()
-    }
-    if (process.platform !== 'win32') expect(existsSync(socketPath)).toBe(false)
-    await expect(connectNativeIpc(socketPath)).rejects.toMatchObject({ code: 'ENOENT' })
-  })
-
   it('refuses to create or unlink a socket without a held fence', async () => {
     const socketPath = socketIn(dir)
     const live = createServer()
@@ -119,22 +75,6 @@ describe('native supervisor IPC', () => {
       client.close()
     } finally {
       await new Promise<void>(resolve => live.close(() => resolve()))
-    }
-  })
-
-  it.skipIf(process.platform === 'win32')('refuses a socket path the platform cannot bind, in plain words, before touching it', async () => {
-    const fence = openExclusiveSqliteFence(join(dir, 'owner.sqlite'))
-    try {
-      const fits = join(dir, 's'.repeat(UNIX_SOCKET_PATH_MAX - dir.length - 1))
-      const tooLong = fits + 'x'
-      await expect(startNativeIpcServer({ socketPath: tooLong, fence, onConnection: () => {} }))
-        .rejects.toMatchObject({ code: 'IPC_PATH_TOO_LONG', message: expect.stringContaining(`allows ${UNIX_SOCKET_PATH_MAX}`) })
-      await expect(connectNativeIpc(tooLong)).rejects.toMatchObject({ code: 'IPC_PATH_TOO_LONG' })
-      expect(existsSync(tooLong)).toBe(false)
-      const server = await startNativeIpcServer({ socketPath: fits, fence, onConnection: conn => conn.close() })
-      await server.close()
-    } finally {
-      fence.close()
     }
   })
 

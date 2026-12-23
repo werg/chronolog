@@ -5,7 +5,11 @@ import { DatabaseSync } from 'node:sqlite'
 import { encodeStateNode } from '@chronolog/materializer'
 import { computeCasHash, encodeCasNode, MemoryBytesStore, type BytesStore } from '@chronolog/records'
 import { createLog, createLogIdentity, generateEpochKey, groupEpoch, sealGroupLockbox, type LogPrincipalIdentity } from './log-session.js'
-import { createSqlLogStorage, LOG_STORAGE_SCHEMA_SQL, openLogServiceHost, publishCheckpointClaim, signHostRequest, type LogServiceHost } from './log-service.js'
+import { offerSaid, saidBy } from './checkpoint-state-fixture.js'
+import { NO_LOG_ROWS } from './log-rows.js'
+import { baseOf } from './log-session-checkpoint-format.js'
+import type { LogCheckpoint } from './log-session-types.js'
+import { createSqlLogStorage, LOG_STORAGE_SCHEMA_SQL, openLogServiceHost, signHostRequest, type LogServiceHost } from './log-service.js'
 import { clearObjectStoreCaches, ObjectLog, type ObjectStorageBucket } from './object-bytes-store.js'
 import { LogApplicationSession } from './log-application.js'
 import { LogStoreKeys } from './log-session-storage.js'
@@ -49,13 +53,13 @@ const part = (content: readonly Node[], below: readonly Node[] = []): Node => {
 async function setup(store: BytesStore, logs = 1) {
   const clock = { ms: Date.UTC(2026, 0, 1) }
   const owner = createLogIdentity(), identity = createLogIdentity()
-  const open = (): LogServiceHost => openLogServiceHost({ identity, store, now: () => clock.ms, autoAnchor: false })
+  const open = (): LogServiceHost => openLogServiceHost({ identity, store, now: () => clock.ms, autoVote: false })
   const host = open()
   const genesis: DomainLogGenesis[] = []
   for (let i = 0; i < logs; i++) genesis.push(await createLog(host, { creator: owner, domains: [{ domain: 'app', isDefaultDomain: true, topics: ['book'] }] }))
   const ids = genesis.map(g => g.logId)
   const put = (nodes: readonly Node[], roots: readonly Node[], logId = ids[0]!, signer: LogPrincipalIdentity = owner) =>
-    signHostRequest({ action: 'put_content', logId, signer, issuedAtMs: clock.ms, body: { nodes, roots: roots.map(r => r.hash) } })
+    signHostRequest({ to: host.address, action: 'put_content', logId, signer, issuedAtMs: clock.ms, body: { nodes, roots: roots.map(r => r.hash) } })
   const naming = (roots: readonly Node[], logId = ids[0]!, signer: LogPrincipalIdentity = owner): AuthoredEntry => {
     clock.ms++
     return written(signer, { logId, domain: 'app', at: clock.ms, commands: [{ topic: 'book', command: 'add', input: { n: serial++ } }], content: roots.map(r => r.hash) })
@@ -78,6 +82,12 @@ async function setup(store: BytesStore, logs = 1) {
   }
   const stored = (nodes: readonly Node[]) => Promise.all(nodes.map(async n => (await store.get(`cas/pub/${n.hash}`)) !== null))
   return { clock, owner, identity, genesis, host, open, ids, put, naming, write, withdraw, served, stored }
+}
+
+/** The owner's word for a state, whatever is in it. */
+async function offer(t: Awaited<ReturnType<typeof setup>>, logId: string, stateRoot: string, hash: string, bundle?: LogCheckpoint['bundle']) {
+  const base = baseOf(logId, 'app', { stateRoot, cut: { throughMs: t.clock.ms, authorityMs: t.clock.ms } }, { log: NO_LOG_ROWS, before: [], state: { root: stateRoot, hash, level: 0, near: 0 } })
+  return offerSaid(t.host, base, { ...await saidBy(t.owner, base), ...(bundle !== undefined ? { bundle } : {}) }, t.owner, t.clock.ms)
 }
 
 describe.each(Object.keys(STORES))('content goes with the entries that name it (%s)', kind => {
@@ -144,7 +154,7 @@ describe.each(Object.keys(STORES))('content goes with the entries that name it (
     await t.withdraw([inA], a)
     expect(await t.served(nodes, a)).toEqual([false, false])
     expect(await t.served(nodes, b)).toEqual([true, true])
-    const drop = (logId: string) => t.host.deleteLog(signHostRequest({ action: 'delete_log', logId, signer: t.owner, issuedAtMs: t.clock.ms, body: {} }))
+    const drop = (logId: string) => t.host.deleteLog(signHostRequest({ to: t.host.address, action: 'delete_log', logId, signer: t.owner, issuedAtMs: t.clock.ms, body: {} }))
     expect(await drop(a)).toEqual({ deletedLogId: a, deletedNodes: 0, sharedNodes: 0 })
     expect(await t.served(nodes, b)).toEqual([true, true])
     expect(await drop(b)).toEqual({ deletedLogId: b, deletedNodes: 2, sharedNodes: 0 })
@@ -159,8 +169,7 @@ describe.each(Object.keys(STORES))('content goes with the entries that name it (
       // Each in a part of its own, and one part beside them that names nothing
       const parts = [...content.map(one => part([one])), part([])], top = part([], parts)
       await t.host.putContent(t.put([bundle, ...parts, top], [bundle, top]))
-      await publishCheckpointClaim(t.host, logId, { domain: 'app', throughMs: t.clock.ms, stateRoot: bundle.hash, signer: t.owner,
-        bundle: { refs: [bundle.hash], roots: [bundle.hash] }, state: top.hash })
+      await offer(t, logId, bundle.hash, top.hash, { refs: [bundle.hash], roots: [bundle.hash] })
       return [top, ...parts]
     }
     const [first, current, next, last, picture, kept] = [node(), node(), node(), node(), node(), node()] as const
@@ -174,7 +183,7 @@ describe.each(Object.keys(STORES))('content goes with the entries that name it (
     // The state of the current one names the picture, and nobody starts from it any more: what leads there goes, and the rest waits for the next
     expect(await t.served([first, current, picture, kept])).toEqual([false, true, false, true])
     expect(await t.served(state)).toEqual([false, false, true, true])
-    await expect(publishCheckpointClaim(t.host, logId, { domain: 'app', throughMs: t.clock.ms, stateRoot: next.hash, signer: t.owner, state: state[0]!.hash })).rejects.toThrow('CHECKPOINT_STATE_UNKNOWN')
+    await expect(offer(t, logId, next.hash, state[0]!.hash)).rejects.toThrow('CHECKPOINT_STATE_UNKNOWN')
     await publish(next, [kept])
     await publish(last, [kept])
     expect(await t.served([current, next, last, kept])).toEqual([false, true, true, true])
@@ -286,6 +295,7 @@ describe.each(Object.keys(STORES))('content goes with the entries that name it (
     const group = 'a'.repeat(64), key = generateEpochKey(), clock = t.clock
     const { logId } = await createLog(t.host, { creator: t.owner, domains: [
       { domain: 'app', isDefaultDomain: true, topics: ['book'] }, { domain: 'inner', privacy: { content: { group } }, topics: ['note'] }] })
+    const epochs = async (host: LogServiceHost) => (await host.standing(logId, signHostRequest({ to: host.address, action: 'standing', logId, body: {}, issuedAtMs: clock.ms, signer: t.owner }))).epochs
     const starts = (epochKey: Uint8Array, author = t.owner): AuthoredEntry => {
       clock.ms++
       return createAuthorityEntry({ logId, author, authorTimeMs: clock.ms, assertions: [{ relation: 'group_epoch', ...groupEpoch(group, epochKey) }] })
@@ -311,7 +321,7 @@ describe.each(Object.keys(STORES))('content goes with the entries that name it (
       const content = t.put([file], [file], logId)
       expect(await t.host.submitTogether(logId, { entries: entries.toSpliced(at, 0, bad), content })).toMatchObject({ ok: false, index: at, refusal: { code: 'UNAUTHORIZED' } })
       expect(await rows()).toEqual(before)
-      expect((await t.host.getGroupEpochInfo(logId, group)).currentEpoch).toBe(0)
+      expect(await epochs(t.host)).toEqual({})
     }
     // Sealed ahead of its key: refused, since each is judged after the ones before it
     expect(await t.host.submitTogether(logId, { entries: [entries[1]!, entries[0]!] })).toMatchObject({ ok: false, index: 0 })
@@ -321,9 +331,9 @@ describe.each(Object.keys(STORES))('content goes with the entries that name it (
     const after = await rows()
     expect(await t.host.submitTogether(logId, { entries })).toEqual(done)
     expect(await rows()).toEqual(after)
-    for (const domain of ['app', 'inner']) expect((await t.open().getEntriesByCopies(logId, domain, [], domain === 'app' ? undefined : {
-      reader: signHostRequest({ action: 'pull', logId, signer: t.owner, issuedAtMs: clock.ms, body: { domain } }) }))).toBeDefined()
-    expect(await t.open().getGroupEpochInfo(logId, group)).toMatchObject({ currentEpoch: 1 })
+    for (const domain of ['app', 'inner']) expect((await t.open().entriesNamed(logId, domain, [], domain === 'app' ? undefined : {
+      reader: signHostRequest({ to: t.host.address, action: 'read', logId, signer: t.owner, issuedAtMs: clock.ms, body: null }) }))).toBeDefined()
+    expect(await epochs(t.open())).toMatchObject({ [group]: { currentEpoch: 1 } })
   })
 })
 
@@ -344,7 +354,7 @@ describe('two processes on one bucket', () => {
     let tries = 0
     const request = (bucket: ObjectStorageBucket, call: keyof typeof calls) => new ObjectLog(bucket, 'p').transact(snapshot => {
       if (call === loses) tries++
-      return calls[call](openLogServiceHost({ identity: t.identity, store: snapshot.store, now: () => t.clock.ms, autoAnchor: false }))
+      return calls[call](openLogServiceHost({ identity: t.identity, store: snapshot.store, now: () => t.clock.ms, autoVote: false }))
     })
     // The other's whole request comes between what the loser read and its commit
     const slow = memory.process(), put = slow.put.bind(slow)
@@ -358,7 +368,7 @@ describe('two processes on one bucket', () => {
     }
     expect(await request(slow, loses)).toMatchObject({ ok: true })
     expect([met, tries]).toEqual([true, 2])
-    const fresh = openLogServiceHost({ identity: t.identity, store: new ObjectLog(memory.process(), 'p').store, now: () => t.clock.ms, autoAnchor: false })
+    const fresh = openLogServiceHost({ identity: t.identity, store: new ObjectLog(memory.process(), 'p').store, now: () => t.clock.ms, autoVote: false })
     const { nodes: got, absent } = await fresh.getContent(logId, nodes.map(n => n.hash))
     expect(absent).toEqual([])
     expect(got.map(n => n.hash).sort()).toEqual(nodes.map(n => n.hash).sort())
@@ -377,8 +387,7 @@ it('a withdrawal takes no content of entries whose bodies the history let go', a
     t.clock.ms++
     const bundle = node(), parts = content.map(one => part([one])), top = part([], parts)
     await t.host.putContent(t.put([bundle, ...parts, top], [bundle, top]))
-    await publishCheckpointClaim(t.host, logId, { domain: 'app', throughMs: t.clock.ms, stateRoot: bundle.hash, signer: t.owner,
-      bundle: { refs: [bundle.hash], roots: [bundle.hash] }, state: top.hash })
+    await offer(t, logId, bundle.hash, top.hash, { refs: [bundle.hash], roots: [bundle.hash] })
   }
   await authority({ relation: 'history_retention', retention: { keep: 'auto', minEntries: MIN_ENTRIES, minAgeMs: DAY_MS } })
   const [mine, theirs] = [node(), node()] as const

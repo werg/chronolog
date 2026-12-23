@@ -48,7 +48,8 @@ const wasiExtParams = new Map<string, number>([
   ['munmap', 2], ['mprotect', 3], ['msync', 3], ['sock_open', 3], ['sock_bind', 3],
   ['sock_listen', 2], ['sock_accept', 2], ['sock_connect', 3], ['sock_poll', 3],
   ['fd_stat', 2], ['path_stat', 5],
-  ['tty_get', 2], ['tty_set', 3], ['sig_next', 1], ['proc_ids', 1],
+  ['tty_get', 2], ['tty_set', 3], ['sig_next', 1], ['proc_ids', 1], ['fork', 2],
+  ['path_chmod', 4], ['fd_chmod', 2],
 ])
 export const PROC_IMPORT_MODULE = 'chronolog_proc'
 export const ALLOWED_PROC_IMPORTS = new Set([
@@ -111,6 +112,15 @@ export class WasmModuleRejectedError extends Error {
 //   ops and start functions are rejected. Programs with exceptions are first lowered to plain Wasm
 //   (wasm-exception-lowering.ts). Default imports are limited to `chronolog.{sha256,cas_put,cas_get}`.
 // ---------------------------------------------------------------------------------------------
+
+/**
+ * The Wasm features admission accepts, by Binaryen's names: what a compiler here may use for a
+ * program it builds (`compileWasmFork`). With more, its optimizer writes instructions that no run
+ * admits (a 16 byte `memory.fill` as a `v128.store`).
+ */
+export const ADMITTED_WASM_FEATURES = [
+  'MutableGlobals', 'SignExt', 'NontrappingFPToInt', 'BulkMemory', 'BulkMemoryOpt', 'ReferenceTypes', 'CallIndirectOverlong', 'Multivalue',
+] as const
 
 /** 128 to the power of each LEB128 byte's place */
 const LEB_SCALE = [1, 2 ** 7, 2 ** 14, 2 ** 21, 2 ** 28]
@@ -315,11 +325,14 @@ function chargeSequence(fuelGlobal: number, cost: number, poll: NativeWasmPollHo
   ]
 }
 
-/** The memory an instruction names: any but the first only where a module may have several (`fixedMemories`). */
+/**
+ * The memory an instruction names, in a module that has several (`fixedMemories`). In any other the
+ * place holds one zero byte: an engine that runs one memory only knows no other form of it.
+ */
 function memoryIndex(r: WasmReader, policy: InstrumentationPolicy): number {
-  const index = r.u32()
-  if (index !== 0 && policy.fixedMemories !== true) throw new WasmModuleRejectedError('multi_memory')
-  return index
+  if (policy.fixedMemories === true) return r.u32()
+  if (r.byte() !== 0x00) throw new WasmModuleRejectedError('multi_memory')
+  return 0
 }
 
 /** Stack-neutral dynamic charge for bulk memory ops (the i32 length is on top of the stack). */
@@ -377,7 +390,10 @@ export function skipImmediates(r: WasmReader, op: number, policy: Instrumentatio
   }
   if (op >= 0x28 && op <= 0x3e) {
     const align = r.u32()
-    if ((align & 0x40) !== 0) memoryIndex(r, policy)
+    if ((align & 0x40) !== 0) {
+      if (policy.fixedMemories !== true) throw new WasmModuleRejectedError('multi_memory')
+      r.u32()
+    }
     r.u32()
     return -1
   }
@@ -703,8 +719,9 @@ function shiftExports(body: Uint8Array, globalIndex: (index: number) => number):
 function rewriteWasm(bytes: Uint8Array, options: InstrumentWasmOptions, policy: InstrumentationPolicy): NativeInstrumentedWasm
 function rewriteWasm(bytes: Uint8Array, options: InstrumentWasmOptions, policy: InstrumentationPolicy, validateOutput: true): void
 function rewriteWasm(
-  bytes: Uint8Array, options: InstrumentWasmOptions, policy: InstrumentationPolicy, validateOutput = false,
+  bytes: Uint8Array, options: InstrumentWasmOptions, allowed: InstrumentationPolicy, validateOutput = false,
 ): NativeInstrumentedWasm | void {
+  let policy = allowed
   const allowWasiImports = options.allowWasiImports === true
   const allowProcImports = options.allowProcImports === true
   const clampPages = options.memoryMaxBytes === undefined ? null : Math.floor(options.memoryMaxBytes / 65_536)
@@ -723,6 +740,7 @@ function rewriteWasm(
     }
     throw new WasmModuleRejectedError('invalid_module')
   }
+  if (policy.fixedMemories === true && !declaresSeveralMemories(bytes)) policy = { ...policy, fixedMemories: false }
   const sections: { readonly id: number; readonly body: Uint8Array }[] = []
   const top = new WasmReader(bytes)
   top.pos = 8

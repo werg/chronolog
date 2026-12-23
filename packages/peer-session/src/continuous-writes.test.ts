@@ -32,7 +32,7 @@ it('one key signs domains with different windows: each turns final while writes 
   for (let i = 0; i < 40; i++) {
     clock.t += 50
     await write(s, i % 2 === 0 ? 'a' : 'b', i)
-    await s.publishAnchors()
+    await s.publishVotes()
   }
   // Final to within the widest window: the authority's bounds them all
   for (const d of [AUTHORITY_DOMAIN, 'a', 'b']) expect([d, clock.t - s.finality(d).finalThroughMs! <= 1000 + 100]).toEqual([d, true])
@@ -56,10 +56,10 @@ it('says a statement is due only when it signs one then, and none once everythin
     await give(s, AUTHORITY_DOMAIN, facts)
     /** Go to the time it names, at the latest `until`; whether it named one. */
     const step = async (until: number) => {
-      const due = s.nextAnchorDueAt()
+      const due = s.nextVoteDueAt()
       if (due === null || due > until) return false
       clock.t = Math.max(clock.t, due)
-      expect([run, due, (await s.publishAnchors()).length > 0]).toEqual([run, due, true])
+      expect([run, due, (await s.publishVotes()).length > 0]).toEqual([run, due, true])
       return true
     }
     for (let i = 0; i < 15; i++) {
@@ -71,8 +71,8 @@ it('says a statement is due only when it signs one then, and none once everythin
     }
     let left = 0
     while (await step(Number.POSITIVE_INFINITY)) expect(left++).toBeLessThan(50)
-    expect(s.nextAnchorDueAt()).toBeNull()
-    expect(await s.publishAnchors()).toEqual([])
+    expect(s.nextVoteDueAt()).toBeNull()
+    expect(await s.publishVotes()).toEqual([])
     for (const d of ['a', 'b']) expect([run, d, s.unfinalFacts(d)]).toEqual([run, d, 0])
   }
 }, 120_000)
@@ -88,18 +88,17 @@ it('a signer replaced by a rotation is due once more, to close its part, and the
   await write(s, 'a', 1)
   await s.submitAuthority([{ relation: 'domain_finality', domain: 'a', verifier: { verifier: 'anchor-quorum', policy: policy(owner) } }])
   await reconcilePeerSessions(s, n)
-  expect(n.signsAnchors).toBe(true)
+  expect(n.nextVoteDueAt()).not.toBeNull()
   let signed = 0
-  for (let due = n.nextAnchorDueAt(); due !== null; due = n.nextAnchorDueAt()) {
+  for (let due = n.nextVoteDueAt(); due !== null; due = n.nextVoteDueAt()) {
     clock.t = Math.max(clock.t, due)
-    expect((await n.publishAnchors()).length).toBeGreaterThan(0)
+    expect((await n.publishVotes()).length).toBeGreaterThan(0)
     expect(signed++).toBeLessThan(5)
   }
   expect(signed).toBeGreaterThan(0)
-  expect(n.signsAnchors).toBe(false)
 })
 
-it('a guest\'s write past the limits is no statement to sign until its window has passed', async () => {
+it('a guest\'s write past the limits asks for no vote until its window has passed', async () => {
   const clock = { t: START }, owner = createLogIdentity()
   const { genesis, entries: facts } = buildLogGenesis({
     creator: owner, createdAtMs: clock.t, finality: notaryPolicy(owner.publicKeyHex, { slackMs: 400, intervalMs: 0 }), grants: [],
@@ -117,9 +116,9 @@ it('a guest\'s write past the limits is no statement to sign until its window ha
   const ids = [await write(guest, 'a', 1), await write(guest, 'a', 2)]
   await reconcilePeerSessions(s, guest)
   expect(ids.map(id => s.quotaRefused(id))).toEqual([false, true])
-  for (let due = s.nextAnchorDueAt(), n = 0; due !== null; due = s.nextAnchorDueAt()) {
+  for (let due = s.nextVoteDueAt(), n = 0; due !== null; due = s.nextVoteDueAt()) {
     clock.t = Math.max(clock.t, due)
-    expect((await s.publishAnchors()).length).toBeGreaterThan(0)
+    expect((await s.publishVotes()).length).toBeGreaterThan(0)
     expect(n++).toBeLessThan(5)
   }
   expect(ids.map(id => s.factStatus('a', id))).toEqual(['final', 'refused'])

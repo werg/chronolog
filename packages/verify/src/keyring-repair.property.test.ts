@@ -27,6 +27,7 @@ import {
   type GroupLockbox,
   type LogServiceApi,
 } from '@chronolog/peer-session'
+import { keptLockbox } from '@chronolog/peer-session/testing'
 
 const GROUP = 'e'.repeat(64)
 
@@ -96,7 +97,7 @@ describe('keyring enrollment repair (Layer 3)', () => {
       const boxes = async () => {
         const out = new Map<number, GroupLockbox>()
         for (let epoch = 1; epoch <= epochs(); epoch++) {
-          const lb = await host.fetchLockbox(genesis.logId, GROUP, epoch, pk)
+          const lb = await keptLockbox(host, genesis.logId, GROUP, epoch, pk, keyring)
           if (lb !== null) out.set(epoch, lb)
         }
         return out

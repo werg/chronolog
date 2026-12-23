@@ -13,13 +13,13 @@ following on page logs. The
 
 ## One semantic path
 
-Every component a recipient relies on is computed by a pinned program or a pinned proof profile,
+Every component a recipient relies on is computed by a pinned program,
 with no reserved host execution branch.
 
 | Component | Semantic source | Evidence used by a recipient |
 | --- | --- | --- |
 | Application command/query | Pinned interpreter and program under the source runtime | Independently authenticated replay of the exact source cut |
-| Narrow private computation | Qualified `signed-updates` or `records` sequence-proof profile | Pinned transparent STARK receipts with linked operation authentication |
+| One run of a WASI program | [Process proofs](WASI_PROCESS_PROOFS.md) | Pinned transparent STARK receipts |
 | Domain checkpoint | A fold state an owner or admin device signed a claim over | The trust the reader gives that signer, or independent replay of original facts |
 
 A Merkle path proves inclusion in a committed batch. It does not prove that the source accepted the
@@ -46,14 +46,12 @@ Bounded replay of a source cut, how its evidence is delivered and the limits on 
 
 ## Proof scope
 
-Qualified sequence proofs support authored-update attributes and the bounded records program.
-Authentication receipts link original signed operations to projection receipts; all assumptions must
-be resolved, the verifier and program must match, and coverage must satisfy the recipient's requirement.
-The system rejects development receipts, unresolved proofs and unsupported formats.
+A [process proof](WASI_PROCESS_PROOFS.md) shows what one run of a WASI program computed, to somebody
+who sees neither its input nor its source. Proofs of a page's own state, of QuickJS and of SQLite are
+not offered. What a page shows is checked by its path to a voted root, or by running its entries again.
 
-General QuickJS/SQLite state proofs are not supplied by the
-narrow sequence profiles. The [proof backend](../proofs/sequence/README.md) records the exact scope,
-proof-system assumptions and actual receipt evidence.
+Checking signatures inside a proof is what makes proofs of a page expensive. One ML-DSA-65 check is
+1.0 to 1.4 million cycles of the RISC-V machine, and a CPU proves one to two thousand cycles a second.
 
 ## Qualification
 

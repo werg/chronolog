@@ -95,15 +95,11 @@ export function pushHub(service: LogService): Watchers {
 }
 
 export interface HostOptions {
-  /** Answer `putAnchors` with this instead of storing (a notary or signer that never anchors). */
-  readonly putAnchors?: (...args: unknown[]) => unknown
-  /** Answer `anchorsAfter` with this (e.g. never any anchors). */
-  readonly anchorsAfter?: (...args: unknown[]) => unknown
   /** While `paused`, fact pulls are refused (whatever the member gets then came over a link). */
   readonly gate?: { paused: boolean }
 }
 
-const PULLS = new Set<string>(['pullAfter', 'getEntriesByCopies', 'reconcileUnsequenced', 'boot'])
+const PULLS = new Set<string>(['pullAfter', 'entriesNamed', 'reconcileUnsequenced', 'boot'])
 
 /** A service connection that counts every request with its wire bytes and each stream opened. */
 export function meteredHost(service: LogService, watchers: Watchers, m: Meter, options: HostOptions = {}): LogServiceApi {
@@ -114,11 +110,10 @@ export function meteredHost(service: LogService, watchers: Watchers, m: Meter, o
     }
     add(m.requests, name, 1)
     add(m.sent, name, wireBytes(args))
-    const override = name === 'putAnchors' ? options.putAnchors : name === 'anchorsAfter' ? options.anchorsAfter : undefined
     let held = false
     const timer = setTimeout(() => { held = true; m.held += 1; m.maxHeld = Math.max(m.maxHeld, m.held) }, HELD_AFTER_MS)
     try {
-      const result = override !== undefined ? await override(...args) : await (service[name as keyof LogService] as (...a: unknown[]) => unknown).apply(service, args)
+      const result = await (service[name as keyof LogService] as (...a: unknown[]) => unknown).apply(service, args)
       add(m.received, name, wireBytes({ result }))
       return result
     } finally {
@@ -162,7 +157,7 @@ export function meteredHost(service: LogService, watchers: Watchers, m: Meter, o
       m.sockets -= 1
     }
   }
-  return methods as unknown as LogServiceApi
+  return { ...methods, address: service.address } as unknown as LogServiceApi
 }
 
 export function meterTotals(meters: readonly Meter[]) {

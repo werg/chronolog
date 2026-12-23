@@ -4,7 +4,7 @@ version = "0.1.0"
 edition = "2021"
 publish = false
 license = "MIT"
-description = "Chronolog's one ML-DSA-65 implementation: RustCrypto ml-dsa (the version proofs/sequence pins) as a zero-import wasm32 module"
+description = "Chronolog's one ML-DSA-65 implementation: RustCrypto ml-dsa as a zero-import wasm32 module"
 
 [lib]
 crate-type = ["cdylib", "rlib"]

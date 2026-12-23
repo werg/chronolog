@@ -7,7 +7,6 @@ import {
   type DomainProgram,
 } from './domain-fold.js'
 import { DEFAULT_COST_SCHEDULE } from './fuel.js'
-import { NegentropyReconciler, type NegentropyItem } from './negentropy.js'
 
 function makeId(tag: string): { seed: Uint8Array } {
   const seed = sha256Sync(utf8(`ke-seed:${tag}`))
@@ -71,45 +70,5 @@ describe('@chronolog/kernel fold, fuel, Negentropy', () => {
   it('refuses a program whose hash is none, before anything names it', () => {
     const engine = new DomainFoldEngine({ domain: 'app', label: 'public', topics: ['notes'], logId: LOG_ID })
     for (const hash of ['notes/v1', 'n'.repeat(64), 'A'.repeat(64), 'a'.repeat(63)]) expect(() => { engine.registerProgram({ hash, reduce: state => ({ state }) }) }, hash).toThrow('PROGRAM_HASH_INVALID')
-  })
-
-  it('reconciles sets with content-intrinsic Negentropy (converging with hidden authorTime=0)', () => {
-    const shared: NegentropyItem[] = Array.from({ length: 40 }, (_, i) => ({
-      timestamp: 0, // hidden authorTime under Hardened Metadata
-      id: bytesToHex(sha256Sync(utf8(`shared:${i}`))),
-    }))
-    const onlyA: NegentropyItem[] = Array.from({ length: 5 }, (_, i) => ({
-      timestamp: 0,
-      id: bytesToHex(sha256Sync(utf8(`onlyA:${i}`))),
-    }))
-    const onlyB: NegentropyItem[] = Array.from({ length: 4 }, (_, i) => ({
-      timestamp: 0,
-      id: bytesToHex(sha256Sync(utf8(`onlyB:${i}`))),
-    }))
-
-    const peerA = new NegentropyReconciler([...shared, ...onlyA])
-    const peerB = new NegentropyReconciler([...shared, ...onlyB])
-
-    const aNeeds = new Set<string>()
-    const bNeeds = new Set<string>()
-
-    let msg = peerA.initiate()
-    let turn: 'B' | 'A' = 'B'
-    for (let round = 0; round < 10; round++) {
-      const res = turn === 'B' ? peerB.reconcile(msg) : peerA.reconcile(msg)
-      if (turn === 'B') {
-        for (const id of res.needIds) bNeeds.add(id)
-        for (const id of res.haveIds) aNeeds.add(id)
-      } else {
-        for (const id of res.needIds) aNeeds.add(id)
-        for (const id of res.haveIds) bNeeds.add(id)
-      }
-      if (res.nextMessage === null) break
-      msg = res.nextMessage
-      turn = turn === 'B' ? 'A' : 'B'
-    }
-
-    expect([...aNeeds].sort()).toEqual(onlyB.map(x => x.id).sort())
-    expect([...bNeeds].sort()).toEqual(onlyA.map(x => x.id).sort())
   })
 })

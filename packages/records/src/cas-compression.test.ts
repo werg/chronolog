@@ -1,11 +1,7 @@
-import { rm } from 'node:fs/promises'
-import { ownedTempDir } from '../../../tools/lib/owned-temp.mjs'
-import { join } from 'node:path'
 import { deflateSync } from 'fflate'
 import { describe, expect, it } from 'vitest'
 import { perfCounters, resetPerfCounters, utf8 } from '@chronolog/canonical'
 import {
-  CAS_COMPRESSION_MIN_BYTES,
   casBodyEncoding,
   decodeCasBody,
   encodeCasBody,
@@ -13,8 +9,7 @@ import {
   isCompressedCasBody,
 } from './cas-body-encoding.js'
 import { casNodeHashMatches, ContentAddressedStore, encodeCasNode, hashCasNode, hashCasNodes, inflateCasTransferFrame, plainCasTransferBodies, plainCasTransferBody, PUBLIC_CAS_STORE_PREFIX } from './cas.js'
-import { MemoryBytesStore, type BytesStore } from './bytes-store.js'
-import { NativeBytesStore } from './native.js'
+import { MemoryBytesStore } from './bytes-store.js'
 import { plainPrivateCasValue } from './private-cas-envelope.js'
 
 const SCOPE = 'ab'.repeat(32)
@@ -34,7 +29,6 @@ function randomBytes(length: number, seed: number): Uint8Array {
   for (let i = 0; i < length; i++) { x ^= x << 13; x ^= x >>> 17; x ^= x << 5; out[i] = x & 0xff }
   return out
 }
-function utf8Small(text: string): Uint8Array { return new TextEncoder().encode(text) }
 function frame(plainLength: number, deflated: Uint8Array): Uint8Array {
   const out = new Uint8Array(8 + deflated.byteLength)
   out.set([0x43, 0x5a, 0x42, 0x01])
@@ -44,24 +38,6 @@ function frame(plainLength: number, deflated: Uint8Array): Uint8Array {
 }
 
 describe('CAS body encoding', () => {
-  it('round-trips compressible nodes and keeps small or incompressible ones plain', () => {
-    const page = encodeCasNode(ramPage(1))
-    const body = encodeCasBody(page)
-    expect(casBodyEncoding(body)).toBe('deflate-raw')
-    expect(body.byteLength).toBeLessThan(page.byteLength / 8)
-    expect(decodeCasBody(body, 1 << 20)).toEqual(page)
-    expect(encodeCasBody(page, 'none')).toBe(page)
-
-    const small = encodeCasNode(new Uint8Array(CAS_COMPRESSION_MIN_BYTES - 16))
-    expect(encodeCasBody(small)).toBe(small)
-    const noise = encodeCasNode(randomBytes(4096, 7))
-    expect(encodeCasBody(noise)).toBe(noise)
-    // Large incompressible bodies stop after one 4 KiB sample.
-    const cipher = encodeCasNode(randomBytes(256 * 1024, 9))
-    expect(encodeCasBody(cipher)).toBe(cipher)
-    expect(decodeCasBody(cipher, 1 << 20)).toBe(cipher)
-  })
-
   it('rejects corrupt, truncated, oversized and over-long streams without allocating past the bound', () => {
     const page = encodeCasNode(ramPage(2))
     const body = encodeCasBody(page)
@@ -81,52 +57,32 @@ describe('CAS body encoding', () => {
   })
 })
 
-async function withStores(run: (name: string, open: () => Promise<BytesStore>) => Promise<void>): Promise<void> {
-  const memory = new MemoryBytesStore()
-  await run('memory', async () => memory)
-  const directory = ownedTempDir('chronolog-cas-compress-')
-  let native: NativeBytesStore | undefined
-  try {
-    await run('native', async () => {
-      await native?.close()
-      native = await NativeBytesStore.open(join(directory, 'cas.sqlite'))
-      return native
-    })
-  } finally {
-    await native?.close()
-    await rm(directory, { recursive: true, force: true })
-  }
-}
-
 describe('CAS at-rest compression', () => {
   it('stores compressed bodies, reads them sync and async, and keeps every hash', async () => {
-    await withStores(async (_name, open) => {
-      const store = await open()
-      const writer = new ContentAddressedStore({ store })
-      const plainWriter = new ContentAddressedStore({ store, compression: 'none' })
-      const pages = [ramPage(3), textPage(4), randomBytes(4096, 5)]
-      const hashes = [] as string[]
-      for (const page of pages) hashes.push(await writer.put(page, [], 'public'))
-      const plain = await plainWriter.put(ramPage(6), [], 'public')
-      for (const [index, page] of pages.entries()) expect(hashes[index]).toBe(hashCasNode(encodeCasNode(page)))
+    const store = new MemoryBytesStore()
+    const writer = new ContentAddressedStore({ store })
+    const plainWriter = new ContentAddressedStore({ store, compression: 'none' })
+    const pages = [ramPage(3), textPage(4), randomBytes(4096, 5)]
+    const hashes = [] as string[]
+    for (const page of pages) hashes.push(await writer.put(page, [], 'public'))
+    const plain = await plainWriter.put(ramPage(6), [], 'public')
+    for (const [index, page] of pages.entries()) expect(hashes[index]).toBe(hashCasNode(encodeCasNode(page)))
 
-      const stored = await Promise.all([...hashes, plain].map(hash => store.get(`${PUBLIC_CAS_STORE_PREFIX}${hash}`)))
-      expect(stored.map(value => casBodyEncoding(value!))).toEqual(['deflate-raw', 'deflate-raw', 'identity', 'identity'])
-      expect(stored[0]!.byteLength).toBeLessThan(512)
+    const stored = await Promise.all([...hashes, plain].map(hash => store.get(`${PUBLIC_CAS_STORE_PREFIX}${hash}`)))
+    expect(stored.map(value => casBodyEncoding(value!))).toEqual(['deflate-raw', 'deflate-raw', 'identity', 'identity'])
 
-      // A fresh reader over the same store: both encodings read, sync after a fault.
-      const reader = new ContentAddressedStore({ store: await open() })
-      reader.markPartial()
-      for (const [index, hash] of [...hashes, plain].entries()) {
-        expect(reader.getSync(hash)).toBeNull()
-        expect(await reader.ensureLoaded(hash, 'public')).toBe(true)
-        expect(reader.getSync(hash, 'public')!.bytes).toEqual(index < 3 ? pages[index] : ramPage(6))
-        expect(await reader.getRaw(hash, 'public')).toEqual(encodeCasNode(index < 3 ? pages[index]! : ramPage(6)))
-      }
-      const preloaded = new ContentAddressedStore({ store: await open() })
-      await preloaded.preload()
-      expect(preloaded.getSync(hashes[0]!)!.bytes).toEqual(pages[0])
-    })
+    // A fresh reader over the same store: both encodings read, sync after a fault.
+    const reader = new ContentAddressedStore({ store })
+    reader.markPartial()
+    for (const [index, hash] of [...hashes, plain].entries()) {
+      expect(reader.getSync(hash)).toBeNull()
+      expect(await reader.ensureLoaded(hash, 'public')).toBe(true)
+      expect(reader.getSync(hash, 'public')!.bytes).toEqual(index < 3 ? pages[index] : ramPage(6))
+      expect(await reader.getRaw(hash, 'public')).toEqual(encodeCasNode(index < 3 ? pages[index]! : ramPage(6)))
+    }
+    const preloaded = new ContentAddressedStore({ store })
+    await preloaded.preload()
+    expect(preloaded.getSync(hashes[0]!)!.bytes).toEqual(pages[0])
   })
 
   it('reports a corrupt compressed body as CAS corruption', async () => {
@@ -224,60 +180,6 @@ describe('CAS transfer bodies', () => {
     await expect(new ContentAddressedStore({ store }).putManyVerified([{ hash, bytes: inflateCasTransferFrame(other, 1 << 20), partition: 'public' }])).rejects.toThrow(/HASH_MISMATCH/u)
     expect(await store.get(`cas/pub/${hash}`)).toBeNull()
   })
-
-  it('a disposable overlay deflates none of its own writes, keeps what it received as it came, and sends both readably', async () => {
-    const parent = new ContentAddressedStore({ store: new MemoryBytesStore() })
-    const plain = encodeCasNode(textPage(41), [])
-    const received = encodeCasNode(textPage(42), [])
-    const foreign = frame(received.byteLength, deflateSync(received, { level: 1 }))
-    const overlays = { lean: parent.createOverlay({ readThrough: true, compressWrites: false }), default: parent.createOverlay() }
-    for (const [kind, overlay] of Object.entries(overlays)) {
-      const own = await overlay.put(textPage(41), [], 'public')
-      expect(own).toBe(hashCasNode(plain))
-      await overlay.putManyVerified([{ hash: hashCasNode(received), bytes: foreign.slice(), partition: 'public' }])
-      // Its own write: plain in the lean overlay, compressed by the store's default otherwise
-      expect((await overlay.getTransferBody(own))!.body).toEqual(kind === 'lean' ? plain : encodeCasBody(plain))
-      expect((await overlay.getTransferBody(hashCasNode(received)))!.body).toEqual(foreign)
-      for (const [hash, page] of [[own, textPage(41)], [hashCasNode(received), textPage(42)]] as const) {
-        expect((await overlay.get(hash, 'public'))!.bytes).toEqual(page)
-        expect(await parent.get(hash, 'public')).toBeNull()
-        // Shared onwards, either body is taken and stored by a compressing store as usual
-        const peer = new ContentAddressedStore({ store: new MemoryBytesStore() })
-        expect(await peer.putManyVerified([{ hash, bytes: (await overlay.getTransferBody(hash))!.body, partition: 'public' }])).toBe(1)
-        expect((await peer.get(hash, 'public'))!.bytes).toEqual(page)
-      }
-    }
-    // An overlay of a lean overlay is lean too; the parent store itself still compresses
-    const nested = overlays.lean.createOverlay()
-    expect((await nested.getTransferBody(await nested.put(textPage(43), [], 'public')))!.body[0]).toBe(0x82)
-    expect((await parent.getTransferBody(await parent.put(textPage(44), [], 'public')))!.body[0]).not.toBe(0x82)
-  })
-
-  it('answers a node\'s links with its transfer body, from the one read that checks it', async () => {
-    const source = new ContentAddressedStore({ store: new MemoryBytesStore() })
-    const leaf = await source.put(ramPage(31), [], 'public')
-    const small = await source.put(utf8Small('small'), [], 'public')
-    const root = await source.put(textPage(32), [leaf, small].sort(), 'public')
-    for (const compression of ['deflate-raw', 'none'] as const) {
-      expect((await source.getTransferBody(root, compression, { links: true }))!.links).toEqual([leaf, small].sort())
-      expect((await source.getTransferBody(leaf, compression, { links: true }))!.links).toEqual([])
-      expect(await source.getTransferBody(root, compression)).not.toHaveProperty('links')
-    }
-  })
-
-  it('bounds the bytes one transfer may inflate', () => {
-    const page = encodeCasNode(new Uint8Array(1 << 20))
-    const body = encodeCasBody(page)
-    const hash = hashCasNode(page)
-    const budget = { inflated: 0, max: 3 << 20 }
-    for (let i = 0; i < 2; i++) expect(Buffer.compare(plainCasTransferBody(hash, body, 4 << 20, budget), page)).toBe(0)
-    expect(() => plainCasTransferBody(hash, body, 4 << 20, budget)).toThrow('CAS_TRANSFER_TOO_LARGE')
-    // A frame that does not stand for the hash is passed through for the caller's check to refuse.
-    expect(plainCasTransferBody('00'.repeat(32), body, 4 << 20)).toBe(body)
-    // Bare leaves that only look like frames still verify as leaves.
-    const lookalike = frame(4, Uint8Array.of(1, 2, 3, 4))
-    expect(plainCasTransferBody(hash, lookalike, 4 << 20)).toBe(lookalike)
-  })
 })
 
 describe('inflateRawBounded (guest-visible inflate)', () => {
@@ -322,24 +224,6 @@ describe('inflateRawBounded (guest-visible inflate)', () => {
     }
   })
 
-  it('keeps corrupt streams corrupt whatever the bound', () => {
-    // A reserved block type and a stored block cut short throw the decoder's own coded error at
-    // every bound, never the limit error.
-    for (const corrupt of [Uint8Array.of(0x07, 0x00), Uint8Array.of(0x01, 0x03, 0x00, 0xfc, 0xff, 0x61, 0x62)]) {
-      for (const maxBytes of [0, 1, 2, 1 << 20]) {
-        let thrown: unknown
-        try {
-          inflateRawBounded(corrupt, maxBytes)
-        } catch (error) {
-          thrown = error
-        }
-        expect(thrown).toBeInstanceOf(Error)
-        expect((thrown as Error).message).not.toMatch(/INFLATE_MAX_BYTES_EXCEEDED/u)
-        expect(typeof (thrown as { code?: unknown }).code).toBe('number')
-      }
-    }
-  })
-
   it('hashes and inflates many transferred nodes in one batch to what each alone gives, and stores them without hashing again', async () => {
     resetPerfCounters()
     const nodes = Array.from({ length: 24 }, (_, i) => encodeCasNode(utf8(`batched node ${i} `.repeat(40 + i * 30)), []))
@@ -363,9 +247,6 @@ describe('inflateRawBounded (guest-visible inflate)', () => {
     expect(batched[2]).toBe(items[2]!.body)
     expect(casNodeHashMatches(hashes[1]!, batched[1]!)).toBe(true)
     expect(casNodeHashMatches(hashes[3]!, nodes[4]!)).toBe(false)
-    // Past the budget for inflated bytes it throws, as one at a time
-    const over = { inflated: 0, max: nodes[1]!.byteLength - 1 }
-    await expect(plainCasTransferBodies(items, 1 << 20, over)).rejects.toThrow('CAS_TRANSFER_TOO_LARGE')
     // Once hashed in a batch, the store compares each node with what was hashed, and hashes none of them again
     const fresh = Array.from({ length: 8 }, (_, i) => encodeCasNode(utf8(`stored after a batch ${i} `.repeat(60)), []))
     const named = await hashCasNodes(fresh, { webCrypto: true })

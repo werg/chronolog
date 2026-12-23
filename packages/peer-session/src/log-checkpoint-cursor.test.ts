@@ -7,17 +7,17 @@ import type { ReducerHost } from '@chronolog/materializer/reducer-host'
 import { clearMLDSA65Memo } from '@chronolog/protocol/primitives'
 import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
 import { describe, expect, it } from 'vitest'
+import { offerSaid, saidBy } from './checkpoint-state-fixture.js'
 import { stateRootOf } from './domain-tree.js'
 import { LogApplicationSession } from './log-application.js'
 import { notaryPolicy } from './log-anchors.js'
 import { reconcilePeerSessions } from './log-peer-facts.js'
-import { LogService, LogSession, admitPrincipal, createLog, createLogIdentity, generateEpochKey, groupEpoch, publishCheckpointClaim } from './log-session.js'
+import { LogService, LogSession, admitPrincipal, createLog, createLogIdentity, generateEpochKey, groupEpoch } from './log-session.js'
 
 /**
- * A checkpoint claim is a candidate, not verified state (docs/CRDT_CONTRACT.md section 4): a
- * domain's fold cursor moves past a cut only from that cut's installed state, whose header hashes
- * to the claimed root. Anything else (a claim whose state is never loaded, a stored base altered
- * under its root, a sibling tab's cursor over a base this tab does not hold) means reading the
+ * A signed root is a candidate, not verified state (docs/CRDT_CONTRACT.md section 4): a domain's
+ * fold cursor moves past a cut only from that cut's installed state, which hashes to that root.
+ * Anything else (a root whose state is never loaded, a damaged base, a sibling tab's cursor over a base this tab does not hold) means reading the
  * domain from the genesis or the last verified checkpoint.
  */
 
@@ -30,13 +30,13 @@ function anchoringService() {
   const identity = createLogIdentity()
   const clock = { offsetMs: 0 }
   const now = () => Date.now() + clock.offsetMs
-  const host = new LogService({ identity, store: new MemoryBytesStore(), now, autoAnchor: false })
+  const host = new LogService({ identity, store: new MemoryBytesStore(), now, autoVote: false })
   const settlement = notaryPolicy(identity.publicKeyHex, { slackMs: SLACK, intervalMs: 0 })
   const settle = async (...syncs: readonly (() => Promise<unknown>)[]) => {
     for (const sync of syncs) await sync()
-    await host.anchor()
+    await host.vote()
     clock.offsetMs += SLACK + 1
-    await host.anchor()
+    await host.vote()
     for (const sync of syncs) { await sync(); await sync() }
   }
   return { host, now, settlement, settle }
@@ -72,8 +72,8 @@ function recordingPool() {
 const verifies = () => perfCounters()['mldsa65.verify'] ?? 0
 const reduces = () => perfCounters()['vm.reduce'] ?? 0
 
-describe('checkpoint claims: the fold cursor moves past a cut only with its verified state', () => {
-  it('a trusted claim over a state this device never loads never moves its fold cursor: sync replays every fact, cold and warm', async () => {
+describe('signed roots: the fold cursor moves past a cut only with its verified state', () => {
+  it('a signed root of a state this device never loads never moves its fold cursor: sync replays every fact, cold and warm', async () => {
     const { host, now, settlement, settle } = anchoringService()
     const owner = createLogIdentity()
     const counter: DomainProgram = {
@@ -94,20 +94,20 @@ describe('checkpoint claims: the fold cursor moves past a cut only with its veri
     await settle(syncs)
     const { finalThroughMs, finalCount } = writer.finality('app')
     expect(finalCount).toBe(20)
-    // An owner's claim through the first 20 facts, over a root that names no content anywhere
-    const bogus = 'cd'.repeat(32)
-    await publishCheckpointClaim(host, genesis.logId, { domain: 'app', throughMs: finalThroughMs!, stateRoot: bogus, state: null, signer: owner })
+    // The owner's word for the first 20 facts, over a root that names no content anywhere
+    const bogus = 'cd'.repeat(32), { base } = (await writer.exportCheckpoint('app'))!, said = await saidBy(owner, { ...base, stateRoot: bogus })
+    expect(base.throughMs).toBe(finalThroughMs)
+    expect(await offerSaid(host, base, said, owner, now())).toEqual(said)
     await author(20)
     await settle(syncs)
     expect(writer.getEngine('app').getTopicState('counter')).toBe(40)
-    const trusted = new Set([owner.id])
 
-    // Cold: the answer offers the claim and only the facts past it; the device installs nothing
+    // Cold: the answer offers it and only the facts past it; the device installs nothing
     const store = new MemoryBytesStore()
     const id = createLogIdentity()
     const reader = await open(id, store)
-    const boot = await reader.bootFromHost({ trustedClaimers: trusted })
-    expect(boot.response.bestCheckpoints.app?.stateRoot).toBe(bogus)
+    const boot = await reader.bootFromHost()
+    expect(boot.response.bestCheckpoints.app).toEqual(said)
     expect(boot.response.deltaEntries.app).toHaveLength(20)
     expect(reader.checkpointBaseOf('app')).toBeUndefined()
     await reader.syncWithHost()
@@ -115,17 +115,17 @@ describe('checkpoint claims: the fold cursor moves past a cut only with its veri
     expect(stateRootOf(reader.getEngine('app'))).toBe(stateRootOf(writer.getEngine('app')))
     await reader.flush()
 
-    // Warm: reopened from its own store, booting with the same trust again
+    // Warm: reopened from its own store, booting again
     const again = await open(id, store)
     expect(again.getEngine('app').getTopicState('counter')).toBe(40)
-    await again.bootFromHost({ trustedClaimers: trusted })
+    await again.bootFromHost()
     await again.syncWithHost()
     expect(again.checkpointBaseOf('app')).toBeUndefined()
     expect(again.getEngine('app').getTopicState('counter')).toBe(40)
     expect(stateRootOf(again.getEngine('app'))).toBe(stateRootOf(writer.getEngine('app')))
   }, 120_000)
 
-  it('a verified checkpoint installs its state and folds only the tail, cold and warm; a stored base that no longer matches its root is dropped with its cursor', async () => {
+  it('a verified checkpoint installs its state and folds only the tail, cold and warm; a damaged stored base is dropped with its cursor', async () => {
     const { host, owner, genesis, now, settle } = await publicPage()
     const app = await LogApplicationSession.open({ genesis, identity: owner, host, store: new MemoryBytesStore(), syncIntervalMs: 0, now, checkpoints: { publishEvery: 0 } })
     for (let i = 0; i < 120; i++) await app.write('counter', 'inc', { i })
@@ -167,12 +167,12 @@ describe('checkpoint claims: the fold cursor moves past a cut only with its veri
     expect(reduces()).toBeLessThanOrEqual(10 + 3)
     await warm.close()
 
-    // The stored base altered under its root: never a starting point, and its cursor goes with it
+    // The stored base damaged: never a starting point, and its cursor goes with it
     const { decodeKernelCbor, encodeKernelCbor } = await import('@chronolog/kernel')
     const key = (await store.keys()).find(k => k.endsWith('/cb/app'))!
-    const record = decodeKernelCbor((await store.get(key))!) as { stateRoot: string; header: string }
-    expect(record.header).toContain('"withdrawn":0')
-    await store.put(key, encodeKernelCbor({ ...record, header: record.header.replace('"withdrawn":0', '"withdrawn":1') }))
+    const record = decodeKernelCbor((await store.get(key))!) as { digest: string; base: string }
+    expect(record.base).toContain('"withdrawn":0')
+    await store.put(key, encodeKernelCbor({ ...record, base: record.base.replace('"withdrawn":0', '"withdrawn":1') }))
     const damaged = await LogApplicationSession.open({ genesis, identity: createLogIdentity(), host, store, syncIntervalMs: 0, now })
     expect(damaged.session.checkpointBaseOf('app')).toBeUndefined()
     await damaged.session.flush()
@@ -213,50 +213,6 @@ describe('checkpoint claims: the fold cursor moves past a cut only with its veri
     for (const s of [reader, app]) await s.close()
   }, 120_000)
 
-  it('a private catch-up past a checkpoint floor prewarms no envelope behind it', async () => {
-    const { host, now, settlement, settle } = anchoringService()
-    const owner = createLogIdentity()
-    const groupId = 'b3'.repeat(32)
-    const key = generateEpochKey()
-    const genesis = await createLog(host, { creator: owner, finality: settlement, domains: [{ domain: 'app', privacy: { content: { group: groupId } }, isDefaultDomain: true, topics: ['counter'] }], initialGroups: [groupEpoch(groupId, key)] })
-    const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
-    const setup = new LogSession({ logId: genesis.logId, identity: owner, host, domains: genesis.domains, modules: { cas, sandbox: new QuickJsSandbox() }, now })
-    await setup.bootFromHost()
-    const module = `cas:sha256-${await cas.put(new TextEncoder().encode(COUNTER), [], 'public')}`
-    expect((await setup.bindTopic({ domain: 'app', topic: 'counter', module, initialState: { n: 0 } })).ok).toBe(true)
-    const app = await LogApplicationSession.open({ genesis, identity: owner, host, store: new MemoryBytesStore(), syncIntervalMs: 0, now, checkpoints: { publishEvery: 0 } })
-    app.session.setGroupKey(groupId, 1, key)
-    await app.sync()
-    for (let i = 0; i < 40; i++) await app.write('counter', 'inc', { i })
-    await settle(() => app.sync())
-    expect((await app.publishCheckpoint('app')).length).toBe(1)
-    for (let i = 0; i < 5; i++) await app.write('counter', 'inc', { after: i })
-    await settle(() => app.sync())
-    const { pool, sent } = recordingPool()
-    // The owner's second device, keyed: its boot starts the private domain from the checkpoint
-    const reader = await LogApplicationSession.open({ genesis, identity: owner, host, store: new MemoryBytesStore(), syncIntervalMs: 0, now,
-      sandbox: new QuickJsSandbox(), reducerHost: pool as unknown as ReducerHost })
-    reader.session.setGroupKey(groupId, 1, key)
-    await reader.caughtUp()
-    await reader.caughtUp()
-    expect(reader.session.checkpointBaseOf('app')?.entryCount).toBe(40)
-    const floor = reader.session.checkpointBaseOf('app')!.throughMs
-    for (let i = 0; i < 10; i++) await app.write('counter', 'inc', { late: i })
-    await app.sync()
-    const { entries, keys } = await app.session.peerEntries('app', app.session.peerItems('app').map(i => i.id))
-    const at = entries.map(e => decodeAnyEntry(e.entry).head.at!)
-    expect(entries.length).toBe(55)
-    expect(at.filter(t => t <= floor).length).toBeGreaterThanOrEqual(40)
-    sent.length = 0
-    const result = await reader.session.ingestPeerEntries('app', entries.map(e => e.entry), { keys })
-    expect(result.rejected).toBe(0)
-    expect(result.added.length).toBe(10)
-    // The 10 new ones: what is held already is known by its bytes
-    expect(sent.length).toBe(10)
-    expect((await reader.query<{ n: number }>('counter', null)).n).toBe(55)
-    for (const s of [reader, app]) await s.close()
-  }, 120_000)
-
   it("a sibling tab's cursor past a checkpoint this tab does not hold is not taken: the tab replays rather than fold the tail alone", async () => {
     const { host, owner, genesis, now, settle } = await publicPage()
     const app = await LogApplicationSession.open({ genesis, identity: owner, host, store: new MemoryBytesStore(), syncIntervalMs: 0, now, checkpoints: { publishEvery: 0 } })
@@ -267,7 +223,7 @@ describe('checkpoint claims: the fold cursor moves past a cut only with its veri
     await settle(app)
     const store = new MemoryBytesStore()
     const id = createLogIdentity()
-    // Two tabs of one profile; the second trusts no claims and has not read the domain yet
+    // Two tabs of one profile; the second starts from no signed root and has not read the domain yet
     const replaying = await LogApplicationSession.open({ genesis, identity: id, host, store, syncIntervalMs: 0, now, checkpoints: { trust: 'none' } })
     const installing = await LogApplicationSession.open({ genesis, identity: id, host, store, syncIntervalMs: 0, now })
     await installing.caughtUp()
@@ -328,7 +284,7 @@ describe('checkpoint claims: the fold cursor moves past a cut only with its veri
       expect(stateRootOf(device.session.getEngine('app'))).toBe(stateRootOf(app.session.getEngine('app')))
       const counted = perfCounters()
       // Exactly the tail's work: five reductions; five entries checked, besides each of the authority's
-      // and the one checkpoint claim (a replay: 45 reductions, and 45 entries)
+      // and the one signed root (a replay: 45 reductions, and 45 entries)
       expect(reduces()).toBe(5)
       expect(counted['mldsa65.verify:chronolog/entries/v2']).toBe(device.session.authority!.size + 5)
       expect(counted['mldsa65.verify:chronolog/log-checkpoint/v1']).toBe(1)

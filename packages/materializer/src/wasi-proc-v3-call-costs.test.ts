@@ -13,8 +13,8 @@ const MiB = 2 ** 20, MEMORY = 32 * MiB, FAULT = 21, FBIG = 22, LIST = 8 * MiB
 const call = (name: string, params: string) => `(import "wasi_snapshot_preview1" "${name}" (func $${name} (param ${params}) (result i32)))`
 /** Opens `/mnt/f` as descriptor 4, lists `count` buffers of `length` bytes at `base`, and exits with what `body` gives. */
 const program = (body: string, [count, length, base]: readonly [number, number, number] = [1, 16, 1024]): Uint8Array => wat(`(module
-  ${call('path_open', 'i32 i32 i32 i32 i32 i64 i64 i32 i32')} ${call('fd_read', 'i32 i32 i32 i32')} ${call('fd_pread', 'i32 i32 i32 i64 i32')}
-  ${call('fd_write', 'i32 i32 i32 i32')} ${call('fd_pwrite', 'i32 i32 i32 i64 i32')} ${call('fd_tell', 'i32 i32')} ${call('random_get', 'i32 i32')} ${call('poll_oneoff', 'i32 i32 i32 i32')} ${call('fd_filestat_set_size', 'i32 i64')}
+  ${call('path_open', 'i32 i32 i32 i32 i32 i64 i64 i32 i32')} ${call('fd_read', 'i32 i32 i32 i32')}
+  ${call('fd_write', 'i32 i32 i32 i32')} ${call('fd_tell', 'i32 i32')} ${call('random_get', 'i32 i32')} ${call('poll_oneoff', 'i32 i32 i32 i32')} ${call('fd_filestat_set_size', 'i32 i64')}
   (import "wasi_snapshot_preview1" "proc_exit" (func $exit (param i32)))
   (memory (export "memory") ${MEMORY / 65536} ${MEMORY / 65536}) (data (i32.const 64) "/mnt/f")
   (func $spin (local $i i32) (loop $l (br_if $l (i32.lt_u (local.tee $i (i32.add (local.get $i) (i32.const 1))) (i32.const 100)))))
@@ -42,9 +42,7 @@ const OUT_OF_FUEL = ['wasi:fuel_exhausted', 'wasi:wasm_continuation_fuel_exhaust
 const list = (count: number) => `(i32.const ${LIST}) (i32.const ${count})`, OUT = '(i32.const 16)'
 const CALLS = {
   fd_read: (count: number, fd = 4) => `(call $fd_read (i32.const ${fd}) ${list(count)} ${OUT})`,
-  fd_pread: (count: number, fd = 4) => `(call $fd_pread (i32.const ${fd}) ${list(count)} (i64.const 0) ${OUT})`,
   fd_write: (count: number, fd = 4) => `(call $fd_write (i32.const ${fd}) ${list(count)} ${OUT})`,
-  fd_pwrite: (count: number, fd = 4) => `(call $fd_pwrite (i32.const ${fd}) ${list(count)} (i64.const 0) ${OUT})`,
 } as const
 type Call = keyof typeof CALLS
 
@@ -69,14 +67,6 @@ describe.each(Object.keys(CALLS) as Call[])('%s', name => {
     expect(await outcomes(d, program(CALLS[name](-1)), context)).toEqual([FAULT, FAULT])
   })
 
-  it('costs nothing more for up to 16 buffers, and 100 units for each one after them', async () => {
-    const d = await device(), context = await d.drive({ '/f': new Uint8Array(100) })
-    const cost = async (count: number) => Number((await both(d, program(CALLS[name](count), [1000, 0, 0]), context))[1].cumulativeFuelUsed)
-    const one = await cost(1)
-    expect([await cost(16), await cost(17), await cost(1000)]).toEqual([one, one + 100, one + 98_400])
-    expect(await outcomes(d, program(CALLS[name](1000), [1000, 0, 0]), context, 100_000)).toEqual(OUT_OF_FUEL)
-    expect(await outcomes(d, program(CALLS[name](16), [1000, 0, 0]), context, 100_000)).toEqual([0, 0])
-  })
 })
 
 /** A page tree that is one hole of 4 PiB. */

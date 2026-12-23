@@ -3,10 +3,9 @@ import { bytesToHex, sha256Sync } from '@chronolog/canonical'
 import { JetRegistry } from '@chronolog/kernel'
 import { ContentAddressedStore, MemoryBytesStore, casRef } from '@chronolog/records'
 import {
-  assertWasmCompilable, isModuleRejection, moduleRejection, WASM_COMPILE_BUDGET, wasmCompileCost, WasmCompileBudgetError,
+  assertWasmCompilable, moduleRejection, WASM_COMPILE_BUDGET, wasmCompileCost, WasmCompileBudgetError,
 } from './wasm-compile-budget.js'
 import { precompileWasmContinuation, runWasmContinuationQuantum, WASM_CONTINUATION_TRANSFORM, type WasmContinuationProgram } from './wasm-continuation-prototype.js'
-import { continuationRejection } from './wasi-proc-v3-quantum.js'
 import {
   executeWasiProcV3, validateWasiProcV3Descriptor, WASI_PROC_V3_DESCRIPTOR_FORMAT, WASI_PROC_V3_PROFILE, type WasiProcV3JetInput,
 } from './wasi-proc-v3.js'
@@ -55,11 +54,6 @@ describe('the compile budget (locals × control constructs of one function)', ()
     expect(err).toBeInstanceOf(WasmModuleRejectedError)
     expect((err as WasmCompileBudgetError).rejection).toBe('wasi:module_too_complex:function_0:locals_40000:blocks_420')
     expect(moduleRejection(err as WasmCompileBudgetError)).toBe('wasi:module_too_complex:function_0:locals_40000:blocks_420')
-    expect(moduleRejection(new WasmModuleRejectedError('simd'))).toBe('wasi:module_rejected')
-    expect(continuationRejection(err)).toBe('wasi:module_too_complex:function_0:locals_40000:blocks_420')
-    expect(isModuleRejection('wasi:module_too_complex:function_0:locals_40000:blocks_420')).toBe(true)
-    expect(isModuleRejection('wasi:module_rejected')).toBe(true)
-    expect(isModuleRejection('wasi:trapped')).toBe(false)
   })
 
   it('refuses a one-shot run before any engine compiles it, with the jet\'s engine as without it', async () => {

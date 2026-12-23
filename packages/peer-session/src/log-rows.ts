@@ -17,36 +17,52 @@ export interface LogRows {
   readonly guests: ReadonlyMap<string, GuestRow>
   /** Entries settled by a batch whose dates a later batch may still take, with those dates: none of them settles again. */
   readonly settled: ReadonlyMap<string, number>
-  /** The floor of the last batch that settled something: an entry dated before it comes too late. */
-  readonly floorMs: number | null
+  /** How many entries of the domain the log had withdrawn: they are left out of the state. */
+  readonly withdrawn: number
+  /** Where the chain of batches stands; null in a domain that never had one. */
+  readonly chain: ChainRow | null
 }
 
-export const NO_LOG_ROWS: LogRows = Object.freeze({ count: 0, guests: new Map(), settled: new Map(), floorMs: null })
+/** The last batch of a domain with an orderer: the next one goes on from it. */
+export interface ChainRow {
+  readonly height: number
+  readonly head: string
+  readonly atMs: number
+  readonly authorityMs: number
+  /** An entry dated before it comes too late. */
+  readonly floorMs: number
+  /** The number of the key its last batch with a state wrote under (`BatchState.key`). */
+  readonly stateKey: number
+  /** What judged that batch (`sequenceBindingRef`). */
+  readonly binding: string
+  /** Up to when everything is decided. Null once the domain left its orderer: then it is the date of the root. */
+  readonly throughMs: number | null
+}
 
-/** An entry that was folded, in the order of the fold. `floorMs`, `reachedMs`: of the batch that settled it, and what is dated up to there is decided. */
+export const NO_LOG_ROWS: LogRows = Object.freeze({ count: 0, guests: new Map(), settled: new Map(), withdrawn: 0, chain: null })
+
+/** An entry that was folded, in the order of the fold. `reachedMs`: what is dated up to there was decided with the batch that settled it. */
 export interface FoldedEntry {
   readonly id: string
   readonly t: number
   readonly guest: GuestRow | null
-  readonly batch?: { readonly floorMs: number; readonly reachedMs: number }
+  readonly batch?: { readonly reachedMs: number }
 }
 
 const counts = ({ t, limits }: GuestRow, last: number): boolean => guestQuotaWindow(t, limits).to > last || t + guestQuotaLookBackMs(limits) >= last
 
-/** The rows after `entries`, which were folded on top of `before`. */
-export function logRowsAfter(before: LogRows, entries: readonly FoldedEntry[]): LogRows {
-  if (entries.length === 0) return before
+/** The rows after `entries`, which were folded on top of `before`. What was withdrawn and where the chain stands is said as of now. */
+export function logRowsAfter(before: LogRows, entries: readonly FoldedEntry[], now: Pick<LogRows, 'withdrawn' | 'chain'>): LogRows {
   const guests = new Map(before.guests), settled = new Map(before.settled)
-  let { floorMs } = before, last = Number.NEGATIVE_INFINITY, reached = Number.NEGATIVE_INFINITY
+  let last = Number.NEGATIVE_INFINITY, reached = Number.NEGATIVE_INFINITY
   for (const { id, t, guest, batch } of entries) {
     last = Math.max(last, t)
     if (guest !== null) guests.set(id, guest)
     if (batch === undefined) { reached = Math.max(reached, t); continue }
     settled.set(id, t)
-    floorMs = batch.floorMs
     reached = Math.max(reached, batch.reachedMs)
   }
-  for (const [id, row] of guests) if (!counts(row, last)) guests.delete(id)
+  if (entries.length > 0) for (const [id, row] of guests) if (!counts(row, last)) guests.delete(id)
   for (const [id, t] of settled) if (t <= reached) settled.delete(id)
-  return { count: before.count + entries.length, guests, settled, floorMs }
+  return { count: before.count + entries.length, guests, settled, ...now }
 }

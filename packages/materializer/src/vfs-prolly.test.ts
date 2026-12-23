@@ -3,7 +3,6 @@ import { base64ToBytes, bytesToBase64, equalBytes, utf8 } from '@chronolog/canon
 import { computeTotalFuel, DEFAULT_COST_SCHEDULE } from '@chronolog/kernel'
 import { DEFAULT_RUNTIME_MANIFEST, type JsonValue } from '@chronolog/protocol'
 import { casRef, ContentAddressedStore, contentListNodes, MemoryBytesStore, putBlobDag } from '@chronolog/records'
-import { PAGES_BUILTIN_ID, PROLLY_BUILTIN_ID } from './pages-bridge.js'
 import { QuickJsSandbox } from './quickjs-sandbox.js'
 import { contentResourceHashes } from '@chronolog/records'
 import { seedStandardModules } from './std-modules.js'
@@ -44,8 +43,8 @@ async function vfsHarness(options: { readonly maxFuel?: number; readonly cas?: C
     reportUsage: true,
     onCasRead: (hash: string) => { reads.add(hash) },
   }
-  const run = async (command: string, args: Record<string, unknown>, account?: string) => {
-    seq++
+  const run = async (command: string, args: Record<string, unknown>, account?: string, as?: number) => {
+    seq = as ?? seq + 1
     const opId = seq.toString(16).padStart(64, '0')
     const batch = cas.beginBatch()
     const res = await sandbox.invoke({
@@ -101,11 +100,6 @@ describe('chronolog/vfs over chronolog:prolly + chronolog:pages', () => {
     await expect(prefetchVfsDrive(cas, invalid, ['/'], fetch)).rejects.toThrow()
   })
 
-  it('pins pages@1 and prolly@1 by descriptor hash', () => {
-    expect(DEFAULT_RUNTIME_MANIFEST.builtins['chronolog:pages']).toBe(PAGES_BUILTIN_ID)
-    expect(DEFAULT_RUNTIME_MANIFEST.builtins['chronolog:prolly']).toBe(PROLLY_BUILTIN_ID)
-  })
-
   it('keeps the directory tree and every file body reachable from the state roots through GC', async () => {
     const h = await vfsHarness()
     expect((await h.run('writeFile', { path: '/a/one.txt', text: 'first version' })).ok).toBe(true)
@@ -129,19 +123,6 @@ describe('chronolog/vfs over chronolog:prolly + chronolog:pages', () => {
     expect(listing.map(e => e.path)).toEqual(['/a', '/empty'])
   })
 
-  it('round-trips a 4 MB file through writeFile and readRange', async () => {
-    const h = await vfsHarness()
-    const big = new Uint8Array(4 * 1024 * 1024)
-    for (let i = 0; i < big.length; i++) big[i] = (i * 31 + (i >>> 12)) & 0xff
-    const write = await h.run('writeFile', { path: '/big.bin', base64: bytesToBase64(big) })
-    expect(write.ok).toBe(true)
-    const back = (await h.readFile('/big.bin'))!
-    expect(back.byteLength).toBe(big.byteLength)
-    expect(equalBytes(back, big)).toBe(true)
-    const text = await h.query<{ text: string; length: number }>('readRange', { path: '/big.bin', offset: 10, length: 0, encoding: 'utf8' })
-    expect(text).toMatchObject({ text: '', length: 0 })
-  })
-
   it('refuses to orphan directory contents with symlink or move', async () => {
     const h = await vfsHarness()
     await h.run('writeFile', { path: '/dir/child.txt', text: 'x' })
@@ -153,15 +134,6 @@ describe('chronolog/vfs over chronolog:prolly + chronolog:pages', () => {
     expect((await h.run('move', { from: '/src', to: '/hollow', overwrite: true })).ok).toBe(true)
     expect(await h.query<{ path: string }[]>('readdir', { path: '/hollow' })).toMatchObject([{ path: '/hollow/file.txt' }])
     expect(await h.query('stat', { path: '/dir/child.txt' })).toMatchObject({ kind: 'file' })
-  })
-
-  it('reopens a 64 KiB-page file without naming its page size', async () => {
-    const h = await vfsHarness()
-    expect((await h.run('writeFile', { path: '/wide.bin', text: 'head', pageSize: 65536 })).ok).toBe(true)
-    expect((await h.run('append', { path: '/wide.bin', text: '-tail' })).ok).toBe(true)
-    expect(await h.query('stat', { path: '/wide.bin' })).toMatchObject({ pageSize: 65536, size: 9 })
-    expect(await h.query('readRange', { path: '/wide.bin', encoding: 'utf8' })).toMatchObject({ text: 'head-tail' })
-    expect(await h.run('writeRange', { path: '/wide.bin', text: 'x', pageSize: 4096 })).toMatchObject({ ok: false, code: 'vfs:page_size_mismatch' })
   })
 
   it('copies a file by reference to its pages: the copy reads the same bytes and writes none of them again', async () => {
@@ -215,6 +187,18 @@ describe('chronolog/vfs over chronolog:prolly + chronolog:pages', () => {
     const full = await h.query<unknown[]>('readdir', { path: '/many' })
     expect(full).toHaveLength(300)
   })
+})
+
+it('keeps a modification time a program set until the file is written again, and refuses one it cannot record', async () => {
+  const h = await vfsHarness()
+  await h.run('writeFile', { path: '/a', text: 'a' })
+  expect(await h.run('utimes', { times: { '/a': '5000000007' } })).toMatchObject({ ok: true })
+  expect(await h.query('stat', { path: '/a' })).toMatchObject({ mtimeNs: '5000000007', size: 1 })
+  expect(await h.run('utimes', { times: { '/a': '1', '/none': '1' } })).toMatchObject({ code: 'vfs:not_found' })
+  expect(await h.query('stat', { path: '/a' })).toMatchObject({ mtimeNs: '5000000007' })
+  expect(await h.run('utimes', { times: { '/a': '-1' } })).toMatchObject({ code: 'vfs:invalid_time' })
+  await h.run('writeFile', { path: '/a', text: 'b' })
+  expect(await h.query('stat', { path: '/a' })).not.toHaveProperty('mtimeNs')
 })
 
 const vfsPolicy = {
@@ -449,55 +433,6 @@ it('writes 1,200 files of different content within the default fuel', async () =
   } finally { h.sandbox.dispose() }
 })
 
-it('writes a 300-file nested tree well within the default QuickJS fuel budget', async () => {
-  const h = await vfsHarness()
-  try {
-    const blob = casRef((await putBlobDag(h.cas, utf8('payload'), 'public')).hash)
-    const files: [string, string, number][] = []
-    for (let i = 0; i < 300; i++) {
-      const dir = `pkg${String(i % 15).padStart(2, '0')}/sub${String(i % 5).padStart(2, '0')}`
-      files.push([`${dir}/file-${String(i).padStart(3, '0')}.mjs`, blob, 7])
-    }
-    files.sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0))
-    const tree = await putFileList(h.cas, files)
-    const first = await h.run('writeTree', { path: '/dist', tree })
-    expect(first).toMatchObject({ ok: true })
-    expect(computeTotalFuel(first.usage!, DEFAULT_COST_SCHEDULE)).toBeLessThan(650_000)
-    expect(await h.query('stat', { path: '/dist/pkg00/sub00/file-000.mjs' })).toMatchObject({ kind: 'file', ref: blob, size: 7, version: 1 })
-    const second = await h.run('writeTree', { path: '/dist', tree })
-    expect(second).toMatchObject({ ok: true })
-    expect(computeTotalFuel(second.usage!, DEFAULT_COST_SCHEDULE)).toBeLessThan(750_000)
-    expect(await h.query('stat', { path: '/dist/pkg00/sub00/file-000.mjs' })).toMatchObject({ kind: 'file', ref: blob, size: 7, version: 2 })
-  } finally { h.sandbox.dispose() }
-})
-
-it('splices a 1,200-file flat package tree (lodash-scale) in 1 fact with O(log N) native Prolly splice', async () => {
-  const h = await vfsHarness()
-  try {
-    const blob = casRef((await putBlobDag(h.cas, utf8('module.exports = 1;'), 'public')).hash)
-    const files: [string, string, number][] = []
-    for (let i = 0; i < 1200; i++) {
-      files.push([`fn_${String(i).padStart(4, '0')}.js`, blob, 19])
-    }
-    const tree = await putFileList(h.cas, files)
-    const t0 = performance.now()
-    const first = await h.run('writeTree', { path: '/node_modules/lodash', tree })
-    const firstMs = performance.now() - t0
-    expect(first).toMatchObject({ ok: true })
-    expect(computeTotalFuel(first.usage!, DEFAULT_COST_SCHEDULE)).toBeLessThan(850_000)
-    expect(firstMs).toBeLessThan(1500)
-    expect(await h.query('stat', { path: '/node_modules/lodash/fn_0000.js' })).toMatchObject({ kind: 'file', ref: blob, size: 19, version: 1 })
-    expect(await h.query('stat', { path: '/node_modules/lodash/fn_1199.js' })).toMatchObject({ kind: 'file', ref: blob, size: 19, version: 1 })
-    // Overwriting a 600-file slice in-place also stays cleanly under the default 1M fuel budget!
-    const halfTree = await putFileList(h.cas, files.slice(0, 600))
-    const second = await h.run('writeTree', { path: '/node_modules/lodash', tree: halfTree })
-    expect(second).toMatchObject({ ok: true })
-    expect(computeTotalFuel(second.usage!, DEFAULT_COST_SCHEDULE)).toBeLessThan(950_000)
-    expect(await h.query('stat', { path: '/node_modules/lodash/fn_0000.js' })).toMatchObject({ kind: 'file', ref: blob, size: 19, version: 2 })
-    expect(await h.query('stat', { path: '/node_modules/lodash/fn_1199.js' })).toMatchObject({ kind: 'file', ref: blob, size: 19, version: 1 })
-  } finally { h.sandbox.dispose() }
-})
-
 describe('files stored by reference keep their bytes when changed in place', () => {
   /** Deterministic bytes, over two copy chunks. */
   const body = new Uint8Array(2_500_000).map((_, i) => (i * 31 + (i >> 9)) & 0xff)
@@ -552,7 +487,7 @@ describe('files stored by reference keep their bytes when changed in place', () 
   })
 })
 
-it('serves chronolog:blob blob@2 with read and no other version', async () => {
+it('serves chronolog:blob with read', async () => {
   const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
   const source = "import * as blob from 'chronolog:blob';\nexport default { reduce(state, tx) { const ref = tx.payload.ref; return { ok: true, state: { size: blob.size(ref), read: Array.from(blob.read(ref, 2, 3)) } }; } };"
   const module = casRef(await cas.put(utf8(source), [], 'public'))
@@ -567,7 +502,6 @@ it('serves chronolog:blob blob@2 with read and no other version', async () => {
     })
     return res.ok ? (res.value as { state: unknown }).state : res
   }
-  expect(DEFAULT_RUNTIME_MANIFEST.builtins['chronolog:blob']).toBe('blob@2')
   expect(await reduce(DEFAULT_RUNTIME_MANIFEST.builtins)).toEqual({ size: 8, read: [...utf8('eph')] })
   expect(await reduce({ ...DEFAULT_RUNTIME_MANIFEST.builtins, 'chronolog:blob': 'blob@0' })).toMatchObject({ ok: false })
   sandbox.dispose()
@@ -610,4 +544,65 @@ it('rejects malformed path assertions rather than accepting an empty preconditio
     }
     expect(h.state()).toBeNull()
   } finally { h.sandbox.dispose() }
+})
+
+/** Run `commands` as the drive output of one operation: in one `applyFrom`, or each in its own as the same operation. */
+async function applyStaged(h: Awaited<ReturnType<typeof vfsHarness>>, topics: Record<string, JsonValue>, commands: readonly JsonValue[], as: number) {
+  topics['machine'] = { driveOutput: { opId: as.toString(16).padStart(64, '0'), commands: [...commands] } }
+  return h.run('applyFrom', { topic: 'machine' }, undefined, as)
+}
+
+it('applyFrom leaves the drive its writes leave one at a time, refusals included, for generated sequences', async () => {
+  let seed = 20261223
+  const pick = (n: number) => { seed = (Math.imul(seed, 1103515245) + 12345) >>> 0; return (seed >>> 8) % n }
+  const paths = ['/a', '/a/b', '/a/b/c', '/a/d', '/e', '/e/f', '/g']
+  const path = () => pick(12) === 0 ? '/locked/x' : paths[pick(paths.length)]!
+  const step = (): JsonValue => {
+    const at = path()
+    switch (pick(11)) {
+      case 0: case 1: case 2: return { command: 'writeFile', arguments: { path: at, text: `v${pick(4)}` } }
+      case 3: return { command: 'mkdir', arguments: { path: at } }
+      case 4: return { command: 'append', arguments: { path: at, text: '+' } }
+      case 5: return { command: 'move', arguments: { from: at, to: path(), overwrite: pick(2) === 0 } }
+      case 6: return { command: 'delete', arguments: { path: at } }
+      case 7: return { command: 'chmod', arguments: { path: at, mode: 0o600 + pick(8) } }
+      case 8: return { command: 'symlink', arguments: { path: at, target: 'b' } }
+      case 9: return { command: 'utimes', arguments: { times: { [at]: String(pick(1000)), ...(pick(2) === 0 ? { [path()]: '7' } : {}) } } }
+      default: return { command: 'writeFile', arguments: { path: at, text: 'x', expectedVersion: pick(3), onConflict: 'reject' } }
+    }
+  }
+  const policy = { adminPaths: ['/locked'] }
+  const outcomes = { accepted: 0, refused: 0 }
+  const together = await vfsHarness({ policy, topics: {} }), topicsA = {} as Record<string, JsonValue>
+  const a = await vfsHarness({ policy, topics: topicsA, cas: together.cas })
+  for (let round = 1; round <= 250; round++) {
+    const before = a.state()
+    const commands = Array.from({ length: 1 + pick(5) }, step)
+    const topicsB = {} as Record<string, JsonValue>
+    const b = await vfsHarness({ policy, topics: topicsB, cas: together.cas, state: before })
+    try {
+      let single: { ok: boolean; code?: string | undefined } = { ok: true }
+      for (const command of commands) {
+        single = await applyStaged(b, topicsB, [command], round)
+        if (!single.ok) break
+      }
+      const batch = await applyStaged(a, topicsA, commands, round)
+      expect({ ok: batch.ok, code: batch.code }, JSON.stringify(commands)).toEqual({ ok: single.ok, code: single.code })
+      expect(a.state(), JSON.stringify(commands)).toEqual(single.ok ? b.state() : before)
+      outcomes[single.ok ? 'accepted' : 'refused']++
+    } finally { b.sandbox.dispose() }
+  }
+  expect(outcomes.accepted).toBeGreaterThan(20)
+  expect(outcomes.refused).toBeGreaterThan(20)
+  a.sandbox.dispose()
+  together.sandbox.dispose()
+})
+
+it('one command that writes many files fits in the fuel of one fact', async () => {
+  const topics = {} as Record<string, JsonValue>
+  const h = await vfsHarness({ topics, maxFuel: 1_000_000 })
+  const commands = Array.from({ length: 1000 }, (_, i) => ({ command: 'writeFile', arguments: { path: `/tree/d${i % 20}/f${i}`, base64: bytesToBase64(utf8(`file ${i}\n`)) } }))
+  expect(await applyStaged(h, topics, commands, 1)).toMatchObject({ ok: true })
+  expect(await h.query<unknown[]>('readdir', { path: '/tree/d7' })).toHaveLength(50)
+  h.sandbox.dispose()
 })

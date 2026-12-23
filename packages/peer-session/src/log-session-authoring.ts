@@ -46,8 +46,8 @@ export interface LogSessionAuthoringAccess {
   withDomainLock<T>(domain: string, fn: () => Promise<T>): Promise<T>
   /**
    * Mark a write of `domain` dated `authorTime` as being written (signed, folded, stored): until the
-   * returned function runs, this device's statements never close that write's window
-   * (`LogSession.publishAnchors`). Called before the first await after the time was taken.
+   * returned function runs, this device's votes never close that write's window
+   * (`LogSession.publishVotes`). Called before the first await after the time was taken.
    */
   writing(domain: string, authorTime: number): () => void
   /**
@@ -83,6 +83,8 @@ export interface LogSessionAuthoringAccess {
   /** Fold an authored entry held by now, at its place; `outcomes` follows (null: the fold stopped before it). Within `inDomain`. */
   appendLive(domain: string, entry: LogEntry, prepared?: PreparedFold): Promise<{ readonly outcomes: Promise<readonly CommandOutcomeRecord[] | null> }>
   readonly pendingOutbox: PendingOutboxItem[]
+  /** This session's name on its unsent writes, when others share its store. */
+  readonly outboxWriter: string | undefined
   notifyChange(domains: readonly string[]): void
   /** Tell the peer fabric of this device's new write. */
   hintOperation(domain: string, entry: LogEntry): void
@@ -356,6 +358,8 @@ export async function commitAuthored(session: LogSessionAuthoringAccess, domain:
     try {
       const origin = options.backdated ? null : draft.at
       result = await stageAuthored(session, domain, draft, { ...options, origin }, group)
+      const writer = session.outboxWriter
+      if (writer !== undefined) group.splice(0, group.length, ...group.map(item => ({ ...item, writer })))
       // Decided before it is stored: a mark missing there can never be given it later
       seqs = session.store?.putAuthored(group.map(({ row, entry }) => ({ domain, entry, row: session.writesUnsent(domain, entry) ? { ...row, unsent: true } : row })), origin)
       await session.store?.flush()

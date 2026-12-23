@@ -11,9 +11,9 @@
  * The first signers, the domain and the path come from whoever asks.
  */
 import {
-  areSignerChanges, askSigners, isSignersWord, MAX_SIGNERS, saySigners, type SignerChange, type SignerList, type Signers, type SignersState, type SignersWord,
+  areSignerChanges, askSigners, isSignersWord, MAX_SIGNERS, saySigners, type SignerChange, type SignerList, type Signers, type SignersBefore, type SignersState, type SignersWord,
 } from '@chronolog/authority/signers'
-import { principalIdSync, bytesToHex, compareBytes, sameStep, type StepName } from '@chronolog/canonical'
+import { principalIdSync, bytesToHex, compareBytes, hexToBytes, sameStep, type StepName } from '@chronolog/canonical'
 import { verifyMLDSA65Sync } from '@chronolog/crypto'
 import { copiesRootBy, copyBySealing, entriesMessage, entryId, readVote, shownPartRoot, type EntryHead, type EntryPart, type EntrySeal, type ShownPart } from '@chronolog/kernel'
 import { type Answer, check } from './check.js'
@@ -49,6 +49,8 @@ export interface LogSigners {
   readonly log: string
   readonly signers: Signers
   readonly lists: ReadonlyMap<string, SignerList>
+  /** What the last steps changed: a step can still take the place of one of them (`goesOver`). */
+  readonly before: ReadonlyMap<string, SignersBefore>
 }
 
 export interface PathQuestion {
@@ -72,8 +74,6 @@ export interface PathAnswer {
   readonly answer: Answer
   /** Whom one believes with it. */
   readonly signedBy: {
-    /** The list they are on (`roots`, or `roots:<domain>`). */
-    readonly list: string
     readonly keys: Readonly<Record<string, number>>
     /** What they count for together, what it takes, and what all on the list come to. */
     readonly weight: number
@@ -130,10 +130,10 @@ function readSaid(parts: readonly EntryPart[]): Said | null {
 }
 
 /** Who signs after one more step, by the log's own rule. */
-function after({ log, signers, lists }: LogSigners, { ask, words, kinds }: ShownStep): LogSigners {
+function after({ log, signers, lists, before }: LogSigners, { ask, words, kinds }: ShownStep): LogSigners {
   const no = (reason: string) => new PathError('PATH_STEP', `step ${signers.step.number + 1}: ${reason}`)
   if (words.length > 2 * MAX_SIGNERS) throw no('too many words')
-  const state: SignersState = { signers, lists: new Map(lists), ended: new Map(), steps: new Map(), asks: new Map() }
+  const state: SignersState = { signers, lists: new Map(lists), ended: new Map(), steps: new Map(), asks: new Map(), before: new Map(before) }
   let asked = '', admitted: ReadonlySet<string> = new Set()
   const kindOf = (key: string) => (admitted.has(key) && Object.hasOwn(kinds, key) ? kinds[key]! : null)
   for (const [i, shown] of [ask, ...words].entries()) {
@@ -149,13 +149,13 @@ function after({ log, signers, lists }: LogSigners, { ask, words, kinds }: Shown
       out = askSigners(log, state, id, author, said.changes, said.step, at, kindOf)
     } else {
       if (said.ask !== asked) throw no('a word is about something else')
-      out = saySigners(log, state, asked, author, said.word, said.step, at, kindOf)
+      out = saySigners(log, state, asked, id, author, said.word, said.step, at, kindOf)
     }
     if (typeof out === 'object' && 'code' in out) throw no(`${out.code}, ${out.reason}`)
     if (out === 'stopped') throw no('it was stopped')
   }
   if (state.signers === signers) throw no('these words do not make it')
-  return { log, signers: state.signers, lists: state.lists }
+  return { log, signers: state.signers, lists: state.lists, before: state.before }
 }
 
 /**
@@ -173,12 +173,21 @@ export function walkSteps(from: LogSigners, steps: readonly ShownStep[], through
   return signers
 }
 
-/** Checks all of it and gives the answer with whom it rests on. Throws if anything is wrong or missing. */
-export function checkPath({ from, domain, path, seen }: PathQuestion, { steps, votes, proof }: PathEvidence): PathAnswer {
-  const signers = walkSteps(from, steps, seen?.step), { step } = signers.signers, name = signers.lists.has(`roots:${domain}`) ? `roots:${domain}` : 'roots', list = signers.lists.get(name)
+/** What enough of a log's signers signed of a domain. */
+export interface RootAnswer extends Omit<PathAnswer, 'answer' | 'signers'> {
+  /** The root of its state (docs/STATE_TREE.md §2). */
+  readonly root: Uint8Array
+  /** The hash of what signers with enough weight say they made of that state, or null: that some name none, or another, takes nothing from the root. */
+  readonly picture: Uint8Array | null
+}
+
+/** The root that `votes` stand for, by who signs for the log now. `seenMs`: how new one was that was seen before. Throws if they aren't enough, or one is wrong. */
+export function checkRoot({ log, signers: { step }, lists }: LogSigners, domain: string, votes: readonly ShownEntry[], seenMs = Number.NEGATIVE_INFINITY): RootAnswer {
+  const list = lists.get('roots')
   if (list === undefined) throw new PathError('PATH_TOO_FEW', 'nobody signs roots here')
   const no = (reason: string) => new PathError('PATH_VOTE', reason)
   const keys: Record<string, number> = {}
+  const pictures = new Map<string, number>()
   let agreed: { readonly through: number; readonly authority: number; readonly root: Uint8Array } | undefined
   for (const vote of votes) {
     const by = bytesToHex(vote.head.by), signer = Object.hasOwn(list.signers, by) ? list.signers[by]! : null
@@ -186,22 +195,29 @@ export function checkPath({ from, domain, path, seen }: PathQuestion, { steps, v
     if (signer === null) throw no('it is by somebody who is not on the list')
     if (Object.hasOwn(keys, by)) throw no('two are by the same signer')
     if (vote.head.domain !== `votes/${domain}`) throw no('it is about another domain')
-    const said = readVote(vote.head, opened(vote, from.log).parts), root = said?.root
+    const said = readVote(vote.head, opened(vote, log).parts), root = said?.root
     if (said === null || root === undefined || root === null || root.through === null) throw no('it has to show the step it stands under and a root up to a time')
     if (!sameStep(said.under, step)) throw no('it stands under another step')
     if (vote.head.at === null || Math.max(vote.head.at, root.through) >= signer.until * 60_000) throw no('its signer\'s right had ended')
     if (agreed !== undefined && (root.through !== agreed.through || root.authority !== agreed.authority || compareBytes(root.root, agreed.root) !== 0)) throw no('they do not agree on one root')
     agreed = root
     keys[by] = signer.weight
+    if (root.picture !== undefined) { const hash = bytesToHex(root.picture); pictures.set(hash, (pictures.get(hash) ?? 0) + signer.weight) }
   }
   const sum = (weights: readonly number[]): number => weights.reduce((a, b) => a + b, 0), weight = sum(Object.values(keys))
   if (agreed === undefined || weight < list.need) throw new PathError('PATH_TOO_FEW', `signed with weight ${weight}, and it takes ${list.need}`)
-  if (seen !== undefined && agreed.through < seen.throughMs) throw new PathError('PATH_OLDER', 'an answer before was newer')
+  if (agreed.through < seenMs) throw new PathError('PATH_OLDER', 'an answer before was newer')
+  const picture = [...pictures].find(([, by]) => by >= list.need)?.[0]
   return {
-    answer: check(agreed.root, path, proof),
-    signedBy: { list: name, keys, weight, need: list.need, all: sum(Object.values(list.signers).map(s => s.weight)) },
+    root: agreed.root, picture: picture === undefined ? null : hexToBytes(picture),
+    signedBy: { keys, weight, need: list.need, all: sum(Object.values(list.signers).map(s => s.weight)) },
     asOf: { throughMs: agreed.through, authorityMs: agreed.authority },
     step: { number: step.number, hash: step.hash },
-    signers,
   }
+}
+
+/** Checks all of it and gives the answer with whom it rests on. Throws if anything is wrong or missing. */
+export function checkPath({ from, domain, path, seen }: PathQuestion, { steps, votes, proof }: PathEvidence): PathAnswer {
+  const signers = walkSteps(from, steps, seen?.step), { root, picture: _, ...rest } = checkRoot(signers, domain, votes, seen?.throughMs)
+  return { answer: check(root, path, proof), ...rest, signers }
 }

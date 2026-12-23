@@ -5,9 +5,9 @@
  * then nothing final lies behind it, or it cannot reach the outcome of an entry at all. `domainRules` is everything of the authority that
  * can: an act that changes it waits, and `CHANGES` says for every relation which of the two it is, and why.
  */
-import { templateOf, type PrincipalId } from '@chronolog/canonical'
+import { principalOf, templateOf, type PrincipalId } from '@chronolog/canonical'
 import { keyringSubject, PAGE, SIGNED_IN, type SignerList } from '@chronolog/authority'
-import { AUTHORITY_DOMAIN, delegatedGrants, type AuthorityAssertion, type AuthorityRegisters, type BindRegister } from './datalog-authority.js'
+import { AUTHORITY_DOMAIN, delegatedGrants, deviceSubjectOf, type AuthorityAssertion, type AuthorityRegisters, type BindRegister } from './datalog-authority.js'
 import type { RegistrySegment } from './program-registry.js'
 import type { DomainPrivacy, VerifierBinding } from './log-session-types.js'
 
@@ -161,7 +161,9 @@ function governorsOf(regs: AuthorityRegisters, domain: string, topics: ReadonlyS
     if (reaches && sayOf(regs, g.role).length > 0) take(g.subject, g.role, g.target, g.untilMs, new Set())
   }
   // Whoever approves a proposal has a say through that alone
-  if (regs.quorum !== null && !regs.quorum.approvers.startsWith('holders:')) take(regs.quorum.approvers, 'approver', 'page', undefined, new Set())
+  const approvers = regs.quorum?.approvers
+  if (approvers === 'signers') for (const d of Object.keys(regs.signers.devices)) take(deviceSubjectOf(principalOf(d)), 'approver', 'page', undefined, new Set())
+  else if (approvers !== undefined && !approvers.startsWith('holders:')) take(approvers, 'approver', 'page', undefined, new Set())
   const governors = [...out].sort(([a], [b]) => (a < b ? -1 : 1)).map(([, g]) => g)
   if (!governors.some(everybodys)) return governors
   const except = [...new Set([...[...regs.grants.values()].map(g => [g.subject, g.target] as const), ...delegatedGrants(regs).map(([subject, , target]) => [subject, target] as const)]

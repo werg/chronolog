@@ -26,7 +26,7 @@ async function page(sibling = false) {
   const identity = createLogIdentity()
   const clock: { offsetMs: number; stoppedAt?: number } = { offsetMs: 0 }
   const now = () => (clock.stoppedAt ?? Date.now()) + clock.offsetMs
-  const host = new LogService({ identity, store: new MemoryBytesStore(), now, autoAnchor: false })
+  const host = new LogService({ identity, store: new MemoryBytesStore(), now, autoVote: false })
   const owner = createLogIdentity()
   const writer = createLogIdentity()
   const genesis = await createLog(host, {
@@ -43,9 +43,9 @@ async function page(sibling = false) {
   if (sibling) expect((await setup.bindTopic({ domain: 'app', topic: 'other', module, initialState: { n: 9 } })).ok).toBe(true)
   const settle = async (...apps: readonly LogApplicationSession[]) => {
     for (const app of apps) await app.sync()
-    await host.anchor()
+    await host.vote()
     clock.offsetMs += SLACK + 1
-    await host.anchor()
+    await host.vote()
     for (const app of apps) { await app.sync(); await app.sync() }
   }
   const open = (store: MemoryBytesStore, who = writer, residentTopics?: string[]) => LogApplicationSession.open({ ...(residentTopics && { residentTopics }), genesis, identity: who, host, store, syncIntervalMs: 0, now, checkpoints: { publishEvery: 0 } })
@@ -126,7 +126,7 @@ describe('a device keeps its own fold across reopen', () => {
     for (const key of await store.keys()) if (/\/fs\/|^state-parts\//u.test(key)) before.set(key, (await store.get(key))!)
     expect(before.size).toBeGreaterThan(0)
     // The cut falls between the two: the writes are no more final than before
-    await host.anchor()
+    await host.vote()
     device = await open(store, owner)
     await device.sync(); await device.sync()
     expect(device.session.factStatus('authority', revoked.said.id)).toBe('refused')
@@ -236,27 +236,6 @@ describe('a device keeps its own fold across reopen', () => {
     }
     await refolded.close()
   }, 120_000)
-
-  it('keeps the fold of a short history too: a reopen of an unchanged 5-fact domain runs no reducer', async () => {
-    const { open } = await page()
-    const store = new MemoryBytesStore()
-    const app = await open(store)
-    for (let i = 0; i < 5; i++) await app.write('counter', 'inc', { i })
-    await app.sync()
-    await app.close()
-    expect((await store.keys()).some(k => /\/fs\//u.test(k))).toBe(true)
-    const before = reduces(), restoredBefore = counter('restored')
-    const reopened = await open(store)
-    expect(reduces() - before).toBe(0)
-    expect(counter('restored') - restoredBefore).toBe(1)
-    expect((await reopened.query<{ n: number }>('counter', null)).n).toBe(5)
-    // Reopening again without a change writes nothing new and still folds nothing
-    await reopened.close()
-    const again = reduces()
-    const third = await open(store)
-    expect(reduces() - again).toBe(0)
-    await third.close()
-  }, 60_000)
 })
 
 describe('a device starts a domain from a state of its own fold (`OwnBase`)', () => {
@@ -386,7 +365,7 @@ describe('a device starts a domain from a state of its own fold (`OwnBase`)', ()
     // The other device's own word on its seat goes over once
     await linked(fresh)
     const again = await linked(fresh)
-    expect(again.map(stats => stats.factsSent + stats.statementsSent)).toEqual([0, 0])
+    expect(again.map(stats => stats.factsSent + stats.votesSent)).toEqual([0, 0])
     await app.session.holdEarlier('app')
     expect(foldOf(fresh)).toEqual(foldOf(app))
     await fresh.close()

@@ -14,7 +14,7 @@ const T0 = 1_800_000_000_000, POLICY = { windowMs: 1_000, intervalMs: 0 } as con
 async function service() {
   let now = T0
   const [owner, first, second] = [createLogIdentity(), createLogIdentity(), createLogIdentity()]
-  const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore(), now: () => now, autoAnchor: false })
+  const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore(), now: () => now, autoVote: false })
   const { logId } = await createLog(host, {
     creator: owner, creatorAccountId: 'owner', signers: withPasskey(owner),
     domains: [{ domain: 'notes', isDefaultDomain: true, topics: ['list'], finality: sequencerPolicy(orderingKeyOf(first).publicKeyHex, POLICY) }],

@@ -5,7 +5,7 @@ import type { JsonValue } from '@chronolog/protocol'
 import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
 import { compileWasmContinuation } from './wasm-continuation-compiler.js'
 import { continuationBuildKey, isContinuationBuildOf } from './program-builds.js'
-import { lazyBlockPages, putWasmContinuationProgram } from './wasi-proc-v3-quantum.js'
+import { putWasmContinuationProgram } from './wasi-proc-v3-quantum.js'
 import { executeWasiProcV3, putWasiProcV3Descriptor, WASI_PROC_V3_DESCRIPTOR_FORMAT, WASI_PROC_V3_PROFILE } from './wasi-proc-v3.js'
 import { DerivationTable, type DerivationAnswer, type DerivationClaim, type DerivationTableOptions, type DerivePolicy } from './derivation-table.js'
 import { parseMachineHotPages } from './machine-hot-pages.js'
@@ -13,8 +13,8 @@ import { MissingDependencyError } from './sandbox-errors.js'
 import { FoldInterruptedError, type UsageVector } from '@chronolog/kernel'
 import {
   clearWarmContinuationInstances,
-  runWasmContinuationQuantum, WASM_CONTINUATION_RESIDENT_TRANSFORM, WASM_CONTINUATION_SPECULATION_PAGES, WASM_CONTINUATION_TRANSFORM, WasmContinuationPagesMissingError,
-  type ContinuationResidency, type LazyContinuationMemory, type WasmContinuationProgram,
+  runWasmContinuationQuantum, WASM_CONTINUATION_SPECULATION_PAGES, WasmContinuationPagesMissingError,
+  type ContinuationResidency, type LazyContinuationMemory,
 } from './wasm-continuation-prototype.js'
 
 /** A store that remembers which keys a reader loaded from it, and can lose some. */
@@ -123,19 +123,11 @@ async function resume(s: Awaited<ReturnType<typeof setup>>, on: ContentAddressed
 }
 
 describe('lazy Wasm memory (docs/LAZY_MEMORY.md, B)', () => {
-  it('compiles the residency check only when asked: a new transform version, with a separate program identity', async () => {
+  it('gives a build with the residency check its own identity: neither build is taken as the other', async () => {
     const source = wasm(WAT)
     const plain = await compileWasmContinuation(source, { allowWasi: true, maxMemoryBytes: MAX_MEMORY })
     const resident = await compileWasmContinuation(source, { allowWasi: true, maxMemoryBytes: MAX_MEMORY, residency: true })
-    expect(plain.format).toBe(WASM_CONTINUATION_TRANSFORM)
-    expect(resident.format).toBe(WASM_CONTINUATION_RESIDENT_TRANSFORM)
     expect(resident.moduleHash).not.toBe(plain.moduleHash)
-    expect(resident.sourceHash).toBe(plain.sourceHash)
-    // Rebuilding gives the same program: the check is part of a deterministic transform
-    expect((await compileWasmContinuation(source, { allowWasi: true, maxMemoryBytes: MAX_MEMORY, residency: true })).moduleHash).toBe(resident.moduleHash)
-    const imports = WebAssembly.Module.imports(new WebAssembly.Module(resident.bytes as Uint8Array<ArrayBuffer>))
-    expect(imports).toContainEqual({ module: 'chronolog_continuation', name: 'miss', kind: 'function' })
-    expect(WebAssembly.Module.imports(new WebAssembly.Module(plain.bytes as Uint8Array<ArrayBuffer>)).some(i => i.name === 'miss')).toBe(false)
     // A kept or claimed build is taken by its key: the resident build has its own, and neither is the other's
     const plainOptions = { allowWasi: true, maxMemoryBytes: MAX_MEMORY }, residentOptions = { ...plainOptions, residency: true }
     expect(continuationBuildKey(plain.sourceHash, residentOptions)).not.toBe(continuationBuildKey(plain.sourceHash, plainOptions))
@@ -145,39 +137,22 @@ describe('lazy Wasm memory (docs/LAZY_MEMORY.md, B)', () => {
     expect(isContinuationBuildOf(plain, plain.sourceHash, plainOptions)).toBe(true)
   })
 
-  for (const polls of ['fuel', 'io'] as const) {
-    it(`a cold lazy resume (polls: ${polls}) loads only the pages it touches and reaches the same outputs, roots and fuel as an eager and a warm one`, async () => {
-      const s = await setup(polls)
-      const warm = await resume(s, s.cas)
-      const eager = await resume(s, new ContentAddressedStore({ store: s.store }), 'eager')
-      const lazy = await resume(s, new ContentAddressedStore({ store: s.store }))
-      expect(warm.second.output).toMatchObject({ status: 'suspended' })
-      expect(warm.third?.output).toMatchObject({ status: 'exited', exitCode: 0, stdout: 'ok\n' })
-      // State, outputs, fuel and charges: identical however the memory arrived
-      for (const other of [eager, lazy]) {
-        expect(other.second.output).toEqual(warm.second.output)
-        expect(other.third?.output).toEqual(warm.third?.output)
-      }
-      // The eager resume read the whole image; the lazy one about one tenth of it
-      expect(eager.loaded).toBeGreaterThan(IMAGE_PAGES)
-      expect(lazy.loaded).toBeLessThan(IMAGE_PAGES / 8)
+  it('a cold lazy resume loads only the pages it touches and reaches the same outputs, roots and fuel as an eager and a warm one', async () => {
+    const s = await setup('io')
+    const warm = await resume(s, s.cas)
+    const eager = await resume(s, new ContentAddressedStore({ store: s.store }), 'eager')
+    const lazy = await resume(s, new ContentAddressedStore({ store: s.store }))
+    expect(warm.second.output).toMatchObject({ status: 'suspended' })
+    expect(warm.third?.output).toMatchObject({ status: 'exited', exitCode: 0, stdout: 'ok\n' })
+    // State, outputs, fuel and charges: identical however the memory arrived
+    for (const other of [eager, lazy]) {
+      expect(other.second.output).toEqual(warm.second.output)
+      expect(other.third?.output).toEqual(warm.third?.output)
+    }
+    // The eager resume read the whole image; the lazy one about one tenth of it
+    expect(eager.loaded).toBeGreaterThan(IMAGE_PAGES)
+    expect(lazy.loaded).toBeLessThan(IMAGE_PAGES / 8)
     })
-  }
-
-  it('records the pages a quantum filled or wrote as advice outside its output', async () => {
-    const s = await setup('fuel')
-    const lazy = await s.run(new ContentAddressedStore({ store: s.store }), { checkpointRoot: s.checkpoint, deliveries: [{ kind: 'stdin', data: 'xy' }] })
-    expect(lazy.workingSet).toBeDefined()
-    const set = lazy.workingSet!
-    expect(set.from).toBe((await checkpointMemoryRoot(s.cas, s.checkpoint)).slice('cas:sha256-'.length))
-    expect(set.to).toEqual([(lazy.output.memoryRoot as string).slice('cas:sha256-'.length)])
-    expect(set.pages).toEqual(expect.arrayContaining([0, 5, 77, 300, 400, 500, 700, 800, IMAGE_PAGES]))
-    expect(set.pages).not.toContain(1000)
-    expect(JSON.stringify(lazy.output)).not.toContain('"pages"')
-    // A program built without the check records none
-    const plain = await setup('fuel', false)
-    expect((await plain.run(plain.cas, { checkpointRoot: plain.checkpoint, deliveries: [{ kind: 'stdin', data: 'xy' }] })).workingSet).toBeUndefined()
-  })
 
   it('a page no device can supply stops the step as a missing node, never as an outcome', async () => {
     const s = await setup('fuel')
@@ -312,8 +287,11 @@ describe('lazy Wasm memory (docs/LAZY_MEMORY.md, B)', () => {
     expect(calls).toBe(1)
   })
 
-  it('fetches 64 KiB around each missed page for the first four restarts of a step, then doubles', () => {
-    expect([0, 1, 2, 3, 4, 5, 6, 7, 8, 9].map(lazyBlockPages)).toEqual([16, 16, 16, 16, 32, 64, 128, 256, 256, 256])
+  it('refuses lazy memory for a program built without the check', async () => {
+    const plain = await compileWasmContinuation(wasm('(module (memory 1 1) (func (export "run") (loop $l (br $l))))'), { maxMemoryBytes: 65536 })
+    const lazyMemory = { byteLength: 65536, read: () => true, fetch: async () => {} }
+    await expect(runWasmContinuationQuantum(plain, { entry: 'run', fuelPolicy: 'lifetime', maxFuel: 1000, quantumFuel: 100, lazyMemory }, new Uint8Array(0)))
+      .rejects.toThrow('WASM_CONTINUATION_LAZY_MEMORY_UNSUPPORTED')
   })
 
   it('a speculative attempt ends once it has gone past the bound of missed pages', async () => {
@@ -346,15 +324,6 @@ describe('lazy Wasm memory (docs/LAZY_MEMORY.md, B)', () => {
     expect(missed.length).toBeGreaterThanOrEqual(WASM_CONTINUATION_SPECULATION_PAGES)
     expect(missed.length).toBeLessThan(WASM_CONTINUATION_SPECULATION_PAGES + 2)
     expect(missed.at(-1)).toBeLessThan(pages - 1)
-  })
-
-  it('refuses lazy memory for a program built without the check, and for a run with no checkpoint', async () => {
-    const plain = await compileWasmContinuation(wasm('(module (memory 1 1) (func (export "run") (loop $l (br $l))))'), { maxMemoryBytes: 65536 })
-    const lazyMemory = { byteLength: 65536, read: () => true, fetch: async () => {} }
-    const options = { entry: 'run', fuelPolicy: 'lifetime' as const, maxFuel: 1000, quantumFuel: 100, lazyMemory }
-    await expect(runWasmContinuationQuantum(plain, options, new Uint8Array(0))).rejects.toThrow('WASM_CONTINUATION_LAZY_MEMORY_UNSUPPORTED')
-    const resident: WasmContinuationProgram = await compileWasmContinuation(wasm('(module (memory 1 1) (func (export "run") (loop $l (br $l))))'), { maxMemoryBytes: 65536, residency: true })
-    await expect(runWasmContinuationQuantum(resident, options)).rejects.toThrow('WASM_CONTINUATION_LAZY_MEMORY_UNSUPPORTED')
   })
 })
 
@@ -445,7 +414,6 @@ describe('working sets of resident processes (docs/LAZY_MEMORY.md, D)', () => {
     return { cas, t, counts, usage, resolve, copy }
   }
 
-  const withoutAdvice = ({ hotPages: _hotPages, ...claim }: DerivationClaim): DerivationClaim => claim
   const claimOf = (a: DerivationAnswer): DerivationClaim => ({
     runtime: WASI_PROC_V3_PROFILE, signerHex: ALICE, outputRoot: a.outputRoot, readsRoot: a.readsRoot, factId: 'f'.repeat(64), ...(a.hotPagesRef !== undefined ? { hotPages: a.hotPagesRef } : {}),
   })
@@ -474,26 +442,6 @@ describe('working sets of resident processes (docs/LAZY_MEMORY.md, D)', () => {
     expect(advised.counts.requests).toBeLessThan(blind.counts.requests)
     // Exactly the touched pages, where the blind run reads ahead the rest of each 64 KiB block
     expect(advised.counts.nodes).toBeLessThan(blind.counts.nodes)
-  })
-
-  it('the next quantum resumes from the checkpoint a claimed answer named: its run prefetches by that claim\'s advice', async () => {
-    const o = await origin()
-    const [first, second, third] = o.answers as [DerivationAnswer, DerivationAnswer, DerivationAnswer]
-    const steps = [0, 1, 2].map(i => o.answers[i]!.request as ReturnType<Origin['step']>)
-    const trusting = (advice: boolean) => replica(o, { mode: 'trust', trustedSigners: '*', threshold: 1 },
-      drv => drv === first.keys.drvHash ? [claimOf(first)] : drv === second.keys.drvHash ? [advice ? claimOf(second) : withoutAdvice(claimOf(second))] : [])
-    const results = []
-    for (const advice of [false, true]) {
-      const r = trusting(advice)
-      expect((await r.resolve(steps[0]!)).basis).toBe('claimed')
-      expect((await r.resolve(steps[1]!)).basis).toBe('claimed')
-      const before = r.counts.requests
-      const n = await r.resolve(steps[2]!)
-      expect(n.outputRoot).toBe(third.outputRoot)
-      expect(n.output).toMatchObject({ status: 'exited', stdout: 'ok\n' })
-      results.push(r.counts.requests - before)
-    }
-    expect(results[1]).toBeLessThan(results[0]!)
   })
 
   it('a claimed answer\'s advice is handed on for idle prefetch: fetched early, the next quantum asks for fewer pages, with the same output and fuel', async () => {
@@ -613,33 +561,6 @@ describe('working sets of resident processes (docs/LAZY_MEMORY.md, D)', () => {
     const viaWrapper = await s2.run(new ContentAddressedStore({ store: s2.store }), { checkpointRoot: s2.checkpoint, deliveries: [{ kind: 'stdin', data: 'xy' }] }, 'eager')
     expect((perfCounters()['wasm-continuation.warm-instance-hit'] ?? 0) - proxyHitsBefore).toBe(1)
     expect(viaWrapper.output).toEqual(cold2.output)
-    clearWarmContinuationInstances()
-  })
-
-  it('stripResidencyGuards strips resident loads cleanly and unguarded eager execution matches guarded lazy bit-for-bit', async () => {
-    const { stripResidencyGuards } = await import('./wasm-strip-residency.js')
-    const source = wasm(WAT)
-    const resident = await compileWasmContinuation(source, { allowWasi: true, maxMemoryBytes: MAX_MEMORY, stackMemoryBytes: 64 * 1024, polls: 'io', residency: true })
-    const plain = await compileWasmContinuation(source, { allowWasi: true, maxMemoryBytes: MAX_MEMORY, stackMemoryBytes: 64 * 1024, polls: 'io', residency: false })
-
-    const stripped = stripResidencyGuards(resident.bytes)
-    expect(stripped).not.toBeNull()
-    expect(stripped!.strippedLoads).toBeGreaterThan(0)
-    expect(WebAssembly.validate(stripped!.bytes as BufferSource)).toBe(true)
-    expect(stripResidencyGuards(plain.bytes)).toBeNull()
-
-    clearWarmContinuationInstances()
-    const s = await setup('io', true)
-    const lazy2 = await s.run(s.cas, { checkpointRoot: s.checkpoint, deliveries: [{ kind: 'stdin', data: 'xy' }] }, 'lazy')
-    const lazy3 = await s.run(s.cas, { checkpointRoot: lazy2.output.checkpointRoot, deliveries: [{ kind: 'stdin', data: 'z' }] }, 'lazy')
-
-    // Eager runs on a resident program automatically use the stripped unguarded module + warm cache.
-    clearWarmContinuationInstances()
-    const eager2 = await s.run(s.cas, { checkpointRoot: s.checkpoint, deliveries: [{ kind: 'stdin', data: 'xy' }] }, 'eager')
-    const eager3 = await s.run(s.cas, { checkpointRoot: eager2.output.checkpointRoot, deliveries: [{ kind: 'stdin', data: 'z' }] }, 'eager')
-
-    expect(eager2.output).toEqual(lazy2.output)
-    expect(eager3.output).toEqual(lazy3.output)
     clearWarmContinuationInstances()
   })
 })

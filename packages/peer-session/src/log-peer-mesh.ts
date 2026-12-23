@@ -253,15 +253,16 @@ export class LogPeerMesh {
     host.lifetime.addEventListener('abort', () => { void this.close() }, { once: true })
     this.#unsubscribe.push(host.signals.presence.onChange(() => this.#reconcileSoon()))
     this.#unsubscribe.push(host.session.onPeerFacts(event => {
-      const copies = event.source === 'service' ? event.copies.filter(copy => host.session.isOwnEntry(event.domain, copy))
+      const on = votedOn(event.domain)
+      // A vote goes on wherever it came from: a member that doesn't reach the service counts it, too
+      const copies = event.source === 'service' && on === null ? event.copies.filter(copy => host.session.isOwnEntry(event.domain, copy))
         : event.source === 'store' ? [] : event.copies
       if (copies.length === 0) return
-      const on = votedOn(event.domain)
       // Not back over the link they came by: it already holds them
       for (const link of this.#links.values()) if (link.facts !== event.from) { if (on === null) link.facts.push(event.domain, copies); else link.facts.pushVotes(on, copies) }
     }))
-    this.#unsubscribe.push(host.session.onAnchors((domains, from) => {
-      for (const link of this.#links.values()) if (link.facts !== from) for (const d of domains) link.facts.pushAnchors(d)
+    this.#unsubscribe.push(host.session.onEvidence((domains, from) => {
+      for (const link of this.#links.values()) if (link.facts !== from) for (const d of domains) link.facts.pushEvidence(d)
     }))
     // A group key a link brought opens the group's domains: ask the links for what they hold there
     this.#unsubscribe.push(host.session.onPeerKeys(() => {

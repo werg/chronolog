@@ -205,8 +205,12 @@ export const effectId = (entry: Uint8Array, command: number, slot: string): Uint
 
 /** What lists, votes and stores name: a private entry's copy, so its every byte. In a public domain that is the id itself. */
 export function entryCopy(id: Uint8Array, sealing: EntrySealing | null): Uint8Array {
-  return sealing === null ? id : copyBySealing(id, blake3Sync(encodeKernelCbor([sealing.group, sealing.epoch, sealing.nonce, blake3Sync(sealing.ciphertext)])))
+  return sealing === null ? id : copyBySealing(id, sealingDigest(sealing))
 }
+
+/** What stands for a sealing where the entry is shown opened. */
+export const sealingDigest = ({ group, epoch, nonce, ciphertext }: EntrySealing): Uint8Array =>
+  blake3Sync(encodeKernelCbor([group, epoch, nonce, blake3Sync(ciphertext)]))
 
 /** The same for somebody who gets only the sealing's digest. */
 export const copyBySealing = (id: Uint8Array, sealing: Uint8Array): Uint8Array => hashPair(SENT, id, sealing)

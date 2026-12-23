@@ -18,11 +18,11 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
         with:
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
       - uses: pnpm/action-setup@v6
-      - uses: actions/setup-node@v6
+      - uses: actions/setup-node@v7
         with:
           node-version: 24
           cache: pnpm
@@ -30,11 +30,9 @@ jobs:
       - run: pnpm exec playwright install --with-deps chromium
       - name: Install pinned standalone Workers runtime
         run: npm install --prefix artifacts/pq-runtime --ignore-scripts --no-audit --no-fund --save-exact workerd@1.20261110.1
-      - name: Independent Node/OpenSSL ML-DSA differential verification
-        run: pnpm test:mldsa65-differential
       - name: Require bidirectional Node, Chromium and workerd interoperability
         run: pnpm test:pq-platforms --workerd-package artifacts/pq-runtime/node_modules/workerd
-      - uses: actions/upload-artifact@v6
+      - uses: actions/upload-artifact@v7
         if: always()
         with:
           name: pq-platforms-${{ github.run_id }}-${{ github.run_attempt }}

@@ -38,12 +38,15 @@ export {
   wasmCompileCost,
   type WasmCompileCost,
   loadWasmContinuationCompiler,
+  compileWasmFork,
+  importsFork,
   WASM_CONTINUATION_SIGNAL_EXPORT,
   WASM_CONTINUATION_COMPILER,
   type WasmContinuationCompileOptions,
   type WasmContinuationProgram,
   type ContinuationProfile,
   WASI_PROC_V3_DESCRIPTOR_FORMAT,
+  WASI_PROC_V3_PROCESSES_V1,
   WASI_PROC_V3_PROFILE,
   DerivationNotVerifiableError,
   DerivationRefusedError,
@@ -149,6 +152,7 @@ export {
   BUILD_FORMAT_PREFIX,
   wasiProcV3Build,
   wasiProcV3BuildKey,
+  wasiProcV3BuildSource,
   WASI_PROC_V3_BUILD_FORMAT,
   type BuildSpec,
   type ProgramBuilds,
@@ -176,4 +180,4 @@ export { contentResourceHashes } from '@chronolog/records'
 // A node's stored and transferred body: its canonical bytes, or a compressed frame of them. Hosts
 // that keep content at rest as frames (a shared image store) write and check them with these.
 export { encodeCasBody, decodeCasBody, isCompressedCasBody, compressedCasBodyPlainLength, CAS_COMPRESSION_MIN_BYTES } from '@chronolog/records'
-export { SEQUENCE_VERIFIER_SHA256, SEQUENCE_METERED_VERIFIER_SHA256 } from '@chronolog/materializer'
+export { RECEIPT_VERIFIER_SHA256, RECEIPT_VERIFIER_METERED_SHA256 } from '@chronolog/materializer'

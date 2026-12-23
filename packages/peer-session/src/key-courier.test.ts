@@ -7,12 +7,13 @@ import { createLog, createLogIdentity, LogService, LogSession } from './log-sess
 import { AUTHORITY_DOMAIN, signJoinAttestation } from './datalog-authority.js'
 import { bytesToHex } from '@chronolog/canonical'
 import { notaryPolicy } from './log-anchors.js'
+import { keptLockbox } from './log-testing.js'
 
 /** The test logs' settlement window: long enough for a write to reach the signer on a loaded machine. */
 const SLACK_MS = 2_500
 
 /** The service anchors alone with a short window, so writes become final within a test. */
-const quickFinality = (service: { info(): { readonly anchorKeyHex: string } }) => notaryPolicy(service.info().anchorKeyHex, { slackMs: SLACK_MS, intervalMs: 0 })
+const quickFinality = (service: { info(): { readonly voterKeyHex: string } }) => notaryPolicy(service.info().voterKeyHex, { slackMs: SLACK_MS, intervalMs: 0 })
 
 /** Keys go out on the final authority: learn what the others published, wait until it is final, then deliver. */
 async function keysOut(app: LogApplicationSession): Promise<void> {
@@ -170,7 +171,7 @@ describe('Milestone 3: narrow courier role', () => {
     // The keyring is not online: its admitter states its wrap key and seals it the keys at once
     const wrapKeyHex = bytesToHex(keyring.wrapPublicKey)
     await ownerApp.admitMember({ principalHex: keyring.id, role: 'courier', keyringScope: 'home', wrapKeyHex })
-    expect(await host.fetchLockbox(genesis.logId, 'default', 1, keyring.id)).not.toBeNull()
+    expect(await keptLockbox(host, genesis.logId, 'default', 1, keyring.id, keyring)).not.toBeNull()
     // A wrap key the member published itself is never replaced
     const stated = await ownerApp.session.submitAuthority([{ relation: 'member_wrap_key', principalHex: owner.id, wrapKeyHex }])
     expect(stated.ok).toBe(true)

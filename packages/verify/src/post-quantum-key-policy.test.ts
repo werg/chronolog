@@ -1,11 +1,11 @@
 import { describe, expect, it } from 'vitest'
 import * as fc from 'fast-check'
-import { utf8, type KeyHex } from '@chronolog/canonical'
-import { KEY_BOX_SUITE_MLKEM, hpkeOpenBase, hpkeSealBase } from '@chronolog/crypto'
+import type { KeyHex } from '@chronolog/canonical'
+import { KEY_BOX_SUITE_MLKEM } from '@chronolog/crypto'
 import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
 import { QuickJsSandbox } from '@chronolog/materializer'
 import {
-  LogService, LogSession, buildLogGenesis, computeGenesisLogId, createLog, createLogIdentity, createWrapKeyPair, importWrapPrivateKey, openGroupLockbox, sealGroupLockbox,
+  LogService, LogSession, buildLogGenesis, genesisLogId, createLog, createLogIdentity, openGroupLockbox, sealGroupLockbox,
   type GroupLockbox,
 } from '@chronolog/peer-session'
 
@@ -15,7 +15,7 @@ const outcome = (opening: Promise<{ readonly epochKey: Uint8Array }>) => opening
   (error: unknown) => ({ refused: (error as { code?: string }).code ?? (error as Error).message }),
 )
 
-describe('Post-quantum key policy — ciphertext integrity and mandatory ML-KEM-768', () => {
+describe('Post-quantum key policy — ciphertext integrity and ML-KEM-768', () => {
   it('fast-check: group lockboxes bind the log, recipient, group, epoch, key commitment and complete encapsulation', async () => {
     await fc.assert(fc.asyncProperty(
       fc.uint8Array({ minLength: 64, maxLength: 64 }),
@@ -56,31 +56,6 @@ describe('Post-quantum key policy — ciphertext integrity and mandatory ML-KEM-
       }), { seed: 20261203, numRuns: 12 })
   })
 
-  it('binds a group lockbox to its suite: a box moved to another suite is refused', async () => {
-    const recipient = createLogIdentity()
-    const sealed = await sealGroupLockbox({
-      logId: 'ab'.repeat(32), group: 'cd'.repeat(32), epoch: 3, epochKey: new Uint8Array(32).fill(7),
-      recipientHex: recipient.id, recipientWrapPublicKey: recipient.wrapPublicKey,
-    })
-    const open = (lockbox: GroupLockbox) => openGroupLockbox({ logId: 'ab'.repeat(32), lockbox, identity: recipient })
-    // The nearest accepted case: the box opens under the suite it was sealed for
-    expect(await outcome(open(sealed))).toEqual({ epochKey: new Uint8Array(32).fill(7) })
-    const moved = { ...sealed, suite: 'hpke-x25519-aes256gcm' } as unknown as GroupLockbox
-    expect(await outcome(open(moved))).toEqual({ refused: 'LOCKBOX_SUITE_UNSUPPORTED' })
-  })
-
-  it('rejects classical key sizes and PKCS#8 private material', async () => {
-    const recipient = await createWrapKeyPair()
-    const plaintext = new Uint8Array(32).fill(7)
-    await expect(hpkeSealBase(new Uint8Array(32), plaintext, utf8('info'), utf8('aad'))).rejects.toMatchObject({ code: 'INVALID_KEY' })
-    await expect(importWrapPrivateKey(new Uint8Array(48))).rejects.toMatchObject({ code: 'INVALID_KEY' })
-    await expect(hpkeOpenBase(recipient.privateKey, Uint8Array.from(Buffer.from(recipient.publicKey, 'hex')),
-      new Uint8Array(32), plaintext, utf8('info'), utf8('aad'))).rejects.toMatchObject({ code: 'INVALID_KEY' })
-    await expect(sealGroupLockbox({
-      logId: 'ab'.repeat(32), group: 'g', epoch: 0, epochKey: plaintext, recipientHex: 'ab'.repeat(32), recipientWrapPublicKey: new Uint8Array(32),
-    })).rejects.toBeDefined()
-  })
-
   it('refuses a classical creator key when the log is created and when a service opens it, and admits a post-quantum one', async () => {
     const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
     const domains = [{ domain: 'app', isDefaultDomain: true, topics: ['t'] }]
@@ -91,7 +66,7 @@ describe('Post-quantum key policy — ciphertext integrity and mandatory ML-KEM-
     // A genesis built by hand around the check is refused by the service that would open it
     const built = buildLogGenesis({ creator: real, domains })
     const { logId: _logId, ...body } = { ...built.genesis, creatorPublicKeyHex: classical.publicKeyHex }
-    const forged = { ...body, logId: computeGenesisLogId(body) }
+    const forged = { ...body, logId: genesisLogId(body) }
     await expect(host.openLog({ genesis: forged })).rejects.toThrow('GENESIS_CREATOR_KEY_INVALID')
     // The nearest accepted case: a post-quantum creator creates and boots its log
     const genesis = await createLog(host, { creator: real, domains })

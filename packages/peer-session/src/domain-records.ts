@@ -8,11 +8,11 @@
  */
 import { STANDARD_AUTHORITY_RULES_REF } from '@chronolog/authority'
 import { DEFAULT_COST_SCHEDULE, type CostSchedule, type FactLabel } from '@chronolog/kernel'
-import { assertKnownOptions, hexToBytes, optionKeys, principalIdHexSync } from '@chronolog/canonical'
+import { assertKnownOptions, optionKeys, principalOf } from '@chronolog/canonical'
 import { assertSettlementOptions, DEFAULT_SETTLEMENT, settlementPolicyProblem, type SettlementPolicy } from './log-anchors.js'
 import type { AnchorBinding, DomainOptions, DomainPrivacy, DomainRecord, OrderingLane, VerifierBinding } from './log-session-types.js'
 import { REGISTRY_NAME, SEQUENCE_REGISTRY, STANDARD_REGISTRY, STANDARD_USES } from './program-registry.js'
-import { genesisSignersProblem } from './authority-signers.js'
+import { genesisSignersProblem, type GenesisSigners } from './authority-signers.js'
 import { isSequencePolicy, sequenceMembers, sequencePolicyProblem, type SequencePolicy } from './settled-sequence.js'
 
 /** The position the genesis seeds every authority register at (`from` of a register's first segment). */
@@ -224,11 +224,15 @@ export function genesisRecordsProblem(genesis: {
       topics.add(t)
     }
   }
+  if (marked === null) return 'DOMAIN_RECORD_INVALID: one of a log\'s domains is marked default'
   if (genesis.signals === authorityDomain || !names.has(genesis.signals as string)) return 'GENESIS_SIGNALS_INVALID: signals name one of the genesis\'s domains'
   const policies = [genesis.authorityFinality as VerifierBinding, ...(genesis.domains as DomainRecord[]).map(r => r.finality)].map(b => b.policy)
+  const { devices, proofs, helpers, by, roots, list } = genesis.signers as GenesisSigners
+  const signs = new Set([...devices, ...Object.keys(proofs), ...Object.keys(helpers?.weights ?? {}), ...by === null ? [] : [by], ...roots.keys, ...list.keys])
   return orderingKeyProblem(policies, key => key === genesis.creatorPublicKeyHex ? 'is the creator’s device'
     : genesis.trustedIssuers.includes(key) ? 'signs guests in'
-      : genesis.grants.some(g => g.subject === `pid:${principalIdHexSync(hexToBytes(key))}`) ? 'holds a role' : null)
+      : signs.has(principalOf(key)) ? 'has a say in who signs'
+        : genesis.grants.some(g => g.subject === `pid:${principalOf(key)}`) ? 'holds a role' : null)
 }
 
 /** Throw the refusal `genesisRecordsProblem` names, if any. */

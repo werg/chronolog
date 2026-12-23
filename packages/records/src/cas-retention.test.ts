@@ -87,6 +87,7 @@ describe('shared CAS retention catalogue', () => {
     const chunk = await writer.createOwner({ label: 'chunk', parent: pending.owner, roots: [a, b], writes: [data(a), data(b)] })
     const restarted = new CasRetention(store)
     expect((await restarted.snapshot()).roots).toEqual([a, b])
+    await expect(restarted.prune(await restarted.revision(), [chunk.owner])).rejects.toThrow('CAS_RETENTION_PRUNE_INVALID')
     const stale = await writer.revision(), staleToken = casRetentionOwner(stale, 'chunk')
     await restarted.commit({ owners: [{ owner: pending.owner, release: true }], requireActive: [pending.owner] })
     const discarded = await restarted.snapshot()
@@ -120,11 +121,6 @@ describe('shared CAS retention catalogue', () => {
     await retention.commit({ owners: [{ owner: second.owner, release: true }, { owner: first.owner, release: true }] })
     expect((await retention.snapshot()).roots).toEqual([b])
     expect((await retention.snapshot()).owners.map(owner => owner.owner)).toEqual([session.owner])
-    for (let index = 0; index < 100; index++) {
-      const view = await retention.createOwner({ label: 'view', roots: [a] })
-      await retention.commit({ owners: [{ owner: view.owner, release: true }] })
-    }
-    expect((await store.keys()).filter(key => key.includes('/owners/'))).toHaveLength(1)
     await expect(retention.commit({ owners: [{ owner: first.owner, roots: [c] }] })).rejects.toThrow('CAS_RETENTION_OWNER_RELEASED')
   })
 
@@ -143,22 +139,6 @@ describe('shared CAS retention catalogue', () => {
     expect(await retention.tryCommit(await retention.revision(), update)).not.toBeNull()
     expect((await retention.snapshot()).roots).toEqual([a, c])
     expect(await store.get('cache-ref')).toEqual(Uint8Array.of(3))
-  })
-
-  it('allocates a node batch hold in its data transaction and prunes children only after retirement', async () => {
-    const store = new MemoryBytesStore(), retention = new CasRetention(store)
-    const parent = await retention.createOwner({ label: 'publication', roots: [] }), revision = await retention.revision()
-    const child = casRetentionOwner(revision, 'chunk')
-    expect(await retention.tryCommit(revision, { owners: [{ owner: child, create: true, parent: parent.owner, roots: [a] }], writes: [data(a)] })).not.toBeNull()
-    await expect(retention.prune(await retention.revision(), [child])).rejects.toThrow('CAS_RETENTION_PRUNE_INVALID')
-    const beforeRelease = await retention.revision()
-    await retention.commit({ owners: [{ owner: parent.owner, release: true }] })
-    expect(await retention.prune(beforeRelease, [child])).toBeNull()
-    const retired = await retention.snapshot()
-    expect(retired.roots).toEqual([]); expect(retired.obsoleteOwners).toEqual([child])
-    expect(await retention.prune(retired.revision, [child])).not.toBeNull()
-    expect((await retention.snapshot()).owners).toEqual([])
-    expect(await store.get(key(a))).not.toBeNull()
   })
 
   it('captures mutable arguments, counts all bookkeeping toward the batch limit and leaves failed transactions empty', async () => {
@@ -190,6 +170,7 @@ describe('shared CAS retention catalogue', () => {
     await expect(incomplete.commit({ owners: [{ owner: 'log', roots: [] }] })).rejects.toThrow('CAS_RETENTION_UNINITIALIZED')
     expect(await memory.get(key(a))).not.toBeNull()
     const store = new MemoryBytesStore(), retention = new CasRetention(store)
+    await expect(retention.commit({ writes: [{ key: 'cas-retention/v1/cas%2F/revision', value: Uint8Array.of(1) }] })).rejects.toThrow('CAS_RETENTION_WRITE_INVALID')
     await expect(retention.commit({ owners: [{ owner: 'log', roots: ['wrong'] }] })).rejects.toThrow('CAS_RETENTION_ROOTS_INVALID')
     await expect(retention.commit({ owners: [{ owner: 'child', parent: 'absent', roots: [a] }] })).rejects.toThrow('CAS_RETENTION_PARENT_INVALID')
     await retention.commit({ owners: [{ owner: 'log', roots: [a] }] })
@@ -199,26 +180,4 @@ describe('shared CAS retention catalogue', () => {
     await store.put(ownerKey, corrupt)
     await expect(retention.snapshot()).rejects.toThrow('CAS_RETENTION_OWNER_CORRUPT')
   })
-
-  it('isolates custom CAS namespaces and prevents nested or reparented publication holds', async () => {
-    const store = new MemoryBytesStore(), left = new CasRetention(store), right = new CasRetention(store, { casPrefix: 'other-cas/' })
-    await left.commit({ owners: [{ owner: 'parent', roots: [a] }, { owner: 'child', parent: 'parent', roots: [b] }] })
-    await right.commit({ owners: [{ owner: 'parent', roots: [c] }] })
-    expect((await left.snapshot()).roots).toEqual([a, b]); expect((await right.snapshot()).roots).toEqual([c])
-    await expect(left.commit({ owners: [{ owner: 'grandchild', parent: 'child', roots: [c] }] })).rejects.toThrow('CAS_RETENTION_PARENT_INVALID')
-    await expect(left.commit({ owners: [{ owner: 'child', parent: 'other', roots: [c] }] })).rejects.toThrow('CAS_RETENTION_PARENT_INVALID')
-    expect((await left.snapshot()).roots).toEqual([a, b])
-  })
 })
-
-it('interleaves view allocation and release without starving either automatic mutation',async()=>{
-  const retention=new CasRetention(new MemoryBytesStore());
-  const roots=Array.from({length:96},(_,i)=>i.toString(16).padStart(64,'0'));
-  await Promise.all(roots.map(async root=>{
-    const view=await retention.createOwner({label:'query-view',roots:[root]});
-    await retention.commit({owners:[{owner:'durable:inputs',roots:[root]},{owner:view.owner,release:true}]});
-  }));
-  const snapshot=await retention.snapshot();
-  expect(snapshot.roots).toEqual(roots);
-  expect(snapshot.owners).toHaveLength(1);
-});

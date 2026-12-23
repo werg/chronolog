@@ -11,16 +11,16 @@ import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
 import type * as Mldsa65 from '../../protocol/src/mldsa65.js'
 import { genesisRecordOf } from './log-session-genesis.js'
 import { admitAs, AUTHORITY_DOMAIN, createAuthorityEntry, signHostRequest, signJoinAttestation, verifyHostRequestSignature } from './datalog-authority.js'
-import { anchorHeader, anchorStatementHash, signAnchorStatement, verifyAnchorHeader, verifyAnchorStatement, type AnchorStatement } from './log-anchors.js'
+import { entryHolds, entryRow, votesRecord } from './entry-log.js'
 import type { LogApplicationSession } from './log-application.js'
 import { LogAuthorityView } from './log-authority-view.js'
 import { encodePeerFactMessage, memoryFrameLanePair, PeerFactLink } from './log-peer-facts.js'
 import { closePagesAfterEach, meshPage, SECRET } from './log-peer-mesh-fixture.js'
 import { buildLogGenesis, createLog, createLogIdentity, LogService, LogSession } from './log-session.js'
+import type { DomainRecord } from './log-session-types.js'
 import { sealGroupLockbox } from './log-session-identity.js'
-import { signCheckpointClaim, verifyCheckpointClaim } from './log-signatures.js'
-import { checkedEntry } from './log-entries.js'
 import { encodeLogWire } from './log-wire.js'
+import { signedVote, votesBy } from './votes.fixture.js'
 
 /** How many more checks this device can make before it fails; the module sits under every caller. */
 const device = vi.hoisted(() => ({ checks: Infinity }))
@@ -44,19 +44,16 @@ afterEach(recover)
 closePagesAfterEach()
 
 describe('a signature that this device could not check', () => {
-  it('is neither good nor bad, whoever asks', () => {
+  it('is neither good nor bad, whoever asks', async () => {
     const me = createLogIdentity(), logId = 'ab'.repeat(32), now = 1_700_000_000_000
     const signer = { publicKey: me.publicKey, signingSeed: me.signingSeed }
-    const statement = signAnchorStatement(me, { logId, domain: 'feed', seq: 0, prev: null, atMs: now, covers: [] })
-    const claim = signCheckpointClaim(signer, { logId, domain: 'feed', throughMs: now, stateRoot: 'cd'.repeat(32) })
-    const request = signHostRequest({ action: 'pull', logId, body: {}, issuedAtMs: now, signer })
+    const vote = entryRow(logId, votesRecord({ domain: 'feed', privacy: { content: 'public' } } as DomainRecord), (await signedVote(me, { logId, domain: 'feed', at: now })).entry).outer
+    const request = signHostRequest({ to: 'https://service.test', action: 'read', logId, body: {}, issuedAtMs: now, signer })
     const { genesis } = buildLogGenesis({ creator: me, creatorAccountId: 'me', createdAtMs: now })
     const entry = written(me, { logId: genesis.logId, domain: AUTHORITY_DOMAIN, at: now, says: [{ relation: 'admit', value: {} }] })
     const signed: SignedClaim = { payload: { format: CLAIM_FORMAT, kind: 'audit', outputRef: `cas:sha256-${'ab'.repeat(32)}`, verdict: 'approved' }, signer: me.publicKeyHex, signature: '00'.repeat(3309) }
     const askers: [string, () => unknown, unknown][] = [
-      ['anchor', () => verifyAnchorStatement(statement), true],
-      ['anchor header', () => verifyAnchorHeader(anchorHeader(statement)), true],
-      ['checkpoint', () => verifyCheckpointClaim(claim), true],
+      ['entry', () => entryHolds(vote, me.publicKey), true],
       ['request', () => verifyHostRequestSignature(request), true],
       ['entry', () => checkedEntry(genesis, genesisRecordOf(genesis, AUTHORITY_DOMAIN)!, entry.entry, entry.keys) !== null, true],
       ['claim', () => verifyClaim(signed), false],
@@ -206,18 +203,16 @@ describe('what a peer sends', () => {
     expect(await give(b.session, 'feed', facts)).toMatchObject({ accepted: ids, rejected: 0 })
     expect(held()).toBe(3)
 
-    // Statements of a signer: one after the other
-    const statements: AnchorStatement[] = []
-    for (let seq = 0; seq < 3; seq++) {
-      const last = statements.at(-1)
-      statements.push(signAnchorStatement(a.identity, { logId: a.logId, domain: 'feed', seq, prev: last === undefined ? null : anchorStatementHash(last), atMs: Date.now(), covers: [] }))
-    }
-    const count = (): number => b.session.anchorStatements('feed').filter(s => s.signer === a.publicKeyHex).length
+    // Votes: one after the other
+    const votes: Awaited<ReturnType<typeof signedVote>>[] = []
+    const before = votesBy(b.session, 'feed', a.publicKeyHex), at = Date.now()
+    for (let i = 0; i < 3; i++) votes.push(await signedVote(a.identity, { logId: a.logId, domain: 'feed', at: at + i, after: (votes.at(-1) ?? before.at(-1))?.id }))
+    const count = (): number => votesBy(b.session, 'feed', a.publicKeyHex).length - before.length, entries = votes.map(v => v.entry)
     failAfter(2)
-    await expect(b.session.ingestPeerAnchors('feed', statements)).rejects.toThrow(HostFaultError)
+    await expect(b.session.ingestPeerVotes('feed', entries)).rejects.toThrow(HostFaultError)
     expect(count()).toBe(2)
     recover()
-    expect(await b.session.ingestPeerAnchors('feed', statements)).toMatchObject({ rejected: 0 })
+    expect(await b.session.ingestPeerVotes('feed', entries)).toMatchObject({ rejected: 0 })
     expect(count()).toBe(3)
   }, 120_000)
 })

@@ -4,7 +4,7 @@ A batch program is a WebAssembly module that keeps its state in trees, one for e
 gives their new roots, one outcome for each fact and the nodes that are new. It is for programs whose rules are too much work for a reducer that runs
 once for each fact, such as a ledger.
 
-The code is in `packages/materializer/src`:
+The code is in `packages/materializer/src`, unless a path says otherwise:
 
 | File | What it holds |
 |---|---|
@@ -14,6 +14,8 @@ The code is in `packages/materializer/src`:
 | `state-node.ts` | How a node of a state lies in the content store. Described only there, and used for the trees of domains and pages too |
 | `batch-nodes.ts` | The nodes a run reads and makes, and that each of them is the right one |
 | `batch-machine.ts` | One instance of a module, called under the meter |
+| `packages/peer-session/src/batch-config.ts` | What a binding and a question look like in a log |
+| `packages/peer-session/src/batch-binding.ts` | A log's binding: what is missing is fetched, and the call goes on |
 | `rust/batch-fixture` | The program of the tests. It pays, and it misbehaves in every way we know |
 
 ## What a caller does
@@ -35,6 +37,43 @@ const result = program.run(context, { topics, sinceMs, facts, bounds }, host)   
   goes back: if it does, the call throws `BatchFaultError` with `time`. That is all `sinceMs` is for. No outcome may depend on it: whoever judges a single
   step does not have it.
 - **How facts are cut into batches changes nothing**: not a root, not an outcome. Nor does it matter whether an instance is warm or fresh.
+
+## In a log
+
+A log runs one under the interpreter `batch`. All topics of the program are bound together:
+
+```ts
+await session.bindTopic({
+  domain: 'bank', topic: ['account/*', 'asset/*'], interpreter: 'batch', module: 'cas:sha256-…',
+  config: batchConfig(programsOwnBytes),            // and the limits, BATCH_LIMITS if you name none
+  initialState: await putGenesis(cas, genesisBytes),
+})
+const { topics } = await session.boundOf('bank', 'account/*', payload)
+await session.authorCommand({ domain: 'bank', topic: topics[0].name, command: 'entry', input: payload })
+await session.query('bank', 'account/*', { name: 'ledger/read/1', ask })        // also queryFinal and queryAtSnapshot
+```
+
+| Call of `LogSession` | What it gives |
+|---|---|
+| `bindTopic`, `rebindTopic` | Tries it first on this device: `BATCH_GENESIS_REFUSED` if the program doesn't take what it is to begin with, `BATCH_PROGRAM_NOT_FOLLOWED` if it can't take the topics over. Then nothing is written |
+| `refusedPrograms` | The bindings in the log whose program couldn't take over, why, and which program goes on instead |
+| `boundOf` | The topics a payload uses, and its fuel. `null`: it would be refused with `program:work_limit`. `BATCH_PROGRAM_FAULT`: the module broke the interface, and says how |
+| `query`, `queryFinal`, `queryAtSnapshot` | The program's answer in bytes. `BATCH_INTERFACE_UNKNOWN` if it doesn't offer that interface, with those that it offers |
+| `batchTopics` | The names of the topics that have something in them |
+| `changes` | What differs between two snapshots or two states that `finalState` gave, topic by topic. From `null` it is everything. `BATCH_CHANGES_OTHER_PROGRAM`: begin again from `null` |
+| `finalState` | Where the final state lies, the root over all topics, the cut and the binding |
+| `prove` | A witness for what a final state has at a path, or that it has nothing there. The path begins with the topic. It leads to the root over all topics |
+| `requestOf` | The hash that the ids of a write's effects are made from |
+
+- **What runs it is loaded when a log has such a binding**, and never before. A log without one loads nothing of it.
+- **A module that is no program, a config or a beginning that it doesn't take** don't stop the log: every device refuses its facts alike.
+- **`factFuel` of the domain has to be at least what a fact can count** (`fuel` of `boundOf`). Otherwise it is refused with `FACT_FUEL_EXCEEDED`.
+- **A part of the state that can't be read is no outcome.** The fold stops before that fact and shows what came before it (`interruptedFolds`). It goes on
+  when the part is there.
+- **A session merges what was only added** when a fold ends. What a `merge` can't put in yet waits in the topic and is stored with it.
+- **A final state can be written down** (`state` of `finalState`) and used later, as long as its parts are there. The device keeps those of the last ones only.
+- **`prove` reads trees of our kind** (`rust/core/tree`). A program that keeps another kind gets `BATCH_PROOF_FORMAT` below its topics.
+- **Opening reads the top of the state.** A payment then reads the parts on its way: with 3,000 rows, 4 parts and 7.
 
 ## Topics
 
@@ -64,10 +103,37 @@ most 512, with what is done to each.
   as if the part were missing, so a wrong one costs a fetch and never changes an outcome.
 - **The root over all topics is the caller's.** The module never sees the list of them.
 
+## In a private domain
+
+A session does all of this by itself. A program has to bring what `BatchTopic.keys` and `BatchContext.stateKey` say: trees whose places stand under keys.
+
+- **Each topic has two keys for each epoch of the group,** those of its place in the domain's tree (`['tree', topic]`, docs/STATE_TREE.md, §8.6). The number of a key
+  is the epoch's. The program gets those of all epochs until now and writes with the last one.
+- **A fact writes with the key of its place in the log**, so every device gets the same roots. Where an epoch ends, a call ends too. What was only added is put in with the
+  key of when it was added: its epoch stands before it (4 bytes, the lower one first), also in `waiting`. A program that takes over writes with the key of its own place.
+- **After a new epoch a topic stays as it is**, and only what changes stands under the new key. The rest of the domain's state is written anew.
+- **Before the group has its first key**, a domain with a program has no state. The program begins under that key.
+- **The nodes lie sealed at the service**, each with the group's key of when it was made, and it names the epoch. The service sees how many there are, how large they are, which
+  one leads to which, their `level` and `near`, and when they are read. It sees no row, no key of one, and not which content a row names.
+- **Name a fact's content by its own hash** (`content` of `authorCommand`). The fact then declares a sealed copy, and so shows nobody which module or file it is. The
+  program learns the content's own hash, once all of the copy was opened and is what it says. Anything else that is declared stands for itself. Content that
+  the service has in the clear already stays there.
+- **Whoever reads a row can fetch what it names** (`fetchContent`). Before that a device doesn't know where it lies.
+- **A device that lacks a key has no outcome** for what needs it. The fold stops there (`key-missing`) and goes on when the key is there.
+- **A witness for something that isn't there shows places of other rows**, and so does one for a row that comes or goes. From a place anyone can try out what the key is. So
+  `prove` refuses it (`STATE_TREE_NEIGHBOUR`) unless the caller says `neighbours: true`.
+
 ## A fact that is its own entry
 
 A payload may bear its author's own signature. Then `bound` also says whose it is, its id, its dates and which signature is to be checked. What proves the
 payload and is not in its id stands beside it as `seal`. With a wrong seal there is no `entry`, and `run` refuses the fact.
+
+## Asking another module
+
+A fact can ask another module what it says of a step that was made elsewhere (`judges`, with the number of the fact that asks). **It may ask only the modules
+that it declares** (`content` of the fact, which its id has to cover). A log orders a fact once what it declares is there, so the module can be had. For any
+other there is no verdict, and nobody looks for it. Otherwise one fact that names a module nobody has would stop the log for good. There is no verdict either
+if the content is no program.
 
 ## Following another program
 
@@ -82,6 +148,11 @@ caller calls again with that.
 - **It can be done in advance.** The result depends on the topic, its name and the two configs, and on nothing else. As long as the topic's root is the
   same, so is the result. Whoever finds the result missing makes it then.
 - **All or none.** If the program refuses one topic, the program before it goes on for all.
+- **A log tries each change once**, at its place in the order, one after the other. A program that comes third follows the second, also on a device that hears
+  of both at once: so the binding lists what was bound before (`earlier`). A refused program isn't tried again. If the topics would let it later, bind it again.
+- **What a program couldn't put in** (`waiting`) is given to the next one's `merge`, as the last one wrote it, after the conversion.
+- **A program that never began** leaves nothing to go on from: it can't run, or didn't take what it was to begin with. The next one begins afresh.
+- **Between a batch program and a module of JavaScript** no topic can go over: one keeps trees and the other values.
 - **`program:failed`** means that the module itself failed: it trapped, did not end, broke the interface or does not take the config. All devices see that
   alike, so it is a refusal. What this device lacks, or fails at, is thrown and tried again.
 
@@ -127,6 +198,8 @@ everything. If it fails there too, its outcome is `program:work_limit`, and all 
 - **What it costs:** a fact that makes the module run without end takes four times what a batch may take, about 1.7 × 10^10 instructions, on every device.
 - **Not settled by `judge`:** it runs a step from its evidence and loads no nodes. If the module fails at a fact only while it loads or writes, a judge finds another outcome than
   `run`. So a vault needs a program whose `bound` is true.
+- **A step that needed a verdict itself** gets one from its own log's `judge`, and none from another program: that would go on without end. So nobody can be
+  convicted there of a wrong outcome of such a step.
 
 ## Work
 

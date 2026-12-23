@@ -3,7 +3,7 @@ import { mkdir, open, readFile, stat, writeFile } from 'node:fs/promises'
 import { basename, dirname, extname, join, resolve } from 'node:path'
 import process from 'node:process'
 import { parseArgs } from 'node:util'
-import type { BindRegister, DomainLogGenesis } from '@chronolog/peer-session'
+import type { BindRegister } from '@chronolog/peer-session'
 import { parseChronologGitUrl, parseGitRemotePushOptions, planGitMirror } from './git-remote-chronolog.js'
 import { verifyOuterShellArtifact } from './release-channel-client.js'
 import { CHRONOLOG_VERSION } from '@chronolog/protocol'
@@ -906,7 +906,7 @@ async function inspectSqliteDevice(
   opId?: string,
 ): Promise<Record<string, unknown>> {
   const { NativeBytesStore } = await import('@chronolog/peer-session/native')
-  const { LogSessionStore, computeGenesisLogId } = await import('@chronolog/peer-session')
+  const { LogSessionStore, isGenesisOf } = await import('@chronolog/peer-session')
   const store = await NativeBytesStore.open(devicePath)
   try {
     if (logId === undefined) {
@@ -921,7 +921,7 @@ async function inspectSqliteDevice(
     const state = await new LogSessionStore(store, logId).load(() => undefined)
     if (state === null) throw new Error(`INSPECT_LOG_NOT_FOUND:${logId}`)
     const genesis = state.genesis
-    if (genesis.logId !== logId || computeGenesisLogId(genesis) !== logId) throw new Error('INSPECT_GENESIS_MISMATCH')
+    if (!isGenesisOf(genesis, logId)) throw new Error('INSPECT_GENESIS_MISMATCH')
     const domains = genesis.domains.map(({ domain }) => ({
       domain, facts: new Set(state.domains.get(domain)?.entries.map(row => row.id)).size, checkpoint: state.checkpointBases.has(domain),
     }))
@@ -1000,10 +1000,9 @@ async function cmdInspect(args: readonly string[], cwd: string, out: (s: string)
   }
 
   if (report === null) {
-    const { computeGenesisLogId, decodeKernelCbor } = await import('@chronolog/peer-session')
+    const { readGenesis } = await import('@chronolog/peer-session')
     try {
-      const genesis = decodeKernelCbor(rawBytes) as DomainLogGenesis
-      if (genesis.v !== 2 || !Array.isArray(genesis.domains) || computeGenesisLogId(genesis) !== genesis.logId) throw new Error('Invalid genesis')
+      const genesis = readGenesis(rawBytes)
       report = { kind: 'genesis', logId: genesis.logId, domains: genesis.domains }
     } catch {
       throw new Error(`INSPECT_UNRECOGNIZED_FORMAT:${fullPath}`)

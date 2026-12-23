@@ -24,10 +24,11 @@ import { decodeCasNode, type ContentAddressedStore } from '@chronolog/records'
 import { bindingProgramHash, opensWrites, type BindRegister } from './datalog-authority.js'
 import { DEFAULT_INTERPRETER, QUICKJS_INTERPRETER_REF } from './program-registry.js'
 import type { LogAuthorityView } from './log-authority-view.js'
-import { bindingDerivations, isDeterministicSandboxCode, ModulePrograms, type ModuleProgram } from './log-programs.js'
+import { bindingDerivations, isDeterministicSandboxCode, ModulePrograms, type LogProgram } from './log-programs.js'
 import type { LogBranchExportCasOptions, LogBranchExportedCasNode, SessionBranchEngine } from './log-branch.js'
 import type { DerivationModule } from './log-session-derivations.js'
 import type { DerivationAnswer } from '@chronolog/materializer/derivation-table'
+import type { ProgramBuilds } from '@chronolog/materializer'
 import type {
   DomainRecord,
   DomainLogGenesis,
@@ -40,7 +41,7 @@ import type {
   SessionForkResult,
   SettledCommandRecord,
 } from './log-session-types.js'
-import { type GroupEpochSpec, groupEpoch } from './log-session-genesis.js'
+import { defaultDomainOf, type GroupEpochSpec, groupEpoch } from './log-session-genesis.js'
 import { createLog } from './log-session-authority-commands.js'
 import { openOwn } from './log-session-authoring.js'
 import type { LogSession } from './log-session.js'
@@ -52,7 +53,7 @@ export interface LogSessionBranchesAccess {
   readonly engines: Map<string, DomainFoldEngine>
   readonly domainOfTopic: LogSession['domainOfTopic']
   readonly modulePrograms: ModulePrograms | null
-  programFor(b: BindRegister): Promise<ModuleProgram>
+  programFor(b: BindRegister): Promise<LogProgram>
   queryEngine(engine: DomainFoldEngine, topic: string, input: unknown, programs?: ModulePrograms | null): Promise<unknown>
   readonly now: () => number
   readonly getGroupKey: LogSession['getGroupKey']
@@ -79,6 +80,8 @@ export interface LogSessionBranchesAccess {
   }): Promise<number>
   /** The latest derivation answer the session learned for a descriptor (`cas:sha256-…`). */
   latestAnswer(fn: string): DerivationAnswer | undefined
+  /** The program builds a run for `topic` of `domain` takes instead of compiling (`LogSession.programBuilds`). */
+  buildsFor(domain: string, names: readonly string[]): ProgramBuilds
   readonly programs: Map<string, DomainProgram>
   readonly initialBindings: Array<{ domain: string; topic: string; programHash: string; initialState: unknown }>
   baseEngine(domain: string): Promise<DomainFoldEngine>
@@ -213,6 +216,19 @@ const FORK_OPTIONS = optionKeys<SessionForkOptions>()(['lifetime', 'forkMode', '
 const CLEAN_FORK_SQL_OPTIONS = optionKeys<NonNullable<SessionForkOptions['cleanForkSql']>>()(['driver', 'cas', 'sourceDbRoot', 'permittedTables', 'permittedContentRefs'])
 
 /**
+ * The builds a branch's runs take: the session's, by its rules. One a branch's run made stays in
+ * the branch, beside the overlay that holds it, and is never claimed.
+ */
+function branchBuilds(session: ProgramBuilds): ProgramBuilds {
+  const own = new Map<string, string>()
+  return {
+    find: (key, pinned) => own.get(key) ?? session.find(key, pinned),
+    built: (key, programRef) => { own.set(key, programRef.slice('cas:sha256-'.length)) },
+    claims: key => session.claims(key),
+  }
+}
+
+/**
  * Open a stateful local in-memory branch over `domain`'s real `DomainFoldEngine`.
  * Runs real bindings, derivations (`chronolog:derive`), and `applyFrom` without mutating or
  * publishing to the parent log, and can reset/rebase onto the parent log's latest state.
@@ -276,6 +292,7 @@ export async function openBranch(session: LogSessionBranchesAccess, domain: stri
             } : {}),
             onHostHolds: hashes => session.noteHostHolds(hashes),
             earlierAnswer: fn => session.latestAnswer(fn),
+            builds: branchBuilds(session.buildsFor(binding.domain, binding.topics)),
           })
         },
       })
@@ -297,7 +314,7 @@ export async function openBranch(session: LogSessionBranchesAccess, domain: stri
     const bindingsAtCut: ReadonlyMap<string, BindRegister> = session.authorityView?.bindings(Number.MAX_SAFE_INTEGER) ?? new Map()
     for (const binding of bindingsAtCut.values()) {
       if (binding.domain !== domain) continue
-      clone.registerProgram(overlayPrograms.forBinding(binding))
+      clone.registerProgram(await overlayPrograms.prepare(binding))
       if (needsTrackedBindingSync(clone, binding)) await syncTrackedBinding(clone, binding, overlayPrograms, exactNames(bindingsAtCut.values()))
     }
     for (const hash of clone.topicPrograms().values()) {
@@ -307,7 +324,7 @@ export async function openBranch(session: LogSessionBranchesAccess, domain: stri
         if (options.scratchpad === true) throw new SessionError('BRANCH_SCRATCHPAD_UNSUPPORTED_PROGRAM')
         continue
       }
-      clone.registerProgram(overlayPrograms.forBinding(binding))
+      clone.registerProgram(await overlayPrograms.prepare(binding))
     }
     return clone
   }
@@ -604,7 +621,7 @@ export function forkStateDigest(state: unknown): string {
 export async function fork(session: LogSessionBranchesAccess, options: SessionForkOptions): Promise<SessionForkResult> {
   assertKnownOptions(options, FORK_OPTIONS, 'LogSession.fork')
   assertKnownOptions(options.cleanForkSql, CLEAN_FORK_SQL_OPTIONS, 'LogSession.fork cleanForkSql')
-  const domainName = options.domain ?? [...session.domainSpecs.keys()][0]!
+  const domainName = options.domain ?? defaultDomainOf(await session.logGenesis()).domain
   const spec = session.domainSpecs.get(domainName)
   if (!spec) throw new Error(`SESSION_UNKNOWN_DOMAIN:${domainName}`)
   await session.holdEarlier(domainName)

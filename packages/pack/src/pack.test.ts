@@ -4,22 +4,17 @@ import { ownedTempDir } from '../../../tools/lib/owned-temp.mjs'
 import { join } from 'node:path'
 import { gzipSync } from 'node:zlib'
 import { describe, expect, it } from 'vitest'
-import { utf8 } from '@chronolog/canonical'
 import { createLog, createLogIdentity, generateEpochKey, groupEpoch, LogApplicationSession, LogService } from '@chronolog/peer-session'
-import { evaluateDerivation, QuickJsSandbox } from '@chronolog/materializer'
-import { casRef, ContentAddressedStore, MemoryBytesStore, putDerivationNode, putPackageDag } from '@chronolog/records'
+import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
 import {
   createDeterministicTar,
-  formatLockfile,
-  INLINE_TS_BUILDER_SOURCE,
   ingestTarballToCas,
   lintDeterminism,
   packNpmTarball,
   packReducers,
-  parseLockfile,
 } from './index.js'
 
-describe('@chronolog/pack — determinism linter, npm tarball ingester, lockfile & TypeScript packer', () => {
+describe('@chronolog/pack — determinism linter, npm tarball ingester & TypeScript packer', () => {
   it('lints nondeterministic APIs with accurate locations while ignoring comments and strings', () => {
     const clean = `
       // Date.now() and Math.random() inside comments are fine
@@ -131,10 +126,6 @@ describe('@chronolog/pack — determinism linter, npm tarball ingester, lockfile
       expect(packed.entries['@app/tasks']!.manifest.builtins).toEqual(['chronolog:crypto'])
       expect(packed.entries['@app/tasks']!.drvRef).toBeDefined()
 
-      // Lockfile roundtrips cleanly
-      const lockText = formatLockfile(packed.lockfile)
-      expect(parseLockfile(lockText)).toEqual(packed.lockfile)
-
       const host = new LogService()
       const identity = createLogIdentity()
       const group = 'a'.repeat(64)
@@ -155,31 +146,6 @@ describe('@chronolog/pack — determinism linter, npm tarball ingester, lockfile
         expect(tasks).toHaveLength(1)
         expect(tasks[0]!.title).toBe('Ship Chronolog v3!')
         expect(tasks[0]!.slug).toBe('ship-chronolog-v3-')
-
-        // Also test in-sandbox zero-authority TypeScript stripping derivation!
-        const inlineBuilder = await putPackageDag(session.cas, {
-          name: 'inline-ts',
-          files: { 'index.js': INLINE_TS_BUILDER_SOURCE },
-          builtins: ['chronolog:cas'],
-        })
-        const rawTsHash = await session.cas.put(utf8('export function add(a: number, b: number): number { return a + b; }'), [], 'public')
-        const drv = await putDerivationNode(session.cas, {
-          format: 'chronolog-drv/v2',
-          profile: 'quickjs-inline',
-          fn: inlineBuilder.ref,
-          inputs: [{ name: 'src', ref: casRef(rawTsHash) }],
-          params: {},
-          limits: { maxMemoryBytes: 32 * 1024 * 1024, maxFuel: 100_000 }, verifiable: true,
-        })
-        const sandbox = new QuickJsSandbox()
-        try {
-          const derived = await evaluateDerivation({ cas: session.cas, sandbox, drvRefOrHash: drv.ref })
-          expect(derived.fromCache).toBe(false)
-          const output = await session.cas.get(derived.outputHash, 'public')
-          expect(new TextDecoder().decode(output!.bytes)).toContain('export function add(a, b) { return a + b; }')
-        } finally {
-          sandbox.dispose()
-        }
       } finally {
         await session.close()
       }

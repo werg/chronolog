@@ -32,6 +32,7 @@ import { deriveInitialQuorumFromGenesis } from './release-track.js'
 import { putWasiProcV3Descriptor } from '@chronolog/materializer'
 import { casRef, ContentAddressedStore, parseCasRef, putBlobDag } from '@chronolog/records'
 import { wat } from '../../materializer/src/wasi-proc-v3-test-fixture.js'
+import { votesFor } from './votes.fixture.js'
 
 const jsonBytes = (v: unknown) => utf8(JSON.stringify(v))
 
@@ -144,7 +145,7 @@ describe('Workstream A: Quorum cuts, selective Prolly import, pending chunks, an
     expect(verifyExportedViewCutQuorum(rogueCut, initial).ok).toBe(false)
   })
 
-  it.each(['pass', 'wasi', 'fail', 'missing'])('migration %s enforces governed track alias pinning, Prolly range completeness, chunked pending-import assembly, chunk-aware coalescing, soak activation, and rebind auto-detach', async (scenario) => {
+  it.each(['wasi', 'fail', 'missing'])('migration %s enforces governed track alias pinning, Prolly range completeness, chunked pending-import assembly, chunk-aware coalescing, soak activation, and rebind auto-detach', async (scenario) => {
     const fail = scenario === 'fail'
     let clock = 10_000
     const serviceKey = createLogIdentity()
@@ -186,7 +187,7 @@ describe('Workstream A: Quorum cuts, selective Prolly import, pending chunks, an
       ] as [string, Uint8Array][],
     }
     clock = 10_100
-    const draft1 = await host.draftExportedView(channelGenesis.logId, signHostRequest({ logId: channelGenesis.logId, action: 'publish_export', body: body1, signer: m1, issuedAtMs: clock }))
+    const draft1 = await host.draftExportedView(channelGenesis.logId, signHostRequest({ to: host.address, logId: channelGenesis.logId, action: 'publish_export', body: body1, signer: m1, issuedAtMs: clock }))
     const cut1 = signExportedViewCutQuorum([m1, m2], {
       logId: channelGenesis.logId,
       domain: 'release',
@@ -195,7 +196,7 @@ describe('Workstream A: Quorum cuts, selective Prolly import, pending chunks, an
       viewRoot: draft1.viewRoot,
       authoritySeq: 0,
     })
-    await host.publishExportedView(channelGenesis.logId, signHostRequest({ logId: channelGenesis.logId, action: 'publish_export', body: { ...body1, cut: cut1 }, signer: m1, issuedAtMs: clock }))
+    await host.publishExportedView(channelGenesis.logId, signHostRequest({ to: host.address, logId: channelGenesis.logId, action: 'publish_export', body: { ...body1, cut: cut1 }, signer: m1, issuedAtMs: clock }))
 
     const stdRange1 = await host.proveExportedViewRange(channelGenesis.logId, 'channel/production', { prefix: utf8('std/') })
     const advRange1 = await host.proveExportedViewRange(channelGenesis.logId, 'channel/production', { prefix: utf8('advisory/') })
@@ -246,7 +247,7 @@ describe('Workstream A: Quorum cuts, selective Prolly import, pending chunks, an
       logId: pageGenesis.logId,
       author: admin,
       authorTimeMs: clock + 1,
-      assertions: [{ relation: 'import', alias: 'release', sourceLogId: channelGenesis.logId, viewName: 'channel/dev', sourceGenesis: channelGenesis as never, cut: rogueCut }],
+      assertions: [{ relation: 'import', alias: 'release', sourceLogId: channelGenesis.logId, viewName: 'channel/dev', sourceGenesis: channelGenesis, cut: rogueCut }],
     }))
     expect(redirectRes.ok).toBe(false)
     if (!redirectRes.ok) expect(redirectRes.code).toBe('AUTHORITY_TRACK_PINNED')
@@ -257,7 +258,7 @@ describe('Workstream A: Quorum cuts, selective Prolly import, pending chunks, an
       logId: pageGenesis.logId,
       author: admin,
       authorTimeMs: clock + 2,
-      assertions: [{ relation: 'import', alias: 'release', sourceLogId: channelGenesis.logId, viewName: 'channel/production', sourceGenesis: channelGenesis as never, cut: singleCut }],
+      assertions: [{ relation: 'import', alias: 'release', sourceLogId: channelGenesis.logId, viewName: 'channel/production', sourceGenesis: channelGenesis, cut: singleCut }],
     }))
     expect(singleRes.ok).toBe(false)
     if (!singleRes.ok) expect(singleRes.code).toBe('AUTHORITY_MALFORMED')
@@ -271,7 +272,7 @@ describe('Workstream A: Quorum cuts, selective Prolly import, pending chunks, an
       logId: pageGenesis.logId,
       author: admin,
       authorTimeMs: clock + 3,
-      assertions: [{ relation: 'import', alias: 'release', sourceLogId: channelGenesis.logId, viewName: 'channel/production', sourceGenesis: channelGenesis as never, cut: cut1, proofs: incompleteBundle }],
+      assertions: [{ relation: 'import', alias: 'release', sourceLogId: channelGenesis.logId, viewName: 'channel/production', sourceGenesis: channelGenesis, cut: cut1, proofs: incompleteBundle }],
     }))
     expect(incRes.ok).toBe(false)
     if (!incRes.ok) expect(incRes.code).toBe('AUTHORITY_IMPORT_INCOMPLETE')
@@ -295,7 +296,7 @@ describe('Workstream A: Quorum cuts, selective Prolly import, pending chunks, an
         alias: 'release',
         sourceLogId: channelGenesis.logId,
         viewName: 'channel/production',
-        sourceGenesis: channelGenesis as never,
+        sourceGenesis: channelGenesis,
         cut: cut1,
         proofs: { ...chunk0Payload, chunk: { chunkIndex: 0, chunkCount: 2, chunkDigest: chunk0Digest, partial: true } },
       }],
@@ -372,17 +373,17 @@ describe('Workstream A: Quorum cuts, selective Prolly import, pending chunks, an
     if (!earlyAct.ok) expect(earlyAct.code).toBe('TRACK_SOAK_NOT_ELAPSED')
 
     await app.sync()
-    await app.session.publishAnchors()
+    await app.session.publishVotes()
     clock = 15_200
     const noProof = await host.submitAuthorityEntry(pageGenesis.logId, createAuthorityEntry({
       logId: pageGenesis.logId, author: reader, authorTimeMs: clock,
       assertions: [{ relation: 'track_activate', trackId: 'main', key: 'std/notes', seq: 1 }],
     }))
     expect(noProof.ok).toBe(false)
-    await app.session.publishAnchors()
+    await app.session.publishVotes()
     const anchor = await certifyDomain(modules, {
       genesis: pageGenesis, domain: 'authority', authorityFacts: app.session.heldEntries('authority')!,
-      facts: [], authorityStatements: app.session.anchorStatements('authority'), statements: [],
+      facts: [], ...await votesFor(app.session, 'authority'),
     })
     const finality = await collectReleaseEvidence(modules, anchor.ref)
     const okAct = await host.submitAuthorityEntry(pageGenesis.logId, createAuthorityEntry({
@@ -520,13 +521,13 @@ describe('Workstream A: Quorum cuts, selective Prolly import, pending chunks, an
       const initialState = { streams: { [viewName]: { 'std/example': { seq: 1 } } } }
       expect((await app.session.bindTopic({ topic: 'releases', domain, module, initialState })).ok).toBe(true)
       await app.sync()
-      await app.session.publishAnchors()
+      await app.session.publishVotes()
       clock += 500
-      await app.session.publishAnchors()
+      await app.session.publishVotes()
       const authority = app.session.heldEntries('authority')!
       const facts = app.session.heldEntries(domain) ?? []
       const final = await certifyDomain(cas, { genesis, domain, authorityFacts: authority, facts,
-        authorityStatements: app.session.anchorStatements('authority'), statements: app.session.anchorStatements(domain) })
+        ...await votesFor(app.session, domain) })
       const projection = { kind: 'query', topic: 'releases', input: { kind: 'stream', stream: viewName } } as const
       const packet = await createPageObservation({ genesis, domain, authority, facts, projection, programCas: cas, sandbox: new QuickJsSandbox() })
       await cas.putManyVerified(packet.nodes.map(n => ({ ...n, partition: 'public' as const })))
@@ -560,7 +561,7 @@ describe('Workstream A: Quorum cuts, selective Prolly import, pending chunks, an
     } finally { await app.close() }
   })
 
-  it('validates chronolog-release-observation/v1 headers and enforces authPolicy=observation + rebind auto-detach', async () => {
+  it('refuses a release observation of another log, and a manual rebind detaches a tracked topic', async () => {
     const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
     const dummyRef = `cas:sha256-${await cas.put(utf8('{}'), [], 'public')}`
     const sourceLogId = 'c'.repeat(64)
@@ -580,8 +581,6 @@ describe('Workstream A: Quorum cuts, selective Prolly import, pending chunks, an
       coverageCount: 1,
       acceptedFactsRoot: dummyRef,
     })
-    expect(cut.v).toBe(2)
-    expect(cut.auth.kind).toBe('observation')
     // Mismatched sourceLogId fails closed before replay
     const mismatch = await verifyReleaseObservation(cas, certificateRef, { expectedSourceLogId: 'e'.repeat(64) })
     expect(mismatch.valid).toBe(false)

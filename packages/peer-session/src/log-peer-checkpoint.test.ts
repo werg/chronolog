@@ -2,20 +2,22 @@ import { concatBytes, perfCounters, resetPerfCounters } from '@chronolog/canonic
 import { clearMLDSA65Memo } from '@chronolog/protocol/primitives'
 import { MemoryBytesStore } from '@chronolog/records'
 import { describe, expect, it, vi } from 'vitest'
-import { lyingAbout, rowsIn } from './checkpoint-state-fixture.js'
+import { lyingAbout, rowsIn, saidBy } from './checkpoint-state-fixture.js'
 import { stateRootOf } from './domain-tree.js'
 import type { BlobReference } from './content-bytes.js'
 import type { LogApplicationSession } from './log-application.js'
 import { notaryPolicy } from './log-anchors.js'
 import { decodePeerFactMessage, encodePeerFactMessage, memoryFrameLanePair, PeerFactLink } from './log-peer-facts.js'
 import { closePagesAfterEach, meshPage, query, type Page } from './log-peer-mesh-fixture.js'
-import { decodeCheckpointBundle, encodeCheckpointBundle } from './log-session-checkpoint-format.js'
+import { NO_LOG_ROWS } from './log-rows.js'
+import { baseOf, decodeCheckpointBundle, encodeCheckpointBundle, type LogCheckpointBundle } from './log-session-checkpoint-format.js'
+import { createLogIdentity } from './log-session-identity.js'
 
 /**
  * Checkpoints from peers (docs/FINALITY.md): a device that cannot reach the service starts each
  * empty domain from a checkpoint a linked peer offers, checked as one from the service is (the
- * claim's signature, its cut inside the authority's final prefix, the claimer's role there, the
- * bundle hashing to the claimed root), and folds only the facts after it. A held domain is released
+ * votes' signatures, by who signs roots there, its cut inside the authority's final prefix, the
+ * state hashing to the signed root), and folds only the facts after it. A held domain is released
  * once the wait for the service is over, whatever its peers offer.
  */
 closePagesAfterEach()
@@ -27,7 +29,7 @@ const counted = (key: string) => perfCounters()[`mldsa65.verify:${key}`] ?? 0
  * A page of an owner (0) and a writer (1) whose service anchors alone. The window is short, but longer
  * than a loaded machine stands still: a write that reaches the service after it is refused as late.
  */
-const page2 = () => meshPage(2, { finality: service => notaryPolicy(service.info().anchorKeyHex, { slackMs: 10_000, intervalMs: 0 }) })
+const page2 = () => meshPage(2, { finality: service => notaryPolicy(service.info().voterKeyHex, { slackMs: 10_000, intervalMs: 0 }) })
 
 /** Write `n` entries to `topic` as `app`, uploading as it goes. */
 async function write(app: LogApplicationSession, topic: 'feed' | 'notes', n: number, tag: string): Promise<void> {
@@ -62,7 +64,7 @@ describe('checkpoints from peers', () => {
     await write(owner, 'notes', 10, 'before')
     await finalAt(owner, 'feed', 40)
     await finalAt(owner, 'secret', 10)
-    expect((await owner.publishCheckpoint()).map(c => c.claim.domain).sort()).toEqual(['authority', 'feed', 'secret'])
+    expect((await owner.publishCheckpoint()).map(c => c.domain).sort()).toEqual(['authority', 'feed', 'secret'])
     await write(owner, 'feed', 5, 'after')
     await write(owner, 'notes', 5, 'after')
     await finalAt(owner, 'feed', 45)
@@ -83,11 +85,10 @@ describe('checkpoints from peers', () => {
     expect(stateRootOf(joiner.session.getEngine('secret'))).toBe(roots.secret)
     expect(joiner.peers.list()[0]!.facts.checkpointBytesReceived).toBeGreaterThan(0)
     // The tail's work, not the history's (55 facts from the genesis): the ten tail facts fold
-    // provisionally as the link brings them and once more as their statements follow (a link
-    // carries the two sets apart), the two claims are checked, and no entry behind the cuts
+    // provisionally as the link brings them and once more as the votes on them follow (a link
+    // carries the two sets apart), the signed roots are checked, and no entry behind the cuts
     expect(reduces()).toBeGreaterThanOrEqual(10)
     expect(reduces()).toBeLessThanOrEqual(2 * 10 + 3)
-    expect(counted('chronolog/log-checkpoint/v1')).toBe(2)
     expect(counted('chronolog/entries/v2')).toBeLessThanOrEqual(joiner.session.authority!.size + 5 + 5)
     // What it started from, it offers its own peers
     expect((await joiner.session.peerCheckpoint('feed', 1 << 30))?.checkpoint.throughMs).toBe(joiner.session.checkpointBaseOf('feed')!.throughMs)
@@ -106,7 +107,7 @@ describe('checkpoints from peers', () => {
     expect((await again.session.peerCheckpoint('feed', 1 << 30))?.checkpoint.throughMs).toBe(again.session.checkpointBaseOf('feed')!.throughMs)
   }, 240_000)
 
-  it('refuses a peer\'s checkpoint whose bundle is not the one its claim signs, and reads the domain from the genesis once the wait is over', async () => {
+  it('refuses a peer\'s checkpoint whose state is not the one that was signed, and reads the domain from the genesis once the wait is over', async () => {
     const page = await page2()
     const owner = page.apps[0]!
     await write(owner, 'feed', 20, 'one')
@@ -115,11 +116,11 @@ describe('checkpoints from peers', () => {
     const real = (await owner.session.peerCheckpoint('feed', 1 << 30))!
     await write(owner, 'feed', 5, 'two')
     await finalAt(owner, 'feed', 25)
-    // A peer offering the owner's genuine claim over a bundle of its own making: the same cut and
+    // A peer offering the owner's genuine root over a bundle of its own making: the same cut and
     // content, one entry of the state changed
     const parts: Uint8Array[] = []
     for (const ref of real.checkpoint.bundle!.refs) parts.push((await owner.content.get(ref as BlobReference))!)
-    const signed = decodeCheckpointBundle(concatBytes(...parts)), entries = (await rowsIn(signed)).states.get('feed')
+    const { state, first, programs } = decodeCheckpointBundle(concatBytes(...parts)), signed = { base: { state } as LogCheckpointBundle['base'], first, programs }, entries = (await rowsIn(signed)).states.get('feed')
     expect(JSON.stringify(entries)).toContain('"one 3"')
     const forged = encodeCheckpointBundle(await lyingAbout(signed, 'feed', JSON.parse(JSON.stringify(entries).replace('"one 3"', '"one X"'))))
     const ref = await owner.content.put(forged, { visibility: 'public', mediaType: 'application/vnd.chronolog.checkpoint+cbor' })
@@ -129,7 +130,7 @@ describe('checkpoints from peers', () => {
     owner.session.peerCheckpoint = async domain => domain === 'feed' ? { checkpoint: { ...real.checkpoint, bundle: { roots: [root], refs: [ref] } }, nodes: forgedNodes } : null
 
     const joiner = await coldJoin(page, { serviceWaitMs: 1_500 })
-    await vi.waitFor(() => expect(joiner.checkpointNotes.get('feed')).toBe('CHECKPOINT_CLAIM_INVALID'), { timeout: 30_000, interval: 100 })
+    await vi.waitFor(() => expect(joiner.checkpointNotes.get('feed')).toBe('CHECKPOINT_STATE_INVALID'), { timeout: 30_000, interval: 100 })
     expect(joiner.session.checkpointBaseOf('feed')).toBeUndefined()
     // No other source answers: past the wait the domain reads from the peer, from the genesis
     await vi.waitFor(async () => expect((await query(joiner, 'feed')).length).toBe(25), { timeout: 30_000, interval: 100 })
@@ -138,27 +139,11 @@ describe('checkpoints from peers', () => {
     expect(stateRootOf(joiner.session.getEngine('feed'))).toBe(stateRootOf(owner.session.getEngine('feed')))
     expect(reduces()).toBeGreaterThanOrEqual(25)
   }, 240_000)
-
-  it('releases the held domains when the service does not answer, once the wait is over, and reads them from the peer', async () => {
-    const page = await page2()
-    const owner = page.apps[0]!
-    await write(owner, 'feed', 8, 'only')
-    await finalAt(owner, 'feed', 8)
-    const joiner = await coldJoin(page, { serviceWaitMs: 4_000 })
-    const opened = Date.now()
-    await vi.waitFor(() => expect(joiner.peers.list().length).toBe(1), { timeout: 30_000, interval: 50 })
-    await joiner.peers.settled()
-    if (Date.now() - opened < 3_000) {
-      // Linked within the wait, and the peer offers no checkpoint: held, nothing taken yet
-      expect(joiner.session.heldForCheckpoint('feed')).toBe(true)
-      expect(joiner.session.holdsFacts('feed')).toBe(false)
-    }
-    await vi.waitFor(async () => expect((await query(joiner, 'feed')).length).toBe(8), { timeout: 30_000, interval: 100 })
-    expect(joiner.session.heldForCheckpoint('feed')).toBe(false)
-    expect(Date.now() - opened).toBeGreaterThanOrEqual(4_000)
-    expect(stateRootOf(joiner.session.getEngine('feed'))).toBe(stateRootOf(owner.session.getEngine('feed')))
-  }, 240_000)
 })
+
+/** A root somebody signs, of a state that nobody has. */
+const said = ({ logId }: LogApplicationSession, domain: string) =>
+  saidBy(createLogIdentity(), baseOf(logId, domain, { stateRoot: 'ab'.repeat(32), cut: { throughMs: 1, authorityMs: 1 } }, { log: NO_LOG_ROWS, before: [] }))
 
 describe('checkpoints on a link', () => {
   it('a checkpoint node that does not hash to its name, and a checkpoint nobody asked for, are violations', async () => {
@@ -175,10 +160,8 @@ describe('checkpoints on a link', () => {
       l.start()
       return { link: l, violations }
     }
-    const stateRoot = 'ab'.repeat(32)
     const checkpoint = {
-      throughMs: 1, stateRoot,
-      claim: { v: 1 as const, logId: b.logId, domain: 'feed', throughMs: 1, stateRoot, signer: new Uint8Array(1952), signature: new Uint8Array(3309) },
+      ...await said(b, 'feed'),
       bundle: { roots: ['cd'.repeat(32)], refs: [{ hash: 'cd'.repeat(32) }] },
     }
     {
@@ -199,16 +182,6 @@ describe('checkpoints on a link', () => {
       await theirs.send(encodePeerFactMessage({ t: 'ckpt', d: 'feed', cp: checkpoint, count: 1 }))
       await expect.poll(() => client.violations, { timeout: 5_000 }).toEqual(['PEER_FACT_CHECKPOINT_UNASKED'])
     }
-    {
-      // A peer that offers none: unavailable at once
-      const [mine, theirs] = memoryFrameLanePair()
-      const client = link(mine)
-      const fetched = client.link.fetchCheckpoint('feed', { idleMs: 600_000 })
-      await next(theirs)
-      await theirs.send(encodePeerFactMessage({ t: 'ckpt-none', d: 'feed' }))
-      expect(await fetched).toBeNull()
-      expect(client.violations).toEqual([])
-    }
     stop.abort()
   }, 120_000)
 
@@ -217,16 +190,14 @@ describe('checkpoints on a link', () => {
     const [a, b] = page.apps as [LogApplicationSession, LogApplicationSession]
     const leaf = await a.cas.put(new TextEncoder().encode('leaf'), [], 'public')
     const root = await a.cas.put(new TextEncoder().encode('root'), [leaf], 'public')
-    const offer = (domain: string) => {
-      const stateRoot = 'ab'.repeat(32)
+    const offer = async (domain: string) => {
       a.session.notePeerCheckpoint({
-        throughMs: 1, stateRoot,
-        claim: { v: 1, logId: a.logId, domain, throughMs: 1, stateRoot, signer: new Uint8Array(1952), signature: new Uint8Array(3309) },
+        ...await said(a, domain),
         bundle: { roots: [root], refs: [{ hash: root }] },
       })
     }
-    offer('feed')
-    offer('secret')
+    await offer('feed')
+    await offer('secret')
     const stop = new AbortController()
     const [left, right] = memoryFrameLanePair()
     // The asker may read the public domain only

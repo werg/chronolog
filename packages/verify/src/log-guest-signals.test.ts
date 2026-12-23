@@ -10,7 +10,7 @@ import {
 } from '@chronolog/peer-session/log-service'
 
 it('public guest signal writes, but not watches, follow policy changes made over HTTP, on the relay and on a cold one, without granting membership; a guest that never signed in stays refused where only signed-in guests write', async () => {
-  const options = { identity: createLogIdentity(), store: new MemoryBytesStore() }
+  const options = { origins: ['https://signals.test'], identity: createLogIdentity(), store: new MemoryBytesStore() }
   const host = openLogServiceHost(options)
   const handler = createLogServiceHandler(host)
   const client = connectLogService('https://signals.test/log', {
@@ -32,7 +32,7 @@ it('public guest signal writes, but not watches, follow policy changes made over
     }))
     held = who
     expect(result.ok).toBe(true)
-    const poll = () => signHostRequest({ action: 'signal_poll', logId, signer: guest, issuedAtMs: Date.now(), body: {} })
+    const poll = () => signHostRequest({ to: host.address, action: 'signal_poll', logId, signer: guest, issuedAtMs: Date.now(), body: {} })
     const cold = openLogServiceHost(options).service
     expect(await host.service.canReadLog(logId, guest.id)).toBe(true)
     expect(await cold.canReadLog(logId, owner.id)).toBe(true)
@@ -58,7 +58,7 @@ const BOOK = `export default {
 it('a signed-in guest whose accepted fact carried a valid sign-in uses signals for that sign-in\'s window, on the relay and on a member\'s device', async context => {
   const clock = { t: Date.now() }
   const now = () => clock.t
-  const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore(), now, autoAnchor: false })
+  const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore(), now, autoVote: false })
   const owner = createLogIdentity(), visitor = createLogIdentity(), stranger = createLogIdentity()
   const genesis = await createLog(host, { creator: owner, grants: [], domains: [{ domain: 'app', isDefaultDomain: true, topics: ['book'] }] })
   const logId = genesis.logId
@@ -122,7 +122,7 @@ it('a signed-in guest whose accepted fact carried a valid sign-in uses signals f
 }, 60_000)
 
 it('a banned key sends no signals on a page anyone may write: the relay refuses it, its own device stops, and a member\'s device drops its presence', async context => {
-  const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore(), autoAnchor: false })
+  const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore(), autoVote: false })
   const owner = createLogIdentity(), visitor = createLogIdentity(), other = createLogIdentity()
   const genesis = await createLog(host, { creator: owner, grants: [], domains: [{ domain: 'app', isDefaultDomain: true, topics: ['book'] }] })
   const logId = genesis.logId
@@ -140,7 +140,7 @@ it('a banned key sends no signals on a page anyone may write: the relay refuses 
     logId, author: who.id, session: 'ef'.repeat(16), seq: ++seq, issuedAtMs: Date.now(), expiresAtMs: Date.now() + 30_000,
     topic: 'probe', to: null, body: { kind: 'clear', text: '0' },
   }, who.publicKeyHex).bytes, null)
-  const poll = (who: LogPrincipalIdentity) => host.authorizeSignalWatch(signHostRequest({ action: 'signal_poll', logId, signer: who, issuedAtMs: Date.now(), body: {} }))
+  const poll = (who: LogPrincipalIdentity) => host.authorizeSignalWatch(signHostRequest({ to: host.address, action: 'signal_poll', logId, signer: who, issuedAtMs: Date.now(), body: {} }))
 
   // Anyone may write, so an anonymous key signals, and a member's device holds its presence
   expect(guest.signals.canSend).toBe(true)

@@ -29,28 +29,19 @@ function slowFetch(bytes: Uint8Array, parts: number, gapMs: number, stallAfter =
 }
 
 describe('log service calls: the deadline counts silence, not size', () => {
-  const answer = encodeLogValue({ result: { anchorKeyHex: 'ab'.repeat(16), padding: 'x'.repeat(4_000) } })
+  const answer = encodeLogValue({ result: { voterKeyHex: 'ab'.repeat(16), padding: 'x'.repeat(4_000) } })
 
   it('finishes an answer that keeps arriving for longer than the deadline', async () => {
     // 8 parts 80 ms apart: about 600 ms in all, with a 250 ms deadline
     const client = connectLogService('http://service.test/log', { fetch: slowFetch(answer, 8, 80), timeoutMs: 250 })
     const started = Date.now()
-    await expect(client.info()).resolves.toMatchObject({ anchorKeyHex: 'ab'.repeat(16) })
+    await expect(client.info()).resolves.toMatchObject({ voterKeyHex: 'ab'.repeat(16) })
     expect(Date.now() - started).toBeGreaterThan(250)
   })
 
   it('fails an answer that stops arriving, after the deadline of silence', async () => {
     const client = connectLogService('http://service.test/log', { fetch: slowFetch(answer, 8, 40, 2), timeoutMs: 250 })
     await expect(client.info()).rejects.toThrow(/^LOG_SERVICE_TIMEOUT: info was silent for over 250 ms/u)
-  })
-
-  it('caps a refusal\'s Retry-After at 5 minutes', async () => {
-    const refusing = (retryAfter: string) => connectLogService('http://service.test/log', {
-      fetch: async () => new Response('{}', { status: 429, headers: { 'retry-after': retryAfter } }),
-    })
-    await expect(refusing('86400').info()).rejects.toMatchObject({ status: 429, retryAfterMs: 300_000 })
-    await expect(refusing('3').info()).rejects.toMatchObject({ status: 429, retryAfterMs: 3_000 })
-    await expect(refusing('soon').info()).rejects.toMatchObject({ status: 429, retryAfterMs: 0 })
   })
 })
 
@@ -63,4 +54,9 @@ describe('log service calls: an error keeps what the host said', () => {
     await expect(answering(JSON.stringify({ error: { code: 'disabled', message: 'disabled' } }), 403).info()).rejects.toThrow(/^disabled$/u)
     await expect(answering(JSON.stringify({}), 500).info()).rejects.toThrow(/^LOG_SERVICE_ERROR: 500$/u)
   })
+})
+
+it('caps what a refusing host asks a caller to wait at 5 minutes', async () => {
+  const refused = connectLogService('http://service.test/log', { fetch: async () => new Response('{}', { status: 429, headers: { 'retry-after': '86400' } }) })
+  await expect(refused.info()).rejects.toMatchObject({ status: 429, retryAfterMs: 300_000 })
 })

@@ -10,6 +10,7 @@ import { reconcilePeerSessions } from './log-peer-facts.js'
 import { buildLogGenesis, createLog, createLogIdentity, LogService, LogSession } from './log-session.js'
 import { orderingKeyOf } from './ordering-key.fixture.js'
 import { bftPolicy, sequenceGenesisHead, sequencerPolicy } from './settled-sequence.js'
+import { giveVotes } from './votes.fixture.js'
 
 /**
  * A domain on the `settled-sequence` lane before its first batch (docs/SOVEREIGN_DOMAINS.md §2): the
@@ -36,7 +37,7 @@ async function ordered(committee = false) {
   await give(a, AUTHORITY_DOMAIN, facts)
   const gossip = async (...sessions: LogSession[]) => { for (const [i, x] of sessions.entries()) for (const y of sessions.slice(i + 1)) await reconcilePeerSessions(x, y) }
   /** The authority's signer says how far it is final, and nobody orders anything. */
-  const anchor = async (...sessions: LogSession[]) => { clock.t += SLACK + 10; await a.publishAnchors(); await gossip(a, ...sessions) }
+  const anchor = async (...sessions: LogSession[]) => { clock.t += SLACK + 10; await a.publishVotes(); await gossip(a, ...sessions) }
   await gossip(a, w, q)
   clock.t += 5 * WINDOW
   return { clock, genesis, module, other, open, gossip, anchor, a, w, q }
@@ -121,7 +122,7 @@ describe('an ordered domain before its first batch', () => {
     await anchor(q)
     const [certificate] = await q.publishBatches(), n = open()
     await give(n, AUTHORITY_DOMAIN, a.heldEntries('authority')!)
-    await n.ingestAnchors(a.anchorStatements(AUTHORITY_DOMAIN))
+    await giveVotes(a, n)
     // As far as it knows nobody wrote anything
     expect(await n.queryFinal('pay', 'pay', null)).toMatchObject({ kind: 'final', value: [], cut: { sequence: { height: 0 } } })
     await n.ingestCertificates([certificate!])
@@ -133,7 +134,7 @@ describe('an ordered domain before its first batch', () => {
 
   it('asks its service first', async () => {
     const clock = { t: 1_000_000 }, now = () => clock.t, owner = createLogIdentity()
-    const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore(), now, autoAnchor: false })
+    const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore(), now, autoVote: false })
     const genesis = await createLog(host, { creator: owner, createdAtMs: clock.t, finality: POLICY, domains: [{ domain: 'pay', isDefaultDomain: true, topics: ['pay'], finality: sequencerPolicy(orderingKeyOf(owner).publicKeyHex, TIMING) }] })
     const cas = new ContentAddressedStore({ store: new MemoryBytesStore() }), module = `cas:sha256-${await cas.put(utf8(LIST), [], 'public')}`
     const open = () => new LogSession({ logId: genesis.logId, genesis, identity: owner, orderingKey: orderingKeyOf(owner), host, domains: genesis.domains, modules: { cas, sandbox: new QuickJsSandbox() }, now })
@@ -141,13 +142,13 @@ describe('an ordered domain before its first batch', () => {
     await a.bootFromHost()
     await a.bindTopic({ domain: 'pay', topic: 'pay', module, initialState: [] })
     clock.t += SLACK + 10
-    await a.publishAnchors()
+    await a.publishVotes()
     await a.syncWithHost()
     expect(await a.queryFinal('pay', 'pay', null)).toMatchObject({ kind: 'final', value: [] })
     // One that has it all from another device, and could hear of a batch where it can ask
     const n = open()
     await give(n, AUTHORITY_DOMAIN, a.heldEntries('authority')!)
-    await n.ingestAnchors(a.anchorStatements(AUTHORITY_DOMAIN))
+    await giveVotes(a, n)
     expect(await n.queryFinal('pay', 'pay', null)).toEqual(pending)
     await n.pullCertificates()
     expect(await n.queryFinal('pay', 'pay', null)).toMatchObject({ kind: 'final', value: [] })
@@ -160,7 +161,7 @@ describe('an ordered domain before its first batch', () => {
     // Written on devices nobody heard of, until long after their last minute
     const lost = [await write(w, 'x'), await write(a, 'y')]
     const at = a.finality('pay').sequence!.atMs!
-    for (let i = 0; i < 20; i++) { clock.t += WINDOW; await a.publishAnchors(); expect(await q.publishBatches()).toEqual([]) }
+    for (let i = 0; i < 20; i++) { clock.t += WINDOW; await a.publishVotes(); expect(await q.publishBatches()).toEqual([]) }
     expect(a.finality('pay').sequence!.atMs).toBe(at)
     await gossip(a, w, q)
     const batches = await q.publishBatches()

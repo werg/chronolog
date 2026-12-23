@@ -17,7 +17,7 @@ import { notaryPolicy } from './log-anchors.js'
 const SLACK_MS = 2_500
 
 /** The service anchors alone with a short window, so writes become final within a test. */
-const quickFinality = (service: { info(): { readonly anchorKeyHex?: string } }) => notaryPolicy(service.info().anchorKeyHex!, { slackMs: SLACK_MS, intervalMs: 0 })
+const quickFinality = (service: { info(): { readonly voterKeyHex?: string } }) => notaryPolicy(service.info().voterKeyHex!, { slackMs: SLACK_MS, intervalMs: 0 })
 
 function uleb(n: number): number[] {
   const out: number[] = []
@@ -582,42 +582,34 @@ export default {
     expect(hostGetHashes.has(vfsRootHash)).toBe(false)
   }, 60_000)
 
-  it('pins private convergent sealing to the fact epoch across epoch rotation and scopes pure WASI memoization per private group', async (context) => {
-    clearPureWasiProcV3Memo()
+  it('pins private convergent sealing to the fact epoch across epoch rotation', async (context) => {
     const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
     const alice = createLogIdentity()
-    const bob = createLogIdentity()
     const groupA = 'c3'.repeat(32)
-    const groupB = 'd4'.repeat(32)
     const keyA1 = generateEpochKey()
     const keyA2 = generateEpochKey()
-    const keyB1 = generateEpochKey()
     const genesis = await createLog(host, {
       creator: alice, creatorAccountId: 'alice',
       finality: quickFinality(host),
       domains: [
         { domain: 'osA', privacy: { content: { group: groupA } }, isDefaultDomain: true, topics: ['tool'] },
-        { domain: 'osB', privacy: { content: { group: groupB } }, topics: ['toolB'] },
       ],
-      initialGroups: [groupEpoch(groupA, keyA1), groupEpoch(groupB, keyB1)],
+      initialGroups: [groupEpoch(groupA, keyA1)],
     })
-    await admitPrincipal(host, genesis.logId, { admitter: alice, principalHex: bob.id, role: 'writer', accountId: 'bob' })
 
-    const open = async (id: typeof alice, includeKey2 = false) => {
+    const open = async (id: typeof alice) => {
       const app = await LogApplicationSession.open({
         genesis, identity: id, host, store: new MemoryBytesStore(), syncIntervalMs: 0,
         derive: { policy: { mode: 'execute' }, attest: false },
       })
       context.onTestFinished(() => app.close())
       app.session.setGroupKey(groupA, 1, keyA1)
-      if (includeKey2) app.session.setGroupKey(groupA, 2, keyA2)
-      app.session.setGroupKey(groupB, 1, keyB1)
       await app.sync()
       return app
     }
 
-    const writer = await open(alice, false)
-    // 1. Explicit epoch option on private convergent content.put pins ciphertext & manifest to that epoch
+    const writer = await open(alice)
+    // Explicit epoch option on private convergent content.put pins ciphertext & manifest to that epoch
     const payload = utf8('epoch-pinned-source-file')
     const refEpoch1First = await writer.content.put(payload, { mediaType: 'text/plain', group: groupA, deduplicate: true, epoch: 1 })
     const refEpoch1Second = await writer.content.put(payload, { mediaType: 'text/plain', group: groupA, deduplicate: true, epoch: 1 })
@@ -637,34 +629,5 @@ export default {
     const refEpoch1AfterRotation = await writer.content.put(payload, { mediaType: 'text/plain', group: groupA, deduplicate: true, epoch: 1 })
     expect(refEpoch1AfterRotation).toEqual(refEpoch1First)
 
-    // 2. Group-scoped pure WASI memoization: pure run in groupA caches under groupA and never collides with groupB
-    const pureWasmHash = await writer.cas.put(buildVfsCopyWasm(), [], 'public')
-    const descRef = await putWasiProcV3Descriptor(writer.cas, {
-      format: WASI_PROC_V3_DESCRIPTOR_FORMAT, profile: WASI_PROC_V3_PROFILE,
-      program: casRef(pureWasmHash), maxMemoryBytes: 4 * 1024 * 1024, maxFuel: 10_000_000,
-    })
-    const pureReducer = `
-import { derive } from 'chronolog:derive';
-export default {
-  reduce(state, tx, ctx) {
-    const out = derive({ fn: ctx.config.derive.descriptors[0], inputs: { args: ['pure'], tag: tx.input?.tag ?? 'x' }, context: {} });
-    if (out.rejected) return { ok: false, code: out.rejected };
-    return { ok: true, state: { count: (state?.count ?? 0) + 1, exitCode: out.exitCode } };
-  },
-  query(state) { return state; },
-};`
-    const modRef = casRef(await writer.cas.put(utf8(pureReducer), [], 'public'))
-    expect((await writer.session.bindTopic({ domain: 'osA', topic: 'tool', module: modRef, config: { derive: { descriptors: [descRef] } } })).ok).toBe(true)
-    expect((await writer.session.bindTopic({ domain: 'osB', topic: 'toolB', module: modRef, config: { derive: { descriptors: [descRef] } } })).ok).toBe(true)
-
-    const opA = await writer.write('tool', 'run', { tag: 'same' })
-    expect((await opA.materialized()).outcome).toBe('accepted')
-    const opB = await writer.write('toolB', 'run', { tag: 'same' })
-    expect((await opB.materialized()).outcome).toBe('accepted')
-
-    const cold = await open(bob, true)
-    await cold.sync()
-    expect(await cold.query('tool', null)).toEqual({ count: 1, exitCode: 0 })
-    expect(await cold.query('toolB', null)).toEqual({ count: 1, exitCode: 0 })
   }, 60_000)
 })

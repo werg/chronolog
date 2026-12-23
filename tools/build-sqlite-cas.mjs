@@ -124,7 +124,7 @@ const FLAGS = Object.freeze([
 // (EM_JS js_*), and Emscripten's heap growth, which only grows the module's own memory. No clock,
 // randomness, environment, file system or syscall: SQLITE_OS_OTHER drops os_unix.c, -sFILESYSTEM=0
 // the JavaScript file system, and the C file computes gmtime/localtime and traps failed asserts.
-// The build, --check and --verify fail on any other import (sqlite-cas.test.ts asserts the list).
+// The build, --check and --verify fail on any other import.
 const ALLOWED_IMPORTS = Object.freeze([
   'env.js_cas_filesize', 'env.js_cas_read', 'env.js_cas_truncate', 'env.js_cas_write',
   'env.js_chronolog_author_last_op', 'env.js_chronolog_can',

@@ -13,7 +13,7 @@ const said = (text: string): EntryPart[] => [['request', text]]
 /** A log with a public domain `app` and a private one `team`; `a` made it, and those with the role `admin` sign beside them. */
 async function log() {
   const a = createLogIdentity(), b = createLogIdentity(), clock = { t: T0 }, now = () => clock.t, key = generateEpochKey()
-  const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore(), now, autoAnchor: false })
+  const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore(), now, autoVote: false })
   const genesis = await createLog(host, {
     creator: a, createdAtMs: T0, finality: { signers: { roles: ['owner', 'admin'] }, slackMs: 1_000, intervalMs: 0 },
     domains: [{ domain: 'app', isDefaultDomain: true, topics: ['t'] }, { domain: 'team', topics: ['p'], privacy: { content: { group: GROUP } } }],

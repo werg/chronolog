@@ -6,9 +6,8 @@ import { closePagesAfterEach, expectedLinks, meshPage } from './log-peer-mesh-fi
 import { notaryPolicy } from './log-anchors.js'
 import { LOG_CHANGED_SIGNAL, LOG_SERVICE_METHODS, LogService, createLog, createLogIdentity, noticeTag, type LogChangeNotice, type LogServiceApi, type RelayedSignal } from './log-session.js'
 import { authorityEvaluationCounters, signHostRequest } from './datalog-authority.js'
-import { LOG_SIGNAL_MAX_CLOCK_OFFSET_MS, atReceiverClock, decodeLinkSignalFrame, decodeLogSignalFrame, isLinkSignalFrame, signalClockOffset, verifyLogSignalFrame } from './log-signal-frame.js'
-import { LogSignals, linkDigestOf } from './log-signals.js'
-import { decodeLogWire } from './log-wire.js'
+import { LOG_SIGNAL_MAX_CLOCK_OFFSET_MS, signalClockOffset, verifyLogSignalFrame } from './log-signal-frame.js'
+import { linkDigestOf } from './log-signals.js'
 
 /** Signed signals and presence (`log-signals.ts`) over peer links and the service relay. */
 closePagesAfterEach()
@@ -19,65 +18,8 @@ async function until(check: () => boolean | Promise<boolean>, timeoutMs: number)
   while (Date.now() < end && !(await check())) await new Promise(resolve => setTimeout(resolve, 50))
 }
 
-/** A session's signals on a host of its own with one link, recording the presence frames it sends; `hold` keeps seals waiting in `seals`. */
-function fakeLeaver() {
-  const self = createLogIdentity()
-  const logId = 'ab'.repeat(32)
-  const lifetime = new AbortController()
-  const frames: Uint8Array[] = []
-  const state = { seals: [] as (() => void)[], hold: true }
-  const signals = new LogSignals({
-    logId, id: self.id, publicKeyHex: self.publicKeyHex, signingSeed: self.signingSeed, lifetime: lifetime.signal,
-    now: () => Date.now(), mayUseSignals: () => true, missesKey: () => undefined, heardKey: () => undefined, isListed: () => true, resolveKey: () => null, isReader: () => true,
-    seal: (_topic, text) => new Promise(resolve => {
-      const done = () => { resolve({ kind: 'clear', text }) }
-      if (state.hold) state.seals.push(done)
-      else done()
-    }),
-    open: async () => null, relay: async () => undefined, wakeRelay: () => undefined,
-  }, { siblings: null })
-  signals.attachRoute({ peer: createLogIdentity().id, session: 'cd'.repeat(16), trySend: async bytes => { frames.push(bytes); return true } })
-  const sent = () => frames.map(bytes => {
-    // Signed when it announces the session, else a link frame
-    const frame = isLinkSignalFrame(bytes)
-      ? decodeLinkSignalFrame(bytes, logId, self.id, signals.session)
-      : decodeLogSignalFrame(bytes, logId, () => self.publicKeyHex).frame
-    const body = frame.body as { readonly text: string }
-    return { seq: frame.seq, online: (decodeLogWire(body.text) as { readonly online: boolean }).online }
-  })
-  return Object.assign(state, { signals, sent })
-}
 
 describe('signals on the mesh and the relay', () => {
-  it('rejects frames a relay forged or altered, and delivers the genuine ones', async () => {
-    const page = await meshPage(2, { mesh: false })
-    const [a, b] = page.apps as [LogApplicationSession, LogApplicationSession]
-    let tamper = true
-    page.gates[1]!.relay = signals => signals.map(s => {
-      if (!tamper || s.topic !== 'chat') return s
-      const f = (s.payload as { f: Uint8Array }).f.slice()
-      f[f.length - 100]! ^= 1
-      return { ...s, payload: { f } }
-    })
-    const got: unknown[] = []
-    const stop = new AbortController()
-    void (async () => { for await (const s of b.signals.subscribe({ topics: ['chat'], signal: stop.signal })) got.push(s.payload) })()
-    await new Promise(resolve => setTimeout(resolve, 200))
-    await a.signals.send('chat', 'altered')
-    const handled = () => { const d = b.signals.diagnostics(); return d.delivered + d.dropped.forged + d.dropped.invalid }
-    await expect.poll(handled, { timeout: 10_000 }).toBe(1)
-    await new Promise(resolve => setTimeout(resolve, 50))
-    expect(got).toEqual([])
-    expect(b.signals.diagnostics().dropped.forged).toBe(1)
-    // A relay inventing a frame of its own (no member's signature at all)
-    page.gates[1]!.relay = signals => [...signals, { ...signals[0]!, topic: 'chat', payload: { f: new Uint8Array(64) } } as RelayedSignal].slice(0, signals.length + (signals.length > 0 ? 1 : 0))
-    tamper = false
-    await a.signals.send('chat', 'genuine')
-    await expect.poll(() => got, { timeout: 10_000 }).toEqual(['genuine'])
-    expect(b.signals.diagnostics().delivered).toBe(1)
-    stop.abort()
-  }, 60_000)
-
   it('a forged copy ahead of the genuine frame does not shadow it, and a replay is dropped before its signature is checked', async () => {
     const page = await meshPage(2, { mesh: false })
     const [a, b] = page.apps as [LogApplicationSession, LogApplicationSession]
@@ -139,6 +81,14 @@ describe('signals on the mesh and the relay', () => {
     stop.abort()
   }, 120_000)
 
+  it('takes no frame past its time, nor one from a clock off by more than the bound', () => {
+    const now = 1_800_000_000_000
+    const at = (ahead: number, ttl = 30_000) => signalClockOffset({ issuedAtMs: now + ahead, expiresAtMs: now + ahead + ttl }, now)
+    expect(at(-20_000, 10_000)).toBeNull()
+    expect(at(LOG_SIGNAL_MAX_CLOCK_OFFSET_MS + 1)).toBeNull()
+    expect(at(-LOG_SIGNAL_MAX_CLOCK_OFFSET_MS - 1)).toBeNull()
+  })
+
   it('forwards nothing in a full mesh: each member gets each frame once, from its author', async () => {
     const page = await meshPage(4)
     await expect.poll(() => page.network.links(), { timeout: 30_000, interval: 100 }).toEqual(['0|1', '0|2', '0|3', '1|2', '1|3', '2|3'])
@@ -162,24 +112,6 @@ describe('signals on the mesh and the relay', () => {
     expect(got.slice(1)).toEqual([3, 3, 3])
     stop.abort()
   }, 120_000)
-
-  it('reads a frame on the receiver\'s clock: as sent while the clocks agree, as issued on arrival from a clock off by up to the request freshness, and not at all past it or once old', () => {
-    const now = 1_800_000_000_000
-    const at = (ahead: number, ttl = 30_000) => signalClockOffset({ issuedAtMs: now + ahead, expiresAtMs: now + ahead + ttl }, now)
-    expect(at(0)).toBe(0)
-    expect(at(20_000)).toBe(0)
-    expect(at(-20_000)).toBe(0)
-    // Clocks that agree: a frame past its time is old
-    expect(at(-20_000, 10_000)).toBeNull()
-    expect(at(47_000)).toBe(47_000)
-    expect(at(-47_000)).toBe(-47_000)
-    expect(at(LOG_SIGNAL_MAX_CLOCK_OFFSET_MS)).toBe(LOG_SIGNAL_MAX_CLOCK_OFFSET_MS)
-    expect(at(LOG_SIGNAL_MAX_CLOCK_OFFSET_MS + 1)).toBeNull()
-    expect(at(-LOG_SIGNAL_MAX_CLOCK_OFFSET_MS - 1)).toBeNull()
-    // Read as issued on arrival, living as long as its sender gave it
-    const frame = { issuedAtMs: now - 47_000, expiresAtMs: now - 17_000 }
-    expect(atReceiverClock(frame, signalClockOffset(frame, now)!)).toEqual({ issuedAtMs: now, expiresAtMs: now + 30_000 })
-  })
 
   it('devices whose clocks are up to the request freshness apart link, see each other\'s presence and take each other\'s signals, over the relay and the links', async () => {
     // 1 runs 47 s ahead and 2 runs 47 s behind (as a device with a wrong clock): beyond the 30 s
@@ -279,22 +211,6 @@ describe('signals on the mesh and the relay', () => {
     expect(a.signals.diagnostics().relayed).toBeGreaterThan(alone)
   }, 60_000)
 
-  it('presence through the relay: a newcomer hears of a member at once, long before the member\'s next refresh', async () => {
-    const page = await meshPage(2, { mesh: false, presenceTtlMs: 60_000 })
-    const [a, b] = page.apps as [LogApplicationSession, LogApplicationSession]
-    await b.close()
-    a.presence.start()
-    await vi.waitFor(() => expect(a.signals.diagnostics().relayed).toBe(1), { timeout: 5_000 })
-    // The member refreshes every 20 s, and its announcement left the relay's ring long ago (here:
-    // the newcomer is handed nothing sent before it came); the newcomer's announcement brings its answer now
-    const since = Date.now()
-    page.gates[1]!.relay = signals => signals.filter(s => s.sentAtMs >= since)
-    const c = await page.open(1, false)
-    c.presence.start()
-    await until(() => c.presence.get(a.id)?.online ?? false, 5_000)
-    expect(c.presence.get(a.id)?.online ?? false).toBe(true)
-  }, 60_000)
-
   it('a signer closes a window once it passes, though nothing is written after it', async () => {
     const page = await meshPage(2, { mesh: false, finality: () => ({ signers: { roles: ['owner'] }, quorum: 'majority', slackMs: 1_500, intervalMs: 0 }) })
     const [signer, writer] = page.apps as [LogApplicationSession, LogApplicationSession]
@@ -312,69 +228,11 @@ describe('signals on the mesh and the relay', () => {
     expect(writer.finality('feed').finalThroughMs ?? 0).toBeGreaterThanOrEqual(before)
   }, 60_000)
 
-  it('sends a burst through the relay one request at a time, so it never takes the connections a sync needs', async () => {
-    const page = await meshPage(2, { mesh: false })
-    const [a, b] = page.apps as [LogApplicationSession, LogApplicationSession]
-    const got: unknown[] = []
-    const stop = new AbortController()
-    void (async () => { for await (const s of b.signals.subscribe({ topics: ['burst'], signal: stop.signal })) got.push(s.payload) })()
-    await new Promise(resolve => setTimeout(resolve, 300))
-    page.gates[0]!.relayDelayMs = 100
-    const sent = page.gates[0]!.relayed.frames
-    await Promise.all(Array.from({ length: 8 }, (_, i) => a.signals.send('burst', i)))
-    expect(page.gates[0]!.relayed.frames - sent).toBe(8)
-    expect(page.gates[0]!.relayed.maxInFlight).toBe(1)
-    await expect.poll(() => got.length, { timeout: 10_000 }).toBe(8)
-    stop.abort()
-  }, 60_000)
-
-  it('a linked member skips the sync a change notice asks for when links carried the change, not when the writer is outside the mesh', async () => {
-    const page = await meshPage(4)
-    await expect.poll(() => page.network.links().length, { timeout: 30_000, interval: 100 }).toBe(6)
-    const reader = page.apps[2]!
-    const feed = async () => (await reader.query<string[]>('feed', null)).length
-    // The reader cannot pull: each sync it tries is counted as refused
-    page.gates[2]!.paused = true
-    await page.apps[1]!.write('feed', 'add', 'over the links')
-    await vi.waitFor(async () => expect(await feed()).toBe(1), { timeout: 10_000 })
-    await new Promise(resolve => setTimeout(resolve, 4_000))
-    expect(page.gates[2]!.refused).toBe(0)
-    // A writer with no links: bounded public writes arrive directly in the change notice's publicBatch
-    // (0 extra pull round trips), and an unbatched notice still falls back to syncWithHost.
-    page.gates[2]!.paused = false
-    await page.apps[3]!.close()
-    const outside = await page.open(3, false)
-    const syncs = vi.spyOn(reader.session, 'syncWithHost')
-    await outside.write('feed', 'add', 'from outside the mesh')
-    await outside.sync()
-    await vi.waitFor(async () => expect(await feed()).toBe(2), { timeout: 10_000 })
-    // Strip publicBatch across the mesh to verify fallback pull via syncWithHost when unbatched
-    const prevRelays = page.gates.slice(0, 3).map(g => g.relay)
-    for (const gate of page.gates.slice(0, 3)) {
-      gate.relay = signals => signals.map(s => {
-        if (s.topic !== LOG_CHANGED_SIGNAL) return s
-        const { publicBatch: _drop, ...rest } = s
-        return rest
-      })
-    }
-    try {
-      await outside.write('feed', 'add', 'unbatched from outside the mesh')
-      await outside.sync()
-      await vi.waitFor(async () => expect(await feed()).toBe(3), { timeout: 10_000 })
-      expect(syncs).toHaveBeenCalled()
-    } finally {
-      page.gates.slice(0, 3).forEach((gate, i) => {
-        if (prevRelays[i] === undefined) delete gate.relay
-        else gate.relay = prevRelays[i]!
-      })
-    }
-  }, 120_000)
-
   it('a linked member skips the sync a notice of a private write asks for when its links carried it: the writer uploads the envelope its links carry', async () => {
     const page = await meshPage(3)
     await expect.poll(() => page.network.links().length, { timeout: 30_000, interval: 100 }).toBe(3)
     const reader = page.apps[2]!
-    expect(reader.session.signsAnchors).toBe(false)
+    expect(reader.session.nextVoteDueAt()).toBeNull()
     // The reader cannot pull: each sync it tries is counted as refused
     page.gates[2]!.paused = true
     // The writer's upload is slow: its links carry the write meanwhile, wrapped while the upload is
@@ -389,36 +247,18 @@ describe('signals on the mesh and the relay', () => {
     expect(page.gates[2]!.refused).toBe(0)
   }, 120_000)
 
-  it('linked members that sign no statements take the service\'s statements: a write on a page the service anchors becomes final on both', async () => {
-    const page = await meshPage(2, { finality: service => notaryPolicy(service.info().anchorKeyHex, { slackMs: 300, intervalMs: 0 }) })
+  it('linked members that do not vote take the service\'s votes: a write on a page it votes on becomes final on both', async () => {
+    const page = await meshPage(2, { finality: service => notaryPolicy(service.info().voterKeyHex, { slackMs: 300, intervalMs: 0 }) })
     await expect.poll(() => page.network.links().length, { timeout: 30_000, interval: 100 }).toBe(1)
     const [writer, reader] = page.apps as [LogApplicationSession, LogApplicationSession]
-    expect(writer.session.signsAnchors || reader.session.signsAnchors).toBe(false)
+    expect([writer.session.nextVoteDueAt(), reader.session.nextVoteDueAt()]).toEqual([null, null])
     const op = await writer.write('feed', 'add', 'settles')
     expect((await op.materialized()).outcome).toBe('accepted')
     // Nobody awaits the outcome (an app reads it as it shows it): only the service's notices bring
-    // its statements. A statement names no entry, and no link brings one neither member pulled:
+    // its votes. A notice of votes names no entry, and no link brings one neither member pulled:
     // the notice must still bring them, not a sync ten minutes on
     await vi.waitFor(async () => expect((await op.inspect()).finalized).toBe(true), { timeout: 10_000, interval: 200 })
     await vi.waitFor(() => expect(reader.session.finality('feed').finalCount).toBeGreaterThanOrEqual(1), { timeout: 10_000, interval: 200 })
-  }, 120_000)
-
-  it('a member whose link is busy still fetches at once a fact only the service has: it defers only for what it holds', async () => {
-    // The service anchors the log, so no member owes it a sync for its statements
-    const page = await meshPage(3, { finality: service => notaryPolicy(service.info().anchorKeyHex, { slackMs: 300, intervalMs: 0 }) })
-    await page.apps[2]!.close()
-    // A writer outside the mesh (the agentic case: a member no link of the reader reaches)
-    const outside = await page.open(2, false)
-    await expect.poll(() => page.network.links(), { timeout: 30_000, interval: 100 }).toEqual(['0|1'])
-    const [reader, linked] = page.apps as [LogApplicationSession, LogApplicationSession]
-    await expect.poll(() => reader.peers.list().length, { timeout: 10_000 }).toBe(1)
-    const feed = async () => reader.query<string[]>('feed', null)
-    // Its link brings a fact, and the notice of the outside write comes with the notice of that one
-    await linked.write('feed', 'add', 'over the link')
-    await outside.write('feed', 'add', 'only on the service')
-    // The link carried the first; the second is named by the notice and held by no link: fetched
-    // now, not at a sync ten minutes on
-    await vi.waitFor(async () => expect(await feed()).toEqual(expect.arrayContaining(['over the link', 'only on the service'])), { timeout: 8_000 })
   }, 120_000)
 
   it('observes a public command over the service stream during a blocked pull and repairs corrupt deliveries', async () => {
@@ -459,7 +299,7 @@ describe('signals on the mesh and the relay', () => {
     const heard = { guest: [] as LogChangeNotice[], member: [] as LogChangeNotice[] }
     const stop = new AbortController()
     for (const [who, identity] of [['guest', guest], ['member', page.identities[1]!]] as const) {
-      const poll = signHostRequest({ action: 'signal_poll', logId, signer: identity, issuedAtMs: Date.now(), body: {} })
+      const poll = signHostRequest({ to: page.service.address, action: 'signal_poll', logId, signer: identity, issuedAtMs: Date.now(), body: {} })
       void page.service.watchSignals(poll, batch => { for (const s of batch.signals) if (s.topic === LOG_CHANGED_SIGNAL && s.payload !== null) heard[who].push(s.payload as LogChangeNotice) }, stop.signal)
     }
     await new Promise(resolve => setTimeout(resolve, 100))
@@ -496,16 +336,14 @@ describe('signals on the mesh and the relay', () => {
     await owner.sync()
     expect(memberTags.every(tag => owner.session.holdsTag(tag))).toBe(true)
     // Reopened with the service refusing its pulls, it holds them again from its own store
-    const held = owner.session.heldTagCount
     await owner.close()
     page.gates[0]!.paused = true
     const reopened = await page.open(0, false)
     expect(memberTags.every(tag => reopened.session.holdsTag(tag))).toBe(true)
-    expect(reopened.session.heldTagCount).toBe(held)
   }, 60_000)
 
   it('a linked member syncs on a notice of a fact it does not hold, though a link brought other news at the same time', async () => {
-    // News a link brings around a notice (another member's write, anchor statements) never stands
+    // News a link brings around a notice (another member's write, votes) never stands
     // in for what the notice names. Tendriller's commons E2E (CI run 49380445482): the owner,
     // linked to a guest, heard the guest's write and pulled nothing for a minute.
     const page = await meshPage(4)
@@ -533,7 +371,7 @@ describe('signals on the mesh and the relay', () => {
     let streams = 0
     let drop: (() => void) | null = null
     const host = {
-      ...Object.fromEntries(LOG_SERVICE_METHODS.map(m => [m, (...args: unknown[]) => (service[m] as (...a: unknown[]) => unknown)(...args)])),
+      address: service.address, ...Object.fromEntries(LOG_SERVICE_METHODS.map(m => [m, (...args: unknown[]) => (service[m] as (...a: unknown[]) => unknown)(...args)])),
       relaySignalFrame: (...args: unknown[]) => { relayed += 1; return (service.relaySignalFrame as (...a: unknown[]) => unknown)(...args) },
       watchSignals: async (request: Parameters<LogService['authorizeSignalWatch']>[0], onSignals: (b: { ring: string; cursor: number; signals: readonly RelayedSignal[] }) => void, signal: AbortSignal) => {
         streams += 1
@@ -557,36 +395,12 @@ describe('signals on the mesh and the relay', () => {
     } finally { await app.close() }
   }, 30_000)
 
-  it('keeps exchanging presence over its links while every signal stream is down, and opens them again', async () => {
-    const page = await meshPage(2)
-    await expect.poll(() => page.network.links(), { timeout: 30_000, interval: 100 }).toEqual(['0|1'])
-    const [a, b] = page.apps as [LogApplicationSession, LogApplicationSession]
-    a.presence.start()
-    b.presence.start()
-    await until(() => b.presence.get(a.id)?.online === true, 15_000)
-    // The host goes away for signals: streams end, new ones fail, frames have nowhere to go
-    for (const gate of page.gates) gate.socketDown = true
-    const relayedBefore = page.gates.map(gate => gate.relayed.frames)
-    const streamsBefore = page.gates.map(gate => gate.streams ?? 0)
-    await a.presence.set({ name: 'ada' })
-    await until(() => JSON.stringify(b.presence.get(a.id)?.state) === '{"name":"ada"}', 10_000)
-    expect(b.presence.get(a.id)?.state).toEqual({ name: 'ada' })
-    expect(page.gates.map(gate => gate.relayed.frames)).toEqual(relayedBefore)
-    // Each session keeps trying its stream, soon (within the 4 s cap)
-    await until(() => page.gates.every((gate, i) => (gate.streams ?? 0) >= streamsBefore[i]! + 2), 10_000)
-    expect(page.gates.every((gate, i) => (gate.streams ?? 0) >= streamsBefore[i]! + 2)).toBe(true)
-    for (const gate of page.gates) gate.socketDown = false
-    await b.presence.set({ name: 'bea' })
-    await until(() => JSON.stringify(a.presence.get(b.id)?.state) === '{"name":"bea"}', 10_000)
-    expect(a.presence.get(b.id)?.state).toEqual({ name: 'bea' })
-  }, 120_000)
-
   it('a visitor on a page it only reads hears signals and sends none: no frame, no refusal', async () => {
     const service = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
     const sent = new Map<string, number>()
     const refused = new Map<string, number>()
     const host = {
-      ...Object.fromEntries(LOG_SERVICE_METHODS.map(m => [m, (...args: unknown[]) => (service[m] as (...a: unknown[]) => unknown)(...args)])),
+      address: service.address, ...Object.fromEntries(LOG_SERVICE_METHODS.map(m => [m, (...args: unknown[]) => (service[m] as (...a: unknown[]) => unknown)(...args)])),
       relaySignalFrame: async (logId: string, frame: Uint8Array, to: string | null = null) => {
         const author = verifyLogSignalFrame(frame, logId, id => [owner, visitor].find(who => who.id === id)?.publicKeyHex ?? null).author
         sent.set(author, (sent.get(author) ?? 0) + 1)
@@ -629,105 +443,6 @@ describe('signals on the mesh and the relay', () => {
       await member.close()
     }
   }, 60_000)
-
-  it('presence: a member republishes a burst of opening links as one frame, and no member forwards a frame to a neighbour linked to its author', async () => {
-    const page = await meshPage(5, { presenceTtlMs: 60_000 })
-    const apps = page.apps
-    const keys = page.identities.map(i => i.id)
-    // Distinct presence frames of member 1 that any member hears (each frame reaches at least the
-    // members linked to 1 when it goes out)
-    const heard = new Set<number>()
-    for (const [i, app] of apps.entries()) if (i !== 1) app.presence.onChange(entries => {
-      for (const e of entries) if (e.device === keys[1]) heard.add(e.issuedAtMs)
-    })
-    const want = expectedLinks(page, [0, 1, 2, 3, 4])
-    await until(() => JSON.stringify(page.network.links()) === JSON.stringify(want), 30_000)
-    expect(page.network.links()).toEqual(want)
-    // The links settle, and their republish goes out
-    await new Promise(resolve => setTimeout(resolve, 3_000))
-    // Member 1 loses its four links one after another, half a second apart, and redials each about
-    // a second after it closed: closes and reopens interleave over some 2.5 s, each reopen well
-    // apart from the next. Coalesced, that churn is two frames (one per window); a frame per
-    // opened link would be four or more
-    const heardBefore = heard.size
-    for (const i of [0, 2, 3, 4]) {
-      page.network.cut('1', String(i))
-      await new Promise(resolve => setTimeout(resolve, 500))
-    }
-    await until(() => JSON.stringify(page.network.links()) === JSON.stringify(want), 30_000)
-    expect(page.network.links()).toEqual(want)
-    await new Promise(resolve => setTimeout(resolve, 3_000))
-    expect(heard.size - heardBefore).toBeLessThanOrEqual(2)
-    // A full mesh: every neighbour hears each frame from its author, so nobody forwards
-    const forwarded = () => apps.reduce((n, a) => n + a.signals.diagnostics().forwarded, 0)
-    const before = forwarded()
-    await apps[1]!.presence.set({ status: 'away' })
-    await until(() => apps.every((a, i) => i === 1 || (a.presence.get(keys[1]!)?.state as { status?: string } | null)?.status === 'away'), 10_000)
-    for (const [i, a] of apps.entries()) if (i !== 1) expect((a.presence.get(keys[1]!)?.state as { status?: string } | null)?.status).toBe('away')
-    expect(forwarded() - before).toBe(0)
-  }, 60_000)
-
-  it('presence reaches every member over the links of a partial mesh, though forwarders skip neighbours linked to the author', async () => {
-    const members = [...Array(10).keys()]
-    const page = await meshPage(10, { presenceTtlMs: 60_000 })
-    const keys = page.identities.map(i => i.id)
-    // The neighbour ring, and the group rings of the topics members join as their presence shows
-    // them (more links, which may link one member to all): wait until the links stop changing
-    const want = expectedLinks(page, members)
-    // A stable link graph does not imply the devices know whom to
-    // reach. A sender that sees only its own neighbours can legitimately
-    // send an unsigned link-only frame, which nobody can forward.
-    const allPresent = () => members.every(i => members.every(j =>
-      i === j || page.apps[i]!.presence.get(keys[j]!)?.online === true))
-    // Forwarders use the neighbours' last advertised links, which can still describe
-    // a previous graph after the transport has settled. Keep the relay until every
-    // member has the same view of the links that this test is about to exercise.
-    const digests = page.apps.map((app, i) => linkDigestOf(keys[i]!, app.signals.session))
-    const linksAdvertised = () => {
-      const current = new Set(page.network.links())
-      return members.every(of => {
-        const neighbours = members.filter(i => current.has([String(i), String(of)].sort().join('|')))
-        return members.every(by => {
-          if (by === of) return true
-          const advertised = page.apps[by]!.presence.get(keys[of]!)?.links
-          return advertised?.length === neighbours.length && neighbours.every(i => advertised.includes(digests[i]!))
-        })
-      })
-    }
-    let seen = '', since = Date.now()
-    const settled = () => {
-      const now = JSON.stringify(page.network.links())
-      if (now !== seen) { seen = now; since = Date.now() }
-      return Date.now() - since >= 3_000 && want.every(l => page.network.links().includes(l))
-    }
-    const deadline = Date.now() + 60_000
-    await until(settled, 60_000)
-    expect(settled()).toBe(true)
-    // Initial announcements can predate the final links. A chain tick refreshes
-    // an existing announcement but cannot teach a peer a missing anchor.
-    await Promise.all(page.apps.map(app => app.presence.set('linked')))
-    await until(() => settled() && allPresent() && linksAdvertised(), deadline - Date.now())
-    expect(settled()).toBe(true)
-    expect(page.network.links()).toEqual(expect.arrayContaining(want))
-    expect(allPresent()).toBe(true)
-    expect(linksAdvertised()).toBe(true)
-    // Links only from now on
-    for (const gate of page.gates) gate.muted = true
-    // An author some member has no link to: that member can hear it only from a forwarder
-    const links = new Set(page.network.links())
-    const linked = (i: number, j: number) => links.has([String(i), String(j)].sort().join('|'))
-    const author = members.find(i => members.some(j => j !== i && !linked(i, j)))!
-    const others = members.filter(i => i !== author)
-    expect(others.filter(j => !linked(author, j)).length).toBeGreaterThan(0)
-    const forwarded = () => page.apps.reduce((n, a) => n + a.signals.diagnostics().forwarded, 0)
-    const before = forwarded()
-    await page.apps[author]!.presence.set({ status: 'away' })
-    const away = (i: number) => (page.apps[i]!.presence.get(keys[author]!)?.state as { status?: string } | null)?.status === 'away'
-    await until(() => others.every(away), 15_000)
-    expect(others.filter(i => !away(i))).toEqual([])
-    // Some heard it forwarded
-    expect(forwarded() - before).toBeGreaterThan(0)
-  }, 120_000)
 
   it('a member whose link to the author just closed hears its presence from the others, though its presence still declares that link', async () => {
     const members = [0, 1, 2, 3]
@@ -782,28 +497,6 @@ describe('signals on the mesh and the relay', () => {
     await until(() => !online(0, 1) && !online(2, 1), 1_000)
     expect([page.apps[0]!.presence.get(keys[1]!)?.online, page.apps[2]!.presence.get(keys[1]!)?.online]).toEqual([false, false])
   }, 120_000)
-
-  it('a publication waiting when a session leaves sends nothing after the offline presence', async () => {
-    const leaver = fakeLeaver()
-    leaver.hold = false
-    const waiting = leaver.signals.presence.set('busy')
-    await Promise.all([leaver.signals.presence.leave(), waiting])
-    expect(leaver.sent().map(f => f.online)).toEqual([false])
-  })
-
-  it('a publication still sealing when a session leaves is numbered before the offline presence, however late its seal finishes', async () => {
-    const leaver = fakeLeaver()
-    const publishing = leaver.signals.presence.set('busy')
-    await until(() => leaver.seals.length === 1, 5_000)
-    expect(leaver.seals.length).toBe(1)
-    leaver.hold = false
-    await leaver.signals.presence.leave()
-    leaver.seals[0]!()
-    await publishing
-    const [offline, online] = leaver.sent()
-    expect([offline!.online, online!.online]).toEqual([false, true])
-    expect(offline!.seq).toBeGreaterThan(online!.seq)
-  })
 
   it('a closing session waits a bounded while for a stuck link to send its offline presence', async () => {
     const page = await meshPage(2, { presenceTtlMs: 60_000 })

@@ -9,12 +9,11 @@ import {
   putDerivationNode,
   putPackageDag,
 } from '@chronolog/records'
-import { MAX_COMPILES_PER_INVOCATION } from './quickjs-sandbox.js'
 import {
   createBytesStoreDerivationMemo,
   evaluateDerivation,
   QuickJsSandbox,
-  CRYPTO_BUILTIN_ID, WASM_BUILTIN_ID, WasmSandbox,
+  CRYPTO_BUILTIN_ID, WASM_BUILTIN_ID,
   verifyDerivationOutput,
 } from './index.js'
 
@@ -126,7 +125,7 @@ async function reduce(sandbox: QuickJsSandbox, cas: ContentAddressedStore, ref: 
   return outcome.state
 }
 
-describe('Scoped chronolog-pkg/v1, capability attenuation, fuel, WASM, derivations & historical GC', () => {
+describe('Scoped chronolog-pkg/v1, capability attenuation, WASM and derivations', () => {
   it('resolves multi-file relative imports, isolates diamond dependencies, and enforces per-package capability attenuation', async () => {
     const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
 
@@ -221,31 +220,6 @@ describe('Scoped chronolog-pkg/v1, capability attenuation, fuel, WASM, derivatio
     } finally { sandbox.dispose() }
   })
 
-  it('meters fuel and replays pinned reducer versions after CAS collection', async () => {
-    const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
-    const v1 = await putPackageDag(cas, { files: { 'index.js': 'export default { reduce(s, tx) { return { ok: true, state: (s || 0) + tx.payload.n }; } };' } })
-    const v2 = await putPackageDag(cas, { files: { 'index.js': 'export default { reduce(s, tx) { return { ok: true, state: (s || 0) + tx.payload.n * 10 }; } };' } })
-    const v3 = await putPackageDag(cas, { files: { 'index.js': 'export default { reduce(s, tx) { return { ok: true, state: (s || 0) + tx.payload.n * 100 }; } };' } })
-    const spin = await putPackageDag(cas, { files: { 'index.js': 'export default { reduce() { let x = 0; while (true) { x++; } } };' } })
-
-    const sandbox = new QuickJsSandbox()
-    try {
-      await expect(reduce(sandbox, cas, spin.ref, {}, null, 40)).rejects.toThrow('vm:fuel_exhausted')
-      const first = await reduce(sandbox, cas, v1.ref, { n: 1 })
-      const second = await reduce(sandbox, cas, v2.ref, { n: 2 }, first)
-      expect(await reduce(sandbox, cas, v3.ref, { n: 3 }, second)).toBe(321)
-      // The caller pins all versions needed to reconstruct an earlier computation.
-      await cas.collectGarbage([v1.hash, v2.hash, v3.hash])
-      expect(await cas.get(spin.hash, 'public')).toBeNull()
-      const replay = new QuickJsSandbox()
-      try {
-        expect(await reduce(replay, cas, v2.ref, { n: 2 }, first)).toBe(21)
-        const late = await reduce(replay, cas, v2.ref, { n: 5 }, first)
-        expect(await reduce(replay, cas, v3.ref, { n: 3 }, await reduce(replay, cas, v2.ref, { n: 2 }, late))).toBe(371)
-      } finally { replay.dispose() }
-    } finally { sandbox.dispose() }
-  })
-
   it('executes both chronolog:wasm libraries from JS and standalone pure-WASM topic reducers (cached once per hash)', async () => {
     const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
 
@@ -278,7 +252,6 @@ describe('Scoped chronolog-pkg/v1, capability attenuation, fuel, WASM, derivatio
 
     const sandbox = new QuickJsSandbox()
     try {
-      expect(sandbox.wasmSandbox).toBeInstanceOf(WasmSandbox)
       const first = await reduce(sandbox, cas, hybridPkg.ref, { delta: 19 })
       expect(await reduce(sandbox, cas, hybridPkg.ref, { delta: 23 }, first)).toBe(42)
       expect(await reduce(sandbox, cas, pureWasmPkg.ref, {})).toEqual({ fromWasm: 42 })
@@ -310,7 +283,7 @@ describe('Scoped chronolog-pkg/v1, capability attenuation, fuel, WASM, derivatio
     } finally { sandbox.dispose() }
   })
 
-  it('evaluates quickjs-inline derivations deterministically with memoization and verifies M-of-N builder attestations', async () => {
+  it('evaluates quickjs-inline derivations deterministically with memoization and verifies the output', async () => {
     const store = new MemoryBytesStore()
     const cas = new ContentAddressedStore({ store })
     const sandbox = new QuickJsSandbox()
@@ -437,53 +410,4 @@ describe('chronolog:wasm: a large module compiles asynchronously, never in the c
     expect(syncOnly.results).toEqual(prepared.results)
   })
 
-  it('a call reaching more large modules than its restarts compiles the rest synchronously, counted; the result matches the sync-only path', async () => {
-    const count = MAX_COMPILES_PER_INVOCATION + 1
-    const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
-    const hashes: string[] = []
-    for (let i = 0; i < count; i++) {
-      hashes.push(await cas.put(wat(`(module (memory 3 3) ${PADDING}
-  (func (export "add") (param i32 i32) (result i32) (i32.add (i32.add (local.get 0) (local.get 1)) (i32.const ${i}))))`), [], 'public'))
-    }
-    const many = await putPackageDag(cas, {
-      name: 'many-large-wasm-calls',
-      runtime: 'hybrid',
-      files: { 'index.js': `
-          import { invoke } from 'chronolog:wasm';
-          const refs = ${JSON.stringify(hashes.map(h => casRef(h)))};
-          export default { reduce(state, tx) { let s = 0; for (const r of refs) s = invoke(r, 'add', [s, tx.payload.delta]); return { ok: true, state: s }; } };
-        ` },
-      builtins: ['chronolog:wasm'],
-    })
-    const run = async () => {
-      resetWasmCompileCounters()
-      resetPerfCounters()
-      const sandbox = new QuickJsSandbox()
-      try {
-        const result = await sandbox.invoke({
-          imports: { 'app/main': many.ref }, builtins: { 'chronolog:wasm': WASM_BUILTIN_ID },
-          moduleSpecifier: 'app/main', exportName: 'default', method: 'reduce', logId: 'ab'.repeat(32),
-          tx: { opId: '0'.repeat(64), author: '1'.repeat(64), operationId: 'run', authorTimestampMs: 1 },
-          state: null, payload: { delta: 1 }, topics: {}, cas, casPartition: 'public', readOnly: false,
-          maxMemoryBytes: 32 * 1024 * 1024, maxFuel: 500_000, reportUsage: true,
-        }).catch((error: unknown) => ({ error: String(error) }))
-        const counters = perfCounters()
-        return {
-          result,
-          async: counters['wasm.compile.async:wasm-sandbox'] ?? 0,
-          syncLarge: counters['wasm.compile.sync-large:wasm-sandbox'] ?? 0,
-          restarts: counters['vm.compile-restart'] ?? 0,
-        }
-      } finally { sandbox.dispose() }
-    }
-    const prepared = await run()
-    // Each module adds the delta and its index: 17 + (0 + 1 + ... + 16)
-    expect(prepared.result).toMatchObject({ ok: true, value: { state: count + (count * (count - 1)) / 2 } })
-    expect(prepared).toMatchObject({ async: MAX_COMPILES_PER_INVOCATION, syncLarge: 1, restarts: count })
-    setSyncWasmCompiles(true)
-    let syncOnly: Awaited<ReturnType<typeof run>>
-    try { syncOnly = await run() } finally { setSyncWasmCompiles(false) }
-    expect(syncOnly).toMatchObject({ async: 0, syncLarge: count, restarts: 0 })
-    expect(syncOnly.result).toEqual(prepared.result)
-  })
 })

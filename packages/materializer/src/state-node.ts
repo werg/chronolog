@@ -11,7 +11,7 @@
  *
  * with the lower byte of each number first. The links are the content hashes of the nodes below, and of the *contents*: what the node's own
  * values name, such as a file. So a store follows both and knows what a state needs. All of this holds, or it is no node of a state: at most
- * 256 links and 256 contents; at most 8,464 of the node's bytes; every place names a link of the content node; each of those is named, a
+ * 256 links and 256 contents; at most `MAX_STATE_PART_BYTES` of the node's bytes; every place names a link of the content node; each of those is named, a
  * content only once; `level` is at most 63. A node that breaks one of these is a wrong node (`WrongNodeError`), like one whose digest is
  * another: whoever served the state served a bad copy, and no fact is refused for it.
  *
@@ -27,12 +27,14 @@
  */
 import { prepareCasNode, type CasNode, type PreparedCasNode } from '@chronolog/records'
 
-/** The longest node, without the digests of its links' content: 8 KiB, and where a private state's part is sealed 16 bytes more, and one for each content. */
+/** The longest node that a tree makes, without the digests of its links' content. */
 export const MAX_STATE_NODE_BYTES = 8_192 + 16 + 256
 /** Links of one node: a node holds a digest of 32 bytes for each. */
 export const MAX_STATE_NODE_LINKS = 256
 /** Contents that one node names: a hash of 32 bytes for each. */
 export const MAX_STATE_NODE_CONTENT = 256
+/** The longest one in a store. A private state's lie sealed there: that takes up to 64 bytes, and 33 for each content. */
+export const MAX_STATE_PART_BYTES = MAX_STATE_NODE_BYTES + 64 + 33 * MAX_STATE_NODE_CONTENT
 export const MAX_STATE_LEVEL = 63
 export const MAX_STATE_NEAR = 0xffff
 
@@ -87,7 +89,7 @@ export function decodeStateNode(node: CasNode): StateNode | null {
   const count = view.getUint16(0, true), contents = view.getUint16(2, true)
   if (count > MAX_STATE_NODE_LINKS || contents > MAX_STATE_NODE_CONTENT) return null
   const from = COUNTS + LINK * count, own = from + CONTENT * contents
-  if (all.length < own || all.length - own > MAX_STATE_NODE_BYTES) return null
+  if (all.length < own || all.length - own > MAX_STATE_PART_BYTES) return null
   const named = new Set<string>()
   const links = new Array<StatePart>(count), content = new Array<string>(contents)
   for (let i = 0; i < count; i++) {

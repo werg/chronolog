@@ -21,7 +21,7 @@ describe('topics made by a template, across a rebind and a checkpoint', () => {
     const notary = createLogIdentity()
     const clock = { offsetMs: 0 }
     const now = () => 1_700_000_000_000 + clock.offsetMs
-    const host = new LogService({ identity: notary, store: new MemoryBytesStore(), now, autoAnchor: false })
+    const host = new LogService({ identity: notary, store: new MemoryBytesStore(), now, autoVote: false })
     const owner = createLogIdentity()
     const genesis = await createLog(host, {
       creator: owner,
@@ -30,9 +30,9 @@ describe('topics made by a template, across a rebind and a checkpoint', () => {
     })
     const settle = async (...apps: readonly LogApplicationSession[]) => {
       for (const app of apps) await app.caughtUp()
-      await host.anchor()
+      await host.vote()
       clock.offsetMs += SLACK + 5_000
-      await host.anchor()
+      await host.vote()
       for (const app of apps) { await app.caughtUp(); await app.caughtUp() }
     }
 
@@ -62,7 +62,7 @@ describe('topics made by a template, across a rebind and a checkpoint', () => {
     expect(writer.topic('tpl/old')).toEqual({ n: 101 })
     await settle(writer)
     const published = await writer.publishCheckpoint('app')
-    expect(published.map(cp => cp.claim.domain)).toEqual(['app'])
+    expect(published.map(cp => cp.domain)).toEqual(['app'])
 
     // A device of the owner that starts from that checkpoint
     const reader = await LogApplicationSession.open({ genesis, identity: owner, host, store: new MemoryBytesStore(), syncIntervalMs: 0, prefetch: false, checkpoints: { publishEvery: 0 }, now })
@@ -82,7 +82,7 @@ describe('topics made by a template, across a rebind and a checkpoint', () => {
     // Started from an authority checkpoint as well, the device reads no history before its cut (the
     // first binding): the checkpoint carries the binding of the program the old instance still runs
     await settle(writer, reader)
-    expect((await writer.publishCheckpoint()).some(cp => cp.claim.domain === AUTHORITY_DOMAIN)).toBe(true)
+    expect((await writer.publishCheckpoint()).some(cp => cp.domain === AUTHORITY_DOMAIN)).toBe(true)
     const cold = await LogApplicationSession.open({ genesis, identity: owner, host, store: new MemoryBytesStore(), syncIntervalMs: 0, prefetch: false, checkpoints: { publishEvery: 0 }, now })
     context.onTestFinished(() => cold.close())
     await cold.caughtUp()
@@ -94,7 +94,6 @@ describe('topics made by a template, across a rebind and a checkpoint', () => {
     expect(cold.session.interruptedFolds.size).toBe(0)
     expect((await coldOp.materialized()).outcome).toBe('accepted')
     expect(cold.topic('tpl/old')).toEqual({ n: before + 100 })
-    await cold.session.authorityCheckpointChecked()
-    expect(cold.session.authorityCheckpointWarnings).toEqual([])
+    expect(cold.session.wrongRoots).toEqual([])
   }, 60_000)
 })

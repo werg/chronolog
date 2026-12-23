@@ -6,7 +6,7 @@
  * measured 49.3 s from the genesis against 3.4 s from a checkpoint at 2,400 facts.
  *
  * Gated counters (`BUDGET.coldJoin.peersOnly`), per tail fact unless named otherwise: reducer calls
- * (a tail fact folds provisionally as the link brings it and again once its statement follows),
+ * (a tail fact folds provisionally as the link brings it and again once its vote follows),
  * fact signature checks (the authority's own facts aside) and checkpoint claims checked. Wall time is printed only. `BENCH_COLD_GENESIS=1` also measures the same device
  * replaying from the genesis over the link (`checkpoints: { trust: 'none' }`), printed only.
  */
@@ -62,7 +62,7 @@ async function join(page: Page, trust?: 'none') {
 
 describe('a peers-only cold join', () => {
   it(`starts from a linked peer's checkpoint and folds only the tail (${FACTS} facts, tail ${TAIL})`, async () => {
-    const page = await meshPage(2, { finality: service => notaryPolicy(service.info().anchorKeyHex, { slackMs: 1_500, intervalMs: 0 }) })
+    const page = await meshPage(2, { finality: service => notaryPolicy(service.info().voterKeyHex, { slackMs: 1_500, intervalMs: 0 }) })
     const owner = page.apps[0]!
     await write(owner, FACTS - TAIL, 'before')
     await finalAt(owner, FACTS - TAIL)

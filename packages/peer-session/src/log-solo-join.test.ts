@@ -13,7 +13,7 @@ import { notaryPolicy } from './log-anchors.js'
  */
 
 const SLACK_MS = 2_500
-const quickFinality = (service: { info(): { readonly anchorKeyHex: string } }) => notaryPolicy(service.info().anchorKeyHex, { slackMs: SLACK_MS, intervalMs: 0 })
+const quickFinality = (service: { info(): { readonly voterKeyHex: string } }) => notaryPolicy(service.info().voterKeyHex, { slackMs: SLACK_MS, intervalMs: 0 })
 
 /**
  * Host requests a fresh device makes from opening the page until its first write is accepted: each
@@ -256,7 +256,7 @@ describe('a device joins and writes with no other device online', () => {
     const clock = { offsetMs: 0 }
     const now = () => Date.now() + clock.offsetMs
     const hostIdentity = createLogIdentity()
-    const host = new LogService({ identity: hostIdentity, store: new MemoryBytesStore(), now, autoAnchor: false })
+    const host = new LogService({ identity: hostIdentity, store: new MemoryBytesStore(), now, autoVote: false })
     const owner = createLogIdentity()
     const genesis = await createLog(host, { finality: notaryPolicy(hostIdentity.publicKeyHex, { slackMs: SLACK_MS, intervalMs: 0 }), creator: owner,
       domains: [{ domain: 'notes', isDefaultDomain: true, topics: ['notes'] }], grants: [{ subject: ANYONE, role: 'writer', target: 'page' }] })
@@ -267,9 +267,9 @@ describe('a device joins and writes with no other device online', () => {
     expect((await app.session.bindTopic({ domain: 'notes', topic: 'notes', module, initialState: [] })).ok).toBe(true)
     for (let i = 0; i < 45; i++) await app.write('notes', 'add', { i })
     await app.caughtUp()
-    await host.anchor()
+    await host.vote()
     clock.offsetMs += SLACK_MS + 1
-    await host.anchor()
+    await host.vote()
     await app.caughtUp()
     await app.caughtUp()
     const bundle = (await host.getLatestCheckpoint(genesis.logId, 'notes'))!.bundle!.refs[0]

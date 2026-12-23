@@ -13,9 +13,10 @@ import { bytesToHex, hexToBytes, principalOf, type PrincipalId } from '@chronolo
 import { memberChanging, memberLasting } from '@chronolog/crypto'
 import { personOf } from './authority-members.js'
 import { SEAT_GROUP, type SeatRegister } from './authority-seats.js'
+import type { BytesStore } from '@chronolog/records'
 import { deviceSubjectOf, principalOfSubject, seatDevices, type AuthorityRegisters } from './datalog-authority.js'
 import { openGroupLockbox, sealGroupLockbox, type GroupLockbox, type LogPrincipalIdentity } from './log-session-identity.js'
-import type { LogSessionStore } from './log-session-store.js'
+import { LogSessionStore } from './log-session-store.js'
 
 export interface SeatSecret {
   /** Made anew when a device of the person leaves. */
@@ -149,6 +150,12 @@ export class SeatSecrets {
     this.#keep({ ...lasting, keyrings: picked })
   }
 
+  /** The groups of this person's secrets that the log names. */
+  groups(): string[] {
+    const seat = this.#seat()
+    return [seat?.changing, seat?.lasting].flatMap(digest => (digest === undefined ? [] : [SEAT_GROUP + bytesToHex(digest)]))
+  }
+
   /** Whether `group` is one of this person's secrets on the log. */
   names(group: string): boolean {
     const seat = this.#seat()
@@ -232,4 +239,11 @@ export class SeatSecrets {
     this.#held.set(held.digestHex, held)
     this.#host.store?.putSeatSecret(held)
   }
+}
+
+/** The secrets of a device that joins before it opens the log (`LogEntrance`): kept in its store, where its session finds them. */
+export function seatSecretsIn(store: BytesStore, logId: string, identity: LogPrincipalIdentity): { make(): Promise<NewSeatSecret> } {
+  const kept = new LogSessionStore(store, logId)
+  const secrets = new SeatSecrets({ logId, identity, store: kept, registers: () => undefined, submit: () => Promise.resolve(false), fetch: () => Promise.resolve(null), keep: () => Promise.resolve(false) })
+  return { make: async () => { const made = secrets.make(); await kept.flush(); return made } }
 }

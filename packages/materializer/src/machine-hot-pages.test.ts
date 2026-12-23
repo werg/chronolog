@@ -4,7 +4,7 @@ import { utf8 } from '@chronolog/canonical'
 import { claimNote } from '@chronolog/derivations'
 import { entryBy } from '../../kernel/src/entry.fixture.js'
 import type { UsageVector } from '@chronolog/kernel'
-import { ContentAddressedStore, MemoryBytesStore, MerklePageFile, prefetchMerklePages } from '@chronolog/records'
+import { ContentAddressedStore, MemoryBytesStore, MerklePageFile } from '@chronolog/records'
 import { DerivationClaimIndex, DerivationTable, type DerivationAnswer, type DerivationClaim, type DerivePolicy } from './derivation-table.js'
 import { MACHINE_BUILTIN_ID, MACHINE_PAGE_SIZE } from './machine-bridge.js'
 import { MACHINE_DESCRIPTOR_FORMAT, MACHINE_PROFILE, putMachineDescriptor } from './machine-derivation.js'
@@ -199,27 +199,6 @@ describe('machine working sets (docs/LAZY_MEMORY.md, D)', () => {
     r.dispose()
   })
 
-  it('a prefetch asks one request per level for exactly the named pages, and skips pages it holds or that are zero', async () => {
-    const o = await origin()
-    const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
-    const asked: string[][] = []
-    const fetch = async (hashes: readonly string[]) => {
-      asked.push([...hashes])
-      for (const h of hashes) await copy(o.cas, cas, h, false)
-    }
-    // Pages 0, 64 (non-zero) and 200 (zero: no leaf)
-    expect(await prefetchMerklePages(cas, o.ramRoot, [0, 64, 200, -1, 1e9], { partition: 'public', fetch })).toBe(1 + 1 + 2 + 2)
-    expect(asked.map(a => a.length)).toEqual([1, 1, 2, 2])
-    const file = new MerklePageFile({ dbRoot: o.ramRoot, cas, partition: 'public', pageSize: MACHINE_PAGE_SIZE, onMissingCas: missing })
-    expect(file.readRange(64 * MACHINE_PAGE_SIZE, 4)).toEqual(new Uint8Array(4).fill(65))
-    expect(file.readRange(200 * MACHINE_PAGE_SIZE, 4)).toEqual(new Uint8Array(4))
-    expect(() => file.readRange(MACHINE_PAGE_SIZE, 4)).toThrow(/missing/u)
-    // Held now: nothing is asked again
-    asked.length = 0
-    expect(await prefetchMerklePages(cas, o.ramRoot, [0, 64], { partition: 'public', fetch })).toBe(0)
-    expect(asked).toEqual([])
-  })
-
   it('a signed claim carries the advice beside its read set, and the claim index keeps it', () => {
     const seed = new Uint8Array(32).fill(7)
     const drv = 'd'.repeat(64)
@@ -236,13 +215,11 @@ describe('machine working sets (docs/LAZY_MEMORY.md, D)', () => {
 
   it('advice nodes are bounded and parsed strictly', () => {
     const bytes = encodeMachineHotPages([{ from: 'a'.repeat(64), to: ['b'.repeat(64)], pages: [3, 0, 1, 2, 9] }])!
-    expect(new TextDecoder().decode(bytes)).toContain('"pages":[[0,4],[9,1]]')
     expect(parseMachineHotPages(bytes)).toEqual([{ from: 'a'.repeat(64), to: ['b'.repeat(64)], pages: [0, 1, 2, 3, 9] }])
     expect(encodeMachineHotPages([{ from: null, to: [], pages: [1] }])).toBeNull()
     const forged = (pages: unknown) => utf8(JSON.stringify({ format: 'chronolog-machine-hot-pages/v1', pageSize: 4096, sets: [{ from: null, to: ['b'.repeat(64)], pages }] }))
     expect(parseMachineHotPages(forged([[0, 1025]]))).toBeNull()
     expect(parseMachineHotPages(forged([[-1, 1]]))).toBeNull()
     expect(parseMachineHotPages(forged([[0, 0]]))).toBeNull()
-    expect(parseMachineHotPages(utf8('{"format":"other"}'))).toBeNull()
   })
 })

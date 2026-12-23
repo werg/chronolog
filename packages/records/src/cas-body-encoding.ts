@@ -161,15 +161,50 @@ function saves(compressedBytes: number, plainBytes: number): boolean {
  * for that), otherwise the input itself. The result may alias `plain`; callers that keep it copy as they would `plain`.
  */
 export function encodeCasBody(plain: Uint8Array, compression: CasCompression = 'deflate-raw'): Uint8Array {
-  if (compression === 'none' || plain.byteLength < CAS_COMPRESSION_MIN_BYTES || plain.byteLength > CAS_COMPRESSED_MAX_PLAIN_BYTES) return plain
-  if (byteEntropy(plain) > MAX_ENTROPY_BITS) return plain
-  const compressed = nativeZlib !== null ? nativeZlib.deflateRawSync(plain, { level: LEVEL }) : deflateSync(plain, { level: LEVEL })
+  if (!worthDeflating(plain, compression)) return plain
+  return frameDeflated(plain, nativeZlib !== null ? nativeZlib.deflateRawSync(plain, { level: LEVEL }) : deflateSync(plain, { level: LEVEL }))
+}
+
+function worthDeflating(plain: Uint8Array, compression: CasCompression): boolean {
+  return compression !== 'none' && plain.byteLength >= CAS_COMPRESSION_MIN_BYTES && plain.byteLength <= CAS_COMPRESSED_MAX_PLAIN_BYTES &&
+    byteEntropy(plain) <= MAX_ENTROPY_BITS
+}
+
+/** `plain`'s frame around its deflate stream, or `plain` when that saves too little. */
+function frameDeflated(plain: Uint8Array, compressed: Uint8Array): Uint8Array {
   if (!saves(compressed.byteLength, plain.byteLength)) return plain
   const framed = new Uint8Array(HEADER_BYTES + compressed.byteLength)
   framed.set(MAGIC)
   new DataView(framed.buffer).setUint32(4, plain.byteLength)
   framed.set(compressed, HEADER_BYTES)
   return framed
+}
+
+/** Smaller nodes than this deflate sooner with `fflate` than a compression stream takes to set up. */
+const NATIVE_DEFLATE_MIN_BYTES = 8 * 1024
+const nativeDeflateStream: boolean = (() => {
+  try {
+    const Stream = (globalThis as { CompressionStream?: new (format: string) => unknown }).CompressionStream
+    if (typeof Stream !== 'function') return false
+    new Stream('deflate-raw')
+    return true
+  } catch {
+    return false
+  }
+})()
+
+/**
+ * `encodeCasBody` for a caller that can wait: where the host has no `node:zlib` but has
+ * `CompressionStream('deflate-raw')` (browsers), nodes of 8 KiB or more deflate there, off this
+ * thread. The stream may differ from `fflate`'s byte for byte; what it inflates to does not, and
+ * only that is hashed.
+ */
+export async function encodeCasBodyAsync(plain: Uint8Array, compression: CasCompression = 'deflate-raw'): Promise<Uint8Array> {
+  if (nativeZlib !== null || !nativeDeflateStream || plain.byteLength < NATIVE_DEFLATE_MIN_BYTES || !worthDeflating(plain, compression)) return encodeCasBody(plain, compression)
+  const stream = new CompressionStream('deflate-raw')
+  const writer = stream.writable.getWriter()
+  const [compressed] = await Promise.all([new Response(stream.readable).arrayBuffer(), writer.write(plain as Uint8Array<ArrayBuffer>).then(() => writer.close())])
+  return frameDeflated(plain, new Uint8Array(compressed))
 }
 
 /**

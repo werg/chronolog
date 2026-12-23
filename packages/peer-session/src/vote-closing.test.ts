@@ -278,8 +278,41 @@ describe('a closing', () => {
     expect(is(votes, { segments: [{ ...seg, stopped: [a] }] })).toEqual(no('few'))
     expect(is(votes, {}, ids(...votes).reverse())).toEqual(no('invalid'))
     expect(is([...votes, says(a, [])])).toEqual(no('invalid'))
-    // A vote dated no later than the one before it
-    expect(is([...votes, back], {}, ids(votes[0]!, votes[1]!, back))).toEqual(no('invalid'))
+    // A vote dated no later than the one before it speaks for itself alone, and one that follows another voter's for nobody
+    expect(is([...votes, back], {}, ids(votes[0]!, votes[1]!, back))).toEqual(into(X))
+    expect(is([votes[0]!, back, vote(c, votes[2]!, 210, [], null), votes[2]!], {}, ids(votes[0]!, back))).toEqual(no('few'))
+    const strange = vote(c, votes[1]!, 210, [], T)
+    expect(is([votes[0]!, votes[1]!, strange], {}, ids(votes[0]!, votes[1]!, strange))).toEqual(no('invalid'))
+  })
+  it('is the same for a device that started at a cut before it, and one that holds everything, also of voters that lied', () => {
+    let seed = 0x51ed270b, closings = 0, lied = 0
+    const int = (n: number) => { seed = Math.imul(seed ^ (seed >>> 15), 0x2c1b3c6d) ^ (seed << 7); return (seed >>> 3) % n }
+    const entries = Array.from({ length: 8 }, (_, i) => ({ id: hash(['e', i]), t: 10 + i * 12 }))
+    for (let round = 0; round < 1500; round++) {
+      const all: Vote[] = [], F = 20 + int(50), from = F + 1
+      for (const by of voters) for (let i = 0, own: Vote[] = []; i < 6; i++) {
+        const before = own.length === 0 ? null : int(8) > 0 ? own.at(-1)! : own[int(own.length)]!, at = before === null ? 1 + int(30) : Math.max(1, before.atMs + (int(12) > 0 ? 1 + int(40) : -int(20)))
+        const v = vote(by, before, at, entries.filter(e => e.t <= at && int(3) === 0).map(e => [e.id, int(6) > 0 ? e.t : null] as const).sort((x, y) => (x[0] < y[0] ? -1 : 1)), int(3) === 0 ? null : Math.max(0, at - 5))
+        if (all.some(w => w.id === v.id)) continue
+        own.push(v)
+        all.push(v)
+      }
+      const book = new VoteBook()
+      for (const v of all) book.add(v)
+      const whole = ask([], { votes: book, from, afterMs: F, finalThroughMs: F, timeOf: id => entries.find(e => e.id === id)?.t }), begun = new VoteBook({ from: F })
+      const given = new Set(book.startAt(F))
+      for (const v of all.filter(v => v.atMs > F || given.has(v.id))) begun.add(v)
+      // Any vote of each that is dated after the cut may be named, of whichever of its histories
+      for (let k = 0; k < 6; k++) {
+        const through = F + 1 + int(40), named = ids(...voters.flatMap(by => { const mine = all.filter(v => v.by === by && v.atMs > F); return mine.length === 0 || int(5) === 0 ? [] : [mine[int(mine.length)]!] }))
+        const made = closingBy(whole, through, named), here = closingBy({ ...whole, votes: begun }, through, named)
+        // What is missing before the cut it asks for, and nothing else sets them apart
+        if ('problem' in here && here.problem === 'votes') { expect(here.missing!.every(id => all.find(v => v.id === id)!.atMs <= F)).toBe(true); continue }
+        expect(here).toEqual(made)
+        if ('closing' in made) { closings++; if (book.forks.length > 0) lied++ }
+      }
+    }
+    expect([closings > 200, lied > 100]).toEqual([true, true])
   })
   it('lies in one stretch of voters, after the closing before', () => {
     const votes = [says(a, yes), says(b, yes), says(c, yes)], two = [seg, { ...seg, from: 50 }]

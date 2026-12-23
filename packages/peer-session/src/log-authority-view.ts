@@ -10,7 +10,7 @@ import { bytesToHex, sha256Sync } from '@chronolog/canonical'
 import { logCapabilitiesOf } from '@chronolog/protocol'
 import type { Circles } from './circles.js'
 import { can as canOn, capsOf, PAGE, targetKind, type AuthorityState } from '@chronolog/authority'
-import { domainFactKey,
+import { domainFactKey, factsNamedIn,
   AuthorityRegisters,
   applyAuthorityEntry,
   bindingProgramHash,
@@ -73,23 +73,10 @@ function wordsOf(caps: readonly string[], account: string | undefined, declared:
 export interface AuthorityCheckpointBase {
   readonly throughMs: number
   readonly entryCount: number
-  /** `LogCheckpointHeader.authority.history`. */
-  readonly history: string
   readonly registers: AuthorityRegisters
   readonly inlineBodies?: Readonly<Record<string, Uint8Array>>
-  /** Bindings before the cut whose programs topics still run (`LogCheckpointHeader.authority.programBindings`). */
+  /** Bindings before the cut whose programs topics still run (`AuthorityHint.programBindings`). */
   readonly programBindings?: readonly BindRegister[]
-}
-
-const NO_HISTORY = '0'.repeat(64)
-
-/**
- * `from` carried on over `entries`, one hash per entry in authored order: however many checkpoints lie
- * between, the same entries give the same digest.
- */
-function historyDigest(from: string, entries: readonly LogEntry[]): string {
-  return entries.map(({ id, head }) => ({ id, t: head.at! })).sort(compareAuthored)
-    .reduce((digest, { id }) => bytesToHex(sha256Sync(utf8(`chronolog/authority-history/v1\n${digest}\n${id}`))), from)
 }
 
 /**
@@ -190,36 +177,24 @@ export class LogAuthorityView {
   pastEntries(): readonly LogEntry[] { return [...this.#past.values()] }
 
   /**
-   * Whether the entries kept (`keepPast`) are the history the base stands for: those it names,
-   * and they fold to its very registers. From then on this view answers for every time. Any other
-   * entries answer nothing: the base was forged, or one is missing (the admission of a member removed
-   * since leaves no trace in the registers, so those alone do not show it).
+   * Take the entries kept (`keepPast`) for the history the base stands for. `complete`: they are, and from then on this view answers for every
+   * time. `other`: they aren't those it was made of, by the digest in its registers. `wrong`: they are, and come to other registers.
    */
-  completeHistory(entries = this.pastEntries()): boolean {
+  completeHistory(entries = this.pastEntries()): 'complete' | 'other' | 'wrong' {
     const base = this.#base
-    if (base === null || this.#pastSnapshots !== null) return true
-    if (!this.isHistory(entries)) return false
+    if (base === null || this.#pastSnapshots !== null) return 'complete'
     const history = foldLogAuthority(this.#genesis, entries)
-    if (authorityRegistersDigest(history.registers) !== authorityRegistersDigest(base.registers)) return false
+    if (history.registers.history !== base.registers.history) return 'other'
+    if (authorityRegistersDigest(history.registers) !== authorityRegistersDigest(base.registers)) return 'wrong'
     this.#past.clear()
     for (const entry of entries) { this.#past.set(entry.id, entry); this.#keepInlineBodies(entry) }
     this.#pastSnapshots = history.snapshots
     this.#times.clear()
-    return true
+    return 'complete'
   }
 
-  /** Whether `entries` are the very ones the base names, whatever they fold to. */
-  isHistory(entries: readonly LogEntry[]): boolean {
-    return this.#base === null || historyDigest(NO_HISTORY, entries) === this.#base.history
-  }
-
-  /**
-   * The digest of every entry that counts through `throughMs`: without the ones refused as late, those
-   * the base stands for included, all of them (`LogCheckpointHeader.authority.history`).
-   */
-  historyThrough(throughMs: number): string {
-    return historyDigest(this.#base?.history ?? NO_HISTORY, [...this.#entries.values()].filter(e => e.head.at! <= throughMs && !this.#excluded.has(e.id)))
-  }
+  /** The digest of every entry applied through `throughMs` (`AuthorityRegisters.history`), or through the start where that is later. */
+  historyThrough(throughMs: number): string { return this.registersAt(Math.max(throughMs, this.startsAtMs, 0)).history }
 
   /** Take authority entries whose signatures the caller verified (they are not checked again on any refold); returns how many were new. */
   ingest(entries: readonly LogEntry[]): number {
@@ -495,6 +470,12 @@ export class LogAuthorityView {
     return withdrawn.size > 0 && withdrawn.has(domainFactKey(domain, id))
   }
 
+  /** When something of `domain` was withdrawn last. */
+  lastWithdrawalMs(domain: string): number {
+    const { withdrawn } = this.latest().registers
+    return Math.max(...[...factsNamedIn(withdrawn, domain)].map(id => withdrawn.get(domainFactKey(domain, id))!), Number.NEGATIVE_INFINITY)
+  }
+
   /** The height that settled the entry `id` of `domain` whose content is hidden (`hide`) now; undefined: it is not. */
   hidden(domain: string, id: string): number | undefined {
     const { hidden } = this.latest().registers
@@ -521,7 +502,7 @@ export class LogAuthorityView {
    */
   bindingOfProgram(domain: string, programHash: string): BindRegister | undefined {
     const find = (registers: AuthorityRegisters) => {
-      for (const b of registers.bindings.values()) if (b.domain === domain && b.programHash === programHash) return b
+      for (const bound of registers.bindings.values()) for (const b of [bound, ...bound.earlier ?? []]) if (b.domain === domain && b.programHash === programHash) return b
       return undefined
     }
     const latest = find(this.#latestRegisters())

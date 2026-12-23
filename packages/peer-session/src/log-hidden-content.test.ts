@@ -27,7 +27,7 @@ async function page(domain: Partial<DomainOptions> | 'authored' = {}) {
   const sealed = domain !== 'authored' && domain.privacy !== undefined
   const clock = { ms: 1_700_000_000_000 }, now = () => clock.ms
   const owner = createLogIdentity(), writer = createLogIdentity()
-  const service = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore(), now, autoAnchor: false })
+  const service = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore(), now, autoVote: false })
   const genesis: DomainLogGenesis = await createLog(service, {
     creator: owner, creatorAccountId: 'acct:owner', createdAtMs: clock.ms, finality: FINALITY,
     initialAuthority: admitAs(writer.publicKeyHex, 'writer'),
@@ -61,14 +61,14 @@ async function page(domain: Partial<DomainOptions> | 'authored' = {}) {
   }
   const state = (a: LogApplicationSession) => a.session.getEngine('notes').getTopicState('list')
   const entries = async () => (await service.pullAfter(genesis.logId, 'notes', '', { limit: 100,
-    ...(sealed ? { reader: signHostRequest({ action: 'pull', logId: genesis.logId, body: { domain: 'notes' }, issuedAtMs: clock.ms, signer: owner }) } : {}) })).entries
+    ...(sealed ? { reader: signHostRequest({ to: service.address, action: 'read', logId: genesis.logId, body: null, issuedAtMs: clock.ms, signer: owner }) } : {}) })).entries
   const stored = async (id: string) => (await entries()).find(e => e.id === id)
   const listed = (a: LogApplicationSession) => a.session.finalCommands('notes', { limit: 100 }).map(c => [c.factId, c.hidden === true, c.parts[0]?.outcome, (c.parts[0] as { input?: { text: string } }).input?.text])
   return { clock, now, owner, writer, service, genesis, open, app, settle, write, state, entries, stored, listed }
 }
 
 /** The service's calls that hand out entries. */
-const SERVES = new Set(['boot', 'pullAfter', 'getEntriesByCopies'])
+const SERVES = new Set(['boot', 'pullAfter', 'entriesNamed'])
 /** `answer` without the entry `id`, in whichever of its lists. */
 const without = (answer: unknown, id: string): unknown =>
   Array.isArray(answer) ? answer.filter(e => (e as { id?: string } | null)?.id !== id).map(e => without(e, id))

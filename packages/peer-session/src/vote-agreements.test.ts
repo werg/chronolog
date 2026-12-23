@@ -7,7 +7,7 @@ import type { ProtocolEngineFactory } from '@chronolog/materializer/protocol-eng
 import { createWasiProtocolEngine } from '@chronolog/materializer/protocol-wasi'
 import { MemoryBytesStore } from '@chronolog/records'
 import type { SignerSegment } from './log-anchors.js'
-import { agreedBy, lostJournal, questionKey } from './vote-agreements.js'
+import { agreedBy, questionKey } from './vote-agreements.js'
 import { DOMAIN, filled, goesOn, place, START, VoteNetwork } from './vote-network.fixture.js'
 
 let engine: ProtocolEngineFactory
@@ -313,7 +313,7 @@ describe('voters agree on what their first votes left open', () => {
       me.log.clear()
       me.last = null
       me.agreed.clear()
-      await net.start(0, lost ? { create: lostJournal() } : {})
+      await net.start(0, lost ? { create: 'lost' } : {})
       net.cut = () => false
       net.exchange()
       expect(await me.driver!.first(question, voters, () => B)).toBeNull()

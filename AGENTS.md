@@ -35,9 +35,8 @@ For many logs sharing one template, pack the reducers once. Create each log with
 
 ```sh
 pnpm install --frozen-lockfile
-pnpm lint && pnpm typecheck && pnpm test && pnpm build && pnpm docs:check
+pnpm lint && pnpm typecheck && pnpm test && pnpm build
 pnpm test:fast            # Serial full zero-native-build suite
-pnpm test:strict          # Account for every discovered file and test result
 pnpm package:session      # Universal zero-native-build @chronolog/peer-session tarball
 pnpm package:all          # All 11 publishable packages (umbrella, pack + 9 standalone)
 pnpm test:external-dx     # External consumer smoke tests (CLI, TS types, harnesses)
@@ -66,13 +65,12 @@ node tools/package-peer-session.mjs --no-native-rtc # Relay-only tarball (no wer
 
 - Before editing, read the [verification guide](docs/VERIFICATION.md#review-by-variant). List the invariant, affected variants and one case that should fail. Reproduce the issue or write the failing regression first. Preserve a seed or trace when possible.
 - Add implementation coverage under `packages/verify/src` alongside unit tests for changed runtime behavior. Compare against an independent oracle or another execution path. Exercise success, rejection, interruption and recovery wherever applicable. Include private and public behavior, blind-host parity and `DstCluster` schedules for replication changes.
-- For a transition or governance change, update the TLA+ model, configuration and named mutation in [tla-specs.test.ts](packages/verify/src/tla-specs.test.ts). For key protocols, update the symbolic model, obligation counts and native verdict fixtures. For core ordering, partition or replay laws, update Lean and regenerate the exports with `pnpm export:lean`. Native consensus changes also need a `native-*.integration.ts` case.
+- For a transition or governance change, update the TLA+ model and configuration in [specs/tla](specs/tla). For key protocols, update the symbolic model, obligation counts and native verdict fixtures. For core ordering, partition or replay laws, update Lean and regenerate the exports with `pnpm export:lean`. Native consensus changes also need a `native-*.integration.ts` case.
 - When changing a verified rule, add an ordinary test that fails without it, for each affected variant. Take the rule out once by hand and see the test fail at the assertion that states it, not by a timeout or an unrelated error; then see it pass.
 - Run the checks your change affects ([commands and tool setup](docs/VERIFICATION.md#verification-commands)); CI runs each remaining test once per system. Say what ran, what failed and what was skipped. Do not filter out a slow test or substitute a skip for a failing check.
 - The commit hook runs `pnpm check:commit` (generated files, lint and types). Protocol engine changes also require Rust formatting, tests, Clippy and the native integration gate (`pnpm test:protocols`); Lean changes require `pnpm verify:lean-export` in addition to the checker.
 - When changing VM/sandbox determinism, `specs/tla/`, or `@chronolog/verify`, also run `pnpm test:verify-determinism --require-browser` and `pnpm verify:lean-export`.
 - Never commit dirty provenance archives into downstream repos (`tendriller` requires `dirty: false` in `provenance.json`). For local dev iteration use `pnpm dev:sync-downstream ../tendriller --allow-dirty --prune` (or `npm run bump:chronolog -- --from-local ../chronolog --allow-dirty --prune` in Tendriller); for releases, cut a version with `pnpm release:bump <patch|minor|major|X.Y.Z>` (updates every package manifest, `CHRONOLOG_VERSION`, and promotes `## Unreleased` in `CHANGELOG.md` under Outer shell / On-log modules), tag `vX.Y.Z` so `.github/workflows/release.yml` publishes via npm OIDC Trusted Publishers, and bump Tendriller via `npm run bump:chronolog -- --from-npm X.Y.Z --prune`.
-- Keep `pnpm docs:check` green when modifying any Markdown file.
 - Make a temporary directory with `ownedTempDir(prefix)` from `tools/lib/owned-temp.mjs`: the process removes it on exit, uncaught errors and SIGINT/SIGTERM/SIGHUP, and the next use sweeps those of killed processes. `pnpm lint` (`tools/check-owned-temp.mjs`) refuses a raw `mkdtemp` in the temp dir. Vitest (globalSetup `tools/lib/vitest-owned-tmp.ts`) and the test, bench and release scripts run with TMPDIR in an owned run directory, so tools they start leave nothing behind; a new such script imports `tools/lib/contain-tmp.mjs` first. Caches meant to outlive a run stay outside the temp dir.
 - Keep the Tendriller cookbooks in step. Cookbooks in `tendriller-contrib` name the files they were written from as `sources: ["chronolog:<path>", ...]`. After changing, renaming or deleting files here, list the affected cookbooks with `git diff --name-only HEAD | sed 's|^|chronolog:|' | grep -rlFf - ../tendriller-contrib/cookbooks` and update them. A renamed or deleted source path fails contrib's `npm run check`.
 

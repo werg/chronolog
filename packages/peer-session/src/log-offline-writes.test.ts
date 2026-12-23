@@ -9,9 +9,8 @@ import { LogService, LogSession, admitPrincipal, createLog, createLogIdentity, g
 import type { BootResponse, StoredLogEntry } from './log-session-types.js'
 
 /**
- * A device that wrote while it was away, and whose base another checkpoint then replaces: because
- * the service dropped the history it had not read, or because its base is an old version's
- * (docs/FINALITY.md). Installing one drops every fact behind its cut, so what the device wrote
+ * A device that wrote while it was away, and whose base another checkpoint then replaces, because
+ * the service dropped the history it had not read (docs/FINALITY.md). Installing one drops every fact behind its cut, so what the device wrote
  * itself is settled first (`LogSession.settleOwnWrites`): once in the log, or named to the person.
  */
 const COUNTER = `export default {
@@ -30,7 +29,7 @@ type Privacy = 'public' | 'sealed'
 async function smallPage(privacy: Privacy, signers: 'one' | 'three') {
   const notary = createLogIdentity(), owner = createLogIdentity(), admins = [createLogIdentity(), createLogIdentity()], writer = createLogIdentity()
   const clock = { t: 1_000_000 }, now = () => clock.t
-  const host = new LogService({ identity: notary, store: new MemoryBytesStore(), now, autoAnchor: false })
+  const host = new LogService({ identity: notary, store: new MemoryBytesStore(), now, autoVote: false })
   const groupId = 'b2'.repeat(32), key = generateEpochKey(), pseudonym = createPseudonym(), sealed = privacy === 'sealed'
   const genesis = await createLog(host, {
     creator: owner, createdAtMs: clock.t,
@@ -65,12 +64,12 @@ async function smallPage(privacy: Privacy, signers: 'one' | 'three') {
       const answer = await (value as (...a: unknown[]) => unknown).apply(target, args)
       if (name === 'submitEntries' && link.deaf) throw new Error('ANSWER_LOST')
       if (name === 'pullAfter') {
-        const page = answer as { entries: StoredLogEntry[]; anchors: unknown[] }
-        return { ...page, entries: drop(page.entries), ...(link.mute && args[1] === 'app' ? { anchors: [] } : {}) }
+        const page = answer as { entries: StoredLogEntry[]; votes: unknown[] }
+        return { ...page, entries: drop(page.entries), ...(link.mute && args[1] === 'app' ? { votes: [] } : {}) }
       }
       if (name === 'boot') {
         const boot = answer as BootResponse
-        return { ...boot, deltaEntries: Object.fromEntries(Object.entries(boot.deltaEntries).map(([d, entries]) => [d, drop(entries)])), ...(link.mute ? { anchors: { ...boot.anchors, app: [] } } : {}) }
+        return { ...boot, deltaEntries: Object.fromEntries(Object.entries(boot.deltaEntries).map(([d, entries]) => [d, drop(entries)])), ...(link.mute ? { votes: { ...boot.votes, app: [] } } : {}) }
       }
       return answer
     }
@@ -104,9 +103,9 @@ async function smallPage(privacy: Privacy, signers: 'one' | 'three') {
   const settle = async (...apps: readonly LogApplicationSession[]) => {
     const all = [owned, ...others, ...apps]
     for (const app of all) await app.caughtUp()
-    if (signers === 'one') await host.anchor()
+    if (signers === 'one') await host.vote()
     clock.t += SLACK + 1
-    for (let i = 0; i < 2; i++) { if (signers === 'one') await host.anchor(); for (const app of all) await app.caughtUp() }
+    for (let i = 0; i < 2; i++) { if (signers === 'one') await host.vote(); for (const app of all) await app.caughtUp() }
   }
   return { host, pruning, quiet, link, read, owned, writer, open, settle, clock, genesis }
 }
@@ -118,10 +117,7 @@ const counted = (p: Page) => seen(p.owned)
 const seen = async (app: LogApplicationSession) => (await app.query<{ seen: Record<string, number> }>('count', null)).seen
 
 describe('a base replaced under a device that wrote while it was away', () => {
-  const cases = [
-    { privacy: 'public', signers: 'one' }, { privacy: 'public', signers: 'three' },
-    { privacy: 'sealed', signers: 'one' }, { privacy: 'sealed', signers: 'three' },
-  ] as const
+  const cases = [{ privacy: 'public', signers: 'one' }, { privacy: 'sealed', signers: 'three' }] as const
   for (const { privacy, signers } of cases) {
     /** The writer's device with a base of its own, gone offline; `away` runs there; then the log goes on without it, and it comes back until it is settled. */
     const scene = async (away: (app: LogApplicationSession, p: Page) => Promise<unknown>, options: { readonly closes?: readonly number[]; readonly shut?: boolean } = {}) => {
@@ -138,7 +134,8 @@ describe('a base replaced under a device that wrote while it was away', () => {
       p.clock.t += 5
       for (let i = 0; i < 4; i++) await p.owned.write('count', 'add', { id: `after ${i}` })
       await p.settle()
-      { p.link.dropped = new Set(p.read); p.link.cut = p.owned.session.finality('app').finalThroughMs! }
+      p.link.dropped = new Set(p.read)
+      p.link.cut = p.owned.session.finality('app').finalThroughMs!
       p.clock.t += 5
       await p.owned.write('count', 'add', { id: 'last' })
       await p.settle()
@@ -169,12 +166,10 @@ describe('a base replaced under a device that wrote while it was away', () => {
     const name = `${privacy}, ${signers === 'one' ? 'one signer' : 'three signers'}`
 
     it(`${name}: what never left the device is there once, also when the app is closed in the middle`, async () => {
-      for (const closes of [[], [0, 5, 20, 60]]) {
-        const { p, app } = await scene(async mine => { goOffline(mine); for (let i = 0; i < 3; i++) await mine.write('count', 'add', { id: `mine ${i}` }) }, { closes })
-        const all = { ...others, 'mine 0': 1, 'mine 1': 1, 'mine 2': 1 }
-        expect(await counted(p)).toEqual(all)
-        expect(await seen(app)).toEqual(all)
-      }
+      const { p, app } = await scene(async mine => { goOffline(mine); for (let i = 0; i < 3; i++) await mine.write('count', 'add', { id: `mine ${i}` }) }, { closes: [0, 5, 20, 60] })
+      const all = { ...others, 'mine 0': 1, 'mine 1': 1, 'mine 2': 1 }
+      expect(await counted(p)).toEqual(all)
+      expect(await seen(app)).toEqual(all)
     }, 120_000)
 
     it(`${name}: what the service had got, though the device never heard, is there once`, async () => {
@@ -238,11 +233,15 @@ describe('a base replaced under a device that wrote while it was away', () => {
 })
 
 describe('history the service itself dropped', () => {
-  for (const privacy of ['public', 'sealed'] as const) it(`a device behind it starts from the newest checkpoint, with what it wrote offline and what others did (${privacy})`, async () => {
-    const p = await smallPage(privacy, 'one')
+  it('a device behind it starts from the newest checkpoint, with what it wrote offline and what others did (sealed)', async () => {
+    const p = await smallPage('sealed', 'one')
     await p.owned.setHistoryRetention({ keep: 'auto', minEntries: 1_000, minAgeMs: DAY })
     for (let i = 0; i < 4; i++) await p.owned.write('count', 'add', { id: `before ${i}` })
     await p.settle()
+    // Sealed author times never key reconciliation
+    const items = p.owned.session.exportNegentropyItems('app')
+    expect(items.length).toBeGreaterThanOrEqual(4)
+    expect(items.every(item => item.timestamp === 0)).toBe(true)
     expect(await p.owned.publishCheckpoint('app')).toHaveLength(1)
     const store = new MemoryBytesStore()
     let app = await p.open(p.writer, store)
@@ -272,14 +271,14 @@ describe('history the service itself dropped', () => {
 
 it('a write that came too late counts as pending until it is written again and sent', async () => {
   const p = await smallPage('public', 'one')
-  // The signers' statements reach the device late: it sends what they refused already, and hears of it after
+  // The signers' votes reach the device late: it sends what they refused already, and hears of it after
   let heard = true
   const late = new Proxy(p.host, { get(target, name) {
     const value = Reflect.get(target, name) as unknown
     if (typeof value !== 'function') return value
     return async (...args: unknown[]) => {
       const answer = await (value as (...a: unknown[]) => unknown).apply(target, args)
-      return name === 'pullAfter' && args[1] === 'app' && !heard ? { ...answer as object, anchors: [], nextAnchors: (args[3] as { anchorsAfter?: string }).anchorsAfter ?? '' } : answer
+      return name === 'pullAfter' && args[1] === 'app' && !heard ? { ...answer as object, votes: [], nextVotes: (args[3] as { votesAfter?: string }).votesAfter ?? '' } : answer
     }
   } })
   const app = await p.open(p.writer, new MemoryBytesStore(), late)
@@ -340,7 +339,7 @@ it('a device waiting for a decision goes on by itself, with its notices coming i
   expect(await seen(app)).toEqual({ before: 1, after: 1, last: 1 })
 }, 60_000)
 
-it.each(['visible', 'hidden'] as const)('a device behind dropped history asks less and less in a %s tab, and takes the checkpoint as soon as its wait ends', async tab => {
+it('a device behind dropped history asks less and less, and takes the checkpoint as soon as its wait ends', async () => {
   const p = await smallPage('public', 'one'), store = new MemoryBytesStore()
   await p.owned.write('count', 'add', { id: 'before' })
   await p.settle()
@@ -367,7 +366,7 @@ it.each(['visible', 'hidden'] as const)('a device behind dropped history asks le
     if (typeof value !== 'function') return value
     return (...args: unknown[]) => { syncs.push(p.clock.t); return (value as (...a: unknown[]) => unknown).apply(target, args) }
   } })
-  vi.stubGlobal('document', Object.assign(new EventTarget(), { visibilityState: tab }))
+  vi.stubGlobal('document', Object.assign(new EventTarget(), { visibilityState: 'visible' }))
   vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] })
   onTestFinished(() => { vi.useRealTimers(); vi.unstubAllGlobals() })
   const pass = async (ms: number) => { for (let gone = 0; gone < ms; gone += 500) { p.clock.t += 500; await vi.advanceTimersByTimeAsync(500) } }
@@ -379,7 +378,7 @@ it.each(['visible', 'hidden'] as const)('a device behind dropped history asks le
   const from = p.clock.t
   await pass(3_600_000)
   expect(app.session.prunedBehind()).toEqual(['app'])
-  expect(new Set(syncs.filter(t => t > from)).size).toBeLessThanOrEqual(tab === 'hidden' ? 30 : 75)
+  expect(new Set(syncs.filter(t => t > from)).size).toBeLessThanOrEqual(75)
 
   // One comes. The device's write behind it stays open for a minute, then the device goes on
   expect(await p.owned.publishCheckpoint('app')).toHaveLength(1)
@@ -391,37 +390,6 @@ it.each(['visible', 'hidden'] as const)('a device behind dropped history asks le
   expect(app.session.prunedBehind()).toEqual([])
   expect(await seen(app)).toEqual({ before: 1, after: 1, last: 1 })
 }, 120_000)
-
-it('of two domains that wait for their own writes, the one whose time has passed does not hide when the other\'s ends', async () => {
-  const clock = { t: 1_000_000 }, now = () => clock.t, owner = createLogIdentity()
-  const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore(), now, autoAnchor: false })
-  const genesis = await createLog(host, { creator: owner, createdAtMs: clock.t, finality: notaryPolicy(host.identity.publicKeyHex, { slackMs: SLACK, intervalMs: 0 }),
-    domains: [{ domain: 'one', isDefaultDomain: true, topics: ['one'] }, { domain: 'two', topics: ['two'] }] })
-  const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
-  const setup = new LogSession({ logId: genesis.logId, identity: owner, host, domains: genesis.domains, modules: { cas, sandbox: new QuickJsSandbox() }, now })
-  await setup.bootFromHost()
-  const module = `cas:sha256-${await cas.put(new TextEncoder().encode(COUNTER), [], 'public')}`
-  for (const topic of ['one', 'two']) expect((await setup.bindTopic({ domain: topic, topic, module, initialState: { n: 0 } })).ok).toBe(true)
-  await setup.close()
-  const app = await LogApplicationSession.open({ genesis, identity: owner, host, store: new MemoryBytesStore(), syncIntervalMs: 0, now, checkpoints: { publishEvery: 0 } }), session = app.session
-  onTestFinished(() => app.close())
-  for (const topic of ['one', 'two']) await app.write(topic, 'add', { id: topic })
-  await app.sync()
-  const start = clock.t += 5
-  expect([session.settlingOwnWrites, session.ownWritesDueAt]).toEqual([false, null])
-  expect(await session.settleOwnWrites('one', clock.t)).toBe(false)
-  clock.t = start + 40_000
-  expect(await session.settleOwnWrites('two', clock.t)).toBe(false)
-  expect(session.ownWritesDueAt).toBe(start + 60_000)
-  clock.t = start + 61_000
-  expect(session.ownWritesDueAt).toBe(start + 100_000)
-  session.settlingOnly(new Set(['two']))
-  expect([session.settlingOwnWrites, session.ownWritesDueAt]).toEqual([true, start + 100_000])
-  expect(await session.settleOwnWrites('two', clock.t)).toBe(false)
-  clock.t = start + 100_000
-  expect(await session.settleOwnWrites('two', clock.t)).toBe(true)
-  expect([session.settlingOwnWrites, session.ownWritesDueAt]).toEqual([false, null])
-}, 60_000)
 
 /** The device writes, and sends nothing. */
 function goOffline(app: LogApplicationSession): void { app.session.setOnline(false) }

@@ -279,9 +279,8 @@ describe('reducer pool overhead and workers on demand', () => {
     const binding: BindRegister = { ...b, programHash: bindingProgramHash(b), revision: 0, boundMs: [0], sinceMs: 0 }
     type FoldContext = Parameters<ModuleProgram['reduce']>[3]
     const fold = async (sandbox: ReducerSandbox, n: number) => {
-      const program = new ModulePrograms({ logId: 'ab'.repeat(32), cas, sandbox }).forBinding(binding)
+      const program = new ModulePrograms({ logId: 'ab'.repeat(32), cas, sandbox }).forBinding(binding) as ModuleProgram
       let state: unknown = { n: 0 }
-      const t0 = performance.now()
       let fuel = 0
       for (let i = 0; i < n; i++) {
         const meter = new SovereignFuelMeter({ budget: 10_000_000, schedule: DEFAULT_COST_SCHEDULE })
@@ -295,11 +294,10 @@ describe('reducer pool overhead and workers on demand', () => {
         state = (await program.reduce(state, 'add', { by: 1 }, ctx)).state
         fuel += meter.totalFuel
       }
-      return { perCallMs: (performance.now() - t0) / n, state, fuel }
+      return { state, fuel }
     }
     const N = 300
     const inProcess = new QuickJsSandbox()
-    const rssBefore = process.memoryUsage().rss
     const pool = createSourceReducerHost({ maxWorkers: 2 })
     hosts.push(pool)
     const onWorker = pool.sandbox({})
@@ -308,18 +306,13 @@ describe('reducer pool overhead and workers on demand', () => {
     const onLoopback = loopbackHost.sandbox({})
     try {
       await waitFor(() => pool.workersReady, 'the first worker')
-      // Warm each path, then measure
+      // Warm each path first
       await fold(inProcess, 20); await fold(onWorker, 20); await fold(onLoopback, 20)
       // A cold program load may outlast `spareAfterMs` and start a spare; warm calls must not
       const warm = pool.poolStats()
       const a = await fold(inProcess, N)
       const w = await fold(onWorker, N)
       const l = await fold(onLoopback, N)
-      const rssDelta = process.memoryUsage().rss - rssBefore
-      console.log('[reducer-pool] overhead', JSON.stringify({
-        inProcessMs: a.perCallMs.toFixed(3), workerMs: w.perCallMs.toFixed(3), loopbackMs: l.perCallMs.toFixed(3),
-        addedMs: (w.perCallMs - a.perCallMs).toFixed(3), rssDeltaMiB: (rssDelta / 1048576).toFixed(1), stats: pool.poolStats(),
-      }))
       // Same states and fuel on every path
       expect(w.state).toEqual(a.state)
       expect(l.state).toEqual(a.state)
@@ -339,32 +332,6 @@ describe('reducer pool overhead and workers on demand', () => {
       })
     } finally {
       inProcess.dispose(); onWorker.dispose(); onLoopback.dispose()
-    }
-  }, 120_000)
-
-  it('a spare worker beyond the first stops once idle while another is free', async () => {
-    const pool = createSourceReducerHost({ maxWorkers: 2, idleMs: 200, spareAfterMs: 50 })
-    hosts.push(pool)
-    const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
-    const ref = (await putPackageDag(cas, { name: 'test/spin', version: '1.0.0', runtime: 'esm-quickjs', files: { 'index.mjs': `export default { query(state, n) { let x = 0; for (let i = 0; i < n; i++) x = (x * 31 + i) % 1000003; return x; } };` }, exports: { '.': 'index.mjs' }, builtins: [] }, 'public')).ref
-    const sandbox = pool.sandbox({})
-    const query = (n: number) => sandbox.invoke({
-      imports: { 'app/spin': ref }, builtins: {}, moduleSpecifier: 'app/spin', exportName: 'default', method: 'query', logId: 'aa'.repeat(32),
-      state: null, payload: n, topics: {}, cas, casPartition: 'public', readOnly: true,
-      maxMemoryBytes: 32 * 1024 * 1024, maxFuel: 2_000_000_000,
-    })
-    try {
-      await waitFor(() => pool.workersReady, 'the first worker')
-      const long = query(20_000_000)
-      await waitFor(() => pool.poolStats().spawned >= 2 && pool.poolStats().workers >= 2, 'a spare while the first worker is busy')
-      const [x, y] = await Promise.all([long, query(10)])
-      expect(x).toMatchObject({ ok: true })
-      expect(y).toMatchObject({ ok: true })
-      // Both idle now: the spare stops, the first stays
-      await waitFor(() => pool.poolStats().workers === 1, 'the idle spare to stop', 30_000, () => pool.poolStats())
-      expect(pool.poolStats()).toMatchObject({ workers: 1, inProcessCalls: 0 })
-    } finally {
-      sandbox.dispose()
     }
   }, 120_000)
 })

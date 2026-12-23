@@ -2,7 +2,7 @@
  * Anchored release-channel observation profile (`chronolog-release-observation/v1`,
  * docs/SOVEREIGN_UPDATES.md §5.1).
  *
- * Bridges Chronolog's offline finality certificates (`chronolog-finality-certificate/v2`) and
+ * Bridges Chronolog's offline finality certificates (`chronolog-finality-certificate/v3`) and
  * verified page observations (`chronolog-page-observation/v1`) for Release Channel Logs:
  *
  * 1. `finalityCertRef` proves that the source log's `domain` (`release`) reached a finalized cut
@@ -20,7 +20,6 @@
  *   missing signed facts.
  */
 import { utf8 } from '@chronolog/canonical'
-import { decodeKernelCbor } from '@chronolog/kernel'
 import { canonicalJson, throwHostFault, type JsonValue } from '@chronolog/protocol'
 import { casRef, parseCasRef, computeCasHash, ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
 import type { ReducerSandbox } from '@chronolog/materializer'
@@ -30,6 +29,7 @@ import { createExportedViewCutObservation, type ExportedViewCut } from './log-si
 import { buildProllyTree } from '@chronolog/prolly'
 import type { ReleaseEvidence } from './release-track.js'
 import { AUTHORITY_DOMAIN } from './datalog-authority.js'
+import { readGenesis } from './genesis-parts.js'
 
 export const RELEASE_OBSERVATION_FORMAT = 'chronolog-release-observation/v1' as const
 
@@ -41,7 +41,7 @@ export interface ReleaseObservationCertificate {
   readonly viewRoot: string
   readonly cutTimeMs: number
   readonly profile: 'release-replay/v1'
-  /** CAS ref of `chronolog-finality-certificate/v2` for `domain` (which chains to authority). */
+  /** CAS ref of `chronolog-finality-certificate/v3` for `domain` (which chains to authority). */
   readonly finalityCertRef: string
   /** CAS ref of the underlying `chronolog-page-observation/v1` replay certificate. */
   readonly observationCertRef: string
@@ -106,7 +106,7 @@ export async function putReleaseObservationCertificate(
 
 /**
  * Verify a `chronolog-release-observation/v1` certificate from CAS:
- *  1. Verifies the `chronolog-finality-certificate/v2` (and its chained authority finality cert),
+ *  1. Verifies the `chronolog-finality-certificate/v3` (and its chained authority finality cert),
  *     checking sourceLogId, domain, cut timestamps, and `acceptedFactsRoot`.
  *  2. Verifies the underlying `chronolog-page-observation/v1` packet by replay,
  *     ensuring the projection outputs `viewRoot` for `viewName` and covers the complete finalized
@@ -182,7 +182,7 @@ export async function verifyReleaseObservation(
     }
   }
 
-  // 1. Verify the domain's finality certificate (`chronolog-finality-certificate/v2`).
+  // 1. Verify the domain's finality certificate (`chronolog-finality-certificate/v3`).
   let finCert: FinalityCertificate
   let finVerified: FinalityVerdict
   let authFin: FinalityCertificate
@@ -196,7 +196,7 @@ export async function verifyReleaseObservation(
     return { valid: false, reason: `finality certificate invalid: ${String(error)}` }
   }
   const genesis = await cas.get(parseCasRef(finCert.genesis), 'public')
-  if (!genesis || (decodeKernelCbor(genesis.bytes) as { logId: string }).logId !== cert.sourceLogId || finCert.domain !== cert.domain) {
+  if (!genesis || readGenesis(genesis.bytes).logId !== cert.sourceLogId || finCert.domain !== cert.domain) {
     return { valid: false, reason: 'finality certificate source/domain mismatch' }
   }
   if (finCert.cut.lane !== 'authored-order' || finCert.cut.finalThroughMs !== cert.domainCutThroughMs) {
@@ -312,7 +312,7 @@ export async function verifyReleaseEvidence(evidence: ReleaseEvidence, logId: st
   const cert = await readFinalityCertificate(cas, evidence.ref)
   if (cert.domain !== AUTHORITY_DOMAIN || cert.cut.lane !== 'authored-order') return null
   const genesis = await cas.get(parseCasRef(cert.genesis), 'public')
-  if (!genesis || (decodeKernelCbor(genesis.bytes) as { logId: string }).logId !== logId) return null
+  if (!genesis || readGenesis(genesis.bytes).logId !== logId) return null
   await verifyFinalityCertificate(cert, cas)
   return cert.cut.finalThroughMs
 }

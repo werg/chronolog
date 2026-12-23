@@ -62,7 +62,7 @@ function pushedStreams(): { readonly Socket: new (url: string) => WebSocket; pus
 
 describe('Layer 3: cached public pulls after notices', () => {
   it('cached content matches direct reads across a partial miss, later publication and repeated reads', async () => {
-    const host = openLogServiceHost({ identity: createLogIdentity(), store: new MemoryBytesStore() })
+    const host = openLogServiceHost({ origins: ['https://svc.test'], identity: createLogIdentity(), store: new MemoryBytesStore() })
     const owner = createLogIdentity()
     const { logId } = await createLog(host, { creator: owner })
     const handler = createLogServiceHandler(host)
@@ -84,7 +84,7 @@ describe('Layer 3: cached public pulls after notices', () => {
     })
     const hashes = nodes.map(node => node.hash)
     for (const node of nodes) {
-      await host.putContent(signHostRequest({ action: 'put_content', logId, signer: owner, issuedAtMs: Date.now(), body: { nodes: [node], roots: [node.hash] } }))
+      await host.putContent(signHostRequest({ to: host.address, action: 'put_content', logId, signer: owner, issuedAtMs: Date.now(), body: { nodes: [node], roots: [node.hash] } }))
       for (const options of [undefined, { encodings: ['deflate-raw'] }]) {
         const fresh = await host.getContent(logId, hashes, options)
         expect(await api.getContent(logId, hashes, options)).toEqual(fresh)
@@ -99,7 +99,7 @@ describe('Layer 3: cached public pulls after notices', () => {
       fc.asyncProperty(fc.array(step, { minLength: 1, maxLength: 14 }), async steps => {
         const start = Date.now()
         let ms = start
-        const host = openLogServiceHost({ identity: createLogIdentity(), store: new MemoryBytesStore(), now: () => ms })
+        const host = openLogServiceHost({ origins: ['https://svc.test'], identity: createLogIdentity(), store: new MemoryBytesStore(), now: () => ms })
         const service = host.service
         const owner = createLogIdentity()
         const genesis = await createLog(service, {

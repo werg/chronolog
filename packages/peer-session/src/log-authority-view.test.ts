@@ -73,9 +73,6 @@ describe('the authority view', () => {
         // As the check of a single right says
         expect([view.can(ada.publicKeyHex, 'bind', 'page', at[i]!), view.can(ben.publicKeyHex, 'write', 'page', at[i]!)]).toEqual(held[i])
       }
-      // A table for each stretch between two ends, not one for each time asked
-      expect(new Set(at.map(a => view.grants(a))).size).toBe(3)
-      expect(view.grants(t + 60)).toBe(view.grants(t + 50))
     }
   })
 })

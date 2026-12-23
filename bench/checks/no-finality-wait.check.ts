@@ -2,7 +2,7 @@
  * No normal flow waits for finality (Track Q, 2026-12-13).
  *
  * The page's settlement policy names one signer key nobody holds (a committee of one absent key):
- * no anchor statement ever exists, so no fact ever becomes final. Every ordinary flow must still
+ * no vote ever exists, so no fact ever becomes final. Every ordinary flow must still
  * finish within a bound: a write shows in the writer's own view at once; an upload, a receipt
  * through the service, a receipt over a peer link, a presence update and a reopen all complete and
  * show the write. The checks count `whenFinal` calls (a finality wait) made by those flows: 0.

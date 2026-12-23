@@ -86,16 +86,13 @@ export {
   createLogIdentity,
   deriveLogPrincipal,
   familyRootOf,
-  publishCheckpointClaim,
   publishExportedView,
   buildLogGenesis,
   // Checkpoints: a domain's settled state, so readers start from it instead of the genesis
-  checkpointStateRoot,
   encodeCheckpointBundle,
   decodeCheckpointBundle,
-  encodeCheckpointHeader,
   LOG_CHECKPOINT_FORMAT,
-  type LogCheckpointHeader,
+  type CheckpointHints,
   type LogCheckpointBundle,
   type LogCheckpointBase,
   removeDeviceAndRotateGroup,
@@ -129,7 +126,7 @@ export { FoldInterruptedError, ProgramRejectedError, type FoldInterruption, type
 export { LogAuthorityView, type AuthorityAt } from './log-authority-view.js'
 export { LogSessionStore } from './log-session-store.js'
 export { deriveRecoveryKeyring, recoveryMatchCode, RECOVERY_KEYRING_INFO, type RecoveryGuardianSpec } from './log-recovery.js'
-export { LogApplicationSession, DEFAULT_CHECKPOINT_EVERY, DEFAULT_RECOVERY_DELAY_MS, type LogGuardians, type LogGuardiansSetup, type LogRecoveryRequest, type LogApplicationStatus, type LogHistoryCommand, type LogHistoryPage, type LogSimulation, type LogContent, type LogContentGetOptions, type LogInvitation, type LogJoin, type LogMember, type KeyringEnrollment, type LogOperation, type LogSubmission, type OpenLogApplicationOptions } from './log-application.js'
+export { LogApplicationSession, DEFAULT_CHECKPOINT_EVERY, DEFAULT_RECOVERY_DELAY_MS, type LogGuardians, type LogGuardiansSetup, type LogRecoveryRequest, type LogApplicationStatus, type LogHistoryCommand, type LogHistoryPage, type LogSimulation, type LogContent, type LogContentGetOptions, type LogInvitation, type LogMember, type KeyringEnrollment, type LogOperation, type LogSubmission, type OpenLogApplicationOptions } from './log-application.js'
 export {
   // Grants: what a principal holds where (docs/AUTHORITY_MODEL.md)
   capable,
@@ -186,7 +183,7 @@ export interface LogServiceHost extends LogServiceApi {
 }
 
 const OPEN_LOG_SERVICE_HOST_OPTIONS = optionKeys<Parameters<typeof openLogServiceHost>[0]>()([
-  'identity', 'store', 'now', 'suspendedAccount', 'batchWindowMs', 'prefetch', 'autoAnchor', 'sharedContent', 'authorityCache',
+  'identity', 'store', 'now', 'origins', 'suspendedAccount', 'batchWindowMs', 'prefetch', 'autoVote', 'sharedContent', 'authorityCache',
 ])
 
 /**
@@ -198,14 +195,16 @@ export function openLogServiceHost(options: {
   readonly identity: LogPrincipalIdentity
   readonly store: BytesStore
   readonly now?: () => number
+  /** The web origins this service is reached at (see `LogService`'s `origins`): without them it takes no signed request over a network. */
+  readonly origins?: LogServiceOptions['origins']
   /** Accounts the service no longer serves on a log (see `LogService`'s `suspendedAccount`). */
   readonly suspendedAccount?: (logId: string, accountId: string) => boolean
   /** Storage batch window; does not change what is stored or its order. */
   readonly batchWindowMs?: number
   /** The heavy builtins a log's page uses, sent in its boot answer (see `LogService`'s `prefetch`). */
   readonly prefetch?: (logId: string) => readonly string[] | undefined
-  /** Sign anchors for logs whose settlement policy names this service's key, as they change (default true). */
-  readonly autoAnchor?: boolean
+  /** Vote in logs whose settlement policy names this service's key, as they change (default true). */
+  readonly autoVote?: boolean
   /** Public content shared by the logs of this host, read through (see `LogService`'s `sharedContent`). */
   readonly sharedContent?: SharedContentSource
   /** Optional isolate-scoped cache of immutable `(logId, authorityVersion)` authority snapshots. */
@@ -216,10 +215,11 @@ export function openLogServiceHost(options: {
     identity: options.identity,
     store: options.store,
     ...(options.now ? { now: options.now } : {}),
+    ...(options.origins !== undefined ? { origins: options.origins } : {}),
     ...(options.batchWindowMs !== undefined ? { batchWindowMs: options.batchWindowMs } : {}),
     ...(options.suspendedAccount ? { suspendedAccount: options.suspendedAccount } : {}),
     ...(options.prefetch ? { prefetch: options.prefetch } : {}),
-    ...(options.autoAnchor !== undefined ? { autoAnchor: options.autoAnchor } : {}),
+    ...(options.autoVote !== undefined ? { autoVote: options.autoVote } : {}),
     ...(options.sharedContent !== undefined ? { sharedContent: options.sharedContent } : {}),
     ...(options.authorityCache !== undefined ? { authorityCache: options.authorityCache } : {}),
   })
@@ -232,7 +232,7 @@ export function openLogServiceHost(options: {
   // In process, the service's own stream (a host serving sockets pushes from `service.signalListener`)
   const watchSignals: LogServiceHost['watchSignals'] = (request, onSignals, signal) => service.watchSignals(request, onSignals, signal)
   const relaySignalFrame: LogServiceHost['relaySignalFrame'] = (logId, frame, to = null) => service.relaySignalFrame(logId, frame, to)
-  return Object.assign(api, { service, call, relaySignalFrame, watchSignals })
+  return Object.assign(api, { address: service.address, service, call, relaySignalFrame, watchSignals })
 }
 
 // ---------------------------------------------------------------------------
@@ -1007,7 +1007,7 @@ async function pullByGet(host: { call(method: LogServiceMethod, args: readonly u
   const args = getArguments(url)
   if (!Array.isArray(args) || args.length < 3 || args.length > 4) return reply(400, { error: 'LOG_WIRE_MALFORMED: a GET pull carries its arguments in a' })
   const options = args[3] as { reader?: unknown; limit?: unknown } | undefined
-  if (options !== undefined && (options === null || typeof options !== 'object' || options.reader !== undefined || Object.keys(options).some(k => k !== 'limit' && k !== 'anchorsAfter' && k !== 'anchorsFrom' && k !== 'votesAfter'))) {
+  if (options !== undefined && (options === null || typeof options !== 'object' || options.reader !== undefined || Object.keys(options).some(k => k !== 'limit' && k !== 'votesAfter'))) {
     return reply(400, { error: 'LOG_WIRE_MALFORMED: a signed pull is a POST' })
   }
   try {
@@ -1265,7 +1265,7 @@ export function connectLogService(
     }
     return response
   }
-  const baseClient = { ...methods, fetchBlob }
+  const baseClient = { ...methods, address: new URL(base, globalThis.location?.href).origin, fetchBlob }
   const Socket = options?.signals === false ? undefined : (options?.signals ?? (globalThis as { WebSocket?: new (url: string, protocols?: string | string[]) => WebSocket }).WebSocket)
   if (Socket === undefined || !/^https?:/u.test(base)) return baseClient as unknown as LogServiceApi
   // The open signal streams. One the service answered (its first batch) carries this connection's
@@ -1405,8 +1405,8 @@ export { createBuiltinRuntime, fetchWasmModule, sqliteProvider, SQLITE_PROVIDER_
 export { machineProvider, machineImageContent, type MachineProviderOptions } from './machine-provider.js'
 export { BuiltinRuntime, PROVIDED_BUILTINS, isProvidedBuiltin, type BuiltinProvider, type BuiltinProgress, type BuiltinLoadContext, type BuiltinContent, type BuiltinUse, type BuiltinTopicUse, type RuntimeLoadState, type RuntimeLoadPhase, type RuntimeLoadReason, type ProvidedBuiltin, type MachineBuiltinDriver } from '@chronolog/materializer/builtin-runtime'
 
-export { type LogCheckpointClaim, signCheckpointClaim, verifyCheckpointClaim, type ExportedViewCut, signExportedViewCut, verifyExportedViewCut, evaluateLogAuthority } from './log-entries.js'
-export { type AnchorStatement, signAnchorStatement, verifyAnchorStatement, type AnchorHeader, anchorHeader, verifyAnchorHeader, proveAnchorCover, anchorCoverAt, DEFAULT_SETTLEMENT, notaryPolicy, sharedPolicy, committeePolicy, type SettlementPolicy } from './log-anchors.js'
+export { type ExportedViewCut, signExportedViewCut, verifyExportedViewCut, evaluateLogAuthority } from './log-entries.js'
+export { DEFAULT_SETTLEMENT, notaryPolicy, sharedPolicy, committeePolicy, type SettlementPolicy } from './log-anchors.js'
 export { installStateTree } from '@chronolog/state-tree'
 export { PageObservations, PageOutbox, PageFollower, PAGE_OUTBOX_TOPIC, PAGE_OUTBOX_PROGRAM, pageConsentProjection, type PageExport, type PageConnection, type PageObservationState } from './log-observations.js'
 export { verifyPageObservation, createPageObservation, pageExportDigest, encodePageObservationPacket, decodePageObservationPacket, normalizePageCertificate, normalizePageProjection, pageObservationId, pageCoverageStatus, pageKnowledgeKey,

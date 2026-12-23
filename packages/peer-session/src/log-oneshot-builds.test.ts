@@ -9,20 +9,21 @@
 // only then; one that verifies builds it again and reports a pin that is not the build.
 import { written } from './entries.fixture.js'
 import { readFileSync } from 'node:fs'
-import { perfCounters, resetPerfCounters, bytesToHex, sha256Sync } from '@chronolog/canonical'
+import { perfCounters, resetPerfCounters } from '@chronolog/canonical'
 import { claimNote } from '@chronolog/derivations'
 import {
   clearCompiledWasiProcV3Modules, clearPureWasiProcV3Memo, instrumentWasmModule, lowerWasmExceptions, putWasiProcV3Descriptor,
   QuickJsSandbox, WASI_PROC_V3_BUILD_FORMAT, WASI_PROC_V3_DESCRIPTOR_FORMAT, WASI_PROC_V3_EXCEPTIONS_V1, WASI_PROC_V3_PROFILE, wasiProcV3BuildKey,
 } from '@chronolog/materializer'
-import { casRef, ContentAddressedStore, MemoryBytesStore, putBlobDag, putPackageDag } from '@chronolog/records'
+import { casRef, computeBlobDagHash, ContentAddressedStore, MemoryBytesStore, putBlobDag, putPackageDag } from '@chronolog/records'
 import { describe, expect, it, type TestContext } from 'vitest'
+import type { SessionBranchEngine } from './log-branch.js'
 import { LogService, LogSession, admitPrincipal, createLog, createLogIdentity, type VerifySetting } from './log-session.js'
 
 /** The C++ program that throws and catches; lowered as `static`. */
 const program = new Uint8Array(readFileSync(new URL('../../materializer/src/fixtures/cxx-exceptions/main.wasm', import.meta.url)))
 const MEMORY = 4 * 1024 * 1024
-const KEY = wasiProcV3BuildKey(bytesToHex(sha256Sync(program)), { maxMemoryBytes: MEMORY, lowering: 'static' })
+const KEY = wasiProcV3BuildKey(computeBlobDagHash(program), { maxMemoryBytes: MEMORY, lowering: 'static' })
 const meter = (bytes: Uint8Array, maxMemoryBytes: number) =>
   instrumentWasmModule(bytes, { allowWasiImports: true, allowProcImports: true, memoryMaxBytes: maxMemoryBytes }).bytes
 
@@ -174,5 +175,29 @@ describe('one-shot program builds', () => {
     expect(c.session.derivationEvidence).toEqual([{
       kind: 'overturn', domain: 'd', topic: 'proc', drvHash: KEY, claimedOutputRoot: liar.pinned, executedOutputRoot: made, claimers: [], pinned: true,
     }])
+  }, 120_000)
+
+  it('a branch takes the build its package pins, fetched when taken; without a pin it takes its own again, and the session keeps neither', async context => {
+    const apply = async (branch: SessionBranchEngine, stdin: string) => {
+      clearCompiledWasiProcV3Modules()
+      clearPureWasiProcV3Memo()
+      resetPerfCounters()
+      const { topicStates } = await branch.apply([{ topic: 'proc', command: 'run', input: { stdin, run: stdin } }])
+      return { out: (topicStates.proc as string[]).at(-1), taken: perfCounters()['wasi-proc-v3.build-taken'] ?? 0 }
+    }
+    const pinned = await page(context, meter(lowerWasmExceptions(program), MEMORY))
+    const b = await pinned.device(await pinned.writer(), { policy: { mode: 'execute' } })
+    const first = await apply(await b.session.openBranch('d', { isolateCas: true }), 'ab')
+    expect(first).toEqual({ out: expect.stringMatching(/cleanup:/u), taken: 1 })
+    // A device that verifies builds makes its own in a branch too
+    const c = await pinned.device(await pinned.writer(), { policy: { mode: 'execute' }, verify: 'always' })
+    expect(await apply(await c.session.openBranch('d', { isolateCas: true }), 'ab')).toEqual({ out: first.out, taken: 0 })
+
+    const plain = await page(context)
+    const d = await plain.device(await plain.writer(), { policy: { mode: 'execute' }, attest: true })
+    const branch = await d.session.openBranch('d', { isolateCas: true })
+    expect(await apply(branch, 'ab')).toEqual({ out: first.out, taken: 0 })
+    expect((await apply(branch, 'abc')).taken).toBe(1)
+    expect(await d.kept()).toEqual([])
   }, 120_000)
 })

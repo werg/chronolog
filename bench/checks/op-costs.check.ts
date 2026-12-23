@@ -47,7 +47,7 @@ interface Costs {
   readonly linkBytes: number
   /** Link bytes by data channel (lane): `linkBytes` split. */
   readonly linkLanes: Record<string, number>
-  /** Link bytes on the fact lane (`chronolog.data`) alone: facts, statements, reconciliation; presence and signals go on `chronolog.live`. */
+  /** Link bytes on the fact lane (`chronolog.data`) alone: facts, votes, reconciliation; presence and signals go on `chronolog.live`. */
   readonly dataLaneBytes: number
   readonly deviceStoreWriteBytes: number
   readonly deviceStoreWrites: number
@@ -168,7 +168,7 @@ describe('signatures and bytes per page-log operation', () => {
     const page = await makePage(3)
     const [owner, writer, reader] = page.apps as [LogApplicationSession, LogApplicationSession, LogApplicationSession]
     try {
-      // Warm up the write path (module loads, first anchors) before measuring
+      // Warm up the write path (module loads, first votes) before measuring
       await owner.write('feed', 'add', 'warm')
       await owner.sync()
       await writer.sync()
@@ -290,17 +290,17 @@ describe('signatures and bytes per page-log operation', () => {
       expect(rtcBytes / rtcFrames).toBeLessThanOrEqual(4_900)
       // Each exchange is measured settled, so a window holds what its write caused and nothing of
       // the one before: neither end has a frame left to send when a write is measured, nor when it
-      // is done. The owner signs anchor statements at most every `intervalMs` (a minute): the warm
-      // write's statement has reached the writer before the first window, and the next is due long
+      // is done. The owner votes at most every `intervalMs` (a minute): the warm
+      // write's vote has reached the writer before the first window, and the next is due long
       // after the last
       const settledLinks = async () => { await Promise.all([owner.peers.settled(), writer.peers.settled()]) }
-      const statements = () => owner.session.peerAnchorItems('feed').map(i => i.id).join()
-      const before = statements()
+      const votes = () => owner.session.peerVoteItems('feed').map(i => i.id).join()
+      const before = votes()
       await writer.write('feed', 'add', 'warm')
       await waitFor(() => owner.session.peerItems('feed').length === 1, 20_000)
-      await waitFor(() => statements() !== before && writer.session.peerAnchorItems('feed').map(i => i.id).join() === statements(), 20_000)
+      await waitFor(() => votes() !== before && writer.session.peerVoteItems('feed').map(i => i.id).join() === votes(), 20_000)
       await settledLinks()
-      const signed = statements()
+      const signed = votes()
       // As deployed: the link carries the fact and the service's change notice still reaches the owner
       record('receivePublicViaPeer', await page.measure(REPS, async r => {
         await writer.write('feed', 'add', `peer ${r}`)
@@ -314,8 +314,8 @@ describe('signatures and bytes per page-log operation', () => {
         await waitFor(() => owner.session.peerItems('feed').length === 2 + REPS + r, 20_000)
         await settledLinks()
       }))
-      // No statement was signed meanwhile: the windows held facts and their reconciliation alone
-      expect(statements()).toBe(signed)
+      // No vote was signed meanwhile: the windows held facts and their reconciliation alone
+      expect(votes()).toBe(signed)
       page.gates[0]!.paused = false
 
       // Presence over the link: each member links the other directly, so no frame needs a forwarder or the relay

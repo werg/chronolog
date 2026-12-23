@@ -65,8 +65,7 @@ intrinsic cost and the ratios between implementations are stable. A mid-range la
   are there from the start: a device that is short of memory cannot load it, and never fails in the
   middle of a check. `tools/build-mldsa-wasm.mjs` builds it with the
   pinned toolchain (byte-identical on rebuild), records source and artifact hashes in
-  `packages/protocol/wasm/mldsa65.manifest.json` and embeds the bytes in `mldsa65-wasm.ts`;
-  `mldsa65-artifact.test.ts` runs its `--check`.
+  `packages/protocol/wasm/mldsa65.manifest.json` and embeds the bytes in `mldsa65-wasm.ts`.
 - `packages/protocol/src/mldsa65.ts` loads it on first use. workerd compiles no wasm at run time:
   a Worker imports `@chronolog/protocol/mldsa65.wasm` statically and calls `installMLDSA65Module`
   (as `test/post-quantum-platforms/worker.ts` does; `pnpm test:pq-platforms` passes in Node,
@@ -78,7 +77,7 @@ intrinsic cost and the ratios between implementations are stable. A mid-range la
 - `mldsa65-noble.test.ts` is the permanent differential against noble: equal public keys, byte-equal
   signatures for equal randomness, 600 altered signatures, every hint-byte class, other keys,
   messages and contexts, malformed input, external µ and messages past one chunk, from a seeded
-  generator. The OpenSSL differential (`mldsa65-differential.test.ts`) runs against it too.
+  generator.
 
 ## No check made twice
 
@@ -121,7 +120,7 @@ intrinsic cost and the ratios between implementations are stable. A mid-range la
 - **Security.** Link frames are not transferable evidence: a peer can't show a third party a presence
   frame as proof of what the author said. Nothing in Chronolog uses them that way; they expire within
   120 s and are never stored. The service can drop or delay, never forge.
-- Tests: `log-link.test.ts` (tamper, replay, reorder, another link's key, another lane's key,
+- Tests: `log-link.test.ts` (tamper, replay, another link's key, another lane's key,
   spliced transcripts, downgrade by offerer and by answerer, rekey on both lane kinds, link frames
   never relayed, forwarded or re-shared, unsigned when every recipient is linked and signed once
   otherwise); `log-rtc.test.ts` (native WebRTC, direct and Worker, streams sealed).
@@ -151,7 +150,7 @@ intrinsic cost and the ratios between implementations are stable. A mid-range la
   - a resolver returning another key;
   - another key signing under a listed id;
   - the relay's refusal;
-  - the fact lane's whole-once-then-id rule, an uncarried id, and an unsent message.
+  - the fact lane's uncarried id and unsent message.
 
   `log-rtc-signaling.property.test.ts` runs the rendezvous adversary over id frames.
 
@@ -181,7 +180,6 @@ intrinsic cost and the ratios between implementations are stable. A mid-range la
   listed recipient by key id on its way up as well (`relaySignalFrame`'s `to`, resolved by the relay
   against the authority; an unlisted recipient goes by its key).
 - Tests: `log-presence-chain.test.ts` covers:
-  - chain checks;
   - ticks keeping presence for four TTLs on one signature;
   - loss and reorder;
   - made-up and early steps;
@@ -207,16 +205,6 @@ intrinsic cost and the ratios between implementations are stable. A mid-range la
   queued when the current microtasks have run: one batch per session and label. There are no
   timers and no waiting for more writes, and a lone write gets a plain signature. Writes that
   `await` one another are signed one by one. Offline queues and envelopes are not batched.
-- **Proof core.** `proofs/sequence/page/core` accepts batch proofs (`fact_signature`) and states
-  each distinct signature check once, so a batch's facts are one ML-DSA statement entry, under the
-  domain `chronolog/fact-batch/v1`. `page-signature-rows.ts` discloses one row per root, and a
-  statement may hold fewer checks than facts. The TS reference uses `verifySignedFact`. Five
-  differential vectors (`page-imports.json`) cover:
-  - own batches;
-  - family batches;
-  - imported batches;
-  - a changed path;
-  - a changed imported path.
 - Threat model:
   - ML-DSA-65 over the root, SHA-256 for the tree, both post-quantum.
   - The count is signed, and with the index fixes the path's shape, so a fact cannot move within
@@ -239,7 +227,7 @@ intrinsic cost and the ratios between implementations are stable. A mid-range la
 ## What a page signs
 
 `bench/checks/op-costs.check.ts` holds the budget of every operation and `op-costs` prints the
-current counts. `packages/peer-session/src/log-signature-census.test.ts` runs a page of N members,
+current counts. The census ran a page of N members,
 each with the peer mesh on the in-memory WebRTC network and the service's pushed stream, and counts
 ML-DSA-65 operations per page operation with `perfCounters()` (by protocol purpose and signal topic:
 `mldsa65.sign:chronolog/fact/v1`, `signal.sign:rtc`, and CPU time `.ms`).
@@ -277,5 +265,4 @@ nice -n 5 pnpm tsx bench/mldsa.bench.ts [--json out.json]   # Node 24 for node:c
 nice -n 5 node bench/mldsa-browser.mjs --chrome-channel chrome
 node tools/build-mldsa-wasm.mjs [--check]                     # rebuild (or check) the pinned module
 pnpm tsx bench/pqc-bytes.bench.ts
-CHRONOLOG_CENSUS_SIZES=2,6,30 pnpm vitest run packages/peer-session/src/log-signature-census.test.ts
 ```

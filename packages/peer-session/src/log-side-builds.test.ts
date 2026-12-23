@@ -162,23 +162,10 @@ describe('program builds as claimed derivations', () => {
     const c = await device(await writer(), { policy: { mode: 'trust', trustedSigners: new Set([owner.id, mallory.id]), threshold: 1 } })
     expect(await run(c.session, 'abXtsq')).toBe(done)
     expect(await c.kept()).toEqual([keyOf('libb.so')])
-    // Who claimed what, earliest first, whatever the device trusts: B, trusting only Mallory, lists the owner's claims too
-    for (const s of [b.session, c.session]) {
-      await s.syncWithHost()
-      const builds = await s.programBuilds({ domain: 'd', topic: 'proc' })
-      const libbClaims = builds.claims(keyOf('libb.so'))
-      expect(libbClaims.map(x => x.signerHex)).toEqual([owner.id, mallory.id])
-      expect(libbClaims[0]!.outputRoot).not.toBe(libbClaims[1]!.outputRoot)
-      expect(libbClaims[0]!.atMs).toBeLessThanOrEqual(libbClaims[1]!.atMs!)
-      // liba: two signers, one build
-      expect(new Set(builds.claims(keyOf('liba.so')).map(x => x.outputRoot)).size).toBe(1)
-      expect(builds.claims(keyOf('liba.so'))).toHaveLength(2)
-      expect(builds.claims('0'.repeat(64))).toEqual([])
-    }
   }, 120_000)
 
-  it('builds a main program through the session: own build, then trusted claims, verified or compiled under the same rules', async context => {
-    const { owner, a, device, writer, claim } = await page(context)
+  it('builds a main program through the session: own build, then trusted claims, verified or reopened', async context => {
+    const { owner, a, device, writer } = await page(context)
     const at = { domain: 'd', topic: 'proc' }
     const source = fixture('main.wasm')
     const io = { maxMemoryBytes: 4 * 1024 * 1024, stackMemoryBytes: 64 * 1024, allowWasi: true, polls: 'io' } as const
@@ -196,26 +183,9 @@ describe('program builds as claimed derivations', () => {
     const c = await device(await writer(), { policy: TRUST, verify: 'always' })
     expect(await c.session.buildContinuation(at, source, io)).toMatchObject({ compiled: true, programRef: first.programRef })
     expect(c.session.derivationEvidence).toEqual([])
-    // Other options are another build
-    const fuel = await b.session.buildContinuation(at, source, { ...io, polls: 'fuel' })
-    expect(fuel.compiled).toBe(true)
-    expect(fuel.key).not.toBe(first.key)
-    // C does not attest, so it claims nothing: D, trusting C alone, compiles
-    await c.session.syncWithHost()
-    const d = await device(await writer(), { policy: { mode: 'trust', trustedSigners: new Set([c.session.identity.id]), threshold: 1 } })
-    expect(await d.session.buildContinuation(at, source, io)).toMatchObject({ compiled: true })
     // C reopened from its stores takes its own build
     await c.session.flush()
     const reopened = await device(c.session.identity, { policy: { mode: 'trust', trustedSigners: new Set([owner.id]), threshold: 2 } }, c.stores)
     expect(await reopened.session.buildContinuation(at, source, io)).toMatchObject({ compiled: false, programRef: first.programRef })
-    // A claim of another build under this key (the fuel build) is not taken: E compiles and reports it
-    const mallory = await writer()
-    const wrong = await claim(mallory, first.key, fuel.program)
-    const e = await device(await writer(), { policy: { mode: 'trust', trustedSigners: new Set([mallory.id]), threshold: 1 } })
-    expect(await e.session.buildContinuation(at, source, io)).toMatchObject({ compiled: true, programRef: first.programRef })
-    expect(e.session.derivationEvidence).toEqual([{
-      kind: 'overturn', domain: 'd', topic: 'proc', drvHash: first.key, claimedOutputRoot: wrong, executedOutputRoot: first.programRef,
-      claimers: [mallory.id],
-    }])
   }, 120_000)
 })

@@ -1,15 +1,16 @@
-import { briefCut, signCheckpointClaim, signExportedViewCut, type ExportedViewCut } from './log-signatures.js'
+import { briefCut, signExportedViewCut, type ExportedViewCut } from './log-signatures.js'
 import { defaultTrackRule, type ImportProofBundle } from './release-track.js'
 import { assertSettlementOptions, DEFAULT_SETTLEMENT } from './log-anchors.js'
 import { assertKnownOptions, bytesToHex, optionKeys } from '@chronolog/canonical'
-import { AUTHORITY_DOMAIN, createAuthorityEntry, importSigners, signHostRequest, type DelegationViewChanges, type ImportRegister, type SourceGenesis, type AuthorityAssertion, admitAs, type AuthoredEntry } from './datalog-authority.js'
+import { AUTHORITY_DOMAIN, createAuthorityEntry, importSigners, signHostRequest, type DelegationViewChanges, type ImportRegister, type AuthorityAssertion, admitAs, type AuthoredEntry } from './datalog-authority.js'
 import { type GroupLockbox, pseudonymHash } from './log-session-identity.js'
-import type { PublishedExportView, LogCheckpoint, DomainLogGenesis, CreateDomainLogOptions, AuthorityFactResult, EntryReceipt } from './log-session-types.js'
+import type { PublishedExportView, DomainLogGenesis, CreateDomainLogOptions, AuthorityFactResult, EntryReceipt } from './log-session-types.js'
 import { genesisSigners } from './authority-signers.js'
 import { anchorBinding, assertGenesisRecords, domainRecordOf } from './domain-records.js'
 import { PAGE, SIGNED_IN, STANDARD_AUTHORITY_RULES_REF, STANDARD_ROLES_REF } from '@chronolog/authority'
-import { assertCreatorKey, assertForkBaseBeforeGenesis, forkBaseThroughMs, type GroupEpochSpec, computeGenesisLogId } from './log-session-genesis.js'
+import { assertCreatorKey, assertForkBaseBeforeGenesis, forkBaseThroughMs, type GroupEpochSpec } from './log-session-genesis.js'
 import type { LogServiceApi, ExportedViewBody } from './log-service-runtime.js'
+import { genesisBytes, readGenesis } from './genesis-parts.js'
 
 async function authorTimeOf(service: LogServiceApi, authorTimeMs: number | undefined): Promise<number> {
   return authorTimeMs ?? (await service.info()).nowMs
@@ -28,7 +29,7 @@ async function settleAuthority(
 
 /**
  * Build a log's genesis and the creator's first entries of the authority, with no service: its domain
- * records, its rule set, a fresh nonce and the log id hashing it all. `issuerPublicKeyHex` is the default trusted
+ * records, its rule set, a fresh seed and the log id over all of it. `issuerPublicKeyHex` is the default trusted
  * guest-attestation issuer. Members pass the genesis to `LogSession` (`genesis`) and exchange the
  * entries over the peer fabric (`ingestPeerEntries`), or open it on a service (`openLog`).
  */
@@ -37,9 +38,9 @@ const CREATE_LOG_OPTIONS = optionKeys<CreateDomainLogOptions>()([
   'ingressRateLimit', 'origin', 'initialGroups', 'initialLockboxes', 'initialAuthority', 'track', 'signers',
 ])
 const INGRESS_RATE_LIMIT_OPTIONS = optionKeys<NonNullable<CreateDomainLogOptions['ingressRateLimit']>>()(['maxPerWindow', 'windowMs'])
-const GENESIS_INFO_OPTIONS = optionKeys<GenesisInfo>()(['issuerPublicKeyHex', 'anchorKeyHex'])
+const GENESIS_INFO_OPTIONS = optionKeys<GenesisInfo>()(['issuerPublicKeyHex', 'voterKeyHex'])
 
-interface GenesisInfo { readonly issuerPublicKeyHex?: string; readonly anchorKeyHex?: string }
+interface GenesisInfo { readonly issuerPublicKeyHex?: string; readonly voterKeyHex?: string }
 
 /** Refuse `createLog`/`buildLogGenesis` options with a key they do not know (`OPTION_UNKNOWN:<key>`), at each level. */
 function assertCreateLogOptions(options: CreateDomainLogOptions, where: string): void {
@@ -57,19 +58,21 @@ export function buildLogGenesis(
   assertCreatorKey(options.creator.publicKeyHex)
   const createdAtMs = options.createdAtMs ?? Date.now()
   const finality = options.finality ?? DEFAULT_SETTLEMENT
-  const domains = (options.domains ?? [{ domain: 'public', isDefaultDomain: true, topics: ['app'] }]).map(d => domainRecordOf(d, finality))
+  const wanted = options.domains ?? [{ domain: 'public', topics: ['app'] }]
+  // An only domain is the default without saying so
+  const domains = wanted.map(d => domainRecordOf(wanted.length === 1 ? { isDefaultDomain: true, ...d } : d, finality))
+    .sort((a, b) => a.domain < b.domain ? -1 : 1)
   const body: Omit<DomainLogGenesis, 'logId'> = {
-    v: 2,
-    nonce: bytesToHex(globalThis.crypto.getRandomValues(new Uint8Array(16))),
+    seed: bytesToHex(globalThis.crypto.getRandomValues(new Uint8Array(32))),
     creatorPublicKeyHex: options.creator.publicKeyHex,
     createdAtMs,
     authorityRules: STANDARD_AUTHORITY_RULES_REF,
     roles: STANDARD_ROLES_REF,
     grants: [...(options.grants ?? [{ subject: SIGNED_IN, role: 'writer', target: PAGE }])],
-    signers: genesisSigners(options.creator.publicKeyHex, info.anchorKeyHex, options.signers),
+    signers: genesisSigners(options.creator.publicKeyHex, info.voterKeyHex, options.signers),
     authorityFinality: anchorBinding(finality),
     domains,
-    signals: options.signals ?? (domains.find(d => d.isDefaultDomain) ?? domains[0])?.domain ?? '',
+    signals: options.signals ?? domains.find(d => d.isDefaultDomain)?.domain ?? '',
     trustedIssuers: options.trustedIssuers ? [...options.trustedIssuers] : info.issuerPublicKeyHex !== undefined ? [info.issuerPublicKeyHex] : [],
     ...(options.creatorAccountId !== undefined ? { creatorAccountId: options.creatorAccountId } : {}),
     maxAttestationSkewMs: options.maxAttestationSkewMs ?? 300_000,
@@ -78,7 +81,8 @@ export function buildLogGenesis(
   }
   assertGenesisRecords(body, AUTHORITY_DOMAIN)
   assertForkBaseBeforeGenesis(body)
-  const genesis: DomainLogGenesis = { ...body, logId: computeGenesisLogId(body) }
+  // As every device reads it, its fields in the same order: what is derived from it is the same bytes on all of them
+  const genesis = readGenesis(genesisBytes(body))
   const initial: AuthorityAssertion[] = [
     ...(options.track && options.track !== 'none' ? [{ relation: 'track' as const, id: 'main', rule: defaultTrackRule(options.track) }] : []),
     ...(options.initialAuthority ?? []),
@@ -91,9 +95,9 @@ export function buildLogGenesis(
 }
 
 /**
- * Create a log on `service`: build its genesis here (its domain records and finality, a fresh nonce, the log
- * id hashing it all), sign the creator's entry for its first key groups, and open it. The service is
- * only a store: it signs anchors only if the policy names its key (`notaryPolicy(info.anchorKeyHex)`).
+ * Create a log on `service`: build its genesis here (its domain records and finality, a fresh seed, the log
+ * id over all of it), sign the creator's entry for its first key groups, and open it. The service is
+ * only a store: it votes only if the policy names its key (`notaryPolicy(info.voterKeyHex)`).
  */
 export async function createLog(
   service: LogServiceApi,
@@ -106,7 +110,7 @@ export async function createLog(
   const through = options.origin?.base === undefined ? null : forkBaseThroughMs(options.origin.base)
   const createdAtMs = options.createdAtMs ?? (through === null ? info.nowMs : Math.max(info.nowMs, through + 1))
   const { genesis, entries } = buildLogGenesis({ ...options, createdAtMs },
-    { ...(info.issuerPublicKeyHex !== undefined ? { issuerPublicKeyHex: info.issuerPublicKeyHex } : {}), ...(info.anchorKeyHex !== undefined ? { anchorKeyHex: info.anchorKeyHex } : {}) })
+    { ...(info.issuerPublicKeyHex !== undefined ? { issuerPublicKeyHex: info.issuerPublicKeyHex } : {}), ...(info.voterKeyHex !== undefined ? { voterKeyHex: info.voterKeyHex } : {}) })
   if (entries.length === 0 && options.initialLockboxes?.length) throw new Error('LOCKBOX_EPOCH_UNKNOWN: lockboxes need the entries that start their epochs')
   // The lockboxes go with the last entry: by then every epoch is started
   return service.openLog({
@@ -114,32 +118,6 @@ export async function createLog(
     entries: entries.map(({ entry, keys }, i) => ({ domain: AUTHORITY_DOMAIN, entry, keys,
       ...(options.initialLockboxes !== undefined && i === entries.length - 1 ? { lockboxes: options.initialLockboxes } : {}) })),
   })
-}
-
-/**
- * Sign and publish a checkpoint of a domain's final state through `throughMs` (its final cut, as
- * `LogSession.finality` reports it). The service keeps it only if `signer` is an owner or admin.
- */
-export async function publishCheckpointClaim(
-  service: LogServiceApi,
-  logId: string,
-  params: {
-    readonly domain: string
-    readonly throughMs: number
-    readonly stateRoot: string
-    readonly signer: { readonly publicKey: Uint8Array; readonly signingSeed: Uint8Array }
-    /** Where readers fetch the state (`LogSession.exportCheckpoint`'s bundle, put as content in parts). */
-    readonly bundle?: { readonly roots: readonly string[]; readonly refs: readonly unknown[] }
-    /** The top part of its state (`PublishedCheckpoint.state`). */
-    readonly state: string | null
-  },
-): Promise<LogCheckpoint> {
-  const genesis = await service.genesisOf(logId)
-  const validDomain = params.domain === AUTHORITY_DOMAIN || genesis.domains.some(d => d.domain === params.domain)
-  if (!validDomain) throw new Error(`UNKNOWN_DOMAIN:${params.domain}`)
-  const { domain, stateRoot, throughMs, bundle, state } = params
-  const claim = signCheckpointClaim(params.signer, { logId, domain, stateRoot, throughMs })
-  return service.publishCheckpoint(logId, { domain, stateRoot, throughMs, claim, state, ...(bundle ? { bundle } : {}) })
 }
 
 /**
@@ -181,7 +159,7 @@ async function rotate(
     readonly removedPrincipalHex?: string
     readonly authorTimeMs?: number
   },
-): Promise<{ readonly authorityTimeMs: number; readonly minWriteEpoch: number }> {
+): Promise<{ readonly authorityTimeMs: number }> {
   const { next } = params
   const lockboxes = params.newLockboxes.filter(lb => lb.group === next.group && lb.epoch === next.epoch)
   if (lockboxes.length === 0 || lockboxes.length !== params.newLockboxes.length) {
@@ -200,8 +178,7 @@ async function rotate(
     assertions,
   })
   const res = await settleAuthority(service, logId, authored, lockboxes)
-  const epochs = await service.getGroupEpochInfo(logId, next.group)
-  return { authorityTimeMs: res.entry.at, minWriteEpoch: epochs.minWriteEpoch }
+  return { authorityTimeMs: res.entry.at }
 }
 
 /** Start a group's next epoch with a signed `group_epoch` (needs `admit`), storing its lockboxes with it. */
@@ -215,7 +192,7 @@ export async function rotateGroupEpoch(
     readonly newLockboxes: readonly GroupLockbox[]
     readonly authorTimeMs?: number
   },
-): Promise<{ readonly authorityTimeMs: number; readonly minWriteEpoch: number }> {
+): Promise<{ readonly authorityTimeMs: number }> {
   return rotate(service, logId, {
     signer: params.rotator,
     next: params.next,
@@ -238,7 +215,7 @@ export async function removeDeviceAndRotateGroup(
     readonly newLockboxes: readonly GroupLockbox[]
     readonly authorTimeMs?: number
   },
-): Promise<{ readonly authorityTimeMs: number; readonly minWriteEpoch: number }> {
+): Promise<{ readonly authorityTimeMs: number }> {
   return rotate(service, logId, {
     signer: params.remover,
     next: params.next,
@@ -316,7 +293,7 @@ export async function activateForeignImport(
         alias: params.alias,
         sourceLogId: params.sourceLogId,
         viewName: params.viewName,
-        ...(params.sourceGenesis !== undefined ? { sourceGenesis: params.sourceGenesis as unknown as SourceGenesis } : {}),
+        ...(params.sourceGenesis !== undefined ? { sourceGenesis: params.sourceGenesis } : {}),
         cut: signers === undefined ? params.cut : briefCut(params.cut, signers),
         ...(params.grants !== undefined ? { grants: params.grants } : {}),
         ...(params.proofs !== undefined ? { proofs: params.proofs } : {}),
@@ -340,8 +317,8 @@ export async function publishExportedView(
   options: { readonly nowMs?: () => number } = {},
 ): Promise<PublishedExportView> {
   const now = async () => options.nowMs?.() ?? (await service.info()).nowMs
-  const draft = await service.draftExportedView(logId, signHostRequest({ logId, action: 'publish_export', body, signer: creator, issuedAtMs: await now() }))
+  const draft = await service.draftExportedView(logId, signHostRequest({ logId, to: service.address, action: 'publish_export', body, signer: creator, issuedAtMs: await now() }))
   const cutTimeMs = await now()
   const cut = signExportedViewCut(creator, { logId, domain: body.domain, viewName: body.viewName, cutTimeMs, viewRoot: draft.viewRoot })
-  return service.publishExportedView(logId, signHostRequest({ logId, action: 'publish_export', body: { ...body, cut }, signer: creator, issuedAtMs: await now() }))
+  return service.publishExportedView(logId, signHostRequest({ logId, to: service.address, action: 'publish_export', body: { ...body, cut }, signer: creator, issuedAtMs: await now() }))
 }

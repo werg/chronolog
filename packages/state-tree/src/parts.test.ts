@@ -1,6 +1,6 @@
 import { blake3 } from '@noble/hashes/blake3.js'
 import { afterEach, describe, expect, it } from 'vitest'
-import { changes, keyOf, type NewPart, type PartsTree, type StateParts, stateParts, Tree, treeNodes, WitnessError } from './index.js'
+import { changes, check, keyOf, type NewPart, type PartsTree, type StateParts, stateParts, Tree, treeNodes, WitnessError, type Path } from './index.js'
 
 const hex = (bytes: Uint8Array): string => Buffer.from(bytes).toString('hex')
 
@@ -80,6 +80,32 @@ describe.each([['public', undefined], ['private', { all: new Map([[1, secret(1)]
     expect(ways.loaded).toBeLessThan(6)
     expect(read(reader, again, ['none'], store, known, 'keys').value).toBeUndefined()
     writer.release(tree); reader.release(again)
+  })
+
+  it('proves what stands in a place as if that were a state of its own, with only the parts on the way', () => {
+    const writer = shelf(keys), store = new Shelf(), tree = writer.of(state(400)), known = new Map<string, string>()
+    known.set(hex(tree.root), store.put(new Map(), made(writer.write(tree)))!)
+    const reader = shelf(keys), again = reader.open(tree.root)
+    let loaded = 0
+    const proof = (start: number, path: Path): Uint8Array | null => {
+      for (;;) {
+        const answer = reader.proof(again, start, path, { neighbours: true })
+        if (answer === null || !('found' in answer)) return answer
+        const digest = answer.digest, place = reader.placeOf(digest)
+        if (place !== null) known.set(hex(digest), store.parts.get(known.get(hex(place.node))!)!.links[place.at]!)
+        reader.load(digest, store.parts.get(known.get(hex(digest))!)!.bytes)
+        loaded++
+      }
+    }
+    const row = ['topic', 'notes', 'rows', 300, 'text'], witness = proof(1, row)!, root = made(reader.digest(again, ['topic'])!)
+    expect(loaded).toBeLessThan(store.parts.size / 2)
+    expect(check(root, row.slice(1), witness)).toMatchObject({ found: 'value', value: 'note 300 says nothing much' })
+    expect(check(root, ['none'], proof(1, ['topic', 'none'])!)).toEqual({ found: false })
+    expect(check(tree.root, row, proof(0, row)!)).toMatchObject({ found: 'value' })
+    expect(() => check(tree.root, row.slice(1), witness)).toThrow(WitnessError)
+    expect(proof(1, ['none', 'a'])).toBeNull()
+    if (keys === undefined) expect(hex(root)).toBe(hex(Tree.of(state(400).topic).root))
+    else expect(() => reader.proof(again, 1, ['topic', 'none'])).toThrow('NEIGHBOUR')
   })
 
   it('writes only what a change made new, and a device that opened the root writes the same', () => {

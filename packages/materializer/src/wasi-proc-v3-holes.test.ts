@@ -38,8 +38,6 @@ const program = (steps: string[]): Uint8Array => wat(`(module
   (import "wasi_snapshot_preview1" "path_rename" (func $rename (param i32 i32 i32 i32 i32 i32) (result i32)))
   (import "wasi_snapshot_preview1" "path_unlink_file" (func $unlink (param i32 i32 i32) (result i32)))
   (import "wasi_snapshot_preview1" "proc_exit" (func $exit (param i32)))
-  (import "wasi_snapshot_preview1" "fd_pwrite" (func $pwrite (param i32 i32 i32 i64 i32) (result i32)))
-  (import "wasi_snapshot_preview1" "fd_allocate" (func $allocate (param i32 i64 i64) (result i32)))
   ${steps.includes(WAIT) ? '(import "chronolog_proc" "await_input" (func $wait (param i32) (result i32)))' : ''}
   ${steps.some(step => step.includes('$spawn')) ? '(import "wasi_ext" "posix_spawn" (func $spawn (param i32 i32 i32 i32 i32 i32 i32) (result i32)))' : ''}
   (memory (export "memory") 4 8)
@@ -134,16 +132,6 @@ it('a file made small again is recorded as its bytes, whatever it was in between
   }
 })
 
-it('room asked for is a hole too, and a write at an offset leaves the position where it was', async () => {
-  const d = await device(), context = await d.drive({})
-  const poke = (offset: number) => `(i32.store (i32.const 256) (i32.const 1024)) (i32.store (i32.const 260) (i32.const 1)) (call $ok (call $pwrite ${fd(0)} (i32.const 256) (i32.const 1) (i64.const ${offset}) (i32.const 512)))`
-  for (const output of await both(d, [open('/mnt/disk.img', 0, 9), `(call $ok (call $allocate ${fd(0)} (i64.const ${GiB}) (i64.const ${GiB})))`, poke(GiB), `(call $ok (call $write ${fd(0)} (i32.const 256) (i32.const 1) (i32.const 512)))`, close(0)], context)) {
-    expect(output.exitCode).toBe(0)
-    const file = recorded(d.cas, output, '/disk.img')
-    expect([file.byteLength, ...[0, 1, GiB].map(offset => file.readRange(offset, 1)[0])]).toEqual([2 * GiB, 0x2f, 0, 0x2f])
-  }
-})
-
 it('what is written is held to the run\'s memory, whatever the file\'s size, and a size costs what writing it would', async () => {
   const d = await device(), context = await d.drive({})
   const run = (...steps: string[]) => both(d, [open('/mnt/disk.img', 0, 9), ...steps], context)
@@ -209,13 +197,15 @@ describe('a file written before a move and again after it, through the same desc
     (i32.store (i32.const 256) (i32.const 65536)) (i32.store (i32.const 260) (i32.const ${length}))
     (call $ok (call $write ${fd(slot)} (i32.const 256) (i32.const 1) (i32.const 512)))`
   const move = `(call $ok (call $rename (i32.const 3) ${at('/mnt/old.img')} (i32.const 3) ${at('/mnt/copy.img')}))`
-  /** 900 files of 20 bytes, whose commands do not fit an output one by one. */
+  const back = `(call $ok (call $rename (i32.const 3) ${at('/mnt/copy.img')} (i32.const 3) ${at('/mnt/old.img')}))`
+  /** 900 files of 20 bytes with a file of the drive moved there and back after each 50, whose commands do not fit an output one by one. */
   const digit = (place: number, unit: number) => `(i32.store8 (i32.const ${2054 + place}) (i32.add (i32.const 48) (i32.rem_u (i32.div_u (i32.load (i32.const 600)) (i32.const ${unit})) (i32.const 10))))`
   const many = `(i32.store (i32.const 2048) (i32.const 0x746e6d2f)) (i32.store16 (i32.const 2052) (i32.const 0x662f))
     (loop $files ${digit(0, 100)} ${digit(1, 10)} ${digit(2, 1)}
       (call $ok (call $open (i32.const 3) (i32.const 0) (i32.const 2048) (i32.const 9) (i32.const 9) (i64.const -1) (i64.const -1) (i32.const 0) (i32.const 8)))
       ${write(2, 5, 20)} ${close(2)}
       (i32.store (i32.const 600) (i32.add (i32.load (i32.const 600)) (i32.const 1)))
+      (if (i32.eqz (i32.rem_u (i32.load (i32.const 600)) (i32.const 50))) (then ${back} ${move}))
       (br_if $files (i32.lt_u (i32.load (i32.const 600)) (i32.const 900))))`
   it.each([
     ['of 20,000 bytes', 20_000, []],
@@ -225,7 +215,7 @@ describe('a file written before a move and again after it, through the same desc
     const bytes = program([open('/mnt/disk.img', 0, 9), write(0, 1, length), move, write(0, 2, length), close(0), ...more])
     const { output } = await executeWasiProcV3({ cas: d.cas, partition: 'public', context, inputs: {}, descriptor: { ...LIMITS, program: casRef(await d.cas.put(bytes, [], 'public')) } })
     const commands = (output as Output).commands!
-    expect(commands.map(c => c.command)).toEqual(['writeFile', 'move', more.length > 0 ? 'writeTree' : 'writeFile'])
+    expect(commands.map(c => c.command)).toEqual(['writeFile', 'move', ...more.length > 0 ? Array.from({ length: 18 }, () => ['writeTree', 'move', 'move']).flat() : ['writeFile']])
     const stored = (ref: unknown) => readBlobDag(d.cas, parseCasRef(ref as string), 'public')
     expect(await stored(commands[0]!.arguments.casRef)).toEqual(new Uint8Array(length).fill(1))
     const last = commands[2]!.arguments

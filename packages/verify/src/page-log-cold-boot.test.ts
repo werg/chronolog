@@ -34,7 +34,7 @@ describe('page-log cold boot: checked shortcuts reach the state the full paths r
     const identity = createLogIdentity()
     const clock = { offsetMs: 0 }
     const now = () => Date.now() + clock.offsetMs
-    const host = new LogService({ identity, store: new MemoryBytesStore(), now, autoAnchor: false })
+    const host = new LogService({ identity, store: new MemoryBytesStore(), now, autoVote: false })
     const owner = createLogIdentity(), reader = createLogIdentity()
     const genesis = await createLog(host, {
       creator: owner,
@@ -67,7 +67,7 @@ describe('page-log cold boot: checked shortcuts reach the state the full paths r
     try {
       const publisher = await open(owner)
       const settle = async () => {
-        await publisher.sync(); await host.anchor(); clock.offsetMs += SLACK + 1; await host.anchor(); await publisher.sync(); await publisher.sync()
+        await publisher.sync(); await host.vote(); clock.offsetMs += SLACK + 1; await host.vote(); await publisher.sync(); await publisher.sync()
       }
       for (let i = 1; i <= 12; i++) await publisher.write('sum', 'add', { i })
       await settle()

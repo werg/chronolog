@@ -1,6 +1,6 @@
 import { pushAll } from './push-all.js'
-import { assertWasmCompilable, moduleRejection } from './wasm-compile-budget.js'
-import { base64ToBytes, bytesToBase64, bytesToHex, CanonicalError, decodeUtf8, equalBytes, getOwn, perfCount, setOwn, sha256Sync, utf8, compileAsyncFirst, compileWasm, compileWasmSync, instantiateWasm, joinBytes } from '@chronolog/canonical'
+import { assertWasmCompilable, isModuleRejection, moduleRejection } from './wasm-compile-budget.js'
+import { base64ToBytes, bytesToBase64, bytesToHex, CanonicalError, decodeUtf8, equalBytes, getOwn, perfCount, setOwn, sha256Sync, utf8, compileAsyncFirst, compileWasm, compileWasmSync, instantiateWasm } from '@chronolog/canonical'
 import type { ExecutionProfileId, JetRegistry, UsageVector } from '@chronolog/kernel'
 import { canonicalJson, ProtocolError, type JsonValue } from '@chronolog/protocol'
 import {
@@ -26,30 +26,35 @@ import {
   type ChronologProgramLimits,
   type ContentAddressedStore,
 } from '@chronolog/records'
+import { packageNodeOf } from './decoded-nodes.js'
 import { HostFaultError, MissingContentNodesError, MissingDependencyError, PendingWasmCompileError } from './sandbox-errors.js'
-import { isWasiProcessJournal, wasiProcessReceiptVerifier, WASI_PROCESS_VERIFIER_MEMORY, ZK_VERIFY_BUDGET, ZK_VERIFY_FUEL, type WasiProcessReceiptVerifier, type WasiProcessVerifierSource } from './wasi-process-verifier.js'
+import { wasiProcessReceiptVerifier, WASI_PROCESS_VERIFIER_MEMORY, ZK_VERIFY_BUDGET, ZK_VERIFY_FUEL, type WasiProcessReceiptVerifier, type WasiProcessVerifierSource } from './wasi-process-verifier.js'
 import {
-  committedPathOf, listingDigest, topicAnswerDigest, topicQueryKey, DRIVE_INLINE_WRITE_BYTES, driveTreeCommands, driveTreeDirs, getCommittedVfsChildren, getCommittedVfsEntry, INVALID_READ, isWasmMagic, loadWasiFault,
+  committedPathOf, listingDigest, topicAnswerDigest, topicQueryKey, DRIVE_INLINE_WRITE_BYTES, driveTreeCommands, driveTreeDirs, entryTime, FaultReadAhead, getCommittedVfsChildren, getCommittedVfsEntry, INVALID_READ, isWasmMagic, loadWasiFault, DRIVE_INLINE_WRITE_FILES,
   missingInTree, movedInNames, movedPath, moveKeys, openCommittedVfsFile, PackageMounts, readDigest, recordedRead, stageDriveFiles, vfsEntryDigest, wasiDriveRoot,
   type DriveCommand, type DriveMove, type VfsEntry,
 } from './wasi-proc-v3-vfs.js'
-import { PagedFile, putStagedContent, type PagedFileStore, type StagedContent, type StoredFile } from './paged-file.js'
+import { PagedFile, putStagedContent, walkStaged, type PagedFileStore, type StagedContent, type StoredFile } from './paged-file.js'
 import { userLookupDigest, userLookupKey, wasiProcUsers } from './wasi-proc-v3-users.js'
-import { posixStatImports, writePosixMode, ExtDescriptors, packageCommand, SIGXCPU, WASI_PACKAGE_NAME_RE, WasiExt } from './wasi-ext.js'
+import {
+  CapturedOutput, ENTRY_BYTES, HeldMemory, jsonBytes, Journal, NODE_BYTES, UndoMap, UndoSet, type HeldVisitor, type Mark,
+} from './wasi-held.js'
+import { ChildWaitsError, posixStatImports, writePosixMode, ExtDescriptors, packageCommand, POSIX_SPAWN_LIMITS, SIGILL, SIGSEGV, SIGXCPU, WASI_PACKAGE_NAME_RE, WasiExt } from './wasi-ext.js'
 import { assertContinuationProgramAdmitted, continuationProgramMemory, executeWasiProcV3Quantum, type QuantumObservations, type QuantumWorkingSet } from './wasi-proc-v3-quantum.js'
 import { WASM_ENGINE_LIMITS } from './wasm-engine-limits.js'
 import { wasiProcV3BuildKey, type ProgramBuilds, type WasiProcV3Lowering, type WasiProgramBuilds } from './program-builds.js'
-import { answering, GuestCallError, GuestMemory, guestJson, guestObject, guestString, guestText, listFuel, parseJson, readable, refusingCalls } from './guest-memory.js'
+import { answering, GuestCallError, guestFuelLimit, GuestMemory, guestJson, guestObject, guestString, guestText, leastFuel, listFuel, parseJson, readable, refusingCalls } from './guest-memory.js'
 import { AheadAttempt, QueriesAhead } from './queries-ahead.js'
 import { ContentAhead, PendingContentError, RunContent } from './content-names.js'
 import { RepeatedQueries, TooManyQueriesError } from './repeated-queries.js'
 import { assertCallsOffered, declaredCalls, startFits } from './wasm-call-types.js'
 import { segmentsFit } from './wasm-segments.js'
 import { MAX_DERIVE_READ_ENTRIES, type DeriveReadEntry, type DeriveReadSet } from './derive-bridge.js'
-import { completeWasiImports, deferredDynamicLinkImports, DynamicLinkError, DynamicLinker, isDynamicMain, parseSideModule, type SideModule } from './wasm-dynamic-linking.js'
+import { completeWasiImports, deferredDynamicLinkImports, DynamicLinkError, DynamicLinker, importsFork, isDynamicMain, isProgramModule, parseSideModule, type SideModule } from './wasm-dynamic-linking.js'
 import { CHRONOLOG_DEVICE, CHRONOLOG_DEVICE_INVALID, chronologDeviceWrite, PendingProcQueryError, sqlTopicQuery, type ChronologDeviceAnswer, type ChronologDeviceRequest } from './wasi-chronolog-device.js'
-import { ChronologFs, type ControlFile } from './wasi-chronolog-fs.js'
+import { ChronologFs, type ControlFile, type TopicWrite } from './wasi-chronolog-fs.js'
 import { chronologFileContent, dispatchChronologDevice, flushChronologControlFd, normalizePosixPath, openChronologVirtualPath, SOURCE_TOPIC_RE, SQL_TOPIC_RE, writeWasiFilestat } from './wasi-vfs-router.js'
+import { outOfFrames } from './wasm-instrumentation.js'
 import {
   FuelExhaustedError,
   FuelMeter,
@@ -86,6 +91,16 @@ export const WASI_PROC_V3_DESCRIPTOR_FORMAT = 'chronolog-wasi-process-descriptor
 export const WASI_PROC_V3_PROFILE = 'wasi-proc-v3' as const
 export const WASI_PROC_V3_EXCEPTIONS_V1 = 'wasm-eh-v1' as const
 /**
+ * The `processes` profile of a run that builds software: a `configure` script starts thousands of
+ * processes, so nothing counts them. Each start (`posix_spawn`, `chronolog_proc.spawn`, `fork`)
+ * costs `WASI_PROC_V3_PROCESS_START_FUEL` instead, so the run's fuel alone bounds a program that
+ * keeps starting others. It also allows 64 levels of children, argument lists up to 2 MiB and
+ * `wasi_ext.fork`. A run without it may start 128 processes, 16 levels deep.
+ */
+export const WASI_PROC_V3_PROCESSES_V1 = 'posix-processes-v1' as const
+/** About what an instance costs a host to make (a few milliseconds), in the fuel of the work it could do meanwhile. */
+export const WASI_PROC_V3_PROCESS_START_FUEL = 1_000_000
+/**
  * Drive files a run writes are recorded in its output inline (`writeFile { base64 }`), in path
  * order, while each fits in what remains of this many bytes; any other file is stored as a blob
  * and recorded by reference (`writeFile { casRef }`), so an output stays small whatever a run
@@ -117,6 +132,7 @@ export interface WasiProcV3Descriptor {
   /** Whether `chronolog_proc.{log_query,sql_*,source_*}` are enabled for this descriptor. */
   readonly queriesLog?: boolean
   readonly exceptions?: typeof WASI_PROC_V3_EXCEPTIONS_V1
+  readonly processes?: typeof WASI_PROC_V3_PROCESSES_V1
   readonly maxMemoryBytes: number
   readonly maxFuel: number
 }
@@ -171,6 +187,17 @@ const HEX64_RE = /^[0-9a-f]{64}$/u
 const PKG_NAME_RE = WASI_PACKAGE_NAME_RE
 const MAX_SPAWN_DEPTH = 16
 const MAX_SPAWN_COUNT = 128
+/** A `posix-processes-v1` run's levels: `make`, a shell, its subshells, `cc` and the linker, a few `make`s deep. */
+const MAX_POSIX_SPAWN_DEPTH = 64
+/** What such a run may hold in memory besides its descriptor's memory cap (`HeldMemory`): the process at the cap may still start others. */
+const POSIX_HELD_MEMORY_BYTES = 1024 * 1024 * 1024
+/**
+ * A run's processes nest in one host stack. Below a new one may be 1024 units of call depth, and 8
+ * of them stand for the host's own frames of each process (3 KiB). With the new one's
+ * `WASM_MAX_CALL_DEPTH` that is 2048 units: the smallest stack measured, a Chromium worker's, holds
+ * 3000 of the largest (those of functions with many locals), Firefox's and WebKit's over 8000.
+ */
+const POSIX_LIVE_LIMITS = Object.freeze({ processes: 1024, callDepth: 1024, processDepth: 8 })
 /** A run's stdout or stderr past this refuses it (`wasi:output_too_large`). */
 export const WASI_PROC_V3_MAX_STDIO_BYTES = 4 * 1024 * 1024
 const MAX_STDIO_BYTES = WASI_PROC_V3_MAX_STDIO_BYTES
@@ -191,12 +218,16 @@ const ERRNO_FBIG = 22
 const ERRNO_ILSEQ = 25
 const ERRNO_INVAL = 28
 const ERRNO_ISDIR = 31
+const ERRNO_LOOP = 32
+const ERRNO_NAMETOOLONG = 37
 const ERRNO_NOENT = 44
 const ERRNO_NOEXEC = 45
+const ERRNO_NOMEM = 48
 const ERRNO_NOSPC = 51
 const ERRNO_NOSYS = 52
 const ERRNO_NOTDIR = 54
 const ERRNO_NOTEMPTY = 55
+const ERRNO_NOTSUP = 58
 const ERRNO_ROFS = 69
 const ERRNO_XDEV = 75
 
@@ -204,6 +235,9 @@ const ERRNO_XDEV = 75
 const DEVICE_INODES: Readonly<Record<string, number>> = { chronolog: 27, full: 21, null: 22, stderr: 23, stdin: 24, stdout: 25, zero: 26 }
 const DEVICE_NAMES = Object.keys(DEVICE_INODES).sort()
 const STDIO_DEVICE_FDS = new Map([['/dev/stdin', 0], ['/dev/stdout', 1], ['/dev/stderr', 2]])
+/** The descriptor `/dev/fd/<n>` or a standard stream's name stands for, else undefined. */
+const namedDescriptor = (path: string): number | undefined =>
+  STDIO_DEVICE_FDS.get(path) ?? (/^\/dev\/fd\/(?:0|[1-9][0-9]{0,4})$/u.test(path) ? Number(path.slice(8)) : undefined)
 
 const FILETYPE_CHARACTER_DEVICE = 2
 const FILETYPE_DIRECTORY = 3
@@ -217,7 +251,7 @@ export function validateWasiProcV3Descriptor(value: unknown): WasiProcV3Descript
     throw new Error('WASI_PROC_V3_DESCRIPTOR_INVALID')
   }
   for (const k of Object.keys(value)) {
-    if (!['format', 'profile', 'program', 'packages', 'image', 'queriesLog', 'exceptions', 'maxMemoryBytes', 'maxFuel'].includes(k)) {
+    if (!['format', 'profile', 'program', 'packages', 'image', 'queriesLog', 'exceptions', 'processes', 'maxMemoryBytes', 'maxFuel'].includes(k)) {
       throw new Error('WASI_PROC_V3_DESCRIPTOR_INVALID')
     }
   }
@@ -235,6 +269,9 @@ export function validateWasiProcV3Descriptor(value: unknown): WasiProcV3Descript
     throw new Error('WASI_PROC_V3_DESCRIPTOR_INVALID')
   }
   if (value.exceptions !== undefined && value.exceptions !== WASI_PROC_V3_EXCEPTIONS_V1) {
+    throw new Error('WASI_PROC_V3_DESCRIPTOR_INVALID')
+  }
+  if (value.processes !== undefined && value.processes !== WASI_PROC_V3_PROCESSES_V1) {
     throw new Error('WASI_PROC_V3_DESCRIPTOR_INVALID')
   }
   let packages: Record<string, string> | undefined
@@ -258,6 +295,7 @@ export function validateWasiProcV3Descriptor(value: unknown): WasiProcV3Descript
     ...(value.image !== undefined ? { image: value.image } : {}),
     ...(value.queriesLog !== undefined ? { queriesLog: value.queriesLog } : {}),
     ...(value.exceptions !== undefined ? { exceptions: value.exceptions } : {}),
+    ...(value.processes !== undefined ? { processes: value.processes } : {}),
     maxMemoryBytes: value.maxMemoryBytes as number,
     maxFuel: value.maxFuel as number,
   }
@@ -441,6 +479,7 @@ async function storePureWasiProcV3Memo(drvHash: string, result: WasiProcV3RunRes
 /** Tests: forget every compiled module (the next run compiles its modules again). */
 export function clearCompiledWasiProcV3Modules(): void {
   compiledV3Cache.clear()
+  ownV3Cache.clear()
   compiledSideCache.clear()
   takenV3Cache.clear()
   takenSideCache.clear()
@@ -503,21 +542,71 @@ export function clearPureWasiProcV3Memo(): void {
 
 // --- Compiled module cache -----------------------------------------------------------------------
 
+/**
+ * Up to `limit` bytes of programs, the least recently used let go first; the last one stays however
+ * large it is. What it holds changes how long a run takes, never what it does.
+ */
+export class ProgramCache<V extends { readonly bytes: Uint8Array }> {
+  readonly #kept = new Map<string, V>()
+  #bytes = 0
+  constructor(private readonly limit: number) {}
+
+  get(key: string): V | undefined {
+    const hit = this.#kept.get(key)
+    if (hit !== undefined) {
+      this.#kept.delete(key)
+      this.#kept.set(key, hit)
+    }
+    return hit
+  }
+
+  clear(): void {
+    this.#kept.clear()
+    this.#bytes = 0
+  }
+
+  set(key: string, value: V): void {
+    this.#bytes += value.bytes.byteLength - (this.#kept.get(key)?.bytes.byteLength ?? 0)
+    this.#kept.delete(key)
+    this.#kept.set(key, value)
+    for (const [oldest, { bytes }] of this.#kept) {
+      if (this.#bytes <= this.limit || oldest === key) return
+      this.#kept.delete(oldest)
+      this.#bytes -= bytes.byteLength
+    }
+  }
+}
+
 interface CompiledV3Module {
   readonly bytes: Uint8Array
   /** A dynamic main: it imports the host's `dlopen` (docs/WASI_DYNAMIC_LINKING.md). */
   readonly dynamic: boolean
+  /** It imports `wasi_ext.fork`. Where it may fork it runs here like a dynamic main (`ownEngine`): a fork copies the instance's own memory and globals. */
+  readonly forks: boolean
+  /** The pages its data segments fill, once a fork of it asked (`copyForked`). */
+  imagePages?: readonly number[]
   module?: WebAssembly.Module
   compiling?: Promise<WebAssembly.Module> | undefined
   engineHash?: string
+  /** Its content, memory cap and lowering. */
+  readonly key: string
   /** Whether its segments lie within its memory and tables. One that has another crashes when it starts. */
   readonly segmentsFit: boolean
+  /** Whether it has a `_start`. */
+  readonly starts: boolean
 }
+/**
+ * Up to this size a program is compiled where it is started (`posix-processes-v1`). Stopping to
+ * compile it would do everything the run did so far again, for each program it starts first.
+ */
+const COMPILE_IN_PLACE_BYTES = 16 * 1024 * 1024
 // What this process lowered and metered itself, by source and memory cap: what any run of that
 // source builds, whoever vouches for what. A build a run took (its own kept one, a claimed or a
 // pinned one) is cached apart, by its stored root, so a run is given it only when its own builds
 // name it again.
 const compiledV3Cache = new Map<string, CompiledV3Module>()
+/** The programs runs built themselves: apart, so that a hundred small ones do not push out the tools. */
+const ownV3Cache = new ProgramCache<CompiledV3Module>(256 * 1024 * 1024)
 const compiledSideCache = new Map<string, WebAssembly.Module>()
 const takenV3Cache = new Map<string, CompiledV3Module>()
 const takenSideCache = new Map<string, WebAssembly.Module>()
@@ -536,7 +625,7 @@ export function compileWasiSideModule(side: SideModule, maxMemoryBytes: number, 
   const key = `${side.hash}:${maxMemoryBytes}`
   const hit = compiledSideCache.get(key)
   if (hit !== undefined) return hit
-  const stored = builds?.takeSource(side.hash, maxMemoryBytes, 'side')
+  const stored = builds?.takeSide(side.hash, maxMemoryBytes)
   if (stored?.root !== undefined) {
     const taken = takenSideCache.get(stored.root)
     if (taken !== undefined) return taken
@@ -556,24 +645,44 @@ export function compileWasiSideModule(side: SideModule, maxMemoryBytes: number, 
   return module
 }
 
+/** What a run remembers of its programs across the times it starts again. */
+interface RunPrograms {
+  /** Those it has stopped for to compile them. */
+  readonly awaited: Set<string>
+  /** Compile up to `COMPILE_IN_PLACE_BYTES` where the program is started. */
+  readonly inPlace: boolean
+}
+
 /**
  * `mod`'s compiled module, compiling a small one here. A large one not compiled yet stops the run
- * (`PendingWasmCompileError`): it compiles asynchronously and the run starts again.
+ * (`PendingWasmCompileError`): it compiles asynchronously and the run starts again. One that a
+ * cache let go of since the run stopped for it is compiled here, so a run that starts more
+ * programs than a cache holds still gets to its end.
  */
-function v3Module(mod: CompiledV3Module): WebAssembly.Module {
+function v3Module(mod: CompiledV3Module, { awaited, inPlace }: RunPrograms): WebAssembly.Module {
   if (mod.module !== undefined) return mod.module
-  if (compileAsyncFirst(mod.bytes)) throw new PendingWasmCompileError(() => compileV3Async(mod), () => { mod.module ??= compileWasmSync(mod.bytes, 'wasi-proc-v3') })
+  if (compileAsyncFirst(mod.bytes)) {
+    if (awaited.has(mod.key) || inPlace && mod.bytes.byteLength <= COMPILE_IN_PLACE_BYTES) {
+      try { return mod.module = compileWasmSync(mod.bytes, 'wasi-proc-v3-in-place') } catch (error) {
+        if (!(error instanceof RangeError)) throw error // a page's main thread refuses large ones
+      }
+    }
+    awaited.add(mod.key)
+    throw new PendingWasmCompileError(() => compileV3Async(mod), () => { mod.module ??= compileWasmSync(mod.bytes, 'wasi-proc-v3') })
+  }
   return mod.module = compileWasmSync(mod.bytes, 'wasi-proc-v3')
 }
 
 /**
  * Refuses a metered program by its bytes, before any engine compiles it: with a call a one-shot run
- * does not have or has with another type, or with a start function no host can call.
+ * does not have or has with another type, or with a start function no host can call. Answers whether
+ * it has a start function.
  */
-function assertCallable(program: Uint8Array, dynamic: boolean): void {
+function assertCallable(program: Uint8Array, dynamic: boolean): boolean {
   const calls = declaredCalls(program, '_start')
   if (calls.start !== undefined && !startFits(calls.start)) throw new WasmModuleRejectedError('start_type')
   assertCallsOffered(calls, 'one-shot', dynamic)
+  return calls.start !== undefined
 }
 
 /** Instantiate a module that passed `assertCallable` and whose segments fit: nothing of the program's is left that could fail here, so what fails is the device. */
@@ -599,8 +708,8 @@ async function compileV3Async(mod: CompiledV3Module): Promise<void> {
  */
 class RunBuilds {
   readonly #answers = new Map<string, { readonly root: string; readonly bytes?: Uint8Array } | null>()
-  readonly #sources = new Map<string, string>()
   readonly #made = new Map<string, Uint8Array>()
+  readonly readPart: CasPartition | 'any'
   /**
    * `builds`: the caller's kept builds, which decide whether a pinned one is taken (without them it
    * is, and a build made here lasts only in memory). `pinned`: the builds the run's packages pin
@@ -609,26 +718,73 @@ class RunBuilds {
   constructor(
     readonly builds: WasiProgramBuilds | undefined, readonly pinned: ReadonlyMap<string, string>,
     readonly cas: ContentAddressedStore, readonly partition: CasPartition,
-  ) {}
+  ) { this.readPart = partition === 'public' ? 'public' : 'any' }
 
   /**
-   * The build key of `bytes` (content `wasmHash`), and the build to take for it, if any: its stored
-   * root, with its bytes unless this process holds it compiled already. Asks first.
+   * The build to take for the main program at `source` (its blob root), if any, and how it was
+   * lowered: a kept build says whether its source is a dynamic main, so nothing reads that source.
+   * Asks for both first, in one wait.
    */
-  take(wasmHash: string, bytes: Uint8Array, maxMemoryBytes: number, lowering: WasiProcV3Lowering): { readonly key: string; readonly root?: string; readonly bytes?: Uint8Array } {
-    let source = this.#sources.get(wasmHash)
-    if (source === undefined) this.#sources.set(wasmHash, source = bytesToHex(sha256Sync(bytes)))
-    return this.takeSource(source, maxMemoryBytes, lowering)
+  takeMain(source: string, maxMemoryBytes: number, allowExceptions: boolean): { readonly dynamic: boolean; readonly root: string; readonly bytes?: Uint8Array } | null {
+    const asked = mainBuildKeys(source, maxMemoryBytes, allowExceptions)
+    if (this.builds === undefined && !asked.some(({ key }) => this.pinned.has(key))) return null
+    const open = asked.filter(({ key }) => !this.#answers.has(key))
+    if (open.length > 0) {
+      throw new PendingWasmCompileError(async () => {
+        const answers = await Promise.all(open.map(({ key, lowering }) => this.#load(key, lowering)))
+        open.forEach(({ key }, i) => { this.#answers.set(key, answers[i]!) })
+      }, () => { for (const { key } of open) this.#answers.set(key, null) })
+    }
+    for (const { lowering, key } of asked) {
+      const answer = this.#answers.get(key)
+      if (answer) return { dynamic: lowering === 'main', ...this.#held(key, lowering, answer) }
+    }
+    return null
   }
 
-  /** As `take`, for a source whose SHA-256 is known (a side module's `hash`). */
-  takeSource(source: string, maxMemoryBytes: number, lowering: WasiProcV3Lowering): { readonly key: string; readonly root?: string; readonly bytes?: Uint8Array } {
+  /**
+   * Ask for the builds of main programs not asked for yet, together, and load the small ones. Their
+   * bytes are read when one is taken. Answers the sources that have none: those are what a run reads.
+   */
+  async askMains(programs: Iterable<{ readonly source: string; readonly maxMemoryBytes: number }>, allowExceptions: boolean): Promise<string[]> {
+    const asked = [...programs].map(({ source, maxMemoryBytes }) => ({ source, keys: mainBuildKeys(source, maxMemoryBytes, allowExceptions).map(({ key }) => key) }))
+    const open = [...new Set(asked.flatMap(({ keys }) => keys))].filter(key => !this.#answers.has(key))
+    const found = await Promise.all(open.map(async key => {
+      const root = await this.#find(key)
+      this.#answers.set(key, root === undefined ? null : { root })
+      return root
+    }))
+    await loadSmallBlobs(this.cas, found.filter(root => root !== undefined), this.readPart)
+    return asked.filter(({ keys }) => !keys.some(key => this.#answers.get(key))).map(({ source }) => source)
+  }
+
+  async #find(key: string): Promise<string | undefined> {
+    const pinned = this.pinned.get(key), ref = this.builds === undefined ? pinned : await this.builds.find(key, pinned)
+    return ref === undefined ? undefined : tryParseCasRef(ref) ?? ref
+  }
+
+  /** The build key of the side module `source` (its `hash`), and the build to take for it, if any: its stored root, with its bytes unless this process holds it compiled already. Asks first. */
+  takeSide(source: string, maxMemoryBytes: number): { readonly key: string; readonly root?: string; readonly bytes?: Uint8Array } {
+    const lowering = 'side'
     const key = wasiProcV3BuildKey(source, { maxMemoryBytes, lowering })
     const answer = this.#answers.get(key)
-    if (answer === undefined) {
+    if (answer === undefined) throw new PendingWasmCompileError(async () => { this.#answers.set(key, await this.#load(key, lowering)) }, () => { this.#answers.set(key, null) })
+    if (answer === null) return { key }
+    return { key, ...this.#held(key, lowering, answer) }
+  }
+
+  /** Whether this process holds the build `root` compiled, and the run's partition holds it. */
+  #compiled(root: string, lowering: WasiProcV3Lowering): boolean {
+    return (lowering === 'side' ? takenSideCache : takenV3Cache).has(root) && this.cas.getSyncView(root, this.readPart) !== null
+  }
+
+  /** `answer` with its bytes, unless the build is compiled already. One asked for ahead is read now; one that cannot be is loaded first. */
+  #held(key: string, lowering: WasiProcV3Lowering, answer: { readonly root: string; readonly bytes?: Uint8Array }): { readonly root: string; readonly bytes?: Uint8Array } {
+    const { root } = answer
+    if (answer.bytes !== undefined || this.#compiled(root, lowering)) return answer
+    try { return { root, bytes: readBlobDagSync(this.cas, root, this.readPart, missingInTree(root)) } } catch {
       throw new PendingWasmCompileError(async () => { this.#answers.set(key, await this.#load(key, lowering)) }, () => { this.#answers.set(key, null) })
     }
-    return answer === null ? { key } : { key, ...answer }
   }
 
   /**
@@ -637,14 +793,11 @@ class RunBuilds {
    * take, or it cannot be read here (then it is built). Only the build a run takes is fetched.
    */
   async #load(key: string, lowering: WasiProcV3Lowering): Promise<{ readonly root: string; readonly bytes?: Uint8Array } | null> {
-    const pinned = this.pinned.get(key)
-    const ref = this.builds === undefined ? pinned : await this.builds.find(key, pinned)
-    if (ref === undefined) return null
-    const root = tryParseCasRef(ref) ?? ref
-    if ((lowering === 'side' ? takenSideCache : takenV3Cache).has(root)) return { root }
+    const root = await this.#find(key)
+    if (root === undefined) return null
+    if (this.#compiled(root, lowering)) return { root }
     try {
-      const readPart: CasPartition | 'any' = this.partition === 'public' ? 'public' : 'any'
-      const bytes = await readBlobDag(this.cas, root, readPart)
+      const bytes = await readBlobDag(this.cas, root, this.readPart)
       return bytes === null ? null : { root, bytes }
     } catch { return null }
   }
@@ -696,7 +849,7 @@ const descriptorPinsCache = new Map<string, ReadonlyMap<string, string>>()
 const packagePins = new Map<string, Readonly<Record<string, string>>>()
 
 /**
- * The one-shot build of `source` (`wasiProcV3BuildKey(sha256(source), options)`): what a run lowers
+ * The one-shot build of `source` (`wasiProcV3BuildKey(wasiProcV3BuildSource(source, lowering), options)`): what a run lowers
  * and meters, exactly; for `side`, `source` is the side module as stored (the `.so`). An image can
  * make its programs' builds ahead with it and pin them (`tool.builds`).
  */
@@ -714,53 +867,85 @@ function mainBuild(bytes: Uint8Array, maxMemoryBytes: number, lowering: Exclude<
     allowWasiImports: true,
     allowProcImports: true,
     memoryMaxBytes: maxMemoryBytes,
+    // Compiled for deep calls (`compileDeepCalls`): a second memory holds frames. A fork copies the first alone.
+    fixedMemories: lowering !== 'main' && !importsFork(bytes),
     ...(lowering === 'main' ? { linking: 'main' as const } : {}),
   }).bytes
 }
 
+/** Load the blobs this device's store holds of up to `COMPILE_IN_PLACE_BYTES`. */
+async function loadSmallBlobs(cas: ContentAddressedStore, roots: readonly string[], partition: CasPartition | 'any'): Promise<void> {
+  const held = await cas.ensureLoadedMany(roots, partition)
+  for (const root of roots.filter((_, i) => held[i])) {
+    if (openBlobDagSync(cas, root, partition, missingInTree(root)).byteLength <= COMPILE_IN_PLACE_BYTES) await cas.hydrateTree(root, partition)
+  }
+}
+
+/** The builds a main program may have been kept as, by how it was lowered. */
+function mainBuildKeys(source: string, maxMemoryBytes: number, allowExceptions: boolean): { readonly lowering: 'main' | 'static' | 'none'; readonly key: string }[] {
+  return (['main', allowExceptions ? 'static' : 'none'] as const).map(lowering => ({ lowering, key: wasiProcV3BuildKey(source, { maxMemoryBytes, lowering }) }))
+}
+
+/** A program where a run finds it: whether the run's partition holds it, and its bytes. */
+interface ProgramSource { readonly held: () => boolean; readonly read: () => Uint8Array }
+
+const inHand = (bytes: Uint8Array): ProgramSource => ({ held: () => true, read: () => bytes })
+
+/**
+ * The module the program at `source` (its blob root) runs as. It is read only when neither this
+ * process nor `builds` holds it built: a kept build is the program whole. What this process compiled
+ * for another store or partition is no way around this one's: the run must find the program, or a
+ * build of it, where it reads. `own`: the run wrote the program itself, so no kept build is asked
+ * for and none is kept.
+ */
 function compileV3Module(
-  wasmHash: string, bytes: Uint8Array, maxMemoryBytes: number, allowExceptions: boolean, builds?: RunBuilds,
+  source: string, program: ProgramSource, maxMemoryBytes: number, allowExceptions: boolean, builds?: RunBuilds, own = false,
 ): CompiledV3Module {
-  const key = `${wasmHash}:${maxMemoryBytes}:${allowExceptions}`
-  const hit = compiledV3Cache.get(key)
-  if (hit !== undefined) {
+  const key = `${source}:${maxMemoryBytes}:${allowExceptions}`
+  const hit = own ? ownV3Cache.get(key) : compiledV3Cache.get(key)
+  if (hit !== undefined && program.held()) {
+    if (own) return hit
     compiledV3Cache.delete(key)
     compiledV3Cache.set(key, hit)
     return hit
   }
-  // A program with exceptions runs lowered, as it does in a resident process: the same fuel,
-  // and no guest handler can catch a host failure. A dynamic main is always lowered, since its
-  // side modules share its in-flight exception.
-  const dynamic = isDynamicMain(bytes)
-  const lowering: WasiProcV3Lowering = dynamic ? 'main' : allowExceptions ? 'static' : 'none'
   // A build kept beyond one run is taken instead of lowering and metering the source again.
-  const stored = builds?.take(wasmHash, bytes, maxMemoryBytes, lowering)
-  if (stored?.root !== undefined) {
+  const stored = own ? null : builds?.takeMain(source, maxMemoryBytes, allowExceptions) ?? null
+  if (stored !== null) {
     const taken = takenV3Cache.get(stored.root)
     if (taken !== undefined) return taken
   }
-  let program: Uint8Array
+  let built: Uint8Array, dynamic: boolean, made: string | undefined
   if (stored?.bytes !== undefined) {
     perfCount('wasi-proc-v3.build-taken')
-    program = stored.bytes
+    built = stored.bytes
+    dynamic = stored.dynamic
   } else {
-    program = mainBuild(bytes, maxMemoryBytes, lowering)
+    // A program with exceptions runs lowered, as it does in a resident process: the same fuel,
+    // and no guest handler can catch a host failure. A dynamic main is always lowered, since its
+    // side modules share its in-flight exception.
+    const bytes = program.read()
+    dynamic = isDynamicMain(bytes)
+    const lowering = dynamic ? 'main' : allowExceptions ? 'static' : 'none'
+    built = mainBuild(bytes, maxMemoryBytes, lowering)
+    made = wasiProcV3BuildKey(source, { maxMemoryBytes, lowering })
   }
   // Refused before it is cached or kept, so every run of it is refused alike, whichever engine
   // would compile it, and with a build taken or made.
-  assertWasmCompilable(program)
-  assertCallable(program, dynamic)
-  if (stored !== undefined && stored.bytes === undefined) builds!.made(stored.key, program)
-  const mod: CompiledV3Module = { bytes: program, dynamic, segmentsFit: segmentsFit(program) }
-  if (stored?.bytes !== undefined) cacheSet(takenV3Cache, stored.root!, mod)
+  assertWasmCompilable(built)
+  const starts = assertCallable(built, dynamic)
+  if (made !== undefined && !own) builds?.made(made, built)
+  const mod: CompiledV3Module = { key, bytes: built, dynamic, forks: importsFork(built), segmentsFit: segmentsFit(built), starts }
+  if (made === undefined) cacheSet(takenV3Cache, stored!.root, mod)
+  else if (own) ownV3Cache.set(key, mod)
   else cacheSet(compiledV3Cache, key, mod)
   return mod
 }
 
-/** The module a run of `descriptor` runs `bytes` as. One with a name that is no UTF-8 is refused as any malformed one. */
-function compiledFor(descriptor: WasiProcV3Descriptor, wasmHash: string, bytes: Uint8Array, maxMemoryBytes: number, builds?: RunBuilds): CompiledV3Module {
+/** The module a run of `descriptor` runs the program at `source` as. One with a name that is no UTF-8 is refused as any malformed one. */
+function compiledFor(descriptor: WasiProcV3Descriptor, source: string, program: ProgramSource, maxMemoryBytes: number, builds?: RunBuilds, own = false): CompiledV3Module {
   try {
-    return compileV3Module(wasmHash, bytes, maxMemoryBytes, descriptor.exceptions === WASI_PROC_V3_EXCEPTIONS_V1, builds)
+    return compileV3Module(source, program, maxMemoryBytes, descriptor.exceptions === WASI_PROC_V3_EXCEPTIONS_V1, builds, own)
   } catch (error) {
     if (error instanceof CanonicalError) throw new WasmModuleRejectedError('name_not_utf8')
     throw error
@@ -776,8 +961,8 @@ function compiledFor(descriptor: WasiProcV3Descriptor, wasmHash: string, bytes: 
 class NotAProgramError extends Error {}
 
 /**
- * The program a package (or a raw Wasm blob) runs as `binName`. A missing node of it is a fault in
- * the package's tree (`MissingContentTreeError`), which a run loads whole before it restarts.
+ * The program a package (or a raw Wasm blob) runs as `binName`. A run that lacks it loads the
+ * package's node, then this program whole, and nothing else of the package.
  */
 export function resolveExecutableWasm(
   cas: ContentAddressedStore,
@@ -790,12 +975,35 @@ export function resolveExecutableWasm(
   readonly toolEnv?: Readonly<Record<string, string>>
   readonly limits?: ChronologProgramLimits
 } {
+  const { program, ...named } = resolveExecutable(cas, refOrHash, partition, binName)
+  return { ...named, bytes: program.read() }
+}
+
+/** As `resolveExecutableWasm`, reading the package node; `program` reads the program. */
+function resolveExecutable(
+  cas: ContentAddressedStore,
+  refOrHash: string,
+  partition: CasPartition | 'any',
+  binName?: string,
+): {
+  readonly wasmHash: string
+  readonly program: ProgramSource
+  readonly toolEnv?: Readonly<Record<string, string>>
+  readonly limits?: ChronologProgramLimits
+} {
   const named = executableEntry(cas, refOrHash, partition, binName)
-  if (named.bytes !== undefined) return { wasmHash: named.wasmHash, bytes: named.bytes }
-  const bytes = readProgramBlob(cas, named, partition)
-  if (!named.packaged && !isWasmMagic(bytes)) throw new NotAProgramError('PKG_NODE_INVALID')
+  const { bytes: leaf } = named
+  if (leaf !== undefined) return { wasmHash: named.wasmHash, program: inHand(leaf) }
   return {
-    wasmHash: named.wasmHash, bytes,
+    wasmHash: named.wasmHash,
+    program: {
+      held: () => cas.getSyncView(named.wasmHash, partition) !== null,
+      read: () => {
+        const bytes = readProgramBlob(cas, named, partition)
+        if (!named.packaged && !isWasmMagic(bytes)) throw new NotAProgramError('PKG_NODE_INVALID')
+        return bytes
+      },
+    },
     ...(named.toolEnv !== undefined ? { toolEnv: named.toolEnv } : {}),
     ...(named.limits !== undefined ? { limits: named.limits } : {}),
   }
@@ -815,7 +1023,7 @@ export function resolveExecutableIdentity(
   const named = executableEntry(cas, refOrHash, partition, binName)
   if (named.bytes === undefined && !named.packaged) {
     const head = new Uint8Array(4)
-    openBlobDagSync(cas, named.wasmHash, partition, missingInTree(named.root)).readInto(0, head)
+    openBlobDagSync(cas, named.wasmHash, partition, missingInTree(named.wasmHash)).readInto(0, head)
     if (!isWasmMagic(head)) throw new NotAProgramError('PKG_NODE_INVALID')
   }
   return {
@@ -825,11 +1033,11 @@ export function resolveExecutableIdentity(
   }
 }
 
-function readProgramBlob(cas: ContentAddressedStore, named: { readonly root: string; readonly wasmHash: string }, partition: CasPartition | 'any'): Uint8Array {
+function readProgramBlob(cas: ContentAddressedStore, named: { readonly wasmHash: string }, partition: CasPartition | 'any'): Uint8Array {
   const node = cas.getSyncView(named.wasmHash, partition)
   // What the blob says it holds is allocated before it is read
   if (node !== null && (tryDecodeBlobTreeNode(node.bytes, node.links)?.bytes ?? 0) > WASM_ENGINE_LIMITS.module_size) throw new NotAProgramError('PKG_NODE_INVALID')
-  try { return readBlobDagSync(cas, named.wasmHash, partition, missingInTree(named.root)) } catch (error) {
+  try { return readBlobDagSync(cas, named.wasmHash, partition, missingInTree(named.wasmHash)) } catch (error) {
     if (error instanceof CasContentInvalidError) throw new NotAProgramError(error.message, { cause: error })
     throw error
   }
@@ -842,16 +1050,16 @@ function executableEntry(
   partition: CasPartition | 'any',
   binName?: string,
 ): {
-  readonly root: string; readonly wasmHash: string; readonly packaged: boolean; readonly bytes?: Uint8Array
+  readonly wasmHash: string; readonly packaged: boolean; readonly bytes?: Uint8Array
   readonly toolEnv?: Readonly<Record<string, string>>; readonly limits?: ChronologProgramLimits
 } {
   const hash = tryParseCasRef(refOrHash) ?? refOrHash
   if (!HEX64_RE.test(hash)) throw new Error(`WASI_PROC_V3_INVALID_HASH:${refOrHash}`)
   const node = cas.getSyncView(hash, partition)
-  if (node === null) return missingInTree(hash)(hash)
-  if (isWasmMagic(node.bytes)) return { root: hash, wasmHash: hash, packaged: false, bytes: node.bytes }
-  const pkg = tryDecodePackageNode(node.bytes, node.links)
-  if (pkg === null) return { root: hash, wasmHash: hash, packaged: false }
+  if (node === null) throw new MissingContentNodesError(hash)
+  if (isWasmMagic(node.bytes)) return { wasmHash: hash, packaged: false, bytes: node.bytes }
+  const pkg = packageNodeOf(node)
+  if (pkg === null) return { wasmHash: hash, packaged: false }
   const bin = pkg.tool?.bin
   const binEntry = binName !== undefined && bin !== undefined && Object.hasOwn(bin, binName) ? bin[binName] : undefined
   const firstBin = pkg.tool?.bin !== undefined ? Object.values(pkg.tool.bin)[0] : undefined
@@ -859,7 +1067,7 @@ function executableEntry(
   const entryRef = entry === undefined ? undefined : getOwn(pkg.files, entry)
   if (entryRef === undefined) throw new NotAProgramError('WASI_PROC_V3_PKG_ENTRY_MISSING')
   return {
-    root: hash, wasmHash: parseCasRef(entryRef), packaged: true,
+    wasmHash: parseCasRef(entryRef), packaged: true,
     ...(pkg.tool?.env !== undefined ? { toolEnv: pkg.tool.env } : {}),
     ...(pkg.tool?.limits !== undefined ? { limits: pkg.tool.limits } : {}),
   }
@@ -878,8 +1086,8 @@ export function resolveCommandBuild(
   const hash = tryParseCasRef(refOrHash) ?? refOrHash
   if (!HEX64_RE.test(hash)) return undefined
   const node = cas.getSyncView(hash, partition)
-  if (node === null) return missingInTree(hash)(hash)
-  const pkg = isWasmMagic(node.bytes) ? null : tryDecodePackageNode(node.bytes, node.links)
+  if (node === null) throw new MissingContentNodesError(hash)
+  const pkg = isWasmMagic(node.bytes) ? null : packageNodeOf(node)
   const builds = pkg?.tool?.continuation
   if (pkg === null || builds === undefined) return undefined
   const bin = pkg.tool?.bin ?? {}
@@ -904,16 +1112,29 @@ export function wasiProgramMemory(descriptor: Pick<WasiProcV3Descriptor, 'maxMem
 // --- Demand-paged VFS + /pkg + /tmp overlay ------------------------------------------------------
 
 interface OverlayNode {
-  kind: 'file' | 'dir' | 'symlink'
-  ino: number
-  mode: number
+  readonly kind: 'file' | 'dir' | 'symlink'
+  readonly ino: number
+  readonly mode: number
   /** A file's content: the descriptor's that wrote it last, which writes on in it. */
-  file?: PagedFile
-  target?: string
-  updatedAtMs: number
+  readonly file?: PagedFile
+  readonly target?: string
+  /** Its mode was never set: a linked program there is executable (`modeOf`). */
+  readonly unset?: boolean
+  readonly updatedAtMs: number
+  /** When it was changed, on the run's own clock (`posix-processes-v1`): nanoseconds. */
+  readonly mtimeNs?: bigint
   /** The run's phase that wrote it on the drive (`DemandVfs.rename`): only the current phase's nodes are staged with it. */
-  phase?: number
+  readonly phase?: number
 }
+
+/**
+ * A file's mode. WASI has no mode for a file it creates, so a linker cannot mark its output
+ * executable: under `posix-processes-v1` a linked program is, until a `chmod` says otherwise.
+ */
+const modeOf = (node: OverlayNode): number => node.unset === true && node.file !== undefined && isProgramModule(node.file) ? 0o755 : node.mode
+
+/** Links followed for one path, and the longest a link's target may be: Linux's. */
+const MAX_LINKS = 40, MAX_LINK_TARGET = 4095
 
 const normPath = (raw: string): string | null => normalizePosixPath(raw)
 
@@ -931,13 +1152,18 @@ export class DemandVfs {
   readonly #partition: CasPartition | 'any'
   readonly #treeRoot: string | null
   readonly #pkg: PackageMounts
+  readonly #posix: boolean
   readonly #onMissing: (hash: string) => never
   readonly #timeMs: number
   #chronologFs: ChronologFs | null = null
 
-  readonly mntOverlay = new Map<string, OverlayNode>()
-  readonly mntDeleted = new Set<string>()
-  readonly tmpNodes = new Map<string, OverlayNode>()
+  /** What the run changed, which a mark takes back (`mark`). */
+  readonly #journal = new Journal(bytes => { this.#held?.note(bytes) })
+  /** Set under `posix-processes-v1`: what the run may hold. */
+  #held: HeldMemory | null = null
+  readonly mntOverlay = new UndoMap<OverlayNode>(this.#journal)
+  readonly mntDeleted = new UndoSet(this.#journal)
+  readonly tmpNodes = new UndoMap<OverlayNode>(this.#journal)
   readonly readEntries = new Map<string, string | null>()
   readonly readDirs = new Map<string, string>()
   readonly #committed = new Map<string, VfsEntry | null>()
@@ -949,15 +1175,25 @@ export class DemandVfs {
   // what a later delete stages.
   readonly #moves: DriveMove[] = []
   #phase = 0
+  /** Changes the run made to files (`posix-processes-v1`): each takes a nanosecond of its clock. */
+  #ticks = 0n
+  /** Drive files the run read. */
+  readonly #read = new UndoSet(this.#journal)
+  /**
+   * The times the drive keeps for this run's files beside the operation's own (`utimes`): those a
+   * program set, and those of files changed after the run read them. What the run built from the
+   * file it read stays older than the change, for `make` in a later run.
+   */
+  readonly #times = new UndoMap<bigint>(this.#journal)
   /** The current phase's deletes: those of `mntDeleted` the phase made. */
-  readonly #phaseDeleted = new Set<string>()
+  readonly #phaseDeleted = new UndoSet(this.#journal)
   readonly #sealed: DriveCommand[] = []
   readonly #sealedBlobs: StagedContent[] = []
   /** The same phases with every file by reference. */
   readonly #sealedByReference: DriveCommand[] = []
   readonly #sealedByReferenceBlobs: StagedContent[] = []
-  readonly #sealedPresent = new Set<string>()
-  readonly #sealedGone = new Set<string>()
+  readonly #sealedPresent = new UndoSet(this.#journal)
+  readonly #sealedGone = new UndoSet(this.#journal)
 
   constructor(options: {
     readonly cas: ContentAddressedStore
@@ -965,9 +1201,12 @@ export class DemandVfs {
     readonly treeRoot: string | null
     readonly packages: Readonly<Record<string, string>>
     readonly pathInodes: boolean
+    /** The run has the `posix-processes-v1` profile: `/bin` holds its commands, and files have modes. */
+    readonly posix?: boolean
     readonly timeMs: number
     readonly onMissing: (hash: string) => never
   }) {
+    this.#posix = options.posix === true
     this.#cas = options.cas
     this.#partition = options.partition
     this.#treeRoot = options.treeRoot
@@ -975,7 +1214,8 @@ export class DemandVfs {
     this.#timeMs = options.timeMs
     this.#onMissing = options.onMissing
     this.#store = { cas: options.cas, partition: options.partition, onMissingCas: options.onMissing }
-    this.tmpNodes.set('/', { kind: 'dir', ino: 2, mode: 0o777, updatedAtMs: options.timeMs })
+    this.tmpNodes.set('/tmp', { kind: 'dir', ino: 2, mode: 0o777, updatedAtMs: options.timeMs })
+    if (this.#posix) this.tmpNodes.set('/nix', { kind: 'dir', ino: 23, mode: 0o755, updatedAtMs: options.timeMs })
   }
 
   #prollyGet(vfsPath: string): VfsEntry | null {
@@ -1002,7 +1242,9 @@ export class DemandVfs {
     const at = committedPathOf(this.#moves, vfsPath)
     if (at === null) return null
     const read = (): VfsEntry | null => this.#prollyGet(at)
-    return this.readEntries.has(at) ? read() : recordedRead(read, vfsEntryDigest, digest => { this.readEntries.set(at, digest) })
+    if (this.readEntries.has(at)) return read()
+    this.#held?.note(ENTRY_BYTES + 2 * at.length)
+    return recordedRead(read, vfsEntryDigest, digest => { this.readEntries.set(at, digest) })
   }
 
   /** Whether the drive holds `sub` as the current phase begins: the committed tree, moved, and what sealed phases put there or took away. */
@@ -1015,6 +1257,12 @@ export class DemandVfs {
     return PagedFile.over(content, this.#store)
   }
 
+  /** Whether the run itself wrote what is at `rawPath`. */
+  wrote(rawPath: string): boolean {
+    const path = this.#split(rawPath)
+    return path?.ns === 'tmp' || path?.ns === 'mnt' && this.mntOverlay.has(path.sub)
+  }
+
   /** The file at `rawPath` as it is now, whatever is written there later: empty where there is none. */
   open(rawPath: string): PagedFile {
     const path = this.#split(rawPath)
@@ -1025,11 +1273,88 @@ export class DemandVfs {
     else if (path?.ns === 'pkg') {
       const node = this.#pkg.stat(path.sub)
       if (node?.kind === 'file') content = node.reader
-    } else if (path?.ns === 'chronolog') {
+    } else if (path?.ns === 'bin') content = this.#pkg.command(path.sub.slice(1))?.reader
+    else if (path?.ns === 'chronolog') {
       const node = this.#chronologFs?.stat(path.sub)
       if (node) content = chronologFileContent(node)
     }
     return this.file(content ?? new Uint8Array(0))
+  }
+
+  /** The run's clock in nanoseconds: the operation's time, moved on by each change to a file. */
+  nowNs(): bigint {
+    return BigInt(this.#timeMs) * 1_000_000n + this.#ticks
+  }
+
+  #touched(ns: 'tmp' | 'mnt', sub: string): { readonly mtimeNs?: bigint } {
+    if (!this.#posix) return {}
+    this.#ticks++
+    const mtimeNs = this.nowNs()
+    if (ns === 'mnt') {
+      if (this.#read.has(sub)) this.#times.set(sub, mtimeNs)
+      else this.#times.delete(sub)
+    }
+    return { mtimeNs }
+  }
+
+  /** A program opened the file to read it. */
+  noteRead(rawPath: string): void {
+    const s = this.#posix ? this.#split(rawPath) : null
+    if (s?.ns === 'mnt') this.#read.add(s.sub)
+  }
+
+  /** Set a file's or directory's modification time; without one, to now. */
+  setTime(rawPath: string, mtimeNs?: bigint): number {
+    const s = this.#split(rawPath)
+    if (s === null) return ERRNO_INVAL
+    if (this.stat(rawPath) === null) return ERRNO_NOENT
+    if ((s.ns !== 'tmp' && s.ns !== 'mnt') || this.#isPlace(s.ns, s.sub)) return ERRNO_ROFS
+    if (mtimeNs === undefined) this.#ticks++
+    const time = mtimeNs ?? this.nowNs()
+    const node = (s.ns === 'tmp' ? this.tmpNodes : this.mntOverlay).get(s.sub)
+    if (node !== undefined) (s.ns === 'tmp' ? this.tmpNodes : this.mntOverlay).set(s.sub, { ...node, mtimeNs: time })
+    if (s.ns === 'mnt') this.#times.set(s.sub, time)
+    return ERRNO_SUCCESS
+  }
+
+  /** Remember the run's changes so far. */
+  mark(): Mark {
+    const lists: unknown[][] = [this.#moves, this.#sealed, this.#sealedBlobs, this.#sealedByReference, this.#sealedByReferenceBlobs]
+    const lengths = lists.map(list => list.length), phase = this.#phase
+    const changes = this.#journal.mark(), chronolog = this.#chronologFs?.mark()
+    return {
+      undo: () => {
+        changes.undo()
+        lists.forEach((list, i) => { list.length = lengths[i]! })
+        this.#phase = phase
+        chronolog?.undo()
+      },
+      keep: () => {
+        changes.keep()
+        chronolog?.keep()
+      },
+    }
+  }
+
+  /** Refuse what would take the run past what it may hold, from now on. */
+  hold(held: HeldMemory): void { this.#held = held }
+
+  /** Whether `bytes` more fit (always, without `hold`). */
+  room(bytes: number): boolean { return this.#held === null || this.#held.take(bytes) }
+
+  /** What the run's files, its changes to the drive and what it looked up there keep. */
+  walkHeld(visit: HeldVisitor): void {
+    for (const nodes of [this.tmpNodes, this.mntOverlay]) for (const [path, node] of nodes) {
+      visit.bytes(NODE_BYTES + 2 * (path.length + (node.target?.length ?? 0)))
+      node.file?.walk(visit)
+    }
+    for (const paths of [this.mntDeleted, this.#read, this.#phaseDeleted, this.#sealedPresent, this.#sealedGone, this.#times.keys(), this.readEntries.keys(), this.readDirs.keys()]) {
+      for (const path of paths) visit.bytes(ENTRY_BYTES + 2 * path.length)
+    }
+    for (const blobs of [this.#sealedBlobs, this.#sealedByReferenceBlobs]) for (const blob of blobs) walkStaged(blob, visit)
+    for (const commands of [this.#sealed, this.#sealedByReference]) for (const command of commands) visit.bytes(ENTRY_BYTES + 2 * JSON.stringify(command).length)
+    this.#journal.walk(visit, before => { if (typeof before === 'object') (before as OverlayNode).file?.walk(visit) })
+    this.#chronologFs?.walkHeld(visit)
   }
 
   setChronologFs(fs: ChronologFs | null): void {
@@ -1044,7 +1369,17 @@ export class DemandVfs {
     await this.#chronologFs?.flushWrites(blobs)
   }
 
-  #split(rawPath: string): { readonly ns: 'root' | 'mnt' | 'pkg' | 'tmp' | 'dev' | 'chronolog'; readonly sub: string } | null {
+  /** The path to what the run writes at `sub`: the drive's are kept without `/mnt`. */
+  #full(ns: 'tmp' | 'mnt', sub: string): string {
+    return ns === 'tmp' ? sub : sub === '/' ? '/mnt' : `/mnt${sub}`
+  }
+
+  /** Whether it is a place itself: `/tmp`, `/nix` or `/mnt`. */
+  #isPlace(ns: 'tmp' | 'mnt', sub: string): boolean {
+    return ns === 'tmp' ? parentOf(sub) === '/' : sub === '/'
+  }
+
+  #split(rawPath: string): { readonly ns: 'root' | 'mnt' | 'pkg' | 'bin' | 'usr' | 'tmp' | 'dev' | 'chronolog'; readonly sub: string } | null {
     const p = normPath(rawPath)
     if (p === null) return null
     if (p === '/') return { ns: 'root', sub: '/' }
@@ -1052,10 +1387,16 @@ export class DemandVfs {
     if (p.startsWith('/mnt/')) return { ns: 'mnt', sub: p.slice(4) }
     if (p === '/pkg') return { ns: 'pkg', sub: '/' }
     if (p.startsWith('/pkg/')) return { ns: 'pkg', sub: p.slice(4) }
+    if (this.#posix) {
+      if (p === '/usr') return { ns: 'usr', sub: '/' }
+      const bin = p.startsWith('/usr/') ? p.slice(4) : p
+      if (bin === '/bin') return { ns: 'bin', sub: '/' }
+      if (bin.startsWith('/bin/')) return { ns: 'bin', sub: bin.slice(4) }
+    }
     if (p === '/dev') return { ns: 'dev', sub: '/' }
     if (p.startsWith('/dev/')) return { ns: 'dev', sub: p.slice(4) }
-    if (p === '/tmp') return { ns: 'tmp', sub: '/' }
-    if (p.startsWith('/tmp/')) return { ns: 'tmp', sub: p.slice(4) }
+    if (p === '/tmp' || p.startsWith('/tmp/')) return { ns: 'tmp', sub: p }
+    if (this.#posix && (p === '/nix' || p.startsWith('/nix/'))) return { ns: 'tmp', sub: p }
     if (this.#chronologFs !== null && ChronologFs.split(p) !== null) return { ns: 'chronolog', sub: p }
     return null
   }
@@ -1068,7 +1409,7 @@ export class DemandVfs {
     return false
   }
 
-  stat(rawPath: string): { readonly kind: 'file' | 'dir' | 'symlink' | 'device'; readonly ino: number; readonly size: number; readonly mode: number; readonly updatedAtMs: number; readonly target?: string; readonly readOnly: boolean } | null {
+  stat(rawPath: string): { readonly kind: 'file' | 'dir' | 'symlink' | 'device'; readonly ino: number; readonly size: number; readonly mode: number; readonly updatedAtMs: number; readonly mtimeNs?: bigint; readonly target?: string; readonly readOnly: boolean } | null {
     const s = this.#split(rawPath)
     if (s === null) return null
     if (s.ns === 'chronolog') return this.#chronologFs?.stat(s.sub) ?? null
@@ -1081,7 +1422,13 @@ export class DemandVfs {
     if (s.ns === 'tmp') {
       const n = this.tmpNodes.get(s.sub)
       if (n === undefined) return null
-      return { kind: n.kind, ino: n.ino, size: n.file?.byteLength ?? 0, mode: n.mode, updatedAtMs: n.updatedAtMs, ...(n.target !== undefined ? { target: n.target } : {}), readOnly: false }
+      return { kind: n.kind, ino: n.ino, size: n.file?.byteLength ?? 0, mode: modeOf(n), updatedAtMs: n.updatedAtMs, ...(n.mtimeNs !== undefined ? { mtimeNs: n.mtimeNs } : {}), ...(n.target !== undefined ? { target: n.target } : {}), readOnly: false }
+    }
+    if (s.ns === 'usr') return { kind: 'dir', ino: 21, size: 0, mode: 0o555, updatedAtMs: 0, readOnly: true }
+    if (s.ns === 'bin') {
+      if (s.sub === '/') return { kind: 'dir', ino: 22, size: 0, mode: 0o555, updatedAtMs: 0, readOnly: true }
+      const command = this.#pkg.command(s.sub.slice(1))
+      return command === null ? null : { kind: 'file', ino: command.ino, size: command.reader.byteLength, mode: 0o555, updatedAtMs: 0, readOnly: true }
     }
     if (s.ns === 'pkg') {
       const node = this.#pkg.stat(s.sub)
@@ -1092,11 +1439,12 @@ export class DemandVfs {
     }
     // /mnt
     const o = this.mntOverlay.get(s.sub)
-    if (o !== undefined) return { kind: o.kind, ino: o.ino, size: o.file?.byteLength ?? 0, mode: o.mode, updatedAtMs: o.updatedAtMs, ...(o.target !== undefined ? { target: o.target } : {}), readOnly: false }
+    if (o !== undefined) return { kind: o.kind, ino: o.ino, size: o.file?.byteLength ?? 0, mode: modeOf(o), updatedAtMs: o.updatedAtMs, ...(o.mtimeNs !== undefined ? { mtimeNs: o.mtimeNs } : {}), ...(o.target !== undefined ? { target: o.target } : {}), readOnly: false }
     if (this.#mntDeletedAnc(s.sub)) return null
     const e = this.#recordMntRead(s.sub)
     if (e === null) return null
-    return { kind: e.kind, ino: e.ino ?? 10, size: e.size ?? 0, mode: e.mode ?? (e.kind === 'dir' ? 0o755 : 0o644), updatedAtMs: e.updatedAtMs ?? 0, ...(e.target !== undefined ? { target: e.target } : {}), readOnly: false }
+    const mtimeNs = this.#times.get(s.sub) ?? entryTime(e)
+    return { kind: e.kind, ...(mtimeNs !== undefined ? { mtimeNs } : {}), ino: e.ino ?? 10, size: e.size ?? 0, mode: e.mode ?? (e.kind === 'dir' ? 0o755 : 0o644), updatedAtMs: e.updatedAtMs ?? 0, ...(e.target !== undefined ? { target: e.target } : {}), readOnly: false }
   }
 
   readdir(rawPath: string): { readonly name: string; readonly kind: 'file' | 'dir' | 'symlink' | 'device'; readonly ino: number }[] | null {
@@ -1105,10 +1453,13 @@ export class DemandVfs {
     if (s.ns === 'chronolog') return this.#chronologFs?.readdir(s.sub) ?? null
     if (s.ns === 'root') {
       const base: { readonly name: string; readonly kind: 'file' | 'dir' | 'symlink' | 'device'; readonly ino: number }[] = [
+        ...(this.#posix ? [{ name: 'bin', kind: 'dir' as const, ino: 22 }] : []),
         { name: 'dev', kind: 'dir', ino: 20 },
         { name: 'mnt', kind: 'dir', ino: 1 },
+        ...(this.#posix ? [{ name: 'nix', kind: 'dir' as const, ino: 23 }] : []),
         { name: 'pkg', kind: 'dir', ino: 3 },
         { name: 'tmp', kind: 'dir', ino: 2 },
+        ...(this.#posix ? [{ name: 'usr', kind: 'dir' as const, ino: 21 }] : []),
       ]
       if (this.#chronologFs !== null) {
         return [...base, ...this.#chronologFs.rootEntries()].sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0))
@@ -1121,7 +1472,7 @@ export class DemandVfs {
     if (s.ns === 'tmp') {
       const dir = this.tmpNodes.get(s.sub)
       if (dir === undefined || dir.kind !== 'dir') return null
-      const prefix = s.sub === '/' ? '/' : `${s.sub}/`
+      const prefix = `${s.sub}/`
       const out: { name: string; kind: 'file' | 'dir' | 'symlink'; ino: number }[] = []
       for (const [p, n] of this.tmpNodes.entries()) {
         if (p !== s.sub && p.startsWith(prefix) && !p.slice(prefix.length).includes('/')) {
@@ -1131,6 +1482,8 @@ export class DemandVfs {
       return out.sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0))
     }
     if (s.ns === 'pkg') return this.#pkg.readdir(s.sub)
+    if (s.ns === 'usr') return [{ name: 'bin', kind: 'dir', ino: 22 }]
+    if (s.ns === 'bin') return s.sub === '/' ? (this.#pkg.readdir('/') ?? []).map(entry => ({ ...entry, kind: 'file' as const })) : null
     // /mnt
     const st = this.stat(rawPath)
     if (st === null || st.kind !== 'dir') return null
@@ -1157,20 +1510,21 @@ export class DemandVfs {
   }
 
   /** Put `file` at `rawPath`. A descriptor owns its file's content, which `open` copies: the tree takes it as it is. */
-  writeFile(rawPath: string, file: PagedFile, mode = 0o644): number {
+  writeFile(rawPath: string, file: PagedFile, setMode?: number): number {
+    const mode = setMode ?? 0o644
     const s = this.#split(rawPath)
     if (s === null) return ERRNO_INVAL
-    if (s.ns === 'chronolog') return this.#chronologFs?.writeFile(s.sub, file.bytes(), mode) ?? ERRNO_ROFS
+    if (s.ns === 'chronolog') return !this.room(NODE_BYTES + file.byteLength) ? ERRNO_NOSPC : this.#chronologFs?.writeFile(s.sub, file.bytes(), mode) ?? ERRNO_ROFS
     if (s.ns !== 'tmp' && s.ns !== 'mnt') return ERRNO_ROFS
-    const parent = parentOf(s.sub)
-    const parentFull = `/${s.ns}${parent === '/' ? '' : parent}`
-    const pst = this.stat(parentFull)
+    const pst = this.stat(this.#full(s.ns, parentOf(s.sub)))
     if (pst === null) return ERRNO_NOENT
     if (pst.kind !== 'dir') return ERRNO_NOTDIR
     const cur = this.stat(rawPath)
     if (cur !== null && cur.kind === 'dir') return ERRNO_ISDIR
+    if (!this.room(cur === null ? NODE_BYTES + 2 * s.sub.length : 0)) return ERRNO_NOSPC
     const map = s.ns === 'tmp' ? this.tmpNodes : this.mntOverlay
-    map.set(s.sub, { kind: 'file', ino: cur?.ino ?? this.#nextIno++, mode: cur?.mode ?? mode, file, updatedAtMs: this.#timeMs, ...(s.ns === 'mnt' ? { phase: this.#phase } : {}) })
+    const unset = this.#posix && (cur === null ? setMode === undefined : map.get(s.sub)?.unset === true)
+    map.set(s.sub, { kind: 'file', ino: cur?.ino ?? this.#nextIno++, mode: unset ? mode : cur?.mode ?? mode, ...(unset ? { unset } : {}), file, updatedAtMs: this.#timeMs, ...this.#touched(s.ns, s.sub), ...(s.ns === 'mnt' ? { phase: this.#phase } : {}) })
     if (s.ns === 'mnt') {
       this.mntDeleted.delete(s.sub)
       this.#phaseDeleted.delete(s.sub)
@@ -1187,14 +1541,13 @@ export class DemandVfs {
     if (s === null) return ERRNO_INVAL
     if (s.ns === 'chronolog') return this.#chronologFs?.mkdir(s.sub) ?? ERRNO_ROFS
     if (s.ns !== 'tmp' && s.ns !== 'mnt') return ERRNO_ROFS
-    if (s.sub === '/') return ERRNO_EXIST
     if (this.stat(rawPath) !== null) return ERRNO_EXIST
-    const parent = parentOf(s.sub)
-    const pst = this.stat(`/${s.ns}${parent === '/' ? '' : parent}`)
+    const pst = this.stat(this.#full(s.ns, parentOf(s.sub)))
     if (pst === null) return ERRNO_NOENT
     if (pst.kind !== 'dir') return ERRNO_NOTDIR
+    if (!this.room(NODE_BYTES + 2 * s.sub.length)) return ERRNO_NOSPC
     const map = s.ns === 'tmp' ? this.tmpNodes : this.mntOverlay
-    map.set(s.sub, { kind: 'dir', ino: this.#nextIno++, mode, updatedAtMs: this.#timeMs, ...(s.ns === 'mnt' ? { phase: this.#phase } : {}) })
+    map.set(s.sub, { kind: 'dir', ino: this.#nextIno++, mode, updatedAtMs: this.#timeMs, ...this.#touched(s.ns, s.sub), ...(s.ns === 'mnt' ? { phase: this.#phase } : {}) })
     if (s.ns === 'mnt') {
       this.mntDeleted.delete(s.sub)
       this.#phaseDeleted.delete(s.sub)
@@ -1202,12 +1555,53 @@ export class DemandVfs {
     return ERRNO_SUCCESS
   }
 
+  /** Make a symbolic link in `/tmp`, `/nix` or on the drive (`posix-processes-v1`). */
+  symlink(target: string, rawPath: string): number {
+    const s = this.#split(rawPath)
+    if (s === null) return ERRNO_INVAL
+    if (s.ns !== 'tmp' && s.ns !== 'mnt') return ERRNO_ROFS
+    if (this.stat(rawPath) !== null) return ERRNO_EXIST
+    const pst = this.stat(this.#full(s.ns, parentOf(s.sub)))
+    if (pst === null) return ERRNO_NOENT
+    if (pst.kind !== 'dir') return ERRNO_NOTDIR
+    if (!this.room(NODE_BYTES + 2 * (s.sub.length + target.length))) return ERRNO_NOSPC
+    const map = s.ns === 'tmp' ? this.tmpNodes : this.mntOverlay
+    map.set(s.sub, { kind: 'symlink', ino: this.#nextIno++, mode: 0o777, target, updatedAtMs: this.#timeMs, ...this.#touched(s.ns, s.sub), ...(s.ns === 'mnt' ? { phase: this.#phase } : {}) })
+    if (s.ns === 'mnt') this.mntDeleted.delete(s.sub)
+    return ERRNO_SUCCESS
+  }
+
+  /**
+   * Where `path` leads through symbolic links (`posix-processes-v1`), the last name's own only with
+   * `follow`. An entry that is there has no link above it, so only a missing one has its folders
+   * looked at. A number is the errno: a link that leads in a circle.
+   */
+  resolve(path: string, follow: boolean): string | number {
+    if (!this.#posix) return path
+    let at = path
+    for (let links = 0; links <= MAX_LINKS; links++) {
+      let link = at
+      let st = this.stat(link)
+      if (st !== null && (st.kind !== 'symlink' || !follow)) return at
+      while (st === null && link !== '/') {
+        link = parentOf(link)
+        st = this.stat(link)
+      }
+      if (st?.kind !== 'symlink') return at
+      const target = st.target ?? ''
+      const next = normPath(`${target.startsWith('/') ? '' : parentOf(link)}/${target}${at.slice(link.length)}`)
+      if (next === null) return ERRNO_NOENT
+      at = next
+    }
+    return ERRNO_LOOP
+  }
+
   unlink(rawPath: string, requireDir: boolean): number {
     const s = this.#split(rawPath)
     if (s === null) return ERRNO_INVAL
     if (s.ns === 'chronolog') return requireDir ? (this.#chronologFs?.rmdir(s.sub) ?? ERRNO_ROFS) : (this.#chronologFs?.unlink(s.sub) ?? ERRNO_ROFS)
     if (s.ns !== 'tmp' && s.ns !== 'mnt') return ERRNO_ROFS
-    if (s.sub === '/') return ERRNO_ACCES
+    if (this.#isPlace(s.ns, s.sub)) return ERRNO_ACCES
     const cur = this.stat(rawPath)
     if (cur === null) return ERRNO_NOENT
     if (requireDir && cur.kind !== 'dir') return ERRNO_NOTDIR
@@ -1222,6 +1616,7 @@ export class DemandVfs {
       this.mntOverlay.delete(s.sub)
       this.mntDeleted.add(s.sub)
       this.#phaseDeleted.add(s.sub)
+      this.#times.delete(s.sub)
     }
     return ERRNO_SUCCESS
   }
@@ -1239,10 +1634,9 @@ export class DemandVfs {
     const to = this.#split(toRaw)
     if (from === null || to === null) return ERRNO_INVAL
     if (from.ns === 'chronolog' && to.ns === 'chronolog') return this.#chronologFs?.rename(from.sub, to.sub) ?? ERRNO_ROFS
-    const writable = (ns: string) => ns === 'tmp' || ns === 'mnt'
-    if (from.ns !== to.ns) return writable(from.ns) && writable(to.ns) ? ERRNO_XDEV : ERRNO_ROFS
-    if (!writable(from.ns)) return ERRNO_ROFS
-    if (from.sub === '/' || to.sub === '/') return ERRNO_ACCES
+    if ((from.ns !== 'tmp' && from.ns !== 'mnt') || (to.ns !== 'tmp' && to.ns !== 'mnt')) return ERRNO_ROFS
+    if (from.ns !== to.ns) return ERRNO_XDEV
+    if (this.#isPlace(from.ns, from.sub) || this.#isPlace(to.ns, to.sub)) return ERRNO_ACCES
     const st = this.stat(fromRaw)
     if (st === null) return ERRNO_NOENT
     if (from.sub === to.sub) return ERRNO_SUCCESS
@@ -1252,20 +1646,24 @@ export class DemandVfs {
       if (dst !== null && dst.kind !== 'dir') return ERRNO_NOTDIR
       if (to.sub.startsWith(from.sub + '/')) return ERRNO_INVAL
       if (dst !== null && (this.readdir(toRaw)?.length ?? 0) > 0) return ERRNO_NOTEMPTY
-    } else if (st.kind !== 'file') {
+    } else if (st.kind !== 'file' && !(this.#posix && st.kind === 'symlink')) {
       return ERRNO_NOSYS
     } else if (dst?.kind === 'dir') {
       return ERRNO_ISDIR
     }
     if (dst === null) {
-      const parent = parentOf(to.sub)
-      const pst = this.stat(`/${to.ns}${parent === '/' ? '' : parent}`)
+      const pst = this.stat(this.#full(to.ns, parentOf(to.sub)))
       if (pst === null) return ERRNO_NOENT
       if (pst.kind !== 'dir') return ERRNO_NOTDIR
     }
     if (st.kind === 'dir' && from.ns === 'tmp') {
       moveKeys(this.tmpNodes, from.sub, to.sub)
       return ERRNO_SUCCESS
+    }
+    if (st.kind === 'symlink') {
+      if (dst !== null) this.unlink(toRaw, false)
+      const rc = this.symlink(st.target ?? '', toRaw)
+      return rc === ERRNO_SUCCESS ? this.unlink(fromRaw, false) : rc
     }
     const node = from.ns === 'mnt' ? this.mntOverlay.get(from.sub) : undefined
     const phaseOwns = node?.phase === this.#phase || this.#phaseDeleted.has(from.sub)
@@ -1275,19 +1673,54 @@ export class DemandVfs {
       this.#sealed.push(move)
       this.#sealedByReference.push(move)
       this.#moves.push({ from: from.sub, to: to.sub })
-      for (const keys of [this.mntOverlay, this.mntDeleted, this.#sealedPresent, this.#sealedGone] as (Map<string, unknown> | Set<string>)[]) moveKeys(keys, from.sub, to.sub)
+      for (const keys of [this.mntOverlay, this.mntDeleted, this.#sealedPresent, this.#sealedGone, this.#times] as (Map<string, unknown> | Set<string>)[]) moveKeys(keys, from.sub, to.sub)
+      if (this.#posix) this.#times.set(to.sub, st.mtimeNs ?? BigInt(st.updatedAtMs) * 1_000_000n)
       return ERRNO_SUCCESS
     }
     const rc = this.writeFile(toRaw, this.open(fromRaw), st.mode)
     if (rc !== ERRNO_SUCCESS) return rc
+    if (this.#posix) {
+      this.chmod(toRaw, st.mode)
+      const kept = to.ns === 'mnt' && (this.#times.has(to.sub) || this.#times.has(from.sub))
+      if (st.mtimeNs !== undefined) this.setTime(toRaw, st.mtimeNs)
+      if (to.ns === 'mnt' && !kept) this.#times.delete(to.sub)
+    }
     return this.unlink(fromRaw, false)
+  }
+
+  /**
+   * Set the permission bits of a file or directory (`posix-processes-v1`). A file the run did not
+   * write is staged as the content it has, with the new mode. A directory the drive held before the
+   * run keeps its mode: another one is ENOSYS.
+   */
+  chmod(rawPath: string, mode: number): number {
+    const s = this.#split(rawPath)
+    if (s === null) return ERRNO_INVAL
+    const st = this.stat(rawPath)
+    if (st === null) return ERRNO_NOENT
+    if (s.ns !== 'tmp' && s.ns !== 'mnt') return ERRNO_ROFS
+    const map = s.ns === 'tmp' ? this.tmpNodes : this.mntOverlay
+    let node = map.get(s.sub)
+    if (node === undefined) {
+      if (st.mode === mode) return ERRNO_SUCCESS
+      if (st.kind !== 'file') return ERRNO_NOSYS
+      const rc = this.writeFile(rawPath, this.open(rawPath))
+      if (rc !== ERRNO_SUCCESS) return rc
+      this.setTime(rawPath, st.mtimeNs ?? BigInt(st.updatedAtMs) * 1_000_000n)
+      node = map.get(s.sub)!
+    }
+    const { unset: _, ...rest } = node
+    map.set(s.sub, { ...rest, mode, ...(s.ns === 'mnt' ? { phase: this.#phase } : {}) })
+    return ERRNO_SUCCESS
   }
 
   /** The commands for what the run did on the drive in its current phase; `blobs` receives the files recorded by reference. */
   #phaseCommands(blobs: StagedContent[], byReference = false): DriveCommand[] {
     const cmds: DriveCommand[] = []
     for (const p of [...this.#phaseDeleted].sort((a, b) => b.length - a.length || (a < b ? -1 : 1))) {
-      if (this.mntOverlay.has(p)) continue
+      // What replaces it is written over it; a link is not written over a directory
+      const written = this.mntOverlay.get(p)
+      if (written !== undefined && written.kind !== 'symlink') continue
       // Whether the run deletes a path depends on the drive: a committed lookup is recorded.
       if (!this.#atPhaseStart(p)) continue
       cmds.push({ command: 'delete', arguments: { path: p } })
@@ -1301,7 +1734,7 @@ export class DemandVfs {
       cmds.push({ command: 'symlink', arguments: { path: p, target: e.target ?? '' } })
     }
     // Files inline while they fit, the rest by reference, many as one writeTree (stageDriveFiles).
-    const files = entries.filter(([, n]) => n.kind === 'file').sort(byPath).map(([p, e]) => [p, e.file!, e.mode] as const)
+    const files = entries.filter(([, n]) => n.kind === 'file').sort(byPath).map(([p, e]) => [p, e.file!, modeOf(e)] as const)
     const { trees, writes } = stageDriveFiles(files, undefined, blobs, byReference ? 0 : undefined)
     // A writeTree makes the directories above its files: a mkdir of one of them, of its mode, is not staged.
     const made = driveTreeDirs(trees)
@@ -1333,10 +1766,16 @@ export class DemandVfs {
   stagedVfsCommands(blobs: StagedContent[], byReference = false): readonly DriveCommand[] {
     if (byReference) {
       pushAll(blobs, this.#sealedByReferenceBlobs)
-      return [...this.#sealedByReference, ...this.#phaseCommands(blobs, true)]
+      return [...this.#sealedByReference, ...this.#phaseCommands(blobs, true), ...this.#timeCommands()]
     }
     pushAll(blobs, this.#sealedBlobs)
-    return [...this.#sealed, ...this.#phaseCommands(blobs)]
+    return [...this.#sealed, ...this.#phaseCommands(blobs), ...this.#timeCommands()]
+  }
+
+  #timeCommands(): DriveCommand[] {
+    if (this.#times.size === 0) return []
+    const times = Object.fromEntries([...this.#times].sort(([a], [b]) => (a < b ? -1 : 1)).map(([path, time]) => [path, String(time)]))
+    return [{ command: 'utimes', arguments: { times } }]
   }
 
   /** Snapshot read sets (excluding paths created/modified purely inside overlay before any prior read). */
@@ -1361,21 +1800,21 @@ export function fitsWasiProcV3Output(output: JsonValue): boolean {
 
 /**
  * Whether a run's output is what this runtime records for it: within the output limits, and every
- * file write inline under `WASI_PROC_V3_INLINE_WRITE_BYTES` (a `posix/v1` proof records writes
+ * file write inline under `WASI_PROC_V3_INLINE_WRITE_BYTES` and `DRIVE_INLINE_WRITE_FILES` (a `posix/v1` proof records writes
  * inline, so only such a proven output equals the executed one).
  */
 export function isInlineWasiProcV3Output(output: JsonValue): boolean {
   if (!fitsWasiProcV3Output(output)) return false
   if (isRecord(output) && (output.stdoutRef !== undefined || output.stderrRef !== undefined)) return false
   if (!isRecord(output) || !Array.isArray(output.commands)) return true
-  let inline = 0
+  let inline = 0, files = 0
   for (const c of output.commands) {
     if (!isRecord(c) || !isRecord(c.arguments)) continue
     if (c.command === 'writeTree') return false
     if (c.command !== 'writeFile') continue
     if (typeof c.arguments.base64 !== 'string') return false
     inline += base64ToBytes(c.arguments.base64).byteLength
-    if (inline > WASI_PROC_V3_INLINE_WRITE_BYTES) return false
+    if (inline > WASI_PROC_V3_INLINE_WRITE_BYTES || ++files > DRIVE_INLINE_WRITE_FILES) return false
   }
   return true
 }
@@ -1535,9 +1974,14 @@ class ProgramFuelLimitError extends Error {
 interface FuelBudget {
   readonly floor: number
   readonly own: boolean
+  /**
+   * What the processes that share it have in common: whether the one it was set for has ended. A child
+   * it left stops alone when the budget is out, as there is nobody above it to stop.
+   */
+  readonly shared: { ended: boolean }
 }
 
-const RUN_BUDGET: FuelBudget = { floor: 0, own: false }
+const RUN_BUDGET: FuelBudget = { floor: 0, own: false, shared: { ended: false } }
 
 interface OpenFd {
   readonly kind: 'stdin' | 'stdout' | 'stderr' | 'preopen' | 'file' | 'dir' | 'device'
@@ -1647,6 +2091,94 @@ export interface ExecuteWasiProcV3Options {
   readonly fetchNodes?: (hashes: readonly string[]) => Promise<unknown>
 }
 
+/** Remember what a child may change: the drive and `/tmp`, writes staged for topics, its open files, and the output held. */
+function markRun(shared: SharedProcState, files: Iterable<OpenFd>): Mark {
+  const vfs = shared.vfs.mark(), outputs = shared.outputs.length
+  const staged = Object.entries(shared.stagedWrites).map(([topic, commands]) => [topic, commands.length] as const), sizes = shared.stagedSizes.length
+  const open = [...new Set(files)].map(entry => {
+    // A write to a file changes its content in place: `before` is what it was
+    const before = entry.content?.snapshot()
+    return { entry, saved: { ...entry }, before }
+  })
+  shared.openMarks.push(open.flatMap(({ before }) => before ?? []))
+  return {
+    undo() {
+      vfs.undo()
+      shared.openMarks.pop()
+      shared.outputs.length = outputs
+      shared.stagedSizes.length = sizes
+      const lengths = new Map(staged)
+      for (const topic of Object.keys(shared.stagedWrites)) {
+        const length = lengths.get(topic)
+        if (length === undefined) delete shared.stagedWrites[topic]
+        else shared.stagedWrites[topic]!.length = length
+      }
+      for (const { entry, saved, before } of open) {
+        if (before !== undefined) entry.content!.restore(before)
+        for (const key of ['packageDir', 'request'] as const) delete entry[key]
+        Object.assign(entry, saved)
+      }
+    },
+    keep() {
+      vfs.keep()
+      shared.openMarks.pop()
+    },
+  }
+}
+
+/** Stage a write to a topic for the run's outcome. False when the run holds no more (`posix-processes-v1`). */
+function stage(shared: SharedProcState, topic: string, command: string, args: JsonValue): boolean {
+  return stageAll(shared, topic, [{ command, arguments: args }])
+}
+
+/** Stage all of `writes` or none. A program that has `ended` cannot be told, so its writes are taken whatever their size. */
+function stageAll(shared: SharedProcState, topic: string, writes: readonly TopicWrite[], ended = false): boolean {
+  if (shared.held !== undefined) {
+    const sizes = writes.map(write => jsonBytes(write.arguments) + 2 * (write.command.length + topic.length)), size = sizes.reduce((sum, bytes) => sum + bytes, 0)
+    if (ended) shared.held.note(size)
+    else if (!shared.held.take(size)) return false
+    shared.stagedSizes.push(...sizes)
+  }
+  ;(shared.stagedWrites[topic] ??= []).push(...writes)
+  return true
+}
+
+/** What the run holds besides its processes' memories: writes staged, files, pipes, output, and what marks need to undo a child. */
+function walkRun(shared: SharedProcState, visit: HeldVisitor): void {
+  shared.vfs.walkHeld(visit)
+  for (const output of shared.outputs) output.walk(visit)
+  for (const size of shared.stagedSizes) visit.bytes(size)
+  const file = (entry: OpenFd): void => {
+    if (!visit.first(entry)) return
+    if (entry.content !== undefined) entry.content.walk(visit)
+    else if (entry.kind === 'device') visit.bytes(entry.data.byteLength + (entry.request?.byteLength ?? 0))
+  }
+  for (const files of shared.openMarks) for (const before of files) before.walk(visit)
+  shared.chain.at(-1)?.walkHeld(visit, file)
+}
+
+/**
+ * Collect what a child writes to the run's output, to pass on only when it ends: one that waits is
+ * undone (`ChildWaitsError`) and writes it again. Past the capture ceiling only the length counts.
+ */
+function heldOutput(shared: SharedProcState, output: ProcOutput): { readonly output: ProcOutput; readonly pass: () => void } {
+  const held = new CapturedOutput(MAX_STDIO_BYTES)
+  shared.outputs.push(held)
+  return {
+    output: held,
+    pass() {
+      shared.outputs.length = shared.outputs.lastIndexOf(held)
+      for (const stream of ['stdout', 'stderr'] as const) {
+        // Counted whatever the limit: the child's own copy of it is let go
+        shared.held?.note(output.grows(stream, held.bytes(stream).byteLength))
+        output.write(stream, held.bytes(stream), held.length(stream))
+      }
+    },
+  }
+}
+
+type ProcOutput = Pick<CapturedOutput, 'write' | 'grows'>
+
 interface ResolvedProgram {
   readonly mod: CompiledV3Module
   readonly defaults: Readonly<Record<string, string>>
@@ -1662,17 +2194,26 @@ interface ResolvedProgram {
  */
 function childBudget(shared: SharedProcState, parent: FuelBudget, maxFuel: number | undefined): FuelBudget {
   return maxFuel !== undefined && maxFuel < shared.fuel.remaining - parent.floor
-    ? { floor: shared.fuel.remaining - maxFuel, own: true }
-    : { floor: parent.floor, own: false }
+    ? { floor: shared.fuel.remaining - maxFuel, own: true, shared: { ended: false } }
+    : { floor: parent.floor, own: false, shared: parent.shared }
 }
 
 interface SharedProcState {
+  /** What the run may hold, under `posix-processes-v1`. */
+  held?: HeldMemory
+  /** The output captured so far, innermost last. */
+  readonly outputs: CapturedOutput[]
+  readonly compiling: RunPrograms
+  /** The open files each mark remembers. */
+  readonly openMarks: PagedFile[][]
   readonly instantiate: WasiProcV3Instantiate | undefined
   readonly resolveProgram: (ref: string, bin?: string) => ResolvedProgram
   readonly vfs: DemandVfs
   readonly fuel: FuelMeter
   readonly writesAllowed: ReadonlySet<string>
   readonly stagedWrites: Record<string, { command: string; arguments: JsonValue }[]>
+  /** What each write staged takes, in the order they were staged (`posix-processes-v1`). */
+  readonly stagedSizes: number[]
   readonly lookupUser: ReturnType<typeof wasiProcUsers>
   readonly userReads: Map<string, string>
   readonly logReads: { readonly topic: string; readonly query: JsonValue; readonly answer: string }[]
@@ -1704,12 +2245,104 @@ interface SharedProcState {
   readonly zkLoadable: boolean
   /** One-shot builds kept beyond the run, when the caller keeps them. */
   readonly builds: RunBuilds | undefined
+  /** The processes running now, outermost first (`posix-processes-v1`). */
+  readonly chain: WasiExt<OpenFd>[]
 }
 
 /** The first `zk_verify` of a run that may load the verifier: load it and run the attempt again. */
 class ZkVerifierPendingError extends Error {
   constructor() { super('ZK_VERIFIER_PENDING') }
 }
+
+/**
+ * What a forked process starts from: its parent's memory and globals at the call, with the frames
+ * between `_start` and the call saved in that memory by the program's Asyncify build
+ * (docs/WASI_PROCESSES.md, "Fork").
+ */
+interface ForkImage {
+  /** The memory's size, and where its pages that are not zero are (`writtenPages`). */
+  readonly size: number
+  readonly pages: readonly number[]
+  /** The parent's memory, or for a copy that may run after the parent went on those pages alone, in a row. */
+  readonly memory: Uint8Array
+  readonly packed: boolean
+  readonly globals: ReadonlyMap<string, number | bigint>
+  readonly control: number
+  readonly pidOut: number
+  readonly nextFd: number
+  readonly lastOut: Uint8Array
+  readonly mappings: ReturnType<WasiExt<OpenFd>['copyMappings']>
+}
+
+/**
+ * Whether a module runs on this host's own engine whichever is given: the loader needs a dynamic
+ * main's own table and memory, and a fork its instance. Without `posix-processes-v1` no program forks.
+ */
+const ownEngine = (descriptor: WasiProcV3Descriptor, mod: CompiledV3Module): boolean =>
+  mod.dynamic || mod.forks && descriptor.processes === WASI_PROC_V3_PROCESSES_V1
+
+/** The Asyncify functions a program that forks exports. */
+interface ForkExports {
+  readonly asyncify_start_unwind: (control: number) => void
+  readonly asyncify_stop_unwind: () => void
+  readonly asyncify_start_rewind: (control: number) => void
+  readonly asyncify_stop_rewind: () => void
+}
+const FORK_EXPORTS = ['asyncify_start_unwind', 'asyncify_stop_unwind', 'asyncify_start_rewind', 'asyncify_stop_rewind'] as const
+const isForkBuild = (exports: Readonly<Record<string, unknown>>): boolean => FORK_EXPORTS.every(name => typeof exports[name] === 'function')
+
+/**
+ * `next(at, end)`: the first 64-byte block at or after `at` of an imported memory with a byte that is
+ * not zero, or `end`. JavaScript takes several times as long to find that out.
+ * (module (import "m" "memory" (memory 0))
+ *   (func (export "next") (param $at i32) (param $end i32) (result i32)
+ *     (loop $l (result i32)
+ *       (if (i32.ge_u (local.get $at) (local.get $end)) (then (return (local.get $end))))
+ *       (if (i64.ne (the i64.or of the eight i64.load at $at) (i64.const 0)) (then (return (local.get $at))))
+ *       (local.set $at (i32.add (local.get $at) (i32.const 64)))
+ *       (br $l))))
+ */
+const SCAN_WASM = 'AGFzbQEAAAABBwFgAn9/AX8CDQEBbQZtZW1vcnkCAAADAgEABwgBBG5leHQAAApUAVIAA38gACABTwRAIAEPCyAAKQMAIAApAwiEIAApAxAgACkDGISEIAApAyAgACkDKIQgACkDMCAAKQM4hISEQgBSBEAgAA8LIABBwABqIQAMAAsL'
+let scanModule: WebAssembly.Module | undefined
+const COPY_PAGE = 4096
+
+/** The offsets of the 4 KiB pages of `memory` that hold anything but zeros. */
+function writtenPages(memory: WebAssembly.Memory, end: number): number[] {
+  scanModule ??= compileWasmSync(base64ToBytes(SCAN_WASM), 'wasi-proc-v3.scan')
+  const next = instantiateWasm(scanModule, { m: { memory } }).exports.next as (at: number, end: number) => number
+  const pages: number[] = []
+  for (let at = next(0, end) >>> 0; at < end; at = next(at, end) >>> 0) {
+    at -= at % COPY_PAGE
+    pages.push(at)
+    at += COPY_PAGE
+    if (at >= end) break
+  }
+  return pages
+}
+
+/**
+ * Give `to`, the memory of an instance of `mod` that has not run, the bytes of a process it is a copy
+ * of. Pages that are zero in both are left alone: most of a process's memory is stack it never
+ * reached, and writing there would make the host find room for all of it at each fork.
+ */
+function copyForked(mod: CompiledV3Module, from: ForkImage, to: WebAssembly.Memory): void {
+  const target = new Uint8Array(to.buffer)
+  mod.imagePages ??= writtenPages(to, target.byteLength)
+  const written = new Set(from.pages)
+  for (const at of mod.imagePages) if (!written.has(at)) target.fill(0, at, at + COPY_PAGE)
+  from.pages.forEach((at, i) => { target.set(from.memory.subarray(from.packed ? i * COPY_PAGE : at, (from.packed ? i * COPY_PAGE : at) + COPY_PAGE), at) })
+}
+
+/** The mutable globals a program exports, the metering's own aside: with its memory, a static program's whole state. */
+function* programGlobals(exports: Readonly<Record<string, unknown>>): Generator<[string, WebAssembly.Global]> {
+  for (const [name, value] of Object.entries(exports)) {
+    if (!(value instanceof WebAssembly.Global) || METERING_GLOBALS.has(name)) continue
+    const now = value.value as number | bigint
+    try { value.value = now } catch { continue } // immutable: the same in every instance
+    yield [name, value]
+  }
+}
+const METERING_GLOBALS: ReadonlySet<string> = new Set([WASM_FUEL_GLOBAL_EXPORT, WASM_DEPTH_GLOBAL_EXPORT, WASM_GROW_REFUSED_GLOBAL_EXPORT])
 
 function deterministicRandomBytes(intentId: string, counter: number, len: number): Uint8Array {
   const out = new Uint8Array(len)
@@ -1776,36 +2409,28 @@ function runSingleWasmInstance(
     readonly cwd: string
     readonly stdin: Uint8Array
     readonly inherited?: ExtDescriptors<OpenFd>
-    readonly output?: (kind: 'stdout' | 'stderr', chunk: Uint8Array) => void
+    readonly output?: ProcOutput
   },
   depth: number,
   budget: FuelBudget,
+  forked?: ForkImage,
 ): { readonly exitCode: number; readonly signal?: number; readonly stdout: Uint8Array; readonly stderr: Uint8Array; readonly overflow: boolean } {
   const { mod } = program
-  const stdoutChunks: Uint8Array[] = []
-  let stdoutTotal = 0
-  const stderrChunks: Uint8Array[] = []
-  let stderrTotal = 0
   let rngCounter = 0
-  let lastOut: Uint8Array = new Uint8Array(0)
+  let lastOut: Uint8Array = forked?.lastOut ?? new Uint8Array(0)
 
-  const output = invocation.output ?? ((kind: 'stdout' | 'stderr', chunk: Uint8Array) => {
-    if (kind === 'stdout') {
-      if (stdoutTotal + chunk.byteLength <= MAX_STDIO_BYTES) stdoutChunks.push(chunk.slice())
-      stdoutTotal += chunk.byteLength
-    } else {
-      if (stderrTotal + chunk.byteLength <= MAX_STDIO_BYTES) stderrChunks.push(chunk.slice())
-      stderrTotal += chunk.byteLength
-    }
-  })
+  // A process whose output nobody above collects has it captured for its own result
+  const captured = new CapturedOutput(MAX_STDIO_BYTES)
+  const output: ProcOutput = invocation.output ?? captured
+  if (invocation.output === undefined) shared.outputs.push(captured)
   const fds = invocation.inherited?.files ?? new Map<number, OpenFd>([
     [0, { kind: 'stdin', path: '/dev/stdin', writable: false, append: false, offset: 0, data: invocation.stdin }],
     [1, { kind: 'stdout', path: '/dev/stdout', writable: true, append: true, offset: 0, data: new Uint8Array(0) }],
     [2, { kind: 'stderr', path: '/dev/stderr', writable: true, append: true, offset: 0, data: new Uint8Array(0) }],
     [3, { kind: 'preopen', path: '/', writable: true, append: false, offset: 0, data: new Uint8Array(0) }],
   ])
-  const table = invocation.inherited ?? new ExtDescriptors(fds)
-  let nextFd = 4
+  const table = invocation.inherited ?? new ExtDescriptors(fds, undefined, undefined, undefined, shared.descriptor.processes === WASI_PROC_V3_PROCESSES_V1 ? 0 : undefined)
+  let nextFd = forked?.nextFd ?? 4
 
   const runtime: { memory?: WebAssembly.Memory; fuelGlobal?: WebAssembly.Global; depthGlobal?: WebAssembly.Global } = {}
 
@@ -1834,6 +2459,12 @@ function runSingleWasmInstance(
     }
     shared.fuel.charge(units)
   }
+  /** Work the host does for a process, reported with the programs' own (`usage.wasmOps`). The guest's counter is synced around it. */
+  const chargeOps = (ops: number): void => {
+    const left = shared.fuel.remaining - budget.floor
+    shared.fuel.chargeResource('wasmOps', budget.floor > 0 ? Math.min(left, ops) : ops)
+    if (ops > left) throw exhausted()
+  }
   const pay = (units: number): void => {
     if (units === 0) return
     syncFuelFromWasm()
@@ -1854,12 +2485,24 @@ function runSingleWasmInstance(
     return bytes.byteLength
   }
 
-  const resolveRel = (dirFd: number, relPtr: number, relLen: number): string | null => {
+  /** The path a call names, through the links on its way, the last name's own only with `follow`; or the errno. */
+  const resolveRel = (dirFd: number, relPtr: number, relLen: number, follow = true): string | number => {
     const base = fds.get(dirFd)
-    if (base === undefined || (base.kind !== 'preopen' && base.kind !== 'dir')) return null
+    if (base === undefined || (base.kind !== 'preopen' && base.kind !== 'dir')) return ERRNO_INVAL
     const rel = readStr(relPtr, relLen)
-    const combined = rel.startsWith('/') ? rel : (base.path === '/' ? `/${rel}` : `${base.path}/${rel}`)
-    return normPath(combined)
+    return resolvePath(rel.startsWith('/') ? rel : (base.path === '/' ? `/${rel}` : `${base.path}/${rel}`), follow)
+  }
+  const resolvePath = (path: string, follow: boolean): string | number => {
+    const parts = posixProcesses ? path.split('/') : []
+    // What is above a link is above where it leads
+    for (let up = parts.indexOf('..'); up > 0; up = parts.indexOf('..')) {
+      const above = resolvePath(parts.slice(0, up).join('/') || '/', true)
+      if (typeof above === 'number') return above
+      parts.splice(0, up + 1, ...parentOf(above).split('/').filter((part, i) => i === 0 || part !== ''))
+      path = parts.join('/')
+    }
+    const plain = normPath(path)
+    return plain === null ? ERRNO_INVAL : shared.vfs.resolve(plain, follow)
   }
 
   const writeFilestat = (bufPtr: number, st: NonNullable<ReturnType<DemandVfs['stat']>>) => {
@@ -1868,6 +2511,10 @@ function runSingleWasmInstance(
 
   const askTopic = (topic: string, query: JsonValue): { readonly value?: JsonValue; readonly error?: string } => {
     return askSharedTopic(shared, topic, query)
+  }
+  /** `stage` as a `chronolog_proc` write answers it. */
+  const staged = (topic: string, command: string, args: JsonValue): number => {
+    return stage(shared, topic, command, args) ? 0 : -4
   }
   // A `/dev/chronolog` request makes the call its import makes, at the same charge.
   // One-shot runs omit `handleHttp` / `handleLink` (no `await_http` or file linking).
@@ -1885,10 +2532,7 @@ function runSingleWasmInstance(
     return dispatchChronologDevice(req, {
       askTopic,
       canWrite: topic => shared.writesAllowed.has(topic),
-      stageWrite: (topic, command, args) => {
-        ;(shared.stagedWrites[topic] ??= []).push({ command, arguments: args })
-        return null
-      },
+      stageWrite: (topic, command, args) => stage(shared, topic, command, args) ? null : 'chronolog:no_space',
     }) as ChronologDeviceAnswer
   }
 
@@ -1903,25 +2547,26 @@ function runSingleWasmInstance(
   // drive the read set binds them by content, so a replay runs the same program. Reading them
   // costs what reading the file costs.
   /**
-   * `change` the file of `entry`, which then has `size` bytes, `added` pages of them new: `bytes` of
+   * `change` the file of `entry`, which then has `size` bytes, `length` of them written at `offset`: `bytes` of
    * content written, paid here, before anything is read or changed. The first change of a file kept as a
    * blob reads what stays of it and pays for that too. A run holds no more of one file than its memory
    * ceiling, whatever the file's size: FBIG past that. A virtual file is written whole, so there the size counts.
    */
-  const changeFile = (entry: OpenFd, size: number, added: number, bytes: number, change: (file: PagedFile) => void): number => {
+  const changeFile = (entry: OpenFd, size: number, offset: number, length: number, bytes: number, change: (file: PagedFile) => void): number => {
     const file = entry.content!, whole = !entry.control && ChronologFs.split(entry.path) !== null
-    const held = whole || entry.control ? size : file.held(size, added)
+    const held = whole || entry.control ? size : file.held(size, file.added(offset, length))
     if (size > Number.MAX_SAFE_INTEGER || held > shared.descriptor.maxMemoryBytes) {
       chargeHost()
       return ERRNO_FBIG
     }
     chargeHost(whole ? Math.max(bytes, size) : bytes + file.reads(size))
+    if (!shared.vfs.room(file.allocates(size, offset, length))) return ERRNO_NOSPC
     change(file)
     return entry.control ? ERRNO_SUCCESS : shared.vfs.writeFile(entry.path, file)
   }
   /** Resize a file: what it gains costs what writing it would, though it takes no room. */
   const resize = (entry: OpenFd, size: number): number =>
-    changeFile(entry, size, 0, Math.max(0, size - fdSize(entry)), file => { file.truncate(size) })
+    changeFile(entry, size, size, 0, Math.max(0, size - fdSize(entry)), file => { file.truncate(size) })
   const fileProgram = (path: string): ResolvedProgram | number => {
     const st = shared.vfs.stat(path)
     if (st === null) return ERRNO_NOENT
@@ -1931,41 +2576,68 @@ function runSingleWasmInstance(
     const bytes = shared.vfs.open(path).bytes()
     if (!isWasmMagic(bytes)) return ERRNO_NOEXEC
     // A file has no manifest: it runs with the descriptor's cap and its parent's budget.
-    return {
-      mod: compiledFor(shared.descriptor, computeBlobDagHash(bytes), bytes, shared.descriptor.maxMemoryBytes, shared.builds),
+    return startable(() => ({
+      mod: compiledFor(shared.descriptor, computeBlobDagHash(bytes), inHand(bytes), shared.descriptor.maxMemoryBytes, shared.builds, posixProcesses && shared.vfs.wrote(path)),
       defaults: {},
       memory: shared.descriptor.maxMemoryBytes,
-    }
+    })) ?? ERRNO_NOEXEC
   }
 
-  /** The program a package or reference names, null when it is none: an answer to the process that starts it. */
-  const childProgram = (ref: string, bin?: string): ResolvedProgram | null => {
-    try { return shared.resolveProgram(ref, bin) } catch (error) {
-      if (error instanceof NotAProgramError) return null
+  const posixProcesses = shared.descriptor.processes === WASI_PROC_V3_PROCESSES_V1
+  /**
+   * The program `load` gives, null when it cannot start: an answer to the process that starts it.
+   * Without the profile, one that is a program and cannot be loaded ends the run.
+   */
+  const startable = (load: () => ResolvedProgram): ResolvedProgram | null => {
+    try {
+      const program = load()
+      return posixProcesses && !(program.mod.segmentsFit && program.mod.starts) ? null : program
+    } catch (error) {
+      if (error instanceof NotAProgramError || posixProcesses && error instanceof WasmModuleRejectedError) return null
       throw error
     }
   }
-
+  /** The program a package or reference names. */
+  const childProgram = (ref: string, bin?: string): ResolvedProgram | null => startable(() => shared.resolveProgram(ref, bin))
+  const mayStart = (): boolean => posixProcesses ? depth < MAX_POSIX_SPAWN_DEPTH : depth < MAX_SPAWN_DEPTH && shared.spawnCount < MAX_SPAWN_COUNT
+  const started = (): void => {
+    shared.spawnCount++
+    if (!posixProcesses) return
+    syncFuelFromWasm()
+    chargeOps(WASI_PROC_V3_PROCESS_START_FUEL)
+    syncFuelToWasm()
+  }
   const ext = new WasiExt(table, {
     memory: u8, dataView: dv, charge: chargeHost,
+    ...(posixProcesses ? { spawnLimits: POSIX_SPAWN_LIMITS, waits: { chain: shared.chain, mark: (files: Iterable<OpenFd>) => markRun(shared, files), limits: POSIX_LIVE_LIMITS, held: shared.held! },
+    callDepth: () => runtime.depthGlobal!.value as number } : {}),
     write(file, offset, bytes) {
-      return changeFile(file, Math.max(fdSize(file), offset + bytes.length), file.content!.added(offset, bytes.length), bytes.length, content => { content.write(offset, bytes) })
+      return changeFile(file, Math.max(fdSize(file), offset + bytes.length), offset, bytes.length, bytes.length, content => { content.write(offset, bytes) })
     },
-    spawn(path, args, inherited, options) {
-      if (depth >= MAX_SPAWN_DEPTH || shared.spawnCount >= MAX_SPAWN_COUNT) return 6
-      const name = packageCommand(path)
+    spawn(named, args, inherited, options) {
+      if (!mayStart()) return 6
+      const path = readable(() => shared.vfs.resolve(named, true))
+      if (typeof path === 'number') return path
+      const name = packageCommand(posixProcesses ? path.replace(/^(?:\/usr)?\/bin\//u, '/pkg/') : path)
       if (name !== null && !Object.hasOwn(shared.packages, name)) return ERRNO_NOENT
       const child = name !== null ? childProgram(shared.packages[name]!, name) ?? ERRNO_NOEXEC : readable(() => fileProgram(path))
       if (typeof child === 'number') return child
-      shared.spawnCount++
+      started()
       syncFuelFromWasm()
       // The parent's counter holds what is left also when the child's ending ends the run (a trap
       // the parent's catch classifies, a proof reading the root's counter): it used that fuel too.
+      const held = posixProcesses ? heldOutput(shared, output) : undefined
       try {
-        return runSingleWasmInstance(shared, child, {
+        const result = runSingleWasmInstance(shared, child, {
           args, env: { ...child.defaults, ...(options.env ?? invocation.env) }, cwd: options.cwd ?? invocation.cwd,
-          stdin: new Uint8Array(0), inherited, output,
-        }, depth + 1, childBudget(shared, budget, child.maxFuel))
+          stdin: new Uint8Array(0), inherited, output: held?.output ?? output,
+        }, depth + 1, childBudget(shared, budget, leastFuel(child.maxFuel, options.maxFuel)))
+        held?.pass()
+        return result
+      } catch (error) {
+        // Stopped with the budget it shares: what it wrote stays written
+        if (error instanceof ProgramFuelLimitError) held?.pass()
+        throw error
       } finally { syncFuelToWasm() }
     },
   })
@@ -1988,17 +2660,40 @@ function runSingleWasmInstance(
     writeFilestat(outPtr, st)
     return ERRNO_SUCCESS
   }
-  const pathStat = (dirFd: number, _flags: number, pathPtr: number, pathLen: number, outPtr: number, extended = false) => {
+  const pathStat = (dirFd: number, flags: number, pathPtr: number, pathLen: number, outPtr: number, extended = false) => {
     chargeHost(pathLen >>> 0)
-    const full = resolveRel(dirFd, pathPtr, pathLen)
-    if (full === null) return ERRNO_INVAL
+    const full = resolveRel(dirFd, pathPtr, pathLen, (flags & 1) !== 0)
+    if (typeof full === 'number') return full
+    const own = posixProcesses ? namedDescriptor(full) : undefined
+    if (own !== undefined) return fds.has(own) || table.handles.has(own) ? fdStat(own, outPtr, extended) : ERRNO_NOENT
     const st = shared.vfs.stat(full)
     if (st === null) return ERRNO_NOENT
     if (extended) writePosixMode(dv(), outPtr, st)
     writeFilestat(outPtr, st)
     return ERRNO_SUCCESS
   }
-  const posixStat = posixStatImports(u8, fdStat, pathStat)
+  /** Preview 1 `fstflags`: the modification time asked for, or now. There is no access time to set (it reads as the modification time). */
+  const setTime = (path: string, mtim: bigint, flags: number): number =>
+    (flags & 3) === 3 || (flags & 12) === 12 ? ERRNO_INVAL : (flags & 12) === 0 ? ERRNO_SUCCESS : shared.vfs.setTime(path, flags & 4 ? mtim : undefined)
+  // With modes and times, no file is newer than the clock says
+  const realtime = (): bigint => posixProcesses ? shared.vfs.nowNs() : BigInt(shared.timeMs) * 1_000_000n
+  const posixStat = {
+    ...posixStatImports(u8, fdStat, pathStat),
+    path_chmod: (dirFd: number, pathPtr: number, pathLen: number, mode: number) => {
+      chargeHost(pathLen >>> 0)
+      if (!posixProcesses) return ERRNO_NOSYS
+      if ((mode >>> 0) > 0o777) return ERRNO_INVAL
+      const full = resolveRel(dirFd, pathPtr, pathLen)
+      return typeof full === 'number' ? full : shared.vfs.chmod(full, mode)
+    },
+    fd_chmod: (fd: number, mode: number) => {
+      chargeHost()
+      if (!posixProcesses) return ERRNO_NOSYS
+      if ((mode >>> 0) > 0o777) return ERRNO_INVAL
+      const entry = fds.get(fd)
+      return entry === undefined ? ERRNO_BADF : shared.vfs.chmod(entry.path, mode)
+    },
+  }
   const flushControl = (entry: OpenFd | undefined): number => entry === undefined ? ERRNO_SUCCESS
     : flushChronologControlFd(entry, (control, bytes) => shared.vfs.sendControl(control, bytes))
   const wasi: Record<string, (...a: never[]) => unknown> = {
@@ -2048,7 +2743,7 @@ function runSingleWasmInstance(
     clock_time_get: (id: number, _prec: bigint, outPtr: number) => {
       chargeHost()
       // cposix/v1: CLOCK_REALTIME (0) = logical fact time; CLOCK_MONOTONIC (1) = deterministic fuel ticks
-      const ns = id === 0 ? BigInt(shared.timeMs) * 1_000_000n : BigInt(shared.fuel.used) * 1_000n
+      const ns = id === 0 ? realtime() : BigInt(shared.fuel.used) * 1_000n
       dv().setBigUint64(outPtr >>> 0, ns, true)
       return ERRNO_SUCCESS
     },
@@ -2056,7 +2751,8 @@ function runSingleWasmInstance(
       const n = bufLen >>> 0
       guest.range(bufPtr, n)
       chargeHost(n, Math.ceil(n / 32))
-      const bytes = deterministicRandomBytes(shared.intentId, rngCounter++, n)
+      // A forked process draws its own bytes: with its parent's it would pick the names its parent picks.
+      const bytes = deterministicRandomBytes(forked === undefined ? shared.intentId : `${shared.intentId}\0fork\0${table.pid}`, rngCounter++, n)
       u8().set(bytes, bufPtr >>> 0)
       return ERRNO_SUCCESS
     },
@@ -2096,6 +2792,7 @@ function runSingleWasmInstance(
     },
     fd_fdstat_set_flags: (fd: number, flags: number) => {
       chargeHost()
+      if (posixProcesses && table.handles.has(fd)) return ext.setFlags(fd, flags)
       const entry = fds.get(fd)
       if (entry === undefined) return ERRNO_BADF
       if (entry.kind === 'file') entry.append = (flags & 1) !== 0
@@ -2151,7 +2848,7 @@ function runSingleWasmInstance(
       const { parts, total } = guest.pieces(iovsPtr, iovsLen, Infinity, pay)
       if (entry.kind === 'file' && total > 0) {
         const start = entry.append ? fdSize(entry) : entry.offset, end = start + total
-        const rc = changeFile(entry, Math.max(fdSize(entry), end), entry.content!.added(start, total), total, file => {
+        const rc = changeFile(entry, Math.max(fdSize(entry), end), start, total, total, file => {
           let at = start
           for (const part of parts) {
             file.write(at, part)
@@ -2163,8 +2860,9 @@ function runSingleWasmInstance(
       } else {
         chargeHost(total)
         if (entry.path === '/dev/full' && total > 0) return ERRNO_NOSPC
+        if ((entry.kind === 'stdout' || entry.kind === 'stderr') && !shared.vfs.room(output.grows(entry.kind, total))) return ERRNO_NOSPC
         for (const part of parts) {
-          if (entry.kind === 'stdout' || entry.kind === 'stderr') output(entry.kind, part)
+          if (entry.kind === 'stdout' || entry.kind === 'stderr') output.write(entry.kind, part)
           else if (entry.path === CHRONOLOG_DEVICE) chronologDeviceWrite(entry, part, deviceAnswer)
         }
       }
@@ -2249,12 +2947,20 @@ function runSingleWasmInstance(
     fd_sync: (fd: number) => flushControl(fds.get(fd)),
     fd_datasync: (fd: number) => flushControl(fds.get(fd)),
     fd_advise: () => ERRNO_SUCCESS,
-    path_open: (dirFd: number, _dirFlags: number, pathPtr: number, pathLen: number, oflags: number, _rightsBase: bigint, _rightsInh: bigint, fdflags: number, outFdPtr: number) => {
+    path_open: (dirFd: number, lookup: number, pathPtr: number, pathLen: number, oflags: number, rightsBase: bigint, _rightsInh: bigint, fdflags: number, outFdPtr: number) => {
       chargeHost(pathLen >>> 0)
-      const full = resolveRel(dirFd, pathPtr, pathLen)
-      if (full === null) return ERRNO_INVAL
+      const exclusive = (oflags & 5) === 5
+      const full = resolveRel(dirFd, pathPtr, pathLen, (lookup & 1) !== 0 && !exclusive)
+      if (typeof full === 'number') return full
       const fd = table.openSlot(nextFd)
       if (fd < 0) return 33
+      const own = posixProcesses ? namedDescriptor(full) : undefined
+      if (own !== undefined) {
+        if (table.dup2(own, fd) !== ERRNO_SUCCESS) return ERRNO_NOENT
+        nextFd = fd + 1
+        dv().setUint32(outFdPtr >>> 0, fd, true)
+        return ERRNO_SUCCESS
+      }
       const creat = (oflags & 1) !== 0
       const wantDir = (oflags & 2) !== 0
       const excl = (oflags & 4) !== 0
@@ -2264,6 +2970,7 @@ function runSingleWasmInstance(
       if (cfs !== null && ChronologFs.split(full) !== null) {
         const opened = openChronologVirtualPath(cfs, full, oflags)
         if (!opened.ok) return opened.errno
+        if (opened.content instanceof Uint8Array && !shared.vfs.room(opened.content.byteLength)) return ERRNO_NOMEM
         nextFd = fd + 1
         fds.set(fd, {
           kind: opened.kind, path: full, writable: opened.writable, append, offset: 0, data: new Uint8Array(0),
@@ -2282,6 +2989,7 @@ function runSingleWasmInstance(
         st = shared.vfs.stat(full)
       }
       if (st === null) return ERRNO_NOENT
+      if (posixProcesses && st.kind === 'symlink') return ERRNO_LOOP
       if (wantDir && st.kind !== 'dir') return ERRNO_NOTDIR
       if (st.kind === 'dir') {
         nextFd = fd + 1
@@ -2301,6 +3009,7 @@ function runSingleWasmInstance(
         return ERRNO_SUCCESS
       }
       if (trunc && st.readOnly) return ERRNO_ROFS
+      if (!trunc && (rightsBase & 2n) !== 0n) shared.vfs.noteRead(full)
       const content = trunc ? shared.vfs.file(new Uint8Array(0)) : shared.vfs.open(full)
       if (trunc) {
         const rc = shared.vfs.writeFile(full, content)
@@ -2314,24 +3023,25 @@ function runSingleWasmInstance(
     path_filestat_get: pathStat,
     path_create_directory: (dirFd: number, pathPtr: number, pathLen: number) => {
       chargeHost(pathLen >>> 0)
-      const full = resolveRel(dirFd, pathPtr, pathLen)
-      return full === null ? ERRNO_INVAL : shared.vfs.mkdir(full)
+      const full = resolveRel(dirFd, pathPtr, pathLen, false)
+      return typeof full === 'number' ? full : shared.vfs.mkdir(full)
     },
     path_remove_directory: (dirFd: number, pathPtr: number, pathLen: number) => {
       chargeHost(pathLen >>> 0)
-      const full = resolveRel(dirFd, pathPtr, pathLen)
-      return full === null ? ERRNO_INVAL : shared.vfs.unlink(full, true)
+      const full = resolveRel(dirFd, pathPtr, pathLen, false)
+      return typeof full === 'number' ? full : shared.vfs.unlink(full, true)
     },
     path_unlink_file: (dirFd: number, pathPtr: number, pathLen: number) => {
       chargeHost(pathLen >>> 0)
-      const full = resolveRel(dirFd, pathPtr, pathLen)
-      return full === null ? ERRNO_INVAL : shared.vfs.unlink(full, false)
+      const full = resolveRel(dirFd, pathPtr, pathLen, false)
+      return typeof full === 'number' ? full : shared.vfs.unlink(full, false)
     },
     path_rename: (oldFd: number, oldPtr: number, oldLen: number, newFd: number, newPtr: number, newLen: number) => {
       chargeHost((oldLen >>> 0) + (newLen >>> 0))
-      const from = resolveRel(oldFd, oldPtr, oldLen)
-      const to = resolveRel(newFd, newPtr, newLen)
-      if (from === null || to === null) return ERRNO_INVAL
+      const from = resolveRel(oldFd, oldPtr, oldLen, false)
+      const to = resolveRel(newFd, newPtr, newLen, false)
+      if (typeof from === 'number') return from
+      if (typeof to === 'number') return to
       const rc = shared.vfs.rename(from, to)
       // This invocation's descriptors of what moved go with it
       if (rc === ERRNO_SUCCESS) for (const entry of fds.values()) entry.path = movedPath(entry.path, from, to) ?? entry.path
@@ -2339,8 +3049,8 @@ function runSingleWasmInstance(
     },
     path_readlink: (dirFd: number, pathPtr: number, pathLen: number, bufPtr: number, bufLen: number, outPtr: number) => {
       chargeHost(pathLen >>> 0)
-      const full = resolveRel(dirFd, pathPtr, pathLen)
-      if (full === null) return ERRNO_INVAL
+      const full = resolveRel(dirFd, pathPtr, pathLen, false)
+      if (typeof full === 'number') return full
       const st = shared.vfs.stat(full)
       if (st === null) return ERRNO_NOENT
       if (st.kind !== 'symlink' || st.target === undefined) return ERRNO_INVAL
@@ -2350,10 +3060,30 @@ function runSingleWasmInstance(
       dv().setUint32(outPtr >>> 0, n, true)
       return ERRNO_SUCCESS
     },
-    path_symlink: () => ERRNO_NOSYS,
-    path_link: () => ERRNO_NOSYS,
-    path_filestat_set_times: () => ERRNO_SUCCESS,
-    fd_filestat_set_times: () => ERRNO_SUCCESS,
+    path_symlink: (targetPtr: number, targetLen: number, dirFd: number, pathPtr: number, pathLen: number) => {
+      chargeHost((targetLen >>> 0) + (pathLen >>> 0))
+      if (!posixProcesses) return ERRNO_NOSYS
+      const target = readStr(targetPtr, targetLen)
+      if (target === '' || target.length > MAX_LINK_TARGET) return target === '' ? ERRNO_NOENT : ERRNO_NAMETOOLONG
+      const full = resolveRel(dirFd, pathPtr, pathLen, false)
+      return typeof full === 'number' ? full : shared.vfs.symlink(target, full)
+    },
+    // A file is its path, on the drive as in /tmp: two names for one file would be two files, and a
+    // write to one would not show in the other
+    path_link: () => posixProcesses ? ERRNO_NOTSUP : ERRNO_NOSYS,
+    // Without `posix-processes-v1` these change nothing, and always answered success.
+    path_filestat_set_times: (dirFd: number, lookup: number, pathPtr: number, pathLen: number, _atim: bigint, mtim: bigint, flags: number) => {
+      if (!posixProcesses) return ERRNO_SUCCESS
+      chargeHost(pathLen >>> 0)
+      const full = resolveRel(dirFd, pathPtr, pathLen, (lookup & 1) !== 0)
+      return typeof full === 'number' ? full : setTime(full, mtim, flags)
+    },
+    fd_filestat_set_times: (fd: number, _atim: bigint, mtim: bigint, flags: number) => {
+      if (!posixProcesses) return ERRNO_SUCCESS
+      chargeHost()
+      const entry = fds.get(fd)
+      return entry === undefined ? ERRNO_BADF : setTime(entry.path, mtim, flags)
+    },
     // A run-to-completion process can observe no later event. When nothing is ready the earliest
     // timeout elapses at once; with no timeout the wait could never end (EDEADLK).
     poll_oneoff: (inPtr: number, outPtr: number, count: number, neventsPtr: number) => {
@@ -2362,9 +3092,10 @@ function runSingleWasmInstance(
         if (entry === undefined) return ERRNO_BADF
         return { nbytes: entry.kind === 'stdin' || entry.kind === 'file' ? Math.max(0, fdSize(entry) - entry.offset) : 0 }
       }
-      const now = (clock: number) => clock === 0 ? BigInt(shared.timeMs) * 1_000_000n : BigInt(shared.fuel.used) * 1_000n
+      const now = (clock: number) => clock === 0 ? realtime() : BigInt(shared.fuel.used) * 1_000n
       const first = ext.poll(inPtr, outPtr, count, neventsPtr, ready, now)
       if (first.block === undefined) return first.rc
+      if (ext.waitForPoll(inPtr, count)) return (wasi.poll_oneoff as (a: number, b: number, c: number, d: number) => number)(inPtr, outPtr, count, neventsPtr)
       if (first.block === null) return ERRNO_DEADLK
       return ext.poll(inPtr, outPtr, count, neventsPtr, ready, now, first.block).rc
     },
@@ -2390,10 +3121,9 @@ function runSingleWasmInstance(
       return n
     },
     // zk_verify(receipt, receiptLen, journal, journalLen, image) -> 1 valid, 0 invalid, -2 bad
-    // arguments, -3 over the fixed verifier budget, -4 a process proof (none is taken at present).
-    // `image` is 0 (the image pinned for the journal's format) or 32 bytes naming a jet image the
-    // caller has already decided to trust. The pinned verifier runs natively for a fixed charge:
-    // the verdict depends on the bytes alone.
+    // arguments, -3 over the fixed verifier budget. `image` is 0 (the pinned reference image) or
+    // 32 bytes naming a jet image the caller has already decided to trust. The pinned verifier
+    // runs natively for a fixed charge: the verdict depends on the bytes alone.
     zk_verify: (receiptPtr: number, receiptLen: number, journalPtr: number, journalLen: number, imagePtr: number) => {
       const rl = receiptLen >>> 0, jl = journalLen >>> 0, size = u8().byteLength
       if (rl === 0 || rl > 1024 * 1024 || jl > 32768 || (receiptPtr >>> 0) + rl > size || (journalPtr >>> 0) + jl > size ||
@@ -2402,7 +3132,6 @@ function runSingleWasmInstance(
       syncFuelFromWasm()
       chargeUnits(ZK_VERIFY_FUEL)
       syncFuelToWasm()
-      if (isWasiProcessJournal(readMem(journalPtr, jl))) return -4
       if (shared.zkVerifier === undefined) {
         if (shared.zkLoadable) throw new ZkVerifierPendingError()
         throw new HostFaultError('chronolog_proc.zk_verify: the pinned process-proof verifier is not loaded')
@@ -2481,7 +3210,8 @@ function runSingleWasmInstance(
       const n = nameLen >>> 0
       if (n > 0 && (namePtr >>> 0) + n > u8().byteLength) return -2
       chargeHost(n)
-      const key = userLookupKey(n > 0 ? readStr(namePtr, n) : null, uid)
+      const name = n > 0 ? readStr(namePtr, n) : null
+      const key = userLookupKey(name, uid)
       const result = shared.lookupUser(key) ?? null
       const bytes = utf8(JSON.stringify({ ok: true, value: result }))
       chargeHost(bytes.byteLength)
@@ -2496,8 +3226,7 @@ function runSingleWasmInstance(
       let req: unknown
       try { req = parseJson(readStr(reqPtr, reqLen)); canonicalJson(req as JsonValue) } catch { return -2 }
       if (!isRecord(req) || typeof req['command'] !== 'string' || req['command'].length === 0 || !Object.hasOwn(req, 'arguments')) return -2
-      ;(shared.stagedWrites[topic] ??= []).push({ command: req['command'], arguments: req['arguments'] as JsonValue })
-      return 0
+      return staged(topic, req['command'], req['arguments'] as JsonValue)
     },
     log_query: (topicPtr: number, topicLen: number, qPtr: number, qLen: number, outPtr: number, outCap: number) => {
       const topic = readStr(topicPtr, topicLen)
@@ -2522,8 +3251,7 @@ function runSingleWasmInstance(
       if (!shared.writesAllowed.has(topic)) return -3
       const req = guestObject(readStr(reqPtr, reqLen))
       chargeHost((topicLen >>> 0) + (reqLen >>> 0))
-      ;(shared.stagedWrites[topic] ??= []).push({ command: 'exec', arguments: req })
-      return 0
+      return staged(topic, 'exec', req)
     },
     source_query: (topicPtr: number, topicLen: number, reqPtr: number, reqLen: number, outPtr: number, outCap: number) => {
       const topic = readStr(topicPtr, topicLen) || 'source'
@@ -2543,14 +3271,13 @@ function runSingleWasmInstance(
       const action = req.action === 'deleteRef' ? 'deleteRef' : 'push'
       const args: Record<string, JsonValue> = { ...req }
       delete args.action
-      ;(shared.stagedWrites[topic] ??= []).push({ command: action, arguments: args })
-      return 0
+      return stage(shared, topic, action, args) ? 0 : -4
     },
     spawn: (reqPtr: number, reqLen: number, outPtr: number, outCap: number) => {
-      if (depth >= MAX_SPAWN_DEPTH || shared.spawnCount >= MAX_SPAWN_COUNT) {
+      if (!mayStart()) {
         return writeOut(utf8(JSON.stringify({ ok: false, code: 'proc:spawn_limit' })), outPtr, outCap)
       }
-      const req = guestObject(readStr(reqPtr, reqLen))
+      const text = readStr(reqPtr, reqLen), req = guestObject(text), maxFuel = guestFuelLimit(req, text)
       chargeHost(reqLen >>> 0)
       const targetRef = typeof req.package === 'string'
         ? Object.hasOwn(shared.packages, req.package) ? shared.packages[req.package] : undefined
@@ -2560,7 +3287,8 @@ function runSingleWasmInstance(
       if (targetRef === undefined) {
         return writeOut(utf8(JSON.stringify({ ok: false, code: 'proc:unknown_package' })), outPtr, outCap)
       }
-      shared.spawnCount++
+      if (posixProcesses && ext.refused(2 * (reqLen >>> 0)) !== 0) return writeOut(utf8(JSON.stringify({ ok: false, code: 'proc:spawn_limit' })), outPtr, outCap)
+      started()
       const named = typeof req.package === 'string' ? req.package : undefined
       const childArgs = Array.isArray(req.args) ? req.args.map(guestString) : [named ?? 'child']
       const childExec = childProgram(targetRef, named ?? childArgs[0])
@@ -2579,7 +3307,7 @@ function runSingleWasmInstance(
           env: { ...childExec.defaults, ...baseEnv },
           cwd: typeof req.cwd === 'string' ? guestString(req.cwd) : invocation.cwd,
           stdin: childStdin,
-        }, depth + 1, childBudget(shared, budget, childExec.maxFuel))
+        }, depth + 1, childBudget(shared, budget, leastFuel(childExec.maxFuel, maxFuel)))
       } finally { syncFuelToWasm() }
       // A child stopped by a signal exits as a shell reports it: 128 plus the signal.
       const payload = utf8(JSON.stringify({
@@ -2593,6 +3321,73 @@ function runSingleWasmInstance(
     },
   }
 
+  // `fork`: the call unwinds the program's frames into its memory and `_start` returns. The copy
+  // then runs to its end from that memory, as a spawned child does, and the call returns in the
+  // parent with its PID (`runForks`).
+  let fork: { readonly control: number; readonly pidOut: number; readonly rewinding: boolean; readonly errno: number } | undefined
+  const forkCall = (control: number, pidOut: number): number => {
+    // Its descriptor and its build decide whether it forks; the answer is the same on every host.
+    const asyncify = exports as unknown as ForkExports
+    if (fork?.rewinding === true) {
+      const { errno } = fork
+      fork = undefined
+      asyncify.asyncify_stop_rewind()
+      return errno
+    }
+    chargeHost()
+    if (!posixProcesses || !isForkBuild(exports)) return ERRNO_NOSYS
+    const size = u8().byteLength
+    if ((control >>> 0) + 8 > size || (pidOut >>> 0) + 4 > size) return ERRNO_INVAL
+    if (!mayStart()) return 6
+    fork = { control, pidOut, rewinding: false, errno: 0 }
+    asyncify.asyncify_start_unwind(control)
+    return 0
+  }
+  const resumeFork = (control: number, pidOut: number, pid: number, errno: number): void => {
+    if (errno === 0) dv().setUint32(pidOut >>> 0, pid, true)
+    fork = { control, pidOut, rewinding: true, errno }
+    ;(exports as unknown as ForkExports).asyncify_start_rewind(control)
+  }
+  /** Run `_start`, and again after each `fork` it unwound for. */
+  const runForks = (start: () => void): void => {
+    for (;;) {
+      start()
+      if (fork === undefined || fork.rewinding) return
+      const { control, pidOut } = fork
+      ;(exports as unknown as ForkExports).asyncify_stop_unwind()
+      // The copy starts from the memory at the call also when it runs only after this process went on
+      const live = u8(), nowGlobals = new Map([...programGlobals(exports)].map(([name, global]) => [name, global.value as number | bigint]))
+      const at = { nextFd, lastOut, mappings: ext.copyMappings() }
+      const size = live.byteLength, pages = writtenPages(runtime.memory!, size)
+      let memory = live, packed = false, first = true
+      const result = ext.fork(inherited => {
+        if (first && ext.childMayWait(inherited)) {
+          memory = new Uint8Array(pages.length * COPY_PAGE)
+          pages.forEach((at, i) => { memory.set(live.subarray(at, at + COPY_PAGE), i * COPY_PAGE) })
+          packed = true
+        }
+        first = false
+        const held = heldOutput(shared, output)
+        started()
+        syncFuelFromWasm()
+        // A copy writes the pages that hold something: an instruction's time a byte, 64 to look at one
+        chargeOps(pages.length * COPY_PAGE + size / 64)
+        try {
+          const ended = runSingleWasmInstance(shared, program, { ...invocation, inherited, output: held.output }, depth + 1, { floor: budget.floor, own: false, shared: budget.shared }, {
+            size, pages, memory, packed, globals: nowGlobals, control, pidOut, nextFd: at.nextFd, lastOut: at.lastOut, mappings: at.mappings,
+          })
+          held.pass()
+          return ended
+        } catch (error) {
+          if (error instanceof ProgramFuelLimitError) held.pass()
+          throw error
+        } finally { syncFuelToWasm() }
+      }, size)
+      if (typeof result === 'number') resumeFork(control, pidOut, 0, result)
+      else resumeFork(control, pidOut, result.pid, 0)
+    }
+  }
+
   // Exceptions are lowered to plain Wasm, so no guest handler can catch an import's error.
   const allowExceptions = shared.descriptor.exceptions === WASI_PROC_V3_EXCEPTIONS_V1 || mod.dynamic
   const dl = deferredDynamicLinkImports()
@@ -2601,7 +3396,7 @@ function runSingleWasmInstance(
   const imports: WebAssembly.Imports = {
     wasi_snapshot_preview1: refusingCalls(answering(wasi), refused),
     chronolog_proc: refusingCalls(chronologProc, error => { refused(error); return -2 }),
-    wasi_ext: refusingCalls(answering({ ...ext.imports, ...posixStat }), refused),
+    wasi_ext: refusingCalls(answering({ ...ext.imports, ...posixStat, fork: forkCall }), refused),
     ...(mod.dynamic ? { env: dl.env } : {}),
   }
   if (!mod.segmentsFit) throw new WasiGuestTrap()
@@ -2609,15 +3404,26 @@ function runSingleWasmInstance(
   // local engine a copy so it cannot modify the canonical audit's input. A dynamic main, whether
   // the run's own program or a child, always runs here: the linker needs the instance's own table
   // and memory, which an engine's instance does not expose, and the run is the same either way.
-  const linked = mod.dynamic ? completeWasiImports(v3Module(mod), imports) : imports
-  const inst = shared.instantiate === undefined || mod.dynamic
-    ? instantiateChecked(v3Module(mod), linked)
+  const child = posixProcesses && depth > 0
+  const linked = mod.dynamic ? completeWasiImports(v3Module(mod, shared.compiling), imports) : imports
+  const inst = shared.instantiate === undefined || ownEngine(shared.descriptor, mod)
+    ? instantiateChecked(v3Module(mod, shared.compiling), linked)
     : shared.instantiate(mod.bytes.slice(), linked, mod.engineHash ??= bytesToHex(sha256Sync(mod.bytes)))
   const exports = inst.exports as Record<string, unknown>
   runtime.memory = exports.memory as WebAssembly.Memory
   guest.exported = exports.memory
   runtime.fuelGlobal = exports[WASM_FUEL_GLOBAL_EXPORT] as WebAssembly.Global
   runtime.depthGlobal = exports[WASM_DEPTH_GLOBAL_EXPORT] as WebAssembly.Global
+  if (forked !== undefined) {
+    const grow = (forked.size - runtime.memory.buffer.byteLength) / 65_536
+    // Below the program's maximum, which the parent's memory is within: only the host can refuse it.
+    if (grow > 0) {
+      try { runtime.memory.grow(grow) } catch (cause) { throw new HostFaultError('wasi: the host refused a forked process\'s memory', { cause }) }
+    }
+    copyForked(mod, forked, runtime.memory)
+    for (const [name, value] of forked.globals) (exports[name] as WebAssembly.Global).value = value
+    ext.adopt(forked.mappings)
+  }
   syncFuelToWasm()
   const parentSync = shared.syncFuel, parentCharge = shared.charge
   shared.syncFuel = syncFuelToWasm
@@ -2625,7 +3431,9 @@ function runSingleWasmInstance(
   runtime.depthGlobal.value = 0
   if (mod.dynamic) {
     const linker = new DynamicLinker({
-      readFile: path => {
+      readFile: named => {
+        const path = shared.vfs.resolve(named, true)
+        if (typeof path === 'number') return null
         const st = shared.vfs.stat(path)
         if (st === null || st.kind !== 'file') return null
         if (st.size > WASM_ENGINE_LIMITS.module_size) throw new DynamicLinkError(`${path}: file too large`)
@@ -2648,16 +3456,19 @@ function runSingleWasmInstance(
 
   let exitCode = 0
   let signal: number | undefined
+  const above = shared.chain.length
+  if (posixProcesses) shared.chain.push(ext)
   try {
     try {
       const start = exports._start
       if (typeof start !== 'function') throw new WasmModuleRejectedError('missing_start_export')
-      ;(start as () => void)()
+      if (forked !== undefined) resumeFork(forked.control, forked.pidOut, 0, 0)
+      runForks(start as () => void)
       syncFuelFromWasm()
     } catch (err) {
       if (err instanceof WasiExitSignal) {
         exitCode = err.code
-      } else if (err instanceof PendingProcQueryError || err instanceof ZkVerifierPendingError || err instanceof MissingDependencyError || err instanceof PendingWasmCompileError ||
+      } else if (err instanceof PendingProcQueryError || err instanceof ZkVerifierPendingError || err instanceof MissingDependencyError || err instanceof PendingWasmCompileError || err instanceof ChildWaitsError ||
           err instanceof FuelExhaustedError || err instanceof ProgramFuelLimitError || err instanceof TooManyQueriesError || err instanceof WasmStackExhaustedError || err instanceof WasmModuleRejectedError || err instanceof HostFaultError) {
         throw err
       } else {
@@ -2668,23 +3479,38 @@ function runSingleWasmInstance(
         syncFuelFromWasm()
         const remaining = runtime.fuelGlobal.value as bigint
         if (remaining < 0n || (!allowExceptions && remaining === 0n)) throw exhausted()
-        if ((runtime.depthGlobal.value as number) > WASM_MAX_CALL_DEPTH) throw new WasmStackExhaustedError()
+        // Under `posix-processes-v1` a fault ends the process that made it, as a signal does, not the run.
+        if ((runtime.depthGlobal.value as number) > WASM_MAX_CALL_DEPTH || outOfFrames(exports as WebAssembly.Exports)) {
+          if (!child) throw new WasmStackExhaustedError()
+          signal = SIGSEGV
         // Every trap under `_start` counts as the program's. A host call that runs Wasm of ours has to
         // catch its traps there and name them, or the program is recorded as crashed for our mistake.
-        if (err instanceof WebAssembly.RuntimeError) throw new WasiGuestTrap()
-        throw err
+        } else if (err instanceof WebAssembly.RuntimeError) {
+          if (!child) throw new WasiGuestTrap()
+          signal = SIGILL
+        } else throw err
       }
     }
   } catch (err) {
     // This program used its own budget (or a child that shared it did): it stops with SIGXCPU and
     // its parent goes on. A budget it shares with its parent is the parent's to end.
-    if (!(err instanceof ProgramFuelLimitError) || !budget.own) throw err
+    if (!(err instanceof ProgramFuelLimitError) || !(budget.own || budget.shared.ended)) {
+      // It ends here, with whoever set its budget. One that waits is looked at first, then undone (`runOrWait`).
+      if (posixProcesses && !(err instanceof ChildWaitsError)) shared.chain.length = above
+      throw err
+    }
     signal = SIGXCPU
   } finally { shared.syncFuel = parentSync; shared.charge = parentCharge }
+  if (budget.own) budget.shared.ended = true
   for (const entry of fds.values()) flushControl(entry)
+  if (posixProcesses) {
+    // The children it left go on now, on what is left of the budget
+    try { ext.end() } finally { shared.chain.length = above }
+  }
+  if (invocation.output === undefined) shared.outputs.length = shared.outputs.lastIndexOf(captured)
   return {
     exitCode, ...(signal === undefined ? {} : { signal }),
-    stdout: joinBytes(stdoutChunks), stderr: joinBytes(stderrChunks), overflow: stdoutTotal > MAX_STDIO_BYTES || stderrTotal > MAX_STDIO_BYTES,
+    stdout: captured.bytes('stdout'), stderr: captured.bytes('stderr'), overflow: captured.length('stdout') > MAX_STDIO_BYTES || captured.length('stderr') > MAX_STDIO_BYTES,
   }
 }
 
@@ -2785,13 +3611,14 @@ async function runWasiProcV3(options: ExecuteWasiProcV3Options, builds: RunBuild
   }
 
   if (isRecord(inputs.quantum)) {
+    const compiling: RunPrograms = { awaited: new Set(), inPlace: false }
     // A program a resident process spawns, from a package or a file.
     // Its package's limits apply as in a one-shot run.
-    const child = (hash: string, bytes: Uint8Array, defaults: Readonly<Record<string, string>>, limits?: ChronologProgramLimits) => {
+    const child = (source: string, program: ProgramSource, defaults: Readonly<Record<string, string>>, limits?: ChronologProgramLimits) => {
       const memory = wasiProgramMemory(descriptor, limits)
-      const mod = compileV3Module(hash, bytes, memory, descriptor.exceptions === WASI_PROC_V3_EXCEPTIONS_V1, builds)
+      const mod = compileV3Module(source, program, memory, descriptor.exceptions === WASI_PROC_V3_EXCEPTIONS_V1, builds)
       return {
-        module: v3Module(mod), defaults,
+        module: v3Module(mod, compiling), defaults,
         ...(limits?.maxFuel !== undefined ? { maxFuel: limits.maxFuel } : {}),
         // A dynamic child runs to completion inside its parent's step, so it loads side modules
         // as a one-shot run does.
@@ -2807,10 +3634,10 @@ async function runWasiProcV3(options: ExecuteWasiProcV3Options, builds: RunBuild
       descriptorMaxMemoryBytes: descriptor.maxMemoryBytes,
       resolveChild(name) {
         if (!Object.hasOwn(effectivePackages, name)) return undefined
-        const exec = resolveExecutableWasm(cas, effectivePackages[name]!, readPart, name)
-        return child(exec.wasmHash, exec.bytes, exec.toolEnv ?? {}, exec.limits)
+        const exec = resolveExecutable(cas, effectivePackages[name]!, readPart, name)
+        return child(exec.wasmHash, exec.program, exec.toolEnv ?? {}, exec.limits)
       },
-      compileChild: bytes => child(computeBlobDagHash(bytes), bytes, {}),
+      compileChild: bytes => child(computeBlobDagHash(bytes), inHand(bytes), {}),
       commandBuild: name => Object.hasOwn(effectivePackages, name)
         ? resolveCommandBuild(cas, effectivePackages[name]!, readPart, name) : undefined,
       quantum: inputs.quantum,
@@ -2863,36 +3690,92 @@ async function runWasiProcV3(options: ExecuteWasiProcV3Options, builds: RunBuild
     // Resolve once per invocation, including synchronous restarts after a CAS/query fault.
     // The per-invocation cache does not confer any cross-log or cross-partition grants.
     const programs = new Map<string, ResolvedProgram | NotAProgramError>()
+    const compiling: RunPrograms = { awaited: new Set(), inPlace: descriptor.processes === WASI_PROC_V3_PROCESSES_V1 }
     const onMissing = (hash: string, parent?: string): never => { throw new MissingDependencyError(hash, 'cas', parent) }
-    const resolveProgram = (ref: string, bin?: string): ResolvedProgram => {
+    const program = (ref: string, bin?: string): ResolvedProgram => {
       const key = ref + '\0' + (bin ?? '')
       const cached = programs.get(key)
       if (cached instanceof NotAProgramError) throw cached
       if (cached !== undefined) return cached
       // No program is loaded for a run that only looks what it might ask
       if (attempt.past) throw new PendingProcQueryError('$ahead', null)
-      let exec: ReturnType<typeof resolveExecutableWasm>
-      try { exec = resolveExecutableWasm(cas, ref, readPart, bin) } catch (error) {
+      let resolved: ResolvedProgram
+      try {
+        const exec = resolveExecutable(cas, ref, readPart, bin)
+        options.observer?.program?.({
+          ref, bin: bin ?? '', wasmHash: exec.wasmHash, bytes: exec.program.read(), toolEnv: exec.toolEnv ?? {},
+          ...(exec.limits === undefined ? {} : { limits: exec.limits }),
+        })
+        const memory = wasiProgramMemory(descriptor, exec.limits)
+        resolved = {
+          mod: compiledFor(descriptor, exec.wasmHash, exec.program, memory, builds),
+          defaults: exec.toolEnv ?? {},
+          memory,
+          ...(exec.limits?.maxFuel === undefined ? {} : { maxFuel: exec.limits.maxFuel }),
+        }
+      } catch (error) {
         if (error instanceof NotAProgramError && programs.size < MAX_COMPILED_CACHE) programs.set(key, error)
         throw error
       }
-      options.observer?.program?.({
-        ref, bin: bin ?? '', wasmHash: exec.wasmHash, bytes: exec.bytes, toolEnv: exec.toolEnv ?? {},
-        ...(exec.limits === undefined ? {} : { limits: exec.limits }),
-      })
-      const memory = wasiProgramMemory(descriptor, exec.limits)
-      const resolved: ResolvedProgram = {
-        mod: compiledFor(descriptor, exec.wasmHash, exec.bytes, memory, builds),
-        defaults: exec.toolEnv ?? {},
-        memory,
-        ...(exec.limits?.maxFuel === undefined ? {} : { maxFuel: exec.limits.maxFuel }),
-      }
-      if (programs.size < MAX_COMPILED_CACHE) programs.set(key, resolved)
+      if (posix || programs.size < MAX_COMPILED_CACHE) programs.set(key, resolved)
       return resolved
+    }
+    // Under `posix-processes-v1` a run may start any number of programs, and to stop for each does all
+    // the work so far again. A stop prepares its program whole, and the second one for a child all
+    // small programs of the run's packages: loaded from this device's store, their builds asked for.
+    const posix = descriptor.processes === WASI_PROC_V3_PROCESSES_V1
+    let started = false, childStops = 0
+    const loadPrograms = async (): Promise<void> => {
+      const roots = [...new Set(Object.values(effectivePackages).map(ref => tryParseCasRef(ref) ?? ref))].filter(hash => HEX64_RE.test(hash))
+      await cas.ensureLoadedMany(roots, readPart)
+      const programs: { readonly source: string; readonly maxMemoryBytes: number }[] = []
+      for (const [name, ref] of Object.entries(effectivePackages)) {
+        try {
+          const { wasmHash, limits } = resolveExecutableIdentity(cas, ref, readPart, name)
+          programs.push({ source: wasmHash, maxMemoryBytes: wasiProgramMemory(descriptor, limits) })
+        } catch { /* not held here, or no program: found again if it is started */ }
+      }
+      // A kept build is the program whole, so only the others are read
+      const unbuilt = await builds?.askMains(programs, descriptor.exceptions === WASI_PROC_V3_EXCEPTIONS_V1) ?? programs.map(({ source }) => source)
+      await loadSmallBlobs(cas, [...new Set(unbuilt)], readPart)
+    }
+    const prepare = async (stop: PendingWasmCompileError | MissingDependencyError, ref: string, bin?: string): Promise<void> => {
+      const done = async (wait: typeof stop): Promise<boolean> => {
+        if (!(wait instanceof PendingWasmCompileError)) return loadWasiFault(cas, wait, readPart, hydrated)
+        await wait.compile()
+        return true
+      }
+      if (!await done(stop)) throw stop
+      // All the program waits for, one after the other
+      for (let i = 0; i < 4; i++) {
+        try {
+          const { mod } = program(ref, bin)
+          if (mod.bytes.byteLength > COMPILE_IN_PLACE_BYTES) await compileV3Async(mod)
+          break
+        } catch (error) {
+          // Anything else the start itself reports
+          if (!(error instanceof PendingWasmCompileError || error instanceof MissingDependencyError) || !await done(error)) break
+        }
+      }
+      if (started && ++childStops === 2) await loadPrograms()
+    }
+    const resolveProgram = (ref: string, bin?: string): ResolvedProgram => {
+      try {
+        const resolved = program(ref, bin)
+        started = true
+        return resolved
+      } catch (error) {
+        if (posix && (error instanceof PendingWasmCompileError || error instanceof MissingDependencyError)) {
+          const pending = error instanceof PendingWasmCompileError
+          throw new PendingWasmCompileError(() => prepare(error, ref, bin), pending ? error.compileSync : () => { throw error })
+        }
+        throw error
+      }
     }
     // Compiled on the first `zk_verify` (`ZkVerifierPendingError`), never for a run that makes none
     let zkVerifier: WasiProcessReceiptVerifier | undefined
     try {
+      const faults = new FaultReadAhead(cas, readPart, treeRoot, effectivePackages)
       // What a run stops for says what this device holds, never what the run is. Content it lacked is
       // progress each time; a compile may be repeated when its module was dropped in between.
       let lost = { hash: '', times: 0 }
@@ -2914,6 +3797,7 @@ async function runWasiProcV3(options: ExecuteWasiProcV3Options, builds: RunBuild
           treeRoot,
           packages: effectivePackages,
           pathInodes: inputs.packageInodes === 'path-v1',
+          posix: descriptor.processes === WASI_PROC_V3_PROCESSES_V1,
           timeMs,
           onMissing,
         })
@@ -2924,6 +3808,7 @@ async function runWasiProcV3(options: ExecuteWasiProcV3Options, builds: RunBuild
           fuel,
           writesAllowed,
           stagedWrites: Object.create(null) as SharedProcState['stagedWrites'],
+          stagedSizes: [],
           lookupUser: wasiProcUsers(context),
           userReads: new Map(),
           logReads: [],
@@ -2946,6 +3831,16 @@ async function runWasiProcV3(options: ExecuteWasiProcV3Options, builds: RunBuild
           zkVerifier,
           zkLoadable: options.zkVerifier !== undefined,
           builds,
+          chain: [],
+          outputs: [],
+          compiling,
+          openMarks: [],
+        }
+        if (descriptor.processes === WASI_PROC_V3_PROCESSES_V1) {
+          const running = () => shared.chain.at(-1)
+          shared.held = new HeldMemory(descriptor.maxMemoryBytes + POSIX_HELD_MEMORY_BYTES,
+            () => running()?.liveMemory() ?? 0, visit => { walkRun(shared, visit) }, bytes => { running()?.charge(bytes) })
+          vfs.hold(shared.held)
         }
         if (descriptor.queriesLog === true) {
           const cfsHints = isRecord(inputs.chronologFs) ? inputs.chronologFs : {}
@@ -2958,10 +3853,7 @@ async function runWasiProcV3(options: ExecuteWasiProcV3Options, builds: RunBuild
             queriesLog: true,
             askTopic: (topic, query) => askSharedTopic(shared, topic, query),
             canWrite: topic => shared.writesAllowed.has(topic),
-            stageWrites: (topic, writes) => {
-              ;(shared.stagedWrites[topic] ??= []).push(...writes)
-              return ERRNO_SUCCESS
-            },
+            stageWrites: (topic, writes, ended) => stageAll(shared, topic, writes, ended) ? ERRNO_SUCCESS : ERRNO_NOSPC,
             isAdmittedCas: hash => shared.admittedCas.has(hash),
             ...(typeof cfsHints.sourceTopic === 'string' ? { sourceTopic: cfsHints.sourceTopic } : {}),
             ...(typeof cfsHints.dbTopic === 'string' ? { dbTopic: cfsHints.dbTopic } : {}),
@@ -2976,7 +3868,7 @@ async function runWasiProcV3(options: ExecuteWasiProcV3Options, builds: RunBuild
         try {
           const exec = resolveProgram(descriptor.program, args[0])
           // The root program compiles before the run starts, not by stopping it
-          if (instantiate === undefined || exec.mod.dynamic) await compileV3Async(exec.mod)
+          if (instantiate === undefined || ownEngine(descriptor, exec.mod)) await compileV3Async(exec.mod)
           let res: ReturnType<typeof runSingleWasmInstance>
           try {
             res = runSingleWasmInstance(shared, exec, { args, env: { ...exec.defaults, ...env }, cwd, stdin }, 0, childBudget(shared, RUN_BUDGET, exec.maxFuel))
@@ -2996,7 +3888,7 @@ async function runWasiProcV3(options: ExecuteWasiProcV3Options, builds: RunBuild
           const commands = vfs.stagedVfsCommands(drive)
           await vfs.flushChronologWrites(blobs)
           const reads = readsSoFar(vfs, shared)
-          const cwdFile = vfs.tmpNodes.get('/.chronolog_cwd')?.file
+          const cwdFile = vfs.tmpNodes.get('/tmp/.chronolog_cwd')?.file
           // A path is short (PATH_MAX)
           const rawCwd = cwdFile !== undefined && cwdFile.byteLength <= 4096 ? (recordedText(cwdFile.bytes()) ?? '').trim() : ''
           const finalCwd = rawCwd.startsWith('/') ? (normPath(rawCwd) ?? undefined) : undefined
@@ -3040,6 +3932,7 @@ async function runWasiProcV3(options: ExecuteWasiProcV3Options, builds: RunBuild
           if (err instanceof MissingDependencyError) {
             lost = { hash: err.hash, times: err.hash === lost.hash ? lost.times + 1 : 1 }
             if (lost.times > MAX_LOSSES || !await loadWasiFault(cas, err, readPart, hydrated)) throw err
+            await faults.after(err)
             continue
           }
           if (err instanceof ZkVerifierPendingError && zkVerifier === undefined && options.zkVerifier !== undefined) {
@@ -3083,7 +3976,10 @@ async function runWasiProcV3(options: ExecuteWasiProcV3Options, builds: RunBuild
       throw error
     }
     const candidate = jetRes.value as { readonly output: JsonValue; readonly reads: WasiProcV3Reads }
-    if (jetRegistry!.shouldAudit(drvHash ?? intentId)) {
+    // What an engine refuses is a fact of the device. Only the canonical run says that a program is
+    // no program, so that answer is always checked, whatever the sample rate.
+    const refused = isRecord(candidate.output) && isModuleRejection(candidate.output.rejected)
+    if (refused || jetRegistry!.shouldAudit(drvHash ?? intentId)) {
       jetRegistry!.recordAudit()
       const oracle = await runCanonical()
       if (canonicalJson(candidate as unknown as JsonValue) !== canonicalJson(oracle as unknown as JsonValue)) {

@@ -1,3 +1,4 @@
+import { isBatch } from './batch-config.js'
 import { exactNames, needsTrackedBindingSync, syncTrackedBinding } from './release-migration.js'
 /**
  * Verified observations of a page log (docs/PAGE_OBSERVATIONS.md): a result bound to an exact set of
@@ -8,20 +9,22 @@ import { exactNames, needsTrackedBindingSync, syncTrackedBinding } from './relea
 import { decodeWholeEntry, encodeWholeEntry, type WholeEntry } from './entry-log.js'
 import { factFuelOf, foldEngineOptionsOf } from './domain-records.js'
 import { base64ToBytes, bytesToBase64, bytesToHex, sha256Sync, utf8 } from '@chronolog/canonical'
-import { decodeKernelCbor, DomainFoldEngine, encodeKernelCbor, type AuthorityOracle } from '@chronolog/kernel'
+import { decodeKernelCbor, DomainFoldEngine, type AuthorityOracle } from '@chronolog/kernel'
 import { canonicalJson, normalizeJsonValue, type JsonValue } from '@chronolog/protocol'
 import { casRef, computeCasHash, ContentAddressedStore, decodeCasNode, MemoryBytesStore, parseCasRef } from '@chronolog/records'
 // Each from its own module: the package index brings the process runtimes too
 import type { ReducerSandbox } from '@chronolog/materializer'
 import { normalizeObservationProjection, observationCoverageRelation, projectObservation, type ObservationProjection } from '@chronolog/materializer/observation-projection'
 import { MissingDependencyError } from '@chronolog/materializer/sandbox-errors'
-import { AUTHORITY_DOMAIN, genesisLogId, prepareAuthorityHooks, type BindRegister } from './datalog-authority.js'
+import { AUTHORITY_DOMAIN, prepareAuthorityHooks, type BindRegister } from './datalog-authority.js'
 import { compareAuthored } from './log-entries.js'
 import { LogAuthorityView } from './log-authority-view.js'
 import { bindingDerivations, ModulePrograms, queryTopics } from './log-programs.js'
 import { familyAdmission, familyRootOf, genesisRecordOf } from './log-session-genesis.js'
+import { BATCH_INTERPRETER_REF } from './program-registry.js'
 import type { DomainLogGenesis, DomainRecord } from './log-session-types.js'
 import { pageConsentProjection, PAGE_OUTBOX_TOPIC } from './page-outbox-program.js'
+import { genesisBytes, readGenesis } from './genesis-parts.js'
 
 const HASH = /^[0-9a-f]{64}$/u
 const REF = /^cas:sha256-[0-9a-f]{64}$/u
@@ -227,9 +230,10 @@ async function syncBindings(engine: DomainFoldEngine, view: LogAuthorityView, pr
     if (b.domain !== domain) continue
     if (!needsTrackedBindingSync(engine, b)) continue
     if (bindingDerivations(b) !== null) throw new Error('PAGE_OBSERVATION_UNSUPPORTED:derivations')
+    if (b.interpreterRef === BATCH_INTERPRETER_REF) throw new Error('PAGE_OBSERVATION_UNSUPPORTED:batch-program')
     const missing = await programs.missing(b)
     if (missing.length > 0) throw new MissingDependencyError(missing[0]!, 'cas')
-    const program = programs.forBinding(b)
+    const program = await programs.prepare(b)
     if (!engine.hasProgram(program.hash)) engine.registerProgram(program)
     await syncTrackedBinding(engine, b, programs, exact)
   }
@@ -308,7 +312,7 @@ export async function projectFolded(folded: Folded, projection: PageObservationP
   }
   const hash = engine.getBinding(p.topic)
   const program = hash === undefined ? undefined : folded.programs.get(hash, engine.domain)
-  if (program === undefined) throw new Error(`PAGE_OBSERVATION_TOPIC_NOT_QUERYABLE:${p.topic}`)
+  if (program === undefined || isBatch(program)) throw new Error(`PAGE_OBSERVATION_TOPIC_NOT_QUERYABLE:${p.topic}`)
   const states = engine.topicStates(true)
   const value = await program.query(states.get(p.topic), p.input, {
     topic: p.topic, topics: queryTopics(states), topicPrograms: engine.topicPrograms(), label: engine.label,
@@ -351,7 +355,7 @@ export async function createPageObservation(input: {
   const folded = await foldPageDomain({ ...input, cas: input.programCas, reuse: false })
   const result = await projectFolded(folded, projection)
   const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
-  const genesisHash = await cas.put(encodeKernelCbor(input.genesis), [], 'public')
+  const genesisHash = await cas.put(genesisBytes(input.genesis), [], 'public')
   const section = async (domain: string, facts: readonly WholeEntry[]) => ({ domain, facts: await Promise.all(authoredOrder(facts).map(f => cas.put(encodeWholeEntry(f), [], 'public'))) })
   const programs = programContent(folded.view.bindings(Number.MAX_SAFE_INTEGER).values(), input.domain)
   for (const h of programs) await copyClosure(input.programCas, cas, h)
@@ -439,11 +443,11 @@ export interface VerifyPageObservationOptions {
   readonly recipient?: string
 }
 
-async function readGenesis(cas: ContentAddressedStore, c: PageObservationCertificate): Promise<DomainLogGenesis> {
+async function sourceGenesis(cas: ContentAddressedStore, c: PageObservationCertificate): Promise<DomainLogGenesis> {
   const node = await readNode(cas, parseCasRef(c.page.genesisRef))
   if (node.links.length !== 0) throw new Error('PAGE_OBSERVATION_GENESIS_INVALID')
-  const genesis = decodeKernelCbor(node.bytes) as DomainLogGenesis
-  if (genesis === null || typeof genesis !== 'object' || genesisLogId(genesis as unknown as Record<string, unknown>) !== c.source || genesis.logId !== c.source) throw new Error('PAGE_OBSERVATION_SOURCE_MISMATCH')
+  const genesis = readGenesis(node.bytes)
+  if (genesis.logId !== c.source) throw new Error('PAGE_OBSERVATION_SOURCE_MISMATCH')
   return genesis
 }
 
@@ -475,7 +479,7 @@ export async function verifyPageObservation(packet: PageObservationPacket, optio
   const cas = options.cas ?? new ContentAddressedStore({ store: new MemoryBytesStore() })
   await loadPacket(packet, cas)
   const id = await putPageCertificate(cas, certificate)
-  const genesis = await readGenesis(cas, certificate)
+  const genesis = await sourceGenesis(cas, certificate)
   const sandbox = await sandboxFor(options.sandbox)
   const consent = await verifyConsent(cas, certificate, sandbox)
   const { authority, facts } = await readManifest(cas, certificate)

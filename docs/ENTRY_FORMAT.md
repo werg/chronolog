@@ -62,8 +62,7 @@ refused and has an outcome, a vote with one says nothing and keeps its place in 
 
 ## 2. Hashes
 
-A tree of salted parts. A seat in the ledger's state is built the same way, with uses of its own. The genesis is one too, without head and seal: the log's
-id is `K(genesis)` over the root of its parts. `K(use)` is keyed
+A tree of salted parts. A seat in the ledger's state is built the same way, with uses of its own, and so is a log's genesis (below). `K(use)` is keyed
 BLAKE3 with the key `BLAKE3("chronolog/entry/v2/<use>")`.
 
 ```
@@ -82,6 +81,33 @@ id     = K(id)     over  BLAKE3(CBOR(head)) ‖ root
 - A way has at most 10 digests, checked before anything is hashed, and what is shown must be canonical CBOR.
 - **A shown part proves that the author signed it, not that it counted.** The rest of the entry could make it none, for example a second part with the
   same name. That it counted, the domain's `history` proves, which has one item for each entry.
+
+**A log's genesis is such a tree without head and seal.** The log's id is `K(genesis)` over the root of its parts, so one of them can be shown without the
+others, for example who signs for the log. Its bytes are `CBOR([seed, parts])`, wherever it is stored or sent. Built (`packages/kernel/src/genesis.ts`), with vectors in
+`packages/kernel/vectors/genesis-v1.json`.
+
+| Part | Holds |
+|---|---|
+| `creator` | The public key that made the log |
+| `account` | The account it signed in as |
+| `created` | The date in ms |
+| `rules`, `roles` | The hashes of the rules and of the roles it starts with |
+| `grants` | What it grants from its start |
+| `signers` | Whose keys change who signs, and who counts the days |
+| `finality` | What makes the authority final |
+| `signals` | The domain whose readers get the live signals |
+| `issuers` | The keys whose word on an account it takes |
+| `skew` | How old such a word may be, in ms |
+| `rate` | How much one person may write |
+| `origin` | What it is a copy of, and of which moment |
+| `domains` | How many domains follow |
+| `domain/<name>` … | Each domain's first record, by name in ascending order. Exactly one is the default |
+
+- **All of them are always there, in this order,** each with one value: `null` where the log has none. A genesis with a part missing, twice, in another
+  place or with another name is none.
+- A key or a hash is bytes, never text: whatever a session writes as 32 bytes or more in lowercase hex. A table whose rows are about keys or people
+  (`proofs` and the helpers' `weights` in `signers`) is a list of pairs, ascending by the text a session has for them.
+- At most 1,000 domains, so the way stays within 10 digests.
 
 BLAKE3 for whatever a proof opens, SHA-256 for people's ids and for content. The page's thread uses
 a small implementation of our own.
@@ -383,7 +409,7 @@ together with others, so that a shown one stays small.
 | `list/n` = copy, date | The voter lists this copy of an entry. In the order of dates, then of copies. The date is `null` where the entry shows none (a hidden author), and those come first. No copy stands there twice |
 | `also` = [vote, …] | The voter lists what those votes list, by their ids, ascending, each once and at least one |
 | `closed` = T | The voter has listed everything dated up to and including T that it ever will |
-| `root` = F, A, R | The domain's root R at the cut F, under the authority as of A. With F = `null` an early one, see below |
+| `root` = F, A, R, P | The domain's root R at the cut F, under the authority as of A. P is the hash of what the signer made of that state for who waits for it (a picture of the page, as it is stored), or `null`. With F = `null` an early one, see below; it has no P |
 | `seen` = [vote, …] | The last votes of others that the voter had: by their ids, ascending, each once, 1 to 16 |
 | `place/n` = topic, `after`, `from`, entry | What comes next in one topic's history |
 | `agree/n` = topic, `after`, `from`, try, step, answer | A step of an agreement on what the first votes left open. For a proposal three more values: `backed`, votes, through |
@@ -432,7 +458,7 @@ a long list travels once and not once for each validator.
 - An honest validator names only votes it holds, and only when it could list everything in them itself at that moment. Wherever a vote goes, the ones it
   names go along, each once, checkpoints and certificates included.
 - **It names none dated up to a time that it closes,** with this vote or one before, and lists those entries singly. Votes dated up to a checkpoint's cut
-  aren't kept, and whoever starts there would wait for the named one for good. With this rule a vote that names an old one lies behind the checkpoint itself.
+  aren't kept but for a few, and whoever starts there would have to ask for the named one. With this rule a vote that names an old one lies behind the checkpoint itself.
 - It also names only votes sealed under the same epoch as its own, and otherwise lists the entries singly. Somebody who joined in between might be able
   to open the one and never the other.
 - A vote that comes along because another one names it is taken in whoever signed it, also from somebody who no longer has a vote. Then it counts only
@@ -446,10 +472,19 @@ a long list travels once and not once for each validator.
 is what enough validators have reached together.
 
 - A vote without `closed` closes nothing, so a validator can list and show its clock before it closes.
-- T is never later than the vote's own date.
+- **A vote speaks of nothing dated later than itself.** T is never later than its own date, and a listing counts for nothing if the entry's date is later than
+  the vote's, not even by 1 ms. The same holds where the listing hides the date, once somebody who can open the entry sees it. An honest voter waits until
+  its clock is there, and then lists the entry. So no vote dated up to a cut says anything about what comes after it.
 - Along one validator's chain it never goes back: a smaller T changes nothing.
 - **Whether a listing comes before or after a `closed` is decided by the chain, never by which arrived first.** A listing after a `closed` that covers its
   date never makes the entry accepted, and on a second branch of a chain neither.
+- **A voter that lied says nothing from the lie on:** of two votes that prove it, from the date of the earlier one. What it said before still counts.
+
+**Starting at a cut F.** A device that has the state at F needs only the votes dated after it. Of those before it needs, of each voter, the last one, the two that
+prove a lie, and those that later ones name in `also`. It takes nobody's word for that: every vote is signed, and the first one after F names the one before it. If
+somebody gives an older one as the last, a vote is missing, and the device asks for it. If somebody keeps a lie back, the device knows as much as anybody else who
+hasn't seen it. It then decides everything after F as a device does that holds all votes. Where a later vote lists a copy with a hidden date that it doesn't
+have, it asks for that copy: once open, it may show that it's dated up to F and settled.
 
 **A root with a cut can be shown without the listings.** The head, `under` and `root` with their ways to the entry's root, and the seal are enough to count it.
 In a private domain the digest over the sealing goes along, since the signature is over the copy.

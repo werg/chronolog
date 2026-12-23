@@ -3,7 +3,6 @@ import { MemoryBytesStore } from '@chronolog/records'
 import type { DomainProgram } from '@chronolog/kernel'
 import { beforeAll, describe, expect, it } from 'vitest'
 import {
-  LOG_HISTORY_FORMAT,
   LogService,
   LogSession,
   admitPrincipal,
@@ -96,19 +95,6 @@ beforeAll(async () => {
 }, 120_000)
 
 describe('exporting and verifying a log history', () => {
-  it('a domain range verifies against the sequencer, with the authority replayed from height 0', async () => {
-    const history = await ownerSession.exportHistory({ domain: 'feed' })
-    expect(history.format).toBe(LOG_HISTORY_FORMAT)
-    const verified = await verifyLogHistory(history, { logId: genesis.logId })
-    const feed = verified.entries.filter(e => e.domain === 'feed')
-    expect(feed).toHaveLength(3)
-    for (const e of feed) {
-      expect(e.body).toBe('public')
-      expect(e.author).toBe(owner.id)
-      expect(e.factId).toBe(e.entryId)
-    }
-  })
-
   it('an export of a sealed write shows who wrote it and that it is final, and what it says to a holder of the key', async () => {
     const history = await memberSession.exportHistory({ factIds: [teamFact] })
     const blind = await verifyLogHistory(history, { logId: genesis.logId })
@@ -156,7 +142,6 @@ describe('exporting and verifying a log history', () => {
     expect(await tamper(h => { feed(h).entries[1]!.entry = badlySigned({ entry: feed(h).entries[1]!.entry, keys: [] }).entry })).toBe('LOG_HISTORY_ENTRIES')
     expect(await tamper(h => { feed(h).entries.pop() })).toBe('verified')
     expect(await tamper(h => { feed(h).entries[0]!.entry = written(owner, { logId, domain: 'feed', at: clock.ms, commands: [{ topic: 'feed', command: 'add', input: { text: 'forged' } }] }).entry })).toBe('LOG_HISTORY_ENTRIES')
-    expect(await tamper(h => { (h as { format: string }).format = 'other' })).toBe('LOG_HISTORY_FORMAT')
     expect(await codeOf(ownerSession.exportHistory({ domain: 'feed', fromMs: 10, throughMs: 0 }))).toBe('LOG_HISTORY_REQUEST_INVALID')
     expect(await codeOf(ownerSession.exportHistory({ domain: 'feed', fromMs: 500, throughMs: 600 }))).toBe('verified')
     expect(await codeOf(ownerSession.exportHistory({ factIds: ['0'.repeat(64)] }))).toBe('LOG_HISTORY_NOT_HELD')

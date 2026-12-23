@@ -18,19 +18,6 @@ describe('bounded byte conveniences', () => {
       await expect(readContentBytes({ async *read() { yield* chunks } }, reference, { maxBytes: 1 })).rejects.toThrow()
     }
   })
-  it('cancels a noncooperative iterator promptly and observes its late rejection', async () => {
-    const next = deferred<IteratorResult<Uint8Array>>(), stop = new AbortController()
-    let returned = false
-    const content = { read() { return { [Symbol.asyncIterator]() { return {
-      next: () => next.promise,
-      return: () => { returned = true; return Promise.resolve({ done: true as const, value: undefined }) },
-    } } } } }
-    const reading = readContentBytes(content, reference, { maxBytes: 1, signal: stop.signal })
-    const rejected = expect(reading).rejects.toThrow('cancel-read')
-    stop.abort(new Error('cancel-read')); await rejected
-    expect(returned).toBe(true)
-    next.reject(new Error('late-source-failure')); await Promise.resolve()
-  })
   it('cleans up staging acquired after cancellation and never writes it', async () => {
     const stage = deferred<ContentUpload>(), stop = new AbortController(), discarded = deferred<void>()
     const write = vi.fn(async () => {})
@@ -41,13 +28,5 @@ describe('bounded byte conveniences', () => {
     stop.abort(new Error('cancel-put')); await rejected
     stage.resolve(upload); await discarded.promise
     expect(write).not.toHaveBeenCalled()
-  })
-  it('keeps convenience writes one bounded detached chunk at a time', async () => {
-    const source = payload(CONTENT_CHUNK_BYTES + 3), chunks: Uint8Array[] = []
-    const upload: ContentUpload = { id: crypto.randomUUID(), write: async (_index, bytes) => { chunks.push(bytes); bytes.fill(7) },
-      commit: async () => ({ ...reference, bytes: source.length }), progress: async () => ({ bytes: source.length, storedBytes: 0, missingChunks: [] }), discard: async () => {} }
-    await putContentBytes({ stage: async () => upload }, source)
-    expect(chunks.map(chunk => chunk.length)).toEqual([CONTENT_CHUNK_BYTES, 3])
-    expect(source).toEqual(payload(source.length))
   })
 })

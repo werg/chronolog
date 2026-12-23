@@ -1,7 +1,12 @@
 import type { defaultTrackRule } from './release-track.js'
+import type { BlobReference } from './content-bytes.js'
+import type { LogStanding } from './authority-standing.js'
 import type { PrincipalId } from '@chronolog/canonical'
-import type { LogCheckpointClaim, ExportedViewCut, QuorumState } from './log-signatures.js'
-import type { AnchorEquivocation, AnchorStatement, ResolvedSettlement, SettlementPolicy } from './log-anchors.js'
+import type { EarlierVotes } from './log-session-checkpoint-format.js'
+import type { ShownEntry, ShownStep } from '@chronolog/state-tree/path-check'
+import type { ExportedViewCut, QuorumState } from './log-signatures.js'
+import type { ResolvedSettlement, SettlementPolicy } from './log-anchors.js'
+import type { VoteFork } from './vote-book.js'
 import type { PackedCertificate, SequencePolicy } from './settled-sequence.js'
 import type { SequenceConflict, SequenceWait } from './sequence-runtime.js'
 import type { CleanForkReconstructionResult } from '@chronolog/derivations'
@@ -18,7 +23,7 @@ import type { GenesisSigners } from './authority-signers.js'
 import type { AuthorityRegisters } from './datalog-authority.js'
 import type { BindRegister, AuthorityAssertion, AuthorityRejection, GenesisGrant, JoinAttestation, SignedHostRequest } from './datalog-authority.js'
 import type { ResultNode } from './log-result-nodes.js'
-import type { ModuleProgram } from './log-programs.js'
+import type { LogProgram } from './log-programs.js'
 import type { DerivationTableOptions, DerivePolicy } from '@chronolog/materializer/derivation-table'
 import type {
   LogPrincipalIdentity,
@@ -40,7 +45,7 @@ export interface AuthorityChange {
 
 /**
  * How a domain is ordered (docs/SOVEREIGN_DOMAINS.md §2): in authored order `(authorTime, factId)`,
- * final under anchor statements; or by the certified batches of its verifier (`settled-sequence`), with
+ * final by its signers' votes; or by the certified batches of its verifier (`settled-sequence`), with
  * the facts none has settled yet on top in authored order.
  */
 export type OrderingLane = 'authored-order' | 'settled-sequence'
@@ -54,9 +59,6 @@ export interface VerifierBinding {
   readonly verifier: string
   readonly policy: SettlementPolicy | SequencePolicy
 }
-
-/** How far a reader of a domain's anchor statements came (`LogSession.peerAnchorsSince`). */
-export interface PeerAnchorCursor { readonly book: object; readonly at: number }
 
 /** A binding that finalizes authored order: the only kind the authority domain takes. */
 export interface AnchorBinding extends VerifierBinding {
@@ -101,7 +103,7 @@ export interface DomainOptions {
   readonly domain: string
   readonly topics: readonly string[]
   readonly isDefaultDomain?: boolean
-  /** Who anchors the domain, or certifies its order; default the log's `finality`. */
+  /** Who votes on the domain, or certifies its order; default the log's `finality`. */
   readonly finality?: SettlementPolicy | SequencePolicy
   /** Default `DEFAULT_DOMAIN_PRIVACY` (public, times and authors shown, stored and relayed, no exports). */
   readonly privacy?: Partial<DomainPrivacy>
@@ -142,10 +144,10 @@ export interface ForkBase {
 export type LogChangeSource = 'local' | 'store'
 
 export interface DomainLogGenesis {
-  readonly v: 2
-  /** Hash of every other genesis field (`computeGenesisLogId`): the log id commits to them all. */
+  /** Over the parts all the others are (`genesisLogId`). */
   readonly logId: string
-  readonly nonce: string
+  /** 32 random bytes (hex) that the parts' salts are made of: whoever is shown one part learns nothing of the others. */
+  readonly seed: string
   readonly creatorPublicKeyHex: string
   readonly createdAtMs: number
   /** The authority rule set the log starts under (a CAS ref: `STANDARD_AUTHORITY_RULES_REF`). */
@@ -161,7 +163,7 @@ export interface DomainLogGenesis {
   readonly signers: GenesisSigners
   /** What makes the authority domain final (`authorityRecordOf`). */
   readonly authorityFinality: AnchorBinding
-  /** The application domains' initial records (the authority domain's is `authorityRecordOf`). */
+  /** The application domains' initial records, by name (the authority domain's is `authorityRecordOf`). Exactly one is the default. */
   readonly domains: readonly DomainRecord[]
   /** The domain whose readers get the log's live signals, sealed under its key group when it has one. */
   readonly signals: string
@@ -175,7 +177,7 @@ export interface DomainLogGenesis {
 
 export interface CreateDomainLogOptions {
   /**
-   * Who anchors the authority domain and every domain that names no `finality` of its own
+   * Who votes on the authority domain and every domain that names no `finality` of its own
    * (default `DEFAULT_SETTLEMENT`: the log's owners and admins, a majority).
    */
   readonly finality?: SettlementPolicy
@@ -258,29 +260,35 @@ export interface BootRequest {
   readonly logId: string
   /** Who asks, signed for this request alone (`boot`): a member's answer holds what it may read. Without it, or from someone who may read nothing, the public part. */
   readonly reader?: SignedHostRequest<null>
-  /** Whose checkpoints it takes, by the ids of their keys; everybody's without it. */
-  readonly trustedClaimers?: ReadonlySet<PrincipalId>
   /** The service cursor this device holds per domain: the answer's delta starts after it. */
   readonly cursors?: Readonly<Record<string, string>>
-  /**
-   * Per domain whose chains this device holds from a checkpoint's heads: per signer
-   * (`[id of its key, seq]`), the first statement it reads (`pullAfter`'s `anchorsFrom`).
-   */
-  readonly anchorsFrom?: Readonly<Record<string, readonly (readonly [string, number])[]>>
   /** `false`: the reader replays from the genesis, so the answer offers no checkpoints (and its delta starts where the reader stands). */
   readonly checkpoints?: boolean
+  /** `true`: the page draws from pictures, so the answer brings those beside its checkpoints, before what the checkpoints consist of. */
+  readonly pictures?: boolean
 }
 
-/** A checkpoint of a domain's final state through `throughMs`, signed by its publisher. */
+/**
+ * A state of a domain that others start from: its root as the log's signers signed it, in their votes, and where to find what goes along with it.
+ * Who takes it checks the votes first (`checkRoot`), and all else against the root.
+ */
 export interface LogCheckpoint {
-  readonly throughMs: number
-  readonly stateRoot: string
-  readonly claim: LogCheckpointClaim
-  readonly bundle?: { readonly roots: readonly string[]; readonly refs: readonly unknown[] }
-}
-/** A checkpoint as its publisher hands it to the service. */
-export interface PublishedCheckpoint extends LogCheckpoint {
   readonly domain: string
+  /** Up to when the state has everything: who starts there needs the entries dated later. Nobody signs it here, it stands under the root as well. */
+  readonly throughMs: number
+  /** One of each signer, enough of them, all with the same root. */
+  readonly votes: readonly ShownEntry[]
+  /** Votes from before the state's cut that who starts there still needs: the service gives them with the later ones. */
+  readonly before: EarlierVotes
+  /** The authority's comes with the log's steps, from the genesis to the one these votes stand under. */
+  readonly steps?: readonly ShownStep[]
+  /** Where its hints are (`encodeCheckpointBundle`). */
+  readonly bundle?: { readonly roots: readonly string[]; readonly refs: readonly unknown[] }
+  /** Where readers get the answers a page draws from before it has the state (`Picture`). Gone once one of the domain's entries is withdrawn or hidden: it may show it. */
+  readonly picture?: BlobReference
+}
+/** A checkpoint as a signer hands it to the service. */
+export interface PublishedCheckpoint extends LogCheckpoint {
   /** The top part of its state, which leads to all others and to the content they name: the service goes on handing it out when the entries that brought it are gone. Null for the authority. */
   readonly state: string | null
 }
@@ -289,23 +297,19 @@ export interface BootResponse {
   /** The whole keys of who signed the entries and votes here, each once. */
   readonly keys: readonly WholeKey[]
   /**
-   * The domains answered from their beginning: how many entries, anchor statements and votes this answer
+   * The domains answered from their beginning: how many entries and votes this answer
    * carries of them (an answer cut short on its way is not taken for the page), and whether more
-   * follow `cursors`, `anchorCursors` and `voteCursors`.
+   * follow `cursors` and `voteCursors`.
    */
-  readonly firstPages: Readonly<Record<string, { readonly entries: number; readonly anchors: number; readonly votes: number; readonly more: boolean }>>
+  readonly firstPages: Readonly<Record<string, { readonly entries: number; readonly votes: number; readonly more: boolean }>>
   readonly deltaEntries: Readonly<Record<string, readonly StoredLogEntry[]>>
   /** Where each domain's delta ended (pass back as `BootRequest.cursors` or to `pullAfter`). */
   readonly cursors: Readonly<Record<string, string>>
-  /** Where each domain's first page of anchors ended (pass as `pullAfter`'s `anchorsAfter`). */
-  readonly anchorCursors?: Readonly<Record<string, string>>
   /**
-   * Anchor statements the service holds, per domain (the authority domain included): the first
-   * page. None for a domain offered a checkpoint to a device with no cursor there: it reads them
-   * from the heads the checkpoint names once it starts from it (docs/FINALITY.md).
+   * The votes on each domain (the authority domain included), the first page, and where it ended
+   * (`pullAfter`'s `votesAfter`). None for a domain offered a checkpoint to a device with no cursor
+   * there: it reads them from the cut on once it starts from it (docs/FINALITY.md).
    */
-  readonly anchors: Readonly<Record<string, readonly AnchorStatement[]>>
-  /** The votes on each domain, as `anchors`, and where they ended (`pullAfter`'s `votesAfter`). */
   readonly votes: Readonly<Record<string, readonly StoredLogEntry[]>>
   readonly voteCursors: Readonly<Record<string, string>>
   readonly bestCheckpoints: Readonly<Record<string, LogCheckpoint | null>>
@@ -338,6 +342,8 @@ export interface PublishedExportView {
   readonly quorumState?: QuorumState
 }
 export interface ExportedViewPage extends PublishedExportView {
+  /** The genesis of the log, which the cut is checked against. Whoever publishes a view of a private log shows it with the view. */
+  readonly genesis: DomainLogGenesis
   readonly entries: readonly { readonly key: Uint8Array; readonly value: Uint8Array | null }[]
   readonly next: Uint8Array | null
 }
@@ -392,8 +398,10 @@ export type RestoreStep = 'begin' | 'records' | 'complete' | 'abort'
 export type RestoreProgress = Readonly<Record<string, number>>
 export interface RestorePage {
   readonly domain: string
-  readonly entries: readonly StoredLogEntry[]
-  /** The whole keys of who signed them, each once. */
+  readonly entries?: readonly StoredLogEntry[]
+  /** Votes on `domain`, as they were given. */
+  readonly votes?: readonly Uint8Array[]
+  /** The whole keys of who signed these, each once. */
   readonly keys: readonly WholeKey[]
 }
 
@@ -453,11 +461,11 @@ export interface RelayedSignal {
   readonly sentAtMs: number
 }
 
-/** What a service offers a log creator: its clock, its anchoring key and its guest-attestation issuer key, when it has them. */
+/** What a service offers a log creator: its clock, the key it votes with and its guest-attestation issuer key, when it has them. */
 export interface LogServiceInfo {
   readonly nowMs: number
-  /** The key the service signs anchors with, for logs whose settlement policy lists it (`notaryPolicy`). */
-  readonly anchorKeyHex?: string
+  /** The key the service votes with, for logs whose settlement policy lists it (`notaryPolicy`). */
+  readonly voterKeyHex?: string
   /** The key the service signs guest join attestations with (a log's default `trustedIssuers`). */
   readonly issuerPublicKeyHex?: string
 }
@@ -492,9 +500,12 @@ export interface StartingEpochKey {
 }
 
 export type AuthorityFactResult =
-  | { readonly ok: true; readonly entry: EntryReceipt; readonly factId: string; readonly authorityPage?: PullAfterResponse; readonly deduplicated?: boolean }
+  /** `standing`: how the author stands now, where it has no right to read the log (`LogService.standing`). */
+  | { readonly ok: true; readonly entry: EntryReceipt; readonly factId: string; readonly authorityPage?: PullAfterResponse; readonly deduplicated?: boolean; readonly standing?: LogStanding }
   | { readonly ok: false; readonly code: AuthorityRejection | 'ENTRY_INVALID' | 'INVALID_SIGNATURE' | 'DUPLICATE_FACT' | 'LOCKBOX_REJECTED' | 'CONTENT_UNAVAILABLE' | 'BEFORE_GENESIS'; readonly reason: string }
   | { readonly ok: false; readonly code: 'FACT_FROM_FUTURE'; readonly retryAtMs: number; readonly reason: string }
+  /** By a key that is not on the page, whose clock is behind: it dates the fact by `nowMs` and sends it again. */
+  | { readonly ok: false; readonly code: 'FACT_STALE'; readonly nowMs: number; readonly reason: string }
 
 /**
  * What `LogSession.rebindTopic` did: `submitted: false` when the topic already ran the program (no
@@ -506,9 +517,16 @@ export type AuthorityFactResult =
  */
 export type BindTopicResult = AuthorityFactResult | RebindTopicResult
 
+/**
+ * What the device that binds a batch program finds before it writes anything: the program can't take over what the topics hold now, or it doesn't take what it is
+ * to begin with (or can't run at all). In the log the first would leave the program before in place, and the second a program that begins with nothing.
+ */
+export interface BatchBindRefused { readonly ok: false; readonly code: 'BATCH_PROGRAM_NOT_FOLLOWED' | 'BATCH_GENESIS_REFUSED'; readonly reason: string }
+
 export type RebindTopicResult =
   | { readonly ok: true; readonly submitted: false; readonly programHash: string }
   | { readonly ok: true; readonly submitted: true; readonly programHash: string; readonly factId: string }
+  | BatchBindRefused
   | Extract<AuthorityFactResult, { readonly ok: false }>
 
 export interface LogSessionSnapshot {
@@ -526,7 +544,7 @@ export interface LogSessionSnapshot {
     /** The program hash each bound topic runs. */
     readonly topicPrograms: ReadonlyMap<string, string>
     /** The program a topic runs, if this device can run it. */
-    programOf(topic: string): ModuleProgram | undefined
+    programOf(topic: string): LogProgram | undefined
     /** Each topic's cryptographic state commitment digest (changes on any state mutation, including out-of-order concurrent inserts). */
     readonly topicRoots: ReadonlyMap<string, string>
     /** The fold's topic and author heads at the capture, as programs read them: `topics` has each written topic's last accepted write, as `LogEntry.expects` names it. */
@@ -568,7 +586,7 @@ export interface DomainReadEvidence {
   /**
    * `local-replay`: this device folded every fact itself (with the derivation answers and claims its
    * replica policy takes). `checkpoint-trusted`: it started from a checkpoint whose claim a principal
-   * entitled to anchor the domain signed, and folded the facts after it.
+   * entitled to vote on the domain signed, and folded the facts after it.
    */
   readonly computation:
     | { readonly kind: 'local-replay' }
@@ -724,6 +742,11 @@ export interface LogSessionOptions {
    * private domain it has to be a member that holds the group's key.
    */
   readonly orderingKey?: OrderingKey
+  /**
+   * How long this device gathers what others hold before its first batch, once a step of the log's signers makes it an
+   * orderer in place of another (default: ten minutes). What it isn't shown by then falls away.
+   */
+  readonly gatherMs?: number
   readonly host?: LogServiceApi | null
   /**
    * The log's genesis (checked against `logId`). Without a service the session needs it here; with
@@ -737,7 +760,7 @@ export interface LogSessionOptions {
   readonly now?: () => number
   /**
    * The device's compute pool (`@chronolog/kernel` compute-pool.ts). While its workers run, the
-   * signatures of a batch of peer or service facts and anchor statements are checked there first
+   * signatures of a batch of peer or service facts are checked there first
    * and the session's own checks find the receipts. Nothing it accepts or rejects changes.
    */
   readonly computePool?: ComputeRunner | null
@@ -780,7 +803,7 @@ export interface LogSessionOptions {
        */
       readonly attest?: boolean | 'deferred' | 'own'
       /**
-       * Chronolog's pinned receipt verifier (`assets/sequence-verifier.wasm`, refused
+       * Chronolog's pinned receipt verifier (`assets/receipt-verifier.wasm`, refused
        * unless it hashes to the pinned digest) and the jet images this replica trusts. With it, a
        * `wasi-proc-v3` derivation can verify a process proof in-process (`chronolog_proc.zk_verify`,
        * a fixed charge: `zk verify` in a shell); without it such a run faults and this replica
@@ -826,11 +849,12 @@ export interface LogSessionOptions {
    */
   readonly store?: BytesStore
   /**
-   * What `orderingKey` signed, opened for this log and that key: a sequencer's batches are written
-   * there before anyone sees them, and none is signed that the journal can't answer for. A key found
-   * in use elsewhere, or a journal that is a copy from before, makes `publishBatches` throw
-   * (`CONSENSUS_SIGNED_ELSEWHERE`, `CONSENSUS_JOURNAL_BEHIND`), and nothing is signed. Without a
-   * journal only `store` remembers what was signed, so a copy of it that is started again can sign twice.
+   * What `orderingKey` signed, opened for this log and that key. A sequencer's batches and the votes in
+   * every committee are written there before anyone sees them, and none is signed that the journal can't
+   * answer for. `joinCommittee` needs it. A key found in use elsewhere, or a journal that is a copy from
+   * before, makes `publishBatches` throw (`CONSENSUS_SIGNED_ELSEWHERE`, `CONSENSUS_JOURNAL_BEHIND`), and
+   * nothing is signed. A sequencer without a journal has only `store` to remember what was signed, so a
+   * copy of it that is started again can sign twice.
    */
   readonly signing?: ProtocolStepJournal
   /**
@@ -940,6 +964,8 @@ export interface PendingOutboxItem {
   row: KeptEntry
   /** Its key in the session's store, when it has one. */
   readonly seq?: number
+  /** The session that wrote it, when its store is shared (`StoredOutboxItem.writer`). */
+  readonly writer?: string
 }
 
 export interface SettledCommand {
@@ -1016,15 +1042,11 @@ export interface InvalidLogEntry {
 /** A page of a domain's entries after a service cursor (the cursor only pages: it is the service's own, unsigned). */
 export interface PullAfterResponse {
   readonly entries: readonly StoredLogEntry[]
-  /** Anchor statements the service holds for the domain past the statement cursor (`anchorsAfter`). */
-  readonly anchors: readonly AnchorStatement[]
   /** The whole keys of who signed the entries and votes here, each once. */
   readonly keys: readonly WholeKey[]
   readonly more: boolean
   /** Pass back to continue after this page. */
   readonly next: string
-  /** Pass back as `anchorsAfter`. */
-  readonly nextAnchors: string
   /** The votes on the domain that the service holds past `votesAfter` (docs/ENTRY_FORMAT.md §11): they come along, so they cost no request of their own. */
   readonly votes: readonly StoredLogEntry[]
   /** Pass back as `votesAfter`. */
@@ -1042,7 +1064,7 @@ export interface DomainFinality {
   readonly finalCount: number
   /** The signers for the next time to finalize. */
   readonly signers: readonly string[]
-  /** Signers whose statements would move the cut. */
+  /** Signers whose votes would move the cut. */
   readonly waitingOn: readonly PrincipalId[]
   /**
    * What this device lacks to decide anything past the domain's base: `authority-history`, the
@@ -1052,7 +1074,8 @@ export interface DomainFinality {
   readonly lacking?: 'authority-history'
   /** Facts refused as late. */
   readonly refused: number
-  readonly equivocations: readonly AnchorEquivocation[]
+  /** Per signer that lied (two votes after the same one, or one dated no later than the one it follows), the proof: nothing it said from there on counts. */
+  readonly forks: readonly VoteFork[]
   /** For a domain that is or was on the `settled-sequence` lane. `policy` is then null while a sequence policy is in force. */
   readonly sequence?: DomainSequence
 }
@@ -1068,7 +1091,7 @@ export interface CertificatePage {
   readonly tip: { readonly height: number; readonly head: string } | null
 }
 
-/** Whether anything can make the domain final: anchor signers, or a verifier that certifies its batches. */
+/** Whether anything can make the domain final: signers who vote, or a verifier that certifies its batches. */
 export function canBeFinal(finality: Pick<DomainFinality, 'policy' | 'sequence'>): boolean {
   return finality.policy !== null || finality.sequence !== undefined
 }

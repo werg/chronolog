@@ -107,14 +107,14 @@ async function pageLog() {
     all: (sql, params) => db.prepare(sql).all(...(params as never[])) as Record<string, unknown>[],
     transaction: fn => { db.exec('BEGIN'); try { const r = fn(); db.exec('COMMIT'); return r } catch (e) { db.exec('ROLLBACK'); throw e } },
   })
-  const host = openLogServiceHost({ identity: createLogIdentity(), store })
+  const host = openLogServiceHost({ origins: ['http://page.test'], identity: createLogIdentity(), store })
   const owner = createLogIdentity()
   const genesis = await createLog(host, {
     creator: owner,
-    // The host notary anchors alone (Tendriller's default): checkpoints are published from the final
+    // The host notary votes alone (Tendriller's default): checkpoints are published from the final
     // prefix, so the cold reader's checkpoint needs the writes final. The window outlasts a 256-write
     // batch under load: a fact uploaded after an anchor past its time is refused as late
-    finality: notaryPolicy((await host.info()).anchorKeyHex, { slackMs: 120_000, intervalMs: 0 }),
+    finality: notaryPolicy((await host.info()).voterKeyHex, { slackMs: 120_000, intervalMs: 0 }),
     domains: [{ domain: 'app', isDefaultDomain: true, topics: ['counter'] }],
   })
   const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })

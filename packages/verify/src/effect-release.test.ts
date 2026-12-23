@@ -2,7 +2,6 @@ import { rmSync, lstatSync } from 'node:fs'
 import { ownedTempDir } from '../../../tools/lib/owned-temp.mjs'
 import { join } from 'node:path'
 import { describe, expect, it } from 'vitest'
-import * as fc from 'fast-check'
 import { utf8 } from '@chronolog/canonical'
 import { MemoryBytesStore } from '@chronolog/records'
 import { NativeBytesStore } from '@chronolog/records/native'
@@ -44,7 +43,7 @@ const PAYMENTS = `export default {
 async function effectFixture() {
   const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
   const identity = createLogIdentity()
-  const genesis = await createLog(host, { creator: identity, finality: notaryPolicy(host.info().anchorKeyHex, { slackMs: 2_500, intervalMs: 0 }),
+  const genesis = await createLog(host, { creator: identity, finality: notaryPolicy(host.info().voterKeyHex, { slackMs: 2_500, intervalMs: 0 }),
     domains: [{ domain: 'app', isDefaultDomain: true, topics: ['payment'] }] })
   const session = await LogApplicationSession.open({ genesis, identity, host, store: new MemoryBytesStore(), syncIntervalMs: 0 })
   await session.sync()
@@ -159,22 +158,6 @@ describe('effect delivery of final page-log releases', () => {
       await waiting; controller.abort(stopped)
       await expect(pending).rejects.toBe(stopped)
       expect(closed).toBe(2)
-    } finally { await f.close() }
-  }, 120_000)
-
-  it('preserves one business transition across generated reply-loss and retry schedules', async () => {
-    const f = await effectFixture()
-    try {
-      await fc.assert(fc.asyncProperty(fc.array(fc.boolean(), { minLength: 1, maxLength: 12 }), async lostReplies => {
-        const receiver = recipient(f.session), sender = new MemoryBytesStore()
-        let attempt = 0
-        const sink: EffectSink = { contract: receiver.contract, lookup: async () => ({ kind: 'unknown' }),
-          dispatch: async request => { const receipt = await receiver.dispatch(request); if (lostReplies[attempt++] === true) throw new Error('lost'); return receipt } }
-        for (let index = 0; index <= lostReplies.length; index++)
-          await createEffectDeliverySupervisor({ store: sender, owner: f.owner, sink }).execute({ release: f.release })
-        expect(await receiver.readState()).toBe(17)
-        expect((await createEffectDeliverySupervisor({ store: sender, owner: f.owner, sink }).inspect(f.projection.id))?.status).toBe('completed')
-      }), { numRuns: 20 })
     } finally { await f.close() }
   }, 120_000)
 

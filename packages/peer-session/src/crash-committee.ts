@@ -36,7 +36,7 @@ import { ProtocolStepController } from '@chronolog/materializer/protocol-step-co
 import type { ProtocolStepJournal } from '@chronolog/materializer/protocol-step-journal'
 import { ByteReader, ByteWriter } from './finality-call.js'
 import {
-  appStateStatus, batchVerdict, beginsIn, checkCommitteeOptions, DEFAULT_COMMITTEE_TIMING, enterHeight, openCommitteeJournal, otherAppState, readBatch, readHeight, systemClock, writeBatch,
+  appStateStatus, batchVerdict, beginsIn, checkCommitteeOptions, DEFAULT_COMMITTEE_TIMING, enterHeight, journalError, otherAppState, readBatch, readHeight, systemClock, writeBatch,
   type AppStateMismatch, type CommitteeClock, type CommitteeTiming, type SequenceCommitteeHost, type SequenceCommitteeOptions, type SequenceCommitteeStatus,
 } from './sequence-committee.js'
 import {
@@ -123,6 +123,11 @@ interface Deciding {
   certificate: SequenceCertificate | null
 }
 
+/** Raft can't tell what it said before a loss, and nobody tells it: a member of another domain may have seen that this journal is an old copy. */
+function assertWhole(journal: ProtocolStepJournal): void {
+  if (journal.lost !== null) throw new Error('CONSENSUS_SAFETY_STATE_MISSING')
+}
+
 /** One member of a `crash-quorum` committee, for one domain under one binding. A new binding takes a new driver. */
 export class CrashCommittee {
   readonly #options: SequenceCommitteeOptions
@@ -175,7 +180,8 @@ export class CrashCommittee {
     checkCommitteeOptions(options, { kind: 'crash-quorum', profile: 'raft-cft', name: 'CrashCommittee.open' })
     // Raft counts members: with weights, those it needs and those a certificate needs would differ
     if (sequenceMembers(options.policy).some(m => m.weight !== 1)) throw new Error('COMMITTEE_POLICY_UNSUPPORTED: members of a crash-quorum committee weigh the same')
-    const journal = await openCommitteeJournal(options)
+    const { journal } = options
+    assertWhole(journal)
     const committee = sequenceCommitteeId(options.logId, options.domain, options.policy, options.step, options.epoch)
     const driver = new CrashCommittee(options, journal, committee, await journal.get<number>(`${committee}/height`) ?? 1)
     driver.poke()
@@ -184,10 +190,10 @@ export class CrashCommittee {
 
   /** `round` is the Raft term. */
   status(): SequenceCommitteeStatus {
-    const d = this.#deciding
-    const phase = this.#closed ? (this.#error === null ? 'closed' : 'failed')
+    const d = this.#deciding, error = this.#error ?? (this.#closed ? null : journalError(this.#journal))
+    const phase = error !== null && (this.#closed || this.#error === null) ? 'failed' : this.#closed ? 'closed'
       : this.#behind ? 'behind' : d === null ? 'idle' : d.certificate !== null ? 'decided' : 'deciding'
-    return { height: d?.height ?? this.#host.chain().height + 1, phase, round: d?.term ?? null, error: this.#error, waiting: null, appState: appStateStatus(this.#options, this.#mismatch) }
+    return { height: d?.height ?? this.#host.chain().height + 1, phase, round: d?.term ?? null, error, waiting: null, appState: appStateStatus(this.#options, this.#mismatch) }
   }
 
   /** Look again: the chain moved, facts or authority cuts arrived, or there is something to settle. */
@@ -220,7 +226,7 @@ export class CrashCommittee {
   #enqueue(run: () => Promise<void>): void {
     this.#queue = this.#queue.then(async () => {
       if (this.#closed) return
-      try { await run() } catch (err) { this.#failed(err) }
+      try { assertWhole(this.#journal); await run() } catch (err) { this.#failed(err) }
     })
   }
 

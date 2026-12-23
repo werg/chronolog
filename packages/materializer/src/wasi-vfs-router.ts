@@ -34,6 +34,7 @@ export interface WasiFilestatLike {
   readonly ino?: number
   readonly size?: number
   readonly updatedAtMs?: number
+  readonly mtimeNs?: bigint
 }
 
 /** Map a POSIX/Chronolog entry kind to its WASI `filetype` byte. */
@@ -53,7 +54,7 @@ export function writeWasiFilestat(mem: Uint8Array, view: DataView, outPtr: numbe
   view.setUint8(p + 16, wasiFileType(st.kind))
   view.setBigUint64(p + 24, 1n, true) // nlink
   view.setBigUint64(p + 32, BigInt(st.size ?? 0), true) // size
-  const ns = BigInt(st.updatedAtMs ?? 0) * 1_000_000n
+  const ns = st.mtimeNs ?? BigInt(st.updatedAtMs ?? 0) * 1_000_000n
   view.setBigUint64(p + 40, ns, true) // atime (noatime -> updatedAtMs)
   view.setBigUint64(p + 48, ns, true) // mtime
   view.setBigUint64(p + 56, ns, true) // ctime

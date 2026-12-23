@@ -41,10 +41,10 @@ const step: fc.Arbitrary<Step> = fc.oneof(
 
 async function run(steps: readonly Step[], intervalMs: number): Promise<void> {
   const clock = { t: 1_000_000 }, now = () => clock.t
-  const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore(), now, autoAnchor: false })
+  const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore(), now, autoVote: false })
   const people = [createLogIdentity(), createLogIdentity()] as const
   const genesis = await createLog(host, {
-    creator: people[0], createdAtMs: clock.t, finality: notaryPolicy(host.info().anchorKeyHex, { slackMs: SLACK, intervalMs }),
+    creator: people[0], createdAtMs: clock.t, finality: notaryPolicy(host.info().voterKeyHex, { slackMs: SLACK, intervalMs }),
     domains: [{ domain: 'app', isDefaultDomain: true, topics: [...TOPICS] }],
   })
   await admitPrincipal(host, genesis.logId, { admitter: people[0], principalHex: people[1].id, role: 'writer' })
@@ -93,7 +93,7 @@ async function run(steps: readonly Step[], intervalMs: number): Promise<void> {
         written.push({ text, by: s.by, topics: s.topics, dated: s.dated })
       } else if (s.kind === 'time') {
         clock.t += s.ms
-        if (s.sign) await host.anchor(genesis.logId)
+        if (s.sign) await host.vote(genesis.logId)
       } else if (s.kind === 'online') {
         apps[s.by]!.setOnline(on[s.by] = s.on)
       } else if (s.kind === 'sync') {
@@ -120,7 +120,7 @@ async function run(steps: readonly Step[], intervalMs: number): Promise<void> {
     for (let i = 0; i < 5; i++) {
       for (const app of apps) await sync(app)
       clock.t += SLACK + 2 * intervalMs + 100
-      await host.anchor(genesis.logId)
+      await host.vote(genesis.logId)
     }
     for (const app of apps) { await sync(app); await app.recheckOwnWrites() }
     const last = await replay()

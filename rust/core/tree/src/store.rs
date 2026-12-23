@@ -931,6 +931,20 @@ impl Store {
         self.closed_at(tree, path).map(|place| (place != NONE).then(|| self.digest(place)))
     }
 
+    /// The witness for what stands at `path`, made as if the place `start` steps down that path were a state of its own: it leads to the digest that stands there.
+    /// None if nothing does.
+    pub fn proof_at(&mut self, tree: Id, start: usize, path: &[Vec<u8>], neighbours: bool) -> Result<Option<Vec<u8>>> {
+        let (above, below) = path.split_at(start.min(path.len()));
+        let place = self.closed_at(tree, above)?;
+        if place == NONE {
+            return Ok(None);
+        }
+        self.start_recording();
+        let looked = self.get(place, below).map(|_| ());
+        let witness = self.recorded(place, neighbours);
+        looked.and(witness).map(Some)
+    }
+
     /// The place at `path`, not looked into, or NONE.
     fn closed_at(&mut self, tree: Id, path: &[Vec<u8>]) -> Result<Id> {
         steps_ok(path)?;

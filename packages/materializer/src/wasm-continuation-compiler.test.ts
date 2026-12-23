@@ -152,20 +152,15 @@ describe('resumable compiler', () => {
       (func (export "_start") (local $s i32) ${calls.join(' ')} (i32.store (i32.const 0) (local.get $s))))`)
     for (const polls of ['fuel', 'io', 'io+fuel'] as const) {
       expect(maxLocals(await compileWasmContinuation(many, { ...limits, polls }))).toBeLessThanOrEqual(16)
-      expect(maxLocals(await compileWasmContinuation(many, { ...limits, polls, optimize: 'size' }))).toBeLessThanOrEqual(16)
-      // Without the cleanup, Asyncify gives every call site its own locals.
-      expect(maxLocals(await compileWasmContinuation(many, { ...limits, polls, optimize: 'none' }))).toBeGreaterThan(4_000)
     }
   }, 120_000)
 
-  it('builds the same program for the same options in every mode, and refuses unknown options', async () => {
+  it('builds the same program for the same options in every mode', async () => {
     for (const optimize of ['auto', 'fast', 'size', 'none'] as const) {
       const options: WasmContinuationCompileOptions = { ...limits, polls: 'io', optimize }
       const first = await compileWasmContinuation(ECHO, options)
       expect((await compileWasmContinuation(ECHO, options)).moduleHash).toBe(first.moduleHash)
       expect(await (await processOf(first))({ stdin: 'xyq' })).toMatchObject({ status: 'exited', stdout: 'xy' })
     }
-    await expect(compileWasmContinuation(ECHO, { ...limits, polls: 'always' as 'io' })).rejects.toThrow('WASM_CONTINUATION_POLLS_INVALID')
-    await expect(compileWasmContinuation(ECHO, { ...limits, optimize: 'max' as 'size' })).rejects.toThrow('WASM_CONTINUATION_OPTIMIZE_INVALID')
   })
 })

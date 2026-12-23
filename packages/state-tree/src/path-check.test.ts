@@ -6,7 +6,7 @@ import { askSigners, firstSigners, saySigners, signerList, USUAL_LIST, USUAL_WAI
 import { NO_END } from '@chronolog/authority/seats'
 import { beforeAll, describe, expect, it } from 'vitest'
 import { Tree, WitnessError } from './index.js'
-import { checkPath, walkSteps, type LogSigners, type PathEvidence, type PathQuestion, type ShownEntry, type ShownStep } from './path-check.js'
+import { checkPath, checkRoot, walkSteps, type LogSigners, type PathEvidence, type PathQuestion, type ShownEntry, type ShownStep } from './path-check.js'
 
 const fill = (n: number): Uint8Array => new Uint8Array(32).fill(n)
 const LOG = fill(0x11), OTHER_LOG = fill(0x12), AT = 1_766_500_000_000, F = AT - 5, A = AT - 7
@@ -29,8 +29,8 @@ const hash = (step: StepName): Uint8Array => Uint8Array.from(step.hash.match(/..
 const usual = (...on: readonly (readonly [Person, number])[]): SignerList => signerList('rules', USUAL_LIST, Object.fromEntries(on.map(([p, weight]) => [p.id, { weight, until: NO_END, since: 0 }]))) as SignerList
 function logSigners(lists: readonly (readonly [string, SignerList])[], log = LOG): LogSigners {
   const into = new Map<string, SignerList>()
-  const signers = firstSigners({ devices: { [phone.id]: 0, [laptop.id]: 0 }, proofs: { [passkey.id]: 'passkey', [code.id]: 'code' }, helpers: null, by: service.id, waitMs: USUAL_WAIT_MS }, lists, { lists: into })
-  return { log: bytesToHex(log), signers, lists: into }
+  const signers = firstSigners({ devices: { [phone.id]: 0, [laptop.id]: 0 }, proofs: { [passkey.id]: 'passkey', [code.id]: 'code' }, helpers: null, by: service.id, waitMs: USUAL_WAIT_MS, need: null }, lists, { lists: into })
+  return { log: bytesToHex(log), signers, lists: into, before: new Map() }
 }
 interface StepSaid { readonly asks?: Person; readonly says?: readonly Person[]; readonly kinds?: ShownStep['kinds']; readonly word?: SignersWord; readonly about?: Uint8Array; readonly log?: Uint8Array; readonly domain?: string }
 /** A step that the passkey asks for and the code says yes to. */
@@ -43,10 +43,10 @@ const STATE = { notes: { ann: 'hello', ben: 'there' }, account: { ada: 7 } }
 let tree: Tree, root: Uint8Array
 beforeAll(() => { tree = Tree.of(STATE); root = tree.root })
 
-interface VoteSaid { readonly step?: StepName; readonly through?: number | null; readonly authority?: number; readonly over?: Uint8Array; readonly domain?: string; readonly log?: Uint8Array; readonly at?: number; readonly only?: number[]; readonly sealing?: Uint8Array }
+interface VoteSaid { readonly step?: StepName; readonly through?: number | null; readonly authority?: number; readonly over?: Uint8Array; readonly picture?: Uint8Array; readonly domain?: string; readonly log?: Uint8Array; readonly at?: number; readonly only?: number[]; readonly sealing?: Uint8Array }
 /** The parts of a vote: after `request` come `under` and `root`. */
-function vote(by: Person, { step = NO_STEP, through = F, authority = A, over = root, domain = 'votes/app', only = [1, 2], ...rest }: VoteSaid = {}): ShownEntry {
-  const parts: EntryPart[] = [['request', 'r'], ...voteParts({ under: step, root: { through, authority, root: over } })]
+function vote(by: Person, { step = NO_STEP, through = F, authority = A, over = root, domain = 'votes/app', only = [1, 2], picture, ...rest }: VoteSaid = {}): ShownEntry {
+  const parts: EntryPart[] = [['request', 'r'], ...voteParts({ under: step, root: { through, authority, root: over, ...(picture === undefined ? {} : { picture }) } })]
   expect(parts.map(p => p[0])).toEqual(['request', 'under', 'root'])
   return shown(by, parts, { domain, only, ...rest })
 }
@@ -59,12 +59,12 @@ describe('what a log says at a path', () => {
   it('comes with whom one believes, and as of when', () => {
     const got = checkPath(ask(), shows([vote(phone), vote(service)]))
     expect(got.answer).toMatchObject({ found: 'value', value: 'hello' })
-    expect(got).toMatchObject({ signedBy: { list: 'roots', keys: { [phone.id]: 1, [service.id]: 1 }, weight: 2, need: 2, all: 3 }, asOf: { throughMs: F, authorityMs: A }, step: NO_STEP })
+    expect(got).toMatchObject({ signedBy: { keys: { [phone.id]: 1, [service.id]: 1 }, weight: 2, need: 2, all: 3 }, asOf: { throughMs: F, authorityMs: A }, step: NO_STEP })
   })
 
   it('a single one who signs is named like all others', () => {
     const alone = logSigners([['roots', usual([service, 1])]])
-    expect(checkPath(ask({ from: alone }), shows([vote(service)])).signedBy).toEqual({ list: 'roots', keys: { [service.id]: 1 }, weight: 1, need: 1, all: 1 })
+    expect(checkPath(ask({ from: alone }), shows([vote(service)])).signedBy).toEqual({ keys: { [service.id]: 1 }, weight: 1, need: 1, all: 1 })
   })
 
   it('that nothing stands there is an answer too, and the way to a neighbour is none', () => {
@@ -76,10 +76,18 @@ describe('what a log says at a path', () => {
     expect(() => checkPath(ask(), shows([vote(phone, { over: fill(9) }), vote(laptop, { over: fill(9) })]))).toThrow(WitnessError)
   })
 
-  it('takes a domain\'s own list where it has one, and the weights that stand there', () => {
-    const own = logSigners([['roots', usual([phone, 1], [laptop, 1])], ['roots:app', usual([service, 3], [phone, 1], [laptop, 1])]])
-    expect(checkPath(ask({ from: own }), shows([vote(service)])).signedBy).toMatchObject({ list: 'roots:app', weight: 3, need: 3, all: 5 })
+  it('goes by the weights on the list, and by one list for all domains', () => {
+    const own = logSigners([['roots', usual([service, 3], [phone, 1], [laptop, 1])], ['roots:app', usual([phone, 1])]])
+    expect(checkPath(ask({ from: own }), shows([vote(service)])).signedBy).toMatchObject({ weight: 3, need: 3, all: 5 })
     expect(() => checkPath(ask({ from: own }), shows([vote(phone), vote(laptop)]))).toThrow('PATH_TOO_FEW: signed with weight 2, and it takes 3')
+  })
+
+  it('says what enough of them made of the state, and the root stands without that too', () => {
+    const picture = (...votes: ShownEntry[]) => { const got = checkRoot(from, 'app', votes); expect(got.root).toEqual(root); return got.picture }
+    const p = (n: number) => ({ picture: fill(n) })
+    expect(picture(vote(phone, p(1)), vote(laptop, p(1)))).toEqual(fill(1))
+    expect(picture(vote(phone, p(1)), vote(laptop, p(1)), vote(service, p(2)))).toEqual(fill(1))
+    for (const other of [{}, p(2)]) expect(picture(vote(phone, p(1)), vote(laptop, other))).toBeNull()
   })
 
   it('in a private domain the signature covers what the entry was sealed into', () => {
@@ -147,10 +155,10 @@ describe('steps', () => {
   const again: readonly SignerChange[] = [{ remove: [phone.id] }]
   /** What the log itself makes of a step, which knows its keys. */
   function took(start: LogSigners, changes: readonly SignerChange[], kind: 'device' | 'keyring' = 'device'): LogSigners {
-    const state: SignersState = { signers: start.signers, lists: new Map(start.lists), ended: new Map(), steps: new Map(), asks: new Map() }
+    const state: SignersState = { signers: start.signers, lists: new Map(start.lists), ended: new Map(), steps: new Map(), asks: new Map(), before: new Map(start.before) }
     askSigners(start.log, state, 'ask', passkey.id, changes, start.signers.step, AT, () => kind)
-    expect(saySigners(start.log, state, 'ask', code.id, { yes: {} }, start.signers.step, AT, () => kind)).toMatchObject({ step: { number: start.signers.step.number + 1 } })
-    return { log: start.log, signers: state.signers, lists: state.lists }
+    expect(saySigners(start.log, state, 'ask', 'word', code.id, { yes: {} }, start.signers.step, AT, () => kind)).toMatchObject({ step: { number: start.signers.step.number + 1 } })
+    return { log: start.log, signers: state.signers, lists: state.lists, before: state.before }
   }
   const one = took(from, swap), two = took(one, again), first = madeStep(swap, NO_STEP, { kinds }), second = madeStep(again, one.signers.step)
   const by = (step: StepName, ...who: Person[]) => who.map(p => vote(p, { step }))
@@ -173,6 +181,15 @@ describe('steps', () => {
     expect(() => walkSteps(from, [first], two.signers.step)).toThrow('PATH_OLDER')
     expect(() => walkSteps(from, [second])).toThrow('PATH_STEP')
     expect(() => walkSteps(one, [first])).toThrow('PATH_STEP')
+  })
+
+  it('goes over to the stronger of two after the same list, and takes nobody back', () => {
+    // Somebody with both devices and the passkey, then the owner with passkey and code; each names the genesis' list
+    const thiefs = madeStep([{ admit: tablet.id, lists: { roots: 1 } }], NO_STEP, { asks: phone, says: [laptop, passkey], kinds }), owners = madeStep([{ remove: [laptop.id] }], NO_STEP)
+    const straight = walkSteps(from, [owners]), over = walkSteps(from, [thiefs, owners])
+    expect([over.signers, over.lists]).toEqual([straight.signers, straight.lists])
+    expect(walkSteps(walkSteps(from, [thiefs]), [owners])).toEqual(over)
+    expect(() => walkSteps(from, [owners, thiefs])).toThrow('PATH_STEP')
   })
 
   it('whoever signed under an earlier one does not count', () => {

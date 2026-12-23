@@ -98,7 +98,7 @@ export {
 
 /** workerd compiles no wasm at run time: import this package's `mldsa65.wasm` and install it before any signature. */
 export { installMLDSA65Module, preloadMLDSA65 } from '@chronolog/protocol'
-export { stateRootOf } from './domain-tree.js'
+export { stateRootOf, type StateRef } from './domain-tree.js'
 export { installStateTree, preloadStateTree } from '@chronolog/state-tree'
 export { SIGNING_ALGORITHM, SIGNING_CONTEXT, MLDSA65_PUBLIC_KEY_BYTES, MLDSA65_SIGNATURE_BYTES, MLDSA65_SEED_BYTES, isSigningPublicKeyHex, isSignatureHex, generateSigningKeyPair, importSigningPrivateKey, exportSigningPrivateKey, importSigningPublicKey, signingPublicKey, destroySigningPrivateKey, signMLDSA65, verifyMLDSA65, signMLDSA65Sync, mldsa65PublicKeyFromSeedSync, type SigningPrivateKey, type SigningKeyPair } from '@chronolog/protocol'
 
@@ -107,7 +107,9 @@ export * from './application-binding.js'
 
 // Page logs: the service, sessions, programs, the authority view and index, the session store and applications
 export * from './log-session.js'
-// Offline finality certificates (`chronolog-finality-certificate/v2`); the segment type is renamed
+export { BATCH_LIMITS, BatchInterfaceUnknownError, batchConfig, putGenesis, type BatchBindingConfig, type BatchQuery } from './batch-config.js'
+export type { BatchBound, BatchChanges, BatchLimits, BatchRow } from '@chronolog/materializer/batch-program'
+// Offline finality certificates (`chronolog-finality-certificate/v3`); the segment type is renamed
 // beside the authority's `FinalitySegment` register entry
 export { FINALITY_CERTIFICATE_FORMAT, validateFinalityCertificate, encodeFinalityCertificate, decodeFinalityCertificate, putFinalityCertificate,
   finalityCertificateRef, readFinalityCertificate, putDecidedSet, readDecidedSet, putHeldFacts, readHeldFacts, anchorQuorumBinding,
@@ -158,6 +160,9 @@ export { reconcilePeerSessions, PeerFactLink, decodePeerFactMessage, encodePeerF
 export * from './log-branch.js'
 export * from './log-sql-branch.js'
 export * from './log-recovery.js'
+export * from './log-entrance.js'
+export { seatSecretsIn } from './seat-secrets.js'
+export { standingOf, type LogStanding, type StandingGuard, type StandingRecovery } from './authority-standing.js'
 export {
   createSessionEffects,
   readSessionEffects,
@@ -192,7 +197,7 @@ export * from './release-track.js'
 export * from './release-observation.js'
 export * from './channel-follower.js'
 export {
-  type LogCheckpointClaim, signCheckpointClaim, verifyCheckpointClaim,
+
   type ExportedViewCut, type ExportedViewCutAuth, type ExportedViewCutQuorumAuth, type ExportedViewCutObservationAuth,
   type QuorumState, type QuorumRotationCert,
   signExportedViewCut, verifyExportedViewCut,
@@ -213,12 +218,14 @@ export type { AudienceQuestion, AudienceRegister, CohortRegister, SeatRegister }
 export { checkNamedRight, signRight, type NamedRight } from './shown-rights.js'
 export { applySigners, genesisSigners, type GenesisSigners, type SignersAssertion } from './authority-signers.js'
 export { SeatSecrets, type SeatSecret } from './seat-secrets.js'
+export type { GivenUp } from './contact-clock.js'
 export { checkSequenceHeader, type HeaderCheck, type SequenceConflict, type SequenceWait } from './sequence-runtime.js'
 // How an authority fact names a policy (`domain_finality`'s `verifier`)
 export { finalityBinding } from './domain-records.js'
 // The votes of this device's key on a domain, one chain
 export { OwnVotes, type OwnVote, type OwnVotesHost, type OwnVotesOptions, type SayVote } from './own-votes.js'
 // A member of a `bft-qc` or `crash-quorum` committee (docs/CONSENSUS_ENGINES.md): the driver loads when a device takes its seat
+export { ProtocolStepJournal, type LastSigned, type SigningPlace } from '@chronolog/materializer/protocol-step-journal'
 export { joinCommittee, createCommitteeEngine, type CommitteeKind, type CommitteeMember, type CommitteeMemberOptions } from './sequence-member.js'
 export type { AppStateMismatch, CommitteeClock, CommitteeTiming, CommitteeWaiting, MemberEquivocation, SequenceCommitteeStatus } from './sequence-committee.js'
 export { PageObservations, PageOutbox, PageFollower, PAGE_OUTBOX_TOPIC, PAGE_OUTBOX_PROGRAM, pageConsentProjection, type PageExport, type PageConnection, type PageObservationState } from './log-observations.js'

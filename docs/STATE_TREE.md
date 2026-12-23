@@ -236,11 +236,15 @@ parts begin. It has the *keys* of its entries, not only their hashes, or nobody 
 - **Who checks:** the store, that the bytes are those of the name asked for. The reader, that the digests made from them lead to the one above. A part that fails is
   fetched once more from elsewhere. It is a bad copy, and never says anything about an entry.
 - **In a private domain** each part is sealed by itself, under a key that follows from the group's key, the part's digest and where its content lies. Content that a program wrote
-  there lies at the service as a sealed copy, and only inside the part it says which copy belongs to which name. The host sees how many parts and copies there are, how large
+  there lies at the service as a sealed copy, and only inside the part it says which copy belongs to which name: before the part's bytes stands how many names there are (2 bytes,
+  the lower one first), and for each, in order, which of the part's contents is its copy (1 byte). Two names may have one copy. The host sees how many parts and copies there are, how large
   they are, which one names which, and which are read. A state is written under the group's key of its time. After a new key all of it is written once more, and until a
   device holds that key or has loaded all of the state, it goes on under the key before and signs no root.
   With 200 small topics that is 50 KB in 20 parts, with 100,000 it is 25 MB in 8,578 parts and 5.5 to 6.7 s of work (Node on dgx, two cores). That's nothing for a page. In a public
   domain, a ledger's for instance, it never happens: its parts are under no key.
+- **Copies of content, and the topics of batch programs,** are sealed so that they can be opened by themselves, under whichever epoch's key: the epoch (4 bytes, the lower one first), a tag
+  (32) and the body under AES-256-GCM (`sealBody`). The tag is made from the group's key and the hash of the body, and the body's key from the tag. So the same body is the same on every
+  device, and nothing ever seals two. Those topics aren't written anew after a new key (docs/BATCH_PROGRAMS.md).
 - **On a device** the parts lie under `state-parts/`, apart from what a session reads when it opens. A part is written before the record that names its state. When as much was written as the
   states still named take up, what nobody names goes.
 

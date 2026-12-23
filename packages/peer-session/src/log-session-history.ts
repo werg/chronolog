@@ -1,11 +1,12 @@
 import { checkedEntry, type CheckedEntry } from './log-entries.js'
-import { keysById, openEntry } from './entry-log.js'
+import { entryHolds, entryRow, keysById, openEntry, votedOn, type KeyOf } from './entry-log.js'
 import type { WholeKey } from './log-keys.js'
 import { bytesToHex, type PrincipalId } from '@chronolog/canonical'
-import { verifyAnchorStatement, type AnchorStatement } from './log-anchors.js'
-import type { LogEntry } from '@chronolog/kernel'
-import { computeGenesisLogId, familyAdmission, genesisRecordOf } from './log-session-genesis.js'
+import { throwHostFault } from '@chronolog/crypto'
+import { decodeAnyEntry, type LogEntry } from '@chronolog/kernel'
+import { familyAdmission, genesisRecordOf } from './log-session-genesis.js'
 import type { DomainLogGenesis, StoredLogEntry } from './log-session-types.js'
+import { isGenesisOf } from './genesis-parts.js'
 
 export const LOG_HISTORY_FORMAT = 'chronolog-log-history/v3' as const
 
@@ -43,10 +44,10 @@ export interface LogHistoryExport {
   /** One run per domain (the authority's under `authority`). */
   readonly runs: readonly LogHistoryRun[]
   readonly facts: readonly LogHistoryFact[]
-  /** The whole keys of those who signed what is in it. */
+  /** The whole keys of those who signed what is in it and voted, each once. */
   readonly keys: readonly WholeKey[]
-  /** The anchor statements the device holds for the exported domains, so a reader can decide finality itself. */
-  readonly anchors?: readonly AnchorStatement[]
+  /** The votes the device holds on the exported domains, so a reader can decide finality itself. */
+  readonly votes?: readonly Uint8Array[]
 }
 
 /** An entry that belongs where it is and whose signatures hold. */
@@ -84,8 +85,8 @@ export interface VerifiedLogHistory {
   readonly genesis: DomainLogGenesis
   readonly entries: readonly VerifiedLogEntry[]
   readonly facts: readonly VerifiedLogFact[]
-  /** The export's anchor statements whose signatures check, for this log. */
-  readonly anchors: readonly AnchorStatement[]
+  /** The export's votes whose signatures hold, for this log. Whether somebody may vote is for who counts them. */
+  readonly votes: readonly StoredLogEntry[]
 }
 
 /** The codes `exportHistory` and `verifyLogHistory` fail with (`error.code`). */
@@ -128,13 +129,8 @@ export async function verifyLogHistory(
     throw historyFailure('format', `not a ${LOG_HISTORY_FORMAT} export`)
   }
   const genesis = h.genesis
-  let logId: string
-  try {
-    logId = computeGenesisLogId(genesis)
-  } catch {
-    throw historyFailure('genesis', 'the genesis does not encode')
-  }
-  if (logId !== genesis.logId || logId !== options.logId) throw historyFailure('genesis', `the genesis is not that of log ${options.logId}`)
+  const { logId } = options
+  if (!isGenesisOf(genesis, logId)) throw historyFailure('genesis', `the genesis is not that of log ${logId}`)
   const runs = new Set<string>()
   const { keys } = h, keyOf = keysById(keys)
   const verified: VerifiedLogEntry[] = [], seen = new Set<string>()
@@ -180,12 +176,25 @@ export async function verifyLogHistory(
     facts.push({ factId: entry.id, domain, entry, author: entry.by, authorTimeMs: entry.head.at, operationId: entry.request!.id, settlement: byId.get(`${domain}@${entry.id}`) ?? null })
   }
 
-  const anchors = (isList(h.anchors) ? h.anchors : []).filter(a => a !== null && typeof a === 'object' && a.logId === logId && verifyAnchorStatement(a))
+  const votes = (isList(h.votes) ? h.votes : []).flatMap(vote => givenVote(genesis, vote, keys) ?? [])
   return {
     logId,
     genesis,
     entries: verified,
     facts,
-    anchors,
+    votes,
+  }
+}
+
+/** The row of a vote, or null for anything else. */
+function givenVote(genesis: DomainLogGenesis, entry: Uint8Array, keys: KeyOf): StoredLogEntry | null {
+  try {
+    const { domain } = decodeAnyEntry(entry).head, record = votedOn(domain) === null ? undefined : genesisRecordOf(genesis, domain)
+    if (record === undefined) return null
+    const { row, outer } = entryRow(genesis.logId, record, entry)
+    return entryHolds(outer, keys) ? row : null
+  } catch (err) {
+    throwHostFault(err)
+    return null
   }
 }
