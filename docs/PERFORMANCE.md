@@ -127,8 +127,14 @@ stores only its own nodes. Two pieces make that so:
   `getContent` serves its nodes to any log after the log's own, a declared root under a shared root
   counts as held (`#absentContent` does not walk it), and `putContent` accepts a shared root. The
   service never writes or sweeps it.
-- **Content no log retains stays stored** until version 0.4.0, unless the host sets `sweepContent`
-  and calls `sweepUnretainedRoots`. Set it only where one service alone writes the store.
+- **Content goes with the last that names it.** The service counts for each node of a log what names it:
+  the genesis, entries, the current checkpoints and the nodes that link it. When the last one goes, so do
+  the node and what only it linked, in the same commit, at the cost of what goes, however much the log
+  holds. Old entries whose bodies the history let go still count. An upload without an entry stays if it
+  was put as a root; nodes that no root took in go after a day (`sweepContent`, which a host calls now and
+  then). `deleteLog` deletes the log's content. Another log in the same store keeps what it holds itself.
+- **One service at a time writes a store**, or each call runs in `ObjectLog.transact`, which repeats it if
+  another came first. Content sent again at the moment its last entry is withdrawn is there for the new entry.
 - **A writer asks before it sends** (`log-content-probe.ts`). `publishContent` walks the new part of
   its roots breadth first. When that part reaches `CONTENT_PROBE_MIN_NODES` (64) nodes, or a node
   the device does not hold, it asks once, `holdsContent(logId, hashes)`, about the interior nodes it

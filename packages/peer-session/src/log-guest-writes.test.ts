@@ -6,7 +6,7 @@ import { describe, expect, it } from 'vitest'
 import { LogApplicationSession, type LogMaterialized, type LogOperation } from './log-application.js'
 import { LogService, LogSession, createLog, createLogIdentity, restoreLog, type DomainLogGenesis, type StoredLogEntry } from './log-session.js'
 import { ANYONE, SIGNED_IN } from '@chronolog/authority'
-import { accountBanSubject, createAuthorityFact, credentialPart, guestNamePart, guestStanding, type GuestLimits } from './datalog-authority.js'
+import { accountBanSubject, createAuthorityFact, credentialPart, domainFactKey, guestNamePart, guestStanding, type GuestLimits } from './datalog-authority.js'
 import { notaryPolicy } from './log-anchors.js'
 import { guestQuotaExcluded, type GuestQuotaItem } from './log-guest-quota.js'
 import { DEFAULT_GUEST_LIMITS, parseGuestLimits } from './datalog-authority.js'
@@ -250,10 +250,11 @@ describe('guest writes: writing to a public log without joining it', () => {
     const settled = owned.history().commands.find(c => c.authorHex === k1.publicKeyHex)!
     expect(settled.parts.map(p => p.topic)).toEqual(['book'])
     expect(settled.credentialAccount).toBe('acct:spam')
+    const body = (await owned.session.peerFacts('app', [settled.factId])).facts[0]!
     expect(await owned.withdrawBy('account:acct:spam')).toEqual([settled.factId])
-    expect(owned.history().commands.find(c => c.factId === settled.factId)?.withdrawn).toBe(true)
+    expect(owned.history().commands.some(c => c.factId === settled.factId)).toBe(false)
     expect(await owned.withdrawBy('account:acct:spam')).toEqual([])
-    expect(owned.session.authority!.latest().registers.withdrawn.has(settled.factId)).toBe(true)
+    expect(owned.session.authority!.latest().registers.withdrawn.has(domainFactKey('app', settled.factId))).toBe(true)
     expect((await book(owned)).n).toBe(0)
     await owned.sync()
     expect([...owned.checkpointNotes]).toEqual([])
@@ -272,7 +273,7 @@ describe('guest writes: writing to a public log without joining it', () => {
     const entry = pulled.entries.find(e => e.factId === settled.factId)!
     expect(entry.publicFact).toBeUndefined()
     expect(entry.encryptedEnvelope).toBeUndefined()
-    const body = (await owned.session.peerFacts('app', [settled.factId])).facts[0]!
+    expect((await owned.session.peerFacts('app', [settled.factId])).facts).toEqual([])
     const again = await host.submitEntry(genesis.logId, { domain: 'app', publicFact: body })
     expect(again).toMatchObject({ ok: false, code: 'UNAUTHORIZED' })
     expect((again as { reason: string }).reason).toMatch(/FACT_WITHDRAWN/u)
@@ -858,7 +859,7 @@ describe('guest limits in the fold', () => {
     const third = (await ops[2]!.inspect()).opId
     // The guest hears of the withdrawal before the signer does
     clock.t += 10
-    const withdraw = createAuthorityFact({ logId: genesis.logId, author: owner, authorTimeMs: clock.t, assertions: [{ relation: 'withdraw', factIds: [third] }] })
+    const withdraw = createAuthorityFact({ logId: genesis.logId, author: owner, authorTimeMs: clock.t, assertions: [{ relation: 'withdraw', domain: 'app', factIds: [third] }] })
     await guest.session.ingestPeerFacts(AUTHORITY_DOMAIN, [withdraw])
     await guest.sync()
     expect(guest.session.refusalOf(third)).toMatchObject({ code: 'quota' })
@@ -869,7 +870,7 @@ describe('guest limits in the fold', () => {
     await owned.sync()
     await guest.sync()
     await guest.session.requeueQuotaWrites()
-    expect(guest.session.authority!.latest().registers.withdrawn.has(third)).toBe(outcome === 'taken')
+    expect(guest.session.authority!.latest().registers.withdrawn.has(domainFactKey('app', third))).toBe(outcome === 'taken')
     expect(guest.session.revisedWrite(third) !== undefined).toBe(outcome === 'refused')
     expect(guest.session.requeuePending(third)).toBe(false)
     expect(await texts(guest)).toEqual(outcome === 'refused' ? ['a', 'b', 'c'] : ['a', 'b'])

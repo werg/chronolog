@@ -1,9 +1,10 @@
 import { computeCasHash, ContentAddressedStore, DEFAULT_CAS_MAX_CHUNK_BYTES, encodeCasNode, MemoryBytesStore, type BytesStore } from '@chronolog/records'
-import { decodeKernelCbor, encodeKernelCbor, signFact, type DomainProgram } from '@chronolog/kernel'
-import { perfCounters } from '@chronolog/canonical'
+import { computeFactId, decodeKernelCbor, encodeKernelCbor, signFact, type DomainProgram } from '@chronolog/kernel'
+import { perfCounters, utf8 } from '@chronolog/canonical'
 import { clearMLDSA65Memo } from '@chronolog/protocol'
 import { describe, expect, it, vi } from 'vitest'
 import { LogApplicationSession } from './log-application.js'
+import { notaryPolicy } from './log-anchors.js'
 import { signalKeyId, signalRecipientDigest, signLogSignalFrame } from './log-signal-frame.js'
 import { admitAs, createAuthorityFact } from './datalog-authority.js'
 import { ANYONE, SIGNED_IN } from '@chronolog/authority'
@@ -629,7 +630,7 @@ describe('hosted log service', () => {
         parts: [{ kind: 'command', topic: 'app', command: 'add', input: { ref: `cas:sha256-${hash}` } }], content: [hash] }, owner.signingSeed)
       expect((await host.submitEntry(logId, { domain: 'public', publicFact })).ok).toBe(true)
       expect(await host.holdsContent(logId, [hash])).toEqual({ held: [hash] })
-      await publishCheckpointClaim(host, logId, { domain: 'public', throughMs: signed.issuedAtMs, stateRoot: hash, signer: owner, bundle: { refs: [hash], roots: [hash] } })
+      await publishCheckpointClaim(host, logId, { domain: 'public', throughMs: signed.issuedAtMs, stateRoot: hash, content: [], signer: owner, bundle: { refs: [hash], roots: [hash] } })
       const readStart = keys.length
       writes = 0
       await host.boot({ logId, authProof: createBootAuthProof(owner, logId, 'boot', signed.issuedAtMs) })
@@ -665,6 +666,90 @@ describe('hosted log service', () => {
     first.nodes[0]!.encoded.fill(0)
     expect(await host.getContent(logId, [hash])).toEqual({ nodes: [node], absent: [] })
     expect(await host.getContent(other.logId, [hash])).toEqual({ nodes: [], absent: [hash] })
+  })
+
+  it.each(['refuses it', 'stores it and fails then'])('answers a submit after its commit: if the store %s, a device sends the entry again by itself, over a restart too, and the log holds it once', async kind => {
+    const store = new MemoryBytesStore(), kept = new MemoryBytesStore(), owner = createLogIdentity(), identity = createLogIdentity()
+    const host = openLogServiceHost({ identity, store })
+    const genesis = await createLog(host, {
+      creator: owner, creatorAccountId: 'owner', finality: notaryPolicy(identity.publicKeyHex, { slackMs: 20, intervalMs: 0 }),
+      domains: [{ domain: 'app', isDefaultDomain: true, topics: ['notes'] }],
+    })
+    const { logId } = genesis
+    const sent: Parameters<LogServiceApi['submitEntries']>[1][] = []
+    const link = new Proxy(host, { get: (target, name) => name !== 'submitEntries' ? Reflect.get(target, name) as unknown : (id: string, params: typeof sent[0]) => {
+      sent.push(params)
+      return target.submitEntries(id, params)
+    } })
+    const open = () => LogApplicationSession.open({ genesis, identity: owner, host: link, store: kept, syncIntervalMs: 50 })
+    const stored = async (from: LogServiceHost) => (await from.pullAfter(logId, 'app', '')).entries.map(e => e.factId)
+    let app = await open()
+    await app.sync()
+    const module = await app.cas.put(utf8('export default { reduce(s, tx) { return { ok: true, state: [...(s ?? []), tx.payload.text] }; }, query(s) { return s ?? []; } };'), [], 'public')
+    expect((await app.session.bindTopic({ domain: 'app', topic: 'notes', module: `cas:sha256-${module}` })).ok).toBe(true)
+    await (await app.write('notes', 'add', { text: 'before' })).finalized()
+    const heard: string[] = []
+    host.service.signalListener = (_id, signal) => heard.push(JSON.stringify(signal.payload))
+    const commit = store.conditionalBatch.bind(store)
+    let fails = true, failed = 0
+    store.conditionalBatch = async (condition, changes) => {
+      if (!fails) return commit(condition, changes)
+      failed++
+      if (kind !== 'refuses it') { fails = false; await commit(condition, changes) }
+      throw new Error('store unavailable')
+    }
+    sent.length = 0
+    await app.write('notes', 'add', { text: 'mine' })
+    await vi.waitFor(() => { expect(failed).toBeGreaterThan(0) }, 10_000)
+    const factId = computeFactId(sent[0]!.items[0]!.publicFact!)
+    expect(heard.join()).not.toContain(factId)
+    if (kind === 'refuses it') {
+      await vi.waitFor(() => { expect(failed).toBeGreaterThan(1) }, 10_000)
+      expect(await stored(host)).not.toContain(factId)
+      expect(app.status.pendingOperations).toBe(1)
+      await app.close()
+      app = await open()
+      expect(app.status.pendingOperations).toBe(1)
+      expect(await app.query('notes', null)).toEqual(['before', 'mine'])
+      fails = false
+    }
+    await vi.waitFor(() => { expect(app.status.pendingOperations).toBe(0) }, 10_000)
+    // Once more to the running service, then from one that opens the store anew
+    expect(await host.submitEntries(logId, sent.at(-1)!)).toMatchObject([{ ok: true, entry: { factId } }])
+    const fresh = openLogServiceHost({ identity, store })
+    for (const service of [host, fresh]) expect((await stored(service)).filter(id => id === factId)).toEqual([factId])
+    await app.close()
+  }, 30_000)
+
+  it('a write is accepted once it is stored, also if telling others of it fails', async () => {
+    const owner = createLogIdentity()
+    const host = openLogServiceHost({ identity: createLogIdentity(), store: new MemoryBytesStore(), autoAnchor: false })
+    const { logId } = await createLog(host, { creator: owner })
+    let heard = 0
+    host.service.signalListener = () => { heard++ }
+    const write = (n: number) => host.submitEntry(logId, { domain: 'app', publicFact: signFact({ v: 1, author: owner.publicKey, authorTime: Date.now() + n, target: { kind: 'log', logId }, label: 'public',
+      parts: [{ kind: 'command', topic: 'app', command: 'add', input: { n } }] }, owner.signingSeed) })
+    const random = vi.spyOn(globalThis.crypto, 'getRandomValues').mockImplementation(() => { throw new Error('no random numbers') })
+    try { expect(await write(1)).toMatchObject({ ok: true }) } finally { random.mockRestore() }
+    expect(random).toHaveBeenCalled()
+    expect(heard).toBe(0)
+    expect(await write(2)).toMatchObject({ ok: true })
+    expect(heard).toBe(1)
+    expect((await host.pullAfter(logId, 'app', '')).entries).toHaveLength(2)
+  })
+
+  it('tells who listens for authority changes only of those it stored', async () => {
+    const store = new MemoryBytesStore(), owner = createLogIdentity(), member = createLogIdentity()
+    const host = openLogServiceHost({ identity: createLogIdentity(), store })
+    const { logId } = await createLog(host, { creator: owner })
+    const heard: string[] = []
+    host.service.authorityListener = (_id, change) => heard.push(change.factId)
+    vi.spyOn(store, 'conditionalBatch').mockImplementationOnce(async () => { throw new Error('store unavailable') })
+    const admit = () => admitPrincipal(host, logId, { admitter: owner, principalHex: member.publicKeyHex, role: 'writer' })
+    await expect(admit()).rejects.toThrow('store unavailable')
+    expect(heard).toEqual([])
+    await admit()
+    expect(heard).toHaveLength(1)
   })
 
   it('a failed commit leaves neither content nor a word of it', async () => {
@@ -780,7 +865,7 @@ describe('hosted log service', () => {
     expect(await handler(new Request('http://service.test/elsewhere'))).toBeNull()
   })
 
-  it('escapes single-key wire tag collisions, strips __proto__, and enforces streaming byte cap', async () => {
+  it('escapes single-key wire tag collisions, keeps __proto__ as data, and enforces streaming byte cap', async () => {
     expect(decodeLogWire(encodeLogWire({ $n: 'not-a-bigint', nested: { $b: 'plain' } }))).toEqual({
       $n: 'not-a-bigint',
       nested: { $b: 'plain' },
@@ -788,7 +873,8 @@ describe('hosted log service', () => {
     const decoded = decodeLogWire('{"__proto__":{"polluted":true},"ok":1}') as Record<string, unknown>
     expect(decoded.ok).toBe(1)
     expect(({} as Record<string, unknown>).polluted).toBeUndefined()
-    expect(Object.hasOwn(decoded, '__proto__')).toBe(false)
+    expect(decoded.polluted).toBeUndefined()
+    expect(Object.keys(decoded)).toEqual(['__proto__', 'ok'])
 
     const host = openLogServiceHost({ identity: createLogIdentity(), store: new MemoryBytesStore() })
     const { handler } = overHttp(host, { maxBodyBytes: 64 })

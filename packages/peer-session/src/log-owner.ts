@@ -9,7 +9,7 @@
 import type { WriteResult } from '@chronolog/kernel'
 import { branchWrite } from './branch-history.js'
 import { errorDetails, operationError, SessionError } from './operation-error.js'
-import { assertKnownOptions, optionKeys } from '@chronolog/canonical'
+import { assertKnownOptions, optionKeys, setOwn } from '@chronolog/canonical'
 import type { InviteRegister, ReleaseFile, ReleaseRegister } from './datalog-authority.js'
 import type { BlobReference, ContentGetOptions } from './content.js'
 import type {
@@ -157,7 +157,7 @@ function lastOpsOf(session: LogApplicationSession, names: readonly string[]): Re
   const out: Record<string, string | null> = {}
   for (const t of names) {
     const domain = session.session.domainOfTopic(t)
-    if (domain && session.session.getEngine(domain).topics.has(t)) out[t] = session.session.topicLastOp(t)
+    if (domain && session.session.getEngine(domain).topics.has(t)) setOwn(out, t, session.session.topicLastOp(t))
   }
   return out
 }
@@ -323,9 +323,9 @@ export function serveLogApplication(
       // reads still receive their own state, independent of later events.
       const reuse = target === undefined && mirrorRoot === view.stateRoot
       for (const t of view.topics) {
-        if (!reuse && session.session.mirrorsTopic(t)) states[t] = view.topic(t) ?? null
-        lastOps[t] = view.topicLastOpId(t)
-        topicRoots[t] = view.topicStateRoot?.(t) ?? null
+        if (!reuse && session.session.mirrorsTopic(t)) setOwn(states, t, view.topic(t) ?? null)
+        setOwn(lastOps, t, view.topicLastOpId(t))
+        setOwn(topicRoots, t, view.topicStateRoot?.(t) ?? null)
       }
       for (const { domain } of session.session.domains) {
         const e = view.evidenceForDomain(domain)
@@ -1303,7 +1303,7 @@ export async function connectLogApplication(port: LogOwnerPort, options: Connect
     isAdministrator: p => can('admin', p),
     isWriter: p => can('write', p),
     isReader: p => can('read', p),
-    isMember: (p = first.publicKeyHex) => (grants[p]?.length ?? 0) > 0,
+    isMember: (p = first.publicKeyHex) => Object.hasOwn(grants, p) && grants[p]!.length > 0,
     members: () => call('members'),
     invites: () => call('invites'),
     releases: () => call('releases'),

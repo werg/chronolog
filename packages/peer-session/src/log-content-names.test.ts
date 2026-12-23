@@ -1,15 +1,18 @@
-import { admitAs, AUTHORITY_DOMAIN, createAuthorityFact } from './datalog-authority.js'
+import { admitAs, AUTHORITY_DOMAIN, createAuthorityFact, type AuthorityAssertion } from './datalog-authority.js'
 import { describe, expect, it } from 'vitest'
 import { DatabaseSync } from 'node:sqlite'
 import { computeFactId, signFact, type SignedFact } from '@chronolog/kernel'
 import { computeCasHash, encodeCasNode, MemoryBytesStore, type BytesStore } from '@chronolog/records'
 import { createLog, createLogIdentity, encryptFactForGroup, generateEpochKey, groupEpoch, sealGroupLockbox, type LogPrincipalIdentity } from './log-session.js'
 import { createSqlLogStorage, LOG_STORAGE_SCHEMA_SQL, openLogServiceHost, publishCheckpointClaim, signHostRequest, type LogServiceHost } from './log-service.js'
-import { clearObjectStoreCaches, ObjectLog } from './object-bytes-store.js'
+import { clearObjectStoreCaches, ObjectLog, type ObjectStorageBucket } from './object-bytes-store.js'
+import { LogApplicationSession } from './log-application.js'
 import { createMemoryBucket } from './memory-bucket.fixture.js'
-import type { JointEntry } from './log-session-types.js'
+import type { DomainLogGenesis, JointEntry } from './log-session-types.js'
 
 const DAY = 86_400_000
+/** The least history a log may ask its service to keep. */
+const MIN_ENTRIES = 1_000
 
 function sqlStore(): BytesStore {
   const db = new DatabaseSync(':memory:')
@@ -39,8 +42,9 @@ async function setup(store: BytesStore, logs = 1) {
   const owner = createLogIdentity(), identity = createLogIdentity()
   const open = (): LogServiceHost => openLogServiceHost({ identity, store, now: () => clock.ms, autoAnchor: false })
   const host = open()
-  const ids: string[] = []
-  for (let i = 0; i < logs; i++) ids.push((await createLog(host, { creator: owner, domains: [{ domain: 'app', isDefaultDomain: true, topics: ['book'] }] })).logId)
+  const genesis: DomainLogGenesis[] = []
+  for (let i = 0; i < logs; i++) genesis.push(await createLog(host, { creator: owner, domains: [{ domain: 'app', isDefaultDomain: true, topics: ['book'] }] }))
+  const ids = genesis.map(g => g.logId)
   const put = (nodes: readonly Node[], roots: readonly Node[], logId = ids[0]!, signer: LogPrincipalIdentity = owner) =>
     signHostRequest({ action: 'put_content', logId, signer, issuedAtMs: clock.ms, body: { nodes, roots: roots.map(r => r.hash) } })
   const naming = (roots: readonly Node[], logId = ids[0]!, signer: LogPrincipalIdentity = owner): SignedFact => {
@@ -55,7 +59,7 @@ async function setup(store: BytesStore, logs = 1) {
   }
   const withdraw = async (factIds: readonly string[], logId = ids[0]!) => {
     clock.ms++
-    expect(await host.submitAuthorityFact(logId, createAuthorityFact({ logId, author: owner, authorTimeMs: clock.ms, assertions: [{ relation: 'withdraw', factIds: [...factIds] }] }))).toMatchObject({ ok: true })
+    expect(await host.submitAuthorityFact(logId, createAuthorityFact({ logId, author: owner, authorTimeMs: clock.ms, assertions: [{ relation: 'withdraw', domain: 'app', factIds: [...factIds] }] }))).toMatchObject({ ok: true })
   }
   /** Which of `nodes` the service gives out: this one and one opened again say the same. */
   const served = async (nodes: readonly Node[], logId = ids[0]!) => {
@@ -65,7 +69,7 @@ async function setup(store: BytesStore, logs = 1) {
     return nodes.map(n => !absent.includes(n.hash))
   }
   const stored = (nodes: readonly Node[]) => Promise.all(nodes.map(async n => (await store.get(`cas/pub/${n.hash}`)) !== null))
-  return { clock, owner, host, open, ids, put, naming, write, withdraw, served, stored }
+  return { clock, owner, identity, genesis, host, open, ids, put, naming, write, withdraw, served, stored }
 }
 
 describe.each(Object.keys(STORES))('content goes with the entries that name it (%s)', kind => {
@@ -109,26 +113,29 @@ describe.each(Object.keys(STORES))('content goes with the entries that name it (
     expect(await t.stored(nodes)).toEqual([false, false])
   })
 
-  it('a checkpoint\'s bundle goes once an entry behind its cut is withdrawn and a newer one is there', async () => {
+  it('earlier checkpoints go with a withdrawal, the current one\'s bundle once the next is there', async () => {
     const t = await setup(STORES[kind]!())
     const logId = t.ids[0]!
-    const publish = async (bundle: Node) => {
+    const publish = async (bundle: Node, content: readonly Node[] = []) => {
       t.clock.ms++
       await t.host.putContent(t.put([bundle], [bundle]))
-      await publishCheckpointClaim(t.host, logId, { domain: 'app', throughMs: t.clock.ms, stateRoot: bundle.hash, signer: t.owner, bundle: { refs: [bundle.hash], roots: [bundle.hash] } })
+      await publishCheckpointClaim(t.host, logId, { domain: 'app', throughMs: t.clock.ms, stateRoot: bundle.hash, signer: t.owner,
+        bundle: { refs: [bundle.hash], roots: [bundle.hash] }, content: content.map(n => n.hash) })
     }
-    const [before, older, current, next, last] = [node(), node(), node(), node(), node()] as const
-    await publish(before)
-    const entry = await t.write([])
-    await publish(older)
-    await publish(current)
+    const [first, current, next, last, picture, kept] = [node(), node(), node(), node(), node(), node()] as const
+    await t.host.putContent(t.put([picture, kept], [picture, kept]))
+    const entry = await t.write([picture])
+    await t.write([kept])
+    await publish(first, [picture, kept])
+    await publish(current, [picture, kept])
+    expect(await t.served([first, current, picture, kept])).toEqual([true, true, true, true])
     await t.withdraw([entry])
-    // The oldest never saw the entry; new readers still start from the current one
-    expect(await t.served([before, older, current])).toEqual([true, false, true])
-    await publish(next)
-    await publish(last)
-    expect(await t.served([before, older, current, next, last])).toEqual([true, false, false, true, true])
-    expect(await t.stored([before, older, current, next, last])).toEqual([true, false, false, true, true])
+    // The state of the current one still names the picture, but nobody starts from it any more
+    expect(await t.served([first, current, picture, kept])).toEqual([false, true, false, true])
+    await publish(next, [kept])
+    await publish(last, [kept])
+    expect(await t.served([current, next, last, kept])).toEqual([false, true, true, true])
+    expect(await t.stored([first, current, picture, next, last, kept])).toEqual([false, false, false, true, true, true])
   })
 
   it('an upload broken off is swept after a day, one taken in by a root is not', async () => {
@@ -142,6 +149,55 @@ describe.each(Object.keys(STORES))('content goes with the entries that name it (
     expect(await t.host.service.sweepContent()).toEqual({ deleted: 2 })
     expect(await t.served([...broken, ...leaves, root])).toEqual([false, false, true, true, true])
     expect(await t.host.service.sweepContent()).toEqual({ deleted: 0 })
+  })
+
+  it('content sent again while its last entry is withdrawn is there for the entry that comes with it', async () => {
+    const t = await setup(STORES[kind]!())
+    const logId = t.ids[0]!
+    for (const first of ['withdrawal', 'upload'] as const) {
+      const leaf = node(), root = node([leaf]), nodes = [leaf, root]
+      await t.host.putContent(t.put(nodes, [root]))
+      const old = await t.write([root])
+      const publicFact = t.naming([root])
+      const again = () => t.host.submitTogether(logId, { entries: [{ domain: 'app', publicFact }], content: t.put(nodes, [root]) })
+      const calls = first === 'upload' ? [again(), t.withdraw([old])] : [t.withdraw([old]), again()]
+      const done = await Promise.all(calls)
+      expect(done[first === 'upload' ? 0 : 1]).toMatchObject({ ok: true })
+      expect(await t.served(nodes)).toEqual([true, true])
+      expect(await t.stored(nodes)).toEqual([true, true])
+      await t.withdraw([computeFactId(publicFact)])
+      expect(await t.stored(nodes)).toEqual([false, false])
+    }
+  })
+
+  it('a device whose content went before its entry came sends it again by itself', async () => {
+    const store = STORES[kind]!(), t = await setup(store)
+    const genesis = t.genesis[0]!, { logId } = genesis
+    let between = async (): Promise<void> => {}
+    const link = new Proxy(t.host, { get: (target, name) => name !== 'submitEntries' ? Reflect.get(target, name) as unknown : async (...args: Parameters<LogServiceHost['submitEntries']>) => {
+      const run = between
+      between = async () => {}
+      await run()
+      return target.submitEntries(...args)
+    } })
+    const app = await LogApplicationSession.open({ genesis, identity: t.owner, host: link, store: new MemoryBytesStore(), syncIntervalMs: 0, now: () => t.clock.ms })
+    await app.sync()
+    const picture = await app.cas.put(new TextEncoder().encode(`picture ${kind}`), [], 'public')
+    const ref = { resource: `cas:sha256-${picture}` }
+    const first = await app.write('book', 'add', ref)
+    await app.sync()
+    expect((await t.host.getContent(logId, [picture])).absent).toEqual([])
+    t.clock.ms++
+    // The device knows that the service has the picture; the only entry naming it is withdrawn on the way
+    between = () => t.withdraw([first.id])
+    const second = await app.write('book', 'add', ref)
+    await app.sync()
+    await app.sync()
+    expect(app.session.refusalOf(second.id)).toBeUndefined()
+    expect(app.status.pendingOperations).toBe(0)
+    expect((await t.host.pullAfter(logId, 'app', '')).entries.filter(e => e.publicFact !== undefined).map(e => e.factId)).toEqual([second.id])
+    expect((await t.host.getContent(logId, [picture])).absent).toEqual([])
+    await app.close()
   })
 
   it('serves exactly what live entries reach, and stores nothing else', async () => {
@@ -228,6 +284,78 @@ describe.each(Object.keys(STORES))('content goes with the entries that name it (
     expect(await t.open().getGroupEpochInfo(logId, group)).toMatchObject({ currentEpoch: 1 })
   })
 })
+
+describe('two processes on one bucket', () => {
+  it.each(['withdrawal', 'upload'] as const)('the same content is withdrawn and sent again at once: what is named is there (the %s loses the race)', async loses => {
+    const memory = createMemoryBucket()
+    clearObjectStoreCaches()
+    const t = await setup(new ObjectLog(memory.bucket, 'p').store)
+    const logId = t.ids[0]!, leaf = node(), root = node([leaf]), nodes = [leaf, root]
+    await t.host.putContent(t.put(nodes, [root]))
+    const old = await t.write([root]), publicFact = t.naming([root])
+    t.clock.ms++
+    const withdrawal = createAuthorityFact({ logId, author: t.owner, authorTimeMs: t.clock.ms, assertions: [{ relation: 'withdraw', domain: 'app', factIds: [old] }] })
+    const calls = {
+      withdrawal: (host: LogServiceHost): Promise<unknown> => host.submitAuthorityFact(logId, withdrawal),
+      upload: (host: LogServiceHost): Promise<unknown> => host.submitTogether(logId, { entries: [{ domain: 'app', publicFact }], content: t.put(nodes, [root]) }),
+    }
+    let tries = 0
+    const request = (bucket: ObjectStorageBucket, call: keyof typeof calls) => new ObjectLog(bucket, 'p').transact(snapshot => {
+      if (call === loses) tries++
+      return calls[call](openLogServiceHost({ identity: t.identity, store: snapshot.store, now: () => t.clock.ms, autoAnchor: false }))
+    })
+    // The other's whole request comes between what the loser read and its commit
+    const slow = memory.process(), put = slow.put.bind(slow)
+    let met = false
+    slow.put = async (key, value, options) => {
+      if (options?.onlyIf !== undefined && !met) {
+        met = true
+        expect(await request(memory.process(), loses === 'upload' ? 'withdrawal' : 'upload')).toMatchObject({ ok: true })
+      }
+      return put(key, value, options)
+    }
+    expect(await request(slow, loses)).toMatchObject({ ok: true })
+    expect([met, tries]).toEqual([true, 2])
+    const fresh = openLogServiceHost({ identity: t.identity, store: new ObjectLog(memory.process(), 'p').store, now: () => t.clock.ms, autoAnchor: false })
+    const { nodes: got, absent } = await fresh.getContent(logId, nodes.map(n => n.hash))
+    expect(absent).toEqual([])
+    expect(got.map(n => n.hash).sort()).toEqual(nodes.map(n => n.hash).sort())
+    expect((await fresh.pullAfter(logId, 'app', '')).entries.map(e => e.publicFact !== undefined)).toEqual([false, true])
+  })
+})
+
+it('a withdrawal takes no content of entries whose bodies the history let go', async () => {
+  const t = await setup(new MemoryBytesStore())
+  const logId = t.ids[0]!
+  const authority = async (assertion: AuthorityAssertion) => {
+    t.clock.ms++
+    expect(await t.host.submitAuthorityFact(logId, createAuthorityFact({ logId, author: t.owner, authorTimeMs: t.clock.ms, assertions: [assertion] }))).toMatchObject({ ok: true })
+  }
+  const publish = async (content: readonly Node[]) => {
+    t.clock.ms++
+    const bundle = node()
+    await t.host.putContent(t.put([bundle], [bundle]))
+    await publishCheckpointClaim(t.host, logId, { domain: 'app', throughMs: t.clock.ms, stateRoot: bundle.hash, signer: t.owner,
+      bundle: { refs: [bundle.hash], roots: [bundle.hash] }, content: content.map(n => n.hash) })
+  }
+  await authority({ relation: 'history_retention', retention: { keep: 'auto', minEntries: MIN_ENTRIES, minAgeMs: 0 } })
+  const [mine, theirs] = [node(), node()] as const
+  await t.host.putContent(t.put([mine, theirs], [mine, theirs]))
+  const entry = await t.write([mine])
+  await t.write([theirs])
+  for (let i = 0; i < MIN_ENTRIES; i++) await t.write([])
+  await publish([mine, theirs])
+  await publish([mine, theirs])
+  await publish([mine, theirs])
+  const held = (await t.host.pullAfter(logId, 'app', '', { limit: 2 })).entries
+  expect(held.map(e => e.publicFact)).toEqual([undefined, undefined])
+  expect(await t.served([mine, theirs])).toEqual([true, true])
+  await t.withdraw([entry])
+  expect(await t.served([mine, theirs])).toEqual([false, true])
+  await publish([theirs])
+  expect(await t.served([mine, theirs])).toEqual([false, true])
+  expect(await t.stored([mine, theirs])).toEqual([false, true])
+}, 120_000)
 
 describe('a joint write on a store that fails', () => {
   it('leaves nothing if the store refuses it, everything if it fails after storing it', async () => {

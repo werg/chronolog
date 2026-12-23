@@ -342,20 +342,65 @@ after its ban but dated before it, while that date is within the slack (`slackMs
 then folds it alike. Withdrawal repairs that: `app.withdrawBy(subject, { sinceMs, provisional: true })`
 withdraws the subject's facts dated from `sinceMs`, final and provisional, at once (no finality
 wait). A sweep from `banTime - slackMs` run once the slack has passed after the ban catches every such
-fact, since no fact dated before the ban is taken after that (it is `late`). A withdrawn fact never
-happened: it does not fold when delivered again, and the service never sequences it. A log with a domain
-whose batches name its state takes no withdrawal ([why](SOVEREIGN_DOMAINS.md#the-applications-state-in-a-batch)).
+fact, since no fact dated before the ban is taken after that (it is `late`).
 
-Withdrawing takes away a fact's effect. It doesn't recall its content everywhere:
+**A ban keeps nobody out of a page that anyone may join or write to.** It holds for a key or an
+account, and whoever is banned comes back with a new key. Close the page to new writers as well, or
+admit them by name.
 
-- In a public domain the service drops the fact's body and hands out only its id and position.
-- In a private domain the sealed entry stays with the service for now, which still hands it out.
-  Whoever holds the group's key of that epoch can read it.
-- Devices that already hold the fact keep their copy.
+Banning an account stops each of its devices, and so do signals and direct links. Banning and lifting
+a ban need `moderate` or `admit` on the page, and every capability that the account and each of its
+devices hold (devices already removed don't count). The creator is never banned.
 
-On the `settled-sequence` lane, a device that joins after a withdrawal may settle the batch before the
-withdrawn fact reaches it. The fact then stays `provisional` there for good. The state is the same as
-everywhere, but `whenFinal()` may not return on that device.
+**Withdrawing** (`app.withdraw(factIds)`, needs `moderate`) takes facts out of a domain in authored
+order. A withdrawn fact never happened: every device folds without it, it is in no list and no count,
+it does not fold when delivered again, and the service never sequences it. A device that holds one
+reads it as refused, with the code `withdrawn`. Once the withdrawal is final, the signers' votes on the
+fact hold nothing up any more, whatever they were: finality goes past it, on devices that hold it and
+on those that never got it.
+
+**Hiding** (`app.hide(factIds)`, needs `moderate`) is for a domain with an order
+([`settled-sequence`](SOVEREIGN_DOMAINS.md)). Nobody takes a settled fact out of an order, neither the
+creator nor any number of voters: `withdraw` is refused there (`AUTHORITY_WITHDRAW_ORDERED`), also
+after the domain went back to authored order. `hide` takes only the content away. The fact's id, its
+place, its outcome and what it did to the state stay the same on every device, and lists show it with
+`hidden: true` and no `input`. It works once a batch has settled the fact, so nobody who runs a log
+can keep a write out with it. `withdrawBy` hides in such a domain what it would withdraw in others.
+
+What goes, for both:
+
+- The service hands out neither the body nor any content that only this fact declared. In a private
+  domain that is the sealed entry, so an old copy of the group's key gets nothing from the service.
+- It deletes the bytes in the same commit, with everything only that content linked. What another fact
+  names, or another log in the same store, stays. In a bucket the objects themselves go later: after the
+  grace for readers, and packs at the next sweep ([deleting](PERFORMANCE.md#a-log-in-a-bucket)).
+- The service drops the domain's earlier checkpoints as soon as there is a new one, since their state
+  may hold the content.
+- Devices no longer pass the fact on, neither over links nor in exports nor when they give a service
+  its history back.
+
+What can't be recalled:
+
+- Copies on devices that already have the fact or its content, and in their browsers' caches. A device
+  hands content it holds on to the peers linked to it, by its hash.
+- Copies in a host's cache in front of the service, unless the host sees to it. Content is served as
+  unchangeable, for a year. A host keeps a number per log that rises with every `withdraw` and `hide`
+  (`authorityListener` tells it) and puts it into the cache's keys: then no older copy is found.
+- Content somebody sends again. It is there again once a new fact names it.
+- What a program keeps of it in its state. The state must stay the same everywhere, so only a command
+  of the program can remove that.
+
+**Removing a person** is something else. It takes nothing back, but they get nothing new: the groups they
+were in go on with a new key, and what is written from then on is sealed with that one. The address of a
+page stays the same. Whoever knows it and a piece of content's hash can still fetch it; content of a private
+domain comes sealed, so an old key opens what it opened before and nothing later. The service asks for no
+right on each read of content, since that would cost page loads a request. Whoever could read something
+once may have kept it anyway.
+
+No program can fold a fact without its body. A device that never had a hidden fact therefore starts
+from a checkpoint past it. An owner's or administrator's device publishes one when it hides something,
+or else at its next sync. Until there is one, a new device waits and says so (`HISTORY_PRUNED` in
+`status.syncError`); so does a device that is set to trust no checkpoint.
 
 ## Policies
 

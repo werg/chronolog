@@ -77,7 +77,7 @@ export interface LogSessionAuthoringAccess {
   canIAttest(fact: Pick<SignedFact, 'author' | 'parts' | 'target'>, timeMs: number): boolean
   attestDerivations(domain: string, fact: SignedFact, nowMs: number, signal?: AbortSignal): Promise<AttestedFold>
   readonly knownFacts: Map<string, Map<string, SignedFact>>
-  ingestClaims(fact: SignedFact, timeMs?: number): void
+  ingestClaims(domain: string, fact: SignedFact, timeMs?: number): void
   /** Run the steps left pending that `until` rests on (this device acts on it), folding on. */
   actOnPending(domain: string, until?: ActUntil): Promise<boolean>
   /** How often the domain's fold moved on so far. */
@@ -503,7 +503,7 @@ async function stageAuthored(session: LogSessionAuthoringAccess, domain: string,
       options.onFactId?.(factId, fact)
       if (fact.parts.some(p => p.kind === 'command')) session.ownWrite(domain, factId, options.origin)
       session.knownFacts.get(domain)!.set(factId, fact)
-      session.ingestClaims(fact)
+      session.ingestClaims(domain, fact)
       // Others moved the fold since it ran: where that is what its programs read, it claims what they
       // compute there too, once it is folded
       if (attesting && session.foldMoves(domain) !== movedAt) session.deferredAttestFacts.add(factId)

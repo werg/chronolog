@@ -1,3 +1,4 @@
+import { setOwn } from '@chronolog/canonical'
 import { normalizeJsonValue, type JsonValue } from '@chronolog/protocol'
 import { HOST_BYTES_PER_FUEL } from './wasm-sandbox.js'
 import { adoptJsonShape, entrySize, jsonShape, JSON_LIMITS_DETAIL, JSON_MAX_NODES, normalizeShared, withinJsonLimits } from './json-tree.js'
@@ -246,10 +247,6 @@ export class BridgeOutputError extends Error {}
 
 type Container = Readonly<Record<string, JsonValue>> | readonly JsonValue[]
 
-function defineOwnProp(target: Record<string, JsonValue>, key: string, value: JsonValue): void {
-  Object.defineProperty(target, key, { value, enumerable: true, writable: true, configurable: true })
-}
-
 /**
  * Host half of the bridge for one invocation: assigns view ids, answers fills, and rebuilds
  * exported results around the host's own objects. `charge(units)` debits the invocation's fuel.
@@ -428,8 +425,7 @@ export class JsonBridge {
         if (sorted) {
           for (let i = 0; i < names.length; i++) {
             const k = names[i]!
-            if (k === '__proto__') defineOwnProp(rec, k, vals[i]!)
-            else rec[k] = vals[i]!
+            setOwn(rec, k, vals[i]!)
           }
         } else {
           const order = new Array<number>(names.length)
@@ -439,8 +435,7 @@ export class JsonBridge {
             const idx = order[i]!
             const k = names[idx]!
             if (i > 0 && k === names[order[i - 1]!]!) throw new BridgeOutputError('VIEW_EXPORT_INVALID')
-            if (k === '__proto__') defineOwnProp(rec, k, vals[idx]!)
-            else rec[k] = vals[idx]!
+            setOwn(rec, k, vals[idx]!)
           }
         }
         out = rec

@@ -1,5 +1,5 @@
 import { FoldCommitment, TopicState, TopicPage, TopicPageMiss, topicDigest, registerTopicMirror } from './topic-state.js'
-import { bytesToHex, CanonicalError, principalIdOfKeyHex } from '@chronolog/canonical'
+import { bytesToHex, CanonicalError, principalIdOfKeyHex, setOwn } from '@chronolog/canonical'
 import { encodeKernelCbor } from './cbor-helper.js'
 import { mapText, recordableText, TextKeysMergedError } from './recordable-text.js'
 import { computeFactId, computeIntentId, importedFactOf, type FactLabel, type SignedFact } from './codec.js'
@@ -322,8 +322,6 @@ export interface AuthorityOracle {
   guest?(fact: SignedFact, topic: string, position: number, timeMs: number): GuestStanding | undefined
   /** The account member device `principalHex` signed in as at `position` (absent: none). */
   account?(principalHex: string, position: number): string | undefined
-  /** Whether a moderator withdrew fact `factId` (`withdraw`) as of `position`: replicas fold it as if never sent. */
-  withdrawn?(factId: string, position: number): boolean
 }
 
 /** A guest writer's standing: the account its credential names, or `null` (anyone's write). */
@@ -563,7 +561,7 @@ function cloneTopicState(value: unknown): unknown {
       if (v !== null && typeof v === 'object') {
         return structuredClone(value)
       }
-      copy[key] = v
+      setOwn(copy, key, v)
     }
     return copy
   }
@@ -870,6 +868,8 @@ export class DomainFoldEngine {
     }
     for (const [topic, binding, value] of state.topics) {
       if (!this.topics.has(topic)) (this.topics as Set<string>).add(topic)
+      // A topic nothing was bound to has no state yet: its first binding brings the initial one
+      if (binding === null && value === null) continue
       if (binding !== null) this.#bindings.set(topic, binding)
       this.#state.set(topic, value instanceof TopicPage ? value : structuredClone(value))
     }
@@ -1228,8 +1228,6 @@ export class DomainFoldEngine {
           return
         }
 
-        // A withdrawn fact folds as if it was never sent: no outcome, no state
-        if (row.authority.withdrawn?.(factId, row.authorityPosition) === true) return
         const intentId = computeIntentId(writing)
         const authorHex = bytesToHex(writing.author)
         const authorPrincipalIdHex = principalIdOfKeyHex(authorHex)

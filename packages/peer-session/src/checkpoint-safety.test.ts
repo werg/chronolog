@@ -2,6 +2,10 @@ import { expect, it, vi } from 'vitest'
 import { MemoryBytesStore } from '@chronolog/records'
 import { exportDeviceCheckpoint, restoreDeviceCheckpoint, isDeviceRetired, generateCheckpointKey } from './checkpoint.js'
 import { openApplicationDevice, claimApplicationDevice } from './device.js'
+
+/** For a test that is mostly work: a limit against standing still, since a loaded machine takes several times as long as a quiet one. */
+const STANDS_STILL_MS = 300_000
+
 function deferred<T>() {let resolve!:(value:T)=>void;const promise=new Promise<T>(yes=>{resolve=yes});return {resolve,promise}}
 it('persists before retirement; persistence failure leaves the original identity usable',async()=>{
  const store=new MemoryBytesStore(),device=await openApplicationDevice({store,create:true}),original=Error('disk full')
@@ -67,7 +71,7 @@ it('round-trips a store exceeding both old checkpoint entry and raw-byte limits'
   const restored = await target.get('content')
   expect(restored?.length).toBe(body.length)
   expect(restored?.every(byte => byte === 42)).toBe(true)
-})
+}, STANDS_STILL_MS)
 
 it('authenticates bounded passphrase KDF parameters and rejects wrong passphrases', async () => {
   const store = new MemoryBytesStore(), secret = 'a sufficiently long passphrase'

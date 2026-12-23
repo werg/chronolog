@@ -223,6 +223,8 @@ Every symmetric key a page log distributes belongs to a **key group**. Its publi
 
 - **Flat** groups publish one write-once HPKE lockbox per reader; **tree** groups reference a Key-Tagged TreeKEM DAG for O(log N) rotation (`packages/crypto/src/keytree.ts`, [sub-linear group rotation](SUBLINEAR_GROUP_ROTATION.md)).
 - Revoking a reader marks every group it held stale (`staleGroups`). A writer's next `group_epoch` heals the group, and the new key reaches only the remaining members.
+- **Who is admitted reads the whole history.** Each new key carries the one before it (`chronolog-key-chain/v1`), so a new member of a private domain can open everything written there since the log began, also what was written long before it was asked in. Nothing withholds part of it. If a newcomer must not read the past, start a new log for what comes and admit them there.
+- **A removal does not work backwards, and not at once.** Who is removed keeps what it has read, and can read what others write until one of them starts the new key. Any writer's open device does that by itself. A device that was offline then can't write in the domain until it has fetched the new key.
 - **Private groups** (`chronolog/groups:privateGroups`) live in an encrypted application topic: their existence, membership and rotations stay sealed inside the encrypted partition. They key row-level `chronolog-group-box/v1` payloads for `chronolog/rls` with O(1) adds and forward-secret removals, and are flat only.
 - Content has two durability modes, `durability: 'peer-only' | 'mirrored'`, with an optional `attachmentId`. A platform installs its durable upload service through `content.store.attachRetention`; `mirrored` without one fails `CONTENT_MIRROR_UNAVAILABLE`.
 

@@ -28,7 +28,7 @@ import { assertProcessProofOptions, captureLogDeriveOptions } from './log-derive
 import { ContentAddressedStore, MemoryBytesStore, writeBytesMany, type BytesStore, type BytesStoreEntry } from '@chronolog/records'
 import type { CommandOutcomeRecord, WriteResult, FactAssumption, FactTarget, FoldInterruption } from '@chronolog/kernel'
 import { COMMAND_ID_RE, computeIntentId, getDefaultJetRegistry, isComputeRunner, JetRegistry } from '@chronolog/kernel'
-import { assertKnownOptions, bytesToHex, hexToBytes, optionKeys, perfCount, perfTimeAsync, sha256Sync, utf8 } from '@chronolog/canonical'
+import { assertKnownOptions, bytesToHex, hexToBytes, optionKeys, perfCount, perfTimeAsync, sha256Sync, utf8, setOwn } from '@chronolog/canonical'
 import { canonicalJson, importSigningPrivateKey, LOG_CAPABILITIES, preloadMLDSA65, type JsonValue } from '@chronolog/protocol'
 import { decryptEpochPayload, encryptEpochPayload } from '@chronolog/crypto'
 import type { ApplicationContent, ContentGetOptions } from './content.js'
@@ -38,7 +38,7 @@ import type { DerivationAttestation } from '@chronolog/materializer/derivation-t
 import type { ContentProgress } from './log-content-progress.js'
 import { isPrivateContentReference, type BlobReference, type ContentPutInput, type ContentPutOptions } from './content-bytes.js'
 import { normalizeVerifiedCasNode, type CasMirrorClient, type MirrorCasNode } from './cas-mirror.js'
-import { AUTHORITY_DOMAIN, DEFAULT_HISTORY_RETENTION, MAX_WITHDRAW_FACTS, historyRetentionOf, epochReaderExpired, guestLimitsOf, guestMaySignal, opensWrites, type GuestLimits, type HistoryRetention, admitAs, admitKeyringAs, isKeyringScope, deviceSubjectOf, pageOpensTo, pageRoleOf, displayNameKey, validDisplayName, recoveryShareCount, groupAdmits, inviteAccountDigest, inviteIdOf, isProposable, proposalEndorsements, proposalIdOf, quorumApproverAccounts, signInviteRedeem, type DelegationGrant, type DelegationRegister, type DelegationViewChanges, type GrantRegister, type GroupMemberRegister, type QuorumConfig, type ProposalRegister, type BranchPolicy, type AdmissionMode, type ApprovalScope, type AuthorityAssertion, type InviteRegister, type JoinAttestation, type JoinRequest, type ReleaseFile, type ReleaseRegister } from './datalog-authority.js'
+import { factsNamedIn, AUTHORITY_DOMAIN, DEFAULT_HISTORY_RETENTION, MAX_WITHDRAW_FACTS, historyRetentionOf, epochReaderExpired, guestLimitsOf, guestMaySignal, opensWrites, type GuestLimits, type HistoryRetention, admitAs, admitKeyringAs, isKeyringScope, deviceSubjectOf, pageOpensTo, pageRoleOf, displayNameKey, validDisplayName, recoveryShareCount, groupAdmits, inviteAccountDigest, inviteIdOf, isProposable, proposalEndorsements, proposalIdOf, quorumApproverAccounts, signInviteRedeem, type DelegationGrant, type DelegationRegister, type DelegationViewChanges, type GrantRegister, type GroupMemberRegister, type QuorumConfig, type ProposalRegister, type BranchPolicy, type AdmissionMode, type ApprovalScope, type AuthorityAssertion, type InviteRegister, type JoinAttestation, type JoinRequest, type ReleaseFile, type ReleaseRegister } from './datalog-authority.js'
 import { authorityGenesisOf, familyTarget } from './log-session-genesis.js'
 import { ANYONE, PAGE, type RoleDefinition } from '@chronolog/authority'
 import { createSessionEffects, type LogSessionEffects } from './effect-release.js'
@@ -88,6 +88,7 @@ import type { IdleHandle } from './idle-prefetch.js'
 import type { SignedFact } from '@chronolog/kernel'
 import type { DomainFinality, DomainReadEvidence, FactStatus, LogMoment, LogMomentCost, LogMomentTarget, LogSessionSnapshot, StartingEpochKey } from './log-session-types.js'
 import { backoffMs } from './backoff.js'
+import { unpackCertificate } from './settled-sequence.js'
 import { forkStateDigest } from './log-session-branches.js'
 import type { AuthorityAt } from './log-authority-view.js'
 import { DEFAULT_REBASE_ON, OwnWrites, type LogRefusal, type OwnWriteRecord, type OwnWriteState } from './log-own-writes.js'
@@ -395,9 +396,9 @@ export interface LogOperation {
   readonly operationId: string
   readonly stored: true
   inspect(): Promise<LogOperationInspection>
-  /** Its outcome as folded here, once folded (never waits for finality; the final outcome can differ). */
+  /** Its outcome as folded here, once folded, or `rejected` with `withdrawn` (never waits for finality; the final outcome can differ). */
   materialized(options?: { readonly signal?: AbortSignal }): Promise<LogMaterialized>
-  /** The outcome once it is final (or `rejected` with `late` or the service's code if refused). */
+  /** The outcome once it is final (or `rejected`: with `late` or the service's code if refused, with `withdrawn` once its withdrawal is final). */
   finalized(options?: { readonly signal?: AbortSignal }): Promise<LogMaterialized>
 }
 
@@ -2171,7 +2172,9 @@ export class LogApplicationSession {
       const refused = this.session.refusalOf(factId)
       if (refused !== undefined) {
         if (newest && this.session.requeuePending(factId)) return { state: { kind: 'pending' }, attempts }
-        rejected = { kind: 'rejected', factId, code: refused.code, ...(refused.reason !== undefined ? { reason: refused.reason } : {}), final: true }
+        // The service takes no withdrawn write: that is why, not the author's rights
+        rejected = this.session.withdrawal(own.domain, factId) !== 'none' ? { kind: 'rejected', factId, code: 'withdrawn', reason: 'the log withdrew it', final: true }
+          : { kind: 'rejected', factId, code: refused.code, ...(refused.reason !== undefined ? { reason: refused.reason } : {}), final: true }
         continue
       }
       const outcome = this.#outcomes({ ...base, factId })
@@ -2538,7 +2541,8 @@ export class LogApplicationSession {
   #operation(operationId: string, first: StoredOperation): LogOperation {
     const inspect = (): LogOperationInspection => {
       const { record, revisions } = this.#current(operationId, first)
-      const materialized = this.#outcomes(record)
+      const withdrawal = this.session.withdrawal(record.domain, record.factId)
+      const materialized = withdrawal === 'none' ? this.#outcomes(record) : this.#withdrawnOutcome(record)
       return {
         applicationId: this.applicationId,
         author: this.publicKeyHex,
@@ -2549,7 +2553,7 @@ export class LogApplicationSession {
         stored: true,
         pending: materialized === null ? 'key' : null,
         materialized,
-        finalized: this.session.factStatus(record.domain, record.factId) === 'final' && materialized !== null,
+        finalized: withdrawal === 'none' ? this.session.factStatus(record.domain, record.factId) === 'final' && materialized !== null : withdrawal === 'final',
         status: this.#status(record),
         excluded: false,
         revisions,
@@ -2590,9 +2594,14 @@ export class LogApplicationSession {
     return { record, revisions }
   }
 
-  /** Where a write of this device stands (`refused`: the service refused it for good, or its signers refused it as late). */
+  /** A write the log withdrew counts as never sent, whatever its signers decided and the fold still shows. */
+  #withdrawnOutcome(record: StoredOperation): LogMaterialized {
+    return { opId: record.factId, revision: this.revision, outcome: 'rejected', rejectionCode: 'withdrawn' }
+  }
+
+  /** Where a write of this device stands (`refused`: the service refused it for good, its signers refused it as late, or the log withdrew it). */
   #status(record: StoredOperation): 'provisional' | 'accepted' | 'final' | 'refused' {
-    if (this.session.refusalOf(record.factId) !== undefined) return 'refused'
+    if (this.session.refusalOf(record.factId) !== undefined || this.session.withdrawal(record.domain, record.factId) === 'final') return 'refused'
     const status = this.session.factStatus(record.domain, record.factId)
     return status === 'unknown' ? 'provisional' : status
   }
@@ -2624,6 +2633,9 @@ export class LogApplicationSession {
     // written again in a later window: past the guest limits, `quota`)
     const read = (): LogMaterialized | null => {
       const { record } = this.#current(operationId, first)
+      // Withdrawn: the local outcome says so at once, the final one when no signer can refuse the withdrawal any more
+      const withdrawal = this.session.withdrawal(record.domain, record.factId)
+      if (withdrawal !== 'none') return withdrawal === 'final' || waiters === this.#foldWaiters ? this.#withdrawnOutcome(record) : null
       const refused = this.session.refusalOf(record.factId)
       // Written again in a later window (past the guest limits, or late and dated by the clock): its next revision answers
       if (refused !== undefined && this.session.requeuePending(record.factId)) return null
@@ -2689,7 +2701,7 @@ export class LogApplicationSession {
     if (this.isReader(principalHex)) return true
     if (domainLabel(logSignalDomain(this.genesis)) !== 'public') return false
     const regs = this.session.authority?.latest().registers
-    if (regs === undefined || regs.banned.has(principalHex)) return false
+    if (regs === undefined) return false
     return guestMaySignal(regs, principalHex, this.session.signedInGuest(principalHex), (this.#openOptions.now ?? Date.now)())
   }
 
@@ -3140,31 +3152,107 @@ export class LogApplicationSession {
     return this.session.authority?.latest().registers.banned ?? new Set()
   }
 
-  /** Ban a guest key or an account (`accountBanSubject`) from guest writes and joining, or lift it (needs `admin`). */
+  /**
+   * Ban a key or an account (`accountBanSubject`), or lift it: whoever it names holds nothing here,
+   * joins no more and uses neither signals nor direct links. Needs `moderate` or `admit`, and every
+   * capability the banned one holds, an account's with those of each of its devices not removed; the
+   * creator is never banned. It keeps nobody out of a page that anyone may join or write to: who is
+   * banned there comes back with a new key.
+   */
   async ban(subject: string, banned = true): Promise<void> {
     await this.#authority([{ relation: 'ban', subject, banned }])
   }
 
   /**
-   * Withdraw facts (needs `admin`): they never happened. Every device folds the log again without
-   * them, an administrator's device publishes a checkpoint without them at its next sync, and the
-   * service never sequences them again. It drops their bodies in public domains; in private ones the
-   * sealed entries stay readable for whoever holds the group's key (docs/FINALITY.md#bans-and-withdrawal).
-   * Refused in a log with a domain whose batches name its state (`AUTHORITY_WITHDRAW_STATE_SIGNED`).
+   * Withdraw facts (needs `moderate`): they never happened. Every device folds the domain again
+   * without them, an administrator's device publishes a checkpoint without them at its next sync, and
+   * the service hands out neither their bodies nor content only they declared, and never sequences
+   * them again. Copies devices took before stay with them (docs/FINALITY.md#bans-and-withdrawal).
+   * `domain` names the one of facts this device does not hold (default: the log's only domain).
+   * Refused in a domain with an order (`AUTHORITY_WITHDRAW_ORDERED`): `hide` is for those.
    */
-  async withdraw(factIds: readonly string[]): Promise<void> {
-    const ids = [...new Set(factIds)].sort()
-    for (let i = 0; i < ids.length; i += MAX_WITHDRAW_FACTS) {
-      await this.#authority([{ relation: 'withdraw', factIds: ids.slice(i, i + MAX_WITHDRAW_FACTS) }])
+  async withdraw(factIds: readonly string[], options: { readonly domain?: string } = {}): Promise<void> {
+    const byDomain = new Map<string, Set<string>>()
+    for (const id of factIds) {
+      const { domain, ids } = this.#locateFact(id, options.domain)
+      for (const each of ids) byDomain.set(domain, (byDomain.get(domain) ?? new Set()).add(each))
     }
+    for (const [domain, ids] of byDomain) await this.#forget(domain, [...ids])
+  }
+
+  /**
+   * Hide the content of settled facts of a domain with an order (needs `moderate`). Their ids, their
+   * places in the order and what they did to the state stay, the same on every device: nobody takes a
+   * final write out of an order. The service hands out neither their bodies nor content only they
+   * declared, this device and its links pass them on no more, and `finalCommands` lists them with
+   * `hidden: true` and no `input`. What the domain's program keeps of them in its state stays too: only
+   * a command of the program takes that away. Copies devices took before stay with them.
+   *
+   * No program folds a fact without its body, so a device that never had one goes on from a
+   * checkpoint past it: this device publishes one first if it may, else the next administrator's
+   * device to sync does, and until then a new device waits there (`HISTORY_PRUNED`).
+   */
+  async hide(factIds: readonly string[], options: { readonly domain?: string } = {}): Promise<void> {
+    const batches = new Map<string, { readonly domain: string; readonly height: number; readonly ids: Set<string> }>()
+    for (const id of factIds) {
+      const { domain, ids } = this.#locateFact(id, options.domain)
+      const height = await this.#settledHeight(domain, ids)
+      const key = `${domain}\0${height}`
+      const batch = batches.get(key) ?? { domain, height, ids: new Set() }
+      for (const each of ids) batch.ids.add(each)
+      batches.set(key, batch)
+    }
+    for (const domain of new Set([...batches.values()].map(b => b.domain))) {
+      if (this.isAdministrator() && this.approvalScope !== 'every') await this.#tryCheckpoint(domain)
+    }
+    for (const { domain, height, ids } of batches.values()) await this.#forget(domain, [...ids], height)
+  }
+
+  /** One `withdraw` (`hide` with a height) for each `MAX_WITHDRAW_FACTS` of `ids`. */
+  async #forget(domain: string, ids: readonly string[], height?: number): Promise<void> {
+    const sorted = [...ids].sort()
+    for (let i = 0; i < sorted.length; i += MAX_WITHDRAW_FACTS) {
+      const some = sorted.slice(i, i + MAX_WITHDRAW_FACTS)
+      await this.#authority([height === undefined ? { relation: 'withdraw', domain, factIds: some } : { relation: 'hide', domain, height, factIds: some }])
+    }
+  }
+
+  /** The domain of a fact with every id the log knows it by there. One this device lacks is in `domain`, or in the log's only one. */
+  #locateFact(factId: string, domain?: string): { readonly domain: string; readonly ids: readonly string[] } {
+    const held = this.session.heldAs(factId)
+    if (held !== undefined) return held
+    const { domains } = this.genesis
+    const spec = domain === undefined && domains.length === 1 ? domains[0] : domains.find(d => d.domain === domain)
+    if (spec === undefined) throw new Error(`FACT_NOT_HELD: ${factId}: name its domain`)
+    // The service knows a sealed entry by an id only a device that holds it can tell
+    if (domainLabel(spec) !== 'public') throw new Error(`FACT_NOT_HELD: ${factId} of the private domain ${spec.domain}`)
+    return { domain: spec.domain, ids: [factId] }
+  }
+
+  /** The height that settled the fact known by `ids`: from the batches held here, else from the service's. */
+  async #settledHeight(domain: string, ids: readonly string[]): Promise<number> {
+    const height = this.session.settledHeight(domain, ids)
+    if (height !== undefined) return height
+    const host = this.session.host
+    for (let after = 0; host !== null;) {
+      const page = await host.certificatesAfter(this.logId, domain, after)
+      for (const packed of page.certificates) {
+        const { batch } = unpackCertificate(this.logId, domain, packed)
+        if (batch.ids.some(id => ids.includes(id))) return batch.height
+        after = Math.max(after, batch.height)
+      }
+      if (!page.more) break
+    }
+    throw new Error(`HIDE_NOT_SETTLED: no batch of ${domain} settled ${ids[0]!}`)
   }
 
   /**
    * Withdraw the facts this device holds by `subject`: a key (hex) or `account:<id>` (the account a
    * guest's credential names). Final facts always; with `provisional`, also those not final yet
    * (its current fold's), so an administrator undoes a vandal at once instead of after finality.
-   * With `sinceMs`, only facts dated at or after it ("undo this guest's changes since T"). Returns
-   * the ids withdrawn. Pair with `ban` to stop more: a ban judges a fact at its own date, so a key
+   * With `sinceMs`, only facts dated at or after it ("undo this guest's changes since T"). In a
+   * domain with an order nothing is taken back: the content of what settled there is hidden (`hide`).
+   * Returns the ids withdrawn and hidden. Pair with `ban` to stop more: a ban judges a fact at its own date, so a key
    * may still deliver facts dated before its ban over a peer link while they are within the slack;
    * a sweep from `banTime - slackMs` with `provisional` catches them, and once the slack has passed
    * no fact dated before the ban is taken any more (docs/FINALITY.md#bans-and-withdrawal).
@@ -3173,10 +3261,10 @@ export class LogApplicationSession {
     const account = subject.startsWith('account:') ? subject.slice('account:'.length) : null
     if (account === null && !/^[0-9a-f]{64,}$/u.test(subject)) throw new Error('WITHDRAW_SUBJECT_INVALID: a key (hex) or account:<id>')
     const since = options.sinceMs ?? Number.NEGATIVE_INFINITY
-    const ids = new Set<string>()
+    const withdrawn = new Set<string>(), hidden = new Set<string>()
     const take = (c: SettledCommand) => {
-      if (c.withdrawn === true || (c.authorTimeMs ?? 0) < since) return
-      if (account !== null ? c.credentialAccount === account : c.authorHex === subject) ids.add(c.factId)
+      if (c.hidden === true || (c.authorTimeMs ?? 0) < since) return
+      if (account !== null ? c.credentialAccount === account : c.authorHex === subject) (this.session.settlesBatches(c.domain) ? hidden : withdrawn).add(c.factId)
     }
     for (const { domain } of this.genesis.domains) {
       let after: { authorTimeMs: number; factId: string } | undefined
@@ -3186,13 +3274,12 @@ export class LogApplicationSession {
         if (page.length < 256) break
         after = { authorTimeMs: page[page.length - 1]!.authorTimeMs ?? 0, factId: page[page.length - 1]!.factId }
       }
-      if (options.provisional === true) for (const c of this.session.provisionalCommands(domain)) take(c)
+      if (options.provisional === true && !this.session.settlesBatches(domain)) for (const c of this.session.provisionalCommands(domain)) take(c)
     }
-    const out = [...ids].sort()
-    if (out.length > 0) await this.withdraw(out)
-    return out
+    if (withdrawn.size > 0) await this.withdraw([...withdrawn])
+    if (hidden.size > 0) await this.hide([...hidden])
+    return [...withdrawn, ...hidden].sort()
   }
-
 
   /** Whom approval mode holds back: accounts the log does not name (default), or every account. */
   get approvalScope(): ApprovalScope {
@@ -3229,7 +3316,8 @@ export class LogApplicationSession {
    * Let a waiting device in, binding it to the account it signed in as: granting it `role` on the
    * page, else the role its request names (its invite's, else the page's `defaultRole`). `'inherit'`
    * grants none: the device holds whatever its account and the page's grants give it, now and later,
-   * and nothing once they stop. A request with no role to grant is approved as `'inherit'`.
+   * and nothing once they stop. A request with no role to grant is approved as `'inherit'`. Who is
+   * let in reads the whole history (`admitMember`).
    */
   async approveJoin(principalHex: string, role?: string): Promise<void> {
     const request = this.session.authority?.latest().registers.joinRequests.get(principalHex)
@@ -3801,7 +3889,8 @@ export class LogApplicationSession {
   /**
    * Admit a device and grant it `role` on the page (needs `admit` and every capability of the role:
    * an admin may make admins, only an owner makes owners). `role: null` admits the key with no grant
-   * of its own: it holds what its account and the page's grants give it.
+   * of its own: it holds what its account and the page's grants give it. A member who may read reads
+   * everything written since the log began, in private domains too: for one who must not, start a new log.
    */
   async admitMember(params: { readonly principalHex: string; readonly role: string | null; readonly accountId?: string; readonly keyringScope?: string; readonly wrapKeyHex?: string }): Promise<void> {
     await this.#authority([
@@ -3928,11 +4017,11 @@ export class LogApplicationSession {
     return gained
   }
 
-  /** Invite devices with a role (needs `admit`; `admin` for strong roles); returns the token to share. */
   /**
-   * Invite with a role. With `accountId` (the invitee's email account, say), the invite admits only
-   * a device signed in as that account: a forwarded link is no use to anyone else. The log keeps a
-   * digest of the account, never the account itself.
+   * Invite devices with a role (needs `admit`; `admin` for strong roles); returns the token to share.
+   * Who joins reads the whole history (`admitMember`). With `accountId` (the invitee's email
+   * account, say), the invite admits only a device signed in as that account: a forwarded link is no
+   * use to anyone else. The log keeps a digest of the account, never the account itself.
    */
   async createInvite(params: { readonly role: string; readonly maxUses?: number; readonly expiresAtMs?: number; readonly accountId?: string }): Promise<LogInvitation> {
     const seed = crypto.getRandomValues(new Uint8Array(32))
@@ -4664,6 +4753,7 @@ export class LogApplicationSession {
         const { response } = await this.session.bootFromHost({ beforeCatchUp: answer => this.#startFromCheckpoints(answer, new Set(behind)) })
         res = await this.session.syncWithHost(response)
       }
+      if (this.isAdministrator()) for (const { domain, ids, height } of this.session.entriesToForget()) await this.#forget(domain, ids, height)
       await this.#checkpointIfDue()
       await this.#ensureWrapKey()
       // Writes the service kept back under an expired epoch (`EPOCH_EXPIRED`) go out under the new one at once
@@ -4903,6 +4993,7 @@ export class LogApplicationSession {
         stateRoot: bundle.stateRoot,
         signer: this.identity,
         bundle: { roots, refs },
+        content: bundle.content,
       })
       // Offered to linked peers too: a device that cannot reach the service starts from it
       this.session.notePeerCheckpoint(published)
@@ -4910,6 +5001,7 @@ export class LogApplicationSession {
       this.#checkpointedAt.set(d, bundle.header.entryCount)
       this.#checkpointCovers.set(d, bundle.header.entryCount)
       this.#checkpointThrough.set(d, bundle.header.throughMs)
+      if (bundle.header.sequence !== undefined) this.#checkpointedHeight.set(d, bundle.header.sequence.height)
       this.#checkpointTime.set(d, (this.#openOptions.now ?? Date.now)())
     }
     return out
@@ -4917,6 +5009,8 @@ export class LogApplicationSession {
 
   /** How many withdrawn facts each domain's last published checkpoint left out. */
   readonly #checkpointedWithdrawn = new Map<string, number>()
+  /** The height each ordered domain's last published checkpoint stands at. */
+  readonly #checkpointedHeight = new Map<string, number>()
 
   /** The newest checkpoint of `domain` a reader can start from, by its cut, as far as this device knows (-Infinity: none). */
   #checkpointCut(domain: string): number {
@@ -4933,9 +5027,11 @@ export class LogApplicationSession {
     const tip = this.session.finality(domain)
     if (tip.finalThroughMs === null) return null
     // After a withdrawal at once: readers that started from a checkpoint wait for one without it
-    if (this.#withdrawn() > (this.#checkpointedWithdrawn.get(domain) ?? this.session.checkpointBaseOf(domain)?.withdrawn ?? 0)) {
+    if (this.#withdrawn(domain) > (this.#checkpointedWithdrawn.get(domain) ?? this.session.checkpointBaseOf(domain)?.withdrawn ?? 0)) {
       return this.session.checkpointStale(domain) ? null : { by: 'facts', atOnce: true }
     }
+    // And after content was hidden: a new reader goes on from one past it
+    if (this.session.hiddenPast(domain, this.#checkpointedHeight.get(domain) ?? 0, this.#checkpointCut(domain))) return { by: 'facts', atOnce: true }
     const tail = tip.finalCount - (this.#checkpointedAt.get(domain) ?? this.session.checkpointBaseOf(domain)?.entryCount ?? 0)
     if (tail >= this.#checkpointEvery) return { by: 'facts', atOnce: tail >= CHECKPOINT_TAIL_BOUND * this.#checkpointEvery }
     const limit = domain === AUTHORITY_DOMAIN ? AUTHORITY_CHECKPOINT_STATEMENTS : CHECKPOINT_STATEMENTS
@@ -4944,8 +5040,8 @@ export class LogApplicationSession {
     return this.session.statementsBehindCut(domain, from, cut, limit) >= limit ? { by: 'statements', atOnce: false } : null
   }
 
-  #withdrawn(): number {
-    return this.session.authority?.latest().registers.withdrawn.size ?? 0
+  #withdrawn(domain: string): number {
+    return factsNamedIn(this.session.authority?.latest().registers.withdrawn ?? [], domain).size
   }
 
   /**
@@ -4990,7 +5086,7 @@ export class LogApplicationSession {
   }
 
   async #tryCheckpoint(domain: string): Promise<void> {
-    const tip = this.session.finality(domain), withdrawn = this.#withdrawn()
+    const tip = this.session.finality(domain), withdrawn = this.#withdrawn(domain)
     if (tip.finalThroughMs === null) return
     this.#checkpointTried.set(domain, domain === AUTHORITY_DOMAIN ? this.#authorityCut().throughMs : tip.finalThroughMs)
     try {
@@ -5560,7 +5656,7 @@ export class LogApplicationSession {
     const unsubChild = child.onChange(() => { if (!closed) history.notify() })
     const snapshotStates = (): Record<string, unknown> => {
       const states: Record<string, unknown> = {}
-      for (const t of child.session.getEngine(domain).topics) states[t] = child.topic(t)
+      for (const t of child.session.getEngine(domain).topics) setOwn(states, t, child.topic(t))
       return states
     }
     const collectSharedEntries = (): readonly LogBranchEntry[] => {
@@ -5570,7 +5666,7 @@ export class LogApplicationSession {
       for (;;) {
         const page = child.history({ ...(cursor !== undefined ? { cursor } : {}), limit: 256 })
         for (const cmd of page.commands) {
-          if (cmd.domain !== domain || cmd.withdrawn === true || promotedFactIds.has(cmd.factId) || seen.has(cmd.factId)) continue
+          if (cmd.domain !== domain || cmd.hidden === true || promotedFactIds.has(cmd.factId) || seen.has(cmd.factId)) continue
           const acceptedParts = cmd.parts.filter(p => p.kind === 'command' && p.outcome === 'accepted')
           if (acceptedParts.length === 0 || acceptedParts.length !== cmd.parts.filter(p => p.kind === 'command').length) continue
           seen.add(cmd.factId)

@@ -11,6 +11,7 @@ import { buildProllyTree, diffProllyTreeHashes, mutateProllyTree, proveProllyLoo
 import {
   ContentAddressedStore,
   MemoryBytesStore,
+  contentResourceHashes,
   decodeCasNode,
   plainCasTransferBody,
   parseCasRef,
@@ -22,7 +23,7 @@ import {
 } from '@chronolog/records'
 import { guestQuotaExcluded, guestQuotaItem, guestQuotaLookBackMs, guestQuotaNewKey, guestQuotaWindow, type GuestQuotaItem } from './log-guest-quota.js'
 import type { GuestQuotaCarried } from './log-session-checkpoint-format.js'
-import { historyRetentionOf, applyAuthorityFact, epochReaderExpired, partToAssertion, prepareAuthorityHooks, AUTHORITY_DOMAIN, domainPrivacyAt, AuthorityRegisters, evaluateAuthority, authorityStateOf, capable, deviceSubjectOf, opensGuestWrites, opensWrites, signsAs, signJoinAttestation, canonicalOrgGroups, validOrgGroups, MAX_ATTESTED_GROUPS, type JoinAttestation, verifyHostRequestSignature, accountBanSubject, guestStanding, guestContentStanding, isJoined, guestLimitsOf, canDecideDerivation, credentialOf, type HostRequestAction, type SignedHostRequest, laterSignedInGuest, guestMaySignal, signedInGuestOf, type SignedInGuest } from './datalog-authority.js'
+import { domainFactKey, factsNamedIn, historyRetentionOf, isBannedSigner, applyAuthorityFact, epochReaderExpired, partToAssertion, prepareAuthorityHooks, AUTHORITY_DOMAIN, domainPrivacyAt, AuthorityRegisters, evaluateAuthority, authorityStateOf, capable, deviceSubjectOf, opensGuestWrites, opensWrites, signsAs, signJoinAttestation, canonicalOrgGroups, validOrgGroups, MAX_ATTESTED_GROUPS, type JoinAttestation, verifyHostRequestSignature, accountBanSubject, guestStanding, guestContentStanding, isJoined, guestLimitsOf, canDecideDerivation, credentialOf, type HostRequestAction, type SignedHostRequest, laterSignedInGuest, guestMaySignal, signedInGuestOf, type SignedInGuest } from './datalog-authority.js'
 import { RegisterRowOrder, registerRowAt, registerRowChanges, registerRowPath, registersFromRows } from './authority-index.js'
 import { evaluateNotificationRules } from './notification-rules.js'
 import { resourceTarget } from './log-authority-view.js'
@@ -35,7 +36,7 @@ import { isSequencePolicy, packCertificate, sequenceBatchDigest, unpackCertifica
 import { NOTICE_RESULT_BYTES, NOTICE_RESULT_COUNT, packResults, packResultsFromNodes, type ResultNode } from './log-result-nodes.js'
 import { encodeLogWire } from './log-wire.js'
 import { NegentropyIndex } from './negentropy-index.js'
-import type { AuthorityChange, DomainRecord, DomainLogGenesis, StoredLogEntry, LogCheckpoint, PullAfterResponse, BootRequest, BootCheckpoint, BootResponse, NoticeSubscription, DeliveredNotice, PublishedExportView, ExportedViewPage, ExportedViewLookupBundle, ExportedViewRangeBundle, SubmitEntryResult, RestoreStep, RestoreProgress, RestorePage, TransferredCasNode, PutContentRequest, PendingEntry, RelayedSignal, LogServiceInfo, OpenLogParams, JointEntry, SubmitTogetherResult, AuthorityFactResult, CertificatePage } from './log-session-types.js'
+import type { AuthorityChange, DomainRecord, DomainLogGenesis, StoredLogEntry, LogCheckpoint, PublishedCheckpoint, PullAfterResponse, BootRequest, BootCheckpoint, BootResponse, NoticeSubscription, DeliveredNotice, PublishedExportView, ExportedViewPage, ExportedViewLookupBundle, ExportedViewRangeBundle, SubmitEntryResult, RestoreStep, RestoreProgress, RestorePage, TransferredCasNode, PutContentRequest, PendingEntry, RelayedSignal, LogServiceInfo, OpenLogParams, JointEntry, SubmitTogetherResult, AuthorityFactResult, CertificatePage } from './log-session-types.js'
 import {
   type LogPrincipalIdentity,
   createLogIdentity,
@@ -51,7 +52,7 @@ import {
   type LogSignalFrame, type PresenceTick,
 } from './log-signal-frame.js'
 /** A guest fact the service counts (`EntryKeys.guests`); its limits are those of the authority as it stands when it is counted. */
-type HeldGuestFact = Omit<GuestQuotaCarried, 'limits'>
+type HeldGuestFact = Omit<GuestQuotaCarried, 'limits'> & { readonly domain: string }
 
 interface HostLogState {
   readonly genesis: DomainLogGenesis
@@ -156,7 +157,7 @@ const EntryKeys = {
   owed: 'anchor-owed/',
   nextAnchor: (logId: string) => `anchor-owed/${logId}`,
   checkpoint: (logId: string, domain: string) => `${LogStoreKeys.log(logId)}cp/${encodeURIComponent(domain)}`,
-  /** The current checkpoint's cut, if an entry behind it was withdrawn since: its bundle goes with the next checkpoint. */
+  /** Set while the domain's current checkpoint may still hold what the log withdrew or hid since: its bundle goes with the next one. */
   outdatedCheckpoint: (logId: string, domain: string) => `${LogStoreKeys.log(logId)}cpo/${encodeURIComponent(domain)}`,
   pruned: (logId: string, domain: string) => `${LogStoreKeys.log(logId)}pruned/${encodeURIComponent(domain)}`,
   /** Guest facts held, by author time (log-guest-quota.ts): what the guest limits count. */
@@ -176,6 +177,14 @@ export interface ExportedViewBody {
 
 /** Most statements one `putAnchors` call takes. */
 export const PUT_ANCHORS_BATCH = 256
+/** Most roots of content one checkpoint's state may name. */
+const MAX_CHECKPOINT_CONTENT = 65_536
+
+/** The content a stored entry declares (`declaredContent`; a sealed one's rides in clear on its envelope). */
+function entryContent(entry: StoredLogEntry): readonly string[] {
+  return entry.publicFact !== undefined ? declaredContent(entry.publicFact) : entry.encryptedEnvelope?.content ?? []
+}
+
 
 /** Most contradicting certificates one page carries. */
 const MAX_EVIDENCE_CERTIFICATES = 8
@@ -515,10 +524,6 @@ export class LogService {
 
   // --- Store and calls ---
 
-  /**
-   * Run one call alone and commit its writes together. A call that throws writes nothing, and the
-   * logs it touched are loaded again from the store.
-   */
   /** The authority changes of the call in progress: `authorityListener` hears of them once they are stored. */
   readonly #authorityChanges: [logId: string, change: AuthorityChange][] = []
   /** Logs the current run read or changed. */
@@ -526,6 +531,10 @@ export class LogService {
   /** Guests' content uploads in the current window, by log (`#countGuestUpload`). */
   readonly #guestWindows = new Map<string, { bucket: number; windowMs: number; counts: Map<string, number> }>()
 
+  /**
+   * Run one call alone and commit its writes together. A call that throws writes nothing, and the
+   * logs it touched are loaded again from the store.
+   */
   #run<T>(fn: () => Promise<T> | T): Promise<T> {
     const queued = performance.now()
     const next = this.#queue.then(async () => {
@@ -543,7 +552,8 @@ export class LogService {
           // The operator's listener never undoes a stored fact
           try { this.authorityListener?.(...change) } catch { /* its own fault */ }
         }
-        this.#noticeAppended()
+        // Nor does a notice that fails: whoever misses one syncs later
+        try { this.#noticeAppended() } catch { this.#announced.clear() }
         return out
       } catch (err) {
         // What this run changed in memory is not stored: drop the logs it read, so they load
@@ -932,6 +942,7 @@ export class LogService {
     this.#logs.set(logId, log)
     this.#saveMeta(log)
     this.#saveAuthorityRoot(log)
+    await this.#nameContent(logId, contentNamer.genesis, contentResourceHashes([genesis]))
     await this.#submitTogether(logId, params)
     return genesis
   }
@@ -1238,7 +1249,7 @@ export class LogService {
     const key = EntryKeys.entries(logId, entry.domain) + logTimeKey(seq)
     this.#put(key, entry)
     this.#put(LogStoreKeys.fact(logId, entry.domain, entry.factId), key)
-    const content = entry.publicFact !== undefined ? declaredContent(entry.publicFact) : entry.encryptedEnvelope?.content ?? []
+    const content = entryContent(entry)
     if (content.length > 0) await this.#nameContent(logId, contentNamer.entry(entry.factId), content)
     // A hidden author time is at most what this clock allows ahead: index it there, so a reader
     // starting after a checkpoint's cut still gets it
@@ -1286,20 +1297,76 @@ export class LogService {
   }
 
   /**
-   * Take a withdrawn entry's body, the content only it named, and the bundles of checkpoints whose cut
-   * is past it. The current checkpoint's bundle stays until the next one: new readers start from it.
+   * Nobody gets the content of these entries of `domain` any more: their bodies go, and with them what
+   * only they named and the domain's checkpoints, whose state may hold it. The current one's bundle stays
+   * until the next is there. `withdrawn`: no device starts from the current one any more, so what these
+   * entries named goes though its state names it too; hidden content stays as long as a state names it.
+   * `again`: asked before, so what has nothing left to take is passed over.
    */
-  async #withdrawEntry(logId: string, key: string, entry: StoredLogEntry): Promise<void> {
-    this.#stripBody(key, entry)
-    await this.#nameContent(logId, contentNamer.entry(entry.factId), [])
-    const current = await this.#get<LogCheckpoint>(EntryKeys.checkpoint(logId, entry.domain))
+  async #forgetEntries(log: HostLogState, domain: string, ids: readonly string[], options: { readonly withdrawn?: boolean; readonly again?: boolean } = {}): Promise<void> {
+    const logId = log.genesis.logId
+    const roots = new Set<string>()
+    let forgot = false
+    for (const id of ids) {
+      const key = await this.#get<string>(LogStoreKeys.fact(logId, domain, id))
+      const entry = key === null ? null : await this.#get<StoredLogEntry>(key)
+      if (key === null || entry === null) continue
+      const namer = contentNamer.entry(id), body = entry.publicFact !== undefined || entry.encryptedEnvelope !== undefined
+      const named = await this.#get<readonly string[]>(LogStoreKeys.contentNames(logId, namer))
+      if (options.again === true && !body && named === null) continue
+      for (const root of named ?? []) roots.add(root)
+      if (body) this.#stripBody(key, entry)
+      await this.#nameContent(logId, namer, [])
+      forgot = true
+    }
+    if (!forgot) return
+    if (options.withdrawn === true && roots.size > 0) {
+      const state = await this.#get<readonly string[]>(LogStoreKeys.contentNames(logId, contentNamer.state(domain)))
+      if (state !== null) await this.#nameContent(logId, contentNamer.state(domain), state.filter(root => !roots.has(root)))
+    }
+    const current = await this.#get<LogCheckpoint>(EntryKeys.checkpoint(logId, domain))
     if (current === null) return
-    const bundles = LogStoreKeys.contentNames(logId, contentNamer.checkpoints(entry.domain))
-    for (const name of await this.#keys(bundles)) {
-      const through = Number(name.slice(bundles.length))
-      if (through < entry.authorTime) continue
-      if (through === current.throughMs) this.#put(EntryKeys.outdatedCheckpoint(logId, entry.domain), through)
-      else await this.#nameContent(logId, contentNamer.checkpoint(entry.domain, through), [])
+    this.#put(EntryKeys.outdatedCheckpoint(logId, domain), 1)
+    await this.#dropCheckpoints(logId, domain, current.throughMs)
+  }
+
+  /** Drop the bundles of a domain's checkpoints but for the one through `current`. */
+  async #dropCheckpoints(logId: string, domain: string, current: number): Promise<void> {
+    const all = LogStoreKeys.contentNames(logId, contentNamer.checkpoints(domain))
+    for (const key of await this.#keys(all)) {
+      const through = Number(key.slice(all.length))
+      if (through !== current) await this.#nameContent(logId, contentNamer.checkpoint(domain, through), [])
+    }
+  }
+
+  /**
+   * The entries of `domain` whose content the log hid, once a batch settled them (at a height; 0: once a
+   * checkpoint of the time before the order covers them): those hidden since `before`, or at one height.
+   */
+  async #forgetHidden(log: HostLogState, domain: string, which: AuthorityRegisters | number): Promise<void> {
+    const { hidden } = log.authority
+    if (hidden.size === 0) return
+    const byHeight = new Map<number, string[]>()
+    for (const id of factsNamedIn(hidden.keys(), domain)) {
+      const at = hidden.get(domainFactKey(domain, id))!
+      if (typeof which === 'number' ? at === which : !which.hidden.has(domainFactKey(domain, id))) byHeight.set(at, [...byHeight.get(at) ?? [], id])
+    }
+    const logId = log.genesis.logId, spec = genesisRecordOf(log.genesis, domain), again = typeof which === 'number'
+    for (const [at, ids] of byHeight) {
+      if (at === 0) {
+        const from = log.authority.domainLane.get(domain)?.find(s => s.lane === 'settled-sequence')?.from ?? Number.POSITIVE_INFINITY
+        const checkpoint = await this.#get<LogCheckpoint>(EntryKeys.checkpoint(logId, domain))
+        if (checkpoint !== null && checkpoint.throughMs >= from - 1) await this.#forgetEntries(log, domain, ids, { again })
+        continue
+      }
+      const settled = new Set<string>()
+      for (const key of (await this.#get<readonly string[]>(EntryKeys.certificateSlot(logId, domain, at))) ?? []) {
+        const packed = await this.#get<PackedCertificate>(EntryKeys.certificates(logId, domain) + key)
+        if (packed !== null) for (const id of unpackCertificate(logId, domain, packed).batch.ids) settled.add(id)
+      }
+      if (settled.size === 0) continue
+      // A private batch may name the facts inside the sealed entries, which only members can match
+      await this.#forgetEntries(log, domain, spec !== undefined && domainLabel(spec) === 'public' ? ids.filter(id => settled.has(id)) : ids, { again })
     }
   }
 
@@ -1644,14 +1711,9 @@ export class LogService {
     this.#saveAuthorityRoot(log)
     await this.#negentropy(logId,AUTHORITY_DOMAIN).insert({timestamp:entry.authorTime,id:entry.factId})
     for (const lb of checked.fresh) this.#putLockbox(log, lb)
-    for (const id of log.authority.withdrawn) {
-      if (before.withdrawn.has(id)) continue
-      for (const { domain } of log.genesis.domains) {
-        const key = await this.#get<string>(LogStoreKeys.fact(logId, domain, id))
-        if (!key) continue
-        const stored = await this.#get<StoredLogEntry>(key)
-        if (stored) await this.#withdrawEntry(logId, key, stored)
-      }
+    if (log.authority.withdrawn.size > before.withdrawn.size || log.authority.hidden.size > before.hidden.size) for (const { domain } of log.genesis.domains) {
+      await this.#forgetEntries(log, domain, [...factsNamedIn(log.authority.withdrawn, domain)].filter(id => !before.withdrawn.has(domainFactKey(domain, id))), { withdrawn: true })
+      await this.#forgetHidden(log, domain, before)
     }
     let wakeups = 0
     for (const [group, g] of log.authority.groups) {
@@ -2086,7 +2148,7 @@ export class LogService {
    * would otherwise have each stored while pushing a later one out). Kept with the log, so a
    * restarted service counts the same. Taken: it joins the window's index.
    */
-  async #checkGuestQuota(log: HostLogState, fact: SignedFact, factId: string): Promise<SubmitEntryResult | null> {
+  async #checkGuestQuota(log: HostLogState, domain: string, fact: SignedFact, factId: string): Promise<SubmitEntryResult | null> {
     const logId = log.genesis.logId
     const t = fact.authorTime ?? 0
     const item = await this.#guestQuotaItemAt(log, factId, fact)
@@ -2095,14 +2157,13 @@ export class LogService {
     if (item === null && !fact.parts.some(p => p.kind === 'command')) return null
     if (item === null) return { ok: false, code: 'UNAUTHORIZED', reason: 'no guest standing at the fact\'s author time' }
     const { from, to } = guestQuotaWindow(t, item.limits)
-    const withdrawn = log.authority.withdrawn
     const held: GuestQuotaItem[] = []
     const prefix = EntryKeys.guests(logId)
     // The window, and before it the look back that says whether a key is new (counted as they stand)
     const since = Math.max(0, Math.min(from, t - guestQuotaLookBackMs(item.limits)))
     for (const row of await this.#scanRange(prefix, logTimeKey(since), logTimeKey(to))) {
       const c = decodeRecord<HeldGuestFact>(row.value)
-      if (c.id === factId || withdrawn.has(c.id)) continue
+      if (c.id === factId || log.authority.withdrawn.has(domainFactKey(c.domain, c.id))) continue
       const regs = await this.#registersBefore(log, c.t)
       if (opensGuestWrites(regs)) held.push({ ...c, limits: guestLimitsOf(regs.guestLimits), ...(c.t < from ? { decided: true as const } : {}) })
     }
@@ -2113,7 +2174,7 @@ export class LogService {
     if (crowded || guestQuotaExcluded([...held, item]).has(factId)) {
       return { ok: false, code: 'quota', reason: `past the log's guest limits in the window ${from}..${to} of its author time` }
     }
-    this.#put(prefix + logTimeKey(t) + '-' + factId, { id: factId, t, key: item.key, account: item.account, bytes: item.bytes } satisfies HeldGuestFact)
+    this.#put(prefix + logTimeKey(t) + '-' + factId, { id: factId, domain, t, key: item.key, account: item.account, bytes: item.bytes } satisfies HeldGuestFact)
     return null
   }
 
@@ -2282,7 +2343,7 @@ export class LogService {
     }
 
     // A withdrawn fact is never sequenced again
-    if (log.authority.withdrawn.size > 0 && log.authority.withdrawn.has(factId)) {
+    if (log.authority.withdrawn.has(domainFactKey(params.domain, factId))) {
       return { ok: false, code: 'UNAUTHORIZED', reason: 'FACT_WITHDRAWN: a moderator withdrew this fact' }
     }
 
@@ -2364,7 +2425,7 @@ export class LogService {
     const nowMs = this.#now()
 
     if (guest !== undefined) {
-      const refused = await this.#checkGuestQuota(log, params.publicFact!, factId)
+      const refused = await this.#checkGuestQuota(log, params.domain, params.publicFact!, factId)
       if (refused !== null) return refused
     }
 
@@ -2429,7 +2490,7 @@ export class LogService {
    */
   publishCheckpoint(
     logId: string,
-    params: LogCheckpoint & { readonly domain: string },
+    params: PublishedCheckpoint,
   ): Promise<BootCheckpoint> {
     return this.#run(async () => {
       const log = await this.#getLog(logId)
@@ -2445,6 +2506,8 @@ export class LogService {
           if (((await this.#get<ContentMark>(LogStoreKeys.content(logId, r)))?.[0] ?? 0) === ContentState.NONE) throw new Error('CHECKPOINT_BUNDLE_UNKNOWN: put the bundle as content first')
         }
       }
+      const content: unknown = params.content
+      if (!Array.isArray(content) || content.length > MAX_CHECKPOINT_CONTENT || content.some(r => typeof r !== 'string' || !/^[0-9a-f]{64}$/u.test(r))) throw new Error('CHECKPOINT_CONTENT_INVALID')
       const claim = params.claim
       const validDomain = params.domain === AUTHORITY_DOMAIN || log.genesis.domains.some(d => d.domain === params.domain)
       if (!validDomain || !verifyCheckpointClaim(claim) || claim.domain !== params.domain
@@ -2464,12 +2527,12 @@ export class LogService {
       if (bundle !== undefined) await this.#nameContent(logId, contentNamer.checkpoint(params.domain, cp.throughMs), bundle.roots)
       if (!prev || cp.throughMs >= prev.throughMs) {
         this.#put(key, cp)
-        // The one before still shows what was withdrawn since: with a newer one here nobody needs it
+        await this.#nameContent(logId, contentNamer.state(params.domain), params.content)
+        await this.#forgetHidden(log, params.domain, 0)
         const outdated = EntryKeys.outdatedCheckpoint(logId, params.domain)
-        const through = await this.#get<number>(outdated)
-        if (through !== null && through < cp.throughMs) {
-          await this.#nameContent(logId, contentNamer.checkpoint(params.domain, through), [])
+        if ((await this.#get<number>(outdated)) !== null) {
           this.#del(outdated)
+          await this.#dropCheckpoints(logId, params.domain, cp.throughMs)
         }
         if (params.domain !== AUTHORITY_DOMAIN && prev && cp.throughMs > prev.throughMs) await this.#pruneBehindCheckpoint(log,params.domain,prev)
       }
@@ -2708,6 +2771,7 @@ export class LogService {
     if (others.length === 1) for (const k of [...others, key.slice(prefix.length)]) this.#put(EntryKeys.contested(logId, domain) + k, 1)
     this.#appended.add(logId)
     this.#announce(logId).statements = true
+    await this.#forgetHidden(log, domain, c.batch.height)
     return null
   }
 
@@ -3592,10 +3656,14 @@ export class LogService {
       for (const {domain} of genesis.domains) {
         for (const row of await this.#scan(EntryKeys.entries(logId,domain))) {
           const entry = decodeRecord<StoredLogEntry>(row.value)
-          if (state.registers.withdrawn.has(entry.factId)) await this.#withdrawEntry(logId, row.key, entry)
-          else if (!entry.publicFact && !entry.encryptedEnvelope && entry.pruned !== true) throw new Error('RESTORE_ENTRY_INVALID')
+          const at = domainFactKey(domain, entry.factId)
+          if (state.registers.withdrawn.has(at)) {
+            this.#stripBody(row.key, entry)
+            await this.#nameContent(logId, contentNamer.entry(entry.factId), [])
+          } else if (!entry.publicFact && !entry.encryptedEnvelope && entry.pruned !== true && !state.registers.hidden.has(at)) throw new Error('RESTORE_ENTRY_INVALID')
         }
       }
+      await this.#nameContent(logId, contentNamer.genesis, contentResourceHashes([genesis]))
       this.#put(LogStoreKeys.meta(logId),{genesis,deleted:false} satisfies StoredLogMeta)
       this.#put(LogStoreKeys.auth(logId),{root: bytesToHex(sha256Sync(utf8(encodeLogWire(state.registers.toRecord()))))})
       this.#putRegisterRows(logId,null,state.registers)
@@ -3615,7 +3683,7 @@ export class LogService {
           if (fact === undefined) continue
           const id = computeFactId(fact)
           const item = await this.#guestQuotaItemAt(log, id, fact)
-          if (item !== null) this.#put(EntryKeys.guests(logId) + logTimeKey(item.t) + '-' + id, { id, t: item.t, key: item.key, account: item.account, bytes: item.bytes } satisfies HeldGuestFact)
+          if (item !== null) this.#put(EntryKeys.guests(logId) + logTimeKey(item.t) + '-' + id, { id, domain, t: item.t, key: item.key, account: item.account, bytes: item.bytes } satisfies HeldGuestFact)
           // And the sign-ins the restored guest facts carried (signals)
           const signedIn = item?.account != null ? signedInGuestOf(fact) : null
           if (signedIn !== null) {
@@ -3658,12 +3726,12 @@ export class LogService {
 
   // --- The content a log holds, and who names it ---
 
-  /** Count `more` (+1) namings of each of `hashes`; a root an entry names is no longer kept for its upload. */
-  async #useContent(logId: string, hashes: readonly string[], named = false): Promise<void> {
+  /** One more names each of `hashes`: a root is kept for its upload no longer, it goes with the last that names it. */
+  async #useContent(logId: string, hashes: readonly string[]): Promise<void> {
     const keys = hashes.map(hash => LogStoreKeys.content(logId, hash))
     for (const [i, mark] of (await this.#getMany<ContentMark>(keys)).entries()) {
-      const [state, uses, kept] = mark ?? NO_CONTENT
-      this.#put(keys[i]!, [state, uses + 1, named ? 0 : kept] satisfies ContentMark)
+      const [state, uses] = mark ?? NO_CONTENT
+      this.#put(keys[i]!, [state, uses + 1, 0] satisfies ContentMark)
     }
   }
 
@@ -3685,7 +3753,7 @@ export class LogService {
     }
   }
 
-  /** Roots put before the entry that names them stay until one has: then they go with the last entry naming them. */
+  /** Roots put before anything names them stay until something has: then they go with the last that does. */
   async #keepRoots(logId: string, roots: readonly string[]): Promise<void> {
     const keys = [...new Set(roots)].map(root => LogStoreKeys.content(logId, root))
     for (const [i, mark] of (await this.#getMany<ContentMark>(keys)).entries()) {
@@ -3696,12 +3764,11 @@ export class LogService {
   /** `namer` names these roots and no others: what nothing names any more is the log's no longer. */
   async #nameContent(logId: string, namer: string, roots: readonly string[]): Promise<void> {
     const key = LogStoreKeys.contentNames(logId, namer)
-    const before = await this.#get<readonly string[]>(key)
-    const now = [...new Set(roots)]
-    if (now.length > 0) this.#put(key, now)
-    else if (before !== null) this.#del(key)
-    await this.#useContent(logId, now, true)
-    if (before !== null) await this.#dropContent(logId, before)
+    const before = new Set(await this.#get<readonly string[]>(key) ?? []), now = new Set(roots)
+    if (now.size > 0) this.#put(key, [...now])
+    else if (before.size > 0) this.#del(key)
+    await this.#useContent(logId, [...now].filter(root => !before.has(root)))
+    await this.#dropContent(logId, [...before].filter(root => !now.has(root)))
   }
 
   /**
@@ -4285,17 +4352,16 @@ export class LogService {
   }
 
   /**
-   * Readers use signals. On a log whose signal domain is public, anyone but a banned key may
-   * listen, and a guest may send where guests may write unless its key or its sign-in's account is
-   * banned: anyone where anyone may, or a signed-in guest within the window of the sign-in its
+   * Readers use signals. On a log whose signal domain is public, anyone no ban holds back
+   * (`isBannedSigner`) may listen, and such a guest may send where guests may write: anyone where anyone may, or a signed-in guest within the window of the sign-in its
    * accepted facts carried (`guestMaySignal`).
    */
   async #canUseSignals(log: HostLogState, principalHex: string, action: 'signal' | 'signal_poll'): Promise<boolean> {
     if (this.#isSuspended(log, principalHex)) return false
     if (this.#allows(log, principalHex, 'read', log.genesis.logId)) return true
     if (domainLabel(logSignalDomain(log.genesis)) !== 'public') return false
-    // A banned key is refused before any guest rule, `@anyone` included
-    if (log.authority.banned.has(principalHex)) return false
+    // A ban comes before any guest rule, `@anyone` included
+    if (isBannedSigner(log.authority, principalHex)) return false
     if (action === 'signal_poll') return true
     const held = await this.#get<SignedInGuest>(EntryKeys.signedInGuest(log.genesis.logId, principalHex))
     return guestMaySignal(log.authority, principalHex, held, this.#now())

@@ -4,7 +4,7 @@ import { needsTrackedBindingSync, syncTrackedBinding } from './release-migration
 import { domainLabel, domainOptionsOf } from './domain-records.js'
 import type { FoldScratch, ForkBase } from './log-session-types.js'
 import { compareAuthored } from './log-entries.js'
-import { assertKnownOptions, bytesToHex, optionKeys, sha256Sync, utf8 } from '@chronolog/canonical'
+import { assertKnownOptions, bytesToHex, optionKeys, sha256Sync, utf8, setOwn } from '@chronolog/canonical'
 import {
   computeCleanForkDerivationHash,
   reconstructCleanForkDb,
@@ -583,7 +583,7 @@ export async function simulateCommand(session: LogSessionBranchesAccess, params:
   const candidate = await openCandidate(session, domain, { trial: trial === true })
   const run = await candidate.simulate(parts, options)
   const topicStates: Record<string, unknown> = {}
-  for (const topic of new Set(params.parts.map(p => p.topic))) topicStates[topic] = run.topicState(topic)
+  for (const topic of new Set(params.parts.map(p => p.topic))) setOwn(topicStates, topic, run.topicState(topic))
   return { outcomes: run.outcomes, topicStates }
 }
 

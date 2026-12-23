@@ -93,7 +93,7 @@ describe('checkpoint claims: the fold cursor moves past a cut only with its veri
     expect(finalCount).toBe(20)
     // An owner's claim through the first 20 facts, over a root that names no content anywhere
     const bogus = 'cd'.repeat(32)
-    await publishCheckpointClaim(host, genesis.logId, { domain: 'app', throughMs: finalThroughMs!, stateRoot: bogus, signer: owner })
+    await publishCheckpointClaim(host, genesis.logId, { domain: 'app', throughMs: finalThroughMs!, stateRoot: bogus, content: [], signer: owner })
     await author(20)
     await settle(syncs)
     expect(writer.getEngine('app').getTopicState('counter')).toBe(40)

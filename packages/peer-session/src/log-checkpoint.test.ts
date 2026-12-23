@@ -423,7 +423,7 @@ describe('checkpoints: a reader starts from the newest trusted checkpoint, not f
     const refs = []
     for (let at = 0; at < bytes.length; at += size) refs.push(await app.content.put(bytes.subarray(at, at + size), { visibility: 'public' }))
     const roots = refs.map(ref => 'hash' in ref ? ref.hash : ref.id)
-    await publishCheckpointClaim(host, genesis.logId, { ...bundle.header, stateRoot: bundle.stateRoot, signer: owner, bundle: { roots, refs } })
+    await publishCheckpointClaim(host, genesis.logId, { ...bundle.header, content: bundle.content, stateRoot: bundle.stateRoot, signer: owner, bundle: { roots, refs } })
     const reader = await LogApplicationSession.open({ genesis, identity: createLogIdentity(), host, store: new MemoryBytesStore(), syncIntervalMs: 0, now })
     context.onTestFinished(() => reader.close())
     const get = reader.content.get.bind(reader.content)
@@ -897,7 +897,7 @@ describe('checkpoints: a reader starts from the newest trusted checkpoint, not f
     for (let i = 0; i < 12; i++) await app.write('counter', 'inc', { i })
     await settle(app)
     const bundle = (await app.session.exportCheckpoint('app'))!
-    await expect(publishCheckpointClaim(host, genesis.logId, { ...bundle.header, stateRoot: 'ab'.repeat(32), signer: writer })).rejects.toThrow(/CHECKPOINT_CLAIM_UNAUTHORIZED/u)
+    await expect(publishCheckpointClaim(host, genesis.logId, { ...bundle.header, content: bundle.content, stateRoot: 'ab'.repeat(32), signer: writer })).rejects.toThrow(/CHECKPOINT_CLAIM_UNAUTHORIZED/u)
 
     // A claim over a state the bundle does not have: readers refuse it and replay instead
     const lying = { ...bundle.header, state: { ...bundle.header.state, topics: bundle.header.state.topics.map(([t, b, v]) => [t, b, t === 'counter' ? { n: 1000 } : v] as const) } }
@@ -907,7 +907,7 @@ describe('checkpoints: a reader starts from the newest trusted checkpoint, not f
     const root = (ref as { hash: string }).hash
     await app.session.publishContent([root])
     // Signed over the honest root, pointing at the lying bundle
-    await publishCheckpointClaim(host, genesis.logId, { ...bundle.header, stateRoot: bundle.stateRoot, signer: owner, bundle: { roots: [root], refs: [ref] } })
+    await publishCheckpointClaim(host, genesis.logId, { ...bundle.header, content: bundle.content, stateRoot: bundle.stateRoot, signer: owner, bundle: { roots: [root], refs: [ref] } })
     const reader = await LogApplicationSession.open({ genesis, identity: createLogIdentity(), host, store: new MemoryBytesStore(), syncIntervalMs: 0, now })
     await reader.caughtUp()
     expect(reader.checkpointNotes.get('app')).toBe('CHECKPOINT_CLAIM_INVALID')
@@ -937,7 +937,7 @@ describe('checkpoints: a reader starts from the newest trusted checkpoint, not f
     const ref = await app.content.put(encodeCheckpointBundle({ header: other, stateRoot: checkpointStateRoot(other), nodes: bundle.nodes }), { visibility: 'public' })
     const root = (ref as { hash: string }).hash
     await app.session.publishContent([root])
-    await publishCheckpointClaim(host, genesis.logId, { ...bundle.header, stateRoot: checkpointStateRoot(other), signer: owner, bundle: { roots: [root], refs: [ref] } })
+    await publishCheckpointClaim(host, genesis.logId, { ...bundle.header, content: bundle.content, stateRoot: checkpointStateRoot(other), signer: owner, bundle: { roots: [root], refs: [ref] } })
     const reader = await LogApplicationSession.open({ genesis, identity: createLogIdentity(), host, store: new MemoryBytesStore(), syncIntervalMs: 0, now })
     await reader.caughtUp()
     expect(reader.checkpointNotes.get('app')).toBe('CHECKPOINT_NOT_THIS_LOG')

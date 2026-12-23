@@ -46,7 +46,7 @@ async function page() {
   const publish = async (app: LogApplicationSession, bundle: LogCheckpointBundle) => {
     const ref = await app.content.put(encodeCheckpointBundle(bundle), { visibility: 'public' }) as { hash: string }
     await app.session.publishContent([ref.hash])
-    await publishCheckpointClaim(host, genesis.logId, { domain: bundle.header.domain, throughMs: bundle.header.throughMs, stateRoot: bundle.stateRoot, signer: owner, bundle: { roots: [ref.hash], refs: [ref] } })
+    await publishCheckpointClaim(host, genesis.logId, { domain: bundle.header.domain, throughMs: bundle.header.throughMs, stateRoot: bundle.stateRoot, content: bundle.content, signer: owner, bundle: { roots: [ref.hash], refs: [ref] } })
   }
   const count = async (app: LogApplicationSession, topic = 'counter') => (await app.query<{ n: number } | null>(topic, null))?.n ?? 0
   const cutOf = async (domain: string) => (await host.getLatestCheckpoint(genesis.logId, domain))?.throughMs ?? Number.NEGATIVE_INFINITY
@@ -202,13 +202,14 @@ describe('an authority checkpoint newer than a domain\'s', () => {
 describe('publishing the authority\'s checkpoint', () => {
   it('after a withdrawal, with one busy and one quiet domain, by itself: never past a write its domain\'s checkpoint does not cover', async () => {
     const { owner, open, settle, count, cutOf, consistent } = await page()
-    const app = await open(owner, { publishEvery: 256 })
+    const app = await open(owner, { publishEvery: 8 })
     await app.write('quiet', 'inc', { once: true })
     const first = await app.write('counter', 'inc', { i: -1 })
     await settle(app)
     await app.withdraw([first.id])
     for (let i = 0; i < 24; i++) {
       await app.write('counter', 'inc', { i })
+      if (i % 3 === 0) await app.setDisplayName(`name ${i}`)
       // Not every write is final when the device looks
       if (i % 3 === 2) await settle(app); else await app.caughtUp()
       await consistent()
@@ -352,7 +353,7 @@ describe('a change of rights the log refused as late', () => {
     await p.settle(app)
     const { header } = (await app.session.exportCheckpoint(AUTHORITY_DOMAIN))!, authority = header.authority!
     const forged = { ...header, authority: { ...authority, registers: { ...authority.registers, displayNames: new Map([...authority.registers.displayNames, [`pid:${p.writer.publicKeyHex}`, 'forged']]) } } }
-    await p.publish(app, { header: forged, stateRoot: checkpointStateRoot(forged), nodes: [], externalPublicRoots: [] })
+    await p.publish(app, { header: forged, stateRoot: checkpointStateRoot(forged), nodes: [], externalPublicRoots: [], content: [] })
     let silent = false
     const mute = new Proxy(p.host, { get(target, key) {
       const value = Reflect.get(target, key) as unknown
@@ -379,7 +380,7 @@ describe('a change of rights the log refused as late', () => {
     // Without the writer: what it writes from here on folds to nothing under it
     const { header } = (await app.session.exportCheckpoint(AUTHORITY_DOMAIN))!, authority = header.authority!
     const forged = { ...header, authority: { ...authority, registers: { ...authority.registers, revoked: new Set([p.writer.publicKeyHex]) } } }
-    await p.publish(app, { header: forged, stateRoot: checkpointStateRoot(forged), nodes: [], externalPublicRoots: [] })
+    await p.publish(app, { header: forged, stateRoot: checkpointStateRoot(forged), nodes: [], externalPublicRoots: [], content: [] })
     expect(await app.publishCheckpoint('app')).toHaveLength(1)
     await app.write('counter', 'inc', {})
     await app.caughtUp()

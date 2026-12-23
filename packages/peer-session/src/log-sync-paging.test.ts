@@ -81,7 +81,7 @@ describe('log sync over long logs and wrong clocks', () => {
     // A checkpoint through the last fact's author time, claimed once the service's clock has passed it
     const throughMs = clock.ms + total - 1
     clock.ms += total
-    const cp = await publishCheckpointClaim(host, genesis.logId, { domain: 'feed', throughMs, stateRoot: 'a'.repeat(64), signer: owner })
+    const cp = await publishCheckpointClaim(host, genesis.logId, { domain: 'feed', throughMs, stateRoot: 'a'.repeat(64), content: [], signer: owner })
     expect(cp.throughMs).toBe(throughMs)
   }, 120_000)
 

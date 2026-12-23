@@ -51,9 +51,11 @@ export const LogStoreKeys = {
   seq: 'service/seq',
 } as const
 
-/** Who names content: an entry, or a checkpoint for its bundle. */
+/** Who names content: the genesis, an entry, a checkpoint for its bundle, and the state a domain's current checkpoint holds. */
 export const contentNamer = {
+  genesis: 'g',
   entry: (factId: string) => `e/${factId}`,
+  state: (domain: string) => `s/${seg(domain)}`,
   checkpoints: (domain: string) => `cp/${seg(domain)}/`,
   checkpoint: (domain: string, throughMs: number) => `cp/${seg(domain)}/${pad(throughMs)}`,
 } as const

@@ -54,9 +54,8 @@ export interface VerifiedLogEntry {
   readonly domain: string
   /** The entry id: a public fact id, notice-header fact hash, or envelope hash. */
   readonly entryId: string
-  /** `withdrawn`: the log withdrew it (`withdraw`) and the service dropped its body. */
-  readonly body: 'public' | 'encrypted' | 'withdrawn'
-  /** Who signed it: the fact's author or a named envelope's (`null`: a hidden author not opened, or no body). */
+  readonly body: 'public' | 'encrypted'
+  /** Who signed it: the fact's author or a named envelope's (`null`: a hidden author not opened). */
   readonly author: string | null
   readonly authorTimeMs: number | null
   /** The signed fact: a public one, or a sealed one opened with a key the verifier holds. */
