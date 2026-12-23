@@ -78,7 +78,7 @@ async function served(service: LogService, genesis: DomainLogGenesis, reader: Lo
       cursor = page.next
       votesAfter = page.nextVotes
     }
-    pages[domain] = [...entries.sort((a, b) => a.authorTime - b.authorTime || (a.factId < b.factId ? -1 : a.factId > b.factId ? 1 : 0)).map(canon), ...votes.sort()]
+    pages[domain] = [...entries.sort((a, b) => a.at - b.at || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0)).map(canon), ...votes.sort()]
   }
   return pages
 }

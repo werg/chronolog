@@ -15,9 +15,9 @@ import {
   STANDARD_ROLES_REF,
   AuthorityRegisters,
   admitAs,
-  applyAuthorityFact,
+  applyAuthorityEntry,
   authorityEvaluationInput,
-  createAuthorityFact,
+  createAuthorityEntry,
   createLogIdentity,
   evaluateAuthority,
   type AuthorityAssertion,
@@ -53,8 +53,8 @@ function authorityLog(name: string) {
   let t = 1_000
   const submit = (assertions: AuthorityAssertion[], author: LogPrincipalIdentity = owner) => {
     t += 1
-    const fact = createAuthorityFact({ logId: genesis.logId, author, authorTimeMs: t, assertions })
-    const res = applyAuthorityFact(genesis, regs, evaluateAuthority(genesis, regs), fact, t)
+    const fact = createAuthorityEntry({ logId: genesis.logId, author, authorTimeMs: t, assertions })
+    const res = applyAuthorityEntry(genesis, regs, evaluateAuthority(genesis, regs), fact.said, t)
     if (res.ok) regs = res.registers
     return res
   }

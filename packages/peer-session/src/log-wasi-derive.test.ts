@@ -1,6 +1,5 @@
 import { describe, expect, it, vi } from 'vitest'
-import { bytesToHex, perfCounters } from '@chronolog/canonical'
-import { extractClaimAssertions } from '@chronolog/derivations'
+import { perfCounters } from '@chronolog/canonical'
 import {
   QuickJsSandbox, WASI_PROC_V3_DESCRIPTOR_FORMAT, WASI_PROC_V3_PROFILE,
   putWasiProcV3Descriptor,
@@ -9,6 +8,7 @@ import { ContentAddressedStore, MemoryBytesStore, casRef, putBlobDag, putPackage
 import { buildInvocationWasiProcWasm } from '../../materializer/src/wasi-process-test-fixture.js'
 import { createLog, createLogIdentity, LogService, LogSession } from './log-session.js'
 import { PeerFactLink, memoryFrameLanePair } from './log-peer-facts.js'
+import { claimsIn } from '@chronolog/derivations'
 
 const REDUCER = `
 import { derive } from 'chronolog:derive';
@@ -52,7 +52,7 @@ describe('bounded native Wasm commands as page-log reducers', () => {
         const session = new LogSession({
           logId: genesis.logId, identity: createLogIdentity(), host, domains: genesis.domains,
           modules: { cas: new ContentAddressedStore({ store: new MemoryBytesStore() }), sandbox,
-            derive: { policy: { mode: 'claims-only', trustedSigners: new Set([bytesToHex(owner.publicKey)]), threshold: 1 } } },
+            derive: { policy: { mode: 'claims-only', trustedSigners: new Set([owner.id]), threshold: 1 } } },
         })
         await session.bootFromHost()
         await session.fetchContent([descriptor.slice('cas:sha256-'.length)])
@@ -78,7 +78,7 @@ describe('bounded native Wasm commands as page-log reducers', () => {
         const before = parent.costs().foldedFacts
         const unsubscribe = parent.onPeerFacts(event => {
           if (parent !== writer) foldsBeforeForward.push(parent.costs().foldedFacts - before)
-          send.push(event.domain, event.factIds)
+          send.push(event.domain, event.copies)
         })
         return { receive, stop: () => { unsubscribe(); controller.abort() } }
       })
@@ -97,7 +97,7 @@ describe('bounded native Wasm commands as page-log reducers', () => {
       expect(promotions() - beforeWrite).toBe(1)
       try {
         expect(written.provisionalOutcome?.status).toBe('accepted')
-        expect(extractClaimAssertions(written.fact)).toMatchObject(Array(2).fill({ kind: 'execution', runtime: 'wasi-proc-v3' }))
+        expect(claimsIn(written.entry)).toMatchObject(Array(2).fill({ kind: 'execution', runtime: 'wasi-proc-v3' }))
         await vi.waitFor(() => expect(links.every(link => link.receive.stats.factsReceived === 1)).toBe(true), { timeout: 5000 })
         expect(order.slice(0, 2)).toEqual(['hint', 'fact'])
         expect(intents).toMatchObject([{ source: 'peer', domain: 'os', commands: [
@@ -105,8 +105,8 @@ describe('bounded native Wasm commands as page-log reducers', () => {
         ] }])
         expect(early).toEqual([0])
         expect(intents[0]).not.toHaveProperty('signature')
-        linked[0]!.receiveOperationHint({ domain: 'os', intentId: '0'.repeat(64),
-          commands: [{ topic: 'process', command: 'run', input: null }], assumes: [{ topic: 'process', lastOpId: null }] })
+        linked[0]!.receiveOperationHint({ domain: 'os', request: 'none',
+          commands: [{ topic: 'process', command: 'run', input: null }], expects: [{ topic: 'process', entry: null }] })
         expect(intents).toHaveLength(1)
         expect(violations).toEqual([])
         expect(foldsBeforeForward).toEqual(Array(16).fill(0))
@@ -131,7 +131,7 @@ describe('bounded native Wasm commands as page-log reducers', () => {
       const coldCas = new ContentAddressedStore({ store, maxCacheEntries: 1, maxCacheBytes: 1 })
       const reader = new LogSession({
         logId: genesis.logId, identity: createLogIdentity(), host, domains: genesis.domains,
-        modules: { cas: coldCas, sandbox, derive: { policy: { mode: 'claims-only', trustedSigners: new Set([bytesToHex(owner.publicKey)]), threshold: 1 } } },
+        modules: { cas: coldCas, sandbox, derive: { policy: { mode: 'claims-only', trustedSigners: new Set([owner.id]), threshold: 1 } } },
       })
       await reader.bootFromHost()
       expect(reader.interruptedFolds.size).toBe(0)

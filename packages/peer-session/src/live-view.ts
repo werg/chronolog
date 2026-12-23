@@ -1,3 +1,4 @@
+import type { EntryExpectation } from '@chronolog/kernel'
 import { MAX_READ_VIEW_QUERY_MANY } from './read-view-limits.js'
 import type { LogApplicationStatus, LogReadView, LogReadViewQuery, LogReadViewQueryResult, LogRevision, ReadTopicSource } from './log-application.js'
 import type { askedOf, Picture, PictureQuestion, PictureSet, pictureView, takePictures } from './picture.js'
@@ -21,8 +22,8 @@ export interface LiveViewSnapshot<Value, Revision extends ReactiveRevision = Log
     readonly by: string
     /** Up to when it has everything final: a time of the log. */
     readonly throughMs: number | null
-    /** For a write somebody makes from it (`LogSubmission.assumes`): refused if one of its topics has moved on. */
-    readonly assumes: readonly { readonly topic: string; readonly lastOpId: string | null }[]
+    /** For a write somebody makes from it (`LogSubmission.expects`): refused if one of its topics has moved on. */
+    readonly expects: readonly EntryExpectation[]
   }
 }
 /** The pictures a page draws from first (`openPictures`), with all a live view does with them: a page without any loads no code for them. */
@@ -111,7 +112,7 @@ export function createLiveView<Value, View extends ReactiveReadView = LogReadVie
         picture: {
           by,
           throughMs: through.includes(null) ? null : Math.min(...through as number[]),
-          assumes: [...new Map(list.flatMap(p => p.answers).map(({ topic, lastOpId }) => [topic, { topic, lastOpId }])).values()],
+          expects: [...new Map(list.flatMap(p => p.answers).map(({ topic, lastOpId }) => [topic, { topic, entry: lastOpId }])).values()],
         },
       }
       snapshot = delivered

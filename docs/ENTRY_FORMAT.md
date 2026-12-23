@@ -1,7 +1,8 @@
 # The signed entry (0.4.0)
 
-The hashes, ids, seals and bytes below are built (`packages/kernel/src/entry.ts`, votes in `vote.ts`), with vectors in
-`packages/kernel/vectors/entry-v2.json`. No log writes or reads them yet; until one does, everything about what an entry *does* is a plan. It replaces
+The hashes, ids, seals and bytes below are in `packages/kernel/src/entry.ts` (votes in `vote.ts`, what a program's domain reads of an entry in
+`log-entry.ts`), with vectors in `packages/kernel/vectors/entry-v2.json`. `entry-seals-v2.json` beside it has what a proof of one step is shown of an entry:
+some parts with their way to the root, head, seal and key, right ones and wrong ones. It replaces
 every signed form a log holds today: the fact, the batch proof, the envelope with its outer signature, and later the anchor statement and the checkpoint
 claim. There is one entry, one way to sign it and one id.
 
@@ -35,11 +36,17 @@ In particular it doesn't say how often the log has changed who decides or orders
 | `note/0` … | what isn't asked but shown with it: a claim, a sign-in, a guest's name, a picture | everywhere |
 | `expects` | topic and last write, for each topic whose state the author relies on | as today `assumes` |
 | `content` | ids of the content its programs may read | as today |
+| `approved` | the leaf (section 2) of each `do/n`, in their order: the author was shown these commands and agreed to them | domains whose program asks for it |
 | `with` | ids of those who sign along, ascending | section 3 |
 | `entry` | a whole entry: taken over from another log of the family, or the one inside a hidden author's | |
 | `family` | the family's root log: the entry may be taken over into its other logs | as today the target `family` |
 | `after` | the id of the same author's entry before it, sections 3 and 6 | everywhere, required in chained domains |
 | `under`, `list/0` …, `also`, `closed`, `root`, `seen`, `place/0` …, `agree/0` … | section 11 | votes |
+
+**Approval.** A program can say that its commands count only where their author was asked, as a ledger does for whatever spends. An entry without
+`approved` is refused there with `ENTRY_NEEDS_APPROVAL:<topic>`, at its place, before the program runs and without a fee. The part comes from the app that holds the author's key, after
+it asked them. A page in that app can't get it signed. Where the page itself holds the key, as a web page does whose own Worker signs, `approved` is only the page's word: it says something only where the key is held by an app, or by a window of another origin, which asks before it signs. It names the commands by their leaves, so it is of no use to other commands or to another entry, and
+whoever is shown it learns nothing of a command they aren't shown. An entry taken over from another log was approved there at most, never here.
 
 Numbered parts stand in their order, from 0 without a gap. `content` is the first part where there is one.
 

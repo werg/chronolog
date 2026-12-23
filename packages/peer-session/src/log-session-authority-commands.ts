@@ -2,10 +2,9 @@ import { briefCut, signExportedViewCut, type ExportedViewCut } from './log-signa
 import { defaultTrackRule, type ImportProofBundle } from './release-track.js'
 import { assertSettlementOptions, DEFAULT_SETTLEMENT } from './log-anchors.js'
 import { assertKnownOptions, bytesToHex, optionKeys } from '@chronolog/canonical'
-import type { SignedFact } from '@chronolog/kernel'
-import { AUTHORITY_DOMAIN, createAuthorityFact, importSigners, signHostRequest, type DelegationViewChanges, type ImportRegister, type AuthorityAssertion, admitAs } from './datalog-authority.js'
+import { AUTHORITY_DOMAIN, createAuthorityEntry, importSigners, signHostRequest, type DelegationViewChanges, type ImportRegister, type AuthorityAssertion, admitAs, type AuthoredEntry } from './datalog-authority.js'
 import { type GroupLockbox, pseudonymHash } from './log-session-identity.js'
-import type { PublishedExportView, DomainLogGenesis, CreateDomainLogOptions, AuthorityFactResult, StoredLogEntry } from './log-session-types.js'
+import type { PublishedExportView, DomainLogGenesis, CreateDomainLogOptions, AuthorityFactResult, EntryReceipt } from './log-session-types.js'
 import { genesisSigners } from './authority-signers.js'
 import { anchorBinding, assertGenesisRecords, domainRecordOf } from './domain-records.js'
 import { PAGE, SIGNED_IN, STANDARD_AUTHORITY_RULES_REF, STANDARD_ROLES_REF } from '@chronolog/authority'
@@ -17,22 +16,22 @@ async function authorTimeOf(service: LogServiceApi, authorTimeMs: number | undef
   return authorTimeMs ?? (await service.info()).nowMs
 }
 
-async function settleAuthorityFact(
+async function settleAuthority(
   service: LogServiceApi,
   logId: string,
-  fact: SignedFact,
+  { entry, keys }: AuthoredEntry,
   lockboxes?: readonly GroupLockbox[],
 ): Promise<AuthorityFactResult & { readonly ok: true }> {
-  const res = await service.submitAuthorityFact(logId, fact, lockboxes !== undefined ? { lockboxes } : undefined)
+  const res = await service.submitAuthorityEntry(logId, { entry, keys }, lockboxes !== undefined ? { lockboxes } : undefined)
   if (!res.ok) throw new Error(`${res.code}: ${res.reason}`)
   return res
 }
 
 /**
- * Build a log's genesis and the creator's first authority facts, with no service: its domain
+ * Build a log's genesis and the creator's first entries of the authority, with no service: its domain
  * records, its rule set, a fresh seed and the log id over all of it. `issuerPublicKeyHex` is the default trusted
  * guest-attestation issuer. Members pass the genesis to `LogSession` (`genesis`) and exchange the
- * facts over the peer fabric (`ingestPeerFacts`), or open it on a service (`openLog`).
+ * entries over the peer fabric (`ingestPeerEntries`), or open it on a service (`openLog`).
  */
 const CREATE_LOG_OPTIONS = optionKeys<CreateDomainLogOptions>()([
   'finality', 'creator', 'creatorAccountId', 'createdAtMs', 'domains', 'signals', 'trustedIssuers', 'grants', 'maxAttestationSkewMs',
@@ -53,7 +52,7 @@ function assertCreateLogOptions(options: CreateDomainLogOptions, where: string):
 export function buildLogGenesis(
   options: CreateDomainLogOptions,
   info: GenesisInfo = {},
-): { readonly genesis: DomainLogGenesis; readonly facts: readonly SignedFact[] } {
+): { readonly genesis: DomainLogGenesis; readonly entries: readonly AuthoredEntry[] } {
   assertCreateLogOptions(options, 'buildLogGenesis')
   assertKnownOptions(info, GENESIS_INFO_OPTIONS, 'buildLogGenesis info')
   assertCreatorKey(options.creator.publicKeyHex)
@@ -89,15 +88,15 @@ export function buildLogGenesis(
     ...(options.initialAuthority ?? []),
     ...(options.initialGroups ?? []).map(g => ({ relation: 'group_epoch' as const, ...g })),
   ]
-  const facts = initial.length > 0
-    ? [createAuthorityFact({ logId: genesis.logId, author: options.creator, authorTimeMs: createdAtMs, assertions: initial })]
+  const entries = initial.length > 0
+    ? [createAuthorityEntry({ logId: genesis.logId, author: options.creator, authorTimeMs: createdAtMs, assertions: initial })]
     : []
-  return { genesis, facts }
+  return { genesis, entries }
 }
 
 /**
  * Create a log on `service`: build its genesis here (its domain records and finality, a fresh seed, the log
- * id over all of it), sign the creator's facts for its first key groups, and open it. The service is
+ * id over all of it), sign the creator's entry for its first key groups, and open it. The service is
  * only a store: it votes only if the policy names its key (`notaryPolicy(info.voterKeyHex)`).
  */
 export async function createLog(
@@ -106,18 +105,18 @@ export async function createLog(
 ): Promise<DomainLogGenesis> {
   assertCreateLogOptions(options, 'createLog')
   const info = await service.info()
-  // A copy is dated after every fact of its base (`assertForkBaseBeforeGenesis`): a base fact of
-  // this same millisecond, or from a parent clock ahead of the service's, is never the copy's fact
+  // A copy is dated after every entry of its base (`assertForkBaseBeforeGenesis`): one of
+  // this same millisecond, or from a parent clock ahead of the service's, is never the copy's own
   const through = options.origin?.base === undefined ? null : forkBaseThroughMs(options.origin.base)
   const createdAtMs = options.createdAtMs ?? (through === null ? info.nowMs : Math.max(info.nowMs, through + 1))
-  const { genesis, facts } = buildLogGenesis({ ...options, createdAtMs },
+  const { genesis, entries } = buildLogGenesis({ ...options, createdAtMs },
     { ...(info.issuerPublicKeyHex !== undefined ? { issuerPublicKeyHex: info.issuerPublicKeyHex } : {}), ...(info.voterKeyHex !== undefined ? { voterKeyHex: info.voterKeyHex } : {}) })
-  if (facts.length === 0 && options.initialLockboxes?.length) throw new Error('LOCKBOX_EPOCH_UNKNOWN: lockboxes need the facts that start their epochs')
-  // The lockboxes go with the last fact: by then every epoch is started
+  if (entries.length === 0 && options.initialLockboxes?.length) throw new Error('LOCKBOX_EPOCH_UNKNOWN: lockboxes need the entries that start their epochs')
+  // The lockboxes go with the last entry: by then every epoch is started
   return service.openLog({
     genesis,
-    entries: facts.map((publicFact, i) => ({ domain: AUTHORITY_DOMAIN, publicFact,
-      ...(options.initialLockboxes !== undefined && i === facts.length - 1 ? { lockboxes: options.initialLockboxes } : {}) })),
+    entries: entries.map(({ entry, keys }, i) => ({ domain: AUTHORITY_DOMAIN, entry, keys,
+      ...(options.initialLockboxes !== undefined && i === entries.length - 1 ? { lockboxes: options.initialLockboxes } : {}) })),
   })
 }
 
@@ -133,21 +132,21 @@ export async function admitPrincipal(
     readonly principalHex: string
     readonly role: string
     readonly accountId?: string
-    /** Grants on other targets in the same fact (`admitAs`): `{ role: 'reader', target: 'keys:<g>' }`. */
+    /** Grants on other targets in the same entry (`admitAs`): `{ role: 'reader', target: 'keys:<g>' }`. */
     readonly also?: readonly { readonly role: string; readonly target: string }[]
     readonly lockboxes?: readonly GroupLockbox[]
     /** The admitter's author time; defaults to the service clock. */
     readonly authorTimeMs?: number
   },
 ): Promise<{ readonly authorityTimeMs: number }> {
-  const fact = createAuthorityFact({
+  const authored = createAuthorityEntry({
     logId,
     author: params.admitter,
     authorTimeMs: await authorTimeOf(service, params.authorTimeMs),
     assertions: admitAs(params.principalHex, params.role, params.accountId, params.also),
   })
-  const res = await settleAuthorityFact(service, logId, fact, params.lockboxes)
-  return { authorityTimeMs: res.entry.authorTime }
+  const res = await settleAuthority(service, logId, authored, params.lockboxes)
+  return { authorityTimeMs: res.entry.at }
 }
 
 async function rotate(
@@ -172,17 +171,17 @@ async function rotate(
       : []),
     { relation: 'group_epoch', ...next },
   ]
-  const fact = createAuthorityFact({
+  const authored = createAuthorityEntry({
     logId,
     author: params.signer,
     authorTimeMs: await authorTimeOf(service, params.authorTimeMs),
     assertions,
   })
-  const res = await settleAuthorityFact(service, logId, fact, lockboxes)
-  return { authorityTimeMs: res.entry.authorTime }
+  const res = await settleAuthority(service, logId, authored, lockboxes)
+  return { authorityTimeMs: res.entry.at }
 }
 
-/** Start a group's next epoch with a signed `group_epoch` fact (needs `admit`), storing its lockboxes with it. */
+/** Start a group's next epoch with a signed `group_epoch` (needs `admit`), storing its lockboxes with it. */
 export async function rotateGroupEpoch(
   service: LogServiceApi,
   logId: string,
@@ -239,7 +238,7 @@ export async function addGroupPseudonyms(
     readonly authorTimeMs?: number
   },
 ): Promise<{ readonly authorityTimeMs: number }> {
-  const fact = createAuthorityFact({
+  const authored = createAuthorityEntry({
     logId,
     author: params.admitter,
     authorTimeMs: await authorTimeOf(service, params.authorTimeMs),
@@ -252,13 +251,13 @@ export async function addGroupPseudonyms(
       },
     ],
   })
-  const res = await settleAuthorityFact(service, logId, fact, params.lockboxes)
-  return { authorityTimeMs: res.entry.authorTime }
+  const res = await settleAuthority(service, logId, authored, params.lockboxes)
+  return { authorityTimeMs: res.entry.at }
 }
 
 /**
  * Import view `viewName` of `sourceLogId` under `alias` (declaring needs `bind` and the source
- * genesis), or move the import to a later cut (needs `read`), as a signed `import` fact.
+ * genesis), or move the import to a later cut (needs `read`), as a signed `import`.
  */
 export async function activateForeignImport(
   service: LogServiceApi,
@@ -282,9 +281,9 @@ export async function activateForeignImport(
     readonly proofs?: ImportProofBundle
     readonly authorTimeMs?: number
   },
-): Promise<StoredLogEntry> {
+): Promise<EntryReceipt> {
   const signers = importSigners({ imports: new Map(params.held === null ? [] : [[params.alias, params.held]]) }, params, params.sourceGenesis)
-  const fact = createAuthorityFact({
+  const authored = createAuthorityEntry({
     logId: targetLogId,
     author: params.activator,
     authorTimeMs: await authorTimeOf(service, params.authorTimeMs),
@@ -301,7 +300,7 @@ export async function activateForeignImport(
       },
     ],
   })
-  const res = await settleAuthorityFact(service, targetLogId, fact)
+  const res = await settleAuthority(service, targetLogId, authored)
   return res.entry
 }
 

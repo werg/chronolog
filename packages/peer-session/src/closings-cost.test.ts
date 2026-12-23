@@ -1,6 +1,7 @@
+import { give, given, written } from './entries.fixture.js'
 import { afterEach, expect, it } from 'vitest'
 import { bytesToHex, perfCounters, resetPerfCounters, sha256Sync, utf8 } from '@chronolog/canonical'
-import { signFact, type DomainProgram } from '@chronolog/kernel'
+import type { DomainProgram } from '@chronolog/kernel'
 import { MemoryBytesStore } from '@chronolog/records'
 import {
   admitAs, AUTHORITY_DOMAIN, buildLogGenesis, createLog, createLogIdentity, LogService, LogSession, notaryPolicy, reconcilePeerSessions,
@@ -29,7 +30,7 @@ async function counted(run: () => Promise<unknown>): Promise<readonly [signature
 
 it('on a device: an entry has as many signatures checked, votes read and policies checked after 1,000 closings as after 10', async () => {
   const clock = { t: START }, owner = createLogIdentity(), reader = createLogIdentity()
-  const { genesis, facts } = buildLogGenesis({
+  const { genesis, entries: facts } = buildLogGenesis({
     creator: owner, createdAtMs: clock.t, finality: notaryPolicy(owner.publicKeyHex, { slackMs: 10, intervalMs: 0 }), domains: [DOMAIN],
     initialAuthority: admitAs(reader.publicKeyHex, 'reader'),
   })
@@ -38,7 +39,7 @@ it('on a device: an entry has as many signatures checked, votes read and policie
     initialBindings: [{ domain: 'd', topic: 'd', programHash: LIST.hash, initialState: 0 }],
   })
   const signer = open(owner), other = open(reader)
-  for (const s of [signer, other]) await s.ingestPeerFacts(AUTHORITY_DOMAIN, facts)
+  for (const s of [signer, other]) await give(s, AUTHORITY_DOMAIN, facts)
   const had = new Set<string>()
   /** As a link does: what is new since the last push goes over. */
   const push = async () => {
@@ -52,7 +53,7 @@ it('on a device: an entry has as many signatures checked, votes read and policie
   const entry = async () => {
     clock.t += 20
     const { factId } = await signer.authorCommand({ domain: 'd', topic: 'd', command: 'add', input: 1 })
-    await other.ingestPeerFacts('d', (await signer.peerFacts('d', [factId])).facts)
+    await give(other, 'd', (await given(signer, 'd', [factId])))
     for (let i = 0; i < 3; i++) await close()
   }
   const held = () => signer.votesOn(AUTHORITY_DOMAIN).length + signer.votesOn('d').length
@@ -87,9 +88,8 @@ it('on a service that signs: an entry has the same rows read, signatures checked
   let closings = 0
   const entry = async () => {
     clock.t += 20
-    const publicFact = signFact({ v: 1, author: owner.publicKey, authorTime: clock.t, target: { kind: 'log', logId: genesis.logId }, label: 'public',
-      parts: [{ kind: 'command', topic: 'd', command: 'add', input: 1 }] }, owner.signingSeed)
-    expect(await host.submitEntry(genesis.logId, { domain: 'd', publicFact })).toMatchObject({ ok: true })
+    const publicFact = written(owner, { logId: genesis.logId, domain: 'd', at: clock.t, commands: [{ topic: 'd', command: 'add', input: 1 }] })
+    expect(await host.submitEntry(genesis.logId, { domain: 'd', ...publicFact })).toMatchObject({ ok: true })
     for (let i = 0; i < 3; i++) { closings += (await host.vote(genesis.logId)).length; clock.t += 20 }
   }
   const cost = async () => { reads = 0; const [signatures, votes, policies] = await counted(entry); return { reads, signatures, votes, policies } }
@@ -108,13 +108,13 @@ it('on a service that signs: an entry has the same rows read, signatures checked
 it('new signers count from their rotation on, and the old ones no more, though the old policy was remembered', async () => {
   const clock = { t: START }, first = createLogIdentity(), second = createLogIdentity()
   const policy = (key: Identity) => notaryPolicy(key.publicKeyHex, { slackMs: 10, intervalMs: 0 })
-  const { genesis, facts } = buildLogGenesis({ creator: first, createdAtMs: clock.t, finality: policy(first), domains: [DOMAIN], initialAuthority: admitAs(second.publicKeyHex, 'writer') })
+  const { genesis, entries: facts } = buildLogGenesis({ creator: first, createdAtMs: clock.t, finality: policy(first), domains: [DOMAIN], initialAuthority: admitAs(second.publicKeyHex, 'writer') })
   const open = (identity: Identity) => new LogSession({
     logId: genesis.logId, genesis, identity, domains: genesis.domains, programs: [LIST], now: () => clock.t,
     initialBindings: [{ domain: 'd', topic: 'd', programHash: LIST.hash, initialState: 0 }],
   })
   const a = open(first), b = open(second)
-  for (const s of [a, b]) await s.ingestPeerFacts(AUTHORITY_DOMAIN, facts)
+  for (const s of [a, b]) await give(s, AUTHORITY_DOMAIN, facts)
   const round = async (...signing: LogSession[]) => { for (let i = 0; i < 3; i++) { clock.t += 20; for (const s of signing) await s.publishVotes(); await reconcilePeerSessions(a, b) } }
   const write = async () => { clock.t += 20; return (await a.authorCommand({ domain: 'd', topic: 'd', command: 'add', input: 1 })).factId }
   const before = await write()
@@ -131,7 +131,7 @@ it('new signers count from their rotation on, and the old ones no more, though t
   expect([a.factStatus('d', after), b.factStatus('d', after)]).toEqual(['final', 'final'])
   // A device that hears of all this only now comes to the same
   const late = open(createLogIdentity())
-  await late.ingestPeerFacts(AUTHORITY_DOMAIN, facts)
+  await give(late, AUTHORITY_DOMAIN, facts)
   await reconcilePeerSessions(a, late)
   expect([before, after].map(id => late.factStatus('d', id))).toEqual(['final', 'final'])
 }, 60_000)

@@ -1,23 +1,25 @@
+import { written } from './entries.fixture.js'
 import { describe, expect, it } from 'vitest'
 import { bytesToHex, NO_STEP, utf8 } from '@chronolog/canonical'
 import { STANDARD_AUTHORITY_RULES } from '@chronolog/datalog'
 import { STANDARD_AUTHORITY_RULES_REF, USUAL_WAIT_MS } from '@chronolog/authority'
-import { signFact, type DomainProgram } from '@chronolog/kernel'
+import type { DomainProgram } from '@chronolog/kernel'
 import { QuickJsSandbox } from '@chronolog/materializer'
 import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
 import {
-  applyAuthorityFact,
+  applyAuthorityEntry,
   AuthorityRegisters,
   admitAs,
   bindingProgramHash,
   capable,
-  createAuthorityFact,
+  createAuthorityEntry,
   deviceSubjectOf,
   domainUsesAt,
   evaluationOf,
   registryAt,
   type AuthorityAssertion,
   type AuthorityApplyResult,
+  type AuthoredEntry,
 } from './datalog-authority.js'
 import { writeStatement } from './authority-relations.js'
 import { DEFAULT_DOMAIN_PRIVACY, GENESIS_POSITION, MAX_FACT_FUEL, finalityBinding } from './domain-records.js'
@@ -61,19 +63,19 @@ function genesisOf(): DomainLogGenesis {
 function authority() {
   const genesis = genesisOf()
   const rules = authorityGenesisOf(genesis)
-  const step = (regs: AuthorityRegisters, fact: ReturnType<typeof createAuthorityFact>, t: number): AuthorityApplyResult =>
-    applyAuthorityFact(rules, regs, evaluationOf(rules, regs), fact, t)
-  const admitted = step(AuthorityRegisters.initial(rules), createAuthorityFact({
+  const step = (regs: AuthorityRegisters, fact: AuthoredEntry, t: number): AuthorityApplyResult =>
+    applyAuthorityEntry(rules, regs, evaluationOf(rules, regs), fact.said, t)
+  const admitted = step(AuthorityRegisters.initial(rules), createAuthorityEntry({
     logId: genesis.logId, author: owner, authorTimeMs: T0, assertions: admitAs(writer.publicKeyHex, 'writer'),
   }), T0)
   if (!admitted.ok) throw new Error(admitted.reason)
   const apply = (by: typeof owner, t: number, assertions: readonly AuthorityAssertion[], regs: AuthorityRegisters = admitted.registers): AuthorityApplyResult =>
-    step(regs, createAuthorityFact({ logId: genesis.logId, author: by, authorTimeMs: t, assertions }), t)
+    step(regs, createAuthorityEntry({ logId: genesis.logId, author: by, authorTimeMs: t, assertions }), t)
   /** What a fact gets that says `a` with some fields written otherwise, or left out (`undefined`). With none it has to be read. */
   const applyChanged = (a: AuthorityAssertion, t: number, changes: Readonly<Record<string, unknown>>): string => {
     const [relation, fields] = writeStatement(a)
     const said = Object.fromEntries(Object.entries({ ...fields as object, ...changes }).filter(([, v]) => v !== undefined))
-    return refused(step(admitted.registers, signFact({ v: 1, author: owner.publicKey, authorTime: t, target: { kind: 'log', logId: genesis.logId }, label: 'public', parts: [{ kind: 'assertion', relation, tuple: [said] }] }, owner.signingSeed), t))
+    return refused(step(admitted.registers, written(owner, { logId: genesis.logId, domain: 'authority', at: t, says: [{ relation, value: said }] }), t))
   }
   return { genesis, base: admitted.registers, apply, applyChanged }
 }
@@ -317,9 +319,9 @@ describe('domain relations', () => {
     const named = (orders: Readonly<Record<string, VerifierBinding>>): string => {
       // By then nobody goes back over the step before any more (`MAX_FORMER`)
       const [ask, say] = stepFacts(genesis.logId, owner, regs.signers.step, orders, at += USUAL_WAIT_MS)
-      const asked = applyAuthorityFact(rules, regs, evaluationOf(rules, regs), ask, at)
+      const asked = applyAuthorityEntry(rules, regs, evaluationOf(rules, regs), ask.said, at)
       if (!asked.ok) return asked.code
-      const said = applyAuthorityFact(rules, asked.registers, evaluationOf(rules, asked.registers), say, at + 1)
+      const said = applyAuthorityEntry(rules, asked.registers, evaluationOf(rules, asked.registers), say.said, at + 1)
       if (!said.ok) return `${said.code}: ${said.reason}`
       regs = said.registers
       return 'ok'

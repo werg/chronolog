@@ -1,3 +1,4 @@
+import { give } from './entries.fixture.js'
 import { describe, expect, it } from 'vitest'
 import { bytesToHex, NO_STEP, sha256Sync, utf8 } from '@chronolog/canonical'
 import type { DomainProgram } from '@chronolog/kernel'
@@ -51,14 +52,14 @@ async function copied(from: MemoryBytesStore): Promise<MemoryBytesStore> {
 /** An owner who writes, and what a sequencer's machine keeps. `machine` is that machine's process, started anew each time. */
 async function ordered() {
   const clock = { t: 1_000_000 }, owner = createLogIdentity(), device = createLogIdentity(), sequencer = createLogIdentity()
-  const { genesis, facts } = buildLogGenesis({
+  const { genesis, entries: facts } = buildLogGenesis({
     creator: owner, creatorAccountId: 'owner', signers: withPasskey(owner), createdAtMs: clock.t, finality: POLICY,
     domains: [{ domain: 'notes', isDefaultDomain: true, topics: ['list'], finality: sequencerPolicy(sequencer.publicKeyHex, TIMING) },
       { domain: 'other', isDefaultDomain: false, topics: ['else'], finality: sequencerPolicy(createLogIdentity().publicKeyHex, TIMING) }],
     initialAuthority: [...admitAs(device.publicKeyHex, 'reader')],
   })
   const a = new LogSession(session(genesis, owner, clock))
-  await a.ingestPeerFacts(AUTHORITY_DOMAIN, facts)
+  await give(a, AUTHORITY_DOMAIN, facts)
   clock.t += 10
   const disk = new MemoryBytesStore(), signed = new MemoryBytesStore()
   const machine = async (start: Start = {}, on = { disk, signed }) => {

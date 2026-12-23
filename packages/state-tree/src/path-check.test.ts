@@ -1,5 +1,5 @@
 import { readFileSync } from 'node:fs'
-import { authorId, bytesToHex, hexToBytes, NO_STEP, type StepName } from '@chronolog/canonical'
+import { principalIdSync, bytesToHex, hexToBytes, NO_STEP, type StepName } from '@chronolog/canonical'
 import { mldsa65PublicKeyFromSeedSync } from '@chronolog/crypto'
 import { copyBySealing, entryId, entryRoot, showPart, sealEntries, voteParts, type EntryPart } from '@chronolog/kernel'
 import { askSigners, firstSigners, saySigners, signerList, USUAL_LIST, USUAL_WAIT_MS, type SignerChange, type SignerList, type SignersState, type SignersWord } from '@chronolog/authority/signers'
@@ -11,7 +11,7 @@ import { checkPath, checkRoot, walkSteps, type LogSigners, type PathEvidence, ty
 const fill = (n: number): Uint8Array => new Uint8Array(32).fill(n)
 const LOG = fill(0x11), OTHER_LOG = fill(0x12), AT = 1_766_500_000_000, F = AT - 5, A = AT - 7
 const person = (n: number) => {
-  const seed = fill(n), key = mldsa65PublicKeyFromSeedSync(seed), by = authorId('ml-dsa-65', key)
+  const seed = fill(n), key = mldsa65PublicKeyFromSeedSync(seed), by = principalIdSync(key)
   return { seed, key, by, id: bytesToHex(by) }
 }
 type Person = ReturnType<typeof person>

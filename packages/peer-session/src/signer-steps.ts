@@ -43,7 +43,7 @@ export interface SignersDesk {
 async function said(desk: SignersDesk, by: LogPrincipalIdentity, assertion: AuthorityAssertion): Promise<string> {
   const res = await desk.submitAs(by, [assertion])
   if (!res.ok) throw Object.assign(new Error(`${res.code}: ${'reason' in res ? String(res.reason) : ''}`), { code: res.code })
-  return res.entry.factId
+  return res.entry.id
 }
 
 function came(desk: SignersDesk, ask: string): SignersAnswer {

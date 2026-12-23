@@ -200,7 +200,7 @@ it('piggybacks deep CoW Merkle diffs inline on submitEntries and delivers them i
     expect(await write.materialized()).toMatchObject({ outcome: 'accepted' })
     // Bob receives the fact AND all 3 depth levels of the CoW tree directly in $log publicBatch.results!
     await expect.poll(async () => await bob.query('notes', null), { timeout: 5_000 }).toBe(rootNode)
-    expect(seenSignals.map(s => ({ topic: s.topic, facts: s.publicBatch?.facts?.length, results: s.publicBatch?.results?.length }))).toEqual([{ topic: '$log', facts: 1, results: 3 }])
+    expect(seenSignals.map(s => ({ topic: s.topic, facts: s.publicBatch?.entries.length, results: s.publicBatch?.results?.length }))).toEqual([{ topic: '$log', facts: 1, results: 3 }])
     expect(bob.cas.getSyncView(rootNode, 'public')).not.toBeNull()
     expect(bob.cas.getSyncView(midNode, 'public')).not.toBeNull()
     expect(new TextDecoder().decode(bob.cas.getSyncView(deepLeaf, 'public')!.bytes)).toBe('deep-cow-leaf-payload')

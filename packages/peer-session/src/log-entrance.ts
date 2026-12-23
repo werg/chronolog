@@ -7,14 +7,14 @@ import { bytesToHex, hexToBytes, principalOf } from '@chronolog/canonical'
 import { importSigningPrivateKey } from '@chronolog/protocol'
 import type { LogStanding } from './authority-standing.js'
 import {
-  createAuthorityFact, inviteIdOf, PROPOSAL_TTL_MS, signHostRequest, signInviteRedeem, validDisplayName,
+  createAuthorityEntry, inviteIdOf, PROPOSAL_TTL_MS, signHostRequest, signInviteRedeem, validDisplayName,
   type AuthorityAssertion, type HostRequestAction, type JoinAttestation,
 } from './datalog-authority.js'
 import { openRecoveryShare, rebuildRecoveryKeyring, recoveryMatchCode, sealRecoveryShare } from './log-recovery.js'
 import { isGenesisOf } from './genesis-parts.js'
 import type { GroupLockbox, LogPrincipalIdentity } from './log-session-identity.js'
 import type { NewSeatSecret } from './seat-secrets.js'
-import type { AuthorityFactResult, DomainLogGenesis, StoredLogEntry } from './log-session-types.js'
+import type { AuthorityFactResult, DomainLogGenesis, GivenEntry } from './log-session-types.js'
 import type { LogServiceApi } from './log-service-runtime.js'
 
 /** How a device not yet a member joins a log. */
@@ -45,7 +45,8 @@ export type LogJoin = (
 export interface LogEntered {
   readonly genesis: DomainLogGenesis | null
   readonly standing: LogStanding | null
-  readonly entry: StoredLogEntry
+  /** What it signed for that, as the log took it. */
+  readonly entry: GivenEntry
   readonly lockboxes: readonly GroupLockbox[]
 }
 
@@ -97,10 +98,11 @@ export class LogEntrance {
       { relation: 'seat_secret' as const, ...await seat.make() },
       ...(how.displayName !== undefined ? [{ relation: 'display_name' as const, displayName: how.displayName }] : []),
     ]
-    const res = await this.#inTime(() => host.selfAdmit(logId, { joinFact: this.#fact(identity, assertions, issuedAt(how)), ...(how.lockboxes !== undefined ? { lockboxes: how.lockboxes } : {}) }))
+    let entry!: GivenEntry
+    const res = await this.#inTime(() => host.selfAdmit(logId, { join: entry = this.#entry(identity, assertions, issuedAt(how)), ...(how.lockboxes !== undefined ? { lockboxes: how.lockboxes } : {}) }))
     if (!res.ok) throw Object.assign(new Error(`JOIN_REJECTED: ${res.code}`), { code: res.code })
     if (res.genesis !== null) this.#checked(res.genesis)
-    return { genesis: res.genesis, standing: res.standing, entry: res.entry, lockboxes: res.lockboxes }
+    return { genesis: res.genesis, standing: res.standing, entry, lockboxes: res.lockboxes }
   }
 
   async #admission(how: LogJoin): Promise<AuthorityAssertion[]> {
@@ -200,13 +202,14 @@ export class LogEntrance {
   }
 
   #submit(author: LogPrincipalIdentity, assertions: (atMs: number) => readonly AuthorityAssertion[], notBefore?: number): Promise<AuthorityFactResult> {
-    return this.#inTime(() => this.#o.host.submitAuthorityFact(this.#o.logId, this.#fact(author, assertions(this.#hostNow()), notBefore)))
+    return this.#inTime(() => this.#o.host.submitAuthorityEntry(this.#o.logId, this.#entry(author, assertions(this.#hostNow()), notBefore)))
   }
 
-  #fact(author: LogPrincipalIdentity, assertions: readonly AuthorityAssertion[], notBefore = 0): ReturnType<typeof createAuthorityFact> {
+  #entry(author: LogPrincipalIdentity, assertions: readonly AuthorityAssertion[], notBefore = 0): GivenEntry {
     // One key's entries never share an author time
     const authorTimeMs = this.#lastMs = Math.max(this.#hostNow(), notBefore, this.#lastMs + 1)
-    return createAuthorityFact({ logId: this.#o.logId, author, authorTimeMs, assertions })
+    const { entry, keys } = createAuthorityEntry({ logId: this.#o.logId, author, authorTimeMs, assertions })
+    return { entry, keys }
   }
 
   #request<B>(action: HostRequestAction, body: B): ReturnType<typeof signHostRequest<B>> {

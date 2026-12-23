@@ -1,3 +1,4 @@
+import { written } from './entries.fixture.js'
 import { describe, expect, it, vi, type TestContext } from 'vitest'
 import { perfCounters, resetPerfCounters, utf8 } from '@chronolog/canonical'
 import {
@@ -11,8 +12,7 @@ import { buildInvocationWasiProcWasm } from '../../materializer/src/wasi-process
 import { compareLazyEager, digestReplica, digestMismatch, heldFactIds } from './lazy-replica-harness.js'
 import { IDLE_CONTENT_LIMIT } from './idle-prefetch.js'
 import { createLiveView } from './live-view.js'
-import { PREVIEW_MAX_BYTES, previewsOf, previewsOfWrites } from './log-previews.js'
-import { computeFactId, computeIntentId, decodeFactBatchProof, signFact, type FactPart, type SignedFact, type UnsignedFact } from '@chronolog/kernel'
+import { PREVIEW_MAX_BYTES, previewsOf, previewNote } from './log-previews.js'
 import { LogApplicationSession } from './log-application.js'
 import { createLog, createLogIdentity, LogService } from './log-session.js'
 import { notaryPolicy } from './log-anchors.js'
@@ -23,8 +23,6 @@ import { connectLogService, createLogServiceHandler, type LogServiceApi } from '
 // of a replica that ran everything, before and after both reopen.
 
 const SLACK_MS = 2_500
-/** A fresh unsigned fact shaped as `fact` (its author, time, target and label), to hand-write a companion. */
-const companionOf = (fact: SignedFact): UnsignedFact => ({ v: 1, author: fact.author, authorTime: fact.authorTime, target: fact.target, label: fact.label, parts: [], nonce: globalThis.crypto.getRandomValues(new Uint8Array(12)) })
 const TRUST = { policy: { mode: 'trust' as const, trustedSigners: '*' as const, threshold: 1 } }
 const EXECUTE = { policy: { mode: 'execute' as const } }
 
@@ -194,7 +192,7 @@ describe('lazy against eager replicas', () => {
     expect(heldProgram[0]).toBe(false)
     // nor the input its steps read: forcing them fetches it, as content the run reaches for
     expect(heldInputs[0]).toBe(false)
-    expect(run.lazyAttestation).toMatchObject({ claimed: 3, executed: 0, verified: 0, claimers: [owner.publicKeyHex] })
+    expect(run.lazyAttestation).toMatchObject({ claimed: 3, executed: 0, verified: 0, claimers: [owner.id] })
     expect(run.forced).toMatchObject({ verified: 3, overturned: 0 })
     expect(run.forced.fuel).toBeGreaterThan(0)
     expect(run.mismatch).toBeNull()
@@ -476,18 +474,13 @@ describe('lazy against eager replicas', () => {
     expect(reader.session.computeStateRoot()).toBe(app.session.computeStateRoot())
     // A reader takes at most one well-formed preview per topic the fact writes, and ignores the rest
     const ref = `cas:sha256-${'b'.repeat(64)}`
-    const part = (tuple: unknown[]) => ({ kind: 'assertion', relation: 'preview', tuple })
-    expect(previewsOf({ parts: [
-      { kind: 'command', topic: 'windows', command: 'open', input: {} },
-      part(['v1', 'elsewhere', ref, 10, 'image/png']),
-      part(['v2', 'windows', ref, 10, 'image/png']),
-      part(['v1', 'windows', ref, PREVIEW_MAX_BYTES + 1, 'image/png']),
-      part(['v1', 'windows', ref, 10, 'image/png']),
-      part(['v1', 'windows', ref, 11, 'image/png']),
-    ] } as unknown as SignedFact)).toEqual([{ topic: 'windows', ref, bytes: 10, mediaType: 'image/png' }])
+    const note = (topic: string, bytes: number) => ({ relation: 'preview', value: { topic, ref, bytes, mediaType: 'image/png' } })
+    expect(previewsOf(written(owner, { logId: genesis.logId, domain: 'os', at: 1, commands: [{ topic: 'windows', command: 'open', input: {} }],
+      notes: [note('elsewhere', 10), { relation: 'other', value: note('windows', 10).value }, note('windows', PREVIEW_MAX_BYTES + 1), note('windows', 10), note('windows', 11)] }).said))
+      .toEqual([{ topic: 'windows', ref, bytes: 10, mediaType: 'image/png' }])
   }, 60_000)
 
-  it('a write for the fork family takes its preview in a log-targeted companion, signed in the same batch, that readers list under the write', async context => {
+  it('a write for the fork family carries its preview itself', async context => {
     const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
     const owner = createLogIdentity()
     const genesis = await createLog(host, { finality: notaryPolicy(host.info().voterKeyHex, { slackMs: SLACK_MS, intervalMs: 0 }), creator: owner, creatorAccountId: 'owner', domains: [
@@ -507,29 +500,19 @@ describe('lazy against eager replicas', () => {
     const op = await pending
     expect((await op.materialized()).outcome).toBe('accepted')
     await app.sync()
-    // Both facts went out in one delivery
-    expect(pushes.mock.calls.filter(([, p]) => p.domain === 'os').map(([, p]) => p.items.length)).toEqual([2])
+    expect(pushes.mock.calls.filter(([, p]) => p.domain === 'os').map(([, p]) => p.items.length)).toEqual([1])
     pushes.mockRestore()
 
-    const held = app.session.heldFacts('os')!
-    const write = held.find(f => f.parts.some(p => p.kind === 'command' && p.topic === 'windows'))!
-    const companion = held.find(f => f.parts.every(p => p.kind === 'assertion' && p.relation === 'preview'))!
-    // The write stays on its family, clean of assertions; the companion is the log's, bound to its intent id
-    expect(write.target.kind).toBe('family')
-    expect(write.parts.some(p => p.kind === 'assertion')).toBe(false)
-    expect(companion.target).toEqual({ kind: 'log', logId: app.session.logId })
-    expect(companion.authorTime).toBe(write.authorTime)
-    expect(companion.parts).toEqual([{ kind: 'assertion', relation: 'preview', tuple: ['v1-of', computeIntentId(write), 'windows', expect.stringMatching(/^cas:sha256-/u), 900, 'image/webp'] }])
-    // One signature covers both: a batch of two
-    expect(decodeFactBatchProof(write.signature)).toMatchObject({ count: 2 })
-    expect(decodeFactBatchProof(companion.signature)!.signature).toEqual(decodeFactBatchProof(write.signature)!.signature)
-    // A companion naming a write the author never wrote, or a topic the write does not command, shows nothing
-    const ref = previewsOfWrites(companion)[0]!.ref
-    const forged = await host.submitEntries(app.session.logId, { domain: 'os', items: [
-      { kind: 'assertion', relation: 'preview', tuple: ['v1-of', 'c'.repeat(64), 'other', ref, 900, 'image/webp'] },
-      { kind: 'assertion', relation: 'preview', tuple: ['v1-of', computeIntentId(write), 'third', ref, 900, 'image/webp'] },
-    ].map(part => ({ publicFact: signFact({ ...companionOf(companion), parts: [part as FactPart] }, owner.signingSeed) })) })
-    expect(forged.map(r => r.ok)).toEqual([true, true])
+    const held = app.session.heldEntries('os')!
+    // It goes along in the entry with the write, a note beside what the write asks
+    expect(held.map(e => e.said.commands.length)).toEqual([2])
+    const write = held[0]!.said, { ref } = previewsOf(write)[0]!
+    expect(write.family).not.toBeNull()
+    expect(write.notes).toEqual([previewNote({ topic: 'windows', ref, bytes: 900, mediaType: 'image/webp' })])
+    // One for a topic that the write doesn't command shows nothing
+    const forged = written(owner, { logId: app.session.logId, domain: 'os', at: Date.now(), commands: [{ topic: 'third', command: 'open', input: { title: 'x' } }],
+      notes: [previewNote({ topic: 'other', ref, bytes: 900, mediaType: 'image/webp' })] })
+    expect(await host.submitEntries(app.session.logId, { domain: 'os', items: [forged] })).toMatchObject([{ ok: true }])
 
     const reader = await LogApplicationSession.open({ genesis, identity: createLogIdentity(), host, store: new MemoryBytesStore(), syncIntervalMs: 0, prefetch: false })
     context.onTestFinished(() => reader.close())
@@ -538,10 +521,11 @@ describe('lazy against eager replicas', () => {
     expect(reader.previews.list('other')).toEqual([])
     expect(reader.previews.list('third')).toEqual([])
     const listed = reader.previews.list('windows')
-    expect(listed).toEqual([{ topic: 'windows', ref, bytes: 900, mediaType: 'image/webp', domain: 'os', factId: computeFactId(write), authorHex: owner.id, authorTimeMs: write.authorTime }])
+    expect(listed).toEqual([{ topic: 'windows', ref, bytes: 900, mediaType: 'image/webp', domain: 'os', factId: write.id, authorHex: owner.id, authorTimeMs: write.head.at }])
     expect(reader.costs().since(before).nodes).toBe(0)
     expect(await reader.previews.read(listed[0]!)).toEqual(thumbnail)
     // Never state
+    await app.sync()
     expect(await reader.query('windows', null)).toEqual([{ title: 'notes' }])
     expect(reader.session.computeStateRoot()).toBe(app.session.computeStateRoot())
   }, 60_000)
@@ -657,7 +641,7 @@ describe('lazy against eager replicas', () => {
     const stop = serveLogApplication(lazy, port1, { access: 'read' })
     context.onTestFinished(() => { stop(); port1.close(); port2.close(); return lazy.close() })
     const remote = await connectLogApplication(port2)
-    expect(await remote.attestation({ factId: ids[0]! })).toMatchObject({ basis: 'claimed', claimers: [app.publicKeyHex] })
+    expect(await remote.attestation({ factId: ids[0]! })).toMatchObject({ basis: 'claimed', claimers: [app.id] })
     expect(await remote.attestation('process')).toMatchObject({ claimed: 2, pending: 0 })
     // One fact's Verify, through the client: it overturns the false claim, and reports its fuel
     const before = await remote.costs()
@@ -667,7 +651,7 @@ describe('lazy against eager replicas', () => {
     expect((await remote.costs()).since(before)).toMatchObject({ fuel: run.fuel, overturnedSteps: 1 })
     expect(await remote.attestation({ factId: ids[0]! })).toMatchObject({ basis: 'overturned' })
     expect(await remote.attestation({ factId: ids[1]! })).toMatchObject({ basis: 'claimed' })
-    expect(await remote.derivationEvidence()).toMatchObject([{ kind: 'overturn', topic: 'process', claimers: [app.publicKeyHex] }])
+    expect(await remote.derivationEvidence()).toMatchObject([{ kind: 'overturn', topic: 'process', claimers: [app.id] }])
     expect(await remote.query('process', null)).toEqual([1, 2])
     expect(await remote.demand.checkProof({ topic: 'process' })).toEqual({ checked: 0, failed: 0 })
     // Previews: listed for nothing, read while shown

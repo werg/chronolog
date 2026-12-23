@@ -57,7 +57,7 @@ it.for([
     ] as const) {
       link.start()
       // As the mesh does: votes go on over the other links
-      context.onTestFinished(session.onPeerFacts(({ domain, factIds, from }) => { const on = votedOn(domain); if (on !== null && from !== link) link.pushVotes(on, factIds) }))
+      context.onTestFinished(session.onPeerFacts(({ domain, copies, from }) => { const on = votedOn(domain); if (on !== null && from !== link) link.pushVotes(on, copies) }))
     }
   }
   for (const app of apps.slice(0, 3)) {

@@ -49,9 +49,6 @@
       "@chronolog/materializer": [
         "./packages/materializer/src/index.ts"
       ],
-      "@chronolog/materializer/fork-bootstrap": [
-        "./packages/materializer/src/fork-bootstrap.ts"
-      ],
       "@chronolog/materializer/derivation-table": [
         "./packages/materializer/src/derivation-table.ts"
       ],
@@ -136,9 +133,6 @@
       "@chronolog/records/native": [
         "./packages/records/src/native.ts"
       ],
-      "@chronolog/records/browser": [
-        "./packages/records/src/browser.ts"
-      ],
       "@chronolog/records/indexeddb-browser": [
         "./packages/records/src/indexeddb-bytes-store.ts"
       ],
@@ -211,17 +205,11 @@
       "@chronolog/peer-session/effects": [
         "./packages/peer-session/src/effects.ts"
       ],
-      "@chronolog/peer-session/consensus": [
-        "./packages/peer-session/src/consensus.ts"
-      ],
       "@chronolog/peer-session/proofs": [
         "./packages/peer-session/src/proofs.ts"
       ],
       "@chronolog/peer-session/canonical": [
         "./packages/peer-session/src/canonical.ts"
-      ],
-      "@chronolog/peer-session/settlement": [
-        "./packages/peer-session/src/settlement.ts"
       ],
       "@chronolog/peer-session/reducer-types": [
         "./packages/peer-session/src/reducer-types.ts"

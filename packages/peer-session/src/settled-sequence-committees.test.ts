@@ -1,3 +1,4 @@
+import { give } from './entries.fixture.js'
 import { readFile } from 'node:fs/promises'
 import { beforeAll, describe, expect, it } from 'vitest'
 import { bytesToHex, perfCounters, resetPerfCounters, sha256Sync, utf8 } from '@chronolog/canonical'
@@ -96,7 +97,7 @@ class Mesh {
     const la = new PeerFactLink({ session: a, lane: left, peerMayRead: reads(b), selfReads: reads(a), initiator: first, signal: stop.signal, peer: b.identity.id })
     const lb = new PeerFactLink({ session: b, lane: right, peerMayRead: reads(a), selfReads: reads(b), initiator: !first, signal: stop.signal, peer: a.identity.id })
     for (const [s, link] of [[a, la], [b, lb]] as const) {
-      const off = s.onPeerFacts(({ domain, factIds, from }) => { const on = votedOn(domain); if (on !== null && from !== link) link.pushVotes(on, factIds) })
+      const off = s.onPeerFacts(({ domain, copies, from }) => { const on = votedOn(domain); if (on !== null && from !== link) link.pushVotes(on, copies) })
       // Certificates, too
       const quiet = s.onEvidence((domains, from) => { if (from !== link) for (const d of domains) link.pushEvidence(d) })
       stop.signal.addEventListener('abort', () => { off(); quiet() })
@@ -158,12 +159,12 @@ class Mesh {
 async function committeeLog(count: number, domains: (keys: readonly string[]) => readonly DomainOptions[], groups?: Parameters<typeof buildLogGenesis>[0]['initialGroups']) {
   const clock = new Clock()
   const ids = Array.from({ length: count }, () => createLogIdentity())
-  const { genesis, facts } = buildLogGenesis({
+  const { genesis, entries: facts } = buildLogGenesis({
     creator: ids[0]!, creatorAccountId: 'owner', signers: withPasskey(ids[0]!), createdAtMs: clock.t, finality: POLICY, domains: domains(ids.map(i => orderingKeyOf(i).publicKeyHex)),
     initialAuthority: ids.slice(1).flatMap(i => admitAs(i.publicKeyHex, 'writer')), ...(groups !== undefined ? { initialGroups: groups } : {}),
   })
   const signed = ids.map(() => new MemoryBytesStore()), sessions = await Promise.all(ids.map((id, i) => open(genesis, id, clock, signed[i])))
-  for (const s of sessions) await s.ingestPeerFacts(AUTHORITY_DOMAIN, facts)
+  for (const s of sessions) await give(s, AUTHORITY_DOMAIN, facts)
   clock.t += 10
   return { clock, ids, genesis, facts, sessions, signed, mesh: new Mesh(clock) }
 }
@@ -323,7 +324,7 @@ describe.each(['bft-qc', 'crash-quorum'] as const)('a %s domain whose batches na
     const bundle = (await owner.exportCheckpoint('pay'))!, checkpoint = (await owner.signCheckpoint(bundle.base))!
     mesh.cut(sessions[last]!)
     const fresh = await open(genesis, ids[last]!, clock)
-    await fresh.ingestPeerFacts(AUTHORITY_DOMAIN, facts)
+    await give(fresh, AUTHORITY_DOMAIN, facts)
     await giveVotes(owner, fresh)
     expect(await fresh.installCheckpoints([{ checkpoint, bundle: encodeCheckpointBundle(bundle) }])).toEqual({ installed: ['pay'], refused: [] })
     expect(finalTexts(fresh, 'pay')).toEqual([])
@@ -462,7 +463,7 @@ describe('one journal for all that a key signs in a log', () => {
     for (const m of mesh.members.splice(6)) await m.close()
     mesh.cut(last)
     const again = await open(genesis, ids[3]!, clock, disk, null)
-    await again.ingestPeerFacts(AUTHORITY_DOMAIN, facts)
+    await give(again, AUTHORITY_DOMAIN, facts)
     for (const s of sessions.slice(0, 3)) mesh.link(s, again)
     await mesh.exchange()
     for (const d of ['a', 'b']) await mesh.seat(again, d)
@@ -491,7 +492,7 @@ describe('one journal for all that a key signs in a log', () => {
     mesh.link(sessions[0]!, sessions[2]!)
     mesh.link(sessions[1]!, sessions[2]!)
     const lost = await open(genesis, ids[3]!, clock, new MemoryBytesStore())
-    await lost.ingestPeerFacts(AUTHORITY_DOMAIN, facts)
+    await give(lost, AUTHORITY_DOMAIN, facts)
     for (const s of others) { mesh.link(s, lost); await mesh.seat(s, 'b') }
     await mesh.exchange()
     const mine = [await mesh.seat(lost, 'a'), await mesh.seat(lost, 'b')]
@@ -596,7 +597,7 @@ describe('different orderings in one log', () => {
     const late = await open(genesis, createLogIdentity(), clock), quick = await open(genesis, createLogIdentity(), clock)
     await reconcilePeerSessions(sequencer!, late)
     for (const d of DOMAINS) expect([finalTexts(late, d), live(late, d), late.finality(d).sequence?.head]).toEqual([finalTexts(owner!, d), live(owner!, d), owner!.finality(d).sequence?.head])
-    await quick.ingestPeerFacts(AUTHORITY_DOMAIN, facts)
+    await give(quick, AUTHORITY_DOMAIN, facts)
     await giveVotes(owner!, quick)
     // Every window closes first, so that a cut is there
     clock.t += 61_000

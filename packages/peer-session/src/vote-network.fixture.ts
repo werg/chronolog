@@ -1,4 +1,4 @@
-import { authorId, bytesToHex, hexToBytes, NO_STEP, type StepName } from '@chronolog/canonical'
+import { principalIdSync, bytesToHex, hexToBytes, NO_STEP, type StepName } from '@chronolog/canonical'
 import { mldsa65PublicKeyFromSeedSync } from '@chronolog/crypto'
 import { byStep, decodeEntry, encodeEntry, entryId, entryRoot, HISTORY_START, overClosing, readVote, sealEntries, sealHolds, voteParts, type AgreementStep, type EntryHead, type EntryPart, type TopicPlace, type VoteQuestion } from '@chronolog/kernel'
 import type { ProtocolEngineFactory } from '@chronolog/materializer/protocol-engine'
@@ -77,7 +77,7 @@ export class VoteNetwork {
       const seed = new Uint8Array(32).fill(index + 1)
       new DataView(seed.buffer).setUint32(0, index)
       const key = mldsa65PublicKeyFromSeedSync(seed)
-      return { index, seed, key, id: authorId('ml-dsa-65', key), store: new MemoryBytesStore(), log: new Map(), agreed: new Map(), lies: [], driver: null, journal: null, last: null, said: 0, crash: null, lacks: new Set(), cannotJudge: new Set(), asked: [], engines: 0 }
+      return { index, seed, key, id: principalIdSync(key), store: new MemoryBytesStore(), log: new Map(), agreed: new Map(), lies: [], driver: null, journal: null, last: null, said: 0, crash: null, lacks: new Set(), cannotJudge: new Set(), asked: [], engines: 0 }
     })
   }
   /** These voters from `START` on, of whom fewer than a third may lie. */

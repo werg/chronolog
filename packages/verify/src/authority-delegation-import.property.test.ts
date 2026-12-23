@@ -25,9 +25,9 @@ import {
   capable,
   AuthorityRoots,
   authorityRoot,
-  applyAuthorityFact,
+  applyAuthorityEntry,
   chunkDelegationChanges,
-  createAuthorityFact,
+  createAuthorityEntry,
   createLog,
   createLogIdentity,
   delegatedGrants,
@@ -122,8 +122,8 @@ class Page {
   }
 
   submit(author: typeof owner, assertions: AuthorityAssertion[], t: number) {
-    const fact = createAuthorityFact({ logId: LOG, author, authorTimeMs: t, assertions })
-    const res = applyAuthorityFact(genesis, this.regs, evaluateAuthority(genesis, this.regs), fact, t)
+    const fact = createAuthorityEntry({ logId: LOG, author, authorTimeMs: t, assertions })
+    const res = applyAuthorityEntry(genesis, this.regs, evaluateAuthority(genesis, this.regs), fact.said, t)
     if (res.ok) {
       const prev = this.regs
       this.regs = res.registers

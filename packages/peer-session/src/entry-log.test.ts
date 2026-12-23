@@ -1,12 +1,14 @@
-import { authorId, bytesToHex, hexToBytes } from '@chronolog/canonical'
+import { principalIdSync, bytesToHex, hexToBytes, KEY_SCHEME } from '@chronolog/canonical'
 import { encodeEntry, encodeSentEntry, entryContents, entryCopy, entryId, entryRoot, sealEntries, type EntryHead, type EntryPart } from '@chronolog/kernel'
 import { MemoryBytesStore, type BytesStore } from '@chronolog/records'
 import { describe, expect, it, onTestFinished } from 'vitest'
 import { sealFor, votedOn, votesDomain } from './entry-log.js'
+import type { GivenEntry } from './log-session-types.js'
 import { notaryPolicy } from './log-anchors.js'
 import { AUTHORITY_DOMAIN, LogService, LogSession, admitPrincipal, createLog, createLogIdentity, generateEpochKey, groupEpoch, reconcilePeerSessions, type LogPrincipalIdentity, type LogServiceApi } from './index.js'
 
 const T0 = 1_000_000, GROUP = 'ab'.repeat(32)
+const given = (entry: Uint8Array, by: LogPrincipalIdentity): GivenEntry => ({ entry, keys: [[KEY_SCHEME, by.publicKey]] })
 const said = (text: string): EntryPart[] => [['request', text]]
 
 /**
@@ -34,7 +36,7 @@ async function log({ both = false } = {}) {
   const admit = async (who: LogPrincipalIdentity, role: string) => { clock.t += 5; await admitPrincipal(host, genesis.logId, { admitter: a, principalHex: who.publicKeyHex, role }) }
   /** A vote on `domain`, sealed under `epoch` where one is given. */
   const vote = async (who: LogPrincipalIdentity, domain: string, text: string, sealed?: { readonly epoch: number; readonly key: Uint8Array }) => {
-    const head: EntryHead = { log: hexToBytes(genesis.logId), domain: votesDomain(domain), by: authorId('ml-dsa-65', who.publicKey), at: clock.t }
+    const head: EntryHead = { log: hexToBytes(genesis.logId), domain: votesDomain(domain), by: principalIdSync(who.publicKey), at: clock.t }
     const seed = crypto.getRandomValues(new Uint8Array(32)), parts = said(text), root = entryRoot(seed, parts), id = entryId(head, root)
     const sealing = sealed === undefined ? null : await sealFor(GROUP, sealed.epoch, sealed.key, entryContents(seed, parts), id)
     const [seal] = sealEntries([entryCopy(id, sealing)], who.signingSeed)
@@ -141,7 +143,7 @@ describe('votes as entries in a page log', () => {
     own[own.length - 10]! ^= 1
     await expect(a.giveVote('app', own)).rejects.toThrow('ENTRY_NOT_TAKEN')
     const results = await l.host.submitEntries(l.genesis.logId, { domain: votesDomain('app'), items: [
-      { entry: forged, key: l.a.publicKey }, { entry: good.bytes, key: l.b.publicKey }, { entry: (await l.vote(l.b, 'app', 'no signer')).bytes, key: l.b.publicKey }, { entry: good.bytes, key: l.a.publicKey }, { entry: good.bytes, key: l.a.publicKey },
+      given(forged, l.a), given(good.bytes, l.b), given((await l.vote(l.b, 'app', 'no signer')).bytes, l.b), given(good.bytes, l.a), given(good.bytes, l.a),
     ] })
     expect(results.map(r => r.ok ? 'ok' : r.code)).toEqual(['INVALID_SIGNATURE', 'INVALID_SIGNATURE', 'UNAUTHORIZED', 'ok', 'ok'])
     expect(await l.atService()).toHaveLength(1)
@@ -155,13 +157,13 @@ describe('votes as entries in a page log', () => {
     // A digest leaves the signature out: one with a false signature came first
     const forged = vote.bytes.slice()
     forged[forged.length - 10]! ^= 1
-    expect(await a.ingestPeerVotes('app', [forged])).toEqual({ accepted: [], added: [], rejected: 0 })
+    expect(await a.ingestPeerVotes('app', [forged])).toMatchObject({ accepted: [], added: [], rejected: 0 })
     expect(l.texts(a, 'app')).toEqual([])
     await a.close()
     const again = await LogSession.open({ logId: l.genesis.logId, identity: l.a, host: l.host, store, domains: l.genesis.domains, now: () => l.clock.t })
     onTestFinished(() => again.close())
     expect(l.texts(again, 'app')).toEqual([])
-    expect((await l.host.submitEntries(l.genesis.logId, { domain: votesDomain('app'), items: [{ entry: vote.bytes, key: l.b.publicKey }] }))[0]!.ok).toBe(true)
+    expect((await l.host.submitEntries(l.genesis.logId, { domain: votesDomain('app'), items: [given(vote.bytes, l.b)] }))[0]!.ok).toBe(true)
     await again.syncWithHost()
     expect(l.texts(again, 'app')).toEqual(['early'])
   })

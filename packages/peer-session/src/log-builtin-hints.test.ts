@@ -7,6 +7,8 @@ import { LogBuiltinHints, RECENT_USE_MS } from './log-builtin-hints.js'
 import type { BootResponse, LogSession } from './log-session.js'
 import { machineProvider } from './machine-provider.js'
 import { SQLITE_PROVIDER_ID } from './builtin-providers.js'
+import { written } from './entries.fixture.js'
+import { createLogIdentity } from './log-session.js'
 
 const LOG = 'ab'.repeat(32)
 const hex = (n: number) => n.toString(16).padStart(2, '0').repeat(32)
@@ -101,7 +103,7 @@ const vmState = {
 const fetchedRoots = (fetched: readonly { hashes: readonly string[] }[]) => fetched.flatMap(f => f.hashes)
 
 function tail(topic: string): BootResponse {
-  return { deltaEntries: { app: [{ publicFact: { parts: [{ kind: 'command', topic, command: 'run', input: {} }] } }] } } as unknown as BootResponse
+  return { deltaEntries: { app: [written(createLogIdentity(), { logId: 'ab'.repeat(32), domain: 'app', at: 1, commands: [{ topic, command: 'run', input: {} }] })] } } as unknown as BootResponse
 }
 
 describe('page-log builtin hints', () => {

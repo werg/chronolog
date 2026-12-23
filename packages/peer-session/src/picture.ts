@@ -30,7 +30,7 @@ export interface PictureAnswer extends PictureQuestion {
   /** The one that answered. */
   readonly program: string
   readonly value: JsonValue
-  /** The topic's last accepted write in this state: what a write from the picture `assumes`. */
+  /** The topic's last accepted write in this state: what a write from the picture `expects`. */
   readonly lastOpId: string | null
 }
 

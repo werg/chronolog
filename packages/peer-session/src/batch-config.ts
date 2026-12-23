@@ -1,5 +1,6 @@
 /** What whoever binds or asks a batch program (docs/BATCH_PROGRAMS.md) writes. What runs one is in batch-binding.ts, which only a log with such a binding loads. */
 import { bytesToHex } from '@chronolog/canonical'
+import type { FactLabel } from '@chronolog/kernel'
 import type { BatchLimits } from '@chronolog/materializer/batch-program'
 import { putBlobDag, type CasNode, type ContentAddressedStore } from '@chronolog/records'
 import type { BatchBinding } from './batch-binding.js'
@@ -24,6 +25,8 @@ export const putGenesis = async (cas: ContentAddressedStore, genesis: Uint8Array
 export interface BatchAccess {
   /** The public key that made the log. */
   creator(): Promise<Uint8Array>
+  /** Who reads the domain: `public`, or its group. */
+  label(domain: string): FactLabel
   topics(domain: string): TopicNodes
   /** The epoch whose key a private state is written with at this place of the log; null for a public domain. */
   epoch(domain: string, atMs: number): number | null

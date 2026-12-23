@@ -1,3 +1,4 @@
+import { give } from './entries.fixture.js'
 import { decodeAnyEntry } from '@chronolog/kernel'
 import { bytesToHex, perfCounters, resetPerfCounters } from '@chronolog/canonical'
 import { clearMLDSA65Memo } from '@chronolog/protocol/primitives'
@@ -408,7 +409,7 @@ describe('checkpoints: a reader starts from the newest signed checkpoint, not fr
     let tail = 0
     for (let cursor = '';;) {
       const page = await host.pullAfter(genesis.logId, 'app', cursor)
-      tail += page.entries.filter(e => e.authorTime > latest!.throughMs).length
+      tail += page.entries.filter(e => e.at > latest!.throughMs).length
       if (!page.more) break
       cursor = page.next
     }
@@ -502,7 +503,7 @@ describe('checkpoints: a reader starts from the newest signed checkpoint, not fr
     const op = await device.write('counter', 'inc', { mine: true })
     await device.sync()
     const served = await host.pullAfter(genesis.logId, 'app', '', { limit: 1000 })
-    expect(served.entries.some(entry => entry.factId === op.id)).toBe(true)
+    expect(served.entries.some(entry => entry.id === op.id)).toBe(true)
     // Syncing again while the bundle is read asks for no new boot answer and starts no second read
     const readsBefore = reads
     const boots = vi.spyOn(host, 'boot')
@@ -634,10 +635,10 @@ describe('checkpoints: a reader starts from the newest signed checkpoint, not fr
     const base = reader.session.checkpointBaseOf('app')!
     expect(base.throughMs).toBe(latest.throughMs)
     // The service's chain, signed through the history, and where the checkpoint has it start
-    const all = await chain(), before = new Set(latest.before.map(([, copy]) => copy)), needed = (votes: readonly StoredLogEntry[]) => votes.filter(v => v.authorTime > base.throughMs || before.has(v.factId))
+    const all = await chain(), before = new Set(latest.before.map(([, copy]) => copy)), needed = (votes: readonly StoredLogEntry[]) => votes.filter(v => v.at > base.throughMs || before.has(v.copy))
     // The service's, and the owner's, who signs the roots
     expect(before.size).toBe(2)
-    expect(all.filter(v => v.authorTime <= base.throughMs).length).toBeGreaterThanOrEqual(5)
+    expect(all.filter(v => v.at <= base.throughMs).length).toBeGreaterThanOrEqual(5)
     // None of the votes before that one came
     expect(handed.length).toBeGreaterThan(0)
     expect(needed(handed)).toEqual(handed)
@@ -737,7 +738,7 @@ describe('checkpoints: a reader starts from the newest signed checkpoint, not fr
     // The authority domain, where nothing was written, was closed at most once per interval
     const quiet = (await host.pullAfter(genesis.logId, AUTHORITY_DOMAIN, '', { votesAfter: '', limit: 1000 })).votes.filter(v => bytesToHex(decodeAnyEntry(v.entry!).head.by) === notary.id)
     expect(quiet.length).toBeGreaterThan(0)
-    expect(quiet.every((v, i) => i === 0 || v.authorTime - quiet[i - 1]!.authorTime >= intervalMs)).toBe(true)
+    expect(quiet.every((v, i) => i === 0 || v.at - quiet[i - 1]!.at >= intervalMs)).toBe(true)
   }, 300_000)
 
   it('a new reader decides as one that replays while the authority\'s checkpoint is renewed after a permission change', async context => {
@@ -903,7 +904,7 @@ describe('checkpoints: a reader starts from the newest signed checkpoint, not fr
     vi.spyOn(host, 'pullAfter').mockImplementation(async (id, domain, cursor, options) => {
       if (domain !== 'app') return original(id, domain, cursor, options)
       calls.push(options?.votesAfter ?? '')
-      if (calls.length === 1) return { entries: [], next: cursor, votes: [], nextVotes: 'progress', more: true }
+      if (calls.length === 1) return { entries: [], next: cursor, votes: [], nextVotes: 'progress', keys: [], more: true }
       return original(id, domain, cursor)
     })
     const history = reader.fetchFamilyFacts({}, 1000)
@@ -1189,11 +1190,11 @@ describe('checkpoints with no service: peers only', () => {
   /** An owner device with no host: it binds a topic, folds `n` writes and makes them final, all on this device. */
   async function hostlessOwner(n: number) {
     const owner = createLogIdentity()
-    const { genesis, facts } = buildLogGenesis({ creator: owner, createdAtMs: clock.t, finality: POLICY, domains: [{ domain: 'app', isDefaultDomain: true, topics: ['counter'] }] })
+    const { genesis, entries: facts } = buildLogGenesis({ creator: owner, createdAtMs: clock.t, finality: POLICY, domains: [{ domain: 'app', isDefaultDomain: true, topics: ['counter'] }] })
     const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
     const session = new LogSession({ logId: genesis.logId, genesis, identity: owner, domains: genesis.domains, modules: { cas, sandbox: new QuickJsSandbox() }, now: () => clock.t })
     expect(session.host).toBeNull()
-    await session.ingestPeerFacts(AUTHORITY_DOMAIN, facts)
+    await give(session, AUTHORITY_DOMAIN, facts)
     clock.t += 10
     const module = `cas:sha256-${await cas.put(new TextEncoder().encode(COUNTER), [], 'public')}`
     // A refusal as a value, so a guard that throws fails this assertion
@@ -1206,9 +1207,9 @@ describe('checkpoints with no service: peers only', () => {
   /** Another device with no host: it took the authority's facts and votes from a peer, and no domain history. */
   async function hostlessPeer(genesis: DomainLogGenesis, identity: LogPrincipalIdentity, from: LogSession, cas = new ContentAddressedStore({ store: new MemoryBytesStore() })) {
     const session = new LogSession({ logId: genesis.logId, genesis, identity, domains: genesis.domains, modules: { cas, sandbox: new QuickJsSandbox() }, now: () => clock.t })
-    expect((await session.ingestPeerFacts(AUTHORITY_DOMAIN, from.heldFacts(AUTHORITY_DOMAIN)!)).rejected).toBe(0)
+    expect((await give(session, AUTHORITY_DOMAIN, from.heldEntries(AUTHORITY_DOMAIN)!)).rejected).toBe(0)
     expect((await session.ingestPeerVotes(AUTHORITY_DOMAIN, from.peerVotes(AUTHORITY_DOMAIN, from.peerVoteItems(AUTHORITY_DOMAIN).map(item => item.id)))).rejected).toBe(0)
-    expect(session.heldFacts('app') ?? []).toHaveLength(0)
+    expect(session.heldEntries('app') ?? []).toHaveLength(0)
     return session
   }
 
@@ -1217,7 +1218,7 @@ describe('checkpoints with no service: peers only', () => {
     expect(a.getEngine('app').getTopicState('counter')).toEqual({ n: 3, last: { i: 2 } })
     const bundle = (await a.exportCheckpoint('app'))!
     expect(bundle).not.toBeNull()
-    const authority = a.heldFacts(AUTHORITY_DOMAIN)!
+    const authority = a.heldEntries(AUTHORITY_DOMAIN)!
     const sign = (signer: LogPrincipalIdentity) => saidBy(signer, bundle.base)
     const bytes = encodeCheckpointBundle(bundle)
 
@@ -1253,9 +1254,9 @@ describe('checkpoints with no service: peers only', () => {
     const module = `cas:sha256-${await bCas.put(new TextEncoder().encode(COUNTER.replace('n + 1', 'n + 2')), [], 'public')}`
     expect(await b.bindTopic({ domain: 'app', topic: 'counter', module, initialState: { n: 100 } }).catch((e: Error) => e.message)).toMatchObject({ ok: true })
     expect(b.bindings().find(x => x.topics.includes('counter'))?.module).toBe(module)
-    const fresh = b.heldFacts(AUTHORITY_DOMAIN)!.filter(f => !authority.includes(f))
+    const fresh = b.heldEntries(AUTHORITY_DOMAIN)!.filter(f => !authority.some(had => had.said.id === f.said.id))
     expect(fresh).toHaveLength(1)
-    expect((await a.ingestPeerFacts(AUTHORITY_DOMAIN, fresh)).added).toHaveLength(1)
+    expect((await give(a, AUTHORITY_DOMAIN, fresh)).added).toHaveLength(1)
     expect(a.bindings().find(x => x.topics.includes('counter'))?.module).toBe(module)
   }, 120_000)
 })
@@ -1272,7 +1273,7 @@ it('accepts progress on the cursor of the votes alone and rejects a double stall
     if (domain !== 'app') return pull(id, domain, cursor, options)
     cursors.push(options?.votesAfter ?? '')
     if (cursors.length > 3) throw Error('repeated a stalled page')
-    return { entries: [], next: cursor, votes: [], nextVotes: 'advanced', more: stall || cursors.length === 1 }
+    return { entries: [], next: cursor, votes: [], nextVotes: 'advanced', keys: [], more: stall || cursors.length === 1 }
   })
   await expect(app.session.syncWithHost()).resolves.toMatchObject({ pulledCount: 0 })
   expect(cursors).toEqual([expect.any(String), 'advanced'])

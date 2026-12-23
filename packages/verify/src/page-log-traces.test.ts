@@ -30,6 +30,7 @@ import {
 import { DstCluster } from './dst.js'
 import { rootSaidBy } from '../../peer-session/src/votes.fixture.js'
 import { runTlaTraceValidation, type TraceRecorder } from './tla.js'
+import { decodeAnyEntry } from '@chronolog/kernel'
 
 const REPO_ROOT = resolve(import.meta.dirname, '../../..')
 const spec = (name: string) => readFile(join(REPO_ROOT, `specs/tla/${name}.tla`), 'utf8')
@@ -97,7 +98,7 @@ describe('live page-log traces against the TLA+ specifications', () => {
       const firstHeld = (m: LogPrincipalIdentity) => [0, 1, 2, 3].find(e => holds(m, e))
       const removedAt = (m: LogPrincipalIdentity) => !everActive.has(m.id) || active.includes(m) ? 0
         : [0, 1, 2, 3].find(e => e <= current && !holds(m, e)) ?? 0
-      const envelopes = (await cluster.factsOf('b')).find(d => d.domain === 'team')?.envelopes ?? []
+      const entries = (await cluster.factsOf('b')).find(d => d.domain === 'team')?.entries ?? []
       const notes = (pa.session.getEngine('team').getTopicState('notes') ?? []) as string[]
       return {
         activeMembers: { $tlaSet: active.map(m => names.get(m.id)!).sort() },
@@ -105,7 +106,7 @@ describe('live page-log traces against the TLA+ specifications', () => {
         joinedAtEpoch: Object.fromEntries(members.map(m => [names.get(m.id)!, firstHeld(m) ?? 0])),
         currentEpoch: current,
         epochHolders: { $tlaFn: [0, 1, 2, 3].map(e => [e, { $tlaSet: members.filter(m => holds(m, e)).map(m => names.get(m.id)!).sort() }]) },
-        offlineOpEpoch: envelopes.length === 0 ? 0 : Math.max(...envelopes.map(e => e.epoch)) - 1,
+        offlineOpEpoch: entries.length === 0 ? 0 : Math.max(...entries.map(e => { const open = decodeAnyEntry(e); return 'sealing' in open ? open.sealing.epoch : 0 })) - 1,
         offlineApplied: notes.filter(t => t === 'offline-b').length,
       }
     }
@@ -315,7 +316,7 @@ describe('live page-log traces against the TLA+ specifications', () => {
     await host.vote(logId)
 
     const truster = new LogSession({ logId, domains, identity: createLogIdentity(), host, now,
-      modules: { cas, sandbox: trusterBox, derive: { policy: { mode: 'trust', trustedSigners: new Set([identity.publicKeyHex]), threshold: 1 } } } })
+      modules: { cas, sandbox: trusterBox, derive: { policy: { mode: 'trust', trustedSigners: new Set([identity.id]), threshold: 1 } } } })
     const paranoid = new LogSession({ logId, domains, identity: createLogIdentity(), host, now,
       modules: { cas, sandbox: paranoidBox, derive: { policy: { mode: 'execute' } } } })
     // The command's outcome as the spec abstracts it: the executed output is the truth ("accept")

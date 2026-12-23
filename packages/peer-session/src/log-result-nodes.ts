@@ -1,5 +1,6 @@
+import { claimsIn } from '@chronolog/derivations'
 import { declaredContent } from './log-programs.js'
-import type { SignedFact } from '@chronolog/kernel'
+import type { LogEntry } from '@chronolog/kernel'
 import { casNodeHashMatches, contentResourceHashes, decodeCasNode, encodeCasNode, type ContentAddressedStore } from '@chronolog/records'
 
 // Live evidence & small CoW diffs (e.g. interactive Wasm/CPython step pages) riding inline over
@@ -11,13 +12,14 @@ export const NOTICE_RESULT_BYTES = 40 * 1024
 export const NOTICE_RESULT_COUNT = 32
 export interface ResultNode { readonly hash: string; readonly bytes: Uint8Array }
 
-export function resultRoots(facts: readonly SignedFact[], limit = RESULT_COUNT): string[] {
+// All of these take entries of public domains only.
+
+export function resultRoots(entries: readonly LogEntry[], limit = RESULT_COUNT): string[] {
   const roots = new Set<string>()
-  for (const fact of facts) {
-    if (fact.label !== 'public') continue
-    for (const part of fact.parts) {
-      if (part.kind !== 'assertion' || part.relation !== 'claim' || part.tuple[0] !== 'execution') continue
-      for (const hash of contentResourceHashes([part.tuple[2], part.tuple[5]])) {
+  for (const entry of entries) {
+    for (const { kind, outputRoot, context } of claimsIn(entry)) {
+      if (kind !== 'execution') continue
+      for (const hash of contentResourceHashes([outputRoot, context])) {
         roots.add(hash)
         if (roots.size === limit) return [...roots]
       }
@@ -27,11 +29,10 @@ export function resultRoots(facts: readonly SignedFact[], limit = RESULT_COUNT):
 }
 
 // The same declarations govern local reads, peer transfer and historical publication.
-function publicRoots(facts: readonly SignedFact[], limit = RESULT_COUNT): string[] {
+function publicRoots(entries: readonly LogEntry[], limit = RESULT_COUNT): string[] {
   const roots = new Set<string>()
-  for (const fact of facts) {
-    if (fact.label !== 'public') continue
-    for (const hash of declaredContent(fact)) {
+  for (const entry of entries) {
+    for (const hash of declaredContent(entry, 'public')) {
       roots.add(hash)
       if (roots.size === limit) return [...roots]
     }
@@ -46,7 +47,7 @@ export interface PackResultsOptions {
 }
 
 /**
- * BFS-pack newly created public CAS nodes reachable from `facts` up to `budget` bytes and `maxNodes`.
+ * BFS-pack newly created public CAS nodes reachable from `entries` up to `budget` bytes and `maxNodes`.
  * Execution-claim roots (`readsRoot`, `outputRoot`) include only themselves and direct leaf children
  * (`links.length === 0`) so interior process checkpoints and Wasm memory trees are never pushed
  * unsolicited into passive lazy replicas. Non-claim declared content (VFS edits, app scenes) still
@@ -54,14 +55,14 @@ export interface PackResultsOptions {
  */
 export function packResults(
   cas: ContentAddressedStore,
-  facts: readonly SignedFact[],
+  entries: readonly LogEntry[],
   budget: number,
   options: PackResultsOptions = {},
 ): ResultNode[] {
   const maxNodes = Math.min(RESULT_COUNT, options.maxNodes ?? RESULT_COUNT)
   const skip = options.skip
-  const claimRoots = new Set(resultRoots(facts, maxNodes))
-  const roots = publicRoots(facts, maxNodes)
+  const claimRoots = new Set(resultRoots(entries, maxNodes))
+  const roots = publicRoots(entries, maxNodes)
   const nonClaimRoots = new Set(roots.filter(h => !claimRoots.has(h)))
   const claimLeafOnly = new Set<string>()
   const queue: string[] = []
@@ -101,19 +102,19 @@ export function packResults(
 }
 
 /**
- * Pack public CAS nodes reachable from `facts` out of an in-memory map of freshly-ingested plain
+ * Pack public CAS nodes reachable from `entries` out of an in-memory map of freshly-ingested plain
  * encoded CAS nodes (used by `LogService` to attach inline diffs to `$log` notices with zero extra store reads).
  */
 export function packResultsFromNodes(
-  facts: readonly SignedFact[],
+  entries: readonly LogEntry[],
   available: ReadonlyMap<string, Uint8Array>,
   budget = NOTICE_RESULT_BYTES,
   maxNodes = NOTICE_RESULT_COUNT,
 ): ResultNode[] {
   if (available.size === 0 || budget <= 0 || maxNodes <= 0) return []
   const limit = Math.min(RESULT_COUNT, maxNodes)
-  const claimRoots = new Set(resultRoots(facts, limit))
-  const roots = publicRoots(facts, limit)
+  const claimRoots = new Set(resultRoots(entries, limit))
+  const roots = publicRoots(entries, limit)
   const nonClaimRoots = new Set(roots.filter(h => !claimRoots.has(h)))
   const claimLeafOnly = new Set<string>()
   const queue: string[] = []
@@ -152,18 +153,18 @@ export function packResultsFromNodes(
   return out
 }
 
-// Only newly admitted facts authorize these hints. A bad or omitted hint cannot
-// invalidate a signed fact, create a new root, or bypass the usual claim policy.
+// Only newly admitted entries authorize these hints. A bad or omitted hint cannot
+// invalidate a signed entry, create a new root, or bypass the usual claim policy.
 export async function takeResults(
   cas: ContentAddressedStore,
-  facts: readonly SignedFact[],
+  entries: readonly LogEntry[],
   nodes: readonly ResultNode[],
   maxBytes = RESULT_BYTES,
   maxNodes = RESULT_COUNT,
 ): Promise<void> {
   const limit = Math.min(RESULT_COUNT, maxNodes)
-  const claimRoots = new Set(resultRoots(facts, limit))
-  const roots = publicRoots(facts, limit)
+  const claimRoots = new Set(resultRoots(entries, limit))
+  const roots = publicRoots(entries, limit)
   const nonClaimRoots = new Set(roots.filter(h => !claimRoots.has(h)))
   const allowed = new Set(roots)
   const claimLeafOnly = new Set<string>()

@@ -1,15 +1,15 @@
 import { beforeAll, describe, expect, it } from 'vitest'
 import * as fc from 'fast-check'
-import { encodeKernelCbor } from '@chronolog/kernel'
+import { encodeKernelCbor, type LogEntry } from '@chronolog/kernel'
 import {
   genesisSigners,
   STANDARD_AUTHORITY_RULES_REF,
   STANDARD_ROLES,
   STANDARD_ROLES_REF,
   AuthorityRegisters,
-  applyAuthorityFact,
+  applyAuthorityEntry,
   capable,
-  createAuthorityFact,
+  createAuthorityEntry,
   createLog,
   createLogIdentity,
   delegatedGrants,
@@ -113,15 +113,15 @@ describe('delegation (Layer 3)', () => {
         trustedIssuers: [issuer.publicKeyHex], maxAttestationSkewMs: 300_000,
       }
       let regs = AuthorityRegisters.initial(genesis)
-      const history: { fact: ReturnType<typeof createAuthorityFact>; timeMs: number }[] = []
+      const history: { entry: LogEntry; timeMs: number }[] = []
       let t = 1_000
       const submit = (author: LogPrincipalIdentity, assertions: AuthorityAssertion[]) => {
         t += 1
-        const fact = createAuthorityFact({ logId: LOG, author, authorTimeMs: t, assertions })
-        const res = applyAuthorityFact(genesis, regs, evaluateAuthority(genesis, regs), fact, t)
+        const fact = createAuthorityEntry({ logId: LOG, author, authorTimeMs: t, assertions })
+        const res = applyAuthorityEntry(genesis, regs, evaluateAuthority(genesis, regs), fact.said, t)
         if (res.ok) {
           regs = res.registers
-          history.push({ fact, timeMs: t })
+          history.push({ entry: fact.said, timeMs: t })
         }
         return res
       }

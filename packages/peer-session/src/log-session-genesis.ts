@@ -1,9 +1,11 @@
 import { settlementOf, type ResolvedSettlement } from './log-anchors.js'
+import { bytesToHex } from '@chronolog/canonical'
 import { epochKeyCommitment } from '@chronolog/crypto'
-import { computeFactId, GenesisError, importedFactOf, type FactTarget, type SignedFact } from '@chronolog/kernel'
+import { encodeEntry, GenesisError, type LogEntry } from '@chronolog/kernel'
 import { AUTHORITY_DOMAIN, AuthorityRegisters, domainFinalityAt, type AuthorityGenesis } from './datalog-authority.js'
 import { DEFAULT_DOMAIN_PRIVACY, domainLabel } from './domain-records.js'
-import { votedOn, votesRecord } from './entry-log.js'
+import { signerKeys, votedOn, votesRecord, type KeyOf } from './entry-log.js'
+import type { FamilyEntry } from './log-session-foreign.js'
 import { isGenesisOf } from './genesis-parts.js'
 import { STANDARD_USES } from './program-registry.js'
 import { pseudonymHash } from './log-session-identity.js'
@@ -11,89 +13,47 @@ import type { DomainLogGenesis, DomainPrivacy, DomainRecord, ForkBase } from './
 
 /**
  * The fork family a log belongs to (docs/FORKS.md): the root log a copy descends from, or the log
- * itself when it is no copy. A `family`-targeted command fact is valid in every log of the family.
+ * itself when it is no copy. An entry that names it as its `family` may be taken over by every log of the family.
  */
 export function familyRootOf(genesis: Pick<DomainLogGenesis, 'logId' | 'origin'>): string {
   return genesis.origin?.familyRootLogId ?? genesis.origin?.parentLogId ?? genesis.logId
 }
 
-/**
- * Whether a fact's target admits it to this log as itself: its own log, its lineage (this log or
- * the log it was copied from) or its family. A family command enters as itself only its home (the
- * copy its target names, else the root); every other log of the family takes it as an import
- * (`familyAdmission`). Authority facts are always `log`-targeted (`authorityFactTargetOk`).
- */
-export function targetMatchesLog(target: FactTarget, genesis: Pick<DomainLogGenesis, 'logId' | 'origin'>): boolean {
-  if (target.kind === 'log') return target.logId === genesis.logId
-  if (target.kind === 'lineage') return target.logId === genesis.logId || target.logId === genesis.origin?.parentLogId
-  if (target.rootLogId !== familyRootOf(genesis)) return false
-  return familyHomeOf(target) === genesis.logId
-}
+/** Why a log does not take an entry (`familyAdmission`). */
+export type FamilyRefusal = 'FAMILY_OTHER' | 'FAMILY_IMPORT_TARGET' | 'FAMILY_IMPORT_OWN' | 'BEFORE_GENESIS'
 
 /**
- * The target of a family command written in this log: valid in every log of its fork family, with
- * this log as its home (named when this log is a copy, `familyHomeOf`).
- */
-export function familyTarget(genesis: Pick<DomainLogGenesis, 'logId' | 'origin'>): Extract<FactTarget, { kind: 'family' }> {
-  const rootLogId = familyRootOf(genesis)
-  return rootLogId === genesis.logId ? { kind: 'family', rootLogId } : { kind: 'family', rootLogId, logId: genesis.logId }
-}
-
-/** The log a family command was written in: the copy its target names, else the family's root. */
-export function familyHomeOf(target: Extract<FactTarget, { kind: 'family' }>): string {
-  return target.logId ?? target.rootLogId
-}
-
-/** Why a log does not take a fact (`familyAdmission`). */
-export type FamilyRefusal = 'UNAUTHORIZED' | 'FAMILY_NOT_HOME' | 'FAMILY_IMPORT_TARGET' | 'FAMILY_IMPORT_OWN' | 'BEFORE_GENESIS'
-
-/**
- * How a fact of this log is offered to its family (`familyFacts`): a family command written here at
- * its author time; an import as the family command it carries, at the import's author time (its
+ * How an entry of this log is offered to its family (`familyFacts`): one written here for the family, at
+ * its time; one taken over as the entry it carries, at the time of the taking over (its
  * place here); anything else not at all.
  */
-export function familyListing(fact: SignedFact, factId: string): { authorTimeMs: number; factId: string; fact: SignedFact } | null {
-  const t = fact.authorTime ?? 0
-  if (fact.target.kind === 'family') return { authorTimeMs: t, factId, fact }
-  const inner = importedFactOf(fact)
-  return inner === null ? null : { authorTimeMs: t, factId: computeFactId(inner), fact: inner }
+export function familyListing(entry: LogEntry, bytes: Uint8Array, keyOf: KeyOf): FamilyEntry | null {
+  const { takes } = entry, said = takes?.entry ?? (entry.family === null ? null : entry)
+  if (said === null) return null
+  const given = takes === null ? bytes : encodeEntry(takes.signed)
+  return { authorTimeMs: entry.head.at!, factId: said.id, said, entry: given, keys: signerKeys([given], keyOf) }
 }
 
 /**
- * Why this log does not take `fact` (null: it does): its target (`targetMatchesLog`), or for an
- * import (`importedFactOf`) the family fact it carries. A log imports a family command of its own
- * family written in another log (`FAMILY_IMPORT_TARGET`, `FAMILY_IMPORT_OWN`), never one dated
- * before it was created: a copy's base holds those already (`BEFORE_GENESIS`).
+ * Why this log does not take `entry`, which names this log (null: it does). It may offer itself to the log's own family
+ * only. One that takes another over (`takes`) carries a family entry written in another log of the family, never one dated
+ * before this log was created: a copy's base holds those already.
  */
 export function familyAdmission(
-  fact: Pick<SignedFact, 'target' | 'parts' | 'label'>,
+  { family, takes }: Pick<LogEntry, 'family' | 'takes'>,
   genesis: Pick<DomainLogGenesis, 'logId' | 'origin' | 'createdAtMs'>,
 ): { readonly code: FamilyRefusal; readonly reason: string } | null {
-  if (!targetMatchesLog(fact.target, genesis)) {
-    return fact.target.kind === 'family' && fact.target.rootLogId === familyRootOf(genesis)
-      ? { code: 'FAMILY_NOT_HOME', reason: 'a family command written in another log enters this one only as an import' }
-      : { code: 'UNAUTHORIZED', reason: 'the fact\'s target does not match this log' }
-  }
-  const inner = importedFactOf(fact)
-  if (inner === null) return null
-  if (inner.target.kind !== 'family' || inner.target.rootLogId !== familyRootOf(genesis)) {
-    return { code: 'FAMILY_IMPORT_TARGET', reason: 'the imported fact does not target this log\'s fork family' }
-  }
-  if (familyHomeOf(inner.target) === genesis.logId) {
-    return { code: 'FAMILY_IMPORT_OWN', reason: 'the imported fact was written in this log' }
-  }
-  if ((inner.authorTime ?? 0) < genesis.createdAtMs) {
-    return { code: 'BEFORE_GENESIS', reason: `BEFORE_GENESIS: the imported fact was authored at ${inner.authorTime ?? 0}, before the log was created at ${genesis.createdAtMs}` }
-  }
+  const root = familyRootOf(genesis)
+  if (family !== null && family !== root) return { code: 'FAMILY_OTHER', reason: 'the entry offers itself to another fork family' }
+  if (takes === null) return null
+  const { entry } = takes, at = entry.head.at ?? 0
+  if (entry.family !== root) return { code: 'FAMILY_IMPORT_TARGET', reason: 'the entry taken over does not offer itself to this log\'s fork family' }
+  if (bytesToHex(entry.head.log) === genesis.logId) return { code: 'FAMILY_IMPORT_OWN', reason: 'the entry taken over was written in this log' }
+  if (at < genesis.createdAtMs) return { code: 'BEFORE_GENESIS', reason: `BEFORE_GENESIS: the entry taken over was written at ${at}, before the log was created at ${genesis.createdAtMs}` }
   return null
 }
 
-/** Whether this log takes `fact` (`familyAdmission`). */
-export function admitsFact(fact: Pick<SignedFact, 'target' | 'parts' | 'label'>, genesis: Pick<DomainLogGenesis, 'logId' | 'origin' | 'createdAtMs'>): boolean {
-  return familyAdmission(fact, genesis) === null
-}
-
-/** One epoch of a key group as its `group_epoch` fact names it: public values derived from the epoch key. */
+/** One epoch of a key group as its `group_epoch` statement names it: public values derived from the epoch key. */
 export interface GroupEpochSpec {
   readonly group: string
   readonly epoch: number
@@ -242,7 +202,7 @@ export interface PrivacySource {
   privacyAt(domain: string, position: number): DomainPrivacy | undefined
 }
 
-/** Whether `domain` seals author times at `t` (`DomainPrivacy.authorTime`): envelopes hide them and sync items carry 0. */
+/** Whether `domain` seals author times at `t` (`DomainPrivacy.authorTime`): entries hide them, and their rows carry 0. */
 export function metadataHiddenAt(session: PrivacySource, domain: string, t: number): boolean {
   return session.privacyAt(domain, t)?.authorTime === 'sealed'
 }

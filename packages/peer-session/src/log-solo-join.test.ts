@@ -292,7 +292,7 @@ describe('a device joins and writes with no other device online', () => {
     expect((await op.materialized()).outcome).toBe('accepted')
     const counted = [...calls]
     await device.sync()
-    expect((await host.pullAfter(genesis.logId, 'notes', '', { limit: 1000 })).entries.some(entry => entry.factId === op.id)).toBe(true)
+    expect((await host.pullAfter(genesis.logId, 'notes', '', { limit: 1000 })).entries.some(entry => entry.id === op.id)).toBe(true)
     expect(device.session.heldForCheckpoint('notes')).toBe(true)
     // Once read: the checkpoint's 45 notes and the device's own
     release()

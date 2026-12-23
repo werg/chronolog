@@ -1,11 +1,12 @@
+import { give } from './entries.fixture.js'
 import { perfCounters } from '@chronolog/canonical'
-import { computeFactId, decodeKernelCbor, encodeKernelCbor } from '@chronolog/kernel'
+import { decodeKernelCbor, encodeKernelCbor } from '@chronolog/kernel'
 import { QuickJsSandbox } from '@chronolog/materializer'
 import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
 import { describe, expect, it, vi } from 'vitest'
 import { stateRootOf } from './domain-tree.js'
 import type { LogFoldSnapshot } from './log-session-fold-snapshot.js'
-import { createAuthorityFact } from './datalog-authority.js'
+import { createAuthorityEntry } from './datalog-authority.js'
 import { LogApplicationSession } from './log-application.js'
 import { memoryFrameLanePair, PeerFactLink } from './log-peer-facts.js'
 import { notaryPolicy } from './log-anchors.js'
@@ -68,7 +69,7 @@ function partReads(store: MemoryBytesStore): string[] {
 /** Everything a fold leaves in an engine that a reader can see: state, outcomes. */
 function foldOf(app: LogApplicationSession) {
   const engine = app.session.getEngine('app')
-  const outcomes = [...engine.listOutcomes()].sort((a, b) => `${a.factId}:${a.partIndex}`.localeCompare(`${b.factId}:${b.partIndex}`))
+  const outcomes = [...engine.listOutcomes()].sort((a, b) => `${a.factId}:${a.index}`.localeCompare(`${b.factId}:${b.index}`))
   return { root: stateRootOf(engine), state: engine.exportState(), outcomes }
 }
 
@@ -113,11 +114,11 @@ describe('a device keeps its own fold across reopen', () => {
     await device.sync(); await other.sync()
     clock.stoppedAt = Date.now()
     // Dated before the write, and heard of by this device only until it is too late
-    const revoked = createAuthorityFact({ logId: genesis.logId, author: owner, authorTimeMs: now(), assertions: [{ relation: 'revoke_device', principalHex: writer.id }] })
+    const revoked = createAuthorityEntry({ logId: genesis.logId, author: owner, authorTimeMs: now(), assertions: [{ relation: 'revoke_device', principalHex: writer.id }] })
     clock.offsetMs += SLACK + 500
     for (let i = 0; i < FACTS; i++) await other.write('counter', 'inc', { i })
     await other.sync()
-    await device.session.ingestPeerFacts('authority', [revoked])
+    await give(device.session, 'authority', [revoked])
     await device.sync()
     expect(await device.query('counter', null)).toEqual({ n: 0 })
     await device.close()
@@ -128,7 +129,7 @@ describe('a device keeps its own fold across reopen', () => {
     await host.vote()
     device = await open(store, owner)
     await device.sync(); await device.sync()
-    expect(device.session.factStatus('authority', computeFactId(revoked))).toBe('refused')
+    expect(device.session.factStatus('authority', revoked.said.id)).toBe('refused')
     expect(device.session.finalCommands('app')).toEqual([])
     await device.close(); await other.close()
     // It stopped before it could save the fold again
@@ -193,12 +194,12 @@ describe('a device keeps its own fold across reopen', () => {
     const pageReads = partReads(store)
 
     // One stored fact goes missing (a torn write, a cleared record): the kept fold covers a fact not held
-    const factKeys = keys.filter(k => /^le\/[^/]+\/app\/.*\/f\//u.test(k))
+    const factKeys = keys.filter(k => /^le\/[^/]+\/app\/.*\/e\//u.test(k))
     expect(factKeys.length).toBe(FACTS)
     // Held as stored and as received
-    const id = factKeys[17]!.split('/').at(-1)!
-    const missing = keys.filter(k => k.startsWith('le/') && k.endsWith(`/${id}`))
-    expect(missing.map(k => k.split('/').at(4)).sort()).toEqual(['f', 'origin', 'r'])
+    const id = factKeys[17]!.split('/').at(-2)!
+    const missing = keys.filter(k => k.startsWith('le/') && k.split('/').includes(id))
+    expect(missing.map(k => k.split('/').at(4)).sort()).toEqual(['e', 'origin'])
     const missingBytes = await Promise.all(missing.map(async k => (await store.get(k))!))
     for (const k of missing) await store.delete(k)
     const discardedBefore = counter('discarded'), reducesBefore = reduces()
@@ -278,13 +279,13 @@ describe('a device starts a domain from a state of its own fold (`OwnBase`)', ()
     const tail = await app.history({ tail: true, limit: 10 })
     expect(tail.commands.map(c => (c.parts[0]!.input as { i: number }).i)).toEqual(Array.from({ length: 10 }, (_, i) => 590 + i))
     expect(app.session.lacksEarlier('app')).toBe(true)
-    expect(await app.session.ownFactOfCommand('op-3')).not.toBeNull()
+    expect(await app.session.ownEntryFor('op-3')).not.toBeNull()
     expect(app.session.lacksEarlier('app')).toBe(true)
-    expect(app.session.heldFacts('app')).toBeNull()
+    expect(app.session.heldEntries('app')).toBeNull()
     const all = await app.history({ limit: 700 })
     expect(app.session.lacksEarlier('app')).toBe(false)
     expect(reduces() - reduced).toBe(0)
-    expect(app.session.heldFacts('app')).toHaveLength(600)
+    expect(app.session.heldEntries('app')).toHaveLength(600)
     const refolded = await open(await withoutKeptFolds(store))
     expect(all).toEqual(await refolded.history({ limit: 700 }))
     expect(foldOf(app)).toEqual(foldOf(refolded))

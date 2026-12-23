@@ -1,3 +1,4 @@
+import { give } from './entries.fixture.js'
 import { perfCounters, resetPerfCounters } from '@chronolog/canonical'
 import { SIGNATURE_RECEIPTS_TASK, type ComputeRunner, type DomainProgram, type SignatureCheck } from '@chronolog/kernel'
 import { QuickJsSandbox } from '@chronolog/materializer'
@@ -199,15 +200,14 @@ describe('signed roots: the fold cursor moves past a cut only with its verified 
     // Written after the reader's boot: a peer offering everything it holds brings 40 behind the
     // floor, 5 the reader holds and these 10 new ones
     for (let i = 0; i < 10; i++) await app.write('counter', 'inc', { late: i })
-    const offered = app.session.heldFacts('app')!
-    expect(offered.filter(f => (f.authorTime ?? 0) <= floor!).length).toBeGreaterThanOrEqual(40)
+    const offered = app.session.heldEntries('app')!
+    expect(offered.filter(f => (f.said.head.at ?? 0) <= floor!).length).toBeGreaterThanOrEqual(40)
     sent.length = 0
-    const result = await reader.session.ingestPeerFacts('app', offered)
+    const result = await give(reader.session, 'app', offered)
     expect(result.rejected).toBe(0)
     expect(result.added.length).toBe(10)
-    const prewarmed = sent.map(c => 'fact' in c ? c.fact : undefined)
-    expect(prewarmed.every(f => f !== undefined && (f.authorTime ?? 0) > floor!)).toBe(true)
-    expect(prewarmed.length).toBe(10)
+    // One signature each, and none for what lies behind the floor or is here already
+    expect(sent.length).toBe(10)
     expect((await reader.query<{ n: number }>('counter', null)).n).toBe(55)
     for (const s of [reader, app]) await s.close()
   }, 120_000)
@@ -282,16 +282,13 @@ describe('signed roots: the fold cursor moves past a cut only with its verified 
       expect((await device.query<{ n: number }>('counter', null)).n).toBe(45)
       expect(stateRootOf(device.session.getEngine('app'))).toBe(stateRootOf(app.session.getEngine('app')))
       const counted = perfCounters()
-      // Exactly the tail's work: five reductions; five envelopes and their inner facts checked,
-      // besides each authority fact and each vote, the one with the signed root among them (a replay:
-      // 45 reductions, and 45 envelopes and inner facts)
+      // Exactly the tail's work: five reductions; five entries checked, besides each of the authority's
+      // and each vote, the one with the signed root among them (a replay: 45 reductions, and 45 entries)
       expect(reduces()).toBe(5)
-      expect(counted['mldsa65.verify:chronolog/enc-fact-outer/v1']).toBe(5)
-      expect(counted['mldsa65.verify:chronolog/fact/v1']).toBe(device.session.authority!.size + 5)
-      expect(counted['mldsa65.verify:chronolog/entries/v2']).toBe(device.session.votesOn('authority').length + device.session.votesOn('app').length)
+      expect(counted['mldsa65.verify:chronolog/entries/v2']).toBe(device.session.authority!.size + 5 + device.session.votesOn('authority').length + device.session.votesOn('app').length)
       // Linked after the boot: the history behind the checkpoint is neither opened nor kept
       expect((await reconcilePeerSessions(app.session, device.session)).b.factsReceived).toBe(0)
-      expect(counted['mldsa65.verify:chronolog/fact/v1']).toBe(perfCounters()['mldsa65.verify:chronolog/fact/v1'])
+      expect(counted['mldsa65.verify:chronolog/entries/v2']).toBe(perfCounters()['mldsa65.verify:chronolog/entries/v2'])
       return device
     }
     const viaService = await fresh(false)

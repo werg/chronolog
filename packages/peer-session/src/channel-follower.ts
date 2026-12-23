@@ -742,7 +742,7 @@ export async function activateMatureTracks(page: LogApplicationSession, id: stri
   if (!due.length) return
   const { certifyDomain } = await import('./finality-certificate.js')
   const anchor = await certifyDomain(page.cas, {
-    genesis: page.genesis, domain, facts: [], authorityFacts: page.session.heldFacts(domain) ?? [],
+    genesis: page.genesis, domain, facts: [], authorityFacts: page.session.heldEntries(domain) ?? [],
     votes: [], authorityVotes: await page.session.openedVotes(domain),
   })
   const finality = await collectReleaseEvidence(page.cas, anchor.ref)

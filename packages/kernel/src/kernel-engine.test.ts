@@ -1,10 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import { bytesToHex, sha256Sync, utf8 } from '@chronolog/canonical'
-import { mldsa65PublicKeyFromSeedSync } from '@chronolog/crypto'
-import {
-  computeFactId,
-  signFact,
-} from './codec.js'
+import { entryBy } from './entry.fixture.js'
 import {
   DomainFoldEngine,
   type AuthorityOracle,
@@ -12,20 +8,17 @@ import {
 } from './domain-fold.js'
 import { DEFAULT_COST_SCHEDULE } from './fuel.js'
 
-function makeId(tag: string): { seed: Uint8Array; pub: Uint8Array; hex: string } {
+function makeId(tag: string): { seed: Uint8Array } {
   const seed = sha256Sync(utf8(`ke-seed:${tag}`))
-  const pub = mldsa65PublicKeyFromSeedSync(seed)
-  return { seed, pub, hex: bytesToHex(pub) }
+  return { seed }
 }
 
 const LOG_ID = bytesToHex(sha256Sync(utf8('log:main')))
 
-describe('@chronolog/kernel fold upgrades and fuel', () => {
-  it('executes atomic reducer upgrade + verify rollback, out-of-gas rollback with recorded usage, and cross_domain_write isolation', async () => {
+describe('@chronolog/kernel fold, fuel, Negentropy', () => {
+  it('takes an entry back whole when a command runs out of fuel, with the fuel it used, and when one names a topic of another domain', async () => {
     const alice = makeId('fold-alice')
     const v1Hash = bytesToHex(sha256Sync(utf8('prog:v1')))
-    const v2BadHash = bytesToHex(sha256Sync(utf8('prog:v2-bad')))
-    const v2GoodHash = bytesToHex(sha256Sync(utf8('prog:v2-good')))
 
     const progV1: DomainProgram = {
       hash: v1Hash,
@@ -42,30 +35,6 @@ describe('@chronolog/kernel fold upgrades and fuel', () => {
         return { state: s }
       },
     }
-    const progV2Bad: DomainProgram = {
-      hash: v2BadHash,
-      reduce: (s, c, i, ctx) => progV1.reduce(s, c, i, ctx),
-      migrate(prev) {
-        const s = prev as { items: string[]; version: number }
-        return { items: s.items, version: 2, broken: true }
-      },
-      verify(_before, after) {
-        return !(after as { broken?: boolean }).broken // postcondition FAILS!
-      },
-    }
-    const progV2Good: DomainProgram = {
-      hash: v2GoodHash,
-      reduce: (s, c, i, ctx) => progV1.reduce(s, c, i, ctx),
-      migrate(prev) {
-        const s = prev as { items: string[]; version: number }
-        return { items: s.items, version: 2 }
-      },
-      verify(before, after) {
-        return (after as { version: number }).version === 2 &&
-          (after as { items: string[] }).items.length >= (before as { items: string[] }).items.length
-      },
-    }
-
     const engine = new DomainFoldEngine({
       domain: 'default',
       label: 'public',
@@ -74,8 +43,6 @@ describe('@chronolog/kernel fold upgrades and fuel', () => {
       costSchedule: DEFAULT_COST_SCHEDULE,
     })
     engine.registerProgram(progV1)
-    engine.registerProgram(progV2Bad)
-    engine.registerProgram(progV2Good)
     engine.bindInitial('notes', v1Hash, { items: ['a'], version: 1 })
 
     const oracle: AuthorityOracle = {
@@ -84,59 +51,18 @@ describe('@chronolog/kernel fold upgrades and fuel', () => {
       fuelBudget: () => ({ mode: 'metered', max: 1000 }),
     }
 
-    // 1. Failed atomic upgrade -> BOTH binding (still v1Hash) and state (still version 1) roll back!
-    const badUpFact = signFact(
-      {
-        v: 1, author: alice.pub, authorTime: 100, target: { kind: 'log', logId: LOG_ID }, label: 'public',
-        parts: [{ kind: 'upgrade', topic: 'notes', newProgramHash: v2BadHash, migrationInput: null }],
-      },
-      alice.seed,
-    )
-    const badUpRes = await engine.fold([{ fact: badUpFact, authority: oracle, authorityPosition: 1, timeMs: 100 }])
-    expect(badUpRes[0]?.status).toBe('rejected')
-    expect(engine.getBinding('notes')).toBe(v1Hash)
-    expect((engine.getTopicState('notes') as { version: number }).version).toBe(1)
-
-    // 2. Successful atomic upgrade -> binding v2GoodHash + version 2 committed together!
-    const goodUpFact = signFact(
-      {
-        v: 1, author: alice.pub, authorTime: 200, target: { kind: 'log', logId: LOG_ID }, label: 'public',
-        parts: [{ kind: 'upgrade', topic: 'notes', newProgramHash: v2GoodHash, migrationInput: null }],
-      },
-      alice.seed,
-    )
-    const goodUpRes = await engine.fold([{ fact: goodUpFact, authority: oracle, authorityPosition: 2, timeMs: 200 }])
-    expect(goodUpRes[0]?.status).toBe('accepted')
-    expect(engine.getBinding('notes')).toBe(v2GoodHash)
-    expect((engine.getTopicState('notes') as { version: number }).version).toBe(2)
-
-    // 3. Out-of-gas command -> state rolls back, deterministic UsageVector recorded
-    const oomFact = signFact(
-      {
-        v: 1, author: alice.pub, authorTime: 300, target: { kind: 'log', logId: LOG_ID }, label: 'public',
-        parts: [{ kind: 'command', topic: 'notes', command: 'burn_gas', input: {}, gasLimit: 500 }],
-      },
-      alice.seed,
-    )
-    const oomRes = await engine.fold([{ fact: oomFact, authority: oracle, authorityPosition: 3, timeMs: 300 }])
+    // 1. Out-of-gas command -> state rolls back, deterministic UsageVector recorded
+    const oomFact = entryBy(alice.seed, 300, { commands: [{ topic: 'notes', command: 'burn_gas', input: {}, fuel: 500 }] })
+    const oomRes = await engine.fold([{ entry: oomFact, authority: oracle, authorityPosition: 3 }])
     expect(oomRes[0]?.status).toBe('fuel_exhausted')
     expect(oomRes[0]?.totalFuel).toBe(500)
-    expect(engine.getOutcome(computeFactId(oomFact), 0)?.usage.pageWrites).toBe(100)
+    expect(engine.getOutcome(oomFact.id, 0)?.usage.pageWrites).toBe(100)
     expect((engine.getTopicState('notes') as { items: string[] }).items).toEqual(['a'])
 
-    // 4. Cross-domain write rejected deterministically
-    const crossFact = signFact(
-      {
-        v: 1, author: alice.pub, authorTime: 500, target: { kind: 'log', logId: LOG_ID }, label: 'public',
-        parts: [
-          { kind: 'command', topic: 'notes', command: 'add', input: { v: 'x' } },
-          { kind: 'command', topic: 'ledger', command: 'pay', input: { amt: 1 } },
-        ],
-      },
-      alice.seed,
-    )
+    // 2. Cross-domain write rejected deterministically
+    const crossFact = entryBy(alice.seed, 500, { commands: [{ topic: 'notes', command: 'add', input: { v: 'x' } }, { topic: 'ledger', command: 'pay', input: { amt: 1 } }] })
     const before = engine.exportState()
-    const crossed = await engine.fold([{ fact: crossFact, authority: oracle, authorityPosition: 3, timeMs: 500 }])
+    const crossed = await engine.fold([{ entry: crossFact, authority: oracle, authorityPosition: 3 }])
     expect(crossed.map(o => o.reason)).toEqual(['ATOMIC_FACT_ROLLED_BACK', 'UNKNOWN_TOPIC_IN_DOMAIN:ledger'])
     expect(engine.exportState()).toEqual(before)
   })

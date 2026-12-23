@@ -184,7 +184,7 @@ it('replays the moves on a fresh peer, which reaches the same drive with the mov
   const open = async (who: typeof identity, trust = false) => {
     const app = await LogApplicationSession.open({
       genesis, identity: who, host, store: new MemoryBytesStore(), syncIntervalMs: 0,
-      derive: trust ? { policy: { mode: 'trust', trustedSigners: new Set([identity.publicKeyHex]), threshold: 1 } } : { policy: { mode: 'execute' }, attest: false },
+      derive: trust ? { policy: { mode: 'trust', trustedSigners: new Set([identity.id]), threshold: 1 } } : { policy: { mode: 'execute' }, attest: false },
     })
     context.onTestFinished(() => app.close())
     await app.sync()

@@ -3,11 +3,10 @@
  * device's own chain where it is a voter. What to say is the session's business (`LogSession.publishVotes`).
  */
 import { bytesToHex, hexToBytes, type StepName } from '@chronolog/canonical'
-import { entryId, type EntrySealing } from '@chronolog/kernel'
+import { entryId, type EntrySealing, type LogEntry } from '@chronolog/kernel'
 import { ProtocolStepJournal } from '@chronolog/materializer/protocol-step-journal'
 import { MemoryBytesStore, type BytesStore } from '@chronolog/records'
 import type { CommitteeClock } from './agreement.js'
-import type { LogEntry } from './entry-log.js'
 import type { LogPrincipalIdentity } from './log-session-identity.js'
 import { OwnVotes, type OwnVote, type OwnVotesHost, type SayVote } from './own-votes.js'
 import { VoteBook, voteOf } from './vote-book.js'

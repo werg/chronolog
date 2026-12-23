@@ -1,3 +1,4 @@
+import { give, said } from './entries.fixture.js'
 import * as effectIdentity from './log-effects.js'
 import { bytesToHex, sha256Sync, utf8 } from '@chronolog/canonical'
 import { seedStandardModules } from '@chronolog/materializer'
@@ -5,7 +6,7 @@ import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
 import { afterEach, beforeAll, describe, expect, it, vi } from 'vitest'
 import { CHECKPOINT_TAIL_BOUND, isQuorumRequired, LogApplicationSession, type QuorumRequiredError } from './log-application.js'
 import { SIGNED_IN } from '@chronolog/authority'
-import { AUTHORITY_DOMAIN, admitAs, createAuthorityFact, deviceSubjectOf, type DelegationGrant } from './datalog-authority.js'
+import { AUTHORITY_DOMAIN, admitAs, createAuthorityEntry, deviceSubjectOf, type DelegationGrant } from './datalog-authority.js'
 import { epochKeyCommitment } from '@chronolog/crypto'
 import { LOG_SERVICE_METHODS, LogService, LogSession, admitPrincipal, createLog, createLogIdentity, type LogServiceApi, type RelayedSignal } from './log-session.js'
 import { notaryPolicy } from './log-anchors.js'
@@ -705,7 +706,7 @@ describe('background sync scheduling', () => {
       const module = `cas:sha256-${await app.cas.put(new TextEncoder().encode('export default { reduce(s) { return { ok: true, state: s + 1 } }, query(s) { return s } }'), [], 'public')}`
       expect((await app.session.bindTopic({ domain: 'public', topic: 'app', module, initialState: 0 })).ok).toBe(true)
       // The page closed after the write was stored, before its operation record was written
-      const stored = await app.session.authorCommand({ domain: 'public', topic: 'app', command: 'apply', input: {}, commandId: 'op-lost-1' })
+      const stored = await app.session.authorCommand({ domain: 'public', topic: 'app', command: 'apply', input: {}, request: { id: 'op-lost-1' } })
       expect(await app.operations.get('op-lost-1')).toBeNull()
       const retried = await app.submit({ operationId: 'op-lost-1', updates: [{ topic: 'app', input: {} }] })
       expect(retried.id).toBe(stored.factId)
@@ -1099,9 +1100,9 @@ describe('a key epoch this device starts', () => {
       return k === null ? null : epochKeyCommitment(k.key)
     }
     /** A competing authority fact `author` signed at `authorTimeMs` that reaches `app` from a peer, not from the service. */
-    const fromPeer = async (app: LogApplicationSession, author: ReturnType<typeof createLogIdentity>, authorTimeMs: number, assertions: Parameters<typeof createAuthorityFact>[0]['assertions']) => {
-      const fact = createAuthorityFact({ logId: genesis.logId, author, authorTimeMs, assertions })
-      expect(await app.session.ingestPeerFacts(AUTHORITY_DOMAIN, [fact])).toMatchObject({ rejected: 0 })
+    const fromPeer = async (app: LogApplicationSession, author: ReturnType<typeof createLogIdentity>, authorTimeMs: number, assertions: Parameters<typeof createAuthorityEntry>[0]['assertions']) => {
+      const fact = createAuthorityEntry({ logId: genesis.logId, author, authorTimeMs, assertions })
+      expect(await give(app.session, AUTHORITY_DOMAIN, [fact])).toMatchObject({ rejected: 0 })
     }
     return { host, store, genesis, owner, admin, carol, group, open, onLog, held, fromPeer }
   }
@@ -1168,7 +1169,7 @@ describe('a key epoch this device starts', () => {
         const value = Reflect.get(target, key, target) as unknown
         if (typeof value !== 'function') return value
         const fn = (value as (...args: unknown[]) => unknown).bind(target)
-        return key === 'submitAuthorityFact' ? async (...args: unknown[]) => { if (slow) { signed(); await late }; return fn(...args) } : fn
+        return key === 'submitAuthorityEntry' ? async (...args: unknown[]) => { if (slow) { signed(); await late }; return fn(...args) } : fn
       },
     }) as unknown as LogServiceApi
     return { host, hold: () => { slow = true }, signed: () => first, arrive: () => arrive() }
@@ -1545,8 +1546,8 @@ describe('enrolling a keyring again', () => {
             return target.storeLockboxes(...args)
           }
         }
-        if (prop === 'submitAuthorityFact') {
-          return async (...args: Parameters<LogService['submitAuthorityFact']>) => { faults.authorityFacts += 1; return target.submitAuthorityFact(...args) }
+        if (prop === 'submitAuthorityEntry') {
+          return async (...args: Parameters<LogService['submitAuthorityEntry']>) => { faults.authorityFacts += 1; return target.submitAuthorityEntry(...args) }
         }
         return typeof value === 'function' ? value.bind(target) : value
       },
@@ -1736,7 +1737,7 @@ describe('members and keys over a log service', () => {
         if (!hideVotes) return answer
         const after = (args[3] as { votesAfter?: string } | undefined)?.votesAfter ?? ''
         if (method === 'pullAfter') return { ...answer, votes: [], nextVotes: after }
-        if (method === 'submitAuthorityFact' && answer.authorityPage) {
+        if (method === 'submitAuthorityEntry' && answer.authorityPage) {
           const cursor = (args[2] as { catchUp?: { votes: string } } | undefined)?.catchUp?.votes ?? ''
           return { ...answer, authorityPage: { ...answer.authorityPage, votes: [], nextVotes: cursor } }
         }
@@ -2282,8 +2283,8 @@ describe('delegation from a Home log', () => {
     const devices = Array.from({ length: 6_000 }, (_, i) => bytesToHex(sha256Sync(utf8(`device ${i}`))))
     await home.publishDelegationView([...roster, ...devices.map(deviceHex => ({ deviceHex, role: 'reader' as const }))])
     const reads = vi.spyOn(host, 'readExportedView')
-    const submit = vi.spyOn(host, 'submitAuthorityFact')
-    const imports = () => submit.mock.calls.filter(([, fact]) => fact.parts.some(part => part.kind === 'assertion' && part.relation === 'import')).length
+    const submit = vi.spyOn(host, 'submitAuthorityEntry')
+    const imports = () => submit.mock.calls.filter(([, one]) => said(one.entry).says.some(s => s.relation === 'import')).length
     expect(await page.importView({ alias: 'home', sourceHost: host, sourceLogId: homeGenesis.logId, viewName: 'delegation' })).toMatchObject({ grants: 11_000 })
     expect(reads.mock.calls.length).toBeGreaterThan(1)
     expect(imports()).toBeGreaterThan(1)
@@ -2516,7 +2517,7 @@ describe('unsent writes of a closed tab', () => {
       if (key !== 'submitEntries') return typeof value === 'function' ? value.bind(target) as unknown : value
       return async (...args: Parameters<LogService['submitEntries']>) => {
         const results = await target.submitEntries(...args)
-        for (const r of results) if (r.ok) sent.push(r.entry.factId)
+        for (const r of results) if (r.ok) sent.push(r.entry.id)
         if (lost) throw new Error('the answer was lost')
         return results
       }

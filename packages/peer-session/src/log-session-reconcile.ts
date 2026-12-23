@@ -1,10 +1,11 @@
 import { NegentropyReconciler, type NegentropyItem, type NegentropyMessage } from '@chronolog/kernel'
 import type { SignedHostRequest } from './datalog-authority.js'
+import type { WholeKey } from './log-keys.js'
 import type { StoredLogEntry } from './log-session-types.js'
 import type { LogSession } from './log-session.js'
 import { PULL_PAGE_ENTRIES } from './log-session-wire-limits.js'
 
-/** Rounds one reconciliation runs at most; a result with `complete: false` is continued by the next. */
+/** Rounds one reconciliation runs at most. */
 const MAX_NEGENTROPY_ROUNDS = 64
 
 export interface LogSessionReconcileAccess {
@@ -15,17 +16,17 @@ export interface LogSessionReconcileAccess {
 }
 
 /** Those of the entries of `domain` with these names that the service has. */
-export async function entriesNamed(session: LogSessionReconcileAccess, domain: string, wanted: readonly string[]): Promise<StoredLogEntry[]> {
-  const out: StoredLogEntry[] = []
+export async function entriesNamed(session: LogSessionReconcileAccess, domain: string, wanted: readonly string[]): Promise<{ readonly entries: StoredLogEntry[]; readonly keys: WholeKey[] }> {
+  const entries: StoredLogEntry[] = [], keys: WholeKey[] = []
   for (let names = wanted; names.length > 0;) {
     const asked = names.slice(0, PULL_PAGE_ENTRIES)
     const given = await session.withHostClock(() => session.host!.entriesNamed(session.logId, domain, asked, { reader: session.readRequest() }))
-    out.push(...given)
+    entries.push(...given.entries); keys.push(...given.keys)
     // What a full answer left out is asked for again. After one with nothing new the rest isn't there
-    const had = new Set(given.map(e => e.factId)), rest = names.filter(name => !had.has(name))
+    const had = new Set(given.entries.flatMap(e => [e.id, e.copy])), rest = names.filter(name => !had.has(name))
     names = rest.length < names.length ? rest : names.slice(asked.length)
   }
-  return out
+  return { entries, keys }
 }
 
 /** The names among `items` that the service lacks in `domain` (`LogService.reconcileUnsequenced`, by date and name). */

@@ -1,10 +1,10 @@
+import { give, given, held, written } from './entries.fixture.js'
 import { readFileSync } from 'node:fs'
 import { resolve } from 'node:path'
 import { describe, expect, it, vi } from 'vitest'
 import { bytesToHex, perfCounters, resetPerfCounters, sha256Sync, utf8 } from '@chronolog/canonical'
 import { generateEpochKey } from './log-session-identity.js'
-import { computeFactId, DomainFoldEngine, signFact, type DomainProgram } from '@chronolog/kernel'
-import { requestIdOf } from './log-session-derivations.js'
+import { DomainFoldEngine, type DomainProgram } from '@chronolog/kernel'
 import { QuickJsSandbox } from '@chronolog/materializer'
 import { ContentAddressedStore, MemoryBytesStore, parseCasRef, putBlobDag, readBlobDag } from '@chronolog/records'
 import { committeePolicy, notaryPolicy, type SettlementPolicy } from './log-anchors.js'
@@ -12,7 +12,7 @@ import { memoryFrameLanePair, PEER_BODY_TIMEOUT_MS, PeerFactLink, reconcilePeerS
 import { buildLogGenesis, createLog, createLogIdentity, groupEpoch, LogService, LogSession } from './log-session.js'
 import type { LogServiceApi } from './log-service-runtime.js'
 import type { DomainLogGenesis, DomainOptions, DomainRecord } from './log-session-types.js'
-import { admitAs, createAuthorityFact, domainFactKey } from './datalog-authority.js'
+import { admitAs, createAuthorityEntry, domainFactKey } from './datalog-authority.js'
 import { anchorBinding } from './domain-records.js'
 import { ANCHOR_QUORUM_PROGRAM_REF } from './finality-anchor-quorum.js'
 import { verifierProgramsSettled } from './finality-runtime.js'
@@ -66,7 +66,7 @@ async function write(s: LogSession, text: string, authorTimeMs?: number, domain 
   return res.factId
 }
 
-const finalTexts = (s: LogSession, domain = 'notes'): unknown[] => s.finalCommands(domain, { limit: 1000 }).map(c => c.parts[0]!.kind === 'command' ? (c.parts[0] as { input: unknown }).input : null)
+const finalTexts = (s: LogSession, domain = 'notes'): unknown[] => s.finalCommands(domain, { limit: 1000 }).map(c => c.parts[0]!.input)
 const liveState = (s: LogSession, domain = 'notes', topic = 'list'): unknown => s.getEngine(domain).getTopicState(topic)
 
 /** Every pair linked once, in order (a gossip round). */
@@ -87,7 +87,7 @@ describe('finality with no service', () => {
     const owner = createLogIdentity()
     const admin = createLogIdentity()
     const writer = createLogIdentity()
-    const { genesis, facts } = buildLogGenesis({
+    const { genesis, entries: facts } = buildLogGenesis({
       creator: owner, creatorAccountId: 'owner', createdAtMs: clock.t, finality: POLICY, domains: [DOMAIN],
       initialAuthority: [
         ...admitAs(admin.publicKeyHex, 'admin'),
@@ -98,7 +98,7 @@ describe('finality with no service', () => {
     const a = open(genesis, owner, clock)
     const b = open(genesis, admin, clock)
     const c = open(genesis, writer, clock)
-    await a.ingestPeerFacts('authority', facts)
+    await give(a, 'authority', facts)
     await gossip(a, b, c)
     expect(b.authority?.can(writer.publicKeyHex, 'write', genesis.logId, Number.MAX_SAFE_INTEGER)).toBe(true)
 
@@ -131,13 +131,13 @@ describe('finality with no service', () => {
     const clock = { t: 50_000 }
     const owner = createLogIdentity()
     const writer = createLogIdentity()
-    const { genesis, facts } = buildLogGenesis({
+    const { genesis, entries: facts } = buildLogGenesis({
       creator: owner, creatorAccountId: 'owner', createdAtMs: clock.t, finality: POLICY, domains: [DOMAIN],
       initialAuthority: admitAs(writer.publicKeyHex, 'writer'),
     })
     const a = open(genesis, owner, clock)
     const w = open(genesis, writer, clock)
-    await a.ingestPeerFacts('authority', facts)
+    await give(a, 'authority', facts)
     await gossip(a, w)
     clock.t += 10
     const early = await write(a, 'early')
@@ -152,7 +152,7 @@ describe('finality with no service', () => {
     await settle(clock, 10, a, w)
     // Two devices that decided that time hand each other nothing dated in it
     expect(a.factStatus('notes', late)).toBe('unknown')
-    await a.ingestPeerFacts('notes', (await w.peerFacts('notes', [late])).facts)
+    await give(a, 'notes', (await given(w, 'notes', [late])))
     for (const s of [a, w]) {
       expect(s.factStatus('notes', late)).toBe('refused')
       expect(s.refusalOf(late)?.code).toBe('late')
@@ -173,13 +173,13 @@ describe('finality with no service', () => {
     const clock = { t: 55_000 }
     const owner = createLogIdentity()
     const writer = createLogIdentity()
-    const { genesis, facts } = buildLogGenesis({
+    const { genesis, entries: facts } = buildLogGenesis({
       creator: owner, creatorAccountId: 'owner', createdAtMs: clock.t, finality: POLICY, domains: [DOMAIN],
       initialAuthority: admitAs(writer.publicKeyHex, 'writer'),
     })
     const a = open(genesis, owner, clock)
     const w = open(genesis, writer, clock)
-    await a.ingestPeerFacts('authority', facts)
+    await give(a, 'authority', facts)
     await gossip(a, w)
     const agrees = (s: LogSession, ids: readonly string[]) => {
       const e = s.readEvidence('notes'), f = s.finality('notes')
@@ -211,7 +211,7 @@ describe('finality with no service', () => {
     const stop = a.onChange(domains => { announced.push(...domains) })
     const root = a.computeStateRoot()
     const late = await write(w, 'backdated', cut - 5)
-    await a.ingestPeerFacts('notes', (await w.peerFacts('notes', [late])).facts)
+    await give(a, 'notes', (await given(w, 'notes', [late])))
     stop()
     expect(a.factStatus('notes', late)).toBe('refused')
     expect(a.computeStateRoot()).toBe(root)
@@ -227,9 +227,9 @@ describe('finality with no service', () => {
   it('a signer never closes a window over its own write still being written: the write is listed, never refused as late', async () => {
     const clock = { t: 70_000 }
     const owner = createLogIdentity()
-    const { genesis, facts } = buildLogGenesis({ creator: owner, creatorAccountId: 'owner', createdAtMs: clock.t, finality: POLICY, domains: [DOMAIN] })
+    const { genesis, entries: facts } = buildLogGenesis({ creator: owner, creatorAccountId: 'owner', createdAtMs: clock.t, finality: POLICY, domains: [DOMAIN] })
     const a = open(genesis, owner, clock)
-    await a.ingestPeerFacts('authority', facts)
+    await give(a, 'authority', facts)
     clock.t += 10
     await write(a, 'before')
     // The write takes its time now, then waits (signing, the domain's lock: a loaded device can
@@ -250,10 +250,10 @@ describe('finality with no service', () => {
     const clock = { t: 90_000 }
     const owner = createLogIdentity()
     const writer = createLogIdentity()
-    const { genesis, facts } = buildLogGenesis({ creator: owner, creatorAccountId: 'owner', createdAtMs: clock.t, finality: POLICY, domains: [DOMAIN], initialAuthority: admitAs(writer.publicKeyHex, 'writer') })
+    const { genesis, entries: facts } = buildLogGenesis({ creator: owner, creatorAccountId: 'owner', createdAtMs: clock.t, finality: POLICY, domains: [DOMAIN], initialAuthority: admitAs(writer.publicKeyHex, 'writer') })
     const a = open(genesis, owner, clock)
     const w = open(genesis, writer, clock)
-    await a.ingestPeerFacts('authority', facts)
+    await give(a, 'authority', facts)
     await gossip(a, w)
     clock.t += 10
     resetPerfCounters()
@@ -269,7 +269,7 @@ describe('finality with no service', () => {
     const again = w.revisedWrite(away)!
     expect(again).toBeDefined()
     expect(w.requeuePending(away)).toBe(false)
-    expect(w.knownFact('notes', again)?.commandId).toBe(requestIdOf(w.knownFact('notes', away)!))
+    expect(w.knownFact('notes', again)?.request!.id).toBe(w.knownFact('notes', away)!.request!.id)
     expect(await w.requeueQuotaWrites()).toBe(0)
     await gossip(a, w)
     await settle(clock, 10, a, w)
@@ -293,22 +293,22 @@ describe('finality with no service', () => {
   it.each(['taken', 'refused'])('a late write whose withdrawal is open waits for the signers: the withdrawal is %s', async outcome => {
     const clock = { t: 90_000 }
     const owner = createLogIdentity(), writer = createLogIdentity()
-    const { genesis, facts } = buildLogGenesis({ creator: owner, creatorAccountId: 'owner', createdAtMs: clock.t, finality: POLICY, domains: [DOMAIN], initialAuthority: admitAs(writer.publicKeyHex, 'writer') })
+    const { genesis, entries: facts } = buildLogGenesis({ creator: owner, creatorAccountId: 'owner', createdAtMs: clock.t, finality: POLICY, domains: [DOMAIN], initialAuthority: admitAs(writer.publicKeyHex, 'writer') })
     const a = open(genesis, owner, clock), w = open(genesis, writer, clock)
-    await a.ingestPeerFacts('authority', facts)
+    await give(a, 'authority', facts)
     await gossip(a, w)
     clock.t += 10
     const away = await write(w, 'while away')
     for (let i = 0; i < 2; i++) await settle(clock, SLACK + 10, a)
     // The writer hears of the withdrawal before the signer does
     clock.t += 10
-    const withdraw = createAuthorityFact({ logId: genesis.logId, author: owner, authorTimeMs: clock.t, assertions: [{ relation: 'withdraw', domain: 'notes', factIds: [away] }] })
+    const withdraw = createAuthorityEntry({ logId: genesis.logId, author: owner, authorTimeMs: clock.t, assertions: [{ relation: 'withdraw', domain: 'notes', factIds: [away] }] })
     const pass = async () => { for (const domain of ['authority', 'notes']) await giveVotes(a, w, [domain]) }
-    await w.ingestPeerFacts('authority', [withdraw])
+    await give(w, 'authority', [withdraw])
     await pass()
     expect(w.refusalOf(away)?.code).toBe('late')
     expect([await w.requeueQuotaWrites(), w.requeuePending(away)]).toEqual([0, true])
-    if (outcome === 'taken') await a.ingestPeerFacts('authority', [withdraw])
+    if (outcome === 'taken') await give(a, 'authority', [withdraw])
     // Something of its own to sign for, so its cut goes on
     await write(a, 'after')
     for (let i = 0; i < 2; i++) await settle(clock, SLACK + 10, a)
@@ -324,11 +324,11 @@ describe('finality with no service', () => {
     const clock = { t: 60_000 }
     const owner = createLogIdentity()
     const reader = createLogIdentity()
-    const { genesis, facts } = buildLogGenesis({ creator: owner, creatorAccountId: 'owner', createdAtMs: clock.t, finality: POLICY, domains: [DOMAIN], initialAuthority: admitAs(reader.publicKeyHex, 'reader') })
+    const { genesis, entries: facts } = buildLogGenesis({ creator: owner, creatorAccountId: 'owner', createdAtMs: clock.t, finality: POLICY, domains: [DOMAIN], initialAuthority: admitAs(reader.publicKeyHex, 'reader') })
     const store = new MemoryBytesStore()
     const a = open(genesis, owner, clock)
     const r = open(genesis, reader, clock, { store })
-    await a.ingestPeerFacts('authority', facts)
+    await give(a, 'authority', facts)
     clock.t += 10
     const x = await write(a, 'x')
     await write(a, 'y')
@@ -346,9 +346,9 @@ describe('finality with no service', () => {
   it('a withdrawal that comes after a fold broke off leaves the final state too', async () => {
     const clock = { t: 60_000 }
     const owner = createLogIdentity()
-    const { genesis, facts } = buildLogGenesis({ creator: owner, creatorAccountId: 'owner', createdAtMs: clock.t, finality: POLICY, domains: [DOMAIN] })
+    const { genesis, entries: facts } = buildLogGenesis({ creator: owner, creatorAccountId: 'owner', createdAtMs: clock.t, finality: POLICY, domains: [DOMAIN] })
     const a = open(genesis, owner, clock)
-    await a.ingestPeerFacts('authority', facts)
+    await give(a, 'authority', facts)
     clock.t += 10
     const x = await write(a, 'x')
     await write(a, 'y')
@@ -368,13 +368,13 @@ describe('finality with no service', () => {
     const clock = { t: 60_000 }
     const owner = createLogIdentity()
     const writer = createLogIdentity()
-    const { genesis, facts } = buildLogGenesis({
+    const { genesis, entries: facts } = buildLogGenesis({
       creator: owner, creatorAccountId: 'owner', createdAtMs: clock.t, finality: POLICY, domains: [DOMAIN],
       initialAuthority: admitAs(writer.publicKeyHex, 'writer'),
     })
     const a = open(genesis, owner, clock)
     const w = open(genesis, writer, clock)
-    await a.ingestPeerFacts('authority', facts)
+    await give(a, 'authority', facts)
     await gossip(a, w)
     // The only signer is away for longer than the window
     clock.t += 10
@@ -386,7 +386,7 @@ describe('finality with no service', () => {
     for (const s of [a, w]) expect(s.factStatus('notes', meanwhile)).toBe('final')
     // Dated as long ago, but reaching the signer after it signed past that time: vetoed
     const behind = await write(w, 'behind', clock.t - SLACK * 3)
-    await a.ingestPeerFacts('notes', (await w.peerFacts('notes', [behind])).facts)
+    await give(a, 'notes', (await given(w, 'notes', [behind])))
     await gossip(a, w)
     await settle(clock, 10, a, w)
     for (const s of [a, w]) expect(s.refusalOf(behind)?.code).toBe('late')
@@ -400,14 +400,14 @@ describe('finality with no service', () => {
     const group = bytesToHex(sha256Sync(utf8('test:group')))
     const key1 = generateEpochKey()
     const secret: DomainOptions = { domain: 'secret', privacy: { content: { group } }, isDefaultDomain: false, topics: ['secret'] }
-    const { genesis, facts } = buildLogGenesis({
+    const { genesis, entries: facts } = buildLogGenesis({
       creator: owner, creatorAccountId: 'owner', createdAtMs: clock.t, finality: POLICY, domains: [DOMAIN, secret],
       initialAuthority: admitAs(member.publicKeyHex, 'writer'),
       initialGroups: [groupEpoch(group, key1)],
     })
     const a = open(genesis, owner, clock)
     const m = open(genesis, member, clock)
-    await a.ingestPeerFacts('authority', facts)
+    await give(a, 'authority', facts)
     for (const s of [a, m]) s.setGroupKey(group, 1, key1)
     await gossip(a, m)
     clock.t += 10
@@ -436,14 +436,14 @@ describe('finality with no service', () => {
     const clock = { t: 130_000 }
     const owner = createLogIdentity()
     const k = [createLogIdentity(), createLogIdentity(), createLogIdentity()]
-    const { genesis, facts } = buildLogGenesis({
+    const { genesis, entries: facts } = buildLogGenesis({
       creator: owner, creatorAccountId: 'owner', createdAtMs: clock.t, finality: POLICY,
       domains: [{ ...DOMAIN, finality: committeePolicy(k.map(x => x.publicKeyHex), 2, { slackMs: SLACK, intervalMs: 0 }) }],
     })
     const a = open(genesis, owner, clock)
     const s1 = open(genesis, k[0]!, clock)
     const s2 = open(genesis, k[1]!, clock)
-    await a.ingestPeerFacts('authority', facts)
+    await give(a, 'authority', facts)
     await gossip(a, s1, s2)
     clock.t += 10
     const id = await write(a, 'c')
@@ -479,10 +479,10 @@ describe('finality with no service', () => {
     const clock = { t: 150_000 }
     const owner = createLogIdentity()
     const notary = createLogIdentity()
-    const { genesis, facts } = buildLogGenesis({ creator: owner, creatorAccountId: 'owner', createdAtMs: clock.t, domains: [DOMAIN], finality: POLICY })
+    const { genesis, entries: facts } = buildLogGenesis({ creator: owner, creatorAccountId: 'owner', createdAtMs: clock.t, domains: [DOMAIN], finality: POLICY })
     const a = open(genesis, owner, clock)
     const n = open(genesis, notary, clock)
-    await a.ingestPeerFacts('authority', facts)
+    await give(a, 'authority', facts)
     clock.t += 10
     const before = await write(a, 'before')
     await settle(clock, SLACK + 10, a)
@@ -524,9 +524,9 @@ describe('finality verifiers named through the registry', () => {
   it('a binding to another build of the verifier, inline in its registry entry, decides from its segment on; one whose body is not to be had decides nothing and holds no write', async () => {
     const clock = { t: 150_000 }
     const owner = createLogIdentity()
-    const { genesis, facts } = buildLogGenesis({ creator: owner, creatorAccountId: 'owner', createdAtMs: clock.t, domains: [DOMAIN, { domain: 'other', topics: ['secret'] }], finality: POLICY })
+    const { genesis, entries: facts } = buildLogGenesis({ creator: owner, creatorAccountId: 'owner', createdAtMs: clock.t, domains: [DOMAIN, { domain: 'other', topics: ['secret'] }], finality: POLICY })
     const a = open(genesis, owner, clock)
-    await a.ingestPeerFacts('authority', facts)
+    await give(a, 'authority', facts)
     const wasm = new Uint8Array(readFileSync(resolve(import.meta.dirname, '../wasm/finality-anchor-quorum.wasm')))
     const variant = withCustomSection(wasm, 'build', 'variant 2')
     const ref = programRef(variant)
@@ -571,10 +571,10 @@ describe('finality program bodies from peers', () => {
   it('a body only a linked peer holds is fetched from it, checked, kept and served on, while a silent peer is not waited for; one nobody holds is unavailable at once and holds no write', async () => {
     const clock = { t: 150_000 }
     const owner = createLogIdentity()
-    const { genesis, facts } = buildLogGenesis({ creator: owner, creatorAccountId: 'owner', createdAtMs: clock.t, domains: [DOMAIN, { domain: 'other', topics: ['secret'] }], finality: POLICY })
+    const { genesis, entries: facts } = buildLogGenesis({ creator: owner, creatorAccountId: 'owner', createdAtMs: clock.t, domains: [DOMAIN, { domain: 'other', topics: ['secret'] }], finality: POLICY })
     const modules = () => ({ cas: new ContentAddressedStore({ store: new MemoryBytesStore() }), sandbox: new QuickJsSandbox() })
     const o = open(genesis, owner, clock)
-    await o.ingestPeerFacts('authority', facts)
+    await give(o, 'authority', facts)
     const wasm = new Uint8Array(readFileSync(resolve(import.meta.dirname, '../wasm/finality-anchor-quorum.wasm')))
     // A build of its own, so no other test in this process has compiled it already
     const variant = withCustomSection(wasm, 'build', 'held by one peer only')
@@ -593,7 +593,7 @@ describe('finality program bodies from peers', () => {
     await putBlobDag(peerModules.cas, variant, 'public')
     const peer = new LogSession({ ...options(genesis, createLogIdentity(), clock), modules: peerModules })
     const authority = o.peerItems('authority').map(i => i.id)
-    await peer.ingestPeerFacts('authority', (await o.peerFacts('authority', authority)).facts)
+    await give(peer, 'authority', (await given(o, 'authority', authority)))
     clock.t += 10
     expect(await o.submitAuthority([
       { relation: 'domain_finality', domain: 'notes', verifier: { verifier: 'aq-peer', policy: POLICY } },
@@ -605,7 +605,7 @@ describe('finality program bodies from peers', () => {
 
     const bModules = modules()
     const b = new LogSession({ ...options(genesis, createLogIdentity(), clock), modules: bModules })
-    await b.ingestPeerFacts('authority', facts)
+    await give(b, 'authority', facts)
     // A source silent about the peer's body, which gives up after a link's body timeout: asked at the same time as the peer, it holds nothing up
     let silentAsked = 0
     b.attachBodyPeer({
@@ -659,7 +659,7 @@ describe('the cut and equivocating signers', () => {
     const clock = { t: 150_000 }
     const owner = createLogIdentity()
     const k = [createLogIdentity(), createLogIdentity(), createLogIdentity()]
-    const { genesis, facts } = buildLogGenesis({
+    const { genesis, entries: facts } = buildLogGenesis({
       creator: owner, creatorAccountId: 'owner', createdAtMs: clock.t, domains: [DOMAIN],
       finality: committeePolicy(k.map(x => x.publicKeyHex), 2, { slackMs: SLACK, intervalMs: 0 }),
     })
@@ -667,7 +667,7 @@ describe('the cut and equivocating signers', () => {
     const a = open(genesis, owner, clock, { store })
     const s1 = open(genesis, k[0]!, clock)
     const s2 = open(genesis, k[1]!, clock)
-    await a.ingestPeerFacts('authority', facts)
+    await give(a, 'authority', facts)
     await gossip(a, s1, s2)
     clock.t += 10
     await write(a, 'x')
@@ -696,13 +696,13 @@ describe('the cut and equivocating signers', () => {
     const owner = createLogIdentity()
     const k = [createLogIdentity(), createLogIdentity(), createLogIdentity()]
     // k0 weighs 3, k1 and k2 1 each: W = 5, q = 3, no equivocators, so refusing and sealing take 3
-    const { genesis, facts } = buildLogGenesis({
+    const { genesis, entries: facts } = buildLogGenesis({
       creator: owner, creatorAccountId: 'owner', createdAtMs: clock.t, domains: [DOMAIN],
       finality: committeePolicy([{ key: k[0]!.publicKeyHex, weight: 3 }, k[1]!.publicKeyHex, k[2]!.publicKeyHex], 3, { slackMs: SLACK, intervalMs: 0, equivocators: 0 }),
     })
     const a = open(genesis, owner, clock)
     const [s0, s1, s2] = k.map(x => open(genesis, x, clock)) as [LogSession, LogSession, LogSession]
-    await a.ingestPeerFacts('authority', facts)
+    await give(a, 'authority', facts)
     await gossip(a, s0, s1, s2)
     clock.t += 10
     // Only the heavy member hears of it: it lists it in its window, then closes the window
@@ -732,14 +732,14 @@ describe('the cut and equivocating signers', () => {
     const clock = { t: 170_000 }
     const owner = createLogIdentity()
     const k = [createLogIdentity(), createLogIdentity(), createLogIdentity(), createLogIdentity()]
-    const { genesis, facts } = buildLogGenesis({
+    const { genesis, entries: facts } = buildLogGenesis({
       creator: owner, creatorAccountId: 'owner', createdAtMs: clock.t, domains: [DOMAIN],
       // A committee of four tolerates floor(3 / 3) = 1 equivocator unless it says otherwise
       finality: committeePolicy(k.map(x => x.publicKeyHex), 'majority', { slackMs: SLACK, intervalMs: 0 }),
     })
     const a = open(genesis, owner, clock)
     const [s1, s2, s3, s4] = k.map(x => open(genesis, x, clock))
-    await a.ingestPeerFacts('authority', facts)
+    await give(a, 'authority', facts)
     await gossip(a, s1!, s2!, s3!, s4!)
     clock.t += 10
     const id = await write(a, 'p')
@@ -766,7 +766,7 @@ describe('the cut and equivocating signers', () => {
     await gossip(a, s1!, s2!, s3!, s4!)
     for (let i = 0; i < 2; i++) await settle(clock, SLACK + 10, a, s1!, s2!, s3!, s4!)
     const without = open(genesis, createLogIdentity(), clock)
-    await without.ingestPeerFacts('authority', [...a.authority!.facts().values()])
+    await give(without, 'authority', a.heldEntries('authority')!)
     for (const domain of ['authority', 'notes']) await giveVotes(a, without, [domain])
     expect(without.knownFact('notes', id)).toBeUndefined()
     expect([liveState(a), liveState(without)]).toEqual([[], []])
@@ -778,16 +778,16 @@ describe('the cut and equivocating signers', () => {
     const clock = { t: 170_000 }
     const owner = createLogIdentity()
     const k = [createLogIdentity(), createLogIdentity(), createLogIdentity(), createLogIdentity()]
-    const { genesis, facts } = buildLogGenesis({
+    const { genesis, entries: facts } = buildLogGenesis({
       creator: owner, creatorAccountId: 'owner', createdAtMs: clock.t, domains: [DOMAIN],
       finality: committeePolicy(k.map(x => x.publicKeyHex), 'majority', { slackMs: SLACK, intervalMs: 0 }),
     })
     const a = open(genesis, owner, clock)
     const honest = k.slice(0, 3).map(x => open(genesis, x, clock))
-    await a.ingestPeerFacts('authority', facts)
+    await give(a, 'authority', facts)
     await gossip(a, ...honest)
     clock.t += 100
-    const id = await write(a, 'x'), t = a.knownFact('notes', id)!.authorTime!
+    const id = await write(a, 'x'), t = a.knownFact('notes', id)!.head.at!
     // The fourth member's own chain: it lists the fact at another time, then only closes
     let last: string | null = null
     const lies = async (list: readonly (readonly [string, number])[] = []) => {
@@ -799,7 +799,7 @@ describe('the cut and equivocating signers', () => {
     const heard = honest.slice(0, listers), deaf = honest.slice(listers)
     clock.t += 1
     const y = await write(a, 'y')
-    for (const s of deaf) await s.ingestPeerFacts('notes', [a.knownFact('notes', y)!])
+    for (const s of deaf) await give(s, 'notes', [held(a, 'notes', y)!])
     await gossip(a, ...heard)
     await settle(clock, 0, ...heard)
     await lies([[id, lie === 'too early' ? t - 50 : lie === 'too late' ? t + SLACK / 2 : t + 20 * SLACK]])
@@ -814,8 +814,8 @@ describe('the cut and equivocating signers', () => {
       await settle(clock, SLACK + 10, ...all)
       await lies()
       const without = open(genesis, createLogIdentity(), clock)
-      await without.ingestPeerFacts('authority', [...a.authority!.facts().values()])
-      await without.ingestPeerFacts('notes', [a.knownFact('notes', y)!])
+      await give(without, 'authority', a.heldEntries('authority')!)
+      await give(without, 'notes', [held(a, 'notes', y)!])
       for (const domain of ['authority', 'notes']) await giveVotes(a, without, [domain])
       expect(without.knownFact('notes', id)).toBeUndefined()
       // From the round on in which the withdrawal is final
@@ -836,23 +836,22 @@ describe('facts dated before the genesis', () => {
     const clock = { t: 190_000 }
     const owner = createLogIdentity()
     const writer = createLogIdentity()
-    const { genesis, facts } = buildLogGenesis({
+    const { genesis, entries: facts } = buildLogGenesis({
       creator: owner, creatorAccountId: 'owner', createdAtMs: clock.t, finality: POLICY, domains: [DOMAIN],
       initialAuthority: admitAs(writer.publicKeyHex, 'writer'),
     })
     const store = new MemoryBytesStore()
     const a = open(genesis, owner, clock, { store })
     const w = open(genesis, writer, clock)
-    await a.ingestPeerFacts('authority', facts)
+    await give(a, 'authority', facts)
     await gossip(a, w)
     clock.t += 10
     const ok = await write(w, 'ok')
     // The writer's own session will not author one; a peer with a skewed clock (or a forger) signs it directly
-    const early = signFact({ v: 1, author: writer.publicKey, authorTime: genesis.createdAtMs - 5_000, target: { kind: 'log', logId: genesis.logId }, label: 'public',
-      parts: [{ kind: 'command', topic: 'list', command: 'add', input: 'early' }], nonce: new Uint8Array(12) }, writer.signingSeed)
-    const earlyId = computeFactId(early)
+    const early = written(writer, { logId: genesis.logId, domain: 'notes', at: genesis.createdAtMs - 5_000, commands: [{ topic: 'list', command: 'add', input: 'early' }] })
+    const earlyId = early.said.id
     await expect(write(w, 'refused here', genesis.createdAtMs - 1)).rejects.toThrow(/AUTHOR_TIME_BEFORE_GENESIS/u)
-    await a.ingestPeerFacts('notes', [early])
+    await give(a, 'notes', [early])
     await gossip(a, w)
     // Decided with no signer's vote: refused, out of the live fold, on both replicas
     for (const s of [a, w]) {
@@ -861,10 +860,10 @@ describe('facts dated before the genesis', () => {
       expect(liveState(s)).toEqual(['ok'])
     }
     // An authority fact dated before the genesis likewise
-    const auth = createAuthorityFact({ logId: genesis.logId, author: owner, authorTimeMs: genesis.createdAtMs - 1, assertions: admitAs(createLogIdentity().publicKeyHex, 'reader') })
-    await a.ingestPeerFacts('authority', [auth])
-    expect(a.factStatus('authority', computeFactId(auth))).toBe('refused')
-    expect(a.refusalOf(computeFactId(auth))?.code).toBe('before_genesis')
+    const auth = createAuthorityEntry({ logId: genesis.logId, author: owner, authorTimeMs: genesis.createdAtMs - 1, assertions: admitAs(createLogIdentity().publicKeyHex, 'reader') })
+    await give(a, 'authority', [auth])
+    expect(a.factStatus('authority', auth.said.id)).toBe('refused')
+    expect(a.refusalOf(auth.said.id)?.code).toBe('before_genesis')
     // The cut passes it: the later write becomes final
     await settle(clock, 0, a, w)
     await settle(clock, SLACK + 10, a, w)
@@ -880,7 +879,7 @@ describe('facts dated before the genesis', () => {
     const again = await LogSession.open(options(genesis, owner, clock, { store }))
     expect(again.factStatus('notes', earlyId)).toBe('refused')
     expect(again.refusalOf(earlyId)?.code).toBe('before_genesis')
-    expect(again.factStatus('authority', computeFactId(auth))).toBe('refused')
+    expect(again.factStatus('authority', auth.said.id)).toBe('refused')
     expect(finalTexts(again)).toEqual(['ok'])
     expect(liveState(again)).toEqual(['ok'])
     expect(again.finality('notes').finalThroughMs).toBe(cut)
@@ -892,14 +891,13 @@ describe('facts dated before the genesis', () => {
     const service = new LogService({ identity: notary, store: new MemoryBytesStore(), now: () => clock.t, autoVote: false })
     const owner = createLogIdentity()
     const genesis = await createLog(service, { creator: owner, creatorAccountId: 'owner', createdAtMs: clock.t, domains: [DOMAIN], finality: notaryPolicy(notary.publicKeyHex, { slackMs: SLACK, intervalMs: 0 }) })
-    const fact = (authorTime: number) => signFact({ v: 1, author: owner.publicKey, authorTime, target: { kind: 'log', logId: genesis.logId }, label: 'public',
-      parts: [{ kind: 'command', topic: 'list', command: 'add', input: authorTime }] }, owner.signingSeed)
-    const before = await service.submitEntry(genesis.logId, { domain: 'notes', publicFact: fact(genesis.createdAtMs - 1) })
+    const fact = (authorTime: number) => written(owner, { logId: genesis.logId, domain: 'notes', at: authorTime, commands: [{ topic: 'list', command: 'add', input: authorTime }] })
+    const before = await service.submitEntry(genesis.logId, { domain: 'notes', ...fact(genesis.createdAtMs - 1) })
     expect(before).toMatchObject({ ok: false, code: 'BEFORE_GENESIS' })
-    expect(await service.submitEntry(genesis.logId, { domain: 'notes', publicFact: fact(genesis.createdAtMs) })).toMatchObject({ ok: true })
-    const auth = (t: number) => createAuthorityFact({ logId: genesis.logId, author: owner, authorTimeMs: t, assertions: admitAs(createLogIdentity().publicKeyHex, 'reader') })
-    expect(await service.submitAuthorityFact(genesis.logId, auth(genesis.createdAtMs - 1))).toMatchObject({ ok: false, code: 'BEFORE_GENESIS' })
-    expect(await service.submitAuthorityFact(genesis.logId, auth(genesis.createdAtMs + 1))).toMatchObject({ ok: true })
+    expect(await service.submitEntry(genesis.logId, { domain: 'notes', ...fact(genesis.createdAtMs) })).toMatchObject({ ok: true })
+    const auth = (t: number) => createAuthorityEntry({ logId: genesis.logId, author: owner, authorTimeMs: t, assertions: admitAs(createLogIdentity().publicKeyHex, 'reader') })
+    expect(await service.submitAuthorityEntry(genesis.logId, auth(genesis.createdAtMs - 1))).toMatchObject({ ok: false, code: 'BEFORE_GENESIS' })
+    expect(await service.submitAuthorityEntry(genesis.logId, auth(genesis.createdAtMs + 1))).toMatchObject({ ok: true })
   }, 120_000)
 })
 
@@ -920,9 +918,9 @@ describe('finality with an untrusted service', () => {
           return async (...args: Parameters<LogServiceApi['pullAfter']>) => {
             const res = await target.pullAfter(...args)
             pass++
-            const forged = await signedVote(stranger, { logId: genesis.logId, domain: args[1], at: clock.t, list: res.entries.filter(e => e.authorTime <= clock.t).map(e => [e.factId, e.authorTime] as const), closed: clock.t - SLACK })
-            const row = { domain: votesDomain(args[1]), label: 'public' as const, factId: forged.id, authorTime: clock.t, entry: forged.entry }
-            return { ...res, entries: [...res.entries].reverse(), votes: [...(pass === 1 ? res.votes.filter((_, i) => i % 2 === 1) : res.votes), row] }
+            const forged = await signedVote(stranger, { logId: genesis.logId, domain: args[1], at: clock.t, list: res.entries.filter(e => e.at <= clock.t).map(e => [e.id, e.at] as const), closed: clock.t - SLACK })
+            const row = { domain: votesDomain(args[1]), label: 'public' as const, id: forged.id, copy: forged.id, at: clock.t, entry: forged.entry }
+            return { ...res, entries: [...res.entries].reverse(), votes: [...(pass === 1 ? res.votes.filter((_, i) => i % 2 === 1) : res.votes), row], keys: [...res.keys, ...forged.keys] }
           }
         }
         return Reflect.get(target, prop, receiver) as unknown
@@ -1033,8 +1031,8 @@ describe('finality a service votes for', () => {
         if (typeof value !== 'function') return value
         const call = async (...args: unknown[]): Promise<unknown> => {
           const answer = await (value as (...a: unknown[]) => unknown).apply(target, args)
-          const entries = (answer as { entries?: readonly { factId: string }[] } | null)?.entries
-          return key === 'pullAfter' && entries !== undefined ? { ...answer as object, entries: entries.filter(e => e.factId !== lost) } : answer
+          const entries = (answer as { entries?: readonly { id: string }[] } | null)?.entries
+          return key === 'pullAfter' && entries !== undefined ? { ...answer as object, entries: entries.filter(e => e.id !== lost) } : answer
         }
         return call
       } })
@@ -1101,7 +1099,7 @@ describe('finality a service votes for', () => {
     await session.syncWithHost()
     expect(finalTexts(session)).toHaveLength(12)
     for (const domain of ['authority', 'notes']) {
-      const at = (await service.pullAfter(genesis.logId, domain, '', { votesAfter: '' })).votes.map(v => v.authorTime)
+      const at = (await service.pullAfter(genesis.logId, domain, '', { votesAfter: '' })).votes.map(v => v.at)
       expect(at.every((t, i) => i === 0 || t - at[i - 1]! >= intervalMs), `${domain} ${at.join()}`).toBe(true)
       // The last closes over the last write, and none follows it
       expect(at.at(-1)! - (10_000 + 12 * 1_250)).toBeLessThanOrEqual(slackMs + intervalMs)

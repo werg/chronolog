@@ -21,17 +21,18 @@
  * - it authored a command on the topic in the last `RECENT_USE_MS` (the sessions those commands
  *   name select whose machine images), or its user acts on the topic (`session.demand`), or
  * - its derive policy runs every machine step (`execute`; attesting under `trust` does not) and the
- *   boot answer's tail (facts after the checkpoints, public domains) holds a command on the topic
+ *   boot answer's tail (entries after the checkpoints, public domains) holds a command on the topic
  *   it has not folded yet.
  * A topic that is merely bound, or that others ran (a claim from someone else), fetches nothing.
  */
 import { isTemplate, templateOf } from '@chronolog/canonical'
-import { importedFactOf } from '@chronolog/kernel'
+import { decodeAnyEntry, readEntry } from '@chronolog/kernel'
 import type { BytesStore, ContentAddressedStore } from '@chronolog/records'
 import type { BuiltinRuntime, BuiltinContentFetcher, ProvidedBuiltin } from '@chronolog/materializer/builtin-runtime'
 import type { DerivePolicy } from '@chronolog/materializer/derivation-table'
 import type { BindRegister } from './datalog-authority.js'
 import type { BootResponse, LogSession } from './log-session.js'
+import { commandTopics } from './log-session-derivations.js'
 import { bindingDerivations, DEFAULT_PROGRAM_BUILTINS } from './log-programs.js'
 import { moduleBuiltins } from '@chronolog/materializer/builtin-need'
 
@@ -117,8 +118,8 @@ export class LogBuiltinHints {
     }
     for (const entries of Object.values(response.deltaEntries)) {
       for (const entry of entries) {
-        const fact = entry.publicFact === undefined ? undefined : importedFactOf(entry.publicFact) ?? entry.publicFact
-        for (const part of fact?.parts ?? []) if (part.kind === 'command') this.#tailTopics.add(part.topic)
+        const open = entry.entry === undefined ? null : decodeAnyEntry(entry.entry)
+        if (open !== null && !('sealing' in open)) for (const topic of commandTopics(readEntry(open))) this.#tailTopics.add(topic)
       }
     }
   }

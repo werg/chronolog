@@ -64,7 +64,7 @@ it('is built from its sources', () => {
 describe('a program', () => {
   it('says what it is', () => {
     expect(program.about).toEqual({
-      interfaces: ['fixture/read/1', 'fixture/rows/1'], guard: 2_000,
+      interfaces: ['fixture/read/1', 'fixture/rows/1'], guard: 2_000, approves: false,
       adopts: [{ module: '11'.repeat(32), how: 'same' }, { module: '22'.repeat(32), how: 'converts' }],
     })
   })

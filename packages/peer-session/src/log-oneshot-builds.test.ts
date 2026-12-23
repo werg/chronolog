@@ -7,10 +7,10 @@
 // signers claimed alike, as for every derivation it trusts them with.) A build the program's
 // package pins (`tool.builds`) is vouched for by the pin: an executing device takes it, fetching it
 // only then; one that verifies builds it again and reports a pin that is not the build.
+import { written } from './entries.fixture.js'
 import { readFileSync } from 'node:fs'
 import { perfCounters, resetPerfCounters } from '@chronolog/canonical'
-import { signFact } from '@chronolog/kernel'
-import { buildClaimPart } from '@chronolog/derivations'
+import { claimNote } from '@chronolog/derivations'
 import {
   clearCompiledWasiProcV3Modules, clearPureWasiProcV3Memo, instrumentWasmModule, lowerWasmExceptions, putWasiProcV3Descriptor,
   QuickJsSandbox, WASI_PROC_V3_BUILD_FORMAT, WASI_PROC_V3_DESCRIPTOR_FORMAT, WASI_PROC_V3_EXCEPTIONS_V1, WASI_PROC_V3_PROFILE, wasiProcV3BuildKey,
@@ -94,12 +94,8 @@ async function page(context: TestContext, pin?: Uint8Array) {
   const claim = async (identity: ReturnType<typeof createLogIdentity>, bytes: Uint8Array) => {
     const ref = casRef((await putBlobDag(a.cas, bytes, 'public')).hash)
     await a.session.publishContent([ref.slice('cas:sha256-'.length)])
-    const fact = signFact({
-      v: 1, author: identity.publicKey, authorTime: Date.now(), target: { kind: 'log', logId }, label: 'public',
-      parts: [buildClaimPart({ kind: 'execution', derivationHash: KEY, outputRoot: ref, runtime: WASI_PROC_V3_BUILD_FORMAT })],
-      nonce: globalThis.crypto.getRandomValues(new Uint8Array(12)),
-    }, identity.signingSeed)
-    expect(await host.submitEntry(logId, { domain: 'd', publicFact: fact })).toMatchObject({ ok: true })
+    const fact = written(identity, { logId, domain: 'd', at: Date.now(), notes: [claimNote({ kind: 'execution', derivationHash: KEY, outputRoot: ref, runtime: WASI_PROC_V3_BUILD_FORMAT })] })
+    expect(await host.submitEntry(logId, { domain: 'd', ...fact })).toMatchObject({ ok: true })
     return ref
   }
   return { owner, a, device, writer, run, claim, pinned }
@@ -130,12 +126,12 @@ describe('one-shot program builds', () => {
     expect(await run(b.session, 'ab')).toEqual({ out, taken: 0 })
     expect(await b.kept()).toEqual([KEY])
     // C trusts Mallory alone, but verifies builds: it builds, keeps its own, and reports Mallory's claim
-    const c = await device(await writer(), { policy: { mode: 'trust', trustedSigners: new Set([mallory.publicKeyHex]), threshold: 1 }, verify: 'always' })
+    const c = await device(await writer(), { policy: { mode: 'trust', trustedSigners: new Set([mallory.id]), threshold: 1 }, verify: 'always' })
     expect(await run(c.session, 'ab')).toEqual({ out, taken: 0 })
     expect(await c.kept()).toEqual([KEY])
     const right = casRef((await putBlobDag(new ContentAddressedStore({ store: new MemoryBytesStore() }), meter(lowerWasmExceptions(program), MEMORY), 'public')).hash)
     expect(c.session.derivationEvidence).toEqual([{
-      kind: 'overturn', domain: 'd', topic: 'proc', drvHash: KEY, claimedOutputRoot: wrong, executedOutputRoot: right, claimers: [mallory.publicKeyHex],
+      kind: 'overturn', domain: 'd', topic: 'proc', drvHash: KEY, claimedOutputRoot: wrong, executedOutputRoot: right, claimers: [mallory.id],
     }])
   }, 120_000)
 
@@ -146,7 +142,7 @@ describe('one-shot program builds', () => {
     const mallory = await writer()
     await claim(mallory, meter(lowerWasmExceptions(program), 2 * MEMORY))
     // C trusts Mallory and does not verify: it takes Mallory's build
-    const c = await device(await writer(), { policy: { mode: 'trust', trustedSigners: new Set([mallory.publicKeyHex]), threshold: 1 } })
+    const c = await device(await writer(), { policy: { mode: 'trust', trustedSigners: new Set([mallory.id]), threshold: 1 } })
     expect((await run(c.session, 'ab')).taken).toBe(1)
     expect(await c.kept()).toEqual([])
     // B, in the same process with C's run still in memory, executes: it neither takes nor is served

@@ -269,7 +269,7 @@ describe('Phase 4: resumable proc/<id> continuations, O(1) CoW fork, and cross-l
     }
 
     const writer = await open(alice, { mode: 'execute' }, true)
-    const truster = await open(bob, { mode: 'trust', trustedSigners: new Set([alice.publicKeyHex]), threshold: 1 }, false)
+    const truster = await open(bob, { mode: 'trust', trustedSigners: new Set([alice.id]), threshold: 1 }, false)
 
     const std = await seedStandardModules(writer.cas)
     const progRef = await putWasmContinuationProgram(writer.cas, compiled, 'public')
@@ -464,7 +464,7 @@ describe('Phase 4: resumable proc/<id> continuations, O(1) CoW fork, and cross-l
     }
 
     const aliceApp = await open(alice, { mode: 'execute' }, true)
-    const bobApp = await open(bob, { mode: 'trust', trustedSigners: new Set([alice.publicKeyHex]), threshold: 1 }, false)
+    const bobApp = await open(bob, { mode: 'trust', trustedSigners: new Set([alice.id]), threshold: 1 }, false)
 
     // Verify jetDiagnostics() API on LogApplicationSession
     expect(aliceApp.jetDiagnostics()).toEqual({ auditMode: false, registry: null })

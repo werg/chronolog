@@ -445,7 +445,7 @@ describe('lazy replicas', () => {
     const after = await write(a.session, 'calc', 'k4', 4)
     const b = await device(createLogIdentity(), { policy: TRUST, deferUnclaimedMs: Infinity })
     expect(b.runs).toEqual([])
-    expect(b.session.factAttestation(first)).toMatchObject({ factId: first, domain: 'd', basis: 'claimed', claimers: [carol.publicKeyHex], steps: [{ basis: 'claimed' }] })
+    expect(b.session.factAttestation(first)).toMatchObject({ factId: first, domain: 'd', basis: 'claimed', claimers: [carol.id], steps: [{ basis: 'claimed' }] })
     expect(b.session.factAttestation(second)?.basis).toBe('claimed')
     expect(b.session.factAttestation(unclaimed)).toMatchObject({ basis: 'pending', claimers: [], steps: [{ basis: 'pending' }] })
     // So does one of another topic behind it, for its own step
@@ -480,12 +480,12 @@ describe('lazy replicas', () => {
     const store = { bytes: new MemoryBytesStore(), cas: new ContentAddressedStore({ store: new MemoryBytesStore() }) }
     const reader = createLogIdentity()
     const b = await device(reader, { policy: TRUST }, store)
-    expect(b.session.factAttestation(facts[0]!)).toMatchObject({ basis: 'claimed', claimers: [carol.publicKeyHex] })
+    expect(b.session.factAttestation(facts[0]!)).toMatchObject({ basis: 'claimed', claimers: [carol.id] })
     await b.session.flush()
     // Reopened, the kept fold is restored rather than folded again; its badges come with it
     const again = await device(reader, { policy: TRUST }, store)
     expect(again.reduced).toEqual([])
-    expect(again.session.factAttestation(facts[0]!)).toMatchObject({ basis: 'claimed', claimers: [carol.publicKeyHex], steps: [{ basis: 'claimed' }] })
+    expect(again.session.factAttestation(facts[0]!)).toMatchObject({ basis: 'claimed', claimers: [carol.id], steps: [{ basis: 'claimed' }] })
     expect(again.session.factAttestation(facts[32]!)?.basis).toBe('claimed')
     // Verifying one folds the domain again, so its answer is held here to run, and runs it alone
     expect(await again.session.demand.verify({ factId: facts[5]! })).toMatchObject({ verified: 1, overturned: 0 })

@@ -5,9 +5,9 @@
 // not the build its key names is never run: the device compiles and reports the claim. Claims from
 // signers it does not trust, or that its trusted signers dispute, are not taken. A main or job
 // program (here an `io` build) goes through the same rules with `buildContinuation`.
+import { written } from './entries.fixture.js'
 import { readFileSync } from 'node:fs'
-import { signFact } from '@chronolog/kernel'
-import { buildClaimPart } from '@chronolog/derivations'
+import { claimNote } from '@chronolog/derivations'
 import {
   clearPureWasiProcV3Memo, clearSideBuilds, compileWasmContinuation, compileWasmContinuationSide, putWasiProcV3Descriptor,
   putWasmContinuationProgram, QuickJsSandbox, sideBuildKey, WASI_PROC_V3_DESCRIPTOR_FORMAT, WASI_PROC_V3_PROFILE, WASM_CONTINUATION_BUILD_FORMAT,
@@ -86,12 +86,8 @@ async function page(context: TestContext) {
   const claim = async (identity: ReturnType<typeof createLogIdentity>, key: string, program: WasmContinuationProgram) => {
     const ref = await putWasmContinuationProgram(a.cas, program, 'public')
     await a.session.publishContent([ref.slice('cas:sha256-'.length)])
-    const fact = signFact({
-      v: 1, author: identity.publicKey, authorTime: Date.now(), target: { kind: 'log', logId }, label: 'public',
-      parts: [buildClaimPart({ kind: 'execution', derivationHash: key, outputRoot: ref, runtime: WASM_CONTINUATION_BUILD_FORMAT })],
-      nonce: globalThis.crypto.getRandomValues(new Uint8Array(12)),
-    }, identity.signingSeed)
-    expect(await host.submitEntry(logId, { domain: 'd', publicFact: fact })).toMatchObject({ ok: true })
+    const fact = written(identity, { logId, domain: 'd', at: Date.now(), notes: [claimNote({ kind: 'execution', derivationHash: key, outputRoot: ref, runtime: WASM_CONTINUATION_BUILD_FORMAT })] })
+    expect(await host.submitEntry(logId, { domain: 'd', ...fact })).toMatchObject({ ok: true })
     return ref
   }
   return { host, logId, owner, main, a, device, writer, run, buildOf, keyOf, claim }
@@ -137,7 +133,7 @@ describe('program builds as claimed derivations', () => {
     const right = await putWasmContinuationProgram(b.cas, buildOf('libb.so'), 'public')
     expect(b.session.derivationEvidence).toEqual([{
       kind: 'overturn', domain: 'd', topic: 'proc', drvHash: keyOf('libb.so'), claimedOutputRoot: wrong, executedOutputRoot: right,
-      claimers: [mallory.publicKeyHex],
+      claimers: [mallory.id],
     }])
   }, 120_000)
   it('takes no build from a signer it does not trust, short of its threshold, or one its trusted signers disagree on', async context => {
@@ -147,11 +143,11 @@ describe('program builds as claimed derivations', () => {
     const keys = [keyOf('liba.so'), keyOf('libb.so')].sort()
     const mallory = await writer()
     // B trusts only Mallory: the owner's builds, right as they are, are not taken
-    const b = await device(await writer(), { policy: { mode: 'trust', trustedSigners: new Set([mallory.publicKeyHex]), threshold: 1 } })
+    const b = await device(await writer(), { policy: { mode: 'trust', trustedSigners: new Set([mallory.id]), threshold: 1 } })
     expect(await run(b.session, 'abXtsq')).toBe(done)
     expect(await b.kept()).toEqual(keys)
     // Two of two required: what the owner alone claimed is compiled; once Mallory claims liba alike, it is taken
-    const both = new Set([owner.publicKeyHex, mallory.publicKeyHex])
+    const both = new Set([owner.id, mallory.id])
     const f = await device(await writer(), { policy: { mode: 'trust', trustedSigners: both, threshold: 2 } })
     expect(await run(f.session, 'abXtsq')).toBe(done)
     expect(await f.kept()).toEqual(keys)
@@ -163,7 +159,7 @@ describe('program builds as claimed derivations', () => {
     const liba = buildOf('liba.so'), libb = buildOf('libb.so')
     await claim(mallory, keyOf('libb.so'), { ...libb, bytes: liba.bytes, moduleHash: liba.moduleHash })
     // C trusts both: it takes liba, which only the owner claimed, and compiles libb, which they dispute
-    const c = await device(await writer(), { policy: { mode: 'trust', trustedSigners: new Set([owner.publicKeyHex, mallory.publicKeyHex]), threshold: 1 } })
+    const c = await device(await writer(), { policy: { mode: 'trust', trustedSigners: new Set([owner.id, mallory.id]), threshold: 1 } })
     expect(await run(c.session, 'abXtsq')).toBe(done)
     expect(await c.kept()).toEqual([keyOf('libb.so')])
   }, 120_000)
@@ -189,7 +185,7 @@ describe('program builds as claimed derivations', () => {
     expect(c.session.derivationEvidence).toEqual([])
     // C reopened from its stores takes its own build
     await c.session.flush()
-    const reopened = await device(c.session.identity, { policy: { mode: 'trust', trustedSigners: new Set([owner.publicKeyHex]), threshold: 2 } }, c.stores)
+    const reopened = await device(c.session.identity, { policy: { mode: 'trust', trustedSigners: new Set([owner.id]), threshold: 2 } }, c.stores)
     expect(await reopened.session.buildContinuation(at, source, io)).toMatchObject({ compiled: false, programRef: first.programRef })
   }, 120_000)
 })

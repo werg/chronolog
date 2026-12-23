@@ -1,3 +1,4 @@
+import { give } from './entries.fixture.js'
 import { expect, it } from 'vitest'
 import { bytesToHex, sha256Sync, utf8 } from '@chronolog/canonical'
 import type { DomainProgram } from '@chronolog/kernel'
@@ -25,9 +26,9 @@ const write = async (s: LogSession, name: string, i: number) => (await s.authorC
 it('one key signs domains with different windows: each turns final while writes go on in all of them', async () => {
   const clock = { t: START }, owner = createLogIdentity()
   const notary = (slackMs: number) => notaryPolicy(owner.publicKeyHex, { slackMs, intervalMs: 0 })
-  const { genesis, facts } = buildLogGenesis({ creator: owner, createdAtMs: clock.t, finality: notary(1000), domains: [domain('a', notary(100)), domain('b', notary(400))] })
+  const { genesis, entries: facts } = buildLogGenesis({ creator: owner, createdAtMs: clock.t, finality: notary(1000), domains: [domain('a', notary(100)), domain('b', notary(400))] })
   const s = open(genesis, owner, clock)
-  await s.ingestPeerFacts(AUTHORITY_DOMAIN, facts)
+  await give(s, AUTHORITY_DOMAIN, facts)
   for (let i = 0; i < 40; i++) {
     clock.t += 50
     await write(s, i % 2 === 0 ? 'a' : 'b', i)
@@ -45,14 +46,14 @@ it('says a statement is due only when it signs one then, and none once everythin
     const clock = { t: START }, owner = createLogIdentity(), other = createLogIdentity()
     const own = (slackMs: number, intervalMs: number, key = owner) => notaryPolicy(key.publicKeyHex, { slackMs, intervalMs })
     const windows = [100, 100, 400, 1000], window = () => windows[random(4)]!, interval = () => [0, 30, 250][random(3)]!
-    const { genesis, facts } = buildLogGenesis({
+    const { genesis, entries: facts } = buildLogGenesis({
       creator: owner, createdAtMs: clock.t, finality: own(window(), interval()),
       // The last one is signed by a key that is not here
       domains: [domain('a', own(window(), interval())), domain('b', own(window(), interval())), domain('c', own(window(), interval(), other))],
       initialAuthority: admitAs(other.publicKeyHex, 'writer'),
     })
     const s = open(genesis, owner, clock)
-    await s.ingestPeerFacts(AUTHORITY_DOMAIN, facts)
+    await give(s, AUTHORITY_DOMAIN, facts)
     /** Go to the time it names, at the latest `until`; whether it named one. */
     const step = async (until: number) => {
       const due = s.nextVoteDueAt()
@@ -79,9 +80,9 @@ it('says a statement is due only when it signs one then, and none once everythin
 it('a signer replaced by a rotation is due once more, to close its part, and then never', async () => {
   const clock = { t: START }, owner = createLogIdentity(), next = createLogIdentity()
   const policy = (key: typeof owner) => notaryPolicy(key.publicKeyHex, { slackMs: 200, intervalMs: 0 })
-  const { genesis, facts } = buildLogGenesis({ creator: owner, createdAtMs: clock.t, finality: policy(owner), domains: [domain('a', policy(next))], initialAuthority: admitAs(next.publicKeyHex, 'writer') })
+  const { genesis, entries: facts } = buildLogGenesis({ creator: owner, createdAtMs: clock.t, finality: policy(owner), domains: [domain('a', policy(next))], initialAuthority: admitAs(next.publicKeyHex, 'writer') })
   const s = open(genesis, owner, clock), n = open(genesis, next, clock)
-  await s.ingestPeerFacts(AUTHORITY_DOMAIN, facts)
+  await give(s, AUTHORITY_DOMAIN, facts)
   await reconcilePeerSessions(s, n)
   clock.t += 10
   await write(s, 'a', 1)
@@ -99,12 +100,12 @@ it('a signer replaced by a rotation is due once more, to close its part, and the
 
 it('a guest\'s write past the limits asks for no vote until its window has passed', async () => {
   const clock = { t: START }, owner = createLogIdentity()
-  const { genesis, facts } = buildLogGenesis({
+  const { genesis, entries: facts } = buildLogGenesis({
     creator: owner, createdAtMs: clock.t, finality: notaryPolicy(owner.publicKeyHex, { slackMs: 400, intervalMs: 0 }), grants: [],
     domains: [domain('a')],
   })
   const s = open(genesis, owner, clock), guest = open(genesis, createLogIdentity(), clock)
-  await s.ingestPeerFacts(AUTHORITY_DOMAIN, facts)
+  await give(s, AUTHORITY_DOMAIN, facts)
   clock.t += 10
   expect(await s.submitAuthority([
     { relation: 'grant', subject: '@anyone', role: 'writer', target: 'topic:a' },

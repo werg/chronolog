@@ -2,21 +2,20 @@
  * Authority hooks (docs/SOVEREIGN_DOMAINS.md §5): optional pinned WASM programs an
  * `authority_rules` binding names, run through the shared pinned runner
  * (`@chronolog/materializer/pinned-wasm`). They can only narrow what the rules allow:
- * - `authorize` runs on an authority fact the rules and the runtime already accepted; returning
- *   anything but 1 refuses the fact (`AUTHORITY_HOOK_REFUSED`).
- * - `post` runs on the registers before and after that fact; anything but 1 refuses it.
+ * - `authorize` runs on an entry of the authority the rules and the runtime already accepted; returning
+ *   anything but 1 refuses the entry (`AUTHORITY_HOOK_REFUSED`).
+ * - `post` runs on the registers before and after that entry; anything but 1 refuses it.
  * A hook never runs instead of the rules, so a hook that always answers 1 changes nothing.
- * Running out of instructions, trapping or answering malformed refuses the fact the same way on
+ * Running out of instructions, trapping or answering malformed refuses the entry the same way on
  * every replica. Hooks read only authority registers (v1): their input is the canonical CBOR below.
  *
  * Input (`chronolog/authority-hook/v1`), canonical CBOR, people named by the ids of their keys:
- *   authorize: ['chronolog/authority-hook/v1', 'authorize', logId, authorTimeMs, registers, fact]
- *   post:      ['chronolog/authority-hook/v1', 'post', logId, authorTimeMs, before, after, fact]
- * where `fact` is `[author, [[relation, { field: value, … }], ...]]`, the fields as the fact has them, and `registers` is `registersView`.
+ *   authorize: ['chronolog/authority-hook/v1', 'authorize', logId, time, registers, entry]
+ *   post:      ['chronolog/authority-hook/v1', 'post', logId, time, before, after, entry]
+ * where `entry` is `[author, [[relation, { field: value, … }], ...]]`, the fields as the entry has them, and `registers` is `registersView`.
  */
-import { bytesToHex, principalOf } from '@chronolog/canonical'
 import { encodeKernelCbor } from '@chronolog/kernel'
-import type { SignedFact } from '@chronolog/kernel'
+import type { LogEntry } from '@chronolog/kernel'
 import { callPinnedWasm, compilePinnedWasm, compilePinnedWasmAsync, type PinnedWasm } from '@chronolog/materializer/pinned-wasm'
 import type { AuthorityRegisters } from './datalog-authority.js'
 
@@ -65,10 +64,8 @@ export function registersView(regs: AuthorityRegisters): unknown {
   return view
 }
 
-const factView = (fact: SignedFact): unknown => [
-  principalOf(bytesToHex(fact.author)),
-  fact.parts.map(p => (p.kind === 'assertion' ? [p.relation, p.tuple[0]] : [p.kind, null])),
-]
+type Stated = Pick<LogEntry, 'by' | 'says'>
+const view = ({ by, says }: Stated): unknown => [by, says.map(({ relation, value }) => [relation, value])]
 
 const hookOptions = (kind: AuthorityHookKind) => ({ memoryMaxBytes: AUTHORITY_HOOK_MEMORY_BYTES, exports: [kind], forbidFloats: true })
 
@@ -96,12 +93,12 @@ function allows(program: PinnedWasm, kind: AuthorityHookKind, input: unknown): b
   return outcome.ok && outcome.result === 1
 }
 
-/** Whether the `authorize` hook lets an accepted fact stand. */
-export function hookAuthorizes(program: PinnedWasm, logId: string, regs: AuthorityRegisters, fact: SignedFact, nowMs: number): boolean {
-  return allows(program, 'authorize', [HOOK_TAG, 'authorize', logId, nowMs, registersView(regs), factView(fact)])
+/** Whether the `authorize` hook lets an accepted entry stand. */
+export function hookAuthorizes(program: PinnedWasm, logId: string, regs: AuthorityRegisters, entry: Stated, nowMs: number): boolean {
+  return allows(program, 'authorize', [HOOK_TAG, 'authorize', logId, nowMs, registersView(regs), view(entry)])
 }
 
-/** Whether the `post` hook accepts the registers an accepted fact leaves. */
-export function hookAcceptsPost(program: PinnedWasm, logId: string, before: AuthorityRegisters, after: AuthorityRegisters, fact: SignedFact, nowMs: number): boolean {
-  return allows(program, 'post', [HOOK_TAG, 'post', logId, nowMs, registersView(before), registersView(after), factView(fact)])
+/** Whether the `post` hook accepts the registers an accepted entry leaves. */
+export function hookAcceptsPost(program: PinnedWasm, logId: string, before: AuthorityRegisters, after: AuthorityRegisters, entry: Stated, nowMs: number): boolean {
+  return allows(program, 'post', [HOOK_TAG, 'post', logId, nowMs, registersView(before), registersView(after), view(entry)])
 }

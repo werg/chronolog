@@ -43,7 +43,7 @@ async function page() {
   /** The votes the service itself holds. */
   const votes = async (app: LogApplicationSession) => {
     const out: string[] = []
-    for (const domain of [AUTHORITY_DOMAIN, 'app']) out.push(...(await service.pullAfter(genesis.logId, domain, '', { reader: signHostRequest({ logId: genesis.logId, to: HERE, action: 'read', body: null, signer: app.identity, issuedAtMs: Date.now() }), votesAfter: '' })).votes.map(v => v.factId))
+    for (const domain of [AUTHORITY_DOMAIN, 'app']) out.push(...(await service.pullAfter(genesis.logId, domain, '', { reader: signHostRequest({ logId: genesis.logId, to: HERE, action: 'read', body: null, signer: app.identity, issuedAtMs: Date.now() }), votesAfter: '' })).votes.map(v => v.id))
     return out
   }
   return { agent, genesis, host, open, signIn, write, votes, lose: () => { service = fresh() }, cut: (method: string) => { down = method }, get service() { return service } }
@@ -129,7 +129,7 @@ describe('a service that lost a log', () => {
     const p = await givenBack(), stranger = createLogIdentity(), { logId } = p.genesis
     const request = (step: 'begin' | 'records' | 'complete') => signHostRequest({ logId, to: HERE, action: 'restore_log', body: { step }, signer: stranger, issuedAtMs: Date.now() })
     await p.service.beginRestore({ genesis: p.genesis, request: request('begin') })
-    await expect(p.service.restoreRecords(logId, { domain: 'app', entries: [] }, request('records'))).rejects.toThrow('RESTORE_UNAUTHORIZED')
+    await expect(p.service.restoreRecords(logId, { domain: 'app', entries: [], keys: [] }, request('records'))).rejects.toThrow('RESTORE_UNAUTHORIZED')
     await expect(p.service.completeRestore(logId, request('complete'))).rejects.toThrow('RESTORE_UNAUTHORIZED')
     await p.ada.sync()
     expect(p.ada.status.onlyHere).toBe(0)

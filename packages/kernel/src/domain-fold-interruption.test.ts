@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
-import { mldsa65PublicKeyFromSeedSync } from '@chronolog/crypto'
-import { computeFactId, signFact, type SignedFact } from './codec.js'
+import { entryBy } from './entry.fixture.js'
+import type { LogEntry } from './log-entry.js'
 import {
   DomainFoldEngine, type FoldRow,
   FoldInterruptedError,
@@ -15,7 +15,6 @@ const PROG_HASH = '2'.repeat(64)
 const NODE = 'c'.repeat(64)
 const TREE = 'd'.repeat(64)
 const seed = new Uint8Array(32).fill(21)
-const author = mldsa65PublicKeyFromSeedSync(seed)
 const oracle: AuthorityOracle = { can: () => true, isSealed: () => false, fuelBudget: () => ({ mode: 'metered', max: 10_000 }) }
 
 /** Faults the next calls of `fault`'s kind raise; `null` folds normally. */
@@ -46,13 +45,9 @@ function engine(): DomainFoldEngine {
   return e
 }
 
-const fact = (n: number, parts: readonly { topic: string; command: string }[]): SignedFact => signFact({
-  v: 1, author, authorTime: 1000 + n, target: { kind: 'log', logId: LOG_ID }, label: 'public',
-  parts: parts.map(p => ({ kind: 'command' as const, topic: p.topic, command: p.command, input: { n } })),
-  nonce: new TextEncoder().encode(`n${n}`),
-}, seed)
+const fact = (n: number, parts: readonly { topic: string; command: string }[]): LogEntry => entryBy(seed, 1000 + n, { commands: parts.map(p => ({ topic: p.topic, command: p.command, input: { n } })) })
 
-const batch = (facts: readonly SignedFact[]): FoldRow[] => facts.map(fact => ({ fact, authority: oracle, authorityPosition: 0, timeMs: 0 }))
+const batch = (facts: readonly LogEntry[]): FoldRow[] => facts.map(entry => ({ entry, authority: oracle, authorityPosition: 0 }))
 
 describe('DomainFoldEngine: only deterministic outcomes are committed', () => {
   const facts = [
@@ -103,12 +98,12 @@ describe('DomainFoldEngine: only deterministic outcomes are committed', () => {
     expect(interrupted.missing).toEqual(missing)
     expect(interrupted.trees).toEqual(trees)
     expect(interrupted.nodes).toEqual(nodes)
-    expect(interrupted.factId).toBe(computeFactId(facts[2]!))
+    expect(interrupted.factId).toBe(facts[2]!.id)
     expect(interrupted.folded?.facts).toBe(2)
     expect(interrupted.folded?.outcomes.map(o => o.status)).toEqual(['accepted', 'rejected'])
     expect(interrupted.message).toContain(reason === 'host-fault' ? 'host fault: host bug' : `waiting for content ${NODE}`)
     // Nothing of the interrupted fact (or after it)
-    for (const p of [0, 1]) expect(faulty.getOutcome(computeFactId(facts[2]!), p)).toBeUndefined()
+    for (const p of [0, 1]) expect(faulty.getOutcome(facts[2]!.id, p)).toBeUndefined()
     expect(faulty.getTopicState('b')).toEqual([])
     expect(faulty.getTopicLastOp('b')).toBeNull()
 
@@ -185,10 +180,10 @@ describe('DomainFoldEngine: only deterministic outcomes are committed', () => {
     }
     const f = (n: number, topic: string, command: string) => fact(n, [{ topic, command }])
     const facts = [f(1, 'a', 'step'), f(2, 'b', 'add'), f(3, 'c', 'other'), f(4, 'a', 'add'), f(5, 'd', 'read')]
-    const rows = (all: readonly SignedFact[], basis = 1) => batch(all).map(r => ({ ...r, basis }))
+    const rows = (all: readonly LogEntry[], basis = 1) => batch(all).map(r => ({ ...r, basis }))
     const e = make()
     const err = await e.fold(rows(facts)).then(() => null, (error: unknown) => error as FoldInterruptedError)
-    expect(err).toMatchObject({ reason: 'derivation-pending', derivation: STEP, factId: computeFactId(facts[0]!), behind: [{ factId: computeFactId(facts[2]!), derivation: OTHER }] })
+    expect(err).toMatchObject({ reason: 'derivation-pending', derivation: STEP, factId: facts[0]!.id, behind: [{ factId: facts[2]!.id, derivation: OTHER }] })
     expect([e.getTopicState('b'), e.ahead.getTopicState('b'), e.ahead.getTopicState('d')]).toEqual([[], [2], []])
     expect([['a'], ['b'], ['c'], ['d']].map(t => e.unfinished(t))).toEqual([true, false, true, true])
     expect([e.waits(f(6, 'b', 'add')), e.waits(f(6, 'a', 'add'))]).toEqual([false, true])
@@ -237,10 +232,7 @@ describe('DomainFoldEngine: only deterministic outcomes are committed', () => {
     const e = new DomainFoldEngine({ domain: 'app', label: 'public', topics: ['a', 'b', 'c', 'd'], logId: LOG_ID })
     e.registerProgram(costly)
     for (const t of e.topics) e.bindInitial(t, costly.hash, [])
-    const f = (n: number, topic: string, command: string, from = '') => signFact({
-      v: 1, author, authorTime: 1000 + n, target: { kind: 'log', logId: LOG_ID }, label: 'public',
-      parts: [{ kind: 'command', topic, command, input: { from } }], nonce: new TextEncoder().encode(`n${n}`),
-    }, seed)
+    const f = (n: number, topic: string, command: string, from = '') => entryBy(seed, 1000 + n, { commands: [{ topic, command, input: { from } }] })
     const done = e.fold(batch([f(1, 'a', 'slow'), f(2, 'b', 'add'), f(3, 'c', 'work', 'a'), f(4, 'd', 'work', 'b')]))
     await new Promise(resolve => setTimeout(resolve, 5))
     // On `b`, written ahead, it goes on; on `a`, still being written, it waits

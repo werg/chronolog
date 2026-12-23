@@ -19,7 +19,9 @@ import {
   type BytesStore,
   type BytesStoreEntry,
 } from '@chronolog/records'
-import { decodeKernelCbor, encodeKernelCbor, verifyEnvelopeOuter, verifySignedFact, type EncryptedFactEnvelope, type SignedFact } from '@chronolog/kernel'
+import { checksGiven } from './entry-log.js'
+import { signatureHolds, type SignatureCheck } from '@chronolog/kernel'
+import type { GivenEntry } from './log-session-types.js'
 import { CHRONOLOG_PROTOCOL, PROTOCOL_MISMATCH_CLOSE, protocolMismatch } from '@chronolog/protocol'
 import { acceptMLDSA65Receipts, collectMLDSA65Receipts } from '@chronolog/protocol/primitives'
 import { hostFaultIn } from '@chronolog/crypto'
@@ -146,7 +148,6 @@ export {
   DEFAULT_GUEST_LIMITS,
   canDecideDerivation,
   credentialOf,
-  credentialPart,
   guestLimitsOf,
   guestStanding,
   parseGuestLimits,
@@ -159,8 +160,8 @@ export {
   signHostRequest,
   type SignedHostRequest,
 } from './datalog-authority.js'
-export { decodeLogWire, encodeLogWire } from './log-wire.js'
-import { decodeLogWire, encodeLogWire } from './log-wire.js'
+export { decodeLogValue, decodeLogWire, encodeLogValue, encodeLogWire } from './log-wire.js'
+import { decodeLogValue, decodeLogWire, encodeLogValue, encodeLogWire } from './log-wire.js'
 import { retryAfterMs } from './retry-after.js'
 
 // ---------------------------------------------------------------------------
@@ -239,39 +240,31 @@ export function openLogServiceHost(options: {
 // ---------------------------------------------------------------------------
 
 /**
- * Check the signatures of a call's facts ahead of the service, in a stateless tier in front of it
+ * Check the signatures of a call's entries ahead of the service, in a stateless tier in front of it
  * (an edge Worker before a page's Durable Object), and return receipts for the ones that verified.
  * The service's tier takes them (`acceptLogCallReceipts`) and does not check those signatures again;
- * every other rule it still checks itself. Only calls that carry facts are looked at
- * (`submitEntry`, `submitEntries`, `submitTogether`, `submitAuthorityFact`), and nothing at all when the call carries
+ * every other rule it still checks itself. Only calls that carry entries are looked at
+ * (`submitEntry`, `submitEntries`, `submitTogether`, `submitAuthorityEntry`), and nothing at all when the call carries
  * more than `maxSignatures` signatures (default 1: one ML-DSA-65 check is about 4 ms of CPU, and an
  * edge tier may have a small CPU budget per request), so a large batch goes to the service unchecked.
  */
 export function edgeCheckLogCall(method: string, args: readonly unknown[], options?: { readonly maxSignatures?: number }): readonly string[] {
   const max = options?.maxSignatures ?? 1
-  const facts: SignedFact[] = []
-  const envelopes: EncryptedFactEnvelope[] = []
-  const item = (x: unknown) => {
-    if (x === null || typeof x !== 'object') return
-    const { publicFact, encryptedEnvelope } = x as { publicFact?: SignedFact; encryptedEnvelope?: EncryptedFactEnvelope }
-    if (publicFact !== undefined) facts.push(publicFact)
-    if (encryptedEnvelope !== undefined) envelopes.push(encryptedEnvelope)
-  }
-  if (method === 'submitEntry') item(args[1])
+  const given: GivenEntry[] = []
+  const item = (x: unknown) => { if ((x as GivenEntry | null)?.entry instanceof Uint8Array && Array.isArray((x as GivenEntry).keys)) given.push(x as GivenEntry) }
+  if (method === 'submitEntry' || method === 'submitAuthorityEntry') item(args[1])
   else if (method === 'submitEntries' || method === 'submitTogether') {
     const items = (args[1] as Record<string, unknown> | undefined)?.[method === 'submitEntries' ? 'items' : 'entries']
     if (!Array.isArray(items)) return []
     for (const x of items) item(x)
-  } else if (method === 'submitAuthorityFact') {
-    if (args[1] !== null && typeof args[1] === 'object') facts.push(args[1] as SignedFact)
   } else return []
-  const count = facts.length + envelopes.length
-  if (count === 0 || count > max) return []
+  let checks: readonly SignatureCheck[]
+  // What can't be read is refused by the service
+  try { checks = given.flatMap(checksGiven) } catch { return [] }
+  if (checks.length === 0 || checks.length > max) return []
   return collectMLDSA65Receipts(() => {
     try {
-      for (const f of facts) verifySignedFact(f)
-      // The service decides which mailbox keys it lists; a receipt only says the tag verified
-      for (const e of envelopes) verifyEnvelopeOuter(e, () => true)
+      checks.forEach(signatureHolds)
     } catch (error) {
       // This tier could not check them all: the service does
       if (hostFaultIn(error) === null) throw error
@@ -568,8 +561,11 @@ export function decodeCompactBlobQuery(
   return rawE === 'gzip' ? { logId, hash, mediaType, encoding: 'gzip' } : { logId, hash, mediaType }
 }
 
+/** What every body of a call and its answer is: `encodeLogValue`, so entries and content cross as the bytes they are. */
+export const LOG_WIRE_TYPE = 'application/x-chronolog'
+
 function reply(status: number, body: unknown, cache = 'no-store'): Response {
-  return new Response(encodeLogWire(body), { status, headers: { 'content-type': 'application/json', 'cache-control': cache } })
+  return new Response(encodeLogValue(body) as BodyInit, { status, headers: { 'content-type': LOG_WIRE_TYPE, 'cache-control': cache } })
 }
 
 /** `createLogServiceHandler(host, options)`. An unknown key is refused (`OPTION_UNKNOWN:<key>`). */
@@ -584,15 +580,14 @@ export interface LogServiceHandlerOptions {
   readonly maxStreamPackNodes?: number
 }
 
-/** Calls sent as CBOR, since they may carry content. */
+/** Calls that may carry content, and so more than the others. */
 const CARRIES_CONTENT: ReadonlySet<string> = new Set(['putContent', 'submitEntries', 'submitTogether'])
 
 const LOG_SERVICE_HANDLER_OPTIONS = optionKeys<LogServiceHandlerOptions>()(['prefix', 'methods', 'maxBodyBytes', 'maxStreamPackBytes', 'maxStreamPackNodes'])
 
 /**
- * Serve `POST {prefix}/{method}` for each allowed method: CBOR binary (`application/cbor`) for
- * `putContent` (required), `submitEntries` and `submitTogether`, wire JSON otherwise. `getContent` is compact `GET`-only
- * (`Accept: application/cbor`, immutable edge/browser cacheable); public `pullAfter` also accepts `GET`.
+ * Serve `POST {prefix}/{method}` for each allowed method, its arguments and its answer as `LOG_WIRE_TYPE`. `getContent` is compact `GET`-only
+ * (immutable edge/browser cacheable); public `pullAfter` also accepts `GET`.
  * Every request names its protocol (`?protocol=<CHRONOLOG_PROTOCOL>`); another one is answered 409 `PROTOCOL_MISMATCH`.
  * Unmatched paths return `null`.
  */
@@ -617,19 +612,12 @@ export function createLogServiceHandler(
     if (!allowed.has(method)) return reply(404, { error: `LOG_METHOD_UNKNOWN: ${method}` })
     if (method === 'getContent') {
       if (request.method !== 'GET') return reply(405, { error: 'LOG_METHOD_NOT_ALLOWED: getContent uses GET' })
-      if (!request.headers.get('accept')?.includes('application/cbor')) {
-        return reply(406, { error: 'LOG_CONTENT_CBOR_REQUIRED: getContent answers in CBOR only; send Accept: application/cbor' })
-      }
       return contentByGet(host, request)
     }
     if (request.method === 'GET' && method === 'pullAfter') return pullByGet(host, new URL(request.url))
     if (request.method === 'GET' && method === 'boot') return bootByGet(host, new URL(request.url))
     if (request.method !== 'POST') return reply(405, { error: 'LOG_METHOD_NOT_ALLOWED: use POST' })
-    const contentType = request.headers.get('content-type') ?? ''
-    const isCbor = contentType.toLowerCase().includes('application/cbor')
-    if (method === 'putContent' && !isCbor) {
-      return reply(415, { error: 'LOG_CONTENT_CBOR_REQUIRED: putContent requires Content-Type: application/cbor' })
-    }
+    if (request.headers.get('content-type') !== LOG_WIRE_TYPE) return reply(415, { error: `LOG_WIRE_TYPE: send ${LOG_WIRE_TYPE}` })
     // Allow one 4 MiB node, its link envelope, and signed root list (or the content sent with entries).
     // Explicit deployment limits still take precedence for every method.
     const maxBody = options?.maxBodyBytes ?? (CARRIES_CONTENT.has(method) || method === 'openLog' ? 6 * 1024 * 1024 : LOG_SERVICE_MAX_BODY_BYTES)
@@ -642,14 +630,9 @@ export function createLogServiceHandler(
     if (bytes === null) return reply(413, { error: 'LOG_BODY_TOO_LARGE' })
     let args: unknown
     try {
-      if (isCbor) {
-        args = bytes.byteLength === 0 ? [] : decodeKernelCbor(bytes, { maxBytes: maxBody, maxBlobBytes: maxBody })
-      } else {
-        const text = bytes.byteLength === 0 ? '' : new TextDecoder().decode(bytes)
-        args = text === '' ? [] : decodeLogWire(text)
-      }
+      args = bytes.byteLength === 0 ? [] : decodeLogValue(bytes)
     } catch {
-      return reply(400, { error: isCbor ? 'LOG_WIRE_MALFORMED: the body is not valid CBOR' : 'LOG_WIRE_MALFORMED: the body is not wire JSON' })
+      return reply(400, { error: 'LOG_WIRE_MALFORMED: the body cannot be read' })
     }
     if (!Array.isArray(args)) return reply(400, { error: 'LOG_WIRE_MALFORMED: the body must be an argument list' })
     try {
@@ -680,13 +663,6 @@ function getArguments(url: URL): unknown {
   }
 }
 
-/** A `getContent` answer: CBOR, the only encoding it has (a request without `Accept: application/cbor` is refused first). */
-function contentReply(result: unknown, cache = 'no-store'): Response {
-  return new Response(encodeKernelCbor({ result }) as BodyInit, {
-    headers: { 'content-type': 'application/cbor', 'cache-control': cache, vary: 'Accept' },
-  })
-}
-
 async function contentByGet(host: Pick<LogServiceHost, 'call'>, request: Request): Promise<Response> {
   const args = decodeCompactContentQuery(new URL(request.url))
   if (args === null) return reply(400, { error: 'LOG_WIRE_MALFORMED: GET getContent requires compact query parameters l and h' })
@@ -695,7 +671,7 @@ async function contentByGet(host: Pick<LogServiceHost, 'call'>, request: Request
     // A byte-limited prefix is immutable too: omitted hashes are requested separately, not absent.
     const cache = Array.isArray(result.absent) && result.absent.length === 0 && Array.isArray(result.nodes) && result.nodes.length > 0
       ? IMMUTABLE_CACHE : 'no-store'
-    return contentReply(result, cache)
+    return reply(200, { result }, cache)
   } catch (err) {
     return reply(400, { error: err instanceof Error ? err.message : String(err) })
   }
@@ -1122,6 +1098,16 @@ function serviceError(error: unknown, status?: number): Error {
   return Object.assign(new Error(words || `LOG_SERVICE_ERROR: ${status ?? 'unreadable answer'}`), typeof code === 'string' ? { code } : {})
 }
 
+/** What an answer says. A host in front of the service may answer JSON (a page it disabled, say); anything else never came from it. */
+function answerOf(response: Response, payload: Uint8Array): { readonly result?: unknown; readonly error?: unknown } {
+  const type = response.headers.get('content-type') ?? '', text = () => new TextDecoder().decode(payload)
+  try {
+    const body = type === LOG_WIRE_TYPE ? decodeLogValue(payload) : !response.ok ? JSON.parse(text()) as unknown : null
+    if (body !== null && typeof body === 'object') return body
+  } catch { /* told below */ }
+  throw new Error(`LOG_SERVICE_UNREACHABLE: ${response.status} ${type === LOG_WIRE_TYPE ? 'an answer nobody can read' : text().slice(0, 200)}`)
+}
+
 /** A `LogServiceApi` over HTTP, against a `createLogServiceHandler` at `baseUrl` (say, `https://host/log`). */
 export function connectLogService(
   baseUrl: string,
@@ -1149,10 +1135,11 @@ export function connectLogService(
   const call = async (method: LogServiceMethod, args: readonly unknown[]): Promise<unknown> => {
     let trimmed = args.length
     while (trimmed > 0 && args[trimmed - 1] === undefined) trimmed--
-    if (method === 'submitEntry' || method === 'submitEntries' || method === 'submitTogether' || method === 'submitAuthorityFact') writes += 1
-    const options3 = args[3] as { reader?: unknown } | undefined
+    if (method === 'submitEntry' || method === 'submitEntries' || method === 'submitTogether' || method === 'submitAuthorityEntry') writes += 1
+    const options3 = args[3] as { reader?: unknown; have?: unknown } | undefined
     const unsigned = options3 === undefined || (options3 !== null && typeof options3 === 'object' && options3.reader === undefined)
-    const publicPull = method === 'pullAfter' && unsigned
+    // One that names what its asker has is for nobody else: no cache keeps it
+    const publicPull = method === 'pullAfter' && unsigned && options3?.have === undefined
     const bootArg = method === 'boot' && trimmed === 1 ? args[0] as { reader?: unknown; cursors?: unknown } | null : null
     const publicColdBoot = bootArg !== null && typeof bootArg === 'object' && !Array.isArray(bootArg)
       && bootArg.reader === undefined
@@ -1198,7 +1185,7 @@ export function connectLogService(
       let timer = setTimeout(() => controller.abort(), timeoutMs)
       const alive = (): void => { clearTimeout(timer); timer = setTimeout(() => controller.abort(), timeoutMs) }
       let response: Response
-      let payload: string | Uint8Array
+      let payload: Uint8Array
       try {
         const query = encodeCompactContentQuery(logId, Array.isArray(hashes) ? hashes : [], contentOpts)
         // Cloudflare Workers' Request constructor rejects `cache: 'default'` (omitting `cache` uses default).
@@ -1206,12 +1193,10 @@ export function connectLogService(
         response = await doFetch(`${base}/getContent?protocol=${CHRONOLOG_PROTOCOL}&${query}`, {
           method: 'GET',
           ...(isWorkersRuntime ? {} : { cache: 'default' }),
-          headers: { accept: 'application/cbor' },
           signal: controller.signal,
         })
         alive()
-        const bytes = await readBody(response, alive)
-        payload = response.headers.get('content-type')?.startsWith('application/cbor') ? bytes : new TextDecoder().decode(bytes)
+        payload = await readBody(response, alive)
       } catch (err) {
         if (callerSignal?.aborted) throw callerSignal.reason ?? err
         if (controller.signal.aborted) throw new Error(`LOG_SERVICE_TIMEOUT: getContent was silent for over ${timeoutMs} ms`, { cause: err })
@@ -1223,13 +1208,7 @@ export function connectLogService(
       if (response.status === 429) {
         throw Object.assign(new Error('LOG_SERVICE_RATE_LIMITED: 429'), { status: 429, retryAfterMs: retryAfterMs(response.headers.get('retry-after')) ?? 0 })
       }
-      let body: { readonly result?: unknown; readonly error?: unknown }
-      try {
-        body = (typeof payload === 'string' ? decodeLogWire(payload)
-          : decodeKernelCbor(payload, { maxBytes: 64 * 1024 * 1024, maxBlobBytes: 64 * 1024 * 1024 })) as typeof body
-      } catch {
-        throw new Error(`LOG_SERVICE_UNREACHABLE: ${response.status} ${typeof payload === 'string' ? payload.slice(0, 200) : 'invalid CBOR'}`)
-      }
+      const body = answerOf(response, payload)
       if (!response.ok || body.error !== undefined) throw serviceError(body.error, response.status)
       return body.result
     }
@@ -1237,32 +1216,20 @@ export function connectLogService(
     let timer = setTimeout(() => controller.abort(), timeoutMs)
     const alive = (): void => { clearTimeout(timer); timer = setTimeout(() => controller.abort(), timeoutMs) }
     let response: Response
-    let payload: string | Uint8Array
+    let payload: Uint8Array
     try {
-      const cborPost = CARRIES_CONTENT.has(method)
-      if (cborPost) {
-        response = await doFetch(`${base}/${method}?protocol=${CHRONOLOG_PROTOCOL}`, {
+      const query = publicPull || publicColdBoot ? encodeLogWire(wireArgs) : ''
+      const byGet = query !== '' && query.length <= 2048
+      response = byGet
+        ? await doFetch(`${base}/${method}?protocol=${CHRONOLOG_PROTOCOL}&a=${encodeURIComponent(query)}${publicPull && notice !== null ? `&s=${encodeURIComponent(`${notice}.${writes}`)}` : ''}`, { method: 'GET', cache: 'no-store', signal: controller.signal })
+        : await doFetch(`${base}/${method}?protocol=${CHRONOLOG_PROTOCOL}`, {
           method: 'POST', cache: 'no-store',
-          headers: { 'content-type': 'application/cbor' },
-          body: encodeKernelCbor(wireArgs) as BodyInit,
+          headers: { 'content-type': LOG_WIRE_TYPE },
+          body: encodeLogValue(wireArgs) as BodyInit,
           signal: controller.signal,
         })
-      } else {
-        const encoded = encodeLogWire(wireArgs)
-        response = publicPull && encoded.length <= 2048
-          ? await doFetch(`${base}/${method}?protocol=${CHRONOLOG_PROTOCOL}&a=${encodeURIComponent(encoded)}${notice !== null ? `&s=${encodeURIComponent(`${notice}.${writes}`)}` : ''}`, { method: 'GET', cache: 'no-store', signal: controller.signal })
-          : publicColdBoot && encoded.length <= 2048
-            ? await doFetch(`${base}/${method}?protocol=${CHRONOLOG_PROTOCOL}&a=${encodeURIComponent(encoded)}`, { method: 'GET', cache: 'no-store', signal: controller.signal })
-            : await doFetch(`${base}/${method}?protocol=${CHRONOLOG_PROTOCOL}`, {
-              method: 'POST', cache: 'no-store',
-              headers: { 'content-type': 'application/json' },
-              body: encoded,
-              signal: controller.signal,
-            })
-      }
       alive()
-      const bytes = await readBody(response, alive)
-      payload = response.headers.get('content-type')?.startsWith('application/cbor') ? bytes : new TextDecoder().decode(bytes)
+      payload = await readBody(response, alive)
     } catch (err) {
       if (controller.signal.aborted) throw new Error(`LOG_SERVICE_TIMEOUT: ${method} was silent for over ${timeoutMs} ms`, { cause: err })
       throw err
@@ -1273,13 +1240,7 @@ export function connectLogService(
       // Capped: the wait holds every sync and signal of the session (`#retryAt`)
       throw Object.assign(new Error('LOG_SERVICE_RATE_LIMITED: 429'), { status: 429, retryAfterMs: retryAfterMs(response.headers.get('retry-after')) ?? 0 })
     }
-    let body: { readonly result?: unknown; readonly error?: unknown }
-    try {
-      body = (typeof payload === 'string' ? decodeLogWire(payload)
-        : decodeKernelCbor(payload, { maxBytes: 64 * 1024 * 1024, maxBlobBytes: 64 * 1024 * 1024 })) as typeof body
-    } catch {
-      throw new Error(`LOG_SERVICE_UNREACHABLE: ${response.status} ${typeof payload === 'string' ? payload.slice(0, 200) : 'invalid CBOR'}`)
-    }
+    const body = answerOf(response, payload)
     if (!response.ok || body.error !== undefined) throw serviceError(body.error, response.status)
     return body.result
   }

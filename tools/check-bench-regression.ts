@@ -32,7 +32,6 @@ import {
 import type { DelegationWorkloadInput, WorkloadGrant } from '@chronolog/datalog'
 import {
   NegentropyReconciler,
-  encodeKernelCbor,
 } from '@chronolog/kernel'
 import type { NegentropyItem } from '@chronolog/kernel'
 import {
@@ -51,9 +50,9 @@ import {
   groupEpoch,
   createLogIdentity,
   notaryPolicy,
-  applyAuthorityFact,
+  applyAuthorityEntry,
   AuthorityRegisters,
-  createAuthorityFact,
+  createAuthorityEntry,
   createLog,
   publishExportedView,
   readDelegationImport,
@@ -109,10 +108,10 @@ async function checkLogAppend(): Promise<Record<string, number>> {
     assert(app.topic<Record<string, number>>('kv')?.tip === 999, 'tip missing from fold')
     assert(counters['vm.reduce'] === 1, 'tip append must run exactly one reducer')
     assert((counters.sha256Sync ?? 0) <= 64, 'tip append exceeded 64 hashes')
-    const { facts } = await app.session.peerFacts('app', [tip.id])
+    const { entries } = await app.session.peerEntries('app', [tip.id])
     resetPerfCounters()
     assert((await append()).id === tip.id, 'retry changed the signed fact')
-    const duplicate = await app.session.ingestPeerFacts('app', facts)
+    const duplicate = await app.session.ingestPeerEntries('app', entries.map(({ entry }) => entry))
     assert(duplicate.accepted[0] === tip.id && duplicate.added.length === 0, 'duplicate delivery changed the log')
     assert((perfCounters()['vm.reduce'] ?? 0) === 0, 'retry or duplicate delivery ran a reducer')
     return { ms, vmReduce: counters['vm.reduce'] ?? 0, sha256Sync: counters.sha256Sync ?? 0 }
@@ -258,7 +257,7 @@ async function checkDatalogO1DeltaAndSemiNaive(): Promise<Record<string, number>
 
 /**
  * A page log's authority: admit `members` devices (50 per fact), then time `samples` single-device
- * admission facts end to end (`evaluationOf` + `applyAuthorityFact`, signature check included)
+ * admission facts end to end (`evaluationOf` + `applyAuthorityEntry`, signature check included)
  * and record the incremental Datalog fuel each charged. Devices carry 1952-byte (3904-hex) keys, as
  * ML-DSA-65 devices do.
  */
@@ -282,17 +281,17 @@ function measureAuthorityAdmission(members: number, samples: number): { readonly
   }
   let regs = AuthorityRegisters.initial(genesis)
   let t = 1_000
-  const history: { fact: ReturnType<typeof createAuthorityFact>; timeMs: number }[] = []
+  const history: { entry: ReturnType<typeof createAuthorityEntry>['said']; timeMs: number }[] = []
   const submit = (assertions: AuthorityAssertion[]): { readonly ms: number; readonly fuel: number } => {
     t += 1
-    const fact = createAuthorityFact({ logId, author: owner, authorTimeMs: t, assertions })
+    const { said: entry } = createAuthorityEntry({ logId, author: owner, authorTimeMs: t, assertions })
     const start = performance.now()
-    const res = applyAuthorityFact(genesis, regs, evaluationOf(genesis, regs), fact, t)
+    const res = applyAuthorityEntry(genesis, regs, evaluationOf(genesis, regs), entry, t)
     const ms = performance.now() - start
     assert(res.ok, `authority admission rejected: ${JSON.stringify(res)}`)
     if (!res.ok) throw new Error('unreachable')
     regs = res.registers
-    history.push({ fact, timeMs: t })
+    history.push({ entry, timeMs: t })
     return { ms, fuel: res.evaluation.totalFuel }
   }
   const bulk = members - samples
@@ -378,7 +377,7 @@ async function measureDelegationImport(size: number): Promise<{
     let ms = 0
     for (const [i, grants] of facts.entries()) {
       t += 1
-      const fact = createAuthorityFact({
+      const fact = createAuthorityEntry({
         logId, author: owner, authorTimeMs: t,
         assertions: [{
           relation: 'import', alias: 'home', sourceLogId: home.logId, viewName: 'delegation',
@@ -386,9 +385,9 @@ async function measureDelegationImport(size: number): Promise<{
           cut: cut.cut, grants,
         }],
       })
-      bytes += encodeKernelCbor(fact).length
+      bytes += fact.entry.length
       const start = performance.now()
-      const res = applyAuthorityFact(genesis, regs, evaluationOf(genesis, regs), fact, t)
+      const res = applyAuthorityEntry(genesis, regs, evaluationOf(genesis, regs), fact.said, t)
       ms += performance.now() - start
       assert(res.ok, `delegation import at ${size} rejected: ${JSON.stringify(res)}`)
       if (res.ok) regs = res.registers

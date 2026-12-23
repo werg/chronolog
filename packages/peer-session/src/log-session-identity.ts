@@ -1,7 +1,5 @@
-import { bytesToHex, concatBytes, equalBytes, perfTimeAsync, principalIdHexSync, principalOf, sha256Sync, utf8, type KeyHex, type PrincipalId } from '@chronolog/canonical'
+import { bytesToHex, concatBytes, perfTimeAsync, principalIdHexSync, principalOf, sha256Sync, utf8, type KeyHex, type PrincipalId } from '@chronolog/canonical'
 import {
-  decryptEpochPayload,
-  encryptEpochPayload,
   epochKeyCommitment,
   generateMlKemKeyPair,
   hkdfSha256,
@@ -9,17 +7,9 @@ import {
   mldsa65PublicKeyFromSeedSync,
   mlkemOpenBase,
   mlkemSealBase,
-  signMLDSA65Sync,
 } from '@chronolog/crypto'
 import {
-  decodeKernelCbor,
-  decodeSignedFact,
-  encodeEnvelopeOuterPayload,
   encodeKernelCbor,
-  encodeSignedFact,
-  verifySignedFact,
-  type EncryptedFactEnvelope,
-  type SignedFact,
 } from '@chronolog/kernel'
 
 /**
@@ -185,113 +175,4 @@ export function createPseudonym(seed: Uint8Array = globalThis.crypto.getRandomVa
 /** The hash under which a log lists a pseudonym public key. */
 export function pseudonymHash(publicKey: Uint8Array): string {
   return bytesToHex(sha256Sync(concatBytes(utf8('chronolog/pseudonym/v3:'), publicKey)))
-}
-
-export async function encryptFactForGroup(params: {
-  readonly fact: SignedFact
-  /** The author's signing seed, for the outer signature of a named-author envelope. */
-  readonly authorSigningSeed?: Uint8Array
-  readonly groupKey: Uint8Array
-  readonly epoch: number
-  /**
-   * Seal the author time and the author (signed by the sender's pseudonym instead): what a domain
-   * whose privacy seals author times (`metadataHiddenAt`) sends.
-   */
-  readonly sealMetadata?: boolean
-  /** The sender's pseudonym seed for this epoch; signs a hidden-author envelope. */
-  readonly pseudonymSeed?: Uint8Array
-  readonly paddingBucketBytes?: number
-}): Promise<EncryptedFactEnvelope> {
-  const plaintext = encodeSignedFact(params.fact)
-  const aad = encodeKernelCbor({
-    target: params.fact.target,
-    label: params.fact.label,
-    epoch: params.epoch,
-  })
-  const enc = await encryptEpochPayload(
-    params.groupKey,
-    BigInt(params.epoch),
-    plaintext,
-    aad,
-    undefined,
-    params.paddingBucketBytes !== undefined ? { paddingBucketBytes: params.paddingBucketBytes } : {},
-  )
-  const packedCiphertext = encodeKernelCbor({
-    nonce: enc.nonce,
-    ciphertext: enc.ciphertext,
-  })
-  const hide = params.sealMetadata === true
-  const unsigned: EncryptedFactEnvelope = {
-    v: 1,
-    format: 'chronolog-enc-fact/v1',
-    target: params.fact.target,
-    label: params.fact.label,
-    epoch: params.epoch,
-    author: hide ? null : params.fact.author,
-    authorTime: hide ? null : params.fact.authorTime,
-    ciphertext: packedCiphertext,
-    // What the sealed fact declares, in clear: the service holds it before it settles the envelope
-    ...(params.fact.content !== undefined ? { content: params.fact.content } : {}),
-  }
-  const outer = encodeEnvelopeOuterPayload(unsigned)
-  if (hide) {
-    if (params.pseudonymSeed === undefined) {
-      throw new Error('ENVELOPE_PSEUDONYM_REQUIRED: a hidden-author envelope is signed by the sender pseudonym')
-    }
-    return {
-      ...unsigned,
-      mailboxKey: mldsa65PublicKeyFromSeedSync(params.pseudonymSeed),
-      mailboxTag: signMLDSA65Sync(params.pseudonymSeed, outer),
-    }
-  }
-  if (params.authorSigningSeed === undefined) {
-    throw new Error('ENVELOPE_AUTHOR_SEED_REQUIRED: a named-author envelope carries the author signature')
-  }
-  return { ...unsigned, authorSignature: signMLDSA65Sync(params.authorSigningSeed, outer) }
-}
-
-/**
- * Open an envelope with its group's epoch key and check the fact inside: its signature, label,
- * author and target. `signatureChecked`: the envelope comes from this device's own store, which
- * holds only envelopes whose inner fact it verified (the other checks still run).
- */
-export async function decryptFactFromGroup(
-  envelope: EncryptedFactEnvelope,
-  groupKey: Uint8Array,
-  options: { readonly signatureChecked?: boolean } = {},
-): Promise<SignedFact> {
-  const decoded = decodeKernelCbor(envelope.ciphertext) as Record<string, unknown>
-  const nonce = decoded['nonce']
-  const ciphertext = decoded['ciphertext']
-  if (!(nonce instanceof Uint8Array) || !(ciphertext instanceof Uint8Array)) {
-    throw new Error('ENCRYPTED_ENVELOPE_CORRUPT')
-  }
-  const aad = encodeKernelCbor({
-    target: envelope.target,
-    label: envelope.label,
-    epoch: envelope.epoch,
-  })
-  const plaintext = await perfTimeAsync('decrypt.fact', () => decryptEpochPayload(
-    groupKey,
-    { epoch: BigInt(envelope.epoch), nonce, ciphertext },
-    aad,
-  ))
-  const fact = decodeSignedFact(plaintext)
-  if (options.signatureChecked !== true && !verifySignedFact(fact)) {
-    throw new Error('DECRYPTED_FACT_INVALID_SIGNATURE')
-  }
-  if (fact.label !== envelope.label) {
-    throw new Error('DECRYPTED_FACT_LABEL_MISMATCH')
-  }
-  if (envelope.author !== null && !equalBytes(fact.author, envelope.author)) {
-    throw new Error('DECRYPTED_FACT_AUTHOR_MISMATCH')
-  }
-  if (!equalBytes(encodeKernelCbor(fact.target), encodeKernelCbor(envelope.target))) {
-    throw new Error('DECRYPTED_FACT_TARGET_MISMATCH')
-  }
-  // The service checked the envelope's declarations: the fold reads the fact's, so they are one list
-  if (!equalBytes(encodeKernelCbor(fact.content ?? null), encodeKernelCbor(envelope.content ?? null))) {
-    throw new Error('DECRYPTED_FACT_CONTENT_MISMATCH')
-  }
-  return fact
 }

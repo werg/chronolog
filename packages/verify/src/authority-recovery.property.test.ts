@@ -1,14 +1,14 @@
 import { describe, expect, it } from 'vitest'
 import * as fc from 'fast-check'
 import { combineShares } from '@chronolog/crypto'
-import { encodeKernelCbor } from '@chronolog/kernel'
+import { encodeKernelCbor, type LogEntry } from '@chronolog/kernel'
 import {
   genesisSigners,
   STANDARD_AUTHORITY_RULES_REF,
   STANDARD_ROLES_REF,
   AuthorityRegisters,
-  applyAuthorityFact,
-  createAuthorityFact,
+  applyAuthorityEntry,
+  createAuthorityEntry,
   createGuardians,
   createLogIdentity,
   deriveRecoveryKeyring,
@@ -106,18 +106,18 @@ describe('guardian recovery (Layer 3)', () => {
         trustedIssuers: [issuer.publicKeyHex], maxAttestationSkewMs: 300_000,
       }
       let regs = AuthorityRegisters.initial(genesis)
-      const history: { fact: ReturnType<typeof createAuthorityFact>; timeMs: number }[] = []
+      const history: { entry: LogEntry; timeMs: number }[] = []
       let t = 1_000
       const submit = (author: LogPrincipalIdentity, assertions: AuthorityAssertion[]): string => {
-        const fact = createAuthorityFact({ logId: LOG, author, authorTimeMs: t, assertions })
+        const fact = createAuthorityEntry({ logId: LOG, author, authorTimeMs: t, assertions })
         const before = regs
-        const res = applyAuthorityFact(genesis, regs, evaluateAuthority(genesis, regs), fact, t)
+        const res = applyAuthorityEntry(genesis, regs, evaluateAuthority(genesis, regs), fact.said, t)
         if (!res.ok) {
           expect(regs).toBe(before)
           return res.code
         }
         regs = res.registers
-        history.push({ fact, timeMs: t })
+        history.push({ entry: fact.said, timeMs: t })
         return 'ok'
       }
       // The model

@@ -8,7 +8,7 @@ This document describes computationally verified derivations on page logs. Page-
 
 1. **Derivation.** A `chronolog-drv/v2` node names a pinned `fn`, pinned inputs (private ones salted), params and limits. `profile` says how to re-run it: `quickjs-inline`, `wasi-cas-v1` (including the pinned esbuild-wasm packer), `wasi-proc-v3` (Chronolog-native Wasm OS & resumable process trees over demand-paged `/mnt`, immutable CAS `/pkg`, and `chronolog_proc` imports), or `external` (not re-runnable, so `verifiable: false`).
 2. **Claim.** A signer vouches `{ kind, drvRef, outputRef, runtime }` with an ML-DSA-65 signature.
-3. **Use.** Every client independently verifies the computation. A client that verifies recomputes (`evaluateClaimFacts` with `{ mode: 'replay' }`); a signer or quorum cannot substitute for that result.
+3. **Use.** Every client independently verifies the computation. A client that verifies recomputes (`evaluateClaims` with `{ mode: 'replay' }`); a signer or quorum cannot substitute for that result.
 4. **Challenge.** Anyone who re-derives a different output can dispute the claim in `$builders` (`chronolog/builders:attestedBuilders`). At least two independent verifiers, excluding both parties, settle it.
 5. **Sanction.** Whoever the verdict shows wrong is distrusted or loses roles. Sanctions are reversible state.
 6. **Reopen.** No verdict is final. New verifiers, versions, evidence or proofs reopen it, and a reversal swaps the sanctions. A known-bug `fault` declaration pardons everyone a verdict sanctioned and forces re-derivation of everything that used the buggy function.
@@ -238,14 +238,14 @@ Build receipts and audit receipts are both claims: there is one signer, one veri
 - **Bindings and packages:** a `bind` fact names a module ref (a package's outputRef). The package itself carries no provenance; a `chronolog/registry` release names its `derivation`, and builder claims bind that derivation to the package.
 - **Publications:** a `chronolog/publications` release built from source carries `treeRoot` (the outputRef), `derivation` and a `publication` claim signed by the publisher or a `$builders` builder. The input is the source commit tree, salted when the source is private.
 - **Checkpoints:** an owner or admin device signs a checkpoint of a domain's fold state at its final cut (`session.publishCheckpoint(domain)`); readers start from acceptable checkpoints as the [page-log checkpoint rule](CRDT_CONTRACT.md#page-log-checkpoints-readers-start-from-them) describes.
-- **Claim facts:** `@chronolog/derivations` carries claims, audits and challenges as signed facts on a page log (`signClaimFact`, `signAuditFact`, `signChallengeFact`).
+- **Claims in entries:** `@chronolog/derivations` carries claims and challenges as notes in a page log's entries (`claimNote`, `challengeNote`). A claim about what a write ran stands in the write's own entry; another device's stands in an entry of its own.
 
 ## Verification policy
 
-`evaluateClaimFacts(derivation, claimFacts, policy, replayFn?, sanctionedSigners?)` decides whether a derived output is usable and says on what basis:
+`evaluateClaims(derivation, entries, policy, replayFn?, sanctionedSigners?)` decides whether a derived output is usable and says on what basis:
 
 - `{ mode: 'replay' }` recomputes the derivation (`replayFn`) and accepts only its own result (`basis: 'replay'`). Signed claims are provenance or mismatch evidence; signers whose claims contradict the replay are reported as sanctions (`invalid_claim_output`).
-- `{ mode: 'm-of-n', threshold, trustedSigners }` and `{ mode: 'spot-check', ... }` accept an output that `threshold` trusted signers claim (`basis: 'quorum-trust'`): an explicit trust choice, not independent verification.
+- `{ mode: 'm-of-n', threshold, trustedSigners }` and `{ mode: 'spot-check', ... }` accept an output that `threshold` trusted signers, named by their ids, claim (`basis: 'quorum-trust'`): an explicit trust choice, not independent verification.
 
 The evaluator drops every claim of a signer that signed two outputs for one derivation (`equivocators`), refuses ambiguous quorum ties (`ambiguous: true`) instead of choosing by encounter order, and separates claims signed against an earlier derivation hash (`staleClaims`, never treated as fraud) from conflicting ones. `evaluateDerivation()` and `verifyDerivationOutput()` in `@chronolog/materializer` recompute a derivation with durable `drvHash -> outputHash` memoization. External, non-reproducible build claims remain provenance and cannot produce a verified computation result.
 
@@ -279,7 +279,7 @@ A verifier who voted for a different output is sanctioned as well. Every replica
 
 The sanction policy lives in `$builders`: `sanctions.onRefuted` and `sanctions.onFalseChallenge`, each `'distrust'` (default) or `'revoke-role'`.
 
-- A sanctioned key is recorded in `$builders.distrusted` and emitted as `$builders.sanctioned`. Its future claims are ignored on the page: by `chronolog/publications` (as publisher or claim signer), by challenges and votes, and by clients that pass the distrusted keys to `evaluateClaimFacts` (`sanctionedSigners`).
+- A sanctioned key is recorded in `$builders.distrusted` and emitted as `$builders.sanctioned`. Its future claims are ignored on the page: by `chronolog/publications` (as publisher or claim signer), by challenges and votes, and by clients that pass the distrusted keys to `evaluateClaims` (`sanctionedSigners`).
 - Signer sanctions affect whether its claims count under the relevant governance policy. They do not create a weaker computation-verification mode: every ordinary session snapshot candidate requires independent original-fact replay, regardless of the sealer's status.
 - `revoke-role` also removes the key from `builders`, `auditors` and `verifiers`.
 - A refuted host notary (`kind: 'checkpoint'`) is distrusted like any signer. `session.derivations.sanctions()` lists it with its kind so owner UIs can surface it.

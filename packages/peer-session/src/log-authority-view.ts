@@ -3,16 +3,16 @@ import { authorityGenesisOf } from './log-session-genesis.js'
 import { compareAuthored, foldLogAuthority } from './log-entries.js'
 import type { DomainLogGenesis } from './log-session-types.js'
 import { staticSignerSegments, withWeights, type ResolvedSettlement, type SignerSegment } from './log-anchors.js'
-/** Replay verified authority facts in authored order (authorTime, factId); index registers by author time. */
+/** Replay verified entries of the authority in authored order (time, id); index registers by time. */
 import type { ReferenceResult } from '@chronolog/datalog'
-import { computeFactId, type GuestStanding, type SignedFact } from '@chronolog/kernel'
+import type { GuestStanding, LogEntry } from '@chronolog/kernel'
 import { bytesToHex, sha256Sync } from '@chronolog/canonical'
 import { logCapabilitiesOf } from '@chronolog/protocol'
 import type { Circles } from './circles.js'
 import { can as canOn, capsOf, PAGE, targetKind, type AuthorityState } from '@chronolog/authority'
 import { domainFactKey, factsNamedIn,
   AuthorityRegisters,
-  applyAuthorityFact,
+  applyAuthorityEntry,
   bindingProgramHash,
   authorityPrincipals,
   authorityStateOf,
@@ -24,10 +24,11 @@ import { domainFactKey, factsNamedIn,
   expiriesBefore,
   guestStanding,
   isJoined,
-  partToAssertion,
+  assertionOf,
   signsAs,
   type AuthorityFoldSession,
   type BindRegister,
+  type GuestEntry,
 } from './datalog-authority.js'
 import { checkInlineProgram, PROGRAM_INLINE_MAX_BYTES, ProgramBodies } from './program-bodies.js'
 import { laneOfPolicy, RULE_SOURCE_MAX_BYTES } from './domain-records.js'
@@ -95,11 +96,11 @@ export class LogAuthorityView {
   readonly #initial: AuthorityRegisters
   #base: AuthorityCheckpointBase | null = null
   /** Facts at or before the base, by id: they answer nothing until they are found to be all of them (`completeHistory`). */
-  readonly #past = new Map<string, SignedFact>()
-  /** The registers after each fact of the history through the base, once it is complete. */
+  readonly #past = new Map<string, LogEntry>()
+  /** The registers after each entry of the history through the base, once it is complete. */
   #pastSnapshots: ReadonlyMap<number, AuthorityRegisters> | null = null
-  /** Every authority fact this replica holds, by fact id. */
-  readonly #facts = new Map<string, SignedFact>()
+  /** Every authority entry this replica holds, by entry id. */
+  readonly #entries = new Map<string, LogEntry>()
   /** Facts refused as late (`decideDomain`): never folded. */
   #excluded: ReadonlySet<string> = new Set()
   #timeline: ReturnType<typeof foldLogAuthority> | undefined
@@ -108,18 +109,18 @@ export class LogAuthorityView {
   #version = 0
   /** A fold that this device could not finish may have left a part of itself in `#fold`: the next one starts again. */
   #torn = false
-  /** Program bodies authority facts carried inline (registry entries, rule sets, hooks), checked against their refs. */
+  /** Program bodies authority entries carried inline (registry entries, rule sets, hooks), checked against their refs. */
   readonly programs = new ProgramBodies()
 
-  readonly #onFact: ((id: string) => void) | undefined
+  readonly #onEntry: ((id: string) => void) | undefined
 
-  /** `onFact` hears the id of each fact as it is first taken. */
-  constructor(genesis: DomainLogGenesis, onFact?: (id: string) => void) {
+  /** `onEntry` hears the id of each entry as it is first taken. */
+  constructor(genesis: DomainLogGenesis, onEntry?: (id: string) => void) {
     this.#genesis = genesis
-    this.#onFact = onFact
+    this.#onEntry = onEntry
     this.#initial = AuthorityRegisters.initial(authorityGenesisOf(genesis))
   }
-  get size(): number { return (this.#base?.entryCount ?? 0) + this.#facts.size }
+  get size(): number { return (this.#base?.entryCount ?? 0) + this.#entries.size }
   /** Installed authority checkpoint base, if this replica started from one instead of genesis. */
   get base(): AuthorityCheckpointBase | null { return this.#base }
   /**
@@ -129,12 +130,12 @@ export class LogAuthorityView {
   get startsAtMs(): number { return this.#base === null || this.#pastSnapshots !== null ? Number.NEGATIVE_INFINITY : this.#base.throughMs }
   /** Changes whenever the fold changes. */
   get version(): number { return this.#version }
-  has(factId: string): boolean { return this.#facts.has(factId) }
+  has(factId: string): boolean { return this.#entries.has(factId) }
   latest(): AuthorityAt { return this.atTime(this.latestTimeMs) }
-  /** The authority facts held (refused ones included). */
-  facts(): ReadonlyMap<string, SignedFact> { return this.#facts }
+  /** The authority entries held (refused ones included). */
+  entries(): ReadonlyMap<string, LogEntry> { return this.#entries }
 
-  /** Start this authority view, which holds no fact up to `base.throughMs`, from a verified checkpoint base; later facts fold on top. */
+  /** Start this authority view, which holds no entry up to `base.throughMs`, from a verified checkpoint base; later entries fold on top. */
   installBase(base: AuthorityCheckpointBase): void {
     const before = { base: this.#base, past: [...this.#past], pastSnapshots: this.#pastSnapshots }
     this.#base = base
@@ -146,7 +147,7 @@ export class LogAuthorityView {
           checkInlineProgram(ref, bytes, Math.max(PROGRAM_INLINE_MAX_BYTES, RULE_SOURCE_MAX_BYTES))
           this.programs.putInline(ref, bytes, Math.max(PROGRAM_INLINE_MAX_BYTES, RULE_SOURCE_MAX_BYTES))
         } catch {
-          // Ignore mismatched inline bodies; the fold refuses any fact referencing them
+          // Ignore mismatched inline bodies; the fold refuses any entry referencing them
         }
       }
     }
@@ -166,72 +167,71 @@ export class LogAuthorityView {
     }
   }
 
-  /** Keep facts at or before the base (their signatures checked by the caller) towards its history. */
-  keepPast(facts: readonly SignedFact[]): void {
+  /** Keep entries at or before the base (their signatures checked by the caller) towards its history. */
+  keepPast(entries: readonly LogEntry[]): void {
     if (this.#pastSnapshots !== null) return
-    for (const fact of facts) this.#past.set(computeFactId(fact), fact)
+    for (const entry of entries) this.#past.set(entry.id, entry)
   }
 
-  /** The facts kept towards the base's history. */
-  pastFacts(): readonly SignedFact[] { return [...this.#past.values()] }
+  /** The entries kept towards the base's history. */
+  pastEntries(): readonly LogEntry[] { return [...this.#past.values()] }
 
   /**
-   * Take the facts kept (`keepPast`) for the history the base stands for. `complete`: they are, and from then on this view answers for every
+   * Take the entries kept (`keepPast`) for the history the base stands for. `complete`: they are, and from then on this view answers for every
    * time. `other`: they aren't those it was made of, by the digest in its registers. `wrong`: they are, and come to other registers.
    */
-  completeHistory(facts = this.pastFacts()): 'complete' | 'other' | 'wrong' {
+  completeHistory(entries = this.pastEntries()): 'complete' | 'other' | 'wrong' {
     const base = this.#base
     if (base === null || this.#pastSnapshots !== null) return 'complete'
-    const history = foldLogAuthority(this.#genesis, facts, undefined, true)
+    const history = foldLogAuthority(this.#genesis, entries)
     if (history.registers.history !== base.registers.history) return 'other'
     if (authorityRegistersDigest(history.registers) !== authorityRegistersDigest(base.registers)) return 'wrong'
     this.#past.clear()
-    for (const fact of facts) { this.#past.set(computeFactId(fact), fact); this.#keepInlineBodies(fact) }
+    for (const entry of entries) { this.#past.set(entry.id, entry); this.#keepInlineBodies(entry) }
     this.#pastSnapshots = history.snapshots
     this.#times.clear()
     return 'complete'
   }
 
-  /** The digest of every fact applied through `throughMs` (`AuthorityRegisters.history`), or through the start where that is later. */
+  /** The digest of every entry applied through `throughMs` (`AuthorityRegisters.history`), or through the start where that is later. */
   historyThrough(throughMs: number): string { return this.registersAt(Math.max(throughMs, this.startsAtMs, 0)).history }
 
-  /** Take authority facts whose signatures the caller verified (they are not checked again on any refold); returns how many were new. */
-  ingest(facts: readonly SignedFact[]): number {
-    const fresh: { readonly fact: SignedFact; readonly id: string; readonly t: number }[] = []
-    for (const fact of facts) {
-      const id = computeFactId(fact)
-      if (this.#facts.has(id)) continue
-      this.#facts.set(id, fact)
-      this.#onFact?.(id)
-      this.#keepInlineBodies(fact)
-      fresh.push({ fact, id, t: fact.authorTime ?? 0 })
+  /** Take authority entries whose signatures the caller verified (they are not checked again on any refold); returns how many were new. */
+  ingest(entries: readonly LogEntry[]): number {
+    const fresh: LogEntry[] = []
+    for (const entry of entries) {
+      if (this.#entries.has(entry.id)) continue
+      this.#entries.set(entry.id, entry)
+      this.#onEntry?.(entry.id)
+      this.#keepInlineBodies(entry)
+      fresh.push(entry)
     }
     if (fresh.length > 0) {
       this.#orUndo(() => { if (this.#torn || !this.#extend(fresh)) this.#refold() }, () => {
         // Not folded, so not held: they are new when they come again
-        for (const { id } of fresh) this.#facts.delete(id)
+        for (const { id } of fresh) this.#entries.delete(id)
       })
     }
     return fresh.length
   }
 
   /**
-   * Fold facts dated after every folded one onto the end of the timeline: the same fold a replay
-   * makes, without checking and evaluating every earlier authority fact again. False (nothing
+   * Fold entries dated after every folded one onto the end of the timeline: the same fold a replay
+   * makes, without checking and evaluating every earlier authority entry again. False (nothing
    * changed) when one of them sorts inside the timeline: the caller folds from the start.
    */
-  #extend(fresh: readonly { readonly fact: SignedFact; readonly id: string; readonly t: number }[]): boolean {
+  #extend(fresh: readonly LogEntry[]): boolean {
     const timeline = this.#timeline
     if (timeline === undefined) return false
-    const rows = fresh.filter(r => !this.#excluded.has(r.id)).sort(compareAuthored)
+    const rows = fresh.filter(e => !this.#excluded.has(e.id)).map(entry => ({ entry, id: entry.id, t: entry.head.at! })).sort(compareAuthored)
     if (rows.length > 0 && rows[0]!.t <= timeline.latestTimeMs) return false
     const rules = authorityGenesisOf(this.#genesis)
     let { registers, evaluation, latestTimeMs } = timeline
     const fold = this.#fold
     const snapshots = new Map(timeline.snapshots)
-    for (const { fact, id, t } of rows) {
+    for (const { entry, t } of rows) {
       latestTimeMs = Math.max(latestTimeMs, t)
-      const result = applyAuthorityFact(rules, registers, evaluation, fact, t, true, fold, id)
+      const result = applyAuthorityEntry(rules, registers, evaluation, entry, t, fold)
       if (result.ok) {
         registers = result.registers
         if (fold === undefined) evaluation = result.evaluation
@@ -245,7 +245,7 @@ export class LogAuthorityView {
     return true
   }
 
-  /** Leave out facts refused as late; returns whether the fold changed. */
+  /** Leave out entries refused as late; returns whether the fold changed. */
   exclude(refused: ReadonlySet<string>): boolean {
     if (refused.size === this.#excluded.size && [...refused].every(id => this.#excluded.has(id))) return false
     const before = this.#excluded
@@ -254,19 +254,19 @@ export class LogAuthorityView {
     return true
   }
 
-  /** Keep the inline program bodies a fact carries that match their refs (the fold decides whether the fact counts). */
-  #keepInlineBodies(fact: SignedFact): void {
+  /** Keep the inline program bodies an entry carries that match their refs (the fold decides whether the entry counts). */
+  #keepInlineBodies(entry: LogEntry): void {
     const keep = (ref: string, bytes: Uint8Array, maxBytes: number): void => {
       try {
         checkInlineProgram(ref, bytes, maxBytes)
         this.programs.putInline(ref, bytes, maxBytes)
       } catch {
-        // A body that does not stand for its ref is not kept; the fold refuses its fact
+        // A body that does not stand for its ref is not kept; the fold refuses its entry
       }
     }
-    for (const part of fact.parts) {
-      if (part.kind !== 'assertion' || (part.relation !== 'registry_entry' && part.relation !== 'authority_rules')) continue
-      const a = partToAssertion(part)
+    for (const statement of entry.says) {
+      if (statement.relation !== 'registry_entry' && statement.relation !== 'authority_rules') continue
+      const a = assertionOf(statement)
       if (a?.relation === 'registry_entry' && a.body !== undefined) keep(a.ref, a.body, a.registry === 'rules' ? RULE_SOURCE_MAX_BYTES : PROGRAM_INLINE_MAX_BYTES)
       if (a?.relation === 'authority_rules') {
         if (a.source !== undefined) keep(a.rules, utf8(a.source), RULE_SOURCE_MAX_BYTES)
@@ -286,7 +286,7 @@ export class LogAuthorityView {
     if (this.#timeline !== undefined) yield* this.#timeline.snapshots
   }
 
-  /** The registers after every fact this replica folded: each register's whole segment history. */
+  /** The registers after every entry this replica folded: each register's whole segment history. */
   #latestRegisters(): AuthorityRegisters {
     return this.#timeline?.registers ?? this.#base?.registers ?? this.#initial
   }
@@ -310,9 +310,8 @@ export class LogAuthorityView {
   #refold(): void {
     const folded = perfTime('fold.authority', () => foldLogAuthority(
       this.#genesis,
-      [...this.#facts].filter(([id]) => !this.#excluded.has(id)).map(([, f]) => f),
+      [...this.#entries.values()].filter(e => !this.#excluded.has(e.id)),
       undefined,
-      true,
       this.#base ?? undefined,
     ))
     this.#timeline = folded
@@ -345,7 +344,7 @@ export class LogAuthorityView {
       const { signers, weights } = setOf(regs, ms)
       const last = segments.at(-1)!
       if (signers.length === last.signers.length && signers.every((s, i) => s === last.signers[i])) continue
-      // The state after the facts at `ms` holds for author times after it
+      // The state after the entries at `ms` holds for author times after it
       const next = { from: ms + 1, signers, ...(weights !== undefined ? { weights } : {}) }
       if (last.from === ms + 1) segments[segments.length - 1] = next
       else segments.push(next)
@@ -438,23 +437,23 @@ export class LogAuthorityView {
 
   /**
    * The standing of a key that has not joined writing `topic` at `cutTimeMs` (`guestStanding`), from
-   * the fact itself: a guest's, or, on a page open to it, a joining member's with its role's words.
+   * the entry itself: a guest's, or, on a page open to it, a joining member's with its role's words.
    */
-  guest(fact: SignedFact, topic: string, cutTimeMs: number, timeMs: number): GuestStanding | undefined {
+  guest(entry: GuestEntry, topic: string, cutTimeMs: number, timeMs: number): GuestStanding | undefined {
     const at = this.atTime(cutTimeMs)
     // A joined device writes as itself: the common case answers from one lookup
-    if (isJoined(at.registers, bytesToHex(fact.author))) return undefined
-    const standing = guestStanding(authorityGenesisOf(this.#genesis), at.registers, fact, topic, timeMs)
+    if (isJoined(at.registers, entry.by)) return undefined
+    const standing = guestStanding(authorityGenesisOf(this.#genesis), at.registers, entry, topic, timeMs)
     if (standing === undefined) return undefined
     const { joins, ...guest } = standing
     return joins === undefined ? guest : { account: standing.account, joins: { words: wordsOf(joins.caps, standing.account ?? undefined, at.registers.capabilities) } }
   }
 
-  /** Whether `signerHex` holds `decide` on the page at `cutTimeMs` (a member, or a guest by the credential its fact carries). */
+  /** Whether `signerHex` holds `decide` on the page at `cutTimeMs` (a member, or a guest by the credential its entry carries). */
   canDecideDerivation(
     signerHex: string,
     cutTimeMs: number,
-    opts?: { readonly fact?: Pick<SignedFact, 'author' | 'parts' | 'target'>; readonly timeMs?: number },
+    opts?: { readonly entry?: GuestEntry; readonly timeMs?: number },
   ): boolean {
     const at = this.atTime(cutTimeMs)
     return canDecideDerivation(authorityGenesisOf(this.#genesis), at.registers, signerHex, opts)
@@ -465,7 +464,7 @@ export class LogAuthorityView {
     return this.atTime(cutTimeMs).registers.accountOf(deviceHex)
   }
 
-  /** Whether the fact or entry `id` of `domain` was withdrawn (`withdraw`) as of `cutTimeMs` (now, where absent). */
+  /** Whether the entry `id` of `domain` was withdrawn (`withdraw`) as of `cutTimeMs` (now, where absent). */
   withdrawn(domain: string, id: string, cutTimeMs?: number): boolean {
     const { withdrawn } = cutTimeMs === undefined ? this.latest().registers : this.atTime(cutTimeMs).registers
     return withdrawn.size > 0 && withdrawn.has(domainFactKey(domain, id))
@@ -477,7 +476,7 @@ export class LogAuthorityView {
     return Math.max(...[...factsNamedIn(withdrawn, domain)].map(id => withdrawn.get(domainFactKey(domain, id))!), Number.NEGATIVE_INFINITY)
   }
 
-  /** The height that settled the fact or entry `id` of `domain` whose content is hidden (`hide`) now; undefined: it is not. */
+  /** The height that settled the entry `id` of `domain` whose content is hidden (`hide`) now; undefined: it is not. */
   hidden(domain: string, id: string): number | undefined {
     const { hidden } = this.latest().registers
     return hidden.size === 0 ? undefined : hidden.get(domainFactKey(domain, id))

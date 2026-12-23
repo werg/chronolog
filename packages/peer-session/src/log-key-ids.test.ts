@@ -1,8 +1,6 @@
 import { MemoryBytesStore } from '@chronolog/records'
 import { describe, expect, it } from 'vitest'
-import { bytesToHex, hexToBytes, principalOf, type KeyHex } from '@chronolog/canonical'
-import type { SignedFact } from '@chronolog/kernel'
-import { LinkKeyIds, PeerFactProtocolError, type PeerFactMessage } from './log-peer-facts.js'
+import type { KeyHex } from '@chronolog/canonical'
 import { LogService, createLog, createLogIdentity } from './log-session.js'
 import { LOG_SIGNAL_MAX_CLOCK_OFFSET_MS, LogSignalAuthorUnknownError, decodeLogSignalFrame, signLogSignalFrame, type LogSignalFrameFields } from './log-signal-frame.js'
 import { LogSignals, type LogSignalsHost } from './log-signals.js'
@@ -114,26 +112,5 @@ describe('signal frames by key id', () => {
     await expect(service.relaySignalFrame(logId, signLogSignalFrame(stranger.signingSeed, fields(stranger, 1, 'hi', logId)).bytes)).rejects.toThrow('SIGNAL_AUTHOR_UNKNOWN')
     // By its whole key the stranger is known, and refused for what it is: not a reader
     await expect(service.relaySignalFrame(logId, signLogSignalFrame(stranger.signingSeed, fields(stranger, 2, 'hi', logId), stranger.publicKeyHex).bytes)).rejects.toThrow('SIGNAL_UNAUTHORIZED')
-  })
-})
-
-describe('fact lane key ids', () => {
-  const key = () => createLogIdentity().publicKeyHex
-  const facts = (authors: readonly string[]): PeerFactMessage =>
-    ({ t: 'facts', d: 'feed', facts: authors.map((a, i) => ({ author: hexToBytes(a), seq: i }) as unknown as SignedFact) })
-  const authorsOf = (m: PeerFactMessage) => (m.t === 'facts' ? m.facts.map(f => bytesToHex(f.author)) : [])
-
-  it('an id the link never carried is a violation, and a message that was never sent carried nothing', () => {
-    const self = key(), peer = key(), third = key()
-    const rx = new LinkKeyIds({ own: peer, peer: principalOf(self) })
-    const unknown = { t: 'facts', d: 'feed', facts: [{ author: hexToBytes(principalOf(third)) }] } as unknown as PeerFactMessage
-    expect(() => rx.expand(unknown)).toThrow(PeerFactProtocolError)
-    expect(() => rx.expand(unknown)).toThrow('PEER_FACT_KEY_UNKNOWN')
-    // Compressed but not committed (it failed to encode): the key still goes whole next time
-    const tx = new LinkKeyIds({ own: self, peer: principalOf(peer) })
-    tx.compress(facts([third]))
-    const next = tx.compress(facts([third]))
-    expect(next.carried).toEqual([principalOf(third)])
-    expect(authorsOf(rx.expand(next.message))).toEqual([third])
   })
 })

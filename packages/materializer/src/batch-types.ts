@@ -143,7 +143,7 @@ export interface BatchFact extends BatchBytes {
   readonly id: Uint8Array
   /** The hash by which the log names the request (32 bytes, `commit('request', …)`). The ids of its effects are made from it. */
   readonly request: Uint8Array
-  /** The public key that signed the fact, if one did. */
+  /** The id of the key that signed the entry (32 bytes, `principalIdSync`), if one did. */
   readonly author?: Uint8Array
   /** The time that counts (ms): the one of its batch, for all its facts alike, where a log orders in batches; never the author's date there. */
   readonly atMs: number
@@ -345,6 +345,11 @@ export interface BatchAbout {
   readonly adopts: readonly { readonly module: string; readonly how: 'same' | 'converts' }[]
   /** Instructions for each unit of fuel, before a fact is run alone. */
   readonly guard: number
+  /**
+   * Its commands count only in an entry whose part `approved` says that its author was asked about exactly them. The host sees to
+   * that, at the entry's place, before the program runs. The module writes the field only as `true`.
+   */
+  readonly approves: boolean
 }
 
 /** What a call may ask of the caller. Both answer at once, or throw one of the errors above. */

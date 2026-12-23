@@ -7,7 +7,7 @@ import { AuthorityTree } from './authority-tree.js'
 import { readStatement, writeStatement } from './authority-relations.js'
 import { decodeRecord, encodeRecord } from './log-session-storage.js'
 import { changeCircle, circleId, circlesLeftWithoutKeeper, settleCircles, CIRCLE_MAX_MEMBERS, CIRCLE_MAX_STARTED, type CircleAssertion, type Circles } from './circles.js'
-import { admitAs, admitKeyringAs, applyAuthorityFact, authorityStateOf, AuthorityRegisters, createAuthorityFact, deviceSubjectOf, evaluationOf, groupAdmits, signJoinAttestation, type AuthorityAssertion } from './datalog-authority.js'
+import { admitAs, admitKeyringAs, applyAuthorityEntry, authorityStateOf, AuthorityRegisters, createAuthorityEntry, deviceSubjectOf, evaluationOf, groupAdmits, signJoinAttestation, type AuthorityAssertion } from './datalog-authority.js'
 import { authorityGenesisOf } from './log-session-genesis.js'
 import { buildLogGenesis, createLogIdentity, type LogPrincipalIdentity } from './log-session.js'
 
@@ -95,8 +95,8 @@ describe('circles in the log', () => {
     /** 'ok', or the code and reason of the refusal. */
     try(by: LogPrincipalIdentity, ...assertions: AuthorityAssertion[]): string {
       this.time += 1
-      const fact = createAuthorityFact({ logId: this.genesis.logId, author: by, authorTimeMs: this.time, assertions })
-      const result = applyAuthorityFact(this.rules, this.regs, evaluationOf(this.rules, this.regs), fact, this.time)
+      const fact = createAuthorityEntry({ logId: this.genesis.logId, author: by, authorTimeMs: this.time, assertions })
+      const result = applyAuthorityEntry(this.rules, this.regs, evaluationOf(this.rules, this.regs), fact.said, this.time)
       if (!result.ok) return `${result.code}: ${result.reason}`
       this.regs = result.registers
       return 'ok'

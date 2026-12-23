@@ -4,14 +4,16 @@ import { readFileSync } from 'node:fs'
 import { bytesToHex, encodeCanonicalCbor, hexToBytes, utf8 } from '@chronolog/canonical'
 import { judgeMessage } from '../../materializer/src/batch-messages.js'
 import { bad, config, del, fact, genesis as rows, get, give, judged, many, pay, put, set } from '../../materializer/src/batch-program.test-support.js'
-import type { SignedFact } from '@chronolog/kernel'
 import { QuickJsSandbox } from '@chronolog/materializer'
 import {
-  admitAs, batchConfig, buildLogGenesis, createAuthorityFact, createLog, createLogIdentity, encryptFactForGroup, generateEpochKey, groupEpoch, LogApplicationSession, LogService, LogSession, notaryPolicy, putGenesis, reconcilePeerSessions, stateRootOf, type BatchChanges, type DomainLogGenesis, type LogPrincipalIdentity, type LogSessionSnapshot, type StateRef,
+  admitAs, batchConfig, buildLogGenesis, createAuthorityEntry, createLog, createLogIdentity, generateEpochKey, groupEpoch, LogApplicationSession, LogService, LogSession, notaryPolicy, putGenesis, reconcilePeerSessions, stateRootOf, type BatchChanges, type DomainLogGenesis, type LogPrincipalIdentity, type LogSessionSnapshot, type StateRef,
 } from '@chronolog/peer-session'
+import { decodeAnyEntry } from '@chronolog/kernel'
 import { ContentAddressedStore, MemoryBytesStore, putBlobDag, readBlobDag } from '@chronolog/records'
 import { check } from '../../state-tree/src/index.js'
 import { afterAll, describe, expect, it } from 'vitest'
+import { give as giveTo, held, sealed as sealedBy } from '../../peer-session/src/entries.fixture.js'
+import type { AuthoredEntry } from '../../peer-session/src/datalog-authority.js'
 
 const DOMAIN = 'bank', AUTHORITY = 'authority', SLACK = 200, TOPICS = ['t0', 't1', 't2'], READ = 'fixture/read/1'
 const WASM = new Uint8Array(readFileSync(new URL('../../materializer/src/fixtures/batch-program/program.wasm', import.meta.url)))
@@ -54,7 +56,7 @@ class Shelf extends MemoryBytesStore {
 
 async function setUp(sealed: boolean, people: readonly string[] = PEOPLE, store?: MemoryBytesStore, bind = true) {
   const clock = { t: 1_000_000 }
-  const { genesis, facts } = buildLogGenesis({
+  const { genesis, entries: facts } = buildLogGenesis({
     creator: owner, creatorAccountId: 'owner', createdAtMs: clock.t, finality: { signers: { roles: ['owner'] }, slackMs: SLACK, intervalMs: 0 },
     domains: [domainOf(sealed)], ...groupsOf(sealed),
     initialAuthority: [...admitAs(writer.publicKeyHex, 'writer'), ...[reader, other].flatMap(r => admitAs(r.publicKeyHex, 'reader'))],
@@ -63,7 +65,7 @@ async function setUp(sealed: boolean, people: readonly string[] = PEOPLE, store?
   const open = (identity: LogPrincipalIdentity, store?: MemoryBytesStore, log: DomainLogGenesis = genesis) =>
     giveKeys(new LogSession({ logId: log.logId, genesis: log, identity, domains: log.domains, modules: { cas, sandbox }, now: () => clock.t, ...(store === undefined ? {} : { store }) }))
   const a = open(owner, store)
-  await a.ingestPeerFacts(AUTHORITY, facts)
+  await giveTo(a, AUTHORITY, facts)
   clock.t += 1
   if (bind) expect(await a.bindTopic({ domain: DOMAIN, topic: TOPICS, module, ...await bindingOf(people) })).toMatchObject({ ok: true })
   const reopen = (identity: LogPrincipalIdentity, store: MemoryBytesStore) =>
@@ -93,16 +95,14 @@ async function bindAnyway(s: LogSession, nowMs: number, { topic: topics, ...rest
   const bound = s.bindings().find(b => b.topics.includes('t0')), own = { topics, exportName: 'default', imports: {}, builtins: {}, ...rest }
   const assertion = bound === undefined ? { relation: 'bind' as const, domain: DOMAIN, initialState: null, ...own }
     : { relation: 'rebind' as const, ...own, from: { programHash: bound.programHash, revision: bound.revision } }
-  const written = createAuthorityFact({ logId: s.logId, author: owner, authorTimeMs: nowMs, assertions: [assertion] })
-  if (host === undefined) await s.ingestPeerFacts(AUTHORITY, [written])
-  else expect(await host.submitAuthorityFact(s.logId, written, {})).toMatchObject({ ok: true })
+  const written = createAuthorityEntry({ logId: s.logId, author: owner, authorTimeMs: nowMs, assertions: [assertion] })
+  if (host === undefined) await giveTo(s, AUTHORITY, [written])
+  else expect(await host.submitAuthorityEntry(s.logId, written, {})).toMatchObject({ ok: true })
 }
 /** Gives these facts to `to` as its peers do: in a private domain sealed, by their writers and under the last key. */
-async function hand(facts: readonly SignedFact[], to: LogSession, epoch = 1): Promise<void> {
-  if (facts[0]?.label !== GROUP) { await to.ingestPeerFacts(DOMAIN, facts); return }
-  await to.ingestPeerEnvelopes(DOMAIN, await Promise.all(facts.map(fact => encryptFactForGroup({
-    fact, authorSigningSeed: [owner, writer].find(w => bytesToHex(fact.author) === w.publicKeyHex)!.signingSeed, groupKey: KEYS[epoch - 1]!, epoch, sealMetadata: false,
-  }))))
+async function hand(entries: readonly AuthoredEntry[], to: LogSession, epoch = 1): Promise<void> {
+  if (to.peerDomain(DOMAIN)!.privacy.content === 'public') { await giveTo(to, DOMAIN, entries); return }
+  await giveTo(to, DOMAIN, await Promise.all(entries.map(async e => 'sealing' in decodeAnyEntry(e.entry) ? e : sealedBy(e, [owner, writer].find(w => w.id === e.said.by)!, { group: GROUP, epoch, key: KEYS[epoch - 1]! }))))
 }
 /** A device that has just heard of all that `s` holds. */
 async function coldCopy(s: LogSession, open: (identity: LogPrincipalIdentity) => LogSession, epochs = 1): Promise<LogSession> {
@@ -163,7 +163,7 @@ describe.each([['public', false], ['private', true]])('a session with a batch pr
     for (let lose = 0; lose < asked; lose++) for (const once of [true, false]) {
       const { s, store } = await states(lose)
       store.found = once
-      await hand([first.fact], s)
+      await hand([held(whole.s, DOMAIN, first.factId)!], s)
       expect(store.asked).toBeGreaterThan(lose)
       if (once) expect(stateRootOf(s.getEngine(DOMAIN)), `read ${lose}`).toBe(one)
       else {
@@ -173,7 +173,7 @@ describe.each([['public', false], ['private', true]])('a session with a batch pr
         expect(stateRootOf(s.getEngine(DOMAIN))).toBe(was)
         store.found = true
       }
-      await hand([second.fact], s)
+      await hand([held(whole.s, DOMAIN, second.factId)!], s)
       expect(s.interruptedFolds.size).toBe(0)
       expect(stateRootOf(s.getEngine(DOMAIN)), `read ${lose}`).toBe(two)
       await s.close()
@@ -355,7 +355,7 @@ describe.each([['public', false], ['private', true]])('a session with a batch pr
     ['its own bytes are none it knows', async () => ({ config: batchConfig(new Uint8Array([1])) })],
   ])('refuses each command where %s, and the log goes on', async (_why, wrong) => {
     const { clock, open, module, facts } = await setUp(sealed, PEOPLE, undefined, false), s = open(owner)
-    await s.ingestPeerFacts(AUTHORITY, facts)
+    await giveTo(s, AUTHORITY, facts)
     clock.t += 1
     const binding = { topic: TOPICS, module, ...await bindingOf(PEOPLE), ...await wrong() }
     expect(await s.bindTopic({ domain: DOMAIN, ...binding })).toMatchObject({ ok: false, code: 'BATCH_GENESIS_REFUSED' })
@@ -396,13 +396,13 @@ describe.each([['public', false], ['private', true]])('a session with a batch pr
 
   it('takes over all topics of a template at once, or none, and those that come later are there too', async () => {
     const clock = { t: 1_000_000 }, crowd = Array.from({ length: 200 }, (_, i) => `p${i}`), own = config({ split: 2n ** 63n + 60n })
-    const { genesis, facts } = buildLogGenesis({
+    const { genesis, entries: facts } = buildLogGenesis({
       creator: owner, creatorAccountId: 'owner', createdAtMs: clock.t, finality: { signers: { roles: ['owner'] }, slackMs: SLACK, intervalMs: 0 },
       domains: [{ ...domainOf(sealed), topics: ['row/*'] }], ...groupsOf(sealed), initialAuthority: [...admitAs(writer.publicKeyHex, 'writer'), ...admitAs(other.publicKeyHex, 'reader')],
     })
     const open = (identity: LogPrincipalIdentity) => giveKeys(new LogSession({ logId: genesis.logId, genesis, identity, domains: genesis.domains, modules: { cas, sandbox }, now: () => clock.t }))
     const a = open(owner), module = `cas:sha256-${await cas.put(WASM, [], 'public')}`, bound = (next: string) => ({ ...program(next, own), topic: 'row/*' })
-    await a.ingestPeerFacts(AUTHORITY, facts)
+    await giveTo(a, AUTHORITY, facts)
     clock.t += 1
     expect(await a.bindTopic({ domain: DOMAIN, topic: 'row/*', module, ...await bindingOf(crowd), config: batchConfig(own) })).toMatchObject({ ok: true })
     const write = async (input: Uint8Array) => { clock.t += 10; return a.authorCommand({ domain: DOMAIN, topic: (await a.boundOf(DOMAIN, 'row/0', input))!.topics[0]!.name, command: 'entry', input }) }
@@ -481,7 +481,7 @@ describe.each([['public', false], ['private', true]])('a session with a batch pr
     for (const s of [a, cold]) await s.close()
   })
 
-  it.runIf(sealed)('stops where it lacks a key, and goes on when it has it', async () => {
+  if (sealed) it('stops where it lacks a key, and goes on when it has it', async () => {
     const { a, clock, open, module } = await setUp(sealed)
     clock.t += 10
     await send(a, pay('p1', 'p2', 30))
@@ -491,14 +491,14 @@ describe.each([['public', false], ['private', true]])('a session with a batch pr
     // The next program converts the topics, and writes them with the new key
     expect(await a.rebindTopic(program(await nextVersion(module)))).toMatchObject({ ok: true })
     clock.t += 10
-    const root = stateRootOf(a.getEngine(DOMAIN)), { fact } = await send(a, give('p1', 'p3', 5)), cold = open(createLogIdentity())
-    await cold.ingestPeerFacts(AUTHORITY, a.heldFacts(AUTHORITY)!)
-    const [first] = a.heldFacts(DOMAIN)!
+    const root = stateRootOf(a.getEngine(DOMAIN)), { factId } = await send(a, give('p1', 'p3', 5)), cold = open(createLogIdentity())
+    await giveTo(cold, AUTHORITY, a.heldEntries(AUTHORITY)!)
+    const [first] = a.heldEntries(DOMAIN)!
     await hand([first!], cold, 1)
     expect(cold.interruptedFolds.get(DOMAIN)).toMatchObject({ reason: 'key-missing' })
     giveKeys(cold, 2)
     await hand([first!], cold, 2)
-    await hand([fact], cold, 2)
+    await hand([held(a, DOMAIN, factId)!], cold, 2)
     expect(cold.interruptedFolds.size).toBe(0)
     expect([await balance(cold, 'p1'), await balance(cold, 'p3')]).toEqual([965, 1_005])
     expect(stateRootOf(cold.getEngine(DOMAIN))).toBe(stateRootOf(a.getEngine(DOMAIN)))

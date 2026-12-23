@@ -10,11 +10,12 @@ import { AUTHORITY_DOMAIN } from './datalog-authority.js'
 import type { SequenceCertificate } from './settled-sequence.js'
 import type { ContactTime, GivenUp } from './contact-clock.js'
 import type { SettledBatch } from './sequence-runtime.js'
-/** Durable device state: genesis, entries as received and bodies, votes, checkpoints, service cursors, unsent facts and private keys. */
-import type { EncryptedFactEnvelope, SignedFact } from '@chronolog/kernel'
-import { decodeKernelCbor, decodeSignedFact, encodeKernelCbor, encodeSignedFact } from '@chronolog/kernel'
+/** Durable device state: genesis, entries as received and bodies, votes, checkpoints, service cursors, unsent entries and private keys. */
+import { decodeKernelCbor, encodeKernelCbor, type LogEntry } from '@chronolog/kernel'
+import { keptEntry } from './entry-log.js'
+import { commandTopics } from './log-session-derivations.js'
 import { BYTES_STORE_CONDITIONAL_BATCH_LIMIT, deleteBytesMany, readBytesMany, writeBytesMany, type BytesStore, type BytesStoreEntry } from '@chronolog/records'
-import { bytesToHex, sha256Sync, type PrincipalId } from '@chronolog/canonical'
+import { bytesToHex, type PrincipalId } from '@chronolog/canonical'
 import { CHRONOLOG_PROTOCOL } from '@chronolog/protocol'
 import { genesisBytes } from './genesis-parts.js'
 
@@ -47,62 +48,51 @@ function moveParts(changes: readonly RowChange[]): RowChange[][] {
   }
   return parts
 }
+/**
+ * A write of this device nobody has taken yet. With `row.unsent` no link and no service was ever given it, so it can still
+ * be written again at another time. The mark is taken off, durably, before it first goes anywhere (`handOut`); without it
+ * somebody may hold it.
+ */
 export interface StoredOutboxItem {
   readonly seq: number
   readonly domain: string
   readonly factId: string
-  readonly fact: SignedFact
-  readonly authoredEpoch?: number
+  readonly row: KeptEntry
   /** The session that wrote it and sends it while it lives (`OutboxWriters`). */
   readonly writer?: string
-  /**
-   * The envelope a private write was last sealed in (`putOutboxEnvelope`): sent again as the same
-   * bytes after a reopen, so a service that stored it before its answer was lost knows it again.
-   * Read back only while it hashes to `envelopeDigest`.
-   */
-  readonly envelope?: EncryptedFactEnvelope
-  readonly envelopeDigest?: string
-  /**
-   * No link and no service was ever given it, so it can still be written again at another time.
-   * Taken off, durably, before it first goes anywhere (`handOut`). Without the mark somebody may hold it.
-   */
-  readonly unsent?: true
 }
+/** The same with what it says: its id, its time and its request place its rows. */
+export interface AuthoredItem { readonly domain: string; readonly entry: LogEntry; readonly row: KeptEntry; readonly writer?: string }
 
 /** A write of this device written again as `to` (`moveAuthored`). */
 export interface OwnMove {
   readonly domain: string
-  readonly from: string
-  readonly fact: SignedFact
+  readonly from: LogEntry
+  readonly row: KeptEntry
   /** Only while nobody was given it: the signers have not refused it. */
   readonly onlyUnsent: boolean
-  /** Facts that serve `from` alone (its previews, its claims): dropped with it while unsent. */
+  /** Entries that serve `from` alone (claims that follow it): dropped with it while unsent. */
   readonly serving: readonly string[]
-  readonly to: readonly Omit<StoredOutboxItem, 'seq'>[]
+  readonly to: readonly AuthoredItem[]
   readonly origin: number | null
   readonly code: string
   readonly reason: string
 }
 
-/** The digest a stored outbox envelope is read back against (`StoredOutboxItem.envelopeDigest`). */
-export function outboxEnvelopeDigest(envelope: EncryptedFactEnvelope): string {
-  return bytesToHex(sha256Sync(encodeKernelCbor(envelope)))
-}
-
 /**
  * A write of this device the service refused as past the guest limits (`quota`): kept until the
  * session signed it again in a later window (`requeued`), and after, so the write's operation still
- * finds the fact that replaced it.
+ * finds the entry that replaced it.
  */
 export interface StoredQuotaRefusal {
   readonly domain: string
   readonly factId: string
-  readonly fact: SignedFact
+  readonly row: KeptEntry
   readonly requeued: boolean
-  /** Another refusal than the guest limits', kept because a later checkpoint took the fact's place (`LogSession.settleOwnWrites`). */
+  /** Another refusal than the guest limits', kept because a later checkpoint took the entry's place (`LogSession.settleOwnWrites`). */
   readonly code?: string
   readonly reason?: string
-  /** The facts it was written again as (`LogSessionStore.moveAuthored`). */
+  /** The entries it was written again as (`LogSessionStore.moveAuthored`). */
   readonly movedTo?: readonly string[]
 }
 
@@ -127,11 +117,10 @@ export interface ServiceCursor { readonly entries: string; readonly votes: strin
 export interface AddedToRestored { readonly store: string; readonly onlyHere: number }
 /** What the store holds of a domain's log, or of what follows the state a device starts from. */
 export interface LoadedDomain {
-  readonly facts: ReadonlyMap<string, SignedFact>
-  readonly received: readonly StoredLogEntry[]
+  readonly entries: readonly KeptEntry[]
   /** The votes on it. */
   readonly votes: readonly KeptEntry[]
-  /** Original device clock time per locally authored command fact. Null means explicitly dated. */
+  /** Original device clock time per command entry written here. Null means explicitly dated. */
   readonly origins: ReadonlyMap<string, number | null>
   /** Certificates of a `settled-sequence` domain, and its settled batches (`SessionLanes`). */
   readonly certificates: readonly StoredCertificate[]
@@ -139,15 +128,15 @@ export interface LoadedDomain {
 }
 /** `LogSessionStore.earlierRows`. */
 export interface EarlierRows {
-  readonly facts: readonly { readonly id: string; readonly t: number; readonly fact: SignedFact }[]
-  readonly entries: readonly { readonly id: string; readonly t: number; readonly entry: StoredLogEntry }[]
+  /** By the id and the time their readers know them by. */
+  readonly entries: readonly { readonly id: string; readonly t: number; readonly row: KeptEntry }[]
   readonly votes: readonly StoredLogEntry[]
 }
 /** A time and a height a domain is read after, and the votes from before that are read along. */
 export interface LoadAfter { readonly throughMs: number; readonly height?: number; readonly before: EarlierVotes }
 export interface LoadedSessionState {
   readonly domains: ReadonlyMap<string, LoadedDomain>
-  /** Per `settled-sequence` domain, the entries no replica can read as a fact. */
+  /** Per `settled-sequence` domain, the copies no replica can read as an entry. */
   readonly voidEntries: ReadonlyMap<string, readonly string[]>
   readonly givenUp: readonly GivenUp[]
   readonly contactTime: ContactTime | null
@@ -167,6 +156,8 @@ export interface LoadedSessionState {
   readonly serviceCursors: ReadonlyMap<string, ServiceCursor>
   readonly addedToRestored: AddedToRestored | null
   readonly genesis: DomainLogGenesis
+  /** `putWaiting`. */
+  readonly waiting: readonly KeptEntry[]
   readonly outbox: readonly StoredOutboxItem[]
   readonly quotaRefusals: readonly StoredQuotaRefusal[]
   readonly disproofs: readonly StoredDisproof[]
@@ -201,7 +192,7 @@ export class LogSessionStore {
 
   /**
    * Writes go in order; after one fails, none of the later ones run, so what is on disk is always
-   * a prefix of what the session wrote (a cursor never lands past a fact that was not stored).
+   * a prefix of what the session wrote (a cursor never lands past an entry that was not stored).
    * Every later `flush()` rejects with that first failure: the session reopens from the store.
    */
   #write(op: () => Promise<void>): void {
@@ -274,17 +265,13 @@ export class LogSessionStore {
     })
   }
 
-  /** `own`: this device wrote it, so it is found by its command id too (`ownFactOfCommand`). */
-  putFact(domain: string, factId: string, fact: SignedFact, own = false): void {
-    if (own && fact.commandId !== undefined) this.#putAt(this.#commandKey(fact.commandId), [domain, factId, fact.authorTime ?? 0])
-    // Facts keep their exact signed encoding
-    this.#putAt(this.#at(domain, fact.authorTime ?? 0, `f/${factId}`), encodeSignedFact(fact))
-  }
+  /** A copy as it was given, under the id and the time that its readers know the entry by: a hidden author's are inside. */
+  putEntry(row: KeptEntry, { id, head }: LogEntry): void { this.#putAt(this.#at(row.domain, head.at!, `e/${id}/${row.copy}`), row) }
+  deleteEntry({ domain, copy }: StoredLogEntry, { id, head }: LogEntry): void { this.#delAt(this.#at(domain, head.at!, `e/${id}/${copy}`)) }
 
-  /** Forget a fact (one the service refused for good). */
-  deleteFact(domain: string, factId: string, fact: SignedFact): void {
-    this.#delAt(this.#at(domain, fact.authorTime ?? 0, `f/${factId}`))
-  }
+  /** A copy that this device can't check or read yet, apart from the log: nobody knows the place of a hidden author's. */
+  putWaiting(row: KeptEntry): void { this.#put(`w/${seg(row.domain)}/${row.copy}`, row) }
+  deleteWaiting({ domain, copy }: Pick<StoredLogEntry, 'domain' | 'copy'>): void { this.#del(`w/${seg(domain)}/${copy}`) }
 
   /** Forget the log of `domain` up to a time and a batch, but for the votes that later ones go on from: a published state stands for it now. */
   forgetThrough(domain: string, { throughMs, height, before }: LoadAfter): void {
@@ -332,14 +319,9 @@ export class LogSessionStore {
     return [...snapshot == null ? [] : partsNamed(decodeKernelCbor(snapshot) as LogFoldSnapshot), ...header?.state === undefined ? [] : [header.state.hash]]
   }
 
-  /** An entry as received: an authority fact, or a private domain's envelope with the id and time of the fact in it, which the envelope itself may hide. */
-  putReceived(entry: StoredLogEntry, factId = entry.factId, t = entry.authorTime): void {
-    this.#putAt(this.#at(entry.domain, t, `r/${factId}/${entry.factId}`), entry)
-  }
-
   /** A vote on `domain`, among the domain's rows: what follows a state brings the votes after it along. */
-  putVote(domain: string, vote: KeptEntry): void { this.#putAt(this.#at(domain, vote.authorTime, `v/${vote.factId}`), vote) }
-  deleteVote(domain: string, { authorTime, factId }: Pick<StoredLogEntry, 'authorTime' | 'factId'>): void { this.#delAt(this.#at(domain, authorTime, `v/${factId}`)) }
+  putVote(domain: string, vote: KeptEntry): void { this.#putAt(this.#at(domain, vote.at, `v/${vote.copy}`), vote) }
+  deleteVote(domain: string, { at, copy }: Pick<StoredLogEntry, 'at' | 'copy'>): void { this.#delAt(this.#at(domain, at, `v/${copy}`)) }
 
   putCertificate(c: StoredCertificate): void {
     this.#putAt(this.#high(c.certificate.domain, c.certificate.batch.height, `qc/${c.digest}`), c)
@@ -371,10 +353,10 @@ export class LogSessionStore {
   }
 
   /**
-   * Add to the outbox, keyed by the fact: several sessions over one store (a browser profile's
+   * Add to the outbox, keyed by the entry: several sessions over one store (a browser profile's
    * tabs) each add their own without colliding. `seq` orders the outbox (time-based, increasing).
    */
-  putAuthored(items: readonly Omit<StoredOutboxItem, 'seq'>[], origin: number | null): number[] {
+  putAuthored(items: readonly AuthoredItem[], origin: number | null): number[] {
     const seqs: number[] = []
     const entries = items.flatMap(item => {
       const seq = this.#nextSeq()
@@ -389,16 +371,27 @@ export class LogSessionStore {
     return this.#outboxSeq = Math.max(this.#outboxSeq + 1, Date.now() * 1000)
   }
 
-  #authoredRows({ domain, factId, fact, authoredEpoch, writer, unsent }: Omit<StoredOutboxItem, 'seq'>, seq: number, origin: number | null): BytesStoreEntry[] {
-    const signed = encodeSignedFact(fact)
-    const item = { domain, factId, fact: signed, seq, ...(authoredEpoch !== undefined ? { authoredEpoch } : {}), ...(writer !== undefined ? { writer } : {}), ...(unsent ? { unsent } : {}) }
-    const at = (kind: string) => this.#at(domain, fact.authorTime ?? 0, `${kind}/${factId}`)
+  #authoredRows({ domain, entry, row, writer }: AuthoredItem, seq: number, origin: number | null): BytesStoreEntry[] {
+    const { unsent: _, ...kept } = row, { id } = entry, t = entry.head.at!
     return [
-      { key: at('f'), value: encodeKernelCbor(signed) },
-      { key: this.#prefix + `o/${factId}`, value: encodeKernelCbor(item) },
-      ...(fact.parts.some(p => p.kind === 'command') ? [{ key: at('origin'), value: encodeKernelCbor(origin) }] : []),
-      ...(fact.commandId !== undefined ? [{ key: this.#commandKey(fact.commandId), value: encodeKernelCbor([domain, factId, fact.authorTime ?? 0]) }] : []),
+      { key: this.#at(domain, t, `e/${id}/${row.copy}`), value: encodeKernelCbor(kept) },
+      { key: this.#prefix + `o/${id}`, value: encodeKernelCbor({ domain, factId: id, seq, row, ...(writer !== undefined ? { writer } : {}) } satisfies StoredOutboxItem) },
+      ...(commandTopics(entry).length > 0 ? [{ key: this.#at(domain, t, `origin/${id}`), value: encodeKernelCbor(origin) }] : []),
+      { key: this.#requestKey(entry.request!.id), value: encodeKernelCbor([domain, id, t]) },
     ]
+  }
+
+  /** A write that waits was sealed again: its new copy goes out. Its mark stays as it stands here, since another tab may have handed it out. */
+  async putSealedAgain({ domain, entry, row }: AuthoredItem): Promise<void> {
+    await this.#alone(async () => {
+      const key = this.#prefix + `o/${entry.id}`, stored = await this.#store.get(key), { unsent: _, ...kept } = row
+      if (stored === null) return { put: [], answer: undefined }
+      const item = decodeKernelCbor(stored) as StoredOutboxItem, unsent = item.row.unsent === true ? { unsent: true as const } : {}
+      return { put: [
+        { key, value: encodeKernelCbor({ ...item, row: { ...kept, ...unsent } } satisfies StoredOutboxItem) },
+        { key: this.#at(domain, entry.head.at!, `e/${entry.id}/${row.copy}`), value: encodeKernelCbor(kept) },
+      ], answer: undefined }
+    })
   }
 
   /**
@@ -434,8 +427,8 @@ export class LogSessionStore {
           const key = this.#prefix + `o/${id}`
           const row = await this.#store.get(key)
           if (row === null) { if (await this.#movedTo(id)) gone.push(id); continue }
-          const { unsent, ...rest } = decodeKernelCbor(row) as StoredOutboxItem
-          if (unsent) put.push({ key, value: encodeKernelCbor(rest) })
+          const item = decodeKernelCbor(row) as StoredOutboxItem, { unsent, ...rest } = item.row
+          if (unsent) put.push({ key, value: encodeKernelCbor({ ...item, row: rest }) })
         }
         return { put, answer: gone }
       })) moved.add(id)
@@ -452,7 +445,7 @@ export class LogSessionStore {
    * Put writes of this device in the place of old ones, however many, all or none, also through a
    * crash: the whole change is stored apart first, in parts (`mp/`), then in one step the record that
    * names them (`mv`), and whoever opens the store next finishes it. Answers the
-   * new rows' `seq`s and the old facts forgotten (nobody was given them), or null, with nothing
+   * new rows' `seq`s and the old entries forgotten (nobody was given them), or null, with nothing
    * changed: one was handed out meanwhile, or another session moved it.
    */
   moveAuthored(moves: readonly OwnMove[]): Promise<{ readonly seqs: readonly number[]; readonly forgotten: ReadonlySet<string> } | null> {
@@ -462,29 +455,30 @@ export class LogSessionStore {
       if (made.length > 0) await deleteBytesMany(this.#store, made.map(k => this.#prefix + k))
       made = []
       const forgotten = new Set<string>(), seqs: number[] = []
-      const isUnsent = async (id: string) => {
+      const waiting = async (id: string) => {
         const row = await this.#store.get(this.#prefix + `o/${id}`)
-        return row !== null && (decodeKernelCbor(row) as StoredOutboxItem).unsent === true
+        return row === null ? null : decodeKernelCbor(row) as StoredOutboxItem
       }
       const put: { key: string; value: Uint8Array }[] = [], drop: string[] = []
-      for (const move of moves) {
-        const unsent = await isUnsent(move.from)
-        if (await this.#movedTo(move.from) || (move.onlyUnsent && !unsent)) return { put: [], answer: null }
-        drop.push(this.#prefix + `o/${move.from}`)
-        // What serves a write has its time
-        const at = (kind: string, id: string) => this.#at(move.domain, move.fact.authorTime ?? 0, `${kind}/${id}`)
-        for (const id of [...unsent ? [move.from] : [], ...move.serving]) {
-          if (id !== move.from && !await isUnsent(id)) continue
+      for (const { domain, from, ...move } of moves) {
+        const own = await waiting(from.id), unsent = own?.row.unsent === true
+        if (await this.#movedTo(from.id) || (move.onlyUnsent && !unsent)) return { put: [], answer: null }
+        drop.push(this.#prefix + `o/${from.id}`)
+        for (const id of [...unsent ? [from.id] : [], ...move.serving]) {
+          const item = id === from.id ? own : await waiting(id)
+          if (item?.row.unsent !== true) continue
           forgotten.add(id)
-          drop.push(at('f', id), at('origin', id), this.#prefix + `o/${id}`)
+          // What serves a write has its time
+          for (const rest of [`e/${id}/${item.row.copy}`, `origin/${id}`]) drop.push(this.#at(domain, from.head.at!, rest))
+          drop.push(this.#prefix + `o/${id}`)
         }
         for (const item of move.to) {
           const seq = this.#nextSeq()
           seqs.push(seq)
           put.push(...this.#authoredRows(item, seq, move.origin))
         }
-        const record = { domain: move.domain, factId: move.from, fact: encodeSignedFact(move.fact), requeued: true, code: move.code, reason: move.reason, movedTo: move.to.map(i => i.factId) }
-        put.push({ key: this.#prefix + `q/${move.from}`, value: encodeKernelCbor(record) })
+        const record: StoredQuotaRefusal = { domain, factId: from.id, row: move.row, requeued: true, code: move.code, reason: move.reason, movedTo: move.to.map(i => i.entry.id) }
+        put.push({ key: this.#prefix + `q/${from.id}`, value: encodeKernelCbor(record) })
       }
       const id = `${pad(Date.now())}-${bytesToHex(globalThis.crypto.getRandomValues(new Uint8Array(8)))}`
       const parts = moveParts([...put.map((e): RowChange => [e.key, e.value]), ...[...new Set(drop)].map((k): RowChange => [k, null])])
@@ -520,21 +514,21 @@ export class LogSessionStore {
     }
   }
 
-  #commandKey(commandId: string): string { return `lc/${this.#logId}/${seg(commandId)}` }
+  #requestKey(requestId: string): string { return `lc/${this.#logId}/${seg(requestId)}` }
 
-  /** This device's newest fact under a command id, however long ago it wrote it. */
-  async ownFactOfCommand(commandId: string): Promise<{ readonly domain: string; readonly factId: string; readonly fact: SignedFact } | null> {
+  /** This device's newest entry for a request, however long ago it wrote it. */
+  async ownEntryFor(requestId: string): Promise<{ readonly domain: string; readonly entry: LogEntry } | null> {
     await this.#chain
-    const row = await this.#store.get(this.#commandKey(commandId))
-    if (row === null) return null
-    const [domain, factId, t] = decodeKernelCbor(row) as readonly [string, string, number]
-    const fact = await this.#store.get(this.#at(domain, t, `f/${factId}`))
-    return fact === null ? null : { domain, factId, fact: decodeSignedFact(decodeKernelCbor(fact) as Uint8Array) }
+    const place = await this.#store.get(this.#requestKey(requestId))
+    if (place === null) return null
+    const [domain, id, t] = decodeKernelCbor(place) as readonly [string, string, number]
+    for await (const { value } of this.#store.iteratePrefix!(this.#at(domain, t, `e/${id}/`))) return { domain, entry: keptEntry(decodeKernelCbor(value) as KeptEntry)! }
+    return null
   }
 
-  /** Record a quota refusal (written before the refused fact leaves the outbox, so a crash keeps the write). */
+  /** Record a quota refusal (written before the refused entry leaves the outbox, so a crash keeps the write). */
   putQuotaRefusal(item: StoredQuotaRefusal): void {
-    this.#put(`q/${item.factId}`, { ...item, fact: encodeSignedFact(item.fact) })
+    this.#put(`q/${item.factId}`, item)
   }
 
   /** Keep a claim this device disproved by running it (`DerivationOverturn.disproof`). */
@@ -544,20 +538,6 @@ export class LogSessionStore {
 
   deleteOutbox(factId: string): void {
     this.#del(`o/${factId}`)
-  }
-
-  /**
-   * Keep the envelope an outbox item was sealed in with it (`StoredOutboxItem.envelope`). The
-   * caller puts it only while the item is still in the outbox, so a write that already left it is
-   * never put back.
-   */
-  putOutboxEnvelope(item: { readonly domain: string; readonly factId: string; readonly fact: SignedFact; readonly seq: number; readonly authoredEpoch?: number; readonly writer?: string }, envelope: EncryptedFactEnvelope): void {
-    this.#put(`o/${item.factId}`, {
-      domain: item.domain, factId: item.factId, fact: encodeSignedFact(item.fact), seq: item.seq,
-      ...(item.authoredEpoch !== undefined ? { authoredEpoch: item.authoredEpoch } : {}),
-      ...(item.writer !== undefined ? { writer: item.writer } : {}),
-      envelope, envelopeDigest: outboxEnvelopeDigest(envelope),
-    })
   }
 
   putGroupKey(group: string, epoch: number, key: Uint8Array, pseudonymSeed?: Uint8Array): void {
@@ -589,7 +569,7 @@ export class LogSessionStore {
 
   /** The rows of `domain`'s log, those after a place in it if one is given. */
   async domainRows(domain: string, after?: LoadAfter): Promise<LoadedDomain> {
-    const facts = new Map<string, SignedFact>(), received: StoredLogEntry[] = [], votes: KeptEntry[] = [], origins = new Map<string, number | null>()
+    const entries: KeptEntry[] = [], votes: KeptEntry[] = [], origins = new Map<string, number | null>()
     const certificates: StoredCertificate[] = [], batches: SettledBatch[] = []
     const prefix = this.#logPrefix(domain)
     const read = async (kind: 't' | 'h', last: number | undefined) => {
@@ -599,8 +579,7 @@ export class LogSessionStore {
         if (last !== undefined && placeOf(e.key, prefix) <= last) continue
         const [, of, id] = e.key.slice(prefix.length).split('/') as [string, string, string | undefined]
         const value = decodeKernelCbor(e.value)
-        if (of === 'f') facts.set(id!, decodeSignedFact(value as Uint8Array))
-        else if (of === 'r') received.push(value as StoredLogEntry)
+        if (of === 'e') entries.push(value as KeptEntry)
         else if (of === 'v') votes.push(value as KeptEntry)
         else if (of === 'origin') { if (value === null || Number.isSafeInteger(value)) origins.set(id!, value as number | null) }
         else if (of === 'qc') certificates.push(value as StoredCertificate)
@@ -609,27 +588,26 @@ export class LogSessionStore {
     }
     const earlier = async () => { for (const vote of await readBytesMany(this.#store, (after?.before ?? []).map(([t, copy]) => this.#at(domain, t, `v/${copy}`)))) if (vote != null) votes.push(decodeKernelCbor(vote) as KeptEntry) }
     await Promise.all([read('t', after?.throughMs), read('h', after?.height), earlier()])
-    return { facts, received, votes, origins, certificates, batches }
+    return { entries, votes, origins, certificates, batches }
   }
 
   /**
-   * What the store holds of `domain` dated after `afterMs` through `throughMs`, as others take it: public facts and private entries by the id of the
-   * fact, and votes. Nothing is opened.
+   * What the store holds of `domain` dated after `afterMs` through `throughMs`, as others take it: entries by the id their
+   * readers know, and votes. Nothing is opened.
    */
   async earlierRows(domain: string, afterMs: number, throughMs: number): Promise<EarlierRows> {
     await this.#chain
-    const facts: { id: string; t: number; fact: SignedFact }[] = [], entries: { id: string; t: number; entry: StoredLogEntry }[] = [], votes: StoredLogEntry[] = []
+    const entries: EarlierRows['entries'][number][] = [], votes: StoredLogEntry[] = []
     const prefix = this.#logPrefix(domain)
     for await (const { key, value } of this.#store.iteratePrefix!(prefix + 't', afterMs < 0 ? {} : { after: `${prefix}t${pad(afterMs)}/~` })) {
       const t = placeOf(key, prefix)
       if (t <= afterMs) continue
       if (t > throughMs) break
       const [, of, id] = key.slice(prefix.length).split('/') as [string, string, string]
-      if (of === 'f') facts.push({ id, t, fact: decodeSignedFact(decodeKernelCbor(value) as Uint8Array) })
-      else if (of === 'r') entries.push({ id, t, entry: decodeKernelCbor(value) as StoredLogEntry })
+      if (of === 'e') entries.push({ id, t, row: decodeKernelCbor(value) as KeptEntry })
       else if (of === 'v') { const vote = decodeKernelCbor(value) as KeptEntry; if (vote.unchecked !== true) votes.push(vote) }
     }
-    return { facts, entries, votes }
+    return { entries, votes }
   }
 
   /**
@@ -653,6 +631,7 @@ export class LogSessionStore {
     const serviceCursors = new Map<string, ServiceCursor>()
     let addedToRestored: AddedToRestored | null = null
     const outbox: StoredOutboxItem[] = []
+    const waiting: KeptEntry[] = []
     const quotaRefusals: StoredQuotaRefusal[] = []
     const disproofs: StoredDisproof[] = []
     const groupKeys: LoadedSessionState['groupKeys'][number][] = []
@@ -681,16 +660,9 @@ export class LogSessionStore {
         case 'fs': foldSnapshots.set(decodeURIComponent(parts[1]!), value as LogFoldSnapshot); break
         case 'ar': addedToRestored = value as AddedToRestored; break
         case 'sc': serviceCursors.set(decodeURIComponent(parts[1]!), value as ServiceCursor); break
-        case 'o': {
-          const { envelope, envelopeDigest, ...rest } = value as StoredOutboxItem
-          // An envelope that no longer hashes to its digest is dropped: the write is sealed again
-          const intact = envelope !== undefined && typeof envelopeDigest === 'string' && (() => { try { return outboxEnvelopeDigest(envelope) === envelopeDigest } catch { return false } })()
-          outbox.push({ ...rest, fact: decodeSignedFact((value as { fact: Uint8Array }).fact), ...(intact ? { envelope, envelopeDigest } : {}) })
-          break
-        }
-        case 'q':
-          quotaRefusals.push({ ...(value as StoredQuotaRefusal), fact: decodeSignedFact((value as { fact: Uint8Array }).fact) })
-          break
+        case 'w': waiting.push(value as KeptEntry); break
+        case 'o': outbox.push(value as StoredOutboxItem); break
+        case 'q': quotaRefusals.push(value as StoredQuotaRefusal); break
         case 'dc':
           disproofs.push(value as StoredDisproof)
           break
@@ -722,7 +694,7 @@ export class LogSessionStore {
       return base == null ? undefined : loadAfter(base)
     })
     const domains = new Map(await Promise.all(names.map(async domain => [domain, await this.domainRows(domain, from(domain))] as const)))
-    return { domains, keys, voidEntries, givenUp, contactTime, checkpointBases, ownBases, pastCheckpoints, peerCheckpoints, foldSnapshots, serviceCursors, addedToRestored, genesis, outbox, quotaRefusals, disproofs, groupKeys, seatSecrets, builds }
+    return { domains, keys, voidEntries, givenUp, contactTime, checkpointBases, ownBases, pastCheckpoints, peerCheckpoints, foldSnapshots, serviceCursors, addedToRestored, genesis, waiting, outbox, quotaRefusals, disproofs, groupKeys, seatSecrets, builds }
   }
 }
 

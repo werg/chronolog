@@ -3,7 +3,7 @@ import { utf8 } from '@chronolog/canonical'
 import { QuickJsSandbox } from '@chronolog/materializer'
 import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
 import {
-  createAuthorityFact, LogApplicationSession, LogService, LogSession, signLogSignalFrame, type LogPrincipalIdentity,
+  createAuthorityEntry, LogApplicationSession, LogService, LogSession, signLogSignalFrame, type LogPrincipalIdentity,
 } from '@chronolog/peer-session'
 import {
   admitPrincipal, connectLogService, createLog, createLogIdentity, createLogServiceHandler, openLogServiceHost, signHostRequest,
@@ -23,7 +23,7 @@ it('public guest signal writes, but not watches, follow policy changes made over
   // Who writes without joining is a grant of `write` to `@anyone` or `@signed-in`; one replaces the last
   let held: string | null = null
   for (const [who, allowed] of [['@anyone', true], ['@signed-in', false], ['@anyone', true], [null, false]] as const) {
-    const result = await client.submitAuthorityFact(logId, createAuthorityFact({
+    const result = await client.submitAuthorityEntry(logId, createAuthorityEntry({
       logId, author: owner, authorTimeMs: Date.now(),
       assertions: [
         ...(held !== null ? [{ relation: 'revoke_grant' as const, subject: held, role: 'writer', target: 'page' }] : []),
@@ -177,7 +177,7 @@ it.each([false, true])('batched push matches individual checks before and after 
   const signal = { topic: 'ping', from: 'sender', to: null, seq: 1, sentAtMs: 1, payload: 'hello' }
   for (const revoked of [false, true]) {
     if (revoked) {
-      const result = await host.submitAuthorityFact(logId, createAuthorityFact({
+      const result = await host.submitAuthorityEntry(logId, createAuthorityEntry({
         logId, author: owner, authorTimeMs: Date.now(), assertions: [{ relation: 'revoke_device', principalHex: member.id }],
       }))
       expect(result.ok).toBe(true)

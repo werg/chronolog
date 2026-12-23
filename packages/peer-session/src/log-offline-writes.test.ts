@@ -52,9 +52,9 @@ async function smallPage(privacy: Privacy, signers: 'one' | 'three') {
   /** Every entry of the page the owner's device read. */
   const read = new Set<string>()
   const drop = (entries: readonly StoredLogEntry[]) => entries.map(e => {
-    if (!link.dropped.has(e.factId)) return e
-    const { publicFact: _fact, encryptedEnvelope: _envelope, ...stub } = e
-    return { ...stub, authorTime: Math.max(stub.authorTime, link.cut), pruned: true }
+    if (!link.dropped.has(e.id)) return e
+    const { entry: _entry, ...stub } = e
+    return { ...stub, at: Math.max(stub.at, link.cut), pruned: true }
   })
   const pruning = new Proxy(host, { get(target, name) {
     const value = Reflect.get(target, name) as unknown
@@ -80,7 +80,7 @@ async function smallPage(privacy: Privacy, signers: 'one' | 'three') {
     return async (...args: unknown[]) => {
       const answer = await (value as (...a: unknown[]) => unknown).apply(target, args)
       const entries = name === 'pullAfter' && args[1] !== AUTHORITY_DOMAIN ? (answer as { entries: StoredLogEntry[] }).entries : name === 'boot' ? (answer as BootResponse).deltaEntries['app'] ?? [] : []
-      for (const e of entries) read.add(e.factId)
+      for (const e of entries) read.add(e.id)
       return answer
     }
   } })

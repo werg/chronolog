@@ -8,6 +8,7 @@
  * after the long call. Regression counters (never wall times) pin how many workers ran and which
  * calls waited; the measured latencies are printed for docs/PERFORMANCE.md.
  */
+import { give, held } from '../../peer-session/src/entries.fixture.js'
 import { readFileSync } from 'node:fs'
 import { afterAll, describe, expect, it } from 'vitest'
 import {
@@ -103,12 +104,12 @@ async function logSetup() {
   expect((await setup.bindTopic({ domain: 'slow', topic: 'wasi', module: await pkg('test/wasi', WASI_DERIVER, ['chronolog:derive']), imports: {},
     config: { derive: { descriptors: wasi } } })).ok).toBe(true)
   await setup.syncWithHost()
-  // A peer device of the owner, offline: what it writes reaches the session only by `ingestPeerFacts`
+  // A peer device of the owner, offline: what it writes reaches the session only by `ingestPeerEntries`
   const peer = new LogSession({ logId: genesis.logId, identity: owner, host: service, genesis, domains: genesis.domains, modules: { cas, sandbox: setupSandbox } })
   await peer.bootFromHost()
   await peer.syncWithHost()
   peer.setOnline(false)
-  const peerFact = (await peer.authorCommand({ domain: 'fast', topic: 'counter', command: 'add', input: { by: 100 } })).fact
+  const { factId: peers } = await peer.authorCommand({ domain: 'fast', topic: 'counter', command: 'add', input: { by: 100 } }), peerFact = held(peer, 'fast', peers)!
   return { service, owner, genesis, cas, peerFact, close: () => { setupSandbox.dispose() } }
 }
 
@@ -171,7 +172,7 @@ async function duringLongCall(fixture: Fixture, reducerHost: WorkerReducerHost, 
       .then(res => { slowDone = ms(t0); return res })
     await ready(() => slowDone >= 0)
     const startedAt = ms(t0)
-    const ingested = await app.session.ingestPeerFacts('fast', [fixture.peerFact])
+    const ingested = await give(app.session, 'fast', [fixture.peerFact])
     const ingestAt = ms(t0)
     expect(ingested.added).toHaveLength(1)
     const n = await app.session.query('fast', 'counter', { kind: 'n' })
@@ -287,7 +288,7 @@ describe('reducer pool overhead and workers on demand', () => {
           label: 'public', domain: 'app', topic: 'counter', settled: true, meter,
           expects: [], beforeWork: () => undefined, resultOf: () => undefined, readableTopics: () => ({ other: { big: 'x'.repeat(256) } }), topicPrograms: () => new Map<string, string>(),
           authorityGrants: () => undefined, declaredCapabilities: () => undefined, foldHeads: () => undefined,
-          intentId: 'aa'.repeat(32), factId: 'bb'.repeat(32), authorHex: 'cc'.repeat(32), commandId: `op${i}`,
+          factId: 'bb'.repeat(32), authorHex: 'cc'.repeat(32), request: { id: `op${i}` },
           effectiveTimeMs: 1_000 + i, updates: [{ topic: 'counter', command: 'add', input: { by: 1 } }], updateIndex: 0, content: [],
         } as unknown as FoldContext
         state = (await program.reduce(state, 'add', { by: 1 }, ctx)).state

@@ -83,10 +83,10 @@ describe('multi-replica DST over page logs', () => {
       expect(typeof values[0] === 'number' && values[0] >= 0).toBe(true)
       // Peers send a private domain only to readers: the blind peer is not on the log, and holds nothing of the app nor of the rights
       const held = (await cluster.factsOf('peerB')).find(d => d.domain === 'app')!
-      expect(held.facts.length + held.envelopes.length).toBeGreaterThan(0)
+      expect(held.entries.length).toBeGreaterThan(0)
       const blindHeld = (await cluster.factsOf('blind')).find(d => d.domain === 'app')
-      expect((blindHeld?.facts.length ?? 0) + (blindHeld?.envelopes.length ?? 0)).toBe(0)
-      const rights = (id: string) => cluster.peers.get(id)!.session.authority?.facts().size ?? 0
+      expect(blindHeld?.entries.length ?? 0).toBe(0)
+      const rights = (id: string) => cluster.peers.get(id)!.session.authority?.entries().size ?? 0
       expect([rights('blind'), rights('admin')]).toEqual([0, 3])
 
     },

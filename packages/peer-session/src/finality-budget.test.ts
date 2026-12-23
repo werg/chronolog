@@ -1,3 +1,4 @@
+import { give } from './entries.fixture.js'
 import { bytesToHex, perfCounters, sha256Sync, utf8 } from '@chronolog/canonical'
 import type { DomainProgram } from '@chronolog/kernel'
 import { describe, expect, it } from 'vitest'
@@ -32,13 +33,13 @@ function delta<T>(fn: () => Promise<T>): Promise<{ value: T; counts: Record<(typ
 async function openLog(domains: readonly DomainOptions[]) {
   const clock = { t: 1_000_000 }
   const owner = createLogIdentity()
-  const { genesis, facts } = buildLogGenesis({ creator: owner, creatorAccountId: 'owner', createdAtMs: clock.t, finality: AUTHORITY_POLICY, domains: domains.map(d => ({ finality: POLICY, ...d })) })
+  const { genesis, entries: facts } = buildLogGenesis({ creator: owner, creatorAccountId: 'owner', createdAtMs: clock.t, finality: AUTHORITY_POLICY, domains: domains.map(d => ({ finality: POLICY, ...d })) })
   const session = new LogSession({
     logId: genesis.logId, genesis, identity: owner, domains: genesis.domains, programs: [LIST],
     initialBindings: genesis.domains.map(d => ({ domain: d.domain, topic: d.topics[0]!, programHash: LIST.hash, initialState: [] })),
     now: () => clock.t,
   })
-  await session.ingestPeerFacts('authority', facts)
+  await give(session, 'authority', facts)
   // The authority domain's genesis facts final first (a statement listing them, one past their window)
   clock.t += 1
   await session.authorCommand({ domain: 'notes', topic: 'notes', command: 'add', input: 'first' })

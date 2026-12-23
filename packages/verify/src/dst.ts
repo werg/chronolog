@@ -1,7 +1,7 @@
 import type { JsonValue } from '@chronolog/protocol'
-import type { DomainProgram, EncryptedFactEnvelope, SignedFact } from '@chronolog/kernel'
+import type { DomainProgram } from '@chronolog/kernel'
 import { MemoryBytesStore } from '@chronolog/records'
-import { AUTHORITY_DOMAIN, LogSession, domainLabel, type DomainLogGenesis, type LogPrincipalIdentity, type LogServiceApi, type SequenceCertificate, stateRootOf } from '@chronolog/peer-session'
+import { AUTHORITY_DOMAIN, LogSession, domainLabel, type DomainLogGenesis, type LogPrincipalIdentity, type LogServiceApi, type SequenceCertificate, type WholeKey, stateRootOf } from '@chronolog/peer-session'
 import { TraceRecorder } from './tla.js'
 
 /** Deterministic Mulberry32 PRNG for 100% seed-reproducible simulations. */
@@ -105,12 +105,12 @@ export class DstNetwork {
     return this.#partitions.has(this.#linkKey(from, to))
   }
 
-  /** The same bundle with every domain's facts, envelopes, votes and certificates in a fresh random order. */
+  /** The same bundle with every domain's entries, votes and certificates in a fresh random order. */
   shuffleFacts(facts: DstFacts): DstFacts {
     return this.#rng.shuffle(facts).map(d => ({
       domain: d.domain,
-      facts: this.#rng.shuffle(d.facts),
-      envelopes: this.#rng.shuffle(d.envelopes),
+      entries: this.#rng.shuffle(d.entries),
+      keys: d.keys,
       votes: this.#rng.shuffle(d.votes),
       certificates: this.#rng.shuffle(d.certificates),
     }))
@@ -161,9 +161,10 @@ export class DstNetwork {
 /** What one peer sends another: per readable domain, the facts (plaintext or sealed), votes and batch certificates it holds. */
 export type DstFacts = readonly {
   readonly domain: string
-  readonly facts: readonly SignedFact[]
-  readonly envelopes: readonly EncryptedFactEnvelope[]
+  readonly entries: readonly Uint8Array[]
   readonly votes: readonly Uint8Array[]
+  /** The whole keys of those who signed them. */
+  readonly keys: readonly WholeKey[]
   /** On the `settled-sequence` lane; empty for a domain in authored order. */
   readonly certificates: readonly SequenceCertificate[]
 }[]
@@ -197,7 +198,7 @@ export interface DstPeerNode {
  * with per-peer skew, partitions, drops, duplicates and reordering of peer fact bundles, crash and
  * cold reopen from the durable store, peers blind to private domains, and `TraceRecorder` export
  * for closed-loop TLA+ trace validation. Peers exchange facts peer to peer (`peerFacts` /
- * `ingestPeerFacts`); the service is reached only while a peer is online.
+ * `ingestPeerEntries`); the service is reached only while a peer is online.
  */
 export class DstCluster {
   readonly rng: DeterministicRng
@@ -290,10 +291,10 @@ export class DstCluster {
     const session = this.peers.get(peerId)!.session
     const out: DstFacts[number][] = []
     for (const spec of session.peerDomains()) {
-      const ids = session.exportNegentropyItems(spec.domain).map(item => item.id)
-      const { facts, envelopes } = await session.peerFacts(spec.domain, ids)
+      const ids = session.peerItems(spec.domain).map(item => item.id)
+      const entries = (await session.peerEntries(spec.domain, ids)).entries.map(({ entry }) => entry)
       const votes = session.peerVotes(spec.domain, session.peerVoteItems(spec.domain).map(item => item.id))
-      out.push({ domain: spec.domain, facts, envelopes, votes, certificates: session.sequenceCertificates(spec.domain) })
+      out.push({ domain: spec.domain, entries, votes, keys: session.signersKeys([...entries, ...votes]), certificates: session.sequenceCertificates(spec.domain) })
     }
     return out
   }
@@ -308,9 +309,8 @@ export class DstCluster {
   async #deliver(peer: DstPeerNode, facts: DstFacts): Promise<void> {
     for (const d of facts) {
       if (!DstCluster.reads(peer.session, d.domain)) continue
-      if (d.facts.length > 0) await peer.session.ingestPeerFacts(d.domain, d.facts)
-      if (d.envelopes.length > 0) await peer.session.ingestPeerEnvelopes(d.domain, d.envelopes)
-      if (d.votes.length > 0) await peer.session.ingestPeerVotes(d.domain, d.votes)
+      if (d.entries.length > 0) await peer.session.ingestPeerEntries(d.domain, d.entries, { keys: d.keys })
+      if (d.votes.length > 0) await peer.session.ingestPeerVotes(d.domain, d.votes, { keys: d.keys })
       if (d.certificates.length > 0) await peer.session.ingestCertificates(d.certificates)
     }
   }
@@ -365,7 +365,7 @@ export class DstCluster {
         if (byPeer === undefined) roots.set(spec.domain, byPeer = new Map<string, string>())
         // The authority domain has no fold engine: its state is the set of authority facts held
         byPeer.set(peer.id, spec.domain === 'authority'
-          ? [...(peer.session.authority?.facts().keys() ?? [])].sort().join(',')
+          ? [...(peer.session.authority?.entries().keys() ?? [])].sort().join(',')
           : stateRootOf(peer.session.getEngine(spec.domain)))
       }
     }

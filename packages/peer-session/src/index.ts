@@ -120,8 +120,6 @@ export { overBudget, type SessionCostName, type SessionCostSnapshot, type Sessio
 export { DEFAULT_IDLE_PREFETCH_BUDGET, IDLE_PRIORITIES, MAX_IDLE_ALLOWANCE, type IdleHandle, type IdlePrefetchBudget, type IdlePriority } from './idle-prefetch.js'
 export {
   TopicAffinityController,
-  factCommandTopics,
-  isAssertionOnlyFact,
   peerInterestsMatch,
   DEFAULT_BACKGROUND_FLUSH_MS,
   DEFAULT_BACKGROUND_FOLD_MS,
@@ -204,6 +202,8 @@ export { sequencerPolicy, bftPolicy, crashQuorumPolicy, isSequencePolicy, sequen
   packCertificate, unpackCertificate, MAX_BATCH_FACTS, MAX_CERTIFICATE_BYTES, MAX_SEQUENCE_MEMBERS,
   type BatchState, type SequencePolicy, type SequenceKind, type SequenceMember, type SequenceBatch, type SequenceHeader, type SequenceCertificate, type SequenceChain, type PackedCertificate, type MemberSignature } from './settled-sequence.js'
 export { AuthorityRoots, authorityRoot, programsRoot } from './authority-roots.js'
+export type { WholeKey } from './log-keys.js'
+export type { TakeOptions, WholeEntry } from './entry-log.js'
 export type { AudienceQuestion, AudienceRegister, CohortRegister, SeatRegister } from './authority-seats.js'
 export { checkNamedRight, signRight, type NamedRight } from './shown-rights.js'
 export { applySigners, genesisSigners, type GenesisSigners, type SignersAssertion } from './authority-signers.js'

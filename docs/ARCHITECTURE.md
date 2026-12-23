@@ -48,7 +48,7 @@ Resource accounting in `@chronolog/kernel` separates measurement from pricing (`
 
 ### Derivations & Clean-Fork Reconstruction (`@chronolog/derivations`)
 
-`@chronolog/derivations` provides ML-DSA-65 signed claims (`signClaimFact`), challenges (`signChallengeFact`), quorum/replay/spot-check evaluation (`evaluateClaimFacts`), and **disclosure-scoped clean-fork reconstruction** (`reconstructCleanForkDb`). Rather than re-encrypting raw SQLite-CAS pages—which can leak deleted rows in freeblocks, unallocated page space, or FTS shadow tables—clean-fork reconstruction copies only permitted live schema, rows, indexes, triggers, and FTS tables into a brand-new empty SQLite-CAS database, guaranteeing zero residual deleted bytes in the child's CAS closure.
+`@chronolog/derivations` provides claims and challenges, each a note in a signed entry (`claimNote`, `challengeNote`), quorum/replay/spot-check evaluation (`evaluateClaims`), and **disclosure-scoped clean-fork reconstruction** (`reconstructCleanForkDb`). Rather than re-encrypting raw SQLite-CAS pages—which can leak deleted rows in freeblocks, unallocated page space, or FTS shadow tables—clean-fork reconstruction copies only permitted live schema, rows, indexes, triggers, and FTS tables into a brand-new empty SQLite-CAS database, guaranteeing zero residual deleted bytes in the child's CAS closure.
 
 ### Content-Intrinsic Negentropy
 
@@ -108,7 +108,7 @@ Before its log is open a page can draw from a picture: answers to some queries, 
   - When an entry of the domain is withdrawn or hidden, the service drops the picture at once, and the next checkpoint has a new one.
   - `app.pictureGaps` says why a published checkpoint went without.
 - *Size.* At most 32 KB each. A larger one is left out whole, and `takePictures` says which topic was too large.
-- *Writes.* A write made from a picture takes `snapshot.picture.assumes` along in `submit`: it is refused with `ASSUMPTION_FAILED:<topic>` if somebody has written there since. Without it the write counts whatever happened meanwhile.
+- *Writes.* A write made from a picture takes `snapshot.picture.expects` along in `submit`: it is refused with `ASSUMPTION_FAILED:<topic>` if somebody has written there since. Without it the write counts whatever happened meanwhile.
 - *For drawing only.* `queryFinal`, exports and signatures never read a picture.
 
 ### Page-log revisions, events, SQL branches and late bindings

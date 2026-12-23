@@ -1,4 +1,3 @@
-import { computeFactId } from '@chronolog/kernel'
 import { canonicalJson, type JsonValue } from '@chronolog/protocol'
 import type { BytesStore } from '@chronolog/records'
 import { overBudget, type SessionCosts } from './log-costs.js'
@@ -92,7 +91,7 @@ export function digestMismatch(eager: ReplicaDigest, lazy: ReplicaDigest): strin
 export function heldFactIds(app: LogApplicationSession): Record<string, readonly string[]> {
   const out: Record<string, string[]> = {}
   for (const spec of app.session.domains) {
-    out[spec.domain] = (app.session.heldFacts(spec.domain) ?? []).map(f => computeFactId(f)).sort()
+    out[spec.domain] = (app.session.heldEntries(spec.domain) ?? []).map(({ said }) => said.id).sort()
   }
   return out
 }

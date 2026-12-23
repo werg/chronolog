@@ -91,9 +91,10 @@ export function entrySalt(seed: Uint8Array, index: number): Uint8Array {
   return blake3Keyed(SALT, block)
 }
 
-const leafOf = (part: EntryPart, salt: Uint8Array) => hashPair(PART, salt, blake3Sync(encodeKernelCbor(part)))
+/** A part's leaf: what the way starts at, and what `approved` names a command by. */
+export const partDigest = (part: EntryPart, salt: Uint8Array): Uint8Array => hashPair(PART, salt, blake3Sync(encodeKernelCbor(part)))
 
-const NAMES: ReadonlySet<string> = new Set(['request', 'expects', 'content', 'with', 'entry', 'family', 'after', 'under', 'also', 'closed', 'root', 'seen'])
+const NAMES: ReadonlySet<string> = new Set(['request', 'expects', 'content', 'approved', 'with', 'entry', 'family', 'after', 'under', 'also', 'closed', 'root', 'seen'])
 const NUMBERED: ReadonlySet<string> = new Set(['do', 'say', 'note', 'list', 'place', 'agree'])
 
 /** This format's names, each at most once, and the numbered ones in their order. Another name needs another `ENTRY_FORMAT`. */
@@ -113,18 +114,28 @@ function assertNames(parts: readonly EntryPart[]): void {
   }
 }
 
+function assertTree(seed: Uint8Array, parts: readonly EntryPart[]): void {
+  if (!isDigest(seed)) throw new EntryError('ENTRY_SEED', 'a seed has 32 bytes')
+  if (parts.length === 0 || parts.length > MAX_ENTRY_PARTS) throw new EntryError('ENTRY_PARTS', `there are 1 to ${MAX_ENTRY_PARTS} parts`)
+}
+
+/** What an entry's seed and parts have to be, without hashing any: whoever wants the root computes it once (`entryRoot`). */
+function assertOpen(seed: Uint8Array, parts: readonly EntryPart[]): void {
+  assertNames(parts)
+  assertTree(seed, parts)
+}
+
 /**
  * The parts' tree, level by level from the sorted leaves to the root, and each part's place among the
  * leaves. Whoever calls it checks the names: an entry and a genesis have different ones.
  */
 export function partsTree(seed: Uint8Array, parts: readonly EntryPart[]): { readonly levels: Uint8Array[][]; readonly places: number[] } {
-  if (!isDigest(seed)) throw new EntryError('ENTRY_SEED', 'a seed has 32 bytes')
-  if (parts.length === 0 || parts.length > MAX_ENTRY_PARTS) throw new EntryError('ENTRY_PARTS', `there are 1 to ${MAX_ENTRY_PARTS} parts`)
+  assertTree(seed, parts)
   let size = 4
   while (size < parts.length) size *= 2
   const leaves = Array.from({ length: size }, (_, index) => {
     const salt = entrySalt(seed, index)
-    return { index, digest: index < parts.length ? leafOf(parts[index]!, salt) : hashPair(EMPTY, salt, new Uint8Array(DIGEST)) }
+    return { index, digest: index < parts.length ? partDigest(parts[index]!, salt) : hashPair(EMPTY, salt, new Uint8Array(DIGEST)) }
   }).sort((a, b) => compareBytes(a.digest, b.digest))
   const places = new Array<number>(parts.length)
   for (const [place, { index }] of leaves.entries()) if (index < parts.length) places[index] = place
@@ -136,6 +147,10 @@ export function partsTree(seed: Uint8Array, parts: readonly EntryPart[]): { read
   }
   return { levels, places }
 }
+
+/** What `approved` holds for these parts: the leaf of each `do/n`, in their order. Salted, so whoever is shown it learns nothing of a part they aren't shown. */
+export const approvalOf = (seed: Uint8Array, parts: readonly EntryPart[]): Uint8Array[] =>
+  parts.flatMap((part, i) => part[0].startsWith('do/') ? [partDigest(part, entrySalt(seed, i))] : [])
 
 /** The root over all parts: in a private entry it stands in clear, and the parts don't. */
 export function entryRoot(seed: Uint8Array, parts: readonly EntryPart[]): Uint8Array {
@@ -224,7 +239,7 @@ export function shownPartRoot(shown: ShownPart, name: string): Uint8Array | null
   const { part, salt, place, way } = shown
   if (part[0] !== name || !isDigest(salt) || way.length < 2 || way.length > MAX_WAY || !way.every(isDigest)) return null
   if (!Number.isSafeInteger(place) || place < 0 || place >= 2 ** way.length) return null
-  return way.reduce((digest, beside, up) => (place >> up & 1) === 1 ? hashPair(INNER, beside, digest) : hashPair(INNER, digest, beside), leafOf(part, salt))
+  return way.reduce((digest, beside, up) => (place >> up & 1) === 1 ? hashPair(INNER, beside, digest) : hashPair(INNER, digest, beside), partDigest(part, salt))
 }
 
 // ── Signing ──
@@ -288,19 +303,22 @@ export function sealEntries(copies: readonly Uint8Array[], signingSeed: Uint8Arr
   return copies.map((_, index) => count === 1 ? { signatures } : { signatures, together: { count, index, path: copyPath(copies, index) } })
 }
 
-/** The check of an entry's signature by its author, for a worker to make first (`prewarmSignatures`). Null where the seal is none of this copy. */
-export function entrySignatureCheck(seal: EntrySeal, copy: Uint8Array, authorKey: Uint8Array): { readonly publicKey: Uint8Array; readonly message: Uint8Array; readonly signature: Uint8Array } | null {
-  const { count, index, path } = seal.together ?? { count: 1, index: 0, path: [] }, root = copiesRootBy(copy, index, count, path)
-  return root === null ? null : { publicKey: authorKey, message: entriesMessage(count, root), signature: seal.signatures[0]! }
+/** One ML-DSA-65 signature to check. */
+export interface SignatureCheck { readonly publicKey: Uint8Array; readonly message: Uint8Array; readonly signature: Uint8Array }
+
+/**
+ * The signatures that make `seal` hold for an entry: the author's over its copy, and one over its id by each of `along`, in that order. Null: none could.
+ * `along` null: whoever asks can't read who signs along, and checks the author's alone.
+ */
+export function sealChecks(seal: EntrySeal, entry: { readonly id: Uint8Array; readonly copy: Uint8Array }, authorKey: Uint8Array, along: readonly Uint8Array[] | null = []): SignatureCheck[] | null {
+  if (along !== null && seal.signatures.length !== 1 + along.length) return null
+  const { count, index, path } = seal.together ?? { count: 1, index: 0, path: [] }
+  const root = copiesRootBy(entry.copy, index, count, path)
+  return root === null ? null : [authorKey, ...along ?? []].map((publicKey, i) => ({ publicKey, message: i === 0 ? entriesMessage(count, root) : alongMessage(entry.id), signature: seal.signatures[i]! }))
 }
 
-/** Whether `seal` holds for an entry: the author's signature over its copy, and one over its id by each of `along`, in that order. */
-export function sealHolds(seal: EntrySeal, entry: { readonly id: Uint8Array; readonly copy: Uint8Array }, authorKey: Uint8Array, along: readonly Uint8Array[] = []): boolean {
-  if (seal.signatures.length !== 1 + along.length) return false
-  const check = entrySignatureCheck(seal, entry.copy, authorKey)
-  return check !== null && verifyMLDSA65Sync(check.publicKey, check.message, check.signature)
-    && along.every((key, i) => verifyMLDSA65Sync(key, alongMessage(entry.id), seal.signatures[i + 1]!))
-}
+export const signatureHolds = ({ publicKey, message, signature }: SignatureCheck): boolean => verifyMLDSA65Sync(publicKey, message, signature)
+export const sealHolds = (...seal: Parameters<typeof sealChecks>): boolean => sealChecks(...seal)?.every(signatureHolds) ?? false
 
 // ── Bytes ──
 
@@ -339,7 +357,7 @@ export interface Entry {
 }
 
 function entryValue(entry: Omit<Entry, 'seal'>, seal: EntrySeal | null): unknown[] {
-  entryRoot(entry.seed, entry.parts)
+  assertOpen(entry.seed, entry.parts)
   return [headValue(entry.head), entry.seed, entry.parts, seal === null ? null : sealValue(seal)]
 }
 
@@ -351,13 +369,20 @@ export function decodeEntry(bytes: Uint8Array): Entry {
   return { ...entryOf(value), seal: sealOf((value as unknown[])[3]) }
 }
 
+/** A whole entry as another one's part `entry`: one taken over from another log of the family, or a hidden author's own. */
+export const entryPart = (entry: Entry): EntryPart => ['entry', ...entryValue(entry, entry.seal)]
+export function entryFromPart(part: EntryPart): Entry {
+  const value = part.slice(1)
+  return { ...entryOf(value), seal: sealOf(value[3]) }
+}
+
 function entryOf(value: unknown): Omit<Entry, 'seal'> {
   if (!Array.isArray(value)) throw bad('an entry is a list')
   const head = headOf(value[0])
   if (value.length !== 4) throw bad('an entry has head, seed, parts and seal')
   const [, seed, parts] = value as unknown[]
   if (!Array.isArray(parts) || !parts.every(Array.isArray)) throw bad('parts are lists')
-  entryRoot(seed as Uint8Array, parts as unknown as EntryPart[])
+  assertOpen(seed as Uint8Array, parts as unknown as EntryPart[])
   return { head, seed: seed as Uint8Array, parts: parts as unknown as EntryPart[] }
 }
 

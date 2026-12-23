@@ -15,7 +15,8 @@
  * - **Default (`'all'`):** every topic is fast-exchanged and folded eagerly.
  */
 import { isTemplate, templateOf } from '@chronolog/canonical'
-import { importedFactOf, type SignedFact } from '@chronolog/kernel'
+import type { LogEntry } from '@chronolog/kernel'
+import { commandTopics } from './log-session-derivations.js'
 
 export type TopicAffinityMode = 'all' | 'focused'
 
@@ -64,25 +65,8 @@ function assertTopicName(topic: string): void {
   if (!validTopicName(topic)) throw new TypeError(`TOPIC_AFFINITY_TOPIC_INVALID:${String(topic)}`)
 }
 
-/** Command topics directly written by `fact` (empty for assertion/claim-only facts). */
-export function factCommandTopics(fact: Pick<SignedFact, 'parts'>): string[] {
-  const imported = importedFactOf(fact)
-  const parts = imported !== null ? imported.parts : fact.parts
-  const out = new Set<string>()
-  for (const part of parts) {
-    if (part.kind === 'command' && typeof part.topic === 'string' && part.topic.length > 0) {
-      out.add(part.topic)
-    }
-  }
-  return [...out]
-}
-
-/** Whether a fact carries zero commands (e.g. execution claims or previews alone). */
-export function isAssertionOnlyFact(fact: Pick<SignedFact, 'parts'>): boolean {
-  const imported = importedFactOf(fact)
-  if (imported !== null) return false
-  return fact.parts.every(part => part.kind !== 'command')
-}
+/** Whether an entry carries no command at all (execution claims or previews alone). */
+export const isNotesOnly = (entry: Pick<LogEntry, 'commands' | 'takes'>): boolean => commandTopics(entry).length === 0
 
 /** Check whether any of `topics` matches a remote peer's advertised interest filter (`'*'` or topic set). */
 export function peerInterestsMatch(peerInterests: ReadonlySet<string> | '*', topics: readonly string[]): boolean {
@@ -138,7 +122,7 @@ export class TopicAffinityController implements LogTopicInterestsApi {
     return isTemplate(topic) && [...this.#always, ...this.#joined.keys()].some(t => templateOf(t) === topic)
   }
 
-  /** Whether a fact with `topics` (from `factCommandTopics`) should be handled on the fast path. */
+  /** Whether an entry with `topics` (from `commandTopics`) should be handled on the fast path. */
   matchesTopics(topics: readonly string[]): boolean {
     if (this.#mode === 'all' || topics.length === 0) return true
     for (const topic of topics) {

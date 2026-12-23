@@ -102,8 +102,8 @@ describe('verified observations between page logs', () => {
     expect(outsider).toMatchObject({ source: source.genesis.logId, domain: 'poll', result: { present: true, value: { no: 2 } }, consent: { name: 'tally', to: '*' } })
     // A consent replay for another export, or a forged consent value, is refused
     const otherConsent = await source.owner.observations.prepare({ domain: 'outbox', projection: pageConsentProjection('other') })
-    const forged = await createPageObservation({ genesis: source.genesis, domain: 'poll', projection: TALLY, authority: source.owner.session.heldFacts('authority')!,
-      facts: source.owner.session.heldFacts('poll')!, programCas: source.owner.cas, sandbox: new QuickJsSandbox(), consent: otherConsent })
+    const forged = await createPageObservation({ genesis: source.genesis, domain: 'poll', projection: TALLY, authority: source.owner.session.heldEntries('authority')!,
+      facts: source.owner.session.heldEntries('poll')!, programCas: source.owner.cas, sandbox: new QuickJsSandbox(), consent: otherConsent })
     await expect(verifyPageObservation(forged)).rejects.toThrow(/PAGE_OBSERVATION_CONSENT_(WITHDRAWN|MISMATCH)/u)
     // Coverage: every authority fact and every vote, accepted or not
     expect(outsider.coverage.count).toBe(packet.certificate.coverage && 'count' in packet.certificate.coverage ? packet.certificate.coverage.count : -1)
@@ -131,7 +131,7 @@ describe('verified observations between page logs', () => {
 
     // A certificate over fewer facts: verified, but behind what the target knows, and its result
     // can't be passed off as the full set's
-    const authority = source.owner.session.heldFacts('authority')!, facts = source.owner.session.heldFacts('poll')!
+    const authority = source.owner.session.heldEntries('authority')!, facts = source.owner.session.heldEntries('poll')!
     const consent = await source.owner.observations.prepare({ domain: 'outbox', projection: pageConsentProjection('tally') })
     const older = await createPageObservation({ genesis: source.genesis, domain: 'poll', projection: TALLY, authority, facts: facts.slice(0, -1),
       programCas: source.owner.cas, sandbox: new QuickJsSandbox(), consent })

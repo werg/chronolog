@@ -22,7 +22,7 @@ import {
   type TrackRule,
 } from './release-track.js'
 /** Authority changes are signed facts with notary receipts. Replay in receipt-time and fact-id order derives the registers used by admission. */
-import { bytesToHex, decodeUtf8, hexToBytes, principalOf, sha256Sync, utf8, type PrincipalId, templateOf, NO_STEP, sameStep, type StepName } from '@chronolog/canonical'
+import { KEY_SCHEME, bytesToHex, decodeUtf8, hexToBytes, principalOf, sha256Sync, utf8, type PrincipalId, templateOf, NO_STEP, sameStep, type StepName } from '@chronolog/canonical'
 import { signMLDSA65Sync, throwHostFault, verifyMLDSA65Sync } from '@chronolog/crypto'
 import {
   accountSubject,
@@ -78,8 +78,8 @@ import {
 } from '@chronolog/authority'
 import { DatalogEnginePoisonedError, evaluateProgram, IncrementalDatalogViews, STANDARD_AUTHORITY_RULES, vInt } from '@chronolog/datalog'
 import type { AnalyzedProgram, DatalogTuple, ReferenceResult } from '@chronolog/datalog'
-import { computeFactId, decodeKernelCbor, encodeKernelCbor, HISTORY_START, historyAfter, signFact, verifySignedFact } from '@chronolog/kernel'
-import type { FactPart, SignedFact } from '@chronolog/kernel'
+import type { GivenEntry } from './log-session-types.js'
+import { decodeKernelCbor, encodeEntry, encodeKernelCbor, HISTORY_START, historyAfter, readEntry, signDrafts, type EntryRequest, type EntryStatement, type LogEntry } from '@chronolog/kernel'
 import { ProllyMemoryTree, prollyTreeRoot } from '@chronolog/prolly'
 import {
   GENESIS_POSITION,
@@ -340,42 +340,38 @@ function joinAttestationMessage(body: JoinAttestationBody): Uint8Array {
 /**
  * A guest's sign-in credential, carried in each fact it writes as a `credential` evidence part: a
  * join attestation for its key and this log (`LogService.issueJoinAttestation`), which never makes
- * it a member. Evidence, so the fact's intent id is the same with or without it. An attestation for
+ * it a member. An attestation for
  * an invitation (`inviteId`) is no credential: it is good for that invitation's redemption only.
  */
-export function credentialPart(accountId: string, attestation: JoinAttestation): FactPart {
-  return { kind: 'assertion', relation: 'credential', tuple: [credential.write({ accountId, ...attestation })] }
+export function credentialNote(accountId: string, attestation: JoinAttestation): EntryStatement {
+  return { relation: 'credential', value: credential.write({ accountId, ...attestation }) }
 }
 
 /**
- * The name a signed-in guest writes under, carried as a `guest_name` evidence part with its
+ * The name a signed-in guest writes under, carried as a `guest_name` note with its
  * credential (`validDisplayName`). Programs see it as `tx.guest.displayName`; a guest without a
  * credential (anyone's write), or one that stays anonymous, carries none.
  */
-export function guestNamePart(displayName: string): FactPart {
-  return { kind: 'assertion', relation: 'guest_name', tuple: [guestName.write({ displayName })] }
+export function guestNameNote(displayName: string): EntryStatement {
+  return { relation: 'guest_name', value: guestName.write({ displayName }) }
 }
 
-/** The name a fact's guest writes under (`guestNamePart`); null when it carries none, two, or an invalid one. */
-function guestNameOf(fact: Pick<SignedFact, 'parts'>): string | null {
-  const parts = fact.parts.filter(p => p.kind === 'assertion' && p.relation === 'guest_name')
-  if (parts.length !== 1) return null
-  const t = (parts[0] as { readonly tuple: readonly unknown[] }).tuple
-  return t.length === 1 ? guestName.read(t[0])?.displayName ?? null : null
+/** The one note of `entry` with this relation. */
+function noteOf({ notes }: Pick<LogEntry, 'notes'>, relation: string): unknown {
+  const found = notes.filter(note => note.relation === relation)
+  return found.length === 1 ? found[0]!.value : undefined
 }
 
-/** The credential a fact carries (`credentialPart`), unverified; null when it carries none (or two). */
-export function credentialOf(fact: Pick<SignedFact, 'parts'>): ({ readonly accountId: string } & JoinAttestation) | null {
-  const parts = fact.parts.filter(p => p.kind === 'assertion' && p.relation === 'credential')
-  if (parts.length !== 1) return null
-  const t = (parts[0] as { readonly tuple: readonly unknown[] }).tuple
-  return t.length === 1 ? credential.read(t[0]) ?? null : null
-}
+/** The name an entry's guest writes under (`guestNameNote`); null when it carries none, two, or an invalid one. */
+const guestNameOf = (entry: Pick<LogEntry, 'notes'>): string | null => guestName.read(noteOf(entry, 'guest_name'))?.displayName ?? null
+
+/** The credential an entry carries (`credentialNote`), unverified; null when it carries none (or two). */
+export const credentialOf = (entry: Pick<LogEntry, 'notes'>): ({ readonly accountId: string } & JoinAttestation) | null => credential.read(noteOf(entry, 'credential')) ?? null
 
 /** The whole key of an issuer the log trusts: a statement names it by its id. */
 const issuerKey = (genesis: Pick<AuthorityGenesis, 'trustedIssuers'>, issuer: string): string | undefined => genesis.trustedIssuers.find(key => principalOf(key) === principalOf(issuer))
 
-// A guest writes many facts under one credential: its signature is checked once (bounded)
+// A guest writes many entries under one credential: its signature is checked once (bounded)
 const VERIFIED_CREDENTIALS = new Map<string, boolean>()
 function credentialVerifies(genesis: Pick<AuthorityGenesis, 'logId' | 'trustedIssuers'>, authorHex: string, c: { readonly accountId: string } & JoinAttestation): boolean {
   const issuer = issuerKey(genesis, c.issuerHex)
@@ -419,11 +415,11 @@ export interface SignedInGuest {
 }
 
 /**
- * The sign-in `fact` carries, for a fact whose guest standing named an account (the caller has
+ * The sign-in `entry` carries, for one whose guest standing named an account (the caller has
  * checked the credential): null when it carries none.
  */
-export function signedInGuestOf(fact: Pick<SignedFact, 'parts'>): SignedInGuest | null {
-  const c = credentialOf(fact)
+export function signedInGuestOf(entry: Pick<LogEntry, 'notes'>): SignedInGuest | null {
+  const c = credentialOf(entry)
   return c === null ? null : { account: c.accountId, issuedAtMs: c.issuedAtMs, expiresAtMs: c.expiresAtMs }
 }
 
@@ -532,10 +528,13 @@ function visitorState(regs: AuthorityRegisters, state: AuthorityState, device: s
   }
 }
 
+/** What of an entry decides whether somebody who has not joined may write it. */
+export type GuestEntry = Pick<LogEntry, 'by' | 'head' | 'notes' | 'family'>
+
 /**
  * How a key that has not joined may write `topic` at authority time `timeMs` (a joined device gets
  * `undefined`: it writes as itself), judged from the grants: by its key, the account its credential
- * part signs it in as (`@signed-in`), or `@anyone`. Where its join would wait for approval, it is a
+ * signs it in as (`@signed-in`), or `@anyone`. Where its join would wait for approval, it is a
  * guest and no more (`visitorState`).
  * - Where the page is open to it (one of those holds `write` on the page itself: an open page), its
  *   write joins the page: `joins` lists the capabilities its role gives it there, and it writes as
@@ -546,22 +545,23 @@ function visitorState(regs: AuthorityRegisters, state: AuthorityState, device: s
 export function guestStanding(
   genesis: AuthorityGenesis,
   regs: AuthorityRegisters,
-  fact: Pick<SignedFact, 'author' | 'parts' | 'target'>,
+  entry: GuestEntry,
   topic: string,
   timeMs: number,
 ): { readonly account: string | null; readonly displayName?: string; readonly joins?: { readonly caps: readonly string[] } } | undefined {
-  if (fact.target.kind !== 'log' || fact.target.logId !== genesis.logId) return undefined
-  const authorHex = principalOf(bytesToHex(fact.author))
+  // What its family may take over is its members' to write
+  if (entry.family !== null || bytesToHex(entry.head.log) !== genesis.logId) return undefined
+  const authorHex = entry.by
   // A joined device writes as itself, never as a guest
   if (isJoined(regs, authorHex)) return undefined
-  const account = guestCredential(genesis, authorHex, credentialOf(fact), timeMs)
+  const account = guestCredential(genesis, authorHex, credentialOf(entry), timeMs)
   const device = deviceSubjectOf(authorHex)
   const state = visitorState(regs, authorityStateOf(genesis, regs), device, account, timeMs)
   if (!canOn(state, device, 'write', `topic:${topic}`, timeMs)) return undefined
   if (canOn(state, device, 'write', PAGE, timeMs)) return { account, joins: { caps: capsOn(state, device, PAGE, timeMs) } }
   if (account === null) return { account: null }
   // A signed-in guest may write under a name it chose (or stay anonymous: none)
-  const name = guestNameOf(fact)
+  const name = guestNameOf(entry)
   return { account, ...(name !== null ? { displayName: name } : {}) }
 }
 
@@ -1151,7 +1151,7 @@ const MAX_PROPOSAL_TTL_MS = 30 * 24 * 60 * 60 * 1000
 
 /** A proposal's id: the hash of the log, its nonce and its canonical assertions. */
 export function proposalIdOf(logId: string, nonce: string, assertions: readonly AuthorityAssertion[]): string {
-  return bytesToHex(sha256Sync(encodeKernelCbor(['chronolog/proposal/v1', logId, nonce, assertions.map(assertionToPart)])))
+  return bytesToHex(sha256Sync(encodeKernelCbor(['chronolog/proposal/v1', logId, nonce, assertions.map(writeStatement)])))
 }
 
 /** A recovery share sealed to one recipient's ML-KEM-768 wrap key (`sealRecoveryShare`). */
@@ -1232,23 +1232,22 @@ export const MAX_RECOVERY_REQUESTS = 32
 export const RECOVERY_REQUEST_TTL_MS = 7 * 24 * 60 * 60 * 1000
 /**
  * Whether `signerHex` may decide derivations at authority time `timeMs`: it holds `decide` on the
- * page (as a member, or with the credential its fact carries when it has not joined, `visitorState`).
+ * page (as a member, or with the credential its entry carries when it has not joined, `visitorState`).
  */
 export function canDecideDerivation(
   genesis: AuthorityGenesis,
   regs: AuthorityRegisters,
   signerHex: string,
-  opts?: { readonly fact?: Pick<SignedFact, 'author' | 'parts' | 'target'>; readonly timeMs?: number },
+  opts?: { readonly entry?: GuestEntry; readonly timeMs?: number },
 ): boolean {
   const key = principalOf(signerHex)
   const device = deviceSubjectOf(key)
   const timeMs = opts?.timeMs ?? regs.timeMs
   let state = authorityStateOf(genesis, regs)
   let account: string | null = null
-  if (opts?.fact !== undefined) {
-    if (principalOf(bytesToHex(opts.fact.author)) !== key) return false
-    if (opts.fact.target.kind !== 'log' || opts.fact.target.logId !== genesis.logId) return false
-    if (state.accountOf(device) === undefined) account = guestCredential(genesis, key, credentialOf(opts.fact), timeMs)
+  if (opts?.entry !== undefined) {
+    if (opts.entry.by !== key || opts.entry.family !== null || bytesToHex(opts.entry.head.log) !== genesis.logId) return false
+    if (state.accountOf(device) === undefined) account = guestCredential(genesis, key, credentialOf(opts.entry), timeMs)
   }
   if (!isJoined(regs, key)) state = visitorState(regs, state, device, account, timeMs)
   else if (account !== null) {
@@ -1366,33 +1365,27 @@ export interface ReleaseRegister {
   readonly author: string
 }
 
-const assertionToPart = (a: AuthorityAssertion): FactPart => {
-  const [relation, fields] = writeStatement(a)
-  return { kind: 'assertion', relation, tuple: [fields] }
+const said = (a: AuthorityAssertion): EntryStatement => {
+  const [relation, value] = writeStatement(a)
+  return { relation, value }
 }
-/** The assertion one part of a fact makes, or null: it is none. */
-export const partToAssertion = (part: FactPart): Said | null =>
-  part.kind === 'assertion' && part.tuple.length === 1 ? readStatement(part.relation, part.tuple[0]) : null
+/** The assertion one statement of an entry makes, or null: it is none. */
+export const assertionOf = ({ relation, value }: EntryStatement): Said | null => readStatement(relation, value)
 
-/** Author a signed authority fact for one log. */
-export function createAuthorityFact(params: {
+/** An entry as it is given to somebody, with what it says. */
+export interface AuthoredEntry extends GivenEntry { readonly said: LogEntry }
+
+/** Author a signed entry of one log's authority. */
+export function createAuthorityEntry(params: {
   readonly logId: string
   readonly author: { readonly publicKey: Uint8Array; readonly signingSeed: Uint8Array }
   readonly authorTimeMs: number
   readonly assertions: readonly AuthorityAssertion[]
-}): SignedFact {
-  return signFact(
-    {
-      v: 1,
-      author: params.author.publicKey,
-      authorTime: params.authorTimeMs,
-      target: { kind: 'log', logId: params.logId },
-      label: 'public',
-      parts: params.assertions.map(assertionToPart),
-      nonce: globalThis.crypto.getRandomValues(new Uint8Array(16)),
-    },
-    params.author.signingSeed,
-  )
+  readonly request?: EntryRequest
+}): AuthoredEntry {
+  const { logId, author, authorTimeMs: at, assertions, request } = params
+  const [entry] = signDrafts(author, [{ log: hexToBytes(logId), domain: AUTHORITY_DOMAIN, at, says: assertions.map(said), ...(request === undefined ? {} : { request }) }])
+  return { entry: encodeEntry(entry!), keys: [[KEY_SCHEME, author.publicKey]], said: readEntry(entry!) }
 }
 
 // ---------------------------------------------------------------------------
@@ -2191,13 +2184,12 @@ export function viewSigners(genesis: AuthorityGenesis, regs: AuthorityRegisters)
   return [...membersOf(genesis, regs)].filter(p => !['central', 'home'].includes(regs.keyringScopes.get(p) ?? '') && (['govern', 'bind'] as const).every(cap => canOn(state, deviceSubjectOf(p), cap, PAGE, regs.timeMs))).sort()
 }
 
-/** Whether a fact by `authorHex` at `at` may remove `principalHex` (`revoke_device`, `revoke_keyring`). */
+/** Whether an entry by `authorHex` at `at` may remove `principalHex` (`revoke_device`, `revoke_keyring`). */
 export function mayRemove(genesis: AuthorityGenesis, regs: AuthorityRegisters, authorHex: string, principalHex: PrincipalId, at: number): boolean {
   const assertion: AuthorityAssertion = regs.keyringScopes.has(principalHex) ? { relation: 'revoke_keyring', principalHex, keeps: [] } : { relation: 'revoke_device', principalHex }
-  const fact = { v: 1 as const, author: hexToBytes(authorHex), authorTime: at, target: { kind: 'log' as const, logId: genesis.logId }, label: 'public' as const,
-    parts: [assertionToPart(assertion)], nonce: new Uint8Array(16), signature: new Uint8Array() }
-  // A question only, about whoever signed the request: no fact is made, so it has no id and no signature to check
-  return applyAuthorityFact(genesis, regs, evaluationOf(genesis, regs), fact, Math.max(at, regs.timeMs), true, undefined, '0'.repeat(64)).ok
+  // A question only, about whoever signed the request: nothing is written, so it has no id
+  const asked = { id: '0'.repeat(64), by: principalOf(authorHex), says: [said(assertion)] }
+  return applyStatements(genesis, regs, evaluationOf(genesis, regs), asked, [assertion as Said], Math.max(at, regs.timeMs)).ok
 }
 
 /** The distinct accounts among a proposal's endorsers that are approvers now: it applies once they reach the threshold. */
@@ -3446,29 +3438,33 @@ function orderingKeyRefusal(genesis: AuthorityGenesis, before: AuthorityRegister
   return problem === null ? null : reject('ORDERING_KEY_IN_USE', problem.slice('ORDERING_KEY_IN_USE: '.length))
 }
 
-export function applyAuthorityFact(
+/** What the authority goes by of an entry: its signatures and its log were checked when it was taken. */
+type Stated = Pick<LogEntry, 'id' | 'by' | 'says'>
+
+/** Judge an entry of the authority, whose signatures hold, against the registers before it. */
+export function applyAuthorityEntry(
   genesis: AuthorityGenesis,
   regs: AuthorityRegisters,
   current: ReferenceResult,
-  fact: SignedFact,
+  entry: LogEntry,
   nowMs: number,
-  /** The caller verified the fact's signature when it took the fact (a replica folding the facts it holds again). */
-  signatureChecked = false,
   /** Optional per-fold incremental session (used by `evaluateLogAuthority` / `replayAuthority` for O(A) folds). */
   fold?: AuthorityFoldSession,
-  /** The fact's id, from a caller that has it: making it encodes the whole fact. */
-  factId?: string,
 ): AuthorityApplyResult {
-  if (!signatureChecked && !verifySignedFact(fact)) return reject('AUTHORITY_INVALID_SIGNATURE', 'fact signature does not verify')
-  if (fact.target.kind !== 'log' || fact.target.logId !== genesis.logId || fact.label !== 'public') {
-    return reject('AUTHORITY_WRONG_TARGET', 'authority facts target exactly this log, in the public label')
-  }
+  if (bytesToHex(entry.head.log) !== genesis.logId || entry.head.domain !== AUTHORITY_DOMAIN) return reject('AUTHORITY_WRONG_TARGET', 'it was not written for the authority of this log')
   const assertions: Said[] = []
-  for (const part of fact.parts) {
-    const a = partToAssertion(part)
-    if (a === null) return reject('AUTHORITY_MALFORMED', 'every part must be an authority assertion')
+  for (const statement of entry.says) {
+    const a = assertionOf(statement)
+    if (a === null) return reject('AUTHORITY_MALFORMED', 'every statement must be one the authority knows')
     assertions.push(a)
   }
+  if (entry.wrong !== null || entry.commands.length + entry.notes.length + entry.expects.length + entry.content.length > 0 || entry.family !== null || entry.takes !== null) {
+    return reject('AUTHORITY_MALFORMED', 'an entry of the authority holds statements only')
+  }
+  return applyStatements(genesis, regs, current, entry, assertions, nowMs, fold)
+}
+
+function applyStatements(genesis: AuthorityGenesis, regs: AuthorityRegisters, current: ReferenceResult, entry: Stated, assertions: readonly Said[], nowMs: number, fold?: AuthorityFoldSession): AuthorityApplyResult {
   const selfJoins = assertions.filter(a => a.relation === 'join' || a.relation === 'open_join')
   // A join stands alone, except an attested join followed by the redemption of an invite bound to its
   // account, then the joining device's wrap key (so it is sealed keys without coming back), then the
@@ -3481,7 +3477,7 @@ export function applyAuthorityFact(
   const boundRedemption = joinParts.length === 2 && joinParts[0]!.relation === 'join' && joinParts[1]!.relation === 'redeem'
   const selfAdmission = joinParts.length === 1 && ['join', 'open_join', 'redeem'].includes(joinParts[0]!.relation)
   if (assertions.length === 0 || (selfJoins.length > 0 && !selfAdmission && !boundRedemption)) {
-    return reject('AUTHORITY_MALFORMED', 'a join stands alone in its fact')
+    return reject('AUTHORITY_MALFORMED', 'a join stands alone in its entry')
   }
   // The name a join carries is applied once the join is decided (below): to the member, or to its request
   const joinName = (selfAdmission || boundRedemption) && named !== assertions ? (assertions.at(-1) as Extract<AuthorityAssertion, { relation: 'display_name' }>).displayName : undefined
@@ -3490,17 +3486,17 @@ export function applyAuthorityFact(
   const joinSecret = (selfAdmission || boundRedemption) && secret?.relation === 'seat_secret' ? secret : undefined
   const ruled = joinSecret !== undefined ? secretless : joinName === undefined ? assertions : named
   if (assertions.length > 1 && assertions.some(a => a.relation === 'propose' || a.relation === 'endorse' || a.relation === 'withdraw_proposal')) {
-    return reject('AUTHORITY_MALFORMED', 'a proposal, endorsement or withdrawal stands alone in its fact')
+    return reject('AUTHORITY_MALFORMED', 'a proposal, endorsement or withdrawal stands alone in its entry')
   }
   // What a device that holds nothing yet (a recovering device, a guardian) signs stands alone
   if (assertions.length > 1 && assertions.some(a => a.relation === 'signers_ask' || a.relation === 'signers_say')) {
-    return reject('AUTHORITY_MALFORMED', 'a word on who signs stands alone in its fact')
+    return reject('AUTHORITY_MALFORMED', 'a word on who signs stands alone in its entry')
   }
   if (assertions.length > 1 && assertions.some(a => a.relation === 'recovery_request' || a.relation === 'recovery_share')) {
-    return reject('AUTHORITY_MALFORMED', 'a recovery request or share stands alone in its fact')
+    return reject('AUTHORITY_MALFORMED', 'a recovery request or share stands alone in its entry')
   }
 
-  const author = principalOf(bytesToHex(fact.author))
+  const author = entry.by
   const me = deviceSubjectOf(author)
   const at = nowMs
   // The recovery keyring holds the page's keys for whoever rebuilds its secret: it signs nothing but `recover`
@@ -3510,7 +3506,7 @@ export function applyAuthorityFact(
   const before = fold !== undefined ? buildAuthorityState(genesis, regs, fold.liveLookup) : authorityStateOf(genesis, regs, current)
   const next = regs.clone()
   next.timeMs = nowMs
-  next.history = bytesToHex(historyAfter(hexToBytes(regs.history), hexToBytes(factId ?? computeFactId(fact))))
+  next.history = bytesToHex(historyAfter(hexToBytes(regs.history), hexToBytes(entry.id)))
   const creatorKey = principalOf(genesis.creatorPublicKeyHex), creator = deviceSubjectOf(creatorKey)
   const creatorSubjects = new Set([creator, ...(genesis.creatorAccountId !== undefined ? [`acct:${genesis.creatorAccountId}`] : [])])
   // Key groups this fact starts an epoch of (their keys go only to members entitled now)
@@ -3574,7 +3570,7 @@ export function applyAuthorityFact(
     next.revoked.add(device)
     const owner = next.keyringOwners.get(device), scope = next.keyringScopes.get(device)
     if (owner?.accountId !== undefined && scope !== undefined) {
-      next.removedKeyrings.set(device, { ...owner, accountId: owner.accountId, scope, removedByHex: principalOf(bytesToHex(fact.author)), removedAtMs: nowMs })
+      next.removedKeyrings.set(device, { ...owner, accountId: owner.accountId, scope, removedByHex: author, removedAtMs: nowMs })
     }
     next.wrapKeys.delete(device)
     next.keyringScopes.delete(device)
@@ -4157,7 +4153,7 @@ export function applyAuthorityFact(
             authKind = 'quorum'
           } else if (cut.v === 2 && cut.auth.kind === 'observation') {
             if (!isWellFormedObservationCut(cut)) return reject('AUTHORITY_MALFORMED', 'malformed observation cut')
-            if (preparedCut(fact, cut.auth.certificateRef, cut) === undefined) return reject('AUTHORITY_TRACK_AUTH_POLICY', 'unverified release observation')
+            if (preparedCut(entry, cut.auth.certificateRef, cut) === undefined) return reject('AUTHORITY_TRACK_AUTH_POLICY', 'unverified release observation')
             authKind = 'observation'
           } else {
             return reject('AUTHORITY_MALFORMED', 'invalid exported view signature')
@@ -4342,7 +4338,7 @@ export function applyAuthorityFact(
             if ((tr.activeSeqs.get(a.key) ?? 0) >= a.seq) break
             return reject('AUTHORITY_MALFORMED', `no soaking release ${a.key}@${a.seq} on track ${a.trackId}`)
           }
-          const through = a.finality && preparedCut(fact, a.finality.ref)
+          const through = a.finality && preparedCut(entry, a.finality.ref)
           if (through === undefined || through < soaked.readyAtMs || through > nowMs) {
             return reject('TRACK_SOAK_NOT_ELAPSED', `${a.key}@${a.seq} requires target finality through ${soaked.readyAtMs}`)
           }
@@ -4817,7 +4813,7 @@ export function applyAuthorityFact(
             const refused = need('govern', PAGE, 'signing for the log')
             if (refused !== null) return refused
           }
-          const out = applySigners(genesis.logId, next, factId ?? computeFactId(fact), me.slice(4), a, nowMs)
+          const out = applySigners(genesis.logId, next, entry.id, me.slice(4), a, nowMs)
           if (typeof out === 'string') break
           if ('code' in out) return reject(out.code, out.reason)
           // Who orders goes back too, to what stood before the steps that are gone
@@ -5117,7 +5113,7 @@ export function applyAuthorityFact(
     if (settled.stranger !== undefined) return refuseAfter('AUTHORITY_UNAUTHORIZED', `${settled.stranger.slice(0, 16)} does not read this page, so it is in no circle`)
     next.circles = settled.circles
     // (a key its maker may not hold any more is no new one)
-    for (const id of settled.changed) if (next.groups.has(id) && (!rotated.has(id) || next.circles.get(id)?.has(principalOf(bytesToHex(fact.author))) !== true)) next.staleGroups.add(id)
+    for (const id of settled.changed) if (next.groups.has(id) && (!rotated.has(id) || next.circles.get(id)?.has(author) !== true)) next.staleGroups.add(id)
   }
   // The non-bricking probe: a fact that leaves no one governing for good is refused (unless the
   // authority is sealed: then nothing changes it anyway)
@@ -5204,7 +5200,7 @@ export function applyAuthorityFact(
       }
     }
   }
-  const full = settleRights(genesis, regs, next, after, { id: hexToBytes(factId ?? computeFactId(fact)), fresh, again, secrets, offered, anew, declared })
+  const full = settleRights(genesis, regs, next, after, { id: hexToBytes(entry.id), fresh, again, secrets, offered, anew, declared })
   if (full !== null) return refuseAfter('AUTHORITY_SEAT_FULL', `${full} would have more than ${MAX_SLOTS} devices, groups and roles of its own`)
   if (assertions.every(a => a.relation === 'refresh') && [...again].every(who => next.seats.get(who) === regs.seats.get(who))) {
     return refuseAfter('AUTHORITY_MALFORMED', 'nothing has ended in these seats')
@@ -5215,12 +5211,12 @@ export function applyAuthorityFact(
   const hooks = segmentAt(regs.authorityRules, nowMs)?.hooks
   if (hooks !== undefined) {
     if (hooks.authorize !== undefined) {
-      if (!hookAuthorizes(authorityHook('authorize', hooks.authorize), genesis.logId, regs, fact, nowMs)) {
+      if (!hookAuthorizes(authorityHook('authorize', hooks.authorize), genesis.logId, regs, entry, nowMs)) {
         return refuseAfter('AUTHORITY_HOOK_REFUSED', 'the authority rules\' authorize hook refused this fact')
       }
     }
     if (hooks.post !== undefined) {
-      if (!hookAcceptsPost(authorityHook('post', hooks.post), genesis.logId, regs, next, fact, nowMs)) {
+      if (!hookAcceptsPost(authorityHook('post', hooks.post), genesis.logId, regs, next, entry, nowMs)) {
         return refuseAfter('AUTHORITY_HOOK_REFUSED', 'the authority rules\' post hook refused the registers this fact leaves')
       }
     }
@@ -5229,33 +5225,27 @@ export function applyAuthorityFact(
 }
 
 /**
- * Compile, asynchronously, the hook bodies `facts` bind (`authority_rules`) and `registers` hold, so
+ * Compile, asynchronously, the hook bodies `entries` bind (`authority_rules`) and `registers` hold, so
  * the fold (synchronous) finds each compiled instead of compiling it there (docs/KERNEL_WORKER.md,
  * "Compiling WebAssembly"). Only a body that stands for its ref is compiled (the cache is keyed by
  * ref); one the fold would refuse is left to it, since the fold decides every outcome. Throws only when this device could not check a
  * release's evidence (`HostFaultError`): the fold would take it for evidence that grants nothing.
  */
-// Bound to the exact signed bytes. A decoded fact must prepare its evidence again after transport.
-const preparedReleases = new WeakMap<SignedFact, { id: string; cuts: Map<string, number> }>()
+const preparedReleases = new WeakMap<Stated, Map<string, number>>()
 
-function preparedCut(fact: SignedFact, ref: string, cut?: ExportedViewCut): number | undefined {
-  const receipt = preparedReleases.get(fact)
-  return receipt?.id === computeFactId(fact) ? receipt.cuts.get(bytesToHex(encodeKernelCbor([ref, cut ?? null]))) : undefined
-}
+const preparedCut = (entry: Stated, ref: string, cut?: ExportedViewCut): number | undefined => preparedReleases.get(entry)?.get(bytesToHex(encodeKernelCbor([ref, cut ?? null])))
 
-async function prepareRelease(fact: SignedFact, a: AuthorityAssertion): Promise<void> {
+async function prepareRelease(entry: LogEntry, a: AuthorityAssertion): Promise<void> {
   const cut = a.relation === 'import' && a.cut?.v === 2 && a.cut.auth?.kind === 'observation' ? a.cut : undefined
   const evidence = a.relation === 'track_activate' ? a.finality : a.relation === 'import' && cut ? a.proofs?.observation : undefined
-  if (!evidence || fact.target.kind !== 'log') return
-  const id = computeFactId(fact)
+  if (!evidence) return
   const { verifyReleaseEvidence } = await import('./release-observation.js')
   try {
-    const time = await verifyReleaseEvidence(evidence, fact.target.logId, cut)
-    if (time === null || id !== computeFactId(fact)) return
-    const previous = preparedReleases.get(fact)
-    const cuts = previous?.id === id ? previous.cuts : new Map<string, number>()
+    const time = await verifyReleaseEvidence(evidence, bytesToHex(entry.head.log), cut)
+    if (time === null) return
+    const cuts = preparedReleases.get(entry) ?? new Map<string, number>()
     cuts.set(bytesToHex(encodeKernelCbor([evidence.ref, cut ?? null])), time)
-    preparedReleases.set(fact, { id, cuts })
+    preparedReleases.set(entry, cuts)
   } catch (error) {
     // An incomplete or malformed bundle of evidence grants nothing. One that this device could not check decides nothing
     throwHostFault(error)
@@ -5263,7 +5253,7 @@ async function prepareRelease(fact: SignedFact, a: AuthorityAssertion): Promise<
 }
 
 export async function prepareAuthorityHooks(source: {
-  readonly facts?: readonly SignedFact[]
+  readonly entries?: readonly LogEntry[]
   readonly registers?: Pick<AuthorityRegistersRecord, 'authorityRules'>
 }): Promise<void> {
   const bodies: [AuthorityHookKind, AuthorityHookBody][] = []
@@ -5272,17 +5262,11 @@ export async function prepareAuthorityHooks(source: {
     if (hooks?.post !== undefined) bodies.push(['post', hooks.post])
   }
   for (const segment of source.registers?.authorityRules ?? []) take(segment.hooks)
-  for (const fact of source.facts ?? []) {
-    for (const part of fact.parts) {
-      if (part.kind !== 'assertion') continue
-      if (part.relation === 'import' || part.relation === 'track_activate') {
-        const assertion = partToAssertion(part)
-        if (assertion) await prepareRelease(fact, assertion)
-      }
-      if (part.relation !== 'authority_rules') continue
-      const a = partToAssertion(part)
-      if (a?.relation === 'authority_rules') take(a.hooks)
-    }
+  for (const entry of source.entries ?? []) for (const statement of entry.says) {
+    if (!['import', 'track_activate', 'authority_rules'].includes(statement.relation)) continue
+    const a = assertionOf(statement)
+    if (a?.relation === 'authority_rules') take(a.hooks)
+    else if (a !== null) await prepareRelease(entry, a)
   }
   await Promise.all(bodies.map(async ([kind, body]) => {
     if (AUTHORITY_HOOKS.has(`${kind}:${body.ref}`) || inlineBodyRefusal(body.ref, body.wasm, PROGRAM_INLINE_MAX_BYTES) !== null) return
@@ -5410,17 +5394,17 @@ function invitesMore(was: AuthorityRegisters, now: AuthorityRegisters, before: A
   return null
 }
 
-/** Rebuild the registers from a log's authority facts in settled order, skipping rejected ones. */
+/** Rebuild the registers from a log's authority entries in settled order, skipping rejected ones. */
 export function replayAuthority(
   genesis: AuthorityGenesis,
-  facts: readonly { readonly fact: SignedFact; readonly timeMs: number }[],
+  entries: readonly { readonly entry: LogEntry; readonly timeMs: number }[],
 ): { readonly registers: AuthorityRegisters; readonly evaluation: ReferenceResult; readonly rejected: number } {
   let regs = AuthorityRegisters.initial(genesis)
   const fold = new AuthorityFoldSession(genesis, regs)
   const placeholder = undefined as unknown as ReferenceResult
   let rejected = 0
-  for (const { fact, timeMs } of facts) {
-    const res = applyAuthorityFact(genesis, regs, placeholder, fact, timeMs, false, fold)
+  for (const { entry, timeMs } of entries) {
+    const res = applyAuthorityEntry(genesis, regs, placeholder, entry, timeMs, fold)
     if (!res.ok) {
       rejected += 1
       continue

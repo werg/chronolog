@@ -1,12 +1,13 @@
 import { assertGenesisRecords, domainLabel } from './domain-records.js'
-import { evaluateLogAuthority, isWellFormedObservationCut, logTimeKey, validLogEntry, verifyExportedViewCutQuorum, type ExportedViewCut, type QuorumState } from './log-entries.js'
+import { evaluateLogAuthority, isWellFormedObservationCut, logTimeKey, checkedEntry, verifyExportedViewCutQuorum, type ExportedViewCut, type QuorumState } from './log-entries.js'
 import { deriveInitialQuorumFromGenesis } from './release-track.js'
 import { DEFAULT_SETTLEMENT, resolveSettlement, type ResolvedSettlement } from './log-anchors.js'
 import { MAX_KEYS_ASKED, type WholeKey } from './log-keys.js'
 import { KEY_SCHEME, assertKnownOptions, bytesToHex, compareBytes, hexToBytes, optionKeys, perfCount, perfMax, sha256Sync, throwHostFault, utf8, isPrincipalId, principalOf, type KeyHex, type PrincipalId, sameStep, type StepName } from '@chronolog/canonical'
 import { LOG_PRESENCE_TOPIC, logSignalDomain } from './log-signals.js'
 import type { ReferenceResult } from '@chronolog/datalog'
-import { computeFactId, decodeAnyEntry, encodeKernelCbor, entryId, entryRoot, importedFactOf, voteParts, type EntryHead, type EntryPart, verifyEnvelopeOuter, validateDeclaredContent, flowRulePermitsRead, verifySignedFact, type EncryptedFactEnvelope, type FactPart, type FactLabel, type NegentropyMessage, type SignedFact } from '@chronolog/kernel'
+import { decodeAnyEntry, decodeEntry, flowRulePermitsRead, readEntry, voteParts, writingOf, type EntryHead, type EntryPart, type FactLabel, type LogEntry, type NegentropyMessage } from '@chronolog/kernel'
+import { claimsIn } from '@chronolog/derivations'
 import { buildProllyTree, diffProllyTreeHashes, mutateProllyTree, proveProllyLookup, proveProllyRange, rangeProllyEntries, type ProllyKeyMode, type ProveProllyRangeQuery } from '@chronolog/prolly'
 import {
   ContentAddressedStore,
@@ -23,13 +24,15 @@ import {
 } from '@chronolog/records'
 import { decodeStateNode } from '@chronolog/materializer/state-node'
 import { guestQuotaExcluded, guestQuotaItem, guestQuotaLookBackMs, guestQuotaNewKey, guestQuotaWindow, type GuestQuotaItem } from './log-guest-quota.js'
-import { createAuthorityFact, domainFactKey, factsNamedIn, historyRetentionOf, isBannedSigner, applyAuthorityFact, epochReaderExpired, partToAssertion, prepareAuthorityHooks, AUTHORITY_DOMAIN, AuthorityRegisters, evaluateAuthority, authorityStateOf, capable, deviceSubjectOf, opensGuestWrites, opensWrites, signsAs, signJoinAttestation, canonicalOrgGroups, validOrgGroups, MAX_ATTESTED_GROUPS, type JoinAttestation, verifyHostRequestSignature, guestStanding, guestContentStanding, isJoined, guestLimitsOf, canDecideDerivation, credentialOf, type HostRequestAction, type SignedHostRequest, laterSignedInGuest, guestMaySignal, signedInGuestOf, type SignedInGuest, mayRemove, mayRestore, viewSigners } from './datalog-authority.js'
+import { createAuthorityEntry, domainFactKey, factsNamedIn, historyRetentionOf, isBannedSigner, applyAuthorityEntry, epochReaderExpired, prepareAuthorityHooks, AUTHORITY_DOMAIN, AuthorityRegisters, assertionOf, evaluateAuthority, authorityStateOf, capable, mayRestore, deviceSubjectOf, opensGuestWrites, opensWrites, signsAs, signJoinAttestation, canonicalOrgGroups, validOrgGroups, MAX_ATTESTED_GROUPS, type JoinAttestation, verifyHostRequestSignature, guestStanding, guestContentStanding, isJoined, guestLimitsOf, canDecideDerivation, credentialOf, type HostRequestAction, type SignedHostRequest, laterSignedInGuest, guestMaySignal, signedInGuestOf, type SignedInGuest, mayRemove, viewSigners } from './datalog-authority.js'
 import { registerRowAt, registerRowChanges, registerRowPath, registersFromRows } from './authority-index.js'
 import { resourceTarget } from './log-authority-view.js'
 import { accountSubject, can as canOn, PAGE } from '@chronolog/authority'
-import { declaredContent } from './log-programs.js'
+import { readStatement } from './authority-relations.js'
+import { contentOf } from './log-programs.js'
+import { commandTopics } from './log-session-derivations.js'
 import { GENESIS_POSITION } from './domain-records.js'
-import { entryHolds, entryRow, votedOn, votesDomain, votesRecord } from './entry-log.js'
+import { entryHolds, entryRow, keysById, outerEntry, signerKeys, signersIn, signersOf as entrySigners, votedOn, votesDomain, votesRecord, type OuterEntry } from './entry-log.js'
 import { LISTED_AT_ONCE, signVote, type OwnVote } from './own-votes.js'
 import { domainFinalityAt, registryAt } from './datalog-authority.js'
 import { inCircle } from './circles.js'
@@ -43,16 +46,16 @@ import { isSequencePolicy, packCertificate, sequenceBatchDigest, sequenceMembers
 import { NOTICE_RESULT_BYTES, NOTICE_RESULT_COUNT, packResults, packResultsFromNodes, type ResultNode } from './log-result-nodes.js'
 import { encodeLogWire } from './log-wire.js'
 import { NegentropyIndex } from './negentropy-index.js'
-import type { AuthorityChange, GivenEntry, JointEntry, SubmitTogetherResult, DomainRecord, DomainLogGenesis, StoredLogEntry, LogCheckpoint, PublishedCheckpoint, PullAfterResponse, BootRequest, BootCheckpoint, BootResponse, PublishedExportView, ExportedViewPage, ExportedViewLookupBundle, ExportedViewRangeBundle, SubmitEntryResult, RestoreStep, RestoreProgress, RestorePage, TransferredCasNode, PutContentRequest, PendingEntry, RelayedSignal, LogServiceInfo, OpenLogParams, AuthorityFactResult, CertificatePage } from './log-session-types.js'
+import type { AuthorityChange, GivenEntry, JointEntry, SubmitTogetherResult, DomainRecord, DomainLogGenesis, EntryReceipt, StoredLogEntry, LogCheckpoint, PublishedCheckpoint, PullAfterResponse, BootRequest, BootCheckpoint, BootResponse, PublishedExportView, ExportedViewPage, ExportedViewLookupBundle, ExportedViewRangeBundle, SubmitEntryResult, RestoreStep, RestoreProgress, RestorePage, TransferredCasNode, PutContentRequest, PendingEntry, RelayedSignal, LogServiceInfo, OpenLogParams, AuthorityFactResult, CertificatePage } from './log-session-types.js'
 import {
   type LogPrincipalIdentity,
   createLogIdentity,
   type GroupLockbox,
   pseudonymHash,
 } from './log-session-identity.js'
-import { assertCreatorKey, assertForkBaseBeforeGenesis, familyAdmission, targetMatchesLog, authorityGenesisOf, isOpen, logRecordsOf, genesisRecordOf, finalityOf, genesisRegistersOf } from './log-session-genesis.js'
+import { assertCreatorKey, assertForkBaseBeforeGenesis, familyAdmission, type FamilyRefusal, authorityGenesisOf, isOpen, logRecordsOf, genesisRecordOf, finalityOf, genesisRegistersOf } from './log-session-genesis.js'
 import { standingOf, type LogStanding } from './authority-standing.js'
-import { MAX_LOCKBOX_PRESENCE, MAX_EXPORTED_VIEW_READ, EXPORTED_VIEW_PAGE_BYTES, RESTORE_PAGE_ENTRIES, DEFAULT_INGRESS_WINDOW_MS, REQUEST_FRESHNESS_MS, PULL_PAGE_ENTRIES, BOOT_DELTA_ENTRIES, SUBMIT_BATCH_ENTRIES, LOG_BATCH_BYTES, acceptsDeflate, LOG_SERVICE_CONTENT_BATCH_BYTES, LOG_SERVICE_CONTENT_BATCH_PLAIN_BYTES, LOG_CHANGED_SIGNAL, LOG_SERVICE_CONTENT_CLOSURE_NODES, LOG_SERVICE_CONTENT_READ_AHEAD, LOG_SERVICE_CONTENT_READ_AHEAD_MAX, LOG_SERVICE_HOLDS_CONTENT_HASHES, NOTICE_MAX_ENTRIES, PUT_CERTIFICATES_BATCH, noticeTag, noticeForGuest, type LogChangeNotice, errorMessage, type LogServiceMethod } from './log-session-wire-limits.js'
+import { MAX_LOCKBOX_PRESENCE, MAX_EXPORTED_VIEW_READ, EXPORTED_VIEW_PAGE_BYTES, RESTORE_PAGE_ENTRIES, DEFAULT_INGRESS_WINDOW_MS, REQUEST_FRESHNESS_MS, PULL_HAVE_MAX, PULL_PAGE_ENTRIES, BOOT_DELTA_ENTRIES, SUBMIT_BATCH_ENTRIES, LOG_BATCH_BYTES, acceptsDeflate, LOG_SERVICE_CONTENT_BATCH_BYTES, LOG_SERVICE_CONTENT_BATCH_PLAIN_BYTES, LOG_CHANGED_SIGNAL, LOG_SERVICE_CONTENT_CLOSURE_NODES, LOG_SERVICE_CONTENT_READ_AHEAD, LOG_SERVICE_CONTENT_READ_AHEAD_MAX, LOG_SERVICE_HOLDS_CONTENT_HASHES, NOTICE_MAX_ENTRIES, PUT_CERTIFICATES_BATCH, noticeTag, noticeForGuest, type LogChangeNotice, errorMessage, type LogServiceMethod } from './log-session-wire-limits.js'
 import { CHRONOLOG_PROTOCOL, isCircle } from '@chronolog/protocol'
 import { LogStoreKeys, type StoredGenesis, ofThisBuild, type OfThisBuild, encodeRecord, decodeRecord, type StoredAuthority, type StoredLogMeta, ContentState, contentNamer, type ContentMark } from './log-session-storage.js'
 import { genesisBytes, isGenesisOf, readGenesis } from './genesis-parts.js'
@@ -220,12 +223,6 @@ const KEYS_REMEMBERED = 4096
 /** Who signed, by the id of the key. */
 const idOf = (key: Uint8Array): PrincipalId => principalOf(bytesToHex(key))
 
-/** The content a stored entry declares (`declaredContent`; a sealed one's rides in clear on its envelope). */
-function entryContent(entry: StoredLogEntry): readonly string[] {
-  return entry.publicFact !== undefined ? declaredContent(entry.publicFact) : entry.encryptedEnvelope?.content ?? []
-}
-
-
 /** The end of the longest chain held, by its last batch: under the log's last step once a batch of it came. */
 interface CertificateTip { readonly height: number; readonly head: string; readonly step: StepName }
 
@@ -245,6 +242,17 @@ const heldWhole = (state: number, hash: string, lost: ReadonlySet<string>): bool
 /** Nodes read together while content is dropped. */
 const CONTENT_DROP_PARALLEL = 32
 
+const receiptOf = ({ id, copy, at }: StoredLogEntry): EntryReceipt => ({ id, copy, at })
+const withoutBytes = ({ entry: _, ...row }: StoredLogEntry): StoredLogEntry => row
+
+/** The copies a pull says its asker has (`pullAfter`'s `have`). */
+function haveOf(have: unknown): ReadonlySet<string> {
+  if (have === undefined) return NONE_HELD
+  if (!Array.isArray(have) || have.length > PULL_HAVE_MAX || !have.every(copy => typeof copy === 'string' && /^[0-9a-f]{64}$/u.test(copy))) throw new Error('PULL_HAVE_INVALID')
+  return new Set(have as string[])
+}
+const NONE_HELD: ReadonlySet<string> = new Set()
+
 /** Where a reader stands: the store that said so (`StoredLogMeta.store`), and a place in the order things were stored, or first in the order of their times. */
 const CURSOR = /^([0-9a-f]{8})\.(?:s(\d{15})|t(\d{15})\.(\d{15}-(?:[0-9a-f]{64}|~)))$/u
 const newStoreName = (): string => bytesToHex(crypto.getRandomValues(new Uint8Array(4)))
@@ -256,24 +264,13 @@ const READS: Readonly<Record<HostRequestAction, boolean>> = {
   store_lockboxes: false, publish_checkpoint: false, publish_export: false, delete_log: false, restore_log: false, put_content: false,
 }
 
-/** The author time an entry shows, or null when its envelope hides it. */
-function shownAuthorTime(entry: Partial<StoredLogEntry>): number | null {
-  const t = entry.entry === undefined ? entry.publicFact?.authorTime ?? entry.encryptedEnvelope?.authorTime : entry.authorTime
-  return typeof t === 'number' && Number.isSafeInteger(t) && t >= 0 ? t : null
+/** The date an entry shows, or null where its author is hidden. */
+function shownAuthorTime({ entry, at }: StoredLogEntry): number | null {
+  return entry === undefined || decodeAnyEntry(entry).head.at !== null ? at : null
 }
 
-/** An entry's own id, whatever copy this is, in hex. */
-function ownId(bytes: Uint8Array): string {
-  const entry = decodeAnyEntry(bytes)
-  return bytesToHex(entryId(entry.head, 'sealing' in entry ? entry.root : entryRoot(entry.seed, entry.parts)))
-}
-
-/** One of a call's entries: a fact, a sealed one, or an entry of a domain of votes with its author's key. */
-type SubmitItem = { readonly publicFact?: SignedFact; readonly encryptedEnvelope?: EncryptedFactEnvelope } & Partial<GivenEntry>
-
-/** A `submitEntries` call waiting in its domain's queue. */
 interface SubmitWaiter {
-  readonly items: readonly SubmitItem[]
+  readonly items: readonly GivenEntry[]
   readonly resolve: (results: readonly SubmitEntryResult[]) => void
   readonly reject: (err: unknown) => void
 }
@@ -299,7 +296,7 @@ export interface LogServiceOptions {
   readonly origins?: readonly string[] | ((origin: string) => boolean)
   /**
    * Accounts this service no longer serves on a log (say, an agent whose grant was revoked):
-   * requests signed by their devices and writes they author are refused at once
+   * requests signed by their devices and entries they sign, changes of the authority and votes included, are refused at once
    * (`PRINCIPAL_SUSPENDED`), before an administrator removes them on the log itself.
    */
   readonly suspendedAccount?: (logId: string, accountId: string) => boolean
@@ -478,24 +475,33 @@ const LOG_SERVICE_OPTIONS = optionKeys<LogServiceOptions>()(['identity', 'store'
  * the votes of the voters its settlement policy names (docs/FINALITY.md). The service votes itself
  * only where the policy names its key; its storage sequence is an unsigned paging cursor.
  */
-/** An `execution` claim part (`buildClaimPart`): only a holder of `decide` may submit one. */
-function isExecutionClaimPart(part: FactPart): boolean {
-  return part.kind === 'assertion' && part.relation === 'claim' && Array.isArray(part.tuple) && part.tuple[0] === 'execution'
-}
-
 /**
- * Whether the author of `fact` may sign its execution claims: `decide` on the page under the
- * latest authority, judged at the fact's author time (by the credential it carries, for a key that
+ * Whether the author of `entry` may sign its execution claims: `decide` on the page under the
+ * latest authority, judged at the entry's date (by the credential it carries, for a key that
  * has not joined). Replicas judge each claim exactly so (`claimAllowed`, log-session-derivations.ts).
- * A member's fact is taken whatever its claims (replicas keep its command and ignore a claim it may
+ * A member's entry is taken whatever its claims (replicas keep its commands and ignore a claim it may
  * not sign); a key that has not joined is refused a claim it may not sign (`#guestOf`).
  */
-function claimsDecided(log: HostLogState, fact: SignedFact): boolean {
-  return canDecideDerivation(authorityGenesisOf(log.genesis), log.authority, idOf(fact.author), { fact, timeMs: fact.authorTime ?? 0 })
+function claimsDecided(log: HostLogState, entry: LogEntry): boolean {
+  return canDecideDerivation(authorityGenesisOf(log.genesis), log.authority, entry.by, { entry, timeMs: entry.head.at! })
 }
 
-const STRANGER = Object.freeze({ ok: false, code: 'UNAUTHORIZED', reason: 'not on this log' } as const)
+/** One to store, read: with the keys of who signed it, and what it says, if everybody may know. */
+type NewEntry = Omit<PendingEntry, 'pendingIndex'>
+/** An entry of the authority that waits until its device shows that it governs the log (`LogStoreKeys.adding`). */
+interface WaitingEntry { readonly row: StoredLogEntry; readonly keys: readonly WholeKey[] }
+/** What somebody gave, read; nothing of it is checked yet but its form. `holds`: whether its signatures do. */
+interface ReadEntry { readonly row: StoredLogEntry; readonly outer: OuterEntry; readonly said: LogEntry | null; readonly keys: readonly WholeKey[]; readonly holds: () => boolean }
 
+/** What is left of an entry whose content the log took back or no longer keeps. The caller checks that it did. */
+const isStub = (spec: DomainRecord, { domain, label, id, copy, at }: StoredLogEntry): boolean =>
+  domain !== AUTHORITY_DOMAIN && label === domainLabel(spec) && [id, copy].every(hash => typeof hash === 'string' && /^[0-9a-f]{64}$/u.test(hash)) && Number.isSafeInteger(at) && at >= 0
+
+const SIGNATURE_WRONG = 'The entry\'s signatures do not hold for the keys given with it'
+/** What an entry of somebody who has not joined may say beside its commands. */
+const GUEST_NOTES: ReadonlySet<string> = new Set(['credential', 'guest_name', 'preview', 'claim'])
+const suspended = (id: PrincipalId) => ({ ok: false, code: 'PRINCIPAL_SUSPENDED', reason: `Principal ${id.slice(0, 12)} is suspended on this service` } as const)
+const STRANGER = Object.freeze({ ok: false, code: 'UNAUTHORIZED', reason: 'not on this log' } as const)
 /** Undoes a joint write (`submitTogether`): the entry refused, and why. */
 class JointRefusal extends Error {
   constructor(readonly index: number, readonly refusal: Extract<SubmitTogetherResult, { readonly ok: false }>['refusal']) {
@@ -813,18 +819,18 @@ export class LogService {
       }
       const batch = announced?.publicBatch
       let liveBatch: RelayedSignal['publicBatch']
-      if (batch && batch.facts.length === announced?.entries?.length) {
+      if (batch && batch.entries.length === announced?.entries?.length) {
         const remaining = Math.min(NOTICE_RESULT_BYTES, Math.max(0, 48 * 1024 - batch.bytes))
         let results: ResultNode[] = []
         if (remaining > 0) {
           if (announced.inlineNodes !== undefined && announced.inlineNodes.size > 0) {
-            results = packResultsFromNodes(batch.facts, announced.inlineNodes, remaining, NOTICE_RESULT_COUNT)
+            results = packResultsFromNodes(batch.said, announced.inlineNodes, remaining, NOTICE_RESULT_COUNT)
           }
           if (results.length === 0) {
-            results = packResults(this.#cas, batch.facts, remaining, { maxNodes: NOTICE_RESULT_COUNT })
+            results = packResults(this.#cas, batch.said, remaining, { maxNodes: NOTICE_RESULT_COUNT })
           }
         }
-        liveBatch = { domain: batch.domain, facts: batch.facts, ...(results.length > 0 ? { results } : {}) }
+        liveBatch = { domain: batch.domain, entries: batch.entries, ...(results.length > 0 ? { results } : {}) }
       }
       this.#emitSignal(logId, {
         seq: ring.seq, from: this.identity.id, to: null, topic: LOG_CHANGED_SIGNAL, payload, sentAtMs: this.#now(),
@@ -1099,14 +1105,26 @@ export class LogService {
       return { ok: false, reason: `REQUEST_UNAUTHORIZED:${need}` }
     }
     if (once !== null) this.#useNonce(once, req.issuedAtMs)
+    // Whoever writes only under a pseudonym never hands its key in with an entry, and those who read the entry ask for it here
+    if (need !== null) await this.#keepKey(log.genesis.logId, req.signer)
     return { ok: true, signerHex }
   }
 
   /** Whether the host suspended the account `principalHex` acts for on this log. */
-  #isSuspended(log: HostLogState, principalHex: PrincipalId): boolean {
+  #isSuspended({ genesis: { logId }, authority: { accounts } }: Pick<HostLogState, 'genesis' | 'authority'>, principalHex: PrincipalId): boolean {
     if (this.#suspendedAccount === null) return false
-    const account = log.authority.accounts.get(principalHex)
-    return account !== undefined && this.#suspendedAccount(log.genesis.logId, account)
+    const account = accounts.get(principalHex)
+    return account !== undefined && this.#suspendedAccount(logId, account)
+  }
+
+  /**
+   * Why nothing signed like this is taken, or null: a signature is wrong, or somebody who signed acts for an account the host
+   * suspended. Every entry comes through here, votes and those of the authority included, as every request comes through `#takeRequest`.
+   */
+  #refusedSigners(log: HostLogState, { outer, said, holds }: ReadEntry): { readonly ok: false; readonly code: 'INVALID_SIGNATURE' | 'PRINCIPAL_SUSPENDED'; readonly reason: string } | null {
+    if (!holds()) return { ok: false, code: 'INVALID_SIGNATURE', reason: SIGNATURE_WRONG }
+    const by = (said === null ? [outer.entry.head.by] : signersIn(said)).map(id => bytesToHex(id) as PrincipalId).find(id => this.#isSuspended(log, id))
+    return by === undefined ? null : suspended(by)
   }
 
   /** Why a request issued then is refused: too old or too new by this clock, whose time it is told, or, where it counts `once`, here before. */
@@ -1254,13 +1272,14 @@ export class LogService {
    * A key that was removed gets the rights' entries since `sinceMs` up to its removal. It was entitled to those, and with them its
    * device sees for itself that it was removed.
    */
-  standing(logId: string, request: SignedHostRequest<{ readonly sinceMs?: number }>): Promise<LogStanding & { readonly nowMs: number; readonly removal: readonly StoredLogEntry[] }> {
+  standing(logId: string, request: SignedHostRequest<{ readonly sinceMs?: number }>): Promise<LogStanding & { readonly nowMs: number; readonly removal: readonly StoredLogEntry[]; readonly keys: readonly WholeKey[] }> {
     return this.#run(async () => {
       const log = await this.#getLog(logId)
       const checked = await this.#checkRequest(log, request, 'standing', null)
       if (!checked.ok) throw new Error(checked.reason)
       const standing = this.#standingOf(log, checked.signerHex)
-      return { ...standing, nowMs: this.#now(), removal: standing.removed && !standing.reads ? await this.#removalOf(log, checked.signerHex, request.body.sinceMs ?? 0) : [] }
+      const removal = standing.removed && !standing.reads ? await this.#removalOf(log, checked.signerHex, request.body.sinceMs ?? 0) : []
+      return { ...standing, nowMs: this.#now(), removal, keys: await this.#signerKeys(logId, removal) }
     })
   }
 
@@ -1278,27 +1297,27 @@ export class LogService {
     const genesis = authorityGenesisOf(log.genesis), before = at === 0 ? AuthorityRegisters.initial(genesis) : registers[at - 1]!, removedAtMs = times[at]!
     if (!capable(genesis, before, principalHex, 'read', PAGE, removedAtMs)) return []
     return (await this.#scan(EntryKeys.entries(log.genesis.logId, AUTHORITY_DOMAIN))).map(e => decodeRecord<StoredLogEntry>(e.value))
-      .filter(e => e.authorTime >= sinceMs && e.authorTime <= removedAtMs).sort((a, b) => a.authorTime - b.authorTime).slice(0, PULL_PAGE_ENTRIES)
+      .filter(e => e.at >= sinceMs && e.at <= removedAtMs).sort((a, b) => a.at - b.at).slice(0, PULL_PAGE_ENTRIES)
   }
 
   // --- Authority ---
 
-  async submitAuthorityFact(
+  async submitAuthorityEntry(
     logId: string,
-    fact: SignedFact,
+    given: GivenEntry,
     options?: {
-      /** Lockboxes of epochs the fact starts or lists; kept only if the fact settles, and it settles only if they are all kept. */
+      /** Lockboxes of epochs the entry starts or lists; kept only if the entry settles, and it settles only if they are all kept. */
       readonly lockboxes?: readonly GroupLockbox[]
       /** Entry and statement cursors for an optional authority pull in the same round trip. */
       readonly catchUp?: { readonly entries: string; readonly votes: string } & LogReader
     },
   ): Promise<AuthorityFactResult> {
-    const result = await this.#run(() => this.#submitAuthorityFact(logId, fact, options))
+    const result = await this.#run(() => this.#submitAuthorityEntry(logId, given, options))
     const cursor = options?.catchUp
     if (!result.ok || typeof cursor?.entries !== 'string' || typeof cursor.votes !== 'string') return result
     // Pull through the ordinary reader after the write commits. The pull is an optional shortcut:
     // a failure reading the page cannot undo the write or hide its accepted receipt.
-    const authorityPage = await this.pullAfter(logId, AUTHORITY_DOMAIN, cursor.entries, { votesAfter: cursor.votes, ...(cursor.reader !== undefined ? { reader: cursor.reader } : {}) }).catch(() => undefined)
+    const authorityPage = await this.pullAfter(logId, AUTHORITY_DOMAIN, cursor.entries, { votesAfter: cursor.votes, have: [result.entry.copy], ...(cursor.reader !== undefined ? { reader: cursor.reader } : {}) }).catch(() => undefined)
     return authorityPage === undefined ? result : { ...result, authorityPage }
   }
 
@@ -1352,38 +1371,41 @@ export class LogService {
     })
   }
 
-  /** Store an entry at the next storage position, indexed by fact id and by author time. */
-  async #storeEntry(logId: string, entry: StoredLogEntry, maxFutureSkewMs: number): Promise<StoredLogEntry> {
-    const seq = await this.#nextSeq()
-    const key = EntryKeys.entries(logId, entry.domain) + logTimeKey(seq)
+  /** Store an entry at the next storage position, indexed by its copy, its id and its date, with the keys of those who signed it. */
+  async #storeEntry(logId: string, { row: entry, said, keys }: NewEntry, maxFutureSkewMs: number): Promise<StoredLogEntry> {
+    const { domain, id, copy } = entry, seq = await this.#nextSeq()
+    const key = EntryKeys.entries(logId, domain) + logTimeKey(seq)
     this.#put(key, entry)
-    this.#put(LogStoreKeys.fact(logId, entry.domain, entry.factId), key)
-    // A sealed vote goes by the digest of its copy, and other votes name it by its own id (`entriesNamed`)
-    const own = entry.entry === undefined || entry.label === 'public' ? entry.factId : ownId(entry.entry)
-    if (own !== entry.factId) this.#put(LogStoreKeys.fact(logId, entry.domain, own), key)
-    const author = (entry.publicFact ?? entry.encryptedEnvelope)?.author
-    if (author) await this.#keepKey(logId, author)
-    const content = entryContent(entry)
-    if (content.length > 0) await this.#nameContent(logId, contentNamer.entry(entry.factId), content)
+    this.#put(LogStoreKeys.fact(logId, domain, copy), key)
+    // One entry can be sealed more than once: its copies are found by its id too
+    if (copy !== id) this.#put(LogStoreKeys.fact(logId, domain, `${id}/${copy}`), key)
+    for (const [, whole] of keys) await this.#keepKey(logId, whole)
+    const content = entry.entry === undefined ? [] : contentOf(entry)
+    if (content.length > 0) await this.#nameContent(logId, contentNamer.entry(copy), content)
+    await this.#negentropy(logId, domain).insert({ timestamp: entry.at, id: copy })
     // A hidden author time is at most what this clock allows ahead: index it there, so a reader
     // starting after a checkpoint's cut still gets it
     const indexMs = shownAuthorTime(entry) ?? this.#now() + maxFutureSkewMs
-    this.#put(EntryKeys.byTime(logId, entry.domain) + logTimeKey(indexMs) + '-' + entry.factId, key)
+    this.#put(EntryKeys.byTime(logId, entry.domain) + logTimeKey(indexMs) + '-' + copy, key)
     this.#appended.add(logId)
     const announced = this.#announce(logId)
-    const tag = noticeTag(logId, entry.domain, entry.factId)
+    const tag = noticeTag(logId, domain, copy)
     const genesis = this.#logs.get(logId)?.genesis
     const spec = genesis === undefined ? undefined : genesisRecordOf(genesis, entry.domain)
     if (spec !== undefined && domainLabel(spec) === 'public') {
       // Votes go by their tags alone: what they decide is no part of a write's group.
       // A bounded, complete group only. Never include authority, ciphertext,
       // private domains, or partial groups such as a command without its claim.
-      if (entry.entry === undefined && announced.publicBatch !== null && (this.signalListener !== null || this.#watchers.size > 0)) {
-        const batch = announced.publicBatch ??= { domain: entry.domain, facts: [], bytes: 0 }
-        if (!entry.publicFact || entry.domain === AUTHORITY_DOMAIN || entry.domain !== batch.domain ||
-          batch.facts.length >= NOTICE_MAX_ENTRIES ||
-          (batch.bytes += utf8(encodeLogWire(entry.publicFact)).length) > 48 * 1024) announced.publicBatch = null
-        else batch.facts.push(entry.publicFact)
+      if (votedOn(domain) === null && announced.publicBatch !== null && (this.signalListener !== null || this.#watchers.size > 0)) {
+        const batch = announced.publicBatch ??= { domain, entries: [], said: [], keyed: new Set(), bytes: 0 }
+        const beside = said === null ? [] : keys.filter(([, whole]) => !batch.keyed.has(idOf(whole)))
+        if (said === null || domain === AUTHORITY_DOMAIN || domain !== batch.domain || batch.entries.length >= NOTICE_MAX_ENTRIES ||
+          (batch.bytes += beside.reduce((sum, [, whole]) => sum + whole.length, entry.entry!.length)) > 48 * 1024) announced.publicBatch = null
+        else {
+          for (const [, whole] of beside) batch.keyed.add(idOf(whole))
+          batch.entries.push({ entry: entry.entry!, keys: beside })
+          batch.said.push(said)
+        }
       }
       if (announced.entries !== null) {
         if (announced.entries.length < NOTICE_MAX_ENTRIES) announced.entries.push(tag)
@@ -1407,8 +1429,8 @@ export class LogService {
    * earlier than its own, and behind the checkpoint that let the body go.
    */
   #stripBody(key: string, entry: StoredLogEntry, prunedAt?: number): void {
-    const {publicFact, encryptedEnvelope, entry: _entry, ...stub} = entry
-    this.#put(key, prunedAt !== undefined ? {...stub, authorTime: prunedAt, pruned: true} : stub)
+    const { entry: _entry, ...stub } = entry
+    this.#put(key, prunedAt !== undefined ? { ...stub, at: prunedAt, pruned: true } : stub)
   }
 
   /**
@@ -1422,11 +1444,8 @@ export class LogService {
     const logId = log.genesis.logId
     const roots = new Set<string>()
     let forgot = false
-    for (const id of ids) {
-      const key = await this.#get<string>(LogStoreKeys.fact(logId, domain, id))
-      const entry = key === null ? null : await this.#get<StoredLogEntry>(key)
-      if (key === null || entry === null) continue
-      const namer = contentNamer.entry(id), body = entry.publicFact !== undefined || entry.encryptedEnvelope !== undefined
+    for (const { key, row: entry } of (await Promise.all(ids.map(id => this.#stored(logId, domain, id)))).flat()) {
+      const namer = contentNamer.entry(entry.copy), body = entry.entry !== undefined
       const named = await this.#get<readonly string[]>(LogStoreKeys.contentNames(logId, namer))
       if (options.again === true && !body && named === null) continue
       for (const root of named ?? []) roots.add(root)
@@ -1547,38 +1566,62 @@ export class LogService {
       if (row.key > end) break
       const key = decodeRecord<string>(row.value)
       const entry = await this.#get<StoredLogEntry>(key)
-      const body = entry?.publicFact ?? entry?.encryptedEnvelope
-      if (entry && body && body.target.kind !== 'family') this.#stripBody(key, entry, Number(row.key.slice(prefix.length).split('-')[0]))
+      const body = entry?.entry === undefined ? null : decodeAnyEntry(entry.entry)
+      // What the log's family may take over stays
+      if (entry && body && ('sealing' in body || body.parts.every(([name]) => name !== 'family'))) this.#stripBody(key, entry, Number(row.key.slice(prefix.length).split('-')[0]))
       last = row.key
       if (++visited === 256) break
     }
     if (last) this.#put(cursor,last)
   }
 
-  async #stored(logId: string, domain: string, factId: string): Promise<StoredLogEntry | null> {
-    const key = await this.#get<string>(LogStoreKeys.fact(logId, domain, factId))
+  /** The copies held of an entry, by its id or by that of one copy, each with where it is stored. */
+  async #stored(logId: string, domain: string, name: string): Promise<{ readonly key: string; readonly row: StoredLogEntry }[]> {
+    const at = LogStoreKeys.fact(logId, domain, name), one = await this.#get<string>(at), spec = this.#logs.get(logId)?.genesis
+    // In a public domain an entry has one copy, and its id is that copy's
+    const keys = one !== null ? [one] : spec !== undefined && domainLabel(genesisRecordOf(spec, domain)) === 'public' ? [] : (await this.#scan(`${at}/`)).map(row => decodeRecord<string>(row.value))
+    const rows = await this.#getMany<StoredLogEntry>(keys)
+    return keys.flatMap((key, i) => { const row = rows[i]; return row == null ? [] : [{ key, row }] })
+  }
+  async #storedCopy(logId: string, domain: string, copy: string): Promise<StoredLogEntry | null> {
+    const key = await this.#get<string>(LogStoreKeys.fact(logId, domain, copy))
     return key === null ? null : this.#get<StoredLogEntry>(key)
   }
 
+  /** The whole keys of those who signed `rows`, each once: whoever gets them can check them at once. */
+  async #signerKeys(logId: string, rows: readonly StoredLogEntry[]): Promise<WholeKey[]> {
+    const ids = entrySigners(rows.flatMap(({ entry }) => entry ?? [])).map(id => bytesToHex(id) as PrincipalId)
+    const missing = ids.filter(id => !this.#keysById.has(id))
+    const found = missing.length === 0 ? [] : await this.#getMany<WholeKey>(missing.map(id => LogStoreKeys.key(logId, id)))
+    const read = new Map(missing.map((id, i) => [id, found[i] ?? null]))
+    return ids.flatMap(id => {
+      const known = this.#keysById.get(id)
+      if (known !== undefined) return [[KEY_SCHEME, hexToBytes(known)] as const]
+      const key = read.get(id) ?? null
+      if (key !== null) this.#rememberKey(id, bytesToHex(key[1]) as KeyHex)
+      return key === null ? [] : [key]
+    })
+  }
+
   /**
-   * A log's authority facts as stored (any order). Each was verified once, when it was admitted
-   * (`#submitAuthorityFact`, `restoreRecords`): folds take them on the store's word, bound to the
-   * id they are stored under (a record whose fact does not hash to its id is left out).
+   * A log's entries of the authority as stored (any order). Each was checked once, when it was admitted
+   * (`#submitAuthorityEntry`, `restoreRecords`): folds take them on the store's word, bound to the
+   * id they are stored under (a record whose entry has another id is left out).
    */
-  async #authorityFacts(logId: string): Promise<SignedFact[]> {
-    const facts = (await this.#scan(EntryKeys.entries(logId, AUTHORITY_DOMAIN))).flatMap(e => {
-      const entry = decodeRecord<StoredLogEntry>(e.value)
-      return entry.publicFact !== undefined && computeFactId(entry.publicFact) === entry.factId ? [entry.publicFact] : []
+  async #authorityEntries(logId: string): Promise<LogEntry[]> {
+    const entries = (await this.#scan(EntryKeys.entries(logId, AUTHORITY_DOMAIN))).flatMap(e => {
+      const row = decodeRecord<StoredLogEntry>(e.value), entry = row.entry === undefined ? null : readEntry(decodeEntry(row.entry))
+      return entry?.id === row.id ? [entry] : []
     })
     // Their hooks compile here, asynchronously, not in the folds that take them
-    await prepareAuthorityHooks({ facts })
-    return facts
+    await prepareAuthorityHooks({ entries })
+    return entries
   }
 
   /** The authored-order fold of a log's authority facts (`evaluateLogAuthority`), at `time` if given. */
-  async #authorityAt(log: Pick<HostLogState, 'genesis'>, time?: number, more: readonly SignedFact[] = []) {
-    if (more.length > 0) await prepareAuthorityHooks({ facts: more })
-    return evaluateLogAuthority(log.genesis, [...await this.#authorityFacts(log.genesis.logId), ...more], time, true)
+  async #authorityAt(log: Pick<HostLogState, 'genesis'>, time?: number, more: readonly LogEntry[] = []) {
+    if (more.length > 0) await prepareAuthorityHooks({ entries: more })
+    return evaluateLogAuthority(log.genesis, [...await this.#authorityEntries(log.genesis.logId), ...more], time)
   }
 
   /** The fold behind `log.authority`, rebuilt after an authority fact arrives. */
@@ -1755,27 +1798,28 @@ export class LogService {
     return finalityOf(genesisRegistersOf(genesis), domain)?.maxFutureSkewMs ?? DEFAULT_SETTLEMENT.maxFutureSkewMs
   }
 
-  async #submitAuthorityFact(logId: string, fact: SignedFact, options?: { readonly lockboxes?: readonly GroupLockbox[] }): Promise<AuthorityFactResult> {
-    const log = await this.#getLog(logId), result = await this.#judgeAuthorityFact(log, fact, options)
-    const authorHex = idOf(fact.author)
-    if (this.#allows(log, authorHex, 'read', logId)) return result
-    if (result.ok) return { ...result, standing: this.#standingOf(log, authorHex) }
+  async #submitAuthorityEntry(logId: string, given: GivenEntry, options?: { readonly lockboxes?: readonly GroupLockbox[] }): Promise<AuthorityFactResult> {
+    const log = await this.#getLog(logId), read = this.#readGiven(log, genesisRecordOf(log.genesis, AUTHORITY_DOMAIN)!, given)
+    const result = 'ok' in read ? read : await this.#judgeAuthorityEntry(log, read, options), by = 'ok' in read ? null : read.said!.by
+    if (by !== null && this.#allows(log, by, 'read', logId)) return result
+    if (result.ok) return { ...result, standing: this.#standingOf(log, by!) }
     // Why, in words, is for those who read the log
     return isOpen(log.genesis) ? result : { ...result, reason: result.code }
   }
 
-  async #judgeAuthorityFact(log: HostLogState, fact: SignedFact, options?: { readonly lockboxes?: readonly GroupLockbox[] }): Promise<AuthorityFactResult> {
-    const { logId } = log.genesis
-    const factId = computeFactId(fact)
-    if (await this.#stored(logId, AUTHORITY_DOMAIN, factId) !== null) {
-      return { ok: false, code: 'DUPLICATE_FACT', reason: 'this authority fact is already held' }
+  async #judgeAuthorityEntry(log: HostLogState, checked: ReadEntry, options?: { readonly lockboxes?: readonly GroupLockbox[] }): Promise<AuthorityFactResult> {
+    const { logId } = log.genesis, { row, said: entry, keys } = checked, said = entry!, factId = said.id
+    if (await this.#storedCopy(logId, AUTHORITY_DOMAIN, factId) !== null) {
+      return { ok: false, code: 'DUPLICATE_FACT', reason: 'this entry of the authority is already held' }
     }
+    const refused = this.#refusedSigners(log, checked)
+    if (refused !== null) return refused
     // A binding declares its module, imports, config and initial state: folds read them from here
-    const absent = await this.#absentContent(logId, declaredContent(fact))
+    const absent = await this.#absentContent(logId, contentOf(row))
     if (absent !== null) {
-      return { ok: false, code: 'CONTENT_UNAVAILABLE', reason: `CONTENT_UNAVAILABLE: the fact declares content ${absent} the log does not hold; put it first (putContent)` }
+      return { ok: false, code: 'CONTENT_UNAVAILABLE', reason: `CONTENT_UNAVAILABLE: the entry declares content ${absent} the log does not hold; put it first (putContent)` }
     }
-    const authorTime = fact.authorTime ?? 0
+    const authorTime = row.at
     // Dated before the log existed: every replica refuses it (`before_genesis`), so it is never stored
     if (authorTime < log.genesis.createdAtMs) {
       return { ok: false, code: 'BEFORE_GENESIS', reason: `BEFORE_GENESIS: authored at ${authorTime}, before the log was created at ${log.genesis.createdAtMs}` }
@@ -1790,18 +1834,19 @@ export class LogService {
     // Fold stored authority facts on first authority write after reopen so corrupted records never admit.
     const fold = await this.#authorityFold(log)
     const prior = this.#registersBeforeInFold(log, fold, authorTime)
-    // Who is not on the page writes to it here and now. A clock that is behind would date the fact into a window that is closed for the others.
+    // Who is not on the page writes to it here and now. A clock that is behind would date the entry into a window that is closed for the others.
     // The keys that say who signs may have been away for days: what they send counts from when the service saw it
-    if (authorTime < this.#now() - skew && !isJoined(prior, idOf(fact.author)) && !fact.parts.every(p => p.kind === 'assertion' && p.relation.startsWith('signers_'))) {
-      return { ok: false, code: 'FACT_STALE', nowMs: this.#now(), reason: 'FACT_STALE: a key that is not on the page yet dates its facts by the service clock' }
+    if (authorTime < this.#now() - skew && !isJoined(prior, said.by) && !said.says.every(s => s.relation.startsWith('signers_'))) {
+      return { ok: false, code: 'FACT_STALE', nowMs: this.#now(), reason: 'FACT_STALE: a key that is not on the page yet dates its entries by the service clock' }
     }
-    await prepareAuthorityHooks({ facts: [fact], registers: prior })
-    const res = applyAuthorityFact(genesis, prior, evaluateAuthority(genesis, prior), fact, authorTime)
+    await prepareAuthorityHooks({ entries: [said], registers: prior })
+    const res = applyAuthorityEntry(genesis, prior, evaluateAuthority(genesis, prior), said, authorTime)
     if (!res.ok) return res
+    // A key that comes to the log for such an account
+    if (this.#isSuspended({ genesis: log.genesis, authority: res.registers }, said.by)) return suspended(said.by)
     // Chunk-aware host ingress coalescing for idempotent `import` / `track_activate` relays (§5.6).
-    if (fact.parts.length === 1 && fact.parts[0]?.kind === 'assertion') {
-      const decoded = partToAssertion(fact.parts[0])
-      const authorHex = idOf(fact.author)
+    if (said.says.length === 1) {
+      const decoded = readStatement(said.says[0]!.relation, said.says[0]!.value), authorHex = said.by
       if (decoded?.relation === 'import') {
         const cut: ExportedViewCut = decoded.cut
         const held = log.authority.imports.get(decoded.alias)
@@ -1822,7 +1867,7 @@ export class LogService {
           return {
             ok: true,
             deduplicated: true,
-            entry: { domain: AUTHORITY_DOMAIN, label: 'public', factId, authorTime, publicFact: fact },
+            entry: row,
             factId,
           }
         }
@@ -1832,7 +1877,7 @@ export class LogService {
           return {
             ok: true,
             deduplicated: true,
-            entry: { domain: AUTHORITY_DOMAIN, label: 'public', factId, authorTime, publicFact: fact },
+            entry: row,
             factId,
           }
         }
@@ -1844,18 +1889,17 @@ export class LogService {
     // facts is folded again from the start, taking the held facts on the store's word (they were
     // checked when admitted, and this one just now)
     const atTip = authorTime > fold.latestTimeMs
-    const registers = atTip ? res.registers : evaluateLogAuthority(log.genesis, [...(await this.#authorityFacts(logId)), fact], undefined, true).registers
-    // An entry whose key epoch another one took stays valid where it is held already (`applyAuthorityFact`).
+    const registers = atTip ? res.registers : evaluateLogAuthority(log.genesis, [...(await this.#authorityEntries(logId)), said]).registers
+    // An entry whose key epoch another one took stays valid where it is held already (`applyAuthorityEntry`).
     // One that comes only now is asked for again, with a key for the epoch after
-    for (const part of fact.parts) {
-      const a = part.kind === 'assertion' ? partToAssertion(part) : null
+    for (const a of said.says.map(assertionOf)) {
       if (a?.relation === 'group_epoch' && registers.groups.get(a.group)?.commitments.get(a.epoch) !== a.keyCommitment) {
         return { ok: false, code: 'AUTHORITY_MALFORMED', reason: `group ${a.group} already has an epoch ${a.epoch}` }
       }
     }
-    const checked = await this.#checkLockboxes(log, registers, options?.lockboxes ?? [], idOf(fact.author))
-    if (!checked.ok) return { ok: false, code: 'LOCKBOX_REJECTED', reason: checked.reason }
-    const entry = await this.#storeEntry(logId, { domain: AUTHORITY_DOMAIN, label: 'public', factId, authorTime, publicFact: fact }, skew)
+    const boxes = await this.#checkLockboxes(log, registers, options?.lockboxes ?? [], said.by)
+    if (!boxes.ok) return { ok: false, code: 'LOCKBOX_REJECTED', reason: boxes.reason }
+    await this.#storeEntry(logId, { row, said, keys }, skew)
     log.authority = registers
     log.authorityEval = evaluateAuthority(genesis, registers)
     log.authorityEvalFor = registers
@@ -1867,11 +1911,10 @@ export class LogService {
       log.fold = null
     }
     this.#saveAuthority(log)
-    await this.#negentropy(logId,AUTHORITY_DOMAIN).insert({timestamp:entry.authorTime,id:entry.factId})
-    for (const lb of checked.fresh) await this.#putLockbox(log, lb)
+    for (const lb of boxes.fresh) await this.#putLockbox(log, lb)
     await this.#forgetWithdrawn(log, before)
     this.#authorityChanges.push([logId, { before, after: log.authority, factId, authorTimeMs: authorTime }])
-    return { ok: true, entry, factId }
+    return { ok: true, entry: receiptOf(row), factId }
   }
 
   /**
@@ -1911,7 +1954,7 @@ export class LogService {
   }
 
   /**
-   * RTT #2 for brand-new devices: the device's signed `join` fact, carrying an issuer attestation,
+   * RTT #2 for brand-new devices: the device's signed `join`, carrying an issuer attestation,
    * is checked by the authority fold at the authority clock (§1.1, §11.2). What the device then
    * holds comes from the page's grants (to its account, `@signed-in`, its org groups), never from the device.
    * The answer has what it opens the log with: `genesis`. While it does not read the log that is null, and `standing` says how it stands.
@@ -1919,18 +1962,18 @@ export class LogService {
   selfAdmit(
     logId: string,
     params: {
-      readonly joinFact: SignedFact
+      readonly join: GivenEntry
       readonly lockboxes?: readonly GroupLockbox[]
     },
   ): Promise<
-    | { readonly ok: true; readonly entry: StoredLogEntry; readonly lockboxes: readonly GroupLockbox[]; readonly genesis: DomainLogGenesis | null; readonly standing: LogStanding | null }
+    | { readonly ok: true; readonly entry: EntryReceipt; readonly lockboxes: readonly GroupLockbox[]; readonly genesis: DomainLogGenesis | null; readonly standing: LogStanding | null }
     | Extract<AuthorityFactResult, { readonly ok: false }>
   > {
     return this.#run(async () => {
-      const deviceHex = idOf(params.joinFact.author)
-      const res = await this.#submitAuthorityFact(logId, params.joinFact, params.lockboxes ? { lockboxes: params.lockboxes } : undefined)
+      const res = await this.#submitAuthorityEntry(logId, params.join, params.lockboxes ? { lockboxes: params.lockboxes } : undefined)
       if (!res.ok) return res
       const log = await this.#getLog(logId)
+      const deviceHex = bytesToHex(decodeEntry(params.join.entry).head.by) as PrincipalId
       return { ok: true, entry: res.entry, lockboxes: await this.#lockboxesFor(log, deviceHex), ...(this.#reads(log, deviceHex) ? { genesis: log.genesis, standing: null } : { genesis: null, standing: this.#standingOf(log, deviceHex) }) }
     })
   }
@@ -2027,8 +2070,9 @@ export class LogService {
           firstPages[domain] = { entries: page.entries.length, votes: voted.entries.length, more: page.more || voted.more }
         }
       }
+      const keys = await this.#signerKeys(logId, domainResults.flatMap(({ domain, page }) => [...page.entries, ...votes[domain] ?? []]))
       return {
-        authenticated, principalHex, genesis: log.genesis,
+        authenticated, principalHex, genesis: log.genesis, keys,
         firstPages, bestCheckpoints, content, deltaEntries, cursors, votes, voteCursors, nowMs: this.#now(), groupEpochs, ...(prefetch ? { prefetch } : {}), ...(log.restored ? { restored: log.store } : {}),
         lockboxes,
       }
@@ -2066,7 +2110,7 @@ export class LogService {
     logId: string,
     params: {
       readonly domain: string
-    } & SubmitItem,
+    } & GivenEntry,
   ): Promise<SubmitEntryResult> {
     return this.submitEntries(logId, { domain: params.domain, items: [params] }).then(r => r[0]!)
   }
@@ -2076,7 +2120,7 @@ export class LogService {
     logId: string,
     params: {
       readonly domain: string
-      readonly items: readonly SubmitItem[]
+      readonly items: readonly GivenEntry[]
       readonly content?: PutContentRequest
     },
   ): Promise<readonly SubmitEntryResult[]> {
@@ -2116,20 +2160,21 @@ export class LogService {
       })
   }
 
-  async #submitTogether(logId: string, { entries = [], content }: Pick<OpenLogParams, 'entries' | 'content'>): Promise<StoredLogEntry[]> {
+  async #submitTogether(logId: string, { entries = [], content }: Pick<OpenLogParams, 'entries' | 'content'>): Promise<EntryReceipt[]> {
     if (entries.length > SUBMIT_BATCH_ENTRIES) throw new Error(`SUBMIT_BATCH_TOO_LARGE: at most ${SUBMIT_BATCH_ENTRIES} entries`)
     if (content !== undefined && content.logId !== logId) throw new Error('CONTENT_UNAUTHORIZED:REQUEST_LOG_MISMATCH')
     const plainNodes = content === undefined ? undefined : (await this.#ingestContent(content)).plainNodes
-    const stored: StoredLogEntry[] = []
+    const stored: EntryReceipt[] = []
     for (const [index, { domain, lockboxes, ...item }] of entries.entries()) {
       const refuse = (refusal: JointRefusal['refusal']): never => { throw new JointRefusal(index, refusal) }
       let result: SubmitEntryResult | AuthorityFactResult
       if (domain === AUTHORITY_DOMAIN) {
-        if (item.publicFact === undefined) return refuse({ ok: false, code: 'INVALID_SIGNATURE', reason: 'An authority entry is a public fact' })
-        const held = await this.#stored(logId, domain, computeFactId(item.publicFact))
-        result = held !== null ? { ok: true, entry: held } : await this.#submitAuthorityFact(logId, item.publicFact, lockboxes === undefined ? undefined : { lockboxes })
+        const log = await this.#getLog(logId), read = this.#readGiven(log, genesisRecordOf(log.genesis, domain)!, item)
+        if ('ok' in read) return refuse(read)
+        const held = await this.#storedCopy(logId, domain, read.row.copy)
+        result = held !== null ? { ok: true, entry: receiptOf(held) } : await this.#submitAuthorityEntry(logId, item, lockboxes === undefined ? undefined : { lockboxes })
       } else {
-        if (lockboxes !== undefined) return refuse({ ok: false, code: 'LOCKBOX_REJECTED', reason: 'Lockboxes go with the authority fact that starts or lists their epoch' })
+        if (lockboxes !== undefined) return refuse({ ok: false, code: 'LOCKBOX_REJECTED', reason: 'Lockboxes go with the entry of the authority that starts or lists their epoch' })
         result = (await this.#submitEntries(logId, domain, [item], plainNodes))[0]!
       }
       if (!result.ok) return refuse(result)
@@ -2180,7 +2225,7 @@ export class LogService {
   async #submitEntries(
     logId: string,
     domain: string,
-    items: readonly SubmitItem[],
+    items: readonly GivenEntry[],
     inlineNodes?: ReadonlyMap<string, Uint8Array>,
   ): Promise<SubmitEntryResult[]> {
     this.#touched.add(logId)
@@ -2195,7 +2240,7 @@ export class LogService {
     }
     const evaluations = new Map<number, AuthorityRegisters>()
     const admitted: (SubmitEntryResult | PendingEntry)[] = []
-    for (const item of items) admitted.push(on === null ? await this.#admitEntry(log, logId, spec, { domain, ...item }, batch, evaluations) : await this.#admitVote(log, spec, on, item, batch, evaluations))
+    for (const item of items) admitted.push(await this.#admitEntry(log, spec, on, item, batch, evaluations))
     const pending = [...batch.values()]
     if (pending.length === 0) return admitted as SubmitEntryResult[]
     if (inlineNodes !== undefined && inlineNodes.size > 0) {
@@ -2205,47 +2250,16 @@ export class LogService {
     }
     const skew = this.#maxFutureSkewMs(log.genesis, on ?? domain)
     const entries: StoredLogEntry[] = []
-    for (const { pendingIndex: _index, ...p } of pending) entries.push(await this.#storeEntry(logId, { domain, ...p }, skew))
-    for (const entry of entries) {
-      await this.#negentropy(logId, domain).insert({timestamp:entry.authorTime, id:entry.factId})
-    }
-    return admitted.map(a => 'pendingIndex' in a ? { ok: true, entry: entries[a.pendingIndex]! } : a)
+    for (const entry of pending) entries.push(await this.#storeEntry(logId, entry, skew))
+    return admitted.map(a => 'pendingIndex' in a ? { ok: true, entry: receiptOf(entries[a.pendingIndex]!) } : a)
   }
 
-  /**
-   * Check one entry of the votes on `on`: whoever a policy of that domain ever let vote may write there. Which votes
-   * count for which times, and what they come to, is for the replicas.
-   */
-  async #admitVote(log: HostLogState, spec: DomainRecord | undefined, on: string, { entry: bytes, key }: SubmitItem, batch: Map<string, PendingEntry>, evaluations: Map<number, AuthorityRegisters>): Promise<SubmitEntryResult | PendingEntry> {
-    const refuse = (code: 'INVALID_SIGNATURE' | 'UNAUTHORIZED' | 'PRINCIPAL_SUSPENDED' | 'BEFORE_GENESIS', reason: string) => ({ ok: false, code, reason }) as const
-    // Of a private log, nobody hears more who has not shown that they may vote or are on it
-    const telling = isOpen(log.genesis)
-    if (spec === undefined) return telling ? { ok: false, code: 'UNKNOWN_DOMAIN', reason: `Domain ${votesDomain(on)} not found` } : STRANGER
-    if (!(bytes instanceof Uint8Array) || !(key instanceof Uint8Array)) return refuse('INVALID_SIGNATURE', `${spec.domain} holds entries, each given with its author's key`)
-    let read: ReturnType<typeof entryRow>
-    try { read = entryRow(log.genesis.logId, spec, bytes) } catch (err) { throwHostFault(err); return telling ? refuse('INVALID_SIGNATURE', errorMessage(err)) : STRANGER }
-    const { row, outer } = read, { logId, createdAtMs } = log.genesis, by = idOf(key)
-    const held = batch.get(row.factId) ?? await this.#stored(logId, spec.domain, row.factId)
-    if (held !== null) return 'pendingIndex' in held ? held : { ok: true, entry: held }
-    if (!entryHolds(outer, key)) return !telling ? STRANGER : refuse('INVALID_SIGNATURE', 'The entry\'s signature does not hold for this key')
-    if (this.#isSuspended(log, by)) return refuse('PRINCIPAL_SUSPENDED', `Principal ${by.slice(0, 12)} is suspended on this service`)
-    if (!await this.#mayVote(log, on, by)) return this.#isStranger(log, by) ? STRANGER : refuse('UNAUTHORIZED', `Principal ${by.slice(0, 12)} signs nothing for ${on}`)
-    if (row.authorTime < createdAtMs) return refuse('BEFORE_GENESIS', `BEFORE_GENESIS: dated ${row.authorTime}, before the log was created at ${createdAtMs}`)
-    const skew = this.#maxFutureSkewMs(log.genesis, on)
-    if (row.authorTime > this.#now() + skew) return { ok: false, code: 'FACT_FROM_FUTURE', retryAtMs: row.authorTime - skew, reason: `FACT_FROM_FUTURE: dated more than ${skew} ms ahead; retry at ${row.authorTime - skew}` }
-    if ('sealing' in outer.entry) {
-      const { epoch } = outer.entry.sealing, epochs = log.authority.groups.get(row.label)
-      if (epochs?.commitments.has(epoch) !== true) return refuse('UNAUTHORIZED', `Group ${row.label} has no epoch ${epoch} on the log`)
-      if (epoch < epochs.minWriteEpoch) return { ok: false, code: 'EPOCH_ROTATION_REQUIRED', group: row.label, minWriteEpoch: epochs.minWriteEpoch, receivedEpoch: epoch }
-      if (await this.#epochOver(log, row.label, epoch, row.authorTime, evaluations)) return { ok: false, code: 'EPOCH_EXPIRED', group: row.label, epoch, reason: `EPOCH_EXPIRED: a reader of ${row.label}@${epoch} lost read before ${row.authorTime}; start the next epoch and seal it again` }
-    }
-    // An entry names its author by the id alone: whoever pulls it asks for the key
-    await this.#keepKey(logId, key)
-    const { domain: _domain, ...pending } = row, admitted = { pendingIndex: batch.size, ...pending }
-    batch.set(row.factId, admitted)
-    // A vote of its own that it doesn't have: its store isn't the one it voted from
-    if (by === this.identity.id && !log.restored) { log.restored = true; this.#saveMeta(log) }
-    return admitted
+  /** What somebody gave, read and found to belong in `spec`'s domain; nothing of it is checked yet but its form. `holds`: whether its signatures do. */
+  #readGiven({ genesis: { logId } }: Pick<HostLogState, 'genesis'>, spec: DomainRecord, given: GivenEntry): { readonly ok: false; readonly code: 'ENTRY_INVALID'; readonly reason: string } | ReadEntry {
+    try {
+      const { row, outer } = entryRow(logId, spec, given.entry), keyOf = keysById(given.keys), said = 'sealing' in outer.entry ? null : readEntry(outer.entry, outer)
+      return { row, outer, said, keys: signerKeys([given.entry], keyOf), holds: () => entryHolds(outer, keyOf) }
+    } catch (err) { throwHostFault(err); return { ok: false, code: 'ENTRY_INVALID', reason: errorMessage(err) } }
   }
 
   /** Whether this key signs the log's roots, or a policy of `domain` names it, or a role that it held at some state of the authority. */
@@ -2263,72 +2277,60 @@ export class LogService {
   }
 
   /**
-   * A fact's guest standing (`guestStanding`) under `registers`, the authority through its author
-   * time, as every replica judges it: every command part's topic open to guests, and nothing else in
-   * it (no upgrade, no authority assertion but its credential). The latest authority only narrows
+   * An entry's guest standing (`guestStanding`) under `registers`, the authority through its author
+   * time, as every replica judges it: the topic of every command open to guests, and nothing else in
+   * it but what `GUEST_NOTES` names. The latest authority only narrows
    * it: a ban or a closed topic since refuses it, as it would any guest write dated back. An
    * admission since does not: its author is a member there, so no guest, yet its write, on its way
    * when the admission folded, was a guest's at its time (specs/tla/GuestQuota.tla `NoLostWrite`).
    */
-  async #guestOf(log: HostLogState, registers: AuthorityRegisters, domain: string, fact: SignedFact): Promise<{ readonly account: string | null; readonly joins?: unknown } | undefined> {
+  async #guestOf(log: HostLogState, registers: AuthorityRegisters, domain: string, entry: LogEntry): Promise<{ readonly account: string | null; readonly joins?: unknown } | undefined> {
     if (!opensWrites(registers)) return undefined
-    const genesis = authorityGenesisOf(log.genesis)
-    const authorHex = idOf(fact.author)
-    const account = credentialOf(fact)?.accountId
+    const genesis = authorityGenesisOf(log.genesis), authorHex = entry.by, account = credentialOf(entry)?.accountId
     const admittedSince = !isJoined(registers, authorHex) && isJoined(log.authority, authorHex) &&
       !isBannedSigner(log.authority, authorHex) && (account === undefined || !log.authority.banned.has(accountSubject(account)))
+    if (entry.says.length > 0 || entry.notes.some(note => !GUEST_NOTES.has(note.relation))) return undefined
+    const claims = claimsIn(entry)
+    if (claims.length !== entry.notes.filter(note => note.relation === 'claim').length || claims.some(claim => claim.kind !== 'execution')) return undefined
     let standing: { readonly account: string | null; readonly joins?: unknown } | undefined
-    const claimIntentIds: (string | null)[] = []
-    for (const part of fact.parts) {
-      if (part.kind === 'assertion') {
-        const isExecutionClaim = isExecutionClaimPart(part)
-        if (isExecutionClaim) {
-          claimIntentIds.push(typeof part.tuple[5] === 'string' && /^[0-9a-f]{64}$/u.test(part.tuple[5]) ? part.tuple[5] : null)
-        }
-        if (part.relation !== 'credential' && part.relation !== 'guest_name' && part.relation !== 'preview' && !isExecutionClaim) return undefined
-        continue
-      }
-      if (part.kind !== 'command') return undefined
-      const next = guestStanding(genesis, registers, fact, part.topic, this.#now())
+    for (const { topic } of entry.commands) {
+      const next = guestStanding(genesis, registers, entry, topic, this.#now())
       if (next === undefined) return undefined
-      if (!admittedSince && guestStanding(genesis, log.authority, fact, part.topic, this.#now()) === undefined) return undefined
-      // One fact is a joining member's write or a guest's, never both
+      if (!admittedSince && guestStanding(genesis, log.authority, entry, topic, this.#now()) === undefined) return undefined
+      // One entry is a joining member's write or a guest's, never both
       if (standing !== undefined && (standing.joins === undefined) !== (next.joins === undefined)) return undefined
       standing = next
     }
-    if (claimIntentIds.length > 0 && !claimsDecided(log, fact)) {
-      return undefined
-    }
-    if (standing === undefined && claimIntentIds.length > 0 && claimIntentIds.every((id): id is string => id !== null)) {
-      // Deferred execution-claim-only fact from a guest writer (`attest: 'deferred'`):
-      // ONLY accepted when EVERY claim names a settled command fact authored by THIS SAME guest!
-      const senderHex = idOf(fact.author)
-      for (const intentId of claimIntentIds) {
-        const prior = await this.#stored(log.genesis.logId, domain, intentId)
-        if (prior?.publicFact === undefined || idOf(prior.publicFact.author) !== senderHex) return undefined
+    if (claims.length > 0 && !claimsDecided(log, entry)) return undefined
+    if (standing === undefined && claims.length > 0) {
+      // Claims that a guest makes after the command (`attest: 'deferred'`): each has to name an entry
+      // of commands that this same guest wrote here
+      for (const { context } of claims) {
+        const of = (context as { readonly of?: unknown } | null)?.of
+        const prior = typeof of === 'string' && /^[0-9a-f]{64}$/u.test(of) ? (await this.#storedCopy(log.genesis.logId, domain, of))?.entry : undefined
+        const said = prior === undefined ? null : readEntry(decodeEntry(prior))
+        if (said === null || said.by !== authorHex || commandTopics(said).length === 0) return undefined
       }
-      const c = credentialOf(fact)
-      standing = guestContentStanding(genesis, log.authority, senderHex, c, this.#now())
+      standing = guestContentStanding(genesis, log.authority, authorHex, credentialOf(entry), this.#now())
     }
     return standing
   }
 
   /**
-   * Check a guest's fact against the log's guest limits as every replica counts them
+   * Check a guest's entry against the log's guest limits as every replica counts them
    * (log-guest-quota.ts): with the guest facts held in the window of its author time, in authored
    * order. Refused for good (`quota`) when it would be excluded, or when the window already holds
    * twice a limit's facts of its key, account or of all guests (an author dating facts ever earlier
    * would otherwise have each stored while pushing a later one out). Kept with the log, so a
    * restarted service counts the same. Taken: it joins the window's index.
    */
-  async #checkGuestQuota(log: HostLogState, domain: string, fact: SignedFact, factId: string): Promise<SubmitEntryResult | null> {
-    const logId = log.genesis.logId
-    const t = fact.authorTime ?? 0
-    const item = await this.#guestQuotaItemAt(log, factId, fact)
-    // A guest's deferred claims-only fact (`attest: 'deferred'`) is not counted: each of its claims
+  async #checkGuestQuota(log: HostLogState, row: StoredLogEntry, entry: LogEntry): Promise<SubmitEntryResult | null> {
+    const logId = log.genesis.logId, { domain, at: t, copy: factId } = row
+    const item = await this.#guestQuotaItemAt(log, row, entry)
+    // Claims that a guest makes later (`attest: 'deferred'`) are not counted: each of them
     // names a command of the same guest, which was (`#guestOf`), so the commands bound them
-    if (item === null && !fact.parts.some(p => p.kind === 'command')) return null
-    if (item === null) return { ok: false, code: 'UNAUTHORIZED', reason: 'no guest standing at the fact\'s author time' }
+    if (item === null && commandTopics(entry).length === 0) return null
+    if (item === null) return { ok: false, code: 'UNAUTHORIZED', reason: 'no guest standing at the entry\'s date' }
     const { from, to } = guestQuotaWindow(t, item.limits)
     const held: GuestQuotaItem[] = []
     const prefix = EntryKeys.guests(logId)
@@ -2351,11 +2353,9 @@ export class LogService {
     return null
   }
 
-  /** `fact` as the guest limits count it, under the authority through its author time (as replicas fold it). */
-  async #guestQuotaItemAt(log: HostLogState, factId: string, fact: SignedFact): Promise<GuestQuotaItem | null> {
-    const t = fact.authorTime ?? 0
-    // As replicas judge it, from the grants at the fact's time (`guestStanding`)
-    return guestQuotaItem(factId, fact, authorityGenesisOf(log.genesis), await this.#registersBefore(log, t))
+  /** `entry` as the guest limits count it, under the authority through its date (as replicas fold it). */
+  async #guestQuotaItemAt(log: HostLogState, row: StoredLogEntry, entry: LogEntry): Promise<GuestQuotaItem | null> {
+    return guestQuotaItem(entry, row.entry!.length, authorityGenesisOf(log.genesis), await this.#registersBefore(log, row.at))
   }
 
   /** Rows of `prefix` whose key after it lies in `[from, to)` (fixed-width keys), with this transaction's writes. */
@@ -2415,220 +2415,136 @@ export class LogService {
     return null
   }
 
-  /** Whether a private log has never heard of `senderHex`, nor lets such keys write: it is told nothing else, whatever it sent. */
-  #isStranger(log: HostLogState, senderHex: PrincipalId): boolean {
-    return !isOpen(log.genesis) && !log.authority.devices.has(senderHex) && !opensWrites(log.authority)
+  /** Whether a private log has never heard of `id`, nor lets such keys write: it is told nothing else, whatever it sent. */
+  #isStranger(log: HostLogState, id: PrincipalId): boolean {
+    return !isOpen(log.genesis) && !log.authority.devices.has(id) && !opensWrites(log.authority)
   }
 
-  /** Check one fact for a batch: a refusal, an entry already sequenced, or one to sequence now. */
-  async #admitEntry(
-    log: HostLogState,
-    logId: string,
-    spec: DomainRecord | undefined,
-    params: {
-      readonly domain: string
-      readonly publicFact?: SignedFact
-      readonly encryptedEnvelope?: EncryptedFactEnvelope
-    },
-    batch: Map<string, PendingEntry>,
-    evaluations: Map<number, AuthorityRegisters>,
-  ): Promise<SubmitEntryResult | PendingEntry> {
-    // Said once it is known who asks
-    const unknownDomain = { ok: false, code: 'UNKNOWN_DOMAIN', reason: `Domain ${params.domain} not found` } as const
-    let factId: string
-    let authorTime: number
-    let senderHex: PrincipalId | 'anonymous'
-    let label: FactLabel
-    let hiddenPseudonym: string | null = null
-
-    if (params.publicFact !== undefined) {
-      if (!verifySignedFact(params.publicFact)) {
-        return { ok: false, code: 'INVALID_SIGNATURE', reason: 'SignedFact ML-DSA-65 verification failed' }
-      }
-      senderHex = idOf(params.publicFact.author)
-      if (this.#isStranger(log, senderHex)) return STRANGER
-      if (spec === undefined) return unknownDomain
-      const refusal = familyAdmission(params.publicFact, log.genesis)
-      if (refusal !== null) return { ok: false, code: refusal.code, reason: refusal.reason }
-      label = params.publicFact.label
-      factId = computeFactId(params.publicFact)
-      authorTime = params.publicFact.authorTime ?? 0
-    } else if (params.encryptedEnvelope !== undefined) {
-      const env = params.encryptedEnvelope
-      const epochs = log.authority.groups.get(env.label)
-      // The sender is whoever signed the outer payload: a named author, or one of the epoch's listed
-      // pseudonyms (a member who chose to hide). Claimed authors are never trusted.
-      const listed = epochs?.pseudonyms.get(env.epoch)
-      const outer = verifyEnvelopeOuter(env, key => listed?.has(pseudonymHash(key)) === true)
-      if (!outer.ok) {
-        return isOpen(log.genesis) ? { ok: false, code: 'INVALID_SIGNATURE', reason: outer.reason } : STRANGER
-      }
-      if (outer.author !== null && this.#isStranger(log, idOf(outer.author))) return STRANGER
-      if (spec === undefined) return unknownDomain
-      if (!targetMatchesLog(env.target, log.genesis)) {
-        return { ok: false, code: 'UNAUTHORIZED', reason: 'EncryptedFactEnvelope target does not match this log' }
-      }
-      label = env.label
-      if (epochs === undefined || !epochs.commitments.has(env.epoch)) {
-        return { ok: false, code: 'UNAUTHORIZED', reason: `Group ${env.label} has no epoch ${env.epoch} on the log` }
-      }
-      const minWriteEpoch = epochs.minWriteEpoch
-      // Min-write-epoch ingress gating: reject writes encrypted under exposed pre-rotation epochs!
-      if (env.epoch < minWriteEpoch) {
-        // Unless it is the very envelope this log stored before the rotation (its id is the hash of
-        // these bytes): a retry whose first answer was lost settles, and is not sealed and stored again
-        const held = await this.#stored(logId, params.domain, bytesToHex(sha256Sync(encodeKernelCbor(env))))
-        if (held !== null) return { ok: true, entry: held }
-        return {
-          ok: false,
-          code: 'EPOCH_ROTATION_REQUIRED',
-          group: env.label,
-          minWriteEpoch,
-          receivedEpoch: env.epoch,
-        }
-      }
-      if (outer.author === null) hiddenPseudonym = pseudonymHash(env.mailboxKey!)
-      if (env.content !== undefined) {
-        try { validateDeclaredContent(env.content) } catch {
-          return { ok: false, code: 'INVALID_SIGNATURE', reason: 'ENVELOPE_CONTENT_INVALID: content ids are 1 to MAX_FACT_CONTENT ascending 64-hex digests' }
-        }
-      }
-      factId = bytesToHex(sha256Sync(encodeKernelCbor(env)))
-      authorTime = env.authorTime ?? 0
-      senderHex = outer.author !== null ? idOf(outer.author) : 'anonymous'
-    } else {
-      return { ok: false, code: 'INVALID_SIGNATURE', reason: 'Must provide publicFact or encryptedEnvelope' }
+  /**
+   * Whether whoever gave this may hear why it isn't taken: anybody, of an open log; of a private one who shows with it that they are on the log,
+   * that they may vote on `on`, or that they hold a group's key (a hidden author's pseudonym).
+   */
+  async #tells(log: HostLogState, on: string | null, given: GivenEntry): Promise<boolean> {
+    if (isOpen(log.genesis)) return true
+    let outer: OuterEntry
+    try { outer = outerEntry(given.entry); if (!entryHolds(outer, keysById(given.keys))) return false } catch (err) { throwHostFault(err); return false }
+    const { head } = outer.entry, by = bytesToHex(head.by) as PrincipalId
+    if (head.at === null && 'sealing' in outer.entry) {
+      const { group, epoch } = outer.entry.sealing, key = keysById(given.keys)(head.by), listed = log.authority.groups.get(bytesToHex(group))?.pseudonyms.get(epoch)
+      return key !== null && listed?.has(pseudonymHash(key)) === true
     }
-    if (label !== domainLabel(spec)) {
-      return { ok: false, code: 'UNAUTHORIZED', reason: `Domain ${params.domain} holds label ${domainLabel(spec)}, not ${label}` }
-    }
+    return !this.#isStranger(log, by) || (on !== null && await this.#mayVote(log, on, by))
+  }
 
-    // A withdrawn fact is never sequenced again
-    if (log.authority.withdrawn.has(domainFactKey(params.domain, factId))) {
-      return { ok: false, code: 'UNAUTHORIZED', reason: 'FACT_WITHDRAWN: a moderator withdrew this fact' }
-    }
-
-    // A retry of a fact this log holds is answered with the entry it holds, before anything that can
+  /**
+   * Check one entry for a batch: a refusal, one already sequenced, or one to sequence now. `on`: the domain it votes on.
+   * Whoever a policy of that domain ever let vote may write there. Which votes count for which times, and what they come
+   * to, is for the replicas.
+   */
+  async #admitEntry(log: HostLogState, spec: DomainRecord | undefined, on: string | null, given: GivenEntry, batch: Map<string, PendingEntry>, evaluations: Map<number, AuthorityRegisters>): Promise<SubmitEntryResult | PendingEntry> {
+    const refuse = (code: 'ENTRY_INVALID' | 'INVALID_SIGNATURE' | 'UNAUTHORIZED' | 'BEFORE_GENESIS' | FamilyRefusal, reason: string): SubmitEntryResult => ({ ok: false, code, reason })
+    const read = spec === undefined ? { ok: false, code: 'UNKNOWN_DOMAIN', reason: `Domain ${on === null ? '' : 'of the votes on '}${on ?? ''} not found` } as const : this.#readGiven(log, spec, given)
+    if ('ok' in read) return await this.#tells(log, on, given) ? read : STRANGER
+    const { row, outer, said, keys } = read, { genesis } = log, { logId, createdAtMs } = genesis, { domain, label } = row
+    // A withdrawn entry is never sequenced again, however it is sealed
+    if (log.authority.withdrawn.has(domainFactKey(domain, row.id))) return refuse('UNAUTHORIZED', 'FACT_WITHDRAWN: a moderator withdrew this entry')
+    // A retry of an entry this log holds is answered with the one it holds, before anything that can
     // change since it was stored (the clock, the author's standing, an epoch's readers, the rate
     // window): an attempt whose answer was lost then settles on the retry, and the author never
-    // takes a fact the log holds for refused (and drops it, past the cursor that brought it)
-    const inBatch = batch.get(factId)
+    // takes an entry the log holds for refused (and drops it, past the cursor that brought it)
+    const inBatch = batch.get(row.copy)
     if (inBatch !== undefined) return inBatch
-    const entry = await this.#stored(logId, params.domain, factId)
-    if (entry !== null) return { ok: true, entry }
+    const held = await this.#storedCopy(logId, domain, row.copy)
+    if (held !== null) return { ok: true, entry: receiptOf(held) }
 
-    // A fact dated further ahead than the domain's policy allows is held by replicas until due: the
-    // author retries then. A hidden author time cannot be checked here; replicas hold it all the same.
-    const shown = shownAuthorTime(params)
+    if (!await this.#tells(log, on, given)) return STRANGER
+    const signedBy = this.#refusedSigners(log, read)
+    if (signedBy !== null) return signedBy
+    // What a vote says is for those who count: also one that says nothing has its place in its voter's chain
+    if (on === null && said !== null) {
+      const other = familyAdmission(said, genesis)
+      if (other !== null) return refuse(other.code, other.reason)
+      if (said.wrong !== null) return refuse('ENTRY_INVALID', `ENTRY_VALUE_WRONG:${said.wrong}`)
+    }
+    const by = bytesToHex(outer.entry.head.by) as PrincipalId, hidden = outer.entry.head.at === null, shown = hidden ? null : row.at
     // Dated before the log existed: every replica refuses it (`before_genesis`). A hidden time is
     // refused by the replicas that open it
-    if (shown !== null && shown < log.genesis.createdAtMs) {
-      return { ok: false, code: 'BEFORE_GENESIS', reason: `BEFORE_GENESIS: authored at ${shown}, before the log was created at ${log.genesis.createdAtMs}` }
-    }
-    const skew = this.#maxFutureSkewMs(log.genesis, params.domain)
-    if (shown !== null && shown > this.#now() + skew) {
-      return { ok: false, code: 'FACT_FROM_FUTURE', retryAtMs: shown - skew, reason: `FACT_FROM_FUTURE: dated more than ${skew} ms ahead; retry at ${shown - skew}` }
-    }
-    // Sealed under an epoch a reader's `until` passed before the author time (a hidden time: before
-    // now), it would reach that reader: the writer keeps it queued and rewraps it once it has started
-    // the group's next epoch (`epochReaderExpired`)
-    if (params.encryptedEnvelope !== undefined) {
-      const env = params.encryptedEnvelope
+    if (shown !== null && shown < createdAtMs) return refuse('BEFORE_GENESIS', `BEFORE_GENESIS: dated ${shown}, before the log was created at ${createdAtMs}`)
+    // One dated further ahead than the domain's policy allows is held by replicas until due: the
+    // author retries then. A hidden date cannot be checked here; replicas hold it all the same.
+    const skew = this.#maxFutureSkewMs(genesis, on ?? domain)
+    if (shown !== null && shown > this.#now() + skew) return { ok: false, code: 'FACT_FROM_FUTURE', retryAtMs: shown - skew, reason: `FACT_FROM_FUTURE: dated more than ${skew} ms ahead; retry at ${shown - skew}` }
+    if ('sealing' in outer.entry) {
+      const { epoch } = outer.entry.sealing, epochs = log.authority.groups.get(label)
+      if (epochs?.commitments.has(epoch) !== true) return refuse('UNAUTHORIZED', `Group ${label} has no epoch ${epoch} on the log`)
+      // Sealed under a key from before the last change of it
+      if (epoch < epochs.minWriteEpoch) return { ok: false, code: 'EPOCH_ROTATION_REQUIRED', group: label, minWriteEpoch: epochs.minWriteEpoch, receivedEpoch: epoch }
+      // Sealed under an epoch a reader's `until` passed before the entry's date (a hidden one: before
+      // now), it would reach that reader: the writer keeps it queued and seals it again once it has started
+      // the group's next epoch (`epochReaderExpired`)
       const judgedAt = shown ?? this.#now()
-      if (await this.#epochOver(log, env.label, env.epoch, judgedAt, evaluations)) {
-        return { ok: false, code: 'EPOCH_EXPIRED', group: env.label, epoch: env.epoch, reason: `EPOCH_EXPIRED: a reader of ${env.label}@${env.epoch} lost read before ${judgedAt}; start the next epoch and rewrap` }
-      }
+      if (await this.#epochOver(log, label, epoch, judgedAt, evaluations)) return { ok: false, code: 'EPOCH_EXPIRED', group: label, epoch, reason: `EPOCH_EXPIRED: a reader of ${label}@${epoch} lost read before ${judgedAt}; start the next epoch and seal it again` }
+      // Who hides signs as one of the epoch's listed pseudonyms, so holds its key
+      if (hidden && !keys.some(([, whole]) => epochs.pseudonyms.get(epoch)?.has(pseudonymHash(whole)) === true)) return refuse('INVALID_SIGNATURE', `ENTRY_PSEUDONYM: its signer is none of the hidden authors of ${label}@${epoch}`)
     }
 
-    // Named senders need write at the fact's author time (the authored-order authority fold before
-    // it); a hidden sender proved key-holding with the epoch mailbox tag. A key that has not joined
-    // is judged by the grants, as replicas judge it from the fact itself (`guestStanding`): on a page
-    // open to it its write joins the page (a member's write under its role, no guest budget); where
-    // only a topic is open it writes as a guest, counted against the log's guest limits. Either way
-    // its execution claims need `decide`.
+    // Named senders need write at the entry's date (the authored-order authority fold before
+    // it). A key that has not joined is judged by the grants, as replicas judge it from the entry itself
+    // (`guestStanding`): on a page open to it its write joins the page (a member's write under its role, no
+    // guest budget); where only a topic is open it writes as a guest, counted against the log's guest limits.
+    // Either way its execution claims need `decide`.
     let guest: { readonly account: string | null } | undefined
-    if (senderHex !== 'anonymous') {
-      if (this.#isSuspended(log, senderHex)) return { ok: false, code: 'PRINCIPAL_SUSPENDED', reason: `Principal ${senderHex.slice(0, 12)} is suspended on this service` }
-      const registers = await this.#registersAt(log, shown ?? Number.MAX_SAFE_INTEGER, evaluations)
-      if (!isJoined(registers, senderHex) || !this.#allowsIn(log, registers, senderHex, 'write', logId)) {
-        const standing = params.publicFact !== undefined ? await this.#guestOf(log, registers, params.domain, params.publicFact) : undefined
-        if (standing === undefined) return { ok: false, code: 'UNAUTHORIZED', reason: `Principal ${senderHex.slice(0, 12)} lacks write capability` }
+    if (on !== null) {
+      if (!await this.#mayVote(log, on, by)) return refuse('UNAUTHORIZED', `Principal ${by.slice(0, 12)} signs nothing for ${on}`)
+    } else if (!hidden) {
+      // One that takes another over: its importer writes as a member. The command's author is judged as if it
+      // wrote here at that time: a member's write, or a guest's counted against the limits
+      const taken = said === null || said.takes === null ? null : writingOf(said), writers = [{ by, entry: said }, ...taken === null ? [] : [{ by: taken.by, entry: taken }]]
+      const registers = await this.#registersAt(log, row.at, evaluations)
+      for (const writer of writers) {
+        if (isJoined(registers, writer.by) && this.#allowsIn(log, registers, writer.by, 'write', logId)) continue
+        const standing = writer.entry !== null ? await this.#guestOf(log, registers, domain, writer.entry) : undefined
+        if (standing === undefined) return refuse('UNAUTHORIZED', `Principal ${writer.by.slice(0, 12)} lacks write capability`)
         if (standing.joins === undefined) guest = standing
       }
-    }
-    // An import: its importer wrote as a member (above). The command's author is judged as if it
-    // wrote here at the import's time: a member's write, or a guest's counted against the limits
-    const imported = params.publicFact === undefined ? null : importedFactOf(params.publicFact)
-    if (imported !== null) {
-      const authorHex = idOf(imported.author)
-      if (this.#isSuspended(log, authorHex)) return { ok: false, code: 'PRINCIPAL_SUSPENDED', reason: `Principal ${authorHex.slice(0, 12)} is suspended on this service` }
-      const registers = await this.#registersAt(log, shown ?? Number.MAX_SAFE_INTEGER, evaluations)
-      if (!isJoined(registers, authorHex) || !this.#allowsIn(log, registers, authorHex, 'write', logId)) {
-        const authorStanding = await this.#guestOf(log, registers, params.domain, { ...imported, target: params.publicFact!.target })
-        if (authorStanding === undefined) return { ok: false, code: 'UNAUTHORIZED', reason: `Principal ${authorHex.slice(0, 12)} lacks write capability` }
-        if (authorStanding.joins === undefined) guest = authorStanding
-      }
+      // An entry of a public domain says whom it lets in and nothing else that only the authority says
+      if (said !== null && said.says.length > 0) return refuse('UNAUTHORIZED', 'ENTRY_SAYS: only entries of the authority say anything of the log')
     }
 
-    // A fold may read the content a fact declares, and every reader fetches it from here: so a fact
+    // A fold may read the content an entry declares, and every reader fetches it from here: so one
     // declaring content the log does not hold in full is refused, never settled (`declaredContent`;
-    // a sealed fact's declarations ride in clear on its envelope)
-    {
-      const declared = params.publicFact !== undefined ? declaredContent(params.publicFact) : (params.encryptedEnvelope?.content ?? [])
-      const absent = await this.#absentContent(logId, declared)
-      if (absent !== null) {
-        return { ok: false, code: 'CONTENT_UNAVAILABLE', reason: `CONTENT_UNAVAILABLE: the fact declares content ${absent} the log does not hold; put it first (putContent)` }
-      }
-    }
-
-    const nowMs = this.#now()
+    // a sealed one's declarations stand in clear)
+    const absent = await this.#absentContent(logId, contentOf(row))
+    if (absent !== null) return { ok: false, code: 'CONTENT_UNAVAILABLE', reason: `CONTENT_UNAVAILABLE: the entry declares content ${absent} the log does not hold; put it first (putContent)` }
 
     if (guest !== undefined) {
-      const refused = await this.#checkGuestQuota(log, params.domain, params.publicFact!, factId)
+      const refused = await this.#checkGuestQuota(log, row, said!)
       if (refused !== null) return refused
     }
 
-    // At most so many writes in each window. A hidden sender is counted by its epoch pseudonym, under
+    // At most so many writes in each window, votes aside. A hidden sender is counted by its pseudonym, under
     // the same limit, without the service learning who it is
-    if (log.genesis.ingressRateLimit !== undefined) {
-      const windowMs = log.genesis.ingressRateLimit.windowMs ?? DEFAULT_INGRESS_WINDOW_MS
-      const bucket = Math.floor(nowMs / windowMs)
+    if (on === null && genesis.ingressRateLimit !== undefined) {
+      const nowMs = this.#now(), windowMs = genesis.ingressRateLimit.windowMs ?? DEFAULT_INGRESS_WINDOW_MS, bucket = Math.floor(nowMs / windowMs)
       // Only the current window counts; earlier events are dropped, so the record stays bounded
       log.ingressEvents = log.ingressEvents.filter(e => Math.floor(e.time / windowMs) === bucket)
-      const rated = hiddenPseudonym !== null ? `pseudonym:${hiddenPseudonym}` : senderHex
-      if (log.ingressEvents.filter(e => e.principal === rated).length >= log.genesis.ingressRateLimit.maxPerWindow) {
-        this.#put(LogStoreKeys.ingress(logId), log.ingressEvents)
-        return {
-          ok: false,
-          code: 'INGRESS_RATE_LIMITED',
-          principalHex: rated,
-          bucket: BigInt(bucket),
-        }
-      }
-      log.ingressEvents.push({ principal: rated, eventId: factId, time: nowMs })
+      const over = log.ingressEvents.filter(e => e.principal === by).length >= genesis.ingressRateLimit.maxPerWindow
+      if (!over) log.ingressEvents.push({ principal: by, eventId: row.copy, time: nowMs })
       this.#put(LogStoreKeys.ingress(logId), log.ingressEvents)
+      if (over) return { ok: false, code: 'INGRESS_RATE_LIMITED', principalHex: by, bucket: BigInt(bucket) }
     }
 
-    const pendingEntry: PendingEntry = {
-      pendingIndex: batch.size,
-      factId,
-      label,
-      authorTime,
-      ...(params.publicFact !== undefined ? { publicFact: params.publicFact } : {}),
-      ...(params.encryptedEnvelope !== undefined ? { encryptedEnvelope: params.encryptedEnvelope } : {}),
+    // A signed-in guest's accepted entry lets it use signals for its sign-in's window
+    const signedIn = guest?.account != null ? signedInGuestOf(said!) : null
+    if (signedIn !== null) {
+      const key = EntryKeys.signedInGuest(logId, by), before = await this.#get<SignedInGuest>(key), next = laterSignedInGuest(before, signedIn)
+      if (next !== before) this.#put(key, next)
     }
-    // A signed-in guest's accepted fact lets it use signals for its sign-in's window
-    if (guest?.account != null) {
-      const signedIn = signedInGuestOf(params.publicFact!)
-      if (signedIn !== null) {
-        const key = EntryKeys.signedInGuest(logId, senderHex as PrincipalId)
-        const held = await this.#get<SignedInGuest>(key)
-        const next = laterSignedInGuest(held, signedIn)
-        if (next !== held) this.#put(key, next)
-      }
-    }
-    batch.set(factId, pendingEntry)
-    return pendingEntry
+    const pending: PendingEntry = { pendingIndex: batch.size, row, said, keys }
+    batch.set(row.copy, pending)
+    // A vote of its own that it doesn't have: its store isn't the one it voted from
+    if (on !== null && by === this.identity.id && !log.restored) { log.restored = true; this.#saveMeta(log) }
+    return pending
   }
 
   getLatestCheckpoint(logId: string, domain: string, options?: LogReader): Promise<BootCheckpoint | null> {
@@ -2747,6 +2663,7 @@ export class LogService {
     cursor: string,
     options: {
       readonly votesAfter?: string
+      readonly have?: readonly string[]
       readonly limit?: number
     } | undefined,
     committedOnly: boolean,
@@ -2757,7 +2674,10 @@ export class LogService {
       this.#entryPage(log, domain, cursor, limit, committedOnly),
       this.#votePage(log, domain, options?.votesAfter, limit, committedOnly),
     )
-    return { entries: page.entries, votes: votes.entries, more: page.more || votes.more, next: page.next, nextVotes: votes.next, ...(log.restored ? { restored: log.store } : {}) }
+    const have = haveOf(options?.have), rest = (rows: readonly StoredLogEntry[]) => have.size === 0 ? rows : rows.map(row => have.has(row.copy) ? withoutBytes(row) : row)
+    const entries = rest(page.entries), votesLeft = rest(votes.entries)
+    const keys = await this.#signerKeys(log.genesis.logId, [...entries, ...votesLeft])
+    return { entries, votes: votesLeft, keys, more: page.more || votes.more, next: page.next, nextVotes: votes.next, ...(log.restored ? { restored: log.store } : {}) }
   }
 
   /** The votes on `domain` after a cursor of their own. Nothing is read where nobody was asked for them, or nobody ever votes. */
@@ -2773,6 +2693,8 @@ export class LogService {
     options?: LogReader & {
       /** The cursor of the votes on the domain (`nextVotes` of the last page), '' from the first; absent: none are given. */
       readonly votesAfter?: string
+      /** Copies the asker handed in itself, at most `PULL_HAVE_MAX`: of these the page has the row, without `entry`. */
+      readonly have?: readonly string[]
       readonly limit?: number
     },
   ): Promise<PullAfterResponse> {
@@ -3051,7 +2973,7 @@ export class LogService {
       if (row.key <= after) continue
       if (++read > WATCH_RUN_ENTRIES) { more = true; break }
       const entry = decodeRecord<StoredLogEntry>(row.value)
-      reach([entry.factId, shownAuthorTime(entry)])
+      reach([entry.id, shownAuthorTime(entry)])
       cursor = `s${row.key.slice(prefix.length)}`
     }
     if (cursor !== duty.cursor || times.length > 0) this.#put(key, { ...duty, cursor, deferred, marks: markWrites(duty.marks ?? [], times, longestMs, now) } satisfies VoteDuty)
@@ -3113,7 +3035,7 @@ export class LogService {
   /**
    * Where the log has this service count the days of what one key alone asks for (`signerChange`): its word once
    * they are over, for one change after each list. It counts by its own clock from when it saw a key behind the change,
-   * since anybody can date a fact back. Returns when the next is due.
+   * since anybody can date an entry back. Returns when the next is due.
    */
   async #countDays(log: HostLogState): Promise<number | null> {
     const logId = log.genesis.logId, key = EntryKeys.counted(logId), { signers, signersAsks } = log.authority, now = this.#now()
@@ -3125,8 +3047,8 @@ export class LogService {
     this.#put(key, { seen, signed: had.signed } satisfies CountedDays)
     if (first === undefined) return null
     if (first.to > now) return first.to
-    const fact = createAuthorityFact({ logId, author: this.identity, authorTimeMs: Math.max(now, log.authority.timeMs), assertions: [{ relation: 'signers_say', ask: first.id, word: { from: first.from, to: first.to }, step: { number, hash } }] })
-    const taken = await this.#submitAuthorityFact(logId, fact)
+    const word = createAuthorityEntry({ logId, author: this.identity, authorTimeMs: Math.max(now, log.authority.timeMs), assertions: [{ relation: 'signers_say', ask: first.id, word: { from: first.from, to: first.to }, step: { number, hash } }] })
+    const taken = await this.#submitAuthorityEntry(logId, word)
     this.#put(key, (taken.ok ? { seen, signed: hash } : { seen: { ...seen, [first.id]: { ...seen[first.id]!, refused: true } }, signed: had.signed }) satisfies CountedDays)
     // After a step nothing waits, after a refusal perhaps something else does
     return now
@@ -3149,7 +3071,7 @@ export class LogService {
       if (row.key <= after) continue
       if (now < nextFree || reached.length >= VOTE_RUN_ENTRIES) { pendingNew = true; break }
       const entry = decodeRecord<StoredLogEntry>(row.value), shown = shownAuthorTime(entry)
-      ;(shown !== null && shown > now ? deferred : reached).push([entry.factId, shown])
+      ;(shown !== null && shown > now ? deferred : reached).push([entry.copy, shown])
       cursor = `s${row.key.slice(prefix.length)}`
     }
     // When this voter next owes a vote, from `from` on (null: nothing pending)
@@ -3196,8 +3118,8 @@ export class LogService {
       })]
       const head: EntryHead = { log: hexToBytes(logId), domain: record.domain, by: hexToBytes(this.identity.id), at }
       const vote = await signVote(this.identity, head, parts), id = bytesToHex(vote.id)
-      await this.#storeEntry(logId, { domain: record.domain, label: domainLabel(record), factId: bytesToHex(vote.copy), authorTime: at, entry: vote.entry }, skew)
-      await this.#negentropy(logId, record.domain).insert({ timestamp: at, id: bytesToHex(vote.copy) })
+      const row = { domain: record.domain, label: domainLabel(record), id, copy: bytesToHex(vote.copy), at, entry: vote.entry }
+      await this.#storeEntry(logId, { row, said: null, keys: [[KEY_SCHEME, this.identity.publicKey]] }, skew)
       given.push({ domain, id, atMs: at })
       after = id
       lastAtMs = at
@@ -3207,7 +3129,7 @@ export class LogService {
 
   /**
    * Content-Intrinsic Negentropy reconciliation (§11.1):
-   * Keyed STRICTLY by `(authorTime, factId)` (or `(0, factId)` when hidden under Hardened Metadata) —
+   * Keyed STRICTLY by `(date, copy)` (or `(0, copy)` where the author is hidden) —
    * NEVER by sequencer-assigned positions!
    */
   reconcileUnsequenced(
@@ -3228,29 +3150,30 @@ export class LogService {
   }
 
   /**
-   * The entries of `domain` that go by these names, each a copy's or an entry's own id: at most `PULL_PAGE_ENTRIES` names, and
-   * no more bytes than a page has, but always one. Those left out are missing here or have to be asked for again. For whoever
-   * may pull the domain, a domain of votes included. Whoever asks checks each by its digest, so nobody's word counts.
+   * The entries of `domain` that go by these names, each a copy's or an entry's own id, and the keys to check them with: at most
+   * `PULL_PAGE_ENTRIES` names, and no more bytes than a page has, but always one. Those left out are missing here or have to be asked for again. For
+   * whoever may pull the domain, a domain of votes included. Whoever asks checks each by its digest, so nobody's word counts.
    */
   entriesNamed(
     logId: string,
     domain: string,
     names: readonly string[],
     options?: LogReader,
-  ): Promise<readonly StoredLogEntry[]> {
+  ): Promise<{ readonly entries: readonly StoredLogEntry[]; readonly keys: readonly WholeKey[] }> {
     return this.#run(async () => {
       const log = await this.#getLog(logId)
       await this.#checkDomainRead(log, domain, options?.reader)
       if (!Array.isArray(names) || names.length > PULL_PAGE_ENTRIES) throw new Error(`ENTRY_NAMES_INVALID: at most ${PULL_PAGE_ENTRIES} names`)
       const out = new Map<string, StoredLogEntry>()
       let size = 0
-      for (let i = 0; i < names.length; i += 64) for (const entry of await Promise.all(names.slice(i, i + 64).map((name: string) => this.#stored(logId, domain, name)))) {
-        if (entry === null || out.has(entry.factId)) continue
-        size += encodeRecord(entry).length
-        if (out.size > 0 && size > LOG_BATCH_BYTES) return [...out.values()]
-        out.set(entry.factId, entry)
+      all: for (let i = 0; i < names.length; i += 64) for (const copies of await Promise.all(names.slice(i, i + 64).map((name: string) => this.#stored(logId, domain, name)))) for (const { row } of copies) {
+        if (out.has(row.copy)) continue
+        size += encodeRecord(row).length
+        if (out.size > 0 && size > LOG_BATCH_BYTES) break all
+        out.set(row.copy, row)
       }
-      return [...out.values()]
+      const entries = [...out.values()]
+      return { entries, keys: await this.#signerKeys(logId, entries) }
     })
   }
 
@@ -3526,7 +3449,7 @@ export class LogService {
   }
 
   /**
-   * Verify every presented entry (`validLogEntry`) and vote before staging it at a fresh storage position;
+   * Verify every presented entry (`checkedEntry`) and vote before staging it at a fresh storage position;
    * repeating a page is idempotent. One sealed for an epoch that is over by now was given in time: it goes back as it is.
    */
   restoreRecords(logId: string, page: RestorePage, request: SignedHostRequest<{ readonly step: RestoreStep }>): Promise<RestoreProgress> {
@@ -3545,35 +3468,34 @@ export class LogService {
     })
   }
 
-  /** The page's entries, and the votes on them as entries of their own domain with the keys they are by: every one verified. */
-  #checkedPage(genesis: DomainLogGenesis, page: RestorePage): { readonly entries: readonly (readonly [StoredLogEntry])[]; readonly votes: readonly (readonly [StoredLogEntry, Uint8Array])[] } {
+  /** The page's entries, and the votes on them as entries of their own domain, with the keys of who signed them: every one verified. */
+  #checkedPage(genesis: DomainLogGenesis, page: RestorePage): { readonly entries: readonly NewEntry[]; readonly votes: readonly NewEntry[] } {
     const spec = logRecordsOf(genesis).find(d=>d.domain===page.domain)
     const entries = page.entries ?? [], votes = page.votes ?? []
     if (!spec || !Array.isArray(entries) || !Array.isArray(votes) || entries.length + votes.length > RESTORE_PAGE_ENTRIES) throw new Error('RESTORE_PAGE_INVALID')
-    const records = votesRecord(spec)
+    const records = votesRecord(spec), keyOf = keysById(page.keys)
     return {
-      votes: (votes as readonly GivenEntry[]).map(({ entry, key }) => {
-        let read: ReturnType<typeof entryRow>
-        try { read = entryRow(genesis.logId, records, entry) } catch (err) { throwHostFault(err); throw new Error('RESTORE_ENTRY_INVALID', { cause: err }) }
-        if (!(key instanceof Uint8Array) || !entryHolds(read.outer, key)) throw new Error('RESTORE_ENTRY_INVALID')
-        return [read.row, key] as const
+      votes: (votes as readonly Uint8Array[]).map(entry => {
+        const read = this.#readGiven({ genesis }, records, { entry, keys: page.keys })
+        if ('ok' in read || !read.holds()) throw new Error('RESTORE_ENTRY_INVALID')
+        return read
       }),
       entries: (entries as readonly StoredLogEntry[]).map(entry => {
-        if (entry?.domain !== page.domain || !validLogEntry(genesis,spec,entry)) throw new Error('RESTORE_ENTRY_INVALID')
-        return [entry] as const
+        // Of one whose content the log took back there is the place alone
+        const checked = entry?.entry instanceof Uint8Array ? checkedEntry(genesis, spec, entry.entry, keyOf) : null
+        if (entry?.domain !== page.domain || (entry.entry === undefined ? !isStub(spec, entry) : checked === null)) throw new Error('RESTORE_ENTRY_INVALID')
+        const row = checked?.row ?? { domain: entry.domain, label: entry.label, id: entry.id, copy: entry.copy, at: entry.at, ...(entry.pruned === true ? { pruned: true as const } : {}) }
+        return { row, said: checked?.entry ?? null, keys: row.entry === undefined ? [] : signerKeys([row.entry], keyOf) }
       }),
     }
   }
 
   /** Store the checked ones that aren't here yet, each at a fresh position; answers with those. */
-  async #storeRestored(genesis: DomainLogGenesis, rows: readonly (readonly [entry: StoredLogEntry, key?: Uint8Array])[]): Promise<StoredLogEntry[]> {
+  async #storeRestored(genesis: DomainLogGenesis, entries: readonly NewEntry[]): Promise<StoredLogEntry[]> {
     const { logId } = genesis, fresh: StoredLogEntry[] = []
-    for (const [entry, key] of rows) {
-      if (await this.#stored(logId, entry.domain, entry.factId)) continue
-      if (key !== undefined) await this.#keepKey(logId, key)
-      await this.#storeEntry(logId, entry, this.#maxFutureSkewMs(genesis, votedOn(entry.domain) ?? entry.domain))
-      await this.#negentropy(logId, entry.domain).insert({ timestamp: entry.authorTime, id: entry.factId })
-      fresh.push(entry)
+    for (const entry of entries) {
+      const { domain, copy } = entry.row
+      if (await this.#storedCopy(logId, domain, copy) === null) fresh.push(await this.#storeEntry(logId, entry, this.#maxFutureSkewMs(genesis, votedOn(domain) ?? domain)))
     }
     return fresh
   }
@@ -3584,8 +3506,13 @@ export class LogService {
     return log !== null && !log.deleted && log.restored ? log : null
   }
 
-  #governs(log: HostLogState, by: PrincipalId): boolean {
-    return capable(authorityGenesisOf(log.genesis), log.authority, by, 'govern', PAGE, this.#now())
+  #governs({ genesis, authority }: Pick<HostLogState, 'genesis' | 'authority'>, by: PrincipalId): boolean {
+    return !this.#isSuspended({ genesis, authority }, by) && capable(authorityGenesisOf(genesis), authority, by, 'govern', PAGE, this.#now())
+  }
+
+  /** Whether `by` may open or drop a staged log, by the authority in it (`mayRestore`). */
+  #mayRestore({ genesis, authority }: Pick<HostLogState, 'genesis' | 'authority'>, by: PrincipalId): boolean {
+    return !this.#isSuspended({ genesis, authority }, by) && mayRestore(authorityGenesisOf(genesis), authority, by, this.#now())
   }
 
   /**
@@ -3598,21 +3525,22 @@ export class LogService {
     const { entries, votes } = this.#checkedPage(genesis, page)
     if (!this.#governs(log, by)) {
       if (page.domain !== AUTHORITY_DOMAIN) throw new Error('RESTORE_UNAUTHORIZED: only a device that governs the log adds to it')
-      for (const [entry] of entries) if (!await this.#stored(logId, AUTHORITY_DOMAIN, entry.factId)) this.#put(waiting + entry.factId, entry)
-      const rows = await this.#scan(waiting), added = rows.map(row => decodeRecord<StoredLogEntry>(row.value))
-      const { registers } = await this.#authorityAt(log, undefined, added.flatMap(e => e.publicFact ?? []))
-      if (!capable(authorityGenesisOf(genesis), registers, by, 'govern', PAGE, this.#now())) return {}
+      for (const { row, keys } of entries) if (await this.#storedCopy(logId, AUTHORITY_DOMAIN, row.copy) === null) this.#put(waiting + row.copy, { row, keys } satisfies WaitingEntry)
+      const rows = await this.#scan(waiting)
+      const added = rows.map(({ value }) => { const { row, keys } = decodeRecord<WaitingEntry>(value); return { row, keys, said: readEntry(decodeEntry(row.entry!)) } })
+      const { registers } = await this.#authorityAt(log, undefined, added.map(({ said }) => said))
+      if (!this.#governs({ genesis, authority: registers }, by)) return {}
       for (const row of rows) this.#del(row.key)
-      await this.#addAuthority(log, added.map(entry => [entry]))
+      await this.#addAuthority(log, added)
     } else if (page.domain === AUTHORITY_DOMAIN) {
       await this.#addAuthority(log, entries)
     } else {
       const { withdrawn, hidden } = log.authority
-      const bare = entries.map(([entry]): readonly [StoredLogEntry] => {
-        const at = domainFactKey(page.domain, entry.factId)
-        if (withdrawn.has(at)) { const { publicFact: _fact, encryptedEnvelope: _envelope, ...stub } = entry; return [stub] }
-        if (!entry.publicFact && !entry.encryptedEnvelope && entry.pruned !== true && !hidden.has(at)) throw new Error('RESTORE_ENTRY_INVALID')
-        return [entry]
+      const bare = entries.map((entry): NewEntry => {
+        const { entry: body, ...stub } = entry.row, at = domainFactKey(page.domain, stub.id)
+        if (withdrawn.has(at)) return { row: stub, said: null, keys: [] }
+        if (body === undefined && stub.pruned !== true && !hidden.has(at)) throw new Error('RESTORE_ENTRY_INVALID')
+        return entry
       })
       for (const entry of await this.#storeRestored(genesis, bare)) await this.#countGuest(log, entry)
     }
@@ -3621,7 +3549,7 @@ export class LogService {
   }
 
   /** Authority entries that a restored log lacked, whatever their dates: all of it is folded again, and what they withdraw or hide goes. */
-  async #addAuthority(log: HostLogState, entries: readonly (readonly [StoredLogEntry])[]): Promise<void> {
+  async #addAuthority(log: HostLogState, entries: readonly NewEntry[]): Promise<void> {
     if ((await this.#storeRestored(log.genesis, entries)).length === 0) return
     const before = log.authority, { registers } = await this.#authorityAt(log)
     log.authority = registers
@@ -3641,16 +3569,16 @@ export class LogService {
     }
   }
 
-  /** Index a guest's fact that came with a restore: the limits count it (log-guest-quota.ts), and it may carry a sign-in (signals). */
-  async #countGuest(log: HostLogState, { domain, publicFact: fact }: StoredLogEntry): Promise<void> {
-    const { genesis } = log, { logId } = genesis, spec = genesisRecordOf(genesis, domain)
-    if (fact === undefined || spec === undefined || domainLabel(spec) !== 'public') return
-    const id = computeFactId(fact), item = await this.#guestQuotaItemAt(log, id, fact)
+  /** Index a guest's entry that came with a restore: the limits count it (log-guest-quota.ts), and it may carry a sign-in (signals). */
+  async #countGuest(log: HostLogState, row: StoredLogEntry): Promise<void> {
+    const { genesis } = log, { logId } = genesis, { domain, copy: id } = row, spec = genesisRecordOf(genesis, domain)
+    if (row.entry === undefined || spec === undefined || domainLabel(spec) !== 'public') return
+    const entry = readEntry(decodeEntry(row.entry)), item = await this.#guestQuotaItemAt(log, row, entry)
     if (item === null) return
     this.#put(EntryKeys.guests(logId) + logTimeKey(item.t) + '-' + id, { id, domain, t: item.t, key: item.key, account: item.account, bytes: item.bytes } satisfies HeldGuestFact)
-    const signedIn = item.account != null ? signedInGuestOf(fact) : null
+    const signedIn = item.account != null ? signedInGuestOf(entry) : null
     if (signedIn === null) return
-    const key = EntryKeys.signedInGuest(logId, idOf(fact.author))
+    const key = EntryKeys.signedInGuest(logId, entry.by)
     this.#put(key, laterSignedInGuest(await this.#get<SignedInGuest>(key), signedIn))
   }
 
@@ -3671,17 +3599,17 @@ export class LogService {
       }
       const { genesis } = staged!
       const state = await this.#authorityAt({genesis})
-      if (!mayRestore(authorityGenesisOf(genesis), state.registers, signerHex, this.#now())) {
+      if (!this.#mayRestore({ genesis, authority: state.registers }, signerHex)) {
         throw new Error('RESTORE_UNAUTHORIZED: only who governs the restored log opens it, or who made it while nobody who governs it was there')
       }
       for (const {domain} of genesis.domains) {
         for (const row of await this.#scan(EntryKeys.entries(logId,domain))) {
           const entry = decodeRecord<StoredLogEntry>(row.value)
-          const at = domainFactKey(domain, entry.factId)
+          const at = domainFactKey(domain, entry.id)
           if (state.registers.withdrawn.has(at)) {
             this.#stripBody(row.key, entry)
-            await this.#nameContent(logId, contentNamer.entry(entry.factId), [])
-          } else if (!entry.publicFact && !entry.encryptedEnvelope && entry.pruned !== true && !state.registers.hidden.has(at)) throw new Error('RESTORE_ENTRY_INVALID')
+            await this.#nameContent(logId, contentNamer.entry(entry.copy), [])
+          } else if (entry.entry === undefined && entry.pruned !== true && !state.registers.hidden.has(at)) throw new Error('RESTORE_ENTRY_INVALID')
         }
       }
       await this.#nameContent(logId, contentNamer.genesis, contentResourceHashes([genesis]))
@@ -3712,7 +3640,7 @@ export class LogService {
       const signerHex = await this.#checkRestoreRequest(logId, request, 'abort')
       if (signerHex !== this.identity.id) {
         const state = await this.#authorityAt(staged)
-        if (!mayRestore(authorityGenesisOf(staged.genesis), state.registers, signerHex, this.#now())) {
+        if (!this.#mayRestore({ genesis: staged.genesis, authority: state.registers }, signerHex)) {
           throw new Error('RESTORE_UNAUTHORIZED')
         }
       }
@@ -4633,7 +4561,8 @@ export class LogService {
 
 /** What a log's next change notice names (`LogService.#announced`). */
 interface Announced {
-  publicBatch?: { domain: string; facts: SignedFact[]; bytes: number } | null
+  /** `bytes`: of the entries and of `keyed`, the authors whose keys are beside the first of theirs. */
+  publicBatch?: { domain: string; entries: GivenEntry[]; said: LogEntry[]; keyed: Set<string>; bytes: number } | null
   inlineNodes?: Map<string, Uint8Array>
   entries: string[] | null
   sealed: Map<string, string[]> | null

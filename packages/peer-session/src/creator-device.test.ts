@@ -2,7 +2,7 @@
 import { hexToBytes, principalOf, type PrincipalId } from '@chronolog/canonical'
 import { MemoryBytesStore } from '@chronolog/records'
 import { describe, expect, it } from 'vitest'
-import { AUTHORITY_DOMAIN, createAuthorityFact, delegationViewEntries, delegationViewRoot, signHostRequest, type AuthorityAssertion, type DelegationGrant } from './datalog-authority.js'
+import { AUTHORITY_DOMAIN, createAuthorityEntry, delegationViewEntries, delegationViewRoot, signHostRequest, type AuthorityAssertion, type DelegationGrant } from './datalog-authority.js'
 import { notaryPolicy } from './log-anchors.js'
 import { LogApplicationSession } from './log-application.js'
 import { activateForeignImport, createLog, createLogIdentity, LogService, publishExportedView, type LogPrincipalIdentity } from './log-session.js'
@@ -126,7 +126,7 @@ describe('the device that made the page', () => {
     const other = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
     const request = (step: 'begin' | 'records' | 'complete' | 'abort', by: LogPrincipalIdentity) => signHostRequest({ to: other.address, action: 'restore_log', logId, body: { step }, issuedAtMs: Date.now(), signer: by })
     await other.beginRestore({ genesis: p.genesis, request: request('begin', p.laptop) })
-    await other.restoreRecords(logId, { domain: AUTHORITY_DOMAIN, entries: authority.entries }, request('records', p.laptop))
+    await other.restoreRecords(logId, { domain: AUTHORITY_DOMAIN, entries: authority.entries, keys: authority.keys }, request('records', p.laptop))
     await expect(other.completeRestore(logId, request('complete', p.laptop))).rejects.toThrow(/RESTORE_UNAUTHORIZED/u)
     await expect(other.abortRestore(logId, request('abort', p.laptop))).rejects.toThrow(/RESTORE_UNAUTHORIZED/u)
     await other.completeRestore(logId, request('complete', p.phoneIdentity))
@@ -426,8 +426,8 @@ describe('an imported list', () => {
     await target.a.importView({ alias: 'home', sourceHost: source.host, sourceLogId: source.genesis.logId, viewName })
     const { authoritySeq } = target.a.session.authority!.latest().registers.imports.get('home')!.quorum
     const cut = signExportedViewCutQuorum([source.laptop], { logId: source.genesis.logId, domain: 'app', viewName, cutTimeMs: Date.now() + 365 * 86_400_000, viewRoot: delegationViewRoot(viewName, list), authoritySeq })
-    const ahead = createAuthorityFact({ logId: target.genesis.logId, author: target.laptop, authorTimeMs: Date.now(), assertions: [{ relation: 'import', alias: 'home', sourceLogId: source.genesis.logId, viewName, cut }] })
-    expect(await target.host.submitAuthorityFact(target.genesis.logId, ahead)).toMatchObject({ ok: false, code: 'AUTHORITY_MALFORMED', reason: expect.stringContaining('dated ahead') as string })
+    const ahead = createAuthorityEntry({ logId: target.genesis.logId, author: target.laptop, authorTimeMs: Date.now(), assertions: [{ relation: 'import', alias: 'home', sourceLogId: source.genesis.logId, viewName, cut }] })
+    expect(await target.host.submitAuthorityEntry(target.genesis.logId, ahead)).toMatchObject({ ok: false, code: 'AUTHORITY_MALFORMED', reason: expect.stringContaining('dated ahead') as string })
     await source.a.publishDelegationView([...list, { accountId: ADA, role: 'admin' }], { viewName })
     const moved = await target.a.importView({ alias: 'home', sourceHost: source.host })
     expect(moved.cutTimeMs).toBeLessThanOrEqual(Date.now() + 60_000)

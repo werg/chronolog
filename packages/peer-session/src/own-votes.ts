@@ -6,7 +6,7 @@
  * What a vote says is the callers' business. Those that ask while one is being written share the next,
  * and its signature.
  */
-import { authorId, bytesToHex, hexToBytes, sameStep, type StepName } from '@chronolog/canonical'
+import { principalIdSync, bytesToHex, hexToBytes, sameStep, type StepName } from '@chronolog/canonical'
 import { encodeEntry, encodeSentEntry, entryContents, entryCopy, entryId, entryRoot, MAX_ENTRY_PARTS, readVote, sealEntries, voteParts, type EntryHead, type EntryPart, type EntrySealing, type Vote } from '@chronolog/kernel'
 import type { ProtocolStepJournal } from '@chronolog/materializer/protocol-step-journal'
 import type { CommitteeClock } from './agreement.js'
@@ -87,7 +87,7 @@ export class OwnVotes {
     this.#options = options
     this.#votes = votesDomain(options.domain)
     this.#clock = options.clock
-    this.self = authorId('ml-dsa-65', options.key.publicKey)
+    this.self = principalIdSync(options.key.publicKey)
   }
 
   /** Compares the journal with the votes held, and gives out a vote that was signed and not sent. */

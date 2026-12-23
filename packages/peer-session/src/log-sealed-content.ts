@@ -4,9 +4,9 @@
  * The nodes of batch programs' topics are sealed in the same way (topic-nodes.ts).
  */
 import { sha256Sync, utf8 } from '@chronolog/canonical'
-import { aes256GcmOpenSync, aes256GcmSealSync, hkdfSha256, throwHostFault } from '@chronolog/crypto'
+import { aes256GcmOpenSync, aes256GcmSealSync, hkdfSha256 } from '@chronolog/crypto'
 import { decodeKernelCbor, encodeKernelCbor } from '@chronolog/kernel'
-import { CasMissingNodeError, decodeCasNode, hashCasNode, prepareCasNode, type CasNode, type CasPartition, type ContentAddressedStore } from '@chronolog/records'
+import { decodeCasNode, hashCasNode, prepareCasNode, type CasNode, type CasPartition, type ContentAddressedStore } from '@chronolog/records'
 import type { StateKey, StateNode } from './domain-tree.js'
 
 const NONCE = new Uint8Array(12)
@@ -81,31 +81,4 @@ export async function openSealedContent(cas: ContentAddressedStore, keyOf: (epoc
   // The ones below first: a node that is there has all it names
   await cas.putManyVerified(nodes.reverse())
   return nodes.length
-}
-
-/**
- * What a fact of a private domain declares as `id`: the hash of the content that lies sealed there, with all of it opened into `cas`. Or `id` itself, if that is no
- * copy for the readers, or something in it isn't what it says. That follows from what `id` leads to alone, which `cas` holds already, so all readers find the same.
- * `keyOf`: null for an epoch that wasn't yet.
- */
-export async function openDeclared(cas: ContentAddressedStore, keyOf: (epoch: number) => StateKey | null, id: string): Promise<string> {
-  const nodes: { hash: string; bytes: Uint8Array; partition: CasPartition }[] = [], seen = new Set<string>()
-  let own: string | null = null
-  for (const way: { readonly at: string; readonly name: string | null }[] = [{ at: id, name: null }]; way.length > 0;) {
-    const { at, name } = way.pop()!, copy = await cas.get(at, 'public')
-    if (copy === null) throw new CasMissingNodeError(at, 'public')
-    const key = keyOf(sealedEpoch(copy.bytes))
-    if (key === null) return id
-    try {
-      const [bytes, places, partition] = decodeKernelCbor(openBody(key, copy.bytes)) as [Uint8Array, string[], CasPartition], hash = hashCasNode(bytes), names = decodeCasNode(bytes).links
-      if (name !== null && name !== hash || names.length !== places.length || places.some(place => !copy.links.includes(place)) || partition !== 'public' && partition !== 'private') return id
-      own ??= hash
-      if (seen.has(at)) continue
-      seen.add(at)
-      nodes.push({ hash, bytes, partition })
-      names.forEach((link, i) => { way.push({ at: places[i]!, name: link }) })
-    } catch (error) { throwHostFault(error); return id }
-  }
-  await cas.putManyVerified(nodes.reverse())
-  return own!
 }

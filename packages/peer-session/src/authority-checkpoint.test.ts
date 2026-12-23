@@ -98,7 +98,7 @@ describe('authority checkpointing', () => {
     const coldBoot = await host.boot({ logId: genesis.logId })
     expect(coldBoot.bestCheckpoints[AUTHORITY_DOMAIN]).not.toBeNull()
     expect(coldBoot.deltaEntries[AUTHORITY_DOMAIN]).toEqual([])
-    expect(coldBoot.votes[AUTHORITY_DOMAIN]!.filter(v => v.authorTime <= authCp!.throughMs).map(v => v.factId)).toEqual(authCp!.before.map(([, copy]) => copy))
+    expect(coldBoot.votes[AUTHORITY_DOMAIN]!.filter(v => v.at <= authCp!.throughMs).map(v => v.copy)).toEqual(authCp!.before.map(([, copy]) => copy))
 
     const fastReader = await LogApplicationSession.open({
       genesis,

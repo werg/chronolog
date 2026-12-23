@@ -1,5 +1,6 @@
+import { written } from './entries.fixture.js'
 import { MemoryBytesStore } from '@chronolog/records'
-import { computeFactId, signFact, type DomainProgram } from '@chronolog/kernel'
+import type { DomainProgram } from '@chronolog/kernel'
 import { describe, expect, it } from 'vitest'
 import { encodeLogWire } from './log-wire.js'
 import { LOG_SERVICE_MAX_BODY_BYTES } from './log-service.js'
@@ -49,12 +50,9 @@ describe('log sync over long logs and wrong clocks', () => {
     for (let start = 0; start < total; start += SUBMIT_BATCH_ENTRIES) {
       const items = Array.from({ length: Math.min(SUBMIT_BATCH_ENTRIES, total - start) }, (_, offset) => {
         const i = start + offset
-        const publicFact = signFact({ v: 1, author: owner.publicKey, authorTime: clock.ms + i,
-          target: { kind: 'log', logId: genesis.logId }, label: 'public',
-          parts: [{ kind: 'command', topic: 'notes', command: 'add', input: { i } }],
-        }, owner.signingSeed)
-        expected.push(computeFactId(publicFact))
-        return { publicFact }
+        const entry = written(owner, { logId: genesis.logId, domain: 'feed', at: clock.ms + i, commands: [{ topic: 'notes', command: 'add', input: { i } }] })
+        expected.push(entry.said.id)
+        return entry
       })
       const results = await host.submitEntries(genesis.logId, { domain: 'feed', items })
       expect(results.every(r => r.ok)).toBe(true)
@@ -72,7 +70,7 @@ describe('log sync over long logs and wrong clocks', () => {
     const delta = booted.response.deltaEntries['feed']!
     expect(delta.length).toBeGreaterThan(0)
     expect(delta.length).toBeLessThanOrEqual(BOOT_DELTA_ENTRIES)
-    expect(delta.map(e => e.factId)).toEqual(page.entries.slice(0, delta.length).map(e => e.factId))
+    expect(delta.map(e => e.id)).toEqual(page.entries.slice(0, delta.length).map(e => e.id))
     expect(fresh.exportNegentropyItems('feed').map(item => item.id).sort()).toEqual(expected.sort())
     expect(fresh.getEngine('feed').getTopicState('notes')).toBe(total)
     expect((await fresh.syncWithHost()).pulledCount).toBe(0)
@@ -132,7 +130,7 @@ describe('log sync over long logs and wrong clocks', () => {
         expect(synced.pushedCount).toBe(0)
         expect(synced.rejected).toHaveLength(1)
         expect(synced.rejected[0]).toMatchObject({ code: 'FACT_FROM_FUTURE', reason: expect.stringMatching(/^FACT_FROM_FUTURE/) })
-        expect((await host.pullAfter(genesis.logId, 'feed', '')).entries.some(e => e.authorTime === clock.ms + offMs)).toBe(false)
+        expect((await host.pullAfter(genesis.logId, 'feed', '')).entries.some(e => e.at === clock.ms + offMs)).toBe(false)
         expect(device.pendingCount).toBe(1)
         expect(device.refusalOf(synced.rejected[0]!.factId)).toBeUndefined()
         // Once the service's clock gets there, the next sync sends it

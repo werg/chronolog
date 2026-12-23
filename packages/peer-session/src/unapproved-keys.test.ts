@@ -1,13 +1,13 @@
+import { give, written, sealed } from './entries.fixture.js'
 import { SIGNED_IN } from '@chronolog/authority'
-import { signFact } from '@chronolog/kernel'
 import { QuickJsSandbox } from '@chronolog/materializer'
 import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
 import { describe, expect, it } from 'vitest'
-import { credentialPart, guestContentStanding } from './datalog-authority.js'
+import { guestContentStanding, credentialNote } from './datalog-authority.js'
 import { notaryPolicy } from './log-anchors.js'
 import { LogApplicationSession } from './log-application.js'
 import { authorityGenesisOf } from './log-session-genesis.js'
-import { createLog, createLogIdentity, encryptFactForGroup, LogService, LogSession, type LogPrincipalIdentity } from './log-session.js'
+import { createLog, createLogIdentity, LogService, LogSession, type LogPrincipalIdentity } from './log-session.js'
 
 /** Counts the writes the program takes and names who made the last one. */
 const BOOK = `export default {
@@ -49,11 +49,9 @@ async function page(options: { readonly private?: boolean; readonly grants?: { s
   const b = await open(reader)
   const attest = (id: LogPrincipalIdentity) => host.issueJoinAttestation(genesis.logId, { deviceHex: id.publicKeyHex, accountId: OWNER, issuedAtMs: Date.now() })
   /** A write of `id` that carries its sign-in, as it would go out beside any join. */
-  const write = (id: LogPrincipalIdentity, epoch?: number) => signFact({
-    v: 1, author: id.publicKey, authorTime: Date.now(), target: { kind: 'log', logId: genesis.logId }, label: options.private === true ? GROUP : 'public',
-    ...(epoch !== undefined ? { epoch } : {}),
-    parts: [{ kind: 'command', topic: 'book', command: 'sign', input: 1 }, credentialPart(OWNER, attest(id))], nonce: globalThis.crypto.getRandomValues(new Uint8Array(12)),
-  }, id.signingSeed)
+  const write = (id: LogPrincipalIdentity) => written(id, {
+    logId: genesis.logId, domain: 'app', at: Date.now(), commands: [{ topic: 'book', command: 'sign', input: 1 }], notes: [credentialNote(OWNER, attest(id))],
+  })
   const book = (app: LogApplicationSession) => app.query<Book>('book', null)
   return { host, genesis, owner, open, a, b, attest, write, book, close: async () => { for (const s of [a, b]) await s.close() } }
 }
@@ -64,7 +62,7 @@ describe('a key nobody approved, on a page that holds every join for approval', 
     const fresh = createLogIdentity()
     const fact = p.write(fresh)
     for (const app of [p.a, p.b]) {
-      await app.session.ingestPeerFacts('app', [fact])
+      await give(app.session, 'app', [fact])
       expect(await p.book(app)).toEqual({ n: 1, last: 'member' })
     }
     // The same person's device, once it is let in
@@ -89,9 +87,9 @@ describe('a key nobody approved, on a page that holds every join for approval', 
     const p = await page({ private: true })
     const held = p.b.session.getGroupKey(GROUP)!
     const fresh = createLogIdentity()
-    const envelope = await encryptFactForGroup({ fact: p.write(fresh, held.epoch), authorSigningSeed: fresh.signingSeed, groupKey: held.key, epoch: held.epoch })
+    const envelope = await sealed(p.write(fresh), fresh, { group: GROUP, epoch: held.epoch, key: held.key })
     for (const app of [p.a, p.b]) {
-      await app.session.ingestPeerEnvelopes('app', [envelope])
+      await give(app.session, 'app', [envelope])
       expect(await p.book(app)).toEqual({ n: 1, last: 'member' })
     }
     await p.close()
@@ -123,7 +121,7 @@ describe('a key nobody approved, on a page that holds every join for approval', 
     const fresh = createLogIdentity()
     await p.b.sync()
     for (const app of [p.a, p.b]) {
-      await app.session.ingestPeerFacts('app', [p.write(fresh)])
+      await give(app.session, 'app', [p.write(fresh)])
       expect((await p.book(app)).last).toBe('member')
       expect((await p.book(app)).n).toBe(1)
     }
@@ -131,7 +129,7 @@ describe('a key nobody approved, on a page that holds every join for approval', 
     await p.b.sync()
     const open = p.write(fresh)
     for (const app of [p.a, p.b]) {
-      await app.session.ingestPeerFacts('app', [open])
+      await give(app.session, 'app', [open])
       expect(await p.book(app)).toEqual({ n: 2, last: 'guest' })
     }
     await p.close()

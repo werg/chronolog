@@ -2,10 +2,9 @@ import type { LogKeys } from './log-keys.js'
 import { LOG_CHECKPOINT_FORMAT, type LogCheckpointBase, sameCheckpointBase, type LogBase } from './log-session-checkpoint-format.js'
 import { NO_LOG_ROWS } from './log-rows.js'
 import type { DomainStates } from './log-session-states.js'
-import type { KeptEntry } from './entry-log.js'
-import type { StoredLogEntry } from './log-session-types.js'
+import { keptEntry, type EntryLogs, type KeptEntry } from './entry-log.js'
 import type { SeatSecrets } from './seat-secrets.js'
-import { computeFactId, type SignedFact } from '@chronolog/kernel'
+import type { LogEntry } from '@chronolog/kernel'
 import { AUTHORITY_DOMAIN, AuthorityRegisters } from './datalog-authority.js'
 import type { LogAuthorityView } from './log-authority-view.js'
 import { loadAfter, type AddedToRestored, type LoadedSessionState, type LogSessionStore, type StoredCertificate, type StoredOutboxItem, type StoredQuotaRefusal } from './log-session-store.js'
@@ -14,7 +13,6 @@ import type { SettledBatch } from './sequence-runtime.js'
 import type { DomainRecord, LogChangeSource, DomainLogGenesis, LogCheckpoint, PendingOutboxItem } from './log-session-types.js'
 import { assertGenesis } from './log-session-genesis.js'
 import { isGenesisOf } from './genesis-parts.js'
-import { entryFactId } from './log-entries.js'
 import type { LogSession } from './log-session.js'
 import { readableFoldSnapshot, type LogFoldSnapshot, type OwnBase } from './log-session-fold-snapshot.js'
 
@@ -34,7 +32,8 @@ export interface LogSessionPersistenceAccess {
   keepPastCheckpoint(base: LogCheckpointBase): void
   /** This device's own folds as reopened, each tried once by the domain's first fold. */
   readonly foldSnapshots: Map<string, LogFoldSnapshot>
-  ingestEntries(domain: string, entries: readonly StoredLogEntry[], source?: 'service' | 'store'): Promise<{ added: number; locked: boolean }>
+  /** Take the authority's entries from the store: they were checked before they were kept. How many were new. */
+  takeStoredAuthority(entries: readonly KeptEntry[]): Promise<number>
   /** Start `domain` from this device's own base (`OwnBase`), which lies on `published`. */
   startFromOwn(domain: string, base: LogBase, record: OwnBase, published: LogBase | undefined): void
   /** The published checkpoint `domain` starts from, whatever own base lies on it. */
@@ -61,8 +60,7 @@ export interface LogSessionPersistenceAccess {
   readonly seatSecrets: SeatSecrets
   readonly keys: LogKeys
   readonly domainSpecs: Map<string, DomainRecord>
-  readonly knownFacts: Map<string, Map<string, SignedFact>>
-  ingestClaims(domain: string, fact: SignedFact, timeMs?: number): void
+  readonly entries: EntryLogs
   readonly pendingOutbox: PendingOutboxItem[]
   /** Take over a sibling's unsent writes once it is gone (`OutboxWriters.watch`). */
   watchWriter(writer: string): void
@@ -70,15 +68,13 @@ export interface LogSessionPersistenceAccess {
   readonly disproved: Set<string>
   /** A quota refusal read back from the store (`StoredQuotaRefusal`): re-authored unless it was. */
   restoreQuotaRefusal(item: StoredQuotaRefusal): void
-  /** A fact read back from this device's store: one this device wrote is looked at once its signers decide it. */
-  restoreOwnWrite(domain: string, factId: string, fact: SignedFact, origin: number | null): void
+  /** An entry read back from this device's store: one this device wrote is looked at once its signers decide it. */
+  restoreOwnWrite(domain: string, entry: LogEntry, origin: number | null): void
   rebuildDomainEngine(domain: string): Promise<void>
-  /** This device's stored writes nobody was given yet (`StoredOutboxItem.unsent`), whichever session wrote them. */
+  /** This device's stored writes nobody was given yet (`StoredOutboxItem`), whichever session wrote them. */
   noteUnsent(outbox: readonly StoredOutboxItem[]): void
-  /** A sibling session wrote `moved.factId` again (`LogSessionStore.moveAuthored`): the new facts stand for it here too. Whether this session's state changed. */
+  /** A sibling session wrote `moved.factId` again (`LogSessionStore.moveAuthored`): the new entries stand for it here too. Whether this session's state changed. */
   takeMoved(moved: StoredQuotaRefusal, loaded: LoadedSessionState): boolean
-  /** Note an id a sealed write of this device is known by. */
-  noteEntryId(domain: string, factId: string, entryId: string): void
   /** Drop a domain's kept folds, so its next rebuild folds from its base (a disproof arrived). */
   dropFolds(domain: string): void
   readonly setGroupKey: LogSession['setGroupKey']
@@ -87,30 +83,39 @@ export interface LogSessionPersistenceAccess {
 }
 
 /**
- * Whether a fact read back from the store is the one stored under its key: its id (the SHA-256 of
- * the signed fact, signature included) is the key. The store's integrity rule: what this device
- * (or a sibling session over the same store) wrote, it verified before writing, so on reading it
- * back nothing is verified again; a record must still be bound to its key (a torn, truncated or
- * misfiled record is dropped, and the service or a peer supplies the fact again). Whoever can write
- * the store can replace its keys, cursors and facts anyway: a signature check there would protect
- * nothing that this check does not.
+ * What a kept row says, or null where it is torn or was filed by something else: such a row is dropped, and the service or a
+ * link gives the entry again. Nothing is verified again: what this device (or a sibling session over the same store) wrote,
+ * it checked before, and whoever can write the store can replace its keys, cursors and entries anyway.
  */
-function storedFactIntact(id: string, fact: SignedFact): boolean {
-  try { return computeFactId(fact) === id } catch { return false }
+function storedEntry(row: KeptEntry): LogEntry | null {
+  try { return keptEntry(row) } catch { return null }
 }
 
-function queueStored(session: LogSessionPersistenceAccess, item: StoredOutboxItem): void {
-  session.pendingOutbox.push({
-    domain: item.domain,
-    fact: item.fact,
-    factId: item.factId,
-    seq: item.seq,
-    ...(item.authoredEpoch !== undefined ? { authoredEpoch: item.authoredEpoch } : {}),
-    ...(item.writer !== undefined ? { writer: item.writer } : {}),
-    ...(item.envelope !== undefined ? { envelope: item.envelope } : {}),
-  })
-  // A signer that got it (its answer was lost) lists it by this id
-  if (item.envelope !== undefined) session.noteEntryId(item.domain, item.factId, entryFactId({ encryptedEnvelope: item.envelope })!)
+/** Hold what the store kept of `domain`: how many entries were new here. */
+function holdStored(session: LogSessionPersistenceAccess, domain: string, rows: readonly KeptEntry[]): number {
+  let added = 0
+  for (const row of rows) {
+    if (session.entries.row(domain, row.copy) !== undefined) continue
+    const entry = storedEntry(row)
+    if (entry !== null && session.entries.hold(domain, row, entry)) added++
+  }
+  return added
+}
+
+/** Take up what a session over this store couldn't check or read yet. */
+async function takeWaiting(session: LogSessionPersistenceAccess, waiting: readonly KeptEntry[]): Promise<void> {
+  const byDomain = new Map<string, KeptEntry[]>()
+  for (const row of waiting) if (row.domain === AUTHORITY_DOMAIN || session.domainSpecs.has(row.domain)) byDomain.set(row.domain, [...byDomain.get(row.domain) ?? [], row])
+  for (const [domain, rows] of byDomain) {
+    session.entries.restoreUnread(domain, rows.filter(row => row.unchecked !== true))
+    await session.entries.take(domain, rows.filter(row => row.unchecked === true), 'store')
+  }
+  if (byDomain.size > 0) await session.entries.lookAgain()
+}
+
+function queueStored(session: LogSessionPersistenceAccess, { domain, factId, seq, row, writer }: StoredOutboxItem): void {
+  const entry = storedEntry(row)
+  if (entry !== null) session.pendingOutbox.push({ domain, factId, seq, row, entry, ...(writer !== undefined ? { writer } : {}) })
 }
 
 export async function restore(session: LogSessionPersistenceAccess): Promise<void> {
@@ -174,29 +179,23 @@ export async function restore(session: LogSessionPersistenceAccess): Promise<voi
     const rows = [...loaded.domains.values()]
     session.restoreOrderChanges(loaded.contactTime, loaded.givenUp)
     session.restoreLanes(rows.flatMap(d => d.certificates), new Map([...loaded.domains].map(([d, { batches }]) => [d, batches])), loaded.voidEntries)
-    for (const [domain, { received }] of loaded.domains) await session.ingestEntries(domain, received, 'store')
+    await session.takeStoredAuthority(loaded.domains.get(AUTHORITY_DOMAIN)?.entries ?? [])
     for (const [domain, { votes }] of loaded.domains) await session.takeStoredVotes(domain, votes)
-  for (const [domain, { facts, origins }] of loaded.domains) {
-    const known = session.knownFacts.get(domain)
-    if (!known) continue
-    for (const [id, fact] of facts) {
-      if (!known.has(id)) {
-        if (!storedFactIntact(id, fact)) continue
-        known.set(id, fact)
-        session.ingestClaims(domain, fact)
-      }
-      const origin = origins.get(id)
-      if (origin !== undefined) session.restoreOwnWrite(domain, id, known.get(id)!, origin)
-    }
+  for (const [domain, { entries, origins }] of loaded.domains) {
+    if (!session.domainSpecs.has(domain)) continue
+    holdStored(session, domain, entries)
+    const known = session.entries.known.get(domain)
+    for (const [id, origin] of origins) { const entry = known?.get(id); if (entry !== undefined) session.restoreOwnWrite(domain, entry, origin) }
   }
-  // Taken after the facts, so only the fold of everything held tries them
+  // Taken after the entries, so only the fold of everything held tries them
   for (const [domain, snapshot] of loaded.foldSnapshots) {
     if (session.domainSpecs.has(domain) && readableFoldSnapshot(snapshot, session.logId, domain)) session.foldSnapshots.set(domain, snapshot)
     else session.store?.dropFoldSnapshot(domain)
   }
+  await takeWaiting(session, loaded.waiting)
   for (const item of loaded.outbox) queueStored(session, item)
   session.noteUnsent(loaded.outbox)
-  for (const q of loaded.quotaRefusals) if (storedFactIntact(q.factId, q.fact)) session.restoreQuotaRefusal(q)
+  for (const q of loaded.quotaRefusals) if (storedEntry(q.row) !== null) session.restoreQuotaRefusal(q)
   for (const domain of session.domainSpecs.keys()) {
     if (await session.ownBaseHolds(domain)) await session.rebuildDomainEngine(domain)
     else await session.holdEarlier(domain)
@@ -205,7 +204,7 @@ export async function restore(session: LogSessionPersistenceAccess): Promise<voi
 
 /**
  * Take what other sessions over the same store wrote (a browser profile's sibling tabs): their
- * facts, group keys and votes. Their outbox stays theirs to send while they live (`takeOutbox`
+ * entries, group keys and votes. Their outbox stays theirs to send while they live (`takeOutbox`
  * after that). Returns the domains that changed, and notifies change listeners about them.
  */
 export async function syncFromStore(session: LogSessionPersistenceAccess): Promise<readonly string[]> {
@@ -230,9 +229,9 @@ export async function syncFromStore(session: LogSessionPersistenceAccess): Promi
     // A sibling's settled batches are its own fold's record: this session settles its certificates itself
     session.restoreOrderChanges(loaded.contactTime, loaded.givenUp)
     const decided = session.restoreLanes(rows.flatMap(d => d.certificates), new Map(), loaded.voidEntries)
-    const authority = await session.ingestEntries(AUTHORITY_DOMAIN, loaded.domains.get(AUTHORITY_DOMAIN)?.received ?? [], 'store')
+    const authority = await session.takeStoredAuthority(loaded.domains.get(AUTHORITY_DOMAIN)?.entries ?? [])
     // A sibling's cursors only page the service: take the further one's place (pulling again is
-    // harmless). Not past a checkpoint this session does not stand on: that cursor skips the facts
+    // harmless). Not past a checkpoint this session does not stand on: that cursor skips the entries
     // the sibling's base holds, so this session would fold the tail alone
     const advance = (domain:string) => {
       const next = loaded.serviceCursors.get(domain)
@@ -253,20 +252,13 @@ export async function syncFromStore(session: LogSessionPersistenceAccess): Promi
       session.disproved.add(d.disproof)
       disproved.add(d.domain)
     }
+    await takeWaiting(session, loaded.waiting)
     session.noteUnsent(loaded.outbox)
     const moved = new Set<string>()
     for (const q of loaded.quotaRefusals) if (q.movedTo !== undefined && session.takeMoved(q, loaded)) moved.add(q.domain)
     for (const domain of session.domainSpecs.keys()) {
-      const known = session.knownFacts.get(domain)!
-      const received = await session.ingestEntries(domain, loaded.domains.get(domain)?.received ?? [], 'store')
-      let added = received.added
-      for (const [id,f] of loaded.domains.get(domain)?.facts ?? []) {
-        if (known.has(id) || !storedFactIntact(id, f)) continue
-        known.set(id,f)
-        session.ingestClaims(domain, f)
-        added++
-      }
-      if (!received.locked && advance(domain) || added || authority.added || authorityAdvanced || decided.has(domain) || disproved.has(domain) || moved.has(domain)) {
+      const added = holdStored(session, domain, loaded.domains.get(domain)?.entries ?? [])
+      if (advance(domain) || added || authority || authorityAdvanced || decided.has(domain) || disproved.has(domain) || moved.has(domain)) {
         if (disproved.has(domain)) { await session.holdEarlier(domain); session.dropFolds(domain) }
         await session.rebuildDomainEngine(domain)
         changed.push(domain)
@@ -281,8 +273,8 @@ export async function syncFromStore(session: LogSessionPersistenceAccess): Promi
 
 /**
  * Queue the unsent writes of a sibling session that is gone (`OutboxWriters`), behind this session's
- * own. A write it got out before it could forget it goes out again as the same fact, in the
- * envelope kept with it, which the service answers with the entry it has. Returns whether any came.
+ * own. A write it got out before it could forget it goes out again as the same copy, which the
+ * service answers with the one it has. Returns whether any came.
  */
 export async function takeOutbox(session: LogSessionPersistenceAccess, writer: string): Promise<boolean> {
   await syncFromStore(session)

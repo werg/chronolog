@@ -1,7 +1,6 @@
 import * as fc from 'fast-check'
 import { describe, expect, it } from 'vitest'
 import { utf8 } from '@chronolog/canonical'
-import { extractClaimAssertions } from '@chronolog/derivations'
 import {
   DerivationTable, QuickJsSandbox, WASI_PROC_V3_DESCRIPTOR_FORMAT, WASI_PROC_V3_PROFILE,
   clearPureWasiProcV3Memo, evaluateDerivation, putWasiProcV3Derivation, putWasiProcV3Descriptor,
@@ -11,6 +10,7 @@ import { canonicalJson, type JsonValue } from '@chronolog/protocol'
 import { ContentAddressedStore, MemoryBytesStore, casRef, contentResourceHashes, putBlobDag, putPackageDag } from '@chronolog/records'
 import { buildInvocationWasiProcWasm, buildWasiImportCallWasm } from '../../materializer/src/wasi-process-test-fixture.js'
 import { createLog, createLogIdentity, LogService, LogSession } from '../../peer-session/src/log-session.js'
+import { claimsIn } from '@chronolog/derivations'
 
 const signer = '1'.repeat(64)
 const sandbox = { invoke: async (): Promise<never> => { throw new Error('not a machine execution') } }
@@ -114,7 +114,7 @@ describe('Layer 3 — reducer WASI derivations', () => {
           input: { stdin: text }, attest: true,
         })
         expect(authored.provisionalOutcome?.status).toBe('accepted')
-        expect(extractClaimAssertions(authored.fact)).toMatchObject([{ kind: 'execution', runtime: 'wasi-proc-v3' }])
+        expect(claimsIn(authored.entry)).toMatchObject([{ kind: 'execution', runtime: 'wasi-proc-v3' }])
         await cold.syncWithHost()
         await warm.syncWithHost()
         expect(await cold.query('os', 'process', null)).toEqual(await warm.query('os', 'process', null))

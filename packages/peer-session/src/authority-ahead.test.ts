@@ -9,7 +9,7 @@ import { QuickJsSandbox } from '@chronolog/materializer'
 import { describe, expect, it, onTestFinished, vi } from 'vitest'
 import { otherAuthority } from './checkpoint-state-fixture.js'
 import { stateRootOf } from './domain-tree.js'
-import { AUTHORITY_DOMAIN, createAuthorityFact, displayNameKey, type AuthorityAssertion } from './datalog-authority.js'
+import { AUTHORITY_DOMAIN, createAuthorityEntry, displayNameKey, type AuthorityAssertion } from './datalog-authority.js'
 import { LogApplicationSession } from './log-application.js'
 import { notaryPolicy } from './log-anchors.js'
 import type { LogCheckpointBundle } from './log-session-checkpoint-format.js'
@@ -58,7 +58,7 @@ async function page() {
     for (const domain of ['app', 'quiet']) {
       const cut = await cutOf(domain)
       const { entries } = await host.pullAfter(genesis.logId, domain, '')
-      expect(entries.filter(e => e.authorTime > cut && e.authorTime <= authority), domain).toEqual([])
+      expect(entries.filter(e => e.at > cut && e.at <= authority), domain).toEqual([])
     }
   }
   return { host, owner, writer, admin, genesis, clock, now, open, settle, publish, count, cutOf, consistent }
@@ -156,7 +156,7 @@ describe('an authority checkpoint newer than a domain\'s', () => {
     // Nor is the domain's checkpoint taken: whether its signer might sign it then is not known
     expect(first.session.checkpointBaseOf('app')).toBeUndefined()
     const past = (await host.pullAfter(genesis.logId, 'app', '')).entries
-    expect(past.map(e => [first.factStatus(e.factId, 'app'), first.session.refusalOf(e.factId)])).toEqual(past.map(() => ['provisional', undefined]))
+    expect(past.map(e => [first.factStatus(e.id, 'app'), first.session.refusalOf(e.id)])).toEqual(past.map(() => ['provisional', undefined]))
     expect(await first.publishCheckpoint('app')).toEqual([])
     await first.close()
     refuse = false
@@ -165,7 +165,7 @@ describe('an authority checkpoint newer than a domain\'s', () => {
     expect(await count(again)).toBe(writes)
     expect(again.session.finality('app').lacking).toBeUndefined()
     expect(again.session.finality('app').finalCount).toBe(writes)
-    expect(past.map(e => again.factStatus(e.factId, 'app'))).toEqual(past.map(() => 'final'))
+    expect(past.map(e => again.factStatus(e.id, 'app'))).toEqual(past.map(() => 'final'))
     await again.close()
     // The history is kept: without the service the state stays right
     refuse = true
@@ -244,13 +244,13 @@ describe('publishing the authority\'s checkpoint', () => {
 describe('a change of rights the log refused as late', () => {
   const role = (...caps: string[]): AuthorityAssertion => ({ relation: 'role', name: 'helper', label: 'Helper', caps })
   const changer = (p: Awaited<ReturnType<typeof page>>) => async (a: AuthorityAssertion, at = p.clock.t) => {
-    expect((await p.host.submitAuthorityFact(p.genesis.logId, createAuthorityFact({ logId: p.genesis.logId, author: p.owner, authorTimeMs: at, assertions: [a] }))).ok).toBe(true)
+    expect((await p.host.submitAuthorityEntry(p.genesis.logId, createAuthorityEntry({ logId: p.genesis.logId, author: p.owner, authorTimeMs: at, assertions: [a] }))).ok).toBe(true)
   }
   /** What a reader shows and calls final. */
   const seen = async (p: Awaited<ReturnType<typeof page>>, app: LogApplicationSession) => {
     const { entries } = await p.host.pullAfter(p.genesis.logId, 'app', '')
     const past = app.session.checkpointBaseOf('app')?.throughMs ?? Number.NEGATIVE_INFINITY
-    return { n: await p.count(app), finalCount: app.session.finality('app').finalCount, statuses: entries.map(e => e.authorTime <= past ? 'behind' : app.factStatus(e.factId, 'app')) }
+    return { n: await p.count(app), finalCount: app.session.finality('app').finalCount, statuses: entries.map(e => e.at <= past ? 'behind' : app.factStatus(e.id, 'app')) }
   }
   const agrees = async (p: Awaited<ReturnType<typeof page>>, app: LogApplicationSession, whole: LogApplicationSession, what: string) => {
     await app.caughtUp()
@@ -310,7 +310,7 @@ describe('a change of rights the log refused as late', () => {
       const value = Reflect.get(target, key) as unknown
       if (key === 'pullAfter') return async (...args: Parameters<LogService['pullAfter']>) => {
         const got = await target.pullAfter(...args)
-        return args[1] === AUTHORITY_DOMAIN ? { ...got, entries: got.entries.filter(e => e.authorTime !== at) } : got
+        return args[1] === AUTHORITY_DOMAIN ? { ...got, entries: got.entries.filter(e => e.at !== at) } : got
       }
       return typeof value === 'function' ? (value as (...a: unknown[]) => unknown).bind(target) : value
     } })

@@ -1,5 +1,8 @@
 import type { LogCheckpoint, PullAfterResponse, StoredLogEntry, TransferredCasNode } from './log-session-types.js'
-import type { DomainFoldEngine, SignedFact } from '@chronolog/kernel'
+import type { DomainFoldEngine } from '@chronolog/kernel'
+import { genesisRecordOf } from './log-session-genesis.js'
+import { entryRow, type EntryLogs, type TakenEntries } from './entry-log.js'
+import type { WholeKey } from './log-keys.js'
 import { factsNamedIn, AUTHORITY_DOMAIN, type SignedHostRequest } from './datalog-authority.js'
 import type { LogAuthorityView } from './log-authority-view.js'
 import type { LogEntrance, LogJoin } from './log-entrance.js'
@@ -11,7 +14,7 @@ import type { ServiceCursor } from './log-session-store.js'
 import { isGenesisOf } from './genesis-parts.js'
 
 export interface LogSessionAuthorityAccess {
-  ingestEntries(domain: string, entries: readonly StoredLogEntry[]): Promise<{ added: number; locked: boolean }>
+  ingestEntries(domain: string, entries: readonly StoredLogEntry[], keys?: readonly WholeKey[]): Promise<TakenEntries>
   pullDomain(domain: string, initialPage?: PullAfterResponse): Promise<number>
   takeBootDelta(domain: string, response: BootResponse, from: 'cursor' | LogCheckpoint | null): Promise<void>
   /** Hand the service the votes on `domain` held here that aren't among those `given` (`EntryLogs.again`). */
@@ -27,7 +30,7 @@ export interface LogSessionAuthorityAccess {
   readonly authorityView: LogAuthorityView | null
   readonly domainSpecs: Map<string, DomainRecord>
   readonly settledHistory: Map<string, SettledCommandRecord[]>
-  readonly knownFacts: Map<string, Map<string, SignedFact>>
+  readonly entries: EntryLogs
   readonly checkpointBases: Map<string, LogBase>
   readonly staleCheckpoints: Set<string>
   /** `LogSession.holdEarlier`. */
@@ -80,7 +83,7 @@ export async function foldWithoutWithdrawn(session: LogSessionAuthorityAccess): 
     const withdrawn = factsNamedIn(session.authorityView!.latest().registers.withdrawn, domain)
     if (withdrawn.size === 0) continue
     const settled = session.settledHistory.get(domain) ?? []
-    const known = session.knownFacts.get(domain)
+    const known = session.entries.known.get(domain)
     const touched = settled.some(r => withdrawn.has(r.factId)) || [...(known?.keys() ?? [])].some(id => withdrawn.has(id))
     // A base of this device's own that holds one of them makes way for the history
     if (!session.withdrawnSince(domain)) await session.holdEarlier(domain)
@@ -98,7 +101,7 @@ export async function foldWithoutWithdrawn(session: LogSessionAuthorityAccess): 
  */
 function repairServiceVotes(session: LogSessionAuthorityAccess, response: BootResponse): void {
   for (const [domain, { more }] of Object.entries(response.firstPages)) {
-    if (!more) session.repairServiceVotes(domain, new Set((response.votes[domain] ?? []).map(v => v.factId)))
+    if (!more) session.repairServiceVotes(domain, new Set((response.votes[domain] ?? []).map(v => v.copy)))
   }
 }
 
@@ -107,7 +110,7 @@ export function bootFirstPage(response: BootResponse, domain: string): PullAfter
   const page = response.firstPages[domain], next = response.cursors[domain], nextVotes = response.voteCursors?.[domain]
   const entries = response.deltaEntries[domain], votes = response.votes?.[domain]
   if (page === undefined || next === undefined || nextVotes === undefined || entries?.length !== page.entries || votes?.length !== page.votes) return undefined
-  return { entries, votes, next, nextVotes, more: page.more }
+  return { entries, votes, keys: response.keys, next, nextVotes, more: page.more }
 }
 
 /** 1-RTT Boot against the host service (unauthenticated brand-new device OR returning authenticated principal). */
@@ -175,7 +178,7 @@ export async function bootFromHost(session: LogSessionAuthorityAccess, options?:
     }
     const deferred = options?.beforeCatchUp !== undefined && options.checkpoints !== false
       ? Object.entries(response.bestCheckpoints).filter(([domain, cp]) => domain !== AUTHORITY_DOMAIN && cp?.bundle !== undefined &&
-        session.domainSpecs.has(domain) && !session.checkpointBases.has(domain) && !(session.knownFacts.get(domain)?.size)).map(([domain]) => domain)
+        session.domainSpecs.has(domain) && !session.checkpointBases.has(domain) && !(session.entries.known.get(domain)?.size)).map(([domain]) => domain)
       : []
     for (const domain of deferred) session.bindingsAfterCheckpoint.add(domain)
     let statements: Promise<number> | undefined
@@ -237,7 +240,7 @@ export async function selfAdmit(session: LogSessionAuthorityAccess, how: LogJoin
   if (genesis === null) return { unwrappedLockboxCount: 0 }
   session.takeGenesis(genesis)
   session.ensureAuthorityView(genesis)
-  await session.ingestEntries(AUTHORITY_DOMAIN, [entry])
+  await session.ingestEntries(AUTHORITY_DOMAIN, [entryRow(genesis.logId, genesisRecordOf(genesis, AUTHORITY_DOMAIN)!, entry.entry).row], entry.keys)
   await session.pullAuthority()
   for (const lb of lockboxes) await session.openLockbox(lb, lb.group, lb.epoch)
   return { unwrappedLockboxCount: lockboxes.length }

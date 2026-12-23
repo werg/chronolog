@@ -1,3 +1,4 @@
+import { give } from './entries.fixture.js'
 import { expect, it } from 'vitest'
 import { bytesToHex, sha256Sync, utf8 } from '@chronolog/canonical'
 import { decodeEntry, type DomainProgram } from '@chronolog/kernel'
@@ -27,7 +28,7 @@ const guest = () => admitAs(createLogIdentity().publicKeyHex, 'writer')
 
 async function log(old: readonly Identity[], young: readonly Identity[]) {
   const clock = { t: 1_000_000 }, owner = createLogIdentity()
-  const { genesis, facts } = buildLogGenesis({
+  const { genesis, entries: facts } = buildLogGenesis({
     creator: owner, createdAtMs: clock.t, finality: policyOf(old), domains: [{ domain: 'd', topics: ['list'], isDefaultDomain: true }],
     initialAuthority: [...old, ...young].flatMap(k => admitAs(k.publicKeyHex, 'writer')),
   })
@@ -36,7 +37,7 @@ async function log(old: readonly Identity[], young: readonly Identity[]) {
     initialBindings: [{ domain: 'd', topic: 'list', programHash: LIST.hash, initialState: [] }], ...(store !== undefined ? { store } : {}),
   })
   const own = open(owner), olds = old.map(k => open(k)), youngs = young.map(k => open(k))
-  await own.ingestPeerFacts('authority', facts)
+  await give(own, 'authority', facts)
   /** Everyone syncs through the first and signs what is due, twice. */
   const round = async (sessions: readonly LogSession[], ms = SLACK + 10) => {
     clock.t += ms
@@ -147,16 +148,16 @@ it('replicas agree whatever order the rotation, later writes and votes reach the
   clock.t += 5
   await keep(own.submitAuthority(guest()))
   for (let i = 0; i < 3; i++) await round(all)
-  const facts = own.heldFacts('authority')!, votes = votesOf(own, 'authority')
-  const turned = facts.filter(f => f.authorTime === clock.t - 3 * (SLACK + 10) - 5)
+  const facts = own.heldEntries('authority')!, votes = votesOf(own, 'authority')
+  const turned = facts.filter(f => f.said.head.at === clock.t - 3 * (SLACK + 10) - 5)
   expect(turned).toHaveLength(1)
   for (const order of ['facts first', 'votes first', 'rotation last', 'one by one'] as const) {
     const s = open(createLogIdentity())
-    if (order === 'facts first') { await s.ingestPeerFacts('authority', facts); await s.ingestPeerVotes('authority', votes) }
-    if (order === 'votes first') { await s.ingestPeerVotes('authority', votes); await s.ingestPeerFacts('authority', facts) }
-    if (order === 'rotation last') { await s.ingestPeerFacts('authority', facts.filter(f => !turned.includes(f))); await s.ingestPeerVotes('authority', votes); await s.ingestPeerFacts('authority', turned) }
+    if (order === 'facts first') { await give(s, 'authority', facts); await s.ingestPeerVotes('authority', votes) }
+    if (order === 'votes first') { await s.ingestPeerVotes('authority', votes); await give(s, 'authority', facts) }
+    if (order === 'rotation last') { await give(s, 'authority', facts.filter(f => !turned.includes(f))); await s.ingestPeerVotes('authority', votes); await give(s, 'authority', turned) }
     if (order === 'one by one') {
-      for (const f of [...facts].reverse()) await s.ingestPeerFacts('authority', [f])
+      for (const f of [...facts].reverse()) await give(s, 'authority', [f])
       for (const vote of votes) await s.ingestPeerVotes('authority', [vote])
     }
     expect([order, decided(s, ids), through(s)]).toEqual([order, ['final', 'final', 'final'], through(own)])
@@ -236,7 +237,7 @@ it('a device that starts from a checkpoint past the rotation follows the new sig
   }
   const joiner = open(createLogIdentity())
   expect(await joiner.installCheckpoints(candidates)).toEqual({ installed: ['authority', 'd'], refused: [] })
-  expect(joiner.heldFacts('authority')).toHaveLength(0)
+  expect(joiner.heldEntries('authority')).toHaveLength(0)
   const cut = through(joiner)
   expect(cut).toBe(through(own))
   const later = clock.t += 10
@@ -246,7 +247,7 @@ it('a device that starts from a checkpoint past the rotation follows the new sig
     await round([own, ...youngs])
     // Only what lies past the checkpoint is sent to it: nothing the old signer signed
     for (const domain of ['authority', 'd']) {
-      await joiner.ingestPeerFacts(domain, own.heldFacts(domain)!.filter(f => f.authorTime! > cut))
+      await give(joiner, domain, own.heldEntries(domain)!.filter(f => f.said.head.at! > cut))
       await joiner.ingestPeerVotes(domain, votesOf(own, domain, v => youngs.some(y => y.identity.id === bytesToHex(v.head.by))))
     }
   }
@@ -258,7 +259,7 @@ it('an offline certificate follows the rotation from the genesis alone; the repl
   const { clock, genesis, own, olds, youngs, round } = await log(people(4), people(4))
   const all = [own, ...olds, ...youngs], young = youngs.map(s => s.identity)
   await round(all)
-  const before = own.heldFacts('authority')!
+  const before = own.heldEntries('authority')!
   const at = clock.t += 5
   expect(await own.submitAuthority([...rotation(young), { relation: 'domain_finality', domain: 'd', verifier: { verifier: 'anchor-quorum', policy: policyOf(young) } }])).toMatchObject({ ok: true })
   for (let i = 0; i < 3; i++) await round(all)
@@ -267,7 +268,7 @@ it('an offline certificate follows the rotation from the genesis alone; the repl
   const { factId } = await own.authorCommand({ domain: 'd', topic: 'list', command: 'add', input: 'x' })
   for (let i = 0; i < 2; i++) await round([own, ...youngs])
   const held = {
-    genesis, authorityFacts: own.heldFacts('authority')!, facts: own.heldFacts('d')!,
+    genesis, authorityFacts: own.heldEntries('authority')!, facts: own.heldEntries('d')!,
     ...await votesFor(own, 'd'),
   }
   const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
@@ -290,14 +291,14 @@ it('an offline certificate follows the rotation from the genesis alone; the repl
   const opened = (await own.openedVotes('authority')).filter(theirs), late = clock.t + 100_000
   const goesOn = (o: Identity, after?: string) => signedVote(o, { logId: genesis.logId, domain: 'authority', at: late, after, closed: late - SLACK })
   const more = await Promise.all(olders.map(o => goesOn(o, votesBy(own, 'authority', o.publicKeyHex).at(-1)?.id)))
-  const stale = await certifyDomain(cas, { ...held, domain: 'authority', votes: [], authorityVotes: [...opened, ...more.map(({ entry, key }) => ({ entry, key, sealing: null }))] })
+  const stale = await certifyDomain(cas, { ...held, domain: 'authority', votes: [], authorityVotes: [...opened, ...more.map(({ entry, keys }) => ({ entry, key: keys[0]![1], sealing: null }))] })
   expect(stale.certificate.cut).toEqual({ lane: 'authored-order', finalThroughMs: at })
 
   // Second votes that never list the rotation, after those before it: a reader with the genesis alone cannot tell
   const hiding = await Promise.all(olders.map(o => goesOn(o, votesBy(own, 'authority', o.publicKeyHex).filter(v => v.head.at! < at).at(-1)?.id)))
   const hidden = await certifyDomain(cas, {
     ...held, domain: 'authority', authorityFacts: before, votes: [],
-    authorityVotes: [...opened.filter(v => decodeEntry(v.entry).head.at! < at), ...hiding.map(({ entry, key }) => ({ entry, key, sealing: null }))],
+    authorityVotes: [...opened.filter(v => decodeEntry(v.entry).head.at! < at), ...hiding.map(({ entry, keys }) => ({ entry, key: keys[0]![1], sealing: null }))],
   })
   expect(hidden.certificate.segments).toHaveLength(1)
   expect((hidden.certificate.cut as { finalThroughMs: number }).finalThroughMs).toBeGreaterThan(at)
@@ -315,7 +316,7 @@ it('an offline certificate refuses a late rotation as the replicas do', async ()
   for (let i = 0; i < 2; i++) await round([...all, away])
   const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
   const made = await certifyDomain(cas, {
-    genesis, domain: 'authority', authorityFacts: own.heldFacts('authority')!, facts: [], ...await votesFor(own, 'authority'),
+    genesis, domain: 'authority', authorityFacts: own.heldEntries('authority')!, facts: [], ...await votesFor(own, 'authority'),
   })
   expect(made.accepted.has(late.factId)).toBe(false)
   expect(made.certificate.segments).toHaveLength(1)
@@ -336,9 +337,9 @@ it('a log whose replaced signer was away waits at the rotation, and goes on when
   expect(stopped).toBeLessThan(at)
   for (let i = 0; i < 3; i++) await round([own, ...youngs], 86_400_000)
   expect(through(own)).toBe(stopped)
-  const facts = own.heldFacts('authority')!, votes = votesOf(own, 'authority')
+  const facts = own.heldEntries('authority')!, votes = votesOf(own, 'authority')
   const again = [owner, ...olds.map(s => s.identity), ...youngs.map(s => s.identity)].map(k => open(k))
-  for (const s of again) { await s.ingestPeerFacts('authority', facts); await s.ingestPeerVotes('authority', votes) }
+  for (const s of again) { await give(s, 'authority', facts); await s.ingestPeerVotes('authority', votes) }
   for (let i = 0; i < 2; i++) await round(again)
   for (const s of again) expect([through(s) > at, s.factStatus('authority', turned.factId)]).toEqual([true, 'final'])
 })
@@ -399,7 +400,7 @@ it('a device that starts from a checkpoint refuses a late rotation, dated before
   for (let i = 0; i < 2; i++) await round(all)
   const joiner = open(createLogIdentity())
   expect(await joiner.installCheckpoints([{ checkpoint, bundle: bytes }])).toEqual({ installed: ['authority'], refused: [] })
-  await joiner.ingestPeerFacts('authority', own.heldFacts('authority')!.filter(f => f.authorTime! > cut))
+  await give(joiner, 'authority', own.heldEntries('authority')!.filter(f => f.said.head.at! > cut))
   await giveVotes(own, joiner)
   const reached = through(own)
   expect(through(joiner)).toBe(reached)
@@ -455,7 +456,7 @@ it('two of three close the authority: each of two losses is replaced, and those 
   // One that starts from before both changes follows them
   const joiner = open(createLogIdentity())
   expect(await joiner.installCheckpoints([{ checkpoint, bundle: bytes }])).toEqual({ installed: ['authority'], refused: [] })
-  await joiner.ingestPeerFacts('authority', own.heldFacts('authority')!.filter(f => f.authorTime! > throughMs))
+  await give(joiner, 'authority', own.heldEntries('authority')!.filter(f => f.said.head.at! > throughMs))
   await giveVotes(own, joiner)
   for (const s of [asleep, joiner]) {
     expect(through(s)).toBe(cut)
