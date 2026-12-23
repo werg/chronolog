@@ -44,7 +44,7 @@ describe('page-log writes assume the topic revision they were made from', () => 
     view.release()
 
     // A first write assuming no write yet
-    const first = await a.submit({ updates: [{ topic: 'notes', input: 'one' }], assumes: [{ topic: 'notes', lastOpId: null }] })
+    const first = await a.submit({ updates: [{ topic: 'notes', input: 'one' }], expects: [{ topic: 'notes', entry: null }] })
     expect(await first.finalized()).toMatchObject({ outcome: 'accepted' })
     expect(a.topicLastOpId('notes')).toBe(first.id)
     await b.sync()
@@ -55,9 +55,9 @@ describe('page-log writes assume the topic revision they were made from', () => 
 
     // The writer goes on from what it saw; the owner, offline, from the same revision
     a.setOnline(false)
-    const fresh = await b.submit({ updates: [{ topic: 'notes', input: 'two' }], assumes: [{ topic: 'notes', lastOpId }] })
+    const fresh = await b.submit({ updates: [{ topic: 'notes', input: 'two' }], expects: [{ topic: 'notes', entry: lastOpId }] })
     expect(await fresh.finalized()).toMatchObject({ outcome: 'accepted' })
-    const stale = await a.submit({ updates: [{ topic: 'notes', input: 'three' }], assumes: [{ topic: 'notes', lastOpId }] })
+    const stale = await a.submit({ updates: [{ topic: 'notes', input: 'three' }], expects: [{ topic: 'notes', entry: lastOpId }] })
     // Locally it still holds (the owner did not see `two` yet)
     expect(await stale.materialized()).toMatchObject({ outcome: 'accepted' })
     a.setOnline(true)
@@ -69,7 +69,7 @@ describe('page-log writes assume the topic revision they were made from', () => 
     expect(a.revision.stateRoot).toBe(b.revision.stateRoot)
 
     // A simulation says the same before anything is sent
-    const sim = await a.simulate({ updates: [{ topic: 'notes', input: 'x' }], assumes: [{ topic: 'notes', lastOpId: first.id }] })
+    const sim = await a.simulate({ updates: [{ topic: 'notes', input: 'x' }], expects: [{ topic: 'notes', entry: first.id }] })
     expect(sim.outcomes[0]).toMatchObject({ outcome: 'rejected', reason: 'ASSUMPTION_FAILED:notes' })
     await a.close()
     await b.close()
@@ -90,7 +90,7 @@ describe('page-log writes assume the topic revision they were made from', () => 
 
   it('assumes only topics of the write\'s own domain', async () => {
     const { a, b } = await notesLog()
-    await expect(a.submit({ updates: [{ topic: 'notes', input: 'x' }], assumes: [{ topic: 'elsewhere', lastOpId: null }] }))
+    await expect(a.submit({ updates: [{ topic: 'notes', input: 'x' }], expects: [{ topic: 'elsewhere', entry: null }] }))
       .rejects.toMatchObject({ code: 'ASSUMPTION_CROSS_DOMAIN' })
     await a.close()
     await b.close()

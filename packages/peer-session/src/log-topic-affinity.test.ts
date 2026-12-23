@@ -17,7 +17,7 @@ import {
 } from './index.js'
 import { memoryFrameLanePair } from './log-peer-facts.js'
 import { connectLogApplication, serveLogApplication, type LogOwnerPort } from './log-owner.js'
-import { TopicAffinityController, factCommandTopics, isAssertionOnlyFact } from './log-topic-affinity.js'
+import { TopicAffinityController } from './log-topic-affinity.js'
 
 const KV_PROGRAM = `export default {
   reduce(state, tx) {
@@ -121,7 +121,7 @@ describe('TopicAffinityController & per-topic interest groups', () => {
       initiator: true, signal: stop.signal, peer: alice.id,
     })
     const stopForward = writer.session.onPeerFacts(ev => {
-      if (ev.source === 'author') linkW.push(ev.domain, ev.factIds)
+      if (ev.source === 'author') linkW.push(ev.domain, ev.copies)
     })
     linkW.start()
     linkR.start()
@@ -169,8 +169,7 @@ describe('TopicAffinityController & per-topic interest groups', () => {
     reader.session.onChange(() => { changes++ })
     const opB = await writer.write('win/b', 'set', { k: 'bg' })
     const facts = await given(writer.session, 'app', [opB.id])
-    expect(factCommandTopics(facts[0]!)).toEqual(['win/b'])
-    expect(isAssertionOnlyFact(facts[0]!)).toBe(false)
+    expect(facts[0]!.said.commands.map(c => c.topic)).toEqual(['win/b'])
 
     // Ingesting an unfocused topic fact stores it without immediately folding/notifying
     const ingested = await give(reader.session, 'app', facts)

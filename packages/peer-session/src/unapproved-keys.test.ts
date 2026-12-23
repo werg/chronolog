@@ -1,13 +1,13 @@
-import { give, written } from './entries.fixture.js'
+import { give, written, sealed } from './entries.fixture.js'
 import { SIGNED_IN } from '@chronolog/authority'
 import { QuickJsSandbox } from '@chronolog/materializer'
 import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
 import { describe, expect, it } from 'vitest'
-import { credentialPart, guestContentStanding } from './datalog-authority.js'
+import { guestContentStanding, credentialNote } from './datalog-authority.js'
 import { notaryPolicy } from './log-anchors.js'
 import { LogApplicationSession } from './log-application.js'
 import { authorityGenesisOf } from './log-session-genesis.js'
-import { createLog, createLogIdentity, encryptFactForGroup, LogService, LogSession, type LogPrincipalIdentity } from './log-session.js'
+import { createLog, createLogIdentity, LogService, LogSession, type LogPrincipalIdentity } from './log-session.js'
 
 /** Counts the writes the program takes and names who made the last one. */
 const BOOK = `export default {
@@ -49,11 +49,9 @@ async function page(options: { readonly private?: boolean; readonly grants?: { s
   const b = await open(reader)
   const attest = (id: LogPrincipalIdentity) => host.issueJoinAttestation(genesis.logId, { deviceHex: id.publicKeyHex, accountId: OWNER, issuedAtMs: Date.now() })
   /** A write of `id` that carries its sign-in, as it would go out beside any join. */
-  const write = (id: LogPrincipalIdentity, epoch?: number) => signFact({
-    v: 1, author: id.publicKey, authorTime: Date.now(), target: { kind: 'log', logId: genesis.logId }, label: options.private === true ? GROUP : 'public',
-    ...(epoch !== undefined ? { epoch } : {}),
-    parts: [{ kind: 'command', topic: 'book', command: 'sign', input: 1 }, credentialPart(OWNER, attest(id))], nonce: globalThis.crypto.getRandomValues(new Uint8Array(12)),
-  }, id.signingSeed)
+  const write = (id: LogPrincipalIdentity) => written(id, {
+    logId: genesis.logId, domain: 'app', at: Date.now(), commands: [{ topic: 'book', command: 'sign', input: 1 }], notes: [credentialNote(OWNER, attest(id))],
+  })
   const book = (app: LogApplicationSession) => app.query<Book>('book', null)
   return { host, genesis, owner, open, a, b, attest, write, book, close: async () => { for (const s of [a, b]) await s.close() } }
 }
@@ -89,7 +87,7 @@ describe('a key nobody approved, on a page that holds every join for approval', 
     const p = await page({ private: true })
     const held = p.b.session.getGroupKey(GROUP)!
     const fresh = createLogIdentity()
-    const envelope = await encryptFactForGroup({ fact: p.write(fresh, held.epoch), authorSigningSeed: fresh.signingSeed, groupKey: held.key, epoch: held.epoch })
+    const envelope = await sealed(p.write(fresh), fresh, { group: GROUP, epoch: held.epoch, key: held.key })
     for (const app of [p.a, p.b]) {
       await give(app.session, 'app', [envelope])
       expect(await p.book(app)).toEqual({ n: 1, last: 'member' })

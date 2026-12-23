@@ -25,12 +25,19 @@ import { written } from '../../peer-session/src/entries.fixture.js'
 import { describe, expect, it } from 'vitest'
 import * as fc from 'fast-check'
 import { encodeCasNode, hashCasNode, MemoryBytesStore } from '@chronolog/records'
-import { type SignedFact } from '@chronolog/kernel'
-import { createAuthorityEntry } from '@chronolog/peer-session'
+import { createAuthorityEntry, type AuthoredEntry, credentialNote } from '@chronolog/peer-session'
 import { decodeRecord } from '../../peer-session/src/log-session-storage.js'
 import {
-  connectLogService, createLog, createLogIdentity, createLogServiceHandler, credentialPart, openLogServiceHost, signHostRequest,
-  type GuestLimits, type LogPrincipalIdentity, type LogService, type LogServiceApi,
+  connectLogService,
+  createLog,
+  createLogIdentity,
+  createLogServiceHandler,
+  openLogServiceHost,
+  signHostRequest,
+  type GuestLimits,
+  type LogPrincipalIdentity,
+  type LogService,
+  type LogServiceApi,
 } from '@chronolog/peer-session/log-service'
 
 type Who = 'anyone' | 'signed-in'
@@ -146,13 +153,13 @@ async function runScenario(transport: 'direct' | 'http', s: Scenario, steps: rea
     return { accountId, attestation: service.issueJoinAttestation(logId, { deviceHex: key.publicKeyHex, accountId, issuedAtMs: clock.ms, ttlMs: 86_400_000 }) }
   })
   const model = new GuestBudgetModel(limits)
-  const accepted: SignedFact[][] = keys.map(() => [])
+  const accepted: AuthoredEntry[][] = keys.map(() => [])
   let serial = 0
 
-  const fact = (signer: LogPrincipalIdentity, i: number | null): SignedFact => {
+  const fact = (signer: LogPrincipalIdentity, i: number | null): AuthoredEntry => {
     const credential = i === null ? null : credentials[i]!
-    return signFact({ v: 1, author: signer.publicKey, authorTime: clock.ms, target: { kind: 'log', logId }, label: 'public',
-      parts: [{ kind: 'command', topic: 'book', command: 'sign', input: { n: serial++ } }, ...(credential === null ? [] : [credentialPart(credential.accountId, credential.attestation)])] }, signer.signingSeed)
+    return written(signer, { logId, domain: 'app', at: clock.ms, commands: [{ topic: 'book', command: 'sign', input: { n: serial++ } }],
+      notes: credential === null ? [] : [credentialNote(credential.accountId, credential.attestation)] })
   }
   const putContent = (signer: LogPrincipalIdentity, i: number | null, nodes: readonly ReturnType<typeof freshNode>[], roots: readonly string[]) => {
     const credential = i === null ? null : credentials[i]!
@@ -197,7 +204,7 @@ async function runScenario(transport: 'direct' | 'http', s: Scenario, steps: rea
       trace.push(`g${st.guest} replay`)
     } else if (st.kind === 'facts') {
       const facts = Array.from({ length: st.n }, () => fact(keys[st.guest]!, st.guest))
-      const results = await api.submitEntries(logId, { domain: 'app', items: facts.map(publicFact => (publicFact)) })
+      const results = await api.submitEntries(logId, { domain: 'app', items: facts.map(entry => (entry)) })
       expect(results).toHaveLength(st.n)
       for (const [j, res] of results.entries()) {
         if (s.who === 'signed-in' && GUEST_ACCOUNTS[st.guest] === null) {
@@ -205,7 +212,7 @@ async function runScenario(transport: 'direct' | 'http', s: Scenario, steps: rea
           trace.push(`g${st.guest} fact unauthorized`)
           continue
         }
-        const want = model.fact(facts[j]!.authorTime!, facts[j]!.said.id, st.guest, keys[st.guest]!.publicKeyHex)
+        const want = model.fact(facts[j]!.said.head.at!, facts[j]!.said.id, st.guest, keys[st.guest]!.publicKeyHex)
         if (want.ok) {
           expect(res.ok, JSON.stringify(res)).toBe(true)
           accepted[st.guest]!.push(facts[j]!)

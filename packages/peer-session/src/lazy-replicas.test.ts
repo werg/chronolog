@@ -12,8 +12,7 @@ import { buildInvocationWasiProcWasm } from '../../materializer/src/wasi-process
 import { compareLazyEager, digestReplica, digestMismatch, heldFactIds } from './lazy-replica-harness.js'
 import { IDLE_CONTENT_LIMIT } from './idle-prefetch.js'
 import { createLiveView } from './live-view.js'
-import { PREVIEW_MAX_BYTES, previewsOf, previewsOfWrites } from './log-previews.js'
-import { computeIntentId, decodeFactBatchProof, type FactPart, type SignedFact, type UnsignedFact } from '@chronolog/kernel'
+import { PREVIEW_MAX_BYTES, previewsOf, previewNote } from './log-previews.js'
 import { LogApplicationSession } from './log-application.js'
 import { createLog, createLogIdentity, LogService } from './log-session.js'
 import { notaryPolicy } from './log-anchors.js'
@@ -24,8 +23,6 @@ import { connectLogService, createLogServiceHandler, type LogServiceApi } from '
 // of a replica that ran everything, before and after both reopen.
 
 const SLACK_MS = 2_500
-/** A fresh unsigned fact shaped as `fact` (its author, time, target and label), to hand-write a companion. */
-const companionOf = (fact: SignedFact): UnsignedFact => ({ v: 1, author: fact.author, authorTime: fact.authorTime, target: fact.target, label: fact.label, parts: [], nonce: globalThis.crypto.getRandomValues(new Uint8Array(12)) })
 const TRUST = { policy: { mode: 'trust' as const, trustedSigners: '*' as const, threshold: 1 } }
 const EXECUTE = { policy: { mode: 'execute' as const } }
 
@@ -477,18 +474,13 @@ describe('lazy against eager replicas', () => {
     expect(reader.session.computeStateRoot()).toBe(app.session.computeStateRoot())
     // A reader takes at most one well-formed preview per topic the fact writes, and ignores the rest
     const ref = `cas:sha256-${'b'.repeat(64)}`
-    const part = (tuple: unknown[]) => ({ kind: 'assertion', relation: 'preview', tuple })
-    expect(previewsOf({ parts: [
-      { kind: 'command', topic: 'windows', command: 'open', input: {} },
-      part(['v1', 'elsewhere', ref, 10, 'image/png']),
-      part(['v2', 'windows', ref, 10, 'image/png']),
-      part(['v1', 'windows', ref, PREVIEW_MAX_BYTES + 1, 'image/png']),
-      part(['v1', 'windows', ref, 10, 'image/png']),
-      part(['v1', 'windows', ref, 11, 'image/png']),
-    ] } as unknown as SignedFact)).toEqual([{ topic: 'windows', ref, bytes: 10, mediaType: 'image/png' }])
+    const note = (topic: string, bytes: number) => ({ relation: 'preview', value: { topic, ref, bytes, mediaType: 'image/png' } })
+    expect(previewsOf(written(owner, { logId: genesis.logId, domain: 'os', at: 1, commands: [{ topic: 'windows', command: 'open', input: {} }],
+      notes: [note('elsewhere', 10), { relation: 'other', value: note('windows', 10).value }, note('windows', PREVIEW_MAX_BYTES + 1), note('windows', 10), note('windows', 11)] }).said))
+      .toEqual([{ topic: 'windows', ref, bytes: 10, mediaType: 'image/png' }])
   }, 60_000)
 
-  it('a write for the fork family takes its preview in a log-targeted companion, signed in the same batch, that readers list under the write', async context => {
+  it('a write for the fork family carries its preview itself', async context => {
     const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
     const owner = createLogIdentity()
     const genesis = await createLog(host, { finality: notaryPolicy(host.info().anchorKeyHex, { slackMs: SLACK_MS, intervalMs: 0 }), creator: owner, creatorAccountId: 'owner', domains: [
@@ -508,29 +500,19 @@ describe('lazy against eager replicas', () => {
     const op = await pending
     expect((await op.materialized()).outcome).toBe('accepted')
     await app.sync()
-    // Both facts went out in one delivery
-    expect(pushes.mock.calls.filter(([, p]) => p.domain === 'os').map(([, p]) => p.items.length)).toEqual([2])
+    expect(pushes.mock.calls.filter(([, p]) => p.domain === 'os').map(([, p]) => p.items.length)).toEqual([1])
     pushes.mockRestore()
 
     const held = app.session.heldEntries('os')!
-    const write = held.find(f => f.parts.some(p => p.kind === 'command' && p.topic === 'windows'))!
-    const companion = held.find(f => f.parts.every(p => p.kind === 'assertion' && p.relation === 'preview'))!
-    // The write stays on its family, clean of assertions; the companion is the log's, bound to its intent id
-    expect(write.target.kind).toBe('family')
-    expect(write.parts.some(p => p.kind === 'assertion')).toBe(false)
-    expect(companion.target).toEqual({ kind: 'log', logId: app.session.logId })
-    expect(companion.authorTime).toBe(write.authorTime)
-    expect(companion.parts).toEqual([{ kind: 'assertion', relation: 'preview', tuple: ['v1-of', computeIntentId(write), 'windows', expect.stringMatching(/^cas:sha256-/u), 900, 'image/webp'] }])
-    // One signature covers both: a batch of two
-    expect(decodeFactBatchProof(write.signature)).toMatchObject({ count: 2 })
-    expect(decodeFactBatchProof(companion.signature)!.signature).toEqual(decodeFactBatchProof(write.signature)!.signature)
-    // A companion naming a write the author never wrote, or a topic the write does not command, shows nothing
-    const ref = previewsOfWrites(companion)[0]!.ref
-    const forged = await host.submitEntries(app.session.logId, { domain: 'os', items: [
-      { kind: 'assertion', relation: 'preview', tuple: ['v1-of', 'c'.repeat(64), 'other', ref, 900, 'image/webp'] },
-      { kind: 'assertion', relation: 'preview', tuple: ['v1-of', computeIntentId(write), 'third', ref, 900, 'image/webp'] },
-    ].map(part => (signFact({ ...companionOf(companion), parts: [part as FactPart] }, owner.signingSeed))) })
-    expect(forged.map(r => r.ok)).toEqual([true, true])
+    // It goes along in the entry with the write, a note beside what the write asks
+    expect(held.map(e => e.said.commands.length)).toEqual([2])
+    const write = held[0]!.said, { ref } = previewsOf(write)[0]!
+    expect(write.family).not.toBeNull()
+    expect(write.notes).toEqual([previewNote({ topic: 'windows', ref, bytes: 900, mediaType: 'image/webp' })])
+    // One for a topic that the write doesn't command shows nothing
+    const forged = written(owner, { logId: app.session.logId, domain: 'os', at: Date.now(), commands: [{ topic: 'third', command: 'open', input: { title: 'x' } }],
+      notes: [previewNote({ topic: 'other', ref, bytes: 900, mediaType: 'image/webp' })] })
+    expect(await host.submitEntries(app.session.logId, { domain: 'os', items: [forged] })).toMatchObject([{ ok: true }])
 
     const reader = await LogApplicationSession.open({ genesis, identity: createLogIdentity(), host, store: new MemoryBytesStore(), syncIntervalMs: 0, prefetch: false })
     context.onTestFinished(() => reader.close())
@@ -539,7 +521,7 @@ describe('lazy against eager replicas', () => {
     expect(reader.previews.list('other')).toEqual([])
     expect(reader.previews.list('third')).toEqual([])
     const listed = reader.previews.list('windows')
-    expect(listed).toEqual([{ topic: 'windows', ref, bytes: 900, mediaType: 'image/webp', domain: 'os', factId: write.said.id, authorHex: owner.id, authorTimeMs: write.authorTime }])
+    expect(listed).toEqual([{ topic: 'windows', ref, bytes: 900, mediaType: 'image/webp', domain: 'os', factId: write.id, authorHex: owner.id, authorTimeMs: write.head.at }])
     expect(reader.costs().since(before).nodes).toBe(0)
     expect(await reader.previews.read(listed[0]!)).toEqual(thumbnail)
     // Never state
@@ -695,11 +677,10 @@ describe('lazy against eager replicas', () => {
     const inspected = await op.inspect()
     expect(inspected.revisions).toEqual([{ factId: op.id, code: 'late' }])
     const held = app.session.heldEntries('os')!
-    const again = held.find(f => f.said.id !== op.id && f.parts.some(p => p.kind === 'command' && (p as { input: { title?: string } }).input.title === 'away'))!
-    expect(again.target.kind).toBe('family')
-    // Its own companion, naming the new write's intent id, with the same preview
-    const companions = held.filter(f => f.authorTime === again.authorTime && previewsOfWrites(f).some(p => p.intentId === computeIntentId(again)))
-    expect(companions.map(f => previewsOfWrites(f).map(({ topic, bytes, mediaType }) => ({ topic, bytes, mediaType })))).toEqual([[{ topic: 'windows', bytes: 700, mediaType: 'image/webp' }]])
+    const again = held.find(f => f.said.id !== op.id && f.said.commands.some(c => (c.input as { title?: string }).title === 'away'))!.said
+    expect(again.family).not.toBeNull()
+    // The same preview goes with it
+    expect(previewsOf(again).map(({ topic, bytes, mediaType }) => ({ topic, bytes, mediaType }))).toEqual([{ topic: 'windows', bytes: 700, mediaType: 'image/webp' }])
     expect(await app.query('windows', null)).toEqual([{ title: 'later' }, { title: 'away' }])
   }, 60_000)
 

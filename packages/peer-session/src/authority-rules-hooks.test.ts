@@ -145,7 +145,7 @@ describe('pinned authority hooks', () => {
   it('replicas folding the same facts reach the same registers and refusals, hooks included', () => {
     const { genesis, rules } = setup()
     const fact = (by: typeof owner, t: number, assertions: readonly AuthorityAssertion[]) =>
-      ({ fact: createAuthorityEntry({ logId: genesis.logId, author: by, authorTimeMs: t, assertions }), timeMs: t })
+      ({ entry: createAuthorityEntry({ logId: genesis.logId, author: by, authorTimeMs: t, assertions }).said, timeMs: t })
     const facts = [
       fact(owner, T0, admitAs(writer.publicKeyHex, 'writer')),
       fact(owner, T0 + 10, [{ relation: 'authority_rules', rules: STANDARD_AUTHORITY_RULES_REF, hooks: { authorize: denyHook, post: denyPost } }]),
@@ -161,7 +161,7 @@ describe('pinned authority hooks', () => {
     // Restored from its record, a replica runs the same hooks without fetching a body
     const restored = AuthorityRegisters.fromRecord(a.registers.toRecord())
     const late = fact(owner, T0 + 50, admitAs(createLogIdentity().publicKeyHex, 'reader', 'deny-2'))
-    expect(code(applyAuthorityEntry(rules, restored, evaluationOf(rules, restored), late.fact.said, late.timeMs))).toBe('AUTHORITY_HOOK_REFUSED')
+    expect(code(applyAuthorityEntry(rules, restored, evaluationOf(rules, restored), late.entry, late.timeMs))).toBe('AUTHORITY_HOOK_REFUSED')
   })
 })
 
@@ -183,7 +183,7 @@ describe('pinned authority hooks compile asynchronously before the fold', () => 
     const big = large(DENY)
     expect(big.wasm.byteLength).toBeGreaterThan(WASM_SYNC_COMPILE_LIMIT)
     const fact = (by: typeof owner, t: number, assertions: readonly AuthorityAssertion[]) =>
-      ({ fact: createAuthorityEntry({ logId: genesis.logId, author: by, authorTimeMs: t, assertions }), timeMs: t })
+      ({ entry: createAuthorityEntry({ logId: genesis.logId, author: by, authorTimeMs: t, assertions }).said, timeMs: t })
     const facts = [
       fact(owner, T0, admitAs(writer.publicKeyHex, 'writer')),
       fact(owner, T0 + 10, [{ relation: 'authority_rules', rules: STANDARD_AUTHORITY_RULES_REF, hooks: { authorize: big } }]),
@@ -194,7 +194,7 @@ describe('pinned authority hooks compile asynchronously before the fold', () => 
       clearPinnedWasmCache()
       clearAuthorityHooks()
       resetWasmCompileCounters()
-      if (prepare) await prepareAuthorityHooks({ facts: facts.map(f => f.fact) })
+      if (prepare) await prepareAuthorityHooks({ entries: facts.map(f => f.entry) })
       const replayed = replayAuthority(rules, facts)
       return { rejected: replayed.rejected, record: encodeKernelCbor(replayed.registers.toRecord()), counters: { ...wasmCompileCounters } }
     }
@@ -220,10 +220,10 @@ describe('pinned authority hooks compile asynchronously before the fold', () => 
     const forged = createAuthorityEntry({ logId: genesis.logId, author: owner, authorTimeMs: T0 + 5, assertions: [
       { relation: 'authority_rules', rules: STANDARD_AUTHORITY_RULES_REF, hooks: { authorize: { ref: big.ref, wasm: impostor.wasm } } },
     ] })
-    await prepareAuthorityHooks({ facts: [forged] })
+    await prepareAuthorityHooks({ entries: [forged.said] })
     expect(wasmCompileCounters.async).toBe(0)
     const fact = (t: number, assertions: readonly AuthorityAssertion[]) =>
-      ({ fact: createAuthorityEntry({ logId: genesis.logId, author: owner, authorTimeMs: t, assertions }), timeMs: t })
+      ({ entry: createAuthorityEntry({ logId: genesis.logId, author: owner, authorTimeMs: t, assertions }).said, timeMs: t })
     const replayed = replayAuthority(rules, [
       fact(T0, admitAs(writer.publicKeyHex, 'writer')),
       fact(T0 + 10, [{ relation: 'authority_rules', rules: STANDARD_AUTHORITY_RULES_REF, hooks: { authorize: big } }]),

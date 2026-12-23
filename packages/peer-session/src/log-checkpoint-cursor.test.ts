@@ -1,3 +1,4 @@
+import { decodeAnyEntry } from '@chronolog/kernel'
 import { give, given } from './entries.fixture.js'
 import { perfCounters, resetPerfCounters } from '@chronolog/canonical'
 import { SIGNATURE_RECEIPTS_TASK, type ComputeRunner, type DomainProgram, type SignatureCheck } from '@chronolog/kernel'
@@ -201,14 +202,13 @@ describe('checkpoint claims: the fold cursor moves past a cut only with its veri
     // floor, 5 the reader holds and these 10 new ones
     for (let i = 0; i < 10; i++) await app.write('counter', 'inc', { late: i })
     const offered = app.session.heldEntries('app')!
-    expect(offered.filter(f => (f.authorTime ?? 0) <= floor!).length).toBeGreaterThanOrEqual(40)
+    expect(offered.filter(f => (f.said.head.at ?? 0) <= floor!).length).toBeGreaterThanOrEqual(40)
     sent.length = 0
     const result = await give(reader.session, 'app', offered)
     expect(result.rejected).toBe(0)
     expect(result.added.length).toBe(10)
-    const prewarmed = sent.map(c => 'fact' in c ? c.fact : undefined)
-    expect(prewarmed.every(f => f !== undefined && (f.authorTime ?? 0) > floor!)).toBe(true)
-    expect(prewarmed.length).toBe(10)
+    // One signature each, and none for what lies behind the floor or is here already
+    expect(sent.length).toBe(10)
     expect((await reader.query<{ n: number }>('counter', null)).n).toBe(55)
     for (const s of [reader, app]) await s.close()
   }, 120_000)
@@ -243,19 +243,16 @@ describe('checkpoint claims: the fold cursor moves past a cut only with its veri
     const floor = reader.session.checkpointBaseOf('app')!.throughMs
     for (let i = 0; i < 10; i++) await app.write('counter', 'inc', { late: i })
     await app.sync()
-    const facts = await given(app.session, 'app', app.session.heldEntries('app')!.map(f => f.said.id))
-    expect(envelopes.length).toBe(55)
-    expect(envelopes.filter(e => e.authorTime !== null && e.authorTime <= floor).length).toBeGreaterThanOrEqual(40)
+    const { entries, keys } = await app.session.peerEntries('app', app.session.peerItems('app').map(i => i.id))
+    const at = entries.map(e => decodeAnyEntry(e.entry).head.at!)
+    expect(entries.length).toBe(55)
+    expect(at.filter(t => t <= floor).length).toBeGreaterThanOrEqual(40)
     sent.length = 0
-    const result = await give(reader.session, 'app', envelopes)
+    const result = await reader.session.ingestPeerEntries('app', entries.map(e => e.entry), { keys })
     expect(result.rejected).toBe(0)
     expect(result.added.length).toBe(10)
-    const prewarmed = sent.map(c => 'envelope' in c ? c.envelope : undefined)
-    expect(prewarmed.every(e => e !== undefined && e.authorTime !== null && e.authorTime > floor)).toBe(true)
-    // Every envelope after the floor (the 10 new and the 5 the reader holds: an envelope names
-    // no fact, so the loop opens them again), none of the 40 behind it
-    expect(prewarmed.length).toBe(envelopes.filter(e => e.authorTime !== null && e.authorTime > floor).length)
-    expect(prewarmed.length).toBe(15)
+    // The 10 new ones: what is held already is known by its bytes
+    expect(sent.length).toBe(10)
     expect((await reader.query<{ n: number }>('counter', null)).n).toBe(55)
     for (const s of [reader, app]) await s.close()
   }, 120_000)

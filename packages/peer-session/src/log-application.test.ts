@@ -1,4 +1,4 @@
-import { give } from './entries.fixture.js'
+import { give, said } from './entries.fixture.js'
 import * as effectIdentity from './log-effects.js'
 import { bytesToHex, sha256Sync, utf8 } from '@chronolog/canonical'
 import { seedStandardModules } from '@chronolog/materializer'
@@ -704,7 +704,7 @@ describe('background sync scheduling', () => {
       const module = `cas:sha256-${await app.cas.put(new TextEncoder().encode('export default { reduce(s) { return { ok: true, state: s + 1 } }, query(s) { return s } }'), [], 'public')}`
       expect((await app.session.bindTopic({ domain: 'public', topic: 'app', module, initialState: 0 })).ok).toBe(true)
       // The page closed after the write was stored, before its operation record was written
-      const stored = await app.session.authorCommand({ domain: 'public', topic: 'app', command: 'apply', input: {}, commandId: 'op-lost-1' })
+      const stored = await app.session.authorCommand({ domain: 'public', topic: 'app', command: 'apply', input: {}, request: { id: 'op-lost-1' } })
       expect(await app.operations.get('op-lost-1')).toBeNull()
       const retried = await app.submit({ operationId: 'op-lost-1', updates: [{ topic: 'app', input: {} }] })
       expect(retried.id).toBe(stored.factId)
@@ -2304,7 +2304,7 @@ describe('delegation from a Home log', () => {
     await home.publishDelegationView([...roster, ...devices.map(deviceHex => ({ deviceHex, role: 'reader' as const }))])
     const reads = vi.spyOn(host, 'readExportedView')
     const submit = vi.spyOn(host, 'submitAuthorityEntry')
-    const imports = () => submit.mock.calls.filter(([, fact]) => fact.parts.some(part => part.kind === 'assertion' && part.relation === 'import')).length
+    const imports = () => submit.mock.calls.filter(([, one]) => said(one.entry).says.some(s => s.relation === 'import')).length
     expect(await page.importView({ alias: 'home', sourceHost: host, sourceLogId: homeGenesis.logId, viewName: 'delegation' })).toMatchObject({ grants: 11_000 })
     expect(reads.mock.calls.length).toBeGreaterThan(1)
     expect(imports()).toBeGreaterThan(1)

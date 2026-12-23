@@ -24,10 +24,10 @@ function device() {
   const known = new Set<number>(), store = new Map<string, KeptEntry>(), state = { key: false, now: 0 }, told: string[] = []
   const start = () => {
     const logs = new EntryLogs({
-      logId: LOG, record: () => record,
-      keyOf: (_, by) => authors.find((a, i) => known.has(i) && bytesToHex(principalIdSync(a.key)) === bytesToHex(by))?.key ?? null,
+      logId: LOG, record: () => record, learn: () => undefined, again: () => undefined, held: () => undefined, unreadable: () => undefined, coming: () => Promise.resolve(), judge: () => Promise.resolve('take'), behind: () => false,
+      keyOf: by => authors.find((a, i) => known.has(i) && bytesToHex(principalIdSync(a.key)) === bytesToHex(by))?.key ?? null,
       seedOf: () => null, groupKey: () => Promise.resolve(state.key ? KEY : null), newestKey: () => null, isFuture: (_, at) => at > state.now,
-      keep: row => { store.set(row.factId, row) }, drop: row => { store.delete(row.factId) }, stored: () => Promise.resolve(), taken: () => undefined,
+      keep: row => { store.set(row.copy, row) }, drop: row => { store.delete(row.copy) }, stored: () => Promise.resolve(), taken: () => Promise.resolve(),
     })
     logs.on((_, entries) => { told.push(...entries.map(e => e.id)) })
     return logs
@@ -47,7 +47,7 @@ describe('entries as a device keeps them', () => {
     await fc.assert(fc.asyncProperty(fc.array(step, { maxLength: 25 }), async steps => {
       const d = device(), got = new Set<number>()
       let logs = d.start()
-      const row = (n: number): KeptEntry => ({ domain: DOMAIN, label: GROUP, factId: '', authorTime: 0, entry: entries[n]!.bytes })
+      const row = (n: number): KeptEntry => ({ domain: DOMAIN, label: GROUP, id: '', copy: '', at: 0, entry: entries[n]!.bytes })
       for (const s of steps) {
         if (s.kind === 'take') { for (const n of s.which) got.add(n); await logs.take(DOMAIN, s.which.map(row), s.from) }
         else if (s.kind === 'learn') { d.known.add(s.author); await logs.lookAgain() }

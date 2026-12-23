@@ -1,5 +1,5 @@
-import { said, written } from './entries.fixture.js'
-import { principalOf, type PrincipalId } from '@chronolog/canonical'
+import { said, written, sealed } from './entries.fixture.js'
+import { principalOf, type PrincipalId, KEY_SCHEME } from '@chronolog/canonical'
 import { createHash } from 'node:crypto'
 import { evaluateLogAuthority } from './log-entries.js'
 import { signCheckpointClaim, verifyCheckpointClaim } from './log-signatures.js'
@@ -25,7 +25,7 @@ import {
   canDecideDerivation,
   capable,
   createAuthorityEntry,
-  credentialPart,
+  credentialNote,
   delegatedGrants,
   deviceSubjectOf,
   evaluationOf,
@@ -42,6 +42,7 @@ import {
   inviteIdOf,
   signInviteRedeem,
   signJoinAttestation,
+  type AuthoredEntry,
 } from './datalog-authority.js'
 import { genesisSigners } from './authority-signers.js'
 import { MAX_RECOVERY_REQUESTS, RECOVERY_REQUEST_TTL_MS, delegationViewChanges, delegationViewEntries, delegationViewRoot, groupAdmits, MAX_JOIN_REQUESTS_PER_ACCOUNT, MAX_PROPOSALS_PER_ACCOUNT, parseQuorum, proposalEndorsements, proposalIdOf, quorumApproverAccounts, signHostRequest } from './datalog-authority.js'
@@ -52,12 +53,11 @@ import { programRef } from './program-bodies.js'
 import { domainRecordOf } from './domain-records.js'
 import { authorityRecordOf } from './log-session-genesis.js'
 import { registerRowChanges, registersFromRows } from './authority-index.js'
-import { encodeKernelCbor } from '@chronolog/kernel'
+import { encodeKernelCbor, type LogEntry } from '@chronolog/kernel'
 import {
   createPseudonym,
   createLogIdentity,
   deriveLogPrincipal,
-  encryptFactForGroup,
   generateEpochKey,
   groupEpoch,
   LogService,
@@ -116,13 +116,13 @@ function setup(overrides?: Partial<AuthorityGenesis>) {
     ...overrides,
   }
   let regs = AuthorityRegisters.initial(genesis)
-  const history: { fact: AuthoredEntry; timeMs: number }[] = []
+  const history: { entry: LogEntry; timeMs: number }[] = []
   const submit = (author: LogPrincipalIdentity, assertions: AuthorityAssertion[], timeMs = 1_000) => {
     const fact = createAuthorityEntry({ logId: LOG, author, authorTimeMs: timeMs, assertions })
     const res = applyAuthorityEntry(genesis, regs, evaluationOf(genesis, regs), fact.said, timeMs)
     if (res.ok) {
       regs = res.registers
-      history.push({ fact, timeMs })
+      history.push({ entry: fact.said, timeMs })
     }
     return res
   }
@@ -614,10 +614,9 @@ describe('a page that holds every account back', () => {
     const fresh = createLogIdentity()
     const attestation = { issuerHex: issuer.publicKeyHex, issuedAtMs: 1_000, expiresAtMs: 61_000,
       signatureHex: signJoinAttestation(issuer.signingSeed, { logId: LOG, deviceHex: fresh.publicKeyHex, accountId: 'acct:owner', issuedAtMs: 1_000, expiresAtMs: 61_000 }) }
-    const fact = signFact({ v: 1, author: fresh.publicKey, authorTime: 1_000, target: { kind: 'log', logId: LOG }, label: 'public',
-      parts: [{ kind: 'command', topic: 'book', command: 'sign', input: 1 }, credentialPart('acct:owner', attestation)], nonce: new Uint8Array(12) }, fresh.signingSeed)
-    const standing = (regs = s.regs()) => [guestStanding(genesis, regs, fact, 'book', 1_000)?.joins?.caps.includes('write') ?? false,
-      pageOpensTo(genesis, regs, fresh.publicKeyHex, 'acct:owner', 1_000), canDecideDerivation(genesis, regs, fresh.publicKeyHex, { fact, timeMs: 1_000 }),
+    const fact = written(fresh, { logId: LOG, domain: 'app', at: 1_000, commands: [{ topic: 'book', command: 'sign', input: 1 }], notes: [credentialNote('acct:owner', attestation)] })
+    const standing = (regs = s.regs()) => [guestStanding(genesis, regs, fact.said, 'book', 1_000)?.joins?.caps.includes('write') ?? false,
+      pageOpensTo(genesis, regs, fresh.publicKeyHex, 'acct:owner', 1_000), canDecideDerivation(genesis, regs, fresh.publicKeyHex, { entry: fact.said, timeMs: 1_000 }),
       canDecideDerivation(genesis, regs, fresh.publicKeyHex), opensWrites(regs)]
     expect(standing()).toEqual([false, false, false, false, false])
     // Not on a page that lets sign-ins in: there the same key writes as what its account holds
@@ -664,7 +663,7 @@ describe('authority facts on the service', () => {
     const entries = boot.deltaEntries['authority']!
     // The admission is placed at the time its author signed; no service receipt places it
     const last = entries.at(-1)!
-    expect(last.authorTime).toBe(admitted.authorityTimeMs)
+    expect(last.at).toBe(admitted.authorityTimeMs)
     expect(last).not.toHaveProperty('receipt')
     const { registers } = evaluateLogAuthority(genesis, entries.map(e => said(e.entry)))
     expect(registers.grants.get(grantKey(pidOf(writer), 'writer', PAGE))).toEqual({ subject: pidOf(writer), role: 'writer', target: PAGE })
@@ -690,56 +689,44 @@ describe('host intake of encrypted envelopes', () => {
     })
     await admitPrincipal(host, genesis.logId, { admitter: owner, principalHex: writer.id, role: 'writer' })
     const factBy = (author: LogPrincipalIdentity) =>
-      signFact(
-        {
-          v: 1,
-          author: author.publicKey,
-          // After the writer's admission: authority is read at the fact's author time
-          authorTime: Date.now() + 1,
-          target: { kind: 'log', logId: genesis.logId },
-          label: group,
-          parts: [{ kind: 'command', topic: 'notes', command: 'add', input: { text: 'x' } }],
-          nonce: globalThis.crypto.getRandomValues(new Uint8Array(16)),
-        },
-        author.signingSeed,
-      )
+      written(author, { logId: genesis.logId, domain: 'private', at: Date.now(), commands: [{ topic: 'notes', command: 'add', input: { text: 'x' } }] })
     return { host, owner, writer, group, genesis, groupKey, factBy, ownerPseudonym, writerPseudonym }
   }
 
-  it('rejects an envelope that claims someone else as its author', async () => {
-    const { host, writer, genesis, groupKey, factBy } = await privateLog()
+  it('rejects a sealed entry that claims someone else as its author', async () => {
+    const { host, writer, group, genesis, groupKey, factBy } = await privateLog()
     const intruder = createLogIdentity()
-    const own = await encryptFactForGroup({ fact: factBy(intruder), authorSigningSeed: intruder.signingSeed, groupKey, epoch: 1 })
+    const seal = { group, epoch: 1, key: groupKey }, own = await sealed(factBy(intruder), intruder, seal)
     // Signed honestly as itself: a non-member may not write
-    const asSelf = await host.submitEntry(genesis.logId, { domain: 'private', encryptedEnvelope: own })
+    const asSelf = await host.submitEntry(genesis.logId, { domain: 'private', ...own })
     expect(asSelf.ok).toBe(false)
-    // Relabelled as the writer: the outer signature no longer matches
+    // In the writer's name: the signature isn't the writer's
     const spoofed = await host.submitEntry(genesis.logId, {
       domain: 'private',
-      encryptedEnvelope: { ...own, author: writer.publicKey },
+      ...await sealed(factBy(writer), intruder, seal),
     })
     expect(spoofed.ok).toBe(false)
     if (!spoofed.ok) expect(spoofed.code).toBe('INVALID_SIGNATURE')
 
-    const honest = await encryptFactForGroup({ fact: factBy(writer), authorSigningSeed: writer.signingSeed, groupKey, epoch: 1 })
-    expect((await host.submitEntry(genesis.logId, { domain: 'private', encryptedEnvelope: honest })).ok).toBe(true)
+    const honest = await sealed(factBy(writer), writer, seal)
+    expect((await host.submitEntry(genesis.logId, { domain: 'private', ...honest })).ok).toBe(true)
   })
 
-  it('accepts hidden-author envelopes only from pseudonyms the log lists for the epoch', async () => {
+  it('accepts hidden authors only under pseudonyms the log lists for the epoch', async () => {
     const { host, owner, writer, group, genesis, groupKey, factBy, writerPseudonym } = await privateLog()
     const hiddenAs = (seed: Uint8Array) =>
-      encryptFactForGroup({ fact: factBy(writer), groupKey, epoch: 1, sealMetadata: true, pseudonymSeed: seed })
-    expect((await host.submitEntry(genesis.logId, { domain: 'private', encryptedEnvelope: await hiddenAs(writerPseudonym.seed) })).ok).toBe(true)
+      sealed(factBy(writer), writer, { group, epoch: 1, key: groupKey, hidden: seed })
+    expect((await host.submitEntry(genesis.logId, { domain: 'private', ...await hiddenAs(writerPseudonym.seed) })).ok).toBe(true)
     // A pseudonym the log never listed is refused, whoever holds the epoch key
     const stranger = createPseudonym()
-    const unlisted = await host.submitEntry(genesis.logId, { domain: 'private', encryptedEnvelope: await hiddenAs(stranger.seed) })
+    const unlisted = await host.submitEntry(genesis.logId, { domain: 'private', ...await hiddenAs(stranger.seed) })
     expect(unlisted.ok).toBe(false)
     if (!unlisted.ok) expect(unlisted.code).toBe('INVALID_SIGNATURE')
-    // Claiming a listed pseudonym without its seed fails the tag
+    // Claiming a listed pseudonym without its seed holds no signature
     const own = await hiddenAs(stranger.seed)
     const claimed = await host.submitEntry(genesis.logId, {
       domain: 'private',
-      encryptedEnvelope: { ...own, mailboxKey: writerPseudonym.publicKey },
+      entry: own.entry, keys: [[KEY_SCHEME, writerPseudonym.publicKey]],
     })
     expect(claimed.ok).toBe(false)
     // Members added mid-epoch get pseudonyms listed by a courier of the group (a writer is none)
@@ -747,17 +734,17 @@ describe('host intake of encrypted envelopes', () => {
       addGroupPseudonyms(host, genesis.logId, { admitter: writer, group, epoch: 1, pseudonyms: [stranger.publicKey] }),
     ).rejects.toThrow(/AUTHORITY_UNAUTHORIZED/u)
     await addGroupPseudonyms(host, genesis.logId, { admitter: owner, group, epoch: 1, pseudonyms: [stranger.publicKey] })
-    expect((await host.submitEntry(genesis.logId, { domain: 'private', encryptedEnvelope: await hiddenAs(stranger.seed) })).ok).toBe(true)
+    expect((await host.submitEntry(genesis.logId, { domain: 'private', ...await hiddenAs(stranger.seed) })).ok).toBe(true)
   })
 
   it('rate-limits each hidden sender as its pseudonym, at the per-member limit', async () => {
-    const { host, writer, genesis, groupKey, factBy, ownerPseudonym, writerPseudonym } = await privateLog({
+    const { host, writer, group, genesis, groupKey, factBy, ownerPseudonym, writerPseudonym } = await privateLog({
       ingressRateLimit: { maxPerWindow: 2, windowMs: 3_600_000 },
     })
     const hiddenAs = async (seed: Uint8Array) =>
       host.submitEntry(genesis.logId, {
         domain: 'private',
-        encryptedEnvelope: await encryptFactForGroup({ fact: factBy(writer), groupKey, epoch: 1, sealMetadata: true, pseudonymSeed: seed }),
+        ...await sealed(factBy(writer), writer, { group, epoch: 1, key: groupKey, hidden: seed }),
       })
     expect((await hiddenAs(writerPseudonym.seed)).ok).toBe(true)
     expect((await hiddenAs(writerPseudonym.seed)).ok).toBe(true)
@@ -780,18 +767,7 @@ describe('host intake of encrypted envelopes', () => {
     const post = () =>
       host.submitEntry(genesis.logId, {
         domain: 'pub',
-        publicFact: signFact(
-          {
-            v: 1,
-            author: owner.publicKey,
-            authorTime: clock.ms,
-            target: { kind: 'log', logId: genesis.logId },
-            label: 'public',
-            parts: [{ kind: 'command', topic: 'notes', command: 'add', input: { text: 'x' } }],
-            nonce: globalThis.crypto.getRandomValues(new Uint8Array(16)),
-          },
-          owner.signingSeed,
-        ),
+        ...written(owner, { logId: genesis.logId, domain: 'pub', at: clock.ms, commands: [{ topic: 'notes', command: 'add', input: { text: 'x' } }] }),
       })
     expect((await post()).ok).toBe(true)
     expect((await post()).ok).toBe(true)
@@ -805,21 +781,10 @@ describe('host intake of encrypted envelopes', () => {
     ).rejects.toThrow(/INGRESS_WINDOW_INVALID/u)
   })
 
-  it('refuses a fact whose label is not its domain label', async () => {
+  it('refuses an entry in clear for a private domain', async () => {
     const { host, writer, genesis } = await privateLog()
-    const publicFact = signFact(
-      {
-        v: 1,
-        author: writer.publicKey,
-        authorTime: 5,
-        target: { kind: 'log', logId: genesis.logId },
-        label: 'public',
-        parts: [{ kind: 'command', topic: 'notes', command: 'add', input: {} }],
-      },
-      writer.signingSeed,
-    )
-    const res = await host.submitEntry(genesis.logId, { domain: 'private', ...publicFact })
-    expect(res.ok).toBe(false)
+    const entry = written(writer, { logId: genesis.logId, domain: 'private', at: 5, commands: [{ topic: 'notes', command: 'add', input: {} }] })
+    expect(await host.submitEntry(genesis.logId, { domain: 'private', ...entry })).toMatchObject({ ok: false, code: 'INVALID_SIGNATURE' })
   })
 })
 
@@ -1468,11 +1433,7 @@ describe('quorum governance', () => {
     ]) expect(parseQuorum(bad), JSON.stringify(bad)).toBe(null)
     // A fact carrying one anyway does not decode
     const { quorum: writtenQuorum } = writeStatement({ relation: 'quorum', quorum: QUORUM })[1] as { readonly quorum: unknown }
-    const raw = signFact({
-      v: 1, author: s.owner.publicKey, authorTime: 1_000, target: { kind: 'log', logId: LOG }, label: 'public',
-      parts: [{ kind: 'assertion', relation: 'quorum', tuple: [{ quorum: { ...writtenQuorum as object, threshold: 0 } }] }],
-      nonce: new Uint8Array(16),
-    }, s.owner.signingSeed)
+    const raw = written(s.owner, { logId: LOG, domain: 'authority', at: 1_000, says: [{ relation: 'quorum', value: { quorum: { ...writtenQuorum as object, threshold: 0 } } }] })
     expect(applyAuthorityEntry(s.genesis, s.regs(), evaluationOf(s.genesis, s.regs()), raw.said, 1_000)).toMatchObject({ ok: false, code: 'AUTHORITY_MALFORMED' })
     // Fresh writers an admitter lets in, and open joins, are no votes
     expect(s.submit(s.owner, [{ relation: 'quorum', quorum: QUORUM }]).ok).toBe(true)
@@ -1738,7 +1699,7 @@ describe('delegation: grants a source log (a Home) lists', () => {
     const facts = [
       { relation: 'import' as const, alias: 'home', sourceLogId: h.genesis.logId, viewName: cut.viewName, sourceGenesis: h.genesis as unknown as SourceGenesis, cut: cut.cut, grants: changesOf(null, grants) },
       delegate({ map: SAME, max: 'admin', maxStalenessMs: 60_000 }),
-    ].map((assertion, i) => createAuthorityEntry({ logId: genesis.logId, author: owner, authorTimeMs: 2_000 + i, assertions: [assertion] }))
+    ].map((assertion, i) => createAuthorityEntry({ logId: genesis.logId, author: owner, authorTimeMs: 2_000 + i, assertions: [assertion] }).said)
     const times: readonly (readonly [number, boolean, boolean])[] = [[3_000, true, true], [5_000, true, true], [5_001, false, true], [stale, false, true], [stale + 1, false, false]]
     for (const asked of [times, [...times].reverse()]) {
       const view = new LogAuthorityView(genesis)
@@ -1886,11 +1847,7 @@ describe('keyrings', () => {
     expect(s.submit(s.owner, admitAs(keyring.id, 'reader', 'keyring:recovery'))).toMatchObject({ ok: false, code: 'AUTHORITY_KEYRING_ACCOUNT' })
     expect(s.regs().devices.has(keyring.id)).toBe(false)
     // A fact naming the relation that once moved such keyrings does not decode
-    const raw = signFact({
-      v: 1, author: s.owner.publicKey, authorTime: 1_000, target: { kind: 'log', logId: LOG }, label: 'public',
-      parts: [{ kind: 'assertion', relation: 'keyring_migrate', tuple: [{ keyring: 'recovery' }] }],
-      nonce: new Uint8Array(16),
-    }, s.owner.signingSeed)
+    const raw = written(s.owner, { logId: LOG, domain: 'authority', at: 1_000, says: [{ relation: 'keyring_migrate', value: { keyring: 'recovery' } }] })
     expect(applyAuthorityEntry(s.genesis, s.regs(), evaluationOf(s.genesis, s.regs()), raw.said, 1_000)).toMatchObject({ ok: false, code: 'AUTHORITY_MALFORMED' })
     // The scoped form is admitted
     expect(s.submit(s.owner, admitKeyringAs(keyring.id, 'reader', 'recovery')).ok).toBe(true)
@@ -1898,25 +1855,21 @@ describe('keyrings', () => {
 
   it('writes admit in one form, and reads no other', () => {
     const s = setup()
-    // admitAs's own parts, with the admit's tuple replaced
-    const admitOf = (tuple: unknown[], time: number) => {
-      const { signature: _signature, ...fact } = createAuthorityEntry({ logId: LOG, author: s.owner, authorTimeMs: time, assertions: admitAs(keyring.publicKeyHex, 'reader') })
-      return signFact({ ...fact, parts: fact.parts.map(p => (p.kind === 'assertion' && p.relation === 'admit' ? { ...p, tuple } : p)) }, s.owner.signingSeed)
-    }
-    const apply = (tuple: unknown[], time: number) => applyAuthorityEntry(s.genesis, s.regs(), evaluationOf(s.genesis, s.regs()), admitOf(tuple, time).said, time)
+    const apply = (value: unknown, time: number) =>
+      applyAuthorityEntry(s.genesis, s.regs(), evaluationOf(s.genesis, s.regs()), written(s.owner, { logId: LOG, domain: 'authority', at: time, says: [{ relation: 'admit', value }] }).said, time)
     const [plain] = admitAs(keyring.publicKeyHex, 'reader')
     const [scoped] = admitKeyringAs(keyring.publicKeyHex, 'reader', 'recovery')
-    const partOf = (x: AuthorityAssertion) => createAuthorityEntry({ logId: LOG, author: s.owner, authorTimeMs: 1_000, assertions: [x] }).parts[0]
+    const partOf = (x: AuthorityAssertion) => createAuthorityEntry({ logId: LOG, author: s.owner, authorTimeMs: 1_000, assertions: [x] }).said.says[0]
     // The id in bytes, and what is not there is left out
     const key = Buffer.from(keyring.id, 'hex'), whole = Buffer.from(keyring.publicKeyHex, 'hex')
-    expect(partOf(plain!)).toEqual({ kind: 'assertion', relation: 'admit', tuple: [{ key: new Uint8Array(key) }] })
-    expect(partOf(scoped!)).toEqual({ kind: 'assertion', relation: 'admit', tuple: [{ key: new Uint8Array(key), keyring: 'recovery' }] })
-    // A whole key, the id as text, a field of null, one nobody knows, both an account and a scope, a bad scope, two maps, a list
-    for (const tuple of [[{ key: whole }], [{ key: keyring.id }], [{ key, account: null }], [{ key, more: 1 }], [{ key, account: 'acct:a', keyring: 'recovery' }], [{ key, keyring: 'Bad Scope' }], [{ key }, {}], [], [key, null, null], [{}]]) {
-      expect([tuple, apply(tuple, 1_000)]).toMatchObject([tuple, { ok: false, code: 'AUTHORITY_MALFORMED' }])
+    expect(partOf(plain!)).toEqual({ relation: 'admit', value: { key: new Uint8Array(key) } })
+    expect(partOf(scoped!)).toEqual({ relation: 'admit', value: { key: new Uint8Array(key), keyring: 'recovery' } })
+    // A whole key, the id as text, a field of null, one nobody knows, both an account and a scope, a bad scope, a list, nothing
+    for (const value of [{ key: whole }, { key: keyring.id }, { key, account: null }, { key, more: 1 }, { key, account: 'acct:a', keyring: 'recovery' }, { key, keyring: 'Bad Scope' }, [{ key }], [], [key, null, null], {}, null]) {
+      expect([value, apply(value, 1_000)]).toMatchObject([value, { ok: false, code: 'AUTHORITY_MALFORMED' }])
     }
     expect(s.regs().devices.has(keyring.id)).toBe(false)
-    expect(apply([{ key }], 1_000).ok).toBe(true)
+    expect(apply({ key }, 1_000).ok).toBe(true)
   })
 
   it('commits every register, empty or not: one record shape and one row set per state', () => {
@@ -2205,7 +2158,7 @@ describe('the decide capability', () => {
     // An open page: @anyone's writer grant decides for any key, whose first write joins as a writer
     expect(s.submit(s.owner, [grant(ANYONE, 'writer')]).ok).toBe(true)
     expect(decides(anon)).toBe(true)
-    expect(guestStanding(s.genesis, s.regs(), { author: anon.publicKey, parts: [], target: { kind: 'log', logId: LOG } }, 'notes', 1_000)).toEqual({ account: null, joins: { caps: ['decide', 'read', 'write'] } })
+    expect(guestStanding(s.genesis, s.regs(), written(anon, { logId: LOG, domain: 'notes', at: 1_000 }).said, 'notes', 1_000)).toEqual({ account: null, joins: { caps: ['decide', 'read', 'write'] } })
     expect(s.submit(s.owner, [revokeGrant(ANYONE, 'writer')]).ok).toBe(true)
     expect(decides(anon)).toBe(false)
 
@@ -2213,25 +2166,19 @@ describe('the decide capability', () => {
     const bot = createLogIdentity()
     const nowMs = 1_700_000_000_000
     const botBody = { logId: s.genesis.logId, deviceHex: bot.publicKeyHex, accountId: 'acct:bot', issuedAtMs: nowMs - 1_000, expiresAtMs: nowMs + 60_000 }
-    const botFact = {
-      author: bot.publicKey,
-      target: { kind: 'log' as const, logId: s.genesis.logId },
-      parts: [credentialPart(botBody.accountId, {
-        issuerHex: s.issuer.publicKeyHex,
-        issuedAtMs: botBody.issuedAtMs,
-        expiresAtMs: botBody.expiresAtMs,
-        signatureHex: signJoinAttestation(s.issuer.signingSeed, botBody),
-      })],
-    }
+    const botNotes = [credentialNote(botBody.accountId, {
+      issuerHex: s.issuer.publicKeyHex, issuedAtMs: botBody.issuedAtMs, expiresAtMs: botBody.expiresAtMs, signatureHex: signJoinAttestation(s.issuer.signingSeed, botBody),
+    })]
+    const by = (who: LogPrincipalIdentity, logId = s.genesis.logId) => written(who, { logId, domain: 'notes', at: nowMs, notes: botNotes }).said
     expect(s.submit(s.owner, [grant(account('acct:bot'), 'decider')]).ok).toBe(true)
-    expect(decides(bot, { fact: botFact, timeMs: nowMs })).toBe(true)
-    expect(decides(bot, { fact: botFact, timeMs: botBody.expiresAtMs + 1 })).toBe(false)
-    expect(decides(bot, { fact: { ...botFact, author: anon.publicKey }, timeMs: nowMs })).toBe(false)
-    expect(decides(bot, { fact: { ...botFact, target: { kind: 'log', logId: 'e'.repeat(64) } }, timeMs: nowMs })).toBe(false)
+    expect(decides(bot, { entry: by(bot), timeMs: nowMs })).toBe(true)
+    expect(decides(bot, { entry: by(bot), timeMs: botBody.expiresAtMs + 1 })).toBe(false)
+    expect(decides(bot, { entry: by(anon), timeMs: nowMs })).toBe(false)
+    expect(decides(bot, { entry: by(bot, 'e'.repeat(64)), timeMs: nowMs })).toBe(false)
     expect(decides(bot)).toBe(false)
     // Banning the account overrides its grant
     expect(s.submit(s.owner, [{ relation: 'ban', subject: 'acct:acct:bot', banned: true }]).ok).toBe(true)
-    expect(decides(bot, { fact: botFact, timeMs: nowMs })).toBe(false)
+    expect(decides(bot, { entry: by(bot), timeMs: nowMs })).toBe(false)
   })
 
   // A ban names a key the page may never have admitted: its subject still resolves, so a banned
@@ -2239,7 +2186,7 @@ describe('the decide capability', () => {
   it('bans a key that never joined: a banned guest writes nothing', () => {
     const s = setup({ grants: OPEN })
     const guest = createLogIdentity()
-    const fact = { author: guest.publicKey, parts: [], target: { kind: 'log' as const, logId: LOG } }
+    const fact = written(guest, { logId: LOG, domain: 'notes', at: 1_000 }).said
     expect(guestStanding(s.genesis, s.regs(), fact, 'notes', 1_000)).toEqual({ account: null, joins: { caps: ['decide', 'read', 'write'] } })
     expect(s.submit(s.owner, [{ relation: 'ban', subject: `pid:${guest.id}`, banned: true }]).ok).toBe(true)
     expect(guestStanding(s.genesis, s.regs(), fact, 'notes', 1_000)).toBeUndefined()
@@ -2441,16 +2388,16 @@ describe('evaluation work', () => {
       maxAttestationSkewMs: 300_000,
     }
     const members = Array.from({ length: 40 }, () => createLogIdentity())
-    const facts: { readonly fact: AuthoredEntry; readonly timeMs: number }[] = []
+    const facts: { readonly entry: LogEntry; readonly timeMs: number }[] = []
     let t = 1_000
     for (let i = 0; i < members.length; i++) {
       const m = members[i]!
       facts.push({
         timeMs: ++t,
-        fact: createAuthorityEntry({
+        entry: createAuthorityEntry({
           logId, author: owner, authorTimeMs: t,
           assertions: admitAs(m.publicKeyHex, i % 2 === 0 ? 'writer' : 'reader'),
-        }),
+        }).said,
       })
     }
     // Non-Datalog facts (`display_name`) must cost 0 Datalog evaluations
@@ -2458,29 +2405,29 @@ describe('evaluation work', () => {
     for (let i = 0; i < 15; i++) {
       facts.push({
         timeMs: ++t,
-        fact: createAuthorityEntry({
+        entry: createAuthorityEntry({
           logId, author: members[i]!, authorTimeMs: t,
           assertions: [{ relation: 'display_name', displayName: `Peer ${i}` }],
-        }),
+        }).said,
       })
     }
     // Revoke a grant + add group membership + attempt a rejected self-revoke of creator's owner grant (ungovernable)
     facts.push({
       timeMs: ++t,
-      fact: createAuthorityEntry({
+      entry: createAuthorityEntry({
         logId, author: owner, authorTimeMs: t,
         assertions: [
           { relation: 'revoke_grant', subject: deviceSubjectOf(members[0]!.publicKeyHex), role: 'writer', target: PAGE },
           { relation: 'group_member', group: 'grp:core', member: deviceSubjectOf(members[1]!.publicKeyHex) },
         ],
-      }),
+      }).said,
     })
     facts.push({
       timeMs: ++t,
-      fact: createAuthorityEntry({
+      entry: createAuthorityEntry({
         logId, author: owner, authorTimeMs: t,
         assertions: [{ relation: 'revoke_grant', subject: 'acct:owner', role: 'owner', target: PAGE }],
-      }),
+      }).said,
     })
 
     // Fold via replayAuthority (incremental AuthorityFoldSession)
@@ -2493,8 +2440,8 @@ describe('evaluation work', () => {
     let oracleRegs = AuthorityRegisters.initial(genesis)
     let oracleEval = evaluationOf(genesis, oracleRegs)
     let oracleRejected = 0
-    for (const { fact, timeMs } of facts) {
-      const res = applyAuthorityEntry(genesis, oracleRegs, oracleEval, fact.said, timeMs)
+    for (const { entry, timeMs } of facts) {
+      const res = applyAuthorityEntry(genesis, oracleRegs, oracleEval, entry, timeMs)
       if (!res.ok) { oracleRejected++; continue }
       oracleRegs = res.registers
       oracleEval = res.evaluation

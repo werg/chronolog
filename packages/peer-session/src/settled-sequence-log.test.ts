@@ -85,7 +85,7 @@ async function sequencedLog(extra: { domain?: Partial<DomainOptions>; policy?: P
   const clock = { t: 1_000_000 }
   const owner = createLogIdentity(), writer = createLogIdentity(), sequencer = createLogIdentity()
   const domain: DomainOptions = { domain: 'notes', isDefaultDomain: true, topics: ['list'], finality: sequencerPolicy(orderingKeyOf(sequencer).publicKeyHex, TIMING), ...extra.domain }
-  const { genesis, facts } = buildLogGenesis({
+  const { genesis, entries: facts } = buildLogGenesis({
     creator: owner, creatorAccountId: 'owner', createdAtMs: clock.t, finality: POLICY, domains: [domain], signers: withPasskey(owner),
     initialAuthority: [...admitAs(writer.publicKeyHex, 'writer'), ...admitAs(sequencer.publicKeyHex, 'reader')],
   })
@@ -451,7 +451,7 @@ describe('a certificate over changes of the certifying key', () => {
 describe('a domain whose batches name the application’s state', () => {
   const withState = async (timing: Partial<SequencePolicy> = {}) => {
     const clock = { t: 1_000_000 }, owner = createLogIdentity(), sequencer = createLogIdentity(), store = new MemoryBytesStore()
-    const { genesis, facts } = buildLogGenesis({
+    const { genesis, entries: facts } = buildLogGenesis({
       creator: owner, creatorAccountId: 'owner', createdAtMs: clock.t, finality: POLICY,
       domains: [{ domain: 'notes', isDefaultDomain: true, topics: ['list'], finality: sequencerPolicy(orderingKeyOf(sequencer).publicKeyHex, { ...TIMING, ...timing, stateBefore: FORMAT }) }],
       initialAuthority: [...admitAs(sequencer.publicKeyHex, 'reader')],
@@ -668,7 +668,7 @@ describe('a domain that changes lanes', () => {
   it('goes from authored order to a sequencer and back, each stretch in its own order', async () => {
     const clock = { t: 1_000_000 }
     const owner = createLogIdentity(), writer = createLogIdentity(), sequencer = createLogIdentity()
-    const { genesis, facts } = buildLogGenesis({
+    const { genesis, entries: facts } = buildLogGenesis({
       creator: owner, creatorAccountId: 'owner', createdAtMs: clock.t, finality: POLICY, domains: [{ domain: 'notes', isDefaultDomain: true, topics: ['list'] }], signers: withPasskey(owner),
       initialAuthority: [...admitAs(writer.publicKeyHex, 'writer'), ...admitAs(sequencer.publicKeyHex, 'reader')],
     })

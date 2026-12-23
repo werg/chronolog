@@ -52,9 +52,9 @@ async function staleWrite(a: LogApplicationSession, b: LogApplicationSession, in
   await a.sync()
   const lastOpId = a.topicLastOpId('notes')
   a.setOnline(false)
-  const fresh = await b.submit({ updates: [{ topic: 'notes', input: `${input}-b` }], assumes: [{ topic: 'notes', lastOpId }] })
+  const fresh = await b.submit({ updates: [{ topic: 'notes', input: `${input}-b` }], expects: [{ topic: 'notes', entry: lastOpId }] })
   expect(await fresh.finalized()).toMatchObject({ outcome: 'accepted' })
-  const stale = await a.submit({ updates: [{ topic: 'notes', input }], assumes: [{ topic: 'notes', lastOpId }], ...options })
+  const stale = await a.submit({ updates: [{ topic: 'notes', input }], expects: [{ topic: 'notes', entry: lastOpId }], ...options })
   // Locally it holds: the owner did not see the writer's write yet
   expect(await stale.materialized()).toMatchObject({ outcome: 'accepted' })
   // Followed as accepted: what refuses it later is the change that brings the writer's write
@@ -194,7 +194,7 @@ describe('a write accepted here and refused later is never lost unseen', () => {
     expect(inspected.revisions).toEqual([{ factId: stale.id, code: 'ASSUMPTION_FAILED:notes' }])
     expect(inspected.opId).not.toBe(stale.id)
     // The same request: signed under the same command id, so programs see one operation
-    expect(a.session.knownFact('notes', inspected.opId)?.commandId).toBe('input.three')
+    expect(a.session.knownFact('notes', inspected.opId)?.request!.id).toBe('input.three')
     expect(await op.finalized()).toMatchObject({ outcome: 'accepted' })
     await a.sync()
     await tab.sync()
@@ -215,7 +215,7 @@ describe('a write accepted here and refused later is never lost unseen', () => {
     expect(await again.query('notes', null)).toEqual(['three-b', 'three'])
     expect(await again.refusals()).toEqual([])
     // Refused at once in the fold, a rebaseable write is not signed again (the app saw the refusal): it is reported
-    const now = await again.submit({ updates: [{ topic: 'notes', input: 'five' }], assumes: [{ topic: 'notes', lastOpId: stale.id }], operationId: 'input.five', onLateRefusal: 'rebase' })
+    const now = await again.submit({ updates: [{ topic: 'notes', input: 'five' }], expects: [{ topic: 'notes', entry: stale.id }], operationId: 'input.five', onLateRefusal: 'rebase' })
     expect(await now.materialized()).toMatchObject({ outcome: 'rejected', rejectionCode: 'ASSUMPTION_FAILED:notes' })
     await again.recheckOwnWrites()
     expect((await again.refusals()).map(r => [r.operationId, r.late, r.rebased])).toEqual([['input.five', false, []]])
@@ -229,7 +229,7 @@ describe('a write accepted here and refused later is never lost unseen', () => {
     const { a, b, open, store } = await notesLog()
     const seen: LogRefusal[] = []
     a.onRefusal(r => seen.push(r))
-    const ok = await a.submit({ updates: [{ topic: 'notes', input: 'one' }], assumes: [{ topic: 'notes', lastOpId: null }], operationId: 'note.one' })
+    const ok = await a.submit({ updates: [{ topic: 'notes', input: 'one' }], expects: [{ topic: 'notes', entry: null }], operationId: 'note.one' })
     const plain = await a.submit({ updates: [{ topic: 'notes', input: 'two' }] })
     expect(await ok.finalized()).toMatchObject({ outcome: 'accepted' })
     expect(await plain.finalized()).toMatchObject({ outcome: 'accepted' })
@@ -266,7 +266,7 @@ describe('a write accepted here and refused later is never lost unseen', () => {
       return own
     }
     const record: OwnWriteRecord = {
-      operationId: 'input.one', domain: 'notes', parts: 1, updates: '[]', assumes: ['notes'], onLateRefusal: 'rebase',
+      operationId: 'input.one', domain: 'notes', parts: 1, updates: '[]', expects: ['notes'], onLateRefusal: 'rebase',
       rebaseOn: ['ASSUMPTION_FAILED'], first: 'accepted', attempts: ['f1'], authorTimeMs: 1,
     }
     const one = tab('one')

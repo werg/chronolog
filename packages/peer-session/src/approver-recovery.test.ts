@@ -237,7 +237,7 @@ describe('taking a recovery code back', () => {
     for (const app of [p.a, p.c, thief]) {
       await app.sync()
       const view = app.session.authority!
-      expect(view.atTime(held.authorTime!).registers.returned.get(thief.id)?.keyringHex).toBe(p.adaCode.id)
+      expect(view.atTime(held.said.head.at!).registers.returned.get(thief.id)?.keyringHex).toBe(p.adaCode.id)
       expect(app.members().map(m => m.principalHex)).not.toContain(thief.id)
     }
     expect(p.approves(p.a, thief.id)).toBe(false)

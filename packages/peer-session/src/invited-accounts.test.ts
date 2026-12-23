@@ -1,13 +1,32 @@
 import { capsOf, PAGE, SIGNED_IN, STANDARD_AUTHORITY_RULES_REF, STANDARD_ROLES, STANDARD_ROLES_REF, type RoleDefinition } from '@chronolog/authority'
-import { encodeKernelCbor } from '@chronolog/kernel'
+import { encodeKernelCbor, type LogEntry } from '@chronolog/kernel'
 import { describe, expect, it } from 'vitest'
 import {
-  admitAs, applyAuthorityEntry, type AuthorityAssertion, type AuthorityGenesis, AuthorityRegisters, authorityStateOf, createAuthorityEntry,
-  credentialPart, deviceSubjectOf, evaluationOf, type GenesisGrant, guestStanding, inviteAccountDigest, inviteIdOf, isMember, type JoinAttestation, pageOpensTo,
-  replayAuthority, signInviteRedeem, signJoinAttestation,
+  admitAs,
+  applyAuthorityEntry,
+  type AuthorityAssertion,
+  type AuthorityGenesis,
+  AuthorityRegisters,
+  authorityStateOf,
+  createAuthorityEntry,
+  deviceSubjectOf,
+  evaluationOf,
+  type GenesisGrant,
+  guestStanding,
+  inviteAccountDigest,
+  inviteIdOf,
+  isMember,
+  type JoinAttestation,
+  pageOpensTo,
+  replayAuthority,
+  signInviteRedeem,
+  signJoinAttestation,
+  type AuthoredEntry,
+  credentialNote,
 } from './datalog-authority.js'
 import { genesisSigners } from './authority-signers.js'
 import { createLogIdentity, type LogPrincipalIdentity } from './log-session.js'
+import { written } from './entries.fixture.js'
 
 const LOG = 'c'.repeat(64)
 const EVERYBODY_WRITES: GenesisGrant[] = [{ subject: SIGNED_IN, role: 'writer', target: PAGE }]
@@ -23,14 +42,14 @@ function page(grants: GenesisGrant[] = EVERYBODY_WRITES) {
     trustedIssuers: [issuer.publicKeyHex], maxAttestationSkewMs: 300_000,
   }
   let regs = AuthorityRegisters.initial(genesis), now = 1_000
-  const history: { fact: AuthoredEntry; timeMs: number }[] = []
+  const history: { entry: LogEntry; timeMs: number }[] = []
   const submit = (author: LogPrincipalIdentity, assertions: AuthorityAssertion[]): string => {
     now += 1
     const fact = createAuthorityEntry({ logId: LOG, author, authorTimeMs: now, assertions })
     const res = applyAuthorityEntry(genesis, regs, evaluationOf(genesis, regs), fact.said, now)
     if (!res.ok) return res.code
     regs = res.registers
-    history.push({ fact, timeMs: now })
+    history.push({ entry: fact.said, timeMs: now })
     return 'ok'
   }
   const attest = (device: LogPrincipalIdentity, accountId: string, inviteId?: string): JoinAttestation => {
@@ -173,7 +192,7 @@ describe('a sign-in attested for an invitation', () => {
   it('is no credential for a guest, and opens the page to nobody', () => {
     const p = page(), [phone, visitor] = two(), link = p.invite('reader')
     const writes = (device: LogPrincipalIdentity, accountId: string, inviteId?: string) => {
-      const fact = { ...createAuthorityEntry({ logId: LOG, author: device, authorTimeMs: p.now(), assertions: [{ relation: 'display_name', displayName: 'Guest' }] }), parts: [credentialPart(accountId, p.attest(device, accountId, inviteId))] }
+      const fact = written(device, { logId: LOG, domain: 'app', at: p.now(), notes: [credentialNote(accountId, p.attest(device, accountId, inviteId))] }).said
       return guestStanding(p.genesis, p.regs(), fact, 'app', p.now())
     }
     expect(writes(visitor, 'vic')).toMatchObject({ account: 'vic' })

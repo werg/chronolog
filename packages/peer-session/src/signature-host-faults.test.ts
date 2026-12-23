@@ -6,7 +6,6 @@ import { give, given, said } from './entries.fixture.js'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { utf8 } from '@chronolog/canonical'
 import { CLAIM_FORMAT, clearMLDSA65Memo, DEFAULT_RUNTIME_MANIFEST, HostFaultError, verifyClaim, type SignedClaim } from '@chronolog/protocol'
-import { verifyEnvelopeOuter, verifySignedFact, type EncryptedFactEnvelope } from '@chronolog/kernel'
 import { QuickJsSandbox, type ReducerInvocationInput } from '@chronolog/materializer'
 import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
 import type * as Mldsa65 from '../../protocol/src/mldsa65.js'
@@ -16,9 +15,10 @@ import type { LogApplicationSession } from './log-application.js'
 import { LogAuthorityView } from './log-authority-view.js'
 import { encodePeerFactMessage, memoryFrameLanePair, PeerFactLink } from './log-peer-facts.js'
 import { closePagesAfterEach, meshPage, SECRET } from './log-peer-mesh-fixture.js'
-import { createLog, createLogIdentity, LogService, LogSession } from './log-session.js'
+import { buildLogGenesis, createLog, createLogIdentity, LogService, LogSession } from './log-session.js'
 import { sealGroupLockbox } from './log-session-identity.js'
 import { signCheckpointClaim, verifyCheckpointClaim } from './log-signatures.js'
+import { checkedEntry } from './log-entries.js'
 import { encodeLogWire } from './log-wire.js'
 
 /** How many more checks this device can make before it fails; the module sits under every caller. */
@@ -49,16 +49,14 @@ describe('a signature that this device could not check', () => {
     const statement = signAnchorStatement(me, { logId, domain: 'feed', seq: 0, prev: null, atMs: now, covers: [] })
     const claim = signCheckpointClaim(signer, { logId, domain: 'feed', throughMs: now, stateRoot: 'cd'.repeat(32) })
     const request = signHostRequest({ action: 'pull', logId, body: {}, issuedAtMs: now, signer })
-    const fact = createAuthorityEntry({ logId, author: me, authorTimeMs: now, assertions: admitAs(createLogIdentity().publicKeyHex, 'reader') })
-    const envelope: EncryptedFactEnvelope = { v: 1, format: 'chronolog-enc-fact/v1', target: { kind: 'log', logId }, label: 'default', epoch: 1, author: me.publicKey, authorTime: now, ciphertext: utf8('x'), authorSignature: new Uint8Array(3309) }
+    const { genesis, entries: [entry] } = buildLogGenesis({ creator: me, creatorAccountId: 'me', createdAtMs: now })
     const signed: SignedClaim = { payload: { format: CLAIM_FORMAT, kind: 'audit', outputRef: `cas:sha256-${'ab'.repeat(32)}`, verdict: 'approved' }, signer: me.publicKeyHex, signature: '00'.repeat(3309) }
     const askers: [string, () => unknown, unknown][] = [
       ['anchor', () => verifyAnchorStatement(statement), true],
       ['anchor header', () => verifyAnchorHeader(anchorHeader(statement)), true],
       ['checkpoint', () => verifyCheckpointClaim(claim), true],
       ['request', () => verifyHostRequestSignature(request), true],
-      ['fact', () => verifySignedFact(fact), true],
-      ['envelope', () => verifyEnvelopeOuter(envelope).ok, false],
+      ['entry', () => checkedEntry(genesis, genesis.domains.find(d => d.domain === AUTHORITY_DOMAIN)!, entry!.entry, entry!.keys) !== null, true],
       ['claim', () => verifyClaim(signed), false],
     ]
     for (const [name, ask, answer] of askers) {
@@ -94,13 +92,13 @@ describe('the authority view', () => {
     const owner = createLogIdentity(), issuer = createLogIdentity()
     const genesis = await createLog(service, { creator: owner, trustedIssuers: [issuer.publicKeyHex], domains: [{ domain: 'feed', isDefaultDomain: true, topics: ['feed'] }] })
     const base = (await service.pullAfter(genesis.logId, AUTHORITY_DOMAIN, '')).entries.flatMap(e => said(e.entry) ?? [])
-    const t = Math.max(Date.now(), ...base.map(f => f.authorTime ?? 0))
+    const t = Math.max(Date.now(), ...base.map(f => f.head.at ?? 0))
     const join = (n: number) => {
       const guest = createLogIdentity(), body = { accountId: `account-${n}`, issuedAtMs: t, expiresAtMs: t + 60_000 }
       return createAuthorityEntry({
         logId: genesis.logId, author: guest, authorTimeMs: t + n,
         assertions: [{ relation: 'join', issuerHex: issuer.publicKeyHex, ...body, signatureHex: signJoinAttestation(issuer.signingSeed, { logId: genesis.logId, deviceHex: guest.publicKeyHex, ...body }) }],
-      })
+      }).said
     }
     const joins = [join(1), join(2), join(3)]
     const view = new LogAuthorityView(genesis)
@@ -196,7 +194,7 @@ describe('what a peer sends', () => {
     const link = new PeerFactLink({ session: b.session, lane: mine, peerMayRead: () => true, selfReads: () => true, initiator: false, signal: stop.signal, onViolation: e => heard.push(e) })
     link.start()
     failAfter(0)
-    await theirs.send(encodePeerFactMessage({ t: 'facts', d: 'feed', facts }))
+    await theirs.send(encodePeerFactMessage({ t: 'entries', d: 'feed', entries: facts.map(f => f.entry), keys: facts[0]!.keys }))
     await expect.poll(() => heard.length, { timeout: 5_000 }).toBe(1)
     expect(heard[0]).toBeInstanceOf(HostFaultError)
     expect(link.stats.rejected).toBe(0)

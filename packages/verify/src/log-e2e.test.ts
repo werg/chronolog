@@ -1,4 +1,4 @@
-import { give } from '../../peer-session/src/entries.fixture.js'
+import { give, given } from '../../peer-session/src/entries.fixture.js'
 import { beforeEach, describe, expect, it } from 'vitest'
 import { bytesToHex, sha256Sync, utf8 } from '@chronolog/canonical'
 import { verifyProllyProof } from '@chronolog/prolly'
@@ -33,6 +33,7 @@ const signed = <B>(signer: LogPrincipalIdentity, action: HostRequestAction, logI
   signHostRequest({ action, logId, body, issuedAtMs: clock.ms, signer })
 import { QuickJsSandbox, seedStandardModules } from '@chronolog/materializer'
 import { computeCasHash, ContentAddressedStore, encodeCasNode, MemoryBytesStore } from '@chronolog/records'
+import { decodeAnyEntry, entryId, entryRoot } from '@chronolog/kernel'
 
 /** Manual clock for the service and devices: tests set the time rather than pass it to each call. */
 const clock = { ms: 0, now: (): number => clock.ms, set(ms: number): void { clock.ms = ms } }
@@ -559,18 +560,21 @@ describe('End-to-End Log Service & Session Acceptance Suite', () => {
     const late = await bobSession.authorCommand({ domain: 'team', topic: 'notes', command: 'add', input: { text: 'after-rotation' }, authorTimeMs: 11_500 })
 
     // Alice, who folded the rotation, refuses the epoch-1 envelope written after it and takes the one written before
-    const stale = await bobSession.peerFacts('team', [early.factId, late.factId])
-    expect(stale.envelopes.map(e => e.epoch)).toEqual([1, 1])
-    const refused = await give(aliceSession, 'team', stale.envelopes)
+    const idOf = (entry: Uint8Array) => { const e = decodeAnyEntry(entry); return bytesToHex(entryId(e.head, 'root' in e ? e.root : entryRoot(e.seed, e.parts))) }
+    const epochOf = (entry: Uint8Array) => { const e = decodeAnyEntry(entry); return 'sealing' in e ? e.sealing.epoch : null }
+    const copiesOf = async (ids: readonly string[]) => (await given(bobSession, 'team', bobSession.peerItems('team').map(i => i.id))).filter(e => ids.includes(idOf(e.entry)))
+    const stale = await copiesOf([early.factId, late.factId])
+    expect(stale.map(e => epochOf(e.entry))).toEqual([1, 1])
+    const refused = await give(aliceSession, 'team', stale)
     expect(refused.rejected).toBe(1)
-    expect(refused.accepted).toEqual([early.factId])
+    expect(refused.accepted).toEqual(stale.filter(e => idOf(e.entry) === early.factId).map(e => e.copy))
 
     // Once Bob holds the new key, his unsettled write goes out to peers sealed again under epoch 2
     bobSession.setGroupKey(groupId, 2, epoch2Key)
-    const fresh = await bobSession.peerFacts('team', [late.factId])
-    expect(fresh.envelopes.map(e => e.epoch)).toEqual([2])
-    const taken = await give(aliceSession, 'team', fresh.envelopes)
-    expect([taken.rejected, taken.accepted]).toEqual([0, [late.factId]])
+    const fresh = await copiesOf([late.factId])
+    expect(fresh.map(e => epochOf(e.entry))).toEqual([2])
+    const taken = await give(aliceSession, 'team', fresh)
+    expect([taken.rejected, taken.accepted]).toEqual([0, fresh.map(e => e.copy)])
     const notes = aliceSession.getEngine('team').getTopicState('notes') as Array<{ text: string }>
     expect(notes.map(n => n.text)).toEqual(['before-rotation', 'after-rotation'])
   })

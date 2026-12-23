@@ -1,4 +1,4 @@
-import { written } from './entries.fixture.js'
+import { written, badlySigned } from './entries.fixture.js'
 import { CHRONOLOG_PROTOCOL } from '@chronolog/protocol'
 import { MemoryBytesStore } from '@chronolog/records'
 import { perfCounters, resetPerfCounters } from '@chronolog/canonical'
@@ -16,8 +16,7 @@ async function openLog() {
     domains: [{ domain: 'app', isDefaultDomain: true, topics: ['t'] }],
   })
   let n = 0
-  const fact = (who = owner) => signFact({ v: 1, author: who.publicKey, authorTime: Date.now() + n++, target: { kind: 'log', logId: genesis.logId }, label: 'public',
-    parts: [{ kind: 'command', topic: 't', command: 'c', input: { n } }] }, who.signingSeed)
+  const fact = (who = owner) => written(who, { logId: genesis.logId, domain: 'app', at: Date.now() + n++, commands: [{ topic: 't', command: 'c', input: { n } }] })
   return { host, service: host.service, logId: genesis.logId, fact }
 }
 
@@ -43,7 +42,7 @@ describe('edge checks', () => {
     expect(perfCounters()['mldsa65.verify'] ?? 0).toBe(withReceipt + 1)
 
     // A forged signature gets no receipt; more signatures than the budget get none checked
-    const forged = { ...fact(), signature: new Uint8Array(f.signature.length) }
+    const forged = badlySigned(fact())
     expect(edgeCheckLogCall('submitEntry', [logId, { domain: 'app', ...forged }])).toEqual([])
     const two = [logId, { domain: 'app', items: [fact(), fact()] }]
     expect(edgeCheckLogCall('submitEntries', two)).toEqual([])

@@ -11,15 +11,14 @@
  */
 import { written } from '../../peer-session/src/entries.fixture.js'
 import { describe, expect, it, type TestContext } from 'vitest'
-import { buildClaimPart } from '@chronolog/derivations'
+import { claimNote } from '@chronolog/derivations'
 import {
   QuickJsSandbox, WASI_PROC_V3_DESCRIPTOR_FORMAT, WASI_PROC_V3_PROFILE, putWasiProcV3Descriptor,
 } from '@chronolog/materializer'
 import { MemoryBytesStore, casRef, putBlobDag, putPackageDag } from '@chronolog/records'
-import { LogApplicationSession, notaryPolicy } from '@chronolog/peer-session'
+import { LogApplicationSession, notaryPolicy, credentialNote } from '@chronolog/peer-session'
 import {
   admitPrincipal,
-  credentialPart,
   createLog,
   createLogIdentity,
   deviceSubjectOf,
@@ -158,25 +157,13 @@ describe('who decides derivations (the decide capability), end to end', () => {
     await anonApp.sync()
     expect((await anonOp.finalized()).outcome).toBe('accepted')
 
-    const forged = signFact({
-      v: 1,
-      author: anon.publicKey,
-      authorTime: Date.now(),
-      target: { kind: 'log', logId: genesis.logId },
-      label: 'public',
-      parts: [
-        { kind: 'command', topic: 'process', command: 'run', input: { stdin: 'forged-claim' } },
-        buildClaimPart({
-          kind: 'execution',
-          derivationHash: '1'.repeat(64),
-          outputRoot: casRef(fixture.programHash),
-          runtime: 'wasi-proc-v3',
-          intentId: '2'.repeat(64),
-          context: { reads: casRef(fixture.programHash) },
-        }),
-      ],
-      nonce: globalThis.crypto.getRandomValues(new Uint8Array(12)),
-    }, anon.signingSeed)
+    const forged = written(anon, {
+      logId: genesis.logId, domain: 'os', at: Date.now(), commands: [{ topic: 'process', command: 'run', input: { stdin: 'forged-claim' } }],
+      notes: [claimNote({
+        kind: 'execution', derivationHash: '1'.repeat(64), outputRoot: casRef(fixture.programHash), runtime: 'wasi-proc-v3',
+        context: { reads: casRef(fixture.programHash) },
+      })],
+    })
     expect(await host.submitEntry(genesis.logId, { domain: 'os', ...forged })).toMatchObject({ ok: false, code: 'UNAUTHORIZED' })
 
     const reader = await openClaimsReader(context, fixture)
@@ -323,15 +310,15 @@ describe('who decides derivations (the decide capability), end to end', () => {
     // A banned account decides nothing, even when its device's key is also granted writer.
     // Evaluate from the reader's verified authority cut, not the host facade.
     await app.grant({ subject: deviceSubjectOf(bot.publicKeyHex), role: 'writer' })
-    const claimSource = { author: bot.publicKey, target: { kind: 'log' as const, logId: genesis.logId }, parts: [credentialPart('acct:ci-bot', att)] }
-    const canBotDecide = () => decides(coldFromCheckpoint, bot.publicKeyHex, { fact: claimSource, timeMs: att.issuedAtMs })
+    const claimSource = written(bot, { logId: genesis.logId, domain: 'os', at: att.issuedAtMs, notes: [credentialNote('acct:ci-bot', att)] })
+    const canBotDecide = () => decides(coldFromCheckpoint, bot.publicKeyHex, { entry: claimSource.said, timeMs: att.issuedAtMs })
     // Another signed-in account only writes
     const other = createLogIdentity()
     const otherAtt = host.issueJoinAttestation(genesis.logId, { deviceHex: other.publicKeyHex, accountId: 'acct:other', issuedAtMs: Date.now() })
-    const otherSource = { author: other.publicKey, target: { kind: 'log' as const, logId: genesis.logId }, parts: [credentialPart('acct:other', otherAtt)] }
+    const otherSource = written(other, { logId: genesis.logId, domain: 'os', at: otherAtt.issuedAtMs, notes: [credentialNote('acct:other', otherAtt)] })
     await coldFromCheckpoint.caughtUp()
     expect(canBotDecide()).toBe(true)
-    expect(decides(coldFromCheckpoint, other.id, { fact: otherSource, timeMs: otherAtt.issuedAtMs })).toBe(false)
+    expect(decides(coldFromCheckpoint, other.id, { entry: otherSource.said, timeMs: otherAtt.issuedAtMs })).toBe(false)
     await app.ban('acct:acct:ci-bot')
     await coldFromCheckpoint.caughtUp()
     expect(canBotDecide()).toBe(false)

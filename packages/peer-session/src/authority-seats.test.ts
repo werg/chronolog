@@ -5,11 +5,26 @@ import {
 } from '@chronolog/authority'
 import { bytesToHex, hexToBytes } from '@chronolog/canonical'
 import { memberChanging, memberCommitment, memberLasting } from '@chronolog/crypto'
-import { encodeKernelCbor } from '@chronolog/kernel'
+import { encodeKernelCbor, type LogEntry } from '@chronolog/kernel'
 import { checkRight } from '@chronolog/state-tree/rights'
 import {
-  AuthorityRegisters, admitAs, applyAuthorityEntry, authorityStateOf, createAuthorityEntry, deviceSubjectOf, evaluationOf, isMember, replayAuthority, seatDevices,
-  signInviteRedeem, signJoinAttestation, inviteAccountDigest, inviteIdOf, type AuthorityAssertion, type AuthorityGenesis,
+  AuthorityRegisters,
+  admitAs,
+  applyAuthorityEntry,
+  authorityStateOf,
+  createAuthorityEntry,
+  deviceSubjectOf,
+  evaluationOf,
+  isMember,
+  replayAuthority,
+  seatDevices,
+  signInviteRedeem,
+  signJoinAttestation,
+  inviteAccountDigest,
+  inviteIdOf,
+  type AuthorityAssertion,
+  type AuthorityGenesis,
+  type AuthoredEntry,
 } from './datalog-authority.js'
 import { genesisSigners } from './authority-signers.js'
 import { registerRowChanges } from './authority-index.js'
@@ -45,12 +60,12 @@ function page(overrides?: Partial<AuthorityGenesis>) {
   }
   let regs = AuthorityRegisters.initial(genesis)
   let now = START
-  const history: { fact: AuthoredEntry; timeMs: number }[] = []
+  const history: { entry: LogEntry; timeMs: number }[] = []
   const submit = (author: LogPrincipalIdentity, assertions: AuthorityAssertion[], at = (now += MIN)) => {
     now = Math.max(now, at)
     const fact = createAuthorityEntry({ logId: LOG, author, authorTimeMs: at, assertions })
-    const res = applyAuthorityEntry(genesis, regs, evaluationOf(genesis, regs), fact.said, at, true)
-    if (res.ok) { regs = res.registers; history.push({ fact, timeMs: at }) }
+    const res = applyAuthorityEntry(genesis, regs, evaluationOf(genesis, regs), fact.said, at)
+    if (res.ok) { regs = res.registers; history.push({ entry: fact.said, timeMs: at }) }
     return res
   }
   const ok = (author: LogPrincipalIdentity, assertions: AuthorityAssertion[], at?: number): number => {

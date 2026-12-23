@@ -470,7 +470,7 @@ describe('checkpoints: a reader starts from the newest trusted checkpoint, not f
     let tail = 0
     for (let cursor = '';;) {
       const page = await host.pullAfter(genesis.logId, 'app', cursor)
-      tail += page.entries.filter(e => e.authorTime > latest!.throughMs).length
+      tail += page.entries.filter(e => e.at > latest!.throughMs).length
       if (!page.more) break
       cursor = page.next
     }
@@ -564,7 +564,7 @@ describe('checkpoints: a reader starts from the newest trusted checkpoint, not f
     const op = await device.write('counter', 'inc', { mine: true })
     await device.sync()
     const served = await host.pullAfter(genesis.logId, 'app', '', { limit: 1000 })
-    expect(served.entries.some(entry => entry.factId === op.id)).toBe(true)
+    expect(served.entries.some(entry => entry.id === op.id)).toBe(true)
     // Syncing again while the bundle is read asks for no new boot answer and starts no second read
     const readsBefore = reads
     const boots = vi.spyOn(host, 'boot')
@@ -1052,7 +1052,7 @@ describe('checkpoints: a reader starts from the newest trusted checkpoint, not f
     vi.spyOn(host, 'pullAfter').mockImplementation(async (id, domain, cursor, options) => {
       if (domain !== 'app') return original(id, domain, cursor, options)
       calls.push(options?.anchorsAfter ?? '')
-      if (calls.length === 1) return { entries: [], anchors: [], next: cursor, nextAnchors: 'progress', votes: [], nextVotes: '', more: true }
+      if (calls.length === 1) return { entries: [], anchors: [], next: cursor, nextAnchors: 'progress', votes: [], nextVotes: '', keys: [], more: true }
       return original(id, domain, cursor)
     })
     const history = reader.fetchFamilyFacts({}, 1000)
@@ -1351,7 +1351,7 @@ describe('checkpoints with no service: peers only', () => {
   /** An owner device with no host: it binds a topic, folds `n` writes and makes them final, all on this device. */
   async function hostlessOwner(n: number) {
     const owner = createLogIdentity()
-    const { genesis, facts } = buildLogGenesis({ creator: owner, createdAtMs: clock.t, finality: POLICY, domains: [{ domain: 'app', isDefaultDomain: true, topics: ['counter'] }] })
+    const { genesis, entries: facts } = buildLogGenesis({ creator: owner, createdAtMs: clock.t, finality: POLICY, domains: [{ domain: 'app', isDefaultDomain: true, topics: ['counter'] }] })
     const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
     const session = new LogSession({ logId: genesis.logId, genesis, identity: owner, domains: genesis.domains, modules: { cas, sandbox: new QuickJsSandbox() }, now: () => clock.t })
     expect(session.host).toBeNull()
@@ -1437,7 +1437,7 @@ it('accepts progress on the statement cursor alone and rejects a double stall', 
     if (domain !== 'app') return pull(id, domain, cursor, options)
     cursors.push(options?.anchorsAfter ?? '')
     if (cursors.length > 3) throw Error('repeated a stalled page')
-    return { entries: [], anchors: [], next: cursor, nextAnchors: 'advanced', votes: [], nextVotes: '', more: stall || cursors.length === 1 }
+    return { entries: [], anchors: [], next: cursor, nextAnchors: 'advanced', votes: [], nextVotes: '', keys: [], more: stall || cursors.length === 1 }
   })
   await expect(app.session.syncWithHost()).resolves.toMatchObject({ pulledCount: 0 })
   expect(cursors).toEqual([expect.any(String), 'advanced'])

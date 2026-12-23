@@ -26,7 +26,7 @@ const guest = () => admitAs(createLogIdentity().publicKeyHex, 'writer')
 
 async function log(old: readonly Identity[], young: readonly Identity[]) {
   const clock = { t: 1_000_000 }, owner = createLogIdentity()
-  const { genesis, facts } = buildLogGenesis({
+  const { genesis, entries: facts } = buildLogGenesis({
     creator: owner, createdAtMs: clock.t, finality: policyOf(old), domains: [{ domain: 'd', topics: ['list'], isDefaultDomain: true }],
     initialAuthority: [...old, ...young].flatMap(k => admitAs(k.publicKeyHex, 'writer')),
   })
@@ -147,7 +147,7 @@ it('replicas agree whatever order the rotation, later writes and statements reac
   await keep(own.submitAuthority(guest()))
   for (let i = 0; i < 3; i++) await round(all)
   const facts = own.heldEntries('authority')!, statements = own.anchorStatements('authority')
-  const turned = facts.filter(f => f.authorTime === clock.t - 3 * (SLACK + 10) - 5)
+  const turned = facts.filter(f => f.said.head.at === clock.t - 3 * (SLACK + 10) - 5)
   expect(turned).toHaveLength(1)
   for (const order of ['facts first', 'statements first', 'rotation last', 'one by one'] as const) {
     const s = open(createLogIdentity())
@@ -247,7 +247,7 @@ it('a device that starts from a checkpoint past the rotation follows the new sig
     await round([own, ...youngs])
     // Only what lies past the checkpoint is sent to it: nothing the old signer signed
     for (const domain of ['authority', 'd']) {
-      await give(joiner, domain, own.heldEntries(domain)!.filter(f => f.authorTime! > cut))
+      await give(joiner, domain, own.heldEntries(domain)!.filter(f => f.said.head.at! > cut))
       await joiner.ingestAnchors(own.anchorStatements(domain).filter(s => youngs.some(y => y.identity.publicKeyHex === s.signer)))
     }
   }
@@ -409,7 +409,7 @@ it('a device that starts from a checkpoint refuses a late rotation, dated before
   const joiner = open(createLogIdentity())
   const checkpoint = { claim, stateRoot: bundle.stateRoot, throughMs: cut, bundle: { roots: [], bytes: bytes.byteLength } } as never
   expect(await joiner.installCheckpoints([{ checkpoint, bundle: bytes }])).toEqual({ installed: ['authority'], refused: [] })
-  await give(joiner, 'authority', own.heldEntries('authority')!.filter(f => f.authorTime! > cut))
+  await give(joiner, 'authority', own.heldEntries('authority')!.filter(f => f.said.head.at! > cut))
   await joiner.ingestAnchors(own.anchorStatements('authority'))
   const reached = through(own)
   expect(through(joiner)).toBe(reached)
@@ -466,7 +466,7 @@ it('two of three close the authority: each of two losses is replaced, and those 
   const joiner = open(createLogIdentity())
   const claim = signCheckpointClaim(owner, { logId: own.logId, domain: 'authority', throughMs, stateRoot: bundle.stateRoot })
   expect(await joiner.installCheckpoints([{ checkpoint: { claim, stateRoot: bundle.stateRoot, throughMs, bundle: { roots: [], bytes: bytes.byteLength } } as never, bundle: bytes }])).toEqual({ installed: ['authority'], refused: [] })
-  await give(joiner, 'authority', own.heldEntries('authority')!.filter(f => f.authorTime! > throughMs))
+  await give(joiner, 'authority', own.heldEntries('authority')!.filter(f => f.said.head.at! > throughMs))
   await joiner.ingestAnchors(own.anchorStatements('authority'))
   for (const s of [asleep, joiner]) {
     expect(through(s)).toBe(cut)

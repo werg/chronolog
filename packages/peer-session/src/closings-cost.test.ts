@@ -31,7 +31,7 @@ async function counted(run: () => Promise<unknown>): Promise<readonly [hashed: n
 
 it('on a device: an entry has as many statements hashed and policies checked after 1,000 closings as after 10', async () => {
   const clock = { t: START }, owner = createLogIdentity(), reader = createLogIdentity()
-  const { genesis, facts } = buildLogGenesis({
+  const { genesis, entries: facts } = buildLogGenesis({
     creator: owner, createdAtMs: clock.t, finality: notaryPolicy(owner.publicKeyHex, { slackMs: 10, intervalMs: 0 }), domains: [DOMAIN],
     initialAuthority: admitAs(reader.publicKeyHex, 'reader'),
   })
@@ -89,8 +89,7 @@ it('on a service that signs: an entry has the same rows read and statements hash
   let closings = 0
   const entry = async () => {
     clock.t += 20
-    const publicFact = signFact({ v: 1, author: owner.publicKey, authorTime: clock.t, target: { kind: 'log', logId: genesis.logId }, label: 'public',
-      parts: [{ kind: 'command', topic: 'd', command: 'add', input: 1 }] }, owner.signingSeed)
+    const publicFact = written(owner, { logId: genesis.logId, domain: 'd', at: clock.t, commands: [{ topic: 'd', command: 'add', input: 1 }] })
     expect(await host.submitEntry(genesis.logId, { domain: 'd', ...publicFact })).toMatchObject({ ok: true })
     for (let i = 0; i < 3; i++) { closings += (await host.anchor(genesis.logId)).length; clock.t += 20 }
   }
@@ -128,7 +127,7 @@ it('other signers are another policy, and a policy in use cannot be changed in p
 it('new signers count from their rotation on, and the old ones no more, though the old policy was remembered', async () => {
   const clock = { t: START }, first = createLogIdentity(), second = createLogIdentity()
   const policy = (key: Identity) => notaryPolicy(key.publicKeyHex, { slackMs: 10, intervalMs: 0 })
-  const { genesis, facts } = buildLogGenesis({ creator: first, createdAtMs: clock.t, finality: policy(first), domains: [DOMAIN], initialAuthority: admitAs(second.publicKeyHex, 'writer') })
+  const { genesis, entries: facts } = buildLogGenesis({ creator: first, createdAtMs: clock.t, finality: policy(first), domains: [DOMAIN], initialAuthority: admitAs(second.publicKeyHex, 'writer') })
   const open = (identity: Identity) => new LogSession({
     logId: genesis.logId, genesis, identity, domains: genesis.domains, programs: [LIST], now: () => clock.t,
     initialBindings: [{ domain: 'd', topic: 'd', programHash: LIST.hash, initialState: 0 }],

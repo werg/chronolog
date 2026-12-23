@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest'
 import * as fc from 'fast-check'
 import { combineShares } from '@chronolog/crypto'
-import { encodeKernelCbor } from '@chronolog/kernel'
+import { encodeKernelCbor, type LogEntry } from '@chronolog/kernel'
 import {
   genesisSigners,
   STANDARD_AUTHORITY_RULES_REF,
@@ -22,6 +22,7 @@ import {
   type AuthorityGenesis,
   type LogGuardiansConfig,
   type LogPrincipalIdentity,
+  type AuthoredEntry,
 } from '@chronolog/peer-session'
 
 const LOG = 'c'.repeat(64)
@@ -106,7 +107,7 @@ describe('guardian recovery (Layer 3)', () => {
         trustedIssuers: [issuer.publicKeyHex], maxAttestationSkewMs: 300_000,
       }
       let regs = AuthorityRegisters.initial(genesis)
-      const history: { fact: AuthoredEntry; timeMs: number }[] = []
+      const history: { entry: LogEntry; timeMs: number }[] = []
       let t = 1_000
       const submit = (author: LogPrincipalIdentity, assertions: AuthorityAssertion[]): string => {
         const fact = createAuthorityEntry({ logId: LOG, author, authorTimeMs: t, assertions })
@@ -117,7 +118,7 @@ describe('guardian recovery (Layer 3)', () => {
           return res.code
         }
         regs = res.registers
-        history.push({ fact, timeMs: t })
+        history.push({ entry: fact.said, timeMs: t })
         return 'ok'
       }
       // The model

@@ -62,7 +62,7 @@ async function page(domain: Partial<DomainOptions> | 'authored' = {}) {
   const state = (a: LogApplicationSession) => a.session.getEngine('notes').getTopicState('list')
   const entries = async () => (await service.pullAfter(genesis.logId, 'notes', '', { limit: 100,
     ...(sealed ? { reader: signHostRequest({ action: 'pull', logId: genesis.logId, body: { domain: 'notes' }, issuedAtMs: clock.ms, signer: owner }) } : {}) })).entries
-  const stored = async (id: string) => (await entries()).find(e => e.factId === id)
+  const stored = async (id: string) => (await entries()).find(e => e.id === id)
   const listed = (a: LogApplicationSession) => a.session.finalCommands('notes', { limit: 100 }).map(c => [c.factId, c.hidden === true, c.parts[0]?.outcome, (c.parts[0] as { input?: { text: string } }).input?.text])
   return { clock, now, owner, writer, service, genesis, open, app, settle, write, state, entries, stored, listed }
 }
@@ -91,8 +91,8 @@ describe('hidden content', () => {
     const head = app.session.finality('notes').sequence!, count = app.session.finality('notes').finalCount
 
     await app.hide([x])
-    expect((await stored(x))!.publicFact).toBeUndefined()
-    expect((await stored(y))!.publicFact).toBeDefined()
+    expect((await stored(x))!.entry).toBeUndefined()
+    expect((await stored(y))!.entry).toBeDefined()
     expect((await service.getContent(genesis.logId, [blob])).absent).toEqual([blob])
     await w.sync()
     for (const a of [app, w]) {
@@ -190,12 +190,12 @@ describe('hidden content', () => {
     // A moderator that names a height that did not settle it takes nothing from the service
     const forced = createAuthorityEntry({ logId: genesis.logId, author: owner, authorTimeMs: clock.ms += 1, assertions: [{ relation: 'hide', domain: 'notes', height: 1, factIds: [x] }] })
     expect(await service.submitAuthorityEntry(genesis.logId, forced)).toMatchObject({ ok: true })
-    expect((await stored(x))!.publicFact).toBeDefined()
+    expect((await stored(x))!.entry).toBeDefined()
     // Once the batch at that height settles it, the content goes
     await settle()
     const height = app.session.settledHeight('notes', [x])
     expect(height).toBe(1)
-    expect((await stored(x))!.publicFact).toBeUndefined()
+    expect((await stored(x))!.entry).toBeUndefined()
     await app.close()
 
     const authored = await page('authored')
@@ -214,7 +214,7 @@ describe('hidden content', () => {
     await settle(w)
     expect([state(app), state(w)]).toEqual([[10, 2], [10, 2]])
     await app.hide([x])
-    expect((await entries()).map(e => e.encryptedEnvelope !== undefined)).toEqual([false, true])
+    expect((await entries()).map(e => e.entry !== undefined)).toEqual([false, true])
     await w.sync()
     for (const a of [app, w]) {
       expect(listed(a)).toEqual([[x, true, 'accepted', undefined], [y, false, 'accepted', 'yy']])

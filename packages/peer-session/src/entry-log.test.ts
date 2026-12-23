@@ -1,11 +1,13 @@
-import { principalIdSync, bytesToHex, hexToBytes } from '@chronolog/canonical'
+import { principalIdSync, bytesToHex, hexToBytes, KEY_SCHEME } from '@chronolog/canonical'
 import { encodeEntry, encodeSentEntry, entryContents, entryCopy, entryId, entryRoot, sealEntries, type EntryHead, type EntryPart } from '@chronolog/kernel'
 import { MemoryBytesStore, type BytesStore } from '@chronolog/records'
 import { describe, expect, it, onTestFinished } from 'vitest'
 import { sealFor, votedOn, votesDomain } from './entry-log.js'
+import type { GivenEntry } from './log-session-types.js'
 import { AUTHORITY_DOMAIN, LogService, LogSession, admitPrincipal, createLog, createLogIdentity, generateEpochKey, groupEpoch, reconcilePeerSessions, type LogPrincipalIdentity, type LogServiceApi } from './index.js'
 
 const T0 = 1_000_000, GROUP = 'ab'.repeat(32)
+const given = (entry: Uint8Array, by: LogPrincipalIdentity): GivenEntry => ({ entry, keys: [[KEY_SCHEME, by.publicKey]] })
 const said = (text: string): EntryPart[] => [['request', text]]
 
 /** A log with a public domain `app` and a private one `team`; `a` made it, and those with the role `admin` sign beside them. */
@@ -136,7 +138,7 @@ describe('votes as entries in a page log', () => {
     own[own.length - 10]! ^= 1
     await expect(a.giveVote('app', own)).rejects.toThrow('ENTRY_NOT_TAKEN')
     const results = await l.host.submitEntries(l.genesis.logId, { domain: votesDomain('app'), items: [
-      { entry: forged, key: l.a.publicKey }, { entry: good.bytes, key: l.b.publicKey }, { entry: (await l.vote(l.b, 'app', 'no signer')).bytes, key: l.b.publicKey }, { entry: good.bytes, key: l.a.publicKey }, { entry: good.bytes, key: l.a.publicKey },
+      given(forged, l.a), given(good.bytes, l.b), given((await l.vote(l.b, 'app', 'no signer')).bytes, l.b), given(good.bytes, l.a), given(good.bytes, l.a),
     ] })
     expect(results.map(r => r.ok ? 'ok' : r.code)).toEqual(['INVALID_SIGNATURE', 'INVALID_SIGNATURE', 'UNAUTHORIZED', 'ok', 'ok'])
     expect(await l.atService()).toHaveLength(1)
@@ -156,7 +158,7 @@ describe('votes as entries in a page log', () => {
     const again = await LogSession.open({ logId: l.genesis.logId, identity: l.a, host: l.host, store, domains: l.genesis.domains, now: () => l.clock.t })
     onTestFinished(() => again.close())
     expect(l.texts(again, 'app')).toEqual([])
-    expect((await l.host.submitEntries(l.genesis.logId, { domain: votesDomain('app'), items: [{ entry: vote.bytes, key: l.b.publicKey }] }))[0]!.ok).toBe(true)
+    expect((await l.host.submitEntries(l.genesis.logId, { domain: votesDomain('app'), items: [given(vote.bytes, l.b)] }))[0]!.ok).toBe(true)
     await again.syncWithHost()
     expect(l.texts(again, 'app')).toEqual(['early'])
   })

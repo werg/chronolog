@@ -10,7 +10,7 @@
 import { written } from './entries.fixture.js'
 import { readFileSync } from 'node:fs'
 import { perfCounters, resetPerfCounters, bytesToHex, sha256Sync } from '@chronolog/canonical'
-import { buildClaimPart } from '@chronolog/derivations'
+import { claimNote } from '@chronolog/derivations'
 import {
   clearCompiledWasiProcV3Modules, clearPureWasiProcV3Memo, instrumentWasmModule, lowerWasmExceptions, putWasiProcV3Descriptor,
   QuickJsSandbox, WASI_PROC_V3_BUILD_FORMAT, WASI_PROC_V3_DESCRIPTOR_FORMAT, WASI_PROC_V3_EXCEPTIONS_V1, WASI_PROC_V3_PROFILE, wasiProcV3BuildKey,
@@ -93,11 +93,7 @@ async function page(context: TestContext, pin?: Uint8Array) {
   const claim = async (identity: ReturnType<typeof createLogIdentity>, bytes: Uint8Array) => {
     const ref = casRef((await putBlobDag(a.cas, bytes, 'public')).hash)
     await a.session.publishContent([ref.slice('cas:sha256-'.length)])
-    const fact = signFact({
-      v: 1, author: identity.publicKey, authorTime: Date.now(), target: { kind: 'log', logId }, label: 'public',
-      parts: [buildClaimPart({ kind: 'execution', derivationHash: KEY, outputRoot: ref, runtime: WASI_PROC_V3_BUILD_FORMAT })],
-      nonce: globalThis.crypto.getRandomValues(new Uint8Array(12)),
-    }, identity.signingSeed)
+    const fact = written(identity, { logId, domain: 'd', at: Date.now(), notes: [claimNote({ kind: 'execution', derivationHash: KEY, outputRoot: ref, runtime: WASI_PROC_V3_BUILD_FORMAT })] })
     expect(await host.submitEntry(logId, { domain: 'd', ...fact })).toMatchObject({ ok: true })
     return ref
   }

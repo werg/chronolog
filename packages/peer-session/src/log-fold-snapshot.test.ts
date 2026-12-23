@@ -69,7 +69,7 @@ function partReads(store: MemoryBytesStore): string[] {
 /** Everything a fold leaves in an engine that a reader can see: state, outcomes. */
 function foldOf(app: LogApplicationSession) {
   const engine = app.session.getEngine('app')
-  const outcomes = [...engine.listOutcomes()].sort((a, b) => `${a.factId}:${a.partIndex}`.localeCompare(`${b.factId}:${b.partIndex}`))
+  const outcomes = [...engine.listOutcomes()].sort((a, b) => `${a.factId}:${a.index}`.localeCompare(`${b.factId}:${b.index}`))
   return { root: stateRootOf(engine), state: engine.exportState(), outcomes }
 }
 
@@ -300,7 +300,7 @@ describe('a device starts a domain from a state of its own fold (`OwnBase`)', ()
     const tail = await app.history({ tail: true, limit: 10 })
     expect(tail.commands.map(c => (c.parts[0]!.input as { i: number }).i)).toEqual(Array.from({ length: 10 }, (_, i) => 590 + i))
     expect(app.session.lacksEarlier('app')).toBe(true)
-    expect(await app.session.ownFactOfCommand('op-3')).not.toBeNull()
+    expect(await app.session.ownEntryFor('op-3')).not.toBeNull()
     expect(app.session.lacksEarlier('app')).toBe(true)
     expect(app.session.heldEntries('app')).toBeNull()
     const all = await app.history({ limit: 700 })

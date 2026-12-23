@@ -1,11 +1,11 @@
 import { USUAL_WAIT_MS, type SignerChange, type SignersWord } from '@chronolog/authority'
 import { bytesToHex } from '@chronolog/canonical'
-import { encodeKernelCbor } from '@chronolog/kernel'
+import { encodeKernelCbor, type LogEntry } from '@chronolog/kernel'
 import { MemoryBytesStore } from '@chronolog/records'
 import { describe, expect, it } from 'vitest'
 import type { GenesisSigners, SignersAssertion } from './authority-signers.js'
 import { AuthorityTree } from './authority-tree.js'
-import { AuthorityRegisters, createAuthorityEntry, deviceSubjectOf, replayAuthority, type AuthorityAssertion } from './datalog-authority.js'
+import { AuthorityRegisters, createAuthorityEntry, deviceSubjectOf, replayAuthority, type AuthorityAssertion, type AuthoredEntry } from './datalog-authority.js'
 import { committeePolicy, notaryPolicy, sharedPolicy } from './log-anchors.js'
 import { authorityGenesisOf, genesisRegistersOf } from './log-session-genesis.js'
 import type { CreateDomainLogOptions } from './log-session-types.js'
@@ -20,12 +20,12 @@ async function log(owner: LogPrincipalIdentity, options: Partial<CreateDomainLog
   const open = () => new LogService({ identity, store, now: () => now })
   let host = open()
   const genesis = await createLog(host, { creator: owner, creatorAccountId: 'owner', ...options })
-  const history: { fact: AuthoredEntry; timeMs: number }[] = []
+  const history: { entry: LogEntry; timeMs: number }[] = []
   const submit = async (author: LogPrincipalIdentity, assertions: AuthorityAssertion[]) => {
     now += 1000
     const fact = createAuthorityEntry({ logId: genesis.logId, author, authorTimeMs: now, assertions })
     const res = await host.submitAuthorityEntry(genesis.logId, fact)
-    if (res.ok) history.push({ fact, timeMs: now })
+    if (res.ok) history.push({ entry: fact.said, timeMs: now })
     return res.ok ? 'ok' : res.code
   }
   const hand = async (fact: AuthoredEntry) => { const res = await host.submitAuthorityEntry(genesis.logId, fact); return res.ok ? 'ok' : res.code }

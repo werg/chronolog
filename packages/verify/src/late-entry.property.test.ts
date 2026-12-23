@@ -1,7 +1,7 @@
 import { written } from '../../peer-session/src/entries.fixture.js'
-import { DomainFoldEngine, ProgramRejectedError, type AuthorityOracle, type DomainProgram, type FoldedFact, type FoldRow, type SignedFact } from '@chronolog/kernel'
+import { DomainFoldEngine, ProgramRejectedError, type AuthorityOracle, type DomainProgram, type FoldedFact, type FoldRow } from '@chronolog/kernel'
 import { principalIdHexSync } from '@chronolog/canonical'
-import { createLogIdentity, stateRootOf } from '@chronolog/peer-session'
+import { createLogIdentity, stateRootOf, type AuthoredEntry } from '@chronolog/peer-session'
 import { describe, expect, it } from 'vitest'
 
 // docs/PARALLEL_FOLDS.md "Older facts": an entry that arrives late, or one that goes, runs again only
@@ -20,7 +20,7 @@ type Step =
   | { readonly do: 'use'; readonly object: string; readonly by: string }
   /** Counts only where this device wrote nothing accepted since the entry it names. */
   | { readonly do: 'next'; readonly to: string; readonly after: string | null }
-interface Entry { readonly fact: SignedFact; readonly id: string; readonly author: string; readonly step: Step; readonly at: number }
+interface Entry { readonly fact: AuthoredEntry; readonly id: string; readonly author: string; readonly step: Step; readonly at: number }
 
 function mulberry(seed: number) {
   return () => {
@@ -81,11 +81,11 @@ function entryOf(random: () => number, at: number, before: readonly Entry[]): En
     : { do: 'next', to: pick(ACCOUNTS), after: before.findLast(e => e.author === id)?.id ?? null }
   // Someone pays back sometimes: later payments of theirs may become possible
   const turned = step.do === 'pay' && random() < 0.5 ? { ...step, from: step.to, to: step.from } : step
-  const cmd = (topic: string, command: string, input: unknown) => ({ kind: 'command' as const, topic, command, input })
-  const parts = turned.do === 'pay' ? [cmd(turned.from, 'take', turned.amount), cmd(turned.to, 'give', turned.amount)]
+  const cmd = (topic: string, command: string, input: unknown) => ({ topic, command, input })
+  const commands = turned.do === 'pay' ? [cmd(turned.from, 'take', turned.amount), cmd(turned.to, 'give', turned.amount)]
     : turned.do === 'mint' ? [cmd(turned.asset, 'issue', turned.amount), cmd(turned.to, 'give', turned.amount)]
     : turned.do === 'use' ? [cmd(turned.object, 'use', turned.by), cmd(turned.by, 'give', 1)] : [cmd(turned.to, 'next', turned.after)]
-  const fact = signFact({ v: 1, author: author.publicKey, authorTime: at, target: { kind: 'log', logId: LOG_ID }, label: 'public', parts }, author.signingSeed)
+  const fact = written(author, { logId: LOG_ID, domain: 'd', at, commands })
   return { fact, id: fact.said.id, author: id, step: turned, at }
 }
 
@@ -101,7 +101,7 @@ describe('an older entry', () => {
         const e = engine(), ran: string[] = []
         const outcomes = await e.fold(list.map((x): FoldRow => {
           const folded = kept.get(x.id)
-          return { fact: x.fact, authority: oracle, authorityPosition: x.at, timeMs: x.at, ...(folded !== undefined ? { folded } : {}), begin: () => { ran.push(x.id) }, committed: f => { kept.set(x.id, f) } }
+          return { entry: x.fact.said, authority: oracle, authorityPosition: x.at, ...(folded !== undefined ? { folded } : {}), begin: () => { ran.push(x.id) }, committed: f => { kept.set(x.id, f) } }
         }))
         return { e, ran: new Set(ran), outcomes }
       }
@@ -146,14 +146,14 @@ describe('an older entry', () => {
     }
     // As a binding gives it: one object for every fold
     const by = people[0]!, first = { n: 0, tens: 0 }
-    const fact = (at: number, topic: string, command: string) => signFact({ v: 1, author: by.publicKey, authorTime: at, target: { kind: 'log', logId: LOG_ID }, label: 'public', parts: [{ kind: 'command', topic, command, input: null }] }, by.signingSeed)
+    const fact = (at: number, topic: string, command: string) => written(by, { logId: LOG_ID, domain: 'd', at: at, commands: [{ topic, command, input: null }] })
     const add = fact(1, 'n', 'add'), late = fact(2, 'n', 'add'), round = fact(3, 'tens', 'round'), look = fact(4, 'eye', 'look')
-    const kept = new Map<SignedFact, FoldedFact>()
-    const fold = async (...facts: SignedFact[]) => {
-      const e = new DomainFoldEngine({ domain: 'd', label: 'public', topics: ['n', 'tens', 'eye'], logId: LOG_ID }), ran: SignedFact[] = []
+    const kept = new Map<AuthoredEntry, FoldedFact>()
+    const fold = async (...facts: AuthoredEntry[]) => {
+      const e = new DomainFoldEngine({ domain: 'd', label: 'public', topics: ['n', 'tens', 'eye'], logId: LOG_ID }), ran: AuthoredEntry[] = []
       e.registerProgram(sum)
       for (const t of ['n', 'tens', 'eye']) e.bindInitial(t, sum.hash, first)
-      await e.fold(facts.map((f): FoldRow => ({ fact: f, authority: oracle, authorityPosition: f.authorTime!, timeMs: f.authorTime!, ...(kept.has(f) ? { folded: kept.get(f)! } : {}), begin: () => { ran.push(f) }, committed: x => { kept.set(f, x) } })))
+      await e.fold(facts.map((f): FoldRow => ({ entry: f.said, authority: oracle, authorityPosition: f.said.head.at!, ...(kept.has(f) ? { folded: kept.get(f)! } : {}), begin: () => { ran.push(f) }, committed: x => { kept.set(f, x) } })))
       // One that ran ahead of its turn may have run twice
       return [...new Set(ran)]
     }

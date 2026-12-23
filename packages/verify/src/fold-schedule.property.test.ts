@@ -1,7 +1,7 @@
 import { written } from '../../peer-session/src/entries.fixture.js'
-import { DomainFoldEngine, FoldInterruptedError, ProgramRejectedError, type AuthorityOracle, type CommandOutcomeRecord, type DomainProgram, type FoldedFact, type FoldRow, type SignedFact } from '@chronolog/kernel'
+import { DomainFoldEngine, FoldInterruptedError, ProgramRejectedError, type AuthorityOracle, type CommandOutcomeRecord, type DomainProgram, type FoldedFact, type FoldRow, type EntryExpectation } from '@chronolog/kernel'
 import { principalIdHexSync } from '@chronolog/canonical'
-import { createLogIdentity, stateRootOf } from '@chronolog/peer-session'
+import { createLogIdentity, stateRootOf, type AuthoredEntry } from '@chronolog/peer-session'
 import { describe, expect, it } from 'vitest'
 
 // docs/PARALLEL_FOLDS.md: however runs overlap, a domain folds as its facts one by one, and what it
@@ -25,7 +25,7 @@ type Op =
   | { readonly op: 'apply'; readonly to: (typeof TOPICS)[number] }
   | { readonly op: 'rest' }
 interface Part { readonly topic: (typeof TOPICS)[number]; readonly input: Op }
-interface Write { readonly fact: SignedFact; readonly id: string; readonly author: string; readonly parts: readonly Part[]; readonly assumes?: { readonly topic: string; readonly lastOpId: string | null } }
+interface Write { readonly fact: AuthoredEntry; readonly id: string; readonly author: string; readonly parts: readonly Part[]; readonly expects?: EntryExpectation }
 
 function mulberry(seed: number) {
   return () => {
@@ -42,7 +42,7 @@ function model(writes: readonly Write[]) {
   const last = new Map<string, string>(), mine = new Map<string, string>()
   const outcome = new Map<string, boolean>()
   for (const w of writes) {
-    if (w.assumes !== undefined && (last.get(w.assumes.topic) ?? null) !== w.assumes.lastOpId) { outcome.set(w.id, false); continue }
+    if (w.expects !== undefined && (last.get(w.expects.topic) ?? null) !== w.expects.entry) { outcome.set(w.id, false); continue }
     if (w.parts.some(p => p.input.op === 'refuse')) { outcome.set(w.id, false); continue }
     const next = structuredClone(state)
     const touched = new Set<string>()
@@ -116,18 +116,18 @@ function writesOf(random: () => number, count: number): Write[] {
       return { topic, input: input.op === 'copy' && own.includes(input.from) ? { op: 'add' } : input }
     })
     const author = pick(authors)
-    const before = random() < 0.15 ? { topic: pick(TOPICS), lastOpId: random() < 0.3 ? null : (() => { const m = model(writes); return m.last.get('a') ?? null })() } : undefined
-    const assumes = before === undefined ? undefined : { ...before, topic: before.lastOpId === null ? before.topic : 'a' }
-    const fact = signFact({ v: 1, author: author.publicKey, authorTime: 1000 + i, target: { kind: 'log', logId: LOG_ID }, label: 'public',
-      parts: parts.map(p => ({ kind: 'command' as const, topic: p.topic, command: p.input.op, input: { ...p.input } })), ...(assumes !== undefined ? { assumes: [assumes] } : {}) }, author.signingSeed)
-    writes.push({ fact, id: fact.said.id, author: principalIdHexSync(author.publicKey), parts, ...(assumes !== undefined ? { assumes } : {}) })
+    const before = random() < 0.15 ? { topic: pick(TOPICS), entry: random() < 0.3 ? null : (() => { const m = model(writes); return m.last.get('a') ?? null })() } : undefined
+    const expects = before === undefined ? undefined : { ...before, topic: before.entry === null ? before.topic : 'a' }
+    const fact = written(author, { logId: LOG_ID, domain: 'd', at: 1000 + i,
+      commands: parts.map(p => ({ topic: p.topic, command: p.input.op, input: { ...p.input } })), ...(expects !== undefined ? { expects: [expects] } : {}) })
+    writes.push({ fact, id: fact.said.id, author: principalIdHexSync(author.publicKey), parts, ...(expects !== undefined ? { expects } : {}) })
   }
   return writes
 }
 
 const statesOf = (e: DomainFoldEngine) => Object.fromEntries(TOPICS.map(t => [t, { ...(e.getTopicState(t) as object), rows: e.getTopicResults(t).map(r => r.result) }]))
 const rowsOf = (writes: readonly Write[], shown?: (id: string, outcomes: readonly CommandOutcomeRecord[]) => void): FoldRow[] => writes.map(w => ({
-  fact: w.fact, authority: oracle, authorityPosition: 0, timeMs: 0, ...(shown !== undefined ? { shown: (o: readonly CommandOutcomeRecord[]) => shown(w.id, o) } : {}) }))
+  entry: w.fact.said, authority: oracle, authorityPosition: 0, ...(shown !== undefined ? { shown: (o: readonly CommandOutcomeRecord[]) => shown(w.id, o) } : {}) }))
 
 describe('a parallel fold is the fold of its facts one by one', () => {
   it('ends as the model does, shows only folds of what it finished, and gets past faults', async () => {

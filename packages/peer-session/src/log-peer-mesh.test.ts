@@ -175,10 +175,8 @@ describe('the peer mesh of a page log', () => {
     expect(owner.holdsGroup(SECRET, reader.id)).toBe(false)
     expect(owner.holdsGroup(SECRET, writer.id)).toBe(true)
     const touched: string[] = []
-    for (const method of ['ingestPeerFacts', 'ingestPeerEnvelopes'] as const) {
-      const original = reader.session[method].bind(reader.session) as (domain: string, items: never) => Promise<unknown>
-      ;(reader.session as unknown as Record<string, unknown>)[method] = (domain: string, items: never) => { touched.push(domain); return original(domain, items) }
-    }
+    const ingest = reader.session.ingestPeerEntries.bind(reader.session)
+    vi.spyOn(reader.session, 'ingestPeerEntries').mockImplementation((domain, ...rest) => { touched.push(domain); return ingest(domain, ...rest) })
     page.gates[1]!.paused = true
     page.gates[2]!.paused = true
     await owner.write('notes', 'add', { text: 'private' })

@@ -1,10 +1,10 @@
 import { give } from './entries.fixture.js'
 import { bytesToHex, principalIdHexSync, sha256Sync, utf8 } from '@chronolog/canonical'
 import { PAGE } from '@chronolog/authority'
-import type { DomainProgram, SignedFact } from '@chronolog/kernel'
+import type { DomainProgram } from '@chronolog/kernel'
 import { MemoryBytesStore } from '@chronolog/records'
 import { describe, expect, it } from 'vitest'
-import { AUTHORITY_DOMAIN, AuthorityRegisters, admitAs, applyAuthorityEntry, authorityPrincipals, createAuthorityEntry, delegatedGrants, isJoined, evaluateAuthority, type AuthorityAssertion } from './datalog-authority.js'
+import { AUTHORITY_DOMAIN, AuthorityRegisters, admitAs, applyAuthorityEntry, authorityPrincipals, createAuthorityEntry, delegatedGrants, isJoined, evaluateAuthority, type AuthorityAssertion, type AuthoredEntry } from './datalog-authority.js'
 import { anchorBinding, finalityBinding } from './domain-records.js'
 import { committeePolicy, notaryPolicy } from './log-anchors.js'
 import { memoryFrameLanePair, PeerFactLink, reconcilePeerSessions } from './log-peer-facts.js'
@@ -36,7 +36,7 @@ const logOf = (orderer: string, extra: Extra = {}) => buildLogGenesis({
 function authority(genesis: ReturnType<typeof logOf>['genesis']) {
   const g = authorityGenesisOf(genesis)
   let regs = AuthorityRegisters.initial(g), at = T0
-  const take = (fact: SignedFact, t: number): string | null => {
+  const take = (fact: AuthoredEntry, t: number): string | null => {
     const res = applyAuthorityEntry(g, regs, evaluateAuthority(g, regs), fact.said, t)
     if (res.ok) regs = res.registers
     return res.ok ? null : res.code
@@ -142,7 +142,7 @@ describe('a key that orders a domain', () => {
 describe('a session that orders', () => {
   const log = () => {
     const clock = { t: T0 }
-    const { genesis, facts } = logOf(orderingKeyOf(member).publicKeyHex, {
+    const { genesis, entries: facts } = logOf(orderingKeyOf(member).publicKeyHex, {
       domains: [{ domain: 'notes', isDefaultDomain: true, topics: ['list'], finality: sequencerPolicy(orderingKeyOf(member).publicKeyHex, { windowMs: 5_000, intervalMs: 0 }) }],
       initialAuthority: admitAs(member.publicKeyHex, 'writer'),
     })

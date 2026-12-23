@@ -114,8 +114,7 @@ describe('Layer 3: cached public pulls after notices', () => {
           const res = await service.submitAuthorityEntry(logId, createAuthorityEntry({ logId, author: owner, authorTimeMs: genesis.createdAtMs + n++, assertions }))
           expect(res.ok).toBe(true)
         }
-        const fact = () => signFact({ v: 1, author: owner.publicKey, authorTime: genesis.createdAtMs + n++, target: { kind: 'log', logId }, label: 'public',
-          parts: [{ kind: 'command', topic: 't', command: 'c', input: { n } }] }, owner.signingSeed)
+        const fact = () => written(owner, { logId, domain: 'app', at: genesis.createdAtMs + n++, commands: [{ topic: 't', command: 'c', input: { n } }] })
         const handler = createLogServiceHandler(host, { prefix: '/log' })
         const cache = new Map<string, Response>()
         const streams = pushedStreams()
@@ -147,7 +146,7 @@ describe('Layer 3: cached public pulls after notices', () => {
                 const res = await service.submitEntry(logId, { domain: 'app', ...fact() })
                 expect(res.ok).toBe(true)
               }
-              settled.splice(0, settled.length, ...(await service.pullAfter(logId, 'app', '')).entries.map(e => e.factId))
+              settled.splice(0, settled.length, ...(await service.pullAfter(logId, 'app', '')).entries.map(e => e.id))
             } else if (s.kind === 'admit') {
               await authority(...admitAs(createLogIdentity().publicKeyHex, 'reader'))
             } else if (s.kind === 'withdraw') {

@@ -52,13 +52,13 @@ async function settle(app: LogApplicationSession, clock: { ms: number }): Promis
 }
 
 const count = async (app: LogApplicationSession) => (await app.query<{ n: number }>('count', null)).n
-const firstBody = async (service: LogService, logId: string) => (await service.pullAfter(logId, 'app', '', { limit: 1 })).said(entries[0]!.entry)
+const firstBody = async (service: LogService, logId: string) => (await service.pullAfter(logId, 'app', '', { limit: 1 })).entries[0]!.entry
 /** The body of the newest entry the service holds for the domain. */
 const lastBody = async (service: LogService, logId: string) => {
   let cursor = ''
   for (;;) {
     const page = await service.pullAfter(logId, 'app', cursor)
-    if (!page.more) return page.entries.at(-1)?.publicFact
+    if (!page.more) return page.entries.at(-1)?.entry
     cursor = page.next
   }
 }

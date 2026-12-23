@@ -1,6 +1,5 @@
 import { describe, expect, it } from 'vitest'
 import { base64ToBytes, bytesToBase64, bytesToHex, decodeUtf8, sha256Sync, utf8 } from '@chronolog/canonical'
-import { evaluateClaimFacts, signClaimFact } from '@chronolog/derivations'
 import { computeDerivationHash, type DerivationRecord } from '@chronolog/kernel'
 import {
   evaluateDerivation, putWasiProcV3Derivation, putWasiProcV3Descriptor, QuickJsSandbox, seedStandardModules, WASI_PROC_V3_DESCRIPTOR_FORMAT, WASI_PROC_V3_PROFILE, wasiProcV3Stdout,
@@ -11,6 +10,8 @@ import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
 import { LogApplicationSession } from './log-application.js'
 import { createLog, createLogIdentity, LogService, LogSession } from './log-session.js'
 import { notaryPolicy } from './log-anchors.js'
+import { claimNote, evaluateClaims } from '@chronolog/derivations'
+import { written } from './entries.fixture.js'
 
 /** The test logs' settlement window: long enough for a write to reach the signer on a loaded machine. */
 const SLACK_MS = 2_500
@@ -204,7 +205,7 @@ describe('a program run over a drive, end to end', () => {
     expect(staleRes.outcome).toBe('rejected')
     expect(staleRes.rejectionCode).toContain('vfs:stale_read')
 
-    // 6. Unified `SignedFact` claim assertion for `chronolog-drv/v2` + stale claim != fraud!
+    // 6. A claim for `chronolog-drv/v2` + stale claim != fraud!
     const drvOld: DerivationRecord = {
       format: 'chronolog-drv/v2',
       profile: 'wasi-proc-v3',
@@ -218,15 +219,8 @@ describe('a program run over a drive, end to end', () => {
       inputs: [{ name: '/work/input.txt', ref: app.session.computeStateRoot() }],
     }
     const oldDrvHash = computeDerivationHash(drvOld)
-    const staleClaimFact = signClaimFact({
-      target: { kind: 'log', logId: app.logId },
-      label: 'public',
-      authorPublicKey: peer.publicKey,
-      signingSeed: peer.signingSeed,
-      authorTime: 1_700_000_006_000,
-      claim: { kind: 'execution', derivationHash: oldDrvHash, outputRoot, runtime: 'wasi-proc-v3', intentId },
-    })
-    const staleEval = evaluateClaimFacts(drvCurrent, [staleClaimFact], { mode: 'replay' }, () => outputRoot)
+    const staleClaimFact = written(peer, { logId: app.logId, domain: 'app', at: 1_700_000_006_000, notes: [claimNote({ kind: 'execution', derivationHash: oldDrvHash, outputRoot, runtime: 'wasi-proc-v3' })] }).said
+    const staleEval = evaluateClaims(drvCurrent, [staleClaimFact], { mode: 'replay' }, () => outputRoot)
     expect(staleEval.basis).toBe('replay')
     expect(staleEval.staleClaims).toHaveLength(1)
     expect(staleEval.sanctions).toHaveLength(0) // Stale claim on older base is NEVER fraud!

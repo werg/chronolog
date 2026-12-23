@@ -24,7 +24,7 @@ const LIST = 'export default { reduce(state, tx) { return { ok: true, state: [..
 async function ordered(committee = false) {
   const clock = { t: 1_000_000 }, now = () => clock.t
   const ids = Array.from({ length: 5 }, () => createLogIdentity()), [owner, writer, orderer] = ids as [typeof ids[0], typeof ids[0], typeof ids[0]]
-  const { genesis, facts } = buildLogGenesis({
+  const { genesis, entries: facts } = buildLogGenesis({
     creator: owner, creatorAccountId: 'owner', createdAtMs: clock.t, finality: POLICY,
     domains: [{ domain: 'pay', isDefaultDomain: true, topics: ['pay', 'other'], finality: committee ? bftPolicy(ids.slice(1).map(i => orderingKeyOf(i).publicKeyHex), TIMING) : sequencerPolicy(orderingKeyOf(orderer).publicKeyHex, TIMING) }],
     initialAuthority: [writer, orderer].flatMap(i => admitAs(i.publicKeyHex, 'writer')),

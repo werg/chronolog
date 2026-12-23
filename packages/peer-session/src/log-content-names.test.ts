@@ -1,11 +1,10 @@
-import { said, written } from './entries.fixture.js'
-import { admitAs, AUTHORITY_DOMAIN, createAuthorityEntry, type AuthorityAssertion } from './datalog-authority.js'
+import { said, written, sealed } from './entries.fixture.js'
+import { admitAs, AUTHORITY_DOMAIN, createAuthorityEntry, type AuthorityAssertion, type AuthoredEntry } from './datalog-authority.js'
 import { describe, expect, it } from 'vitest'
 import { DatabaseSync } from 'node:sqlite'
-import { type SignedFact } from '@chronolog/kernel'
 import { encodeStateNode } from '@chronolog/materializer'
 import { computeCasHash, encodeCasNode, MemoryBytesStore, type BytesStore } from '@chronolog/records'
-import { createLog, createLogIdentity, encryptFactForGroup, generateEpochKey, groupEpoch, sealGroupLockbox, type LogPrincipalIdentity } from './log-session.js'
+import { createLog, createLogIdentity, generateEpochKey, groupEpoch, sealGroupLockbox, type LogPrincipalIdentity } from './log-session.js'
 import { createSqlLogStorage, LOG_STORAGE_SCHEMA_SQL, openLogServiceHost, publishCheckpointClaim, signHostRequest, type LogServiceHost } from './log-service.js'
 import { clearObjectStoreCaches, ObjectLog, type ObjectStorageBucket } from './object-bytes-store.js'
 import { LogApplicationSession } from './log-application.js'
@@ -57,10 +56,9 @@ async function setup(store: BytesStore, logs = 1) {
   const ids = genesis.map(g => g.logId)
   const put = (nodes: readonly Node[], roots: readonly Node[], logId = ids[0]!, signer: LogPrincipalIdentity = owner) =>
     signHostRequest({ action: 'put_content', logId, signer, issuedAtMs: clock.ms, body: { nodes, roots: roots.map(r => r.hash) } })
-  const naming = (roots: readonly Node[], logId = ids[0]!, signer: LogPrincipalIdentity = owner): SignedFact => {
+  const naming = (roots: readonly Node[], logId = ids[0]!, signer: LogPrincipalIdentity = owner): AuthoredEntry => {
     clock.ms++
-    return signFact({ v: 1, author: signer.publicKey, authorTime: clock.ms, target: { kind: 'log', logId }, label: 'public',
-      parts: [{ kind: 'command', topic: 'book', command: 'add', input: { n: serial++ } }], ...(roots.length > 0 ? { content: roots.map(r => r.hash).sort() } : {}) }, signer.signingSeed)
+    return written(signer, { logId, domain: 'app', at: clock.ms, commands: [{ topic: 'book', command: 'add', input: { n: serial++ } }], content: roots.map(r => r.hash) })
   }
   const write = async (roots: readonly Node[], logId = ids[0]!) => {
     const publicFact = naming(roots, logId)
@@ -240,7 +238,7 @@ describe.each(Object.keys(STORES))('content goes with the entries that name it (
     await app.sync()
     expect(app.session.refusalOf(second.id)).toBeUndefined()
     expect(app.status.pendingOperations).toBe(0)
-    expect((await t.host.pullAfter(logId, 'app', '')).entries.filter(e => said(e.entry) !== undefined).map(e => e.factId)).toEqual([second.id])
+    expect((await t.host.pullAfter(logId, 'app', '')).entries.filter(e => said(e.entry) !== undefined).map(e => e.id)).toEqual([second.id])
     expect((await t.host.getContent(logId, [picture])).absent).toEqual([])
     await app.close()
   })
@@ -288,21 +286,20 @@ describe.each(Object.keys(STORES))('content goes with the entries that name it (
     const group = 'a'.repeat(64), key = generateEpochKey(), clock = t.clock
     const { logId } = await createLog(t.host, { creator: t.owner, domains: [
       { domain: 'app', isDefaultDomain: true, topics: ['book'] }, { domain: 'inner', privacy: { content: { group } }, topics: ['note'] }] })
-    const starts = (epochKey: Uint8Array, author = t.owner): SignedFact => {
+    const starts = (epochKey: Uint8Array, author = t.owner): AuthoredEntry => {
       clock.ms++
       return createAuthorityEntry({ logId, author, authorTimeMs: clock.ms, assertions: [{ relation: 'group_epoch', ...groupEpoch(group, epochKey) }] })
     }
     const box = (epochKey: Uint8Array) => sealGroupLockbox({ logId, group, epoch: 1, epochKey, recipientHex: t.owner.id, recipientWrapPublicKey: t.owner.wrapPublicKey })
-    const sealed = async (epochKey: Uint8Array): Promise<JointEntry> => {
+    const inner = async (epochKey: Uint8Array): Promise<JointEntry> => {
       clock.ms++
-      const fact = signFact({ v: 1, author: t.owner.publicKey, authorTime: clock.ms, target: { kind: 'log', logId }, label: group, epoch: 1,
-        parts: [{ kind: 'command', topic: 'note', command: 'add', input: { n: 1 } }] }, t.owner.signingSeed)
-      return { domain: 'inner', encryptedEnvelope: await encryptFactForGroup({ fact, authorSigningSeed: t.owner.signingSeed, groupKey: epochKey, epoch: 1 }) }
+      const fact = written(t.owner, { logId, domain: 'inner', at: clock.ms, commands: [{ topic: 'note', command: 'add', input: { n: 1 } }] })
+      return { domain: 'inner', ...await sealed(fact, t.owner, { group, epoch: 1, key: epochKey }) }
     }
     const file = node(), start = starts(key)
     const entries: JointEntry[] = [
-      { domain: AUTHORITY_DOMAIN, publicFact: start, lockboxes: [await box(key)] },
-      await sealed(key),
+      { domain: AUTHORITY_DOMAIN, ...start, lockboxes: [await box(key)] },
+      await inner(key),
       { domain: 'app', ...t.naming([file], logId) },
     ]
     const stranger = createLogIdentity()
@@ -426,7 +423,7 @@ describe('a joint write on a store that fails', () => {
     await expect(t.host.submitTogether(logId, { entries, content: t.put([file], [file]) })).rejects.toThrow('STORE_DOWN')
     mode = 'ok'
     expect(await t.host.submitTogether(logId, { entries })).toMatchObject({ ok: true })
-    expect((await t.open().pullAfter(logId, 'app', '')).entries.map(e => e.factId)).toEqual(entries.map(e => said(e.entry).said.id))
+    expect((await t.open().pullAfter(logId, 'app', '')).entries.map(e => e.id)).toEqual(entries.map(e => said(e.entry).id))
     expect(await t.served([file])).toEqual([true])
   })
 
@@ -443,6 +440,6 @@ describe('a joint write on a store that fails', () => {
     }
     const both = [joint(t.owner), joint(second)]
     for (const res of await Promise.all(both.map(entries => t.host.submitTogether(logId, { entries })))) expect(res).toMatchObject({ ok: true })
-    expect((await t.host.pullAfter(logId, 'app', '')).entries.map(e => e.factId)).toEqual(both.map(e => said(e[1]!.entry).said.id))
+    expect((await t.host.pullAfter(logId, 'app', '')).entries.map(e => e.id)).toEqual(both.map(e => said(e[1]!.entry).id))
   })
 })

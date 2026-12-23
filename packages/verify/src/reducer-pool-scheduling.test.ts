@@ -15,15 +15,33 @@
  *    comes out identical without a pool, in process, on one worker and on two, with only the
  *    forgeries checked on the session thread when workers run.
  */
-import { give, given } from '../../peer-session/src/entries.fixture.js'
+import { give, given, badlySigned } from '../../peer-session/src/entries.fixture.js'
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest'
 import { bytesToHex, perfCounters, resetPerfCounters, sha256Sync, utf8 } from '@chronolog/canonical'
 import '@chronolog/materializer'
 import { createWorkerReducerHost, type ReducerSandbox, type ReducerWorkerEndpoint, type ToWorker, type WorkerReducerHost } from '@chronolog/materializer/reducer-host'
 import type { DeriveScheduling } from '@chronolog/materializer'
 import {
-  ComputeSkippedError, computePoolCap, JetRegistry, kernelComputeTasks, PREWARM_MIN_CHECKS, prewarmSignatures, runComputeTask, sameComputeValue, SIGNATURE_RECEIPTS_TASK,
-  type ChronologJet, type ComputePriority, type DomainFoldContext, type DomainProgram, type SignatureCheck, type SignedFact, type WireJetReport,
+  ComputeSkippedError,
+  computePoolCap,
+  JetRegistry,
+  kernelComputeTasks,
+  PREWARM_MIN_CHECKS,
+  prewarmSignatures,
+  runComputeTask,
+  sameComputeValue,
+  SIGNATURE_RECEIPTS_TASK,
+  type ChronologJet,
+  type ComputePriority,
+  type DomainFoldContext,
+  type DomainProgram,
+  type SignatureCheck,
+  type WireJetReport,
+  type Entry,
+  decodeAnyEntry,
+  entryId,
+  entryRoot,
+  sealChecks,
 } from '@chronolog/kernel'
 import { clearMLDSA65Memo } from '@chronolog/protocol'
 import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
@@ -34,6 +52,7 @@ import { ModulePrograms } from '../../peer-session/src/log-programs.js'
 import { bindingProgramHash } from '../../peer-session/src/datalog-authority.js'
 import { DEFAULT_INTERPRETER, QUICKJS_INTERPRETER_REF } from '../../peer-session/src/program-registry.js'
 import { createSourceReducerHost } from '../../peer-session/src/test-reducer-host.js'
+import type { AuthoredEntry } from '@chronolog/peer-session'
 
 const TASKS = new Map(kernelComputeTasks.map(task => [task.kind, task]))
 const hosts: WorkerReducerHost[] = []
@@ -243,7 +262,7 @@ describe('one pool: scheduling', () => {
   it('returns a batch in input order whichever part finished first', async () => {
     const { host, workers } = scriptedHost({ maxWorkers: 2 })
     await opened(host)
-    const out = started(host.runBatch<SignatureCheck, readonly string[]>(SIGNATURE_RECEIPTS_TASK, [[], [], [], []].map(() => ({ mldsa: { publicKey: new Uint8Array(1), message: new Uint8Array(0), signature: new Uint8Array(1) } })), { partSize: 1 }))
+    const out = started(host.runBatch<SignatureCheck, readonly string[]>(SIGNATURE_RECEIPTS_TASK, [[], [], [], []].map(() => ({ publicKey: new Uint8Array(1), message: new Uint8Array(0), signature: new Uint8Array(1) })), { partSize: 1 }))
     for (let i = 0; i < 20 && workers.filter(w => w.held.length > 0).length < 2; i++) await tick()
     // Two workers, at the cap, each running one part; the other two parts wait
     expect(workers.map(w => w.held.length)).toEqual([1, 1])
@@ -542,7 +561,7 @@ describe('one pool: scheduling', () => {
     blocker.workers[0]!.release()
     expect(await long).toBe('linux-boot')
     // Fewer checks than PREWARM_MIN_CHECKS: not sent at all
-    const check = { mldsa: { publicKey: new Uint8Array(1), message: new Uint8Array(0), signature: new Uint8Array(1) } }
+    const check = { publicKey: new Uint8Array(1), message: new Uint8Array(0), signature: new Uint8Array(1) }
     const before = workers[0]!.started.length
     expect(await prewarmSignatures(host, Array.from({ length: PREWARM_MIN_CHECKS - 1 }, () => check))).toBe(0)
     expect(workers[0]!.started.length).toBe(before)
@@ -588,15 +607,10 @@ function sessionOptions(genesis: DomainLogGenesis, identity: ReturnType<typeof c
   }
 }
 
-const forged = <T extends { readonly signature: Uint8Array }>(x: T): T => {
-  const signature = x.signature.map((byte, i) => i === 7 ? byte ^ 1 : byte)
-  return { ...x, signature }
-}
-
 describe('one pool: compute tasks on worker threads', () => {
   let genesis: DomainLogGenesis
-  let authorityFacts: readonly SignedFact[]
-  let notes: SignedFact[]
+  let authorityFacts: readonly AuthoredEntry[]
+  let notes: AuthoredEntry[]
   let anchors: AnchorStatement[]
   let readAt: number
 
@@ -605,7 +619,7 @@ describe('one pool: compute tasks on worker threads', () => {
     const owner = createLogIdentity()
     const built = buildLogGenesis({ creator: owner, creatorAccountId: 'owner', createdAtMs: clock.t, finality: POLICY, domains: [DOMAIN] })
     genesis = built.genesis
-    authorityFacts = built.facts
+    authorityFacts = built.entries
     const writer = new LogSession(sessionOptions(genesis, owner, clock))
     await give(writer, 'authority', authorityFacts)
     const ids: string[] = []
@@ -615,7 +629,7 @@ describe('one pool: compute tasks on worker threads', () => {
     }
     clock.t += 5_000
     anchors = [...await writer.publishAnchors()].filter(s => s.domain === 'notes')
-    notes = (await given(writer, 'notes', ids))
+    notes = await given(writer, 'notes', ids)
     readAt = clock.t
     expect(notes).toHaveLength(NOTES)
     expect(anchors.length).toBeGreaterThan(0)
@@ -632,7 +646,7 @@ describe('one pool: compute tasks on worker threads', () => {
   }
 
   it('gives the same receipts in process, on one worker and on two, none for a forgery, without loading QuickJS or SQLite', async () => {
-    const checks: SignatureCheck[] = [...notes.map(fact => ({ fact })), { fact: forged(notes[0]!) }]
+    const checks: SignatureCheck[] = [...notes, badlySigned(notes[0]!)].flatMap(({ entry, keys }) => { const e = decodeAnyEntry(entry) as Entry, id = entryId(e.head, entryRoot(e.seed, e.parts)); return sealChecks(e.seal, { id, copy: id }, keys[0]![1])! })
     const inProcess = createWorkerReducerHost()
     hosts.push(inProcess)
     resetPerfCounters()
@@ -672,8 +686,8 @@ describe('one pool: compute tasks on worker threads', () => {
       resetPerfCounters()
       const reader = new LogSession(sessionOptions(genesis, createLogIdentity(), { t: readAt }, pool))
       const authority = await give(reader, 'authority', authorityFacts)
-      const facts = await give(reader, 'notes', [...notes, forged(notes[3]!)])
-      const anchored = await reader.ingestPeerAnchors('notes', [...anchors, forged(anchors[0]!)])
+      const facts = await give(reader, 'notes', [...notes, badlySigned(notes[3]!)])
+      const anchored = await reader.ingestPeerAnchors('notes', [...anchors, { ...anchors[0]!, signature: anchors[0]!.signature.map((b, i) => i === 7 ? b ^ 1 : b) }])
       outcomes.push({
         authority, facts, anchored,
         state: reader.getEngine('notes').getTopicState('list'),

@@ -8,7 +8,7 @@ import {
   ProgramRejectedError,
   type AuthorityOracle,
   type DomainProgram,
-  type SignedFact,
+  type AuthoredEntry,
   stateRootOf,
 } from '@chronolog/peer-session'
 
@@ -59,8 +59,8 @@ function engine(): DomainFoldEngine {
   return e
 }
 
-const apply = (e: DomainFoldEngine, fact: SignedFact) =>
-  e.fold([{ fact, authority, authorityPosition: 0, timeMs: 0 }])
+const apply = (e: DomainFoldEngine, fact: AuthoredEntry) =>
+  e.fold([{ entry: fact.said, authority, authorityPosition: 0 }])
 
 describe('page-log assumptions refuse a write exactly when its topic moved', () => {
   it('matches the reference model, and a checkpoint carries the last writes', async () => {
@@ -72,25 +72,23 @@ describe('page-log assumptions refuse a write exactly when its topic moved', () 
         // The reference model: each topic's last accepted write, and every write ever accepted per topic
         const last = new Map<Topic, string>()
         const history = new Map<Topic, string[]>()
-        const facts: SignedFact[] = []
+        const facts: AuthoredEntry[] = []
         for (const [i, step] of steps.entries()) {
-          const assumes = step.assumes.map(a => {
+          const expects = step.assumes.map(a => {
             const seen = history.get(a.topic) ?? []
-            const lastOpId = a.kind === 'null' ? null
+            const entry = a.kind === 'null' ? null
               : a.kind === 'current' ? (last.get(a.topic) ?? null)
               // A stale assumption: a write the topic had before its last one, else one it never had
               : (seen.length >= 2 ? seen[seen.length - 2]! : bytesToHex(sha256Sync(utf8(`never:${i}`))))
-            return { topic: a.topic, lastOpId }
+            return { topic: a.topic, entry }
           })
-          const fact = signFact({
-            v: 1, author: author.publicKey, authorTime: i, target: { kind: 'log', logId }, label: 'public',
-            parts: step.topics.map((topic, p) => ({ kind: 'command' as const, topic, command: 'add', input: { n: i, refuse: step.refused && p === 0 } })),
-            nonce: utf8(`n${i}`),
-            ...(assumes.length > 0 ? { assumes } : {}),
-          }, author.signingSeed)
+          const fact = written(author, {
+            logId, domain: 'app', at: i,
+            commands: step.topics.map((topic, p) => ({ topic, command: 'add', input: { n: i, refuse: step.refused && p === 0 } })), expects,
+          })
           facts.push(fact)
           const factId = fact.said.id
-          const holds = assumes.every(a => (last.get(a.topic) ?? null) === a.lastOpId)
+          const holds = expects.every(e => (last.get(e.topic) ?? null) === e.entry)
           const expected = holds && !step.refused
           const outcomes = await apply(full, fact)
           expect(outcomes.every(o => o.status === 'accepted')).toBe(expected)
@@ -112,7 +110,7 @@ describe('page-log assumptions refuse a write exactly when its topic moved', () 
         expect(stateRootOf(resumed!)).toBe(stateRootOf(full))
         for (const fact of facts.slice(cut)) {
           const id = fact.said.id
-          for (let p = 0; p < fact.parts.length; p++) expect(resumed!.getOutcome(id, p)?.status).toBe(full.getOutcome(id, p)?.status)
+          for (let p = 0; p < fact.said.commands.length; p++) expect(resumed!.getOutcome(id, p)?.status).toBe(full.getOutcome(id, p)?.status)
         }
       }),
       { numRuns: 60 },
@@ -122,10 +120,7 @@ describe('page-log assumptions refuse a write exactly when its topic moved', () 
   it('commits the last writes in the state root, so replicas that disagree on them disagree on the root', async () => {
     const one = engine()
     const two = engine()
-    const write = (n: number) => signFact({
-      v: 1, author: author.publicKey, authorTime: n, target: { kind: 'log', logId }, label: 'public',
-      parts: [{ kind: 'command', topic: 'a', command: 'add', input: { n: 0 } }], nonce: utf8(`w${n}`),
-    }, author.signingSeed)
+    const write = (n: number) => written(author, { logId, domain: 'app', at: n, commands: [{ topic: 'a', command: 'add', input: { n: 0 } }] })
     await apply(one, write(1))
     await apply(two, write(2))
     // The same state, written by different writes

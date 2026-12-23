@@ -7,7 +7,7 @@
 // program (here an `io` build) goes through the same rules with `buildContinuation`.
 import { written } from './entries.fixture.js'
 import { readFileSync } from 'node:fs'
-import { buildClaimPart } from '@chronolog/derivations'
+import { claimNote } from '@chronolog/derivations'
 import {
   clearPureWasiProcV3Memo, clearSideBuilds, compileWasmContinuation, compileWasmContinuationSide, putWasiProcV3Descriptor,
   putWasmContinuationProgram, QuickJsSandbox, sideBuildKey, WASI_PROC_V3_DESCRIPTOR_FORMAT, WASI_PROC_V3_PROFILE, WASM_CONTINUATION_BUILD_FORMAT,
@@ -86,11 +86,7 @@ async function page(context: TestContext) {
   const claim = async (identity: ReturnType<typeof createLogIdentity>, key: string, program: WasmContinuationProgram) => {
     const ref = await putWasmContinuationProgram(a.cas, program, 'public')
     await a.session.publishContent([ref.slice('cas:sha256-'.length)])
-    const fact = signFact({
-      v: 1, author: identity.publicKey, authorTime: Date.now(), target: { kind: 'log', logId }, label: 'public',
-      parts: [buildClaimPart({ kind: 'execution', derivationHash: key, outputRoot: ref, runtime: WASM_CONTINUATION_BUILD_FORMAT })],
-      nonce: globalThis.crypto.getRandomValues(new Uint8Array(12)),
-    }, identity.signingSeed)
+    const fact = written(identity, { logId, domain: 'd', at: Date.now(), notes: [claimNote({ kind: 'execution', derivationHash: key, outputRoot: ref, runtime: WASM_CONTINUATION_BUILD_FORMAT })] })
     expect(await host.submitEntry(logId, { domain: 'd', ...fact })).toMatchObject({ ok: true })
     return ref
   }

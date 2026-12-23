@@ -19,7 +19,7 @@ import {
   type AuthorityOracle,
   type DomainFoldContext,
   type DomainProgram,
-  type SignedFact,
+  type AuthoredEntry,
   stateRootOf,
 } from '@chronolog/peer-session'
 
@@ -82,8 +82,8 @@ function engine(): DomainFoldEngine {
   return e
 }
 
-const apply = (e: DomainFoldEngine, fact: SignedFact) =>
-  e.fold([{ fact, authority, authorityPosition: 0, timeMs: 0 }])
+const apply = (e: DomainFoldEngine, fact: AuthoredEntry) =>
+  e.fold([{ entry: fact.said, authority, authorityPosition: 0 }])
 
 const headsOf = (e: DomainFoldEngine) => {
   const h = e.foldHeads()
@@ -102,11 +102,10 @@ describe('page-log fold heads: what the fold keeps of its history, from a checkp
         for (const [i, step] of steps.entries()) {
           const by = AUTHORS[step.author]!
           const timeMs = 1_000 + i
-          const fact = signFact({
-            v: 1, author: by.publicKey, authorTime: timeMs, target: { kind: 'log', logId }, label: 'public',
-            parts: step.topics.map((topic, p) => ({ kind: 'command' as const, topic, command: 'add', input: { refuse: step.refused && p === 0 } })),
-            nonce: utf8(`n${i}`),
-          }, by.signingSeed)
+          const fact = written(by, {
+            logId, domain: 'app', at: timeMs,
+            commands: step.topics.map((topic, p) => ({ topic, command: 'add', input: { refuse: step.refused && p === 0 } })),
+          })
           const factId = fact.said.id
           const before: Seen = {
             topics: Object.fromEntries(TOPICS.map(t => [t, topicHeads.get(t) ?? null])),
@@ -145,10 +144,7 @@ describe('page-log fold heads: what the fold keeps of its history, from a checkp
   it('commits author heads in the state root', async () => {
     const one = engine()
     const two = engine()
-    const write = (by: number, n: number, topic: Topic) => signFact({
-      v: 1, author: AUTHORS[by]!.publicKey, authorTime: n, target: { kind: 'log', logId }, label: 'public',
-      parts: [{ kind: 'command', topic, command: 'add', input: {} }], nonce: utf8(`w${n}`),
-    }, AUTHORS[by]!.signingSeed)
+    const write = (by: number, n: number, topic: Topic) => written(AUTHORS[by]!, { logId, domain: 'app', at: n, commands: [{ topic, command: 'add', input: {} }] })
     // Topic b ends on the same write in both; what differs is who wrote last before it on a
     const shared = write(2, 9, 'b')
     await apply(one, write(0, 1, 'a'))

@@ -54,6 +54,7 @@ import {
   removeDeviceAndRotateGroup,
   reconcilePeerSessions,
   stateRootOf,
+  type AuthoredEntry,
 } from '@chronolog/peer-session'
 import type {
   AuthorityOracle,
@@ -75,6 +76,7 @@ import type {
   WorkloadRevoke,
   DelegationWorkloadInput,
 } from '@chronolog/peer-session'
+import { ProgramRejectedError } from '@chronolog/kernel'
 
 /** Manual clock for the service and devices: tests set the time rather than pass it to each call. */
 const clock = { ms: 0, now: (): number => clock.ms, set(ms: number): void { clock.ms = ms } }
@@ -1068,13 +1070,13 @@ describe('Adversarial Chaos & Property-Fuzz Verification Suite', () => {
   })
 
   // =========================================================================
-  // 5. Sovereign 3-Layer Fuel & Atomic In-App Upgrade Chaos
+  // 5. Fuel in three layers
   // =========================================================================
-  describe('5. Sovereign 3-Layer Fuel & Atomic In-App Upgrade Chaos', () => {
-    it('enforces zero partial state/binding corruption, exact UsageVector preservation on rollback, and the per-fact fuel limit across 40 randomized traces', async () => {
+  describe('5. Fuel in three layers', () => {
+    it('leaves no partial state behind, exact UsageVector preservation on rollback, and the per-fact fuel limit across 40 randomized traces', async () => {
       const rng = mulberry32(0x60f0_e100)
-      const logId = bytesToHex(sha256Sync(utf8('chaos:fuel-upgrade-log')))
-      const author = ID_POOL.foldAuthor
+      const logId = bytesToHex(sha256Sync(utf8('chaos:fuel-log')))
+      const signer = { publicKey: ID_POOL.foldAuthor.pub, signingSeed: ID_POOL.foldAuthor.seed }
 
       interface AppState {
         readonly version: number
@@ -1085,13 +1087,7 @@ describe('Adversarial Chaos & Property-Fuzz Verification Suite', () => {
       }
 
       const hV1 = bytesToHex(sha256Sync(utf8('chaos:prog:v1')))
-      const hV2Good = bytesToHex(sha256Sync(utf8('chaos:prog:v2-good')))
-      const hV2BadVerify = bytesToHex(sha256Sync(utf8('chaos:prog:v2-bad-verify')))
-      const hV2BadFrozen = bytesToHex(sha256Sync(utf8('chaos:prog:v2-bad-frozen')))
-      const hV2BadAppend = bytesToHex(sha256Sync(utf8('chaos:prog:v2-bad-append')))
-      const hV2GasHog = bytesToHex(sha256Sync(utf8('chaos:prog:v2-gas-hog')))
-
-      const makeReducer = (versionTag: number): DomainProgram['reduce'] => (state, cmd, input, ctx) => {
+      const reduce: DomainProgram['reduce'] = (state, cmd, input, ctx) => {
         const s = state as AppState
         const rec = (input ?? {}) as Record<string, unknown>
         const sqlN = typeof rec['sqlSteps'] === 'number' ? rec['sqlSteps'] : 0
@@ -1109,103 +1105,21 @@ describe('Adversarial Chaos & Property-Fuzz Verification Suite', () => {
             state: {
               ...s,
               auditLog: [...s.auditLog, entry],
-              registry: { ...s.registry, [regKey]: `v${versionTag}:${entry}` },
+              registry: { ...s.registry, [regKey]: `v1:${entry}` },
               counter: s.counter + 1,
             },
           }
         }
-        if (cmd === 'tamper_frozen') {
-          return { state: { ...s, meta: { genesisTag: 'MUTATED_GENESIS' } } }
-        }
-        if (cmd === 'truncate_audit') {
-          return { state: { ...s, auditLog: s.auditLog.slice(0, Math.max(0, s.auditLog.length - 1)) } }
-        }
-        if (cmd === 'mutate_audit_elem') {
-          const copy = [...s.auditLog]
-          if (copy.length > 0) copy[0] = 'CORRUPTED'
-          return { state: { ...s, auditLog: copy } }
-        }
-        if (cmd === 'overwrite_registry') {
-          const keys = Object.keys(s.registry)
-          const target = keys[0] ?? 'init'
-          return { state: { ...s, registry: { ...s.registry, [target]: 'OVERWRITTEN' } } }
-        }
-        if (cmd === 'break_verify') {
-          return { state: { ...s, counter: -999 } }
-        }
+        // Refused after it has used up some fuel
+        if (cmd === 'refuse') throw new ProgramRejectedError('chaos:refused')
         return { state: s }
       }
 
-      const commonVerify: NonNullable<DomainProgram['verify']> = (before, after) => {
-        const b = before as AppState
-        const a = after as AppState
-        return a.counter >= b.counter && a.counter >= 0 && a.meta.genesisTag === b.meta.genesisTag &&
-          b.auditLog.every((entry, i) => a.auditLog[i] === entry) && Object.entries(b.registry).every(([k, v]) => a.registry[k] === v)
-      }
-
-      const progV1: DomainProgram = { hash: hV1, reduce: makeReducer(1), verify: commonVerify }
-      const progV2Good: DomainProgram = {
-        hash: hV2Good,
-        reduce: makeReducer(2),
-        migrate(prev, _input, ctx) {
-          const s = prev as AppState
-          ctx.meter.charge('sqlSteps', 15)
-          ctx.meter.charge('pageReads', 2)
-          return { ...s, version: s.version + 1, auditLog: [...s.auditLog, `migrated->v${s.version + 1}`] }
-        },
-        verify: (before, after, ctx) => {
-          const b = before as AppState
-          const a = after as AppState
-          return a.version >= b.version && commonVerify(before, after, ctx) === true
-        },
-      }
-      const progV2BadVerify: DomainProgram = {
-        hash: hV2BadVerify,
-        reduce: makeReducer(2),
-        migrate(prev, _input, ctx) {
-          const s = prev as AppState
-          ctx.meter.charge('sqlSteps', 12)
-          return { ...s, version: s.version + 1, counter: -1 }
-        },
-        verify: commonVerify,
-      }
-      const progV2BadFrozen: DomainProgram = {
-        hash: hV2BadFrozen,
-        reduce: makeReducer(2),
-        migrate(prev, _input, ctx) {
-          const s = prev as AppState
-          ctx.meter.charge('sqlSteps', 8)
-          return { ...s, meta: { genesisTag: 'ILLEGAL_REWRITE' } }
-        },
-        verify: commonVerify,
-      }
-      const progV2BadAppend: DomainProgram = {
-        hash: hV2BadAppend,
-        reduce: makeReducer(2),
-        migrate(prev, _input, ctx) {
-          const s = prev as AppState
-          ctx.meter.charge('sqlSteps', 9)
-          return { ...s, auditLog: [] }
-        },
-        verify: commonVerify,
-      }
-      const progV2GasHog: DomainProgram = {
-        hash: hV2GasHog,
-        reduce: makeReducer(2),
-        migrate(prev, _input, ctx) {
-          const s = prev as AppState
-          ctx.meter.charge('sqlSteps', 5)
-          ctx.meter.charge('pageWrites', 50) // 25,600 fuel -> always OOG under tight budget!
-          return { ...s, version: s.version + 1 }
-        },
-        verify: commonVerify,
-      }
+      const program: DomainProgram = { hash: hV1, reduce }
 
       let totalAccepted = 0
       let totalRejected = 0
       let totalOog = 0
-      let totalUpgradeSuccesses = 0
-      let totalUpgradeRollbacks = 0
 
       for (let trace = 0; trace < 40; trace += 1) {
 
@@ -1222,9 +1136,7 @@ describe('Adversarial Chaos & Property-Fuzz Verification Suite', () => {
           logId: 'b'.repeat(64),
           costSchedule: schedule,
         })
-        for (const prog of [progV1, progV2Good, progV2BadVerify, progV2BadFrozen, progV2BadAppend, progV2GasHog]) {
-          engine.registerProgram(prog)
-        }
+        engine.registerProgram(program)
         const initialState: AppState = {
           version: 1,
           meta: { genesisTag: `genesis-${trace}` },
@@ -1234,13 +1146,11 @@ describe('Adversarial Chaos & Property-Fuzz Verification Suite', () => {
         }
         engine.bindInitial('ledger', hV1, initialState)
 
-        let canBind = true
-        let bindSealed = false
         let currentBudgetMax = 2_000
 
         const oracle: AuthorityOracle = {
-          can: (_p, action) => (action === 'bind' ? canBind : true),
-          isSealed: (cap) => (cap === 'bind' ? bindSealed : false),
+          can: () => true,
+          isSealed: () => false,
           fuelBudget: () => ({ mode: 'metered', max: currentBudgetMax }),
         }
 
@@ -1252,11 +1162,9 @@ describe('Adversarial Chaos & Property-Fuzz Verification Suite', () => {
           const prevStateSnap = structuredClone(engine.getTopicState('ledger'))
 
           currentBudgetMax = randInt(rng, 400, 3_000)
-          canBind = rng() < 0.8
-          bindSealed = rng() < 0.15
 
           const opRoll = rng()
-          let fact: ReturnType<typeof signFact>
+          let fact: AuthoredEntry
           let expectStatus: 'accepted' | 'rejected' | 'fuel_exhausted'
           let expectedUsageMin: Partial<UsageVector> = {}
 
@@ -1266,107 +1174,27 @@ describe('Adversarial Chaos & Property-Fuzz Verification Suite', () => {
             const pageReads = randInt(rng, 0, 3)
             const neededFuel = 5 * schedule.weights.jsTicks + sqlSteps * schedule.weights.sqlSteps + pageReads * schedule.weights.pageReads
             currentBudgetMax = neededFuel + randInt(rng, 0, 500)
-            fact = signFact(
-              {
-                v: 1,
-                author: author.pub,
-                authorTime: 1000 + step,
-                target: { kind: 'log', logId },
-                label: 'public',
-                parts: [
-                  {
-                    kind: 'command',
-                    topic: 'ledger',
-                    command: 'append',
-                    input: { entry: `e-${step}`, regKey: `k-${trace}-${step}`, sqlSteps, pageReads },
-                  },
-                ],
-              },
-              author.seed,
-            )
+            fact = written(signer, { logId, domain: 'app', at: 1000 + step, commands: [{ topic: 'ledger', command: 'append', input: { entry: `e-${step}`, regKey: `k-${trace}-${step}`, sqlSteps, pageReads } }] })
             expectStatus = 'accepted'
             expectedUsageMin = { jsTicks: 5, sqlSteps, pageReads }
           } else if (opRoll < 0.50) {
-            // verify(before, after) violation -> rejected + 100% rollback!
-            const badCmd = pick(rng, ['tamper_frozen', 'truncate_audit', 'mutate_audit_elem', 'overwrite_registry', 'break_verify'])
+            // Refused by the program: all it wrote is gone
             const sqlSteps = randInt(rng, 1, 10)
             currentBudgetMax = 2_000
-            fact = signFact(
-              {
-                v: 1,
-                author: author.pub,
-                authorTime: 1000 + step,
-                target: { kind: 'log', logId },
-                label: 'public',
-                parts: [{ kind: 'command', topic: 'ledger', command: badCmd, input: { sqlSteps } }],
-              },
-              author.seed,
-            )
+            fact = written(signer, { logId, domain: 'app', at: 1000 + step, commands: [{ topic: 'ledger', command: 'refuse', input: { sqlSteps } }] })
             expectStatus = 'rejected'
             expectedUsageMin = { jsTicks: 5, sqlSteps }
-          } else if (opRoll < 0.70) {
+          } else {
             // Guaranteed out-of-gas command (`vm:fuel_exhausted`) -> rolled back + UsageVector preserved + fee charged!
             const gasLimit = randInt(rng, 60, 450)
             const sqlSteps = randInt(rng, 1, 5)
             const pageWrites = randInt(rng, 2, 6) // >= 1024 fuel > gasLimit
-            fact = signFact(
-              {
-                v: 1,
-                author: author.pub,
-                authorTime: 1000 + step,
-                target: { kind: 'log', logId },
-                label: 'public',
-                parts: [
-                  {
-                    kind: 'command',
-                    topic: 'ledger',
-                    command: 'append',
-                    input: { entry: 'OOG_NEVER_COMMITTED', sqlSteps, pageWrites },
-                    gasLimit,
-                  },
-                ],
-              },
-              author.seed,
-            )
+            fact = written(signer, { logId, domain: 'app', at: 1000 + step, commands: [{ topic: 'ledger', command: 'append', input: { entry: 'OOG_NEVER_COMMITTED', sqlSteps, pageWrites }, fuel: gasLimit }] })
             expectStatus = 'fuel_exhausted'
             expectedUsageMin = { jsTicks: 5, sqlSteps, pageWrites }
-          } else {
-            // Atomic in-app `upgrade` (mix of good, bad-verify, bad-frozen, bad-append, gas-hog, unauthorized/sealed)
-            const upgradeKind = pick(rng, ['good', 'bad-verify', 'bad-frozen', 'bad-append', 'gas-hog'] as const)
-            const targetHash =
-              upgradeKind === 'good'
-                ? hV2Good
-                : upgradeKind === 'bad-verify'
-                  ? hV2BadVerify
-                  : upgradeKind === 'bad-frozen'
-                    ? hV2BadFrozen
-                    : upgradeKind === 'bad-append'
-                      ? hV2BadAppend
-                      : hV2GasHog
-            currentBudgetMax = upgradeKind === 'gas-hog' ? 500 : 2_000
-            fact = signFact(
-              {
-                v: 1,
-                author: author.pub,
-                authorTime: 1000 + step,
-                target: { kind: 'log', logId },
-                label: 'public',
-                parts: [{ kind: 'upgrade', topic: 'ledger', newProgramHash: targetHash, migrationInput: { step } }],
-              },
-              author.seed,
-            )
-            if (!canBind || bindSealed) {
-              expectStatus = 'rejected'
-            } else if (upgradeKind === 'good') {
-              expectStatus = 'accepted'
-            } else if (upgradeKind === 'gas-hog') {
-              expectStatus = 'fuel_exhausted'
-            } else {
-              expectStatus = 'rejected'
-            }
           }
 
-          const batchRes = await engine.fold([{ fact, authority: oracle, authorityPosition: step + 1, timeMs: 1000 + step }])
+          const batchRes = await engine.fold([{ entry: fact.said, authority: oracle, authorityPosition: step + 1 }])
           const outcome = batchRes[0]!
           expect(outcome.status).toBe(expectStatus)
 
@@ -1378,17 +1206,12 @@ describe('Adversarial Chaos & Property-Fuzz Verification Suite', () => {
           if (expectStatus === 'accepted') {
             totalAccepted += 1
             expect(outcome.totalFuel).toBe(computeTotalFuel(outcome.usage, schedule))
-            if (fact.parts[0]?.kind === 'upgrade') {
-              totalUpgradeSuccesses += 1
-              expect(engine.getBinding('ledger')).toBe(hV2Good)
-            }
           } else {
             // ZERO partial state OR binding corruption on rollback!
             expect(stateRootOf(engine)).toBe(prevRoot)
             expect(engine.getBinding('ledger')).toBe(prevBinding)
             expect(engine.getTopicState('ledger')).toEqual(prevStateSnap)
 
-            if (fact.parts[0]?.kind === 'upgrade') totalUpgradeRollbacks += 1
             if (expectStatus === 'fuel_exhausted') {
               totalOog += 1
               // Exact UsageVector preserved on OOG rollback & totalFuel capped at effective budget!
@@ -1415,14 +1238,11 @@ describe('Adversarial Chaos & Property-Fuzz Verification Suite', () => {
         // A fact whose parts together pass perFactMaxFuel is refused whole; its neighbours, each
         // with a fact's own fuel, are not (3604 fuel a part, each reserving 4000 of 10000)
         currentBudgetMax = 4_000
-        const heavy = (n: number, parts: number) => signFact({
-          v: 1, author: author.pub, authorTime: 9500 + n, target: { kind: 'log', logId }, label: 'public',
-          parts: Array.from({ length: parts }, (_, i) => ({
-            kind: 'command' as const, topic: 'ledger', command: 'append', gasLimit: 4_000,
-            input: { entry: `heavy-${n}-${i}`, regKey: `hk-${trace}-${n}-${i}`, pageWrites: 7 },
-          })),
-        }, author.seed)
-        const heavyRes = await engine.fold([heavy(0, 2), heavy(1, 3), heavy(2, 2)].map(fact => ({ fact, authority: oracle, authorityPosition: 99, timeMs: 9500 })))
+        const heavy = (n: number, parts: number) => written(signer, {
+          logId, domain: 'app', at: 9500 + n,
+          commands: Array.from({ length: parts }, (_, i) => ({ topic: 'ledger', command: 'append', fuel: 4_000, input: { entry: `heavy-${n}-${i}`, regKey: `hk-${trace}-${n}-${i}`, pageWrites: 7 } })),
+        })
+        const heavyRes = await engine.fold([heavy(0, 2), heavy(1, 3), heavy(2, 2)].map(fact => ({ entry: fact.said, authority: oracle, authorityPosition: 99 })))
         expect(heavyRes.map(o => o.reason)).toEqual([undefined, undefined, 'ATOMIC_FACT_ROLLED_BACK', 'ATOMIC_FACT_ROLLED_BACK', 'FACT_FUEL_EXCEEDED', undefined, undefined])
       }
 
@@ -1434,8 +1254,6 @@ describe('Adversarial Chaos & Property-Fuzz Verification Suite', () => {
       expect(totalAccepted).toBeGreaterThan(60)
       expect(totalRejected).toBeGreaterThan(60)
       expect(totalOog).toBeGreaterThan(40)
-      expect(totalUpgradeSuccesses).toBeGreaterThan(5)
-      expect(totalUpgradeRollbacks).toBeGreaterThan(20)
     }, 120_000)
   })
 

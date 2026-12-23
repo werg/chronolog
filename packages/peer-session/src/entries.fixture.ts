@@ -1,30 +1,32 @@
-import { hexToBytes, KEY_SCHEME } from '@chronolog/canonical'
-import { decodeAnyEntry, encodeEntry, readEntry, signDrafts, type EntryDraft, type LogEntry } from '@chronolog/kernel'
+import { hexToBytes, KEY_SCHEME, principalIdSync } from '@chronolog/canonical'
+import { mldsa65PublicKeyFromSeedSync } from '@chronolog/crypto'
+import { decodeAnyEntry, encodeEntry, encodeSentEntry, entryContents, entryCopy, entryId, entryPart, entryRoot, readEntry, sealEntries, showPart, signDrafts, type Entry, type EntryDraft, type LogEntry } from '@chronolog/kernel'
 import type { AuthoredEntry } from './datalog-authority.js'
-import type { TakeOptions } from './entry-log.js'
+import { sealFor, type TakeOptions } from './entry-log.js'
 import type { LogPrincipalIdentity } from './log-session-identity.js'
 import type { LogSession } from './log-session.js'
 import type { GivenEntry, PeerIngestResult } from './log-session-types.js'
 
-export interface WrittenDraft extends EntryDraft { readonly logId: string; readonly domain: string; readonly at: number }
+export interface WrittenDraft extends Omit<EntryDraft, 'takes'> { readonly logId: string; readonly domain: string; readonly at: number; readonly takes?: Pick<GivenEntry, 'entry'> }
 
 /** An entry by `author`, as anybody can give it to a service or a peer. */
-export function written(author: Pick<LogPrincipalIdentity, 'publicKey' | 'signingSeed'>, { logId, ...draft }: WrittenDraft): AuthoredEntry {
-  const entry = signDrafts(author, [{ log: hexToBytes(logId), ...draft }])[0]!
+export function written(author: Pick<LogPrincipalIdentity, 'publicKey' | 'signingSeed'>, { logId, takes, ...draft }: WrittenDraft): AuthoredEntry {
+  const entry = signDrafts(author, [{ log: hexToBytes(logId), ...draft, ...(takes === undefined ? {} : { takes: openly(takes.entry) }) }])[0]!
   return { entry: encodeEntry(entry), keys: [[KEY_SCHEME, author.publicKey]], said: readEntry(entry) }
 }
 
-/** What an entry in clear says. */
-export function said(entry: Uint8Array | undefined): LogEntry {
-  const open = decodeAnyEntry(entry!)
+function openly(entry: Uint8Array): Entry {
+  const open = decodeAnyEntry(entry)
   if ('sealing' in open) throw new Error('it is sealed')
-  return readEntry(open)
+  return open
 }
+
+/** What an entry in clear says. */
+export const said = (entry: Uint8Array | undefined): LogEntry => readEntry(openly(entry!))
 
 /** `entry` with another signature than its author's. */
 export function badlySigned<E extends GivenEntry>(entry: E): E {
-  const open = decodeAnyEntry(entry.entry)
-  if ('sealing' in open) throw new Error('it is sealed')
+  const open = openly(entry.entry)
   const signatures = open.seal.signatures.map(s => s.map((b, i) => i === 40 ? b ^ 1 : b))
   return { ...entry, entry: encodeEntry({ ...open, seal: { ...open.seal, signatures } }) }
 }
@@ -34,12 +36,25 @@ export const give = (session: Pick<LogSession, 'ingestPeerEntries'>, domain: str
   session.ingestPeerEntries(domain, entries.map(e => e.entry), { ...options, keys: entries.flatMap(e => e.keys) })
 
 /** What `session` gives a link of these copies, each with the keys of who signed it. */
-export async function given(session: Pick<LogSession, 'peerEntries'>, domain: string, copies: readonly string[]): Promise<(GivenEntry & { readonly copy: string })[]> {
+export async function given(session: Pick<LogSession, 'peerEntries'>, domain: string, copies: readonly string[]): Promise<(AuthoredEntry & { readonly copy: string })[]> {
   const { entries, keys } = await session.peerEntries(domain, copies)
-  return entries.map(e => ({ ...e, keys }))
+  return entries.map(e => ({ ...e, keys, get said() { return said(e.entry) } }))
 }
 
 /** The entry `id` with all somebody else needs to check it. */
 export const held = (session: Pick<LogSession, 'heldEntries'>, domain: string, id: string): AuthoredEntry | undefined =>
   session.heldEntries(domain)?.find(e => e.said.id === id)
 
+
+/** `entry` as its author seals it for a group. `hidden`: the author's pseudonym in it, which is then all that others see of who wrote it. */
+export async function sealed(entry: AuthoredEntry, author: Pick<LogPrincipalIdentity, 'signingSeed'>, { group, epoch, key, hidden }: { readonly group: string; readonly epoch: number; readonly key: Uint8Array; readonly hidden?: Uint8Array }): Promise<GivenEntry> {
+  let { head, seed, parts } = openly(entry.entry), keys = entry.keys, signer = author.signingSeed
+  if (hidden !== undefined) {
+    const as = mldsa65PublicKeyFromSeedSync(hidden)
+    head = { ...head, by: principalIdSync(as), at: null }; seed = new Uint8Array(32).fill(7); parts = [...parts[0]?.[0] === 'content' ? [parts[0]] : [], entryPart(openly(entry.entry))]
+    keys = [[KEY_SCHEME, as]]; signer = hidden
+  }
+  const id = entryId(head, entryRoot(seed, parts)), content = parts[0]?.[0] === 'content' ? showPart(seed, parts, 0) : null
+  const sealing = await sealFor(group, epoch, key, entryContents(seed, parts), id), [seal] = sealEntries([entryCopy(id, sealing)], signer)
+  return { entry: encodeSentEntry({ head, root: entryRoot(seed, parts), content, sealing, seal: seal! }), keys }
+}

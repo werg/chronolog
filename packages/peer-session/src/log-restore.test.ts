@@ -1,4 +1,5 @@
-import { said } from './entries.fixture.js'
+import type { WholeKey } from './log-keys.js'
+import { said, badlySigned } from './entries.fixture.js'
 import { DatabaseSync } from 'node:sqlite'
 import { MemoryBytesStore } from '@chronolog/records'
 import { bytesToHex, utf8 } from '@chronolog/canonical'
@@ -85,23 +86,23 @@ const restoreRequest = (logId: string, step: RestoreStep, signer: LogPrincipalId
 
 /** Every entry of every domain a service holds, as its readers get them, in authored order. */
 async function historyOf(service: Pick<LogServiceApi,'pullAfter'>, genesis: DomainLogGenesis) {
-  const out = new Map<string,{entries: StoredLogEntry[]}>()
+  const out = new Map<string, { entries: StoredLogEntry[]; keys: WholeKey[] }>()
   for (const domain of ['authority', ...genesis.domains.map(d => d.domain)]) {
-    const entries: StoredLogEntry[] = []
+    const entries: StoredLogEntry[] = [], keys: WholeKey[] = []
     let cursor = ''
     for (;;) {
       const page = await service.pullAfter(genesis.logId, domain, cursor, domain === 'team' ? { reader: pullRequest(genesis.logId,domain) } : {})
-      entries.push(...page.entries)
+      entries.push(...page.entries); keys.push(...page.keys)
       if (!page.more) break
       cursor = page.next
     }
     // The service's own cursor is no order of the log: compare in authored order
-    entries.sort((a, b) => a.authorTime - b.authorTime || (a.factId < b.factId ? -1 : a.factId > b.factId ? 1 : 0))
-    out.set(domain,{entries})
+    entries.sort((a, b) => a.at - b.at || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0))
+    out.set(domain, { entries, keys })
   }
   return out
 }
-const sourceOf = (genesis: DomainLogGenesis, history: Awaited<ReturnType<typeof historyOf>>) => ({genesis, entries:[...history.values()].flatMap(r => r.entries)})
+const sourceOf = (genesis: DomainLogGenesis, history: Awaited<ReturnType<typeof historyOf>>) => ({genesis, entries: [...history.values()].flatMap(r => r.entries), keys: [...history.values()].flatMap(r => r.keys) })
 
 const wire = (v: unknown) => bytesToHex(encodeKernelCbor(v))
 
@@ -196,7 +197,7 @@ describe('restoring a log onto its service', () => {
     expect((await memberSession.syncWithHost()).rejected).toEqual([])
     const team = (await historyOf(restored, genesis)).get('team')!.entries
     expect(team).toHaveLength(before.get('team')!.entries.length + 1)
-    expect(team.at(-2)!.factId).toBe(teamTip.factId)
+    expect(team.at(-2)!.id).toBe(teamTip.id)
     expect((await ownerSession.syncWithHost()).rejected).toEqual([])
     const texts = (s: LogSession, domain: string, topic: string) => (s.getEngine(domain).getTopicState(topic) as { text: string }[]).map(n => n.text)
     expect(texts(ownerSession, 'team', 'notes')).toEqual(['team-0', 'team-1', 'team-2', 'team-3', 'after'])
@@ -414,9 +415,9 @@ describe('restoring a log onto its service', () => {
     const logId = genesis.logId
     await service.beginRestore({ genesis, request: restoreRequest(logId, 'begin') })
     const auth = before.get('authority')!
-    await service.restoreRecords(logId, { domain: 'authority', entries: auth.entries.slice(0, 3) }, restoreRequest(logId, 'records'))
+    await service.restoreRecords(logId, { domain: 'authority', entries: auth.entries.slice(0, 3), keys: auth.keys }, restoreRequest(logId, 'records'))
     // A page sent again is taken as already staged
-    const progress = await service.restoreRecords(logId, { domain: 'authority', entries: auth.entries.slice(0, 3) }, restoreRequest(logId, 'records'))
+    const progress = await service.restoreRecords(logId, { domain: 'authority', entries: auth.entries.slice(0, 3), keys: auth.keys }, restoreRequest(logId, 'records'))
     expect(progress['authority']).toBe(3)
     await restoreLog({ service, history: sourceOf(genesis, before), signer: owner, now })
     expect((await historyOf(service, genesis)).get('feed')!.entries.map(wire)).toEqual(before.get('feed')!.entries.map(wire))
@@ -466,17 +467,17 @@ describe('restoring a log onto its service', () => {
     it('a tampered entry', async () => {
       const service = await begun()
       const entries = feed().entries.map((e, i) =>
-        i === 1 ? ({ ...e, publicFact: { ...said(e.entry), parts: [{ ...said(e.entry).parts[0]!, input: { text: 'forged' } }] } } as StoredLogEntry) : e,
+        i === 1 ? { ...e, entry: badlySigned({ entry: e.entry!, keys: [] }).entry } : e,
       )
-      await expect(records(service, { domain: 'feed', entries })).rejects.toThrow(/RESTORE_ENTRY_INVALID/u)
+      await expect(records(service, { domain: 'feed', entries, keys: feed().keys })).rejects.toThrow(/RESTORE_ENTRY_INVALID/u)
       const entry = feed().entries[0]!
       // An author time other than the one its author signed
-      await expect(records(service, {domain: 'feed', entries: [{...entry, authorTime: entry.authorTime + 1}]})).rejects.toThrow(/RESTORE_ENTRY_INVALID/u)
+      await expect(records(service, {domain: 'feed', entries: [{ ...entry, at: entry.at + 1 }], keys: feed().keys })).rejects.toThrow(/RESTORE_ENTRY_INVALID/u)
     })
 
     it('restores a presented subset without claiming completeness', async () => {
       const service = await begun()
-      await records(service,{domain:'feed',entries:feed().entries.slice(1)})
+      await records(service,{domain:'feed',entries: feed().entries.slice(1), keys: feed().keys})
       await service.completeRestore(logId(), restoreRequest(logId(), 'complete'))
       expect((await historyOf(service, genesis)).get('feed')!.entries).toEqual(feed().entries.slice(1))
     })

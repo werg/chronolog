@@ -94,7 +94,7 @@ async function refoldedCopy(store: MemoryBytesStore): Promise<MemoryBytesStore> 
 /** Everything a fold leaves that a reader can see: state root and state, outcomes. */
 function foldOf(app: LogApplicationSession) {
   const engine = app.session.getEngine('app')
-  const outcomes = [...engine.listOutcomes()].sort((a, b) => `${a.factId}:${a.partIndex}`.localeCompare(`${b.factId}:${b.partIndex}`))
+  const outcomes = [...engine.listOutcomes()].sort((a, b) => `${a.factId}:${a.index}`.localeCompare(`${b.factId}:${b.index}`))
   return { root: stateRootOf(engine), state: engine.exportState(), outcomes }
 }
 
@@ -313,7 +313,7 @@ describe('the live fold goes on from itself', () => {
     await rebind(LEDGER, 'extra')
     await app.sync()
     const bound = app.session.authority!.bindings(Number.MAX_SAFE_INTEGER)
-    const bindTime = Math.max(...app.session.heldEntries('authority')!.map(f => f.authorTime ?? 0))
+    const bindTime = Math.max(...app.session.heldEntries('authority')!.map(f => f.said.head.at ?? 0))
     expect(bindTime).toBeGreaterThan(tip + STEP_MS)
     expect([...bound.values()].some(b => b.topics.includes('ledger'))).toBe(true)
     // A live engine holding the newer binding cannot append this older write.

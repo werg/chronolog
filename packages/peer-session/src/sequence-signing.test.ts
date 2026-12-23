@@ -52,7 +52,7 @@ async function copied(from: MemoryBytesStore): Promise<MemoryBytesStore> {
 /** An owner who writes, and what a sequencer's machine keeps. `machine` is that machine's process, started anew each time. */
 async function ordered() {
   const clock = { t: 1_000_000 }, owner = createLogIdentity(), device = createLogIdentity(), sequencer = createLogIdentity()
-  const { genesis, facts } = buildLogGenesis({
+  const { genesis, entries: facts } = buildLogGenesis({
     creator: owner, creatorAccountId: 'owner', createdAtMs: clock.t, finality: POLICY,
     domains: [{ domain: 'notes', isDefaultDomain: true, topics: ['list'], finality: sequencerPolicy(sequencer.publicKeyHex, TIMING) }],
     initialAuthority: [...admitAs(device.publicKeyHex, 'reader')],

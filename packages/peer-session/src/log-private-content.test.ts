@@ -4,9 +4,8 @@ import { casRef, ContentAddressedStore, contentListNodes, encodeGitCommitPayload
 import { describe, expect, it } from 'vitest'
 import { stateRootOf } from './domain-tree.js'
 import { LogApplicationSession } from './log-application.js'
-import { computeIntentId, encodeEnvelopeOuterPayload, verifyEnvelopeOuter, type UnsignedFact } from '@chronolog/kernel'
 import { signMLDSA65Sync } from '@chronolog/protocol/primitives'
-import { LogService, LogSession, createLog, createLogIdentity, decryptFactFromGroup, encryptFactForGroup, generateEpochKey, groupEpoch } from './log-session.js'
+import { LogService, LogSession, createLog, createLogIdentity, generateEpochKey, groupEpoch } from './log-session.js'
 import { notaryPolicy } from './log-anchors.js'
 
 /** The test logs' settlement window: long enough for a write to reach the signer on a loaded machine. */
@@ -210,30 +209,4 @@ export default {
       await page.close()
     }
   }, 120_000)
-
-  it('the envelope carries the sealed fact\'s declarations in clear, signed and bound to the fact', async () => {
-    const author = createLogIdentity()
-    const key = generateEpochKey()
-    const group = 'b2'.repeat(32)
-    const unsigned: UnsignedFact = {
-      v: 1, author: author.publicKey, authorTime: 1, target: { kind: 'log', logId: 'c3'.repeat(32) }, label: group, epoch: 1,
-      parts: [{ kind: 'command', topic: 't', command: 'do', input: { attachment: { profile: 'authored-content-v1', applicationId: 'c3'.repeat(32), id: 'd4'.repeat(32), epoch: 1, bytes: 1, mediaType: 'text/plain' } } }],
-      content: ['d4'.repeat(32)],
-    }
-    const fact = signFact(unsigned, author.signingSeed)
-    // The declarations are the write's: part of its intent
-    expect(computeIntentId(unsigned)).not.toBe(computeIntentId({ ...unsigned, content: ['e5'.repeat(32)] }))
-    expect(() => signFact({ ...unsigned, content: ['e5'.repeat(32), 'd4'.repeat(32)] }, author.signingSeed)).toThrow(/CODEC_INVALID_CONTENT|content ids/u)
-    const env = await encryptFactForGroup({ fact, authorSigningSeed: author.signingSeed, groupKey: key, epoch: 1 })
-    expect(env.content).toEqual(['d4'.repeat(32)])
-    expect(verifyEnvelopeOuter(env).ok).toBe(true)
-    expect((await decryptFactFromGroup(env, key)).content).toEqual(['d4'.repeat(32)])
-    // Changed in transit: the outer signature no longer holds
-    expect(verifyEnvelopeOuter({ ...env, content: ['e5'.repeat(32)] }).ok).toBe(false)
-    // Re-signed by the author over other declarations than the sealed fact's: no replica folds it
-    const relabelled = { ...env, content: ['e5'.repeat(32)] }
-    const forged = { ...relabelled, authorSignature: signMLDSA65Sync(author.signingSeed, encodeEnvelopeOuterPayload(relabelled)) }
-    expect(verifyEnvelopeOuter(forged).ok).toBe(true)
-    await expect(decryptFactFromGroup(forged, key)).rejects.toThrow('DECRYPTED_FACT_CONTENT_MISMATCH')
-  })
 })

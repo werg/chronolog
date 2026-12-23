@@ -129,7 +129,7 @@ describe('page-log request identity and capabilities (Layer 3)', () => {
       for (const s of steps) {
         const before = engine.getTopicState('source')
         const res = await session.authorCommand({
-          domain: 'app', topic: 'source', command: 'push', commandId: s.cmd, authorTimeMs: at += 10,
+          domain: 'app', topic: 'source', command: 'push', request: { id: s.cmd }, authorTimeMs: at += 10,
           input: { action: 'push', ref: 'refs/heads/main', newSha: CHAIN[s.target]!.sha, expectedOldSha: s.expected === null ? null : CHAIN[s.expected]!.sha,
             ...(s.force ? { force: true } : {}), commits: CHAIN.slice(0, s.target + 1).map(c => c.item) },
           more: [{ topic: 'probe', command: 'note', input: null }],

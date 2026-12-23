@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import * as fc from 'fast-check'
-import { encodeKernelCbor } from '@chronolog/kernel'
+import { encodeKernelCbor, type LogEntry } from '@chronolog/kernel'
 import {
   genesisSigners,
   STANDARD_AUTHORITY_RULES_REF,
@@ -30,6 +30,7 @@ import {
   type AuthorityGenesis,
   type GenesisGrant,
   type LogPrincipalIdentity,
+  type AuthoredEntry,
 } from '@chronolog/peer-session'
 
 const LOG = 'e'.repeat(64)
@@ -343,7 +344,7 @@ describe('quorum governance (Layer 3)', () => {
     await fc.assert(fc.asyncProperty(fc.integer({ min: 1, max: 3 }), fc.array(step, { minLength: 1, maxLength: 12 }), async (threshold, steps) => {
       const genesis = genesisWith([])
       let regs = AuthorityRegisters.initial(genesis)
-      const history: { fact: AuthoredEntry; timeMs: number }[] = []
+      const history: { entry: LogEntry; timeMs: number }[] = []
       let t = 1_000
       const submit = (author: LogPrincipalIdentity, assertions: AuthorityAssertion[]) => {
         t += 1
@@ -351,7 +352,7 @@ describe('quorum governance (Layer 3)', () => {
         const res = applyAuthorityEntry(genesis, regs, evaluateAuthority(genesis, regs), fact.said, t)
         if (res.ok) {
           regs = res.registers
-          history.push({ fact, timeMs: t })
+          history.push({ entry: fact.said, timeMs: t })
         }
         return res
       }

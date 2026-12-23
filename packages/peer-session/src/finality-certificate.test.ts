@@ -47,7 +47,7 @@ async function settle(clock: { t: number }, ms: number, ...sessions: LogSession[
 async function finalLog(finality: SettlementPolicy = POLICY) {
   const clock = { t: 10_000 }
   const owner = createLogIdentity(), admin = createLogIdentity(), writer = createLogIdentity()
-  const { genesis, facts } = buildLogGenesis({
+  const { genesis, entries: facts } = buildLogGenesis({
     creator: owner, creatorAccountId: 'owner', createdAtMs: clock.t, finality, domains: [DOMAIN],
     initialAuthority: [
       ...admitAs(admin.publicKeyHex, 'admin'),

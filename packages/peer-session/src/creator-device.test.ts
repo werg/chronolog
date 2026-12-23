@@ -137,7 +137,7 @@ describe('the device that made the page', () => {
     const other = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
     const request = (step: 'begin' | 'records' | 'complete' | 'abort', by: LogPrincipalIdentity) => signHostRequest({ action: 'restore_log', logId, body: { step }, issuedAtMs: Date.now(), signer: by })
     await other.beginRestore({ genesis: p.genesis, request: request('begin', p.laptop) })
-    await other.restoreRecords(logId, { domain: AUTHORITY_DOMAIN, entries: authority.entries }, request('records', p.laptop))
+    await other.restoreRecords(logId, { domain: AUTHORITY_DOMAIN, entries: authority.entries, keys: authority.keys }, request('records', p.laptop))
     await expect(other.completeRestore(logId, request('complete', p.laptop))).rejects.toThrow(/RESTORE_UNAUTHORIZED/u)
     await expect(other.abortRestore(logId, request('abort', p.laptop))).rejects.toThrow(/RESTORE_UNAUTHORIZED/u)
     await other.completeRestore(logId, request('complete', p.phoneIdentity))

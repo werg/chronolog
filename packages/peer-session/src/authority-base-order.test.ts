@@ -1,4 +1,4 @@
-import { give, said } from './entries.fixture.js'
+import { give, said, held } from './entries.fixture.js'
 import { describe, expect, it, onTestFinished, vi } from 'vitest'
 import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
 import { QuickJsSandbox } from '@chronolog/materializer'
@@ -6,6 +6,8 @@ import {
   AUTHORITY_DOMAIN, LogApplicationSession, LogService, LogSession, createAuthorityEntry, createLog, createLogIdentity, deviceSubjectOf, encodeCheckpointBundle, generateEpochKey, groupEpoch, notaryPolicy, publishCheckpointClaim,
 } from './index.js'
 import { PeerFactLink, memoryFrameLanePair } from './log-peer-facts.js'
+import { bytesToHex } from '@chronolog/canonical'
+import type { StoredLogEntry } from './log-session-types.js'
 
 /**
  * A device starting from checkpoints against one replaying the log, where the authority's
@@ -286,10 +288,10 @@ describe('an authority checkpoint newer than a domain\'s', () => {
   it('a service that leaves a fact out of the history: nothing that depends on it turns final', async () => {
     const l = await removedBetween('a')
     const hidden = (await l.host.pullAfter(l.genesis.logId, AUTHORITY_DOMAIN, '', { limit: 1_000 })).entries
-      .find(e => said(e.entry).parts.some(p => p.kind === 'assertion' && p.relation === 'admit' && JSON.stringify(p).includes(l.member.id)))!
+      .find(e => said(e.entry).says.some(s => s.relation === 'admit' && bytesToHex((s.value as { key: Uint8Array }).key) === l.member.id))!
     const lying = through(l.host, async (args, answer) => {
       const page = await answer()
-      return args[1] !== AUTHORITY_DOMAIN ? page : { ...page, entries: page.entries.filter(e => e.factId !== hidden.factId) }
+      return args[1] !== AUTHORITY_DOMAIN ? page : { ...page, entries: page.entries.filter(e => e.id !== hidden.id) }
     })
     const app = await l.open(l.reader, { host: lying })
     await app.session.authorityCheckpointChecked()
@@ -304,7 +306,7 @@ describe('an authority checkpoint newer than a domain\'s', () => {
     let pages = 0
     const endless = through(l.host, async (args, answer) => {
       if (args[1] !== AUTHORITY_DOMAIN || (args[2] !== '' && !args[2].startsWith('more'))) return answer()
-      return { entries: [], anchors: [], nextAnchors: args[3]?.anchorsAfter ?? '', votes: [], nextVotes: '', more: true, next: `more${++pages}`, nowMs: l.clock.ms }
+      return { entries: [], anchors: [], nextAnchors: args[3]?.anchorsAfter ?? '', votes: [], nextVotes: '', keys: [], more: true, next: `more${++pages}`, nowMs: l.clock.ms }
     })
     const app = await l.open(l.reader, { host: endless })
     expect(app.session.interruptedFolds.get('a')?.message).toContain('AUTHORITY_HISTORY_INCOMPLETE')
@@ -401,14 +403,14 @@ describe('a device that shows a domain keeps showing it and takes writes', () =>
     const l = await removedBetween('a')
     const old = await l.own.write('tb', 'add', 'old', { authorTimeMs: l.clock.ms })
     await l.own.caughtUp()
-    const fact = l.own.session.knownFact('b', old.id)!
+    const fact = held(l.own.session, 'b', old.id)!
     await l.settle()
     await l.own.admitMember({ principalHex: createLogIdentity().publicKeyHex, role: 'reader' })
     await l.settle()
     await l.publishAuthority(l.own, l.owner)
     // The service has lost it too: only another device brings it
     const partial = withoutHistory(l.host), store = new MemoryBytesStore()
-    const kept = <T extends { readonly factId: string }>(entries: readonly T[]) => entries.filter(e => e.factId !== old.id)
+    const kept = (entries: readonly StoredLogEntry[]) => entries.filter(e => e.id !== old.id)
     const forgetful = through(partial.host, async (args, answer) => { const page = await answer(); return { ...page, entries: kept(page.entries) } }, async answer => {
       const boot = await answer()
       return { ...boot, deltaEntries: { ...boot.deltaEntries, b: kept(boot.deltaEntries['b'] ?? []) } }
@@ -475,9 +477,9 @@ describe('a device that shows a domain keeps showing it and takes writes', () =>
     for (const end of own) {
       const left = new MemoryBytesStore()
       for (const [i, [key, bytes]] of ops.entries()) if (i < end || !ofLog(key)) await (bytes === null ? left.delete(key) : left.put(key, bytes))
-      const held = new Set(ops.slice(0, end).filter(([, bytes]) => bytes !== null).map(([key]) => key))
-      const facts = (d: Domain) => [...held].filter(k => k.startsWith(`${log}${d}/`) && k.split('/')[4] === 'f').length + (held.has(`${of}cb/${d}`) ? 1 : 0)
-      if (!held.has(`${of}cb/authority`)) { expect(facts('a') + facts('b'), `after ${end}`).toBe(0); continue }
+      const stored = new Set(ops.slice(0, end).filter(([, bytes]) => bytes !== null).map(([key]) => key))
+      const facts = (d: Domain) => [...stored].filter(k => k.startsWith(`${log}${d}/`) && k.split('/')[4] === 'f').length + (stored.has(`${of}cb/${d}`) ? 1 : 0)
+      if (!stored.has(`${of}cb/authority`)) { expect(facts('a') + facts('b'), `after ${end}`).toBe(0); continue }
       const again = await LogApplicationSession.open({ genesis: l.genesis, identity: l.admin, host: through(l.host, async () => { throw new Error('OFFLINE') }), store: left, syncIntervalMs: 0, now: l.now })
       again.setOnline(false)
       for (const d of ['a', 'b'] as const) {
@@ -493,14 +495,14 @@ describe('a device that shows a domain keeps showing it and takes writes', () =>
 
   it('a sealed write from before the authority\'s checkpoint that only another device has comes over the link they have, once the history is here', async () => {
     const l = await removedBetween('p')
-    const old = await l.own.write('tp', 'add', 'old', { authorTimeMs: l.clock.ms }), at = l.own.session.knownFact('p', old.id)!.authorTime
+    const old = await l.own.write('tp', 'add', 'old', { authorTimeMs: l.clock.ms }), at = l.own.session.knownFact('p', old.id)!.head.at
     await l.own.caughtUp()
     await l.settle()
     await l.own.admitMember({ principalHex: createLogIdentity().publicKeyHex, role: 'reader' })
     await l.settle()
     await l.publishAuthority(l.own, l.owner)
     const partial = withoutHistory(l.host)
-    const kept = <T extends { readonly authorTime: number }>(entries: readonly T[]) => entries.filter(e => e.authorTime !== at)
+    const kept = (entries: readonly StoredLogEntry[]) => entries.filter(e => e.at !== at)
     const forgetful = through(partial.host, async (args, answer) => { const page = await answer(); return args[1] === 'p' ? { ...page, entries: kept(page.entries) } : page }, async answer => {
       const boot = await answer()
       return { ...boot, deltaEntries: { ...boot.deltaEntries, p: kept(boot.deltaEntries['p'] ?? []) } }
@@ -554,7 +556,7 @@ describe('a device that shows a domain keeps showing it and takes writes', () =>
     await l.own.admitMember({ principalHex: createLogIdentity().publicKeyHex, role: 'reader' })
     const bare = through(l.host, async (args, answer) => {
       const page = await answer()
-      return args[1] === AUTHORITY_DOMAIN ? { ...page, entries: page.entries.map(({ publicFact: _, ...e }) => e) } : page
+      return args[1] === AUTHORITY_DOMAIN ? { ...page, entries: page.entries.map(({ entry: _, ...e }) => e) } : page
     })
     const again = await LogApplicationSession.open({ genesis: l.genesis, identity: l.admin, host: bare, store, syncIntervalMs: 0, now: l.now })
     await again.sync().catch(() => undefined)

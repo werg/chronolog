@@ -21,6 +21,7 @@ import {
   registryAt,
   type AuthorityAssertion,
   type AuthorityApplyResult,
+  type AuthoredEntry,
 } from './datalog-authority.js'
 import { writeStatement } from './authority-relations.js'
 import { DEFAULT_DOMAIN_PRIVACY, DEFAULT_FACT_FUEL, GENESIS_POSITION, MAX_FACT_FUEL, domainRecordOf, finalityBinding } from './domain-records.js'
@@ -76,7 +77,7 @@ function authority() {
   const applyChanged = (a: AuthorityAssertion, t: number, changes: Readonly<Record<string, unknown>>): string => {
     const [relation, fields] = writeStatement(a)
     const said = Object.fromEntries(Object.entries({ ...fields as object, ...changes }).filter(([, v]) => v !== undefined))
-    return refused(step(admitted.registers, signFact({ v: 1, author: owner.publicKey, authorTime: t, target: { kind: 'log', logId: genesis.logId }, label: 'public', parts: [{ kind: 'assertion', relation, tuple: [said] }] }, owner.signingSeed), t))
+    return refused(step(admitted.registers, written(owner, { logId: genesis.logId, domain: 'authority', at: t, says: [{ relation, value: said }] }), t))
   }
   return { genesis, base: admitted.registers, apply, applyChanged }
 }
@@ -536,7 +537,7 @@ describe('registers at a cut', () => {
         { relation: 'domain_finality', domain: 'notes', verifier: NOTARY },
         { relation: 'registry_entry', registry: 'rules', name: 'mine', ref: programRef(source), profile: 'datalog/v1', body: source },
       ],
-    })])
+    }).said])
     expect(view.privacyAt('notes', r)).toEqual(DEFAULT_DOMAIN_PRIVACY)
     expect(view.privacyAt('notes', r + 1)).toEqual(SEALED)
     expect(view.privacyAt('notes', 0)).toEqual(DEFAULT_DOMAIN_PRIVACY)
@@ -549,7 +550,7 @@ describe('registers at a cut', () => {
     expect(metadataHiddenAt(view, 'notes', r + 1)).toBe(true)
     expect(view.programs.held(programRef(source))).toEqual(source)
     // A writer's rotation is refused, so the register keeps the owner's
-    view.ingest([createAuthorityEntry({ logId: genesis.logId, author: writer, authorTimeMs: r + 10, assertions: [{ relation: 'domain_privacy', domain: 'notes', privacy: DEFAULT_DOMAIN_PRIVACY }] })])
+    view.ingest([createAuthorityEntry({ logId: genesis.logId, author: writer, authorTimeMs: r + 10, assertions: [{ relation: 'domain_privacy', domain: 'notes', privacy: DEFAULT_DOMAIN_PRIVACY }] }).said])
     expect(view.privacyAt('notes', r + 11)).toEqual(SEALED)
   })
 })

@@ -8,7 +8,7 @@
  * after the long call. Regression counters (never wall times) pin how many workers ran and which
  * calls waited; the measured latencies are printed for docs/PERFORMANCE.md.
  */
-import { give } from '../../peer-session/src/entries.fixture.js'
+import { give, held } from '../../peer-session/src/entries.fixture.js'
 import { readFileSync } from 'node:fs'
 import { afterAll, describe, expect, it } from 'vitest'
 import {
@@ -109,7 +109,7 @@ async function logSetup() {
   await peer.bootFromHost()
   await peer.syncWithHost()
   peer.setOnline(false)
-  const peerFact = (await peer.authorCommand({ domain: 'fast', topic: 'counter', command: 'add', input: { by: 100 } })).fact
+  const { factId: peers } = await peer.authorCommand({ domain: 'fast', topic: 'counter', command: 'add', input: { by: 100 } }), peerFact = held(peer, 'fast', peers)!
   return { service, owner, genesis, cas, peerFact, close: () => { setupSandbox.dispose() } }
 }
 

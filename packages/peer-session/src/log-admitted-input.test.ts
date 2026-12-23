@@ -111,7 +111,7 @@ describe('input to a guest-made fork survives admission and reopen', () => {
     await tabB.caughtUp()
     const beta = await write(tabB, 'deliver', { pid: 'bob-fork', kind: 'stdin', data: BETA })
     const opId = (await beta.inspect()).opId
-    const atHost = async () => (await host.pullAfter(genesis.logId, 'os', '', { anchorsAfter: '' })).entries.some(entry => entry.factId === opId)
+    const atHost = async () => (await host.pullAfter(genesis.logId, 'os', '', { anchorsAfter: '' })).entries.some(entry => entry.id === opId)
     expect(await atHost()).toBe(false)
     // The tab reloads: its session is abandoned, neither synced nor closed
     const reloaded = await open(genesis, page.bob, host, page.bobStore)

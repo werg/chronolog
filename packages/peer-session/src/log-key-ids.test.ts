@@ -1,7 +1,6 @@
 import { MemoryBytesStore } from '@chronolog/records'
 import { describe, expect, it } from 'vitest'
 import { bytesToHex, hexToBytes, principalOf, type KeyHex } from '@chronolog/canonical'
-import type { SignedFact } from '@chronolog/kernel'
 import { LinkKeyIds, PeerFactProtocolError, encodePeerFactMessage, type PeerFactMessage } from './log-peer-facts.js'
 import { LogService, createLog, createLogIdentity } from './log-session.js'
 import { LOG_SIGNAL_MAX_CLOCK_OFFSET_MS, LogSignalAuthorUnknownError, decodeLogSignalFrame, signLogSignalFrame, type LogSignalFrameFields } from './log-signal-frame.js'
@@ -152,43 +151,38 @@ describe('signal frames by key id', () => {
   })
 })
 
-describe('fact lane key ids', () => {
+describe('key ids on a link', () => {
   const key = () => createLogIdentity().publicKeyHex
-  const facts = (authors: readonly string[]): PeerFactMessage =>
-    ({ t: 'facts', d: 'feed', facts: authors.map((a, i) => ({ author: hexToBytes(a), seq: i }) as unknown as SignedFact) })
-  const authorsOf = (m: PeerFactMessage) => (m.t === 'facts' ? m.facts.map(f => bytesToHex(f.author)) : [])
+  const anchors = (signers: readonly string[]): PeerFactMessage => ({ t: 'anchors', d: 'feed', statements: signers.map((signer, seq) => ({ signer, seq }) as never) })
+  const signersOf = (m: PeerFactMessage) => (m.t === 'anchors' ? m.statements.map(a => a.signer) : [])
 
   it('a key goes whole once per link and direction, then as its id; the other end\'s own never goes whole', () => {
     const self = key(), peer = key(), third = key()
     const tx = new LinkKeyIds({ own: self, peer: principalOf(peer) }), rx = new LinkKeyIds({ own: peer, peer: principalOf(self) })
-    const sent = facts([third, third, self, peer, third])
+    const sent = anchors([third, third, self, peer, third])
     const first = tx.compress(sent)
     expect(first.carried).toEqual([third, self].map(principalOf))
-    expect(authorsOf(first.message).map(a => a.length)).toEqual([3904, 64, 3904, 64, 64])
-    expect(authorsOf(first.message)[1]).toBe(principalOf(third))
+    expect(signersOf(first.message).map(a => a.length)).toEqual([3904, 64, 3904, 64, 64])
+    expect(signersOf(first.message)[1]).toBe(principalOf(third))
     tx.commit(first.carried)
-    expect(authorsOf(rx.expand(first.message))).toEqual(authorsOf(sent))
-    const again = tx.compress(facts([third]))
+    expect(signersOf(rx.expand(first.message))).toEqual(signersOf(sent))
+    const again = tx.compress(anchors([third]))
     expect(again.carried).toEqual([])
-    expect(authorsOf(rx.expand(again.message))).toEqual([third])
-    expect(encodePeerFactMessage(facts([third, self])).byteLength - encodePeerFactMessage(again.message).byteLength).toBeGreaterThan(2 * 1800)
-    // Statements name their signer by hex key: the same
-    const anchors = tx.compress({ t: 'anchors', d: 'feed', statements: [{ signer: third } as never] })
-    expect(anchors.message.t === 'anchors' && anchors.message.statements[0]!.signer).toBe(principalOf(third))
-    expect(rx.expand(anchors.message)).toMatchObject({ statements: [{ signer: third }] })
+    expect(signersOf(rx.expand(again.message))).toEqual([third])
+    expect(encodePeerFactMessage(anchors([third, self])).byteLength - encodePeerFactMessage(again.message).byteLength).toBeGreaterThan(2 * 1800)
   })
 
   it('an id the link never carried is a violation, and a message that was never sent carried nothing', () => {
     const self = key(), peer = key(), third = key()
     const rx = new LinkKeyIds({ own: peer, peer: principalOf(self) })
-    const unknown = { t: 'facts', d: 'feed', facts: [{ author: hexToBytes(principalOf(third)) }] } as unknown as PeerFactMessage
+    const unknown = anchors([principalOf(third)])
     expect(() => rx.expand(unknown)).toThrow(PeerFactProtocolError)
     expect(() => rx.expand(unknown)).toThrow('PEER_FACT_KEY_UNKNOWN')
     // Compressed but not committed (it failed to encode): the key still goes whole next time
     const tx = new LinkKeyIds({ own: self, peer: principalOf(peer) })
-    tx.compress(facts([third]))
-    const next = tx.compress(facts([third]))
+    tx.compress(anchors([third]))
+    const next = tx.compress(anchors([third]))
     expect(next.carried).toEqual([principalOf(third)])
-    expect(authorsOf(rx.expand(next.message))).toEqual([third])
+    expect(signersOf(rx.expand(next.message))).toEqual([third])
   })
 })

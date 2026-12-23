@@ -150,7 +150,7 @@ class Mesh {
 async function committeeLog(count: number, domains: (keys: readonly string[]) => readonly DomainOptions[], groups?: Parameters<typeof buildLogGenesis>[0]['initialGroups']) {
   const clock = new Clock()
   const ids = Array.from({ length: count }, () => createLogIdentity())
-  const { genesis, facts } = buildLogGenesis({
+  const { genesis, entries: facts } = buildLogGenesis({
     creator: ids[0]!, creatorAccountId: 'owner', signers: withPasskey(ids[0]!), createdAtMs: clock.t, finality: POLICY, domains: domains(ids.map(i => orderingKeyOf(i).publicKeyHex)),
     initialAuthority: ids.slice(1).flatMap(i => admitAs(i.publicKeyHex, 'writer')), ...(groups !== undefined ? { initialGroups: groups } : {}),
   })

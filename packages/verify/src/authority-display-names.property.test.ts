@@ -10,10 +10,10 @@ import {
   capable,
   createAuthorityEntry,
   createLogIdentity,
-  credentialPart,
+  credentialNote,
   displayNameKey,
   evaluateAuthority,
-  guestNamePart,
+  guestNameNote,
   guestStanding,
   isJoined,
   replayAuthority,
@@ -21,7 +21,9 @@ import {
   type AuthorityAssertion,
   type AuthorityGenesis,
   type LogPrincipalIdentity,
+  type AuthoredEntry,
 } from '@chronolog/peer-session'
+import type { LogEntry } from '@chronolog/kernel'
 
 const LOG = 'd'.repeat(64)
 const ACCOUNTS = ['mail:ada', 'mail:bob', 'acct:owner'] as const
@@ -81,7 +83,7 @@ describe('join-carried display names (Layer 3)', () => {
         trustedIssuers: [issuer.publicKeyHex], maxAttestationSkewMs: 300_000,
       }
       let regs = AuthorityRegisters.initial(genesis)
-      const history: { fact: AuthoredEntry; timeMs: number }[] = []
+      const history: { entry: LogEntry; timeMs: number }[] = []
       let t = 1_000
       const attempt = (author: LogPrincipalIdentity, assertions: AuthorityAssertion[], from = regs) => {
         const fact = createAuthorityEntry({ logId: LOG, author, authorTimeMs: t, assertions })
@@ -91,7 +93,7 @@ describe('join-carried display names (Layer 3)', () => {
         const { fact, res } = attempt(author, assertions)
         if (res.ok) {
           regs = res.registers
-          history.push({ fact, timeMs: t })
+          history.push({ entry: fact.said, timeMs: t })
         }
         return res
       }
@@ -186,10 +188,9 @@ describe('guest names (Layer 3)', () => {
         const deviceHex = credential === 'other-key' ? devices[2]!.publicKeyHex : guestKey.publicKeyHex
         const attestation = { issuerHex: issuer.publicKeyHex, issuedAtMs: t, expiresAtMs: t + 60_000,
           signatureHex: signJoinAttestation(signer.signingSeed, { logId: LOG, deviceHex, accountId: 'mail:ada', issuedAtMs: t, expiresAtMs: t + 60_000 }) }
-        const command = { kind: 'command' as const, topic: 'book', command: 'sign', input: 1 }
-        const parts = [command, ...(credential === 'none' ? [] : [credentialPart('mail:ada', attestation)])]
-        const fact = (withName: boolean) => signFact({ v: 1, author: guestKey.publicKey, authorTime: t, target: { kind: 'log', logId: LOG }, label: 'public',
-          parts: [...parts, ...(withName && name !== null ? [guestNamePart(name)] : [])], nonce: new Uint8Array(12) }, guestKey.signingSeed)
+        const command = { topic: 'book', command: 'sign', input: 1 }
+        const notes = credential === 'none' ? [] : [credentialNote('mail:ada', attestation)]
+        const fact = (withName: boolean) => written(guestKey, { logId: LOG, domain: 'app', at: t, commands: [command], notes: [...notes, ...(withName && name !== null ? [guestNameNote(name)] : [])] }).said
         // Who writes without joining is a write grant to @signed-in or @anyone (here on the topic)
         const genesis = genesisFor(who)
         const regs = AuthorityRegisters.initial(genesis)

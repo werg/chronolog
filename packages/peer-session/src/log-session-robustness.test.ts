@@ -1,6 +1,6 @@
-import { give, written } from './entries.fixture.js'
+import { give, written, badlySigned, sealed } from './entries.fixture.js'
 import { MemoryBytesStore } from '@chronolog/records'
-import { decodeKernelCbor, decodeSignedFact, encodeKernelCbor, encodeSignedFact, type DomainProgram } from '@chronolog/kernel'
+import { decodeAnyEntry, decodeKernelCbor, encodeKernelCbor, type DomainProgram } from '@chronolog/kernel'
 import { clearMLDSA65Memo } from '@chronolog/protocol'
 import { perfCounters } from '@chronolog/canonical'
 import { describe, expect, it } from 'vitest'
@@ -13,7 +13,6 @@ import {
   createLog,
   createLogIdentity,
   createPseudonym,
-  encryptFactForGroup,
   generateEpochKey,
   groupEpoch,
   sealGroupLockbox,
@@ -82,21 +81,9 @@ describe('log session robustness', () => {
   it('skips a settled entry it holds the key for but cannot decrypt, instead of stopping every reader there', async () => {
     const { host, owner, member, group, key, genesis, session } = await teamLog()
     // A member sequences junk: a valid outer signature over a ciphertext under a key the log never named
-    const junkFact = signFact(
-      {
-        v: 1,
-        author: member.publicKey,
-        authorTime: Date.now(),
-        target: { kind: 'log', logId: genesis.logId },
-        label: group,
-        epoch: 1,
-        parts: [{ kind: 'command', topic: 'notes', command: 'add', input: { text: 'junk' } }],
-        nonce: new Uint8Array(12),
-      },
-      member.signingSeed,
-    )
-    const junk = await encryptFactForGroup({ fact: junkFact, authorSigningSeed: member.signingSeed, groupKey: generateEpochKey(), epoch: 1 })
-    const [submitted] = await host.submitEntries(genesis.logId, { domain: 'team', items: [{ encryptedEnvelope: junk }] })
+    const junkFact = written(member, { logId: genesis.logId, domain: 'team', at: Date.now(), commands: [{ topic: 'notes', command: 'add', input: { text: 'junk' } }] })
+    const junk = await sealed(junkFact, member, { group, epoch: 1, key: generateEpochKey() })
+    const [submitted] = await host.submitEntries(genesis.logId, { domain: 'team', items: [junk] })
     expect(submitted!.ok).toBe(true)
 
     const writer = session(member)
@@ -141,7 +128,7 @@ describe('log session robustness', () => {
     const page = await host.pullAfter(genesis.logId, 'team', '', {
       reader: signHostRequest({ action: 'pull', logId: genesis.logId, body: { domain: 'team' }, issuedAtMs: Date.now(), signer: member }),
     })
-    expect(page.entries.filter(e => e.encryptedEnvelope !== undefined)).toHaveLength(1)
+    expect(page.entries.filter(e => e.entry !== undefined)).toHaveLength(1)
     expect(texts(second)).toEqual(['once'])
     await second.close()
   })
@@ -180,7 +167,7 @@ describe('log session robustness', () => {
       reader: signHostRequest({ action: 'pull', logId: genesis.logId, body: { domain: 'team' }, issuedAtMs: Date.now(), signer: member }),
     })
     // The stored one once, under epoch 1 as it was taken; the dropped one sealed again under epoch 2
-    expect(page.entries.filter(e => e.encryptedEnvelope !== undefined).map(e => e.encryptedEnvelope!.epoch).sort()).toEqual([1, 2])
+    expect(page.entries.flatMap(e => { const open = decodeAnyEntry(e.entry!); return 'sealing' in open ? open.sealing.epoch : [] }).sort()).toEqual([1, 2])
     expect(texts(second)).toEqual(['stored', 'dropped'])
     await second.close()
   })
@@ -193,14 +180,14 @@ describe('log session robustness', () => {
     await tab.bootFromHost()
     await sibling.bootFromHost()
     // Looked up before the write exists: nothing, and nothing kept that hides it later
-    expect(await sibling.ownFactOfCommand('op-sibling-1')).toBeNull()
-    const { factId } = await tab.authorCommand({ domain: 'team', topic: 'notes', command: 'add', input: { text: 'tab' }, commandId: 'op-sibling-1' })
-    expect((await tab.ownFactOfCommand('op-sibling-1'))?.factId).toBe(factId)
+    expect(await sibling.ownEntryFor('op-sibling-1')).toBeNull()
+    const { factId } = await tab.authorCommand({ domain: 'team', topic: 'notes', command: 'add', input: { text: 'tab' }, request: { id: 'op-sibling-1' } })
+    expect((await tab.ownEntryFor('op-sibling-1'))?.entry.id).toBe(factId)
     await tab.flush()
     await sibling.syncFromStore()
-    expect(await sibling.ownFactOfCommand('op-sibling-1')).toMatchObject({ domain: 'team', factId })
+    expect(await sibling.ownEntryFor('op-sibling-1')).toMatchObject({ domain: 'team', factId })
     // Nearest other: another command id is not this write
-    expect(await sibling.ownFactOfCommand('op-sibling-2')).toBeNull()
+    expect(await sibling.ownEntryFor('op-sibling-2')).toBeNull()
     await Promise.all([tab.close(), sibling.close()])
   })
 
@@ -298,10 +285,8 @@ describe('log session robustness', () => {
     await reader.flush()
     // A stored fact misfiled under another id (one signature byte changed): its record no longer hashes to its key
     const filed = (await store.keys()).find(key => key.startsWith(`le/${genesis.logId}/team/`) && key.includes('/f/'))!
-    const record = decodeKernelCbor((await store.get(filed))!) as Uint8Array
-    const fact = decodeSignedFact(record)
-    const signature = fact.signature.slice(); signature[9]! ^= 1
-    await store.put(`${filed.slice(0, -64)}${'0'.repeat(64)}`, encodeKernelCbor(encodeSignedFact({ ...fact, signature })))
+    const [entry, ...rest] = decodeKernelCbor((await store.get(filed))!) as [Uint8Array, ...unknown[]]
+    await store.put(`${filed.slice(0, -64)}${'0'.repeat(64)}`, encodeKernelCbor([badlySigned({ entry, keys: [] }).entry, ...rest]))
     clearMLDSA65Memo()
     const before = perfCounters()
     const reopened = await LogSession.open({

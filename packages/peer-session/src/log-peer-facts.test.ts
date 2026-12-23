@@ -1,4 +1,4 @@
-import { give } from './entries.fixture.js'
+import { give, badlySigned, given } from './entries.fixture.js'
 import type { PrincipalId } from '@chronolog/canonical'
 import { describe, expect, it, vi } from 'vitest'
 import type { LogApplicationSession } from './log-application.js'
@@ -21,7 +21,7 @@ describe('the fact protocol on a link', () => {
     await a.write('feed', 'add', 'real')
     await a.sync()
     const ids = a.session.peerItems('feed').map(i => i.id)
-    const { facts: [fact] } = await a.session.peerFacts('feed', ids)
+    const [fact] = await given(a.session, 'feed', ids)
     expect(fact).toBeDefined()
     const violations: string[] = []
     const linkTo = (session: typeof b.session) => {
@@ -33,20 +33,20 @@ describe('the fact protocol on a link', () => {
     }
     // A fact whose author signature does not cover its payload
     const one = linkTo(b.session)
-    const tampered: typeof fact = { ...fact!, authorTime: (fact!.authorTime ?? 0) + 1 }
-    await one.theirs.send(encodePeerFactMessage({ t: 'facts', d: 'feed', facts: [tampered] }))
+    const tampered = badlySigned(fact!)
+    await one.theirs.send(encodePeerFactMessage({ t: 'entries', d: 'feed', entries: [tampered.entry], keys: tampered.keys }))
     await expect.poll(() => one.link.stats.receivedMessages, { timeout: 5_000 }).toBe(1)
     await one.link.settled()
     await new Promise(resolve => setTimeout(resolve, 50))
     expect(violations).toEqual(['PEER_FACT_INVALID'])
     expect(one.link.stats.rejected).toBe(1)
-    expect(b.session.peerItems('feed').map(i => i.id)).not.toContain(tampered.said.id)
+    expect(b.session.peerItems('feed')).toEqual([])
     one.stop.abort()
 
     // An anchor statement signed by someone else than the key it names
     const two = linkTo(b.session)
     const stranger = createLogIdentity()
-    const statement = signAnchorStatement(stranger, { logId: a.logId, domain: 'feed', seq: 0, prev: null, atMs: Date.now(), covers: [[ids[0]!, fact!.authorTime ?? 0]] })
+    const statement = signAnchorStatement(stranger, { logId: a.logId, domain: 'feed', seq: 0, prev: null, atMs: Date.now(), covers: [[ids[0]!, fact!.said.head.at!]] })
     await two.theirs.send(encodePeerFactMessage({ t: 'anchors', d: 'feed', statements: [{ ...statement, signer: a.publicKeyHex }] }))
     await expect.poll(() => two.link.stats.receivedMessages, { timeout: 5_000 }).toBe(1)
     await two.link.settled()
@@ -57,7 +57,7 @@ describe('the fact protocol on a link', () => {
 
     // The genuine fact is taken
     const three = linkTo(b.session)
-    await three.theirs.send(encodePeerFactMessage({ t: 'facts', d: 'feed', facts: [fact!] }))
+    await three.theirs.send(encodePeerFactMessage({ t: 'entries', d: 'feed', entries: [fact!.entry], keys: fact!.keys }))
     await expect.poll(() => b.session.peerItems('feed').some(i => i.id === ids[0]), { timeout: 5_000 }).toBe(true)
     expect(three.link.stats.factsReceived).toBe(1)
     three.stop.abort()
@@ -114,7 +114,7 @@ describe('the fact protocol on a link', () => {
 
   it('looks at each anchor statement once a link, however many came before', async () => {
     const clock = { t: 1_000_000 }, owner = createLogIdentity()
-    const { genesis, facts } = buildLogGenesis({ creator: owner, createdAtMs: clock.t, finality: notaryPolicy(owner.publicKeyHex, { slackMs: 10, intervalMs: 0 }), domains: [{ domain: 'd', topics: ['list'], isDefaultDomain: true }] })
+    const { genesis, entries: facts } = buildLogGenesis({ creator: owner, createdAtMs: clock.t, finality: notaryPolicy(owner.publicKeyHex, { slackMs: 10, intervalMs: 0 }), domains: [{ domain: 'd', topics: ['list'], isDefaultDomain: true }] })
     const session = new LogSession({ logId: genesis.logId, genesis, identity: owner, domains: genesis.domains, now: () => clock.t })
     await give(session, 'authority', facts)
     const read: number[] = [], since = session.peerAnchorsSince.bind(session)
@@ -251,9 +251,9 @@ it('a fold can receive a missing node on the very link delivering the fact', asy
   const encoded = encodeCasNode(new Uint8Array([19, 23]))
   const hash = hashCasNode(encoded)
   vi.spyOn(a.session, 'peerContentNode').mockImplementation(async id => id === hash ? encoded : null)
-  const ingest = b.session.ingestPeerFacts.bind(b.session)
+  const ingest = b.session.ingestPeerEntries.bind(b.session)
   let response
-  vi.spyOn(b.session, 'ingestPeerFacts').mockImplementation(async (...args) => {
+  vi.spyOn(b.session, 'ingestPeerEntries').mockImplementation(async (...args) => {
     response = await reader.fetchNodes([hash], { timeoutMs: 500 })
     return ingest(...args)
   })

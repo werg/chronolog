@@ -537,7 +537,7 @@ function quotaOutcome(input: Omit<DecisionInput, 'excluded'>, own: readonly Whol
   const trials = domains.map(d => decideIn(d, null))
   const items: GuestQuotaItem[] = []
   domains.forEach((d, i) => {
-    for (const { entry, bytes } of d.facts) {
+    for (const { said: entry, entry: bytes } of d.facts) {
       const { id } = entry, t = entry.head.at!
       // A fact its verifier refused, or a withdrawn one, counts toward nothing
       if (trials[i]?.refused.has(id) === true || view.withdrawn(d.domain, id)) continue

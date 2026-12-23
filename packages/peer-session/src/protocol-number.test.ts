@@ -1,8 +1,8 @@
 import { written } from './entries.fixture.js'
 import { readFileSync } from 'node:fs'
-import { bytesToHex, concatBytes, encodeCanonicalCbor, sha256Sync, utf8 } from '@chronolog/canonical'
+import { bytesToHex, concatBytes, encodeCanonicalCbor, sha256Sync, utf8, principalIdSync } from '@chronolog/canonical'
 import { mldsa65PublicKeyFromSeedSync } from '@chronolog/crypto'
-import { encodeKernelCbor, encodeSignedFact } from '@chronolog/kernel'
+import { draftParts, encodeEntry, encodeKernelCbor, entryId, entryRoot, sealEntries } from '@chronolog/kernel'
 import { MemoryBytesStore } from '@chronolog/records'
 import { CHRONOLOG_PROTOCOL, CHRONOLOG_RUNTIME_INFO, PROTOCOL_MISMATCH_CLOSE } from '@chronolog/protocol'
 import { afterEach, expect, it, vi } from 'vitest'
@@ -26,17 +26,17 @@ afterEach(async () => { for (const close of cleanups.splice(0).reverse()) await 
 const RECORDED = { protocol: 4, digest: '09dfe641d56ac9a1bbae3e1ab03d9d7ff2acdf842ed8dc56f8d66491377c77ee' }
 
 it('has another number once anything two builds must agree on is another', () => {
-  const key = new Uint8Array(32).fill(7)
+  const seed = new Uint8Array(32).fill(7)
   const file = (path: string) => sha256Sync(readFileSync(new URL(`../../../${path}`, import.meta.url)))
-  const fact = signFact({
-    v: 1, author: mldsa65PublicKeyFromSeedSync(key), authorTime: 1000, target: { kind: 'log', logId: 'a'.repeat(64) }, label: 'public',
-    parts: [{ kind: 'command', topic: 'notes', command: 'add', input: { text: 'hello', n: 1 } }],
-  }, key)
+  const key = { signingSeed: seed, publicKey: mldsa65PublicKeyFromSeedSync(seed) }
+  // Nothing in it may be random but its signature
+  const head = { log: new Uint8Array(32).fill(0xaa), domain: 'notes', by: principalIdSync(key.publicKey), at: 1000 }, parts = draftParts({ request: { id: 'one' }, commands: [{ topic: 'notes', command: 'add', input: { text: 'hello', n: 1 } }], notes: [{ relation: 'n', value: 1 }] })
+  const [seal] = sealEntries([entryId(head, entryRoot(seed, parts))], seed), entry = { head, seed, parts, seal: seal! }
   const digest = bytesToHex(sha256Sync(concatBytes(
     file('packages/state-tree/vectors/tree-v1.json'),
     file('test/fixtures/sequence/headers.json'),
     // A signature has random bytes in it, so what counts is all but them
-    encodeSignedFact({ ...fact, signature: new Uint8Array(fact.signature.length) }),
+    encodeEntry({ ...entry, seal: { ...entry.seal, signatures: entry.seal.signatures.map(s => new Uint8Array(s.length)) } }),
     encodeCanonicalCbor([SEQUENCE_PROGRAM.ref, ANCHOR_QUORUM_PROGRAM.ref]),
     utf8(JSON.stringify(CHRONOLOG_RUNTIME_INFO.runtime)),
   )))

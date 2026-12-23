@@ -10,6 +10,7 @@ import {
 import { canonicalJson, type JsonValue } from '@chronolog/protocol'
 import { casRef, ContentAddressedStore, contentResourceHashes, MemoryBytesStore } from '@chronolog/records'
 import { createLog, createLogIdentity, generateEpochKey, groupEpoch, LogApplicationSession, LogService, LogSession, notaryPolicy, stateRootOf } from '@chronolog/peer-session'
+import { claimNote } from '@chronolog/derivations'
 
 /** The test logs' settlement window: long enough for a write to reach the signer on a loaded machine. */
 const SLACK_MS = 2_500
@@ -301,11 +302,7 @@ it('direct result hints admit only named public bytes and immediate links, withi
   const root = await source.put(utf8('answer'), [leaf], 'public')
   const other = await source.put(utf8('unrelated'), [], 'public')
   const hidden = await source.put(utf8('private'), [], 'private')
-  const fact = signFact({
-    v: 1, author: author.publicKey, authorTime: 1, label: 'public',
-    target: { kind: 'log', logId: 'aa'.repeat(32) }, nonce: utf8('evidence'),
-    parts: [{ kind: 'assertion', relation: 'claim', tuple: ['execution', 'aa'.repeat(32), casRef(root), null, null, null, { reads: casRef(hidden) }] }],
-  }, author.signingSeed)
+  const fact = written(author, { logId: 'aa'.repeat(32), domain: 'app', at: 1, notes: [claimNote({ kind: 'execution', derivationHash: 'aa'.repeat(32), outputRoot: casRef(root), context: { reads: casRef(hidden) } })] }).said
   const nodes = packResults(source, [fact], 65536)
   expect(nodes.map(n => n.hash)).toEqual([root, leaf])
   expect(packResults(source, [fact], 0)).toEqual([])
@@ -323,11 +320,7 @@ it('a public command with a declared input can travel directly before an executi
   const author = createLogIdentity()
   const source = new ContentAddressedStore({ store: new MemoryBytesStore() })
   const hash = await source.put(utf8('edited file'), [], 'public')
-  const fact = signFact({
-    v: 1, author: author.publicKey, authorTime: 1, label: 'public',
-    target: { kind: 'log', logId: 'aa'.repeat(32) }, nonce: utf8('input'),
-    parts: [{ kind: 'command', topic: 'editor', command: 'save', input: { file: casRef(hash) } }],
-  }, author.signingSeed)
+  const fact = written(author, { logId: 'aa'.repeat(32), domain: 'app', at: 1, commands: [{ topic: 'editor', command: 'save', input: { file: casRef(hash) } }] }).said
   const nodes = packResults(source, [fact], 1024)
   expect(nodes.map(n => n.hash)).toEqual([hash])
   const dest = new ContentAddressedStore({ store: new MemoryBytesStore() })
@@ -342,11 +335,7 @@ it('execution claim hints include leaf outputs but never push interior process c
   const checkpointRoot = await source.put(utf8('{"memoryRoot":"..."}'), [memPage], 'public')
   const stdoutLeaf = await source.put(utf8('hello\n'), [], 'public')
   const outputRoot = await source.put(utf8('{"checkpointRoot":"...","stdout":"..."}'), [checkpointRoot, stdoutLeaf].sort(), 'public')
-  const claimFact = signFact({
-    v: 1, author: author.publicKey, authorTime: 1, label: 'public',
-    target: { kind: 'log', logId: 'bb'.repeat(32) }, nonce: utf8('claim-checkpoint'),
-    parts: [{ kind: 'assertion', relation: 'claim', tuple: ['execution', 'bb'.repeat(32), casRef(outputRoot), null, null, null, null] }],
-  }, author.signingSeed)
+  const claimFact = written(author, { logId: 'bb'.repeat(32), domain: 'app', at: 1, notes: [claimNote({ kind: 'execution', derivationHash: 'bb'.repeat(32), outputRoot: casRef(outputRoot) })] }).said
 
   const packed = packResults(source, [claimFact], 65536)
   expect(packed.map(n => n.hash)).toEqual([outputRoot, stdoutLeaf])
@@ -374,11 +363,7 @@ it('execution claim hints include leaf outputs but never push interior process c
   // Non-claim declared content (e.g. VFS / app scene CoW trees) still packs and admits nested subtrees.
   const fileLeaf = await source.put(utf8('scene-bytes'), [], 'public')
   const dirRoot = await source.put(utf8('{"file":"..."}'), [fileLeaf], 'public')
-  const editFact = signFact({
-    v: 1, author: author.publicKey, authorTime: 2, label: 'public',
-    target: { kind: 'log', logId: 'bb'.repeat(32) }, nonce: utf8('scene-edit'),
-    parts: [{ kind: 'command', topic: 'wm', command: 'saveGui', input: { root: casRef(dirRoot) } }],
-  }, author.signingSeed)
+  const editFact = written(author, { logId: 'bb'.repeat(32), domain: 'app', at: 2, commands: [{ topic: 'wm', command: 'saveGui', input: { root: casRef(dirRoot) } }] }).said
   const editPacked = packResults(source, [editFact], 65536)
   expect(editPacked.map(n => n.hash)).toEqual([dirRoot, fileLeaf])
   await takeResults(dest, [editFact], editPacked)
