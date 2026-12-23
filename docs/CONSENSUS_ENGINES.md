@@ -202,6 +202,24 @@ acknowledgment requires recovery from durable state, so a restart never signs tw
 journal is separate from rewindable application state: restoring application state never restores
 votes, locks or a signing identity.
 
+### A voter's own chain
+
+Votes are entries (`ENTRY_FORMAT.md` §11), and `OwnVotes` (`packages/peer-session/src/own-votes.ts`)
+writes those of one key. It uses the same journal:
+
+- **A vote is in the journal before anybody sees it.** If the process stops there, the same bytes go
+  out first at the next start. If storing it fails, it is tried again, and nothing else is signed.
+- **Before each vote it compares the journal with the votes held.** A vote of this key that the
+  journal doesn't know, or two after the same one, and it signs nothing any more: the key is in use
+  elsewhere, or the journal is an old copy. A copy that hears of nobody can't notice that, so the
+  host lets it wait (`ready`) until the others were heard.
+- **A lost journal is refused.** Somebody can vouch for one start that nothing was signed beyond
+  what the log shows (`fromLog`). It then goes on from the last vote held, but not while that chain
+  has a gap.
+- **A vote is dated by the clock and never ahead of it.** After a clock was set back it waits.
+- **What is said in the same moment shares one vote** and its signature. What belongs to another step of the log goes into a vote of its own, and one
+  that names no step is given under the last one.
+
 ## One WASI reactor, loaded lazily
 
 `packages/materializer/wasm/engine.wasm` is the `protocols/abi` crate built for `wasm32-wasip1`. It
