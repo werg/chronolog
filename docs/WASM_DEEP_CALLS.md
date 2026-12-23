@@ -25,7 +25,7 @@ A frame saves only locals that are read again. All depths are counted in the pro
 A run of the new module does one of two things:
 
 - what the old one does on a stack without end: the same calls to the host in the same order, the same result, trap or exit, the same globals and the same first memory. If it does not end, neither would the old one;
-- it stops because the memory for frames is full. Then the export `chronolog_out_of_frames` is 1, and runners report `stack_exhausted`.
+- it stops because the memory for frames is full. Then the export `chronolog_out_of_frames` is 1. A derivation fails with `WasmStackExhaustedError`, a pinned program ends as at any other trap.
 
 This is tested, not proved: random programs, chunks that end after every few calls, crashes far down, half a million nested calls.
 
@@ -57,6 +57,6 @@ Node 22, Chromium 158, Firefox 159, WebKit 27.2 on Linux and workerd, each with 
 
 ## Limits
 
-- Programs that are stopped and resumed (`wasi-proc-v3`) refuse a second memory: they save the first only. They have their own stack in memory (`WASM_CONTINUATIONS.md`).
+- It is for derivations and pinned programs. Processes refuse a second memory: one that is stopped and resumed saves the first only. They have their own stack in memory (`WASM_CONTINUATIONS.md`).
 - Tail calls, tables that change while running, and functions of more than one result among those that call themselves are refused (`WASM_DEEP_CALLS_UNSUPPORTED`), as are functions with more than several hundred locals.
 - The memory for frames has a fixed size and counts towards the program's limit, whether it is used or not.

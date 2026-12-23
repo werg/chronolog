@@ -545,8 +545,6 @@ const IDLE_RECENT_FACTS = 8
 const IDLE_REFS_PER_FACT = 8
 const IDLE_REFS_PER_TOPIC = 16
 const IDLE_TOPICS = 64
-/** Profiles whose descriptors link a program and packages that a resume reads. */
-const WASI_PROFILES: ReadonlySet<string> = new Set(['wasi-proc-v3', 'wasi-proc-v2'])
 const CAS_REF_HEX = /^cas:sha256-([0-9a-f]{64})$/u
 const CAS_HEX = /^[0-9a-f]{64}$/u
 /** Hashes per ask of a fallback content source (a peer's `node-want` takes 64). */
@@ -1542,7 +1540,7 @@ export class LogSession {
           onAnswer: a => {
             this.#costs.add(a.basis === 'executed' ? 'executedSteps' : a.basis === 'claimed' ? 'trustedSteps' : 'provenSteps')
             // A process this replica follows by claims: its program may come while idle
-            if (!isPrivate && a.basis === 'claimed' && WASI_PROFILES.has(a.profile)) this.#idleProgram(binding.topic, a.request.fn)
+            if (!isPrivate && a.basis === 'claimed' && a.profile === 'wasi-proc-v3') this.#idleProgram(binding.topic, a.request.fn)
             this.#derivationAnswers.set(a.keys.execKey, a)
             this.#latestAnswers.set(a.request.fn, a)
             // Queue executions even if a later part interrupts preflight. Publication deduplicates
@@ -3248,16 +3246,11 @@ export class LogSession {
     if (cas === undefined || h === undefined) return
     this.#idleEnqueue({ key: `program:${h}`, priority: 'programs', run: async fetch => {
       if (await cas.get(h, 'public') === null) await fetch([h], { links: false })
+      if (await cas.get(h, 'public') === null) return
       const { readWasiProcV3Descriptor } = await import('@chronolog/materializer/derivation-table')
-      let desc: Awaited<ReturnType<typeof readWasiProcV3Descriptor>> | null
-      try { desc = await readWasiProcV3Descriptor(cas, `cas:sha256-${h}`, 'public') } catch { desc = null }
-      if (desc !== null) {
-        const progHash = CAS_REF_HEX.exec(desc.program)?.[1]
-        if (progHash !== undefined && await cas.get(progHash, 'public') === null) await fetch([progHash])
-        return
-      }
-      const node = await cas.get(h, 'public')
-      if (node !== null && node.links.length > 0) await fetch(node.links)
+      const program = CAS_REF_HEX.exec((await readWasiProcV3Descriptor(cas, `cas:sha256-${h}`, 'public')).program)![1]!
+      // Also when its root is held: an earlier download may have brought only a part of it
+      await fetch([program])
     } })
   }
 

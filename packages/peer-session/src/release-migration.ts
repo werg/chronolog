@@ -1,7 +1,7 @@
-import { utf8 } from '@chronolog/canonical'
+import { CanonicalError, decodeUtf8, utf8 } from '@chronolog/canonical'
 import type { DomainFoldEngine } from '@chronolog/kernel'
 import { canonicalJson, type JsonValue } from '@chronolog/protocol'
-import { casRef, parseCasRef, putDerivationNode, ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
+import { casRef, parseCasRef, putBlobDag, putDerivationNode, ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
 import type { MigrationProgramSpec } from './release-track.js'
 import type { BindRegister } from './datalog-authority.js'
 import type { ModulePrograms } from './log-programs.js'
@@ -13,6 +13,26 @@ export interface LocalMigrationDerivation {
   readonly programRef: string
   readonly fromSchemaVersion: string
   readonly toSchemaVersion: string
+}
+
+const limitsOf = (program: MigrationProgramSpec) => ({ maxFuel: program.maxFuel ?? 10_000_000, maxMemoryBytes: program.maxMemoryBytes ?? 64 * 1024 * 1024 })
+
+/** The run of a migration that is a command: it reads `{ state, fromSchemaVersion, toSchemaVersion, topicConfig }` as JSON from its standard input. */
+async function putCommandMigration(cas: ContentAddressedStore, program: MigrationProgramSpec, stateRef: string, versions: Readonly<Record<string, JsonValue>>, partition: 'public' | 'private') {
+  const [{ readWasiProcV3Descriptor }, { putWasiProcV3Derivation }] = await Promise.all([import('@chronolog/materializer/wasi-proc-v3'), import('@chronolog/materializer/wasi-proc-v3-derivation')])
+  const descriptor = await readWasiProcV3Descriptor(cas, program.pkgRef, partition), limits = limitsOf(program)
+  if (descriptor.queriesLog || descriptor.maxFuel > limits.maxFuel || descriptor.maxMemoryBytes > limits.maxMemoryBytes) throw new Error('TRACK_MIGRATION_LIMITS')
+  const state = await readJson(cas, stateRef, partition)
+  const stdin = await putBlobDag(cas, utf8(canonicalJson({ ...versions, state }, STDIN_LIMITS)), partition)
+  return putWasiProcV3Derivation(cas, { fn: program.pkgRef, inputs: { args: ['migrate'], stdinRef: casRef(stdin.hash) } }, partition)
+}
+/** A state and a topic's config, each within the limits of its own, and room for the versions. */
+const STDIN_LIMITS = { maxBytes: 4 * 65_536, maxNodes: 4 * 8192, maxDepth: 40 }
+
+async function readJson(cas: ContentAddressedStore, ref: string, partition: 'public' | 'private'): Promise<JsonValue> {
+  const node = await cas.get(parseCasRef(ref), partition)
+  if (node === null) throw new Error(`TRACK_CONTENT_MISSING:${ref}`)
+  return JSON.parse(decodeUtf8(node.bytes)) as JsonValue
 }
 
 /**
@@ -36,33 +56,25 @@ export async function instantiateLocalMigrationDerivation(
     )
   }
   const partition = params.partition ?? 'public'
-  const inputs: { readonly name: string; readonly ref: string }[] = [
-    { name: 'state', ref: params.preMigrationStateRef },
-  ]
-  if (migrationProgram.testPkgRef !== undefined) {
-    inputs.push({ name: 'test', ref: migrationProgram.testPkgRef })
+  const versions = {
+    fromSchemaVersion: params.currentSchemaVersion,
+    toSchemaVersion: migrationProgram.toSchemaVersion,
+    ...(params.topicConfig !== undefined ? { topicConfig: params.topicConfig } : {}),
   }
-  const storedDrv = await putDerivationNode(
-    cas,
-    {
+  const storedDrv = migrationProgram.profile === 'wasi-proc-v3'
+    ? await putCommandMigration(cas, migrationProgram, params.preMigrationStateRef, versions, partition)
+    : await putDerivationNode(cas, {
       format: 'chronolog-drv/v2',
       profile: migrationProgram.profile,
       fn: migrationProgram.pkgRef,
-      inputs,
-      params: {
-        fromSchemaVersion: params.currentSchemaVersion,
-        toSchemaVersion: migrationProgram.toSchemaVersion,
-        ...(migrationProgram.exportName !== undefined ? { exportName: migrationProgram.exportName } : {}),
-        ...(params.topicConfig !== undefined ? { topicConfig: params.topicConfig } : {}),
-      },
-      limits: {
-        maxFuel: migrationProgram.maxFuel ?? 10_000_000,
-        maxMemoryBytes: migrationProgram.maxMemoryBytes ?? 64 * 1024 * 1024,
-      },
+      inputs: [
+        { name: 'state', ref: params.preMigrationStateRef },
+        ...(migrationProgram.testPkgRef !== undefined ? [{ name: 'test', ref: migrationProgram.testPkgRef }] : []),
+      ],
+      params: { ...versions, ...(migrationProgram.exportName !== undefined ? { exportName: migrationProgram.exportName } : {}) },
+      limits: limitsOf(migrationProgram),
       verifiable: true,
-    },
-    partition,
-  )
+    }, partition)
   return {
     drvRef: storedDrv.ref,
     drvHash: storedDrv.hash,
@@ -92,32 +104,28 @@ async function runStep(programs: ModulePrograms, engine: DomainFoldEngine, step:
   const closure = await source.collectSubgraph(roots, { allowedPartition: 'public', maxNodes: 32768, maxBytes: 64 * 1024 * 1024 })
   await cas.putManyVerified(closure.map(n => ({ ...n, partition })))
   const stateRef = casRef(await cas.put(utf8(canonicalJson(before)), [], partition))
-  const [{ evaluateDerivation }, { executeWasiProcV3, readWasiProcV3Descriptor }] = await Promise.all([import('@chronolog/materializer/derivation'), import('@chronolog/materializer/wasi-proc-v3')])
-  const run = async (spec: MigrationProgramSpec, input: string, value: JsonValue) => {
+  const [{ DerivationRefusedError, evaluateDerivation }, { wasiProcV3Stdout }] = await Promise.all([import('@chronolog/materializer/derivation'), import('@chronolog/materializer/wasi-proc-v3')])
+  const run = async (spec: MigrationProgramSpec, input: string) => {
     const drv = await instantiateLocalMigrationDerivation(cas, { migrationProgram: spec, preMigrationStateRef: input, currentSchemaVersion: from, topicConfig: step.config as JsonValue, partition })
     const descriptorNodes = await cas.collectSubgraph([drv.drvHash], { allowedPartition: partition, maxNodes: 32768, maxBytes: 64 * 1024 * 1024 })
     await source.putManyVerified(descriptorNodes)
-    if (spec.profile === 'wasi-proc-v3') {
-      const descriptor = await readWasiProcV3Descriptor(cas, spec.pkgRef, partition)
-      if (descriptor.queriesLog || descriptor.maxFuel > (spec.maxFuel ?? 10_000_000) ||
-          descriptor.maxMemoryBytes > (spec.maxMemoryBytes ?? 64 * 1024 * 1024)) throw new Error('TRACK_MIGRATION_LIMITS')
-      const result = await executeWasiProcV3({ cas, descriptor, partition, inputs: { state: value }, context: { from, to: spec.toSchemaVersion, topicConfig: step.config as JsonValue } })
-      const output = result.output as { exitCode?: number; stdout?: string }
-      if (output?.exitCode !== 0 || !output.stdout) throw new Error('TRACK_MIGRATION_FAILED')
-      return JSON.parse(output.stdout) as Record<string, JsonValue>
+    const { outputRef } = await evaluateDerivation({ cas, sandbox, partition, drvRefOrHash: drv.drvRef, skipMemo: true }).catch((error: unknown) => {
+      throw error instanceof DerivationRefusedError ? new Error('TRACK_MIGRATION_FAILED', { cause: error }) : error
+    })
+    const output = await readJson(cas, outputRef, partition)
+    if (spec.profile !== 'wasi-proc-v3') return output as Record<string, JsonValue>
+    if ((output as { readonly exitCode: number }).exitCode !== 0) throw new Error('TRACK_MIGRATION_FAILED')
+    try { return JSON.parse(decodeUtf8(await wasiProcV3Stdout(cas, output, partition))) as Record<string, JsonValue> } catch (cause) {
+      throw cause instanceof SyntaxError || cause instanceof CanonicalError ? new Error('TRACK_MIGRATION_FAILED', { cause }) : cause
     }
-    const result = await evaluateDerivation({ cas, sandbox, partition, drvRefOrHash: drv.drvRef, skipMemo: true })
-    const node = await cas.get(result.outputHash, partition)
-    if (!node) throw new Error('TRACK_MIGRATION_OUTPUT_MISSING')
-    return JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(node.bytes)) as Record<string, JsonValue>
   }
-  const output = await run(program, stateRef, before)
+  const output = await run(program, stateRef)
   if (output?.['passed'] !== true || !Object.hasOwn(output, 'state')) throw new Error('TRACK_MIGRATION_FAILED')
   const after = output['state']!
   const encoded = canonicalJson(after)
   if (program.testPkgRef) {
     const testInput = casRef(await cas.put(utf8(encoded), [], partition))
-    const test = await run({ ...program, pkgRef: program.testPkgRef }, testInput, after)
+    const test = await run({ ...program, pkgRef: program.testPkgRef }, testInput)
     if (test?.['passed'] !== true) throw new Error('TRACK_MIGRATION_FAILED')
   }
   return after

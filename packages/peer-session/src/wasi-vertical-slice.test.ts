@@ -2,7 +2,11 @@ import { describe, expect, it } from 'vitest'
 import { base64ToBytes, bytesToBase64, bytesToHex, decodeUtf8, sha256Sync, utf8 } from '@chronolog/canonical'
 import { evaluateClaimFacts, signClaimFact } from '@chronolog/derivations'
 import { computeDerivationHash, type DerivationRecord } from '@chronolog/kernel'
-import { QuickJsSandbox, runWasiProcess, seedStandardModules } from '@chronolog/materializer'
+import {
+  evaluateDerivation, putWasiProcV3Derivation, putWasiProcV3Descriptor, QuickJsSandbox, seedStandardModules, WASI_PROC_V3_DESCRIPTOR_FORMAT, WASI_PROC_V3_PROFILE, wasiProcV3Stdout,
+} from '@chronolog/materializer'
+import { leb, section, sleb, str } from '../../materializer/src/wasi-process-test-fixture.js'
+import type { JsonValue } from '@chronolog/protocol'
 import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
 import { LogApplicationSession } from './log-application.js'
 import { createLog, createLogIdentity, LogService, LogSession } from './log-session.js'
@@ -14,43 +18,8 @@ const SLACK_MS = 2_500
 /** The service anchors alone with a short window, so writes become final within a test. */
 const quickFinality = (service: { info(): { readonly anchorKeyHex?: string } }) => notaryPolicy(service.info().anchorKeyHex!, { slackMs: SLACK_MS, intervalMs: 0 })
 
-function leb(n: number): number[] {
-  const out: number[] = []
-  let v = n >>> 0
-  do {
-    let b = v & 0x7f
-    v >>>= 7
-    if (v !== 0) b |= 0x80
-    out.push(b)
-  } while (v !== 0)
-  return out
-}
-
-function sleb(n: number): number[] {
-  const out: number[] = []
-  let v = n | 0
-  for (;;) {
-    const b = v & 0x7f
-    v >>= 7
-    if ((v === 0 && (b & 0x40) === 0) || (v === -1 && (b & 0x40) !== 0)) {
-      out.push(b)
-      return out
-    }
-    out.push(b | 0x80)
-  }
-}
-
-function section(id: number, body: readonly number[]): number[] {
-  return [id, ...leb(body.length), ...body]
-}
-
-function str(s: string): number[] {
-  const b = utf8(s)
-  return [...leb(b.length), ...b]
-}
-
 /**
- * Minimal valid `wasi-proc-v2` WASM process:
+ * A small WASI program:
  * Reads 16 bytes from stdin (`fd_read(0)`), mixes with 8 bytes of `intentId`-seeded `random_get`,
  * writes the 24-byte result to stdout (`fd_write(1)`).
  */
@@ -108,20 +77,20 @@ function buildWorkerWasm(): Uint8Array {
   ])
 }
 
-describe('Phase 6: End-to-End WASI Vertical Slice (vfs + proc + SnapshotHandle + liveRuntime + claims + effects)', () => {
-  it('runs a full deterministic WASI workflow with VFS read-set guards, continuation fencing, anchored preview, stale-vs-fraud claims, and verified effect delivery', async () => {
+describe('a program run over a drive, end to end', () => {
+  it('reads the drive at a snapshot, previews what the program wrote on a branch, publishes it only while what was read still stands, and never takes a claim about older input for a false one', async () => {
     const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
     const owner = createLogIdentity()
     const peer = createLogIdentity()
     const genesis = await createLog(host, { finality: quickFinality(host),
       creator: owner, creatorAccountId: 'alice',
-      domains: [{ domain: 'os', isDefaultDomain: true, topics: ['vfs', 'proc/1'] }],
+      domains: [{ domain: 'os', isDefaultDomain: true, topics: ['vfs'] }],
     })
 
-    // Seed standard `chronolog/schema`, `chronolog/reducer`, `chronolog/vfs`, and `chronolog/proc` into CAS
+    // Seed `chronolog/vfs` and what it imports into CAS
     const setupCas = new ContentAddressedStore({ store: new MemoryBytesStore() })
     const sandbox = new QuickJsSandbox()
-    const std = await seedStandardModules(setupCas, ['chronolog/vfs', 'chronolog/proc'])
+    const std = await seedStandardModules(setupCas, ['chronolog/vfs'])
     const sharedImports = {
       ...std,
     }
@@ -135,7 +104,6 @@ describe('Phase 6: End-to-End WASI Vertical Slice (vfs + proc + SnapshotHandle +
     })
     await setup.bootFromHost()
     expect((await setup.bindTopic({ domain: 'os', topic: 'vfs', module: std['chronolog/vfs']!, imports: sharedImports })).ok).toBe(true)
-    expect((await setup.bindTopic({ domain: 'os', topic: 'proc/1', module: std['chronolog/proc']!, imports: sharedImports })).ok).toBe(true)
 
     // Open live application session & sync bindings + CAS modules
     const app = await LogApplicationSession.open({
@@ -173,22 +141,21 @@ describe('Phase 6: End-to-End WASI Vertical Slice (vfs + proc + SnapshotHandle +
     const inputBytes = base64ToBytes(inputRead.base64)
     expect(decodeUtf8(inputBytes)).toBe('INPUT_PAYLOAD_01')
 
-    // 3. Execute real `wasi-proc-v2` WASM process against captured snapshot bytes
-    const wasmBytes = buildWorkerWasm()
+    // 3. Run a program over the captured bytes, outside the log
     // The program as content the log holds: a write naming it declares it, and the session publishes it
-    const wasmRef = `cas:sha256-${await app.cas.put(wasmBytes, [], 'public')}`
+    const wasmRef = `cas:sha256-${await app.cas.put(buildWorkerWasm(), [], 'public')}`
     const intentId = bytesToHex(sha256Sync(utf8(`vertical-slice:${snap.revision.stateRoot}`)))
-    const procRun = await runWasiProcess({
-      wasmBytes,
-      intentId,
-      authorTimestampMs: 1_700_000_000_000,
-      stdin: inputBytes,
-      cas: app.cas,
-      metering: 'bytecode',
-      sovereign: true,
+    const fn = await putWasiProcV3Descriptor(app.cas, {
+      format: WASI_PROC_V3_DESCRIPTOR_FORMAT, profile: WASI_PROC_V3_PROFILE, program: wasmRef, maxMemoryBytes: 1 << 20, maxFuel: 1_000_000,
     })
-    expect(procRun.exitCode).toBe(0)
-    expect(procRun.stdout.byteLength).toBe(24)
+    const { ref: run } = await putWasiProcV3Derivation(app.cas, { fn, inputs: { stdinBase64: inputRead.base64, intentId, timeMs: 1_700_000_000_000 } })
+    const { outputRef } = await evaluateDerivation({ cas: app.cas, drvRefOrHash: run })
+    const output = JSON.parse(decodeUtf8((await app.cas.get(outputRef.slice('cas:sha256-'.length)))!.bytes)) as JsonValue
+    expect(output).toMatchObject({ exitCode: 0 })
+    const stdout = await wasiProcV3Stdout(app.cas, output, 'public')
+    expect(stdout).toHaveLength(24)
+    expect(stdout.subarray(0, 16)).toEqual(inputBytes)
+    const outputRoot = bytesToHex(sha256Sync(stdout))
 
     // 4. Preview on an isolated local branch over the real fold engine (nothing touches the parent log)
     const branch = await app.branch({ domain: 'os' })
@@ -199,7 +166,7 @@ describe('Phase 6: End-to-End WASI Vertical Slice (vfs + proc + SnapshotHandle +
           command: 'writeFile',
           arguments: {
             path: '/work/output.bin',
-            base64: bytesToBase64(procRun.stdout),
+            base64: bytesToBase64(stdout),
             basedOnReads: { '/work/input.txt': inputStat.pageRoot },
           },
         },
@@ -209,44 +176,7 @@ describe('Phase 6: End-to-End WASI Vertical Slice (vfs + proc + SnapshotHandle +
     expect(await branch.query('vfs', { query: 'stat', arguments: { path: '/work/output.bin' } })).not.toBeNull()
     expect(await app.query('vfs', { query: 'stat', arguments: { path: '/work/output.bin' } })).toBeNull()
 
-    // 5. Spawn, yield DurableContinuation, schedule wake, and resume on a second runner with continuation fencing!
-    const spawnSub = await app.submit({
-      updates: [{ topic: 'proc/1', input: { command: 'spawn', arguments: { pid: 'p1', programRef: wasmRef } } }],
-    })
-    await app.sync()
-    expect((await spawnSub.finalized()).outcome).toBe('accepted')
-    expect(await app.session.query('os', 'proc/1', { query: 'status', arguments: {} })).toMatchObject({ profileId: 'wasi-proc-v2' })
-
-    const checkpointRoot = bytesToHex(sha256Sync(utf8('checkpoint-1')))
-    const yieldSub = await app.submit({
-      updates: [{ topic: 'proc/1', input: { command: 'yield', arguments: { stepId: 'step-1', checkpointRoot, wakeAtMs: 1_700_000_005_000 } } }],
-    })
-    await app.sync()
-    expect((await yieldSub.finalized()).outcome).toBe('accepted')
-
-    const fence = { incarnation: 1, branchId: 'main', expectedCheckpointRoot: checkpointRoot, consumedStepId: 'step-1' }
-    const outputRoot = bytesToHex(sha256Sync(procRun.stdout))
-    const resume1 = await app.submit({
-      updates: [{ topic: 'proc/1', input: { command: 'resume', arguments: { fence, exited: true, exitCode: 0, outputRoot } } }],
-    })
-    await app.sync()
-    expect((await resume1.finalized()).outcome).toBe('accepted')
-
-    // Duplicate resume with the same fence MUST fail (`proc:continuation_fenced`)!
-    const dupResume = await app.submit({
-      updates: [{ topic: 'proc/1', input: { command: 'resume', arguments: { fence, exited: true, exitCode: 0 } } }],
-    })
-    await app.sync()
-    const dupOut = await dupResume.finalized()
-    expect(dupOut.outcome).toBe('rejected')
-    expect(dupOut.rejectionCode).toContain('proc:continuation_fenced')
-
-    // An exited process keeps its exit code: a later signal is refused
-    const lateKill = await app.submit({ updates: [{ topic: 'proc/1', input: { command: 'signal', arguments: { signal: 'SIGKILL' } } }] })
-    await app.sync()
-    expect((await lateKill.finalized()).rejectionCode).toContain('proc:already_terminated')
-
-    // 6. Promote branch output to parent VFS guarded by `basedOnReads`; then prove late conflicting write fails `vfs:stale_read`!
+    // 5. Promote branch output to parent VFS guarded by `basedOnReads`; then prove late conflicting write fails `vfs:stale_read`!
     const [promoteOp] = await branch.publish()
     await branch.close()
     await app.sync()
@@ -274,10 +204,10 @@ describe('Phase 6: End-to-End WASI Vertical Slice (vfs + proc + SnapshotHandle +
     expect(staleRes.outcome).toBe('rejected')
     expect(staleRes.rejectionCode).toContain('vfs:stale_read')
 
-    // 7. Unified `SignedFact` claim assertion for `chronolog-drv/v2` + stale claim != fraud!
+    // 6. Unified `SignedFact` claim assertion for `chronolog-drv/v2` + stale claim != fraud!
     const drvOld: DerivationRecord = {
       format: 'chronolog-drv/v2',
-      profile: 'wasi-proc-v2',
+      profile: 'wasi-proc-v3',
       fn: wasmRef,
       inputs: [{ name: '/work/input.txt', ref: inputStat.pageRoot }],
       params: { intentId },
@@ -294,7 +224,7 @@ describe('Phase 6: End-to-End WASI Vertical Slice (vfs + proc + SnapshotHandle +
       authorPublicKey: peer.publicKey,
       signingSeed: peer.signingSeed,
       authorTime: 1_700_000_006_000,
-      claim: { kind: 'execution', derivationHash: oldDrvHash, outputRoot, runtime: 'wasi-proc-v2', intentId },
+      claim: { kind: 'execution', derivationHash: oldDrvHash, outputRoot, runtime: 'wasi-proc-v3', intentId },
     })
     const staleEval = evaluateClaimFacts(drvCurrent, [staleClaimFact], { mode: 'replay' }, () => outputRoot)
     expect(staleEval.basis).toBe('replay')

@@ -4,6 +4,7 @@ import {
   casRef,
   decodeDerivationNode,
   decodePackageNode,
+  parseCasRef,
   tryParseCasRef,
   type BytesStore,
   type CasPartition,
@@ -15,10 +16,19 @@ import { MissingDependencyError } from './quickjs-sandbox.js'
 import type { ReducerSandbox } from './reducer-host.js'
 import { resolveDerivationInputs, type DerivationSaltKeys } from './derivation-salt.js'
 import { STANDARD_MODULE_IMPORTS } from './std-modules.js'
+import type { WasiProcessVerifierSource } from './wasi-process-verifier.js'
 
 /** Thrown when a derivation is `verifiable: false` (an `external` build): only claims vouch for it. */
 export class DerivationNotVerifiableError extends Error {
   constructor(readonly drvHash: string) { super(`DRV_NOT_VERIFIABLE:${drvHash}`) }
+}
+
+/**
+ * Thrown when the run itself was refused (it trapped, ran out of fuel, took unusable input): everybody who runs it comes to the
+ * same, and there is no output. `verifyDerivationOutput` compares refusals too.
+ */
+export class DerivationRefusedError extends Error {
+  constructor(readonly drvHash: string, readonly rejected: string, /** What a log records for it. */ readonly refusalRef: string) { super(`DERIVATION_REFUSED:${rejected}`) }
 }
 
 export type DerivationRunner = (
@@ -29,10 +39,10 @@ export type DerivationRunner = (
   partition: CasPartition,
 ) => Promise<string>
 
-/** The built-in QuickJS profile cannot be replaced by a host registration. */
-export type RegisteredDerivationProfile = Extract<DerivationProfile, 'wasi-cas-v1' | 'wasi-proc-v2'>
+/** The profile a host registers runners for. `quickjs-inline` and `wasi-proc-v3` are built in and cannot be replaced. */
+export type RegisteredDerivationProfile = Extract<DerivationProfile, 'wasi-cas-v1'>
 
-/** A wildcard applies within a WASI profile. */
+/** By profile and program; `'*'` stands for every program of the profile. */
 export type DerivationRunnerRegistry = Readonly<Partial<Record<RegisteredDerivationProfile, Readonly<Record<string, DerivationRunner>>>>>
 
 export interface DerivationMemoCache {
@@ -72,6 +82,8 @@ export interface EvaluateDerivationOptions {
   readonly imports?: Readonly<Record<string, string>>
   /** Epoch keys that open salted private inputs. */
   readonly saltKeys?: DerivationSaltKeys
+  /** The verifier behind `chronolog_proc.zk_verify`, for a `wasi-proc-v3` run that calls it. */
+  readonly zkVerifier?: WasiProcessVerifierSource | (() => Promise<WasiProcessVerifierSource>)
 }
 
 export interface DerivationEvalResult {
@@ -85,13 +97,15 @@ export interface DerivationEvalResult {
 /**
  * Evaluate a content-addressed chronolog-drv/v2 derivation deterministically (CAS -> CAS).
  * - 'quickjs-inline' derivations execute directly in QuickJsSandbox (zero external authority).
- * - WASI derivations execute via a deterministic CAS-backed runner registered for their profile.
+ * - 'wasi-proc-v3' derivations run as in a log (`putWasiProcV3Derivation`).
+ * - 'wasi-cas-v1' derivations execute via the deterministic CAS-backed runner registered for them.
+ * What it returns is always an output. A refused run throws `DerivationRefusedError`.
  * Results are permanently memoizable by drvHash because execution is pure and deterministic.
  */
 type VerifiedOutput = { output: string; sandbox: ReducerSandbox | undefined; runner: DerivationRunner | undefined }
 const verifiedMemo = new WeakMap<DerivationMemoCache, Map<string, VerifiedOutput>>()
 
-const EVALUATE_DERIVATION_OPTIONS = optionKeys<EvaluateDerivationOptions>()(['drvRefOrHash', 'cas', 'sandbox', 'partition', 'memo', 'skipMemo', 'runners', 'imports', 'saltKeys'])
+const EVALUATE_DERIVATION_OPTIONS = optionKeys<EvaluateDerivationOptions>()(['drvRefOrHash', 'cas', 'sandbox', 'partition', 'memo', 'skipMemo', 'runners', 'imports', 'saltKeys', 'zkVerifier'])
 
 export async function evaluateDerivation(options: EvaluateDerivationOptions): Promise<DerivationEvalResult> {
   assertKnownOptions(options, EVALUATE_DERIVATION_OPTIONS, 'evaluateDerivation')
@@ -103,8 +117,7 @@ export async function evaluateDerivation(options: EvaluateDerivationOptions): Pr
   if (drvNode === null) throw new MissingDependencyError(drvHash, 'cas')
   const drv = decodeDerivationNode(drvNode.bytes, drvNode.links)
   if (!drv.verifiable) throw new DerivationNotVerifiableError(drvHash)
-  const registrations = drv.profile === 'wasi-cas-v1' || drv.profile === 'wasi-proc-v2'
-    ? options.runners?.[drv.profile] : undefined
+  const registrations = drv.profile === 'wasi-cas-v1' ? options.runners?.[drv.profile] : undefined
   const runner = registrations?.[drv.fn] ?? registrations?.['*']
   const hasCustomImports = options.imports !== undefined && Object.keys(options.imports).length > 0
   const memoEligible = !hasCustomImports
@@ -176,6 +189,11 @@ export async function evaluateDerivation(options: EvaluateDerivationOptions): Pr
       options.cas.rollbackBatch(batch)
       throw err
     }
+  } else if (drv.profile === 'wasi-proc-v3') {
+    const { runWasiProcV3Derivation } = await import(/*! @chronolog-lazy */ './wasi-proc-v3-derivation.js')
+    const run = await runWasiProcV3Derivation(drv, inputs, options.cas, partition, options.zkVerifier)
+    if (run.rejected !== undefined) throw new DerivationRefusedError(drvHash, run.rejected, run.outputRef)
+    outputHash = parseCasRef(run.outputRef)
   } else {
     if (runner === undefined) {
       throw new Error(`DERIVATION_RUNNER_MISSING:${drv.profile}:${drv.fn}`)
@@ -203,16 +221,27 @@ export async function evaluateDerivation(options: EvaluateDerivationOptions): Pr
   }
 }
 
+/**
+ * Whether `expectedOutputRef` is what the derivation comes to. A claimed refusal can be right too, and has no output:
+ * then `rejected` says why, and there is no `outputRef` to read.
+ */
+export type DerivationVerification =
+  | { readonly valid: false; readonly expectedOutputRef: string; readonly actualOutputRef: string }
+  | { readonly valid: true; readonly outputRef: string }
+  | { readonly valid: true; readonly rejected: string }
+
 /** Permissionlessly recompute a derivation and verify that it matches an attested output hash. */
 export async function verifyDerivationOutput(
   options: EvaluateDerivationOptions & { readonly expectedOutputRef: string },
-): Promise<{ readonly valid: boolean; readonly expectedOutputRef: string; readonly actualOutputRef: string }> {
+): Promise<DerivationVerification> {
   const { expectedOutputRef, ...evaluate } = options
-  const expectedHash = tryParseCasRef(expectedOutputRef) ?? expectedOutputRef
-  const evaluated = await evaluateDerivation({ ...evaluate, skipMemo: true })
-  return {
-    valid: evaluated.outputHash === expectedHash,
-    expectedOutputRef: casRef(expectedHash),
-    actualOutputRef: evaluated.outputRef,
+  const expected = casRef(tryParseCasRef(expectedOutputRef) ?? expectedOutputRef)
+  let actual: string, rejected: string | undefined
+  try { actual = (await evaluateDerivation({ ...evaluate, skipMemo: true })).outputRef } catch (error) {
+    if (!(error instanceof DerivationRefusedError)) throw error
+    actual = error.refusalRef
+    rejected = error.rejected
   }
+  if (actual !== expected) return { valid: false, expectedOutputRef: expected, actualOutputRef: actual }
+  return rejected === undefined ? { valid: true, outputRef: actual } : { valid: true, rejected }
 }

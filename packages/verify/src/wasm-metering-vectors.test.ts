@@ -120,24 +120,6 @@ const vectors: readonly Vector[] = [
     "depth": 0,
     "hostCalls": 1,
     "memoryHash": null
-  },
-  {
-    "name": "opt-in paged host function import",
-    "source": "0061736d01000000010e0260047f7f7f7f017f60017f017f0218010f6368726f6e6f6c6f675f706167657304726561640000030201010707010372756e00010a0e010c00410120004103410410000b",
-    "options": {
-      "allowPagesImports": true
-    },
-    "args": [
-      8
-    ],
-    "meteredHash": "7c237f9fd3685169690f76e310680f422790fe598137a3aee4e1f67144011b82",
-    "maxMemoryBytes": 0,
-    "result": "16",
-    "resultType": "number",
-    "fuel": 6,
-    "depth": 0,
-    "hostCalls": 1,
-    "memoryHash": null
   }
 ]
 
@@ -223,6 +205,7 @@ describe('Wasm metering vectors', () => {
 
   it.each([
     ['native function', '(module (import "linux" "syscall" (func (param i32 i32 i32 i32 i32 i32 i32) (result i32))))'],
+    ['the machine\'s RAM calls', '(module (import "chronolog_pages" "read" (func (param i32 i32 i32 i32) (result i32))))'],
     ['imported memory', '(module (import "env" "memory" (memory 1 2)))'],
     ['shared memory and atomics', '(module (memory 1 2 shared) (func (export "run") (result i32) (i32.atomic.load (i32.const 0))))'],
     ['start function', '(module (func $init) (start $init))'],
@@ -231,8 +214,7 @@ describe('Wasm metering vectors', () => {
     ['SIMD state', '(module (func (export "run") (result v128) (v128.const i32x4 0 0 0 0)))'],
   ])('keeps production admission closed to %s', (_name, wat) => {
     const bytes = wasm(wat)
-    for (const options of [{}, { allowWasiImports: true }, { allowPagesImports: true },
-      { allowWasiImports: true, allowPagesImports: true, memoryMaxBytes: 131072 }]) {
+    for (const options of [{}, { allowWasiImports: true }, { allowWasiImports: true, memoryMaxBytes: 131072 }]) {
       expect(() => instrumentWasmModule(bytes, options)).toThrow(WasmModuleRejectedError)
     }
   })

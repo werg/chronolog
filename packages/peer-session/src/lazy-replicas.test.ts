@@ -2,7 +2,7 @@ import { describe, expect, it, vi, type TestContext } from 'vitest'
 import { perfCounters, resetPerfCounters, utf8 } from '@chronolog/canonical'
 import {
   MACHINE_BUILTIN_ID, MACHINE_DESCRIPTOR_FORMAT, MACHINE_PROFILE, QuickJsSandbox,
-  WASI_PROCESS_DESCRIPTOR_FORMAT, WASI_PROCESS_PROFILE, putMachineDescriptor, putWasiProcessDescriptor,
+  WASI_PROC_V3_DESCRIPTOR_FORMAT, WASI_PROC_V3_PROFILE, putMachineDescriptor, putWasiProcV3Descriptor,
 } from '@chronolog/materializer'
 import { MemoryBytesStore, casRef, putBlobDag, putPackageDag, readBlobDag, type BytesStore } from '@chronolog/records'
 import * as persistence from './log-session-persistence.js'
@@ -35,12 +35,9 @@ export default {
   reduce(state, tx, ctx) {
     // Input the submitter uploaded is named, not carried: a replica holds it only once a run reads it
     const stdin = tx.payload.stdinRef ?? 'cas:sha256-' + put(tx.payload.stdin);
-    const result = derive({ fn: ctx.config.derive.descriptors[0], inputs: {
-      inputs: { stdin }, params: { args: ['echo'], env: {}, intentId: tx.opId, authorTimestampMs: tx.authorTimestampMs, pageRoots: [] },
-    }, context: null });
+    const result = derive({ fn: ctx.config.derive.descriptors[0], inputs: { args: ['echo'], stdinRef: stdin, intentId: tx.opId, timeMs: tx.authorTimestampMs }, context: null });
     if (result.rejected) return { ok: false, code: result.rejected };
-    const node = JSON.parse(get(result.stdoutRef));
-    return { ok: true, state: { runs: [...(state?.runs ?? []), node.bytesHex] } };
+    return { ok: true, state: { runs: [...(state?.runs ?? []), result.stdout] } };
   },
   query(state) { return state; },
 };
@@ -159,8 +156,8 @@ describe('lazy against eager replicas', () => {
     const { app, owner, open } = await pageLog(context, WASI_REDUCER, async a => {
       const wasm = await putBlobDag(a.cas, buildInvocationWasiProcWasm(), 'public')
       programHash = wasm.hash
-      return putWasiProcessDescriptor(a.cas, {
-        format: WASI_PROCESS_DESCRIPTOR_FORMAT, profile: WASI_PROCESS_PROFILE, program: casRef(wasm.hash),
+      return putWasiProcV3Descriptor(a.cas, {
+        format: WASI_PROC_V3_DESCRIPTOR_FORMAT, profile: WASI_PROC_V3_PROFILE, program: casRef(wasm.hash),
         maxMemoryBytes: 1024 * 1024, maxFuel: 1_000_000,
       })
     })
@@ -778,8 +775,8 @@ describe('idle prefetch (docs/LAZY_MEMORY.md#idle-prefetch)', () => {
       for (let at = 6; at < section.length; at += 65_536) crypto.getRandomValues(section.subarray(at, at + 65_536))
       const wasm = await putBlobDag(a.cas, new Uint8Array(Buffer.concat([buildInvocationWasiProcWasm(), section])), 'public')
       programHash = wasm.hash
-      return putWasiProcessDescriptor(a.cas, {
-        format: WASI_PROCESS_DESCRIPTOR_FORMAT, profile: WASI_PROCESS_PROFILE, program: casRef(wasm.hash),
+      return putWasiProcV3Descriptor(a.cas, {
+        format: WASI_PROC_V3_DESCRIPTOR_FORMAT, profile: WASI_PROC_V3_PROFILE, program: casRef(wasm.hash),
         maxMemoryBytes: 1024 * 1024 + 2 * padding, maxFuel: 1_000_000,
       })
     })
