@@ -435,8 +435,8 @@ there `fork`, `path_chmod` and `fd_chmod` answer `ENOSYS`.
     smallest measured, a Chromium worker's.
   - The descriptor's `maxMemoryBytes` and 1 GiB for everything together: the processes' memories, the
     copies and argument lists waiting children start from, files in `/tmp` and changes to the drive
-    (kept until the run ends), files that are open though unlinked, pipes, output, and what undoing a
-    child needs. A start past it gets `ENOMEM`, as does a write to a pipe and opening a file to read
+    (kept until the run ends), files that are open though unlinked, pipes, output, writes staged for
+    topics (`topic_write`, `sql_exec` and `source_push` answer -4), and what undoing a child needs. A start past it gets `ENOMEM`, as does a write to a pipe and opening a file to read
     it; a write to a file or to the output gets `ENOSPC`. What a program closes, unlinks or cuts is
     free again. One file is at most `maxMemoryBytes` long (`EFBIG`). A process that runs may still
     grow its own memory to its maximum.

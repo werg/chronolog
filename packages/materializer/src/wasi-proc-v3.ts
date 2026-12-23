@@ -30,7 +30,10 @@ import {
   type CommittedVfsFile, type DriveCommand, type DriveMove, type VfsEntry,
 } from './wasi-proc-v3-vfs.js'
 import { userLookupDigest, userLookupKey, wasiProcUsers } from './wasi-proc-v3-users.js'
-import { BytesMarks, CapturedOutput, ENTRY_BYTES, HeldMemory, Journal, NODE_BYTES, UndoMap, UndoSet, type HeldVisitor, type Mark } from './wasi-held.js'
+import {
+  BytesMarks, CapturedOutput, ENTRY_BYTES, fdSize, HeldMemory, jsonBytes, Journal, NODE_BYTES, resizeFd, UndoMap, UndoSet, writeAllocates, writeFd,
+  type HeldVisitor, type Mark, type OpenBytes,
+} from './wasi-held.js'
 import { ChildWaitsError, posixStatImports, writePosixMode, ExtDescriptors, packageCommand, POSIX_SPAWN_LIMITS, SIGILL, SIGSEGV, SIGXCPU, WASI_PACKAGE_NAME_RE, WasiExt } from './wasi-ext.js'
 import { assertContinuationProgramAdmitted, continuationProgramMemory, executeWasiProcV3Quantum, type QuantumObservations, type QuantumWorkingSet } from './wasi-proc-v3-quantum.js'
 import { wasiProcV3BuildKey, type ProgramBuilds, type WasiProcV3Lowering, type WasiProgramBuilds } from './program-builds.js'
@@ -411,6 +414,7 @@ export function storePureWasiProcV3Memo(drvHash: string, entry: { readonly outpu
 /** Tests: forget every compiled module (the next run compiles its modules again). */
 export function clearCompiledWasiProcV3Modules(): void {
   compiledV3Cache.clear()
+  ownV3Cache.clear()
   compiledSideCache.clear()
   takenV3Cache.clear()
   takenSideCache.clear()
@@ -421,6 +425,41 @@ export function clearPureWasiProcV3Memo(): void {
 }
 
 // --- Compiled module cache -----------------------------------------------------------------------
+
+/**
+ * Up to `limit` bytes of programs, the least recently used let go first; the last one stays however
+ * large it is. What it holds changes how long a run takes, never what it does.
+ */
+export class ProgramCache<V extends { readonly bytes: Uint8Array }> {
+  readonly #kept = new Map<string, V>()
+  #bytes = 0
+  constructor(private readonly limit: number) {}
+
+  get(key: string): V | undefined {
+    const hit = this.#kept.get(key)
+    if (hit !== undefined) {
+      this.#kept.delete(key)
+      this.#kept.set(key, hit)
+    }
+    return hit
+  }
+
+  clear(): void {
+    this.#kept.clear()
+    this.#bytes = 0
+  }
+
+  set(key: string, value: V): void {
+    this.#bytes += value.bytes.byteLength - (this.#kept.get(key)?.bytes.byteLength ?? 0)
+    this.#kept.delete(key)
+    this.#kept.set(key, value)
+    for (const [oldest, { bytes }] of this.#kept) {
+      if (this.#bytes <= this.limit || oldest === key) return
+      this.#kept.delete(oldest)
+      this.#bytes -= bytes.byteLength
+    }
+  }
+}
 
 interface CompiledV3Module {
   readonly bytes: Uint8Array
@@ -433,8 +472,10 @@ interface CompiledV3Module {
   module?: WebAssembly.Module
   compiling?: Promise<WebAssembly.Module> | undefined
   engineHash?: string
+  /** Its content, memory cap and lowering. */
+  readonly key: string
   /** A program the run itself built: compiled where it is started (`OWN_PROGRAM_COMPILE_BYTES`). */
-  readonly own?: boolean
+  readonly own: boolean
 }
 /**
  * Up to this size a program the run built is compiled synchronously. Stopping to compile it would do
@@ -446,6 +487,8 @@ const OWN_PROGRAM_COMPILE_BYTES = 4 * 1024 * 1024
 // pinned one) is cached apart, by its stored root, so a run is given it only when its own builds
 // name it again.
 const compiledV3Cache = new Map<string, CompiledV3Module>()
+/** The programs runs built themselves: apart, so that a hundred small ones do not push out the tools. */
+const ownV3Cache = new ProgramCache<CompiledV3Module>(256 * 1024 * 1024)
 const compiledSideCache = new Map<string, WebAssembly.Module>()
 const takenV3Cache = new Map<string, CompiledV3Module>()
 const takenSideCache = new Map<string, WebAssembly.Module>()
@@ -486,16 +529,19 @@ export function compileWasiSideModule(side: SideModule, maxMemoryBytes: number, 
 
 /**
  * `mod`'s compiled module, compiling a small one here. A large one not compiled yet stops the run
- * (`PendingWasmCompileError`): it compiles asynchronously and the run starts again.
+ * (`PendingWasmCompileError`): it compiles asynchronously and the run starts again. `awaited` names
+ * those the run has stopped for: one a cache let go of since is compiled here, so a run that starts
+ * more programs than a cache holds still gets to its end.
  */
-function v3Module(mod: CompiledV3Module): WebAssembly.Module {
+function v3Module(mod: CompiledV3Module, awaited: Set<string>): WebAssembly.Module {
   if (mod.module !== undefined) return mod.module
   if (compileAsyncFirst(mod.bytes)) {
-    if (mod.own === true && mod.bytes.byteLength <= OWN_PROGRAM_COMPILE_BYTES) {
-      try { return mod.module = compileWasmSync(mod.bytes, 'wasi-proc-v3-own') } catch (error) {
+    if (awaited.has(mod.key) || mod.own && mod.bytes.byteLength <= OWN_PROGRAM_COMPILE_BYTES) {
+      try { return mod.module = compileWasmSync(mod.bytes, 'wasi-proc-v3-again') } catch (error) {
         if (!(error instanceof RangeError)) throw error // a page's main thread refuses large ones
       }
     }
+    awaited.add(mod.key)
     throw new PendingWasmCompileError(() => compileV3Async(mod), () => { mod.module ??= compileWasmSync(mod.bytes, 'wasi-proc-v3') })
   }
   return mod.module = compileWasmSync(mod.bytes, 'wasi-proc-v3')
@@ -637,15 +683,15 @@ function mainBuild(bytes: Uint8Array, maxMemoryBytes: number, lowering: Exclude<
   }).bytes
 }
 
-/** `own`: the run's cache of the programs it built itself, which are nobody else's to keep or to have built. */
+/** `own`: the run built the program itself, so no kept build is asked for and none is kept. */
 function compileV3Module(
-  wasmHash: string, bytes: Uint8Array, maxMemoryBytes: number, allowExceptions: boolean, builds?: RunBuilds, own?: Map<string, CompiledV3Module>,
+  wasmHash: string, bytes: Uint8Array, maxMemoryBytes: number, allowExceptions: boolean, builds?: RunBuilds, own = false,
 ): CompiledV3Module {
-  const key = `${wasmHash}:${maxMemoryBytes}:${allowExceptions}`, cache = own ?? compiledV3Cache
-  const hit = cache.get(key)
+  const key = `${wasmHash}:${maxMemoryBytes}:${allowExceptions}`, hit = own ? ownV3Cache.get(key) : compiledV3Cache.get(key)
   if (hit !== undefined) {
-    cache.delete(key)
-    cache.set(key, hit)
+    if (own) return hit
+    compiledV3Cache.delete(key)
+    compiledV3Cache.set(key, hit)
     return hit
   }
   // A program with exceptions runs lowered, as it does in a resident process: the same fuel,
@@ -654,7 +700,7 @@ function compileV3Module(
   const dynamic = isDynamicMain(bytes)
   const lowering: WasiProcV3Lowering = dynamic ? 'main' : allowExceptions ? 'static' : 'none'
   // A build kept beyond one run is taken instead of lowering and metering the source again.
-  const stored = own !== undefined ? undefined : builds?.take(wasmHash, bytes, maxMemoryBytes, lowering)
+  const stored = own ? undefined : builds?.take(wasmHash, bytes, maxMemoryBytes, lowering)
   if (stored?.root !== undefined) {
     const taken = takenV3Cache.get(stored.root)
     if (taken !== undefined) return taken
@@ -670,9 +716,10 @@ function compileV3Module(
   // would compile it, and with a build taken or made.
   assertWasmCompileBudget(program)
   if (stored !== undefined && stored.bytes === undefined) builds!.made(stored.key, program)
-  const mod: CompiledV3Module = { bytes: program, dynamic, forks: importsFork(program), ...(own === undefined ? {} : { own: true }) }
+  const mod: CompiledV3Module = { key, bytes: program, dynamic, forks: importsFork(program), own }
   if (stored?.bytes !== undefined) cacheSet(takenV3Cache, stored.root!, mod)
-  else cacheSet(cache, key, mod)
+  else if (own) ownV3Cache.set(key, mod)
+  else cacheSet(compiledV3Cache, key, mod)
   return mod
 }
 
@@ -1568,14 +1615,13 @@ interface FuelBudget {
 
 const RUN_BUDGET: FuelBudget = { floor: 0, own: false }
 
-interface OpenFd {
+interface OpenFd extends OpenBytes {
   readonly kind: 'stdin' | 'stdout' | 'stderr' | 'preopen' | 'file' | 'dir' | 'device'
   /** Where it is: a rename of it, or of a directory above it, moves it (`path_rename`). */
   path: string
   readonly writable: boolean
   append: boolean
   offset: number
-  data: Uint8Array
   reader?: BlobDagReader | MerklePageFile
   packageDir?: NonNullable<ReturnType<DemandVfs['readdir']>>
   /** `/dev/chronolog`: the request written so far (its answer is `data`). */
@@ -1583,24 +1629,6 @@ interface OpenFd {
   /** Plan 9 control file (`/db/.../exec`, `/sys/topics/.../ctl`): buffered until close/exit. */
   control?: boolean
   controlFlushed?: boolean
-  /** What undoing a child needs of its bytes (`markRun`). */
-  marks?: BytesMarks
-}
-
-function fdSize(entry: OpenFd): number {
-  return entry.reader?.byteLength ?? entry.data.byteLength
-}
-
-// A committed drive file keeps the snapshot it had at open, until the first mutation.
-function resizeFd(entry: OpenFd, length: number, capacity = length): void {
-  const next = new Uint8Array(capacity).subarray(0, length)
-  if (entry.reader !== undefined) {
-    entry.reader.readInto(0, next.subarray(0, entry.reader.byteLength))
-    delete entry.reader
-  } else {
-    next.set(entry.data.subarray(0, length))
-  }
-  entry.data = next
 }
 
 /** Observes a run without changing it (process proofs record their witness this way). */
@@ -1660,38 +1688,10 @@ export interface ExecuteWasiProcV3Options {
   readonly fetchNodes?: (hashes: readonly string[]) => Promise<unknown>
 }
 
-// Geometric growth avoids recopying the full prefix on each successive write(2).
-// Explicit truncation always allocates a fresh backing store, so new holes are zero-filled.
-const grownSize = (oldSize: number, length: number): number => Math.max(length, Math.min(oldSize * 2, oldSize + 16 * 1024 * 1024))
-
-/** The bytes `prepareWrite` allocates. */
-function writeAllocates(entry: OpenFd, end: number): number {
-  const oldSize = fdSize(entry), length = Math.max(oldSize, end)
-  return entry.reader === undefined && length <= entry.data.buffer.byteLength ? 0 : grownSize(oldSize, length)
-}
-
-function prepareWrite(entry: OpenFd, end: number): void {
-  const oldSize = fdSize(entry)
-  if (entry.reader === undefined && end <= oldSize) return
-  const length = Math.max(oldSize, end)
-  if (entry.reader === undefined && length <= entry.data.buffer.byteLength) {
-    entry.data = new Uint8Array(entry.data.buffer, 0, length)
-    return
-  }
-  resizeFd(entry, length, grownSize(oldSize, length))
-}
-
-/** Write `bytes` at `at` of an open file. */
-function writeFd(entry: OpenFd, at: number, bytes: Uint8Array): void {
-  prepareWrite(entry, at + bytes.byteLength)
-  entry.marks?.writing(entry.data, at, at + bytes.byteLength)
-  entry.data.set(bytes, at)
-}
-
 /** Remember what a child may change: the drive and `/tmp`, writes staged for topics, its open files, and the output held. */
 function markRun(shared: SharedProcState, files: Iterable<OpenFd>): Mark {
   const vfs = shared.vfs.mark(), outputs = shared.outputs.length
-  const staged = Object.entries(shared.stagedWrites).map(([topic, commands]) => [topic, commands.length] as const)
+  const staged = Object.entries(shared.stagedWrites).map(([topic, commands]) => [topic, commands.length] as const), sizes = shared.stagedSizes.length
   const open = [...new Set(files)].map(entry => {
     entry.marks ??= new BytesMarks(bytes => { shared.held?.note(bytes) })
     entry.marks.mark(entry.data)
@@ -1703,6 +1703,7 @@ function markRun(shared: SharedProcState, files: Iterable<OpenFd>): Mark {
       vfs.undo()
       shared.openMarks.pop()
       shared.outputs.length = outputs
+      shared.stagedSizes.length = sizes
       const lengths = new Map(staged)
       for (const topic of Object.keys(shared.stagedWrites)) {
         const length = lengths.get(topic)
@@ -1723,10 +1724,22 @@ function markRun(shared: SharedProcState, files: Iterable<OpenFd>): Mark {
   }
 }
 
-/** What the run holds besides its processes' memories: files, pipes, output, and what marks need to undo a child. */
+/** Stage a write to a topic for the run's outcome. False when the run holds no more (`posix-processes-v1`). */
+function stage(shared: SharedProcState, topic: string, command: string, args: JsonValue): boolean {
+  if (shared.held !== undefined) {
+    const size = jsonBytes(args) + 2 * (command.length + topic.length)
+    if (!shared.held.take(size)) return false
+    shared.stagedSizes.push(size)
+  }
+  ;(shared.stagedWrites[topic] ??= []).push({ command, arguments: args })
+  return true
+}
+
+/** What the run holds besides its processes' memories: writes staged, files, pipes, output, and what marks need to undo a child. */
 function walkRun(shared: SharedProcState, visit: HeldVisitor): void {
   shared.vfs.walkHeld(visit)
   for (const output of shared.outputs) output.walk(visit)
+  for (const size of shared.stagedSizes) visit.bytes(size)
   const seen = new Set<OpenFd>()
   const file = (entry: OpenFd): void => {
     if (seen.has(entry)) return
@@ -1785,8 +1798,8 @@ interface SharedProcState {
   held?: HeldMemory
   /** The output captured so far, innermost last. */
   readonly outputs: CapturedOutput[]
-  /** The programs the run built and ran, across the times it starts again. */
-  readonly ownPrograms: Map<string, CompiledV3Module>
+  /** The programs the run has stopped for to compile them (`v3Module`), across the times it starts again. */
+  readonly awaited: Set<string>
   /** The open files each mark remembers. */
   readonly openMarks: OpenFd[][]
   readonly instantiate: WasiProcV3Instantiate | undefined
@@ -1795,6 +1808,8 @@ interface SharedProcState {
   readonly fuel: FuelMeter
   readonly writesAllowed: ReadonlySet<string>
   readonly stagedWrites: Record<string, { command: string; arguments: JsonValue }[]>
+  /** What each write staged takes, in the order they were staged (`posix-processes-v1`). */
+  readonly stagedSizes: number[]
   readonly lookupUser: ReturnType<typeof wasiProcUsers>
   readonly userReads: Map<string, string>
   readonly logReads: { readonly topic: string; readonly query: JsonValue; readonly answer: string }[]
@@ -2051,8 +2066,7 @@ function runSingleWasmInstance(
       askTopic,
       canWrite: topic => shared.writesAllowed.has(topic),
       stageWrite: (topic, command, args) => {
-        ;(shared.stagedWrites[topic] ??= []).push({ command, arguments: args })
-        return null
+        return stage(shared, topic, command, args) ? null : 'chronolog:no_space'
       },
     }) as ChronologDeviceAnswer
   }
@@ -2078,7 +2092,7 @@ function runSingleWasmInstance(
     // A file has no manifest: it runs with the descriptor's cap and its parent's budget.
     return {
       mod: compileV3Module(computeBlobDagHash(bytes), bytes, shared.descriptor.maxMemoryBytes, shared.descriptor.exceptions === WASI_PROC_V3_EXCEPTIONS_V1, shared.builds,
-        posixProcesses && committed === undefined ? shared.ownPrograms : undefined),
+        posixProcesses && committed === undefined),
       defaults: {},
       memory: shared.descriptor.maxMemoryBytes,
     }
@@ -2749,8 +2763,7 @@ function runSingleWasmInstance(
       let req: unknown
       try { req = JSON.parse(readStr(reqPtr, reqLen)); canonicalJson(req as JsonValue) } catch { return -2 }
       if (!isRecord(req) || typeof req['command'] !== 'string' || req['command'].length === 0 || !Object.hasOwn(req, 'arguments')) return -2
-      ;(shared.stagedWrites[topic] ??= []).push({ command: req['command'], arguments: req['arguments'] as JsonValue })
-      return 0
+      return stage(shared, topic, req['command'], req['arguments'] as JsonValue) ? 0 : -4
     },
     log_query: (topicPtr: number, topicLen: number, qPtr: number, qLen: number, outPtr: number, outCap: number) => {
       const topic = readStr(topicPtr, topicLen)
@@ -2775,8 +2788,7 @@ function runSingleWasmInstance(
       if (!shared.writesAllowed.has(topic)) return -3
       const req = JSON.parse(readStr(reqPtr, reqLen)) as Record<string, JsonValue>
       chargeHost((topicLen >>> 0) + (reqLen >>> 0))
-      ;(shared.stagedWrites[topic] ??= []).push({ command: 'exec', arguments: req })
-      return 0
+      return stage(shared, topic, 'exec', req) ? 0 : -4
     },
     source_query: (topicPtr: number, topicLen: number, reqPtr: number, reqLen: number, outPtr: number, outCap: number) => {
       const topic = readStr(topicPtr, topicLen) || 'source'
@@ -2796,8 +2808,7 @@ function runSingleWasmInstance(
       const action = req.action === 'deleteRef' ? 'deleteRef' : 'push'
       const args: Record<string, JsonValue> = { ...req }
       delete args.action
-      ;(shared.stagedWrites[topic] ??= []).push({ command: action, arguments: args })
-      return 0
+      return stage(shared, topic, action, args) ? 0 : -4
     },
     spawn: (reqPtr: number, reqLen: number, outPtr: number, outCap: number) => {
       if (!mayStart()) {
@@ -2930,9 +2941,9 @@ function runSingleWasmInstance(
   // local engine a copy so it cannot modify the canonical audit's input. A dynamic main, whether
   // the run's own program or a child, always runs here: the linker needs the instance's own table
   // and memory, which an engine's instance does not expose, and the run is the same either way.
-  const linked = mod.dynamic ? completeWasiImports(v3Module(mod), imports) : imports
+  const linked = mod.dynamic ? completeWasiImports(v3Module(mod, shared.awaited), imports) : imports
   const instantiate = () => shared.instantiate === undefined || mod.dynamic || mod.forks
-    ? instantiateWasm(v3Module(mod), linked)
+    ? instantiateWasm(v3Module(mod, shared.awaited), linked)
     : shared.instantiate(mod.bytes.slice(), linked, mod.engineHash ??= bytesToHex(sha256Sync(mod.bytes)))
   let inst: ReturnType<typeof instantiate>
   try { inst = instantiate() } catch (error) {
@@ -3084,13 +3095,14 @@ async function runWasiProcV3(options: ExecuteWasiProcV3Options, builds: RunBuild
   }
 
   if (isRecord(inputs.quantum)) {
+    const awaited = new Set<string>()
     // A program a resident process spawns, from a package or a file.
     // Its package's limits apply as in a one-shot run.
     const child = (hash: string, bytes: Uint8Array, defaults: Readonly<Record<string, string>>, limits?: ChronologProgramLimits) => {
       const memory = wasiProgramMemory(descriptor, limits)
       const mod = compileV3Module(hash, bytes, memory, descriptor.exceptions === WASI_PROC_V3_EXCEPTIONS_V1, builds)
       return {
-        module: v3Module(mod), defaults,
+        module: v3Module(mod, awaited), defaults,
         ...(limits?.maxFuel !== undefined ? { maxFuel: limits.maxFuel } : {}),
         // A dynamic child runs to completion inside its parent's step, so it loads side modules
         // as a one-shot run does.
@@ -3152,7 +3164,7 @@ async function runWasiProcV3(options: ExecuteWasiProcV3Options, builds: RunBuild
     const hydrated = new Set<string>()
     // Resolve once per invocation, including synchronous restarts after a CAS/query fault.
     // The per-invocation cache does not confer any cross-log or cross-partition grants.
-    const programs = new Map<string, ResolvedProgram>(), ownPrograms = new Map<string, CompiledV3Module>()
+    const programs = new Map<string, ResolvedProgram>(), awaited = new Set<string>()
     const onMissing = (hash: string, parent?: string): never => { throw new MissingDependencyError(hash, 'cas', parent) }
     const resolveProgram = (ref: string, bin?: string): ResolvedProgram => {
       const key = ref + '\0' + (bin ?? '')
@@ -3198,6 +3210,7 @@ async function runWasiProcV3(options: ExecuteWasiProcV3Options, builds: RunBuild
           fuel,
           writesAllowed,
           stagedWrites: Object.create(null) as SharedProcState['stagedWrites'],
+          stagedSizes: [],
           lookupUser: wasiProcUsers(context),
           userReads: new Map(),
           logReads: [],
@@ -3218,7 +3231,7 @@ async function runWasiProcV3(options: ExecuteWasiProcV3Options, builds: RunBuild
           builds,
           chain: [],
           outputs: [],
-          ownPrograms,
+          awaited,
           openMarks: [],
         }
         if (descriptor.processes === WASI_PROC_V3_PROCESSES_V1) {
@@ -3237,9 +3250,7 @@ async function runWasiProcV3(options: ExecuteWasiProcV3Options, builds: RunBuild
             queriesLog: true,
             askTopic: (topic, query) => askSharedTopic(shared, topic, query),
             canWrite: topic => shared.writesAllowed.has(topic),
-            stageWrite: (topic, command, args) => {
-              ;(shared.stagedWrites[topic] ??= []).push({ command, arguments: args })
-            },
+            stageWrite: (topic, command, args) => stage(shared, topic, command, args),
             isAdmittedCas: hash => shared.admittedCas.has(hash),
             ...(typeof cfsHints.sourceTopic === 'string' ? { sourceTopic: cfsHints.sourceTopic } : {}),
             ...(typeof cfsHints.dbTopic === 'string' ? { dbTopic: cfsHints.dbTopic } : {}),

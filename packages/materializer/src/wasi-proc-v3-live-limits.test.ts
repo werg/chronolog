@@ -15,7 +15,8 @@ import { compileWasmFork } from './wasm-fork-compiler.js'
 const MiB = 1024 * 1024
 
 function wasm(wat: string): Uint8Array {
-  const module = binaryen.parseText(wat)
+  const imports = wat.match(/^\s*\(import .*$/gmu) ?? [] // they come first in a module, wherever a test adds one
+  const module = binaryen.parseText(wat.replace(/^\s*\(import .*$/gmu, '').replace('(module', () => ['(module', ...imports].join('\n')))
   try {
     module.setFeatures(binaryen.Features.All)
     expect(module.validate()).toBe(1)
@@ -84,7 +85,7 @@ const program = (body: string, pages = 2): string => `(module
   ${body})`
 
 /** Run it on two devices that share nothing, which must agree on the whole output. */
-async function run(wat: string, over: Partial<WasiProcV3Descriptor> = {}) {
+async function run(wat: string, over: Partial<WasiProcV3Descriptor> = {}, topicWrites: string[] = []) {
   const once = async () => {
     const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
     const ref = casRef((await putBlobDag(cas, await compileWasmFork(wasm(wat)), 'public')).hash)
@@ -92,7 +93,7 @@ async function run(wat: string, over: Partial<WasiProcV3Descriptor> = {}) {
       format: WASI_PROC_V3_DESCRIPTOR_FORMAT, profile: WASI_PROC_V3_PROFILE, processes: WASI_PROC_V3_PROCESSES_V1,
       program: ref, packages: { t: ref }, maxMemoryBytes: 64 * MiB, maxFuel: 20_000_000_000, ...over,
     }
-    const { output } = await executeWasiProcV3({ cas, descriptor, inputs: { args: ['t'] }, context: { drive: null }, partition: 'public' })
+    const { output } = await executeWasiProcV3({ cas, descriptor, inputs: { args: ['t'], writes: topicWrites }, context: { drive: null }, partition: 'public' })
     return output as { stdout?: string; stdoutRef?: string; exitCode?: number; rejected?: string; usage?: { wasmOps: number } }
   }
   const output = await once()
@@ -137,6 +138,26 @@ describe('what the processes of a run may hold', () => {
     expect((await run(nested(1000))).stdout).toBe('6 0 ')
     // Frames of 200 locals, about 13 units and 2 KiB of host stack each
     expect((await run(nested(75, 200))).stdout).toBe('6 0 ')
+  })
+
+  it.each([[1000, 0], [60, 200]])('refuses a fork 64 levels down when each process forks %i frames of %i locals deep, on every host', async (frames, locals) => {
+    // The child comes back from every frame its parent had, and does the same again
+    const output = await run(program(`(global $pid (mut i32) (i32.const 0))
+      (func $deep (param $n i32) (result i32) ${'(local i64)'.repeat(locals)}
+        ${Array.from({ length: locals }, (_, i) => `(local.set ${i + 1} (i64.extend_i32_u (i32.add (local.get $n) (i32.const ${i}))))`).join('')}
+        (if (i32.eqz (local.get $n)) (then (global.set $pid (call $deepfork)) (return (i32.const 0))))
+        (i32.add (i32.wrap_i64 ${Array.from({ length: locals }, (_, i) => `(local.get ${i + 1})`).reduce((a, b) => `(i64.add ${a} ${b})`, '(i64.const 1)')}) (call $deep (i32.sub (local.get $n) (i32.const 1)))))
+      ;; As $dofork, with room for the frames
+      (func $deepfork (result i32) (local $errno i32)
+        (i32.store (i32.const 1024) (i32.const 65536)) (i32.store (i32.const 1028) (i32.const 1310720))
+        (if (local.tee $errno (call $fork (i32.const 1024) (i32.const 32))) (then (return (i32.sub (i32.const 0) (local.get $errno)))))
+        (i32.load (i32.const 32)))
+      (func (export "_start") (local $forks i32)
+        (loop $again
+          (drop (call $deep (i32.const ${frames})))
+          (if (i32.eqz (global.get $pid)) (then (local.set $forks (i32.add (local.get $forks) (i32.const 1))) (br $again))))
+        (if (i32.lt_s (global.get $pid) (i32.const 0)) (then (call $num (local.get $forks)) (call $num (i32.sub (i32.const 0) (global.get $pid))))))`, 20))
+    expect(output.stdout).toBe('64 6 ')
   })
 
   it('refuses a child once the memory of the processes that wait reaches the limit', async () => {
@@ -221,6 +242,27 @@ describe('what the processes of a run may hold', () => {
     expect((await count('(call $poke (local.get $fd) (i64.const 1099511627776) (i32.const 1))')).stdout).toBe('0 22 ')
   })
 
+  it('counts writes staged for a topic, and refuses one past the limit', async () => {
+    // 17 files leave about 20 KB; each write is a text of 2,000 characters, two bytes each
+    const stage = (files: number) => run(program(`(import "chronolog_proc" "topic_write" (func $stage (param i32 i32 i32 i32) (result i32)))
+      (data (i32.const 1100) "t{\\"command\\":\\"c\\",\\"arguments\\":\\"")
+      (func (export "_start") (local $i i32) (local $answer i32)
+        (loop $file
+          (if (call $truncate (call $open (local.get $i) (i32.const 1)) (select (i64.const 67108864) (i64.const 66870000) (i32.lt_u (local.get $i) (i32.const 16)))) (then (unreachable)))
+          (br_if $file (i32.lt_u (local.tee $i (i32.add (local.get $i) (i32.const 1))) (i32.const ${files}))))
+        (memory.copy (i32.const 65536) (i32.const 1101) (i32.const 28))
+        (memory.fill (i32.const 65564) (i32.const 120) (i32.const 2000))
+        (i32.store16 (i32.const 67564) (i32.const 32034))
+        (local.set $i (i32.const 0))
+        (loop $more
+          (local.set $answer (call $stage (i32.const 1100) (i32.const 1) (i32.const 65536) (i32.const 2030)))
+          (if (i32.eqz (local.get $answer)) (then (br_if $more (i32.lt_u (local.tee $i (i32.add (local.get $i) (i32.const 1))) (i32.const 6))))))
+        (call $num (local.get $i)) (call $num (i32.sub (i32.const 0) (local.get $answer)))
+        (if (i32.eq (local.get $i) (i32.const -1)) (then (drop (call $dofork)))))`, 3), {}, ['t'])
+    expect((await stage(1)).stdout).toBe('6 0 ')
+    expect((await stage(17)).stdout).toBe('4 4 ')
+  })
+
   // Processes one below the other, each a child that may wait for a pipe of its parent, `levels` deep:
   // `each` is what each does (`$i` its level) before it starts the next, `last` what the first does at the end.
   const levels = (count: number, first: string, each: string, last: string): string => program(`(func (export "_start") (local $i i32) (local $fd i32) (local $pid i32) (local $errno i32)
@@ -268,6 +310,32 @@ describe('what the processes of a run may hold', () => {
       (call $num (call $peek (local.get $fd) (i64.const 9100)))
       (call $num (call $peek (local.get $fd) (i64.const 9200))))`))
     expect(output.stdout).toBe('7 0 50 51 9 ')
+  })
+
+  it('undoes what a waiting child\'s own child, which ended, did to the page the file ended in', async () => {
+    const output = await run(program(`(func (export "_start") (local $fd i32) (local $pid i32) (local $inner i32)
+      (local.set $fd (call $open (i32.const 0) (i32.const 1)))
+      (drop (call $poke (local.get $fd) (i64.const 9000) (i32.const 7)))
+      (drop (call $poke (local.get $fd) (i64.const 9001) (i32.const 8)))
+      (drop (call $pipe (i32.const 16)))
+      (local.set $pid (call $dofork))
+      (if (i32.eqz (local.get $pid)) (then
+        (drop (call $close (i32.load (i32.const 20))))
+        ;; Past the end by a page, in the buffer's room, so that page is all the inner level saves
+        (drop (call $poke (local.get $fd) (i64.const 13000) (i32.const 51)))
+        (local.set $inner (call $dofork))
+        (if (i32.eqz (local.get $inner)) (then
+          (drop (call $poke (local.get $fd) (i64.const 8200) (i32.const 52)))
+          (call $exit (i32.const 0))))
+        (drop (call $waitpid (local.get $inner) (i32.const 36) (i32.const 0)))
+        (call $exit (call $byte))))
+      (call $num (call $peek (local.get $fd) (i64.const 8200)))
+      (drop (call $close (i32.load (i32.const 20))))
+      (drop (call $waitpid (local.get $pid) (i32.const 36) (i32.const 0)))
+      (call $num (call $peek (local.get $fd) (i64.const 8200)))
+      (call $num (call $peek (local.get $fd) (i64.const 9000)))
+      (call $num (call $peek (local.get $fd) (i64.const 13000))))`))
+    expect(output.stdout).toBe('0 52 7 51 ')
   })
 
   it('does not copy or charge for the files there are at each level, whose changes alone it keeps', async () => {

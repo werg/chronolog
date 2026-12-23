@@ -68,7 +68,7 @@ describe('ChronologFs unified POSIX / Plan 9 namespace', () => {
         return { value: null }
       },
       canWrite: t => t === 'source',
-      stageWrite: (topic, command, args) => { (staged[topic] ??= []).push({ command, arguments: args }) },
+      stageWrite: (topic, command, args) => { (staged[topic] ??= []).push({ command, arguments: args }); return true },
       isAdmittedCas: () => false,
     })
 
@@ -159,7 +159,7 @@ describe('ChronologFs unified POSIX / Plan 9 namespace', () => {
         return { value: null }
       },
       canWrite: t => t === 'db',
-      stageWrite: (topic, command, args) => { (staged[topic] ??= []).push({ command, arguments: args }) },
+      stageWrite: (topic, command, args) => { (staged[topic] ??= []).push({ command, arguments: args }); return true },
       isAdmittedCas: () => false,
     })
 
@@ -230,7 +230,7 @@ describe('ChronologFs unified POSIX / Plan 9 namespace', () => {
         return { value: null }
       },
       canWrite: t => t === 'wm',
-      stageWrite: (topic, command, args) => { (staged[topic] ??= []).push({ command, arguments: args }) },
+      stageWrite: (topic, command, args) => { (staged[topic] ??= []).push({ command, arguments: args }); return true },
       isAdmittedCas: h => admitted.has(h),
     })
 
@@ -394,7 +394,7 @@ describe('ChronologFs unified POSIX / Plan 9 namespace', () => {
         return { value: null }
       },
       canWrite: topic => topic === 'source',
-      stageWrite: (topic, command, args) => { staged.push({ topic, command, args }) },
+      stageWrite: (topic, command, args) => { staged.push({ topic, command, args }); return true },
       isAdmittedCas: () => false,
     })
 

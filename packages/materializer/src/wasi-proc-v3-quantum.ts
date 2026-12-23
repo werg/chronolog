@@ -1810,10 +1810,11 @@ function buildQuantumWasiHost(init: {
     askTopic,
     canWrite: topic => init.topicWrites.includes(topic),
     stageWrite: (topic, command, args) => {
-      if (!init.topicWrites.includes(topic) || writeCount >= 64) return
+      if (!init.topicWrites.includes(topic) || writeCount >= 64) return true
       const objArgs = (args && typeof args === 'object' && !Array.isArray(args) ? args : {}) as Record<string, JsonValue>
       ;(writes[topic] ??= []).push({ command, arguments: objArgs })
       writeCount++
+      return true
     },
     isAdmittedCas: hash => admittedCas.has(hash),
     ...(init.chronologFsHints?.sourceTopic !== undefined ? { sourceTopic: init.chronologFsHints.sourceTopic } : {}),

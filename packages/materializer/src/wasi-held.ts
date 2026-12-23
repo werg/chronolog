@@ -16,6 +16,8 @@ export type HeldWalk = (visit: HeldVisitor) => void
 
 /** What a map entry takes besides its key and value, and a file, directory or link besides its content: rounded up. */
 export const ENTRY_BYTES = 256, NODE_BYTES = 1024
+/** The same for a value inside a JSON document. */
+const JSON_ENTRY_BYTES = 32
 /** What walking one holder costs, in the bytes a host call processes for the same fuel. */
 const WALKED_BYTES = 1024
 
@@ -60,6 +62,28 @@ export class HeldMemory {
 
   /** Count bytes that are held whatever the limit. */
   note(bytes: number): void { this.#most += bytes }
+}
+
+/** What a parsed JSON value takes: its entries, its texts at two bytes a character, and `NODE_BYTES` for the whole. */
+export function jsonBytes(value: unknown): number {
+  let bytes = NODE_BYTES
+  const left: unknown[] = [value]
+  while (left.length > 0) {
+    const item = left.pop()
+    if (typeof item === 'string') bytes += JSON_ENTRY_BYTES + 2 * item.length
+    else if (typeof item !== 'object' || item === null) bytes += JSON_ENTRY_BYTES
+    else if (Array.isArray(item)) {
+      bytes += 2 * JSON_ENTRY_BYTES
+      for (const inner of item) left.push(inner)
+    } else {
+      bytes += 2 * JSON_ENTRY_BYTES
+      for (const [key, inner] of Object.entries(item)) {
+        bytes += JSON_ENTRY_BYTES + 2 * key.length
+        left.push(inner)
+      }
+    }
+  }
+  return bytes
 }
 
 type Undoable = UndoMap<unknown> | UndoSet
@@ -195,15 +219,70 @@ export class BytesMarks {
     const level = this.#levels.pop()!, outer = this.#levels.at(-1)
     if (outer === undefined || outer.data.buffer !== level.data.buffer) return
     outer.high = Math.max(outer.high, level.high)
-    for (const [at, bytes] of level.pages) if (at < outer.data.byteLength && !outer.pages.has(at)) outer.pages.set(at, bytes)
+    for (const [at, bytes] of level.pages) if (at < outer.data.byteLength && !outer.pages.has(at)) {
+      // A page of the inner file may go on past the outer one's end, where `undo` leaves zeros
+      outer.pages.set(at, bytes.subarray(0, outer.data.byteLength - at))
+    }
   }
 
   walk(visit: HeldVisitor): void {
     for (const { data, pages } of this.#levels) {
       visit.buffer(data)
-      for (const bytes of pages.values()) visit.bytes(bytes.byteLength + ENTRY_BYTES)
+      for (const bytes of pages.values()) visit.bytes(bytes.buffer.byteLength + ENTRY_BYTES)
     }
   }
+}
+
+/** The bytes of an open file. A committed drive file is read through `reader` until its first change. */
+export interface OpenBytes {
+  data: Uint8Array
+  reader?: { readonly byteLength: number; readInto(at: number, into: Uint8Array): unknown }
+  /** What undoing a child needs of them. */
+  marks?: BytesMarks
+}
+
+export function fdSize(entry: OpenBytes): number {
+  return entry.reader?.byteLength ?? entry.data.byteLength
+}
+
+// A committed drive file keeps the snapshot it had at open, until the first mutation.
+export function resizeFd(entry: OpenBytes, length: number, capacity = length): void {
+  const next = new Uint8Array(capacity).subarray(0, length)
+  if (entry.reader !== undefined) {
+    entry.reader.readInto(0, next.subarray(0, entry.reader.byteLength))
+    delete entry.reader
+  } else {
+    next.set(entry.data.subarray(0, length))
+  }
+  entry.data = next
+}
+
+// Geometric growth avoids recopying the full prefix on each successive write(2).
+// Explicit truncation always allocates a fresh backing store, so new holes are zero-filled.
+const grownSize = (oldSize: number, length: number): number => Math.max(length, Math.min(oldSize * 2, oldSize + 16 * 1024 * 1024))
+
+/** The bytes `prepareWrite` allocates. */
+export function writeAllocates(entry: OpenBytes, end: number): number {
+  const oldSize = fdSize(entry), length = Math.max(oldSize, end)
+  return entry.reader === undefined && length <= entry.data.buffer.byteLength ? 0 : grownSize(oldSize, length)
+}
+
+export function prepareWrite(entry: OpenBytes, end: number): void {
+  const oldSize = fdSize(entry)
+  if (entry.reader === undefined && end <= oldSize) return
+  const length = Math.max(oldSize, end)
+  if (entry.reader === undefined && length <= entry.data.buffer.byteLength) {
+    entry.data = new Uint8Array(entry.data.buffer, 0, length)
+    return
+  }
+  resizeFd(entry, length, grownSize(oldSize, length))
+}
+
+/** Write `bytes` at `at` of an open file. */
+export function writeFd(entry: OpenBytes, at: number, bytes: Uint8Array): void {
+  prepareWrite(entry, at + bytes.byteLength)
+  entry.marks?.writing(entry.data, at, at + bytes.byteLength)
+  entry.data.set(bytes, at)
 }
 
 export type OutputStream = 'stdout' | 'stderr'

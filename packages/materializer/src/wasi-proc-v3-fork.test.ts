@@ -1,6 +1,6 @@
 import binaryen from 'binaryen'
 import { describe, expect, it } from 'vitest'
-import { perfCounters } from '@chronolog/canonical'
+import { perfCounters, wasmCompileCounters } from '@chronolog/canonical'
 import { casRef, ContentAddressedStore, MemoryBytesStore, putBlobDag, putPackageDag } from '@chronolog/records'
 import {
   executeWasiProcV3, putWasiProcV3Descriptor, readWasiProcV3Descriptor, WASI_PROC_V3_DESCRIPTOR_FORMAT, WASI_PROC_V3_PROCESS_START_FUEL,
@@ -299,7 +299,34 @@ describe('a program that cannot be loaded', () => {
     const descriptor = await descriptorOf(cas, wasm(runs(large, large.byteLength)))
     const restarts = () => perfCounters()['wasi-proc-v3.compile-restart'] ?? 0
     const before = restarts()
-    expect((await run(cas, descriptor)).stdout).toBe('00')
+    const first = await run(cas, descriptor)
+    expect(first.stdout).toBe('00')
     expect(restarts()).toBe(before)
+    // Nor is it compiled by the next run that builds the same, whose outcome does not show it
+    const compiled = wasmCompileCounters.sync
+    expect(await run(cas, descriptor)).toEqual(first)
+    expect(wasmCompileCounters.sync).toBe(compiled)
+  })
+  it('from more packages than the caches hold does not start the run again for ever', async () => {
+    const cas = new ContentAddressedStore({ store: new MemoryBytesStore() }), count = 140
+    const packages: Record<string, string> = {}
+    for (let i = 0; i < count; i++) {
+      const bytes = wasm(`(module (memory (export "memory") 2) (data (i32.const 1024) "${`${i} `.repeat(66_000 / `${i} `.length)}") (func (export "_start")))`)
+      packages[`p${String(i).padStart(3, '0')}`] = casRef((await putBlobDag(cas, bytes, 'public')).hash)
+    }
+    const descriptor = await descriptorOf(cas, wasm(`(module
+      (import "wasi_ext" "posix_spawn" (func $spawn (param i32 i32 i32 i32 i32 i32 i32) (result i32)))
+      (import "wasi_snapshot_preview1" "proc_exit" (func $exit (param i32)))
+      (memory (export "memory") 1)
+      (data (i32.const 64) "/pkg/p000")
+      (data (i32.const 80) "p\\00")
+      (func (export "_start") (local $i i32)
+        (loop $more
+          (i32.store8 (i32.const 70) (i32.add (i32.const 48) (i32.div_u (local.get $i) (i32.const 100))))
+          (i32.store8 (i32.const 71) (i32.add (i32.const 48) (i32.rem_u (i32.div_u (local.get $i) (i32.const 10)) (i32.const 10))))
+          (i32.store8 (i32.const 72) (i32.add (i32.const 48) (i32.rem_u (local.get $i) (i32.const 10))))
+          (if (call $spawn (i32.const 64) (i32.const 9) (i32.const 80) (i32.const 2) (i32.const 0) (i32.const 0) (i32.const 36)) (then (call $exit (i32.const 1))))
+          (br_if $more (i32.lt_u (local.tee $i (i32.add (local.get $i) (i32.const 1))) (i32.const ${count}))))))`))
+    expect(await run(cas, { ...descriptor, packages: { ...descriptor.packages, ...packages } })).toMatchObject({ exitCode: 0 })
   })
 })

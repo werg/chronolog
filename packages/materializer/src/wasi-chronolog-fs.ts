@@ -36,6 +36,7 @@ const ERRNO_EXIST = 20
 const ERRNO_INVAL = 28
 const ERRNO_ISDIR = 31
 const ERRNO_NOENT = 44
+const ERRNO_NOSPC = 51
 const ERRNO_NOTDIR = 54
 const ERRNO_NOTEMPTY = 55
 const ERRNO_ROFS = 69
@@ -229,7 +230,8 @@ export interface ChronologFsHost {
   readonly queriesLog: boolean
   readonly askTopic: (topic: string, query: JsonValue) => { readonly value?: JsonValue; readonly error?: string }
   readonly canWrite: (topic: string) => boolean
-  readonly stageWrite: (topic: string, command: string, args: JsonValue) => void
+  /** Hand a write to the run's outcome; false when the run holds no more. */
+  readonly stageWrite: (topic: string, command: string, args: JsonValue) => boolean
   readonly isAdmittedCas: (hash: string) => boolean
   readonly sourceTopic?: string | undefined
   readonly dbTopic?: string | undefined
@@ -1159,8 +1161,7 @@ export class ChronologFs {
         statements = splitSqlStatements(text).map(sql => ({ sql, params: [] }))
       }
       if (statements.length === 0) return ERRNO_SUCCESS
-      this.#host.stageWrite(control.topic, 'exec', { statements })
-      return ERRNO_SUCCESS
+      return this.#host.stageWrite(control.topic, 'exec', { statements }) ? ERRNO_SUCCESS : ERRNO_NOSPC
     }
     // topic_ctl: newline-delimited JSON `{ "command": "...", "arguments": ... }`
     for (const line of text.split('\n')) {
@@ -1169,7 +1170,7 @@ export class ChronologFs {
       let parsed: unknown
       try { parsed = JSON.parse(trimmed) } catch { return ERRNO_INVAL }
       if (!isRecord(parsed) || typeof parsed.command !== 'string' || !parsed.command) return ERRNO_INVAL
-      this.#host.stageWrite(control.topic, parsed.command, parsed.arguments ?? {})
+      if (!this.#host.stageWrite(control.topic, parsed.command, parsed.arguments ?? {})) return ERRNO_NOSPC
     }
     return ERRNO_SUCCESS
   }
