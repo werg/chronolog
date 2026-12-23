@@ -7,6 +7,7 @@ import {
   type CborMapKey,
   type CborValue,
   compareEntryKeys,
+  setOwn,
 } from '@chronolog/canonical'
 import { computeCasHash, type CasNode, type CasPartition, type ContentAddressedStore } from './cas.js'
 import { CasContentInvalidError, CasMissingNodeError } from './cas-errors.js'
@@ -910,7 +911,7 @@ export function assertValidPackageNode(pkg: ChronologPackageNode): ChronologPack
   const files: Record<string, string> = {}
   for (const [rawPath, ref] of Object.entries(pkg.files).sort(compareEntryKeys)) {
     const path = normalizePosixPath(rawPath)
-    files[path] = casRef(parseCasRef(ref))
+    setOwn(files, path, casRef(parseCasRef(ref)))
   }
   if (Object.keys(files).length === 0) throw new Error('PKG_FILES_EMPTY')
 
@@ -930,7 +931,7 @@ export function assertValidPackageNode(pkg: ChronologPackageNode): ChronologPack
     if (typeof spec !== 'string' || spec.length === 0 || spec.length > 256 || spec.startsWith('.') || spec.startsWith('/')) {
       throw new Error(`PKG_DEPENDENCY_SPEC_INVALID:${spec}`)
     }
-    dependencies[spec] = casRef(parseCasRef(ref))
+    setOwn(dependencies, spec, casRef(parseCasRef(ref)))
   }
 
   const builtinsSet = new Set<ChronologBuiltinName>()
@@ -960,7 +961,7 @@ export function assertValidPackageNode(pkg: ChronologPackageNode): ChronologPack
         if (!/^[A-Za-z0-9._+-]{1,64}$/u.test(cmdName)) throw new Error(`PKG_TOOL_BIN_INVALID:${cmdName}`)
         const normTarget = normalizePosixPath(relPath)
         if (!Object.hasOwn(files, normTarget)) throw new Error(`PKG_TOOL_BIN_MISSING_FILE:${cmdName}:${normTarget}`)
-        bin[cmdName] = normTarget
+        setOwn(bin, cmdName, normTarget)
       }
     }
     let libRoot: string | undefined
@@ -972,7 +973,7 @@ export function assertValidPackageNode(pkg: ChronologPackageNode): ChronologPack
       env = {}
       for (const [k, v] of Object.entries(raw.env).sort(compareEntryKeys)) {
         if (k.length === 0 || k.length > 128 || typeof v !== 'string' || v.length > 4096) throw new Error(`PKG_TOOL_ENV_INVALID:${k}`)
-        env[k] = v
+        setOwn(env, k, v)
       }
     }
     let description: string | undefined
@@ -986,7 +987,7 @@ export function assertValidPackageNode(pkg: ChronologPackageNode): ChronologPack
       continuation = {}
       for (const [cmdName, ref] of Object.entries(raw.continuation).sort(compareEntryKeys)) {
         if (bin === undefined || !Object.hasOwn(bin, cmdName)) throw new Error(`PKG_TOOL_CONTINUATION_INVALID:${cmdName}`)
-        continuation[cmdName] = casRef(parseCasRef(ref))
+        setOwn(continuation, cmdName, casRef(parseCasRef(ref)))
       }
     }
     let builds: Record<string, string> | undefined
@@ -1105,7 +1106,7 @@ function limitsRecord(m: ReadonlyMap<CborMapKey, CborValue>): Record<string, num
   const out: Record<string, number> = {}
   for (const [k, v] of m) {
     if (typeof k !== 'string' || typeof v !== 'bigint' || v > BigInt(Number.MAX_SAFE_INTEGER)) throw new Error('PKG_TOOL_LIMITS_INVALID')
-    out[k] = Number(v)
+    setOwn(out, k, Number(v))
   }
   return out
 }
@@ -1136,7 +1137,7 @@ export function tryDecodePackageNode(rawBytes: Uint8Array): ChronologPackageNode
       const out: Record<string, string> = {}
       for (const [k, v] of m) {
         if (typeof k !== 'string' || typeof v !== 'string') throw new Error('PKG_MAP_INVALID')
-        out[k] = v
+        setOwn(out, k, v)
       }
       return out
     }
@@ -1233,13 +1234,13 @@ export async function putPackageDag(
   const fileRefs: Record<string, string> = {}
   const enc = new TextEncoder()
   for (const [rawPath, ref] of Object.entries(input.fileRefs ?? {}).sort(compareEntryKeys)) {
-    fileRefs[normalizePosixPath(rawPath)] = casRef(parseCasRef(ref))
+    setOwn(fileRefs, normalizePosixPath(rawPath), casRef(parseCasRef(ref)))
   }
   for (const [rawPath, content] of Object.entries(input.files ?? {}).sort(compareEntryKeys)) {
     const path = normalizePosixPath(rawPath)
     const bytes = typeof content === 'string' ? enc.encode(content) : content
     const stored = await putBlobDag(cas, bytes, partition)
-    fileRefs[path] = casRef(stored.hash)
+    setOwn(fileRefs, path, casRef(stored.hash))
   }
   const runtime = input.runtime ?? (input.wasm !== undefined && Object.keys(fileRefs).length === 1 ? 'wasm-pure' : 'esm-quickjs')
   const firstFile = Object.keys(fileRefs).sort()[0]

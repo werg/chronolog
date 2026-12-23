@@ -1,5 +1,5 @@
 import { domainLabel } from './domain-records.js'
-import { bytesToHex, perfTimeAsync, sha256Sync } from '@chronolog/canonical'
+import { bytesToHex, perfTimeAsync, sha256Sync, setOwn } from '@chronolog/canonical'
 import { verifyCheckpointClaim } from './log-signatures.js'
 import { validAnchorHeads, validSettledTail, type AnchorChainHead, type DomainDecisions } from './log-anchors.js'
 import type { CheckpointTopicPage, GuestQuotaCarried, LogCheckpointBase, LogCheckpointHeader } from './log-session-checkpoint-format.js'
@@ -187,7 +187,7 @@ export async function exportCheckpoint(session: LogSessionCheckpointsAccess, dom
           if (rawValue instanceof TopicPage) {
             const existingHash = checkpointTopicPageHash(rawValue)
             if (existingHash !== undefined && await cas.get(existingHash, 'public') !== null) {
-              pages[topic] = { ref: `cas:sha256-${existingHash}`, digest: rawValue.digest }
+              setOwn(pages, topic, { ref: `cas:sha256-${existingHash}`, digest: rawValue.digest })
               segmentedRoots.push(existingHash)
               packedTopics.push([topic, binding, null])
               continue
@@ -199,7 +199,7 @@ export async function exportCheckpoint(session: LogSessionCheckpointsAccess, dom
           if (encoded.byteLength >= CHECKPOINT_TOPIC_PAGE_INLINE_BYTES) {
             const links = contentResourceHashes([value])
             const hash = await cas.put(encoded, links, 'public')
-            pages[topic] = { ref: `cas:sha256-${hash}`, digest: bytesToHex(sha256Sync(encoded)) }
+            setOwn(pages, topic, { ref: `cas:sha256-${hash}`, digest: bytesToHex(sha256Sync(encoded)) })
             segmentedRoots.push(hash)
             packedTopics.push([topic, binding, null])
           } else {

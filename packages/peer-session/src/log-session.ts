@@ -6333,7 +6333,7 @@ export class LogSession {
       return
     }
     const topics = cp.state.topics.map(([name, binding, value]) => {
-      const page = pages[name]
+      const page = Object.hasOwn(pages, name) ? pages[name] : undefined
       if (page === undefined) return [name, binding, value] as const
       const hash = parseCasRef(page.ref)
       return [name, binding, this.#checkpointTopicPage(hash, page.digest)] as const
