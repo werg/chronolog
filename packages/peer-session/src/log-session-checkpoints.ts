@@ -177,6 +177,7 @@ export async function exportCheckpoint(session: LogSessionCheckpointsAccess, dom
       const standing = standingAt(session, domain, throughMs)
       if (standing === null) return null
       const { position } = standing, isPublic = domainLabel(spec) === 'public'
+      await base.engine.mergeAdds()
       const state = await session.states.saveWithContent(domain, base.engine.rows(), position), parts = session.states.parts(domain)
       // The service must never see the parts of a private state open
       if ((state.epoch === undefined) !== isPublic) return null

@@ -15,7 +15,7 @@ import type { GenesisSigners } from './authority-signers.js'
 import type { AuthorityRegisters } from './datalog-authority.js'
 import type { BindRegister, AuthorityAssertion, AuthorityRejection, GenesisGrant, JoinAttestation, SignedHostRequest } from './datalog-authority.js'
 import type { ResultNode } from './log-result-nodes.js'
-import type { ModuleProgram } from './log-programs.js'
+import type { LogProgram } from './log-programs.js'
 import type { DerivationTableOptions, DerivePolicy } from '@chronolog/materializer/derivation-table'
 import type {
   LogPrincipalIdentity,
@@ -510,7 +510,7 @@ export interface LogSessionSnapshot {
     /** The program hash each bound topic runs. */
     readonly topicPrograms: ReadonlyMap<string, string>
     /** The program a topic runs, if this device can run it. */
-    programOf(topic: string): ModuleProgram | undefined
+    programOf(topic: string): LogProgram | undefined
     /** Each topic's cryptographic state commitment digest (changes on any state mutation, including out-of-order concurrent inserts). */
     readonly topicRoots: ReadonlyMap<string, string>
     /** The fold's topic and author heads at the capture, as programs read them: `topics` has each written topic's last accepted write, as `UnsignedFact.assumes` names it. */

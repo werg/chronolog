@@ -52,6 +52,7 @@ import { assertWasmCompilable } from './wasm-compile-budget.js'
 import { WasmModuleRejectedError } from './wasm-instrumentation.js'
 
 export * from './batch-types.js'
+export { MissingContentNodesError } from './sandbox-errors.js'
 export { batchCounters, resetBatchCounters } from './batch-machine.js'
 export { MAX_BATCH_ANSWER_BYTES, MAX_BATCH_MESSAGE_BYTES } from './batch-messages.js'
 
@@ -321,8 +322,8 @@ class Program implements BatchProgram {
     if (step !== null) {
       if (call.host.program === undefined) throw new HostFaultError('batch program: no other module can be asked here')
       const other = call.host.program(module)
-      if (!(other instanceof Program)) throw new HostFaultError('batch program: another module of another host')
-      verdict = other.#judgeForOther(message, step, call.host, ceiling)
+      if (other !== null && !(other instanceof Program)) throw new HostFaultError('batch program: another module of another host')
+      verdict = other === null ? null : other.#judgeForOther(message, step, call.host, ceiling)
     }
     if (this.#verdicts.size >= MAX_VERDICTS) this.#verdicts.delete(this.#verdicts.keys().next().value!)
     this.#verdicts.set(key, verdict)

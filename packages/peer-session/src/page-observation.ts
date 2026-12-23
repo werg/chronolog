@@ -1,3 +1,4 @@
+import { isBatch } from './batch-config.js'
 import { exactNames, needsTrackedBindingSync, syncTrackedBinding } from './release-migration.js'
 /**
  * Verified observations of a page log (docs/PAGE_OBSERVATIONS.md): a result bound to an exact set of
@@ -31,7 +32,7 @@ import { compareAuthored } from './log-entries.js'
 import { LogAuthorityView } from './log-authority-view.js'
 import { bindingDerivations, ModulePrograms, queryTopics } from './log-programs.js'
 import { admitsFact, authorityGenesisOf, authorityRecordOf, familyRootOf, genesisRecordOf, genesisRegistersOf, targetMatchesLog } from './log-session-genesis.js'
-import type { RegistrySegment } from './program-registry.js'
+import { BATCH_INTERPRETER_REF, type RegistrySegment } from './program-registry.js'
 import { proofVerifierAt } from './page-observation-registry.js'
 import type { DomainLogGenesis, DomainRecord } from './log-session-types.js'
 import { pageConsentProjection, PAGE_OUTBOX_TOPIC } from './page-outbox-program.js'
@@ -417,9 +418,10 @@ async function syncBindings(engine: DomainFoldEngine, view: LogAuthorityView, pr
     if (b.domain !== domain) continue
     if (!needsTrackedBindingSync(engine, b)) continue
     if (bindingDerivations(b) !== null) throw new Error('PAGE_OBSERVATION_UNSUPPORTED:derivations')
+    if (b.interpreterRef === BATCH_INTERPRETER_REF) throw new Error('PAGE_OBSERVATION_UNSUPPORTED:batch-program')
     const missing = await programs.missing(b)
     if (missing.length > 0) throw new MissingDependencyError(missing[0]!, 'cas')
-    const program = programs.forBinding(b)
+    const program = await programs.prepare(b)
     if (!engine.hasProgram(program.hash)) engine.registerProgram(program)
     await syncTrackedBinding(engine, b, programs, exact)
   }
@@ -497,7 +499,7 @@ export async function projectFolded(folded: Folded, projection: PageObservationP
   }
   const hash = engine.getBinding(p.topic)
   const program = hash === undefined ? undefined : folded.programs.get(hash, engine.domain)
-  if (program === undefined) throw new Error(`PAGE_OBSERVATION_TOPIC_NOT_QUERYABLE:${p.topic}`)
+  if (program === undefined || isBatch(program)) throw new Error(`PAGE_OBSERVATION_TOPIC_NOT_QUERYABLE:${p.topic}`)
   const states = engine.topicStates(true)
   const value = await program.query(states.get(p.topic), p.input, {
     topic: p.topic, topics: queryTopics(states), topicPrograms: engine.topicPrograms(), label: engine.label,

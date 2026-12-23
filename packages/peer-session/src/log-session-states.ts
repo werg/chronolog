@@ -95,9 +95,15 @@ export class DomainStates {
   open(domain: string, ref: StateRef): Promise<DomainRows> { return this.#tree(domain, ref.epoch ?? PUBLIC).open(ref) }
 
   /** The state `ref` in a tree of its own, which tells of every part it reads. Whoever asked closes it. */
-  alone(domain: string, ref: StateRef, read: (hash: string) => void): DomainTree {
+  alone(domain: string, ref: StateRef, read: (hash: string) => void, proofs = false): DomainTree {
     const nodes = (hashes: readonly string[]) => { hashes.forEach(read); return this.nodes(domain, hashes) }
-    return new DomainTree(ref.epoch === undefined ? undefined : this.key(domain, ref.epoch), { all: nodes, here: hashes => this.parts(domain).read(hashes), bad: hash => { this.parts(domain).bad(hash) } }, this.topics(domain))
+    return new DomainTree(ref.epoch === undefined ? undefined : this.key(domain, ref.epoch), { all: nodes, here: hashes => this.parts(domain).read(hashes), bad: hash => { this.parts(domain).bad(hash) } }, this.topics(domain), proofs)
+  }
+
+  /** Runs `read` on the state `ref`, in a tree that goes again after it. `proofs`: for `proveTopics`. */
+  async reading<T>(domain: string, ref: StateRef, read: (tree: DomainTree) => Promise<T>, proofs = false): Promise<T> {
+    const tree = this.alone(domain, ref, () => undefined, proofs)
+    try { return await read(tree) } finally { tree.close() }
   }
 
   /** Whether the state as of `atMs` is still to be written under a new key. */

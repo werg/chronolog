@@ -4,7 +4,7 @@ A batch program is a WebAssembly module that keeps its state in trees, one for e
 gives their new roots, one outcome for each fact and the nodes that are new. It is for programs whose rules are too much work for a reducer that runs
 once for each fact, such as a ledger.
 
-The code is in `packages/materializer/src`:
+The code is in `packages/materializer/src`, unless a path says otherwise:
 
 | File | What it holds |
 |---|---|
@@ -14,6 +14,8 @@ The code is in `packages/materializer/src`:
 | `state-node.ts` | How a node of a state lies in the content store. Described only there, and used for the trees of domains and pages too |
 | `batch-nodes.ts` | The nodes a run reads and makes, and that each of them is the right one |
 | `batch-machine.ts` | One instance of a module, called under the meter |
+| `packages/peer-session/src/batch-config.ts` | What a binding and a question look like in a log |
+| `packages/peer-session/src/batch-binding.ts` | A log's binding: what is missing is fetched, and the call goes on |
 | `rust/batch-fixture` | The program of the tests. It pays, and it misbehaves in every way we know |
 
 ## What a caller does
@@ -35,6 +37,40 @@ const result = program.run(context, { topics, sinceMs, facts, bounds }, host)   
   goes back: if it does, the call throws `BatchFaultError` with `time`. That is all `sinceMs` is for. No outcome may depend on it: whoever judges a single
   step does not have it.
 - **How facts are cut into batches changes nothing**: not a root, not an outcome. Nor does it matter whether an instance is warm or fresh.
+
+## In a log
+
+A log runs one under the interpreter `batch`. All topics of the program are bound together:
+
+```ts
+await session.bindTopic({
+  domain: 'bank', topic: ['account/*', 'asset/*'], interpreter: 'batch', module: 'cas:sha256-…',
+  config: batchConfig(programsOwnBytes),            // and the limits, BATCH_LIMITS if you name none
+  initialState: await putGenesis(cas, genesisBytes),
+})
+const { topics } = await session.boundOf('bank', 'account/*', payload)
+await session.authorCommand({ domain: 'bank', topic: topics[0].name, command: 'entry', input: payload })
+await session.query('bank', 'account/*', { name: 'ledger/read/1', ask })        // also queryFinal and queryAtSnapshot
+```
+
+| Call of `LogSession` | What it gives |
+|---|---|
+| `boundOf` | The topics a payload uses, and its fuel. `null`: it would be refused with `program:work_limit` |
+| `query`, `queryFinal`, `queryAtSnapshot` | The program's answer in bytes. `BATCH_INTERFACE_UNKNOWN` if it doesn't offer that interface, with those that it offers |
+| `batchTopics` | The names of the topics that have something in them |
+| `changes` | What differs between two snapshots or two states that `finalState` gave, topic by topic. From `null` it is everything. `BATCH_CHANGES_OTHER_PROGRAM`: begin again from `null` |
+| `finalState` | Where the final state lies, the root over all topics, the cut and the binding |
+| `prove` | A witness for what a final state has at a path, or that it has nothing there. The path begins with the topic. It leads to the root over all topics |
+| `requestOf` | The hash that the ids of a write's effects are made from |
+
+- **What runs it is loaded when a log has such a binding**, and never before. A log without one loads nothing of it.
+- **A module that is no program, a config or a beginning that it doesn't take** don't stop the log: every device refuses its facts alike.
+- **A part of the state that can't be read is no outcome.** The fold stops before that fact and shows what came before it (`interruptedFolds`). It goes on
+  when the part is there.
+- **A session merges what was only added** when a fold ends. What a `merge` can't put in yet waits in the topic and is stored with it.
+- **A final state can be written down** (`state` of `finalState`) and used later, as long as its parts are there. The device keeps those of the last ones only.
+- **`prove` reads trees of our kind** (`rust/core/tree`). A program that keeps another kind gets `BATCH_PROOF_FORMAT` below its topics.
+- **Opening reads the top of the state.** A payment then reads the parts on its way: with 3,000 rows, 4 parts and 7.
 
 ## Topics
 

@@ -1,0 +1,52 @@
+/** What whoever binds or asks a batch program (docs/BATCH_PROGRAMS.md) writes. What runs one is in batch-binding.ts, which only a log with such a binding loads. */
+import { bytesToHex } from '@chronolog/canonical'
+import type { BatchLimits } from '@chronolog/materializer/batch-program'
+import { putBlobDag, type CasNode, type ContentAddressedStore } from '@chronolog/records'
+import type { BatchBinding } from './batch-binding.js'
+import type { LogProgram } from './log-programs.js'
+import type { TopicNodes } from './topic-nodes.js'
+
+/** Limits for a binding that has no reason for others. */
+export const BATCH_LIMITS: BatchLimits = Object.freeze({ maxGuard: 2 ** 33, memoryBytes: 128 * 1024 * 1024, judgeFuel: 4_000_000 })
+/** `config` of a binding under the interpreter `batch`: the program's own bytes, which only it reads, and where the host stops it. */
+export interface BatchBindingConfig {
+  /** In hex. */
+  readonly program: string
+  readonly limits: BatchLimits
+}
+export const batchConfig = (program: Uint8Array, limits: BatchLimits = BATCH_LIMITS): BatchBindingConfig => ({ program: bytesToHex(program), limits: { ...limits } })
+
+/** Stores what a program begins with, for `initialState` of its binding. */
+export const putGenesis = async (cas: ContentAddressedStore, genesis: Uint8Array): Promise<string> => `cas:sha256-${(await putBlobDag(cas, genesis)).hash}`
+
+/** Where a batch program finds what it needs on this device. */
+export interface BatchAccess {
+  /** The public key that made the log. */
+  creator(): Promise<Uint8Array>
+  topics(domain: string): TopicNodes
+  /** Parts of the domain's state, from here or from elsewhere. It throws when one is not to be had. */
+  parts(domain: string, hashes: readonly string[]): Promise<readonly CasNode[]>
+  /** This part is a damaged or wrong one: from now on `parts` looks elsewhere for it. */
+  bad(domain: string, hash: string): void
+  /** Brings this content into the store with all it links, if it isn't there. It throws when it is not to be had. */
+  content(hash: string): Promise<void>
+}
+
+/** What a query of a batch program asks: `name` is an interface it offers, with version, and `topics` are those that it will need, as far as the caller knows. */
+export interface BatchQuery {
+  readonly name: string
+  readonly ask: Uint8Array
+  readonly topics?: readonly string[]
+}
+
+/** The program doesn't offer this interface: another version of it may. */
+export class BatchInterfaceUnknownError extends Error {
+  readonly code = 'BATCH_INTERFACE_UNKNOWN' as const
+  constructor(readonly asked: string, readonly offers: readonly string[]) {
+    super(`BATCH_INTERFACE_UNKNOWN: ${asked} (it offers ${offers.join(', ')})`)
+    this.name = 'BatchInterfaceUnknownError'
+  }
+}
+
+/** Whether a batch program runs here, and no module of JavaScript. */
+export const isBatch = (program: LogProgram | undefined): program is BatchBinding => program !== undefined && 'ask' in program

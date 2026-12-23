@@ -4,6 +4,7 @@ import { canonicalJson, type JsonValue } from '@chronolog/protocol'
 import { casRef, parseCasRef, putBlobDag, putDerivationNode, ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
 import type { MigrationProgramSpec } from './release-track.js'
 import type { BindRegister } from './datalog-authority.js'
+import { isBatch } from './batch-config.js'
 import type { ModulePrograms } from './log-programs.js'
 
 export interface LocalMigrationDerivation {
@@ -148,6 +149,8 @@ export async function syncTrackedBinding(
   programs: ModulePrograms,
   exact: Pick<ReadonlySet<string>, 'has'>,
 ): Promise<void> {
+  const program = programs.get(binding.programHash, binding.domain)
+  if (isBatch(program)) { await (await import('./topic-tree-adopt.js')).adoptTopics(engine, program); return }
   const steps = binding.migrations ?? []
   for (const name of binding.topics) {
     const held = engine.getBinding(name)

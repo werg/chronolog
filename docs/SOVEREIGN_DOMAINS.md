@@ -407,7 +407,7 @@ framework's "finality" source is a claim *about that record*. It is not re-deriv
 
 Two registries live in the authority domain as `registry_entry` facts: `name -> { ref, profile }`.
 - **Interpreter registry.** Program runtimes a binding may name: QuickJS (the default), `crl-interpreter.wasm`
-  (from `crates/crl-interpreter`) and any later one. A topic's `bind` or `rebind` names an
+  (from `crates/crl-interpreter`), batch programs and any later one. A topic's `bind` or `rebind` names an
   interpreter by registry name (default `quickjs`), which its domain must list. The fold resolves
   the name at the fact's position and pins the binding to that ref (`BindRegister.interpreter`,
   `interpreterRef`), so a later rotation of the entry moves no binding. The ref is part of the
@@ -415,9 +415,10 @@ Two registries live in the authority domain as `registry_entry` facts: `name -> 
   program change, which takes a `rebind` and moves the revision. The identical-`bind` and no-op
   `rebind` checks compare the hash under the resolved ref. A bind of a bound topic is refused as
   existing (`AUTHORITY_BIND_EXISTS`), and a stale rebind as stale (`AUTHORITY_REBIND_STALE`), before
-  the interpreter name is checked. This client runs only the QuickJS build it embeds
+  the interpreter name is checked. This client runs the QuickJS build it embeds
   (`QUICKJS_INTERPRETER_REF`, the ref of `DEFAULT_RUNTIME_MANIFEST.js`, profile
-  `reducer-sandbox/v1`). A binding pinned to any other ref has its writes and reads refused as
+  `reducer-sandbox/v1`) and batch programs (`BATCH_INTERPRETER_REF`, profile `batch-program/v1`,
+  [Batch programs](BATCH_PROGRAMS.md)). A binding pinned to any other ref has its writes and reads refused as
   `vm:module_rejected`, on every replica of this build.
 - **Proof-verifier registry.** Pinned proof verifiers by profile. The pinned sequence verifier
   (`SEQUENCE_VERIFIER_CAS_REF`) is the first entry, and the Lean/nanoda checker is another.
@@ -431,7 +432,8 @@ the committed registers like any other entry:
 - `anchor-quorum` (finality);
 - `risc0-sequence` (proof, `SEQUENCE_VERIFIER_CAS_REF`);
 - `lean-kernel` (proof, the nanoda checker's `NANODA_VERIFIER_REF`);
-- `quickjs` (interpreter, `QUICKJS_INTERPRETER_REF`).
+- `quickjs` (interpreter, `QUICKJS_INTERPRETER_REF`);
+- `batch` (interpreter, `BATCH_INTERPRETER_REF`).
 
 There is no implicit fallback: `registryAt(registers, name, position)` answers only what the
 registry holds at that position. A `registry_entry` fact rotates an entry for the facts authored

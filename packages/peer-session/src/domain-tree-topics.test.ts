@@ -4,7 +4,7 @@ import { noRows, SharedMap, SharedSet, TopicState, TopicTree, type DomainRows, t
 import { encodeStateNode, type StatePart } from '@chronolog/materializer'
 import type { BatchNode } from '@chronolog/materializer/batch-program'
 import { MemoryBytesStore } from '@chronolog/records'
-import { stateParts, type PartLink, type PartsTree, type StateParts } from '@chronolog/state-tree'
+import { check, stateParts, Tree, type PartLink, type PartsTree, type StateParts } from '@chronolog/state-tree'
 import { expect, it } from 'vitest'
 import { DomainTree, type StateNode } from './domain-tree.js'
 import { KeptParts } from './kept-parts.js'
@@ -87,6 +87,23 @@ it('a batch program\'s topic stands under a member of its own, and what waits be
   expect((opened.states.raw('account/1') as TopicTree).state!.top).toMatchObject({ hash: (state.top as StatePart).hash, level: (state.top as StatePart).level, near: (state.top as StatePart).near })
   expect(bytesToHex(reader.root(opened))).toBe(ref.root)
   expect(DomainTree.whole(withTopic(opened, 'page', 1))).toBe(true)
+})
+
+it('gives a witness for a row in a batch program\'s topic, with only the parts on the way', async () => {
+  const { nodes, tree: make, parts, read, under } = device(), maker = new Maker(nodes), writer = make()
+  const [, state] = maker.begin({ rows: { ...many(500), name: NAME } }), [, small] = maker.begin({ n: 1 })
+  const { ref, nodes: written } = writer.save(rowsOf({ page: { n: 1 }, 'account/1': new TopicTree(state), 'account/2': new TopicTree(small) }))
+  parts.put(written)
+  let loaded = 0
+  const reader = new DomainTree(undefined, { all: hashes => { loaded += hashes.length; return read(hashes) }, here: hashes => parts.read(hashes), bad: () => undefined }, nodes, true)
+  const row = ['account/1', 'rows', 'k7', 'n'], { root, witness } = await reader.proveTopics(ref, row)
+  expect(check(root, row, witness!)).toMatchObject({ found: 'value', value: 7 })
+  expect(loaded).toBeLessThan((await under(ref.hash)).size / 4)
+  // What stands at `tree` is a state of its own
+  const alone = Tree.of({}).with([{ path: ['account/1'], known: state.root, private: false }, { path: ['account/2'], known: small.root, private: false }]) as Tree
+  expect(bytesToHex(root)).toBe(bytesToHex(alone.root))
+  for (const gap of [['account/1', 'rows', 'none'], ['account/3'], ['account/3', 'rows', 'k7']]) expect(check(root, gap, (await reader.proveTopics(ref, gap)).witness!)).toEqual({ found: false })
+  expect(check(root, ['account/2', 'n'], (await reader.proveTopics(ref, ['account/2', 'n'])).witness!)).toMatchObject({ value: 1 })
 })
 
 it('each member has its place in the root', () => {

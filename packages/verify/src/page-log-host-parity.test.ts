@@ -201,7 +201,7 @@ async function foldOn(s: Setup, sandbox: ReducerSandbox, c: FoldCase) {
   const payload = typeof c.payload === 'function' ? c.payload(s) : c.payload
   const derive = c.derive?.(s, sandbox)
   const programs = new ModulePrograms({ logId: LOG_ID, cas: s.cas, sandbox, ...(derive === undefined ? {} : { deriveHost: () => derive }) })
-  const program = programs.forBinding(c.binding(s))
+  const program = programs.forBinding(c.binding(s)) as ModuleProgram
   const meter = new SovereignFuelMeter({ budget: 200_000_000, schedule: DEFAULT_COST_SCHEDULE })
   const topics = readable(c)
   const ctx = {

@@ -35,15 +35,18 @@ export class StateParts {
   readonly #module: TreeModule<TreeExports>
   #id: number
 
-  /** `keys`: those that a private state has had, by number, and which one to write with. */
-  constructor(module: TreeModule<TreeExports>, keys?: { readonly all: ReadonlyMap<number, PlaceKey>; readonly write: number }) {
+  /**
+   * `keys`: those that a private state has had, by number, and which one to write with. `states`: the states that stand in this one with parts of their own
+   * (`known` in `Edit`) can be read here too. Whoever doesn't say so has them refused as values that nobody would have cut off.
+   */
+  constructor(module: TreeModule<TreeExports>, keys?: { readonly all: ReadonlyMap<number, PlaceKey>; readonly write: number }, states = false) {
     this.#module = module
     const args = new Bytes()
     if (keys !== undefined) {
       args.u32(keys.write)
       for (const [number, key] of keys.all) args.u32(number).put(key.secret).put(key.inside)
     }
-    this.#id = module.call(args, (e, size) => e.nodes_new(size)) as number
+    this.#id = module.call(args, (e, size) => e.nodes_new(states ? 1 : 0, size)) as number
   }
 
   get #at(): number {
@@ -81,6 +84,15 @@ export class StateParts {
   /** The digest of what stands at `path`, loaded or not, or null; or a part on the way there that is not loaded. */
   digest(tree: PartsTree, path: Path): Uint8Array | null | NotShown {
     const kind = this.#module.call(new Bytes().path(path), (e, size) => e.nodes_digest(tree.id, size))
+    return typeof kind !== 'number' ? kind : kind === 0 ? null : this.#module.output()
+  }
+
+  /**
+   * The witness for what stands at `path`, or that nothing does, made as if the place `start` steps down that path were a state of its own: it leads to the digest
+   * that stands there (`digest`). Null if nothing does; or a part that is not loaded. `neighbours`: see `WitnessOptions`.
+   */
+  proof(tree: PartsTree, start: number, path: Path, { neighbours = false }: { readonly neighbours?: boolean } = {}): Uint8Array | null | NotShown {
+    const kind = this.#module.call(new Bytes().u32(start).path(path), (e, size) => e.nodes_proof(tree.id, neighbours ? 1 : 0, size))
     return typeof kind !== 'number' ? kind : kind === 0 ? null : this.#module.output()
   }
 

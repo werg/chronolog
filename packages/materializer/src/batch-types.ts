@@ -346,8 +346,11 @@ export interface BatchAbout {
 export interface BatchHost {
   /** The content node of this part of a topic, from memory, or null if it is not there. It is only read, never changed. */
   node(part: StatePart, topic: string): CasNode | null
-  /** Another module of the log, by its content hash, for a step it has to judge (`judges`). Throws while it is not loaded. */
-  program?(module: string): BatchProgram
+  /**
+   * Another module of the log, by its content hash, for a step it has to judge (`judges`). Throws while it is not loaded. Null: this content is no program, on any
+   * device, so nothing is judged.
+   */
+  program?(module: string): BatchProgram | null
 }
 
 /**

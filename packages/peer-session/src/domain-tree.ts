@@ -20,7 +20,7 @@ import { aes256GcmOpenSync, aes256GcmSealSync, hkdfSha256, throwHostFault } from
 import { decodeStateNode, encodeStateNode, type StatePart } from '@chronolog/materializer'
 import { contentResourceHashes, sealedContentIds, type CasNode } from '@chronolog/records'
 import { noRows, residentValue, SharedMap, SharedSet, TopicPage, TopicState, TopicTree, type DomainAuthorHead, type DomainRows, type TopicResults, type TreeState, type WriteResult } from '@chronolog/kernel'
-import { changes, type Edit, type NewPart, type PartLink, type PartsTree, type Path, type PlaceKey, stateParts, type StateParts, valuesIn } from '@chronolog/state-tree'
+import { changes, type Edit, type NewPart, type NotShown, type PartLink, type PartsTree, type Path, type PlaceKey, stateParts, type StateParts, valuesIn } from '@chronolog/state-tree'
 import { TopicNodes, type StateNode } from './topic-nodes.js'
 
 export type { StateNode } from './topic-nodes.js'
@@ -191,12 +191,12 @@ export class DomainTree {
   /** Values just read for pages that take them now (`loadHere`). */
   readonly #given = new Map<unknown, unknown>()
 
-  /** The tree of a domain that begins. `nodes` gives the parts of the states it opens (`open`), `topics` has those of batch programs. */
-  constructor(key?: StateKey, nodes: ReadNodes = NO_NODES, topics = new TopicNodes()) {
+  /** The tree of a domain that begins. `nodes` gives the parts of the states it opens (`open`), `topics` has those of batch programs. `proofs`: only for `proveTopics`. */
+  constructor(key?: StateKey, nodes: ReadNodes = NO_NODES, topics = new TopicNodes(), proofs = false) {
     this.#key = key
     this.#nodes = nodes
     this.#topics = topics
-    this.#parts = stateParts(key === undefined ? undefined : { all: new Map([[key.epoch, key]]), write: key.epoch })
+    this.#parts = stateParts(key === undefined ? undefined : { all: new Map([[key.epoch, key]]), write: key.epoch }, proofs)
     this.#points = [{ rows: NOTHING, tree: this.#parts.of(EMPTY) }]
   }
 
@@ -232,6 +232,44 @@ export class DomainTree {
       this.#keep({ rows, tree })
       return rows
     })
+  }
+
+  /**
+   * What the state `ref` has at `path`, whose first step is a topic of a batch program: a witness that leads to `root`, the root over all those topics (what stands
+   * at `tree`). It loads the parts on the way there and no others, also in the program's own tree. `witness` is null without a `path`.
+   */
+  async proveTopics(ref: StateRef, path: Path | null, options?: { readonly neighbours?: boolean }): Promise<{ readonly root: Uint8Array; readonly witness: Uint8Array | null }> {
+    this.#tops.set(ref.root, ref)
+    const tree = this.#parts.open(hexToBytes(ref.root))
+    const until = async <T extends object | null>(look: () => T | NotShown, load = (digest: Uint8Array) => this.#fetch([digest])): Promise<T> => {
+      for (;;) {
+        const answer = look()
+        if (answer === null || !('found' in answer)) return answer
+        await load((answer).digest)
+      }
+    }
+    return this.#reading(tree, async () => {
+      const root = await until(() => this.#parts.digest(tree, ['tree']))
+      if (root === null) throw damaged('it has no topics of batch programs')
+      if (path === null) return { root, witness: null }
+      const topic = path.length === 0 ? null : await until(() => this.#parts.digest(tree, ['tree', path[0]!]))
+      const witness = await until(() => this.#parts.proof(tree, 1, ['tree', ...path], options), topic === null ? undefined : digest => this.#loadTopic(String(path[0]), digest))
+      return { root, witness }
+    }).finally(() => { this.#drop(tree) })
+  }
+
+  /**
+   * Loads a part of a batch program's topic. What it says is only for the program: nobody looks here for content that it names. A program may keep its trees in
+   * nodes of another form than ours (`stateParts`). Then there are no witnesses below its topics. A fold looks for wrong nodes, not this.
+   */
+  async #loadTopic(topic: string, digest: Uint8Array): Promise<void> {
+    const { hash } = this.#placeOf(digest), [node] = await this.#nodes.all([hash]), part = decodeStateNode(node!)
+    if (part === null) throw damaged('not a part of a state')
+    try { this.#parts.load(digest, part.bytes) } catch (error) {
+      throwHostFault(error)
+      throw new Error(`BATCH_PROOF_FORMAT: a node of ${topic} is wrong, or its program keeps another kind of tree`, { cause: error })
+    }
+    this.#links.set(bytesToHex(digest), { hash, links: part.links })
   }
 
   /** The state of a batch program's topic in `tree`, whose names are loaded. */

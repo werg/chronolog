@@ -1,5 +1,5 @@
 import type { JsonValue } from '@chronolog/protocol'
-import { type SharedMap, TopicPageMiss, decodeKernelCbor } from '@chronolog/kernel'
+import { type SharedMap, type TreeState, TopicPageMiss, TopicState, TopicTree, decodeKernelCbor } from '@chronolog/kernel'
 import { DomainStates } from './log-session-states.js'
 import { ContentPlaceMissing, type StateKey, type StateNode, type StateRef } from './domain-tree.js'
 import { openSealedContent, sealContent } from './log-sealed-content.js'
@@ -63,13 +63,16 @@ import { CAS_BLOB_ENCODING_HEADER, casNodeHashMatches, computeCasHash, contentRe
 import { FoldedTail } from './folded-tail.js'
 import { domainFactKey, factsNamedIn, AUTHORITY_DOMAIN, applyAuthorityFact, epochReaderExpired, groupAdmits, prepareAuthorityHooks, bindingProgramHash, guestLimitsOf, opensGuestWrites, opensWrites, registryAt, type BindRegister, createAuthorityFact, deviceSubjectOf, signHostRequest, type JoinAttestation, isBindConfig, credentialOf, credentialPart, guestNamePart, type DelegationGrant, type DelegationViewChanges, type AuthorityAssertion, type HostRequestAction, type SignedHostRequest, laterSignedInGuest, signedInGuestOf, type SignedInGuest } from './datalog-authority.js'
 import { LogAuthorityView } from './log-authority-view.js'
-import { bindingDerivations, queryTopics, isDeterministicSandboxCode, ModulePrograms, type ModuleProgram, type ProgramQueryOptions } from './log-programs.js'
+import { BatchSource, bindingDerivations, queryTopics, isDeterministicSandboxCode, ModulePrograms, type LogProgram, type ProgramQueryOptions } from './log-programs.js'
+import type { BatchBinding } from './batch-binding.js'
+import { isBatch } from './batch-config.js'
+import type { BatchChanges } from '@chronolog/materializer/batch-program'
 import { LogSessionStore, loadAfter } from './log-session-store.js'
 import { isSeatGroup } from './authority-seats.js'
 import { SeatSecrets } from './seat-secrets.js'
 import { signRight, type NamedRight } from './shown-rights.js'
 import { personOf } from './authority-members.js'
-import type { Use } from '@chronolog/state-tree'
+import type { Path, Use } from '@chronolog/state-tree'
 import type {
   DerivationAttestation,
   DerivationClaimIndex,
@@ -188,7 +191,7 @@ import {
   policyFor,
   strictest,
   sampled,
-  type DerivationModule, requestIdOf, commandTopics, sameCommands } from './log-session-derivations.js'
+  type DerivationModule, requestHash, requestIdOf, commandTopics, sameCommands } from './log-session-derivations.js'
 import { type LogSessionSyncAccess, publishOutbox, syncWithHostOnce } from './log-session-sync.js'
 import { type LogSessionAuthorityAccess, foldWithoutWithdrawn, pullAuthorityNow, bootFirstPage, bootFromHost, selfAdmit } from './log-session-authority.js'
 import { type LogSessionRecoveryAccess, exportHistory, restoreHost } from './log-session-recovery.js'
@@ -664,6 +667,25 @@ function assertBindConfig(params: { readonly config?: unknown }): void {
 /** The content a binding declares (its module, imports, config and initial state). */
 function bindContent(params: Omit<BindTopicParams, 'domain' | 'topic'>): readonly string[] {
   return contentResourceHashes([params.module, params.imports ?? {}, params.config ?? null, params.initialState ?? null])
+}
+
+/** What a command of a batch program may do, by its bytes alone (`LogSession.boundOf`). */
+export interface BatchPayloadBound {
+  readonly fuel: number
+  readonly topics: readonly { readonly name: string; readonly how: 'read' | 'write' | 'add' }[]
+}
+
+export interface BatchFinalState {
+  readonly state: StateRef
+  readonly topicsRoot: Uint8Array
+  readonly cut: FinalCut
+  readonly binding: BindRegister
+}
+
+/** The states of batch programs' topics among `states`. */
+const treesIn = (states: ReadonlyMap<string, unknown>): ((topic: string) => TopicTree | undefined) => topic => {
+  const held = states instanceof TopicState ? states.raw(topic) : states.get(topic)
+  return held instanceof TopicTree ? held : undefined
 }
 
 /** What `params` binds, as a binding lists it. */
@@ -1524,6 +1546,13 @@ export class LogSession {
       sandbox: meteredSandbox(modules.sandbox, () => this.#costs.add('reducerCalls')),
       // This device's writes fold as `own` work on a pooled host
       localAuthor: this.identity.publicKeyHex,
+      batch: new BatchSource(modules.cas, {
+        creator: async () => hexToBytes((await this.#logGenesis()).creatorPublicKeyHex),
+        topics: domain => this.#states.topics(domain),
+        parts: (domain, hashes) => this.#states.nodes(domain, hashes),
+        bad: (domain, hash) => { this.#states.parts(domain).bad(hash) },
+        content: async hash => { if (await modules.cas.get(hash, 'public') === null) await this.fetchContent([hash]) },
+      }),
       ...(modules.maxMemoryBytes !== undefined ? { maxMemoryBytes: modules.maxMemoryBytes } : {}),
       deriveHost: binding => {
         const descriptors = bindingDerivations(binding)
@@ -2029,6 +2058,14 @@ export class LogSession {
     | { readonly kind: 'final'; readonly value: unknown; readonly binding: BindRegister; readonly cut: FinalCut }
     | { readonly kind: 'pending'; readonly reason: 'not-folded' | 'prefix-incomplete' | 'topic-not-bound' | 'unverified-claims' }
   > {
+    return this.#atFinal(domain, async ({ engine, position, cut }) => {
+      const answer = await this.#answer(engine, domain, topic, input, position)
+      return answer === null ? { kind: 'pending', reason: 'topic-not-bound' } as const : { kind: 'final', value: answer.value, binding: answer.program.binding, cut } as const
+    })
+  }
+
+  /** Runs `read` on the domain's final state, which stands still meanwhile, as `queryFinal` reads it. */
+  async #atFinal<T>(domain: string, read: (final: { readonly engine: DomainFoldEngine; readonly position: number; readonly cut: FinalCut }) => Promise<T>): Promise<T | { readonly kind: 'pending'; readonly reason: 'not-folded' | 'prefix-incomplete' | 'unverified-claims' }> {
     this.#assertOpen()
     // Not under the domain's lock: a wrong checkpoint found on the way folds the domain again
     const final = this.#decisions.get(domain)?.finalThroughMs ?? null
@@ -2053,22 +2090,27 @@ export class LogSession {
         this.#settledEngines.set(domain, base)
       }
       if (base.applied < (this.#settledHistory.get(domain)?.length ?? 0)) return { kind: 'pending', reason: 'not-folded' } as const
-      const answer = await this.#answer(base.engine, domain, topic, input, position)
-      if (answer === null) return { kind: 'pending', reason: 'topic-not-bound' } as const
-      const { value, program } = answer
       const cut: FinalCut = { throughMs, ...(lane !== undefined && (lane.chain.height > 0 || start !== null) ? { sequence: { height: lane.chain.height, head: lane.chain.head } } : {}) }
-      return { kind: 'final', value, binding: program.binding, cut } as const
+      return read({ engine: base.engine, position, cut })
     })
   }
 
   /** What the program of `topic` answers to the state in `engine`, as of `position`; null where none runs it. */
-  async #answer(engine: DomainFoldEngine, domain: string, topic: string, input: unknown, position: number): Promise<{ readonly value: unknown; readonly program: ModuleProgram } | null> {
+  async #answer(engine: DomainFoldEngine, domain: string, topic: string, input: unknown, position: number): Promise<{ readonly value: unknown; readonly program: LogProgram } | null> {
+    const hash = engine.programAt(topic), batch = hash === undefined ? undefined : this.#modulePrograms?.get(hash, domain)
+    if (isBatch(batch)) return { value: await batch.ask(input, name => engine.batchTopic(name)), program: batch }
+    return this.#answerOfModule(engine, domain, topic, input, position)
+  }
+
+  async #answerOfModule(engine: DomainFoldEngine, domain: string, topic: string, input: unknown, position: number): Promise<{ readonly value: unknown; readonly program: LogProgram } | null> {
     const hash = engine.getBinding(topic)
     // A topic bound since the fold's last fact has no fact of its program yet: its initial state
     const latest = this.#authorityView?.atTime(position).registers.bindingOf(topic)
     const program = hash !== undefined ? this.#modulePrograms?.get(hash, domain)
       : latest !== undefined && latest.domain === domain && this.#modulePrograms !== null ? await this.#programFor(latest) : undefined
     if (program === undefined) return null
+    // Bound since the fold's last fact, so it still has the states it begins with
+    if (isBatch(program)) { const first = new Map(await program.first()); return { value: await program.ask(input, name => first.has(name) ? new TopicTree(first.get(name)!) : undefined), program } }
     await engine.hydrateTopics([topic])
     const states = engine.topicStates(), topicPrograms = engine.topicPrograms()
     if (hash === undefined) {
@@ -2715,7 +2757,7 @@ export class LogSession {
     if (!restoring) engine.broughtTo = { bindings: bindingsAtCut, since, programs, ran: engine.topicPrograms() } satisfies BroughtTo
   }
 
-  async #programFor(b: BindRegister, programs = this.#modulePrograms!): Promise<ModuleProgram> {
+  async #programFor(b: BindRegister, programs = this.#modulePrograms!): Promise<LogProgram> {
     if (bindingDerivations(b) !== null) await this.#ensureDerivations()
     const missing = await programs.missing(b)
     if (missing.length > 0) {
@@ -2727,7 +2769,9 @@ export class LogSession {
       const absent = await programs.missing(b)
       if (absent.length) throw new FoldInterruptedError({ reason: 'missing-content', missing: absent, detail: 'TRACK_CONTENT_MISSING:' + b.topics[0]! })
     }
-    return programs.forBinding(b)
+    try { return await programs.prepare(b) } catch (cause) {
+      throw cause instanceof FoldInterruptedError ? cause : new FoldInterruptedError({ reason: 'missing-content', missing: contentResourceHashes([b.module]), detail: 'BATCH_PROGRAM_MISSING:' + b.topics[0]!, cause })
+    }
   }
 
   /** The log's on-log bindings as this session's authority view holds them now (empty before it has one). */
@@ -2737,8 +2781,8 @@ export class LogSession {
   }
 
   /** The program a topic of a domain runs now, when it is bound on-log to a module. */
-  programOf(domain: string, topic: string): ModuleProgram | undefined {
-    const hash = this.#engines.get(domain)?.getBinding(topic)
+  programOf(domain: string, topic: string): LogProgram | undefined {
+    const hash = this.#engines.get(domain)?.programAt(topic)
     return hash === undefined ? undefined : this.#modulePrograms?.get(hash, domain)
   }
 
@@ -2800,7 +2844,7 @@ export class LogSession {
     const rootEntries: Array<[string, string]> = []
     const bindingEntries: Array<[string, string]> = []
     for (const [domain, engine] of [...engines.entries()].sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))) {
-      rootEntries.push([domain, bytesToHex(this.#states.root(domain, engine.rows(), grantsAtMs))])
+      rootEntries.push([domain, bytesToHex(this.#states.root(domain, engine.whole.rows(), grantsAtMs))])
       bindingEntries.push([domain, this.#bindingsRootOf(engine)])
     }
     const bindingsRoot = bytesToHex(sha256Sync(encodeKernelCbor(['chronolog/bindings/v2', bindingEntries])))
@@ -2965,10 +3009,10 @@ export class LogSession {
   captureSnapshot(): LogSessionSnapshot {
     this.#assertOpen()
     const domains = new Map<string, LogSessionSnapshot['domains'] extends ReadonlyMap<string, infer D> ? D : never>()
-    for (const [domain, engine] of [...this.#engines.entries()].sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))) {
-      const rows = engine.rows()
+    for (const [domain, live] of [...this.#engines.entries()].sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))) {
+      const engine = live.whole, rows = engine.rows()
       const topicPrograms = engine.topicPrograms(), modules = this.#modulePrograms
-      const programOf = (topic: string) => { const hash = topicPrograms.get(topic); return hash === undefined ? undefined : modules?.get(hash, domain) }
+      const programOf = (topic: string) => { const hash = topicPrograms.get(topic) ?? topicPrograms.get(templateOf(topic) ?? ''); return hash === undefined ? undefined : modules?.get(hash, domain) }
       // What this state folded: references to records never changed in place
       const folded: FoldedCut = { ...(this.#shownFolds.get(domain) ?? { settled: [], settledCount: 0, provisional: [] }), engine }
       domains.set(domain, { label: engine.label, stateRoot: bytesToHex(this.#states.root(domain, rows, Number.MAX_SAFE_INTEGER)), states: engine.topicStates(true), topicPrograms, programOf, topicRoots: this.#states.topicRoots(domain, rows, Number.MAX_SAFE_INTEGER), foldHeads: engine.foldHeads(), results: engine.topicResults(), folded, evidence: this.readEvidence(domain) })
@@ -2999,6 +3043,7 @@ export class LogSession {
     const captured = snapshot.domains.get(domain)
     if (!captured) throw new Error(`SESSION_UNKNOWN_DOMAIN:${domain}`)
     const program = captured.programOf(topic)
+    if (isBatch(program)) return program.ask(input, treesIn(captured.states))
     if (program === undefined) throw new Error(`SESSION_TOPIC_NOT_QUERYABLE:${topic}`)
     const read = new Set([topic])
     // Retry a cold read against the pinned cut. Even read-ahead must use
@@ -3017,7 +3062,108 @@ export class LogSession {
     }), read))
   }
 
-  /** Read a topic through its program's `query(state, input, ctx)`. */
+  /**
+   * What `payload`, a command of the batch program that runs `topic`, may do under the binding in force: the most fuel it can count, and the topics it uses, none
+   * for bytes that the program doesn't know. A write names one of them as its topic. Null: the program comes to no end with these bytes, or could need too much
+   * memory, so they would be refused with `program:work_limit`.
+   */
+  async boundOf(domain: string, topic: string, payload: Uint8Array): Promise<BatchPayloadBound | null> {
+    const { program } = await this.#batchAt(domain, topic)
+    const [bound] = program.bound([payload])
+    return bound == null ? null : { fuel: bound.fuel, topics: bound.uses.map(({ name, how }) => ({ name, how })) }
+  }
+
+  /** The topics of a batch program that fit `template` and have anything in them, or anything that waits, in order. */
+  async batchTopics(domain: string, template: string, at: 'live' | 'final' = 'live'): Promise<readonly string[]> {
+    const { engine } = await this.#batchAt(domain, template, at), prefix = template.split('*', 1)[0]!
+    return [...engine.topicStates().keys()].filter(topic => topic.startsWith(prefix) && (topic === template || templateOf(topic) === template)).sort()
+  }
+
+  /**
+   * What differs between two states in the topics of the batch program that runs `topic`, in the words of its interface `name`. `take` gets it topic by topic, each
+   * in parts to be applied in this order; `from` null is the state with nothing in it. A state is a snapshot, or one that `finalState` gave and that may have
+   * been written down: then the parts of it have to be there still, or this throws. Where it throws, what `take` was given so far is to be dropped.
+   * It throws `BATCH_CHANGES_OTHER_PROGRAM` when another module wrote `from`: whoever keeps a copy begins again from nothing.
+   */
+  async changes(domain: string, topic: string, name: string, from: LogSessionSnapshot | StateRef | null, to: LogSessionSnapshot | StateRef, take: (topic: string, part: BatchChanges) => void): Promise<void> {
+    this.#assertOpen()
+    const now = await this.#batchStates(domain, to), then = from === null ? null : await this.#batchStates(domain, from), program = now.programOf(topic)
+    if (!isBatch(program)) throw new Error(`SESSION_TOPIC_NOT_BATCH:${topic}`)
+    const before = then?.programOf(topic)
+    if (before === undefined ? then?.bound(topic) === true : !isBatch(before) || before.binding.module !== program.binding.module) throw new Error('BATCH_CHANGES_OTHER_PROGRAM')
+    const was = then === null || before === undefined ? new TopicState() : then.states, own = program.binding.topics
+    for (const changed of [...now.states.changedSince(was)].sort()) {
+      if (!own.includes(changed) && !own.includes(templateOf(changed) ?? '')) continue
+      const [a, b] = [was, now.states].map(states => treesIn(states)(changed)?.state ?? null) as [TreeState | null, TreeState | null]
+      if (a === b || a !== null && b !== null && equalBytes(a.root, b.root)) continue
+      for (const part of await program.changes(name, changed, a, b)) take(changed, part)
+    }
+  }
+
+  /** The topics of a snapshot or of a state that is kept, and their programs. */
+  async #batchStates(domain: string, at: LogSessionSnapshot | StateRef): Promise<{ readonly states: TopicState; bound(topic: string): boolean; programOf(topic: string): LogProgram | undefined }> {
+    if (!this.#domainSpecs.has(domain)) throw new Error(`SESSION_UNKNOWN_DOMAIN:${domain}`)
+    let states: TopicState, programs: { get(topic: string): string | undefined }
+    if ('domains' in at) {
+      const held = at.domains.get(domain)
+      if (held === undefined) throw new Error(`SESSION_UNKNOWN_DOMAIN:${domain}`)
+      states = held.states as TopicState
+      programs = held.topicPrograms
+    } else ({ states, programs } = await this.#states.reading(domain, at, tree => tree.open(at)))
+    const hashOf = (topic: string) => programs.get(topic) ?? programs.get(templateOf(topic) ?? '')
+    return { states, bound: topic => hashOf(topic) !== undefined, programOf: topic => { const hash = hashOf(topic); return hash === undefined ? undefined : this.#modulePrograms?.get(hash, domain) } }
+  }
+
+  /**
+   * The domain's final state, for a batch program: where it lies (`changes`, `prove`), the root over all topics of batch programs, which `prove` leads to, the
+   * cut, and the binding in force. It throws `SESSION_NOT_FINAL` with the reason while `queryFinal` would be `pending`.
+   */
+  async finalState(domain: string): Promise<BatchFinalState> {
+    const final = await this.#atFinal(domain, async ({ engine, position, cut }) => {
+      await engine.mergeAdds()
+      const state = await this.#states.saveWithContent(domain, engine.rows(), position)
+      const { root } = await this.#states.reading(domain, state, tree => tree.proveTopics(state, null), true)
+      const binding = [...this.#modulePrograms?.ofDomain(domain) ?? []].find(p => isBatch(p) && engine.programAt(p.binding.topics[0]!) === p.hash)?.binding
+      if (binding === undefined) return { kind: 'pending', reason: 'topic-not-bound' } as const
+      return { kind: 'final', state, topicsRoot: root, cut, binding } as const
+    })
+    if (final.kind === 'pending') throw new Error(`SESSION_NOT_FINAL:${domain}:${final.reason}`)
+    const { kind: _, ...rest } = final
+    return rest
+  }
+
+  /**
+   * A witness for what a final state has at `path`, or that it has nothing there: first the topic, then the way in the program's own tree. It leads to `root`,
+   * the root over all topics of batch programs, and `check` of `@chronolog/state-tree` reads it. `at` is the final state now, or one that `finalState` gave:
+   * it throws when the parts of that one are gone. `neighbours`: in a private domain, a witness that nothing is there shows the places of others.
+   */
+  async prove(domain: string, path: Path, at: 'final' | StateRef, options?: { readonly neighbours?: boolean }): Promise<{ readonly root: Uint8Array; readonly cut?: FinalCut; readonly witness: Uint8Array }> {
+    this.#assertOpen()
+    if (path.length === 0) throw new Error('BATCH_PROOF_PATH: the first step is a topic')
+    const final = at === 'final' ? await this.finalState(domain) : null, state = final?.state ?? at as StateRef
+    const { root, witness } = await this.#states.reading(domain, state, tree => tree.proveTopics(state, path, options), true)
+    return { root, ...(final === null ? {} : { cut: final.cut }), witness: witness! }
+  }
+
+  /** The hash by which the log names what the write `factId` asks for: the ids of its effects are made from it (`ctx.effectId`). */
+  requestOf(domain: string, factId: string): string | undefined {
+    const fact = this.#knownFacts.get(domain)?.get(factId)
+    return fact === undefined ? undefined : requestHash(this.logId, fact)
+  }
+
+  /** The batch program that runs `topic` now, and the engine that has its states. */
+  async #batchAt(domain: string, topic: string, at: 'live' | 'final' = 'live'): Promise<{ readonly program: BatchBinding; readonly engine: DomainFoldEngine }> {
+    this.#assertOpen()
+    if (this.#deferredFoldDomains.has(domain)) await this.flushDeferredFolds(domain)
+    const engine = at === 'live' ? this.#engines.get(domain)?.ahead : this.#settledEngines.get(domain)?.engine
+    if (engine === undefined) throw new Error(at === 'final' && this.#engines.has(domain) ? `SESSION_NOT_FINAL:${domain}` : `SESSION_UNKNOWN_DOMAIN:${domain}`)
+    const hash = engine.programAt(topic), program = hash === undefined ? undefined : this.#modulePrograms?.get(hash, domain)
+    if (!isBatch(program)) throw new Error(`SESSION_TOPIC_NOT_BATCH:${topic}`)
+    await program.ready()
+    return { program, engine }
+  }
+
+  /** Read a topic through its program's `query(state, input, ctx)`. A batch program is asked a `BatchQuery`, and `topic` may be a name with a `*` that it is bound to. */
   async query(domain: string, topic: string, input: unknown): Promise<unknown> {
     this.#assertOpen()
     if (this.#deferredFoldDomains.has(domain)) await this.flushDeferredFolds(domain)
@@ -5605,9 +5751,10 @@ export class LogSession {
 
   /** A topic's `query(state, input, ctx)` against `engine`'s state, through the program the engine binds. */
   async #queryEngine(engine: DomainFoldEngine, topic: string, input: unknown, programs = this.#modulePrograms): Promise<unknown> {
-    const hash = engine.getBinding(topic)
+    const hash = engine.programAt(topic)
     const program = hash === undefined ? undefined : programs?.get(hash, engine.domain)
-    if (program === undefined) throw new Error(`SESSION_TOPIC_NOT_QUERYABLE:${topic}`)
+    if (isBatch(program)) return program.ask(input, name => engine.batchTopic(name))
+    if (program === undefined || engine.getBinding(topic) === undefined) throw new Error(`SESSION_TOPIC_NOT_QUERYABLE:${topic}`)
     const read = this.#programReadContext(engine, topic)
     return this.#faultingIn(read.source, () => program.query(engine.getTopicState(topic), input, read), read.read)
   }
@@ -6711,15 +6858,12 @@ export class LogSession {
     const view = this.#authorityView
     if (view === null || programs === null) return
     const hashes = new Set<string>()
-    for (const topic of engine.topics) {
-      const hash = engine.getBinding(topic)
-      if (hash !== undefined && !engine.hasProgram(hash)) hashes.add(hash)
-    }
+    for (const hash of engine.topicPrograms().values()) if (!engine.hasProgram(hash)) hashes.add(hash)
     for (const hash of hashes) {
       const binding = view.bindingOfProgram(domain, hash)
       if (binding === undefined) continue
       if (bindingDerivations(binding) !== null) await this.#ensureDerivations()
-      engine.registerProgram(programs.forBinding(binding))
+      engine.registerProgram(await programs.prepare(binding))
     }
   }
 
@@ -9413,6 +9557,8 @@ export class LogSession {
     const cached = held?.settled
     // Folded under an authority since changed for its facts: the rebuild that change causes captures again
     if (authority === null || held === undefined || cached === undefined || this.#liveStanding(domain, held) !== held.items.length) return
+    // A read failed while the last sums were made: the fold that tries again captures it
+    if (cached.engine.whole !== cached.engine || held.engine.whole !== held.engine) return
     const from = this.#checkpointBases.get(domain)
     const lane = this.#laneRecord(domain), cuts = lane === undefined ? undefined : new Map(lane.order.map((id, i) => [id, lane.cuts[i]!]))
     const settledItems = positioned((this.#settledHistory.get(domain) ?? []).slice(0, cached.applied).map(r => ({ id: r.factId, t: r.fact.authorTime ?? 0, ...(cuts?.has(r.factId) === true ? { at: cuts.get(r.factId)! } : {}) })),
@@ -9477,7 +9623,7 @@ export class LogSession {
     }
     const lane = this.#laneRecord(domain) !== undefined
     const copy = lane || !settled.every((r, i) => held.items[i]?.id === r.id) ? undefined
-      : held.kept.findLast(k => k.count > before && k.count <= settled.length - OWN_BASE_TAIL && settled[k.count - 1]!.t < settled[k.count]!.t)
+      : held.kept.findLast(k => k.engine.whole === k.engine && k.count > before && k.count <= settled.length - OWN_BASE_TAIL && settled[k.count - 1]!.t < settled[k.count]!.t)
     if (settled.length - before >= OWN_BASE_EVERY * (lane || copy !== undefined ? 1 : 2)) {
       const count = copy?.count ?? settled.length
       const next = this.#makeOwnBase(domain, settled.slice(before, count), count, copy?.engine ?? final, copy === undefined ? this.#decisions.get(domain)?.finalThroughMs ?? null : settled[count - 1]!.t, own?.record)
@@ -10037,7 +10183,7 @@ export class LogSession {
     if (!after || this.#resumeLive(domain, [...held.items, row], held.items.length)?.whole !== true) return refold()
     // Only the exact final signed fact on the same live prefix can promote its isolated fold
     if (prepared && prepared.factId === factId && prepared.base === held.engine && prepared.items === held.items.length &&
-        prepared.authorityVersion === (this.#authorityView?.version ?? -1)) {
+        prepared.authorityVersion === (this.#authorityView?.version ?? -1) && await this.#mergeAdds([prepared.engine]) === null) {
       this.#engines.set(domain, prepared.engine)
       this.#foldedNow(domain, factId)
       this.#factSteps.set(factId, prepared.tables)
@@ -10051,12 +10197,23 @@ export class LogSession {
     const kept = [...held.kept]
     const run = this.#startRun(domain, { engine: held.engine, items: held.items, visible: true, finalCount: held.settled.applied }, [row],
       going => { if (going.committed % LIVE_KEEP_EVERY === 0) kept.push({ count: going.committed, engine: going.engine.clone() }) },
-      (going, stopped) => {
-        this.#setInterruption(domain, stopped)
+      async (going, stopped) => {
+        this.#setInterruption(domain, stopped ?? await this.#mergeAdds([...kept.map(k => k.engine), going.engine]))
         this.#keepLive(domain, going.engine, going.items.slice(0, going.committed), kept, held.settled, going)
         this.#afterAppend(domain)
       })
     return { outcomes: this.#outcomeIn(run, factId, fact.parts.length) }
+  }
+
+  /** Puts what facts added to topics of batch programs into them, as a state's root needs it: the earliest fold first, since the others go on from it. What stopped it, if anything did. */
+  async #mergeAdds(engines: readonly DomainFoldEngine[]): Promise<FoldInterruptedError | null> {
+    for (const engine of engines) if (engine.whole !== engine) {
+      try { await engine.mergeAdds() } catch (error) {
+        if (error instanceof FoldInterruptedError) return error
+        throw error
+      }
+    }
+    return null
   }
 
   /** What the live fold holds past the final facts, after a write went onto it. */
@@ -10277,6 +10434,7 @@ export class LogSession {
             interruption = err
           }
         }
+        interruption = await this.#mergeAdds([...copies.map(k => k.engine), settled.engine, going.engine]) ?? interruption
         // A new key writes all of the state anew: for that it has to be here
         const finalMs = settled.applied > 0 ? positionOf(final[settled.applied - 1]!) : base === undefined ? 0 : checkpointPosition(base)
         for (const [engine, atMs] of [[settled.engine, finalMs], [going.engine, Number.MAX_SAFE_INTEGER]] as const) {
@@ -10364,9 +10522,9 @@ export class LogSession {
   }
 
   /** Register `to`'s program for every binding of `domain` that `from` made a program for. */
-  #swapPrograms(engine: DomainFoldEngine, domain: string, from: ModulePrograms | null, to: ModulePrograms | null): void {
+  async #swapPrograms(engine: DomainFoldEngine, domain: string, from: ModulePrograms | null, to: ModulePrograms | null): Promise<void> {
     if (from === null || to === null) return
-    for (const program of from.ofDomain(domain)) if (engine.hasProgram(program.hash)) engine.registerProgram(to.forBinding(program.binding))
+    for (const program of [...from.ofDomain(domain)]) if (engine.hasProgram(program.hash)) engine.registerProgram(await to.prepare(program.binding))
   }
 
   /**
@@ -10441,7 +10599,7 @@ export class LogSession {
       return engine
     })() }
     const engine = from.engine
-    this.#swapPrograms(engine, domain, this.#modulePrograms, past)
+    await this.#swapPrograms(engine, domain, this.#modulePrograms, past)
     let pending: LogMomentPending | null = null
     let count = from.count
     // Only the last PAST_KEPT_COPIES copies stay (`#keepPast`), each O(facts folded): copy only where one can
@@ -10584,6 +10742,7 @@ export class LogSession {
     for (const domain of [...this.#engines.keys()].sort()) {
       if (withheld.some(w => w.domain === domain)) continue
       const at = await this.#foldAt(domain, cut, past)
+      await at.engine.mergeAdds()
       engines.set(domain, at.engine)
       reused += at.reused
       refolded += at.refolded
@@ -10596,7 +10755,7 @@ export class LogSession {
       const engine = at.engine
       const topicPrograms = engine.topicPrograms(), modules = this.#modulePrograms
       const programOf = (topic: string) => {
-        const hash = topicPrograms.get(topic)
+        const hash = topicPrograms.get(topic) ?? topicPrograms.get(templateOf(topic) ?? '')
         // The past program for the topic's binding (created by the fold, or now for a binding it reused)
         const binding = hash === undefined ? undefined : (past?.get(hash, domain) ?? modules?.get(hash, domain))?.binding
         return binding === undefined ? undefined : past?.forBinding(binding)
@@ -10656,7 +10815,7 @@ export class LogSession {
     if (at.pending !== null) {
       throw Object.assign(new Error(`BRANCH_AT_PENDING: ${at.pending.factId} waits for a step this device cannot answer without running it (${at.pending.reason})`), { code: 'BRANCH_AT_PENDING' })
     }
-    this.#swapPrograms(at.engine, domain, past, this.#modulePrograms)
+    await this.#swapPrograms(at.engine, domain, past, this.#modulePrograms)
     await this.#syncBindings(at.engine, domain, Number.MAX_SAFE_INTEGER)
     const final = this.#decisions.get(domain)?.finalThroughMs ?? null
     const held = this.#knownFacts.get(domain) ?? new Map<string, SignedFact>()

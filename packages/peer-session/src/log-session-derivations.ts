@@ -1,6 +1,7 @@
 import { domainLabel } from './domain-records.js'
 import type { FoldScratch, VerificationPolicy, VerifySetting } from './log-session-types.js'
 import { bytesToHex, sha256Sync, utf8 } from '@chronolog/canonical'
+import { commandRequestKey } from '@chronolog/protocol'
 import { FoldInterruptedError, type DomainFoldEngine, type FoldedFact, type PendingStep } from '@chronolog/kernel'
 import {
   computeFactId,
@@ -251,6 +252,10 @@ export function requestIdOf(fact: SignedFact): string {
   if (id === undefined) intents.set(fact, id = computeIntentId(fact))
   return id
 }
+
+/** The hash by which the log names what `fact` asks for: the ids of its effects are made from it, as `ctx.effectId` makes them. */
+export const requestHash = (logId: string, fact: SignedFact): string =>
+  commandRequestKey({ logId, topic: 'application', partition: fact.label === 'public' ? 'public' : `encrypted/${fact.label}`, author: bytesToHex(fact.author), commandId: requestIdOf(fact) })
 
 /** The steps a stopped fold waits for: that of the fact it stopped at, then those behind it. */
 export function stepsOf(err: FoldInterruptedError): readonly PendingStep[] {
