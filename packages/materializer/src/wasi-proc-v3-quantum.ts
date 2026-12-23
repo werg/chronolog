@@ -190,6 +190,12 @@ type TopicWrites = Record<string, TopicWrite[]>
  */
 const STEP_WRITES_LIMITS = { maxBytes: 57_344, maxNodes: 7168, maxDepth: 32 }
 const STEP_WRITES_ENOUGH = { ...STEP_WRITES_LIMITS, maxBytes: 16_384, maxNodes: 2048 }
+/**
+ * The drive paths a step changes before the program goes on in the next one. The fold applies a
+ * step's changes in one call, whose budget (a domain's `factFuel`) takes some 1,300 files where
+ * the domain names none, and refuses the whole step past it.
+ */
+const STEP_PATHS_ENOUGH = 800
 const writesFit = (writes: TopicWrites, limits: typeof STEP_WRITES_LIMITS): boolean => {
   try { canonicalJson(writes as unknown as JsonValue, limits) } catch (error) {
     if (error instanceof ProtocolError) return false
@@ -1803,7 +1809,7 @@ function buildQuantumWasiHost(init: {
   }
   // No prototype: a topic may have any name
   const writes: TopicWrites = Object.create(null) as TopicWrites
-  let writtenEnough = false
+  let writtenEnough = false, changedEnough = false
   let stopNext = (): void => {}
   const stageWrites = (topic: string, list: readonly TopicWrite[], ended: boolean): number => {
     const all = [...writes[topic] ?? [], ...list]
@@ -2175,6 +2181,12 @@ function buildQuantumWasiHost(init: {
   let phaseLinks = 0
   const atPhaseStart = (sub: string): boolean => !sealedGone.has(sub) && (sealedPresent.has(sub) || (treeRoot === null
     ? Object.hasOwn(init.state.overlayFiles, sub) || (init.state.overlayDirs ?? []).includes(sub) : lookup(sub) !== null))
+  /** Call after a change to the drive: a step that has enough of them stops at the program's next stop. */
+  const pathChanged = (): void => {
+    if (changedEnough || sealed.length + quantumWritten.size + quantumDeleted.size + quantumDirs.size < STEP_PATHS_ENOUGH) return
+    changedEnough = true
+    stopNext()
+  }
   /** Take the file at `sub` off the drive: a `delete` is staged when it was there as the phase began. */
   const driveRemoveFile = (sub: string): void => {
     overlay.delete(sub)
@@ -2183,6 +2195,7 @@ function buildQuantumWasiHost(init: {
     quantumWritten.delete(sub)
     if (atPhaseStart(sub)) quantumDeleted.add(sub)
     flushedPaths.delete(sub)
+    pathChanged()
   }
   /** The commands for what the step did in its current phase; `blobs` receives the files by reference. */
   const phaseCommands = (blobs: StagedContent[], inlineBytes?: number): DriveCommand[] => {
@@ -2308,6 +2321,7 @@ function buildQuantumWasiHost(init: {
     quantumDeleted.delete(sub)
     if (treeRoot === null) flushedPaths.add(sub)
     entry.dirty = false
+    pathChanged()
     return 0
   }
   const syncFd = (fd: number): number => {
@@ -3016,6 +3030,7 @@ function buildQuantumWasiHost(init: {
       overlayDirs.add(sub)
       quantumDirs.add(sub)
       deleted.delete(sub)
+      pathChanged()
       return 0
     },
     path_unlink_file: (dirFd: number, pathPtr: number, pathLen: number) => {
@@ -3075,6 +3090,7 @@ function buildQuantumWasiHost(init: {
       linkedDirs.delete(sub)
       deleted.add(sub)
       if (atPhaseStart(sub)) quantumDeleted.add(sub) // a directory there as the phase began
+      pathChanged()
       return 0
     },
     // A rename never crosses between `/tmp` and the drive (EXDEV: the caller copies). On the drive, a
@@ -3137,6 +3153,7 @@ function buildQuantumWasiHost(init: {
         for (const paths of [overlay, deleted, overlayDirs, linked, linkedDirs, flushedPaths, sealedPresent, sealedGone] as (Map<string, unknown> | Set<string>)[]) moveKeys(paths, fromSub, toSub)
         detachFds(to)
         moveFds(from, to)
+        pathChanged()
         return 0
       }
       const file = driveFile(fromSub, src)
@@ -3452,7 +3469,7 @@ function buildQuantumWasiHost(init: {
   return {
     imports: callsOf(ext),
     bindMemory: (m, counter, resident, stop) => { guest.exported = m; fuel = counter; guest.residency = resident; stopNext = stop },
-    shouldYield: () => wantInputYield || httpRequest !== null || writtenEnough,
+    shouldYield: () => wantInputYield || httpRequest !== null || writtenEnough || changedEnough,
     boundarySignal,
     readFile: libraryFile,
     cwd: () => init.state.cwd,

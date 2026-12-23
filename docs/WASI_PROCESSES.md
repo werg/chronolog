@@ -688,6 +688,10 @@ room for says so: `NOSPC` for a control file, which keeps the commands for its n
 `chronolog:too_many_writes` for a call. Commands of one sync that alone hold more get `FBIG`. What a
 process sends as it ends is not refused, though the step is, as any whose output does not fit.
 
+A process that changed 800 paths of the drive (files written or removed, directories made, renames)
+goes on in a next step the same way, so unpacking a large archive is several steps. The fold applies a
+step's changes in one call, whose fuel (the domain's `factFuel`) takes some 1,300 files by default.
+
 A file of more than 16 MiB that a run writes is recorded as `writeFile { path, pageRoot, mode }`: the page tree
 the drive keeps files in, of which only new pages are stored. Its root depends only on the bytes and
 the page size (64 KiB; a file over 16 MiB that is in pages already keeps its own). The drive must be bound to a

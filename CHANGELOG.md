@@ -9,6 +9,7 @@ upgrading **On-Log** pinned standard modules / deterministic-core versions.
 ### Outer shell
 
 - **A program asks for up to 64 addresses of a site at once** (`also` in a `chronolog-http/v2` request). One wait and one signed receipt answer all of them, in the order they were named, so an install that needs hundreds of files takes a few steps. `accept` sets the request's `Accept` header. See `docs/PROC_HTTP.md`.
+- **A process may write any number of files.** After 800 changed drive paths it goes on in a next step. Before, a step of more than about 1,300 files was refused whole, however often it was submitted.
 - **A checkpoint made in the middle of an HTTP answer names its body** and no longer carries a copy of up to 11 MB.
 
 ### On-log modules
