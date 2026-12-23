@@ -132,8 +132,8 @@ payload and is not in its id stands beside it as `seal`. With a wrong seal there
 
 While it judges a fact, a program can ask another module (`asks` in `needs`, each with the number of the fact it is for). There are two kinds.
 
-**A program that it brings along,** such as a contract it keeps in its state. The ask names it by content hash and says how many `instructions` it may take, and its bytes
-are in `modules`. It is called like a batch program (`memory`, `alloc`, `call`), metered in the same way, imports nothing, and gets an instance of its own for each
+**A program that it brings along,** such as a contract it keeps in its state. The ask names it by content hash and says how many `instructions` it may take. Its bytes
+come in `modules`, once in a call: the host keeps them until that ends. It is called like a batch program (`memory`, `alloc`, `call`), metered in the same way, imports nothing, and gets an instance of its own for each
 question. So it answers from the message alone. The host reads neither the message nor the answer, but hands them on. There is no answer (null) if the bytes are no such
 program, if it traps, takes more than it may or than 16 MiB, or says more than 128 KiB. All that is the same on every device, so the asking program may refuse the
 fact for it. What a program lets others take counts whether they take it or not: at most as much for a fact as that may take itself. A program that asks for one without giving it
@@ -207,7 +207,7 @@ everything. If it fails there too, its outcome is `program:work_limit`, and all 
 All work is counted in instructions of the metered module. The host's own work has prices in the same unit and is paid before it is done.
 
 - **Judging a fact** has a guard: the program's `guard` times what `bound` says of the fact, at most `maxGuard`. The meter starts anew for each fact.
-- **Programs that a fact asks** may together take as many instructions again. Preparing one costs 400 for each of its bytes, and an instance 250,000; that counts as loading.
+- **Programs that a fact asks** may together take as many instructions again. Taking one in costs 400 for each of its bytes, once in a call, and an instance 250,000; that counts as loading.
 - **Loading and changing** may take 2^32 instructions and 4 verdicts of other modules for a batch, however large it is.
 - **A fact that could need too much memory is refused from its bytes alone.** `bound` says how much memory it can need at most, with all its nodes
   (`room`). If that is more than `memoryBytes`, the outcome is `program:work_limit`, on every device, before anything is read.

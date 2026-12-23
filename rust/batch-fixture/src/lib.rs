@@ -39,6 +39,8 @@ struct Program {
     /// Signatures and verdicts that the host brought, by what was asked.
     known: BTreeMap<Vec<u8>, V>,
     asked_known: Vec<(bool, Vec<u8>)>,
+    /// The programs that the host was given in this call.
+    given: BTreeSet<Vec<u8>>,
     held: Vec<Vec<u8>>,
 }
 static mut PROGRAM: Option<Program> = None;
@@ -341,7 +343,7 @@ impl Program {
         self.open.as_ref().unwrap().numbers.get(name).copied().ok_or_else(|| Stop::Topic(name.into()))
     }
 
-    fn needs(&mut self, mut nodes: Vec<(usize, Need)>, known: Vec<(bool, Vec<u8>, V)>, modules: BTreeSet<Vec<u8>>) -> Stop {
+    fn needs(&mut self, mut nodes: Vec<(usize, Need)>, known: Vec<(bool, Vec<u8>, V)>, mut modules: BTreeSet<Vec<u8>>) -> Stop {
         nodes.truncate(1024);
         let node = |(topic, n): &(usize, Need)| {
             let link = n.link.iter().flat_map(|(from, at)| [("from", V::B(from.to_vec())), ("at", V::U(*at as u64))]);
@@ -357,6 +359,7 @@ impl Program {
                 fields.push((name, V::L(some)));
             }
         }
+        modules.retain(|program| self.given.insert(program.clone()));
         if !modules.is_empty() {
             fields.push(("modules", V::L(modules.into_iter().map(V::B).collect())));
         }
@@ -486,6 +489,7 @@ impl Program {
             self.misbehave(f, "read")?;
         }
         let numbers = topics.iter().enumerate().map(|(at, t)| (t.name.clone(), at)).collect();
+        self.given.clear();
         self.open = Some(Open { kind, args: m, split: split(&config), topics, numbers, facts, judged: Vec::new(), now: Rows::new(), owed: BTreeMap::new(), wanted: BTreeSet::new(), rows: None, emptied: false, ready: false, more: 0 });
         if kind == "judge" {
             self.evidence()?;

@@ -108,6 +108,8 @@ interface Call {
   readonly topics: readonly TopicNodes[]
   /** For each of its facts what it declares, and how many instructions the programs that it asks may still take. Without facts nobody can ask any. */
   readonly facts?: readonly { readonly declared: readonly string[]; left: number }[]
+  /** The programs that it gave so far, by content hash. Null: these bytes are no program that anybody may run, on any device. */
+  readonly given?: Map<string, PinnedWasm | null>
   readonly made?: MadeNodes
   /** A judge asks for no nodes; one that judges for another program gets no verdicts either. */
   readonly judge?: 'own' | 'other'
@@ -285,7 +287,7 @@ class Program implements BatchProgram {
     const signatures = needs.signatures.map(s => verifyMLDSA65Sync(s.key, s.message, s.signature))
     // Answering null would give a step that did have a verdict another outcome than its log signed, and so convict who signed it
     if (call.judge === 'other' && needs.asks.some(a => a.instructions === undefined)) throw new Stopped('work', 'a step judged for another program needs a verdict itself')
-    const given = this.#given(work, needs.modules)
+    for (const bytes of needs.modules) this.#take(call, bytes)
     const asks = needs.asks.map(({ fact: number, module, message, instructions }) => {
       const fact = call.facts?.[number]
       if (fact === undefined) throw new Stopped('message', 'no fact of this call asks another module')
@@ -294,7 +296,7 @@ class Program implements BatchProgram {
         if (--work.judges < 0) throw new Stopped('work', 'it asks for too many verdicts')
         return fact.declared.includes(module) ? this.#verdict(call, module, message) : null
       }
-      const program = given.get(module)
+      const program = call.given?.get(module)
       if (program === undefined) throw new Stopped('message', 'it asks a program without giving it')
       if ((fact.left -= instructions) < 0) throw new Stopped('work', 'the programs that it asks may take more than the fact')
       work.pay(PRICE.instance)
@@ -312,18 +314,16 @@ class Program implements BatchProgram {
     return send(call, message, work.left)
   }
 
-  /** The programs that it gives, by content hash. Null: these bytes are no program that anybody may run, on any device. */
-  #given(work: Work, modules: readonly Uint8Array[]): ReadonlyMap<string, PinnedWasm | null> {
-    return new Map(modules.map(bytes => {
-      work.pay(bytes.length * PRICE.moduleByte)
-      const hash = computeCasHash(bytes)
-      try {
-        return [hash, compilePinnedWasm(hash, bytes, { memoryMaxBytes: ASKED_MEMORY_BYTES, exports: ['call'] })]
-      } catch (error) {
-        if (error instanceof PinnedWasmRejectedError) return [hash, null]
-        throw error
-      }
-    }))
+  /** One more program that it may ask in this call. */
+  #take({ work, given }: Call, bytes: Uint8Array): void {
+    work.pay(bytes.length * PRICE.moduleByte)
+    const hash = computeCasHash(bytes)
+    try {
+      given?.set(hash, compilePinnedWasm(hash, bytes, { memoryMaxBytes: ASKED_MEMORY_BYTES, exports: ['call'] }))
+    } catch (error) {
+      if (!(error instanceof PinnedWasmRejectedError)) throw error
+      given?.set(hash, null)
+    }
   }
 
   #nodes(call: Call, needs: BatchNeeds): StateNode[] {
@@ -418,7 +418,7 @@ class Program implements BatchProgram {
     const times = alone ? 2 : 1
     const guards = bounds.map(b => times * Math.min(this.about.guard * b, this.limits.maxGuard))
     const work = new Work(times * LOADING, times * JUDGES)
-    const call: Call = { machine, host, work, open: null, tops: before.map(s => topOf(s)), topics: known, facts: facts.map((f, i) => ({ declared: f.content ?? [], left: guards[i]! })), made }
+    const call: Call = { machine, host, work, open: null, tops: before.map(s => topOf(s)), topics: known, facts: facts.map((f, i) => ({ declared: f.content ?? [], left: guards[i]! })), given: new Map(), made }
     const used = machine.used
     const outcomes: BatchOutcome[] = []
     let phase: Phase = 'reading'
@@ -884,7 +884,7 @@ class Program implements BatchProgram {
     const guard = 2 * Math.min(this.about.guard * bound.fuel, this.limits.maxGuard)
     const most = ceiling === null ? guard : Math.min(guard, ceiling)
     const call: Call = {
-      machine: new BatchMachine(this.#wasm), host, open: new Set(), tops: [], topics: [], judge: ceiling === null ? 'own' : 'other', facts: [{ declared, left: most }],
+      machine: new BatchMachine(this.#wasm), host, open: new Set(), tops: [], topics: [], judge: ceiling === null ? 'own' : 'other', facts: [{ declared, left: most }], given: new Map(),
       work: new Work(2 * LOADING, 2 * JUDGES),
     }
     for (let answer = this.#ask(call, message); ;) {

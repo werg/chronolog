@@ -1205,6 +1205,15 @@ describe('a judge', () => {
       expect(batchCounters.instances - before).toBeGreaterThanOrEqual(3)
     })
 
+    it('is taken in once for a call, however many ask it', () => {
+      const { world, store } = begin(program, people(5)), before = { ...batchCounters }
+      // Taking it in for each would be more than a batch may do
+      const { outcomes } = run(program, world, facts(Array.from({ length: 60 }, () => asking(WASM, ABOUT, MUCH))), store)
+      expect(new Set(outcomes.map(o => o.code))).toEqual(new Set(['accepted']))
+      expect(batchCounters.alone - before.alone).toBe(0)
+      expect(batchCounters.instances - before.instances).toBeLessThanOrEqual(61)
+    })
+
     it('has no answer if it runs out, traps, says too much or nowhere, or is no program', async () => {
       const none = (message: Uint8Array, instructions = MUCH, bytes = WASM): void => { expect(codeOf(program, asking(bytes, message, instructions))).toBe('no_answer') }
       none(ABOUT, 10)

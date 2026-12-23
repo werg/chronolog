@@ -167,7 +167,7 @@ export interface BatchNeeds {
   readonly nodes: readonly NodeNeed[]
   readonly signatures: readonly BatchSignature[]
   readonly asks: readonly ModuleAsk[]
-  /** The programs of those `asks` that have `instructions`, each once. */
+  /** The programs of those `asks` that have `instructions`. The host keeps them until the call ends, so each is given once. */
   readonly modules: readonly Uint8Array[]
 }
 /** The root of topic number `topic`, or null if nothing is in it any more. */
@@ -400,7 +400,6 @@ function body(r: Reader): BatchAnswer {
           return value
         }, { optional: true }),
       }
-      if (needs.modules.length > 0 && needs.asks.every(a => a.instructions === undefined)) throw new BatchMessageError('modules that nobody asks')
       if (needs.nodes.length + needs.signatures.length + needs.asks.length === 0) throw new BatchMessageError('it needs nothing')
       return needs
     }
