@@ -1216,3 +1216,58 @@ A relay forwards admitted signed facts before its own fold finishes. Local
 materialization notifications still follow the fold. A suspended WASI process
 passes its freshly captured fields directly to paged storage. The standalone
 continuation API still encodes and hashes its portable checkpoint.
+
+## What a new device loads: the plan to measure against (2026-12-23)
+
+**Calculated before it was built**, so that the measured numbers can be put beside it. Only what is marked (m) was measured. "Today" is 0.3.6.
+
+The plan: a vote names the one before it, and so does an entry, so one signature under an author's last one stands for all before it. Voters sign the root of the
+state about once a minute while something happens. A new device takes the state at the last root that enough have signed, and the entries after it. There
+are no separate checkpoints.
+
+**After the state: a busy page**, 10 members, one entry a minute from each, one public domain and the authority:
+
+| | Today | Root every minute |
+|---|---|---|
+| All 10 vote: entries to fold | 174 | 140 |
+| signatures to check | 466 | 30 |
+| bytes | 3.3 MB | 0.3 MB |
+| The host closes alone: entries to fold | 366 | 140 |
+| signatures to check | 422 | 12 |
+| bytes | 2.5 MB | 0.1 MB |
+
+- The window is 10 minutes, a signer signs once a minute, and today's last checkpoint was made just before the next one was due (256 entries, or 64
+  statements). 140 entries are the window, 2 to 3 minutes until it is closed, and one more until the root is signed.
+- Sizes: an entry 218 bytes without its signature (public, one part, no input), a vote 270 and 51 for each listing, a signature 3,309, a key 1,952. Today an
+  entry has 5,495 and an empty statement 7,421 (m).
+- Folding costs more than checking: 4 to 16 ms an entry, 0.45 ms a signature (m). So the state at the root is shown first, and the entries are folded beside that.
+
+**The state itself**, notes page of Tendriller, a new device in CI (`bench-036-production`):
+
+| | 200 notes today | then | 2,000 operations today | then |
+|---|---|---|---|---|
+| Bytes of state read | 1.03 MB (m) | 0.25 MB for the first view, 0.46 MB for all | 7.83 MB (m) | 0.28 MB for the first view |
+| Requests for it, one after the other | 2 or more | 0: it comes with the first answer | 2 or more | 0, if the first view was foreseen; else up to 1 a level |
+| Reading and installing it | 0.45 s and 0.24 s (m) | not known | 1.2 s and 1.7 s (m) | not known |
+
+- What the first view needs: 54 parts were opened (m), 28 of them unpacked to 509 KB and 29 to 572 KB (m). Packed they take about half, as for the pages in
+  [STATE_TREE.md §7](STATE_TREE.md#7-measured).
+- Whoever uploads the state says which parts its own page opened first, and the host puts those into the first answer. A small state comes whole.
+  **What this tells the host of a private page:** which of the sealed parts belong to the first view, not what is in them. The hint is the same for all readers and never names one
+  of them. A false one costs time and nothing else.
+- Parts that no kept root needs are dropped after ten minutes. A device that is still loading then goes over to the newer root and keeps every part that both have.
+
+**What it costs the page:** one upload a minute at most, and none when nothing changed. One write to a chat of 300 messages makes 14 KB of new parts (m); ten a
+minute make 8.4 MB an hour at most, and probably 1 to 2.5 MB since they share most parts. Today a private chat of that size uploads 700 KB for each checkpoint.
+
+**When nobody who may sign a root is there.** On a private page that only the host closes, an owner's or administrator's device signs roots, since the host cannot read. While none is
+open the root stands still. A new device shows the state at the last one, says that it is catching up, and folds the rest in the background, as today.
+
+| Page without a new root for two weeks | Entries | To load | To fold, laptop | To fold, a phone four times slower |
+|---|---|---|---|---|
+| Ten entries a minute, day and night | 201,600 | 85 MB | 13 to 54 min | 1 to 3.6 h |
+| The same, 8 hours on 10 working days | 48,000 | 20 MB | 3 to 13 min | 13 to 51 min |
+
+- Meanwhile the older state can be read and new entries can be written. What was written in those two weeks shows up only when it is folded.
+- One signed root ends this for every device that comes after. An owner can let somebody else sign: `anchor` on that domain can be granted to a device, an account or a named
+  group ([AUTHORITY_MODEL.md](AUTHORITY_MODEL.md)). Whoever has it is trusted with the whole state that new devices see, so it is not given to every member by itself.
