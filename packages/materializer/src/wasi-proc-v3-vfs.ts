@@ -216,6 +216,13 @@ export interface VfsEntry {
   readonly ref?: string
   readonly target?: string
   readonly updatedAtMs?: number
+  /** Its modification time in nanoseconds (decimal), when it is not `updatedAtMs` (vfs `utimes`). */
+  readonly mtimeNs?: string
+}
+
+/** The modification time a drive entry records beside its operation's, if any. */
+export function entryTime(e: VfsEntry): bigint | undefined {
+  return typeof e.mtimeNs === 'string' && /^[0-9]{1,19}$/u.test(e.mtimeNs) ? BigInt(e.mtimeNs) : undefined
 }
 
 /** What a read set names of a directory: its child names, however many (`canonicalJson` of them, whose limits are a payload's). */
@@ -263,6 +270,7 @@ export function vfsEntryDigest(e: VfsEntry | null): string | null {
     pageRoot: e.pageRoot ?? null,
     target: e.target ?? null,
     updatedAtMs: e.updatedAtMs ?? 0,
+    ...(e.mtimeNs === undefined ? {} : { mtimeNs: e.mtimeNs }),
   }))
 }
 
@@ -504,6 +512,82 @@ export async function loadWasiFault(
   return cas.ensureLoaded(error.hash, partition, siblingsOf === undefined ? {} : { siblingsOf })
 }
 
+/** The stops of one run that load only what it faulted on; each later one also reads ahead (`FaultReadAhead`). */
+const FAULTS_WITHOUT_READ_AHEAD = 4
+const FIRST_READ_AHEAD_BYTES = 256 * 1024
+
+/**
+ * A run starts again for what it faulted on, so one that reads many small files one after another
+ * would do all its work again for each. After the first few stops, each stop also loads what the
+ * run may read next, twice as much as the stop before: the drive's index and entries, and the
+ * content of the files that follow the one it faulted on (in path order, then from the start), or
+ * the rest of the package or tree that holds it. The number of stops grows with the logarithm of
+ * what a run reads. Like every load, it changes when a run ends, never what it answers.
+ */
+export class FaultReadAhead {
+  #stops = 0
+  readonly #faulted: string[] = []
+
+  constructor(
+    private readonly cas: ContentAddressedStore,
+    private readonly partition: CasPartition | 'any',
+    private readonly treeRoot: string | null,
+    private readonly packages: Readonly<Record<string, string>>,
+  ) {}
+
+  /** After a stop's own load (`loadWasiFault`): what it reads ahead. It never fails a run: what is wrong here, the run finds itself if it reads it. */
+  async after(error: MissingDependencyError): Promise<void> {
+    const root = error instanceof MissingContentTreeError ? error.treeRoot : error.hash
+    this.#faulted.push(root)
+    if (++this.#stops <= FAULTS_WITHOUT_READ_AHEAD) return
+    const bytes = FIRST_READ_AHEAD_BYTES * 2 ** Math.min(this.#stops - FAULTS_WITHOUT_READ_AHEAD - 1, 20)
+    try {
+      if (this.treeRoot !== null) await this.cas.readAhead([this.treeRoot], this.partition, bytes)
+      const next = this.#beside(root)
+      if (next.length > 0) await this.cas.readAhead(next, this.partition, bytes)
+    } catch { /* read when it is asked for */ }
+  }
+
+  /** The contents beside `root` in what holds it, those after it first; none when nothing here names it. */
+  #beside(root: string): readonly string[] {
+    const from = (all: readonly string[]): readonly string[] => {
+      const at = all.indexOf(root)
+      return at < 0 ? [] : [...all.slice(at + 1), ...all.slice(0, at)]
+    }
+    const drive = from(this.#driveContents())
+    if (drive.length > 0) return drive
+    // Packages, their libraries, and trees read by reference link what they hold
+    for (const holder of [...Object.values(this.packages).map(ref => parseCasRef(ref)), ...this.#faulted]) {
+      const links = from(this.cas.getSyncView(holder, this.partition)?.links ?? [])
+      if (links.length > 0) return links
+    }
+    return []
+  }
+
+  /** What the drive's held index leads to, in path order: each file's content, or its entry while that is not held. */
+  #driveContents(): string[] {
+    const out: string[] = []
+    const visit = (hash: string): void => {
+      const held = this.cas.getSyncView(hash, this.partition)
+      if (held === null) return
+      const node = decodeProllyNodeCached(this.cas, hash, held)
+      if (node.kind === 'root') { if (node.count > 0) visit(node.nodeCasHash) }
+      else if (node.kind === 'branch') for (const child of node.children) visit(child.casHash)
+      else if (node.kind === 'leaf') {
+        for (const { valueHash } of node.entries) {
+          const value = this.cas.getSyncView(valueHash, this.partition)
+          if (value === null) { out.push(valueHash); continue }
+          const entry = JSON.parse(decodeUtf8(value.bytes)) as VfsEntry
+          const content = entry.pageRoot ?? contentRef(entry)
+          if (content !== null && CAS_REF_RE.test(content)) out.push(parseCasRef(content))
+        }
+      }
+    }
+    if (this.treeRoot !== null) visit(this.treeRoot)
+    return out
+  }
+}
+
 function parentDir(p: string): string {
   if (p === '/') return '/'
   const idx = p.lastIndexOf('/')
@@ -517,6 +601,9 @@ interface PkgFileIndex {
   readonly lib?: string
   /** Set until the library's files are indexed. */
   libRoot?: string
+  /** The program file each of the package's commands runs, and the one any other name runs. */
+  readonly bin?: Readonly<Record<string, string>>
+  readonly entry?: string
 }
 
 function indexFiles(idx: PkgFileIndex, entries: Readonly<Record<string, string>>, prefix = ''): void {
@@ -622,7 +709,10 @@ export class PackageMounts {
       if (node === null) return this.#unheldRoots(hash)
       const pkg = tryDecodePackageNode(node.bytes, node.links)
       const lib = pkg?.tool?.libRoot === undefined ? undefined : parseCasRef(pkg.tool.libRoot)
-      idx = { files: new Map(), dirs: new Set(['/']), ...(lib !== undefined ? { lib, libRoot: lib } : {}) }
+      idx = {
+        files: new Map(), dirs: new Set(['/']), ...(lib !== undefined ? { lib, libRoot: lib } : {}),
+        ...(pkg?.tool?.bin !== undefined ? { bin: pkg.tool.bin } : {}), ...(pkg?.wasm !== undefined ? { entry: pkg.wasm.entry } : {}),
+      }
       if (pkg !== null) {
         indexFiles(idx, pkg.files)
         if (lib !== undefined) idx.dirs.add('/lib')
@@ -645,6 +735,15 @@ export class PackageMounts {
       delete idx.libRoot
     }
     return idx
+  }
+
+  /** The program the command `name` runs (`/pkg/<name>` spawned), as a file; null when no such command is mounted. */
+  command(name: string): Extract<PackageMountNode, { kind: 'file' }> | null {
+    const idx = this.#index(name, false)
+    if (idx === null) return null
+    const rel = '/' + (idx.bin !== undefined && Object.hasOwn(idx.bin, name) ? idx.bin[name]! : idx.entry ?? `${name}.wasm`)
+    const hash = idx.files.get(rel)
+    return hash === undefined ? null : { kind: 'file', ino: this.#inode(`/${name}${rel}`, 5), reader: this.#open(idx, rel, hash, rel) }
   }
 
   /** The node at `sub` (normalized, relative to `/pkg`), or null when there is none. */

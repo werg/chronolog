@@ -75,7 +75,8 @@ checkpoint (`computation`), and how much of the history it holds (`availability`
 the decisions `op.finalized()`, `LogSession.whenFinal`, `queryFinal` and `factStatus` make; use
 those for decisions that require finality.
 
-`createLiveView(session, derive, { persistKey, profileId })` paints a saved IndexedDB
+A page that needs only live views imports them from `@chronolog/peer-session/live-view`, a tenth of
+`./browser`. `createLiveView(session, derive, { persistKey, profileId })` paints a saved IndexedDB
 snapshot with `stale: true` while the first read is pending. A change of evidence
 (`revision.evidence`: a fact turned final or refused, a cut moved) triggers a fresh render even
 at an unchanged state root. Snapshots preserve bigints

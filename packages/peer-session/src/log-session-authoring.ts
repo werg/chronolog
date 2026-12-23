@@ -101,6 +101,8 @@ export interface LogSessionAuthoringAccess {
   /** Fold an authored fact held by now, at its place; `outcomes` follows (null: the fold stopped before it). Within `inDomain`. */
   appendLive(domain: string, fact: SignedFact, factId: string, prepared?: PreparedFold): Promise<{ readonly outcomes: Promise<readonly CommandOutcomeRecord[] | null> }>
   readonly pendingOutbox: PendingOutboxItem[]
+  /** This session's name on its unsent writes, when others share its store. */
+  readonly outboxWriter: string | undefined
   notifyChange(domains: readonly string[]): void
   /** Tell the peer fabric of this device's new write. */
   hintOperation(domain: string, fact: SignedFact): void
@@ -352,6 +354,8 @@ export async function commitAuthored(session: LogSessionAuthoringAccess, domain:
     try {
       const origin = options.backdated ? null : options.originalTime ?? unsigned.authorTime ?? options.nowMs
       result = await stageAuthored(session, domain, unsigned, { ...options, origin }, group)
+      const writer = session.outboxWriter
+      if (writer !== undefined) group.splice(0, group.length, ...group.map(item => ({ ...item, writer })))
       seqs = session.store?.putAuthored(group, origin)
       await session.store?.flush()
     } catch (error) {

@@ -1487,6 +1487,43 @@ export class ContentAddressedStore {
   }
 
   /**
+   * Read ahead for a reader holding `retainReads({ wholeTrees: true })`: load what lies under `roots`
+   * into the nodes it retains, breadth first, until `maxBytes` more are held. Read-ahead fills at most
+   * half of the retained bound, so what the reader does ask for keeps the other half. Best effort:
+   * a node the store does not hold is skipped. Returns the bytes it added.
+   */
+  async readAhead(roots: readonly string[], allowedPartition: CasPartition | 'any', maxBytes: number): Promise<number> {
+    const before = this.#retainedBytes
+    const end = Math.min(before + maxBytes, this.#retainLimit() / 2)
+    const seen = new Set<string>()
+    let level: readonly string[] = roots
+    while (this.#retainers > 0 && level.length > 0) {
+      const next: string[] = []
+      for (let at = 0; at < level.length;) {
+        const batch: string[] = []
+        for (; at < level.length && batch.length < 128; at++) {
+          const hash = level[at]!
+          if (seen.has(hash) || !HEX32.test(hash)) continue
+          seen.add(hash)
+          const held = this.getSyncView(hash, allowedPartition)
+          if (held === null) batch.push(hash)
+          else for (const link of held.links) next.push(link)
+        }
+        if (batch.length === 0) continue
+        if (this.#retainedBytes >= end) return this.#retainedBytes - before
+        const nodes = await this.getMany(batch, allowedPartition, { cache: false, view: true })
+        for (const [i, node] of nodes.entries()) {
+          if (node === null) continue
+          if (!this.#retain(batch[i]!, node, this.#partitionOf(batch[i]!, allowedPartition))) return this.#retainedBytes - before
+          for (const link of node.links) next.push(link)
+        }
+      }
+      level = next
+    }
+    return this.#retainedBytes - before
+  }
+
+  /**
    * Read a faulted node's descendants and requested siblings breadth first, bounded by node
    * count and half the cache byte capacity. Read-ahead may evict colder entries; active reader
    * working sets remain available through retainReads(). Every node checks its own scope grant.

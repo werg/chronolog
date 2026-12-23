@@ -108,7 +108,7 @@ export interface WasiProcessInvocation {
 const UNPROVABLE_IMPORTS: Readonly<Record<string, ReadonlySet<string>>> = {
   wasi_snapshot_preview1: new Set(['poll_oneoff']),
   chronolog_proc: new Set(['deflate_raw', 'inflate_raw', 'cas_get', 'cas_put', 'zk_verify']),
-  wasi_ext: new Set(['mmap', 'sock_open', 'sock_bind', 'sock_connect', 'sock_listen', 'sock_accept', 'sock_poll']),
+  wasi_ext: new Set(['fork', 'path_chmod', 'fd_chmod', 'mmap', 'sock_open', 'sock_bind', 'sock_connect', 'sock_listen', 'sock_accept', 'sock_poll']),
 }
 
 interface ImportWatch {
@@ -375,6 +375,8 @@ const EMPTY_READS: WasiProcV3Reads = { entries: {}, dirs: {}, log: [], pure: tru
 function entryWitness(raw: Uint8Array): JsonValue {
   const e = JSON.parse(decodeUtf8(raw)) as VfsEntry & Record<string, unknown>
   if (!isRecord(e) || !['file', 'dir', 'symlink'].includes(e.kind)) throw new Error('WASI_PROCESS_NOT_PROVABLE:drive_entry')
+  // The proof core knows only the operation's time
+  if (e.mtimeNs !== undefined) throw new Error('WASI_PROCESS_NOT_PROVABLE:drive_entry')
   const out: Record<string, JsonValue> = { kind: e.kind }
   for (const k of ['ino', 'version', 'mode', 'size', 'pageSize', 'updatedAtMs'] as const) {
     const v = e[k]
@@ -421,6 +423,7 @@ export async function runWasiProcessForProof(
   const { descriptor, inputs, cas, context } = options
   const partition: CasPartition = options.partition
   if (descriptor.exceptions !== undefined) throw new Error('WASI_PROCESS_NOT_PROVABLE:exceptions')
+  if (descriptor.processes !== undefined) throw new Error('WASI_PROCESS_NOT_PROVABLE:processes')
   const name = options.moduleName ?? ((_ref: string, bytes: Uint8Array) => `base64:${bytesToBase64(bytes)}`)
   const captured: { bytes: Uint8Array | undefined; fuel: WebAssembly.Global | undefined } & ImportWatch = { bytes: undefined, fuel: undefined, active: 0, violations: [] }
   const programs = new Map<string, {
@@ -801,6 +804,7 @@ export async function adoptWasiProcessProof(
   options: WasiProcessProofOptions = {},
 ): Promise<AdoptedWasiProcess> {
   if (descriptor.exceptions !== undefined) throw new Error('WASI_PROCESS_NOT_PROVABLE:exceptions')
+  if (descriptor.processes !== undefined) throw new Error('WASI_PROCESS_NOT_PROVABLE:processes')
   if (proof.outputRef === undefined || proof.readsRef === undefined) throw new Error('WASI_PROCESS_PROOF_INCOMPLETE')
   const executables = parseExecutables(proof.executables)
   for (const e of executables) {

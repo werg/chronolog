@@ -8,7 +8,20 @@ upgrading **On-Log** pinned standard modules / deterministic-core versions.
 
 ### Outer shell
 
+- **`@chronolog/peer-session/live-view`** has `createLiveView` alone: 5 kB (2 kB gzipped) in a page that needs nothing else of `./browser`, where a bundler kept 32 kB (13 kB gzipped) for it.
+- **Programs whose calls nest deeply can run (`compileDeepCalls`).** A build step for a finished WebAssembly module: past a counted depth its call frames lie in a second memory instead of on the engine's stack, so depth is bounded by memory and is the same on every device. Shallow calls run an unchanged copy. A program that fills that memory ends as `stack_exhausted`. See `docs/WASM_DEEP_CALLS.md`.
+- **A program can load something once and write itself out with it** (`guests/self-image`, a small Rust crate). The result is an ordinary module whose data are the program's memory after loading, so each instance goes on from there. Making it is an ordinary `wasi-cas-v1` derivation. See `docs/WASM_IMAGES.md`.
+- **A `wasi-cas-v1` program that writes a file in many pieces is faster.** Each piece copied the whole file.
+- **A program may have more than one memory** (`wasi-cas-v1`, `wasi-proc-v2`, pinned programs) if each further one has a fixed size. All of them count towards its memory limit. An engine that runs one memory only reports a host fault, never an outcome.
+- **What a closed tab had not sent, another open tab sends.** A write made offline in a tab that was then closed waited until the page was opened again, though other tabs of it were open and showed it. Each session now holds a Web Lock and puts its name on its unsent writes; when the browser frees the lock, one of the others takes them. Without Web Locks it is as before.
+- **What a native engine refuses is never a run's result.** A jet's `wasi:module_rejected` or `wasi:module_too_complex` for a `wasi-proc-v3` program is always checked by the canonical run, whatever `auditSampleRate` is: its answer counts, and an engine that refused a valid program is quarantined and reported (`onDivergence`, `jetDiagnostics`).
+
 ### On-log modules
+
+- **`vfs` keeps modification times.** It takes `utimes`, and an entry may have `mtimeNs`, which its digest covers. Entries without one keep their digests.
+- **Runs can fork and hold as many processes as their fuel pays for.** A one-shot WASI descriptor may set `processes: 'posix-processes-v1'`. Shells, `make` and `configure` scripts then run as they expect to: `wasi_ext.fork` (for a program built with the new `compileWasmFork`), children that wait on a pipe, file modes and modification times, symbolic links, the lowest free number for a new descriptor, and commands under `/bin`. What a run holds at one time is bounded, and past the bound a call gets `EAGAIN`, `ENOMEM` or `ENOSPC`, the same on every replica. A descriptor without the field keeps the smaller limits. Such a run cannot be proved yet, and resident programs do not have the profile. See `docs/WASI_PROCESSES.md`.
+- **A command loads its program alone.** A new device that runs a command of a package no longer fetches the package's library unless the command reads it: `perl -e 'print 1'` takes 1.7 MB instead of 8.0 MB.
+- **A cold device reads many small files quickly.** A one-shot run that lacks a file reads ahead, twice as much at each stop, and stops some ten times for thousands of files.
 
 ## [0.3.7] - 2026-12-23
 

@@ -59,6 +59,15 @@ const bundle = await build({
 });
 assert.ok(!Object.keys(bundle.metafile.inputs).some(path => /werift|transport-webrtc\/src\/native/u.test(path)));
 
+// A page that only shows a live view loads one small file, and a bundler keeps little of it
+const liveView = await readFile(join(packageRoot, 'live-view.mjs'), 'utf8');
+assert.ok(liveView.length < 20_000 && !/^\s*import\b/mu.test(liveView), `./live-view takes ${liveView.length} bytes, or more files`);
+const { outputFiles: [alone] } = await build({
+  stdin: { contents: `export { createLiveView } from '@chronolog/peer-session/live-view'`, resolveDir: consumer },
+  platform: 'browser', bundle: true, minify: true, format: 'esm', target: 'es2022', write: false,
+});
+assert.ok(alone.contents.length < 6_000, `createLiveView takes ${alone.contents.length} bytes of a page`);
+
 await copyFile(new URL('./lib/log-package-probe.mjs', import.meta.url), join(consumer, 'log-probe.mjs'));
 
 const runProbe = (file, args = []) => new Promise((resolveResult, reject) => {

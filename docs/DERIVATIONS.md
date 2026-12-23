@@ -74,7 +74,8 @@ valid. Put accounts in `context`, not `inputs.env`, to keep them out of the comp
 
 The ordinary command path also exposes `chronolog_proc.topic_write(topicPtr, topicLen, reqPtr, reqLen) -> i32`.
 It stages a JSON `{ command, arguments }` in `output.writes[topic]`, returning `0`, `-2` for a malformed
-request or `-3` for a topic not named by `inputs.writes`. Staging neither folds the command nor grants
+request, `-3` for a topic not named by `inputs.writes`, or `-4` when a run with
+`processes: 'posix-processes-v1'` holds no more (`docs/WASI_PROCESSES.md`). Staging neither folds the command nor grants
 standing to write: the reducer and the target's `applyFrom` still authorize the resulting update.
 
 On page logs, a guest's write (`write` on topics granted to `@anyone` or `@signed-in`) admits

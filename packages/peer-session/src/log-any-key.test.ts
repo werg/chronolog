@@ -90,7 +90,7 @@ it('a write with any key is held by the service, and new devices show it, from t
   expect(shown.list.map(v => canonicalJson(v as JsonValue))).toEqual(inputs.map(v => canonicalJson(v as JsonValue)))
   const results = (await app.results('t')).map(r => r.result as { role: unknown; inherited: unknown; plain: unknown })
   expect(results.map(r => [r.role, r.inherited, r.plain])).toEqual(inputs.map(() => [null, [], true]))
-  const asked = await app.query<{ role: unknown; stateRole: unknown; input: unknown }>('t', PROTO)
+  const asked: { role: unknown; stateRole: unknown; input: unknown } = await app.query('t', PROTO)
   expect([asked.role, asked.stateRole, JSON.stringify(asked.input)]).toEqual([null, null, JSON.stringify(PROTO)])
   await sameEverywhere(app, open, async device => [await device.query('t', null), await device.query('t', PROTO)])
 }, 120_000)

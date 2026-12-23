@@ -29,7 +29,7 @@ import {
   type ContentAddressedStore,
 } from '@chronolog/records'
 import {
-  committedPathOf, listingDigest, topicAnswerDigest, topicQueryKey, DRIVE_FILE_LIST_MAX_FILES, driveTreeCommands, driveTreeDirs, getCommittedVfsChildren, getCommittedVfsEntry,
+  committedPathOf, listingDigest, topicAnswerDigest, topicQueryKey, DRIVE_FILE_LIST_MAX_FILES, driveTreeCommands, driveTreeDirs, entryTime, getCommittedVfsChildren, getCommittedVfsEntry,
   isWasmMagic, loadWasiFault, missingInTree, movedInNames, moveKeys, openCommittedVfsFile, PackageMounts, type DriveCommand, type DriveMove,
   isStoredContent, keepContent, keptFile, recordedRead, stageDriveFiles, vfsEntryDigest, wasiDriveRoot, type VfsEntry,
 } from './wasi-proc-v3-vfs.js'
@@ -1780,7 +1780,8 @@ function buildQuantumWasiHost(init: {
     return lookup(sub)
   }
   const writeFilestat = (outPtr: number, entry: VfsEntry): void => {
-    writeWasiFilestat(u8(), dv(), outPtr, entry)
+    const { mtimeNs: _, ...st } = entry, mtimeNs = entryTime(entry)
+    writeWasiFilestat(u8(), dv(), outPtr, mtimeNs === undefined ? st : { ...st, mtimeNs })
   }
   // No prototype: a topic may have any name
   const writes: TopicWrites = Object.create(null) as TopicWrites
@@ -3422,7 +3423,7 @@ function buildQuantumWasiHost(init: {
     return {
       wasi_snapshot_preview1: refusingCalls(answering(wasi), refused),
       chronolog_proc: refusingCalls(chronologProc, error => { refused(error); return -2 }),
-      wasi_ext: refusingCalls(answering({ ...ext.imports, ...posixStat }), refused),
+      wasi_ext: { ...refusingCalls(answering({ ...ext.imports, ...posixStat }), refused), fork: () => 52, path_chmod: () => 52, fd_chmod: () => 52 },
     }
   }
 
