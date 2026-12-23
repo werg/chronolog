@@ -3,7 +3,7 @@
  *
  * Supports:
  *  - URLs: `chronolog://<logId>`, `chronolog+https://<host>/<logId>`, `chronolog+peer://<logId>`
- *  - Partial/lazy clones (`--filter=blob:none`, sparse checkout over `chronolog-source-tree/v1`)
+ *  - Partial/lazy clones (`--filter=blob:none`, sparse checkout over `chronolog-source-tree/v2`)
  *  - Transparent chunking of >64-commit pushes with atomic final ref move
  *  - Push options (`-o ci`, `-o propose`, `-o stage=<stream>`, `-o publish`)
  *  - Lossless SHA-1 bidirectional GitHub/Git mirror planning

@@ -151,6 +151,24 @@ describe('chronolog/proc-tree checkpoint history and staged writes', () => {
     expect(await bounded.run('spawn', { pid: 'mover' })).toMatchObject({ ok: true })
   })
 
+  it('stages a tree at the root of the drive only where all of the drive is allowed', async context => {
+    const tree = { command: 'writeTree', arguments: { path: '/', tree: ROOT(1) } }
+    for (const [vfsAllow, ok] of [[undefined, true], [['/mnt'], true], [['/mnt/bot', '/mnt'], true], [['/mnt/bot'], false], [[], false]] as const) {
+      const h = await harness(context, vfsAllow === undefined ? {} : { vfsAllow: [...vfsAllow] })
+      h.commands([tree])
+      expect(await h.run('spawn', { pid: 'p' }), JSON.stringify(vfsAllow)).toMatchObject(ok ? { ok } : { code: 'proc:path_denied' })
+    }
+    const h = await harness(context, { vfsAllow: ['/mnt'] })
+    h.commands([tree])
+    expect(await h.run('spawn', { pid: 'narrowed', capabilities: { vfsAllow: ['/mnt/bot'] } })).toMatchObject({ code: 'proc:path_denied' })
+    // Nothing else goes to the root itself
+    for (const command of [{ command: 'writeFile', arguments: { path: '/' } }, { command: 'mkdir', arguments: { path: '/' } }, { command: 'delete', arguments: { path: '/' } },
+      { command: 'move', arguments: { from: '/', to: '/a' } }, { command: 'move', arguments: { from: '/a', to: '/' } }]) {
+      h.commands([command])
+      expect(await h.run('spawn', { pid: 'p' }), JSON.stringify(command)).toMatchObject({ code: 'proc:path_denied' })
+    }
+  })
+
   it('records bounded ANSI stdout per step, restores it on historical fork, and accepts bounded initialStdout on spawn', async context => {
     const longScreen = 'A'.repeat(10000) + '\x1b[2JSTEP2_TAIL'
     const h = await harness(context)
@@ -248,6 +266,26 @@ describe('chronolog/proc-tree permissions on a running process', () => {
     expect(await run('resize', { pid, cols: 90, rows: 24, expectedProcess: position() })).toMatchObject({ ok: true })
     expect(await run('signal', { pid, signal: 'SIGINT', expectedProcess: position() })).toMatchObject({ ok: true })
     expect(await run('deliver', { pid, kind: 'message', data: 'ok', expectedProcess: position() })).toMatchObject({ ok: true })
+  })
+
+  it('takes one of two equal steps that name the process they expect, and the fence of a step besides', async context => {
+    const { run, state, executions } = await harness(context), pid = 'job'
+    const at = () => state().procs[pid] as unknown as { stateRoot: string; incarnation: number; step: number; checkpointRoot: string; pendingContinuation: { stepId: string } }
+    expect(await run('spawn', { pid, permissions: { compute: 'anyone' } })).toMatchObject({ ok: true })
+    const seen = at(), expectedProcess = { stateRoot: seen.stateRoot, incarnation: seen.incarnation }
+    expect(await run('step', { pid, expectedProcess })).toMatchObject({ ok: true })
+    const moved = structuredClone(at()), ran = executions()
+    expect(await run('step', { pid, expectedProcess }, 'c'.repeat(64))).toMatchObject({ ok: false, code: 'proc:state_moved' })
+    expect(await run('step', { pid, expectedProcess: null })).toMatchObject({ ok: false, code: 'proc:invalid_process_expectation' })
+    const now = { stateRoot: moved.stateRoot, incarnation: moved.incarnation }
+    const fence = { incarnation: moved.incarnation, expectedCheckpointRoot: moved.checkpointRoot, consumedStepId: moved.pendingContinuation.stepId }
+    const stale = { ...fence, expectedCheckpointRoot: seen.checkpointRoot, consumedStepId: seen.pendingContinuation.stepId }
+    expect(await run('step', { pid, expectedProcess, fence })).toMatchObject({ ok: false, code: 'proc:state_moved' })
+    expect(await run('step', { pid, expectedProcess: now, fence: stale })).toMatchObject({ ok: false, code: 'proc:continuation_fenced' })
+    expect(at()).toEqual(moved)
+    expect([moved.step, executions()]).toEqual([seen.step + 1, ran])
+    expect(await run('step', { pid, expectedProcess: now, fence })).toMatchObject({ ok: true })
+    expect(at().step).toBe(seen.step + 2)
   })
 
   it('appends typed input from every tab, and lands input naming the one it follows only right after it; resizes, steps and other processes move nothing', async context => {

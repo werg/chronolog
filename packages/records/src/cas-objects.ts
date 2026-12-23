@@ -353,6 +353,11 @@ function encodeBlobTreeNode(node: BlobTreeNode): { readonly bytes: Uint8Array; r
   return { bytes, links }
 }
 
+/**
+ * A node of a chunked blob, null for any other. What follows the content a node names needs every one of
+ * its links: a child they leave out does not arrive with the node, so it would be read on one device and
+ * waited for on another. Such a node is none, here and for packages and trees below.
+ */
 export function tryDecodeBlobTreeNode(rawBytes: Uint8Array, links: readonly string[]): BlobTreeNode | null {
   if (links.length === 0) return null
   try {
@@ -373,6 +378,8 @@ export function tryDecodeBlobTreeNode(rawBytes: Uint8Array, links: readonly stri
       if (!HEX32.test(item[0]) || item[1] < 0n) return null
       children.push({ hash: item[0], bytes: Number(item[1]) })
     }
+    const linked = new Set(links)
+    if (!children.every(child => linked.has(child.hash))) return null
     return { format: 'chronolog-blob/v1', bytes: Number(totalBytes), children }
   } catch {
     return null
@@ -510,6 +517,8 @@ function decodeCanonicalBlobBranch(node: CasNode): BlobTreeNode {
 
 export interface BlobDagReader {
   readonly byteLength: number
+  /** The blob's root, where the content is one. */
+  readonly root?: string
   /** Copy up to target.byteLength bytes, returning zero at or beyond EOF. */
   readInto(offset: number, target: Uint8Array): number
 }
@@ -565,6 +574,7 @@ export function openBlobDagSync(
   }
   return {
     byteLength,
+    root: rootHash,
     readInto(offset, target) {
       if (!Number.isSafeInteger(offset) || offset < 0) throw new Error('CAS_BLOB_OFFSET_INVALID')
       const take = Math.min(Math.max(0, byteLength - offset), target.byteLength)
@@ -1111,7 +1121,8 @@ function limitsRecord(m: ReadonlyMap<CborMapKey, CborValue>): Record<string, num
   return out
 }
 
-export function tryDecodePackageNode(rawBytes: Uint8Array): ChronologPackageNode | null {
+/** With `links`, a package node names nothing they leave out. */
+export function tryDecodePackageNode(rawBytes: Uint8Array, links?: readonly string[]): ChronologPackageNode | null {
   // Fast reject plain JS source text (CBOR maps have major type 5 => 0xa0..0xbf)
   if (rawBytes.byteLength === 0 || (rawBytes[0]! & 0xe0) !== 0xa0) return null
   try {
@@ -1187,7 +1198,7 @@ export function tryDecodePackageNode(rawBytes: Uint8Array): ChronologPackageNode
         ...(rawPinned instanceof Map ? { builds: toStringRecord(rawPinned as ReadonlyMap<CborMapKey, CborValue>) } : {}),
       }
     }
-    return assertValidPackageNode({
+    const pkg = assertValidPackageNode({
       format: 'chronolog-pkg/v1',
       ...(typeof name === 'string' ? { name } : {}),
       ...(typeof version === 'string' ? { version } : {}),
@@ -1199,13 +1210,20 @@ export function tryDecodePackageNode(rawBytes: Uint8Array): ChronologPackageNode
       ...(wasm === undefined ? {} : { wasm }),
       ...(tool === undefined ? {} : { tool }),
     })
+    const named = [...Object.values(pkg.files), ...Object.values(pkg.dependencies), ...Object.values(pkg.tool?.continuation ?? {}), ...(pkg.tool?.libRoot === undefined ? [] : [pkg.tool.libRoot])]
+    return links === undefined || allLinked(named, links) ? pkg : null
   } catch {
     return null
   }
 }
 
-export function decodePackageNode(rawBytes: Uint8Array): ChronologPackageNode {
-  const pkg = tryDecodePackageNode(rawBytes)
+function allLinked(refs: readonly string[], links: readonly string[]): boolean {
+  const linked = new Set(links)
+  return refs.every(ref => linked.has(parseCasRef(ref)))
+}
+
+export function decodePackageNode(rawBytes: Uint8Array, links?: readonly string[]): ChronologPackageNode {
+  const pkg = tryDecodePackageNode(rawBytes, links)
   if (pkg === null) throw new Error('PKG_NODE_INVALID')
   return pkg
 }
@@ -1292,7 +1310,15 @@ export function encodeTreeNode(tree: ChronologTreeNode): {
   return { bytes: encodeCanonicalCbor(map), links: [...linkSet].sort() }
 }
 
-export function decodeTreeNode(rawBytes: Uint8Array): ChronologTreeNode {
+/** With `links`, a tree node names nothing they leave out. One that is none is a `CasContentInvalidError`. */
+export function decodeTreeNode(rawBytes: Uint8Array, links?: readonly string[]): ChronologTreeNode {
+  let tree: ChronologTreeNode
+  try { tree = parseTreeNode(rawBytes) } catch (error) { throw new CasContentInvalidError(error instanceof Error ? error.message : 'TREE_NODE_INVALID', { cause: error }) }
+  if (links !== undefined && !allLinked(Object.values(tree.entries), links)) throw new CasContentInvalidError('TREE_LINKS_INVALID')
+  return tree
+}
+
+function parseTreeNode(rawBytes: Uint8Array): ChronologTreeNode {
   const decoded = assertCanonicalCbor(rawBytes, DEFAULT_DECODE_LIMITS)
   if (!(decoded instanceof Map)) throw new Error('TREE_NODE_INVALID')
   const map = decoded as ReadonlyMap<CborMapKey, CborValue>

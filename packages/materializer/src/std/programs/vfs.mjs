@@ -160,7 +160,7 @@ function hasChildren(treeRoot, path) {
 /**
  * The bytes an input carries: `base64` (any size), `bytes` (an array of byte values, or
  * `{ base64 }` / `{ text }`), or `text` (UTF-8). `null` when it carries none. A numeric `bytes` is
- * the `chronolog/fs` size of a `ref` write, not content.
+ * the size of a `ref` write, not content.
  */
 function inputData(input) {
   if (typeof input.base64 === 'string') return { base64: input.base64 };
@@ -169,7 +169,7 @@ function inputData(input) {
   return null;
 }
 
-// The explicit assertion fails closed. Keep older commands' read-set parsing unchanged.
+// `assertReads` takes only a read set that names what it checks, well formed.
 function validAssertion(reads) {
   if (!reads || typeof reads !== 'object' || Array.isArray(reads)) return false;
   const paths = Object.keys(reads);
@@ -230,7 +230,7 @@ function checkReadSet(treeRoot, basedOnReads) {
  *   `readRange` answers base64 (or `text` with `encoding: 'utf8'`), so files of any size round-trip.
  * - Mode bits are metadata only (projected to Git as 100644/100755 and to guests); the reducer never
  *   enforces them. The optional binding policy constrains admitted writes by path and file size.
- * - Speaks the `chronolog/fs` queries (`list`, `conflicts`, `resolveConflict`, `tree`) and projects
+ * - Answers `list`, `conflicts` and `tree`, takes `resolveConflict`, and projects
  *   to/from `chronolog/source` Git remotes without requiring Linux.
  */
 export const vfsComponent = {
@@ -326,7 +326,7 @@ export const vfsComponent = {
       // insertion without QuickJS per-file bytecode overhead (so 1,000-10,000+ file installs
       // commit in 1 fact well within the default 1M fuel budget).
       const path = normalizePath(input.path);
-      if (!path || path === '/') return { ok: false, code: 'vfs:invalid_path' };
+      if (!path) return { ok: false, code: 'vfs:invalid_path' };
       if (typeof input.tree !== 'string' || !TREE_ROOT_REF.test(input.tree)) return { ok: false, code: 'vfs:invalid_ref' };
       const refusal = denied(path);
       if (refusal) return refusal;
@@ -441,7 +441,7 @@ export const vfsComponent = {
         if (policy.max !== undefined && size > policy.max) return { ok: false, code: 'vfs:file_too_large' };
         pageRoot = input.pageRoot;
       } else if (action === 'writeFile' && ref !== undefined && data === null) {
-        // Support external `ref` (compatible with `chronolog/fs`) OR paged binary contents via `chronolog:pages`
+        // Contents by reference (`ref`), or in pages (`chronolog:pages`)
         pageRoot = null;
         size = Number.isSafeInteger(input.size) ? input.size : (Number.isSafeInteger(input.bytes) ? input.bytes : 0);
         if (typeof ref === 'string' && TREE_ROOT_REF.test(ref) && (policy.max !== undefined || input.casRef !== undefined)) size = blobSize(ref) ?? size;
@@ -757,7 +757,7 @@ export const vfsComponent = {
         { name: 'writeRange', description: 'Write a sparse byte range (base64, text or bytes) into a Merkle-paged file', input: anyObj },
         { name: 'append', description: 'Atomically append bytes to EOF of a Merkle-paged file', input: anyObj },
         { name: 'truncate', description: 'Truncate or extend a Merkle-paged file', input: anyObj },
-        { name: 'writeTree', description: 'Write many files by reference: { path, tree } puts each file of the chronolog-file-list/v1 blob `tree` below path', input: anyObj },
+        { name: 'writeTree', description: 'Write many files by reference: { path, tree } puts each file of the content list `tree` (chronolog-file-list/v1) below path', input: anyObj },
         { name: 'symlink', description: 'Create a symbolic link', input: anyObj },
         { name: 'chmod', description: 'Update POSIX mode bits (metadata only: projected to Git and guests, never enforced)', input: anyObj },
         { name: 'move', description: 'Cycle-checked move/rename of file or directory (overwrite: true replaces a file or empty directory, never a non-empty one)', input: anyObj },
@@ -770,7 +770,7 @@ export const vfsComponent = {
         { name: 'stat', description: 'Read entry metadata for a path', input: anyObj },
         { name: 'readRange', description: 'Read a byte range: { base64, size, length } (or { text } with encoding: utf8)', input: anyObj },
         { name: 'readdir', description: 'List direct children of a directory (O(k + log N) Prolly prefix scan)', input: anyObj },
-        { name: 'list', description: 'Compatibility alias for chronolog/fs list query', input: anyObj },
+        { name: 'list', description: 'List direct children of a directory, with its path: { path, entries }', input: anyObj },
         { name: 'conflicts', description: 'List unresolved conflict forks', input: anyObj },
         { name: 'tree', description: 'List directory entries and Prolly tree root', input: anyObj },
         { name: 'treeDigest', description: 'Compute canonical SHA-256 digest of the VFS Prolly root', input: anyObj },

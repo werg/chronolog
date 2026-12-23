@@ -21,13 +21,18 @@
 //            `/sys/topics/<topic>/ctl` (stages `topic_write`), `/sys/topics/<name>.json` shorthand,
 //            and `/sys/cas/<sha256>` (admitted CAS blobs only).
 
-import { base64ToBytes, bytesToBase64, bytesToHex, decodeUtf8, utf8 } from '@chronolog/canonical'
+import { pushAll } from './push-all.js'
+import { base64ToBytes, bytesToBase64, bytesToHex, CanonicalError, compareBytes, decodeUtf8, utf8 } from '@chronolog/canonical'
 import type { JsonValue } from '@chronolog/protocol'
 import {
-  computeBlobDagHash, decodeTreeNode, MerklePageFile, openBlobDagSync, parseCasRef,
+  CasContentInvalidError, casRef, computeBlobDagHash, contentHash, contentListNodes, contentListText, decodeTreeNode, MerklePageFile, openBlobDagSync, parseCasRef,
   type CasPartition, type ContentAddressedStore,
 } from '@chronolog/records'
-import { digestStr, missingInTree, readCommittedVfsFile, type CommittedVfsFile } from './wasi-proc-v3-vfs.js'
+import { sealedContentId, SOURCE_TREE_FORMAT, type RunContent } from './content-names.js'
+import { parseJson } from './guest-memory.js'
+import { PagedFile, type PagedFileStore, type StagedContent, type StoredContent, type StoredFile } from './paged-file.js'
+import { digestStr, keptFile, missingInTree, readContentList } from './wasi-proc-v3-vfs.js'
+import { MissingContentNodesError, MissingDependencyError } from './sandbox-errors.js'
 
 const ERRNO_SUCCESS = 0
 const ERRNO_ACCES = 2
@@ -39,7 +44,6 @@ const ERRNO_NOTDIR = 54
 const ERRNO_NOTEMPTY = 55
 const ERRNO_ROFS = 69
 
-const SOURCE_TREE_FORMAT = 'chronolog-source-tree/v1'
 const SOURCE_TREE_MEDIA_TYPE = 'application/vnd.chronolog.source-tree+json'
 const HEX64_RE = /^[0-9a-f]{64}$/u
 const SHA1_RE = /^[0-9a-f]{40}$/u
@@ -100,21 +104,24 @@ function hexToBytes(hex: string): Uint8Array {
   return out
 }
 
-/** Git tree canonical sort order: directories sort as if suffixed with `/`. */
-function gitTreeSortKey(name: string, mode: string): string {
-  return mode === '40000' || mode === '040000' ? `${name}/` : name
+const TREE_MODE = '40000'
+/** Another repository's commit (a submodule): an empty directory here. */
+const GITLINK_MODE = '160000'
+const MODE_RE = /^(?:100644|100755|100664|120000|40000|160000)$/u
+const NO_ENTRIES: ReadonlyMap<string, SourceTreeEntry> = new Map()
+const isDirMode = (mode: string): boolean => mode === TREE_MODE || mode === GITLINK_MODE
+
+/** `entries` in the order of a Git tree: by the bytes of their names, a directory's as if it ended in `/`. */
+function inGitOrder(entries: Iterable<SourceTreeEntry>): SourceTreeEntry[] {
+  return [...entries].map(entry => ({ entry, key: utf8(entry.mode === TREE_MODE ? `${entry.name}/` : entry.name) }))
+    .sort((a, b) => compareBytes(a.key, b.key)).map(({ entry }) => entry)
 }
 
-function encodeGitTree(entries: readonly { readonly name: string; readonly mode: string; readonly sha: string }[]): Uint8Array {
-  const sorted = [...entries].sort((a, b) => {
-    const ka = gitTreeSortKey(a.name, a.mode), kb = gitTreeSortKey(b.name, b.mode)
-    return ka < kb ? -1 : ka > kb ? 1 : 0
-  })
+function encodeGitTree(entries: readonly SourceTreeEntry[]): Uint8Array {
   const parts: Uint8Array[] = []
   let total = 0
-  for (const e of sorted) {
-    const normMode = e.mode === '040000' ? '40000' : e.mode
-    const head = utf8(`${normMode} ${e.name}\0`)
+  for (const e of entries) {
+    const head = utf8(`${e.mode} ${e.name}\0`)
     const shaBytes = hexToBytes(e.sha)
     parts.push(head, shaBytes)
     total += head.byteLength + shaBytes.byteLength
@@ -198,6 +205,12 @@ export type ChronologFsNamespace = 'src' | 'db' | 'www' | 'proc' | 'sys'
 
 export const CHRONOLOG_FS_ROOTS: readonly ChronologFsNamespace[] = ['db', 'proc', 'src', 'sys', 'www']
 
+/** What a Plan 9 control file (`/db/.../exec`, `/sys/topics/.../ctl`) commands. */
+export interface ControlFile {
+  readonly kind: 'db_exec' | 'topic_ctl'
+  readonly topic: string
+}
+
 export interface ChronologFsStat {
   readonly kind: 'file' | 'dir'
   readonly ino: number
@@ -206,11 +219,11 @@ export interface ChronologFsStat {
   readonly updatedAtMs: number
   readonly readOnly: boolean
   /** Lazy demand-paged CAS reader (`BlobDagReader` or `MerklePageFile`) when backed by CAS. */
-  readonly reader?: CommittedVfsFile
+  readonly reader?: StoredFile
   /** Materialized bytes for synthetic virtual files (JSON/CSV/SQL/meta). */
   readonly bytes?: Uint8Array
   /** Control file target: writes stage topic commands rather than storing file content. */
-  readonly control?: { readonly kind: 'db_exec' | 'topic_ctl'; readonly topic: string }
+  readonly control?: ControlFile
 }
 
 export interface ChronologFsDirEntry {
@@ -222,14 +235,18 @@ export interface ChronologFsDirEntry {
 export interface ChronologFsHost {
   readonly cas: ContentAddressedStore
   readonly partition: CasPartition | 'any'
-  /** True when executing in a private/encrypted domain (`partition !== 'public'`). */
-  readonly isPrivate?: boolean | undefined
+  /** The sealed content of a private domain, where all of `/src` is. */
+  readonly content?: Pick<RunContent, 'get' | 'namedList' | 'seal' | 'sealList'> | undefined
+  /** Charge the run for `bytes` of a source tree read for it. */
+  readonly charge: (bytes: number) => void
   readonly timeMs: number
   readonly queriesLog: boolean
   readonly askTopic: (topic: string, query: JsonValue) => { readonly value?: JsonValue; readonly error?: string }
   readonly canWrite: (topic: string) => boolean
   readonly stageWrite: (topic: string, command: string, args: JsonValue) => void
   readonly isAdmittedCas: (hash: string) => boolean
+  /** What the process changed in `/src` in its earlier steps. */
+  readonly work?: SourceWork
   readonly sourceTopic?: string | undefined
   readonly dbTopic?: string | undefined
   readonly wwwRoot?: string | undefined
@@ -240,23 +257,61 @@ interface SourceTreeEntry {
   readonly name: string
   readonly mode: string
   readonly sha: string
-  readonly hash: string
-  readonly bytes: number
+  /** A file's content, or the content list a directory is (`cas:`). Null for a submodule, whose content is not here. */
   readonly ref: JsonValue
 }
 
-function isPrivateContentRef(ref: unknown): ref is Record<string, JsonValue> & { readonly id: string } {
-  return isRecord(ref) && typeof ref.id === 'string' && HEX64_RE.test(ref.id)
+/**
+ * Source that is here and contradicts itself, the same on every device: no source tree, an entry
+ * that is none, or content that is not what its reference says. Never content that is not here
+ * yet, which a run waits for. A call that reads it answers EIO.
+ */
+export class SourceTreeInvalidError extends CasContentInvalidError {
+  constructor(what: string) {
+    super(`SOURCE_TREE_INVALID:${what}`)
+    this.name = 'SourceTreeInvalidError'
+  }
 }
 
-function refCacheKey(ref: JsonValue | null): string | null {
-  if (ref === null) return null
-  if (isPrivateContentRef(ref)) return `id:${ref.id}`
-  const h = extractCasHash(ref)
-  return h !== null ? `h:${h}` : null
+/** Nodes of directories one fault loads. */
+const DIRECTORIES_AT_ONCE = 256
+/** The most of one directory, some 250,000 names: its size is only what its author says, and it is held whole. */
+const MAX_TREE_BYTES = 64 * 1024 * 1024
+
+/** The entries of a source tree, by name. */
+function sourceTree(raw: Uint8Array): ReadonlyMap<string, SourceTreeEntry> {
+  let parsed: unknown
+  try {
+    parsed = parseJson(decodeUtf8(raw))
+  } catch (error) {
+    if (error instanceof SyntaxError || error instanceof CanonicalError) throw new SourceTreeInvalidError('json')
+    throw error
+  }
+  if (!isRecord(parsed) || parsed.format !== SOURCE_TREE_FORMAT || !Array.isArray(parsed.entries)) throw new SourceTreeInvalidError('format')
+  const out = new Map<string, SourceTreeEntry>()
+  for (const item of parsed.entries as unknown[]) {
+    const [name, mode, sha, ref] = Array.isArray(item) ? item as unknown[] : []
+    if (typeof name !== 'string' || name === '' || name === '.' || name === '..' || /[/\0\p{Surrogate}]/u.test(name) || out.has(name)) throw new SourceTreeInvalidError('name')
+    if (typeof mode !== 'string' || !MODE_RE.test(mode)) throw new SourceTreeInvalidError('mode')
+    if (typeof sha !== 'string' || !SHA1_RE.test(sha)) throw new SourceTreeInvalidError('sha')
+    if (mode === GITLINK_MODE ? ref !== null : mode === TREE_MODE ? !isListRef(ref) : !isRecord(ref) || contentHash(ref) === null) throw new SourceTreeInvalidError('ref')
+    out.set(name, { name, mode, sha, ref: ref as JsonValue })
+  }
+  return out
 }
 
-function bytesReader(bytes: Uint8Array): CommittedVfsFile {
+/** The reference of a directory: a content list. */
+const isListRef = (ref: unknown): ref is string => typeof ref === 'string' && CAS_REF_RE.test(ref)
+const refBytes = (ref: JsonValue): number => isRecord(ref) && Number.isSafeInteger(ref.bytes) ? Math.max(0, ref.bytes as number) : 0
+const sameEntry = (a: SourceTreeEntry | undefined, b: SourceTreeEntry): boolean =>
+  a !== undefined && (a === b || (a.mode === b.mode && a.sha === b.sha && JSON.stringify(a.ref) === JSON.stringify(b.ref)))
+/** `work` for each of `items`, a few at a time. */
+async function atOnce<T>(items: readonly T[], work: (item: T) => Promise<void>): Promise<void> {
+  for (let i = 0; i < items.length; i += 8) await Promise.all(items.slice(i, i + 8).map(work))
+}
+const parentPath = (path: string): string => path.slice(0, path.lastIndexOf('/')) || '/'
+
+function bytesReader(bytes: Uint8Array): StoredFile {
   return {
     byteLength: bytes.byteLength,
     readInto(offset: number, target: Uint8Array): number {
@@ -269,16 +324,45 @@ function bytesReader(bytes: Uint8Array): CommittedVfsFile {
 }
 
 interface SrcOverlayFile {
-  bytes: Uint8Array
+  /** What was written, or the committed file a rename put there. */
+  content: PagedFile | SourceTreeEntry
   mode: number
   updatedAtMs: number
 }
 
+interface SrcBase {
+  readonly topic: string
+  readonly branch: string
+  readonly head: string | null
+  /** The root directory. Null without a commit. */
+  readonly treeRef: string | null
+  /** The files of the commit, and their bytes. */
+  readonly files: number
+  readonly bytes: number
+}
+
+/**
+ * The changes of a resident process in `/src` between two steps, as its checkpoint keeps them: the
+ * commit they are made on, which stays the one of the first change, and each path that is new,
+ * another one or gone. They land as one commit when the process ends.
+ */
+export interface SourceWork {
+  readonly base: SrcBase
+  /** Files with their content, or the entry of the commit a rename took it from. */
+  readonly files: readonly { readonly path: string; readonly mode: number; readonly updatedAtMs: number; readonly content?: StoredContent; readonly entry?: SourceTreeEntry }[]
+  readonly dirs: readonly string[]
+  readonly deleted: readonly string[]
+}
+
 export class ChronologFs {
   readonly #host: ChronologFsHost
+  readonly #store: PagedFileStore
   #topicsCache: string[] | null = null
   #sourceTopicCache: string | null | undefined = undefined
-  #sourceTreeCache = new Map<string, SourceTreeEntry[]>() // tree cas hash -> entries
+  readonly #sourceTrees = new Map<string, ReadonlyMap<string, SourceTreeEntry>>()
+  readonly #sealedFiles = new Map<string, StoredFile>()
+  /** The directories named so far, by their root nodes. */
+  readonly #sourceLists = new Set<string>()
   #wwwIndexCache = new Map<string, { files: Map<string, string>; dirs: Set<string> }>()
   #dbTopicsCache: string[] | null = null
   #dbSchemaCache = new Map<string, Record<string, JsonValue> | null>()
@@ -286,17 +370,32 @@ export class ChronologFs {
   // Writable overlay for `/src` (default branch) — flushed into a deterministic `source.push`.
   readonly #srcOverlay = new Map<string, SrcOverlayFile>()
   readonly #srcDirs = new Set<string>()
+  /** Paths below which nothing of the base commit is left, whatever was made there since. */
   readonly #srcDeleted = new Set<string>()
-  #srcBaseCommit: {
-    readonly topic: string
-    readonly branch: string
-    readonly head: string | null
-    readonly treeRef: JsonValue | null
-    readonly treeHash: string | null
-  } | null = null
+  #srcBaseCommit: SrcBase | null = null
 
   constructor(host: ChronologFsHost) {
     this.#host = host
+    this.#store = { cas: host.cas, partition: host.partition, onMissingCas: hash => { throw new MissingDependencyError(hash, 'cas') } }
+    if (host.work === undefined) return
+    const { base, files, dirs, deleted } = host.work
+    this.#srcBaseCommit = base
+    for (const { path, mode, updatedAtMs, content, entry } of files) {
+      this.#srcOverlay.set(path, { content: entry ?? keptFile(content!, this.#store), mode, updatedAtMs })
+    }
+    for (const dir of dirs) this.#srcDirs.add(dir)
+    for (const path of deleted) this.#srcDeleted.add(path)
+  }
+
+  /** What is changed in `/src` and not committed, for a checkpoint, which keeps each file with `save`. */
+  work(save: (file: PagedFile) => StoredContent): SourceWork | undefined {
+    const base = this.#srcBaseCommit
+    if (base === null || this.#srcOverlay.size + this.#srcDirs.size + this.#srcDeleted.size === 0) return undefined
+    return {
+      base, dirs: [...this.#srcDirs].sort(), deleted: [...this.#srcDeleted].sort(),
+      files: [...this.#srcOverlay].sort(([a], [b]) => (a < b ? -1 : 1)).map(([path, { content, mode, updatedAtMs }]) =>
+        ({ path, mode, updatedAtMs, ...(content instanceof PagedFile ? { content: save(content) } : { entry: content }) })),
+    }
   }
 
   /** Split a normalized absolute path into a Chronolog virtual namespace, or null if not one. */
@@ -348,118 +447,128 @@ export class ChronologFs {
     return (this.#sourceTopicCache = null)
   }
 
+  /** What the repository answers. One that answers with an error is not an empty one. */
+  #askSource(topic: string, query: JsonValue): JsonValue | null {
+    const { value, error } = this.#host.askTopic(topic, query)
+    if (error !== undefined) throw new SourceTreeInvalidError(error)
+    return value ?? null
+  }
+
   #sourceSummary(topic: string): Record<string, JsonValue> | null {
-    const val = this.#askValue(topic, { kind: 'summary' })
+    const val = this.#askSource(topic, { kind: 'summary' })
     return isRecord(val) ? val : null
   }
 
-  #commitTreeRef(topic: string, commitSha: string | null): { readonly treeRef: JsonValue | null; readonly treeHash: string | null } {
-    if (!commitSha || !SHA1_RE.test(commitSha)) return { treeRef: null, treeHash: null }
-    const ans = this.#askValue(topic, { kind: 'commits', shas: [commitSha] })
-    if (!isRecord(ans) || !Array.isArray(ans.commits) || ans.commits.length === 0) return { treeRef: null, treeHash: null }
-    const commits = ans.commits as unknown[]
-    const commit: unknown = commits[0]
-    if (!isRecord(commit)) return { treeRef: null, treeHash: null }
-    const treeRef: JsonValue = commit.treeRef ?? commit.treeHash ?? null
-    const treeHash = isPrivateContentRef(treeRef) ? treeRef.id : (extractCasHash(commit.treeRef) ?? extractCasHash(commit.treeHash))
-    return { treeRef, treeHash }
+  /** The commit `sha` as the topic has it, or null when there is none. */
+  #commit(topic: string, sha: string | null): Pick<SrcBase, 'treeRef' | 'files' | 'bytes'> | null {
+    if (sha === null || !SHA1_RE.test(sha)) return null
+    const ans = this.#askSource(topic, { kind: 'commits', shas: [sha] })
+    const commit: unknown = isRecord(ans) && Array.isArray(ans.commits) ? (ans.commits as unknown[])[0] : undefined
+    // The topic names it as a branch's. A commit whose directories are no content lists cannot be read
+    const treeRef = isRecord(commit) ? commit.treeRef : undefined
+    if (!isRecord(commit) || !isListRef(treeRef)) throw new SourceTreeInvalidError('commit')
+    this.#sourceLists.add(parseCasRef(treeRef))
+    this.#host.content?.namedList(treeRef)
+    const count = (n: JsonValue | undefined): number => Number.isSafeInteger(n) ? Math.max(0, n as number) : 0
+    return { treeRef, files: count(commit.files), bytes: count(commit.bytes) }
   }
 
-  #readSourceBytes(ref: JsonValue): Uint8Array | null {
-    if (isPrivateContentRef(ref)) {
-      const b64 = this.#askValue('$content', { action: 'get', ref })
-      if (typeof b64 !== 'string') return null
-      return base64ToBytes(b64)
-    }
-    const hash = extractCasHash(ref)
-    if (!hash) return null
-    const part: CasPartition | 'any' = isRecord(ref) && ref.visibility === 'private' ? 'private' : this.#host.partition
-    return readCommittedVfsFile(openBlobDagSync(this.#host.cas, hash, part, missingInTree(hash)))
-  }
-
-  #openSourceReader(ref: JsonValue): CommittedVfsFile | null {
-    if (isPrivateContentRef(ref)) {
-      const bytes = this.#readSourceBytes(ref)
-      return bytes !== null ? bytesReader(bytes) : null
-    }
-    const hash = extractCasHash(ref)
-    if (!hash) return null
-    const part: CasPartition | 'any' = isRecord(ref) && ref.visibility === 'private' ? 'private' : this.#host.partition
-    return openBlobDagSync(this.#host.cas, hash, part, missingInTree(hash))
-  }
-
-  #readSourceTreeNode(treeRef: JsonValue): SourceTreeEntry[] {
-    const cacheKey = refCacheKey(treeRef)
-    if (cacheKey === null) return []
-    const cached = this.#sourceTreeCache.get(cacheKey)
-    if (cached !== undefined) return cached
-    const raw = this.#readSourceBytes(treeRef)
-    if (raw === null) return []
-    let parsed: unknown
-    try { parsed = JSON.parse(decodeUtf8(raw)) } catch { return [] }
-    if (!isRecord(parsed) || parsed.format !== SOURCE_TREE_FORMAT || !Array.isArray(parsed.entries)) return []
-    const out: SourceTreeEntry[] = []
-    for (const item of parsed.entries as unknown[]) {
-      if (!Array.isArray(item) || item.length < 4) continue
-      const [name, mode, sha, ref] = item as unknown[]
-      if (typeof name !== 'string' || typeof mode !== 'string' || typeof sha !== 'string') continue
-      const hash = isPrivateContentRef(ref) ? ref.id : extractCasHash(ref)
-      if (!hash) continue
-      const bytes = isRecord(ref) && typeof ref.bytes === 'number' ? ref.bytes : 0
-      out.push({ name, mode, sha, hash, bytes, ref: ref as JsonValue })
-    }
-    this.#sourceTreeCache.set(cacheKey, out)
-    return out
-  }
-
-  #lookupInSourceTree(rootTreeRef: JsonValue | null, relPath: string): { kind: 'dir'; treeRef: JsonValue | null } | { kind: 'file'; entry: SourceTreeEntry } | null {
-    if (relPath === '/') return { kind: 'dir', treeRef: rootTreeRef }
-    if (rootTreeRef === null) return null
-    const parts = relPath.slice(1).split('/')
-    let curTree: JsonValue = rootTreeRef
-    for (let i = 0; i < parts.length; i++) {
-      const seg = parts[i]!
-      const entries = this.#readSourceTreeNode(curTree)
-      const hit = entries.find(e => e.name === seg)
-      if (!hit) return null
-      const isDir = hit.mode === '40000' || hit.mode === '040000'
-      if (i === parts.length - 1) {
-        return isDir ? { kind: 'dir', treeRef: hit.ref } : { kind: 'file', entry: hit }
+  /** The content of a file, or the text of the directory `list`. */
+  #openSourceReader(ref: JsonValue, list?: string): StoredFile {
+    if (sealedContentId(ref) !== undefined) {
+      if (this.#host.content === undefined) throw new SourceTreeInvalidError('ref')
+      const key = JSON.stringify(ref)
+      let file = this.#sealedFiles.get(key)
+      if (file === undefined) {
+        const { value } = this.#host.content.get(ref, list)
+        if (typeof value !== 'string') throw new SourceTreeInvalidError('content')
+        this.#sealedFiles.set(key, file = bytesReader(base64ToBytes(value)))
       }
-      if (!isDir) return null
-      curTree = hit.ref
+      return file
     }
-    return null
+    const hash = contentHash(ref)
+    if (hash === null) throw new SourceTreeInvalidError('ref')
+    return openBlobDagSync(this.#host.cas, hash, this.#host.partition, missingInTree(hash))
+  }
+
+  /** `hash` is of a directory and not here. A walk goes on to the others named, so what is next of them comes with it. */
+  #missingDirectories(hash: string): MissingContentNodesError {
+    const { cas, partition } = this.#host, nodes: string[] = []
+    for (const root of this.#sourceLists) {
+      if (nodes.length === DIRECTORIES_AT_ONCE) break
+      const node = cas.getSyncView(root, partition)
+      if (node === null) { nodes.push(root); continue }
+      try {
+        const text = contentListText(node) as JsonValue, textRoot = sealedContentId(text) === undefined ? contentHash(text) : null
+        if (textRoot !== null && cas.getSyncView(textRoot, partition) === null) nodes.push(textRoot)
+      } catch (error) {
+        // The walk may never read it
+        if (!(error instanceof CasContentInvalidError)) throw error
+      }
+    }
+    return new MissingContentNodesError(hash, nodes)
+  }
+
+  /**
+   * The directory `treeRef`, a content list. An empty one when there is none. An entry whose content
+   * the list does not link never came with the commit, so a directory with one is broken.
+   */
+  #readSourceTree(treeRef: JsonValue): ReadonlyMap<string, SourceTreeEntry> {
+    if (treeRef === null) return NO_ENTRIES
+    if (!isListRef(treeRef)) throw new SourceTreeInvalidError('ref')
+    let tree = this.#sourceTrees.get(treeRef)
+    if (tree === undefined) {
+      const { cas, partition } = this.#host, root = parseCasRef(treeRef)
+      if (cas.getSyncView(root, partition) === null) throw this.#missingDirectories(root)
+      const list = readContentList(cas, treeRef, partition, bytes => this.#host.charge(bytes))
+      const text = list.text as JsonValue, textRoot = contentHash(text)
+      if (sealedContentId(text) === undefined && textRoot !== null && cas.getSyncView(textRoot, partition) === null) throw this.#missingDirectories(textRoot)
+      const reader = this.#openSourceReader(text, treeRef)
+      if (reader.byteLength > MAX_TREE_BYTES) throw new SourceTreeInvalidError('size')
+      this.#host.charge(reader.byteLength)
+      const raw = new Uint8Array(reader.byteLength)
+      reader.readInto(0, raw)
+      tree = sourceTree(raw)
+      list.check([...tree.values()].flatMap(entry => contentHash(entry.ref) ?? []))
+      this.#sourceTrees.set(treeRef, tree)
+      for (const entry of tree.values()) if (isListRef(entry.ref)) this.#sourceLists.add(parseCasRef(entry.ref))
+    }
+    return tree
+  }
+
+  #lookupInSourceTree(rootTreeRef: JsonValue, relPath: string): { kind: 'dir'; treeRef: JsonValue } | { kind: 'file'; entry: SourceTreeEntry } | null {
+    let dir = rootTreeRef
+    const parts = relPath === '/' ? [] : relPath.slice(1).split('/')
+    for (const [i, name] of parts.entries()) {
+      const hit = this.#readSourceTree(dir).get(name)
+      if (hit === undefined) return null
+      if (!isDirMode(hit.mode)) return i === parts.length - 1 ? { kind: 'file', entry: hit } : null
+      dir = hit.ref
+    }
+    return { kind: 'dir', treeRef: dir }
   }
 
   #srcDeletedAnc(sub: string): boolean {
-    if (this.#srcDeleted.has(sub)) return true
-    let cur = sub
-    while (cur !== '/') {
-      const idx = cur.lastIndexOf('/')
-      cur = idx <= 0 ? '/' : cur.slice(0, idx)
-      if (cur !== '/' && this.#srcDeleted.has(cur) && !this.#srcDirs.has(cur)) return true
-    }
+    for (let cur = sub; cur !== '/'; cur = parentPath(cur)) if (this.#srcDeleted.has(cur)) return true
     return false
   }
 
-  #ensureSrcBase(): { readonly topic: string; readonly branch: string; readonly head: string | null; readonly treeRef: JsonValue | null; readonly treeHash: string | null } | null {
+  #ensureSrcBase(): SrcBase | null {
     if (this.#srcBaseCommit !== null) return this.#srcBaseCommit
     const topic = this.#resolveSourceTopic()
     if (topic === null) return null
     const summary = this.#sourceSummary(topic)
     const branch = summary && typeof summary.defaultBranch === 'string' ? summary.defaultBranch : 'main'
     const head = summary && typeof summary.head === 'string' && SHA1_RE.test(summary.head) ? summary.head : null
-    const { treeRef, treeHash } = this.#commitTreeRef(topic, head)
-    this.#srcBaseCommit = { topic, branch, head, treeRef, treeHash }
-    return this.#srcBaseCommit
+    return (this.#srcBaseCommit = { topic, branch, head, ...(this.#commit(topic, head) ?? { treeRef: null, files: 0, bytes: 0 }) })
   }
 
   #statSrc(sub: string): ChronologFsStat | null {
-    const base = this.#ensureSrcBase()
     if (sub === '/') {
-      return { kind: 'dir', ino: stableIno('/src'), size: 0, mode: 0o755, updatedAtMs: this.#host.timeMs, readOnly: base === null || !this.#host.canWrite(base.topic) }
+      const topic = this.#resolveSourceTopic()
+      return { kind: 'dir', ino: stableIno('/src'), size: 0, mode: 0o755, updatedAtMs: this.#host.timeMs, readOnly: topic === null || !this.#host.canWrite(topic) }
     }
+    const base = this.#ensureSrcBase()
     if (base === null) return null
     if (sub === '/.meta.json') {
       const summary = this.#sourceSummary(base.topic) ?? {}
@@ -472,17 +581,11 @@ export class ChronologFs {
     // Check overlay first
     const ov = this.#srcOverlay.get(sub)
     if (ov !== undefined) {
-      return { kind: 'file', ino: stableIno('/src' + sub), size: ov.bytes.byteLength, mode: ov.mode, updatedAtMs: ov.updatedAtMs, readOnly: false, bytes: ov.bytes }
+      const { content } = ov, reader = content instanceof PagedFile ? content : this.#openSourceReader(content.ref)
+      return { kind: 'file', ino: stableIno('/src' + sub), size: reader.byteLength, mode: ov.mode, updatedAtMs: ov.updatedAtMs, readOnly: false, reader }
     }
     if (this.#srcDirs.has(sub)) {
       return { kind: 'dir', ino: stableIno('/src' + sub), size: 0, mode: 0o755, updatedAtMs: this.#host.timeMs, readOnly: false }
-    }
-    // Implicit parent directory of an overlay file
-    const dirPrefix = sub + '/'
-    for (const p of this.#srcOverlay.keys()) {
-      if (p.startsWith(dirPrefix)) {
-        return { kind: 'dir', ino: stableIno('/src' + sub), size: 0, mode: 0o755, updatedAtMs: this.#host.timeMs, readOnly: false }
-      }
     }
     if (this.#srcDeletedAnc(sub)) return null
     const hit = this.#lookupInSourceTree(base.treeRef, sub)
@@ -492,27 +595,32 @@ export class ChronologFs {
       return { kind: 'dir', ino: stableIno('/src' + sub), size: 0, mode: ro ? 0o555 : 0o755, updatedAtMs: this.#host.timeMs, readOnly: ro }
     }
     const reader = this.#openSourceReader(hit.entry.ref)
-    if (reader === null) return null
     const mode = hit.entry.mode === '100755' ? 0o755 : 0o644
     return { kind: 'file', ino: stableIno('/src' + sub), size: reader.byteLength, mode, updatedAtMs: this.#host.timeMs, readOnly: ro, reader }
   }
 
   #statSrcBranches(topic: string, rest: string): ChronologFsStat | null {
     if (rest === '/') return { kind: 'dir', ino: stableIno('/src/.branches'), size: 0, mode: 0o555, updatedAtMs: this.#host.timeMs, readOnly: true }
-    const refsRes = this.#askValue(topic, { kind: 'refs', prefix: 'refs/heads/' })
+    const refsRes = this.#askSource(topic, { kind: 'refs', prefix: 'refs/heads/' })
     const refs: unknown[] = isRecord(refsRes) && Array.isArray(refsRes.refs) ? (refsRes.refs as unknown[]) : []
     const parts = rest.slice(1).split('/')
     const branchName = parts[0]!
     const refObj: unknown = refs.find(r => isRecord(r) && r.name === `refs/heads/${branchName}`)
     if (!isRecord(refObj) || typeof refObj.sha !== 'string') return null
-    const { treeRef } = this.#commitTreeRef(topic, refObj.sha)
+    const { treeRef } = this.#commit(topic, refObj.sha) ?? { treeRef: null }
     const rel = parts.length === 1 ? '/' : '/' + parts.slice(1).join('/')
     const hit = this.#lookupInSourceTree(treeRef, rel)
     if (hit === null) return null
     if (hit.kind === 'dir') return { kind: 'dir', ino: stableIno('/src/.branches' + rest), size: 0, mode: 0o555, updatedAtMs: this.#host.timeMs, readOnly: true }
     const reader = this.#openSourceReader(hit.entry.ref)
-    if (reader === null) return null
     return { kind: 'file', ino: stableIno('/src/.branches' + rest), size: reader.byteLength, mode: 0o444, updatedAtMs: this.#host.timeMs, readOnly: true, reader }
+  }
+
+  /** What is at `sub`, without reading a file's content. */
+  #srcKind(base: SrcBase, sub: string): 'file' | 'dir' | null {
+    if (sub === '/' || this.#srcDirs.has(sub)) return 'dir'
+    if (this.#srcOverlay.has(sub)) return 'file'
+    return this.#srcDeletedAnc(sub) ? null : this.#lookupInSourceTree(base.treeRef, sub)?.kind ?? null
   }
 
   #readdirSrc(sub: string): ChronologFsDirEntry[] | null {
@@ -530,11 +638,9 @@ export class ChronologFs {
     }
     if (!this.#srcDeletedAnc(sub)) {
       const hit = this.#lookupInSourceTree(base.treeRef, sub)
-      if (hit?.kind === 'dir' && hit.treeRef !== null) {
-        for (const e of this.#readSourceTreeNode(hit.treeRef)) {
-          const child = sub === '/' ? `/${e.name}` : `${sub}/${e.name}`
-          if (this.#srcDeleted.has(child) && !this.#srcOverlay.has(child) && !this.#srcDirs.has(child)) continue
-          map.set(e.name, e.mode === '40000' || e.mode === '040000' ? 'dir' : 'file')
+      if (hit?.kind === 'dir') {
+        for (const e of this.#readSourceTree(hit.treeRef).values()) {
+          if (!this.#srcDeleted.has(sub === '/' ? `/${e.name}` : `${sub}/${e.name}`)) map.set(e.name, isDirMode(e.mode) ? 'dir' : 'file')
         }
       }
     }
@@ -559,7 +665,7 @@ export class ChronologFs {
   }
 
   #readdirSrcBranches(topic: string, rest: string): ChronologFsDirEntry[] | null {
-    const refsRes = this.#askValue(topic, { kind: 'refs', prefix: 'refs/heads/' })
+    const refsRes = this.#askSource(topic, { kind: 'refs', prefix: 'refs/heads/' })
     const refs: unknown[] = isRecord(refsRes) && Array.isArray(refsRes.refs) ? (refsRes.refs as unknown[]) : []
     if (rest === '/') {
       return refs
@@ -572,15 +678,14 @@ export class ChronologFs {
     const branchName = parts[0]!
     const refObj: unknown = refs.find(r => isRecord(r) && r.name === `refs/heads/${branchName}`)
     if (!isRecord(refObj) || typeof refObj.sha !== 'string') return null
-    const { treeRef } = this.#commitTreeRef(topic, refObj.sha)
+    const { treeRef } = this.#commit(topic, refObj.sha) ?? { treeRef: null }
     const rel = parts.length === 1 ? '/' : '/' + parts.slice(1).join('/')
     const hit = this.#lookupInSourceTree(treeRef, rel)
     if (!hit || hit.kind !== 'dir') return null
-    if (hit.treeRef === null) return []
-    return this.#readSourceTreeNode(hit.treeRef)
+    return [...this.#readSourceTree(hit.treeRef).values()]
       .map((e): ChronologFsDirEntry => ({
         name: e.name,
-        kind: e.mode === '40000' || e.mode === '040000' ? 'dir' : 'file',
+        kind: isDirMode(e.mode) ? 'dir' : 'file',
         ino: stableIno('/src/.branches' + `${rest}/${e.name}`),
       }))
       .sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0))
@@ -802,7 +907,7 @@ export class ChronologFs {
     if (cached !== undefined) return cached
     const node = this.#host.cas.getSyncView(hash, this.#host.partition)
     if (node === null) return missingInTree(hash)(hash)
-    const decoded = decodeTreeNode(node.bytes)
+    const decoded = decodeTreeNode(node.bytes, node.links)
     const files = new Map<string, string>()
     const dirs = new Set<string>(['/'])
     for (const [path, ref] of Object.entries(decoded.entries)) {
@@ -1105,36 +1210,38 @@ export class ChronologFs {
     const s = ChronologFs.split(rawPath)
     if (s === null) return ERRNO_INVAL
     if (s.ns === 'db' || s.ns === 'sys') {
-      const st = this.stat(rawPath)
-      if (!st?.control) return ERRNO_ROFS
-      if (!this.#host.canWrite(st.control.topic)) return ERRNO_ACCES
-      return this.#execControlWrite(st.control, bytes)
+      const control = this.stat(rawPath)?.control
+      return control === undefined ? ERRNO_ROFS : this.sendControl(control, bytes)
     }
-    if (s.ns !== 'src') return ERRNO_ROFS
+    return s.ns === 'src' ? this.#putSrc(s.sub, PagedFile.over(bytes.slice(), this.#store), mode) : ERRNO_ROFS
+  }
+
+  #putSrc(sub: string, content: SrcOverlayFile['content'], mode: number): number {
     const base = this.#ensureSrcBase()
     if (base === null) return ERRNO_ROFS
     if (!this.#host.canWrite(base.topic)) return ERRNO_ACCES
-    if (s.sub === '/' || s.sub === '/.meta.json' || s.sub === '/.branches' || s.sub.startsWith('/.branches/')) return ERRNO_ROFS
-    const parentIdx = s.sub.lastIndexOf('/')
-    const parentSub = parentIdx <= 0 ? '/' : s.sub.slice(0, parentIdx)
-    const pst = this.#statSrc(parentSub)
-    if (pst === null) return ERRNO_NOENT
-    if (pst.kind !== 'dir') return ERRNO_NOTDIR
-    const existing = this.#statSrc(s.sub)
-    if (existing?.kind === 'dir') return ERRNO_ISDIR
-    this.#srcDeleted.delete(s.sub)
-    this.#srcOverlay.set(s.sub, { bytes: bytes.slice(), mode: mode & 0o111 ? 0o755 : 0o644, updatedAtMs: this.#host.timeMs })
+    if (sub === '/' || sub === '/.meta.json' || sub === '/.branches' || sub.startsWith('/.branches/')) return ERRNO_ROFS
+    const parent = this.#srcKind(base, parentPath(sub))
+    if (parent !== 'dir') return parent === null ? ERRNO_NOENT : ERRNO_NOTDIR
+    if (this.#srcKind(base, sub) === 'dir') return ERRNO_ISDIR
+    this.#srcOverlay.set(sub, { content, mode: mode & 0o111 ? 0o755 : 0o644, updatedAtMs: this.#host.timeMs })
     return ERRNO_SUCCESS
   }
 
-  #execControlWrite(control: { readonly kind: 'db_exec' | 'topic_ctl'; readonly topic: string }, bytes: Uint8Array): number {
-    const text = decodeUtf8(bytes).trim()
+  /** Stage the commands `bytes` holds, which are text. */
+  sendControl(control: ControlFile, bytes: Uint8Array): number {
+    if (!this.#host.canWrite(control.topic)) return ERRNO_ACCES
+    let text: string
+    try { text = decodeUtf8(bytes).trim() } catch (error) {
+      if (error instanceof CanonicalError) return ERRNO_INVAL
+      throw error
+    }
     if (!text) return ERRNO_SUCCESS
     if (control.kind === 'db_exec') {
       let statements: JsonValue[]
       if (text.startsWith('{')) {
         let parsed: unknown
-        try { parsed = JSON.parse(text) } catch { return ERRNO_INVAL }
+        try { parsed = parseJson(text) } catch { return ERRNO_INVAL }
         if (!isRecord(parsed)) return ERRNO_INVAL
         if (Array.isArray(parsed.statements)) statements = parsed.statements as JsonValue[]
         else if (typeof parsed.sql === 'string') statements = [{ sql: parsed.sql, params: Array.isArray(parsed.params) ? (parsed.params as JsonValue[]) : [] }]
@@ -1151,7 +1258,7 @@ export class ChronologFs {
       const trimmed = line.trim()
       if (!trimmed) continue
       let parsed: unknown
-      try { parsed = JSON.parse(trimmed) } catch { return ERRNO_INVAL }
+      try { parsed = parseJson(trimmed) } catch { return ERRNO_INVAL }
       if (!isRecord(parsed) || typeof parsed.command !== 'string' || !parsed.command) return ERRNO_INVAL
       this.#host.stageWrite(control.topic, parsed.command, parsed.arguments ?? {})
     }
@@ -1166,13 +1273,9 @@ export class ChronologFs {
     if (base === null) return ERRNO_ROFS
     if (!this.#host.canWrite(base.topic)) return ERRNO_ACCES
     if (s.sub === '/' || s.sub === '/.meta.json' || s.sub === '/.branches' || s.sub.startsWith('/.branches/')) return ERRNO_ROFS
-    if (this.#statSrc(s.sub) !== null) return ERRNO_EXIST
-    const parentIdx = s.sub.lastIndexOf('/')
-    const parentSub = parentIdx <= 0 ? '/' : s.sub.slice(0, parentIdx)
-    const pst = this.#statSrc(parentSub)
-    if (pst === null) return ERRNO_NOENT
-    if (pst.kind !== 'dir') return ERRNO_NOTDIR
-    this.#srcDeleted.delete(s.sub)
+    if (this.#srcKind(base, s.sub) !== null) return ERRNO_EXIST
+    const parent = this.#srcKind(base, parentPath(s.sub))
+    if (parent !== 'dir') return parent === null ? ERRNO_NOENT : ERRNO_NOTDIR
     this.#srcDirs.add(s.sub)
     return ERRNO_SUCCESS
   }
@@ -1185,9 +1288,8 @@ export class ChronologFs {
     if (base === null) return ERRNO_ROFS
     if (!this.#host.canWrite(base.topic)) return ERRNO_ACCES
     if (s.sub === '/' || s.sub === '/.meta.json' || s.sub === '/.branches' || s.sub.startsWith('/.branches/')) return ERRNO_ROFS
-    const st = this.#statSrc(s.sub)
-    if (st === null) return ERRNO_NOENT
-    if (st.kind === 'dir') return ERRNO_ISDIR
+    const kind = this.#srcKind(base, s.sub)
+    if (kind !== 'file') return kind === null ? ERRNO_NOENT : ERRNO_ISDIR
     this.#srcOverlay.delete(s.sub)
     this.#srcDeleted.add(s.sub)
     return ERRNO_SUCCESS
@@ -1200,12 +1302,15 @@ export class ChronologFs {
     const base = this.#ensureSrcBase()
     if (base === null) return ERRNO_ROFS
     if (!this.#host.canWrite(base.topic)) return ERRNO_ACCES
-    if (s.sub === '/' || s.sub === '/.branches' || s.sub.startsWith('/.branches/')) return ERRNO_ROFS
-    const st = this.#statSrc(s.sub)
-    if (st === null) return ERRNO_NOENT
-    if (st.kind !== 'dir') return ERRNO_NOTDIR
-    const kids = this.#readdirSrc(s.sub)
-    if (kids !== null && kids.length > 0) return ERRNO_NOTEMPTY
+    if (s.sub === '/' || s.sub === '/.meta.json' || s.sub === '/.branches' || s.sub.startsWith('/.branches/')) return ERRNO_ROFS
+    const kind = this.#srcKind(base, s.sub)
+    if (kind !== 'dir') return kind === null ? ERRNO_NOENT : ERRNO_NOTDIR
+    try {
+      if (this.#readdirSrc(s.sub)?.length) return ERRNO_NOTEMPTY
+    } catch (error) {
+      // One that cannot be read holds nothing: removing it is how such source is repaired
+      if (!(error instanceof CasContentInvalidError)) throw error
+    }
     this.#srcDirs.delete(s.sub)
     this.#srcDeleted.add(s.sub)
     return ERRNO_SUCCESS
@@ -1214,143 +1319,95 @@ export class ChronologFs {
   rename(rawFrom: string, rawTo: string): number {
     const a = ChronologFs.split(rawFrom), b = ChronologFs.split(rawTo)
     if (a === null || b === null || a.ns !== 'src' || b.ns !== 'src') return ERRNO_ROFS
-    const st = this.#statSrc(a.sub)
-    if (st === null) return ERRNO_NOENT
+    const base = this.#ensureSrcBase()
+    const kind = base === null ? null : a.sub.startsWith('/.') && this.#statSrc(a.sub)?.readOnly ? 'fixed' : this.#srcKind(base, a.sub)
+    if (base === null || kind === null) return ERRNO_NOENT
     if (a.sub === b.sub) return ERRNO_SUCCESS
-    if (st.kind !== 'file') return ERRNO_ISDIR
-    let bytes: Uint8Array
-    if (st.bytes !== undefined) bytes = st.bytes
-    else if (st.reader !== undefined) bytes = readCommittedVfsFile(st.reader)
-    else return ERRNO_NOENT
-    const rc = this.writeFile(rawTo, bytes, st.mode)
+    if (kind !== 'file') return kind === 'dir' ? ERRNO_ISDIR : ERRNO_ROFS
+    // A committed file moves by reference
+    const written = this.#srcOverlay.get(a.sub), hit = this.#lookupInSourceTree(written === undefined ? base.treeRef : null, a.sub)
+    const content = written?.content ?? (hit?.kind === 'file' ? hit.entry : undefined)
+    if (content === undefined) return ERRNO_NOENT
+    const rc = this.#putSrc(b.sub, content, written?.mode ?? (content instanceof PagedFile ? 0o644 : Number.parseInt(content.mode, 8) & 0o777))
     if (rc !== ERRNO_SUCCESS) return rc
     return this.unlink(rawFrom)
   }
 
   /**
-   * Flush any `/src` edits into a deterministic Git commit + `chronolog-source-tree/v1` tree
-   * staged as `source.push`, appending newly written blobs & tree nodes to `blobs` for CAS storage.
-   * Unchanged files reuse their existing CAS refs & Git SHA-1s with zero re-hashing or copying!
+   * Flush any `/src` edits into a deterministic Git commit + `chronolog-source-tree/v1` tree staged
+   * as `source.push`, appending newly written files and directories to `blobs`. Only directories
+   * with a change below them are read and written again; every other entry stays as it is. In a
+   * private domain what is written is sealed: once for each file written and each directory that
+   * changed. The run has read each of those: a call that changes one that cannot be read fails.
    */
-  flushWrites(blobs: Uint8Array[]): void {
+  async flushWrites(blobs: StagedContent[]): Promise<void> {
     if (this.#srcOverlay.size === 0 && this.#srcDeleted.size === 0) return
     const base = this.#ensureSrcBase()
     if (base === null || !this.#host.canWrite(base.topic)) return
-
-    // Build merged file map (relative path without leading `/`) -> { mode, sha, ref, bytes }
-    type FileRec = { mode: string; sha: string; ref: JsonValue; bytes: number }
-    const merged = new Map<string, FileRec>()
-
-    const walkBase = (treeRef: JsonValue | null, prefix: string): void => {
-      if (treeRef === null) return
-      for (const e of this.#readSourceTreeNode(treeRef)) {
-        const sub = prefix ? `${prefix}/${e.name}` : `/${e.name}`
-        if (this.#srcDeleted.has(sub) && !this.#srcOverlay.has(sub) && !this.#srcDirs.has(sub)) continue
-        if (e.mode === '40000' || e.mode === '040000') {
-          walkBase(e.ref, sub)
-        } else {
-          merged.set(sub.slice(1), { mode: e.mode, sha: e.sha, ref: e.ref, bytes: e.bytes })
-        }
-      }
+    const written: StagedContent[] = []
+    const { content } = this.#host
+    const publicRef = (bytes: Uint8Array, mediaType: string): JsonValue => {
+      written.push(bytes)
+      return { profile: 'chronolog-blob-v2', visibility: 'public', hash: computeBlobDagHash(bytes), bytes: bytes.byteLength, mediaType }
     }
-    walkBase(base.treeRef, '')
-
-    const isPrivate = this.#host.isPrivate === true || this.#host.partition !== 'public'
-    const pendingBlobs: Uint8Array[] = []
-    const storeBlob = (bytes: Uint8Array, mediaType: string): { ref: JsonValue; hash: string } => {
-      if (isPrivate) {
-        const sealed = this.#askValue('$content', { action: 'seal', base64: bytesToBase64(bytes), mediaType })
-        if (isPrivateContentRef(sealed)) {
-          return { ref: sealed, hash: sealed.id }
-        }
-        const hash = computeBlobDagHash(bytes)
-        pendingBlobs.push(bytes)
-        return {
-          hash,
-          ref: {
-            profile: 'chronolog-blob-v2',
-            visibility: 'private',
-            hash,
-            bytes: bytes.byteLength,
-            mediaType,
-          },
-        }
-      }
-      const hash = computeBlobDagHash(bytes)
-      pendingBlobs.push(bytes)
-      return {
-        hash,
-        ref: {
-          profile: 'chronolog-blob-v2',
-          visibility: 'public',
-          hash,
-          bytes: bytes.byteLength,
-          mediaType,
-        },
-      }
+    const store = (bytes: Uint8Array): Promise<JsonValue> => content?.seal(bytes, 'application/octet-stream') ?? Promise.resolve(publicRef(bytes, 'application/octet-stream'))
+    const storeTree = async (tree: JsonValue): Promise<string> => {
+      const bytes = utf8(JSON.stringify(tree))
+      if (content !== undefined) return content.sealList(bytes, tree, SOURCE_TREE_MEDIA_TYPE)
+      const { root, nodes } = contentListNodes(publicRef(bytes, SOURCE_TREE_MEDIA_TYPE), tree)
+      written.push(nodes)
+      return casRef(root)
     }
 
-    for (const [sub, ov] of this.#srcOverlay) {
-      const mode = (ov.mode & 0o111) ? '100755' : '100644'
-      const sha = gitObjectSha('blob', ov.bytes)
-      const stored = storeBlob(ov.bytes, 'application/octet-stream')
-      merged.set(sub.slice(1), { mode, sha, ref: stored.ref, bytes: ov.bytes.byteLength })
+    // What changed in each directory: an entry, or null for one that is gone
+    const changed = new Map<string, Map<string, SourceTreeEntry | null>>([['/', new Map()]])
+    const changes = (dir: string): Map<string, SourceTreeEntry | null> => {
+      for (let at = dir; !changed.has(at); at = parentPath(at)) changed.set(at, new Map())
+      return changed.get(dir)!
     }
+    const nameOf = (path: string): string => path.slice(path.lastIndexOf('/') + 1)
+    for (const path of this.#srcDeleted) changes(parentPath(path)).set(nameOf(path), null)
+    await atOnce([...this.#srcOverlay], async ([path, file]) => {
+      const name = nameOf(path)
+      if (!(file.content instanceof PagedFile)) { changes(parentPath(path)).set(name, { ...file.content, name }); return }
+      const bytes = file.content.bytes()
+      changes(parentPath(path)).set(name, { name, mode: file.mode & 0o111 ? '100755' : '100644', sha: gitObjectSha('blob', bytes), ref: await store(bytes) })
+    })
 
-    // Build nested directory tree structure bottom-up
-    interface DirNode {
-      files: Map<string, FileRec>
-      dirs: Map<string, DirNode>
+    let { files, bytes } = base
+    const count = (entry: SourceTreeEntry, by: 1 | -1): void => {
+      if (isDirMode(entry.mode)) return
+      files += by
+      bytes += by * refBytes(entry.ref)
     }
-    const root: DirNode = { files: new Map(), dirs: new Map() }
-    for (const [rel, rec] of merged) {
-      const parts = rel.split('/')
-      let cur = root
-      for (let i = 0; i < parts.length - 1; i++) {
-        const seg = parts[i]!
-        let next = cur.dirs.get(seg)
-        if (!next) { next = { files: new Map(), dirs: new Map() }; cur.dirs.set(seg, next) }
-        cur = next
-      }
-      cur.files.set(parts[parts.length - 1]!, rec)
+    let root: SourceTreeEntry | undefined
+    const write = async (dir: string): Promise<void> => {
+      const before = this.#baseDir(base, dir), gone = this.#srcDeletedAnc(dir)
+      const after = new Map(gone ? NO_ENTRIES : before)
+      for (const [name, entry] of changed.get(dir)!) if (entry === null) after.delete(name); else after.set(name, entry)
+      for (const entry of before.values()) if (after.get(entry.name) !== entry) count(entry, -1)
+      for (const entry of after.values()) if (before.get(entry.name) !== entry) count(entry, 1)
+      if (!gone && after.size === before.size && [...after.values()].every(entry => sameEntry(before.get(entry.name), entry))) return
+      const name = nameOf(dir)
+      // Git has no empty directory, but for the root
+      if (after.size === 0 && dir !== '/') { changes(parentPath(dir)).set(name, null); return }
+      const entries = inGitOrder(after.values())
+      const entry: SourceTreeEntry = { name, mode: TREE_MODE, sha: gitObjectSha('tree', encodeGitTree(entries)), ref: await storeTree({ format: SOURCE_TREE_FORMAT, entries: entries.map(e => [e.name, e.mode, e.sha, e.ref]) }) }
+      if (dir === '/') root = entry
+      else changes(parentPath(dir)).set(name, entry)
     }
+    // The deepest first: a directory is written once those in it are
+    const levels: string[][] = []
+    for (const dir of changed.keys()) (levels[dir === '/' ? 0 : dir.split('/').length - 1] ??= []).push(dir)
+    for (const level of levels.reverse()) await atOnce(level, write)
+    this.#srcOverlay.clear()
+    this.#srcDirs.clear()
+    this.#srcDeleted.clear()
+    if (root === undefined) return
 
-    let totalFiles = 0
-    let totalBytes = 0
-    const buildTree = (node: DirNode): { sha: string; hash: string; bytes: number; ref: JsonValue } => {
-      const rawEntries: { name: string; mode: string; sha: string; ref: JsonValue }[] = []
-      for (const [name, rec] of node.files) {
-        totalFiles++
-        totalBytes += rec.bytes
-        rawEntries.push({ name, mode: rec.mode, sha: rec.sha, ref: rec.ref })
-      }
-      for (const [name, sub] of node.dirs) {
-        const child = buildTree(sub)
-        rawEntries.push({ name, mode: '040000', sha: child.sha, ref: child.ref })
-      }
-      rawEntries.sort((a, b) => {
-        const ka = gitTreeSortKey(a.name, a.mode), kb = gitTreeSortKey(b.name, b.mode)
-        return ka < kb ? -1 : ka > kb ? 1 : 0
-      })
-      const treeSha = gitObjectSha('tree', encodeGitTree(rawEntries))
-      const treeJson = utf8(JSON.stringify({
-        format: SOURCE_TREE_FORMAT,
-        entries: rawEntries.map(e => [e.name, e.mode, e.sha, e.ref]),
-      }))
-      const stored = storeBlob(treeJson, SOURCE_TREE_MEDIA_TYPE)
-      return { sha: treeSha, hash: stored.hash, bytes: treeJson.byteLength, ref: stored.ref }
-    }
-
-    const built = buildTree(root)
-    if (base.treeHash !== null && built.hash === base.treeHash) {
-      this.#srcOverlay.clear()
-      this.#srcDirs.clear()
-      this.#srcDeleted.clear()
-      return
-    }
-    blobs.push(...pendingBlobs)
+    pushAll(blobs, written)
     const sec = Math.max(0, Math.floor(this.#host.timeMs / 1000))
-    const lines = [`tree ${built.sha}`]
+    const lines = [`tree ${root.sha}`]
     if (base.head !== null) lines.push(`parent ${base.head}`)
     lines.push(`author Chronolog OS <os@chronolog.local> ${sec} +0000`)
     lines.push(`committer Chronolog OS <os@chronolog.local> ${sec} +0000`)
@@ -1358,7 +1415,6 @@ export class ChronologFs {
     lines.push('Update /src')
     const commitRaw = utf8(lines.join('\n') + '\n')
     const commitSha = gitObjectSha('commit', commitRaw)
-
     this.#host.stageWrite(base.topic, 'push', {
       ref: `refs/heads/${base.branch}`,
       expectedOldSha: base.head,
@@ -1366,14 +1422,21 @@ export class ChronologFs {
       commits: [{
         sha: commitSha,
         raw: bytesToBase64(commitRaw),
-        treeRef: built.ref,
-        treeHash: built.hash,
-        files: totalFiles,
-        bytes: totalBytes,
+        treeRef: root.ref,
+        files: Math.max(0, files),
+        bytes: Math.max(0, bytes),
       }],
     })
-    this.#srcOverlay.clear()
-    this.#srcDirs.clear()
-    this.#srcDeleted.clear()
+  }
+
+  /** The entries the base commit has in `dir`: none where it has no such directory, or a removed one that contradicts itself. */
+  #baseDir(base: SrcBase, dir: string): ReadonlyMap<string, SourceTreeEntry> {
+    try {
+      const hit = this.#lookupInSourceTree(base.treeRef, dir)
+      return hit?.kind === 'dir' ? this.#readSourceTree(hit.treeRef) : NO_ENTRIES
+    } catch (error) {
+      if (error instanceof CasContentInvalidError && this.#srcDeletedAnc(dir)) return NO_ENTRIES
+      throw error
+    }
   }
 }

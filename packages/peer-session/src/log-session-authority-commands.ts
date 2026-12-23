@@ -1,9 +1,9 @@
-import { signCheckpointClaim, signExportedViewCut, type ExportedViewCut } from './log-signatures.js'
+import { briefCut, signCheckpointClaim, signExportedViewCut, type ExportedViewCut } from './log-signatures.js'
 import { defaultTrackRule, type ImportProofBundle } from './release-track.js'
 import { assertSettlementOptions, DEFAULT_SETTLEMENT } from './log-anchors.js'
 import { assertKnownOptions, bytesToHex, optionKeys } from '@chronolog/canonical'
 import type { SignedFact } from '@chronolog/kernel'
-import { AUTHORITY_DOMAIN, createAuthorityFact, signHostRequest, type DelegationViewChanges, type SourceGenesis, type AuthorityAssertion, admitAs } from './datalog-authority.js'
+import { AUTHORITY_DOMAIN, createAuthorityFact, importSigners, signHostRequest, type DelegationViewChanges, type ImportRegister, type SourceGenesis, type AuthorityAssertion, admitAs } from './datalog-authority.js'
 import { type GroupLockbox, pseudonymHash } from './log-session-identity.js'
 import type { PublishedExportView, LogCheckpoint, DomainLogGenesis, CreateDomainLogOptions, AuthorityFactResult, StoredLogEntry } from './log-session-types.js'
 import { anchorBinding, assertGenesisRecords, domainRecordOf } from './domain-records.js'
@@ -351,6 +351,11 @@ export async function activateForeignImport(
     /** The source log's genesis (`genesisOf(sourceLogId)`); required to declare the import. */
     readonly sourceGenesis?: DomainLogGenesis
     readonly cut: ExportedViewCut
+    /**
+     * The import as the log holds it (`registers.imports`), null for the entry that declares it. The entry
+     * brings only the signers' steps past it, and names those the log knows by number (`briefCut`).
+     */
+    readonly held: ImportRegister | null
     /** A delegation view's changes since the cut the import holds (`readDelegationImport`); a delegated import needs them. */
     readonly grants?: DelegationViewChanges
     /** Selective Prolly inclusion/range proof bundle (`chronolog-release-view/v1`). */
@@ -358,6 +363,7 @@ export async function activateForeignImport(
     readonly authorTimeMs?: number
   },
 ): Promise<StoredLogEntry> {
+  const signers = importSigners({ imports: new Map(params.held === null ? [] : [[params.alias, params.held]]) }, params, params.sourceGenesis)
   const fact = createAuthorityFact({
     logId: targetLogId,
     author: params.activator,
@@ -369,7 +375,7 @@ export async function activateForeignImport(
         sourceLogId: params.sourceLogId,
         viewName: params.viewName,
         ...(params.sourceGenesis !== undefined ? { sourceGenesis: params.sourceGenesis as unknown as SourceGenesis } : {}),
-        cut: params.cut,
+        cut: signers === undefined ? params.cut : briefCut(params.cut, signers),
         ...(params.grants !== undefined ? { grants: params.grants } : {}),
         ...(params.proofs !== undefined ? { proofs: params.proofs } : {}),
       },

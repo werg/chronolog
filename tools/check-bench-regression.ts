@@ -349,12 +349,15 @@ async function measureDelegationImport(size: number): Promise<{
   readonly changeHashes: number
   readonly changeMs: number
 }> {
-  const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
+  // One clock for the Home and the page: a page takes no list dated ahead of its own entry
+  let t = 1_000
+  const nowMs = (): number => t
+  const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore(), now: nowMs })
   const homeOwner = createLogIdentity()
   const domains = [{ domain: 'notes', isDefaultDomain: true, topics: ['notes'] }]
   const home = await createLog(host, { creator: homeOwner, creatorAccountId: 'acct:home', domains })
   const publish = (body: { entries: [string, Uint8Array][] } | { changes: { set: [string, Uint8Array][]; removed: string[] } }) =>
-    publishExportedView(host, home.logId, homeOwner, { domain: 'notes', viewName: 'delegation', keyMode: 'order-keyed' as const, ...body })
+    publishExportedView(host, home.logId, homeOwner, { domain: 'notes', viewName: 'delegation', keyMode: 'order-keyed' as const, ...body }, { nowMs })
   const roster: DelegationGrant[] = Array.from({ length: size }, (_, i) => ({ accountId: `acct:member-${i}`, role: i % 10 === 0 ? 'admin' : 'writer' }))
   await publish({ entries: delegationViewEntries(roster) })
 
@@ -365,7 +368,6 @@ async function measureDelegationImport(size: number): Promise<{
     authorityRules: STANDARD_AUTHORITY_RULES_REF, roles: STANDARD_ROLES_REF, grants: [{ subject: SIGNED_IN, role: 'writer', target: PAGE }], trustedIssuers: [], maxAttestationSkewMs: 300_000,
   }
   let regs = AuthorityRegisters.initial(genesis)
-  let t = 1_000
   const importAll = async (): Promise<{ readonly facts: number; readonly bytes: number; readonly ms: number; readonly entries: number }> => {
     const held = regs.imports.get('home')
     const reads = { entries: 0 }
