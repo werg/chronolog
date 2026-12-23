@@ -1,5 +1,5 @@
 import { pushAll } from './push-all.js'
-import { assertWasmCompilable, moduleRejection } from './wasm-compile-budget.js'
+import { assertWasmCompilable, isModuleRejection, moduleRejection } from './wasm-compile-budget.js'
 import { base64ToBytes, bytesToBase64, bytesToHex, CanonicalError, decodeUtf8, equalBytes, joinBytes, perfCount, setOwn, sha256Sync, utf8, compileAsyncFirst, compileWasm, compileWasmSync, instantiateWasm } from '@chronolog/canonical'
 import type { ExecutionProfileId, JetRegistry, UsageVector } from '@chronolog/kernel'
 import { canonicalJson, ProtocolError, type JsonValue } from '@chronolog/protocol'
@@ -3099,7 +3099,10 @@ async function runWasiProcV3(options: ExecuteWasiProcV3Options, builds: RunBuild
       throw error
     }
     const candidate = jetRes.value as { readonly output: JsonValue; readonly reads: WasiProcV3Reads }
-    if (jetRegistry!.shouldAudit(drvHash ?? intentId)) {
+    // What an engine refuses is a fact of the device. Only the canonical run says that a program is
+    // no program, so that answer is always checked, whatever the sample rate.
+    const refused = isRecord(candidate.output) && isModuleRejection(candidate.output.rejected)
+    if (refused || jetRegistry!.shouldAudit(drvHash ?? intentId)) {
       jetRegistry!.recordAudit()
       const oracle = await runCanonical()
       if (canonicalJson(candidate as unknown as JsonValue) !== canonicalJson(oracle as unknown as JsonValue)) {
