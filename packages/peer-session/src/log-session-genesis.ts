@@ -3,6 +3,7 @@ import { epochKeyCommitment } from '@chronolog/crypto'
 import { importedFactOf, type FactTarget, type SignedFact } from '@chronolog/kernel'
 import { AUTHORITY_DOMAIN, AuthorityRegisters, domainFinalityAt, genesisLogId, type AuthorityGenesis } from './datalog-authority.js'
 import { DEFAULT_DOMAIN_PRIVACY } from './domain-records.js'
+import { votedOn, votesRecord } from './entry-log.js'
 import { STANDARD_USES } from './program-registry.js'
 import { pseudonymHash } from './log-session-identity.js'
 import type { DomainLogGenesis, DomainPrivacy, DomainRecord, ForkBase } from './log-session-types.js'
@@ -196,8 +197,10 @@ export function logRecordsOf(genesis: Pick<DomainLogGenesis, 'authorityFinality'
   return [authorityRecordOf(genesis), ...genesis.domains]
 }
 
-/** The initial record of `domain` as the genesis states it (the authority domain's included). */
+/** The initial record of `domain` as the genesis states it (the authority domain's included), or as it follows from that for a domain of votes. */
 export function genesisRecordOf(genesis: Pick<DomainLogGenesis, 'authorityFinality' | 'domains'>, domain: string): DomainRecord | undefined {
+  const on = votedOn(domain)
+  if (on !== null) { const record = genesisRecordOf(genesis, on); return record && votesRecord(record) }
   return domain === AUTHORITY_DOMAIN ? authorityRecordOf(genesis) : genesis.domains.find(d => d.domain === domain)
 }
 

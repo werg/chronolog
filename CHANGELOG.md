@@ -8,6 +8,12 @@ upgrading **On-Log** pinned standard modules / deterministic-core versions.
 
 ### Outer shell
 
+- **A page log keeps and carries votes as signed entries** (docs/ENTRY_FORMAT.md §11). The votes on a domain lie in `votes/<domain>`, sealed for the same readers. `giveVote(domain, entry)` keeps one of this device's own and sends it, `votesOn(domain)` and `onVotes(listener)` give those that were checked and can be read. They come along with a boot's answer and with each pull, so nobody asks for them separately.
+  - `submitEntries` takes `{ entry, key }` in such a domain, `key` being the author's whole key. A service takes votes only of those whom a policy of the domain names or ever named.
+  - `pullAfter` gives votes after `votesAfter` and answers with `votes` and `nextVotes`; a boot answers with `votes` and `voteCursors`.
+  - Breaking for code that speaks with links itself: a comparison has a third set, `v`, and there is a message `votes`.
+  - What votes decide is not in this yet: anchor statements still do that.
+
 - **Breaking: one binding for many topics.** `bindTopic({ topic: 'account/*' })` binds every topic of that name, at any depth (`totals/*/*`), and the commands in `config.instanceCommands` make one with their first use. Before, a bound topic `account` with that setting stood for `account/<name>`, one level deep; `account` alone is now an ordinary topic. Bound anew, the topics made so far go over to the new program together, with their states; before, each kept the program it was made with. `topic` may also be a list of topics that one program reads and writes together. `session.bindings()` gives `topics` instead of `topic`, and `boundMs` as a list beside it. See [templates](docs/TEMPLATES.md#bind-many-topics-with-one-name).
 - **A write hardly costs more in a domain with many topics.** Each write used to copy the tables of all topics, compare all of them with a worker's copy, and list all of them in the saved state. Now copies share their tables, a program on a worker is sent only the topics that calls read lately and asks for others, and saving writes only what changed. A test counts the same work for one write, its sync, its state root and its save with 100 topics and with 10,000. Some things still go through the names of all topics: opening the page, and `readView()` through the browser's shared worker.
   - Breaking for code that takes a `LogSessionSnapshot`'s domains apart: `domainOf(topic)`, `topicPrograms` and `programOf(topic)` replace `topicToDomain` and `programs`, and `foldHeads.topics` replaces `lastOps`.
