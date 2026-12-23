@@ -19,7 +19,7 @@ import { takePictures, type PictureQuestion } from './picture.js'
 import type { FirstReads, LogBase } from './log-session-checkpoint-format.js'
 import { type FoldedEntry, type LogRows, logRowsAfter, NO_LOG_ROWS } from './log-rows.js'
 import { certificateProblem, isSequencePolicy, MAX_BATCH_FACTS, packCertificate, sequenceBatchDigest, sequenceMembers, sequencerMessage, signSequencerCertificate, unpackCertificate, type SequenceBatch, type SequenceCertificate, type SequenceChain, type SequencePolicy } from './settled-sequence.js'
-import { CONTENT_COPIES, type ContentPlace, DeclaredContent } from './declared-content.js'
+import { type ContentPlace, DeclaredContent } from './declared-content.js'
 import type { BatchVerdict } from './sequence-committee.js'
 import { claimsIn } from '@chronolog/derivations'
 import { AuthorityRoots, programsRoot } from './authority-roots.js'
@@ -8615,18 +8615,18 @@ export class LogSession {
     return [this.identity.id, [...segments.at(-1)?.signers ?? []].sort()]
   }
 
-  /** In how many places content of `domain` has to lie, or null where its policy reckons with voters or orderers who lie: then each holds the content itself. */
-  #copiesNeeded(domain: string): number | null {
+  /** Whether the policy of `domain` reckons with voters or orderers who lie: then each holds content itself. */
+  #liesReckoned(domain: string): boolean {
     const order = this.#sequencePolicy(domain)
-    return (order !== null ? order.kind === 'bft-qc' : (this.#settlement(domain)?.equivocators ?? 0) > 0) ? null : CONTENT_COPIES
+    return order !== null ? order.kind === 'bft-qc' : (this.#settlement(domain)?.equivocators ?? 0) > 0
   }
 
   /**
-   * Whether the content that an entry of `domain` declares is here whole, or, where nobody is reckoned to lie, in enough
+   * Whether the content that an entry of `domain` declares is here whole, or, where nobody is reckoned to lie, in one
    * of the log's places. No other is ordered, nor voted for: also no `bind` whose program is missing.
    */
   #contentHere(domain: string, entry: LogEntry): boolean {
-    return this.#declaredContent.holds(domain, entry.id, this.#copiesNeeded(domain), () => {
+    return this.#declaredContent.holds(domain, entry.id, !this.#liesReckoned(domain), () => {
       const label = domainLabel(this.#specOf(domain))!
       if (label === 'public') return declaredContent(entry, label)
       const row = this.#rowOf(domain, entry.id)

@@ -100,7 +100,7 @@ enough that it lies in one of the log's places, and only where none of them can 
 service is one: it takes no entry whose content it lacks and keeps that content as long as an entry declares it. Content that no
 place has, since its author reaches none, is loaded by one signer after the other from whoever has it, a minute apart, until one of
 them has given it to a place. Such a vote says that a place has the content, not that the signer has a copy: whoever wants it safe
-whatever becomes of the service keeps one on a device of their own. No verifier and no proof reads in how many places it lay.
+whatever becomes of the service keeps one on a device of their own. No verifier and no proof reads in which place it lay.
 
 **A vote speaks of nothing dated later than itself.** So no vote dated up to a cut says anything about what comes after
 it, and whoever starts at the cut needs none of them for what they list.

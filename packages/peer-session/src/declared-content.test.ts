@@ -217,19 +217,19 @@ describe('what this device looks for', () => {
     const asked: string[][] = [], came: string[] = []
     const content = new DeclaredContent({ cas: () => cas, fetch: roots => { asked.push([...roots]); return Promise.resolve() }, places: () => [], turn: () => 0, came: d => { came.push(d) } })
     onTestFinished(() => { content.close() })
-    expect(content.holds('d', 'nothing named', null, () => [])).toBe(true)
-    expect([content.holds('d', 'x', null, () => [root]), content.holds('d', 'y', null, () => ['ab'.repeat(32)])]).toEqual([false, false])
+    expect(content.holds('d', 'nothing named', false, () => [])).toBe(true)
+    expect([content.holds('d', 'x', false, () => [root]), content.holds('d', 'y', false, () => ['ab'.repeat(32)])]).toEqual([false, false])
     await vi.advanceTimersByTimeAsync(0)
     expect(asked).toEqual([[root], ['ab'.repeat(32)]])
     // The root without what it links is not enough
     await cas.put(utf8('root'), [leaf], 'public')
     await vi.advanceTimersByTimeAsync(500)
-    expect([content.holds('d', 'x', null, () => [root]), came]).toEqual([false, []])
+    expect([content.holds('d', 'x', false, () => [root]), came]).toEqual([false, []])
     await cas.put(utf8('leaf'), [], 'public')
     await vi.advanceTimersByTimeAsync(999)
     expect(came).toEqual([])
     await vi.advanceTimersByTimeAsync(1)
-    expect([content.holds('d', 'x', null, () => [root]), content.holds('d', 'y', null, () => [])]).toEqual([true, false])
+    expect([content.holds('d', 'x', false, () => [root]), content.holds('d', 'y', false, () => [])]).toEqual([true, false])
     expect(came).toEqual(['d'])
     // Somebody new may have it: at once
     const before = asked.length
@@ -249,9 +249,9 @@ describe('what this device looks for', () => {
   it('finds what lies here already without asking anybody', async () => {
     const cas = store(), hash = await cas.put(utf8('mine'), [], 'public'), fetch = vi.fn(() => Promise.resolve())
     const content = new DeclaredContent({ cas: () => cas, fetch, places: () => [], turn: () => 0, came: () => undefined })
-    expect(content.holds('d', 'x', null, () => [hash])).toBe(false)
+    expect(content.holds('d', 'x', false, () => [hash])).toBe(false)
     await content.looked()
-    expect(content.holds('d', 'x', null, () => [hash])).toBe(true)
+    expect(content.holds('d', 'x', false, () => [hash])).toBe(true)
     expect(fetch).not.toHaveBeenCalled()
   })
 
@@ -266,7 +266,7 @@ describe('what this device looks for', () => {
       onTestFinished(() => { content.close() })
       return { content, fetch }
     })
-    const holds = () => devices.map(d => d.content.holds('d', 'x', 1, () => [root]))
+    const holds = () => devices.map(d => d.content.holds('d', 'x', true, () => [root]))
     expect(holds()).toEqual([false, false, false])
     await vi.advanceTimersByTimeAsync(3_000)
     expect([devices.map(d => d.fetch.mock.calls.length), place.put.mock.calls.length]).toEqual([[0, 0, 0], 0])
@@ -274,12 +274,12 @@ describe('what this device looks for', () => {
     expect([devices.map(d => d.fetch.mock.calls.length), place.put.mock.calls, holds()]).toEqual([[1, 0, 0], [[[root]]], [true, true, true]])
     // The first is gone: the next one does it
     const other = await far.put(utf8('other'), [], 'public'), [, second, third] = devices
-    for (const d of [second!, third!]) d.content.holds('d', 'y', 1, () => [other])
+    for (const d of [second!, third!]) d.content.holds('d', 'y', true, () => [other])
     await vi.advanceTimersByTimeAsync(100_000)
     expect(devices.map(d => d.fetch.mock.calls.length > 0)).toEqual([true, true, false])
   })
 
-  it('goes by the places of the log where nobody is reckoned to lie, as many as it takes, and holds the content itself as soon as somebody may lie', async () => {
+  it('goes by the places of the log where nobody is reckoned to lie, and holds the content itself as soon as somebody may lie', async () => {
     vi.useFakeTimers()
     onTestFinished(() => { vi.useRealTimers() })
     const [x, y] = ['ab'.repeat(32), 'cd'.repeat(32)] as [string, string], asked: string[][] = []
@@ -287,36 +287,36 @@ describe('what this device looks for', () => {
     const first = place(new Set([x])), second = place(new Set()), places = [first], fetch = vi.fn(() => Promise.resolve()), came = vi.fn(), cas = store()
     const content = new DeclaredContent({ cas: () => cas, fetch, came, places: () => places, turn: () => 0 })
     onTestFinished(() => { content.close() })
-    const holds = (n: number | null) => [content.holds('d', 'x', n, () => [x]), content.holds('d', 'y', n, () => [y])]
-    expect(holds(1)).toEqual([false, false])
+    const holds = (elsewhere: boolean) => [content.holds('d', 'x', elsewhere, () => [x]), content.holds('d', 'y', elsewhere, () => [y])]
+    expect(holds(true)).toEqual([false, false])
     // About all in one question
     await vi.advanceTimersByTimeAsync(1)
-    expect([holds(1), asked, came.mock.calls.length]).toEqual([[true, false], [[x, y]], 1])
+    expect([holds(true), asked, came.mock.calls.length]).toEqual([[true, false], [[x, y]], 1])
     // One that gives an entry has what it names
     content.lieAt(first, 'd', ['y'])
     await vi.advanceTimersByTimeAsync(60_000)
-    expect([holds(1), came.mock.calls.length, asked.length, fetch.mock.calls.length]).toEqual([[true, true], 2, 1, 0])
-    // Two are needed: one of them doesn't make it twice
-    places.push(second)
+    expect([holds(true), came.mock.calls.length, asked.length, fetch.mock.calls.length]).toEqual([[true, true], 2, 1, 0])
+    // One that is away holds up nothing
+    places.push(place(null))
+    expect(holds(true)).toEqual([true, true])
+    // What is no place of the log any more doesn't count
+    places.splice(0, 2, second)
     second.has!.add(y)
-    expect(holds(2)).toEqual([false, false])
+    expect(holds(true)).toEqual([false, false])
     await vi.advanceTimersByTimeAsync(1)
-    expect(holds(2)).toEqual([false, true])
+    expect(holds(true)).toEqual([false, true])
     // It is given time to come there, then this device loads it itself
     expect(fetch).not.toHaveBeenCalled()
     await vi.advanceTimersByTimeAsync(4_000)
     expect(fetch.mock.calls).toEqual([[[x], expect.anything()]])
-    // What is no place of the log any more doesn't count
-    places.shift()
-    expect(holds(1)).toEqual([false, true])
     // Another policy: nobody's word is enough
-    expect(holds(null)).toEqual([false, false])
+    expect(holds(false)).toEqual([false, false])
     await vi.advanceTimersByTimeAsync(1)
     expect(fetch).toHaveBeenLastCalledWith([y], expect.anything())
     // With nobody to ask only what is here counts
     fetch.mockClear()
     second.has = null
-    expect(content.holds('d', 'z', 1, () => [x, y])).toBe(false)
+    expect(content.holds('d', 'z', true, () => [x, y])).toBe(false)
     await vi.advanceTimersByTimeAsync(1)
     expect(fetch.mock.calls).toEqual([[[x, y], expect.anything()]])
   })

@@ -5,8 +5,8 @@
  * this an entry that names a program nobody has would stop every fold of the domain for good.
  * What is missing is looked for until it comes.
  *
- * Where a domain's policy reckons with nobody lying (`copies`), it is enough that the content lies in so many of
- * the log's places: its service is the first. A vote then says that they have it, not that the voter does,
+ * Where a domain's policy reckons with nobody lying (`elsewhere`), it is enough that the content lies in one of
+ * the log's places: its service is the first. A vote then says that this place has it, not that the voter does,
  * and no device loads a program's whole image to vote for it. Content that no place has, because its author
  * can't reach one, is loaded by one signer after the other, from whoever has it, until one of them has given
  * it to a place.
@@ -23,9 +23,6 @@ const TURN_MS = 60_000
 /** Entries whose content is asked for at once. */
 const AT_ONCE = 8
 const NODES_AT_ONCE = 32
-
-/** In how many of the log's places content has to lie. */
-export const CONTENT_COPIES = 1
 
 /** A place that keeps content for the log. */
 export interface ContentPlace {
@@ -52,8 +49,8 @@ interface Wanted {
   readonly domain: string
   readonly id: string
   readonly roots: readonly string[]
-  /** How many places are enough; null: this device has to hold it itself. */
-  copies: number | null
+  /** Whether it is enough that a place has it. */
+  elsewhere: boolean
   /** How long places have been asked. */
   waited: number
   waitMs: number
@@ -80,18 +77,18 @@ export class DeclaredContent {
   constructor(host: DeclaredContentHost) { this.#host = host }
 
   /**
-   * Whether the content of this entry is here, as far as this device has looked, or with `copies` in so many
+   * Whether the content of this entry is here, as far as this device has looked, or with `elsewhere` in one
    * of the log's places. It starts to look for it if not.
    */
-  holds(domain: string, id: string, copies: number | null, roots: () => readonly string[]): boolean {
+  holds(domain: string, id: string, elsewhere: boolean, roots: () => readonly string[]): boolean {
     const name = nameOf({ domain, id })
-    if (this.#held.has(name) || this.#enough(name, copies)) return true
+    if (this.#held.has(name) || (elsewhere && this.#inPlace(name))) return true
     const known = this.#wanted.get(name)
-    if (known !== undefined) known.copies = copies
+    if (known !== undefined) known.elsewhere = elsewhere
     if (known !== undefined || this.#stop.signal.aborted) return false
     const named = roots()
     if (named.length === 0) { this.#held.add(name); return true }
-    const wanted: Wanted = { domain, id, roots: named, copies, waited: 0, waitMs: FIRST_WAIT_MS, timer: null, busy: true }
+    const wanted: Wanted = { domain, id, roots: named, elsewhere, waited: 0, waitMs: FIRST_WAIT_MS, timer: null, busy: true }
     this.#wanted.set(name, wanted)
     const look = this.#look(wanted).then(here => { if (!here) this.#ask(wanted) })
     this.#looks.add(look)
@@ -107,7 +104,7 @@ export class DeclaredContent {
     for (const id of ids) {
       const name = nameOf({ domain, id }), wanted = this.#wanted.get(name)
       names.add(name)
-      if (wanted === undefined || !this.#enough(name, wanted.copies)) continue
+      if (wanted === undefined || !wanted.elsewhere || !this.#inPlace(name)) continue
       if (wanted.timer !== null) clearTimeout(wanted.timer)
       this.#wanted.delete(name)
       came = true
@@ -116,12 +113,7 @@ export class DeclaredContent {
   }
 
   /** Only what is a place of the log now counts. */
-  #enough(name: string, copies: number | null): boolean {
-    if (copies === null) return false
-    let n = 0
-    for (const place of this.#host.places()) if (this.#at.get(place)?.has(name) === true) n += 1
-    return n >= copies
-  }
+  #inPlace(name: string): boolean { return this.#host.places().some(place => this.#at.get(place)?.has(name) === true) }
 
   /** Once the own store has been looked through for all that was asked about so far. */
   async looked(): Promise<void> { while (this.#looks.size > 0) await Promise.all(this.#looks) }
@@ -146,27 +138,27 @@ export class DeclaredContent {
     if (wanted.timer !== null) clearTimeout(wanted.timer)
     wanted.timer = null
     wanted.busy = true
-    if (wanted.copies === null) { this.#queue.push(wanted); this.#next(); return }
+    if (!wanted.elsewhere) { this.#queue.push(wanted); this.#next(); return }
     this.#asking.push(wanted)
     if (this.#asking.length === 1) setTimeout(() => { void this.#askPlaces() })
   }
 
   async #askPlaces(): Promise<void> {
     const all = this.#asking.splice(0).filter(w => this.#isWanted(w)), hashes = [...new Set(all.flatMap(w => w.roots))]
-    let answered = 0
+    let answered = false
     await Promise.all((all.length === 0 ? [] : this.#host.places()).map(async place => {
       const held = await place.held(hashes).catch(() => null)
       if (held === null || this.#stop.signal.aborted) return
-      answered += 1
+      answered = true
       const by = new Map<string, string[]>()
       for (const { domain, id, roots } of all) if (roots.every(r => held.has(r))) by.set(domain, [...by.get(domain) ?? [], id])
       for (const [domain, ids] of by) this.lieAt(place, domain, ids)
     }))
     if (this.#stop.signal.aborted) return
-    // Where too few answer only what is here counts, and where they go on having it not somebody has to give it to them
+    // Where none answers only what is here counts, and where they go on having it not somebody has to give it to them
     for (const wanted of all) {
       if (!this.#isWanted(wanted)) continue
-      if (answered < (wanted.copies ?? Infinity) || wanted.waited >= LOAD_AFTER_MS + this.#host.turn(wanted.domain, wanted.id) * TURN_MS) this.#queue.push(wanted)
+      if (!answered || !wanted.elsewhere || wanted.waited >= LOAD_AFTER_MS + this.#host.turn(wanted.domain, wanted.id) * TURN_MS) this.#queue.push(wanted)
       else this.#later(wanted)
     }
     this.#next()
@@ -191,7 +183,7 @@ export class DeclaredContent {
           this.#next()
           if (this.#stop.signal.aborted) return
           // Then the others need not load it
-          if (here && wanted.copies !== null) for (const place of this.#host.places()) void place.put(wanted.roots).catch(() => undefined)
+          if (here && wanted.elsewhere) for (const place of this.#host.places()) void place.put(wanted.roots).catch(() => undefined)
           if (!here && this.#isWanted(wanted)) this.#later(wanted)
         })
     }
