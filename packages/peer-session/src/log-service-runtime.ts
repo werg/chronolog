@@ -7,7 +7,7 @@ import { MAX_KEYS_ASKED, type WholeKey } from './log-keys.js'
 import { KEY_SCHEME, assertKnownOptions, bytesToHex, compareBytes, hexToBytes, optionKeys, perfCount, perfMax, sha256Sync, utf8, isPrincipalId, principalOf, type KeyHex, type PrincipalId, throwHostFault, sameStep, type StepName } from '@chronolog/canonical'
 import { LOG_PRESENCE_TOPIC, logSignalDomain } from './log-signals.js'
 import type { ReferenceResult } from '@chronolog/datalog'
-import { decodeAnyEntry, decodeEntry, encodeKernelCbor, flowRulePermitsRead, readEntry, writingOf, type FactLabel, type LogEntry, type NegentropyMessage } from '@chronolog/kernel'
+import { decodeAnyEntry, decodeEntry, flowRulePermitsRead, readEntry, writingOf, type FactLabel, type LogEntry, type NegentropyMessage } from '@chronolog/kernel'
 import { claimsIn } from '@chronolog/derivations'
 import { buildProllyTree, diffProllyTreeHashes, mutateProllyTree, proveProllyLookup, proveProllyRange, rangeProllyEntries, type ProllyKeyMode, type ProveProllyRangeQuery } from '@chronolog/prolly'
 import {

@@ -255,7 +255,6 @@ describe('hosted log service', () => {
     const call = vi.fn(async () => result)
     const handler = createLogServiceHandler({ call })
     const base = 'https://service.test/log'
-    const url = spoken(`${base}/getContent?${encodeCompactContentQuery('log', [hash])}`)
     // POST /getContent is refused with 405
     const postRefused = (await handler(new Request(spoken(`${base}/getContent`), { method: 'POST', headers: { 'content-type': LOG_WIRE_TYPE }, body: encodeLogValue(['log', [hash]]) as BodyInit })))!
     expect(postRefused.status).toBe(405)

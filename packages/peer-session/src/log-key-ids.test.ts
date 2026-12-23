@@ -1,6 +1,6 @@
 import { MemoryBytesStore } from '@chronolog/records'
 import { describe, expect, it } from 'vitest'
-import { bytesToHex, hexToBytes, principalOf, type KeyHex } from '@chronolog/canonical'
+import { principalOf, type KeyHex } from '@chronolog/canonical'
 import { LinkKeyIds, PeerFactProtocolError, encodePeerFactMessage, type PeerFactMessage } from './log-peer-facts.js'
 import { LogService, createLog, createLogIdentity } from './log-session.js'
 import { LOG_SIGNAL_MAX_CLOCK_OFFSET_MS, LogSignalAuthorUnknownError, decodeLogSignalFrame, signLogSignalFrame, type LogSignalFrameFields } from './log-signal-frame.js'

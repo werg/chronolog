@@ -10,7 +10,7 @@
 import { bytesToHex, equalBytes, hexToBytes, KEY_SCHEME, throwHostFault } from '@chronolog/canonical'
 import { decryptEpochPayload, encryptEpochPayload } from '@chronolog/crypto'
 import {
-  decodeAnyEntry, decodeKernelCbor, encodeEntry, encodeKernelCbor, encodeSentEntry, entryCopy, EntryError, entryFromPart, entryId, entryRoot, readContents, readEntry, sealChecks, sealEntries, sealHolds,
+  decodeAnyEntry, decodeKernelCbor, encodeEntry, encodeKernelCbor, encodeSentEntry, entryCopy, EntryError, entryFromPart, entryId, entryRoot, readContents, readEntry, sealChecks, sealEntries,
   signatureHolds, type Entry, type EntryHead, type EntryPart, type EntrySeal, type EntrySealing, type FactLabel, type LogEntry, type SentEntry, type SignatureCheck,
 } from '@chronolog/kernel'
 import type { AuthoredEntry } from './datalog-authority.js'
@@ -245,7 +245,7 @@ export interface EntryLogHost {
   /** The record of a domain that holds entries. */
   record(domain: string): DomainRecord
   /** The whole key behind an author's id, or null where this device doesn't know it (yet). */
-  keyOf(by: Uint8Array): Uint8Array | null
+  readonly keyOf: KeyOf
   /** A signature held with this whole key, which came beside what it signed. */
   learn(key: Uint8Array): void
   /** The signing seed for one of this device's own keys. */
@@ -321,7 +321,8 @@ export class EntryLogs {
   readonly #waiting = new Map<string, { readonly row: KeptEntry; readonly source: EntrySource }>()
   readonly #unsent = new Map<string, KeptEntry>()
   /** Held for others: this device lacks a key to read it, the group's or that of somebody who signed it. */
-  readonly #unread = new Map<string, { readonly domain: string; readonly missing: 'group' | string }>()
+  /** `missing`: `group`, or the id of the key. */
+  readonly #unread = new Map<string, { readonly domain: string; readonly missing: string }>()
   #sending: Promise<unknown> = Promise.resolve()
   readonly #listeners = new Set<(domain: string, entries: readonly LogEntry[]) => void>()
 

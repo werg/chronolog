@@ -1,7 +1,7 @@
 import { written } from '../../peer-session/src/entries.fixture.js'
 import { DomainFoldEngine, encodeKernelCbor, decodeKernelCbor, FoldInterruptedError, type AuthorityOracle, type BatchCommandBound, type BatchDomainProgram, type FoldedFact, type FoldRow, TopicTree, type TreeMerged, type TreeState, type EntryDraft, type LogEntry } from '@chronolog/kernel'
 import { bytesToHex, principalIdHexSync, sha256Sync } from '@chronolog/canonical'
-import { createLogIdentity, type AuthoredEntry } from '@chronolog/peer-session'
+import { createLogIdentity } from '@chronolog/peer-session'
 import { describe, expect, it } from 'vitest'
 
 // docs/PARALLEL_FOLDS.md "Batch programs": commands of a program over several topics run many at a

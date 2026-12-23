@@ -1,7 +1,5 @@
-import { bytesToHex, concatBytes, equalBytes, perfTimeAsync, principalIdHexSync, principalOf, sha256Sync, utf8, type KeyHex, type PrincipalId } from '@chronolog/canonical'
+import { bytesToHex, concatBytes, perfTimeAsync, principalIdHexSync, principalOf, sha256Sync, utf8, type KeyHex, type PrincipalId } from '@chronolog/canonical'
 import {
-  decryptEpochPayload,
-  encryptEpochPayload,
   epochKeyCommitment,
   generateMlKemKeyPair,
   hkdfSha256,
@@ -9,10 +7,8 @@ import {
   mldsa65PublicKeyFromSeedSync,
   mlkemOpenBase,
   mlkemSealBase,
-  signMLDSA65Sync,
 } from '@chronolog/crypto'
 import {
-  decodeKernelCbor,
   encodeKernelCbor,
 } from '@chronolog/kernel'
 

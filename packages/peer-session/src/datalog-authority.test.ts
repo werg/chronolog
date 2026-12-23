@@ -42,7 +42,6 @@ import {
   inviteIdOf,
   signInviteRedeem,
   signJoinAttestation,
-  type AuthoredEntry,
 } from './datalog-authority.js'
 import { genesisSigners } from './authority-signers.js'
 import { MAX_RECOVERY_REQUESTS, RECOVERY_REQUEST_TTL_MS, delegationViewChanges, delegationViewEntries, delegationViewRoot, groupAdmits, MAX_JOIN_REQUESTS_PER_ACCOUNT, MAX_PROPOSALS_PER_ACCOUNT, parseQuorum, proposalEndorsements, proposalIdOf, quorumApproverAccounts, signHostRequest } from './datalog-authority.js'

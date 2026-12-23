@@ -1166,7 +1166,7 @@ describe('Adversarial Chaos & Property-Fuzz Verification Suite', () => {
           const opRoll = rng()
           let fact: AuthoredEntry
           let expectStatus: 'accepted' | 'rejected' | 'fuel_exhausted'
-          let expectedUsageMin: Partial<UsageVector> = {}
+          let expectedUsageMin: Partial<UsageVector>
 
           if (opRoll < 0.30) {
             // Normal valid command

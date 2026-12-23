@@ -52,7 +52,7 @@ export const MAX_ENTRY_EXPECTATIONS = 64
 class WrongValue extends Error {}
 const must = (holds: boolean): void => { if (!holds) throw new WrongValue() }
 const isName = (value: unknown): value is string => typeof value === 'string' && value.length > 0
-const only = (part: EntryPart, count: number) => { must(part.length === count + 1); return part.slice(1) as unknown[] }
+const only = (part: EntryPart, count: number) => { must(part.length === count + 1); return part.slice(1) }
 
 function commandOf(part: EntryPart): EntryCommand {
   must(part.length === 4 || part.length === 5)
@@ -115,7 +115,7 @@ export function readEntry(entry: Pick<Entry, 'head' | 'seed' | 'parts'>, known?:
       else if (name === 'content') content = digestsOf(part, MAX_ENTRY_CONTENT).map(bytesToHex)
       else if (name === 'approved') {
         const [named] = only(part, 1), commands = approvalOf(entry.seed, parts)
-        must(Array.isArray(named) && commands.length > 0 && named.length === commands.length && commands.every((digest, i) => isDigest(named[i]) && equalBytes(digest, named[i] as Uint8Array)))
+        must(Array.isArray(named) && commands.length > 0 && named.length === commands.length && commands.every((digest, i) => isDigest(named[i]) && equalBytes(digest, named[i])))
         approved = true
       }
       else if (name === 'with') along = digestsOf(part, MAX_ENTRY_CONTENT)

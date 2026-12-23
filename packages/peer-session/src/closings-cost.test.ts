@@ -1,7 +1,7 @@
 import { give, given, written } from './entries.fixture.js'
 import { afterEach, expect, it } from 'vitest'
 import { bytesToHex, perfCounters, resetPerfCounters, sha256Sync, utf8 } from '@chronolog/canonical'
-import { type DomainProgram } from '@chronolog/kernel'
+import type { DomainProgram } from '@chronolog/kernel'
 import { MemoryBytesStore } from '@chronolog/records'
 import { settlementOf } from './log-anchors.js'
 import {

@@ -532,7 +532,7 @@ export function guestStanding(
 ): { readonly account: string | null; readonly displayName?: string; readonly joins?: { readonly caps: readonly string[] } } | undefined {
   // What its family may take over is its members' to write
   if (entry.family !== null || bytesToHex(entry.head.log) !== genesis.logId) return undefined
-  const authorHex = entry.by as PrincipalId
+  const authorHex = entry.by
   // A joined device writes as itself, never as a guest
   if (isJoined(regs, authorHex)) return undefined
   const account = guestCredential(genesis, authorHex, credentialOf(entry), timeMs)
@@ -3453,7 +3453,7 @@ function applyStatements(genesis: AuthorityGenesis, regs: AuthorityRegisters, cu
     return reject('AUTHORITY_MALFORMED', 'a recovery request or share stands alone in its entry')
   }
 
-  const author = entry.by as PrincipalId
+  const author = entry.by
   const me = deviceSubjectOf(author)
   const at = nowMs
   // The recovery keyring holds the page's keys for whoever rebuilds its secret: it signs nothing but `recover`

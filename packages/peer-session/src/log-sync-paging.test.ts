@@ -1,6 +1,6 @@
 import { written } from './entries.fixture.js'
 import { MemoryBytesStore } from '@chronolog/records'
-import { type DomainProgram } from '@chronolog/kernel'
+import type { DomainProgram } from '@chronolog/kernel'
 import { describe, expect, it } from 'vitest'
 import { encodeLogWire } from './log-wire.js'
 import { LOG_SERVICE_MAX_BODY_BYTES } from './log-service.js'

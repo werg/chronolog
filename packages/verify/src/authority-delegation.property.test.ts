@@ -29,7 +29,6 @@ import {
   type LogPrincipalIdentity,
   type PublishedExportView,
   type SourceGenesis,
-  type AuthoredEntry,
 } from '@chronolog/peer-session'
 
 const LOG = 'd'.repeat(64)

@@ -554,7 +554,7 @@ describe('LogApplicationSession.branch', () => {
     context.onTestFinished(() => client.close())
     const updates = [{ topic: 'counter', command: 'add', input: { delta: 1, tag: 't' } }], approved = { updates, approved: true }
     const branch = await client.branch({ domain: 'app' }), preview = await branch.openPreview!()
-    context.onTestFinished(async () => { await preview.close(); branch.close() })
+    context.onTestFinished(async () => { await preview.close(); await branch.close() })
     for (const ask of [() => client.submit(approved), () => branch.submit(approved), () => branch.simulate(approved), () => preview.submit(approved)]) {
       await expect(ask()).rejects.toMatchObject({ code: 'APPROVAL_NOT_FROM_A_CLIENT' })
     }

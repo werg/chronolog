@@ -3,7 +3,7 @@ import { decodeAnyEntry } from '@chronolog/kernel'
 import { written, held } from './entries.fixture.js'
 import { perfCounters } from '@chronolog/canonical'
 import { MemoryBytesStore } from '@chronolog/records'
-import { type DomainProgram } from '@chronolog/kernel'
+import type { DomainProgram } from '@chronolog/kernel'
 import { describe, expect, it } from 'vitest'
 import { LogService, LogSession, createLog, createLogIdentity } from './log-session.js'
 

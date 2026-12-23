@@ -1,4 +1,3 @@
-import { said } from './entries.fixture.js'
 import { MemoryBytesStore, ContentAddressedStore } from '@chronolog/records'
 import { QuickJsSandbox } from '@chronolog/materializer'
 import { describe, expect, it, vi } from 'vitest'

@@ -1,10 +1,8 @@
-import { written } from './entries.fixture.js'
 import { QuickJsSandbox, seedStandardModules } from '@chronolog/materializer'
 import { casRef, ContentAddressedStore, contentListNodes, encodeGitCommitPayload, MemoryBytesStore, sha1Hex } from '@chronolog/records'
 import { describe, expect, it } from 'vitest'
 import { stateRootOf } from './domain-tree.js'
 import { LogApplicationSession } from './log-application.js'
-import { signMLDSA65Sync } from '@chronolog/protocol/primitives'
 import { LogService, LogSession, createLog, createLogIdentity, generateEpochKey, groupEpoch } from './log-session.js'
 import { notaryPolicy } from './log-anchors.js'
 

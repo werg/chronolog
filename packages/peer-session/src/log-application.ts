@@ -5801,8 +5801,9 @@ export class LogApplicationSession {
             if (batch && !this.#closed && !this.#paused && this.session.online && !this.#needsBoot &&
               batch.domain !== AUTHORITY_DOMAIN &&
               Array.isArray(batch.entries) && batch.entries.length > 0 && batch.entries.length <= NOTICE_MAX_ENTRIES) {
+              const entries: readonly GivenEntry[] = batch.entries
               try {
-                await this.session.ingestPeerEntries(batch.domain, batch.entries.map(e => e.entry), { keys: batch.entries.flatMap(e => e.keys), ...(batch.results === undefined ? {} : { results: batch.results }) })
+                await this.session.ingestPeerEntries(batch.domain, entries.map(e => e.entry), { keys: entries.flatMap(e => e.keys), ...(batch.results === undefined ? {} : { results: batch.results }) })
               } catch { this.#moved() }
             }
             this.#heardChange(relayed.payload)
