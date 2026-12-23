@@ -9128,8 +9128,8 @@ export class LogSession {
     const { programs = this.#modulePrograms, tried = new Set<string>() } = options
     const outcomes: CommandOutcomeRecord[] = []
     // What another tab deleted since: the reducers' workers must not count on it (`casId`). Once for
-    // all rows: each read waits behind the store's writes
-    await programs?.options.cas.observeSweeps()
+    // all rows, and not for none: each read waits behind the store's writes
+    if (rows.length > 0) await programs?.options.cas.observeSweeps()
     for (let at = 0; at < rows.length;) {
       let next = at + 1
       while (next < rows.length && this.#sameBindings(domain, positionOf(rows[at]!), positionOf(rows[next]!))) next++
