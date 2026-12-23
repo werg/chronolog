@@ -51,6 +51,10 @@ Measured with the AnTT proof checker:
 
 One run each. Verdict and text were the same in every case, also for two damaged archives. Building the large module took 161 s and 870 MB.
 
+## In which engines it was run
+
+Node 22, Chromium 158, Firefox 159, WebKit 27.2 on Linux and workerd, each with the same modules and the same results: half a million nested calls, a crash 5,000 calls down, frames that run out and a run after that, and a small proof checker with terms nested 100 and 300 deep (23 to 230 ms and 370 to 510 ms, one run each on a busy machine). Not on a phone.
+
 ## Limits
 
 - Programs that are stopped and resumed (`wasi-proc-v3`) refuse a second memory: they save the first only. They have their own stack in memory (`WASM_CONTINUATIONS.md`).
