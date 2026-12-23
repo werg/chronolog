@@ -9,6 +9,10 @@ upgrading **On-Log** pinned standard modules / deterministic-core versions.
 ### Outer shell
 
 - **`@chronolog/peer-session/live-view`** has `createLiveView` alone: 5 kB (2 kB gzipped) in a page that needs nothing else of `./browser`, where a bundler kept 32 kB (13 kB gzipped) for it.
+- **Programs whose calls nest deeply can run (`compileDeepCalls`).** A build step for a finished WebAssembly module: past a counted depth its call frames lie in a second memory instead of on the engine's stack, so depth is bounded by memory and is the same on every device. Shallow calls run an unchanged copy. A program that fills that memory ends as `stack_exhausted`. See `docs/WASM_DEEP_CALLS.md`.
+- **A program can load something once and write itself out with it** (`guests/self-image`, a small Rust crate). The result is an ordinary module whose data are the program's memory after loading, so each instance goes on from there. Making it is an ordinary `wasi-cas-v1` derivation. See `docs/WASM_IMAGES.md`.
+- **A `wasi-cas-v1` program that writes a file in many pieces is faster.** Each piece copied the whole file.
+- **A program may have more than one memory** (`wasi-cas-v1`, `wasi-proc-v2`, pinned programs) if each further one has a fixed size. All of them count towards its memory limit. An engine that runs one memory only reports a host fault, never an outcome.
 
 ### On-log modules
 
@@ -78,10 +82,6 @@ upgrading **On-Log** pinned standard modules / deterministic-core versions.
 - **Known limit.** If this device discards content (another tab, or the content cache making room) that a program's run has just produced on it, and no one else has it yet, the state can name content that is missing. Running the program again brings it back.
 - **A session its service refuses asks less and less.** Without a signal stream, a session with a failed sync, a stopped fold, a missing key or dropped history behind it asked every 2 s for as long as the tab was open, hidden or not: 1,800 times an hour. It now tries five times 2 s apart, then backs off to once a minute, or once in five minutes in a hidden tab with nothing to send: 68 and 23 times in the first hour. A signal stream that does not open is tried every five minutes in a hidden tab, not every minute. A write, a notice, a key, new facts, the network or the tab coming back start it over.
 - **A service can say that a log is gone (`LOG_GONE`).** The session then asks no more until the page or its user does, and shows `status.hostGone`. A wait for finality (`finalized()`, `whenFinal()`) rejects with that error. `LOG_NOT_FOUND` still means a log the service lost, which a device can restore.
-- **Programs whose calls nest deeply can run (`compileDeepCalls`).** A build step for a finished WebAssembly module: past a counted depth its call frames lie in a second memory instead of on the engine's stack, so depth is bounded by memory and is the same on every device. Shallow calls run an unchanged copy. A program that fills that memory ends as `stack_exhausted`. See `docs/WASM_DEEP_CALLS.md`.
-- **A program can load something once and write itself out with it** (`guests/self-image`, a small Rust crate). The result is an ordinary module whose data are the program's memory after loading, so each instance goes on from there. Making it is an ordinary `wasi-cas-v1` derivation. See `docs/WASM_IMAGES.md`.
-- **A `wasi-cas-v1` program that writes a file in many pieces is faster.** Each piece copied the whole file.
-- **A program may have more than one memory** (`wasi-cas-v1`, `wasi-proc-v2`, pinned programs) if each further one has a fixed size. All of them count towards its memory limit. An engine that runs one memory only reports a host fault, never an outcome.
 
 ### On-log modules
 
