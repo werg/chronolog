@@ -32,14 +32,6 @@ const ALLOWED_VERIFY_KINDS = new Set<string>([
 const ALLOWED_VERDICTS = new Set<string>(['proved', 'passed-bounded', 'refuted', 'inconclusive'])
 const ALLOWED_OBLIGATION_STATUSES = new Set<string>(['proved', 'passed-bounded', 'failed', 'inconclusive'])
 
-export interface VerifyEngineDescriptor {
-  readonly format: 'chronolog-verify-engine/v1'
-  readonly tool: string
-  readonly version: string
-  readonly protocol: 'chronolog-verify/v1'
-  readonly files: Readonly<Record<string, string>>
-}
-
 export interface VerifyObligationResult {
   readonly name: string
   readonly status: VerifyObligationStatus
@@ -100,30 +92,6 @@ function isCasOrSaltedRef(value: unknown): value is string {
 
 export function isSaltedCommitmentRef(value: string): boolean {
   return SALTED_REF_RE.test(value)
-}
-
-export function encodeVerifyEngineDescriptor(desc: VerifyEngineDescriptor): Uint8Array {
-  if (
-    desc.format !== 'chronolog-verify-engine/v1' ||
-    typeof desc.tool !== 'string' || desc.tool.length === 0 || desc.tool.length > 128 ||
-    typeof desc.version !== 'string' || desc.version.length === 0 || desc.version.length > 64 ||
-    desc.protocol !== 'chronolog-verify/v1' ||
-    desc.files === null || typeof desc.files !== 'object' || Array.isArray(desc.files)
-  ) {
-    throw new Error('VERIFY_ENGINE_INVALID')
-  }
-  const files: Record<string, string> = {}
-  for (const [k, v] of Object.entries(desc.files).sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0)) {
-    if (k.length === 0 || k.length > 256 || !HEX32.test(v)) throw new Error('VERIFY_ENGINE_INVALID_FILE_HASH')
-    setOwn(files, k, v)
-  }
-  return utf8(canonicalJson({
-    format: desc.format,
-    tool: desc.tool,
-    version: desc.version,
-    protocol: desc.protocol,
-    files,
-  }))
 }
 
 export function assertValidVerifyResultNode(raw: unknown): VerifyResultNode {

@@ -19,7 +19,6 @@ export * from '@chronolog/kernel'
  * Read them in the realm that runs the session (its Worker).
  */
 export { perfCounters, resetPerfCounters } from '@chronolog/canonical'
-export { keyedMapEntries, keyedMapGet, keyedMapKeys, keyedMapPut, keyedMapDelete, keyedMapFrom, type KeyedMap } from '@chronolog/protocol'
 export {
   bytesToHex,
   hexToBytes,
@@ -41,10 +40,8 @@ export type {
   ParsedSemver,
   RuntimeCompatibilityResult,
   EventPayload,
-  FuelPolicy,
   JsonValue,
   RuntimeManifest,
-  TopicBinding,
   TopicUpdate,
 } from '@chronolog/protocol'
 export { STANDARD_MODULE_SOURCES, STANDARD_MODULE_IMPORTS } from '@chronolog/materializer/std-modules'
@@ -68,17 +65,7 @@ export type { MerkleDbDiff } from '@chronolog/records'
 export {
   splitSecret,
   combineShares,
-  deriveEpochMailboxKeyPair,
   verifyMLDSA65Sync,
-  KEY_TREE_SUITE_MLKEM,
-  buildTreeEpochUpdate,
-  openTreeEpoch,
-  writeKeyTreeToCas,
-  readKeyTreeFromCas,
-  type KeyTreeSuite,
-  type KeyTreeEpochPayload,
-  type KeyTreeDagRootNode,
-  type KeyTreeSubtreeNode,
   type ShamirShare,
 } from '@chronolog/crypto'
 

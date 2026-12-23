@@ -14,7 +14,7 @@ import {
 import baseVariant from '@jitl/quickjs-ng-wasmfile-release-sync'
 import { base64ToBytes, bytesToBase64, bytesToHex, decodeUtf8, getOwn, hexToBytes, perfCount, sha256Sync, utf8, compareBytes } from '@chronolog/canonical'
 import { hmacSha256Sync, verifyMLDSA65Sync } from '@chronolog/crypto'
-import { clearMLDSA65Memo, LOG_PROGRAM_CAPABILITY_NAMES } from '@chronolog/protocol'
+import { LOG_PROGRAM_CAPABILITY_NAMES } from '@chronolog/protocol'
 import {
   applicationEffectId,
   commandRequestKey,
@@ -96,8 +96,6 @@ const verifyMemo = new Map<string, boolean>()
  * reduce and every nested query costs one verification. The caller charges fuel
  * before asking, so fuel and results never depend on a hit. Keyed by the message's SHA-256.
  */
-/** Forget remembered signature results, P-256 and ML-DSA-65 (benches measuring first verifications; tests). */
-export function clearVerifyMemo(): void { verifyMemo.clear(); clearMLDSA65Memo() }
 
 function memoVerify(key: string, message: Uint8Array, verify: () => boolean): boolean {
   const full = `${key}:${bytesToHex(sha256Sync(message))}`
@@ -2359,7 +2357,7 @@ export class QuickJsSandbox {
                 throw new Error('PAGES_WRITE_BYTES_INVALID')
               }
               chargeBytes(bytes.byteLength)
-              metered.run(meterNodes, () => entry.file.writeRange(offset, bytes))
+              metered.run(meterNodes, () => entry.file.writeFrom(offset, bytes))
             })
             bindFn('pagesTruncate', (idH, sizeH) => {
               const entry = pageFile(idH)

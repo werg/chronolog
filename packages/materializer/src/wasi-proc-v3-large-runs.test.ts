@@ -1,6 +1,5 @@
 // A run that reads more drive paths than a read set holds names the drive instead, and is recorded
-// like any other: `grep -r` over a project of a thousand files is everyday use, and up to 0.3.5 it had
-// no outcome, which stopped the domain. Listings, output and writes past a limit have an outcome too.
+// like any other: `grep -r` over a project of a thousand files is everyday use. Listings, output and writes past a limit have an outcome too.
 import { expect, it } from 'vitest'
 import { utf8 } from '@chronolog/canonical'
 import { JSON_VALUE_LIMITS, type JsonValue } from '@chronolog/protocol'

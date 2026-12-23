@@ -307,7 +307,7 @@ To host Chronolog’s own monorepo (and Tendriller / templates / WASI tools) com
      `chronolog+peer://<logId>` (direct P2P Git fetch/push over the WebRTC mesh).
    * `git-remote-tendril` becomes a thin URL/workspace resolver over `git-remote-chronolog`.
 2. **Branch-scoped authority in `chronolog/source` (`AUTHORITY_MODEL.md`):**
-   * Replace the stale v2 `ctx.topic('$publications')` lookup in `packages/materializer/src/std/programs/source.mjs`
+   * Replace the `ctx.topic('$publications')` lookup in `packages/materializer/src/std/programs/source.mjs`
      with native `ctx.can('write', author, 'branch:' + branch)` and program capabilities
      (`source.push`, `source.force`, `source.promote`, `release.stage`, `release.publish`).
    * Enforce protected branch policies directly in the reducer: e.g., `refs/heads/main` requires
@@ -380,7 +380,7 @@ strict two-way partition boundary matching Chronolog’s existing private-domain
 | **Public authority domain** | Holds `import` cut, Prolly `entries`/`ranges` proofs, and `track` rule; blind hosts and all replicas verify identically | Holds **only** an opaque commitment (`alias`, `sourceLogId`, opaque `sourceGroupId`, `cutTimeMs`, `viewRoot`, `auth` / `rotationChain`) plus a governed `track` rule naming the opaque target private domain. No entry keys, values, or proofs appear publicly |
 | **Private domain verification** | N/A | A dedicated encrypted system topic (`chronolog.track.<group>`) inside the destination private domain stores the encrypted `entries`/`ranges` Prolly proofs and `migrationProgram` payloads, sealed under the destination’s key group. Members holding the destination key group verify every Prolly proof against the committed public `cut.viewRoot` inside the private domain’s fold; **blind hosts validate only the public cut’s quorum/observation authenticity and monotonicity** |
 | **Artifact (`chronolog-enc-blob/v1`) delivery** | Public CAS (`chronolog-blob/v1` / `chronolog-tree/v1`) | Two supported modes: (a) **shared org key group** (destination members also hold the org channel key group via isolated source key slot, reading the channel’s encrypted blobs directly), or (b) **bridged re-encryption** (a member holding both keys verifies plaintext blobs inside the Worker and re-encrypts them under the destination’s key group before publishing the private domain’s cut fact, matching `preparePrivateRelease()`) |
-| **Member revocation** | N/A | Removing a member from the org channel rotates the org key group (TreeKEM) and revokes access to future channel epochs; removing a member from a downstream private page rotates the page’s key group so the removed member cannot decrypt later relayed private cuts or re-encrypted artifacts |
+| **Member revocation** | N/A | Removing a member from the org channel rotates the org key group and revokes access to future channel epochs; removing a member from a downstream private page rotates the page’s key group so the removed member cannot decrypt later relayed private cuts or re-encrypted artifacts |
 | **Private source → public destination** | Allowed | **Refused by default (`TRACK_PRIVATE_TO_PUBLIC_FORBIDDEN`).** Allowed only when a `govern` holder explicitly sets `declassify: true` on the `track` rule and an authorized bridging member explicitly re-publishes the selected release’s artifacts as public CAS blobs (never exposing unexported entries of the private channel) |
 
 ---
@@ -825,7 +825,7 @@ environments):
     convergence on downstream public & private pages (including `auto-drv` local migration) →
     schema-checked emergency roll-forward yank.
   * Multi-hop org chain test: `Official (public) → Org (private encrypted) → Team Page (private)`,
-    verifying blind-host opacity and TreeKEM revocation behavior.
+    verifying blind-host opacity and revocation behavior.
   * Offline P2P propagation test: origin host goes offline after one peer syncs `channel/production`;
     remaining peers receive cut gossip + Prolly proofs + CAS subgraphs purely over WebRTC.
   * Cold-start checkpoint signature/reducer count budget (matching `log-checkpoint.test.ts`).

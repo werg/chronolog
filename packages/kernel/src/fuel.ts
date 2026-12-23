@@ -1,6 +1,3 @@
-import { bytesToHex, sha256Sync } from '@chronolog/canonical'
-import { encodeKernelCbor } from './cbor-helper.js'
-
 /**
  * Fixed deterministic resource counters tracked by the runtime (§6.5).
  * Native jets and pinned WASM modules charge the exact same logical units.
@@ -81,29 +78,6 @@ export const ZERO_USAGE: UsageVector = Object.freeze({
   bytesHashed: 0,
   sigVerifies: 0,
 })
-
-export function addUsage(a: UsageVector, b: UsageVector): UsageVector {
-  return {
-    wasmOps: a.wasmOps + b.wasmOps,
-    jsTicks: a.jsTicks + b.jsTicks,
-    sqlSteps: a.sqlSteps + b.sqlSteps,
-    pageReads: a.pageReads + b.pageReads,
-    pageWrites: a.pageWrites + b.pageWrites,
-    casBytes: a.casBytes + b.casBytes,
-    bytesHashed: a.bytesHashed + b.bytesHashed,
-    sigVerifies: a.sigVerifies + b.sigVerifies,
-  }
-}
-
-export function computeCostScheduleHash(schedule: CostSchedule): string {
-  validateCostSchedule(schedule)
-  return bytesToHex(sha256Sync(encodeKernelCbor(schedule)))
-}
-
-export function computeWasmWeightTableHash(schedule: CostSchedule): string {
-  validateCostSchedule(schedule)
-  return bytesToHex(sha256Sync(encodeKernelCbor(schedule.wasmOpcodeWeights)))
-}
 
 const VALIDATED_SCHEDULES = new WeakSet<CostSchedule>()
 

@@ -14,7 +14,7 @@ import type {
   RuleStmt,
 } from './parser.js'
 import { atomRelationKey, parseProgram } from './parser.js'
-import type { AnalyzedProgram, AnalyzeOptions, RelationInfo, ResolvedWindow, Stratum } from './stratify.js'
+import type { AnalyzedProgram, AnalyzeOptions, ResolvedWindow, Stratum } from './stratify.js'
 import { analyzeProgram, collectExprVars } from './stratify.js'
 import type { DatalogTuple, DatalogValue } from './values.js'
 import {
@@ -25,7 +25,6 @@ import {
   computeHashKeyHex,
   encodeTuple,
   encodeValue,
-  formatValue,
   getRecordField,
   tupleKeyHex,
   vBool,
@@ -82,19 +81,6 @@ export function createEmptyUsage(): DatalogUsageVector {
     bytesHashed: 0,
     sigVerifies: 0,
   }
-}
-
-export function computeDatalogFuel(usage: Readonly<DatalogUsageVector>, schedule: Readonly<DatalogCostSchedule>): number {
-  return (
-    usage.wasmOps * schedule.wasmOps +
-    usage.jsTicks * schedule.jsTicks +
-    usage.sqlSteps * schedule.sqlSteps +
-    usage.pageReads * schedule.pageReads +
-    usage.pageWrites * schedule.pageWrites +
-    usage.casBytes * schedule.casBytes +
-    usage.bytesHashed * schedule.bytesHashed +
-    usage.sigVerifies * schedule.sigVerifies
-  )
 }
 
 export class FuelExhaustedError extends Error {
@@ -2222,18 +2208,6 @@ export function evaluateProgram(
     checks,
     usedPredicateProgram,
   })
-}
-
-export function formatRelationInfo(info: RelationInfo): string {
-  const parts = [`${info.name}(${info.columns.join(', ')})`]
-  if (info.proofKey) parts.push(`proof_key(${info.proofKey.mode}: ${info.proofKey.columnIndices.join(',')})`)
-  if (info.ingress) parts.push('ingress')
-  if (info.enforcement === 'service') parts.push('enforcement(service)')
-  return parts.join(' ')
-}
-
-export function formatTuple(tuple: DatalogTuple): string {
-  return `(${tuple.map(formatValue).join(', ')})`
 }
 
 // Literal-level evaluation shared by every JS evaluator: the incremental engine reuses these

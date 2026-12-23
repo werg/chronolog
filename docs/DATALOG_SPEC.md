@@ -17,9 +17,6 @@ Two evaluators implement this specification:
 2. **SQL/DBSP + DRed Evaluator** (Phase 2): compiles arbitrary rule sets to fuel-metered SQLite-CAS
    with incremental Z-set maintenance and recursive deletion.
 
-A Rust authority jet was measured against the incremental path and deleted; it never beat it
-([performance](PERFORMANCE.md#authority-jet-measured-and-deleted)).
-
 **Normative Parity Law.** For every well-formed program $P$, input fact store $F$, imported/view
 cuts $(I, V)$, hook oracle $H$, clock time $\tau$, `CostSchedule` $W$, and fuel cap $B$:
 

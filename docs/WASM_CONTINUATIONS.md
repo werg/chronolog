@@ -24,7 +24,7 @@ corepack pnpm exec vitest run \
   packages/verify/src/native-program-inventory.property.test.ts \
   packages/verify/src/interrupt-work.test.ts \
   packages/verify/src/tla-specs.test.ts \
-  packages/verify/src/wasm-metering-compatibility.test.ts \
+  packages/verify/src/wasm-metering-vectors.test.ts \
   packages/verify/src/cross-module-continuation.test.ts
 
 node tools/prototypes/cross-module-continuation.mjs
@@ -128,7 +128,7 @@ The separate [native offline compiler](../tools/prototypes/compile-native-wasm-c
 prepares explicitly audited native kernel/user fixtures. It uses the same
 [bytecode meter](../packages/materializer/src/wasm-instrumentation.ts) through an internal
 admission policy. Production `instrumentWasmModule` keeps its previous admission, return shape
-and exact emitted bytecode. Independent [compatibility vectors](../packages/verify/src/wasm-metering-compatibility.test.ts)
+and exact emitted bytecode. Independent [vectors](../packages/verify/src/wasm-metering-vectors.test.ts)
 pin those bytes, successful fuel/depth/results and one-unit-short failures, including WASI and
 page imports. They also retain the production rejection classes under every allowed option set.
 

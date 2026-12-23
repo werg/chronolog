@@ -341,70 +341,9 @@ declare module 'chronolog/schema' {
   export default validate
 }
 
-declare module 'chronolog/groups' {
-  import type { BuiltReducer } from 'chronolog/reducer'
-  export const DEFAULT_GROUP: 'default'
-  export function isPublicGroupId(id: unknown): boolean
-  export function isPrivateGroupId(id: unknown): boolean
-  export function normalizePolicy(policy: unknown): Record<string, unknown>
-  export function normalizeDistribution(dist: unknown): 'flat' | 'tree'
-  export function emptyGroup(policy?: unknown, distribution?: unknown): Record<string, unknown>
-  export function groupView(group: unknown): Record<string, unknown>
-  export function rotateGroup(group: unknown, input: Record<string, unknown>, options: Record<string, unknown>): { ok: boolean; code?: string; detail?: unknown; group?: Record<string, unknown>; epoch?: number; suite?: string }
-  export function grantGroup(group: unknown, input: Record<string, unknown>, options: Record<string, unknown>): { ok: boolean; code?: string; detail?: unknown; group?: Record<string, unknown>; skipped?: unknown[] }
-  export function epochHolders(entry: unknown): readonly string[]
-  export function latestEpoch(group: unknown): number | null
-  export function memberEpochs(group: unknown, member: string): readonly number[]
-  export const keyGroups: BuiltReducer
-  export const privateGroups: BuiltReducer
-  export function normalizeMemberPolicy(policy: unknown): Record<string, unknown>
-  export const memberPolicy: BuiltReducer
-  export const groupRequests: BuiltReducer
-}
-
-declare module 'chronolog/keybox' {
-  export const HEX32: RegExp
-  export const HEX_PUBLIC_KEY: RegExp
-  export const CAS_REF: RegExp
-  export const SUITE_MLKEM: string
-  export const TREE_SUITE_MLKEM: string
-  export const FLAT_SUITES: readonly string[]
-  export const TREE_SUITES: readonly string[]
-  export const SUITE_RANK: Readonly<Record<string, number>>
-  export function isTreeSuite(suite: unknown): boolean
-  /** `fallback` when `suite` is absent, null when it is unknown. */
-  export function normalizeSuite<F = undefined>(suite: unknown, fallback?: F): string | F | null
-  export function suiteAtLeast(suite: string, minSuite?: string): boolean
-  export interface Lockbox {
-    readonly suite: string
-    readonly encapsulatedKey: string
-    readonly ciphertext: string
-  }
-  export function validateBox(box: unknown, minSuite?: string):
-    | { ok: true; suite: string; box: Lockbox; code?: undefined; detail?: undefined }
-    | { ok: false; code: string; detail?: undefined; suite?: undefined; box?: undefined }
-  export function recipientHoldsSuiteKey(recipient: unknown, suite: string | undefined): boolean
-  /** `detail` names a refused recipient. */
-  export function validateBoxesMap(
-    boxes: unknown,
-    options?: { readonly minSuite?: string; readonly recipient?: (publicKey: string) => unknown },
-  ):
-    | { ok: true; boxes: Record<string, Lockbox>; code?: undefined; detail?: undefined }
-    | { ok: false; code: string; detail?: string; boxes?: undefined }
-  /** The JSON value of hex-encoded printable ASCII, or null. */
-  export function parseHexJson(bytesHex: unknown): ReturnType<typeof JSON.parse>
-}
-
 declare module 'chronolog/publications' {
   import type { BuiltReducer } from 'chronolog/reducer'
   export const signedReleases: BuiltReducer
-}
-
-declare module 'chronolog/retention' {
-  import type { ReducerContext, ReducerOutcome, ReducerTx } from 'chronolog/reducer'
-  export function reduce(state: unknown, tx: ReducerTx, ctx: ReducerContext): ReducerOutcome
-  const retentionModule: { readonly reduce: typeof reduce }
-  export default retentionModule
 }
 
 declare module 'chronolog/rls' {
@@ -419,8 +358,6 @@ declare module 'chronolog/rls' {
   export function ensureAuditTable(db: SqliteDb): void
   export function enableAuditLog(db: SqliteDb, tables: string | readonly string[]): void
   export function queryAuditHistory(db: SqliteDb, options?: { readonly limit?: number; readonly table?: string; readonly [filter: string]: unknown }): unknown
-  export function sealRecipientsPolicy(column: string, allowedSubquerySql: string, options?: { readonly allowNull?: boolean }): string
-  export function groupBoxPolicy(column: string, groupIdColumn: string, groupsTopic?: string, options?: { readonly allowNull?: boolean }): string
 }
 
 declare module 'chronolog/sql' {
@@ -490,18 +427,6 @@ declare module 'chronolog/workflow' {
 declare module 'chronolog/source' {
   import type { BuiltReducer } from 'chronolog/reducer'
   export const sourceRepo: BuiltReducer
-}
-
-declare module 'chronolog/observations' {
-  import type { BuiltReducer } from 'chronolog/reducer'
-  const observationsModule: BuiltReducer
-  export default observationsModule
-}
-
-declare module 'chronolog/exports' {
-  import type { BuiltReducer } from 'chronolog/reducer'
-  const exportsModule: BuiltReducer
-  export default exportsModule
 }
 
 declare module 'chronolog/builders' {

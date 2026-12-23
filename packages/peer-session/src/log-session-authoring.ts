@@ -267,7 +267,7 @@ const pendingSignatures = new WeakMap<LogSessionAuthoringAccess, Map<string, Pen
 
 /**
  * Sign an authored fact together with the session's other writes of this turn (docs/
- * PQC_AT_SCALE.md, item 6). Nothing waits for more writes: the facts already queued when the
+ * PQC_AT_SCALE.md). Nothing waits for more writes: the facts already queued when the
  * current microtasks have run are signed then, with one signature over their Merkle root
  * (`signFactBatch`); a lone write gets a plain signature. A batch holds one label's facts, so no
  * reader of one label sees the shape of another's writes.

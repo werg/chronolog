@@ -100,7 +100,7 @@ describe('the author register is keyed by principal id', () => {
     const fold = engine()
     await fold.fold([{ fact: first, authority, authorityPosition: 0, timeMs: 0 }])
     const state = fold.exportState()
-    const legacy = { ...state, authorLastOps: [[authorHex, computeFactId(first), 1] as const] }
-    expect(() => engine().importState(legacy)).toThrow('FOLD_STATE_INVALID')
+    const byKey = { ...state, authorLastOps: [[authorHex, computeFactId(first), 1] as const] }
+    expect(() => engine().importState(byKey)).toThrow('FOLD_STATE_INVALID')
   })
 })

@@ -56,7 +56,7 @@ interface RtcWire {
   /**
    * The receiver's signal session, when the sender dials one: the frame is addressed to a device
    * key, and the relay hands it to every session (tab, process) of that device, which each run
-   * their own links. Absent when it dials no session in particular (any may take it).
+   * their own links. Absent when the sender names none: any session may take the message.
    */
   readonly peerSession?: string
   readonly seq: number

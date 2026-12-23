@@ -262,6 +262,7 @@ interface StoredMerkleCheckpoint {
   readonly linkRoot?: string
   /** The process's `/tmp` (`chronolog-proc-tmp/v2`), when it holds anything. */
   readonly tmpRoot?: string
+  /** A WASI process's host state: here, or as a blob where the checkpoint would grow too large. */
   readonly wasiState?: StoredWasiHostState
   readonly wasiStateRoot?: string
 }

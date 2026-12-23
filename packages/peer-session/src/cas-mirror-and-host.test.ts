@@ -17,7 +17,6 @@ import {
   createCasMirrorHandler,
 } from './mirror.js'
 import { QuickJsSandbox, evaluateDerivation } from '@chronolog/materializer'
-import { collectControlReferencedCasHashes } from './control-cas-refs.js'
 
 async function makeDevice() {
   const store = new MemoryBytesStore()
@@ -57,7 +56,7 @@ async function startMirrorServer(handler: (req: Request) => Promise<Response>) {
   }
 }
 
-describe('Reusable WinterCG CAS Mirror, Authenticated Provenance & control roots', () => {
+describe('Reusable WinterCG CAS Mirror, & Authenticated Provenance', () => {
   it('serves single nodes (304 + Range), CBOR subgraphs, chronolog-tree/v1 files, and verified attestations', async () => {
     const mirrorStore = createBytesStoreCasMirrorStore(new MemoryBytesStore())
     const handler = createCasMirrorHandler({
@@ -204,19 +203,5 @@ describe('Reusable WinterCG CAS Mirror, Authenticated Provenance & control roots
         expect(cas.hasSync(outPkg.hash, 'public')).toBe(false)
       } finally { sandbox.dispose() }
     } finally { await srv.close() }
-  })
-
-  it('walks only public execution and control references, including transitive links, and no bare casRoots hash', async () => {
-    const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
-    const leaf = await cas.put(utf8('leaf'), [], 'public')
-    const root = await cas.put(utf8('root'), [leaf], 'public')
-    const mounted = await cas.put(utf8('mount'), [], 'public')
-    const other = await cas.put(utf8('private'), [], 'private')
-    const kept = await collectControlReferencedCasHashes({
-      cas, executionState: { public: casRef(root), default: casRef(other) },
-      // A bare hash in a casRoots array (the removed `$mounts` form) is no reference
-      topics: { $publications: { casRoots: [mounted] }, other: casRef(other) },
-    })
-    expect(kept).toEqual(new Set<string>([leaf, root]))
   })
 })

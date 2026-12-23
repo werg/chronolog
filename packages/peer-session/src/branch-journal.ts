@@ -1,7 +1,7 @@
 import { SessionError } from './operation-error.js'
 import { decodeKernelCbor, encodeKernelCbor, type DomainFoldState } from '@chronolog/kernel'
 import { deleteBytesMany, readBytesMany, type BytesStore } from '@chronolog/records'
-import { commandOfUpdate, type LogBranchEntry, type PersistedBranchSummary } from './log-branch.js'
+import type { LogBranchEntry, PersistedBranchSummary } from './log-branch.js'
 
 const BRANCH_ID = /^[A-Za-z0-9._-]{1,64}$/u
 const branchPrefix = (logId: string): string => `lp/${logId}/branch/`
@@ -44,17 +44,6 @@ export class BranchJournal {
           return typeof entry?.factId !== 'string' || !Array.isArray(entry.submission?.updates) ||
             !entry.submission.updates.length || !Array.isArray(entry.outcomes)
         })) throw new SessionError('BRANCH_PERSIST_INVALID')
-    // Older branches used "write" when the command was omitted. Preserve
-    // the intent that actually folded, including on publication after reopen.
-    for (const entry of loaded as LogBranchEntry[]) {
-      const updates = entry.submission.updates
-      for (const [index, update] of updates.entries()) {
-        const command = entry.outcomes[index]?.command
-        if (command === 'write' && update.command === undefined && commandOfUpdate(update) === 'update') {
-          Object.assign(update, { command })
-        }
-      }
-    }
     this.#version = raw
     this.#updatedAt = meta.updatedAtMs
     return { entries: loaded, state: () => decodeKernelCbor(state) as DomainFoldState }

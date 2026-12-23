@@ -3,7 +3,7 @@
 Chronolog is a **local-first, programmable interpretation and deterministic execution runtime** for JavaScript, WebAssembly and edge runtimes. It turns any deterministic state transition function (a relational SQLite database with FTS5 and vector search, a pure WebAssembly kernel, a static web release) into a strongly eventually consistent, end-to-end encrypted, offline-capable replicated system.
 
 - **Freely programmable and self-bootstrapping:** the genesis operation defines the rules by which later operations reduce state, including the rules for changing the rules: `$reducers` (code), the authority domain (membership and authorization, including `seal` facts that freeze rules for good), `$keys` (key groups), `$publications` (static releases) and `$builders` (build trust).
-- **One Merkle-DAG content-addressed store (CAS):** code packages, directory trees, public and encrypted blobs, 4 KiB-paged SQLite databases, TreeKEM key trees, build derivations and attestations share one hash space with exact mark-and-sweep GC, one-round-trip subgraph pulls and untrusted HTTP mirrors.
+- **One Merkle-DAG content-addressed store (CAS):** code packages, directory trees, public and encrypted blobs, 4 KiB-paged SQLite databases, build derivations and attestations share one hash space with exact mark-and-sweep GC, one-round-trip subgraph pulls and untrusted HTTP mirrors.
 - **Deterministic execution across JS and WebAssembly:** reducers run in QuickJS-NG with scoped package resolution, per-package capability attenuation and one deterministic fuel budget, or as instrumented pure WebAssembly (`chronolog:wasm`, `runtime: 'wasm-pure'`).
 - **Challengeable derivations:** builds, page publications, state and control snapshots and notary checkpoints are one model: a pinned `chronolog-drv/v2` function over pinned (private: salted) inputs, vouched for by signed claims. Clients independently verify the computation and use their own output on a mismatch, and a quorum-confirmed `$builders` challenge sanctions the dishonest signer or the false challenger. See [Derivations, claims, challenges and sanctions](DERIVATIONS.md).
 
@@ -141,7 +141,6 @@ Kernel : (State, Operation) -> State
 | `chronolog-tree/v1` | Canonical directory tree | Sorted POSIX path to `cas:sha256-...` map for build inputs, `$publications` releases (`treeRoot`) and HTTP tree serving. |
 | `chronolog-blob/v1` | Public chunked blob | 64 KiB leaves, 64-way fanout; the same hash for single-chunk files and streamed assets. |
 | `chronolog-enc-blob/v1` | Encrypted chunked blob | Chunks encrypted under a key-group epoch key in `private` CAS, pulled lazily over P2P. |
-| `chronolog-keytree-dag/v1` | TreeKEM key tree | Structural-sharing ratchet tree for O(log N) group rotation, with subtree and leaf-directory nodes. |
 | `chronolog-drv/v2` | Derivation | Pure `CAS -> CAS` spec: pinned `fn`, `inputs[]` (private ones salted per key-group epoch), canonical `params`, memory and fuel `limits`, `verifiable`; `quickjs-inline`, `wasi-cas-v1`, `chronolog-replay-v1` or `external` profile. |
 | `chronolog-attestation/v1` | Signed claim | ML-DSA-65 claim binding `drvRef -> outputRef` (`kind`: `build`, `publication`, `state`, `control`, `checkpoint`) or an `audit` verdict on an output. |
 
@@ -225,11 +224,10 @@ A page log's `seal` authority fact freezes one action on one resource for good, 
 
 Every symmetric key a page log distributes belongs to a **key group**. Its public face is the authority register `groups` (`currentEpoch`, `minWriteEpoch`, and per epoch a `keyCommitment` and the epoch's pseudonym hashes; `datalog-authority.ts`). A `group_epoch` authority fact starts an epoch: its signer needs `courier` on `keys:<group>` (or `write` to heal a stale group), and the key reaches members as HPKE lockboxes (`storeLockboxes`, `fetchLockbox`). The service refuses a write under an epoch below `minWriteEpoch` (`EPOCH_ROTATION_REQUIRED`) and, once the epoch's readers have expired, `EPOCH_EXPIRED`; the writer rewraps it.
 
-- **Flat** groups publish one write-once HPKE lockbox per reader; **tree** groups reference a Key-Tagged TreeKEM DAG for O(log N) rotation (`packages/crypto/src/keytree.ts`, [sub-linear group rotation](SUBLINEAR_GROUP_ROTATION.md)).
+- Each epoch's key goes to each reader in a lockbox of its own, written once.
 - Revoking a reader marks every group it held stale (`staleGroups`). A writer's next `group_epoch` heals the group, and the new key reaches only the remaining members.
-- **Who is admitted reads the whole history.** Each new key carries the one before it (`chronolog-key-chain/v1`), so a new member of a private domain can open everything written there since the log began, also what was written long before it was asked in. Nothing withholds part of it. If a newcomer must not read the past, start a new log for what comes and admit them there.
+- **Who is admitted reads the whole history.** Whoever admits somebody seals them the keys of every epoch, so a new member of a private domain can open everything written there since the log began, also what was written long before it was asked in. Nothing withholds part of it. If a newcomer must not read the past, start a new log for what comes and admit them there.
 - **A removal does not work backwards, and not at once.** Who is removed keeps what it has read, and can read what others write until one of them starts the new key. Any writer's open device does that by itself. A device that was offline then can't write in the domain until it has fetched the new key.
-- **Private groups** (`chronolog/groups:privateGroups`) live in an encrypted application topic: their existence, membership and rotations stay sealed inside the encrypted partition. They key row-level `chronolog-group-box/v1` payloads for `chronolog/rls` with O(1) adds and forward-secret removals, and are flat only.
 - Content has two durability modes, `durability: 'peer-only' | 'mirrored'`, with an optional `attachmentId`. A platform installs its durable upload service through `content.store.attachRetention`; `mirrored` without one fails `CONTENT_MIRROR_UNAVAILABLE`.
 
 ### Cryptography
@@ -256,17 +254,15 @@ A page log's service is an ordinary participant that holds only the `public` lab
 
 ## Standard Modules
 
-Chronolog pins 22 ES modules into public CAS at genesis. They are defaults, not built-ins: once pinned, each is ordinary on-log code that a log may configure, replace or upgrade by binding a new program, unless a `bind` seal freezes the topic.
+Chronolog pins 20 ES modules into public CAS at genesis. They are defaults, not built-ins: once pinned, each is ordinary on-log code that a log may configure, replace or upgrade by binding a new program, unless a `bind` seal freezes the topic.
 
 | Category | Module | Purpose |
 | --- | --- | --- |
-| **Control plane** | `chronolog/groups` | `keyGroups` (`$keys`: flat or TreeKEM envelope groups, per-group policy, recovery vault, `needsRotation`) and `privateGroups` (sealed private groups). |
-| | `chronolog/keybox` | Shared lockbox rules: suites, suite ranking, `minSuite` checks and box validation. |
-| | `chronolog/reducer` | `defineReducer`: declarative reducers with schema validation, capability and scope checks, hooks and `describe()`. |
+| **Control plane** | `chronolog/reducer` | `defineReducer`: declarative reducers with schema validation, capability and scope checks, hooks and `describe()`. |
 | | `chronolog/publications` | `signedReleases`: static releases referencing public CAS and a `chronolog-tree/v1` `treeRoot`. |
 | | `chronolog/builders` | `attestedBuilders`: builder, auditor and verifier keys, challenges resolved by a verifier quorum, sanctions and faults. |
 | **Relational SQL** | `chronolog/sql` | SQLite-CAS topic reducer with migrations, pre/postconditions, write RLS and user-owned DDL. |
-| | `chronolog/rls` | `applyRls`, `stampRowOp`, `enableAuditLog`, `getOwnedTables`, `recordTableOwners`, `sealRecipientsPolicy`, `groupBoxPolicy`. |
+| | `chronolog/rls` | `applyRls`, `stampRowOp`, `enableAuditLog`, `getOwnedTables`, `recordTableOwners`. |
 | | `chronolog/sqlite-helpers` | `defineSqlReducer`, `withDb`, `rowsToObjects` for custom SQLite reducers. |
 | **Patterns** | `chronolog/quotas` | Deterministic per-author token buckets driven by `tx.authorTimestampMs`. |
 | | `chronolog/schema` | JSON schema validation (`validate`) and versioned `migrateState`. |
@@ -333,7 +329,7 @@ Chronolog requires **Node.js >= 22.15** and has **no native C/C++ build dependen
 | Package | Responsibility |
 | --- | --- |
 | [`@chronolog/canonical`](../packages/canonical/README.md) | Canonical CBOR, domain-separated hashing, bytes and schema helpers. |
-| [`@chronolog/crypto`](../packages/crypto/README.md) | ML-DSA-65 and P-256 verification, HMAC, RFC 9180 HPKE with mandatory ML-KEM-768, Key-Tagged TreeKEM, the epoch AEAD suite, mailbox keys, Shamir sharing. |
+| [`@chronolog/crypto`](../packages/crypto/README.md) | ML-DSA-65 and P-256 verification, HMAC, RFC 9180 HPKE with mandatory ML-KEM-768, the epoch AEAD suite, Shamir sharing. |
 | [`@chronolog/protocol`](../packages/protocol/README.md) | Genesis and signed facts, canonical input/plan/revision formats, decision evidence and epoch handoffs. |
 | [`@chronolog/records`](../packages/records/README.md) | `BytesStore` implementations, the Merkle-DAG `ContentAddressedStore` and its codecs, framed peer channels. |
 | [`@chronolog/authority`](../packages/authority/README.md) | Signed records, application input schemas, admission evidence, host attestations, and portable `/interpretation` contracts. |
@@ -370,7 +366,6 @@ pnpm package:pack        # @chronolog/pack
 
 - [Chronolog CRDT Contract](CRDT_CONTRACT.md): formal invariants for ordering, partitioned state roots, the public/encrypted partition, reducers, SQLite-CAS, key groups, admission, seals, builders, signals and snapshot verification.
 - [Chronolog Datalog Formal Specification](DATALOG_SPEC.md): normative semantics, canonical encoding, prolly-tree proof keys and multi-evaluator parity law for `@chronolog/datalog`.
-- [Sub-Linear Group Key Rotation](SUBLINEAR_GROUP_ROTATION.md): Key-Tagged TreeKEM over structural-sharing CAS DAGs.
 - [Unified CAS, Packages, Derivations & Registry](PACKAGES_AND_DERIVATIONS.md): CAS formats, fuel and WASM instrumentation, mirrors, `$builders`, `@chronolog/pack` and the registry log.
 - [Derivations, claims, challenges and sanctions](DERIVATIONS.md): one derivation model, salted private inputs, independent computation verification, quorum-resolved challenges and sanctions.
 - [Lifecycle of a write](authored-operation-set.md): authoring, the returned operation, ordering, reactive views and checkpoints on a page log.

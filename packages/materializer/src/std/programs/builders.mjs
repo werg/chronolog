@@ -6,7 +6,7 @@ import { verifyMLDSA65, canonicalJson, sha256 } from 'chronolog:crypto';
  * - Policy: `builders`, `auditors`, `verifiers`, `threshold`, `requireAudit`,
  *   `requireVerifiable: { publications }`, `quorum` (>= 2),
  *   `sanctions: { onRefuted, onFalseChallenge }` (`'distrust' | 'revoke-role'`),
- *   `maxOpenChallenges` (per challenger). Administrators change it (`configure`, the default action, alias `setPolicy`; `addBuilder` /
+ *   `maxOpenChallenges` (per challenger). Administrators change it (`configure`, the default action; `addBuilder` /
  *   `removeBuilder` with `publicKey`).
  * - Claims (`chronolog-attestation/v1`) bind a derivation to its output. A writer who re-derived
  *   a claim and got another output posts `challenge`. Eligible verifiers (builders, auditors,
@@ -397,7 +397,7 @@ export const attestedBuilders = {
         : cur.builders.filter(k => k !== input.publicKey);
       return { ok: true, state: { ...cur, builders }, events: [{ topic: '$builders.updated', payload: { threshold: cur.threshold, quorum: cur.quorum } }] };
     }
-    if (action !== 'configure' && action !== 'setPolicy') return { ok: false, code: 'unknown_builders_action' };
+    if (action !== 'configure') return { ok: false, code: 'unknown_builders_action' };
     const next = configure(cur, input);
     if (next === null) return { ok: false, code: 'invalid_builders_input' };
     return { ok: true, state: next, events: [{ topic: '$builders.updated', payload: { threshold: next.threshold, quorum: next.quorum } }] };

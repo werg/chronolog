@@ -18,5 +18,3 @@ export function registerExitCleanup(cleanup: () => void): () => void {
     if (cleanups.delete(entry) && cleanups.size === 0) process.removeListener('exit', runCleanups)
   }
 }
-/** Registered cleanup count, for leak diagnostics in tests. */
-export function exitCleanupCount(): number { return cleanups.size }

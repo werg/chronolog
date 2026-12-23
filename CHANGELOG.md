@@ -14,6 +14,13 @@ upgrading **On-Log** pinned standard modules / deterministic-core versions.
   - *A host with its own router or cache* must keep the `protocol` parameter as part of the address.
   - *Stores* carry the number too, so a tab that is still open on another build never writes into this one's. `LOG_STORE_LAYOUT_UNSUPPORTED` is gone, this check covers it.
 
+- **Forms of earlier versions, and what only they needed, are gone.** Breaking.
+  - *Standard programs:* `chronolog/groups`, `chronolog/keybox`, `chronolog/observations`, `chronolog/exports` and `chronolog/retention`, and `sealRecipientsPolicy` and `groupBoxPolicy` of `chronolog/rls`. A log's key groups are part of its authority, as before; observations of a page don't need the program.
+  - *A standard program carries a release number* in its first line, covered by its hash. `standardProgramStanding` says whether a bound program is older or newer than this build's. It replaces `STANDARD_MODULE_SUPERSEDED` and `supersededStandardModule`, a list of all earlier hashes.
+  - *`@chronolog/crypto`:* the TreeKEM codec (`keytree.ts`), the chain from one epoch key back to the last, and the recipient and mailbox keys derived from an epoch key. A new reader is sealed every epoch's key.
+  - *`@chronolog/protocol`:* `$reducers` configs, and control content roots. *`@chronolog/records`:* `writeRange` (`writeFrom` does it), `computePackageHash`, `encodeVerifyEngineDescriptor`. *Drive:* the query `list` (`readdir` does it).
+  - *The IndexedDB store* has one schema and refuses a database in another when it opens it.
+
 - **Opening a log is a signed request like any other.** Breaking. `boot` takes `reader: signHostRequest({ action: 'boot', … })` in place of `authProof`. `createBootAuthProof` and `verifyBootAuthProof` are gone, and the refusals `BOOT_AUTH_PROOF_*` are `REQUEST_*` like everywhere else.
 
 - **Notices to subscribers are gone.** Breaking. A device could subscribe to a key group with tags derived from its key, and the service queued what matched. Every writer signed a second header for that, and members voted on senders whose tags lied. Nothing used it: a listening session hears of each new entry by the change notice, and a page that wakes people up does so by its own program.

@@ -396,8 +396,7 @@ Two registries live in the authority domain as `registry_entry` facts: `name -> 
   the interpreter name is checked. This client runs only the QuickJS build it embeds
   (`QUICKJS_INTERPRETER_REF`, the ref of `DEFAULT_RUNTIME_MANIFEST.js`, profile
   `reducer-sandbox/v1`). A binding pinned to any other ref has its writes and reads refused as
-  `vm:module_rejected`, on every replica of this build. This replaces the deleted v2
-  `interpretation-program.ts` and `interpretation-host.ts`.
+  `vm:module_rejected`, on every replica of this build.
 - **Proof-verifier registry.** Pinned proof verifiers by profile. The pinned sequence verifier
   (`SEQUENCE_VERIFIER_CAS_REF`) is the first entry, and the Lean/nanoda checker is another.
   Observations, page-proof certificates, finality verifiers (zk validity, fraud proofs) and the

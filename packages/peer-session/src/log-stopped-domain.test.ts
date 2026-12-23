@@ -1,6 +1,7 @@
-// A domain that an earlier version could not fold goes on once a device runs this one. Up to 0.3.5 a
-// program that printed bytes that are no text, crashed, or was too large once metered had no outcome,
-// nor had a file tree run as a program: its write stopped the topic and the finality of the domain, on every device.
+// While a device's engine fails on a program, the write that asked for the run stops its domain there:
+// nothing after it is folded or final. Once the engine works, the domain goes on. Programs that print
+// bytes that are no text, crash, or are too large once metered have an outcome, and so has a file tree
+// run as a program.
 import { MemoryBytesStore, ContentAddressedStore, casRef, putBlobDag, putPackageDag, putTreeDag } from '@chronolog/records'
 import type * as WasiProcV3 from '../../materializer/src/wasi-proc-v3.js'
 import { QuickJsSandbox, WASI_PROC_V3_DESCRIPTOR_FORMAT, WASI_PROC_V3_PROFILE, putWasiProcV3Descriptor } from '@chronolog/materializer'
@@ -8,12 +9,12 @@ import { expect, it, onTestFinished, vi } from 'vitest'
 import { notaryPolicy } from './log-anchors.js'
 import { admitPrincipal, createLog, createLogIdentity, LogService, LogSession } from './log-session.js'
 
-/** While set, a run of any program but the first ends as in 0.3.5: it throws. */
-const old = vi.hoisted(() => ({ program: null as string | null }))
+/** While set, the engine works for this program alone. */
+const engine = vi.hoisted(() => ({ only: null as string | null }))
 vi.mock('../../materializer/src/wasi-proc-v3.js', async original => {
   const module = await original<typeof WasiProcV3>()
   return { ...module, executeWasiProcV3: async (options: Parameters<typeof module.executeWasiProcV3>[0]) => {
-    if (old.program !== null && options.descriptor.program !== old.program) throw new Error('Bytes are not valid UTF-8')
+    if (engine.only !== null && options.descriptor.program !== engine.only) throw new Error('engine fault')
     return module.executeWasiProcV3(options)
   } }
 })
@@ -50,7 +51,7 @@ export default {
   query(state) { return state ?? null; }
 };`
 
-it('folds the writes an earlier version stopped at, once a device runs this one: later writes are accepted and final, retained, reopened and on a new device', async () => {
+it('folds the writes a failing engine stopped at, once it works: later writes are accepted and final, retained, reopened and on a new device', async () => {
   let ms = Date.now()
   const now = () => ms
   const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore(), now, autoAnchor: false })
@@ -100,22 +101,22 @@ it('folds the writes an earlier version stopped at, once a device runs this one:
     for (const session of sessions) await session.syncWithHost()
   }
 
-  old.program = refs[0]!
-  onTestFinished(() => { old.program = null })
+  engine.only = refs[0]!
+  onTestFinished(() => { engine.only = null })
   await write(writer, 'runs', 'good')
   await settle(writer, other)
   const before = writer.finality('d').finalCount
   for (const key of ['binary', 'crash', 'large', 'tree']) await write(writer, 'runs', key)
   await write(other, 'other', 'later')
   await settle(writer, other)
-  // The log as 0.3.5 leaves it: nothing after the first of them is folded or final
+  // Nothing after the first of them is folded or final
   for (const session of [writer, other]) {
     expect(await session.query('d', 'runs', null)).toEqual({ good: 0 })
     expect(session.interruptedFolds.get('d')?.reason).toBe('host-fault')
     expect(session.finality('d').finalCount).toBe(before)
   }
 
-  old.program = null
+  engine.only = null
   const folded = { good: 0, binary: 'bytes', crash: 'wasi:trapped', large: 'wasi:module_rejected', tree: 'wasi:module_rejected' }
   const reopened = await device(owner, kept)
   await other.syncWithHost()
