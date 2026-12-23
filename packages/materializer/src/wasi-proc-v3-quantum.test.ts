@@ -12,6 +12,7 @@ import { MissingDependencyError } from './sandbox-errors.js'
 import { digestStr, driveFileList } from './wasi-proc-v3-vfs.js'
 import { HOST_CALL_FUEL, hostBytesFuel } from './wasm-sandbox.js'
 import { clearWarmContinuationInstances, putWasmContinuationProgram } from './wasi-proc-v3-quantum.js'
+import { wat } from './wasi-proc-v3-test-fixture.js'
 import {
   clearCompiledWasiProcV3Modules, clearPureWasiProcV3Memo, executeWasiProcV3, putWasiProcV3Descriptor, validateWasiProcV3Reads,
   WASI_PROC_V3_DESCRIPTOR_FORMAT, WASI_PROC_V3_EXCEPTIONS_V1, WASI_PROC_V3_PROFILE,
@@ -913,6 +914,44 @@ it('applies a link with the step that made it, and the next step reads the files
     .toMatchObject({ status: 'exited', stdout: '{"value":{"files":2}}\nprint(2)' })
 })
 
+it('gives a process that sets no budget more than 20 steps, and one with a budget of its own no more than that', async context => {
+  const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() }), identity = createLogIdentity()
+  const genesis = await createLog(host, { finality: notaryPolicy(host.identity.publicKeyHex, { slackMs: SLACK_MS, intervalMs: 0 }),
+    creator: identity, creatorAccountId: 'worker', domains: [{ domain: 'os', isDefaultDomain: true, topics: ['procs'] }] })
+  const app = await LogApplicationSession.open({ genesis, identity, host, store: new MemoryBytesStore(), syncIntervalMs: 0, derive: { policy: { mode: 'execute' }, attest: false } })
+  context.onTestFinished(() => app.close())
+  await app.sync()
+  const loop = wat(`(module (import "wasi_snapshot_preview1" "proc_exit" (func $exit (param i32))) (memory (export "memory") 1)
+    (func (export "_start") (local $i i32) (loop $l (br_if $l (i32.lt_u (local.tee $i (i32.add (local.get $i) (i32.const 1))) (i32.const 160000)))) (call $exit (i32.const 7))))`)
+  const program = await putWasmContinuationProgram(app.cas, await compileWasmContinuation(loop, { maxMemoryBytes: 1 << 20, stackMemoryBytes: 65536, allowWasi: true, polls: 'io+fuel' }), 'public')
+  const descriptor = await putWasiProcV3Descriptor(app.cas, { format: WASI_PROC_V3_DESCRIPTOR_FORMAT, profile: WASI_PROC_V3_PROFILE, maxMemoryBytes: 1 << 20, maxFuel: 10_000_000_000, program })
+  const std = await seedStandardModules(app.cas)
+  await app.session.bindTopic({ domain: 'os', topic: 'procs', module: std['chronolog/proc-tree']!, imports: std, config: { derive: { descriptors: [descriptor] } } })
+  await app.sync()
+  /** Steps the process until it ends or takes no step any more: what it is then. */
+  const life = async (pid: string, args: Record<string, JsonValue>) => {
+    const send = async (command: string, rest: Record<string, JsonValue>) => {
+      await app.submit({ updates: [{ topic: 'procs', input: { command, arguments: { pid, ...rest } } }] })
+      await app.sync()
+      return app.query<{ status: string; step: number; exitCode: number | null; fuelUsed: string }>('procs', { query: 'get', arguments: { pid } })
+    }
+    let proc = await send('spawn', { spec: { format: 'chronolog-proc-spec/v1', program: { descriptor, entry: '_start' } }, ...args })
+    for (let step = 0; proc.status !== 'exited' && proc.step > step;) {
+      step = proc.step
+      proc = await send('step', {})
+    }
+    return proc
+  }
+  const plain = await life('plain', {})
+  expect(plain).toMatchObject({ status: 'exited', exitCode: 7 })
+  expect(plain.step).toBeGreaterThan(20)
+  // A step may be as large as the caller says, and the process costs the same
+  expect(await life('large', { halt: { quantumFuel: 5_000_000 } })).toMatchObject({ status: 'exited', exitCode: 7, step: 1, fuelUsed: plain.fuelUsed })
+  const bounded = await life('bounded', { capabilities: { fuelBudget: 120_000 } })
+  expect(bounded.exitCode).not.toBe(7)
+  expect(Number(bounded.fuelUsed)).toBeLessThanOrEqual(120_000)
+}, 120_000)
+
 it('runs a C++ program that throws and catches where it waits, in one quantum or many, and as a one-shot run', async () => {
   const cxx = readFileSync(new URL('./fixtures/cxx-exceptions/main.wasm', import.meta.url))
   const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
@@ -962,12 +1001,6 @@ it('runs a C++ program that throws and catches where it waits, in one quantum or
 })
 
 it('a quantum that spawns a large /pkg child stops to compile it asynchronously, then runs; output, fuel and reads match the sync-only path', async () => {
-  const wat = (text: string): Uint8Array => {
-    const module = binaryen.parseText(text)
-    const bytes = module.emitBinary()
-    module.dispose()
-    return bytes
-  }
   // The child prints its message; 70 KB of data make it a large module
   const message = 'hello-from-a-large-quantum-child'
   const child = wat(`(module

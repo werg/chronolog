@@ -20,8 +20,9 @@ import { componentProgram } from 'chronolog/reducer';
  *   nothing; a `deliver` naming `inputAfter` (that fact, or null for none) lands only right after
  *   it (`proc:input_moved` otherwise), for input whose meaning depends on the prompt it was typed
  *   at. A resize, a step, or any other process's write moves nothing it names.
- * - A non-HTTP delivery, signal or resize may name `expectedProcess` (the addressed PID's
- *   stateRoot and incarnation). Check it after permissions, before forwarding or stepping.
+ * - A step, non-HTTP delivery, signal or resize may name `expectedProcess` (the addressed PID's
+ *   stateRoot and incarnation). Check it after permissions, before forwarding or stepping. A step's
+ *   `fence` must hold as well.
  * - Catchable interrupts & hard kills via `signal` (`SIGINT`, `SIGTERM`, `SIGUSR1`, `SIGHUP`, `SIGKILL`); the
  *   interrupt keys' signals (`SIGINT`, `SIGQUIT`) follow the `deliver` rule as well, like typed input.
  * - Permissioned continuation stepping (`step`) with continuation fencing and 4 KiB Merkle-paged
@@ -189,11 +190,13 @@ function resolveDescriptor(ctx, requested) {
   return typeof list[0] === 'string' ? list[0] : null;
 }
 
+// A process in quanta may use 20,000 of the default ones. Who steps one without being asked bounds
+// how often it does (docs/WASI_PROCESSES.md): each step is a fact with a checkpoint.
 function parseHalt(raw) {
   const h = raw && typeof raw === 'object' && !Array.isArray(raw) ? raw : {};
   const mode = h.mode === 'runToCompletion' ? 'runToCompletion' : 'quantum';
   const fuelPolicy = h.fuelPolicy === 'per-transition' ? 'per-transition' : 'lifetime';
-  const maxFuel = Number.isSafeInteger(h.maxFuel) && h.maxFuel > 0 ? h.maxFuel : 1_000_000;
+  const maxFuel = Number.isSafeInteger(h.maxFuel) && h.maxFuel > 0 ? h.maxFuel : mode === 'quantum' ? 1_000_000_000 : 1_000_000;
   const quantumFuel = mode === 'runToCompletion'
     ? maxFuel
     : (Number.isSafeInteger(h.quantumFuel) && h.quantumFuel > 0 ? Math.min(h.quantumFuel, maxFuel) : Math.min(50_000, maxFuel));
@@ -1223,6 +1226,8 @@ export const procTreeComponent = {
       if (existing.status === 'exited' || existing.status === 'killed') {
         return { ok: false, code: 'proc:terminated' };
       }
+      const refused = checkExpectedProcess(existing, input.expectedProcess);
+      if (refused) return refused;
       let proc = { ...existing, consumedSteps: { ...existing.consumedSteps } };
       if (proc.httpRequest) return { ok: false, code: 'proc:http_pending' };
       if (input.deadlineMs !== undefined) {

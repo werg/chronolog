@@ -22,6 +22,9 @@ upgrading **On-Log** pinned standard modules / deterministic-core versions.
 
 ### On-log modules
 
+- **`chronolog/proc-tree`: a process in quanta whose spawn sets no `halt.maxFuel` has 1,000,000,000 fuel** instead of 1,000,000, which ended it after 20 steps of the default size. Pages that step processes automatically should [set a limit of their own](docs/WASI_PROCESSES.md#stopping-a-runaway-program).
+- **`chronolog/proc-tree`: `step` checks `expectedProcess`** as `deliver`, `signal` and `resize` do (`proc:state_moved`), beside its `fence`.
+
 ## [0.3.6] - 2026-12-23
 
 ### Outer shell

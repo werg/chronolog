@@ -423,7 +423,8 @@ const input = {
 ```
 
 The optional `expectedProcess` argument also applies to message deliveries,
-signals and resizes. Both fields must match the addressed process before
+signals, resizes and steps, a step's `fence` as well where it names one. Of two
+devices that send the same step, one is accepted. Both fields must match the addressed process before
 forwarding input, changing its inbox or executing a step. Malformed values
 give `proc:invalid_process_expectation`. A changed version gives
 `proc:state_moved`. Show the current prompt and let the user decide again.
@@ -841,6 +842,12 @@ Every runaway program must be stoppable, so no page waits on a run it cannot sto
   well below its `maxFuel` (`halt.quantumFuel`, for instance 500 M fuel with `fuelPolicy:
   'per-transition'`). Resuming slice after slice gives the same output, fuel and memory as one
   long step. The stop is a fuel count, never a clock, so every replica stops at the same point.
+- **Budgets a spawn does not set.** Without `halt.maxFuel` a process in quanta has 1,000,000,000 fuel
+  for its life, 50,000 of it in each step unless `halt.quantumFuel` says otherwise; with
+  `mode: 'runToCompletion'` it has 1,000,000. An endless loop can therefore take 20,000 steps, each a
+  fact with a checkpoint in the log's history. Whoever steps processes automatically sets a limit of
+  their own: how many steps in a row without output or a wait. `capabilities.fuelBudget` sets a firm
+  ceiling for a process.
 - **Signals land at the next boundary.** A boundary is where a step resumes the program and where
   it stops. A queued signal (a proc-tree `signal`, or Ctrl-C at the terminal) takes effect at the
   next one: a program that exports `raise` runs its handler there (CPython raises
