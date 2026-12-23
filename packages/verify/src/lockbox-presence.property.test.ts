@@ -9,7 +9,7 @@
  *   - only devices that deliver keys learn presence, and only the recipient or a key courier lists.
  */
 import { beforeAll, describe, expect, it } from 'vitest'
-import fc from 'fast-check'
+import * as fc from 'fast-check'
 import { epochKeyCommitment } from '@chronolog/crypto'
 import {
   LogService,

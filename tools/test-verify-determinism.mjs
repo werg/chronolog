@@ -470,6 +470,7 @@ function runNodeOnce() {
 
 async function runChromium() {
   const req = createRequire(join(root, 'packages/materializer/package.json'))
+  /** @type {any} */
   let playwright = null
   try {
     playwright = await import('@playwright/test')

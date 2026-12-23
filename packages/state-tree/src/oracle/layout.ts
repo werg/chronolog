@@ -2,7 +2,7 @@
  * What a node of the state tree is, in bytes (docs/STATE_TREE.md §8). Every use of the hash has a key of its own, so a
  * node of one use never passes for one of another. Other implementations build the same roots: `vectors/tree-v1.json`.
  */
-import { blake3 } from '@noble/hashes/blake3'
+import { blake3 } from '@noble/hashes/blake3.js'
 import { type Digest, digestBytes, digestOf, hashBytes, hashPair } from './blake3.js'
 
 const encoder = new TextEncoder()

@@ -1,4 +1,4 @@
-import { blake3 } from '@noble/hashes/blake3'
+import { blake3 } from '@noble/hashes/blake3.js'
 import { afterEach, describe, expect, it } from 'vitest'
 import { changes, keyOf, type NewPart, type PartsTree, type StateParts, stateParts, Tree, treeNodes, WitnessError } from './index.js'
 

@@ -1,5 +1,5 @@
 import { beforeAll, describe, expect, it } from 'vitest'
-import fc from 'fast-check'
+import * as fc from 'fast-check'
 import { MemoryBytesStore } from '@chronolog/records'
 import {
   LogService,

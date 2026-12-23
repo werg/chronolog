@@ -1,4 +1,4 @@
-import fc from 'fast-check'
+import * as fc from 'fast-check'
 import { describe, expect, it } from 'vitest'
 import { concatBytes, decodeUtf8, encodeCanonicalCbor, utf8, type CborMapKey, type CborValue } from '@chronolog/canonical'
 import type { JsonValue } from '@chronolog/protocol'

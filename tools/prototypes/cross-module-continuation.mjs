@@ -116,6 +116,7 @@ function initialiseStack(instance) {
 }
 
 function run(n, schedule, { omitHostState = false } = {}) {
+  /** @type {any} */
   let saved = null
   let step = 0
   const checkpointHashes = []

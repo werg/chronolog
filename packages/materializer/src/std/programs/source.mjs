@@ -339,6 +339,7 @@ function isAncestor(db, ancestor, descendant) {
 function defaultBranch(db, ctx) { return setting(db, 'defaultBranch') || configuredDefaultBranch(ctx); }
 
 function resolve(db, ctx, name, peel) {
+  /** @type {string | null} */
   let sha = null;
   if (name === undefined || name === null || name === '' || name === 'HEAD') sha = refSha(db, 'refs/heads/' + defaultBranch(db, ctx));
   else if (typeof name === 'string' && name.length <= 256) {

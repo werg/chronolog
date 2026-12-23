@@ -54,7 +54,9 @@ upgrading **On-Log** pinned standard modules / deterministic-core versions.
   - *`@chronolog/derivations`:* `CheckpointLadder` and `computeCleanForkDerivationHash`. *`@chronolog/kernel`:* the record `chronolog-drv/v1` (`DerivationRecordV2` is `DerivationRecord` now) and the types `InvocationIntent`, `AttenuatedCapability` and `EvidenceRecord`. A fork's genesis no longer carries `bootstrapDerivationHash`; `origin.base` says what it started from.
   - *`@chronolog/protocol`:* `signDomain`, `verifyDomain`, `signingDomainBytes` and `DOMAINS`; what is signed carries its own prefix. *`@chronolog/canonical`:* the hash domains nothing hashes under.
 
-- **One profile for WASI programs.** Breaking. `wasi-proc-v2` and the standard program `chronolog/proc` are gone; `wasi-proc-v3` and `chronolog/proc-tree` do what they did. A log that uses either is made anew. A program needs no new build unless it imports `chronolog_pages`.
+- **One profile for WASI programs.** Breaking. `wasi-proc-v2` and the standard program `chronolog/proc` are gone; `wasi-proc-v3` and `chronolog/proc-tree` do what they did. A log that uses either is made anew. A program needs no new build unless it imports `chronolog_pages`. A program built with `compileDeepCalls` runs as a derivation or as a pinned program, since a process has one memory.
+
+- **`verifyReducerInvariants`, `verifyReducerEquivalence` and `verifyUpgradeCompatibility` return promises.** Breaking for tests that call them: await them, or a property that fails goes unnoticed.
 
   | Until now | Now |
   | --- | --- |

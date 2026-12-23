@@ -1,5 +1,5 @@
 import { ml_dsa65 } from '@noble/post-quantum/ml-dsa.js'
-import { shake256 } from '@noble/hashes/sha3'
+import { shake256 } from '@noble/hashes/sha3.js'
 import { describe, expect, it } from 'vitest'
 import { mldsa65ForgetKeys, mldsa65KeyExpansions, mldsa65PublicKey, mldsa65Sign, mldsa65Verify, mldsa65VerifyMu } from './mldsa65.js'
 import { SIGNING_CONTEXT, clearMLDSA65Memo, destroySigningPrivateKey, importSigningPrivateKey, signMLDSA65Sync, verifyMLDSA65Sync } from './primitives.js'

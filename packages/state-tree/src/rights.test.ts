@@ -1,4 +1,4 @@
-import fc from 'fast-check'
+import * as fc from 'fast-check'
 import { evaluateProgram, STANDARD_AUTHORITY_RULES } from '@chronolog/datalog'
 import { authorityInputFacts, can, derivedFromResult, type AuthorityState } from '@chronolog/authority/evaluator'
 import { ANYONE, NEVER, PAGE, SIGNED_IN, STANDARD_AUTHORITY_RULES_REF, STANDARD_ROLES, type SubjectKind, subjectKind } from '@chronolog/authority/model'
@@ -97,9 +97,9 @@ function shownBy(state: AuthorityState): { readonly read: ShownRow; readonly ask
 }
 
 describe('a right shown by paths', () => {
-  it('is the kernel\'s own answer for every kind of subject, over grants, groups, expiry, cuts, removals and bans', () => {
+  it('is the kernel\'s own answer for every kind of subject, over grants, groups, expiry, cuts, removals and bans', async () => {
     const count: Record<string, [yes: number, no: number, gone: number]> = {}
-    fc.assert(fc.property(page, p => {
+    await fc.assert(fc.asyncProperty(page, async p => {
       const state = stateOf(p)
       const { read } = shownBy(state)
       for (const subject of SUBJECTS) {

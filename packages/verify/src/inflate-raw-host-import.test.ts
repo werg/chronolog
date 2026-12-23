@@ -15,7 +15,7 @@
 import { createHash } from 'node:crypto'
 import { constants as zlibConstants, deflateRawSync, inflateRawSync } from 'node:zlib'
 import binaryen from 'binaryen'
-import fc from 'fast-check'
+import * as fc from 'fast-check'
 import { describe, expect, it } from 'vitest'
 import { ZERO_USAGE } from '@chronolog/kernel'
 import {

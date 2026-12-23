@@ -2,8 +2,8 @@
  * The same tree built the slowest and plainest way, straight from the text of docs/STATE_TREE.md, with a library's BLAKE3
  * and no code of this package. The tests and the vectors compare the two.
  */
-import { blake3 } from '@noble/hashes/blake3'
-import fc from 'fast-check'
+import { blake3 } from '@noble/hashes/blake3.js'
+import * as fc from 'fast-check'
 import { encodeValue } from '../value.js'
 
 const text = new TextEncoder()

@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import fc from 'fast-check'
+import * as fc from 'fast-check'
 import { utf8 } from '@chronolog/canonical'
 import { canonicalJson, type JsonValue } from '@chronolog/protocol'
 import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
@@ -198,8 +198,8 @@ describe('Verification Islands 1 & 2 — vm-json-bridge & sqlite-cas/RLS', () =>
         "DROP TRIGGER _rls_docs_ins",
       )
       const noiseArb = fc.string({ maxLength: 12 }).filter(s => !s.includes("'"))
-      fc.assert(
-        fc.property(adversarialFragments, noiseArb, (attack, suffix) => {
+      await fc.assert(
+        fc.asyncProperty(adversarialFragments, noiseArb, async (attack, suffix) => {
           const expr = attack.includes(';') || attack.includes('--') || attack.includes('/*') || attack.includes('\u0000')
             ? `${attack} ${suffix}`
             : attack
