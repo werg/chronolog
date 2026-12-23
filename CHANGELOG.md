@@ -30,6 +30,8 @@ upgrading **On-Log** pinned standard modules / deterministic-core versions.
 
 - **A page loads the standard programs it runs.** Breaking. Their texts (417 KB) were part of every page. Each is now a module of its own, loaded on demand. `seedStandardModules(cas, names)` puts the named programs with all they import into the content store and returns the import map for them, so a binding names, and uploads, only what its program reaches. `standardModulesIn(source)` finds the names in a program's text. `STANDARD_MODULE_SOURCES`, `STANDARD_MODULE_BUILTINS` and `EFFECTS_PROGRAM_SOURCE` are gone: `standardProgramSource(name)` loads one text, `STANDARD_PROGRAMS` holds refs, releases, imports and builtins.
 
+- **Reading a log's rules needs no session.** `@chronolog/peer-session/rules` has what a checker or a service asks of a log's rules: its runtime manifest, who may read a domain and which programs it uses, and a batch's digest. It carries no session, no sandbox and no program text.
+
 - **Entries of several domains are written together.** `submitTogether(logId, { entries, content? })` takes up to one request's worth of entries, each with its key boxes. Each is checked after the ones before it, and all are stored or none. A refusal names the entry and why (`{ ok: false, index, refusal }`). `openLog` takes a log's first entries and content the same way: `{ genesis, entries?, content? }` instead of `facts` and `lockboxes` (breaking).
 
 - **A withdrawn write reads as refused.** `factStatus` says `refused` once the withdrawal is final, `refusalOf` gives the code `withdrawn`, and `finalCommands` and `finalCommand` no longer list it (the mark `withdrawn` is gone). A hidden one stays listed, with `hidden: true` and no `input`.
