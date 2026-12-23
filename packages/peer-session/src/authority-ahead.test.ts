@@ -211,13 +211,13 @@ describe('an authority checkpoint newer than a domain\'s', () => {
     } finally { later.mockRestore(); slow.go() }
   }, 60_000)
 
-  /** The app's state with all but one of the writes missing, as a device of an older version published it. */
-  const wrongState = async (p: Awaited<ReturnType<typeof pair>>) => {
+  /** The app's state with `n` writes counted, as a device of an older version published it: all but one missing, unless said otherwise. */
+  const wrongState = async (p: Awaited<ReturnType<typeof pair>>, n = 1) => {
     const { judged: _, ...right } = (await p.app.session.exportCheckpoint('app'))!.header
-    const topics = right.state.topics.map(([topic, binding, value]) => [topic, binding, topic === 'counter' ? { ...(value as object), n: 1 } : value])
+    const topics = right.state.topics.map(([topic, binding, value]) => [topic, binding, topic === 'counter' ? { ...(value as object), n } : value])
     const header = { ...right, state: { ...right.state, topics } } as unknown as typeof right
     await p.publish(p.app, { ...(await p.app.session.exportCheckpoint('app'))!, header, stateRoot: checkpointStateRoot(header) })
-    expect(await p.count(await p.open())).toBe(1)
+    expect(await p.count(await p.open())).toBe(n)
     return p.cutOf('app')
   }
 
@@ -316,6 +316,32 @@ describe('an authority checkpoint newer than a domain\'s', () => {
     const total = p.writes + (late ? 1 : 0) + 1
     const whole = await p.open(undefined, { trust: 'none' })
     expect([await p.count(again), await p.count(owner), await p.count(whole), again.session.pendingCount]).toEqual([total, total, total, 0])
+  }, 60_000)
+
+  it.each((['wrong', 'right'] as const).flatMap(base => (['open', 'closed'] as const).flatMap(app => (['in time', 'too late'] as const).flatMap(back =>
+    (['before', 'after'] as const).map(published => ({ base, app, back, published }))))))('keeps what a device wrote offline on a $base old checkpoint: $app meanwhile, back $back, the new one published $published its return', async ({ base, app, back, published }) => {
+    const p = await pair('none', false), store = new MemoryBytesStore()
+    await wrongState(p, base === 'wrong' ? 1 : p.writes)
+    let device = await p.open(p.admin, { publishEvery: 0 }, store)
+    expect(device.session.unjudgedBase('app')).toBe(true)
+    device.setOnline(false)
+    for (let i = 0; i < 3; i++) { p.clock.t += 5; await device.write('counter', 'inc', { offline: i }) }
+    if (app === 'closed') await device.close()
+    await p.app.write('counter', 'inc', { other: true })
+    if (back === 'too late') { await p.settle(p.app); await p.settle(p.app) }
+    const publish = async () => { expect(await p.app.publishCheckpoint('app')).toHaveLength(1) }
+    if (published === 'before') await publish()
+    if (app === 'closed') device = await p.open(p.admin, { publishEvery: 0 }, store)
+    else device.setOnline(true)
+    await device.sync()
+    if (published === 'after') await publish()
+    // A write that came too late is written again after a fold, in its own time
+    await vi.waitFor(async () => { p.clock.t += 61_000; await p.settle(p.app, device); expect(device.session.hasOwnUndecided('app')).toBe(false) }, { timeout: 20_000, interval: 20 })
+    await device.close()
+    device = await p.open(p.admin, { publishEvery: 0 }, store)
+    for (let i = 0; i < 2; i++) { p.clock.t += 61_000; await p.settle(p.app, device) }
+    const whole = await p.open(undefined, { trust: 'none' })
+    expect([await p.count(whole), await p.count(device), device.session.pendingCount]).toEqual([p.writes + 4, p.writes + 4, 0])
   }, 60_000)
 
   it('an owner\'s new device that replays the whole log (`trust: \'none\'`) replaces a wrong checkpoint, though its cut is no later', async () => {
