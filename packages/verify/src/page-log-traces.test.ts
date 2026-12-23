@@ -4,7 +4,7 @@
  * folded topic state), not written by hand, and each run is checked against its specification with
  * `runTlaTraceValidation`. Each trace has a negative control the validator must refuse.
  *
- * - KeyGroupsAndRewrap (historyPolicy "direct": lockboxes, no key chain): admit, removal with
+ * - KeyGroupsAndRewrap (lockboxes): admit, removal with
  *   rotation, and an offline write rewrapped and applied once.
  * - SnapshotTrust: a signed checkpoint adopted only from an owner, a tampered one refused and
  *   replaced by replay, and a checkpoint signed only from a replayed fold.
@@ -99,14 +99,11 @@ describe('live page-log traces against the TLA+ specifications', () => {
       const envelopes = (await cluster.factsOf('b')).find(d => d.domain === 'team')?.envelopes ?? []
       const notes = (pa.session.getEngine('team').getTopicState('notes') ?? []) as string[]
       return {
-        historyPolicy: 'direct',
         activeMembers: { $tlaSet: active.map(m => names.get(m.publicKeyHex)!).sort() },
         removedAtEpoch: Object.fromEntries(members.map(m => [names.get(m.publicKeyHex)!, removedAt(m)])),
         joinedAtEpoch: Object.fromEntries(members.map(m => [names.get(m.publicKeyHex)!, firstHeld(m) ?? 0])),
         currentEpoch: current,
         epochHolders: { $tlaFn: [0, 1, 2, 3].map(e => [e, { $tlaSet: members.filter(m => holds(m, e)).map(m => names.get(m.publicKeyHex)!).sort() }]) },
-        // A page log has no key chain: a member reaches an epoch only through its own lockbox
-        prevLink: { $tlaFn: [0, 1, 2, 3].map(e => [e, false]) },
         offlineOpEpoch: envelopes.length === 0 ? 0 : Math.max(...envelopes.map(e => e.epoch)) - 1,
         offlineApplied: notes.filter(t => t === 'offline-b').length,
       }
@@ -158,7 +155,7 @@ describe('live page-log traces against the TLA+ specifications', () => {
     const options = {
       specModuleName: 'KeyGroupsAndRewrap', specSource: await spec('KeyGroupsAndRewrap'),
       constantsConfig: 'CONSTANTS\n  Members = {"a", "b", "c"}\n  MaxEpoch = 3\n',
-      stateVars: ['historyPolicy', 'activeMembers', 'removedAtEpoch', 'joinedAtEpoch', 'currentEpoch', 'epochHolders', 'prevLink', 'offlineOpEpoch', 'offlineApplied'],
+      stateVars: ['activeMembers', 'removedAtEpoch', 'joinedAtEpoch', 'currentEpoch', 'epochHolders', 'offlineOpEpoch', 'offlineApplied'],
     }
     const proved = await runTlaTraceValidation({ ...options, trace: trace.build() })
     expect(proved.verdict, proved.reason ?? '').toBe('proved')

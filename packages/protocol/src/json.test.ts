@@ -40,8 +40,8 @@ describe('JSON values and control topics', () => {
   })
 
   it('names only the control topics a standard program still reads; `$admission` left with the v2 records profile', () => {
-    expect([...CONTROL_TOPICS]).toEqual(['$reducers', '$keys', '$publications', '$builders'])
+    expect([...CONTROL_TOPICS]).toEqual(['$publications', '$builders'])
     expect(isControlTopic('$admission')).toBe(false)
-    expect(isControlTopic('$keys')).toBe(true)
+    expect(isControlTopic('$builders')).toBe(true)
   })
 })

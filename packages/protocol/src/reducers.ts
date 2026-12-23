@@ -4,12 +4,9 @@ import type { JsonValue } from './json.js'
 
 /**
  * Control topics: written by public operations only, read in the public context by nested queries.
- * Each is named by a std program: `$reducers` (publications), `$keys` and `$publications` (groups,
- * keybox, publications, source), `$builders` (builders, publications).
+ * Each is named by a std program: `$publications` (source), `$builders` (publications).
  */
 export const CONTROL_TOPICS = Object.freeze([
-  '$reducers',
-  '$keys',
   '$publications',
   '$builders',
 ] as const)

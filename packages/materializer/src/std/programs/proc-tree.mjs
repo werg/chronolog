@@ -52,24 +52,18 @@ const MAX_REMEMBERED = 128;
  * Remember a consumed continuation step. Each is numbered in the order it was consumed, and the
  * oldest beyond `max` are forgotten by that number (then by id), never by the order an object's
  * keys come in: a state kept in memory and the same state read back from storage list its keys
- * differently, and must forget the same steps. A step remembered as `true` (older states) is
- * older than every numbered one.
+ * differently, and must forget the same steps.
  */
 function rememberConsumedStep(steps, id, max) {
   let last = 0;
-  for (const key of Object.keys(steps)) if (typeof steps[key] === 'number' && steps[key] > last) last = steps[key];
+  for (const key of Object.keys(steps)) if (steps[key] > last) last = steps[key];
   steps[id] = last + 1;
   const keys = Object.keys(steps);
   if (keys.length <= max) return;
-  const order = key => (typeof steps[key] === 'number' ? steps[key] : 0);
-  keys.sort((a, b) => order(a) - order(b) || (a < b ? -1 : a > b ? 1 : 0));
+  keys.sort((a, b) => steps[a] - steps[b] || (a < b ? -1 : a > b ? 1 : 0));
   for (let i = 0; i < keys.length - max; i++) delete steps[keys[i]];
 }
 
-/** Whether a step was consumed (`true` in older states, its number since). */
-function consumedStep(steps, id) {
-  return Object.hasOwn(steps, id) && steps[id] !== false && steps[id] != null;
-}
 const PID_RE = /^[A-Za-z0-9._-]{1,64}$/u;
 /** The PID past the last one a job's tree gives (Linux's `PID_MAX_LIMIT`). */
 const PID_MAX = 4194304;
@@ -333,7 +327,7 @@ function matchesFence(proc, fence) {
     fence.incarnation === proc.incarnation &&
     fence.expectedCheckpointRoot === proc.checkpointRoot &&
     fence.consumedStepId === proc.pendingContinuation.stepId &&
-    !consumedStep(proc.consumedSteps, fence.consumedStepId);
+    !Object.hasOwn(proc.consumedSteps, fence.consumedStepId);
 }
 
 // Only the process owner releases its HTTP request: their own tab asks them,

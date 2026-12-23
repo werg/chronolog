@@ -256,10 +256,10 @@ const mutations: Record<string, readonly [Mutation, ...Mutation[]]> = {
     ['pending invitation conferring write permission', 'Write == /\\ MemberAllowed', 'Write == /\\ (MemberAllowed \\/ ReceiveAllowed)', 'NoPermissionByPossession'],
   ],
   KeyGroupsAndRewrap: [
-    ['pre-join history via an unbroken key chain', "prevLink' = [prevLink EXCEPT ![nextE] = FALSE]", "prevLink' = [prevLink EXCEPT ![nextE] = TRUE]", 'InvFromJoinBlocksPreJoinHistory'],
+    ['a newcomer without the older epochs', 'IF e <= currentEpoch THEN', 'IF e = currentEpoch THEN', 'InvMembersHoldHistory'],
     ['removed member receiving the new epoch key', '![nextE] = remaining]', '![nextE] = activeMembers]', 'InvRemovedNeverReachesPostRemoval'],
     ['reapplying a rewrapped operation', 'RewrapAndApplyOfflineOp ==\n  /\\ offlineApplied = 0', 'RewrapAndApplyOfflineOp ==\n  /\\ TRUE', 'InvRewrapNoDoubleApply'],
-    ['readmitting a removed member', '  /\\ removedAtEpoch[m] = 0\n  /\\ IF', '  /\\ TRUE\n  /\\ IF', 'InvRemovedNeverReachesPostRemoval'],
+    ['readmitting a removed member', '  /\\ removedAtEpoch[m] = 0\n', '  /\\ TRUE\n', 'InvRemovedNeverReachesPostRemoval'],
   ],
   ObservationFullCuts: [
     ['full cuts missing required originals', 'required \\subseteq authenticated', 'TRUE', 'NoCompleteWithoutOriginals'],

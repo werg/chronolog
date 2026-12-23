@@ -51,7 +51,6 @@ describe('ML-DSA-65 branch identities', () => {
         }
         expect(await run({ action: 'setRoute', target: `pk:${key}`, branch: 'personal' })).toMatchObject({ ok: false, code: 'invalid_route_target' })
       }
-      expect(await run({ action: 'retain', key: '11'.repeat(32), roots: ['22'.repeat(32)] })).toMatchObject({ ok: true })
     } finally { vm.dispose() }
   })
 })

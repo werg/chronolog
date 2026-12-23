@@ -28,7 +28,6 @@
 - [Derivations, claims, challenges and sanctions](DERIVATIONS.md): how builds, published sites, snapshots and checkpoints can be recomputed by anyone, and how a wrong result is challenged.
 - [Packages and the content store](PACKAGES_AND_DERIVATIONS.md): the content-addressed storage formats, reducer packages and their dependencies, cross-log mounts, content mirrors and the package registry.
 - [Lazy replicas](LAZY_REPLICAS.md): a replica pays only for what its user observes or acts on: demand leases, verification policy, cost counters and the audit of eager work.
-- [Sub-linear group key rotation](SUBLINEAR_GROUP_ROTATION.md): how tree key groups remove a member with O(log N) work instead of re-encrypting for everyone.
 - [Post-quantum cryptography](POST_QUANTUM_CRYPTOGRAPHY.md): the signature and encryption schemes, the threat assessment and the remaining deployment work.
 - [Post-quantum signing at scale](PQC_AT_SCALE.md): measured ML-DSA-65 costs, the signature census of a page, and the design for pages of tens of members.
 - [Performance](PERFORMANCE.md): the sync protocol, the cost of replay, and the benchmark harness. Its measurements predate the post-quantum cutover.
@@ -54,7 +53,7 @@ These describe intended changes. Parts may not be implemented yet; each document
 - [`@chronolog/materializer`](../packages/materializer/README.md): the kernel, the JavaScript and WebAssembly sandboxes, fuel and stack limits, derivations and the standard modules.
 - [`chronolog-db`](../packages/sqlite-cas/README.md): Merkle-paged SQLite with full-text and vector search, and its deterministic profile.
 - [`@chronolog/authority`](../packages/authority/README.md) (internal, not published): signed records, application descriptions, admission evidence and host attestations. A host that only signs or verifies loads `@chronolog/peer-session/signing`.
-- [`@chronolog/crypto`](../packages/crypto/README.md): signatures, key encapsulation, TreeKEM, envelope encryption and secret sharing.
+- [`@chronolog/crypto`](../packages/crypto/README.md): signatures, key encapsulation, envelope encryption and secret sharing.
 - [`@chronolog/protocol`](../packages/protocol/README.md): genesis, operations, encrypted envelopes and canonical order.
 - [`@chronolog/canonical`](../packages/canonical/README.md): canonical CBOR and domain-separated hashing.
 - [`@chronolog/records`](../packages/records/README.md): byte stores, the content-addressed store and framed channels.

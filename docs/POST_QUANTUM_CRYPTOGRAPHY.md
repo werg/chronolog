@@ -32,9 +32,8 @@ application recipient suite. External standards adapters are explicitly separate
 | --- | --- | --- |
 | Device and agent identity; operation, fork origin, record, checkpoint and attestation signatures | ML-DSA-65, checked by one protocol verification rule | `packages/protocol/src/primitives.ts`, `packages/kernel/src/codec.ts`, `packages/authority/src/` |
 | Reducer verification and authority policies | `chronolog:crypto` `crypto@5`, `verifyMLDSA65`; signed messages retain their protocol domain and canonical encoding | `packages/materializer/src/quickjs-sandbox.ts`, `packages/materializer/src/std/` |
-| Ephemeral signals and anonymous-envelope mailbox membership | ML-DSA-65 | `packages/peer-session/src/log-signals.ts`, `packages/crypto/src/signatures.ts` |
+| Ephemeral signals, presence and hidden-author envelopes | ML-DSA-65 | `packages/peer-session/src/log-signals.ts`, `packages/kernel/src/codec.ts` |
 | Flat recipient lockboxes, selective sealing and recovery-share transport | ML-KEM-768 with the existing domain-bound HPKE key schedule and AES-256-GCM | `packages/crypto/src/mlkem.ts`, `packages/crypto/src/hpke.ts`, `packages/peer-session/src/log-recovery.ts` |
-| Key-Tagged TreeKEM | ML-KEM-768 copath and recipient boxes | `packages/crypto/src/keytree.ts`, `packages/materializer/src/std/programs/groups.mjs` |
 | Operation envelopes and content encryption | HKDF-SHA256 and AES-256-GCM; authenticated log/group/epoch scope | `packages/crypto/src/epoch.ts`, `packages/peer-session/src/` |
 | Merkle/CAS identities, commitments and HMAC | Existing SHA-256/HMAC-SHA256 constructions | `packages/protocol/src/primitives.ts`, `packages/records/src/`, `packages/crypto/src/signatures.ts` |
 | Browser/native device retention and hosted wrap keys | Retained ML-DSA and ML-KEM-768 secret material, handled by the device API | `packages/peer-session/src/device.ts`, `packages/peer-session/src/browser-device.ts`, `packages/peer-session/src/native.ts`, `packages/peer-session/src/wrap-keys.ts` |
@@ -70,11 +69,9 @@ path. Updating the reducer crypto manifest makes the verification semantics
 part of the pinned runtime.
 
 The device recipient field is **`wrapKey`**, containing the ML-KEM-768 key. There
-is no separate optional post-quantum recipient field. The supported flat suite
-is `hpke-mlkem768-aes256gcm`; the supported tree suite is
-`hpke-tree-mlkem768-aes256gcm`. ML-KEM-768 is mandatory even when a group omits an
-explicit `minSuite`. Padding and author hiding remain independent policy
-choices, and `mailboxTag` is now an ML-DSA-65 signature too.
+is no separate optional post-quantum recipient field. The sole suite is
+`hpke-mlkem768-aes256gcm`. Padding and author hiding are independent policy choices;
+a hidden author's `mailboxTag` is an ML-DSA-65 signature by the epoch's pseudonym key.
 
 Signing may use fresh randomness. An operation's exact signed bytes must be
 persisted before acknowledging storage and reused on delivery retry. Re-signing
@@ -99,13 +96,11 @@ in `test/fixtures/mlkem/`, ML-DSA differential checks against Node/OpenSSL, and
 seeded properties for mutation rejection, message-purpose binding, cached
 verification parity and deterministic replay from an isolated signed CAS graph.
 The mandatory-suite TLA+ model and adversarial key-box properties cover downgrade
-and scope/recipient binding. Exposure receipts bind the ML-DSA recipient identity,
-its sole ML-KEM-768 wrap key, log/group/commitment and derived mailbox verifier;
-mutation tests reject classical keys and cross-protocol signatures.
+and scope/recipient binding.
 
 ### Native symbolic proof results
 
-The symbolic key-group and TreeKEM models use ideal post-quantum boxes. The
+The symbolic lockbox and branch models use ideal post-quantum boxes. The
 pure-KEM confidentiality model is `mlkem_secrecy.pv`. ProVerif has checked its secrecy query; this is an
 ideal-primitive result, not a computational proof of ML-KEM or implementation
 refinement.
