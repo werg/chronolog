@@ -76,7 +76,7 @@ export class MadeNodes {
           links.push(part)
         }
       }
-      const made = encodeStateNode(node.bytes, links)
+      const made = encodeStateNode({ bytes: node.bytes, links, content: node.content })
       const part = { hash: made.prepared.hash, level: node.level, near: node.near }
       const name = partName(topic.name, part)
       parts.push(part)

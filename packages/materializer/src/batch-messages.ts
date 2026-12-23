@@ -20,7 +20,7 @@ import {
   MAX_ADOPT_STEPS, MAX_BATCH_NAME_BYTES, MAX_BATCH_USES, type BatchAbout, type BatchAdd, type BatchAdopted, type BatchAdoptStep, type BatchBefore, type BatchBound, type BatchBytes, type BatchChanges, type BatchContext, type BatchEntry, type BatchFact, type BatchFaultReason,
   type BatchHow, type BatchKey, type BatchOutcome, type BatchPlaceToGoOn, type BatchRun, type BatchSignature, type BatchStep, type BatchTopic, type BatchTrace, type BatchTraceKind, type BatchUnseenTopic, type BatchUse, type BatchVerdict,
 } from './batch-types.js'
-import { MAX_STATE_LEVEL, MAX_STATE_NEAR, MAX_STATE_NODE_BYTES, MAX_STATE_NODE_LINKS } from './state-node.js'
+import { MAX_STATE_LEVEL, MAX_STATE_NEAR, MAX_STATE_NODE_BYTES, MAX_STATE_NODE_CONTENT, MAX_STATE_NODE_LINKS, type StateNode } from './state-node.js'
 
 /** The longest message a module may answer with. */
 export const MAX_BATCH_MESSAGE_BYTES = 64 * 1024 * 1024
@@ -108,13 +108,16 @@ export const adoptMessage = (module: string, context: BatchContext, before: Batc
 
 /** The answers to a `needs`, each list in its order. */
 export interface BatchMore {
-  readonly nodes: readonly Uint8Array[]
+  readonly nodes: readonly Pick<StateNode, 'bytes' | 'content'>[]
   readonly signatures: readonly boolean[]
   /** The bytes of a `verdict`, or null if the module gave none. */
   readonly judges: readonly (Uint8Array | null)[]
 }
 export const moreMessage = (more: BatchMore): Uint8Array =>
-  message('more', { nodes: some(more.nodes), signatures: some(more.signatures), judges: some(more.judges) })
+  message('more', {
+    nodes: some(more.nodes.map(({ bytes, content }) => record({ bytes, content: some(content.map(hexToBytes)) }))),
+    signatures: some(more.signatures), judges: some(more.judges),
+  })
 /** A verdict as a module writes it: what one module is told of another's. */
 export const verdictMessage = (verdict: BatchVerdict): Uint8Array => message('verdict', verdict.says !== 'outcome' ? { says: verdict.says }
   : { says: verdict.says, code: verdict.code, stage: verdict.stage, fuel: BigInt(verdict.fuel), answer: verdict.answer,
@@ -140,6 +143,8 @@ export interface NewNode {
   readonly bytes: Uint8Array
   /** In the order of the node: an earlier node of the same list, or nodes that stay as they were, all of the same topic. */
   readonly links: readonly (number | LinkRun)[]
+  /** The contents its rows name, by hash, sorted, each once. Whoever keeps the node keeps them. */
+  readonly content: readonly string[]
   /** Where it lies in the topic's tree (`StatePart`). */
   readonly level: number
   readonly near: number
@@ -280,6 +285,14 @@ function linksOf(r: Reader): NewNode['links'] {
   if (count > MAX_STATE_NODE_LINKS) throw new BatchMessageError(`${r.what}.links`)
   return links
 }
+function contentOf(r: Reader): string[] {
+  const hashes = r.list('content', (value, what) => {
+    if (!(value instanceof Uint8Array) || value.length !== 32) throw new BatchMessageError(what)
+    return bytesToHex(value)
+  }, { max: MAX_STATE_NODE_CONTENT, optional: true })
+  if (hashes.some((hash, i) => i > 0 && hash <= hashes[i - 1]!)) throw new BatchMessageError(`${r.what}.content`)
+  return hashes
+}
 const outcomeOf = (r: Reader): BatchOutcome => ({
   code: r.text('code'), stage: r.text('stage'), fuel: r.whole('fuel'), answer: r.bytes('answer', MAX_BATCH_ANSWER_BYTES),
 })
@@ -381,6 +394,7 @@ function body(r: Reader): BatchAnswer {
         digest: n.hex('digest'),
         bytes: n.bytes('bytes', MAX_STATE_NODE_BYTES),
         links: linksOf(n),
+        content: contentOf(n),
         level: n.whole('level', MAX_STATE_LEVEL),
         near: n.whole('near', MAX_STATE_NEAR),
       })),

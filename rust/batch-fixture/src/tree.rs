@@ -28,6 +28,8 @@ pub struct New {
     pub digest: Digest,
     pub bytes: Vec<u8>,
     pub links: Vec<Link>,
+    /// The contents its rows name, sorted, each once.
+    pub content: Vec<Digest>,
     /// How far above the lowest parts, by its rows, and the first 16 bits of the place where it begins.
     pub level: u8,
     pub near: u16,
@@ -63,6 +65,19 @@ pub struct Tree {
     /// The bytes of what was read, while somebody wants to know.
     pub read: Option<BTreeMap<Digest, Vec<u8>>>,
 }
+/// What a row's value names, if it is `0xc0` and a hash: a content that whoever keeps the row keeps too.
+fn named(value: &[u8]) -> Option<Digest> {
+    value.strip_prefix(&[0xc0])?.try_into().ok()
+}
+fn contents(node: &Node) -> Vec<Digest> {
+    let mut all: Vec<Digest> = match node {
+        Node::Bucket(rows) => rows.iter().filter_map(|(_, (_, value))| named(value)).collect(),
+        Node::Branch { .. } => Vec::new(),
+    };
+    all.sort();
+    all.dedup();
+    all
+}
 /// What stands at a place of the tree while it is changed.
 enum At {
     Old(Need),
@@ -76,9 +91,14 @@ impl Tree {
         let key = if number == 0 && self.keys.all.is_empty() { [0; 32] } else { *self.keys.all.get(&number)? };
         Some(*blake3::keyed_hash(&key, bytes).as_bytes())
     }
-    /// Take a node in. False if these bytes are not the one with this digest.
-    pub fn take(&mut self, digest: Digest, bytes: &[u8]) -> bool {
-        self.digest(bytes) == Some(digest) && parse(&bytes[4..], self.chosen).map(|node| self.nodes.insert(digest, node)).is_some()
+    /// Take a node in. False if these bytes are not the one with this digest, or its rows name other contents (None: nobody keeps it, as in a
+    /// witness).
+    pub fn take(&mut self, digest: Digest, bytes: &[u8], content: Option<&[Digest]>) -> bool {
+        if self.digest(bytes) != Some(digest) {
+            return false;
+        }
+        let node = parse(&bytes[4..], self.chosen).filter(|node| content.is_none_or(|content| contents(node) == content));
+        node.map(|node| self.nodes.insert(digest, node)).is_some()
     }
     fn node(&mut self, need: &Need) -> Result<&Node, Need> {
         if !self.nodes.contains_key(&need.digest) {
@@ -175,8 +195,9 @@ impl Tree {
         }
         let bytes = write(&node, self.keys.write);
         let digest = self.digest(&bytes).unwrap();
+        let content = contents(&node);
         self.nodes.insert(digest, node);
-        new.push(New { digest, bytes, links, level, near });
+        new.push(New { digest, bytes, links, content, level, near });
         new.len() - 1
     }
     /// A part after its changes, and how many rows it has.

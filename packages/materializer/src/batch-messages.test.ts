@@ -6,7 +6,7 @@ import {
 } from './batch-messages.js'
 import { fact, PUBLIC } from './batch-program.test-support.js'
 import { MAX_ADOPT_STEPS, MAX_BATCH_NAME_BYTES, MAX_BATCH_USES } from './batch-types.js'
-import { MAX_STATE_NODE_BYTES, MAX_STATE_NODE_LINKS } from './state-node.js'
+import { MAX_STATE_NODE_BYTES, MAX_STATE_NODE_CONTENT, MAX_STATE_NODE_LINKS } from './state-node.js'
 
 type Tree = Uint8Array | string | bigint | boolean | null | readonly Tree[] | { readonly [name: string]: Tree }
 const cbor = (v: Tree): CborValue => v === null || typeof v !== 'object' || v instanceof Uint8Array ? v
@@ -21,7 +21,7 @@ const needs = {
   signatures: [{ key: B, message: B, signature: B }], judges: [{ module: H, message: B }],
 }
 const judged = { kind: 'judged', code: 'ok', stage: 'program', fuel: 7n, answer: B }
-const node = { topic: 1n, digest: H, bytes: B, level: 2n, near: 0xffffn, links: [{ new: 0n }, { from: H, at: 1n }, { from: H, at: 2n, count: 3n }] }
+const node = { topic: 1n, digest: H, bytes: B, level: 2n, near: 0xffffn, links: [{ new: 0n }, { from: H, at: 1n }, { from: H, at: 2n, count: 3n }], content: [H] }
 const done = {
   kind: 'done', topics: [{ at: 0n, root: H }, { at: 2n }], nodes: [node], adds: [[], [{ at: 1n, add: B }]], each: [[{ at: 0n, root: H }], []], trace: [{ editKeys: H, witness: B, keys: B }],
   next: { at: B, left: 5n },
@@ -62,7 +62,7 @@ describe('an answer of a module', () => {
     expect(read(judged)).toEqual({ kind: 'judged', outcome: { code: 'ok', stage: 'program', fuel: 7, answer: B } })
     expect(read(done)).toEqual({
       kind: 'done', topics: [{ topic: 0, root: H }, { topic: 2, root: null }],
-      nodes: [{ topic: 1, digest: HEX, bytes: B, level: 2, near: 0xffff, links: [0, { from: HEX, at: 1, count: 1 }, { from: HEX, at: 2, count: 3 }] }],
+      nodes: [{ topic: 1, digest: HEX, bytes: B, level: 2, near: 0xffff, links: [0, { from: HEX, at: 1, count: 1 }, { from: HEX, at: 2, count: 3 }], content: [HEX] }],
       adds: [[], [{ topic: 1, add: B }]], each: [[{ topic: 0, root: H }], []], trace: [{ editKeys: H, witness: B, keys: B }], next: { at: B, left: 5 },
     })
     expect(read({ kind: 'done', topics: [], nodes: [] })).toEqual({ kind: 'done', topics: [], nodes: [], adds: null, each: null, trace: null, next: null })
@@ -81,7 +81,7 @@ describe('an answer of a module', () => {
 
   it('has every field it must have, each of its kind, and none that nobody knows', () => {
     // These may be left out, alone
-    const optional = new Set(['nodes', 'signatures', 'judges', 'wrong', 'trace', 'editKeys', 'witness', 'keys', 'value', 'emptied', 'count', 'entry', 'fromMs', 'untilMs', 'seen', 'after', 'adds', 'each', 'next'])
+    const optional = new Set(['nodes', 'signatures', 'judges', 'wrong', 'trace', 'editKeys', 'witness', 'keys', 'value', 'emptied', 'count', 'entry', 'fromMs', 'untilMs', 'seen', 'after', 'adds', 'each', 'next', 'content'])
     let tried = 0
     for (const [name, message] of Object.entries(whole)) {
       expect(() => read(message), name).not.toThrow()
@@ -116,6 +116,11 @@ describe('an answer of a module', () => {
       ['a node without its place', { ...done, nodes: [{ topic: 1n, digest: H, bytes: B, level: 2n }] }],
       ['a long node', { ...done, nodes: [{ ...node, bytes: new Uint8Array(MAX_STATE_NODE_BYTES + 1) }] }],
       ['too many links', { ...done, nodes: [{ ...node, links: Array.from({ length: MAX_STATE_NODE_LINKS + 1 }, () => ({ new: 0n })) }] }],
+      ['contents out of order', { ...done, nodes: [{ ...node, content: [H, new Uint8Array(32)] }] }],
+      ['a content twice', { ...done, nodes: [{ ...node, content: [H, H] }] }],
+      ['a short content', { ...done, nodes: [{ ...node, content: [B] }] }],
+      ['an empty list of contents', { ...done, nodes: [{ ...node, content: [] }] }],
+      ['too many contents', { ...done, nodes: [{ ...node, content: Array.from({ length: MAX_STATE_NODE_CONTENT + 1 }, (_, i) => new Uint8Array(32).fill(i & 255, 1).fill(i >> 8, 0, 1)) }] }],
       ['a run of one, written as a run', { ...done, nodes: [{ ...node, links: [{ from: H, at: 0n, count: 1n }] }] }],
       ['a run past the last link', { ...done, nodes: [{ ...node, links: [{ from: H, at: 1n, count: BigInt(MAX_STATE_NODE_LINKS) }] }] }],
       ['too many links in runs', { ...done, nodes: [{ ...node, links: [{ from: H, at: 0n, count: BigInt(MAX_STATE_NODE_LINKS) }, { new: 0n }] }] }],

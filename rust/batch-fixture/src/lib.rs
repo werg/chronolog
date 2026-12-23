@@ -6,6 +6,7 @@
 //! A payload is CBOR: `["pay", from, to, amount]` works like a payment (it reads and writes two balances, and adds a receipt and a request where the
 //! payer is; one that is refused for want of money still costs a unit), `["give", from, to, amount]` is the same without reading what the other has,
 //! so that it only adds to that topic. The other words are in `judge`.
+//! `["set", key, value]` writes a row; a value of `0xc0` and 32 bytes names a content by its hash.
 //! `["put", name, value]` adds to the table `notes`, and `["empty"]` empties it: the rows of earlier rounds stay in the tree, out of sight.
 //! `["bad", when, what, n]` misbehaves on purpose: `when` is `bound`, `read`, `more`, `judge` or `done`, `what` is in `misbehave`.
 #![allow(static_mut_refs)]
@@ -342,10 +343,10 @@ impl Program {
         Stop::Say(message("needs", fields))
     }
 
-    fn take_node(&mut self, topic: usize, need: Need, bytes: &[u8]) -> Res<()> {
+    fn take_node(&mut self, topic: usize, need: Need, bytes: &[u8], content: &[Digest]) -> Res<()> {
         let number = bytes.get(..4).map(|n| u32::from_le_bytes(n.try_into().unwrap()));
         let tree = self.tree(topic);
-        if tree.take(need.digest, bytes) {
+        if tree.take(need.digest, bytes, Some(content)) {
             return Ok(());
         }
         if number.is_some_and(|n| n != 0 && !tree.keys.all.contains_key(&n)) {
@@ -373,8 +374,10 @@ impl Program {
                 if nodes.len() != asked.len() {
                     return Err(MESSAGE);
                 }
-                for ((topic, need), bytes) in asked.into_iter().zip(nodes) {
-                    self.take_node(topic, need, bytes.b().ok_or(MESSAGE)?)?;
+                for ((topic, need), node) in asked.into_iter().zip(nodes) {
+                    let content = node.get("content").and_then(|c| c.l()).unwrap_or(&empty);
+                    let content = content.iter().map(|c| c.b()?.try_into().ok()).collect::<Option<Vec<_>>>().ok_or(MESSAGE)?;
+                    self.take_node(topic, need, node.get("bytes").and_then(|b| b.b()).ok_or(MESSAGE)?, &content)?;
                 }
                 for (judge, key) in std::mem::take(&mut self.asked_known) {
                     let answer = if judge { judges.next() } else { signatures.next() };
@@ -501,7 +504,7 @@ impl Program {
             let number = bytes.get(..4).map_or(0, |n| u32::from_le_bytes(n.try_into().unwrap()));
             let tree = self.tree(topic);
             let key = tree.keys.all.get(&number).copied().unwrap_or_default();
-            tree.take(*blake3::keyed_hash(&key, bytes).as_bytes(), bytes);
+            tree.take(*blake3::keyed_hash(&key, bytes).as_bytes(), bytes, None);
         }
         Ok(())
     }
@@ -1117,5 +1120,10 @@ fn nodes(topic: usize, new: &[New], out: &mut Vec<V>) {
         runs.extend(open.map(|(first, count)| link(&(&links[first], count))));
         runs
     };
-    out.extend(new.iter().map(|n| map([("topic", V::U(topic as u64)), ("digest", V::B(n.digest.into())), ("bytes", V::B(n.bytes.clone())), ("level", V::U(n.level.into())), ("links", V::L(runs(&n.links))), ("near", V::U(n.near.into()))])));
+    out.extend(new.iter().map(|n| {
+        let content = (!n.content.is_empty()).then(|| ("content", V::L(n.content.iter().map(|c| V::B(c.to_vec())).collect())));
+        let (digest, bytes) = (V::B(n.digest.into()), V::B(n.bytes.clone()));
+        let fields = [("topic", V::U(topic as u64)), ("digest", digest), ("bytes", bytes), ("level", V::U(n.level.into())), ("links", V::L(runs(&n.links))), ("near", V::U(n.near.into()))];
+        map(fields.into_iter().chain(content))
+    }));
 }

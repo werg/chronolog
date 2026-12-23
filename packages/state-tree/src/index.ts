@@ -7,7 +7,7 @@
  */
 import { changes, type Edit } from './changes.js'
 import { type PlaceKey, putEdits, type TreeExports } from './exports.js'
-import { type Answer, lazily, type NotShown, pathLimits, TreeDeviceError, TreeKeyError, TreeModule, WitnessError, type WitnessLimits } from './module.js'
+import { type Answer, lazily, type NotShown, pathLimits, TreeKeyError, TreeModule, WitnessError, type WitnessLimits } from './module.js'
 import { StateParts } from './parts.js'
 import { TREE_WASM_BASE64 } from './tree-wasm.js'
 import { Bytes, type Path, placesIn } from './value.js'
@@ -237,7 +237,7 @@ export function checkWhole(root: Uint8Array, path: Path, proof: Uint8Array, valu
   }
 }
 
-export { type Answer, changes, type Edit, type NotShown, pathLimits, TreeDeviceError, TreeKeyError, WitnessError, type WitnessLimits }
+export { type Answer, changes, type Edit, type NotShown, pathLimits, TreeKeyError, WitnessError, type WitnessLimits }
 /** An empty shelf for states in parts (`StateParts`), of a private state with its keys by number and the number to write with. */
 export const stateParts = (keys?: { readonly all: ReadonlyMap<number, PlaceKey>; readonly write: number }): StateParts => new StateParts(host.load(), keys)
 

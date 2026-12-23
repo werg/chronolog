@@ -5,18 +5,18 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { utf8 } from '@chronolog/canonical'
 import { CLAIM_FORMAT, clearMLDSA65Memo, DEFAULT_RUNTIME_MANIFEST, HostFaultError, verifyClaim, type SignedClaim } from '@chronolog/protocol'
-import { signOuterNoticeHeader, verifyEnvelopeOuter, verifyOuterNoticeHeader, verifySignedFact, type EncryptedFactEnvelope } from '@chronolog/kernel'
+import { verifyEnvelopeOuter, verifySignedFact, type EncryptedFactEnvelope } from '@chronolog/kernel'
 import { QuickJsSandbox, type ReducerInvocationInput } from '@chronolog/materializer'
 import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
 import type * as Mldsa65 from '../../protocol/src/mldsa65.js'
 import { admitAs, AUTHORITY_DOMAIN, createAuthorityFact, signHostRequest, signJoinAttestation, verifyHostRequestSignature } from './datalog-authority.js'
-import { anchorStatementHash, signAnchorStatement, verifyAnchorStatement, type AnchorStatement } from './log-anchors.js'
+import { anchorHeader, anchorStatementHash, signAnchorStatement, verifyAnchorHeader, verifyAnchorStatement, type AnchorStatement } from './log-anchors.js'
 import type { LogApplicationSession } from './log-application.js'
 import { LogAuthorityView } from './log-authority-view.js'
 import { encodePeerFactMessage, memoryFrameLanePair, PeerFactLink } from './log-peer-facts.js'
 import { closePagesAfterEach, meshPage, SECRET } from './log-peer-mesh-fixture.js'
 import { createLog, createLogIdentity, LogService, LogSession } from './log-session.js'
-import { createBootAuthProof, sealGroupLockbox, verifyBootAuthProof } from './log-session-identity.js'
+import { sealGroupLockbox } from './log-session-identity.js'
 import { signCheckpointClaim, verifyCheckpointClaim } from './log-signatures.js'
 import { encodeLogWire } from './log-wire.js'
 
@@ -48,17 +48,14 @@ describe('a signature that this device could not check', () => {
     const statement = signAnchorStatement(me, { logId, domain: 'feed', seq: 0, prev: null, atMs: now, covers: [] })
     const claim = signCheckpointClaim(signer, { logId, domain: 'feed', throughMs: now, stateRoot: 'cd'.repeat(32) })
     const request = signHostRequest({ action: 'pull', logId, body: {}, issuedAtMs: now, signer })
-    const proof = createBootAuthProof(me, logId, 'nonce', now)
-    const notice = signOuterNoticeHeader({ v: 1, factHash: 'ab'.repeat(32), group: 'default', epoch: 1, viewHash: 'cd'.repeat(32), tags: [], signer: me.publicKey }, me.signingSeed)
     const fact = createAuthorityFact({ logId, author: me, authorTimeMs: now, assertions: admitAs(createLogIdentity().publicKeyHex, 'reader') })
     const envelope: EncryptedFactEnvelope = { v: 1, format: 'chronolog-enc-fact/v1', target: { kind: 'log', logId }, label: 'default', epoch: 1, author: me.publicKey, authorTime: now, ciphertext: utf8('x'), authorSignature: new Uint8Array(3309) }
     const signed: SignedClaim = { payload: { format: CLAIM_FORMAT, kind: 'audit', outputRef: `cas:sha256-${'ab'.repeat(32)}`, verdict: 'approved' }, signer: me.publicKeyHex, signature: '00'.repeat(3309) }
     const askers: [string, () => unknown, unknown][] = [
       ['anchor', () => verifyAnchorStatement(statement), true],
+      ['anchor header', () => verifyAnchorHeader(anchorHeader(statement)), true],
       ['checkpoint', () => verifyCheckpointClaim(claim), true],
       ['request', () => verifyHostRequestSignature(request), true],
-      ['boot', () => verifyBootAuthProof(logId, proof), true],
-      ['notice', () => verifyOuterNoticeHeader(notice), true],
       ['fact', () => verifySignedFact(fact), true],
       ['envelope', () => verifyEnvelopeOuter(envelope).ok, false],
       ['claim', () => verifyClaim(signed), false],
@@ -198,7 +195,7 @@ describe('what a peer sends', () => {
     const link = new PeerFactLink({ session: b.session, lane: mine, peerMayRead: () => true, selfReads: () => true, initiator: false, signal: stop.signal, onViolation: e => heard.push(e) })
     link.start()
     failAfter(0)
-    await theirs.send(encodePeerFactMessage({ v: 2, t: 'facts', d: 'feed', facts }))
+    await theirs.send(encodePeerFactMessage({ t: 'facts', d: 'feed', facts }))
     await expect.poll(() => heard.length, { timeout: 5_000 }).toBe(1)
     expect(heard[0]).toBeInstanceOf(HostFaultError)
     expect(link.stats.rejected).toBe(0)

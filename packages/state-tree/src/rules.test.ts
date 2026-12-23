@@ -90,7 +90,7 @@ describe('rules', () => {
     const nodes = module.run(e => e.nodes())
     let size = 1000
     for (;; size += 1000) {
-      try { module.release(build(module, Array.from({ length: size }, (_, i) => `t${i}`))) } catch (error) { expect((error as Error).message).toMatch(/^STATE_TREE_MEMORY/u); break }
+      try { module.release(build(module, Array.from({ length: size }, (_, i) => `t${i}`))) } catch (error) { expect((error as Error).message).toMatch(/STATE_TREE_MEMORY/u); break }
     }
     expect(size).toBeGreaterThan(5000)
     expect([module.lost, module.run(e => e.nodes())]).toEqual([false, nodes])

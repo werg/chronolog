@@ -55,7 +55,11 @@ most 512, with what is done to each.
   gave too few, that is a fault of the host (`topics`), and no outcome.
 - **Every node belongs to one topic.** The module never takes a node it read for one topic into another, though the digest be the same. A bad copy of one
   topic then stays there. In a private log every topic has keys of its own.
-- **Every part says where in its tree it lies**: `level` counts from the lowest nodes up, `near` is the first 16 bits of its place there. A store can thus
+- **A row can name a content by its hash**, such as a file or another program. The module lists these beside the new node (`content`: sorted, each once, at
+  most 256), and the host links them in it, so whoever keeps the state keeps them too. With a node that it asks for, the module gets that list back and
+  checks it against the rows: one too many, one too few or another one, and it is a wrong node. So nobody can hang content on a state by serving a copy. The
+  host does not look whether a content is there. Whoever keeps the new nodes does.
+- **Every part says where in its tree it lies**: `level` counts from the lowest nodes of its map or list up, `near` is the first 16 bits of its place there. A store can thus
   keep together what is read together, and a link says where to look for the part below. Neither is in a digest. One that is wrong leads nowhere,
   as if the part were missing, so a wrong one costs a fetch and never changes an outcome.
 - **The root over all topics is the caller's.** The module never sees the list of them.

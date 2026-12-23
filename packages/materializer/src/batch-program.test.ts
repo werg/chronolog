@@ -17,7 +17,7 @@ import {
 import { atTheEndOfTheStack } from '../../canonical/src/stack-end.test-support.js'
 import { partName } from './batch-nodes.js'
 import { HostFaultError, MissingContentNodesError } from './sandbox-errors.js'
-import { decodeStateNode, encodeStateNode, type StatePart } from './state-node.js'
+import { decodeStateNode, encodeStateNode, MAX_STATE_NODE_BYTES, type StatePart } from './state-node.js'
 
 const here = (path: string): string => fileURLToPath(new URL(path, import.meta.url))
 const WASM = new Uint8Array(readFileSync(here('./fixtures/batch-program/program.wasm')))
@@ -665,13 +665,13 @@ describe('a node that is another', () => {
     // Its content is right for its hash, and is not what the root covers
     const bad = store.copy()
     const swap = [...bad.nodes].find(([, n]) => n.links.includes(some!) && n.links.includes(other!))!
-    const { bytes, links } = decodeStateNode(swap[1])!
-    const turned = encodeStateNode(bytes, links.map(l => ({ ...l, hash: l.hash === some ? other! : l.hash === other ? some! : l.hash })))
+    const was = decodeStateNode(swap[1])!
+    const turned = encodeStateNode({ ...was, links: was.links.map(l => ({ ...l, hash: l.hash === some ? other! : l.hash === other ? some! : l.hash })) })
     expect(turned.prepared.hash).not.toBe(swap[0])
     // The same node under its parent's digest, up to the top
     const top = (part: StatePart): StatePart => {
       const node = decodeStateNode(bad.nodes.get(part.hash)!)!
-      const made = part.hash === swap[0] ? turned : encodeStateNode(node.bytes, node.links.map(top))
+      const made = part.hash === swap[0] ? turned : encodeStateNode({ ...node, links: node.links.map(top) })
       const now = { ...part, hash: made.prepared.hash }
       bad.nodes.set(now.hash, made)
       bad.names.add(partName('t0', now))
@@ -703,21 +703,80 @@ describe('a node that is another', () => {
 
   it('is one that is no node at all', () => {
     const { world } = begin(program, people(5))
-    const link = (place: number, level = 0) => [place, level, 0, 0]
-    const a = 'aa'.repeat(32)
+    const link = (place: number, level = 0) => [place, 0, level, 0, 0]
+    const [a, b] = ['aa'.repeat(32), 'bb'.repeat(32)]
     const cases: [Uint8Array, string[]][] = [
-      [new Uint8Array(1), []], [new Uint8Array([1, 0]), []], [new Uint8Array([1, 0, 0, 0, 0]), [a]], [new Uint8Array([1, 0, ...link(1)]), [a]], [new Uint8Array([0, 0, 1]), [a]],
-      [new Uint8Array([1, 0, ...link(0, 64)]), [a]], [new Uint8Array([1, 1, ...new Uint8Array(4 * 257)]), [a]], [new Uint8Array(2 + 8_193), []],
+      // Cut short; a link that is none; one that nobody names; a level too high; too many links; too long
+      [new Uint8Array(3), []], [new Uint8Array([1, 0, 0, 0]), []], [new Uint8Array([1, 0, 0, 0, 0, 0, 0, 0]), [a]], [new Uint8Array([1, 0, 0, 0, ...link(1)]), [a]],
+      [new Uint8Array([0, 0, 0, 0, 1]), [a]], [new Uint8Array([1, 0, 0, 0, ...link(0, 64)]), [a]], [new Uint8Array([1, 1, 0, 0, ...new Uint8Array(5 * 257)]), [a]],
+      [new Uint8Array(4 + MAX_STATE_NODE_BYTES + 1), []],
+      // Contents: cut short; one that is none; twice the same; not in order; too many
+      [new Uint8Array([0, 0, 1, 0, 0]), [a]], [new Uint8Array([0, 0, 1, 0, 1, 0]), [a]], [new Uint8Array([0, 0, 2, 0, 0, 0, 0, 0]), [a]], [new Uint8Array([0, 0, 2, 0, 1, 0, 0, 0]), [a, b]],
+      [new Uint8Array([0, 0, 1, 1, ...Array.from({ length: 257 }, (_, i) => [i & 255, i >> 8]).flat()]), Array.from({ length: 257 }, (_, i) => i.toString(16).padStart(64, '0'))],
     ]
     for (const [bytes, links] of cases) {
       expect(decodeStateNode({ bytes, links })).toBeNull()
       expect(thrown(() => read(program, world, 'p1', { node: () => ({ bytes, links }) }))).toMatchObject({ code: 'BATCH_NODE_WRONG', digest: bytesToHex(one(world).root), parent: null })
     }
     const links = ['cc', 'aa', 'cc', 'bb'].map((b, i) => ({ hash: b.repeat(32), level: i, near: 0x1234 + i }))
-    const node = encodeStateNode(key('bytes'), links)
-    expect([...node.bytes.slice(0, 10)]).toEqual([4, 0, 2, 0, 0x34, 0x12, 0, 1, 0x35, 0x12])
-    expect(node.links).toEqual(['aa', 'bb', 'cc'].map(b => b.repeat(32)))
-    expect(decodeStateNode(node)).toEqual({ bytes: key('bytes'), links })
+    // A value may name the hash of a part, so one hash can be both
+    const content = ['aa', 'ab'].map(b => b.repeat(32))
+    const node = encodeStateNode({ bytes: key('bytes'), links, content })
+    expect([...node.bytes.slice(0, 14)]).toEqual([4, 0, 2, 0, 3, 0, 0, 0x34, 0x12, 0, 0, 1, 0x35, 0x12])
+    expect([...node.bytes.slice(24, 28)]).toEqual([0, 0, 1, 0])
+    expect(node.links).toEqual(['aa', 'ab', 'bb', 'cc'].map(b => b.repeat(32)))
+    expect(decodeStateNode(node)).toEqual({ bytes: key('bytes'), links, content })
+    // As many as there can be: places go past one byte
+    const all = Array.from({ length: 512 }, (_, i) => bytesToHex(id(7, i)))
+    const full = { bytes: new Uint8Array(MAX_STATE_NODE_BYTES), links: all.slice(0, 256).map((hash, i) => ({ hash, level: 63, near: i })), content: all.slice(256) }
+    expect(decodeStateNode(encodeStateNode(full))).toEqual(full)
+  })
+})
+
+describe('a content that a row names', () => {
+  const content = (n: number): string => bytesToHex(id(6, n))
+  const naming = (hash: string): Uint8Array => new Uint8Array([0xc0, ...hexToBytes(hash)])
+  /** The contents of every node of a state. */
+  const all = (store: Store, world: World): string[] => store.under(...topsOf(world)).flatMap(h => store.nodes.has(h) ? decodeStateNode(store.nodes.get(h)!)?.content ?? [] : [])
+
+  it('is linked by the node that has the row, as long as it has it', () => {
+    const { store, world } = begin(program, people(200))
+    for (let i = 0; i < 40; i++) store.nodes.set(content(i), { bytes: new Uint8Array([i]), links: [] })
+    // Two rows with one content, then neither of them
+    const first = settle(program, world, facts(Array.from({ length: 41 }, (_, i) => set(key(`c${i}`), naming(content(i % 40))))), store)
+    expect(new Set(all(store, first.world))).toEqual(new Set(Array.from({ length: 40 }, (_, i) => content(i))))
+    program.forget()
+    expect(read(program, first.world, 'c7', store)).toEqual(naming(content(7)))
+    const second = settle(program, first.world, facts(Array.from({ length: 40 }, (_, i) => del(key(`c${i}`))), 100), store)
+    expect(all(store, second.world)).toEqual([content(0)])
+    expect(all(store, settle(program, second.world, facts([del(key('c40'))], 200), store).world)).toEqual([])
+  })
+
+  it('may have the hash of a part, which stays a link of its own', () => {
+    const { store, world } = begin(program, people(200))
+    const { bytes, links } = decodeStateNode(store.nodes.get(one(world).top.hash)!)!
+    expect(bytes.length).toBeGreaterThan(0)
+    const after = settle(program, world, facts(links.map((l, i) => set(key(`c${i}`), naming(l.hash)))), store)
+    program.forget()
+    for (const [i, l] of links.entries()) expect(read(program, after.world, `c${i}`, store)).toEqual(naming(l.hash))
+    for (let i = 0; i < 200; i++) expect(read(program, after.world, `p${i}`, store)).toEqual(amount(1_000))
+  })
+
+  it('has to be linked exactly: with one too many, too few or another the node is a wrong one', () => {
+    const { store, world } = begin(program, people(5))
+    for (let i = 0; i < 3; i++) store.nodes.set(content(i), { bytes: new Uint8Array([i]), links: [] })
+    const { world: after } = settle(program, world, facts([set(key('a'), naming(content(0))), set(key('b'), naming(content(1)))]), store)
+    const is = decodeStateNode(store.nodes.get(one(after).top.hash)!)!
+    expect(is.content).toHaveLength(2)
+    for (const content_ of [[...is.content, content(2)].sort(), is.content.slice(1), [], [is.content[0]!, content(2)].sort()]) {
+      program.forget()
+      const served = encodeStateNode({ ...is, content: content_ })
+      expect(thrown(() => read(program, after, 'p1', { node: () => served }))).toMatchObject({ code: 'BATCH_NODE_WRONG', parent: null })
+    }
+    // Also where no row names any: whoever serves a state cannot hang content on it
+    const bare = decodeStateNode(store.nodes.get(one(world).top.hash)!)!
+    expect(thrown(() => read(program, world, 'p1', { node: () => encodeStateNode({ ...bare, content: [content(2)] }) }))).toMatchObject({ code: 'BATCH_NODE_WRONG' })
+    expect(read(program, world, 'p1', store)).toEqual(amount(1_000))
   })
 })
 

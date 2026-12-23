@@ -286,7 +286,7 @@ export class DomainTree {
 
   #take(digest: Uint8Array, hash: string, node: CasNode): void {
     const part = decodeStateNode(node)
-    if (part === null) throw damaged('not a part of a state')
+    if (part === null || part.content.length > 0) throw damaged('not a part of a state')
     let bytes = part.bytes
     try { if (this.#key !== undefined) bytes = aes256GcmOpenSync(partKey(this.#key, digest), NONCE, new Uint8Array(), bytes) } catch { throw damaged('a part under another key') }
     this.#parts.load(digest, bytes)
@@ -347,7 +347,9 @@ export class DomainTree {
         if (part === undefined) throw damaged('a part that nobody named')
         return part
       })
-      const { bytes: content, links: names, prepared: { hash } } = encodeStateNode(this.#key === undefined ? bytes : aes256GcmSealSync(partKey(this.#key, digest), NONCE, new Uint8Array(), bytes), at)
+      const { bytes: content, links: names, prepared: { hash } } = encodeStateNode({
+        bytes: this.#key === undefined ? bytes : aes256GcmSealSync(partKey(this.#key, digest), NONCE, new Uint8Array(), bytes), links: at, content: [],
+      })
       // The tree counts no value that lies apart in a topic; whoever loads parts below this one does
       made.push({ hash, level: at.reduce((most, part) => Math.max(most, part.level + 1), 0), near })
       nodes.push({ hash, bytes: content, links: names })

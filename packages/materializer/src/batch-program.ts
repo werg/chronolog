@@ -47,8 +47,8 @@ import {
 } from './batch-types.js'
 import { compilePinnedWasmAsync, PinnedWasmRejectedError, type PinnedWasm } from './pinned-wasm.js'
 import { HostFaultError, MissingContentNodesError } from './sandbox-errors.js'
-import { decodeStateNode, type StatePart } from './state-node.js'
-import { assertWasmCompileBudget } from './wasm-compile-budget.js'
+import { decodeStateNode, type StateNode, type StatePart } from './state-node.js'
+import { assertWasmCompilable } from './wasm-compile-budget.js'
 import { WasmModuleRejectedError } from './wasm-instrumentation.js'
 
 export * from './batch-types.js'
@@ -274,14 +274,14 @@ class Program implements BatchProgram {
         const name = `${need.topic} ${need.digest}`
         if (call.open!.has(name)) return
         call.open!.add(name)
-        work.left += nodes[i]!.length * LOADING_FOR_BYTE
+        work.left += nodes[i]!.bytes.length * LOADING_FOR_BYTE
       })
     }
     return send(call, message, work.left)
   }
 
-  #nodes(call: Call, needs: BatchNeeds): Uint8Array[] {
-    const found: Uint8Array[] = []
+  #nodes(call: Call, needs: BatchNeeds): StateNode[] {
+    const found: StateNode[] = []
     const missing: { topic: string; part: StatePart }[] = []
     for (const need of needs.nodes) {
       const topic = call.topics[need.topic]
@@ -302,7 +302,7 @@ class Program implements BatchProgram {
       const state = decodeStateNode(node)
       if (state === null) throw wrong()
       topic.set(need.digest, { part, links: state.links })
-      found.push(state.bytes)
+      found.push(state)
     }
     if (missing.length > 0) throw new MissingPartsError(missing)
     return found
@@ -872,7 +872,7 @@ class Program implements BatchProgram {
 export async function loadBatchProgram(module: string, bytes: Uint8Array, limits: BatchLimits): Promise<BatchProgram> {
   let wasm: PinnedWasm
   try {
-    assertWasmCompileBudget(bytes)
+    assertWasmCompilable(bytes)
     wasm = await compilePinnedWasmAsync(module, bytes, { memoryMaxBytes: 2 * limits.memoryBytes, exports: ['call'] })
   } catch (error) {
     if (error instanceof PinnedWasmRejectedError || error instanceof WasmModuleRejectedError) throw new BatchProgramError(module, 'module', error.message)
