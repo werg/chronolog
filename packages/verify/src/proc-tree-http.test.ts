@@ -177,7 +177,7 @@ describe('proc-tree observations', () => {
     ]) expect(await send('deliver', payload)).toMatchObject({ outcome: 'rejected' })
     expect(await send('step')).toMatchObject({ outcome: 'rejected' })
     expect(await send('resize', { cols: 90, rows: 40, step: true })).toMatchObject({ outcome: 'rejected' })
-    expect(await get()).toEqual({ ...waiting, children: ['b'] })
+    expect(await get()).toEqual({ ...waiting, children: ['b'], forks: { here: true } })
     expect(await send('deliver', { kind: 'message', data: 'queue' })).toMatchObject({ outcome: 'accepted' })
     const queued = await app.query<ProcessRow[]>('procs', { query: 'tree', arguments: {} })
     expect(queued[0]).toMatchObject({ inboxLen: 1, waitReason: 'http:weather' })
