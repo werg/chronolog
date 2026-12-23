@@ -9,7 +9,6 @@
     "./reducer-host": "./src/reducer-host.ts",
     "./reducer-host-local": "./src/reducer-host-local.ts",
     "./quickjs-sandbox": "./src/quickjs-sandbox.ts",
-    "./state-node": "./src/state-node.ts",
     "./attest-quorum": "./src/attest-quorum.ts",
     "./attest-quorum-artifact": "./src/attest-quorum-artifact.ts",
     "./observation-projection": "./src/observation-projection.ts",
