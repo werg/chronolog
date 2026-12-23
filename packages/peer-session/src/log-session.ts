@@ -276,6 +276,8 @@ interface LiveRun {
   readonly authorityIds: ReadonlySet<string>
   readonly withdrawn: ReadonlySet<string>
   readonly base: { readonly throughMs: number; readonly stateRoot: string } | undefined
+  /** `#foldDrops` of its domain when it began: once that moved, nothing goes on from this run. */
+  readonly drops: number
   readonly tried: Set<string>
   /** Readers see it as it goes (`#engines`); else the fold it replaces, until it is done. */
   readonly visible: boolean
@@ -8009,8 +8011,9 @@ export class LogSession {
   #foldAuthority(domain: string): FoldAuthority | null {
     const view = this.#authorityView
     if (view === null) return null
-    // Folded by the history behind the authority base: another fold than one by the base alone
-    const facts = view.history !== null && this.#behindAuthorityBase(domain) ? new Map([...view.history, ...view.facts()]) : view.facts()
+    // Folded by the history behind the authority base (it holds only facts that counted): another
+    // fold than one by the base alone
+    const facts = view.history !== null && this.#behindAuthorityBase(domain) ? new Map([...view.history, ...view.counted()]) : view.counted()
     return { facts, withdrawn: view.latest().registers.withdrawn }
   }
 
@@ -8143,8 +8146,16 @@ export class LogSession {
   /** Domains folding right now (between awaits of a rebuild or a write): not saved until done. */
   readonly #folding = new Set<string>()
 
+  /** How often the folds of each domain, and of all of them (`''`), were dropped. A fold going on meanwhile may rest on what was dropped: it is not kept either. */
+  readonly #dropped = new Map<string, number>()
+
+  #foldDrops(domain: string): number {
+    return (this.#dropped.get('') ?? 0) + (this.#dropped.get(domain) ?? 0)
+  }
+
   /** Nothing goes on from what was folded of `domain` (every domain): the next fold starts from its base. */
   #dropFolds(domain?: string): void {
+    this.#dropped.set(domain ?? '', (this.#dropped.get(domain ?? '') ?? 0) + 1)
     for (const folds of [this.#settledEngines, this.#liveFolds]) if (domain === undefined) folds.clear(); else folds.delete(domain)
   }
 
@@ -8304,7 +8315,7 @@ export class LogSession {
    * Start folding `todo` onto `from.engine`, which holds `from.items`. Returns at once: the run goes
    * on, facts may join it (`#join`), and `end` runs when nothing of it is left to fold.
    */
-  #startRun(domain: string, from: { readonly engine: DomainFoldEngine; readonly items: readonly FoldItem[]; readonly visible: boolean; readonly tried?: Set<string> }, todo: readonly LogRow[],
+  #startRun(domain: string, from: { readonly engine: DomainFoldEngine; readonly items: readonly FoldItem[]; readonly visible: boolean; readonly tried?: Set<string>; readonly drops?: number }, todo: readonly LogRow[],
     committed: (run: LiveRun) => void, end: (run: LiveRun, stopped: FoldInterruptedError | null) => Promise<void> | void): LiveRun {
     const view = this.#authorityView
     let over!: () => void
@@ -8312,7 +8323,7 @@ export class LogSession {
       engine: from.engine, items: [...from.items, ...todo.map(itemOf)], committed: from.items.length,
       authorityVersion: view?.version ?? -1,
       authorityIds: new Set(view?.facts().keys() ?? []), withdrawn: new Set(view?.latest().registers.withdrawn ?? []),
-      base: this.#checkpointBases.get(domain), tried: from.tried ?? new Set(), visible: from.visible, boundAt: null,
+      base: this.#checkpointBases.get(domain), drops: from.drops ?? this.#foldDrops(domain), tried: from.tried ?? new Set(), visible: from.visible, boundAt: null,
       joined: new Set(), waiting: new Map(), over: new Promise<void>(resolve => { over = resolve }), done: Promise.resolve(),
     }
     this.#runs.set(domain, run)
@@ -8341,6 +8352,8 @@ export class LogSession {
         this.#liveFolds.delete(domain)
         throw err
       } finally {
+        // Dropped meanwhile, however it ended: nothing it left stays
+        if (run.drops !== this.#foldDrops(domain)) { this.#liveFolds.delete(domain); this.#settledEngines.delete(domain) }
         this.#runs.delete(domain)
         this.#folding.delete(domain)
         over()
@@ -8406,7 +8419,7 @@ export class LogSession {
    * one belongs before a fact already folded, the authority or bindings changed for it, or it ends.
    */
   #join(domain: string, run: LiveRun, rows: readonly LogRow[]): boolean {
-    if (run.boundAt === null || !run.engine.folding || this.#liveStanding(domain, run) !== run.items.length) return false
+    if (run.boundAt === null || !run.engine.folding || run.drops !== this.#foldDrops(domain) || this.#liveStanding(domain, run) !== run.items.length) return false
     const last = run.items[run.committed - 1]
     if (rows.some(r => (last !== undefined && compareFolded(r, last) < 0) || !this.#sameBindings(domain, run.boundAt!, positionOf(r)))) return false
     // The engine places a fact that joins by author time among those it has not folded: settled facts are not in that order
@@ -8558,6 +8571,7 @@ export class LogSession {
     const { rows, finalCount, base } = this.#heldRows(domain)
     const going = this.#runs.get(domain)
     if (going !== undefined) {
+      if (going.drops !== this.#foldDrops(domain)) return null
       const ids = new Set(going.items.map(r => r.id))
       const fresh = rows.filter(r => !ids.has(r.id))
       if (rows.length - fresh.length !== ids.size) return null
@@ -8574,7 +8588,7 @@ export class LogSession {
       return { done: going.done.then(() => { if ((this.#shownFolds.get(domain)?.settled.length ?? 0) < finalCount) return this.#rebuildDomainEngine(domain) }) }
     }
     const cached = this.#settledEngines.get(domain)
-    const tip = this.#liveFolds.get(domain)
+    const tip = this.#liveFolds.get(domain), drops = this.#foldDrops(domain)
     if (rows.length === 0 && this.#knownFacts.get(domain)!.size === 0 && cached !== undefined && cached.applied === 0 &&
         tip !== undefined && tip.items.length === 0 && tip.authorityVersion === (view?.version ?? -1) &&
         !this.#interrupted.has(domain) && this.#engines.has(domain)) return { done: Promise.resolve() }
@@ -8653,7 +8667,7 @@ export class LogSession {
       await prefetch(todo)
       // Readers follow it unless it folds again what they already see
       const visible = tip === undefined || (start === resumed && resumed.whole) || count >= tip.items.length
-      const run = this.#startRun(domain, { engine, items: rows.slice(0, count), visible, tried }, todo, going => {
+      const run = this.#startRun(domain, { engine, items: rows.slice(0, count), visible, tried, drops }, todo, going => {
         if (settled === null && going.committed === finalCount) settled = { engine: going.engine.clone(), applied: finalCount }
         if (copyAt(going.committed, going.items.length)) copies.push({ count: going.committed, engine: going.engine.clone() })
       }, async (going, stopped) => {
@@ -9943,7 +9957,7 @@ export class LogSession {
       checkpointSequence: (domain, throughMs) => this.#checkpointSequence(domain, throughMs),
       onSequenceLane: domain => this.onSequenceLane(domain),
       keepPastCheckpoint: base => this.#keepPastCheckpoint(base),
-      forgetFolds: domain => { this.#liveFolds.delete(domain); this.#pastKept.delete(domain) },
+      forgetFolds: domain => { this.#dropFolds(domain); this.#pastKept.delete(domain) },
       fetchContent: (hashes, limits, progress) => this.fetchContent(hashes, limits, progress),
       checkAuthorityBase: () => this.#checkAuthorityBase(),
       settledHistory: this.#settledHistory,

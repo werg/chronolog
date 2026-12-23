@@ -6,11 +6,12 @@
  */
 import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
 import { QuickJsSandbox } from '@chronolog/materializer'
-import { describe, expect, it, onTestFinished } from 'vitest'
+import { describe, expect, it, onTestFinished, vi } from 'vitest'
 import { AUTHORITY_DOMAIN, createAuthorityFact, type AuthorityAssertion } from './datalog-authority.js'
 import { LogApplicationSession } from './log-application.js'
 import { notaryPolicy } from './log-anchors.js'
 import { checkpointStateRoot, type LogCheckpointBundle } from './log-session-checkpoint-format.js'
+import { signCheckpointClaim } from './log-signatures.js'
 import { LogService, LogSession, admitPrincipal, createLog, createLogIdentity, encodeCheckpointBundle, publishCheckpointClaim, type LogPrincipalIdentity } from './log-session.js'
 
 const COUNTER = 'export default { reduce(state, tx) { const n = (state && state.n) || 0; return { ok: true, state: { n: n + 1, last: tx.payload } } }, query(state) { return state } }'
@@ -29,8 +30,8 @@ async function page() {
   const module = `cas:sha256-${await cas.put(new TextEncoder().encode(COUNTER), [], 'public')}`
   for (const [domain, topic] of [['app', 'counter'], ['quiet', 'quiet']] as const) expect((await setup.bindTopic({ domain, topic, module, initialState: { n: 0 } })).ok).toBe(true)
   await setup.close()
-  const open = async (identity: LogPrincipalIdentity = createLogIdentity(), checkpoints: Checkpoints = { publishEvery: 0 }, store = new MemoryBytesStore(), on: LogService = host) => {
-    const app = await LogApplicationSession.open({ genesis, identity, host: on, store, syncIntervalMs: 0, now, checkpoints })
+  const open = async (identity: LogPrincipalIdentity = createLogIdentity(), checkpoints: Checkpoints = { publishEvery: 0 }, store = new MemoryBytesStore(), on: LogService = host, sandbox?: QuickJsSandbox) => {
+    const app = await LogApplicationSession.open({ genesis, identity, host: on, store, syncIntervalMs: 0, now, checkpoints, ...(sandbox && { sandbox }) })
     onTestFinished(() => app.close())
     await app.caughtUp()
     return app
@@ -60,6 +61,26 @@ async function page() {
     }
   }
   return { host, owner, writer, admin, genesis, clock, now, open, settle, publish, count, cutOf, consistent }
+}
+
+/** `target` with some of its methods replaced. */
+const bound = <T extends object>(target: T, methods: Partial<T>): T => new Proxy(target, { get(_, key) {
+  const value = Reflect.get(key in methods ? methods : target, key) as unknown
+  return typeof value === 'function' ? (value as (...a: unknown[]) => unknown).bind(target) : value
+} })
+
+/** A sandbox whose calls wait while `hold` has them wait. */
+function slowSandbox() {
+  let gate: Promise<void> | null = null, waiting = 0, go = () => {}
+  const quick = new QuickJsSandbox()
+  const sandbox = bound(quick, { invoke: async (...args: Parameters<QuickJsSandbox['invoke']>) => {
+    if (gate !== null) { waiting++; await gate }
+    return quick.invoke(...args)
+  } })
+  return {
+    sandbox, hold: () => { gate = new Promise(resolve => { go = () => { gate = null; resolve() } }) }, go: () => { go() },
+    held: () => vi.waitFor(() => { expect(waiting).toBeGreaterThan(0) }, 10_000),
+  }
 }
 
 /** One write under a checkpoint of the app (or none), three more, a change of the authority (or none), then the authority's checkpoint past all of it. */
@@ -157,6 +178,39 @@ describe('an authority checkpoint newer than a domain\'s', () => {
     expect(await count(offline)).toBe(writes)
   }, 60_000)
 
+  it('keeps nothing of a fold that went on without the history while it came', async () => {
+    const { host, open, settle, count, writes, app } = await pair('removed', true)
+    let refuse = true
+    const slow = slowSandbox()
+    const partial = bound(host, { pullAfter: async (...args: Parameters<LogService['pullAfter']>) => {
+      if (refuse && args[1] === AUTHORITY_DOMAIN && args[2] === '') throw new Error('UNAVAILABLE')
+      return host.pullAfter(...args)
+    } })
+    const device = await open(undefined, { publishEvery: 0 }, undefined, partial, slow.sandbox)
+    expect(device.session.lacksAuthorityHistory('app')).toBe(true)
+    expect(await count(device)).toBeLessThan(writes)
+    slow.hold()
+    await app.write('counter', 'inc', { more: true })
+    await app.caughtUp()
+    const taken = device.sync()
+    await slow.held()
+    // The fold of that write goes on by the base alone; the service gives the history now
+    refuse = false
+    const real = Date.now, later = vi.spyOn(Date, 'now').mockImplementation(() => real() + 60_000)
+    try {
+      const checked = device.session.authorityCheckpointChecked()
+      await vi.waitFor(() => { expect(device.session.lacksAuthorityHistory('app')).toBe(false) }, 10_000)
+      slow.go()
+      await Promise.all([taken, checked])
+      expect(await count(device)).toBe(writes + 1)
+      await settle(app, device)
+      const whole = await open(undefined, { trust: 'none' })
+      // Its final state is what a checkpoint would carry to others
+      expect((await device.session.exportCheckpoint('app'))!.stateRoot).toBe((await whole.session.exportCheckpoint('app'))!.stateRoot)
+      expect(device.session.getEngine('app').computeStateRoot()).toBe(whole.session.getEngine('app').computeStateRoot())
+    } finally { later.mockRestore(); slow.go() }
+  }, 60_000)
+
   /** The app's state with all but one of the writes missing, as a device of an older version published it. */
   const wrongState = async (p: Awaited<ReturnType<typeof pair>>) => {
     const { judged: _, ...right } = (await p.app.session.exportCheckpoint('app'))!.header
@@ -166,6 +220,38 @@ describe('an authority checkpoint newer than a domain\'s', () => {
     expect(await p.count(await p.open())).toBe(1)
     return p.cutOf('app')
   }
+
+  it.each(['the same cut', 'a later cut'])('keeps nothing of a fold that went on from a wrong checkpoint while a right one took its place, at %s', async cut => {
+    const p = await pair('removed', false), slow = slowSandbox()
+    const wrong = await wrongState(p)
+    const device = await p.open(undefined, { publishEvery: 0 }, undefined, undefined, slow.sandbox)
+    expect(await p.count(device)).toBe(1)
+    let writes = p.writes
+    if (cut === 'a later cut') { await p.app.write('counter', 'inc', { covered: true }); writes++; await p.settle(p.app) }
+    const right = (await p.app.session.exportCheckpoint('app'))!
+    expect([right.header.judged, right.header.throughMs > wrong]).toEqual([true, cut === 'a later cut'])
+    await p.app.write('counter', 'inc', { after: true })
+    writes++
+    await p.app.caughtUp()
+    // The fold of that write goes on from the wrong state when the right one is installed
+    slow.hold()
+    const taken = device.sync()
+    await slow.held()
+    const claim = signCheckpointClaim(p.owner, { logId: p.genesis.logId, domain: 'app', stateRoot: right.stateRoot, throughMs: right.header.throughMs })
+    const installed = device.session.installCheckpoints([{ checkpoint: { throughMs: right.header.throughMs, stateRoot: right.stateRoot, claim }, bundle: encodeCheckpointBundle(right) }], { rebase: new Set(['app']) })
+    await vi.waitFor(() => { expect(device.session.unjudgedBase('app')).toBe(false) }, 10_000)
+    slow.go()
+    expect(await installed).toEqual({ installed: ['app'], refused: [] })
+    await taken
+    const whole = await p.open(undefined, { trust: 'none' })
+    expect(await p.count(whole)).toBe(writes)
+    expect(await p.count(device)).toBe(writes)
+    expect(device.session.getEngine('app').computeStateRoot()).toBe(whole.session.getEngine('app').computeStateRoot())
+    await p.settle(p.app, device, whole)
+    // (Which listings its statements carry along depends on where a device started, not on what it folded)
+    const exported = async (app: LogApplicationSession) => ({ ...(await app.session.exportCheckpoint('app'))!.header, anchorHeads: [] })
+    expect(await exported(device)).toEqual(await exported(whole))
+  }, 60_000)
 
   it('a wrong checkpoint already on the log is replaced by itself when an administrator\'s device that holds the whole history opens', async () => {
     const p = await pair('removed', false)

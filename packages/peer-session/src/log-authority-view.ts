@@ -113,6 +113,10 @@ export class LogAuthorityView {
   latest(): AuthorityAt { return this.atTime(this.latestTimeMs) }
   /** The authority facts held (refused ones included). */
   facts(): ReadonlyMap<string, SignedFact> { return this.#facts }
+  /** Those the fold takes: without the ones refused as late, and the ones the base stands for. */
+  counted(): ReadonlyMap<string, SignedFact> {
+    return new Map([...this.#facts].filter(([id, f]) => !this.#excluded.has(id) && (this.#base === null || (f.authorTime ?? 0) > this.#base.throughMs)))
+  }
 
   /** Start this authority view from a verified checkpoint base; facts after `base.throughMs` fold on top. */
   installBase(base: AuthorityCheckpointBase): void {

@@ -69,7 +69,7 @@ export interface KeptFactSteps {
 
 /** What the fold of a list of facts depends on besides the facts: the authority up to the last one. */
 export interface FoldAuthority {
-  /** Authority facts by id (the session's authority view). */
+  /** The authority facts that count, by id. */
   readonly facts: ReadonlyMap<string, SignedFact>
   /** The latest withdrawals: a withdrawn fact never happened, wherever it stands. */
   readonly withdrawn: ReadonlySet<string>
