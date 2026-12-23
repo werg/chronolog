@@ -6867,6 +6867,11 @@ export class LogSession {
     })
   }
 
+  /** Whether a checkpoint waits for this device's own writes (`settleOwnWrites`): time alone may end that, and no notice says so. */
+  get settlingOwnWrites(): boolean {
+    return this.#settlingSince.size > 0
+  }
+
   #leaveOutbox(factId: string): void {
     const at = this.#pendingOutbox.findIndex(item => item.factId === factId)
     if (at < 0) return

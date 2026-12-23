@@ -1,7 +1,7 @@
 import { MemoryBytesStore, ContentAddressedStore } from '@chronolog/records'
 import { QuickJsSandbox } from '@chronolog/materializer'
 import { decodeKernelCbor, encodeKernelCbor } from '@chronolog/kernel'
-import { describe, expect, it, onTestFinished } from 'vitest'
+import { describe, expect, it, onTestFinished, vi } from 'vitest'
 import { AUTHORITY_DOMAIN } from './datalog-authority.js'
 import { notaryPolicy } from './log-anchors.js'
 import { LogApplicationSession } from './log-application.js'
@@ -88,8 +88,16 @@ async function smallPage(privacy: Privacy, signers: 'one' | 'three') {
       return answer
     }
   } })
-  const open = async (identity: LogPrincipalIdentity, store = new MemoryBytesStore(), on: LogService = host) => {
-    const app = await LogApplicationSession.open({ genesis, identity, host: on, store, syncIntervalMs: 0, now, checkpoints: { publishEvery: 0 } })
+  /** The same with its stream of notices open: nothing comes on it unless somebody writes. */
+  const quiet = new Proxy(pruning, { get(target, name) {
+    if (name !== 'watchSignals') return Reflect.get(target, name) as unknown
+    return async (request: Parameters<LogService['authorizeSignalWatch']>[0], onSignals: (batch: unknown) => void, signal: AbortSignal) => {
+      onSignals(await host.authorizeSignalWatch(request))
+      await new Promise(resolve => { signal.addEventListener('abort', resolve, { once: true }) })
+    }
+  } })
+  const open = async (identity: LogPrincipalIdentity, store = new MemoryBytesStore(), on: LogService = host, syncIntervalMs = 0) => {
+    const app = await LogApplicationSession.open({ genesis, identity, host: on, store, syncIntervalMs, now, checkpoints: { publishEvery: 0 } })
     if (sealed) app.session.setGroupKey(groupId, 1, key, pseudonym.seed)
     onTestFinished(() => app.close())
     await app.caughtUp()
@@ -103,7 +111,7 @@ async function smallPage(privacy: Privacy, signers: 'one' | 'three') {
     clock.t += SLACK + 1
     for (let i = 0; i < 2; i++) { if (signers === 'one') await host.anchor(); for (const app of all) await app.caughtUp() }
   }
-  return { host, pruning, link, read, owned, writer, open, settle, clock, genesis }
+  return { host, pruning, quiet, link, read, owned, writer, open, settle, clock, genesis }
 }
 
 /** The base the store holds, as a version before `LogCheckpointHeader.settled` kept it. */
@@ -296,6 +304,39 @@ it('a write that came too late counts as pending until it is written again and s
   expect(gaps).toBeGreaterThan(0)
   await p.settle()
   expect(await counted(p)).toEqual({ 'mine 0': 1, 'mine 1': 1, 'mine 2': 1 })
+}, 60_000)
+
+it('a device waiting for a decision goes on by itself, with its notices coming in and nobody writing', async () => {
+  const p = await smallPage('public', 'one'), store = new MemoryBytesStore()
+  await p.owned.write('count', 'add', { id: 'before' })
+  await p.settle()
+  expect(await p.owned.publishCheckpoint('app')).toHaveLength(1)
+  let app = await p.open(p.writer, store, p.pruning)
+  const first = app.session.checkpointBaseOf('app')!.throughMs
+  goOffline(app)
+  p.clock.t += 5
+  const mine = await app.write('count', 'add', { id: 'mine' })
+  await app.close()
+  p.clock.t += 5
+  await p.owned.write('count', 'add', { id: 'after' })
+  await p.settle()
+  p.link.dropped = new Set(p.read)
+  p.link.cut = p.owned.session.finality('app').finalThroughMs!
+  p.clock.t += 5
+  await p.owned.write('count', 'add', { id: 'last' })
+  await p.settle()
+  expect(await p.owned.publishCheckpoint('app')).toHaveLength(1)
+  // No statement comes: only time ends the wait. From here on nobody calls a sync
+  p.link.mute = true
+  app = await p.open(p.writer, store, p.quiet, 20)
+  await vi.waitFor(() => { expect(app.status.signalStream && app.session.settlingOwnWrites).toBe(true) }, 10_000)
+  await new Promise(resolve => setTimeout(resolve, 200))
+  expect([app.session.prunedBehind(), app.session.checkpointBaseOf('app')!.throughMs]).toEqual([['app'], first])
+  p.clock.t += 61_000
+  await vi.waitFor(() => { expect(app.session.prunedBehind()).toEqual([]) }, 10_000)
+  expect(app.session.checkpointBaseOf('app')!.throughMs).toBeGreaterThan(first)
+  await vi.waitFor(async () => { expect((await app.refusals()).map(r => [r.opId, r.code])).toEqual([[mine.id, 'undetermined']]) }, 10_000)
+  expect(await seen(app)).toEqual({ before: 1, after: 1, last: 1 })
 }, 60_000)
 
 /** The device writes, and sends nothing. */

@@ -4531,9 +4531,14 @@ export class LogApplicationSession {
     return out
   }
 
-  /** Whether the last sync left work undone: writes not yet settled, an error, a missing key or a fold waiting for content or a fault. */
+  /**
+   * Whether the last sync left work undone: writes not yet settled, an error, a missing key, a domain
+   * behind the service's kept history or a checkpoint waiting for this device's own writes, or a fold
+   * waiting for content or a fault.
+   */
   #waiting(): boolean {
-    return this.#syncError !== null || this.session.pendingCount > 0 || this.#missingKeys().length > 0 ||
+    return this.#syncError !== null || this.session.pendingCount > 0 || this.#missingKeys().length > 0 || this.session.settlingOwnWrites ||
+      (this.#checkpointTrust !== 'none' && this.session.prunedBehind().some(d => this.#readable(d))) ||
       // A step left pending for a late claim is no work undone: the claim, or the user, moves it
       [...this.session.interruptedFolds.values()].some(i => i.reason !== 'derivation-pending')
   }
@@ -4843,7 +4848,9 @@ export class LogApplicationSession {
       else candidates.push(result)
     }
     if (candidates.length === 0) return
-    await perfTimeAsync('session.checkpoint.install', () => this.#installCheckpointCandidates(candidates, rebase))
+    const { refused } = await perfTimeAsync('session.checkpoint.install', () => this.#installCheckpointCandidates(candidates, rebase))
+    // Something was written here meanwhile: tried again once that is settled
+    for (const r of refused) if (r.reason === 'CHECKPOINT_OWN_WRITES_UNDECIDED') this.#staleTried.delete(r.domain)
   }
 
   /**
