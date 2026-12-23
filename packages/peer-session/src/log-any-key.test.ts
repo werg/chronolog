@@ -5,6 +5,7 @@ import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
 import { canonicalJson, type JsonValue } from '@chronolog/protocol'
 import { expect, it, onTestFinished } from 'vitest'
 import { LogApplicationSession, LogService, LogSession, createLog, createLogIdentity, notaryPolicy } from './index.js'
+import { connectLogApplication, serveLogApplication } from './log-owner.js'
 import { decodeLogWire, encodeLogWire } from './log-wire.js'
 import { diffTableRows } from './sql-diff.js'
 
@@ -50,13 +51,13 @@ it('rows with a column of any name are compared by their own values', () => {
 async function page() {
   const service = createLogIdentity(), owner = createLogIdentity(), clock = { t: Date.now() }, now = () => clock.t
   const host = new LogService({ identity: service, store: new MemoryBytesStore(), now, autoAnchor: false })
-  const genesis = await createLog(host, { creator: owner, finality: notaryPolicy(service.publicKeyHex, { slackMs: 1_000, intervalMs: 0 }), domains: [{ domain: 'app', isDefaultDomain: true, topics: ['t', 'db'] }] })
+  const genesis = await createLog(host, { creator: owner, finality: notaryPolicy(service.publicKeyHex, { slackMs: 1_000, intervalMs: 0 }), domains: [{ domain: 'app', isDefaultDomain: true, topics: ['t', 'db', 'constructor'] }] })
   const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
   const setup = new LogSession({ logId: genesis.logId, identity: owner, host, domains: genesis.domains, modules: { cas, sandbox: new QuickJsSandbox() }, now })
   await setup.bootFromHost()
   const imports = await seedStandardModules(cas), root = await cas.put(new TextEncoder().encode(PROGRAM), [], 'public')
   await setup.publishContent([root])
-  expect((await setup.bindTopic({ domain: 'app', topic: 't', module: `cas:sha256-${root}`, initialState: null })).ok).toBe(true)
+  for (const topic of ['t', 'constructor']) expect((await setup.bindTopic({ domain: 'app', topic, module: `cas:sha256-${root}`, initialState: null })).ok).toBe(true)
   expect((await setup.bindTopic({ domain: 'app', topic: 'db', module: imports['chronolog/sql']!, imports })).ok).toBe(true)
   await setup.close()
   const open = async (store = new MemoryBytesStore()) => {
@@ -117,4 +118,25 @@ it('SQL takes JSON with any key, and columns of any name', async () => {
   expect(columns).toEqual(['__proto__', 'constructor', 'j', 'a', 'role'])
   expect(rows).toEqual([['p', 'c', JSON.stringify(PROTO), JSON.stringify(PROTO.a), null]])
   await sameEverywhere(app, open, read)
+}, 120_000)
+
+it('a tab and a simulation take a topic of any name, and nobody has rights by an inherited name', async () => {
+  const { open } = await page(), app = await open()
+  await app.write('constructor', 'put', { a: 1 })
+  const simulated = await app.simulate({ updates: [{ topic: 'constructor', command: 'put', input: { b: 2 } }] })
+  expect(Object.keys(simulated.states)).toEqual(['constructor'])
+  expect(simulated.states['constructor']).toMatchObject({ list: [{ a: 1 }, { b: 2 }] })
+
+  const { port1, port2 } = new MessageChannel(), stop = serveLogApplication(app, port1)
+  const tab = await connectLogApplication(port2)
+  onTestFinished(() => { tab.close(); stop(); port1.close(); port2.close() })
+  const view = await tab.readView(), own = await app.readView()
+  onTestFinished(() => { view.release(); own.release() })
+  for (const read of [tab, view]) {
+    expect(read.topic('constructor')).toEqual(app.topic('constructor'))
+    expect(read.topicLastOpId('constructor')).toBe(app.topicLastOpId('constructor'))
+    expect(read.topic('toString')).toBeUndefined()
+  }
+  expect([tab.isMember(), tab.can('write'), view.can('write')]).toEqual([true, true, true])
+  for (const key of KEYS) expect([key, app.isMember(key), tab.isMember(key), ...[app, own, tab, view].map(read => read.can('read', key))]).toEqual([key, ...Array<boolean>(6).fill(false)])
 }, 120_000)

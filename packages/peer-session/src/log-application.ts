@@ -31,6 +31,7 @@ import { COMMAND_ID_RE, computeIntentId, getDefaultJetRegistry, isComputeRunner,
 import { assertKnownOptions, bytesToHex, hexToBytes, optionKeys, perfCount, perfTimeAsync, sha256Sync, utf8, setOwn } from '@chronolog/canonical'
 import { canonicalJson, importSigningPrivateKey, LOG_CAPABILITIES, preloadMLDSA65, type JsonValue } from '@chronolog/protocol'
 import { decryptEpochPayload, encryptEpochPayload } from '@chronolog/crypto'
+import { grantsHeld } from './grants-held.js'
 import type { ApplicationContent, ContentGetOptions } from './content.js'
 import type { casMirrorContentSource as casMirrorContentSourceFn } from './content-mirror.js'
 import { PREVIEW_MAX_BYTES, type LogPreview, type PreviewAttachment } from './log-previews.js'
@@ -1794,8 +1795,7 @@ export class LogApplicationSession {
       can: (capability: string, principalHex = selfHex): boolean => {
         if (released) throw new Error('READ_VIEW_RELEASED')
         if (snapshot.authorityGrants === undefined) return true
-        const grants = snapshot.authorityGrants[principalHex]
-        return grants !== undefined && grants.includes(capability)
+        return grantsHeld(snapshot.authorityGrants, principalHex).includes(capability)
       },
       release: () => {
         if (!released) {
@@ -2676,7 +2676,7 @@ export class LogApplicationSession {
   // --- roles (the log's authority as this device folded it) ---
 
   #grants(principalHex: string): readonly string[] {
-    return this.session.authority?.grants(Number.MAX_SAFE_INTEGER)[principalHex] ?? []
+    return grantsHeld(this.session.authority?.grants(Number.MAX_SAFE_INTEGER), principalHex)
   }
 
   /** Whether `principalHex` holds `capability`, a name from the log's vocabulary (`LOG_CAPABILITIES`). */
