@@ -300,11 +300,9 @@ describe('object-bytes-store', () => {
     expect(await (await openObjectLogSnapshot(mem.bucket, prefix)).casStore.get('cas/x')).toEqual(content)
   })
 
-  it.each(['one store', 'a store for content', 'an object store'])('a sweep leaves no word of content it deleted, in any log (%s)', async kind => {
+  it.each(['one store', 'a store for content'])('a sweep leaves no word of content it deleted, in any log (%s)', async kind => {
     const owner = createLogIdentity(), identity = createLogIdentity()
-    const bucket = createMemoryBucket().bucket
-    const store = kind === 'an object store' ? createObjectLogStore(bucket, 'p') : new MemoryBytesStore()
-    const casStore = kind === 'one store' ? store : kind === 'an object store' ? createObjectLogStore(bucket, 'p', 'casStore') : new MemoryBytesStore()
+    const store = new MemoryBytesStore(), casStore = kind === 'one store' ? store : new MemoryBytesStore()
     const open = (sweepContent = false) => { clearObjectStoreCaches(); return openLogServiceHost({ identity, store, casStore, sweepContent }) }
     const node = (bytes: Uint8Array, links: string[] = []) => ({ hash: computeCasHash(bytes, links), encoded: encodeCasNode(bytes, links), partition: 'public' as const })
     const leaf = node(new Uint8Array(20_000).fill(9)), parent = node(Uint8Array.of(1), [leaf.hash]), kept = node(Uint8Array.of(2))
@@ -353,9 +351,17 @@ describe('object-bytes-store', () => {
     const read = await open().getContent(b, [parent.hash, ...leaves.map(l => l.hash)])
     expect(read.absent).toEqual([])
     for (const n of [parent, ...leaves]) expect(read.nodes.find(got => got.hash === n.hash)!.encoded).toEqual(n.encoded)
-    // The last log of the store takes its content with it
-    expect(await drop(b)).toMatchObject({ sweptNodes: 7, contentLeft: false })
-    expect(await open().service.hasCasNode(leaves[1]!.hash)).toBe(false)
+    // The last log of the store takes its content with it. An object store keeps all content, and serves none of a deleted log
+    expect(await drop(b)).toMatchObject(objects ? { sweptNodes: 0, contentLeft: true } : { sweptNodes: 7, contentLeft: false })
+    expect(await open().service.hasCasNode(leaves[1]!.hash)).toBe(objects)
+    await expect(open().getContent(b, [leaves[1]!.hash])).rejects.toThrow()
+    if (!objects) return
+    // Nor does a sweep that the host asks for delete any
+    const c = (await createLog(host, { creator: owner })).logId
+    await put(c, [leaves[1]!], [])
+    const sweeping = openLogServiceHost({ identity, store: createObjectLogStore(bucket, 'p'), casStore: createObjectLogStore(bucket, 'p', 'casStore'), sweepContent: true })
+    expect(await sweeping.service.sweepUnretainedRoots()).toEqual({ sweptNodes: 0, retainedNodes: 0 })
+    expect((await open().getContent(c, [leaves[1]!.hash])).absent).toEqual([])
   })
 
   it('a service that finds content missing says so from then on, and holds it again once it is sent', async () => {

@@ -960,6 +960,8 @@ export async function openObjectLogSnapshot(
     return Number.isFinite(limit) ? sorted.slice(0, Math.max(0, limit)) : sorted
   }
   const casStore: BytesStore = {
+    // The log and its content are two manifests: no one step deletes content and what names it
+    keepsContent: true,
     get: casGet,
     getMany: casGetMany,
     keys: (p = '') => casKeys(p),
@@ -1091,6 +1093,7 @@ export function createObjectLogStore(
 ): BytesStore {
   const run = <T>(fn: (s: BytesStore) => Promise<T>) => transactObjectLogStore(bucket, prefix, s => fn(s[part]), options)
   return {
+    ...(part === 'casStore' ? { keepsContent: true } : {}),
     get: k => run(s => s.get(k)),
     getMany: ks => run(s => s.getMany!(ks)),
     put: (k, v) => run(s => s.put(k, v)),
