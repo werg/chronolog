@@ -7,7 +7,7 @@ import { keysBeside, type KeyOf, MAX_KEYS_ASKED, type WholeKey } from './log-key
 import { KEY_SCHEME, assertKnownOptions, bytesToHex, compareBytes, hexToBytes, optionKeys, perfCount, perfMax, sha256Sync, throwHostFault, utf8, isPrincipalId, principalOf, type KeyHex, type PrincipalId, sameStep, type StepName } from '@chronolog/canonical'
 import { LOG_PRESENCE_TOPIC, logSignalDomain } from './log-signals.js'
 import type { ReferenceResult } from '@chronolog/datalog'
-import { decodeAnyEntry, decodeEntry, encodeKernelCbor, flowRulePermitsRead, readEntry, readVote, voteParts, writingOf, type EntryHead, type EntryPart, type FactLabel, type LogEntry, type NegentropyMessage } from '@chronolog/kernel'
+import { decodeAnyEntry, decodeEntry, flowRulePermitsRead, readEntry, readVote, voteParts, writingOf, type EntryHead, type EntryPart, type FactLabel, type LogEntry, type NegentropyMessage } from '@chronolog/kernel'
 import { claimsIn } from '@chronolog/derivations'
 import { buildProllyTree, diffProllyTreeHashes, mutateProllyTree, proveProllyLookup, proveProllyRange, rangeProllyEntries, type ProllyKeyMode, type ProveProllyRangeQuery } from '@chronolog/prolly'
 import {
@@ -1809,7 +1809,7 @@ export class LogService {
     const log = await this.#getLog(logId), signers = await this.#signersOf(logId, given)
     if (signers?.needsKey() === true) return KEY_NEEDED
     const read = this.#readGiven(logId, genesisRecordOf(log.genesis, AUTHORITY_DOMAIN)!, given, signers)
-    const result = 'ok' in read ? read : await this.#judgeAuthorityEntry(log, read, signers!.holds, options), by = 'ok' in read ? null : read.said!.by as PrincipalId
+    const result = 'ok' in read ? read : await this.#judgeAuthorityEntry(log, read, signers!.holds, options), by = 'ok' in read ? null : read.said!.by
     if (by !== null && this.#allows(log, by, 'read', logId)) return result
     if (result.ok) return { ...result, standing: this.#standingOf(log, by!) }
     // Why, in words, is for those who read the log
@@ -1844,7 +1844,7 @@ export class LogService {
     const prior = this.#registersBeforeInFold(log, fold, authorTime)
     // Who is not on the page writes to it here and now. A clock that is behind would date the entry into a window that is closed for the others.
     // The keys that say who signs may have been away for days: what they send counts from when the service saw it
-    if (authorTime < this.#now() - skew && !isJoined(prior, said.by as PrincipalId) && !said.says.every(s => s.relation.startsWith('signers_'))) {
+    if (authorTime < this.#now() - skew && !isJoined(prior, said.by) && !said.says.every(s => s.relation.startsWith('signers_'))) {
       return { ok: false, code: 'FACT_STALE', nowMs: this.#now(), reason: 'FACT_STALE: a key that is not on the page yet dates its entries by the service clock' }
     }
     await prepareAuthorityHooks({ entries: [said], registers: prior })
@@ -3193,7 +3193,7 @@ export class LogService {
     return this.#run(async () => {
       const log = await this.#getLog(logId)
       await this.#checkDomainRead(log, domain, options?.reader)
-      if (!Array.isArray(names) || names.length > PULL_PAGE_ENTRIES) throw new Error(`ENTRY_NAMES_INVALID: at most ${PULL_PAGE_ENTRIES} names`)
+      if (!Array.isArray(names as unknown) || names.length > PULL_PAGE_ENTRIES) throw new Error(`ENTRY_NAMES_INVALID: at most ${PULL_PAGE_ENTRIES} names`)
       const out = new Map<string, StoredLogEntry>()
       let size = 0
       all: for (let i = 0; i < names.length; i += 64) for (const copies of await Promise.all(names.slice(i, i + 64).map(name => this.#stored(logId, domain, name)))) for (const { row } of copies) {

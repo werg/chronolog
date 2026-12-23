@@ -1,4 +1,3 @@
-import { give, held } from './entries.fixture.js'
 import { describe, expect, it, vi } from 'vitest'
 import { perfCounters } from '@chronolog/canonical'
 import {

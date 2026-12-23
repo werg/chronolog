@@ -41,7 +41,7 @@
  * changed lanes is not covered (`FINALITY_CERTIFICATE_UNSUPPORTED:lane`).
  */
 import { bytesToHex, concatBytes, hexToBytes, sha256Sync, type PrincipalId } from '@chronolog/canonical'
-import { decodeAnyEntry, decodeKernelCbor, encodeKernelCbor, entryId, entryRoot, readEntry, type LogEntry } from '@chronolog/kernel'
+import { decodeKernelCbor, encodeKernelCbor } from '@chronolog/kernel'
 import { decodeWholeEntry, encodeWholeEntry, type WholeEntry } from './entry-log.js'
 import { buildProllyTree, prollyTreeRoot, rangeProllyEntries, type ProllyEntry } from '@chronolog/prolly'
 import { casRef, computeCasHash, parseCasRef, type ContentAddressedStore } from '@chronolog/records'

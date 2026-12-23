@@ -1,4 +1,3 @@
-import { give } from './entries.fixture.js'
 import { describe, expect, it } from 'vitest'
 import { AUTHORITY_DOMAIN } from './datalog-authority.js'
 import { committeePolicy, notaryPolicy } from './log-anchors.js'
