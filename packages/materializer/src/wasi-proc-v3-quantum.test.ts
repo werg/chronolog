@@ -15,7 +15,7 @@ import { clearWarmContinuationInstances, putWasmContinuationProgram } from './wa
 import { wat } from './wasi-proc-v3-test-fixture.js'
 import {
   clearCompiledWasiProcV3Modules, clearPureWasiProcV3Memo, executeWasiProcV3, putWasiProcV3Descriptor, validateWasiProcV3Reads,
-  WASI_PROC_V3_DESCRIPTOR_FORMAT, WASI_PROC_V3_EXCEPTIONS_V1, WASI_PROC_V3_PROFILE,
+  WASI_PROC_V3_DESCRIPTOR_FORMAT, WASI_PROC_V3_PROFILE,
 } from './wasi-proc-v3.js'
 
 /** The test logs' settlement window: long enough for a write to reach the signer on a loaded machine. */
@@ -939,7 +939,7 @@ it('runs a C++ program that throws and catches where it waits, in one quantum or
   const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
   const limits = { maxMemoryBytes: 1024 * 1024, maxFuel: 1_000_000 }
   const descriptor = {
-    format: WASI_PROC_V3_DESCRIPTOR_FORMAT, profile: WASI_PROC_V3_PROFILE, exceptions: WASI_PROC_V3_EXCEPTIONS_V1, ...limits,
+    format: WASI_PROC_V3_DESCRIPTOR_FORMAT, profile: WASI_PROC_V3_PROFILE, ...limits,
     program: await putWasmContinuationProgram(cas, await compileWasmContinuation(cxx, {
       allowWasi: true, maxMemoryBytes: limits.maxMemoryBytes, stackMemoryBytes: 64 * 1024,
     }), 'public'),

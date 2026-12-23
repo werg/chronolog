@@ -152,6 +152,13 @@ function section(id: number, parts: readonly Part[]): Part[] {
   return [[id, ...encodeU32(size)], ...parts]
 }
 
+/** Whether a module throws or catches: exception instructions name a tag, or need one to have been thrown. */
+export function hasWasmExceptions(bytes: Uint8Array): boolean {
+  return hasTags(sectionsOf(bytes))
+}
+
+const hasTags = (sections: readonly Section[]): boolean => sections.some(s => s.id === 13 || (s.id === 2 && importsTag(s.bytes)))
+
 /**
  * Lower every exception-handling instruction. A static module without tags is returned unchanged;
  * a module of a dynamically linked process is always lowered, since an exception from another
@@ -159,7 +166,7 @@ function section(id: number, parts: readonly Part[]): Part[] {
  */
 export function lowerWasmExceptions(bytes: Uint8Array, linking: ExceptionLinking = 'static'): Uint8Array {
   const sections = sectionsOf(bytes)
-  if (linking === 'static' && !sections.some(s => s.id === 13 || (s.id === 2 && importsTag(s.bytes)))) return bytes
+  if (linking === 'static' && !hasTags(sections)) return bytes
   const types: FuncType[] = []
   const funcTypes: number[] = [] // type index of every function, imports first
   const envFunctions = new Set<number>() // function imports from other modules (side modules only)

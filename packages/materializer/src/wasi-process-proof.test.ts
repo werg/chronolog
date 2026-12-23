@@ -2,18 +2,19 @@ import { readFileSync } from 'node:fs'
 import { HostFaultError } from './sandbox-errors.js'
 import { wat } from './wasi-proc-v3-test-fixture.js'
 import { wasiProcessReceiptVerifier, ZK_VERIFY_FUEL } from './wasi-process-verifier.js'
-import { executeWasiProcV3, putWasiProcV3Descriptor, resolveExecutableIdentity, resolveExecutableWasm, WASI_PROC_V3_DESCRIPTOR_FORMAT, WASI_PROC_V3_PROFILE } from './wasi-proc-v3.js'
-import { CAS_BLOB_CHUNK_BYTES, casRef, putBlobDag, putPackageDag } from '@chronolog/records'
+import { executeWasiProcV3, putWasiProcV3Descriptor, resolveExecutableIdentity, resolveExecutableWasm, WASI_PROC_V3_DESCRIPTOR_FORMAT, WASI_PROC_V3_PROFILE, wasiProcV3Build } from './wasi-proc-v3.js'
+import { CAS_BLOB_CHUNK_BYTES, casRef, computeBlobDagHash, putBlobDag, putPackageDag } from '@chronolog/records'
 import { describe, expect, it } from 'vitest'
-import { bytesToHex, hexToBytes, sha256Sync, utf8 } from '@chronolog/canonical'
+import { bytesToBase64, bytesToHex, hexToBytes, sha256Sync, utf8 } from '@chronolog/canonical'
 import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
 import { FoldInterruptedError } from '@chronolog/kernel'
 import { DerivationTable, type DerivationTableOptions } from './derivation-table.js'
 import { type Case, runScenario, type Scenario, scenarioStore, type ScenarioStore, seedDrive } from './wasi-process-proof-fixture.js'
 import { WASI_PROCESS_JET_TRANSLATOR, WASI_PROCESS_REFERENCE_IMAGE_ID, WASI_PROCESS_ZK_COMMAND_SHA256 } from './wasi-process-proof-artifact.js'
+import { lowerWasmExceptions } from './wasm-exception-lowering.js'
 import {
-  parseWasiProcessJournal, putWasiProcessProof, runWasiProcessForProof, verifyWasiProcessProof, wasiProcessJournal, wasiProcessProofBundle, wasiProcessReadsDigest,
-  type WasiProcessJetBuild, type WasiProcessProof,
+  adoptWasiProcessProof, parseWasiProcessJournal, putWasiProcessProof, runWasiProcessForProof, verifyWasiProcessProof, wasiProcessJournal, wasiProcessProofBundle, wasiProcessReadsDigest,
+  type WasiProcessJetBuild, type WasiProcessProof, type WasiProcessRun,
 } from './wasi-process-proof.js'
 
 /**
@@ -51,6 +52,44 @@ describe('wasi-proc-v3 process proof statements', () => {
       expect(result.statement.reads).toBe(wasiProcessReadsDigest(result.invocation.salt, result.observed))
     }, 60_000)
   }
+
+  it('proves a program that throws or catches as the plain module the runtime makes of it, as the command or as a child', async () => {
+    const st = await scenarioStore(scenario('pipe-no-package'))
+    const source = new Uint8Array(readFileSync(new URL('./fixtures/cxx-exceptions/main.wasm', import.meta.url)))
+    const cxx = casRef((await putBlobDag(st.cas, source, 'public')).hash)
+    const lowered = lowerWasmExceptions(source), module = casRef(computeBlobDagHash(lowered))
+    expect(module).not.toBe(cxx)
+    const run = (descriptor: typeof st.descriptor, args: string[]) =>
+      runWasiProcessForProof({ cas: st.cas, descriptor, inputs: { ...st.inputs, args, stdin: 'abc' }, context: st.context, partition: 'public' })
+    const command = await run({ ...st.descriptor, program: cxx }, ['cxx'])
+    expect(command.statement).toMatchObject({ module, metered: bytesToHex(sha256Sync(wasiProcV3Build(source, { maxMemoryBytes: st.descriptor.maxMemoryBytes, lowering: 'static' }))) })
+    expect(command.input.module).toBe(`base64:${bytesToBase64(lowered)}`)
+    const child = await run({ ...st.descriptor, packages: { tool: cxx } }, ['tool', 'pipe', 'x'])
+    expect(child.input.executables.find(e => e.package === cxx)?.module).toBe(`base64:${bytesToBase64(lowered)}`)
+    expect(child.statement.module).toBe(st.descriptor.program)
+
+    // A checker makes the module from the program again: only that one stands for it
+    const proof = (executables: WasiProcessRun['invocation']['executables']) => putWasiProcessProof(st.cas, {
+      engine: 'reference', image: WASI_PROCESS_REFERENCE_IMAGE_ID, receipt: new Uint8Array([1]), journal: command.journal, executables, output: command.output, reads: command.observed,
+    })
+    const adopt = async (executables: WasiProcessRun['invocation']['executables']) =>
+      adoptWasiProcessProof(st.cas, 'public', { ...st.descriptor, program: cxx }, { ...st.inputs, args: ['cxx'], stdin: 'abc' }, await proof(executables), { verifierWasm })
+    await expect(adopt(command.invocation.executables)).rejects.toThrow('WASI_PROCESS_PROOFS_OFF')
+    await expect(adopt(command.invocation.executables.map(e => ({ ...e, module: cxx })))).rejects.toThrow('WASI_PROCESS_MODULE_MISMATCH')
+    await expect(adopt(command.invocation.executables.map(e => ({ ...e, module: st.descriptor.program })))).rejects.toThrow('WASI_PROCESS_EXECUTABLE_MISMATCH')
+  }, 60_000)
+
+  it('proves no run of a program whose exceptions cannot be lowered, or that loads modules', async () => {
+    const st = await scenarioStore(scenario('pipe-no-package'))
+    const run = async (source: string) => {
+      const program = casRef((await putBlobDag(st.cas, wat(source), 'public')).hash)
+      return runWasiProcessForProof({ cas: st.cas, descriptor: { ...st.descriptor, program }, inputs: { ...st.inputs, args: ['x'] }, context: st.context, partition: 'public' })
+    }
+    await expect(run('(module (import "env" "t" (tag $t)) (memory (export "memory") 1) (func (export "_start") (throw $t)))'))
+      .rejects.toThrow('WASI_PROCESS_NOT_PROVABLE:exceptions')
+    await expect(run('(module (import "env" "dlopen" (func (param i32 i32) (result i32))) (memory (export "memory") 1) (table (export "__indirect_function_table") 1 funcref) (func (export "_start")))'))
+      .rejects.toThrow('WASI_PROCESS_NOT_PROVABLE:dynamic_linking')
+  })
 
   it('charges the exact fuel the runtime meter consumed, across query restarts', async () => {
     for (const name of ['filter-count', 'reads-log-sql-user', 'pipe']) {

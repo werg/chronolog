@@ -13,7 +13,7 @@ import { signFact } from '@chronolog/kernel'
 import { buildClaimPart } from '@chronolog/derivations'
 import {
   clearCompiledWasiProcV3Modules, clearPureWasiProcV3Memo, instrumentWasmModule, lowerWasmExceptions, putWasiProcV3Descriptor,
-  QuickJsSandbox, WASI_PROC_V3_BUILD_FORMAT, WASI_PROC_V3_DESCRIPTOR_FORMAT, WASI_PROC_V3_EXCEPTIONS_V1, WASI_PROC_V3_PROFILE, wasiProcV3BuildKey,
+  QuickJsSandbox, WASI_PROC_V3_BUILD_FORMAT, WASI_PROC_V3_DESCRIPTOR_FORMAT, WASI_PROC_V3_PROFILE, wasiProcV3BuildKey,
 } from '@chronolog/materializer'
 import { casRef, computeBlobDagHash, ContentAddressedStore, MemoryBytesStore, putBlobDag, putPackageDag } from '@chronolog/records'
 import { describe, expect, it, type TestContext } from 'vitest'
@@ -74,7 +74,7 @@ async function page(context: TestContext, pin?: Uint8Array) {
   }, 'public')).ref
   const descriptor = await putWasiProcV3Descriptor(a.cas, {
     format: WASI_PROC_V3_DESCRIPTOR_FORMAT, profile: WASI_PROC_V3_PROFILE, program: programRef,
-    maxMemoryBytes: MEMORY, maxFuel: 50_000_000, exceptions: WASI_PROC_V3_EXCEPTIONS_V1,
+    maxMemoryBytes: MEMORY, maxFuel: 50_000_000,
   }, 'public')
   const reducer = await putPackageDag(a.cas, { name: 'test/oneshot-builds', version: '1.0.0', runtime: 'esm-quickjs', exports: { '.': 'index.mjs' },
     files: { 'index.mjs': REDUCER }, builtins: ['chronolog:derive'] }, 'public')

@@ -308,8 +308,8 @@ together (`WASM_TABLE_ENTRIES`). An engine allocates them when it instantiates t
 any fuel is spent. LLVM, the largest program measured, has 41,417.
 
 A crash is an outcome too. A program that executes `unreachable`, divides by zero or leaves its
-memory ends a one-shot run as `wasi:trapped`, with or without `exceptions`. Memory the host could
-not give, or an engine's own stack running out, is the device's failure and is never recorded.
+memory ends a one-shot run as `wasi:trapped`. Memory the host could not give, or an engine's own
+stack running out, is the device's failure and is never recorded.
 
 Not everything mounted under `/pkg` is a program: a package may have no command, or name a file it
 does not have, and a file tree or a text file can be mounted too. As the command itself such a
@@ -528,9 +528,9 @@ A one-shot run and a proc-tree process can make the `chronolog_proc` calls `sql_
 
 ## Exceptions
 
-C++ programs that throw and catch, and C programs that use `setjmp`/`longjmp`, run in both hosts. Build them with wasi-sdk 34 (clang 23) and `-fwasm-exceptions`: `clang++ --target=wasm32-wasip1 -fwasm-exceptions … -lunwind` for C++, `clang --target=wasm32-wasip1 -fwasm-exceptions -mllvm -wasm-enable-sjlj … -lsetjmp` for `setjmp`. Such a binary has both forms of Wasm exception handling: the standard one (`try_table`, `throw`, `throw_ref`, `exnref`) from the compiler, and the legacy one (`try`, `catch`, `catch_all`, `rethrow`, `delegate`) from the sysroot's prebuilt C++ runtime. Both forms are accepted. A one-shot run needs `"exceptions": "wasm-eh-v1"` in its descriptor and refuses exception instructions without it (`wasi:module_rejected`). A proc-tree process is compiled from the same bytes and needs no field.
+C++ programs that throw and catch, and C programs that use `setjmp`/`longjmp`, run in both hosts. Build them with wasi-sdk 34 (clang 23) and `-fwasm-exceptions`: `clang++ --target=wasm32-wasip1 -fwasm-exceptions … -lunwind` for C++, `clang --target=wasm32-wasip1 -fwasm-exceptions -mllvm -wasm-enable-sjlj … -lsetjmp` for `setjmp`. Such a binary has both forms of Wasm exception handling: the standard one (`try_table`, `throw`, `throw_ref`, `exnref`) from the compiler, and the legacy one (`try`, `catch`, `catch_all`, `rethrow`, `delegate`) from the sysroot's prebuilt C++ runtime. Both forms are accepted, in a one-shot run and in a proc-tree process alike.
 
-Neither host executes exception instructions. Before metering, `lowerWasmExceptions` (exported by `@chronolog/materializer` and `@chronolog/peer-session/kernel`) rewrites them as ordinary Wasm. The exception in flight is one mutable `i64` global, holding the tag and its payload. A caught exception (`exnref`) becomes an `i64` local. A `throw` sets the global and branches to the innermost handler, or returns. After each call that may throw, the code checks the global and keeps unwinding. A handler tests its clauses in order and clears the global when one matches. The continuation compiler lowers every program before it instruments it. The one-shot host lowers every program of a `wasm-eh-v1` descriptor, including the programs it spawns.
+Neither host executes exception instructions. Before metering, `lowerWasmExceptions` (exported by `@chronolog/materializer` and `@chronolog/peer-session/kernel`) rewrites them as ordinary Wasm. The exception in flight is one mutable `i64` global, holding the tag and its payload. A caught exception (`exnref`) becomes an `i64` local. A `throw` sets the global and branches to the innermost handler, or returns. After each call that may throw, the code checks the global and keeps unwinding. A handler tests its clauses in order and clears the global when one matches. The continuation compiler lowers every program before it instruments it. So does the one-shot host, for the programs a run spawns too. A program without exceptions is not changed by it.
 
 - A program can stop anywhere: at a wait for input, at the end of a quantum, in a destructor that runs while an exception unwinds, or in a handler. A checkpoint keeps the in-flight exception and the caught ones, so a resume, a fork and a replay continue the same exception.
 - An exception that escapes an exported function traps: `wasi:trapped` in a one-shot run, `wasi:wasm_continuation_guest_trap` in a proc-tree process, whose step is then refused (`proc:wasi:wasm_continuation_guest_trap`). Guest code never sees a host failure, fuel exhaustion or the depth limit as an exception: each one is a trap, which no handler catches.

@@ -86,9 +86,8 @@ import {
  *   context-free global pure-derivation memoization when `reads.pure === true`.
  */
 
-export const WASI_PROC_V3_DESCRIPTOR_FORMAT = 'chronolog-wasi-process-descriptor/v3' as const
+export const WASI_PROC_V3_DESCRIPTOR_FORMAT = 'chronolog-wasi-process-descriptor/v4' as const
 export const WASI_PROC_V3_PROFILE = 'wasi-proc-v3' as const
-export const WASI_PROC_V3_EXCEPTIONS_V1 = 'wasm-eh-v1' as const
 /**
  * The `processes` profile of a run that builds software: a `configure` script starts thousands of
  * processes, so nothing counts them. Each start (`posix_spawn`, `chronolog_proc.spawn`, `fork`)
@@ -130,7 +129,6 @@ export interface WasiProcV3Descriptor {
   readonly image?: string
   /** Whether `chronolog_proc.{log_query,sql_*,source_*}` are enabled for this descriptor. */
   readonly queriesLog?: boolean
-  readonly exceptions?: typeof WASI_PROC_V3_EXCEPTIONS_V1
   readonly processes?: typeof WASI_PROC_V3_PROCESSES_V1
   readonly maxMemoryBytes: number
   readonly maxFuel: number
@@ -250,7 +248,7 @@ export function validateWasiProcV3Descriptor(value: unknown): WasiProcV3Descript
     throw new Error('WASI_PROC_V3_DESCRIPTOR_INVALID')
   }
   for (const k of Object.keys(value)) {
-    if (!['format', 'profile', 'program', 'packages', 'image', 'queriesLog', 'exceptions', 'processes', 'maxMemoryBytes', 'maxFuel'].includes(k)) {
+    if (!['format', 'profile', 'program', 'packages', 'image', 'queriesLog', 'processes', 'maxMemoryBytes', 'maxFuel'].includes(k)) {
       throw new Error('WASI_PROC_V3_DESCRIPTOR_INVALID')
     }
   }
@@ -265,9 +263,6 @@ export function validateWasiProcV3Descriptor(value: unknown): WasiProcV3Descript
     throw new Error('WASI_PROC_V3_DESCRIPTOR_IMAGE_INVALID')
   }
   if (value.queriesLog !== undefined && typeof value.queriesLog !== 'boolean') {
-    throw new Error('WASI_PROC_V3_DESCRIPTOR_INVALID')
-  }
-  if (value.exceptions !== undefined && value.exceptions !== WASI_PROC_V3_EXCEPTIONS_V1) {
     throw new Error('WASI_PROC_V3_DESCRIPTOR_INVALID')
   }
   if (value.processes !== undefined && value.processes !== WASI_PROC_V3_PROCESSES_V1) {
@@ -293,7 +288,6 @@ export function validateWasiProcV3Descriptor(value: unknown): WasiProcV3Descript
     ...(packages !== undefined ? { packages } : {}),
     ...(value.image !== undefined ? { image: value.image } : {}),
     ...(value.queriesLog !== undefined ? { queriesLog: value.queriesLog } : {}),
-    ...(value.exceptions !== undefined ? { exceptions: value.exceptions } : {}),
     ...(value.processes !== undefined ? { processes: value.processes } : {}),
     maxMemoryBytes: value.maxMemoryBytes as number,
     maxFuel: value.maxFuel as number,
@@ -724,8 +718,8 @@ class RunBuilds {
    * lowered: a kept build says whether its source is a dynamic main, so nothing reads that source.
    * Asks for both first, in one wait.
    */
-  takeMain(source: string, maxMemoryBytes: number, allowExceptions: boolean): { readonly dynamic: boolean; readonly root: string; readonly bytes?: Uint8Array } | null {
-    const asked = mainBuildKeys(source, maxMemoryBytes, allowExceptions)
+  takeMain(source: string, maxMemoryBytes: number): { readonly dynamic: boolean; readonly root: string; readonly bytes?: Uint8Array } | null {
+    const asked = mainBuildKeys(source, maxMemoryBytes)
     if (this.builds === undefined && !asked.some(({ key }) => this.pinned.has(key))) return null
     const open = asked.filter(({ key }) => !this.#answers.has(key))
     if (open.length > 0) {
@@ -745,8 +739,8 @@ class RunBuilds {
    * Ask for the builds of main programs not asked for yet, together, and load the small ones. Their
    * bytes are read when one is taken. Answers the sources that have none: those are what a run reads.
    */
-  async askMains(programs: Iterable<{ readonly source: string; readonly maxMemoryBytes: number }>, allowExceptions: boolean): Promise<string[]> {
-    const asked = [...programs].map(({ source, maxMemoryBytes }) => ({ source, keys: mainBuildKeys(source, maxMemoryBytes, allowExceptions).map(({ key }) => key) }))
+  async askMains(programs: Iterable<{ readonly source: string; readonly maxMemoryBytes: number }>): Promise<string[]> {
+    const asked = [...programs].map(({ source, maxMemoryBytes }) => ({ source, keys: mainBuildKeys(source, maxMemoryBytes).map(({ key }) => key) }))
     const open = [...new Set(asked.flatMap(({ keys }) => keys))].filter(key => !this.#answers.has(key))
     const found = await Promise.all(open.map(async key => {
       const root = await this.#find(key)
@@ -861,8 +855,7 @@ function sideBuild(prepared: Uint8Array, maxMemoryBytes: number): Uint8Array {
 }
 
 function mainBuild(bytes: Uint8Array, maxMemoryBytes: number, lowering: Exclude<WasiProcV3Lowering, 'side'>): Uint8Array {
-  const lowered = lowering === 'main' ? lowerWasmExceptions(bytes, 'main') : lowering === 'static' ? lowerWasmExceptions(bytes) : bytes
-  return instrumentWasmModule(lowered, {
+  return instrumentWasmModule(lowerWasmExceptions(bytes, lowering), {
     allowWasiImports: true,
     allowProcImports: true,
     memoryMaxBytes: maxMemoryBytes,
@@ -881,8 +874,8 @@ async function loadSmallBlobs(cas: ContentAddressedStore, roots: readonly string
 }
 
 /** The builds a main program may have been kept as, by how it was lowered. */
-function mainBuildKeys(source: string, maxMemoryBytes: number, allowExceptions: boolean): { readonly lowering: 'main' | 'static' | 'none'; readonly key: string }[] {
-  return (['main', allowExceptions ? 'static' : 'none'] as const).map(lowering => ({ lowering, key: wasiProcV3BuildKey(source, { maxMemoryBytes, lowering }) }))
+function mainBuildKeys(source: string, maxMemoryBytes: number): { readonly lowering: 'main' | 'static'; readonly key: string }[] {
+  return (['main', 'static'] as const).map(lowering => ({ lowering, key: wasiProcV3BuildKey(source, { maxMemoryBytes, lowering }) }))
 }
 
 /** A program where a run finds it: whether the run's partition holds it, and its bytes. */
@@ -898,9 +891,9 @@ const inHand = (bytes: Uint8Array): ProgramSource => ({ held: () => true, read: 
  * for and none is kept.
  */
 function compileV3Module(
-  source: string, program: ProgramSource, maxMemoryBytes: number, allowExceptions: boolean, builds?: RunBuilds, own = false,
+  source: string, program: ProgramSource, maxMemoryBytes: number, builds?: RunBuilds, own = false,
 ): CompiledV3Module {
-  const key = `${source}:${maxMemoryBytes}:${allowExceptions}`
+  const key = `${source}:${maxMemoryBytes}`
   const hit = own ? ownV3Cache.get(key) : compiledV3Cache.get(key)
   if (hit !== undefined && program.held()) {
     if (own) return hit
@@ -909,7 +902,7 @@ function compileV3Module(
     return hit
   }
   // A build kept beyond one run is taken instead of lowering and metering the source again.
-  const stored = own ? null : builds?.takeMain(source, maxMemoryBytes, allowExceptions) ?? null
+  const stored = own ? null : builds?.takeMain(source, maxMemoryBytes) ?? null
   if (stored !== null) {
     const taken = takenV3Cache.get(stored.root)
     if (taken !== undefined) return taken
@@ -921,11 +914,11 @@ function compileV3Module(
     dynamic = stored.dynamic
   } else {
     // A program with exceptions runs lowered, as it does in a resident process: the same fuel,
-    // and no guest handler can catch a host failure. A dynamic main is always lowered, since its
-    // side modules share its in-flight exception.
+    // and no guest handler can catch a host failure. One without them is only metered, but for a
+    // dynamic main, whose side modules share its in-flight exception.
     const bytes = program.read()
     dynamic = isDynamicMain(bytes)
-    const lowering = dynamic ? 'main' : allowExceptions ? 'static' : 'none'
+    const lowering = dynamic ? 'main' : 'static'
     built = mainBuild(bytes, maxMemoryBytes, lowering)
     made = wasiProcV3BuildKey(source, { maxMemoryBytes, lowering })
   }
@@ -941,10 +934,10 @@ function compileV3Module(
   return mod
 }
 
-/** The module a run of `descriptor` runs the program at `source` as. One with a name that is no UTF-8 is refused as any malformed one. */
-function compiledFor(descriptor: WasiProcV3Descriptor, source: string, program: ProgramSource, maxMemoryBytes: number, builds?: RunBuilds, own = false): CompiledV3Module {
+/** The module a run runs the program at `source` as. One with a name that is no UTF-8 is refused as any malformed one. */
+function compiledFor(source: string, program: ProgramSource, maxMemoryBytes: number, builds?: RunBuilds, own = false): CompiledV3Module {
   try {
-    return compileV3Module(source, program, maxMemoryBytes, descriptor.exceptions === WASI_PROC_V3_EXCEPTIONS_V1, builds, own)
+    return compileV3Module(source, program, maxMemoryBytes, builds, own)
   } catch (error) {
     if (error instanceof CanonicalError) throw new WasmModuleRejectedError('name_not_utf8')
     throw error
@@ -2568,7 +2561,7 @@ function runSingleWasmInstance(
     if (!isWasmMagic(bytes)) return ERRNO_NOEXEC
     // A file has no manifest: it runs with the descriptor's cap and its parent's budget.
     return startable(() => ({
-      mod: compiledFor(shared.descriptor, computeBlobDagHash(bytes), inHand(bytes), shared.descriptor.maxMemoryBytes, shared.builds, posixProcesses && shared.vfs.wrote(path)),
+      mod: compiledFor(computeBlobDagHash(bytes), inHand(bytes), shared.descriptor.maxMemoryBytes, shared.builds, posixProcesses && shared.vfs.wrote(path)),
       defaults: {},
       memory: shared.descriptor.maxMemoryBytes,
     })) ?? ERRNO_NOEXEC
@@ -3381,8 +3374,6 @@ function runSingleWasmInstance(
     }
   }
 
-  // Exceptions are lowered to plain Wasm, so no guest handler can catch an import's error.
-  const allowExceptions = shared.descriptor.exceptions === WASI_PROC_V3_EXCEPTIONS_V1 || mod.dynamic
   const dl = deferredDynamicLinkImports()
   // What a program passed and cannot be used is its call's answer. Finding that out costs a host call and what was read of it.
   const refused = (error: GuestCallError): number => { chargeHost(error.read); return error.errno }
@@ -3471,7 +3462,8 @@ function runSingleWasmInstance(
         }
         syncFuelFromWasm()
         const remaining = runtime.fuelGlobal.value as bigint
-        if (remaining < 0n || (!allowExceptions && remaining === 0n)) throw exhausted()
+        // At exactly 0 too: the proof guest classifies a trap alike
+        if (remaining <= 0n) throw exhausted()
         // Under `posix-processes-v1` a fault ends the process that made it, as a signal does, not the run.
         if ((runtime.depthGlobal.value as number) > WASM_MAX_CALL_DEPTH || outOfFrames(exports as WebAssembly.Exports)) {
           if (!child) throw new WasmStackExhaustedError()
@@ -3573,7 +3565,7 @@ async function runWasiProcV3(options: ExecuteWasiProcV3Options, builds: RunBuild
     // Its package's limits apply as in a one-shot run.
     const child = (source: string, program: ProgramSource, defaults: Readonly<Record<string, string>>, limits?: ChronologProgramLimits) => {
       const memory = wasiProgramMemory(descriptor, limits)
-      const mod = compileV3Module(source, program, memory, descriptor.exceptions === WASI_PROC_V3_EXCEPTIONS_V1, builds)
+      const mod = compileV3Module(source, program, memory, builds)
       return {
         module: v3Module(mod, compiling), defaults,
         ...(limits?.maxFuel !== undefined ? { maxFuel: limits.maxFuel } : {}),
@@ -3667,7 +3659,7 @@ async function runWasiProcV3(options: ExecuteWasiProcV3Options, builds: RunBuild
         })
         const memory = wasiProgramMemory(descriptor, exec.limits)
         resolved = {
-          mod: compiledFor(descriptor, exec.wasmHash, exec.program, memory, builds),
+          mod: compiledFor(exec.wasmHash, exec.program, memory, builds),
           defaults: exec.toolEnv ?? {},
           memory,
           ...(exec.limits?.maxFuel === undefined ? {} : { maxFuel: exec.limits.maxFuel }),
@@ -3695,7 +3687,7 @@ async function runWasiProcV3(options: ExecuteWasiProcV3Options, builds: RunBuild
         } catch { /* not held here, or no program: found again if it is started */ }
       }
       // A kept build is the program whole, so only the others are read
-      const unbuilt = await builds?.askMains(programs, descriptor.exceptions === WASI_PROC_V3_EXCEPTIONS_V1) ?? programs.map(({ source }) => source)
+      const unbuilt = await builds?.askMains(programs) ?? programs.map(({ source }) => source)
       await loadSmallBlobs(cas, [...new Set(unbuilt)], readPart)
     }
     const prepare = async (stop: PendingWasmCompileError | MissingDependencyError, ref: string, bin?: string): Promise<void> => {

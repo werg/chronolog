@@ -17,7 +17,7 @@ import { instrumentWasmModule } from './wasm-instrumentation.js'
 import { lowerWasmExceptions } from './wasm-exception-lowering.js'
 import { WASM_COMPILE_BUDGET } from './wasm-compile-budget.js'
 import {
-  clearCompiledWasiProcV3Modules, clearPureWasiProcV3Memo, executeWasiProcV3, wasiProcV3Build, WASI_PROC_V3_DESCRIPTOR_FORMAT, WASI_PROC_V3_EXCEPTIONS_V1,
+  clearCompiledWasiProcV3Modules, clearPureWasiProcV3Memo, executeWasiProcV3, wasiProcV3Build, WASI_PROC_V3_DESCRIPTOR_FORMAT,
   WASI_PROC_V3_PROFILE, type WasiProcV3Descriptor,
 } from './wasi-proc-v3.js'
 
@@ -56,10 +56,10 @@ function store(): WasiProgramBuilds & { readonly kept: Map<string, string>; read
   }
 }
 
-async function runOf(cas: ContentAddressedStore, program: Uint8Array, { exceptions = false, builds }: { exceptions?: boolean; builds?: WasiProgramBuilds } = {}) {
+async function runOf(cas: ContentAddressedStore, program: Uint8Array, builds?: WasiProgramBuilds) {
   const descriptor: WasiProcV3Descriptor = {
     format: WASI_PROC_V3_DESCRIPTOR_FORMAT, profile: WASI_PROC_V3_PROFILE, program: casRef((await putBlobDag(cas, program)).hash),
-    maxMemoryBytes: MEMORY, maxFuel: FUEL, ...(exceptions ? { exceptions: WASI_PROC_V3_EXCEPTIONS_V1 } : {}),
+    maxMemoryBytes: MEMORY, maxFuel: FUEL,
   }
   return executeWasiProcV3({ cas, descriptor, partition: 'public', context: {}, inputs: { args: ['p'], stdin: '123456' }, ...(builds === undefined ? {} : { programBuilds: builds }) })
 }
@@ -69,31 +69,30 @@ afterEach(cold)
 
 describe('one-shot builds', () => {
   it('keeps a run\'s build, and a later cold run takes it: the same outcome, reads and fuel, cold, warm and restored', async () => {
-    for (const [program, exceptions, lowering] of [[counter, false, 'none'], [cxx, true, 'static']] as const) {
+    for (const program of [counter, cxx]) {
       const bytes = new MemoryBytesStore()
       const builds = store()
       cold()
-      const plain = await runOf(new ContentAddressedStore({ store: new MemoryBytesStore() }), program, { exceptions })
+      const plain = await runOf(new ContentAddressedStore({ store: new MemoryBytesStore() }), program)
       expect(plain.output).toMatchObject({ exitCode: 0 })
       cold()
-      const first = await runOf(new ContentAddressedStore({ store: bytes }), program, { exceptions, builds })
+      const first = await runOf(new ContentAddressedStore({ store: bytes }), program, builds)
       expect(first).toEqual(plain)
-      const key = wasiProcV3BuildKey(computeBlobDagHash(program), { maxMemoryBytes: MEMORY, lowering })
+      const key = wasiProcV3BuildKey(computeBlobDagHash(program), { maxMemoryBytes: MEMORY, lowering: 'static' })
       expect(builds.builtKeys).toEqual([key])
       // The build is the source lowered and metered, as the run compiles it.
-      const lowered = lowering === 'static' ? lowerWasmExceptions(program) : program
-      const made = instrumentWasmModule(lowered, { allowWasiImports: true, allowProcImports: true, memoryMaxBytes: MEMORY }).bytes
+      const made = instrumentWasmModule(lowerWasmExceptions(program), { allowWasiImports: true, allowProcImports: true, memoryMaxBytes: MEMORY }).bytes
       const reopened = new ContentAddressedStore({ store: bytes })
       expect(await readBlobDag(reopened, builds.kept.get(key)!.slice('cas:sha256-'.length))).toEqual(made)
-      expect(wasiProcV3Build(program, { maxMemoryBytes: MEMORY, lowering })).toEqual(made)
+      expect(wasiProcV3Build(program, { maxMemoryBytes: MEMORY, lowering: 'static' })).toEqual(made)
       // Warm: the memory cache answers, and the store is not asked.
       const asked = builds.asked.length
-      expect(await runOf(reopened, program, { exceptions, builds })).toEqual(plain)
+      expect(await runOf(reopened, program, builds)).toEqual(plain)
       expect(builds.asked.length).toBe(asked)
       // Restored: a cold cache over the reopened store takes the build.
       cold()
       resetPerfCounters()
-      expect(await runOf(new ContentAddressedStore({ store: bytes }), program, { exceptions, builds })).toEqual(plain)
+      expect(await runOf(new ContentAddressedStore({ store: bytes }), program, builds)).toEqual(plain)
       expect(perfCounters()['wasi-proc-v3.build-taken']).toBe(1)
       expect(builds.builtKeys).toEqual([key])
       expect(perfCounters()['wasi-proc-v3.compile-restart']).toBe(1)
@@ -137,11 +136,11 @@ describe('one-shot builds', () => {
     const builds = store()
     const plain = await runOf(new ContentAddressedStore({ store: new MemoryBytesStore() }), counter)
     cold()
-    const key = wasiProcV3BuildKey(computeBlobDagHash(counter), { maxMemoryBytes: MEMORY, lowering: 'none' })
+    const key = wasiProcV3BuildKey(computeBlobDagHash(counter), { maxMemoryBytes: MEMORY, lowering: 'static' })
     // Another device's build, which this one never received.
     builds.kept.set(key, `cas:sha256-${'ab'.repeat(32)}`)
     resetPerfCounters()
-    await expect(runOf(new ContentAddressedStore({ store: new MemoryBytesStore() }), counter, { builds })).resolves.toEqual(plain)
+    await expect(runOf(new ContentAddressedStore({ store: new MemoryBytesStore() }), counter, builds)).resolves.toEqual(plain)
     expect(perfCounters()['wasi-proc-v3.build-taken']).toBeUndefined()
     expect(builds.builtKeys).toEqual([key])
     expect(builds.kept.get(key)).not.toBe(`cas:sha256-${'ab'.repeat(32)}`)
@@ -153,7 +152,7 @@ describe('one-shot builds', () => {
     const partial = new ContentAddressedStore({ store: new MemoryBytesStore() })
     expect(await partial.put(root.bytes, root.links, 'public')).toBe(hash)
     builds.kept.set(key, casRef(hash))
-    await expect(runOf(partial, counter, { builds })).resolves.toEqual(plain)
+    await expect(runOf(partial, counter, builds)).resolves.toEqual(plain)
     expect(builds.kept.get(key)).not.toBe(casRef(hash))
   })
 
@@ -172,20 +171,20 @@ describe('one-shot builds', () => {
     cold()
     const builds = store()
     const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
-    expect(await runOf(cas, heavy, { builds })).toEqual(plain)
+    expect(await runOf(cas, heavy, builds)).toEqual(plain)
     expect(builds.builtKeys).toEqual([])
     // A stored build over the budget (made before the budget changed, say) is refused the same.
     cold()
-    const key = wasiProcV3BuildKey(computeBlobDagHash(heavy), { maxMemoryBytes: MEMORY, lowering: 'none' })
+    const key = wasiProcV3BuildKey(computeBlobDagHash(heavy), { maxMemoryBytes: MEMORY, lowering: 'static' })
     const made = instrumentWasmModule(heavy, { allowWasiImports: true, allowProcImports: true, memoryMaxBytes: MEMORY }).bytes
     builds.kept.set(key, casRef((await putBlobDag(cas, made)).hash))
-    expect(await runOf(cas, heavy, { builds })).toEqual(plain)
+    expect(await runOf(cas, heavy, builds)).toEqual(plain)
     expect(builds.builtKeys).toEqual([])
   })
 
   it('takes a build the descriptor\'s packages pin, reads no other, and leaves the choice to the caller\'s builds', async () => {
     const make = (program: Uint8Array) => instrumentWasmModule(program, { allowWasiImports: true, allowProcImports: true, memoryMaxBytes: MEMORY }).bytes
-    const key = wasiProcV3BuildKey(computeBlobDagHash(counter), { maxMemoryBytes: MEMORY, lowering: 'none' })
+    const key = wasiProcV3BuildKey(computeBlobDagHash(counter), { maxMemoryBytes: MEMORY, lowering: 'static' })
     /** Prints `no` instead: what a pin that lies about counter's build gives. */
     const other = wasm(`(module
       (import "wasi_snapshot_preview1" "fd_write" (func $write (param i32 i32 i32 i32) (result i32)))
@@ -252,9 +251,9 @@ describe('one-shot builds', () => {
   })
 
   it('takes a pinned build without its source, which a device need not hold; a run that must build reads it', async () => {
-    const key = wasiProcV3BuildKey(computeBlobDagHash(counter), { maxMemoryBytes: MEMORY, lowering: 'none' })
+    const key = wasiProcV3BuildKey(computeBlobDagHash(counter), { maxMemoryBytes: MEMORY, lowering: 'static' })
     const whole = new ContentAddressedStore({ store: new MemoryBytesStore() }), device = new ContentAddressedStore({ store: new MemoryBytesStore() })
-    const build = (await putBlobDag(device, wasiProcV3Build(counter, { maxMemoryBytes: MEMORY, lowering: 'none' }))).hash
+    const build = (await putBlobDag(device, wasiProcV3Build(counter, { maxMemoryBytes: MEMORY, lowering: 'static' }))).hash
     const pkg = (await putPackageDag(whole, {
       runtime: 'wasi-proc-v3', files: { 'bin/p.wasm': counter }, wasm: { entry: 'bin/p.wasm', abi: 'wasi-proc-v3' }, tool: { bin: { p: 'bin/p.wasm' }, builds: { [key]: casRef(build) } },
     })).hash

@@ -1,9 +1,10 @@
 import { isModuleRejection } from './wasm-compile-budget.js'
+import { isDynamicMain } from './wasm-dynamic-linking.js'
 import { assertKnownOptions, base64ToBytes, bytesToBase64, bytesToHex, concatBytes, decodeUtf8, hexToBytes, optionKeys, setOwn, sha256Sync, utf8, compileAsyncFirst, instantiateWasm, WasmModuleCache } from '@chronolog/canonical'
 import { JetRegistry, ZERO_USAGE } from '@chronolog/kernel'
 import { canonicalJson, type JsonValue } from '@chronolog/protocol'
 import {
-  casRef, computeCasHash, parseCasRef, putBlobDag, readMerklePageGraph,
+  casRef, computeBlobDagHash, computeCasHash, parseCasRef, putBlobDag, readMerklePageGraph,
   type CasPartition, type ChronologProgramLimits, type ContentAddressedStore,
 } from '@chronolog/records'
 import { readProofBlob } from './proof-blobs.js'
@@ -15,6 +16,7 @@ import {
   executeWasiProcV3,
   isInlineWasiProcV3Output,
   resolveExecutableIdentity,
+  resolveExecutableWasm,
   wasiProcV3Packages,
   WASI_PROC_V3_PROFILE,
   type ExecuteWasiProcV3Options,
@@ -26,6 +28,7 @@ import {
 import { wasiProcUsers } from './wasi-proc-v3-users.js'
 import { getCommittedVfsChildren, wasiDriveRoot, type VfsEntry } from './wasi-proc-v3-vfs.js'
 import { WASI_PACKAGE_NAME_RE } from './wasi-ext.js'
+import { hasWasmExceptions, lowerWasmExceptions } from './wasm-exception-lowering.js'
 import { FuelMeter, WASM_FUEL_GLOBAL_EXPORT } from './wasm-sandbox.js'
 import { getProllyEntrySync } from '@chronolog/prolly'
 
@@ -50,7 +53,7 @@ export interface WasiProcessStatement {
   readonly format: typeof WASI_PROCESS_JOURNAL_FORMAT
   readonly profile: typeof WASI_PROC_V3_PROFILE
   readonly io: typeof WASI_PROCESS_IO_PROFILE
-  /** `cas:sha256-…` blob DAG root of the executed module bytes. */
+  /** `cas:sha256-…` blob DAG root of the executed module bytes (`wasiProcessProofModule`). */
   readonly module: string
   /** SHA-256 hex of the metered module every engine ran; null when the rewriter rejected it. */
   readonly metered: string | null
@@ -65,7 +68,20 @@ export interface WasiProcessStatement {
   readonly fuel: { readonly limit: number; readonly used: number }
 }
 
-/** A package program a child may run: `resolveProgram(package, bin)`'s module and tool environment. */
+/**
+ * The module a proof names for a program: the program itself, unless it throws or catches. The guest
+ * runs no exception instructions, and neither does the runtime: both run what `lowerWasmExceptions`
+ * makes of it, plain Wasm, so a proof is about that module. Whoever checks a proof makes it from the
+ * program's own bytes again. Throws for exceptions that cannot be lowered (the runtime rejects them).
+ */
+export function wasiProcessProofModule(bytes: Uint8Array): Uint8Array {
+  let throwsOrCatches = false
+  try { throwsOrCatches = hasWasmExceptions(bytes) } catch { /* malformed: rejected as it is, by the guest too */ }
+  if (!throwsOrCatches) return bytes
+  try { return lowerWasmExceptions(bytes) } catch (error) { throw new Error('WASI_PROCESS_NOT_PROVABLE:exceptions', { cause: error }) }
+}
+
+/** A package program a child may run: `resolveProgram(package, bin)`'s module (`wasiProcessProofModule`) and tool environment. */
 export interface WasiProcessExecutable {
   readonly package: string
   readonly bin: string
@@ -422,7 +438,6 @@ export async function runWasiProcessForProof(
 ): Promise<WasiProcessRun> {
   const { descriptor, inputs, cas, context } = options
   const partition: CasPartition = options.partition
-  if (descriptor.exceptions !== undefined) throw new Error('WASI_PROCESS_NOT_PROVABLE:exceptions')
   if (descriptor.processes !== undefined) throw new Error('WASI_PROCESS_NOT_PROVABLE:processes')
   const name = options.moduleName ?? ((_ref: string, bytes: Uint8Array) => `base64:${bytesToBase64(bytes)}`)
   const captured: { bytes: Uint8Array | undefined; fuel: WebAssembly.Global | undefined } & ImportWatch = { bytes: undefined, fuel: undefined, active: 0, violations: [] }
@@ -480,6 +495,7 @@ export async function runWasiProcessForProof(
     result = { output: { rejected: 'wasi:trapped' }, reads: { entries: {}, dirs: {}, log: [], pure: false } }
   }
   if (captured.violations.length > 0) throw new Error(`WASI_PROCESS_NOT_PROVABLE:${captured.violations[0]!}`)
+  if ([...programs.values()].some(p => isDynamicMain(p.bytes))) throw new Error('WASI_PROCESS_NOT_PROVABLE:dynamic_linking')
   // posix/v1 records every write inline: a run whose output the runtime records otherwise
   // (files by reference, or refused as too large) is not provable under it.
   if ((result.output as { rejected?: string }).rejected === 'wasi:output_too_large' ||
@@ -492,11 +508,16 @@ export async function runWasiProcessForProof(
     if (JSON.stringify(ans) !== encoded) throw new Error(`WASI_PROCESS_NOT_PROVABLE:answer_order:${key}`)
   }
   const out = result.output as { rejected?: string }
-  const executables: WasiProcessExecutable[] = [...programs.values()].map(p => ({
-    package: p.ref, bin: p.bin, module: casRef(p.wasmHash), env: { ...p.toolEnv }, ...(p.limits === undefined ? {} : { limits: p.limits }),
+  const modules = new Map([...programs].map(([key, p]) => {
+    const bytes = wasiProcessProofModule(p.bytes)
+    return [key, { ref: casRef(bytes === p.bytes ? p.wasmHash : computeBlobDagHash(bytes)), bytes }] as const
+  }))
+  const executables: WasiProcessExecutable[] = [...programs].map(([key, p]) => ({
+    package: p.ref, bin: p.bin, module: modules.get(key)!.ref, env: { ...p.toolEnv }, ...(p.limits === undefined ? {} : { limits: p.limits }),
   }))
   const args0 = isRecord(inputs) && Array.isArray(inputs.args) && inputs.args.length > 0 ? String(inputs.args[0]) : ''
-  const root = programs.get(`${descriptor.program}\0${args0}`)
+  const rootKey = `${descriptor.program}\0${args0}`
+  const root = programs.get(rootKey)
   // The packages the run mounted: an image's under the descriptor's own (`wasiProcV3Packages`)
   const mounted = { ...descriptor, packages: await wasiProcV3Packages(cas, descriptor, partition) }
   const invocation = normalizeWasiProcessInvocation(mounted, inputs, {
@@ -504,7 +525,8 @@ export async function runWasiProcessForProof(
     ...(root?.limits === undefined ? {} : { programLimits: root.limits }),
   })
   // The statement names the executed wasm blob, also when the descriptor names a package.
-  const moduleRef = root === undefined ? descriptor.program : casRef(root.wasmHash)
+  const rootModule = modules.get(rootKey)
+  const moduleRef = rootModule?.ref ?? descriptor.program
   const metered = captured.bytes === undefined ? null : bytesToHex(sha256Sync(captured.bytes))
   // The root's counter holds what is left of its budget, above the fuel its package's budget keeps back.
   const rootMaxFuel = invocation.programLimits?.maxFuel
@@ -536,13 +558,13 @@ export async function runWasiProcessForProof(
   const users = Object.keys(observed.users ?? {}).sort(jsCompare).map(key => ({ key, value: lookup(key) ?? null }))
   const input: WasiProcessProofInput = {
     format: WASI_PROCESS_INPUT_FORMAT,
-    module: name(moduleRef, root?.bytes ?? new Uint8Array(0)),
+    module: name(moduleRef, rootModule?.bytes ?? new Uint8Array(0)),
     args: invocation.args, env: invocation.env, cwd: invocation.cwd, stdinBase64: bytesToBase64(invocation.stdin),
     timeMs: invocation.timeMs, intentId: invocation.intentId, maxFuel: invocation.maxFuel, maxMemoryBytes: invocation.maxMemoryBytes,
     saltHex: bytesToHex(invocation.salt), packageInodes: invocation.packageInodes, queriesLog: invocation.queriesLog,
     packages: invocation.packages,
-    executables: [...programs.values()].map(p => ({
-      package: p.ref, bin: p.bin, module: name(casRef(p.wasmHash), p.bytes), env: p.toolEnv, ...(limitsDoc(p.limits) === undefined ? {} : { limits: limitsDoc(p.limits)! }),
+    executables: [...programs].map(([key, p]) => ({
+      package: p.ref, bin: p.bin, module: name(modules.get(key)!.ref, modules.get(key)!.bytes), env: p.toolEnv, ...(limitsDoc(p.limits) === undefined ? {} : { limits: limitsDoc(p.limits)! }),
     })),
     ...(invocation.programLimits === undefined ? {} : { programLimits: invocation.programLimits }),
     writes: invocation.writes,
@@ -803,15 +825,18 @@ export async function adoptWasiProcessProof(
   proof: WasiProcessProof,
   options: WasiProcessProofOptions = {},
 ): Promise<AdoptedWasiProcess> {
-  if (descriptor.exceptions !== undefined) throw new Error('WASI_PROCESS_NOT_PROVABLE:exceptions')
   if (descriptor.processes !== undefined) throw new Error('WASI_PROCESS_NOT_PROVABLE:processes')
   if (proof.outputRef === undefined || proof.readsRef === undefined) throw new Error('WASI_PROCESS_PROOF_INCOMPLETE')
   const executables = parseExecutables(proof.executables)
   for (const e of executables) {
-    // The package node names the module and its limits; its bytes are not needed to bind the proof.
+    // The package node names the module and its limits; its bytes are needed only where the proof
+    // names another module, which must be the one made of a program that throws or catches.
     // The limits a proof ran each program with must be its package's own.
-    const exec = resolveExecutableIdentity(cas, e.package, partition, e.bin === '' ? undefined : e.bin)
-    if (casRef(exec.wasmHash) !== e.module || stableJson({ ...(exec.toolEnv ?? {}) }) !== stableJson({ ...e.env }) ||
+    const bin = e.bin === '' ? undefined : e.bin
+    const exec = resolveExecutableIdentity(cas, e.package, partition, bin)
+    const named = casRef(exec.wasmHash) === e.module ||
+      casRef(computeBlobDagHash(wasiProcessProofModule(resolveExecutableWasm(cas, e.package, partition, bin).bytes))) === e.module
+    if (!named || stableJson({ ...(exec.toolEnv ?? {}) }) !== stableJson({ ...e.env }) ||
         stableJson((limitsDoc(exec.limits) ?? null) as JsonValue) !== stableJson((limitsDoc(e.limits) ?? null) as JsonValue)) {
       throw new Error('WASI_PROCESS_EXECUTABLE_MISMATCH')
     }

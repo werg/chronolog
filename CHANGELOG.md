@@ -8,6 +8,8 @@ upgrading **On-Log** pinned standard modules / deterministic-core versions.
 
 ### Outer shell
 
+- **Breaking: every one-shot run takes programs that throw and catch.** The descriptor field `exceptions` and `WASI_PROC_V3_EXCEPTIONS_V1` are gone, and the format is `chronolog-wasi-process-descriptor/v4`: a program with exceptions, refused without the field until now, runs, so results of older versions are not found again and descriptors of the older format are refused. A program without exceptions runs as before, with the same fuel. Its proof makes the same statement. A program that throws or catches can be proven too: the statement names the plain module the runtime runs in its place, which a checker makes from the program again (`wasiProcessProofModule`). `WasiProcV3Lowering` has no `none` any more, so an image makes its pinned builds again.
+
 ### On-log modules
 
 ## [0.3.9] - 2026-12-23
