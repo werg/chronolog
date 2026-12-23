@@ -3149,10 +3149,10 @@ export class LogService {
     return this.#run(async () => {
       const log = await this.#getLog(logId)
       await this.#checkDomainRead(log, domain, options?.reader)
-      if (!Array.isArray(names as unknown) || names.length > PULL_PAGE_ENTRIES) throw new Error(`ENTRY_NAMES_INVALID: at most ${PULL_PAGE_ENTRIES} names`)
+      if (!Array.isArray(names) || names.length > PULL_PAGE_ENTRIES) throw new Error(`ENTRY_NAMES_INVALID: at most ${PULL_PAGE_ENTRIES} names`)
       const out = new Map<string, StoredLogEntry>()
       let size = 0
-      all: for (let i = 0; i < names.length; i += 64) for (const copies of await Promise.all(names.slice(i, i + 64).map(name => this.#stored(logId, domain, name)))) for (const { row } of copies) {
+      all: for (let i = 0; i < names.length; i += 64) for (const copies of await Promise.all(names.slice(i, i + 64).map((name: string) => this.#stored(logId, domain, name)))) for (const { row } of copies) {
         if (out.has(row.copy)) continue
         size += encodeRecord(row).length
         if (out.size > 0 && size > LOG_BATCH_BYTES) break all
