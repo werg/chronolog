@@ -37,9 +37,19 @@ This is tested, not proved: random programs, chunks that end after every few cal
 | Calls within the first 200 units | One comparison and two additions each |
 | Deeper calls, nothing moved | About twice the time |
 | Frames that move | About 0.3 microseconds each, there and back |
-| Building | About two minutes for a checker of 1.3 MB |
+| Building | Two to three minutes for a checker of 1.3 or 7.2 MB |
 
-Measured with a proof checker on a busy machine. A term nested 100 deep cost nothing measurable, one nested 1,000 deep six times as much.
+Measured with the AnTT proof checker:
+
+| | Before | After |
+|---|---|---|
+| Its standard library, 6,063 items | 0.51 s | 0.66 s |
+| Another archive of the same size | 0.51 s | 0.80 s |
+| The module (7,897 functions twice) | 7.2 MB | 16.8 MB |
+| A term nested 100 deep (small checker, busy machine) | | no measurable difference |
+| A term nested 1,000 deep (the same) | 1.6 s | 9.8 s |
+
+One run each. Verdict and text were the same in every case, also for two damaged archives. Building the large module took 161 s and 870 MB.
 
 ## Limits
 
