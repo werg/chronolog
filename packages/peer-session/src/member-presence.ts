@@ -18,6 +18,12 @@ export interface PresencePolicy {
   readonly settleMs: number
   /** Of how many enrolled one may lie: 10 for a tenth. Those who lie may always be awake, so it counts those enrolled and not those present. */
   readonly oneLiarIn: number
+  /**
+   * For how long after enrolling somebody is new (the domain's `noticeMs`). Of those who are new, no
+   * more validate at once than may lie. So whoever admits members cannot take the domain over by
+   * admitting many: they count one after another, or after the time in which others can object.
+   */
+  readonly newForMs: number
 }
 
 /** "These have answered me in this period", by a member present in it. */
@@ -36,8 +42,12 @@ export function presencePolicyProblem(p: PresencePolicy): string | null {
   return null
 }
 
-/** How many of `enrolled` members may lie. */
-export const liarsAmong = (policy: Pick<PresencePolicy, 'oneLiarIn'>, enrolled: number): number => Math.floor(enrolled / policy.oneLiarIn)
+/**
+ * How many of `enrolled` members may lie: at least one wherever there are enough others to stand
+ * it. With none reckoned with, a single signer that shows two chains could split the replicas.
+ */
+export const liarsAmong = (policy: Pick<PresencePolicy, 'oneLiarIn'>, enrolled: number): number =>
+  enrolled < 4 ? 0 : Math.max(1, Math.floor(enrolled / policy.oneLiarIn))
 
 export interface Presence {
   readonly segments: readonly SignerSegment[]
@@ -60,7 +70,8 @@ export interface Presence {
 export function presentSegments(input: {
   readonly policy: PresencePolicy
   readonly first: readonly string[]
-  readonly enrolledAt: (atMs: number) => ReadonlySet<string>
+  /** Who is enrolled at a time that is final, each with since when. */
+  readonly enrolledAt: (atMs: number) => ReadonlyMap<string, number>
   readonly lists: readonly PresenceList[]
   readonly finalThroughMs: number | null
 }): Presence {
@@ -75,7 +86,8 @@ export function presentSegments(input: {
     const held = byPeriod.get(period)
     if (held === undefined) byPeriod.set(period, [l]); else held.push(l)
   }
-  let present = [...new Set(input.first)].sort()
+  const first = new Set(input.first)
+  let present = [...first].sort()
   const segments: SignerSegment[] = [{ from: Number.NEGATIVE_INFINITY, signers: present, liars: liarsAmong(policy, present.length) }]
   const carriedOver: number[] = []
   for (let period = 0; ; period++) {
@@ -93,7 +105,10 @@ export function presentSegments(input: {
         by.add(l.by)
       }
     }
-    const renewed = [...word].filter(([, by]) => by.size > liars).map(([who]) => who).sort()
+    const since = (who: string) => enrolled.get(who)!, isNew = (who: string) => !first.has(who) && since(who) > settled - policy.newForMs
+    const answered = [...word].filter(([, by]) => by.size > liars).map(([who]) => who)
+    const recent = answered.filter(isNew).sort((a, b) => since(a) - since(b) || (a < b ? -1 : 1)).slice(0, liars)
+    const renewed = [...answered.filter(who => !isNew(who)), ...recent].sort()
     if (renewed.length > 3 * liars && renewed.length > 0) present = renewed
     else {
       present = present.filter(who => enrolled.has(who))

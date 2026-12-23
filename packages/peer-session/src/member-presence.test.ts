@@ -2,11 +2,11 @@ import { describe, expect, it } from 'vitest'
 import { acceptWeight, refuseWeight } from './log-anchors.js'
 import { liarsAmong, presentSegments, type PresenceList, type PresencePolicy } from './member-presence.js'
 
-const POLICY: PresencePolicy = { startMs: 1_000, periodMs: 100, settleMs: 30, oneLiarIn: 10 }
+const POLICY: PresencePolicy = { startMs: 1_000, periodMs: 100, settleMs: 30, oneLiarIn: 10, newForMs: 1_000 }
 const names = (n: number, prefix = 'm') => Array.from({ length: n }, (_, i) => prefix + String(i).padStart(3, '0'))
 const all = names(20)
 const run = (lists: readonly PresenceList[], finalThroughMs: number | null, o: { first?: readonly string[]; enrolled?: readonly string[]; policy?: PresencePolicy } = {}) =>
-  presentSegments({ policy: o.policy ?? POLICY, first: o.first ?? all, enrolledAt: () => new Set(o.enrolled ?? all), lists, finalThroughMs })
+  presentSegments({ policy: o.policy ?? POLICY, first: o.first ?? all, enrolledAt: () => new Map((o.enrolled ?? all).map((m, i) => [m, m.startsWith('z') ? 1_000 + i : 0])), lists, finalThroughMs })
 /** Everybody in `by` lists everybody in `answered`, in the period that begins at `at`. */
 const lists = (by: readonly string[], answered: readonly string[], atMs = 1_010): PresenceList[] => by.map(b => ({ by: b, atMs, answered }))
 const last = (p: ReturnType<typeof run>) => p.segments.at(-1)!.signers
@@ -46,6 +46,13 @@ describe('members who validate while present', () => {
     expect(last(run(lists(all, all.slice(1, 5)), 1_070, { enrolled }))).toEqual(all.slice(1, 5))
     expect(run([], 1_270).carriedOver).toEqual([1_100, 1_200, 1_300])
   })
+  it('lets no more new members validate at once than may lie, the oldest first', () => {
+    const flood = names(60, 'z'), enrolled = [...all, ...flood], p = run(lists(all, enrolled), 1_070, { enrolled })
+    // 80 enrolled: eight may lie
+    expect(last(p)).toEqual([...all, ...flood.slice(0, 8)])
+    const later = presentSegments({ policy: { ...POLICY, newForMs: 20 }, first: all, enrolledAt: () => new Map(enrolled.map(m => [m, 1_000])), lists: lists(all, enrolled), finalThroughMs: 1_070 })
+    expect(last(later)).toHaveLength(80)
+  })
   it('works for one machine alone, which has nobody to answer', () => {
     const p = run([], 1_170, { first: ['a'], enrolled: ['a'] })
     expect(p.segments.map(s => s.signers)).toEqual([['a'], ['a'], ['a']])
@@ -72,6 +79,6 @@ describe('members who validate while present', () => {
   it('refuses a policy in which a third or more may lie, or that leaves no time to settle', () => {
     expect(() => run([], 0, { policy: { ...POLICY, oneLiarIn: 3 } })).toThrow('PRESENCE_POLICY_INVALID')
     expect(() => run([], 0, { policy: { ...POLICY, settleMs: 100 } })).toThrow('PRESENCE_POLICY_INVALID')
-    expect(liarsAmong(POLICY, 9)).toBe(0)
+    expect([1, 3, 4, 19, 20, 100].map(n => liarsAmong(POLICY, n))).toEqual([0, 0, 1, 1, 2, 10])
   })
 })

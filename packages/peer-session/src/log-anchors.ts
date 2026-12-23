@@ -228,18 +228,6 @@ export function refuseQuorumOf(policy: Pick<ResolvedSettlement, 'quorum' | 'equi
   return w - quorumOf(policy.quorum, w) + 1 + equivocatorsOf(policy, w)
 }
 
-// --- The edge of a window ---
-
-/** What the edge of a window goes by (docs/FINALITY.md): the window, and the steps after it. */
-export type EdgePolicy = Pick<ResolvedSettlement, 'quorum' | 'slackMs' | 'equivocators'> & {
-  /**
-   * How long word from one honest signer to all others may take, the difference between their clocks
-   * and the wait before they sign included. Absent, a window has no edge: a fact that half of the
-   * signers saw in time and half did not can stay undecided for good.
-   */
-  readonly stepMs?: number
-}
-
 /** The most signers of `seg` that may lie together: as many of the lightest as weigh at most what the policy tolerates. */
 export function mostLiars(policy: Pick<ResolvedSettlement, 'quorum' | 'equivocators'>, seg: SignerSegment): number {
   let left = liarsOf(policy, seg), n = 0
@@ -249,34 +237,6 @@ export function mostLiars(policy: Pick<ResolvedSettlement, 'quorum' | 'equivocat
     n++
   }
   return n
-}
-
-/** The steps after a window: one more than may lie, so that an honest signer is among those a late listing rests on. A signer alone needs none. */
-export function edgeSteps(policy: EdgePolicy, seg: SignerSegment): number {
-  return policy.stepMs === undefined || seg.signers.length < 2 ? 0 : mostLiars(policy, seg) + 1
-}
-
-/** How long after a fact's author time a signer's word on it is its last. */
-export function closesAfterMs(policy: EdgePolicy, seg: SignerSegment): number {
-  return policy.slackMs + edgeSteps(policy, seg) * (policy.stepMs ?? 0)
-}
-
-/**
- * How many other signers of `seg` must have listed a fact of author time `t` before an honest signer
- * lists it at `atMs` (Dolev and Strong): none while the window is open, `r` in step `r` after it. A
- * signer that was away and signs only after the last step needs as many as in the last step: one of
- * them is honest, and then all honest signers that were there have listed it.
- */
-export function listersNeeded(policy: EdgePolicy, seg: SignerSegment, t: number, atMs: number): number {
-  const over = atMs - t - policy.slackMs, steps = edgeSteps(policy, seg)
-  if (over <= 0 || steps === 0) return 0
-  return Math.min(steps, policy.stepMs! > 0 ? Math.ceil(over / policy.stepMs!) : steps)
-}
-
-/** Whether `me` lists a fact of author time `t` at `atMs`, `listers` being all it knows to have signed a listing (`AnchorBook.listers`). */
-export function mayList(policy: EdgePolicy, seg: SignerSegment, me: string, t: number, atMs: number, listers: Iterable<string>): boolean {
-  const others = new Set(listers)
-  return seg.signers.filter(s => s !== me && others.has(s)).length >= listersNeeded(policy, seg, t, atMs)
 }
 
 // --- Statements ---
@@ -990,7 +950,7 @@ function deadlineOf(atMs: readonly number[], length: number, at: number): number
  * refusal quorum vetoes it (`AnchorBook.vetoesThrough`); times at or before a checkpoint floor and
  * before the genesis block nothing either.
  */
-function hiddenRefusedThrough(input: Parameters<typeof decideDomain>[0]): (id: string) => number {
+function hiddenRefusedThrough(input: Parameters<typeof decideDomain>[0], slack: number): (id: string) => number {
   const { book, policy, segments } = input
   const free = Math.max(input.floor ?? Number.NEGATIVE_INFINITY, (input.genesisMs ?? Number.NEGATIVE_INFINITY) - 1)
   return id => {
@@ -999,7 +959,7 @@ function hiddenRefusedThrough(input: Parameters<typeof decideDomain>[0]): (id: s
       const seg = segments[i]!
       const end = i + 1 < segments.length ? segments[i + 1]!.from - 1 : Number.POSITIVE_INFINITY
       const w = segmentWeight(seg)
-      const bound = w === 0 ? Number.NEGATIVE_INFINITY : weightedAt(seg, s => book.vetoesThrough(s, id, closesAfterMs(policy, seg)), refuseWeight(policy, seg))
+      const bound = w === 0 ? Number.NEGATIVE_INFINITY : weightedAt(seg, s => book.vetoesThrough(s, id, slack), refuseWeight(policy, seg))
       if (Math.max(bound, free) < end) { through = Math.max(bound, seg.from - 1); break }
       through = end
     }
@@ -1104,7 +1064,7 @@ export interface DomainDecisions {
  */
 export function decideDomain(input: {
   readonly book: AnchorVotes
-  readonly policy: EdgePolicy
+  readonly policy: Pick<ResolvedSettlement, 'quorum' | 'slackMs' | 'equivocators'>
   readonly facts: readonly HeldFact[]
   readonly segments: readonly SignerSegment[]
   readonly signersKnownThrough: number
@@ -1125,6 +1085,7 @@ export function decideDomain(input: {
   readonly genesisMs?: number
 }): DomainDecisions {
   const { book, policy, segments } = input
+  const slack = policy.slackMs
   const facts = [...input.facts].sort((a, b) => a.t - b.t || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0))
   const segmentAt = (t: number): SignerSegment | null => {
     if (t > input.signersKnownThrough) return null
@@ -1136,7 +1097,7 @@ export function decideDomain(input: {
   const sealedBound = (seg: SignerSegment): number => {
     const w = segmentWeight(seg)
     if (w === 0) return Number.NEGATIVE_INFINITY
-    return weightedAt(seg, s => book.latestAtMs(s), refuseWeight(policy, seg)) - closesAfterMs(policy, seg)
+    return weightedAt(seg, s => book.latestAtMs(s), refuseWeight(policy, seg)) - slack
   }
   // The cut condition (ii): every time up to it is sealed by signers of its segment weighing the refusal quorum
   let sealedThrough = Math.min(input.ceiling ?? Number.POSITIVE_INFINITY, input.signersKnownThrough)
@@ -1151,9 +1112,8 @@ export function decideDomain(input: {
   // The weight accepting and vetoing: each signer of the segment counts once, with its weight
   const tally = (seg: SignerSegment, aliases: readonly string[], t: number) => {
     let accepts = 0, vetoes = 0
-    const after = closesAfterMs(policy, seg)
     for (let i = 0; i < seg.signers.length; i++) {
-      const vote = book.vote(seg.signers[i]!, aliases, t, after)
+      const vote = book.vote(seg.signers[i]!, aliases, t, slack)
       if (vote === 'accept') accepts += signerWeight(seg, i)
       else if (vote === 'veto') vetoes += signerWeight(seg, i)
     }
@@ -1184,7 +1144,7 @@ export function decideDomain(input: {
   // fetched, unless it is refused already: a refused fact never folds, so a late listing of one (a
   // minority signer's, after the others' windows closed) moves nothing, and the cut never goes back
   const held = new Set(facts.flatMap(f => f.aliases))
-  const refusedThrough = hiddenRefusedThrough(input)
+  const refusedThrough = hiddenRefusedThrough(input, slack)
   for (const [id, times] of book.listed()) {
     if (held.has(id) || input.decidedElsewhere?.has(id) === true) continue
     for (const t of times) {
@@ -1205,7 +1165,7 @@ export function decideDomain(input: {
   const waitingOn: string[] = []
   const next = segmentAt(finalThroughMs === null ? Number.NEGATIVE_INFINITY : finalThroughMs + 1) ?? segments.at(-1)
   if (next !== undefined) {
-    const target = (finalThroughMs ?? (facts[0]?.t ?? 0) - 1) + 1 + closesAfterMs(policy, next)
+    const target = (finalThroughMs ?? (facts[0]?.t ?? 0) - 1) + 1 + slack
     for (const s of next.signers) if (!(book.latestAtMs(s) >= target)) waitingOn.push(s)
   }
   return { decisions, finalThroughMs: finalThroughMs === null ? null : finalThroughMs, waitingOn }

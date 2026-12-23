@@ -187,19 +187,31 @@ Signers never have to agree on a sequence, because the order is authored.
 
 A fact that reaches half of the signers just before its window closes and the other half just after
 has neither quorum, votes never change, and it stays undecided for good, with everything after it.
-One author can do that on purpose. After the window therefore come `L + 1` steps of `stepMs`, `L` the
-most signers that may lie (`mostLiars`). **In step `r` an honest signer still lists a fact only if
-`r` others have signed a listing of it** (`mayList`), and hands those on with its own. In the last
-step one of them is honest, and told everybody. So the honest signers all list it, or none does, and
-what one of them had in time gets in (Dolev and Strong). A step is as long as word between honest
-signers takes, the difference between their clocks and the wait before they sign included.
+One author can do that on purpose, and a slow connection does it by itself: with two of three
+closers left, one lists a fact and the other signs past it.
 
-Whose listings a signer goes by includes those of signers that show two chains (`AnchorBook.listers`):
-one that could take its word back that way would split the honest signers in the last step.
+So signers close a window in rounds (`window-rounds.ts`). **One vote a round, and nobody starts the
+next round before it has votes of this one from enough others to decide together with it.** With `L`
+the most signers that may lie (`mostLiars`), a window closes `2 (L + 1)` rounds after a signer's
+clock has passed it. While it is open a signer lists whatever it holds. After that it lists a fact
+only on the signed word of others: one of them in the first two rounds, two in the next two, and so
+on (`listersNeeded`). In the last two one of them is honest, and told everybody. So the honest
+signers all list it or none does (after Dolev and Strong), and what one of them had in time gets in.
 
-`decideDomain` closes a window after `slackMs` and these steps (`closesAfterMs`) where its policy has
-a `stepMs`. **Not wired yet:** no domain's policy can name one, the Rust verifier does not know it,
-and signers do not go by `mayList`.
+- While a connection is down, the rounds stand still. It holds things up for as long as it lasts.
+- After days in which nobody wrote, one round takes a signer to its present clock.
+- A round lasts at least `roundMs`, so that slower signers are heard as well.
+- Whose word a signer goes by includes signers that show two chains (`AnchorBook.listers`): one that
+  could take its word back that way would split the honest signers in the last round.
+
+**Decided for certain** is a fact if word between honest signers takes less than a round, or if just
+enough signers are left to decide and none of them lies or stops for good. If more are left and some
+are slower than a round, a fact can still stay undecided. No two replicas ever decide differently.
+
+**A log that stands still from before stays so.** Its votes are cast. It goes on when a missing
+signer comes back and votes, or by a recovery.
+
+**Not wired yet:** signers do not go by it, and a vote has no field yet for what it closes.
 
 ### Members who validate while present
 
