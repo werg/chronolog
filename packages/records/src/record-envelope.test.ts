@@ -26,7 +26,7 @@ describe('shared durable record envelope', () => {
     ]
     for (const raw of invalid) await expect(decodeRecordValue('key', raw, 'RECORD_CORRUPT')).rejects.toThrow('RECORD_CORRUPT')
     await expect(decodeRecordValue('key', new Uint8Array(MAX_RECORD_ENVELOPE_BYTES + 1), 'RECORD_CORRUPT')).rejects.toThrow('RECORD_CORRUPT')
-    await expect(encodeRecordValue('', data)).rejects.toThrow('OPFS_KEY_INVALID')
-    await expect(encodeRecordValue('a'.repeat(4097), data)).rejects.toThrow('OPFS_KEY_INVALID')
+    await expect(encodeRecordValue('', data)).rejects.toThrow('RECORD_KEY_INVALID')
+    await expect(encodeRecordValue('a'.repeat(4097), data)).rejects.toThrow('RECORD_KEY_INVALID')
   })
 })

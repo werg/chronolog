@@ -594,11 +594,6 @@ export interface WasiProcessProof {
   readonly readsRef?: string
 }
 
-export interface WasiProcessProofPacket {
-  readonly certificate: WasiProcessProof
-  readonly nodes: readonly { readonly hash: string; readonly bytes: Uint8Array }[]
-}
-
 /**
  * A self-contained form of a certificate for `zk verify`: each blob it names, by reference
  * (base64). The command checks every blob against its blob DAG reference.

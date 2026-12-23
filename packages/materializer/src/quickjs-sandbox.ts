@@ -440,7 +440,7 @@ export interface ReducerInvocationInput {
   readonly perfLabel?: string
   /**
    * True only for local, non-consensus reads (UI `query()`/`describe()`): enables the wall-clock
-   * watchdog (`OperationalTimeoutError`) and runtime pooling. Consensus calls (reduce, onConflict,
+   * watchdog (`OperationalTimeoutError`) and runtime pooling. Consensus calls (reduce,
    * nested queries) leave it unset: they are bounded by fuel alone
    * and run in a fresh QuickJS runtime so GC/memory-limit behaviour is history-independent.
    */

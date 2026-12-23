@@ -1021,4 +1021,3 @@ export function canBeFinal(finality: Pick<DomainFinality, 'policy' | 'sequence'>
 
 export type FactStatus = 'provisional' | 'accepted' | 'final' | 'refused' | 'unknown'
 
-export interface ForeignImportCut { readonly cutTimeMs: number; readonly root: string }

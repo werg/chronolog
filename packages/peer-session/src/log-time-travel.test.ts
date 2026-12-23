@@ -234,7 +234,7 @@ describe('reading the machine at a past moment', () => {
         if (key === 'invoke') return (input: ReducerInvocationInput) => {
           if (input.method !== 'derive') return target.invoke(input)
           runs.count++
-          return runs.failing ? Promise.resolve({ ok: false, code: 'vm:prelude_failed' }) : target.invoke(input)
+          return runs.failing ? Promise.resolve({ ok: false, code: 'vm:something_new' }) : target.invoke(input)
         }
         const v = (target as unknown as Record<string | symbol, unknown>)[key]
         return typeof v === 'function' ? (v as (...a: unknown[]) => unknown).bind(target) : v
@@ -262,7 +262,7 @@ export default { reduce(state, tx, ctx) { return { ok: true, state: derive({ fn:
     runs.failing = true
     const step = computeFactId((await session.authorCommand({ domain: 'd', topic: 'calc', command: 'calc', input: { a: 21 } })).fact)
     await session.syncWithHost()
-    expect(session.interruptedFolds.get('d')?.message).toMatch(/vm:prelude_failed/u)
+    expect(session.interruptedFolds.get('d')?.message).toMatch(/vm:something_new/u)
     runs.failing = false
     const before = runs.count
     // The read of the past goes on from the live fold's engines, but with programs that never run:
