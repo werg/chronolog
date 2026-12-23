@@ -132,16 +132,16 @@ describe('a page draws from a picture', () => {
 
 describe('which picture', () => {
   const own = (throughMs: number | null, unsent = false): PictureSet => ({ by: 'device', pictures: [picture({ throughMs })], unsent })
-  const published = (throughMs: number): PictureSet => ({ by: 'signer', pictures: [picture({ throughMs })] })
+  const published = (throughMs: number): PictureSet => ({ by: 'page', pictures: [picture({ throughMs })] })
   const order = (a: PictureSet | null, b: PictureSet | null): string[] => picturesInOrder(a, b).map(s => s.by)
   it('takes the newer by its place in the log, and never one without this device\'s unsent writes', () => {
-    expect(order(own(5), published(9))).toEqual(['signer', 'device'])
-    expect(order(own(9), published(5))).toEqual(['device', 'signer'])
+    expect(order(own(5), published(9))).toEqual(['page', 'device'])
+    expect(order(own(9), published(5))).toEqual(['device', 'page'])
     // The same final part: the device's own may have more on top
-    expect(order(own(5), published(5))).toEqual(['device', 'signer'])
-    expect(order(own(null), published(1))).toEqual(['signer', 'device'])
+    expect(order(own(5), published(5))).toEqual(['device', 'page'])
+    expect(order(own(null), published(1))).toEqual(['page', 'device'])
     expect(order(own(1, true), published(9))).toEqual(['device'])
-    expect(order(null, published(1))).toEqual(['signer'])
+    expect(order(null, published(1))).toEqual(['page'])
     expect(order(null, null)).toEqual([])
   })
 
@@ -154,8 +154,8 @@ describe('which picture', () => {
     expect(await by({ logId: 'other' })).toEqual([])
     expect(await by({ programs: new Map([['messages', 'p']]) })).toEqual(['device'])
     expect(await by({ programs: new Map([['messages', 'newer']]) })).toEqual([])
-    const set = { by: 'signer', pictures: [picture({ throughMs: 9 })] }
-    expect(await by({ published: set })).toEqual(['signer', 'device'])
+    const set: PictureSet = { by: 'page', pictures: [picture({ throughMs: 9 })] }
+    expect(await by({ published: set })).toEqual(['page', 'device'])
     expect(await by({ published: set, programs: new Map([['messages', 'newer']]) })).toEqual([])
     expect(await by({ published: Promise.reject(new Error('unsigned')) })).toEqual(['device'])
     store.rows.set([...store.rows.keys()][0]!, '{')

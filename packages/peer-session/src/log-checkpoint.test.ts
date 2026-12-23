@@ -1313,7 +1313,7 @@ describe('checkpoints: a reader starts from the newest trusted checkpoint, not f
     // One that names none, where author times are hidden, is no checkpoint of this domain
     const { settled: _settled, ...bare } = (await app.session.exportCheckpoint('app'))!.header
     const stateRoot = checkpointStateRoot(bare), { throughMs } = bare
-    const claim = signCheckpointClaim(owner, { logId: genesis.logId, domain: 'app', throughMs, stateRoot })
+    const claim = signCheckpointClaim(owner, { picture: null, logId: genesis.logId, domain: 'app', throughMs, stateRoot })
     const bundle = encodeCheckpointBundle({ header: bare, first: [], programs: [] })
     expect(await reader.session.installCheckpoints([{ checkpoint: { throughMs, stateRoot, claim }, bundle }])).toMatchObject({ installed: [], refused: [{ domain: 'app', reason: 'CHECKPOINT_HEADS_INVALID' }] })
     for (const s of [reader, app]) await s.close()
@@ -1381,7 +1381,7 @@ describe('checkpoints with no service: peers only', () => {
     const authority = a.heldFacts(AUTHORITY_DOMAIN)!
     const sign = (signer: LogPrincipalIdentity) => ({
       throughMs: bundle.header.throughMs, stateRoot: bundle.stateRoot,
-      claim: signCheckpointClaim(signer, { logId: genesis.logId, domain: 'app', stateRoot: bundle.stateRoot, throughMs: bundle.header.throughMs }),
+      claim: signCheckpointClaim(signer, { picture: null, logId: genesis.logId, domain: 'app', stateRoot: bundle.stateRoot, throughMs: bundle.header.throughMs }),
     })
     const bytes = encodeCheckpointBundle(bundle)
 

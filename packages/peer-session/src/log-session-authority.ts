@@ -135,6 +135,8 @@ export async function bootFromHost(session: LogSessionAuthorityAccess, options?:
   readonly trustedClaimers?: ReadonlySet<string>
   /** `false`: replay from the genesis; the boot answer offers no checkpoints. */
   readonly checkpoints?: boolean
+  /** Bring the pictures beside the checkpoints along (`BootRequest.pictures`). */
+  readonly pictures?: boolean
   /**
    * Optional hook invoked right after `boot()` answers (before `pullAuthority`) so the caller can
    * fetch and install an offered `authority` checkpoint (`response.bestCheckpoints.authority`).
@@ -168,6 +170,7 @@ export async function bootFromHost(session: LogSessionAuthorityAccess, options?:
       ...(reader !== undefined ? { reader } : {}),
       ...(options?.trustedClaimers !== undefined ? { trustedClaimers: options.trustedClaimers } : {}),
       ...(options?.checkpoints === false ? { checkpoints: false } : {}),
+      ...(options?.pictures === true ? { pictures: true } : {}),
       cursors,
       ...(Object.keys(anchorsFrom).length > 0 ? { anchorsFrom } : {}),
     })

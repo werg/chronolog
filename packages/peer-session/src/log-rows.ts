@@ -5,7 +5,6 @@
  * All of it follows from the entries folded and from nothing else. Whatever is no longer needed goes when the next entry is folded, never because time has
  * passed: a domain where nobody writes keeps its root.
  */
-import { GUEST_LIMIT_FIELDS, type GuestLimits } from './datalog-authority.js'
 import { guestQuotaLookBackMs, guestQuotaWindow, type GuestQuotaItem } from './log-guest-quota.js'
 
 /** A guest's write as the limits count it, by its id. The limits are those of its time: the reader's authority may start after it. */

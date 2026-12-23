@@ -46,7 +46,7 @@ describe('a signature that this device could not check', () => {
     const me = createLogIdentity(), logId = 'ab'.repeat(32), now = 1_700_000_000_000
     const signer = { publicKey: me.publicKey, signingSeed: me.signingSeed }
     const statement = signAnchorStatement(me, { logId, domain: 'feed', seq: 0, prev: null, atMs: now, covers: [] })
-    const claim = signCheckpointClaim(signer, { logId, domain: 'feed', throughMs: now, stateRoot: 'cd'.repeat(32) })
+    const claim = signCheckpointClaim(signer, { logId, domain: 'feed', throughMs: now, stateRoot: 'cd'.repeat(32), picture: null })
     const request = signHostRequest({ to: 'https://service.test', action: 'pull', logId, body: {}, issuedAtMs: now, signer })
     const fact = createAuthorityFact({ logId, author: me, authorTimeMs: now, assertions: admitAs(createLogIdentity().publicKeyHex, 'reader') })
     const envelope: EncryptedFactEnvelope = { v: 1, format: 'chronolog-enc-fact/v1', target: { kind: 'log', logId }, label: 'default', epoch: 1, author: me.publicKey, authorTime: now, ciphertext: utf8('x'), authorSignature: new Uint8Array(3309) }

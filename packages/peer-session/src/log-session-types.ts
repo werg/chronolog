@@ -1,4 +1,5 @@
 import type { defaultTrackRule } from './release-track.js'
+import type { BlobReference } from './content-bytes.js'
 import type { LogCheckpointClaim, ExportedViewCut, QuorumState } from './log-signatures.js'
 import type { AnchorEquivocation, AnchorStatement, ResolvedSettlement, SettlementPolicy } from './log-anchors.js'
 import type { PackedCertificate, SequencePolicy } from './settled-sequence.js'
@@ -262,6 +263,8 @@ export interface BootRequest {
   readonly anchorsFrom?: Readonly<Record<string, readonly (readonly [string, number])[]>>
   /** `false`: the reader replays from the genesis, so the answer offers no checkpoints (and its delta starts where the reader stands). */
   readonly checkpoints?: boolean
+  /** `true`: the page draws from pictures, so the answer brings those beside its checkpoints, before what the checkpoints consist of. */
+  readonly pictures?: boolean
 }
 
 /** A checkpoint of a domain's final state through `throughMs`, signed by its publisher. */
@@ -270,6 +273,8 @@ export interface LogCheckpoint {
   readonly stateRoot: string
   readonly claim: LogCheckpointClaim
   readonly bundle?: { readonly roots: readonly string[]; readonly refs: readonly unknown[] }
+  /** Where readers get the answers a page draws from before it has the state (`Picture`). Gone once one of the domain's entries is withdrawn or hidden: it may show it. */
+  readonly picture?: BlobReference
 }
 /** A checkpoint as its publisher hands it to the service. */
 export interface PublishedCheckpoint extends LogCheckpoint {

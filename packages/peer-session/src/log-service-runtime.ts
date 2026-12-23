@@ -53,6 +53,9 @@ import { standingOf, type LogStanding } from './authority-standing.js'
 import { MAX_LOCKBOX_PRESENCE, lockboxRecipientDigest, MAX_EXPORTED_VIEW_READ, EXPORTED_VIEW_PAGE_BYTES, RESTORE_PAGE_ENTRIES, DEFAULT_INGRESS_WINDOW_MS, REQUEST_FRESHNESS_MS, errorMessage, PULL_PAGE_ENTRIES, BOOT_DELTA_ENTRIES, SUBMIT_BATCH_ENTRIES, LOG_BATCH_BYTES, acceptsDeflate, LOG_SERVICE_CONTENT_BATCH_BYTES, LOG_SERVICE_CONTENT_BATCH_PLAIN_BYTES, LOG_CHANGED_SIGNAL, LOG_SERVICE_CONTENT_CLOSURE_NODES, LOG_SERVICE_CONTENT_READ_AHEAD, LOG_SERVICE_CONTENT_READ_AHEAD_MAX, LOG_SERVICE_HOLDS_CONTENT_HASHES, NOTICE_MAX_ENTRIES, PUT_CERTIFICATES_BATCH, noticeTag, noticeForGuest, type LogChangeNotice } from './log-session-wire-limits.js'
 import { CHRONOLOG_PROTOCOL, isCircle } from '@chronolog/protocol'
 import { LogStoreKeys, type StoredGenesis, ofThisBuild, encodeRecord, decodeRecord, type StoredAuthority, type StoredLogMeta, ContentState, contentNamer, type ContentMark } from './log-session-storage.js'
+import { contentRootOf } from './content-bytes.js'
+import { PICTURE_MAX_BYTES, type PictureSet } from './picture.js'
+import { checkedPicture } from './published-picture.js'
 import {
   LogSignalAuthorUnknownError, atReceiverClock, checkPresenceChain, decodePresenceTick, isPresenceTick, signalClockOffset, signalKeyId, signalRecipientDigest, verifyLogSignalFrame,
   type LogSignalFrame, type PresenceTick,
@@ -1357,6 +1360,12 @@ export class LogService {
     }
     const current = await this.#get<LogCheckpoint>(EntryKeys.checkpoint(logId, domain))
     if (current === null) return
+    if (current.picture !== undefined) {
+      // It may show what these entries said, and whoever starts from the checkpoint does without
+      const { picture: _, ...rest } = current
+      this.#put(EntryKeys.checkpoint(logId, domain), rest)
+      await this.#nameContent(logId, contentNamer.checkpoint(domain, current.throughMs), rest.bundle?.roots ?? [])
+    }
     this.#put(EntryKeys.outdatedCheckpoint(logId, domain), 1)
     await this.#dropCheckpoints(logId, domain, current.throughMs)
   }
@@ -1918,7 +1927,8 @@ export class LogService {
         })),
         principalHex ? this.#lockboxesForCommitted(log, principalHex) : Promise.resolve([]),
       )
-      const roots = domainResults.flatMap(({ best, known }) => known === undefined ? best?.bundle?.roots ?? [] : [])
+      const offered = domainResults.flatMap(({ best, known }) => known === undefined && best !== null ? [best] : [])
+      const roots = [...(request.pictures === true ? offered.flatMap(({ picture }) => picture === undefined ? [] : [contentRootOf(picture)]) : []), ...offered.flatMap(({ bundle }) => bundle?.roots ?? [])]
       // Without it the device asks for the same, one round later
       const content = roots.length === 0 ? [] : (await this.getContent(logId, roots, { encodings: ['deflate-raw'], closure: true }).catch(() => ({ nodes: [] }))).nodes
       for (const { domain, best, known, skipAnchors, page, statements, voted } of domainResults) {
@@ -2560,9 +2570,10 @@ export class LogService {
           if (((await this.#get<ContentMark>(LogStoreKeys.content(logId, r)))?.[0] ?? 0) === ContentState.NONE) throw new Error('CHECKPOINT_BUNDLE_UNKNOWN: put the bundle as content first')
         }
       }
+      const claim = params.claim, { picture } = params
+      if (picture !== undefined && JSON.stringify(picture).length > 4096 || (picture === undefined ? null : contentRootOf(picture)) !== claim.picture) throw new Error('CHECKPOINT_PICTURE_INVALID')
       const state: unknown = params.state
       if (state !== null && (typeof state !== 'string' || !/^[0-9a-f]{64}$/u.test(state))) throw new Error('CHECKPOINT_STATE_INVALID')
-      const claim = params.claim
       const validDomain = params.domain === AUTHORITY_DOMAIN || log.genesis.domains.some(d => d.domain === params.domain)
       if (!validDomain || !verifyCheckpointClaim(claim) || claim.domain !== params.domain
         || claim.logId !== logId || claim.stateRoot !== params.stateRoot || claim.throughMs !== params.throughMs
@@ -2575,11 +2586,13 @@ export class LogService {
       if (!capable(genesis, at.registers, signer, 'anchor', target, claim.throughMs) || !capable(genesis, log.authority, signer, 'anchor', target, this.#now())) {
         throw new Error('CHECKPOINT_CLAIM_UNAUTHORIZED')
       }
+      if (picture !== undefined && ((await this.#get<ContentMark>(LogStoreKeys.content(logId, claim.picture!)))?.[0] ?? 0) === ContentState.NONE) throw new Error('CHECKPOINT_PICTURE_UNKNOWN: put the picture as content first')
       if (state !== null && ((await this.#get<ContentMark>(LogStoreKeys.content(logId, state)))?.[0] ?? 0) < ContentState.WHOLE) throw new Error('CHECKPOINT_STATE_UNKNOWN: put the state first')
-      const cp: LogCheckpoint = { throughMs: claim.throughMs, stateRoot: claim.stateRoot, claim, ...(bundle ? { bundle } : {}) }
+      const cp: LogCheckpoint = { throughMs: claim.throughMs, stateRoot: claim.stateRoot, claim, ...(bundle ? { bundle } : {}), ...(picture ? { picture } : {}) }
       const key = EntryKeys.checkpoint(logId, params.domain)
       const prev = await this.#get<LogCheckpoint>(key)
-      if (bundle !== undefined) await this.#nameContent(logId, contentNamer.checkpoint(params.domain, cp.throughMs), bundle.roots)
+      const named = [...bundle?.roots ?? [], ...(picture ? [claim.picture!] : [])]
+      if (named.length > 0) await this.#nameContent(logId, contentNamer.checkpoint(params.domain, cp.throughMs), named)
       if (!prev || cp.throughMs >= prev.throughMs) {
         this.#put(key, cp)
         await this.#nameContent(logId, contentNamer.state(params.domain), params.state === null ? [] : [params.state])
@@ -4257,6 +4270,21 @@ export class LogService {
   /** Operator: a log's genesis, whoever reads the log (`genesisOf` asks who does). */
   async heldGenesis(logId: string): Promise<DomainLogGenesis> {
     return (await this.#getLog(logId)).genesis
+  }
+
+  /**
+   * Operator: the pictures beside the newest checkpoints of a log's public domains, to go into the page itself: it then draws
+   * before it has asked for anything (`openPictures({ published })`). Null where there is none.
+   */
+  async publishedPictures(logId: string): Promise<PictureSet | null> {
+    const { genesis } = await this.#getLog(logId)
+    const pictures = await Promise.all(genesis.domains.filter(({ domain }) => isOpen(genesis, domain)).map(async ({ domain }) => {
+      const checkpoint = await this.#get<LogCheckpoint>(EntryKeys.checkpoint(logId, domain))
+      const bytes = checkpoint?.picture === undefined ? null : await readBlobDag(this.#cas, contentRootOf(checkpoint.picture), 'public', { maxBytes: PICTURE_MAX_BYTES }).catch(() => null)
+      return bytes === null ? null : checkedPicture(checkpoint!.claim, logId, bytes)
+    }))
+    const found = pictures.filter(picture => picture !== null)
+    return found.length === 0 ? null : { by: 'page', pictures: found }
   }
 
   #ring(logId: string): SignalRing {

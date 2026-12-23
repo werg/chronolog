@@ -230,7 +230,7 @@ it('a device that starts from a checkpoint past the rotation follows the new sig
   const candidates = []
   for (const domain of ['authority', 'd']) {
     const bundle = (await own.exportCheckpoint(domain))!
-    const claim = signCheckpointClaim(own.identity, { logId: own.logId, domain, throughMs: bundle.header.throughMs, stateRoot: bundle.stateRoot })
+    const claim = signCheckpointClaim(own.identity, { picture: null, logId: own.logId, domain, throughMs: bundle.header.throughMs, stateRoot: bundle.stateRoot })
     const bytes = encodeCheckpointBundle(bundle)
     candidates.push({ checkpoint: { claim, stateRoot: bundle.stateRoot, throughMs: bundle.header.throughMs, bundle: { roots: [], bytes: bytes.byteLength } } as never, bundle: bytes })
   }
@@ -399,7 +399,7 @@ it('a device that starts from a checkpoint refuses a late rotation, dated before
   await own.submitAuthority(guest())
   for (let i = 0; i < 2; i++) await round(all)
   const bundle = (await own.exportCheckpoint('authority'))!, bytes = encodeCheckpointBundle(bundle), cut = bundle.header.throughMs
-  const claim = signCheckpointClaim(own.identity, { logId: own.logId, domain: 'authority', throughMs: cut, stateRoot: bundle.stateRoot })
+  const claim = signCheckpointClaim(own.identity, { picture: null, logId: own.logId, domain: 'authority', throughMs: cut, stateRoot: bundle.stateRoot })
   clock.t += 5
   const after = await away[1]!.submitAuthority(rotation(young)) as { factId: string }
   clock.t += 500
@@ -463,7 +463,7 @@ it('two of three close the authority: each of two losses is replaced, and those 
   await reconcilePeerSessions(asleep, own)
   // One that starts from before both changes follows them
   const joiner = open(createLogIdentity())
-  const claim = signCheckpointClaim(owner, { logId: own.logId, domain: 'authority', throughMs, stateRoot: bundle.stateRoot })
+  const claim = signCheckpointClaim(owner, { picture: null, logId: own.logId, domain: 'authority', throughMs, stateRoot: bundle.stateRoot })
   expect(await joiner.installCheckpoints([{ checkpoint: { claim, stateRoot: bundle.stateRoot, throughMs, bundle: { roots: [], bytes: bytes.byteLength } } as never, bundle: bytes }])).toEqual({ installed: ['authority'], refused: [] })
   await joiner.ingestPeerFacts('authority', own.heldFacts('authority')!.filter(f => f.authorTime! > throughMs))
   await joiner.ingestAnchors(own.anchorStatements('authority'))

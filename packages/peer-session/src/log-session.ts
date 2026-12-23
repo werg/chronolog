@@ -14,7 +14,9 @@ import { anchorBinding, domainLabel, factFuelOf, foldEngineOptionsOf, GENESIS_PO
 import { EntryLogs, sealFor, votedOn, votesDomain, votesRecord, type EntryLogHost, type LogEntry } from './entry-log.js'
 import { checkPullProgress, compareAuthored, entryFactId, logEntrySignatureHolds, validLogEntry, wellFormedLogEntry } from './log-entries.js'
 import { GUEST_QUOTA_CODE, guestQuotaExcluded, guestQuotaItem, guestQuotaLookBackMs, guestQuotaWindow, type GuestQuotaItem } from './log-guest-quota.js'
-import { checkpointPosition, type FirstQuery, type FirstReads, type GuestQuotaCarried } from './log-session-checkpoint-format.js'
+import type { LogReadViewQueryResult } from './log-application.js'
+import { takePictures, type PictureQuestion } from './picture.js'
+import { checkpointPosition, type FirstReads, type GuestQuotaCarried } from './log-session-checkpoint-format.js'
 import { certificateProblem, isSequencePolicy, MAX_BATCH_FACTS, packCertificate, sequenceBatchDigest, sequenceMembers, sequencerMessage, signSequencerCertificate, unpackCertificate, type SequenceBatch, type SequenceCertificate, type SequenceChain, type SequencePolicy } from './settled-sequence.js'
 import type { BatchVerdict } from './sequence-committee.js'
 import { AuthorityRoots, programsRoot } from './authority-roots.js'
@@ -2084,23 +2086,44 @@ export class LogSession {
     return { value: await this.#faultingIn(read.source, () => program.query(states.get(topic), input, read), read.read), program }
   }
 
-  /** Runs `queries` on the state `ref` of `domain` as of `atMs` as a device does that has nothing yet: the parts it reads for them, in that order, and the answers. One that fails is left out. */
-  async #askFirst(domain: string, ref: StateRef, atMs: number, queries: readonly FirstQuery[]): Promise<FirstReads> {
-    const parts = new Set<string>(), answers: FirstReads['answers'][number][] = [], bound = this.#authorityView!.atTime(atMs).registers
+  /** Asks `questions` of the state `ref` of `domain` as a device does that has nothing yet: the parts it reads for them, in that order, and the answers as a picture. */
+  async #askFirst(domain: string, ref: StateRef, { position, throughMs }: { readonly position: number; readonly throughMs: number }, questions: readonly PictureQuestion[]): Promise<FirstReads> {
+    const parts = new Set<string>(), bound = this.#authorityView!.atTime(position).registers
     const tree = this.#states.alone(domain, ref, hash => { parts.add(hash) })
     try {
       const engine = this.#freshEngine(domain)
       engine.start(await tree.open(ref))
       await this.#registerStatePrograms(engine, domain)
-      for (const { topic, input } of queries) {
-        if (bound.bindingOf(topic)?.domain !== domain) continue
-        try {
-          const answer = await this.#answer(engine, domain, topic, input, atMs)
-          if (answer !== null) answers.push({ topic, input, program: answer.program.hash, result: answer.value })
-        } catch { perfCount('checkpoint.first-query.failed') }
+      // Another domain's topics are in the picture beside its own state
+      const own = questions.filter(({ topic }) => bound.bindingOf(topic)?.domain === domain)
+      const without = new Set(questions.flatMap(({ topic }) => bound.bindingOf(topic) !== undefined ? [] : [topic]))
+      const states = new Map<string, unknown>()
+      for (const { topic, input } of own) if (input === undefined) {
+        await engine.hydrateTopics([topic])
+        states.set(topic, engine.getTopicState(topic))
       }
+      const { pictures, gaps } = await takePictures({
+        applicationId: this.logId,
+        topic: <T>(topic: string) => states.get(topic) as T | undefined,
+        topicSource: topic => ({
+          domain, root: ref.hash, throughMs, program: engine.getBinding(topic) ?? bound.bindingOf(topic)?.programHash ?? null, stateRoot: null, lastOpId: engine.getTopicLastOp(topic),
+        }),
+        queryMany: async requests => {
+          const answers: LogReadViewQueryResult[] = []
+          for (const { topic, input = null } of requests) {
+            try {
+              const answer = await this.#answer(engine, domain, topic, input, position)
+              answers.push(answer === null ? { ok: false, code: 'PROGRAM_UNAVAILABLE', message: topic } : { ok: true, value: answer.value })
+            } catch (error) {
+              perfCount('checkpoint.first-query.failed')
+              answers.push({ ok: false, code: 'QUERY_FAILED', message: error instanceof Error ? error.message : String(error) })
+            }
+          }
+          return answers
+        },
+      }, own, [...without].sort())
+      return { parts: [...parts], picture: pictures[0] ?? null, gaps }
     } finally { tree.close() }
-    return { parts: [...parts], answers }
   }
 
   /** Resolve once the session's local writes are durable. */
@@ -2895,7 +2918,7 @@ export class LogSession {
    * `throughMs`, when that is earlier). Null for a domain while the authority's history it is judged
    * by is not held (`DomainFinality.lacking`).
    */
-  exportCheckpoint(domain: string, { throughMs, firstQueries }: { readonly throughMs?: number; readonly firstQueries?: readonly FirstQuery[] } = {}): Promise<LogCheckpointBundle | null> {
+  exportCheckpoint(domain: string, { throughMs, firstQueries }: { readonly throughMs?: number; readonly firstQueries?: readonly PictureQuestion[] } = {}): Promise<LogCheckpointBundle | null> {
     return this.#whileOpen(() => exportCheckpoint(this.#checkpointsAccess, domain, throughMs, firstQueries))
   }
 
@@ -5167,6 +5190,8 @@ export class LogSession {
     readonly trustedClaimers?: ReadonlySet<string>
     /** `false`: replay from the genesis; the boot answer offers no checkpoints. */
     readonly checkpoints?: boolean
+    /** Bring the pictures beside the checkpoints along (`BootRequest.pictures`). */
+    readonly pictures?: boolean
     /** Optional hook invoked right after `boot()` answers (before `pullAuthority`) to install an authority checkpoint. */
     readonly beforeAuthorityCatchUp?: (response: BootResponse) => Promise<void>
     /**
@@ -11821,7 +11846,7 @@ export class LogSession {
       decide: domain => this.#decide(domain),
       guestQuotaCarry: (domain, throughMs) => this.#guestQuotaCarry(domain, throughMs),
       anchorHeads: (domain, throughMs) => this.#anchorHeads(domain, throughMs),
-      askFirst: (domain, ref, atMs, queries) => this.#askFirst(domain, ref, atMs, queries),
+      askFirst: (domain, ref, at, queries) => this.#askFirst(domain, ref, at, queries),
       settledTail: (domain, throughMs, heads) => this.#settledTail(domain, throughMs, heads),
       hasOwnUndecided: (domain, throughMs) => this.hasOwnUndecided(domain, throughMs),
       keepRefusals: (domain, throughMs) => this.#keepRefusals(domain, throughMs),

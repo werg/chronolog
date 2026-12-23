@@ -9,7 +9,7 @@
  * never read one.
  */
 import { canonicalJson, type JsonValue } from '@chronolog/protocol'
-import type { LogReadEventsOptions, LogReadView, LogReadViewQuery, LogReadViewQueryResult, TopicSource } from './log-application.js'
+import type { LogReadEventsOptions, LogReadView, LogReadViewQuery, LogReadViewQueryResult, ReadTopicSource } from './log-application.js'
 import { MAX_READ_VIEW_QUERY_MANY } from './read-view-limits.js'
 import { profilePictures, type PictureStore } from './browser-profile.js'
 import type { PagePictures } from './live-view.js'
@@ -21,12 +21,14 @@ export const PICTURE_MAX_BYTES = 32 * 1024
 /** What a page asks: a query of `topic`, or its whole state when there is no `input`. */
 export interface PictureQuestion {
   readonly topic: string
-  /** The program that is to answer, by its binding's hash (`bindingProgramHash`). */
-  readonly program: string
+  /** The program that is to answer, by its binding's hash (`bindingProgramHash`): with another there is no picture. */
+  readonly program?: string
   readonly input?: JsonValue
 }
 
 export interface PictureAnswer extends PictureQuestion {
+  /** The one that answered. */
+  readonly program: string
   readonly value: JsonValue
   /** The topic's last accepted write in this state: what a write from the picture `assumes`. */
   readonly lastOpId: string | null
@@ -66,7 +68,7 @@ export async function takePictures(
   without: readonly string[] = [],
 ): Promise<{ readonly pictures: readonly Picture[]; readonly gaps: readonly PictureGap[] }> {
   const gaps: PictureGap[] = [], failed = new Set<string>()
-  const asked: { readonly question: PictureQuestion; readonly source: TopicSource }[] = []
+  const asked: { readonly question: PictureQuestion & { readonly program: string }; readonly source: ReadTopicSource }[] = []
   const fail = (topic: string, code: string, domain?: string, bytes?: number): void => {
     gaps.push({ topic, code, ...(bytes === undefined ? {} : { bytes }) })
     if (domain !== undefined) failed.add(domain)
@@ -74,10 +76,10 @@ export async function takePictures(
   for (const question of questions) {
     const source = view.topicSource(question.topic)
     if (source === null) fail(question.topic, 'PICTURE_TOPIC_UNKNOWN')
-    else if (source.program !== question.program) fail(question.topic, 'PICTURE_PROGRAM_CHANGED', source.domain)
-    else asked.push({ question, source })
+    else if (source.program === null || (question.program ?? source.program) !== source.program) fail(question.topic, 'PICTURE_PROGRAM_CHANGED', source.domain)
+    else asked.push({ question: { ...question, program: source.program }, source })
   }
-  const domains = new Map<string, { readonly source: TopicSource; readonly answers: PictureAnswer[] }>()
+  const domains = new Map<string, { readonly source: ReadTopicSource; readonly answers: PictureAnswer[] }>()
   for (let at = 0; at < asked.length; at += MAX_READ_VIEW_QUERY_MANY) {
     const part = asked.slice(at, at + MAX_READ_VIEW_QUERY_MANY)
     const queries = part.filter(({ question }) => question.input !== undefined)
@@ -113,7 +115,7 @@ const missing = (what: string): Error => Object.assign(new Error(`PICTURE_ANSWER
 export function pictureView(pictures: readonly Picture[]): { readonly view: LogReadView; readonly missed: () => string | null } {
   let first: string | null = null
   const miss = (what: string): never => { first ??= what; throw missing(what) }
-  const answers = new Map<string, PictureAnswer>(), sources = new Map<string, TopicSource>(), without = new Set<string>()
+  const answers = new Map<string, PictureAnswer>(), sources = new Map<string, ReadTopicSource>(), without = new Set<string>()
   for (const { domain, root, throughMs, answers: list, without: absent } of pictures) {
     for (const answer of list) {
       answers.set(questionKey(answer.topic, answer.input), answer)
@@ -132,7 +134,7 @@ export function pictureView(pictures: readonly Picture[]): { readonly view: LogR
       return { ok: false, code: 'PICTURE_ANSWER_MISSING', message: (error as Error).message }
     }
   }
-  const source = (topic: string): TopicSource | null => without.has(topic) ? null : sources.get(topic) ?? miss(topic)
+  const source = (topic: string): ReadTopicSource | null => without.has(topic) ? null : sources.get(topic) ?? miss(topic)
   // Of this state and no other: a cache that is keyed by a root never takes an answer over
   const root = `picture:${pictures.map(p => `${p.domain}=${p.root}`).join(',')}`
   const view: LogReadView = {
@@ -193,8 +195,8 @@ export function askedOf<View extends LogReadView>(live: View): { readonly view: 
 
 /** Pictures of one moment that are drawn together, and whose word they are. */
 export interface PictureSet {
-  /** `device`: this device's own last state. Else the key that signed them, a signer of the page. */
-  readonly by: string
+  /** `device`: this device's own last state. `page`: published beside the checkpoints, by a signer of the page. */
+  readonly by: 'device' | 'page'
   readonly pictures: readonly Picture[]
   /** The device had writes of its own in this state that the log did not have yet. */
   readonly unsent?: boolean
@@ -232,14 +234,14 @@ export function openPictures(options: {
   readonly account: string
   /** The programs the page's definition names, by topic: a picture another one answered is not drawn. */
   readonly programs?: ReadonlyMap<string, string>
-  /** Checked pictures from beside the roots, which came with the page. */
+  /** Those from beside the checkpoints: what the host put into the page (`LogService.publishedPictures`), or what the log's first answer brings (`onPictures`). */
   readonly published?: PictureSet | null | Promise<PictureSet | null>
   readonly store?: PictureStore
 }): PagePictures {
   const { logId, account, programs = new Map<string, string>() } = options
   const store = options.store ?? profilePictures(options.profileId), key = JSON.stringify([logId, account])
   const own = store.get(key).then((stored): PictureSet | null => {
-    const set = stored === null ? null : { ...JSON.parse(stored) as Pick<PictureSet, 'pictures' | 'unsent'>, by: 'device' }
+    const set = stored === null ? null : { ...JSON.parse(stored) as Pick<PictureSet, 'pictures' | 'unsent'>, by: 'device' as const }
     return set !== null && usable(set, logId, programs) ? set : null
   }).catch(() => null)
   const published = Promise.resolve(options.published ?? null).then(set => set !== null && usable(set, logId, programs) ? set : null, () => null)

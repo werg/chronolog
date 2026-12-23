@@ -1,3 +1,4 @@
+import type { Picture, PictureGap } from './picture.js'
 import { bytesToHex, sha256Sync, utf8 } from '@chronolog/canonical'
 import { decodeKernelCbor, encodeKernelCbor } from '@chronolog/kernel'
 import type { StateRef } from './domain-tree.js'
@@ -78,13 +79,12 @@ export interface GuestQuotaCarried {
   readonly limits: Required<GuestLimits>
 }
 
-/** A question every device of a page asks when it opens it (`OpenLogApplicationOptions.firstQueries`). */
-export interface FirstQuery { readonly topic: string; readonly input: unknown }
 /** What a new device reads until it has asked them, and what it is told (`LogSession.#askFirst`). */
 export interface FirstReads {
   readonly parts: readonly string[]
-  /** `program`: the one that answered, by its hash. */
-  readonly answers: readonly { readonly topic: string; readonly input: unknown; readonly program: string; readonly result: unknown }[]
+  /** The answers, whole or not at all, and why not. */
+  readonly picture: Picture | null
+  readonly gaps: readonly PictureGap[]
 }
 
 /** A checkpoint ready to publish: the header, and its root, which a claim signs. Its state's parts have to be at the service before anybody can start from it. */
@@ -93,8 +93,9 @@ export interface LogCheckpointBundle {
   readonly stateRoot: string
   /** The parts of the state that the page asks for first (`askFirst`), then those on top, as many as go along (`FIRST_PARTS_BYTES`). Another choice of them costs a reader time and nothing else. */
   readonly first: readonly Uint8Array[]
-  /** What the page's first queries answered to this state. It stays on this device. */
-  readonly answers: FirstReads['answers']
+  /** What this state answers to the page's first queries, for a page to draw from (`LogCheckpoint.picture`). */
+  readonly picture: Picture | null
+  readonly gaps: readonly PictureGap[]
   /** The content that the domain's programs are made of, for who does not have them yet. Nobody relies on it: another node than the one a binding names is passed over. */
   readonly programs: readonly Uint8Array[]
 }

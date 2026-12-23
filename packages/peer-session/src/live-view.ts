@@ -1,5 +1,5 @@
 import { MAX_READ_VIEW_QUERY_MANY } from './read-view-limits.js'
-import type { LogApplicationStatus, LogReadView, LogReadViewQuery, LogReadViewQueryResult, LogRevision, TopicSource } from './log-application.js'
+import type { LogApplicationStatus, LogReadView, LogReadViewQuery, LogReadViewQueryResult, LogRevision, ReadTopicSource } from './log-application.js'
 import { askedOf, pictureView, takePictures, type Picture, type PictureQuestion, type PictureSet } from './picture.js'
 
 export interface ReactiveRevision {
@@ -245,7 +245,7 @@ export interface TopicReaderView extends ReactiveReadView {
   readonly authorityRoot: string | null
   readonly bindingsRoot: string
   readonly topics: readonly string[]
-  topicSource(topic: string): Pick<TopicSource, 'stateRoot' | 'lastOpId'> | null
+  topicSource(topic: string): Pick<ReadTopicSource, 'stateRoot' | 'lastOpId'> | null
   query<T = unknown>(topic: string, input?: unknown): Promise<T>
   queryMany?(requests: readonly LogReadViewQuery[]): Promise<readonly LogReadViewQueryResult[]>
 }

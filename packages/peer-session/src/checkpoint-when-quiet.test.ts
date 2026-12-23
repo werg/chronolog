@@ -129,7 +129,11 @@ it.each([['names what a page asks', [{ topic: 'other', input: { of: ['n7'] } }],
   await settle(a)
   const bundle = (await a.session.exportCheckpoint('app', { firstQueries }))!
   expect(bundle.header.entryCount).toBe(7)
-  expect(bundle.answers).toEqual(helps ? [{ topic: 'other', input: { of: ['n7'] }, program: expect.stringMatching(/^[0-9a-f]{64}$/u) as string, result: ['note 7 other'] }] : [])
+  expect(bundle.picture).toEqual(helps ? {
+    format: 'chronolog-picture/v1', logId: genesis.logId, domain: 'app', root: bundle.header.state!.hash, throughMs: bundle.header.throughMs, without: [],
+    answers: [{ topic: 'other', input: { of: ['n7'] }, program: expect.stringMatching(/^[0-9a-f]{64}$/u) as string, value: ['note 7 other'], lastOpId: expect.stringMatching(/^[0-9a-f]{64}$/u) as string }],
+  } : null)
+  expect(bundle.gaps).toEqual(helps ? [] : [{ topic: 'wanted', code: 'QUERY_FAILED' }])
   await a.publishCheckpoint('app')
   const content = vi.spyOn(host, 'getContent'), n = await open()
   await n.caughtUp()

@@ -10,6 +10,7 @@ import { genesisSigners } from './authority-signers.js'
 import { anchorBinding, assertGenesisRecords, domainRecordOf } from './domain-records.js'
 import { PAGE, SIGNED_IN, STANDARD_AUTHORITY_RULES_REF, STANDARD_ROLES_REF } from '@chronolog/authority'
 import { assertCreatorKey, assertForkBaseBeforeGenesis, forkBaseThroughMs, type GroupEpochSpec, computeGenesisLogId } from './log-session-genesis.js'
+import { contentRootOf } from './content-bytes.js'
 import type { LogServiceApi, ExportedViewBody } from './log-service-runtime.js'
 
 async function authorTimeOf(service: LogServiceApi, authorTimeMs: number | undefined): Promise<number> {
@@ -130,14 +131,15 @@ export async function publishCheckpointClaim(
     readonly stateRoot: string
     readonly signer: { readonly publicKey: Uint8Array; readonly signingSeed: Uint8Array }
     /** Where readers fetch the state (`LogSession.exportCheckpoint`'s bundle, put as content in parts). */
-    readonly bundle?: { readonly roots: readonly string[]; readonly refs: readonly unknown[] }
+    readonly bundle?: LogCheckpoint['bundle']
+    readonly picture?: LogCheckpoint['picture']
     /** The top part of its state (`PublishedCheckpoint.state`). */
     readonly state: string | null
   },
 ): Promise<LogCheckpoint> {
-  const { domain, stateRoot, throughMs, bundle, state } = params
-  const claim = signCheckpointClaim(params.signer, { logId, domain, stateRoot, throughMs })
-  return service.publishCheckpoint(logId, { domain, stateRoot, throughMs, claim, state, ...(bundle ? { bundle } : {}) })
+  const { domain, stateRoot, throughMs, bundle, picture, state } = params
+  const claim = signCheckpointClaim(params.signer, { logId, domain, stateRoot, throughMs, picture: picture === undefined ? null : contentRootOf(picture) })
+  return service.publishCheckpoint(logId, { domain, stateRoot, throughMs, claim, state, ...(bundle ? { bundle } : {}), ...(picture ? { picture } : {}) })
 }
 
 /**

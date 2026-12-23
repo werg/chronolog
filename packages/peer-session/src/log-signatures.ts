@@ -22,6 +22,8 @@ export interface LogCheckpointClaim {
   readonly domain: string
   readonly throughMs: number
   readonly stateRoot: string
+  /** The picture beside this state, by its content root (`LogCheckpoint.picture`). */
+  readonly picture: string | null
   readonly signer: Uint8Array
   readonly signature: Uint8Array
 }
@@ -29,7 +31,7 @@ type CheckpointBody = Omit<LogCheckpointClaim, 'v' | 'signer' | 'signature'>
 
 function checkpointBytes(body: CheckpointBody): Uint8Array {
   logTimeKey(body.throughMs)
-  return concatBytes(utf8('chronolog/log-checkpoint/v1'), encodeKernelCbor([body.logId, body.domain, body.throughMs, body.stateRoot]))
+  return concatBytes(utf8('chronolog/log-checkpoint/v1'), encodeKernelCbor([body.logId, body.domain, body.throughMs, body.stateRoot, body.picture]))
 }
 export function signCheckpointClaim(signer: Signer, body: CheckpointBody): LogCheckpointClaim {
   return { ...body, v: 1, signer: signer.publicKey, signature: signMLDSA65Sync(signer.signingSeed, checkpointBytes(body)) }

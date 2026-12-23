@@ -182,7 +182,7 @@ describe('authority checkpointing & partial boot reuse', () => {
 
     // The same registers signed by a key that does not anchor the page in them are refused outright
     const readerSigned = { throughMs: adminBundle!.header.throughMs, stateRoot: adminBundle!.stateRoot,
-      claim: signCheckpointClaim(reader, { logId: genesis.logId, domain: AUTHORITY_DOMAIN, throughMs: adminBundle!.header.throughMs, stateRoot: adminBundle!.stateRoot }) }
+      claim: signCheckpointClaim(reader, { picture: null, logId: genesis.logId, domain: AUTHORITY_DOMAIN, throughMs: adminBundle!.header.throughMs, stateRoot: adminBundle!.stateRoot }) }
     const refusedProbe = bare()
     expect(await refusedProbe.installCheckpoints([{ checkpoint: readerSigned, bundle: adminBytes }]))
       .toEqual({ installed: [], refused: [{ domain: AUTHORITY_DOMAIN, reason: 'CHECKPOINT_CLAIMER_UNTRUSTED' }] })
@@ -196,7 +196,7 @@ describe('authority checkpointing & partial boot reuse', () => {
     } } }
     const forgedRoot = checkpointStateRoot(forgedHeader)
     const forged = { throughMs: header.throughMs, stateRoot: forgedRoot,
-      claim: signCheckpointClaim(admin, { logId: genesis.logId, domain: AUTHORITY_DOMAIN, throughMs: header.throughMs, stateRoot: forgedRoot }) }
+      claim: signCheckpointClaim(admin, { picture: null, logId: genesis.logId, domain: AUTHORITY_DOMAIN, throughMs: header.throughMs, stateRoot: forgedRoot }) }
     const fooled = bare()
     const fooledChecks: string[] = []
     fooled.onAuthorityCheckpointChecked(outcome => fooledChecks.push(outcome))

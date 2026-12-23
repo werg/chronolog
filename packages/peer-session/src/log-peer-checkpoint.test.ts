@@ -179,7 +179,7 @@ describe('checkpoints on a link', () => {
     const stateRoot = 'ab'.repeat(32)
     const checkpoint = {
       throughMs: 1, stateRoot,
-      claim: { v: 1 as const, logId: b.logId, domain: 'feed', throughMs: 1, stateRoot, signer: new Uint8Array(1952), signature: new Uint8Array(3309) },
+      claim: { v: 1 as const, logId: b.logId, domain: 'feed', throughMs: 1, stateRoot, picture: null, signer: new Uint8Array(1952), signature: new Uint8Array(3309) },
       bundle: { roots: ['cd'.repeat(32)], refs: [{ hash: 'cd'.repeat(32) }] },
     }
     {
@@ -222,7 +222,7 @@ describe('checkpoints on a link', () => {
       const stateRoot = 'ab'.repeat(32)
       a.session.notePeerCheckpoint({
         throughMs: 1, stateRoot,
-        claim: { v: 1, logId: a.logId, domain, throughMs: 1, stateRoot, signer: new Uint8Array(1952), signature: new Uint8Array(3309) },
+        claim: { v: 1, logId: a.logId, domain, throughMs: 1, stateRoot, picture: null, signer: new Uint8Array(1952), signature: new Uint8Array(3309) },
         bundle: { roots: [root], refs: [{ hash: root }] },
       })
     }

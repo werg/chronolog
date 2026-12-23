@@ -354,7 +354,7 @@ describe('a change of rights the log refused as late', () => {
     await p.settle(app)
     const { header } = (await app.session.exportCheckpoint(AUTHORITY_DOMAIN))!, authority = header.authority!
     const forged = { ...header, authority: { ...authority, registers: { ...authority.registers, displayNames: new Map([...authority.registers.displayNames, [`pid:${p.writer.publicKeyHex}`, 'forged']]) } } }
-    await p.publish(app, { header: forged, stateRoot: checkpointStateRoot(forged), first: [], answers: [], programs: [] })
+    await p.publish(app, { header: forged, stateRoot: checkpointStateRoot(forged), first: [], picture: null, gaps: [], programs: [] })
     let silent = false
     const mute = new Proxy(p.host, { get(target, key) {
       const value = Reflect.get(target, key) as unknown
@@ -381,7 +381,7 @@ describe('a change of rights the log refused as late', () => {
     // Without the writer: what it writes from here on folds to nothing under it
     const { header } = (await app.session.exportCheckpoint(AUTHORITY_DOMAIN))!, authority = header.authority!
     const forged = { ...header, authority: { ...authority, registers: { ...authority.registers, revoked: new Set([p.writer.publicKeyHex]) } } }
-    await p.publish(app, { header: forged, stateRoot: checkpointStateRoot(forged), first: [], answers: [], programs: [] })
+    await p.publish(app, { header: forged, stateRoot: checkpointStateRoot(forged), first: [], picture: null, gaps: [], programs: [] })
     expect(await app.publishCheckpoint('app')).toHaveLength(1)
     await app.write('counter', 'inc', {})
     await app.caughtUp()

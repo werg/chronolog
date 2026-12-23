@@ -30,7 +30,7 @@ import type {
   LogMember,
   LogOperationInspection,
   LogReadView,
-  TopicSource,
+  ReadTopicSource,
   LogReadViewQuery,
   LogReadViewQueryResult,
   LogMomentView,
@@ -321,7 +321,7 @@ export function serveLogApplication(
       const id = nextViewId++
       openViews.set(id, view)
       const states: Record<string, unknown> = {}
-      const sources: Record<string, TopicSource> = {}
+      const sources: Record<string, ReadTopicSource> = {}
       const evidence: Record<string, DomainReadEvidence> = {}
       // Reuse only the exact immutable cut requested. Historical and racing
       // reads still receive their own state, independent of later events.
@@ -1175,7 +1175,7 @@ export async function connectLogApplication(port: LogOwnerPort, options: Connect
       readonly reuse: boolean
       readonly id: number
       readonly applicationId: string
-      readonly sources: Readonly<Record<string, TopicSource>>
+      readonly sources: Readonly<Record<string, ReadTopicSource>>
       readonly evidence: Readonly<Record<string, DomainReadEvidence>>
       readonly revision: LogRevision
       readonly stateRoot: string

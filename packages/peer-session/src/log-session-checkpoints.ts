@@ -2,7 +2,8 @@ import { domainLabel } from './domain-records.js'
 import { bytesToHex, perfTimeAsync } from '@chronolog/canonical'
 import { verifyCheckpointClaim } from './log-signatures.js'
 import { validAnchorHeads, validSettledTail, type AnchorChainHead, type DomainDecisions } from './log-anchors.js'
-import type { FirstQuery, FirstReads, GuestQuotaCarried, LogCheckpointBase, LogCheckpointHeader } from './log-session-checkpoint-format.js'
+import type { PictureQuestion } from './picture.js'
+import type { FirstReads, GuestQuotaCarried, LogCheckpointBase, LogCheckpointHeader } from './log-session-checkpoint-format.js'
 import type { DomainFoldEngine, SignedFact } from '@chronolog/kernel'
 import type { StateRef } from './domain-tree.js'
 import type { DomainStates } from './log-session-states.js'
@@ -82,7 +83,7 @@ export interface LogSessionCheckpointsAccess {
   /** Check an installed authority base against the authority history, in the background (`LogSession`). */
   checkAuthorityBase(): void
   /** Runs a page's first queries on a state as a new device does (`LogSession`). */
-  askFirst(domain: string, ref: StateRef, atMs: number, queries: readonly FirstQuery[]): Promise<FirstReads>
+  askFirst(domain: string, ref: StateRef, at: { readonly position: number; readonly throughMs: number }, queries: readonly PictureQuestion[]): Promise<FirstReads>
   /** Load the authority's history where it starts here after `fromMs` or after a domain (`LogSession`). */
   coverAuthority(fromMs: number): Promise<void>
   /** Settles once the authority's pulls under way have ended. */
@@ -109,7 +110,7 @@ export function stateHeader(session: Pick<LogSessionCheckpointsAccess, 'logId' |
 }
 
 /** Export the final fold at the domain's final cut (the authority's at `atMostMs`, when that is earlier). */
-export async function exportCheckpoint(session: LogSessionCheckpointsAccess, domain: string, atMostMs = Number.POSITIVE_INFINITY, firstQueries: readonly FirstQuery[] = []): Promise<LogCheckpointBundle | null> {
+export async function exportCheckpoint(session: LogSessionCheckpointsAccess, domain: string, atMostMs = Number.POSITIVE_INFINITY, firstQueries: readonly PictureQuestion[] = []): Promise<LogCheckpointBundle | null> {
   if (domain === AUTHORITY_DOMAIN) {
     const view = session.authorityView
     if (view === null) return null
@@ -160,7 +161,7 @@ export async function exportCheckpoint(session: LogSessionCheckpointsAccess, dom
         ...(programBindings.length > 0 ? { programBindings } : {}),
       },
     }
-    return { header, stateRoot: checkpointStateRoot(header), first: [], answers: [], programs: [] }
+    return { header, stateRoot: checkpointStateRoot(header), first: [], picture: null, gaps: [], programs: [] }
   }
   if (!session.domainSpecs.has(domain)) throw new Error(`SESSION_UNKNOWN_DOMAIN:${domain}`)
   if (session.authorityView === null) return null
@@ -184,7 +185,7 @@ export async function exportCheckpoint(session: LogSessionCheckpointsAccess, dom
       if ((state.epoch === undefined) !== isPublic) return null
       const header = stateHeader(session, domain, throughMs, rows.length, standing, state)
       // What the page asks first, then from the top down as much as there is room for
-      const asked = firstQueries.length > 0 ? await session.askFirst(domain, state, position, firstQueries) : { parts: [], answers: [] }
+      const asked = firstQueries.length > 0 ? await session.askFirst(domain, state, { position, throughMs }, firstQueries) : { parts: [], picture: null, gaps: [] }
       const first = new Map<string, Uint8Array>()
       let bytes = 0
       const take = async (hashes: readonly string[]): Promise<string[]> => {
@@ -205,7 +206,7 @@ export async function exportCheckpoint(session: LogSessionCheckpointsAccess, dom
       for (let next = [state.hash]; next.length > 0 && bytes < FIRST_PARTS_BYTES;) next = await take(next)
       const cas = session.modulePrograms?.options.cas
       const programs = cas === undefined ? [] : await programsOf(session, domain, position, hash => cas.getRaw(hash, 'public'))
-      return { header, first: [...first.values()], answers: asked.answers, programs, stateRoot: checkpointStateRoot(header) }
+      return { header, first: [...first.values()], picture: asked.picture, gaps: asked.gaps, programs, stateRoot: checkpointStateRoot(header) }
   })
 }
 

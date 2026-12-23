@@ -97,6 +97,12 @@ Before its log is open a page can draw from a picture: answers to some queries, 
 - *Not in the picture is never empty.* What a picture does not answer throws `PICTURE_ANSWER_MISSING`, and then nothing is drawn early, also when the page caught the error. So `derive` asks queries and topic states only; rights, events and the list of topics (`view.can`, `readEvents`, `topics`) come from the live view.
 - *Whose.* A device keeps its own, per log and account, by asking the queries of the page's first drawing again once the state rests. What somebody typed is not among them. `wipeBrowserProfile` deletes them.
 - *Which.* The device's own while it had writes the log did not have; otherwise the one that is final further, by the log's times and no clock. All answers come from one set. An answer by another program than the page names is not used.
+- *Where they come from.* The device keeps its own. For a device that has nothing yet, whoever publishes a checkpoint puts a picture beside it: `LogApplicationSession.open({ firstQueries })` names the questions, and they are asked of the checkpoint's own state, so every publisher makes the same bytes.
+  - The checkpoint's claim signs the picture's hash. The picture itself is content of the log and sealed like its domain.
+  - `open({ onPictures })` asks for it along with the log's first answer and hands it over once it is checked: the claim, the hash, and that its signer may vouch for the log's state. Nothing waits for it, and it takes no request of its own.
+  - A host can put the pictures of public domains into the page itself: `LogService.publishedPictures(logId)` gives them, and the tab passes them on as `openPictures({ published })`. They are then the word of whoever served the page, as its code is.
+  - When an entry of the domain is withdrawn or hidden, the service drops the picture at once, and the next checkpoint has a new one.
+  - `app.pictureGaps` says why a published checkpoint went without.
 - *Size.* At most 32 KB each. A larger one is left out whole, and `takePictures` says which topic was too large.
 - *Writes.* A write made from a picture takes `snapshot.picture.assumes` along in `submit`: it is refused with `ASSUMPTION_FAILED:<topic>` if somebody has written there since. Without it the write counts whatever happened meanwhile.
 - *For drawing only.* `queryFinal`, exports and signatures never read a picture.

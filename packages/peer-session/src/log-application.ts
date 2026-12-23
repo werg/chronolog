@@ -38,10 +38,11 @@ import type { casMirrorContentSource as casMirrorContentSourceFn } from './conte
 import { PREVIEW_MAX_BYTES, type LogPreview, type PreviewAttachment } from './log-previews.js'
 import type { DerivationAttestation } from '@chronolog/materializer/derivation-table'
 import type { ContentProgress } from './log-content-progress.js'
-import { ContentBrokenError, isPrivateContentReference, type BlobReference, type ContentPutInput, type ContentPutOptions } from './content-bytes.js'
+import { ContentBrokenError, contentRootOf, isPrivateContentReference, type BlobReference, type ContentPutInput, type ContentPutOptions } from './content-bytes.js'
 import { normalizeVerifiedCasNode, type CasMirrorClient, type MirrorCasNode } from './cas-mirror.js'
+import type { PictureGap, PictureQuestion, PictureSet } from './picture.js'
+import { checkedPicture, encodePicture, PICTURE_MEDIA_TYPE } from './published-picture.js'
 import { factsNamedIn, AUTHORITY_DOMAIN, PROPOSAL_TTL_MS, DEFAULT_HISTORY_RETENTION, MAX_WITHDRAW_FACTS, historyRetentionOf, epochReaderExpired, guestLimitsOf, guestMaySignal, opensWrites, type GuestLimits, type HistoryRetention, admitAs, admitKeyringAs, isKeyringScope, deviceSubjectOf, pageOpensTo, pageRoleOf, displayNameKey, validDisplayName, recoveryShareCount, groupAdmits, inviteAccountDigest, inviteIdOf, isProposable, oldestFirst, type GroupEpochRegister, proposalEndorsements, proposalIdOf, quorumApproverAccounts, type DelegationGrant, type DelegationRegister, type DelegationViewChanges, type GrantRegister, type GroupMemberRegister, type QuorumConfig, type ProposalRegister, type BranchPolicy, type AdmissionMode, type ApprovalScope, type AuthorityAssertion, type InviteRegister, type JoinAttestation, type JoinRequest, type ReleaseFile, type ReleaseRegister, quorumApproves, approvalByProposal, cameInThrough, capable, type ApprovalByProposal, type KeyringOwner, type RemovedKeyring, type ReturnRegister } from './datalog-authority.js'
-import type { FirstQuery } from './log-session-checkpoint-format.js'
 import { authorityGenesisOf, familyTarget, isOpen } from './log-session-genesis.js'
 import { circleId, inCircle, isSealedCell, type LogCircle, type SealedCell } from './circles.js'
 import { openCell, sealCell } from './sealed-cell.js'
@@ -425,7 +426,7 @@ export { MAX_READ_VIEW_QUERY_MANY }
 
 /** One coherent read of the application at a revision. */
 /** Where a topic's answers come from in one captured state (`LogReadView.topicSource`). */
-export interface TopicSource {
+export interface ReadTopicSource {
   readonly domain: string
   /** The domain's state root. */
   readonly root: string
@@ -459,7 +460,7 @@ export interface LogReadView {
   /** The fact id of `topic`'s last accepted write at this revision (`null`: none yet): what `LogSubmission.assumes` names. */
   topicLastOpId(topic: string): string | null
   /** What an answer of `topic` rests on at this revision. `null`: the log has no such topic. */
-  topicSource(topic: string): TopicSource | null
+  topicSource(topic: string): ReadTopicSource | null
   /** The writes this revision folded, in fold order, a page at a time (`LogEvents`). */
   readEvents(options?: LogReadEventsOptions): Promise<LogEvents>
   /**
@@ -823,7 +824,7 @@ export interface LogApplicationStatus {
 
 const OPEN_LOG_APPLICATION_OPTIONS = optionKeys<OpenLogApplicationOptions>()([
   'genesis', 'identity', 'orderingKey', 'host', 'store', 'signing', 'cas', 'sandbox', 'reducerHost', 'jetRegistry', 'auditMode', 'builtins', 'prefetch', 'idlePrefetch', 'residentTopics', 'topicAffinity',
-  'derive', 'syncIntervalMs', 'now', 'writeTarget', 'checkpoints', 'firstQueries', 'peers', 'presence', 'bootAuthenticated', 'lockboxes',
+  'derive', 'syncIntervalMs', 'now', 'writeTarget', 'checkpoints', 'firstQueries', 'onPictures', 'peers', 'presence', 'bootAuthenticated', 'lockboxes',
 ])
 const LOG_DERIVE_OPTIONS = optionKeys<NonNullable<OpenLogApplicationOptions['derive']>>()([
   'policy', 'continuationRunners', 'maxContinuationReplaySteps', 'attest', 'processProofs', 'verify', 'deferUnclaimedMs', 'runLane',
@@ -923,10 +924,12 @@ export interface OpenLogApplicationOptions {
    */
   readonly checkpoints?: { readonly trust?: 'admins' | 'none'; readonly publishEvery?: number; readonly quietMs?: number; readonly minIntervalMs?: number; readonly serviceWaitMs?: number }
   /**
-   * What the page asks right after it opened, in its own words and so the same on every device: a checkpoint this
-   * device publishes brings the parts of the state these queries read before all others. A wrong list costs a new device time and nothing else.
+   * What the page asks right after it opened, in its own words and so the same on every device. A checkpoint this
+   * device publishes brings the parts of the state these queries read before all others, and a picture of the answers. A wrong list costs a new device time and nothing else.
    */
-  readonly firstQueries?: readonly FirstQuery[]
+  readonly firstQueries?: readonly PictureQuestion[]
+  /** Called with the pictures beside the checkpoints this device is about to start from, checked: what the page draws until it has the state (`openPictures`). */
+  readonly onPictures?: (set: PictureSet) => void
   /**
    * Run the peer mesh: link online readers directly (WebRTC) and carry facts and signals over the
    * links (`log-peer-mesh.ts`). `ice` is the page's ICE input (an `RTCConfiguration`, or a function
@@ -1104,7 +1107,7 @@ function logContentMirror(request: (hashes: readonly string[]) => ReturnType<Log
 /** An error carrying `code`, its message starting with it (as the log's refusals do). */
 const keyringError = (code: string, reason: string): Error => Object.assign(new Error(`${code}: ${reason}`), { code })
 
-const rootOf = (ref: BlobReference | string): string => (typeof ref === 'string' ? ref : isPrivateContentReference(ref) ? ref.id : ref.hash)
+const rootOf = (ref: BlobReference | string): string => (typeof ref === 'string' ? ref : contentRootOf(ref))
 
 export interface LogContentGetOptions extends ContentGetOptions {
   /** First byte to read (public blobs). */
@@ -1186,7 +1189,7 @@ export class LogApplicationSession {
   readonly #checkpointEvery: number
   readonly #checkpointMinIntervalMs: number
   readonly #checkpointQuietMs: number
-  readonly #firstQueries: readonly FirstQuery[]
+  readonly #firstQueries: readonly PictureQuestion[]
   readonly #checkpointServiceWaitMs: number
   readonly #checkpointTime = new Map<string, number>()
   /** Each domain's settled entry count at the last checkpoint this device published or started from. */
@@ -1203,6 +1206,8 @@ export class LogApplicationSession {
   #newReader = false
   /** Why the last checkpoint install or publish did not happen, by domain (diagnostics). */
   readonly checkpointNotes = new Map<string, string>()
+  /** Why this device's last checkpoint of a domain went out without a picture, by domain. */
+  readonly pictureGaps = new Map<string, readonly PictureGap[]>()
 
   /**
    * How many of `domain`'s settled facts the newest checkpoint this device published or started
@@ -1822,7 +1827,7 @@ export class LogApplicationSession {
         if (domain === undefined) throw new Error(`UNKNOWN_TOPIC:${topic}`)
         return snapshot.domains.get(domain)?.foldHeads.topics.get(topic) ?? null
       },
-      topicSource: (topic: string): TopicSource | null => {
+      topicSource: (topic: string): ReadTopicSource | null => {
         if (released) throw new Error('READ_VIEW_RELEASED')
         const domain = snapshot.domainOf(topic), at = domain === undefined ? undefined : snapshot.domains.get(domain)
         if (domain === undefined || at === undefined) return null
@@ -3855,6 +3860,7 @@ export class LogApplicationSession {
       ...(this.#checkpointTrust === 'none'
         ? { checkpoints: false, beforeCatchUp: async response => { this.#hints?.bootAnswer(response) } }
         : {
+            pictures: this.#openOptions.onPictures !== undefined,
             beforeAuthorityCatchUp: async response => {
               const cp = response.bestCheckpoints[AUTHORITY_DOMAIN]
               if (!cp?.bundle || this.session.checkpointBaseOf(AUTHORITY_DOMAIN) !== undefined) return
@@ -5156,6 +5162,7 @@ export class LogApplicationSession {
    */
   async #startFromBootCheckpoints(response: BootResponse): Promise<void | { readonly installing: Promise<void> }> {
     if (this.#checkpointTrust === 'none') return
+    void this.#showPictures(response)
     const reads = Object.entries(response.bestCheckpoints).some(([domain, cp]) => cp !== null && cp.bundle !== undefined &&
       this.session.heldForCheckpoint(domain) && this.session.checkpointBaseOf(domain) === undefined)
     if (!reads) return this.#startFromCheckpoints(response)
@@ -5196,6 +5203,22 @@ export class LogApplicationSession {
       }
     })
     return { installing: this.#checkpointRun }
+  }
+
+  /** Hand the page the pictures beside the checkpoints it starts from. Nothing waits for them, and without them it draws from the state. */
+  async #showPictures({ bestCheckpoints }: BootResponse): Promise<void> {
+    const { onPictures } = this.#openOptions, at = this.session.authority?.latest()
+    if (onPictures === undefined || at === undefined) return
+    const pictures = await Promise.all(Object.entries(bestCheckpoints).map(async ([domain, checkpoint]) => {
+      const ref = checkpoint?.picture
+      if (ref === undefined || !this.session.heldForCheckpoint(domain) || !this.#readable(domain) || rootOf(ref) !== checkpoint!.claim.picture) return null
+      const signer = bytesToHex(checkpoint!.claim.signer)
+      if (!capable(this.#authorityGenesis, at.registers, signer, 'anchor', `domain:${domain}`, this.#keyTime(at))) return null
+      this.#readingCheckpoints += 1
+      try { return checkedPicture(checkpoint!.claim, this.logId, await this.content.get(ref) as Uint8Array) } catch { return null } finally { this.#readingCheckpoints -= 1 }
+    }))
+    const found = pictures.filter(picture => picture !== null)
+    if (found.length > 0 && !this.#closed) onPictures({ by: 'page', pictures: found })
   }
 
   async #startFromCheckpoints(response: BootResponse, rebase?: ReadonlySet<string>): Promise<void> {
@@ -5293,20 +5316,25 @@ export class LogApplicationSession {
       // Before anybody can start from it, the state is there with everything it names: a program can make content that no input declared
       const state = bundle.header.state?.hash ?? null
       if (state !== null) await this.session.publishState(d, state)
+      const put = async (part: Uint8Array, mediaType: string): Promise<BlobReference> => {
+        const ref = await this.#contentStore.put(part, {
+          visibility: isPublic ? 'public' : 'private',
+          mediaType,
+          // Convergent under the group's key: devices publishing the same checkpoint put the same content
+          ...(isPublic ? {} : { group: domainLabel(spec!), deduplicate: true }),
+        })
+        await this.session.publishContent([rootOf(ref)])
+        return ref
+      }
+      if (bundle.gaps.length > 0) this.pictureGaps.set(d, bundle.gaps)
+      else this.pictureGaps.delete(d)
+      const picture = bundle.picture === null ? undefined : await put(encodePicture(bundle.picture), PICTURE_MEDIA_TYPE)
       const bytes = encodeCheckpointBundle(bundle)
       const roots: string[] = []
       const refs: BlobReference[] = []
       for (let at = 0; at < bytes.byteLength || at === 0; at += CHECKPOINT_PART_BYTES) {
-        const part = bytes.subarray(at, Math.min(bytes.byteLength, at + CHECKPOINT_PART_BYTES))
-        const ref = await this.#contentStore.put(part, {
-          visibility: isPublic ? 'public' : 'private',
-          mediaType: 'application/vnd.chronolog.checkpoint+cbor',
-          // Convergent under the group's key: devices publishing the same checkpoint put the same content
-          ...(isPublic ? {} : { group: domainLabel(spec!), deduplicate: true }),
-        })
-        const root = rootOf(ref)
-        await this.session.publishContent([root])
-        roots.push(root)
+        const ref = await put(bytes.subarray(at, Math.min(bytes.byteLength, at + CHECKPOINT_PART_BYTES)), 'application/vnd.chronolog.checkpoint+cbor')
+        roots.push(rootOf(ref))
         refs.push(ref)
         if (bytes.byteLength === 0) break
       }
@@ -5316,6 +5344,7 @@ export class LogApplicationSession {
         stateRoot: bundle.stateRoot,
         signer: this.identity,
         bundle: { roots, refs },
+        ...(picture !== undefined ? { picture } : {}),
         state,
       })
       // Offered to linked peers too: a device that cannot reach the service starts from it
