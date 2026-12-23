@@ -208,7 +208,7 @@ describe('anchor-quorum: the pinned program against its jet', () => {
       from: Number.NEGATIVE_INFINITY, bindingRef: hex('binding', 0), program: ANCHOR_QUORUM_PROGRAM,
       context: () => ({ quorum: 1, equivocators: null, segments: [{ from: Number.NEGATIVE_INFINITY, signers: [a] }], signersKnownThrough: Number.POSITIVE_INFINITY, selfDetermined: false }),
     }
-    const held = [{ id: factId(1), t: 5 }]
+    const held = [{ id: factId(1), t: 5, aliases: [] }]
     const evidence: VoteEvidence[] = [
       { kind: 'vote', by: a, place: 0, at: 6, closed: Number.NEGATIVE_INFINITY, lists: [[factId(1), 5]] },
       { kind: 'vote', by: a, place: 1, at: 100, closed: 90, lists: [] },

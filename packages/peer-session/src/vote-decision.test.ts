@@ -54,16 +54,16 @@ describe('what votes decide', () => {
   it('one equivocating signer of four, declared, cannot have two replicas decide a fact two ways: the other replica leaves it undecided', () => {
     const dave = id(0xd)
     const signers = [alice, bob, carol, dave]
-    // Alice and bob list fact 1 in its window, carol passes the window without it; dave signs two
-    // first votes: one listing it (shown to replica 1), one passing the window without it (replica 2)
-    const honest = [history(alice).next(50, [[id(1), 10]]), history(bob).next(60, [[id(1), 10]]), history(carol).next(200, [])]
+    // Alice, bob and carol list fact 1 in its window; dave signs two first votes: one listing it
+    // (shown to replica 1), one passing the window without it (replica 2)
+    const honest = [history(alice).next(50, [[id(1), 10]]), history(bob).next(60, [[id(1), 10]]), history(carol).next(60, [[id(1), 10]])]
     const forks = [history(dave).next(70, [[id(1), 10]]), history(dave).next(300, [])]
     const outcome = (fork: Vote) => {
       const book = new VoteBook()
       for (const st of [...honest, fork]) book.add(st)
       return decide({ votes: book, policy: resolveSettlement({ signers: { roles: ['admin'] }, slackMs: 100, equivocators: 1 })!, facts: [fact(1, 10)], segments: one(signers), signersKnownThrough: Number.POSITIVE_INFINITY })
     }
-    // q = 3 of 4, one equivocator declared: refusing takes 3 vetoes, not 2
+    // One of four may lie, so the first votes accept or refuse only where all four agree
     expect(outcome(forks[0]!).decisions.get(id(1))).toBe('accepted')
     const other = outcome(forks[1]!)
     expect(other.decisions.get(id(1))).toBe('undecided')

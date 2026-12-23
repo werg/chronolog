@@ -103,7 +103,7 @@ describe('the fact protocol on a link', () => {
       const tap = { send: (frame: Uint8Array) => { sent.push(decodePeerFactMessage(frame)); return mine.send(frame) }, frames: (s?: AbortSignal) => mine.frames(s) }
       const link = new PeerFactLink({ session: b.session, lane: tap, peerMayRead: () => true, selfReads: () => true, initiator: false, signal: stop.signal, peerKey })
       link.start()
-      link.pushVotes('feed')
+      link.pushVotes('feed', b.session.votesOn('feed').map(v => v.copy))
       await link.settled()
       stop.abort()
       return sent.filter(m => m.t === 'votes').length
@@ -126,20 +126,21 @@ describe('the fact protocol on a link', () => {
       link.start()
       return { link, sent }
     }
+    const copies = () => session.votesOn('authority').map(v => v.copy)
     const first = linkTo()
     for (let i = 0; i < 12; i++) {
       clock.t += 20
       await session.submitAuthority(admitAs(createLogIdentity().publicKeyHex, 'reader'))
       clock.t += 20
       await session.publishVotes()
-      first.link.pushVotes('authority')
-      first.link.pushVotes('authority')
+      first.link.pushVotes('authority', copies())
+      first.link.pushVotes('authority', copies())
     }
     const held = session.votesOn('authority').length
     expect(held).toBeGreaterThanOrEqual(12)
     // A link that opens later gets them all
     const second = linkTo()
-    second.link.pushVotes('authority')
+    second.link.pushVotes('authority', copies())
     await first.link.settled()
     await second.link.settled()
     for (const { sent } of [first, second]) expect([sent.length, new Set(sent).size]).toEqual([held, held])

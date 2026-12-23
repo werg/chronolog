@@ -74,8 +74,8 @@ describe('standard finality verifier programs', () => {
 describe('the anchor-quorum jet around decideVotes', () => {
   const a = signer(1)
   const context: VoteContext = { quorum: 1, equivocators: null, segments: [{ from: Number.NEGATIVE_INFINITY, signers: [a] }], signersKnownThrough: Number.POSITIVE_INFINITY, selfDetermined: false }
-  const fact = (n: number, t: number): HeldCopy => ({ id: id(n), t })
-  const call = (state: VoteChains, held: readonly HeldCopy[], proposal: readonly string[], evidence: VoteEvidence | null = null) =>
+  const fact = (n: number, t: number): VerifierHeldFact => ({ id: id(n), t, aliases: [] })
+  const call = (state: VoteChains, held: readonly VerifierHeldFact[], proposal: readonly string[], evidence: VoteEvidence | null = null) =>
     voteJetCall({ state, evidence, decide: true, ceiling: Number.POSITIVE_INFINITY, held, proposal, context })
 
   it('the cut ratchets on the state: a fork that shortens the closing history leaves it, and the undo restores both', () => {

@@ -27,7 +27,7 @@ function device() {
       logId: LOG, record: () => record,
       keyOf: (_, by) => authors.find((a, i) => known.has(i) && bytesToHex(authorId('ml-dsa-65', a.key)) === bytesToHex(by))?.key ?? null,
       seedOf: () => null, groupKey: () => Promise.resolve(state.key ? KEY : null), newestKey: () => null, isFuture: (_, at) => at > state.now,
-      keep: row => { store.set(row.factId, row) }, drop: row => { store.delete(row.factId) }, stored: () => Promise.resolve(), taken: () => undefined,
+      keep: row => { store.set(row.factId, row) }, drop: row => { store.delete(row.factId) }, stored: () => Promise.resolve(), taken: () => undefined, precheck: () => Promise.resolve(),
     })
     logs.on((_, entries) => { told.push(...entries.map(e => e.id)) })
     return logs

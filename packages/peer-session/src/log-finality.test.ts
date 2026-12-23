@@ -118,7 +118,7 @@ describe('finality with no service', () => {
     for (const s of [a, b, c]) expect(liveState(s)).toEqual(['c1', 'b1', 'a1'])
 
     // The signers (owner and admin, a majority of two is both) list the writes; after the window
-    // closes their closing statements make them final everywhere, the writer's replica included
+    // closes their closing votes make them final everywhere, the writer's replica included
     await settle(clock, 0, a, b, c)
     for (const s of [a, b, c]) for (const id of [fa, fb, fc]) expect(['accepted', 'provisional']).toContain(s.factStatus('notes', id))
     await settle(clock, SLACK + 10, a, b, c)
@@ -238,9 +238,9 @@ describe('finality with no service', () => {
     // wait longer than the window) while the signer's statement falls due past that window
     const writing = write(a, 'in flight')
     clock.t += SLACK + 10
-    const statements = a.publishVotes()
+    const voting = a.publishVotes()
     const id = await writing
-    await statements
+    await voting
     await settle(clock, 10, a)
     await settle(clock, SLACK + 10, a)
     expect(a.refusalOf(id)).toBeUndefined()
@@ -305,16 +305,16 @@ describe('finality with no service', () => {
     // The writer hears of the withdrawal before the signer does
     clock.t += 10
     const withdraw = createAuthorityFact({ logId: genesis.logId, author: owner, authorTimeMs: clock.t, assertions: [{ relation: 'withdraw', domain: 'notes', factIds: [away] }] })
-    const statements = async () => { for (const domain of ['authority', 'notes']) await giveVotes(a, w, [domain]) }
+    const pass = async () => { for (const domain of ['authority', 'notes']) await giveVotes(a, w, [domain]) }
     await w.ingestPeerFacts('authority', [withdraw])
-    await statements()
+    await pass()
     expect(w.refusalOf(away)?.code).toBe('late')
     expect([await w.requeueQuotaWrites(), w.requeuePending(away)]).toEqual([0, true])
     if (outcome === 'taken') await a.ingestPeerFacts('authority', [withdraw])
     // Something of its own to sign for, so its cut goes on
     await write(a, 'after')
     for (let i = 0; i < 2; i++) await settle(clock, SLACK + 10, a)
-    await statements()
+    await pass()
     await w.requeueQuotaWrites()
     expect(w.authority!.latest().registers.withdrawn.has(domainFactKey('notes', away))).toBe(outcome === 'taken')
     expect(w.revisedWrite(away) !== undefined).toBe(outcome === 'refused')
@@ -528,7 +528,7 @@ describe('finality with no service', () => {
     await gossip(a, s1, s2)
     // Two members list it in its window (the third never shows up): a quorum of two, but the
     // domain's binding is known only through the authority domain's final cut (a rotation could
-    // still apply there), so the fact is decided once the owner's statements make that cut pass it
+    // still apply there), so the fact is decided once the owner’s votes make that cut pass it
     await settle(clock, 0, s1, s2)
     await gossip(a, s1, s2)
     expect(a.factStatus('notes', id)).toBe('provisional')
@@ -576,14 +576,14 @@ describe('finality with no service', () => {
     expect(a.finalityRecord('notes').segments).toHaveLength(1)
     await settle(clock, SLACK + 10, a)
     await settle(clock, SLACK + 10, a)
-    // Final behind it: two segments. The owner's statements no longer decide the later write
+    // Final behind it: two segments. The owner’s votes no longer decide the later write
     const record = a.finalityRecord('notes')
     expect(record.segments.map(s => s.program)).toEqual([record.segments[0]!.program, record.segments[0]!.program])
     expect(record.segments[1]!.bindingRef).not.toBe(record.segments[0]!.bindingRef)
     expect(a.factStatus('notes', before)).toBe('final')
     expect(a.factStatus('notes', after)).toBe('provisional')
     expect(a.finality('notes').waitingOn).toEqual([notary.publicKeyHex])
-    // The notary's statements do
+    // The notary’s votes do
     await settle(clock, 0, n)
     await settle(clock, SLACK + 10, n)
     await gossip(a, n)
@@ -1102,7 +1102,7 @@ describe('finality a service votes for', () => {
       domains: [{ ...DOMAIN, finality: notesFinality ?? by(notary.publicKeyHex, slack.notes) }] })
     const session = open(genesis, owner, clock, { host: service })
     const settled = async () => { await service.vote(genesis.logId); await session.syncWithHost() }
-    const votes = async (domain: string) => (await service.pullAfter(genesis.logId, domain, '')).votes.map(v => voteOf(decodeEntry(v.entry!)))
+    const votes = async (domain: string) => (await service.pullAfter(genesis.logId, domain, '')).votes
     /** Writes a quarter of a window apart, for ten windows. */
     const busy = async (each?: () => Promise<unknown>) => {
       for (let i = 0; i < 40; i++) {
@@ -1113,22 +1113,22 @@ describe('finality a service votes for', () => {
         await settled()
       }
     }
-    return { clock, notary, owner, service, genesis, session, settled, statements, busy }
+    return { clock, notary, owner, service, genesis, session, settled, votes, busy }
   }
 
-  it('settles while writes go on without a pause as long as the window, and signs few statements for a quiet domain', async () => {
-    const { clock, service, genesis, session, settled, statements, busy } = await hosted({ authority: WINDOW, notes: WINDOW })
+  it('settles while writes go on without a pause as long as the window, and gives few votes on a quiet domain', async () => {
+    const { clock, service, genesis, session, settled, votes, busy } = await hosted({ authority: WINDOW, notes: WINDOW })
     await busy()
     expect(finalTexts(session).length).toBeGreaterThanOrEqual(34)
-    // The authority domain, where nothing is written, costs at most eight statements a window
-    expect((await statements('authority')).length).toBeLessThanOrEqual(80)
+    // The authority domain, where nothing is written, costs at most eight votes a window
+    expect((await votes('authority')).length).toBeLessThanOrEqual(80)
     // Nothing more is written: the service says when the last window ends, then owes nothing
     for (let at = await service.nextVoteAt(genesis.logId); at !== null; at = await service.nextVoteAt(genesis.logId)) { expect(at).toBeGreaterThan(clock.t); clock.t = at; await settled() }
     expect(finalTexts(session)).toHaveLength(40)
-    const signed = [await statements('authority'), await statements('notes')].map(s => s.length)
+    const signed = [await votes('authority'), await votes('notes')].map(s => s.length)
     clock.t += 100 * WINDOW
     await settled()
-    expect([await statements('authority'), await statements('notes')].map(s => s.length)).toEqual(signed)
+    expect([await votes('authority'), await votes('notes')].map(s => s.length)).toEqual(signed)
   }, 60_000)
 
   for (const [name, slack] of [['longer', { authority: 4 * WINDOW, notes: WINDOW }], ['shorter', { authority: WINDOW, notes: 4 * WINDOW }]] as const) {
