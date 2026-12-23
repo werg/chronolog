@@ -199,13 +199,11 @@ export interface KeptEntry extends StoredLogEntry {
 
 /** Whose whole keys go beside entries: of those whose signatures everybody can check, each once. */
 export function signersOf(entries: readonly Uint8Array[]): Uint8Array[] {
-  const found = new Map<string, Uint8Array>()
-  for (const bytes of entries) {
-    const outer = decodeAnyEntry(bytes), by = [outer.head.by]
-    if (!('sealing' in outer) && outer.parts.some(([name]) => name === 'with' || name === 'entry')) { const { along, takes } = readEntry(outer); by.push(...along, ...takes === null ? [] : [takes.entry.head.by, ...takes.entry.along]) }
-    for (const id of by) found.set(bytesToHex(id), id)
-  }
-  return [...found.values()]
+  return [...new Map(entries.flatMap(bytes => outerSigners(decodeAnyEntry(bytes))).map(id => [bytesToHex(id), id])).values()]
+}
+
+function outerSigners(outer: Entry | SentEntry): Uint8Array[] {
+  return !('sealing' in outer) && outer.parts.some(([name]) => name === 'with' || name === 'entry') ? signersIn(readEntry(outer)) : [outer.head.by]
 }
 
 /** Those keys, as far as they are here. */
@@ -493,7 +491,7 @@ export class EntryLogs {
         // It may have come twice while it was opened
         if (held.has(copy)) continue
         const kept = { ...row, ...unsent, ...contents }
-        this.#host.learn([...signersOf([one.entry!]), ...entry === null ? [] : signersIn(entry)], keyOf, source === 'service' || (stored && one.unsent !== true))
+        this.#host.learn([...outerSigners(outer.entry), ...entry === null ? [] : signersIn(entry)], keyOf, source === 'service' || (stored && one.unsent !== true))
         this.hold(domain, kept, entry)
         if (!('entry' in opened)) this.#unread.set(copy, { domain, missing: missingIn(opened) })
         if (one.unsent === true) this.#unsent.set(copy, kept)
