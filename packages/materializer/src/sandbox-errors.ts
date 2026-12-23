@@ -35,7 +35,8 @@ export class MissingDependencyError extends Error {
  */
 export class PendingWasmCompileError extends Error {
   readonly code = 'PENDING_WASM_COMPILE' as const
-  constructor(readonly compile: () => Promise<void>, readonly compileSync: () => void) {
+  /** `waitsFor`: what it waits for, so a runner can tell a stop for something new from one for the same again. */
+  constructor(readonly compile: () => Promise<void>, readonly compileSync: () => void, readonly waitsFor?: string) {
     super('PENDING_WASM_COMPILE')
     this.name = 'PendingWasmCompileError'
   }

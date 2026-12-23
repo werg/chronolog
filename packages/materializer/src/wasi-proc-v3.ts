@@ -474,14 +474,12 @@ interface CompiledV3Module {
   engineHash?: string
   /** Its content, memory cap and lowering. */
   readonly key: string
-  /** A program the run itself built: compiled where it is started (`OWN_PROGRAM_COMPILE_BYTES`). */
-  readonly own: boolean
 }
 /**
- * Up to this size a program the run built is compiled synchronously. Stopping to compile it would do
- * everything the run did so far again, and a `configure` script builds and runs a hundred of them.
+ * Up to this size a program is compiled where it is started (`posix-processes-v1`). Stopping to
+ * compile it would do everything the run did so far again, for each program it starts first.
  */
-const OWN_PROGRAM_COMPILE_BYTES = 4 * 1024 * 1024
+const COMPILE_IN_PLACE_BYTES = 16 * 1024 * 1024
 // What this process lowered and metered itself, by source and memory cap: what any run of that
 // source builds, whoever vouches for what. A build a run took (its own kept one, a claimed or a
 // pinned one) is cached apart, by its stored root, so a run is given it only when its own builds
@@ -527,22 +525,30 @@ export function compileWasiSideModule(side: SideModule, maxMemoryBytes: number, 
   return module
 }
 
+/** What a run remembers of its programs across the times it starts again. */
+interface RunPrograms {
+  /** Those it has stopped for to compile them. */
+  readonly awaited: Set<string>
+  /** Compile up to `COMPILE_IN_PLACE_BYTES` where the program is started. */
+  readonly inPlace: boolean
+}
+
 /**
  * `mod`'s compiled module, compiling a small one here. A large one not compiled yet stops the run
- * (`PendingWasmCompileError`): it compiles asynchronously and the run starts again. `awaited` names
- * those the run has stopped for: one a cache let go of since is compiled here, so a run that starts
- * more programs than a cache holds still gets to its end.
+ * (`PendingWasmCompileError`): it compiles asynchronously and the run starts again. One that a
+ * cache let go of since the run stopped for it is compiled here, so a run that starts more
+ * programs than a cache holds still gets to its end.
  */
-function v3Module(mod: CompiledV3Module, awaited: Set<string>): WebAssembly.Module {
+function v3Module(mod: CompiledV3Module, { awaited, inPlace }: RunPrograms): WebAssembly.Module {
   if (mod.module !== undefined) return mod.module
   if (compileAsyncFirst(mod.bytes)) {
-    if (awaited.has(mod.key) || mod.own && mod.bytes.byteLength <= OWN_PROGRAM_COMPILE_BYTES) {
-      try { return mod.module = compileWasmSync(mod.bytes, 'wasi-proc-v3-again') } catch (error) {
+    if (awaited.has(mod.key) || inPlace && mod.bytes.byteLength <= COMPILE_IN_PLACE_BYTES) {
+      try { return mod.module = compileWasmSync(mod.bytes, 'wasi-proc-v3-in-place') } catch (error) {
         if (!(error instanceof RangeError)) throw error // a page's main thread refuses large ones
       }
     }
     awaited.add(mod.key)
-    throw new PendingWasmCompileError(() => compileV3Async(mod), () => { mod.module ??= compileWasmSync(mod.bytes, 'wasi-proc-v3') })
+    throw new PendingWasmCompileError(() => compileV3Async(mod), () => { mod.module ??= compileWasmSync(mod.bytes, 'wasi-proc-v3') }, `module:${mod.key}`)
   }
   return mod.module = compileWasmSync(mod.bytes, 'wasi-proc-v3')
 }
@@ -563,7 +569,6 @@ async function compileV3Async(mod: CompiledV3Module): Promise<void> {
  */
 class RunBuilds {
   readonly #answers = new Map<string, { readonly root: string; readonly bytes?: Uint8Array } | null>()
-  readonly #sources = new Map<string, string>()
   readonly #made = new Map<string, Uint8Array>()
   /**
    * `builds`: the caller's kept builds, which decide whether a pinned one is taken (without them it
@@ -580,19 +585,36 @@ class RunBuilds {
    * root, with its bytes unless this process holds it compiled already. Asks first.
    */
   take(wasmHash: string, bytes: Uint8Array, maxMemoryBytes: number, lowering: WasiProcV3Lowering): { readonly key: string; readonly root?: string; readonly bytes?: Uint8Array } {
-    let source = this.#sources.get(wasmHash)
-    if (source === undefined) this.#sources.set(wasmHash, source = bytesToHex(sha256Sync(bytes)))
-    return this.takeSource(source, maxMemoryBytes, lowering)
+    return this.takeSource(programSource(wasmHash, bytes).sha256, maxMemoryBytes, lowering)
+  }
+
+  /** Ask for the builds of `keys` not asked for yet, together, and load them. Their bytes are read when one is taken. */
+  async ask(keys: Iterable<string>): Promise<void> {
+    const found = await Promise.all([...new Set(keys)].filter(key => !this.#answers.has(key)).map(async key => {
+      const root = await this.#find(key)
+      this.#answers.set(key, root === undefined ? null : { root })
+      return root
+    }))
+    await loadSmallBlobs(this.cas, found.filter((root): root is string => root !== undefined && !takenV3Cache.has(root)), this.partition === 'public' ? 'public' : 'any')
+  }
+
+  async #find(key: string): Promise<string | undefined> {
+    const pinned = this.pinned.get(key), ref = this.builds === undefined ? pinned : await this.builds.find(key, pinned)
+    return ref === undefined ? undefined : tryParseCasRef(ref) ?? ref
   }
 
   /** As `take`, for a source whose SHA-256 is known (a side module's `hash`). */
   takeSource(source: string, maxMemoryBytes: number, lowering: WasiProcV3Lowering): { readonly key: string; readonly root?: string; readonly bytes?: Uint8Array } {
     const key = wasiProcV3BuildKey(source, { maxMemoryBytes, lowering })
     const answer = this.#answers.get(key)
-    if (answer === undefined) {
-      throw new PendingWasmCompileError(async () => { this.#answers.set(key, await this.#load(key, lowering)) }, () => { this.#answers.set(key, null) })
+    const load = (): never => {
+      throw new PendingWasmCompileError(async () => { this.#answers.set(key, await this.#load(key, lowering)) }, () => { this.#answers.set(key, null) }, `build:${key}`)
     }
-    return answer === null ? { key } : { key, ...answer }
+    if (answer === undefined) return load()
+    if (answer === null) return { key }
+    if (answer.bytes !== undefined || (lowering === 'side' ? takenSideCache : takenV3Cache).has(answer.root)) return { key, ...answer }
+    // Asked for ahead (`ask`), or let go of by the cache
+    try { return { key, root: answer.root, bytes: readBlobDagSync(this.cas, answer.root, this.partition === 'public' ? 'public' : 'any', missingInTree(answer.root)) } } catch { return load() }
   }
 
   /**
@@ -601,10 +623,8 @@ class RunBuilds {
    * take, or it cannot be read here (then it is built). Only the build a run takes is fetched.
    */
   async #load(key: string, lowering: WasiProcV3Lowering): Promise<{ readonly root: string; readonly bytes?: Uint8Array } | null> {
-    const pinned = this.pinned.get(key)
-    const ref = this.builds === undefined ? pinned : await this.builds.find(key, pinned)
-    if (ref === undefined) return null
-    const root = tryParseCasRef(ref) ?? ref
+    const root = await this.#find(key)
+    if (root === undefined) return null
     if ((lowering === 'side' ? takenSideCache : takenV3Cache).has(root)) return { root }
     try {
       const readPart: CasPartition | 'any' = this.partition === 'public' ? 'public' : 'any'
@@ -683,6 +703,27 @@ function mainBuild(bytes: Uint8Array, maxMemoryBytes: number, lowering: Exclude<
   }).bytes
 }
 
+/** Load the blobs this device's store holds of up to `COMPILE_IN_PLACE_BYTES`. */
+async function loadSmallBlobs(cas: ContentAddressedStore, roots: readonly string[], partition: CasPartition | 'any'): Promise<void> {
+  const held = await cas.ensureLoadedMany(roots, partition)
+  for (const root of roots.filter((_, i) => held[i])) {
+    if (openBlobDagSync(cas, root, partition, missingInTree(root)).byteLength <= COMPILE_IN_PLACE_BYTES) await cas.hydrateTree(root, partition)
+  }
+}
+
+/** What a program's build key needs of its bytes, by its content. */
+interface ProgramSource { readonly sha256: string; readonly dynamic: boolean }
+const programSources = new Map<string, ProgramSource>()
+function programSource(wasmHash: string, bytes: Uint8Array): ProgramSource {
+  let source = programSources.get(wasmHash)
+  if (source === undefined) {
+    source = { sha256: bytesToHex(sha256Sync(bytes)), dynamic: isDynamicMain(bytes) }
+    if (programSources.size >= 4096) programSources.clear()
+    programSources.set(wasmHash, source)
+  }
+  return source
+}
+
 /** `own`: the run built the program itself, so no kept build is asked for and none is kept. */
 function compileV3Module(
   wasmHash: string, bytes: Uint8Array, maxMemoryBytes: number, allowExceptions: boolean, builds?: RunBuilds, own = false,
@@ -716,7 +757,7 @@ function compileV3Module(
   // would compile it, and with a build taken or made.
   assertWasmCompileBudget(program)
   if (stored !== undefined && stored.bytes === undefined) builds!.made(stored.key, program)
-  const mod: CompiledV3Module = { key, bytes: program, dynamic, forks: importsFork(program), own }
+  const mod: CompiledV3Module = { key, bytes: program, dynamic, forks: importsFork(program) }
   if (stored?.bytes !== undefined) cacheSet(takenV3Cache, stored.root!, mod)
   else if (own) ownV3Cache.set(key, mod)
   else cacheSet(compiledV3Cache, key, mod)
@@ -1798,8 +1839,7 @@ interface SharedProcState {
   held?: HeldMemory
   /** The output captured so far, innermost last. */
   readonly outputs: CapturedOutput[]
-  /** The programs the run has stopped for to compile them (`v3Module`), across the times it starts again. */
-  readonly awaited: Set<string>
+  readonly compiling: RunPrograms
   /** The open files each mark remembers. */
   readonly openMarks: OpenFd[][]
   readonly instantiate: WasiProcV3Instantiate | undefined
@@ -2941,9 +2981,9 @@ function runSingleWasmInstance(
   // local engine a copy so it cannot modify the canonical audit's input. A dynamic main, whether
   // the run's own program or a child, always runs here: the linker needs the instance's own table
   // and memory, which an engine's instance does not expose, and the run is the same either way.
-  const linked = mod.dynamic ? completeWasiImports(v3Module(mod, shared.awaited), imports) : imports
+  const linked = mod.dynamic ? completeWasiImports(v3Module(mod, shared.compiling), imports) : imports
   const instantiate = () => shared.instantiate === undefined || mod.dynamic || mod.forks
-    ? instantiateWasm(v3Module(mod, shared.awaited), linked)
+    ? instantiateWasm(v3Module(mod, shared.compiling), linked)
     : shared.instantiate(mod.bytes.slice(), linked, mod.engineHash ??= bytesToHex(sha256Sync(mod.bytes)))
   let inst: ReturnType<typeof instantiate>
   try { inst = instantiate() } catch (error) {
@@ -3095,14 +3135,14 @@ async function runWasiProcV3(options: ExecuteWasiProcV3Options, builds: RunBuild
   }
 
   if (isRecord(inputs.quantum)) {
-    const awaited = new Set<string>()
+    const compiling: RunPrograms = { awaited: new Set(), inPlace: false }
     // A program a resident process spawns, from a package or a file.
     // Its package's limits apply as in a one-shot run.
     const child = (hash: string, bytes: Uint8Array, defaults: Readonly<Record<string, string>>, limits?: ChronologProgramLimits) => {
       const memory = wasiProgramMemory(descriptor, limits)
       const mod = compileV3Module(hash, bytes, memory, descriptor.exceptions === WASI_PROC_V3_EXCEPTIONS_V1, builds)
       return {
-        module: v3Module(mod, awaited), defaults,
+        module: v3Module(mod, compiling), defaults,
         ...(limits?.maxFuel !== undefined ? { maxFuel: limits.maxFuel } : {}),
         // A dynamic child runs to completion inside its parent's step, so it loads side modules
         // as a one-shot run does.
@@ -3164,9 +3204,10 @@ async function runWasiProcV3(options: ExecuteWasiProcV3Options, builds: RunBuild
     const hydrated = new Set<string>()
     // Resolve once per invocation, including synchronous restarts after a CAS/query fault.
     // The per-invocation cache does not confer any cross-log or cross-partition grants.
-    const programs = new Map<string, ResolvedProgram>(), awaited = new Set<string>()
+    const programs = new Map<string, ResolvedProgram>()
+    const compiling: RunPrograms = { awaited: new Set(), inPlace: descriptor.processes === WASI_PROC_V3_PROCESSES_V1 }
     const onMissing = (hash: string, parent?: string): never => { throw new MissingDependencyError(hash, 'cas', parent) }
-    const resolveProgram = (ref: string, bin?: string): ResolvedProgram => {
+    const program = (ref: string, bin?: string): ResolvedProgram => {
       const key = ref + '\0' + (bin ?? '')
       const cached = programs.get(key)
       if (cached !== undefined) return cached
@@ -3182,13 +3223,87 @@ async function runWasiProcV3(options: ExecuteWasiProcV3Options, builds: RunBuild
         memory,
         ...(exec.limits?.maxFuel === undefined ? {} : { maxFuel: exec.limits.maxFuel }),
       }
-      if (programs.size < MAX_COMPILED_CACHE) programs.set(key, resolved)
+      if (posix || programs.size < MAX_COMPILED_CACHE) programs.set(key, resolved)
       return resolved
+    }
+    // Under `posix-processes-v1` a run may start any number of programs, and to stop for each does all
+    // the work so far again. A stop prepares its program whole, and the second one for a child all
+    // small programs of the run's packages: loaded from this device's store, their builds asked for.
+    const posix = descriptor.processes === WASI_PROC_V3_PROCESSES_V1
+    let started = false, childStops = 0
+    const loadPrograms = async (): Promise<void> => {
+      const roots = [...new Set(Object.values(effectivePackages).map(ref => tryParseCasRef(ref) ?? ref))].filter(hash => HEX64_RE.test(hash))
+      await cas.ensureLoadedMany(roots, readPart)
+      const programs = new Set<string>()
+      for (const [name, ref] of Object.entries(effectivePackages)) {
+        try { programs.add(resolveExecutableIdentity(cas, ref, readPart, name).wasmHash) } catch { /* not held here, or no program */ }
+      }
+      await loadSmallBlobs(cas, [...programs], readPart)
+    }
+    const buildKey = (ref: string, bin: string): string | undefined => {
+      let identity: ReturnType<typeof resolveExecutableIdentity>, source: ProgramSource | undefined
+      try {
+        identity = resolveExecutableIdentity(cas, ref, readPart, bin)
+        source = programSources.get(identity.wasmHash)
+        if (source === undefined) {
+          // A large one is hashed when it is first used
+          if (openBlobDagSync(cas, identity.wasmHash, readPart, onMissing).byteLength > COMPILE_IN_PLACE_BYTES) return undefined
+          source = programSource(identity.wasmHash, readBlobDagSync(cas, identity.wasmHash, readPart, onMissing))
+        }
+      } catch { return undefined } // missing here, or no program: found again if it is started
+      return wasiProcV3BuildKey(source.sha256, {
+        maxMemoryBytes: wasiProgramMemory(descriptor, identity.limits),
+        lowering: source.dynamic ? 'main' : descriptor.exceptions === WASI_PROC_V3_EXCEPTIONS_V1 ? 'static' : 'none',
+      })
+    }
+    const prepare = async (stop: PendingWasmCompileError | MissingDependencyError, ref: string, bin?: string): Promise<void> => {
+      const done = async (wait: typeof stop): Promise<boolean> => {
+        if (!(wait instanceof PendingWasmCompileError)) return loadWasiFault(cas, wait, readPart, hydrated)
+        await wait.compile()
+        return true
+      }
+      if (!await done(stop)) throw stop
+      // All the program waits for, one after the other
+      for (let i = 0; i < 4; i++) {
+        try {
+          const { mod } = program(ref, bin)
+          if (mod.bytes.byteLength > COMPILE_IN_PLACE_BYTES) await compileV3Async(mod)
+          break
+        } catch (error) {
+          // Anything else the start itself reports
+          if (!(error instanceof PendingWasmCompileError || error instanceof MissingDependencyError) || !await done(error)) break
+        }
+      }
+      if (started && ++childStops === 2) {
+        await loadPrograms()
+        await builds?.ask(Object.entries(effectivePackages).map(([name, of]) => buildKey(of, name)).filter(key => key !== undefined))
+      }
+    }
+    const resolveProgram = (ref: string, bin?: string): ResolvedProgram => {
+      try {
+        const resolved = program(ref, bin)
+        started = true
+        return resolved
+      } catch (error) {
+        if (posix && (error instanceof PendingWasmCompileError || error instanceof MissingDependencyError)) {
+          const pending = error instanceof PendingWasmCompileError
+          throw new PendingWasmCompileError(() => prepare(error, ref, bin), pending ? error.compileSync : () => { throw error }, pending ? error.waitsFor : `node:${error.hash}`)
+        }
+        throw error
+      }
     }
     // Compiled on the first `zk_verify` (`ZkVerifierPendingError`), never for a run that makes none
     let zkVerifier: WasiProcessReceiptVerifier | undefined
     try {
-      for (let attempt = 0; attempt < 256; attempt++) {
+      // A stop for something new is progress: how many there are depends on what this host holds. One
+      // for the same thing again may be the last one's doing, but not without end.
+      const waitedFor = new Set<string>()
+      let repeats = 0
+      const waitFor = (what: string | undefined): void => {
+        if (what !== undefined && !waitedFor.has(what)) waitedFor.add(what)
+        else if (++repeats >= 256) throw new Error('WASI_PROC_V3_MAX_ATTEMPTS_EXCEEDED')
+      }
+      for (;;) {
         const fuel = new FuelMeter(maxFuel)
         const admittedCas = new Set<string>([
           ...contentResourceHashes([inputs, context, descriptor]),
@@ -3231,7 +3346,7 @@ async function runWasiProcV3(options: ExecuteWasiProcV3Options, builds: RunBuild
           builds,
           chain: [],
           outputs: [],
-          awaited,
+          compiling,
           openMarks: [],
         }
         if (descriptor.processes === WASI_PROC_V3_PROCESSES_V1) {
@@ -3313,22 +3428,26 @@ async function runWasiProcV3(options: ExecuteWasiProcV3Options, builds: RunBuild
           return result
         } catch (err) {
           if (err instanceof MissingDependencyError) {
+            waitFor(`node:${err.hash}`)
             if (!await loadWasiFault(cas, err, readPart, hydrated)) throw err
             continue
           }
           if (err instanceof ZkVerifierPendingError && zkVerifier === undefined && options.zkVerifier !== undefined) {
             const source = options.zkVerifier
+            waitFor('zk')
             zkVerifier = await wasiProcessReceiptVerifier(typeof source === 'function' ? await source() : source)
             continue
           }
           if (err instanceof PendingWasmCompileError) {
             perfCount('wasi-proc-v3.compile-restart')
+            waitFor(err.waitsFor)
             await err.compile()
             continue
           }
           if (err instanceof PendingProcQueryError) {
             if (queryTopic === undefined) throw new Error(`PROC_TOPIC_QUERY_UNAVAILABLE:${err.topic}`, { cause: err })
             const key = canonicalJson([err.topic, err.query])
+            waitFor(`query:${key}`)
             queryCache.set(key, await queryTopic(err.topic, err.query))
             continue
           }
@@ -3339,7 +3458,6 @@ async function runWasiProcV3(options: ExecuteWasiProcV3Options, builds: RunBuild
           throw err
         }
       }
-      throw new Error('WASI_PROC_V3_MAX_ATTEMPTS_EXCEEDED')
     } finally {
       release()
     }

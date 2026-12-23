@@ -140,24 +140,28 @@ describe('what the processes of a run may hold', () => {
     expect((await run(nested(75, 200))).stdout).toBe('6 0 ')
   })
 
-  it.each([[1000, 0], [60, 200]])('refuses a fork 64 levels down when each process forks %i frames of %i locals deep, on every host', async (frames, locals) => {
-    // The child comes back from every frame its parent had, and does the same again
-    const output = await run(program(`(global $pid (mut i32) (i32.const 0))
-      (func $deep (param $n i32) (result i32) ${'(local i64)'.repeat(locals)}
-        ${Array.from({ length: locals }, (_, i) => `(local.set ${i + 1} (i64.extend_i32_u (i32.add (local.get $n) (i32.const ${i}))))`).join('')}
-        (if (i32.eqz (local.get $n)) (then (global.set $pid (call $deepfork)) (return (i32.const 0))))
-        (i32.add (i32.wrap_i64 ${Array.from({ length: locals }, (_, i) => `(local.get ${i + 1})`).reduce((a, b) => `(i64.add ${a} ${b})`, '(i64.const 1)')}) (call $deep (i32.sub (local.get $n) (i32.const 1)))))
-      ;; As $dofork, with room for the frames
-      (func $deepfork (result i32) (local $errno i32)
-        (i32.store (i32.const 1024) (i32.const 65536)) (i32.store (i32.const 1028) (i32.const 1310720))
-        (if (local.tee $errno (call $fork (i32.const 1024) (i32.const 32))) (then (return (i32.sub (i32.const 0) (local.get $errno)))))
-        (i32.load (i32.const 32)))
-      (func (export "_start") (local $forks i32)
+  // The same through fork: each child goes on from its parent's frames, at the bottom of the recursion.
+  const forks = (depth: number, locals: number): string => program(`
+    (func $deepfork (result i32) (local $errno i32)
+      (i32.store (i32.const 1024) (i32.const 4096)) (i32.store (i32.const 1028) (i32.const 524288))
+      (if (local.tee $errno (call $fork (i32.const 1024) (i32.const 32))) (then (return (i32.sub (i32.const 0) (local.get $errno)))))
+      (i32.load (i32.const 32)))
+    (func $deep (param $n i32) (result i32) (local $errno i32) ${'(local i64)'.repeat(locals)}
+      ${Array.from({ length: locals }, (_, i) => `(local.set ${i + 2} (i64.extend_i32_u (i32.add (local.get $n) (i32.const ${i}))))`).join('')}
+      (if (i32.eqz (local.get $n)) (then
         (loop $again
-          (drop (call $deep (i32.const ${frames})))
-          (if (i32.eqz (global.get $pid)) (then (local.set $forks (i32.add (local.get $forks) (i32.const 1))) (br $again))))
-        (if (i32.lt_s (global.get $pid) (i32.const 0)) (then (call $num (local.get $forks)) (call $num (i32.sub (i32.const 0) (global.get $pid))))))`, 20))
-    expect(output.stdout).toBe('64 6 ')
+          (local.set $errno (call $deepfork))
+          (br_if $again (i32.eqz (local.get $errno))))
+        (if (i32.lt_s (local.get $errno) (i32.const 0)) (then (call $num (i32.sub (i32.const 0) (local.get $errno)))) (else (call $num (i32.const 0))))
+        (return (i32.const 0))))
+      (i32.add (i32.wrap_i64 ${Array.from({ length: locals }, (_, i) => `(local.get ${i + 2})`).reduce((a, b) => `(i64.add ${a} ${b})`, '(i64.const 1)')}) (call $deep (i32.sub (local.get $n) (i32.const 1)))))
+    (func (export "_start") (drop (call $deep (i32.const ${depth}))))`, 8)
+
+  // These two shapes were once seen to end in the host's own stack or memory error on some engines
+  // and to pass on others, with a call depth of 2048 below a new process. Why is not known, and it
+  // could not be repeated since: they must end the same on every engine this file runs on.
+  it.each([[1000, 0], [60, 200]])('refuses a fork 64 levels down, each %i frames of %i locals deep', async (depth, locals) => {
+    expect((await run(forks(depth, locals))).stdout).toBe('6 ' + '0 '.repeat(64))
   })
 
   it('refuses a child once the memory of the processes that wait reaches the limit', async () => {

@@ -458,8 +458,13 @@ there `fork`, `path_chmod` and `fd_chmod` answer `ENOSYS`.
   `SIGSEGV`: its parent reads the signal from `waitpid`. In the run's first process they end the run.
 - **Files that are no program.** Starting one that is not a whole module, imports what no run
   provides, or has no `_start` is `ENOEXEC`, and a path that is not UTF-8 is `EINVAL`. (Without the
-  field either ends the run.) A program the run built itself is compiled where it is started, up to
-  4 MiB, since stopping to compile it would do the whole run so far again.
+  field either ends the run.)
+- **First uses.** What a host has loaded, built or compiled never shows in a run, only in its time.
+  To wait for one of them a run stops and starts again, which does all it did so far again. So a
+  program of up to 16 MiB is compiled where it is started, and when a second child is not at hand
+  the programs of all packages the run names are loaded from the store together, with their kept
+  builds. A larger one (a compiler) stops the run once. The number of stops has no limit as long as
+  each waits for something new.
 - **Commands as files.** `/bin` and `/usr/bin` hold the run's commands as read-only executable files,
   so a `PATH` search and `test -x` find them. Spawning `/bin/<name>` is spawning `/pkg/<name>`.
 - **Modes and times.** `path_chmod(dirfd, path, len, mode)` and `fd_chmod(fd, mode)` set a mode, and

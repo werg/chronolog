@@ -3,9 +3,10 @@ import { describe, expect, it } from 'vitest'
 import { perfCounters, wasmCompileCounters } from '@chronolog/canonical'
 import { casRef, ContentAddressedStore, MemoryBytesStore, putBlobDag, putPackageDag } from '@chronolog/records'
 import {
-  executeWasiProcV3, putWasiProcV3Descriptor, readWasiProcV3Descriptor, WASI_PROC_V3_DESCRIPTOR_FORMAT, WASI_PROC_V3_PROCESS_START_FUEL,
+  clearCompiledWasiProcV3Modules, executeWasiProcV3, putWasiProcV3Descriptor, readWasiProcV3Descriptor, WASI_PROC_V3_DESCRIPTOR_FORMAT, WASI_PROC_V3_PROCESS_START_FUEL,
   WASI_PROC_V3_PROCESSES_V1, WASI_PROC_V3_PROFILE, type WasiProcV3Descriptor,
 } from './wasi-proc-v3.js'
+import type { WasiProgramBuilds } from './program-builds.js'
 import { compileWasmFork } from './wasm-fork-compiler.js'
 import { runWasiProcessForProof } from './wasi-process-proof.js'
 
@@ -297,21 +298,20 @@ describe('a program that cannot be loaded', () => {
     const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
     const large = wasm(`(module (memory (export "memory") 2) (data (i32.const 1024) "${'large '.repeat(12_000)}") (func (export "_start")))`)
     const descriptor = await descriptorOf(cas, wasm(runs(large, large.byteLength)))
-    const restarts = () => perfCounters()['wasi-proc-v3.compile-restart'] ?? 0
-    const before = restarts()
+    const before = perfCounters()['wasi-proc-v3.compile-restart'] ?? 0
     const first = await run(cas, descriptor)
     expect(first.stdout).toBe('00')
-    expect(restarts()).toBe(before)
+    expect(perfCounters()['wasi-proc-v3.compile-restart'] ?? 0).toBe(before)
     // Nor is it compiled by the next run that builds the same, whose outcome does not show it
     const compiled = wasmCompileCounters.sync
     expect(await run(cas, descriptor)).toEqual(first)
     expect(wasmCompileCounters.sync).toBe(compiled)
   })
-  it('from more packages than the caches hold does not start the run again for ever', async () => {
-    const cas = new ContentAddressedStore({ store: new MemoryBytesStore() }), count = 140
-    const packages: Record<string, string> = {}
+  /** A run that starts `count` programs, each its own package, of `size` bytes at least. */
+  const many = async (count: number, size: number) => {
+    const store = new MemoryBytesStore(), cas = new ContentAddressedStore({ store }), packages: Record<string, string> = {}
     for (let i = 0; i < count; i++) {
-      const bytes = wasm(`(module (memory (export "memory") 2) (data (i32.const 1024) "${`${i} `.repeat(66_000 / `${i} `.length)}") (func (export "_start")))`)
+      const text = `${i} `, bytes = wasm(`(module (memory (export "memory") 2) (data (i32.const 1024) "${text.repeat(Math.ceil(size / text.length))}") (func (export "_start")))`)
       packages[`p${String(i).padStart(3, '0')}`] = casRef((await putBlobDag(cas, bytes, 'public')).hash)
     }
     const descriptor = await descriptorOf(cas, wasm(`(module
@@ -327,6 +327,28 @@ describe('a program that cannot be loaded', () => {
           (i32.store8 (i32.const 72) (i32.add (i32.const 48) (i32.rem_u (local.get $i) (i32.const 10))))
           (if (call $spawn (i32.const 64) (i32.const 9) (i32.const 80) (i32.const 2) (i32.const 0) (i32.const 0) (i32.const 36)) (then (call $exit (i32.const 1))))
           (br_if $more (i32.lt_u (local.tee $i (i32.add (local.get $i) (i32.const 1))) (i32.const ${count}))))))`))
-    expect(await run(cas, { ...descriptor, packages: { ...descriptor.packages, ...packages } })).toMatchObject({ exitCode: 0 })
+    return { store, cas, descriptor: { ...descriptor, packages: { ...descriptor.packages, ...packages } } }
+  }
+  const restarts = () => perfCounters()['wasi-proc-v3.compile-restart'] ?? 0
+
+  it('from more packages than the caches hold is compiled where it is started', async () => {
+    const { cas, descriptor } = await many(140, 66_000), before = restarts()
+    expect(await run(cas, descriptor)).toMatchObject({ exitCode: 0 })
+    expect(restarts()).toBe(before)
+  })
+
+  it('makes no difference to a run that finds nothing loaded, built or compiled, however many there are', async () => {
+    const { store, cas, descriptor } = await many(300, 1)
+    const kept = new Map<string, string>()
+    const programBuilds: WasiProgramBuilds = { find: key => Promise.resolve(kept.get(key)), built: (key, ref) => { kept.set(key, ref); return Promise.resolve() } }
+    const warm = await executeWasiProcV3({ cas, descriptor, programBuilds, inputs: { args: ['t'] }, context: { drive: null }, partition: 'public' })
+    expect(warm.output).toMatchObject({ exitCode: 0 })
+    expect(kept.size).toBe(301)
+    clearCompiledWasiProcV3Modules()
+    const before = restarts()
+    const cold = await executeWasiProcV3({ cas: new ContentAddressedStore({ store }), descriptor, programBuilds, inputs: { args: ['t'] }, context: { drive: null }, partition: 'public' })
+    expect(cold).toEqual(warm)
+    // For its own program's build, and its first two children: the second time for all there are
+    expect(restarts() - before).toBeLessThanOrEqual(5)
   })
 })
