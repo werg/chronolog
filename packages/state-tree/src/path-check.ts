@@ -158,15 +158,24 @@ function after({ log, signers, lists }: LogSigners, { ask, words, kinds }: Shown
   return { log, signers: state.signers, lists: state.lists }
 }
 
-/** Checks all of it and gives the answer with whom it rests on. Throws if anything is wrong or missing. */
-export function checkPath({ from, domain, path, seen }: PathQuestion, { steps, votes, proof }: PathEvidence): PathAnswer {
-  let signers = from, through = seen === undefined || sameStep(from.signers.step, seen.step)
+/**
+ * Who signs for a log after `steps`, each checked by the log's own rule: from its genesis, or from what was checked before. For whoever needs the
+ * lists and has no path yet, such as a new device. `through`: a step it already knows; a chain that doesn't go through that one is refused.
+ * By itself this doesn't show that the log took these steps (`ShownStep.kinds`): enough of the last list's signers have to have signed a root under it.
+ */
+export function walkSteps(from: LogSigners, steps: readonly ShownStep[], through?: StepName): LogSigners {
+  let signers = from, met = through === undefined || sameStep(from.signers.step, through)
   for (const step of steps) {
     signers = after(signers, step)
-    through ||= sameStep(signers.signers.step, seen!.step)
+    met ||= sameStep(signers.signers.step, through!)
   }
-  if (!through) throw new PathError('PATH_OLDER', 'it does not go through the step that was seen before')
-  const { step } = signers.signers, name = signers.lists.has(`roots:${domain}`) ? `roots:${domain}` : 'roots', list = signers.lists.get(name)
+  if (!met) throw new PathError('PATH_OLDER', 'it does not go through the step that was seen before')
+  return signers
+}
+
+/** Checks all of it and gives the answer with whom it rests on. Throws if anything is wrong or missing. */
+export function checkPath({ from, domain, path, seen }: PathQuestion, { steps, votes, proof }: PathEvidence): PathAnswer {
+  const signers = walkSteps(from, steps, seen?.step), { step } = signers.signers, name = signers.lists.has(`roots:${domain}`) ? `roots:${domain}` : 'roots', list = signers.lists.get(name)
   if (list === undefined) throw new PathError('PATH_TOO_FEW', 'nobody signs roots here')
   const no = (reason: string) => new PathError('PATH_VOTE', reason)
   const keys: Record<string, number> = {}

@@ -6,7 +6,7 @@ import { askSigners, firstSigners, saySigners, signerList, USUAL_LIST, USUAL_WAI
 import { NO_END } from '@chronolog/authority/seats'
 import { beforeAll, describe, expect, it } from 'vitest'
 import { Tree, WitnessError } from './index.js'
-import { checkPath, type LogSigners, type PathEvidence, type PathQuestion, type ShownEntry, type ShownStep } from './path-check.js'
+import { checkPath, walkSteps, type LogSigners, type PathEvidence, type PathQuestion, type ShownEntry, type ShownStep } from './path-check.js'
 
 const fill = (n: number): Uint8Array => new Uint8Array(32).fill(n)
 const LOG = fill(0x11), OTHER_LOG = fill(0x12), AT = 1_766_500_000_000, F = AT - 5, A = AT - 7
@@ -164,6 +164,16 @@ describe('steps', () => {
     const both = checkPath(ask(), shows(by(two.signers.step, service, tablet), { steps: [first, second] }))
     expect(both.signedBy).toMatchObject({ keys: { [service.id]: 1, [tablet.id]: 1 }, all: 2 })
     expect(checkPath(ask({ from: got.signers }), shows(by(two.signers.step, service, tablet), { steps: [second] }))).toEqual(both)
+  })
+
+  it('give the lists without a path, from wherever one already is', () => {
+    expect(walkSteps(from, [])).toBe(from)
+    expect(walkSteps(from, [first, second])).toEqual(two)
+    expect(walkSteps(one, [second])).toEqual(two)
+    for (const known of [NO_STEP, one.signers.step, two.signers.step]) expect(walkSteps(from, [first, second], known)).toEqual(two)
+    expect(() => walkSteps(from, [first], two.signers.step)).toThrow('PATH_OLDER')
+    expect(() => walkSteps(from, [second])).toThrow('PATH_STEP')
+    expect(() => walkSteps(one, [first])).toThrow('PATH_STEP')
   })
 
   it('whoever signed under an earlier one does not count', () => {

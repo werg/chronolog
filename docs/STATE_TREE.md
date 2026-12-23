@@ -704,6 +704,9 @@ In a domain that a committee orders in batches it is the same: its members sign 
 | `step` | The step of the log that names these signers |
 | `signers` | Where the next check can start, so that a long chain is walked once |
 
+**The steps alone:** `walkSteps(from, steps)` gives who signs after them, for whoever has no path yet, such as a new device. `checkPath` calls the same function. Before anybody believes that list, enough
+of its signers have to have signed a root under its step.
+
 **What it doesn't show:**
 
 - **That it is true.** Enough signers said so. If a log has a single one, it is one key's word. So a text about it says "signed by 1 of 1", never "proven".
