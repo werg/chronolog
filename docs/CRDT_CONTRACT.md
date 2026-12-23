@@ -2,7 +2,7 @@
 
 ## 1. Core Model: Exact Input Cut and Pinned Programs
 
-A log is identified by `logId`, the hash of every genesis field but `logId` (`genesisLogId`), so no genesis field can be swapped under the same id. A fork of a domain (`LogSession.fork`) is described in [forking a page log](FORKS.md).
+A log is identified by `logId`, the hash over the parts of its genesis (`genesisLogId`, [the signed entry](ENTRY_FORMAT.md) section 2), so no genesis field can be swapped under the same id. A fork of a domain (`LogSession.fork`) is described in [forking a page log](FORKS.md).
 
 A fold commits an exact set of retained original signed facts and the pinned reducer programs bound to its topics; application code receives immutable context through `ctx` (`ctx.topic()`, `ctx.query()`). A domain folds its facts in canonical order, `(authorTime, factId)` ascending, so peers, hosts, relays and transport receipts cannot change the result; a late earlier fact triggers deterministic replay of the affected suffix, and physical caches and arrival order do not change it. Original signed facts have no `parents` hash-links. Kernel signature, ownership, visibility and transactional boundaries stay mandatory for every program.
 

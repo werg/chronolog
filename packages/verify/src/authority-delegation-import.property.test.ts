@@ -50,7 +50,6 @@ import {
   type DomainLogGenesis,
   type ImportRegister,
   type PublishedExportView,
-  type SourceGenesis,
   type RegisterRow,
 } from '@chronolog/peer-session'
 
@@ -141,7 +140,7 @@ class Page {
     const declared = this.imported() !== undefined
     return facts.map((grants, i) => [{
       relation: 'import', alias: 'home', sourceLogId: homeGenesis.logId, viewName: 'delegation',
-      ...(!declared && i === 0 ? { sourceGenesis: homeGenesis as unknown as SourceGenesis } : {}),
+      ...(!declared && i === 0 ? { sourceGenesis: homeGenesis } : {}),
       cut: cuts[k]!.view.cut, grants,
     }])
   }

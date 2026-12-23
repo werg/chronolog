@@ -44,7 +44,7 @@ import { bytesToHex, concatBytes, hexToBytes, sha256Sync } from '@chronolog/cano
 import { computeFactId, decodeKernelCbor, decodeSignedFact, encodeKernelCbor, encodeSignedFact, verifySignedFact, type SignedFact } from '@chronolog/kernel'
 import { buildProllyTree, prollyTreeRoot, rangeProllyEntries, type ProllyEntry } from '@chronolog/prolly'
 import { casRef, computeCasHash, parseCasRef, type ContentAddressedStore } from '@chronolog/records'
-import { AUTHORITY_DOMAIN, factsNamedIn, prepareAuthorityHooks, genesisLogId, opensGuestWrites } from './datalog-authority.js'
+import { AUTHORITY_DOMAIN, factsNamedIn, prepareAuthorityHooks, opensGuestWrites } from './datalog-authority.js'
 import { domainLabel, GENESIS_POSITION, hasOrder } from './domain-records.js'
 import { registryAt } from './datalog-authority.js'
 import { laneSegments, SessionLanes } from './log-session-lane.js'
@@ -55,6 +55,7 @@ import { AnchorBook, decideDomain, resolveSettlement, verifyAnchorStatement, typ
 import { LogAuthorityView } from './log-authority-view.js'
 import { authorityGenesisOf, genesisRecordOf } from './log-session-genesis.js'
 import type { DomainLogGenesis } from './log-session-types.js'
+import { genesisBytes, readGenesis } from './genesis-parts.js'
 
 /** v2: `quota` carries the other public domains (`peers`) and the shared cut (`window`), and commits only exclusions at or before it. */
 export const FINALITY_CERTIFICATE_FORMAT = 'chronolog-finality-certificate/v2'
@@ -668,7 +669,7 @@ export async function createSequenceFinalityCertificate(cas: ContentAddressedSto
   const put = async (value: unknown) => casRef(await cas.put(encodeKernelCbor(value), [], 'public'))
   const [accepted, refused, held] = await Promise.all([putDecidedSet(cas, order), putDecidedSet(cas, refusedIds), putHeldFacts(cas, input.held)])
   const certificate = validateFinalityCertificate({
-    format: FINALITY_CERTIFICATE_FORMAT, genesis: await put(input.genesis), domain: input.domain, authority: input.authority,
+    format: FINALITY_CERTIFICATE_FORMAT, genesis: casRef(await cas.put(genesisBytes(input.genesis), [], 'public')), domain: input.domain, authority: input.authority,
     cut: { lane: 'settled-sequence', height: chain.height, head: chain.head, atMs: chain.atMs, authorityMs: chain.authorityMs },
     segments: sequenceSegments(bindings.bindings, authorityRefs),
     evidence: await Promise.all(certificates.map(put)), held, start: null,
@@ -682,11 +683,9 @@ export async function createSequenceFinalityCertificate(cas: ContentAddressedSto
   return { certificate, ref }
 }
 
-async function readGenesis(cas: ContentAddressedStore, r: string): Promise<DomainLogGenesis> {
+async function genesisAt(cas: ContentAddressedStore, r: string): Promise<DomainLogGenesis> {
   const n = await node(cas, r, 'genesis')
-  const genesis = decodeKernelCbor(n.bytes) as DomainLogGenesis
-  if (genesis === null || typeof genesis !== 'object' || genesisLogId(genesis as unknown as Record<string, unknown>) !== genesis.logId) fail('genesis')
-  return genesis
+  try { return readGenesis(n.bytes) } catch { return fail('genesis') }
 }
 
 async function readFacts(cas: ContentAddressedStore, refs: readonly string[], why = 'authority-fact'): Promise<SignedFact[]> {
@@ -716,7 +715,7 @@ const verified = new WeakMap<ContentAddressedStore, Map<string, Promise<NestedVe
 export async function verifyFinalityCertificate(raw: FinalityCertificate, cas: ContentAddressedStore): Promise<FinalityVerdict> {
   const c = validateFinalityCertificate(raw)
   if (c.start !== null) throw new Error('FINALITY_CERTIFICATE_UNSUPPORTED:start')
-  const genesis = await readGenesis(cas, c.genesis)
+  const genesis = await genesisAt(cas, c.genesis)
   if (c.domain !== AUTHORITY_DOMAIN && !genesis.domains.some(d => d.domain === c.domain)) fail('domain')
   let ceiling: number | null = null
   if (c.authority !== null) {
@@ -831,7 +830,7 @@ export async function createFinalityCertificate(cas: ContentAddressedStore, inpu
     }
   } else decision = mustDecide(base)
   if (decision.finalThroughMs === null) throw new Error('FINALITY_CERTIFICATE_NOTHING_FINAL')
-  const genesis = casRef(await cas.put(encodeKernelCbor(input.genesis), [], 'public'))
+  const genesis = casRef(await cas.put(genesisBytes(input.genesis), [], 'public'))
   const authorityRefs = await Promise.all(input.authorityFacts.map(async f => casRef(await cas.put(encodeSignedFact(f), [], 'public'))))
   const evidence = await Promise.all(input.evidence.map(async s => casRef(await cas.put(encodeKernelCbor(s), [], 'public'))))
   const [accepted, refused, held] = await Promise.all([putDecidedSet(cas, decision.accepted), putDecidedSet(cas, decision.refused), putHeldFacts(cas, input.held)])

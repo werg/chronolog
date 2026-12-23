@@ -43,10 +43,11 @@ import {
 } from './datalog-authority.js'
 import { genesisSigners } from './authority-signers.js'
 import { MAX_RECOVERY_REQUESTS, RECOVERY_REQUEST_TTL_MS, delegationViewChanges, delegationViewEntries, delegationViewRoot, groupAdmits, keyFingerprint, MAX_JOIN_REQUESTS_PER_ACCOUNT, MAX_PROPOSALS_PER_ACCOUNT, parseQuorum, proposalEndorsements, proposalIdOf, quorumApproverAccounts, signHostRequest } from './datalog-authority.js'
-import type { AuthorityAssertion, AuthorityGenesis, DelegationGrant, DelegationViewChanges, HostRequestAction, QuorumConfig, SourceGenesis } from './datalog-authority.js'
+import type { AuthorityAssertion, AuthorityGenesis, DelegationGrant, DelegationViewChanges, HostRequestAction, QuorumConfig } from './datalog-authority.js'
 import { programRef } from './program-bodies.js'
 import { domainRecordOf } from './domain-records.js'
 import { authorityRecordOf } from './log-session-genesis.js'
+import { isGenesisOf } from './genesis-parts.js'
 import { registerRowChanges, registersFromRows } from './authority-index.js'
 import { encodeKernelCbor, signFact } from '@chronolog/kernel'
 import {
@@ -388,8 +389,8 @@ describe('authority as signed facts', () => {
     expectReplayAgrees(s)
   })
 
-  it('puts a topic no record lists in the first application domain when none is marked default, never the authority domain', () => {
-    const a = domainRecordOf({ domain: 'a', topics: ['x'] })
+  it('puts a topic no record lists in the default application domain, never the authority domain', () => {
+    const a = domainRecordOf({ domain: 'a', topics: ['x'], isDefaultDomain: true })
     const b = domainRecordOf({ domain: 'b', topics: ['y'] })
     // A log's authority genesis lists the authority record first, marked default
     const s = setup({ domains: [authorityRecordOf({ authorityFinality: a.finality }), a, b] })
@@ -634,7 +635,7 @@ describe('authority facts on the service', () => {
       .toThrow(new TypeError('AUTHORITY_RELATION_UNKNOWN:grnt'))
     // Every relation the type names still writes an object part: the nearest accepted case
     const genesis = await createLog(host, { creator: owner, initialAuthority: [{ relation: 'target_policy', target: `keys:${'c3'.repeat(32)}`, inherit: false }] })
-    expect(genesis.v).toBe(2)
+    expect(isGenesisOf(genesis, genesis.logId)).toBe(true)
   })
 
   it('stores authority facts on the authority domain, and derives grants from the signed facts alone', async () => {
@@ -1554,7 +1555,7 @@ describe('delegation: grants a source log (a Home) lists', () => {
     const base = held?.sourceLogId === h.genesis.logId && held.viewName === cut.viewName ? held.grants ?? null : null
     return {
       relation: 'import', alias: 'home', sourceLogId: h.genesis.logId, viewName: cut.viewName,
-      ...(declare ? { sourceGenesis: h.genesis as unknown as SourceGenesis } : {}),
+      ...(declare ? { sourceGenesis: h.genesis } : {}),
       cut: cut.cut, ...(grants !== undefined ? { grants: changesOf(base, grants) } : {}),
     }
   }
@@ -1688,7 +1689,7 @@ describe('delegation: grants a source log (a Home) lists', () => {
     expect(() => delegationViewEntries([{ deviceHex: 'not hex', role: 'reader' }])).toThrow(/AUTHORITY_MALFORMED/u)
     expect(delegationViewEntries([{ deviceHex: device.publicKeyHex, role: 'owner' }])).toHaveLength(1)
     // A genesis that does not hash to the source log id, a cut the source creator did not sign
-    expect(s.submit(s.owner, [{ ...importOf(s, h, cut, grants), sourceGenesis: { ...h.genesis, creatorPublicKeyHex: s.owner.publicKeyHex } as unknown as SourceGenesis }]))
+    expect(s.submit(s.owner, [{ ...importOf(s, h, cut, grants), sourceGenesis: { ...h.genesis, creatorPublicKeyHex: s.owner.publicKeyHex } }]))
       .toMatchObject({ ok: false, code: 'AUTHORITY_MALFORMED' })
     const forged = { ...cut.cut, viewRoot: delegationViewRoot('delegation', [{ deviceHex: device.publicKeyHex, role: 'admin' }]) }
     expect(s.submit(s.owner, [{ ...importOf(s, h, cut, [{ deviceHex: device.publicKeyHex, role: 'admin' }]), cut: forged }]))
@@ -1735,7 +1736,7 @@ describe('delegation: grants a source log (a Home) lists', () => {
     const cut = await h.publish(grants)
     const stale = cut.cutTimeMs + 60_000
     const facts = [
-      { relation: 'import' as const, alias: 'home', sourceLogId: h.genesis.logId, viewName: cut.viewName, sourceGenesis: h.genesis as unknown as SourceGenesis, cut: cut.cut, grants: changesOf(null, grants) },
+      { relation: 'import' as const, alias: 'home', sourceLogId: h.genesis.logId, viewName: cut.viewName, sourceGenesis: h.genesis, cut: cut.cut, grants: changesOf(null, grants) },
       delegate({ map: SAME, max: 'admin', maxStalenessMs: 60_000 }),
     ].map((assertion, i) => createAuthorityFact({ logId: genesis.logId, author: owner, authorTimeMs: 2_000 + i, assertions: [assertion] }))
     const times: readonly (readonly [number, boolean, boolean])[] = [[3_000, true, true], [5_000, true, true], [5_001, false, true], [stale, false, true], [stale + 1, false, false]]
@@ -1792,7 +1793,7 @@ describe('delegation and quorum votes', () => {
     expect(s.submit(s.owner, [
       ...admitAs(a.publicKeyHex, 'admin', 'acct:a'),
       {
-        relation: 'import', alias: 'home', sourceLogId: homeGenesis.logId, viewName: 'delegation', sourceGenesis: homeGenesis as unknown as SourceGenesis,
+        relation: 'import', alias: 'home', sourceLogId: homeGenesis.logId, viewName: 'delegation', sourceGenesis: homeGenesis,
         cut: cut.cut, grants: changesOf(null, grants),
       },
       { relation: 'delegate', alias: 'home', delegation: { map: { admin: 'admin' }, max: 'admin' } },

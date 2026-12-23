@@ -55,6 +55,8 @@ export {
   type ObjectLogSnapshot,
 } from './object-bytes-store.js'
 
+/** The id a key stands by in a log's lists of signers. */
+export { signerId } from './authority-signers.js'
 /** Chronolog's process-wide work counters (QuickJS, SQLite, CBOR, hashing), for diagnostics. */
 export { perfCounters, resetPerfCounters } from '@chronolog/canonical'
 export {

@@ -25,6 +25,12 @@ upgrading **On-Log** pinned standard modules / deterministic-core versions.
   - Breaking for branches: the `states` that `submit` on a branch gives back are those of the topics it names, as `app.simulate` does it. They were all topics of the domain. `branch.topicState(topic)` gives any other.
   - Breaking for WASM programs: a pure WASM reducer is handed the states of the topics its entry names, no longer of all. A write that needs another topic's state names it in `assumes`.
 
+- **A log's genesis is made of parts.** Breaking: every log id differs. The id is a hash over a tree of the genesis's parts, so somebody can show one part of it, such as who may sign or one domain, and prove it by the log id without the rest (`showGenesisPart`, `shownGenesisValue`). `docs/ENTRY_FORMAT.md`, section 2, describes it, and `packages/kernel/vectors/genesis-v1.json` has vectors for a second implementation.
+  - *What the genesis holds:* `seed` (32 random bytes) in place of `nonce`, and no `v`. Everything else is as before, `signers` with a Home's list included.
+  - *`computeGenesisLogId` is gone.* `genesisLogId(genesis)` gives the id, `isGenesisOf(genesis, logId)` says whether a genesis is that log's, and `genesisBytes` and `readGenesis` write and read its one form.
+  - *A log has exactly one default domain.* An only domain is it without saying so; with several, one says `isDefaultDomain: true`, or `createLog` refuses. `BIND_DOMAIN_REQUIRED` and `DELEGATION_VIEW_NO_DOMAIN` are gone.
+  - *Its domains are kept by name*, in whatever order they are given, and there are at most 1,000.
+
 - **Circles: cells that only a few members can read.** A few members of a page share a key that nobody else has, not even whoever governs the page. `startCircle`, `changeCircle`, `sealFor`, `openSealed`, `shareCircleHistory` and `circles`, also on a tab's client. A program asks with `ctx.can('circle:…')` or `chronolog_can` whether the writer is in one. A circle is a key group like a private domain's, whose members its own keepers list. See `docs/AUTHORITY_MODEL.md`, 2.12.
 
 - **A binding's program hash names config and migrations always.** Breaking: every hash differs. They were left out when empty.

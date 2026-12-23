@@ -98,7 +98,7 @@ import { evaluateDerivation, putWasiProcV3Derivation, putWasiProcV3Descriptor, Q
   CONTINUATION_DEFINITION_FORMAT, CONTINUATION_SEED_FORMAT, putMachineDescriptor, putContinuationDefinition, putContinuationSeed } from '@chronolog/materializer';
 import { canonicalJson } from '@chronolog/protocol';
 import { computeFactId, signFact } from '@chronolog/kernel';
-import { buildLogGenesis, computeGenesisLogId, createLogIdentity, LogSession } from './packages/peer-session/src/log-session.ts';
+import { buildLogGenesis, genesisLogId, createLogIdentity, LogSession } from './packages/peer-session/src/log-session.ts';
 import { bindingProgramHash } from './packages/peer-session/src/datalog-authority.ts';
 import { DEFAULT_INTERPRETER, QUICKJS_INTERPRETER_REF } from './packages/peer-session/src/program-registry.ts';
 import { createModuleProgram } from './packages/peer-session/src/log-programs.ts';
@@ -401,11 +401,11 @@ export async function runVerifyProbe(wasmModule, leanExportBytes, nanodaBytes) {
     const processResult = await evaluateDerivation({ drvRefOrHash: processDrv.ref, cas });
     const processNode = await cas.get(processResult.outputHash, 'public');
     if (!processNode || JSON.parse(new TextDecoder().decode(processNode.bytes)).exitCode !== 0) throw new Error('process_derivation_failed');
-    // Pin the fixture's clock, keys and nonce so every host signs the exact same bytes.
+    // Pin the fixture's clock, keys and seed so every host signs the exact same bytes.
     const identity = createLogIdentity({ signingSeed: new Uint8Array(32).fill(4), wrapSeed: new Uint8Array(64).fill(5) });
     const { genesis: template } = buildLogGenesis({ creator: identity, finality: 'none', createdAtMs: 0 });
-    const body = { ...template, nonce: '07'.repeat(16) };
-    const logId = computeGenesisLogId(body);
+    const body = { ...template, seed: '07'.repeat(32) };
+    const logId = genesisLogId(body);
     const genesis = { ...body, logId };
     const reducer = "export default { reduce(s, tx, ctx) { return { ok: true, state: { count: (s?.count ?? 0) + 1, effect: ctx.effectId('receipt') } } } }";
     const module = casRef(await cas.put(utf8(reducer), [], 'public'));

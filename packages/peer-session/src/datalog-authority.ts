@@ -109,7 +109,8 @@ import { firstCohorts, isSeatGroup, liveDevices, numberCohorts, settleSeats, typ
 import { keysChanged, LayeredMap, LayeredSet, layersNow, sameLayers } from './layered-map.js'
 import { compileAuthorityHook, compileAuthorityHookAsync, hookAcceptsPost, hookAuthorizes, type AuthorityHookKind } from './authority-hooks.js'
 import { PinnedWasmRejectedError, type PinnedWasm } from '@chronolog/materializer/pinned-wasm'
-import type { DomainPrivacy, DomainRecord, VerifierBinding } from './log-session-types.js'
+import type { DomainLogGenesis, DomainPrivacy, DomainRecord, VerifierBinding } from './log-session-types.js'
+import { genesisBytes, isGenesisOf, readGenesis } from './genesis-parts.js'
 
 export const AUTHORITY_DOMAIN = 'authority' as const
 
@@ -881,7 +882,7 @@ export type AuthorityAssertion =
       readonly sourceLogId: string
       readonly viewName: string
       /** The source log's genesis (`{ logId, creatorPublicKeyHex, ... }`); required to declare. */
-      readonly sourceGenesis?: SourceGenesis
+      readonly sourceGenesis?: DomainLogGenesis
       readonly cut: ExportedViewCut
       /**
        * What changed in a `chronolog-delegation-view/v1` view since the cut the import holds (since
@@ -1620,7 +1621,7 @@ function assertionToPart(a: AuthorityAssertion): FactPart {
           a.alias,
           a.sourceLogId,
           a.viewName,
-          a.sourceGenesis === undefined ? '' : bytesToHex(encodeKernelCbor(a.sourceGenesis)),
+          a.sourceGenesis === undefined ? '' : bytesToHex(genesisBytes(a.sourceGenesis)),
           bytesToHex(encodeKernelCbor(a.cut)),
           ...(a.grants !== undefined || a.proofs !== undefined
             ? [a.grants === undefined ? '' : bytesToHex(encodeKernelCbor(changesToCbor(canonicalChanges(a.grants))))]
@@ -1934,7 +1935,7 @@ export function partToAssertion(part: FactPart): AuthorityAssertion | null {
       if (t.length === 7 && typeof t[6] !== 'string') return null
       try {
         const cut = decodeKernelCbor(hexToBytes(t[4])) as ExportedViewCut
-        const sourceGenesis = t[3] === '' ? undefined : (decodeKernelCbor(hexToBytes(t[3])) as SourceGenesis)
+        const sourceGenesis = t[3] === '' ? undefined : readGenesis(hexToBytes(t[3]))
         const grants = t.length >= 6 && t[5] !== '' ? changesFromCbor(decodeKernelCbor(hexToBytes(t[5] as string))) : undefined
         if (grants === null) return null
         const proofs = t.length === 7 && t[6] !== '' ? decodeImportProofBundleCbor(decodeKernelCbor(hexToBytes(t[6] as string))) : undefined
@@ -2255,27 +2256,6 @@ export interface GroupEpochRegister {
   readonly commitments: Map<number, string>
   /** Pseudonym hashes of each epoch: the only keys hidden-author envelopes verify under. */
   readonly pseudonyms: Map<number, ReadonlySet<string>>
-}
-
-/** The fields of a log genesis the authority reads; the whole record hashes to the log id. */
-export interface SourceGenesis {
-  readonly logId: string
-  readonly creatorPublicKeyHex: string
-  readonly [field: string]: unknown
-}
-
-/** A log's id: the hash of every genesis field but `logId`, so no field can be swapped under the same id. */
-export function genesisLogId(genesis: { readonly logId?: string; readonly [field: string]: unknown }): string {
-  const { logId: _ignored, ...body } = genesis
-  return bytesToHex(sha256Sync(concatGenesis(encodeKernelCbor(body))))
-}
-
-const GENESIS_DOMAIN = utf8('chronolog/genesis/v3:')
-function concatGenesis(body: Uint8Array): Uint8Array {
-  const out = new Uint8Array(GENESIS_DOMAIN.length + body.length)
-  out.set(GENESIS_DOMAIN, 0)
-  out.set(body, GENESIS_DOMAIN.length)
-  return out
 }
 
 export interface ImportRegister {
@@ -2840,23 +2820,18 @@ export function deviceSubjectOf(deviceHex: string): string {
 
 /**
  * Topic to domain, from the genesis's domain records. A topic no record lists is the application's
- * default domain's: the first record marked default, else the first application domain, as the
- * session picks it (never the authority domain, whose record a genesis also marks default).
+ * default domain's (never the authority domain, whose record is marked default too).
  */
 const TOPIC_DOMAINS = new WeakMap<object, (topic: string) => string | undefined>()
 function topicDomainsOf(genesis: Pick<AuthorityGenesis, 'domains'>): (topic: string) => string | undefined {
   let f = TOPIC_DOMAINS.get(genesis)
   if (f === undefined) {
     const byTopic = new Map<string, string>()
-    let first: string | undefined
-    let marked: string | undefined
+    let fallback: string | undefined
     for (const d of genesis.domains ?? []) {
       for (const t of d.topics) byTopic.set(t, d.domain)
-      if (d.domain === AUTHORITY_DOMAIN) continue
-      first ??= d.domain
-      if (d.isDefaultDomain) marked ??= d.domain
+      if (d.isDefaultDomain && d.domain !== AUTHORITY_DOMAIN) fallback = d.domain
     }
-    const fallback = marked ?? first
     f = topic => byTopic.get(topic) ?? byTopic.get(templateOf(topic) ?? '') ?? fallback
     TOPIC_DOMAINS.set(genesis, f)
   }
@@ -5155,7 +5130,7 @@ export function applyAuthorityFact(
             }
           }
           const source = a.sourceGenesis
-          if (!relay && (!source || source.logId !== a.sourceLogId || genesisLogId(source) !== a.sourceLogId)) {
+          if (!relay && (source === undefined || !isGenesisOf(source, a.sourceLogId))) {
             return reject('AUTHORITY_MALFORMED', 'the import genesis is not the source log genesis')
           }
           const exporterHex = relay ? declared.exporterHex : source!.creatorPublicKeyHex

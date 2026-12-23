@@ -226,7 +226,7 @@ import {
   createPseudonym,
   decryptFactFromGroup,
 } from './log-session-identity.js'
-import { admitsFact, familyRootOf, familyTarget, targetMatchesLog, computeGenesisLogId, assertGenesisV2 } from './log-session-genesis.js'
+import { admitsFact, familyRootOf, familyTarget, targetMatchesLog, assertGenesis } from './log-session-genesis.js'
 import type {
   DomainRecord,
   DomainPrivacy,
@@ -472,7 +472,6 @@ export {
   familyAdmission,
   type GroupEpochSpec,
   groupEpoch,
-  computeGenesisLogId,
   authorityRecordOf,
   genesisRecordOf,
   logRecordsOf,
@@ -480,6 +479,7 @@ export {
   metadataHiddenAt,
   type PrivacySource,
 } from './log-session-genesis.js'
+export { genesisBytes, genesisLogId, isGenesisOf, readGenesis } from './genesis-parts.js'
 export {
   DEFAULT_DOMAIN_PRIVACY,
   DEFAULT_FACT_FUEL,
@@ -1491,8 +1491,7 @@ export class LogSession {
     })
     this.#idle = this.#openIdlePrefetch(options)
     if (options.genesis !== undefined) {
-      assertGenesisV2(options.genesis)
-      if (options.genesis.logId !== options.logId || computeGenesisLogId(options.genesis) !== options.logId) throw new Error('SESSION_GENESIS_MISMATCH')
+      assertGenesis(options.genesis, options.logId)
       this.#genesis = options.genesis
     }
     this.#onBindings = options.onBindings
@@ -4817,8 +4816,7 @@ export class LogSession {
 
   /** Read the group commitment from replayed authority, bound to the pinned genesis. */
   async #onLogGroupEpoch(group: string, epoch: number): Promise<{ readonly keyCommitment: string; readonly pseudonyms: readonly string[] }> {
-    const genesis = await this.#logGenesis()
-    if (genesis.logId !== this.logId || computeGenesisLogId(genesis) !== this.logId) throw new Error('GROUP_EPOCH_PROOF_UNBOUND')
+    await this.#logGenesis()
       const g = this.#authorityView?.latest().registers.groups.get(group)
       const keyCommitment = g?.commitments.get(epoch)
       if (keyCommitment === undefined) throw new Error(`GROUP_EPOCH_NOT_ON_LOG:${group}@${epoch}`)
@@ -5251,8 +5249,7 @@ export class LogSession {
   async #logGenesis(): Promise<DomainLogGenesis> {
     if (this.#genesis !== null) return this.#genesis
     const genesis = this.#lastBootResponse?.genesis ?? (await this.host!.genesisOf(this.logId))
-    assertGenesisV2(genesis)
-    if (genesis.logId !== this.logId || computeGenesisLogId(genesis) !== this.logId) throw new Error('SESSION_GENESIS_MISMATCH')
+    assertGenesis(genesis, this.logId)
     this.#genesis = genesis
     this.#store?.putGenesis(genesis)
     return genesis

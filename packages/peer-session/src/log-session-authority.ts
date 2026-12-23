@@ -6,12 +6,12 @@ import type { LogAuthorityView } from './log-authority-view.js'
 import type { AnchorStatement } from './log-anchors.js'
 import type { GroupLockbox } from './log-session-identity.js'
 import type { DomainRecord, DomainLogGenesis, BootResponse, SettledCommandRecord } from './log-session-types.js'
-import { computeGenesisLogId } from './log-session-genesis.js'
 import { domainLabel } from './domain-records.js'
 import { PULL_PAGE_ENTRIES } from './log-session-wire-limits.js'
 import type { LogBase } from './log-session-checkpoint-format.js'
 import type { LogSession } from './log-session.js'
 import type { ServiceCursor } from './log-session-store.js'
+import { isGenesisOf } from './genesis-parts.js'
 
 export interface LogSessionAuthorityAccess {
   ingestEntries(domain: string, entries: readonly StoredLogEntry[]): Promise<{ added: number; locked: boolean }>
@@ -178,7 +178,7 @@ export async function bootFromHost(session: LogSessionAuthorityAccess, options?:
   // current clock estimate until a fresh signed boot or clock sync updates it.
   if (wantAuth && Number.isFinite(response.nowMs)) session.skewMs = response.nowMs - session.now()
 
-    if (computeGenesisLogId(response.genesis) !== session.logId || response.genesis.logId !== session.logId) throw new Error('SESSION_GENESIS_MISMATCH')
+    if (!isGenesisOf(response.genesis, session.logId)) throw new Error('SESSION_GENESIS_MISMATCH')
     // Prewarm anchor signatures in parallel before taking them (no fold yet): entries below are decided against them
     const allBootAnchors = Object.values(response.anchors ?? {}).flat()
     if (allBootAnchors.length > 0) await session.prewarmAnchors(allBootAnchors)

@@ -48,8 +48,8 @@ describe('unknown option keys are refused: OPTION_UNKNOWN', () => {
     expect(() => buildLogGenesis(loose({ creator, domains: [{ ...domain, privacy: { disclosure: { exports: 'none', proofs: 'none' } } }] }))).toThrow(unknown('proofs', 'domain app privacy.disclosure'))
     expect(() => buildLogGenesis({ creator }, loose({ issuer: 'x' }))).toThrow(unknown('issuer', 'buildLogGenesis info'))
     // Known keys holding undefined are no mistake (a JavaScript caller's; the types say leave them out)
-    expect(buildLogGenesis(loose({ creator, finality: undefined, domains: [{ ...domain, privacy: undefined, finality: undefined }] })).genesis.v).toBe(2)
-    await expect(createLog(service, loose({ creator, ingressRateLimit: undefined }))).resolves.toMatchObject({ v: 2 })
+    expect(buildLogGenesis(loose({ creator, finality: undefined, domains: [{ ...domain, privacy: undefined, finality: undefined }] })).genesis.domains[0]?.domain).toBe('app')
+    await expect(createLog(service, loose({ creator, ingressRateLimit: undefined }))).resolves.toMatchObject({ creatorPublicKeyHex: creator.publicKeyHex })
   })
 
   it('LogSession, its modules, fork and openBranch', async () => {

@@ -46,7 +46,7 @@ import type {
   SessionForkResult,
   SettledCommandRecord,
 } from './log-session-types.js'
-import { type GroupEpochSpec, groupEpoch } from './log-session-genesis.js'
+import { defaultDomainOf, type GroupEpochSpec, groupEpoch } from './log-session-genesis.js'
 import { createLog } from './log-session-authority-commands.js'
 import type { LogSession } from './log-session.js'
 
@@ -652,7 +652,7 @@ export function forkStateDigest(state: unknown): string {
 export async function fork(session: LogSessionBranchesAccess, options: SessionForkOptions): Promise<SessionForkResult> {
   assertKnownOptions(options, FORK_OPTIONS, 'LogSession.fork')
   assertKnownOptions(options.cleanForkSql, CLEAN_FORK_SQL_OPTIONS, 'LogSession.fork cleanForkSql')
-  const domainName = options.domain ?? [...session.domainSpecs.keys()][0]!
+  const domainName = options.domain ?? defaultDomainOf(await session.logGenesis()).domain
   const spec = session.domainSpecs.get(domainName)
   if (!spec) throw new Error(`SESSION_UNKNOWN_DOMAIN:${domainName}`)
   await session.holdEarlier(domainName)
