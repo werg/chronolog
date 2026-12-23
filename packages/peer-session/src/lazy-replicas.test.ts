@@ -4,11 +4,12 @@ import {
   MACHINE_BUILTIN_ID, MACHINE_DESCRIPTOR_FORMAT, MACHINE_PROFILE, QuickJsSandbox,
   WASI_PROCESS_DESCRIPTOR_FORMAT, WASI_PROCESS_PROFILE, putMachineDescriptor, putWasiProcessDescriptor,
 } from '@chronolog/materializer'
-import { MemoryBytesStore, casRef, putBlobDag, putPackageDag, type BytesStore } from '@chronolog/records'
+import { MemoryBytesStore, casRef, putBlobDag, putPackageDag, readBlobDag, type BytesStore } from '@chronolog/records'
 import * as persistence from './log-session-persistence.js'
 import { DerivationTable } from '../../materializer/src/derivation-table.js'
 import { buildInvocationWasiProcWasm } from '../../materializer/src/wasi-process-test-fixture.js'
 import { compareLazyEager, digestReplica, digestMismatch, heldFactIds } from './lazy-replica-harness.js'
+import { IDLE_CONTENT_LIMIT } from './idle-prefetch.js'
 import { createLiveView } from './live-view.js'
 import { PREVIEW_MAX_BYTES, previewsOf, previewsOfWrites } from './log-previews.js'
 import { computeFactId, computeIntentId, decodeFactBatchProof, signFact, type FactPart, type SignedFact, type UnsignedFact } from '@chronolog/kernel'
@@ -772,6 +773,29 @@ describe('idle prefetch (docs/LAZY_MEMORY.md#idle-prefetch)', () => {
     expect(executing.idle.costs().fuel).toBe(executing.plain.costs().fuel)
     expect(executing.idle.costs().executedSteps).toBe(2)
     expect(digestMismatch(digestReplica(executing.plain, facts), digestReplica(executing.idle, facts))).toBeNull()
+  }, 60_000)
+
+  it('an idle replica takes only the start of large content a fact names, and a read of it still brings all', async context => {
+    const { app, genesis, host } = await processLog(context)
+    const bytes = new Uint8Array(12 * 1024 * 1024)
+    for (let at = 0; at < bytes.length; at += 65_536) crypto.getRandomValues(bytes.subarray(at, at + 65_536))
+    const { hash } = await putBlobDag(app.cas, bytes, 'public')
+    expect(await (await app.submit({ updates: [{ topic: 'process', command: 'run', input: { stdin: 'three', attachment: casRef(hash) } }], attest: true })).finalized()).toMatchObject({ outcome: 'accepted' })
+    await app.sync()
+    const replica = await LogApplicationSession.open({ genesis, identity: createLogIdentity(), host, store: new MemoryBytesStore(), syncIntervalMs: 0, derive: TRUST,
+      idlePrefetch: { schedule: work => { setTimeout(work, 0) }, saveData: false } })
+    context.onTestFinished(() => replica.close())
+    await replica.sync()
+    let fetched = -1
+    await vi.waitFor(() => {
+      const last = fetched
+      fetched = replica.costs().idleFetchedBytes
+      expect(fetched).toBeGreaterThan(IDLE_CONTENT_LIMIT)
+      expect(fetched).toBe(last)
+    }, { timeout: 20_000, interval: 500 })
+    expect(fetched).toBeLessThan(2 * IDLE_CONTENT_LIMIT)
+    await replica.session.fetchContent([hash])
+    expect(Buffer.compare((await readBlobDag(replica.cas, hash, 'public'))!, bytes)).toBe(0)
   }, 60_000)
 
   it('a demand read stops the idle fetch in flight, which goes on once the session is idle again; data saver, a hidden page and prefetch: false fetch nothing', async context => {

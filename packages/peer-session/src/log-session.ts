@@ -64,7 +64,7 @@ import type {
   VerifyTally,
 } from '@chronolog/materializer/derivation-table'
 import { CostMeter, meteredHost, meteredSandbox, type SessionCostSnapshot } from './log-costs.js'
-import { IdlePrefetcher, contentRefsIn, deviceSavesData, pageVisible, type IdleHandle, type IdleJob } from './idle-prefetch.js'
+import { IDLE_CONTENT_LIMIT, IdlePrefetcher, contentRefsIn, deviceSavesData, pageVisible, type IdleHandle, type IdleJob } from './idle-prefetch.js'
 import { ContentProgressEmitter, ContentReadProgress, type ContentProgress } from './log-content-progress.js'
 import { LogDemand, type DemandTarget } from './log-demand.js'
 
@@ -3204,7 +3204,7 @@ export class LogSession {
         this.#recentContent.set(part.topic, kept.slice(-IDLE_REFS_PER_TOPIC))
         while (this.#recentContent.size > IDLE_TOPICS) this.#recentContent.delete(this.#recentContent.keys().next().value!)
         if (focused && !this.interests.isInterested(part.topic)) continue
-        for (const h of refs) this.#idleEnqueue({ key: `content:${h}`, priority: 'content', run: fetch => fetch([h]) })
+        for (const h of refs) this.#idleEnqueue({ key: `content:${h}`, priority: 'content', limit: IDLE_CONTENT_LIMIT, run: fetch => fetch([h]) })
       }
     }
   }
@@ -3360,6 +3360,8 @@ export class LogSession {
       && progress?.links !== false
       && progress?.closure !== false
       && progress?.bestEffort !== true
+      // A pack starts again from its root after a preemption, and does not stop at a limit
+      && progress?.idlePriority !== 'content'
       && initialRoots.size > 0
       && initialRoots.size <= 4
     const packAttempted = new Set<string>()

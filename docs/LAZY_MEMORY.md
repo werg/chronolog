@@ -242,7 +242,8 @@ that safe is preemption:
      packages in closure answers.
   5. Content that the last facts of each fold batch of a public topic name (`cas:sha256-…` in a
      command's input, and the fact's declared content), at most 8 references a fact and 16 a
-     topic.
+     topic, and at most 4 MiB of what each links: a reference does not say how much that is, and
+     readers of a large tree read parts of it.
 
 On the gate cell at 16 MiB, the fill after a blind resume (`fuel+fill`) takes 8 requests for the
 remaining 7.5 MiB, after which a later cell fetches nothing. A 64 MiB image fills whole.

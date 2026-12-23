@@ -22,6 +22,12 @@ export interface IdlePrefetchBudget {
 /** The most one image fill (`IdleJob.allowance`) fetches: 256 MiB. */
 export const MAX_IDLE_ALLOWANCE = 256 * 1024 * 1024
 
+/**
+ * The most a reference in a recent fact brings of what it links: a program or a document, and the
+ * start of anything larger, such as a source tree somebody installed, whose readers read parts.
+ */
+export const IDLE_CONTENT_LIMIT = 4 * 1024 * 1024
+
 /** 1 GiB per session; no rate: idle prefetch runs at whatever the link gives while nothing else needs it. */
 export const DEFAULT_IDLE_PREFETCH_BUDGET: IdlePrefetchBudget = Object.freeze({ totalBytes: 1024 * 1024 * 1024 })
 
@@ -49,6 +55,11 @@ export interface IdleJob {
    * is speculative.
    */
   readonly allowance?: number
+  /**
+   * The most bytes a speculative job fetches in all, over every time it runs. Nobody asked for its
+   * content, and a reference does not say how much it links.
+   */
+  readonly limit?: number
 }
 
 export interface IdleHandle {
@@ -113,7 +124,7 @@ export class IdlePrefetcher {
   #ceilingRead = false
   #estimating = false
   #spent = 0
-  /** Bytes each image fill fetched, by key. */
+  /** Bytes each job with a limit of its own fetched, by key. */
   readonly #ownSpent = new Map<string, number>()
   #current: { rank: number; readonly key: string; readonly controller: AbortController } | null = null
   #pending = false
@@ -198,10 +209,11 @@ export class IdlePrefetcher {
     this.#current?.controller.abort(new IdleStop('closed'))
   }
 
-  /** Whether `job` may ever fetch more: under the ceiling, and an image fill within its allowance. */
+  /** Whether `job` may ever fetch more: under the ceiling and its own limit. */
   #within(job: IdleJob): boolean {
     if (this.#spent >= this.#ceiling) return false
-    return job.allowance === undefined || (this.#ownSpent.get(job.key) ?? 0) < Math.min(job.allowance, MAX_IDLE_ALLOWANCE)
+    const most = job.allowance !== undefined ? Math.min(job.allowance, MAX_IDLE_ALLOWANCE) : job.limit
+    return most === undefined || (this.#ownSpent.get(job.key) ?? 0) < most
   }
 
   /** Whether `job` may fetch now: within its limits, and speculative work only without data saver. */
@@ -262,7 +274,7 @@ export class IdlePrefetcher {
         signal,
         onBytes: bytes => {
           this.#spent += bytes
-          if (job.allowance !== undefined) this.#ownSpent.set(job.key, (this.#ownSpent.get(job.key) ?? 0) + bytes)
+          if (job.allowance !== undefined || job.limit !== undefined) this.#ownSpent.set(job.key, (this.#ownSpent.get(job.key) ?? 0) + bytes)
           this.#options.onBytes?.(bytes)
           // Past a limit, or data saver turned on: stop at the next request, not after the whole job
           if (!this.#allowed(job)) controller.abort(new IdleStop('limit'))
