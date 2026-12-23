@@ -25,6 +25,7 @@ import {
   readBlobDag,
   reconstructMerklePageTree,
   sha1Hex,
+  type BlobDagReader,
   type CasPartition,
   type ContentAddressedStore,
 } from '@chronolog/records'
@@ -38,7 +39,7 @@ import { answering, type GuestCallError, GuestMemory, listFuel, parseJson, reada
 import { WASM_ENGINE_LIMITS } from './wasm-engine-limits.js'
 import { HostFaultError, isHostAllocationFailure, MissingDependencyError, OperationalTimeoutError, PendingWasmCompileError } from './sandbox-errors.js'
 import {
-  CHRONOLOG_DEVICE, CHRONOLOG_DEVICE_HTTP_MAX_BYTES, CHRONOLOG_DEVICE_UNAUTHORIZED, chronologDeviceHttpAnswer,
+  CHRONOLOG_DEVICE, CHRONOLOG_DEVICE_UNAUTHORIZED, chronologDeviceHttpAnswer,
   chronologDeviceWrite, PendingProcQueryError, type ChronologDeviceReply, type ChronologDeviceRequest,
 } from './wasi-chronolog-device.js'
 import { ChronologFs, type ControlFile, type SourceForks, type SourceWork, type TopicWrite } from './wasi-chronolog-fs.js'
@@ -190,6 +191,12 @@ type TopicWrites = Record<string, TopicWrite[]>
  */
 const STEP_WRITES_LIMITS = { maxBytes: 57_344, maxNodes: 7168, maxDepth: 32 }
 const STEP_WRITES_ENOUGH = { ...STEP_WRITES_LIMITS, maxBytes: 16_384, maxNodes: 2048 }
+/**
+ * The drive paths a step changes before the program goes on in the next one. The fold applies a
+ * step's changes in one call, whose budget (a domain's `factFuel`) takes some 1,300 files where
+ * the domain names none, and refuses the whole step past it.
+ */
+const STEP_PATHS_ENOUGH = 800
 const writesFit = (writes: TopicWrites, limits: typeof STEP_WRITES_LIMITS): boolean => {
   try { canonicalJson(writes as unknown as JsonValue, limits) } catch (error) {
     if (error instanceof ProtocolError) return false
@@ -241,8 +248,8 @@ interface StoredWasiHostState {
 /** Whether every file `state` keeps has its content among the checkpoint's `links`, or is opened again where it is. */
 function keepsItsFiles(state: StoredWasiHostState, links: ReadonlySet<string>): boolean {
   return [...Object.values(state.overlayFiles), ...[...state.src?.files ?? [], ...(state.src?.forks ?? []).flatMap(fork => fork.files)].flatMap(file => file.content ?? [])].every(content => isStoredContent(content, links)) &&
-    (state.openFds ?? []).every(fd => fd.builtin !== undefined || fd.directory === true || (fd.content !== undefined ? isStoredContent(fd.content, links)
-      : !fd.dirty && (fd.path.startsWith('/pkg/') || ChronologFs.split(fd.path) !== null)))
+    (state.openFds ?? []).every(fd => fd.content !== undefined ? isStoredContent(fd.content, links)
+      : fd.builtin !== undefined || fd.directory === true || (!fd.dirty && (fd.path.startsWith('/pkg/') || ChronologFs.split(fd.path) !== null)))
 }
 
 interface StoredTerminal {
@@ -1408,10 +1415,10 @@ interface QuantumFd {
   readonly kind: BuiltinFd | 'dir' | 'file'
   /** Where it is open: a rename moves it with its file. */
   path: string
-  /** The answer of `/dev/chronolog`. */
+  /** The answer of `/dev/chronolog`; what `content` holds comes after it. */
   data: Uint8Array
-  /** A file's content. */
-  readonly content?: PagedFile
+  /** A file's content, or the stored body of an answer. */
+  content?: PagedFile
   /** A `/pkg` or `/src`/`/db`/`/www`/`/sys` file, unchanged: a checkpoint opens it again where it is, and never copies it. */
   inPlace?: boolean
   /** For a control file, what it commands: sent on sync, on close and when the process ends. */
@@ -1437,7 +1444,7 @@ const sharesStdio = (child: ExtDescriptors<QuantumFd>): boolean =>
   STDIO_KINDS.every((kind, fd) => child.handles.has(fd) || !child.files.has(fd) || child.files.get(fd)!.kind === kind)
 /** Children one quantum may start as processes (each is a proc-tree process of its own). */
 const MAX_SPAWNS_PER_QUANTUM = 16
-const fdSize = (entry: QuantumFd): number => entry.content?.byteLength ?? entry.data.byteLength
+const fdSize = (entry: QuantumFd): number => entry.data.byteLength + (entry.content?.byteLength ?? 0)
 
 const ERRNO_FBIG = 22
 const ERRNO_NOTCAPABLE = 76
@@ -1529,7 +1536,16 @@ async function writeProcTmp(cas: ContentAddressedStore, tmp: ProcTmp, partition:
 /** The root directory, the one path outside the drive and the packages. */
 const ROOT_DIR: VfsEntry = { kind: 'dir', path: '/', ino: 1 }
 
-/** A valid `chronolog_proc.await_http` request (`chronolog-http/v2`), or null. */
+const HTTP_REQUEST_KEYS = ['format', 'id', 'url', 'also', 'accept', 'method', 'body', 'bodyRef', 'secret']
+/** The most addresses one request names. */
+const HTTP_MAX_ADDRESSES = 64
+const siteOf = (url: string): string | undefined => /^https:\/\/[^/?#\\]+/u.exec(url)?.[0].toLowerCase()
+
+/**
+ * A valid `chronolog_proc.await_http` request (`chronolog-http/v2`), or null. `also` names more
+ * addresses to GET with `url`, each once and all of its site: the owner approves a site, and one
+ * receipt answers all of them. `accept` is the one request header a program sets.
+ */
 function httpWaitRequest(value: unknown): (Record<string, JsonValue> & { readonly id: string }) | null {
   const request = value as Record<string, JsonValue> | null
   if (request === null || typeof request !== 'object' || Array.isArray(request) ||
@@ -1541,8 +1557,15 @@ function httpWaitRequest(value: unknown): (Record<string, JsonValue> & { readonl
       (request.method === 'GET' && (request.body !== undefined || request.bodyRef !== undefined)) ||
       (request.bodyRef !== undefined && (typeof request.bodyRef !== 'string' || !CAS_REF_RE.test(request.bodyRef))) ||
       (request.secret !== undefined && typeof request.secret !== 'string') ||
-      Object.keys(request).some(key => !['format', 'id', 'url', 'method', 'body', 'bodyRef', 'secret'].includes(key)) ||
+      (request.accept !== undefined && (typeof request.accept !== 'string' || !/^[A-Za-z0-9*+./;=, -]{1,128}$/u.test(request.accept))) ||
+      Object.keys(request).some(key => !HTTP_REQUEST_KEYS.includes(key)) ||
       utf8(canonicalJson(request)).length > 8192) return null
+  if (request.also !== undefined) {
+    const { url, also } = request, site = siteOf(url)
+    if (request.method !== 'GET' || request.secret !== undefined || site === undefined || !Array.isArray(also) ||
+        also.length < 1 || also.length >= HTTP_MAX_ADDRESSES || also.includes(url) || new Set(also).size !== also.length ||
+        !also.every(other => typeof other === 'string' && siteOf(other) === site)) return null
+  }
   return { ...request, id: request.id }
 }
 
@@ -1853,7 +1876,7 @@ function buildQuantumWasiHost(init: {
   }
   // No prototype: a topic may have any name
   const writes: TopicWrites = Object.create(null) as TopicWrites
-  let writtenEnough = false
+  let writtenEnough = false, changedEnough = false
   let stopNext = (): void => {}
   const stageWrites = (topic: string, list: readonly TopicWrite[], ended: boolean): number => {
     const all = [...writes[topic] ?? [], ...list]
@@ -2225,6 +2248,12 @@ function buildQuantumWasiHost(init: {
   let phaseLinks = 0
   const atPhaseStart = (sub: string): boolean => !sealedGone.has(sub) && (sealedPresent.has(sub) || (treeRoot === null
     ? Object.hasOwn(init.state.overlayFiles, sub) || (init.state.overlayDirs ?? []).includes(sub) : lookup(sub) !== null))
+  /** Call after a change to the drive: a step that has enough of them stops at the program's next stop. */
+  const pathChanged = (): void => {
+    if (changedEnough || sealed.length + quantumWritten.size + quantumDeleted.size + quantumDirs.size < STEP_PATHS_ENOUGH) return
+    changedEnough = true
+    stopNext()
+  }
   /** Take the file at `sub` off the drive: a `delete` is staged when it was there as the phase began. */
   const driveRemoveFile = (sub: string): void => {
     overlay.delete(sub)
@@ -2233,6 +2262,7 @@ function buildQuantumWasiHost(init: {
     quantumWritten.delete(sub)
     if (atPhaseStart(sub)) quantumDeleted.add(sub)
     flushedPaths.delete(sub)
+    pathChanged()
   }
   /** The commands for what the step did in its current phase; `blobs` receives the files by reference. */
   const phaseCommands = (blobs: StagedContent[], inlineBytes?: number): DriveCommand[] => {
@@ -2358,6 +2388,7 @@ function buildQuantumWasiHost(init: {
     quantumDeleted.delete(sub)
     if (treeRoot === null) flushedPaths.add(sub)
     entry.dirty = false
+    pathChanged()
     return 0
   }
   const syncFd = (fd: number): number => {
@@ -2773,14 +2804,16 @@ function buildQuantumWasiHost(init: {
         }
         return 0
       }
-      if (entry?.kind === 'chronolog' && entry.http !== undefined && entry.offset >= entry.data.byteLength) {
+      if (entry?.kind === 'chronolog' && entry.http !== undefined && entry.offset >= fdSize(entry)) {
         // An HTTP call waits, like `await_http`, until the owner's receipt is delivered.
         const receipt = takeHttpReceipt(entry.http.id as string)
         if (receipt === null) {
           httpRequest = { ...entry.http, id: entry.http.id as string }
           return 6 // AGAIN: the process suspends at its next poll point with waitReason http:<id>
         }
-        entry.data = chronologDeviceHttpAnswer(receipt, httpBody, bytes => bytesToHex(sha256Sync(bytes)))
+        const { data, body } = chronologDeviceHttpAnswer(receipt, openHttpBody, wholeBlob, bytes => bytesToHex(sha256Sync(bytes)))
+        entry.data = data
+        if (body !== undefined) entry.content = PagedFile.over(body, pageStore)
         entry.offset = 0
         delete entry.http
       }
@@ -2788,8 +2821,9 @@ function buildQuantumWasiHost(init: {
       const { parts, total } = guest.pieces(iovsPtr, iovsLen, Math.max(0, fdSize(entry) - entry.offset), pay)
       chargeCall(total)
       for (const part of parts) {
-        if (entry.content !== undefined) entry.content.readInto(entry.offset, part)
-        else part.set(entry.data.subarray(entry.offset, entry.offset + part.byteLength))
+        const head = entry.data.subarray(entry.offset, entry.offset + part.byteLength)
+        part.set(head)
+        entry.content?.readInto(entry.offset + head.byteLength - entry.data.byteLength, part.subarray(head.byteLength))
         entry.offset += part.byteLength
       }
       dv().setUint32(nreadPtr >>> 0, total, true)
@@ -3063,6 +3097,7 @@ function buildQuantumWasiHost(init: {
       overlayDirs.add(sub)
       quantumDirs.add(sub)
       deleted.delete(sub)
+      pathChanged()
       return 0
     },
     path_unlink_file: (dirFd: number, pathPtr: number, pathLen: number) => {
@@ -3122,6 +3157,7 @@ function buildQuantumWasiHost(init: {
       linkedDirs.delete(sub)
       deleted.add(sub)
       if (atPhaseStart(sub)) quantumDeleted.add(sub) // a directory there as the phase began
+      pathChanged()
       return 0
     },
     // A rename never crosses between `/tmp` and the drive (EXDEV: the caller copies). On the drive, a
@@ -3184,6 +3220,7 @@ function buildQuantumWasiHost(init: {
         for (const paths of [overlay, deleted, overlayDirs, linked, linkedDirs, flushedPaths, sealedPresent, sealedGone] as (Map<string, unknown> | Set<string>)[]) moveKeys(paths, fromSub, toSub)
         detachFds(to)
         moveFds(from, to)
+        pathChanged()
         return 0
       }
       const file = driveFile(fromSub, src)
@@ -3328,13 +3365,14 @@ function buildQuantumWasiHost(init: {
     const [receipt] = inbox.splice(i, 1)
     return receipt!.data!
   }
-  // A response body stored as a blob, read whole once its size is known to fit.
-  const httpBody = (ref: string): Uint8Array | null => {
+  // A response body stored as a blob.
+  const openHttpBody = (ref: string): BlobDagReader => {
     const hash = parseCasRef(ref)
-    const reader = openBlobDagSync(cas, hash, partition, missingInTree(hash))
-    if (reader.byteLength > CHRONOLOG_DEVICE_HTTP_MAX_BYTES) return null
-    const bytes = new Uint8Array(reader.byteLength)
-    reader.readInto(0, bytes)
+    return openBlobDagSync(cas, hash, partition, missingInTree(hash))
+  }
+  const wholeBlob = (blob: BlobDagReader): Uint8Array => {
+    const bytes = new Uint8Array(blob.byteLength)
+    blob.readInto(0, bytes)
     return bytes
   }
   const STAGE_ERRORS: Readonly<Record<number, string>> = {
@@ -3498,7 +3536,7 @@ function buildQuantumWasiHost(init: {
   return {
     imports: callsOf(ext),
     bindMemory: (m, counter, resident, stop) => { guest.exported = m; fuel = counter; guest.residency = resident; stopNext = stop },
-    shouldYield: () => wantInputYield || httpRequest !== null || writtenEnough,
+    shouldYield: () => wantInputYield || httpRequest !== null || writtenEnough || changedEnough,
     boundarySignal,
     readFile: libraryFile,
     cwd: () => init.state.cwd,

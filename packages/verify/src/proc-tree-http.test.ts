@@ -389,6 +389,56 @@ describe('proc-tree HTTP through /dev/chronolog', () => {
       expect(await cold.query('procs', { query: 'get', arguments: { pid: 'a' } })).toEqual(done)
     }
   })
+
+  it('answers a request for several addresses of a site with one receipt, read across steps the same on every replica', async context => {
+    const also = ['https://example.org/b', 'https://EXAMPLE.org/c', 'https://example.org/d']
+    const asked = { id: request.id, url: request.url, also, accept: 'application/vnd.example+json', method: 'GET' }
+    const pending = { format: request.format, ...asked }
+    // A step has fuel for part of the answer only, so a checkpoint is made in the middle of it
+    const halt = { fuelPolicy: 'per-transition', maxFuel: 100_000, quantumFuel: 25 }
+    const { app, get, send, sign, requestDigest, reopen } = await fixture(context, deviceHttpGuest(`${JSON.stringify({ call: 'http', request: asked })}\n`))
+    expect(await send('spawn', { halt })).toMatchObject({ outcome: 'accepted' })
+    let row = await get()
+    for (; row.status === 'yielded'; row = await get()) expect(await send('step', { fence: fence(row) })).toMatchObject({ outcome: 'accepted' })
+    expect(row).toMatchObject({ status: 'waiting', httpRequest: pending, waitReason: 'http:weather' })
+    const body = Uint8Array.from({ length: 100 * 1024 }, (_, i) => (i * 7 + (i >> 9)) & 0xff)
+    const content = await app.content.put(body, { visibility: 'public' }) as { readonly hash: string }
+    const sha256 = bytesToHex(sha256Sync(body))
+    const parts: JsonValue[] = [{ via: 'direct', status: 200, headers: { 'content-type': 'a/b' }, length: 90_000 }, { via: 'direct', error: 'timeout' },
+      { via: 'tendriller-relay', status: 404, length: body.byteLength - 90_000 }, { error: 'deferred' }]
+    const receipt = (fields: Record<string, JsonValue>) => sign({
+      id: request.id, requestDigest: requestDigest(pending), origin: 'https://example.org', approval: 'origin', fetchedAtMs: 10,
+      bodyRef: `cas:sha256-${content.hash}`, content, sha256, parts, ...fields,
+    })
+    const deliver = (data: JsonValue) => ({ kind: 'http', requestId: request.id, data, step: true, fence: fence(row) })
+    for (const fields of [{ parts: parts.slice(1) }, { via: 'direct' }, { status: 200 }, { parts: [...parts.slice(0, 3), { via: 'direct', error: 'deferred' }] },
+      { parts: [{ status: 200, length: 1 }, ...parts.slice(1)] }]) {
+      expect(await send('deliver', deliver(receipt(fields)))).toMatchObject({ outcome: 'rejected', rejectionCode: 'proc:invalid_receipt' })
+    }
+    expect(await send('deliver', deliver(receipt({})))).toMatchObject({ outcome: 'accepted' })
+    let steps = 0
+    for (row = await get(); row.status === 'yielded'; row = await get(), steps++) expect(await send('step', { fence: fence(row) })).toMatchObject({ outcome: 'accepted' })
+    expect(steps).toBeGreaterThan(1)
+    const head = utf8(`${JSON.stringify({ value: { parts: [{ status: 200, headers: { 'content-type': 'a/b' }, length: 90_000 }, { error: 'http:timeout' },
+      { status: 404, headers: {}, length: body.byteLength - 90_000 }, { error: 'http:deferred' }], sha256, length: body.byteLength } })}\n`)
+    const answer = new Uint8Array(head.byteLength + body.byteLength)
+    answer.set(head)
+    answer.set(body, head.byteLength)
+    expect(row).toMatchObject({ status: 'exited', stdout: bytesToHex(sha256Sync(answer)) })
+    for (const mode of ['execute', 'trust'] as const) {
+      expect(await (await reopen(mode)).query('procs', { query: 'get', arguments: { pid: 'a' } })).toEqual(row)
+    }
+  })
+
+  it('makes no wait of a request that names another site, an address twice or a write', async context => {
+    const refused = bytesToHex(sha256Sync(utf8(`${JSON.stringify({ error: 'chronolog:invalid_request' })}\n`)))
+    for (const fields of [{ also: ['https://example.com/'] }, { also: ['https://example.org.evil/'] }, { also: [request.url] }, { also: [] },
+      { also: ['https://example.org/b'], method: 'POST' }, { accept: 'a\r\nb: c' }]) {
+      const { get, send } = await fixture(context, deviceHttpGuest(`${JSON.stringify({ call: 'http', request: { url: request.url, method: 'GET', ...fields } })}\n`))
+      expect(await send('spawn')).toMatchObject({ outcome: 'accepted' })
+      expect(await get()).toMatchObject({ status: 'exited', httpRequest: null, stdout: refused })
+    }
+  })
 })
 
 describe('process capability attenuation', () => {

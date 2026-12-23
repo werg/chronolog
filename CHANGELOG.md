@@ -12,8 +12,13 @@ upgrading **On-Log** pinned standard modules / deterministic-core versions.
 - **A process's step that reads many files starts again a few times, not once for each directory.** It reads ahead as a one-shot run does, across the libraries on a search path too, and linking a package directory loads the sizes of all its files at once. The same step run after its preview first loads what the preview stopped for.
 - **After a run that read more than a store's read cache holds, the cache keeps the smallest nodes, up to half its bound,** where it kept none of them.
 - **Programs that can be stopped nest their calls deeply too.** Breaking: programs built with `compileWasmContinuation` have to be built again, and earlier checkpoints are refused. Python's prompt, notebooks and jobs ended at a few hundred nested calls. Past what the engine's stack holds, the frames now go to memory and from there into the checkpoint, at the same call on every device and wherever a quantum ends. `stackMemoryBytes` is now the most memory for such frames (16 MiB unless given); leave it out unless a program should have less. A program that fills it ends as `wasi:wasm_continuation_depth_exhausted`. A checkpoint holds only the frames in use, where it held the whole stack memory, 256 KiB or more, each time. See `docs/WASM_CONTINUATIONS.md`.
+- **A program asks for up to 64 addresses of a site at once** (`also` in a `chronolog-http/v2` request). One wait and one signed receipt answer all of them, in the order they were named, so an install that needs hundreds of files takes a few steps. `accept` sets the request's `Accept` header. See `docs/PROC_HTTP.md`.
+- **A process may write any number of files.** After 800 changed drive paths it goes on in a next step. Before, a step of more than about 1,300 files was refused whole, however often it was submitted.
+- **A checkpoint made in the middle of an HTTP answer names its body** and no longer carries a copy of up to 11 MB.
 
 ### On-log modules
+
+- `chronolog/proc-tree` takes a receipt with `parts` for such a request, and the error `undeliverable`, with which a device ends a wait whose response the process cannot take in.
 
 ## [0.3.9] - 2026-12-23
 
