@@ -109,12 +109,6 @@ export * from './application-binding.js'
 export * from './log-session.js'
 export { BATCH_LIMITS, BatchInterfaceUnknownError, batchConfig, putGenesis, type BatchBindingConfig, type BatchQuery } from './batch-config.js'
 export type { BatchBound, BatchChanges, BatchLimits, BatchRow } from '@chronolog/materializer/batch-program'
-// Offline finality certificates (`chronolog-finality-certificate/v3`); the segment type is renamed
-// beside the authority's `FinalitySegment` register entry
-export { FINALITY_CERTIFICATE_FORMAT, validateFinalityCertificate, encodeFinalityCertificate, decodeFinalityCertificate, putFinalityCertificate,
-  finalityCertificateRef, readFinalityCertificate, putDecidedSet, readDecidedSet, putHeldFacts, readHeldFacts, anchorQuorumBinding,
-  verifyFinalityCertificate, createFinalityCertificate, createSequenceFinalityCertificate, certifyDomain, finalityExclusionCommitment,
-  type FinalityCut, type FinalitySegment as FinalityCertificateSegment, type FinalityCertificate, type FinalityHeldFact, type FinalityQuotaPeer, type FinalityVerdict } from './finality-certificate.js'
 export * from './log-programs.js'
 export * from './log-authority-view.js'
 export * from './authority-index.js'
@@ -178,16 +172,14 @@ export {
   type SessionEffectsOptions,
   type VerifiedEffectRelease,
 } from './effect-release.js'
-export {
-  createEffectDeliverySupervisor,
-  createTransactionalEffectSink,
-  type LogEffectDeliveryPass,
-  type EffectDeliveryRecord,
-  type EffectDispatchRequest,
-  type EffectLookup,
-  type EffectReceipt,
-  type EffectSink,
-  type EffectSinkContract,
+export type {
+  LogEffectDeliveryPass,
+  EffectDeliveryRecord,
+  EffectDispatchRequest,
+  EffectLookup,
+  EffectReceipt,
+  EffectSink,
+  EffectSinkContract,
 } from './effect-delivery.js'
 export * from './datalog-authority.js'
 export * from './program-registry.js'
@@ -196,8 +188,6 @@ export * from './negentropy-index.js'
 export * from '@chronolog/derivations'
 
 export * from './release-track.js'
-export * from './release-observation.js'
-export * from './channel-follower.js'
 export {
 
   type ExportedViewCut, type ExportedViewCutAuth, type ExportedViewCutQuorumAuth, type ExportedViewCutObservationAuth,

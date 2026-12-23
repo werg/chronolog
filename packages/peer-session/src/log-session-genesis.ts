@@ -1,6 +1,6 @@
 import { settlementOf, type ResolvedSettlement } from './log-anchors.js'
 import { epochKeyCommitment } from '@chronolog/crypto'
-import { GenesisError, importedFactOf, type FactTarget, type SignedFact } from '@chronolog/kernel'
+import { computeFactId, GenesisError, importedFactOf, type FactTarget, type SignedFact } from '@chronolog/kernel'
 import { AUTHORITY_DOMAIN, AuthorityRegisters, domainFinalityAt, type AuthorityGenesis } from './datalog-authority.js'
 import { DEFAULT_DOMAIN_PRIVACY, domainLabel } from './domain-records.js'
 import { votedOn, votesRecord } from './entry-log.js'
@@ -46,6 +46,18 @@ export function familyHomeOf(target: Extract<FactTarget, { kind: 'family' }>): s
 
 /** Why a log does not take a fact (`familyAdmission`). */
 export type FamilyRefusal = 'UNAUTHORIZED' | 'FAMILY_NOT_HOME' | 'FAMILY_IMPORT_TARGET' | 'FAMILY_IMPORT_OWN' | 'BEFORE_GENESIS'
+
+/**
+ * How a fact of this log is offered to its family (`familyFacts`): a family command written here at
+ * its author time; an import as the family command it carries, at the import's author time (its
+ * place here); anything else not at all.
+ */
+export function familyListing(fact: SignedFact, factId: string): { authorTimeMs: number; factId: string; fact: SignedFact } | null {
+  const t = fact.authorTime ?? 0
+  if (fact.target.kind === 'family') return { authorTimeMs: t, factId, fact }
+  const inner = importedFactOf(fact)
+  return inner === null ? null : { authorTimeMs: t, factId: computeFactId(inner), fact: inner }
+}
 
 /**
  * Why this log does not take `fact` (null: it does): its target (`targetMatchesLog`), or for an

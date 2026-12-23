@@ -55,14 +55,13 @@ async function log(byRoles = false) {
   const apps: LogApplicationSession[] = []
   const open = async (identity: Identity, options: Partial<Parameters<typeof LogApplicationSession.open>[0]> = {}) => {
     const app = await LogApplicationSession.open({ genesis, identity, host, store: new MemoryBytesStore(), syncIntervalMs: 0, now, ...options })
+    // Nobody seals the owner's own key a box in this log: its second session gets what the first one holds
+    if (identity === owner) for (let epoch = 1; epoch === 1 || epoch <= (apps[0]?.session.getGroupKey(group)?.epoch ?? 0); epoch++) app.session.setGroupKey(group, epoch, apps[0]?.session.getGroupKey(group, epoch)?.key ?? key)
     await app.caughtUp()
     apps.push(app)
     return app
   }
-  const own = await LogApplicationSession.open({ genesis, identity: owner, host, store: new MemoryBytesStore(), syncIntervalMs: 0, now })
-  apps.push(own)
-  own.session.setGroupKey(group, 1, key)
-  await own.caughtUp()
+  const own = await open(owner)
   /** Admit `who` and open its first device, which holds the private domain's key from then on. */
   const admit = async (who: Identity, name: string, options: Parameters<typeof open>[1] = {}) => {
     await own.admitMember({ principalHex: who.id, role: name })

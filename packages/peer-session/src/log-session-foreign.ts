@@ -4,10 +4,10 @@ import { briefCut, signExportedViewCutQuorum, signQuorumRotationCert, type Quoru
 import { deriveInitialQuorumFromGenesis } from './release-track.js'
 import type { SubmitEntryResult, DomainRecord, DomainLogGenesis, PublishedExportView } from './log-session-types.js'
 import { bytesToHex, principalOf, type PrincipalId } from '@chronolog/canonical'
-import { computeFactId, decodeSignedFact, type CommandOutcomeRecord, encodeSignedFact, importedFactOf, signFact, verifySignedFact, type SignedFact } from '@chronolog/kernel'
+import { computeFactId, decodeSignedFact, type CommandOutcomeRecord, encodeSignedFact, signFact, verifySignedFact, type SignedFact } from '@chronolog/kernel'
 import { admitAs, delegationViewEntries, importSigners, viewSigners, type DelegationGrant, type DelegationViewChanges, type HostRequestAction, type SignedHostRequest } from './datalog-authority.js'
 import { readDelegationImport } from './delegation-import.js'
-import { authorityGenesisOf, defaultDomainOf, familyHomeOf, familyRootOf } from './log-session-genesis.js'
+import { authorityGenesisOf, defaultDomainOf, familyHomeOf, familyListing, familyRootOf } from './log-session-genesis.js'
 import { DEFAULT_DELEGATION_VIEW, LOG_BATCH_BYTES, SUBMIT_BATCH_ENTRIES, isGrantList } from './log-session-wire-limits.js'
 import { encodeLogWire } from './log-wire.js'
 import type { LogBase } from './log-session-checkpoint-format.js'
@@ -197,18 +197,6 @@ export async function importExportedView(session: LogSessionForeignAccess, param
   }
   const grants = delegation === null ? null : session.authority?.latest().registers.imports.get(params.alias)?.grants?.size ?? null
   return { cutTimeMs: cut.cutTimeMs, viewRoot: cut.viewRoot, grants }
-}
-
-/**
- * How a fact of this log is offered to its family (`familyFacts`): a family command written here at
- * its author time; an import as the family command it carries, at the import's author time (its
- * place here); anything else not at all.
- */
-export function familyListing(fact: SignedFact, factId: string): { authorTimeMs: number; factId: string; fact: SignedFact } | null {
-  const t = fact.authorTime ?? 0
-  if (fact.target.kind === 'family') return { authorTimeMs: t, factId, fact }
-  const inner = importedFactOf(fact)
-  return inner === null ? null : { authorTimeMs: t, factId: computeFactId(inner), fact: inner }
 }
 
 /**

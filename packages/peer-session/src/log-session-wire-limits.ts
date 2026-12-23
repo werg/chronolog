@@ -1,6 +1,7 @@
 import { bytesToHex, hexToBytes, perfCount, sha256Sync, utf8 } from '@chronolog/canonical'
 import type { DelegationGrant, DelegationViewChanges } from './datalog-authority.js'
 import { encodeLogWire } from './log-wire.js'
+import type { LogService } from './log-service-runtime.js'
 import type { GroupLockbox } from './log-session-identity.js'
 
 export function errorMessage(err: unknown): string {
@@ -180,3 +181,49 @@ export interface LogChangeNotice {
 export function noticeForGuest(notice: LogChangeNotice): LogChangeNotice {
   return { mark: notice.mark, entries: notice.entries, ...(notice.votes === true ? { votes: true } : {}) }
 }
+
+/**
+ * The service methods a remote caller may use by request: each takes only public data and the
+ * caller's own signed facts and requests. Service-internal methods (join attestations, retention,
+ * sweeping) are left out; a host exposes them only to its own operator. Signals are not requests:
+ * a session sends and hears them on its signal stream (`LogServiceApi.watchSignals`).
+ */
+export const LOG_SERVICE_METHODS = [
+  'info',
+  'openLog',
+  'boot',
+  'submitAuthorityFact',
+  'selfAdmit',
+  'storeLockboxes',
+  'fetchLockbox',
+  'listLockboxes',
+  'lockboxPresence',
+  'standing',
+  'submitEntry',
+  'getLatestCheckpoint',
+  'publishCheckpoint',
+  'pullAfter',
+  'certificatesAfter',
+  'putCertificates',
+  'submitEntries',
+  'submitTogether',
+  'reconcileUnsequenced',
+  'entriesNamed',
+  'keys',
+  'publishExportedView',
+  'draftExportedView',
+  'proveExportedViewLookup',
+  'proveExportedViewRange',
+  'readExportedView',
+  'genesisOf',
+  'beginRestore',
+  'restoreRecords',
+  'completeRestore',
+  'abortRestore',
+  'deleteLog',
+  'putContent',
+  'getContent',
+  'holdsContent',
+] as const satisfies readonly (keyof LogService)[]
+
+export type LogServiceMethod = (typeof LOG_SERVICE_METHODS)[number]

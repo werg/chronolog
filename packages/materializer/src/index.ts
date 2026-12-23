@@ -28,6 +28,7 @@ export {
 } from './continuation-chain.js'
 export { DEFAULT_VM_IMAGE_BUDGET_BYTES, setVmImageBudget, vmImageBudget } from './quickjs-images.js'
 export * from './wasm-sandbox.js'
+export { lowerWasmExceptions } from './wasm-exception-lowering.js'
 export * from './wasm-continuation-compiler.js'
 export { compileWasmFork, importsFork, WASM_FORK_GLOBAL_PREFIX } from './wasm-fork-compiler.js'
 export { compileDeepCalls, type DeepCallModule, type DeepCallOptions } from './wasm-deep-calls.js'

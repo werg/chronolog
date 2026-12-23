@@ -246,6 +246,7 @@ export function openPictures(options: {
   }).catch(() => null)
   const published = Promise.resolve(options.published ?? null).then(set => set !== null && usable(set, logId, programs) ? set : null, () => null)
   return {
+    view: pictureView, asked: askedOf, take: takePictures,
     sets: own.then(async set => picturesInOrder(set, set?.unsent === true ? null : await published)),
     keep: ({ pictures, unsent }) => store.put(key, JSON.stringify({ pictures, unsent })),
   }

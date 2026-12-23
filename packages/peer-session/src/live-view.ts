@@ -1,6 +1,6 @@
 import { MAX_READ_VIEW_QUERY_MANY } from './read-view-limits.js'
 import type { LogApplicationStatus, LogReadView, LogReadViewQuery, LogReadViewQueryResult, LogRevision, ReadTopicSource } from './log-application.js'
-import { askedOf, pictureView, takePictures, type Picture, type PictureQuestion, type PictureSet } from './picture.js'
+import type { askedOf, Picture, PictureQuestion, PictureSet, pictureView, takePictures } from './picture.js'
 
 export interface ReactiveRevision {
   readonly digest: string
@@ -25,10 +25,13 @@ export interface LiveViewSnapshot<Value, Revision extends ReactiveRevision = Log
     readonly assumes: readonly { readonly topic: string; readonly lastOpId: string | null }[]
   }
 }
-/** The pictures a page draws from first (`openPictures`). */
+/** The pictures a page draws from first (`openPictures`), with all a live view does with them: a page without any loads no code for them. */
 export interface PagePictures {
   /** The sets to try, best first. */
   readonly sets: Promise<readonly PictureSet[]>
+  readonly view: typeof pictureView
+  readonly asked: typeof askedOf
+  readonly take: typeof takePictures
   /** Keep this device's own for the next opening. */
   keep(own: { readonly pictures: readonly Picture[]; readonly unsent: boolean }): Promise<void>
 }
@@ -94,10 +97,10 @@ export function createLiveView<Value, View extends ReactiveReadView = LogReadVie
   let first: { readonly questions: readonly PictureQuestion[]; readonly without: readonly string[] } | null = null
   let resting: ReturnType<typeof setTimeout> | undefined
   let kept: Promise<void> = Promise.resolve()
-  const paint = async (sets: readonly PictureSet[]): Promise<void> => {
+  const paint = async (from: PagePictures, sets: readonly PictureSet[]): Promise<void> => {
     for (const { by, pictures: list } of sets) {
       if (begun || closed) return
-      const { view, missed } = pictureView(list)
+      const { view, missed } = from.view(list)
       let value: Value
       try { value = await derive(view as unknown as View) } catch { continue }
       if (missed() !== null) continue
@@ -123,7 +126,7 @@ export function createLiveView<Value, View extends ReactiveReadView = LogReadVie
       const unsent = (status?.pendingOperations ?? 0) > 0
       const view = await session.readView()
       try {
-        const own = await takePictures(view as unknown as LogReadView, first.questions, first.without)
+        const own = await pictures.take(view as unknown as LogReadView, first.questions, first.without)
         if (own.gaps.length === 0) await pictures.keep({ pictures: own.pictures, unsent })
       } finally { await view.release() }
     }).catch(() => { /* No picture: the next opening waits for the live state */ })
@@ -152,7 +155,7 @@ export function createLiveView<Value, View extends ReactiveReadView = LogReadVie
         try {
           view = await session.readView()
           if (!begun) { begun = true; await painting }
-          const questions = pictures !== undefined && first === null ? askedOf(view as unknown as LogReadView) : null
+          const questions = pictures !== undefined && first === null ? pictures.asked(view as unknown as LogReadView) : null
           const value = await derive(questions === null ? view : questions.view as unknown as View)
           if (closed) return
           if (questions !== null) first = questions.asked()
@@ -233,7 +236,7 @@ export function createLiveView<Value, View extends ReactiveReadView = LogReadVie
     }
   }
   options.signal?.addEventListener('abort', close, { once: true }); if (options.signal?.aborted) close(); else if (isPaused()) missed = true; else invalidate()
-  if (pictures !== undefined && !closed) void pictures.sets.then(sets => { if (!begun) painting = paint(sets) }, () => { /* unreadable: no early paint */ })
+  if (pictures !== undefined && !closed) void pictures.sets.then(sets => { if (!begun) painting = paint(pictures, sets) }, () => { /* unreadable: no early paint */ })
   const pause = (): void => { manualPaused = true }
   const resume = (): void => { if (!manualPaused) return; manualPaused = false; if (!isPaused() && missed) invalidate() }
   return { get snapshot() { return snapshot }, get status() { return status }, get error() { return error }, get paused() { return isPaused() }, pause, resume, ready, refresh() { refreshGeneration++; snapshot = null; invalidate(); return ready() }, subscribe(listener) { if (closed) throw new Error('LIVE_VIEW_CLOSED'); listeners.add(listener); if (snapshot !== null) notify(() => listener(snapshot!)); return () => { listeners.delete(listener) } }, close }

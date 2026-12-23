@@ -4,7 +4,7 @@ import { exactNames, needsTrackedBindingSync, syncTrackedBinding } from './relea
 import { domainLabel, domainOptionsOf } from './domain-records.js'
 import type { FoldScratch, ForkBase } from './log-session-types.js'
 import { compareAuthored } from './log-entries.js'
-import { assertKnownOptions, bytesToHex, optionKeys, sha256Sync, utf8, setOwn } from '@chronolog/canonical'
+import { assertKnownOptions, optionKeys, setOwn } from '@chronolog/canonical'
 import {
   reconstructCleanForkDb,
   type CleanForkReconstructionResult,
@@ -13,7 +13,6 @@ import {
   computeFactId,
   computeIntentId,
   decodeSignedFact,
-  encodeKernelCbor,
   encodeSignedFact,
   signFact,
   type FoldRow,
@@ -31,7 +30,7 @@ import { bindingProgramHash, opensWrites, type BindRegister } from './datalog-au
 import { DEFAULT_INTERPRETER, QUICKJS_INTERPRETER_REF } from './program-registry.js'
 import type { LogAuthorityView } from './log-authority-view.js'
 import { bindingDerivations, isDeterministicSandboxCode, ModulePrograms, type LogProgram } from './log-programs.js'
-import type { LogBranchExportCasOptions, LogBranchExportedCasNode, SessionBranchEngine } from './log-branch.js'
+import { forkBaseTailDigest, type LogBranchExportCasOptions, type LogBranchExportedCasNode, type SessionBranchEngine } from './log-branch.js'
 import type { DerivationModule } from './log-session-derivations.js'
 import type { DerivationAnswer } from '@chronolog/materializer/derivation-table'
 import type { ProgramBuilds } from '@chronolog/materializer'
@@ -595,11 +594,6 @@ export async function simulateCommand(session: LogSessionBranchesAccess, params:
   return { outcomes: run.outcomes, topicStates }
 }
 
-/** sha256 over a fork base's tail fact ids, in authored order (`ForkBase.tailDigest`). */
-export function forkBaseTailDigest(factIds: readonly string[]): string {
-  return bytesToHex(sha256Sync(utf8(`chronolog/fork-base-tail/v1\n${factIds.join('\n')}`)))
-}
-
 /** This device's current view of a domain, named as a fork base: its final prefix, then the tail its live fold holds. */
 export function currentForkBase(session: LogSessionBranchesAccess, domain: string): { readonly base: ForkBase; readonly tail: readonly SignedFact[] } {
   const rows = session.provisionalFacts(domain).map(fact => ({ fact, id: computeFactId(fact), t: fact.authorTime ?? 0 })).sort(compareAuthored)
@@ -658,11 +652,6 @@ export async function foldForkBase(session: LogSessionBranchesAccess, base: Fork
   await session.foldRows(engine, domain, [...covered, ...tail].map(fact => ({ id: computeFactId(fact), fact, t: fact.authorTime ?? 0 })))
   await session.syncBindings(engine, domain, Number.MAX_SAFE_INTEGER)
   return engine
-}
-
-/** A topic state's digest, as fork participants compare the base they replayed with the child's bindings. */
-export function forkStateDigest(state: unknown): string {
-  return bytesToHex(sha256Sync(encodeKernelCbor(state ?? null)))
 }
 
 /** Fork a domain (§8.4): in memory, or as a log of its own (full-history / clean-fork). */

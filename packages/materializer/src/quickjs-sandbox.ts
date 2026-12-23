@@ -1,6 +1,6 @@
 import { invocationEffectId, type InvocationEffectIdentity } from './effect-identity.js'
 import { REDUCER_REJECTION_PRELUDE } from './reducer-rejection.js'
-import { verifyP256Sync } from '@chronolog/crypto/standards'
+import type { verifyP256Sync } from '@chronolog/crypto/standards'
 import { isSigningPublicKeyHex, isSignatureHex } from '@chronolog/protocol'
 import {
   newQuickJSWASMModuleFromVariant,
@@ -322,6 +322,13 @@ export class HostReadPendingError extends Error {
   static override [Symbol.hasInstance](value: unknown): boolean {
     return typeof value === 'object' && value !== null && (HOST_READ_PENDING_BRAND in value || Object.prototype.isPrototypeOf.call(HostReadPendingError.prototype, value))
   }
+}
+
+/** The check of P-256 signatures, once a program has asked for one: the call that did runs again. */
+let checksP256: typeof verifyP256Sync | undefined
+function p256(): typeof verifyP256Sync {
+  if (checksP256 === undefined) throw new HostReadPendingError('verifyP256', async () => { checksP256 = (await import('@chronolog/crypto/standards')).verifyP256Sync })
+  return checksP256
 }
 
 function unknownFoldHead(kind: 'topic' | 'author', key: string): string {
@@ -1997,7 +2004,7 @@ export class QuickJsSandbox {
               if (!/^(?:[0-9a-f]{66}|[0-9a-f]{130})$/u.test(pubHex) || !/^(?:[0-9a-f]{2}){8,72}$/u.test(sigHex)) return ctx.false
               fuel.chargeResource('sigVerifies', 2, 2 * SIGNATURE_VERIFY_FUEL)
               chargeBytes(msgBytes.byteLength)
-              return memoVerify(`p256-${format}:${pubHex}:${sigHex}`, msgBytes, () => verifyP256Sync(hexToBytes(pubHex), msgBytes, hexToBytes(sigHex), format)) ? ctx.true : ctx.false
+              return memoVerify(`p256-${format}:${pubHex}:${sigHex}`, msgBytes, () => p256()(hexToBytes(pubHex), msgBytes, hexToBytes(sigHex), format)) ? ctx.true : ctx.false
             })
 
             bindFn('canonicalJson', (valH, limitsH) => {

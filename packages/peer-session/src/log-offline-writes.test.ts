@@ -106,10 +106,16 @@ async function smallPage(privacy: Privacy, signers: 'one' | 'three') {
     if (signers === 'one') await host.vote()
     clock.t += SLACK + 1
     for (let i = 0; i < 2; i++) { if (signers === 'one') await host.vote(); for (const app of all) await app.caughtUp() }
-    // No two votes of a key have the same date, and the next may be one on a root
-    clock.t++
   }
-  return { host, pruning, quiet, link, read, owned, writer, open, settle, clock, genesis }
+  /** The owner's device publishes a checkpoint. No two votes of a key have the same date, and one on what the date closes may come before the one on the root: this clock moves for both. */
+  const publish = async () => {
+    for (let i = 0; ; i++) {
+      clock.t++
+      const published = await owned.publishCheckpoint('app')
+      if (published.length > 0 || i === 2) return published
+    }
+  }
+  return { host, pruning, quiet, link, read, owned, writer, open, settle, publish, clock, genesis }
 }
 
 type Page = Awaited<ReturnType<typeof smallPage>>
@@ -126,7 +132,7 @@ describe('a base replaced under a device that wrote while it was away', () => {
       const p = await smallPage(privacy, signers), store = new MemoryBytesStore()
       for (let i = 0; i < 4; i++) await p.owned.write('count', 'add', { id: `before ${i}` })
       await p.settle()
-      expect(await p.owned.publishCheckpoint('app')).toHaveLength(1)
+      expect(await p.publish()).toHaveLength(1)
       let app = await p.open(p.writer, store, p.pruning)
       const first = app.session.checkpointBaseOf('app')!.throughMs
       p.clock.t += 5
@@ -141,7 +147,7 @@ describe('a base replaced under a device that wrote while it was away', () => {
       p.clock.t += 5
       await p.owned.write('count', 'add', { id: 'last' })
       await p.settle()
-      expect(await p.owned.publishCheckpoint('app')).toHaveLength(1)
+      expect(await p.publish()).toHaveLength(1)
       p.link.down = false
       p.link.deaf = false
       for (const ms of options.closes ?? []) {
@@ -244,7 +250,7 @@ describe('history the service itself dropped', () => {
     const items = p.owned.session.exportNegentropyItems('app')
     expect(items.length).toBeGreaterThanOrEqual(4)
     expect(items.every(item => item.timestamp === 0)).toBe(true)
-    expect(await p.owned.publishCheckpoint('app')).toHaveLength(1)
+    expect(await p.publish()).toHaveLength(1)
     const store = new MemoryBytesStore()
     let app = await p.open(p.writer, store)
     const first = app.session.checkpointBaseOf('app')!.throughMs
@@ -259,11 +265,11 @@ describe('history the service itself dropped', () => {
     p.clock.t += 3_600_000
     await p.owned.write('count', 'add', { id: 'an hour on' })
     await p.settle()
-    expect(await p.owned.publishCheckpoint('app')).toHaveLength(1)
+    expect(await p.publish()).toHaveLength(1)
     p.clock.t += 2 * DAY
     await p.owned.write('count', 'add', { id: 'last' })
     await p.settle()
-    expect(await p.owned.publishCheckpoint('app')).toHaveLength(1)
+    expect(await p.publish()).toHaveLength(1)
     app = await p.open(p.writer, store)
     for (let i = 0; i < 3; i++) { await app.caughtUp(); await new Promise(resolve => setTimeout(resolve, 30)); await p.settle(app) }
     expect(app.session.checkpointBaseOf('app')!.throughMs).toBeGreaterThan(first)
@@ -312,7 +318,7 @@ it('a device waiting for a decision goes on by itself, with its notices coming i
   const p = await smallPage('public', 'one'), store = new MemoryBytesStore()
   await p.owned.write('count', 'add', { id: 'before' })
   await p.settle()
-  expect(await p.owned.publishCheckpoint('app')).toHaveLength(1)
+  expect(await p.publish()).toHaveLength(1)
   let app = await p.open(p.writer, store, p.pruning)
   const first = app.session.checkpointBaseOf('app')!.throughMs
   goOffline(app)
@@ -327,7 +333,7 @@ it('a device waiting for a decision goes on by itself, with its notices coming i
   p.clock.t += 5
   await p.owned.write('count', 'add', { id: 'last' })
   await p.settle()
-  expect(await p.owned.publishCheckpoint('app')).toHaveLength(1)
+  expect(await p.publish()).toHaveLength(1)
   // No statement comes: only time ends the wait. From here on nobody calls a sync
   p.link.mute = true
   app = await p.open(p.writer, store, p.quiet, 20)
@@ -345,7 +351,7 @@ it('a device behind dropped history asks less and less, and takes the checkpoint
   const p = await smallPage('public', 'one'), store = new MemoryBytesStore()
   await p.owned.write('count', 'add', { id: 'before' })
   await p.settle()
-  expect(await p.owned.publishCheckpoint('app')).toHaveLength(1)
+  expect(await p.publish()).toHaveLength(1)
   let app = await p.open(p.writer, store, p.pruning)
   goOffline(app)
   p.clock.t += 5
@@ -383,7 +389,9 @@ it('a device behind dropped history asks less and less, and takes the checkpoint
   expect(new Set(syncs.filter(t => t > from)).size).toBeLessThanOrEqual(75)
 
   // One comes. The device's write behind it stays open for a minute, then the device goes on
-  expect(await p.owned.publishCheckpoint('app')).toHaveLength(1)
+  const publishing = p.publish()
+  await pass(1_000)
+  expect(await publishing).toHaveLength(1)
   for (let i = 0; app.session.ownWritesDueAt === null; i++) { expect(i).toBeLessThan(700); await pass(500) }
   const due = app.session.ownWritesDueAt
   await pass(due - p.clock.t - 1_000)

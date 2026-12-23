@@ -7,7 +7,8 @@ import type binaryen from 'binaryen'
 import { bytesToHex, sha256Sync } from '@chronolog/canonical'
 import { assertWasmEngineLimits } from './wasm-engine-limits.js'
 import { WASI_EXT_IMPORT_MODULE } from './wasm-instrumentation.js'
-import { instrumentWasmModule, lowerWasmExceptions, WASM_FUEL_GLOBAL_EXPORT } from './wasm-sandbox.js'
+import { instrumentWasmModule, WASM_FUEL_GLOBAL_EXPORT } from './wasm-sandbox.js'
+import { lowerWasmExceptions } from './wasm-exception-lowering.js'
 import { DYNAMIC_LINK_FUNCTIONS, isDynamicMain, parseSideModule } from './wasm-dynamic-linking.js'
 import {
   WASM_CONTINUATION_COMPILER, WASM_CONTINUATION_IMPORT_MODULE, WASM_CONTINUATION_IMPORT_NAME, WASM_CONTINUATION_MEMORY,

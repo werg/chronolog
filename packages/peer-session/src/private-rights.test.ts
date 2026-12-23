@@ -10,7 +10,7 @@ import { connectLogPeer } from './log-rtc.js'
 import { signLogSignalFrame } from './log-signal-frame.js'
 import {
   createAuthorityFact, createLog, createLogIdentity, deriveLogPrincipal, generateEpochKey, groupEpoch, LOG_SERVICE_METHODS, LogApplicationSession, LogEntrance,
-  LogService, publishExportedView, recoveryMatchCode, sealGroupLockbox, seatSecretsIn, signHostRequest,
+  LogService, LogSession, publishExportedView, reconcilePeerSessions, recoveryMatchCode, sealGroupLockbox, seatSecretsIn, signHostRequest,
   type AuthorityAssertion, type HostRequestAction, type LogEntered, type LogJoin, type LogPrincipalIdentity, type LogServiceApi, type LogServiceMethod, type SignedHostRequest,
 } from './index.js'
 
@@ -237,6 +237,21 @@ describe('a page nobody but its members reads tells a stranger nothing of its ri
     }
     expect(dialled).toBe(0)
     expect([p.ben, p.late].map(who => p.a.canPeerLink(who.id))).toEqual([true, true])
+  }, 60_000)
+
+  it('a new device that has only the genesis gets the log from any member, whichever of the two asks first', async () => {
+    const p = await page(), member = await p.open(p.ben), known = p.a.members().map(m => m.principalHex)
+    // The one with the lower id asks first
+    for (const lower of [true, false]) {
+      let device = createLogIdentity()
+      while (device.id < p.ben.id !== lower) device = createLogIdentity()
+      await p.a.admitMember({ principalHex: device.id, role: 'reader', wrapKeyHex: bytesToHex(device.wrapPublicKey) })
+      await member.sync()
+      const fresh = new LogSession({ logId: p.logId, genesis: p.genesis, identity: device, domains: p.genesis.domains })
+      await reconcilePeerSessions(member.session, fresh, { signal: AbortSignal.timeout(10_000) })
+      expect([...fresh.authority!.latest().registers.devices], String(lower)).toEqual(expect.arrayContaining(known))
+      await fresh.close()
+    }
   }, 60_000)
 
   it('one that was removed has what it had until then, and nothing that came after', async () => {

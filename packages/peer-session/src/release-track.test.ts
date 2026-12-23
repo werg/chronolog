@@ -6,8 +6,6 @@ import { MemoryBytesStore } from '@chronolog/records'
 import {
   admitPrincipal,
   buildLogGenesis,
-  certifyDomain,
-  collectReleaseEvidence,
   computeImportChunkDigest,
   createAuthorityFact,
   createLog,
@@ -16,18 +14,16 @@ import {
   evaluateTrackedEntryActivation,
   LogApplicationSession,
   LogService,
-  putReleaseObservationCertificate,
-  RELEASE_OBSERVATION_FORMAT,
   signExportedViewCut,
   signExportedViewCutQuorum,
   signHostRequest,
   signQuorumRotationCert,
   verifyExportedViewCutQuorum,
   verifyPrivateChannelTrackPayload,
-  verifyReleaseObservation,
   type ImportProofBundle,
   type ReleaseChannelEntry,
 } from './index.js'
+import { certifyDomain, collectReleaseEvidence, putReleaseObservationCertificate, RELEASE_OBSERVATION_FORMAT, verifyReleaseObservation } from './proofs.js'
 import { deriveInitialQuorumFromGenesis } from './release-track.js'
 import { putWasiProcV3Descriptor } from '@chronolog/materializer'
 import { casRef, ContentAddressedStore, parseCasRef, putBlobDag } from '@chronolog/records'

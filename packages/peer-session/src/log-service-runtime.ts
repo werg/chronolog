@@ -1,7 +1,6 @@
 import { assertGenesisRecords, domainLabel } from './domain-records.js'
 import { evaluateLogAuthority, isWellFormedObservationCut, logTimeKey, validLogEntry, verifyExportedViewCutQuorum, type ExportedViewCut, type QuorumState } from './log-entries.js'
 import { deriveInitialQuorumFromGenesis } from './release-track.js'
-import { verifyReleaseObservation } from './release-observation.js'
 import { DEFAULT_SETTLEMENT, resolveSettlement, type ResolvedSettlement } from './log-anchors.js'
 import { MAX_KEYS_ASKED, type WholeKey } from './log-keys.js'
 import { KEY_SCHEME, assertKnownOptions, bytesToHex, compareBytes, hexToBytes, optionKeys, perfCount, perfMax, sha256Sync, throwHostFault, utf8, isPrincipalId, principalOf, type KeyHex, type PrincipalId, sameStep, type StepName } from '@chronolog/canonical'
@@ -53,7 +52,7 @@ import {
 } from './log-session-identity.js'
 import { assertCreatorKey, assertForkBaseBeforeGenesis, familyAdmission, targetMatchesLog, authorityGenesisOf, isOpen, logRecordsOf, genesisRecordOf, finalityOf, genesisRegistersOf } from './log-session-genesis.js'
 import { standingOf, type LogStanding } from './authority-standing.js'
-import { MAX_LOCKBOX_PRESENCE, MAX_EXPORTED_VIEW_READ, EXPORTED_VIEW_PAGE_BYTES, RESTORE_PAGE_ENTRIES, DEFAULT_INGRESS_WINDOW_MS, REQUEST_FRESHNESS_MS, PULL_PAGE_ENTRIES, BOOT_DELTA_ENTRIES, SUBMIT_BATCH_ENTRIES, LOG_BATCH_BYTES, acceptsDeflate, LOG_SERVICE_CONTENT_BATCH_BYTES, LOG_SERVICE_CONTENT_BATCH_PLAIN_BYTES, LOG_CHANGED_SIGNAL, LOG_SERVICE_CONTENT_CLOSURE_NODES, LOG_SERVICE_CONTENT_READ_AHEAD, LOG_SERVICE_CONTENT_READ_AHEAD_MAX, LOG_SERVICE_HOLDS_CONTENT_HASHES, NOTICE_MAX_ENTRIES, PUT_CERTIFICATES_BATCH, noticeTag, noticeForGuest, type LogChangeNotice, errorMessage } from './log-session-wire-limits.js'
+import { MAX_LOCKBOX_PRESENCE, MAX_EXPORTED_VIEW_READ, EXPORTED_VIEW_PAGE_BYTES, RESTORE_PAGE_ENTRIES, DEFAULT_INGRESS_WINDOW_MS, REQUEST_FRESHNESS_MS, PULL_PAGE_ENTRIES, BOOT_DELTA_ENTRIES, SUBMIT_BATCH_ENTRIES, LOG_BATCH_BYTES, acceptsDeflate, LOG_SERVICE_CONTENT_BATCH_BYTES, LOG_SERVICE_CONTENT_BATCH_PLAIN_BYTES, LOG_CHANGED_SIGNAL, LOG_SERVICE_CONTENT_CLOSURE_NODES, LOG_SERVICE_CONTENT_READ_AHEAD, LOG_SERVICE_CONTENT_READ_AHEAD_MAX, LOG_SERVICE_HOLDS_CONTENT_HASHES, NOTICE_MAX_ENTRIES, PUT_CERTIFICATES_BATCH, noticeTag, noticeForGuest, type LogChangeNotice, errorMessage, type LogServiceMethod } from './log-session-wire-limits.js'
 import { CHRONOLOG_PROTOCOL, isCircle } from '@chronolog/protocol'
 import { LogStoreKeys, type StoredGenesis, ofThisBuild, type OfThisBuild, encodeRecord, decodeRecord, type StoredAuthority, type StoredLogMeta, ContentState, contentNamer, type ContentMark } from './log-session-storage.js'
 import { genesisBytes, isGenesisOf, readGenesis } from './genesis-parts.js'
@@ -934,7 +933,7 @@ export class LogService {
   async #putLockbox(log: HostLogState, lb: GroupLockbox): Promise<void> {
     const logId = log.genesis.logId
     // A secret that the person's seat no longer names opens nothing any more
-    if (isSeatGroup(lb.group)) for (const old of await this.#lockboxesFor(log, lb.recipientHex)) if (isSeatGroup(old.group) && !seatNames(log.authority, old)) {
+    if (isSeatGroup(lb.group)) for (const old of await this.#keptFor(log, lb.recipientHex)) if (isSeatGroup(old.group) && !this.#inForce(log.authority, old)) {
       this.#del(LogStoreKeys.lockbox(logId, old.group, old.epoch, old.recipientHex))
       this.#del(LogStoreKeys.recipientLockbox(logId, old.recipientHex, old.group, old.epoch))
     }
@@ -1018,9 +1017,10 @@ export class LogService {
    * Whether a kept lockbox still holds the key the log names for its epoch. Two devices may start an
    * epoch at once: the entry that was signed first counts, also when the service took the other one
    * first, and with it the lockboxes of the other key. Those fill no slot and are given to nobody.
+   * Of a person's own secrets, those count that their seat names.
    */
   #inForce(registers: AuthorityRegisters, lb: GroupLockbox): boolean {
-    return registers.groups.get(lb.group)?.commitments.get(lb.epoch) === lb.keyCommitment
+    return isSeatGroup(lb.group) ? seatNames(registers, lb) : registers.groups.get(lb.group)?.commitments.get(lb.epoch) === lb.keyCommitment
   }
 
   /**
@@ -2035,7 +2035,12 @@ export class LogService {
   }
 
   async #lockboxesFor(log: HostLogState, principalHex: PrincipalId): Promise<GroupLockbox[]> {
-    return (await this.#scan(LogStoreKeys.recipientLockboxes(log.genesis.logId, principalHex))).map(e => decodeRecord<GroupLockbox>(e.value)).filter(lb => this.#inForce(log.authority, lb))
+    return (await this.#keptFor(log, principalHex)).filter(lb => this.#inForce(log.authority, lb))
+  }
+
+  /** All that are kept, also those that count no more. */
+  async #keptFor(log: HostLogState, principalHex: PrincipalId): Promise<GroupLockbox[]> {
+    return (await this.#scan(LogStoreKeys.recipientLockboxes(log.genesis.logId, principalHex))).map(e => decodeRecord<GroupLockbox>(e.value))
   }
 
   async #lockboxesForCommitted(log: HostLogState, principalHex: PrincipalId): Promise<GroupLockbox[]> {
@@ -3349,7 +3354,7 @@ export class LogService {
         }
       } else if (signed.v === 2 && signed.auth.kind === 'observation') {
         if (!isWellFormedObservationCut(signed)) throw new Error('EXPORT_CUT_INVALID: malformed observation cut')
-        const obs = await verifyReleaseObservation(this.#cas, signed.auth.certificateRef, {
+        const obs = await (await import('./release-observation.js')).verifyReleaseObservation(this.#cas, signed.auth.certificateRef, {
           expectedCut: signed,
           expectedSourceLogId: logId,
           expectedViewName: viewName,
@@ -4588,52 +4593,6 @@ const SIGNAL_CHAINS_MAX = 4096
 export const SIGNAL_RING_SIZE = 512
 
 export const SIGNAL_TTL_MS = 120_000
-
-/**
- * The service methods a remote caller may use by request: each takes only public data and the
- * caller's own signed facts and requests. Service-internal methods (join attestations, retention,
- * sweeping) are left out; a host exposes them only to its own operator. Signals are not requests:
- * a session sends and hears them on its signal stream (`LogServiceApi.watchSignals`).
- */
-export const LOG_SERVICE_METHODS = [
-  'info',
-  'openLog',
-  'boot',
-  'submitAuthorityFact',
-  'selfAdmit',
-  'storeLockboxes',
-  'fetchLockbox',
-  'listLockboxes',
-  'lockboxPresence',
-  'standing',
-  'submitEntry',
-  'getLatestCheckpoint',
-  'publishCheckpoint',
-  'pullAfter',
-  'certificatesAfter',
-  'putCertificates',
-  'submitEntries',
-  'submitTogether',
-  'reconcileUnsequenced',
-  'entriesNamed',
-  'keys',
-  'publishExportedView',
-  'draftExportedView',
-  'proveExportedViewLookup',
-  'proveExportedViewRange',
-  'readExportedView',
-  'genesisOf',
-  'beginRestore',
-  'restoreRecords',
-  'completeRestore',
-  'abortRestore',
-  'deleteLog',
-  'putContent',
-  'getContent',
-  'holdsContent',
-] as const satisfies readonly (keyof LogService)[]
-
-export type LogServiceMethod = (typeof LOG_SERVICE_METHODS)[number]
 
 type AnyFunction = (...args: never[]) => unknown
 

@@ -109,10 +109,11 @@ describe('the picture beside a checkpoint', () => {
     expect(await app.query('notes', { all: false })).toEqual(['one', 'two', 'three'])
     expect(sets).toHaveLength(1)
 
-    // A device that draws from none makes the same requests, and gets none
-    const plain = slow(p.host)
+    // A device that draws from none makes the same requests over a network as slow, and gets none
+    const plain = slow(p.host), coming = p.open(p.reader, { at: plain.at })
+    await expect.poll(() => plain.calls).toEqual(['boot'])
     plain.goOn()
-    const without = await p.open(p.reader, { at: plain.at })
+    const without = await coming
     await without.caughtUp()
     await without.query('notes', { all: false })
     expect(calls).toEqual(plain.calls)

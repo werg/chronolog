@@ -338,9 +338,9 @@ describe('a change of rights the log refused as late', () => {
       return typeof value === 'function' ? (value as (...a: unknown[]) => unknown).bind(target) : value
     } })
     for (silent of [false, true]) {
-      const reader = await p.open(undefined, { publishEvery: 0 }, undefined, mute)
+      const reader = await p.open(undefined, { publishEvery: 0, checkAfterMs: 0 }, undefined, mute)
+      await vi.waitFor(() => { expect(reader.session.wrongRoots, `silent ${silent}`).toMatchObject([{ domain: AUTHORITY_DOMAIN }]) }, 10_000)
       await reader.caughtUp()
-      expect(reader.session.wrongRoots, `silent ${silent}`).toMatchObject([{ domain: AUTHORITY_DOMAIN }])
       expect(reader.session.authority!.latest().registers.displayNames.size).toBe(0)
     }
   }, 60_000)

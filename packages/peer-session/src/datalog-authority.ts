@@ -4088,6 +4088,8 @@ export function applyAuthorityFact(
           break
         }
         case 'circle': {
+          // Its name is used up with its keys: whoever started it would be back at them, or be handed them as a member
+          if (!next.circles.has(a.circle) && regs.groups.has(a.circle)) return reject('AUTHORITY_MALFORMED', `circle ${a.circle} ended: a new one has a new name`)
           const person = (id: PrincipalId): string | undefined => approvedAccount(next, id) ?? next.keyringOwners.get(id)?.accountId
           const mine = person(author)
           const circles = changeCircle(next.circles, author, a, id => mine !== undefined && person(id) === mine)
