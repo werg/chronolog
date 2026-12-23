@@ -28,7 +28,7 @@ import { assertProcessProofOptions, captureLogDeriveOptions } from './log-derive
 import { ContentAddressedStore, MemoryBytesStore, writeBytesMany, type BytesStore, type BytesStoreEntry } from '@chronolog/records'
 import type { CommandOutcomeRecord, WriteResult, FactAssumption, FactTarget, FoldInterruption } from '@chronolog/kernel'
 import { COMMAND_ID_RE, computeIntentId, getDefaultJetRegistry, isComputeRunner, JetRegistry } from '@chronolog/kernel'
-import { assertKnownOptions, bytesToHex, hexToBytes, optionKeys, perfCount, perfTimeAsync, sha256Sync, utf8, setOwn } from '@chronolog/canonical'
+import { assertKnownOptions, bytesToHex, decodeUtf8, hexToBytes, optionKeys, perfCount, perfTimeAsync, sha256Sync, utf8, setOwn } from '@chronolog/canonical'
 import { canonicalJson, importSigningPrivateKey, LOG_CAPABILITIES, preloadMLDSA65, type JsonValue } from '@chronolog/protocol'
 import { decryptEpochPayload, encryptEpochPayload } from '@chronolog/crypto'
 import type { ApplicationContent, ContentGetOptions } from './content.js'
@@ -4946,12 +4946,7 @@ export class LogApplicationSession {
       if (!isAuthority && spec === undefined) throw new Error(`SESSION_UNKNOWN_DOMAIN:${d}`)
       const isPublic = isAuthority || domainLabel(spec!) === 'public'
       // The authority's last, and no later than the domains' own allow (`#authorityCut`)
-      const bundle = await this.session.exportCheckpoint(d, isAuthority ? this.#authorityCut().throughMs : undefined).catch((error: unknown) => {
-        // One domain whose state has no encoding keeps no other from its checkpoint
-        if (domain !== undefined || !(error instanceof Error && error.message.startsWith('CHECKPOINT_STATE_TEXT:'))) throw error
-        this.checkpointNotes.set(d, error.message)
-        return null
-      })
+      const bundle = await this.session.exportCheckpoint(d, isAuthority ? this.#authorityCut().throughMs : undefined)
       if (bundle === null) continue
       // A reducer can create new CAS nodes without a corresponding input
       // declaration. Readers must be able to fetch every omitted subtree
@@ -5192,7 +5187,7 @@ export class LogApplicationSession {
     if (held === null) return null
     try {
       const plain = await decryptEpochPayload(held.key, { epoch: BigInt(body.epoch), nonce: body.nonce, ciphertext: body.ciphertext }, this.#signalAad(topic))
-      return new TextDecoder().decode(plain)
+      return decodeUtf8(plain)
     } catch {
       return null
     }

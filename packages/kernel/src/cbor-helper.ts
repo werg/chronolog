@@ -1,5 +1,4 @@
 import {
-  CanonicalError,
   DEFAULT_DECODE_LIMITS,
   decodeCanonicalCbor,
   encodeCanonicalCbor,
@@ -16,7 +15,7 @@ function toCborValue(value: unknown): CborValue {
     if (Number.isSafeInteger(value)) return BigInt(value)
     // Encode finite non-integers deterministically as tagged string map
     const m = new Map<CborMapKey, CborValue>()
-    m.set(F64_KEY, Object.is(value, -0) ? '0' : String(value))
+    m.set(F64_KEY, String(value))
     return m
   }
   if (value instanceof Uint8Array) return value
@@ -26,7 +25,7 @@ function toCborValue(value: unknown): CborValue {
     for (const [k, v] of value.entries()) {
       m.set(typeof k === 'number' ? BigInt(k) : (k as CborMapKey), toCborValue(v))
     }
-    return reserveF64(m)
+    return dataMap(m)
   }
   if (typeof value === 'object') {
     const m = new Map<CborMapKey, CborValue>()
@@ -37,30 +36,20 @@ function toCborValue(value: unknown): CborValue {
         if (v !== undefined) m.set(k, toCborValue(v))
       }
     }
-    return reserveF64(m)
+    return dataMap(m)
   }
   throw new Error(`CBOR_UNSUPPORTED_TYPE:${typeof value}`)
 }
 
 /**
- * A one-entry map keyed `$f64` is how a finite non-integer number is written,
- * so application data may not use that exact shape: refuse it when authoring
- * instead of letting it decode as a number on every receiver.
+ * A number that is no whole one is written `{ $f64: text }`. Data whose only key is `$f64` is written
+ * with its value in a list, `{ $f64: [value] }`, so no two values have the same bytes.
  */
-function reserveF64(m: Map<CborMapKey, CborValue>): Map<CborMapKey, CborValue> {
-  if (m.size === 1 && m.has(F64_KEY)) throw new Error('CBOR_RESERVED_F64_KEY')
-  return m
-}
-
 export const F64_KEY = '$f64'
 
-/**
- * Whether `encodeKernelCbor` refused plain data for its content: text with no UTF-8 form (half of a
- * surrogate pair, a leading U+FEFF), or an object whose only key is `$f64`. Not for its shape: too
- * deep, a type that is no data, a number that is not finite.
- */
-export function hasNoEncoding(error: unknown): boolean {
-  return (error instanceof CanonicalError && error.code === 'INVALID_UTF8') || (error instanceof Error && error.message === 'CBOR_RESERVED_F64_KEY')
+function dataMap(m: Map<CborMapKey, CborValue>): Map<CborMapKey, CborValue> {
+  if (m.size === 1 && m.has(F64_KEY)) m.set(F64_KEY, [m.get(F64_KEY)!])
+  return m
 }
 
 function fromCborValue(value: CborValue): unknown {
@@ -72,13 +61,17 @@ function fromCborValue(value: CborValue): unknown {
   if (value instanceof Uint8Array) return value
   if (Array.isArray(value)) return value.map(fromCborValue)
   if (value instanceof Map) {
-    if (value.size === 1 && value.has(F64_KEY)) {
-      const raw: unknown = value.get(F64_KEY)
+    const only = value.size === 1 && value.has(F64_KEY) ? value.get(F64_KEY) as CborValue : undefined
+    if (Array.isArray(only) && only.length !== 1) throw new Error('CBOR_INVALID_F64')
+    if (only !== undefined && !Array.isArray(only)) {
+      const raw: unknown = only
       if (typeof raw !== 'string' || raw.length === 0 || raw.length > 64) {
         throw new Error('CBOR_INVALID_F64')
       }
       const parsed = Number(raw)
       if (!Number.isFinite(parsed)) throw new Error('CBOR_NON_FINITE_F64')
+      // One way to write each number
+      if (Number.isSafeInteger(parsed) || String(parsed) !== raw) throw new Error('CBOR_INVALID_F64')
       return parsed
     }
     // A null-prototype object written with defineProperty cannot be polluted,
@@ -87,7 +80,7 @@ function fromCborValue(value: CborValue): unknown {
     const obj: Record<string, unknown> = Object.create(null) as Record<string, unknown>
     for (const [k, v] of value.entries()) {
       const key = String(k)
-      Object.defineProperty(obj, key, { value: fromCborValue(v as CborValue), enumerable: true, writable: true, configurable: true })
+      Object.defineProperty(obj, key, { value: fromCborValue((Array.isArray(only) ? only[0] : v) as CborValue), enumerable: true, writable: true, configurable: true })
     }
     return obj
   }

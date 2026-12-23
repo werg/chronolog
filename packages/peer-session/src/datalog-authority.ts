@@ -26,7 +26,7 @@ import {
   type TrackRule,
 } from './release-track.js'
 /** Authority changes are signed facts with notary receipts. Replay in receipt-time and fact-id order derives the registers used by admission. */
-import { bytesToHex, hexToBytes, principalIdHexSync, sha256Sync, utf8, setOwn } from '@chronolog/canonical'
+import { bytesToHex, decodeUtf8, hexToBytes, principalIdHexSync, sha256Sync, utf8, setOwn } from '@chronolog/canonical'
 import { signMLDSA65Sync, verifyMLDSA65Sync } from '@chronolog/crypto'
 import {
   ANYONE,
@@ -2354,7 +2354,7 @@ export function delegationViewRoot(viewName: string, grants: readonly Delegation
 
 /** The grant one delegation view entry holds; throws when it is not one (its value encoded canonically included). */
 export function parseDelegationViewEntry(key: Uint8Array | string, value: Uint8Array): DelegationGrant {
-  const k = typeof key === 'string' ? key : new TextDecoder().decode(key)
+  const k = typeof key === 'string' ? key : decodeUtf8(key)
   let v: unknown
   try {
     v = decodeKernelCbor(value)

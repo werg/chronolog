@@ -39,7 +39,7 @@ A run is signed and submitted at once (submit-first). Its only part is `os/<name
 
 A command may answer with a `result`: plain data, at most 1 MiB (`RESULT_TOO_LARGE`). It is part of the write's outcome (`getOutcome`, and the outcomes of `simulate` and of a branch's `submit`), and the topic keeps the newest of them: 32, or the binding's `config.results` (0 to 4,096). Kept results are committed in the domain's state root and carried by checkpoints, so every replica holds the same ones.
 
-Text in a result is kept as UTF-8 can carry it, object keys too: half of an emoji (`title.slice(0, 80)` can leave one) becomes U+FFFD, and byte order marks (U+FEFF) at the start of a text are dropped. A result that still has no encoding, or two of whose keys become the same, refuses the write with `vm:invalid_output`. A state is not changed: while a topic's state holds such text, or an object whose only key is `$f64`, its domain has no checkpoint (`CHECKPOINT_STATE_TEXT`, which names the topic and the place). Its state root is taken over an escaped form (`topicDigest`), so writes, revisions and read views go on. A signed input loses a leading byte order mark before it is signed.
+Text a program makes is kept as UTF-8 can carry it, in the state and in results, object keys too: half of an emoji (`title.slice(0, 80)` can leave one) becomes U+FFFD. Every other character stays, U+FEFF at the start of a text included. A write that makes two keys of one object the same this way is refused with `vm:invalid_output`.
 
 A command that returns `keep: true` leaves its topic's state as it was. Such commands do not conflict, so any number of them on one topic run at once. Results are added in log order at commit.
 

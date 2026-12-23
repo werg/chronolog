@@ -1,4 +1,4 @@
-import { bytesToHex, sha256Sync, utf8 } from '@chronolog/canonical'
+import { bytesToHex, decodeUtf8, sha256Sync, utf8 } from '@chronolog/canonical'
 
 export const MAX_RECORD_VALUE_BYTES = 128 * 1024 * 1024
 export const MAX_RECORD_ENVELOPE_BYTES = MAX_RECORD_VALUE_BYTES + 8192
@@ -17,7 +17,6 @@ export async function recordFilename(key: string): Promise<string> {
 }
 
 const RECORD_FORMAT = 2
-const keyDecoder = new TextDecoder('utf-8', { fatal: true })
 let crcTable: Uint32Array | undefined
 
 /** CRC-32 (IEEE) — integrity check against storage corruption (not an adversarial MAC). */
@@ -68,7 +67,7 @@ export function decodeRecordEntrySync(raw: Uint8Array, corruptionCode: string): 
     const view = new DataView(raw.buffer, raw.byteOffset, raw.byteLength)
     const keyLen = view.getUint16(1)
     if (7 + keyLen > raw.length) throw new Error(corruptionCode)
-    const key = keyDecoder.decode(raw.subarray(3, 3 + keyLen))
+    const key = decodeUtf8(raw.subarray(3, 3 + keyLen))
     assertRecordKey(key)
     const value = raw.slice(7 + keyLen)
     if (view.getUint32(3 + keyLen) !== crc32(value)) throw new Error(corruptionCode)

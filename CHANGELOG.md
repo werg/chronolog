@@ -22,6 +22,8 @@ upgrading **On-Log** pinned standard modules / deterministic-core versions.
 
 - **A withdrawn write no longer holds up finality.** Signers who disagreed about a write for good kept their domain from becoming final, also after an administrator had withdrawn it. Now it counts for nothing once the withdrawal is final, on devices that hold it and on those that don't.
 
+- **Any text a program makes is recorded, the same way in state, results and keys.** Half of an emoji (`title.slice(0, 80)` can leave one) becomes U+FFFD. A state could hold one until now, and then its domain had no checkpoints (`CHECKPOINT_STATE_TEXT`, which is gone). U+FEFF at the start of a text stays, in a write's input too, so a file that begins with a byte order mark keeps it. An object whose only key is `$f64` is stored like any other. Two keys of one object that become the same text refuse the write with `vm:invalid_output`. `@chronolog/kernel` no longer exports `mapText`, `withoutByteOrderMark` and `unrecordableAt`.
+
 - **Batch times go up, and a lying member can't push them ahead.** Each batch is dated later than the one before. A `bft-qc` member votes for a batch only when it is dated at most `maxLeadMs` (default 1 s) ahead of its own clock. Until now one lying member could hold a domain up for `maxFutureSkewMs` (60 s) each time it proposed; now it costs one round.
 
 - **The committee engine comes with `@chronolog/peer-session`.** `loadCommitteeEngine` in `/native` gives `joinCommittee` its engine, and `createCommitteeEngine` takes the bytes of `/engine.wasm` elsewhere. `@chronolog/materializer` is no longer needed for it. `finalityBinding` is exported, and `/testing` exports `memoryFrameLanePair`.

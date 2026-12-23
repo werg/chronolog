@@ -66,7 +66,8 @@ function primitiveSize(v: unknown): number {
 
 function primitiveShape(v: unknown): JsonShape {
   if (v === null) return NULL_SHAPE
-  if (typeof v === 'boolean' || typeof v === 'string') return { nodes: 1, height: 0, normalized: true, size: primitiveSize(v) }
+  if (typeof v === 'string') return { nodes: 1, height: 0, normalized: v.isWellFormed(), size: primitiveSize(v) }
+  if (typeof v === 'boolean') return { nodes: 1, height: 0, normalized: true, size: primitiveSize(v) }
   if (typeof v === 'number') return Number.isFinite(v) && !Object.is(v, -0) ? { nodes: 1, height: 0, normalized: true, size: 8 } : ODD_PRIMITIVE
   return ODD_PRIMITIVE
 }
@@ -106,7 +107,7 @@ export function jsonShape(value: unknown): JsonShape {
     if (Reflect.ownKeys(value).length !== keys.length) normalized = false
     let prev: string | undefined
     for (const key of keys) {
-      if (prev !== undefined && !(prev < key)) normalized = false
+      if ((prev !== undefined && !(prev < key)) || !key.isWellFormed()) normalized = false
       prev = key
       const desc = Object.getOwnPropertyDescriptor(value, key)!
       if (!('value' in desc)) { normalized = false; continue }

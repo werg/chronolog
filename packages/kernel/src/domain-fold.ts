@@ -1,7 +1,7 @@
 import { FoldCommitment, TopicState, TopicPage, TopicPageMiss, topicDigest, registerTopicMirror } from './topic-state.js'
 import { bytesToHex, CanonicalError, principalIdOfKeyHex, setOwn } from '@chronolog/canonical'
 import { encodeKernelCbor } from './cbor-helper.js'
-import { mapText, recordableText, TextKeysMergedError } from './recordable-text.js'
+import { TextKeysMergedError, wellFormedText } from './recordable-text.js'
 import { computeFactId, computeIntentId, importedFactOf, type FactLabel, type SignedFact } from './codec.js'
 import type { DurableContinuation } from './contracts.js'
 import {
@@ -143,6 +143,8 @@ export interface DomainProgram {
   /** A pure, reentrant reducer whose result can be discarded and retried.
    * Bindings with effectful hosts or derivation evidence must leave this off. */
   readonly parallel?: boolean
+  /** What it returns holds no half of a character (a module's: the sandbox sees to it), so the fold needn't look. */
+  readonly wellFormed?: boolean
   /** How many of its topic's newest results the fold keeps (`result`; default `RESULTS_KEPT`, 0: none). */
   readonly results?: number
   readonly hash: string
@@ -361,23 +363,22 @@ export class ProgramRejectedError extends Error {
 }
 
 /**
- * What a command answers, as its topic keeps it, and its encoded size. Text the encoding does not
- * take is mended (`recordableText`): cutting a title in the middle of an emoji is ordinary code, and
- * a result nobody can write down would stop the domain on every device. A result that cannot be
- * mended (two keys become one, an object whose only key is `$f64`) refuses the command.
+ * What `program` made, as the fold keeps it: cutting a title in the middle of an emoji is ordinary
+ * code, and a value nobody can write down would stop the domain on every device (`wellFormedText`).
  */
-function recordableResult(result: unknown, topic: string): { readonly result: unknown; readonly bytes: number } {
-  const unrecordable = (error: unknown): boolean =>
-    error instanceof CanonicalError || error instanceof TextKeysMergedError || (error instanceof Error && error.message.startsWith('CBOR_'))
-  try { return { result, bytes: encodeKernelCbor(result).length } } catch (error) {
-    if (!unrecordable(error)) throw error
+function keptOutput(program: DomainProgram, value: unknown, topic: string): unknown {
+  if (program.wellFormed === true) return value
+  try { return wellFormedText(value) } catch (error) {
+    if (error instanceof TextKeysMergedError) throw new ProgramRejectedError('vm:invalid_output', topic)
+    throw error
   }
-  try {
-    const mended = mapText(result, recordableText)
-    return { result: mended, bytes: encodeKernelCbor(mended).length }
-  } catch (error) {
-    if (!unrecordable(error)) throw error
-    throw new ProgramRejectedError('vm:invalid_output', topic)
+}
+
+/** A result's encoded size. */
+function resultBytes(result: unknown, topic: string): number {
+  try { return encodeKernelCbor(result).length } catch (error) {
+    if (error instanceof CanonicalError || (error instanceof Error && error.message.startsWith('CBOR_'))) throw new ProgramRejectedError('vm:invalid_output', topic)
+    throw error
   }
 }
 
@@ -1264,13 +1265,13 @@ export class DomainFoldEngine {
           let res = await prog.reduce(cloneTopicState(before), command, input, rctx)
           const keep = prog.results ?? RESULTS_KEPT
           if (res.result !== undefined) {
-            const { result, bytes } = recordableResult(res.result, topic)
+            const result = keptOutput(prog, res.result, topic)
             res = { ...res, result }
-            if (bytes > RESULT_MAX_BYTES) throw new ProgramRejectedError('RESULT_TOO_LARGE', topic)
+            if (resultBytes(result, topic) > RESULT_MAX_BYTES) throw new ProgramRejectedError('RESULT_TOO_LARGE', topic)
             if (keep > 0) stagedResults.push({ topic, keep, record: { factId, operationId: rctx.commandId, authorHex: rctx.authorHex, timeMs: rctx.effectiveTimeMs, result } })
           }
           this.#keeps.set(`${prog.hash}\0${command}`, res.keep === true)
-          const next = res.keep === true ? before : res.state
+          const next = res.keep === true ? before : keptOutput(prog, res.state, topic)
           return { res, next, commit: () => { if (res.keep === true) kept.add(topic); else stagedState.set(topic, next) } }
         }
 
@@ -1484,7 +1485,7 @@ export class DomainFoldEngine {
               if (!nextProgram) throw new ProgramRejectedError(`UPGRADE_PROGRAM_MISSING:${part.newProgramHash}`)
               meter.charge('jsTicks', 10)
               const migrated = nextProgram.migrate
-                ? await nextProgram.migrate(cloneTopicState(prevState), part.migrationInput, ctx)
+                ? keptOutput(nextProgram, await nextProgram.migrate(cloneTopicState(prevState), part.migrationInput, ctx), part.topic)
                 : prevState
               if (nextProgram.verify && !(await nextProgram.verify(cloneTopicState(prevState), migrated, ctx))) {
                 throw new ProgramRejectedError(`UPGRADE_POSTCONDITION_FAILED:${part.topic}`)
