@@ -649,7 +649,7 @@ describe('wasi-proc-v3 exception isolation', () => {
     ['trapped', buildEhWasi([0x00]), 2],
   ] as const)('reports wasi:%s for an uncatchable failure (%#)', async (reason, source, fuel) => {
     expect(await runEhWasi(source, fuel)).toEqual({
-      output: { rejected: `wasi:${reason}` }, reads: { entries: {}, dirs: {}, log: [], pure: false },
+      output: { rejected: `wasi:${reason}` }, reads: { entries: {}, dirs: {}, log: [], pure: true },
     })
   })
 

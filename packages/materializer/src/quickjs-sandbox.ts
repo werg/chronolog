@@ -77,7 +77,7 @@ import { DERIVE_MODULE_SHIM, DerivationPendingError, type DeriveHost, type Deriv
 import { jsonDigest } from './json-tree.js'
 import { ensureVmImageSlot, hasVmImageSlot, retainVmImage, retireVmImageSlot, touchVmImage, vmImageSlot } from './quickjs-images.js'
 import { executionAuthorHead, executionReceipt, executionTopicHead, publicExecutionView, type ExecutionStateView } from './execution-view.js'
-import { HostFaultError, MissingDependencyError, MissingPageFileError, OperationalTimeoutError, PendingWasmCompileError, UnsupportedReducerRuntimeError } from './sandbox-errors.js'
+import { HostFaultError, MissingDependencyError, MissingPageFileError, OperationalTimeoutError, PendingWasmCompileError, programError, programErrorText, UnsupportedReducerRuntimeError } from './sandbox-errors.js'
 import { guardedCasOf, hostFaultOf } from './cas-fault-guard.js'
 export { HostFaultError, MissingDependencyError, OperationalTimeoutError, UnsupportedReducerRuntimeError, UnsupportedInterpretationScopeError } from './sandbox-errors.js'
 
@@ -1912,7 +1912,7 @@ export class QuickJsSandbox {
           } catch (err) {
             latchInterruption(err)
             if (isHostStackOverflow(err)) stack.exhausted = true
-            throw err
+            throw programError(err)
           }
         }
 
@@ -3226,7 +3226,7 @@ export class QuickJsSandbox {
             if (err instanceof VmThrow) return { error: err.error }
             if (err instanceof FoldHistoryUnavailableError) return { error: ctx.newError(err.message) }
             if (err instanceof StackExhaustedSignal || isHostStackOverflow(err)) stack.exhausted = true
-            throw err
+            throw programError(err)
           }
         }
         // Lazy view fills read only this invocation's arguments: neither phase-1 dirt nor impurity.
@@ -3280,7 +3280,7 @@ export class QuickJsSandbox {
               if (memoryExceeded) return { ok: false, code: 'vm:limit', detail: 'out of memory' }
               if (fuel.exhausted) return { ok: false, code: 'vm:fuel_exhausted' }
               if (timedOut) throw new OperationalTimeoutError()
-              return { ok: false, code: 'vm:module_load_error', detail: moduleLoadState.error !== null ? moduleLoadState.error.message : formatJsError(dumped) }
+              return { ok: false, code: 'vm:module_load_error', detail: moduleLoadState.error !== null ? programErrorText(moduleLoadState.error) : formatJsError(dumped) }
             }
             entry = own(loadRes.value)
             if (interruption !== null) throw interruption as Error
@@ -3438,7 +3438,7 @@ export class QuickJsSandbox {
           value = bridge.import(runResult.json)
         } catch (err) {
           if (err instanceof FuelExhaustedError) return { ok: false, code: 'vm:fuel_exhausted', ...withUsage }
-          return { ok: false, code: 'vm:invalid_output', detail: err instanceof Error ? err.message : String(err), ...withUsage }
+          return { ok: false, code: 'vm:invalid_output', detail: programErrorText(err), ...withUsage }
         }
         // What it returns (a reducer's next state) may reference only content it could have read
         if (contentScope !== undefined) {

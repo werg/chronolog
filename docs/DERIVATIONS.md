@@ -58,7 +58,9 @@ there. The entry never carries an inode, version or modification time, so writin
 again later gives the same entry. The replica builds it from the answer's stored read set and the
 request's drive, so an executing replica and one that took a claim report the same read set. The
 flag is not part of the derivation's key, and the answer is charged by its bytes like any other.
-A descriptor whose read set names no drive paths (a machine, a pinned process) reports `null`.
+A descriptor whose read set names no drive paths (a machine, a pinned process) reports `null`, and so
+does a run that read more than a read set holds, whose read set names the drive as a whole.
+A refused run (`{ rejected }`) reports no entries and `pure: false`, unless its output was too large.
 The content the entries name is readable by the reducer, as the drive it came from is.
 
 `chronolog_proc.user_lookup(namePtr, nameLen, uid, outPtr, outCap) -> i32` looks up

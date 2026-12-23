@@ -10,6 +10,19 @@ upgrading **On-Log** pinned standard modules / deterministic-core versions.
 
 ### On-log modules
 
+## [0.3.6] - 2026-12-23
+
+### Outer shell
+
+- **More runs end with a recorded outcome.** Programs that crash, that no engine compiles, that are no program, or that handle binary output, very large files or invalid content are recorded with what they did, with the errors a POSIX program expects. [WASI_PROCESSES.md](docs/WASI_PROCESSES.md) names each one.
+- **A resident process keeps long output.** Its state holds the end of `stdout` and `stderr` with their whole lengths (`stdoutBytes`, `stderrBytes`), and a step whose output was cut names the blob that has all of it (`stdoutDeltaRef`).
+- **Error texts of refused modules and failed calls no longer depend on the browser.** A program or reducer that reads one gets a fixed text for what failed. What a program printed of such a text, and the fuel for it, differs from what 0.3.5 recorded.
+- **The tables of a program are bounded:** at most 524,288 entries when it starts, over 12 times the largest program measured.
+
+### On-log modules
+
+- **`chronolog/proc-tree` keeps the lengths and the blob of a step whose output was cut.** A tree bound to the earlier program goes on as before, and keeps them once it is rebound.
+
 ## [0.3.5] - 2026-12-23
 
 ### Outer shell

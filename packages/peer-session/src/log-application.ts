@@ -4857,7 +4857,12 @@ export class LogApplicationSession {
       if (!isAuthority && spec === undefined) throw new Error(`SESSION_UNKNOWN_DOMAIN:${d}`)
       const isPublic = isAuthority || domainLabel(spec!) === 'public'
       // The authority's last, and no later than the domains' own allow (`#authorityCut`)
-      const bundle = await this.session.exportCheckpoint(d, isAuthority ? this.#authorityCut().throughMs : undefined)
+      const bundle = await this.session.exportCheckpoint(d, isAuthority ? this.#authorityCut().throughMs : undefined).catch((error: unknown) => {
+        // One domain whose state has no encoding keeps no other from its checkpoint
+        if (domain !== undefined || !(error instanceof Error && error.message.startsWith('CHECKPOINT_STATE_TEXT:'))) throw error
+        this.checkpointNotes.set(d, error.message)
+        return null
+      })
       if (bundle === null) continue
       // A reducer can create new CAS nodes without a corresponding input
       // declaration. Readers must be able to fetch every omitted subtree

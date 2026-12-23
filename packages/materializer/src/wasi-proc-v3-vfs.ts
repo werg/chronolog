@@ -1,8 +1,8 @@
 import { bytesToBase64, bytesToHex, decodeUtf8, sha256Sync, utf8 } from '@chronolog/canonical'
 import { decodeProllyNodeCached, getProllyEntrySync, rangeProllyKeysSync } from '@chronolog/prolly'
-import { canonicalJson, type JsonValue } from '@chronolog/protocol'
+import { canonicalJson, JSON_VALUE_LIMITS, type JsonValue } from '@chronolog/protocol'
 import {
-  casRef, computeBlobDagHash, decodeTreeNode, MerklePageFile, openBlobDagSync, parseCasRef, tryDecodePackageNode,
+  CasContentInvalidError, casRef, computeBlobDagHash, decodeTreeNode, MerklePageFile, openBlobDagSync, parseCasRef, tryDecodePackageNode,
   type BlobDagReader, type CasPartition, type ContentAddressedStore, type MerklePageSize,
 } from '@chronolog/records'
 import { MissingContentNodesError, MissingContentTreeError, type MissingDependencyError } from './sandbox-errors.js'
@@ -46,16 +46,17 @@ const byFirst = (a: readonly [string, ...unknown[]], b: readonly [string, ...unk
  * Files by reference of mode 0o644 within one of `scopes` (drive paths; without scopes, one top
  * directory) go as one `writeTree` of the deepest directory above them all, so a run that writes a
  * thousand files stages one command; a lone file, or one of another mode, as `writeFile { casRef }`.
+ * With `inlineBytes` 0 every file goes by reference.
  */
 export function stageDriveFiles(
-  files: readonly (readonly [string, Uint8Array, number])[], scopes: readonly string[] | undefined, blobs: Uint8Array[],
+  files: readonly (readonly [string, Uint8Array, number])[], scopes: readonly string[] | undefined, blobs: Uint8Array[], inlineBytes = DRIVE_INLINE_WRITE_BYTES,
 ): { readonly trees: DriveTree[]; readonly writes: DriveCommand[] } {
   const writes: DriveCommand[] = []
   const groups = new Map<string, (readonly [string, Uint8Array, number])[]>()
   let inline = 0
   for (const file of files) {
     const [path, bytes, mode] = file
-    if (inline + bytes.byteLength <= DRIVE_INLINE_WRITE_BYTES) {
+    if (inlineBytes > 0 && inline + bytes.byteLength <= inlineBytes) {
       inline += bytes.byteLength
       writes.push({ command: 'writeFile', arguments: { path, base64: bytesToBase64(bytes), mode } })
       continue
@@ -191,6 +192,24 @@ export interface VfsEntry {
   readonly ref?: string
   readonly target?: string
   readonly updatedAtMs?: number
+}
+
+/** What a read set names of a directory: its child names, however many (`canonicalJson` of them, whose limits are a payload's). */
+export function listingDigest(names: readonly string[]): string {
+  return digestStr(JSON.stringify(names))
+}
+
+/** An answer wraps a state or a result in one object (`{ value }`), and those may be as large as a value may be. */
+const TOPIC_ANSWER_LIMITS = { maxBytes: JSON_VALUE_LIMITS.maxBytes + 16, maxNodes: JSON_VALUE_LIMITS.maxNodes + 1, maxDepth: JSON_VALUE_LIMITS.maxDepth + 1 }
+
+/** What a read set names of a topic query's answer. */
+export function topicAnswerDigest(answer: { readonly value?: JsonValue; readonly error?: string }): string {
+  return digestStr(canonicalJson(answer, TOPIC_ANSWER_LIMITS))
+}
+
+/** The key a run keeps a topic query's answer under: a query may be as long as a reducer's own may. */
+export function topicQueryKey(topic: string, query: JsonValue): string {
+  return canonicalJson([topic, query], TOPIC_ANSWER_LIMITS)
 }
 
 export function digestStr(s: string): string {
@@ -353,9 +372,25 @@ export async function prefetchVfsDrive(
 /** A committed file's content: its pages, or the blob it is stored by. */
 export type CommittedVfsFile = MerklePageFile | BlobDagReader
 
-/** The whole content of a committed file. */
+/**
+ * The most bytes of one file a run holds at once. A file's size is what its author says, so a run
+ * asks before it makes room: past this no browser can, and whether a device could must not decide
+ * what is recorded. Reading a part of a larger file is no matter of its size.
+ */
+export const WHOLE_FILE_MAX_BYTES = 2 ** 35
+
+/** A call would have to hold more than `WHOLE_FILE_MAX_BYTES` of a file: FBIG to the program that made it. */
+export class FileTooLargeError extends Error {}
+
+/** Room for `length` bytes of a file, refused before anything is allocated. */
+export function wholeFileBytes(length: number): Uint8Array {
+  if (length > WHOLE_FILE_MAX_BYTES) throw new FileTooLargeError('WASI_PROC_V3_FILE_TOO_LARGE')
+  return new Uint8Array(length)
+}
+
+/** The whole content of a committed file; one too large to hold is a `FileTooLargeError`. */
 export function readCommittedVfsFile(file: CommittedVfsFile): Uint8Array {
-  const out = new Uint8Array(file.byteLength)
+  const out = wholeFileBytes(file.byteLength)
   file.readInto(0, out)
   return out
 }
@@ -365,17 +400,20 @@ export function missingInTree(root: string): (hash: string) => never {
   return hash => { throw new MissingContentTreeError(hash, root) }
 }
 
-/** A committed file's content; a missing node of it loads the whole file (`MissingContentTreeError`). */
+/**
+ * A committed file's content; a missing node of it loads the whole file (`MissingContentTreeError`).
+ * An entry whose content is held and is not the file it says is a `CasContentInvalidError`.
+ */
 export function openCommittedVfsFile(
   cas: ContentAddressedStore, entry: VfsEntry | null, partition: CasPartition | 'any',
 ): CommittedVfsFile | undefined {
   if (entry?.kind !== 'file' || !entry.size) return undefined
   const ref = contentRef(entry)
   if (ref !== null) {
-    if (!CAS_REF_RE.test(ref)) throw new Error('WASI_PROC_V3_REF_FILE_INVALID')
+    if (!CAS_REF_RE.test(ref)) throw new CasContentInvalidError('WASI_PROC_V3_REF_FILE_INVALID')
     const root = parseCasRef(ref)
     const blob = openBlobDagSync(cas, root, partition, missingInTree(root))
-    if (blob.byteLength !== entry.size) throw new Error('WASI_PROC_V3_REF_FILE_SIZE_MISMATCH')
+    if (blob.byteLength !== entry.size) throw new CasContentInvalidError('WASI_PROC_V3_REF_FILE_SIZE_MISMATCH')
     return blob
   }
   if (!entry.pageRoot) return undefined
@@ -389,7 +427,7 @@ export function openCommittedVfsFile(
     ...(entry.pageSize !== undefined ? { pageSize: entry.pageSize as MerklePageSize } : {}),
     onMissingCas,
   })
-  if (file.byteLength !== entry.size) throw new Error('WASI_PROC_V3_PAGE_FILE_SIZE_MISMATCH')
+  if (file.byteLength !== entry.size) throw new CasContentInvalidError('WASI_PROC_V3_PAGE_FILE_SIZE_MISMATCH')
   return file
 }
 

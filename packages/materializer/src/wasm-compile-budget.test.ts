@@ -3,7 +3,7 @@ import { bytesToHex, sha256Sync } from '@chronolog/canonical'
 import { JetRegistry } from '@chronolog/kernel'
 import { ContentAddressedStore, MemoryBytesStore, casRef } from '@chronolog/records'
 import {
-  assertWasmCompileBudget, isModuleRejection, moduleRejection, WASM_COMPILE_BUDGET, wasmCompileCost, WasmCompileBudgetError,
+  assertWasmCompilable, isModuleRejection, moduleRejection, WASM_COMPILE_BUDGET, wasmCompileCost, WasmCompileBudgetError,
 } from './wasm-compile-budget.js'
 import { precompileWasmContinuation, runWasmContinuationQuantum, WASM_CONTINUATION_TRANSFORM, type WasmContinuationProgram } from './wasm-continuation-prototype.js'
 import { continuationRejection } from './wasi-proc-v3-quantum.js'
@@ -50,7 +50,7 @@ describe('the compile budget (locals × control constructs of one function)', ()
     expect(wasmCompileCost(wideProgram(4096, 4096))).toBeNull()
     expect(wasmCompileCost(wideProgram(4096, 4097))).toEqual({ functionIndex: 0, locals: 4096, blocks: 4097 })
 
-    const err = (() => { try { assertWasmCompileBudget(wideProgram(40_000, 420)) } catch (e) { return e } })()
+    const err = (() => { try { assertWasmCompilable(wideProgram(40_000, 420)) } catch (e) { return e } })()
     expect(err).toBeInstanceOf(WasmCompileBudgetError)
     expect(err).toBeInstanceOf(WasmModuleRejectedError)
     expect((err as WasmCompileBudgetError).rejection).toBe('wasi:module_too_complex:function_0:locals_40000:blocks_420')
@@ -89,8 +89,8 @@ describe('the compile budget (locals × control constructs of one function)', ()
 
     // Under the budget the same program reaches the engine, and stops at its `unreachable`.
     const small = casRef(await cas.put(wideProgram(4_000, 300), [], 'public'))
-    await expect(executeWasiProcV3({ cas, descriptor: { ...descriptor, program: small }, inputs: {}, context: {}, partition: 'public' }))
-      .rejects.toBeInstanceOf(WebAssembly.RuntimeError)
+    expect((await executeWasiProcV3({ cas, descriptor: { ...descriptor, program: small }, inputs: {}, context: {}, partition: 'public' })).output)
+      .toEqual({ rejected: 'wasi:trapped' })
   })
 
   it('retries failed precompilation and shares the successful retry across callers', async () => {

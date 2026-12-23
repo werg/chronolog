@@ -3,12 +3,12 @@
  * This is not a derivation profile, a WASI process, or evidence that a received state is correct.
  * The offline compiler in tools/prototypes creates the trusted program description below.
  */
-import { assertWasmCompileBudget } from './wasm-compile-budget.js'
+import { assertWasmCompilable } from './wasm-compile-budget.js'
 import {
   assertCanonicalCbor, bytesToHex, canonicalCborSize, DEFAULT_DECODE_LIMITS, encodeCanonicalCbor, perfCount,
   equalBytes, sha256Sync, type CborValue,
 } from '@chronolog/canonical'
-import { HostFaultError, MissingDependencyError, PendingWasmCompileError } from './sandbox-errors.js'
+import { HostFaultError, MissingDependencyError, PendingWasmCompileError, programErrorText } from './sandbox-errors.js'
 import { HOST_CALL_FUEL, hostBytesFuel, WASM_DEPTH_GLOBAL_EXPORT, WASM_FUEL_GLOBAL_EXPORT, WASM_MAX_CALL_DEPTH } from './wasm-sandbox.js'
 import { stripResidencyGuards } from './wasm-strip-residency.js'
 import {
@@ -843,7 +843,7 @@ function compileUnguarded(program: WasmContinuationProgram): Promise<WebAssembly
     unguardedUnsupported.add(program.moduleHash)
     return Promise.resolve(null)
   }
-  assertWasmCompileBudget(stripped.bytes)
+  assertWasmCompilable(stripped.bytes)
   const pending = WebAssembly.compile(stripped.bytes as Uint8Array<ArrayBuffer>).then(module => {
     try { onCompiledModule?.(key, module) } catch { /* sharing is optional */ }
     return module
@@ -863,7 +863,7 @@ function compileVerified(program: WasmContinuationProgram): Promise<WebAssembly.
   const hash = program.moduleHash
   const cached = compiled.get(hash)
   if (cached) return cached
-  assertWasmCompileBudget(program.bytes)
+  assertWasmCompilable(program.bytes)
   const pending = WebAssembly.compile(program.bytes as Uint8Array<ArrayBuffer>).then(module => {
     try { onCompiledModule?.(hash, module) } catch { /* sharing is optional */ }
     return module
@@ -919,7 +919,7 @@ function compileSide(program: WasmContinuationProgram): WebAssembly.Module {
   let module = compiledSides.get(program.moduleHash)
   if (module === undefined) {
     if (!knownTransform(program.format) || digest(program.bytes) !== program.moduleHash) fail('PROGRAM_IDENTITY')
-    assertWasmCompileBudget(program.bytes)
+    assertWasmCompilable(program.bytes)
     module = new WebAssembly.Module(program.bytes as Uint8Array<ArrayBuffer>)
     compiledSides.set(program.moduleHash, module)
     if (compiledSides.size > 64) compiledSides.delete(compiledSides.keys().next().value!)
@@ -1263,7 +1263,7 @@ export async function runContinuationParts(
           let built = sidePrograms.get(side.hash)
           try { built ??= linking.build(side) } catch (error) {
             // A library the compiler refuses fails its dlopen, like one the loader refuses.
-            if (isModuleRefusal(error)) throw new DynamicLinkError(`refused (${(error as Error).message})`)
+            if (isModuleRefusal(error)) throw new DynamicLinkError(`refused (${programErrorText(error)})`)
             // The compiler failing on this device (out of memory, not loaded, a Binaryen abort, which
             // is a trap of the compiler's own Wasm) is never the guest's outcome: it stops the step.
             if (error instanceof HostFaultError || error instanceof MissingDependencyError || error instanceof PendingWasmCompileError) throw error

@@ -89,9 +89,9 @@ describe('large drive files in wasi-proc-v3 runs', () => {
     expect(await validateWasiProcV3Reads(other.cas, 'public', other.context, reads as unknown as JsonValue)).toBe(false)
   })
 
-  it('refuses a file whose entry records another size than its blob', async () => {
+  it('a file whose entry records another size than its blob is an I/O error to its reader', async () => {
     const m = await machine({ files: {}, refs: { '/ref.txt': { text: 'twelve bytes', size: 11 } } })
-    await expect(m.run('cat', '/mnt/ref.txt')).rejects.toThrow('WASI_PROC_V3_REF_FILE_SIZE_MISMATCH')
+    expect((await m.run('cat', '/mnt/ref.txt')).output).toMatchObject({ exitCode: 1, stdout: '', stderr: expect.stringContaining('I/O error') as string })
   })
 
   it('records a large stdout as a blob, keeps a small one inline, and stores it with the answer', async () => {

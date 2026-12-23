@@ -779,7 +779,7 @@ export interface AdoptedWasiProcess {
   readonly output: JsonValue
   /** The read set the run observed (what the journal commits): validate it against the context. */
   readonly observed: WasiProcV3Reads
-  /** The read set executing it reports: the observed one for an exit, none for a rejection. */
+  /** The read set executing it reports: the observed one, for every outcome. */
   readonly reads: WasiProcV3Reads
 }
 
@@ -827,6 +827,5 @@ export async function adoptWasiProcessProof(
   if (verdict.statement.outcome === 'exit' && !isInlineWasiProcV3Output(verdict.output!)) throw new Error('WASI_PROCESS_PROOF_OUTPUT_NOT_INLINE')
   const observed = verdict.reads!
   if (!isRecord(observed) || !isRecord(observed.entries) || !isRecord(observed.dirs) || !Array.isArray(observed.log) || typeof observed.pure !== 'boolean') throw new Error('WASI_PROCESS_READS_INVALID')
-  const reads: WasiProcV3Reads = verdict.statement.outcome === 'exit' ? observed : { entries: {}, dirs: {}, log: [], pure: false }
-  return { statement: verdict.statement, output: verdict.output!, observed, reads }
+  return { statement: verdict.statement, output: verdict.output!, observed, reads: observed }
 }

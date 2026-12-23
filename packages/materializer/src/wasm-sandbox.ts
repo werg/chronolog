@@ -1,4 +1,4 @@
-import { assertWasmCompileBudget } from './wasm-compile-budget.js'
+import { assertWasmCompilable } from './wasm-compile-budget.js'
 import {
   instrumentWasmModule, WasmModuleRejectedError,
   WASM_MAX_CALL_DEPTH,
@@ -314,7 +314,7 @@ export class WasmSandbox {
     }
     const bytes = readBlobDagSync(host.cas, wasmHash, host.readPartition, host.onMissingCas)
     const instrumented = instrumentWasmModule(bytes, { forbidFloats })
-    assertWasmCompileBudget(instrumented.bytes)
+    assertWasmCompilable(instrumented.bytes)
     if (compileAsyncFirst(instrumented.bytes) && !this.#compileSync.has(key)) {
       // Never compiled in the call: a `PendingWasmCompileError`, whose `compile()` the caller awaits
       // before running the call again (which finds the entry here)
@@ -340,8 +340,9 @@ export class WasmSandbox {
     let mod: WebAssembly.Module
     try {
       mod = compileWasmSync(instrumented.bytes, 'wasm-sandbox')
-    } catch (err) {
-      throw new WasmModuleRejectedError(`invalid:${err instanceof Error ? err.message : String(err)}`)
+    } catch {
+      // The reason is recorded with the refusal, so it is never the engine's words
+      throw new WasmModuleRejectedError('invalid')
     }
     const entry: CompiledWasmEntry = { module: mod, byteLength: bytes.byteLength, maxMemoryBytes: instrumented.maxMemoryBytes }
     this.#remember(key, entry)

@@ -27,7 +27,7 @@ import {
   computeBlobDagHash, decodeTreeNode, MerklePageFile, openBlobDagSync, parseCasRef,
   type CasPartition, type ContentAddressedStore,
 } from '@chronolog/records'
-import { digestStr, missingInTree, type CommittedVfsFile } from './wasi-proc-v3-vfs.js'
+import { digestStr, missingInTree, readCommittedVfsFile, type CommittedVfsFile } from './wasi-proc-v3-vfs.js'
 
 const ERRNO_SUCCESS = 0
 const ERRNO_ACCES = 2
@@ -374,10 +374,7 @@ export class ChronologFs {
     const hash = extractCasHash(ref)
     if (!hash) return null
     const part: CasPartition | 'any' = isRecord(ref) && ref.visibility === 'private' ? 'private' : this.#host.partition
-    const blob = openBlobDagSync(this.#host.cas, hash, part, missingInTree(hash))
-    const raw = new Uint8Array(blob.byteLength)
-    blob.readInto(0, raw)
-    return raw
+    return readCommittedVfsFile(openBlobDagSync(this.#host.cas, hash, part, missingInTree(hash)))
   }
 
   #openSourceReader(ref: JsonValue): CommittedVfsFile | null {
@@ -1223,10 +1220,8 @@ export class ChronologFs {
     if (st.kind !== 'file') return ERRNO_ISDIR
     let bytes: Uint8Array
     if (st.bytes !== undefined) bytes = st.bytes
-    else if (st.reader !== undefined) {
-      bytes = new Uint8Array(st.reader.byteLength)
-      st.reader.readInto(0, bytes)
-    } else return ERRNO_NOENT
+    else if (st.reader !== undefined) bytes = readCommittedVfsFile(st.reader)
+    else return ERRNO_NOENT
     const rc = this.writeFile(rawTo, bytes, st.mode)
     if (rc !== ERRNO_SUCCESS) return rc
     return this.unlink(rawFrom)

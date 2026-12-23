@@ -1,4 +1,5 @@
 import {
+  CanonicalError,
   DEFAULT_DECODE_LIMITS,
   decodeCanonicalCbor,
   encodeCanonicalCbor,
@@ -51,7 +52,16 @@ function reserveF64(m: Map<CborMapKey, CborValue>): Map<CborMapKey, CborValue> {
   return m
 }
 
-const F64_KEY = '$f64'
+export const F64_KEY = '$f64'
+
+/**
+ * Whether `encodeKernelCbor` refused plain data for its content: text with no UTF-8 form (half of a
+ * surrogate pair, a leading U+FEFF), or an object whose only key is `$f64`. Not for its shape: too
+ * deep, a type that is no data, a number that is not finite.
+ */
+export function hasNoEncoding(error: unknown): boolean {
+  return (error instanceof CanonicalError && error.code === 'INVALID_UTF8') || (error instanceof Error && error.message === 'CBOR_RESERVED_F64_KEY')
+}
 
 function fromCborValue(value: CborValue): unknown {
   if (value === null || typeof value === 'boolean' || typeof value === 'string') return value

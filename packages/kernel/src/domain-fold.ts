@@ -1,6 +1,7 @@
 import { FoldCommitment, TopicState, TopicPage, TopicPageMiss, topicDigest, registerTopicMirror } from './topic-state.js'
-import { bytesToHex, principalIdOfKeyHex } from '@chronolog/canonical'
+import { bytesToHex, CanonicalError, principalIdOfKeyHex } from '@chronolog/canonical'
 import { encodeKernelCbor } from './cbor-helper.js'
+import { mapText, recordableText, TextKeysMergedError } from './recordable-text.js'
 import { computeFactId, computeIntentId, importedFactOf, type FactLabel, type SignedFact } from './codec.js'
 import type { DurableContinuation } from './contracts.js'
 import {
@@ -354,6 +355,27 @@ export class ProgramRejectedError extends Error {
   constructor(readonly code: string, readonly detail?: string) {
     super(detail === undefined ? code : `${code}: ${detail}`)
     this.name = 'ProgramRejectedError'
+  }
+}
+
+/**
+ * What a command answers, as its topic keeps it, and its encoded size. Text the encoding does not
+ * take is mended (`recordableText`): cutting a title in the middle of an emoji is ordinary code, and
+ * a result nobody can write down would stop the domain on every device. A result that cannot be
+ * mended (two keys become one, an object whose only key is `$f64`) refuses the command.
+ */
+function recordableResult(result: unknown, topic: string): { readonly result: unknown; readonly bytes: number } {
+  const unrecordable = (error: unknown): boolean =>
+    error instanceof CanonicalError || error instanceof TextKeysMergedError || (error instanceof Error && error.message.startsWith('CBOR_'))
+  try { return { result, bytes: encodeKernelCbor(result).length } } catch (error) {
+    if (!unrecordable(error)) throw error
+  }
+  try {
+    const mended = mapText(result, recordableText)
+    return { result: mended, bytes: encodeKernelCbor(mended).length }
+  } catch (error) {
+    if (!unrecordable(error)) throw error
+    throw new ProgramRejectedError('vm:invalid_output', topic)
   }
 }
 
@@ -1237,10 +1259,12 @@ export class DomainFoldEngine {
         const kept = new Set<string>()
         const stagedResults: { readonly topic: string; readonly keep: number; readonly record: WriteResult }[] = []
         const reduceStaged = async (prog: DomainProgram, topic: string, before: unknown, command: string, input: unknown, rctx: DomainFoldContext) => {
-          const res = await prog.reduce(cloneTopicState(before), command, input, rctx)
-          const { result } = res, keep = prog.results ?? RESULTS_KEPT
-          if (result !== undefined) {
-            if (encodeKernelCbor(result).length > RESULT_MAX_BYTES) throw new ProgramRejectedError('RESULT_TOO_LARGE', topic)
+          let res = await prog.reduce(cloneTopicState(before), command, input, rctx)
+          const keep = prog.results ?? RESULTS_KEPT
+          if (res.result !== undefined) {
+            const { result, bytes } = recordableResult(res.result, topic)
+            res = { ...res, result }
+            if (bytes > RESULT_MAX_BYTES) throw new ProgramRejectedError('RESULT_TOO_LARGE', topic)
             if (keep > 0) stagedResults.push({ topic, keep, record: { factId, operationId: rctx.commandId, authorHex: rctx.authorHex, timeMs: rctx.effectiveTimeMs, result } })
           }
           this.#keeps.set(`${prog.hash}\0${command}`, res.keep === true)

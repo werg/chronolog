@@ -284,6 +284,8 @@ describe('dynamic linking', () => {
     }
     const refusal = new WasmModuleRejectedError('simd')
     expect(open(refusal)).toEqual([0, `/lib/x.so: refused (${refusal.message})`])
+    // The program reads the text, so the engine's own refusal is named, never quoted
+    expect(open(new WebAssembly.CompileError('words of some engine'))).toEqual([0, '/lib/x.so: refused (WASM_MODULE_INVALID)'])
     // A store not loaded yet, a host fault, the engine's stack or a missing compiler: the step
     // stops with the fault, which no replica records, and runs again.
     for (const fault of [
