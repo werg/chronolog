@@ -132,12 +132,12 @@ it('a character two steps write is whole in the later one, wherever the cut fall
     const step = await cat(d)
     await step()
     const first = await step(bytes.slice(0, cut)), second = await step(bytes.slice(cut))
-    // `stdout` shows one U+FFFD for what is missing; a step that begins with a byte order mark tells its text without it
+    // `stdout` shows one U+FFFD for what is missing
     const whole = decodeUtf8(bytes)
     const complete = [...whole].filter((_c, i, all) => utf8(all.slice(0, i + 1).join('')).length <= cut).join('')
     const split = utf8(complete).length < cut
     expect([cut, first.stdout, first.stdoutDelta]).toEqual([cut, complete + (split ? '\ufffd' : ''), complete])
-    expect([cut, second.stdout, second.stdoutDelta]).toEqual([cut, whole, whole.slice(complete.length).replace(split ? '' : /^\ufeff/u, '')])
+    expect([cut, second.stdout, second.stdoutDelta]).toEqual([cut, whole, whole.slice(complete.length)])
   }
 })
 
