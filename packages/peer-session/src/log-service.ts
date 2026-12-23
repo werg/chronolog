@@ -192,7 +192,7 @@ export interface LogServiceHost extends LogServiceApi {
 }
 
 const OPEN_LOG_SERVICE_HOST_OPTIONS = optionKeys<Parameters<typeof openLogServiceHost>[0]>()([
-  'identity', 'store', 'casStore', 'now', 'suspendedAccount', 'batchWindowMs', 'prefetch', 'autoAnchor', 'sharedContent', 'authorityCache',
+  'identity', 'store', 'casStore', 'now', 'suspendedAccount', 'batchWindowMs', 'prefetch', 'autoAnchor', 'sharedContent', 'sweepContent', 'authorityCache',
 ])
 
 /**
@@ -216,6 +216,8 @@ export function openLogServiceHost(options: {
   readonly autoAnchor?: boolean
   /** Public content shared by the logs of this host, read through (see `LogService`'s `sharedContent`). */
   readonly sharedContent?: SharedContentSource
+  /** Let `sweepUnretainedRoots` delete content no log retains (default false; see `LogService`'s `sweepContent`). */
+  readonly sweepContent?: boolean
   /** Optional isolate-scoped cache of immutable `(logId, authorityRoot)` authority snapshots. */
   readonly authorityCache?: LogAuthorityCache
 }): LogServiceHost {
@@ -230,6 +232,7 @@ export function openLogServiceHost(options: {
     ...(options.prefetch ? { prefetch: options.prefetch } : {}),
     ...(options.autoAnchor !== undefined ? { autoAnchor: options.autoAnchor } : {}),
     ...(options.sharedContent !== undefined ? { sharedContent: options.sharedContent } : {}),
+    ...(options.sweepContent !== undefined ? { sweepContent: options.sweepContent } : {}),
     ...(options.authorityCache !== undefined ? { authorityCache: options.authorityCache } : {}),
   })
   const call = async (method: LogServiceMethod | 'relaySignalFrame', args: readonly unknown[]): Promise<unknown> => {

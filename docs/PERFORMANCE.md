@@ -268,6 +268,8 @@ stores only its own nodes. Two pieces make that so:
   `getContent` serves its nodes to any log after the log's own, a declared root under a shared root
   counts as held (`#absentContent` does not walk it), and `putContent` accepts a shared root. The
   service never writes or sweeps it.
+- **Content no log retains stays stored** until version 0.4.0, unless the host sets `sweepContent`
+  and calls `sweepUnretainedRoots`. Set it only where one service alone writes the store.
 - **A writer asks before it sends** (`log-content-probe.ts`). `publishContent` walks the new part of
   its roots breadth first. When that part reaches `CONTENT_PROBE_MIN_NODES` (64) nodes, or a node
   the device does not hold, it asks once, `holdsContent(logId, hashes)`, about the interior nodes it

@@ -246,6 +246,11 @@ export interface LogServiceOptions {
    */
   readonly sharedContent?: SharedContentSource
   /**
+   * Let `sweepUnretainedRoots` delete content no log retains (default false: it deletes nothing).
+   * Only for a store this service alone writes: content another writer adds meanwhile could go too.
+   */
+  readonly sweepContent?: boolean
+  /**
    * Optional bounded cache of immutable `(logId, authorityRoot)` register + evaluation snapshots
    * (`createLogAuthorityCache`), shared across stateless per-request `LogService` instances in one
    * isolate so repeated requests skip scanning register rows and re-evaluating Datalog authority.
@@ -397,7 +402,7 @@ export function composeSharedContentSources(sources: readonly SharedContentSourc
   }
 }
 
-const LOG_SERVICE_OPTIONS = optionKeys<LogServiceOptions>()(['identity', 'store', 'casStore', 'now', 'suspendedAccount', 'batchWindowMs', 'prefetch', 'autoAnchor', 'sharedContent', 'authorityCache'])
+const LOG_SERVICE_OPTIONS = optionKeys<LogServiceOptions>()(['identity', 'store', 'casStore', 'now', 'suspendedAccount', 'batchWindowMs', 'prefetch', 'autoAnchor', 'sharedContent', 'sweepContent', 'authorityCache'])
 
 /**
  * The service stores and relays signed facts and serves content, checkpoints, views and notices. It
@@ -433,7 +438,9 @@ export class LogService {
   readonly identity: LogPrincipalIdentity
   readonly store: BytesStore
   readonly #casStore: BytesStore
-  readonly cas: ContentAddressedStore
+  cas: ContentAddressedStore
+  /** This call deleted content: `cas` starts anew, or it would take a node sent again as stored. */
+  #contentDeleted = false
   /** Content shared beyond one log (`LogServiceOptions.sharedContent`): read through, never written. */
   readonly #shared: {
     readonly cas: ContentAddressedStore
@@ -462,6 +469,7 @@ export class LogService {
   readonly #suspendedAccount: ((logId: string, accountId: string) => boolean) | null
   readonly #prefetch: ((logId: string) => readonly string[] | undefined) | null
   readonly #autoAnchor: boolean
+  readonly #sweepContent: boolean
   /** The next anchoring pass scheduled per log (`#scheduleAnchor`). */
   readonly #anchorTimers = new Map<string, { readonly at: number; readonly timer: ReturnType<typeof setTimeout> }>()
 
@@ -469,6 +477,7 @@ export class LogService {
     assertKnownOptions(options, LOG_SERVICE_OPTIONS, 'LogService')
     this.#now = options?.now ?? Date.now
     this.#autoAnchor = options?.autoAnchor ?? true
+    this.#sweepContent = options?.sweepContent ?? false
     this.#prefetch = options?.prefetch ?? null
     this.#batchWindowMs = Math.max(0, Math.min(10_000, Math.floor(options?.batchWindowMs ?? 0)))
     this.#suspendedAccount = options?.suspendedAccount ?? null
@@ -527,6 +536,8 @@ export class LogService {
       } finally {
         this.#pendingReadNonce = null
         this.#casTx.clear()
+        if (this.#contentDeleted) this.cas = new ContentAddressedStore({ store: this.#casStore })
+        this.#contentDeleted = false
         this.#touched.clear()
         // How long this run held the queue every other request waits behind (docs/PERFORMANCE.md)
         const held = performance.now() - started
@@ -3666,38 +3677,56 @@ export class LogService {
     return this.#run(() => this.#releaseLogRetention(logId))
   }
 
-  /** Delete every CAS node no log retains (`retainRoot`); the call's own writes count. */
+  /** Delete every CAS node no log retains (`retainRoot`), and what says a log holds it; the call's own writes count. */
   async #sweepUnretainedRoots(): Promise<{ readonly sweptNodes: number; readonly retainedNodes: number }> {
     const liveRoots = new Set<string>()
     for (const e of await this.#scan('retain/root/', this.#retainStore())) liveRoots.add(e.key.slice('retain/root/'.length).split('/')[0]!)
     const reachable = await this.cas.reachable(liveRoots)
     const toDelete: string[] = []
+    const held = new Set<string>()
     let retainedNodes = 0
     // Names only: reading the nodes' bytes to learn their keys would fetch every large one
     if (!this.#casStore.keys) return { sweptNodes: 0, retainedNodes: reachable.size }
     for (const key of await this.#casStore.keys('cas/')) {
       const hash = key.slice(key.lastIndexOf('/') + 1)
-      if (reachable.has(hash)) retainedNodes += 1
-      else toDelete.push(key)
+      if (!reachable.has(hash)) { toDelete.push(key); continue }
+      retainedNodes += 1
+      if (key.startsWith('cas/pub/')) held.add(hash)
     }
+    this.#contentDeleted = toDelete.length > 0
     if (toDelete.length) this.#invalidateTransfers()
     for (const k of toDelete) this.#del(k, this.#casStore)
+    for (const key of await this.#casStore.keys('log/')) {
+      const mark = /^log\/[^/]+\/cc?\/([0-9a-f]{64})$/u.exec(key)
+      if (mark !== null && !held.has(mark[1]!)) this.#del(key, this.#casStore)
+    }
     return { sweptNodes: toDelete.length, retainedNodes }
   }
 
+  /** Delete the content no log retains. Without `sweepContent` it deletes nothing and answers 0 for both. */
   sweepUnretainedRoots(): Promise<{ readonly sweptNodes: number; readonly retainedNodes: number }> {
+    if (!this.#sweepContent) return Promise.resolve({ sweptNodes: 0, retainedNodes: 0 })
     return this.#run(() => this.#sweepUnretainedRoots())
+  }
+
+  /** Whether the store has another log, or one being restored; of a deleted log only `meta` is left. */
+  async #holdsOtherLogs(logId: string): Promise<boolean> {
+    const names = this.store.keys ? await this.store.keys('log/') : (await this.#scan('log/')).map(e => e.key)
+    return names.some(name => !name.startsWith(LogStoreKeys.log(logId)) && !/^log\/[^/]+\/meta$/u.test(name))
   }
 
   /**
    * Delete a log (signed `delete_log` request by an admin): drop its records and only its own
    * retention, so roots a fork retains under its own id stay readable (§8.4). Its id stays taken.
+   * Its content goes too if no other log is in the store, or the host sets `sweepContent`; else it
+   * stays stored, and `contentLeft` says so.
    */
   deleteLog(request: SignedHostRequest<Record<string, never>>): Promise<{
     readonly deletedLogId: string
     readonly releasedRoots: readonly string[]
     readonly preservedSharedRoots: readonly string[]
     readonly sweptNodes: number
+    readonly contentLeft: boolean
   }> {
     return this.#run(async () => {
       const logId = request.logId
@@ -3717,8 +3746,9 @@ export class LogService {
         if (e.key.split('/')[2] === logId) this.#del(e.key)
       }
       const { releasedRoots, stillReferencedRoots } = await this.#releaseLogRetention(logId)
-      const { sweptNodes } = await this.#sweepUnretainedRoots()
-      return { deletedLogId: logId, releasedRoots, preservedSharedRoots: stillReferencedRoots, sweptNodes }
+      const sweeps = this.#casStore.keys !== undefined && (this.#sweepContent || !await this.#holdsOtherLogs(logId))
+      const sweptNodes = sweeps ? (await this.#sweepUnretainedRoots()).sweptNodes : 0
+      return { deletedLogId: logId, releasedRoots, preservedSharedRoots: stillReferencedRoots, sweptNodes, contentLeft: !sweeps }
     })
   }
 
@@ -4089,6 +4119,8 @@ export class LogService {
             if (owned.length > 0) {
               const mine = await readTransfer(this.cas, owned)
               owned.forEach((hash, i) => own.set(hash, mine[i]!))
+              const gone = owned.filter((_, i) => { const item = mine[i]!; return item.ok && item.value === null })
+              if (gone.length > 0) await this.#forgetContent(logId, gone).catch(() => undefined)
             }
           }
           return { sharedOut, own }
@@ -4161,6 +4193,24 @@ export class LogService {
       }
       return { nodes, absent }
     })()
+  }
+
+  /**
+   * The store answered that it lacks these nodes (a read that failed says nothing): the log holds
+   * them no longer, and what it held whole is looked through again when next declared, so
+   * `holdsContent` names neither and a device sends what is missing.
+   */
+  #forgetContent(logId: string, hashes: readonly string[]): Promise<void> {
+    return this.#run(async () => {
+      const gone = new Set<string>()
+      for (const hash of hashes) if ((await this.#casStore.get(`cas/pub/${hash}`)) === null) gone.add(LogStoreKeys.content(logId, hash))
+      if (gone.size === 0) return
+      this.#contentDeleted = true
+      for (const { key, value } of await this.#scan(LogStoreKeys.content(logId, ''), this.#casStore)) {
+        if (gone.has(key)) this.#del(key, this.#casStore)
+        else if (decodeRecord<number>(value) === 2) this.#put(key, 1, this.#casStore)
+      }
+    })
   }
 
   hasCasNode(hash: string): Promise<boolean> {
