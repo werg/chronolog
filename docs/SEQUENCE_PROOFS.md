@@ -5,7 +5,7 @@ Status: implementation and qualification of `chronolog-sequence/v1`. Consult the
 exact supported profiles. A passing native execution is not a cryptographic proof.
 
 Authority uses ordinary replay of the exact pinned interpretation and command/query
-programs. The former endorsement-only proof profile has been removed.
+programs.
 
 ## 1. Object being proved
 
@@ -423,8 +423,8 @@ are retained under `test/fixtures/mldsa/`; passing them is not FIPS module certi
 Authority is a composition of the production interpreter, command/query program, request ledger and
 ordinary history admission. Its input includes the complete selected public cut: an ordinary fact
 can bind the same logical request as a later endorsement. An endorsement-only fold does not establish
-that computation. The former native authority Rust profile and fixture generator have been removed,
-and `authority` is absent from the public sequence-program grammar.
+that computation.
+`authority` is absent from the public sequence-program grammar.
 
 Tests reject an `authority` program at the typed sequence verification boundary and reject an
 authority projection as an observation even when genuine current receipts back it. A profile name

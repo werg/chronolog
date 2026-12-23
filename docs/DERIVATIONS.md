@@ -202,7 +202,7 @@ External execution adapters register by profile and function: `runners[profile][
 
 The current process runner accepts `wasi-proc-v2` only. A `wasi-proc-v1` node is
 refused at encode and decode (`DRV_PROFILE_INVALID:wasi-proc-v1`), and a v1 claim or
-memo result never stands for a v2 computation. See [process profile migration](WASI_PROCESSES.md#upgrading-from-wasi-proc-v1).
+memo result never stands for a v2 computation.
 
 ## Process derivations and views
 

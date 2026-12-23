@@ -254,36 +254,6 @@ Page roots are ordinary input links, so the derivation commits them and CAS coll
 
 `wasi-proc-v2` is the versioned canonical contract. It fixes the bytecode instrumentation, NaN handling, instruction accounting, host fuel weights, stack cap, clock/RNG rules, input-image accounting and result format of this implementation. A change that affects accepted computations, observable output or usage requires a new profile version. Applications may additionally pin the exact Chronolog source version they deploy.
 
-### Upgrading from wasi-proc-v1
-
-Version 2 makes guest memory bounds, safe offsets, literal environment names and
-the complete output CAS envelope part of the checked process contract. Some v1
-operations silently truncated out-of-range guest buffers and could return a
-successful result. Reusing the v1 profile name for the corrected outcomes would
-allow the same derivation to mean different computations, so the hardened runner
-and newly granted process descriptors use `wasi-proc-v2`.
-
-For programs with valid guest ranges, ordinary environment maps and outputs
-within the documented bounds, Wasm instrumentation, instruction accounting,
-host fuel weights, clock values, random bytes and output artifacts remain
-unchanged. The RNG intentionally retains its v1 domain separator. Parameter
-encoding remains unchanged for ordinary environments. Descriptor, derivation
-and claim identities do change because they commit the new profile. The
-descriptor and result schemas remain `chronolog-wasi-process-descriptor/v1` and
-`chronolog-wasi-process-result/v1`.
-
-Update runner registries, descriptor grants and process/jet profile identifiers
-to v2, then independently execute the new derivations before using their
-results. A formerly successful invalid-pointer result must be recomputed under
-the upgraded pinned runtime; neither an old memo nor an old execution claim
-establishes its v2 result. Preserve old signed v1 facts and receipts as history.
-
-`wasi-proc-v1` is no derivation profile any more: a v1 derivation node is
-refused when it is stored or decoded (`DRV_PROFILE_INVALID:wasi-proc-v1`), no
-runner or jet can be registered for it, and the reducer table reports
-`DERIVE_RUNTIME_UNAVAILABLE:wasi-proc-v1` for an old descriptor. A v1 claim cannot satisfy a v2 computation. The separate
-`wasi-cas-v1` runner is unchanged.
-
 ### Execution bounds
 
 The adapter always uses sovereign bytecode metering and the canonical executor. It admits no caller-supplied native jet or precompiled module. Internally it keeps at most eight compiled modules and at most 16 MiB of source bytes represented by those entries. Entries are keyed by raw program hash and memory limit under this fixed profile; failed compilations are removed. A fresh WebAssembly instance executes every call. This cache saves validation/compilation work and cannot reuse a process result or skip replay.
@@ -564,9 +534,7 @@ is not one, names a file outside its directories, does not link its blob or hold
 cap is refused (`wasi:invalid_checkpoint`).
 
 The separate canonical directory manifest is limited to 1 MiB and 65,536 JSON nodes.
-A larger manifest cannot be checkpointed (`wasi:run_failed`). Older readers that used
-the event limit cannot resume manifests over 64 KiB or 8,192 nodes. The encoding of
-previously accepted manifests stays identical.
+A larger manifest cannot be checkpointed (`wasi:run_failed`).
 
 Build tools can touch existing temporary paths with `path_filestat_set_times`.
 Temporary timestamps remain fixed at zero. Missing paths and invalid flags are refused.

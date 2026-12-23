@@ -4,10 +4,8 @@
 
 Chronolog uses **ML-DSA-65 for application signatures** and **pure FIPS 203 ML-KEM-768
 for recipient key encapsulation**. AES-256-GCM protects
-encrypted payloads. This is a coordinated change to the unreleased protocol:
-keys, wire validation, persistence, reducers and downstream consumers change
-together. There is no Ed25519 acceptance path, classical-only key-wrapping
-fallback, or old-key migration.
+encrypted payloads. There is no Ed25519 acceptance path
+and no classical-only key-wrapping fallback.
 
 The immediate motivation is the [December 2, 2026 NSA announcement](https://www.nsa.gov/Press-Room/Press-Releases-Statements/Press-Release-View/Article/4662430/nsa-advises-immediate-transition-to-post-quantum-cryptography-to-protect-nation/)
 calling for accelerated post-quantum adoption after disclosures about existing
@@ -103,16 +101,14 @@ verification parity and deterministic replay from an isolated signed CAS graph.
 The mandatory-suite TLA+ model and adversarial key-box properties cover downgrade
 and scope/recipient binding. Exposure receipts bind the ML-DSA recipient identity,
 its sole ML-KEM-768 wrap key, log/group/commitment and derived mailbox verifier;
-mutation tests reject classical keys, cross-protocol signatures and the removed
-parallel wrap-key field.
+mutation tests reject classical keys and cross-protocol signatures.
 
 ### Native symbolic proof results
 
 The symbolic key-group and TreeKEM models use ideal post-quantum boxes. The
-pure-KEM confidentiality model `mlkem_secrecy.pv` replaces the obsolete hybrid
-component-compromise model. ProVerif has checked its secrecy query; this is an
+pure-KEM confidentiality model is `mlkem_secrecy.pv`. ProVerif has checked its secrecy query; this is an
 ideal-primitive result, not a computational proof of ML-KEM or implementation
-refinement. The full Tamarin/ProVerif gate must pass for the revised composition.
+refinement.
 The [model README](../specs/crypto/README.md) records scope and limits.
 
 `pnpm verify:crypto` requires all native tools and successful proof verdicts.
@@ -122,9 +118,8 @@ An explicit `--allow-missing-tools` diagnostic is not a successful gate.
 
 Tendriller must use the same ML-DSA identity and ML-KEM-768 recipient contract for
 browser enrollment, device proofs, agents, host attestations, hosted
-participants, publication and passkey-derived keyrings. Its bootstrap,
-registration and persistence formats must not silently recover an old
-Ed25519/X25519 identity or accept a classical-only recipient. The
+participants, publication and passkey-derived keyrings. It must not
+accept a classical-only recipient. The
 `tendriller-contrib` examples use the same two public fields, revised sizes and
 current reducer builtin.
 
@@ -132,8 +127,7 @@ Build the downstream authority/session archives from a clean Chronolog commit
 and record their source provenance. Update the pinned artifacts as one
 composition; old archives are not evidence that the revised source works.
 Cookbook `sources:` entries and generated reading indexes must follow that
-composition. No deployed state migration is required for these unpublished
-projects.
+composition.
 
 ## Remaining work before a deployment claim
 
@@ -227,8 +221,7 @@ FIPS validation or a guarantee about external infrastructure.
 
 ## Sequence proofs
 
-The retired device-specific proof backend, its Ed25519-era routes and its separate
-ML-DSA prototype have been removed. The unified backend verifies original
+The backend verifies original
 ML-DSA-65 operation sequences with reusable private authentication or disclosed
 external-mu authentication, then computes bounded attributes or closed-profile records
 snapshot commitments. See [sequence proofs](SEQUENCE_PROOFS.md)

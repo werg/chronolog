@@ -354,14 +354,7 @@ signed facts.
 
 ## Device-registry proofs
 
-`fdb75db2` removed the native authority proof profile (`proofs/sequence/core/src/native_authority.rs`):
-a Rust re-implementation of the v2 controller-endorsement fold (devices, grants, delegations,
-controller rotation) whose `authorized` query proved "this device key is authorized for this target
-and capability by that log" over private operations. It was removed because the authority moved
-into pinned programs with a shared request ledger, and a separate hand-mirrored fold no longer
-proved the computation receivers rely on.
-
-Recommendation: do not restore it. A page log's authority is the Datalog authority domain
+A page log's authority is the Datalog authority domain
 (`datalog-authority.ts`), which is public and small, so device authorization across pages is a
 replay observation over the authority domain (the profile above), with no proof needed. If a private
 authority ever needs a proof, prove it with the general page-fact guest over a fixed fragment

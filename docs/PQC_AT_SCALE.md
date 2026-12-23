@@ -15,7 +15,6 @@ Rules the design keeps:
 - Nothing falls back to a classical signature. Symmetric primitives (SHA-256, HMAC-SHA256,
   AES-256-GCM) are used only where their keys come from ML-KEM-768 exchanges that ML-DSA-65
   signatures authenticate; Grover's algorithm leaves them at 128-bit strength.
-- Breaking changes are allowed and superseded code is deleted, not shimmed.
 
 ## Measurements
 
@@ -478,7 +477,7 @@ Nothing here is started. What phase 2 settled for them:
 ## Design
 
 The changes, ranked by impact on the two measured problems (a 30-member mesh, and bytes per fact
-and frame). Each lists its security argument, cost model, migration and the code it touches.
+and frame). Each lists its security argument, cost model and the code it touches.
 
 ### 1. One fast ML-DSA-65 implementation (WASM) — no protocol change
 
@@ -493,14 +492,12 @@ per key, as the cached verifier does today).
   written into the module before each call). Verification is deterministic and fully specified by
   FIPS 204, but implementations can still differ on malformed inputs, so acceptance must be one
   implementation everywhere: the WASM module is the acceptance rule, its hash is pinned, and the existing differential tests (`mldsa65-differential.test.ts` against
-  OpenSSL, `mldsa65-verify.test.ts` against noble on altered and malformed inputs) run against it,
+  OpenSSL, `mldsa65-noble.test.ts` against noble on altered and malformed inputs) run against it,
   plus the Wycheproof ML-DSA vectors the crate already passes. Native `node:crypto` and WebCrypto
   are not acceptance paths (WebCrypto is async and missing in Firefox and Safari; a second
   acceptance implementation is a consensus risk for a ~1.5× gain).
 - **Cost.** Verify ~1 ms instead of 4–8 ms (warm noble), sign ~5 ms instead of 30–60 ms: every
   remaining signature gets 5–10× cheaper. Module: 110 KB, instantiated once per realm.
-- **Migration.** None on the wire. Delete `mldsa65-verify.ts` (superseded) and the noble ML-DSA
-  dependency (ML-KEM moves to the same crate family later, or stays on noble).
 - **Touches.** `packages/protocol/src/primitives.ts` (backend), new `rust/mldsa-wasm` and
   `tools/build-mldsa-wasm.mjs`, `packages/materializer` (`chronolog:crypto` and the QuickJS bridge;
   the fuel charge for `verifyMLDSA65` stays as specified), workerd packaging (static
@@ -584,7 +581,7 @@ the same rules (author may signal, rate limit, replay key). The service cannot r
 
 - **Security.** What stays post-quantum: authenticity of every link frame (HMAC with an ML-KEM
   key whose exchange two ML-DSA signatures authenticate) and confidentiality of link traffic
-  (AES-GCM). What changes: link frames are no longer *transferable* evidence. A peer can't show
+  (AES-GCM). Link frames are not *transferable* evidence. A peer can't show
   a third party a presence frame or rtc message as proof of what the author said; nothing in
   Chronolog uses them that way (they expire within 120 s and are never stored). Compromise of a
   session's KEM key exposes only that session's links; the long-term ML-DSA key never leaves the
@@ -593,8 +590,6 @@ the same rules (author may signal, rate limit, replay key). The service cannot r
   instead of 4 signatures and 4 verifications per side. Per session: 1 signature. Per frame:
   ~10–20 µs and 16–28 bytes instead of a 5,261-byte key and signature and a 1–8 ms verification.
   An rtc frame drops from 5.5 KB to the SDP (~0.8 KB, less with item 5).
-- **Migration.** Breaking: rtc wire v4, signal frame v2 (MAC'd variant), relay request change.
-  Old sessions can't link to new ones; pages reload.
 - **Touches.** `log-rtc.ts`, `log-signal-frame.ts`, `log-signals.ts` (receive, route, presence),
   `log-peer-mesh.ts`, `worker-transport.ts` (the Worker holds `k_AB`, the page holds only lane
   keys it is given), `secure-channel.ts` (reused), `log-service-runtime.ts` (`relaySignalFrame`,
@@ -630,7 +625,7 @@ topics, links) go as MAC-vector frames.
   revealed step can be replayed only as itself, and it expires with its time.
 - **Cost.** Presence at 30 members: today 174 verifications per device per minute; with the chain,
   174 hashes. Group signals: one HMAC check per receiver.
-- **Migration.** Breaking, with item 3. **Touches** `log-signals.ts`, presence, the router.
+- **Touches.** `log-signals.ts`, presence, the router.
 
 ### 5. Bytes: keys by reference, smaller SDP
 
@@ -705,9 +700,8 @@ the header and paths are persisted before they are sent and reused on every retr
   and per fact ⌈log₂ b⌉ SHA-256 of 65 bytes (2–6 µs each in JavaScript). Bytes per fact:
   32 (key id) + 32 + 2 + 32·⌈log₂ b⌉ + 3,440/b amortized header: 3.5 KB at b = 1, ~560 B at
   b = 8, ~400 B at b = 16, ~280 B at b = 64, against 5,472 B now.
-- **Migration.** Breaking: fact v2, peer fact protocol v3 (`headers`), service storage of
-  headers, reducers' signature check, sequence-proof guests (coordinate with the zk tracks).
-- **Touches.** `kernel/src/codec.ts`, `log-session-authoring.ts`, `log-peer-facts.ts`,
+- **Touches.** The fact format, service storage of headers, the reducers' signature check, the
+  sequence-proof guests, `kernel/src/codec.ts`, `log-session-authoring.ts`, `log-peer-facts.ts`,
   `log-session.ts` ingest, `log-service-runtime.ts` (`submitEntries`, pulls), `log-entries.ts`,
   `datalog-authority.ts`, `log-session-foreign.ts`, `proofs/sequence`.
 

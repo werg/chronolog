@@ -213,6 +213,5 @@ header in TypeScript, the pinned verifier and Python vectors, and attacks on it)
 drops, partitions and crashes with an independent oracle, and `SettledSequence.tla` models the lane's
 rules over authority cuts. It models neither batch times nor the application's state.
 
-The retired certificate/adoption facade and its `ProtocolSafetyJournal`/`ProtocolRetirement` models
-are no longer part of the assurance inventory. Selected TLA+ and Lean contracts remain explicit
+Selected TLA+ and Lean contracts remain explicit
 abstractions; passing their checks does not prove refinement of all TypeScript or Rust code.
