@@ -343,6 +343,19 @@ export async function createSqliteCasDriver(options: CreateSqliteCasDriverOption
       },
     }
 
+    /** What the module's statements read as the caller now (null: unknown, set it again). */
+    let contextInModule: { readonly actor: string; readonly opId: string; readonly factId: string; readonly opTimeMs: number; readonly operationId: string; readonly visibility: string; readonly readOnly: boolean } | null = null
+    /** The last author's key as a C string: a few thousand characters that seldom change between commands. */
+    let actorInModule: { readonly actor: string; readonly ptr: number } | null = null
+    const actorPointer = (actor: string): number => {
+      if (actorInModule?.actor === actor) return actorInModule.ptr
+      if (actorInModule !== null) mod._free(actorInModule.ptr)
+      actorInModule = null
+      const ptr = allocCString(mod, actor)
+      actorInModule = { actor, ptr }
+      return ptr
+    }
+
     const initRc = mod._chronolog_init()
     if (initRc !== SQLITE_OK) throw new Error(`SQLITE_CAS_INIT_FAILED:${initRc}`)
 
@@ -421,19 +434,26 @@ export async function createSqliteCasDriver(options: CreateSqliteCasDriverOption
         activeIntrospection = openOpts.introspection
         activeFuel = fuelState
 
+        const { actor, opId, readOnly } = openOpts
+        const factId = openOpts.factId ?? opId, opTimeMs = Number(openOpts.opTimeMs)
+        const operationId = openOpts.introspection?.operationId ?? '', visibility = openOpts.introspection?.visibility ?? ''
+        // Before every statement; copied into the module only when another handle's context is there
         const setContext = (): void => {
-          withCString(mod, openOpts.actor, actorPtr => {
-            withCString(mod, openOpts.opId, opIdPtr => {
-              withCString(mod, openOpts.factId ?? openOpts.opId, factIdPtr => {
-                mod._chronolog_set_context(actorPtr, opIdPtr, factIdPtr, Number(openOpts.opTimeMs))
-              })
+          const at = contextInModule
+          if (at !== null && at.opId === opId && at.factId === factId && at.opTimeMs === opTimeMs && at.actor === actor &&
+              at.operationId === operationId && at.visibility === visibility && at.readOnly === readOnly) return
+          contextInModule = null
+          withCString(mod, opId, opIdPtr => {
+            withCString(mod, factId, factIdPtr => {
+              mod._chronolog_set_context(actorPointer(actor), opIdPtr, factIdPtr, opTimeMs)
             })
           })
-          withCString(mod, openOpts.introspection?.operationId ?? '', opNamePtr => {
-            withCString(mod, openOpts.introspection?.visibility ?? '', visPtr => {
-              mod._chronolog_set_tx_meta(opNamePtr, visPtr, openOpts.readOnly ? 1 : 0)
+          withCString(mod, operationId, opNamePtr => {
+            withCString(mod, visibility, visPtr => {
+              mod._chronolog_set_tx_meta(opNamePtr, visPtr, readOnly ? 1 : 0)
             })
           })
+          contextInModule = { actor, opId, factId, opTimeMs, operationId, visibility, readOnly }
         }
         const restoreHandle = (): void => {
           activeFile = pageFile
