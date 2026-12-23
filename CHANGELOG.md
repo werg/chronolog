@@ -8,6 +8,12 @@ upgrading **On-Log** pinned standard modules / deterministic-core versions.
 
 ### Outer shell
 
+### On-log modules
+
+## [0.3.8] - 2026-12-23
+
+### Outer shell
+
 - **`@chronolog/peer-session/live-view`** has `createLiveView` alone: 5 kB (2 kB gzipped) in a page that needs nothing else of `./browser`, where a bundler kept 32 kB (13 kB gzipped) for it.
 - **Programs whose calls nest deeply can run (`compileDeepCalls`).** A build step for a finished WebAssembly module: past a counted depth its call frames lie in a second memory instead of on the engine's stack, so depth is bounded by memory and is the same on every device. Shallow calls run an unchanged copy. A program that fills that memory ends as `stack_exhausted`. See `docs/WASM_DEEP_CALLS.md`.
 - **A program can load something once and write itself out with it** (`guests/self-image`, a small Rust crate). The result is an ordinary module whose data are the program's memory after loading, so each instance goes on from there. Making it is an ordinary `wasi-cas-v1` derivation. See `docs/WASM_IMAGES.md`.

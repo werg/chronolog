@@ -1,6 +1,6 @@
 {
   "name": "@chronolog/kernel",
-  "version": "0.3.7",
+  "version": "0.3.8",
   "type": "module",
   "exports": "./src/index.ts",
   "dependencies": {
