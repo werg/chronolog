@@ -134,7 +134,7 @@ describe('log session robustness', () => {
     await second.close()
   })
 
-  it('sends a write sealed before a rotation as its stored bytes once: held, it settles; not held, it is sealed again under the new epoch; the service holds each once', async () => {
+  it('seals waiting writes again after a rotation: one the service had already, its answer lost, counts once in both copies', async () => {
     const { host, owner, member, group, genesis, session, openSession } = await teamLog()
     const store = new MemoryBytesStore()
     const first = session(member, store)
@@ -167,8 +167,9 @@ describe('log session robustness', () => {
     const page = await host.pullAfter(genesis.logId, 'team', '', {
       reader: signHostRequest({ action: 'pull', logId: genesis.logId, body: { domain: 'team' }, issuedAtMs: Date.now(), signer: member }),
     })
-    // The stored one once, under epoch 1 as it was taken; the dropped one sealed again under epoch 2
-    expect(page.entries.flatMap(e => { const open = decodeAnyEntry(e.entry!); return 'sealing' in open ? open.sealing.epoch : [] }).sort()).toEqual([1, 2])
+    // Both under epoch 2, and the stored one under epoch 1 too, as it was taken: another copy of the same entry
+    expect(new Set(page.entries.map(e => e.id)).size).toBe(2)
+    expect(page.entries.flatMap(e => { const open = decodeAnyEntry(e.entry!); return 'sealing' in open ? open.sealing.epoch : [] }).sort()).toEqual([1, 2, 2])
     expect(texts(second)).toEqual(['stored', 'dropped'])
     await second.close()
   })

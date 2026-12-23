@@ -11,6 +11,7 @@ import { ANCHOR_QUORUM_PROGRAM } from './finality-anchor-quorum.js'
 import { LogApplicationSession } from './log-application.js'
 import { connectLogApplication, LOG_OWNER_PROTOCOL, serveLogApplication } from './log-owner.js'
 import { connectLogService, createLogServiceHandler, openLogServiceHost } from './log-service.js'
+import { decodeLogValue } from './log-wire.js'
 import { LogStoreKeys, decodeRecord, encodeRecord } from './log-session-storage.js'
 import { createLog, createLogIdentity, LogService } from './log-session.js'
 
@@ -53,7 +54,7 @@ it('a service refuses every request that names another number or none, before it
     for (const init of [{ method: 'GET' }, { method: 'POST', body: 'not even a request' }]) {
       const answer = (await handler(new Request(`http://service.test/log/boot${query}`, init)))!
       expect([query, answer.status]).toEqual([query, 409])
-      expect(((await answer.json()) as { error: string }).error).toMatch(/^PROTOCOL_MISMATCH: this build speaks protocol 4/u)
+      expect((decodeLogValue(new Uint8Array(await answer.arrayBuffer())) as { error: string }).error).toMatch(/^PROTOCOL_MISMATCH: this build speaks protocol 4/u)
     }
   }
   expect(call).not.toHaveBeenCalled()
