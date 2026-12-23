@@ -140,6 +140,9 @@
       "@chronolog/peer-session/webrtc": [
         "packages/peer-session/src/webrtc.ts"
       ],
+      "@chronolog/peer-session/link-stream": [
+        "packages/peer-session/src/link-stream.ts"
+      ],
       "@chronolog/peer-session/webrtc-native": [
         "packages/peer-session/src/webrtc-native.ts"
       ],

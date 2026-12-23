@@ -85,6 +85,20 @@ A device's own presence frame goes through the relay only when it announces itse
 
 **Link key** (`log-link.ts`, named `chronolog/link/` and the protocol number). DTLS is classical and a TURN server sees its ciphertext, so every frame on every lane, and on every `app:*` stream, is also an AES-256-GCM record under a post-quantum key of the link's own. The signed offer carries a fresh ML-KEM-768 encapsulation key (1,184 B) and the signed answer the ciphertext to it (1,088 B). Both ends derive the link secret as HKDF-SHA256 of the shared secret, salted with SHA-256 of the transcript: the log, both devices' key digests, both signal sessions, both attempt nonces, both SDPs (with the DTLS fingerprints) and the two KEM messages. Each lane and direction gets its own key from it, and the secret is erased once the lanes have their keys. A record is `[1, epoch u32, seq u32] ‖ AES-GCM(plaintext)`, with 25 bytes of overhead. The nonce is the epoch and sequence, and the AAD is the header. The ordered lanes take exactly the next sequence. The live lane, and unordered streams, take any record not seen within a 1,024-record window, and ordered streams take only later ones. A sender moves to `HKDF(key, 'rekey')` and erases the old key after 2²⁴ records or 16 GiB, and a receiver follows. An `app:*` stream's records name a random 8-byte stream instance that is mixed into its key, so two streams of one label never share a key. A receiver keeps to the first instance it hears. In a Worker the page gets only the two `app` stream keys (`streamKeys` in its `authenticated` message). There is no fallback: an offer or answer without its KEM part is refused (`LINK_KEM_MISSING`), and no link opens without the key. A record that fails authentication or arrives out of order closes an ordered lane, and is dropped on the live lane.
 
+**Link over a byte stream** (`log-link-stream.ts`, `/link-stream`). Two services that reach each other directly need neither WebRTC nor the log service: `callStreamLink(stream, peer, …)` on one side and `answerStreamLink(stream, admit, …)` on the other make the same link over any byte stream, such as a TCP connection. Every message is four bytes of length and a frame. The side that was called speaks first:
+
+```
+called  ['chronolog/link-stream/4', 'greet',  SHA-256(key), session, nonce]
+caller  ['chronolog/link-stream/4', 'offer',  logId, key, session, nonce, SHA-256(called key), called session, called nonce, encapsulation key, signature]
+called  ['chronolog/link-stream/4', 'answer', SHA-256(offer), ciphertext, signature]
+```
+
+From here every frame is a record of the link, taken strictly in order. The caller sends the first, and the called side counts the link as open once that one opened. An offer names the nonce it answers, so it works only once. The answer covers the whole offer. The caller takes only the key it called, or looks up the greeting's digest among the keys it would link to when it has nothing but an address. The called side asks `admit` about a key before it checks a signature or encapsulates, and cuts a stream that has not proven itself within 10 s. How many such streams it lets wait is up to whoever accepts them. A record's first byte says what it is for: the fact protocol (0), the application's notes (1), "are you there" (2) and "yes" (3). After 20 s of silence a side asks, and after 40 s more without an answer it closes the link.
+
+Nothing is trusted to the stream: somebody in between can cut or delay it, but not read, change, reorder or repeat what it carries. They do see the log's id, both keys, and how much is sent when, so for a private log they learn who links to whom.
+
+A session's id is random and fresh at every start. A statement by one session that names another of the same key (`signTwinSession`) could only be signed by a process that was still running after the other began. So a key that gets one naming its own session is in use twice, and a process that was only restarted never gives rise to one, however late its messages come.
+
 **Signal frame** (`log-signal-frame.ts`). Canonical CBOR:
 
 ```
