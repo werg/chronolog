@@ -964,13 +964,14 @@ describe('End-to-End Log Service & Session Acceptance Suite', () => {
     expect(persistentFork.inheritedGroupKeys?.get(groupId)?.get(1)).toEqual(epoch1Key)
     expect(await host.getRootRefCount(sharedCpRoot)).toBe(1)
 
-    // Deleting the parent sweeps what only the parent retained; the child log lives on
-    await host.deleteLog(signed(alice, 'delete_log', parentGenesis.logId, {}))
+    // Deleting the parent releases what it retained and leaves the content, as the child log is in the same store
+    expect(await host.deleteLog(signed(alice, 'delete_log', parentGenesis.logId, {}))).toMatchObject({ sweptNodes: 0, contentLeft: true })
     expect(await host.getRootRefCount(parentOnlyBlob)).toBe(0)
-    expect(await host.hasCasNode(parentOnlyBlob)).toBe(false)
+    expect(await host.hasCasNode(parentOnlyBlob)).toBe(true)
     expect(await host.getRootRefCount(sharedCpRoot)).toBe(0)
     expect((await host.genesisOf(persistentFork.childLogId!)).logId).toBe(persistentFork.childLogId)
-    await host.deleteLog(signed(alice, 'delete_log', persistentFork.childLogId!, {}))
+    expect((await host.deleteLog(signed(alice, 'delete_log', persistentFork.childLogId!, {}))).contentLeft).toBe(false)
+    expect(await host.hasCasNode(parentOnlyBlob)).toBe(false)
 
     // 6b. Clean-fork disclosure-scoped SQLite-CAS reconstruction via session.fork + @chronolog/derivations!
     const sqliteDriver = await createSqliteCasDriver()

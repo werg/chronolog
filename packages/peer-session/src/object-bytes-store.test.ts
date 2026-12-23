@@ -6,14 +6,16 @@ import {
   createLogIdentity,
   createObjectLogStore,
   LogService,
+  openLogServiceHost,
   openObjectLogSnapshot,
+  signHostRequest,
   sweepObjectLogGarbage,
   transactObjectLogStore,
   type ObjectStorageBucket,
   type ObjectStoragePutOptions,
 } from './log-service.js'
 import { LogApplicationSession } from './log-application.js'
-import { MemoryBytesStore } from '@chronolog/records'
+import { computeCasHash, encodeCasNode, MemoryBytesStore } from '@chronolog/records'
 import { notaryPolicy } from './log-anchors.js'
 
 function createMemoryBucket() {
@@ -296,6 +298,91 @@ describe('object-bytes-store', () => {
     expect(await sweep.commit()).toBe(false)
     clearObjectStoreCaches()
     expect(await (await openObjectLogSnapshot(mem.bucket, prefix)).casStore.get('cas/x')).toEqual(content)
+  })
+
+  it.each(['one store', 'a store for content', 'an object store'])('a sweep leaves no word of content it deleted, in any log (%s)', async kind => {
+    const owner = createLogIdentity(), identity = createLogIdentity()
+    const bucket = createMemoryBucket().bucket
+    const store = kind === 'an object store' ? createObjectLogStore(bucket, 'p') : new MemoryBytesStore()
+    const casStore = kind === 'one store' ? store : kind === 'an object store' ? createObjectLogStore(bucket, 'p', 'casStore') : new MemoryBytesStore()
+    const open = (sweepContent = false) => { clearObjectStoreCaches(); return openLogServiceHost({ identity, store, casStore, sweepContent }) }
+    const node = (bytes: Uint8Array, links: string[] = []) => ({ hash: computeCasHash(bytes, links), encoded: encodeCasNode(bytes, links), partition: 'public' as const })
+    const leaf = node(new Uint8Array(20_000).fill(9)), parent = node(Uint8Array.of(1), [leaf.hash]), kept = node(Uint8Array.of(2))
+    const host = open(true)
+    const put = (h: typeof host, logId: string, nodes: typeof leaf[], roots: string[]) => h.putContent(signHostRequest({ action: 'put_content', logId, signer: owner, issuedAtMs: Date.now(), body: { nodes, roots } }))
+    const a = (await createLog(host, { creator: owner })).logId, b = (await createLog(host, { creator: owner })).logId
+    await put(host, a, [leaf, kept], [kept.hash])
+    await put(host, b, [leaf], [])
+    // Off unless the host switches it on
+    expect(await open().service.sweepUnretainedRoots()).toEqual({ sweptNodes: 0, retainedNodes: 0 })
+    expect((await open().getContent(a, [leaf.hash])).absent).toEqual([])
+    expect(await host.service.sweepUnretainedRoots()).toMatchObject({ sweptNodes: 1 })
+    for (const service of [host, open()]) for (const logId of [a, b]) {
+      expect(await service.service.holdsContent(logId, [leaf.hash, kept.hash])).toEqual({ held: logId === a ? [kept.hash] : [] })
+      expect((await service.getContent(logId, [leaf.hash])).absent).toEqual([leaf.hash])
+      await expect(put(service, logId, [parent], [parent.hash])).rejects.toThrow(`CONTENT_UNAVAILABLE:${leaf.hash}`)
+    }
+    // Sent again to the service that swept it, it is stored again
+    await put(host, a, [leaf, parent], [parent.hash])
+    const read = await open().getContent(a, [parent.hash, leaf.hash, kept.hash])
+    expect(read.absent).toEqual([])
+    expect(read.nodes.find(n => n.hash === leaf.hash)!.encoded).toEqual(leaf.encoded)
+  })
+
+  it.each([false, true])('deleting a log takes nothing from another in the same store, and says what it left (object store: %s)', async objects => {
+    clearObjectStoreCaches()
+    const owner = createLogIdentity(), identity = createLogIdentity(), bucket = createMemoryBucket().bucket
+    const memory = new MemoryBytesStore()
+    const open = () => openLogServiceHost({ identity, ...(objects ? { store: createObjectLogStore(bucket, 'p'), casStore: createObjectLogStore(bucket, 'p', 'casStore') } : { store: memory }) })
+    const host = open(), other = objects ? open() : host
+    const a = (await createLog(host, { creator: owner })).logId, b = (await createLog(host, { creator: owner })).logId
+    const node = (bytes: Uint8Array, links: string[] = []) => ({ hash: computeCasHash(bytes, links), encoded: encodeCasNode(bytes, links), partition: 'public' as const })
+    const request = { signer: owner, issuedAtMs: Date.now() }
+    const put = (logId: string, nodes: ReturnType<typeof node>[], roots: string[]) =>
+      other.putContent(signHostRequest({ ...request, action: 'put_content', logId, body: { nodes, roots } }))
+    const drop = (logId: string) => host.deleteLog(signHostRequest({ ...request, action: 'delete_log', logId, body: {} }))
+    const leaves = Array.from({ length: 6 }, (_, i) => node(new Uint8Array(i % 2 ? 20_000 : 20).fill(i)))
+    const parent = node(Uint8Array.of(1), leaves.map(l => l.hash).sort())
+    await put(a, leaves.slice(0, 2), [leaves[0]!.hash])
+    // Uploaded to `b` in batches: no root names the first ones yet
+    await put(b, leaves.slice(0, 3), [])
+    const [deleted] = await Promise.all([drop(a), ...leaves.slice(3).map(leaf => put(b, [leaf], []))])
+    expect(deleted).toMatchObject({ deletedLogId: a, sweptNodes: 0, contentLeft: true })
+    await put(b, [parent], [parent.hash])
+    clearObjectStoreCaches()
+    const read = await open().getContent(b, [parent.hash, ...leaves.map(l => l.hash)])
+    expect(read.absent).toEqual([])
+    for (const n of [parent, ...leaves]) expect(read.nodes.find(got => got.hash === n.hash)!.encoded).toEqual(n.encoded)
+    // The last log of the store takes its content with it
+    expect(await drop(b)).toMatchObject({ sweptNodes: 7, contentLeft: false })
+    expect(await open().service.hasCasNode(leaves[1]!.hash)).toBe(false)
+  })
+
+  it('a service that finds content missing says so from then on, and holds it again once it is sent', async () => {
+    const owner = createLogIdentity(), identity = createLogIdentity(), store = new MemoryBytesStore(), casStore = new MemoryBytesStore()
+    const open = () => openLogServiceHost({ identity, store, casStore })
+    const node = (bytes: Uint8Array, links: string[] = []) => ({ hash: computeCasHash(bytes, links), encoded: encodeCasNode(bytes, links), partition: 'public' as const })
+    const leaf = node(Uint8Array.of(9)), parent = node(Uint8Array.of(1), [leaf.hash])
+    const { logId } = await createLog(open(), { creator: owner })
+    const put = (nodes: typeof leaf[]) => open().putContent(signHostRequest({ action: 'put_content', logId, signer: owner, issuedAtMs: Date.now(), body: { nodes, roots: [parent.hash] } }))
+    const held = async () => (await open().service.holdsContent(logId, [leaf.hash, parent.hash])).held
+    await put([leaf, parent])
+    expect(await held()).toEqual([leaf.hash, parent.hash])
+
+    // A store that fails says nothing about what it holds
+    const get = casStore.get.bind(casStore)
+    casStore.get = async key => { if (key === `cas/pub/${leaf.hash}`) throw new Error('unavailable'); return get(key) }
+    await expect(open().getContent(logId, [leaf.hash])).rejects.toThrow('unavailable')
+    expect(await held()).toEqual([leaf.hash, parent.hash])
+    casStore.get = get
+
+    await casStore.delete(`cas/pub/${leaf.hash}`)
+    expect((await open().getContent(logId, [leaf.hash])).absent).toEqual([leaf.hash])
+    expect(await held()).toEqual([])
+    await expect(put([])).rejects.toThrow(`CONTENT_UNAVAILABLE:${leaf.hash}`)
+    await put([leaf])
+    expect(await held()).toEqual([leaf.hash, parent.hash])
+    expect((await open().getContent(logId, [parent.hash, leaf.hash])).absent).toEqual([])
   })
 
   it('enforces maxBytes storage limits and sweeps retired packs past readerGraceMs', async () => {
