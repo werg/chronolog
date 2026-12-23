@@ -4,6 +4,7 @@ import { describe, expect, it, vi } from 'vitest'
 import { bytesToHex, perfCounters, resetPerfCounters, sha256Sync, utf8 } from '@chronolog/canonical'
 import { generateEpochKey } from './log-session-identity.js'
 import { computeFactId, DomainFoldEngine, signFact, type DomainProgram } from '@chronolog/kernel'
+import { requestIdOf } from './log-session-derivations.js'
 import { QuickJsSandbox } from '@chronolog/materializer'
 import { ContentAddressedStore, MemoryBytesStore, parseCasRef, putBlobDag, readBlobDag } from '@chronolog/records'
 import { anchorStatementHash, committeePolicy, notaryPolicy, signAnchorStatement, type SettlementPolicy } from './log-anchors.js'
@@ -261,7 +262,7 @@ describe('finality with no service', () => {
     const again = w.revisedWrite(away)!
     expect(again).toBeDefined()
     expect(w.requeuePending(away)).toBe(false)
-    expect(w.knownFact('notes', again)?.commandId).toBe(w.knownFact('notes', away)?.commandId ?? away)
+    expect(w.knownFact('notes', again)?.commandId).toBe(requestIdOf(w.knownFact('notes', away)!))
     expect(await w.requeueQuotaWrites()).toBe(0)
     await gossip(a, w)
     await settle(clock, 10, a, w)

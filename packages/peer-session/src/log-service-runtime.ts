@@ -94,6 +94,11 @@ interface AnchorDuty {
    * (`markWrites`): every other domain this service signs is sealed past each (`#sealDomains`).
    */
   readonly marks?: readonly number[]
+  /**
+   * How far a statement reaches that listed an entry after its window: it decides the writes around
+   * it, which the entry's author may wait for, once the authority domain is sealed as far. Only that one, once.
+   */
+  readonly lateMs?: number
 }
 /** A domain of a log this service signs for: how long a fact of it waits, and the policy this service signs it by (null: others do). */
 interface AnchoredDomain { readonly domain: string; readonly windowMs: number; readonly signs: ResolvedSettlement | null }
@@ -2929,13 +2934,13 @@ export class LogService {
       const duty = (await this.#get<AnchorDuty>(EntryKeys.duty(logId, d.domain))) ?? NO_DUTY
       held.push({ ...d, duty, marks: duty.marks ?? [] })
     }
-    let nextAt: number | null = null
+    let nextAt: number | null = null, authority: { readonly lastAtMs: number | null; readonly slackMs: number } | null = null
     const signedBy: { readonly lastAtMs: number | null; readonly slackMs: number }[] = [], next = new Map<string, AnchorDuty>()
     for (const { domain, signs, duty } of held) {
       if (signs === null) continue
       const { slackMs, intervalMs } = signs
       let { lastAtMs } = duty, sealThrough = Number.NEGATIVE_INFINITY, sealAt = Infinity
-      for (const other of held) for (const t of other.marks) {
+      for (const other of held) for (const t of domain === AUTHORITY_DOMAIN && other.duty.lateMs !== undefined ? [...other.marks, other.duty.lateMs] : other.marks) {
         const at = t + Math.max(slackMs, other.windowMs)
         if (at <= now) sealThrough = Math.max(sealThrough, t + slackMs)
         else sealAt = Math.min(sealAt, at)
@@ -2955,12 +2960,16 @@ export class LogService {
       }
       if (Number.isFinite(sealAt)) nextAt = Math.min(nextAt ?? Infinity, lastAtMs === null ? sealAt : Math.max(sealAt, lastAtMs + intervalMs))
       signedBy.push({ lastAtMs, slackMs })
+      if (domain === AUTHORITY_DOMAIN) authority = { lastAtMs, slackMs }
     }
     for (const { domain, duty, marks } of held) {
       // A mark every window has passed goes once every domain this service signs is sealed past it
       const open = marks.filter(t => t + longestMs > now || signedBy.some(d => d.lastAtMs === null || d.lastAtMs < t + d.slackMs))
-      const kept = next.get(domain) ?? duty
-      if (kept !== duty || open.length !== marks.length) this.#put(EntryKeys.duty(logId, domain), { ...kept, marks: open } satisfies AnchorDuty)
+      const { lateMs, ...kept } = next.get(domain) ?? duty
+      const late = lateMs !== undefined && authority !== null && (authority.lastAtMs === null || authority.lastAtMs < lateMs + authority.slackMs)
+      if (next.has(domain) || open.length !== marks.length || late !== (lateMs !== undefined)) {
+        this.#put(EntryKeys.duty(logId, domain), { ...kept, marks: open, ...(late ? { lateMs } : {}) } satisfies AnchorDuty)
+      }
     }
     return nextAt
   }
@@ -3020,8 +3029,10 @@ export class LogService {
       seq += 1
     }
     const marks = markWrites(duty.marks ?? [], covers.map(c => c[1] ?? atMs), longestMs, now)
+    const reach = atMs - policy.slackMs
+    const lateMs = domain !== AUTHORITY_DOMAIN && covers.some(c => c[1] !== null && c[1] < reach) ? reach : duty.lateMs
     if (closeAtMs !== null && closeAtMs <= atMs) closeAtMs = null
-    this.#put(dutyKey, { seq, prev, lastAtMs: atMs, cursor, deferred, closeAtMs, marks } satisfies AnchorDuty)
+    this.#put(dutyKey, { seq, prev, lastAtMs: atMs, cursor, deferred, closeAtMs, marks, ...(lateMs !== undefined ? { lateMs } : {}) } satisfies AnchorDuty)
     return nextDue(atMs + policy.intervalMs, pendingNew, closeAtMs, deferred)
   }
 
