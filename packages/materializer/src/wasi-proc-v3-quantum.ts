@@ -592,6 +592,7 @@ export async function warmWasiContinuationProgramFromStream(
       if (response === null) return null
       const contentType = response.headers.get('content-type') ?? ''
       let fullBytes: Uint8Array
+      let admitted: boolean
       if (response.body !== null && contentType.includes('application/wasm')) {
         const [compileStream, hashStream] = response.body.tee()
         const compileRes = new Response(compileStream, { headers: { 'content-type': 'application/wasm' } })
@@ -605,9 +606,10 @@ export async function warmWasiContinuationProgramFromStream(
         if (actualHash !== expectedModuleHash) {
           throw new Error(`CAS_HASH_MISMATCH:${expectedModuleHash}`)
         }
+        admitted = isContinuationAdmitted(fullBytes)
         if (compileResult.status === 'fulfilled') {
           compiledModule = compileResult.value
-        } else {
+        } else if (admitted) {
           compiledModule = await compileWasm(fullBytes, 'wasi-continuation-stream-fallback')
         }
       } else {
@@ -616,11 +618,12 @@ export async function warmWasiContinuationProgramFromStream(
         if (actualHash !== expectedModuleHash) {
           throw new Error(`CAS_HASH_MISMATCH:${expectedModuleHash}`)
         }
-        compiledModule = await compileWasm(fullBytes, 'wasi-continuation-stream-buffer')
+        admitted = isContinuationAdmitted(fullBytes)
+        if (admitted) compiledModule = await compileWasm(fullBytes, 'wasi-continuation-stream-buffer')
       }
       rememberStreamedBlob(moduleCasHash, fullBytes)
       // A module that is not admitted never counts as compiled: the step that runs it refuses it
-      if (isContinuationAdmitted(fullBytes)) installCompiledWasmContinuation(expectedModuleHash, compiledModule)
+      if (admitted && compiledModule !== null) installCompiledWasmContinuation(expectedModuleHash, compiledModule)
       return fullBytes
     })()
     const cleanup = (): void => {

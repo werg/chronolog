@@ -4,12 +4,12 @@
  * The offline compiler in tools/prototypes creates the trusted program description below.
  */
 import { assertWasmCompilable } from './wasm-compile-budget.js'
-import { assertCallsOffered, declaredCalls, offersModule } from './wasm-call-types.js'
+import { assertCallsOffered, type DeclaredCalls, declaredCalls, offersModule } from './wasm-call-types.js'
 import { WasmModuleRejectedError } from './wasm-instrumentation.js'
 import { segmentsFit } from './wasm-segments.js'
 import {
-  assertCanonicalCbor, bytesToHex, canonicalCborSize, DEFAULT_DECODE_LIMITS, encodeCanonicalCbor, perfCount,
-  equalBytes, sha256Sync, type CborValue,
+  assertCanonicalCbor, bytesToHex, CanonicalError, canonicalCborSize, DEFAULT_DECODE_LIMITS, encodeCanonicalCbor,
+  equalBytes, perfCount, sha256Sync, type CborValue,
 } from '@chronolog/canonical'
 import { HostFaultError, MissingDependencyError, PendingWasmCompileError, programErrorText } from './sandbox-errors.js'
 import { HOST_CALL_FUEL, hostBytesFuel, WASM_DEPTH_GLOBAL_EXPORT, WASM_FUEL_GLOBAL_EXPORT, WASM_MAX_CALL_DEPTH } from './wasm-sandbox.js'
@@ -884,7 +884,11 @@ function compileUnguarded(program: WasmContinuationProgram): Promise<WebAssembly
  */
 function assertContinuationAdmitted(bytes: Uint8Array): void {
   assertWasmCompilable(bytes)
-  const calls = declaredCalls(bytes, '_start')
+  let calls: DeclaredCalls
+  try { calls = declaredCalls(bytes, '_start') } catch (error) {
+    if (error instanceof CanonicalError) throw new WasmModuleRejectedError('name_not_utf8')
+    throw error
+  }
   // What another module name offers is the caller's (`extraImports`): see `assertImportsGiven`.
   assertCallsOffered({ imports: calls.imports.filter(call => offersModule(call.module)) }, 'resident', isDynamicMain(bytes))
   if (!segmentsFit(bytes)) fail('GUEST_TRAP')

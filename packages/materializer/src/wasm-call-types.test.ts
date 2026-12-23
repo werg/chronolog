@@ -2,11 +2,12 @@
 // (wasm-call-types.ts). These tests hold the table against the hosts themselves.
 import binaryen from 'binaryen'
 import { afterEach, expect, it, vi } from 'vitest'
+import { createHash } from 'node:crypto'
 import { casRef, ContentAddressedStore, MemoryBytesStore, putBlobDag } from '@chronolog/records'
 import { offeredCalls, type CallHost } from './wasm-call-types.js'
 import { compileWasmContinuation } from './wasm-continuation-compiler.js'
 import { isContinuationAdmitted } from './wasm-continuation-prototype.js'
-import { putWasmContinuationProgram } from './wasi-proc-v3-quantum.js'
+import { putWasmContinuationProgram, warmWasiContinuationProgramFromStream } from './wasi-proc-v3-quantum.js'
 import { executeWasiProcV3, WASI_PROC_V3_DESCRIPTOR_FORMAT, WASI_PROC_V3_PROFILE } from './wasi-proc-v3.js'
 
 afterEach(() => { vi.restoreAllMocks() })
@@ -67,4 +68,23 @@ it('admits a resident program by its bytes, whoever made it', async () => {
   expect(isContinuationAdmitted(await made(`(module (import "wasi_snapshot_preview1" "nothing" (func)) ${start})`))).toBe(false)
   expect(isContinuationAdmitted(await made(`(module (import "wasi_snapshot_preview1" "fd_close" (func (param i64) (result i32))) ${start})`))).toBe(false)
   expect(isContinuationAdmitted(await made(`(module ${start} (data (i32.const 65535) "past"))`))).toBe(false)
+})
+
+it('refuses a resident program with a name that is no UTF-8, cold and warmed ahead', async () => {
+  const program = await compileWasmContinuation(wasm(`(module (import "wasi_snapshot_preview1" "name?" (func))
+    (memory (export "memory") 1 1) (func (export "_start")))`), { ...limits, allowWasi: true })
+  const bytes = program.bytes.slice(), at = Buffer.from(bytes).indexOf('name?')
+  bytes[at + 4] = 0xff
+  const named = { ...program, bytes, moduleHash: createHash('sha256').update(bytes).digest('hex') }
+  expect(isContinuationAdmitted(bytes)).toBe(false)
+  for (const warmed of [undefined, 'application/wasm', 'application/octet-stream']) {
+    const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
+    const ref = await putWasmContinuationProgram(cas, named, 'public')
+    if (warmed !== undefined) expect(await warmWasiContinuationProgramFromStream(cas, ref, async () => new Response(bytes, { headers: { 'content-type': warmed } }))).toBe(null)
+    const { output } = await executeWasiProcV3({
+      cas, partition: 'public', context: {}, inputs: { quantum: { entry: '_start' } },
+      descriptor: { format: WASI_PROC_V3_DESCRIPTOR_FORMAT, profile: WASI_PROC_V3_PROFILE, program: ref, maxMemoryBytes: limits.maxMemoryBytes, maxFuel: 1_000_000 },
+    })
+    expect([warmed, output]).toEqual([warmed, { rejected: 'wasi:module_rejected' }])
+  }
 })

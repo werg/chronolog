@@ -2591,11 +2591,11 @@ function runSingleWasmInstance(
     wasi_ext: refusingCalls(answering({ ...ext.imports, ...posixStat }), refused),
     ...(mod.dynamic ? { env: dl.env } : {}),
   }
+  if (!mod.segmentsFit) throw new WasiGuestTrap()
   // Hash the actual metered module, including the memory cap. Only give the
   // local engine a copy so it cannot modify the canonical audit's input. A dynamic main, whether
   // the run's own program or a child, always runs here: the linker needs the instance's own table
   // and memory, which an engine's instance does not expose, and the run is the same either way.
-  if (!mod.segmentsFit) throw new WasiGuestTrap()
   const linked = mod.dynamic ? completeWasiImports(v3Module(mod), imports) : imports
   const inst = shared.instantiate === undefined || mod.dynamic
     ? instantiateChecked(v3Module(mod), linked)
