@@ -148,6 +148,8 @@ export interface LoadedSessionState {
   readonly foldSnapshots: ReadonlyMap<string, LogFoldSnapshot>
   readonly serviceCursors: ReadonlyMap<string, ServiceCursor>
   readonly genesis: DomainLogGenesis
+  /** `putWaiting`. */
+  readonly waiting: readonly KeptEntry[]
   readonly outbox: readonly StoredOutboxItem[]
   readonly quotaRefusals: readonly StoredQuotaRefusal[]
   readonly disproofs: readonly StoredDisproof[]
@@ -258,6 +260,10 @@ export class LogSessionStore {
   /** A copy as it was given, under the id and the time that its readers know the entry by: a hidden author's are inside. */
   putEntry(row: KeptEntry, { id, head }: LogEntry): void { this.#putAt(this.#at(row.domain, head.at!, `e/${id}/${row.copy}`), row) }
   deleteEntry({ domain, copy }: StoredLogEntry, { id, head }: LogEntry): void { this.#delAt(this.#at(domain, head.at!, `e/${id}/${copy}`)) }
+
+  /** A copy that this device can't check or read yet, apart from the log: nobody knows the place of a hidden author's. */
+  putWaiting(row: KeptEntry): void { this.#put(`w/${seg(row.domain)}/${row.copy}`, row) }
+  deleteWaiting({ domain, copy }: Pick<StoredLogEntry, 'domain' | 'copy'>): void { this.#del(`w/${seg(domain)}/${copy}`) }
 
   /** Where the statement a chain starts at stands. */
   #headAt(domain: string, { atMs, signer, seq }: Pick<AnchorChainHead, 'atMs' | 'signer' | 'seq'>): string {
@@ -612,6 +618,7 @@ export class LogSessionStore {
     const peerCheckpoints = new Map<string, LogCheckpoint>()
     const serviceCursors = new Map<string, ServiceCursor>()
     const outbox: StoredOutboxItem[] = []
+    const waiting: KeptEntry[] = []
     const quotaRefusals: StoredQuotaRefusal[] = []
     const disproofs: StoredDisproof[] = []
     const groupKeys: LoadedSessionState['groupKeys'][number][] = []
@@ -637,6 +644,7 @@ export class LogSessionStore {
         case 'pc': pastCheckpoints.push({ domain: decodeURIComponent(parts[1]!), throughMs: Number(parts[2]), base: readCheckpointBaseRecord(value) }); break
         case 'fs': foldSnapshots.set(decodeURIComponent(parts[1]!), value as LogFoldSnapshot); break
         case 'sc': serviceCursors.set(decodeURIComponent(parts[1]!), value as ServiceCursor); break
+        case 'w': waiting.push(value as KeptEntry); break
         case 'o': outbox.push(value as StoredOutboxItem); break
         case 'q': quotaRefusals.push(value as StoredQuotaRefusal); break
         case 'dc':
@@ -669,7 +677,7 @@ export class LogSessionStore {
       return base == null ? undefined : loadAfter(base)
     })
     const domains = new Map(await Promise.all(names.map(async domain => [domain, await this.domainRows(domain, from(domain))] as const)))
-    return { domains, keys, voidEntries, checkpointBases, ownBases, pastCheckpoints, peerCheckpoints, foldSnapshots, serviceCursors, genesis, outbox, quotaRefusals, disproofs, groupKeys, seatSecrets, builds }
+    return { domains, keys, voidEntries, checkpointBases, ownBases, pastCheckpoints, peerCheckpoints, foldSnapshots, serviceCursors, genesis, waiting, outbox, quotaRefusals, disproofs, groupKeys, seatSecrets, builds }
   }
 }
 

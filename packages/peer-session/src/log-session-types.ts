@@ -236,17 +236,18 @@ export interface GivenEntry {
   readonly keys: readonly WholeKey[]
 }
 
-/** Facts a session learned (`LogSession.onPeerFacts`): inner fact ids of one domain, and where they came from. */
+/** Facts a session learned (`LogSession.onPeerFacts`): the copies of one domain's entries, and where they came from. */
 export interface PeerFactEvent {
   readonly domain: string
-  readonly factIds: readonly string[]
+  /** The copies of the entries it took. */
+  readonly copies: readonly string[]
   /** `author`: this device's new writes; `service`: pulled or acknowledged; `peer`: from a link; `store`: reopened. */
   readonly source: 'author' | 'service' | 'peer' | 'store'
   /** For `peer`: the link they came by, when the caller named one; the fabric does not send them back over it. */
   readonly from?: object
 }
 
-/** What a session took of a peer's facts: inner ids it holds now (`accepted`), those new to it (`added`), and those it refused as invalid. */
+/** What a session took of a peer's entries: the copies it holds now (`accepted`), those new to it (`added`), and how many it refused. */
 export interface PeerIngestResult {
   readonly accepted: readonly string[]
   readonly added: readonly string[]
@@ -948,10 +949,10 @@ export interface SettledCommand {
    * place here); `authorHex` and `parts` are the command's.
    */
   readonly imported?: ImportedCommand
+  /** Its commands, in their order. */
   readonly parts: readonly {
-    readonly kind: string
     readonly topic: string
-    readonly command?: string
+    readonly command: string
     readonly input?: unknown
     /** Its outcome in the settled fold; absent until the fold reached it. */
     readonly outcome?: 'accepted' | 'rejected' | 'fuel_exhausted'
@@ -1005,6 +1006,8 @@ export interface PullAfterResponse {
   readonly entries: readonly StoredLogEntry[]
   /** Anchor statements the service holds for the domain past the statement cursor (`anchorsAfter`). */
   readonly anchors: readonly AnchorStatement[]
+  /** The whole keys of who signed the entries and votes here, each once. */
+  readonly keys: readonly WholeKey[]
   readonly more: boolean
   /** Pass back to continue after this page. */
   readonly next: string

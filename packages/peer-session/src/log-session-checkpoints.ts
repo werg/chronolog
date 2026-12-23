@@ -122,7 +122,7 @@ export async function exportCheckpoint(session: LogSessionCheckpointsAccess, dom
     const at = view.atTime(throughMs)
     if (at.registers.approvalScope === 'every' || view.latest().registers.approvalScope === 'every') return null
     let entryCount = session.finality(AUTHORITY_DOMAIN).finalCount
-    for (const [id, entry] of view.facts()) if (entry.head.at! > throughMs && decided.decisions.get(id) === 'accepted') entryCount--
+    for (const [id, entry] of view.entries()) if (entry.head.at! > throughMs && decided.decisions.get(id) === 'accepted') entryCount--
     const previous = session.checkpointBases.get(AUTHORITY_DOMAIN)
     if (previous !== undefined && previous.throughMs >= throughMs && entryCount <= previous.authority!.entryCount) return null
     const anchorHeads = session.anchorHeads(AUTHORITY_DOMAIN, throughMs)

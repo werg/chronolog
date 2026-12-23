@@ -58,7 +58,6 @@ export interface LogSessionPersistenceAccess {
   readonly keys: LogKeys
   readonly domainSpecs: Map<string, DomainRecord>
   readonly entries: EntryLogs
-  ingestClaims(domain: string, entry: LogEntry): void
   readonly pendingOutbox: PendingOutboxItem[]
   /** Claims this device disproved (`StoredDisproof.disproof`), never taken again. */
   readonly disproved: Set<string>
@@ -93,11 +92,20 @@ function holdStored(session: LogSessionPersistenceAccess, domain: string, rows: 
   for (const row of rows) {
     if (session.entries.row(domain, row.copy) !== undefined) continue
     const entry = storedEntry(row)
-    if (entry === null || !session.entries.hold(domain, row, entry)) continue
-    session.ingestClaims(domain, entry)
-    added++
+    if (entry !== null && session.entries.hold(domain, row, entry)) added++
   }
   return added
+}
+
+/** Take up what a session over this store couldn't check or read yet. */
+async function takeWaiting(session: LogSessionPersistenceAccess, waiting: readonly KeptEntry[]): Promise<void> {
+  const byDomain = new Map<string, KeptEntry[]>()
+  for (const row of waiting) if (row.domain === AUTHORITY_DOMAIN || session.domainSpecs.has(row.domain)) byDomain.set(row.domain, [...byDomain.get(row.domain) ?? [], row])
+  for (const [domain, rows] of byDomain) {
+    session.entries.restoreUnread(domain, rows.filter(row => row.unchecked !== true))
+    await session.entries.take(domain, rows.filter(row => row.unchecked === true), 'store')
+  }
+  if (byDomain.size > 0) await session.entries.lookAgain()
 }
 
 export async function restore(session: LogSessionPersistenceAccess): Promise<void> {
@@ -173,6 +181,7 @@ export async function restore(session: LogSessionPersistenceAccess): Promise<voi
     if (session.domainSpecs.has(domain) && readableFoldSnapshot(snapshot, session.logId, domain)) session.foldSnapshots.set(domain, snapshot)
     else session.store?.dropFoldSnapshot(domain)
   }
+  await takeWaiting(session, loaded.waiting)
   for (const { domain, factId, seq, row } of loaded.outbox) {
     const entry = storedEntry(row)
     if (entry !== null) session.pendingOutbox.push({ domain, factId, seq, row, entry })
@@ -233,6 +242,7 @@ export async function syncFromStore(session: LogSessionPersistenceAccess): Promi
       session.disproved.add(d.disproof)
       disproved.add(d.domain)
     }
+    await takeWaiting(session, loaded.waiting)
     session.noteUnsent(loaded.outbox)
     const moved = new Set<string>()
     for (const q of loaded.quotaRefusals) if (q.movedTo !== undefined && session.takeMoved(q, loaded)) moved.add(q.domain)
