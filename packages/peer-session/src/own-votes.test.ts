@@ -26,13 +26,6 @@ class Log {
     this.votes.set(bytesToHex(own), { atMs: head.at!, after: after === null ? null : bytesToHex(after), parts })
   }
   heldFrom(atMs: number): OwnVote[] { return [...this.votes].map(([id, v]) => ({ id, atMs: v.atMs })).filter(v => v.atMs >= atMs) }
-  tip(): OwnVote | null {
-    for (let at: string | null = null, last: OwnVote | null = null; ;) {
-      const next = [...this.votes].find(([, v]) => v.after === at)
-      if (next === undefined) return last
-      last = { id: at = next[0], atMs: next[1].atMs }
-    }
-  }
   forked(): boolean { return new Set([...this.votes.values()].map(v => v.after)).size < this.votes.size }
   /** The chain from its start, each vote dated later than the one before. */
   chain(): Vote[] {
@@ -48,7 +41,7 @@ class Log {
   }
 }
 
-async function journal(store: MemoryBytesStore, start: { create?: true | 'lost'; fromLog?: true } = {}): Promise<ProtocolStepJournal> {
+async function journal(store: MemoryBytesStore, start: { create?: true } = {}): Promise<ProtocolStepJournal> {
   return ProtocolStepJournal.open({ store, logId: LOG, signer: key.publicKeyHex, owner: 'test', ...start })
 }
 async function copied(from: MemoryBytesStore): Promise<MemoryBytesStore> {
@@ -57,8 +50,8 @@ async function copied(from: MemoryBytesStore): Promise<MemoryBytesStore> {
   return to
 }
 const hostOf = (log: Log, more: Partial<OwnVotesHost> = {}): OwnVotesHost =>
-  ({ heldFrom: at => log.heldFrom(at), tip: () => log.tip(), forked: () => log.forked(), under: () => NO_STEP, give: ({ entry }) => { log.take(entry); return Promise.resolve() }, ...more })
-async function start(log: Log, store: MemoryBytesStore, { host = {}, ...more }: { create?: true; fromLog?: true; host?: Partial<OwnVotesHost>; clock?: Parameters<typeof OwnVotes.open>[0]['clock'] } = {}): Promise<OwnVotes> {
+  ({ heldFrom: at => log.heldFrom(at), forked: () => log.forked(), under: () => NO_STEP, give: ({ entry }) => { log.take(entry); return Promise.resolve() }, ...more })
+async function start(log: Log, store: MemoryBytesStore, { host = {}, ...more }: { create?: true; host?: Partial<OwnVotesHost>; clock?: Parameters<typeof OwnVotes.open>[0]['clock'] } = {}): Promise<OwnVotes> {
   const { clock, ...first } = more
   return OwnVotes.open({ logId: LOG, domain: 'notes', key, journal: await journal(store, first), host: hostOf(log, host), clock: clock ?? { now: Date.now, after: (ms, run) => { const timer = setTimeout(run, ms); return () => clearTimeout(timer) } } })
 }
@@ -169,34 +162,14 @@ describe('the votes of one key', () => {
     await expect(votes.vote(() => lists(5))).rejects.toThrow('CONSENSUS_SIGNED_ELSEWHERE')
   })
 
-  it('goes on from the log when it is told that nothing else was signed, and only until it has signed itself', async () => {
-    const log = new Log(), votes = await start(log, new MemoryBytesStore(), { create: true })
-    await votes.vote(() => lists(1))
-    await votes.close()
-    const taken = await start(log, new MemoryBytesStore(), { create: true, fromLog: true })
-    await taken.vote(() => lists(2))
-    expect(log.chain()).toHaveLength(2)
-    // The first one runs after all, and hears nothing. Its next vote ends both
-    const other = new Log()
-    for (const entry of log.given.slice(0, 1)) other.take(entry)
-    const beside = await start(other, new MemoryBytesStore(), { create: true, fromLog: true })
-    await new Promise(r => setTimeout(r, 2))
-    await beside.vote(() => lists(3))
-    log.take(other.given.at(-1)!)
-    await expect(taken.vote(() => lists(4))).rejects.toThrow(/SIGNED_ELSEWHERE|JOURNAL_BEHIND/u)
-  })
-
-  it('takes over only a chain that is whole', async () => {
+  it('never goes on after a loss, also where only a part of its votes is here', async () => {
     const log = new Log(), votes = await start(log, new MemoryBytesStore(), { create: true })
     for (const n of [1, 2, 3]) await votes.vote(() => lists(n))
     const gap = new Log(), store = new MemoryBytesStore()
-    for (const n of [0, 2]) gap.take(log.given[n]!)
-    await expect(start(gap, store, { create: true, fromLog: true })).rejects.toThrow('OWN_VOTES_INCOMPLETE')
-    // The missing one arrives: nothing was signed in between, so it can go on
     gap.take(log.given[1]!)
-    const taken = await start(gap, store, { fromLog: true })
-    await taken.vote(() => lists(4))
-    expect(gap.chain()).toHaveLength(4)
+    await expect(start(gap, store, { create: true })).rejects.toThrow('CONSENSUS_JOURNAL_BEHIND')
+    for (const entry of log.given) gap.take(entry)
+    await expect(start(gap, store)).rejects.toThrow('CONSENSUS_JOURNAL_BEHIND')
   })
 
   it('waits for the others after a sleep, and for a clock that was set back', async () => {

@@ -124,8 +124,8 @@ upgrading **On-Log** pinned standard modules / deterministic-core versions.
 - **`bft-qc` committees run on that driver, and one lying member can no longer stop them.** Breaking for a committee: `SequenceCommittee` is gone, `BatchVoter` takes its place, and all members need the same version.
   - *A member that tells each of the others something else* costs at most one turn through the proposers once messages arrive. Before, a domain could stand still for good.
   - *After every start a member first asks the others what it said before,* and gives no vote until more than two thirds of the weight, itself included, have answered.
-  - *If the others show it a vote that its journal doesn't know,* the journal is an old copy, and the member says nothing more. The driver can vote again behind a batch that holds an entry of its own, but a session can't write that entry yet: until it can, such a member needs a new key, and one whose journal is gone says so when it makes a new one (`create: 'lost'`).
-  - *`status().waiting`* says what a member waits for and whom: answers after a start (`asking`), the next batch or a new key (`journal-lost`), or a step of the log, because too many lost their journals (`needs-step`).
+  - *If the others show it a vote that its journal doesn't know,* the journal is an old copy or a new one, and the member says nothing more. So does a settled batch with its vote. It votes again under a new key.
+  - *`status().waiting`* says what a member waits for and whom: answers after a start (`asking`), or a new key (`journal-lost`).
 
 - **Forms of earlier versions, and what only they needed, are gone.** Breaking.
   - *Standard programs:* `chronolog/groups`, `chronolog/keybox`, `chronolog/observations`, `chronolog/exports` and `chronolog/retention`, and `sealRecipientsPolicy` and `groupBoxPolicy` of `chronolog/rls`. A log's key groups are part of its authority, as before; observations of a page don't need the program.
@@ -180,7 +180,8 @@ upgrading **On-Log** pinned standard modules / deterministic-core versions.
 - **A log's genesis names the domain its signals go by.** Breaking. `signals` says whose readers get the live signals and which group they are sealed for. Until now it was the default domain, or the first. `createLog({ signals })` sets it, and a copy keeps its parent's.
 
 - **One journal holds all that an ordering key signs in a log.** Breaking for a committee: `joinCommittee` takes no `store`, `owner` or `create`. Its votes go into the session's `signing` journal, and without one it refuses (`SIGNING_JOURNAL_MISSING`). Until now each committee had a journal of its own, so one that was lost before the key first sat in a committee went unnoticed there.
-  - `ProtocolStepJournal.open` refuses where there is no journal, unless it is told `create: true` (the key never signed in this log) or `create: 'lost'`. After a loss the key signs in none of its committees and no batch as a sequencer (`CONSENSUS_JOURNAL_LOST`).
+  - `ProtocolStepJournal.open` refuses where there is no journal, unless it is told `create: true` (the key never signed in this log).
+  - A key that signed something its journal doesn't know signs nothing new in this log any more, in no committee, no batch and no vote (`lost`, `CONSENSUS_JOURNAL_LOST`), also after a restart. It needs a new key.
   - `expectedFence`, `fence` and `ProtocolStepJournal.fenceOf` are gone: opening it shuts out whoever had it open.
   - A batch's place in it is its height under a step of the log's signers, so a key that a step names again can sign a height once more under that step. What it signed under the step before and nobody had is given out first.
 - **A sequencer can keep a journal of what it signed.** `LogSession` and `LogApplicationSession.open` take `signing`, a `ProtocolStepJournal` for the log and the `orderingKey`. A batch is in it before anyone sees the batch, and after a crash the same bytes are given again. A key in use elsewhere and a journal restored from an old copy make `publishBatches` throw instead of signing. See docs/SOVEREIGN_DOMAINS.md §3.
@@ -195,6 +196,8 @@ upgrading **On-Log** pinned standard modules / deterministic-core versions.
   - *A new orderer gathers for ten minutes* before its first batch (`gatherMs`), and first enters what fell away.
   - *A service keeps the bodies of an ordered domain* for the log's waiting time at least, also if `minAgeMs` of its retention is shorter.
 
+- **A device checks what the signers of roots say.** It compares every root that others sign with the state its own entries give, and in idle time it reads the entries under a state it started from. `status.wrongRoots` names each root that the log doesn't come to, and who signed it; a device that had started there folds the log from the start. `checkpoints.checkAfterMs` and `checkpoints.checkEntries` set when, and up to how many entries.
+  - Gone: `authorityCheckpointWarnings`, `authorityCheckpointChecked` and `onAuthorityCheckpointChecked`, which did it for the authority alone.
 - **A genesis says who signs the roots, and a log can belong to a group.** Breaking.
   - *`signers.roots: { keys, quorum }`*, the creator alone if nothing is said. The list counts for every domain, also for one with an order.
   - *`signers.list: { keys, quorum }`* the same for what the log exports. With `keys: []` it exports nothing. One signature is enough for either unless a step or the genesis sets another number.

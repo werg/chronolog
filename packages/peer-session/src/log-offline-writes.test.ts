@@ -107,13 +107,15 @@ async function smallPage(privacy: Privacy, signers: 'one' | 'three') {
     clock.t += SLACK + 1
     for (let i = 0; i < 2; i++) { if (signers === 'one') await host.vote(); for (const app of all) await app.caughtUp() }
   }
-  /** The owner's device publishes a checkpoint. No two votes of a key have the same date, and one on what the date closes may come before the one on the root: this clock moves for both. */
+  /** The owner's device publishes a checkpoint. No two votes of a key have the same date, and others may come before the one on the root: until that one has its own, this clock goes on. */
   const publish = async () => {
-    for (let i = 0; ; i++) {
-      clock.t++
+    let ticking = true
+    const tick = () => { if (ticking) { clock.t++; setTimeout(tick, 5) } }
+    tick()
+    try {
       const published = await owned.publishCheckpoint('app')
-      if (published.length > 0 || i === 2) return published
-    }
+      return published.length > 0 ? published : await owned.publishCheckpoint('app')
+    } finally { ticking = false }
   }
   return { host, pruning, quiet, link, read, owned, writer, open, settle, publish, clock, genesis }
 }

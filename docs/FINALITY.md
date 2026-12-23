@@ -833,8 +833,7 @@ facts the service gives while they fold to something else: it is dropped with ev
 checkpoint taken under it, and the device replays the log. Any other difference shows nothing: a
 service that lost a fact or the end of the log gives another history too, so the device goes on from
 its checkpoint and asks again. A history that does not end within 4,096 pages is an error of its own
-(`AUTHORITY_HISTORY_INCOMPLETE`). Every device checks this in the
-background, also where no domain needs the history. A kept fold's digest names the authority facts it
+(`AUTHORITY_HISTORY_INCOMPLETE`). A kept fold's digest names the authority facts it
 stands on in the same way.
 
 **A device's own writes before its base is replaced.** A rebase forgets the facts behind its cut. A
@@ -855,6 +854,27 @@ refuses while something is open there (`CHECKPOINT_OWN_WRITES_UNDECIDED`):
 
 An entry whose body the service dropped shows the time the service indexed it by. A hidden author time
 would show as 0, which a device takes for one behind its base, and it would go on without the entry.
+
+#### What a device checks itself
+
+A root that a signer votes for says: these entries come to this state. Anybody with the entries can check that, so no device
+goes by the signers' word for longer than it has to. The root at a cut `(throughMs, authorityMs)` is one thing on every
+device: the state after the last final entry dated through `throughMs`, with everything bound that the authority had bound by
+`authorityMs`, however the device came there and whatever it has folded since.
+
+- **Every root that others sign** is compared with the state that this device's own entries give at the same cut, as soon as it has
+  them all. That holds with one signer as with a committee, for the authority as for every other domain. It costs a hash where
+  the state was kept, and otherwise one fold of the past at a time, never while somebody waits.
+- **A state it started from** on others' signatures is looked at once, in idle time (`checkpoints.checkAfterMs`, 10 s after opening): a
+  session of its own reads the log from the genesis on, starts from no signed state and keeps nothing
+  (`LogSession.checkBases`). If the state comes out as it was signed, it is from then on the device's own word. In a log with more
+  than `checkpoints.checkEntries` entries (5,000) the signatures stand until the device has the entries for another reason.
+- **If another state comes out, those who signed said what the log doesn't hold.** `status.wrongRoots` names the domain, the cut, the
+  root and the signers. A device that had started there folds the log from the start and shows that.
+- **No verdict** where the service no longer has all of the entries, or this device lacks a key. Then the signatures are all there is.
+
+Nothing on the page waits for any of this. A signer alone can so mislead a new device for as long as it takes to read the
+entries, and never without leaving its signature under the lie.
 
 #### Checkpoints from peers
 

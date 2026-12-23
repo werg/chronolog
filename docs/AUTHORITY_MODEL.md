@@ -1058,17 +1058,13 @@ two causes:
   table is gone.
 - **Cold reads** are checkpoint-first: the authority checkpoint holds the index, so a cold open
   loads it instead of refolding.
-- **What an authority checkpoint is trusted for.** A device takes a page-log authority checkpoint
-  (`installCheckpoints`, the `authority` domain's registers at its cut) at once, as a checked trust
-  shortcut. It is refused unless its signer anchors the page (owner or admin) in the registers it
-  signs and in any later authority the device already holds; a `trustedClaimers` list narrows the
-  signers further. In the background the device still reads the authority history through the cut
-  and folds it, signatures checked (`LogSession.authorityCheckpointChecked`). Registers that the
-  history does not fold to (a forged snapshot, a removed key readmitting itself) drop the
-  checkpoint and every domain checkpoint taken under it, and the device replays them from the
-  history (`LogSession.authorityCheckpointWarnings` names why). Until that check ends, the device
-  trusts the signer's snapshot, and only for the time from its cut on: a domain it holds from
-  before the cut waits for the history ([statements from a checkpoint](FINALITY.md#statements-from-a-checkpoint)).
+- **What an authority checkpoint is trusted for.** A device takes one at once (`installCheckpoints`, the
+  `authority` domain's registers at its cut) when enough of the log's signers signed its root. Who
+  they are it learns from the genesis on, step by step, never from the checkpoint. Later it checks the
+  registers by the entries, as it does with every state it took on signatures
+  ([what a device checks itself](FINALITY.md#what-a-device-checks-itself)). Until then it goes by the
+  signers' word, and only for the time from the cut on: a domain it holds from before the cut waits
+  for the history ([votes from a checkpoint](FINALITY.md#votes-from-a-checkpoint)).
 
 **Counters, asserted exactly in tests** at 1k and 10k members:
 

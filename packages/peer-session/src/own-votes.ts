@@ -8,7 +8,7 @@
  */
 import { authorId, bytesToHex, hexToBytes, sameStep, type StepName } from '@chronolog/canonical'
 import { encodeEntry, encodeSentEntry, entryContents, entryCopy, entryId, entryRoot, MAX_ENTRY_PARTS, readVote, sealEntries, voteParts, type EntryHead, type EntryPart, type EntrySealing, type Vote } from '@chronolog/kernel'
-import type { LastSigned, ProtocolStepJournal } from '@chronolog/materializer/protocol-step-journal'
+import type { ProtocolStepJournal } from '@chronolog/materializer/protocol-step-journal'
 import type { CommitteeClock } from './agreement.js'
 import { votesDomain } from './entry-log.js'
 
@@ -35,8 +35,6 @@ export interface OwnVotesHost {
    * signature was right, or anybody could stop this key.
    */
   heldFrom(atMs: number): readonly OwnVote[]
-  /** The last vote of this key that is linked: every one before it is here. */
-  tip(): OwnVote | null
   /** Whether the votes held prove that this key signed two after the same one. */
   forked(): boolean
   /** Store it and give it to the others: resolves once it is stored. The same vote may come again. `entry` is sealed where `seal` seals (`encodeSentEntry`), else open (`encodeEntry`). */
@@ -123,24 +121,19 @@ export class OwnVotes {
   async #look(): Promise<void> {
     const { journal, host, domain } = this.#options
     try {
-      if (host.forked()) throw new Error('CONSENSUS_SIGNED_ELSEWHERE: two votes of this key follow the same one')
-      let last: Pick<LastSigned, 'n' | 'id' | 'bytes'> | null = await journal.last(domain, 'entry')
-      const held = [...host.heldFrom(last?.n ?? 0)].sort((a, b) => a.atMs - b.atMs)
+      if (host.forked()) { await journal.lose(); throw new Error('CONSENSUS_SIGNED_ELSEWHERE: two votes of this key follow the same one') }
+      const signed = await journal.last(domain, 'entry'), held = [...host.heldFrom(signed?.n ?? 0)].sort((a, b) => a.atMs - b.atMs)
+      let last = signed === null ? null : { id: signed.id, atMs: signed.n }
       // Signed here, and not among the votes held: maybe nobody has it
-      if (last !== null && last.bytes !== null && !held.some(v => v.id === last!.id)) {
-        await host.give({ id: last.id, atMs: last.n, entry: last.bytes })
-        held.unshift({ id: last.id, atMs: last.n })
-      }
-      if (held.some(v => v.id !== last?.id) && journal.takesFromLog(domain, 'entry')) {
-        // Somebody vouches that nothing was signed beyond these. With one missing among them, or two of the same date, that can't be
-        const tip = host.tip()
-        if (tip === null || host.heldFrom(tip.atMs).some(v => v.id !== tip.id)) throw new Error('OWN_VOTES_INCOMPLETE: a vote of this key names one that nobody here has, so more was signed than is known')
+      if (signed !== null && !held.some(v => v.id === signed.id)) {
+        await host.give({ id: signed.id, atMs: signed.n, entry: signed.bytes })
+        held.unshift({ id: signed.id, atMs: signed.n })
       }
       for (const { id, atMs } of held) {
         await journal.settled({ domain, kind: 'entry', n: atMs }, id)
-        last = { n: atMs, id, bytes: null }
+        last = { id, atMs }
       }
-      this.#last = last === null ? null : { id: last.id, atMs: last.n }
+      this.#last = last
     } catch (err) { throw this.#over(err) }
   }
 

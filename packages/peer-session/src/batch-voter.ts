@@ -17,8 +17,7 @@
  * then, for the messages it lacks (`want`) and names those it holds. Peers pass on original signed
  * messages, whoever wrote them, so it is enough that some honest member got each one. After a start
  * it asks them what it said itself (`ask`), and says nothing until more than two thirds have told it.
- * If its journal is lost, or they show a message that isn't in it, it is silent until a batch holds an
- * entry it wrote since, and says so (`lost`).
+ * If they show a message that isn't in its journal, it says nothing any more and needs a new key.
  *
  * ## The application's state
  * Under a policy with `stateBefore` a batch names the application's state before it. A member takes the
@@ -34,7 +33,7 @@ import { AGREEMENT_KINDS, agreementPlace, agreementQuorum, ROUND_WINDOW, systemC
 import { ByteReader, ByteWriter } from './finality-call.js'
 import type { SignerSegment } from './log-anchors.js'
 import {
-  appStateStatus, batchVerdict, beginsIn, checkCommitteeOptions, DEFAULT_COMMITTEE_TIMING, journalError, readBatch, readHeight, writeBatch,
+  appStateStatus, batchVerdict, beginsIn, checkCommitteeOptions, checkVotes, DEFAULT_COMMITTEE_TIMING, journalError, readBatch, readHeight, writeBatch,
   type AppStateMismatch, type CommitteeTiming, type CommitteeWaiting, type SequenceCommitteeOptions, type SequenceCommitteeStatus,
 } from './sequence-committee.js'
 import {
@@ -55,11 +54,9 @@ interface Want { readonly height: number; readonly round: number; readonly held:
 /** "What have you got from me?" `silent` are those who haven't answered. */
 interface Ask { readonly asker: number; readonly nonce: Uint8Array; readonly silent: ReadonlySet<number>; readonly signature: Uint8Array }
 interface Answer { readonly by: number; readonly asker: number; readonly nonce: Uint8Array; readonly words: readonly Uint8Array[]; readonly signature: Uint8Array }
-/** "My journal is lost, I don't vote at this height." */
-interface Lost { readonly member: number; readonly height: number; readonly signature: Uint8Array }
-type Frame = { readonly signed: BatchMessage } | { readonly want: Want } | { readonly ask: Ask } | { readonly answer: Answer } | { readonly lost: Lost }
+type Frame = { readonly signed: BatchMessage } | { readonly want: Want } | { readonly ask: Ask } | { readonly answer: Answer }
 
-const FRAME = { proposal: 1, prevote: 2, precommit: 3, want: 4, ask: 5, answer: 6, lost: 7 } as const
+const FRAME = { proposal: 1, prevote: 2, precommit: 3, want: 4, ask: 5, answer: 6 } as const
 const STEP = { proposal: 'propose', prevote: 'prevote', precommit: 'precommit' } as const
 const KIND: Readonly<Record<AgreementStep['step'], AgreementKind>> = { propose: 'proposal', prevote: 'prevote', precommit: 'precommit' }
 const SIGNATURE_BYTES = 3309, NONCE_BYTES = 32
@@ -80,8 +77,6 @@ export function bftProposalMessage(committee: string, p: { readonly height: numb
 const askMessage = (committee: string, a: Pick<Ask, 'asker' | 'nonce'>): Uint8Array => new ByteWriter().raw(utf8('chronolog/bft-ask/v1')).id(committee).u32(a.asker).raw(a.nonce).done()
 const answerMessage = (committee: string, a: Omit<Answer, 'signature' | 'by'>): Uint8Array =>
   new ByteWriter().raw(utf8('chronolog/bft-answer/v1')).id(committee).u32(a.asker).raw(a.nonce).id(bytesToHex(sha256Sync(concatBytes(...a.words.map(w => sha256Sync(w)))))).done()
-
-const lostMessage = (committee: string, l: Omit<Lost, 'signature'>): Uint8Array => new ByteWriter().raw(utf8('chronolog/bft-lost/v1')).id(committee).u32(l.member).u64(l.height).done()
 
 function signedBytes(committee: string, m: Omit<BatchMessage, 'signature'>): Uint8Array {
   return m.kind === 'proposal'
@@ -115,8 +110,6 @@ function encodeAnswer(committee: string, a: Answer): Uint8Array {
   return w.done()
 }
 
-const encodeLost = (committee: string, l: Lost): Uint8Array => new ByteWriter().u8(FRAME.lost).id(committee).u32(l.member).u64(l.height).raw(l.signature).done()
-
 function readRound(r: ByteReader): number {
   const n = r.u32()
   if (n > MAX_ROUND) throw new Error('COMMITTEE_FRAME_INVALID: round')
@@ -146,7 +139,6 @@ export function decodeBatchFrame(bytes: Uint8Array, committee: string, members: 
     const by = readMember(), asker = readMember(), nonce = readRaw(r, NONCE_BYTES), signature = readRaw(r, SIGNATURE_BYTES)
     return done({ answer: { by, asker, nonce, signature, words: Array.from({ length: r.count(4) }, () => r.bytes()) } })
   }
-  if (type === FRAME.lost) return done({ lost: { member: readMember(), height: readHeight(r), signature: readRaw(r, SIGNATURE_BYTES) } })
   const height = readHeight(r), round = readRound(r)
   if (type === FRAME.want) return done({ want: { height, round, held: new Set(Array.from({ length: r.count(SHORT / 2) }, () => bytesToHex(readRaw(r, SHORT / 2)))) } })
   const kind = AGREEMENT_KINDS.find(k => FRAME[k] === type), member = readMember()
@@ -201,8 +193,6 @@ export class BatchVoter {
   readonly #answered = new Map<string, Map<unknown, number>>()
   #ask: { readonly nonce: Uint8Array; readonly signature: Uint8Array; readonly silent: Set<number>; readonly heard: (by: Uint8Array) => void } | null = null
   #askTimer: (() => void) | null = null
-  /** Members who said that they don't vote at this height; this one's own frame, too. */
-  readonly #lost = new Map<number, Uint8Array>()
   #wantTimer: (() => void) | null = null
   #earlyTimer: (() => void) | null = null
   #startTimer: (() => void) | null = null
@@ -239,7 +229,6 @@ export class BatchVoter {
         // Whoever is still deciding asks for what it lacks
         handOn: () => undefined,
         agreed: (q, answer) => this.#decide(q, answer),
-        after: (number, q) => this.#isAfter(number, q),
       },
     })
   }
@@ -262,12 +251,10 @@ export class BatchVoter {
   }
 
   #waiting(phase: string | undefined): CommitteeWaiting | null {
-    const weights = this.#members.map(m => m.weight), needed = agreementQuorum(weights), keys = (members: Iterable<number>) => [...members].map(i => this.#members[i]!.key)
-    const without = (out: { has(i: number): boolean }) => weights.reduce((sum, w, i) => out.has(i) ? sum : sum + w, 0)
-    if (without(this.#lost) < needed) return { state: 'needs-step', lost: keys(this.#lost.keys()), needed }
-    if (phase === 'lost') return { state: 'journal-lost', until: this.#options.host.ownEntry === undefined ? 'new-key' : 'next-batch' }
-    const silent = this.#ask?.silent
-    return phase === 'asking' && silent !== undefined ? { state: 'asking', answered: without(silent), needed, silent: keys(silent) } : null
+    if (phase === 'lost') return { state: 'journal-lost' }
+    const silent = this.#ask?.silent, weights = this.#members.map(m => m.weight)
+    return phase !== 'asking' || silent === undefined ? null
+      : { state: 'asking', answered: weights.reduce((sum, w, i) => silent.has(i) ? sum : sum + w, 0), needed: agreementQuorum(weights), silent: [...silent].map(i => this.#members[i]!.key) }
   }
 
   /** Look again: the chain moved, facts or authority cuts arrived, or there is something to settle. */
@@ -333,7 +320,6 @@ export class BatchVoter {
     if (this.#heldHeight !== height) {
       this.#held.clear()
       this.#first.clear()
-      this.#lost.clear()
       this.#heldHeight = height
       this.#ahead = this.#ahead.filter(m => m.height >= height)
       for (const m of this.#ahead) if (m.height === height) this.#hold(m)
@@ -363,6 +349,7 @@ export class BatchVoter {
     // nothing is resumed, so nothing signed, until it is opened again
     await journal.assertCurrent()
     if (this.#record?.height !== height) {
+      await checkVotes(journal, this.#options.host, this.#record?.height ?? 0)
       const record: HeightRecord = { height, after: chain.head, left: this.#record?.after ?? null }
       await journal.write([{ key: `${of}height`, value: record }])
       this.#record = record
@@ -394,7 +381,6 @@ export class BatchVoter {
     if ('want' in frame) this.#answerWant(frame.want, from)
     else if ('ask' in frame) this.#answerAsk(frame.ask, from)
     else if ('answer' in frame) this.#heard(frame.answer)
-    else if ('lost' in frame) this.#takeLost(frame.lost, bytes)
     else if (frame.signed.height === this.#heldHeight && !this.#isBehind(this.#heldHeight) && this.#take(frame.signed)) {
       if (this.#joined === null) await this.#look()
       else this.#votes.receive(this.#voteOf(this.#joined, frame.signed))
@@ -468,8 +454,6 @@ export class BatchVoter {
       if (this.#joined !== at || at.certificate !== null || this.#votes.error !== null) return
       this.#armWant(at)
       this.#options.host.send(encodeWant(this.#committee, at.height, this.#votes.status(at.question)?.try ?? 0, this.#held.keys()))
-      const lost = this.#lost.get(this.#self)
-      if (lost !== undefined) this.#options.host.send(lost)
       // A held batch may have become decidable without a poke
       this.#votes.poke()
     })
@@ -514,23 +498,6 @@ export class BatchVoter {
     }
     ask.silent.delete(answer.by)
     ask.heard(hexToBytes(this.#ids[answer.by]!))
-  }
-
-  /** Whether the batch that `question` is about comes after one with this member's entry. */
-  #isAfter(number: string, question: VoteQuestion): boolean {
-    const at = this.#at(question), height = this.#options.host.ownEntry?.(number) ?? null
-    if (at === null || (height !== null && at.height > height)) return at !== null
-    if (!this.#lost.has(this.#self)) {
-      const lost = { member: this.#self, height: at.height }, frame = encodeLost(this.#committee, { ...lost, signature: this.#sign(lostMessage(this.#committee, lost)) })
-      this.#lost.set(this.#self, frame)
-      this.#options.host.send(frame)
-    }
-    return false
-  }
-
-  #takeLost(lost: Lost, frame: Uint8Array): void {
-    if (lost.height !== this.#heldHeight || this.#lost.has(lost.member) || !verifyMLDSA65Sync(this.#keys[lost.member]!, lostMessage(this.#committee, lost), lost.signature)) return
-    this.#lost.set(lost.member, frame.slice())
   }
 
   // --- What the driver asks for ---

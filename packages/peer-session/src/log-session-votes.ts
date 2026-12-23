@@ -24,8 +24,6 @@ export interface SessionVotesHost {
   /** Where the journal of what `identity` signed lies. Without one it lasts as long as the session. */
   readonly store: BytesStore | null
   readonly clock: CommitteeClock
-  /** All domains that can have votes. */
-  domains(): Iterable<string>
   /** The votes on a domain held here. */
   votesOn(domain: string): readonly LogEntry[]
   give(domain: string, entry: Uint8Array): Promise<void>
@@ -133,8 +131,8 @@ export class SessionVotes {
   }
 
   /**
-   * The journal of this key in this log. Where there is none, the key is new here, or what it signed is lost: then
-   * the votes held are taken for all it ever gave, and the session votes only once it has asked for them.
+   * The journal of this key in this log. Where there is none, the key is new here, or its journal is gone: then the
+   * votes held of it end it (`OwnVotes`), and the session votes only once it has asked for them.
    */
   async #openJournal(): Promise<ProtocolStepJournal> {
     const who = { store: this.#host.store ?? new MemoryBytesStore(), logId: this.#host.logId, signer: this.#host.identity.publicKeyHex, owner: bytesToHex(crypto.getRandomValues(new Uint8Array(16))) }
@@ -142,7 +140,7 @@ export class SessionVotes {
       return await ProtocolStepJournal.open(who)
     } catch (err) {
       if (!(err instanceof Error) || err.message !== 'CONSENSUS_SAFETY_STATE_MISSING') throw err
-      return ProtocolStepJournal.open({ ...who, create: [...this.#host.domains()].some(domain => this.#mine(domain).length > 0) ? 'lost' : true, fromLog: true })
+      return ProtocolStepJournal.open({ ...who, create: true })
     }
   }
 
@@ -154,7 +152,6 @@ export class SessionVotes {
     const host = this.#host
     return {
       heldFrom: atMs => this.#mine(domain).filter(v => v.atMs >= atMs),
-      tip: () => { const tip = this.book(domain).tip(this.self); return tip === undefined ? null : { id: tip.id, atMs: tip.atMs } },
       forked: () => this.book(domain).forks.some(f => f.by === this.self),
       give: ({ entry }) => this.#host.give(domain, entry),
       seal: (contents, head, root) => host.seal(domain, contents, entryId(head, root)),

@@ -8988,6 +8988,8 @@ export class LogSession {
     readonly onAppState: (listener: () => void) => () => void
     readonly validate: (batch: SequenceBatch, chain: SequenceChain) => BatchVerdict
     readonly decided: (certificate: SequenceCertificate) => Promise<void>
+    /** Those of the settled batches that this device has. */
+    readonly certificates: () => readonly SequenceCertificate[]
   } {
     if (this.#laneSegments(domain) === null) throw new Error(`DOMAIN_LANE_AUTHORED: ${domain} settles no batches`)
     return {
@@ -9017,6 +9019,7 @@ export class LogSession {
       },
       validate: (batch, chain) => this.#judgeBatch(domain, batch, chain),
       decided: async certificate => { await this.ingestCertificates([certificate]) },
+      certificates: () => this.sequenceCertificates(domain),
     }
   }
 
@@ -9281,10 +9284,7 @@ export class LogSession {
    */
   async #signedBefore(journal: ProtocolStepJournal, domain: string): Promise<SequenceCertificate | 'missing' | null> {
     const lane = this.#laneRecord(domain)!, { height } = lane.chain
-    const now = (c: SequenceCertificate) => Number(sameStep(c.batch.step, lane.step))
-    // This step last: taken from the log, the last one compared is where the key goes on
     const held = this.sequenceCertificates(domain).filter(c => !this.#comparedBatches.has(c))
-      .sort((a, b) => now(a) - now(b) || a.batch.step.number - b.batch.step.number || a.batch.height - b.batch.height)
     for (const c of held) {
       const known = await journal.lastUnder(domain, c.batch.step)
       // Another key's batch, from before or after this one sequenced the domain, says nothing about this journal
@@ -9294,18 +9294,18 @@ export class LogSession {
     }
     const last = await journal.last(domain, 'batch')
     if (last === null) return null
-    const signed = () => unpackCertificate(this.logId, domain, decodeKernelCbor(last.bytes!))
+    const signed = () => unpackCertificate(this.logId, domain, decodeKernelCbor(last.bytes))
     if (!sameStep(last.step, lane.step)) {
       // Signed under a later step already: this device does not know of it yet
       if (await journal.lastUnder(domain, lane.step) !== null) return 'missing'
-      return last.settled || last.bytes === null || lane.begun ? null : signed()
+      return last.settled || lane.begun ? null : signed()
     }
     if (lane.begun && last.n <= height) {
       // The chain went past it without it: that place is gone
       if (!last.settled) await journal.settled({ domain, kind: 'batch', step: last.step, n: last.n }, last.id)
       return null
     }
-    return last.bytes !== null && (last.n === height + 1 || !last.settled) ? signed() : 'missing'
+    return last.n === height + 1 || !last.settled ? signed() : 'missing'
   }
   async #settleSigned(journal: ProtocolStepJournal, domain: string, { batch }: SequenceCertificate): Promise<void> {
     // The journal lets go of its bytes at the next height: by then the store has to have them
@@ -9883,7 +9883,6 @@ export class LogSession {
   #votesHost(store: BytesStore | null): SessionVotesHost {
     return {
       logId: this.logId, identity: this.identity, store, clock: { now: () => this.#now(), after: (ms, run) => systemClock.after(ms, run) },
-      domains: () => [AUTHORITY_DOMAIN, ...this.#domainSpecs.keys()],
       votesOn: domain => this.votesOn(domain),
       give: (domain, entry) => this.#whileOpen(() => this.#entries.give(votesDomain(domain), entry)),
       seal: async (domain, contents, id) => domainLabel(this.#specOf(domain)) === 'public' ? null : this.sealVote(domain, contents, id),

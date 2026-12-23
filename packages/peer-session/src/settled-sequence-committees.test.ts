@@ -67,7 +67,7 @@ class Clock {
 }
 
 /** A device whose ordering key never signed, unless `signed` and `create` say something else. */
-async function open(genesis: DomainLogGenesis, identity: Identity, clock: Clock, signed = new MemoryBytesStore(), create: true | 'lost' | null = true): Promise<LogSession> {
+async function open(genesis: DomainLogGenesis, identity: Identity, clock: Clock, signed = new MemoryBytesStore(), create: true | null = true): Promise<LogSession> {
   const orderingKey = orderingKeyOf(identity)
   return new LogSession({
     logId: genesis.logId, genesis, identity, orderingKey, signing: await journalIn(signed, orderingKey.publicKeyHex, create ?? undefined, genesis.logId), gatherMs: 0, domains: genesis.domains, programs: [LIST],
@@ -478,16 +478,19 @@ describe('one journal for all that a key signs in a log', () => {
 
   it('if it was lost, the key signs in none of its committees, nor in one that it never sat in', async () => {
     const { sessions, mesh, clock, ids, genesis, facts } = await log(), others = sessions.slice(0, 3)
-    mesh.all(...sessions)
+    // The third is away, so the first batch has the vote of the last, whose disk is then gone. In `b` that one never had a seat
+    const there = sessions.filter(s => s !== sessions[2])
+    mesh.all(...there)
     for (const s of sessions) await mesh.seat(s, 'a')
     await write(sessions[0]!, 'a', 'one')
     await mesh.exchange()
     await mesh.settle()
-    for (const s of sessions) expect(finalTexts(s, 'a')).toEqual(['one'])
-    // The last member's disk is gone. In `b` it never had a seat
+    for (const s of there) expect(finalTexts(s, 'a')).toEqual(['one'])
     await mesh.members.pop()!.close()
     mesh.cut(sessions[3]!)
-    const lost = await open(genesis, ids[3]!, clock, new MemoryBytesStore(), 'lost')
+    mesh.link(sessions[0]!, sessions[2]!)
+    mesh.link(sessions[1]!, sessions[2]!)
+    const lost = await open(genesis, ids[3]!, clock, new MemoryBytesStore())
     await lost.ingestPeerFacts(AUTHORITY_DOMAIN, facts)
     for (const s of others) { mesh.link(s, lost); await mesh.seat(s, 'b') }
     await mesh.exchange()
@@ -497,11 +500,11 @@ describe('one journal for all that a key signs in a log', () => {
     for (const d of ['a', 'b']) await write(sessions[0]!, d, 'two')
     for (let i = 0; i < 2; i++) { clock.t += SLACK + 10; await mesh.exchange() }
     await mesh.run(30_000)
-    for (const m of mine) expect(m.status().committee).toMatchObject({ phase: 'silent', waiting: { state: 'journal-lost', until: 'new-key' } })
+    for (const m of mine) expect(m.status().committee).toMatchObject({ phase: 'silent', waiting: { state: 'journal-lost' } })
     expect(finalTexts(sessions[0]!, 'a')).toEqual(['one'])
     expect(finalTexts(sessions[0]!, 'b')).toEqual([])
-    // Raft can't come back behind an entry, so it doesn't begin
-    await expect(mesh.seat(lost, 'c')).rejects.toThrow('CONSENSUS_SAFETY_STATE_MISSING')
+    // Raft follows certificates alone, so it doesn't begin
+    await expect(mesh.seat(lost, 'c')).rejects.toThrow('CONSENSUS_JOURNAL_LOST')
     await mesh.close()
   }, 120_000)
 
@@ -511,7 +514,7 @@ describe('one journal for all that a key signs in a log', () => {
     for (const d of ['a', 'b']) await write(fresh!, d, 'alone')
     clock.t += SLACK + 10
     await mesh.run(30_000)
-    expect(fresh!.signing!.lost).toBeNull()
+    expect(fresh!.signing!.lost).toBe(false)
     for (const m of mine) {
       expect(m.status().error).toBeNull()
       expect(m.status().committee).toMatchObject({ error: null })

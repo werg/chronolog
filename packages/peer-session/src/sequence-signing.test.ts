@@ -29,7 +29,7 @@ type Identity = ReturnType<typeof createLogIdentity>
 interface Clock { t: number }
 /** All that a host has to hand over: the two fields, and nothing else an identity has. */
 const orderingKeyOf = ({ publicKeyHex, signingSeed }: Identity): OrderingKey => ({ publicKeyHex, signingSeed })
-type Start = { create?: true | 'lost'; fromLog?: true }
+type Start = { create?: true }
 
 const session = (genesis: DomainLogGenesis, identity: Identity, clock: Clock, extra: { store?: MemoryBytesStore; orderingKey?: OrderingKey; signing?: ProtocolStepJournal } = {}) => ({
   logId: genesis.logId, genesis, identity, domains: genesis.domains, programs: [LIST], gatherMs: 0,
@@ -151,11 +151,10 @@ describe('a sequencer with a journal of what it signed', () => {
     await due(empty)
     await expect(empty.publishBatches()).rejects.toThrow('CONSENSUS_JOURNAL_BEHIND')
     expect(batches(empty)).toHaveLength(2)
-    // Whoever knows that the log holds everything the key signed says so once
-    const { q: taken } = await machine({ create: true, fromLog: true }, { disk: new MemoryBytesStore(), signed: new MemoryBytesStore() })
-    await due(taken)
-    await taken.publishBatches()
-    expect(batches(taken).map(b => b.height)).toEqual([1, 2, 3])
+    // It stays so, whatever it is opened with
+    const { q: again } = await machine({}, { disk: new MemoryBytesStore(), signed: old.signed })
+    await due(again)
+    await expect(again.publishBatches()).rejects.toThrow('CONSENSUS_JOURNAL')
   }, 120_000)
 
   it('stops when the log holds something else at its height than it signed', async () => {
