@@ -618,3 +618,26 @@ describe('a proved by-reference directory move', () => {
     await expect(verifyWasiProcessProof(st.cas, await certificate(st, receipt), { verifierWasm, trustedJetImages })).rejects.toThrow('WASI_PROCESS_PROOF_INVALID')
   }, 120_000)
 })
+
+/** `fixtures/cxx-exceptions/receipt.bin`, by the pinned reference image: the program throws a string and an int through C++ frames with destructors. */
+describe('a proved run of a program that throws and catches', () => {
+  it('verifies, answers the derivation as the runtime\'s own run does, and is refused with a changed receipt', async () => {
+    const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
+    const file = (name: string) => new Uint8Array(readFileSync(new URL(`./fixtures/cxx-exceptions/${name}`, import.meta.url)))
+    const program = casRef((await putBlobDag(cas, file('main.wasm'), 'public')).hash)
+    const descriptor = { format: WASI_PROC_V3_DESCRIPTOR_FORMAT, profile: WASI_PROC_V3_PROFILE, program, maxFuel: 100_000_000, maxMemoryBytes: 16 * 1024 * 1024 }
+    const inputs = { args: ['cxx'], stdin: '', cwd: '/mnt', timeMs: 0, intentId: '0'.repeat(64) }
+    const run = await runWasiProcessForProof({ cas, descriptor, inputs, context: {}, partition: 'public' })
+    const certificate = (receipt: Uint8Array) => putWasiProcessProof(cas, {
+      engine: 'reference', image: WASI_PROCESS_REFERENCE_IMAGE_ID, receipt, journal: run.journal,
+      executables: run.invocation.executables, output: run.output, reads: run.observed,
+    })
+    const receipt = file('receipt.bin')
+    const adopted = await adoptWasiProcessProof(cas, 'public', descriptor, inputs, await certificate(receipt), { verifierWasm })
+    expect(adopted.statement).toMatchObject({ outcome: 'exit', module: casRef(computeBlobDagHash(lowerWasmExceptions(file('main.wasm')))) })
+    expect(adopted.output).toEqual(run.output)
+    expect(run.output).toMatchObject({ exitCode: 0, stdout: 'start\ncleanup:.\ncaught:.\nint ok\n' })
+    receipt[receipt.length - 9]! ^= 1
+    await expect(adoptWasiProcessProof(cas, 'public', descriptor, inputs, await certificate(receipt), { verifierWasm })).rejects.toThrow('WASI_PROCESS_PROOF_INVALID')
+  }, 120_000)
+})
