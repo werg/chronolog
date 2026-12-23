@@ -102,19 +102,32 @@ A domain that needs an order agreed by a committee, not the order its authors si
 
 ### Page-log checkpoints: readers start from them
 
-On a page log (`LogSession`, `LogApplicationSession`), a reader starts each domain from the newest checkpoint that an owner or admin of the log claimed. It then fetches and folds only the facts after that checkpoint. This is the default, and it does not change in a refactor. A checkpoint bundle (`exportCheckpoint`, format `chronolog-checkpoint/v2`; a bundle, or a base a device stored from one, of any other format is unreadable: a reader refuses the bundle, and a device drops such a base and folds the domain again from the start) holds three things:
-- the domain's fold state (`DomainFoldEngine.exportState`), with each topic's and each author's last write (`lastOps`, `authorLastOps`);
-- the authority registers at the height the domain statement links;
-- the content the state references: for a private domain, its nodes; for a public domain, only its roots (`externalPublicRoots`). The publisher puts that content on the log before it publishes the checkpoint, and a reader fetches a node when something reads it (a fold, a query), with a bounded read-ahead. A first-time visitor therefore downloads fold state and references, not the process checkpoints, memory images and programs the state names.
+On a page log (`LogSession`, `LogApplicationSession`), a reader starts each domain from the newest checkpoint that an owner or admin of the log claimed. It then fetches and folds only the facts after that checkpoint. This is the default, and it does not change in a refactor. A checkpoint bundle (`exportCheckpoint`) holds:
+- the header: the root of the domain's state and where its top part lies (`StateRef`), the cut, and for the authority its registers;
+- the top parts of the state, up to 96 KB (`FIRST_PARTS_BYTES`): a small state is there whole;
+- the content of the programs the domain runs, so that a reader need not ask for it.
+
+The state itself is a tree ([state tree](STATE_TREE.md)) whose parts lie at the service one by one, each under its hash. The publisher puts there what is new since the last one. A reader opens the state from its root: it loads the names of the topics and what it needs to judge the next fact, and a topic's state when somebody reads or changes it. Every part is checked against the root.
+
+Content that a state names is not part of the checkpoint. In a public domain the publisher puts it on the log first, and a reader fetches a node when something reads it. In a private domain, what the service has open for all members stays as it is. What a program wrote there lies at the service sealed node by node, and the header says where (`sealed`).
 
 Its root, `checkpointStateRoot`, is the hash of the header, and the claim signs that root (`signCheckpointClaim`). A reader (`installCheckpoints`) accepts the checkpoint only if all of these hold:
 - the domain statement is in the sequencer's chain at the claimed height and position;
 - the registers commit to the `authorityRoot` that the linked authority statement signed;
 - the claimer is an owner or admin in those registers;
 - the bundle hashes to the claimed root;
-- a private bundle's content is complete (a public bundle names roots the log holds).
+- the state opens: its first parts are there and match its root.
 
 After that, the authority view and the domain fold go on from the checkpoint, and the device store keeps the checkpoint for reopen. The trust is explicit and bounded. A reader trusts that the log's owners and admins folded honestly; they can already change the log's rules and bindings, so no new party is trusted. A reader that wants independent computation replays from the genesis (`checkpoints: { trust: 'none' }`; Paranoid pages do this).
+
+### A device starts from its own state
+
+Opening a log must not take longer because the log got longer. So a device keeps a state of its own fold for each domain (`OwnBase`) and starts from that one the next time, exactly as another starts from a published checkpoint. It reads only the entries that follow it. Entries before it stay in the device's store.
+
+- **Only what can't change any more goes into it:** every fact up to its time is final here, and so is the authority up to there. It leaves out the last 32 facts, so a list of the latest needs none from before. A new one is made after 64 more settled facts.
+- **It is nobody else's word.** Read evidence goes on saying `local-replay`, and what a published checkpoint is asked (what it covers, whether a newer one is due) is still answered by the published one below it.
+- **It gives way.** The device takes its history instead if the authority says something else about that time than it did, if a fact was withdrawn whose id it can't rule out, if a part of the state is gone from the store, or if an answer that was folded in proves false. It reads the entries from its own store and folds again from the start, or from the published checkpoint below.
+- **Who asks for the past gets it.** `history()`, `snapshotAt()`, observations, exports and forks read the older entries first (`holdEarlier`), which costs what reading them costs. Folding them again isn't needed, because what became of each was kept. The outcome of an own operation is found by its id alone.
 
 ### Page-log folds: a fault of the device never decides a fact
 

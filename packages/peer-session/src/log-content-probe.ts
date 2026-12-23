@@ -8,7 +8,7 @@
  * The probe only shortens the walk. A host that answers wrongly makes a reader miss a node, and the
  * reader takes it from another source (a peer, another host), checked against its hash.
  */
-import type { ContentAddressedStore } from '@chronolog/records'
+import type { CasNode, CasPartition, ContentAddressedStore } from '@chronolog/records'
 import { LOG_SERVICE_HOLDS_CONTENT_HASHES } from './log-session-wire-limits.js'
 
 /** New nodes from which a publication first asks the host what it holds: below it, no round trip is added. */
@@ -16,6 +16,12 @@ export const CONTENT_PROBE_MIN_NODES = 64
 
 // Bound outstanding CAS reads and the memory held by a batch of transfer bodies.
 export const PUBLICATION_READS = 16
+
+/** Where a publication reads what it sends. */
+export interface ContentToSend {
+  get(hash: string, partition?: CasPartition | 'any', options?: { readonly cache?: boolean }): Promise<CasNode | null>
+  readonly getTransferBodies: ContentAddressedStore['getTransferBodies']
+}
 
 const HEX32 = /^[0-9a-f]{64}$/u
 
@@ -36,7 +42,7 @@ interface Walk {
 }
 
 /** Breadth first under `roots`, never into `except`; reads at most `cap` nodes. */
-async function walk(cas: ContentAddressedStore, roots: readonly string[], except: ReadonlySet<string>, cap = Infinity): Promise<Walk> {
+async function walk(cas: ContentToSend, roots: readonly string[], except: ReadonlySet<string>, cap = Infinity): Promise<Walk> {
   const order: string[] = []
   const seen = new Set<string>()
   const leaves = new Set<string>()
@@ -65,7 +71,7 @@ async function walk(cas: ContentAddressedStore, roots: readonly string[], except
  * with what this device holds under it: `held` stays closed under links, so no other path into a
  * held graph sends a node of it. Returns how many nodes the host said it holds.
  */
-async function ask(cas: ContentAddressedStore, probe: HeldContentProbe, candidates: readonly string[], held: Set<string>): Promise<number> {
+async function ask(cas: ContentToSend, probe: HeldContentProbe, candidates: readonly string[], held: Set<string>): Promise<number> {
   const asked = candidates.slice(0, LOG_SERVICE_HOLDS_CONTENT_HASHES)
   if (asked.length === 0) return 0
   let answer: readonly string[]
@@ -91,7 +97,7 @@ async function ask(cas: ContentAddressedStore, probe: HeldContentProbe, candidat
  * `held`, which stays closed under links.
  */
 export async function contentToPublish(
-  cas: ContentAddressedStore,
+  cas: ContentToSend,
   roots: readonly string[],
   held: Set<string>,
   probe: HeldContentProbe | null,

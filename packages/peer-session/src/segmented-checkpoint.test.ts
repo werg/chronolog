@@ -1,3 +1,4 @@
+import { TopicPage, TopicState } from '@chronolog/kernel'
 import { QuickJsSandbox, seedStandardModules } from '@chronolog/materializer'
 import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
 import { describe, expect, it, vi } from 'vitest'
@@ -23,6 +24,12 @@ export default {
 
 const SLACK = 1_000
 
+/** Those of `topics` whose state is in memory. */
+const loadedOf = (app: LogApplicationSession, topics: readonly string[]): string[] => {
+  const held = app.session.getEngine('app').rows().topics
+  return topics.filter(topic => { const value = held.raw(topic); return !(value instanceof TopicPage) || value.resident })
+}
+
 function setupAnchoring() {
   const identity = createLogIdentity()
   const clock = { offsetMs: 0 }
@@ -39,8 +46,11 @@ function setupAnchoring() {
   return { host, now, settlement, settle, clock }
 }
 
+/** The root of a session's state, of which it need not have loaded a topic. */
+const rootOf = (app: LogApplicationSession): string => app.session.captureSnapshot().domains.get('app')!.stateRoot
+
 describe('per-topic segmented checkpoints and focused builtin hints', () => {
-  it('segments large public topics into CAS topicPages so cold readers skip unfocused topics and converge identically', async context => {
+  it('a reader who looks at some topics loads none of the others, and has the same root', async context => {
     const { host, now, settlement, settle } = setupAnchoring()
     const owner = createLogIdentity()
     const readerId = createLogIdentity()
@@ -96,21 +106,11 @@ describe('per-topic segmented checkpoints and focused builtin hints', () => {
     await tinyOp.finalized()
     const exported = await writer.session.exportCheckpoint('app')
     expect(exported).not.toBeNull()
-    expect(exported!.header.topicPages).toBeDefined()
-    expect(Object.keys(exported!.header.topicPages!).sort()).toEqual(
-      ['active', ...Array.from({ length: 12 }, (_, i) => `cold-${i}`)].sort(),
-    )
-    // Tiny topic remains inline while large topics have null inline slots and externalized CAS refs.
-    expect(exported!.header.topicPages!['tiny']).toBeUndefined()
     const headerBytes = new TextEncoder().encode(JSON.stringify(exported!.header)).byteLength
-    expect(headerBytes).toBeLessThan(8_192)
+    expect(headerBytes).toBeLessThan(2_048)
     await writer.publishCheckpoint('app')
 
-    const expectedRoot = writer.session.getEngine('app').computeStateRoot()
-    const coldPageHashes = new Set(
-      Array.from({ length: 12 }, (_, i) => exported!.header.topicPages![`cold-${i}`]!.ref.slice('cas:sha256-'.length)),
-    )
-
+    const expectedRoot = rootOf(writer)
     // Cold reader with focused topic affinity boots from the segmented checkpoint.
     const fetchedHashes = new Set<string>()
     const rawGetContent = host.getContent.bind(host)
@@ -137,26 +137,26 @@ describe('per-topic segmented checkpoints and focused builtin hints', () => {
 
     // Exact cryptographic state root matches WITHOUT hydrating any cold topic!
     expect(reader.session.checkpointBaseOf('app')).toBeDefined()
-    expect(reader.session.getEngine('app').computeStateRoot()).toEqual(expectedRoot)
+    expect(rootOf(reader)).toEqual(expectedRoot)
 
     // Reading active and tiny topics succeeds without fetching ANY of the 12 cold topic pages.
     const activeState = await reader.query<{ items: { tag: string }[] }>('active', null)
     expect(activeState.items[0]?.tag).toBe('active')
     const tinyState = await reader.query<{ items: string[] }>('tiny', null)
     expect(tinyState.items).toEqual(['hi'])
-    for (const coldHash of coldPageHashes) {
-      expect(fetchedHashes.has(coldHash)).toBe(false)
-    }
+    const coldTopics = Array.from({ length: 12 }, (_, i) => `cold-${i}`)
+    expect(loadedOf(reader, coldTopics)).toEqual([])
+    const before = fetchedHashes.size
 
-    // Querying a specific cold topic hydrates ONLY that one cold topic on demand.
+    // Whoever asks for one of them loads that one
     const cold3 = await reader.query<{ items: { tag: string }[] }>('cold-3', null)
     expect(cold3.items[0]?.tag).toBe('cold-3')
-    const cold3Hash = exported!.header.topicPages!['cold-3']!.ref.slice('cas:sha256-'.length)
-    expect(fetchedHashes.has(cold3Hash)).toBe(true)
-    const cold4Hash = exported!.header.topicPages!['cold-4']!.ref.slice('cas:sha256-'.length)
-    expect(fetchedHashes.has(cold4Hash)).toBe(false)
+    expect(loadedOf(reader, coldTopics)).toEqual(['cold-3'])
+    const loaded = fetchedHashes.size
+    expect(loaded).toBeGreaterThan(before)
+    expect(loaded - before).toBeLessThan(4)
 
-    // Re-open the same store (warm fold snapshot path): still does not fetch cold-4!
+    // Opened again from its own store, it asks the service for none of them
     await reader.close()
     const reopened = await LogApplicationSession.open({
       genesis,
@@ -171,8 +171,9 @@ describe('per-topic segmented checkpoints and focused builtin hints', () => {
     })
     context.onTestFinished(() => reopened.close())
     await reopened.caughtUp()
-    expect(reopened.session.getEngine('app').computeStateRoot()).toEqual(expectedRoot)
-    expect(fetchedHashes.has(cold4Hash)).toBe(false)
+    expect(rootOf(reopened)).toEqual(expectedRoot)
+    expect(loadedOf(reopened, coldTopics.slice(4))).toEqual([])
+    expect(fetchedHashes.size).toBe(loaded)
   })
 
   it('skips declared sqlite builtin prefetch for unfocused topics under focused topicAffinity until focused', async context => {
@@ -231,25 +232,24 @@ describe('per-topic segmented checkpoints and focused builtin hints', () => {
     leave()
   })
 
-  it('DomainFoldEngine.clone() preserves unhydrated TopicPage without faulting cold topics and matches computeStateRoot', async () => {
-    const { DomainFoldEngine, TopicPage, encodeKernelCbor } = await import('@chronolog/kernel')
-    const { bytesToHex, sha256Sync } = await import('@chronolog/canonical')
+  it('DomainFoldEngine.clone() preserves unhydrated TopicPage without faulting cold topics', async () => {
+    const { DomainFoldEngine } = await import('@chronolog/kernel')
     const coldValue = { items: Array.from({ length: 16 }, (_, i) => `item-${i}`) }
     const loadSpy = vi.fn(async () => coldValue)
-    const coldPage = new TopicPage(bytesToHex(sha256Sync(encodeKernelCbor(coldValue))), loadSpy)
+    const coldPage = new TopicPage<unknown>('cold', loadSpy), topics = new TopicState()
     const engine = new DomainFoldEngine({
       domain: 'app',
       label: 'public',
       topics: ['active', 'cold'],
       logId: 'a'.repeat(64),
     })
-    engine.bindInitial('active', 'cas:sha256-' + '1'.repeat(64), { count: 1 })
-    engine.bindInitial('cold', 'cas:sha256-' + '2'.repeat(64), coldPage)
+    topics.set('active', { count: 1 })
+    topics.set('cold', coldPage)
+    engine.start({ ...engine.rows(), topics, programs: new Map([['active', '1'.repeat(64)], ['cold', '2'.repeat(64)]]) })
 
     const forked = engine.clone()
     expect(loadSpy).not.toHaveBeenCalled()
-    expect(forked.computeStateRoot()).toBe(engine.computeStateRoot())
     // Cold topic remains lazy until explicitly hydrated
-    expect(forked.exportState(true).topics.find(([t]) => t === 'cold')?.[2]).toBe(coldPage)
+    expect(forked.rows().topics.raw('cold')).toBe(coldPage)
   })
 })

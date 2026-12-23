@@ -7,7 +7,7 @@ import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
 import { QuickJsSandbox } from '@chronolog/materializer'
 import fc from 'fast-check'
 import { expect, it, onTestFinished } from 'vitest'
-import { LogApplicationSession, LogService, LogSession, createLog, createLogIdentity, notaryPolicy, type LogPrincipalIdentity } from '@chronolog/peer-session'
+import { LogApplicationSession, LogService, LogSession, createLog, createLogIdentity, notaryPolicy, type LogPrincipalIdentity, stateRootOf } from '@chronolog/peer-session'
 
 /** Writes come as code units: a signed write can't hold half a character itself. */
 const PROGRAM = `const text = units => String.fromCharCode(...units)
@@ -53,9 +53,9 @@ it('every text a reducer makes is folded, checkpointed, and read back the same b
     expect(app.topic('t')).toMatchObject({ list: { length: 2 * writes.length } })
     expect(Object.entries((app.topic('t') as { last: object }).last)).toEqual([[key, value]])
     expect(await app.publishCheckpoint('app')).toHaveLength(1)
-    const root = app.session.getEngine('app').computeStateRoot()
+    const root = stateRootOf(app.session.getEngine('app'))
     for (const other of [await l.open(), await l.open(undefined, 'none')]) {
-      expect(other.session.getEngine('app').computeStateRoot()).toBe(root)
+      expect(stateRootOf(other.session.getEngine('app'))).toBe(root)
       expect(other.topic('t')).toEqual(app.topic('t'))
       await other.close()
     }

@@ -3,6 +3,7 @@ import { perfCounters } from '@chronolog/canonical'
 import { QuickJsSandbox, seedStandardModules } from '@chronolog/materializer'
 import { computeFactId, signFact } from '@chronolog/kernel'
 import { describe, expect, it } from 'vitest'
+import { stateRootOf } from './domain-tree.js'
 import { LogApplicationSession, type LogMaterialized, type LogOperation } from './log-application.js'
 import { LogService, LogSession, createLog, createLogIdentity, restoreLog, type DomainLogGenesis, type StoredLogEntry } from './log-session.js'
 import { ANYONE, SIGNED_IN } from '@chronolog/authority'
@@ -247,12 +248,12 @@ describe('guest writes: writing to a public log without joining it', () => {
 
     // Withdrawn: it never happened. The owner's device, which holds the history, folds again
     // without it; its next sync publishes a checkpoint without it, which a new reader starts from
-    const settled = owned.history().commands.find(c => c.authorHex === k1.publicKeyHex)!
+    const settled = (await owned.history()).commands.find(c => c.authorHex === k1.publicKeyHex)!
     expect(settled.parts.map(p => p.topic)).toEqual(['book'])
     expect(settled.credentialAccount).toBe('acct:spam')
     const body = (await owned.session.peerFacts('app', [settled.factId])).facts[0]!
     expect(await owned.withdrawBy('account:acct:spam')).toEqual([settled.factId])
-    expect(owned.history().commands.some(c => c.factId === settled.factId)).toBe(false)
+    expect((await owned.history()).commands.some(c => c.factId === settled.factId)).toBe(false)
     expect(await owned.withdrawBy('account:acct:spam')).toEqual([])
     expect(owned.session.authority!.latest().registers.withdrawn.has(domainFactKey('app', settled.factId))).toBe(true)
     expect((await book(owned)).n).toBe(0)
@@ -1044,7 +1045,7 @@ describe('guest limits in the fold', () => {
     const foldOf = async (app: LogApplicationSession, ids: readonly string[]) => {
       const engine = app.session.getEngine('app')
       const outcomes = [...engine.listOutcomes()].sort((a, b) => `${a.factId}:${a.partIndex}`.localeCompare(`${b.factId}:${b.partIndex}`))
-      return { root: engine.computeStateRoot(), outcomes, book: await texts(app), quota: ids.filter(id => app.session.refusalOf(id)?.code === 'quota') }
+      return { root: stateRootOf(engine), outcomes, book: await texts(app), quota: ids.filter(id => app.session.refusalOf(id)?.code === 'quota') }
     }
     /** Facts folded again by a rebuild, from a kept engine or from the start. */
     const refoldedFacts = () => counter('live-fold.refolded') + counter('live-fold.extended')
@@ -1233,7 +1234,7 @@ describe('guest limits in the fold', () => {
     await owned.sync()
     expect(((await finalTexts(owned)) as string[]).slice().sort()).toEqual(['d1-1', 'd1-2', 'd1-3', 'd2-1', 'd2-2', 'd2-3'])
     const perWindow = new Map<number, number>()
-    for (const c of owned.history({ final: true }).commands) {
+    for (const c of (await owned.history({ final: true })).commands) {
       if (c.parts[0]?.outcome !== 'accepted') continue
       const w = Math.floor(c.authorTimeMs! / WINDOW)
       perWindow.set(w, (perWindow.get(w) ?? 0) + 1)
@@ -1552,7 +1553,7 @@ describe('a guest admitted while its write is on its way', () => {
     expect(await book(guest)).toEqual({ n: 1, last: 'acct:bob' })
     expect(await book(owned)).toEqual({ n: 1, last: 'acct:bob' })
     expect((await host.pullAfter(genesis.logId, 'app', '', { anchorsAfter: '' })).entries.map(e => e.factId)).toContain(inFlight)
-    for (const app of [guest, owned]) expect(app.history({ topics: ['book'] }).commands.map(c => c.factId)).toContain(inFlight)
+    for (const app of [guest, owned]) expect((await app.history({ topics: ['book'] })).commands.map(c => c.factId)).toContain(inFlight)
     // Its next write is a member's, under the role it was admitted with
     await guest.write('book', 'sign', { fork: 2 })
     await guest.sync()

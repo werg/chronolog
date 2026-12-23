@@ -15,12 +15,16 @@
     "rust/core/tree/src/keys.rs",
     "rust/core/tree/src/layout.rs",
     "rust/core/tree/src/lib.rs",
+    "rust/core/tree/src/nodes.rs",
+    "rust/core/tree/src/nodes/differ.rs",
+    "rust/core/tree/src/nodes/tests.rs",
+    "rust/core/tree/src/nodes/whole.rs",
     "rust/core/tree/src/store.rs",
     "rust/core/tree/src/witness.rs"
   ],
-  "sourceSha256": "1d36a54696f56b010b93248219e39252e2b1b6266a52bd5ae4d5254bc505f145",
+  "sourceSha256": "f293357f3e9b0f5bda93c572296cf84ebcda1990a372be3245e292f606458820",
   "wasmSha256": {
-    "tree": "8c4a568f0ea8ef1f86e9b5735b30232048e72d6d2fb69379d01270b6535e5c2e",
-    "tree-check": "f443d3cb4ecf59fac570a385bae07b1eb1ffce4da961a38b22308ea1e8a68ddf"
+    "tree": "6f4aa3c9313e3b66945f00e6f0856cc505b7b57e10fc48327e77d1542eb73bc6",
+    "tree-check": "87d14873e5be07cefbacfbc90cb8ae3ba35ec8cb18dade49b41eb3a6c8909cfb"
   }
 }

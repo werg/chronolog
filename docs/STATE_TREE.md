@@ -563,16 +563,22 @@ Nothing is below a plain value, a record or a long text. Whatever would have to 
 members in the order of their places from left to right, or the items by number, each with all that is in it, up to the first difference. So the answer needs all of the place open, or, for "no", what was looked at until then; that may show other entries
 (`Neighbour`). A long text is compared by its count and digest. A record is no value, not even the byte string with the same bytes.
 
-**An edit** is a set of changes, made all at once, whose order says nothing. Each has a path and sets a state in CBOR there, sets a record, or takes away what is there. It is refused (`Edit`) if:
+**An edit** is a set of changes, made all at once, whose order says nothing. Each has a path and sets a state in CBOR there, sets a record, puts in a state of its own by its root (`Known`), or takes away what is there. It is refused (`Edit`) if:
 
 - a step is no step, or a path has more than 256;
 - one path is another's, or its beginning;
 - something is taken away at the empty path;
+- a state is put in by its root at the empty path or as an item of a list, or it is said to be private and goes into a public state, or the reverse;
 - without its last step, a path does not lead to a map or a list in the *old* state;
 - in a list, a last step is no whole number from 0 up. With `c` items before: if any are taken away, they must be exactly the last ones, `f` to `c − 1`, and none may be set from `f` on; if none are, those set from `c` on must be `c`, `c + 1` and so on without a gap;
 - a map or list would have more than 2^53 − 1 entries.
 
 The first two make no sense in any state. They are refused before anything is looked at, also by `covered` and by the function that makes keys (both below).
+**A state of its own, by its root.** Somebody can keep one part of a state by itself, a topic of a domain for example, and put only its new root into the whole. The root of the whole is then the same as if all of that part
+had been set there, and one path leads from it through both. Whoever puts it in has nothing of what is inside: every look and every edit there is `Missing`, never "nothing". In a private state the part has to be a private state with the keys
+of the place where it stands (`keysAt`), one pair for each state key, and no root made straight from the state key. The place needs its new secret like every other one that is set, and no inside.
+The tree cannot check any of this. A root is 32 bytes that say nothing about themselves, so it has to come from whoever made the part, or from somebody who made it again; and a part that lies deeper than 256 steps in the whole cannot be read there.
+
 Taking away a key that a map does not have changes nothing. A set that would lie deeper than 256 steps is `Value`. No changes at all give the same state: nothing is looked at, so no key is refused either.
 
 **Keys.** An edit of a private state takes either the *state keys*, or the *keys of the edit*. It writes as §8.6 says. An edit of a public state takes none, and is refused with any.

@@ -13,17 +13,25 @@
 use chronolog_tree::{Answer, Error, Limits, Result, Store};
 #[cfg(feature = "change")]
 use chronolog_tree::{Edit, EditKeys, Key, Keys, StateKeys, What};
+#[cfg(feature = "change")]
+use chronolog_tree::nodes::{Link, Nodes, Whole};
 
 struct State {
     store: Store,
     input: Vec<u8>,
     output: Vec<u8>,
+    #[cfg(feature = "change")]
+    nodes: Vec<Option<Nodes>>,
 }
 static mut STATE: Option<State> = None;
 
 /// One call at a time: a module has one thread, and no call goes back into it.
 fn state() -> &'static mut State {
-    unsafe { STATE.get_or_insert_with(|| State { store: Store::new(), input: Vec::new(), output: Vec::new() }) }
+    unsafe { STATE.get_or_insert_with(|| State {
+        store: Store::new(), input: Vec::new(), output: Vec::new(),
+        #[cfg(feature = "change")]
+        nodes: Vec::new(),
+    }) }
 }
 
 struct Args<'a>(&'a [u8]);
@@ -57,7 +65,7 @@ impl<'a> Args<'a> {
 
 /// Reads all of a call's bytes, and only then runs it.
 fn call<'a, T>(size: usize, read: impl FnOnce(&mut Args<'a>) -> Result<T>, run: impl FnOnce(&mut Store, T, &mut Vec<u8>) -> Result<i32>) -> i32 {
-    let State { store, input, output } = state();
+    let State { store, input, output, .. } = state();
     output.clear();
     let mut args = Args(&input[..size]);
     let read = read(&mut args).and_then(|read| if args.0.is_empty() { Ok(read) } else { Err(Error::Edit("a call with bytes that nobody reads")) });
@@ -150,7 +158,7 @@ pub extern "C" fn nodes() -> usize {
 mod change {
     use super::*;
 
-    type Change<'a> = (Vec<Vec<u8>>, What<'a>);
+    pub(super) type Change<'a> = (Vec<Vec<u8>>, What<'a>);
 
     enum Given {
         State(StateKeys),
@@ -161,7 +169,7 @@ mod change {
     }
 
     impl<'a> Args<'a> {
-        fn key(&mut self) -> Result<Key> {
+        pub(super) fn key(&mut self) -> Result<Key> {
             Ok(Key { secret: self.take(32)?.try_into().unwrap(), inside: self.take(32)?.try_into().unwrap() })
         }
         fn state_keys(&mut self) -> Result<StateKeys> {
@@ -178,8 +186,9 @@ mod change {
             };
             Ok((given, self.edits()?))
         }
-        /// For each edit `path ‖ 0` (gone), `path ‖ 1 ‖ size (4) ‖ value` or `path ‖ 2 ‖ record (64)`, to the end.
-        fn edits(&mut self) -> Result<Vec<Change<'a>>> {
+        /// For each edit `path ‖ 0` (gone), `path ‖ 1 ‖ size (4) ‖ value`, `path ‖ 2 ‖ record (64)`, or the root of a state of its own, `path ‖ 3 ‖ root (32)` for a public
+        /// and `path ‖ 4 ‖ root` for a private one, to the end.
+        pub(super) fn edits(&mut self) -> Result<Vec<Change<'a>>> {
             let mut all = Vec::new();
             while !self.0.is_empty() {
                 let path = self.path()?;
@@ -187,6 +196,7 @@ mod change {
                     0 => What::Gone,
                     1 => { let size = self.size()?; What::Value(self.take(size)?) }
                     2 => What::Record(self.take(64)?.try_into().unwrap()),
+                    kind @ (3 | 4) => What::Known { root: self.take(32)?.try_into().unwrap(), private: kind == 4 },
                     _ => return Err(Error::Edit("unknown edit")),
                 };
                 all.push((path, what));
@@ -194,7 +204,7 @@ mod change {
             Ok(all)
         }
     }
-    fn edits<'a>(all: &'a [Change<'a>]) -> Vec<Edit<'a>> {
+    pub(super) fn edits<'a>(all: &'a [Change<'a>]) -> Vec<Edit<'a>> {
         all.iter().map(|(path, what)| Edit { path, what: *what }).collect()
     }
     fn put(out: &mut Vec<u8>, key: &Key) {
@@ -276,6 +286,137 @@ mod change {
         call(size, |args| EditKeys::read(args.rest()), |_, keys, out| {
             out.extend(keys.hash());
             Ok(0)
+        })
+    }
+}
+
+/// States in nodes (`chronolog_tree::nodes`). A `nodes` is a number too, and its trees are given back with `nodes_release` and not with `release`.
+#[cfg(feature = "change")]
+mod parts {
+    use super::change::edits;
+    use super::*;
+
+    fn at(nodes: u32) -> Result<&'static mut Nodes> {
+        state().nodes.get_mut(nodes as usize).and_then(Option::as_mut).ok_or(Error::Edit("no such nodes"))
+    }
+    impl<'a> Args<'a> {
+        fn digest(&mut self) -> Result<[u8; 32]> {
+            Ok(self.take(32)?.try_into().unwrap())
+        }
+    }
+
+    /// Nothing for a public state; for a private one the number of the key to write with (4), then for each key its number (4) and the key.
+    #[no_mangle]
+    pub extern "C" fn nodes_new(size: usize) -> i32 {
+        call(
+            size,
+            |args| {
+                if args.0.is_empty() {
+                    return Ok(Nodes::public());
+                }
+                let write = args.size()? as u32;
+                let mut keys = Vec::new();
+                while !args.0.is_empty() {
+                    keys.push((args.size()? as u32, args.key()?));
+                }
+                Nodes::private(&keys, write)
+            },
+            |_, new, _| {
+                let all = &mut state().nodes;
+                let at = all.iter().position(Option::is_none).unwrap_or(all.len());
+                if at == all.len() { all.push(Some(new)) } else { all[at] = Some(new) }
+                Ok(at as i32)
+            },
+        )
+    }
+    #[no_mangle]
+    pub extern "C" fn nodes_free(nodes: u32) {
+        if let Some(at) = state().nodes.get_mut(nodes as usize) {
+            *at = None;
+        }
+    }
+    /// `root`: its tree, of which nothing is loaded.
+    #[no_mangle]
+    pub extern "C" fn nodes_open(nodes: u32, size: usize) -> i32 {
+        call(size, |args| args.digest(), |store, root, _| Ok(at(nodes)?.open(store, &root)? as i32))
+    }
+    #[no_mangle]
+    pub extern "C" fn nodes_release(nodes: u32, tree: u32) {
+        let store = &mut state().store;
+        match at(nodes) { Ok(nodes) => nodes.release(store, tree), Err(_) => store.release(tree) }
+    }
+    /// Begins with `tree`, or with none (-1).
+    #[no_mangle]
+    pub extern "C" fn nodes_begin(nodes: u32, tree: i32) -> i32 {
+        call(0, |_| Ok(()), |store, (), _| at(nodes)?.begin(store, u32::try_from(tree).ok()).map(|()| 0))
+    }
+    /// `digest ‖ bytes`.
+    #[no_mangle]
+    pub extern "C" fn nodes_load(nodes: u32, size: usize) -> i32 {
+        call(size, |args| Ok((args.digest()?, args.rest())), |store, (digest, bytes), _| at(nodes)?.load(store, &digest, bytes).map(|()| 0))
+    }
+    /// `digest`: 1 and `node (32) ‖ link (4)`, or 0 for none.
+    #[no_mangle]
+    pub extern "C" fn nodes_place(nodes: u32, size: usize) -> i32 {
+        call(size, |args| args.digest(), |_, digest, out| {
+            Ok(at(nodes)?.place_of(&digest).map_or(0, |(node, link)| {
+                out.extend(node);
+                out.extend(link.to_le_bytes());
+                1
+            }))
+        })
+    }
+    /// `value`: its tree.
+    #[no_mangle]
+    pub extern "C" fn nodes_build(nodes: u32, size: usize) -> i32 {
+        call(size, |args| Ok(args.rest()), |store, value, _| Ok(at(nodes)?.build(store, value)? as i32))
+    }
+    /// `edits`: the tree after them.
+    #[no_mangle]
+    pub extern "C" fn nodes_edit(nodes: u32, tree: u32, size: usize) -> i32 {
+        call(size, |args| args.edits(), |store, all, _| Ok(at(nodes)?.edit(store, tree, &edits(&all))? as i32))
+    }
+    /// `path`: 0 nothing, 1 and the value in CBOR, or 2 and the digests of the parts to load first.
+    #[no_mangle]
+    pub extern "C" fn nodes_whole(nodes: u32, tree: u32, size: usize) -> i32 {
+        call(size, |args| args.path(), |store, path, out| Ok(whole(at(nodes)?.whole(store, tree, &path)?, out)))
+    }
+    /// The keys of the map at `path`, as a list: the answers of `nodes_whole`.
+    #[no_mangle]
+    pub extern "C" fn nodes_keys(nodes: u32, tree: u32, size: usize) -> i32 {
+        call(size, |args| args.path(), |store, path, out| Ok(whole(at(nodes)?.keys_in(store, tree, &path)?, out)))
+    }
+    fn whole(answer: Whole, out: &mut Vec<u8>) -> i32 {
+        match answer {
+            Whole::Nothing => 0,
+            Whole::Value(value) => { *out = value; 1 }
+            Whole::Lacking(digests) => { out.extend(digests.iter().flatten()); 2 }
+        }
+    }
+    /// The new nodes: for each `digest (32) ‖ level (1) ‖ near (2) ‖ links (4) ‖ size (4)`, then the links, then its bytes. A link is the digest (32)
+    /// of what it names, and where that is found: `0 ‖ number (4)`, `1 ‖ node (32) ‖ link (4)` or `2`.
+    #[no_mangle]
+    pub extern "C" fn nodes_write(nodes: u32, tree: u32) -> i32 {
+        call(0, |_| Ok(()), |store, (), out| {
+            let nodes = at(nodes)?;
+            let made = nodes.write(store, tree)?;
+            for node in &made {
+                out.extend(node.digest);
+                out.push(node.level);
+                out.extend(node.near.to_le_bytes());
+                out.extend((node.links.len() as u32).to_le_bytes());
+                out.extend((node.bytes.len() as u32).to_le_bytes());
+                for (link, name) in node.links.iter().zip(nodes.links_of(&node.digest)) {
+                    out.extend(name);
+                    match link {
+                        Link::New(n) => { out.push(0); out.extend(n.to_le_bytes()) }
+                        Link::From { node, at } => { out.push(1); out.extend(node); out.extend(at.to_le_bytes()) }
+                        Link::Root(_) => out.push(2),
+                    }
+                }
+                out.extend(&node.bytes);
+            }
+            Ok(made.len() as i32)
         })
     }
 }

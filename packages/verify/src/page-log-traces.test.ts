@@ -21,8 +21,9 @@ import {
   MACHINE_BUILTIN_ID, MACHINE_DESCRIPTOR_FORMAT, MACHINE_PROFILE, QuickJsSandbox, putMachineDescriptor,
 } from '@chronolog/materializer'
 import { ContentAddressedStore, MemoryBytesStore, casRef, putPackageDag } from '@chronolog/records'
+import { lyingAbout } from '../../peer-session/src/checkpoint-state-fixture.js'
 import {
-  admitAs, admitPrincipal, checkpointStateRoot, deviceSubjectOf, createLog, createLogIdentity, encodeCheckpointBundle, generateEpochKey, groupEpoch,
+  admitAs, admitPrincipal, deviceSubjectOf, createLog, createLogIdentity, encodeCheckpointBundle, generateEpochKey, groupEpoch,
   LogApplicationSession, LogService, LogSession, notaryPolicy, publishCheckpointClaim, removeMemberAndRotateGroup,
   sealGroupLockbox, type LogPrincipalIdentity,
 } from '@chronolog/peer-session'
@@ -251,8 +252,7 @@ describe('live page-log traces against the TLA+ specifications', () => {
     expect((await reader.query<{ n: number }>('counter', null)).n).toBe(WRITES)
 
     // The owner's claim over the honest root now names a bundle with another state: refused, and replayed
-    const lying = { ...bundle.header, state: { ...bundle.header.state, topics: bundle.header.state.topics.map(([t, h, v]) => [t, h, t === 'counter' ? { n: 1000 } : v] as const) } }
-    const lyingRef = await ownerApp.content.put(encodeCheckpointBundle({ header: lying, stateRoot: checkpointStateRoot(lying), nodes: bundle.nodes }), { visibility: 'public' })
+    const lyingRef = await ownerApp.content.put(encodeCheckpointBundle(await lyingAbout(bundle, 'counter', { n: 1000 })), { visibility: 'public' })
     await ownerApp.session.publishContent([(lyingRef as { hash: string }).hash])
     await publishCheckpointClaim(host, genesis.logId, { ...bundle.header, content: bundle.content, stateRoot: bundle.stateRoot, signer: owner, bundle: { roots: [(lyingRef as { hash: string }).hash], refs: [lyingRef] } })
     const victim = await open(createLogIdentity())

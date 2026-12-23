@@ -77,7 +77,8 @@ export interface LogSessionDerivationsAccess {
   }>
   readonly derivationTables: Map<string, Set<DerivationTable>>
   readonly overturnedDomains: Set<string>
-  rebuildDomainEngineNow(domain: string): Promise<void>
+  /** Fold a domain again after an answer proved false, under the caller's lock. */
+  foldAnew(domain: string): Promise<void>
   /** Run the steps left pending that the domain's fold (or `until`) waits on, folding on, under the caller's lock. */
   actOnPending(domain: string, until?: ActUntil): Promise<boolean>
   /** The steps each stopped fold waits for. */
@@ -350,7 +351,7 @@ export async function verifyForRelease(session: LogSessionDerivationsAccess, dom
       await session.withContent(() => table.verifyClaimed(policy === 'always' ? undefined : answer => sampled(seed, answer.keys.drvHash, policy.sample)))
     }
     if (!session.overturnedDomains.has(domain)) return true
-    await session.rebuildDomainEngineNow(domain)
+    await session.foldAnew(domain)
     session.overturnedDomains.delete(domain)
   }
 }

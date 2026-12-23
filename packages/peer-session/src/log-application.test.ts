@@ -231,26 +231,26 @@ describe('the application session over a log service', () => {
     const second = await app.write('notes', 'add', 'second', { authorTimeMs: at + 50 })
     const first = await app.write('notes', 'add', 'first', { authorTimeMs: at })
     expect(await app.query('notes', null)).toEqual(['settled', 'first', 'second'])
-    const shown = app.history()
+    const shown = await app.history()
     expect(shown.commands.map(c => [c.parts[0]!.input, c.authorTimeMs, c.final, c.parts[0]!.outcome])).toEqual([
       ['settled', expect.any(Number), true, 'accepted'], ['first', at, false, 'accepted'], ['second', at + 50, false, 'accepted'],
     ])
-    expect(app.history({ final: true }).commands.map(c => c.parts[0]!.input)).toEqual(['settled'])
+    expect((await app.history({ final: true })).commands.map(c => c.parts[0]!.input)).toEqual(['settled'])
     // Paged: the provisional commands follow the final ones
-    const page = app.history({ limit: 2 })
+    const page = await app.history({ limit: 2 })
     expect(page.commands.map(c => c.parts[0]!.input)).toEqual(['settled', 'first'])
-    expect(app.history({ cursor: page.next }).commands.map(c => c.parts[0]!.input)).toEqual(['second'])
+    expect((await app.history({ cursor: page.next })).commands.map(c => c.parts[0]!.input)).toEqual(['second'])
     app.setOnline(true)
     await app.sync()
     expect((await first.finalized()).outcome).toBe('accepted')
     expect((await second.finalized()).outcome).toBe('accepted')
-    expect(app.history().commands.map(c => [c.parts[0]!.input, c.final])).toEqual([['settled', true], ['first', true], ['second', true]])
+    expect((await app.history()).commands.map(c => [c.parts[0]!.input, c.final])).toEqual([['settled', true], ['first', true], ['second', true]])
     // A time behind a window the signer closed: refused as late (the time was signed as asked).
     // After the topic's binding (before it, the write is refused at submit: AUTHOR_TIME_BEFORE_BINDING)
-    const old = await app.write('notes', 'add', 'old', { authorTimeMs: app.history().commands[0]!.authorTimeMs! + 1 })
+    const old = await app.write('notes', 'add', 'old', { authorTimeMs: (await app.history()).commands[0]!.authorTimeMs! + 1 })
     await app.sync()
     expect(await old.finalized()).toMatchObject({ outcome: 'rejected', rejectionCode: 'late' })
-    expect(app.history().commands.map(c => c.parts[0]!.input)).toEqual(['settled', 'first', 'second'])
+    expect((await app.history()).commands.map(c => c.parts[0]!.input)).toEqual(['settled', 'first', 'second'])
     await app.close()
   }, 60_000)
 
@@ -541,8 +541,8 @@ describe('final outcomes', () => {
     await app.sync()
     const before = await app.write('notes', 'add', 'before')
     expect((await before.materialized()).outcome).toBe('accepted')
-    expect(app.history().commands).toHaveLength(1)
-    const between = Math.max(Date.now(), app.history().commands[0]!.authorTimeMs!) + 1
+    expect((await app.history()).commands).toHaveLength(1)
+    const between = Math.max(Date.now(), (await app.history()).commands[0]!.authorTimeMs!) + 1
     await new Promise(resolve => setTimeout(resolve, 30))
     expect((await setup.rebindTopic({ topic: 'notes', module: await moduleOf('B') })).ok).toBe(true)
     await app.sync()
@@ -2684,7 +2684,7 @@ describe('history on the log', () => {
     await (await a.write('notes', 'add', { text: 'third' })).finalized()
     await r.sync()
 
-    const all = r.history()
+    const all = await r.history()
     expect(all.commands.map(c => c.parts.map(p => [p.topic, p.command, (p.input as { text: string }).text, p.outcome]))).toEqual([
       [['notes', 'add', 'first', 'accepted']],
       [['tags', 'add', 'a tag', 'accepted']],
@@ -2694,21 +2694,21 @@ describe('history on the log', () => {
     expect(all.commands.every(c => c.authorHex === owner.publicKeyHex && c.domain === 'app')).toBe(true)
     expect(all.more).toBe(false)
     // Nothing after the end; a later write is the next page
-    expect(r.history({ cursor: all.next }).commands).toEqual([])
+    expect((await r.history({ cursor: all.next })).commands).toEqual([])
     await (await a.write('notes', 'add', { text: 'fourth' })).finalized()
     await r.sync()
-    expect(r.history({ cursor: all.next }).commands.map(c => (c.parts[0]!.input as { text: string }).text)).toEqual(['fourth'])
+    expect((await r.history({ cursor: all.next })).commands.map(c => (c.parts[0]!.input as { text: string }).text)).toEqual(['fourth'])
     // By topic, two at a time
-    const first = r.history({ topics: ['notes'], limit: 2 })
+    const first = await r.history({ topics: ['notes'], limit: 2 })
     expect(first.commands.map(c => (c.parts[0]!.input as { text: string }).text)).toEqual(['first', 'refused'])
     expect(first.more).toBe(true)
-    const second = r.history({ topics: ['notes'], limit: 2, cursor: first.next })
+    const second = await r.history({ topics: ['notes'], limit: 2, cursor: first.next })
     expect(second.commands.map(c => (c.parts[0]!.input as { text: string }).text)).toEqual(['third', 'fourth'])
     // Commands the filter skipped move the cursor on: the next page never scans them again
-    const none = r.history({ topics: ['absent'] })
+    const none = await r.history({ topics: ['absent'] })
     expect(none).toMatchObject({ commands: [], more: false })
-    expect(r.history({ cursor: none.next }).commands).toEqual([])
-    expect(() => r.history({ cursor: 'not a cursor' })).toThrow(/HISTORY_CURSOR_INVALID/u)
+    expect((await r.history({ cursor: none.next })).commands).toEqual([])
+    await expect(r.history({ cursor: 'not a cursor' })).rejects.toThrow(/HISTORY_CURSOR_INVALID/u)
     await a.close()
     await r.close()
   })

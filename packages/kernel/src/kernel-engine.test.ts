@@ -136,10 +136,10 @@ describe('@chronolog/kernel fold upgrades, fuel hooks, forks, Negentropy', () =>
       },
       alice.seed,
     )
-    const before = engine.computeStateRoot()
+    const before = engine.exportState()
     const crossed = await engine.fold([{ fact: crossFact, authority: oracle, authorityPosition: 3, timeMs: 500 }])
     expect(crossed.map(o => o.reason)).toEqual(['ATOMIC_FACT_ROLLED_BACK', 'UNKNOWN_TOPIC_IN_DOMAIN:ledger'])
-    expect(engine.computeStateRoot()).toBe(before)
+    expect(engine.exportState()).toEqual(before)
   })
 
   it('reconciles sets with content-intrinsic Negentropy (converging with hidden authorTime=0)', () => {

@@ -112,7 +112,7 @@ export async function publishOutbox(session: LogSessionSyncAccess, checkedAt: nu
     // Past the guest limits: recorded (before the outbox forgets it) and written again later
     if (code === 'quota') session.requeueQuota(domain, item.factId, item.fact)
     session.knownFacts.get(domain)?.delete(item.factId)
-    session.store?.deleteFact(domain, item.factId)
+    session.store?.deleteFact(domain, item.factId, item.fact)
     refusedDomains.add(domain)
   }
   const refusedDomains = new Set<string>()

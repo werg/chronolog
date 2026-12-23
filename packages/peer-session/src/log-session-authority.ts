@@ -36,6 +36,10 @@ export interface LogSessionAuthorityAccess {
   readonly knownFacts: Map<string, Map<string, SignedFact>>
   readonly checkpointBases: Map<string, LogCheckpointBase>
   readonly staleCheckpoints: Set<string>
+  /** `LogSession.holdEarlier`. */
+  holdEarlier(domain: string): Promise<void>
+  /** Whether what the log withdrew since `domain`'s base was made is all held here, so none of it is in the base. */
+  withdrawnSince(domain: string): boolean
   readonly settledEngines: Map<string, { readonly engine: DomainFoldEngine; applied: number }>
   rebuildDomainEngine(domain: string): Promise<void>
   readonly now: () => number
@@ -79,8 +83,10 @@ export async function foldWithoutWithdrawn(session: LogSessionAuthorityAccess): 
     const settled = session.settledHistory.get(domain) ?? []
     const known = session.knownFacts.get(domain)
     const touched = settled.some(r => withdrawn.has(r.factId)) || [...(known?.keys() ?? [])].some(id => withdrawn.has(id))
+    // A base of this device's own that holds one of them makes way for the history
+    if (!session.withdrawnSince(domain)) await session.holdEarlier(domain)
     const base = session.checkpointBases.get(domain)
-    if (base !== undefined && base.withdrawn < withdrawn.size) session.staleCheckpoints.add(domain)
+    if (base !== undefined && !session.withdrawnSince(domain)) session.staleCheckpoints.add(domain)
     if (!touched) continue
     session.settledEngines.delete(domain)
     await session.rebuildDomainEngine(domain)

@@ -42,6 +42,7 @@ import { buildInvocationWasiProcWasm } from '../../materializer/src/wasi-process
 import { wasiLogQueryWasm, wasiSpinWasm } from './wasi-spin-fixture.js'
 import { registerIdleMachineJet, registerSpinJet } from './worker-jets-fixture.js'
 import { bindingProgramHash, type BindRegister } from '../../peer-session/src/datalog-authority.js'
+import { stateRootOf } from '../../peer-session/src/domain-tree.js'
 import { DEFAULT_INTERPRETER, QUICKJS_INTERPRETER_REF } from '../../peer-session/src/program-registry.js'
 import { ModulePrograms, type ModuleProgram } from '../../peer-session/src/log-programs.js'
 import { LogService, LogSession, admitPrincipal, createLog, createLogIdentity } from '../../peer-session/src/log-session.js'
@@ -704,7 +705,7 @@ describe('LogSession folds on a worker host agree with in-process folds', () => 
     const onWorker = reader.getEngine('app')
     for (const id of ids) expect(onWorker.getOutcome(id, 0)).toEqual(engine.getOutcome(id, 0))
     for (const topic of ['kv', 'calc', 'viewer']) expect([topic, onWorker.getTopicState(topic)]).toEqual([topic, engine.getTopicState(topic)])
-    expect(onWorker.computeStateRoot()).toBe(engine.computeStateRoot())
+    expect(stateRootOf(onWorker)).toBe(stateRootOf(engine))
     expect(host.poolStats().inProcessCalls).toBe(0)
   }, 180_000)
 })
@@ -1010,7 +1011,7 @@ describe('closed imports: a worker-hosted fold and an in-process fold of the sam
     expect(engines[0]!.getTopicState('openLeak')).toEqual({ v: 'AMBIENT_OK:hi' })
     expect(engines[0]!.getTopicState('caller')).toEqual({ res: 7 })
     expect(await onWorker.query('app', 'closedOk', { kind: 'sum' })).toBe(7)
-    expect(engines[1]!.computeStateRoot()).toBe(engines[0]!.computeStateRoot())
+    expect(stateRootOf(engines[1]!)).toBe(stateRootOf(engines[0]!))
     expect([workerHost.workersReady, workerHost.degraded, workerHost.poolStats().inProcessCalls]).toEqual([true, false, 0])
   }, 120_000)
 })

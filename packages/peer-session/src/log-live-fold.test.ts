@@ -2,6 +2,7 @@ import { perfCounters } from '@chronolog/canonical'
 import { QuickJsSandbox } from '@chronolog/materializer'
 import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
 import { describe, expect, it, vi } from 'vitest'
+import { stateRootOf } from './domain-tree.js'
 import { LogApplicationSession } from './log-application.js'
 import { notaryPolicy } from './log-anchors.js'
 import { deviceSubjectOf } from './datalog-authority.js'
@@ -94,14 +95,14 @@ async function refoldedCopy(store: MemoryBytesStore): Promise<MemoryBytesStore> 
 function foldOf(app: LogApplicationSession) {
   const engine = app.session.getEngine('app')
   const outcomes = [...engine.listOutcomes()].sort((a, b) => `${a.factId}:${a.partIndex}`.localeCompare(`${b.factId}:${b.partIndex}`))
-  return { root: engine.computeStateRoot(), state: engine.exportState(), outcomes }
+  return { root: stateRootOf(engine), state: engine.exportState(), outcomes }
 }
 
 async function allHistory(app: LogApplicationSession) {
   const commands = []
   let cursor: string | undefined
   for (;;) {
-    const page = app.history({ limit: 256, ...(cursor !== undefined ? { cursor } : {}) })
+    const page = await app.history({ limit: 256, ...(cursor !== undefined ? { cursor } : {}) })
     commands.push(...page.commands)
     if (!page.more) return commands
     cursor = page.next
@@ -183,7 +184,7 @@ describe('the live fold goes on from itself', () => {
     expect(app.session.unfinalFacts('app')).toBe(0)
     expect(counter('refolded') - refolded2).toBe(0)
     expect(reduces() - r2).toBeLessThanOrEqual(200)
-    expect(app.history({ limit: 1, final: true }).commands[0]?.final).toBe(true)
+    expect((await app.history({ limit: 1, final: true })).commands[0]?.final).toBe(true)
     const r3 = reduces()
     await writes(app, 200, 3)
     expect(reduces() - r3).toBe(3)

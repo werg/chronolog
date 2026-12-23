@@ -252,6 +252,7 @@ export class PageObservations {
     const entry = await this.#export(name)
     if (entry.projection.kind !== 'page-sequence') throw new Error('PAGE_OBSERVATION_NOT_ATTESTABLE')
     await this.#host.flush()
+    await this.#host.session.holdEarlier(entry.domain)
     const facts = this.#host.session.heldFacts(entry.domain)
     if (facts === null) throw new Error('PAGE_OBSERVATION_HISTORY_UNAVAILABLE')
     return lib.attestPageSequence({ genesis: this.#host.genesis, domain: entry.domain, program: entry.projection.program, facts })
@@ -283,6 +284,7 @@ export class PageObservations {
       && (await this.exports()).some(e => e.evidence === 'proof' && e.domain === input.domain)) throw new Error('PAGE_OBSERVATION_REPLAY_REFUSED')
     const lib = await observationLib()
     await this.#host.flush()
+    await this.#host.session.holdEarlier(input.domain)
     const facts = this.#host.session.heldFacts(input.domain), authority = this.#host.session.heldFacts(AUTHORITY_DOMAIN)
     if (facts === null || authority === null) throw new Error('PAGE_OBSERVATION_HISTORY_UNAVAILABLE')
     return lib.createPageObservation({ genesis: this.#host.genesis, domain: input.domain, projection: input.projection, authority, facts,
@@ -355,6 +357,7 @@ export class PageObservations {
       if (options.evidence === 'replay' || (options.evidence === undefined && entry.evidence !== 'proof' && (proved === null || proved.byteLength === 0) && label === 'public')) {
         await this.#host.flush()
         const session = this.#host.session
+        for (const { domain } of options.final === true ? this.#host.genesis.domains : [entry]) await session.holdEarlier(domain)
         const facts = session.heldFacts(entry.domain)
         if (facts === null) throw new Error('PAGE_OBSERVATION_HISTORY_UNAVAILABLE')
         let finality: { readonly certificate: string; readonly cas: ContentAddressedStore } | undefined
@@ -397,6 +400,7 @@ export class PageObservations {
     const entry = await this.#export(name)
     if (entry.projection.kind !== 'page-sequence') throw new Error('PAGE_OBSERVATION_NOT_PROVABLE')
     await this.#host.flush()
+    await this.#host.session.holdEarlier(entry.domain)
     const facts = this.#host.session.heldFacts(entry.domain)
     if (facts === null) throw new Error('PAGE_OBSERVATION_HISTORY_UNAVAILABLE')
     return lib.pageProofWitnesses({ genesis: this.#host.genesis, domain: entry.domain, program: entry.projection.program, facts,

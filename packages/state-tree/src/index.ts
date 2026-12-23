@@ -6,26 +6,14 @@
  * holds a tree gives it back with `release`.
  */
 import { changes, type Edit } from './changes.js'
-import { type Answer, type CheckExports, lazily, type NotShown, pathLimits, TreeDeviceError, TreeKeyError, TreeModule, WitnessError, type WitnessLimits } from './module.js'
+import { type PlaceKey, putEdits, type TreeExports } from './exports.js'
+import { type Answer, lazily, type NotShown, pathLimits, TreeDeviceError, TreeKeyError, TreeModule, WitnessError, type WitnessLimits } from './module.js'
+import { StateParts } from './parts.js'
 import { TREE_WASM_BASE64 } from './tree-wasm.js'
 import { Bytes, type Path, placesIn } from './value.js'
 
 /** The name signed beside a root. */
 export const TREE_FORMAT = 'chronolog/state-tree/v1'
-
-interface TreeExports extends CheckExports {
-  build(size: number): number
-  edit(tree: number, size: number): number
-  covered(tree: number, size: number): number
-  record(): void
-  recorded(tree: number, neighbours: number): number
-  key_of(size: number): number
-  keys_at(tree: number, size: number): number
-  written_with(tree: number, size: number): number
-  keys_of_edit(tree: number, size: number): number
-  keys_hash(size: number): number
-  holds(tree: number, size: number): number
-}
 
 const host = lazily('tree', TREE_WASM_BASE64, module => new TreeModule<TreeExports>(module))
 /** Loads the module before its first use, without blocking. */
@@ -34,12 +22,6 @@ export const preloadStateTree = host.preload
 export const installStateTree = host.install
 /** Nodes in use, over all trees. */
 export const treeNodes = (): number => host.load().run(e => e.nodes()) >>> 0
-
-/**
- * The two keys of one place in a private state under one state key, 32 bytes each. `secret` makes the salt of what is written there and leads nowhere else;
- * `inside` opens all that is written in the map or list there, now and later. So both are for whoever may read that place for good. Anyone else gets a witness.
- */
-export interface PlaceKey { readonly secret: Uint8Array; readonly inside: Uint8Array }
 
 /**
  * All the keys that a state has had, the oldest first; for a part of a state, those of its place (`keysAt`). A state gets another key when a member leaves. What an
@@ -74,18 +56,6 @@ function putKey(args: Bytes, key: PlaceKey): Bytes {
   return args.put(key.secret).put(key.inside)
 }
 const putKeys = (args: Bytes, keys: StateKeys): Bytes => keys.reduce(putKey, args.u32(keys.length))
-
-function putEdits(args: Bytes, edits: readonly Edit[]): Bytes {
-  for (const e of edits) {
-    args.path(e.path)
-    if ('gone' in e) args.byte(0)
-    else if ('record' in e) {
-      if (e.record.length !== 64) throw new Error('STATE_TREE_RECORD: a record has 64 bytes')
-      args.byte(2).put(e.record)
-    } else args.byte(1).sized(() => args.value(e.value))
-  }
-  return args
-}
 
 export interface WitnessOptions {
   /**
@@ -213,7 +183,8 @@ export class Tree {
   /** The proof for `checkWhole`. */
   proveWhole(path: Path, value: unknown, options?: WitnessOptions): Uint8Array { return this.record(tree => { tree.holds(path, value) }, options) }
 
-  /** The keys of the place at `path`, one for each of the state, for someone who may read all of it, now and later: with them it is a state of its own. */
+  /** The keys of the place at `path`, one for each of the state, for someone who may read all of it, now and later: with them it is a state of its own.
+   * One made with exactly these keys can be put in here by its root (`known` in `Edit`). */
   keysAt(path: Path): StateKeys {
     const at = this.#at
     const bytes = ask(this.#module, this.#whole().path(path), (e, size) => e.keys_at(at, size))
@@ -267,4 +238,9 @@ export function checkWhole(root: Uint8Array, path: Path, proof: Uint8Array, valu
 }
 
 export { type Answer, changes, type Edit, type NotShown, pathLimits, TreeDeviceError, TreeKeyError, WitnessError, type WitnessLimits }
+/** An empty shelf for states in parts (`StateParts`), of a private state with its keys by number and the number to write with. */
+export const stateParts = (keys?: { readonly all: ReadonlyMap<number, PlaceKey>; readonly write: number }): StateParts => new StateParts(host.load(), keys)
+
+export type { PlaceKey } from './exports.js'
+export type { NewPart, PartLink, PartPlace, PartsTree, StateParts, WholeAnswer } from './parts.js'
 export type { Path, Plain, Step } from './value.js'

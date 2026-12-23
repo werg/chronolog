@@ -2000,7 +2000,7 @@ export class LogApplicationSession {
       const existing = await this.operations.get(operationId)
       if (existing !== null) return existing
       // Stored, but its record not (the page closed between the two): the same request, not a second one
-      const lost = this.session.ownFactOfCommand(operationId)
+      const lost = await this.session.ownFactOfCommand(operationId)
       if (lost !== null) return this.#recoverOperation(operationId, lost, submission)
     }
     const [first, ...rest] = submission.updates
@@ -2406,7 +2406,7 @@ export class LogApplicationSession {
    * `history({ topics, cursor: next })` for only what is new. Both cost the commands they return
    * and the ones the filter skips on the way, never the history before the cursor.
    */
-  history({ topics, cursor, limit = 50, final: finalOnly = false, tail = false }: { readonly topics?: readonly string[]; readonly cursor?: string; readonly limit?: number; readonly final?: boolean; readonly tail?: boolean } = {}): LogHistoryPage {
+  async history({ topics, cursor, limit = 50, final: finalOnly = false, tail = false }: { readonly topics?: readonly string[]; readonly cursor?: string; readonly limit?: number; readonly final?: boolean; readonly tail?: boolean } = {}): Promise<LogHistoryPage> {
     const max = Math.max(1, Math.min(256, Math.floor(limit)))
     const wanted = topics === undefined || topics.length === 0 ? null : new Set(topics)
     if (tail) return this.#historyTail(wanted, max, finalOnly)
@@ -2419,6 +2419,7 @@ export class LogApplicationSession {
     for (const { domain } of this.genesis.domains) {
       let after = places[domain]
       let taken = 0
+      if ((after?.authorTimeMs ?? 0) <= this.session.startsAfter(domain)) await this.session.holdEarlier(domain)
       // Scan in pages: commands of other topics are skipped but still move the place on
       const take = (command: SettledCommand, final: boolean): boolean => {
         scanned[domain] = { authorTimeMs: command.authorTimeMs ?? 0, factId: command.factId }
@@ -2454,7 +2455,7 @@ export class LogApplicationSession {
   }
 
   /** The last `max` commands matching `wanted`, and a cursor past everything held now. */
-  #historyTail(wanted: ReadonlySet<string> | null, max: number, finalOnly: boolean): LogHistoryPage {
+  async #historyTail(wanted: ReadonlySet<string> | null, max: number, finalOnly: boolean): Promise<LogHistoryPage> {
     const placeOf = (c: SettledCommand) => ({ authorTimeMs: c.authorTimeMs ?? 0, factId: c.factId })
     const matches = (c: SettledCommand) => wanted === null || c.parts.some(part => wanted.has(part.topic))
     const found: LogHistoryCommand[] = []
@@ -2470,10 +2471,14 @@ export class LogApplicationSession {
       let before: { authorTimeMs: number; factId: string } | undefined
       while (mine.length <= max) {
         const page = this.session.finalCommands(domain, { ...(before !== undefined ? { before } : {}), limit: 256, last: true })
-        if (page.length === 0) break
+        if (page.length === 0) {
+          // The end of what is held here: earlier ones may lie in the store
+          if (!this.session.lacksEarlier(domain)) break
+          await this.session.holdEarlier(domain)
+          continue
+        }
         ends[domain] ??= placeOf(page[page.length - 1]!)
         for (let i = page.length - 1; i >= 0 && mine.length <= max; i--) if (matches(page[i]!)) mine.push({ ...page[i]!, final: true })
-        if (page.length < 256) break
         before = placeOf(page[0]!)
       }
       found.push(...mine)
@@ -2552,7 +2557,12 @@ export class LogApplicationSession {
           this.#operations.set(operationId, record)
         }
       }
-      return record === undefined ? null : this.#operation(operationId, record)
+      if (record === undefined) return null
+      if (record.authorTimeMs <= this.session.startsAfter(record.domain)) await this.session.holdEarlier(record.domain)
+      // What its commands answered lies with their topics
+      const engine = this.session.getEngine(record.domain)
+      for (let i = 0; i < record.parts; i++) { const topic = engine.getOutcome(record.factId, i)?.topic; if (topic !== undefined) await engine.hydrateTopics([topic]) }
+      return this.#operation(operationId, record)
     },
     /** A stored write is retried by every sync until the service settles or refuses it: retrying syncs now. */
     retry: async (operationId: string): Promise<LogOperation | null> => {
@@ -3230,7 +3240,7 @@ export class LogApplicationSession {
   async withdraw(factIds: readonly string[], options: { readonly domain?: string } = {}): Promise<void> {
     const byDomain = new Map<string, Set<string>>()
     for (const id of factIds) {
-      const { domain, ids } = this.#locateFact(id, options.domain)
+      const { domain, ids } = await this.#locateFact(id, options.domain)
       for (const each of ids) byDomain.set(domain, (byDomain.get(domain) ?? new Set()).add(each))
     }
     for (const [domain, ids] of byDomain) await this.#forget(domain, [...ids])
@@ -3251,7 +3261,7 @@ export class LogApplicationSession {
   async hide(factIds: readonly string[], options: { readonly domain?: string } = {}): Promise<void> {
     const batches = new Map<string, { readonly domain: string; readonly height: number; readonly ids: Set<string> }>()
     for (const id of factIds) {
-      const { domain, ids } = this.#locateFact(id, options.domain)
+      const { domain, ids } = await this.#locateFact(id, options.domain)
       const height = await this.#settledHeight(domain, ids)
       const key = `${domain}\0${height}`
       const batch = batches.get(key) ?? { domain, height, ids: new Set() }
@@ -3274,7 +3284,8 @@ export class LogApplicationSession {
   }
 
   /** The domain of a fact with every id the log knows it by there. One this device lacks is in `domain`, or in the log's only one. */
-  #locateFact(factId: string, domain?: string): { readonly domain: string; readonly ids: readonly string[] } {
+  async #locateFact(factId: string, domain?: string): Promise<{ readonly domain: string; readonly ids: readonly string[] }> {
+    await this.session.holdFact(factId)
     const held = this.session.heldAs(factId)
     if (held !== undefined) return held
     const { domains } = this.genesis
@@ -3323,6 +3334,7 @@ export class LogApplicationSession {
       if (account !== null ? c.credentialAccount === account : c.authorHex === subject) (this.session.settlesBatches(c.domain) ? hidden : withdrawn).add(c.factId)
     }
     for (const { domain } of this.genesis.domains) {
+      if (since <= this.session.startsAfter(domain)) await this.session.holdEarlier(domain)
       let after: { authorTimeMs: number; factId: string } | undefined
       for (;;) {
         const page = this.session.finalCommands(domain, { ...(after !== undefined ? { after } : {}), limit: 256 })
@@ -4529,8 +4541,8 @@ export class LogApplicationSession {
 
   /**
    * `familyFacts` that also reaches before a domain's checkpoint, fetching those facts from the
-   * service (`LogSession.fetchFamilyFacts`): what following and merging use, since a device that
-   * started from a checkpoint holds only the facts after it.
+   * service, or from this device's store where it has them (`LogSession.fetchFamilyFacts`): what
+   * following and merging use, since a session holds only the facts after the state it started from.
    */
   async fetchFamilyFacts(after: Readonly<Record<string, { readonly authorTimeMs: number; readonly factId: string }>> = {}, limit = 256): Promise<{
     readonly facts: readonly { readonly domain: string; readonly factId: string; readonly fact: SignedFact }[]
@@ -5154,12 +5166,11 @@ export class LogApplicationSession {
       // The authority's last, and no later than the domains' own allow (`#authorityCut`)
       const bundle = await this.session.exportCheckpoint(d, isAuthority ? this.#authorityCut().throughMs : undefined)
       if (bundle === null) continue
-      // A reducer can create new CAS nodes without a corresponding input
-      // declaration. Readers must be able to fetch every omitted subtree
-      // before a lean public checkpoint becomes a boot candidate.
-      if (isPublic && bundle.externalPublicRoots.length) {
-        for (let i = 0; i < bundle.externalPublicRoots.length; i += 4096) {
-          const batch = bundle.externalPublicRoots.slice(i, i + 4096)
+      // Before anybody can start from it, everything it names is there: a program can make content that no input declared
+      if (bundle.publish.parts.length > 0) await this.session.publishStateParts(d, bundle.publish.parts)
+      if (bundle.publish.content.length > 0) {
+        for (let i = 0; i < bundle.publish.content.length; i += 4096) {
+          const batch = bundle.publish.content.slice(i, i + 4096)
           try {
             await this.session.publishContent(batch)
           } catch (error) {
@@ -5194,7 +5205,7 @@ export class LogApplicationSession {
         stateRoot: bundle.stateRoot,
         signer: this.identity,
         bundle: { roots, refs },
-        content: bundle.content,
+        content: [...new Set([...bundle.publish.parts, ...bundle.content])].sort(),
       })
       // Offered to linked peers too: a device that cannot reach the service starts from it
       this.session.notePeerCheckpoint(published)
@@ -5879,7 +5890,7 @@ export class LogApplicationSession {
       const seen = new Set<string>()
       let cursor: string | undefined
       for (;;) {
-        const page = child.history({ ...(cursor !== undefined ? { cursor } : {}), limit: 256 })
+        const page = await child.history({ ...(cursor !== undefined ? { cursor } : {}), limit: 256 })
         for (const cmd of page.commands) {
           if (cmd.domain !== domain || cmd.hidden === true || promotedFactIds.has(cmd.factId) || seen.has(cmd.factId)) continue
           const acceptedParts = cmd.parts.filter(p => p.kind === 'command' && p.outcome === 'accepted')

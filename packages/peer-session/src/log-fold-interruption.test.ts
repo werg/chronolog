@@ -1,6 +1,7 @@
 import { QuickJsSandbox, type ReducerInvocationInput, type ReducerSandbox } from '@chronolog/materializer'
 import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
 import { describe, expect, it } from 'vitest'
+import { stateRootOf } from './domain-tree.js'
 import { LogApplicationSession } from './log-application.js'
 import { isDeterministicSandboxCode } from './log-programs.js'
 import { LogService, LogSession, createLog, createLogIdentity, type LogServiceApi } from './log-session.js'
@@ -75,7 +76,7 @@ describe('a fold interrupted by a fault of this device', () => {
     const after = await writer.write('doc', 'see', { ref: null })
     for (const op of [first, after]) expect(await op.finalized()).toMatchObject({ outcome: 'accepted' })
     expect(await refused.finalized()).toMatchObject({ outcome: 'rejected', rejectionCode: 'app:no' })
-    const root = writer.session.getEngine('app').computeStateRoot()
+    const root = stateRootOf(writer.session.getEngine('app'))
 
     // A reader whose content fetches of the first node fail
     const blocked = new Set([yes])
@@ -102,7 +103,7 @@ describe('a fold interrupted by a fault of this device', () => {
     expect(engine().getOutcome(first.id, 0)?.status).toBe('accepted')
     expect(engine().getOutcome(refused.id, 0)).toMatchObject({ status: 'rejected', reason: 'app:no' })
     expect(engine().getOutcome(after.id, 0)?.status).toBe('accepted')
-    expect(engine().computeStateRoot()).toBe(root)
+    expect(stateRootOf(engine())).toBe(root)
     await writer.close()
     await reader.close()
   }, 120_000)
@@ -113,7 +114,7 @@ describe('a fold interrupted by a fault of this device', () => {
     await writer.sync()
     const ops = [await writer.write('doc', 'see', { ref: null }), await writer.write('doc', 'see', { ref: null, crash: true })]
     for (const op of ops) expect(await op.finalized()).toMatchObject({ outcome: 'accepted' })
-    const root = writer.session.getEngine('app').computeStateRoot()
+    const root = stateRootOf(writer.session.getEngine('app'))
 
     // A sandbox whose runtime runs out of host memory on the second write
     const real = new QuickJsSandbox()
@@ -142,7 +143,7 @@ describe('a fold interrupted by a fault of this device', () => {
     await reopened.sync()
     expect(reopened.status.interruptedFolds).toEqual([])
     expect(reopened.session.getEngine('app').getOutcome(ops[1]!.id, 0)?.status).toBe('accepted')
-    expect(reopened.session.getEngine('app').computeStateRoot()).toBe(root)
+    expect(stateRootOf(reopened.session.getEngine('app'))).toBe(root)
     await reopened.close()
     await writer.close()
   }, 120_000)

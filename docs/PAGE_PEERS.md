@@ -109,7 +109,7 @@ The link key authenticates it. Its author is the linked device, its session must
 
 | `t` | Fields | Meaning |
 | --- | --- | --- |
-| `neg` | `d`, `s: 'f' \| 'a'`, `m`, `round` | A Negentropy round over the domain's facts (`f`) or anchor statements (`a`). `m: null` ends it. At most 64 rounds |
+| `neg` | `d`, `s: 'f' \| 'a'`, `m`, `round`; the first one also `span: { from, need, reach, again? }` | A Negentropy round over the domain's facts (`f`) or anchor statements (`a`). `m: null` ends it. At most 64 rounds. `span` says from when on the two compare |
 | `want` | `d`, `s`, `ids` | Fact ids or statement hashes to send (at most 4096) |
 | `facts` | `d`, `facts` | Signed public facts (at most 256 or 512 KiB per message) |
 | `envelopes` | `d`, `envelopes` | Encrypted envelopes of a private domain |
@@ -122,6 +122,8 @@ The link key authenticates it. Its author is the linked device, its session must
 **Key ids on the lane** (`LinkKeyIds`). A fact's or envelope's author key and a statement's signer key go whole the first time a link carries them in a direction, then as the key's 32-byte principal id. Both ends start knowing the two linked devices' keys. The receiver puts each key back before it reads the message, so what it checks, stores and re-shares is the fact as signed. An id the link never carried is a violation (`PEER_FACT_KEY_UNKNOWN`). A link remembers at most 1,024 keys per direction, and both ends count alike, so past that keys go whole.
 
 When a link opens, the lower key starts two reconciliations of every domain both ends read, the authority domain included: one over facts (items `(authorTime, fact id)`; time 0 under hardened metadata) and one over anchor statements (`(atMs, statement hash)`). Negentropy is used rather than a cursor because what a device holds is not a prefix of the log: facts arrive by live push, from several links and from checkpoint starts, so "everything after position n" names nothing. Negentropy finds the symmetric difference in a few rounds whatever the holes.
+
+Two devices that have been on a log for long share all of its past, and neither holds that in memory (see [the fold contract](CRDT_CONTRACT.md#a-device-starts-from-its-own-state)). So each says which times matter to it: after `need` it may lack something, and what is dated up to `reach` it cannot give. `need` is the domain's final time, because a device that sees a domain final up to a time has every fact that counts until then. For statements it is that only while none of them waits for an earlier one. They compare what is dated after the smaller `need`, or after the larger `reach` if that is later. The starting end knows only its own side. If the other finds another time, it begins again with that one (`again`). What a device has to give from before the state it started from, it reads from its store for that one comparison. Nothing is folded for it.
 
 Then each new fact and statement is pushed as it appears, in parallel with the service: this device's own writes and statements when made, and every fact or statement a peer gave this device, to every other link, once (deduplicated per link). A link never sends an item to a peer that is known to hold it.
 

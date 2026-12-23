@@ -21,6 +21,7 @@ import {
   type DomainFoldContext,
   type DomainProgram,
   type SignedFact,
+  stateRootOf,
 } from '@chronolog/peer-session'
 
 /** The test logs' settlement window: long enough for a write to reach the signer on a loaded machine. */
@@ -135,7 +136,7 @@ describe('page-log fold heads: what the fold keeps of its history, from a checkp
           }
         }
         expect(headsOf(resumed!)).toEqual(headsOf(full))
-        expect(resumed!.computeStateRoot()).toBe(full.computeStateRoot())
+        expect(stateRootOf(resumed!)).toBe(stateRootOf(full))
         for (const t of TOPICS) expect(resumed!.getTopicState(t)).toEqual(full.getTopicState(t))
       }),
       { numRuns: 60 },
@@ -156,7 +157,7 @@ describe('page-log fold heads: what the fold keeps of its history, from a checkp
     await apply(one, shared)
     await apply(two, shared)
     expect(one.getTopicLastOp('b')).toBe(two.getTopicLastOp('b'))
-    expect(one.computeStateRoot()).not.toBe(two.computeStateRoot())
+    expect(stateRootOf(one)).not.toBe(stateRootOf(two))
   })
 
   it('a promoted live prefix matches cold replay and excludes subsequent provisional writes from checkpoints', async () => {
@@ -196,10 +197,10 @@ describe('page-log fold heads: what the fold keeps of its history, from a checkp
     const replay = cold.session.getEngine('app')
     expect([...replay.listOutcomes()].map(o => o.status).sort()).toEqual(['accepted', 'rejected'])
     expect(app.session.getEngine('app').listOutcomes()).toEqual(replay.listOutcomes())
-    expect(app.session.getEngine('app').computeStateRoot()).toBe(replay.computeStateRoot())
+    expect(stateRootOf(app.session.getEngine('app'))).toBe(stateRootOf(replay))
     time += 10
     await app.write('counter', 'add', 5)
-    expect(app.session.getEngine('app').computeStateRoot()).not.toBe(replay.computeStateRoot())
+    expect(stateRootOf(app.session.getEngine('app'))).not.toBe(stateRootOf(replay))
     const state = replay.exportState()
     expect((await app.session.exportCheckpoint('app'))?.header.state).toEqual(state)
     await cold.close()
@@ -267,7 +268,7 @@ describe('page-log fold heads: what the fold keeps of its history, from a checkp
           const engines = [devices[0]!, fromCheckpoint, replayed].map(r => r.session.getEngine('app'))
           for (const e of engines.slice(1)) {
             expect(headsOf(e)).toEqual(headsOf(engines[0]!))
-            expect(e.computeStateRoot()).toBe(engines[0]!.computeStateRoot())
+            expect(stateRootOf(e)).toBe(stateRootOf(engines[0]!))
           }
           const answer = await replayed.query<{ author: string | null; vmAuthor: string | null }[]>('probe', { who })
           expect(await fromCheckpoint.query('probe', { who })).toEqual(answer)

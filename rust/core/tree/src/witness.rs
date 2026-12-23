@@ -74,14 +74,16 @@ impl Store {
     /// What the tree has at `path`, a list of steps.
     pub fn get(&mut self, tree: Id, path: &[Vec<u8>]) -> Result<Answer<'_>> {
         let node = self.at(tree, path)?;
-        if node == NONE {
+        self.answer(node)
+    }
+
+    /// What stands at `place`, one of this tree.
+    pub fn answer(&self, place: Id) -> Result<Answer<'_>> {
+        if place == NONE {
             return Ok(Answer::Nothing);
         }
-        let digest = self.digest(node);
-        let content = match *self.body(node) {
-            Body::Blind { content, .. } => content,
-            _ => node,
-        };
+        let digest = self.digest(place);
+        let content = self.content(place);
         Ok(match self.body(content) {
             Body::Short { size, bytes } => Answer::Value(digest, &bytes[..*size as usize]),
             Body::Value(bytes) => Answer::Value(digest, bytes),
@@ -124,7 +126,7 @@ impl Store {
     /// Ends the recording: the witness for all that was looked into below `tree`. If it shows neighbours in a private state, only with `neighbours`.
     pub fn recorded(&mut self, tree: Id, neighbours: bool) -> Result<Vec<u8>> {
         let recording = self.recordings.pop().unwrap_or_default();
-        let private = self.private(tree);
+        let private = self.is_private(tree);
         let witness = if private && recording.neighbours && !neighbours {
             Err(Error::Neighbour)
         } else {
@@ -153,7 +155,7 @@ impl Store {
     }
 }
 
-fn need(ok: bool, reason: &'static str) -> Result<()> {
+pub(crate) fn need(ok: bool, reason: &'static str) -> Result<()> {
     if ok { Ok(()) } else { Err(Error::Witness(reason)) }
 }
 
@@ -436,12 +438,12 @@ impl<'a> Reader<'a> {
 }
 
 /// Whether a plain text or byte string should have been cut in pieces.
-fn long(item: &[u8]) -> bool {
+pub(crate) fn long(item: &[u8]) -> bool {
     matches!(cbor::head(item, 0), Ok((2 | 3, n, _)) if n > PIECE as u64)
 }
 
 /// Whether the first `bits` bits are the same.
-fn agree(a: &Digest, b: &Digest, bits: usize) -> bool {
+pub(crate) fn agree(a: &Digest, b: &Digest, bits: usize) -> bool {
     let whole = bits >> 3;
     a[..whole] == b[..whole] && (bits & 7 == 0 || (a[whole] ^ b[whole]) >> (8 - (bits & 7)) == 0)
 }

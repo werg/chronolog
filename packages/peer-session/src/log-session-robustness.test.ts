@@ -192,14 +192,14 @@ describe('log session robustness', () => {
     await tab.bootFromHost()
     await sibling.bootFromHost()
     // Looked up before the write exists: nothing, and nothing kept that hides it later
-    expect(sibling.ownFactOfCommand('op-sibling-1')).toBeNull()
+    expect(await sibling.ownFactOfCommand('op-sibling-1')).toBeNull()
     const { factId } = await tab.authorCommand({ domain: 'team', topic: 'notes', command: 'add', input: { text: 'tab' }, commandId: 'op-sibling-1' })
-    expect(tab.ownFactOfCommand('op-sibling-1')?.factId).toBe(factId)
+    expect((await tab.ownFactOfCommand('op-sibling-1'))?.factId).toBe(factId)
     await tab.flush()
     await sibling.syncFromStore()
-    expect(sibling.ownFactOfCommand('op-sibling-1')).toMatchObject({ domain: 'team', factId })
+    expect(await sibling.ownFactOfCommand('op-sibling-1')).toMatchObject({ domain: 'team', factId })
     // Nearest other: another command id is not this write
-    expect(sibling.ownFactOfCommand('op-sibling-2')).toBeNull()
+    expect(await sibling.ownFactOfCommand('op-sibling-2')).toBeNull()
     await Promise.all([tab.close(), sibling.close()])
   })
 

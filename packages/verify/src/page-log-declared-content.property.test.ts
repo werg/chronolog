@@ -8,7 +8,7 @@ import {
 } from '@chronolog/materializer'
 import { canonicalJson, type JsonValue } from '@chronolog/protocol'
 import { casRef, ContentAddressedStore, contentResourceHashes, MemoryBytesStore } from '@chronolog/records'
-import { createLog, createLogIdentity, generateEpochKey, groupEpoch, LogApplicationSession, LogService, LogSession, notaryPolicy } from '@chronolog/peer-session'
+import { createLog, createLogIdentity, generateEpochKey, groupEpoch, LogApplicationSession, LogService, LogSession, notaryPolicy, stateRootOf } from '@chronolog/peer-session'
 
 /** The test logs' settlement window: long enough for a write to reach the signer on a loaded machine. */
 const SLACK_MS = 2_500
@@ -82,7 +82,7 @@ describe('page-log content reads: declared, held before settlement, never waited
     for (const app of [cold, warm]) {
       expect(await app.query('doc', null)).toEqual({ length: 75000, suffix: '616263' })
     }
-    expect(cold.session.getEngine('app').computeStateRoot()).toBe(warm.session.getEngine('app').computeStateRoot())
+    expect(stateRootOf(cold.session.getEngine('app'))).toBe(stateRootOf(warm.session.getEngine('app')))
   })
 
   it('refuses undeclared content deterministically and unpublished content at settlement, and no replica stalls, public or private', async () => {
@@ -176,7 +176,7 @@ describe('page-log content reads: declared, held before settlement, never waited
           }
         }
         const reference = reader.session.getEngine('app')
-        expect(writer.session.getEngine('app').computeStateRoot()).toBe(reference.computeStateRoot())
+        expect(stateRootOf(writer.session.getEngine('app'))).toBe(stateRootOf(reference))
         for (const s of [writer, reader]) await s.close()
       }),
       { numRuns: 20 },

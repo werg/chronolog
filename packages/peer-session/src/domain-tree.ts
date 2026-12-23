@@ -1,0 +1,377 @@
+/**
+ * A domain's state as one state tree (docs/STATE_TREE.md), in parts that a store keeps one by one. Its root is what signers sign.
+ *
+ * | At the top | What stands there |
+ * |---|---|
+ * | `topic`, `program`, `write` | by topic: its state, the hash of its program, the id of its last accepted write |
+ * | `results` | by topic: the results it keeps, by their numbers |
+ * | `last` | by author (principal id): id and time of the last accepted write |
+ * | `imported` | ids of the family facts folded as imports |
+ *
+ * A device opens it from the root alone. It loads the rows for judging the next fact, and of the topics only their names: a state is loaded when somebody
+ * asks for it (`TopicPage`). After that a new root costs what changed.
+ */
+import { bytesToHex, concatBytes, hexToBytes, sha256Sync, utf8 } from '@chronolog/canonical'
+import { aes256GcmOpenSync, aes256GcmSealSync, hkdfSha256 } from '@chronolog/crypto'
+import { decodeStateNode, encodeStateNode, type StatePart } from '@chronolog/materializer'
+import type { CasNode } from '@chronolog/records'
+import { residentValue, TopicPage, TopicState, type DomainAuthorHead, type DomainRows, type TopicResults, type WriteResult } from '@chronolog/kernel'
+import { changes, type Edit, type PartLink, type PartsTree, type Path, type PlaceKey, stateParts, type StateParts } from '@chronolog/state-tree'
+
+const damaged = (what: string): Error => new Error(`DOMAIN_STATE_INVALID: ${what}`)
+
+/** Where the content nodes of a state come from, in the order asked. */
+export interface ReadNodes {
+  /** From anywhere. It throws when one is not to be had. */
+  all(hashes: readonly string[]): Promise<readonly CasNode[]>
+  /** Those that are on this device, null for the others. */
+  here(hashes: readonly string[]): Promise<readonly (CasNode | null)[]>
+  /** The one with this hash is damaged here: it goes, and `all` looks elsewhere for it. */
+  bad(hash: string): void
+}
+const madeHere = (): Promise<never> => Promise.reject(damaged('a part of a state that was made here is missing'))
+const NO_NODES: ReadNodes = { all: madeHere, here: madeHere, bad: () => undefined }
+/** A state that is kept somewhere: its root, and where its top part lies. Only the root is ever signed or compared. */
+export interface StateRef extends StatePart {
+  readonly root: string
+  /** Of its key, in a private domain (`StateKey`). */
+  readonly epoch?: number
+}
+/** The keys of a private domain's state, all from its group's key of one epoch: for the places in the tree, and to seal its parts. */
+export interface StateKey extends PlaceKey { readonly epoch: number; readonly seal: Uint8Array }
+
+export function stateKeyOf(epochKey: Uint8Array, epoch: number, logId: string, domain: string): StateKey {
+  const all = hkdfSha256(epochKey, utf8(logId), utf8(`chronolog/state ${domain}`), 96)
+  return { epoch, secret: all.slice(0, 32), inside: all.slice(32, 64), seal: all.slice(64) }
+}
+const NONCE = new Uint8Array(12)
+/** A key for each part: its digest names its content, so none ever seals two things. */
+const partKey = (key: StateKey, digest: Uint8Array): Uint8Array => hkdfSha256(key.seal, digest, utf8('part'), 32)
+
+const EMPTY = { topic: {}, program: {}, write: {}, results: {}, last: {}, imported: {} }
+const NOTHING: DomainRows = { topics: new TopicState(), programs: new Map(), writes: new Map(), results: new Map(), authors: new Map(), imported: new Set() }
+
+const resultRow = (r: WriteResult): unknown => [hexToBytes(r.factId), r.operationId, hexToBytes(r.authorHex), r.timeMs, r.result]
+const resultRows = ({ first, kept }: TopicResults): Map<number, unknown> => new Map(kept.map((r, i) => [first + i, resultRow(r)]))
+
+/** The entries of `after` that are others than in `before`, and the keys that went. */
+function moved<V>(before: ReadonlyMap<string, V>, after: ReadonlyMap<string, V>, same: (a: V, b: V) => boolean, change: (key: string, now: V, was: V | undefined) => void, gone: (key: string) => void): void {
+  for (const [key, now] of after) {
+    const was = before.get(key)
+    if (was === undefined || !same(was, now)) change(key, now, was)
+  }
+  for (const key of before.keys()) if (!after.has(key)) gone(key)
+}
+
+/** The edits that lead from the tree of `before` to that of `after`. What is the same object costs nothing. */
+function edits(before: DomainRows, after: DomainRows): Edit[] {
+  const out: Edit[] = []
+  for (const topic of after.topics.keys()) {
+    const now = after.topics.raw(topic) ?? null, was = before.topics.raw(topic) ?? null
+    if (!before.topics.has(topic)) out.push({ path: ['topic', topic], value: residentValue(now) })
+    else if (now !== was) for (const edit of changes(residentValue(was), residentValue(now), ['topic', topic])) out.push(edit)
+  }
+  for (const topic of before.topics.keys()) if (!after.topics.has(topic)) out.push({ path: ['topic', topic], gone: true })
+  const ids = (at: string, was: ReadonlyMap<string, string>, now: ReadonlyMap<string, string>): void => {
+    moved(was, now, (a, b) => a === b, (key, id) => out.push({ path: [at, key], value: hexToBytes(id) }), key => out.push({ path: [at, key], gone: true }))
+  }
+  ids('program', before.programs, after.programs)
+  ids('write', before.writes, after.writes)
+  moved(before.results, after.results, (a, b) => a === b, (topic, now, was) => {
+    const rows = resultRows(residentValue(now))
+    if (was === undefined) return void out.push({ path: ['results', topic], value: rows })
+    const { first, kept } = residentValue(was), held = new Map(kept.map((r, i) => [first + i, r]))
+    residentValue(now).kept.forEach((r, i) => {
+      const n = residentValue(now).first + i
+      if (held.get(n) !== r) for (const edit of changes(held.has(n) ? resultRow(held.get(n)!) : undefined, rows.get(n), ['results', topic, n])) out.push(edit)
+      held.delete(n)
+    })
+    for (const n of held.keys()) out.push({ path: ['results', topic, n], gone: true })
+  }, topic => out.push({ path: ['results', topic], gone: true }))
+  moved(before.authors, after.authors, (a, b) => a === b || (a.opId === b.opId && a.authorTimestampMs === b.authorTimestampMs),
+    (author, head) => out.push({ path: ['last', hexToBytes(author)], value: [hexToBytes(head.opId), head.authorTimestampMs] }), author => out.push({ path: ['last', hexToBytes(author)], gone: true }))
+  for (const id of after.imported) if (!before.imported.has(id)) out.push({ path: ['imported', hexToBytes(id)], value: true })
+  for (const id of before.imported) if (!after.imported.has(id)) out.push({ path: ['imported', hexToBytes(id)], gone: true })
+  return out
+}
+
+/** A map as the tree gives it: with text keys only it is an object, and so is an empty one. */
+const entriesOf = (value: unknown): [unknown, unknown][] => value instanceof Map ? [...value as Map<unknown, unknown>] : Object.entries(value as object)
+
+const hexOf = (value: unknown): string => {
+  if (!(value instanceof Uint8Array) || value.length !== 32) throw damaged('an id has 32 bytes')
+  return bytesToHex(value)
+}
+
+function readResults(topic: string, value: unknown): TopicResults {
+  const rows = entriesOf(value).map(([n, row]) => {
+    if (!Number.isSafeInteger(n) || !Array.isArray(row) || row.length !== 5) throw damaged(`the results of ${topic}`)
+    const [factId, operationId, author, timeMs, result] = row as unknown[]
+    if (typeof operationId !== 'string' || typeof timeMs !== 'number' || !(author instanceof Uint8Array)) throw damaged(`the results of ${topic}`)
+    return { n: n as number, result: { factId: hexOf(factId), operationId, authorHex: bytesToHex(author), timeMs, result } }
+  }).sort((a, b) => a.n - b.n)
+  const first = rows[0]?.n ?? 0
+  if (rows.some((r, i) => r.n !== first + i)) throw damaged(`the results of ${topic}`)
+  return { first, kept: rows.map(r => r.result) }
+}
+
+interface Point { readonly rows: DomainRows; readonly tree: PartsTree }
+
+/** How many topics the two have as different objects: a look at none of the values. */
+function apart(a: DomainRows, b: DomainRows): number {
+  let n = Math.abs(a.topics.size - b.topics.size)
+  for (const topic of b.topics.keys()) if (a.topics.raw(topic) !== b.topics.raw(topic)) n++
+  return n
+}
+
+/** A part of a state as content, to be kept under its hash. */
+export interface StateNode extends CasNode { readonly hash: string }
+
+export class DomainTree {
+  readonly #key: StateKey | undefined
+  readonly #parts: StateParts
+  readonly #nodes: ReadNodes
+  /** The states it has a tree of, the one asked for last at the end: the final state and the one shown go on side by side. */
+  #points: Point[]
+  /** What `topicRoot` said last of each topic. */
+  readonly #topicRoots = new Map<string, { readonly of: readonly unknown[]; readonly root: string }>()
+  /** Parts under way, by digest: two readers wait for the same ones. */
+  readonly #loading = new Map<string, Promise<void>>()
+  #wanted: Uint8Array[] = []
+  #request: Promise<void> | null = null
+  /** Where parts lie, by digest: the top ones, and by the parts that name them the others. */
+  readonly #tops = new Map<string, StatePart>()
+  readonly #links = new Map<string, { readonly hash: string; readonly links: readonly StatePart[] }>()
+  /** Trees that somebody reads from right now, and those of them to be given back after that. */
+  readonly #read = new Map<number, number>()
+  readonly #over = new Set<PartsTree>()
+  /** Values just read for pages that take them now (`loadHere`). */
+  readonly #given = new Map<unknown, unknown>()
+
+  /** The tree of a domain that begins. `nodes` gives the parts of the states it opens (`open`). */
+  constructor(key?: StateKey, nodes: ReadNodes = NO_NODES) {
+    this.#key = key
+    this.#nodes = nodes
+    this.#parts = stateParts(key === undefined ? undefined : { all: new Map([[key.epoch, key]]), write: key.epoch })
+    this.#points = [{ rows: NOTHING, tree: this.#parts.of(EMPTY) }]
+  }
+
+  /** A state that is kept somewhere, as `rows` to start a fold from (`DomainFoldEngine.start`). */
+  async open(ref: StateRef): Promise<DomainRows> {
+    const held = this.#points.find(p => bytesToHex(p.tree.root) === ref.root)
+    if (held !== undefined) return held.rows
+    this.#tops.set(ref.root, ref)
+    const tree = this.#parts.open(hexToBytes(ref.root))
+    return this.#reading(tree, async () => {
+      const [names, programs, writes, results, last, imported] = await Promise.all([
+        this.#at(tree, ['topic'], 'keys'), this.#at(tree, ['program']), this.#at(tree, ['write']), this.#at(tree, ['results'], 'keys'), this.#at(tree, ['last']), this.#at(tree, ['imported']),
+      ])
+      const topics = new TopicState()
+      for (const topic of (names as string[]).sort()) topics.set(topic, this.#page(tree, ['topic', topic], rows => rows.topics.raw(topic), value => value))
+      const ids = (value: unknown) => new Map(entriesOf(value).map(([topic, id]) => [topic as string, hexOf(id)]))
+      const rows: DomainRows = {
+        topics, programs: ids(programs), writes: ids(writes),
+        results: new Map((results as string[]).map(topic => [topic, this.#page(tree, ['results', topic], rows => rows.results.get(topic), value => readResults(topic, value))])),
+        authors: new Map(entriesOf(last).map(([author, head]): [string, DomainAuthorHead] => {
+          const [id, time] = Array.isArray(head) ? head as unknown[] : []
+          if (typeof time !== 'number') throw damaged('the last write of an author')
+          return [hexOf(author), { opId: hexOf(id), authorTimestampMs: time }]
+        })),
+        imported: new Set(entriesOf(imported).map(([id]) => hexOf(id))),
+      }
+      this.#keep({ rows, tree })
+      return rows
+    })
+  }
+
+  /** A value of the state `tree`, loaded when somebody asks for it: from the newest state that still holds it, since the parts of older ones may be gone. */
+  #page<T>(tree: PartsTree, path: readonly [string, string], held: (rows: DomainRows) => unknown, read: (value: unknown) => T): TopicPage<T> {
+    const root = tree.root
+    const page: TopicPage<T> = new TopicPage(path[1], async () => {
+      if (this.#given.has(page)) return read(this.#given.get(page))
+      const from = this.#points.findLast(p => held(p.rows) === page)?.tree
+      if (from !== undefined) return this.#reading(from, async () => read(await this.#at(from, path)))
+      const opened = this.#parts.open(root)
+      return this.#reading(opened, async () => read(await this.#at(opened, path))).finally(() => { this.#drop(opened) })
+    })
+    return page
+  }
+
+  /** Loads what `rows` still lacks and is on this device: it asks nobody else. */
+  async loadHere(rows: DomainRows): Promise<void> {
+    const tree = this.#point(rows).tree
+    await this.#reading(tree, async () => {
+      let left = [...rows.topics.keys()].flatMap(topic => ([['topic', rows.topics.raw(topic)], ['results', rows.results.get(topic)]] as const).flatMap(([at, page]) => page instanceof TopicPage && !page.resident ? [{ page, path: [at, topic] }] : []))
+      while (left.length > 0) {
+        const wanted = new Map<string, { digest: Uint8Array; hash: string }>(), more: { of: typeof left[number]; names: string[] }[] = [], ready: TopicPage[] = []
+        for (const of of left) {
+          const answer = this.#parts.whole(tree, of.path)
+          if (answer.found === 'value') { this.#given.set(of.page, answer.value); ready.push(of.page) }
+          else if (answer.found !== false) more.push({ of, names: answer.digests.map(digest => { const name = bytesToHex(digest); wanted.set(name, { digest, hash: this.#placeOf(digest).hash }); return name }) })
+        }
+        try { await Promise.all(ready.map(page => page.hydrate())) } finally { for (const page of ready) this.#given.delete(page) }
+        const asked = [...wanted], nodes = await this.#nodes.here(asked.map(([, { hash }]) => hash)), lacking = new Set<string>()
+        asked.forEach(([name, { digest, hash }], i) => { const node = nodes[i] ?? null
+          try { if (node !== null) this.#take(digest, hash, node) } catch { this.#nodes.bad(hash); lacking.add(name) }
+          if (node === null) lacking.add(name)
+        })
+        left = more.filter(({ names }) => !names.some(name => lacking.has(name))).map(({ of }) => of)
+      }
+    })
+  }
+
+  async #reading<T>(tree: PartsTree, run: () => Promise<T>): Promise<T> {
+    this.#read.set(tree.id, (this.#read.get(tree.id) ?? 0) + 1)
+    try { return await run() } finally {
+      const left = this.#read.get(tree.id)! - 1
+      if (left > 0) this.#read.set(tree.id, left)
+      else {
+        this.#read.delete(tree.id)
+        if (this.#over.delete(tree)) this.#parts.release(tree)
+      }
+    }
+  }
+  #drop(tree: PartsTree): void {
+    if (this.#read.has(tree.id)) this.#over.add(tree)
+    else this.#parts.release(tree)
+  }
+
+  /** What stands at `path`, with the parts loaded that it lacks. */
+  async #at(tree: PartsTree, path: Path, look: 'whole' | 'keys' = 'whole'): Promise<unknown> {
+    for (;;) {
+      const answer = this.#parts[look](tree, path)
+      if (answer.found === false) throw damaged(`nothing stands at ${path.join('/')}`)
+      if (answer.found === 'value') return answer.value
+      await this.#fetch(answer.digests)
+    }
+  }
+
+  async #fetch(digests: readonly Uint8Array[]): Promise<void> {
+    for (const digest of digests) {
+      const name = bytesToHex(digest)
+      if (this.#loading.has(name)) continue
+      // What is asked for side by side goes in one request
+      this.#request ??= Promise.resolve().then(() => this.#send())
+      this.#wanted.push(digest)
+      const one = this.#request.finally(() => { this.#loading.delete(name) })
+      one.catch(() => undefined)
+      this.#loading.set(name, one)
+    }
+    await Promise.all(digests.map(d => this.#loading.get(bytesToHex(d))))
+  }
+
+  async #send(): Promise<void> {
+    const digests = this.#wanted.splice(0)
+    this.#request = null
+    const places = digests.map(d => this.#placeOf(d).hash), nodes = await this.#nodes.all(places)
+    const bad: number[] = []
+    digests.forEach((digest, i) => { try { this.#take(digest, places[i]!, nodes[i]!) } catch { bad.push(i) } })
+    if (bad.length === 0) return
+    for (const i of bad) this.#nodes.bad(places[i]!)
+    const again = await this.#nodes.all(bad.map(i => places[i]!))
+    bad.forEach((i, n) => { this.#take(digests[i]!, places[i]!, again[n]!) })
+  }
+
+  #placeOf(digest: Uint8Array): StatePart {
+    const named = this.#parts.placeOf(digest)
+    const part = named === null ? this.#tops.get(bytesToHex(digest)) : this.#links.get(bytesToHex(named.node))?.links[named.at]
+    if (part === undefined) throw damaged('a part that nobody named')
+    return part
+  }
+
+  #take(digest: Uint8Array, hash: string, node: CasNode): void {
+    const part = decodeStateNode(node)
+    if (part === null) throw damaged('not a part of a state')
+    let bytes = part.bytes
+    try { if (this.#key !== undefined) bytes = aes256GcmOpenSync(partKey(this.#key, digest), NONCE, new Uint8Array(), bytes) } catch { throw damaged('a part under another key') }
+    this.#parts.load(digest, bytes)
+    this.#links.set(bytesToHex(digest), { hash, links: part.links })
+  }
+
+  #keep(point: Point): Point {
+    this.#points.push(point)
+    while (this.#points.length > 2) this.#drop(this.#points.shift()!.tree)
+    return point
+  }
+
+  /** Whether all of `rows` is in memory. */
+  static whole(rows: DomainRows): boolean {
+    const there = (held: unknown): boolean => !(held instanceof TopicPage) || held.resident
+    return [...rows.topics.keys()].every(topic => there(rows.topics.raw(topic)) && there(rows.results.get(topic)))
+  }
+
+  /** The point for `rows`, made from the nearest one there is. */
+  #point(rows: DomainRows): Point {
+    const point = this.#points.reduce((a, b) => apart(b.rows, rows) <= apart(a.rows, rows) ? b : a), list = edits(point.rows, rows)
+    this.#points = this.#points.filter(p => p !== point)
+    if (list.length === 0) return this.#keep({ rows, tree: point.tree })
+    const tree = this.#parts.with(point.tree, list)
+    this.#points.push(point)
+    // Names and rows are all there, and a topic is loaded whole before it changes
+    if ('found' in tree) throw damaged('a part of a state that changed was not loaded')
+    return this.#keep({ rows, tree })
+  }
+
+  /** The root of `rows`. */
+  root(rows: DomainRows): Uint8Array { return this.#point(rows).tree.root }
+
+  /** One digest over all that a query of `topic` can read of it: state, results, program and last write. */
+  topicRoot(rows: DomainRows, topic: string): string {
+    const now = [rows.topics.raw(topic), rows.results.get(topic), rows.programs.get(topic), rows.writes.get(topic)] as const
+    const held = this.#topicRoots.get(topic)
+    if (held?.of.every((v, i) => v === now[i]) === true) return held.root
+    const { tree } = this.#point(rows)
+    const digests = ['topic', 'results', 'program', 'write'].map(at => {
+      const digest = this.#parts.digest(tree, [at, topic])
+      if (digest !== null && 'found' in digest) throw damaged('a part on the way was not loaded')
+      return digest ?? new Uint8Array(32)
+    })
+    const root = bytesToHex(sha256Sync(concatBytes(...digests)))
+    this.#topicRoots.set(topic, { of: now, root })
+    return root
+  }
+
+  /** `rows` as content: where the state lies, and its parts that were not handed out before, those that others name first. The caller keeps them. */
+  save(rows: DomainRows): { readonly ref: StateRef; readonly nodes: readonly StateNode[] } {
+    const { tree } = this.#point(rows), parts = this.#parts.write(tree)
+    if ('found' in parts) throw damaged('a part of a state that changed was not loaded')
+    const made: StatePart[] = [], nodes: StateNode[] = []
+    for (const { digest, bytes, links, level, near } of parts) {
+      const at = links.map((link: PartLink): StatePart => {
+        const part = 'made' in link ? made[link.made] : 'node' in link ? this.#links.get(bytesToHex(link.node))?.links[link.at] : this.#tops.get(bytesToHex(link.digest))
+        if (part === undefined) throw damaged('a part that nobody named')
+        return part
+      })
+      const { bytes: content, links: names, prepared: { hash } } = encodeStateNode(this.#key === undefined ? bytes : aes256GcmSealSync(partKey(this.#key, digest), NONCE, new Uint8Array(), bytes), at)
+      made.push({ hash, level, near })
+      nodes.push({ hash, bytes: content, links: names })
+      this.#links.set(bytesToHex(digest), { hash, links: at })
+    }
+    const root = bytesToHex(tree.root)
+    if (made.length > 0) this.#tops.set(root, made.at(-1)!)
+    const top = this.#tops.get(root)
+    if (top === undefined) throw damaged('the top part was never written')
+    return { ref: { root, hash: top.hash, level: top.level, near: top.near, ...(this.#key === undefined ? {} : { epoch: this.#key.epoch }) }, nodes }
+  }
+
+  /**
+   * From here on the caller keeps no parts but those of `rows`: others are handed out again when a state needs them. The answer is for when it knows which parts
+   * stayed, and forgets where the others were.
+   */
+  onlyKept(rows: DomainRows): (kept: ReadonlySet<string>) => void {
+    if (this.#parts.begin(this.#point(rows).tree) !== null) throw damaged('a part of a state that changed was not loaded')
+    const before = [this.#tops, this.#links].map(places => [places, [...places.keys()]] as const)
+    return kept => { for (const [places, digests] of before) for (const digest of digests) if (!kept.has(places.get(digest)?.hash ?? '')) places.delete(digest) }
+  }
+
+  close(): void {
+    for (const point of this.#points.splice(0)) this.#parts.release(point.tree)
+    this.#parts.close()
+  }
+}
+
+/** The root of a fold's state, made from all of it, so every value has to be there. For comparing two; a session's own tree follows its fold. */
+export function stateRootOf(fold: { rows(): DomainRows }): string {
+  const tree = new DomainTree()
+  try { return bytesToHex(tree.root(fold.rows())) } finally { tree.close() }
+}

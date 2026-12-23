@@ -1,7 +1,7 @@
 import type { JsonValue } from '@chronolog/protocol'
 import type { DomainProgram, EncryptedFactEnvelope, SignedFact } from '@chronolog/kernel'
 import { MemoryBytesStore } from '@chronolog/records'
-import { LogSession, domainLabel, type AnchorStatement, type DomainLogGenesis, type LogPrincipalIdentity, type LogServiceApi, type SequenceCertificate } from '@chronolog/peer-session'
+import { LogSession, domainLabel, type AnchorStatement, type DomainLogGenesis, type LogPrincipalIdentity, type LogServiceApi, type SequenceCertificate, stateRootOf } from '@chronolog/peer-session'
 import { TraceRecorder } from './tla.js'
 
 /** Deterministic Mulberry32 PRNG for 100% seed-reproducible simulations. */
@@ -362,7 +362,7 @@ export class DstCluster {
         // The authority domain has no fold engine: its state is the set of authority facts held
         byPeer.set(peer.id, spec.domain === 'authority'
           ? [...(peer.session.authority?.facts().keys() ?? [])].sort().join(',')
-          : peer.session.getEngine(spec.domain).computeStateRoot())
+          : stateRootOf(peer.session.getEngine(spec.domain)))
       }
     }
     for (const [domain, byPeer] of roots) {

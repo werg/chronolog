@@ -1,36 +1,27 @@
-import { bytesToHex, sha256Sync } from '@chronolog/canonical'
-import { ProllyMemoryTree, type ProllyEntry } from '@chronolog/prolly'
-import { encodeKernelCbor } from './cbor-helper.js'
-
-// Only local fold caches can supply these references. They never cross a
-// checkpoint, reducer or wire boundary. Cloned cuts share a single load.
-export class TopicPage {
-  #value?: { data: unknown }
+/** A value that is still in storage: a topic's state or its results, where a domain was opened without them. Cloned cuts share a single load. */
+export class TopicPage<T = unknown> {
+  #value?: { readonly data: T }
   #pending?: Promise<void> | undefined
 
-  constructor(readonly digest: string, private readonly load: () => Promise<unknown>) {}
+  /** `load` answers for its value: what it gives is what stands under the domain's root. */
+  constructor(readonly name: string, private readonly load: () => Promise<T>) {}
   get resident(): boolean { return this.#value !== undefined }
-  read(): unknown {
+  read(): T {
     if (!this.#value) throw new TopicPageMiss(this)
     return this.#value.data
   }
   async hydrate(): Promise<void> {
     if (this.#value) return
-    return this.#pending ??= this.load().then(data => {
-      if (topicDigest(data) !== this.digest) throw Error('FOLD_PAGE_CORRUPT:' + this.digest)
-      this.#value = { data }
-    }).finally(() => { this.#pending = undefined })
+    return this.#pending ??= this.load().then(data => { this.#value = { data } }).finally(() => { this.#pending = undefined })
   }
 }
 
 export class TopicPageMiss extends Error {
-  constructor(readonly page: TopicPage) { super('TOPIC_NOT_RESIDENT:' + page.digest) }
+  constructor(readonly page: TopicPage) { super('TOPIC_NOT_RESIDENT:' + page.name) }
 }
 
-/** The digest of a topic's state: of its encoding. */
-export function topicDigest(value: unknown): string {
-  return value instanceof TopicPage ? value.digest : bytesToHex(sha256Sync(encodeKernelCbor(value)))
-}
+/** What `held` is, or was loaded as. */
+export const residentValue = <T>(held: T | TopicPage<T>): T => held instanceof TopicPage ? held.read() : held
 
 // Reducer hosts can mirror immutable values without invoking the isolation
 // getter, which would both copy the value and count a read the VM never made.
@@ -100,58 +91,5 @@ export class TopicState implements ReadonlyMap<string, unknown> {
   [Symbol.iterator]() { return this.entries() }
   forEach(fn: (value: unknown, key: string, map: ReadonlyMap<string, unknown>) => void, receiver?: unknown): void {
     for (const [key, value] of this) fn.call(receiver, value, key, this)
-  }
-}
-
-// The same tree commits a fresh fold, an imported checkpoint and an incremental
-// update. Fixed-size value digests keep large payloads out of branch updates.
-export class FoldCommitment {
-  #tree?: ProllyMemoryTree
-  #topics = new Set<string>()
-  #authors = new Set<string>()
-  #imports = new Set<string>()
-  #topicHashes = new Map<string, string>()
-
-  clone(): FoldCommitment {
-    const next = new FoldCommitment()
-    if (this.#tree) {
-      next.#tree = this.#tree
-      next.#topics = new Set(this.#topics)
-      next.#authors = new Set(this.#authors)
-      next.#imports = new Set(this.#imports)
-      next.#topicHashes = new Map(this.#topicHashes)
-    }
-    return next
-  }
-
-  topic(name: string): void { if (this.#tree) this.#topics.add(name) }
-  author(id: string): void { if (this.#tree) this.#authors.add(id) }
-  imported(id: string): void { if (this.#tree) this.#imports.add(id) }
-  topicHash(name: string): string | null { return this.#topicHashes.get(name) ?? null }
-
-  root(topics: ReadonlySet<string>, entry: (topic: string) => unknown,
-    authors: ReadonlyMap<string, { opId: string; authorTimestampMs: number }>, imported: ReadonlySet<string>): string {
-    if (this.#tree && !(this.#topics.size || this.#authors.size || this.#imports.size)) return this.#tree.root
-    const rows: ProllyEntry[] = []
-    const add = (kind: string, name: string, value: unknown): Uint8Array => {
-      const digest = sha256Sync(encodeKernelCbor(value))
-      rows.push({ key: encodeKernelCbor([kind, name]), value: digest })
-      return digest
-    }
-    for (const name of this.#tree ? this.#topics : topics) {
-      this.#topicHashes.set(name, bytesToHex(add('topic', name, entry(name))))
-    }
-    for (const id of this.#tree ? this.#authors : authors.keys()) {
-      const head = authors.get(id)!
-      add('author', id, [head.opId, head.authorTimestampMs])
-    }
-    for (const id of this.#tree ? this.#imports : imported) add('import', id, true)
-    this.#tree = this.#tree
-      ? this.#tree.mutate(rows.map(row => ({ type: 'set' as const, ...row })))
-      : ProllyMemoryTree.build(rows, { domain: 'chronolog/domain-state/v1', keyMode: 'order-keyed' })
-    this.#topics.clear()
-    this.#authors.clear()
-    this.#imports.clear()
-    return this.#tree.root
   }
 }

@@ -614,6 +614,9 @@ export class AnchorBook {
     return out
   }
 
+  /** Whether a statement held waits for one before it. */
+  hasGap(): boolean { return [...this.#chains.values()].some(c => c.waiting.size > 0) }
+
   /** Every statement held, by its hash (`anchorStatementHash`). */
   held(): ReadonlyMap<string, AnchorStatement> { return this.#held }
 

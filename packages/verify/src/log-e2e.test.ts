@@ -24,6 +24,7 @@ import {
   notaryPolicy,
   ProgramRejectedError,
   reconcilePeerSessions,
+  stateRootOf,
 } from '@chronolog/peer-session'
 import type { DomainProgram, HostRequestAction, LogPrincipalIdentity } from '@chronolog/peer-session'
 
@@ -312,7 +313,7 @@ describe('End-to-End Log Service & Session Acceptance Suite', () => {
     expect(p2p.a.factsSent).toBeGreaterThanOrEqual(6)
     expect(p2p.a.factsReceived).toBe(6)
     expect(p2p.b.factsReceived).toBe(p2p.a.factsSent)
-    expect(peerB.getEngine('app').computeStateRoot()).toBe(peerC.getEngine('app').computeStateRoot())
+    expect(stateRootOf(peerB.getEngine('app'))).toBe(stateRootOf(peerC.getEngine('app')))
 
     // Sealed author times: Negentropy strictly keys by (0, factId)
     const hiddenPeer = makePeer(carol, true)
@@ -331,9 +332,9 @@ describe('End-to-End Log Service & Session Acceptance Suite', () => {
     const hostRec = await peerA.reconcileWithHost('app')
     expect(hostRec.hostMissingIds).toHaveLength(0)
 
-    const rootA = peerA.getEngine('app').computeStateRoot()
-    const rootB = peerB.getEngine('app').computeStateRoot()
-    const rootC = peerC.getEngine('app').computeStateRoot()
+    const rootA = stateRootOf(peerA.getEngine('app'))
+    const rootB = stateRootOf(peerB.getEngine('app'))
+    const rootC = stateRootOf(peerC.getEngine('app'))
     expect(rootA).toBe(rootB)
     expect(rootB).toBe(rootC)
 
@@ -712,7 +713,7 @@ describe('End-to-End Log Service & Session Acceptance Suite', () => {
     // checkpoint claim names: this claim's root is not that state, so the fork neither adopts nor retains it
     const refolded = await parentSession.foldForkBase(forkBase)
     expect(refolded.kind).toBe('folded')
-    expect(persistentFork.descriptor.stateRoot).toBe(refolded.kind === 'folded' ? refolded.engine.computeStateRoot() : null)
+    expect(persistentFork.descriptor.stateRoot).toBe(refolded.kind === 'folded' ? stateRootOf(refolded.engine) : null)
     expect(persistentFork.descriptor.stateRoot).not.toBe(sharedCpRoot)
     expect(persistentFork.childLogId).toBeDefined()
     expect(persistentFork.inheritedGroupKeys?.get(groupId)?.get(1)).toEqual(epoch1Key)

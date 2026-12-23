@@ -17,7 +17,7 @@ import { describe, expect, it } from 'vitest'
 import fc from 'fast-check'
 import { utf8 } from '@chronolog/canonical'
 import { MemoryBytesStore } from '@chronolog/records'
-import { LogApplicationSession, LogService, QUICKJS_INTERPRETER_REF, admitPrincipal, createLog, createLogIdentity, bindingProgramHash } from '@chronolog/peer-session'
+import { LogApplicationSession, LogService, QUICKJS_INTERPRETER_REF, admitPrincipal, createLog, createLogIdentity, bindingProgramHash, stateRootOf } from '@chronolog/peer-session'
 import { bindLogEffects, createTransactionalEffectSink, effectPayloadDigest, type EffectSink } from '@chronolog/peer-session/effects'
 
 const PAYMENTS = `export default {
@@ -167,7 +167,7 @@ describe('page-log effects and binding configs (Layer 3)', () => {
       await replica.sync()
       expect(replica.session.programOf('app', 't')!.hash).toBe(app.session.programOf('app', 't')!.hash)
       expect(replica.topic('t')).toEqual(app.topic('t'))
-      expect(replica.session.getEngine('app').computeStateRoot()).toBe(app.session.getEngine('app').computeStateRoot())
+      expect(stateRootOf(replica.session.getEngine('app'))).toBe(stateRootOf(app.session.getEngine('app')))
       await replica.close()
       await app.close()
     }), { numRuns: 5 })

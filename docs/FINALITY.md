@@ -824,8 +824,8 @@ authority starts from the genesis the page was opened with, so the device knows 
 before anything arrives.
 
 Links carry facts, statements, keys, registry program bodies and checkpoints, not other content:
-a topic's reducer module that is not already in the device's store (a public checkpoint carries its
-working set) and blobs are still fetched from the service by hash. A device that reaches no service
+a topic's reducer module that is not already in the device's store (a checkpoint brings its
+programs along) and blobs are still fetched from the service by hash. A device that reaches no service
 at all reads a domain over its links only once those are held.
 
 ### Service connection: one hibernating socket

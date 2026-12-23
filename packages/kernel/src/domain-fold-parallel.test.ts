@@ -66,7 +66,7 @@ describe('DomainFoldEngine: the parallel window', () => {
     const par = appending(['a', 'b'], { parallel: true }), ser = appending(['a', 'b'], { parallel: false })
     expect(await par.e.fold(batch(facts))).toEqual(await ser.e.fold(batch(facts)))
     expect(par.e.exportState()).toEqual(ser.e.exportState())
-    expect(par.e.computeStateRoot()).toBe(ser.e.computeStateRoot())
+    expect(par.e.exportState()).toEqual(ser.e.exportState())
     // b3 started before a2, which waited for a1 to commit, and each ran once
     expect(par.starts.indexOf('b3')).toBeLessThan(par.starts.indexOf('a2'))
     expect(par.starts.filter(c => c === 'a2')).toHaveLength(1)
@@ -149,10 +149,10 @@ describe('DomainFoldEngine: derived applies', () => {
     ] as const
     for (const [name, f, authority, reason] of cases) {
       const { e } = applying({ parallel: false })
-      const before = e.computeStateRoot()
+      const before = e.exportState()
       const res = await e.fold(batch([f], authority))
       expect(res.map(o => [o.status, o.reason]), name).toEqual([['rejected', reason]])
-      expect(e.computeStateRoot(), name).toBe(before)
+      expect(e.exportState(), name).toEqual(before)
       expect(e.getTopicState('src'), name).toEqual({})
       expect(e.getTopicState('dst'), name).toEqual([])
       expect(e.getTopicLastOp('dst'), name).toBeNull()
@@ -207,7 +207,7 @@ describe('DomainFoldEngine: results', () => {
       par.calls.length = 0
       expect(await par.e.fold(batch(facts))).toEqual(await ser.e.fold(batch(facts)))
       expect(par.e.exportState()).toEqual(ser.e.exportState())
-      expect(par.e.computeStateRoot()).toBe(ser.e.computeStateRoot())
+      expect(par.e.exportState()).toEqual(ser.e.exportState())
     }
     return par
   }
@@ -227,9 +227,9 @@ describe('DomainFoldEngine: results', () => {
     const next = answering({ parallel: true }).e
     next.importState(e.exportState())
     expect(next.getTopicResults('os')).toEqual(e.getTopicResults('os'))
-    expect(next.computeStateRoot()).toBe(e.computeStateRoot())
+    expect(next.exportState()).toEqual(e.exportState())
     next.importState({ ...e.exportState(), results: [] })
-    expect(next.computeStateRoot()).not.toBe(e.computeStateRoot())
+    expect(next.exportState()).not.toEqual(e.exportState())
   })
 
   it('runs a command again behind a change of the state it read, however it went before', async () => {

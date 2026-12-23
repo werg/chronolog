@@ -3,7 +3,7 @@ import fc from 'fast-check'
 import { utf8 } from '@chronolog/canonical'
 import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
 import { QuickJsSandbox, seedStandardModules } from '@chronolog/materializer'
-import { LogService, LogSession, admitPrincipal, createLog, createLogIdentity } from '@chronolog/peer-session'
+import { LogService, LogSession, admitPrincipal, createLog, createLogIdentity, stateRootOf } from '@chronolog/peer-session'
 import { createSqliteCasDriver } from 'chronolog-db'
 
 type Identity = ReturnType<typeof createLogIdentity>
@@ -268,7 +268,7 @@ describe('SQLite-CAS + FTS5 + sqlite-vec + chronolog/rls stateful fuzz suite on 
           await admin.syncWithHost()
           await replica.syncWithHost()
           const a = admin.getEngine('app'), b = replica.getEngine('app')
-          expect(b.computeStateRoot()).toBe(a.computeStateRoot())
+          expect(stateRootOf(b)).toBe(stateRootOf(a))
           expect(outcomesOf(replica)).toEqual(outcomesOf(admin))
           expect(a.listOutcomes()).toHaveLength(writes.length + 1)
 

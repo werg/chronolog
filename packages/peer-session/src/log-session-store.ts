@@ -1,20 +1,23 @@
 import { type CheckpointBaseRecord, type LogCheckpointBase, readCheckpointBaseRecord } from './log-session-checkpoint-format.js'
-import { FoldPages } from './log-fold-pages.js'
-import type { FoldSnapshotPart, FoldWrite, LogFoldSnapshot } from './log-session-fold-snapshot.js'
+import { KeptParts } from './kept-parts.js'
+import { ownBaseOn, partsNamed, type LogFoldSnapshot } from './log-session-fold-snapshot.js'
 import { ofThisBuild, type StoredGenesis } from './log-session-storage.js'
 import type { DomainLogGenesis, LogCheckpoint, StoredLogEntry } from './log-session-types.js'
 import type { AnchorStatement } from './log-anchors.js'
+import { AUTHORITY_DOMAIN } from './datalog-authority.js'
 import type { SequenceCertificate } from './settled-sequence.js'
 import type { SettledBatch } from './sequence-runtime.js'
 /** Durable device state: genesis, entries as received and bodies, anchor statements, checkpoints, service cursors, unsent facts and private keys. */
-import type { EncryptedFactEnvelope, SignedFact, TopicPage } from '@chronolog/kernel'
+import type { EncryptedFactEnvelope, SignedFact } from '@chronolog/kernel'
 import { decodeKernelCbor, decodeSignedFact, encodeKernelCbor, encodeSignedFact } from '@chronolog/kernel'
-import { BYTES_STORE_CONDITIONAL_BATCH_LIMIT, deleteBytesMany, writeBytesMany, type BytesStore, type BytesStoreEntry } from '@chronolog/records'
+import { BYTES_STORE_CONDITIONAL_BATCH_LIMIT, deleteBytesMany, readBytesMany, writeBytesMany, type BytesStore, type BytesStoreEntry } from '@chronolog/records'
 import { bytesToHex, sha256Sync } from '@chronolog/canonical'
 import { CHRONOLOG_PROTOCOL } from '@chronolog/protocol'
 
 const seg = (s: string): string => encodeURIComponent(s)
 const pad = (n: number): string => String(n).padStart(15, '0')
+/** The time or height in the key of a row of the log. */
+const placeOf = (key: string, prefix: string): number => Number(key.slice(prefix.length + 1, prefix.length + 16))
 /** A short key part distinguishing two statements at one place of a chain (an equivocation keeps both). */
 const bytesKey = (b: Uint8Array): string => Array.from(b.subarray(0, 8), x => x.toString(16).padStart(2, '0')).join('')
 const writeFailure = (err: unknown): Error => err instanceof Error ? err : new Error('LOG_SESSION_STORE_WRITE_FAILED', { cause: err })
@@ -113,16 +116,33 @@ export type { LogCheckpointBase }
 export interface StoredCertificate { readonly certificate: SequenceCertificate; readonly digest: string; readonly by: readonly string[] }
 /** Where this device's pulls from the service got to in a domain (the service's own opaque cursors). */
 export interface ServiceCursor { readonly entries: string; readonly anchors: string }
-export interface LoadedSessionState {
+/** What the store holds of a domain's log, or of what follows the state a device starts from. */
+export interface LoadedDomain {
+  readonly facts: ReadonlyMap<string, SignedFact>
   readonly received: readonly StoredLogEntry[]
+  /** Original device clock time per locally authored command fact. Null means explicitly dated. */
+  readonly origins: ReadonlyMap<string, number | null>
   readonly anchors: readonly AnchorStatement[]
-  /** Certificates of `settled-sequence` domains, and each domain's settled batches (`SessionLanes`). */
+  /** Certificates of a `settled-sequence` domain, and its settled batches (`SessionLanes`). */
   readonly certificates: readonly StoredCertificate[]
-  readonly batches: ReadonlyMap<string, readonly SettledBatch[]>
+  readonly batches: readonly SettledBatch[]
+}
+/** `LogSessionStore.earlierRows`. */
+export interface EarlierRows {
+  readonly facts: readonly { readonly id: string; readonly t: number; readonly fact: SignedFact }[]
+  readonly entries: readonly { readonly id: string; readonly t: number; readonly entry: StoredLogEntry }[]
+  readonly statements: readonly AnchorStatement[]
+}
+/** A time and a height a domain is read after.
+export interface LoadAfter { readonly throughMs: number; readonly height?: number }
+export interface LoadedSessionState {
+  readonly domains: ReadonlyMap<string, LoadedDomain>
   /** Per `settled-sequence` domain, the entries no replica can read as a fact. */
   readonly voidEntries: ReadonlyMap<string, readonly string[]>
   /** `null`: a stored base whose header no longer hashes to its root, or of another record format. */
   readonly checkpointBases: ReadonlyMap<string, LogCheckpointBase | null>
+  /** The state of its own fold that this device starts a domain from (`OwnBase`), where one stands on the base above. */
+  readonly ownBases: ReadonlyMap<string, LogCheckpointBase>
   /**
    * The checkpoint this device offers linked peers, by domain (`LogSession.peerCheckpoint`): its
    * claim and where its bundle is. Not trusted on reading back: a peer it is sent to checks it.
@@ -134,22 +154,25 @@ export interface LoadedSessionState {
   readonly foldSnapshots: ReadonlyMap<string, LogFoldSnapshot>
   readonly serviceCursors: ReadonlyMap<string, ServiceCursor>
   readonly genesis: DomainLogGenesis
-  readonly facts: ReadonlyMap<string, ReadonlyMap<string, SignedFact>>
   readonly outbox: readonly StoredOutboxItem[]
   readonly quotaRefusals: readonly StoredQuotaRefusal[]
-  /** Original device clock time per locally authored command fact. Null means explicitly dated. */
-  readonly origins: ReadonlyMap<string, number | null>
   readonly disproofs: readonly StoredDisproof[]
   readonly groupKeys: readonly { readonly group: string; readonly epoch: number; readonly key: Uint8Array; readonly pseudonymSeed?: Uint8Array }[]
   /** Builds this device made: build key (`buildKey`) to stored program. */
   readonly builds: ReadonlyMap<string, string>
 }
 
+/**
+ * Two kinds of rows. Under `ls/<log>/` stands what a session reads whole when it opens. The log
+ * itself grows for good, so it stands under `le/<log>/<domain>/` in the order of its times (`t`) and
+ * of its batches (`h`): a device reads only what follows the state it starts from, and the rest when
+ * somebody asks for it.
+ */
 export class LogSessionStore {
   readonly #store: BytesStore
   readonly #prefix: string
   readonly #logId: string
-  readonly #pages = new Map<string, FoldPages>()
+  readonly #parts = new Map<string, KeptParts>()
   #chain: Promise<void> = Promise.resolve()
   #failure: unknown = null
   #outboxSeq = 0
@@ -178,15 +201,19 @@ export class LogSessionStore {
     })
   }
 
-  #put(key: string, value: unknown, prefix = this.#prefix): void {
+  #put(key: string, value: unknown): void { this.#putAt(this.#prefix + key, value) }
+
+  #putAt(key: string, value: unknown): void {
     const bytes = encodeKernelCbor(value)
-    this.#write(() => this.#store.put(prefix + key, bytes))
+    this.#write(() => this.#store.put(key, bytes))
   }
 
-  #del(key: string): void {
+  #del(key: string): void { this.#delAt(this.#prefix + key) }
+
+  #delAt(key: string): void {
     const store = this.#store
     if (store.delete === undefined) return
-    this.#write(() => store.delete!(this.#prefix + key))
+    this.#write(() => store.delete!(key))
   }
 
   /** `op` in its place among the writes, and its answer. */
@@ -199,6 +226,12 @@ export class LogSessionStore {
     this.#chain = run.then(() => undefined, err => { if (!this.#closed) this.#failure ??= err })
     return run
   }
+
+  #logPrefix(domain: string): string { return `le/${this.#logId}/${seg(domain)}/` }
+  /** A row of the log at a time. */
+  #at(domain: string, t: number, rest: string): string { return `${this.#logPrefix(domain)}t${pad(t)}/${rest}` }
+  /** One at the height of a batch. */
+  #high(domain: string, height: number, rest: string): string { return `${this.#logPrefix(domain)}h${pad(height)}/${rest}` }
 
   /** Resolve once every write so far is durable; reject with the first failed write. */
   async flush(): Promise<void> {
@@ -226,14 +259,30 @@ export class LogSessionStore {
     })
   }
 
-  putFact(domain: string, factId: string, fact: SignedFact): void {
+  /** `own`: this device wrote it, so it is found by its command id too (`ownFactOfCommand`). */
+  putFact(domain: string, factId: string, fact: SignedFact, own = false): void {
+    if (own && fact.commandId !== undefined) this.#putAt(this.#commandKey(fact.commandId), [domain, factId, fact.authorTime ?? 0])
     // Facts keep their exact signed encoding
-    this.#put(`f/${seg(domain)}/${factId}`, encodeSignedFact(fact))
+    this.#putAt(this.#at(domain, fact.authorTime ?? 0, `f/${factId}`), encodeSignedFact(fact))
   }
 
   /** Forget a fact (one the service refused for good). */
-  deleteFact(domain: string, factId: string): void {
-    this.#del(`f/${seg(domain)}/${factId}`)
+  deleteFact(domain: string, factId: string, fact: SignedFact): void {
+    this.#delAt(this.#at(domain, fact.authorTime ?? 0, `f/${factId}`))
+  }
+
+  /** Forget the log of `domain` up to a time and a batch: a published state stands for it now. */
+  forgetThrough(domain: string, { throughMs, height }: LoadAfter): void {
+    this.#write(async () => {
+      const prefix = this.#logPrefix(domain), gone: string[] = []
+      for (const [kind, last] of [['t', throughMs], ['h', height ?? -1]] as const) {
+        for await (const { key } of this.#store.iteratePrefix!(prefix + kind)) {
+          if (placeOf(key, prefix) > last) break
+          gone.push(key)
+        }
+      }
+      await deleteBytesMany(this.#store, gone)
+    })
   }
 
   putCheckpointBase(domain: string, record: CheckpointBaseRecord): void { this.#put(`cb/${seg(domain)}`, record) }
@@ -245,47 +294,44 @@ export class LogSessionStore {
   /** The checkpoint this device offers peers for `domain`, replacing the one before. */
   putPeerCheckpoint(domain: string, checkpoint: LogCheckpoint): void { this.#put(`po/${seg(domain)}`, checkpoint) }
 
-  #foldPages(domain: string): FoldPages {
-    let pages = this.#pages.get(domain)
-    if (!pages) this.#pages.set(domain, pages = new FoldPages(this.#logId, domain))
-    return pages
+  /** Where the parts of this domain's states lie. They are written in turn with everything else, so a record never names a part that is not there. */
+  keptParts(domain: string): KeptParts {
+    let parts = this.#parts.get(domain)
+    if (!parts) this.#parts.set(domain, parts = new KeptParts(this.#store, this.#logId, domain, { write: op => { this.#write(op) }, written: () => this.#chain }))
+    return parts
   }
 
-  putFoldSnapshot(domain: string, snapshot: LogFoldSnapshot<FoldWrite>): void {
-    const publish = this.#foldPages(domain).stage(snapshot)
-    this.#write(() => publish(this.#store, this.#prefix + `fs/${seg(domain)}`))
+  /** A domain's kept fold as it stands in the store, after every write so far. */
+  async foldSnapshot(domain: string): Promise<LogFoldSnapshot | undefined> {
+    await this.#chain
+    const bytes = await this.#store.get(`${this.#prefix}fs/${seg(domain)}`)
+    return bytes === null ? undefined : decodeKernelCbor(bytes) as LogFoldSnapshot
   }
 
-  readFoldPart(
-    domain: string,
-    part: FoldSnapshotPart,
-    resident?: ReadonlySet<string>,
-    externalPage?: (casHash: string, digest: string) => TopicPage,
-  ): Promise<FoldWrite | null> {
-    return this.#foldPages(domain).read(this.#store, part, resident, externalPage)
+  putFoldSnapshot(domain: string, snapshot: LogFoldSnapshot): void { this.#put(`fs/${seg(domain)}`, snapshot) }
+  dropFoldSnapshot(domain: string): void { this.#del(`fs/${seg(domain)}`) }
+  /** The parts that the records standing there name: another session over this store may have written them. */
+  async namedParts(domain: string): Promise<readonly string[]> {
+    const [snapshot, base] = await readBytesMany(this.#store, [`fs/${seg(domain)}`, `cb/${seg(domain)}`].map(key => this.#prefix + key))
+    const header = base == null ? null : readCheckpointBaseRecord(decodeKernelCbor(base))
+    return [...snapshot == null ? [] : partsNamed(decodeKernelCbor(snapshot) as LogFoldSnapshot), ...header?.state === undefined ? [] : [header.state.hash]]
   }
 
-  dropFoldSnapshot(domain: string): void {
-    this.#del(`fs/${seg(domain)}`)
-    const retired = this.#foldPages(domain).drop()
-    this.#write(() => this.#foldPages(domain).retire(this.#store, retired))
-  }
-
-  /** An entry as received (a private domain's envelope, an authority fact), keyed by its id. */
-  putReceived(entry: StoredLogEntry): void {
-    this.#put(`r/${seg(entry.domain)}/${entry.factId}`, entry)
+  /** An entry as received: an authority fact, or a private domain's envelope with the id and time of the fact in it, which the envelope itself may hide. */
+  putReceived(entry: StoredLogEntry, factId = entry.factId, t = entry.authorTime): void {
+    this.#putAt(this.#at(entry.domain, t, `r/${factId}/${entry.factId}`), entry)
   }
 
   putAnchor(statement: AnchorStatement): void {
-    this.#put(`a/${seg(statement.domain)}/${statement.signer.slice(0, 64)}/${pad(statement.seq)}-${bytesKey(statement.signature)}`, statement)
+    this.#putAt(this.#at(statement.domain, statement.atMs, `a/${statement.signer.slice(0, 64)}/${pad(statement.seq)}-${bytesKey(statement.signature)}`), statement)
   }
 
   putCertificate(c: StoredCertificate): void {
-    this.#put(`qc/${seg(c.certificate.domain)}/${pad(c.certificate.batch.height)}/${c.digest}`, c)
+    this.#putAt(this.#high(c.certificate.domain, c.certificate.batch.height, `qc/${c.digest}`), c)
   }
 
   putSettledBatch(domain: string, batch: SettledBatch): void {
-    this.#put(`sb/${seg(domain)}/${pad(batch.height)}`, batch)
+    this.#putAt(this.#high(domain, batch.height, 'sb'), batch)
   }
 
   putVoidEntry(domain: string, entryId: string): void {
@@ -318,10 +364,12 @@ export class LogSessionStore {
   #authoredRows({ domain, factId, fact, authoredEpoch, unsent }: Omit<StoredOutboxItem, 'seq'>, seq: number, origin: number | null): BytesStoreEntry[] {
     const signed = encodeSignedFact(fact)
     const item = { domain, factId, fact: signed, seq, ...(authoredEpoch !== undefined ? { authoredEpoch } : {}), ...(unsent ? { unsent } : {}) }
+    const at = (kind: string) => this.#at(domain, fact.authorTime ?? 0, `${kind}/${factId}`)
     return [
-      { key: this.#prefix + `f/${seg(domain)}/${factId}`, value: encodeKernelCbor(signed) },
+      { key: at('f'), value: encodeKernelCbor(signed) },
       { key: this.#prefix + `o/${factId}`, value: encodeKernelCbor(item) },
-      ...(fact.parts.some(p => p.kind === 'command') ? [{ key: this.#prefix + `origin/${factId}`, value: encodeKernelCbor(origin) }] : []),
+      ...(fact.parts.some(p => p.kind === 'command') ? [{ key: at('origin'), value: encodeKernelCbor(origin) }] : []),
+      ...(fact.commandId !== undefined ? [{ key: this.#commandKey(fact.commandId), value: encodeKernelCbor([domain, factId, fact.authorTime ?? 0]) }] : []),
     ]
   }
 
@@ -394,9 +442,14 @@ export class LogSessionStore {
       for (const move of moves) {
         const unsent = await isUnsent(move.from)
         if (await this.#movedTo(move.from) || (move.onlyUnsent && !unsent)) return { put: [], answer: null }
-        if (unsent) forgotten.add(move.from)
-        for (const id of move.serving) if (await isUnsent(id)) forgotten.add(id)
-        drop.push(`o/${move.from}`)
+        drop.push(this.#prefix + `o/${move.from}`)
+        // What serves a write has its time
+        const at = (kind: string, id: string) => this.#at(move.domain, move.fact.authorTime ?? 0, `${kind}/${id}`)
+        for (const id of [...unsent ? [move.from] : [], ...move.serving]) {
+          if (id !== move.from && !await isUnsent(id)) continue
+          forgotten.add(id)
+          drop.push(at('f', id), at('origin', id), this.#prefix + `o/${id}`)
+        }
         for (const item of move.to) {
           const seq = this.#nextSeq()
           seqs.push(seq)
@@ -405,10 +458,8 @@ export class LogSessionStore {
         const record = { domain: move.domain, factId: move.from, fact: encodeSignedFact(move.fact), requeued: true, code: move.code, reason: move.reason, movedTo: move.to.map(i => i.factId) }
         put.push({ key: this.#prefix + `q/${move.from}`, value: encodeKernelCbor(record) })
       }
-      const domain = moves[0]?.domain ?? ''
-      for (const id of forgotten) drop.push(`f/${seg(domain)}/${id}`, `o/${id}`, `origin/${id}`)
       const id = `${pad(Date.now())}-${bytesToHex(globalThis.crypto.getRandomValues(new Uint8Array(8)))}`
-      const parts = moveParts([...put.map((e): RowChange => [e.key, e.value]), ...[...new Set(drop)].map((k): RowChange => [this.#prefix + k, null])])
+      const parts = moveParts([...put.map((e): RowChange => [e.key, e.value]), ...[...new Set(drop)].map((k): RowChange => [k, null])])
       for (const [i, changes] of parts.entries()) {
         made.push(`mp/${id}/${i}`)
         await this.#store.put(this.#prefix + made.at(-1)!, encodeKernelCbor({ changes }))
@@ -439,6 +490,18 @@ export class LogSessionStore {
       await writeBytesMany(store, changes.flatMap(({ key: k, value }) => value === null ? [] : [{ key: k, value }]))
       await deleteBytesMany(store, [...changes.flatMap(({ key: k, value }) => value === null ? [k] : []), partKey])
     }
+  }
+
+  #commandKey(commandId: string): string { return `lc/${this.#logId}/${seg(commandId)}` }
+
+  /** This device's newest fact under a command id, however long ago it wrote it. */
+  async ownFactOfCommand(commandId: string): Promise<{ readonly domain: string; readonly factId: string; readonly fact: SignedFact } | null> {
+    await this.#chain
+    const row = await this.#store.get(this.#commandKey(commandId))
+    if (row === null) return null
+    const [domain, factId, t] = decodeKernelCbor(row) as readonly [string, string, number]
+    const fact = await this.#store.get(this.#at(domain, t, `f/${factId}`))
+    return fact === null ? null : { domain, factId, fact: decodeSignedFact(decodeKernelCbor(fact) as Uint8Array) }
   }
 
   /** Record a quota refusal (written before the refused fact leaves the outbox, so a crash keeps the write). */
@@ -481,18 +544,61 @@ export class LogSessionStore {
     this.#put(`b/${key}`, programRef)
   }
 
-  async load(): Promise<LoadedSessionState | null> {
+  /** The rows of `domain`'s log, those after a place in it if one is given. */
+  async domainRows(domain: string, after?: LoadAfter): Promise<LoadedDomain> {
+    const facts = new Map<string, SignedFact>(), received: StoredLogEntry[] = [], origins = new Map<string, number | null>()
+    const anchors: AnchorStatement[] = [], certificates: StoredCertificate[] = [], batches: SettledBatch[] = []
+    const prefix = this.#logPrefix(domain)
+    const read = async (kind: 't' | 'h', last: number | undefined) => {
+      // '~' sorts after whatever stands at one time
+      for await (const e of this.#store.iteratePrefix!(prefix + kind, last === undefined ? {} : { after: `${prefix}${kind}${pad(last)}/~` })) {
+        // A store may give those before it too
+        if (last !== undefined && placeOf(e.key, prefix) <= last) continue
+        const [, of, id] = e.key.slice(prefix.length).split('/') as [string, string, string | undefined]
+        const value = decodeKernelCbor(e.value)
+        if (of === 'f') facts.set(id!, decodeSignedFact(value as Uint8Array))
+        else if (of === 'r') received.push(value as StoredLogEntry)
+        else if (of === 'origin') { if (value === null || Number.isSafeInteger(value)) origins.set(id!, value as number | null) }
+        else if (of === 'a') anchors.push(value as AnchorStatement)
+        else if (of === 'qc') certificates.push(value as StoredCertificate)
+        else if (of === 'sb') batches.push(value as SettledBatch)
+      }
+    }
+    await Promise.all([read('t', after?.throughMs), read('h', after?.height)])
+    return { facts, received, origins, anchors, certificates, batches }
+  }
+
+  /**
+   * What the store holds of `domain` dated after `afterMs` through `throughMs`, as others take it: public facts and private entries by the id of the
+   * fact, and statements. Nothing is opened.
+   */
+  async earlierRows(domain: string, afterMs: number, throughMs: number): Promise<EarlierRows> {
+    await this.#chain
+    const facts: { id: string; t: number; fact: SignedFact }[] = [], entries: { id: string; t: number; entry: StoredLogEntry }[] = [], statements: AnchorStatement[] = []
+    const prefix = this.#logPrefix(domain)
+    for await (const { key, value } of this.#store.iteratePrefix!(prefix + 't', afterMs < 0 ? {} : { after: `${prefix}t${pad(afterMs)}/~` })) {
+      const t = placeOf(key, prefix)
+      if (t <= afterMs) continue
+      if (t > throughMs) break
+      const [, of, id] = key.slice(prefix.length).split('/') as [string, string, string]
+      if (of === 'f') facts.push({ id, t, fact: decodeSignedFact(decodeKernelCbor(value) as Uint8Array) })
+      else if (of === 'r') entries.push({ id, t, entry: decodeKernelCbor(value) as StoredLogEntry })
+      else if (of === 'a') statements.push(decodeKernelCbor(value) as AnchorStatement)
+    }
+    return { facts, entries, statements }
+  }
+
+  /**
+   * What a session goes on from. `after`: where it stands in a domain already; without it, a domain
+   * is read from the state this device starts it from.
+   */
+  async load(after?: (domain: string) => LoadAfter | undefined): Promise<LoadedSessionState | null> {
     await this.flush()
     if (!this.#closed) await this.#run(() => this.#finishMove())
     const genesisBytes = await this.#store.get(this.#prefix + 'g')
     if (genesisBytes === null) return null
     // Before anything else is read: the rest of another build's store may not even decode here
     const { genesis } = ofThisBuild(decodeKernelCbor(genesisBytes) as StoredGenesis)!
-    const facts = new Map<string, Map<string, SignedFact>>()
-    const received: StoredLogEntry[] = []
-    const anchors: AnchorStatement[] = []
-    const certificates: StoredCertificate[] = []
-    const batches = new Map<string, SettledBatch[]>()
     const voidEntries = new Map<string, string[]>()
     const checkpointBases = new Map<string, LogCheckpointBase | null>()
     const pastCheckpoints: { domain: string; throughMs: number; base: LogCheckpointBase | null }[] = []
@@ -501,7 +607,6 @@ export class LogSessionStore {
     const serviceCursors = new Map<string, ServiceCursor>()
     const outbox: StoredOutboxItem[] = []
     const quotaRefusals: StoredQuotaRefusal[] = []
-    const origins = new Map<string, number | null>()
     const disproofs: StoredDisproof[] = []
     const groupKeys: LoadedSessionState['groupKeys'][number][] = []
     const builds = new Map<string, string>()
@@ -512,16 +617,6 @@ export class LogSessionStore {
       if (parts[0] === 'mp') { if (parts[1]! < partsUntil) oldParts.push(e.key); continue }
       const value = decodeKernelCbor(e.value)
       switch (parts[0]) {
-        case 'r': received.push(value as StoredLogEntry); break
-        case 'a': anchors.push(value as AnchorStatement); break
-        case 'qc': certificates.push(value as StoredCertificate); break
-        case 'sb': {
-          const domain = decodeURIComponent(parts[1]!)
-          const list = batches.get(domain)
-          if (list === undefined) batches.set(domain, [value as SettledBatch])
-          else list.push(value as SettledBatch)
-          break
-        }
         case 've': {
           const domain = decodeURIComponent(parts[1]!)
           const list = voidEntries.get(domain)
@@ -534,13 +629,6 @@ export class LogSessionStore {
         case 'pc': pastCheckpoints.push({ domain: decodeURIComponent(parts[1]!), throughMs: Number(parts[2]), base: readCheckpointBaseRecord(value) }); break
         case 'fs': foldSnapshots.set(decodeURIComponent(parts[1]!), value as LogFoldSnapshot); break
         case 'sc': serviceCursors.set(decodeURIComponent(parts[1]!), value as ServiceCursor); break
-        case 'f': {
-          const domain = decodeURIComponent(parts[1]!)
-          let m = facts.get(domain)
-          if (m === undefined) facts.set(domain, (m = new Map<string, SignedFact>()))
-          m.set(parts[2]!, decodeSignedFact(value as Uint8Array))
-          break
-        }
         case 'o': {
           const { envelope, envelopeDigest, ...rest } = value as StoredOutboxItem
           // An envelope that no longer hashes to its digest is dropped: the write is sealed again
@@ -550,9 +638,6 @@ export class LogSessionStore {
         }
         case 'q':
           quotaRefusals.push({ ...(value as StoredQuotaRefusal), fact: decodeSignedFact((value as { fact: Uint8Array }).fact) })
-          break
-        case 'origin':
-          if (/^[0-9a-f]{64}$/u.test(parts[1] ?? '') && (value === null || (typeof value === 'number' && Number.isSafeInteger(value)))) origins.set(parts[1]!, value)
           break
         case 'dc':
           disproofs.push(value as StoredDisproof)
@@ -570,16 +655,17 @@ export class LogSessionStore {
     if (oldParts.length > 0 && !this.#closed) await this.#run(() => deleteBytesMany(this.#store, oldParts))
     outbox.sort((a, b) => a.seq - b.seq)
     this.#outboxSeq = Math.max(this.#outboxSeq, outbox.at(-1)?.seq ?? 0)
-    return {
-      received, anchors, certificates, batches, voidEntries, checkpointBases, pastCheckpoints, peerCheckpoints, foldSnapshots, serviceCursors,
-      genesis,
-      facts,
-      outbox,
-      quotaRefusals,
-      origins,
-      disproofs,
-      groupKeys,
-      builds,
-    }
+    const names = [AUTHORITY_DOMAIN, ...genesis.domains.map(d => d.domain)]
+    const ownBases = new Map(names.flatMap(domain => { const own = ownBaseOn(foldSnapshots.get(domain), this.#logId, domain, checkpointBases.get(domain)); return own === null ? [] : [[domain, own] as const] }))
+    const from = after ?? ((domain: string) => {
+      // The authority's history before its base is read along: it answers for the past
+      const base = domain === AUTHORITY_DOMAIN ? undefined : ownBases.get(domain) ?? checkpointBases.get(domain)
+      return base == null ? undefined : loadAfter(base)
+    })
+    const domains = new Map(await Promise.all(names.map(async domain => [domain, await this.domainRows(domain, from(domain))] as const)))
+    return { domains, voidEntries, checkpointBases, ownBases, pastCheckpoints, peerCheckpoints, foldSnapshots, serviceCursors, genesis, outbox, quotaRefusals, disproofs, groupKeys, builds }
   }
 }
+
+/** Where the log goes on after a base. */
+export const loadAfter = ({ throughMs, sequence }: Pick<LogCheckpointBase, 'throughMs' | 'sequence'>): LoadAfter => ({ throughMs, ...(sequence === undefined ? {} : { height: sequence.height }) })

@@ -111,7 +111,7 @@ const notAccepted: Record<string, number> = {}
 if (!done()) {
   let cursor: string | undefined
   for (let i = 0; i < 100; i++) {
-    const h = app.history({ limit: 256, ...(cursor !== undefined ? { cursor } : {}) })
+    const h = await app.history({ limit: 256, ...(cursor !== undefined ? { cursor } : {}) })
     for (const c of h.commands) for (const part of c.parts) if (part.outcome !== 'accepted') {
       const key = `${c.authorHex.slice(0, 8)}:${part.topic}:${part.outcome ?? 'none'}:${String(part.reason ?? '').slice(0, 80)}`
       notAccepted[key] = (notAccepted[key] ?? 0) + 1

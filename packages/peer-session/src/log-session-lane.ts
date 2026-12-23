@@ -170,6 +170,9 @@ export class SessionLanes {
     this.#records.delete(domain)
   }
 
+  /** Hold nothing of `domain` any more: it is read again from an earlier place. */
+  forget(domain: string): void { this.runtime.forget(domain); this.#records.delete(domain) }
+
   /** Decide `domain` over its lane segments, in order: each only once the one before it is decided whole. */
   decide(domain: string, input: LaneInput): LaneRecord {
     const decisions = new Map<string, FactDecision>()

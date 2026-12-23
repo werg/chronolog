@@ -54,6 +54,7 @@ import {
   createLog,
   removeMemberAndRotateGroup,
   reconcilePeerSessions,
+  stateRootOf,
 } from '@chronolog/peer-session'
 import type {
   AuthorityOracle,
@@ -1052,9 +1053,9 @@ describe('Adversarial Chaos & Property-Fuzz Verification Suite', () => {
       clock.set(logicalTime + 100)
       await off2S.syncWithHost()
 
-      const rootAdmin = adminS.getEngine('team').computeStateRoot()
-      const rootOff1 = off1S.getEngine('team').computeStateRoot()
-      const rootOff2 = off2S.getEngine('team').computeStateRoot()
+      const rootAdmin = stateRootOf(adminS.getEngine('team'))
+      const rootOff1 = stateRootOf(off1S.getEngine('team'))
+      const rootOff2 = stateRootOf(off2S.getEngine('team'))
       expect(rootAdmin).toBe(rootOff1)
       expect(rootOff1).toBe(rootOff2)
 
@@ -1247,7 +1248,7 @@ describe('Adversarial Chaos & Property-Fuzz Verification Suite', () => {
         const stepsInTrace = randInt(rng, 8, 14)
 
         for (let step = 0; step < stepsInTrace; step += 1) {
-          const prevRoot = engine.computeStateRoot()
+          const prevRoot = stateRootOf(engine)
           const prevBinding = engine.getBinding('ledger')
           const prevStateSnap = structuredClone(engine.getTopicState('ledger'))
 
@@ -1384,7 +1385,7 @@ describe('Adversarial Chaos & Property-Fuzz Verification Suite', () => {
             }
           } else {
             // ZERO partial state OR binding corruption on rollback!
-            expect(engine.computeStateRoot()).toBe(prevRoot)
+            expect(stateRootOf(engine)).toBe(prevRoot)
             expect(engine.getBinding('ledger')).toBe(prevBinding)
             expect(engine.getTopicState('ledger')).toEqual(prevStateSnap)
 
@@ -1657,9 +1658,9 @@ describe('Adversarial Chaos & Property-Fuzz Verification Suite', () => {
       }
 
       // Assert bit-identical state roots & exact union of facts across all 5 peers!
-      const baselineRoot = sessions[0]!.getEngine('mesh').computeStateRoot()
+      const baselineRoot = stateRootOf(sessions[0]!.getEngine('mesh'))
       for (let p = 0; p < 5; p += 1) {
-        expect(sessions[p]!.getEngine('mesh').computeStateRoot()).toBe(baselineRoot)
+        expect(stateRootOf(sessions[p]!.getEngine('mesh'))).toBe(baselineRoot)
         const notes = sessions[p]!.getEngine('mesh').getTopicState('notes') as Array<{ text: string }>
         expect(new Set(notes.map(n => n.text))).toEqual(expectedTexts)
         expect(notes.length).toBe(expectedTexts.size)

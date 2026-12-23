@@ -26,6 +26,8 @@ export interface LogSessionForeignAccess {
   withHostClock<T>(call: () => Promise<T>): Promise<T>
   readonly submitAuthority: LogSession['submitAuthority']
   readonly checkpointBases: Map<string, LogCheckpointBase>
+  /** `LogSession.holdEarlier`. */
+  holdEarlier(domain: string): Promise<void>
   readonly familyFacts: LogSession['familyFacts']
   logGenesis(): Promise<DomainLogGenesis>
   readonly knownFacts: Map<string, Map<string, SignedFact>>
@@ -223,6 +225,8 @@ export async function fetchFamilyFacts(session: LogSessionForeignAccess,
   domain: string,
   { after, limit = 100 }: { readonly after?: { readonly authorTimeMs: number; readonly factId: string }; readonly limit?: number } = {},
 ): Promise<readonly { readonly authorTimeMs: number; readonly factId: string; readonly fact: SignedFact }[]> {
+  if ((after?.authorTimeMs ?? 0) <= (session.checkpointBases.get(domain)?.throughMs ?? -1)) await session.holdEarlier(domain)
+  // What the device's own store has is held now: only a published base stands for facts it lacks
   const base = session.checkpointBases.get(domain)
   if (!base || !session.host || (after && after.authorTimeMs > base.throughMs)) return session.familyFacts(domain, { ...(after ? {after} : {}), limit })
   const genesis = await session.logGenesis()

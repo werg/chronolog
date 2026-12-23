@@ -39,7 +39,8 @@ statements carry their signers' signatures, and checkpoint nodes are checked by 
 1. **Reconciliation:** on open, for each domain both sides may read (the authority domain
    included), Negentropy finds the exact difference of two sets in O(difference · log n): the
    facts each holds, keyed `(authorTime, fact id)`, and the anchor statements, keyed
-   `(atMs, statement hash)`. Each side sends what the other lacks (`facts`, `envelopes`,
+   `(atMs, statement hash)`. They leave out the past that both have for certain
+   ([page peers](PAGE_PEERS.md)), so linking costs the same however long the log is. Each side sends what the other lacks (`facts`, `envelopes`,
    `anchors`, ≤ 256 items or 512 KiB a batch) and asks for what it lacks (`want`).
 2. **Live push:** new facts and statements go to every link at most once per link and item.
 3. **Program bodies:** a member asks a peer for a body its registry names (`body-want`); the peer
@@ -695,15 +696,11 @@ Ported from the uncommitted 2026-12-12 work (`wip/main-checkout-2026-12-12`, `53
 current checkpoint and boot path. Each one spares work on a trusted path and keeps the check that
 makes it safe.
 
-- **A public checkpoint carries its working set.** `exportCheckpoint` puts the modules, imports and
-  configuration the domain's bindings name at the cut (and every node they link) that the
-  publishing device holds first in the bundle, within the 2 MiB payload allowance; a derivation
-  descriptor the configuration names rides alone, without the program, image or packages it links,
-  which a trusting reader never runs (an executing one fetches them when it runs the step); the state's
-  pages fill what is left. Only public content goes in. *Trusted:* nothing new. The nodes are listed in the header, so the claimed state
-  root covers them, and `installCheckpoints` stores each with `putManyVerified` (hash checked) after
-  checking the claim, the claimer's role and the authority's final prefix. A node that does not
-  hash to its name refuses the whole checkpoint (`CAS_NODE_HASH_MISMATCH`), and the domain replays.
+- **A checkpoint brings its programs along.** `exportCheckpoint` puts the modules, imports and
+  configuration the domain's bindings name at the cut (and every node they link) into the bundle, up
+  to 2 MiB; a derivation descriptor goes without the program, image or packages it links, which a
+  trusting reader never runs. *Trusted:* nothing. A reader takes a node only when a binding it checked
+  names its hash; it passes over any other and fetches what it lacks.
 - **Bindings wait for the checked checkpoint.** On a boot that offers an empty public domain a
   checkpoint bundle, `bootFromHost` binds none of that domain's topics during the authority pull,
   and the builtin hints do not read its programs. It binds them once the checkpoint is installed or
@@ -836,32 +833,24 @@ mirror for a read view only when the complete state root matches. A past view
 or a race gets its own values. The last write alone cannot identify a value
 after a replay with different preceding operations.
 
-The domain commitment is the root of an order-keyed Prolly tree with domain
-`chronolog/domain-state/v1`. Its keys are kernel CBOR pairs of kind and name.
-Values are SHA-256 digests of kernel CBOR. A topic commits the tuple of binding
-(or empty string), digest of state (or null) and last accepted write (or null). An author
-commits the last operation ID and effective time. An imported fact ID commits
-true. A transaction marks dirty keys only on commit. Restore constructs the
-same tree from scratch. This changes domain roots and requires a coordinated
-upgrade across readers and writers. The tree reuses unchanged chunks, though
-its in-memory index can still copy arrays of pointers.
+The domain commitment is the root of its state tree ([state tree](STATE_TREE.md)). A new root costs what changed.
 
-Device fold snapshots use `chronolog/fold-snapshot/v5`. A manifest under
-`ls/<log>/fs/<domain>` references content-addressed topic values and groups
-of up to 64 outcomes under `fold-pages/<log>/<domain>/`. The store writes
-pages before replacing the manifest and retires superseded pages afterwards.
-A pre-publication crash can leave unreferenced pages. Startup checks the fold
-inputs before loading a part. Missing or damaged pages found during restore force
-replay. A bad page discovered later fails its demand read before any transition
-can commit. Published checkpoint bundles materialize the full cut.
+A device keeps its own fold of a domain: a record `ls/<log>/fs/<domain>` that names a state and groups
+of up to 64 outcomes. Their parts lie under `state-parts/<log>/<domain>/`, each under its hash and once,
+whoever names it: the settled state, the one shown, and the checkpoint the device started from share what
+is the same. The record also names the state that the device
+starts from next time, with what became of the facts before it ([the fold contract](CRDT_CONTRACT.md#a-device-starts-from-its-own-state)). Parts are written before the record that names them. When as much was written as is needed,
+the parts nobody names any more are removed (`KeptParts.keep`), so storage stays within about twice the
+state. Opening checks what went into the fold, then reads the top parts only. A part that is missing
+or damaged is fetched from the service; if it is not there either, the domain is folded again.
 
 Use `residentTopics: []` when an application uses `query` and `readView().query`.
 The worker sends topic names and heads, and only the topic values explicitly
 listed for synchronous access. Omission requests a complete synchronous
-mirror. Synchronous raw reads outside the list can throw `TOPIC_NOT_RESIDENT`.
+mirror. Synchronous raw reads outside the list can throw `TOPIC_NOT_RESIDENT`; without a list so can those of a topic that is not on the device yet.
 Outcome history is restored in batches even on a query-only device. A cold
-topic retains its content digest so root computation, view creation and a
-later save can all skip reading its body. A reducer worker requests a cold
+topic keeps its place in the tree, so a new root, a view and a
+later save need none of its body. A reducer worker requests a cold
 value on access through the invocation's own host read channel. Concurrent
 accesses to the same page share one checked read. Retiring a page that a
 pinned cut still references first brings that page into memory.

@@ -487,7 +487,7 @@ export interface LogSessionSnapshot {
     /** The fold's topic and author heads at the capture, as programs read them. */
     readonly foldHeads: DomainFoldHeads
     /** The results each topic keeps at the capture. */
-    readonly results: ReadonlyMap<string, readonly WriteResult[]>
+    readonly results: (topic: string) => readonly WriteResult[]
     /** The commands this state folded, in fold order (`LogSession.foldedCommands`). */
     readonly folded: FoldedCut
     /** What this state rests on (`LogReadView.evidenceForDomain`), as of the capture. */

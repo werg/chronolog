@@ -200,7 +200,7 @@ describe('authority checkpointing & partial boot reuse', () => {
     const fooled = bare()
     const fooledChecks: string[] = []
     fooled.onAuthorityCheckpointChecked(outcome => fooledChecks.push(outcome))
-    expect((await fooled.installCheckpoints([{ checkpoint: forged, bundle: encodeCheckpointBundle({ header: forgedHeader, stateRoot: forgedRoot, nodes: [] }) }])).installed).toEqual([AUTHORITY_DOMAIN])
+    expect((await fooled.installCheckpoints([{ checkpoint: forged, bundle: encodeCheckpointBundle({ header: forgedHeader, first: [], programs: [] }) }])).installed).toEqual([AUTHORITY_DOMAIN])
     await fooled.authorityCheckpointChecked()
     expect(fooled.authorityCheckpointWarnings).toHaveLength(1)
     // Said when it happens (an app pushes its status on it), not at the next sync

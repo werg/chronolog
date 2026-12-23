@@ -62,7 +62,7 @@ import { domainLabel } from './domain-records.js'
 import { decodeKernelCbor, encodeKernelCbor, NegentropyReconciler, type EncryptedFactEnvelope, type NegentropyMessage, type SignedFact } from '@chronolog/kernel'
 import { hashCasNode, type PeerFrameLane } from '@chronolog/records'
 import { programRef } from './program-bodies.js'
-import type { LogSession, OperationHint } from './log-session.js'
+import type { LogSession, OperationHint, PeerEarlier } from './log-session.js'
 import type { AnchorStatement } from './log-anchors.js'
 import { packCertificate, unpackCertificate, type PackedCertificate, type SequenceCertificate } from './settled-sequence.js'
 import type { GroupLockbox } from './log-session-identity.js'
@@ -123,13 +123,18 @@ export interface CheckpointNodeSlice {
 
 /** `f`: facts; `a`: anchor statements. */
 type ItemSet = 'f' | 'a'
+/**
+ * Two devices that wrote on a log for long hold the same past: they compare what is dated after `from`, which leaves out what neither can lack or one cannot
+ * give (`LogSession.peerSpan`). The one that starts knows only its own side, so the other may say another `from` (`again`), and that one counts.
+ */
+interface PeerSpan { readonly from: number; readonly need: number; readonly reach: number; readonly again?: true }
 const MAX_HINT_BYTES = 16 * 1024
 export type PeerFactMessage =
   | { readonly t: 'hint'; readonly d: string; readonly intentId: string; readonly commands: OperationHint['commands']; readonly assumes: OperationHint['assumes'] }
   /** Advertised topic affinity filter (`'*'` for all topics, or the peer's active topic set). */
   | { readonly t: 'interests'; readonly topics: readonly string[] | '*' }
-  /** A Negentropy round; `m: null` ends the reconciliation (the sender found nothing more to compare). */
-  | { readonly t: 'neg'; readonly d: string; readonly s: ItemSet; readonly m: NegentropyMessage | null; readonly round: number }
+  /** A Negentropy round; `m: null` ends the reconciliation (the sender found nothing more to compare). The first one says what is compared (`PeerSpan`). */
+  | { readonly t: 'neg'; readonly d: string; readonly s: ItemSet; readonly m: NegentropyMessage | null; readonly round: number; readonly span?: PeerSpan }
   | { readonly t: 'want'; readonly d: string; readonly s: ItemSet; readonly ids: readonly string[] }
   | { readonly t: 'facts'; readonly d: string; readonly facts: readonly SignedFact[]; readonly results?: readonly ResultNode[] }
   | { readonly t: 'envelopes'; readonly d: string; readonly envelopes: readonly EncryptedFactEnvelope[] }
@@ -202,7 +207,9 @@ export function decodePeerFactMessage(bytes: Uint8Array): PeerFactMessage {
     case 'neg': {
       const d = domain()
       if ((value.s !== 'f' && value.s !== 'a') || !(value.m === null || isRecord(value.m)) || !Number.isSafeInteger(value.round) || (value.round as number) < 0) fail('PEER_FACT_NEG_INVALID')
-      return { t: 'neg', d, s: value.s, m: value.m as unknown as NegentropyMessage | null, round: value.round as number }
+      const { span } = value, time = (t: unknown): boolean => Number.isSafeInteger(t) && (t as number) >= -1
+      if (value.round === 0 && value.m !== null ? !isRecord(span) || !time(span.from) || !time(span.need) || !time(span.reach) : span !== undefined) fail('PEER_FACT_NEG_INVALID')
+      return { t: 'neg', d, s: value.s, m: value.m as unknown as NegentropyMessage | null, round: value.round as number, ...(span !== undefined ? { span: span as unknown as PeerSpan } : {}) }
     }
     case 'want': {
       const d = domain()
@@ -540,6 +547,8 @@ export class PeerFactLink {
   /** Bounded set of public CAS node hashes already exchanged with this peer (prunes CoW subtrees on `packResults`). */
   readonly #peerHasNodes = new Set<string>()
   readonly #reconcilers = new Map<string, NegentropyReconciler>()
+  /** What this device gives from its store alone in the comparison under way. */
+  readonly #earlier = new Map<string, PeerEarlier>()
   readonly #stopChecked: () => void
   #sendTail: Promise<void> = Promise.resolve()
   #pending = 0
@@ -866,16 +875,45 @@ export class PeerFactLink {
   reconcile(domain: string): void {
     if (!this.#o.selfReads(domain) || !this.#o.peerMayRead(domain)) return
     for (const set of ['f', 'a'] as const) {
-      const rec = new NegentropyReconciler(this.#items(domain, set))
-      this.#reconcilers.set(`${set}:${domain}`, rec)
-      this.#send({ t: 'neg', d: domain, s: set, m: rec.initiate(), round: 0 })
+      const { need, reach } = this.#o.session.peerSpan(domain, set)
+      this.#compare(domain, set, { from: need, need, reach })
     }
     this.#asked.delete(domain)
     this.#askCertificates(domain)
   }
 
-  #items(domain: string, set: ItemSet) {
-    return set === 'f' ? this.#o.session.peerItems(domain) : this.#o.session.peerAnchorItems(domain)
+  /** Begin to compare `set` after `span.from`. */
+  #compare(domain: string, set: ItemSet, span: PeerSpan): void {
+    const rec = this.#reconciler(domain, set, span.from)
+    this.#send({ t: 'neg', d: domain, s: set, m: rec.initiate(), round: 0, span })
+  }
+
+  /** This device's side of a comparison, from its session and what was read of its store (`#earlier`). */
+  #reconciler(domain: string, set: ItemSet, from: number): NegentropyReconciler {
+    const { session } = this.#o, key = `${set}:${domain}`, earlier = this.#earlier.get(key)
+    const items = set === 'f' ? [...earlier?.items ?? [], ...session.peerItems(domain, from)]
+      : [...[...earlier?.statements ?? []].map(([id, s]) => ({ timestamp: s.atMs, id })), ...session.peerAnchorItems(domain, from)]
+    // One can be in both while the session moves on
+    const rec = new NegentropyReconciler([...new Map(items.map(item => [item.id, item])).values()])
+    this.#reconcilers.set(key, rec)
+    return rec
+  }
+
+  #endComparison(key: string): void {
+    this.#reconcilers.delete(key)
+    this.#earlier.delete(key)
+  }
+
+  /** The other's first message: this device's side of it, or null where the two begin again at another time. */
+  async #answerSpan(domain: string, set: ItemSet, span: PeerSpan): Promise<NegentropyReconciler | null> {
+    const { session } = this.#o, key = `${set}:${domain}`, mine = session.peerSpan(domain, set)
+    const from = Math.max(span.again === true ? span.from : Math.min(mine.need, span.need), mine.reach, span.reach)
+    this.#earlier.delete(key)
+    const earlier = await session.peerEarlier(domain, from)
+    if (earlier !== null) this.#earlier.set(key, earlier)
+    if (span.again === true || from === span.from) return this.#reconciler(domain, set, from)
+    this.#compare(domain, set, { from, ...mine, again: true })
+    return null
   }
 
   /** Send the peer facts it is not known to hold (fast-exchanged when matching its topic interests, else queued for sparing background trickle). */
@@ -1048,13 +1086,18 @@ export class PeerFactLink {
       const session = this.#o.session
       if (set === 'a') {
         // Not the peer's own statements: it holds them
-        const statements = session.peerAnchors(domain, ids).filter(s => s.signer !== this.#o.peerKey)
+        const earlier = this.#earlier.get(`a:${domain}`)?.statements
+        const statements = [...earlier === undefined ? [] : ids.flatMap(id => earlier.get(id) ?? []).sort((a, b) => a.seq - b.seq), ...session.peerAnchors(domain, ids)].filter(s => s.signer !== this.#o.peerKey)
         for (const id of ids) this.#peerHas.add(`a:${id}`)
         this.#statementsSent += statements.length
         for (const batch of batches(statements)) this.#send({ t: 'anchors', d: domain, statements: batch })
         return
       }
-      const { facts: rawFacts, envelopes, keptBack } = await session.peerFacts(domain, ids)
+      const { facts: rawFacts, envelopes, keptBack } = await session.peerFacts(domain, ids), earlier = this.#earlier.get(`f:${domain}`)
+      for (const id of ids) {
+        const held = earlier?.held.get(id)
+        if (held !== undefined) (earlier!.isPublic ? rawFacts : envelopes as unknown[]).push(held as SignedFact)
+      }
       // On unsolicited live push, never echo a peer's own signed fact back to it (e.g. learned via
       // host `$log` notice). Explicit `neg`/`want` reconciliation still restores a peer's own facts.
       const facts = skipOwnAuthor && this.#o.peerKey !== undefined ? rawFacts.filter(f => bytesToHex(f.author) !== this.#o.peerKey) : rawFacts
@@ -1109,6 +1152,7 @@ export class PeerFactLink {
       this.#closed = true
       this.#stopChecked()
       this.#reconcilers.clear()
+      this.#earlier.clear()
       this.#endBodies()
       await ordered
       this.#wakeIdle()
@@ -1188,15 +1232,14 @@ export class PeerFactLink {
         if (!this.#accepts(message.d)) return
         const key = `${message.s}:${message.d}`
         if (message.m === null) {
-          this.#reconcilers.delete(key)
+          this.#endComparison(key)
           return
         }
-        let rec = this.#reconcilers.get(key)
-        if (rec === undefined || message.round === 0) {
-          // The peer started this reconciliation: answer from this device's set as it is now
-          rec = new NegentropyReconciler(this.#items(message.d, message.s))
-          this.#reconcilers.set(key, rec)
-        }
+        // The peer started this reconciliation: answer from this device's set as it is now
+        const rec = message.span !== undefined ? await this.#answerSpan(message.d, message.s, message.span) : this.#reconcilers.get(key)
+        if (rec === null) return
+        // One that ended here, or that a link opened anew
+        if (rec === undefined) { this.#send({ t: 'neg', d: message.d, s: message.s, m: null, round: message.round + 1 }); return }
         let result: ReturnType<NegentropyReconciler['reconcile']>
         try { result = rec.reconcile(message.m) } catch { fail('PEER_FACT_NEG_INVALID') }
         if (result.haveIds.length > 0) await this.#sendItems(message.d, message.s, result.haveIds)
@@ -1205,7 +1248,7 @@ export class PeerFactLink {
         }
         if (result.nextMessage === null || message.round + 1 >= MAX_ROUNDS) {
           // Done (or out of rounds: the next link open continues): tell the peer, which holds its side open
-          this.#reconcilers.delete(key)
+          this.#endComparison(key)
           this.#send({ t: 'neg', d: message.d, s: message.s, m: null, round: message.round + 1 })
         } else {
           this.#send({ t: 'neg', d: message.d, s: message.s, m: result.nextMessage, round: message.round + 1 })

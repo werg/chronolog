@@ -19,7 +19,8 @@ const manifestPath = join(out, 'wasm/tree.manifest.json')
 const FLAGS = '-C target-feature=+simd128,+bulk-memory'
 const READ = ['memory', 'input', 'output', 'output_size', 'open', 'get', 'digest', 'release', 'nodes']
 const MODULES = [
-  { name: 'tree', args: [], exports: [...READ, 'build', 'edit', 'covered', 'record', 'recorded', 'key_of', 'keys_at', 'written_with', 'keys_of_edit', 'keys_hash', 'holds'] },
+  { name: 'tree', args: [], exports: [...READ, 'build', 'edit', 'covered', 'record', 'recorded', 'key_of', 'keys_at', 'written_with', 'keys_of_edit', 'keys_hash', 'holds',
+    ...['new', 'free', 'open', 'release', 'begin', 'load', 'place', 'build', 'edit', 'whole', 'keys', 'write'].map(name => `nodes_${name}`)] },
   { name: 'tree-check', args: ['--no-default-features'], exports: READ },
 ]
 const sha256 = bytes => createHash('sha256').update(bytes).digest('hex')
@@ -27,7 +28,7 @@ const sha256 = bytes => createHash('sha256').update(bytes).digest('hex')
 async function sourceDigest() {
   const files = ['Cargo.toml', 'Cargo.lock']
   for (const crate of ['tree', 'tree-wasm']) {
-    files.push(`${crate}/Cargo.toml`, ...(await readdir(join(core, crate, 'src'))).filter(f => f.endsWith('.rs')).map(f => `${crate}/src/${f}`))
+    files.push(`${crate}/Cargo.toml`, ...(await readdir(join(core, crate, 'src'), { recursive: true })).filter(f => f.endsWith('.rs')).map(f => `${crate}/src/${f}`))
   }
   files.sort()
   const h = createHash('sha256').update(FLAGS)

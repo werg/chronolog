@@ -187,18 +187,19 @@ export class NativeBytesStore implements BytesStore {
       }
     } finally { release(); await owner }
   }
-  /** Key-ordered entries whose key starts with `prefix` (pages from the first key >= prefix). */
-  async *iteratePrefix(prefix: string): AsyncIterable<BytesStoreEntry> {
+  /** Key-ordered entries whose key starts with `prefix` (pages from the first key >= prefix, or from the first past `after`). */
+  async *iteratePrefix(prefix: string, options?: { readonly after?: string }): AsyncIterable<BytesStoreEntry> {
+    const past = options?.after !== undefined && options.after >= prefix ? options.after : undefined
     let release!: () => void, started!: () => void
     const held = new Promise<void>(resolve => { release = resolve }), ready = new Promise<void>(resolve => { started = resolve })
     const owner = this.#enqueue(async () => { started(); await held })
     await Promise.race([ready, owner])
     try {
-      if (prefix.length > 0) {
+      if (prefix.length > 0 && past === undefined) {
         const exact = await this.#request<Uint8Array | null>('get', { key: prefix })
         if (exact !== null) yield { key: prefix, value: exact }
       }
-      let after = prefix
+      let after = past ?? prefix
       for (;;) {
         const page = await this.#request<BytesStoreEntry[]>('page', { after })
         if (page.length === 0) return

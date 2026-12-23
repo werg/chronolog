@@ -374,11 +374,11 @@ describe('lazy against eager replicas', () => {
     for (let n = 1; n <= 5; n++) { await write('chat', n); await write('pipe', n); await write('other', n) }
 
     // The tail: the last three chat messages, whatever else shares their domain
-    const tail = app.history({ topics: ['chat'], tail: true, limit: 3 })
+    const tail = await app.history({ topics: ['chat'], tail: true, limit: 3 })
     expect(tail.commands.map(c => (c.parts[0]!.input as { n: number }).n)).toEqual([3, 4, 5])
     expect(tail.more).toBe(true)
-    expect(app.history({ topics: ['chat'], tail: true, limit: 50 })).toMatchObject({ more: false, commands: { length: 5 } })
-    expect(app.history({ topics: ['chat'], cursor: tail.next }).commands).toEqual([])
+    expect(await app.history({ topics: ['chat'], tail: true, limit: 50 })).toMatchObject({ more: false, commands: { length: 5 } })
+    expect((await app.history({ topics: ['chat'], cursor: tail.next })).commands).toEqual([])
     // Final commands are found by bisection: a page past a place, before one, or the last few
     await app.whenFinal('os')
     const finals = app.session.finalCommands('os', { limit: 100 })
@@ -423,9 +423,9 @@ describe('lazy against eager replicas', () => {
     expect(shown).toBe(5)
     expect(live.snapshot?.value).toBe(5)
     // Only what is new since the tail's cursor
-    const fresh = app.history({ topics: ['chat'], cursor: tail.next })
+    const fresh = await app.history({ topics: ['chat'], cursor: tail.next })
     expect(fresh.commands.map(c => (c.parts[0]!.input as { n: number }).n)).toEqual([6, 7])
-    expect(app.history({ topics: ['chat'], cursor: fresh.next }).commands).toEqual([])
+    expect((await app.history({ topics: ['chat'], cursor: fresh.next })).commands).toEqual([])
 
     live.resume()
     await vi.waitFor(() => expect(live.snapshot?.value).toBe(7))

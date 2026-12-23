@@ -8,11 +8,18 @@ upgrading **On-Log** pinned standard modules / deterministic-core versions.
 
 ### Outer shell
 
+- **Opening a saved log no longer takes longer because the log got longer.** A device keeps a state of its own fold and starts from it, so it reads and decrypts only the entries that follow. The rest stays in its store and is read when somebody asks for it: `history()`, a read of the past, an observation, a fork. Two linked devices no longer compare the past that both have for certain.
+  - *Breaking:* `LogApplicationSession.history()` and `LogSession.ownFactOfCommand()` return promises. `heldFacts()` is `null` until `holdEarlier(domain)` has read the earlier entries.
+  - *The device store* has another layout: the log stands under `le/`, in the order of its times.
+
 - **One protocol number for everything.** Breaking. `CHRONOLOG_PROTOCOL` (4) names what two builds have to agree on: requests, links between devices, the messages between a tab and its Worker, and both stores. A build speaks and reads its own number only and refuses everything else with an error that begins with `PROTOCOL_MISMATCH`. It replaces `CHRONOLOG_PROTOCOL_VERSIONS` and `PEER_FACT_PROTOCOL_VERSION`.
   - *Requests* carry `?protocol=4`. A service answers any other with 409 before it reads the request. A signal stream is accepted and closed with 4009 (`PROTOCOL_MISMATCH_CLOSE`), since a browser shows a page no reason for a refused one.
   - *A session* says so in `status.syncError`, opens no stream to that service again, and goes on by itself once a sync goes through.
   - *A host with its own router or cache* must keep the `protocol` parameter as part of the address.
   - *Stores* carry the number too, so a tab that is still open on another build never writes into this one's. `LOG_STORE_LAYOUT_UNSUPPORTED` is gone, this check covers it.
+- **The form of a signed entry for 0.4.0, with vectors.** `docs/ENTRY_FORMAT.md` describes it, `packages/kernel/src/entry.ts` computes its hashes, ids, seals and bytes, `vote.ts` reads what a vote says, and `packages/kernel/vectors/entry-v2.json` has vectors for other implementations. No log writes or reads it yet, so nothing changes for an application.
+
+- **A batch certificate can be checked from a small header.** Breaking for a domain on the `settled-sequence` lane. Members sign a header of 93 bytes that holds the ids by their hash, instead of all ids (up to 128 KB). `checkSequenceHeader` checks a header and its signatures with the pinned verifier, and `headerNamesIds` checks the ids against it. The digest is new (`chronolog/sequence-header/v1`), and batches certified before are not read: start such a domain anew. Domains in authored order are not affected. See docs/SOVEREIGN_DOMAINS.md §3.
 
 - **The form of a signed entry for 0.4.0, with vectors.** `docs/ENTRY_FORMAT.md` describes it, `packages/kernel/src/entry.ts` computes its hashes, ids, seals and bytes, `vote.ts` reads what a vote says, and `packages/kernel/vectors/entry-v2.json` has vectors for other implementations. No log writes or reads it yet, so nothing changes for an application.
 

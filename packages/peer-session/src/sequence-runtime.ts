@@ -259,6 +259,9 @@ export class SequenceRuntime {
   /** Whether anything of this lane is held for `domain`. */
   has(domain: string): boolean { return this.#domains.has(domain) }
 
+  /** Hold nothing of `domain` any more. */
+  forget(domain: string): void { this.#domains.delete(domain) }
+
   /** Start `domain`'s chain at a checkpoint's position (or genesis again): certificates past it are kept. */
   startAt(domain: string, base: SequenceBase): void {
     const old = this.#domains.get(domain)

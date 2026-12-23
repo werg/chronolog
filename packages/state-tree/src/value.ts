@@ -220,3 +220,51 @@ export function decodePlain(bytes: Uint8Array): Plain {
   const n = negative ? -1n - big : big
   return Number.isSafeInteger(Number(n)) ? Number(n) : n
 }
+
+/** A whole value from the bytes that the tree gives. A map with text keys only is an object, any other a `Map`. */
+export function decodeValue(bytes: Uint8Array): unknown {
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.length)
+  let at = 0
+  /** The size or number of the head at `at`, which it passes; not for doubles and numbers of 64 bits. */
+  const size = (): number => {
+    const short = bytes[at++]! & 31
+    if (short < 24) return short
+    const from = at, long = 1 << (short - 24)
+    at += long
+    return long === 1 ? bytes[from]! : long === 2 ? view.getUint16(from) : long === 4 ? view.getUint32(from) : Number(view.getBigUint64(from))
+  }
+  /** Where the plain item at `from` ends. */
+  const end = (from: number): number => {
+    const major = bytes[from]! >> 5, short = bytes[from]! & 31
+    if (major === 6) return end(from + 1)
+    at = from
+    const n = size()
+    return major === 2 || major === 3 ? at + n : major === 7 && short < 24 ? from + 1 : at
+  }
+  const next = (): unknown => {
+    const from = at, major = bytes[at]! >> 5
+    if (major === 4) {
+      const items: unknown[] = []
+      for (let n = size(); n > 0; n--) items.push(next())
+      return items
+    }
+    if (major === 5) {
+      const n = size(), members: [Step, unknown][] = []
+      let texts = true
+      for (let i = 0; i < n; i++) {
+        const key = next() as Step
+        texts &&= typeof key === 'string'
+        members.push([key, next()])
+      }
+      if (!texts) return new Map(members)
+      const object: Record<string, unknown> = {}
+      // Not by assignment: that would run a setter for `__proto__`
+      for (const [key, value] of members) Object.defineProperty(object, key as string, { value, enumerable: true, writable: true, configurable: true })
+      return object
+    }
+    const to = end(from)
+    at = to
+    return decodePlain(bytes.subarray(from, to))
+  }
+  return next()
+}
