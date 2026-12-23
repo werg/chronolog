@@ -6622,7 +6622,7 @@ export class LogSession {
       for (const i of again) for (const key of items[i]!.keys) this.#keysThere.delete(idOfKey(key)!)
       for (const [j, res] of (await send(again.map(i => items[i]!), true)).entries()) results[again[j]!] = res
     }
-    for (const [i, res] of results.entries()) if (res.ok) this.#keysCame(items[i]!)
+    for (const [i, res] of results.entries()) if (res.ok) this.#noteThere(items[i]!)
     return results
   }
 
@@ -6631,7 +6631,7 @@ export class LogSession {
     return { ...given, keys: given.keys.filter(key => !this.#keysThere.has(idOfKey(key)!)) }
   }
 
-  #keysCame({ keys }: GivenEntry): void {
+  #noteThere({ keys }: GivenEntry): void {
     for (const key of keys) this.#keysThere.add(idOfKey(key)!)
   }
 
@@ -11564,7 +11564,7 @@ export class LogSession {
         // Refused, each goes by itself and hears what is wrong with it, a key the service lacks too
         if (taken.ok) for (const [i, { copy }] of taken.entries.entries()) {
           this.#handIn(entries[i]!.domain, copy, entries[i]!.entry)
-          this.#keysCame(entries[i]!)
+          this.#noteThere(entries[i]!)
         }
         return taken.ok
       },
