@@ -92,7 +92,7 @@ describe('vectors/entry-v2.json', () => {
       expect(rows).toEqual([...new Set(rows)].sort())
       expect(voteParts({ places: [...places].reverse() }).map(p => hex(encodeKernelCbor(p)))).toEqual(parts.slice(2).map(p => hex(encodeKernelCbor(p))))
     }
-    expect(file.votes.sayNothing.length).toBe(32)
+    expect(file.votes.sayNothing.length).toBe(34)
     for (const r of file.votes.sayNothing) {
       expect(hex(encodeKernelCbor(read(r.json))), r.name).toBe(r.cbor)
       expect(readVote({ at: 1_766_500_000_000 }, read(r.json) as EntryPart[]), r.name).toBeNull()
@@ -132,6 +132,9 @@ describe('vectors/entry-v2.json', () => {
       [null, 0, 'propose', file.votes.closings[2]!.digest.slice(0, 2)], ['account/ada', 0, 'precommit', null],
       ['account/ada', 1, 'propose', '82'], ['account/ada', 1, 'prevote', '82'], ['account/ada', 1, 'precommit', '82']])
     expect(said[5]).toEqual({ list: [], also: [], closed: null, root: null, seen: [new Uint8Array(32).fill(0x96)], places: [], agreements: [] })
+    // A root at a cut, and two early ones: they close nothing
+    expect([1, 6, 7].map(i => said[i]!.root).map(r => [r!.through, r!.authority, hex(r!.root).slice(0, 2)])).toEqual([[1_766_499_999_995, 1_766_499_999_993, '93'], [null, 1_766_499_999_993, '97'], [null, null, '98']])
+    expect([said[6]!.closed, said[7]!.closed]).toEqual([null, null])
     expect(said[2]!.closed!).toBeLessThan(said[1]!.closed!)
     for (const [i, v] of votes.entries()) if (said[i] !== null) expect(voteParts(said[i]!).map(p => hex(encodeKernelCbor(p)))).toEqual(v.entry.parts.slice(2).map(p => hex(encodeKernelCbor(p))))
   })

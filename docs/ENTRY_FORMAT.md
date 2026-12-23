@@ -352,7 +352,7 @@ together with others, so that a shown one stays small.
 | `list/n` = copy, date | The voter lists this copy of an entry. In the order of dates, then of copies. The date is `null` where the entry shows none (a hidden author), and those come first. No copy stands there twice |
 | `also` = [vote, …] | The voter lists what those votes list, by their ids, ascending, each once and at least one |
 | `closed` = T | The voter has listed everything dated up to and including T that it ever will |
-| `root` = F, A, R | The domain's root R at the cut F, under the authority as of A |
+| `root` = F, A, R | The domain's root R at the cut F, under the authority as of A. With F = `null` an early one, see below |
 | `seen` = [vote, …] | The last votes of others that the voter had: by their ids, ascending, each once, 1 to 16 |
 | `place/n` = topic, `after`, `from`, entry | What comes next in one topic's history |
 | `agree/n` = topic, `after`, `from`, try, step, answer | A step of an agreement on what the first votes left open. For a proposal three more values: `backed`, votes, through |
@@ -392,10 +392,26 @@ is what enough validators have reached together.
 - **Whether a listing comes before or after a `closed` is decided by the chain, never by which arrived first.** A listing after a `closed` that covers its
   date never makes the entry accepted, and on a second branch of a chain neither.
 
-**What waits for the votes before it, and what doesn't.** `list/n`, `also` and `closed` count only once the voter's chain up to them is there without a
-gap: with a gap nobody can tell "didn't list it" from "I lack the vote that did". `place/n` and `agree/n` say by themselves all there is to say, so **they
-count at once** in a vote that is signed itself, whatever is missing before it. So one lost vote doesn't hold up other questions, and several questions can
-share one vote and its signature. A vote without a signature of its own waits for the later signed one, as always.
+**An early root** (F = `null`) lets a validator show at once what it has just listed, such as that somebody was removed. It can't close that time yet, or it would
+refuse everything still on its way.
+
+- **What it is over:** the state at the validator's last root with a cut, F₀, and on top of it every entry dated after F₀ that its chain up to this vote
+  lists, by `also` too. That never changes, whatever comes later, so any device with these entries can work it out again. In a new
+  domain F₀ is its start: the empty state, and all that the chain lists. So without a root with a cut before it, it counts only from somebody who has been a
+  validator since the domain began.
+- **It closes nothing and is only this validator's word.** An entry in it can still turn out to be refused, and one that it lacks can be accepted.
+- **A is a cut of the authority,** as for every root. Only in the authority's own domain it is `null` too: there the list says what the authority is. In
+  another domain a vote can't name entries of the authority, since it is only about its own, so there an early root with A = `null` counts for nothing.
+- **An early root counts at the date of its vote, and one with a cut at F.** Whoever follows a voter's roots goes by the latest, and of two for the same time by
+  the one later in the chain. So a root with a cut that comes later in the chain can still be the older one: its F may lie before the entries the early one is
+  about, and somebody just removed would be back in it.
+- **Two roots for one F and A prove a lie.** Two early ones don't, and neither does an early one beside one with a cut. One wrong for its own list is only
+  found by working it out.
+
+**What waits for the votes before it, and what doesn't.** `list/n`, `also`, `closed` and an early root count only once the voter's chain up to them is there
+without a gap: with a gap nobody can tell "didn't list it" from "I lack the vote that did". `place/n`, `agree/n` and a root with a cut say by themselves all
+there is to say, so **they count at once** in a vote that is signed itself, whatever is missing before it. So one lost vote doesn't hold up other questions,
+and several questions can share one vote and its signature. A vote without a signature of its own waits for the later signed one, as always.
 
 **A question** is topic, `after` and `from`: what comes after `after` there? `after` stands for the whole history before, `K(place)` over `after_before ‖
 entry_before`, zeros at the start, with the closing's digest in place of the entry where closings are asked about. Two votes with the same `after` agree on
