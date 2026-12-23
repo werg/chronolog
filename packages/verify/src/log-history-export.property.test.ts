@@ -1,5 +1,6 @@
+import { badlySigned } from '../../peer-session/src/entries.fixture.js'
 import { beforeAll, describe, expect, it } from 'vitest'
-import fc from 'fast-check'
+import * as fc from 'fast-check'
 import { MemoryBytesStore } from '@chronolog/records'
 import {
   LogService,
@@ -17,7 +18,7 @@ import type { DomainProgram, LogHistoryExport, LogPrincipalIdentity, StoredLogEn
 
 /** Author signatures authenticate each presented entry, not the completeness of an author-time range. */
 const notes: DomainProgram = {
-  hash: 'n'.repeat(64),
+  hash: 'd'.repeat(64),
   reduce: (state, _command, input) => ({ state: [...(Array.isArray(state) ? state : []), input] }),
 }
 const group = 'c'.repeat(64)
@@ -40,9 +41,9 @@ beforeAll(async () => {
     ],
     initialGroups: [groupEpoch(group, key)],
   })
-  const lockbox = await sealGroupLockbox({ logId: genesis.logId, group, epoch: 1, epochKey: key, recipientPublicKeyHex: member.publicKeyHex, recipientWrapPublicKey: member.wrapPublicKey })
+  const lockbox = await sealGroupLockbox({ logId: genesis.logId, group, epoch: 1, epochKey: key, recipientHex: member.id, recipientWrapPublicKey: member.wrapPublicKey })
   clock.ms++
-  await admitPrincipal(service, genesis.logId, { admitter: owner, principalHex: member.publicKeyHex, role: 'writer', lockboxes: [lockbox] })
+  await admitPrincipal(service, genesis.logId, { admitter: owner, principalHex: member.id, role: 'writer', lockboxes: [lockbox] })
   const open = (who: LogPrincipalIdentity) => LogSession.open({
     logId: genesis.logId,
     identity: who,
@@ -74,32 +75,28 @@ beforeAll(async () => {
   await replica.syncWithHost()
   for (const domain of ['feed', 'team', 'authority']) {
     const page = await service.pullAfter(genesis.logId, domain, '', domain !== 'team' ? {} : {
-      reader: signHostRequest({ action: 'pull', logId: genesis.logId, body: { domain }, issuedAtMs: now(), signer: owner }),
+      reader: signHostRequest({ to: service.address, action: 'read', logId: genesis.logId, body: null, issuedAtMs: now(), signer: owner }),
     })
     expect(page.entries).toHaveLength(domain === 'authority' ? 2 : 9)
-    expected.set(domain, page.entries.map(e => ({ id: e.factId, ms: e.authorTime })))
+    expected.set(domain, page.entries.map(e => ({ id: e.id, ms: e.at })))
   }
 }, 180_000)
 
-const mutations = ['signature', 'label', 'domain', 'fact-id', 'duplicate', 'author-time', 'body', 'genesis'] as const
+const mutations = ['signature', 'label', 'domain', 'entry-id', 'copy', 'duplicate', 'author-time', 'body', 'genesis'] as const
 
 function tamper(history: LogHistoryExport, domain: string, index: number, kind: typeof mutations[number]) {
   const entries = history.runs.find(run => run.domain === domain)!.entries as StoredLogEntry[]
   const e = entries[index % entries.length]!
   switch (kind) {
-    case 'signature':
-      if (e.publicFact) e.publicFact.signature[e.publicFact.signature.length - 1]! ^= 1
-      else (e.encryptedEnvelope!.authorSignature ?? e.encryptedEnvelope!.mailboxTag)![0]! ^= 1
-      break
+    case 'signature': (e as { entry: Uint8Array }).entry = badlySigned({ entry: e.entry!, keys: [] }).entry; break
     case 'label': (e as { label: string }).label = e.label === 'public' ? group : 'public'; break
     case 'domain': (e as { domain: string }).domain = 'other'; break
-    case 'fact-id': (e as { factId: string }).factId = '0'.repeat(64); break
+    case 'entry-id': (e as { id: string }).id = '0'.repeat(64); break
+    case 'copy': (e as { copy: string }).copy = '0'.repeat(64); break
     case 'duplicate': entries.push(e); break
-    case 'author-time': (e as { authorTime: number }).authorTime++; break
-    case 'body':
-      if (e.publicFact) e.publicFact.signature[0]! ^= 1
-      else e.encryptedEnvelope!.ciphertext[0]! ^= 1
-      break
+    case 'author-time': (e as { at: number }).at++; break
+    // A byte of the middle: of what it says, or of what is sealed
+    case 'body': (e as { entry: Uint8Array }).entry = e.entry!.map((b, i) => i === 150 ? b ^ 1 : b); break
     case 'genesis': (history.genesis as { createdAtMs: number }).createdAtMs++; break
   }
 }

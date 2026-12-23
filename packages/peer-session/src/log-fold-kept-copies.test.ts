@@ -2,6 +2,7 @@ import { QuickJsSandbox } from '@chronolog/materializer'
 import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
 import { DomainFoldEngine } from '@chronolog/kernel'
 import { describe, expect, it, vi } from 'vitest'
+import { stateRootOf } from './domain-tree.js'
 import { LogApplicationSession } from './log-application.js'
 import { LogService, LogSession, createLog, createLogIdentity } from './log-session.js'
 
@@ -44,7 +45,7 @@ describe('kept live-fold copies on a refold from the start', () => {
       expect((await (await writer.write('counter', 'add', { delta: 1 })).materialized()).outcome).toBe('accepted')
     }
     await writer.sync()
-    const expectedRoot = writer.session.getEngine('app').computeStateRoot()
+    const expectedRoot = stateRootOf(writer.session.getEngine('app'))
 
     // A replica that starts from nothing (no checkpoint, no kept fold) folds all N facts from the start
     const clone = vi.spyOn(DomainFoldEngine.prototype, 'clone')
@@ -53,7 +54,7 @@ describe('kept live-fold copies on a refold from the start', () => {
     context.onTestFinished(() => reader.close())
     await reader.caughtUp()
     expect(await reader.query('counter', null)).toEqual({ n: N })
-    expect(reader.session.getEngine('app').computeStateRoot()).toBe(expectedRoot)
+    expect(stateRootOf(reader.session.getEngine('app'))).toBe(expectedRoot)
     // The 8 dense copies, the sparse ones (here 2: at 128 and 256, which no dense copy covers) and a
     // copy per rebuild to start the live fold from: 24 before the sparse copies, so 28 bounds it by
     // construction (at most 4 sparse). Copying every 8 facts would be N / 8 = 40 copies and more

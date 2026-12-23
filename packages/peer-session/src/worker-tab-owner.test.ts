@@ -1,4 +1,4 @@
-import { afterEach, expect, it } from 'vitest'
+import { afterEach, expect, it, vi } from 'vitest'
 import { serveTabWorkerOwner, type TabWorkerScope } from './worker-tab-owner.js'
 import { TAB_OWNER_PROTOCOL } from './browser-tab-owner.js'
 import type { LogApplicationSession, LogChange } from './log-application.js'
@@ -78,4 +78,18 @@ it('coalesces overlapping sibling notices into one running and one queued store 
   handle.wake(); await tick()
   expect(fake.syncCalls).toBe(3)
   fake.finishSync()
+})
+
+it('answers a tab of another build with the reason, and gives a tab of this one that of an old worker', async () => {
+  const scope = fakeScope(), openSession = vi.fn()
+  const handle = serveTabWorkerOwner({ scope, profileId: 'p', openSession })
+  cleanups.push(() => handle.close())
+  scope.deliver({ protocol: 'chronolog/tab-owner/3', type: 'boot', id: 'b', profileId: 'p' })
+  await tick()
+  expect(scope.posted).toMatchObject([{ protocol: TAB_OWNER_PROTOCOL, type: 'failure', id: 'b', code: 'PROTOCOL_MISMATCH' }])
+  expect(openSession).not.toHaveBeenCalled()
+  // Nothing of this protocol at all is left alone
+  scope.deliver({ protocol: 'something/else/3', type: 'boot', id: 'c' })
+  await tick()
+  expect(scope.posted).toHaveLength(1)
 })

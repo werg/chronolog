@@ -1,5 +1,4 @@
 import { perfCount } from '@chronolog/canonical'
-import type { FactLabel, FactPart, FactTarget } from './codec.js'
 import { USAGE_COUNTER_KINDS, type UsageVector } from './fuel.js'
 
 /**
@@ -10,21 +9,12 @@ export type ExecutionProfileId =
   | 'esm-quickjs'
   | 'wasm-pure'
   | 'wasi-cas-v1'
-  | 'wasi-proc-v2'
   | 'wasi-proc-v3'
   | 'wasm-continuation-v1'
   | 'datalog-v1'
   | 'riscv-linux-v1'
   /** A finality verifier program (docs/SOVEREIGN_DOMAINS.md §3): pinned wasm, float-free, zero-import, fuel- and memory-bounded. */
   | 'finality-verifier-v1'
-
-/**
- * Metering policy separated from execution semantics and local host policy.
- * - `bytecode`: mandatory under sovereign / paranoid policies (full fuel + stack instrumentation).
- * - `cooperative`: skips per-block WASM rewriting on cooperative logs; program/emulator reports deterministic semantic usage and yield boundaries.
- * - `none`: validation-only on trusted local/personal logs, bounded by local host watchdogs.
- */
-export type MeteringPolicy = 'bytecode' | 'cooperative' | 'none'
 
 /** Optional non-consensus WebGPU capability metadata (strictly for ephemeral UIs and verified local Jets). */
 export interface WebGpuCapability {
@@ -46,20 +36,6 @@ export interface HostCapabilityProfile {
 }
 
 /**
- * Contract 1 — Semantic Intent.
- * Stable identity (`intentId`) independent of signatures, outer notice headers, and optional evidence.
- * Drives deterministic RNG seeds, logical effect IDs, continuations, retries, and memoization.
- */
-export interface InvocationIntent {
-  readonly intentId: string
-  readonly authorHex: string
-  readonly target: FactTarget
-  readonly label: FactLabel
-  readonly authorTime: number | null
-  readonly parts: readonly FactPart[]
-}
-
-/**
  * Durable continuation checkpoint returned by a yielding/preempted execution.
  * Carries fencing fields (`incarnation`, `branchId`, `expectedCheckpointRoot`, `consumedStepId`)
  * so delayed wakes or competing runners cannot double-resume obsolete work.
@@ -73,44 +49,6 @@ export interface DurableContinuation {
   readonly kind: 'cooperative' | 'transformed-wasm' | 'interpreter' | 'machine-snapshot'
   readonly wakeAtMs?: number
   readonly wakeAtVirtualTime?: bigint
-}
-
-/**
- * Contract 5 — Attenuated Capability boundary.
- * Distinguishes narrow capabilities (e.g. `key-courier`, `vfs:read`, `scope:spawn:*`)
- * from blanket administrative authority and records confidentiality label joins.
- */
-export interface AttenuatedCapability {
-  readonly principalHex: string
-  readonly action: string
-  readonly resource: string
-  readonly allowedLabels: readonly FactLabel[]
-  readonly maxFuel?: number
-  readonly maxMemoryBytes?: number
-  readonly expiresAtPosition?: number
-}
-
-/**
- * Contract 6 — Explicit Evidence taxonomy.
- * Keeps input authorship, execution claims, independent replay, quorum trust,
- * settlement certificates, and dispute challenges strictly distinguishable.
- */
-export type EvidenceKind =
-  | 'authorship'
-  | 'execution-claim'
-  | 'replay-verification'
-  | 'quorum-trust'
-  | 'settlement-certificate'
-  | 'dispute-challenge'
-
-export interface EvidenceRecord {
-  readonly kind: EvidenceKind
-  readonly intentId?: string
-  readonly derivationHash?: string
-  readonly outputRoot?: string
-  readonly signerHex: string
-  readonly height?: number
-  readonly stepIndex?: number
 }
 
 /**
@@ -188,13 +126,8 @@ export function isJetOutcome(value: unknown): value is JetOutcome {
 
 export const JET_MANIFEST_FORMAT = 'chronolog-jet-manifest/v1' as const
 
-/**
- * `host-js`: a TypeScript accelerator running in the host's own JS engine (portable everywhere the host runs).
- * `stark-verifier-wasm-v1` is a proving form: a zero-import wasm verifier of proofs that the canonical
- * program accepted inputs it never sees. It runs nothing, so its equivalence is audited by the prover
- * (`auditProvingForm`), the one party holding the inputs.
- */
-export type JetAbi = 'host-js' | 'wasm-aot-v1' | 'wasm-component-v1' | 'napi-linux-x64' | 'napi-linux-arm64' | 'napi-darwin-arm64' | 'napi-darwin-x64' | 'napi-win32-x64' | 'host-native-v1' | 'stark-verifier-wasm-v1'
+/** `host-js`: a TypeScript accelerator running in the host's own JS engine (portable everywhere the host runs). */
+export type JetAbi = 'host-js' | 'wasm-aot-v1' | 'wasm-component-v1' | 'napi-linux-x64' | 'napi-linux-arm64' | 'napi-darwin-arm64' | 'napi-darwin-x64' | 'napi-win32-x64' | 'host-native-v1'
 
 /**
  * Signed/shareable descriptor advertising a conforming accelerator for a canonical program.
@@ -457,34 +390,6 @@ export class JetRegistry {
       audits: this.#audits,
     }
   }
-}
-
-/**
- * Prover-side audit of a proving-form jet. Before proving that the canonical program decided `claimed`
- * on `inputs`, a sampled prover (`registry.shouldAudit(sampleKey)`) re-runs the canonical program on each
- * input. Any disagreement quarantines the jet with a `JetDivergenceRecord`. Returns whether the proving
- * form may be used, which is false once the jet is quarantined.
- */
-export async function auditProvingForm<TInput>(
-  registry: JetRegistry,
-  jet: Pick<ChronologJet, 'jetId' | 'programHash' | 'profileId'>,
-  sampleKey: string,
-  inputs: readonly TInput[],
-  claimed: readonly boolean[],
-  canonical: (input: TInput) => boolean | Promise<boolean>,
-): Promise<boolean> {
-  if (registry.isQuarantined(jet.jetId)) return false
-  if (inputs.length !== claimed.length) throw new Error('JET_AUDIT_LENGTH_MISMATCH')
-  if (!registry.shouldAudit(sampleKey)) return true
-  registry.recordAudit()
-  for (let i = 0; i < inputs.length; i++) {
-    const expected = await canonical(inputs[i]!)
-    if (expected !== claimed[i]) {
-      registry.recordDivergence(jet, `proving form claimed ${claimed[i]} for input ${i}; canonical program decided ${expected}`)
-      return false
-    }
-  }
-  return true
 }
 
 let defaultJetRegistry: JetRegistry | null = null

@@ -1,6 +1,6 @@
 export * from './std-modules.js'
-export { EFFECTS_PROGRAM_SOURCE } from './std-programs.generated.js'
 export * from './quickjs-sandbox.js'
+export { programOf, programStart, type ProgramStart } from './program-start.js'
 export * from './builtin-runtime.js'
 export * from './machine-bridge.js'
 export {
@@ -8,18 +8,13 @@ export {
   type ChronologJet, type JetAbi, type JetDivergenceRecord, type JetManifest, type JetOutcome, type JetRegistryDiagnostics, type JetRegistryOptions, type QuarantinedJetInfo,
 } from '@chronolog/kernel'
 export * from './machine-derivation.js'
-export {
-  WASI_PROCESS_DESCRIPTOR_FORMAT, WASI_PROCESS_PROFILE,
-  putWasiProcessDescriptor, readWasiProcessDescriptor, validateWasiProcessDescriptor,
-  type WasiProcessDescriptor, type WasiProcessDerivationOutput,
-} from './wasi-process-derivation.js'
 export { prefetchVfsDrive } from './wasi-proc-v3-vfs.js'
 export * from './wasi-proc-v3.js'
 export * from './wasi-proc-v3-quantum.js'
+export { putWasiProcV3Derivation, type WasiProcV3Run } from './wasi-proc-v3-derivation.js'
 export * from './wasi-process-proof.js'
 export * from './wasm-compile-budget.js'
 export * from './wasi-process-proof-artifact.js'
-export { WasiProcessRejectedError, WasiProcessInputMissingError } from './wasi-process-errors.js'
 export * from './derive-bridge.js'
 export * from './derivation-table.js'
 export * from './derivation-job.js'
@@ -44,10 +39,6 @@ export { WASM_CONTINUATION_COMPILER, type ContinuationProfile, type WasmContinua
 export * from './derivation.js'
 export * from './derivation-salt.js'
 export * from './wasi-cas-runner.js'
-export * from './wasi-process-runner.js'
-
-export * from './reducer-imports.js'
-export type { ExecutionStateView } from './execution-view.js'
 export * from './prop-verify.js'
 export * from './reducer-host.js'
 export * from './reducer-host-local.js'
@@ -55,16 +46,7 @@ export * from './reducer-worker.js'
 export * from './wasi-run-lane.js'
 
 
-export * from './key-exposure.js'
-
 export * from './observation-projection.js'
-export * from './sequence-proof-artifact.js'
-
-export * from './page-sequence-proof.js'
-export * from './page-signature-rows.js'
-export * from './page-sequence-replay.js'
-export * from './page-replay-artifact.js'
-export * from './attest-quorum.js'
-export * from './attest-quorum-artifact.js'
+export * from './receipt-verifier-artifact.js'
 export { readProofBlob as readSharingBlob } from './proof-blobs.js'
-
+export { decodeStateNode, encodeStateNode, type StateNode, type StatePart } from './state-node.js'

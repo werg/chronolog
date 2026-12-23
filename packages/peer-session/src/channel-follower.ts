@@ -5,8 +5,7 @@
  * - Shares ONE durable `BytesStore` + `ContentAddressedStore` and ONE checkpointed replica per
  *   `(sourceLogId, viewName)` across all N local pages and sessions on a device/profile.
  * - Supports both public channels and private (key-group encrypted) org channels (enforcing §4.1).
- * - Supports Standard `mode: 'push'` (Layer-1 export wakeup notices + untrusted `notifyHint()` +
- *   WebRTC `import-cut` gossip) AND Paranoid `mode: 'poll'` (zero host watches, zero host hints).
+ * - Supports Standard `mode: 'push'` (untrusted `notifyHint()` and WebRTC `import-cut` gossip) AND Paranoid `mode: 'poll'` (no hints taken).
  * - Enforces multi-hop chain depth (`MAX_CHANNEL_HOPS`) and cycle detection.
  * - Provides deterministic presence-ranked relay backoff (`computeRelayBackoffMs`) to avoid
  *   thundering-herd relays on popular pages, plus `channel_stale` diagnostics.
@@ -31,12 +30,11 @@ import {
 import { collectReleaseEvidence, verifyReleaseEvidence } from './release-observation.js'
 import type { LogServiceApi } from './log-service-runtime.js'
 import type { DomainLogGenesis } from './log-session-types.js'
-import { createLogIdentity, type LogPrincipalIdentity } from './log-session-identity.js'
 import { decryptEpochPayload, encryptEpochPayload } from '@chronolog/crypto'
 import { encodeLogWire, decodeLogWire } from './log-wire.js'
-import { computeGenesisLogId } from './log-session-genesis.js'
 import type { LogApplicationSession } from './log-application.js'
-import { signHostRequest, domainPrivacyAt, importSigners, type SourceGenesis } from './datalog-authority.js'
+import { domainPrivacyAt, importSigners } from './datalog-authority.js'
+import { isGenesisOf } from './genesis-parts.js'
 
 export interface PrivateChannelEpoch {
   readonly group: string
@@ -68,7 +66,7 @@ export interface ChannelFollowSpec {
   readonly host?: LogServiceApi
   /** Optional untrusted HTTPS CAS mirror URLs for verified artifact prefetch. */
   readonly mirrorUrls?: readonly string[]
-  /** `'push'` subscribes to Layer-1 notices & hints; `'poll'` is Paranoid (zero host watches/hints). */
+  /** `'push'` checks again on a hint; `'poll'` (Paranoid) takes no hints and checks by its own clock. */
   readonly mode: 'push' | 'poll' | 'manual'
   readonly pollIntervalMs?: number
   /** Keys/prefixes to prove from the view (`['std/*', 'advisory/*', 'template/notes']`). */
@@ -163,7 +161,6 @@ interface PoolEntry {
   ranges: Map<string, ReadonlyMap<string, Uint8Array>>
   checkedAtMs: number
   lastError: string | null
-  subscriptionId: string | null
   timer: ReturnType<typeof setInterval> | null
   inflight: Promise<ChannelCutSnapshot> | null
 }
@@ -176,7 +173,6 @@ interface PoolEntry {
 export class ChannelFollowerPool {
   readonly store: BytesStore
   readonly cas: ContentAddressedStore
-  readonly #identity: LogPrincipalIdentity
   readonly #now: () => number
   readonly #entries = new Map<string, PoolEntry>()
   #closed = false
@@ -187,12 +183,10 @@ export class ChannelFollowerPool {
   constructor(options: {
     readonly store?: BytesStore
     readonly cas?: ContentAddressedStore
-    readonly identity?: LogPrincipalIdentity
     readonly now?: () => number
   } = {}) {
     this.store = options.store ?? new MemoryBytesStore()
     this.cas = options.cas ?? new ContentAddressedStore({ store: this.store })
-    this.#identity = options.identity ?? createLogIdentity()
     this.#now = options.now ?? Date.now
   }
 
@@ -202,7 +196,7 @@ export class ChannelFollowerPool {
   follow(spec: ChannelFollowSpec): ChannelHandle {
     if (this.#closed) throw new Error('CHANNEL_FOLLOWER_POOL_CLOSED')
     assertValidChannelAncestry(spec.sourceLogId, spec.ancestry)
-    if (spec.sourceGenesis && computeGenesisLogId(spec.sourceGenesis) !== spec.sourceLogId) throw new Error('CHANNEL_GENESIS_MISMATCH')
+    if (spec.sourceGenesis && !isGenesisOf(spec.sourceGenesis, spec.sourceLogId)) throw new Error('CHANNEL_GENESIS_MISMATCH')
     if (spec.privateGroupId !== spec.privateEpoch?.group) throw new Error('CHANNEL_PRIVATE_EPOCH_REQUIRED')
     // Subscribers share storage but never a weaker auth policy, discovery mode or proof subscription.
     const key = 'channel/v1/' + bytesToHex(sha256Sync(utf8(encodeLogWire([
@@ -225,7 +219,6 @@ export class ChannelFollowerPool {
         ranges: new Map(),
         checkedAtMs: 0,
         lastError: null,
-        subscriptionId: null,
         timer: null,
         inflight: null,
       }
@@ -380,23 +373,6 @@ export class ChannelFollowerPool {
     }
   }
 
-  async #ensurePushWatch(entry: PoolEntry): Promise<void> {
-    // Strictly skipped in Paranoid `mode: 'poll'` or `mode: 'manual'`!
-    if (entry.spec.mode !== 'push' || entry.subscriptionId !== null || !entry.spec.host) return
-    try {
-      const sub = await entry.spec.host.registerSubscription(signHostRequest({
-        logId: entry.spec.sourceLogId,
-        action: 'subscribe',
-        body: { group: `export:${entry.spec.viewName}`, opaqueTags: [], layer1Wakeups: true },
-        signer: this.#identity,
-        issuedAtMs: this.#now(),
-      }))
-      entry.subscriptionId = sub.subscriptionId
-    } catch {
-      // Non-fatal: e.g. anonymous visitor on a host where Layer-1 subscribe requires membership
-    }
-  }
-
   async #openPrivate(entry: PoolEntry, payload: SealedChannelPayload, restoring = false): Promise<boolean> {
     const { privateEpoch, sourceLogId, viewName } = entry.spec
     if (!privateEpoch || payload.epoch !== privateEpoch.epoch) return false
@@ -405,7 +381,7 @@ export class ChannelFollowerPool {
   }
 
   async #acceptCheckpoint(entry: PoolEntry, saved: ChannelCheckpoint, restoring: boolean): Promise<boolean> {
-    if (saved.genesis.logId !== entry.spec.sourceLogId || computeGenesisLogId(saved.genesis) !== entry.spec.sourceLogId) return false
+    if (!isGenesisOf(saved.genesis, entry.spec.sourceLogId)) return false
     entry.genesis ??= saved.genesis
     return this.#applyVerifiedCut(entry, saved.cut, saved.proofs, restoring)
   }
@@ -440,16 +416,14 @@ export class ChannelFollowerPool {
           entry.checkedAtMs = this.#now()
           return this.#snapshot(entry)
         }
+        // Read the latest exported view cut and fetch selective proofs for all wanted keys/prefixes
+        const page = await host.readExportedView(entry.spec.sourceLogId, entry.spec.viewName, { limit: 0 })
         if (entry.genesis === null) {
-          const genesis = await host.genesisOf(entry.spec.sourceLogId)
-          if (genesis.logId !== entry.spec.sourceLogId || computeGenesisLogId(genesis) !== entry.spec.sourceLogId) throw new Error('CHANNEL_GENESIS_MISMATCH')
+          const { genesis } = page
+          if (!isGenesisOf(genesis, entry.spec.sourceLogId)) throw new Error('CHANNEL_GENESIS_MISMATCH')
           entry.genesis = genesis
           entry.quorumState = deriveInitialQuorumFromGenesis(entry.genesis, entry.spec.viewName)
         }
-        await this.#ensurePushWatch(entry)
-
-        // Read the latest exported view cut and fetch selective proofs for all wanted keys/prefixes
-        const page = await host.readExportedView(entry.spec.sourceLogId, entry.spec.viewName, { limit: 1 })
         const cut = page.cut
         if (entry.cut !== null && cut.cutTimeMs === entry.cut.cutTimeMs && cut.viewRoot === entry.cut.viewRoot) {
           entry.checkedAtMs = this.#now()
@@ -631,15 +605,6 @@ export class ChannelFollowerPool {
 
   #disposeEntry(entry: PoolEntry): void {
     if (entry.timer !== null) clearInterval(entry.timer)
-    if (entry.subscriptionId !== null && entry.spec.host) {
-      void entry.spec.host.unregisterSubscription(signHostRequest({
-        logId: entry.spec.sourceLogId,
-        action: 'unsubscribe',
-        body: { subscriptionId: entry.subscriptionId },
-        signer: this.#identity,
-        issuedAtMs: this.#now(),
-      })).catch(() => {})
-    }
     entry.listeners.clear()
     this.#entries.delete(entry.key)
   }
@@ -724,10 +689,10 @@ async function relayChannel(page: LogApplicationSession, id: string, entry: Pool
     if (!held) throw new Error('CHANNEL_PRIVATE_EPOCH_REQUIRED')
     const verified = verifyPrivateChannelTrackPayload({ committedViewRoot: cut.viewRoot, viewName: cut.viewName, rule, bundle: proofs })
     if (!verified.ok) throw new Error(verified.reason)
-    const bound = page.session.bindings().find(b => b.topic === topic)
+    const bound = page.session.bindings().find(b => b.topics.includes(topic))
     if (!bound) {
-      const { seedStandardModules } = await import('@chronolog/materializer')
-      const module = (await seedStandardModules(page.cas))['chronolog/private-track']!
+      const { seedStandardModules } = await import('@chronolog/materializer/std-modules')
+      const module = (await seedStandardModules(page.cas, ['chronolog/private-track']))['chronolog/private-track']!
       await page.session.publishContent([module.slice('cas:sha256-'.length)])
       const result = await page.session.bindTopic({ domain, topic, module, initialState: {} })
       if (!result.ok) throw new Error(result.reason)
@@ -736,7 +701,7 @@ async function relayChannel(page: LogApplicationSession, id: string, entry: Pool
   }
   const result = await page.session.submitAuthority([{
     relation: 'import', alias: rule.alias, viewName: rule.viewName, sourceLogId: rule.sourceLogId,
-    sourceGenesis: genesis as unknown as SourceGenesis,
+    sourceGenesis: genesis,
     cut: briefCut(cut, importSigners(page.session.authority!.latest().registers, rule, genesis)!),
     proofs: group && sourceGroupId ? { opaquePrivateCommitment: { sourceGroupId } } : proofs,
   }])
@@ -776,10 +741,9 @@ export async function activateMatureTracks(page: LogApplicationSession, id: stri
   const due = [...track.soaking].filter(([, item]) => item.readyAtMs <= through)
   if (!due.length) return
   const { certifyDomain } = await import('./finality-certificate.js')
-  const authorityStatements = page.session.anchorStatements(domain)
   const anchor = await certifyDomain(page.cas, {
-    genesis: page.genesis, domain, facts: [], authorityFacts: page.session.heldFacts(domain) ?? [],
-    statements: [], authorityStatements,
+    genesis: page.genesis, domain, facts: [], authorityFacts: page.session.heldEntries(domain) ?? [],
+    votes: [], authorityVotes: await page.session.openedVotes(domain),
   })
   const finality = await collectReleaseEvidence(page.cas, anchor.ref)
   for (const [key, { seq }] of due) {

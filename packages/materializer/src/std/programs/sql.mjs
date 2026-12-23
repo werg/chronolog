@@ -2,6 +2,7 @@ import { componentProgram } from 'chronolog/reducer';
 import { openDb } from 'chronolog:sqlite';
 import { rowsToObjects } from './shared/sqlite-db.mjs';
 import { applyRls, enableAuditLog, ensureConflictsTable, getOwnedTables, queryAuditHistory, recordConflict, recordTableOwners, stampRowOp } from 'chronolog/rls';
+import { getOwn } from '../../../../canonical/src/own-key.ts';
 
 function extractTouchedTables(sql) {
   const out = [];
@@ -205,7 +206,7 @@ function mergeRlsPolicies(existing, incoming) {
     if (!rule || typeof rule !== 'object' || Array.isArray(rule)) {
       throw new Error('RLS_POLICIES_INVALID');
     }
-    const merged = { ...(existing[table] || {}), ...rule };
+    const merged = { ...getOwn(existing, table), ...rule };
     const clean = {};
     for (const op of ['insert', 'update', 'delete']) {
       if (merged[op] !== undefined && merged[op] !== null) clean[op] = merged[op];
@@ -465,29 +466,6 @@ export const sqlDatabaseComponent = {
     }
 
     return { ok: false, code: 'unknown_action' };
-  },
-
-  onConflict(state, tx, ctx, failure) {
-    const cur = normalizeSqlState(state, ctx.config);
-    const cfg = ctx.config && typeof ctx.config === 'object' ? ctx.config : {};
-    const allowPublicWrite = cfg.allowPublicWrite === true;
-    const isAdmin = hasCapability(ctx, 'administrator', tx.author);
-    const isWriter = tx.guest !== undefined || allowPublicWrite || isAdmin || hasCapability(ctx, 'writer', tx.author);
-    if (!isWriter) return { ok: false, code: 'writer_required' };
-    const db = openDb(cur.dbRoot);
-    try {
-      recordConflict(db, tx, failure);
-      const dbRoot = db.commit();
-      return {
-        ok: true,
-        state: { ...cur, dbRoot },
-        events: [{ topic: 'sql.conflict_recorded', payload: { opId: tx.opId, code: (failure && failure.code) || 'assumption:failed', detail: (failure && failure.detail) || null } }],
-      };
-    } catch (err) {
-      return { ok: false, code: extractSqlErrorCode(err), detail: String(err && err.message ? err.message : err) };
-    } finally {
-      db.close();
-    }
   },
 
   query(state, input, ctx) {

@@ -5,7 +5,7 @@ import { DEFAULT_RUNTIME_MANIFEST, type JsonValue } from '@chronolog/protocol'
 import { casRef, ContentAddressedStore, contentListNodes, MemoryBytesStore, putBlobDag } from '@chronolog/records'
 import { QuickJsSandbox } from './quickjs-sandbox.js'
 import { contentResourceHashes } from '@chronolog/records'
-import { STANDARD_MODULE_SOURCES } from './std-modules.js'
+import { seedStandardModules } from './std-modules.js'
 import { driveFileList, prefetchVfsDrive } from './wasi-proc-v3-vfs.js'
 
 const LOG = 'a'.repeat(64)
@@ -21,10 +21,7 @@ async function putFileList(cas: ContentAddressedStore, files: Files, linked = fi
 /** A `chronolog/vfs` topic driven straight through the sandbox, one invocation per command. */
 async function vfsHarness(options: { readonly maxFuel?: number; readonly cas?: ContentAddressedStore; readonly state?: JsonValue; readonly policy?: JsonValue; readonly topics?: Record<string, JsonValue>; readonly administrator?: boolean } = {}) {
   const cas = options.cas ?? new ContentAddressedStore({ store: new MemoryBytesStore() })
-  const imports: Record<string, string> = {}
-  for (const name of ['chronolog/vfs', 'chronolog/reducer', 'chronolog/schema']) {
-    imports[name] = casRef(await cas.put(utf8(STANDARD_MODULE_SOURCES[name]!), [], 'public'))
-  }
+  const imports = await seedStandardModules(cas, ['chronolog/vfs'])
   const moduleRoots = Object.values(imports).map(ref => ref.slice('cas:sha256-'.length))
   const sandbox = new QuickJsSandbox()
   let state: JsonValue = options.state ?? null
@@ -39,8 +36,6 @@ async function vfsHarness(options: { readonly maxFuel?: number; readonly cas?: C
     topics: options.topics ?? {},
     config: { allowPublicWrite: true, ...(options.policy === undefined ? {} : { policy: options.policy }) },
     ...(options.administrator === true ? { authorityGrants: { ['c'.repeat(64)]: ['administrator'] } } : {}),
-    executionState: null,
-    publicOnly: false,
     cas,
     casPartition: 'public' as const,
     maxMemoryBytes: 256 * 1024 * 1024,
@@ -492,23 +487,23 @@ describe('files stored by reference keep their bytes when changed in place', () 
   })
 })
 
-it('serves chronolog:blob with read, and blob-stat with size only', async () => {
+it('serves chronolog:blob with read', async () => {
   const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
-  const source = "import * as blob from 'chronolog:blob';\nexport default { reduce(state, tx) { const ref = tx.payload.ref; return { ok: true, state: { size: blob.size(ref), read: typeof blob.read === 'function' ? Array.from(blob.read(ref, 2, 3)) : null } }; } };"
+  const source = "import * as blob from 'chronolog:blob';\nexport default { reduce(state, tx) { const ref = tx.payload.ref; return { ok: true, state: { size: blob.size(ref), read: Array.from(blob.read(ref, 2, 3)) } }; } };"
   const module = casRef(await cas.put(utf8(source), [], 'public'))
   const ref = casRef((await putBlobDag(cas, utf8('elephant'), 'public')).hash)
   const sandbox = new QuickJsSandbox()
   const reduce = async (builtins: Record<string, string>) => {
     const res = await sandbox.invoke({
       imports: { 'test/blob': module }, builtins, moduleSpecifier: 'test/blob', exportName: 'default', logId: LOG, topics: {}, config: {},
-      executionState: null, publicOnly: false, cas, casPartition: 'public', maxMemoryBytes: 64 * 1024 * 1024, maxFuel: 10_000,
+      cas, casPartition: 'public', maxMemoryBytes: 64 * 1024 * 1024, maxFuel: 10_000,
       method: 'reduce', state: null, payload: { ref }, readOnly: false,
       tx: { logId: LOG, opId: '1'.padStart(64, '0'), author: 'c'.repeat(64), authorTimestampMs: 1, operationId: '1'.padStart(64, '0') },
     })
     return res.ok ? (res.value as { state: unknown }).state : res
   }
   expect(await reduce(DEFAULT_RUNTIME_MANIFEST.builtins)).toEqual({ size: 8, read: [...utf8('eph')] })
-  expect(await reduce({ ...DEFAULT_RUNTIME_MANIFEST.builtins, 'chronolog:blob': 'blob-stat@1' })).toEqual({ size: 8, read: null })
+  expect(await reduce({ ...DEFAULT_RUNTIME_MANIFEST.builtins, 'chronolog:blob': 'blob@0' })).toMatchObject({ ok: false })
   sandbox.dispose()
 })
 

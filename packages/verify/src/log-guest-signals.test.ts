@@ -3,14 +3,14 @@ import { utf8 } from '@chronolog/canonical'
 import { QuickJsSandbox } from '@chronolog/materializer'
 import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
 import {
-  createAuthorityFact, LogApplicationSession, LogService, LogSession, signLogSignalFrame, type LogPrincipalIdentity,
+  createAuthorityEntry, LogApplicationSession, LogService, LogSession, signLogSignalFrame, type LogPrincipalIdentity,
 } from '@chronolog/peer-session'
 import {
   admitPrincipal, connectLogService, createLog, createLogIdentity, createLogServiceHandler, openLogServiceHost, signHostRequest,
 } from '@chronolog/peer-session/log-service'
 
 it('public guest signal writes, but not watches, follow policy changes made over HTTP, on the relay and on a cold one, without granting membership; a guest that never signed in stays refused where only signed-in guests write', async () => {
-  const options = { identity: createLogIdentity(), store: new MemoryBytesStore() }
+  const options = { origins: ['https://signals.test'], identity: createLogIdentity(), store: new MemoryBytesStore() }
   const host = openLogServiceHost(options)
   const handler = createLogServiceHandler(host)
   const client = connectLogService('https://signals.test/log', {
@@ -23,7 +23,7 @@ it('public guest signal writes, but not watches, follow policy changes made over
   // Who writes without joining is a grant of `write` to `@anyone` or `@signed-in`; one replaces the last
   let held: string | null = null
   for (const [who, allowed] of [['@anyone', true], ['@signed-in', false], ['@anyone', true], [null, false]] as const) {
-    const result = await client.submitAuthorityFact(logId, createAuthorityFact({
+    const result = await client.submitAuthorityEntry(logId, createAuthorityEntry({
       logId, author: owner, authorTimeMs: Date.now(),
       assertions: [
         ...(held !== null ? [{ relation: 'revoke_grant' as const, subject: held, role: 'writer', target: 'page' }] : []),
@@ -32,19 +32,19 @@ it('public guest signal writes, but not watches, follow policy changes made over
     }))
     held = who
     expect(result.ok).toBe(true)
-    const poll = () => signHostRequest({ action: 'signal_poll', logId, signer: guest, issuedAtMs: Date.now(), body: {} })
+    const poll = () => signHostRequest({ to: host.address, action: 'signal_poll', logId, signer: guest, issuedAtMs: Date.now(), body: {} })
     const cold = openLogServiceHost(options).service
-    expect(await host.service.canReadLog(logId, guest.publicKeyHex)).toBe(true)
-    expect(await cold.canReadLog(logId, owner.publicKeyHex)).toBe(true)
+    expect(await host.service.canReadLog(logId, guest.id)).toBe(true)
+    expect(await cold.canReadLog(logId, owner.id)).toBe(true)
     await expect(host.service.authorizeSignalWatch(poll())).resolves.toMatchObject({ signals: [] })
-    await expect(cold.authorizeSignalWatch(poll())).resolves.toMatchObject({ signerHex: guest.publicKeyHex })
+    await expect(cold.authorizeSignalWatch(poll())).resolves.toMatchObject({ signerHex: guest.id })
     const issuedAtMs = Date.now()
     // Frames go on the signal stream, which the host serves (a connection by request has none)
     expect(client.relaySignalFrame).toBeUndefined()
     const send = host.relaySignalFrame(logId, signLogSignalFrame(guest.signingSeed, {
-      logId, author: guest.publicKeyHex, session: 'ab'.repeat(16), seq: ++seq, issuedAtMs, expiresAtMs: issuedAtMs + 30_000,
+      logId, author: guest.id, session: 'ab'.repeat(16), seq: ++seq, issuedAtMs, expiresAtMs: issuedAtMs + 30_000,
       topic: 'ping', to: null, body: { kind: 'clear', text: '0' },
-    }).bytes, null)
+    }, guest.publicKeyHex).bytes, null)
     if (allowed) await expect(send).resolves.toHaveProperty('seq')
     else await expect(send).rejects.toThrow('SIGNAL_UNAUTHORIZED')
   }
@@ -58,7 +58,7 @@ const BOOK = `export default {
 it('a signed-in guest whose accepted fact carried a valid sign-in uses signals for that sign-in\'s window, on the relay and on a member\'s device', async context => {
   const clock = { t: Date.now() }
   const now = () => clock.t
-  const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore(), now, autoAnchor: false })
+  const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore(), now, autoVote: false })
   const owner = createLogIdentity(), visitor = createLogIdentity(), stranger = createLogIdentity()
   const genesis = await createLog(host, { creator: owner, grants: [], domains: [{ domain: 'app', isDefaultDomain: true, topics: ['book'] }] })
   const logId = genesis.logId
@@ -79,9 +79,9 @@ it('a signed-in guest whose accepted fact carried a valid sign-in uses signals f
   const guest = await open(visitor)
   let seq = 0
   const relay = (who: LogPrincipalIdentity) => host.relaySignalFrame(logId, signLogSignalFrame(who.signingSeed, {
-    logId, author: who.publicKeyHex, session: 'cd'.repeat(16), seq: ++seq, issuedAtMs: clock.t, expiresAtMs: clock.t + 30_000,
+    logId, author: who.id, session: 'cd'.repeat(16), seq: ++seq, issuedAtMs: clock.t, expiresAtMs: clock.t + 30_000,
     topic: 'probe', to: null, body: { kind: 'clear', text: '0' },
-  }).bytes, null)
+  }, who.publicKeyHex).bytes, null)
   const signIn = (ttlMs: number) => guest.writeAsGuest({ accountId: 'acct:visitor',
     attestation: host.issueJoinAttestation(logId, { deviceHex: visitor.publicKeyHex, accountId: 'acct:visitor', issuedAtMs: clock.t, ttlMs }) })
 
@@ -122,7 +122,7 @@ it('a signed-in guest whose accepted fact carried a valid sign-in uses signals f
 }, 60_000)
 
 it('a banned key sends no signals on a page anyone may write: the relay refuses it, its own device stops, and a member\'s device drops its presence', async context => {
-  const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore(), autoAnchor: false })
+  const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore(), autoVote: false })
   const owner = createLogIdentity(), visitor = createLogIdentity(), other = createLogIdentity()
   const genesis = await createLog(host, { creator: owner, grants: [], domains: [{ domain: 'app', isDefaultDomain: true, topics: ['book'] }] })
   const logId = genesis.logId
@@ -137,17 +137,17 @@ it('a banned key sends no signals on a page anyone may write: the relay refuses 
   const guest = await open(visitor)
   let seq = 0
   const relay = (who: LogPrincipalIdentity) => host.relaySignalFrame(logId, signLogSignalFrame(who.signingSeed, {
-    logId, author: who.publicKeyHex, session: 'ef'.repeat(16), seq: ++seq, issuedAtMs: Date.now(), expiresAtMs: Date.now() + 30_000,
+    logId, author: who.id, session: 'ef'.repeat(16), seq: ++seq, issuedAtMs: Date.now(), expiresAtMs: Date.now() + 30_000,
     topic: 'probe', to: null, body: { kind: 'clear', text: '0' },
-  }).bytes, null)
-  const poll = (who: LogPrincipalIdentity) => host.authorizeSignalWatch(signHostRequest({ action: 'signal_poll', logId, signer: who, issuedAtMs: Date.now(), body: {} }))
+  }, who.publicKeyHex).bytes, null)
+  const poll = (who: LogPrincipalIdentity) => host.authorizeSignalWatch(signHostRequest({ to: host.address, action: 'signal_poll', logId, signer: who, issuedAtMs: Date.now(), body: {} }))
 
   // Anyone may write, so an anonymous key signals, and a member's device holds its presence
   expect(guest.signals.canSend).toBe(true)
   await expect(relay(visitor)).resolves.toHaveProperty('seq')
   owned.presence.start()
   await guest.presence.set({ name: 'vandal' })
-  await expect.poll(() => owned.presence.get(visitor.publicKeyHex)?.state, { timeout: 10_000 }).toEqual({ name: 'vandal' })
+  await expect.poll(() => owned.presence.get(visitor.id)?.state, { timeout: 10_000 }).toEqual({ name: 'vandal' })
 
   // Banned: refused by the relay (sending and listening), on its own device, and dropped by the member's device
   await owned.ban(visitor.publicKeyHex)
@@ -155,7 +155,7 @@ it('a banned key sends no signals on a page anyone may write: the relay refuses 
   expect(guest.signals.canSend).toBe(false)
   await expect(relay(visitor)).rejects.toThrow('SIGNAL_UNAUTHORIZED')
   await expect(poll(visitor)).rejects.toThrow('SIGNAL_UNAUTHORIZED')
-  expect(owned.presence.get(visitor.publicKeyHex)).toBeUndefined()
+  expect(owned.presence.get(visitor.id)).toBeUndefined()
   // Nearest allowed: another anonymous key still signals, and the ban lifted lets the first back
   await expect(relay(other)).resolves.toHaveProperty('seq')
   await owned.ban(visitor.publicKeyHex, false)
@@ -172,13 +172,13 @@ it.each([false, true])('batched push matches individual checks before and after 
     { domain: 'feed', topics: ['feed'], isDefaultDomain: true,
       ...(privateLog ? { privacy: { content: { group: 'default' } } } : {}) },
   ] })
-  await admitPrincipal(host, logId, { admitter: owner, principalHex: member.publicKeyHex, role: 'reader' })
-  const listeners = [member.publicKeyHex, guest.publicKeyHex, owner.publicKeyHex, member.publicKeyHex]
+  await admitPrincipal(host, logId, { admitter: owner, principalHex: member.id, role: 'reader' })
+  const listeners = [member.id, guest.id, owner.id, member.id]
   const signal = { topic: 'ping', from: 'sender', to: null, seq: 1, sentAtMs: 1, payload: 'hello' }
   for (const revoked of [false, true]) {
     if (revoked) {
-      const result = await host.submitAuthorityFact(logId, createAuthorityFact({
-        logId, author: owner, authorTimeMs: Date.now(), assertions: [{ relation: 'revoke_device', principalHex: member.publicKeyHex }],
+      const result = await host.submitAuthorityEntry(logId, createAuthorityEntry({
+        logId, author: owner, authorTimeMs: Date.now(), assertions: [{ relation: 'revoke_device', principalHex: member.id }],
       }))
       expect(result.ok).toBe(true)
     }

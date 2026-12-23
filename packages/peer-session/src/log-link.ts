@@ -1,5 +1,5 @@
 /**
- * The post-quantum link layer of a page log's peer links (`chronolog/link/v1`).
+ * The post-quantum link layer of a page log's peer links (`LINK_SUITE`).
  *
  * WebRTC's own DTLS handshake is classical (ECDHE, ECDSA certificates), and a TURN server sees its
  * ciphertext. Every link therefore runs its own post-quantum key exchange inside the rendezvous
@@ -22,12 +22,14 @@
  * There is no fallback: a rendezvous message without its KEM part is refused, and a link whose
  * key was not established is never opened.
  */
-import { encodeCanonicalCbor, hexToBytes, perfCount, sha256Sync, utf8 } from '@chronolog/canonical'
+import { encodeCanonicalCbor, hexToBytes, perfCount, sha256Sync, utf8, type PrincipalId } from '@chronolog/canonical'
 import { MLKEM_ENCAPSULATED_KEY_BYTES, MLKEM_PUBLIC_KEY_BYTES, aes256GcmOpenSync, aes256GcmSealSync, generateMlKemKeyPair, hkdfSha256, mlkemDecapsulate, mlkemEncapsulate } from '@chronolog/crypto'
+import { CHRONOLOG_PROTOCOL } from '@chronolog/protocol'
 import type { LiveMessageConnection, PeerFrameLane, PeerLiveLane } from '@chronolog/records'
 import type { PeerDataStream, PeerDataStreamOptions, PeerStreamsController } from '@chronolog/transport-webrtc'
 
-export const LINK_SUITE = 'chronolog/link/v1'
+/** Builds that speak different protocols derive different keys, so nothing one sends opens at the other. */
+export const LINK_SUITE = `chronolog/link/${CHRONOLOG_PROTOCOL}`
 /** A sender moves to its next key after this many records of one key... */
 export const LINK_REKEY_RECORDS = 1 << 24
 /** ...or this many plaintext bytes. */
@@ -50,20 +52,25 @@ export type LinkRole = 'offerer' | 'answerer'
 
 /** One end of the link as the transcript names it. */
 export interface LinkParty {
-  /** The device's ML-DSA-65 key (hex). */
-  readonly key: string
+  /** The id of the device's key. */
+  readonly key: PrincipalId
   /** Its signal session (32 hex). */
   readonly session: string
   /** Its rendezvous attempt's nonce (32 hex). */
   readonly nonce: string
 }
 
+/**
+ * What the link runs over. WebRTC's SDPs name the DTLS channel beneath, so they are bound; a plain
+ * byte stream (`log-link-stream.ts`) has no identity, and nothing is trusted to it.
+ */
+export type LinkCarrier = { readonly kind: 'rtc'; readonly offerSdp: string; readonly answerSdp: string } | { readonly kind: 'stream' }
+
 export interface LinkTranscript {
   readonly logId: string
   readonly offerer: LinkParty
   readonly answerer: LinkParty
-  readonly offerSdp: string
-  readonly answerSdp: string
+  readonly carrier: LinkCarrier
   /** The offerer's ML-KEM-768 encapsulation key. */
   readonly encapsulationKey: Uint8Array
   /** The answerer's ciphertext to it. */
@@ -72,8 +79,9 @@ export interface LinkTranscript {
 
 /** SHA-256 of the canonical transcript: what the link secret is bound to. */
 export function linkTranscriptHash(t: LinkTranscript): Uint8Array {
-  const party = (p: LinkParty) => [sha256Sync(hexToBytes(p.key)), hexToBytes(p.session), hexToBytes(p.nonce)]
-  return sha256Sync(encodeCanonicalCbor([LINK_SUITE, t.logId, party(t.offerer), party(t.answerer), sha256Sync(utf8(t.offerSdp)), sha256Sync(utf8(t.answerSdp)), t.encapsulationKey, t.ciphertext]))
+  const party = (p: LinkParty) => [hexToBytes(p.key), hexToBytes(p.session), hexToBytes(p.nonce)]
+  const carrier = t.carrier.kind === 'rtc' ? ['rtc', sha256Sync(utf8(t.carrier.offerSdp)), sha256Sync(utf8(t.carrier.answerSdp))] : ['stream']
+  return sha256Sync(encodeCanonicalCbor([LINK_SUITE, t.logId, party(t.offerer), party(t.answerer), carrier, t.encapsulationKey, t.ciphertext]))
 }
 
 /** Lane keys of one link end: what it seals with and what it opens with. */
@@ -455,7 +463,7 @@ function sealStream(raw: PeerDataStream, keys: LinkLaneKeys, options: LinkCipher
   let opener: LinkOpener | null = null
   let pending = 0
   let tail: Promise<void> = Promise.resolve()
-  const encoder = new TextEncoder(), decoder = new TextDecoder()
+  const encoder = new TextEncoder(), decoder = new TextDecoder('utf-8', { ignoreBOM: true })
   return {
     get label() { return raw.label },
     get ordered() { return raw.ordered },

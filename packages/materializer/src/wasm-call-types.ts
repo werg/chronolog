@@ -145,6 +145,16 @@ export function assertCallsOffered(calls: Pick<DeclaredCalls, 'imports' | 'holds
   }
 }
 
+/** Whether a program starts with a floating-point number: a host passes nothing, a NaN whose bits the engine chooses. */
+export function startsWithFloat(program: Uint8Array): boolean {
+  try {
+    return declaredCalls(program, '_start').start?.params.some(t => t === F32 || t === F64) === true
+  } catch (error) {
+    if (error instanceof WasmModuleRejectedError) return false
+    throw error
+  }
+}
+
 /** Whether a host can call a start function of this type: it passes nothing, which is 0 for a number and nothing for an i64. */
 export function startFits(type: FunctionType): boolean {
   return type.params.every(t => t === I32 || t === F32 || t === F64) && type.results.every(t => t !== V128)

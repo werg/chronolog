@@ -1,7 +1,6 @@
 /** Explicit proof/witness entry; importing the ordinary peer session does not collect evidence. */
-export type { SequenceProof, PageSequenceProofBundle, PageSequenceProgram } from '../../materializer/src/page-sequence-proof.js'
 export type { ReceiptProof, ReceiptLimits } from '../../materializer/src/receipt-runtime.js'
-/** The outsider verifier of page observations: a packet, the pinned sequence verifier, nothing else (docs/PAGE_OBSERVATIONS.md). */
+/** The outsider verifier of page observations: a packet, nothing else (docs/PAGE_OBSERVATIONS.md). */
 export { verifyPageObservation, decodePageObservationPacket, encodePageObservationPacket, normalizePageCertificate, pageObservationId, pageExportDigest,
-  type PageObservationPacket, type PageObservationVerdict, type PageObservationCertificate, type PageReplayCertificate, type PageProofCertificate, type PageConsent, type VerifyPageObservationOptions } from './page-observation.js'
-export { SEQUENCE_VERIFIER_CAS_REF, SEQUENCE_VERIFIER_SHA256 } from '../../materializer/src/sequence-proof-artifact.js'
+  type PageObservationPacket, type PageObservationVerdict, type PageObservationCertificate, type PageConsent, type VerifyPageObservationOptions } from './page-observation.js'
+export { RECEIPT_VERIFIER_CAS_REF, RECEIPT_VERIFIER_SHA256 } from '../../materializer/src/receipt-verifier-artifact.js'

@@ -7,13 +7,13 @@
  *    and against the publisher: the same state root and answer;
  *  - the checkpoint reader reopened from its store (its own kept fold: no reducer call) against the
  *    same reader cold: the same state root and answer;
- *  - the nearest refusal: the same claim over a bundle whose working set has one altered node is
- *    refused, and that reader replays to the same state.
+ *  - the same claim over a bundle that brings one of the programs' nodes altered: that reader asks the
+ *    service for it and reaches the same state.
  */
 import { describe, expect, it, vi } from 'vitest'
 import { perfCounters, utf8 } from '@chronolog/canonical'
 import { QuickJsSandbox } from '@chronolog/materializer'
-import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
+import { ContentAddressedStore, hashCasNode, MemoryBytesStore } from '@chronolog/records'
 import {
   LogApplicationSession,
   LogService,
@@ -24,6 +24,7 @@ import {
   encodeCheckpointBundle,
   notaryPolicy,
 } from '@chronolog/peer-session/log-service'
+import { stateRootOf } from '../../peer-session/src/domain-tree.js'
 
 const SLACK = 1_000
 const reduces = () => perfCounters()['vm.reduce'] ?? 0
@@ -33,14 +34,14 @@ describe('page-log cold boot: checked shortcuts reach the state the full paths r
     const identity = createLogIdentity()
     const clock = { offsetMs: 0 }
     const now = () => Date.now() + clock.offsetMs
-    const host = new LogService({ identity, store: new MemoryBytesStore(), now, autoAnchor: false })
+    const host = new LogService({ identity, store: new MemoryBytesStore(), now, autoVote: false })
     const owner = createLogIdentity(), reader = createLogIdentity()
     const genesis = await createLog(host, {
       creator: owner,
       finality: notaryPolicy(identity.publicKeyHex, { slackMs: SLACK, intervalMs: 0 }),
       domains: [{ domain: 'app', isDefaultDomain: true, topics: ['sum'] }],
     })
-    await admitPrincipal(host, genesis.logId, { admitter: owner, principalHex: reader.publicKeyHex, role: 'reader' })
+    await admitPrincipal(host, genesis.logId, { admitter: owner, principalHex: reader.id, role: 'reader' })
     const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
     const setup = new LogSession({ logId: genesis.logId, identity: owner, host, domains: genesis.domains, modules: { cas, sandbox: new QuickJsSandbox() }, now })
     await setup.bootFromHost()
@@ -66,20 +67,20 @@ describe('page-log cold boot: checked shortcuts reach the state the full paths r
     try {
       const publisher = await open(owner)
       const settle = async () => {
-        await publisher.sync(); await host.anchor(); clock.offsetMs += SLACK + 1; await host.anchor(); await publisher.sync(); await publisher.sync()
+        await publisher.sync(); await host.vote(); clock.offsetMs += SLACK + 1; await host.vote(); await publisher.sync(); await publisher.sync()
       }
       for (let i = 1; i <= 12; i++) await publisher.write('sum', 'add', { i })
       await settle()
       // The publisher holds the program and its imports (it ran them) and, read here, the configuration
       expect(await publisher.session.fetchContent([config])).toBeGreaterThan(0)
       const bundle = (await publisher.session.exportCheckpoint('app'))!
-      expect(bundle.header.nodes).toEqual(expect.arrayContaining(workingSet))
+      expect(bundle.programs.map(hashCasNode)).toEqual(expect.arrayContaining(workingSet))
       await publisher.publishCheckpoint('app')
       for (let i = 13; i <= 16; i++) await publisher.write('sum', 'add', { i })
       await settle()
       const expected = { n: 16, sum: 3 * (16 * 17) / 2 }
       expect(await publisher.query('sum', null)).toEqual(expected)
-      const root = publisher.session.getEngine('app').computeStateRoot()
+      const root = stateRootOf(publisher.session.getEngine('app'))
 
       // From the checkpoint: the working set came in the bundle, checked; nothing of it was asked for
       const asked: string[] = []
@@ -93,14 +94,14 @@ describe('page-log cold boot: checked shortcuts reach the state the full paths r
       expect(cold.session.checkpointBaseOf('app')).toBeDefined()
       expect(asked.filter(hash => workingSet.includes(hash))).toEqual([])
       expect(await cold.query('sum', null)).toEqual(expected)
-      expect(cold.session.getEngine('app').computeStateRoot()).toBe(root)
+      expect(stateRootOf(cold.session.getEngine('app'))).toBe(root)
       await cold.close()
 
       // Replayed from the genesis: no checkpoint, the same state
       const replayed = await open(createLogIdentity(), new MemoryBytesStore(), 'none')
       expect(replayed.session.checkpointBaseOf('app')).toBeUndefined()
       expect(await replayed.query('sum', null)).toEqual(expected)
-      expect(replayed.session.getEngine('app').computeStateRoot()).toBe(root)
+      expect(stateRootOf(replayed.session.getEngine('app'))).toBe(root)
 
       // Immediate app.sync() right after open() awaits the in-flight boot cycle without firing redundant pullAfters
       const pullSpy = vi.spyOn(host, 'pullAfter')
@@ -115,12 +116,12 @@ describe('page-log cold boot: checked shortcuts reach the state the full paths r
       const before = reduces()
       const warm = await open(reader, store)
       expect(await warm.query('sum', null)).toEqual(expected)
-      expect(warm.session.getEngine('app').computeStateRoot()).toBe(root)
+      expect(stateRootOf(warm.session.getEngine('app'))).toBe(root)
       expect(reduces() - before).toBe(0)
 
-      // The same claim over a bundle with one working-set node altered: refused, and the reader replays
+      // The same claim over a bundle with one of the programs altered: the reader asks for that one
       const altered = await publisher.content.put(encodeCheckpointBundle({
-        ...bundle, nodes: bundle.nodes.map(node => node.hash === step ? { ...node, encoded: utf8('export const step = 4') } : node),
+        ...bundle, programs: bundle.programs.map(encoded => (hashCasNode(encoded) === step ? utf8('export const step = 4') : encoded)),
       }), { visibility: 'public' })
       const alteredRoot = (altered as { hash: string }).hash
       await publisher.session.publishContent([alteredRoot])
@@ -131,11 +132,10 @@ describe('page-log cold boot: checked shortcuts reach the state the full paths r
         return cp ? { ...response, bestCheckpoints: { ...response.bestCheckpoints, app: { ...cp, bundle: { roots: [alteredRoot], refs: [altered] } } } } : response
       })
       try {
-        const refused = await open(createLogIdentity())
-        expect(refused.checkpointNotes.get('app')).toBe('CAS_NODE_HASH_MISMATCH:' + step)
-        expect(refused.session.checkpointBaseOf('app')).toBeUndefined()
-        expect(await refused.query('sum', null)).toEqual(expected)
-        expect(refused.session.getEngine('app').computeStateRoot()).toBe(root)
+        const other = await open(createLogIdentity())
+        expect(other.session.checkpointBaseOf('app')).toBeDefined()
+        expect(await other.query('sum', null)).toEqual(expected)
+        expect(stateRootOf(other.session.getEngine('app'))).toBe(root)
       } finally { bootSpy.mockRestore() }
     } finally {
       for (const app of apps) await app.close().catch(() => undefined)

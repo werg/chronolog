@@ -8,7 +8,7 @@ import { notaryPolicy } from './log-anchors.js'
 
 /** The test log's settlement window: long enough for a write to reach the signer on a loaded machine. */
 const SLACK_MS = 2_500
-const quickFinality = (service: { info(): { readonly anchorKeyHex: string } }) => notaryPolicy(service.info().anchorKeyHex, { slackMs: SLACK_MS, intervalMs: 0 })
+const quickFinality = (service: { info(): { readonly voterKeyHex: string } }) => notaryPolicy(service.info().voterKeyHex, { slackMs: SLACK_MS, intervalMs: 0 })
 const final = (op: LogOperation): Promise<LogMaterialized> => op.finalized({ signal: AbortSignal.timeout(4 * SLACK_MS) })
 
 type Proc = { readonly owner: string; readonly inbox: readonly { readonly data: string }[] }
@@ -61,7 +61,7 @@ describe('input to a guest-made fork survives admission and reopen', () => {
     tabB.writeAsGuest({ accountId: 'acct:bob', attestation: page.host.issueJoinAttestation(page.genesis.logId, { deviceHex: bob.publicKeyHex, accountId: 'acct:bob', issuedAtMs: Date.now() }) })
     expect(tabB.isWriter()).toBe(false)
     const fork = await write(tabB, 'fork', { pid: 'pi', childPid: 'bob-fork' })
-    await page.ada.admitMember({ principalHex: bob.publicKeyHex, role: 'writer' })
+    await page.ada.admitMember({ principalHex: bob.id, role: 'writer' })
     await page.ada.sync()
     return { ...page, bob, bobStore, tabB, fork }
   }
@@ -100,9 +100,13 @@ describe('input to a guest-made fork survives admission and reopen', () => {
     const { tabB, ada, fork, host, genesis } = page
     await tabB.sync(); await ada.sync(); await tabB.sync()
     expect(await final(fork)).toMatchObject({ outcome: 'accepted' })
+    // What an admitted device writes by itself (its secret) is out, so nothing else sends the input along
+    await tabB.caughtUp()
+    // A sync may be running still, and would take the write along
+    tabB.session.setOnline(false)
     const beta = await write(tabB, 'deliver', { pid: 'bob-fork', kind: 'stdin', data: BETA })
     const opId = (await beta.inspect()).opId
-    const atHost = async () => (await host.pullAfter(genesis.logId, 'os', '', { anchorsAfter: '' })).entries.some(entry => entry.factId === opId)
+    const atHost = async () => (await host.pullAfter(genesis.logId, 'os', '')).entries.some(entry => entry.id === opId)
     expect(await atHost()).toBe(false)
     // The tab reloads: its session is abandoned, neither synced nor closed
     const reloaded = await open(genesis, page.bob, host, page.bobStore)

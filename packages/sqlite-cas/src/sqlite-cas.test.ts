@@ -4,7 +4,7 @@ import { afterEach, describe, expect, it } from 'vitest'
 import { utf8 } from '@chronolog/canonical'
 import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
 import { QuickJsSandbox, seedStandardModules } from '@chronolog/materializer'
-import { LogService, LogSession, admitPrincipal, createLog, createLogIdentity } from '@chronolog/peer-session'
+import { LogService, LogSession, admitPrincipal, createLog, createLogIdentity, stateRootOf } from '@chronolog/peer-session'
 import { createSqliteCasDriver } from './driver.js'
 
 type Identity = ReturnType<typeof createLogIdentity>
@@ -189,7 +189,7 @@ describe('sqlite-cas.wasm + RLS', () => {
     // datetime('now') and datetime('now', 'localtime') are the write's signed author time, in UTC
     expect(all.rows[0]![3]).toBe(utcSeconds(t0 + 100))
     expect(all.rows[0]![4]).toBe(utcSeconds(t0 + 100))
-    expect(all.rows[0]![2]).toBe(owner.publicKeyHex)
+    expect(all.rows[0]![2]).toBe(owner.id)
     expect(await session.query('app', 'db', { kind: 'fts', q: 'world' })).toMatchObject({ columns: ['id'] })
     expect((await session.query('app', 'db', { kind: 'vec', q: [0.1, 0.9] }) as { rows: unknown[][] }).rows[0]![0]).toBe(1)
 
@@ -215,7 +215,7 @@ describe('sqlite-cas.wasm + RLS', () => {
     const cold = await open(createLogIdentity(), await createSqliteCasDriver({ wasmModule: new WebAssembly.Module(wasmBytes) }))
     await cold.syncWithHost()
     expect((cold.getEngine('app').getTopicState('db') as { dbRoot: string }).dbRoot).toBe(warmRoot)
-    expect(cold.getEngine('app').computeStateRoot()).toBe(warm.computeStateRoot())
+    expect(stateRootOf(cold.getEngine('app'))).toBe(stateRootOf(warm))
     expect((await cold.query('app', 'db', { kind: 'all' }) as { rows: unknown[][] }).rows.length).toBe(11)
   }, 120_000)
 
@@ -224,7 +224,7 @@ describe('sqlite-cas.wasm + RLS', () => {
     const alice = createLogIdentity(), bob = createLogIdentity()
     const { session, open } = await pageLog(driver, { sql: RLS_PROGRAM }, [alice, bob])
     const sessions = new Map<Identity, LogSession>([[alice, await open(alice)], [bob, await open(bob)]])
-    const aliceHex = alice.publicKeyHex, bobHex = bob.publicKeyHex
+    const aliceHex = alice.id, bobHex = bob.id
     let at = Date.now() + 1
     const run = async (who: Identity | 'admin', input: unknown) => {
       const s = who === 'admin' ? session : sessions.get(who)!
@@ -305,7 +305,7 @@ describe('sqlite-cas.wasm + RLS', () => {
       cas,
       casPartition: 'private',
       readOnly: false,
-      executionState: null, publicOnly: false, maxMemoryBytes: 32 * 1024 * 1024,
+      maxMemoryBytes: 32 * 1024 * 1024,
       maxFuel,
     })
     const a = new QuickJsSandbox({ sqliteDriver: driver })
@@ -332,9 +332,9 @@ describe('sqlite-cas.wasm + RLS', () => {
     const driver = await createSqliteCasDriver()
     const { session } = await pageLog(driver, { db: ATOMIC_PROGRAM, other: ATOMIC_PROGRAM })
     let at = Date.now() + 1
-    const write = (input: unknown, more: { topic: string; input: unknown }[] = [], gasLimit?: number) => session.authorCommand({
+    const write = (input: unknown, more: { topic: string; input: unknown }[] = [], fuel?: number) => session.authorCommand({
       domain: 'app', topic: 'db', command: 'run', input, authorTimeMs: at++,
-      ...(gasLimit === undefined ? {} : { gasLimit }),
+      ...(fuel === undefined ? {} : { fuel }),
       more: more.map(m => ({ ...m, command: 'run' })),
     })
     const init = await write({ action: 'init', v: 'a' }, [{ topic: 'other', input: { action: 'init', v: 'x' } }])

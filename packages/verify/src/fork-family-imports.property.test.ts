@@ -1,15 +1,13 @@
+import { written } from '../../peer-session/src/entries.fixture.js'
 import { describe, expect, it } from 'vitest'
-import fc from 'fast-check'
+import * as fc from 'fast-check'
 import { MemoryBytesStore } from '@chronolog/records'
 import {
   LogService,
-  computeFactId,
   createLog,
   createLogIdentity,
   familyRootOf,
-  signFact,
   type DomainLogGenesis,
-  type FactTarget,
 } from '@chronolog/peer-session'
 
 /**
@@ -30,7 +28,6 @@ describe('fork-family command imports (Layer 3)', () => {
       parentLogId: parent.logId,
       ...(familyRootOf(parent) !== parent.logId ? { familyRootLogId: familyRootOf(parent) } : {}),
       parentThroughMs: 0,
-      bootstrapDerivationHash: '00'.repeat(32),
       forkMode: 'clean-fork' as const,
     })
     // Two families: a root with two copies and a copy of a copy, and an unrelated log with one copy
@@ -44,49 +41,41 @@ describe('fork-family command imports (Layer 3)', () => {
     expect(familyRootOf(aa)).toBe(root.logId)
     expect(familyRootOf(otherCopy)).toBe(other.logId)
 
-    const covers = (target: FactTarget, log: DomainLogGenesis): boolean =>
-      target.kind === 'log' ? target.logId === log.logId
-        : target.kind === 'lineage' ? target.logId === log.logId || target.logId === log.origin?.parentLogId
-          : target.rootLogId === familyRootOf(log) && (target.logId ?? target.rootLogId) === log.logId
+    /** Where an entry was written: in `log`, for that log alone or for the family with this root. */
+    interface Home { readonly log: string; readonly family: string | null }
+    const covers = ({ log: home, family }: Home, log: DomainLogGenesis): boolean => home === log.logId && (family === null || family === familyRootOf(log))
     // An import of a family command enters every other log of its family
-    const imports = (target: FactTarget, log: DomainLogGenesis): boolean =>
-      target.kind === 'family' && target.rootLogId === familyRootOf(log) && (target.logId ?? target.rootLogId) !== log.logId
+    const imports = ({ log: home, family }: Home, log: DomainLogGenesis): boolean => family === familyRootOf(log) && home !== log.logId
 
     // Facts are dated after every log of the test began (a fact dated before its log's genesis is refused)
     let t = Math.max(...logs.map(log => log.createdAtMs))
     await fc.assert(fc.asyncProperty(
-      fc.constantFrom('log', 'lineage', 'family'),
+      fc.boolean(),
       fc.nat({ max: logs.length - 1 }),
       fc.subarray(logs.map((_, i) => i), { minLength: 1 }),
       fc.boolean(),
       fc.nat({ max: logs.length - 1 }),
-      async (kind, named, destinations, again, home) => {
-        const id = logs[named]!.logId
-        // A family command names its home when that is a copy of its family (`familyTarget`)
-        const homeId = logs[home]!.logId
-        const target: FactTarget = kind !== 'family' ? { kind, logId: id }
-          : homeId !== id && familyRootOf(logs[home]!) === id ? { kind, rootLogId: id, logId: homeId } : { kind, rootLogId: id }
+      async (shared, named, destinations, again, home) => {
+        // A family that isn't the log's own counts nowhere
+        const at: Home = { log: logs[named]!.logId, family: shared ? familyRootOf(logs[home]!) : null }
         t += 1
-        const fact = signFact({
-          v: 1, author: owner.publicKey, authorTime: t, target, label: 'public',
-          parts: [{ kind: 'command', topic: 'app', command: 'note', input: { t } }],
-        }, owner.signingSeed)
-        const factId = computeFactId(fact)
+        const fact = written(owner, { logId: at.log, domain: 'app', at: t, commands: [{ topic: 'app', command: 'note', input: { t } }], family: at.family })
+        const factId = fact.said.id
         for (const i of destinations) {
           const log = logs[i]!
-          const [res] = await host.submitEntries(log.logId, { domain: 'app', items: [{ publicFact: fact }] })
-          expect(res!.ok, `${kind} ${named} -> ${i}`).toBe(covers(target, log))
-          if (kind === 'family') {
-            const carried = signFact({ v: 1, author: owner.publicKey, authorTime: t, target: { kind: 'log', logId: log.logId }, label: 'public', parts: [{ kind: 'import', fact }] }, owner.signingSeed)
-            const [imported] = await host.submitEntries(log.logId, { domain: 'app', items: [{ publicFact: carried }] })
-            expect(imported!.ok, `import of ${kind} ${named} -> ${i}`).toBe(imports(target, log))
+          const [res] = await host.submitEntries(log.logId, { domain: 'app', items: [fact] })
+          expect(res!.ok, `${JSON.stringify(at)} -> ${i}`).toBe(covers(at, log))
+          if (shared) {
+            const carried = written(owner, { logId: log.logId, domain: 'app', at: t, takes: fact })
+            const [imported] = await host.submitEntries(log.logId, { domain: 'app', items: [carried] })
+            expect(imported!.ok, `import of ${JSON.stringify(at)} -> ${i}`).toBe(imports(at, log))
           }
           if (!res!.ok) continue
-          // The entry is the author's fact, byte for byte
-          expect(res!.entry.factId).toBe(factId)
-          expect(computeFactId(res!.entry.publicFact!)).toBe(factId)
+          // Byte for byte what its author signed
+          expect(res!.entry.id).toBe(factId)
+          expect((await host.pullAfter(log.logId, 'app', '')).entries.find(e => e.id === factId)!.entry).toEqual(fact.entry)
           if (again) {
-            const [second] = await host.submitEntries(log.logId, { domain: 'app', items: [{ publicFact: fact }] })
+            const [second] = await host.submitEntries(log.logId, { domain: 'app', items: [fact] })
             // A retry returns the original receipt, not a fresh timestamp.
             expect(second).toEqual(res)
           }

@@ -10,13 +10,20 @@ export function assertProcessProofOptions(proofs: ProcessProofs | undefined, whe
   assertKnownOptions(proofs, PROCESS_PROOF_OPTIONS, where)
 }
 
+/** An entry names its author by id. A policy with a whole key in it would trust nobody, and nobody would hear why. */
+function signersById(signers: Iterable<string>): ReadonlySet<string> {
+  const ids = new Set(signers)
+  for (const id of ids) if (!/^[0-9a-f]{64}$/u.test(id)) throw new Error(`DERIVE_SIGNER_INVALID: name trustedSigners by their ids (64 hex characters), not ${id.slice(0, 16)}…`)
+  return ids
+}
+
 /** Capture local policy before open() awaits any imports or a later log binding creates its table. */
 export function captureLogDeriveOptions(options: Options): Options {
   if (options === undefined) return undefined
   const { policy, continuationRunners, maxContinuationReplaySteps, attest, processProofs, verify, deferUnclaimedMs, runLane } = options
   if (deferUnclaimedMs !== undefined && !(typeof deferUnclaimedMs === 'number' && deferUnclaimedMs >= 0)) throw new Error('DERIVE_DEFER_INVALID')
   const captured = policy.mode === 'execute' ? { mode: 'execute' as const } :
-    { ...policy, trustedSigners: policy.trustedSigners === '*' ? '*' as const : new Set(policy.trustedSigners) }
+    { ...policy, trustedSigners: policy.trustedSigners === '*' ? '*' as const : signersById(policy.trustedSigners) }
   // Preserve own data slots without invoking accessors. The table validates exact keys.
   const runners = continuationRunners === undefined ? undefined :
     Object.freeze(Object.create(null, Object.getOwnPropertyDescriptors(continuationRunners))) as typeof continuationRunners

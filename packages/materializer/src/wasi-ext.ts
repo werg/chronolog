@@ -261,8 +261,9 @@ export function packageCommand(path: string): string | null {
   return WASI_PACKAGE_NAME_RE.test(name) && name !== '.' && name !== '..' ? name : null
 }
 
-/** Launch options a spawn's file actions may set: replaced environment and working directory. */
+/** Launch options a spawn's file actions may set: replaced environment, working directory and the child's most fuel. */
 export interface ExtSpawnOptions {
+  readonly maxFuel?: number
   readonly env?: Readonly<Record<string, string>>
   readonly cwd?: string
 }
@@ -953,11 +954,12 @@ export class WasiExt<F extends FileDescription> {
     if (args.length > limits.args) return INVAL
     const pid = this.net.nextPid
     const child = this.table.inherit(pid), view = this.view()
-    const options: { env?: Record<string, string>; cwd?: string; bytes: number } = { bytes: 0 }
+    const options: { env?: Record<string, string>; cwd?: string; maxFuel?: number; bytes: number } = { bytes: 0 }
     try {
       // LE triples in caller order: (1, oldfd, newfd) dup2, (2, fd, 0) close,
       // (3, ptr, len) replace the environment with NUL-terminated KEY=VALUE entries,
-      // (4, ptr, len) start in an absolute working directory.
+      // (4, ptr, len) start in an absolute working directory,
+      // (5, lo, hi) let the child use that much fuel at most: a positive safe integer in two u32 words.
       for (let i = 0; i < count; i++) {
         const at = (actions >>> 0) + i * 12, op = view.getInt32(at, true)
         const from = view.getInt32(at + 4, true), to = view.getInt32(at + 8, true)
@@ -968,6 +970,11 @@ export class WasiExt<F extends FileDescription> {
         }
         else if (op === 2 && !to) rc = child.close(from)
         else if (op === 3 || op === 4) rc = this.launchOption(op, from, to, options)
+        else if (op === 5) {
+          const maxFuel = (to >>> 0) * 2 ** 32 + (from >>> 0)
+          rc = Number.isSafeInteger(maxFuel) && maxFuel > 0 ? 0 : INVAL
+          options.maxFuel = maxFuel
+        }
         else rc = INVAL
         if (rc) return rc
       }

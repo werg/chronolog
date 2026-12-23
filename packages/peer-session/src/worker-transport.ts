@@ -4,13 +4,14 @@ import {
   type PeerMediaController, type PeerSignalingMessage, type PeerStreamsController,
   type RtcPeerConnection, type RtcSignalMessage, type WebRtcOptions, type WebRtcRoute,
 } from '@chronolog/transport-webrtc'
+import { isPrincipalId } from '@chronolog/canonical'
 import type { FramedPeerConnection, PeerFrameLane, PeerLiveLane } from '@chronolog/records'
-import { isSigningPublicKeyHex } from '@chronolog/protocol/primitives'
 import { awaitOwnedTask } from './lifetime.js'
 import { sealStreams, type LinkLaneKeys } from './log-link.js'
+import { otherBuild, portProtocol } from './port-protocol.js'
 import { workerRtcLanes, type Lane } from './worker-transport-lanes.js'
 
-const PROTOCOL = 'chronolog/peer-session/rtc-endpoint/v1'
+const PROTOCOL = portProtocol('chronolog/peer-session/rtc-endpoint')
 const MAX_CONNECTIONS = 16
 const MAX_BOOTSTRAP_CANDIDATES = 40
 
@@ -59,7 +60,7 @@ export interface WorkerWebRtcServer {
 type Wire = Record<string, unknown>
 const clients = new WeakMap<ApplicationWorkerEndpoint, Set<string>>()
 const validId = (id: unknown): id is string => typeof id === 'string' && /^[0-9a-f-]{36}$/u.test(id)
-const validPeerId = isSigningPublicKeyHex
+const validPeerId = isPrincipalId
 const validPeerSession = (session: unknown): session is string | undefined => session === undefined || (typeof session === 'string' && /^[0-9a-f]{32}$/u.test(session))
 /** Connections are listed per session of a device. */
 const peerKey = (peerId: string, peerSession: string | null): string => `${peerId}:${peerSession ?? ''}`
@@ -119,7 +120,13 @@ export function serveWorkerWebRtcConnections(endpoint: ApplicationWorkerEndpoint
 
   const receive = (event: MessageEvent) => {
     const data = envelope(event.data, 'worker')
-    if (data === null || closed) return
+    if (closed) return
+    if (data === null) {
+      const other = message(event.data)
+      const mismatch = other?.from === 'worker' && other.action === 'open' && validId(other.id) ? otherBuild(other.type, PROTOCOL) : null
+      if (mismatch !== null) post(other!.id as string, { action: 'ended', error: mismatch.message })
+      return
+    }
     const id = data.id as string, existing = active.get(id)
     if (existing !== undefined) { existing.receive(payload(data)); return }
     if (data.action !== 'open') return
@@ -325,7 +332,13 @@ export async function openWorkerWebRtcConnection(endpoint: ApplicationWorkerEndp
   const abort = () => fail(options.signal?.reason)
   const receive = (event: MessageEvent) => {
     const value = envelope(event.data, 'page')
-    if (value?.id !== id || lifetime.signal.aborted) return
+    if (lifetime.signal.aborted) return
+    if (value === null) {
+      const other = message(event.data), mismatch = other?.id === id ? otherBuild(other.type, PROTOCOL) : null
+      if (mismatch !== null) fail(mismatch)
+      return
+    }
+    if (value.id !== id) return
     try {
       if (value.action === 'ended') throw new Error(errorMessage(value.error ?? 'APPLICATION_RTC_CLOSED'))
       if (value.action === 'frame' || value.action === 'ack') {

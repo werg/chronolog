@@ -2,6 +2,7 @@ import { isDeepStrictEqual } from 'node:util'
 import { describe, expect, it, vi } from 'vitest'
 import { ANYONE, PAGE } from '@chronolog/authority'
 import { MemoryBytesStore } from '@chronolog/records'
+import { stateRootOf } from './domain-tree.js'
 import { LogApplicationSession } from './log-application.js'
 import { LOG_CHANGED_SIGNAL, createLogIdentity, type RelayedSignal } from './log-session.js'
 import { notaryPolicy } from './log-anchors.js'
@@ -14,7 +15,7 @@ closePagesAfterEach()
 describe('the peer mesh of a page log', () => {
   it('links every pair of five members, carries facts over the links while the service pull is paused, and agrees after reopening', async () => {
     // The service anchors the log alone, with a short window, so the writes become final within the test
-    const page = await meshPage(5, { finality: service => notaryPolicy(service.info().anchorKeyHex, { slackMs: 300, intervalMs: 0 }) })
+    const page = await meshPage(5, { finality: service => notaryPolicy(service.info().voterKeyHex, { slackMs: 300, intervalMs: 0 }) })
     await expect.poll(() => page.network.links(), { timeout: 30_000, interval: 100 }).toEqual(expectedLinks(page, [0, 1, 2, 3, 4]))
     // The page's ICE input reaches every connection
     for (let i = 0; i < 5; i++) expect(page.network.configurations.get(String(i))?.[0]?.iceServers).toEqual([{ urls: 'stun:stun.example.test' }])
@@ -54,12 +55,12 @@ describe('the peer mesh of a page log', () => {
     for (const w of writes) expect((await w.finalized()).outcome).toBe('accepted')
     const expected = await query(owner, 'feed')
     expect([...expected].sort()).toEqual(['from two', 'one', 'three', 'two'])
-    const roots = page.apps.map(app => app.session.getEngine('feed').computeStateRoot())
+    const roots = page.apps.map(app => stateRootOf(app.session.getEngine('feed')))
     expect(new Set(roots).size).toBe(1)
     for (let i = 0; i < 5; i++) await page.apps[i]!.close()
     for (let i = 0; i < 5; i++) await page.open(i, false)
     for (const app of page.apps) {
-      expect(app.session.getEngine('feed').computeStateRoot()).toBe(roots[0])
+      expect(stateRootOf(app.session.getEngine('feed'))).toBe(roots[0])
       expect(await query(app, 'feed')).toEqual(expected)
     }
   }, 180_000)
@@ -82,7 +83,7 @@ describe('the peer mesh of a page log', () => {
     // The Worker's own write reaches the others over its links (pushed live, then from the service it submitted to)
     await page.apps[1]!.write('feed', 'add', 'from the worker')
     await expect.poll(() => held(page.apps[2]!, 'feed').size, { timeout: 20_000 }).toBe(2)
-    expect(page.apps[1]!.peers.list().map(p => p.peer).sort()).toEqual([page.identities[0]!.publicKeyHex, page.identities[2]!.publicKeyHex].sort())
+    expect(page.apps[1]!.peers.list().map(p => p.peer).sort()).toEqual([page.identities[0]!.id, page.identities[2]!.id].sort())
   }, 120_000)
 
   it('a member sends no fact back over the link it came by', async () => {
@@ -103,24 +104,24 @@ describe('the peer mesh of a page log', () => {
     expect(sent(reader) - before.reader).toBe(0)
   }, 120_000)
 
-  it('a member sends no anchor statement back over the link it came by', async () => {
-    // The service signs the statements: neither member is their signer
-    const page = await meshPage(2, { finality: service => notaryPolicy(service.info().anchorKeyHex, { slackMs: 300, intervalMs: 0 }) })
+  it('a member sends no vote back over the link it came by', async () => {
+    // The service votes: neither member does
+    const page = await meshPage(2, { finality: service => notaryPolicy(service.info().voterKeyHex, { slackMs: 300, intervalMs: 0 }) })
     await expect.poll(() => page.network.links(), { timeout: 30_000, interval: 100 }).toEqual(['0|1'])
     const [owner, reader] = page.apps as [LogApplicationSession, LogApplicationSession]
     // The transport can report a link before both peer sessions register it.
     await expect.poll(() => [owner.peers.list().length, reader.peers.list().length], { timeout: 30_000 }).toEqual([1, 1])
     await Promise.all([owner.peers.settled(), reader.peers.settled()])
-    // Only the link brings the reader statements
+    // Only the link brings the reader votes
     page.gates[1]!.paused = true
-    const sent = (app: LogApplicationSession) => app.peers.list()[0]!.facts.statementsSent
+    const sent = (app: LogApplicationSession) => app.peers.list()[0]!.facts.votesSent
     const before = { owner: sent(owner), reader: sent(reader) }
-    const statements = (app: LogApplicationSession) => app.session.anchorStatements('feed').length
-    const held = statements(owner)
+    const votes = (app: LogApplicationSession) => app.session.votesOn('feed').length
+    const held = votes(owner)
     await owner.write('feed', 'add', 'anchored')
     await owner.sync()
-    await expect.poll(async () => { await owner.sync(); return statements(owner) }, { timeout: 10_000 }).toBeGreaterThan(held)
-    await expect.poll(() => statements(reader), { timeout: 10_000 }).toBe(statements(owner))
+    await expect.poll(async () => { await owner.sync(); return votes(owner) }, { timeout: 10_000 }).toBeGreaterThan(held)
+    await expect.poll(() => votes(reader), { timeout: 10_000 }).toBe(votes(owner))
     await Promise.all([owner.peers.settled(), reader.peers.settled()])
     expect(sent(owner) - before.owner).toBeGreaterThan(0)
     expect(sent(reader) - before.reader).toBe(0)
@@ -131,13 +132,11 @@ describe('the peer mesh of a page log', () => {
     const page = await meshPage(3, { writers: 1 })
     await expect.poll(() => page.network.links(), { timeout: 30_000, interval: 100 }).toEqual(['0|1', '0|2', '1|2'])
     const [owner, writer, reader] = page.apps as [LogApplicationSession, LogApplicationSession, LogApplicationSession]
-    expect(owner.holdsGroup(SECRET, reader.publicKeyHex)).toBe(false)
-    expect(owner.holdsGroup(SECRET, writer.publicKeyHex)).toBe(true)
+    expect(owner.holdsGroup(SECRET, reader.id)).toBe(false)
+    expect(owner.holdsGroup(SECRET, writer.id)).toBe(true)
     const touched: string[] = []
-    for (const method of ['ingestPeerFacts', 'ingestPeerEnvelopes'] as const) {
-      const original = reader.session[method].bind(reader.session) as (domain: string, items: never) => Promise<unknown>
-      ;(reader.session as unknown as Record<string, unknown>)[method] = (domain: string, items: never) => { touched.push(domain); return original(domain, items) }
-    }
+    const ingest = reader.session.ingestPeerEntries.bind(reader.session)
+    vi.spyOn(reader.session, 'ingestPeerEntries').mockImplementation((domain, ...rest) => { touched.push(domain); return ingest(domain, ...rest) })
     page.gates[1]!.paused = true
     page.gates[2]!.paused = true
     await owner.write('notes', 'add', { text: 'private' })
@@ -156,13 +155,13 @@ describe('the peer mesh of a page log', () => {
 
   it('a member a link makes a writer hears it at once and takes its key group\'s key over the link, with no service request on any side', async () => {
     // 0 owner (holds the secret group), 1 reader, 2 an admin the owner admits: the three link
-    // The service anchors the log, so no member owes it a sync for its statements
-    const page = await meshPage(3, { writers: 0, finality: service => notaryPolicy(service.info().anchorKeyHex, { slackMs: 300, intervalMs: 0 }) })
-    expect(page.apps.some(app => app.session.signsAnchors)).toBe(false)
+    // The service votes on the log, so no member owes it a sync for a vote
+    const page = await meshPage(3, { writers: 0, finality: service => notaryPolicy(service.info().voterKeyHex, { slackMs: 300, intervalMs: 0 }) })
+    expect(page.apps.map(app => app.session.nextVoteDueAt())).toEqual([null, null, null])
     const [owner, member, admin] = page.apps as [LogApplicationSession, LogApplicationSession, LogApplicationSession]
-    await owner.admitMember({ principalHex: admin.publicKeyHex, role: 'admin' })
+    await owner.admitMember({ principalHex: admin.id, role: 'admin' })
     // The admin admits to the secret group too (its keys are granted, not inherited)
-    expect(await owner.session.submitAuthority([{ relation: 'grant', subject: deviceSubjectOf(admin.publicKeyHex), role: 'admin', target: `keys:${SECRET}` }])).toMatchObject({ ok: true })
+    expect(await owner.session.submitAuthority([{ relation: 'grant', subject: deviceSubjectOf(admin.id), role: 'admin', target: `keys:${SECRET}` }])).toMatchObject({ ok: true })
     await owner.sync()
     await admin.sync()
     await member.sync()
@@ -247,14 +246,14 @@ describe('the peer mesh of a page log', () => {
     // Links nobody wants linger a minute here: only the removal can close this one
     const page = await meshPage(3, { lingerMs: 60_000 })
     await expect.poll(() => page.network.links(), { timeout: 30_000, interval: 100 }).toEqual(['0|1', '0|2', '1|2'])
-    await page.apps[0]!.removeMember(page.identities[2]!.publicKeyHex)
+    await page.apps[0]!.removeDevice(page.identities[2]!.publicKeyHex)
     await page.apps[1]!.sync()
-    expect(page.apps[0]!.isReader(page.identities[2]!.publicKeyHex)).toBe(false)
-    expect(page.apps[1]!.isReader(page.identities[2]!.publicKeyHex)).toBe(false)
+    expect(page.apps[0]!.isReader(page.identities[2]!.id)).toBe(false)
+    expect(page.apps[1]!.isReader(page.identities[2]!.id)).toBe(false)
     // Both members close their links as soon as their authority shows the removal
     await new Promise(resolve => setTimeout(resolve, 1_500))
     expect(page.network.links()).toEqual(['0|1'])
-    expect(page.apps[0]!.peers.list().map(p => p.peer)).toEqual([page.identities[1]!.publicKeyHex])
+    expect(page.apps[0]!.peers.list().map(p => p.peer)).toEqual([page.identities[1]!.id])
   }, 120_000)
 
   it('backs off dialing a peer it can never reach: dial attempts grow with the log of the time, and so do relayed bytes', async () => {
@@ -313,8 +312,8 @@ describe('the peer mesh of a page log', () => {
     })
     const third = page.apps[0]!
     // Presence lists the device once, and each of its sessions as a member in the group
-    await settle(() => third.presence.members().filter(e => e.device === second.publicKeyHex && e.topics.includes(topic)).map(e => e.session).sort(), sessions.map(app => app.signals.session).sort(), 20_000)
-    expect(third.presence.online().map(e => e.device)).toEqual([second.publicKeyHex])
+    await settle(() => third.presence.members().filter(e => e.device === second.id && e.topics.includes(topic)).map(e => e.session).sort(), sessions.map(app => app.signals.session).sort(), 20_000)
+    expect(third.presence.online().map(e => e.device)).toEqual([second.id])
     return { sessions, got, third }
   }
 
@@ -327,7 +326,7 @@ describe('the peer mesh of a page log', () => {
     const linked = Date.now()
     const since = third.peers.list().map(p => [p.session, p.since])
     // The two sessions never link each other (the relay never hands a device its own frames)
-    expect(sessions.map(app => app.peers.list().map(p => p.peer))).toEqual([[third.publicKeyHex], [third.publicKeyHex]])
+    expect(sessions.map(app => app.peers.list().map(p => p.peer))).toEqual([[third.id], [third.id]])
     await third.signals.send('tunnel', 'announce')
     await settle(() => got, [[['announce', 'peer']], [['announce', 'peer']]], 10_000)
     await third.signals.send('tunnel', 'to the device', { to: sessions[0].publicKeyHex })
@@ -346,7 +345,7 @@ describe('the peer mesh of a page log', () => {
     const stop = new AbortController()
     const { got, third } = await twoSessions(page, 'tunnel', stop.signal)
     await settle(() => page.network.links(), ['0|1'], 30_000)
-    await settle(() => third.presence.get(page.identities[1]!.publicKeyHex)?.links.length ?? 0, 1, 10_000)
+    await settle(() => third.presence.get(page.identities[1]!.id)?.links.length ?? 0, 1, 10_000)
     await third.signals.send('tunnel', 'announce')
     await settle(() => got, [[['announce', 'peer']], [['announce', 'relay']]], 10_000)
     await third.signals.send('tunnel', 'to the device', { to: page.identities[1]!.publicKeyHex })
@@ -365,14 +364,14 @@ describe('the peer mesh of a page log', () => {
     // The transport opens before the session has installed its signal route.
     await settle(() => third.peers.list().map(peer => peer.session), [page.apps[1]!.signals.session], 30_000)
     page.gates[0]!.socketDown = true
-    await expect(third.signals.send('tunnel', 'host down', { to: page.identities[1]!.publicKeyHex })).resolves.toMatchObject({ seq: expect.any(Number) })
+    await expect(third.signals.send('tunnel', 'host down', { to: page.identities[1]!.id })).resolves.toMatchObject({ seq: expect.any(Number) })
     await settle(() => got[0]!.at(-1), ['host down', 'peer'], 10_000)
     // With no link to the device, the relay is the only way, and its failure is the send's
     page.network.block('0', '1')
     page.network.cut('0', '1')
     await settle(() => page.network.links(), [], 30_000)
     await settle(() => third.peers.list(), [], 30_000)
-    await expect(third.signals.send('tunnel', 'nowhere', { to: page.identities[1]!.publicKeyHex })).rejects.toThrow('SIGNAL_STREAM_UNAVAILABLE')
+    await expect(third.signals.send('tunnel', 'nowhere', { to: page.identities[1]!.id })).rejects.toThrow('SIGNAL_STREAM_UNAVAILABLE')
     stop.abort()
   }, 120_000)
 
@@ -391,7 +390,7 @@ describe('the peer mesh of a page log', () => {
       signals.map(s => (s.publicBatch === undefined ? s : (() => { const { publicBatch: _drop, ...rest } = s; return rest })()))
     const makeGuestHost = (pauseReads: () => boolean) => new Proxy(page.service, {
       get(target, key) {
-        if (key === 'pullAfter' || key === 'boot' || key === 'getEntriesByFactIds') {
+        if (key === 'pullAfter' || key === 'boot' || key === 'entriesNamed') {
           return (...args: unknown[]) => pauseReads()
             ? Promise.reject(new Error('PULL_PAUSED'))
             : (target[key as keyof typeof target] as (...a: unknown[]) => unknown)(...args)
@@ -418,17 +417,17 @@ describe('the peer mesh of a page log', () => {
       appB.presence.start()
       expect(appA.isMember()).toBe(false)
       expect(appB.isMember()).toBe(false)
-      expect(appA.canPeerLink(guestB.publicKeyHex)).toBe(true)
-      expect(appB.canPeerLink(guestA.publicKeyHex)).toBe(true)
+      expect(appA.canPeerLink(guestB.id)).toBe(true)
+      expect(appB.canPeerLink(guestA.id)).toBe(true)
       // Direct WebRTC link forms between the two anonymous guests!
-      await expect.poll(() => appA.peers.list().map(p => p.peer), { timeout: 20_000 }).toContain(guestB.publicKeyHex)
-      await expect.poll(() => appB.peers.list().map(p => p.peer), { timeout: 20_000 }).toContain(guestA.publicKeyHex)
+      await expect.poll(() => appA.peers.list().map(p => p.peer), { timeout: 20_000 }).toContain(guestB.id)
+      await expect.poll(() => appB.peers.list().map(p => p.peer), { timeout: 20_000 }).toContain(guestA.id)
       await Promise.all([appA.peers.settled(), appB.peers.settled()])
       // Block service pulls & publicBatch for Guest B: Guest A's write MUST arrive directly over WebRTC!
       pausedB = true
       await appA.write('feed', 'add', 'direct-guest-webrtc')
       await expect.poll(() => query(appB, 'feed'), { timeout: 10_000 }).toEqual(['direct-guest-webrtc'])
-      expect(appB.peers.list().some(p => p.peer === guestA.publicKeyHex && p.facts.factsReceived >= 1)).toBe(true)
+      expect(appB.peers.list().some(p => p.peer === guestA.id && p.facts.factsReceived >= 1)).toBe(true)
       // Private domain facts are never sent to anonymous guests.
       expect(appB.session.peerItems('secret')).toEqual([])
     } finally {

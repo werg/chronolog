@@ -1,4 +1,4 @@
-import fc from 'fast-check'
+import * as fc from 'fast-check'
 import { describe, expect, it } from 'vitest'
 import type { JsonValue } from '@chronolog/protocol'
 import { parseCasRef } from '@chronolog/records'
@@ -6,7 +6,7 @@ import { CONTINUATION_PROFILE, continuationRequest, type ContinuationFrontier, t
 import { pinnedFixture } from '../../materializer/src/pinned-continuation-fixture.js'
 
 const signer = 'a'.repeat(64)
-const profiles = [CONTINUATION_PROFILE, 'riscv-linux-v1', 'wasi-proc-v2', null] as const
+const profiles = [CONTINUATION_PROFILE, 'riscv-linux-v1', 'wasi-proc-v3'] as const
 
 describe('Layer 3 continuation execution consent', () => {
   it('resumes a direct reducer prefix and independently reproduces its exact steps from the seed', async () => {

@@ -13,7 +13,7 @@ async function fixture() {
   const invoke = async (moduleSpecifier: string, exportName: string, method: 'reduce' | 'query' | 'describe', state: JsonValue, payload: JsonValue, sequence = 1) => {
     const result = await sandbox.invoke({
       moduleSpecifier, exportName, method, state, payload, imports, builtins: { ...DEFAULT_RUNTIME_MANIFEST.builtins, 'chronolog:sqlite': sqliteDriver.builtinId },
-      config: { allowPublicWrite: true }, logId: '11'.repeat(32), executionState: null, publicOnly: false,
+      config: { allowPublicWrite: true }, logId: '11'.repeat(32),
       tx: { logId: '11'.repeat(32), opId: sequence.toString(16).padStart(64, '0'), author: '22'.repeat(1952), authorTimestampMs: sequence, operationId: `request-${sequence}` },
       topics: {}, cas, casPartition: 'public', readOnly: method !== 'reduce', maxFuel: 2_000_000, maxMemoryBytes: 32 * 1024 * 1024,
     })

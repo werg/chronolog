@@ -138,10 +138,11 @@ export class NativeBytesStore implements BytesStore {
     if (!(next instanceof Uint8Array)) return Promise.reject(new Error('BYTES_STORE_VALUE_TOO_LARGE'))
     return this.conditionalBatch({ key, expected }, [{ key, value: next }], options)
   }
-  conditionalBatch(condition: BytesStoreCondition, changes: readonly BytesStoreMutation[], _options?: BytesStoreWriteOptions): Promise<boolean> {
-    if (condition.expected !== null && !(condition.expected instanceof Uint8Array)) return Promise.reject(new Error('BYTES_STORE_COMPARE_INVALID'))
-    if (changes.length > BYTES_STORE_CONDITIONAL_BATCH_LIMIT) return Promise.reject(new Error('BYTES_STORE_BATCH_LIMIT'))
-    const check = { key: condition.key, expected: condition.expected === null ? null : Uint8Array.from(condition.expected) }
+  conditionalBatch(condition: BytesStoreCondition | null, changes: readonly BytesStoreMutation[], _options?: BytesStoreWriteOptions): Promise<boolean> {
+    const expected = condition?.expected ?? null
+    if (expected !== null && !(expected instanceof Uint8Array)) return Promise.reject(new Error('BYTES_STORE_COMPARE_INVALID'))
+    if (condition !== null && changes.length > BYTES_STORE_CONDITIONAL_BATCH_LIMIT) return Promise.reject(new Error('BYTES_STORE_BATCH_LIMIT'))
+    const check = condition && { key: condition.key, expected: expected === null ? null : Uint8Array.from(expected) }
     const captured: BytesStoreMutation[] = [], seen = new Set<string>()
     for (const { key, value } of changes) {
       if (seen.has(key)) return Promise.reject(new Error('BYTES_STORE_DUPLICATE_KEY'))
@@ -187,18 +188,19 @@ export class NativeBytesStore implements BytesStore {
       }
     } finally { release(); await owner }
   }
-  /** Key-ordered entries whose key starts with `prefix` (pages from the first key >= prefix). */
-  async *iteratePrefix(prefix: string): AsyncIterable<BytesStoreEntry> {
+  /** Key-ordered entries whose key starts with `prefix` (pages from the first key >= prefix, or from the first past `after`). */
+  async *iteratePrefix(prefix: string, options?: { readonly after?: string }): AsyncIterable<BytesStoreEntry> {
+    const past = options?.after !== undefined && options.after >= prefix ? options.after : undefined
     let release!: () => void, started!: () => void
     const held = new Promise<void>(resolve => { release = resolve }), ready = new Promise<void>(resolve => { started = resolve })
     const owner = this.#enqueue(async () => { started(); await held })
     await Promise.race([ready, owner])
     try {
-      if (prefix.length > 0) {
+      if (prefix.length > 0 && past === undefined) {
         const exact = await this.#request<Uint8Array | null>('get', { key: prefix })
         if (exact !== null) yield { key: prefix, value: exact }
       }
-      let after = prefix
+      let after = past ?? prefix
       for (;;) {
         const page = await this.#request<BytesStoreEntry[]>('page', { after })
         if (page.length === 0) return

@@ -1,6 +1,6 @@
 //! Port of `instrumentWasmModule` (`packages/materializer/src/wasm-instrumentation.ts`) for the
-//! `wasi-proc-v3` admission: production policy, WASI + `chronolog_proc` + `wasi_ext` +
-//! `chronolog_pages` imports, no exception handling, memory clamped to `maxMemoryBytes`.
+//! `wasi-proc-v3` admission: production policy, WASI, `chronolog_proc` and `wasi_ext` imports,
+//! no exception handling, memory clamped to `maxMemoryBytes`.
 //!
 //! The output must be byte-identical to the TypeScript rewriter: the metered module, not the
 //! source, is what every engine runs, so fuel, call depth, `memory.grow` refusal and NaN
@@ -30,18 +30,11 @@ fn rej<T>(reason: &str) -> R<T> {
 }
 
 const ALLOWED_CHRONOLOG_IMPORTS: &[&str] = &["sha256", "cas_put", "cas_get"];
-const ALLOWED_PAGES_IMPORTS: &[&str] = &["open", "size", "read", "write", "truncate", "commit", "close"];
 const ALLOWED_PROC_IMPORTS: &[&str] = &[
     "log_query", "sql_query", "sql_exec", "source_query", "source_push", "user_lookup", "topic_write",
     "cas_get", "cas_put", "sha256", "sha1", "deflate_raw", "inflate_raw",
     "spawn", "last_out_len", "read_last_out", "poll_event", "await_input",
     "tty_size", "present_frame", "zk_verify",
-];
-const WASI_EXT_PARAMS: &[(&str, usize)] = &[
-    ("pipe", 1), ("dup2", 2), ("posix_spawn", 7), ("waitpid", 3), ("mmap", 7),
-    ("munmap", 2), ("mprotect", 3), ("msync", 3), ("sock_open", 3), ("sock_bind", 3),
-    ("sock_listen", 2), ("sock_accept", 2), ("sock_connect", 3), ("sock_poll", 3),
-    ("tty_get", 2), ("tty_set", 3), ("sig_next", 1), ("proc_ids", 1),
 ];
 
 const FLOAT32_NAN_OPS: &[u8] = &[0x8d, 0x8e, 0x8f, 0x90, 0x91, 0x92, 0x93, 0x94, 0x95, 0x96, 0x97, 0xb6];
@@ -54,27 +47,27 @@ fn is_ref(t: u8) -> bool {
     matches!(t, 0x70 | 0x6f)
 }
 
-struct Reader<'a> {
+pub(crate) struct Reader<'a> {
     bytes: &'a [u8],
-    pos: usize,
+    pub(crate) pos: usize,
 }
 
 impl<'a> Reader<'a> {
-    fn new(bytes: &'a [u8]) -> Self {
+    pub(crate) fn new(bytes: &'a [u8]) -> Self {
         Reader { bytes, pos: 0 }
     }
-    fn done(&self) -> bool {
+    pub(crate) fn done(&self) -> bool {
         self.pos >= self.bytes.len()
     }
-    fn peek(&self) -> Option<u8> {
+    pub(crate) fn peek(&self) -> Option<u8> {
         self.bytes.get(self.pos).copied()
     }
-    fn byte(&mut self) -> R<u8> {
+    pub(crate) fn byte(&mut self) -> R<u8> {
         let Some(b) = self.bytes.get(self.pos).copied() else { return rej("unexpected_end") };
         self.pos += 1;
         Ok(b)
     }
-    fn u32(&mut self) -> R<u32> {
+    pub(crate) fn u32(&mut self) -> R<u32> {
         let mut result: u64 = 0;
         for i in 0..5 {
             let b = self.byte()?;
@@ -88,7 +81,7 @@ impl<'a> Reader<'a> {
         }
         rej("leb_too_long")
     }
-    fn skip_sleb(&mut self, max: usize) -> R<()> {
+    pub(crate) fn skip_sleb(&mut self, max: usize) -> R<()> {
         for _ in 0..max {
             if self.byte()? & 0x80 == 0 {
                 return Ok(());
@@ -96,7 +89,7 @@ impl<'a> Reader<'a> {
         }
         rej("leb_too_long")
     }
-    fn s33(&mut self) -> R<u32> {
+    pub(crate) fn s33(&mut self) -> R<u32> {
         let mut result: u64 = 0;
         for i in 0..5 {
             let b = self.byte()?;
@@ -110,19 +103,34 @@ impl<'a> Reader<'a> {
         }
         rej("leb_too_long")
     }
-    fn skip(&mut self, n: usize) -> R<()> {
+    pub(crate) fn sleb32(&mut self) -> R<i32> {
+        let mut result: u32 = 0;
+        for i in 0..5 {
+            let b = self.byte()?;
+            result |= u32::from(b & 0x7f) << (7 * i);
+            if b & 0x80 == 0 {
+                return Ok(if i < 4 && b & 0x40 != 0 { (result | u32::MAX << (7 * i + 7)) as i32 } else { result as i32 });
+            }
+        }
+        rej("leb_too_long")
+    }
+    /// A length and as many bytes.
+    pub(crate) fn vector(&mut self) -> R<&'a [u8]> {
+        let len = self.u32()? as usize;
+        let start = self.pos;
+        self.skip(len)?;
+        Ok(&self.bytes[start..start + len])
+    }
+    pub(crate) fn skip(&mut self, n: usize) -> R<()> {
         if self.pos + n > self.bytes.len() {
             return rej("unexpected_end");
         }
         self.pos += n;
         Ok(())
     }
-    fn name(&mut self) -> R<&'a str> {
-        let len = self.u32()? as usize;
-        let start = self.pos;
-        self.skip(len)?;
+    pub(crate) fn name(&mut self) -> R<&'a str> {
         // decodeUtf8 is fatal; a validated module always has UTF-8 names.
-        core::str::from_utf8(&self.bytes[start..start + len]).map_err(|_| Rejected("invalid_utf8".into()))
+        core::str::from_utf8(self.vector()?).map_err(|_| Rejected("invalid_utf8".into()))
     }
 }
 
@@ -202,7 +210,7 @@ fn skip_const_expr(r: &mut Reader) -> R<()> {
 }
 
 /// Skip the immediates of `op`; returns the 0xFC sub-opcode, else -1.
-fn skip_immediates(r: &mut Reader, op: u8) -> R<i64> {
+pub(crate) fn skip_immediates(r: &mut Reader, op: u8) -> R<i64> {
     match op {
         0x02 | 0x03 | 0x04 => {
             match r.peek() {
@@ -515,8 +523,8 @@ pub struct Metered {
     pub max_memory_bytes: u64,
 }
 
-/// `instrumentWasmModule(bytes, { allowWasiImports, allowPagesImports, allowProcImports,
-/// allowExceptions: false, memoryMaxBytes })`. `validate` stands in for `WebAssembly.validate`.
+/// `instrumentWasmModule(bytes, { allowWasiImports, allowProcImports, memoryMaxBytes })`.
+/// `validate` stands in for `WebAssembly.validate`.
 pub fn instrument(bytes: &[u8], memory_max_bytes: u64, validate: impl Fn(&[u8]) -> bool) -> R<Metered> {
     let clamp_pages: u64 = memory_max_bytes / 65_536;
     if bytes.len() < 8 || bytes[0..4] != [0x00, 0x61, 0x73, 0x6d] {
@@ -612,19 +620,18 @@ pub fn instrument(bytes: &[u8], memory_max_bytes: u64, validate: impl Fn(&[u8]) 
                     }
                     let allowed_chronolog = module == "chronolog" && kind == 0 && ALLOWED_CHRONOLOG_IMPORTS.contains(&field);
                     let allowed_wasi = module == "wasi_snapshot_preview1" && kind == 0;
-                    let allowed_pages = module == "chronolog_pages" && kind == 0 && ALLOWED_PAGES_IMPORTS.contains(&field);
                     let allowed_ext = module == "wasi_ext" && kind == 0;
                     let allowed_proc = module == "chronolog_proc" && kind == 0 && ALLOWED_PROC_IMPORTS.contains(&field);
-                    if !allowed_chronolog && !allowed_wasi && !allowed_pages && !allowed_proc && !allowed_ext {
+                    if !allowed_chronolog && !allowed_wasi && !allowed_proc && !allowed_ext {
                         return Err(Rejected(format!("import_forbidden:{module}.{field}")));
                     }
                     let ty = s.u32()? as usize;
                     if allowed_ext {
-                        let expected = WASI_EXT_PARAMS.iter().find(|(name, _)| *name == field).map(|(_, n)| *n);
+                        let expected = crate::host::call_params(module, field);
                         let ok = match (type_param_bytes.get(ty), type_results.get(ty), expected) {
-                            (Some(params), Some(results), Some(count)) => {
-                                params.len() == count
-                                    && params.iter().enumerate().all(|(i, &t)| t == if field == "mmap" && i == 5 { 0x7e } else { 0x7f })
+                            (Some(params), Some(results), Some(expected)) => {
+                                params.len() == expected.len()
+                                    && params.iter().zip(expected.bytes()).all(|(&t, e)| t == if e == b'I' { 0x7e } else { 0x7f })
                                     && results.len() == 1
                                     && results[0] == 0x7f
                             }
@@ -899,4 +906,10 @@ pub fn validate(bytes: &[u8]) -> bool {
         | WasmFeatures::FLOATS
         | WasmFeatures::GC_TYPES;
     Validator::new_with_features(features).validate_all(bytes).is_ok()
+}
+
+/// Whether `bytes` are a module with any of the features engines may have, which `validate` does not all know.
+pub fn validate_any(bytes: &[u8]) -> bool {
+    use wasmparser::{Validator, WasmFeatures};
+    Validator::new_with_features(WasmFeatures::all()).validate_all(bytes).is_ok()
 }

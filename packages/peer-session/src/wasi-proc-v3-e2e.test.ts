@@ -17,7 +17,7 @@ import { notaryPolicy } from './log-anchors.js'
 const SLACK_MS = 2_500
 
 /** The service anchors alone with a short window, so writes become final within a test. */
-const quickFinality = (service: { info(): { readonly anchorKeyHex?: string } }) => notaryPolicy(service.info().anchorKeyHex!, { slackMs: SLACK_MS, intervalMs: 0 })
+const quickFinality = (service: { info(): { readonly voterKeyHex?: string } }) => notaryPolicy(service.info().voterKeyHex!, { slackMs: SLACK_MS, intervalMs: 0 })
 
 function uleb(n: number): number[] {
   const out: number[] = []
@@ -142,7 +142,7 @@ describe('wasi-proc-v3 end-to-end on LogApplicationSession', () => {
       creator: alice, creatorAccountId: 'alice',
       domains: [{ domain: 'os', isDefaultDomain: true, topics: ['vfs', 'tool'] }],
     })
-    await admitPrincipal(host, genesis.logId, { admitter: alice, principalHex: bob.publicKeyHex, role: 'writer', accountId: 'bob' })
+    await admitPrincipal(host, genesis.logId, { admitter: alice, principalHex: bob.id, role: 'writer', accountId: 'bob' })
 
     const open = async (id: typeof alice, policy: { mode: 'execute' } | { mode: 'trust'; trustedSigners: Set<string>; threshold: number }, attest: boolean) => {
       const app = await LogApplicationSession.open({
@@ -155,7 +155,7 @@ describe('wasi-proc-v3 end-to-end on LogApplicationSession', () => {
     }
 
     const writer = await open(alice, { mode: 'execute' }, true)
-    const truster = await open(bob, { mode: 'trust', trustedSigners: new Set([alice.publicKeyHex]), threshold: 1 }, false)
+    const truster = await open(bob, { mode: 'trust', trustedSigners: new Set([alice.id]), threshold: 1 }, false)
 
     const std = await seedStandardModules(writer.cas)
     const wasmRef = casRef(await writer.cas.put(buildVfsCopyWasm(), [], 'public'))
@@ -278,7 +278,7 @@ describe('wasi-proc-v3 end-to-end on LogApplicationSession', () => {
       const before = ran()
       const app = await LogApplicationSession.open({
         genesis, identity: id, host, store: stores.get(id)!, syncIntervalMs: 0,
-        derive: id === alice ? { policy: { mode: 'execute' }, attest: true } : { policy: { mode: 'trust', trustedSigners: new Set([alice.publicKeyHex]), threshold: 1 }, attest: false },
+        derive: id === alice ? { policy: { mode: 'execute' }, attest: true } : { policy: { mode: 'trust', trustedSigners: new Set([alice.id]), threshold: 1 }, attest: false },
       })
       try {
         await app.sync()
@@ -375,7 +375,7 @@ export default {
     const genesis = await createLog(host, { finality: quickFinality(host), creator: alice, creatorAccountId: 'alice',
       domains: [{ domain: 'os', isDefaultDomain: true, topics: ['vfs', 'tool', 'plain'] }],
     })
-    await admitPrincipal(host, genesis.logId, { admitter: alice, principalHex: bob.publicKeyHex, role: 'writer', accountId: 'bob' })
+    await admitPrincipal(host, genesis.logId, { admitter: alice, principalHex: bob.id, role: 'writer', accountId: 'bob' })
     const open = async (id: typeof alice, policy: { mode: 'execute' } | { mode: 'trust'; trustedSigners: Set<string>; threshold: number }, attest: boolean) => {
       const app = await LogApplicationSession.open({ genesis, identity: id, host, store: new MemoryBytesStore(), syncIntervalMs: 0, derive: { policy, attest } })
       context.onTestFinished(() => app.close())
@@ -383,7 +383,7 @@ export default {
       return app
     }
     const writer = await open(alice, { mode: 'execute' }, true)
-    const truster = await open(bob, { mode: 'trust', trustedSigners: new Set([alice.publicKeyHex]), threshold: 1 }, false)
+    const truster = await open(bob, { mode: 'trust', trustedSigners: new Set([alice.id]), threshold: 1 }, false)
     const std = await seedStandardModules(writer.cas)
     const programHash = await writer.cas.put(buildVfsCopyWasm(), [], 'public')
     const descRef = await putWasiProcV3Descriptor(writer.cas, {
@@ -455,7 +455,7 @@ export default {
       domains: [{ domain: 'os', privacy: { content: { group } }, isDefaultDomain: true, topics: ['vfs', 'tool'] }],
       initialGroups: [groupEpoch(group, epochKey)],
     })
-    await admitPrincipal(host, genesis.logId, { admitter: alice, principalHex: bob.publicKeyHex, role: 'writer', accountId: 'bob' })
+    await admitPrincipal(host, genesis.logId, { admitter: alice, principalHex: bob.id, role: 'writer', accountId: 'bob' })
 
     // Track every hash sent to host.putContent / host.getContent so we can prove zero private hashes leak
     const hostPutHashes = new Set<string>()
@@ -475,7 +475,7 @@ export default {
     const open = async (id: typeof alice) => {
       const app = await LogApplicationSession.open({
         genesis, identity: id, host, store: new MemoryBytesStore(), syncIntervalMs: 0,
-        derive: { policy: { mode: 'trust', trustedSigners: new Set([alice.publicKeyHex]), threshold: 1 }, attest: true },
+        derive: { policy: { mode: 'trust', trustedSigners: new Set([alice.id]), threshold: 1 }, attest: true },
       })
       context.onTestFinished(() => app.close())
       app.session.setGroupKey(group, 1, epochKey)

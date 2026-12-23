@@ -1,18 +1,19 @@
+import { written } from '../../peer-session/src/entries.fixture.js'
 import { describe, expect, it } from 'vitest'
-import fc from 'fast-check'
-import { signFact } from '@chronolog/kernel'
+import * as fc from 'fast-check'
 import {
+  genesisSigners,
   STANDARD_AUTHORITY_RULES_REF,
   STANDARD_ROLES_REF,
   AuthorityRegisters,
-  applyAuthorityFact,
+  applyAuthorityEntry,
   capable,
-  createAuthorityFact,
+  createAuthorityEntry,
   createLogIdentity,
-  credentialPart,
+  credentialNote,
   displayNameKey,
   evaluateAuthority,
-  guestNamePart,
+  guestNameNote,
   guestStanding,
   isJoined,
   replayAuthority,
@@ -21,6 +22,7 @@ import {
   type AuthorityGenesis,
   type LogPrincipalIdentity,
 } from '@chronolog/peer-session'
+import type { LogEntry } from '@chronolog/kernel'
 
 const LOG = 'd'.repeat(64)
 const ACCOUNTS = ['mail:ada', 'mail:bob', 'acct:owner'] as const
@@ -31,18 +33,18 @@ const issuer = createLogIdentity()
 const owner = createLogIdentity()
 const devices = Array.from({ length: 4 }, () => createLogIdentity())
 
-/** Registers as comparable data, with every display name (the registers' and the join requests') left out. */
+/** Registers as comparable data, without display names (the registers' and the join requests'), and without what names facts (the history, and who made a seat): with a name in it a fact is another one. */
 function withoutNames(regs: AuthorityRegisters): string {
   const plain = (v: unknown): unknown => {
     if (v instanceof Map) return [...v.entries()].map(([k, x]) => [k, plain(x)]).sort((a, b) => String(a[0]).localeCompare(String(b[0])))
     if (v instanceof Set) return [...v].map(plain).sort()
     if (Array.isArray(v)) return v.map(plain)
     if (v !== null && typeof v === 'object') {
-      return Object.fromEntries(Object.entries(v).filter(([k]) => k !== 'displayName').sort(([a], [b]) => a.localeCompare(b)).map(([k, x]) => [k, plain(x)]))
+      return Object.fromEntries(Object.entries(v).filter(([k]) => k !== 'displayName' && !('seat' in v && (k === 'fact' || k === 'who'))).sort(([a], [b]) => a.localeCompare(b)).map(([k, x]) => [k, plain(x)]))
     }
     return v
   }
-  const { displayNames: _names, ...rest } = regs.toRecord()
+  const { displayNames: _names, history: _history, ...rest } = regs.toRecord()
   return JSON.stringify(plain(rest))
 }
 
@@ -69,28 +71,28 @@ const action: fc.Arbitrary<Action> = fc.oneof(
  * replaying the accepted facts reproduces every name.
  */
 describe('join-carried display names (Layer 3)', () => {
-  it('never change admission, name only the joining member, and follow a request to its approval', () => {
+  it('never change admission, name only the joining member, and follow a request to its approval', async () => {
     // An open page (`@anyone` writes) lets every key read at once; a signed-in one keeps keys that
     // join without an account, or while approval is required, as requests
-    fc.assert(fc.property(fc.boolean(), fc.array(action, { minLength: 1, maxLength: 10 }), (open, actions) => {
+    await fc.assert(fc.asyncProperty(fc.boolean(), fc.array(action, { minLength: 1, maxLength: 10 }), async (open, actions) => {
       const genesis: AuthorityGenesis = {
-        logId: LOG, creatorPublicKeyHex: owner.publicKeyHex, creatorAccountId: 'acct:owner',
+        logId: LOG, creatorPublicKeyHex: owner.publicKeyHex, signers: genesisSigners(owner.publicKeyHex), creatorAccountId: 'acct:owner',
         authorityRules: STANDARD_AUTHORITY_RULES_REF, roles: STANDARD_ROLES_REF,
         grants: [{ subject: '@signed-in', role: 'writer', target: 'page' }, ...(open ? [{ subject: '@anyone', role: 'writer', target: 'page' }] : [])],
         trustedIssuers: [issuer.publicKeyHex], maxAttestationSkewMs: 300_000,
       }
       let regs = AuthorityRegisters.initial(genesis)
-      const history: { fact: ReturnType<typeof createAuthorityFact>; timeMs: number }[] = []
+      const history: { entry: LogEntry; timeMs: number }[] = []
       let t = 1_000
       const attempt = (author: LogPrincipalIdentity, assertions: AuthorityAssertion[], from = regs) => {
-        const fact = createAuthorityFact({ logId: LOG, author, authorTimeMs: t, assertions })
-        return { fact, res: applyAuthorityFact(genesis, from, evaluateAuthority(genesis, from), fact, t) }
+        const fact = createAuthorityEntry({ logId: LOG, author, authorTimeMs: t, assertions })
+        return { fact, res: applyAuthorityEntry(genesis, from, evaluateAuthority(genesis, from), fact.said, t) }
       }
       const commit = (author: LogPrincipalIdentity, assertions: AuthorityAssertion[]) => {
         const { fact, res } = attempt(author, assertions)
         if (res.ok) {
           regs = res.registers
-          history.push({ fact, timeMs: t })
+          history.push({ entry: fact.said, timeMs: t })
         }
         return res
       }
@@ -104,20 +106,20 @@ describe('join-carried display names (Layer 3)', () => {
         }
         const device = devices[a.device]!
         if (a.kind === 'approve' || a.kind === 'decline') {
-          const request = regs.joinRequests.get(device.publicKeyHex)
+          const request = regs.joinRequests.get(device.id)
           // A request without an account is approved with a role; one with an account inherits the account's
           const res = commit(owner, [a.kind === 'approve'
-            ? { relation: 'approve_join', principalHex: device.publicKeyHex, ...(request?.accountId === undefined ? { role: 'writer' } : {}) }
-            : { relation: 'decline_join', principalHex: device.publicKeyHex }])
-          if (a.kind === 'approve' && res.ok && request?.displayName !== undefined && regs.accounts.get(device.publicKeyHex) === request.accountId) {
-            expect(regs.displayNames.get(displayNameKey(device.publicKeyHex, request.accountId))).toBe(request.displayName)
+            ? { relation: 'approve_join', principalHex: device.id, ...(request?.accountId === undefined ? { role: 'writer' } : {}) }
+            : { relation: 'decline_join', principalHex: device.id }])
+          if (a.kind === 'approve' && res.ok && request?.displayName !== undefined && regs.accounts.get(device.id) === request.accountId) {
+            expect(regs.displayNames.get(displayNameKey(device.id, request.accountId))).toBe(request.displayName)
           }
           continue
         }
         if (a.kind === 'rename') {
           const before = new Map(regs.displayNames)
           const res = commit(device, [{ relation: 'display_name', displayName: a.name }])
-          if (!res.ok) expect(regs.displayNames).toEqual(before)
+          if (!res.ok) expect(new Map(regs.displayNames)).toEqual(before)
           continue
         }
         const join: AuthorityAssertion = a.account === null
@@ -138,19 +140,19 @@ describe('join-carried display names (Layer 3)', () => {
         expect(res.ok).toBe(unnamed.ok)
         if (!res.ok || !unnamed.ok) continue
         expect(withoutNames(regs)).toBe(withoutNames(unnamed.registers))
-        const key = displayNameKey(device.publicKeyHex, regs.accounts.get(device.publicKeyHex))
+        const key = displayNameKey(device.id, regs.accounts.get(device.id))
         // A member now (on an open page every key reads, but one held for approval is no member yet)
         if (isJoined(regs, device.publicKeyHex) && reads(regs, device)) {
           expect(regs.displayNames.get(key)).toBe(a.name)
         } else {
-          expect(regs.joinRequests.get(device.publicKeyHex)?.displayName).toBe(a.name)
+          expect(regs.joinRequests.get(device.id)?.displayName).toBe(a.name)
           expect(regs.displayNames.get(key)).toBe(before.displayNames.get(key))
         }
         // Nobody else's name moved
         for (const [k, v] of before.displayNames) if (k !== key) expect(regs.displayNames.get(k)).toBe(v)
         for (const k of regs.displayNames.keys()) if (k !== key) expect(before.displayNames.has(k)).toBe(true)
       }
-      expect(replayAuthority(genesis, history).registers.displayNames).toEqual(regs.displayNames)
+      expect(new Map(replayAuthority(genesis, history).registers.displayNames)).toEqual(new Map(regs.displayNames))
     }), {
       numRuns: 40,
       // seed 102724640, path 25:2:4:3:3:4: an open page that requires approval holds a named open
@@ -166,33 +168,32 @@ describe('join-carried display names (Layer 3)', () => {
  * only when, a valid sign-in credential makes it a signed-in guest; anyone's write is never named.
  */
 describe('guest names (Layer 3)', () => {
-  it('add only a name, and only to a signed-in guest', () => {
+  it('add only a name, and only to a signed-in guest', async () => {
     const genesisFor = (who: 'signed-in' | 'anyone'): AuthorityGenesis => ({
-      logId: LOG, creatorPublicKeyHex: owner.publicKeyHex, creatorAccountId: 'acct:owner',
+      logId: LOG, creatorPublicKeyHex: owner.publicKeyHex, signers: genesisSigners(owner.publicKeyHex), creatorAccountId: 'acct:owner',
       authorityRules: STANDARD_AUTHORITY_RULES_REF, roles: STANDARD_ROLES_REF,
       grants: [{ subject: who === 'anyone' ? '@anyone' : '@signed-in', role: 'writer', target: 'topic:book' }],
       trustedIssuers: [issuer.publicKeyHex], maxAttestationSkewMs: 300_000,
     })
     const guestKey = devices[0]!
-    fc.assert(fc.property(
+    await fc.assert(fc.asyncProperty(
       fc.constantFrom<'signed-in' | 'anyone'>('signed-in', 'anyone'),
       fc.constantFrom('valid', 'forged', 'other-key', 'none'),
       fc.option(fc.constantFrom(...NAMES, ' ', 'x'.repeat(65)), { nil: null }),
       fc.boolean(),
-      (who, credential, name, banned) => {
+      async (who, credential, name, banned) => {
         const t = 5_000
         const signer = credential === 'forged' ? devices[1]! : issuer
         const deviceHex = credential === 'other-key' ? devices[2]!.publicKeyHex : guestKey.publicKeyHex
         const attestation = { issuerHex: issuer.publicKeyHex, issuedAtMs: t, expiresAtMs: t + 60_000,
           signatureHex: signJoinAttestation(signer.signingSeed, { logId: LOG, deviceHex, accountId: 'mail:ada', issuedAtMs: t, expiresAtMs: t + 60_000 }) }
-        const command = { kind: 'command' as const, topic: 'book', command: 'sign', input: 1 }
-        const parts = [command, ...(credential === 'none' ? [] : [credentialPart('mail:ada', attestation)])]
-        const fact = (withName: boolean) => signFact({ v: 1, author: guestKey.publicKey, authorTime: t, target: { kind: 'log', logId: LOG }, label: 'public',
-          parts: [...parts, ...(withName && name !== null ? [guestNamePart(name)] : [])], nonce: new Uint8Array(12) }, guestKey.signingSeed)
+        const command = { topic: 'book', command: 'sign', input: 1 }
+        const notes = credential === 'none' ? [] : [credentialNote('mail:ada', attestation)]
+        const fact = (withName: boolean) => written(guestKey, { logId: LOG, domain: 'app', at: t, commands: [command], notes: [...notes, ...(withName && name !== null ? [guestNameNote(name)] : [])] }).said
         // Who writes without joining is a write grant to @signed-in or @anyone (here on the topic)
         const genesis = genesisFor(who)
         const regs = AuthorityRegisters.initial(genesis)
-        if (banned) regs.banned.add('account:mail:ada')
+        if (banned) regs.banned.add('acct:mail:ada')
         const plain = guestStanding(genesis, regs, fact(false), 'book', t)
         const named = guestStanding(genesis, regs, fact(true), 'book', t)
         const { displayName, ...rest } = named ?? {}

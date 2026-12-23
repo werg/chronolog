@@ -4,7 +4,7 @@ import { assertInterpretationRef, interpretationCommitment } from '@chronolog/pr
 export type ProtocolEngineProfile = 'raft-cft' | 'tendermint-bft'
 export const PROTOCOL_ENGINE_WIRE = 'chronolog-consensus-step/v1'
 export const PROTOCOL_ENGINE_MAX_BYTES = 16 * 1024 * 1024
-export const PROTOCOL_ENGINE_CORES = Object.freeze({ 'raft-cft': 'raft-rs@0.7.0', 'tendermint-bft': 'malachite-driver@0.5.0' })
+export const PROTOCOL_ENGINE_CORES = Object.freeze({ 'raft-cft': 'raft-rs@0.7.0', 'tendermint-bft': 'malachite-driver@0.9.0' })
 
 /** Every permitted artifact is pinned by the on-log driver's configuration. */
 export interface ProtocolEngineManifest {
@@ -62,10 +62,6 @@ export function qualifyProtocolEngineArtifact(manifest: ProtocolEngineManifest, 
   const sha256 = bytesToHex(sha256Sync(bytes))
   if (pinned.artifacts[target] !== sha256) throw new Error('PROTOCOL_ENGINE_ARTIFACT_MISMATCH')
   return Object.freeze({ target, sha256 })
-}
-export function singleProtocolEngineManifest(profile: ProtocolEngineProfile, target: string, sha256: string): ProtocolEngineManifest {
-  return immutableProtocolEngineManifest({ format: 'chronolog-protocol-engine/v1', profile, core: PROTOCOL_ENGINE_CORES[profile],
-    wire: PROTOCOL_ENGINE_WIRE, artifacts: { [target]: sha256 } })
 }
 export function encodeProtocolStep(input: ProtocolStepInput): Uint8Array {
   const bytes = new TextEncoder().encode(JSON.stringify(input))

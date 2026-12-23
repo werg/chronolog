@@ -1,0 +1,301 @@
+//! What a run asks of a program before it starts it, in the runtime's order (`compileV3Module`): the
+//! metering, the compile budget and the engines' limits (`wasm-compile-budget.ts`,
+//! `wasm-engine-limits.ts`), the type of `_start` and the calls (`wasm-call-types.ts`), and whether the
+//! segments fit (`wasm-segments.ts`). The program's bytes decide all of it.
+
+use crate::host::{call_params, Stop};
+use crate::meter::{self, Metered, Reader, Rejected};
+use alloc::format;
+use alloc::vec::Vec;
+
+/// The most locals × control constructs one function may have (`WASM_COMPILE_BUDGET`).
+const COMPILE_BUDGET: u64 = 1 << 24;
+/// The most entries all tables may start with (`WASM_TABLE_ENTRIES`).
+const TABLE_ENTRIES: u64 = 1 << 19;
+/// `WASM_ENGINE_LIMITS`, for the sections that begin with a count: section, limit.
+const COUNTS: &[(u8, u32)] = &[(1, 1_000_000), (2, 1_000_000), (3, 1_000_000), (4, 100_000), (6, 1_000_000), (7, 1_000_000), (11, 100_000)];
+const MAX_PARAMETERS: usize = 1_000;
+const MAX_FUNCTION_SIZE: u32 = 7_654_321;
+const MAX_LOCALS: u64 = 50_000;
+
+const I32: u8 = 0x7f;
+const I64: u8 = 0x7e;
+const F32: u8 = 0x7d;
+const F64: u8 = 0x7c;
+
+/// A program that runs, metered.
+pub struct Program {
+    pub metered: Metered,
+    /// Whether its segments lie within its memory and tables. One that has another crashes when it starts.
+    pub segments_fit: bool,
+}
+
+/// The program `bytes` run as, or how the run ends that would start it: `ModuleRejected`, or
+/// `Unsupported` for one the runtime may run and the guest does not.
+pub fn admit(bytes: &[u8], memory_max_bytes: u64) -> Result<Program, Stop> {
+    let metered = meter::instrument(bytes, memory_max_bytes, meter::validate).map_err(|_| refused(bytes))?;
+    let module = Module::read(&metered.bytes).map_err(|Rejected(why)| Stop::Fault(format!("ADMISSION: {why}")))?;
+    if module.too_complex {
+        return Err(Stop::Unsupported("module_too_complex".into()));
+    }
+    if module.over_limit || module.start_takes(&[I64]) || !module.calls_offered() {
+        return Err(Stop::ModuleRejected);
+    }
+    if module.start_takes(&[F32, F64]) {
+        return Err(Stop::Unsupported("start_float".into()));
+    }
+    let segments_fit = module.segments_fit;
+    Ok(Program { metered, segments_fit })
+}
+
+/// How a program ends that the metering refused. Engines know more of Wasm than the guest does, and
+/// the runtime links libraries: such a program is not proved to be refused.
+fn refused(bytes: &[u8]) -> Stop {
+    if !meter::validate(bytes) && meter::validate_any(bytes) {
+        return Stop::Unsupported("wasm_features".into());
+    }
+    if imports_env(bytes).unwrap_or(false) {
+        return Stop::Unsupported("dynamic_linking".into());
+    }
+    Stop::ModuleRejected
+}
+
+/// Each section of a module, by id.
+fn sections(bytes: &[u8]) -> Result<Vec<(u8, Reader<'_>)>, Rejected> {
+    let mut top = Reader::new(bytes);
+    top.skip(8)?;
+    let mut out = Vec::new();
+    while !top.done() {
+        let id = top.byte()?;
+        let size = top.u32()? as usize;
+        let start = top.pos;
+        top.skip(size)?;
+        out.push((id, Reader::new(&bytes[start..start + size])));
+    }
+    Ok(out)
+}
+
+/// Whether a module imports a function of `env`, as a program that opens libraries does (`isDynamicMain`).
+fn imports_env(bytes: &[u8]) -> Result<bool, Rejected> {
+    for (id, mut r) in sections(bytes)? {
+        if id != 2 {
+            continue;
+        }
+        for _ in 0..r.u32()? {
+            let module = r.name()?;
+            r.name()?;
+            match r.byte()? {
+                0 => {
+                    if module == "env" {
+                        return Ok(true);
+                    }
+                    r.u32()?;
+                }
+                1 => {
+                    r.byte()?;
+                    minimum(&mut r)?;
+                }
+                2 => {
+                    minimum(&mut r)?;
+                }
+                _ => r.skip(2)?,
+            }
+        }
+    }
+    Ok(false)
+}
+
+/// The minimum of a memory's or a table's limits.
+fn minimum(r: &mut Reader) -> Result<u64, Rejected> {
+    let bounded = r.byte()? & 1 != 0;
+    let min = r.u32()?;
+    if bounded {
+        r.u32()?;
+    }
+    Ok(u64::from(min))
+}
+
+#[derive(Default)]
+struct Module<'a> {
+    types: Vec<(&'a [u8], &'a [u8])>,
+    /// Each function's type, the imported ones first.
+    functions: Vec<u32>,
+    imports: Vec<(&'a str, &'a str)>,
+    start: Option<u32>,
+    too_complex: bool,
+    over_limit: bool,
+    segments_fit: bool,
+}
+
+impl<'a> Module<'a> {
+    /// Reads a metered module: it imports functions only, and its types are numbers and references of a byte each.
+    fn read(bytes: &'a [u8]) -> Result<Self, Rejected> {
+        let mut m = Module { segments_fit: true, ..Default::default() };
+        let (mut globals, mut tables, mut memories) = (Vec::new(), Vec::new(), Vec::new());
+        for (id, mut r) in sections(bytes)? {
+            if !matches!(id, 1..=7 | 9..=11) {
+                continue;
+            }
+            let n = r.u32()?;
+            m.over_limit |= COUNTS.iter().any(|&(section, limit)| section == id && n > limit);
+            match id {
+                1 => {
+                    for _ in 0..n {
+                        r.byte()?;
+                        let ty = (r.vector()?, r.vector()?);
+                        m.over_limit |= ty.0.len() > MAX_PARAMETERS || ty.1.len() > MAX_PARAMETERS;
+                        m.types.push(ty);
+                    }
+                }
+                2 => {
+                    for _ in 0..n {
+                        m.imports.push((r.name()?, r.name()?));
+                        r.byte()?;
+                        m.functions.push(r.u32()?);
+                    }
+                }
+                3 => {
+                    for _ in 0..n {
+                        m.functions.push(r.u32()?);
+                    }
+                }
+                4 => {
+                    for _ in 0..n {
+                        r.byte()?;
+                        tables.push(minimum(&mut r)?);
+                    }
+                    m.over_limit |= tables.iter().sum::<u64>() > TABLE_ENTRIES;
+                }
+                5 => {
+                    for _ in 0..n {
+                        memories.push(minimum(&mut r)? * 65_536);
+                    }
+                }
+                6 => {
+                    for _ in 0..n {
+                        r.skip(2)?;
+                        globals.push(constant(&mut r, &globals)?);
+                    }
+                }
+                7 => {
+                    for _ in 0..n {
+                        let (name, kind, index) = (r.name()?, r.byte()?, r.u32()?);
+                        if kind == 0 && name == "_start" {
+                            m.start = Some(index);
+                        }
+                    }
+                }
+                9 => {
+                    for _ in 0..n {
+                        let flags = r.u32()?;
+                        let active = flags & 1 == 0;
+                        let table = if active && flags & 2 != 0 { r.u32()? } else { 0 };
+                        let at = if active { offset(&mut r, &globals)? } else { 0 };
+                        if flags & 3 != 0 {
+                            r.byte()?;
+                        }
+                        let length = r.u32()?;
+                        for _ in 0..length {
+                            if flags & 4 != 0 {
+                                constant(&mut r, &globals)?;
+                            } else {
+                                r.u32()?;
+                            }
+                        }
+                        m.segments_fit &= !active || within(at, length, &tables, table)?;
+                    }
+                }
+                10 => {
+                    let imported = m.imports.len();
+                    for i in 0..n as usize {
+                        let size = r.u32()?;
+                        let end = r.pos + size as usize;
+                        let ty = m.functions.get(imported + i).and_then(|&t| m.types.get(t as usize));
+                        let mut locals = ty.map_or(0, |t| t.0.len() as u64);
+                        for _ in 0..r.u32()? {
+                            locals += u64::from(r.u32()?);
+                            r.byte()?;
+                        }
+                        // A construct takes two bytes or more: only a function whose size allows it is read
+                        m.too_complex |= locals * ((end.saturating_sub(r.pos) / 2) as u64) > COMPILE_BUDGET
+                            && locals * constructs(&mut r, end)? > COMPILE_BUDGET;
+                        m.over_limit |= size > MAX_FUNCTION_SIZE || locals > MAX_LOCALS;
+                        r.pos = end;
+                    }
+                }
+                _ => {
+                    for _ in 0..n {
+                        let flags = r.u32()?;
+                        let active = flags & 1 == 0;
+                        let memory = if flags == 2 { r.u32()? } else { 0 };
+                        let at = if active { offset(&mut r, &globals)? } else { 0 };
+                        let length = r.u32()?;
+                        r.skip(length as usize)?;
+                        m.segments_fit &= !active || within(at, length, &memories, memory)?;
+                    }
+                }
+            }
+        }
+        Ok(m)
+    }
+
+    /// Whether `_start` takes a value of one of `kinds`. A host passes nothing, which is 0 for an i32. It has
+    /// nothing for an i64 (`startFits`), and for a floating-point number a NaN whose bits the engine chooses.
+    fn start_takes(&self, kinds: &[u8]) -> bool {
+        let ty = self.start.and_then(|f| self.functions.get(f as usize)).and_then(|&t| self.types.get(t as usize));
+        ty.is_some_and(|(params, _)| params.iter().any(|t| kinds.contains(t)))
+    }
+
+    /// Whether a one-shot run has every call the program imports, with its type (`assertCallsOffered`).
+    fn calls_offered(&self) -> bool {
+        self.imports.iter().zip(&self.functions).all(|(&(module, name), &ty)| {
+            let (Some(expected), Some((params, results))) = (call_params(module, name), self.types.get(ty as usize)) else { return false };
+            let returned: &[u8] = if name == "proc_exit" { &[] } else { &[I32] };
+            params.len() == expected.len()
+                && params.iter().zip(expected.bytes()).all(|(&t, e)| t == if e == b'I' { I64 } else { I32 })
+                && *results == returned
+        })
+    }
+}
+
+/// The control constructs of a function's code, which ends at `end`.
+fn constructs(r: &mut Reader, end: usize) -> Result<u64, Rejected> {
+    let mut n = 0;
+    while r.pos < end {
+        let op = r.byte()?;
+        n += u64::from(matches!(op, 0x02..=0x04));
+        meter::skip_immediates(r, op)?;
+    }
+    Ok(n)
+}
+
+fn within(at: u32, length: u32, sizes: &[u64], index: u32) -> Result<bool, Rejected> {
+    let size = sizes.get(index as usize).ok_or_else(|| Rejected("segment_target".into()))?;
+    Ok(u64::from(at) + u64::from(length) <= *size)
+}
+
+fn offset(r: &mut Reader, globals: &[Option<i32>]) -> Result<u32, Rejected> {
+    constant(r, globals)?.map(|at| at as u32).ok_or_else(|| Rejected("segment_offset".into()))
+}
+
+/// The i32 a constant expression gives, or `None` for a value of another type.
+fn constant(r: &mut Reader, globals: &[Option<i32>]) -> Result<Option<i32>, Rejected> {
+    let mut value = None;
+    loop {
+        match r.byte()? {
+            0x0b => return Ok(value),
+            0x41 => value = Some(r.sleb32()?),
+            0x42 => r.skip_sleb(10)?,
+            0x43 => r.skip(4)?,
+            0x44 => r.skip(8)?,
+            0x23 => value = globals.get(r.u32()? as usize).copied().flatten(),
+            0xd2 => {
+                r.u32()?;
+            }
+            0xd0 => {
+                r.byte()?;
+            }
+            op => return Err(Rejected(format!("const_expr_0x{op:x}"))),
+        }
+    }
+}

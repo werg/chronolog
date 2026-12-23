@@ -4,6 +4,7 @@ import { clearPureWasiProcV3Memo, putWasiImage, putWasiProcV3Descriptor, WASI_PR
 import { casRef, ContentAddressedStore, MemoryBytesStore, putTreeDag } from '@chronolog/records'
 import { describe, expect, it, vi } from 'vitest'
 import { CONTENT_PROBE_MIN_NODES, contentToPublish } from './log-content-probe.js'
+import { LOG_SERVICE_HOLDS_CONTENT_HASHES } from './log-session-wire-limits.js'
 import { memoryFrameLanePair, PeerFactLink } from './log-peer-facts.js'
 import {
   LogService,
@@ -136,6 +137,18 @@ describe('an image every page of a host shares', () => {
     // Asked once, about the nodes read that link others: never the leaves, never past the first read
     expect(probes.map(p => new Set(p))).toEqual([new Set([page, img.root, img.nano, img.bc])])
 
+  })
+
+  it('asks about everything it lacks, however much that is, in requests the host takes', async () => {
+    const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
+    // A state that was opened: this device holds the top and one part it changed, and none of the others
+    const elsewhere = Array.from({ length: 2 * LOG_SERVICE_HOLDS_CONTENT_HASHES + 10 }, (_, i) => i.toString(16).padStart(64, '0'))
+    const changed = await cas.put(utf8('changed'), [], 'public'), top = await cas.put(utf8('top'), [...elsewhere, changed], 'public')
+    const asked: string[][] = []
+    const sent = await contentToPublish(cas, [top], new Set(), async hashes => { asked.push([...hashes]); return hashes.filter(hash => elsewhere.includes(hash)) })
+    expect(new Set(sent)).toEqual(new Set([top, changed]))
+    expect(Math.max(...asked.map(hashes => hashes.length))).toBeLessThanOrEqual(LOG_SERVICE_HOLDS_CONTENT_HASHES)
+    expect(new Set(asked.flat()).size).toBe(asked.flat().length)
   })
 })
 
@@ -428,8 +441,7 @@ it('composeSharedContentSources + parentLogSharedContentSource exposes a public 
   const { composeSharedContentSources, parentLogSharedContentSource } = await import('./log-service.js')
   const shared = await sharedImage()
   const parentStore = new MemoryBytesStore()
-  const parentCas = new MemoryBytesStore()
-  const parentHost = new LogService({ identity: createLogIdentity(), store: parentStore, casStore: parentCas })
+  const parentHost = new LogService({ identity: createLogIdentity(), store: parentStore })
   const owner = createLogIdentity()
   const parentGenesis = await page(parentHost, owner)
   const writer = await device(parentHost, parentGenesis, owner, traffic())
@@ -439,12 +451,11 @@ it('composeSharedContentSources + parentLogSharedContentSource exposes a public 
 
   const childSource = composeSharedContentSources([
     shared.source,
-    parentLogSharedContentSource({ logId: parentGenesis.logId, casStore: parentCas }),
+    parentLogSharedContentSource({ logId: parentGenesis.logId, store: parentStore }),
   ])
   const childHost = new LogService({
     identity: createLogIdentity(),
     store: new MemoryBytesStore(),
-    casStore: new MemoryBytesStore(),
     sharedContent: childSource,
   })
   const childGenesis = await page(childHost, owner)

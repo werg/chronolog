@@ -2,7 +2,6 @@ import * as fc from 'fast-check'
 import { canonicalJson, type JsonValue } from '@chronolog/protocol'
 export {
   CHRONOLOG_PROP_QJS_SOURCE,
-  propQjsSourceDigest,
   putPropQjsEngine,
   verifyReducerPackage,
   type EnsurePropQjsEngineResult,
@@ -40,16 +39,16 @@ function checkBounds({ numRuns, maxCommands }: { readonly numRuns?: number; read
 }
 
 /** Run fast-check stateful property tests with shrinking over a pure reducer function. */
-export function verifyReducerInvariants<S extends JsonValue, I extends JsonValue>(
+export async function verifyReducerInvariants<S extends JsonValue, I extends JsonValue>(
   reducer: PureReducerLike<S, I>,
   spec: ReducerInvariantSpec<S, I>,
-): void {
+): Promise<void> {
   checkBounds(spec)
   const invEntries = Object.entries(spec.invariants)
-  fc.assert(
-    fc.property(
+  await fc.assert(
+    fc.asyncProperty(
       fc.array(spec.inputArbitrary, { minLength: 1, maxLength: spec.maxCommands ?? 25 }),
-      inputs => {
+      async inputs => {
         let state = copy(spec.initialState)
         for (const input of inputs) {
           const r1 = copy(reducer.reduce(copy(state), copy(input)))
@@ -72,7 +71,7 @@ export function verifyReducerInvariants<S extends JsonValue, I extends JsonValue
 }
 
 /** Verify two reducer implementations agree bit-for-bit on every generated transition sequence. */
-export function verifyReducerEquivalence<S extends JsonValue, I extends JsonValue>(
+export async function verifyReducerEquivalence<S extends JsonValue, I extends JsonValue>(
   left: PureReducerLike<S, I>,
   right: PureReducerLike<S, I>,
   options: {
@@ -82,12 +81,12 @@ export function verifyReducerEquivalence<S extends JsonValue, I extends JsonValu
     readonly maxCommands?: number
     readonly seed?: number
   },
-): void {
+): Promise<void> {
   checkBounds(options)
-  fc.assert(
-    fc.property(
+  await fc.assert(
+    fc.asyncProperty(
       fc.array(options.inputArbitrary, { minLength: 1, maxLength: options.maxCommands ?? 25 }),
-      inputs => {
+      async inputs => {
         let stateL = copy(options.initialState)
         let stateR = copy(options.initialState)
         for (const input of inputs) {
@@ -108,7 +107,7 @@ export function verifyReducerEquivalence<S extends JsonValue, I extends JsonValu
 }
 
 /** Verify an upgraded reducer accepts and preserves invariants on states produced by the old reducer. */
-export function verifyUpgradeCompatibility<S extends JsonValue, I extends JsonValue>(
+export async function verifyUpgradeCompatibility<S extends JsonValue, I extends JsonValue>(
   oldReducer: PureReducerLike<S, I>,
   newReducer: PureReducerLike<S, I>,
   options: {
@@ -118,15 +117,15 @@ export function verifyUpgradeCompatibility<S extends JsonValue, I extends JsonVa
     readonly numRuns?: number
     readonly seed?: number
   },
-): void {
+): Promise<void> {
   checkBounds(options)
   const invEntries = Object.entries(options.invariants)
   if (!invEntries.length) throw new RangeError('An upgrade requires at least one post-upgrade invariant')
-  fc.assert(
-    fc.property(
+  await fc.assert(
+    fc.asyncProperty(
       fc.array(options.inputArbitrary, { minLength: 1, maxLength: 12 }),
       fc.array(options.inputArbitrary, { minLength: 1, maxLength: 12 }),
-      (prefix, suffix) => {
+      async (prefix, suffix) => {
         let state = copy(options.initialState)
         for (const input of prefix) {
           const r = oldReducer.reduce(copy(state), copy(input))

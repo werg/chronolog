@@ -1,4 +1,4 @@
-import fc from 'fast-check'
+import * as fc from 'fast-check'
 import { describe, expect, it } from 'vitest'
 import { utf8 } from '@chronolog/canonical'
 import { ContentAddressedStore, MemoryBytesStore, putPackageDag } from '@chronolog/records'
@@ -18,61 +18,61 @@ const counter = {
 }
 
 describe('independent property checks', () => {
-  it('isolates invariant observers from each other and subsequent transitions', () => {
-    expect(() => verifyReducerInvariants(counter, { ...options, invariants: {
+  it('isolates invariant observers from each other and subsequent transitions', async () => {
+    await expect(verifyReducerInvariants(counter, { ...options, invariants: {
       first: (before, after, input) => { before.n = -1; after.n = -2; input.delta = -3; return true },
       second: (before, after, input) => before.n >= 0 && after.n === before.n + 1 && input.delta === 1,
-    } })).not.toThrow()
+    } })).resolves.toBeUndefined()
     expect(options.initialState.n).toBe(0)
   })
 
-  it('checks both accepted and rejected transitions against the original state', () => {
+  it('checks both accepted and rejected transitions against the original state', async () => {
     const refused = { reduce(state: { n: number }) {
       state.n++
       return { ok: false as const, code: 'refused' }
     } }
-    verifyReducerInvariants(refused, { ...options, invariants: {
+    await verifyReducerInvariants(refused, { ...options, invariants: {
       rollback: (before, after, _, accepted) => !accepted && before.n === 0 && after.n === 0,
     } })
     for (const reducer of [counter, refused]) {
-      expect(() => verifyReducerInvariants(reducer, { ...options, invariants: {
+      await expect(verifyReducerInvariants(reducer, { ...options, invariants: {
         broken: () => false,
-      } })).toThrow(/Property failed/u)
+      } })).rejects.toThrow(/Property failed/u)
     }
   })
 
-  it('refuses a run with no runs or no obligation instead of passing it', () => {
-    expect(() => verifyReducerInvariants(counter, { ...options, numRuns: 0, invariants: {} })).toThrow('numRuns')
-    expect(() => verifyUpgradeCompatibility(counter, counter, { ...options, invariants: {} })).toThrow('invariant')
+  it('refuses a run with no runs or no obligation instead of passing it', async () => {
+    await expect(verifyReducerInvariants(counter, { ...options, numRuns: 0, invariants: {} })).rejects.toThrow('numRuns')
+    await expect(verifyUpgradeCompatibility(counter, counter, { ...options, invariants: {} })).rejects.toThrow('invariant')
   })
 
-  it('compares independent inputs even when the first implementation mutates its argument', () => {
-    verifyReducerEquivalence(counter, counter, options)
+  it('compares independent inputs even when the first implementation mutates its argument', async () => {
+    await verifyReducerEquivalence(counter, counter, options)
     const wrong = { reduce(state: { n: number }, input: { delta: number }) {
       input.delta++
       return counter.reduce(state, input)
     } }
-    expect(() => verifyReducerEquivalence(wrong, counter, options)).toThrow(/Property failed/u)
+    await expect(verifyReducerEquivalence(wrong, counter, options)).rejects.toThrow(/Property failed/u)
   })
 
-  it('snapshots reused results before replay and checks the actual pre-upgrade state', () => {
+  it('snapshots reused results before replay and checks the actual pre-upgrade state', async () => {
     const shared = { ok: true as const, state: { n: 0 } }
     const changing = { reduce() { shared.state.n++; return shared } }
-    expect(() => verifyReducerInvariants(changing, { ...options, invariants: {} })).toThrow(/Property failed/u)
+    await expect(verifyReducerInvariants(changing, { ...options, invariants: {} })).rejects.toThrow(/Property failed/u)
     const rejected = { reduce(state: { n: number }) {
       state.n = -1
       return { ok: false as const, code: 'refused' }
     } }
-    verifyUpgradeCompatibility(rejected, counter, { ...options, invariants: {
+    await verifyUpgradeCompatibility(rejected, counter, { ...options, invariants: {
       clean: (before, after) => before.n >= 0 && after.n === before.n + 1,
     } })
     const broken = { reduce(state: { n: number }) {
       state.n++
       return { ok: true as const, state }
     } }
-    expect(() => verifyUpgradeCompatibility(counter, broken, { ...options, invariants: {
+    await expect(verifyUpgradeCompatibility(counter, broken, { ...options, invariants: {
       unchanged: (before, after) => before.n === after.n,
-    } })).toThrow(/Property failed/u)
+    } })).rejects.toThrow(/Property failed/u)
   })
 
   it('refutes aliased QuickJS results and never credits obligations skipped on failure', async () => {

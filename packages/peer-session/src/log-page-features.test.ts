@@ -2,14 +2,14 @@ import { QuickJsSandbox, seedStandardModules } from '@chronolog/materializer'
 import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
 import { describe, expect, it } from 'vitest'
 import { LogApplicationSession } from './log-application.js'
-import { LogService, LogSession, admitPrincipal, createLog, createLogIdentity } from './log-session.js'
+import { LogService, LogSession, admitPrincipal, createLog, createLogIdentity, generateEpochKey, groupEpoch } from './log-session.js'
 import { notaryPolicy } from './log-anchors.js'
 
 /** The test logs' settlement window: long enough for a write to reach the signer on a loaded machine. */
 const SLACK_MS = 2_500
 
 /** The service anchors alone with a short window, so writes become final within a test. */
-const quickFinality = (service: { info(): { readonly anchorKeyHex: string } }) => notaryPolicy(service.info().anchorKeyHex, { slackMs: SLACK_MS, intervalMs: 0 })
+const quickFinality = (service: { info(): { readonly voterKeyHex: string } }) => notaryPolicy(service.info().voterKeyHex, { slackMs: SLACK_MS, intervalMs: 0 })
 
 const NOTES = 'export default { reduce(state, tx) { return tx.payload === "refuse" ? { ok: false, code: "refused" } : { ok: true, state: [...(state ?? []), tx.payload] } }, query(state) { return state ?? [] } }'
 
@@ -22,7 +22,7 @@ async function notesLog(topics: readonly string[] = ['notes']) {
     creator: owner,
     domains: [{ domain: 'notes', isDefaultDomain: true, topics: [...topics] }],
   })
-  await admitPrincipal(host, genesis.logId, { admitter: owner, principalHex: peer.publicKeyHex, role: 'writer' })
+  await admitPrincipal(host, genesis.logId, { admitter: owner, principalHex: peer.id, role: 'writer' })
   const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
   const setup = new LogSession({ logId: genesis.logId, identity: owner, host, domains: genesis.domains, modules: { cas, sandbox: new QuickJsSandbox() } })
   await setup.bootFromHost()
@@ -44,7 +44,7 @@ describe('page-log writes assume the topic revision they were made from', () => 
     view.release()
 
     // A first write assuming no write yet
-    const first = await a.submit({ updates: [{ topic: 'notes', input: 'one' }], assumes: [{ topic: 'notes', lastOpId: null }] })
+    const first = await a.submit({ updates: [{ topic: 'notes', input: 'one' }], expects: [{ topic: 'notes', entry: null }] })
     expect(await first.finalized()).toMatchObject({ outcome: 'accepted' })
     expect(a.topicLastOpId('notes')).toBe(first.id)
     await b.sync()
@@ -55,9 +55,9 @@ describe('page-log writes assume the topic revision they were made from', () => 
 
     // The writer goes on from what it saw; the owner, offline, from the same revision
     a.setOnline(false)
-    const fresh = await b.submit({ updates: [{ topic: 'notes', input: 'two' }], assumes: [{ topic: 'notes', lastOpId }] })
+    const fresh = await b.submit({ updates: [{ topic: 'notes', input: 'two' }], expects: [{ topic: 'notes', entry: lastOpId }] })
     expect(await fresh.finalized()).toMatchObject({ outcome: 'accepted' })
-    const stale = await a.submit({ updates: [{ topic: 'notes', input: 'three' }], assumes: [{ topic: 'notes', lastOpId }] })
+    const stale = await a.submit({ updates: [{ topic: 'notes', input: 'three' }], expects: [{ topic: 'notes', entry: lastOpId }] })
     // Locally it still holds (the owner did not see `two` yet)
     expect(await stale.materialized()).toMatchObject({ outcome: 'accepted' })
     a.setOnline(true)
@@ -69,7 +69,7 @@ describe('page-log writes assume the topic revision they were made from', () => 
     expect(a.revision.stateRoot).toBe(b.revision.stateRoot)
 
     // A simulation says the same before anything is sent
-    const sim = await a.simulate({ updates: [{ topic: 'notes', input: 'x' }], assumes: [{ topic: 'notes', lastOpId: first.id }] })
+    const sim = await a.simulate({ updates: [{ topic: 'notes', input: 'x' }], expects: [{ topic: 'notes', entry: first.id }] })
     expect(sim.outcomes[0]).toMatchObject({ outcome: 'rejected', reason: 'ASSUMPTION_FAILED:notes' })
     await a.close()
     await b.close()
@@ -90,7 +90,7 @@ describe('page-log writes assume the topic revision they were made from', () => 
 
   it('assumes only topics of the write\'s own domain', async () => {
     const { a, b } = await notesLog()
-    await expect(a.submit({ updates: [{ topic: 'notes', input: 'x' }], assumes: [{ topic: 'elsewhere', lastOpId: null }] }))
+    await expect(a.submit({ updates: [{ topic: 'notes', input: 'x' }], expects: [{ topic: 'elsewhere', entry: null }] }))
       .rejects.toMatchObject({ code: 'ASSUMPTION_CROSS_DOMAIN' })
     await a.close()
     await b.close()
@@ -119,8 +119,8 @@ describe('read views list the writes their revision folded', () => {
       [two.id, 'other', 'two', 'accepted', false],
       [pending.id, 'notes', 'three', 'accepted', true],
     ])
-    expect(all.events[0]).toMatchObject({ id: `${one.id}:0`, operationId: 'note-one', author: a.publicKeyHex, command: 'add', partIndex: 0 })
-    expect(all.events[1]).toMatchObject({ operationId: two.id, author: b.publicKeyHex })
+    expect(all.events[0]).toMatchObject({ id: `${one.id}:0`, operationId: 'note-one', author: a.id, command: 'add', partIndex: 0 })
+    expect(all.events[1]).toMatchObject({ operationId: two.operationId, author: b.id })
 
     // A page at a time, and by topic
     const page1 = await view.readEvents({ limit: 1, topics: ['notes'] })
@@ -153,11 +153,11 @@ describe('members name themselves', () => {
     await expect(b.setDisplayName('\u0007bell')).rejects.toMatchObject({ code: 'DISPLAY_NAME_INVALID' })
     await a.sync()
     const names = (app: LogApplicationSession) => Object.fromEntries(app.members().map(m => [m.principalHex, m.displayName ?? null]))
-    expect(names(a)).toEqual({ [a.publicKeyHex]: 'Ada Lovelace', [b.publicKeyHex]: 'Grace' })
+    expect(names(a)).toEqual({ [a.id]: 'Ada Lovelace', [b.id]: 'Grace' })
     expect(names(b)).toEqual(names(a))
     await b.setDisplayName(null)
     await a.sync()
-    expect(names(a)[b.publicKeyHex]).toBeNull()
+    expect(names(a)[b.id]).toBeNull()
     await a.close()
     await b.close()
   }, 120_000)
@@ -170,7 +170,7 @@ describe('members name themselves', () => {
       creator: laptop, creatorAccountId: 'user:ada',
       domains: [{ domain: 'notes', isDefaultDomain: true, topics: ['notes'] }],
     })
-    await admitPrincipal(host, genesis.logId, { admitter: laptop, principalHex: phone.publicKeyHex, role: 'writer', accountId: 'user:ada' })
+    await admitPrincipal(host, genesis.logId, { admitter: laptop, principalHex: phone.id, role: 'writer', accountId: 'user:ada' })
     const a = await LogApplicationSession.open({ genesis, identity: laptop, host, store: new MemoryBytesStore(), syncIntervalMs: 0 })
     await a.sync()
     await a.setDisplayName('Ada')
@@ -195,17 +195,17 @@ describe('members name themselves', () => {
     const b = await open(ada)
     await b.join({ ...attested(ada, 'user:ada'), displayName: 'Ada' })
     await a.sync()
-    expect(a.members().find(m => m.principalHex === ada.publicKeyHex)).toMatchObject({ accountId: 'user:ada', displayName: 'Ada' })
+    expect(a.members().find(m => m.principalHex === ada.id)).toMatchObject({ accountId: 'user:ada', displayName: 'Ada' })
     // Under approval the request shows the name; approving makes it the member's
     await a.setAdmissionMode('approval')
     const grace = createLogIdentity()
     const c = await open(grace)
     await c.join({ ...attested(grace, 'user:grace'), displayName: 'Grace' })
     await a.sync()
-    expect(a.joinRequests()).toMatchObject([{ principalHex: grace.publicKeyHex, displayName: 'Grace' }])
+    expect(a.joinRequests()).toMatchObject([{ principalHex: grace.id, displayName: 'Grace' }])
     await a.approveJoin(grace.publicKeyHex)
     await c.sync()
-    expect(c.members().find(m => m.principalHex === grace.publicKeyHex)?.displayName).toBe('Grace')
+    expect(c.members().find(m => m.principalHex === grace.id)?.displayName).toBe('Grace')
     for (const s of [a, b, c]) await s.close()
   }, 120_000)
 })
@@ -219,7 +219,7 @@ async function sqlLog() {
     creator: owner,
     domains: [{ domain: 'app', isDefaultDomain: true, topics: ['db'] }],
   })
-  await admitPrincipal(host, genesis.logId, { admitter: owner, principalHex: peer.publicKeyHex, role: 'writer' })
+  await admitPrincipal(host, genesis.logId, { admitter: owner, principalHex: peer.id, role: 'writer' })
   const store = new MemoryBytesStore()
   const setup = new LogSession({ logId: genesis.logId, identity: owner, host, domains: genesis.domains,
     modules: { cas: new ContentAddressedStore({ store }), sandbox: new QuickJsSandbox() } })
@@ -342,4 +342,36 @@ describe('SQL branches of a page log', () => {
     await a.close()
     await b.close()
   }, 180_000)
+})
+
+describe('what a program can read of another domain', () => {
+  it('nothing, on a device that reads it: neither its topics by name nor what they answer, whatever they are called', async () => {
+    const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() }), owner = createLogIdentity()
+    const group = 'e'.repeat(64), key = generateEpochKey(), hidden = ['secret', '$builders', '$keys']
+    const genesis = await createLog(host, {
+      creator: owner, finality: quickFinality(host), initialGroups: [groupEpoch(group, key, 1)],
+      domains: [{ domain: 'open', isDefaultDomain: true, topics: ['spy', 'beside'] }, { domain: 'closed', topics: hidden, privacy: { content: { group } } }],
+    })
+    const cas = new ContentAddressedStore({ store: new MemoryBytesStore() }), put = async (source: string) => `cas:sha256-${await cas.put(new TextEncoder().encode(source), [], 'public')}`
+    const session = new LogSession({ logId: genesis.logId, identity: owner, host, domains: genesis.domains, modules: { cas, sandbox: new QuickJsSandbox() } })
+    session.setGroupKey(group, 1, key)
+    await session.bootFromHost()
+    const look = "const look = (ctx, names) => names.map(name => { const read = f => { try { return f() ?? null } catch (e) { return 'refused' } }; return [read(() => ctx.topic(name)), read(() => ctx.query(name, null)), read(() => ctx.topicLastOpId(name))] });"
+    const spy = await put(`${look} export default { reduce(state, tx, ctx) { return { ok: true, state: look(ctx, tx.payload) } }, query(state, input, ctx) { return [state, look(ctx, input)] } }`), notes = await put(NOTES)
+    expect((await session.bindTopic({ domain: 'open', topic: 'spy', module: spy, initialState: null })).ok).toBe(true)
+    for (const [domain, topic] of [['open', 'beside'], ...hidden.map(name => ['closed', name])] as [string, string][]) {
+      expect((await session.bindTopic({ domain, topic, module: notes, initialState: [] })).ok).toBe(true)
+      await session.authorCommand({ domain, topic, command: 'add', input: `in ${topic}` })
+    }
+    // The device itself reads them all
+    for (const topic of hidden) expect(await session.query('closed', topic, null)).toEqual([`in ${topic}`])
+    await session.authorCommand({ domain: 'open', topic: 'spy', command: 'look', input: ['beside', ...hidden] })
+    const [reduced, queried] = await session.query('open', 'spy', ['beside', ...hidden]) as unknown[][][]
+    for (const seen of [reduced!, queried!]) {
+      expect(seen[0]!.slice(0, 2)).toEqual([['in beside'], ['in beside']])
+      for (const row of seen.slice(1)) for (const value of row) expect([null, 'refused']).toContain(value)
+      expect(JSON.stringify(seen.slice(1))).not.toMatch(/in (secret|\$)/u)
+    }
+    await session.close()
+  }, 60_000)
 })

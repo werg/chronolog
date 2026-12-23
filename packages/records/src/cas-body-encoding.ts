@@ -52,7 +52,7 @@ const nativeInflateStream: boolean = (() => {
  * - `deflate-raw`: `CZB1` magic, the plain length as a big-endian u32, then RFC 1951 raw
  *   deflate of the canonical node.
  *
- * The first byte tells them apart, so bodies written before compression existed read unchanged.
+ * The first byte tells them apart.
  */
 export type CasBodyEncoding = 'identity' | 'deflate-raw'
 
@@ -242,7 +242,7 @@ export function decodeCasBody(body: Uint8Array, maxPlainBytes: number): Uint8Arr
  * inflate runs instead of `fflate`, 5-10x faster on the nodes a cold start fetches. On a stream
  * the native inflate rejects (one that `fflate` tolerates, such as trailing bytes) it decodes with
  * `fflate`, so it accepts exactly what `decodeCasBody` does and gives the same bytes: an RFC 1951
- * stream has one decoding, and every caller hash-checks the result as before.
+ * stream has one decoding, and every caller hash-checks the result.
  */
 export async function decodeCasBodyAsync(body: Uint8Array, maxPlainBytes: number): Promise<Uint8Array> {
   if (nativeZlib !== null || !nativeInflateStream || (body.byteLength > 0 && body[0] === 0x82)) return decodeCasBody(body, maxPlainBytes)

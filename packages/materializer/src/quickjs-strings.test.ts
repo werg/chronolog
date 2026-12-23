@@ -7,7 +7,8 @@ import { CRYPTO_BUILTIN_ID, QuickJsSandbox } from './quickjs-sandbox.js'
 /**
  * Strings cross the VM boundary unit for unit: U+0000, lone surrogates, astral characters and
  * U+FFFD itself read back exactly, so the `chronolog:crypto` builtins hash and encode the same
- * bytes as the host does for the same JSON value.
+ * bytes as the host does for the same JSON value. In what a program returns, and in canonical JSON,
+ * a lone surrogate is U+FFFD.
  */
 
 /** Deterministic xorshift32. */
@@ -57,7 +58,7 @@ export default {
 };`
 
 describe('QuickJS string marshalling', () => {
-  it('reads every string back exactly: builtins match the host encoding and hashes (property test)', async () => {
+  it('reads every string back exactly, but for U+FFFD where half of a character leaves the VM: builtins match the host encoding and hashes (property test)', async () => {
     const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
     const hash = await cas.put(utf8(MODULE), [], 'public')
     const sandbox = new QuickJsSandbox()
@@ -74,20 +75,20 @@ describe('QuickJS string marshalling', () => {
       const res = await sandbox.invoke({
         imports: { 'test/strings': `cas:sha256-${hash}` }, builtins: { 'chronolog:crypto': CRYPTO_BUILTIN_ID }, moduleSpecifier: 'test/strings',
         exportName: 'default', logId: 'ab'.repeat(32), method: 'query', state: { units, strings, byKey }, payload: null, topics: {}, cas,
-        casPartition: 'public', readOnly: true, executionState: null, publicOnly: false, maxMemoryBytes: 64 * 1024 * 1024, maxFuel: 2_000_000,
+        casPartition: 'public', readOnly: true, maxMemoryBytes: 64 * 1024 * 1024, maxFuel: 2_000_000,
       })
       if (!res.ok) throw new Error(`${res.code}: ${res.detail ?? ''}`)
       const { out, received, lookedUp } = res.value as { out: [string, string, string, string][]; received: [string, string, string][]; lookedUp: JsonValue[] }
       for (const [i, [s, canonical, digest, nested]] of out.entries()) {
-        const host = String.fromCharCode(...units[i]!)
+        const text = String.fromCharCode(...units[i]!), host = text.toWellFormed()
         expect(s, `seed ${seed} #${i}`).toBe(host)
         expect(canonical).toBe(canonicalEventPayload(host))
-        expect(digest).toBe(hostSha(host))
+        expect(digest).toBe(hostSha(text))
         expect(nested).toBe(canonicalEventPayload({ v: host, [host]: [host] }))
       }
       for (const [i, [s, canonical, digest]] of received.entries()) {
-        expect(s).toBe(strings[i])
-        expect(canonical).toBe(canonicalEventPayload(strings[i]!))
+        expect(s).toBe(strings[i]!.toWellFormed())
+        expect(canonical).toBe(canonicalEventPayload(strings[i]!.toWellFormed()))
         expect(digest).toBe(hostSha(strings[i]!))
       }
       expect(lookedUp).toEqual(strings.map(s => byKey[s]))

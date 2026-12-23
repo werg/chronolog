@@ -1,19 +1,20 @@
+import { give } from './entries.fixture.js'
 import { putReleaseObservationCertificate, RELEASE_OBSERVATION_FORMAT, verifyReleaseObservation } from './release-observation.js'
 import { describe, expect, it } from 'vitest'
-import { bytesToHex, sha256Sync, utf8 } from '@chronolog/canonical'
-import { computeFactId, encodeKernelCbor, type DomainProgram, type SignedFact } from '@chronolog/kernel'
+import { bytesToHex, principalOf, sha256Sync, utf8 } from '@chronolog/canonical'
+import { encodeKernelCbor, type DomainProgram } from '@chronolog/kernel'
 import { ContentAddressedStore, MemoryBytesStore, parseCasRef } from '@chronolog/records'
 import { AUTHORITY_DOMAIN } from './datalog-authority.js'
 import {
   anchorQuorumBinding, certifyDomain, decodeFinalityCertificate, encodeFinalityCertificate, putDecidedSet, putFinalityCertificate, readFinalityCertificate,
   verifyFinalityCertificate, type FinalityCertificate,
 } from './finality-certificate.js'
-import { resolveSettlement, type SettlementPolicy } from './log-anchors.js'
+import { resolveSettlement, sharedPolicy, type SettlementPolicy } from './log-anchors.js'
 import { reconcilePeerSessions } from './log-peer-facts.js'
 import { buildLogGenesis, createLogIdentity, LogSession } from './log-session.js'
 import type { DomainLogGenesis, DomainOptions } from './log-session-types.js'
 import { admitAs } from './datalog-authority.js'
-import { createPageSequenceReplayObservation, verifyPageObservation } from './page-observation.js'
+import { votesFor } from './votes.fixture.js'
 
 /**
  * The offline finality certificate against the runtime: a log with no service whose owner and admin
@@ -40,14 +41,14 @@ async function gossip(...sessions: LogSession[]): Promise<void> {
 }
 async function settle(clock: { t: number }, ms: number, ...sessions: LogSession[]): Promise<void> {
   clock.t += ms
-  for (const s of sessions) await s.publishAnchors()
+  for (const s of sessions) await s.publishVotes()
   await gossip(...sessions)
 }
 
 async function finalLog(finality: SettlementPolicy = POLICY) {
   const clock = { t: 10_000 }
   const owner = createLogIdentity(), admin = createLogIdentity(), writer = createLogIdentity()
-  const { genesis, facts } = buildLogGenesis({
+  const { genesis, entries: facts } = buildLogGenesis({
     creator: owner, creatorAccountId: 'owner', createdAtMs: clock.t, finality, domains: [DOMAIN],
     initialAuthority: [
       ...admitAs(admin.publicKeyHex, 'admin'),
@@ -55,7 +56,7 @@ async function finalLog(finality: SettlementPolicy = POLICY) {
     ],
   })
   const a = open(genesis, owner, clock), b = open(genesis, admin, clock), c = open(genesis, writer, clock)
-  await a.ingestPeerFacts('authority', facts)
+  await give(a, 'authority', facts)
   await gossip(a, b, c)
   clock.t += 10
   const written: string[] = []
@@ -70,12 +71,11 @@ async function finalLog(finality: SettlementPolicy = POLICY) {
 /** The `notes` certificate (and the authority domain's, which it names), made from the replica's own facts and statements. */
 async function certify(genesis: DomainLogGenesis, replica: LogSession, cas: ContentAddressedStore) {
   const notes = await certifyDomain(cas, {
-    genesis, domain: 'notes', authorityFacts: replica.heldFacts(AUTHORITY_DOMAIN)!, facts: replica.heldFacts('notes')!,
-    authorityStatements: replica.anchorStatements(AUTHORITY_DOMAIN), statements: replica.anchorStatements('notes'),
+    genesis, domain: 'notes', authorityFacts: replica.heldEntries(AUTHORITY_DOMAIN)!, facts: replica.heldEntries('notes')!,
+    ...await votesFor(replica, 'notes'),
   })
   return { notes }
 }
-const COUNT = { profile: { kind: 'signed-updates' }, filter: { op: 'eq', left: { op: 'field', path: ['command'] }, right: { op: 'literal', value: 'add' } }, output: { kind: 'count' } } as const
 
 /** A store holding only a certificate's closure: what an outsider receives. */
 async function closure(cas: ContentAddressedStore, ref: string): Promise<ContentAddressedStore> {
@@ -85,7 +85,7 @@ async function closure(cas: ContentAddressedStore, ref: string): Promise<Content
   return out
 }
 
-describe('finality certificates (chronolog-finality-certificate/v2)', () => {
+describe('finality certificates (chronolog-finality-certificate/v3)', () => {
   it('checks a release against the stored finality chain before reading its observation', async () => {
     const { genesis, replica } = await finalLog()
     const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
@@ -155,21 +155,15 @@ describe('finality certificates (chronolog-finality-certificate/v2)', () => {
     await expect(verify({ ...c, segments: [{ ...c.segments[0]!, binding }] })).rejects.toThrow('FINALITY_CERTIFICATE_INVALID:binding')
   }, 120_000)
 
-  it('makes a page-sequence replay complete through the cut, and refuses one that covers more or less than the accepted facts', async () => {
-    const { genesis, replica, written } = await finalLog()
-    // A write after the cut: held, not yet decided
-    const late = (await replica.authorCommand({ domain: 'notes', topic: 'list', command: 'add', input: 'late' })).factId
+  it('binds what a role holder weighs, and decides by it', async () => {
+    const service = createLogIdentity().publicKeyHex, policy = sharedPolicy(service, { slackMs: SLACK, intervalMs: 0 })
+    const { genesis, replica, written } = await finalLog(policy)
     const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
-    const { notes } = await certify(genesis, replica, cas)
-    const held = replica.heldFacts('notes')!
-    const replay = (facts: readonly SignedFact[]) => createPageSequenceReplayObservation({ genesis, domain: 'notes', program: COUNT, facts, finality: { certificate: notes.ref, cas } })
-    const accepted = held.filter(f => written.includes(computeFactId(f)))
-    const verdict = await verifyPageObservation(await replay(accepted))
-    expect(verdict).toMatchObject({ evidence: 'replay', result: { value: 3 }, finality: { certificate: notes.ref, cut: notes.certificate.cut.lane === 'authored-order' ? notes.certificate.cut.finalThroughMs : -1 } })
-    expect(held.some(f => computeFactId(f) === late)).toBe(true)
-    await expect(verifyPageObservation(await replay(held))).rejects.toThrow('PAGE_OBSERVATION_INCOMPLETE')
-    await expect(verifyPageObservation(await replay(accepted.slice(1)))).rejects.toThrow('PAGE_OBSERVATION_INCOMPLETE')
-    // Without the certificate the same facts verify, with nothing said about completeness
-    expect(await verifyPageObservation(await createPageSequenceReplayObservation({ genesis, domain: 'notes', program: COUNT, facts: held }))).toMatchObject({ result: { value: 4 }, finality: null })
+    const { notes: { certificate: c } } = await certify(genesis, replica, cas)
+    const verify = async (changed: FinalityCertificate) => verifyFinalityCertificate(changed, await closure(cas, await putFinalityCertificate(cas, changed)))
+    expect(c.segments[0]!.binding).toMatchObject({ policy: { roles: ['owner', 'admin'], roleWeight: 2, keys: [principalOf(service)] } })
+    expect([...(await verify(c)).decided.accepted].sort()).toEqual([...written].sort())
+    const binding = anchorQuorumBinding(resolveSettlement({ slackMs: SLACK, intervalMs: 0, signers: { roles: ['owner', 'admin'], keys: [service] } })!)
+    await expect(verify({ ...c, segments: [{ ...c.segments[0]!, binding }] })).rejects.toThrow('FINALITY_CERTIFICATE_INVALID:binding')
   }, 120_000)
 })

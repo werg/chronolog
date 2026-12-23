@@ -1,6 +1,6 @@
 import { pushAll } from './push-all.js'
 import { assertWasmCompilable, isModuleRejection, moduleRejection } from './wasm-compile-budget.js'
-import { base64ToBytes, bytesToBase64, bytesToHex, CanonicalError, decodeUtf8, equalBytes, perfCount, setOwn, sha256Sync, utf8, compileAsyncFirst, compileWasm, compileWasmSync, instantiateWasm } from '@chronolog/canonical'
+import { base64ToBytes, bytesToBase64, bytesToHex, CanonicalError, decodeUtf8, equalBytes, getOwn, perfCount, setOwn, sha256Sync, utf8, compileAsyncFirst, compileWasm, compileWasmSync, instantiateWasm } from '@chronolog/canonical'
 import type { ExecutionProfileId, JetRegistry, UsageVector } from '@chronolog/kernel'
 import { canonicalJson, ProtocolError, type JsonValue } from '@chronolog/protocol'
 import {
@@ -14,7 +14,9 @@ import {
   inflateRawBounded,
   parseCasRef,
   CasContentInvalidError,
+  CasMissingNodeError,
   readBlobDagSync,
+  statBlobDag,
   tryDecodeBlobTreeNode,
   openBlobDagSync,
   DEFAULT_CAS_MAX_CHUNK_BYTES,
@@ -26,7 +28,7 @@ import {
 } from '@chronolog/records'
 import { packageNodeOf } from './decoded-nodes.js'
 import { HostFaultError, MissingContentNodesError, MissingDependencyError, PendingWasmCompileError } from './sandbox-errors.js'
-import { isWasiProcessJournal, wasiProcessReceiptVerifier, WASI_PROCESS_VERIFIER_MEMORY, ZK_VERIFY_BUDGET, ZK_VERIFY_FUEL, type WasiProcessReceiptVerifier, type WasiProcessVerifierSource } from './wasi-process-verifier.js'
+import { wasiProcessReceiptVerifier, WASI_PROCESS_VERIFIER_MEMORY, ZK_VERIFY_BUDGET, ZK_VERIFY_FUEL, type WasiProcessReceiptVerifier, type WasiProcessVerifierSource } from './wasi-process-verifier.js'
 import {
   committedPathOf, listingDigest, topicAnswerDigest, topicQueryKey, DRIVE_INLINE_WRITE_BYTES, driveTreeCommands, driveTreeDirs, entryTime, FaultReadAhead, getCommittedVfsChildren, getCommittedVfsEntry, INVALID_READ, isWasmMagic, loadWasiFault, DRIVE_INLINE_WRITE_FILES,
   missingInTree, movedInNames, movedPath, moveKeys, openCommittedVfsFile, PackageMounts, readDigest, recordedRead, stageDriveFiles, vfsEntryDigest, wasiDriveRoot,
@@ -40,15 +42,15 @@ import {
 import { ChildWaitsError, posixStatImports, writePosixMode, ExtDescriptors, packageCommand, POSIX_SPAWN_LIMITS, SIGILL, SIGSEGV, SIGXCPU, WASI_PACKAGE_NAME_RE, WasiExt } from './wasi-ext.js'
 import { assertContinuationProgramAdmitted, continuationProgramMemory, executeWasiProcV3Quantum, type QuantumObservations, type QuantumWorkingSet } from './wasi-proc-v3-quantum.js'
 import { WASM_ENGINE_LIMITS } from './wasm-engine-limits.js'
-import { wasiProcV3BuildKey, type ProgramBuilds, type WasiProcV3Lowering, type WasiProgramBuilds } from './program-builds.js'
-import { answering, GuestCallError, GuestMemory, guestJson, guestObject, guestString, guestText, listFuel, parseJson, readable, refusingCalls } from './guest-memory.js'
+import { WASI_PROC_V3_BUILD_FORMAT, wasiProcV3BuildKey, type WasiProcV3Lowering, type WasiProgramBuilds } from './program-builds.js'
+import { answering, GuestCallError, guestFuelLimit, GuestMemory, guestJson, guestObject, guestString, guestText, leastFuel, listFuel, parseJson, readable, refusingCalls } from './guest-memory.js'
 import { AheadAttempt, QueriesAhead } from './queries-ahead.js'
 import { ContentAhead, PendingContentError, RunContent } from './content-names.js'
 import { RepeatedQueries, TooManyQueriesError } from './repeated-queries.js'
 import { assertCallsOffered, declaredCalls, startFits } from './wasm-call-types.js'
 import { segmentsFit } from './wasm-segments.js'
 import { MAX_DERIVE_READ_ENTRIES, type DeriveReadEntry, type DeriveReadSet } from './derive-bridge.js'
-import { completeWasiImports, deferredDynamicLinkImports, DynamicLinkError, DynamicLinker, importsFork, isDynamicMain, isProgramModule, parseSideModule, type SideModule } from './wasm-dynamic-linking.js'
+import { completeWasiImports, deferredDynamicLinkImports, DynamicLinkError, DynamicLinker, importsFork, isDynamicMain, isProgramModule, MAX_CACHED_LIBRARIES, parseSideModule, type SideModule } from './wasm-dynamic-linking.js'
 import { CHRONOLOG_DEVICE, CHRONOLOG_DEVICE_INVALID, chronologDeviceWrite, PendingProcQueryError, sqlTopicQuery, type ChronologDeviceAnswer, type ChronologDeviceRequest } from './wasi-chronolog-device.js'
 import { ChronologFs, type ControlFile, type TopicWrite } from './wasi-chronolog-fs.js'
 import { chronologFileContent, dispatchChronologDevice, flushChronologControlFd, normalizePosixPath, openChronologVirtualPath, SOURCE_TOPIC_RE, SQL_TOPIC_RE, writeWasiFilestat } from './wasi-vfs-router.js'
@@ -71,8 +73,7 @@ import {
 /**
  * `wasi-proc-v3`: Chronolog-native Wasm process & process-tree derivation profile.
  *
- * Bridges the barbell between monolithic emulated Linux VMs (`vm/<name>`) and eager-copy WASI
- * filters (`wasi-proc-v2`):
+ * Runs a command, or a resident process step by step:
  * - Demand-paged `/mnt` mounted directly over `chronolog/vfs` Prolly + 4 KiB MerklePageFile,
  *   tracking fine-grained path/directory read digests so unrelated VFS edits keep claims valid.
  * - Immutable read-only CAS `/pkg/<name>` mounts (zero bytes copied into checkpoints).
@@ -574,7 +575,7 @@ interface CompiledV3Module {
   readonly bytes: Uint8Array
   /** A dynamic main: it imports the host's `dlopen` (docs/WASI_DYNAMIC_LINKING.md). */
   readonly dynamic: boolean
-  /** It imports `wasi_ext.fork`. Like a dynamic main it always runs here: a fork copies the instance's own memory and globals. */
+  /** It imports `wasi_ext.fork`. Where it may fork it runs here like a dynamic main (`ownEngine`): a fork copies the instance's own memory and globals. */
   readonly forks: boolean
   /** The pages its data segments fill, once a fork of it asked (`copyForked`). */
   imagePages?: readonly number[]
@@ -604,8 +605,8 @@ const compiledSideCache = new Map<string, WebAssembly.Module>()
 const takenV3Cache = new Map<string, CompiledV3Module>()
 const takenSideCache = new Map<string, WebAssembly.Module>()
 
-function cacheSet<V>(cache: Map<string, V>, key: string, value: V): void {
-  if (cache.size >= MAX_COMPILED_CACHE && !cache.has(key)) cache.delete(cache.keys().next().value!)
+function cacheSet<V>(cache: Map<string, V>, key: string, value: V, limit = MAX_COMPILED_CACHE): void {
+  if (cache.size >= limit && !cache.has(key)) cache.delete(cache.keys().next().value!)
   cache.set(key, value)
 }
 
@@ -633,8 +634,8 @@ export function compileWasiSideModule(side: SideModule, maxMemoryBytes: number, 
   assertWasmCompilable(program)
   if (stored !== undefined && stored.bytes === undefined) builds!.made(stored.key, program)
   const module = compileWasmSync(program, 'wasi-proc-v3.side')
-  if (stored?.bytes !== undefined) cacheSet(takenSideCache, stored.root!, module)
-  else cacheSet(compiledSideCache, key, module)
+  if (stored?.bytes !== undefined) cacheSet(takenSideCache, stored.root!, module, MAX_CACHED_LIBRARIES)
+  else cacheSet(compiledSideCache, key, module, MAX_CACHED_LIBRARIES)
   return module
 }
 
@@ -801,7 +802,7 @@ class RunBuilds {
   async flush(): Promise<void> {
     for (const [key, bytes] of this.#made) {
       const { hash } = await putBlobDag(this.cas, bytes, this.partition)
-      await this.builds!.built(key, casRef(hash))
+      await this.builds!.built(key, casRef(hash), WASI_PROC_V3_BUILD_FORMAT)
     }
     this.#made.clear()
   }
@@ -1003,8 +1004,7 @@ function resolveExecutable(
 
 /**
  * The module hash, tool environment and limits `resolveExecutableWasm` resolves, reading the
- * package node and never the module's bytes (a blob's first chunk at most, to see it is Wasm): what
- * binding a proof to its programs needs (docs/LAZY_REPLICAS.md).
+ * package node and never the module's bytes (a blob's first chunk at most, to see it is Wasm).
  */
 export function resolveExecutableIdentity(
   cas: ContentAddressedStore,
@@ -1056,9 +1056,10 @@ function executableEntry(
   const binEntry = binName !== undefined && bin !== undefined && Object.hasOwn(bin, binName) ? bin[binName] : undefined
   const firstBin = pkg.tool?.bin !== undefined ? Object.values(pkg.tool.bin)[0] : undefined
   const entry = binEntry ?? pkg.wasm?.entry ?? firstBin ?? pkg.exports['.']
-  if (entry === undefined || pkg.files[entry] === undefined) throw new NotAProgramError('WASI_PROC_V3_PKG_ENTRY_MISSING')
+  const entryRef = entry === undefined ? undefined : getOwn(pkg.files, entry)
+  if (entryRef === undefined) throw new NotAProgramError('WASI_PROC_V3_PKG_ENTRY_MISSING')
   return {
-    wasmHash: parseCasRef(pkg.files[entry]), packaged: true,
+    wasmHash: parseCasRef(entryRef), packaged: true,
     ...(pkg.tool?.env !== undefined ? { toolEnv: pkg.tool.env } : {}),
     ...(pkg.tool?.limits !== undefined ? { limits: pkg.tool.limits } : {}),
   }
@@ -2066,11 +2067,10 @@ export interface ExecuteWasiProcV3Options {
    * beginning with it loaded, so the result is the one a run with it loaded up front gives.
    */
   readonly zkVerifier?: WasiProcessVerifierSource | (() => Promise<WasiProcessVerifierSource>)
-  /** Side module builds kept beyond one run, for a continuation's `dlopen` (`ProgramBuilds`). */
-  readonly builds?: ProgramBuilds
   /**
-   * One-shot builds kept beyond one run (`WasiProgramBuilds`): a program this device lowered and
-   * metered before is taken instead of doing it again. Without it, builds last only in memory.
+   * Builds kept beyond one run (`WasiProgramBuilds`): a program this device lowered and metered
+   * before, or a side module it made resumable for a process, is taken instead of building it
+   * again. Without it, builds last only in memory.
    */
   readonly programBuilds?: WasiProgramBuilds
   /**
@@ -2264,6 +2264,13 @@ interface ForkImage {
   readonly lastOut: Uint8Array
   readonly mappings: ReturnType<WasiExt<OpenFd>['copyMappings']>
 }
+
+/**
+ * Whether a module runs on this host's own engine whichever is given: the loader needs a dynamic
+ * main's own table and memory, and a fork its instance. Without `posix-processes-v1` no program forks.
+ */
+const ownEngine = (descriptor: WasiProcV3Descriptor, mod: CompiledV3Module): boolean =>
+  mod.dynamic || mod.forks && descriptor.processes === WASI_PROC_V3_PROCESSES_V1
 
 /** The Asyncify functions a program that forks exports. */
 interface ForkExports {
@@ -2615,7 +2622,7 @@ function runSingleWasmInstance(
         const result = runSingleWasmInstance(shared, child, {
           args, env: { ...child.defaults, ...(options.env ?? invocation.env) }, cwd: options.cwd ?? invocation.cwd,
           stdin: new Uint8Array(0), inherited, output: held?.output ?? output,
-        }, depth + 1, childBudget(shared, budget, child.maxFuel))
+        }, depth + 1, childBudget(shared, budget, leastFuel(child.maxFuel, options.maxFuel)))
         held?.pass()
         return result
       } catch (error) {
@@ -3105,10 +3112,9 @@ function runSingleWasmInstance(
       return n
     },
     // zk_verify(receipt, receiptLen, journal, journalLen, image) -> 1 valid, 0 invalid, -2 bad
-    // arguments, -3 over the fixed verifier budget, -4 a process proof (none is taken at present).
-    // `image` is 0 (the image pinned for the journal's format) or 32 bytes naming a jet image the
-    // caller has already decided to trust. The pinned verifier runs natively for a fixed charge:
-    // the verdict depends on the bytes alone.
+    // arguments, -3 over the fixed verifier budget. `image` is 0 (the pinned reference image) or
+    // 32 bytes naming a jet image the caller has already decided to trust. The pinned verifier
+    // runs natively for a fixed charge: the verdict depends on the bytes alone.
     zk_verify: (receiptPtr: number, receiptLen: number, journalPtr: number, journalLen: number, imagePtr: number) => {
       const rl = receiptLen >>> 0, jl = journalLen >>> 0, size = u8().byteLength
       if (rl === 0 || rl > 1024 * 1024 || jl > 32768 || (receiptPtr >>> 0) + rl > size || (journalPtr >>> 0) + jl > size ||
@@ -3117,7 +3123,6 @@ function runSingleWasmInstance(
       syncFuelFromWasm()
       chargeUnits(ZK_VERIFY_FUEL)
       syncFuelToWasm()
-      if (isWasiProcessJournal(readMem(journalPtr, jl))) return -4
       if (shared.zkVerifier === undefined) {
         if (shared.zkLoadable) throw new ZkVerifierPendingError()
         throw new HostFaultError('chronolog_proc.zk_verify: the pinned process-proof verifier is not loaded')
@@ -3263,7 +3268,7 @@ function runSingleWasmInstance(
       if (!mayStart()) {
         return writeOut(utf8(JSON.stringify({ ok: false, code: 'proc:spawn_limit' })), outPtr, outCap)
       }
-      const req = guestObject(readStr(reqPtr, reqLen))
+      const text = readStr(reqPtr, reqLen), req = guestObject(text), maxFuel = guestFuelLimit(req, text)
       chargeHost(reqLen >>> 0)
       const targetRef = typeof req.package === 'string'
         ? Object.hasOwn(shared.packages, req.package) ? shared.packages[req.package] : undefined
@@ -3293,7 +3298,7 @@ function runSingleWasmInstance(
           env: { ...childExec.defaults, ...baseEnv },
           cwd: typeof req.cwd === 'string' ? guestString(req.cwd) : invocation.cwd,
           stdin: childStdin,
-        }, depth + 1, childBudget(shared, budget, childExec.maxFuel))
+        }, depth + 1, childBudget(shared, budget, leastFuel(childExec.maxFuel, maxFuel)))
       } finally { syncFuelToWasm() }
       // A child stopped by a signal exits as a shell reports it: 128 plus the signal.
       const payload = utf8(JSON.stringify({
@@ -3390,7 +3395,7 @@ function runSingleWasmInstance(
   // and memory, which an engine's instance does not expose, and the run is the same either way.
   const child = posixProcesses && depth > 0
   const linked = mod.dynamic ? completeWasiImports(v3Module(mod, shared.compiling), imports) : imports
-  const inst = shared.instantiate === undefined || mod.dynamic || mod.forks
+  const inst = shared.instantiate === undefined || ownEngine(shared.descriptor, mod)
     ? instantiateChecked(v3Module(mod, shared.compiling), linked)
     : shared.instantiate(mod.bytes.slice(), linked, mod.engineHash ??= bytesToHex(sha256Sync(mod.bytes)))
   const exports = inst.exports as Record<string, unknown>
@@ -3516,6 +3521,42 @@ export async function executeWasiProcV3(options: ExecuteWasiProcV3Options): Prom
   return result
 }
 
+/**
+ * A run's standard input: the blob that `stdinRef` names, or the bytes in `stdinBase64`, or the text in `stdin`. Null if it is
+ * none of these (no reference, no base64, text without UTF-8, content that contradicts itself) or more than a stream holds
+ * (`WASI_PROC_V3_MAX_STDIO_BYTES`).
+ */
+export async function wasiProcV3Stdin(cas: ContentAddressedStore, inputs: Readonly<Record<string, unknown>>, partition: CasPartition | 'any'): Promise<Uint8Array | null> {
+  if (inputs.stdinRef === undefined) {
+    try {
+      if (typeof inputs.stdinBase64 === 'string') return base64ToBytes(inputs.stdinBase64)
+      return typeof inputs.stdin === 'string' ? utf8(inputs.stdin) : new Uint8Array(0)
+    } catch (error) {
+      if (error instanceof CanonicalError) return null
+      throw error
+    }
+  }
+  if (typeof inputs.stdinRef !== 'string' || !CAS_REF_RE.test(inputs.stdinRef)) return null
+  const root = parseCasRef(inputs.stdinRef)
+  try {
+    const size = await statBlobDag(cas, root, partition)
+    if (size === null) throw new MissingDependencyError(root, 'cas')
+    return size.bytes > MAX_STDIO_BYTES ? null : await readBlobDag(cas, root, partition, { maxBytes: MAX_STDIO_BYTES, canonical: true })
+  } catch (error) {
+    if (error instanceof CasMissingNodeError) throw new MissingDependencyError(error.hash, 'cas', root)
+    if (error instanceof CasContentInvalidError) return null
+    throw error
+  }
+}
+
+/** The bytes a run wrote to its standard output, from what is recorded of it: the text itself, or the blob that `stdoutRef` names. */
+export async function wasiProcV3Stdout(cas: ContentAddressedStore, output: JsonValue, partition: CasPartition | 'any'): Promise<Uint8Array> {
+  if (!isRecord(output) || typeof output.stdout !== 'string') throw new Error('WASI_PROC_V3_NO_OUTPUT')
+  const bytes = typeof output.stdoutRef === 'string' ? await wasiProcV3Stdin(cas, { stdinRef: output.stdoutRef }, partition) : utf8(output.stdout)
+  if (bytes === null) throw new Error('WASI_PROC_V3_NO_OUTPUT')
+  return bytes
+}
+
 /** What a run wrote so far, and the store it began with (`PureMemo.holders`). */
 interface RunWrites { readonly hashes: ReadonlySet<string>; readonly store: object }
 
@@ -3599,7 +3640,8 @@ async function runWasiProcV3(options: ExecuteWasiProcV3Options, builds: RunBuild
       ...(options.memory !== undefined ? { memory: options.memory } : {}),
       ...(options.fetchNodes !== undefined ? { fetchNodes: options.fetchNodes } : {}),
       partition,
-      ...(options.builds !== undefined ? { builds: options.builds } : {}),
+      ...(options.programBuilds !== undefined ? { builds: options.programBuilds } : {}),
+      ...(builds !== undefined ? { pinnedBuilds: builds.pinned } : {}),
     })
     if (memoKey !== undefined && qRes.reads.pure && partition === 'public') await storePureWasiProcV3Memo(memoKey, qRes, cas, partition, writes)
     return qRes
@@ -3609,18 +3651,16 @@ async function runWasiProcV3(options: ExecuteWasiProcV3Options, builds: RunBuild
     ? Object.fromEntries(Object.entries(inputs.env).map(([k, v]) => [k, typeof v === 'string' ? v : JSON.stringify(v)]))
     : {}
   const cwd = typeof inputs.cwd === 'string' && inputs.cwd.startsWith('/') ? inputs.cwd : '/mnt'
-  const inputStdin = (): Uint8Array => typeof inputs.stdinBase64 === 'string'
-    ? base64ToBytes(inputs.stdinBase64)
-    : typeof inputs.stdin === 'string' ? utf8(inputs.stdin) : new Uint8Array(0)
-  let stdin: Uint8Array
+  const unusable: WasiProcV3RunResult = { output: { rejected: 'wasi:invalid_input' }, reads: { entries: {}, dirs: {}, log: [], pure: true } }
   try {
     for (const text of [...args, ...Object.entries(env).flat(), cwd]) utf8(text)
-    stdin = inputStdin()
   } catch (error) {
-    // Text that has no UTF-8, or no base64: whoever asked for the run passed it
+    // Text that has no UTF-8: whoever asked for the run passed it
     if (!(error instanceof CanonicalError)) throw error
-    return { output: { rejected: 'wasi:invalid_input' }, reads: { entries: {}, dirs: {}, log: [], pure: true } }
+    return unusable
   }
+  const stdin = await wasiProcV3Stdin(cas, inputs, readPart)
+  if (stdin === null) return unusable
   const timeMs = typeof inputs.timeMs === 'number' && Number.isSafeInteger(inputs.timeMs) ? inputs.timeMs : 0
   const intentId = typeof inputs.intentId === 'string' ? inputs.intentId : '0'.repeat(64)
   const writesAllowed = new Set<string>(Array.isArray(inputs.writes) ? inputs.writes.filter((w): w is string => typeof w === 'string') : [])
@@ -3819,7 +3859,7 @@ async function runWasiProcV3(options: ExecuteWasiProcV3Options, builds: RunBuild
         try {
           const exec = resolveProgram(descriptor.program, args[0])
           // The root program compiles before the run starts, not by stopping it
-          if (instantiate === undefined || exec.mod.dynamic || exec.mod.forks) await compileV3Async(exec.mod)
+          if (instantiate === undefined || ownEngine(descriptor, exec.mod)) await compileV3Async(exec.mod)
           let res: ReturnType<typeof runSingleWasmInstance>
           try {
             res = runSingleWasmInstance(shared, exec, { args, env: { ...exec.defaults, ...env }, cwd, stdin }, 0, childBudget(shared, RUN_BUDGET, exec.maxFuel))
@@ -3883,6 +3923,7 @@ async function runWasiProcV3(options: ExecuteWasiProcV3Options, builds: RunBuild
           if (err instanceof MissingDependencyError) {
             lost = { hash: err.hash, times: err.hash === lost.hash ? lost.times + 1 : 1 }
             if (lost.times > MAX_LOSSES || !await loadWasiFault(cas, err, readPart, hydrated)) throw err
+            perfCount('wasi-proc-v3.fault-restart')
             await faults.after(err)
             continue
           }

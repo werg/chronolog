@@ -1,22 +1,20 @@
 # Deterministic WASI processes
 
-`createWasiProcessRunner()` runs a bounded Wasm command as a standard `chronolog-drv/v2` derivation. It returns content-addressed artifacts that another peer can independently reproduce through `evaluateDerivation()` or `verifyDerivationOutput()`. A reducer can run the same command through `chronolog:derive`, using the log's existing execution claims and committing its result as part of the invoking fact. The runner itself does not create an operating-system process or dispatch effects.
+A program built for WASI Preview 1 runs in Chronolog so that every device comes to the same output, byte for byte. A reducer runs one through `chronolog:derive` and records its result in the same write; outside a log the same run is a `chronolog-drv/v2` derivation that anybody can repeat ([outside a log](#a-run-outside-a-log)). A run creates no operating-system process and causes no effects.
 
 ## Commands inside reducers
 
-`putWasiProcessDescriptor()` stores a `chronolog-wasi-process-descriptor/v1` grant:
-one exact program and its fixed limits. Bind its reference in the topic's
-`config.derive.descriptors`, just as for a machine descriptor. There is one
-`DerivationTable`, claim policy and verification boundary for both profiles.
+`putWasiProcV3Descriptor()` stores a grant: one exact program and its fixed limits. Bind its
+reference in the topic's `config.derive.descriptors`, just as for a machine descriptor.
 
 ```ts
 import { casRef, putBlobDag } from '@chronolog/records'
-import { putWasiProcessDescriptor } from '@chronolog/materializer'
+import { putWasiProcV3Descriptor, WASI_PROC_V3_DESCRIPTOR_FORMAT, WASI_PROC_V3_PROFILE } from '@chronolog/materializer'
 
 const code = await putBlobDag(cas, wasmBytes, 'public')
-const descriptor = await putWasiProcessDescriptor(cas, {
-  format: 'chronolog-wasi-process-descriptor/v1',
-  profile: 'wasi-proc-v2',
+const descriptor = await putWasiProcV3Descriptor(cas, {
+  format: WASI_PROC_V3_DESCRIPTOR_FORMAT,
+  profile: WASI_PROC_V3_PROFILE,
   program: casRef(code.hash),
   maxMemoryBytes: 64 * 1024 * 1024,
   maxFuel: 10_000_000,
@@ -24,67 +22,62 @@ const descriptor = await putWasiProcessDescriptor(cas, {
 // Binding config: { derive: { descriptors: [descriptor] } }
 ```
 
-The reducer captures its invocation and uses the returned result directly:
+The reducer passes the invocation and uses the output directly:
 
 ```js
 import { derive } from 'chronolog:derive'
-import { put } from 'chronolog:cas'
 
 export default {
   reduce(state, tx, ctx) {
-    const stdin = 'cas:sha256-' + put(tx.payload.text)
     const result = derive({
       fn: ctx.config.derive.descriptors[0],
-      inputs: {
-        inputs: { stdin },
-        params: {
-          args: ['tool'], env: {}, intentId: tx.opId,
-          authorTimestampMs: tx.authorTimestampMs, pageRoots: [],
-        },
-      },
+      inputs: { args: ['tool'], env: {}, stdin: tx.payload.text, intentId: tx.opId, timeMs: tx.authorTimestampMs },
       context: null,
     })
     if (result.rejected) return { ok: false, code: result.rejected }
-    return { ok: true, state: { result } }
+    return { ok: true, state: { text: result.stdout } }
   },
   query(state) { return state }
 }
 ```
 
-`inputs` contains exactly `inputs` (a named CAS-reference map) and `params`
-(the complete parameters specified below). A program, fuel ceiling, memory
-limit, native jet or metering override cannot be supplied by the invocation.
-The descriptor's program reference is an exact graph link, so keeping the
-descriptor keeps its code. Inputs created with `chronolog:cas.put` remain
-available when the sandbox suspends to resolve the derivation and retries.
+An invocation cannot choose another program, raise the descriptor's limits, or name a native jet.
+The descriptor links its program, so whoever keeps the descriptor keeps the code.
 
-The answer has the result-node fields below, plus `resultRef` and
-`derivationRef`: the ordinary process result and its independently executable
-`chronolog-drv/v2` computation. Streams and files remain standard CAS artifacts;
-the bridge does not add another file encoding. Reading the answer grants the
-reducer access to its referenced output graph under the existing content rule.
+| Input | Meaning |
+| --- | --- |
+| `args` | The complete argv, including argv[0]. |
+| `env` | The complete environment. Nothing is inherited, except what a package sets for its program. `PWD` is always the start directory. |
+| `cwd` | The absolute directory the program starts in, `/mnt` if left out. |
+| `stdin`, `stdinBase64` or `stdinRef` | Standard input: text, bytes, or a blob in the content store (`cas:sha256-…`, for example `chronolog:cas.put`'s or an earlier run's `stdoutRef`), at most 4 MiB. `stdinRef` goes before `stdinBase64`, and that before `stdin`. |
+| `timeMs` | What the clock shows, 0 if left out. |
+| `intentId` | What `random_get` is seeded with. |
+| `maxFuel` | A lower fuel limit than the descriptor's. |
+| `packages`, `writes` | More packages under `/pkg`, and the topics the run may write to. |
 
-Reducer requests require canonical UTF-8 text in the arguments, environment,
-intent ID, input names and page slots. An isolated UTF-16 surrogate produces
-`wasi:invalid_input` before the invocation is stored. The complete reducer
-answer, including both references and every committed page handle, must fit
-the bridge's 65,536-byte canonical JSON limit. An oversized answer produces
-`wasi:output_limit` before any guest artifacts are published. Standalone
-derivations return a result reference and retain their existing CAS bounds.
+`context` is the drive the run sees at `/mnt` and its accounts (`ctx.views`), or `null`.
 
-This profile conservatively records the complete supplied `context` as its
-read set. A claim is reusable only when that context is canonically equal; use
-`null` when the entire input cut already appears in `inputs`. The actual
-execution runtime, `wasi-proc-v2`, is recorded on the execution claim. A claim
-tagged for another runtime is ineligible, and so is a claim that names no
-runtime (as Chronolog wrote before b8781dde).
+The output is `{ exitCode, stdout, stderr, commands, writes, usage }`: `commands` are the changes to
+the drive, `writes` those to other topics, and nothing of either has happened until the reducer
+applies them. A long stream, or one that is no text, is in `stdoutRef` or `stderrRef` instead (see
+[drive files](#drive-files-in-wasi-proc-v3)). A nonzero exit is an ordinary output. A run that came
+to no end is `{ rejected }`, recorded like any output, and nothing it wrote is kept:
 
-The recorded context wrapper has its own bounded allowance, so every context
-accepted by the request boundary can also be stored and claimed. Oversized or
-overly deep claimed read sets are ineligible evidence; an executing replica
-falls back to the canonical runner. `DerivationTable.verifyRequest(request)`
-independently verifies one granted request without executing unrelated cached
-claims, which lets a finite continuation consumer bound its verification work.
+| `rejected` | What happened |
+| --- | --- |
+| `wasi:invalid_input` | Text without UTF-8 in the arguments, environment or directory; or a standard input that is too long, no reference, or content that contradicts itself. |
+| `wasi:module_rejected`, `wasi:module_too_complex:…` | No program that may run here ([limits](#fuel-and-memory)). |
+| `wasi:fuel_exhausted`, `wasi:stack_exhausted`, `wasi:trapped` | The program used its fuel, or its stack, or crashed. |
+| `wasi:output_too_large`, `wasi:too_many_queries` | It wrote or asked for more than an output or a run holds. |
+
+Missing content, a store that fails, and a host that has no memory left are no outcome. They
+interrupt the fold, which goes on when they are gone.
+
+A run records what it read of its context. Its claim holds wherever that is the same, and a run that
+read nothing of it holds everywhere. The execution claim names the runtime, `wasi-proc-v3`; a claim
+for another is not used, and one whose recorded reads are too large or too deep is not either: an
+executing replica then runs the program. `DerivationTable.verifyRequest(request)` checks one request
+without running anything for the others.
 
 Attested authoring decodes the canonical fact before preflight and keeps that
 preflight and the final local fold under one domain lock. Different domains can
@@ -101,43 +94,16 @@ available. Concurrent simulations cannot contribute claims to the write.
 An attesting replica retains independently executed answers for ordinary
 publication if preflight fails. A matching same-fact claim suppresses duplicates.
 
-The reducer bridge checks the complete return value, including page handles and
-both result references, against its 65,536-byte canonical JSON limit before it
-publishes guest artifacts. It rejects unpaired UTF-16 surrogates in invocation
-text as `wasi:invalid_input`. A single valid CAS node can travel alone even if
+A single valid CAS node can travel alone even if
 it exceeds the 2 MiB multi-node batch target. The default HTTP body limit for
 `putContent` is 6 MiB to allow for base64 and the signed envelope. An explicit
 deployment limit still applies.
-
-Execution uses the canonical runner with its bounded compilation cache and a
-fresh instance per call. Stable guest failures return `{ rejected }`, including
-`wasi:fuel_exhausted`, `wasi:stack_exhausted`, `wasi:trap`,
-`wasi:module_rejected`, `wasi:invalid_input`, `wasi:input_limit`,
-`wasi:output_limit` and `wasi:host_limit`. They produce no process result and
-publish no guest page writes. Missing input content, failed storage, unavailable
-execution support and a host's refusal to grow memory below its bound interrupt
-the fold; they never become successful output or deterministic guest refusal.
-Malformed canonical blob, file-tree and page-graph inputs return `wasi:invalid_input`.
-Invalid source Wasm, unsupported imports and mismatched parameter or result
-types return `wasi:module_rejected`. Each occurrence of a function import is
-checked against the profile, including unused imports. A host supplying only
-a precompiled module must validate its source with `compileWasiProcessModule`
-at build time and bind the module to that source's hash.
-
-A guest trap while initializing an active segment returns `wasi:trap`, as does
-an out-of-bounds guest buffer. Both `fd_read` and `fd_pread` snapshot the
-vector table before copying data, so a read that overwrites a later descriptor
-still uses its original destination and length. Engine failures while compiling
-or linking validated code and host allocation failures leave the request
-available for retry.
 
 The existing execute, trust and claims-only policies apply unchanged. Before a
 final read (`queryFinal`, so an effect) leaves a trusting replica, it runs the
 claimed answers itself by default; a checkpoint takes them as claimed unless
 `modules.derive.verify` says otherwise ([lazy replicas](#lazy-replicas)).
-Private-domain derivations are refused until their outputs can be
-sealed. This integration is a bounded WASI command as a native reducer operation;
-it does not admit the experimental native Linux continuation profile.
+Private-domain derivations are refused until their outputs can be sealed.
 
 ## Lazy replicas
 
@@ -170,101 +136,54 @@ hydrating pages as a run touches them needs a compiled residency check; [lazy pr
 memory](LAZY_MEMORY.md) compares the ways to do it and recommends one. The fetch itself is shared
 and bounded as above.
 
-## Descriptor and execution
+## A run outside a log
+
+A builder, a test or a peer that checks somebody's claim runs the same program without a log.
+`putWasiProcV3Derivation()` stores what a reducer would pass to `derive` as a derivation node:
 
 ```ts
-import { utf8 } from '@chronolog/canonical'
-import { casRef, putBlobDag, putDerivationNode, putTreeDag } from '@chronolog/records'
-import {
-  createWasiProcessRunner,
-  evaluateDerivation,
-  readWasiProcessResultNode,
-  verifyDerivationOutput,
-} from '@chronolog/materializer'
+import { casRef, putBlobDag } from '@chronolog/records'
+import { evaluateDerivation, putWasiProcV3Derivation, verifyDerivationOutput, wasiProcV3Stdout } from '@chronolog/materializer'
 
-// cas and wasmBytes belong to the caller's captured input/publication scope.
-const code = await putBlobDag(cas, wasmBytes, 'public')
-const files = await putTreeDag(cas, { 'work/input.txt': 'hello' }, 'public')
-const stdin = await putBlobDag(cas, utf8('input stream'), 'public')
-const derivation = await putDerivationNode(cas, {
-  format: 'chronolog-drv/v2',
-  profile: 'wasi-proc-v2',
-  fn: casRef(code.hash),
-  inputs: [
-    { name: 'files', ref: files.ref },
-    { name: 'stdin', ref: casRef(stdin.hash) },
-  ],
-  params: {
-    args: ['tool', 'work/input.txt'],
-    env: { LANG: 'C' },
-    intentId: 'logical-request-42',
-    authorTimestampMs: 1_700_000_000_000,
-    pageRoots: [],
-  },
-  limits: { maxMemoryBytes: 64 * 1024 * 1024, maxFuel: 10_000_000 },
-  verifiable: true,
-}, 'public')
-
-// Reuse this runner instance to reuse its bounded compiled-module cache.
-const runners = { 'wasi-proc-v2': { '*': createWasiProcessRunner() } }
-const evaluation = await evaluateDerivation({
-  cas, drvRefOrHash: derivation.ref, runners,
+// cas and descriptor as above
+const stdin = await putBlobDag(cas, inputBytes, 'public')
+const run = await putWasiProcV3Derivation(cas, {
+  fn: descriptor,
+  inputs: { args: ['tool'], env: { LANG: 'C' }, stdinRef: casRef(stdin.hash), intentId: 'logical-request-42', timeMs: 1_700_000_000_000 },
 })
-const result = await readWasiProcessResultNode(cas, evaluation.outputRef)
+const { outputRef, outputHash } = await evaluateDerivation({ cas, drvRefOrHash: run.ref })
+const output = JSON.parse(new TextDecoder().decode((await cas.get(outputHash))!.bytes))
+const bytes = await wasiProcV3Stdout(cas, output, 'public')   // from stdout, or from the blob stdoutRef names
 
-// A peer checks a claimed output through independent canonical execution.
-const check = await verifyDerivationOutput({
-  cas, drvRefOrHash: derivation.ref,
-  expectedOutputRef: evaluation.outputRef, runners,
-})
-if (!check.valid) throw new Error('process result mismatch')
+// A peer checks a claimed output by running it itself
+const check = await verifyDerivationOutput({ cas, drvRefOrHash: run.ref, expectedOutputRef: outputRef })
+if (!check.valid) throw new Error('another output')
 ```
 
-The direct evaluator needs no QuickJS sandbox for this profile. Supply the profile-scoped `runners` registry to the evaluator. A profile’s registrations never execute another profile’s descriptor.
+`outputRef` is the one the log records for the same request. The node links the descriptor and all
+content its inputs name, so `cas.collectSubgraph([run.hash])` is what a peer needs. Such a run always
+uses the canonical engine, needs no sandbox, and takes no `runners` entry: nothing a host registers
+stands in for it.
 
-## Complete inputs
+A refused run has no output to evaluate to. `evaluateDerivation` throws `DerivationRefusedError`,
+which carries the reason (`rejected`) and the reference of the recorded refusal (`refusalRef`).
+Missing content is a `MissingDependencyError`, as in a log. A program whose descriptor may ask the
+log (`queriesLog`) is refused with `DERIVATION_NEEDS_LOG`.
 
-`fn` is a raw Wasm leaf or a `putBlobDag()` Wasm blob reference. This adapter does not infer a package entry or read host paths. The module must satisfy the existing deterministic Wasm restrictions and export `memory` and `_start`.
+Input files are a drive in `context`, or packages under `/pkg`. A builder that takes a file tree and
+gives one back uses the profile `wasi-cas-v1` (`createWasiCasRunner()`, see
+[builder packages](PACKAGES_AND_DERIVATIONS.md)).
 
-The five `params` fields are mandatory. Unknown keys are rejected, including attempted metering, jet, precompiled-module or watchdog overrides.
+## Fuel and memory
 
-| Parameter | Meaning |
-| --- | --- |
-| `args` | The complete argv string array, including argv[0] when wanted. No implicit program name. |
-| `env` | The complete string-valued environment. Entries reach WASI in code-point key order; there is no inherited environment. Empty keys, `=` in keys and NUL bytes in keys/values are rejected. |
-| `intentId` | Nonempty string that seeds deterministic `random_get`. It identifies the semantic invocation, not its signature or worker attempt. |
-| `authorTimestampMs` | Nonnegative safe integer exposed by `clock_time_get`, converted to nanoseconds. It never advances with host elapsed time. |
-| `pageRoots` | Array of input names or `null`, defining `chronolog_pages.open(slot, pageSize)` roots. Empty arrays are valid. An entry cannot name `files` or `stdin`. |
+The profile `wasi-proc-v3` fixes the instrumentation, NaN handling, what an instruction and a host
+call cost, the stack limit, clock and random numbers, and the form of the output. A run's `usage` is
+part of its output, so it is the same on every device. A change to what a program sees or what it
+costs needs a new profile.
 
-Argv and intent strings cannot contain NUL. Parameters are copied before asynchronous input loading; execution never reads a later mutable caller parameter object.
-
-An environment map containing only the literal name `$f` is stored as key/value
-pairs by the descriptor adapter, avoiding the generic derivation codec's numeric
-marker. Independent replay accepts those pairs and checks their string keys,
-values and uniqueness. Ordinary environment maps retain their existing parameter
-encoding; changing the execution profile still changes invocation identity.
-Direct derivation authors may also supply `env` as an array
-of key/value pairs when a literal name could collide with that numeric marker.
-
-Named inputs are the optional `files` tree, optional `stdin` blob, and inputs named in `pageRoots`. Every input must be consumed by one of these roles. Omitting `files` means an empty file map; omitting `stdin` means an empty byte stream. A tree is a canonical `chronolog-tree/v1` with normalized relative paths and exact graph links. Both initial files and guest-created files named `__proto__`, `constructor` or `toString` remain ordinary own entries through CAS encoding and decoding.
-
-Page roots are ordinary input links, so the derivation commits them and CAS collection sees their ancestry. `readMerklePageGraph()` validates the exact manifest, interior and leaf links before the runner stages them in a private execution overlay. A different named root cannot supply omitted dependencies through a warm cache. Synchronous page reads therefore behave identically with a warm or cold caller cache. A missing input is an unavailable computation; it is never replaced with an empty file or an empty page root. Private inputs and outputs use the requested CAS partition and its access scope. Public derivations still obey the existing salted-input rules.
-
-## Profile version, fuel and memory
-
-`wasi-proc-v2` is the versioned canonical contract. It fixes the bytecode instrumentation, NaN handling, instruction accounting, host fuel weights, stack cap, clock/RNG rules, input-image accounting and result format of this implementation. A change that affects accepted computations, observable output or usage requires a new profile version. Applications may additionally pin the exact Chronolog source version they deploy.
-
-### Execution bounds
-
-The adapter always uses sovereign bytecode metering and the canonical executor. It admits no caller-supplied native jet or precompiled module. Internally it keeps at most eight compiled modules and at most 16 MiB of source bytes represented by those entries. Entries are keyed by raw program hash and memory limit under this fixed profile; failed compilations are removed. A fresh WebAssembly instance executes every call. This cache saves validation/compilation work and cannot reuse a process result or skip replay.
-
-`limits.maxMemoryBytes` must be at least one 64 KiB Wasm page. It independently limits guest linear memory and the hydrated input image. The latter counts program bytes, stdin and file content, file-tree metadata and paths, intent bytes, argv/environment bytes and pointer/terminator overhead, and each distinct page root's validated graph including links and per-node overhead. A strict bounded blob reader validates branch sizes, topology and explicit links before allocating output. Oversized input images fail with `WASI_PROCESS_INPUT_LIMIT`.
-
-The profile also derives a cumulative host-work ceiling (`runWasiProcess.maxHostBytes`) and a prepared-output-image ceiling from the same memory limit. Host work counts initial buffers, data copies, file resizing, paths/descriptors/page metadata, stream chunks and eight bytes per iovec scanned; it is checked before work or allocation. Empty writes do not allocate stream chunks, and streams are assembled without variadic argument limits. Exhaustion throws `WASI_HOST_LIMIT_EXCEEDED`. Complete output streams/files/page graphs, names and serialization reserves are checked before artifact preparation (`WASI_PROCESS_OUTPUT_LIMIT`). These conservative deterministic ceilings bound work and images, not total engine RSS: code compilation, temporary copies and the host's runtime have their own memory overhead. Repeated I/O can consume the cumulative ceiling even when little data remains live. Raising a descriptor's memory limit changes its derivation identity.
-
-The final files tree and process-result metadata each fit the normal 4 MiB CAS payload bound, independently of the aggregate image allowance. The runner also counts the full canonical CAS envelope, including every distinct blob link, against the cold-read limit of 4 MiB plus 64 KiB. It checks the payload before serializing and the complete envelope before publishing any artifacts. Thousands of long names or distinct contents therefore produce a stable `wasi:output_limit` refusal instead of publishing a result that a cold reader cannot open. A backend with a smaller local storage limit can still fail as a host interruption; its exceptions are never relabeled as guest outcomes.
-
-`limits.maxFuel` is a positive safe integer. Wasm instruction usage and weighted host usage each obey the existing `wasi-proc-v2` fuel limits. The result records the complete deterministic `UsageVector`. Host storage or compilation failures leave evaluation unavailable; they do not establish a different valid process output.
+`maxMemoryBytes` is at least one 64 KiB Wasm page. `maxFuel` is a positive safe integer; computing and
+host calls are paid from it alike. A run that is out of fuel is refused as a whole. Work that should
+go on later belongs in a [resident process](#sending-input-to-an-observed-process).
 
 ### The compile budget
 
@@ -289,7 +208,7 @@ compiled-module caches still hold what passed). A program over the budget is ref
 index order, and its counts. The refusal is a pure function of the bytes, so Node, every browser
 and a native jet (which compiles the module that admission produced) refuse alike, and every
 replica records the same outcome. A replica that adopts an attested outcome compiles nothing.
-One-shot runs, proc-tree processes, side modules, `wasi-proc-v2` runs and Wasm reducers
+One-shot runs, proc-tree processes, side modules and Wasm reducers
 (`vm:module_rejected`, detail `compile_cost`) are all checked.
 
 ### What every engine refuses
@@ -332,25 +251,6 @@ in a one-shot run and in a resident process, pays for the bytes as if it had rea
 order, so a part that is missing before the contradiction is met is waited for. A process is not
 resumed from such a checkpoint (`wasi:invalid_checkpoint`).
 
-## Results, failures and retention
-
-`readWasiProcessResultNode(cas, refOrHash, partition)` checks the canonical metadata and its exact CAS graph links. It does not verify computation. The node has these fields:
-
-| Field | Content |
-| --- | --- |
-| `format` | `chronolog-wasi-process-result/v1` |
-| `exitCode` | WASI exit code, including nonzero exits. |
-| `stdoutRef`, `stderrRef` | Standard blob references. |
-| `filesRef` | A complete final file tree, including unchanged initial files. |
-| `committedPageRoots` | Handle-string to committed Merkle page-file reference. |
-| `usage` | Deterministic instruction and host-resource counters. |
-
-Use the standard bounded `readBlobDag(..., { canonical: true, maxBytes })` reader for untrusted claimed stdout/stderr or files, and `decodeTreeNode()` to inspect the file tree. File contents, streams and page roots are real graph edges; retaining the result retains the artifacts. The caller must keep an appropriate publication/retention owner until adopting or discarding them. A raw CAS put alone does not establish durable application ownership.
-
-A nonzero `proc_exit` produces a normal result with captured files and streams. Whether to adopt those outputs is application policy. A trap, stack exhaustion or fuel exhaustion produces no result node and publishes none of the guest's staged page writes to the caller CAS. The runner executes against a private overlay and copies only a completed result graph outward. If storage fails while publishing artifacts, a partial unrooted graph may remain; no application state or release authority is created.
-
-Fuel exhaustion is an atomic failed computation. It does not expose a recoverable Wasm stack, a successful partial result or a continuation. A resumable quantum requires a separately specified execution profile with serializable continuations, deterministic safe points and an explicit distinction between yield budget and hard failure limits. A checkpoint that an application writes explicitly can already be an input of another bounded process; it carries no proof of its own ancestry without verification of the producing computation.
-
 ## Views, authoritative state and effects
 
 Use a captured `readView()` to select coherent input files and state, then derive a bounded process result. A local projection or `createLiveView()` may present that result at the captured revision. This requires no fact for every internal work unit. Live views can contain provisional state and may publish a completed derive while a newer input cut already exists; their values are not settlement certificates. A supervisor is responsible for liveness, retries and scheduling when no subscriber is watching.
@@ -359,7 +259,7 @@ When a decision selects an input cut, changes authoritative state or releases an
 
 The authority of a command's starting state is a separate application policy. Page-log readers (`LogSession` / `LogApplicationSession`) start from acceptable owner/admin-trusted checkpoints by default and process the needed tail; they do not replay all earlier jobs or facts merely to restore that accepted seed. Full genesis replay is opt-in through `checkpoints: { trust: 'none' }` (including Paranoid pages), or a fallback when no acceptable checkpoint exists. A subsequent process derivation binds that seed as an explicit input and can prove its output relative to it; this does not assert independent proof of the seed's history. See [the page-log checkpoint contract](CRDT_CONTRACT.md#page-log-checkpoints-readers-start-from-them).
 
-This profile supplies the current WASI Preview 1 file/process subset and `chronolog_pages`. It does not supply Linux syscalls, fork, shared-memory threads or arbitrary stack snapshots; processes, pipes, local sockets, terminal modes and signals come from `wasi_ext` below. Empty directories are not persisted as independent objects: directory creation/removal calls currently return success without recording directory objects. A batch `poll_oneoff` answers ready descriptors and lets a lone timeout elapse at once, since nothing else can happen while the process waits; waiting on descriptors that no one can make ready returns `DEADLK` (16). Applications need a compatible WASI port or remain on their existing execution path.
+A program gets the files and process calls of WASI Preview 1 and the [local POSIX imports](#local-posix-imports-in-wasi-proc-v3). There are no Linux system calls and no threads. A batch `poll_oneoff` answers ready descriptors and lets a lone timeout elapse at once, since nothing else can happen while the process waits; waiting on descriptors that no one can make ready returns `DEADLK` (16).
 
 ## Reusing a local process preview
 
@@ -412,7 +312,7 @@ own continuation and receipt checks.
 The v3 process host and its WASI continuations provide `wasi_ext` by default. Each call returns an `i32` WASI errno (zero on success). Arguments are `i32` except the `i64` file offset. Pointers address little-endian guest memory. There is no host process, filesystem or network access.
 
 - `pipe(fds)` writes two descriptors, read end first. Use Preview 1 `fd_read`, `fd_write` and `fd_close` for pipes and sockets. `dup2(old, new)` aliases an open description, including its cursor. A full stream or empty live pipe returns `AGAIN`; closing the last writer permits EOF, and closing the last reader makes writes fail with `PIPE`.
-- `posix_spawn(path, pathLen, argv, argvLen, actions, count, pidOut)` runs a program synchronously against the remaining fuel and inherited descriptors. Pass an absolute UTF-8 path (up to 4096 bytes; the caller resolves a relative one against its own directory, and a relative path is `NOENT`) and a NUL-separated argv byte span. `/pkg/<name>` runs the package's command `<name>`; a package name or command is 1 to 64 of `A-Z a-z 0-9 . _ + -`, so `c++` and `clang++` are names. Any other path runs the Wasm file there, such as a program a compiler just linked under `/mnt` or a package file by its path. Starting it needs what reading it needs: the whole drive in a one-shot run, the process's `vfsAllow` in a resident process (else `NOTCAPABLE`). WASI has no execute bit, so none is checked. A missing file is `NOENT`, a directory or link `ACCES`, a file that is not Wasm `NOEXEC`. Reading the file is charged and recorded as a drive read of its content, so a trusting replica refuses the answer on a drive where that path holds another program. A `posix/v1` process proof runs packages only: spawning a file is not provable (`Unsupported`). Each ordered action occupies three words: `[1, old, new]` (dup2), `[2, fd, 0]` (close), `[3, ptr, len]` (replace the environment with NUL-terminated `KEY=VALUE` entries, at most 64 KiB) or `[4, ptr, len]` (start in an absolute working directory); anything else is `INVAL`. `waitpid(pid, statusOut, options)` reaps once and stores `(exitCode & 255) << 8`, or the signal number for a child stopped by one (`SIGXCPU`, 24, for a program that used its fuel budget: see [Program limits](#program-limits)); options are zero or `WNOHANG` (1). In a job compiled with `polls: 'io+fuel'`, a package command with a stoppable build runs as a [child process](#child-processes) instead: `waitpid` then waits for it, and with `WNOHANG` answers `EAGAIN` while it runs. `proc_ids(out)` stores this process's PID and its parent's: the first process of a namespace is PID 1 with parent 0, and children count up from 2. A process with 128 children it has not reaped gets `EAGAIN` from `posix_spawn`.
+- `posix_spawn(path, pathLen, argv, argvLen, actions, count, pidOut)` runs a program synchronously against the remaining fuel and inherited descriptors. Pass an absolute UTF-8 path (up to 4096 bytes; the caller resolves a relative one against its own directory, and a relative path is `NOENT`) and a NUL-separated argv byte span. `/pkg/<name>` runs the package's command `<name>`; a package name or command is 1 to 64 of `A-Z a-z 0-9 . _ + -`, so `c++` and `clang++` are names. Any other path runs the Wasm file there, such as a program a compiler just linked under `/mnt` or a package file by its path. Starting it needs what reading it needs: the whole drive in a one-shot run, the process's `vfsAllow` in a resident process (else `NOTCAPABLE`). WASI has no execute bit, so none is checked. A missing file is `NOENT`, a directory or link `ACCES`, a file that is not Wasm `NOEXEC`. Reading the file is charged and recorded as a drive read of its content, so a trusting replica refuses the answer on a drive where that path holds another program. A `posix/v1` process proof runs packages only: spawning a file is not provable (`Unsupported`). Each ordered action occupies three words: `[1, old, new]` (dup2), `[2, fd, 0]` (close), `[3, ptr, len]` (replace the environment with NUL-terminated `KEY=VALUE` entries, at most 64 KiB) `[4, ptr, len]` (start in an absolute working directory) or `[5, lo, hi]` (the most fuel the child may use, a positive safe integer in two u32 words: see [Program limits](#program-limits)); anything else is `INVAL`. `waitpid(pid, statusOut, options)` reaps once and stores `(exitCode & 255) << 8`, or the signal number for a child stopped by one (`SIGXCPU`, 24, for a program that used its fuel budget: see [Program limits](#program-limits)); options are zero or `WNOHANG` (1). In a job compiled with `polls: 'io+fuel'`, a package command with a stoppable build runs as a [child process](#child-processes) instead: `waitpid` then waits for it, and with `WNOHANG` answers `EAGAIN` while it runs. `proc_ids(out)` stores this process's PID and its parent's: the first process of a namespace is PID 1 with parent 0, and children count up from 2. A process with 128 children it has not reaped gets `EAGAIN` from `posix_spawn`.
 - `fd_stat(fd, out)` and `path_stat(dirfd, flags, path, length, out)` return a 64-byte Preview 1 filestat followed by the low nine permission bits in a little-endian u32. Both use the same path rules as the corresponding Preview 1 queries. The path flags accept only the lookup-follow bit. An invalid buffer returns EFAULT. The mode describes the node, independent of how the caller opened it. Read-only mounts remove write bits. This metadata grants no access.
 - `tty_get(fd, record)` and `tty_set(fd, action, record)` read and set the mode of the process's terminal as a 52-byte `chronolog-tty/v1` record: `iflag`, `oflag`, `cflag`, `lflag` (u32), `cc[32]`, then `cols` and `rows` (u16), with Linux flag and `V*` numbering. The size is the terminal's and `tty_set` ignores it. Actions are 0 (now), 1 (after output drains, which it always has) and 2 (also discard unread input). A descriptor that is not the terminal answers `NOTTY` (59), a closed one `BADF`. Only proc-tree processes with a `tty` have a terminal: their standard descriptors and `/dev/tty` (`NXIO` without one). The host applies the mode to input as it arrives: canonical lines with `VERASE`, `VWERASE`, `VKILL` and `VEOF`, `ICRNL`/`INLCR`/`IGNCR`/`ISTRIP`, echo with `ECHOCTL`/`ECHOE`/`ECHOK`/`ECHOKE`, and `ISIG` characters that discard unread input (unless `NOFLSH`) and queue `SIGINT`, `SIGQUIT` or `SIGTSTP`. Output gets `OPOST`/`ONLCR`/`OCRNL`. Descriptors 1 and 2 both write to the terminal, as on a POSIX tty: a process with a `tty` records what it writes to stderr in `stdout`, in the order of the writes, and so does a child's stderr delivered to it (`stderr` stays empty). CPython's banner, prompts and tracebacks therefore show in the terminal. A process without a terminal keeps the two streams apart. `VTIME`, `VLNEXT`, `VREPRINT`, flow control and baud rates have no effect. Terminal descriptors lack the seek and tell rights, which is how Preview 1 libcs recognize a tty. A read with nothing readable answers `AGAIN` and suspends the process at its next poll point (unless `O_NONBLOCK` is set, or raw mode has `VMIN` 0); retrying after the resume makes the read block. A proc-tree process starts in raw mode when spawned with `tty.raw`, otherwise cooked, and its record shows the mode as `tty.raw` (no `ICANON`) and `tty.echo`.
 - `sig_next(out)` takes the oldest pending signal number from the process's inbox (terminal `ISIG` characters and proc-tree `signal`/`resize` deliveries), or stores 0. Taking one cancels the wait of a read or poll that has just answered `AGAIN`, so the guest can run its handler first.
@@ -522,7 +422,7 @@ A one-shot run and a proc-tree process can make the `chronolog_proc` calls `sql_
 - The host makes the call before the write that completes the request returns. Read the answer: one JSON object and a newline, `{"value": …}` (`null` for `sql_exec`) or `{"error": "<code>"}`. Reads past it return 0 (end of file). Then write the next request to the same descriptor; a new request discards whatever is left of the last answer.
 - Codes: `chronolog:unauthorized` for a query by a descriptor without `queriesLog`, or a SQL write to a topic outside the run's `writes` (one-shot) or `topicWrites` (proc-tree); `chronolog:invalid_request`, `chronolog:unknown_call`, `db:invalid_topic`, `vm:read_after_write` (a query of a topic the run has written), `chronolog:too_many_writes` (proc-tree, when [the step has no room](#drive-files-in-wasi-proc-v3) for it), and a topic's own query error. A refused call asks nothing and records no read.
 - Each request costs what the matching one-shot import costs: one host call plus its bytes (`HOST_CALL_FUEL + hostBytesFuel(request bytes)`), refused or not. Bytes that make no request cost only the write. In a proc-tree process a `sql_exec` request keeps the import's bounds (128-byte topic, 8 KiB request).
-- `http` is `await_http` ([process HTTP](PROC_HTTP.md)): `request` holds the import's fields without `format`: `method`, `url`, optional `body` or `bodyRef`, `secret`, and `id`. Without an `id` the host makes one from the operation that writes the request and the request itself, so a replay asks under the same id. The host checks the request as the import does (`chronolog:invalid_request` otherwise). A read before the owner's `chronolog-http-response/v2` receipt is delivered answers `AGAIN` and suspends the process at its next poll point with the import's wait: `httpRequest` is the import's request and `waitReason` is `http:<id>`, so the OS sees and serves it as any other wait. Retry the read after the resume. Once the receipt is in the inbox, the read takes it and the descriptor holds the answer: a JSON line `{"value": {"status", "headers", "sha256", "length"}}` followed by exactly `length` raw response bytes, then end of file. An inline receipt (`base64`) and a stored one (`bodyRef`, a content-addressed blob of up to 8 MiB that the host reads from the store by its hash) read the same way; a stream reader needs no base64 and no second call. A receipt that refused or failed the request answers `{"error": "http:<receipt error>"}` (`http:denied`, `http:network`, …), and bytes that do not hash to the receipt's `sha256` answer `http:body_mismatch`. The wait and its receipt are the process's inputs, so a trusting replica and a replay read the same bytes. A one-shot run has no `await_http` and answers `chronolog:unavailable`.
+- `http` is `await_http` ([process HTTP](PROC_HTTP.md)): `request` holds the import's fields without `format`: `method`, `url`, optional `also`, `accept`, `body` or `bodyRef`, `secret`, and `id`. Without an `id` the host makes one from the operation that writes the request and the request itself, so a replay asks under the same id. The host checks the request as the import does (`chronolog:invalid_request` otherwise). A read before the owner's `chronolog-http-response/v2` receipt is delivered answers `AGAIN` and suspends the process at its next poll point with the import's wait: `httpRequest` is the import's request and `waitReason` is `http:<id>`, so the OS sees and serves it as any other wait. Retry the read after the resume. Once the receipt is in the inbox, the read takes it and the descriptor holds the answer: a JSON line `{"value": {"status", "headers", "sha256", "length"}}` followed by exactly `length` raw response bytes, then end of file. An inline receipt (`base64`) and a stored one (`bodyRef`, a content-addressed blob of up to 8 MiB that the host reads from the store by its hash) read the same way; a stream reader needs no base64 and no second call. A receipt that refused or failed the request answers `{"error": "http:<receipt error>"}` (`http:denied`, `http:network`, …), and bytes that do not hash to the receipt's `sha256` answer `http:body_mismatch`. The wait and its receipt are the process's inputs, so a trusting replica and a replay read the same bytes. A one-shot run has no `await_http` and answers `chronolog:unavailable`. With `also` the value holds `parts` (each `status`, `headers` and `length`, or `error`), and the bodies follow one after the other. A checkpoint made while a stored body is being read names it and copies nothing.
 - `link` (proc-tree only) takes `{"from": "/pkg/<package>/<dir>", "to": "/mnt/<dir>"}` and answers `{"value": {"files": n}}`. Every file below `from` is at once a file below `to` for the process, read through its blob, and the step stages them as one `writeTree` ([drive files](#drive-files-in-wasi-proc-v3)); a later write, delete or link of the same path wins. The call costs one host call and the bytes of each file's path. Codes: `link:no_source` when `from` is no package directory, `chronolog:unauthorized` when `to` is outside the process's scope, `link:not_a_directory` when `to` or a directory above it is a file, `link:too_many_files` past 65,536, and `chronolog:unavailable` in a one-shot run (whose output names each file it writes) or a process without a drive tree.
 - An answer is part of the step's reads exactly as an import's is: `reads.log` lists each topic query with the digest of its answer, so a trusting replica checks it against its own view and a replay asks the same. Neither host suspends on a query: when a run has no answer yet, the host fetches it in the view of the step and runs the attempt again, so the call completes within the step. An answer not yet read stays in the descriptor, and a proc-tree checkpoint keeps it (and a request written in part); a resumed process reads the answer its own step recorded, whatever its later view would say.
 
@@ -687,6 +587,10 @@ can stop: a loop or a call under `polls: 'io+fuel'`, where it waits under `'io'`
 room for says so: `NOSPC` for a control file, which keeps the commands for its next sync, `-4` or
 `chronolog:too_many_writes` for a call. Commands of one sync that alone hold more get `FBIG`. What a
 process sends as it ends is not refused, though the step is, as any whose output does not fit.
+
+A process that changed 800 paths of the drive (files written or removed, directories made, renames)
+goes on in a next step the same way, so unpacking a large archive is several steps. The fold applies a
+step's changes in one call, whose fuel (the domain's `factFuel`) takes some 1,300 files by default.
 
 A file of more than 16 MiB that a run writes is recorded as `writeFile { path, pageRoot, mode }`: the page tree
 the drive keeps files in, of which only new pages are stored. Its root depends only on the bytes and
@@ -911,7 +815,8 @@ not held whole: each fault in it loads the node with read-ahead, which may fill 
 bound, so the nodes the run reads stay held. A run that keeps faulting (many small files, one after
 another) also reads ahead: from its fifth stop on, each loads twice as much as the one before (256 KiB
 first) of the drive's index and of the files after the one it faulted on, or of the rest of its package
-or tree. 600 files of a cold drive are some ten stops (`wasi-proc-v3-repeated-work.test.ts`). A run whose reads alone exceed the bound (and the
+or tree. 600 files of a cold drive are some ten stops (`wasi-proc-v3-repeated-work.test.ts`; for a
+resident process's step, `wasi-proc-v3-read-ahead.test.ts`). A run whose reads alone exceed the bound (and the
 cache) cannot finish and fails with `WASI_PROC_V3_MAX_ATTEMPTS_EXCEEDED`, on every device with that
 bound. Loading only changes what is in memory: output, reads and fuel are the same however warm
 the store is (`wasi-proc-v3-run-io.test.ts` compares a run through a 256 KiB cache with a warm
@@ -985,7 +890,9 @@ them:
   past its maximum sees `memory.grow` fail (`malloc` returns `NULL`), on every host. Files stay
   bounded by the descriptor's cap.
 - **Fuel.** A process runs within a budget taken from what the process that starts it has left:
-  its package's `maxFuel` when that is less, otherwise the rest of its parent's. A run's first
+  the least of that, its package's `maxFuel` and the one it is started with (`maxFuel` in the request
+  of `chronolog_proc.spawn`, file action 5 of `posix_spawn`), so a program such as `timeout` can end
+  what it starts. A `maxFuel` that is no positive safe integer is a malformed request. A run's first
   program takes its budget from the run's fuel. Its own children run within its budget, so a
   child without a budget of its own shares its parent's. A process that uses its own budget stops
   as `RLIMIT_CPU` stops a Linux process: its parent's `waitpid` reports `SIGXCPU` (24), and
@@ -1092,12 +999,12 @@ fact where the job spawned it.
   stopped it) and goes on. A short child is then a single fact. With `WNOHANG`, `waitpid`
   answers `EAGAIN` while the child runs. One fact runs at most 8 such chained quanta; the rest
   wait for the next step.
-- **Fuel.** At the spawn the child's budget is its package's `tool.limits.maxFuel` when that is
-  less than what the job has left, else the rest, as for a child inside the step. A job with a
+- **Fuel.** At the spawn the child's budget is the least of its package's `tool.limits.maxFuel`, the
+  fuel it is started with and what the job has left, as for a child inside the step. A job with a
   lifetime budget (`capabilities.fuelBudget`, or `fuelPolicy: 'lifetime'`) sets that much aside
   (`reserved`) while the child runs and pays what the child used when it ends. A job whose
   budget renews each step (`per-transition`) sets nothing aside: each step of its child may use the
-  job's `maxFuel`, and the child has a budget for its life only where its package has one, so a long
+  job's `maxFuel`, and the child has a budget for its life only where its package or its start sets one, so a long
   build runs to its end and Ctrl-C stops an endless one. A child that
   uses its own budget ends with SIGXCPU and the job's `waitpid` reports it; one that uses a
   budget it shared with the job leaves the job none, and both end with SIGXCPU.

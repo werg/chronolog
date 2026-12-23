@@ -1,9 +1,9 @@
 import { afterEach, describe, expect, it } from 'vitest'
-import fc from 'fast-check'
+import * as fc from 'fast-check'
 import { utf8 } from '@chronolog/canonical'
 import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
 import { QuickJsSandbox, seedStandardModules } from '@chronolog/materializer'
-import { LogService, LogSession, admitPrincipal, createLog, createLogIdentity } from '@chronolog/peer-session'
+import { LogService, LogSession, admitPrincipal, createLog, createLogIdentity, stateRootOf } from '@chronolog/peer-session'
 import { createSqliteCasDriver } from 'chronolog-db'
 
 type Identity = ReturnType<typeof createLogIdentity>
@@ -131,7 +131,7 @@ async function rlsLog(driver: SqliteDriver, writers: readonly Identity[]) {
   const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
   const owner = createLogIdentity()
   const genesis = await createLog(host, { creator: owner, domains: [{ domain: 'app', isDefaultDomain: true, topics: ['sql'] }] })
-  for (const w of writers) await admitPrincipal(host, genesis.logId, { admitter: owner, principalHex: w.publicKeyHex, role: 'writer' })
+  for (const w of writers) await admitPrincipal(host, genesis.logId, { admitter: owner, principalHex: w.id, role: 'writer' })
   const open = async (identity: Identity, cas = new ContentAddressedStore({ store: new MemoryBytesStore() })) => {
     const session = await LogSession.open({ logId: genesis.logId, identity, host, domains: genesis.domains, modules: { cas, sandbox: track(new QuickJsSandbox({ sqliteDriver: driver })) } })
     await session.bootFromHost()
@@ -153,7 +153,7 @@ describe('SQLite-CAS + FTS5 + sqlite-vec + chronolog/rls stateful fuzz suite on 
   it('converges identically across shuffled submissions, incremental refolds and CAS LRU eviction while enforcing RLS', async () => {
     const driver = await createSqliteCasDriver()
     const alice = createLogIdentity(), bob = createLogIdentity()
-    const hexByWho = { alice: alice.publicKeyHex, bob: bob.publicKeyHex } as const
+    const hexByWho = { alice: alice.id, bob: bob.id } as const
     const aliceHex = hexByWho.alice, bobHex = hexByWho.bob
 
     const idArb = fc.constantFrom('n1', 'n2', 'n3', 'n4')
@@ -268,7 +268,7 @@ describe('SQLite-CAS + FTS5 + sqlite-vec + chronolog/rls stateful fuzz suite on 
           await admin.syncWithHost()
           await replica.syncWithHost()
           const a = admin.getEngine('app'), b = replica.getEngine('app')
-          expect(b.computeStateRoot()).toBe(a.computeStateRoot())
+          expect(stateRootOf(b)).toBe(stateRootOf(a))
           expect(outcomesOf(replica)).toEqual(outcomesOf(admin))
           expect(a.listOutcomes()).toHaveLength(writes.length + 1)
 

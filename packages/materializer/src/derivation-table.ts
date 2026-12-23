@@ -1,6 +1,6 @@
-import { base64ToBytes, bytesToBase64, perfCount, utf8 } from '@chronolog/canonical'
-import { extractClaimAssertions } from '@chronolog/derivations'
-import { FoldInterruptedError, loadedTopic, jetRunsOnWorkers, type ChronologJet, type ComputePriority, type ExecutionProfileId, type JetRegistry, type PendingStep, type SignedFact, type UsageVector } from '@chronolog/kernel'
+import { base64ToBytes, bytesToBase64, getOwn, utf8, perfCount } from '@chronolog/canonical'
+import { claimsIn } from '@chronolog/derivations'
+import { FoldInterruptedError, loadedTopic, jetRunsOnWorkers, type ChronologJet, type ComputePriority, type ExecutionProfileId, type JetRegistry, type LogEntry, type PendingStep, type UsageVector } from '@chronolog/kernel'
 import { canonicalJson, type JsonValue } from '@chronolog/protocol'
 import { casRef, computeCasHash, contentResourceHashes, parseCasRef, prefetchMerklePages, type CasNode, type CasPartition, type ContentAddressedStore } from '@chronolog/records'
 import { CONTINUATION_PROFILE, readContinuationDescriptor, type ContinuationDescriptor,
@@ -11,7 +11,6 @@ import { DeriveKeyMemo, deriveInputsRef, deriveRecord, type DeriveAnswer, type D
 import { MACHINE_PROFILE, readMachineDescriptor, type MachineDescriptor } from './machine-derivation.js'
 import type { MachineWorkingSet } from './machine-bridge.js'
 import { encodeMachineHotPages, parseMachineHotPages } from './machine-hot-pages.js'
-import { readWasiProcessDescriptor, WASI_PROCESS_PROFILE, type WasiProcessDescriptor } from './wasi-process-derivation.js'
 import {
   describeWasiProcV3Reads, fitsWasiProcV3Output, readWasiProcV3Descriptor, validateWasiProcV3Reads, wasiProcV3Packages,
   storedWasiProcV3Reads, WASI_PROC_V3_PROFILE, WASI_PROC_V3_READ_SET_LIMITS, type ProcTopicQueryFn, type WasiProcV3Descriptor,
@@ -84,7 +83,7 @@ function quantumCandidate(request: DeriveRequest, keys: DeriveKeys) {
  * Who a replica believes about derivation outputs.
  *
  * - `execute`: nobody; every derivation runs here (the reference: claims are never needed).
- * - `trust`: an output at least `threshold` of `trustedSigners` claimed for a read set the
+ * - `trust`: an output at least `threshold` of `trustedSigners` (ids of authors, 64 hex) claimed for a read set the
  *   descriptor finds valid for this request's context is taken as is, when it is the only one;
  *   otherwise it runs here.
  * - `claims-only`: as `trust`, but it never runs anything: with no such output (or a dispute) the
@@ -107,19 +106,16 @@ export type DerivePolicy =
 type ClaimPolicy = Extract<DerivePolicy, { mode: 'trust' | 'claims-only' }>
 
 export interface DerivationClaim {
-  /**
-   * Profile named by the signed claim (`runtime`). A claim that names none (`null`, as Chronolog wrote
-   * before b8781dde) counts for nothing: page logs carried over keep only re-tagged claims.
-   */
-  readonly runtime: string | null
+  /** What ran: the profile the signed claim names, or a build's format. */
+  readonly runtime: string
   readonly signerHex: string
   readonly outputRoot: string
-  /** The claimed run's read set (`cas:sha256-`); a claim without one cannot be checked and counts for nothing. */
+  /** The claimed run's read set (`cas:sha256-`). `null` on a build's claim; a run's claim without one cannot be checked and counts for nothing. */
   readonly readsRoot: string | null
   readonly factId: string
-  /** Domain label of the fact carrying this claim (`'public'` or a private key-group id). */
+  /** Domain label of the entry carrying this claim (`'public'` or a private key-group id). */
   readonly label?: string
-  /** The author's time of the fact that carried the claim, when it names one. */
+  /** The author's time of the entry that carried the claim, when it names one. */
   readonly atMs?: number
   /**
    * A machine run's working sets (`cas:sha256-`, `MACHINE_HOT_PAGES_FORMAT`): advice a replica that
@@ -347,7 +343,7 @@ export interface DerivationTableOptions {
    * the fold. Default: every failure is a fault.
    */
   readonly isDeterministicCode?: (code: string) => boolean
-  /** Side module builds kept beyond one run (`ProgramBuilds`): a continuation's `dlopen` takes one instead of compiling. */
+  /** Builds kept beyond one run (`ProgramBuilds`): a run takes one instead of building its program or a side module it loads. */
   readonly builds?: ProgramBuilds
   /**
    * The signal that may abort what the fold of `factId` runs here: a write this device prepares
@@ -401,7 +397,7 @@ export interface DerivationAttestation {
   readonly claimers: readonly string[]
 }
 
-export type DerivationDescriptor = MachineDescriptor | WasiProcessDescriptor | WasiProcV3Descriptor | ContinuationDescriptor
+export type DerivationDescriptor = MachineDescriptor | WasiProcV3Descriptor | ContinuationDescriptor
 
 /**
  * Whether `job` must run on this thread for its jet: `registry` would answer it with a live jet
@@ -429,11 +425,6 @@ function doesQueryLog(d: DerivationDescriptor): boolean {
 
 function descriptorLimits(d: DerivationDescriptor) {
   return { profile: d.profile, maxMemoryBytes: d.profile === MACHINE_PROFILE ? d.maxRamBytes : d.maxMemoryBytes, maxFuel: d.maxFuel }
-}
-
-function queryPrograms(view: DeriveView): string {
-  // Maps are rebuilt for each invocation. Key just the programs, never the (large) topic states.
-  return JSON.stringify([view.imports, view.topicBindings])
 }
 
 function claimKey(keys: DeriveKeys, readsRoot: string, outputRoot: string): string {
@@ -498,8 +489,8 @@ export class DerivationTable implements DeriveHost {
   readonly #continuationRunners = new Map<string, ContinuationRunner>()
   readonly #pendingContinuations = new Map<string, Promise<void>>()
   readonly #executedSteps = new Set<string>()
-  /** Query answers are valid for a topics snapshot and the programs answering its queries. */
-  readonly #validIn = new Map<string, WeakMap<object, string>>()
+  /** Query answers are valid for a topics snapshot and the programs answering its queries: the views' own objects, one set for each invocation. */
+  readonly #validIn = new Map<string, WeakMap<object, DeriveView>>()
   /** A newer view may displace a claim that already contributed to a provisional fold. */
   readonly #displaced = new Set<DerivationAnswer>()
   readonly #disproved = new Set<string>()
@@ -650,7 +641,7 @@ export class DerivationTable implements DeriveHost {
     const a = this.#answers.get(execKey)
     if (a === undefined || (a.basis === 'claimed' && !this.#hasCurrentClaimQuorum(a)) || this.#disprovedSince(a)) return undefined
     const view = typeof viewOrFactId === 'string' ? undefined : viewOrFactId
-    if (doesQueryLog(d) && (view === undefined || this.#validIn.get(execKey)?.get(view.topics) !== queryPrograms(view))) return undefined
+    if (doesQueryLog(d) && (view === undefined || !this.#isValidIn(execKey, view))) return undefined
     // A read set not made yet: `resolve` makes it
     const reads = request.reads === true ? this.#readSets.get(a) : null
     if (reads === undefined) return undefined
@@ -708,7 +699,6 @@ export class DerivationTable implements DeriveHost {
       }
       if (raw.profile === CONTINUATION_PROFILE) d = await readContinuationDescriptor(this.#options.cas, fn, 'public')
       else if (raw.profile === WASI_PROC_V3_PROFILE) d = await readWasiProcV3Descriptor(this.#options.cas, fn, readPart)
-      else if (raw.profile === WASI_PROCESS_PROFILE) d = await readWasiProcessDescriptor(this.#options.cas, fn, readPart)
       else d = await readMachineDescriptor(this.#options.cas, fn, readPart)
       this.#descriptors.set(fn, d)
     }
@@ -793,13 +783,12 @@ export class DerivationTable implements DeriveHost {
       }
       if (!doesQueryLog(d)) return
       if (view === undefined) throw new Error('DERIVE_VIEW_REQUIRED')
-      const programs = queryPrograms(view)
-      if (this.#validIn.get(keys.execKey)?.get(view.topics) === programs) return
+      if (this.#isValidIn(keys.execKey, view)) return
       const valid = await this.#valid(d, request, known.reads, view, run)
       // A concurrent fold may have installed another answer while the query was running.
       if (this.#answers.get(keys.execKey) !== known) continue
       if (valid) {
-        this.#validIn.get(keys.execKey)!.set(view.topics, programs)
+        this.#validIn.get(keys.execKey)!.set(view.topics, view)
         return
       }
       // What it queried answers differently here: it is another run
@@ -1578,8 +1567,13 @@ export class DerivationTable implements DeriveHost {
     const previous = this.#answers.get(a.keys.execKey)
     if (previous?.basis === 'claimed' && previous.view !== undefined) this.#displaced.add(previous)
     this.#answers.set(a.keys.execKey, a)
-    if (a.view !== undefined) this.#validIn.set(a.keys.execKey, new WeakMap([[a.view.topics, queryPrograms(a.view)]]))
+    if (a.view !== undefined) this.#validIn.set(a.keys.execKey, new WeakMap([[a.view.topics, a.view]]))
     this.#options.onAnswer?.(a)
+  }
+
+  #isValidIn(execKey: string, view: DeriveView): boolean {
+    const seen = this.#validIn.get(execKey)?.get(view.topics)
+    return seen !== undefined && seen.topicBindings === view.topicBindings && seen.imports === view.imports
   }
 
   /**
@@ -1619,7 +1613,7 @@ export class DerivationTable implements DeriveHost {
     const log = d.queriesLog === true ? view : undefined
     if (d.queriesLog === true && log === undefined) throw new Error('DERIVE_VIEW_REQUIRED')
     return this.#options.sandbox.invoke({
-      contentReads: { declared: contentResourceHashes([state, payload, d.emulator, d.host.module, d.host.imports, ...(log === undefined ? [] : [log.topics as JsonValue, log.imports as JsonValue])]) },
+      contentReads: { declared: contentResourceHashes([state, payload, d.emulator, d.host.module, d.host.imports, ...(log === undefined ? [] : [log.imports as JsonValue])]) },
       imports: { ...log?.imports, ...d.host.imports, [HOST_SPECIFIER]: d.host.module },
       ...(log?.topicBindings === undefined ? {} : { topicBindings: log.topicBindings }),
       builtins: DEFAULT_RUNTIME_MANIFEST.builtins,
@@ -1632,9 +1626,6 @@ export class DerivationTable implements DeriveHost {
       state,
       payload,
       topics: log?.topics ?? {},
-      executionState: null,
-      // The view is already what the asking reducer may read (its domain's readable topics)
-      publicOnly: log === undefined && partition === 'public',
       cas: this.#options.cas,
       casPartition: partition,
       readOnly: method === 'query',
@@ -1809,7 +1800,7 @@ export class DerivationTable implements DeriveHost {
         throw new FoldInterruptedError({ reason: 'host-fault', detail: 'PRIVATE_CONTENT_UNAVAILABLE' })
       }
       const topicState = Object.hasOwn(view.topics, topicName) ? await loadedTopic(view.topics, topicName) as JsonValue : null
-      const binding = view.topicBindings?.[topicName]
+      const binding = getOwn(view.topicBindings, topicName)
       if (binding === undefined) return { value: topicState }
       const res = await this.#options.sandbox.invoke({
         imports: binding.imports ?? view.imports,
@@ -1823,8 +1814,6 @@ export class DerivationTable implements DeriveHost {
         state: topicState,
         payload: query,
         topics: view.topics,
-        executionState: null,
-        publicOnly: partition === 'public',
         ...(binding.config !== undefined ? { config: binding.config } : {}),
         cas: this.#options.cas,
         casPartition: partition,
@@ -1848,7 +1837,6 @@ export class DerivationTable implements DeriveHost {
    */
   async #valid(d: DerivationDescriptor, request: DeriveRequest, reads: JsonValue, view?: DeriveView, run?: DeriveScheduling): Promise<boolean> {
     if (d.profile === CONTINUATION_PROFILE) return false
-    if (d.profile === WASI_PROCESS_PROFILE) return canonicalJson(reads, READ_SET_LIMITS) === canonicalJson({ context: request.context }, READ_SET_LIMITS)
     if (d.profile === WASI_PROC_V3_PROFILE) {
       if (isWasiQuantum(request.inputs)) {
         const mounted = wasiDriveRoot(request.context) !== null
@@ -1871,14 +1859,13 @@ export class DerivationTable implements DeriveHost {
    */
   async #runJob(job: DerivationJob, queryTopic?: ProcTopicQueryFn, run?: DeriveScheduling): Promise<DerivationJobResult> {
     const sb = this.#options.sandbox as DerivationTableOptions['sandbox'] & { readonly jetRegistry?: JetRegistry; readonly jetRunsOnWorkers?: (jet: ChronologJet) => boolean }
-    // One-shot builds go with the run, to a worker too (as host reads): kept here, by the session's rules.
+    // Builds go with the run, to a worker too (as host reads): kept here, by the session's rules.
     const env = { cas: this.#options.cas, ...(queryTopic === undefined ? {} : { queryTopic }), ...scheduled(run),
       ...(this.#zkVerifier === undefined ? {} : { zkVerifier: this.#zkVerifier }),
       ...(this.#options.builds === undefined ? {} : { programBuilds: wasiProgramBuilds(this.#options.builds, this.#options.prefetchRun) }) }
     if (sb.runJob !== undefined && !jetStaysHere(job, sb.jetRegistry, jet => sb.jetRunsOnWorkers?.(jet) ?? jetRunsOnWorkers(jet))) return sb.runJob(job, env)
     return runDerivationJob(job, {
       ...env, ...(sb.jetRegistry === undefined ? {} : { jetRegistry: sb.jetRegistry }),
-      ...(this.#options.builds === undefined ? {} : { builds: this.#options.builds }),
       // A lazy resume brings the pages it misses without ending the run (public checkpoints only)
       ...(this.partition === 'public' && this.#options.fetchClaimNodes !== undefined ? { fetchNodes: this.#options.fetchClaimNodes } : {}),
     })
@@ -1951,12 +1938,6 @@ export class DerivationTable implements DeriveHost {
       const observed = 'observed' in res && Array.isArray(log) && log.length === 0 ? res.observed : undefined
       return { output: res.output, reads: storedWasiProcV3Reads(reads as JsonValue, request.context), observed, ...('workingSet' in res && res.workingSet !== undefined ? { workingSets: [res.workingSet] } : {}) }
     }
-    if (d.profile === WASI_PROCESS_PROFILE) {
-      const res = await this.#runJob({ kind: 'wasi-process', descriptor: d, input: request.inputs, partition: this.#options.partition ?? 'public' }, undefined, run)
-      const usage = (res.output as { usage?: UsageVector } | null)?.usage
-      if (usage !== undefined && typeof usage === 'object') this.#options.onUsage?.(usage)
-      return { output: res.output, reads: { context: request.context } }
-    }
     await this.#prefetchPages(this.#keys(request, d), contentResourceHashes([request.inputs, request.context]))
     let workingSets: readonly MachineWorkingSet[] = []
     const res = await this.#invoke(d, 'derive', null, { inputs: request.inputs, context: request.context, emulator: d.emulator }, view, run, sets => { workingSets = sets })
@@ -1982,24 +1963,23 @@ export class DerivationClaimIndex {
   readonly #byDrv = new Map<string, DerivationClaim[]>()
   readonly #seen = new Set<string>()
 
-  ingest(fact: SignedFact): void {
-    // Most facts carry no claim: checking the signature again for them is work for nothing
-    if (!fact.parts.some(p => p.kind === 'assertion' && p.relation === 'claim')) return
-    for (const c of extractClaimAssertions(fact)) {
-      if (c.kind !== 'execution') continue
+  /** `label`: who may read the entry's domain. */
+  ingest(entry: LogEntry, label: string): void {
+    for (const c of claimsIn(entry)) {
+      if (c.kind !== 'execution' || c.runtime === null) continue
       const drvHash = CAS_REF.exec(c.derivationHash)?.[1] ?? c.derivationHash
       const ctx = c.context as { readonly reads?: unknown; readonly hotPages?: unknown; readonly outputContentRef?: JsonValue; readonly readsContentRef?: JsonValue } | null
       const readsRoot = ctx !== null && typeof ctx === 'object' && typeof ctx.reads === 'string' && CAS_REF.test(ctx.reads) ? ctx.reads : null
       const hotPages = ctx !== null && typeof ctx === 'object' && typeof ctx.hotPages === 'string' && CAS_REF.test(ctx.hotPages) ? ctx.hotPages : undefined
       const outputContentRef = ctx !== null && typeof ctx === 'object' && ctx.outputContentRef !== undefined ? ctx.outputContentRef : undefined
       const readsContentRef = ctx !== null && typeof ctx === 'object' && ctx.readsContentRef !== undefined ? ctx.readsContentRef : undefined
-      const key = `${fact.label}:${c.factId}:${drvHash}:${c.outputRoot}:${readsRoot}:${c.runtime ?? ''}`
+      const key = `${label}:${c.entryId}:${drvHash}:${c.outputRoot}:${readsRoot}:${c.runtime}`
       if (this.#seen.has(key)) continue
       this.#seen.add(key)
       let list = this.#byDrv.get(drvHash)
       if (list === undefined) this.#byDrv.set(drvHash, list = [])
-      list.push({ runtime: c.runtime, signerHex: c.signerHex, outputRoot: c.outputRoot, readsRoot, factId: c.factId, label: fact.label,
-        ...(fact.authorTime !== null ? { atMs: fact.authorTime } : {}), ...(hotPages !== undefined ? { hotPages } : {}),
+      list.push({ runtime: c.runtime, signerHex: c.signerHex, outputRoot: c.outputRoot, readsRoot, factId: c.entryId, label,
+        ...(entry.head.at !== null ? { atMs: entry.head.at } : {}), ...(hotPages !== undefined ? { hotPages } : {}),
         ...(outputContentRef !== undefined ? { outputContentRef } : {}), ...(readsContentRef !== undefined ? { readsContentRef } : {}) })
     }
   }

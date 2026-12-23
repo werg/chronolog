@@ -99,6 +99,7 @@ const trace = await runProbe(join(packageRoot, 'examples/admission-trace.mjs'));
 assert.equal(trace.code, 0, trace.stderr || trace.stdout);
 assert.match(trace.stdout, /final .*"status":"refused"/u);
 
+/** @type {any} */
 let nativeRtcOut = null;
 if (proof.nativeRtc) {
   await copyFile(new URL('./lib/native-rtc-package-probe.mjs', import.meta.url), join(consumer, 'probe.mjs'));

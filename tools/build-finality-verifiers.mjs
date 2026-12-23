@@ -22,7 +22,7 @@ import console from 'node:console'
 import { createHash } from 'node:crypto'
 import { readFile, readdir, writeFile } from 'node:fs/promises'
 import { homedir } from 'node:os'
-import { join, relative, resolve } from 'node:path'
+import { join, resolve } from 'node:path'
 import process from 'node:process'
 import { Buffer } from 'node:buffer'
 import { sourceConstants } from './lib/pinned-source.mjs'
@@ -56,16 +56,18 @@ const sha256 = bytes => createHash('sha256').update(bytes).digest('hex')
 const { casRef, computeBlobDagHash } = await sourceConstants("export { casRef, computeBlobDagHash } from './packages/records/src/cas-objects.ts'")
 const programRef = bytes => casRef(computeBlobDagHash(bytes))
 
+/** The crate and the state tree's, whose list of ids the sequence program computes. */
 async function sourceDigest() {
-  const files = ['Cargo.toml', 'Cargo.lock', ...(await readdir(join(crate, 'src'))).filter(f => f.endsWith('.rs')).map(f => `src/${f}`)].sort()
+  const of = async (dir, more = []) => ['Cargo.toml', ...more, ...(await readdir(join(root, dir, 'src'))).filter(f => f.endsWith('.rs')).map(f => `src/${f}`)].map(f => `${dir}/${f}`)
+  const files = [...await of('rust/finality-verifiers', ['Cargo.lock']), ...await of('rust/core/tree'), 'rust/core/Cargo.toml'].sort()
   const h = createHash('sha256')
   for (const f of files) {
     h.update(`${f}\0`)
-    h.update(await readFile(join(crate, f)))
+    h.update(await readFile(join(root, f)))
     h.update('\0')
   }
   h.update(await readFile(join(root, 'rust-toolchain.toml')))
-  return { files: files.map(f => relative(root, join(crate, f))), sha256: h.digest('hex') }
+  return { files, sha256: h.digest('hex') }
 }
 
 // Rust embeds dependency and panic locations even in stripped release binaries: remap both prefixes.

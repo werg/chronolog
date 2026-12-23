@@ -15,24 +15,27 @@
  *    comes out identical without a pool, in process, on one worker and on two, with only the
  *    forgeries checked on the session thread when workers run.
  */
+import { give, given, badlySigned } from '../../peer-session/src/entries.fixture.js'
 import { afterAll, beforeAll, describe, expect, it } from 'vitest'
 import { bytesToHex, perfCounters, resetPerfCounters, sha256Sync, utf8 } from '@chronolog/canonical'
 import '@chronolog/materializer'
 import { createWorkerReducerHost, type ReducerSandbox, type ReducerWorkerEndpoint, type ToWorker, type WorkerReducerHost } from '@chronolog/materializer/reducer-host'
 import type { DeriveScheduling } from '@chronolog/materializer'
 import {
-  ComputeSkippedError, JetRegistry, kernelComputeTasks, PREWARM_MIN_CHECKS, prewarmSignatures, runComputeTask, sameComputeValue, SIGNATURE_RECEIPTS_TASK,
-  type ChronologJet, type ComputePriority, type DomainFoldContext, type DomainProgram, type SignatureCheck, type SignedFact, type WireJetReport,
+  ComputeSkippedError, decodeEntry, encodeEntry, entryId, entryRoot, JetRegistry, kernelComputeTasks, PREWARM_MIN_CHECKS, prewarmSignatures, runComputeTask, sameComputeValue, sealChecks, SIGNATURE_RECEIPTS_TASK,
+  type ChronologJet, type ComputePriority, type DomainFoldContext, type DomainProgram, type SignatureCheck, type WireJetReport,
 } from '@chronolog/kernel'
 import { clearMLDSA65Memo } from '@chronolog/protocol'
 import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
-import type { AnchorStatement, SettlementPolicy } from '../../peer-session/src/log-anchors.js'
+import type { SettlementPolicy } from '../../peer-session/src/log-anchors.js'
+import { votesOf } from '../../peer-session/src/votes.fixture.js'
 import { buildLogGenesis, createLogIdentity, LogSession } from '../../peer-session/src/log-session.js'
 import type { DomainLogGenesis, DomainOptions } from '../../peer-session/src/log-session-types.js'
-import { ModulePrograms } from '../../peer-session/src/log-programs.js'
+import { ModulePrograms, type ModuleProgram } from '../../peer-session/src/log-programs.js'
 import { bindingProgramHash } from '../../peer-session/src/datalog-authority.js'
 import { DEFAULT_INTERPRETER, QUICKJS_INTERPRETER_REF } from '../../peer-session/src/program-registry.js'
 import { createSourceReducerHost } from '../../peer-session/src/test-reducer-host.js'
+import type { AuthoredEntry } from '@chronolog/peer-session'
 
 const TASKS = new Map(kernelComputeTasks.map(task => [task.kind, task]))
 const hosts: WorkerReducerHost[] = []
@@ -79,7 +82,7 @@ class ScriptedWorker {
     const message = this.heldInvokes.shift()
     expect(message, 'a held invocation to answer').toBeDefined()
     if (message === undefined) return
-    this.#toHost!({ t: 'done', id: message.id, value: { ok: true, value: 'held' }, puts: [], reads: [], perf: {}, ...(jets === undefined ? {} : { jets }) })
+    this.#toHost!({ t: 'done', id: message.id, value: { ok: true, value: 'held' }, puts: [], reads: [], topics: [], perf: {}, ...(jets === undefined ? {} : { jets }) })
   }
 
   readonly endpoint: ReducerWorkerEndpoint = {
@@ -98,7 +101,7 @@ class ScriptedWorker {
         this.started.push(`job:${message.job.kind}`)
         // A job whose inputs are `hold` runs until the test ends: long work holding its worker
         if ((message.job as { inputs?: unknown }).inputs === 'hold') return
-        queueMicrotask(() => { this.#toHost!({ t: 'done', id: message.id, value: { output: 'scripted job' }, puts: [], reads: [], perf: {} }) })
+        queueMicrotask(() => { this.#toHost!({ t: 'done', id: message.id, value: { output: 'scripted job' }, puts: [], reads: [], topics: [], perf: {} }) })
       } else if (message.t === 'read') {
         const resolve = this.#asks.get(message.rid)
         this.#asks.delete(message.rid)
@@ -112,7 +115,7 @@ class ScriptedWorker {
 
   #answer(message: Extract<ToWorker, { t: 'compute' }>): void {
     const value = message.kind === 'echo' ? message.input : runComputeTask(TASKS, message.kind, message.input)
-    this.#toHost!({ t: 'done', id: message.id, value, puts: [], reads: [], perf: { 'scripted.task': 1 } })
+    this.#toHost!({ t: 'done', id: message.id, value, puts: [], reads: [], topics: [], perf: { 'scripted.task': 1 } })
   }
 
   /** Answer the oldest held task. */
@@ -127,10 +130,10 @@ class ScriptedWorker {
     if (message.input.hostReads.includes('derive')) {
       const rid = ++this.#rid
       const reply = new Promise<unknown>(resolve => { this.#asks.set(rid, resolve) })
-      this.#toHost!({ t: 'read', rid, id: message.id, read: { kind: 'derive', payload: { request: { level: message.input.rest.perfLabel } } } })
+      this.#toHost!({ t: 'read', rid, id: message.id, read: { kind: 'derive', payload: { request: { level: message.input.rest.perfLabel } } }, topics: [] })
       value = { ok: true, value: await reply as never }
     }
-    this.#toHost!({ t: 'done', id: message.id, value, puts: [], reads: [], perf: {} })
+    this.#toHost!({ t: 'done', id: message.id, value, puts: [], reads: [], topics: [], perf: {} })
   }
 }
 
@@ -209,7 +212,7 @@ describe('one pool: scheduling', () => {
   it('returns a batch in input order whichever part finished first', async () => {
     const { host, workers } = scriptedHost({ maxWorkers: 2 })
     await opened(host)
-    const out = started(host.runBatch<SignatureCheck, readonly string[]>(SIGNATURE_RECEIPTS_TASK, [[], [], [], []].map(() => ({ mldsa: { publicKey: new Uint8Array(1), message: new Uint8Array(0), signature: new Uint8Array(1) } })), { partSize: 1 }))
+    const out = started(host.runBatch<SignatureCheck, readonly string[]>(SIGNATURE_RECEIPTS_TASK, [[], [], [], []].map(() => ({ publicKey: new Uint8Array(1), message: new Uint8Array(0), signature: new Uint8Array(1) })), { partSize: 1 }))
     for (let i = 0; i < 20 && workers.filter(w => w.held.length > 0).length < 2; i++) await tick()
     // Two workers, at the cap, each running one part; the other two parts wait
     expect(workers.map(w => w.held.length)).toEqual([1, 1])
@@ -475,13 +478,13 @@ describe('one pool: scheduling', () => {
     const me = 'd'.repeat(64)
     const peer = 'e'.repeat(64)
     const programs = new ModulePrograms({ logId: 'f'.repeat(64), cas, sandbox, localAuthor: me })
-    const spec = { domain: 'app', topic: 'list', module: `cas:sha256-${'0'.repeat(64)}`, exportName: 'default', imports: {}, builtins: {}, initialState: null, interpreter: DEFAULT_INTERPRETER, interpreterRef: QUICKJS_INTERPRETER_REF }
-    const program = programs.forBinding({ ...spec, programHash: bindingProgramHash(spec), revision: 0 })
+    const spec = { domain: 'app', topics: ['list'], module: `cas:sha256-${'0'.repeat(64)}`, exportName: 'default', imports: {}, builtins: {}, initialState: null, interpreter: DEFAULT_INTERPRETER, interpreterRef: QUICKJS_INTERPRETER_REF }
+    const program = programs.forBinding({ ...spec, programHash: bindingProgramHash(spec), revision: 0, boundMs: [0], sinceMs: 0 }) as ModuleProgram
     // `reduce` may answer synchronously (MaybePromise): an async wrapper calls it at once and catches either way
     const fold = (authorHex: string) => (async () => program.reduce(null, 'add', authorHex, {
-      label: 'public', meter: { remaining: 1_000 }, beforeWork: () => undefined, resultOf: () => undefined, readableTopics: () => ({}), topicPrograms: () => new Map(), authorityGrants: () => undefined, foldHeads: () => undefined,
-      importLocalView: () => undefined, intentId: '2'.repeat(64), factId: '3'.repeat(64), authorHex, commandId: 'c', effectiveTimeMs: 1,
-      updates: [{ topic: 'list', command: 'add', input: authorHex }], updateIndex: 0, content: [],
+      label: 'public', meter: { remaining: 1_000 }, beforeWork: () => undefined, resultOf: () => undefined, readableTopics: () => ({}), topicPrograms: () => new Map(), authorityGrants: () => undefined, declaredCapabilities: () => undefined, foldHeads: () => undefined,
+      factId: '3'.repeat(64), authorHex, request: { id: 'c' }, effectiveTimeMs: 1,
+      updates: [{ topic: 'list', command: 'add', input: authorHex }], updateIndex: 0, expects: [], content: [],
     } as unknown as DomainFoldContext))().catch(() => undefined)
     // Long work holds the only worker; the peer's fact queues first, then this device's write
     const long = started(host.runTask('echo', 'linux-boot', { priority: 'long' }))
@@ -508,7 +511,7 @@ describe('one pool: scheduling', () => {
     blocker.workers[0]!.release()
     expect(await long).toBe('linux-boot')
     // Fewer checks than PREWARM_MIN_CHECKS: not sent at all
-    const check = { mldsa: { publicKey: new Uint8Array(1), message: new Uint8Array(0), signature: new Uint8Array(1) } }
+    const check = { publicKey: new Uint8Array(1), message: new Uint8Array(0), signature: new Uint8Array(1) }
     const before = workers[0]!.started.length
     expect(await prewarmSignatures(host, Array.from({ length: PREWARM_MIN_CHECKS - 1 }, () => check))).toBe(0)
     expect(workers[0]!.started.length).toBe(before)
@@ -538,16 +541,11 @@ function sessionOptions(genesis: DomainLogGenesis, identity: ReturnType<typeof c
   }
 }
 
-const forged = <T extends { readonly signature: Uint8Array }>(x: T): T => {
-  const signature = x.signature.map((byte, i) => i === 7 ? byte ^ 1 : byte)
-  return { ...x, signature }
-}
-
 describe('one pool: compute tasks on worker threads', () => {
   let genesis: DomainLogGenesis
-  let authorityFacts: readonly SignedFact[]
-  let notes: SignedFact[]
-  let anchors: AnchorStatement[]
+  let authorityFacts: readonly AuthoredEntry[]
+  let notes: AuthoredEntry[]
+  let votes: Uint8Array[]
   let readAt: number
 
   beforeAll(async () => {
@@ -555,20 +553,21 @@ describe('one pool: compute tasks on worker threads', () => {
     const owner = createLogIdentity()
     const built = buildLogGenesis({ creator: owner, creatorAccountId: 'owner', createdAtMs: clock.t, finality: POLICY, domains: [DOMAIN] })
     genesis = built.genesis
-    authorityFacts = built.facts
+    authorityFacts = built.entries
     const writer = new LogSession(sessionOptions(genesis, owner, clock))
-    await writer.ingestPeerFacts('authority', authorityFacts)
+    await give(writer, 'authority', authorityFacts)
     const ids: string[] = []
     for (let i = 0; i < NOTES; i++) {
       clock.t += 10
       ids.push((await writer.authorCommand({ domain: 'notes', topic: 'list', command: 'add', input: `note ${i}` })).factId)
     }
     clock.t += 5_000
-    anchors = [...await writer.publishAnchors()].filter(s => s.domain === 'notes')
-    notes = (await writer.peerFacts('notes', ids)).facts
+    await writer.publishVotes()
+    votes = votesOf(writer, 'notes')
+    notes = await given(writer, 'notes', ids)
     readAt = clock.t
     expect(notes).toHaveLength(NOTES)
-    expect(anchors.length).toBeGreaterThan(0)
+    expect(votes.length).toBeGreaterThan(0)
   })
 
   /** A Node worker host with `n` workers allowed and its first listening. */
@@ -582,7 +581,7 @@ describe('one pool: compute tasks on worker threads', () => {
   }
 
   it('gives the same receipts in process, on one worker and on two, none for a forgery, without loading QuickJS or SQLite', async () => {
-    const checks: SignatureCheck[] = [...notes.map(fact => ({ fact })), { fact: forged(notes[0]!) }]
+    const checks: SignatureCheck[] = [...notes, badlySigned(notes[0]!)].flatMap(({ entry, keys }) => { const e = decodeEntry(entry), id = entryId(e.head, entryRoot(e.seed, e.parts)); return sealChecks(e.seal, { id, copy: id }, keys[0]![1])! })
     const inProcess = createWorkerReducerHost()
     hosts.push(inProcess)
     resetPerfCounters()
@@ -604,7 +603,7 @@ describe('one pool: compute tasks on worker threads', () => {
     }
   })
 
-  it('ingests the same facts and anchors without a pool, in process, on one worker and on two', async () => {
+  it('ingests the same facts and votes without a pool, in process, on one worker and on two', async () => {
     const configs: [string, () => Promise<WorkerReducerHost | undefined>][] = [
       ['none', async () => undefined],
       ['in-process', async () => { const h = createWorkerReducerHost(); hosts.push(h); return h }],
@@ -612,20 +611,21 @@ describe('one pool: compute tasks on worker threads', () => {
       ['2 workers', () => workerHost(2)],
     ]
     const outcomes: unknown[] = []
+    const real = decodeEntry(votes[0]!), forgedVote = encodeEntry({ ...real, seal: { signatures: real.seal.signatures.map(s => s.map((b, i) => i === 7 ? b ^ 1 : b)) } })
     const verifies: Record<string, number> = {}
     // A batch of fewer than PREWARM_MIN_CHECKS checks is not prewarmed: the session checks it itself
     const prewarmed = (valid: number, batch: number): number => batch >= PREWARM_MIN_CHECKS ? valid : 0
-    const warmed = prewarmed(authorityFacts.length, authorityFacts.length) + prewarmed(NOTES, NOTES + 1) + prewarmed(anchors.length, anchors.length + 1)
+    const warmed = prewarmed(authorityFacts.length, authorityFacts.length) + prewarmed(NOTES, NOTES + 1) + prewarmed(votes.length, votes.length + 1)
     for (const [name, make] of configs) {
       const pool = await make()
       clearMLDSA65Memo()
       resetPerfCounters()
       const reader = new LogSession(sessionOptions(genesis, createLogIdentity(), { t: readAt }, pool))
-      const authority = await reader.ingestPeerFacts('authority', authorityFacts)
-      const facts = await reader.ingestPeerFacts('notes', [...notes, forged(notes[3]!)])
-      const anchored = await reader.ingestPeerAnchors('notes', [...anchors, forged(anchors[0]!)])
+      const authority = await give(reader, 'authority', authorityFacts)
+      const facts = await give(reader, 'notes', [...notes, badlySigned(notes[3]!)])
+      const voted = await reader.ingestPeerVotes('notes', [forgedVote, ...votes])
       outcomes.push({
-        authority, facts, anchored,
+        authority, facts, voted,
         state: reader.getEngine('notes').getTopicState('list'),
         final: reader.finalCommands('notes', { limit: 1000 }).map(c => c.parts[0]),
         status: facts.accepted.map(id => reader.factStatus('notes', id)),
@@ -638,11 +638,11 @@ describe('one pool: compute tasks on worker threads', () => {
       }
     }
     for (const outcome of outcomes.slice(1)) expect(outcome).toEqual(outcomes[0])
-    expect(outcomes[0]).toMatchObject({ facts: { rejected: 1 }, anchored: { rejected: 1 } })
+    expect(outcomes[0]).toMatchObject({ facts: { rejected: 1 }, voted: { rejected: 1 } })
     expect((outcomes[0] as { state: unknown[] }).state).toHaveLength(NOTES)
     // Without workers every signature is checked once on the session thread; with them, only the two
     // forgeries and the batches too small to prewarm
-    const all = authorityFacts.length + NOTES + anchors.length
+    const all = authorityFacts.length + NOTES + votes.length
     expect(warmed).toBeGreaterThanOrEqual(NOTES)
     expect(verifies['none']).toBe(all + 2)
     expect(verifies['in-process']).toBe(verifies['none'])

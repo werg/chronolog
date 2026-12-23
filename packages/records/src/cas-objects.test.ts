@@ -35,17 +35,16 @@ describe('Unified CAS Merkle-DAG objects', () => {
       args: ['process'],
       env: Object.fromEntries(names.map(name => [name, `env:${name}`])),
       intentId: 'process-input',
-      authorTimestampMs: 0,
-      pageRoots: [],
+      timeMs: 0,
     }
     const program = await putBlobDag(cas, Uint8Array.of(0, 97, 115, 109, 1, 0, 0, 0))
     const stored = await putDerivationNode(cas, {
-      format: 'chronolog-drv/v2', profile: 'wasi-proc-v2', fn: casRef(program.hash),
+      format: 'chronolog-drv/v2', profile: 'wasi-proc-v3', fn: casRef(program.hash),
       inputs: [{ name: 'files', ref: tree.ref }], params,
       limits: { maxFuel: 1000, maxMemoryBytes: 65_536 }, verifiable: true,
     })
     const decoded = decodeDerivationNode((await cas.get(stored.hash))!.bytes)
-    expect(decoded.profile).toBe('wasi-proc-v2')
+    expect(decoded.profile).toBe('wasi-proc-v3')
     expect(decoded.params).toEqual(params)
     expect(Object.getPrototypeOf(decoded.params.env)).toBe(Object.prototype)
     expect(Object.hasOwn(decoded.params.env as object, '__proto__')).toBe(true)
@@ -223,7 +222,7 @@ describe('derivation params codec', () => {
     const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
     const program = await putBlobDag(cas, Uint8Array.of(0, 97, 115, 109, 1, 0, 0, 0))
     const put = (params: Record<string, unknown>) => putDerivationNode(cas, {
-      format: 'chronolog-drv/v2', profile: 'wasi-proc-v2', fn: casRef(program.hash), inputs: [], params,
+      format: 'chronolog-drv/v2', profile: 'wasi-proc-v3', fn: casRef(program.hash), inputs: [], params,
       limits: { maxFuel: 1000, maxMemoryBytes: 65_536 }, verifiable: true,
     })
     const asObject = await put({ v: { $f: '1.5' } })

@@ -1,11 +1,5 @@
 {
   "engine": "jet",
-  "imageId": "0e3eb838a600efced447f41119e20a00d161cdd64dc2f33d8984e8c0318fbd6a",
-  "pagingCycles": 123180,
-  "proveMs": 148005,
-  "receiptBytes": 224672,
-  "segmentPo2": 19,
-  "segments": 1,
-  "totalCycles": 524288,
-  "userCycles": 284336
+  "imageId": "2f975426e39e73660bbd18613a577913167ad1c8dffbfeafaab76214311c2771",
+  "receiptBytes": 224672
 }

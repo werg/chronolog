@@ -1,44 +1,25 @@
-import { opensWrites } from './datalog-authority.js'
+import { opensWrites, type GuestEntry } from './datalog-authority.js'
 import { domainLabel } from './domain-records.js'
+import { sealFor, type EntryLogs, type KeptEntry } from './entry-log.js'
 import { metadataHiddenAt } from './log-session-genesis.js'
 import type { FoldScratch } from './log-session-types.js'
-import type { DomainFoldEngine, FoldInterruptedError, PendingStep } from '@chronolog/kernel'
+import { hexToBytes, bytesToHex } from '@chronolog/canonical'
 import {
-  computeFactId,
-  computeIntentId,
-  decodeSignedFact,
-  MAX_FACT_CONTENT,
-  MAX_FACT_BATCH,
-  encodeSignedFact,
-  mapText,
-  signFact,
-  signFactBatch,
-  withoutByteOrderMark,
-  type FoldRow,
-  type AuthorityOracle,
-  type CommandOutcomeRecord,
-  type EncryptedFactEnvelope,
-  type FactAssumption,
-  type FactTarget,
-  type SignedFact,
-  type FactPart,
-  type UnsignedFact,
+  decodeAnyEntry, decodeEntry, decodeKernelCbor, draftParts, encodeEntry, encodeKernelCbor, encodeSentEntry, entryContents, entryCopy, entryFromPart, entryId, entryPart, entryRoot,
+  MAX_ENTRIES_TOGETHER, MAX_ENTRY_CONTENT, readContents, readEntry, sealEntries, showPart,
+  type AuthorityOracle, type CommandOutcomeRecord, type DomainFoldEngine, type Entry, type EntryCommand, type EntryDraft, type EntryExpectation, type EntryPart, type EntryRequest,
+  type EntrySeal, type EntryStatement, type FoldInterruptedError, type FoldRow, type LogEntry, type PendingStep, type SentEntry,
 } from '@chronolog/kernel'
 import type { LogAuthorityView } from './log-authority-view.js'
 import type { ModulePrograms } from './log-programs.js'
-import { declaredContent, sealedPartContent } from './log-programs.js'
+import { declaredContent, sealedEntryContent } from './log-programs.js'
 import type { LogSessionStore } from './log-session-store.js'
-import { previewOfPart, previewPart, previewsOf, previewsOfWrites, type PreviewAttachment } from './log-previews.js'
-import type { ActUntil, AttestedFold, PreparedFold } from './log-session-derivations.js'
-import { buildClaimPart } from '@chronolog/derivations'
+import { previewNote, previewsOf, type PreviewAttachment } from './log-previews.js'
+import type { ActUntil, AttestedFold, OwnDraft, PreparedFold } from './log-session-derivations.js'
+import { claimNote } from '@chronolog/derivations'
 import { claimContext, commandTopics } from './log-session-derivations.js'
-import { encodeLogWire } from './log-wire.js'
-import {
-  type NotificationViewSpec,
-  buildSignedOuterNoticeHeader,
-  encryptFactForGroup,
-} from './log-session-identity.js'
-import type { DomainRecord, FoldedCut, PendingOutboxItem } from './log-session-types.js'
+import type { FoldedCut, PendingOutboxItem } from './log-session-types.js'
+import type { DomainRecord } from './log-session-types.js'
 import { LOG_BATCH_BYTES } from './log-session-wire-limits.js'
 import type { LogServiceApi } from './log-service-runtime.js'
 import type { LogSession } from './log-session.js'
@@ -53,31 +34,31 @@ export interface LogSessionAuthoringAccess {
   readonly domainSpecs: Map<string, DomainRecord>
   readonly now: () => number
   readonly getGroupKey: LogSession['getGroupKey']
+  /** The lowest epoch of a group that the log takes a write of `atMs` under. */
+  readonly lowestEpochAt: (group: string, atMs: number) => number
   readonly authorityView: LogAuthorityView | null
   authorityAllowsMe(action: string): boolean
-  guestCredentialParts(spec: DomainRecord): readonly FactPart[]
+  guestCredentialNotes(spec: DomainRecord): readonly EntryStatement[]
   readonly identity: LogSession['identity']
   readonly logId: LogSession['logId']
   readonly service: LogServiceApi | null
   readonly online: boolean
-  readonly simulatedNonces: Map<string, Uint8Array>
   withDomainLock<T>(domain: string, fn: () => Promise<T>): Promise<T>
   /**
    * Mark a write of `domain` dated `authorTime` as being written (signed, folded, stored): until the
-   * returned function runs, this device's statements never close that write's window
-   * (`LogSession.publishAnchors`). Called before the first await after the time was taken.
+   * returned function runs, this device's votes never close that write's window
+   * (`LogSession.publishVotes`). Called before the first await after the time was taken.
    */
   writing(domain: string, authorTime: number): () => void
   /**
-   * Note this device's write `factId` of `domain` (a fact of commands), before anything can decide it: its signers'
+   * Note this device's write `factId` of `domain` (an entry with commands), before anything can decide it: its signers'
    * decision is looked for after each fold (one refused as late is written again, unless
    * explicitly dated at a time asked for: that one stays refused).
    */
   ownWrite(domain: string, factId: string, origin: number | null): void
-  canIAttest(fact: Pick<SignedFact, 'author' | 'parts' | 'target'>, timeMs: number): boolean
-  attestDerivations(domain: string, fact: SignedFact, nowMs: number, signal?: AbortSignal): Promise<AttestedFold>
-  readonly knownFacts: Map<string, Map<string, SignedFact>>
-  ingestClaims(fact: SignedFact, timeMs?: number): void
+  canIAttest(entry: GuestEntry): boolean
+  attestDerivations(domain: string, entry: LogEntry, signal?: AbortSignal): Promise<AttestedFold>
+  readonly entries: EntryLogs
   /** Run the steps left pending that `until` rests on (this device acts on it), folding on. */
   actOnPending(domain: string, until?: ActUntil): Promise<boolean>
   /** How often the domain's fold moved on so far. */
@@ -91,33 +72,38 @@ export interface LogSessionAuthoringAccess {
   makeAuthorityOracle(): AuthorityOracle
   setInterruption(domain: string, err: FoldInterruptedError | null): void
   readonly liveFold: Map<string, Omit<FoldedCut, 'engine'>>
-  readonly activeNotificationView: NotificationViewSpec | null
   readonly store: LogSessionStore | null
   rebuildDomainEngine(domain: string): Promise<void>
   /** Refold a domain from what it holds; under its lock. */
   rebuildDomainEngineNow(domain: string): Promise<void>
   /** `fn` alone in `domain`, while its fold may go on: for short steps that start or join it. */
   inDomain<T>(domain: string, fn: () => Promise<T>): Promise<T>
-  /** Fold an authored fact held by now, at its place; `outcomes` follows (null: the fold stopped before it). Within `inDomain`. */
-  appendLive(domain: string, fact: SignedFact, factId: string, prepared?: PreparedFold): Promise<{ readonly outcomes: Promise<readonly CommandOutcomeRecord[] | null> }>
+  /** Resolves once the authority answers for a write in `domain` at `atMs` (rejects where its history is not to be had); undefined where it does already. */
+  coverAuthority(domain: string, atMs: number): Promise<void> | undefined
+  /** Fold an authored entry held by now, at its place; `outcomes` follows (null: the fold stopped before it). Within `inDomain`. */
+  appendLive(domain: string, entry: LogEntry, prepared?: PreparedFold): Promise<{ readonly outcomes: Promise<readonly CommandOutcomeRecord[] | null> }>
   readonly pendingOutbox: PendingOutboxItem[]
   /** This session's name on its unsent writes, when others share its store. */
   readonly outboxWriter: string | undefined
   notifyChange(domains: readonly string[]): void
   /** Tell the peer fabric of this device's new write. */
-  hintOperation(domain: string, fact: SignedFact): void
+  hintOperation(domain: string, entry: LogEntry): void
   notifyAuthored(domain: string, factIds: readonly string[]): void
+  /** Whether nobody is given the write just signed for now, so it can still be moved (`StoredOutboxItem.unsent`). */
+  writesUnsent(domain: string, entry: LogEntry): boolean
+  /** Entries held and not stored yet: links are not given them. */
+  readonly storing: Set<string>
   readonly privacyAt: LogSession['privacyAt']
-  pseudonymFor(group: string, epoch: number): Uint8Array
+  /** The seed of this member's pseudonym, and its id; null: it was given none. */
+  pseudonymFor(group: string, epoch: number): { readonly seed: Uint8Array; readonly by: Uint8Array } | null
   readonly modulePrograms: ModulePrograms | null
   readonly hostHolds: Set<string>
   readonly publishContent: LogSession['publishContent']
 }
 
 /**
- * Offline-first authoring (§1.1, §4.8):
- * Signs an ML-DSA-65 fact immediately with zero network I/O, evaluates locally in
- * `DomainFoldEngine` (provisional), and queues for sync on reconnect.
+ * Offline-first authoring: an entry is signed at once without the network, folded here (provisional), and
+ * queued for the service and the links.
  */
 export async function authorCommand(session: LogSessionAuthoringAccess, params: {
   readonly domain: string
@@ -130,24 +116,27 @@ export async function authorCommand(session: LogSessionAuthoringAccess, params: 
    * for: refused as late, the write is written again in the open window, as one dated here is.
    */
   readonly datedByClock?: boolean
-  readonly gasLimit?: number
-  readonly target?: FactTarget
+  /** The most fuel the command may use. */
+  readonly fuel?: number
+  /** The family's root log (`familyRootOf`), if its other logs may take the write over. A guest's never may. */
+  readonly family?: string | null
+  /** Seal it for this epoch of the domain's group, not for the newest this device has a key of. */
   readonly authoredEpoch?: number
-  readonly authoredView?: NotificationViewSpec
-  readonly overrideNoticeTags?: readonly string[]
-  /** More commands of the same domain in the same fact (one atomic write). */
+  /** More commands of the same domain in the same entry (one atomic write). */
   readonly more?: readonly { readonly topic: string; readonly command: string; readonly input: unknown }[]
-  /** The write's final fact id, before it is folded or shown (`commitAuthored`'s `onFactId`). */
-  readonly onFactId?: (factId: string, fact: SignedFact) => void
-  /** The request's command id (`COMMAND_ID_RE`), signed into the fact: a retry of it keeps it. */
-  readonly commandId?: string
-  /** Topics' last writes the fact assumes (`UnsignedFact.assumes`): refused whole once one moved. */
-  readonly assumes?: readonly FactAssumption[]
+  /** The write's final id, before it is folded or shown (`commitAuthored`'s `onFactId`). */
+  readonly onFactId?: (factId: string, entry: LogEntry) => void
+  /** What it asks for (docs/ENTRY_FORMAT.md section 3): a retry keeps it. A random one if it is left out. */
+  readonly request?: EntryRequest
+  /** The topics' last writes its author relies on: refused whole once one moved. */
+  readonly expects?: readonly EntryExpectation[]
   /**
-   * Content ids the write declares beyond what its parts name (`UnsignedFact.content`). A sealed
-   * write declares the private content references its parts carry by itself (`#declarations`).
+   * Content ids the write declares beyond what its parts name. A sealed write declares the private
+   * content references its parts carry by itself (`declarations`).
    */
   readonly content?: readonly string[]
+  /** The person was shown these commands and agreed to them: only an app that asked them itself says so (`LogEntry.approved`). */
+  readonly approved?: boolean
   /**
    * Previews of what the author saw, each on a topic the write commands (public domains only): a
    * signed reference to at most `PREVIEW_MAX_BYTES` of public content (`log-previews.ts`).
@@ -156,7 +145,7 @@ export async function authorCommand(session: LogSessionAuthoringAccess, params: 
   /**
    * Attest the write's derivations (`chronolog:derive`):
    * - `true`: fold it once before signing, run every derivation it asks for, and carry a signed
-   *   execution claim for each in the fact itself.
+   *   execution claim for each in the entry itself.
    * - `'deferred'`: shared-machine fast path — sign and enqueue the intent to the sequencer
    *   immediately without blocking on local computation; once settled in global order, execute
    *   once against settled state (or adopt a faster peer's claim) and publish the claim
@@ -166,18 +155,12 @@ export async function authorCommand(session: LogSessionAuthoringAccess, params: 
   /**
    * Abort this write while it is prepared on this device: checked before signing and after each
    * local run of its derivations (`attest: true`), before anything is stored or sent. An aborted
-   * write rejects with the signal's reason and leaves no fact and no claim. A one-shot run in
+   * write rejects with the signal's reason and leaves no entry and no claim. A one-shot run in
    * progress stops at once on a run lane (`modules.derive.runLane`: its worker is terminated);
    * otherwise it finishes first (a sliced job step is bounded by its slice) and its answer is dropped.
    */
   readonly signal?: AbortSignal
-}): Promise<{
-  readonly fact: SignedFact
-  readonly factId: string
-  readonly provisionalOutcome: CommandOutcomeRecord | undefined
-  /** Every part's outcome, in order. */
-  readonly provisionalOutcomes: readonly CommandOutcomeRecord[]
-}> {
+}): Promise<AuthoredWrite> {
   const spec = session.domainSpecs.get(params.domain)
   if (!spec) throw new Error(`SESSION_UNKNOWN_DOMAIN:${params.domain}`)
 
@@ -186,71 +169,52 @@ export async function authorCommand(session: LogSessionAuthoringAccess, params: 
     // A time the caller chose (not this device's clock): one before a topic's binding fails now
     if (params.datedByClock !== true) session.assertBoundAt(params.domain, [params.topic, ...(params.more ?? []).map(m => m.topic)], params.authorTimeMs)
   }
-  const nowMs = params.authorTimeMs ?? session.authorNow(params.domain)
-  const currentEpoch =
-    domainLabel(spec) === 'public'
-      ? undefined
-      : (params.authoredEpoch ?? session.getGroupKey(domainLabel(spec))?.epoch ?? 1)
+  const at = params.authorTimeMs ?? session.authorNow(params.domain)
 
   // A device that holds no write here writes as a guest where the page opens writes (`opensWrites`):
   // to this log only, with its sign-in credential when it has one (`writeAsGuest`)
   const asGuest = domainLabel(spec) === 'public' && session.authorityView !== null && !session.authorityAllowsMe('write') &&
     opensWrites(session.authorityView.latest().registers)
-  const credential = session.guestCredentialParts(spec)
-  const previewParts = (params.previews ?? []).map(p => {
+  const previews = (params.previews ?? []).map(p => {
     // Preview content is public: a private domain's would show what its readers alone may see
     if (domainLabel(spec) !== 'public') throw new Error(`PREVIEW_PRIVATE_DOMAIN:${params.domain}`)
     if (p.topic !== params.topic && !(params.more ?? []).some(m => m.topic === p.topic)) throw new Error(`PREVIEW_TOPIC_NOT_WRITTEN:${p.topic}`)
-    return previewPart(p)
+    return previewNote(p)
   })
-  const target: FactTarget = asGuest ? { kind: 'log', logId: session.logId } : (params.target ?? { kind: 'log', logId: session.logId })
-  // A fact for the fork family carries no assertion: its previews go in a companion (`commitAuthored`)
-  const companionPreviews = target.kind === 'log' || previewParts.length === 0 ? undefined : params.previews
-  const unsigned: UnsignedFact = {
-      v: 1,
-      author: session.identity.publicKey,
-      authorTime: nowMs,
-      target,
-      label: domainLabel(spec),
-      ...(currentEpoch !== undefined ? { epoch: currentEpoch } : {}),
-      parts: [
-        {
-          kind: 'command',
-          topic: params.topic,
-          command: params.command,
-          // A file saved on Windows begins with a byte order mark, which no signed text can
-          input: mapText(params.input, withoutByteOrderMark),
-          ...(params.gasLimit !== undefined ? { gasLimit: params.gasLimit } : {}),
-        },
-        // Further commands in the same domain commit with the first, or not at all
-        ...(params.more ?? []).map(m => ({ kind: 'command' as const, topic: m.topic, command: m.command, input: mapText(m.input, withoutByteOrderMark) })),
-        ...(companionPreviews === undefined ? previewParts : []),
-        ...credential,
-      ],
-      nonce: globalThis.crypto.getRandomValues(new Uint8Array(12)),
-      ...(params.commandId !== undefined ? { commandId: params.commandId } : {}),
-      ...(params.assumes !== undefined && params.assumes.length > 0 ? { assumes: params.assumes } : {}),
-  }
-  return commitAuthored(session, params.domain, unsigned, {
-    nowMs,
+  // Further commands in the same domain commit with the first, or not at all
+  const commands: EntryCommand[] = [{ topic: params.topic, command: params.command, input: params.input, ...(params.fuel !== undefined ? { fuel: params.fuel } : {}) }, ...params.more ?? []]
+  return commitAuthored(session, params.domain, {
+    at, commands, notes: [...previews, ...session.guestCredentialNotes(spec)],
+    ...(asGuest || params.family == null ? {} : { family: params.family }),
+    ...(params.request !== undefined ? { request: params.request } : {}),
+    ...(params.expects !== undefined ? { expects: params.expects } : {}),
+    ...(params.content !== undefined ? { content: params.content } : {}),
+    ...(params.approved === true ? { approved: true } : {}),
+  }, {
     ...(params.authorTimeMs !== undefined && params.datedByClock !== true ? { backdated: true } : {}),
     attest: params.attest ?? false,
-    ...(currentEpoch !== undefined ? { currentEpoch } : {}),
-    ...(params.authoredView !== undefined ? { authoredView: params.authoredView } : {}),
-    ...(params.overrideNoticeTags !== undefined ? { overrideNoticeTags: params.overrideNoticeTags } : {}),
-    ...(params.content !== undefined ? { content: params.content } : {}),
+    ...(params.authoredEpoch !== undefined ? { epoch: params.authoredEpoch } : {}),
     ...(params.signal !== undefined ? { signal: params.signal } : {}),
-    ...(companionPreviews !== undefined ? { previews: companionPreviews } : {}),
     ...(params.onFactId !== undefined ? { onFactId: params.onFactId } : {}),
   })
 }
 
+export interface AuthoredWrite {
+  readonly entry: LogEntry
+  readonly factId: string
+  readonly provisionalOutcome: CommandOutcomeRecord | undefined
+  /** Every command's outcome, in order. */
+  readonly provisionalOutcomes: readonly CommandOutcomeRecord[]
+}
+
+/** An entry of this device before anybody signed it. `seal`: a hidden author's own, made already. */
+interface OwnEntry { readonly domain: string; readonly open: Omit<Entry, 'seal'>; readonly seal?: EntrySeal; readonly epoch?: number }
+
 interface PendingSignature {
-  readonly fact: UnsignedFact
-  readonly resolve: (fact: SignedFact) => void
+  readonly own: OwnEntry
+  readonly resolve: (row: KeptEntry) => void
   readonly reject: (error: unknown) => void
 }
-/** Per session, the facts waiting for the end of this microtask turn's writes, by label. */
 /** How often a signed write runs again for what other writes changed under it, before its claims go apart from it. */
 const ATTEST_TRIES = 3
 
@@ -272,100 +236,142 @@ async function turnOn(session: LogSessionAuthoringAccess, domain: string, topics
   }
 }
 
-const pendingSignatures = new WeakMap<LogSessionAuthoringAccess, Map<string, PendingSignature[]>>()
+const pendingSignatures = new WeakMap<LogSessionAuthoringAccess['engines'], Map<string, PendingSignature[]>>()
 
 /**
- * Sign an authored fact together with the session's other writes of this turn (docs/
- * PQC_AT_SCALE.md, item 6). Nothing waits for more writes: the facts already queued when the
- * current microtasks have run are signed then, with one signature over their Merkle root
- * (`signFactBatch`); a lone write gets a plain signature. A batch holds one label's facts, so no
- * reader of one label sees the shape of another's writes.
+ * Sign an entry together with the session's other writes of this turn (docs/PQC_AT_SCALE.md).
+ * Nothing waits for more writes: those already queued when the current microtasks have run are
+ * signed then, with one signature. One signature is for one label's entries, so no reader of one
+ * label sees the shape of another's writes.
  */
-function signAuthored(session: LogSessionAuthoringAccess, fact: UnsignedFact): Promise<SignedFact> {
+function signAuthored(session: LogSessionAuthoringAccess, own: OwnEntry): Promise<KeptEntry> {
   return new Promise((resolve, reject) => {
-    let labels = pendingSignatures.get(session)
+    let labels = pendingSignatures.get(session.engines)
     if (labels === undefined) {
-      pendingSignatures.set(session, labels = new Map<string, PendingSignature[]>())
+      pendingSignatures.set(session.engines, labels = new Map<string, PendingSignature[]>())
       queueMicrotask(() => {
-        pendingSignatures.delete(session)
+        pendingSignatures.delete(session.engines)
         for (const group of labels!.values()) {
-          for (let i = 0; i < group.length; i += MAX_FACT_BATCH) {
-            const part = group.slice(i, i + MAX_FACT_BATCH)
-            let signed: SignedFact[]
-            try { signed = signFactBatch(part.map(p => p.fact), session.identity.signingSeed) } catch (error) {
-              for (const p of part) p.reject(error)
-              continue
-            }
-            part.forEach((p, n) => p.resolve(signed[n]!))
-          }
+          signOwn(session, group.map(p => p.own)).then(rows => { group.forEach((p, n) => { p.resolve(rows[n]!) }) }, (error: unknown) => { for (const p of group) p.reject(error) })
         }
       })
     }
-    const group = labels.get(fact.label)
-    if (group === undefined) labels.set(fact.label, [{ fact, resolve, reject }])
-    else group.push({ fact, resolve, reject })
+    const label = domainLabel(session.domainSpecs.get(own.domain))!, group = labels.get(label)
+    if (group === undefined) labels.set(label, [{ own, resolve, reject }])
+    else group.push({ own, resolve, reject })
   })
 }
 
-/** Sign, fold, store and queue one authored fact (`authorCommand`, `publishAttestations`). */
-export async function commitAuthored(session: LogSessionAuthoringAccess, domain: string, unsigned: UnsignedFact, options: {
-  readonly nowMs: number
+/** Seals under as few signatures by `seed` as there can be. */
+function sealAll(copies: readonly Uint8Array[], seed: Uint8Array): EntrySeal[] {
+  const seals: EntrySeal[] = []
+  for (let i = 0; i < copies.length; i += MAX_ENTRIES_TOGETHER) seals.push(...sealEntries(copies.slice(i, i + MAX_ENTRIES_TOGETHER), seed))
+  return seals
+}
+
+const idOf = (open: Omit<Entry, 'seal'>): Uint8Array => entryId(open.head, entryRoot(open.seed, open.parts))
+
+/**
+ * Entries of this device, of domains with one label, as everybody gets them: signed, and in a private
+ * domain sealed for its readers. Without a key of the group they stay here (`unsealed`) until it comes.
+ */
+export async function signOwn(session: Pick<LogSessionAuthoringAccess, 'domainSpecs' | 'identity' | 'getGroupKey' | 'privacyAt' | 'pseudonymFor'>, own: readonly OwnEntry[]): Promise<KeptEntry[]> {
+  const labelOf = (domain: string) => domainLabel(session.domainSpecs.get(domain))!, { signingSeed } = session.identity
+  if (own.length === 0) return []
+  const label = labelOf(own[0]!.domain), ids = own.map(({ open }) => idOf(open))
+  const row = (i: number, id: Uint8Array, copy: Uint8Array, at: number) => ({ domain: own[i]!.domain, label, id: bytesToHex(id), copy: bytesToHex(copy), at })
+  const inClear = (which: readonly number[], field: 'entry' | 'unsealed'): Map<number, KeptEntry> => {
+    const seals = sealAll(which.map(i => ids[i]!), signingSeed)
+    return new Map(which.map((i, n) => [i, { ...row(i, ids[i]!, ids[i]!, own[i]!.open.head.at!), [field]: encodeEntry({ ...own[i]!.open, seal: seals[n]! }) }]))
+  }
+  const all = own.map((_, i) => i)
+  if (label === 'public') return [...inClear(all, 'entry').values()]
+
+  const hides = own.map(({ domain, open }) => metadataHiddenAt(session, domain, open.head.at!))
+  // One who hides needs a pseudonym as much as the key
+  const keys = own.map(({ epoch }, i) => { const held = session.getGroupKey(label, epoch); return held !== null && hides[i] && session.pseudonymFor(label, held.epoch) === null ? null : held })
+  const rows = inClear(all.filter(i => keys[i] === null), 'unsealed'), sealed = all.filter(i => keys[i] !== null)
+  const hidden = sealed.filter(i => hides[i]), unsigned = hidden.filter(i => own[i]!.seal === undefined)
+  const inner = new Map(hidden.map(i => [i, own[i]!.seal]))
+  sealAll(unsigned.map(i => ids[i]!), signingSeed).forEach((seal, n) => { inner.set(unsigned[n]!, seal) })
+  const bySigner = new Map<Uint8Array, { i: number; at: number; id: Uint8Array; copy: Uint8Array; sent: Omit<SentEntry, 'seal'>; contents: Uint8Array }[]>()
+  for (const i of sealed) {
+    const { epoch, key } = keys[i]!, seal = inner.get(i)
+    let { open } = own[i]!, seed = signingSeed
+    if (seal !== undefined) {
+      const as = session.pseudonymFor(label, epoch)!
+      seed = as.seed
+      open = hiddenAround({ ...open, seal }, as.by)
+    }
+    const id = idOf(open), contents = entryContents(open.seed, open.parts), sealing = await sealFor(label, epoch, key, contents, id), copy = entryCopy(id, sealing)
+    const sent = { head: open.head, root: entryRoot(open.seed, open.parts), content: open.parts[0]![0] === 'content' ? showPart(open.seed, open.parts, 0) : null, sealing }
+    bySigner.set(seed, [...bySigner.get(seed) ?? [], { i, at: open.head.at ?? 0, id, copy, sent, contents }])
+  }
+  for (const [seed, some] of bySigner) sealAll(some.map(e => e.copy), seed).forEach((seal, n) => {
+    const { i, at, id, copy, sent, contents } = some[n]!
+    rows.set(i, { ...row(i, id, copy, at), entry: encodeSentEntry({ ...sent, seal }), contents })
+  })
+  return all.map(i => rows.get(i)!)
+}
+
+/** What others than the group's members see of an entry whose author hides: a pseudonym's, without a date. */
+function hiddenAround(inner: Entry, by: Uint8Array): Omit<Entry, 'seal'> {
+  const parts: EntryPart[] = [...inner.parts[0]![0] === 'content' ? [inner.parts[0]!] : [], entryPart(inner)]
+  return { head: { log: inner.head.log, domain: inner.head.domain, by, at: null }, seed: globalThis.crypto.getRandomValues(new Uint8Array(32)), parts }
+}
+
+/** An entry of this device as it was before it was sealed, for `signOwn` to seal again. */
+export function ownEntryOf(row: KeptEntry): OwnEntry {
+  if (row.unsealed !== undefined) { const { seal, ...open } = decodeEntry(row.unsealed); return { domain: row.domain, open, seal } }
+  const entry = decodeAnyEntry(row.entry!)
+  if (!('sealing' in entry)) { const { seal, ...open } = entry; return { domain: row.domain, open, seal } }
+  const inside = readContents(entry, row.contents!)!
+  if (entry.head.at !== null) return { domain: row.domain, open: { head: entry.head, ...inside } }
+  const { seal, ...open } = entryFromPart(inside.parts.at(-1)!)
+  return { domain: row.domain, open, seal }
+}
+
+/** Sign, fold, store and queue one write (`authorCommand`, `publishAttestations`). */
+export async function commitAuthored(session: LogSessionAuthoringAccess, domain: string, draft: OwnDraft, options: {
   readonly attest: boolean | 'deferred'
-  readonly currentEpoch?: number
-  readonly authoredView?: NotificationViewSpec
-  readonly overrideNoticeTags?: readonly string[]
-  /** Content ids declared beyond what the parts carry (`#declarations`). */
-  readonly content?: readonly string[]
-  /** Abort before the fact is stored (`authorCommand`'s `signal`). */
+  /** Seal it for this epoch, not for the newest one this device has a key of. */
+  readonly epoch?: number
+  /** Abort before the entry is stored (`authorCommand`'s `signal`). */
   readonly signal?: AbortSignal
   /**
-   * Previews of a write for the fork family, which carries no assertion: they go in a log-targeted
-   * companion fact naming the write's intent id, signed in the same batch as the write and stored
-   * and queued right after it (`previewOfPart`).
+   * Called with the write's final id (after any claims went into it), in the domain's lock, before
+   * it is folded or any change names it: whatever shows the write can find it by then.
    */
-  readonly previews?: readonly PreviewAttachment[]
-  /** The fact `unsigned` declares, already signed (a companion signed in its write's batch). */
-  readonly signed?: SignedFact
-  /**
-   * Called with the write's final fact id (after any claims are signed into it), in the domain's
-   * lock, before it is folded or any change names it: whatever shows the write can find it by then.
-   */
-  readonly onFactId?: (factId: string, fact: SignedFact) => void
+  readonly onFactId?: (factId: string, entry: LogEntry) => void
   /** Dated at a time the caller asked for (`authorTimeMs`), not the clock's. */
   readonly backdated?: boolean
-  readonly originalTime?: number
-}): Promise<{
-  readonly fact: SignedFact
-  readonly factId: string
-  readonly provisionalOutcome: CommandOutcomeRecord | undefined
-  readonly provisionalOutcomes: readonly CommandOutcomeRecord[]
-}> {
+}): Promise<AuthoredWrite> {
   options.signal?.throwIfAborted()
   // Dated already: its window must stay open for it while it is written (a loaded device can take
   // longer than the window to sign it and get the domain's lock)
-  const written = session.writing(domain, unsigned.authorTime ?? options.nowMs)
+  const written = session.writing(domain, draft.at)
   const group: PendingOutboxItem[] = []
   try {
-    // A concurrent sync or link must never see a family command while its signed
-    // execution evidence is still being prepared. Keep the whole group private
-    // until the device has persisted every fact and outbox row.
-    let result: Awaited<ReturnType<typeof stageAuthored>>
+    // A sync or a link meanwhile must not see an entry before this device has it for good, with its place in the outbox
+    let result: AuthoredWrite
     let seqs: number[] | undefined
     try {
-      const origin = options.backdated ? null : options.originalTime ?? unsigned.authorTime ?? options.nowMs
-      result = await stageAuthored(session, domain, unsigned, { ...options, origin }, group)
+      const origin = options.backdated ? null : draft.at
+      result = await stageAuthored(session, domain, draft, { ...options, origin }, group)
       const writer = session.outboxWriter
       if (writer !== undefined) group.splice(0, group.length, ...group.map(item => ({ ...item, writer })))
-      seqs = session.store?.putAuthored(group, origin)
+      // Decided before it is stored: a mark missing there can never be given it later
+      seqs = session.store?.putAuthored(group.map(({ row, entry }) => ({ domain, entry, row: session.writesUnsent(domain, entry) ? { ...row, unsent: true } : row })), origin)
       await session.store?.flush()
     } catch (error) {
       if (group.length > 0) {
-        for (const item of group) session.knownFacts.get(domain)!.delete(item.factId)
+        for (const item of group) { session.entries.drop(domain, item.factId); session.storing.delete(item.factId) }
         await session.rebuildDomainEngine(domain)
       }
       throw error
     }
     session.pendingOutbox.push(...group.map((item, i) => seqs ? { ...item, seq: seqs[i]! } : item))
+    for (const item of group) session.storing.delete(item.factId)
     session.notifyAuthored(domain, group.map(item => item.factId))
     session.notifyChange([domain])
     return result
@@ -374,99 +380,79 @@ export async function commitAuthored(session: LogSessionAuthoringAccess, domain:
   }
 }
 
-async function stageAuthored(session: LogSessionAuthoringAccess, domain: string, unsigned: UnsignedFact, options: Parameters<typeof commitAuthored>[3] & { origin: number | null }, group: PendingOutboxItem[]): ReturnType<typeof commitAuthored> {
-  const additionalContent = options.content === undefined ? undefined : [...options.content]
-  const declare = (u: UnsignedFact): UnsignedFact => {
-    const content = declarations(session, u, additionalContent)
-    return content.length > 0 ? { ...u, content } : u
-  }
+/** `draft` as an entry of this device, as every reader finds it: decoded from its canonical bytes, never the caller's objects. `seed`: only of one nobody else gets. */
+export function openOwn(session: Pick<LogSessionAuthoringAccess, 'domainSpecs' | 'logId' | 'identity'>, domain: string, draft: OwnDraft, seed: Uint8Array = globalThis.crypto.getRandomValues(new Uint8Array(32))): { readonly open: Omit<Entry, 'seal'>; readonly entry: LogEntry } {
+  const { at, ...says } = draft, content = declarations(domainLabel(session.domainSpecs.get(domain))!, says, [...draft.content ?? []])
+  const head = { log: hexToBytes(session.logId), domain, by: hexToBytes(session.identity.id), at }
+  const parts = decodeKernelCbor(encodeKernelCbor(draftParts({ ...says, content }, seed))) as EntryPart[]
+  const open = { head, seed, parts }, id = idOf(open)
+  const entry = readEntry(open, { id, copy: id })
+  if (entry.wrong !== null) throw new Error(`ENTRY_VALUE_WRONG:${entry.wrong}`)
+  return { open, entry }
+}
+
+/** What `entry` says, for one that says it again. */
+export function draftOf(entry: LogEntry): EntryDraft {
+  const { request, commands, says, notes, expects, content, approved, along, family, takes } = entry
+  return { request: request!, commands, says, notes, expects, content, approved, along, family, ...(takes === null ? {} : { takes: takes.signed }) }
+}
+
+async function stageAuthored(session: LogSessionAuthoringAccess, domain: string, asked: OwnDraft, options: Parameters<typeof commitAuthored>[3] & { origin: number | null }, group: PendingOutboxItem[]): Promise<AuthoredWrite> {
+  const label = domainLabel(session.domainSpecs.get(domain))!
   // A run the abort stopped fails the fold that asked for it: the write rejects with the reason.
-  const attest = (f: SignedFact) => session.attestDerivations(domain, f, options.nowMs, options.signal).catch((error: unknown) => {
+  const attest = (entry: LogEntry) => session.attestDerivations(domain, entry, options.signal).catch((error: unknown) => {
     options.signal?.throwIfAborted()
     throw error
   })
   const deferExecution = options.attest === 'deferred' && session.service !== null && session.online
-  // The preflight and final fold see the same canonical key order. Otherwise a reducer
-  // deriving from JSON.stringify(input) could attest a different run than readers request.
-  const authored = declare(unsigned)
-  let candidate = authored
-  if (authored.commandId !== undefined) {
-    const { nonce: _nonce, ...core } = authored
-    const key = computeIntentId(core)
-    const simulated = session.simulatedNonces.get(key)
-    if (simulated !== undefined) {
-      session.simulatedNonces.delete(key)
-      candidate = { ...authored, nonce: simulated }
-    }
-  }
-  // The companion is made from the write as signed (its nonce and declared content are in the
-  // intent id) and queued for signing in the same turn, so one batch signature covers both
-  const writeIntent = options.signed !== undefined || options.previews === undefined || options.previews.length === 0 ? null : computeIntentId(candidate)
-  const companion = writeIntent === null ? null : declare({
-    v: 1,
-    author: candidate.author,
-    authorTime: candidate.authorTime,
-    target: { kind: 'log', logId: session.logId },
-    label: candidate.label,
-    ...(candidate.epoch !== undefined ? { epoch: candidate.epoch } : {}),
-    parts: options.previews!.map(p => previewOfPart(writeIntent, p)),
-    nonce: globalThis.crypto.getRandomValues(new Uint8Array(12)),
-  })
-  const [signedWrite, signedCompanion] = await Promise.all([
-    options.signed ?? signAuthored(session, candidate),
-    companion === null ? null : signAuthored(session, companion),
-  ])
-  let fact = decodeSignedFact(encodeSignedFact(signedWrite))
-  // Never send a replayable unclaimed signature. Cancellable writes promise
-  // no disclosure before commit and private operations travel as envelopes.
-  if (options.attest === true && !options.signal && fact.label === 'public' &&
-      (fact.target.kind === 'log' || fact.target.kind === 'family')) {
-    session.hintOperation(domain, fact)
-  }
+  // One request, however often the entry is made anew here
+  const draft = { ...asked, request: asked.request ?? { id: bytesToHex(globalThis.crypto.getRandomValues(new Uint8Array(32))) } }
+  let { open, entry } = openOwn(session, domain, draft)
+  // Its claims go to what it said when it was asked for: the caller may change its objects meanwhile
+  const said = { ...draftOf(entry), at: draft.at }
+  const unasked = entry.approved ? undefined : entry.commands.find(({ topic }) => session.engines.get(domain)?.approves(topic) === true)
+  if (unasked !== undefined) throw new Error(`ENTRY_NEEDS_APPROVAL:${unasked.topic}`)
+  // A write that can still be cancelled is promised to be shown to nobody before it is stored
+  if (options.attest === true && !options.signal && label === 'public') session.hintOperation(domain, entry)
   // A command folds on the state every replica reaches: the steps this replica left pending that it
-  // rests on run now (the user acts on its topics). Claims and other assertions act on nothing.
-  const topics = commandTopics(fact)
+  // rests on run now (the user acts on its topics). Claims and other notes act on nothing.
+  const topics = commandTopics(entry)
   if (topics.length > 0 && session.pendingSteps.has(domain)) {
-    await session.withDomainLock(domain, () => session.actOnPending(domain, { topics, done: () => session.engines.get(domain)?.waits(fact) !== true }))
+    await session.withDomainLock(domain, () => session.actOnPending(domain, { topics, done: () => session.engines.get(domain)?.waits(entry) !== true }))
   }
   // Its programs run on a copy, while the domain folds on: other writes wait for none of it
   let prepared: PreparedFold | undefined
-  let separateClaims: FactPart[] | null = null
-  // Claims are signed into a log-targeted fact (inline, or the companion of a family-targeted
-  // command): whether this device may decide is asked of that target, never the command's own
-  const claimSource = fact.target.kind === 'log' ? fact : { author: fact.author, parts: fact.parts, target: { kind: 'log' as const, logId: session.logId } }
-  // On public domains, claims reference public CAS roots. On private domains, only self-contained
-  // runs whose output & reads JSON were sealed as private `authored-content-v1` ContentReferences
-  // carry inline claims (inside the domain's encrypted fact envelope — never unsealed to the host).
-  const attesting = options.attest === true && session.canIAttest(claimSource, options.nowMs)
+  let separateClaims: readonly EntryStatement[] = []
+  // What it computes counts in this log alone: a write other logs may take over has its claims beside it
+  const attesting = options.attest === true && session.canIAttest({ ...entry, family: null })
   // One after another on a topic: each claims what it computes on the state the one before it left
+  const covering = session.coverAuthority(domain, draft.at)
+  if (covering !== undefined) await covering
   const release = attesting ? await turnOn(session, domain, topics) : undefined
   let movedAt = session.foldMoves(domain)
-  let placed: { readonly folded: Awaited<ReturnType<LogSessionAuthoringAccess['appendLive']>> | null; readonly factId: string }
+  let placed: { readonly folded: Awaited<ReturnType<LogSessionAuthoringAccess['appendLive']>> | null; readonly row: KeptEntry }
   try {
     if (attesting) {
-      const publishable = (answers: AttestedFold['answers']) => new Map([...answers].filter(([, a]) => fact.label === 'public' || (a.outputContentRef !== undefined && a.readsContentRef !== undefined)))
-      const claimsOf = (from: SignedFact, answers: AttestedFold['answers']): FactPart[] => [...answers.values()].map(a => buildClaimPart({
-        kind: 'execution', derivationHash: a.keys.drvHash, outputRoot: a.outputRoot,
-        runtime: a.profile, intentId: computeIntentId(from), context: claimContext(a),
+      // In a private domain only runs whose output and reads are sealed content of their own
+      const publishable = (answers: AttestedFold['answers']) => new Map([...answers].filter(([, a]) => label === 'public' || (a.outputContentRef !== undefined && a.readsContentRef !== undefined)))
+      const claimsOf = (answers: AttestedFold['answers']) => [...answers.values()].map(a => claimNote({
+        kind: 'execution', derivationHash: a.keys.drvHash, outputRoot: a.outputRoot, runtime: a.profile, context: claimContext(a),
       }))
-      const bare = fact
-      const initial = await attest(bare)
+      const initial = await attest(entry)
       let executions = publishable(initial.answers)
       prepared = initial.prepared
-      const inline = bare.target.kind === 'log' && bare.label === 'public'
-      if (!inline) separateClaims = executions.size > 0 ? claimsOf(bare, executions) : null
-      // tx.factId changes when evidence is signed. Recheck the exact fact before admitting it to the
-      // index, live fold or outbox. Stable requests reuse their executed answers.
-      for (let tries = 0; inline && executions.size > 0; tries++) {
-        const signed = decodeSignedFact(encodeSignedFact(signFact(declare({ ...bare, parts: [...bare.parts, ...claimsOf(bare, executions)] }), session.identity.signingSeed)))
-        const final = await attest(signed)
+      // Its id changes with the claims in it, and a program may read that: checked with them before anybody gets it.
+      // A run that goes by the request finds its answer.
+      if (entry.family !== null) separateClaims = claimsOf(executions)
+      else for (let tries = 0; executions.size > 0; tries++) {
+        const claiming = openOwn(session, domain, { ...said, notes: [...said.notes ?? [], ...claimsOf(executions)] })
+        const final = await attest(claiming.entry)
         const confirmed = publishable(final.answers)
         if (executions.size === confirmed.size && [...executions].every(([key, a]) => {
           const b = confirmed.get(key)
           return b?.outputRoot === a.outputRoot && b.readsRoot === a.readsRoot
         })) {
-          fact = signed
+          ({ open, entry } = claiming)
           prepared = final.prepared
           break
         }
@@ -478,146 +464,105 @@ async function stageAuthored(session: LogSessionAuthoringAccess, domain: string,
         prepared = undefined
         if (tries === ATTEST_TRIES) {
           // They keep coming: its claims follow it, as true wherever it folds
-          separateClaims = claimsOf(bare, executions)
+          separateClaims = claimsOf(executions)
           break
         }
       }
     }
+    const row = await signAuthored(session, { domain, open, ...(options.epoch !== undefined ? { epoch: options.epoch } : {}) })
+    entry = { ...entry, copy: row.copy }
+    // It has to fit one request: refused here, before it is stored or acknowledged, rather than left in
+    // an outbox that every sync fails to deliver
+    const bytes = (row.entry ?? row.unsealed!).length
+    if (bytes > LOG_BATCH_BYTES) throw new Error(`ENTRY_TOO_LARGE:${bytes}>${LOG_BATCH_BYTES} (put large data in content and reference it)`)
     placed = await session.inDomain(domain, async () => {
       // Aborted while it was prepared here (its derivations ran): nothing is stored, sent or claimed.
       options.signal?.throwIfAborted()
-      // Fold the fact as every other replica will: decoded from its canonical bytes (an input's keys
-      // in canonical order), never the caller's objects
-      fact = decodeSignedFact(encodeSignedFact(fact))
-      const factId = computeFactId(fact)
-      // A fact rides in one request body: refuse it here, before it is stored or acknowledged, rather
-      // than leave a write in the outbox that every sync fails to deliver
-      const wireBytes = encodeLogWire(fact).length
-      if (wireBytes > LOG_BATCH_BYTES) {
-        throw new Error(`FACT_TOO_LARGE:${wireBytes}>${LOG_BATCH_BYTES} (put large data in content and reference it)`)
-      }
-
       // Before anything can refuse it: a write dated where the caller asked is never written again
-      // at another time (a late one stays refused); a write dated by the clock is (`#requeueNow`)
-      // A write of commands: a fact of claims or previews alone answers to the write it serves
-      options.onFactId?.(factId, fact)
-      if (fact.parts.some(p => p.kind === 'command')) session.ownWrite(domain, factId, options.origin)
-      session.knownFacts.get(domain)!.set(factId, fact)
-      session.ingestClaims(fact)
+      // at another time (a late one stays refused); a write dated by the clock is (`#requeueNow`).
+      // A write of commands: an entry of claims alone answers to the write it serves
+      options.onFactId?.(entry.id, entry)
+      if (topics.length > 0) session.ownWrite(domain, entry.id, options.origin)
+      session.storing.add(entry.id)
+      session.entries.hold(domain, row, entry)
       // Others moved the fold since it ran: where that is what its programs read, it claims what they
       // compute there too, once it is folded
-      if (attesting && session.foldMoves(domain) !== movedAt) session.deferredAttestFacts.add(factId)
+      if (attesting && session.foldMoves(domain) !== movedAt) session.deferredAttestFacts.add(entry.id)
       if (deferExecution) {
-        // Shared-machine fast path: enqueue the signed intent immediately without blocking on local
-        // VM/Wasm execution or holding the domain lock. Once sequenced, the settled fold executes it
-        // once against true settled state (or adopts a faster peer's claim) and publishes the claim.
-        session.deferredAttestFacts.add(factId)
-        return { folded: null, factId }
+        // Shared-machine fast path: queue the signed write at once, without waiting for it to run here
+        // or holding the domain's lock. Once it is ordered, the settled fold runs it
+        // once on the true settled state (or takes a faster peer's claim) and publishes the claim.
+        session.deferredAttestFacts.add(entry.id)
+        return { folded: null, row }
       }
       // At its authored place, as every replica folds it: joined to the fold going on, or onto it
-      return { folded: await session.appendLive(domain, fact, factId, prepared), factId }
+      return { folded: await session.appendLive(domain, entry, prepared), row }
     })
   } finally { release?.() }
-  const { folded, factId } = placed
-  // No outcome until the fold gets to it, when it stopped before an earlier fact it rests on
+  const { folded, row } = placed, factId = entry.id
+  // No outcome until the fold gets to it, when it stopped before an earlier entry it rests on
   let outcomes = (await folded?.outcomes) ?? []
   if (folded !== null && topics.length > 0 && outcomes.length === 0 && session.pendingSteps.has(domain)) {
     // Its programs read a topic it does not write, where a step waits. It is written by now: where
     // the step cannot run here, the write stays pending with it (`interruptedFolds`)
-    const held = () => fact.parts.flatMap((_, i) => session.engines.get(domain)?.ahead.getOutcome(factId, i) ?? [])
+    const held = () => topics.flatMap((_, i) => session.engines.get(domain)?.ahead.getOutcome(factId, i) ?? [])
     await session.withDomainLock(domain, () => session.actOnPending(domain, { topics, done: () => held().length > 0 })).catch(() => false)
     outcomes = held()
   }
+  group.push({ domain, factId, entry, row })
 
-  const viewToUse = options.authoredView ?? session.activeNotificationView ?? undefined
-  group.push({
-    domain: domain,
-    fact,
-    factId,
-    ...(options.currentEpoch !== undefined ? { authoredEpoch: options.currentEpoch } : {}),
-    ...(viewToUse !== undefined ? { authoredView: viewToUse } : {}),
-    ...(options.overrideNoticeTags !== undefined ? { overrideNoticeTags: options.overrideNoticeTags } : {}),
-  })
-
-  if (companion !== null && signedCompanion !== null) {
-    await stageAuthored(session, domain, companion, {
-      origin: options.origin,
-      nowMs: options.nowMs,
-      attest: false,
-      ...(options.currentEpoch !== undefined ? { currentEpoch: options.currentEpoch } : {}),
-      signed: signedCompanion,
-    }, group)
-  }
-
-  if (separateClaims !== null && separateClaims.length > 0) {
-    const spec = session.domainSpecs.get(domain)
-    if (spec !== undefined) {
-      const claimTarget = { kind: 'log' as const, logId: session.logId }
-      const credential = session.guestCredentialParts(spec)
-      const allParts = credential.length > 0 ? [...separateClaims, ...credential] : separateClaims
-      if (session.canIAttest({ author: session.identity.publicKey, parts: allParts, target: claimTarget }, options.nowMs)) {
-        await stageAuthored(session, domain, {
-          v: 1,
-          author: session.identity.publicKey,
-          authorTime: options.nowMs,
-          target: claimTarget,
-          label: domainLabel(spec),
-          ...(options.currentEpoch !== undefined ? { epoch: options.currentEpoch } : {}),
-          parts: allParts,
-          nonce: globalThis.crypto.getRandomValues(new Uint8Array(12)),
-        }, {
-          origin: options.origin,
-          nowMs: options.nowMs,
-          attest: false,
-          ...(options.currentEpoch !== undefined ? { currentEpoch: options.currentEpoch } : {}),
-        }, group)
-      }
+  if (separateClaims.length > 0) {
+    const claims: OwnDraft = { at: draft.at, notes: [...separateClaims, ...session.guestCredentialNotes(session.domainSpecs.get(domain)!)] }
+    if (session.canIAttest({ by: session.identity.id, notes: claims.notes!, head: { log: hexToBytes(session.logId), domain, by: hexToBytes(session.identity.id), at: draft.at }, family: null })) {
+      await stageAuthored(session, domain, claims, { origin: options.origin, attest: false, ...(options.epoch !== undefined ? { epoch: options.epoch } : {}) }, group)
     }
   }
-
-  return { fact, factId, provisionalOutcome: outcomes[0], provisionalOutcomes: outcomes }
+  return { entry, factId, provisionalOutcome: outcomes[0], provisionalOutcomes: outcomes }
 }
 
-export async function wrapFactForEpoch(session: LogSessionAuthoringAccess,
-  item: PendingOutboxItem,
-  group: string,
-  epoch: number,
-  epochKey: Uint8Array,
-): Promise<EncryptedFactEnvelope> {
-  const sealMetadata = metadataHiddenAt(session, item.domain, item.fact.authorTime ?? 0)
-  const header =
-    !sealMetadata && item.authoredView !== undefined
-      ? buildSignedOuterNoticeHeader({
-          fact: item.fact,
-          group,
-          epoch,
-          epochKey,
-          view: item.authoredView,
-          signer: session.identity,
-          ...(item.overrideNoticeTags !== undefined ? { overrideTags: item.overrideNoticeTags } : {}),
-        })
-      : undefined
-  return encryptFactForGroup({
-    fact: item.fact,
-    authorSigningSeed: session.identity.signingSeed,
-    groupKey: epochKey,
-    epoch,
-    sealMetadata,
-    ...(sealMetadata ? { pseudonymSeed: session.pseudonymFor(group, epoch) } : {}),
-    ...(header !== undefined ? { outerNoticeHeader: header } : {}),
+/** A write of this device said again at another time (`LogSession.#writeAgain`): the same request, a new entry. */
+export async function signAgain(session: LogSessionAuthoringAccess, domain: string, made: readonly ReturnType<typeof openOwn>[]): Promise<PendingOutboxItem[]> {
+  const rows = await signOwn(session, made.map(({ open }) => ({ domain, open })))
+  return made.map(({ entry }, i) => ({ domain, factId: entry.id, entry: { ...entry, copy: rows[i]!.copy }, row: rows[i]! }))
+}
+
+/**
+ * Private writes that wait in the outbox, each sealed for the newest epoch this device has a key of, under one
+ * signature: one written without a key, or before a rotation. Its id stays. The copy before stays too where the log still
+ * takes it: a link may have it, and a signer may have listed it.
+ */
+export async function sealForNow(session: LogSessionAuthoringAccess, items: readonly PendingOutboxItem[]): Promise<void> {
+  const old = items.flatMap(item => {
+    const { row } = item
+    if (row.label === 'public') return []
+    const newest = session.getGroupKey(row.label)
+    if (newest === null || (metadataHiddenAt(session, row.domain, row.at) && session.pseudonymFor(row.label, newest.epoch) === null)) return []
+    const sent = row.entry === undefined ? null : decodeAnyEntry(row.entry)
+    return sent === null || ('sealing' in sent && sent.sealing.epoch < newest.epoch) ? [{ item, sent }] : []
   })
+  const rows = await signOwn(session, old.map(({ item: { row } }) => ownEntryOf(row)))
+  for (const [i, { item, sent }] of old.entries()) {
+    const row = { ...rows[i]!, ...(item.row.unsent === true ? { unsent: true as const } : {}) }, before = item.row.copy
+    // Refused or taken back meanwhile: it isn't held any more
+    if (session.entries.row(item.domain, before) === undefined) continue
+    item.row = row
+    item.entry = { ...item.entry, copy: row.copy }
+    session.entries.hold(item.domain, row, item.entry)
+    if (sent === null || !('sealing' in sent) || sent.sealing.epoch < session.lowestEpochAt(row.label, row.at)) session.entries.forget(item.domain, [before])
+    if (session.store !== null) await session.store.putSealedAgain(item)
+  }
 }
 
-/** Public content roots declared by `facts` (including previews) that are held locally and not yet known held by the host. */
-export async function unpublishedDeclaredRoots(session: LogSessionAuthoringAccess, facts: readonly SignedFact[]): Promise<string[]> {
+/** Public content roots declared by entries of `domain` (including previews) that are held locally and not yet known held by the host. */
+export async function unpublishedDeclaredRoots(session: LogSessionAuthoringAccess, domain: string, entries: readonly LogEntry[]): Promise<string[]> {
   const cas = session.modulePrograms?.options.cas
   if (cas === undefined) return []
-  const roots = new Set<string>()
-  for (const fact of facts) {
-    for (const root of declaredContent(fact)) {
+  const roots = new Set<string>(), label = domainLabel(session.domainSpecs.get(domain))!
+  for (const entry of entries) {
+    for (const root of declaredContent(entry, label)) {
       if (!session.hostHolds.has(root)) roots.add(root)
     }
-    for (const p of [...previewsOf(fact), ...previewsOfWrites(fact)]) {
+    for (const p of previewsOf(entry)) {
       const hash = p.ref.startsWith('cas:sha256-') ? p.ref.slice('cas:sha256-'.length) : null
       if (hash && !session.hostHolds.has(hash)) roots.add(hash)
     }
@@ -630,19 +575,19 @@ export async function unpublishedDeclaredRoots(session: LogSessionAuthoringAcces
 }
 
 /**
- * Put the content facts declare (`declaredContent`) on the log before they go out, when
- * this device holds it: the service refuses a fact whose declared content it lacks
+ * Put the content that entries declare (`declaredContent`) on the log before they go out, when
+ * this device holds it: the service refuses an entry whose declared content it lacks
  * (`CONTENT_UNAVAILABLE`). Content this device lacks, or may not put, is left for the service to judge.
  */
-export async function publishDeclaredContent(session: LogSessionAuthoringAccess, facts: readonly SignedFact[]): Promise<void> {
-  const available = await unpublishedDeclaredRoots(session, facts)
+export async function publishDeclaredContent(session: LogSessionAuthoringAccess, domain: string, entries: readonly LogEntry[]): Promise<void> {
+  const available = await unpublishedDeclaredRoots(session, domain, entries)
   if (available.length === 0) return
   try {
     // One graph walk, host probe and bounded upload stream for the whole submission.
     await session.publishContent(available)
   } catch {
     // An incomplete tree or a refused root must not prevent its siblings reaching the
-    // service. The service still decides whether each fact has all its content.
+    // service. The service still decides whether each entry has all its content.
     if (available.length === 1) return
     for (const root of available) {
       if (!session.hostHolds.has(root)) await session.publishContent([root]).catch(() => undefined)
@@ -651,14 +596,14 @@ export async function publishDeclaredContent(session: LogSessionAuthoringAccess,
 }
 
 /**
- * What a write declares (`UnsignedFact.content`) beyond its parts: `extra`, and for a sealed
- * write the private content references its parts carry (`sealedPartContent`: encrypted manifest
+ * What a write declares beyond its parts: `extra`, and for a sealed
+ * write the private content references its parts carry (`sealedEntryContent`: encrypted manifest
  * roots, which the service stores and cannot read from the sealed parts). A sealed write never
  * declares a `cas:` reference by itself, since it may name plaintext: name one in `extra`.
  */
-export function declarations(_session: LogSessionAuthoringAccess, fact: Pick<UnsignedFact, 'label' | 'parts'>, extra: readonly string[] = []): readonly string[] {
+export function declarations(label: string, says: Pick<EntryDraft, 'commands' | 'says' | 'notes' | 'takes'>, extra: readonly string[] = []): readonly string[] {
   const ids = new Set(extra)
-  if (fact.label !== 'public') for (const id of sealedPartContent(fact.parts)) ids.add(id)
-  if (ids.size > MAX_FACT_CONTENT) throw new Error(`FACT_CONTENT_TOO_LARGE:${ids.size}>${MAX_FACT_CONTENT} (declare at most MAX_FACT_CONTENT content ids)`)
+  if (label !== 'public') for (const id of sealedEntryContent(says.takes === undefined ? says : readEntry(says.takes))) ids.add(id)
+  if (ids.size > MAX_ENTRY_CONTENT) throw new Error(`ENTRY_CONTENT_TOO_LARGE:${ids.size}>${MAX_ENTRY_CONTENT} (declare at most MAX_ENTRY_CONTENT content ids)`)
   return [...ids].sort()
 }

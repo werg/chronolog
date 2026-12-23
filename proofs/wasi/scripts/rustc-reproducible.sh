@@ -1,20 +1,23 @@
 #!/usr/bin/env bash
-# RUSTC_WRAPPER for proofs/wasi: the shared proofs/common wrapper (path remapping, metadata
-# normalization for the shared proof crates), plus the same metadata normalization for this
-# workspace's own crates (chronolog-wasi-*), whose absolute path dependency IDs Cargo would
-# otherwise hash into the reference and jet images. The shared script is hashed into the pinned
-# sequence images' build inputs, so this workspace extends it here rather than editing it.
+# RUSTC_WRAPPER for proofs/wasi. Paths are remapped, so none reaches a panic message. Cargo also
+# hashes the absolute path of a path dependency into -C metadata: this workspace's own crates get
+# metadata from their name and version instead, or the images would differ per checkout.
 set -euo pipefail
-wasi_rustc="$1"
+rustc="$1"
 shift
+flags=("--remap-path-prefix=${CARGO_HOME:-${HOME}/.cargo}=/chronolog/cargo")
+if [[ -n "${CARGO_MANIFEST_DIR:-}" && -n "${CARGO_PKG_NAME:-}" ]]; then
+  flags+=("--remap-path-prefix=${CARGO_MANIFEST_DIR}=/chronolog/rust/${CARGO_PKG_NAME}-${CARGO_PKG_VERSION:-0}")
+fi
 if [[ "${CARGO_PKG_NAME:-}" == chronolog-wasi-* ]]; then
-  wasi_args=()
+  # Unlike many rustc flags, metadata values accumulate rather than override.
+  args=()
   while (( $# )); do
     if [[ "$1" == '-C' && "${2:-}" == metadata=* ]]; then shift 2
     elif [[ "$1" == -Cmetadata=* ]]; then shift
-    else wasi_args+=("$1"); shift
+    else args+=("$1"); shift
     fi
   done
-  set -- "${wasi_args[@]}" "-Cmetadata=${CARGO_PKG_NAME}-${CARGO_PKG_VERSION:-0}"
+  set -- "${args[@]}" "-Cmetadata=${CARGO_PKG_NAME}-${CARGO_PKG_VERSION:-0}"
 fi
-exec "$(dirname "${BASH_SOURCE[0]}")/../../common/scripts/rustc-reproducible.sh" "$wasi_rustc" "$@"
+exec "$rustc" "$@" "${flags[@]}"

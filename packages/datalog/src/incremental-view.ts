@@ -1464,7 +1464,7 @@ export class IncrementalDatalogViews {
     return bucket === undefined ? undefined : bucket.tuples
   }
 
-  /** JSON-safe projection of `lookup()` for reducer sandboxes (`ctx.importLocalView`). */
+  /** JSON-safe projection of `lookup()`. */
   lookupJson(relation: string, key: string | Uint8Array): readonly (readonly unknown[])[] | undefined {
     const tuples = this.lookup(relation, key)
     if (tuples === undefined) return undefined

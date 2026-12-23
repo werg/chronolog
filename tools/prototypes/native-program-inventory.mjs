@@ -172,7 +172,7 @@ export function inspectNativeContinuationModule(bytes) {
   const memories = [], tables = [], dataSegments = [], elementSegments = []
   const controlIndices = new Map(), controlsFound = new Map(), exportsByName = new Map()
   const state = { callable: false, segmentUse: false }
-  let importedFunctions = 0, start = null, sections = 0, slots = 0, abiBytes = 0
+  let importedFunctions = 0, start = /** @type {number | null} */ (null), sections = 0, slots = 0, abiBytes = 0
   const signature = type => {
     const count = type.count(1024)
     if ((slots += count) > 262_144) fail('TYPE_LIMIT')

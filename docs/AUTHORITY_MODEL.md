@@ -43,7 +43,7 @@ Summary:
 
 | Principal | Id | Comes from |
 |---|---|---|
-| Device key | `pid:<principalId>`: SHA-256(`chronolog/principal/v1` ‖ ML-DSA-65 key), 32 bytes. This is the ledger's id and the one `authority-hooks.ts` already uses. | `join`, `admit`, invite redemption, `recover` |
+| Device key | `pid:<principalId>`: 32 bytes, SHA-256(`chronolog/principal/v2` ‖ CBOR of [scheme, key]). The ledger and programs use the same id. | `join`, `admit`, invite redemption, `recover` |
 | Account | `acct:<accountId>` | A join attestation from a trusted issuer binds a device to it (`acts_as`). An agent account is an account whose issuer marks it `agent`. |
 | Pseudonym | `pn:<id>` | A key group's pseudonym list (`group_pseudonyms`). It acts only inside that key group's domains (§6.4). |
 | Group | `grp:<name>` | `group` and `group_member` facts. Members are principals or other groups. Nesting is at most 4 deep and acyclic; the fold refuses a member that would break either. |
@@ -97,16 +97,16 @@ gives to different people. Merging any of them would force a page to over-grant.
 
 | Capability | On | Allows | Replaces |
 |---|---|---|---|
-| `read` | domain, key group, branch | key delivery (lockboxes), notices, lockbox fetch, branch reads, `display_name`/`handle` for oneself, `wrap_key`, bad-notice reports | action `read` |
+| `read` | domain, key group, branch | key delivery (lockboxes), lockbox fetch, branch reads, `display_name`/`handle` for oneself, `wrap_key` | action `read` |
 | `write` | domain, topic | authoring facts there | action `write` |
 | `admit` | any target | admitting keys, grants, invites, join approval/decline, group membership, `member_wrap_key`, tightening admission. Always together with dominance (§2.5). | action `admit` and the `STRONG_ROLES` switch |
 | `courier` | key group | `group_epoch`, `group_pseudonyms`, delivering lockboxes | action `deliver_keys` |
 | `bind` | page, domain, topic | `bind`, `release`, `unrelease`, `import` | action `bind` |
-| `govern` | page | rule set, role definitions, the capability catalog, quorum, domain lane/finality/privacy/registry declarations, admission widening, delegations, guardians, retention, `route`, `target_policy`, `guest_limits` | action `admin` (today held only by owner) |
+| `govern` | page | rule set, role definitions, the capability catalog, quorum, domain finality/privacy/registry declarations, admission widening, delegations, guardians, retention, `route`, `target_policy`, `guest_limits` | action `admin` (today held only by owner) |
 | `seal` | any target | freezing a sealable thing (§2.7) | the `has('admin')` check on `seal` |
 | `anchor` | domain | signing anchor, settlement and finality statements. A verifier's signer or committee context is `holders('anchor', domain:d, cut)`. | "owner or admin" in `DEFAULT_SETTLEMENT` and role-based committees (offline policies stay key lists, §8) |
 | `decide` | domain | deciding derivations | `derivation_deciders.roles` |
-| `moderate` | page, domain | `ban`, `withdraw`, `bad_notice_confirm` | `has('admin')` on these |
+| `moderate` | page, domain | `ban`, `withdraw`, `hide` | `has('admin')` on these |
 
 **`decide` judges a claim under the latest authority, on purpose.** A replica takes an execution
 claim only while its signer holds `decide` on the domain under the latest authority it holds. The
@@ -128,6 +128,9 @@ refuses a claim only from a key that has not joined and may not sign it.
 Declaring one needs `govern`, and installing a template declares its own. `defaultRoles` adds the
 name to those role definitions as ordinary role data, which can be edited later. A name that is
 neither runtime nor declared is still the program error `capability:unknown`, never a silent no.
+`ctx.can` and SQL `chronolog_can()` answer declared names today, on the page: a grant on one topic
+is not seen, until programs ask the evaluator with a target (§5). Whoever grants a role holds its
+capabilities (§2.5), so a declaration normally names `owner` among its `defaultRoles`.
 Runtime names have no dot, so the two kinds cannot collide. The standard namespaces are `os.*`
 (Chronolog OS), `tendriller.*` (host features, §7), `escrow.*` and `ledger.*` (contracts).
 
@@ -156,8 +159,8 @@ so every page starts with the same five roles:
 These reproduce today's chain: owner > admin > key-courier > writer > reader, with `admin`
 holding `bind`/`admit` and only `owner` holding today's `admin` action. `anchor` goes to owners
 and administrators, as the settlement signers do today (`DEFAULT_SETTLEMENT`: owners and admins).
-`moderate` and `seal` stay owner-only by default, as `ban`, `withdraw` and `seal` are today. A page that wants
-administrators to moderate adds `moderate` to `admin`, which is one data edit. There are two
+`moderate` and `seal` stay owner-only by default, as `withdraw`, `hide` and `seal` are today. A page that wants
+administrators to moderate (they may ban, by `admit`) adds `moderate` to `admin`, which is one data edit. There are two
 differences:
 
 - `courier` no longer implies `write`. The old chain gave couriers write only because ranks are
@@ -175,11 +178,31 @@ There is one grant per (subject, role, target). Granting again replaces `until`.
 
 **Dominance.** To grant, change or revoke role `R` on target `T`, the author must hold `admit` on
 `T` and every capability in `R` on `T`. Revoking a device or banning a principal is a whole-subject
-action: the author must hold every capability the subject holds anywhere. Lifting a ban is the
-same action, judged as if the ban were lifted (a banned principal acts as nothing). Adding a member to
+action: the author must hold every capability the subject holds anywhere. For an account that is
+what the account holds and what each of its devices holds, since a role mostly sits on the device
+(devices already removed don't count). Lifting a ban is the same action, judged as if the ban were lifted (a banned principal acts as nothing). Adding a member to
 group `G` means holding every capability `G` holds (`subject_cap(G, …)`, which is small).
 Invites (`invite` with role, target, `maxUses`, expiry) and join approval follow the same rule
 when they are created.
+
+**An account the page names has the role named there, and nothing beside it from `@signed-in`.** A grant to `acct:<id>` on the page
+names it. From then on what `@signed-in` is granted *on the page* no longer counts for that account. It goes by the grant, not by the clock:
+whoever was let in until Friday is no mere visitor from Saturday on. Three things follow:
+
+- What `@signed-in` is granted on a topic, a branch or a domain is for every account, named or not. A group or an organization names nobody.
+- Naming an account that so far had more through `@signed-in` takes that away, so the granter has to hold it, as with a revocation.
+- Revoking an account's last role on the page makes it one like any other that signs in. To keep somebody out, ban the account in the same fact.
+
+**An accepted invitation is the account's.** The fact that uses it up (`[join, redeem]`) gives its role to the account, not to the device. Every
+further device of that person comes in with a plain `join`, and nobody else has to be online for it.
+
+- The host's attestation can name the invitation (`inviteId`, signed with the rest). Such a `join` counts only in one fact with that redemption,
+  so nobody comes in as a mere visitor with an attestation that was given for an invitation.
+- An account uses an invitation once, on however many devices. Afterwards it gives nothing again: a role taken away stays away.
+- It gives and never takes. Whoever is in already and has all that its role has uses nothing up and isn't named by it.
+- Somebody without an account has the role as a key. Once that device signs in, the role goes to the account.
+- Where the page approves who comes in, the request keeps the account, the invitation and its role, and the approval gives it to the account. The
+  default role is only for an account that the page doesn't name.
 
 This reproduces every `STRONG_ROLES` branch:
 
@@ -236,6 +259,7 @@ group_closure(G, Ancestor, Until)        // bounded: depth ≤ 4, acyclic by fol
 The evaluator (§5) answers `can(P, C, T, at)` by lookup:
 
 ```
+# without @signed-in's grants on the page where the page names acct(P) (§2.5)
 subjects(P, at) = {P} ∪ {acct(P)} ∪ groups(P or acct(P)) closed over group_closure
                   ∪ attested org groups ∪ {@signed-in if attested} ∪ {@anyone}
 can(P, C, T, at) = P not revoked/banned at at
@@ -261,7 +285,7 @@ Seals stay, and gain these resources:
   or a sealed sovereign domain.
 - `govern` on `page` freezes the whole authority (a "sealed set").
 
-The existing ones stay: `bind`, `release`, `lane`, `finality`, `privacy`, `authority_rules`,
+The existing ones stay: `bind`, `release`, `finality`, `privacy`, `authority_rules`,
 `registry:<name>`, plus `uses` (a domain's registry names). Sealing needs `seal` on the target plus
 dominance over what it freezes.
 
@@ -271,7 +295,8 @@ rotates. A binding has a revision: 0 when bound, and up by one on every accepted
 rebind's `from` must name the current program hash and revision. A stale or replayed rebind is
 then refused, even after an A → B → A round trip has made its program hash current again. The
 program hash includes the ref the binding's interpreter name resolves to, so a rebind that changes
-only the interpreter also moves the revision ([sovereign domains](SOVEREIGN_DOMAINS.md) §4). `SealRatchet.tla` models these rules over bind, rebind,
+only the interpreter also moves the revision. A binding that names several topics has one revision, and
+a seal on any of its names holds for all of it ([sovereign domains](SOVEREIGN_DOMAINS.md) §4). `SealRatchet.tla` models these rules over bind, rebind,
 registry entries and seals. The seal-ratchet theorems in `ChronologCore.lean` §3 prove them over
 any fact sequence.
 
@@ -284,7 +309,7 @@ These stop naming roles in their own fields and become grants:
 | attested preset with `defaultSelfAdmitRole` | `grant(@signed-in, writer, page)` |
 | `account_role(A, R)` | `grant(acct:A, R, page)` |
 | `owner_grant` | the creator account's `owner` grant (genesis) |
-| `default_join_role` | admission setting `defaultRole`: the role an approval grants when the approver names none |
+| `default_join_role` | admission setting `defaultRole`: the role an approval grants when the approver names none and the page doesn't name the account yet |
 | open preset with `openRoles`, `open_roles`, `open_join` | `grant(@anyone\|@signed-in, <role>, page)`. A visitor's first write lands at once and joins the page: replicas and the service judge it a member's write under the role (no guest budget) because a grant on the page itself gives it `write`, and the visitor's session sends its `join` beside that write (never ahead of it) so it is listed and sealed keys. No approval step and no wait. |
 | `org_group_role(G, R)` | `grant(org:G, R, page)` |
 | `group_policy` (roles/owners/accounts/principals/prefixes) | `target_policy(keys:<g>, inherit:false)` plus `read` grants on `keys:<g>` (the cut limits read on a key group, §2.2). Account prefixes become an attested org group or a named group. |
@@ -292,7 +317,7 @@ These stop naming roles in their own fields and become grants:
 | `guest_writes` (`who`, `topics`, `limits`) | `grant(@signed-in\|@anyone, <role>, topic:<t>)`. A key that has not joined and holds `write` only on topics is a guest: its write lands at once as a guest's (`tx.guest`, its credential's account) and joins nothing. `guest_limits` (rate limits per key, account and log) stays host-enforced intake data, not authority. Whether a visitor's write is a member's or a guest's is read from the grants (page or topics), never from whether the key joined before; either way its execution claims need `decide`. |
 | `derivation_deciders` | `decide` |
 | `delegate(alias, maxRole)` + view `{role}` | `delegate(alias, map: {sourceRole: localRole}, max: role)`. Imported entries become grants with the source's expiry, capped by dominance under `max`. Tendriller's team roster, Home people and agents all arrive this way. |
-| `quorum` with `approvers.roles`, `QUORUM_APPROVER_ROLES` | `quorum({gated: [caps], threshold, approvers: <subject>})`. An assertion whose required capability is in `gated` becomes a proposal. `approvers` is a group or `holders:<cap>`. Each account counts once. The default is `gated: ['govern']`, `approvers: 'holders:govern'`. |
+| `quorum` with `approvers.roles`, `QUORUM_APPROVER_ROLES` | `quorum({gated: [caps], threshold, approvers: <subject>})`. An assertion whose required capability is in `gated` becomes a proposal. `gated` may also name `@anyone`, `@signed-in`, organizations and `@invite` (below). Giving or taking back a role, or an invitation to one, requires `admit` and every capability of the role. `approvers` is a group or `holders:<cap>`. Each account counts once. The default is `gated: ['govern']`, `approvers: 'holders:govern'`. |
 | `guardians.role` | Deleted. A recovered device joins its account and gets the account's grants. A key-only principal's grants move to the recovered key with `recover`. |
 | keyring `accountId` (`keyring:<scope>`) | Becomes `keyringScope`. A keyring (`enrollKeyring(keyring, { scope, role? })`: keys derived from a passkey's secret or a recovery code, held for a later device) is a backup holder, not an account's device: `admit` names its scope (`recovery`, `invite:<id>`) instead of an account, as a label through which it holds nothing (`keyrings({ scope, accountId })` lists them; `revokeKeyring` takes one back). It is `reader` unless told otherwise; another role (an owner keyring) the enroller must be able to grant, through the quorum where the page has one. A key never is both a keyring and an account's device (`AUTHORITY_KEYRING_ACCOUNT`: no account binding, no sign-in), and keeps its scope until removed (`AUTHORITY_KEYRING_SCOPE`). Grants and group memberships name a scope's keyrings as `keyring:<scope>`. `keyring:` names no account: an `admit` under a `keyring:<scope>` account is refused (`AUTHORITY_KEYRING_ACCOUNT`), and `enrollKeyring` with an account label throws `KEYRING_SCOPE_REQUIRED`. No log carries the old form (ledger-cr starts a fresh storage revision), so nothing migrates it. |
 
@@ -344,6 +369,20 @@ the page approved for that account does. Other owners do not, and nobody else ad
 keeps its owner grant and is never banned. While the key is in, only it changes that grant; once it is out, the
 account's devices that hold `govern` do. A removed key neither opens nor drops a restore of the page.
 
+**What a quorum gates besides capabilities.** `gated` may also name people nobody lists: `@anyone`,
+`@signed-in`, one organization (`org:<kind>:<id>`), every one of them (`org:*`), and `@invite`, whoever
+takes an invitation. A fact that would give them more than they hold is then refused
+(`AUTHORITY_QUORUM_REQUIRED`) unless it is an approved proposal's. What counts is what they hold on
+each target before and after the fact, whatever it does: grant something, put a group into another, add a
+capability to a role, let inheritance through, move a topic to another domain, make a right last longer,
+or let people in without approval. So of two changes that open a page only together, each harmless
+alone, the later one needs the quorum. For `@invite` it is a new invitation, one for more people or a
+longer time, and whatever gives an open one's role more. Taking something away never needs the quorum.
+
+- Whoever signs in with an organization is signed in: what `@signed-in` gets, the organization gets.
+- While a page has a quorum, only a proposal changes or lifts it, whatever it gates. The proposal is
+  judged as its proposer's, so that person holds `govern` or the quorum gates it.
+
 **When only the quorum lets a device in**, `approvalByProposal()` says so, to the waiting device about itself
 and to approvers about any device:
 
@@ -354,6 +393,263 @@ and to approvers about any device:
 | `AUTHORITY_QUORUM_LOCKOUT` | A quorum is set that its approvers cannot reach. A person counts once, with all their devices and keyrings | |
 | `AUTHORITY_DEVICE_RETURNED` | An older device acts against one that came in through a keyring | The reason names the keyring's scope; `LogMember.returned` the keyring |
 
+### 2.9 Changes that wait
+
+A domain can name a waiting time, `noticeMs`. Then nobody changes its rules from one moment to the next, not even everybody together: a
+change that has been decided waits that long, and everybody sees it. That makes the domain a ledger's: people keep something in it, and
+can leave before the rules change.
+
+**Every act of the authority does one of two things in such a domain: it waits, or it reaches no outcome.** There is no third kind. An
+entry can be final before the authority is closed up to its date ([finality](FINALITY.md)), so an act that holds at once and arrives late
+with an earlier date would otherwise turn a payment round that somebody already relies on. Hence:
+
+- **`domainRules` is everything of the authority that can reach an outcome** (`packages/peer-session/src/authority-changes.ts`): the
+  programs, the order, finality, what the domain may use, and who decides about these. An act that changes it waits.
+- **An entry for a batch program is judged by neither the log's `write` nor its guest limits.** The program decides who may do what, by a
+  list of its own. A service may slow down what it lets in, and that is all. So nobody can freeze somebody's money through the page: not
+  by removing a device, not by a ban, not by taking a grant away.
+- **An entry counts whatever epoch it is sealed under.** Whoever joins later is sent the keys of every epoch, not only of the current
+  one. A device that still lacks one of them waits for it, like for any content it lacks, and never comes to another verdict.
+- **A page's own program in such a domain** still asks for `write` and for roles. Its entries are therefore final only behind the
+  authority's cut, never earlier.
+- **Who decides about the rules is itself a rule, and waits.** Otherwise two thirds could first make themselves one and then do as they
+  like. *A stolen key is the exception that needs none:* its own person removes it at once, and so does the governors' quorum. Its
+  account keeps its place, and the number of voices needed is counted from all governors, so nobody gains by removing others.
+
+The table says what becomes of each relation. It is the one in the code, where a relation without a row does not compile, and the test
+goes through every row with an act of each kind.
+
+| Relation | | Why |
+|---|---|---|
+| `bind` | waits | the program of a topic, and its config |
+| `rebind` | waits | the program of a topic, and its config |
+| `registry_entry` | waits if | the domain uses the name; otherwise no program of the domain names it |
+| `domain_uses` | waits | which interpreters and ways of finality the domain may use |
+| `track` | waits if | the rule follows programs or ways of finality; otherwise it follows pages or notes only |
+| `track_activate` | waits if | what it installs is a program or a way of finality; otherwise it installs a page |
+| `import` | waits if | a tracked channel installs a program with it, or it names somebody whom the page lets change the rules only as anybody signed in; otherwise a ledger's program reads no other log |
+| `domain_finality` | waits | who makes the domain final |
+| `signers_ask` | at once | it only asks: it takes another key, or days, to make a step of it |
+| `signers_say` | waits if | it makes the step that changes who closes the domain; otherwise it is one word of several, or the step changes who signs for something else |
+| `domain_privacy` | waits | who can read the domain |
+| `history_retention` | waits | how long anybody can check the past |
+| `authority_rules` | waits | the rules by which rights are derived, and their hooks |
+| `seal` | waits if | it freezes a rule; otherwise it freezes a page |
+| `quorum` | waits | how many decide, and who |
+| `guardians` | waits | who can give a lost device back its rights |
+| `role` | waits if | somebody who may change the rules holds it, or would by it; otherwise it gives no say over the rules |
+| `capability` | at once | a page's program may ask for it, and a ledger's reads no roles |
+| `grant` | waits if | the role may change the rules, or the page names by it somebody who may change them as anybody signed in; otherwise it gives no say over the rules and takes none |
+| `revoke_grant` | waits if | the role may change the rules, or the page names somebody no longer who may then change them as anybody signed in; otherwise it takes no say over the rules and gives none |
+| `group_member` | waits if | the group may change the rules; otherwise the group has no say over the rules |
+| `target_policy` | waits if | it cuts off a say over the rules, or lets it through; otherwise it cuts off no say over the rules |
+| `delegate` | waits if | the other log could name somebody who may change the rules, or names somebody who may as anybody signed in; otherwise the other log can give no say over the rules and takes none |
+| `invite` | waits if | whoever takes it may change the rules, or could before as anybody signed in; otherwise it gives no say over the rules and takes none |
+| `approve_join` | waits if | the role it gives may change the rules, or the page names by it somebody who may change them as anybody signed in; otherwise it gives no say, and a device signs in a ledger by the ledger's own list |
+| `ban` | waits if | one alone bans somebody with a say over the rules; the governors' quorum does it at once; otherwise it does not count for a ledger's entries |
+| `revoke_device` | waits if | one alone removes another governor's device; its own person or the governors' quorum does it at once; otherwise a ledger's entries go by the ledger's own list of devices |
+| `remove_person` | waits if | the person has a say over the rules, or would have one as anybody signed in; otherwise a ledger's entries go by the ledger's own list of devices |
+| `revoke_keyring` | waits if | one alone takes back a keyring of another governor, or one that is nobody's and has a say itself; its own person or the governors' quorum does it at once; otherwise nobody loses a way back to a say over the rules |
+| `recover` | at once | carries out the guardians, whom the log named, give back what the lost device held |
+| `redeem` | at once | carries out the invitation, which waited if it had to |
+| `propose` | at once | carries out nothing by itself: what it proposes has rows of its own |
+| `endorse` | at once | carries out nothing by itself: what was proposed has rows of its own |
+| `withdraw_proposal` | at once | the rules stay as they are |
+| `admit` | at once | it gives no say: that takes a grant, and a device speaks for an account only once its person let it in |
+| `join` | at once | it gives what the account holds already |
+| `open_join` | at once | it gives what everybody holds already |
+| `revoke_invite` | at once | somebody does not come to a say; nobody loses one |
+| `decline_join` | at once | the rules stay as they are |
+| `admission_mode` | at once | how one comes to a page, not what one may do there |
+| `approval_scope` | at once | how one comes to a page, not what one may do there |
+| `default_role` | at once | it gives nobody anything: the approval that uses it has its own row |
+| `guest_limits` | at once | a ledger's entries are not counted against them |
+| `recovery_request` | at once | it only asks |
+| `recovery_share` | at once | it only hands on a share |
+| `cancel_recovery` | at once | the rules stay as they are |
+| `seat_secret` | at once | it changes how somebody shows a right, not who holds one |
+| `new_seat` | at once | the person counts as somebody new, and may do what they could before |
+| `refresh` | at once | it writes anew what holds already |
+| `audience` | at once | it is a question others may ask, and gives nobody an answer |
+| `withdraw` | refused | nobody takes an entry out of a ledger, not even its author |
+| `hide` | at once | the content goes and the outcome stays |
+| `release` | at once | the page, not the program |
+| `unrelease` | at once | the page, not the program |
+| `route` | at once | which page somebody sees |
+| `branch_policy` | at once | which page somebody sees |
+| `display_name` | at once | a name decides nothing |
+| `wrap_key` | at once | it decides who can open an entry, not what it does |
+| `member_wrap_key` | at once | it decides who can open an entry, not what it does |
+| `group_epoch` | at once | an entry counts whatever epoch it is sealed under |
+| `group_pseudonyms` | at once | it decides how authors are shown |
+| `circle` | at once | it decides who can open a cell, and gives no say |
+
+*Open:* who validates can be named by a role (`domain_finality` with `roles`). A grant of that role then waits, as the table has it.
+Whether a member who takes a seat by a rule in force needs no waiting is for the consensus to say.
+
+### 2.10 Rights that others can check
+
+Another log, a page or a Space often asks one thing only: may this device do that here? It holds a signed root of the log and wants a short
+proof, not the roster. For that the authority's state has two more shapes beside its registers. The fold writes them, and works out what stands in them with its own `can`:
+there is one rule for what somebody may do, not two.
+
+- **`seats`** is a list with one record of 64 bytes for each person: an account, or a key that acts for none. A keyring has no seat of its own.
+- **`audience/<name>`** is one row for each question: who holds all of these capabilities on this target?
+
+Between the two stand **cohorts**, numbered groups of people who come to their rights in the same way: a group, one role granted directly on one target, or what a list gives.
+Cohort 0 is everybody signed in, 1 the agents, 2 a key without an account. A seat says which cohorts its person is in, a row which cohorts are enough. So a grant to a group of 100,000
+writes the rows it touches and no seat.
+
+| An act | Writes |
+|---|---|
+| A right granted to a group or taken from it, a role changed, a target cut off | the audience rows it touches |
+| Somebody joins or leaves a group, a device comes or goes | that person's seat |
+| An audience declared, by whoever holds `govern` | its row |
+
+Each role asks for itself on the page, by its own name. A page declares up to 64 audiences more (`declareAudience`), with up to 8 capabilities each. A cohort stands in a row only if it
+gives *all* of them. Somebody who holds one through a group and another through a grant is not in it.
+
+**A seat's record is two digests:** one of 64 bytes that only a proof without a name opens, and the root of a small tree of salted slots, one for each device and each cohort. To show
+a right by name takes two slots, the seat's place in the list and the audience's row (`session.showRight`, `checkNamedRight`), under 1.5 KB. It tells the device, the number of the seat and the
+one cohort asked about. A person has room for 1,024 devices and cohorts together (`AUTHORITY_SEAT_FULL`). The bytes are in [STATE_TREE](STATE_TREE.md) §8.1, with vectors for TypeScript and Rust.
+
+**Ends** stand in seats and rows as whole minutes, rounded down, and whoever reads them compares. Nothing is written when one passes. `refresh` writes the seats of up to 256 people anew, where
+some of their cohorts have ended. Any member may.
+
+**`lost`** in a row is the time in ms of the last act by which anybody lost that right. Whoever let somebody in under an earlier root lets them stay without looking again as long as
+`lost` lies before the authority's **closed** cut that the earlier root names (`passStands`). At the same millisecond, or with a root that names no closed cut, they look again. It is
+never the time of an open root: a removal dated before it may still arrive.
+
+**Removing.** `removeDevice` takes one device and leaves the person the rest. `removePerson` takes all their devices and keyrings, what they were granted, and their groups. Neither a sign-in,
+nor a list, nor an invitation from before brings that person back; a new grant to the account does, or a new invitation. The seat keeps its number, and whoever returns gets it again.
+
+#### The two secrets of a seat
+
+A person can also show a right without saying who they are, and vote once without a name. For that their devices share two secrets in each log, made by the first one unasked:
+
+- **The changing one** is made anew when a device of the person is removed, which knows the old one. Until then the seat stands *vacant*: nobody can prove anything with it.
+- **The lasting one** never changes, so what somebody did once and for good stays done.
+
+`seat_secret` gives the log a digest of each, and the log makes the commitment that stands in the seat. The lasting digest comes with a seat's first secret and is refused ever after
+(`AUTHORITY_SEAT_SECRET`), whoever asks. In a join the two count only where the seat has none: a second device must not give a second vote. `secretSince` says since when a secret counts. A question takes only secrets from before
+it was asked, and at the same minute the answer is no (`secretCounts`).
+
+Each secret travels in a lockbox of its own, `seat:<its digest>`, which the service takes only between keys of one person:
+
+| | Goes to | So |
+|---|---|---|
+| Changing | the person's devices and the keyrings they keep | a new device has it with nobody else online |
+| Lasting | devices only; to a keyring only if the person picks it (`seatSecrets.keepLastingWith`) | nobody who can open a keyring finds what the person did without a name |
+
+- *No device or keyring left that holds the changing one:* the person asks for a new one (`seatSecrets.renew`). Rights by name work all the while.
+- *Lost the lasting one too:* nothing more can be done for good from this seat. Whoever may let the person in can give them a **new seat** (`newSeat`), and never they themselves: to everybody who counts
+  seats that is one person more. The old seat stands empty under its number, and `lost` moves for every right it led to.
+
+### 2.11 Who signs for the log
+
+Signatures of a log's devices make its roots, close its authority and, in somebody's Home, keep the list of their logs. Who may give them stands in lists, `roots`, `closings` and `list`, and
+`closings:<domain>` where a domain names its own. **Only a step changes them,** never a grant: a new device reads and writes at once and signs nothing until a step lets it in. All steps of a
+log form one chain, whatever they change, so two of them are never in force side by side unnoticed.
+
+The first lists come from the genesis. `closings` is whom the finality names. **`roots` is the creator's key alone unless `signers.roots` names others (`{ keys, quorum }`, one weight each), also where a service closes:** a new device believes only the genesis at first, and
+a service that signs roots could show it anything. `createLog` never puts one there by itself. The list counts for every domain, also for one with an order: whoever orders says which batches count, and `roots` what the state is
+after them. A key that orders is on no list, so a validator has a second key there. A list that nobody is on is refused.
+
+**One signature is enough for `roots` and `list`, also when more devices are on them.** How many are needed is a setting of the list that a step changes (`quorum`: `'any'`, `'majority'` or a number). In a log of a group it is as many as a step takes. `signers.list`
+names the first keys of `list` in the same way, and with `keys: []` the log never exports anything.
+
+After that three keys of the owner count: **the passkey, the recovery code, and more than half of the standing devices.**
+
+- **Two make a step at once. One alone waits** until whoever the log names (`signers.by`) has counted the days (`waitMs`, 7 days by default). It counts by its own clock, from when it saw a key behind the change, and gives
+  its word once after each list. Where nobody counts, one key alone waits for ever.
+- **A device and any of the three keys stop what waits.** Not a device alone: a thief who has unlocked one could stop an owner with only the paper code left, for ever.
+- **Helpers** with enough weight together are the recovery code, not a key beside it.
+- A keyring that is one of the owner's proofs signs nothing else, and only a step replaces it. The service's key is no part of "more than half".
+
+Every yes and every no is a fact of its own (`signers_ask`, `signers_say`), and names the step in force. The one that was missing makes the next.
+
+- **One ask waits under each key,** and a second one is refused (`SIGNERS_WAITS`). An ask with a device *and* a key behind it ends the others, since these two could stop them anyway. In two acts somebody with a copy of the
+  passkey would get in between.
+- **Nobody takes a yes back** with the same key, for the same reason.
+- **A step ends all that waits.** Whoever still wants it asks again, and the days begin again.
+
+**What devices do by themselves.** A person has several devices, and nobody should have to think of the lists.
+
+- **A device that governs the log and signs nothing asks to be let in,** with its own key alone (`{ admit }` of itself). That is no key's yes, so it holds nothing up and never happens by itself. Whoever lets such a device in with `admitMember` or `approveJoin`,
+  and is one of the owner's devices, asks along or says yes to it.
+- **No device says yes unasked** to what another one asked for.
+- `letSign(device, { proofs })` is for the dialog that adds a device: with passkey and code it signs at once, with one of them after the days. Nobody has to come back for it.
+- `removeDevice(device, { proofs })` and `removePerson` remove and make the step in one act. The service refuses what the removed device sends from then on. Everybody else does once the step holds, and `refusedFromMs` says when: now, a day to come, or
+  `null` if these keys are not enough. A device that signs nothing yet and removes another takes its place in the same step.
+- `whoSigns()`, `signersWaiting()`, `changeSigners(changes, { with, insteadOf })` and `answerSigners(ask, { no, with })` are for everything else.
+
+**Who orders a domain** is changed by a step too (`orders`), and by nothing else: the change has the domain's whole new finality in canonical bytes. One step can name several domains. A key that ordered here and was
+replaced never comes back, and a device of the log never orders. Refused is also a domain whose orderer stays the same, and one whose finality is sealed. Every step, whatever it changes, begins a new segment of the finality
+in each domain that has an order, and its orderer goes on under it ([sovereign domains](SOVEREIGN_DOMAINS.md) §2).
+
+**A log of a group.** `signers.need` says whose a log is. `null` is one owner, as above. With a number the log belongs to a group, and `need` of its `devices` make a step at once.
+
+- `need` is more than two thirds of them, in the genesis and after each step: 1 of 1, 2 of 2, 3 of 3, 3 of 4, 5 of 7. One who is gone or silent holds nobody up, and three of four replace them.
+- There are no proofs, no helpers and nobody who counts days. A no is no more than silence, until too few are left for a yes.
+- Each person is there with one device. When a member changes their device, that takes a step of the group: it removes the old one and lets the new one in. Accounts come after the genesis, so
+  there each key counts by itself.
+- **List two or three people more than a step needs,** such as 5 of 7. With 2 of 2 or 3 of 3 nobody may lose their device: then no step can be made any more, not even the one that replaces it.
+- Two proposals can be open at once, and a member may say yes to both. The first with enough yeses, in the order of the log, is the step.
+- **It says who governs, not who orders.** The same step can name who orders, and these may be other people.
+- `quorum({ gated, approvers: 'signers' })` has the same devices approve proposals, and as many as a step takes. So there is one list of who governs, and only a step changes it.
+- An owner becomes a group, and a group one owner, by an ordinary step (`{ need }`), by the rule of the list before it.
+
+**Going back.** Of two steps after the same list the one with more keys behind it counts, passkey and code before any other two, for as long as `waitMs` of the list before (`goesOver`). So a thief with the phone and the passkey
+has the page for a while and not for good. Between two with as many keys the first one stays, so in a group nothing goes back. What stands against each other are the keys of the former list, with its helpers.
+
+- `former` names the steps without both proofs that can still be gone back over. There are at most four; a further one is refused (`SIGNERS_FULL`) and never pushes out an older.
+- **As long as one stands there no wait gets shorter,** whoever asks. A thief's first step names proofs of their own, and with these they would have "both" for the second. Otherwise a shorter wait takes both proofs, or an ask that waited.
+- **Whoever asks for the stronger step names the step before the weaker one,** and so do those who say yes. It goes by the devices, proofs and helpers of then. Until it has more keys behind it than the weaker step, that one stays in force.
+- **Then all is as if the weaker step had never been:** the lists, whose votes end, and who orders each domain. Steps that came after it go with it. Votes, batches and exported views that stand on one of them count no more.
+  Everything else stays: a member who was let in meanwhile is still one, and has to be removed.
+- `signersBefore/<number>` keeps what a step changed, for as long as the log can go back over it. After going back an ask from before is not taken up again.
+- A reader who walks the chain from the genesis ends with the same step, by the same rule, if it is shown both (`walkSteps`). It is shown them in the order in which they were made.
+
+A step's hash covers the log, its number, the step before, the changes and each list by its own hash. So a reader follows one list with the hashes of the others. Each is the SHA-256 of canonical CBOR. A chain of seven with all their bytes
+is in `packages/authority/vectors/signers-v1.json`, for readers in other languages. `packages/authority/src/signers.ts` is the whole rule and knows neither clock nor
+log. A ledger keeps the lists of its people by the same one.
+
+### 2.12 Circles
+
+**Which one to take.** If a whole domain is only for certain roles or groups, make it private and cut off its inheritance; whoever governs the page can still read it. If a few members want to
+share single cells that nobody else can read, not even whoever governs the page, they start a circle.
+
+A circle is a key group like a private domain's: epochs, boxes and what makes a new key due are the same. Only who is in it is said differently. It is listed, by its own keepers, and on
+`keys:circle:…` nothing counts but that list and `read` on the page. No role, grant, group or quorum leads into one, and nothing can be granted, cut off or sealed there.
+
+`circle` says who is in it from now on, in three lists: `keepers`, `members`, `gone`. The first entry with a new id starts the circle. The id holds the starter's own, so nobody starts one under another's name.
+
+- **A keeper** adds and removes anybody. **A member** removes itself, and adds or removes other devices of its own person.
+- **Members are keys, not people.** Whoever governs the page can bind a key of their own to somebody's account, so an account must not be enough. A person's new device is in the circle once a
+  device that is in it, or a keeper, says so; signing in or being let in to the page does not do it. A recovery code can be a member too. Then a new device opens the cells with nobody else online.
+- **Whoever stops reading the page is out of every circle,** in the same step, and does not come back into one by coming back to the page.
+- **Every change of people makes a new key due.** Whoever makes the change makes the key with it. If somebody left by themselves or was removed from the page, any member who stays makes it, whichever
+  device is there first. Until then nobody's device seals anything more (`CIRCLE_KEY_DUE`).
+- **Without a keeper a circle only gets smaller.** `circlesLeftWithoutKeeper` names the circles this would happen to, for a page to ask first and offer to name another keeper. Afterwards the
+  members start a new circle.
+
+**For a page:**
+
+| | |
+|---|---|
+| `startCircle({ keepers, members })` | this device keeps it; name a person's every device |
+| `changeCircle(id, { keepers, members, gone })` | with a new key |
+| `circles()` | who is in which |
+| `sealFor(id, value, place)`, `openSealed(cell, place)` | a cell for its members, and what is in one. `place` is where it stands, the row and the column, say: put somewhere else it does not open |
+| `shareCircleHistory(id, member)` | who comes in reads what is sealed from then on; this hands them the earlier keys |
+
+A program sees a cell and not what is in it. It can ask whether the writer is in the circle, `ctx.can('circle:…')`, and in SQL `chronolog_can('circle:…')`, so a row's rule can say who may write such a cell:
+`chronolog_can(json_extract(NEW.salary, '$.circle'))`.
+
+**What others see.** Others on the page can see that a circle exists and who is in it, not what it's called or what's in it. Keep its name in a cell sealed for the circle. The service that keeps the page
+sees that too, and how long each cell is. Whoever was in a circle keeps what they have read. A member that has not heard yet that somebody left can still seal under the key they have. A copy of the page
+has the cells and not the circles.
+
 ## 3. Mapping every authority relation
 
 Every assertion has exactly one check, `can(author, cap, target)`, plus dominance where marked
@@ -363,22 +659,24 @@ Every assertion has exactly one check, `can(author, cap, target)`, plus dominanc
 |---|---|
 | `grant`, `revoke_grant`, `invite`, `revoke_invite`, `approve_join` | `admit` (T) + D |
 | `decline_join`, `member_wrap_key` | `admit` (page) |
-| `revoke_device`, `ban` | `admit` / `moderate` (page) + D over the subject; none for a device of the author's own approved account (`revoke_device`) |
+| `revoke_device` | `admit` (page) + D over the subject; none for a device of the author's own approved account |
 | `revoke_keyring`, and `revoke_device` of a keyring that is somebody's | None for its person; else `govern` (page). `admit` (page) + D for a keyring without `admit`, or one the author let in |
+| `ban`, and lifting one | `admit` or `moderate` (page) + D over the subject; for an account, over it and each of its devices not removed |
 | `group`, `group_member` | `admit` (page) + D over the group |
-| `role`, `capability`, `target_policy`, `quorum`, `delegate`, `guardians`, `history_retention`, `route`, `domain_lane`, `domain_finality`, `domain_privacy`, `registry_entry`, `authority_rules`, admission widening | `govern` (page) |
+| `role`, `capability`, `target_policy`, `quorum`, `delegate`, `guardians`, `history_retention`, `route`, `domain_finality`, `domain_privacy`, `registry_entry`, `authority_rules`, admission widening | `govern` (page) |
 | admission tightening | `admit` (page) |
 | `seal` | `seal` (T) + D |
 | `bind`, `release`, `unrelease`, `import` (non-relay) | `bind` (topic/branch/page) |
-| `import` (relay; its cut dated at most five minutes after the entry), `wrap_key`, `display_name`, `handle` (own), `bad_notice` | `read` (page) |
-| `group_epoch`, `group_pseudonyms` | `courier` (keys:g), or `write` for a stale group or one whose current epoch a reader's expiry passed (`group_epoch` only: the healing rule) |
-| `withdraw`, `bad_notice_confirm` | `moderate` (domain of the facts / page) |
+| `import` (relay; its cut dated at most five minutes after the entry), `wrap_key`, `display_name`, `handle` (own) | `read` (page) |
+| `group_epoch`, `group_pseudonyms` | `courier` (keys:g), or `write` for a stale group or one whose current epoch a reader's expiry passed (`group_epoch` only: the healing rule). For a circle's key: being in it |
+| `circle` | being one of its keepers, or a member for itself and its own person's devices; to start one, `read` (page) (§2.12) |
+| `withdraw`, `hide` | `moderate` (page) |
 | `handle` for another principal (moderation rename) | `moderate` (page) + D over the subject |
 | `join`, `redeem`, `recovery_*`, `propose`/`endorse`/`withdraw_proposal` | Unchanged: self-authenticating (attestation, invite key, guardian share, quorum membership) |
 
-**One encoding per state.** Each relation has one tuple form of fixed arity. `admit` is always
-`[key, account | null, keyring scope | null]`: an account or a scope, never both, and the decoder
-refuses any other arity (`AUTHORITY_MALFORMED`). The committed registers (`toRecord`, the
+**One encoding per state.** Each relation is written in one form, `[relation, { field: value }]`
+(ENTRY_FORMAT.md §12), and any other is refused (`AUTHORITY_MALFORMED`): an `admit` with both an
+account and a scope, an unknown field, a value written another way. The committed registers (`toRecord`, the
 `authority-index/v8` rows) hold every register whether it is empty or not. An unset scalar
 (`defaultRole`, `guestLimits`, `quorum`, `guardians`, `historyRetention`, `approvalScope`) takes its
 row with its unset value. So a state has exactly one root, whatever the history that reached it,
@@ -764,7 +1062,8 @@ two causes:
   history does not fold to (a forged snapshot, a removed key readmitting itself) drop the
   checkpoint and every domain checkpoint taken under it, and the device replays them from the
   history (`LogSession.authorityCheckpointWarnings` names why). Until that check ends, the device
-  trusts the signer's snapshot.
+  trusts the signer's snapshot, and only for the time from its cut on: a domain it holds from
+  before the cut waits for the history ([statements from a checkpoint](FINALITY.md#statements-from-a-checkpoint)).
 
 **Counters, asserted exactly in tests** at 1k and 10k members:
 
@@ -784,29 +1083,82 @@ The 10k cold open gets a budget test against the numbers above.
   preset.
 - **Rotations** under this design are incremental deltas, where the jet is a full re-evaluation.
 
-So the jet is deleted, in its own commit: `wasm-jet.ts`, `loadAuthorityJetModule`, the CDLG
-compiler, their tests, `authority-jet.wasm` and its manifest, `tools/build-authority-jet.mjs` and
-the `rust/authority-jet` crate. The jet's delegation workload stays as `delegation-workload.ts`
-for the Reference vs SQL/DBSP differential tests and the benchmarks. The numbers are in
-[PERFORMANCE.md](PERFORMANCE.md#authority-jet-measured-and-deleted).
+So the authority fold has no jet. `delegation-workload.ts` is the workload of the Reference vs SQL/DBSP
+differential tests and the benchmarks.
 
-## 11. Privacy: the roster and role definitions
+## 11. Privacy: who reads the rights
 
-- **Roster.** The roster is all grants, groups, handles, role definitions and the capability
-  catalog. It lives in the authority domain, and its `DomainPrivacy` decides who reads it:
-  - public (the default for open pages);
-  - `{group}` for members only (the default for private pages);
-  - sealed from the host (paranoid pages).
+The rights of a log are its authority domain: its genesis, members, accounts, roles, grants, groups, invitations,
+helpers and names, and the signers' statements on all of that.
 
-  Role definitions are not separable from the roster. A page that wants public roles and a
-  private roster keeps role definitions in genesis (public CAS data) and grants in a sealed
-  authority domain.
-- **The host** evaluates only what `hostView` lets it read. Otherwise it applies host gates only.
-- **Org groups** are visible to authority readers, as today. A page that does not want to reveal
-  org membership grants by account instead.
-- **Pseudonyms** get capabilities from key-group membership, never from roster grants. The roster
-  never lists them (§6.4).
-- **`explain`** reveals the path, so it is answered only for oneself or to holders of `admit`.
+### 11.1 The rule
+
+- **Anybody reads the rights of a log that has a public domain.** Whoever may read a page must be able to check who may
+  write on it.
+- **Where no domain is public, only readers of the log read them.** The service gives nobody else a page of them, not the
+  genesis, nor a name or key in the text of a refusal.
+- **One public domain opens the rights of all the others.** A log with a private domain and a public one shows anybody
+  who is on it, in which groups, and under what names. If who takes part is private, the public part belongs in a log of
+  its own.
+
+`isOpen(genesis, domain)` decides this in every place: at the service for each call, and between devices. It goes by the
+domains as the genesis has them, so a log that starts closed stays closed. The votes on a domain are as open as it is.
+
+The service itself always reads the rights, since it checks writes against them. An exported view
+(`publishExportedView`) is for anybody, and its genesis comes along so that a reader can check it. So a private log
+that exports a view shows its genesis.
+
+### 11.2 First join, then read
+
+Somebody who isn't on a closed log can only knock. `LogEntrance({ host, logId, identity })` does that, without a session:
+
+| Call | What comes back |
+|---|---|
+| `join(how, seat)` | the genesis and the sealed keys if the device is in now, or `genesis: null` while somebody has to let it in |
+| `standing()` | what the service says to this key about itself (below) |
+| `approveJoinWith(keyring)` | lets a waiting device in with the person's recovery code |
+| `requestRecovery`, `completeRecovery`, `cancelRecovery` | the way in by helpers, for the device that asks |
+| `approveRecovery(deviceHex)` | a helper's answer; a helper need not be on the log |
+
+`LogApplicationSession.open({ genesis, lockboxes })` then opens the log with what `join` brought.
+
+`standing` answers a request signed by the key that it is about: whether that key reads, waits, was removed or banned;
+its account, grants and the epochs of its own groups; where it waits, what lets it in; and where it helps or asks for
+help, that recovery. Nothing of it names anybody else, except to a helper the device that asks. A device that was removed
+also gets the entries up to its removal. With them its session ends in good order: a write that didn't make it is
+refused, and its person hears that.
+
+Everybody else gets the same words whatever they send (`UNAUTHORIZED: not on this log`), so that a refusal doesn't tell
+who is on the log.
+
+A device that isn't on the log yet dates its facts within the clock skew that the log allows
+(`FACT_STALE` with the service's time otherwise). Only a member's late write is a thing to keep.
+
+### 11.3 Between devices
+
+A device passes the rights on only to one that reads the log, and only while it reads the log itself
+(`LogSession.showsRightsTo`). Links between devices of a closed log are for its readers.
+
+### 11.4 Signed requests
+
+Every request that needs a right is signed by the device (`signHostRequest`) and names what it does, the log, its time,
+and whom it is made out to (`to`): the web origin the service was reached at, or in process the short name of the
+service's key. A service takes only what is made out to it (`REQUEST_ELSEWHERE`), so nobody who gets a request can use it
+at another. A host that serves over a network says where it is reached: `openLogServiceHost({ origins: ['https://…'] })`.
+
+A request to read serves one log for `REQUEST_FRESHNESS_MS` (five minutes). A session signs one,
+keeps it in memory only and uses it until shortly before it ends. What changes something is taken once. Each read is
+checked against the rights as they are at that moment, so a device that is removed reads nothing more, whatever it signed.
+
+The service goes by its own clock. A refusal for the time (`REQUEST_STALE:<now>`) tells it, and the device signs anew
+by it, once.
+
+### 11.5 What else is said, and to whom
+
+- **Org groups** are part of the rights. A page that doesn't want to show who belongs to an organisation grants by
+  account.
+- **Pseudonyms** get capabilities from key-group membership, never from grants. The rights never list whose they are (§6.4).
+- **`explain`** shows the path to a right, so it is answered only for oneself or to holders of `admit`.
 
 ## 12. Invariants, TLA+ and mutations
 

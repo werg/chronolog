@@ -1,0 +1,17 @@
+[workspace]
+resolver = "2"
+members = ["tree", "tree-wasm"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+publish = false
+license = "MIT"
+
+[profile.release]
+# A new device loads the module before it shows anything: `s` is a third smaller, and as fast within what a run varies
+opt-level = "s"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true

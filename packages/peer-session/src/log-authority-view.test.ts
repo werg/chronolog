@@ -1,10 +1,11 @@
-import type { SignedFact } from '@chronolog/kernel'
+import { said } from './entries.fixture.js'
 import { MemoryBytesStore } from '@chronolog/records'
 import { describe, expect, it } from 'vitest'
-import { AUTHORITY_DOMAIN, admitAs, authorityEvaluationCounters, createAuthorityFact, deviceSubjectOf } from './datalog-authority.js'
+import { AUTHORITY_DOMAIN, admitAs, authorityEvaluationCounters, createAuthorityEntry, deviceSubjectOf } from './datalog-authority.js'
 import { LogAuthorityView } from './log-authority-view.js'
 import { LogService, buildLogGenesis, createLog, createLogIdentity } from './log-session.js'
 import { encodeLogWire } from './log-wire.js'
+import type { LogEntry } from '@chronolog/kernel'
 
 /** A replica's authority fold (`LogAuthorityView`): facts at the tip extend it, others fold it again. */
 describe('the authority view', () => {
@@ -12,18 +13,18 @@ describe('the authority view', () => {
     const service = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
     const owner = createLogIdentity()
     const genesis = await createLog(service, { creator: owner, domains: [{ domain: 'feed', isDefaultDomain: true, topics: ['feed'] }] })
-    const base = (await service.pullAfter(genesis.logId, AUTHORITY_DOMAIN, '')).entries.flatMap(e => e.publicFact ?? [])
-    let t = Math.max(Date.now(), ...base.map(f => f.authorTime ?? 0))
-    const admission = (authorTimeMs: number): SignedFact => createAuthorityFact({
+    const base = (await service.pullAfter(genesis.logId, AUTHORITY_DOMAIN, '')).entries.flatMap(e => said(e.entry) ?? [])
+    let t = Math.max(Date.now(), ...base.map(f => f.head.at ?? 0))
+    const admission = (authorTimeMs: number): LogEntry => createAuthorityEntry({
       logId: genesis.logId, author: owner, authorTimeMs,
       assertions: admitAs(createLogIdentity().publicKeyHex, 'reader'),
-    })
+    }).said
     const facts = [...base]
     const view = new LogAuthorityView(genesis)
     view.ingest(base)
     // The view takes facts the caller verified: the work is the authority evaluations a fold makes
     const checks = () => authorityEvaluationCounters.evaluations
-    const ingestOne = (fact: SignedFact): number => {
+    const ingestOne = (fact: LogEntry): number => {
       facts.push(fact)
       const before = checks()
       expect(view.ingest([fact])).toBe(1)
@@ -40,8 +41,8 @@ describe('the authority view', () => {
       expect(encodeLogWire(view.latest().registers.toRecord())).toBe(encodeLogWire(full.latest().registers.toRecord()))
       expect(view.latestTimeMs).toBe(full.latestTimeMs)
       for (const at of [t - 30, t - 7, t]) expect(encodeLogWire(view.atTime(at).registers.toRecord())).toBe(encodeLogWire(full.atTime(at).registers.toRecord()))
-      const roles = { roles: ['owner', 'admin'] as const, keys: [], weights: new Map<string, number>() }
-      expect(view.signerSegments(roles)).toEqual(full.signerSegments(roles))
+      const roles = { roles: ['owner', 'admin'] as const, keys: [], weights: new Map<string, number>(), roleWeight: 1 }
+      expect(view.signerSegments(roles, Number.NEGATIVE_INFINITY)).toEqual(full.signerSegments(roles, Number.NEGATIVE_INFINITY))
     }
     same()
     // A fact dated inside the history is folded from the start, and agrees too
@@ -59,7 +60,7 @@ describe('the authority view', () => {
       [{ relation: 'grant' as const, subject: deviceSubjectOf(ada.publicKeyHex), role: 'admin', target: 'page', untilMs: t + 100 }],
       [{ relation: 'grant' as const, subject: 'grp:helpers', role: 'writer', target: 'page' }],
       [{ relation: 'group_member' as const, group: 'grp:helpers', member: deviceSubjectOf(ben.publicKeyHex), untilMs: t + 200 }],
-    ].map((assertions, i) => createAuthorityFact({ logId: genesis.logId, author: owner, authorTimeMs: t + 1 + i, assertions }))
+    ].map((assertions, i) => createAuthorityEntry({ logId: genesis.logId, author: owner, authorTimeMs: t + 1 + i, assertions }).said)
     const at = [t + 50, t + 100, t + 101, t + 200, t + 201]
     const held = [[true, true], [true, true], [false, true], [false, true], [false, false]]
     const order = [0, 1, 2, 3, 4]
@@ -68,7 +69,7 @@ describe('the authority view', () => {
       view.ingest(facts)
       for (const i of [...asked, ...asked]) {
         const table = view.grants(at[i]!)
-        expect([table[ada.publicKeyHex]?.includes('administrator'), table[ben.publicKeyHex]?.includes('writer')], `${asked.join()} at ${i}`).toEqual(held[i])
+        expect([table[ada.id]?.includes('administrator'), table[ben.id]?.includes('writer')], `${asked.join()} at ${i}`).toEqual(held[i])
         // As the check of a single right says
         expect([view.can(ada.publicKeyHex, 'bind', 'page', at[i]!), view.can(ben.publicKeyHex, 'write', 'page', at[i]!)]).toEqual(held[i])
       }

@@ -1,7 +1,7 @@
-import type { AuthorityRegisters } from './datalog-authority.js'
-import type { RegisterRowOrder } from './authority-index.js'
-import { decodeLogWire, encodeLogWire } from './log-wire.js'
+import { protocolMismatch } from '@chronolog/protocol'
+import { decodeLogValue, encodeLogValue } from './log-wire.js'
 import type { DomainLogGenesis } from './log-session-types.js'
+import { readGenesis } from './genesis-parts.js'
 
 /** Where a log service keeps each record in its `BytesStore`. */
 const seg = (part: string): string => encodeURIComponent(part)
@@ -22,62 +22,81 @@ export const LogStoreKeys = {
   authorityRows: (logId: string) => `log/${logId}/ar/`,
   ingress: (logId: string) => `log/${logId}/ingress`,
   domain: (logId: string, domain: string) => `log/${logId}/d/${seg(domain)}`,
-  factIndex: (logId: string, domain: string) => `log/${logId}/d/${seg(domain)}/f/`,
   fact: (logId: string, domain: string, factId: string) => `log/${logId}/d/${seg(domain)}/f/${factId}`,
   lockbox: (logId: string, group: string, epoch: number, recipientHex: string) =>
     `log/${logId}/lb/${seg(group)}/${pad(epoch)}/${recipientHex}`,
   recipientLockboxes: (logId: string, recipientHex: string) => `log/${logId}/lbr/${recipientHex}/`,
   recipientLockbox: (logId: string, recipientHex: string, group: string, epoch: number) =>
     `log/${logId}/lbr/${recipientHex}/${seg(group)}/${pad(epoch)}`,
+  /** The key behind an id (`LogKeys`), as long as the log is here. */
+  key: (logId: string, id: string) => `log/${logId}/id/${id}`,
   view: (logId: string, viewName: string, cutTimeMs: number) => `log/${logId}/xv/${seg(viewName)}/${pad(cutTimeMs)}`,
   latestView: (logId: string, viewName: string) => `log/${logId}/xvl/${seg(viewName)}`,
-  subscriptions: (logId: string) => `log/${logId}/sub/`,
-  subscription: (logId: string, subscriptionId: string) => `log/${logId}/sub/${seg(subscriptionId)}`,
-  notices: (subscriberHex: string, logId: string) => `notice/${subscriberHex}/${logId}/`,
-  notice: (subscriberHex: string, logId: string, seq: number) => `notice/${subscriberHex}/${logId}/${pad(seq)}`,
   nonce: (key: string) => `nonce/${seg(key)}`,
   nonceExpiry: (staleAt: number, key: string) => `nonce-expiry/${pad(staleAt)}/${seg(key)}`,
-  rootHolder: (root: string, logId: string) => `retain/root/${root}/${logId}`,
-  rootHolders: (root: string) => `retain/root/${root}/`,
-  logRoot: (logId: string, root: string) => `retain/log/${logId}/${root}`,
-  logRoots: (logId: string) => `retain/log/${logId}/`,
-  /** Public content a participant put for the log (`putContent`): served to anyone who reads it. */
-  content: (logId: string, hash: string) => `log/${logId}/c/${hash}`,
-  /** A content root whose every node the log holds (checked once, when a fact first declares it). */
-  contentComplete: (logId: string, root: string) => `log/${logId}/cc/${root}`,
+  /** A public content node a log holds (`ContentMark`): served to anyone who reads the log. By node first, so the logs holding one stand together. */
+  content: (logId: string, hash: string) => `content/${hash}/${logId}`,
+  contentHolders: (hash: string) => `content/${hash}/`,
+  /** The content roots an entry or a checkpoint names, by who names them (`contentNamer`). */
+  contentNames: (logId: string, namer: string) => `log/${logId}/n/${namer}`,
+  /** Content nodes of the log whose bytes a read found missing, until a device sends them again. */
+  lostContent: (logId: string) => `log/${logId}/lost`,
+  /** Nodes put ahead of the root that takes them in, by when: what is still loose a day later goes (`sweepContent`). */
+  looseContent: (atMs: number, logId: string, hash: string) => `loose/${pad(atMs)}/${logId}/${hash}`,
+  /** A log's exported views (their trees and values), apart from its content: nobody fetches them by hash. */
+  viewNodes: (logId: string) => `log/${logId}/x/`,
   /** A log being restored from a replica's history (`beginRestore`), until `completeRestore`. */
   restoring: (logId: string) => `log/${logId}/restoring`,
   seq: 'service/seq',
 } as const
 
-export interface StoredRestore { readonly genesis: DomainLogGenesis }
+/** Who names content: the genesis, an entry, a checkpoint for its bundle, and the state a domain's current checkpoint holds. */
+export const contentNamer = {
+  genesis: 'g',
+  entry: (factId: string) => `e/${factId}`,
+  state: (domain: string) => `s/${seg(domain)}`,
+  /** What one signer offers as a domain's checkpoint, until enough of them signed the same. */
+  offered: (domain: string, by: string) => `co/${seg(domain)}/${by}`,
+  checkpoints: (domain: string) => `cp/${seg(domain)}/`,
+  checkpoint: (domain: string, throughMs: number) => `cp/${seg(domain)}/${pad(throughMs)}`,
+} as const
 
-const textEncoder = new TextEncoder()
+/** What a log has of a content node. `LEAF` and `WHOLE`: everything under it too; a leaf links nothing. */
+export const ContentState = { NONE: 0, NODE: 1, WHOLE: 2, LEAF: 3 } as const
+/**
+ * A log's record of a content node: its `ContentState`; how many entries, checkpoints and whole nodes
+ * of the log name it; and 1 if it was put as a root that no entry has named yet, which keeps it.
+ */
+export type ContentMark = readonly [state: number, uses: number, kept: 0 | 1]
 
-const textDecoder = new TextDecoder()
+/** What stands first of a log in a store: the number of the build that wrote it (`CHRONOLOG_PROTOCOL`), beside its genesis. */
+export interface StoredGenesis {
+  readonly protocol: number
+  /** `genesisBytes`. */
+  readonly genesis: Uint8Array
+}
+export type OfThisBuild<T extends StoredGenesis> = Omit<T, 'genesis'> & { readonly genesis: DomainLogGenesis }
 
-export const encodeRecord = (value: unknown): Uint8Array => textEncoder.encode(encodeLogWire(value))
+/** The record as read, or null when there is none. One of another build throws `PROTOCOL_MISMATCH`: such a log is neither read nor taken for a missing one. */
+export function ofThisBuild<T extends StoredGenesis>(record: T | null): OfThisBuild<T> | null {
+  if (record === null) return null
+  const protocol: unknown = record.protocol
+  const mismatch = protocolMismatch(typeof protocol === 'number' ? String(protocol) : null)
+  if (mismatch !== null) throw mismatch
+  return { ...record, genesis: readGenesis(record.genesis) }
+}
 
-export const decodeRecord = <T>(bytes: Uint8Array): T => decodeLogWire(textDecoder.decode(bytes)) as T
+export const encodeRecord = encodeLogValue
 
-/** The authority's committed root and claim; its registers are stored row by row (`LogStoreKeys.authorityRow`). */
+export const decodeRecord = <T>(bytes: Uint8Array): T => decodeLogValue(bytes) as T
+
+/** Which state of the authority is stored; its registers are there row by row (`LogStoreKeys.authorityRow`). */
 export interface StoredAuthority {
-  readonly root: string
+  readonly version: string
 }
 
-/** A stored register row (`RegisterRowOrder`): its value, and its place among its field's keys. */
-export interface StoredRegisterRecord {
-  readonly o?: number
-  readonly v: unknown
-}
-
-/** Registers as a service stored them, with the order their rows keep. */
-export interface StoredRegisters {
-  readonly registers: AuthorityRegisters
-  readonly order: RegisterRowOrder
-}
-
-export interface StoredLogMeta {
-  readonly genesis: DomainLogGenesis
+export interface StoredLogMeta extends StoredGenesis {
+  /** Names this store of the log, drawn as it was opened or restored. Its cursors say it: one given out by an earlier store means nothing here. */
+  readonly store: string
   readonly deleted: boolean
 }

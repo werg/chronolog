@@ -252,7 +252,7 @@ describe('Phase 4: resumable proc/<id> continuations, O(1) CoW fork, and cross-l
       creator: alice, creatorAccountId: 'alice',
       domains: [{ domain: 'os', isDefaultDomain: true, topics: ['proc/p1', 'proc/p2'] }],
     })
-    await admitPrincipal(host, genesis.logId, { admitter: alice, principalHex: bob.publicKeyHex, role: 'writer', accountId: 'bob' })
+    await admitPrincipal(host, genesis.logId, { admitter: alice, principalHex: bob.id, role: 'writer', accountId: 'bob' })
 
     const open = async (identity: ReturnType<typeof createLogIdentity>, policy: { mode: 'execute' } | { mode: 'trust'; trustedSigners: ReadonlySet<string>; threshold: number }, attest: boolean) => {
       const app = await LogApplicationSession.open({
@@ -269,7 +269,7 @@ describe('Phase 4: resumable proc/<id> continuations, O(1) CoW fork, and cross-l
     }
 
     const writer = await open(alice, { mode: 'execute' }, true)
-    const truster = await open(bob, { mode: 'trust', trustedSigners: new Set([alice.publicKeyHex]), threshold: 1 }, false)
+    const truster = await open(bob, { mode: 'trust', trustedSigners: new Set([alice.id]), threshold: 1 }, false)
 
     const std = await seedStandardModules(writer.cas)
     const progRef = await putWasmContinuationProgram(writer.cas, compiled, 'public')
@@ -447,7 +447,7 @@ describe('Phase 4: resumable proc/<id> continuations, O(1) CoW fork, and cross-l
       creator: alice, creatorAccountId: 'alice',
       domains: [{ domain: 'os', isDefaultDomain: true, topics: ['vfs', 'procs'] }],
     })
-    await admitPrincipal(host, genesis.logId, { admitter: alice, principalHex: bob.publicKeyHex, role: 'writer', accountId: 'bob' })
+    await admitPrincipal(host, genesis.logId, { admitter: alice, principalHex: bob.id, role: 'writer', accountId: 'bob' })
 
     const open = async (identity: ReturnType<typeof createLogIdentity>, policy: { mode: 'execute' } | { mode: 'trust'; trustedSigners: ReadonlySet<string>; threshold: number }, attest: boolean) => {
       const app = await LogApplicationSession.open({
@@ -464,7 +464,7 @@ describe('Phase 4: resumable proc/<id> continuations, O(1) CoW fork, and cross-l
     }
 
     const aliceApp = await open(alice, { mode: 'execute' }, true)
-    const bobApp = await open(bob, { mode: 'trust', trustedSigners: new Set([alice.publicKeyHex]), threshold: 1 }, false)
+    const bobApp = await open(bob, { mode: 'trust', trustedSigners: new Set([alice.id]), threshold: 1 }, false)
 
     // Verify jetDiagnostics() API on LogApplicationSession
     expect(aliceApp.jetDiagnostics()).toEqual({ auditMode: false, registry: null })

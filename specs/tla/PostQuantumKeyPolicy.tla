@@ -48,8 +48,7 @@ Admit(m) ==
           /\ UNCHANGED <<members, holders>>
   /\ UNCHANGED <<keys, suite>>
 
-\* The same fixed-suite rule applies to flat boxes, TreeKEM internal/leaf keys,
-\* recovery shares and selective recipient boxes.
+\* The same fixed-suite rule applies to lockboxes and recovery shares.
 Rotate(requested) ==
   /\ steps < MaxSteps
   /\ steps' = steps + 1

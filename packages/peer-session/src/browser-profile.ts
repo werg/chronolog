@@ -10,7 +10,7 @@ const PROFILE_NAME = /^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$/u
 export const PROFILE_METADATA_DATABASE_PREFIX = 'chronolog-metadata:'
 /** Record store: journal, envelopes, evidence, keys and every CAS node (`IndexedDbBytesStore`). */
 export const PROFILE_DATA_DATABASE_PREFIX = 'chronolog-data:'
-/** Persisted `createLiveView` snapshots (`createIndexedDbSnapshotStorage`). */
+/** What this device last drew its pages from (`openPictures`). */
 export const PROFILE_VIEWS_DATABASE_PREFIX = 'chronolog-views:'
 
 export function assertBrowserProfileId(profileId: string): void {
@@ -38,7 +38,7 @@ export async function persistentStorageState(): Promise<'persisted' | 'best-effo
 }
 
 /**
- * Ask the browser to keep this origin's storage (device keys, journal, CAS, view snapshots) out
+ * Ask the browser to keep this origin's storage (device keys, journal, CAS, pictures) out
  * of best-effort eviction. The browser may prompt. Call it only when it protects something real:
  * on app install, or the first time the device holds writes it could not deliver. Resolves true
  * when storage is (or already was) persisted, false when refused, null when unsupported. Never throws.
@@ -70,8 +70,8 @@ export interface ProfileViewStorage { readonly length: number; key(index: number
 
 /**
  * Delete everything a browser profile keeps on this device: its device keys (identity store),
- * its record store (journal, envelopes, key-group keys, CAS, SQLite pages) and its persisted
- * live-view snapshots. Pass `viewStorage` (the storage given to `createViewStore`, usually
+ * its record store (journal, envelopes, key-group keys, CAS, SQLite pages) and its
+ * pictures. Pass `viewStorage` (the storage given to `createViewStore`, usually
  * `localStorage`) to also drop the profile's drafts and retained operation references.
  *
  * Works with no session open. Open Chronolog connections to these databases (a session or live
@@ -97,29 +97,29 @@ export async function wipeBrowserProfile(profileId: string, options: { readonly 
   for (const name of names) await deleteDatabase(name)
 }
 
-/** Async or sync string storage for persisted `createLiveView` snapshots. */
-export interface LiveViewSnapshotStorage {
-  getItem(key: string): string | null | Promise<string | null>
-  setItem(key: string, value: string): void | Promise<void>
+const PICTURES = 'pictures'
+
+/** Where a device keeps its own pictures between visits (`openPictures`). */
+export interface PictureStore {
+  get(key: string): Promise<string | null>
+  put(key: string, value: string): Promise<void>
 }
 
-const SNAPSHOTS = 'snapshots'
-
 /**
- * IndexedDB-backed live-view snapshot storage in the profile's `chronolog-views:<profileId>`
- * database (removed by `wipeBrowserProfile`). Opens lazily, keeps one connection and closes it
- * when another context deletes or upgrades the database. Rejects without IndexedDB.
+ * The profile's pictures in its `chronolog-views:<profileId>` IndexedDB database, which
+ * `wipeBrowserProfile` removes. Opens lazily, keeps one connection and closes it when another
+ * context deletes the database. Rejects without IndexedDB.
  */
-export function createIndexedDbSnapshotStorage(profileId: string): LiveViewSnapshotStorage {
+export function profilePictures(profileId: string): PictureStore {
   assertBrowserProfileId(profileId)
   let opening: Promise<IDBDatabase> | undefined
   const open = (): Promise<IDBDatabase> => {
     if (typeof indexedDB === 'undefined') return Promise.reject(new Error('BROWSER_STORAGE_BACKEND_UNSUPPORTED'))
     opening ??= new Promise<IDBDatabase>((resolve, reject) => {
       const request = indexedDB.open(PROFILE_VIEWS_DATABASE_PREFIX + profileId, 1)
-      request.onupgradeneeded = () => { request.result.createObjectStore(SNAPSHOTS) }
-      request.onerror = () => { reject(request.error ?? new Error('LIVE_VIEW_STORAGE_UNAVAILABLE')) }
-      request.onblocked = () => { reject(new Error('LIVE_VIEW_STORAGE_BLOCKED')) }
+      request.onupgradeneeded = () => { request.result.createObjectStore(PICTURES) }
+      request.onerror = () => { reject(request.error ?? new Error('PICTURE_STORAGE_UNAVAILABLE')) }
+      request.onblocked = () => { reject(new Error('PICTURE_STORAGE_BLOCKED')) }
       request.onsuccess = () => {
         const database = request.result
         database.onversionchange = () => { database.close(); opening = undefined }
@@ -133,18 +133,18 @@ export function createIndexedDbSnapshotStorage(profileId: string): LiveViewSnaps
   const run = async <T>(mode: IDBTransactionMode, step: (store: IDBObjectStore) => IDBRequest): Promise<T> => {
     const database = await open()
     return new Promise<T>((resolve, reject) => {
-      const transaction = database.transaction(SNAPSHOTS, mode)
-      const request = step(transaction.objectStore(SNAPSHOTS))
+      const transaction = database.transaction(PICTURES, mode)
+      const request = step(transaction.objectStore(PICTURES))
       transaction.oncomplete = () => { resolve(request.result as T) }
-      transaction.onabort = () => { reject(transaction.error ?? new Error('LIVE_VIEW_STORAGE_ABORTED')) }
+      transaction.onabort = () => { reject(transaction.error ?? new Error('PICTURE_STORAGE_ABORTED')) }
       transaction.onerror = () => { /* abort reports the terminal error */ }
     })
   }
   return {
-    async getItem(key) {
+    async get(key) {
       const value = await run<unknown>('readonly', store => store.get(key))
       return typeof value === 'string' ? value : null
     },
-    async setItem(key, value) { await run<unknown>('readwrite', store => store.put(value, key)) },
+    async put(key, value) { await run<unknown>('readwrite', store => store.put(value, key)) },
   }
 }

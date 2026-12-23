@@ -2,6 +2,7 @@ import { perfCounters } from '@chronolog/canonical'
 import { QuickJsSandbox } from '@chronolog/materializer'
 import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
 import { describe, expect, it, vi } from 'vitest'
+import { stateRootOf } from './domain-tree.js'
 import { LogApplicationSession } from './log-application.js'
 import { notaryPolicy } from './log-anchors.js'
 import { deviceSubjectOf } from './datalog-authority.js'
@@ -32,7 +33,7 @@ async function page() {
   const identity = createLogIdentity()
   const clock = { offsetMs: 0 }
   const now = () => Date.now() + clock.offsetMs
-  const host = new LogService({ identity, store: new MemoryBytesStore(), now, autoAnchor: false })
+  const host = new LogService({ identity, store: new MemoryBytesStore(), now, autoVote: false })
   const owner = createLogIdentity()
   const writer = createLogIdentity()
   const genesis = await createLog(host, {
@@ -40,7 +41,7 @@ async function page() {
     finality: notaryPolicy(identity.publicKeyHex, { slackMs: SLACK, intervalMs: 0 }),
     domains: [{ domain: 'app', isDefaultDomain: true, topics: ['ledger', 'extra'] }],
   })
-  await admitPrincipal(host, genesis.logId, { admitter: owner, principalHex: writer.publicKeyHex, role: 'writer' })
+  await admitPrincipal(host, genesis.logId, { admitter: owner, principalHex: writer.id, role: 'writer' })
   const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
   const setup = new LogSession({ logId: genesis.logId, identity: owner, host, domains: genesis.domains, modules: { cas, sandbox: new QuickJsSandbox() }, now })
   await setup.bootFromHost()
@@ -48,9 +49,9 @@ async function page() {
   expect((await setup.bindTopic({ domain: 'app', topic: 'ledger', module, initialState: { n: 0, h: 0 } })).ok).toBe(true)
   const settle = async (...apps: readonly LogApplicationSession[]) => {
     for (const app of apps) await app.sync()
-    await host.anchor()
+    await host.vote()
     clock.offsetMs += SLACK + 1
-    await host.anchor()
+    await host.vote()
     for (const app of apps) { await app.sync(); await app.sync() }
   }
   const open = async (store: MemoryBytesStore, who = writer) => {
@@ -71,7 +72,7 @@ async function page() {
     return times
   }
   const third = createLogIdentity()
-  await admitPrincipal(host, genesis.logId, { admitter: owner, principalHex: third.publicKeyHex, role: 'writer' })
+  await admitPrincipal(host, genesis.logId, { admitter: owner, principalHex: third.id, role: 'writer' })
   // A bound topic changes its program with `rebindTopic` (binding it again is refused); an unbound one is bound
   const rebind = async (source: string, topic = 'ledger') => {
     const hash = `cas:sha256-${await cas.put(new TextEncoder().encode(source), [], 'public')}`
@@ -93,15 +94,15 @@ async function refoldedCopy(store: MemoryBytesStore): Promise<MemoryBytesStore> 
 /** Everything a fold leaves that a reader can see: state root and state, outcomes. */
 function foldOf(app: LogApplicationSession) {
   const engine = app.session.getEngine('app')
-  const outcomes = [...engine.listOutcomes()].sort((a, b) => `${a.factId}:${a.partIndex}`.localeCompare(`${b.factId}:${b.partIndex}`))
-  return { root: engine.computeStateRoot(), state: engine.exportState(), outcomes }
+  const outcomes = [...engine.listOutcomes()].sort((a, b) => `${a.factId}:${a.index}`.localeCompare(`${b.factId}:${b.index}`))
+  return { root: stateRootOf(engine), state: engine.exportState(), outcomes }
 }
 
 async function allHistory(app: LogApplicationSession) {
   const commands = []
   let cursor: string | undefined
   for (;;) {
-    const page = app.history({ limit: 256, ...(cursor !== undefined ? { cursor } : {}) })
+    const page = await app.history({ limit: 256, ...(cursor !== undefined ? { cursor } : {}) })
     commands.push(...page.commands)
     if (!page.more) return commands
     cursor = page.next
@@ -179,7 +180,7 @@ describe('the live fold goes on from itself', () => {
     expect(app.session.unfinalFacts('app')).toBe(0)
     expect(counter('refolded') - refolded2).toBe(0)
     expect(reduces() - r2).toBeLessThanOrEqual(200)
-    expect(app.history({ limit: 1, final: true }).commands[0]?.final).toBe(true)
+    expect((await app.history({ limit: 1, final: true })).commands[0]?.final).toBe(true)
     const r3 = reduces()
     await writes(app, 200, 3)
     expect(reduces() - r3).toBe(3)
@@ -191,6 +192,8 @@ describe('the live fold goes on from itself', () => {
     await app.close()
     const r4 = reduces()
     const restored = await open(store)
+    expect(reduces() - r4).toBe(0)
+    await restored.session.holdEarlier('app')
     expect(reduces() - r4).toBe(0)
     expect(foldOf(restored)).toEqual(expected)
     await restored.close()
@@ -204,16 +207,15 @@ describe('the live fold goes on from itself', () => {
     await app.sync()
     expect((await app.query<{ n: number }>('ledger', null)).n).toBe(200)
 
-    // This device authors one between its 151st and 152nd writes: the 49 after it fold again,
-    // from a kept engine at most one keeping interval before it, not all 200 from the start
+    // This device authors one between its 151st and 152nd writes: it and the 49 after it run, which
+    // all read what it changed. Those between the kept engine it goes on from and it are taken over
     const behind = 151
     let r = reduces()
-    const refolded = counter('refolded') + counter('extended')
+    const refolded = counter('refolded') + counter('extended') - counter('taken')
     await app.write('ledger', 'add', { v: -1 }, { authorTimeMs: times[behind - 1]! + STEP_MS / 2 })
     const refoldedNow = reduces() - r
-    expect(refoldedNow).toBeGreaterThanOrEqual(200 - behind + 1)
-    expect(refoldedNow).toBeLessThanOrEqual(200 - behind + 1 + 64)
-    expect(counter('refolded') + counter('extended') - refolded).toBe(refoldedNow)
+    expect(refoldedNow).toBe(200 - behind + 1)
+    expect(counter('refolded') + counter('extended') - counter('taken') - refolded).toBe(refoldedNow)
     await app.sync()
     await app.session.flush()
     await expectSameFold(app, store, open, 201)
@@ -226,8 +228,7 @@ describe('the live fold goes on from itself', () => {
     await other.sync()
     r = reduces()
     await app.sync()
-    expect(reduces() - r).toBeGreaterThanOrEqual(202 - 22)
-    expect(reduces() - r).toBeLessThanOrEqual(202 - 22 + 64)
+    expect(reduces() - r).toBe(201 - 21 + 1)
     await writes(other, 1000, 1)
     await other.sync()
     r = reduces()
@@ -279,7 +280,7 @@ describe('the live fold goes on from itself', () => {
     await rebind(LEDGER.replace('+ v + 7', '+ v + 11'))
     await rebind(LEDGER, 'extra')
     await app.sync()
-    const bindTime = Math.max(...[...app.session.authority!.facts().values()].map(f => f.authorTime ?? 0))
+    const bindTime = Math.max(...app.session.heldEntries('authority')!.map(f => f.said.head.at ?? 0))
     expect(bindTime).toBeGreaterThan(tip + STEP_MS)
     // A live engine holding the newer binding cannot append this older write.
     // Rebuilding later would mask an incorrect append at the time of writing.

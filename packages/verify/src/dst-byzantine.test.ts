@@ -42,7 +42,7 @@ describe('multi-replica DST over page logs', () => {
         initialGroups: [groupEpoch(group, key)],
         domains: [{ domain: 'app', privacy: { content: { group } }, isDefaultDomain: true, topics: ['counter'] }],
       })
-      for (const id of [peerB!, peerC!]) await admitPrincipal(host, genesis.logId, { admitter: admin!, principalHex: id.publicKeyHex, role: 'writer' })
+      for (const id of [peerB!, peerC!]) await admitPrincipal(host, genesis.logId, { admitter: admin!, principalHex: id.id, role: 'writer' })
       const base = { host, genesis, programs: [COUNTER], initialBindings: [{ domain: 'app', topic: 'counter', programHash: COUNTER.hash, initialState: 10 }] }
       const keys = [[group, 1, key]] as const
       await cluster.addPeer({ ...base, id: 'admin', identity: admin!, groupKeys: keys, clockSkewMs: skews.admin })
@@ -81,13 +81,13 @@ describe('multi-replica DST over page logs', () => {
       const values = ['admin', 'peerB', 'peerC'].map(id => cluster.peers.get(id)!.session.getEngine('app').getTopicState('counter'))
       expect(new Set(values).size).toBe(1)
       expect(typeof values[0] === 'number' && values[0] >= 0).toBe(true)
-      // Peers send a private domain only to readers: the blind peer holds the authority, and nothing of the app
+      // Peers send a private domain only to readers: the blind peer is not on the log, and holds nothing of the app nor of the rights
       const held = (await cluster.factsOf('peerB')).find(d => d.domain === 'app')!
-      expect(held.facts.length + held.envelopes.length).toBeGreaterThan(0)
+      expect(held.entries.length).toBeGreaterThan(0)
       const blindHeld = (await cluster.factsOf('blind')).find(d => d.domain === 'app')
-      expect((blindHeld?.facts.length ?? 0) + (blindHeld?.envelopes.length ?? 0)).toBe(0)
-      const authority = (await cluster.factsOf('blind')).find(d => d.domain === 'authority')!
-      expect(authority.facts.length).toBe((await cluster.factsOf('admin')).find(d => d.domain === 'authority')!.facts.length)
+      expect(blindHeld?.entries.length ?? 0).toBe(0)
+      const rights = (id: string) => cluster.peers.get(id)!.session.authority?.entries().size ?? 0
+      expect([rights('blind'), rights('admin')]).toEqual([0, 3])
 
     },
     120_000,

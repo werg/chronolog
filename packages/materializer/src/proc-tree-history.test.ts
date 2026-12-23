@@ -24,7 +24,7 @@ async function harness(context: { onTestFinished(fn: () => void): void }, capabi
     const opId = time.toString(16).padStart(64, '0')
     const out = await sandbox.invoke({
       imports, builtins: DEFAULT_RUNTIME_MANIFEST.builtins, moduleSpecifier: 'chronolog/proc-tree', exportName: 'default',
-      method: 'reduce', state, logId: LOG, publicOnly: false, executionState: null, topics: {}, cas, casPartition: 'public',
+      method: 'reduce', state, logId: LOG, topics: {}, cas, casPartition: 'public',
       config: { derive: { descriptors: [ROOT(500)] }, ...(capabilities === undefined ? {} : { capabilities }) },
       tx: { logId: LOG, author, authorTimestampMs: time, opId, operationId: opId, ...(guest !== undefined ? { guest } : {}) },
       authorityGrants: { ['a'.repeat(64)]: ['administrator', 'writer'], ['b'.repeat(64)]: ['writer'], ['c'.repeat(64)]: ['writer'] },

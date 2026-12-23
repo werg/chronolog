@@ -1,0 +1,31 @@
+{
+  "format": "chronolog-tree-wasm/v1",
+  "toolchain": "1.94.1",
+  "target": "wasm32-unknown-unknown",
+  "flags": "-C target-feature=+simd128,+bulk-memory",
+  "sources": [
+    "rust/core/Cargo.lock",
+    "rust/core/Cargo.toml",
+    "rust/core/tree-wasm/Cargo.toml",
+    "rust/core/tree-wasm/src/lib.rs",
+    "rust/core/tree/Cargo.toml",
+    "rust/core/tree/src/cbor.rs",
+    "rust/core/tree/src/dense.rs",
+    "rust/core/tree/src/hash.rs",
+    "rust/core/tree/src/keys.rs",
+    "rust/core/tree/src/layout.rs",
+    "rust/core/tree/src/lib.rs",
+    "rust/core/tree/src/nodes.rs",
+    "rust/core/tree/src/nodes/differ.rs",
+    "rust/core/tree/src/nodes/tests.rs",
+    "rust/core/tree/src/nodes/whole.rs",
+    "rust/core/tree/src/seat.rs",
+    "rust/core/tree/src/store.rs",
+    "rust/core/tree/src/witness.rs"
+  ],
+  "sourceSha256": "2c32350b20feb85ed4c971a57162e31cacfc7fa4503dbac0f8ff79cbd433f310",
+  "wasmSha256": {
+    "tree": "1661beb1aaeb25aa035c1a290c9d17e8718e866fc3fb9cb189f583c7f80edf81",
+    "tree-check": "e6434b0131f5e1cccba39e5b3b5bc2dab1fc85962980c3ca88b29373d3a7edce"
+  }
+}

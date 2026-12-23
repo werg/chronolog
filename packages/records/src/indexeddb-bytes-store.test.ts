@@ -404,4 +404,20 @@ describe('IndexedDbBytesStore', () => {
       expect(tableKeys).toEqual(['ls/log1/f/os/fact1'])
     } finally { await store.close() }
   })
+
+  it('applies a batch without a condition, any number of changes at once, all or none', async () => {
+    const store = await IndexedDbBytesStore.open('batch-without-condition')
+    try {
+      await store.put('old', Uint8Array.of(9))
+      const rows = Array.from({ length: 300 }, (_, i) => ({ key: 'row/' + String(i).padStart(3, '0'), value: Uint8Array.of(i) }))
+      await expect(store.conditionalBatch(null, [...rows, rows[0]!])).rejects.toThrow('BYTES_STORE_DUPLICATE_KEY')
+      expect(await store.keys()).toEqual(['old'])
+      expect(await store.conditionalBatch(null, [{ key: 'old', value: null }, ...rows])).toBe(true)
+      expect(await store.keys()).toEqual(rows.map(row => row.key))
+      expect(await store.get('row/299')).toEqual(Uint8Array.of(299))
+      // The same number with a condition is refused, as in every store
+      await expect(store.conditionalBatch({ key: 'old', expected: null }, rows)).rejects.toThrow('BYTES_STORE_BATCH_LIMIT')
+    } finally { await store.close() }
+  })
+
 })

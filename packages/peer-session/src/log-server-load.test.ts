@@ -15,7 +15,8 @@ import { utf8 } from '@chronolog/canonical'
 import { QuickJsSandbox } from '@chronolog/materializer'
 import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { LogApplicationSession, wantedNeighbours } from './log-application.js'
+import { AUTHORITY_DOMAIN } from './datalog-authority.js'
+import { DEFAULT_CHECKPOINT_QUIET_MS, LogApplicationSession, wantedNeighbours } from './log-application.js'
 // Loaded now: the mesh imports it lazily at its first dial, in real time, while the simulated clock runs on
 import './log-rtc.js'
 import { LOG_SERVICE_METHODS, LogService, LogSession, admitPrincipal, createLog, createLogIdentity, type LogPrincipalIdentity, type LogServiceApi, type RelayedSignal } from './log-session.js'
@@ -26,9 +27,9 @@ const MINUTES = Number(process.env.CHRONOLOG_LOAD_MINUTES ?? 10)
 const HELD_AFTER_MS = 1_000
 const PROGRAM = 'export default { reduce(state, tx) { return { ok: true, state: [...(state ?? []), tx.payload] } }, query(state) { return state ?? [] } }'
 /** Calls that may store facts. */
-const COMMIT_METHODS = new Set(['submitEntry', 'submitEntries', 'submitAuthorityFact', 'selfAdmit', 'publishCheckpoint', 'putAnchors', 'storeLockboxes'])
-/** Requests that serve nothing the member did itself: pulls of others' facts and anchors, plain relay reads. */
-const BACKGROUND_METHODS = new Set(['pullAfter', 'anchorsAfter', 'reconcileUnsequenced', 'getEntriesByFactIds', 'info'])
+const COMMIT_METHODS = new Set(['submitEntry', 'submitEntries', 'submitAuthorityFact', 'selfAdmit', 'publishCheckpoint', 'storeLockboxes'])
+/** Requests that serve nothing the member did itself: pulls of others' facts and votes, plain relay reads. */
+const BACKGROUND_METHODS = new Set(['pullAfter', 'reconcileUnsequenced', 'entriesNamed', 'info'])
 
 /** What one member's connection to the service did. */
 interface Meter {
@@ -47,13 +48,13 @@ function meter(): Meter {
   return { requests: new Map(), upgrades: 0, sockets: 0, maxSockets: 0, held: 0, maxHeld: 0, wroteAt: -Infinity }
 }
 
-type Watchers = Set<{ logId: string; signerId: string; push: (signals: readonly RelayedSignal[]) => void }>
+type Watchers = Set<{ logId: string; signerHex: string; push: (signals: readonly RelayedSignal[]) => void }>
 
 /** The service's pushed streams, as a deployed host serves them over sockets. */
 function pushHub(service: LogService): Watchers {
   const watchers: Watchers = new Set()
   service.signalListener = (logId, signal) => {
-    for (const w of watchers) if (w.logId === logId && signal.from !== w.signerId && (signal.to === null || signal.to === w.signerId)) w.push([signal])
+    for (const w of watchers) if (w.logId === logId && signal.from !== w.signerHex && (signal.to === null || signal.to === w.signerHex)) w.push([signal])
   }
   return watchers
 }
@@ -88,7 +89,7 @@ function meteredHost(service: LogService, watchers: Watchers, m: Meter, now: () 
       onSignals(first)
       let cursor = first.cursor
       const w = {
-        logId: request.logId, signerId: first.signerId,
+        logId: request.logId, signerHex: first.signerHex,
         push: (signals: readonly RelayedSignal[]) => {
           cursor = Math.max(cursor, ...signals.map(x => x.seq))
           setTimeout(() => onSignals({ ring: first.ring, cursor, signals }), 0)
@@ -101,7 +102,7 @@ function meteredHost(service: LogService, watchers: Watchers, m: Meter, now: () 
       m.sockets -= 1
     }
   }
-  return methods as unknown as LogServiceApi
+  return { ...methods, address: service.address } as unknown as LogServiceApi
 }
 
 function totals(meters: readonly Meter[], now: () => number, from: number) {
@@ -138,7 +139,7 @@ async function scenario(members: number) {
   await setup.bootFromHost()
   const module = `cas:sha256-${await cas.put(utf8(PROGRAM), [], 'public')}`
   expect((await setup.bindTopic({ domain: 'feed', topic: 'feed', module, initialState: [] })).ok).toBe(true)
-  for (let i = 1; i < members; i++) await admitPrincipal(service, genesis.logId, { admitter: identities[0]!, principalHex: identities[i]!.publicKeyHex, role: 'writer' })
+  for (let i = 1; i < members; i++) await admitPrincipal(service, genesis.logId, { admitter: identities[0]!, principalHex: identities[i]!.id, role: 'writer' })
   // Warm up the modules a session loads (in real time) before the simulated clock starts
   const warm = await LogApplicationSession.open({ genesis, identity: identities[0]!, host: service, store: new MemoryBytesStore(), syncIntervalMs: 0 })
   await warm.close()
@@ -162,7 +163,7 @@ async function scenario(members: number) {
     return app
   }
   // The links the mesh wants: each member's ring neighbourhood (every pair up to nine members)
-  const keys = identities.map(id => id.publicKeyHex)
+  const keys = identities.map(id => id.id)
   const wantedPairs = new Set<string>()
   keys.forEach((k, i) => { for (const n of wantedNeighbours(k, keys)) { const j = keys.indexOf(n); wantedPairs.add(String(i) < String(j) ? `${i}|${j}` : `${j}|${i}`) } })
   // Links beyond these may open too (a topic's neighbourhood, a peer asked for): the mesh is formed when every wanted pair is linked
@@ -180,18 +181,21 @@ async function scenario(members: number) {
   expect(missing()).toBe(0)
   const opened = totals(meters, now, started)
 
-  // The idle page: once the windows of the facts that made it pass (and the signer closed them), nothing is owed
+  // The idle page: once the windows of the facts that made it pass (and the signer closed them), and it was
+  // quiet long enough to be published once for whoever opens it next, nothing is owed
   if (idle) {
     // Match log-idle-page: advancing the fake clock in a single jump
     // can put setup's closing statement inside the measured idle period.
     const app = apps[0]!
     let owedAt = now()
     for (let waited = 0; waited < 20 * 60_000; waited += 1_000) {
-      if (app.session.nextAnchorDueAt() !== null) owedAt = now()
+      if (app.session.nextVoteDueAt() !== null) owedAt = now()
       else if ((app.status.lastSyncAtMs ?? -Infinity) > owedAt) break
       await advance(1_000)
     }
-    expect(app.session.nextAnchorDueAt()).toBeNull()
+    for (let waited = 0; waited < 2 * DEFAULT_CHECKPOINT_QUIET_MS; waited += 1_000) await advance(1_000)
+    expect(await service.getLatestCheckpoint(genesis.logId, AUTHORITY_DOMAIN)).not.toBeNull()
+    expect(app.session.nextVoteDueAt()).toBeNull()
     expect(app.status.lastSyncAtMs).toBeGreaterThan(owedAt)
   }
   // Steady state: count from here

@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto'
-import { sha256 as nobleSha256 } from '@noble/hashes/sha256'
+import { sha256 as nobleSha256 } from '@noble/hashes/sha2.js'
 import { describe, expect, it } from 'vitest'
 import { concatBytes, utf8 } from './bytes.js'
 import { domainSeparatedBytes, hashDomainMany, hashDomainSync } from './hash.js'

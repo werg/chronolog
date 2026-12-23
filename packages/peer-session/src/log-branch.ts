@@ -1,4 +1,4 @@
-import type { CommandOutcomeRecord, DomainFoldState, FactAssumption } from '@chronolog/kernel'
+import type { CommandOutcomeRecord, DomainFoldState, EntryExpectation } from '@chronolog/kernel'
 import type { DomainLogGenesis } from './log-session.js'
 import type { LogOperation, LogSimulation, LogSubmission } from './log-application.js'
 
@@ -16,10 +16,10 @@ export interface LogBranchOutcome {
 
 /** One submission accepted on a branch and not yet published back onto the parent log. */
 export interface LogBranchEntry {
-  /** Original branch fact, retained when replay produces a new fact ID. */
+  /** Its first entry on the branch, retained when replay produces another one. */
   readonly originalFactId?: string
   readonly factId: string
-  readonly submission: Pick<LogSubmission, 'updates' | 'authorTimeMs' | 'assumes' | 'content'>
+  readonly submission: Pick<LogSubmission, 'updates' | 'authorTimeMs' | 'expects' | 'content'>
   readonly outcomes: readonly LogBranchOutcome[]
 }
 
@@ -28,6 +28,7 @@ export interface LogBranchSubmitResult {
   readonly factId: string
   readonly accepted: boolean
   readonly outcomes: readonly LogBranchOutcome[]
+  /** Each topic the submission names, as it is after it (`topicState` gives any other). */
   readonly states: Readonly<Record<string, unknown>>
 }
 
@@ -128,7 +129,7 @@ export interface LogBranch {
    * batch (no pending entry, no state change). `content` declares what its programs may read beyond
    * the references its updates carry, as for a log write (a CAS-staged `writeTree` names its files so).
    */
-  submit(submission: Pick<LogSubmission, 'updates' | 'authorTimeMs' | 'assumes' | 'content' | 'attest' | 'signal'>): Promise<LogBranchSubmitResult>
+  submit(submission: Pick<LogSubmission, 'updates' | 'authorTimeMs' | 'expects' | 'content' | 'attest' | 'signal'>): Promise<LogBranchSubmitResult>
   /** Convenience single-topic write on the branch (mirrors `app.write`). */
   write(topic: string, command: string, input: unknown, options?: { readonly attest?: boolean; readonly authorTimeMs?: number }): Promise<LogBranchSubmitResult>
   /** Query a topic against the branch's current state. */
@@ -137,10 +138,10 @@ export interface LogBranch {
   topicState(topic: string): unknown
   /**
    * Preview a submission against the branch's current state without keeping its mutations. `signal`: as for `submit`.
-   * On a local branch, with an `authorTimeMs`, the identical `submit` that follows is the fact this ran (its nonce is kept, once), so its
+   * On a local branch, with an `authorTimeMs`, the identical `submit` that follows is the entry this ran, so its
    * run, step ids and state are the ones previewed, and a second preview of it agrees.
    */
-  simulate(submission: Pick<LogSubmission, 'updates' | 'authorTimeMs' | 'assumes' | 'content' | 'signal'>): Promise<LogSimulation>
+  simulate(submission: Pick<LogSubmission, 'updates' | 'authorTimeMs' | 'expects' | 'content' | 'signal'>): Promise<LogSimulation>
   /** Local only. Successive previews build on accepted batches at one snapshot.
    * Close the preview to release the snapshot. No journal or notifications. */
   openPreview?(): Promise<Pick<LogBranch, 'submit' | 'close'>>
@@ -181,7 +182,7 @@ export interface SessionBranchEngine {
   query(topic: string, input: unknown): Promise<unknown>
   apply: (
     parts: readonly { readonly topic: string; readonly command: string; readonly input: unknown }[],
-    options?: { readonly authorTimeMs?: number; readonly assumes?: readonly FactAssumption[]; readonly content?: readonly string[]; readonly signal?: AbortSignal },
+    options?: { readonly authorTimeMs?: number; readonly expects?: readonly EntryExpectation[]; readonly content?: readonly string[]; readonly signal?: AbortSignal },
   ) => Promise<{
     readonly factId: string
     readonly accepted: boolean
@@ -218,6 +219,3 @@ export function commandOfUpdate(u: LogBranchUpdate): string {
   const named = (u.input as { command?: unknown } | null)?.command
   return u.command ?? (typeof named === 'string' && named.length > 0 ? named : 'update')
 }
-
-/** Compatibility name for callers resolving branch commands. */
-export const branchCommandOfUpdate = commandOfUpdate

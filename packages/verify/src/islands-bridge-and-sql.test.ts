@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import fc from 'fast-check'
+import * as fc from 'fast-check'
 import { utf8 } from '@chronolog/canonical'
 import { canonicalJson, type JsonValue } from '@chronolog/protocol'
 import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
@@ -138,8 +138,6 @@ describe('vm-json-bridge', () => {
               operationId: 'op-bridge',
               visibility: 'public',
             },
-            executionState: null,
-            publicOnly: true,
             topics: { probe: state },
             cas,
             casPartition: 'public',

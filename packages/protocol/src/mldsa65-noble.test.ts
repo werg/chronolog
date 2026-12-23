@@ -1,7 +1,7 @@
 import { ml_dsa65 } from '@noble/post-quantum/ml-dsa.js'
-import { shake256 } from '@noble/hashes/sha3'
+import { shake256 } from '@noble/hashes/sha3.js'
 import { describe, expect, it } from 'vitest'
-import { mldsa65ForgetKeys, mldsa65KeyExpansions, mldsa65PublicKey, mldsa65Sign, mldsa65Verify, mldsa65VerifyMu } from './mldsa65.js'
+import { mldsa65ForgetKeys, mldsa65KeyExpansions, mldsa65PublicKey, mldsa65Sign, mldsa65Verify } from './mldsa65.js'
 import { SIGNING_CONTEXT, clearMLDSA65Memo, destroySigningPrivateKey, importSigningPrivateKey, signMLDSA65Sync, verifyMLDSA65Sync } from './primitives.js'
 import { utf8 } from './bytes.js'
 
@@ -87,19 +87,6 @@ describe(`ML-DSA-65 wasm against noble (seed ${SEED})`, () => {
     // Forgetting the cached keys changes no answer
     mldsa65ForgetKeys()
     expect(mldsa65Verify(noble.publicKey, msg, sig, context)).toBe(true)
-  })
-
-  it('verifies an external µ as noble does', () => {
-    const rand = generator('mu')
-    const noble = ml_dsa65.keygen(rand(32)), msg = rand(90)
-    const tr = shake256(noble.publicKey, { dkLen: 64 })
-    const mu = shake256(new Uint8Array([...tr, 0, context.length, ...context, ...msg]), { dkLen: 64 })
-    const sig = ml_dsa65.sign(msg, noble.secretKey, { context })
-    expect(mldsa65VerifyMu(noble.publicKey, mu, sig)).toBe(true)
-    expect(ml_dsa65.internal.verify(sig, mu, noble.publicKey, { externalMu: true })).toBe(true)
-    const otherMu = mu.slice(); otherMu[0]! ^= 1
-    expect(mldsa65VerifyMu(noble.publicKey, otherMu, sig)).toBe(false)
-    expect(mldsa65VerifyMu(noble.publicKey, mu.subarray(1), sig)).toBe(false)
   })
 
   it('streams messages larger than one chunk', () => {

@@ -13,7 +13,7 @@ const soon = (work: Promise<unknown>) => Promise.race([work.catch(error => Strin
 
 async function page() {
   const service = createLogIdentity(), owner = createLogIdentity(), clock = { t: Date.now() }, now = () => clock.t
-  const host = new LogService({ identity: service, store: new MemoryBytesStore(), now, autoAnchor: false })
+  const host = new LogService({ identity: service, store: new MemoryBytesStore(), now, autoVote: false })
   const genesis = await createLog(host, { creator: owner, finality: notaryPolicy(service.publicKeyHex, { slackMs: 1_000, intervalMs: 0 }), domains: [{ domain: 'notes', isDefaultDomain: true, privacy: { content: 'public' }, topics: ['notes'] }] })
   const open = async (at: LogService, store = new MemoryBytesStore()) => {
     const app = await LogApplicationSession.open({ genesis, identity: owner, host: at, store, syncIntervalMs: 0, now })
@@ -23,7 +23,7 @@ async function page() {
   }
   /** Everything held so far becomes final. */
   const settle = async (...apps: LogApplicationSession[]) => {
-    for (let i = 0; i < 2; i++) { await host.anchor(); clock.t += 2_000; await host.anchor() }
+    for (let i = 0; i < 2; i++) { await host.vote(); clock.t += 2_000; await host.vote() }
     for (const app of apps) await app.sync().catch(() => undefined)
   }
   const app = await open(host), text = new TextEncoder()

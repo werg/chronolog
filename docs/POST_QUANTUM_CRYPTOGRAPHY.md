@@ -4,10 +4,8 @@
 
 Chronolog uses **ML-DSA-65 for application signatures** and **pure FIPS 203 ML-KEM-768
 for recipient key encapsulation**. AES-256-GCM protects
-encrypted payloads. This is a coordinated change to the unreleased protocol:
-keys, wire validation, persistence, reducers and downstream consumers change
-together. There is no Ed25519 acceptance path, classical-only key-wrapping
-fallback, or old-key migration.
+encrypted payloads. There is no Ed25519 acceptance path
+and no classical-only key-wrapping fallback.
 
 The immediate motivation is the [December 2, 2026 NSA announcement](https://www.nsa.gov/Press-Room/Press-Releases-Statements/Press-Release-View/Article/4662430/nsa-advises-immediate-transition-to-post-quantum-cryptography-to-protect-nation/)
 calling for accelerated post-quantum adoption after disclosures about existing
@@ -34,9 +32,8 @@ application recipient suite. External standards adapters are explicitly separate
 | --- | --- | --- |
 | Device and agent identity; operation, fork origin, record, checkpoint and attestation signatures | ML-DSA-65, checked by one protocol verification rule | `packages/protocol/src/primitives.ts`, `packages/kernel/src/codec.ts`, `packages/authority/src/` |
 | Reducer verification and authority policies | `chronolog:crypto` `crypto@5`, `verifyMLDSA65`; signed messages retain their protocol domain and canonical encoding | `packages/materializer/src/quickjs-sandbox.ts`, `packages/materializer/src/std/` |
-| Ephemeral signals and anonymous-envelope mailbox membership | ML-DSA-65 | `packages/peer-session/src/log-signals.ts`, `packages/crypto/src/signatures.ts` |
+| Ephemeral signals, presence and hidden-author envelopes | ML-DSA-65 | `packages/peer-session/src/log-signals.ts`, `packages/kernel/src/codec.ts` |
 | Flat recipient lockboxes, selective sealing and recovery-share transport | ML-KEM-768 with the existing domain-bound HPKE key schedule and AES-256-GCM | `packages/crypto/src/mlkem.ts`, `packages/crypto/src/hpke.ts`, `packages/peer-session/src/log-recovery.ts` |
-| Key-Tagged TreeKEM | ML-KEM-768 copath and recipient boxes | `packages/crypto/src/keytree.ts`, `packages/materializer/src/std/programs/groups.mjs` |
 | Operation envelopes and content encryption | HKDF-SHA256 and AES-256-GCM; authenticated log/group/epoch scope | `packages/crypto/src/epoch.ts`, `packages/peer-session/src/` |
 | Merkle/CAS identities, commitments and HMAC | Existing SHA-256/HMAC-SHA256 constructions | `packages/protocol/src/primitives.ts`, `packages/records/src/`, `packages/crypto/src/signatures.ts` |
 | Browser/native device retention and hosted wrap keys | Retained ML-DSA and ML-KEM-768 secret material, handled by the device API | `packages/peer-session/src/device.ts`, `packages/peer-session/src/browser-device.ts`, `packages/peer-session/src/native.ts`, `packages/peer-session/src/wrap-keys.ts` |
@@ -72,11 +69,9 @@ path. Updating the reducer crypto manifest makes the verification semantics
 part of the pinned runtime.
 
 The device recipient field is **`wrapKey`**, containing the ML-KEM-768 key. There
-is no separate optional post-quantum recipient field. The supported flat suite
-is `hpke-mlkem768-aes256gcm`; the supported tree suite is
-`hpke-tree-mlkem768-aes256gcm`. ML-KEM-768 is mandatory even when a group omits an
-explicit `minSuite`. Padding and author hiding remain independent policy
-choices, and `mailboxTag` is now an ML-DSA-65 signature too.
+is no separate optional post-quantum recipient field. The sole suite is
+`hpke-mlkem768-aes256gcm`. Padding and author hiding are independent policy choices;
+a hidden author's `mailboxTag` is an ML-DSA-65 signature by the epoch's pseudonym key.
 
 Signing may use fresh randomness. An operation's exact signed bytes must be
 persisted before acknowledging storage and reused on delivery retry. Re-signing
@@ -90,10 +85,10 @@ bundle. Separately packaged sessions and authority can share a handle;
 secret bytes remain inside its closure, export honors extractability, and
 destruction invalidates all consumers.
 
-Storage and authorization compare the complete public key. Fact-pack author
-tables store 1,952-byte entries separately from 32-byte operation/log digests;
-branch policies, event origins, checkpoint metadata and retained operation
-references retain the full signer. Local source handles remain bounded opaque
+Everybody is named by the id of their key, 32 bytes (ENTRY_FORMAT.md §4), in storage, in
+the authority, in branch policies and towards programs. A log keeps each whole key once
+and checks every signature with it. Fact-pack author tables store 1,952-byte entries
+separately from 32-byte operation/log digests. Local source handles remain bounded opaque
 identifiers, with authentication checked against the complete key.
 
 The verification tree includes official NIST ACVP ML-KEM-768 key-generation vectors
@@ -101,18 +96,14 @@ in `test/fixtures/mlkem/`, ML-DSA differential checks against noble, and
 seeded properties for mutation rejection, message-purpose binding, cached
 verification parity and deterministic replay from an isolated signed CAS graph.
 The mandatory-suite TLA+ model and adversarial key-box properties cover downgrade
-and scope/recipient binding. Exposure receipts bind the ML-DSA recipient identity,
-its sole ML-KEM-768 wrap key, log/group/commitment and derived mailbox verifier;
-mutation tests reject classical keys, cross-protocol signatures and the removed
-parallel wrap-key field.
+and scope/recipient binding.
 
 ### Native symbolic proof results
 
-The symbolic key-group and TreeKEM models use ideal post-quantum boxes. The
-pure-KEM confidentiality model `mlkem_secrecy.pv` replaces the obsolete hybrid
-component-compromise model. ProVerif has checked its secrecy query; this is an
+The symbolic lockbox and branch models use ideal post-quantum boxes. The
+pure-KEM confidentiality model is `mlkem_secrecy.pv`. ProVerif has checked its secrecy query; this is an
 ideal-primitive result, not a computational proof of ML-KEM or implementation
-refinement. The full Tamarin/ProVerif gate must pass for the revised composition.
+refinement.
 The [model README](../specs/crypto/README.md) records scope and limits.
 
 `pnpm verify:crypto` requires all native tools and successful proof verdicts.
@@ -122,9 +113,8 @@ An explicit `--allow-missing-tools` diagnostic is not a successful gate.
 
 Tendriller must use the same ML-DSA identity and ML-KEM-768 recipient contract for
 browser enrollment, device proofs, agents, host attestations, hosted
-participants, publication and passkey-derived keyrings. Its bootstrap,
-registration and persistence formats must not silently recover an old
-Ed25519/X25519 identity or accept a classical-only recipient. The
+participants, publication and passkey-derived keyrings. It must not
+accept a classical-only recipient. The
 `tendriller-contrib` examples use the same two public fields, revised sizes and
 current reducer builtin.
 
@@ -132,8 +122,7 @@ Build the downstream authority/session archives from a clean Chronolog commit
 and record their source provenance. Update the pinned artifacts as one
 composition; old archives are not evidence that the revised source works.
 Cookbook `sources:` entries and generated reading indexes must follow that
-composition. No deployed state migration is required for these unpublished
-projects.
+composition.
 
 ## Remaining work before a deployment claim
 
@@ -225,20 +214,14 @@ and run the applicable gates, with missing tools and unexecuted platform tests
 reported explicitly. Passing repository tests is not a cryptographic audit,
 FIPS validation or a guarantee about external infrastructure.
 
-## Sequence proofs
+## Process proofs
 
-The retired device-specific proof backend, its Ed25519-era routes and its separate
-ML-DSA prototype have been removed. The unified backend verifies original
-ML-DSA-65 operation sequences with reusable private authentication or disclosed
-external-mu authentication, then computes bounded attributes or closed-profile records
-snapshot commitments. See [sequence proofs](SEQUENCE_PROOFS.md)
-and the [current qualification status](../proofs/sequence/README.md).
+One verifier checks the receipts of what a [WASI process](WASI_PROCESS_PROOFS.md) computed. See the
+[receipt profile](../proofs/wasi/README.md#tools-and-receipt-profile).
 
 Only resolved transparent succinct STARKs are accepted. Fake/dev, composite,
 Groth16, unresolved assumptions, publisher-selected image IDs and unsupported
 hash suites are rejected. The pinned RISC Zero 3.1.0 execution and recursion
 soundness targets are 96 and 99 bits under its stated conjectures; these are
 independent of ML-DSA-65's category and are not measured quantum attack costs.
-The project-maintained Keccak adapter has independent provenance and SHAKE
-vector/streaming qualification, but is not an upstream-audited cryptographic patch.
 Fresh receipts and platform checks are required for every changed image.

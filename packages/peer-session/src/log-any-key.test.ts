@@ -4,6 +4,7 @@ import { QuickJsSandbox } from '@chronolog/materializer'
 import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
 import { canonicalJson, type JsonValue } from '@chronolog/protocol'
 import { expect, it, onTestFinished } from 'vitest'
+import { stateRootOf } from './domain-tree.js'
 import { LogApplicationSession, LogService, LogSession, createLog, createLogIdentity, notaryPolicy } from './index.js'
 import { connectLogApplication, serveLogApplication } from './log-owner.js'
 import { decodeLogWire, encodeLogWire } from './log-wire.js'
@@ -40,7 +41,7 @@ it('the wire keeps every key', () => {
 
 async function page() {
   const service = createLogIdentity(), owner = createLogIdentity(), clock = { t: Date.now() }, now = () => clock.t
-  const host = new LogService({ identity: service, store: new MemoryBytesStore(), now, autoAnchor: false })
+  const host = new LogService({ identity: service, store: new MemoryBytesStore(), now, autoVote: false })
   const genesis = await createLog(host, { creator: owner, finality: notaryPolicy(service.publicKeyHex, { slackMs: 1_000, intervalMs: 0 }), domains: [{ domain: 'app', isDefaultDomain: true, topics: ['t', 'constructor'] }] })
   const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
   const setup = new LogSession({ logId: genesis.logId, identity: owner, host, domains: genesis.domains, modules: { cas, sandbox: new QuickJsSandbox() }, now })
@@ -57,7 +58,7 @@ async function page() {
   }
   const settle = async (app: LogApplicationSession) => {
     await app.sync()
-    for (let i = 0; i < 2; i++) { await host.anchor(); clock.t += 2_000; await host.anchor(); await app.caughtUp() }
+    for (let i = 0; i < 2; i++) { await host.vote(); clock.t += 2_000; await host.vote(); await app.caughtUp() }
   }
   return { open, settle, clock }
 }
@@ -67,7 +68,7 @@ async function sameEverywhere(app: LogApplicationSession, open: Awaited<ReturnTy
   const whole = async (device: LogApplicationSession) => {
     const said = [await read(device), await device.results('t'), device.topic('t')]
     nothingInherited(said)
-    return JSON.stringify([said, device.session.getEngine('app').computeStateRoot()])
+    return JSON.stringify([said, stateRootOf(device.session.getEngine('app'))])
   }
   const said = await whole(app)
   expect(await whole(await open())).toBe(said)

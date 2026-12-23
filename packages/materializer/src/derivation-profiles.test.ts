@@ -1,14 +1,14 @@
 import { describe, expect, it, vi } from 'vitest'
 import { utf8 } from '@chronolog/canonical'
-import { casRef, ContentAddressedStore, MemoryBytesStore, putDerivationNode } from '@chronolog/records'
+import { casRef, ContentAddressedStore, MemoryBytesStore, putDerivationNode, type DerivationProfile } from '@chronolog/records'
 import { evaluateDerivation, type DerivationRunner, type DerivationRunnerRegistry } from './derivation.js'
 
-async function fixture() {
+async function fixture(profile: DerivationProfile = 'wasi-cas-v1') {
   const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
   const fn = casRef(await cas.put(utf8('pinned program'), [], 'public'))
   const inputRef = casRef(await cas.put(utf8('input bytes'), [], 'public'))
   const drv = await putDerivationNode(cas, {
-    format: 'chronolog-drv/v2', profile: 'wasi-proc-v2', fn,
+    format: 'chronolog-drv/v2', profile, fn,
     inputs: [{ name: '__proto__', ref: inputRef }], params: {},
     limits: { maxFuel: 1000, maxMemoryBytes: 65_536 }, verifiable: true,
   })
@@ -16,14 +16,11 @@ async function fixture() {
 }
 
 describe('derivation execution profile dispatch', () => {
-
-  it('never applies another profile\'s wildcard to a process derivation', async () => {
-    const { cas, fn, drv } = await fixture()
+  it('runs a built-in profile itself, whatever a host registers under its name', async () => {
+    const { cas, fn, drv } = await fixture('wasi-proc-v3')
     const wrong = vi.fn<DerivationRunner>()
-    await expect(evaluateDerivation({
-      cas, drvRefOrHash: drv.ref,
-      runners: { 'wasi-cas-v1': { [fn]: wrong, '*': wrong } },
-    })).rejects.toThrow('DERIVATION_RUNNER_MISSING:wasi-proc-v2')
+    const runners = { 'wasi-cas-v1': { [fn]: wrong, '*': wrong }, 'wasi-proc-v3': { [fn]: wrong, '*': wrong } }
+    await expect(evaluateDerivation({ cas, drvRefOrHash: drv.ref, runners })).rejects.toThrow()
     expect(wrong).not.toHaveBeenCalled()
   })
 
@@ -34,7 +31,7 @@ describe('derivation execution profile dispatch', () => {
     const first = vi.fn<DerivationRunner>(async () => casRef(await cas.put(utf8('first execution'), [], 'public')))
     const replacement = vi.fn<DerivationRunner>(async () => casRef(await cas.put(utf8('new execution'), [], 'public')))
     const registrations = { [fn]: first }
-    const runners: DerivationRunnerRegistry = { 'wasi-proc-v2': registrations }
+    const runners: DerivationRunnerRegistry = { 'wasi-cas-v1': registrations }
     const options = { cas, drvRefOrHash: drv.ref, runners, memo }
     const a = await evaluateDerivation(options)
     expect((await evaluateDerivation(options)).fromCache).toBe(true)
@@ -44,7 +41,7 @@ describe('derivation execution profile dispatch', () => {
     expect(b.outputRef).not.toBe(a.outputRef)
     expect(first).toHaveBeenCalledOnce()
     expect(replacement).toHaveBeenCalledOnce()
-    await expect(evaluateDerivation({ ...options, runners: {} })).rejects.toThrow('DERIVATION_RUNNER_MISSING:wasi-proc-v2')
+    await expect(evaluateDerivation({ ...options, runners: {} })).rejects.toThrow('DERIVATION_RUNNER_MISSING:wasi-cas-v1')
   })
 
   it('rejects missing dependency links before dispatch even when the input graph is warm', async () => {
@@ -52,7 +49,7 @@ describe('derivation execution profile dispatch', () => {
     const raw = await cas.get(drv.hash, 'public')
     const forged = await cas.put(raw!.bytes, [], 'public')
     const runner = vi.fn<DerivationRunner>()
-    await expect(evaluateDerivation({ cas, drvRefOrHash: forged, runners: { 'wasi-proc-v2': { [fn]: runner } } }))
+    await expect(evaluateDerivation({ cas, drvRefOrHash: forged, runners: { 'wasi-cas-v1': { [fn]: runner } } }))
       .rejects.toThrow('DRV_NODE_LINKS_INVALID')
     expect(runner).not.toHaveBeenCalled()
   })

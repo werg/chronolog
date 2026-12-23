@@ -19,7 +19,6 @@ export * from '@chronolog/kernel'
  * Read them in the realm that runs the session (its Worker).
  */
 export { perfCounters, resetPerfCounters } from '@chronolog/canonical'
-export { keyedMapEntries, keyedMapGet, keyedMapKeys, keyedMapPut, keyedMapDelete, keyedMapFrom, type KeyedMap } from '@chronolog/protocol'
 export {
   bytesToHex,
   hexToBytes,
@@ -27,7 +26,9 @@ export {
   DEFAULT_RUNTIME_MANIFEST,
   DEFAULT_GENESIS_LIMITS,
   CHRONOLOG_VERSION,
-  CHRONOLOG_PROTOCOL_VERSIONS,
+  CHRONOLOG_PROTOCOL,
+  PROTOCOL_MISMATCH_CLOSE,
+  protocolMismatch,
   CHRONOLOG_RUNTIME_INFO,
   isValidSemver,
   parseSemver,
@@ -39,13 +40,12 @@ export type {
   ParsedSemver,
   RuntimeCompatibilityResult,
   EventPayload,
-  FuelPolicy,
   JsonValue,
   RuntimeManifest,
-  TopicBinding,
   TopicUpdate,
 } from '@chronolog/protocol'
-export { STANDARD_MODULE_SOURCES, STANDARD_MODULE_IMPORTS } from '@chronolog/materializer/std-modules'
+export { preloadProcesses } from './log-session-derivations.js'
+export { STANDARD_MODULE_IMPORTS, standardModulesIn, standardProgramSource } from '@chronolog/materializer/std-modules'
 export { createWorkerReducerHost, WorkerReducerHost, HOST_READS, type HostRead, type HostReadContext, type HostReadKind, type HostReadPayloads, type HostReadReply, type ReducerHost, type ReducerPoolStats, type ReducerSandbox, type ReducerWorkerEndpoint, type WorkerReducerHostOptions } from '@chronolog/materializer/reducer-host'
 export { defaultReducerHost, setDefaultReducerHost } from './reducer-host-default.js'
 export type { FramedPeerConnection, PeerLiveLane } from '@chronolog/records'
@@ -66,17 +66,7 @@ export type { MerkleDbDiff } from '@chronolog/records'
 export {
   splitSecret,
   combineShares,
-  deriveEpochMailboxKeyPair,
   verifyMLDSA65Sync,
-  KEY_TREE_SUITE_MLKEM,
-  buildTreeEpochUpdate,
-  openTreeEpoch,
-  writeKeyTreeToCas,
-  readKeyTreeFromCas,
-  type KeyTreeSuite,
-  type KeyTreeEpochPayload,
-  type KeyTreeDagRootNode,
-  type KeyTreeSubtreeNode,
   type ShamirShare,
 } from '@chronolog/crypto'
 
@@ -108,6 +98,8 @@ export {
 
 /** workerd compiles no wasm at run time: import this package's `mldsa65.wasm` and install it before any signature. */
 export { installMLDSA65Module, preloadMLDSA65 } from '@chronolog/protocol'
+export { stateRootOf, type StateRef } from './domain-tree.js'
+export { installStateTree, preloadStateTree } from '@chronolog/state-tree'
 export { SIGNING_ALGORITHM, SIGNING_CONTEXT, MLDSA65_PUBLIC_KEY_BYTES, MLDSA65_SIGNATURE_BYTES, MLDSA65_SEED_BYTES, isSigningPublicKeyHex, isSignatureHex, generateSigningKeyPair, importSigningPrivateKey, exportSigningPrivateKey, importSigningPublicKey, signingPublicKey, destroySigningPrivateKey, signMLDSA65, verifyMLDSA65, signMLDSA65Sync, mldsa65PublicKeyFromSeedSync, type SigningPrivateKey, type SigningKeyPair } from '@chronolog/protocol'
 
 export { MLKEM_PUBLIC_KEY_BYTES, MLKEM_SEED_BYTES, MLKEM_ENCAPSULATED_KEY_BYTES, generateMlKemKeyPair, mlkemPublicKeyFromSeed, hpkeSealBase, hpkeOpenBase } from '@chronolog/crypto'
@@ -115,7 +107,9 @@ export * from './application-binding.js'
 
 // Page logs: the service, sessions, programs, the authority view and index, the session store and applications
 export * from './log-session.js'
-// Offline finality certificates (`chronolog-finality-certificate/v2`); the segment type is renamed
+export { BATCH_LIMITS, BatchInterfaceUnknownError, batchConfig, putGenesis, type BatchBindingConfig, type BatchQuery } from './batch-config.js'
+export type { BatchBound, BatchChanges, BatchLimits, BatchRow } from '@chronolog/materializer/batch-program'
+// Offline finality certificates (`chronolog-finality-certificate/v3`); the segment type is renamed
 // beside the authority's `FinalitySegment` register entry
 export { FINALITY_CERTIFICATE_FORMAT, validateFinalityCertificate, encodeFinalityCertificate, decodeFinalityCertificate, putFinalityCertificate,
   finalityCertificateRef, readFinalityCertificate, putDecidedSet, readDecidedSet, putHeldFacts, readHeldFacts, anchorQuorumBinding,
@@ -126,13 +120,12 @@ export * from './log-authority-view.js'
 export * from './authority-index.js'
 export * from './log-session-store.js'
 export * from './log-application.js'
+export { circlesLeftWithoutKeeper, isSealedCell, type Circle, type Circles, type CircleAssertion, type LogCircle, type SealedCell } from './circles.js'
 export { DEFAULT_REBASE_ON, MAX_REBASES, type LogRefusal } from './log-own-writes.js'
 export { overBudget, type SessionCostName, type SessionCostSnapshot, type SessionCosts } from './log-costs.js'
 export { DEFAULT_IDLE_PREFETCH_BUDGET, IDLE_PRIORITIES, MAX_IDLE_ALLOWANCE, type IdleHandle, type IdlePrefetchBudget, type IdlePriority } from './idle-prefetch.js'
 export {
   TopicAffinityController,
-  factCommandTopics,
-  isAssertionOnlyFact,
   peerInterestsMatch,
   DEFAULT_BACKGROUND_FLUSH_MS,
   DEFAULT_BACKGROUND_FOLD_MS,
@@ -161,12 +154,15 @@ export { LogDemand, type DemandHooks, type DemandLease, type DemandTarget, type 
 export { PREVIEW_MAX_BYTES, previewsOf, type LogPreview, type PreviewAttachment } from './log-previews.js'
 export { CONTENT_PROGRESS_INTERVAL_MS, type ContentProgress } from './log-content-progress.js'
 export { LogSignals, LogPresence, linkDigestOf, signalMember, signalMemberDevice, type LogSignalsHost, type LogSignalRoute, type LogPresenceMember } from './log-signals.js'
-export { signLogSignalFrame, verifyLogSignalFrame, decodeLogSignalFrame, signalRecipientDigest, signalKeyId, LogSignalFrameError, LogSignalAuthorUnknownError, LOG_SIGNAL_FRAME_DOMAIN, LOG_SIGNAL_MAX_FRAME_BYTES, LOG_SIGNAL_MAX_TTL_MS, type LogSignalFrame, type LogSignalBody, type SignalKeyResolver } from './log-signal-frame.js'
+export { signLogSignalFrame, verifyLogSignalFrame, decodeLogSignalFrame, LogSignalFrameError, LogSignalAuthorUnknownError, LOG_SIGNAL_FRAME_DOMAIN, LOG_SIGNAL_MAX_FRAME_BYTES, LOG_SIGNAL_MAX_TTL_MS, type LogSignalFrame, type LogSignalBody, type SignalKeyResolver } from './log-signal-frame.js'
 export { LogPeerMesh, overlayDistances, DEFAULT_MAX_GROUP_NEIGHBOURS, DEFAULT_MAX_LINKS, DEFAULT_DIAL_CONCURRENCY, type LogPeerMeshHost } from './log-peer-mesh.js'
-export { reconcilePeerSessions, PeerFactLink, PEER_FACT_PROTOCOL_VERSION, decodePeerFactMessage, encodePeerFactMessage, type PeerFactMessage, type PeerFactStats, type PeerFactLinkOptions } from './log-peer-facts.js'
+export { reconcilePeerSessions, PeerFactLink, decodePeerFactMessage, encodePeerFactMessage, type PeerFactMessage, type PeerFactStats, type PeerFactLinkOptions } from './log-peer-facts.js'
 export * from './log-branch.js'
 export * from './log-sql-branch.js'
 export * from './log-recovery.js'
+export * from './log-entrance.js'
+export { seatSecretsIn } from './seat-secrets.js'
+export { standingOf, type LogStanding, type StandingGuard, type StandingRecovery } from './authority-standing.js'
 export {
   createSessionEffects,
   readSessionEffects,
@@ -193,9 +189,7 @@ export {
 } from './effect-delivery.js'
 export * from './datalog-authority.js'
 export * from './program-registry.js'
-export { PAGE_PROOF_VERIFIER, proofVerifierAt } from './page-observation-registry.js'
 export * from './delegation-import.js'
-export * from './notification-rules.js'
 export * from './negentropy-index.js'
 export * from '@chronolog/derivations'
 
@@ -203,7 +197,7 @@ export * from './release-track.js'
 export * from './release-observation.js'
 export * from './channel-follower.js'
 export {
-  type LogCheckpointClaim, signCheckpointClaim, verifyCheckpointClaim,
+
   type ExportedViewCut, type ExportedViewCutAuth, type ExportedViewCutQuorumAuth, type ExportedViewCutObservationAuth,
   type QuorumState, type QuorumRotationCert,
   signExportedViewCut, verifyExportedViewCut,
@@ -214,13 +208,26 @@ export {
 export * from './log-anchors.js'
 // The `settled-sequence` lane: policies, batches and certificates (docs/SOVEREIGN_DOMAINS.md §2, §3)
 export { sequencerPolicy, bftPolicy, crashQuorumPolicy, isSequencePolicy, sequencePolicyProblem, sequenceMembers, sequenceQuorum, sequenceGenesis, sequenceGenesisHead,
-  sequenceBatchDigest, sequenceCommitteeId, sequenceId, certificateProblem, certificateSigners, signSequencerCertificate, bftVoteMessage, crashCommitMessage, encodeQuorumProof,
+  sequenceBatchDigest, sequenceHeader, sequenceHeaderDigest, sequenceHeaderProblem, sequenceIdsRoot, proveBatchId, batchIdAt, headerNamesIds, encodeSequenceHeader, sequenceCommitteeId, sequenceId, certificateProblem, certificateSigners, signSequencerCertificate, bftVoteMessage, crashCommitMessage, encodeQuorumProof,
   packCertificate, unpackCertificate, MAX_BATCH_FACTS, MAX_CERTIFICATE_BYTES, MAX_SEQUENCE_MEMBERS,
-  type SequencePolicy, type SequenceKind, type SequenceMember, type SequenceBatch, type SequenceCertificate, type SequenceChain, type PackedCertificate, type MemberSignature } from './settled-sequence.js'
-export type { SequenceConflict, SequenceWait } from './sequence-runtime.js'
+  type BatchState, type SequencePolicy, type SequenceKind, type SequenceMember, type SequenceBatch, type SequenceHeader, type SequenceCertificate, type SequenceChain, type PackedCertificate, type MemberSignature } from './settled-sequence.js'
+export { AuthorityRoots, authorityRoot, programsRoot } from './authority-roots.js'
+export type { WholeKey } from './log-keys.js'
+export type { TakeOptions, WholeEntry } from './entry-log.js'
+export type { AudienceQuestion, AudienceRegister, CohortRegister, SeatRegister } from './authority-seats.js'
+export { checkNamedRight, signRight, type NamedRight } from './shown-rights.js'
+export { applySigners, genesisSigners, type GenesisSigners, type SignersAssertion } from './authority-signers.js'
+export { SeatSecrets, type SeatSecret } from './seat-secrets.js'
+export type { GivenUp } from './contact-clock.js'
+export { checkSequenceHeader, type HeaderCheck, type SequenceConflict, type SequenceWait } from './sequence-runtime.js'
+// How an authority fact names a policy (`domain_finality`'s `verifier`)
+export { finalityBinding } from './domain-records.js'
+// The votes of this device's key on a domain, one chain
+export { OwnVotes, type OwnVote, type OwnVotesHost, type OwnVotesOptions, type SayVote } from './own-votes.js'
 // A member of a `bft-qc` or `crash-quorum` committee (docs/CONSENSUS_ENGINES.md): the driver loads when a device takes its seat
-export { joinCommittee, type CommitteeMember, type CommitteeMemberOptions } from './sequence-member.js'
-export type { CommitteeClock, CommitteeTiming, MemberEquivocation, SequenceCommitteeStatus } from './sequence-committee.js'
+export { ProtocolStepJournal, type LastSigned, type SigningPlace } from '@chronolog/materializer/protocol-step-journal'
+export { joinCommittee, createCommitteeEngine, type CommitteeKind, type CommitteeMember, type CommitteeMemberOptions } from './sequence-member.js'
+export type { AppStateMismatch, CommitteeClock, CommitteeTiming, CommitteeWaiting, MemberEquivocation, SequenceCommitteeStatus } from './sequence-committee.js'
 export { PageObservations, PageOutbox, PageFollower, PAGE_OUTBOX_TOPIC, PAGE_OUTBOX_PROGRAM, pageConsentProjection, type PageExport, type PageConnection, type PageObservationState } from './log-observations.js'
 
 export { instantiateLocalMigrationDerivation, type LocalMigrationDerivation } from './release-migration.js'

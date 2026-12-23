@@ -9,18 +9,16 @@
  * - A public demo (`writer` on the page to `@anyone`) lets anonymous guests self-attest and lets
  *   claims-only readers converge without executing code.
  */
+import { written } from '../../peer-session/src/entries.fixture.js'
 import { describe, expect, it, type TestContext } from 'vitest'
-import { buildClaimPart } from '@chronolog/derivations'
-import { signFact } from '@chronolog/kernel'
+import { claimNote } from '@chronolog/derivations'
 import {
-  QuickJsSandbox, WASI_PROCESS_DESCRIPTOR_FORMAT, WASI_PROCESS_PROFILE, putWasiProcessDescriptor,
+  QuickJsSandbox, WASI_PROC_V3_DESCRIPTOR_FORMAT, WASI_PROC_V3_PROFILE, putWasiProcV3Descriptor,
 } from '@chronolog/materializer'
 import { MemoryBytesStore, casRef, putBlobDag, putPackageDag } from '@chronolog/records'
-import { LogApplicationSession, notaryPolicy } from '@chronolog/peer-session'
+import { LogApplicationSession, notaryPolicy, credentialNote } from '@chronolog/peer-session'
 import {
-  accountBanSubject,
   admitPrincipal,
-  credentialPart,
   createLog,
   createLogIdentity,
   deviceSubjectOf,
@@ -37,13 +35,9 @@ import { put, get } from 'chronolog:cas';
 export default {
   reduce(state, tx, ctx) {
     const stdin = 'cas:sha256-' + put(tx.payload.stdin);
-    const result = derive({ fn: ctx.config.derive.descriptors[0], inputs: {
-      inputs: { stdin }, params: { args: ['echo'], env: {}, intentId: tx.payload.stable ? '0'.repeat(64) : tx.opId, authorTimestampMs: tx.payload.stable ? 0 : tx.authorTimestampMs, pageRoots: [] },
-    }, context: null });
+    const result = derive({ fn: ctx.config.derive.descriptors[0], inputs: { args: ['echo'], stdinRef: stdin, intentId: tx.payload.stable ? '0'.repeat(64) : tx.opId, timeMs: tx.payload.stable ? 0 : tx.authorTimestampMs }, context: null });
     if (result.rejected) return { ok: false, code: result.rejected };
-    const node = JSON.parse(get(result.stdoutRef));
-    let text = '';
-    for (let i = 0; i < node.bytesHex.length; i += 2) text += String.fromCharCode(parseInt(node.bytesHex.slice(i, i + 2), 16));
+    const text = result.stdout;
     return { ok: true, state: { count: (state?.count ?? 0) + 1, text } };
   },
   query(state) { return state; },
@@ -75,9 +69,9 @@ async function setup(context: TestContext) {
   context.onTestFinished(() => app.close())
   await app.sync()
   const wasm = await putBlobDag(app.cas, buildInvocationWasiProcWasm(), 'public')
-  const descriptor = await putWasiProcessDescriptor(app.cas, {
-    format: WASI_PROCESS_DESCRIPTOR_FORMAT,
-    profile: WASI_PROCESS_PROFILE,
+  const descriptor = await putWasiProcV3Descriptor(app.cas, {
+    format: WASI_PROC_V3_DESCRIPTOR_FORMAT,
+    profile: WASI_PROC_V3_PROFILE,
     program: casRef(wasm.hash),
     maxMemoryBytes: 1024 * 1024,
     maxFuel: 1_000_000,
@@ -138,7 +132,7 @@ describe('who decides derivations (the decide capability), end to end', () => {
     const fixture = await setup(context)
     const { app, genesis, host, owner } = fixture
     const writer = createLogIdentity()
-    await admitPrincipal(host, genesis.logId, { admitter: owner, principalHex: writer.publicKeyHex, role: 'writer', accountId: 'acct:writer' })
+    await admitPrincipal(host, genesis.logId, { admitter: owner, principalHex: writer.id, role: 'writer', accountId: 'acct:writer' })
     // Anyone writes the process topic: a guest holds write there, never decide on the page
     await app.grant({ subject: '@anyone', role: 'writer', target: 'topic:process' })
     await app.sync()
@@ -163,26 +157,14 @@ describe('who decides derivations (the decide capability), end to end', () => {
     await anonApp.sync()
     expect((await anonOp.finalized()).outcome).toBe('accepted')
 
-    const forged = signFact({
-      v: 1,
-      author: anon.publicKey,
-      authorTime: Date.now(),
-      target: { kind: 'log', logId: genesis.logId },
-      label: 'public',
-      parts: [
-        { kind: 'command', topic: 'process', command: 'run', input: { stdin: 'forged-claim' } },
-        buildClaimPart({
-          kind: 'execution',
-          derivationHash: '1'.repeat(64),
-          outputRoot: casRef(fixture.programHash),
-          runtime: 'wasi-proc-v2',
-          intentId: '2'.repeat(64),
-          context: { reads: casRef(fixture.programHash) },
-        }),
-      ],
-      nonce: globalThis.crypto.getRandomValues(new Uint8Array(12)),
-    }, anon.signingSeed)
-    expect(await host.submitEntry(genesis.logId, { domain: 'os', publicFact: forged })).toMatchObject({ ok: false, code: 'UNAUTHORIZED' })
+    const forged = written(anon, {
+      logId: genesis.logId, domain: 'os', at: Date.now(), commands: [{ topic: 'process', command: 'run', input: { stdin: 'forged-claim' } }],
+      notes: [claimNote({
+        kind: 'execution', derivationHash: '1'.repeat(64), outputRoot: casRef(fixture.programHash), runtime: 'wasi-proc-v3',
+        context: { reads: casRef(fixture.programHash) },
+      })],
+    })
+    expect(await host.submitEntry(genesis.logId, { domain: 'os', ...forged })).toMatchObject({ ok: false, code: 'UNAUTHORIZED' })
 
     const reader = await openClaimsReader(context, fixture)
     expect(reader.session.interruptedFolds.get('os')?.message).toContain('DERIVATION_AWAITING_ATTESTATION')
@@ -210,7 +192,7 @@ describe('who decides derivations (the decide capability), end to end', () => {
     await app.grant({ subject: deviceSubjectOf(writer.publicKeyHex), role: 'editor' })
     await app.revokeGrant({ subject: deviceSubjectOf(writer.publicKeyHex), role: 'writer' })
     await app.sync()
-    expect(decides(app, writer.publicKeyHex)).toBe(false)
+    expect(decides(app, writer.id)).toBe(false)
     const wOp = await writerApp.submit({
       operationId: 'verify-writer-2',
       updates: [{ topic: 'process', command: 'run', input: { stdin: 'from-writer' } }],
@@ -226,10 +208,10 @@ describe('who decides derivations (the decide capability), end to end', () => {
     const bannedWorker = createLogIdentity()
     await app.grant({ subject: deviceSubjectOf(bannedWorker.publicKeyHex), role: 'writer' })
     await app.sync()
-    expect(decides(app, bannedWorker.publicKeyHex)).toBe(true)
+    expect(decides(app, bannedWorker.id)).toBe(true)
     await app.ban(bannedWorker.publicKeyHex)
     await app.sync()
-    expect(decides(app, bannedWorker.publicKeyHex)).toBe(false)
+    expect(decides(app, bannedWorker.id)).toBe(false)
   }, 30_000)
 
   it('requires a current claim quorum on both warm reuse and cold continuation after an account ban', async context => {
@@ -262,7 +244,7 @@ describe('who decides derivations (the decide capability), end to end', () => {
     context.onTestFinished(() => quiet.close())
     await quiet.sync()
     expect(await quiet.publishCheckpoint('os')).toHaveLength(1)
-    await quiet.ban(accountBanSubject(accountId))
+    await quiet.ban(`acct:${accountId}`)
     expect(await (await quiet.submit({ updates, attest: false })).finalized()).toMatchObject({ outcome: 'accepted' })
     expect(await quiet.query('process', null)).toMatchObject({ count: 2 })
     await quiet.sync()
@@ -328,16 +310,16 @@ describe('who decides derivations (the decide capability), end to end', () => {
     // A banned account decides nothing, even when its device's key is also granted writer.
     // Evaluate from the reader's verified authority cut, not the host facade.
     await app.grant({ subject: deviceSubjectOf(bot.publicKeyHex), role: 'writer' })
-    const claimSource = { author: bot.publicKey, target: { kind: 'log' as const, logId: genesis.logId }, parts: [credentialPart('acct:ci-bot', att)] }
-    const canBotDecide = () => decides(coldFromCheckpoint, bot.publicKeyHex, { fact: claimSource, timeMs: att.issuedAtMs })
+    const claimSource = written(bot, { logId: genesis.logId, domain: 'os', at: att.issuedAtMs, notes: [credentialNote('acct:ci-bot', att)] })
+    const canBotDecide = () => decides(coldFromCheckpoint, bot.publicKeyHex, { entry: claimSource.said, timeMs: att.issuedAtMs })
     // Another signed-in account only writes
     const other = createLogIdentity()
     const otherAtt = host.issueJoinAttestation(genesis.logId, { deviceHex: other.publicKeyHex, accountId: 'acct:other', issuedAtMs: Date.now() })
-    const otherSource = { author: other.publicKey, target: { kind: 'log' as const, logId: genesis.logId }, parts: [credentialPart('acct:other', otherAtt)] }
+    const otherSource = written(other, { logId: genesis.logId, domain: 'os', at: otherAtt.issuedAtMs, notes: [credentialNote('acct:other', otherAtt)] })
     await coldFromCheckpoint.caughtUp()
     expect(canBotDecide()).toBe(true)
-    expect(decides(coldFromCheckpoint, other.publicKeyHex, { fact: otherSource, timeMs: otherAtt.issuedAtMs })).toBe(false)
-    await app.ban(accountBanSubject('acct:ci-bot'))
+    expect(decides(coldFromCheckpoint, other.id, { entry: otherSource.said, timeMs: otherAtt.issuedAtMs })).toBe(false)
+    await app.ban('acct:acct:ci-bot')
     await coldFromCheckpoint.caughtUp()
     expect(canBotDecide()).toBe(false)
 

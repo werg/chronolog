@@ -2,17 +2,18 @@
  * Domain records (docs/SOVEREIGN_DOMAINS.md §1, §5, §6).
  *
  * The genesis states each domain's initial record (its lane, finality and privacy) and the rule set
- * the log starts under; the authority domain rotates them later (`domain_lane`, `domain_finality`,
+ * the log starts under; the authority domain rotates them later (a step of its signers, `domain_finality`,
  * `domain_privacy`, `authority_rules`). This module holds the shapes' checks, shared by `createLog`,
  * the genesis check and the authority fold, so that all three refuse the same records.
  */
 import { STANDARD_AUTHORITY_RULES_REF } from '@chronolog/authority'
 import { DEFAULT_COST_SCHEDULE, type CostSchedule, type FactLabel } from '@chronolog/kernel'
-import { assertKnownOptions, optionKeys } from '@chronolog/canonical'
+import { assertKnownOptions, optionKeys, principalOf } from '@chronolog/canonical'
 import { assertSettlementOptions, DEFAULT_SETTLEMENT, settlementPolicyProblem, type SettlementPolicy } from './log-anchors.js'
 import type { AnchorBinding, DomainOptions, DomainPrivacy, DomainRecord, OrderingLane, VerifierBinding } from './log-session-types.js'
 import { REGISTRY_NAME, SEQUENCE_REGISTRY, STANDARD_REGISTRY, STANDARD_USES } from './program-registry.js'
-import { isSequencePolicy, sequencePolicyProblem, type SequencePolicy } from './settled-sequence.js'
+import { genesisSignersProblem, type GenesisSigners } from './authority-signers.js'
+import { isSequencePolicy, sequenceMembers, sequencePolicyProblem, type SequencePolicy } from './settled-sequence.js'
 
 /** The position the genesis seeds every authority register at (`from` of a register's first segment). */
 export const GENESIS_POSITION = 0
@@ -48,11 +49,12 @@ export function laneOfPolicy(policy: VerifierBinding['policy']): OrderingLane {
   return isSequencePolicy(policy) ? 'settled-sequence' : 'authored-order'
 }
 
-/** Why a domain on `lane` cannot be final under `binding` (`DOMAIN_LANE_FINALITY_MISMATCH`), or null. */
-export function laneBindingProblem(lane: OrderingLane, binding: Pick<VerifierBinding, 'policy'>): string | null {
-  const wanted = laneOfPolicy(binding.policy)
-  return wanted === lane ? null : `DOMAIN_LANE_FINALITY_MISMATCH: a ${lane} domain cannot be final under a policy for ${wanted}`
-}
+/** Whether a domain with these finality segments has an order of its own, or had one. */
+export const hasOrder = (segments: readonly { readonly verifier: VerifierBinding }[] | undefined): boolean => segments?.some(s => isSequencePolicy(s.verifier.policy)) === true
+
+/** Who orders under a finality, and by what kind of agreement: only a step of the log's signers changes it. Empty: nobody does. */
+export const whoOrders = ({ policy }: VerifierBinding): string =>
+  isSequencePolicy(policy) ? [policy.kind, ...sequenceMembers(policy).map(m => `${m.key}:${m.weight}`)].join() : ''
 
 const isPlainObject = (v: unknown): v is Record<string, unknown> =>
   v !== null && typeof v === 'object' && !Array.isArray(v) && !(v instanceof Uint8Array) && !(v instanceof Map)
@@ -63,11 +65,6 @@ const DOMAIN_NAME = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/u
 const TOPIC_NAME = /^[^\s\0]{1,256}$/u
 const GROUP_LABEL = /^(?:default|[0-9a-f]{64})$/u
 const MAX_TOPICS = 1024
-
-/** Why `lane` is not an ordering lane (`DOMAIN_LANE_INVALID`), or null. */
-export function laneProblem(lane: unknown): string | null {
-  return lane === 'authored-order' || lane === 'settled-sequence' ? null : `DOMAIN_LANE_INVALID: ${String(lane)}`
-}
 
 /** The most registry names one domain lists. */
 const MAX_USES = 64
@@ -83,7 +80,7 @@ export function verifierBindingProblem(binding: unknown): string | null {
   if (isSequencePolicy(policy)) return sequencePolicyProblem(policy)
   if (policy !== 'none') {
     if (!isPlainObject(policy) || !onlyKeys(policy, ['signers', 'quorum', 'slackMs', 'intervalMs', 'maxFutureSkewMs', 'equivocators'])) return 'malformed policy'
-    if (!isPlainObject(policy['signers']) || !onlyKeys(policy['signers'], ['roles', 'keys'])) return 'malformed policy signers'
+    if (!isPlainObject(policy['signers']) || !onlyKeys(policy['signers'], ['roles', 'roleWeight', 'keys'])) return 'malformed policy signers'
   }
   return settlementPolicyProblem(policy as SettlementPolicy)
 }
@@ -145,7 +142,7 @@ export function factFuelProblem(fuel: unknown): string | null {
 
 /** Why `record` is not a valid domain record, or null (prefixed with its refusal code). */
 export function domainRecordProblem(record: unknown): string | null {
-  if (!isPlainObject(record) || !onlyKeys(record, ['domain', 'topics', 'isDefaultDomain', 'lane', 'finality', 'privacy', 'factFuel', 'uses'])) {
+  if (!isPlainObject(record) || !onlyKeys(record, ['domain', 'topics', 'isDefaultDomain', 'finality', 'privacy', 'factFuel', 'uses'])) {
     return 'DOMAIN_RECORD_INVALID: malformed domain record'
   }
   const { domain, topics } = record
@@ -154,12 +151,8 @@ export function domainRecordProblem(record: unknown): string | null {
     return `DOMAIN_RECORD_INVALID: topics of ${domain}`
   }
   if (typeof record['isDefaultDomain'] !== 'boolean') return `DOMAIN_RECORD_INVALID: isDefaultDomain of ${domain}`
-  const lane = laneProblem(record['lane'])
-  if (lane !== null) return lane
   const finality = verifierBindingProblem(record['finality'])
   if (finality !== null) return `DOMAIN_FINALITY_INVALID: ${domain}: ${finality}`
-  const mismatch = laneBindingProblem(record['lane'] as OrderingLane, record['finality'] as VerifierBinding)
-  if (mismatch !== null) return mismatch
   const privacy = domainPrivacyProblem(record['privacy'])
   if (privacy !== null) return `DOMAIN_PRIVACY_INVALID: ${domain}: ${privacy}`
   const uses = usesProblem(record['uses'])
@@ -168,22 +161,48 @@ export function domainRecordProblem(record: unknown): string | null {
 }
 
 /**
+ * Why a key that orders a domain is not free for it (`ORDERING_KEY_IN_USE`), or null. Batches and
+ * committee votes are signed with a key that signs nothing else, so whoever steals it writes for
+ * nobody, and replacing it touches no device. `policies`: every finality policy the log has or had.
+ * `use`: what else the log knows the key as.
+ */
+export function orderingKeyProblem(policies: Iterable<VerifierBinding['policy']>, use: (keyHex: string) => string | null): string | null {
+  const orders = new Set<string>(), closes = new Set<string>()
+  for (const policy of policies) {
+    if (isSequencePolicy(policy)) for (const m of sequenceMembers(policy)) orders.add(m.key)
+    else if (policy !== 'none') for (const k of policy.signers.keys ?? []) closes.add(typeof k === 'string' ? k : k.key)
+  }
+  for (const key of orders) {
+    const other = closes.has(key) ? 'signs what makes a domain in authored order final' : use(key)
+    if (other !== null) return `ORDERING_KEY_IN_USE: a key that orders a domain signs nothing else, and ${key.slice(0, 16)} ${other}`
+  }
+  return null
+}
+
+/**
  * Why a genesis's records cannot start a log, or null: each domain record valid, names distinct and
  * not the authority domain's, topics in one domain each, at most one domain marked default, the rule
- * set the standard one, and the authority domain's finality a valid binding.
+ * set the standard one, the authority domain's finality a valid binding, and no key that orders a
+ * domain used for anything else.
  */
 export function genesisRecordsProblem(genesis: {
   readonly authorityRules: unknown
   readonly authorityFinality: unknown
+  readonly signers: unknown
   readonly domains: unknown
+  readonly creatorPublicKeyHex: string
+  readonly grants: readonly { readonly subject: string }[]
+  readonly trustedIssuers: readonly string[]
+  readonly signals: unknown
 }, authorityDomain: string): string | null {
   if (genesis.authorityRules !== STANDARD_AUTHORITY_RULES_REF) return 'AUTHORITY_RULES_UNKNOWN: the genesis starts under the standard rule set'
+  const signers = genesisSignersProblem(genesis.signers)
+  if (signers !== null) return `GENESIS_SIGNERS_INVALID: ${signers}`
   const finality = verifierBindingProblem(genesis.authorityFinality)
   if (finality !== null) return `DOMAIN_FINALITY_INVALID: ${authorityDomain}: ${finality}`
   const authorityBinding = genesisBindingProblem(genesis.authorityFinality as VerifierBinding, STANDARD_USES)
   if (authorityBinding !== null) return authorityBinding
-  const authorityLane = laneBindingProblem('authored-order', genesis.authorityFinality as VerifierBinding)
-  if (authorityLane !== null) return authorityLane
+  if (isSequencePolicy((genesis.authorityFinality as VerifierBinding).policy)) return `DOMAIN_FINALITY_INVALID: ${authorityDomain} stays in authored order`
   if (!Array.isArray(genesis.domains) || genesis.domains.length === 0) return 'DOMAIN_RECORD_INVALID: a log has at least one domain'
   const names = new Set<string>([authorityDomain])
   const topics = new Set<string>()
@@ -205,7 +224,15 @@ export function genesisRecordsProblem(genesis: {
       topics.add(t)
     }
   }
-  return null
+  if (marked === null) return 'DOMAIN_RECORD_INVALID: one of a log\'s domains is marked default'
+  if (genesis.signals === authorityDomain || !names.has(genesis.signals as string)) return 'GENESIS_SIGNALS_INVALID: signals name one of the genesis\'s domains'
+  const policies = [genesis.authorityFinality as VerifierBinding, ...(genesis.domains as DomainRecord[]).map(r => r.finality)].map(b => b.policy)
+  const { devices, proofs, helpers, by, roots, list } = genesis.signers as GenesisSigners
+  const signs = new Set([...devices, ...Object.keys(proofs), ...Object.keys(helpers?.weights ?? {}), ...by === null ? [] : [by], ...roots.keys, ...list.keys])
+  return orderingKeyProblem(policies, key => key === genesis.creatorPublicKeyHex ? 'is the creator’s device'
+    : genesis.trustedIssuers.includes(key) ? 'signs guests in'
+      : signs.has(principalOf(key)) ? 'has a say in who signs'
+        : genesis.grants.some(g => g.subject === `pid:${principalOf(key)}`) ? 'holds a role' : null)
 }
 
 /** Throw the refusal `genesisRecordsProblem` names, if any. */
@@ -215,7 +242,7 @@ export function assertGenesisRecords(genesis: Parameters<typeof genesisRecordsPr
 }
 
 /** A domain's record from `createLog`'s options: defaults filled in, then checked (throws its refusal code). */
-const DOMAIN_OPTIONS = optionKeys<DomainOptions>()(['domain', 'topics', 'isDefaultDomain', 'lane', 'finality', 'privacy', 'factFuel', 'uses'])
+const DOMAIN_OPTIONS = optionKeys<DomainOptions>()(['domain', 'topics', 'isDefaultDomain', 'finality', 'privacy', 'factFuel', 'uses'])
 const DOMAIN_PRIVACY_OPTIONS = optionKeys<DomainPrivacy>()(['content', 'authorTime', 'author', 'hostView', 'disclosure'])
 const CONTENT_GROUP_OPTIONS = optionKeys<Exclude<DomainPrivacy['content'], 'public'>>()(['group'])
 const DISCLOSURE_OPTIONS = optionKeys<DomainPrivacy['disclosure']>()(['exports'])
@@ -237,7 +264,6 @@ export function domainRecordOf(options: DomainOptions, finality: SettlementPolic
     domain: options.domain,
     topics: [...options.topics],
     isDefaultDomain: options.isDefaultDomain ?? false,
-    lane: options.lane ?? laneOfPolicy(binding.policy),
     finality: binding,
     privacy: {
       ...DEFAULT_DOMAIN_PRIVACY,
@@ -258,7 +284,6 @@ export function domainOptionsOf(record: DomainRecord): DomainOptions {
     domain: record.domain,
     topics: record.topics,
     isDefaultDomain: record.isDefaultDomain,
-    lane: record.lane,
     finality: record.finality.policy,
     privacy: record.privacy,
     ...(record.factFuel !== undefined ? { factFuel: record.factFuel } : {}),

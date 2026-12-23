@@ -1,19 +1,22 @@
-import { describe, expect, it } from 'vitest'
-import { bytesToHex, sha256Sync, utf8 } from '@chronolog/canonical'
+import { give } from './entries.fixture.js'
+import { describe, expect, it, vi } from 'vitest'
+import { bytesToHex, sha256Sync, utf8, NO_STEP } from '@chronolog/canonical'
 import type { DomainProgram } from '@chronolog/kernel'
 import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
-import { AUTHORITY_DOMAIN, admitAs, createAuthorityFact } from './datalog-authority.js'
+import { authorityRoot, programsRoot } from './authority-roots.js'
+import { AUTHORITY_DOMAIN, admitAs, createAuthorityEntry } from './datalog-authority.js'
 import { certifyDomain, verifyFinalityCertificate } from './finality-certificate.js'
 import type { SettlementPolicy } from './log-anchors.js'
 import { reconcilePeerSessions } from './log-peer-facts.js'
 import { buildLogGenesis, createLog, createLogIdentity, encodeCheckpointBundle, LogService, LogSession } from './log-session.js'
 import type { LogServiceApi } from './log-service-runtime.js'
 import type { DomainLogGenesis, DomainOptions } from './log-session-types.js'
-import { checkpointStateRoot } from './log-session-checkpoint-format.js'
-import { signCheckpointClaim } from './log-signatures.js'
 import { anchorBinding, finalityBinding } from './domain-records.js'
+import { orderingKeyOf } from './ordering-key.fixture.js'
+import { nameOrderers, withPasskey } from './ordering-step.fixture.js'
 import { SEQUENCE_REGISTRY, STANDARD_USES } from './program-registry.js'
-import { sequencerPolicy, signSequencerCertificate, type SequenceBatch, type SequencePolicy } from './settled-sequence.js'
+import { sequencerPolicy, signSequencerCertificate, type BatchState, type SequenceBatch, type SequencePolicy } from './settled-sequence.js'
+import { giveVotes, votesFor } from './votes.fixture.js'
 
 /**
  * A domain on the `settled-sequence` lane in a log session (docs/SOVEREIGN_DOMAINS.md §2, §3, §7):
@@ -28,14 +31,32 @@ const LIST: DomainProgram = {
 const SLACK = 200
 const POLICY = { signers: { roles: ['owner'] }, slackMs: SLACK, intervalMs: 0 } as const satisfies SettlementPolicy
 const WINDOW = 1_000
-const TIMING = { windowMs: WINDOW, intervalMs: 0 } as const
+const TIMING = { windowMs: WINDOW, intervalMs: 0, quietMs: 0 } as const
+
+/** The next batch over what `s` holds of the chain, without a fact, as its sequencer would make it at `atMs`. */
+function emptyBatch(s: LogSession, atMs: number, domain = 'notes'): SequenceBatch {
+  const { height, head } = s.finality(domain).sequence!, authorityMs = atMs - SLACK - 10
+  return { height: height + 1, prev: head, step: NO_STEP, atMs, authorityMs, programs: programsRoot(s.authority!.bindings(authorityMs), domain), ids: [] }
+}
+const stateNamed = (s: LogSession, batch: SequenceBatch, root: string, key = 0): BatchState => ({ format: FORMAT, root, key, authority: authorityRoot(s.authority!.registersAt(batch.authorityMs)) })
+
+const FORMAT = 'test/list/v1'
+const stateOf = (list: unknown, format = FORMAT) => bytesToHex(sha256Sync(utf8(JSON.stringify(format === FORMAT ? list : [format, list]))))
+/** What a host does for a domain whose batches name its state: here the hash of the final list. */
+const namesState = (s: LogSession, domain: string) => s.attachAppState(domain, (_at, format) => stateOf(finalTexts(s, domain), format))
+
+/** What a log founded without a sequencer states before it names one. */
+const SEQUENCER = [
+  { relation: 'registry_entry', name: 'sequencer', ...SEQUENCE_REGISTRY.get('sequencer')! },
+  { relation: 'domain_uses', domain: 'notes', uses: [...STANDARD_USES, 'sequencer'].sort() },
+] as const
 
 type Identity = ReturnType<typeof createLogIdentity>
 interface Clock { t: number }
 
 function options(genesis: DomainLogGenesis, identity: Identity, clock: Clock, extra: { host?: LogServiceApi; store?: MemoryBytesStore } = {}) {
   return {
-    logId: genesis.logId, genesis, identity, domains: genesis.domains, programs: [LIST],
+    logId: genesis.logId, genesis, identity, orderingKey: orderingKeyOf(identity), gatherMs: 0, domains: genesis.domains, programs: [LIST],
     initialBindings: genesis.domains.map(d => ({ domain: d.domain, topic: d.topics[0]!, programHash: LIST.hash, initialState: [] })),
     now: () => clock.t, ...extra,
   }
@@ -52,7 +73,7 @@ async function gossip(...sessions: LogSession[]): Promise<void> {
 /** Let `ms` pass; the authority's signers and then the sequencers do what is due. */
 async function settle(clock: Clock, ms: number, ...sessions: LogSession[]): Promise<void> {
   clock.t += ms
-  for (const s of sessions) await s.publishAnchors()
+  for (const s of sessions) await s.publishVotes()
   await gossip(...sessions)
   for (const s of sessions) await s.publishBatches()
   await gossip(...sessions)
@@ -62,19 +83,64 @@ async function settle(clock: Clock, ms: number, ...sessions: LogSession[]): Prom
 async function sequencedLog(extra: { domain?: Partial<DomainOptions>; policy?: Partial<SequencePolicy>; store?: MemoryBytesStore } = {}) {
   const clock = { t: 1_000_000 }
   const owner = createLogIdentity(), writer = createLogIdentity(), sequencer = createLogIdentity()
-  const domain: DomainOptions = { domain: 'notes', isDefaultDomain: true, topics: ['list'], finality: sequencerPolicy(sequencer.publicKeyHex, TIMING), ...extra.domain }
-  const { genesis, facts } = buildLogGenesis({
-    creator: owner, creatorAccountId: 'owner', createdAtMs: clock.t, finality: POLICY, domains: [domain],
+  const domain: DomainOptions = { domain: 'notes', isDefaultDomain: true, topics: ['list'], finality: sequencerPolicy(orderingKeyOf(sequencer).publicKeyHex, TIMING), ...extra.domain }
+  const { genesis, entries: facts } = buildLogGenesis({
+    creator: owner, creatorAccountId: 'owner', createdAtMs: clock.t, finality: POLICY, domains: [domain], signers: withPasskey(owner),
     initialAuthority: [...admitAs(writer.publicKeyHex, 'writer'), ...admitAs(sequencer.publicKeyHex, 'reader')],
   })
   const a = open(genesis, owner, clock), w = open(genesis, writer, clock), q = open(genesis, sequencer, clock, extra.store !== undefined ? { store: extra.store } : {})
-  await a.ingestPeerFacts(AUTHORITY_DOMAIN, facts)
+  await give(a, AUTHORITY_DOMAIN, facts)
   await gossip(a, w, q)
   clock.t += 10
   return { clock, genesis, facts, owner, writer, sequencer, a, w, q }
 }
 
 describe('a domain its sequencer orders', () => {
+  it('takes no settled fact back: a withdrawal is refused by name while the domain has an order and after it had one, on every replica', async () => {
+    const { clock, genesis, owner, a, q } = await sequencedLog()
+    const x = await write(a, 'x')
+    await write(a, 'y')
+    await gossip(a, q)
+    for (let i = 0; i < 4; i++) await settle(clock, SLACK + 10, a, q)
+    const withdraw = [{ relation: 'withdraw', domain: 'notes', factIds: [x] }] as const
+    expect(await a.submitAuthority(withdraw)).toMatchObject({ ok: false, code: 'AUTHORITY_WITHDRAW_ORDERED' })
+    // What a sequencer settled stands after the domain goes back to authored order
+    await nameOrderers(a, { notes: anchorBinding(POLICY) }, clock.t)
+    for (let i = 0; i < 4; i++) await settle(clock, SLACK + 10, a, q)
+    expect(await a.submitAuthority(withdraw)).toMatchObject({ ok: false, code: 'AUTHORITY_WITHDRAW_ORDERED' })
+    // An author that does not check it itself: every replica gets the fact, and none counts it
+    const forced = createAuthorityEntry({ logId: genesis.logId, author: owner, authorTimeMs: clock.t, assertions: withdraw })
+    const n = open(genesis, createLogIdentity(), clock)
+    await gossip(a, q)
+    for (const s of [a, q]) await give(s, AUTHORITY_DOMAIN, [forced])
+    await gossip(a, q, n)
+    for (let i = 0; i < 2; i++) await settle(clock, SLACK + 10, a, q, n)
+    for (const s of [a, q, n]) {
+      expect(s.authority!.has(forced.said.id)).toBe(true)
+      expect(s.authority!.latest().registers.withdrawn.size).toBe(0)
+      expect(live(s)).toEqual(['x', 'y'])
+    }
+  }, 120_000)
+
+  it('is held up by nobody who makes up a batch under a step not known here: it says so, and the sequencer goes on', async () => {
+    const { clock, genesis, sequencer, a, w, q } = await sequencedLog()
+    const step = { number: 1, hash: 'c'.repeat(64) }, texts = ['x', 'y']
+    for (const text of texts) {
+      const next = emptyBatch(q, clock.t)
+      // By a stranger, and by the sequencer itself, whose key a thief may have
+      const forged = [createLogIdentity(), orderingKeyOf(sequencer)].map(key => signSequencerCertificate(key, genesis.logId, 'notes', { ...next, step }))
+      for (const s of [a, w, q]) expect((await s.ingestCertificates(forged)).accepted).toEqual([])
+      await write(w, text)
+      await gossip(a, w, q)
+      for (const s of [a, w, q]) expect(s.finality('notes').sequence!.waiting).toEqual({ kind: 'step', step })
+      await settle(clock, SLACK + 10, a, w, q)
+    }
+    for (const s of [a, w, q]) {
+      expect(finalTexts(s)).toEqual(texts)
+      expect(s.finality('notes').sequence).toMatchObject({ height: 2, conflicts: [] })
+    }
+  })
+
   it('folds in the certified order with the undecided tail on top, the same on every replica', async () => {
     const { clock, a, w, q } = await sequencedLog()
     const t = clock.t
@@ -84,7 +150,7 @@ describe('a domain its sequencer orders', () => {
     // The sequencer holds only x when its first batch is due
     await reconcilePeerSessions(a, q)
     clock.t += SLACK + 10
-    await a.publishAnchors()
+    await a.publishVotes()
     await reconcilePeerSessions(a, q)
     await q.publishBatches()
     expect(q.factStatus('notes', x)).toBe('final')
@@ -129,29 +195,63 @@ describe('a domain its sequencer orders', () => {
     await write(w, 'x', from + 5)
     await gossip(a, w)
     // An owner's device takes the writer's role away, dated back; only `r` hears of it before it is too late
-    const revoked = createAuthorityFact({ logId: genesis.logId, author: owner, authorTimeMs: from, assertions: [{ relation: 'revoke_device', principalHex: writer.publicKeyHex }] })
-    await r.ingestPeerFacts(AUTHORITY_DOMAIN, [revoked])
-    await r.ingestPeerFacts('notes', a.heldFacts('notes')!)
+    const revoked = createAuthorityEntry({ logId: genesis.logId, author: owner, authorTimeMs: from, assertions: [{ relation: 'revoke_device', principalHex: writer.publicKeyHex }] })
+    await give(r, AUTHORITY_DOMAIN, [revoked])
+    await give(r, 'notes', a.heldEntries('notes')!)
     expect(live(r)).toEqual([])
     gate = new Promise(resolve => { open_ = resolve })
     await write(a, 'wait', from + 8)
-    const taken = r.ingestPeerFacts('notes', a.heldFacts('notes')!)
+    const taken = give(r, 'notes', a.heldEntries('notes')!)
     // The signers closed that time without it: it never counted. The fold that judged by it still runs
     clock.t += SLACK + 10
-    await a.publishAnchors()
+    await a.publishVotes()
     clock.t += SLACK + 10
-    await a.publishAnchors()
-    const heard = r.ingestAnchors(a.anchorStatements(AUTHORITY_DOMAIN))
+    await a.publishVotes()
+    const heard = giveVotes(a, r)
     await new Promise(resolve => setTimeout(resolve, 20))
     open_()
     await Promise.all([taken, heard])
     await gossip(a, r)
     const cold = open(genesis, createLogIdentity(), clock)
-    await cold.ingestPeerFacts(AUTHORITY_DOMAIN, facts)
+    await give(cold, AUTHORITY_DOMAIN, facts)
     await gossip(a, cold)
     expect([live(cold), finalTexts(cold)]).toEqual([['x', 'wait'], ['x', 'wait']])
     expect([live(r), finalTexts(r)]).toEqual([['x', 'wait'], ['x', 'wait']])
-    expect((await r.exportCheckpoint('notes'))!.stateRoot).toBe((await cold.exportCheckpoint('notes'))!.stateRoot)
+    expect((await r.exportCheckpoint('notes'))!.base.stateRoot).toBe((await cold.exportCheckpoint('notes'))!.base.stateRoot)
+  }, 120_000)
+
+  it.each(['in authored order', 'in its sequencer’s order'])('runs a fact’s program once on each device, though it turns final under newer writes, %s', async order => {
+    const reduce = vi.spyOn(LIST, 'reduce')
+    try {
+      const { clock, a, q } = await sequencedLog(order === 'in authored order' ? { domain: { finality: POLICY } } : {})
+      const written: string[] = []
+      // Never a pause as long as the window: whatever turns final has newer facts folded on top
+      for (let i = 0; i < 20; i++) {
+        clock.t += SLACK / 4
+        written.push(await write(a, String(i)))
+        await settle(clock, 1, a, q)
+      }
+      const runs = new Map<string, number>()
+      for (const [, , , ctx] of reduce.mock.calls) runs.set(ctx.factId, (runs.get(ctx.factId) ?? 0) + 1)
+      expect([finalTexts(a).length, finalTexts(q).length].every(n => n >= 10 && n < 20)).toBe(true)
+      expect(written.map(id => runs.get(id))).toEqual(written.map(() => 2))
+    } finally { reduce.mockRestore() }
+  }, 120_000)
+
+  it('decides a fact dated at the very edge of the window the last batch left: no later batch can take it, one refuses it', async () => {
+    const { clock, a, w, q } = await sequencedLog()
+    clock.t += WINDOW
+    await write(a, 'x')
+    await gossip(a, w, q)
+    await settle(clock, SLACK + 10, a, w, q)
+    const { atMs, height } = q.finality('notes').sequence!
+    const edge = await write(w, 'edge', atMs! - WINDOW)
+    await gossip(a, w, q)
+    expect(q.factStatus('notes', edge)).toBe('provisional')
+    await settle(clock, 5, a, w, q)
+    for (const s of [a, w, q]) expect([s.factStatus('notes', edge), s.finality('notes').sequence!.height]).toEqual(['refused', height + 1])
+    await settle(clock, 5, a, w, q)
+    expect(q.finality('notes').sequence!.height).toBe(height + 1)
   }, 120_000)
 
   it('keeps its order and its signed heights across a reopen, and signs none again', async () => {
@@ -180,44 +280,42 @@ describe('a domain its sequencer orders', () => {
     const x = await write(a, 'x')
     await gossip(a, w, q)
     await settle(clock, SLACK + 10, a, w, q)
+    const next = createLogIdentity(), n = open(genesis, next, clock)
+    await gossip(a, n)
     const good = q.sequenceCertificates('notes')
     const { batch } = good[0]!
     const other: SequenceBatch = { ...batch, ids: [] }
-    await w.ingestCertificates([signSequencerCertificate(sequencer, genesis.logId, 'notes', other)])
+    await w.ingestCertificates([signSequencerCertificate(orderingKeyOf(sequencer), genesis.logId, 'notes', other)])
     await gossip(a, w, q)
     const y = await write(w, 'y')
     await gossip(a, w, q)
     await settle(clock, SLACK + 10, a, w, q)
     for (const s of [a, w, q]) {
-      expect(s.finality('notes').sequence!.conflicts[0]).toMatchObject({ height: 1, signers: [sequencer.publicKeyHex] })
+      expect(s.finality('notes').sequence!.conflicts[0]).toMatchObject({ height: 1, signers: [orderingKeyOf(sequencer).publicKeyHex] })
       expect(s.finality('notes').sequence!.waiting).toEqual({ kind: 'conflict' })
       expect([s.factStatus('notes', x), s.factStatus('notes', y)]).toEqual(['final', 'provisional'])
     }
-    // The owner names the settled batch as the one to go on from, under another key
-    const next = createLogIdentity()
-    const n = open(genesis, next, clock)
-    const { height, head } = a.finality('notes').sequence!
+    // The owner names another key, which goes on from what is settled
     clock.t += 10
-    expect(await a.submitAuthority([{ relation: 'domain_finality', domain: 'notes', verifier: finalityBinding(sequencerPolicy(next.publicKeyHex, { ...TIMING, windowMs: 10_000, start: { height, head } })) }])).toMatchObject({ ok: true })
+    await nameOrderers(a, { notes: finalityBinding(sequencerPolicy(orderingKeyOf(next).publicKeyHex, { ...TIMING, windowMs: 10_000 })) }, clock.t)
     await gossip(a, w, q, n)
     for (let i = 0; i < 3; i++) await settle(clock, SLACK + 10, a, w, q, n)
-    for (const s of [a, w, q, n]) expect([finalTexts(s), s.finality('notes').sequence]).toMatchObject([['x', 'y'], { waiting: { kind: 'certificate' }, policy: { members: [next.publicKeyHex] } }])
+    for (const s of [a, w, q, n]) expect([finalTexts(s), s.finality('notes').sequence]).toMatchObject([['x', 'y'], { waiting: { kind: 'certificate' }, policy: { members: [orderingKeyOf(next).publicKeyHex] } }])
   }, 180_000)
 
   it('starts a device from a checkpoint at a settled height; the heights go on from there', async () => {
-    const { clock, genesis, facts, owner, a, w, q } = await sequencedLog()
+    const { clock, genesis, facts, a, w, q } = await sequencedLog()
     await write(w, 'late', clock.t + 1)
     await write(a, 'x', clock.t + 5)
     await gossip(a, w, q)
     for (let i = 0; i < 3; i++) await settle(clock, WINDOW + 10, a, w, q)
     const bundle = (await a.exportCheckpoint('notes'))!
     const { height, head } = a.finality('notes').sequence!
-    expect(bundle.header.sequence).toMatchObject({ height, head })
-    const claim = signCheckpointClaim(owner, { logId: genesis.logId, domain: 'notes', throughMs: bundle.header.throughMs, stateRoot: bundle.stateRoot })
-    const checkpoint = { domain: 'notes', throughMs: bundle.header.throughMs, stateRoot: bundle.stateRoot, claim }
+    expect(bundle.base.height).toBe(height)
+    const checkpoint = (await a.signCheckpoint(bundle.base))!
     const fresh = open(genesis, createLogIdentity(), clock)
-    await fresh.ingestPeerFacts(AUTHORITY_DOMAIN, facts)
-    await fresh.ingestAnchors(a.anchorStatements(AUTHORITY_DOMAIN))
+    await give(fresh, AUTHORITY_DOMAIN, facts)
+    await giveVotes(a, fresh)
     expect(await fresh.installCheckpoints([{ checkpoint, bundle: encodeCheckpointBundle(bundle) }])).toEqual({ installed: ['notes'], refused: [] })
     expect(live(fresh)).toEqual(['late', 'x'])
     expect(fresh.finality('notes').sequence).toMatchObject({ height, head })
@@ -226,15 +324,6 @@ describe('a domain its sequencer orders', () => {
     await settle(clock, SLACK + 10, a, w, q, fresh)
     for (const s of [a, w, q, fresh]) expect(live(s)).toEqual(['late', 'x', 'after'])
     expect(fresh.finality('notes').sequence!.head).toBe(a.finality('notes').sequence!.head)
-    // A header that states no height for a domain on the lane is no checkpoint of it
-    const { sequence: _, ...header } = bundle.header
-    const bare = { ...bundle, header, stateRoot: checkpointStateRoot(header) }
-    const bareClaim = signCheckpointClaim(owner, { logId: genesis.logId, domain: 'notes', throughMs: header.throughMs, stateRoot: bare.stateRoot })
-    const other = open(genesis, createLogIdentity(), clock)
-    await other.ingestPeerFacts(AUTHORITY_DOMAIN, facts)
-    await other.ingestAnchors(a.anchorStatements(AUTHORITY_DOMAIN))
-    expect(await other.installCheckpoints([{ checkpoint: { ...checkpoint, stateRoot: bare.stateRoot, claim: bareClaim }, bundle: encodeCheckpointBundle(bare) }]))
-      .toEqual({ installed: [], refused: [{ domain: 'notes', reason: 'CHECKPOINT_SEQUENCE_INVALID' }] })
   }, 180_000)
 
   it('is certified offline: a stranger replays the certificates and gets the settled order', async () => {
@@ -243,31 +332,256 @@ describe('a domain its sequencer orders', () => {
     const first = await write(a, 'x', clock.t + 5)
     await gossip(a, q)
     clock.t += SLACK + 10
-    await a.publishAnchors()
+    await a.publishVotes()
     await reconcilePeerSessions(a, q)
     await q.publishBatches()
     await gossip(a, w, q)
     await settle(clock, SLACK + 10, a, w, q)
     const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
     const made = await certifyDomain(cas, {
-      genesis, domain: 'notes', authorityFacts: a.heldFacts(AUTHORITY_DOMAIN)!, facts: a.heldFacts('notes')!,
-      authorityStatements: a.anchorStatements(AUTHORITY_DOMAIN), statements: [], certificates: a.sequenceCertificates('notes'),
+      genesis, domain: 'notes', authorityFacts: a.heldEntries(AUTHORITY_DOMAIN)!, facts: a.heldEntries('notes')!,
+      ...await votesFor(a, AUTHORITY_DOMAIN), certificates: a.sequenceCertificates('notes'),
     })
     const { height, head } = a.finality('notes').sequence!
-    expect(await verifyFinalityCertificate(made.certificate, cas)).toMatchObject({ cut: { lane: 'settled-sequence', height, head }, order: [first, second] })
+    const { atMs, authorityMs } = a.sequenceCertificates('notes').at(-1)!.batch
+    const cut = { lane: 'settled-sequence', height, head, atMs, authorityMs } as const
+    expect(await verifyFinalityCertificate(made.certificate, cas)).toMatchObject({ cut, order: [first, second] })
     await expect(verifyFinalityCertificate({ ...made.certificate, evidence: made.certificate.evidence.slice(0, -1) }, cas)).rejects.toThrow('FINALITY_CERTIFICATE_INVALID:cut-not-reached')
-    await expect(verifyFinalityCertificate({ ...made.certificate, cut: { lane: 'settled-sequence', height, head: '0'.repeat(64) } }, cas)).rejects.toThrow('FINALITY_CERTIFICATE_INVALID:cut-not-reached')
+    await expect(verifyFinalityCertificate({ ...made.certificate, cut: { ...cut, head: '0'.repeat(64) } }, cas)).rejects.toThrow('FINALITY_CERTIFICATE_INVALID:cut-not-reached')
+    // Its times are the last batch's, not what whoever made the certificate says
+    for (const other of [{ atMs: atMs + 1 }, { authorityMs: authorityMs - 1 }]) await expect(verifyFinalityCertificate({ ...made.certificate, cut: { ...cut, ...other } }, cas)).rejects.toThrow('FINALITY_CERTIFICATE_INVALID:cut-times')
+    const { atMs: _, ...bare } = cut
+    await expect(verifyFinalityCertificate({ ...made.certificate, cut: bare as typeof cut }, cas)).rejects.toThrow('FINALITY_CERTIFICATE_INVALID')
+  }, 120_000)
+})
+
+describe('a certificate over changes of the certifying key', () => {
+  it('carries each change, and stands offline; no key certifies past its time', async () => {
+    const { clock, genesis, sequencer, a, w, q } = await sequencedLog()
+    const second = createLogIdentity(), third = createLogIdentity()
+    const n = open(genesis, second, clock), o = open(genesis, third, clock), all = [a, w, q, n, o]
+    const x = await write(a, 'x')
+    await gossip(...all)
+    await settle(clock, SLACK + 10, ...all)
+    clock.t += 10
+    await nameOrderers(a, { notes: finalityBinding(sequencerPolicy(orderingKeyOf(second).publicKeyHex, TIMING)) }, clock.t)
+    for (let i = 0; i < 3; i++) await settle(clock, SLACK + 10, ...all)
+    const y = await write(w, 'y')
+    await gossip(...all)
+    await settle(clock, SLACK + 10, ...all)
+    // The second key is gone: nobody has to ask it for anything
+    clock.t += 10
+    await nameOrderers(a, { notes: finalityBinding(sequencerPolicy(orderingKeyOf(third).publicKeyHex, TIMING)) }, clock.t)
+    const rest = [a, w, q, o]
+    await gossip(...rest)
+    const z = await write(w, 'z')
+    for (let i = 0; i < 3; i++) await settle(clock, SLACK + 10, ...rest)
+    expect(finalTexts(a)).toEqual(['x', 'y', 'z'])
+
+    const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
+    const input = {
+      genesis, domain: 'notes', authorityFacts: a.heldEntries(AUTHORITY_DOMAIN)!, facts: a.heldEntries('notes')!,
+      ...await votesFor(a, AUTHORITY_DOMAIN), certificates: a.sequenceCertificates('notes'),
+    }
+    const { certificate } = await certifyDomain(cas, input)
+    const last = input.certificates.at(-1)!.batch
+    expect(certificate.segments.map(s => (s.binding as { policy: SequencePolicy }).policy.members[0])).toEqual([sequencer, second, third].map(i => orderingKeyOf(i).publicKeyHex))
+    expect(certificate.segments[0]!.from).toBeNull()
+    expect(await verifyFinalityCertificate(certificate, cas)).toMatchObject({ cut: { height: last.height, atMs: last.atMs, authorityMs: last.authorityMs }, order: [x, y, z] })
+
+    // What it says of the bindings is checked against the authority facts: no change can be left out, moved or altered
+    const [one, two, three] = certificate.segments
+    for (const segments of [[one!], [one!, three!], [one!, { ...two!, from: two!.from! + 1 }, three!], [one!, two!, { ...three!, binding: two!.binding }], [{ ...one!, binding: two!.binding }, two!, three!]]) {
+      await expect(verifyFinalityCertificate({ ...certificate, segments }, cas)).rejects.toThrow('FINALITY_CERTIFICATE_INVALID')
+    }
+    await expect(verifyFinalityCertificate({ ...certificate, segments: [{ ...one!, authority: one!.authority.slice(1) }, two!, three!] }, cas)).rejects.toThrow('FINALITY_CERTIFICATE_INVALID')
+
+    // The first key signs on after its time, over the same history: nobody can certify with that
+    const forged = signSequencerCertificate(orderingKeyOf(sequencer), genesis.logId, 'notes', { ...last, ids: [] })
+    await expect(certifyDomain(cas, { ...input, certificates: [...input.certificates.slice(0, -1), forged] })).rejects.toThrow('FINALITY_CERTIFICATE_INVALID')
+  }, 180_000)
+})
+
+describe('a domain whose batches name the application’s state', () => {
+  const withState = async (timing: Partial<SequencePolicy> = {}) => {
+    const clock = { t: 1_000_000 }, owner = createLogIdentity(), sequencer = createLogIdentity(), store = new MemoryBytesStore()
+    const { genesis, entries: facts } = buildLogGenesis({
+      creator: owner, creatorAccountId: 'owner', createdAtMs: clock.t, finality: POLICY,
+      domains: [{ domain: 'notes', isDefaultDomain: true, topics: ['list'], finality: sequencerPolicy(orderingKeyOf(sequencer).publicKeyHex, { ...TIMING, ...timing, stateBefore: FORMAT }) }],
+      initialAuthority: [...admitAs(sequencer.publicKeyHex, 'reader')],
+    })
+    const a = open(genesis, owner, clock), q = open(genesis, sequencer, clock, { store })
+    await give(a, AUTHORITY_DOMAIN, facts)
+    await gossip(a, q)
+    clock.t += 10
+    return { clock, genesis, facts, owner, sequencer, store, a, q }
+  }
+
+  it('names it in every batch, and in one more without facts once the last ones settled; only the sequencer has to know it', async () => {
+    const { clock, a, q } = await withState()
+    await write(a, 'x')
+    await gossip(a, q)
+    await settle(clock, SLACK + 10, a, q)
+    // Not told the state: it orders nothing, and says why. Others wait for a certificate, as ever.
+    expect(q.finality('notes').sequence).toMatchObject({ height: 0, waiting: { kind: 'app-state' } })
+    expect(a.finality('notes').sequence).toMatchObject({ height: 0, waiting: { kind: 'certificate' } })
+    expect(q.sequenceHost('notes').dueAt()).not.toBeNull()
+    const host = namesState(q, 'notes')
+    expect(() => namesState(q, 'notes')).toThrow('APP_STATE_ATTACHED')
+    for (let i = 0; i < 4; i++) await settle(clock, 10, a, q)
+    const batches = () => a.sequenceCertificates('notes').map(c => [c.batch.ids.length, c.batch.stateBefore!.root])
+    // Then it stops: an empty batch changes no state
+    expect(batches()).toEqual([[1, stateOf([])], [0, stateOf(['x'])]])
+    expect(q.finality('notes').sequence!.waiting).toEqual({ kind: 'certificate' })
+    await write(a, 'y')
+    await gossip(a, q)
+    for (let i = 0; i < 4; i++) await settle(clock, SLACK + 10, a, q)
+    expect(batches().slice(2)).toEqual([[1, stateOf(['x'])], [0, stateOf(['x', 'y'])]])
+    host.detach()
+    expect(q.finality('notes').sequence!.waiting).toEqual({ kind: 'app-state' })
+  }, 120_000)
+
+  it('makes a batch without facts only once the domain was quiet for a while, and one more when the authority changes', async () => {
+    // The window is longer, so that the batch that closes it does not come first
+    const { clock, a, q } = await withState({ quietMs: 1_000, windowMs: 3 * WINDOW }), host = namesState(q, 'notes')
+    const counts = () => a.sequenceCertificates('notes').map(c => c.batch.ids.length)
+    // Busy: every batch names the state after the one before
+    for (const text of ['x', 'y', 'z']) { await write(a, text); await gossip(a, q); await settle(clock, SLACK + 10, a, q) }
+    expect(counts()).toEqual([1, 1, 1])
+    const last = a.finality('notes').sequence!.atMs!
+    expect(q.sequenceHost('notes').dueAt()).toBe(last + 1_000)
+    clock.t = last + 999
+    await settle(clock, 0, a, q)
+    expect(counts()).toEqual([1, 1, 1])
+    await settle(clock, 1, a, q)
+    expect(counts()).toEqual([1, 1, 1, 0])
+    for (let i = 0; i < 5; i++) await settle(clock, WINDOW, a, q)
+    const quiet = counts().length, named = () => a.sequenceCertificates('notes').at(-1)!.batch.stateBefore!
+    expect(q.sequenceHost('notes').dueAt()).toBeNull()
+    const before = named()
+    expect(await a.submitAuthority(admitAs(createLogIdentity().publicKeyHex, 'reader'))).toMatchObject({ ok: true })
+    for (let i = 0; i < 5; i++) await settle(clock, WINDOW, a, q)
+    expect(counts()).toHaveLength(quiet + 1)
+    expect([named().root === before.root, named().authority === before.authority]).toEqual([true, false])
+    host.detach()
+  }, 120_000)
+
+  it('goes on after a reopen, once the state is known again', async () => {
+    const { clock, genesis, sequencer, store, a, q } = await withState()
+    namesState(q, 'notes')
+    await write(a, 'x')
+    await gossip(a, q)
+    for (let i = 0; i < 3; i++) await settle(clock, SLACK + 10, a, q)
+    await q.flush()
+    await q.close()
+    const again = await LogSession.open(options(genesis, sequencer, clock, { store }))
+    await write(a, 'y')
+    await gossip(a, again)
+    for (let i = 0; i < 2; i++) await settle(clock, SLACK + 10, a, again)
+    expect(finalTexts(a)).toEqual(['x'])
+    expect(again.finality('notes').sequence!.waiting).toEqual({ kind: 'app-state' })
+    namesState(again, 'notes')
+    for (let i = 0; i < 4; i++) await settle(clock, SLACK + 10, a, again)
+    expect(finalTexts(a)).toEqual(['x', 'y'])
+    expect(a.sequenceCertificates('notes').at(-1)!.batch).toMatchObject({ ids: [], stateBefore: { format: FORMAT, root: stateOf(['x', 'y']) } })
+    expect(a.finality('notes').sequence!.conflicts).toEqual([])
+  }, 120_000)
+
+  it('gives a log that goes quiet one more batch without facts, which names its last state, also in a format asked for later', async () => {
+    const { clock, sequencer, a, q } = await withState()
+    namesState(q, 'notes')
+    const batches = () => a.sequenceCertificates('notes').map(c => c.batch)
+    for (const burst of [['x'], ['y', 'z'], ['u']]) {
+      for (const text of burst) await write(a, text)
+      await gossip(a, q)
+      await settle(clock, SLACK + 10, a, q)
+    }
+    // Quiet from here on, for much longer than the window
+    for (let i = 0; i < 8; i++) await settle(clock, SLACK + 10, a, q)
+    const last = { format: FORMAT, root: stateOf(['x', 'y', 'z', 'u']) }
+    expect(finalTexts(a)).toEqual(['x', 'y', 'z', 'u'])
+    expect(batches().at(-1)).toMatchObject({ ids: [], stateBefore: last })
+    // One that names it and one that closes the window behind the last fact, then none
+    const facts = batches().findLastIndex(b => b.ids.length > 0), height = batches().length
+    expect(batches()[facts + 1]).toMatchObject({ ids: [], stateBefore: last })
+    expect(height - facts - 1).toBeLessThanOrEqual(2)
+    for (let i = 0; i < 3; i++) await settle(clock, WINDOW, a, q)
+    expect(batches()).toHaveLength(height)
+    // A new policy asks for another format, and nobody writes
+    expect(await a.submitAuthority([{ relation: 'domain_finality', domain: 'notes', verifier: finalityBinding(sequencerPolicy(orderingKeyOf(sequencer).publicKeyHex, { ...TIMING, stateBefore: 'test/list/v2' })) }])).toMatchObject({ ok: true })
+    for (let i = 0; i < 5; i++) await settle(clock, SLACK + 10, a, q)
+    expect(batches().at(-1)).toMatchObject({ ids: [], stateBefore: { format: 'test/list/v2', root: stateOf(['x', 'y', 'z', 'u'], 'test/list/v2') } })
+    expect(batches().slice(height).every(b => b.ids.length === 0)).toBe(true)
+  }, 120_000)
+
+  it('keeps the state over a batch without facts: no member certifies another, and a host that says otherwise is told', async () => {
+    const { clock, genesis, sequencer, store, a, q } = await withState()
+    namesState(q, 'notes')
+    await write(a, 'x')
+    await gossip(a, q)
+    for (let i = 0; i < 3; i++) await settle(clock, SLACK + 10, a, q)
+    await write(a, 'y')
+    await gossip(a, q)
+    clock.t += SLACK + 10
+    await a.publishVotes()
+    await gossip(a, q)
+    const { batch: quiet } = q.sequenceCertificates('notes').at(-1)!, host = q.sequenceHost('notes'), next = host.propose(host.chain()) as SequenceBatch
+    expect([quiet.ids.length, next.ids.length]).toEqual([0, 1])
+    // The state before the next batch is the one the quiet batch began with, whatever this member's own host says
+    expect(host.validate({ ...next, stateBefore: { ...quiet.stateBefore!, authority: next.stateBefore!.authority } }, host.chain())).toBe('valid')
+    expect(host.validate({ ...next, stateBefore: { ...next.stateBefore!, root: stateOf(['other']) } }, host.chain())).toBe('invalid')
+    await q.flush()
+    await q.close()
+    const again = await LogSession.open(options(genesis, sequencer, clock, { store })), height = a.sequenceCertificates('notes').length
+    const wrong = again.attachAppState('notes', () => stateOf(['other']))
+    for (let i = 0; i < 3; i++) await settle(clock, 10, a, again)
+    expect(again.finality('notes').sequence!.waiting).toMatchObject({ kind: 'app-state', error: expect.stringContaining('APP_STATE_CHANGED') as string })
+    expect(a.sequenceCertificates('notes')).toHaveLength(height)
+    wrong.detach()
+    namesState(again, 'notes')
+    for (let i = 0; i < 4; i++) await settle(clock, 10, a, again)
+    const batches = a.sequenceCertificates('notes').map(c => c.batch)
+    expect(finalTexts(a)).toEqual(['x', 'y'])
+    for (const [i, b] of batches.entries()) if (b.ids.length === 0 && i + 1 < batches.length) expect(batches[i + 1]!.stateBefore!.root).toBe(b.stateBefore!.root)
+  }, 120_000)
+
+  it('keeps out what was withdrawn before the domain had an order', async () => {
+    const { clock, sequencer, a, q } = await sequencedLog({ domain: { finality: POLICY } })
+    const x = await write(a, 'x')
+    await write(a, 'y')
+    await gossip(a, q)
+    for (let i = 0; i < 3; i++) await settle(clock, SLACK + 10, a, q)
+    expect(await a.submitAuthority([{ relation: 'withdraw', domain: 'notes', factIds: [x] }])).toMatchObject({ ok: true })
+    clock.t += 10
+    await nameOrderers(a, { notes: finalityBinding(sequencerPolicy(orderingKeyOf(sequencer).publicKeyHex, { ...TIMING, stateBefore: FORMAT })) }, clock.t, SEQUENCER)
+    q.attachAppState('notes', () => stateOf(live(q)))
+    await gossip(a, q)
+    for (let i = 0; i < 4; i++) await settle(clock, SLACK + 10, a, q)
+    expect(a.sequenceCertificates('notes').at(-1)!.batch.stateBefore).toMatchObject({ format: FORMAT, root: stateOf(['y']) })
+    expect([live(a), live(q)]).toEqual([['y'], ['y']])
+  }, 120_000)
+
+  it('takes no batch that leaves it out, though the sequencer signed it, and none that names one unasked', async () => {
+    const { clock, genesis, sequencer, a } = await withState()
+    await settle(clock, SLACK + 10, a)
+    const batch = emptyBatch(a, clock.t)
+    expect((await a.ingestCertificates([signSequencerCertificate(orderingKeyOf(sequencer), genesis.logId, 'notes', batch)])).accepted).toEqual([])
+    expect((await a.ingestCertificates([signSequencerCertificate(orderingKeyOf(sequencer), genesis.logId, 'notes', { ...batch, stateBefore: stateNamed(a, batch, stateOf([])) })])).accepted).toHaveLength(1)
+    const plain = await sequencedLog()
+    await settle(plain.clock, SLACK + 10, plain.a)
+    const next = emptyBatch(plain.a, plain.clock.t), bare = { ...next, stateBefore: stateNamed(plain.a, next, stateOf([])) }
+    expect((await plain.a.ingestCertificates([signSequencerCertificate(orderingKeyOf(plain.sequencer), plain.genesis.logId, 'notes', bare)])).accepted).toEqual([])
   }, 120_000)
 })
 
 describe('a sequencer and a service that stores and relays', () => {
   it('brings a fresh device the certificates, and a sequencer that lost its store the heights it used', async () => {
     const clock = { t: 1_700_000_000_000 }
-    const service = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore(), now: () => clock.t, autoAnchor: false })
+    const service = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore(), now: () => clock.t, autoVote: false })
     const owner = createLogIdentity(), sequencer = createLogIdentity()
     const genesis = await createLog(service, {
       creator: owner, creatorAccountId: 'owner', createdAtMs: clock.t, finality: POLICY,
-      domains: [{ domain: 'notes', isDefaultDomain: true, topics: ['list'], finality: sequencerPolicy(sequencer.publicKeyHex, TIMING) }],
+      domains: [{ domain: 'notes', isDefaultDomain: true, topics: ['list'], finality: sequencerPolicy(orderingKeyOf(sequencer).publicKeyHex, TIMING) }],
     })
     const a = open(genesis, owner, clock, { host: service }), q = open(genesis, sequencer, clock, { host: service })
     const sync = async (...sessions: LogSession[]) => { for (const s of [...sessions, ...sessions]) await s.syncWithHost() }
@@ -283,9 +597,9 @@ describe('a sequencer and a service that stores and relays', () => {
     // A new device, and the sequencer's key on a device with nothing stored
     const fresh = open(genesis, createLogIdentity(), clock, { host: service }), again = open(genesis, sequencer, clock, { host: service })
     // Given every fact by a peer, it still signs nothing before it has read the service's certificates
-    await again.ingestPeerFacts(AUTHORITY_DOMAIN, a.heldFacts(AUTHORITY_DOMAIN)!)
-    await again.ingestAnchors(a.anchorStatements(AUTHORITY_DOMAIN))
-    await again.ingestPeerFacts('notes', a.heldFacts('notes')!)
+    await give(again, AUTHORITY_DOMAIN, a.heldEntries(AUTHORITY_DOMAIN)!)
+    await giveVotes(a, again)
+    await give(again, 'notes', a.heldEntries('notes')!)
     expect(again.sequenceHost('notes').propose(again.sequenceHost('notes').chain())).not.toBeNull()
     expect(await again.publishBatches()).toEqual([])
     await sync(fresh, again)
@@ -308,28 +622,23 @@ describe('a domain that changes lanes', () => {
   it('goes from authored order to a sequencer and back, each stretch in its own order', async () => {
     const clock = { t: 1_000_000 }
     const owner = createLogIdentity(), writer = createLogIdentity(), sequencer = createLogIdentity()
-    const { genesis, facts } = buildLogGenesis({
-      creator: owner, creatorAccountId: 'owner', createdAtMs: clock.t, finality: POLICY, domains: [{ domain: 'notes', isDefaultDomain: true, topics: ['list'] }],
+    const { genesis, entries: facts } = buildLogGenesis({
+      creator: owner, creatorAccountId: 'owner', createdAtMs: clock.t, finality: POLICY, domains: [{ domain: 'notes', isDefaultDomain: true, topics: ['list'] }], signers: withPasskey(owner),
       initialAuthority: [...admitAs(writer.publicKeyHex, 'writer'), ...admitAs(sequencer.publicKeyHex, 'reader')],
     })
     const a = open(genesis, owner, clock), w = open(genesis, writer, clock), q = open(genesis, sequencer, clock)
-    await a.ingestPeerFacts(AUTHORITY_DOMAIN, facts)
+    await give(a, AUTHORITY_DOMAIN, facts)
     await gossip(a, w, q)
     clock.t += 10
     expect(a.finality('notes').sequence).toBeUndefined()
     await write(a, 'authored 2', clock.t + 5)
     await write(w, 'authored 1', clock.t + 1)
     await settle(clock, 20, a, w, q)
-    const policy = sequencerPolicy(sequencer.publicKeyHex, { ...TIMING, windowMs: 5_000 })
-    // The lane alone names no verifier for it
-    expect(await a.submitAuthority([{ relation: 'domain_lane', domain: 'notes', lane: 'settled-sequence' }])).toMatchObject({ ok: false })
+    const policy = sequencerPolicy(orderingKeyOf(sequencer).publicKeyHex, { ...TIMING, windowMs: 5_000 })
+    // Whoever governs the page doesn't give a domain its order
+    expect(await a.submitAuthority([...SEQUENCER, { relation: 'domain_finality', domain: 'notes', verifier: finalityBinding(policy) }])).toMatchObject({ ok: false, code: 'SIGNERS_BY_STEP' })
     clock.t += 10
-    expect(await a.submitAuthority([
-      { relation: 'registry_entry', name: 'sequencer', ...SEQUENCE_REGISTRY.get('sequencer')! },
-      { relation: 'domain_uses', domain: 'notes', uses: [...STANDARD_USES, 'sequencer'].sort() },
-      { relation: 'domain_lane', domain: 'notes', lane: 'settled-sequence' },
-      { relation: 'domain_finality', domain: 'notes', verifier: finalityBinding(policy) },
-    ])).toMatchObject({ ok: true })
+    await nameOrderers(a, { notes: finalityBinding(policy) }, clock.t, SEQUENCER)
     clock.t += 10
     await write(a, 'sequenced 2', clock.t + 5)
     await write(w, 'sequenced 1', clock.t + 1)
@@ -339,10 +648,7 @@ describe('a domain that changes lanes', () => {
       expect(s.finality('notes').sequence!.height).toBeGreaterThan(0)
     }
     clock.t += 10
-    expect(await a.submitAuthority([
-      { relation: 'domain_lane', domain: 'notes', lane: 'authored-order' },
-      { relation: 'domain_finality', domain: 'notes', verifier: anchorBinding(POLICY) },
-    ])).toMatchObject({ ok: true })
+    await nameOrderers(a, { notes: anchorBinding(POLICY) }, clock.t)
     clock.t += 10
     await write(w, 'authored 3')
     for (let i = 0; i < 4; i++) await settle(clock, SLACK + 10, a, w, q)

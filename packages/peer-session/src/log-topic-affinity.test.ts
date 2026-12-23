@@ -1,7 +1,7 @@
+import { give, given } from './entries.fixture.js'
 import { describe, expect, it } from 'vitest'
 import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
 import { QuickJsSandbox } from '@chronolog/materializer'
-import { computeFactId } from '@chronolog/kernel'
 import { perfCounters } from '@chronolog/canonical'
 import {
   LogApplicationSession,
@@ -15,7 +15,6 @@ import {
   createTopicGroup,
 } from './index.js'
 import { memoryFrameLanePair } from './log-peer-facts.js'
-import { factCommandTopics, isAssertionOnlyFact } from './log-topic-affinity.js'
 
 const KV_PROGRAM = `export default {
   reduce(state, tx) {
@@ -41,7 +40,7 @@ async function setupKvLog(topics: readonly string[] = ['wm', 'win/a', 'win/b']) 
     creator: alice, creatorAccountId: 'alice',
     domains: [{ domain: 'app', isDefaultDomain: true, topics: [...topics] }],
   })
-  await admitPrincipal(host, genesis.logId, { admitter: alice, principalHex: bob.publicKeyHex, role: 'writer' })
+  await admitPrincipal(host, genesis.logId, { admitter: alice, principalHex: bob.id, role: 'writer' })
   const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
   const setup = new LogSession({
     logId: genesis.logId, identity: alice, host, domains: genesis.domains,
@@ -83,14 +82,14 @@ describe('per-topic interest groups', () => {
     const stop = new AbortController()
     const linkW = new PeerFactLink({
       session: writer.session, lane: left, peerMayRead: () => true, selfReads: () => true,
-      initiator: false, signal: stop.signal, peerKey: bob.publicKeyHex,
+      initiator: false, signal: stop.signal, peer: bob.id,
     })
     const linkR = new PeerFactLink({
       session: reader.session, lane: right, peerMayRead: () => true, selfReads: () => true,
-      initiator: true, signal: stop.signal, peerKey: alice.publicKeyHex,
+      initiator: true, signal: stop.signal, peer: alice.id,
     })
     const stopForward = writer.session.onPeerFacts(ev => {
-      if (ev.source === 'author') linkW.push(ev.domain, ev.factIds)
+      if (ev.source === 'author') linkW.push(ev.domain, ev.copies)
     })
     linkW.start()
     linkR.start()
@@ -137,13 +136,12 @@ describe('per-topic interest groups', () => {
     let changes = 0
     reader.session.onChange(() => { changes++ })
     const opB = await writer.write('win/b', 'set', { k: 'bg' })
-    const { facts } = await writer.session.peerFacts('app', [opB.id])
-    expect(factCommandTopics(facts[0]!)).toEqual(['win/b'])
-    expect(isAssertionOnlyFact(facts[0]!)).toBe(false)
+    const facts = await given(writer.session, 'app', [opB.id])
+    expect(facts[0]!.said.commands.map(c => c.topic)).toEqual(['win/b'])
 
     // Ingesting an unfocused topic fact stores it without immediately folding/notifying
-    const ingested = await reader.session.ingestPeerFacts('app', facts)
-    expect(ingested.added).toEqual([computeFactId(facts[0]!)])
+    const ingested = await give(reader.session, 'app', facts)
+    expect(ingested.added).toEqual([facts[0]!.said.id])
     expect(changes).toBe(0)
 
     // Reading through readView transparently flushes the deferred fold — zero stale reads!

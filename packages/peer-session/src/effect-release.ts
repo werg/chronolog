@@ -2,17 +2,6 @@ import { EFFECTS_PROGRAM_REF, type JsonValue } from '@chronolog/protocol'
 import { assertKnownOptions, optionKeys } from '@chronolog/canonical'
 export { EFFECTS_PROGRAM_REF }
 
-/**
- * True iff `seed` is the canonical closed-import `effectReleaseProgram()` binding pinned by
- * `EFFECTS_PROGRAM_REF`. Used when partitioning private-reducer geneses so only the exact sealed
- * effect release binding (never an arbitrary topic merely named `export: 'effects'`) is placed in
- * public genesis `$reducers` (its operations remain encrypted on private logs).
- */
-export function isSealedEffectTopicBinding(seed: unknown): boolean {
-  if (seed === null || typeof seed !== 'object' || Array.isArray(seed)) return false
-  const rec = seed as Record<string, unknown>
-  return rec.module === EFFECTS_PROGRAM_REF && rec.export === 'effects' && rec.closedImports === true
-}
 import { EffectReleaseError, effectReleaseId, normalizeEffectOwner, normalizeEffectProgram,
   normalizeEffectReleaseRecord, type EffectOwner, type EffectProgramConfig, type EffectReleaseRecord } from '../../protocol/src/effect-values.js'
 import { applicationCommand, defineCommand } from './definition.js'
@@ -140,7 +129,7 @@ export function readSessionEffects(session: LogSession, options: SessionEffectsO
       return { kind: 'unsupported', reason: 'effect-domain-never-final' }
     }
     const authority = session.authority?.latest().registers
-    const bound = authority?.bindings.get(topic)
+    const bound = authority?.bindingOf(topic)
     if (authority === undefined || bound === undefined || bound.module !== EFFECTS_PROGRAM_REF || bound.exportName !== 'effects' ||
       !authority.isSealed('bind', topic)) return { kind: 'unsupported', reason: 'EFFECT_PROGRAM_UNQUALIFIED' }
     let config: EffectProgramConfig

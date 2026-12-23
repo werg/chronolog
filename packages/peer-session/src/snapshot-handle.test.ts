@@ -69,13 +69,13 @@ describe('Phase 2B: immutable SnapshotHandle isolation in LogApplicationSession 
       modules: { cas: setupCas, sandbox },
     })
     await setup.bootFromHost()
-    for (const topic of ['counter', 'other']) expect((await setup.bindTopic({
+    for (const topic of ['counter', 'other', 'other/*']) expect((await setup.bindTopic({
       domain: 'counter',
       topic,
       module: modRef,
       imports: { 'app/counter': modRef },
       initialState: { count: 0, log: [] },
-      ...(topic === 'other' ? { config: { instanceCommands: ['add'] } } : {}),
+      ...(topic === 'other/*' ? { config: { instanceCommands: ['add'] } } : {}),
     })).ok).toBe(true)
 
     const app = await LogApplicationSession.open({

@@ -55,14 +55,14 @@ for (let run = 0; run < repeats; run++) {
     for (const [label, author, id] of (run % 2 ? [
       ['halfway', late, middle.id], ['append', tail, last.id],
     ] : [['append', tail, last.id], ['halfway', late, middle.id]])) {
-      const { facts } = await author.session.peerFacts('app', [id])
-      assert.equal(facts.length, 1)
+      const { entries, keys } = await author.session.peerEntries('app', [id])
+      assert.equal(entries.length, 1)
       const observer = await open(createLogIdentity())
       try {
         await observer.sync()
         observer.setOnline(false)
         const start = performance.now()
-        const { accepted } = await observer.session.ingestPeerFacts('app', facts)
+        const { accepted } = await observer.session.ingestPeerEntries('app', entries.map(e => e.entry), { keys })
         assert.ok(accepted.includes(id))
         const rows = /** @type {{ rows: any[] }} */ (await observer.query('journal', COUNT)).rows
         samples[label].push(performance.now() - start)

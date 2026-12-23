@@ -19,10 +19,31 @@ at their own level: `finality` and its `signers`, `privacy` and its `content` an
 `presence`. The same holds for the devices (`openApplicationDevice`, `openBrowserDevice`),
 `connectLogApplication`, `connectLogPeer`, `createSessionEffects`, `createBuiltinRuntime`, the
 CAS mirror (`createCasMirrorHandler`, `createCasMirrorClient`, `createBytesStoreCasMirrorStore`),
-`notaryPolicy` and `committeePolicy`, the device checkpoints and their `limits`, and
+`notaryPolicy`, `sharedPolicy` and `committeePolicy`, the device checkpoints and their `limits`, and
 `LogSession.fork`, `LogSession.openBranch` and `app.branch`. A known key holding `undefined` is fine. Each entry's known keys are listed once
 with `optionKeys<T>()` from `@chronolog/canonical`, which fails to compile when the list and the
 type differ. `assertKnownOptions` applies the same check to your own bags.
+
+## A service on the network
+
+A device signs its requests for the place where it reaches the service, and a service takes only those. So a host says
+at which web origins it is reached:
+
+```ts
+const host = openLogServiceHost({ identity, store, origins: ['https://pages.example'] })
+```
+
+`origins` may be a function where there are many. Name only addresses that lead to this service.
+
+**Who reads the rights.** The members, names and roles of a log are open to everybody if one of its domains is public.
+If all are private, only its readers see them, and a new device joins before it can read anything:
+
+```ts
+const joined = await new LogEntrance({ host, logId, identity }).join(how, seat)
+if (joined.genesis !== null) app = await LogApplicationSession.open({ ...joined, identity, host, store })
+```
+
+More in [the authority model](../../docs/AUTHORITY_MODEL.md), chapter 11.
 
 ## Application reads and writes
 
@@ -76,8 +97,9 @@ the decisions `op.finalized()`, `LogSession.whenFinal`, `queryFinal` and `factSt
 those for decisions that require finality.
 
 A page that needs only live views imports them from `@chronolog/peer-session/live-view`, a tenth of
-`./browser`. `createLiveView(session, derive, { persistKey, profileId })` paints a saved IndexedDB
-snapshot with `stale: true` while the first read is pending. A change of evidence
+`./browser`. `createLiveView(session, derive, { pictures: openPictures({ profileId, logId, account }) })` draws
+from the device's last state while the first read is pending, with `stale: true`. A write made from
+it takes `snapshot.picture.assumes` along. A change of evidence
 (`revision.evidence`: a fact turned final or refused, a cut moved) triggers a fresh render even
 at an unchanged state root. Snapshots preserve bigints
 and byte arrays. Use `createViewStore` for local drafts. Browser storage persistence
@@ -163,6 +185,12 @@ in the device store so it survives a reopen. A refused write is never lost unsee
 
 `specs/tla/OwnWriteOutcomes.tla` models these rules.
 
+An entry that was final can fall away in one case: a step of the log's signers named another orderer, who goes on
+from before it. `givenUp()` lists those entries with what has become of each, until `acknowledgeGivenUp()`. Show
+them, since people relied on them. If the device has held them for longer than the log's waiting time, it asks first:
+`ordererToFollow()` has the question, `followOrderer()` is the yes. See "Going back" in
+[SOVEREIGN_DOMAINS.md](../../docs/SOVEREIGN_DOMAINS.md).
+
 ## Entrypoints
 
 | Subpath | Purpose |
@@ -170,11 +198,14 @@ in the device store so it survives a reopen. A refused write is never lost unsee
 | `/browser`, `/worker` | Browser storage, tab ownership, log RPC and worker services |
 | `/log-service` | Host a log service, connect over HTTP or serve an application over a message port |
 | `/signing` | ML-DSA-65 and the signed-record codec (`signRecord`, `verifyRecord`, `createSigningIdentity`, `importSigningIdentity`, `exportSigningIdentity`) for a host, CLI or tab that signs or verifies without a session |
-| `/native` | Node devices, built-in SQLite storage, IPC, reducer workers and native protocol engines |
+| `/rules` | What a log's records and registers say (domain privacy, programs, sequence policy, subjects), for a program that reads them itself and opens no session |
+| `/native` | Node devices, built-in SQLite storage, IPC, reducer workers, native protocol engines and the committee engine (`loadCommitteeEngine`) |
+| `/engine.wasm` | The Raft and Malachite engine's bytes, for `createCommitteeEngine` where there is no file system |
 | `/kernel` | Sandboxes, derivations, CAS codecs, branch access and control reference collection |
 | `/mirror` | CAS mirror handlers and clients, build caches and log service HTTP |
 | `/webrtc`, `/webrtc-native` | Browser and Node transports |
+| `/link-stream` | A link to another member over a byte stream, such as TCP between two services |
 | `/effects` | Bind the closed effects program and deliver verified releases |
-| `/testing` | Create log session fixtures with `createLogSessionTest` |
+| `/testing` | Create log session fixtures with `createLogSessionTest`; connect two sessions in one process with `memoryFrameLanePair` and a `PeerFactLink` on each end |
 | `/reducer-worker`, `/reducer-types`, `/reducer-env` | Worker entry, reducer types and ambient module declarations |
 | `/workerd-plugin` | Worker bundling |

@@ -16,15 +16,16 @@ source repository is the topic named `source`. Keep the private administration
 interface on a separate log from publicly readable release evidence.
 
 An administrator submits `{ action: 'protectMain', mode: 'dual', server, recovery }`
-before accepting writes. The server is a distinct ML-DSA-65 public key in
-lowercase hex. Dual control pins the enrolling device as the author. Server
+before accepting writes. `server` and `recovery` are whole ML-DSA-65 public keys in
+lowercase hex, since each signs a message that the program checks. Everybody else is named
+by the id of their key. Dual control pins the enrolling device as the author. Server
 mode (`mode: 'server'`) allows any otherwise authorized writer to present a
 service approval. Without enrollment the ordinary branch policy applies.
 Enrollment requires a distinct offline ML-DSA-65 recovery public key and fixes the mode.
 A current administrator on the replacement device queries
-`{ kind: 'recoveryReview', topic, owner, server, recovery }` with their own
-public key and a fresh offline key. Independently check the log, topic, revision
-and fingerprints. The current offline signer signs the UTF-8 message
+`{ kind: 'recoveryReview', topic, owner, server, recovery }` with the id of their own
+key as `owner` and a fresh offline key. Independently check the log, topic, revision
+and the ids of the keys. The current offline signer signs the UTF-8 message
 `chronolog/source/recover/v1:` followed by the lowercase SHA-256 of the canonical
 review body. Submit only `{ action: 'recoverMain', server, recovery, signature }`
 from the reviewed device. This replaces the policy keys, consumes the revision
@@ -36,7 +37,7 @@ permanent. Preserve the keys and test recovery before choosing it.
 1. Push a fast-forward candidate to a different branch. Resolve conflicts in
    Git and push the revised proposal there.
 2. Query `{ kind: 'mergeReview', from: 'refs/heads/review', topic, author }`
-   using the actual repository topic and submitting device key. Review the
+   using the actual repository topic and the id of the submitting device's key. Review the
    returned commits and tree. The message commits to the log, topic, policy
    revision, author, both ref revisions and content. A move away and back
    invalidates the review even when the commit hash matches.
@@ -134,8 +135,10 @@ so use broad prefixes for sensitive names. Private proofs never update public bi
 Private relay currently supports quorum cuts only.
 
 A QuickJS migration exports a default object with a `derive` method. Its output CAS
-node holds JSON with `passed: true` and `state`. WASI migrations write the same JSON
-to standard output. An optional test program checks the new state before installation.
+node holds JSON with `passed: true` and `state`. A migration can also be a
+`wasi-proc-v3` command, named by its descriptor. It reads
+`{ state, fromSchemaVersion, toSchemaVersion, topicConfig }` as JSON from standard
+input and writes the same JSON as a QuickJS migration to standard output. An optional test program checks the new state before installation.
 The track register describes the release selected by authority. Check
 `page.session.interruptedFolds` before treating it as executable on this device.
 Missing artifacts are retried on sync. A failed migration leaves the previous state
@@ -157,8 +160,8 @@ outer-shell verification** remain split across host-trusted or manual pipelines:
 | Source development & release pipeline | GitHub repo + manual release scripts + host D1 changelog compilation | **Chronolog-as-Git** (`chronolog/source` + `git-remote-chronolog`) with branch-scoped authority, on-log CI derivations, and atomic `dev → staging → production` promotion on Chronolog itself (GitHub optional lossless mirror) |
 | Software & security advisories | Host D1 `system_broadcasts` signed by host-managed keys refreshed from the same origin | Quorum-verified `advisory/*` entries in a **Release Channel Log** (`chronolog-release-view/v1`), verified via Prolly prefix/range proofs (no silent omission at a cut); D1 kept only for host-local operational notices |
 | Outer-shell CLI / kit / `home-bundle` / host bundles | `tendril upgrade` trusts HTTPS `SHA256SUMS`; `home-bundle` requires an out-of-band `manifestHash` | Quorum-settled `shell/*` and `template/home` entries in the pinned Release Channel Log with ≥2 independent reproducible builder claims |
-| Cross-log `import` cuts & verification | Single-signer `ExportedViewCut` (`creatorPublicKeyHex`); `import` only ingests `grants` (`chronolog-delegation-view/v1`) | Unified `ExportedViewCut` (`v: 2`) supporting **both** M-of-N `quorum` (1-of-1 for single-exporter views, with complete signed rotation transcripts) and `chronolog-release-observation/v1` (anchored replay or RISC Zero `page-proof/v1`) + **selective Prolly inclusion and prefix/range proofs** |
-| Cross-log outbox & followers | `chronolog.outbox` rejects `to: '*'`; `PageFollower` uses ephemeral `MemoryBytesStore` and timer polling; `subscribeToForeignExport` has no live push loop | Broadcast `to: '*'` / `channel:<name>` outbox deliveries + shared, durable, checkpointed **`ChannelFollowerPool`** supporting public **and private (encrypted org)** channels with a strict confidentiality boundary, live push, Paranoid polling, and WebRTC cut gossip |
+| Cross-log `import` cuts & verification | Single-signer `ExportedViewCut` (`creatorPublicKeyHex`); `import` only ingests `grants` (`chronolog-delegation-view/v1`) | Unified `ExportedViewCut` (`v: 2`) supporting **both** M-of-N `quorum` (1-of-1 for single-exporter views, with complete signed rotation transcripts) and `chronolog-release-observation/v1` (anchored replay) + **selective Prolly inclusion and prefix/range proofs** |
+| Cross-log outbox & followers | `chronolog.outbox` rejects `to: '*'`; `PageFollower` uses ephemeral `MemoryBytesStore` and timer polling | Broadcast `to: '*'` / `channel:<name>` outbox deliveries + shared, durable, checkpointed **`ChannelFollowerPool`** supporting public **and private (encrypted org)** channels with a strict confidentiality boundary, live push, Paranoid polling, and WebRTC cut gossip |
 | Page updates & diverged merges | Fast-forward browser banner + manual CLI/agent handoff for diverged forks and migrations | **Default `policy: 'auto'` across all self-sovereign components** via governed, source-pinned `track` rules + in-VM `wasi-proc-v3` clean 3-way merges/rebuilds and locally instantiated `auto-drv` state migrations |
 | Runtime SDK (`/_tendril/sdk/*`) | Host-served ES modules trusted by origin | CAS-pinned `pkg/tendriller-sdk` (`chronolog-tree/v1`), with host HTTP & Service Worker acting purely as untrusted byte caches |
 
@@ -307,7 +310,7 @@ To host Chronolog’s own monorepo (and Tendriller / templates / WASI tools) com
      `chronolog+peer://<logId>` (direct P2P Git fetch/push over the WebRTC mesh).
    * `git-remote-tendril` becomes a thin URL/workspace resolver over `git-remote-chronolog`.
 2. **Branch-scoped authority in `chronolog/source` (`AUTHORITY_MODEL.md`):**
-   * Replace the stale v2 `ctx.topic('$publications')` lookup in `packages/materializer/src/std/programs/source.mjs`
+   * Replace the `ctx.topic('$publications')` lookup in `packages/materializer/src/std/programs/source.mjs`
      with native `ctx.can('write', author, 'branch:' + branch)` and program capabilities
      (`source.push`, `source.force`, `source.promote`, `release.stage`, `release.publish`).
    * Enforce protected branch policies directly in the reducer: e.g., `refs/heads/main` requires
@@ -380,7 +383,7 @@ strict two-way partition boundary matching Chronolog’s existing private-domain
 | **Public authority domain** | Holds `import` cut, Prolly `entries`/`ranges` proofs, and `track` rule; blind hosts and all replicas verify identically | Holds **only** an opaque commitment (`alias`, `sourceLogId`, opaque `sourceGroupId`, `cutTimeMs`, `viewRoot`, `auth` / `rotationChain`) plus a governed `track` rule naming the opaque target private domain. No entry keys, values, or proofs appear publicly |
 | **Private domain verification** | N/A | A dedicated encrypted system topic (`chronolog.track.<group>`) inside the destination private domain stores the encrypted `entries`/`ranges` Prolly proofs and `migrationProgram` payloads, sealed under the destination’s key group. Members holding the destination key group verify every Prolly proof against the committed public `cut.viewRoot` inside the private domain’s fold; **blind hosts validate only the public cut’s quorum/observation authenticity and monotonicity** |
 | **Artifact (`chronolog-enc-blob/v1`) delivery** | Public CAS (`chronolog-blob/v1` / `chronolog-tree/v1`) | Two supported modes: (a) **shared org key group** (destination members also hold the org channel key group via isolated source key slot, reading the channel’s encrypted blobs directly), or (b) **bridged re-encryption** (a member holding both keys verifies plaintext blobs inside the Worker and re-encrypts them under the destination’s key group before publishing the private domain’s cut fact, matching `preparePrivateRelease()`) |
-| **Member revocation** | N/A | Removing a member from the org channel rotates the org key group (TreeKEM) and revokes access to future channel epochs; removing a member from a downstream private page rotates the page’s key group so the removed member cannot decrypt later relayed private cuts or re-encrypted artifacts |
+| **Member revocation** | N/A | Removing a member from the org channel rotates the org key group and revokes access to future channel epochs; removing a member from a downstream private page rotates the page’s key group so the removed member cannot decrypt later relayed private cuts or re-encrypted artifacts |
 | **Private source → public destination** | Allowed | **Refused by default (`TRACK_PRIVATE_TO_PUBLIC_FORBIDDEN`).** Allowed only when a `govern` holder explicitly sets `declassify: true` on the `track` rule and an authorized bridging member explicitly re-publishes the selected release’s artifacts as public CAS blobs (never exposing unexported entries of the private channel) |
 
 ---
@@ -427,9 +430,9 @@ export interface ExportedViewCut {
       }
     | {
         readonly kind: 'observation'
-        /** `chronolog-release-observation/v1` certificate ref (anchored replay or risc0-page/v1 proof). */
+        /** `chronolog-release-observation/v1` certificate ref (anchored replay). */
         readonly certificateRef: string
-        readonly profile: 'release-replay/v1' | 'release-proof/v1'
+        readonly profile: 'release-replay/v1'
       }
 }
 ```
@@ -449,9 +452,8 @@ export interface ExportedViewCut {
     and excludes derivations/foreign imports (`PAGE_OBSERVATIONS.md`).
   * Define a dedicated **`chronolog-release-observation/v1`** profile committing to:
     `{ sourceLogId, domain: 'release', viewName, authorityCutThroughMs, domainCutThroughMs, anchorChain, projectionProgramRef, coverage, viewRoot }`,
-    verified by either `release-replay/v1` (replaying the pure `releases` projection over the
-    covered finalized facts, which uses no `chronolog:derive` or foreign imports) or
-    `release-proof/v1` (RISC Zero `page-proof/v1` proof of the exact same projection).
+    verified by `release-replay/v1`: replaying the pure `releases` projection over the
+    covered finalized facts, which uses no `chronolog:derive` or foreign imports.
   * `anchorChain` carries the source settlement signers’ anchor statement chain proving that
     `coverage` equals the **complete accepted prefix** of `domain: 'release'` through
     `domainCutThroughMs` under the source’s finality verifier at `authorityCutThroughMs`.
@@ -536,10 +538,9 @@ Add `ChannelFollowerPool` (`@chronolog/peer-session`) replacing ephemeral `Memor
   and Prolly proof generation/verification happen inside the owning Worker/agent store, relaying
   only the opaque cut to public authority and encrypted proofs into `chronolog.track.<group>`.
 * **Dual discovery posture:**
-  * **Standard (`mode: 'push'`):** Listens on the source host’s live `$log` / Layer-1 export stream
-    and accepts untrusted wake-up hints (`notifyHint`), immediately triggering cryptographic
-    verification.
-  * **Paranoid (`mode: 'poll'`):** Registers zero host watches, ignores host hints, and syncs
+  * **Standard (`mode: 'push'`):** Takes untrusted wake-up hints (`notifyHint`), from the source host's
+    live `$log` or from peers, and reads and verifies the newest cut at once.
+  * **Paranoid (`mode: 'poll'`):** Ignores hints and syncs
     directly against the channel log or via the peer mesh.
 * **Multi-hop channel chaining:** A downstream channel log can declare `import` + `track` from an
   upstream channel log (`Official → Org → Team → Page`), with explicit hop-depth cap
@@ -826,7 +827,7 @@ environments):
     convergence on downstream public & private pages (including `auto-drv` local migration) →
     schema-checked emergency roll-forward yank.
   * Multi-hop org chain test: `Official (public) → Org (private encrypted) → Team Page (private)`,
-    verifying blind-host opacity and TreeKEM revocation behavior.
+    verifying blind-host opacity and revocation behavior.
   * Offline P2P propagation test: origin host goes offline after one peer syncs `channel/production`;
     remaining peers receive cut gossip + Prolly proofs + CAS subgraphs purely over WebRTC.
   * Cold-start checkpoint signature/reducer count budget (matching `log-checkpoint.test.ts`).
@@ -853,7 +854,7 @@ execute in parallel where decoupled:
    * `to: '*'` & `channel:<name>` broadcast deliveries in `page-outbox-program.ts` and
      `log-observations.ts`.
    * Durable, checkpoint-first `ChannelFollowerPool` supporting public & private encrypted channels,
-     live push (`$log`/Layer-1/hints), Paranoid direct/peer poll, `channel_stale` tracking, and
+     live push (`$log` and hints), Paranoid direct/peer poll, `channel_stale` tracking, and
      multi-hop chains with cycle detection.
    * WebRTC `import-cut` gossip, presence-ranked relay backoff, tracked CAS serving on
      `body-want`/`cas-want`, multi-source mirror hints, and `TRACK_CONTENT_MISSING` fold

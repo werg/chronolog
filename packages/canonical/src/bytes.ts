@@ -1,8 +1,10 @@
 import { CanonicalError } from './errors.js'
 
 const textEncoder = new TextEncoder()
-const fatalTextDecoder = new TextDecoder('utf-8', { fatal: true })
+/** `ignoreBOM`: U+FEFF at the start is a character like any other, not dropped. */
+const fatalTextDecoder = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true })
 
+/** The UTF-8 of `value`, which `decodeUtf8` reads back exactly; text with an unpaired surrogate has none (`INVALID_UTF8`). */
 export function utf8(value: string): Uint8Array {
   // ASCII (keys, hex, base64url: nearly every canonical string) is its own UTF-8 and has no surrogates.
   if (value.length <= 256) {
@@ -16,20 +18,28 @@ export function utf8(value: string): Uint8Array {
     if (i === value.length) return out
   }
   const encoded = textEncoder.encode(value)
-  try {
-    if (fatalTextDecoder.decode(encoded) !== value) throw new CanonicalError('INVALID_UTF8', 'Text contains an unpaired UTF-16 surrogate')
-  } catch (error) {
-    if (error instanceof CanonicalError) throw error
-    throw new CanonicalError('INVALID_UTF8', 'Text cannot be represented as canonical UTF-8')
-  }
+  if (decodeUtf8(encoded) !== value) throw new CanonicalError('INVALID_UTF8', 'Text contains an unpaired UTF-16 surrogate')
   return encoded
 }
 
 export function decodeUtf8(value: Uint8Array): string {
+  // The names in a message are short and ASCII, and a call of the decoder costs far more than reading them
+  if (value.length <= 32) {
+    let out = ''
+    let i = 0
+    for (; i < value.length; i++) {
+      const c = value[i]!
+      if (c >= 0x80) break
+      out += String.fromCharCode(c)
+    }
+    if (i === value.length) return out
+  }
   try {
     return fatalTextDecoder.decode(value)
-  } catch {
-    throw new CanonicalError('INVALID_UTF8', 'Bytes are not valid UTF-8')
+  } catch (error) {
+    // The decoder's own error for bad bytes. Any other (no stack left, no memory) is this device's and says nothing about them
+    if (error instanceof TypeError) throw new CanonicalError('INVALID_UTF8', 'Bytes are not valid UTF-8')
+    throw error
   }
 }
 

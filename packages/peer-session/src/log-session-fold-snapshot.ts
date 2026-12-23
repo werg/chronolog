@@ -1,7 +1,10 @@
 import { bytesToHex, sha256Sync } from '@chronolog/canonical'
-import { encodeKernelCbor, type CommandOutcomeRecord, type DomainFoldState, type SignedFact } from '@chronolog/kernel'
+import { decodeKernelCbor, encodeKernelCbor, type CommandOutcomeRecord } from '@chronolog/kernel'
+import { prepareCasNode, type CasNode } from '@chronolog/records'
+import type { StateNode, StateRef } from './domain-tree.js'
+import type { KeptSize } from './kept-parts.js'
 import { compareAuthored } from './log-entries.js'
-import type { LogCheckpointBase } from './log-session-checkpoint-format.js'
+import { LOG_CHECKPOINT_FORMAT, readCheckpointBaseRecord, type CheckpointBaseRecord, type LogCheckpointBase } from './log-session-checkpoint-format.js'
 
 /**
  * A device's own fold of a domain, kept across reopen.
@@ -14,7 +17,7 @@ import type { LogCheckpointBase } from './log-session-checkpoint-format.js'
  * it; any difference discards it and the domain is folded again from the start. Each fact is
  * checked once, when it arrives; the snapshot spares the fold, not a check.
  */
-export const LOG_FOLD_SNAPSHOT_FORMAT = 'chronolog/fold-snapshot/v4'
+export const LOG_FOLD_SNAPSHOT_FORMAT = 'chronolog/fold-snapshot'
 
 /**
  * A domain with at least this many folded facts is kept. Every domain that folded a fact is: a
@@ -23,38 +26,122 @@ export const LOG_FOLD_SNAPSHOT_FORMAT = 'chronolog/fold-snapshot/v4'
  */
 export const FOLD_SNAPSHOT_MIN_FACTS = 1
 
-/** One engine's fold: the state after `count` facts, and the outcomes of those facts. */
-export interface FoldWrite {
+/** One engine's fold: the state after `count` facts, and the outcomes of those facts, as parts of the domain's (kept-parts.ts). */
+export interface FoldSnapshotPart {
   readonly count: number
   /** `foldDigest` of what went into the fold. */
   readonly digest: string
-  readonly state: DomainFoldState
-  readonly outcomes: readonly CommandOutcomeRecord[]
-}
-
-export interface FoldSnapshotPart extends Pick<FoldWrite, 'count' | 'digest'> {
-  readonly state: Omit<DomainFoldState, 'topics'> & {
-    readonly topics: readonly (readonly [string, string | null, string])[]
-  }
-  /** Optional map of topic digest -> public CAS hash for unhydrated segmented checkpoint pages. */
-  readonly external?: Readonly<Record<string, string>>
+  readonly state: StateRef
+  /** The hashes of parts with up to `OUTCOMES_KEPT_TOGETHER` outcomes each, in order. */
   readonly outcomes: readonly string[]
-  readonly stateDigest: string
 }
 
-export interface LogFoldSnapshot<Part = FoldSnapshotPart> {
+const OUTCOMES_KEPT_TOGETHER = 64
+
+/** Outcomes as parts. `made`: what was written for the same ones before, which costs nothing again. */
+export function outcomeParts(outcomes: readonly CommandOutcomeRecord[], made: readonly { readonly of: CommandOutcomeRecord; readonly count: number; readonly hash: string }[] = []): { readonly nodes: readonly StateNode[]; readonly made: readonly { readonly of: CommandOutcomeRecord; readonly count: number; readonly hash: string }[] } {
+  const nodes: StateNode[] = [], all: { of: CommandOutcomeRecord; count: number; hash: string }[] = []
+  for (let i = 0; i < outcomes.length; i += OUTCOMES_KEPT_TOGETHER) {
+    const some = outcomes.slice(i, i + OUTCOMES_KEPT_TOGETHER), before = made[all.length]
+    if (before !== undefined && before.count === some.length && before.of === some.at(-1)) { all.push(before); continue }
+    const bytes = encodeKernelCbor(some), { hash } = prepareCasNode(bytes)
+    nodes.push({ hash, bytes, links: [] })
+    all.push({ of: some.at(-1)!, count: some.length, hash })
+  }
+  return { nodes, made: all }
+}
+
+/** What `parts` hold, read under these names; null when one is missing or damaged. */
+export function readOutcomes(names: readonly string[], parts: readonly (CasNode | null)[]): readonly CommandOutcomeRecord[] | null {
+  const out: CommandOutcomeRecord[] = []
+  for (const [i, part] of parts.entries()) {
+    if (part === null || prepareCasNode(part.bytes, part.links).hash !== names[i]) return null
+    out.push(...decodeKernelCbor(part.bytes) as CommandOutcomeRecord[])
+  }
+  return out
+}
+
+/**
+ * Where a device starts a domain from: a state of its own fold, written as a checkpoint's base is
+ * (nobody signs it, nobody else reads it). Opening reads the entries after it, so it costs the same
+ * however long the log is; the entries before stay in the store for whoever asks
+ * (`LogSession.holdEarlier`).
+ */
+export interface OwnBase extends CheckpointBaseRecord {
+  /** The published checkpoint the fold itself started from (`foldDigest`'s base), null for the genesis. */
+  readonly on: readonly [throughMs: number, stateRoot: string] | null
+  /** The digest of the authority facts that count through its position (`FoldAuthority`): it holds under these alone. */
+  readonly authority: string
+  /** How many facts were folded before it since `on`, and the last of them. */
+  readonly count: number
+  readonly last: string
+  /** The last of the parts that say what became of them (`EarlierFacts`); each links to the one before. */
+  readonly earlier: string
+}
+
+/** What became of up to `OUTCOMES_KEPT_TOGETHER` facts in the order they were folded. */
+interface EarlierFacts { readonly ids: readonly string[]; readonly outcomes: readonly CommandOutcomeRecord[]; readonly steps: KeptFactSteps }
+
+/** At least so many facts after its own base a device starts from a later one, */
+export const OWN_BASE_EVERY = 64
+/** which leaves the latest facts out, so that a list of the last of them needs none from before. */
+export const OWN_BASE_TAIL = 32
+
+/** The parts that say what became of `ids`, after `before`. */
+export function earlierParts(ids: readonly string[], outcomes: readonly CommandOutcomeRecord[], stepsOf: (ids: readonly string[]) => KeptFactSteps, before: string | undefined): StateNode[] {
+  const nodes: StateNode[] = [], byFact = new Map<string, CommandOutcomeRecord[]>()
+  for (const outcome of outcomes) byFact.set(outcome.factId, [...byFact.get(outcome.factId) ?? [], outcome])
+  for (let i = 0; i < ids.length; i += OUTCOMES_KEPT_TOGETHER) {
+    const some = ids.slice(i, i + OUTCOMES_KEPT_TOGETHER), last = nodes.at(-1)?.hash ?? before
+    const bytes = encodeKernelCbor({ ids: some, outcomes: some.flatMap(id => byFact.get(id) ?? []), steps: stepsOf(some) } satisfies EarlierFacts), links = last === undefined ? [] : [last]
+    nodes.push({ hash: prepareCasNode(bytes, links).hash, bytes, links })
+  }
+  return nodes
+}
+
+/** All that was kept through the part `last`, in order; null when one is missing or damaged. */
+export async function readEarlier(last: string, read: (hashes: readonly string[]) => Promise<readonly (CasNode | null)[]>): Promise<readonly EarlierFacts[] | null> {
+  const out: EarlierFacts[] = []
+  for (let hash: string | undefined = last; hash !== undefined;) {
+    const [part] = await read([hash])
+    if (part == null || prepareCasNode(part.bytes, part.links).hash !== hash) return null
+    out.push(decodeKernelCbor(part.bytes) as EarlierFacts)
+    hash = part.links[0]
+  }
+  return out.reverse()
+}
+
+/** The base in `snapshot` that a device starts `domain` from, unless it stands on another published one than the device does now. */
+export function ownBaseOn(snapshot: LogFoldSnapshot | undefined, logId: string, domain: string, published: Pick<LogCheckpointBase, 'throughMs' | 'stateRoot'> | null | undefined): LogCheckpointBase | null {
+  if (snapshot?.own === undefined || !readableFoldSnapshot(snapshot, logId, domain) || published === null) return null
+  const { on } = snapshot.own, base = readCheckpointBaseRecord(snapshot.own)
+  if ((on === null) !== (published === undefined) || (on !== null && (on[0] !== published!.throughMs || on[1] !== published!.stateRoot))) return null
+  return base !== null && base.format === LOG_CHECKPOINT_FORMAT && base.logId === logId && base.domain === domain && base.state !== undefined ? base : null
+}
+
+export interface LogFoldSnapshot {
   readonly format: string
   readonly logId: string
   readonly domain: string
+  /** Where the device starts the domain next time, once there is enough of it. `settled` and `live` count from there on. */
+  readonly own?: OwnBase
   /** The settled engine: the first `count` final facts, folded as settled. */
-  readonly settled: Part
+  readonly settled: FoldSnapshotPart
   /** The live engine, when it held provisional facts: every final fact, then the first `count` provisional ones. */
-  readonly live?: Part
+  readonly live?: FoldSnapshotPart
   /**
    * How each folded fact's derivation steps were obtained when it was kept (`factAttestation` after
    * a reopen): per fact id, its steps, each naming its claimers by index into `claimers`.
    */
   readonly steps?: KeptFactSteps
+  /** What it knew of its store of parts (`KeptParts.size`). */
+  readonly size: KeptSize
+}
+
+/** The parts a kept fold names itself. */
+export function partsNamed({ own, settled, live }: LogFoldSnapshot): readonly string[] {
+  const state = own === undefined ? undefined : readCheckpointBaseRecord(own)?.state?.hash
+  return [...[settled, ...(live === undefined ? [] : [live])].flatMap(part => [part.state.hash, ...part.outcomes]), ...(own === undefined ? [] : [own.earlier]), ...(state === undefined ? [] : [state])]
 }
 
 /** Per-fact derivation steps kept with a fold (claimer keys listed once). */
@@ -69,10 +156,8 @@ export interface KeptFactSteps {
 
 /** What the fold of a list of facts depends on besides the facts: the authority up to the last one. */
 export interface FoldAuthority {
-  /** The authority facts that count, by id. */
-  readonly facts: ReadonlyMap<string, SignedFact>
-  /** The latest withdrawals: a withdrawn fact never happened, wherever it stands. */
-  readonly withdrawn: ReadonlySet<string>
+  /** The digest of the authority facts that count through a time, those a checkpoint stands for included. */
+  historyThrough(ms: number): string
 }
 
 export interface FoldItem {
@@ -96,50 +181,38 @@ export function compareFolded(a: FoldItem, b: FoldItem): number {
   return compareAuthored(a, b)
 }
 
-/** `rows` with their positions: each at its author time, or at the latest one before it (`from`: where the fold starts). */
+/** `rows` with their positions: each at its own (its author time, or the authority cut of the batch that settled it), or at the latest one before it (`from`: where the fold starts). */
 export function positioned<R extends FoldItem>(rows: readonly R[], from = Number.NEGATIVE_INFINITY): R[] {
   let at = from
   return rows.map(r => {
-    at = Math.max(at, r.t)
-    if (at === r.t) return r
+    at = Math.max(at, positionOf(r))
+    if (at === positionOf(r)) return r
     return { ...r, at }
   })
 }
 
 /**
- * The digest of what a fold of `items` (in order) used: their ids, the authority facts dated up to
- * the last of them, the latest withdrawals and the base it started from. `split` is how many of
- * the items were folded as settled.
+ * The digest of what a fold of `items` (in order) used: their ids, the authority facts that count
+ * dated up to the last of them and the base it started from. `split` is how
+ * many of the items were folded as settled.
  */
-export function foldDigest(logId: string, domain: string, base: LogCheckpointBase | undefined, items: readonly FoldItem[], split: number, authority: FoldAuthority): string {
+export function foldDigest(logId: string, domain: string, base: Pick<LogCheckpointBase, 'throughMs' | 'stateRoot'> | undefined, items: readonly FoldItem[], split: number, authority: FoldAuthority): string {
   const cut = items.length === 0 ? -1 : positionOf(items[items.length - 1]!)
-  const authorityIds: string[] = []
-  for (const [id, fact] of authority.facts) if ((fact.authorTime ?? 0) <= cut) authorityIds.push(id)
-  authorityIds.sort()
   return bytesToHex(sha256Sync(encodeKernelCbor([
     LOG_FOLD_SNAPSHOT_FORMAT, logId, domain,
     base === undefined ? null : [base.throughMs, base.stateRoot],
-    split, items.map(i => i.id), authorityIds, [...authority.withdrawn].sort(),
+    split, items.map(i => i.id), authority.historyThrough(cut),
   ])))
 }
 
-export function stateDigest({ state, outcomes, count, digest }: Omit<FoldSnapshotPart, 'stateDigest'>): string {
-  return bytesToHex(sha256Sync(encodeKernelCbor([state, outcomes, count, digest])))
-}
+const HASH = /^[0-9a-f]{64}$/u
 
-const arrays = (...values: unknown[]): boolean => values.every(Array.isArray)
-
-/** Whether a stored snapshot is one this version reads, for this log and domain, and undamaged. */
+/** Whether a stored snapshot is one for this log and domain, and whole. What it names is checked when it is read. */
 export function readableFoldSnapshot(snapshot: LogFoldSnapshot, logId: string, domain: string): boolean {
   try {
-    if (snapshot.format !== LOG_FOLD_SNAPSHOT_FORMAT || snapshot.logId !== logId || snapshot.domain !== domain) return false
-    for (const part of [snapshot.settled, ...(snapshot.live === undefined ? [] : [snapshot.live])]) {
-      if (!Number.isSafeInteger(part.count) || part.count < 0 || stateDigest(part) !== part.stateDigest) return false
-      if (!arrays(part.outcomes, part.state.topics)) return false
-      for (const hash of [...part.outcomes, ...part.state.topics.map(row => row[2])]) {
-        if (typeof hash !== 'string' || !/^[0-9a-f]{64}$/u.test(hash)) return false
-      }
-    }
-    return true
+    return snapshot.format === LOG_FOLD_SNAPSHOT_FORMAT && snapshot.logId === logId && snapshot.domain === domain
+      && [snapshot.settled, ...(snapshot.live === undefined ? [] : [snapshot.live])].every(part => Number.isSafeInteger(part.count) && part.count >= 0 && HASH.test(part.state.root) && [part.state.hash, ...part.outcomes].every(hash => HASH.test(hash)))
+      && (snapshot.own === undefined || (Number.isSafeInteger(snapshot.own.count) && snapshot.own.count > 0 && [snapshot.own.authority, snapshot.own.last, snapshot.own.earlier].every(hash => HASH.test(hash))))
+      && Number.isSafeInteger(snapshot.size.needed) && Number.isSafeInteger(snapshot.size.since)
   } catch { return false }
 }

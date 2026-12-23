@@ -13,7 +13,7 @@ import { adoptJsonShape, entrySize, jsonShape, JSON_LIMITS_DETAIL, JSON_MAX_NODE
  * becomes a frozen-on-first-touch Proxy
  * whose target is filled by one host call (`node(id)`) the first time any trap runs, after which
  * the traps are dropped and the Proxy forwards natively to its frozen target. A view is
- * indistinguishable from the deep-frozen plain data the reducer used to receive (same keys, order,
+ * indistinguishable from the deep-frozen plain data (same keys, order,
  * values, `Array.isArray`, `Object.isFrozen`; ids are per occurrence, so sharing never shows), except
  * that a key looked up on a not-yet-filled object view reports `configurable: true`.
  *
@@ -363,6 +363,12 @@ export class JsonBridge {
     this.#meter(text.length, (message[2] as unknown[]).length)
     if ((message[0] as unknown[]).length === 0) return normalizeJsonValue(undefined)
     try {
+      // `JSON.stringify` writes half of a character as its escape: only then a text needs mending
+      if (text.includes('\\ud')) {
+        const mend = (items: unknown[] | undefined): void => items?.forEach((item, i) => { if (typeof item === 'string') items[i] = item.toWellFormed() })
+        mend(message[0] as unknown[])
+        for (const node of message[2] as unknown[][]) { mend(node[1] as unknown[]); mend(node[3] as unknown[] | undefined) }
+      }
       return this.#rebuild(message as [JsonValue[], number[], [0 | 1, JsonValue[], number[], string[]?][]])
     } catch (err) {
       // Only a reducer that tampered with the prelude's intrinsics can produce a malformed export.

@@ -31,7 +31,7 @@ async function programs() {
     const res = await sandbox.invoke({
       imports, builtins: {}, moduleSpecifier: spec, exportName, method: 'reduce', logId: 'cd'.repeat(32), state, payload, topics: {},
       tx: { logId: 'cd'.repeat(32), author: AUTHOR, authorTimestampMs: seq, operationId: opId, opId, updates: [{ topic: 't', input: payload }], updateIndex: 0, visibility: 'public' },
-      authorityGrants: { [AUTHOR]: ['read', 'write', 'reader', 'writer', 'admin', 'administrator'] }, cas, casPartition: 'public', readOnly: false, publicOnly: false, executionState: null,
+      authorityGrants: { [AUTHOR]: ['read', 'write', 'reader', 'writer', 'admin', 'administrator'] }, cas, casPartition: 'public', readOnly: false,
       maxMemoryBytes: 32 * 1024 * 1024, maxFuel: 500_000,
     })
     if (!res.ok) throw new Error(`${res.code}: ${res.detail ?? ''}`)
@@ -62,6 +62,26 @@ it('a program that brings the accessor back does so for its own call alone', asy
     expect((await reduce(restore, 'default', null, INPUT)).result).toEqual([false, 'owner'])
     expect((await reduce(other, 'default', null, INPUT)).result).toEqual([false, null])
   }
+})
+
+it('standard programs take a name every object inherits for one nobody has used yet', async () => {
+  const reduce = await programs(), own = (record: unknown) => Object.getOwnPropertyDescriptor(record, 'constructor')?.value as Record<string, unknown> | undefined
+  const accounts = (state: JsonValue, input: JsonValue) => reduce('chronolog/accounts', 'doubleEntryAccounts', state, input)
+  expect(await accounts(null, { action: 'post', postings: [{ account: 'constructor', delta: -5 }, { account: 'toString', delta: 5 }] })).toMatchObject({ ok: false, code: 'accounts:account_not_found' })
+  const book = await accounts(null, { action: 'createAccount', id: 'constructor' })
+  expect(own((book.state as { accounts: object }).accounts)).toMatchObject({ balance: 0 })
+
+  const map = await reduce('chronolog/crdt', 'lwwMap', null, { action: 'set', key: 'constructor', value: 1 })
+  expect(own((map.state as { entries: object }).entries)?.value).toBe(1)
+  const set = await reduce('chronolog/crdt', 'orSet', null, { action: 'add', value: 'constructor' })
+  expect(own((set.state as { tags: object }).tags)).toHaveLength(1)
+  let list = await reduce('chronolog/crdt', 'orderedList', null, { action: 'insert', id: 'constructor', value: 1 })
+  list = await reduce('chronolog/crdt', 'orderedList', list.state, { action: 'insert', id: 'b', afterId: 'toString', value: 2 })
+  expect(Object.keys((list.state as { nodes: object }).nodes)).toHaveLength(2)
+
+  const item = await reduce('chronolog/workflow', 'stateMachine', null, { action: 'create', id: 'constructor' })
+  expect(own((item.state as { items: object }).items)).toMatchObject({ state: 'proposed' })
+  expect(await reduce('chronolog/workflow', 'stateMachine', null, { action: 'transition', id: 'constructor', transition: 'approve' })).toMatchObject({ ok: false, code: 'workflow:item_not_found' })
 })
 
 it.each(['__proto__', 'constructor'])('standard programs keep an entry, an anchor and an account called %s, alike on two replicas', async name => {

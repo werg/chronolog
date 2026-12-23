@@ -8,6 +8,7 @@
  * since the base: where it applies, it folds the same command onto the same state, so the topic
  * ends exactly where the branch is (merge equivalence by construction).
  */
+import type { EntryExpectation } from '@chronolog/kernel'
 import { parseCasRef, diffMerklePageRoots, type ContentAddressedStore } from '@chronolog/records'
 import type { JsonValue } from '@chronolog/protocol'
 import type { CandidateState, DomainCandidate } from './log-session.js'
@@ -44,7 +45,7 @@ export type LogSqlMergeGuard =
 export interface LogSqlMergeSubmission<Operation> {
   submit(submission: {
     readonly updates: readonly { readonly topic: string; readonly command: string; readonly input: unknown }[]
-    readonly assumes?: readonly { readonly topic: string; readonly lastOpId: string | null }[]
+    readonly expects?: readonly EntryExpectation[]
     readonly operationId?: string
   }): Promise<Operation>
 }
@@ -185,7 +186,7 @@ export function openLogSqlBranch<Operation>(params: {
       const preconditions = guard === 'rows' ? sqlRowGuards((await diff()).tables) : []
       return params.session.submit({
         updates: [sqlExecUpdate(topic, statements, preconditions)],
-        ...(guard === 'topic' ? { assumes: [{ topic, lastOpId: baseLastOpId }] } : {}),
+        ...(guard === 'topic' ? { expects: [{ topic, entry: baseLastOpId }] } : {}),
         ...(options.operationId !== undefined ? { operationId: options.operationId } : {}),
       })
     }),

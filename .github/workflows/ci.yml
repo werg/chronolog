@@ -59,6 +59,7 @@ jobs:
           channel=$(sed -nE 's/^channel[[:space:]]*=[[:space:]]*"([^"]+)".*/\1/p' rust-toolchain.toml)
           rustup toolchain install "$channel" --profile minimal --component clippy --no-self-update
       - run: node tools/protocol-cargo.mjs clippy --locked --manifest-path protocols/Cargo.toml --all-targets -- -D warnings
+      - run: node tools/protocol-cargo.mjs clippy --locked --manifest-path rust/core/Cargo.toml --all-targets -- -D warnings
       - run: pnpm test:protocols
 
   # Performance budgets (`pnpm bench:check`, bench/checks/budgets.ts) in a job of their own: a
@@ -86,6 +87,8 @@ jobs:
       - uses: actions/checkout@v7
         with:
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          # The standard programs are compared with those of the parent commits
+          fetch-depth: 2
       - uses: pnpm/action-setup@v6
       - uses: actions/setup-node@v7
         with:

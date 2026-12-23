@@ -7,6 +7,11 @@
  */
 export const BUDGET = {
   /**
+   * One opening of a log this device has, whatever its length (`saved-log.check.ts`; 2026-12-23, states in parts). Before, a private log of 800 entries
+   * read 2,524 rows and 14.3 MB, and wrote 1,653 times.
+   */
+  savedLog: { rows: 238, readBytes: 985_000, verifies: 0, reduces: 0, written: 0 },
+  /**
    * Per operation (`op-costs.check.ts`); upload and receipt counters are per fact carried.
    * `noticeTags` (2026-12-14, exact): change-notice tags (`noticeTag`, one SHA-256 block each), one
    * by the service per entry it stores and one by each device per entry it first takes, never one
@@ -41,11 +46,11 @@ export const BUDGET = {
     presenceRefresh: { signs: 0.5, verifiesDeployed: 1, verifyRequests: 1.5, requests: 0, serviceStoreReads: 0, signedBytes: 160, wireSent: 0, wireReceived: 0, linkBytes: 0, noticeTags: 0 },
     // A key the link carried goes as its id after (2026-12-14): 22,879 and 12,987 link bytes before.
     // Exact (2026-12-14): each write is measured settled (no frame left to send on either end when
-    // it starts or ends), a member sends no fact or statement back over the link it came by and a
-    // signer none of its own statements, and the gate is the fact lane's bytes (`dataLaneBytes`;
+    // it starts or ends), a member sends no fact or vote back over the link it came by and a
+    // signer none of its own votes, and the gate is the fact lane's bytes (`dataLaneBytes`;
     // presence and signals go on the live lane, reported in `linkLanes`): one fact frame and one
     // small frame, 4,856 and 4,861 bytes in every run. Before, `linkBytes` of an unsettled window
-    // measured 9.7k to 25k (echoed facts and statements, the last window's statements, presence),
+    // measured 9.7k to 25k (echoed facts and votes, the last window's votes, presence),
     // gated at 16,500 and 11,700.
     receivePublicViaPeer: { signs: 5.06, verifiesDeployed: 6.94, verifyRequests: 13.5, requests: 10.06, serviceStoreReads: 8.5, signedBytes: 9100, wireSent: 29900, wireReceived: 32900, dataLaneBytes: 4856, noticeTags: 3 },
     // Over a link (2026-12-14, link keys): unsigned link frames sealed under the link's ML-KEM key.
@@ -92,4 +97,9 @@ export const BUDGET = {
     coldRead: { readMs: 3_000, requests: 8.5 },
     warmOpen: { reduces: 0, verifies: 0, requests: 0, reopenMs: 2_000 },
   } as Record<string, Record<string, number>>,
+  /**
+   * Code a page starts with, gzip bytes (`page-size.check.ts`). Set 2026-12-23 from the measured size
+   * plus 3%. Room for something new comes from loading it when it is used, not from a higher limit.
+   */
+  pageSize: { tab: 39_700, worker: 700_400 },
 } as const

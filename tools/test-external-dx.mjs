@@ -128,7 +128,7 @@ try {
       execFileSync(process.execPath, ['log-probe.mjs'], { cwd: appDir, stdio: 'inherit' })
       // Exercise the packaged declarations in a strict consumer, including type-only evidence.
       await writeFile(join(appDir, 'consumer.mts'), `
-        import type { AnchorStatement, LogApplicationSession, LogCheckpointClaim, VerifiedEffectRelease } from '@chronolog/peer-session'
+        import type { LogApplicationSession, LogCheckpoint, OwnVote, VerifiedEffectRelease } from '@chronolog/peer-session'
         import { RegistryClient } from '@chronolog/pack'
         import { createLiveView, createSessionEffects } from '@chronolog/peer-session'
         export function observe(session: LogApplicationSession) {
@@ -137,8 +137,8 @@ try {
         }
         export const registry = (session: LogApplicationSession) => new RegistryClient(session)
         export interface ReviewedLog {
-          readonly statements: readonly AnchorStatement[]
-          readonly claim: LogCheckpointClaim
+          readonly votes: readonly OwnVote[]
+          readonly checkpoint: LogCheckpoint
           readonly release: VerifiedEffectRelease
         }
       `)

@@ -7,12 +7,13 @@ import { createLog, createLogIdentity, LogService, LogSession } from './log-sess
 import { AUTHORITY_DOMAIN, signJoinAttestation } from './datalog-authority.js'
 import { bytesToHex } from '@chronolog/canonical'
 import { notaryPolicy } from './log-anchors.js'
+import { keptLockbox } from './log-testing.js'
 
 /** The test logs' settlement window: long enough for a write to reach the signer on a loaded machine. */
 const SLACK_MS = 2_500
 
 /** The service anchors alone with a short window, so writes become final within a test. */
-const quickFinality = (service: { info(): { readonly anchorKeyHex: string } }) => notaryPolicy(service.info().anchorKeyHex, { slackMs: SLACK_MS, intervalMs: 0 })
+const quickFinality = (service: { info(): { readonly voterKeyHex: string } }) => notaryPolicy(service.info().voterKeyHex, { slackMs: SLACK_MS, intervalMs: 0 })
 
 /** Keys go out on the final authority: learn what the others published, wait until it is final, then deliver. */
 async function keysOut(app: LogApplicationSession): Promise<void> {
@@ -69,9 +70,10 @@ describe('Milestone 3: narrow courier role', () => {
     })
     await ownerApp.sync()
 
-    // Owner grants `agent:helper` the narrow `courier` role (NOT `admin`!). It writes as every
-    // signed-in account does here (the page's default `@signed-in` writer grant): a courier alone does not
+    // Owner grants `agent:helper` the narrow `courier` role (NOT `admin`!). An account with a role of its own
+    // does not have that of every signed-in one beside it, and a courier alone does not write: so it gets both
     await ownerApp.grant({ subject: 'acct:agent:helper', role: 'courier' })
+    await ownerApp.grant({ subject: 'acct:agent:helper', role: 'writer' })
 
     // Agent joins via issuer attestation
     const agentApp = await LogApplicationSession.open({
@@ -168,12 +170,12 @@ describe('Milestone 3: narrow courier role', () => {
     await (await ownerApp.write('notes', 'add', { text: 'before the keyring' })).finalized()
     // The keyring is not online: its admitter states its wrap key and seals it the keys at once
     const wrapKeyHex = bytesToHex(keyring.wrapPublicKey)
-    await ownerApp.admitMember({ principalHex: keyring.publicKeyHex, role: 'courier', keyringScope: 'home', wrapKeyHex })
-    expect(await host.fetchLockbox(genesis.logId, 'default', 1, keyring.publicKeyHex)).not.toBeNull()
+    await ownerApp.admitMember({ principalHex: keyring.id, role: 'courier', keyringScope: 'home', wrapKeyHex })
+    expect(await keptLockbox(host, genesis.logId, 'default', 1, keyring.id, keyring)).not.toBeNull()
     // A wrap key the member published itself is never replaced
-    const stated = await ownerApp.session.submitAuthority([{ relation: 'member_wrap_key', principalHex: owner.publicKeyHex, wrapKeyHex }])
+    const stated = await ownerApp.session.submitAuthority([{ relation: 'member_wrap_key', principalHex: owner.id, wrapKeyHex }])
     expect(stated.ok).toBe(true)
-    expect((await host.authorityRegisters(genesis.logId)).wrapKeys.get(owner.publicKeyHex)).toBe(bytesToHex(owner.wrapPublicKey))
+    expect((await host.authorityRegisters(genesis.logId)).wrapKeys.get(owner.id)).toBe(bytesToHex(owner.wrapPublicKey))
     await ownerApp.close()
 
     // Nobody else online: a new device of the account joins and waits for keys

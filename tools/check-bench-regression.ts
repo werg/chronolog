@@ -32,10 +32,10 @@ import {
 import type { DelegationWorkloadInput, WorkloadGrant } from '@chronolog/datalog'
 import {
   NegentropyReconciler,
-  encodeKernelCbor,
 } from '@chronolog/kernel'
 import type { NegentropyItem } from '@chronolog/kernel'
 import {
+  genesisSigners,
   ANYONE,
   PAGE,
   SIGNED_IN,
@@ -50,17 +50,16 @@ import {
   groupEpoch,
   createLogIdentity,
   notaryPolicy,
-  applyAuthorityFact,
+  applyAuthorityEntry,
   AuthorityRegisters,
-  createAuthorityFact,
+  createAuthorityEntry,
   createLog,
   publishExportedView,
-  evaluateNotificationRules,
   readDelegationImport,
   replayAuthority,
   delegationViewEntries,
 } from '@chronolog/peer-session'
-import type { AuthorityAssertion, AuthorityGenesis, DelegationGrant, SourceGenesis } from '@chronolog/peer-session'
+import type { AuthorityAssertion, AuthorityGenesis, DelegationGrant } from '@chronolog/peer-session'
 import {
   buildProllyTree,
   diffProllyTreeHashes,
@@ -109,10 +108,10 @@ async function checkLogAppend(): Promise<Record<string, number>> {
     assert(app.topic<Record<string, number>>('kv')?.tip === 999, 'tip missing from fold')
     assert(counters['vm.reduce'] === 1, 'tip append must run exactly one reducer')
     assert((counters.sha256Sync ?? 0) <= 64, 'tip append exceeded 64 hashes')
-    const { facts } = await app.session.peerFacts('app', [tip.id])
+    const { entries } = await app.session.peerEntries('app', [tip.id])
     resetPerfCounters()
     assert((await append()).id === tip.id, 'retry changed the signed fact')
-    const duplicate = await app.session.ingestPeerFacts('app', facts)
+    const duplicate = await app.session.ingestPeerEntries('app', entries.map(({ entry }) => entry))
     assert(duplicate.accepted[0] === tip.id && duplicate.added.length === 0, 'duplicate delivery changed the log')
     assert((perfCounters()['vm.reduce'] ?? 0) === 0, 'retry or duplicate delivery ran a reducer')
     return { ms, vmReduce: counters['vm.reduce'] ?? 0, sha256Sync: counters.sha256Sync ?? 0 }
@@ -258,7 +257,7 @@ async function checkDatalogO1DeltaAndSemiNaive(): Promise<Record<string, number>
 
 /**
  * A page log's authority: admit `members` devices (50 per fact), then time `samples` single-device
- * admission facts end to end (`evaluationOf` + `applyAuthorityFact`, signature check included)
+ * admission facts end to end (`evaluationOf` + `applyAuthorityEntry`, signature check included)
  * and record the incremental Datalog fuel each charged. Devices carry 1952-byte (3904-hex) keys, as
  * ML-DSA-65 devices do.
  */
@@ -267,7 +266,7 @@ function measureAuthorityAdmission(members: number, samples: number): { readonly
   const logId = bytesToHex(sha256Sync(utf8(`bench:authority-admission:${members}`)))
   const genesis: AuthorityGenesis = {
     logId,
-    creatorPublicKeyHex: owner.publicKeyHex,
+    creatorPublicKeyHex: owner.publicKeyHex, signers: genesisSigners(owner.publicKeyHex),
     creatorAccountId: 'acct:owner',
     authorityRules: STANDARD_AUTHORITY_RULES_REF,
     roles: STANDARD_ROLES_REF,
@@ -282,17 +281,17 @@ function measureAuthorityAdmission(members: number, samples: number): { readonly
   }
   let regs = AuthorityRegisters.initial(genesis)
   let t = 1_000
-  const history: { fact: ReturnType<typeof createAuthorityFact>; timeMs: number }[] = []
+  const history: { entry: ReturnType<typeof createAuthorityEntry>['said']; timeMs: number }[] = []
   const submit = (assertions: AuthorityAssertion[]): { readonly ms: number; readonly fuel: number } => {
     t += 1
-    const fact = createAuthorityFact({ logId, author: owner, authorTimeMs: t, assertions })
+    const { said: entry } = createAuthorityEntry({ logId, author: owner, authorTimeMs: t, assertions })
     const start = performance.now()
-    const res = applyAuthorityFact(genesis, regs, evaluationOf(genesis, regs), fact, t)
+    const res = applyAuthorityEntry(genesis, regs, evaluationOf(genesis, regs), entry, t)
     const ms = performance.now() - start
     assert(res.ok, `authority admission rejected: ${JSON.stringify(res)}`)
     if (!res.ok) throw new Error('unreachable')
     regs = res.registers
-    history.push({ fact, timeMs: t })
+    history.push({ entry, timeMs: t })
     return { ms, fuel: res.evaluation.totalFuel }
   }
   const bulk = members - samples
@@ -359,7 +358,7 @@ async function measureDelegationImport(size: number): Promise<{
   const owner = createLogIdentity()
   const logId = bytesToHex(sha256Sync(utf8(`bench:delegation-import:${size}`)))
   const genesis: AuthorityGenesis = {
-    logId, creatorPublicKeyHex: owner.publicKeyHex, creatorAccountId: 'acct:owner',
+    logId, creatorPublicKeyHex: owner.publicKeyHex, signers: genesisSigners(owner.publicKeyHex), creatorAccountId: 'acct:owner',
     authorityRules: STANDARD_AUTHORITY_RULES_REF, roles: STANDARD_ROLES_REF, grants: [{ subject: SIGNED_IN, role: 'writer', target: PAGE }], trustedIssuers: [], maxAttestationSkewMs: 300_000,
   }
   let regs = AuthorityRegisters.initial(genesis)
@@ -378,17 +377,17 @@ async function measureDelegationImport(size: number): Promise<{
     let ms = 0
     for (const [i, grants] of facts.entries()) {
       t += 1
-      const fact = createAuthorityFact({
+      const fact = createAuthorityEntry({
         logId, author: owner, authorTimeMs: t,
         assertions: [{
           relation: 'import', alias: 'home', sourceLogId: home.logId, viewName: 'delegation',
-          ...(held === undefined && i === 0 ? { sourceGenesis: home as unknown as SourceGenesis } : {}),
+          ...(held === undefined && i === 0 ? { sourceGenesis: home } : {}),
           cut: cut.cut, grants,
         }],
       })
-      bytes += encodeKernelCbor(fact).length
+      bytes += fact.entry.length
       const start = performance.now()
-      const res = applyAuthorityFact(genesis, regs, evaluationOf(genesis, regs), fact, t)
+      const res = applyAuthorityEntry(genesis, regs, evaluationOf(genesis, regs), fact.said, t)
       ms += performance.now() - start
       assert(res.ok, `delegation import at ${size} rejected: ${JSON.stringify(res)}`)
       if (res.ok) regs = res.registers
@@ -439,7 +438,7 @@ async function measureKeyDelivery(members: number): Promise<{ readonly deliver: 
   // (log-application.ts #recipients): delivery never waits for finality. The log uses the
   // service's debounced notary with its default window, as a hosted page does
   const genesis = await createLog(service, {
-    creator: owner, finality: notaryPolicy(service.info().anchorKeyHex),
+    creator: owner, finality: notaryPolicy(service.info().voterKeyHex),
     domains: [{ domain: 'notes', privacy: { content: { group } }, isDefaultDomain: true, topics: ['notes'] }], initialGroups: [groupEpoch(group, key)],
   })
   const open = () => LogApplicationSession.open({ genesis, identity: owner, host, store: new MemoryBytesStore(), syncIntervalMs: 0 })
@@ -469,7 +468,7 @@ async function measureKeyDelivery(members: number): Promise<{ readonly deliver: 
   await again.sync()
   const fresh = take()
   // The removal's rotation seals to every remaining member
-  await again.removeMember(device(0))
+  await again.removeDevice(device(0))
   const rotate = take()
   await again.close()
   return { deliver, fresh, rotate, deliverMs }
@@ -497,32 +496,6 @@ async function checkKeyDeliveryRequests(): Promise<Record<string, number>> {
     rotateUploads1000: n(at1000.rotate, 'storeLockboxes'),
     deliverMs1000: Math.round(at1000.deliverMs),
   }
-}
-
-/**
- * The service's ingress rate and notify check for one write (`evaluateNotificationRules`) on a log
- * of `members` active members with 3 ingress events each: it must look at the writer's events, not
- * every member's (the whole-log evaluation took 700 ms a write at 1,000 members).
- */
-function measureNotificationCheck(members: number): number {
-  const principals = Array.from({ length: members }, (_, i) => bytesToHex(sha256Sync(utf8(`bench:notify:${i}`))).repeat(61))
-  const events = principals.flatMap((principal, i) => [0, 1, 2].map(k => ({ principal, eventId: `e${i}:${k}`, time: 500 + k })))
-  const inputs = { group: 'g', nowMs: 900, rateLimit: 100, windowMs: 60_000, badNoticeThreshold: 3, isActive: () => true, events, badNotices: [], badNoticeConfirms: [] }
-  const start = performance.now()
-  for (let i = 0; i < 20; i++) {
-    const r = evaluateNotificationRules(inputs, principals[i]!)
-    assert(r.contains('can', [vString(principals[i]!), vString('notify'), vString('g')]), 'an active member under its rate notifies')
-  }
-  return (performance.now() - start) / 20
-}
-
-function checkNotificationCheckScaling(): Record<string, number> {
-  const at100 = measureNotificationCheck(100)
-  const at1000 = measureNotificationCheck(1_000)
-  assert(at1000 <= 25, `a write's rate and notify check at 1,000 members took ${at1000.toFixed(2)} ms (> 25 ms)`)
-  assert(at1000 <= Math.max(at100, 1) * 4, `a write's rate and notify check grew with members: ${at100.toFixed(2)} ms at 100, ${at1000.toFixed(2)} ms at 1,000`)
-  const round = (x: number): number => Math.round(x * 100) / 100
-  return { checkMs100: round(at100), checkMs1000: round(at1000) }
 }
 
 async function checkDelegationImportScaling(): Promise<Record<string, number>> {
@@ -589,11 +562,11 @@ function checkNegentropyO1PrefixFingerprints(): Record<string, number> {
 async function checkLogSessionBatchedCatchup(): Promise<Record<string, number>> {
   let clock = 1_700_000_000_000
   const now = () => clock
-  const host = new LogService({ now, autoAnchor: false })
+  const host = new LogService({ now, autoVote: false })
   const identity = createLogIdentity()
   const genesis = await createLog(host, {
     creator: identity,
-    finality: notaryPolicy(host.info().anchorKeyHex, { slackMs: 1_000, intervalMs: 0 }),
+    finality: notaryPolicy(host.info().voterKeyHex, { slackMs: 1_000, intervalMs: 0 }),
     domains: [{ domain: 'app', isDefaultDomain: true, topics: ['kv'] }],
   })
   const options = { host, genesis, now, syncIntervalMs: 0 }
@@ -605,9 +578,9 @@ async function checkLogSessionBatchedCatchup(): Promise<Record<string, number>> 
       await writer.write('kv', 'set', { k: 'value', v: i + 1 })
     }
     await writer.sync()
-    await host.anchor()
+    await host.vote()
     clock += 1_001
-    await host.anchor()
+    await host.vote()
     await writer.sync()
     await writer.sync()
   }
@@ -754,7 +727,6 @@ const report = {
   authorityAdmissionScaling: checkAuthorityAdmissionScaling(),
   delegationImportScaling: await checkDelegationImportScaling(),
   keyDeliveryRequests: await checkKeyDeliveryRequests(),
-  notificationCheckScaling: checkNotificationCheckScaling(),
   negentropyO1PrefixFingerprints: checkNegentropyO1PrefixFingerprints(),
   logSessionBatchedCatchup: await checkLogSessionBatchedCatchup(),
   sqliteCasCleanForkScaling: await checkSqliteCasCleanForkScaling(),

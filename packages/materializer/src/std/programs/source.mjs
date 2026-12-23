@@ -1,5 +1,6 @@
 import { canonicalJson, sha256, verifyMLDSA65 } from 'chronolog:crypto';
 import { branchAdmissionOf, branchWriteAllowed } from '../../../../protocol/src/branch-policy.ts';
+import { KEY_ID, WHOLE_KEY, idOf } from './shared/key-id.mjs';
 import { withDb } from './shared/sqlite-db.mjs';
 
 /**
@@ -339,6 +340,7 @@ function isAncestor(db, ancestor, descendant) {
 function defaultBranch(db, ctx) { return setting(db, 'defaultBranch') || configuredDefaultBranch(ctx); }
 
 function resolve(db, ctx, name, peel) {
+  /** @type {string | null} */
   let sha = null;
   if (name === undefined || name === null || name === '' || name === 'HEAD') sha = refSha(db, 'refs/heads/' + defaultBranch(db, ctx));
   else if (typeof name === 'string' && name.length <= 256) {
@@ -483,11 +485,11 @@ function cleanMirrorUrl(url) {
 }
 
 const MAIN = 'refs/heads/main';
-const KEY = /^[0-9a-f]{3904}$/;
 const protection = db => JSON.parse(setting(db, 'mainApproval') || 'null');
 
-function distinctKeys(...keys) {
-  return keys.every(k => typeof k === 'string' && KEY.test(k)) && new Set(keys).size === keys.length;
+// The server and the offline key sign a message each, so the policy has them whole; the owner is named by an id.
+function distinctKeys(owner, ...keys) {
+  return KEY_ID.test(owner) && keys.every(k => typeof k === 'string' && WHOLE_KEY.test(k)) && new Set([owner, ...keys.map(idOf)]).size === keys.length + 1;
 }
 
 // The replacement owner signs the transaction as a current administrator.
@@ -495,9 +497,9 @@ function distinctKeys(...keys) {
 function recoveryReview(ctx, policy, topic, owner, server, recovery) {
   if (!policy || !ctx.logId || topic !== policy.topic || !distinctKeys(owner, server, recovery) ||
       !distinctKeys(policy.owner, policy.server, policy.recovery, recovery) ||
-      [policy.recovery, policy.server].includes(owner) || [policy.recovery, policy.owner].includes(server)) return null;
+      [idOf(policy.recovery), idOf(policy.server)].includes(owner) || [idOf(policy.recovery), policy.owner].includes(idOf(server))) return null;
   const body = { log: ctx.logId, topic, mode: policy.mode, revision: policy.revision,
-    previous: sha256(policy.recovery), owner: sha256(owner), server: sha256(server), recovery: sha256(recovery) };
+    previous: idOf(policy.recovery), owner, server: idOf(server), recovery: idOf(recovery) };
   return { body, message: 'chronolog/source/recover/v1:' + sha256(canonicalJson(body)) };
 }
 
@@ -505,7 +507,7 @@ function recoveryReview(ctx, policy, topic, owner, server, recovery) {
 // back), the content commitment and the repository identity to the confirmation.
 function mergeReview(db, ctx, policy, topic, from, author) {
   if (!policy || !ctx.logId || topic !== policy.topic || !validRefName(from) || !from.startsWith('refs/heads/') || from === MAIN ||
-      typeof author !== 'string' || !KEY.test(author) || (policy.mode === 'dual' && author !== policy.owner)) return null;
+      typeof author !== 'string' || !KEY_ID.test(author) || (policy.mode === 'dual' && author !== policy.owner)) return null;
   const tip = name => one(db, 'SELECT sha, op_id FROM refs WHERE name = ?', [name]);
   const source = tip(from);
   const target = tip(MAIN);
@@ -513,7 +515,7 @@ function mergeReview(db, ctx, policy, topic, from, author) {
   const tree = one(db, 'SELECT tree_hash, tree_ref FROM commits WHERE sha = ?', [source[0]]);
   if (!tree) return null;
   const body = { log: ctx.logId, topic, from, source, target, to: MAIN, treeHash: tree[0],
-    content: sha256(tree[1]), author: sha256(author), mode: policy.mode, revision: policy.revision, server: sha256(policy.server) };
+    content: sha256(tree[1]), author, mode: policy.mode, revision: policy.revision, server: idOf(policy.server) };
   return { from, head: source[0], base: target?.[0] ?? null, treeHash: tree[0], mode: policy.mode,
     server: policy.server, body, message: 'chronolog/source/merge/v1:' + sha256(canonicalJson(body)) };
 }

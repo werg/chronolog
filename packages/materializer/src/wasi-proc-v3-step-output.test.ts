@@ -1,6 +1,5 @@
-// A resident process goes on past the output limit. Its output holds all it ever printed, so up to
-// 0.3.5 any process stopped its domain once that was too much (a notebook cell with a plot at once,
-// a server after a while): now the text in the output is the last part, the step's bytes are a blob.
+// A resident process goes on past the output limit (a notebook cell with a plot at once, a server
+// after a while): the text in its output is then the last part, and the step's bytes are a blob.
 import { expect, it } from 'vitest'
 import { sha256Sync, bytesToHex, utf8, decodeUtf8, base64ToBytes } from '@chronolog/canonical'
 import { canonicalJson, type JsonValue } from '@chronolog/protocol'
@@ -133,13 +132,27 @@ it('a character two steps write is whole in the later one, wherever the cut fall
     const step = await cat(d)
     await step()
     const first = await step(bytes.slice(0, cut)), second = await step(bytes.slice(cut))
-    // `stdout` shows one U+FFFD for what is missing; a step that begins with a byte order mark tells its text without it
+    // `stdout` shows one U+FFFD for what is missing
     const whole = decodeUtf8(bytes)
     const complete = [...whole].filter((_c, i, all) => utf8(all.slice(0, i + 1).join('')).length <= cut).join('')
     const split = utf8(complete).length < cut
     expect([cut, first.stdout, first.stdoutDelta]).toEqual([cut, complete + (split ? '\ufffd' : ''), complete])
-    expect([cut, second.stdout, second.stdoutDelta]).toEqual([cut, whole, whole.slice(complete.length).replace(split ? '' : /^\ufeff/u, '')])
+    expect([cut, second.stdout, second.stdoutDelta]).toEqual([cut, whole, whole.slice(complete.length)])
   }
+})
+
+it('a byte order mark is a character like any other: at the start, before bytes that are no text, and where a long output is cut', async () => {
+  const d = await device()
+  const step = await cat(d)
+  await step()
+  expect(await step('\ufeffa')).toMatchObject({ stdout: '\ufeffa', stdoutDelta: '\ufeffa' })
+  const mixed = await cat(d)
+  await mixed()
+  expect(await mixed(new Uint8Array([0xef, 0xbb, 0xbf, 0x61, 0xff]))).toMatchObject({ stdout: '\ufeffa\ufffd', stdoutDelta: '\ufeffa\ufffd' })
+  const long = await cat(d)
+  await long()
+  const { stdout } = await long('\ufeff'.repeat(50_000))
+  expect(stdout).toMatch(/^\ufeff{1000,}$/u)
 })
 
 it('a step whose output just fits is recorded whole, and one character more is cut', async () => {

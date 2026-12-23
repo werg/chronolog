@@ -257,7 +257,7 @@ describe('fuel slices of a program compiled to stop where it waits', () => {
   it('leaves a sliced step out of process proofs, which prove a whole run', () => {
     // A proof that agreed on a different boundary would prove another run: steps are refused.
     const descriptor = { maxFuel: 50_000_000, maxMemoryBytes: limits.maxMemoryBytes }
-    expect(() => normalizeWasiProcessInvocation(descriptor, { quantum: { entry: '_start', quantumFuel: QUANTUM } })).toThrow('WASI_PROCESS_QUANTUM_UNSUPPORTED')
-    expect(normalizeWasiProcessInvocation(descriptor, { args: ['a'] })).toBeTruthy()
+    expect(() => normalizeWasiProcessInvocation(descriptor, { quantum: { entry: '_start', quantumFuel: QUANTUM } }, new Uint8Array(0))).toThrow('WASI_PROCESS_QUANTUM_UNSUPPORTED')
+    expect(normalizeWasiProcessInvocation(descriptor, { args: ['a'] }, new Uint8Array(0))).toBeTruthy()
   })
 })

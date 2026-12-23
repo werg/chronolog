@@ -17,14 +17,10 @@ if (flags.length > 1 || flags.some(flag => !['--require-tools', '--allow-missing
 
 // Check both directions. Discovery alone would silently accept a deleted proof file.
 const obligations = {
-  'key_chain_and_groups.spthy': 5,
   'group_lockbox.spthy': 4,
-  'treekem_epochs.spthy': 2,
   'branch_scope_isolation.spthy': 2,
   'anonymous_envelopes.pv': 1,
-  'key_exposure.pv': 1,
   'mlkem_secrecy.pv': 1,
-  'group_recipient.pv': 2,
   'opaque_partition_settlement.pv': 3,
   'link_key.pv': 3,
 }

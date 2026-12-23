@@ -1,15 +1,20 @@
-import { perfCounters, resetPerfCounters } from '@chronolog/canonical'
+import { give } from './entries.fixture.js'
+import { decodeAnyEntry } from '@chronolog/kernel'
+import { bytesToHex, perfCounters, resetPerfCounters } from '@chronolog/canonical'
 import { clearMLDSA65Memo } from '@chronolog/protocol/primitives'
-import { QuickJsSandbox, seedStandardModules } from '@chronolog/materializer'
-import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
+import { decodeStateNode, QuickJsSandbox, seedStandardModules } from '@chronolog/materializer'
+import { ContentAddressedStore, decodeCasNode, hashCasNode, MemoryBytesStore } from '@chronolog/records'
 import { describe, expect, it, vi } from 'vitest'
+import { lyingAbout, offerSaid, saidBy } from './checkpoint-state-fixture.js'
+import { stateRootOf } from './domain-tree.js'
 import * as checkpointInstaller from './log-session-checkpoints.js'
 import { LogApplicationSession } from './log-application.js'
-import { notaryPolicy, type AnchorStatement } from './log-anchors.js'
+import type { StoredLogEntry } from './log-session-types.js'
+import { rootNamed } from './signed-root.js'
+import { notaryPolicy } from './log-anchors.js'
 import { AUTHORITY_DOMAIN, deviceSubjectOf } from './datalog-authority.js'
-import { signCheckpointClaim } from './log-signatures.js'
 import {
-  LogService, LogSession, admitPrincipal, buildLogGenesis, createLog, createLogIdentity, encodeCheckpointBundle, groupEpoch, generateEpochKey, publishCheckpointClaim, publishExportedView,
+  LogService, LogSession, admitPrincipal, buildLogGenesis, createLog, createLogIdentity, encodeCheckpointBundle, groupEpoch, generateEpochKey, publishExportedView,
   type DomainLogGenesis, type LogPrincipalIdentity,
 } from './log-session.js'
 
@@ -26,13 +31,13 @@ function anchoringService(time = Date.now) {
   const identity = createLogIdentity()
   const clock = { offsetMs: 0 }
   const now = () => time() + clock.offsetMs
-  const host = new LogService({ identity, store: new MemoryBytesStore(), now, autoAnchor: false })
+  const host = new LogService({ identity, store: new MemoryBytesStore(), now, autoVote: false })
   const settlement = notaryPolicy(identity.publicKeyHex, { slackMs: SLACK, intervalMs: 0 })
   const settle = async (...apps: readonly LogApplicationSession[]) => {
     for (const app of apps) await app.caughtUp()
-    await host.anchor()
+    await host.vote()
     clock.offsetMs += SLACK + 1
-    await host.anchor()
+    await host.vote()
     for (const app of apps) { await app.caughtUp(); await app.caughtUp() }
   }
   return { host, now, settlement, settle, clock }
@@ -50,7 +55,7 @@ async function publicPage(options: { readonly sql?: boolean; readonly extraDomai
       ...(options.extraDomains ?? []).map(domain => ({ domain, isDefaultDomain: false, topics: [domain] })),
     ],
   })
-  await admitPrincipal(host, genesis.logId, { admitter: owner, principalHex: writer.publicKeyHex, role: 'writer' })
+  await admitPrincipal(host, genesis.logId, { admitter: owner, principalHex: writer.id, role: 'writer' })
   const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
   const setup = new LogSession({ logId: genesis.logId, identity: owner, host, domains: genesis.domains, modules: { cas, sandbox: new QuickJsSandbox() }, now })
   await setup.bootFromHost()
@@ -69,7 +74,10 @@ async function publicPage(options: { readonly sql?: boolean; readonly extraDomai
 const verifies = () => perfCounters()['mldsa65.verify'] ?? 0
 const reduces = () => perfCounters()['vm.reduce'] ?? 0
 
-describe('checkpoints: a reader starts from the newest trusted checkpoint, not from the genesis', () => {
+/** The content that a state's parts lead to, where all of them come along. */
+const contentOf = (bundle: { readonly first: readonly Uint8Array[] }): readonly string[] => bundle.first.flatMap(encoded => decodeStateNode(decodeCasNode(encoded))!.content).sort()
+
+describe('checkpoints: a reader starts from the newest signed checkpoint, not from the genesis', () => {
   it('reads a cold index ahead in parallel requests, into a scratchpad\'s own overlay, and retries only the required node on failed read-ahead', async context => {
     const { host, owner, writer, genesis, now } = await publicPage()
     const open = async (identity: typeof owner) => {
@@ -152,11 +160,11 @@ describe('checkpoints: a reader starts from the newest trusted checkpoint, not f
     await app.caughtUp()
     { const op = await app.write('counter', 'inc', {}); await settle(app); await op.finalized() }
     const bundle = (await app.session.exportCheckpoint('app'))!
-    // Only the working set rides along (the bound modules): none of the state's content
-    expect(bundle.header.nodes).toContain(module.slice('cas:sha256-'.length))
-    expect(bundle.header.nodes.filter(hash => [index, ...pages, ...blobs].includes(hash))).toEqual([])
-    expect(bundle.nodes.map(node => node.hash)).toEqual(bundle.header.nodes)
-    expect([...bundle.externalPublicRoots].sort()).toEqual([...blobs, index].sort())
+    // Only the programs come along: none of the state's content
+    const along = bundle.programs.map(hashCasNode)
+    expect(along).toContain(module.slice('cas:sha256-'.length))
+    expect(along.filter(hash => [index, ...pages, ...blobs].includes(hash))).toEqual([])
+    expect(contentOf(bundle)).toEqual([...blobs, index].sort())
     await app.publishCheckpoint('app')
     const cold = await open(writer)
     expect(cold.session.checkpointBaseOf('app')).toBeDefined()
@@ -192,6 +200,8 @@ describe('checkpoints: a reader starts from the newest trusted checkpoint, not f
       const reader = await open(writer)
       expect(reader.session.checkpointBaseOf('app')).toBeDefined()
       registration.mockRestore()
+      // Its bindings were never brought to the log's, as after a restore
+      reader.session.getEngine('app').broughtTo = undefined
       await reader.simulate({updates:[{topic:'counter',command:'inc',input:{}}]})
       const op = await reader.write('counter', 'inc', {})
       await settle(reader)
@@ -200,7 +210,7 @@ describe('checkpoints: a reader starts from the newest trusted checkpoint, not f
     } finally { registration.mockRestore() }
   })
 
-  it('carries the working set (module, imports, config) in a public checkpoint: a reader binds from the checked bundle, and a corrupt node means replay', async context => {
+  it('the programs (module, imports, config) come along with a checkpoint: a reader asks for none of them, and for one that came wrong', async context => {
     const { host, owner, writer, genesis, now, settle } = await publicPage()
     const open = async (identity: typeof owner, store = new MemoryBytesStore()) => {
       const app = await LogApplicationSession.open({ genesis, identity, host, store, syncIntervalMs: 0, now, checkpoints: { publishEvery: 0 } })
@@ -223,8 +233,7 @@ describe('checkpoints: a reader starts from the newest trusted checkpoint, not f
     await publisher.caughtUp()
     { const op = await publisher.write('tasks', 'read-answer', {}); await settle(publisher); await op.finalized() }
     const bundle = (await publisher.session.exportCheckpoint('app'))!
-    // In the signed header's node list: covered by the claimed state root
-    expect(bundle.header.nodes).toEqual(expect.arrayContaining(workingSet))
+    expect(bundle.programs.map(hashCasNode)).toEqual(expect.arrayContaining(workingSet))
     await publisher.publishCheckpoint('app')
 
     const content = vi.spyOn(host, 'getContent')
@@ -236,15 +245,15 @@ describe('checkpoints: a reader starts from the newest trusted checkpoint, not f
       await cold.close()
       const reopened = await open(writer, store)
       expect(await reopened.query('tasks', null)).toBe(42)
-      // Nothing of the working set was asked of the service: the bundle carried it, checked by hash
+      // Nothing of the programs was asked of the service: they came along, checked by hash
       const asked = content.mock.calls.flatMap(([, hashes]) => hashes)
       expect(asked.filter(hash => workingSet.includes(hash))).toEqual([])
     } finally { content.mockRestore() }
 
-    // The same claim over a bundle with one working-set node altered: refused, and the reader replays
+    // The same root over a bundle with one of them altered: the reader starts from it all the same, and asks for that one
     const { encodeCheckpointBundle } = await import('./log-session.js')
     const corrupt = await publisher.content.put(encodeCheckpointBundle({
-      ...bundle, nodes: bundle.nodes.map(node => node.hash === module ? { ...node, encoded: new Uint8Array([0]) } : node),
+      ...bundle, programs: bundle.programs.map(encoded => (hashCasNode(encoded) === module ? new Uint8Array([0]) : encoded)),
     }), { visibility: 'public' })
     const corruptRoot = (corrupt as { hash: string }).hash
     await publisher.session.publishContent([corruptRoot])
@@ -255,10 +264,9 @@ describe('checkpoints: a reader starts from the newest trusted checkpoint, not f
       return cp ? { ...response, bestCheckpoints: { ...response.bestCheckpoints, app: { ...cp, bundle: { roots: [corruptRoot], refs: [corrupt] } } } } : response
     })
     try {
-      const replayed = await open(writer)
-      expect(replayed.checkpointNotes.get('app')).toBe('CAS_NODE_HASH_MISMATCH:' + module)
-      expect(replayed.session.checkpointBaseOf('app')).toBeUndefined()
-      expect(await replayed.query('tasks', null)).toBe(42)
+      const other = await open(writer)
+      expect(other.session.checkpointBaseOf('app')).toBeDefined()
+      expect(await other.query('tasks', null)).toBe(42)
     } finally { spy.mockRestore() }
   })
 
@@ -278,13 +286,12 @@ describe('checkpoints: a reader starts from the newest trusted checkpoint, not f
     await app.caughtUp()
     expect(await app.query('tasks', null)).toMatchObject({ last: 'cas:sha256-' + root })
     const bundle = await app.session.exportCheckpoint('app')
-    expect(bundle!.header.nodes).not.toContain(root)
+    expect(contentOf(bundle!)).toContain(root)
     expect((await host.getContent(genesis.logId, [root])).absent).toHaveLength(1)
-    const original = app.session.publishContent.bind(app.session)
-    const publish = vi.spyOn(app.session, 'publishContent')
-    publish.mockImplementationOnce(async roots => {
-      if (roots.includes(root)) throw Error('upload interrupted')
-      return original(roots)
+    const put = host.putContent.bind(host)
+    vi.spyOn(host, 'putContent').mockImplementationOnce(async request => {
+      if (request.body.nodes.some(node => node.hash === root)) throw Error('upload interrupted')
+      return put(request)
     })
     await expect(app.publishCheckpoint('app')).rejects.toThrow('upload interrupted')
     expect(await host.getLatestCheckpoint(genesis.logId, 'app')).toBeNull()
@@ -292,7 +299,7 @@ describe('checkpoints: a reader starts from the newest trusted checkpoint, not f
     expect((await host.getContent(genesis.logId, [root])).absent).toEqual([])
   })
 
-  it('installs a signed checkpoint claim and refuses an altered one', async context => {
+  it('starts from a signed root and refuses an altered one', async context => {
     const { host, owner, genesis, now, settle } = await publicPage()
     const open = async (identity = createLogIdentity()) => {
       const app = await LogApplicationSession.open({ genesis, identity, host, store: new MemoryBytesStore(), syncIntervalMs: 0, now })
@@ -310,9 +317,9 @@ describe('checkpoints: a reader starts from the newest trusted checkpoint, not f
     expect(reader.session.checkpointBaseOf('app')?.throughMs).toBe(cp.throughMs)
     // A fact under the checkpoint is not held here: no badge (the checkpoint's attestation is the topic's)
     expect(reader.attestation({ factId: written.id })).toBeNull()
-    vi.spyOn(host,'boot').mockResolvedValueOnce({...boot,bestCheckpoints:{app:{...cp,claim:{...cp.claim,throughMs:cp.throughMs+1}}}})
+    vi.spyOn(host,'boot').mockResolvedValueOnce({...boot,bestCheckpoints:{app:{...cp,votes:cp.votes.map(v=>({...v,head:{...v.head,at:v.head.at!+1}}))}}})
     const refused = await open()
-    expect(refused.checkpointNotes.get('app')).toBe('CHECKPOINT_CLAIM_INVALID')
+    expect(refused.checkpointNotes.get('app')).toMatch(/^PATH_ENTRY/u)
     expect(refused.session.checkpointBaseOf('app')).toBeUndefined()
     expect(await refused.query('counter',null)).toMatchObject({n:1})
     // Replayed instead: folded here, with no derivation step
@@ -326,10 +333,10 @@ describe('checkpoints: a reader starts from the newest trusted checkpoint, not f
     await writer.caughtUp()
     for (const topic of ['counter', 'a', 'b']) await writer.write(topic, 'inc', {})
     await writer.caughtUp()
-    // 'a' has an exported view; 'b' has no delta.
+    // The answer lost the entries of 'a', which has an exported view, and of 'b'
     await publishExportedView(host, genesis.logId, owner, { domain: 'a', viewName: 'items', entries: [] }, { nowMs: now })
     const boot = await host.boot({ logId: genesis.logId })
-    vi.spyOn(host, 'boot').mockResolvedValueOnce({ ...boot, deltaEntries: { ...boot.deltaEntries, b: [] }, cursors: { ...boot.cursors, b: '' } })
+    vi.spyOn(host, 'boot').mockResolvedValueOnce({ ...boot, deltaEntries: { ...boot.deltaEntries, a: [], b: [] }, cursors: { ...boot.cursors, a: '', b: '' } })
     const pull = host.pullAfter.bind(host)
     const active = new Set<string>()
     let peak = 0
@@ -341,7 +348,7 @@ describe('checkpoints: a reader starts from the newest trusted checkpoint, not f
     const reader = await LogApplicationSession.open({ genesis, identity: createLogIdentity(), host, store: new MemoryBytesStore(), syncIntervalMs: 0, now })
     context.onTestFinished(() => reader.close())
     await reader.caughtUp()
-    expect(pulls.mock.calls.map(args => args[1])).toContain('b')
+    expect(new Set(pulls.mock.calls.map(args => args[1]))).toEqual(new Set(['a', 'b']))
     expect(peak).toBeGreaterThanOrEqual(2)
     for (const topic of ['counter', 'a', 'b']) expect(await reader.query(topic, null)).toMatchObject({ n: 1 })
     await writer.write('counter', 'inc', {})
@@ -350,7 +357,7 @@ describe('checkpoints: a reader starts from the newest trusted checkpoint, not f
     expect(await reader.query('counter', null)).toMatchObject({ n: 2 })
   })
 
-  it('installs a checkpoint\'s parts in claim order despite a slow first part', async context => {
+  it('installs a checkpoint\'s parts in their order despite a slow first part', async context => {
     const { host, owner, genesis, now, settle } = await publicPage()
     const app = await LogApplicationSession.open({ genesis, identity: owner, host, store: new MemoryBytesStore(), syncIntervalMs: 0, now })
     context.onTestFinished(() => app.close())
@@ -363,7 +370,8 @@ describe('checkpoints: a reader starts from the newest trusted checkpoint, not f
     const refs = []
     for (let at = 0; at < bytes.length; at += size) refs.push(await app.content.put(bytes.subarray(at, at + size), { visibility: 'public' }))
     const roots = refs.map(ref => 'hash' in ref ? ref.hash : ref.id)
-    await publishCheckpointClaim(host, genesis.logId, { ...bundle.header, stateRoot: bundle.stateRoot, signer: owner, bundle: { roots, refs } })
+    await app.session.publishState('app', bundle.base.state!.hash)
+    expect(await app.session.publishCheckpoint(bundle, { roots, refs })).not.toBeNull()
     const reader = await LogApplicationSession.open({ genesis, identity: createLogIdentity(), host, store: new MemoryBytesStore(), syncIntervalMs: 0, now })
     context.onTestFinished(() => reader.close())
     const get = reader.content.get.bind(reader.content)
@@ -401,7 +409,7 @@ describe('checkpoints: a reader starts from the newest trusted checkpoint, not f
     let tail = 0
     for (let cursor = '';;) {
       const page = await host.pullAfter(genesis.logId, 'app', cursor)
-      tail += page.entries.filter(e => e.authorTime > latest!.throughMs).length
+      tail += page.entries.filter(e => e.at > latest!.throughMs).length
       if (!page.more) break
       cursor = page.next
     }
@@ -464,10 +472,10 @@ describe('checkpoints: a reader starts from the newest trusted checkpoint, not f
     context.onTestFinished(() => app.close())
     for (let i = 0; i < 45; i++) await app.write('counter', 'inc', { i })
     await settle(app)
-    expect((await host.getLatestCheckpoint(genesis.logId, 'app'))?.bundle).toBeDefined()
+    const bundle = (await host.getLatestCheckpoint(genesis.logId, 'app'))!.bundle!.refs[0]
     const device = await LogApplicationSession.open({ genesis, identity: writer, host, store: new MemoryBytesStore(), syncIntervalMs: 0, now })
     context.onTestFinished(() => device.close())
-    // The checkpoint's bundle comes through the device's content store: every read of it waits
+    // The domain's bundle comes through the device's content store: every read of it waits
     let release!: () => void
     const held = new Promise<void>(resolve => { release = resolve })
     const get = device.content.get.bind(device.content)
@@ -476,13 +484,15 @@ describe('checkpoints: a reader starts from the newest trusted checkpoint, not f
     context.onTestFinished(release)
     let reading!: () => void
     const started = new Promise<void>(resolve => { reading = resolve })
-    vi.spyOn(device.content, 'get').mockImplementation(async (...args) => { reads++; reading(); await held; return get(...args) })
+    vi.spyOn(device.content, 'get').mockImplementation(async (...args) => {
+      if (JSON.stringify(args[0]) === JSON.stringify(bundle)) { reads++; reading(); await held }
+      return get(...args)
+    })
     resetPerfCounters()
-    // The in-memory host can finish boot in this turn. A sync awaiting the held
-    // bundle cannot make progress even after the read starts and microtasks drain.
+    // The in-memory host answers what else the sync asks at once: one that awaits the held bundle never ends
     const sync = device.sync()
     await Promise.race([started, sync])
-    const first = await Promise.race([sync.then(() => 'synced'), new Promise<string>(resolve => setTimeout(() => resolve('blocked'), 0))])
+    const first = await Promise.race([sync.then(() => 'synced'), new Promise<string>(resolve => setTimeout(() => resolve('blocked'), 5_000))])
     expect(first).toBe('synced')
     // The read began with the boot answer; the domain waits for it, holding nothing yet
     expect(reads).toBeGreaterThan(0)
@@ -493,7 +503,7 @@ describe('checkpoints: a reader starts from the newest trusted checkpoint, not f
     const op = await device.write('counter', 'inc', { mine: true })
     await device.sync()
     const served = await host.pullAfter(genesis.logId, 'app', '', { limit: 1000 })
-    expect(served.entries.some(entry => entry.factId === op.id)).toBe(true)
+    expect(served.entries.some(entry => entry.id === op.id)).toBe(true)
     // Syncing again while the bundle is read asks for no new boot answer and starts no second read
     const readsBefore = reads
     const boots = vi.spyOn(host, 'boot')
@@ -542,7 +552,7 @@ describe('checkpoints: a reader starts from the newest trusted checkpoint, not f
     const states = await Promise.all([there, writer, later, replaying].map(app => app.query('who', {})))
     const expected = [true, true, true, true, true, true, false]
     expect(states).toEqual([expected, expected, expected, expected])
-    expect(new Set([there, writer, later, replaying].map(app => app.session.getEngine('app').computeStateRoot())).size).toBe(1)
+    expect(new Set([there, writer, later, replaying].map(app => stateRootOf(app.session.getEngine('app')))).size).toBe(1)
     for (const app of [there, writer, later, replaying]) await app.close()
     await setup.close()
   }, 120_000)
@@ -575,7 +585,7 @@ describe('checkpoints: a reader starts from the newest trusted checkpoint, not f
     expect(read.evidence).toEqual({
       domain: 'app',
       ordering: { state: 'final', finalThroughMs: trusting.session.finality('app').finalThroughMs, final: 48, provisional: 0, refused: 0 },
-      computation: { kind: 'checkpoint-trusted', throughMs: base.throughMs, stateRoot: (await host.getLatestCheckpoint(genesis.logId, 'app'))!.stateRoot, entryCount: 45 },
+      computation: { kind: 'checkpoint-trusted', throughMs: base.throughMs, stateRoot: rootNamed((await host.getLatestCheckpoint(genesis.logId, 'app'))!.votes)!.stateRoot, entryCount: 45 },
       availability: { kind: 'checkpoint', throughMs: base.throughMs },
     })
     expect(read.evidence.ordering.final).toBe(trusting.session.finality('app').finalCount)
@@ -597,25 +607,26 @@ describe('checkpoints: a reader starts from the newest trusted checkpoint, not f
     await app.close()
   }, 120_000)
 
-  it('a reader starting from a checkpoint reads each signer\'s statements from the head the checkpoint names: none before it is fetched, and it decides as a replica of the whole history, across reopen', async () => {
+  it('a reader starting from a checkpoint takes each voter\'s votes from the one the checkpoint names on: none before it comes, and it decides as a replica of the whole history, across reopen', async () => {
     const { host, owner, genesis, now, settle } = await publicPage()
     const app = await LogApplicationSession.open({ genesis, identity: owner, host, store: new MemoryBytesStore(), syncIntervalMs: 0, now, checkpoints: { publishEvery: 20 } })
-    // Each settle has the service sign two statements: the history's chain grows with the page's age
+    // Each settle has the service sign two votes: the history's chain grows with the page's age
     for (let round = 0; round < 6; round++) {
       for (let i = 0; i < 8; i++) await app.write('counter', 'inc', { round, i })
       await settle(app)
     }
     await settle(app)
     const latest = (await host.getLatestCheckpoint(genesis.logId, 'app'))!
-    // Every statement the readers below are handed, as they are handed it
-    const handed: AnchorStatement[] = []
+    // Every vote the readers below are handed, as they are handed it
+    const handed: StoredLogEntry[] = []
     const watched = new Proxy(host, { get(target, key) {
       const value = Reflect.get(target, key) as unknown
       if (typeof value !== 'function') return value
-      if (key === 'pullAfter') return async (...args: Parameters<LogService['pullAfter']>) => { const r = await target.pullAfter(...args); handed.push(...r.anchors.filter(a => a.domain === 'app')); return r }
-      if (key === 'boot') return async (...args: Parameters<LogService['boot']>) => { const r = await target.boot(...args); handed.push(...(r.anchors.app ?? [])); return r }
+      if (key === 'pullAfter') return async (...args: Parameters<LogService['pullAfter']>) => { const r = await target.pullAfter(...args); if (args[1] === 'app') handed.push(...r.votes); return r }
+      if (key === 'boot') return async (...args: Parameters<LogService['boot']>) => { const r = await target.boot(...args); handed.push(...(r.votes.app ?? [])); return r }
       return (value as (...a: unknown[]) => unknown).bind(target)
     } })
+    const chain = async () => (await host.pullAfter(genesis.logId, 'app', '', { votesAfter: '', limit: 1000 })).votes
     const store = new MemoryBytesStore()
     const id = createLogIdentity()
     resetPerfCounters()
@@ -623,25 +634,20 @@ describe('checkpoints: a reader starts from the newest trusted checkpoint, not f
     await reader.caughtUp()
     const base = reader.session.checkpointBaseOf('app')!
     expect(base.throughMs).toBe(latest.throughMs)
-    const heads = reader.session.checkpointAnchorHeads('app')
-    const [head] = heads
-    expect(heads).toHaveLength(1)
     // The service's chain, signed through the history, and where the checkpoint has it start
-    const chain = (await host.anchorsAfter(genesis.logId, 'app', '', { limit: 1000 })).anchors
-    expect(head!.seq).toBeGreaterThanOrEqual(4)
-    expect(chain.filter(a => a.seq <= head!.seq).every(a => a.atMs <= base.throughMs)).toBe(true)
-    // None of the statements before the head was fetched: those after the cut and the head itself
+    const all = await chain(), before = new Set(latest.before.map(([, copy]) => copy)), needed = (votes: readonly StoredLogEntry[]) => votes.filter(v => v.at > base.throughMs || before.has(v.copy))
+    // The service's, and the owner's, who signs the roots
+    expect(before.size).toBe(2)
+    expect(all.filter(v => v.at <= base.throughMs).length).toBeGreaterThanOrEqual(5)
+    // None of the votes before that one came
     expect(handed.length).toBeGreaterThan(0)
-    expect(handed.every(a => a.seq >= head!.seq)).toBe(true)
-    expect(reader.session.anchorStatements('app').map(a => a.seq).sort((a, b) => a - b)).toEqual(chain.filter(a => a.seq >= head!.seq).map(a => a.seq).sort((a, b) => a - b))
-    // The tail bound: the verifier is fed the head and the statements dated past the cut, no more
-    expect(perfCounters()['finality.verifierCalls'] ?? 0).toBeLessThanOrEqual(chain.filter(a => a.seq >= head!.seq).length + (await host.anchorsAfter(genesis.logId, AUTHORITY_DOMAIN, '', { limit: 1000 })).anchors.length + 4)
-
-    // A replica of the whole history (no checkpoint) links the chain from its first statement and decides alike
+    expect(needed(handed)).toEqual(handed)
+    expect(reader.session.votesOn('app')).toHaveLength(needed(all).length)
+    // A replica of the whole history (no checkpoint) links the chain from its first vote and decides alike
     const whole = await LogApplicationSession.open({ genesis, identity: createLogIdentity(), host, store: new MemoryBytesStore(), syncIntervalMs: 0, now, checkpoints: { trust: 'none' } })
     await whole.caughtUp()
     expect(whole.session.checkpointBaseOf('app')).toBeUndefined()
-    expect(Math.min(...whole.session.anchorStatements('app').map(a => a.seq))).toBe(0)
+    expect(whole.session.votesOn('app')).toHaveLength(all.length)
     const agree = async (decidedPastCut: boolean) => {
       const [r, w] = [reader.session.finality('app'), whole.session.finality('app')]
       expect(r.finalThroughMs).toBe(w.finalThroughMs)
@@ -659,14 +665,14 @@ describe('checkpoints: a reader starts from the newest trusted checkpoint, not f
     await agree(true)
     await reader.close()
 
-    // Reopened from its own store: its chain still starts at the head, and goes on from there
+    // Reopened from its own store: its chain still starts there, and goes on
     handed.length = 0
     const reopened = await LogApplicationSession.open({ genesis, identity: id, host: watched, store, syncIntervalMs: 0, now })
     await reopened.caughtUp()
-    expect(Math.min(...reopened.session.anchorStatements('app').map(a => a.seq))).toBe(head!.seq)
+    expect(reopened.session.votesOn('app')).toHaveLength(needed(await chain()).length)
     for (let i = 0; i < 3; i++) await app.write('counter', 'inc', { reopened: i })
     await settle(app, reopened, whole)
-    expect(handed.every(a => a.seq >= head!.seq)).toBe(true)
+    expect(needed(handed)).toEqual(handed)
     expect(reopened.session.finality('app').finalThroughMs).toBe(whole.session.finality('app').finalThroughMs)
     expect(reopened.session.finality('app').finalCount).toBe(56)
     expect(whole.session.finality('app').finalCount).toBe(56)
@@ -675,9 +681,9 @@ describe('checkpoints: a reader starts from the newest trusted checkpoint, not f
     await app.close()
   }, 300_000)
 
-  it('opening costs the same however long the page was written to: a checkpoint is renewed for the statements of a quiet domain too, cold and warm', async context => {
+  it('opening costs the same however long the page was written to: a checkpoint is renewed for the votes on a quiet domain too, cold and warm', async context => {
     const notary = createLogIdentity(), owner = createLogIdentity(), clock = { t: 1_000_000 }, now = () => clock.t, intervalMs = 5_000, slackMs = 10_000
-    const host = new LogService({ identity: notary, store: new MemoryBytesStore(), now, autoAnchor: false })
+    const host = new LogService({ identity: notary, store: new MemoryBytesStore(), now, autoVote: false })
     const genesis = await createLog(host, { creator: owner, createdAtMs: clock.t, finality: notaryPolicy(notary.publicKeyHex, { slackMs, intervalMs }), domains: [{ domain: 'app', isDefaultDomain: true, topics: ['counter'] }] })
     const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
     const setup = new LogSession({ logId: genesis.logId, identity: owner, host, domains: genesis.domains, modules: { cas, sandbox: new QuickJsSandbox() }, now })
@@ -687,21 +693,23 @@ describe('checkpoints: a reader starts from the newest trusted checkpoint, not f
     const app = await LogApplicationSession.open({ genesis, identity: owner, host, store: new MemoryBytesStore(), syncIntervalMs: 0, now, checkpoints: { publishEvery: 32, minIntervalMs: 60_000 } })
     context.onTestFinished(() => app.close())
     let writes = 0
-    // As a host with an alarm of its own, and an owner's device that hears of each statement
+    // As a host with an alarm of its own, and an owner's device that hears of each vote
     const until = async (end: number) => {
-      for (let at = await host.nextAnchorAt(genesis.logId); at !== null && at <= end; at = await host.nextAnchorAt(genesis.logId)) { clock.t = at; await host.anchor(genesis.logId); await app.caughtUp() }
+      for (let at = await host.nextVoteAt(genesis.logId); at !== null && at <= end; at = await host.nextVoteAt(genesis.logId)) { clock.t = at; await host.vote(genesis.logId); await app.caughtUp() }
       if (end < Number.MAX_SAFE_INTEGER) clock.t = end
     }
     const busy = async (intervals: number) => {
-      for (let i = 0; i < 2 * intervals; i++) { await until(clock.t + intervalMs / 2); await app.write('counter', 'inc', { i }); writes++; await app.caughtUp(); await host.anchor(genesis.logId) }
+      for (let i = 0; i < 2 * intervals; i++) { await until(clock.t + intervalMs / 2); await app.write('counter', 'inc', { i }); writes++; await app.caughtUp(); await host.vote(genesis.logId) }
       await until(Number.MAX_SAFE_INTEGER)
       clock.t += 60_000
       await app.caughtUp()
+      // No two votes of a key have the same date
+      clock.t++
       // The app's domain up to the last write; the authority's is whatever the device renewed by itself
       await app.publishCheckpoint('app')
       expect(app.checkpointedCount('app')).toBe(writes)
     }
-    const checked = () => perfCounters()['mldsa65.verify:chronolog/anchor/v1'] ?? 0
+    const checked = () => perfCounters()['mldsa65.verify:mu'] ?? 0
     const visit = async () => {
       const store = new MemoryBytesStore(), identity = createLogIdentity(), cost: number[] = []
       for (const _ of ['cold', 'warm']) {
@@ -727,9 +735,10 @@ describe('checkpoints: a reader starts from the newest trusted checkpoint, not f
       expect(Math.max(coldEncodes!, warmEncodes!), at).toBeLessThanOrEqual(240)
       expect(Math.max(coldDecodes!, warmDecodes!), at).toBeLessThanOrEqual(48)
     }
-    // The authority domain, where nothing was written, was signed at most once per interval
-    const quiet = (await host.anchorsAfter(genesis.logId, AUTHORITY_DOMAIN, '', { limit: 1000 })).anchors
-    expect(quiet.every((a, i) => i === 0 || a.atMs - quiet[i - 1]!.atMs >= intervalMs)).toBe(true)
+    // The authority domain, where nothing was written, was closed at most once per interval
+    const quiet = (await host.pullAfter(genesis.logId, AUTHORITY_DOMAIN, '', { votesAfter: '', limit: 1000 })).votes.filter(v => bytesToHex(decodeAnyEntry(v.entry!).head.by) === notary.id)
+    expect(quiet.length).toBeGreaterThan(0)
+    expect(quiet.every((v, i) => i === 0 || v.at - quiet[i - 1]!.at >= intervalMs)).toBe(true)
   }, 300_000)
 
   it('a new reader decides as one that replays while the authority\'s checkpoint is renewed after a permission change', async context => {
@@ -746,9 +755,9 @@ describe('checkpoints: a reader starts from the newest trusted checkpoint, not f
     // The member's writes and then its removal, all past the domain's checkpoint
     for (let i = 0; i < 3; i++) await member.write('counter', 'inc', { member: i })
     await settle(app, member)
-    await app.removeMember(writer.publicKeyHex)
+    await app.removeDevice(writer.publicKeyHex)
     await settle(app)
-    // Others write on: the quiet authority's statements pile up until its checkpoint is owed
+    // Others write on: the quiet authority's votes pile up until its checkpoint is owed
     let renewed = false
     for (let round = 0; round < 40 && !renewed; round++) {
       await app.write('counter', 'inc', { round })
@@ -835,31 +844,33 @@ describe('checkpoints: a reader starts from the newest trusted checkpoint, not f
     expect(await reader.query('counter',null)).toEqual(await writer.query('counter',null))
   })
 
-  it('only owners and admins claim checkpoints, a tampered bundle is refused, and a refused checkpoint means replay', async () => {
+  it('only who signs roots offers checkpoints, a tampered bundle is refused, and a refused checkpoint means replay', async () => {
     const { host, owner, writer, genesis, now, settle } = await publicPage()
     const app = await LogApplicationSession.open({ genesis, identity: owner, host, store: new MemoryBytesStore(), syncIntervalMs: 0, now, checkpoints: { publishEvery: 0 } })
     for (let i = 0; i < 12; i++) await app.write('counter', 'inc', { i })
     await settle(app)
     const bundle = (await app.session.exportCheckpoint('app'))!
-    await expect(publishCheckpointClaim(host, genesis.logId, { ...bundle.header, stateRoot: 'ab'.repeat(32), signer: writer })).rejects.toThrow(/CHECKPOINT_CLAIM_UNAUTHORIZED/u)
+    await expect(offerSaid(host, bundle.base, await saidBy(writer, bundle.base), writer, now())).rejects.toThrow('CHECKPOINT_UNAUTHORIZED')
+    // Nor does it get in with the owner's request around it
+    await app.session.publishState('app', bundle.base.state!.hash)
+    await expect(offerSaid(host, bundle.base, await saidBy(writer, bundle.base), owner, now())).rejects.toThrow('PATH_VOTE')
 
-    // A claim over a state the bundle does not have: readers refuse it and replay instead
-    const lying = { ...bundle.header, state: { ...bundle.header.state, topics: bundle.header.state.topics.map(([t, b, v]) => [t, b, t === 'counter' ? { n: 1000 } : v] as const) } }
-    const { checkpointStateRoot, encodeCheckpointBundle } = await import('./log-session.js')
-    const bytes = encodeCheckpointBundle({ header: lying, stateRoot: checkpointStateRoot(lying), nodes: bundle.nodes })
+    // A root of a state the bundle does not have: readers refuse it and replay instead
+    const { encodeCheckpointBundle } = await import('./log-session.js')
+    const bytes = encodeCheckpointBundle(await lyingAbout(bundle, 'counter', { n: 1000 }))
     const ref = await app.content.put(bytes, { visibility: 'public' })
     const root = (ref as { hash: string }).hash
     await app.session.publishContent([root])
     // Signed over the honest root, pointing at the lying bundle
-    await publishCheckpointClaim(host, genesis.logId, { ...bundle.header, stateRoot: bundle.stateRoot, signer: owner, bundle: { roots: [root], refs: [ref] } })
+    expect(await app.session.publishCheckpoint(bundle, { roots: [root], refs: [ref] })).not.toBeNull()
     const reader = await LogApplicationSession.open({ genesis, identity: createLogIdentity(), host, store: new MemoryBytesStore(), syncIntervalMs: 0, now })
     await reader.caughtUp()
-    expect(reader.checkpointNotes.get('app')).toBe('CHECKPOINT_CLAIM_INVALID')
+    expect(reader.checkpointNotes.get('app')).toBe('CHECKPOINT_STATE_INVALID')
     expect(reader.session.checkpointBaseOf('app')).toBeUndefined()
     expect((await reader.query<{ n: number }>('counter', null)).n).toBe(12)
     await reader.close()
 
-    // A reader that trusts no claims replays
+    // A reader that starts from no signed root replays
     const paranoid = await LogApplicationSession.open({ genesis, identity: createLogIdentity(), host, store: new MemoryBytesStore(), syncIntervalMs: 0, now, checkpoints: { trust: 'none' } })
     await paranoid.caughtUp()
     expect(paranoid.session.checkpointBaseOf('app')).toBeUndefined()
@@ -892,8 +903,8 @@ describe('checkpoints: a reader starts from the newest trusted checkpoint, not f
     const calls: string[] = []
     vi.spyOn(host, 'pullAfter').mockImplementation(async (id, domain, cursor, options) => {
       if (domain !== 'app') return original(id, domain, cursor, options)
-      calls.push(options?.anchorsAfter ?? '')
-      if (calls.length === 1) return { entries: [], anchors: [], next: cursor, nextAnchors: 'progress', more: true }
+      calls.push(options?.votesAfter ?? '')
+      if (calls.length === 1) return { entries: [], next: cursor, votes: [], nextVotes: 'progress', keys: [], more: true }
       return original(id, domain, cursor)
     })
     const history = reader.fetchFamilyFacts({}, 1000)
@@ -942,11 +953,11 @@ describe('checkpoints: a reader starts from the newest trusted checkpoint, not f
     const app = await LogApplicationSession.open({ genesis, identity: owner, host, store: new MemoryBytesStore(), syncIntervalMs: 0, now, checkpoints: { publishEvery: 10 } })
     app.session.setGroupKey(groupId, 1, key)
     await app.caughtUp()
-    await app.admitMember({ principalHex: member.publicKeyHex, role: 'reader' })
+    await app.admitMember({ principalHex: member.id, role: 'reader' })
     for (let i = 0; i < 25; i++) await app.write('counter', 'inc', { i })
     await settle(app)
     expect([...app.checkpointNotes]).toEqual([])
-    const latest = await host.getLatestCheckpoint(genesis.logId, 'app')
+    const latest = await host.getLatestCheckpoint(genesis.logId, 'app', app.session.reader('app'))
     expect(latest?.bundle).toBeDefined()
 
     // A signed-out reader of a private page has no key: it cannot open the bundle (nor the facts)
@@ -964,14 +975,14 @@ describe('checkpoints: a reader starts from the newest trusted checkpoint, not f
     const m2 = await LogApplicationSession.open({ genesis, identity: member, host, store: new MemoryBytesStore(), syncIntervalMs: 0, now })
     await m2.caughtUp()
     expect([...m2.checkpointNotes]).toEqual([])
-    expect(m2.session.lastBootResponse?.bestCheckpoints.app?.claim.domain).toBe('app')
+    expect(m2.session.lastBootResponse?.bestCheckpoints.app?.domain).toBe('app')
     expect(m2.session.checkpointBaseOf('app')).toBeDefined()
     expect((await m2.query<{ n: number }>('counter', null)).n).toBe(25)
     expect(reduces()).toBeLessThan(10)
     for (const s of [m, m2, app]) await s.close()
   }, 120_000)
 
-  it('a private domain: the publisher fetches the public content its state names and it never read; content the host lost is refused by name', async context => {
+  it('a private domain: open content that its state names is not sealed again; content the host lost is refused by name', async context => {
     const { host, now, settlement, settle } = anchoringService()
     const owner = createLogIdentity()
     const groupId = 'a1'.repeat(32), key = generateEpochKey()
@@ -1006,24 +1017,80 @@ describe('checkpoints: a reader starts from the newest trusted checkpoint, not f
     await settle(other)
     for (const hash of [tool, leaf, second]) expect(await other.cas.get(hash, 'public')).toBeNull()
     const bundle = (await other.session.exportCheckpoint('app'))!
-    expect(bundle.nodes.map(node => node.hash)).toEqual(expect.arrayContaining([tool, leaf, second]))
+    // It was published open, and the service gives it to every member: nothing of it is sealed again
+    expect(contentOf(bundle)).toEqual([second, tool].sort())
 
     const get = host.getContent.bind(host)
     vi.spyOn(host, 'getContent').mockImplementation(async (id, hashes, options) => {
       const answer = await get(id, hashes, options)
       return { nodes: answer.nodes.filter(node => node.hash !== leaf), absent: hashes.includes(leaf) ? [leaf] : answer.absent }
     })
+    vi.spyOn(host, 'holdsContent').mockImplementation(async () => ({ held: [second] }))
     const third = await open()
     await settle(third)
-    await expect(third.session.exportCheckpoint('app')).rejects.toThrow(`CHECKPOINT_CONTENT_MISSING:${leaf}`)
+    await expect(third.session.exportCheckpoint('app')).rejects.toThrow(`CONTENT_MISSING:${leaf}`)
+  }, 60_000)
+
+  it('a private domain: what its programs wrote lies sealed at the service, and whoever starts from a checkpoint reads it', async context => {
+    const { host, now, settlement, settle } = anchoringService()
+    const owner = createLogIdentity(), groupId = 'a1'.repeat(32), key = generateEpochKey()
+    const genesis = await createLog(host, {
+      creator: owner, finality: settlement,
+      domains: [{ domain: 'app', privacy: { content: { group: groupId } }, isDefaultDomain: true, topics: ['files'] }],
+      initialGroups: [groupEpoch(groupId, key)],
+    })
+    const open = async () => {
+      const session = await LogApplicationSession.open({ genesis, identity: owner, host, store: new MemoryBytesStore(), syncIntervalMs: 0, now, checkpoints: { publishEvery: 0 } })
+      context.onTestFinished(() => session.close())
+      session.session.setGroupKey(groupId, 1, key)
+      await session.caughtUp()
+      return session
+    }
+    const author = await open()
+    // A tree of two levels, of which the state names the top
+    const code = `import { get, put } from 'chronolog:cas';
+      export default {
+        reduce(state, tx) { return { ok: true, state: { files: [...state.files, 'cas:sha256-' + put(tx.payload.repeat(300000))] } } },
+        query(state, n) { return n === null ? state : JSON.parse(get(state.files[n])).links.length }
+      }`
+    const module = `cas:sha256-${await author.cas.put(new TextEncoder().encode(code), [], 'public')}`
+    expect((await author.session.bindTopic({ domain: 'app', topic: 'files', module, initialState: { files: [] } })).ok).toBe(true)
+    await author.caughtUp()
+    await author.write('files', 'add', 'a')
+    await author.write('files', 'add', 'b')
+    await settle(author)
+    const { files } = await author.query<{ files: string[] }>('files', null), hashes = files.map(ref => ref.slice('cas:sha256-'.length))
+    const bundle = (await author.session.exportCheckpoint('app'))!
+    const top = contentOf(bundle)
+    expect(top).toHaveLength(2)
+    for (const hash of hashes) expect(top).not.toContain(hash)
+    expect(await author.publishCheckpoint('app')).toHaveLength(1)
+    // The service has them under other names, and nothing that says which
+    expect((await host.getContent(genesis.logId, hashes)).absent).toHaveLength(2)
+    const { nodes } = await host.getContent(genesis.logId, top)
+    expect(nodes.map(node => node.hash)).toEqual(expect.arrayContaining([...top]))
+    for (const node of nodes) expect(new TextDecoder().decode(node.encoded)).not.toContain('aaaaaaaa')
+
+    const reader = await open()
+    expect(reader.session.checkpointBaseOf('app')).toBeDefined()
+    expect(await reader.query('files', null)).toEqual({ files })
+    // Nothing of it is loaded before somebody reads it
+    for (const hash of hashes) expect(await reader.cas.get(hash, 'private')).toBeNull()
+    expect(await reader.query('files', 1)).toBe(await author.query('files', 1))
+    expect(await reader.cas.get(hashes[1]!, 'private')).not.toBeNull()
+    expect(await reader.cas.get(hashes[0]!, 'private')).toBeNull()
+    // One who came from a checkpoint publishes the next
+    await reader.write('files', 'add', 'c')
+    await settle(reader)
+    expect(await reader.publishCheckpoint('app')).toHaveLength(1)
+    const next = await open()
+    for (const n of [0, 2]) expect(await next.query('files', n)).toBe(await author.query('files', 0))
   }, 60_000)
 
   it('a domain with sealed author times and one notary: a reader that started from a checkpoint takes the facts it names settled, and finalizes on as the publisher does', async () => {
     let listingTime: number | undefined
     const { host, now, settlement, settle, clock } = anchoringService(() => listingTime ?? Date.now())
     const { createPseudonym } = await import('./log-session-identity.js')
-    const { decodeKernelCbor } = await import('@chronolog/kernel')
-    const { decodeLogWire } = await import('./log-wire.js')
     const owner = createLogIdentity()
     const member = createLogIdentity()
     const groupId = 'b2'.repeat(32)
@@ -1044,7 +1111,7 @@ describe('checkpoints: a reader starts from the newest trusted checkpoint, not f
     const app = await LogApplicationSession.open({ genesis, identity: owner, host, store: new MemoryBytesStore(), syncIntervalMs: 0, now, checkpoints: { publishEvery: 0 } })
     app.session.setGroupKey(groupId, 1, key, pseudonym.seed)
     await app.caughtUp()
-    await app.admitMember({ principalHex: member.publicKeyHex, role: 'reader' })
+    await app.admitMember({ principalHex: member.id, role: 'reader' })
     const m = await LogApplicationSession.open({ genesis, identity: member, host, store: new MemoryBytesStore(), syncIntervalMs: 0, now })
     await m.caughtUp()
     await settle(app, m)
@@ -1060,25 +1127,23 @@ describe('checkpoints: a reader starts from the newest trusted checkpoint, not f
     // the remaining 100 ms of the notary window on wall time.
     listingTime = Date.now()
     clock.offsetMs += 800
-    await host.anchor()
+    await host.vote()
     clock.offsetMs += 880
     await app.write('counter', 'inc', { next: true })
-    // (and an admission, so the authority domain, which bounds the application domain's cut, has a statement then too)
+    // (and an admission, so the authority domain, which bounds the application domain's cut, has a vote then too)
     await app.admitMember({ principalHex: createLogIdentity().publicKeyHex, role: 'reader' })
     clock.offsetMs += 20 // After both the command and admission author times.
     await app.caughtUp()
-    await host.anchor()
+    await host.vote()
     listingTime = undefined
     await app.caughtUp()
     await app.caughtUp()
     const published = app.session.finality('app').finalCount
     expect(published).toBe(7)
     const cutAt = app.session.finality('app').finalThroughMs!
-    expect(app.session.anchorStatements('app').some(st => st.atMs > cutAt && st.covers.length > 0 && st.atMs < cutAt + SLACK)).toBe(true)
+    expect(app.session.votesOn('app').some(({ head, parts }) => head.at! > cutAt && head.at! < cutAt + SLACK && parts.some(([name]) => name.startsWith('list/')))).toBe(true)
     expect((await app.publishCheckpoint('app')).length).toBe(1)
 
-    const baseKey = async (store: MemoryBytesStore) => (await store.keys()).find(k => k.endsWith('/cb/app'))!
-    const headerOf = async (store: MemoryBytesStore) => decodeLogWire((decodeKernelCbor((await store.get(await baseKey(store)))!) as { header: string }).header) as { settled?: string[]; throughMs: number }
     const follow = async (reader: LogApplicationSession) => {
       for (let i = 0; i < 3; i++) await app.write('counter', 'inc', { after: i })
       await settle(app, reader)
@@ -1088,15 +1153,10 @@ describe('checkpoints: a reader starts from the newest trusted checkpoint, not f
     const reader = await LogApplicationSession.open({ genesis, identity: member, host, store, syncIntervalMs: 0, now })
     await reader.caughtUp()
     expect(reader.session.checkpointBaseOf('app')).toBeDefined()
-    // The checkpoint names the late write (its every alias) settled
-    const header = await headerOf(store)
-    expect(header.settled?.length).toBeGreaterThan(0)
-    expect(reader.session.staleCheckpointBases()).toEqual([])
+    // The state names the late write (its every alias) settled
     expect(await follow(reader)).toEqual({ cut: app.session.finality('app').finalThroughMs, count: app.session.finality('app').finalCount })
     expect((await reader.query<{ n: number }>('counter', null)).n).toBe(11)
-    await reader.close()
-
-    await app.close()
+    for (const s of [reader, app]) await s.close()
   }, 180_000)
 
   it('a reopened device reads its stored content ahead: one fault brings the faulted node\'s neighbours', async () => {
@@ -1130,26 +1190,26 @@ describe('checkpoints with no service: peers only', () => {
   /** An owner device with no host: it binds a topic, folds `n` writes and makes them final, all on this device. */
   async function hostlessOwner(n: number) {
     const owner = createLogIdentity()
-    const { genesis, facts } = buildLogGenesis({ creator: owner, createdAtMs: clock.t, finality: POLICY, domains: [{ domain: 'app', isDefaultDomain: true, topics: ['counter'] }] })
+    const { genesis, entries: facts } = buildLogGenesis({ creator: owner, createdAtMs: clock.t, finality: POLICY, domains: [{ domain: 'app', isDefaultDomain: true, topics: ['counter'] }] })
     const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
     const session = new LogSession({ logId: genesis.logId, genesis, identity: owner, domains: genesis.domains, modules: { cas, sandbox: new QuickJsSandbox() }, now: () => clock.t })
     expect(session.host).toBeNull()
-    await session.ingestPeerFacts(AUTHORITY_DOMAIN, facts)
+    await give(session, AUTHORITY_DOMAIN, facts)
     clock.t += 10
     const module = `cas:sha256-${await cas.put(new TextEncoder().encode(COUNTER), [], 'public')}`
     // A refusal as a value, so a guard that throws fails this assertion
     expect(await session.bindTopic({ domain: 'app', topic: 'counter', module, initialState: { n: 0 } }).catch((e: Error) => e.message)).toMatchObject({ ok: true })
     for (let i = 0; i < n; i++) expect((await session.authorCommand({ domain: 'app', topic: 'counter', command: 'inc', input: { i } })).provisionalOutcome?.status).toBe('accepted')
-    for (const ms of [0, SLACK + 10]) { clock.t += ms; await session.publishAnchors() }
+    for (const ms of [0, SLACK + 10]) { clock.t += ms; await session.publishVotes() }
     expect(session.finality('app').finalThroughMs).not.toBeNull()
     return { owner, genesis, session }
   }
-  /** Another device with no host: it took the authority's facts and statements from a peer, and no domain history. */
+  /** Another device with no host: it took the authority's facts and votes from a peer, and no domain history. */
   async function hostlessPeer(genesis: DomainLogGenesis, identity: LogPrincipalIdentity, from: LogSession, cas = new ContentAddressedStore({ store: new MemoryBytesStore() })) {
     const session = new LogSession({ logId: genesis.logId, genesis, identity, domains: genesis.domains, modules: { cas, sandbox: new QuickJsSandbox() }, now: () => clock.t })
-    expect((await session.ingestPeerFacts(AUTHORITY_DOMAIN, from.heldFacts(AUTHORITY_DOMAIN)!)).rejected).toBe(0)
-    expect((await session.ingestPeerAnchors(AUTHORITY_DOMAIN, from.peerAnchors(AUTHORITY_DOMAIN, from.peerAnchorItems(AUTHORITY_DOMAIN).map(item => item.id)))).rejected).toBe(0)
-    expect(session.heldFacts('app') ?? []).toHaveLength(0)
+    expect((await give(session, AUTHORITY_DOMAIN, from.heldEntries(AUTHORITY_DOMAIN)!)).rejected).toBe(0)
+    expect((await session.ingestPeerVotes(AUTHORITY_DOMAIN, from.peerVotes(AUTHORITY_DOMAIN, from.peerVoteItems(AUTHORITY_DOMAIN).map(item => item.id)))).rejected).toBe(0)
+    expect(session.heldEntries('app') ?? []).toHaveLength(0)
     return session
   }
 
@@ -1158,19 +1218,16 @@ describe('checkpoints with no service: peers only', () => {
     expect(a.getEngine('app').getTopicState('counter')).toEqual({ n: 3, last: { i: 2 } })
     const bundle = (await a.exportCheckpoint('app'))!
     expect(bundle).not.toBeNull()
-    const authority = a.heldFacts(AUTHORITY_DOMAIN)!
-    const sign = (signer: LogPrincipalIdentity) => ({
-      throughMs: bundle.header.throughMs, stateRoot: bundle.stateRoot,
-      claim: signCheckpointClaim(signer, { logId: genesis.logId, domain: 'app', stateRoot: bundle.stateRoot, throughMs: bundle.header.throughMs }),
-    })
+    const authority = a.heldEntries(AUTHORITY_DOMAIN)!
+    const sign = (signer: LogPrincipalIdentity) => saidBy(signer, bundle.base)
     const bytes = encodeCheckpointBundle(bundle)
 
-    // Refused with no host as with one: a claim by a key the log does not hold as owner or admin,
-    // and a bundle that does not hash to the claimed root
+    // Refused with no host as with one: a root by a key that signs none for the log,
+    // and a state that does not hash to the signed one
     const refusing = await hostlessPeer(genesis, owner, a)
-    const altered = encodeCheckpointBundle({ ...bundle, header: { ...bundle.header, entryCount: bundle.header.entryCount + 1 } })
-    expect(await refusing.installCheckpoints([{ checkpoint: sign(createLogIdentity()), bundle: bytes }, { checkpoint: sign(owner), bundle: altered }])).toEqual({
-      installed: [], refused: [{ domain: 'app', reason: 'CHECKPOINT_CLAIMER_UNTRUSTED' }, { domain: 'app', reason: 'CHECKPOINT_CLAIM_INVALID' }],
+    const altered = encodeCheckpointBundle(await lyingAbout(bundle, 'counter', { n: 4 }))
+    expect(await refusing.installCheckpoints([{ checkpoint: await sign(createLogIdentity()), bundle: bytes }, { checkpoint: await sign(owner), bundle: altered }])).toMatchObject({
+      installed: [], refused: [{ domain: 'app', reason: expect.stringMatching(/^PATH_VOTE/u) as string }, { domain: 'app', reason: 'CHECKPOINT_STATE_INVALID' }],
     })
     expect(refusing.checkpointBaseOf('app')).toBeUndefined()
 
@@ -1181,30 +1238,30 @@ describe('checkpoints with no service: peers only', () => {
     const spy = vi.spyOn(checkpointInstaller, 'installCheckpoints').mockImplementationOnce((session, candidates, options) =>
       install({ ...session, forgetFolds() {} }, candidates, options))
     try {
-      expect(await retained.installCheckpoints([{ checkpoint: sign(owner), bundle: bytes }])).toEqual({ installed: ['app'], refused: [] })
+      expect(await retained.installCheckpoints([{ checkpoint: await sign(owner), bundle: bytes }])).toEqual({ installed: ['app'], refused: [] })
       expect(spy).toHaveBeenCalledOnce()
-      expect(retained.getEngine('app').computeStateRoot()).toBe(a.getEngine('app').computeStateRoot())
+      expect(stateRootOf(retained.getEngine('app'))).toBe(stateRootOf(a.getEngine('app')))
     } finally { spy.mockRestore() }
 
-    // The owner's claim installs: the peer starts from the state, folding none of the history
+    // The root the owner signed installs: the peer starts from the state, folding none of the history
     const bCas = new ContentAddressedStore({ store: new MemoryBytesStore() })
     const b = await hostlessPeer(genesis, owner, a, bCas)
-    expect(await b.installCheckpoints([{ checkpoint: sign(owner), bundle: bytes }])).toEqual({ installed: ['app'], refused: [] })
-    expect(b.checkpointBaseOf('app')).toEqual({ throughMs: bundle.header.throughMs, entryCount: 3, withdrawn: 0 })
+    expect(await b.installCheckpoints([{ checkpoint: await sign(owner), bundle: bytes }])).toEqual({ installed: ['app'], refused: [] })
+    expect(b.checkpointBaseOf('app')).toEqual({ throughMs: bundle.base.throughMs, entryCount: 3, withdrawn: 0 })
     expect(b.getEngine('app').getTopicState('counter')).toEqual({ n: 3, last: { i: 2 } })
-    expect(b.getEngine('app').computeStateRoot()).toBe(a.getEngine('app').computeStateRoot())
+    expect(stateRootOf(b.getEngine('app'))).toBe(stateRootOf(a.getEngine('app')))
     // And binds a topic with no host: a takes the bind fact from b as a peer
     const module = `cas:sha256-${await bCas.put(new TextEncoder().encode(COUNTER.replace('n + 1', 'n + 2')), [], 'public')}`
     expect(await b.bindTopic({ domain: 'app', topic: 'counter', module, initialState: { n: 100 } }).catch((e: Error) => e.message)).toMatchObject({ ok: true })
-    expect(b.bindings().find(x => x.topic === 'counter')?.module).toBe(module)
-    const fresh = b.heldFacts(AUTHORITY_DOMAIN)!.filter(f => !authority.includes(f))
+    expect(b.bindings().find(x => x.topics.includes('counter'))?.module).toBe(module)
+    const fresh = b.heldEntries(AUTHORITY_DOMAIN)!.filter(f => !authority.some(had => had.said.id === f.said.id))
     expect(fresh).toHaveLength(1)
-    expect((await a.ingestPeerFacts(AUTHORITY_DOMAIN, fresh)).added).toHaveLength(1)
-    expect(a.bindings().find(x => x.topic === 'counter')?.module).toBe(module)
+    expect((await give(a, AUTHORITY_DOMAIN, fresh)).added).toHaveLength(1)
+    expect(a.bindings().find(x => x.topics.includes('counter'))?.module).toBe(module)
   }, 120_000)
 })
 
-it('accepts progress on the statement cursor alone and rejects a double stall', async context => {
+it('accepts progress on the cursor of the votes alone and rejects a double stall', async context => {
   const { host, owner, genesis, now } = await publicPage()
   const app = await LogApplicationSession.open({ genesis, identity: owner, host, now, store: new MemoryBytesStore(), syncIntervalMs: 0 })
   context.onTestFinished(() => app.close())
@@ -1214,9 +1271,9 @@ it('accepts progress on the statement cursor alone and rejects a double stall', 
   let stall = false
   vi.spyOn(host, 'pullAfter').mockImplementation(async (id, domain, cursor, options) => {
     if (domain !== 'app') return pull(id, domain, cursor, options)
-    cursors.push(options?.anchorsAfter ?? '')
+    cursors.push(options?.votesAfter ?? '')
     if (cursors.length > 3) throw Error('repeated a stalled page')
-    return { entries: [], anchors: [], next: cursor, nextAnchors: 'advanced', more: stall || cursors.length === 1 }
+    return { entries: [], next: cursor, votes: [], nextVotes: 'advanced', keys: [], more: stall || cursors.length === 1 }
   })
   await expect(app.session.syncWithHost()).resolves.toMatchObject({ pulledCount: 0 })
   expect(cursors).toEqual([expect.any(String), 'advanced'])
@@ -1224,7 +1281,7 @@ it('accepts progress on the statement cursor alone and rejects a double stall', 
   await expect(app.session.syncWithHost()).rejects.toThrow('LOG_PAGE_STALLED')
 })
 
-it('keeps instance-template children queryable across root reducer upgrade and authority+domain checkpoints', async context => {
+it('keeps the topics a template made queryable across its upgrade and authority and domain checkpoints', async context => {
   const { host, owner, writer, genesis, now, settle } = await publicPage()
   const open = async (identity: typeof owner) => {
     const app = await LogApplicationSession.open({
@@ -1247,10 +1304,10 @@ it('keeps instance-template children queryable across root reducer upgrade and a
     return 'cas:sha256-' + await ownerApp.cas.put(new TextEncoder().encode(code), [], 'public')
   }
 
-  // 1. Bind `jobs` v1 with instanceCommands and create dynamic child `jobs/tpl-1`.
+  // 1. Bind `jobs/*` to v1, and let a command make `jobs/tpl-1`.
   const modV1 = await putJobMod('1.0.0')
   expect((await ownerApp.session.bindTopic({
-    domain: 'app', topic: 'jobs', module: modV1, config: { instanceCommands: ['spawn'] },
+    domain: 'app', topic: 'jobs/*', module: modV1, config: { instanceCommands: ['spawn'] },
   })).ok).toBe(true)
   await settle(ownerApp)
   const op = await ownerApp.submit({
@@ -1259,19 +1316,19 @@ it('keeps instance-template children queryable across root reducer upgrade and a
   await settle(ownerApp)
   expect((await op.finalized()).outcome).toBe('accepted')
 
-  // 2. Checkpoint `app` while `jobs` and `jobs/tpl-1` are both on v1.
+  // 2. Checkpoint `app` while `jobs/tpl-1` is on v1.
   expect(await ownerApp.publishCheckpoint('app')).not.toBeNull()
 
-  // 3. Upgrade root `jobs` to v2 and checkpoint `authority` (dropping v1 from authority checkpoint).
+  // 3. Upgrade `jobs/*` to v2 and checkpoint `authority` (dropping v1 from authority checkpoint).
   const modV2 = await putJobMod('2.0.0')
   expect((await ownerApp.session.bindTopic({
-    domain: 'app', topic: 'jobs', module: modV2, config: { instanceCommands: ['spawn'] },
+    domain: 'app', topic: 'jobs/*', module: modV2, config: { instanceCommands: ['spawn'] },
   })).ok).toBe(true)
   await settle(ownerApp)
   expect(await ownerApp.publishCheckpoint(AUTHORITY_DOMAIN)).not.toBeNull()
 
   // 4. Cold-boot a new reader from both checkpoints; both session.query and branch.query on `jobs/tpl-1`
-  // must succeed (rebound from v1 -> v2 alongside root `jobs`) and match ownerApp's stateRoot.
+  // must succeed (rebound from v1 -> v2 with `jobs/*`) and match ownerApp's stateRoot.
   const cold = await open(writer)
   expect(cold.session.checkpointBaseOf('app')).toBeDefined()
   expect(await cold.query('jobs/tpl-1', null)).toEqual({ items: ['tpl-1'], ver: '1.0.0' })

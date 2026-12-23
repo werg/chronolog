@@ -38,7 +38,7 @@ const NAMESPACE = 'cas-retention/v1/'
 const MAX_RETRIES = 128
 const MAX_BACKOFF_MS = 50
 const MAX_U64 = (1n << 64n) - 1n
-const encoder = new TextEncoder(), decoder = new TextDecoder('utf-8', { fatal: true })
+const encoder = new TextEncoder(), decoder = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true })
 const HEX = /^[0-9a-f]{64}$/
 const ALLOCATED = /^@([0-9a-f]{16})\/.+$/u
 const zero = Object.freeze({ revision: 0n, sweep: 0n })

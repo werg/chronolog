@@ -39,6 +39,11 @@ export const LOG_PROGRAM_CAPABILITIES: Readonly<Record<string, readonly string[]
 })
 /** The names a program may ask on the page log: `LOG_PROGRAM_CAPABILITIES` and `agent`. */
 export const LOG_PROGRAM_CAPABILITY_NAMES: ReadonlySet<string> = new Set([...Object.keys(LOG_PROGRAM_CAPABILITIES), 'agent'])
+/**
+ * Whether a key group is a circle (`circle:<principal id of who started it>:<16 random bytes>`, both in hex): its
+ * readers are listed by its own keepers. A program may ask for one like for a capability: whether somebody is in it.
+ */
+export const isCircle = (name: string): boolean => /^circle:[0-9a-f]{64}:[0-9a-f]{32}$/u.test(name)
 /** What a page-log session answers (`LogApplicationSession.can`): the authority actions and the program names. */
 export const LOG_CAPABILITIES: ReadonlySet<string> = new Set([...LOG_AUTHORITY_ACTIONS, ...LOG_PROGRAM_CAPABILITY_NAMES])
 

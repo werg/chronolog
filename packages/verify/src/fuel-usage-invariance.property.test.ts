@@ -10,7 +10,7 @@
  * and random budgets around the exhaustion boundaries, replayed through every mix of those paths.
  */
 import { describe, expect, it } from 'vitest'
-import fc from 'fast-check'
+import * as fc from 'fast-check'
 import { utf8 } from '@chronolog/canonical'
 import { DEFAULT_COST_SCHEDULE, SovereignFuelMeter, type CostSchedule } from '@chronolog/kernel'
 import {
@@ -184,10 +184,10 @@ describe('fuel usage is a function of the call alone', () => {
         const schedule = SCHEDULES[o.schedule]
         return {
           imports, builtins: CRYPTO, topicBindings: { other: { module: 'app/o' } },
-          moduleSpecifier: 'app/w', exportName: 'default', logId: 'ab'.repeat(32), executionEnvironment: 'on-log',
+          moduleSpecifier: 'app/w', exportName: 'default', logId: 'ab'.repeat(32),
           method: 'reduce', state, payload: payloadOf(o), topics: { other: 3 },
           tx: { opId: i.toString(16).padStart(64, '0'), author: 'd'.repeat(64), authorTimestampMs: 10 + i, operationId: `op${i}` },
-          cas, casPartition: 'private', readOnly: false, executionState: null, publicOnly: false,
+          cas, casPartition: 'private', readOnly: false,
           maxMemoryBytes: 16 * 1024 * 1024, maxFuel: o.budget, reportUsage: true,
           ...(schedule === undefined ? {} : { costSchedule: schedule }),
         }
@@ -218,15 +218,15 @@ describe('fuel usage is a function of the call alone', () => {
       const { cas, imports } = await setup(p, 'public')
       const logId = 'cd'.repeat(32)
       const bind = (topic: string, module: string): BindRegister => {
-        const b = { topic, domain: 'app', module, exportName: 'default', imports, builtins: CRYPTO, initialState: null, interpreter: DEFAULT_INTERPRETER, interpreterRef: QUICKJS_INTERPRETER_REF }
-        return { ...b, programHash: bindingProgramHash(b), revision: 0 }
+        const b = { topics: [topic], domain: 'app', module, exportName: 'default', imports, builtins: CRYPTO, initialState: null, interpreter: DEFAULT_INTERPRETER, interpreterRef: QUICKJS_INTERPRETER_REF }
+        return { ...b, programHash: bindingProgramHash(b), revision: 0, boundMs: [0], sinceMs: 0 }
       }
       const w = bind('w', 'app/w')
       const other = bind('other', 'app/o')
       const programFor = (sandbox: ReducerSandbox): ModuleProgram => {
         const programs = new ModulePrograms({ logId, cas, sandbox })
         programs.forBinding(other)
-        return programs.forBinding(w)
+        return programs.forBinding(w) as ModuleProgram
       }
       type FoldContext = Parameters<ModuleProgram['reduce']>[3]
       const fold = async (sandbox: ReducerSandbox, state: unknown, o: Op, i: number) => {
@@ -236,10 +236,9 @@ describe('fuel usage is a function of the call alone', () => {
           label: 'public', domain: 'app', topic: 'w', settled: true, meter,
           beforeWork: () => undefined, resultOf: () => undefined, readableTopics: () => ({ other: 3 }),
           topicPrograms: () => new Map([['other', other.programHash]]),
-          authorityGrants: () => undefined,
+          authorityGrants: () => undefined, declaredCapabilities: () => undefined,
           foldHeads: () => undefined,
-          importLocalView: () => undefined,
-          intentId: 'aa'.repeat(32), factId: 'bb'.repeat(32), authorHex: 'cc'.repeat(32), commandId: `cmd${i}`,
+          factId: 'bb'.repeat(32), authorHex: 'cc'.repeat(32), request: { id: `cmd${i}` },
           effectiveTimeMs: 1_000 + i, updates: [{ topic: 'w', command: 'w', input: payload }], updateIndex: 0, content: [],
         } as unknown as FoldContext
         let outcome: unknown

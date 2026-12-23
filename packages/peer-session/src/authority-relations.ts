@@ -1,0 +1,362 @@
+/**
+ * How the authority's statements are written (docs/ENTRY_FORMAT.md §4): each is its relation and a map of its fields. Keys go
+ * by their ids, hashes and signatures are bytes, and everything else is the plain value. A field that has nothing to say is left
+ * out. An unknown field, a wrong value or a missing one makes the whole statement none (`readStatement` gives null).
+ *
+ * One table does both ways, so that whatever is written can be read.
+ */
+import { areSignerChanges, capabilityProblem, isRuntimeCapability, isSignersWord, isSomebody, ROLE_NAME, roleProblem, subjectKind, targetKind} from '@chronolog/authority'
+import { bytesToHex, equalBytes, hexToBytes, isBindName, principalOf, setOwn, type PrincipalId, type StepName } from '@chronolog/canonical'
+import { encodeKernelCbor } from '@chronolog/kernel'
+import { isCircle } from '@chronolog/protocol'
+import { CIRCLE_MAX_MEMBERS, type CircleAssertion } from './circles.js'
+import type { AudienceQuestion } from './authority-seats.js'
+import {
+  canonicalChanges, canonicalDelegation, canonicalOrgGroups, delegationGrantKey, grantOf, isBindConfig, isKeyringScope, isProposable, isStringRecord, parseBranchPolicy, policyByIds, parseDelegation, parseGuestLimits, parseHistoryRetention, parseQuorum, MAX_BIND_TOPICS, MAX_DELEGATION_GRANTS, validDisplayName, validOrgGroups, validSeal,
+} from './authority-values.js'
+import type { AuthorityAssertion, AuthorityHookBody, BranchPolicy, DelegationRegister, DelegationViewChanges, GuestLimits, HistoryRetention, JoinAttestation, LogGuardian, LogGuardiansConfig, QuorumConfig, ReleaseFile, SealableAction, SealedRecoveryShare } from './datalog-authority.js'
+import { genesisBytes, readGenesis } from './genesis-parts.js'
+import { domainPrivacyProblem, usesProblem, verifierBindingProblem } from './domain-records.js'
+import type { ExportedViewCut, ExportedViewCutObservationAuth, ExportedViewCutQuorumAuth, KeyedSignature, QuorumRotationCert } from './log-signatures.js'
+import type { DomainLogGenesis, DomainPrivacy, VerifierBinding } from './log-session-types.js'
+import { DEFAULT_INTERPRETER, REGISTRY_NAME } from './program-registry.js'
+import { canonicalTrackRule, decodeImportProofBundleCbor, encodeImportProofBundleCbor, parseTrackRule, validTrackId, type ReleaseEvidence, type TrackRule } from './release-track.js'
+
+const MAX_PROPOSAL_ASSERTIONS = 32
+const MAX_GUARDIANS = 16
+/** The longest delay a guardian set may impose before shares are accepted. */
+const MAX_RECOVERY_DELAY_MS = 30 * 24 * 60 * 60 * 1000
+const MAX_RELEASE_FILES = 10_000
+const MAX_PROFILE = 256
+const MAX_VIEW_SIGNERS = 128
+/** Most entries one `withdraw` or `hide` names. */
+export const MAX_WITHDRAW_FACTS = 256
+/** Seats one `refresh` writes anew, and capabilities one audience asks for together. */
+export const MAX_REFRESH = 256
+const MAX_AUDIENCE_CAPS = 8
+/** Principals one `revoke_keyring` keeps at most. */
+export const MAX_KEYRING_KEEPS = 4096
+export const MODULE_REF = /^cas:sha256-[0-9a-f]{64}$/u
+
+/** How one value is written, and read again: undefined where it is none. */
+export interface Kind<T> { readonly write: (v: T) => unknown; readonly read: (v: unknown) => T | undefined }
+/** A field by its name in the statement. `none` is what a missing one means in the assertion: nothing at all, or null. `usual` is written where the assertion leaves it out. */
+interface Field<T> extends Kind<T> { readonly name: string; readonly none?: 'left out' | 'null'; readonly usual?: T }
+
+type Relation = AuthorityAssertion['relation']
+type Of<R extends Relation> = Extract<AuthorityAssertion, { readonly relation: R }>
+/** Every field of a record: one that is forgotten doesn't compile. */
+type Fields<T> = { readonly [K in keyof T]-?: Field<NonNullable<T[K]>> }
+
+// Kinds of values
+
+const of = <T>(is: (v: unknown) => v is T): Kind<T> => ({ write: v => v, read: v => (is(v) ? v : undefined) })
+const matching = (is: (v: string) => boolean): Kind<string> => of((v): v is string => typeof v === 'string' && is(v))
+export const text = (most = Infinity, least = 1): Kind<string> => matching(v => v.length >= least && v.length <= most)
+const count = (least = 0, most = Number.MAX_SAFE_INTEGER): Kind<number> => of((v): v is number => Number.isSafeInteger(v) && (v as number) >= least && (v as number) <= most)
+const yes: Kind<boolean> = of((v): v is boolean => typeof v === 'boolean')
+const one = <T extends string>(...words: readonly T[]): Kind<T> => of((v): v is T => (words as readonly unknown[]).includes(v))
+/** Bytes that are bytes in the assertion too. */
+const raw = (length: number): Kind<Uint8Array> => of((v): v is Uint8Array => v instanceof Uint8Array && v.length === length)
+/** Bytes, hex in the assertion. */
+const bytes = (length?: number): Kind<string> => ({
+  write: hexToBytes,
+  read: v => (v instanceof Uint8Array && (length === undefined ? v.length > 0 : v.length === length) ? bytesToHex(v) : undefined),
+})
+const hash = bytes(32)
+const key: Kind<string> = { write: v => hexToBytes(principalOf(v)), read: hash.read }
+/** Somebody a grant can name: a key as its id in bytes, all others as they are called. */
+const subject = (is: (subject: string) => boolean = s => subjectKind(s) !== null): Kind<string> => ({
+  write: v => (subjectKind(v) === 'device' ? hexToBytes(v.slice(4)) : v),
+  read: v => {
+    const s = v instanceof Uint8Array ? `pid:${bytesToHex(v)}` : typeof v === 'string' && subjectKind(v) !== 'device' ? v : ''
+    return is(s) ? s : undefined
+  },
+})
+const isTarget = (v: unknown): v is string => targetKind(v) !== null
+const target = of(isTarget)
+/** A set, in the order of its text, each value once. */
+const set = <T extends string>(kind: Kind<T>, most: number, least = 0): Kind<readonly T[]> => ({
+  write: v => [...new Set(v)].sort().map(kind.write),
+  read: v => {
+    if (!Array.isArray(v) || v.length < least || v.length > most) return undefined
+    const out = v.map(kind.read)
+    return out.every((x, i) => x !== undefined && (i === 0 || out[i - 1]! < x)) ? out as T[] : undefined
+  },
+})
+/** A value with a form of its own: written as `canonical` has it, and read in that form only. */
+const own = <T>(canonical: (v: T) => unknown, read: (v: unknown) => T | null): Kind<T> => ({
+  write: canonical,
+  read: v => {
+    try {
+      const out = read(v)
+      return out !== null && equalBytes(encodeKernelCbor(canonical(out)), encodeKernelCbor(v)) ? out : undefined
+    } catch { return undefined }
+  },
+})
+const must = <T>(name: string, kind: Kind<T>): Field<T> => ({ name, ...kind })
+const may = <T>(name: string, kind: Kind<T>): Field<T> => ({ name, ...kind, none: 'left out' })
+const orNull = <T>(name: string, kind: Kind<T>): Field<T> => ({ name, ...kind, none: 'null' })
+
+/** A map of named fields. `fits` is what they have to be together. */
+function record<T extends object>(fields: NoInfer<Fields<T>>, fits: (v: T) => boolean = () => true): Kind<T> {
+  const all = Object.entries(fields) as unknown as readonly (readonly [keyof T & string, Field<unknown>])[]
+  const names = new Set(all.map(([, f]) => f.name))
+  return {
+    write: v => {
+      const out: Record<string, unknown> = {}
+      for (const [k, f] of all) {
+        const value: unknown = v[k] ?? f.usual ?? v[k]
+        if (value === undefined || (value === null && f.none === 'null')) {
+          if (f.none === undefined) throw new TypeError(`${f.name} is missing`)
+        } else out[f.name] = f.write(value)
+      }
+      return out
+    },
+    read: raw => {
+      if (raw === null || typeof raw !== 'object' || Array.isArray(raw) || raw instanceof Uint8Array || Object.keys(raw).some(name => !names.has(name))) return undefined
+      const out: Record<string, unknown> = {}
+      for (const [k, f] of all) {
+        if (Object.hasOwn(raw, f.name)) {
+          const value = out[k] = f.read((raw as Record<string, unknown>)[f.name])
+          // Null is said by leaving the field out
+          if (value === undefined || (value === null && f.none === 'null')) return undefined
+        } else if (f.none === undefined) return undefined
+        else if (f.none === 'null') out[k] = null
+      }
+      return fits(out as T) ? out as T : undefined
+    },
+  }
+}
+const list = <T>(kind: Kind<T>, least: number, most: number): Kind<readonly T[]> => ({
+  write: v => v.map(kind.write),
+  read: v => {
+    if (!Array.isArray(v) || v.length < least || v.length > most) return undefined
+    const out = v.map(kind.read)
+    return out.every(x => x !== undefined) ? out : undefined
+  },
+})
+/** Any plain value, null too. */
+const any: Kind<NonNullable<unknown>> = { write: v => v, read: v => v as NonNullable<unknown> | undefined }
+
+// What the relations are made of
+
+const BRANCH = /^[A-Za-z0-9][A-Za-z0-9._/-]{0,127}$/u
+const ROUTE_KEY = /^(?:default|(?:acct|pid|invite|link):[^\s]{1,4096})$/u
+const MEDIA_TYPE = /^[a-z0-9!#$&^_.+-]+\/[a-z0-9!#$&^_.+-]+(?:;[ -~]{0,200})?$/iu
+/** Relative, without `.` and `..`, backslash or control characters. */
+const isReleasePath = (path: string): boolean => path.length >= 1 && path.length <= 512 && !path.startsWith('/') && !path.includes('\\')
+  && [...path].every(c => c.charCodeAt(0) >= 0x20) && path.split('/').every(part => part !== '.' && part !== '..' && part !== '')
+const validRecoveryLabel = (v: string): boolean => v.length >= 1 && v.length <= 64 && [...v].every(c => c.charCodeAt(0) >= 0x20 && c.charCodeAt(0) !== 0x7f)
+const isObject = <T extends object>(v: unknown): v is T => v !== null && typeof v === 'object' && !Array.isArray(v) && !(v instanceof Uint8Array)
+const IN_GROUPS: ReadonlySet<string> = new Set(['device', 'account', 'group', 'org', 'keyring'])
+
+const module = matching(v => MODULE_REF.test(v))
+const account = text(256)
+const role = matching(v => ROLE_NAME.test(v))
+const name = text(256)
+const time = count()
+const wrapKey = bytes(1184)
+/** What one binding names. */
+const topics = must('topics', set(matching(isBindName), MAX_BIND_TOPICS, 1))
+const inCircle = set<PrincipalId>({ write: key.write, read: key.read as Kind<PrincipalId>['read'] }, CIRCLE_MAX_MEMBERS)
+const names: Kind<Readonly<Record<string, string>>> = of(isStringRecord)
+const step = record<StepName>({ number: must('number', count()), hash: must('hash', hash) })
+const attestation = {
+  issuerHex: must('issuer', key), issuedAtMs: must('from', time), expiresAtMs: must('until', time), signatureHex: must('signature', bytes()),
+  groups: may('groups', own<readonly string[]>(canonicalOrgGroups, v => (Array.isArray(v) && v.length > 0 && validOrgGroups(v) ? v : null))), inviteId: may('invite', hash),
+} satisfies Fields<JoinAttestation>
+/** A guest's sign-in credential and the name it writes under, which come with its entry and say nothing of the log. */
+export const credential = record<{ readonly accountId: string } & Omit<JoinAttestation, 'inviteId'>>({ accountId: must('account', account), issuerHex: attestation.issuerHex, issuedAtMs: attestation.issuedAtMs, expiresAtMs: attestation.expiresAtMs, signatureHex: attestation.signatureHex, groups: attestation.groups })
+export const guestName = record<{ readonly displayName: string }>({ displayName: must('name', matching(validDisplayName)) })
+const sealedShare = record<SealedRecoveryShare>({ encapsulatedKeyHex: must('key', bytes(1088)), ciphertextHex: must('sealed', bytes(48)) })
+const label = matching(validRecoveryLabel)
+const guardian = record<LogGuardian>({
+  principalHex: must('key', key), wrapKeyHex: must('wrapKey', wrapKey), shareIndex: must('index', count(1, 255)), shareCommitment: must('commitment', hash),
+  sealedShare: must('share', sealedShare), label: may('label', label),
+})
+const guardians = record<LogGuardiansConfig>({
+  threshold: must('threshold', count(1)), keyringHex: must('keyring', key), keyringWrapKeyHex: must('wrapKey', wrapKey), delayMs: must('delayMs', count(0, MAX_RECOVERY_DELAY_MS)),
+  guardians: must('guardians', list(guardian, 1, MAX_GUARDIANS)),
+}, ({ threshold, keyringHex, guardians: all }) => threshold <= all.length && all.every((g, i) => g.principalHex !== keyringHex && (i === 0 || g.shareIndex > all[i - 1]!.shareIndex))
+  && new Set(all.map(g => g.principalHex)).size === all.length)
+const file = record<ReleaseFile>({ hash: must('hash', hash), size: must('size', count()), type: must('type', matching(v => MEDIA_TYPE.test(v))) })
+const files: Kind<Readonly<Record<string, ReleaseFile>>> = {
+  write: v => Object.fromEntries(Object.entries(v).map(([path, f]) => [path, file.write(f)])),
+  read: v => {
+    if (v === null || typeof v !== 'object' || Array.isArray(v) || v instanceof Uint8Array) return undefined
+    const out: Record<string, ReleaseFile> = {}, entries = Object.entries(v)
+    if (entries.length === 0 || entries.length > MAX_RELEASE_FILES) return undefined
+    for (const [path, raw] of entries) {
+      const f = isReleasePath(path) ? file.read(raw) : undefined
+      if (f === undefined) return undefined
+      setOwn(out, path, f)
+    }
+    return out
+  },
+}
+const hook = record<AuthorityHookBody>({ ref: must('ref', module), wasm: must('wasm', of((v): v is Uint8Array => v instanceof Uint8Array)) })
+const branch = matching(v => BRANCH.test(v))
+const program = {
+  module: must('module', module), exportName: must('export', name), imports: must('imports', names), builtins: must('builtins', names),
+  config: may('config', of((v): v is NonNullable<unknown> => v !== null && v !== undefined && isBindConfig(v))), interpreter: { ...must('interpreter', matching(v => REGISTRY_NAME.test(v))), usual: DEFAULT_INTERPRETER },
+}
+const caps = (most: number, least = 0) => set(matching(v => capabilityProblem(v) === null), most, least)
+const domainOf = name
+
+/** Who is in a list, by the words that grants use. */
+const listed = subject(s => ['device', 'account'].includes(subjectKind(s) ?? ''))
+const listEntry = record<{ readonly who: string; readonly role: string; readonly until?: number }>({ who: must('who', listed), role: must('role', role), until: may('until', time) })
+/** An exported view's cut: whoever signs the next ones by their ids, and each signature with its key. */
+const signatures = list(record<KeyedSignature>({ key: must('key', raw(1952)), signature: must('signature', raw(3309)) }), 1, MAX_VIEW_SIGNERS)
+const quorumCut = record<ExportedViewCutQuorumAuth>({
+  kind: must('kind', one('quorum')), authoritySeq: must('number', count()), signers: must('signatures', signatures),
+  rotationChain: must('steps', list(record<QuorumRotationCert>({
+    logId: must('log', hash), authoritySeq: must('number', count(1)), nextSigners: must('signers', set(key, MAX_VIEW_SIGNERS, 1) as unknown as Kind<readonly PrincipalId[]>), nextThreshold: must('threshold', count(1)),
+    effectiveAtMs: must('from', time), signatures: must('signatures', signatures),
+  }), 0, Infinity)),
+})
+const observedCut = record<ExportedViewCutObservationAuth>({
+  kind: must('kind', one('observation')), certificateRef: must('certificate', module), profile: must('profile', one('release-replay/v1')), finalityCertRef: must('finality', module),
+  projectionProgramRef: must('program', module), authorityCutThroughMs: must('authorityThrough', time), domainCutThroughMs: must('through', time), coverageCount: must('count', count()),
+})
+const viewCut = record<ExportedViewCut>({
+  v: must('v', of((v): v is 2 => v === 2)), logId: must('log', hash), domain: must('domain', name), viewName: must('view', name), cutTimeMs: must('at', time), viewRoot: must('root', hash),
+  auth: must('auth', { write: v => (v.kind === 'quorum' ? quorumCut.write(v) : observedCut.write(v)), read: v => quorumCut.read(v) ?? observedCut.read(v) }),
+})
+/** What changed in a list: written in the order of its keys, and nothing else is read. */
+const listChanges: Kind<DelegationViewChanges> = {
+  write: v => {
+    const { set: put, removed, partial } = canonicalChanges(v)
+    return {
+      set: put.map(g => listEntry.write({ who: delegationGrantKey(g), role: g.role, ...(g.expiresAtMs !== undefined ? { until: g.expiresAtMs } : {}) })),
+      removed: removed.map(listed.write), ...(partial === true ? { partial } : {}),
+    }
+  },
+  read: raw => {
+    const v = changes.read(raw)
+    if (v === undefined || v.partial === false) return undefined
+    const given = { set: v.set.map(g => grantOf(g.who, g.role, g.until)), removed: v.removed, ...(v.partial === true ? { partial: true as const } : {}) }
+    try {
+      const c = canonicalChanges(given)
+      return c.set.every((g, i) => delegationGrantKey(g) === v.set[i]!.who) && c.removed.every((key, i) => key === v.removed[i]) ? c : undefined
+    } catch { return undefined }
+  },
+}
+const changes = record<{ readonly set: readonly { readonly who: string; readonly role: string; readonly until?: number }[]; readonly removed: readonly string[]; readonly partial?: boolean }>({
+  set: must('set', list(listEntry, 0, MAX_DELEGATION_GRANTS)), removed: must('removed', list(listed, 0, MAX_DELEGATION_GRANTS)), partial: may('partial', yes),
+})
+
+const TABLE: { readonly [R in Relation]: Kind<Omit<Of<R>, 'relation'>> } = {
+  admit: record({ principalHex: must('key', key), accountId: may('account', account), keyringScope: may('keyring', matching(isKeyringScope)) }, a => a.accountId === undefined || a.keyringScope === undefined),
+  revoke_device: record({ principalHex: must('key', key) }),
+  revoke_keyring: record({ principalHex: must('key', key), keeps: must('keeps', set(hash, MAX_KEYRING_KEEPS)) }),
+  grant: record({ subject: must('who', subject()), role: must('role', role), target: must('target', target), untilMs: may('until', time) }),
+  revoke_grant: record({ subject: must('who', subject()), role: must('role', role), target: must('target', target) }),
+  role: record({ name: must('name', role), label: must('label', text(Infinity, 0)), caps: orNull('caps', caps(Infinity)) }, r => r.caps === null || roleProblem(r) === null),
+  capability: record({
+    name: must('name', matching(v => !isRuntimeCapability(v) && capabilityProblem(v) === null)), label: must('label', text(64)), description: may('about', text(512)), defaultRoles: may('roles', set(role, Infinity, 1)),
+  }),
+  group_member: record({
+    group: must('group', matching(v => subjectKind(v) === 'group')), member: must('who', subject(s => IN_GROUPS.has(subjectKind(s) ?? ''))), untilMs: may('until', time), remove: may('remove', yes),
+  }, m => m.member !== m.group && m.remove !== false && (m.remove === undefined || m.untilMs === undefined)),
+  target_policy: record({ target: must('target', matching(v => isTarget(v) && targetKind(v) !== 'page')), inherit: must('inherit', yes) }),
+  join: record({ accountId: must('account', account), ...attestation }),
+  open_join: record({}),
+  guest_limits: record({ limits: orNull('limits', own<GuestLimits>(parseGuestLimits, parseGuestLimits)) }),
+  history_retention: record({ retention: orNull('retention', own<HistoryRetention>(parseHistoryRetention, parseHistoryRetention)) }),
+  ban: record({ subject: must('who', subject(s => ['device', 'account'].includes(subjectKind(s) ?? ''))), banned: must('banned', yes) }),
+  remove_person: record({ accountId: must('account', account) }),
+  audience: record({ name: must('name', role), question: orNull('question', record<AudienceQuestion>({ caps: must('caps', caps(MAX_AUDIENCE_CAPS, 1)), target: must('target', target) })) }),
+  signers_ask: record({ changes: must('changes', of(areSignerChanges)), step: must('step', step) }),
+  signers_say: record({ ask: must('ask', hash), word: must('word', of(isSignersWord)), step: must('step', step) }),
+  refresh: record({ people: must('people', set(subject(isSomebody), MAX_REFRESH)) }),
+  seat_secret: record({ changingHex: must('changing', hash), lastingHex: orNull('lasting', hash) }),
+  new_seat: record({ person: must('who', subject(isSomebody)) }),
+  withdraw: record({ domain: must('domain', domainOf), factIds: must('entries', set(hash, MAX_WITHDRAW_FACTS, 1)) }),
+  hide: record({ domain: must('domain', domainOf), height: must('height', count()), factIds: must('entries', set(hash, MAX_WITHDRAW_FACTS, 1)) }),
+  invite: record({ publicKeyHex: must('key', bytes(1952)), role: must('role', role), maxUses: must('uses', count(1)), expiresAtMs: must('until', time), accountDigest: may('account', hash) }),
+  revoke_invite: record({ inviteId: must('invite', hash) }),
+  redeem: record({ inviteId: must('invite', hash), signatureHex: must('signature', bytes()) }),
+  group_epoch: record({ group: must('group', name), epoch: must('epoch', count(1)), keyCommitment: must('commitment', hash), pseudonyms: must('pseudonyms', set(hash, Infinity)) }),
+  group_pseudonyms: record({ group: must('group', name), epoch: must('epoch', count(1)), pseudonyms: must('pseudonyms', set(hash, Infinity)) }),
+  circle: record<Omit<CircleAssertion, 'relation'>>({
+    circle: must('circle', matching(isCircle)), keepers: must('keepers', inCircle), members: must('members', inCircle), gone: must('gone', inCircle),
+  }, ({ keepers, members, gone }) => { const all = [...keepers, ...members, ...gone]; return all.length > 0 && new Set(all).size === all.length }),
+  import: record({
+    alias: must('alias', name), sourceLogId: must('log', hash), viewName: must('view', name), sourceGenesis: may('genesis', own<DomainLogGenesis>(genesisBytes, v => (v instanceof Uint8Array ? readGenesis(v) : null))), cut: must('cut', viewCut),
+    grants: may('grants', listChanges), proofs: may('proofs', own(encodeImportProofBundleCbor, decodeImportProofBundleCbor)),
+  }),
+  track: record({ id: must('id', of(validTrackId)), rule: orNull('rule', own<TrackRule>(canonicalTrackRule, parseTrackRule)) }),
+  track_activate: record({ trackId: must('id', of(validTrackId)), key: must('key', name), seq: must('seq', count(1)), finality: may('finality', of(isObject<ReleaseEvidence>)) }),
+  delegate: record({ alias: must('alias', name), delegation: orNull('delegation', own<DelegationRegister>(canonicalDelegation, parseDelegation)) }),
+  bind: record({ topics, domain: must('domain', domainOf), ...program, initialState: orNull('state', any) }),
+  rebind: record({
+    topics, ...program, initialState: may('state', any),
+    from: must('from', record<{ readonly programHash: string; readonly revision: number }>({ programHash: must('program', hash), revision: must('revision', count()) })),
+  }),
+  seal: record({ action: must('action', text() as Kind<SealableAction>), resource: must('resource', name) }, s => validSeal(s.action, s.resource)),
+  wrap_key: record({ wrapKeyHex: must('wrapKey', wrapKey) }),
+  member_wrap_key: record({ principalHex: must('key', key), wrapKeyHex: must('wrapKey', wrapKey) }),
+  release: record({ branch: must('branch', branch), treeRoot: must('tree', module), entry: must('entry', matching(isReleasePath)), files: must('files', files) }, r => Object.hasOwn(r.files, r.entry)),
+  unrelease: record({ branch: must('branch', branch) }),
+  route: record({ key: must('who', matching(v => ROUTE_KEY.test(v))), branch: orNull('branch', branch) }),
+  admission_mode: record({ mode: must('mode', one('attested', 'approval')) }),
+  approval_scope: record({ scope: must('scope', one('unnamed', 'every')) }),
+  decline_join: record({ principalHex: must('key', key) }),
+  approve_join: record({ principalHex: must('key', key), role: may('role', role) }),
+  default_role: record({ role: orNull('role', role) }),
+  branch_policy: record({ branch: must('branch', branch), policy: orNull('policy', own<BranchPolicy>(p => parseBranchPolicy(policyByIds(p)), parseBranchPolicy)) }),
+  quorum: record({ quorum: orNull('quorum', own<QuorumConfig>(parseQuorum, parseQuorum)) }),
+  propose: record({ nonce: must('nonce', bytes(16)), expiresAtMs: must('until', time), assertions: must('statements', list<AuthorityAssertion>({
+    write: writeStatement,
+    read: v => { const a = Array.isArray(v) && v.length === 2 ? readStatement(v[0], v[1]) : null; return a !== null && isProposable(a) ? a : undefined },
+  }, 1, MAX_PROPOSAL_ASSERTIONS)) }),
+  endorse: record({ proposalId: must('proposal', hash) }),
+  withdraw_proposal: record({ proposalId: must('proposal', hash) }),
+  guardians: record({ guardians: orNull('guardians', guardians) }),
+  recovery_request: record({ wrapKeyHex: must('wrapKey', wrapKey), label: may('label', label), attestation: may('attestation', record<JoinAttestation>(attestation, a => a.inviteId === undefined)) }),
+  recovery_share: record({ principalHex: must('key', key), sealedShare: must('share', sealedShare) }),
+  cancel_recovery: record({ principalHex: must('key', key) }),
+  recover: record({ principalHex: must('key', key) }),
+  display_name: record({ displayName: orNull('name', matching(validDisplayName)) }),
+  domain_finality: record({ domain: must('domain', domainOf), verifier: must('verifier', of((v): v is VerifierBinding => verifierBindingProblem(v) === null)) }),
+  domain_privacy: record({ domain: must('domain', domainOf), privacy: must('privacy', of((v): v is DomainPrivacy => domainPrivacyProblem(v) === null)) }),
+  domain_uses: record({ domain: must('domain', domainOf), uses: must('uses', of((v): v is readonly string[] => usesProblem(v) === null)) }),
+  registry_entry: record({
+    registry: must('registry', one('interpreter', 'proof', 'finality', 'rules', 'hook')), name: must('name', matching(v => REGISTRY_NAME.test(v))), ref: must('ref', module), profile: must('profile', text(MAX_PROFILE)),
+    body: may('body', of((v): v is Uint8Array => v instanceof Uint8Array)),
+  }),
+  authority_rules: record({
+    rules: must('rules', module), source: may('source', text(Infinity, 0)),
+    hooks: may('hooks', record<{ readonly authorize?: AuthorityHookBody; readonly post?: AuthorityHookBody }>({ authorize: may('authorize', hook), post: may('post', hook) }, h => h.authorize !== undefined || h.post !== undefined)),
+  }),
+}
+
+/** `[relation, fields]`, as a signed entry has it. */
+export function writeStatement(a: AuthorityAssertion): readonly [string, unknown] {
+  // One this version doesn't write (misspelt, or gone) is refused by name before anything is signed
+  if (!Object.hasOwn(TABLE, a.relation)) throw new TypeError(`AUTHORITY_RELATION_UNKNOWN:${String(a.relation)}`)
+  try { return [a.relation, (TABLE[a.relation] as unknown as Kind<AuthorityAssertion>).write(a)] } catch (cause) { throw new TypeError(`AUTHORITY_MALFORMED: ${a.relation}`, { cause }) }
+}
+
+/** An assertion as it was read: whoever it names by a key is named by the key's id. */
+export type Said = Exclude<AuthorityAssertion, { readonly principalHex: string } | { readonly relation: 'propose' }> | Named<Extract<AuthorityAssertion, { readonly principalHex: string }>> | SaidProposal
+type Named<A> = A extends unknown ? Omit<A, 'principalHex'> & { readonly principalHex: PrincipalId } : never
+interface SaidProposal extends Omit<Of<'propose'>, 'assertions'> { readonly assertions: readonly Said[] }
+
+/** The assertion that a statement makes, or null: it is none. */
+export function readStatement(relation: unknown, fields: unknown): Said | null {
+  if (typeof relation !== 'string' || !Object.hasOwn(TABLE, relation)) return null
+  const read = (TABLE[relation as Relation] as Kind<object>).read(fields)
+  return read === undefined ? null : { relation, ...read } as Said
+}
+
+/** Whether a value from outside can be written by `kind`, and read again. */
+export function isWritten<T>(kind: Kind<T>, v: unknown): v is T {
+  try { return kind.read(kind.write(v as T)) !== undefined } catch { return false }
+}
+/** Whether an assertion can be written, and read again. */
+export function isWritable(a: AuthorityAssertion): boolean {
+  try { return readStatement(...writeStatement(a)) !== null } catch { return false }
+}

@@ -1,6 +1,6 @@
 /* global self, WebAssembly, fetch */
 import {
-  AUTHORITY_DOMAIN, computeFactId, createBuiltinRuntime, createLog, createLogIdentity,
+  AUTHORITY_DOMAIN, createBuiltinRuntime, createLog, createLogIdentity,
   LogApplicationSession, LogService, MemoryBytesStore, sqliteProvider,
   admitAs,
 } from '@chronolog/peer-session'
@@ -19,10 +19,11 @@ const arrivals = []
 const policies = Object.keys(admissionQuery)
 
 async function factsOf(app, domain, ids) {
-  return (await app.session.peerFacts(domain, ids)).facts
+  const { entries, keys } = await app.session.peerEntries(domain, ids)
+  return { entries, keys }
 }
-async function ingest(app, domain, facts) {
-  const { rejected } = await app.session.ingestPeerFacts(domain, facts)
+async function ingest(app, domain, { entries, keys }) {
+  const { rejected } = await app.session.ingestPeerEntries(domain, entries.map(({ entry }) => entry), { keys })
   if (rejected) throw new Error('Invalid signed facts')
 }
 
@@ -44,16 +45,13 @@ async function open(genesis, policy, authority) {
 
 async function exchange(facts) {
   for (const app of Object.values(sessions)) await ingest(app, 'app', facts)
-  for (const fact of facts) {
-    const id = computeFactId(fact)
-    if (!arrivals.includes(id)) arrivals.push(id)
-  }
+  for (const { copy } of facts.entries) if (!arrivals.includes(copy)) arrivals.push(copy)
 }
 
 /** @param {{ action?: string, input?: any }} message */
 async function handle({ action, input }) {
   switch (action) {
-    case 'identity': return identity.publicKeyHex
+    case 'identity': return identity.id
     case 'create': {
       const genesis = await createLog(host, {
         creator: identity, finality: 'none',

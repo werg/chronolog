@@ -25,11 +25,11 @@ export const RESTORE_PAGE_ENTRIES = 1024
 /** The ingress rate window when a log names none. */
 export const DEFAULT_INGRESS_WINDOW_MS = 60_000
 
-/** Most roots a fork may retain when it opens. */
-export const MAX_FORK_RETAINED_ROOTS = 1024
-
 /** How far a signed service request's `issuedAtMs` may be from the service clock. */
 export const REQUEST_FRESHNESS_MS = 5 * 60_000
+
+/** Copies one `pullAfter` names at most as handed in by the asker itself. */
+export const PULL_HAVE_MAX = 128
 
 /** Entries one `pullAfter` page carries at most: a reader pages through a long domain. */
 export const PULL_PAGE_ENTRIES = 1024
@@ -43,13 +43,12 @@ export const PUT_CERTIFICATES_BATCH = 16
 /** Bytes of proofs and ids one `putCertificates` call carries at most, beyond its first certificate. */
 export const PUT_CERTIFICATES_BYTES = 512 * 1024
 
-/** Maximum facts to notarize in one submit request. */
+/** Facts one `submitEntries` request carries at most. */
 export const SUBMIT_BATCH_ENTRIES = 256
 
 /**
  * Wire bytes a session puts in one `submitEntries` call (half a hosted service's request body
- * limit), and a page of entries carries before it finishes its last statement (so a page is at
- * most twice this, plus one entry).
+ * limit), and a page of entries carries beyond its first entry.
  */
 export const LOG_BATCH_BYTES = 2 * 1024 * 1024
 
@@ -110,11 +109,6 @@ export function lockboxChunks(lockboxes: readonly GroupLockbox[], maxBytes: numb
   return out
 }
 
-/** How `lockboxPresence` names a recipient: the SHA-256 of its device key's hex, in hex. */
-export function lockboxRecipientDigest(recipientHex: string): string {
-  return bytesToHex(sha256Sync(utf8(recipientHex)))
-}
-
 export const isGrantList = (g: readonly DelegationGrant[] | Pick<DelegationViewChanges, 'set' | 'removed'>): g is readonly DelegationGrant[] => Array.isArray(g)
 
 /** A final command as `LogSession.finalCommands` reads it. */
@@ -169,8 +163,8 @@ const TAG_BLOCK_LOGS = 1024
  *  - `sealed`: for readers of the log only, the tags of entries in other domains, by domain; absent
  *    when there are none, `null` past `NOTICE_MAX_ENTRIES` or after a restore;
  *  - `lockboxes`: for readers only, when it stored key lockboxes;
- *  - `statements`: when it stored anchor statements. They are not named: a statement only a
- *    signer and the service hold reaches no link, so a linked member that took no new statement
+ *  - `votes`: when it stored votes or certificates. Where they aren't named: one that only a
+ *    voter and the service hold reaches no link, so a linked member that took no new one
  *    since the notice syncs for it. The flag says no more than the notice's coming does.
  * A listener that may not read the log (a guest of a public signal domain) gets `noticeForGuest`
  * of it: public tags only, so it learns neither the log's private domains, nor their entry ids,
@@ -182,10 +176,10 @@ export interface LogChangeNotice {
   readonly entries: readonly string[] | null
   readonly sealed?: readonly (readonly [string, readonly string[]])[] | null
   readonly lockboxes?: true
-  readonly statements?: true
+  readonly votes?: true
 }
 
 /** A change notice as a listener that may not read the log gets it: no `sealed` part, no `lockboxes`. */
 export function noticeForGuest(notice: LogChangeNotice): LogChangeNotice {
-  return { mark: notice.mark, entries: notice.entries, ...(notice.statements === true ? { statements: true } : {}) }
+  return { mark: notice.mark, entries: notice.entries, ...(notice.votes === true ? { votes: true } : {}) }
 }

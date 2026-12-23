@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import {
-  putWasiProcessDescriptor, seedStandardModules, WASI_PROCESS_DESCRIPTOR_FORMAT, WASI_PROCESS_PROFILE,
+  putWasiProcV3Descriptor, seedStandardModules, WASI_PROC_V3_DESCRIPTOR_FORMAT, WASI_PROC_V3_PROFILE,
 } from '@chronolog/materializer'
 import { MemoryBytesStore, casRef, putBlobDag, putPackageDag } from '@chronolog/records'
 import { buildInvocationWasiProcWasm } from '../../materializer/src/wasi-process-test-fixture.js'
@@ -18,13 +18,9 @@ import { put, get } from 'chronolog:cas';
 export default {
   reduce(state, tx, ctx) {
     const stdin = 'cas:sha256-' + put(tx.payload.stdin);
-    const out = derive({ fn: ctx.config.derive.descriptors[0], inputs: {
-      inputs: { stdin }, params: { args: ['echo'], env: {}, intentId: tx.opId, authorTimestampMs: tx.authorTimestampMs, pageRoots: [] },
-    }, context: null });
+    const out = derive({ fn: ctx.config.derive.descriptors[0], inputs: { args: ['echo'], stdinRef: stdin, intentId: tx.opId, timeMs: tx.authorTimestampMs }, context: null });
     if (out.rejected) return { ok: false, code: out.rejected };
-    const node = JSON.parse(get(out.stdoutRef));
-    let text = '';
-    for (let i = 0; i < node.bytesHex.length; i += 2) text += String.fromCharCode(parseInt(node.bytesHex.slice(i, i + 2), 16));
+    const text = out.stdout;
     return { ok: true, state: { runs: (state?.runs ?? 0) + 1, text } };
   },
   query(state) { return state; },
@@ -44,7 +40,7 @@ function portPair(): readonly [LogOwnerPort, LogOwnerPort] {
 
 const COUNTER = `export default { reduce(state) { return { ok: true, state: { n: (state?.n ?? 0) + 1 } } }, query(state) { return state } }`
 
-const names = (list: unknown) => ((list as { entries: { path: string }[] }).entries).map(e => e.path).sort()
+const names = (list: unknown) => (list as { path: string }[]).map(e => e.path).sort()
 
 describe('reading the machine at a past moment', () => {
   it('shows each moment as the live view showed it, before and after an rm -rf, without running a step', async context => {
@@ -52,7 +48,7 @@ describe('reading the machine at a past moment', () => {
     const alice = createLogIdentity()
     const bob = createLogIdentity()
     const genesis = await createLog(host, { creator: alice, creatorAccountId: 'alice', domains: [{ domain: 'os', isDefaultDomain: true, topics: ['vfs', 'process'] }] })
-    await admitPrincipal(host, genesis.logId, { admitter: alice, principalHex: bob.publicKeyHex, role: 'reader', accountId: 'bob' })
+    await admitPrincipal(host, genesis.logId, { admitter: alice, principalHex: bob.id, role: 'reader', accountId: 'bob' })
     type Policy = { readonly mode: 'execute' } | { readonly mode: 'claims-only'; readonly trustedSigners: ReadonlySet<string>; readonly threshold: number }
     const open = async (identity: typeof alice, policy: Policy, store = new MemoryBytesStore()) => {
       const app = await LogApplicationSession.open({ genesis, identity, host, store, syncIntervalMs: 0, derive: { policy, attest: true } })
@@ -64,8 +60,8 @@ describe('reading the machine at a past moment', () => {
     const writer = await open(alice, { mode: 'execute' }, writerStore)
     const std = await seedStandardModules(writer.cas)
     const wasm = await putBlobDag(writer.cas, buildInvocationWasiProcWasm(), 'public')
-    const descriptor = await putWasiProcessDescriptor(writer.cas, {
-      format: WASI_PROCESS_DESCRIPTOR_FORMAT, profile: WASI_PROCESS_PROFILE, program: casRef(wasm.hash), maxMemoryBytes: 1024 * 1024, maxFuel: 1_000_000,
+    const descriptor = await putWasiProcV3Descriptor(writer.cas, {
+      format: WASI_PROC_V3_DESCRIPTOR_FORMAT, profile: WASI_PROC_V3_PROFILE, program: casRef(wasm.hash), maxMemoryBytes: 1024 * 1024, maxFuel: 1_000_000,
     })
     const module = await putPackageDag(writer.cas, {
       name: 'test/process', version: '1.0.0', runtime: 'esm-quickjs', files: { 'index.mjs': PROCESS }, exports: { '.': 'index.mjs' }, builtins: ['chronolog:derive', 'chronolog:cas'],
@@ -79,7 +75,7 @@ describe('reading the machine at a past moment', () => {
     const record = async (op: LogOperation) => {
       expect((await op.materialized()).outcome).toBe('accepted')
       const view = await writer.readView()
-      moments.push({ id: op.id, root: view.stateRoot, files: names(await view.query('vfs', { query: 'list', arguments: { path: '/proj' } })), process: view.topic('process') ?? null })
+      moments.push({ id: op.id, root: view.stateRoot, files: names(await view.query('vfs', { query: 'readdir', arguments: { path: '/proj' } })), process: view.topic('process') ?? null })
       view.release()
     }
     await record(await writer.write('vfs', 'writeFile', { command: 'writeFile', arguments: { path: '/proj/a.txt', text: 'a' } }))
@@ -95,7 +91,7 @@ describe('reading the machine at a past moment', () => {
       for (const m of moments) {
         const view = await app.readViewAt({ factId: m.id })
         expect(view.at).toMatchObject({ factId: m.id, pending: [], withheld: [] })
-        expect(names(await view.query('vfs', { query: 'list', arguments: { path: '/proj' } }))).toEqual(m.files)
+        expect(names(await view.query('vfs', { query: 'readdir', arguments: { path: '/proj' } }))).toEqual(m.files)
         expect(view.topic('process') ?? null).toEqual(m.process)
         expect(view.stateRoot).toBe(m.root)
         view.release()
@@ -103,7 +99,8 @@ describe('reading the machine at a past moment', () => {
     }
     await expectMoments(writer)
     // The latest moment goes on from the live fold; the first folds one write again
-    expect((await writer.readViewAt({ factId: moments[3]!.id })).cost).toEqual({ reused: 4, folded: 0 })
+    // (four writes, and after them this device's claim on the program it compiled)
+    expect((await writer.readViewAt({ atMs: Date.now() + 1000 })).cost).toEqual({ reused: 5, folded: 0 })
     expect((await writer.readViewAt({ factId: moments[0]!.id })).cost).toEqual({ reused: 0, folded: 1 })
     // A time between writes shows the last write at or before it
     const t1 = (await writer.readViewAt({ factId: moments[1]!.id })).at.authorTimeMs
@@ -117,20 +114,20 @@ describe('reading the machine at a past moment', () => {
 
     // A branch from before the rm -rf: the files are there, and the log goes on without it
     const branch = await writer.branch({ at: { factId: moments[2]!.id } })
-    expect(names(await branch.query('vfs', { query: 'list', arguments: { path: '/proj' } }))).toEqual(['/proj/a.txt', '/proj/b.txt'])
+    expect(names(await branch.query('vfs', { query: 'readdir', arguments: { path: '/proj' } }))).toEqual(['/proj/a.txt', '/proj/b.txt'])
     expect((await branch.submit({ updates: [{ topic: 'vfs', command: 'writeFile', input: { command: 'writeFile', arguments: { path: '/proj/c.txt', text: 'c' } } }] })).accepted).toBe(true)
-    expect(names(await branch.query('vfs', { query: 'list', arguments: { path: '/proj' } }))).toEqual(['/proj/a.txt', '/proj/b.txt', '/proj/c.txt'])
-    expect(names(await writer.query('vfs', { query: 'list', arguments: { path: '/proj' } }))).toEqual([])
+    expect(names(await branch.query('vfs', { query: 'readdir', arguments: { path: '/proj' } }))).toEqual(['/proj/a.txt', '/proj/b.txt', '/proj/c.txt'])
+    expect(names(await writer.query('vfs', { query: 'readdir', arguments: { path: '/proj' } }))).toEqual([])
     await branch.close()
 
     // After reopening, and on a cold replica that takes the writer's claims: the same moments
     await writer.close()
     await expectMoments(await open(alice, { mode: 'execute' }, writerStore))
-    await expectMoments(await open(bob, { mode: 'claims-only', trustedSigners: new Set([alice.publicKeyHex]), threshold: 1 }))
+    await expectMoments(await open(bob, { mode: 'claims-only', trustedSigners: new Set([alice.id]), threshold: 1 }))
 
     // A replica that trusts no claim of this step never runs it: the step shows as pending, the
     // moment before it as it was
-    const stranger = createLogIdentity().publicKeyHex
+    const stranger = createLogIdentity().id
     const doubter = await open(bob, { mode: 'claims-only', trustedSigners: new Set([stranger]), threshold: 1 })
     const before = await doubter.readViewAt({ factId: moments[1]!.id })
     expect(before.at.pending).toEqual([])
@@ -139,7 +136,7 @@ describe('reading the machine at a past moment', () => {
     expect(step.at.pending).toEqual([{ domain: 'os', factId: moments[2]!.id, reason: expect.stringMatching(/^DERIVATION_AWAITING_ATTESTATION:/u) }])
     expect(step.at.final).toBe(false)
     expect(step.topic('process') ?? null).toEqual(moments[1]!.process)
-    expect(names(await step.query('vfs', { query: 'list', arguments: { path: '/proj' } }))).toEqual(['/proj/a.txt', '/proj/b.txt'])
+    expect(names(await step.query('vfs', { query: 'readdir', arguments: { path: '/proj' } }))).toEqual(['/proj/a.txt', '/proj/b.txt'])
     await expect(doubter.branch({ at: { factId: moments[2]!.id } })).rejects.toMatchObject({ code: 'BRANCH_AT_PENDING' })
   })
 
@@ -180,7 +177,7 @@ describe('reading the machine at a past moment', () => {
     const publicBefore = await write('open')
     // Bob reads the log only from here on
     await new Promise(resolve => setTimeout(resolve, 5))
-    await admitPrincipal(host, genesis.logId, { admitter: owner, principalHex: bob.publicKeyHex, role: 'reader', accountId: 'bob' })
+    await admitPrincipal(host, genesis.logId, { admitter: owner, principalHex: bob.id, role: 'reader', accountId: 'bob' })
     await new Promise(resolve => setTimeout(resolve, 5))
     const after = await write('notes')
     const reader = await open(bob)
@@ -198,7 +195,7 @@ describe('reading the machine at a past moment', () => {
     expect((await writer.readViewAt({ factId: before })).topic('notes')).toEqual({ n: 1 })
 
     // Removed, Bob still holds the facts and keys, and reads none of the private domain's past
-    await writer.removeMember(bob.publicKeyHex)
+    await writer.removeDevice(bob.publicKeyHex)
     await reader.caughtUp()
     await expect(reader.readViewAt({ factId: after })).rejects.toMatchObject({ code: 'TIME_TRAVEL_NO_ACCESS', access: 'now', domain: 'team' })
     expect((await reader.readViewAt({ factId: publicBefore })).at.withheld).toEqual([{ domain: 'team', access: 'now' }])
@@ -208,7 +205,7 @@ describe('reading the machine at a past moment', () => {
     const clock = { offsetMs: 0 }
     const now = () => Date.now() + clock.offsetMs
     const notary = createLogIdentity()
-    const host = new LogService({ identity: notary, store: new MemoryBytesStore(), now, autoAnchor: false })
+    const host = new LogService({ identity: notary, store: new MemoryBytesStore(), now, autoVote: false })
     const owner = createLogIdentity()
     const genesis = await createLog(host, {
       creator: owner, creatorAccountId: 'owner', finality: notaryPolicy(notary.publicKeyHex, { slackMs: 1_000, intervalMs: 0 }),
@@ -230,9 +227,9 @@ describe('reading the machine at a past moment', () => {
     const writer = await open({ identity: owner })
     const settle = async () => {
       await writer.sync()
-      await host.anchor()
+      await host.vote()
       clock.offsetMs += 1_001
-      await host.anchor()
+      await host.vote()
       await writer.sync()
       await writer.sync()
     }
@@ -276,8 +273,8 @@ describe('reading the machine at a past moment', () => {
     const stop = serveLogApplication(reader, serverPort)
     const remote = await connectLogApplication(clientPort)
     try {
-      const forged = { ...first!, claim: { ...first!.claim, throughMs: first!.throughMs + 1 } }
-      expect(await remote.keepPastCheckpoints([forged])).toEqual({ kept: [], refused: [{ domain: 'app', reason: 'CHECKPOINT_CLAIM_INVALID' }] })
+      const forged = { ...first!, votes: second!.votes }
+      expect(await remote.keepPastCheckpoints([forged])).toEqual({ kept: [], refused: [{ domain: 'app', reason: 'CHECKPOINT_STATE_INVALID' }] })
       expect(await remote.keepPastCheckpoints([first!])).toEqual({ kept: ['app'], refused: [] })
       const view = await remote.readViewAt({ atMs: first!.throughMs })
       try { expect({ n: view.topic('counter'), root: view.stateRoot, cost: view.cost }).toEqual({ ...atFirst, cost: { reused: 0, folded: 0 } }) } finally { view.release() }
@@ -288,10 +285,10 @@ describe('reading the machine at a past moment', () => {
     expect(reopened.session.pastCheckpointsOf('app').map(c => c.throughMs)).toEqual([first!.throughMs])
     expect(await seen(reopened, { atMs: first!.throughMs })).toEqual({ ...atFirst, cost: { reused: 0, folded: 0 } })
 
-    // A withdrawal after a checkpoint outdates it: the read folds from the genesis, and the fact counts for nothing
+    // A withdrawal after a checkpoint outdates it: the read folds from the genesis, without the fact
     await writer.withdraw([ids[0]!])
     await settle()
     await replay.caughtUp()
-    expect(await seen(replay, { factId: ids[5]! })).toMatchObject({ n: { n: 5 }, cost: { reused: 0, folded: 6 } })
+    expect(await seen(replay, { factId: ids[5]! })).toMatchObject({ n: { n: 5 }, cost: { reused: 0, folded: 5 } })
   })
 })

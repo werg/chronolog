@@ -23,7 +23,7 @@ async function setup(sandbox = new QuickJsSandbox()) {
   return (over: Partial<ReducerInvocationInput> = {}): Promise<ReducerInvocationResult> => sandbox.invoke({
     imports: { 'app/m': `cas:sha256-${hash}` }, builtins: {}, moduleSpecifier: 'app/m', exportName: 'default', logId: 'ab'.repeat(32),
     method: 'reduce', state: null, payload: null, tx: TX, topics: { t: null }, cas, casPartition: 'private', readOnly: false,
-    executionState: null, publicOnly: false, maxMemoryBytes: 256 * 1024 * 1024, maxFuel: 50_000_000, ...over,
+    maxMemoryBytes: 256 * 1024 * 1024, maxFuel: 50_000_000, ...over,
   })
 }
 
@@ -65,7 +65,7 @@ describe('QuickJsSandbox deterministic stack limit', () => {
     const query = (sandbox: QuickJsSandbox, topic: string) => sandbox.invoke({
       imports: { 'app/m': caller }, builtins: {}, moduleSpecifier: 'app/m', exportName: 'default', logId: 'ab'.repeat(32),
       method: 'reduce', state: null, payload: topic, tx: TX, topics: { large: null, huge: null, greedy: null }, topicBindings, cas, casPartition: 'private', readOnly: false,
-      executionState: null, publicOnly: false, maxMemoryBytes: 256 * 1024 * 1024, maxFuel: 50_000_000, reportUsage: true,
+      maxMemoryBytes: 256 * 1024 * 1024, maxFuel: 50_000_000, reportUsage: true,
     })
     const runs = []
     for (const sandbox of [new QuickJsSandbox(), new QuickJsSandbox({ vmImages: false, nestedQueryMemo: false })]) {

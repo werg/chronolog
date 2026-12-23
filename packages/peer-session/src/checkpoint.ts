@@ -1,5 +1,4 @@
 import type { BytesStore } from '@chronolog/records'
-import { bytesToHex, hexToBytes } from '@chronolog/protocol'
 import { assertKnownOptions, optionKeys } from '@chronolog/canonical'
 import { assertCheckpointLimits, exportDeviceCheckpointStream, restoreDeviceCheckpointStream, type CheckpointLimits } from './checkpoint-stream.js'
 
@@ -155,18 +154,6 @@ export async function restoreDeviceCheckpoint(
 
 export function generateCheckpointKey(): Uint8Array {
   return crypto.getRandomValues(new Uint8Array(32))
-}
-
-export function encodeCheckpointKeyHex(key: Uint8Array): string {
-  if (key.byteLength !== 32) throw fail('CHECKPOINT_KEY_INVALID', 'Checkpoint key must be 32 bytes.')
-  return bytesToHex(key)
-}
-
-export function decodeCheckpointKeyHex(hex: string): Uint8Array {
-  if (typeof hex !== 'string' || !/^[0-9a-f]{64}$/iu.test(hex)) {
-    throw fail('CHECKPOINT_KEY_INVALID', 'Checkpoint key must be 64 hexadecimal characters.')
-  }
-  return hexToBytes(hex.toLowerCase())
 }
 
 export { exportDeviceCheckpointStream, restoreDeviceCheckpointStream } from './checkpoint-stream.js'

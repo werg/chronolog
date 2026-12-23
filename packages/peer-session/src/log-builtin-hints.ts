@@ -21,18 +21,20 @@
  * - it authored a command on the topic in the last `RECENT_USE_MS` (the sessions those commands
  *   name select whose machine images), or its user acts on the topic (`session.demand`), or
  * - its derive policy runs every machine step (`execute`; attesting under `trust` does not) and the
- *   boot answer's tail (facts after the checkpoints, public domains) holds a command on the topic
+ *   boot answer's tail (entries after the checkpoints, public domains) holds a command on the topic
  *   it has not folded yet.
  * A topic that is merely bound, or that others ran (a claim from someone else), fetches nothing.
  */
-import { importedFactOf } from '@chronolog/kernel'
+import { isTemplate, templateOf } from '@chronolog/canonical'
+import { decodeAnyEntry, readEntry } from '@chronolog/kernel'
 import type { BytesStore, ContentAddressedStore } from '@chronolog/records'
 import type { BuiltinRuntime, BuiltinContentFetcher, ProvidedBuiltin } from '@chronolog/materializer/builtin-runtime'
 import type { DerivePolicy } from '@chronolog/materializer/derivation-table'
 import type { BindRegister } from './datalog-authority.js'
 import type { BootResponse, LogSession } from './log-session.js'
+import { commandTopics } from './log-session-derivations.js'
 import { bindingDerivations, DEFAULT_PROGRAM_BUILTINS } from './log-programs.js'
-import { moduleBuiltins } from './builtin-need.js'
+import { moduleBuiltins } from '@chronolog/materializer/builtin-need'
 
 /** How long a builtin this device used on a log keeps counting as recent use. */
 export const RECENT_USE_MS = 14 * 24 * 60 * 60 * 1000
@@ -116,8 +118,8 @@ export class LogBuiltinHints {
     }
     for (const entries of Object.values(response.deltaEntries)) {
       for (const entry of entries) {
-        const fact = entry.publicFact === undefined ? undefined : importedFactOf(entry.publicFact) ?? entry.publicFact
-        for (const part of fact?.parts ?? []) if (part.kind === 'command') this.#tailTopics.add(part.topic)
+        const open = entry.entry === undefined ? null : decodeAnyEntry(entry.entry)
+        if (open !== null && !('sealing' in open)) for (const topic of commandTopics(readEntry(open))) this.#tailTopics.add(topic)
       }
     }
   }
@@ -136,10 +138,10 @@ export class LogBuiltinHints {
   authored(updates: readonly { readonly topic: string; readonly input?: unknown }[]): void {
     // Remember a run even if its descriptor scan has not finished yet. Only a binding whose
     // descriptors actually identify a machine can turn this memory into an image prefetch.
-    const vm = new Set(this.#o.session.bindings().filter(b => bindingDerivations(b) !== null).map(b => b.topic))
+    const vm = new Set(this.#o.session.bindings().filter(b => bindingDerivations(b) !== null).flatMap(b => b.topics))
     let changed = false
     for (const u of updates) {
-      if (!vm.has(u.topic)) continue
+      if (!vm.has(u.topic) && !vm.has(templateOf(u.topic) ?? '')) continue
       const session = (u.input as { readonly session?: unknown } | null | undefined)?.session
       const prev = this.#memory.runs[u.topic]
       const fresh = prev !== undefined && prev.at >= this.#o.now() - RECENT_USE_MS ? prev.sessions : []
@@ -160,15 +162,18 @@ export class LogBuiltinHints {
     const runsHere = policy.mode === 'execute'
     const since = this.#o.now() - RECENT_USE_MS
     const topics: { domain: string; topic: string; state: unknown; ranSessions: string[] }[] = []
-    for (const b of this.#vmBindings()) {
-      const ran = this.#memory.runs[b.topic]
+    // Of the topics a template makes, those somebody used
+    const used = [...Object.keys(this.#memory.runs), ...this.#tailTopics]
+    const ofBinding = (b: BindRegister) => new Set(b.topics.flatMap(t => isTemplate(t) ? used.filter(u => templateOf(u) === t) : [t]))
+    for (const b of this.#vmBindings()) for (const topic of ofBinding(b)) {
+      const ran = this.#memory.runs[topic]
       const recent = ran !== undefined && ran.at >= since
       // The user acts on the topic (`demand`): it will run here soon
-      const acting = this.#o.session.demand.actsOn(b.domain, [b.topic])
-      if (!recent && !acting && !(runsHere && this.#tailTopics.has(b.topic))) continue
+      const acting = this.#o.session.demand.actsOn(b.domain, [topic])
+      if (!recent && !acting && !(runsHere && this.#tailTopics.has(topic))) continue
       let state: unknown
-      try { state = this.#o.session.getEngine(b.domain).getTopicState(b.topic) } catch { continue }
-      topics.push({ domain: b.domain, topic: b.topic, state, ranSessions: recent ? ran.sessions : [] })
+      try { state = this.#o.session.getEngine(b.domain).getTopicState(topic) } catch { continue }
+      topics.push({ domain: b.domain, topic, state, ranSessions: recent ? ran.sessions : [] })
     }
     if (topics.length === 0) return
     const items = provider.content({ logId: this.#o.logId, topics })
@@ -228,7 +233,7 @@ export class LogBuiltinHints {
       if (this.#scanned.has(b.programHash)) continue
       // In focused topic-affinity mode, skip declaring/prefetching heavy builtins (e.g. SQLite-CAS
       // or machine emulators) for unfocused topics until the user expresses interest in them.
-      if (this.#o.session.interests?.mode === 'focused' && !this.#o.session.interests.isInterested(b.topic)) continue
+      if (this.#o.session.interests?.mode === 'focused' && !b.topics.some(t => this.#o.session.interests.isInterested(t))) continue
       // The checkpoint being installed carries this program: read it from there once it binds
       if (this.#o.session.bindingsAwaitCheckpoint(b.domain)) continue
       const descriptors = bindingDerivations(b)
@@ -248,7 +253,7 @@ export class LogBuiltinHints {
       // Read the modules the program imports, each fetched alone as the walk reaches it: never the
       // rest of its import map (a map can name every standard module)
       const granted = Object.keys(b.builtins).length > 0 ? b.builtins : DEFAULT_PROGRAM_BUILTINS
-      const need = await moduleBuiltins(this.#o.cas, b.module, b.imports, granted,
+      const need = await moduleBuiltins(this.#o.cas, b.module, b.imports, Object.hasOwn(granted, 'chronolog:sqlite') ? ['chronolog:sqlite'] : [],
         hash => this.#o.session.fetchContent([hash], undefined, { links: false, signal: this.#lifetime.signal }))
       for (const name of need.builtins) found.add(name)
       if (!need.incomplete && machines.complete) this.#scanned.add(b.programHash)

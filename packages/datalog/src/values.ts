@@ -533,11 +533,15 @@ function tryEncodeValueInto(value: DatalogValue, buf: Uint8Array, off: number): 
     }
     case 'int': {
       const v = value.value
-      if (v < 0n || v > 0xffff_ffffn) return -1
-      if (off + 7 > buf.length) return -1
+      if (v < 0n || v > 0xffff_ffff_ffff_ffffn) return -1
+      if (off + 11 > buf.length) return -1
       buf[off++] = 0x82 // array(2)
       buf[off++] = 0x02 // TAG_INT = 2
-      return writeCborUintSmall(buf, off, 0, Number(v))
+      if (v <= 0xffff_ffffn) return writeCborUintSmall(buf, off, 0, Number(v))
+      // Times in milliseconds, and "no end" (2^53 - 1)
+      buf[off++] = 0x1b
+      new DataView(buf.buffer, off, 8).setBigUint64(0, v, false)
+      return off + 8
     }
     case 'bool': {
       if (off + 3 > buf.length) return -1

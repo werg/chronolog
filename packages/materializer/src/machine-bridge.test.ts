@@ -61,8 +61,6 @@ function invocation(env: Awaited<ReturnType<typeof setup>>, state: unknown, step
     payload: { emulator: `cas:sha256-${env.emulator}`, ramRoot: `cas:sha256-${env.ramRoot}`, steps },
     tx: { logId: 'a'.repeat(64), opId: 'b'.repeat(64), author: 'c'.repeat(64), authorTimestampMs: 1, operationId: 'b'.repeat(64) },
     topics: {},
-    executionState: null,
-    publicOnly: true,
     cas: env.cas,
     casPartition: 'public',
     readOnly: false,
@@ -76,7 +74,7 @@ function invocation(env: Awaited<ReturnType<typeof setup>>, state: unknown, step
 type MachineState = { snapshot: string; ramRoot: string; stops: { kind: string; cycles: number }[] }
 
 describe('chronolog:machine', () => {
-  it('reproduces the exact checkpoint and meter after a cold RAM fault in the pinned legacy reactor', async () => {
+  it('reproduces the exact checkpoint and meter after a cold RAM fault in the pinned emulator', async () => {
     const env = await setup()
     const image = new MerklePageFile({ dbRoot: env.ramRoot, cas: env.cas, partition: 'public', pageSize: MACHINE_PAGE_SIZE, onMissingCas: missing })
     image.writeFrom(12, new Uint8Array(new Uint32Array([

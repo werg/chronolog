@@ -332,18 +332,16 @@ fn restart_after_the_frontier_moves_past_a_journaled_proposal_recovers() {
         assert!(!restarted.authentications.is_empty());
     }
 
-    // A transcript journaled before verdicts were recorded still re-validates on replay.
-    let mut legacy = durable.clone();
-    let event = legacy["events"]
+    // A journaled proposal always carries its verdict.
+    let mut unjudged = durable.clone();
+    let event = unjudged["events"]
         .as_array_mut()
         .unwrap()
         .iter_mut()
         .find(|event| event["body"]["kind"] == "proposal")
         .unwrap();
     event.as_object_mut().unwrap().remove("validity");
-    let mut restarted = Engine::new();
-    assert_eq!(restarted.recover(2, legacy)["kind"], "ready");
-    assert_eq!(restarted.validations.len(), 1);
+    assert_eq!(Engine::new().recover(2, unjudged)["kind"], "invalid");
 }
 
 #[test]
@@ -816,7 +814,7 @@ fn a_proposal_waits_for_the_prevotes_of_its_own_value() {
     let (first, other) = ("11".repeat(32), "44".repeat(32));
     let mut engine = locked_on(&first);
     let answered = engine.receive(proposal_of(&other, 1, Some(0), 2));
-    assert_eq!(answered["kind"], "missing", "{answered}");
+    assert!(messages(&answered).is_empty(), "{answered}");
     let timed_out = engine.request("timeout", json!({"height":1,"round":1,"kind":"propose"}));
     assert_eq!(messages(&timed_out), [vote(1, "prevote", None, 3)]);
     // The same proposal with the answer those prevotes were for is followed
@@ -831,15 +829,16 @@ fn an_early_proposal_waits_for_them_as_well() {
     let mut engine = Engine::new();
     engine.recover(3, empty());
     engine.request("start", json!({}));
-    let early = engine.receive(proposal_of(&other, 1, Some(0), 2));
-    assert_eq!(early["kind"], "missing", "{early}");
+    engine.receive(proposal_of(&other, 1, Some(0), 2));
     for sender in [1, 2, 4] {
         engine.receive(vote(0, "prevote", Some(&first), sender));
+        engine.receive(vote(0, "precommit", None, sender));
     }
-    assert_eq!(
-        engine.receive(proposal_of(&other, 1, Some(0), 2))["kind"],
-        "missing"
-    );
+    engine.request("timeout", json!({"height":1,"round":0,"kind":"precommit"}));
+    let state = engine.request("state", json!({}));
+    assert_eq!(state["state"]["round"], 1);
+    let timed_out = engine.request("timeout", json!({"height":1,"round":1,"kind":"propose"}));
+    assert_eq!(messages(&timed_out), [vote(1, "prevote", None, 3)]);
 }
 
 #[test]
@@ -877,15 +876,8 @@ fn another_word_completes_what_a_proposal_waits_for() {
         engine
     };
     let mut engine = start();
-    assert_eq!(
-        engine.receive(proposal_of(&first, 1, Some(0), 2))["kind"],
-        "missing"
-    );
-    assert_eq!(
-        engine.receive(vote(0, "prevote", Some(&first), 2))["kind"],
-        "applied"
-    );
-    let followed = engine.receive(proposal_of(&first, 1, Some(0), 2));
+    assert!(messages(&engine.receive(proposal_of(&first, 1, Some(0), 2))).is_empty());
+    let followed = engine.receive(vote(0, "prevote", Some(&first), 2));
     assert_eq!(messages(&followed), [vote(1, "prevote", Some(&first), 3)]);
     let durable = engine.durable.clone();
     let mut again = Engine::new();

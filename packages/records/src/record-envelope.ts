@@ -1,23 +1,13 @@
-import { bytesToHex, sha256Sync, utf8 } from '@chronolog/canonical'
+import { decodeUtf8, utf8 } from '@chronolog/canonical'
 
 export const MAX_RECORD_VALUE_BYTES = 128 * 1024 * 1024
 export const MAX_RECORD_ENVELOPE_BYTES = MAX_RECORD_VALUE_BYTES + 8192
 
 export function assertRecordKey(key: string): void {
-  if (typeof key !== 'string' || key.length === 0 || key.length > 4096) throw new Error('OPFS_KEY_INVALID')
-}
-
-export function recordFilenameSync(key: string): string {
-  assertRecordKey(key)
-  return 'value-' + bytesToHex(sha256Sync(utf8(key)))
-}
-
-export async function recordFilename(key: string): Promise<string> {
-  return recordFilenameSync(key)
+  if (typeof key !== 'string' || key.length === 0 || key.length > 4096) throw new Error('RECORD_KEY_INVALID')
 }
 
 const RECORD_FORMAT = 2
-const keyDecoder = new TextDecoder('utf-8', { fatal: true })
 let crcTable: Uint32Array | undefined
 
 /** CRC-32 (IEEE) — integrity check against storage corruption (not an adversarial MAC). */
@@ -47,7 +37,7 @@ export function encodeRecordValueSync(key: string, bytes: Uint8Array): Uint8Arra
   assertRecordKey(key)
   if (bytes.length > MAX_RECORD_VALUE_BYTES) throw new Error('BYTES_STORE_VALUE_LIMIT')
   const keyBytes = utf8(key)
-  if (keyBytes.length > 0xffff) throw new Error('OPFS_KEY_INVALID')
+  if (keyBytes.length > 0xffff) throw new Error('RECORD_KEY_INVALID')
   const raw = new Uint8Array(1 + 2 + keyBytes.length + 4 + bytes.length)
   const view = new DataView(raw.buffer)
   raw[0] = RECORD_FORMAT
@@ -68,7 +58,7 @@ export function decodeRecordEntrySync(raw: Uint8Array, corruptionCode: string): 
     const view = new DataView(raw.buffer, raw.byteOffset, raw.byteLength)
     const keyLen = view.getUint16(1)
     if (7 + keyLen > raw.length) throw new Error(corruptionCode)
-    const key = keyDecoder.decode(raw.subarray(3, 3 + keyLen))
+    const key = decodeUtf8(raw.subarray(3, 3 + keyLen))
     assertRecordKey(key)
     const value = raw.slice(7 + keyLen)
     if (view.getUint32(3 + keyLen) !== crc32(value)) throw new Error(corruptionCode)
@@ -87,8 +77,4 @@ export function decodeRecordValueSync(key: string, raw: Uint8Array, corruptionCo
 
 export async function decodeRecordValue(key: string, raw: Uint8Array, corruptionCode: string): Promise<Uint8Array> {
   return decodeRecordValueSync(key, raw, corruptionCode)
-}
-
-export async function decodeRecordEntry(raw: Uint8Array, corruptionCode: string): Promise<{ key: string; value: Uint8Array }> {
-  return decodeRecordEntrySync(raw, corruptionCode)
 }

@@ -43,10 +43,9 @@ survives nested queries, application catch blocks and worker transport. An impor
 does not authorize remains a deterministic program rejection.
 
 One log currently supplies one atomic application owner, `application`. Named reducer topics are
-components within it. A transaction can inspect immutable `tx.request`, `tx.requestKey`, `tx.intent`,
+components within it. A transaction can inspect immutable `tx.intent`,
 `tx.updates`, its zero-based `tx.updateIndex`, and the
-working state of earlier component updates. Rejection discards all application writes and new intentions. A
-successful alternative conflict handler (`onConflict`) produces an accepted result.
+working state of earlier component updates. Rejection discards all application writes and new intentions.
 
 A logical request has a signed log/owner, immutable public or encrypted-group scope, author and command ID. Receipts preserve its canonical key across fork partition projections. Equivalent retries do not duplicate
 effects; conflicting semantic input under the same key is rejected. Effect IDs use that logical

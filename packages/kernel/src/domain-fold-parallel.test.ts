@@ -1,7 +1,6 @@
 import { describe, expect, it } from 'vitest'
-import { perfCounters, resetPerfCounters } from '@chronolog/canonical'
-import { mldsa65PublicKeyFromSeedSync } from '@chronolog/crypto'
-import { computeFactId, signFact, type SignedFact } from './codec.js'
+import { entryBy } from './entry.fixture.js'
+import type { LogEntry } from './log-entry.js'
 import { DomainFoldEngine, type FoldRow, ProgramRejectedError, RESULT_MAX_BYTES, type AuthorityOracle, type DomainProgram } from './domain-fold.js'
 import { DEFAULT_COST_SCHEDULE } from './fuel.js'
 
@@ -13,20 +12,15 @@ const PROG = '2'.repeat(64)
 const SRC = '3'.repeat(64)
 const DST = '4'.repeat(64)
 const seed = new Uint8Array(32).fill(33)
-const author = mldsa65PublicKeyFromSeedSync(seed)
 const oracle = (writable: (topic: string) => boolean = () => true): AuthorityOracle => ({
   can: (_p, action, resource) => action !== 'write' || writable(resource),
   isSealed: () => false,
   fuelBudget: () => ({ mode: 'metered', max: 1_000_000 }),
 })
 
-const fact = (n: number, parts: readonly { topic: string; command: string; input?: unknown }[]): SignedFact => signFact({
-  v: 1, author, authorTime: 1000 + n, target: { kind: 'log', logId: LOG_ID }, label: 'public',
-  parts: parts.map(p => ({ kind: 'command' as const, topic: p.topic, command: p.command, input: p.input ?? { n } })),
-  nonce: new TextEncoder().encode(`p${n}`),
-}, seed)
+const fact = (n: number, parts: readonly { topic: string; command: string; input?: unknown }[]): LogEntry => entryBy(seed, 1000 + n, { commands: parts.map(p => ({ topic: p.topic, command: p.command, input: p.input ?? { n } })) })
 
-const batch = (facts: readonly SignedFact[], authority = oracle()): FoldRow[] => facts.map(fact => ({ fact, authority, authorityPosition: 0, timeMs: 0 }))
+const batch = (facts: readonly LogEntry[], authority = oracle()): FoldRow[] => facts.map(entry => ({ entry, authority, authorityPosition: 0 }))
 
 /** An engine over `topics` whose one program appends each command (`starts` records the order calls begin). */
 function appending(topics: readonly string[], flags: { parallel: boolean }, costSchedule = DEFAULT_COST_SCHEDULE) {
@@ -48,36 +42,40 @@ function appending(topics: readonly string[], flags: { parallel: boolean }, cost
 }
 
 describe('DomainFoldEngine: the parallel window', () => {
-  it('hashes an author\'s key once, not in every plan and fold', async () => {
-    const mine = new Uint8Array(32).fill(77), key = mldsa65PublicKeyFromSeedSync(mine)
-    const facts = [1, 2, 3].map(n => signFact({ v: 1, author: key, authorTime: 1000 + n, target: { kind: 'log', logId: LOG_ID }, label: 'public',
-      parts: [{ kind: 'command', topic: 'a', command: `a${n}`, input: {} }], nonce: new TextEncoder().encode(`k${n}`) }, mine))
-    const { e } = appending(['a'], { parallel: true })
-    resetPerfCounters()
-    await e.fold(batch(facts))
-    expect(e.getTopicState('a')).toEqual(['a1', 'a2', 'a3'])
-    const bytes = perfCounters()['sha256Sync.bytes'] ?? 0
-    expect(bytes).toBeGreaterThan(key.length)
-    expect(bytes).toBeLessThan(2 * key.length)
-  })
-
   it('runs the facts after a conflicting one while it waits for its turn, as serial folding would end', async () => {
     const facts = [fact(1, [{ topic: 'a', command: 'slow-a1' }]), fact(2, [{ topic: 'a', command: 'a2' }]), fact(3, [{ topic: 'b', command: 'b3' }])]
     const par = appending(['a', 'b'], { parallel: true }), ser = appending(['a', 'b'], { parallel: false })
     expect(await par.e.fold(batch(facts))).toEqual(await ser.e.fold(batch(facts)))
     expect(par.e.exportState()).toEqual(ser.e.exportState())
-    expect(par.e.computeStateRoot()).toBe(ser.e.computeStateRoot())
+    expect(par.e.exportState()).toEqual(ser.e.exportState())
     // b3 started before a2, which waited for a1 to commit, and each ran once
     expect(par.starts.indexOf('b3')).toBeLessThan(par.starts.indexOf('a2'))
     expect(par.starts.filter(c => c === 'a2')).toHaveLength(1)
     expect(par.e.getTopicState('a')).toEqual(['slow-a1', 'a2'])
   })
 
+  it('a program that took the last writes before another fact changed them, and reads them after, runs again', async () => {
+    const facts = [fact(1, [{ topic: 'a', command: 'write' }]), fact(2, [{ topic: 'b', command: 'look' }])]
+    const run = async (parallel: boolean) => {
+      const e = new DomainFoldEngine({ domain: 'app', label: 'public', topics: ['a', 'b'], logId: LOG_ID })
+      e.registerProgram({ hash: PROG, parallel, async reduce(_state, command, _input, ctx) {
+        const { topics } = ctx.foldHeads(), programs = ctx.readableTopics()
+        await new Promise(resolve => setTimeout(resolve, command === 'look' ? 20 : 0))
+        return { state: command === 'look' ? [topics.get('a') ?? null, programs.a] : command }
+      } })
+      for (const t of ['a', 'b']) e.bindInitial(t, PROG, null)
+      await e.fold(batch(facts))
+      return e.getTopicState('b')
+    }
+    expect(await run(true)).toEqual([facts[0]!.id, 'write'])
+    expect(await run(true)).toEqual(await run(false))
+  })
+
   it('judges each fact at its own position, whichever others run with it', async () => {
     const facts = [1, 2, 3].map(n => fact(n, [{ topic: `t${n}`, command: `c${n}` }]))
     // The author may write until position 2: the third fact is refused, the first two are not
     const until: AuthorityOracle = { ...oracle(), can: (_p, action, _r, position) => action !== 'write' || position <= 2 }
-    const rows = facts.map((f, i): FoldRow => ({ fact: f, authority: until, authorityPosition: i + 1, timeMs: 0 }))
+    const rows = facts.map((f, i): FoldRow => ({ entry: f, authority: until, authorityPosition: i + 1 }))
     const par = appending(['t1', 't2', 't3'], { parallel: true }), one = appending(['t1', 't2', 't3'], { parallel: true })
     const together = await par.e.fold(rows)
     const apart = []
@@ -99,7 +97,7 @@ function applying(flags: { parallel: boolean }) {
       await Promise.resolve()
       ctx.meter.charge('wasmOps', 3)
       const { applies, value } = input as { applies?: string[]; value: unknown }
-      return { state: { last: value, opId: ctx.intentId, staged: value, n: ((state as { n?: number }).n ?? 0) + 1 }, ...(applies !== undefined ? { applies } : {}) }
+      return { state: { last: value, opId: ctx.factId, staged: value, n: ((state as { n?: number }).n ?? 0) + 1 }, ...(applies !== undefined ? { applies } : {}) }
     },
   })
   e.registerProgram({
@@ -112,7 +110,7 @@ function applying(flags: { parallel: boolean }) {
       if (command === 'applyFrom') {
         const source = (input as { arguments: { topic: string } }).arguments.topic
         const staged = ctx.readTopic(source) as { staged: unknown; opId: string }
-        if (staged.opId !== ctx.intentId) throw new ProgramRejectedError('dst:nothing_to_apply')
+        if (staged.opId !== ctx.factId) throw new ProgramRejectedError('dst:nothing_to_apply')
         if (staged.staged === 'deny') throw new ProgramRejectedError('dst:denied')
         expect(ctx.updates[ctx.updateIndex]).toMatchObject({ topic: ctx.topic, command: 'applyFrom' })
         return { state: [...list, staged.staged] }
@@ -132,11 +130,11 @@ describe('DomainFoldEngine: derived applies', () => {
     const f = fact(1, [{ topic: 'src', command: 'run', input: { applies: ['dst'], value: 'v1' } }])
     const res = await e.fold(batch([f]))
     expect(res).toHaveLength(1)
-    expect(res[0]).toMatchObject({ topic: 'src', status: 'accepted', partIndex: 0 })
+    expect(res[0]).toMatchObject({ topic: 'src', status: 'accepted', index: 0 })
     // The part's fuel covers its apply: 5 + 3 for the run, 5 + 2 for the apply
     expect(calls).toEqual(['src:run', 'dst:applyFrom'])
     expect(e.getTopicState('dst')).toEqual(['v1'])
-    expect(e.getTopicLastOp('dst')).toBe(computeFactId(f))
+    expect(e.getTopicLastOp('dst')).toBe(f.id)
     expect(e.getTopicLastOp('other')).toBeNull()
   })
 
@@ -148,10 +146,10 @@ describe('DomainFoldEngine: derived applies', () => {
     ] as const
     for (const [name, f, authority, reason] of cases) {
       const { e } = applying({ parallel: false })
-      const before = e.computeStateRoot()
+      const before = e.exportState()
       const res = await e.fold(batch([f], authority))
       expect(res.map(o => [o.status, o.reason]), name).toEqual([['rejected', reason]])
-      expect(e.computeStateRoot(), name).toBe(before)
+      expect(e.exportState(), name).toEqual(before)
       expect(e.getTopicState('src'), name).toEqual({})
       expect(e.getTopicState('dst'), name).toEqual([])
       expect(e.getTopicLastOp('dst'), name).toBeNull()
@@ -200,13 +198,13 @@ function answering(flags: { parallel: boolean }) {
 
 describe('DomainFoldEngine: results', () => {
   const run = (n: number, command = 'run') => fact(n, [{ topic: 'os', command }])
-  const both = async (...folds: SignedFact[][]) => {
+  const both = async (...folds: LogEntry[][]) => {
     const par = answering({ parallel: true }), ser = answering({ parallel: false })
     for (const facts of folds) {
       par.calls.length = 0
       expect(await par.e.fold(batch(facts))).toEqual(await ser.e.fold(batch(facts)))
       expect(par.e.exportState()).toEqual(ser.e.exportState())
-      expect(par.e.computeStateRoot()).toBe(ser.e.computeStateRoot())
+      expect(par.e.exportState()).toEqual(ser.e.exportState())
     }
     return par
   }
@@ -219,15 +217,15 @@ describe('DomainFoldEngine: results', () => {
     expect(e.getTopicResults('os').map(r => (r.result as { command: string }).command)).toEqual(['run11', 'run12', 'run13'])
     expect(e.getTopicState('os')).toEqual({ accounts: 0 })
     // Part of the outcome while the topic keeps it
-    expect(e.getOutcome(computeFactId(facts[3]!), 0)).toMatchObject({ status: 'accepted', result: { command: 'run13' } })
-    expect(e.getOutcome(computeFactId(facts[0]!), 0)).not.toHaveProperty('result')
+    expect(e.getOutcome(facts[3]!.id, 0)).toMatchObject({ status: 'accepted', result: { command: 'run13' } })
+    expect(e.getOutcome(facts[0]!.id, 0)).not.toHaveProperty('result')
     // An engine that goes on from the exported state has them, under the same root
     const next = answering({ parallel: true }).e
     next.importState(e.exportState())
     expect(next.getTopicResults('os')).toEqual(e.getTopicResults('os'))
-    expect(next.computeStateRoot()).toBe(e.computeStateRoot())
+    expect(next.exportState()).toEqual(e.exportState())
     next.importState({ ...e.exportState(), results: [] })
-    expect(next.computeStateRoot()).not.toBe(e.computeStateRoot())
+    expect(next.exportState()).not.toEqual(e.exportState())
   })
 
   it('runs a command again behind a change of the state it read, however it went before', async () => {
@@ -265,7 +263,7 @@ describe('DomainFoldEngine: results', () => {
   it('refuses a result too large to keep, and it changes nothing', async () => {
     const large = run(2, 'large')
     const { e } = await both([run(1), large])
-    expect(e.getOutcome(computeFactId(large), 0)).toMatchObject({ status: 'rejected', reason: 'RESULT_TOO_LARGE: os' })
+    expect(e.getOutcome(large.id, 0)).toMatchObject({ status: 'rejected', reason: 'RESULT_TOO_LARGE: os' })
     expect(e.getTopicResults('os')).toHaveLength(1)
   })
 })

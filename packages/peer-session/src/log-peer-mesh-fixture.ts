@@ -5,7 +5,7 @@
  * through the relay, pushed as a deployed service pushes them), negotiation, lanes and fact
  * protocol run on it.
  */
-import { assertKnownOptions, optionKeys, utf8 } from '@chronolog/canonical'
+import { assertKnownOptions, optionKeys, utf8, type PrincipalId } from '@chronolog/canonical'
 import { QuickJsSandbox } from '@chronolog/materializer'
 import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
 import { afterEach, expect } from 'vitest'
@@ -19,7 +19,7 @@ import { serveWorkerWebRtcConnections, type WorkerWebRtcServer } from './worker-
 export type Identity = ReturnType<typeof createLogIdentity>
 
 /** Service calls that pull facts: a paused device's are refused, so whatever it gets came over links. */
-const PULLS = new Set<string>(['pullAfter', 'getEntriesByFactIds', 'reconcileUnsequenced', 'boot'])
+const PULLS = new Set<string>(['pullAfter', 'entriesNamed', 'reconcileUnsequenced', 'boot'])
 
 export interface Gate {
   paused: boolean
@@ -47,10 +47,10 @@ export interface Gate {
  * each signal as its listener may see it (`LogService.signalFor`).
  */
 function pushHub(service: LogService) {
-  const watchers = new Set<{ logId: string; signerHex: string; signerId: string; push: (signals: readonly RelayedSignal[]) => void }>()
+  const watchers = new Set<{ logId: string; signerHex: PrincipalId; push: (signals: readonly RelayedSignal[]) => void }>()
   service.signalListener = (logId, signal) => {
     for (const w of watchers) {
-      if (w.logId !== logId || signal.from === w.signerId || (signal.to !== null && signal.to !== w.signerId)) continue
+      if (w.logId !== logId || signal.from === w.signerHex || (signal.to !== null && signal.to !== w.signerHex)) continue
       void service.signalFor(logId, w.signerHex, signal).then(seen => { if (seen !== null && watchers.has(w)) w.push([seen]) }, () => undefined)
     }
   }
@@ -90,7 +90,7 @@ function gatedHost(service: LogService, watchers: ReturnType<typeof pushHub>, ga
     onSignals({ ...first, signals: relayed(first.signals) })
     let cursor = first.cursor
     const w = {
-      logId: request.logId, signerHex: first.signerHex, signerId: first.signerId,
+      logId: request.logId, signerHex: first.signerHex,
       push: (signals: readonly RelayedSignal[]) => {
         cursor = Math.max(cursor, ...signals.map(x => x.seq))
         // Pushed after the send returns, as over a socket
@@ -106,7 +106,7 @@ function gatedHost(service: LogService, watchers: ReturnType<typeof pushHub>, ga
     })
     watchers.delete(w)
   }
-  return methods as unknown as LogServiceApi
+  return { ...methods, address: service.address } as unknown as LogServiceApi
 }
 
 export const SECRET = 'c3'.repeat(32)
@@ -193,7 +193,7 @@ export async function meshPage(n: number, options: MeshPageOptions = {}): Promis
   for (let i = 1; i < n; i++) {
     const writer = i <= writers
     await admitPrincipal(service, genesis.logId, {
-      admitter: owner, principalHex: identities[i]!.publicKeyHex, role: writer ? 'writer' : 'reader',
+      admitter: owner, principalHex: identities[i]!.id, role: writer ? 'writer' : 'reader',
       ...(writer ? { also: [{ role: 'reader', target: `keys:${SECRET}` }] } : {}),
     })
   }
@@ -270,8 +270,8 @@ export async function meshPage(n: number, options: MeshPageOptions = {}): Promis
 
 /** The network's links as index pairs, and what the ring overlay wants among `members`. */
 export function expectedLinks(page: Page, members: readonly number[], max = 8): string[] {
-  const keys = members.map(i => page.identities[i]!.publicKeyHex)
-  const index = new Map(members.map(i => [page.identities[i]!.publicKeyHex, i]))
+  const keys = members.map(i => page.identities[i]!.id)
+  const index = new Map(members.map(i => [page.identities[i]!.id, i]))
   const out = new Set<string>()
   for (const key of keys) {
     for (const peer of wantedNeighbours(key, keys, max)) {

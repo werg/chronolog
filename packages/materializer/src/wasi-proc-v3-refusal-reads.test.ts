@@ -23,7 +23,6 @@ const CRASH_IF_MISSING = program('(if (call $missing) (then (unreachable)))')
 const EXIT = program('')
 const REFUSED = Uint8Array.of(0, 0x61, 0x73, 0x6d, 1, 0, 0, 0, 0xff)
 
-
 describe('what a refused one-shot run read', () => {
   it.each([
     ['a crash', 'wasi:trapped', CRASH_IF_MISSING, EXIT, 0],

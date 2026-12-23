@@ -7,22 +7,21 @@
  */
 import type { MachineWorkingSet } from './machine-bridge.js'
 import { perfCount, perfCounters, resetPerfCounters } from '@chronolog/canonical'
-import { kernelComputeTasks, runComputeTask, WorkerJetRegistry, type ComputeTask } from '@chronolog/kernel'
+import { kernelComputeTasks, lazyRecord, runComputeTask, WorkerJetRegistry, type ComputeTask } from '@chronolog/kernel'
 import { DEFAULT_RUNTIME_MANIFEST, type JsonValue } from '@chronolog/protocol'
 import { preloadMLDSA65 } from '@chronolog/protocol/primitives'
 import { ContentAddressedStore, type BytesStore, type BytesStoreEntry, type CasPartition } from '@chronolog/records'
 import { BuiltinRuntime, type BuiltinProvider, type MachineBuiltinDriver } from './builtin-runtime.js'
 import type { DeriveHost } from './derive-bridge.js'
 import type { DerivationJobEnv } from './derivation-job.js'
+import type * as Continuations from './wasm-continuation-prototype.js'
 import type { WasiProcessVerifierSource } from './wasi-process-verifier.js'
 import { MACHINE_BUILTIN_ID } from './machine-bridge.js'
 import { HostReadPendingError, QuickJsSandbox, type QuickJsSandboxOptions, type ReducerInvocationInput, type SqliteBuiltinDriver } from './quickjs-sandbox.js'
 import {
   fromWireError, parseCasStoreKey, toWireError,
-  type FromWorker, type HostRead, type HostReadKind, type HostReadReply, type ReducerWorkerEndpoint, type ToWorker, type WireDurablePut, type WireInvocation, type WirePut, type WireSandboxOptions, type WireTopics,
+  type FromWorker, type HostRead, type HostReadKind, type HostReadReply, type ReducerWorkerEndpoint, type ToWorker, type WireDurablePut, type WireInvocation, type WirePut, type WireSandboxOptions, type WireTopic, type WireTopics,
 } from './reducer-host.js'
-import { installCompiledWasmContinuation, setWasmContinuationCompiledListener } from './wasm-continuation-prototype.js'
-import { installStreamedMerkleMemory } from './wasi-proc-v3-quantum.js'
 
 /** The worker's end of its channel (`self` in a browser Worker, `parentPort` in Node). */
 export interface ReducerWorkerPort {
@@ -67,15 +66,16 @@ export class HostReads {
   }
 
   /**
-   * A synchronous read: the value the session answered, the error its callback threw (thrown here,
-   * where the callback would have thrown in process), or, not asked yet, `HostReadPendingError`:
-   * the attempt ends, `load` runs, and the call runs again.
+   * A synchronous read: the value the session answered, or, not asked yet, `HostReadPendingError`:
+   * the attempt ends, the session is asked, and the call runs again, or ends with the session's error.
    */
   read(read: HostRead): unknown {
     const reply = this.peek(read)
-    if (reply === undefined) throw new HostReadPendingError(read.kind, async () => { await this.load(read) })
-    if ('error' in reply) throw fromWireError(reply.error)
-    return reply.value
+    if (reply !== undefined && 'value' in reply) return reply.value
+    throw new HostReadPendingError(read.kind, async () => {
+      const answered = await this.load(read)
+      if ('error' in answered) throw fromWireError(answered.error)
+    })
   }
 
   /** A topic's state. One the session cannot load ends the call, as in process: the program never sees why. */
@@ -94,7 +94,7 @@ export class HostReads {
  * The sandbox-side proxy of each invocation host-read kind: the invocation field it stands in for.
  * (`topicQuery` is a job's, `JOB_READ_PROXIES`; `builtin` is asked by the worker's own runtime.)
  */
-export const HOST_READ_PROXIES: { readonly [K in 'derive' | 'localView']: (reads: HostReads) => Partial<ReducerInvocationInput> } = Object.freeze({
+export const HOST_READ_PROXIES: { readonly [K in 'derive']: (reads: HostReads) => Partial<ReducerInvocationInput> } = Object.freeze({
   derive: (reads: HostReads): Partial<ReducerInvocationInput> => {
     const derive: DeriveHost = {
       // Known once the session resolved it; until then the sandbox ends the attempt and resolves
@@ -109,9 +109,6 @@ export const HOST_READ_PROXIES: { readonly [K in 'derive' | 'localView']: (reads
     }
     return { derive }
   },
-  localView: (reads: HostReads): Partial<ReducerInvocationInput> => ({
-    localViewReader: (domain: string, view: string, key: string) => reads.read({ kind: 'localView', payload: { domain, view, key } }) as JsonValue | undefined,
-  }),
 })
 
 /** The job-side proxy of each job host-read kind: the `DerivationJobEnv` field it stands in for. */
@@ -130,8 +127,8 @@ export const JOB_READ_PROXIES: { readonly [K in 'topicQuery' | 'programBuild' | 
         if ('error' in reply) throw fromWireError(reply.error)
         return typeof reply.value === 'string' ? reply.value : undefined
       },
-      built: async (key: string, programRef: string) => {
-        const reply = await reads.load({ kind: 'programBuild', payload: { key, programRef } })
+      built: async (key: string, programRef: string, format: string) => {
+        const reply = await reads.load({ kind: 'programBuild', payload: { key, programRef, format } })
         if ('error' in reply) throw fromWireError(reply.error)
       },
     },
@@ -183,26 +180,31 @@ class WorkerCas extends ContentAddressedStore {
 }
 
 interface Mirror {
-  readonly topics: Map<string, JsonValue>
-  keys: readonly string[]
+  readonly topics: Map<string, WireTopic>
   imports: ReducerInvocationInput['imports']
   builtins: ReducerInvocationInput['builtins']
-  topicBindings: ReducerInvocationInput['topicBindings'] | undefined
 }
 
-function applyTopics(map: Map<string, JsonValue>, keys: readonly string[], wire: WireTopics, host: HostReads): { readonly record: Record<string, JsonValue>; readonly keys: readonly string[] } {
-  for (const name of wire.del) map.delete(name)
-  for (const [name, value] of wire.set) map.set(name, value)
-  const order = wire.keys ?? keys
-  const record: Record<string, JsonValue> = {}, ask = new Set(wire.ask)
-  for (const name of order) {
-    // Bind this invocation to its own cut, even while another call updates
-    // the worker mirror. A cold key exists but is read only on demand.
-    Object.defineProperty(record, name, map.has(name) && !ask.has(name)
-      ? { enumerable: true, value: map.get(name) }
-      : { enumerable: true, get: () => host.topicState(name) })
+/** A call's topics and their programs: from the mirror as it is now, even while another call updates it, and asked for where it has none. */
+function callTopics(mirror: Mirror, wire: WireTopics, host: HostReads, read: Set<string>): Required<Pick<ReducerInvocationInput, 'topics' | 'topicBindings'>> {
+  for (const name of wire.del) mirror.topics.delete(name)
+  for (const [name, topic] of wire.set) mirror.topics.set(name, topic)
+  const held = new Map(mirror.topics)
+  let listed: ReadonlyMap<string, WireTopic> | undefined
+  const list = (): ReadonlyMap<string, WireTopic> => listed ??= wire.all ? held
+    : new Map(host.read({ kind: 'topicList', payload: {} }) as readonly (readonly [string, WireTopic])[])
+  const at = (name: string): WireTopic => {
+    const topic = held.get(name)
+    if (topic !== undefined) { read.add(name); return topic }
+    // The session learns of every topic the call asked for, one that isn't there too
+    if (wire.all) { read.add(name); return { exists: false, value: null } }
+    return listed?.get(name) ?? (host.read({ kind: 'topicState', payload: { name } }) as WireTopic)
   }
-  return { record, keys: order }
+  function* names(): Iterable<string> { for (const [name, topic] of list()) if (topic.exists) yield name }
+  return {
+    topics: lazyRecord({ has: name => at(name).exists, names, get: name => at(name).value }),
+    topicBindings: lazyRecord({ has: name => at(name).binding !== undefined, names, get: name => at(name).binding! }),
+  }
 }
 
 /** The compute tasks a reducer worker serves (`{ t: 'compute' }`): the kernel's. */
@@ -309,21 +311,29 @@ export function serveReducerWorker(port: ReducerWorkerPort, options: ServeReduce
     return sets === undefined ? {} : { workingSets: sets }
   }
 
+  /** The mirrored topics each call read since it last told the session. */
+  const topicsReadOf = new Map<number, Set<string>>()
+  const takeTopics = (id: number): readonly string[] => {
+    const read = topicsReadOf.get(id), names = [...read ?? []]
+    read?.clear()
+    return names
+  }
+  const lastTopics = (id: number): { topics: readonly string[] } => { const topics = takeTopics(id); topicsReadOf.delete(id); return { topics } }
+
   /** Ask the session a host read of call `id`. */
   const ask = (id: number) => (read: HostRead): Promise<HostReadReply> => new Promise(resolve => {
     const rid = ++nextRid
     asks.set(rid, resolve)
-    post({ t: 'read', rid, id, read })
+    post({ t: 'read', rid, id, read, topics: takeTopics(id) })
   })
 
   const decode = (id: number, wire: WireInvocation, mirror: Mirror, cas: ContentAddressedStore, reads: Set<string>): ReducerInvocationInput => {
     if (wire.imports !== undefined) mirror.imports = wire.imports
     if (wire.builtins !== undefined) mirror.builtins = wire.builtins
-    if (wire.topicBindings !== undefined) mirror.topicBindings = wire.topicBindings ?? undefined
-    const hostReads = new HostReads(ask(id))
-    const topics = applyTopics(mirror.topics, mirror.keys, wire.topics, hostReads)
-    mirror.keys = topics.keys
-    const state = 'topic' in wire.state ? mirror.topics.get(wire.state.topic)! : wire.state.value
+    const hostReads = new HostReads(ask(id)), topicsRead = new Set<string>()
+    topicsReadOf.set(id, topicsRead)
+    const { topics, topicBindings } = callTopics(mirror, wire.topics, hostReads, topicsRead)
+    const state = 'topic' in wire.state ? mirror.topics.get(wire.state.topic)!.value : wire.state.value
     // Proxies for the session callbacks the invocation offers; their answers last the whole call
     let hosted: Partial<ReducerInvocationInput> = {}
     if (wire.hostReads.length > 0) {
@@ -337,9 +347,9 @@ export function serveReducerWorker(port: ReducerWorkerPort, options: ServeReduce
       ...hosted,
       imports: mirror.imports,
       builtins: mirror.builtins,
-      ...(mirror.topicBindings === undefined ? {} : { topicBindings: mirror.topicBindings }),
+      ...(wire.bound ? { topicBindings } : {}),
       state,
-      topics: topics.record,
+      topics,
       cas,
       ...(wire.observeReads ? { onCasRead: (hash: string) => { reads.add(hash) } } : {}),
       // A function never crosses: the sets go back with the call's answer
@@ -352,7 +362,7 @@ export function serveReducerWorker(port: ReducerWorkerPort, options: ServeReduce
     const reads = new Set<string>()
     let value: unknown, error: ReturnType<typeof toWireError> | undefined
     try { value = await call(reads) } catch (cause) { error = toWireError(cause) }
-    post({ t: 'done', id, ...(error === undefined ? { value } : { error }), puts: [], reads: [...reads], ...takeWorkingSets(id), perf: {} })
+    post({ t: 'done', id, ...(error === undefined ? { value } : { error }), puts: [], reads: [...reads], ...lastTopics(id), ...takeWorkingSets(id), perf: {} })
   }
 
   /** Run one call with `cas` recording its writes (a job's durable ones too); reply with value or error, writes, reads, perf. */
@@ -379,8 +389,20 @@ export function serveReducerWorker(port: ReducerWorkerPort, options: ServeReduce
     resetPerfCounters()
     const puts = [...recorded.values()]
     const report = jets.take()
-    post({ t: 'done', id, ...(error === undefined ? { value } : { error }), puts, ...(job ? { durable } : {}), reads: [...reads], ...takeWorkingSets(id), perf, ...(report === undefined ? {} : { jets: report }) },
+    post({ t: 'done', id, ...(error === undefined ? { value } : { error }), puts, ...(job ? { durable } : {}), reads: [...reads], ...lastTopics(id), ...takeWorkingSets(id), perf, ...(report === undefined ? {} : { jets: report }) },
       [...puts.map(put => put.bytes.buffer as ArrayBuffer), ...durable.map(put => put.bytes.buffer as ArrayBuffer)])
+  }
+
+  /** What runs a process loads with the first one. A worker tells its host of each program it compiled. */
+  let continuationModule: Promise<typeof Continuations> | undefined
+  const continuations = (): Promise<typeof Continuations> => {
+    const loading = continuationModule ??= import('./wasm-continuation-prototype.js').then(module => {
+      if (!loopback) module.setWasmContinuationCompiledListener((moduleHash, compiled) => { post({ t: 'wasm-continuation', moduleHash, module: compiled }) })
+      return module
+    })
+    // One that did not load is asked for again
+    loading.catch(() => { if (continuationModule === loading) continuationModule = undefined })
+    return loading
   }
 
   const handle = async (message: Exclude<ToWorker, { t: 'cas' }>): Promise<void> => {
@@ -389,14 +411,14 @@ export function serveReducerWorker(port: ReducerWorkerPort, options: ServeReduce
         if (message.module !== sqliteModule) { sqliteModule = message.module; sqlite = null }
         return
       case 'wasm-continuation':
-        installCompiledWasmContinuation(message.moduleHash, message.module)
+        (await continuations()).installCompiledWasmContinuation(message.moduleHash, message.module)
         return
       case 'merkle-memory':
-        installStreamedMerkleMemory(message.rootHash, message.bytes, message.leafPages)
+        (await import('./wasi-proc-v3-quantum.js')).installStreamedMerkleMemory(message.rootHash, message.bytes, message.leafPages)
         return
       case 'open': {
         if (message.quickjs !== undefined) quickjs = message.quickjs
-        const mirror: Mirror = { topics: new Map<string, JsonValue>(), keys: [], imports: {}, builtins: {}, topicBindings: undefined }
+        const mirror: Mirror = { topics: new Map(), imports: {}, builtins: {} }
         let sandbox: QuickJsSandbox | Error
         try {
           // In process the session's own options open it, synchronously (so it is there for the next message)
@@ -454,7 +476,7 @@ export function serveReducerWorker(port: ReducerWorkerPort, options: ServeReduce
           }
         }
         const call = (cas: ContentAddressedStore, registry?: DerivationJobEnv['jetRegistry']) => async () => {
-          const { runDerivationJob } = await import('./derivation-job.js')
+          const [{ runDerivationJob }] = await Promise.all([import('./derivation-job.js'), continuations()])
           return runDerivationJob(message.job, { ...hosted, cas, ...(registry === undefined ? {} : { jetRegistry: registry }) })
         }
         if (message.loopback !== undefined) {
@@ -492,12 +514,7 @@ export function serveReducerWorker(port: ReducerWorkerPort, options: ServeReduce
     tail = tail.then(() => handle(message)).catch(() => undefined)
   })
   // ML-DSA (signature-receipt tasks) compiles asynchronously, not on the first check
-  if (!loopback) {
-    void preloadMLDSA65().catch(() => undefined)
-    setWasmContinuationCompiledListener((moduleHash, module) => {
-      post({ t: 'wasm-continuation', moduleHash, module })
-    })
-  }
+  if (!loopback) void preloadMLDSA65().catch(() => undefined)
   // Announce this worker: until then the host treats a failure as workers being unavailable here.
   post({ t: 'ready' })
 }

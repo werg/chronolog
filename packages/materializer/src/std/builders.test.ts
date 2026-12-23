@@ -25,7 +25,7 @@ async function builders(grants: Readonly<Record<string, readonly string[]>>) {
         moduleSpecifier: 'chronolog/builders', exportName: 'attestedBuilders', method: 'reduce', logId: 'ab'.repeat(32),
         state, payload, topics: {}, authorityGrants: grants,
         tx: { opId: seq.toString(16).padStart(64, '0'), author, authorTimestampMs: 10 * seq, operationId: `op-${seq}` },
-        cas, casPartition: 'public', readOnly: false, publicOnly: true, executionState: null,
+        cas, casPartition: 'public', readOnly: false,
         maxMemoryBytes: 32 * 1024 * 1024, maxFuel: 500_000,
       })
       if (!result.ok) throw new Error(`${result.code}: ${result.detail ?? ''}`)
@@ -43,7 +43,7 @@ describe('chronolog/builders on a page log', () => {
     const vm = await builders({ [adminHex!]: ['administrator', 'writer'], [writerHex!]: ['writer'] })
     try {
       expect(await vm.reduce(adminHex!, { builders: [claimerHex!] })).toMatchObject({ ok: true })
-      const claim = await signClaim({ kind: 'state', drvRef: ref('1'), outputRef: ref('2'), runtime: 'quickjs-ng@0.32.0', steps: ref('3') }, claimerHex!, claimer.privateKey)
+      const claim = await signClaim({ kind: 'build', drvRef: ref('1'), outputRef: ref('2'), runtime: 'quickjs-ng@0.32.0' }, claimerHex!, claimer.privateKey)
       const forged = {
         action: 'prove', claim: claim as unknown as JsonValue,
         verify: { kind: 'replay-step', proof: { steps: ref('3'), index: 1 }, derivation: { drvRef: ref('1'), outputRef: ref('2'), runtime: 'quickjs-ng@0.32.0' } },

@@ -6,7 +6,7 @@
  * mesh on, the default settlement policy and default sync settings, each member holding one pushed
  * stream (`watchSignals`, a hibernating WebSocket in Tendriller). Simulated time (fake timers):
  *  - setup (reported, not gated): the minute after opening, then until the setup window closed (the
- *    owner's closing statement for the setup facts, `slackMs` after them, and each member's one sync
+ *    owner's closing vote for the setup facts, `slackMs` after them, and each member's one sync
  *    after it): a one-off cost per page, in requests per member, store reads and writes,
  *  - idle: `BENCH_LOAD_MINUTES` minutes (default 5) with nothing written or sent, from then on,
  *  - active: as many minutes with one write a minute (round robin) and one signal per member a minute.
@@ -34,7 +34,7 @@ const PROGRAM = 'export default { reduce(state, tx) { return { ok: true, state: 
 /** Calls the page Durable Object serves in Tendriller (the relay); the rest are the Worker and R2. */
 const DO_METHODS = new Set(['relaySignalFrame', 'sendSignal'])
 /** Calls that may store facts (each such commit has the page DO push a change notice). */
-const COMMIT_METHODS = new Set(['submitEntry', 'submitEntries', 'submitAuthorityFact', 'selfAdmit', 'publishCheckpoint', 'putAnchors', 'storeLockboxes'])
+const COMMIT_METHODS = new Set(['submitEntry', 'submitEntries', 'submitAuthorityFact', 'selfAdmit', 'publishCheckpoint', 'storeLockboxes'])
 
 /** Track R's prices (Cloudflare Workers Paid list prices, December 2026, included amounts left out). */
 const PRICE = { workerRequest: 0.30 / 1e6, doRequest: 0.15 / 1e6, doGbSecond: 12.50 / 1e6, doMemoryGb: 0.128 }
@@ -119,7 +119,7 @@ async function scenario(members: number) {
     app.signals.join('cursor')
     return app
   }
-  const keys = identities.map(id => id.publicKeyHex)
+  const keys = identities.map(i => i.id)
   const wanted = new Set<string>()
   keys.forEach((k, i) => { for (const n of wantedNeighbours(k, keys)) { const j = keys.indexOf(n); wanted.add(i < j ? `${i}|${j}` : `${j}|${i}`) } })
   const missing = () => { const held = new Set(network.links()); return [...wanted].filter(p => !held.has(p)).length }
@@ -156,11 +156,11 @@ async function scenario(members: number) {
   const opened = meterTotals(meters)
 
   const begin = () => { for (const m of meters) resetMeter(m); store.resetCounts(); resetLinks(links) }
-  // The setup window, measured and reported apart (`setup`): the opening settles (first anchors,
-  // presence), and the owner owes a closing statement `slackMs` after the last fact it holds (the
+  // The setup window, measured and reported apart (`setup`): the opening settles (first votes,
+  // presence), and the owner owes a closing vote `slackMs` after the last fact it holds (the
   // setup facts, any opening facts). It hands that in, the service pushes a change notice and each
   // member syncs once (at once, or deferred up to `CHANGE_SYNC_LINKED_MS` while its links carry
-  // news). The window has closed once no signer owes a statement and every member synced after the
+  // news). The window has closed once no voter owes a vote and every member synced after the
   // last moment one was owed. Capped: a page that never settles goes on to the idle minutes as it is.
   begin()
   const setupFrom = Date.now()
@@ -168,7 +168,7 @@ async function scenario(members: number) {
   let owedAt = setupFrom
   let setupSettled = false
   for (let waited = 0; waited < 20 * 60_000; waited += 1_000) {
-    if (apps.some(app => app.session.signsAnchors && app.session.nextAnchorDueAt() !== null)) owedAt = Date.now()
+    if (apps.some(app => app.session.nextVoteDueAt() !== null)) owedAt = Date.now()
     else if (apps.every(app => (app.status.lastSyncAtMs ?? Number.NEGATIVE_INFINITY) > owedAt)) { setupSettled = true; break }
     await advance(1_000)
   }

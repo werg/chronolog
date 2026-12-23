@@ -62,15 +62,6 @@ EM_JS(char*, js_chronolog_topic_last_op, (const char* name), {
   stringToUTF8(res, ptr, len);
   return ptr;
 });
-EM_JS(char*, js_chronolog_op_outcome, (const char* opId), {
-  const fn = Module._casHooks && Module._casHooks.opOutcome;
-  const res = fn ? fn(UTF8ToString(opId)) : null;
-  if (res === null || res === undefined) return 0;
-  const len = lengthBytesUTF8(res) + 1;
-  const ptr = _malloc(len);
-  stringToUTF8(res, ptr, len);
-  return ptr;
-});
 EM_JS(char*, js_chronolog_author_last_op, (const char* author), {
   const fn = Module._casHooks && Module._casHooks.authorLastOpId;
   const res = fn ? fn(UTF8ToString(author)) : null;
@@ -101,23 +92,6 @@ EM_JS(char*, js_chronolog_topics_col, (int row, int col), {
   const ptr = _malloc(len);
   stringToUTF8(res, ptr, len);
   return ptr;
-});
-EM_JS(int, js_chronolog_history_count, (), {
-  const fn = Module._casHooks && Module._casHooks.historyCount;
-  return fn ? fn() : 0;
-});
-EM_JS(char*, js_chronolog_history_col, (int row, int col), {
-  const fn = Module._casHooks && Module._casHooks.historyCol;
-  const res = fn ? fn(row, col) : null;
-  if (res === null || res === undefined) return 0;
-  const len = lengthBytesUTF8(res) + 1;
-  const ptr = _malloc(len);
-  stringToUTF8(res, ptr, len);
-  return ptr;
-});
-EM_JS(double, js_chronolog_history_num, (int row, int col), {
-  const fn = Module._casHooks && Module._casHooks.historyNum;
-  return fn ? fn(row, col) : 0;
 });
 EM_JS(int, js_chronolog_can, (const char* capability, const char* actor), {
   const fn = Module._casHooks && Module._casHooks.can;
@@ -173,8 +147,8 @@ void __assert_fail(const char* expr, const char* file, int line, const char* fun
 }
 
 /* Kernel-bound execution context (never set from JS reducer arguments) */
-/* ML-DSA-65 public keys are 1952 bytes, represented as lowercase hex. */
-#define CHRONOLOG_ACTOR_HEX_LEN (1952 * 2)
+/* Whoever wrote is named by the id of their key: 32 bytes, lowercase hex. */
+#define CHRONOLOG_ACTOR_HEX_LEN (32 * 2)
 static char g_actor[CHRONOLOG_ACTOR_HEX_LEN + 1];
 static char g_op_id[65] = "0000000000000000000000000000000000000000000000000000000000000000";
 /* The id the fold's last-write lookups name this write by: a page log's fact id, else the op id. */
@@ -182,7 +156,6 @@ static char g_fact_id[65] = "000000000000000000000000000000000000000000000000000
 static char g_operation_id[257] = "";
 static char g_visibility[17] = "";
 static sqlite3_int64 g_op_time_ms = 0;
-static int g_is_readonly_open = 0;
 static int g_auth_mode = 0; /* 0 = admin, 1 = user, 2 = readonly */
 
 /* ── Minimal CAS VFS ──────────────────────────────────────────────────────── */
@@ -336,11 +309,6 @@ static void fnChronologTopicLastOp(sqlite3_context* ctx, int argc, sqlite3_value
   const char* name = (const char*)sqlite3_value_text(argv[0]);
   returnMallocTextOrNull(ctx, name ? js_chronolog_topic_last_op(name) : NULL);
 }
-static void fnChronologOp(sqlite3_context* ctx, int argc, sqlite3_value** argv) {
-  if (argc != 1 || sqlite3_value_type(argv[0]) != SQLITE_TEXT) { sqlite3_result_null(ctx); return; }
-  const char* id = (const char*)sqlite3_value_text(argv[0]);
-  returnMallocTextOrNull(ctx, id ? js_chronolog_op_outcome(id) : NULL);
-}
 static void fnChronologAuthorLastOp(sqlite3_context* ctx, int argc, sqlite3_value** argv) {
   const char* author = g_actor;
   if (argc == 1 && sqlite3_value_type(argv[0]) == SQLITE_TEXT) {
@@ -367,11 +335,11 @@ static void fnDisabledRandom(sqlite3_context* ctx, int argc, sqlite3_value** arg
   sqlite3_result_error(ctx, "NONDETERMINISTIC_SQL_RANDOM_DISABLED", -1);
 }
 
-/* ── Eponymous Read-Only Virtual Tables (chronolog_tx, chronolog_topics, chronolog_history) ── */
+/* ── Eponymous Read-Only Virtual Tables (chronolog_tx, chronolog_topics) ── */
 
 typedef struct {
   sqlite3_vtab base;
-  int kind; /* 0 = tx, 1 = topics, 2 = history */
+  int kind; /* 0 = tx, 1 = topics */
 } ChronologVtab;
 
 typedef struct {
@@ -386,8 +354,7 @@ static int cvConnect(sqlite3* db, void* pAux, int argc, const char* const* argv,
   int kind = (int)(intptr_t)pAux;
   const char* schema =
     kind == 0 ? "CREATE TABLE x(op_id TEXT, author TEXT, author_timestamp_ms INTEGER, operation_id TEXT, visibility TEXT, fact_id TEXT)" :
-    kind == 1 ? "CREATE TABLE x(topic TEXT, last_op_id TEXT, state_json TEXT)" :
-                "CREATE TABLE x(seq INTEGER, op_id TEXT, author TEXT, operation_id TEXT, author_timestamp_ms INTEGER, visibility TEXT, outcome TEXT, rejection_code TEXT)";
+                "CREATE TABLE x(topic TEXT, last_op_id TEXT, state_json TEXT)";
   int rc = sqlite3_declare_vtab(db, schema);
   if (rc != SQLITE_OK) return rc;
   ChronologVtab* vt = (ChronologVtab*)sqlite3_malloc(sizeof(ChronologVtab));
@@ -420,14 +387,8 @@ static int cvFilter(sqlite3_vtab_cursor* pCur, int idxNum, const char* idxStr, i
   cur->row = 0;
   if (cur->kind == 0) {
     cur->count = 1;
-  } else if (cur->kind == 1) {
-    cur->count = js_chronolog_topics_count();
   } else {
-    if (!g_is_readonly_open) {
-      pCur->pVtab->zErrMsg = sqlite3_mprintf("CHRONOLOG_HISTORY_QUERY_ONLY: use chronolog_op(op_id) or chronolog_author_last_op(author) inside reduce()");
-      return SQLITE_ERROR;
-    }
-    cur->count = js_chronolog_history_count();
+    cur->count = js_chronolog_topics_count();
   }
   return SQLITE_OK;
 }
@@ -452,16 +413,7 @@ static int cvColumn(sqlite3_vtab_cursor* pCur, sqlite3_context* ctx, int col) {
     else sqlite3_result_null(ctx);
     return SQLITE_OK;
   }
-  if (cur->kind == 1) {
-    returnMallocTextOrNull(ctx, js_chronolog_topics_col(cur->row, col));
-    return SQLITE_OK;
-  }
-  /* kind == 2: history(seq, op_id, author, operation_id, author_timestamp_ms, visibility, outcome, rejection_code) */
-  if (col == 0 || col == 4) {
-    sqlite3_result_int64(ctx, (sqlite3_int64)js_chronolog_history_num(cur->row, col));
-  } else {
-    returnMallocTextOrNull(ctx, js_chronolog_history_col(cur->row, col));
-  }
+  returnMallocTextOrNull(ctx, js_chronolog_topics_col(cur->row, col));
   return SQLITE_OK;
 }
 
@@ -626,7 +578,7 @@ EMSCRIPTEN_KEEPALIVE void chronolog_set_context(const char* actor, const char* o
   g_op_time_ms = (sqlite3_int64)opTimeMs;
 }
 
-EMSCRIPTEN_KEEPALIVE void chronolog_set_tx_meta(const char* operationId, const char* visibility, int isReadOnly) {
+EMSCRIPTEN_KEEPALIVE void chronolog_set_tx_meta(const char* operationId, const char* visibility) {
   if (operationId && operationId[0]) {
     strncpy(g_operation_id, operationId, sizeof(g_operation_id) - 1);
     g_operation_id[sizeof(g_operation_id) - 1] = '\0';
@@ -639,7 +591,6 @@ EMSCRIPTEN_KEEPALIVE void chronolog_set_tx_meta(const char* operationId, const c
   } else {
     g_visibility[0] = '\0';
   }
-  g_is_readonly_open = isReadOnly ? 1 : 0;
 }
 
 EMSCRIPTEN_KEEPALIVE void chronolog_set_mode(int mode) {
@@ -674,7 +625,6 @@ EMSCRIPTEN_KEEPALIVE sqlite3* chronolog_open(void) {
   sqlite3_create_function_v2(db, "tx_visibility", 0, detFlags, NULL, fnTxVisibility, NULL, NULL, NULL);
   sqlite3_create_function_v2(db, "chronolog_topic", 1, detFlags, NULL, fnChronologTopic, NULL, NULL, NULL);
   sqlite3_create_function_v2(db, "chronolog_topic_last_op", 1, detFlags, NULL, fnChronologTopicLastOp, NULL, NULL, NULL);
-  sqlite3_create_function_v2(db, "chronolog_op", 1, detFlags, NULL, fnChronologOp, NULL, NULL, NULL);
   sqlite3_create_function_v2(db, "chronolog_author_last_op", 0, detFlags, NULL, fnChronologAuthorLastOp, NULL, NULL, NULL);
   sqlite3_create_function_v2(db, "chronolog_author_last_op", 1, detFlags, NULL, fnChronologAuthorLastOp, NULL, NULL, NULL);
   sqlite3_create_function_v2(db, "chronolog_topic_query", 1, detFlags, NULL, fnChronologTopicQuery, NULL, NULL, NULL);
@@ -685,7 +635,6 @@ EMSCRIPTEN_KEEPALIVE sqlite3* chronolog_open(void) {
   sqlite3_create_function_v2(db, "randomblob", 1, SQLITE_UTF8, NULL, fnDisabledRandom, NULL, NULL, NULL);
   sqlite3_create_module(db, "chronolog_tx", &g_chronolog_vtab_module, (void*)(intptr_t)0);
   sqlite3_create_module(db, "chronolog_topics", &g_chronolog_vtab_module, (void*)(intptr_t)1);
-  sqlite3_create_module(db, "chronolog_history", &g_chronolog_vtab_module, (void*)(intptr_t)2);
 
   /* Configure deterministic in-memory journal & fixed 4 KiB page size BEFORE installing authorizer */
   g_auth_mode = 0;

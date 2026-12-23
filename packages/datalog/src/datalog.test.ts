@@ -1,33 +1,8 @@
+import { encodeCanonicalCbor } from '@chronolog/canonical'
 import { describe, expect, it, vi } from 'vitest'
 import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
 
-import {
-  DatalogEnginePoisonedError,
-  DatalogParseError,
-  IncrementalDatalogViews,
-  MAX_PARSE_DEPTH,
-  SafetyError,
-  StratificationError,
-  analyzeProgram,
-  commitAuthorityToProlly,
-  compareValues,
-  decodeValue,
-  delegationWorkloadFacts,
-  delegationWorkloadProgram,
-  encodeValue,
-  evaluateProgram,
-  parseProgram,
-  proveAuthorityCan,
-  vBool,
-  vBytes,
-  vFloat,
-  vInt,
-  vNull,
-  vRecord,
-  vString,
-  valuesEqual,
-  verifyAuthorityCanProof,
-} from './index.js'
+import { DatalogEnginePoisonedError, DatalogParseError, IncrementalDatalogViews, MAX_PARSE_DEPTH, SafetyError, StratificationError, analyzeProgram, commitAuthorityToProlly, compareValues, decodeValue, delegationWorkloadFacts, delegationWorkloadProgram, encodeValue, evaluateProgram, parseProgram, proveAuthorityCan, vBool, vBytes, vFloat, vInt, vNull, vRecord, vString, valuesEqual, verifyAuthorityCanProof, encodeTuple } from './index.js'
 import type { DatalogValue, DelegationWorkloadInput } from './index.js'
 
 describe('@chronolog/datalog values', () => {
@@ -66,6 +41,13 @@ describe('@chronolog/datalog values', () => {
       }
     })
   })
+  it('writes numbers of any size as canonical CBOR does', () => {
+    for (const n of [0n, 23n, 24n, 0xffn, 0x100n, 0xffffn, 0x1_0000n, 0xffff_ffffn, 0x1_0000_0000n, 1_800_000_000_000n, BigInt(Number.MAX_SAFE_INTEGER), 0xffff_ffff_ffff_ffffn, 0x1_0000_0000_0000_0000n, -1n, -(2n ** 40n)]) {
+      expect([n, encodeTuple([vInt(n)])]).toEqual([n, encodeCanonicalCbor([[2n, n]])])
+      expect(encodeValue(vInt(n))).toEqual(encodeCanonicalCbor([2n, n]))
+    }
+  })
+
 })
 
 describe('@chronolog/datalog refusals', () => {

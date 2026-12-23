@@ -28,7 +28,7 @@ describe('JSON values', () => {
     expect(() => normalizeJsonValue(undefined)).toThrow()
   })
 
-  it('bounds JSON values generously: by values far past the old 16,384, under the byte limits', () => {
+  it('bounds JSON values generously: by the byte limits, not by the number of values', () => {
     // 20,000 rows x 5 values (an SQL batch of 20,000 inserts): 100,001 values, accepted.
     const rows = Array.from({ length: 20_000 }, (_, i) => ({ id: i, body: 'x', ok: true, n: i }))
     expect((normalizeJsonValue({ rows }) as { rows: unknown[] }).rows).toHaveLength(20_000)

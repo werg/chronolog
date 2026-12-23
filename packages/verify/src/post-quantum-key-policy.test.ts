@@ -1,10 +1,11 @@
 import { describe, expect, it } from 'vitest'
-import fc from 'fast-check'
+import * as fc from 'fast-check'
+import type { KeyHex } from '@chronolog/canonical'
 import { KEY_BOX_SUITE_MLKEM } from '@chronolog/crypto'
 import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
 import { QuickJsSandbox } from '@chronolog/materializer'
 import {
-  LogService, LogSession, buildLogGenesis, computeGenesisLogId, createLog, createLogIdentity, openGroupLockbox, sealGroupLockbox,
+  LogService, LogSession, buildLogGenesis, genesisLogId, createLog, createLogIdentity, openGroupLockbox, sealGroupLockbox,
   type GroupLockbox,
 } from '@chronolog/peer-session'
 
@@ -16,7 +17,7 @@ const outcome = (opening: Promise<{ readonly epochKey: Uint8Array }>) => opening
 
 describe('Post-quantum key policy — ciphertext integrity and ML-KEM-768', () => {
   it('fast-check: group lockboxes bind the log, recipient, group, epoch, key commitment and complete encapsulation', async () => {
-    const run = await fc.check(fc.asyncProperty(
+    await fc.assert(fc.asyncProperty(
       fc.uint8Array({ minLength: 64, maxLength: 64 }),
       fc.uint8Array({ minLength: 32, maxLength: 32 }),
       fc.nat({ max: 1_000_000 }),
@@ -26,7 +27,7 @@ describe('Post-quantum key policy — ciphertext integrity and ML-KEM-768', () =
         const originalSecret = recipient.wrapSecretKey.slice()
         const logId = 'ab'.repeat(32), group = 'cd'.repeat(32)
         const seal = (over: Partial<Parameters<typeof sealGroupLockbox>[0]> = {}) => sealGroupLockbox({
-          logId, group, epoch, epochKey, recipientPublicKeyHex: recipient.publicKeyHex, recipientWrapPublicKey: recipient.wrapPublicKey, ...over,
+          logId, group, epoch, epochKey, recipientHex: recipient.id, recipientWrapPublicKey: recipient.wrapPublicKey, ...over,
         })
         const sealed = await seal()
         expect(sealed.suite).toBe(KEY_BOX_SUITE_MLKEM)
@@ -51,25 +52,22 @@ describe('Post-quantum key policy — ciphertext integrity and ML-KEM-768', () =
         otherSeed[0]! ^= 1
         const other = createLogIdentity({ wrapSeed: otherSeed })
         expect(await outcome(open(sealed, other))).toEqual({ refused: 'LOCKBOX_RECIPIENT_MISMATCH' })
-        expect(await outcome(open(sealed, { ...other, publicKeyHex: recipient.publicKeyHex }))).toEqual(unauthentic)
+        expect(await outcome(open(sealed, { ...other, id: recipient.id, publicKeyHex: recipient.publicKeyHex }))).toEqual(unauthentic)
       }), { seed: 20261203, numRuns: 12 })
-    // A counterexample fails by the assertion it broke; anything else (a crash) is no evidence and escapes as it is
-    if (run.failed && (run.errorInstance as Error | null)?.name !== 'AssertionError') throw run.errorInstance
-    expect(run.failed ? `seed ${run.seed} path ${run.counterexamplePath}: ${String(run.errorInstance)}` : null).toBeNull()
   })
 
   it('refuses a classical creator key when the log is created and when a service opens it, and admits a post-quantum one', async () => {
     const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
     const domains = [{ domain: 'app', isDefaultDomain: true, topics: ['t'] }]
     const real = createLogIdentity()
-    const classical = { ...real, publicKey: new Uint8Array(32), publicKeyHex: 'ab'.repeat(32) }
+    const classical = { ...real, publicKey: new Uint8Array(32), publicKeyHex: 'ab'.repeat(32) as KeyHex }
     // Refused while building the genesis, before anything reaches a service
     await expect(createLog(host, { creator: classical, domains })).rejects.toThrow('GENESIS_CREATOR_KEY_INVALID')
     // A genesis built by hand around the check is refused by the service that would open it
     const built = buildLogGenesis({ creator: real, domains })
     const { logId: _logId, ...body } = { ...built.genesis, creatorPublicKeyHex: classical.publicKeyHex }
-    const forged = { ...body, logId: computeGenesisLogId(body) }
-    await expect(host.openLog({ genesis: forged, facts: [] })).rejects.toThrow('GENESIS_CREATOR_KEY_INVALID')
+    const forged = { ...body, logId: genesisLogId(body) }
+    await expect(host.openLog({ genesis: forged })).rejects.toThrow('GENESIS_CREATOR_KEY_INVALID')
     // The nearest accepted case: a post-quantum creator creates and boots its log
     const genesis = await createLog(host, { creator: real, domains })
     const sandbox = new QuickJsSandbox()

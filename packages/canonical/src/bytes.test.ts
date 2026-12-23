@@ -1,7 +1,8 @@
-import { describe, expect, it } from 'vitest'
-import { base64ToBytes, bytesToBase64, bytesToHex, hexToBytes, utf8 } from './bytes.js'
+import { describe, expect, it, vi } from 'vitest'
+import { base64ToBytes, bytesToBase64, bytesToHex, decodeUtf8, hexToBytes, utf8 } from './bytes.js'
 import { decodeCanonicalCbor, DEFAULT_DECODE_LIMITS, encodeCanonicalCbor } from './cbor.js'
 import { CanonicalError } from './errors.js'
+import { atTheEndOfTheStack } from './stack-end.test-support.js'
 it('encodes every byte and offset view identically to the original hex codec without changing accepted hex input', () => {
   const oracle = (bytes: Uint8Array): string => [...bytes].map(byte => byte.toString(16).padStart(2, '0')).join('')
   const allocation = Uint8Array.from({ length: 131_075 }, (_, index) => index % 256)
@@ -25,6 +26,14 @@ describe('utf8 and CBOR string heads', () => {
     }
     expect(() => utf8('a\ud800')).toThrow(CanonicalError)
     expect(() => utf8('\udfff' + 'a'.repeat(300))).toThrow(CanonicalError)
+  })
+
+  it('decodeUtf8 reads back every text without an unpaired surrogate, U+FEFF at the start included', () => {
+    for (const s of ['\ufeff', '\ufeffa', '\ufeff\ufeff', 'a\ufeff', '\ufffe', '\uffff', '\0', '\u{1f600}', '\ufeff' + 'x'.repeat(300)]) {
+      expect(decodeUtf8(utf8(s))).toBe(s)
+      expect(decodeCanonicalCbor(encodeCanonicalCbor(new Map([[s, s]])), DEFAULT_DECODE_LIMITS)).toEqual(new Map([[s, s]]))
+    }
+    for (const bytes of [[0xef, 0xbb, 0xbf], [0xef, 0xbb, 0xbf, 0x61]]) expect(utf8(decodeUtf8(Uint8Array.from(bytes)))).toEqual(Uint8Array.from(bytes))
   })
 
   it('give text, byte strings, arrays and maps their shortest canonical heads at every boundary', () => {
@@ -56,4 +65,38 @@ it('encodes base64 exactly as RFC 4648 and decodes base64 and base64url, rejecti
     expect(base64ToBytes(encoded.replaceAll('+', '-').replaceAll('/', '_'))).toEqual(bytes)
   }
   for (const invalid of ['A', 'AB=', 'A===', 'AB C', 'AB\n', 'é0==', 'AB=A', 'AR==']) expect(() => base64ToBytes(invalid)).toThrow('Base64 text is malformed')
+})
+
+describe('text that this device could not read', () => {
+  const invalid = expect.objectContaining({ code: 'INVALID_UTF8' }) as unknown
+
+  it('is not text that is wrong: bad bytes and an unpaired surrogate are', () => {
+    for (const bad of [[0xff], [0xc3], [0x61, 0xed, 0xa0, 0x80], [0xc0, 0x80], [0xf4, 0x90, 0x80, 0x80]]) {
+      expect(() => decodeUtf8(Uint8Array.from(bad))).toThrow(invalid as Error)
+      expect(() => decodeCanonicalCbor(Uint8Array.from([0x60 + bad.length, ...bad]), DEFAULT_DECODE_LIMITS)).toThrow(invalid as Error)
+    }
+    for (const bad of ['\ud800', 'é\udfff', '\udc00\ud800', 'a'.repeat(300) + '\ud83d']) expect(() => utf8(bad)).toThrow(invalid as Error)
+    expect(decodeUtf8(utf8('é\u{1f600}'))).toBe('é\u{1f600}')
+  })
+
+  it('at the end of the stack: right, or the error of the engine', () => {
+    const text = 'é'.repeat(200)
+    const message = encodeCanonicalCbor([text])
+    for (const [call, right] of [[() => decodeUtf8(utf8(text)), text], [() => decodeCanonicalCbor(message, DEFAULT_DECODE_LIMITS), [text]]] as const) {
+      const errors = new Set<string>()
+      atTheEndOfTheStack<unknown>(call, value => { expect(value).toEqual(right) }, error => { errors.add(error instanceof CanonicalError ? error.code : (error as Error).name) })
+      expect([...errors]).toEqual(['RangeError'])
+    }
+  })
+
+  it('and any other error of the decoder goes through', () => {
+    const broken = new RangeError('Array buffer allocation failed')
+    const decoder = vi.spyOn(TextDecoder.prototype, 'decode').mockImplementation(() => { throw broken })
+    try {
+      expect(() => decodeUtf8(Uint8Array.of(0xc3, 0xa9))).toThrow(broken)
+      expect(() => utf8('é')).toThrow(broken)
+    } finally {
+      decoder.mockRestore()
+    }
+  })
 })

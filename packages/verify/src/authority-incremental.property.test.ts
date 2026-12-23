@@ -2,21 +2,22 @@
  * Layer 3: page-log authority (`evaluateAuthority`) is maintained incrementally: per strongly
  * connected component of the admission rules, DRed for the Horn parts, from a raw-value diff of the
  * registers. After every random admission, revocation, grant change and account grant, every relation
- * must equal a from-scratch `evaluateProgram` over the same base facts, and the fuel one admission
- * charges must not depend on how many members the log already has.
+ * must equal a from-scratch `evaluateProgram` over the same base facts. The rules read who shares a
+ * set of grants, never who the members are, so letting one more in charges them nothing.
  */
 import { describe, expect, it } from 'vitest'
-import fc from 'fast-check'
+import * as fc from 'fast-check'
 import { bytesToHex, sha256Sync, utf8 } from '@chronolog/canonical'
 import { evaluateProgram, tupleKeyHex } from '@chronolog/datalog'
 import {
+  genesisSigners,
   STANDARD_AUTHORITY_RULES_REF,
   STANDARD_ROLES_REF,
   AuthorityRegisters,
   admitAs,
-  applyAuthorityFact,
+  applyAuthorityEntry,
   authorityEvaluationInput,
-  createAuthorityFact,
+  createAuthorityEntry,
   createLogIdentity,
   evaluateAuthority,
   type AuthorityAssertion,
@@ -40,7 +41,7 @@ const JOINERS = Array.from({ length: 3 }, () => createLogIdentity())
 function authorityLog(name: string) {
   const genesis: AuthorityGenesis = {
     logId: bytesToHex(sha256Sync(utf8(`authority-incremental:${name}`))),
-    creatorPublicKeyHex: owner.publicKeyHex,
+    creatorPublicKeyHex: owner.publicKeyHex, signers: genesisSigners(owner.publicKeyHex),
     creatorAccountId: 'acct:owner',
     authorityRules: STANDARD_AUTHORITY_RULES_REF,
     roles: STANDARD_ROLES_REF,
@@ -52,8 +53,8 @@ function authorityLog(name: string) {
   let t = 1_000
   const submit = (assertions: AuthorityAssertion[], author: LogPrincipalIdentity = owner) => {
     t += 1
-    const fact = createAuthorityFact({ logId: genesis.logId, author, authorTimeMs: t, assertions })
-    const res = applyAuthorityFact(genesis, regs, evaluateAuthority(genesis, regs), fact, t)
+    const fact = createAuthorityEntry({ logId: genesis.logId, author, authorTimeMs: t, assertions })
+    const res = applyAuthorityEntry(genesis, regs, evaluateAuthority(genesis, regs), fact.said, t)
     if (res.ok) regs = res.registers
     return res
   }
@@ -100,10 +101,10 @@ const arbStep: fc.Arbitrary<Step> = fc.oneof(
 const DEVICES = Array.from({ length: 12 }, (_, i) => deviceHex(`authority-incremental:device:${i}`))
 
 describe('page-log authority: incremental evaluation', () => {
-  it('equals a from-scratch evaluation of the same base facts after every random authority fact', () => {
+  it('equals a from-scratch evaluation of the same base facts after every random authority fact', async () => {
     let run = 0
-    fc.assert(
-      fc.property(fc.array(arbStep, { minLength: 1, maxLength: 14 }), steps => {
+    await fc.assert(
+      fc.asyncProperty(fc.array(arbStep, { minLength: 1, maxLength: 14 }), async steps => {
         const log = authorityLog(`differential:${run++}`)
         for (const step of steps) {
           if (step.kind === 'join') {
@@ -127,20 +128,22 @@ describe('page-log authority: incremental evaluation', () => {
     )
   })
 
-  it('charges the same fuel for one admission whatever the membership', () => {
-    const admissionFuel = (members: number): number => {
+  it('charges the rules nothing for one more member who holds what others hold, or one change of the rules, whatever the membership', () => {
+    /** What a key admitted by name costs, and what a role given to a set of people does. */
+    const fuel = (members: number): readonly number[] => {
       const log = authorityLog(`fuel:${members}`)
       for (let i = 0; i < members; i += 25) {
         const batch = Array.from({ length: Math.min(25, members - i) }, (_, k) => admitAs(deviceHex(`fuel:${members}:${i + k}`), 'writer')).flat()
         expect(log.submit(batch).ok).toBe(true)
       }
-      const res = log.submit(admitAs(deviceHex(`fuel:${members}:new`), 'writer'))
-      expect(res.ok).toBe(true)
-      return res.ok ? res.evaluation.totalFuel : -1
+      return [log.submit(admitAs(deviceHex(`fuel:${members}:new`), 'writer')), log.submit([{ relation: 'grant', subject: 'grp:crew', role: 'writer', target: 'page' }])]
+        .map(res => { expect(res.ok).toBe(true); return res.ok ? res.evaluation.totalFuel : -1 })
     }
-    const small = admissionFuel(10)
-    expect(small).toBeGreaterThan(0)
-    expect(admissionFuel(60)).toBe(small)
-    expect(admissionFuel(200)).toBe(small)
+    const small = fuel(10)
+    // Somebody's own role is read where it stands: only a role given to a set of people is a row of the rules
+    expect(small[0]).toBe(0)
+    expect(small[1]).toBeGreaterThan(0)
+    expect(fuel(60)).toEqual(small)
+    expect(fuel(200)).toEqual(small)
   })
 })

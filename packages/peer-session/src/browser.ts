@@ -1,4 +1,5 @@
 export * from './live-view.js'
+export * from './picture.js'
 export * from './view-store.js'
 export * from './event-forwarder.js'
 export * from './tools.js'
@@ -17,8 +18,9 @@ export {
   persistentStorageState,
   wipeBrowserProfile,
   browserProfileDatabases,
-  createIndexedDbSnapshotStorage,
+  profilePictures,
   type ProfileViewStorage,
+  type PictureStore,
 } from './browser-profile.js'
 
 export {
@@ -29,7 +31,7 @@ export {
   isSignatureHex,
 } from '@chronolog/protocol/primitives'
 // A page's anchor-quorum finality policies, as `createLog`'s `finality` takes them (docs/FINALITY.md)
-export { DEFAULT_SETTLEMENT, resolveSettlement, notaryPolicy, committeePolicy, type SettlementPolicy, type ResolvedSettlement } from './log-anchors.js'
+export { DEFAULT_SETTLEMENT, resolveSettlement, notaryPolicy, sharedPolicy, committeePolicy, type SettlementPolicy, type ResolvedSettlement } from './log-anchors.js'
 // The policies of a domain on the `settled-sequence` lane. A seat in its committee is the session's, in the worker (`joinCommittee`)
 export { sequencerPolicy, bftPolicy, crashQuorumPolicy, type SequencePolicy } from './settled-sequence.js'
 export {
@@ -47,6 +49,7 @@ export {
   type TopicGroupSignals,
   type TopicGroupSignalsSurface,
 } from './log-topic-group.js'
+export { circlesLeftWithoutKeeper, isSealedCell, type LogCircle, type SealedCell } from './circles.js'
 export type { LogTopicInterestsApi, TopicAffinityMode, TopicAffinityOptions } from './log-topic-affinity.js'
 export {
   serveWorkerWebRtcConnections,

@@ -3,40 +3,40 @@ import { DEFAULT_RUNTIME_MANIFEST, type RuntimeManifest } from './reducers.js'
 /**
  * Outer-shell SemVer of this Chronolog release.
  *
- * Outer-shell versions govern the host runtime (crypto, transport, storage, session API) and
- * follow SemVer: clients on different patch/minor outer-shell versions interoperate and derive
- * identical `stateRoot`s as long as they support the log's deterministic reducer runtime manifest.
+ * It says nothing about whether two builds understand each other: `CHRONOLOG_PROTOCOL` does.
  */
 export const CHRONOLOG_VERSION = '0.3.9'
 
-/** Wire, state, execution, snapshot, sync, and derivation format versions of this build. */
-export const CHRONOLOG_PROTOCOL_VERSIONS = Object.freeze({
-  genesis: 1,
-  operation: 1,
-  envelope: 1,
-  state: 2,
-  execution: 2,
-  history: 3,
-  snapshot: 6,
-  sync: 3,
-  derivation: 2,
-} as const)
+/**
+ * The one number of everything two builds have to agree on: what goes over the wire between devices, services, tabs and workers, what a log's
+ * entries fold to, and what is stored. Any change to one of them raises it (`protocol-number.test.ts`). A build reads and speaks its own only.
+ */
+export const CHRONOLOG_PROTOCOL = 4
+
+/** The WebSocket close code of a service that speaks another protocol. Whoever gets it does not connect again. */
+export const PROTOCOL_MISMATCH_CLOSE = 4009
+
+/** Why what says `value` cannot be read here, or null when it is this build's `CHRONOLOG_PROTOCOL`. */
+export function protocolMismatch(value: string | null): (Error & { readonly code: 'PROTOCOL_MISMATCH' }) | null {
+  if (value === String(CHRONOLOG_PROTOCOL)) return null
+  return Object.assign(new Error(`PROTOCOL_MISMATCH: this build speaks protocol ${CHRONOLOG_PROTOCOL} and no other`), { code: 'PROTOCOL_MISMATCH' as const })
+}
 
 export interface ChronologRuntimeInfo {
   readonly version: string
-  readonly protocol: typeof CHRONOLOG_PROTOCOL_VERSIONS
+  readonly protocol: number
   readonly runtime: RuntimeManifest
 }
 
 /**
  * Authoritative runtime capability descriptor of this Chronolog build:
  * - `version`: outer-shell SemVer (`CHRONOLOG_VERSION`)
- * - `protocol`: wire/storage format versions
+ * - `protocol`: the number of wire, state and storage formats (`CHRONOLOG_PROTOCOL`)
  * - `runtime`: exact deterministic reducer execution manifest (`DEFAULT_RUNTIME_MANIFEST`)
  */
 export const CHRONOLOG_RUNTIME_INFO: ChronologRuntimeInfo = Object.freeze({
   version: CHRONOLOG_VERSION,
-  protocol: CHRONOLOG_PROTOCOL_VERSIONS,
+  protocol: CHRONOLOG_PROTOCOL,
   runtime: DEFAULT_RUNTIME_MANIFEST,
 })
 

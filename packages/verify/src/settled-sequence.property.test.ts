@@ -23,9 +23,11 @@ const WINDOW = 2_000
 /** The settled order the certificates state, given each fact's author time. */
 function oracle(logId: string, certificates: readonly SequenceCertificate[], times: ReadonlyMap<string, number>): { readonly order: string[]; readonly head: string; readonly floor: number } {
   const order: string[] = [], done = new Set<string>()
-  let head = sequenceGenesisHead(logId, 'app'), floor = Number.NEGATIVE_INFINITY, height = 0
+  let head = sequenceGenesisHead(logId, 'app'), floor = Number.NEGATIVE_INFINITY, height = 0, last = Number.NEGATIVE_INFINITY
   for (const { batch } of [...certificates].sort((a, b) => a.batch.height - b.batch.height)) {
     if (batch.height !== ++height || batch.prev !== head) throw new Error(`certificates break at height ${height}`)
+    if (batch.atMs <= last) throw new Error(`height ${height} is dated no later than the one before it`)
+    last = batch.atMs
     floor = Math.max(floor, batch.atMs - WINDOW)
     for (const id of batch.ids) {
       const t = times.get(id)!
@@ -45,16 +47,16 @@ describe('a sequenced domain over a faulty network', () => {
     clusters.push(cluster)
     const { rng } = cluster
     const service = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore(), now: () => cluster.virtualTimeMs })
-    const owner = createLogIdentity(), sequencer = createLogIdentity(), writers = [createLogIdentity(), createLogIdentity()]
+    const owner = createLogIdentity(), sequencer = createLogIdentity(), orderingKey = createLogIdentity(), writers = [createLogIdentity(), createLogIdentity()]
     const genesis = await createLog(service, {
       creator: owner, creatorAccountId: 'acct:owner', createdAtMs: cluster.virtualTimeMs,
       finality: { signers: { roles: ['owner'] }, slackMs: 200, intervalMs: 0 },
-      domains: [{ domain: 'app', isDefaultDomain: true, topics: ['list'], finality: sequencerPolicy(sequencer.publicKeyHex, { windowMs: WINDOW, intervalMs: 100 }) }],
+      domains: [{ domain: 'app', isDefaultDomain: true, topics: ['list'], finality: sequencerPolicy(orderingKey.publicKeyHex, { windowMs: WINDOW, intervalMs: 100 }) }],
     })
     for (const w of [...writers, sequencer]) await admitPrincipal(service, genesis.logId, { admitter: owner, principalHex: w.publicKeyHex, role: 'writer' })
     const base = { host: service, genesis, programs: [LIST], initialBindings: [{ domain: 'app', topic: 'list', programHash: LIST.hash, initialState: [] }] }
     const ids = ['owner', 'sequencer', 'w0', 'w1']
-    for (const [i, identity] of [owner, sequencer, ...writers].entries()) await cluster.addPeer({ ...base, id: ids[i]!, identity })
+    for (const [i, identity] of [owner, sequencer, ...writers].entries()) await cluster.addPeer({ ...base, id: ids[i]!, identity, ...(identity === sequencer ? { orderingKey } : {}) })
     for (const p of cluster.peers.values()) await p.session.syncWithHost()
     cluster.setOnline(false)
 
@@ -89,7 +91,7 @@ describe('a sequenced domain over a faulty network', () => {
         await p.session.syncWithHost()
         p.session.setOnline(false)
       }
-      for (const p of cluster.peers.values()) if (!p.crashed) { await p.session.publishAnchors(); await p.session.publishBatches() }
+      for (const p of cluster.peers.values()) if (!p.crashed) { await p.session.publishVotes(); await p.session.publishBatches() }
       for (const a of ids) for (const b of ids) if (a !== b && rng.chance(0.5)) await cluster.gossip(a, b)
       await cluster.stepNetwork()
       check()
@@ -98,7 +100,7 @@ describe('a sequenced domain over a faulty network', () => {
     for (let i = 0; i < 6; i++) {
       await cluster.healAndConverge(1)
       cluster.advanceTime(WINDOW / 2)
-      for (const p of cluster.peers.values()) { await p.session.publishAnchors(); await p.session.publishBatches() }
+      for (const p of cluster.peers.values()) { await p.session.publishVotes(); await p.session.publishBatches() }
       check()
     }
     await cluster.healAndConverge()

@@ -2,8 +2,6 @@ import { REDUCER_REJECTION_PRELUDE } from './reducer-rejection.js'
 import { utf8 } from '@chronolog/canonical'
 import type { JsonValue } from '@chronolog/protocol'
 import {
-  casRef,
-  computeCasHash,
   decodePackageNode,
   decodeVerifyResultNode,
   parseCasRef,
@@ -16,7 +14,7 @@ import {
 } from '@chronolog/records'
 import { evaluateDerivation } from './derivation.js'
 import { QuickJsSandbox } from './quickjs-sandbox.js'
-import { STANDARD_MODULE_IMPORTS, STANDARD_MODULE_SOURCES } from './std-modules.js'
+import { seedStandardModules, STANDARD_MODULE_IMPORTS, standardModulesIn } from './std-modules.js'
 
 /** Canonical entry source of the deterministic `chronolog-prop-qjs` harness package. */
 export function expectedPropHarnessEntry(hasSuite: boolean): string {
@@ -80,7 +78,6 @@ function makeFakeCtx(author, logId, config, commandId) {
     },
     topic() { return null; },
     query() { return null; },
-    opOutcome() { return null; },
     topicLastOpId() { return null; },
     authorLastOpId() { return null; },
   });
@@ -400,21 +397,7 @@ export async function verifyReducerPackage(
   // every transitively referenced `chronolog/*` standard module and link them into
   // `harnessPkg.dependencies` so `cas.collectSubgraph([drvHash])` is 100% self-contained and
   // version-pinned across Chronolog upgrades!
-  const referencedStdDeps: Record<string, string> = {}
-  const stdRefRe = /['"](chronolog\/[a-z0-9/_-]+)['"]/gu
-  const scanQueue: string[] = []
-  const enqueueStdRefs = (text: string): void => {
-    for (const m of text.matchAll(stdRefRe)) {
-      const spec = m[1]!
-      if (referencedStdDeps[spec] !== undefined) continue
-      const stdHashRef = STANDARD_MODULE_IMPORTS[spec]
-      const stdSrc = STANDARD_MODULE_SOURCES[spec]
-      if (stdHashRef !== undefined && stdSrc !== undefined) {
-        referencedStdDeps[spec] = stdHashRef
-        scanQueue.push(spec)
-      }
-    }
-  }
+  const referencedStdDeps = new Set<string>()
   const pkgQueue: string[] = options.suiteRef === undefined ? [options.targetRef] : [options.targetRef, options.suiteRef]
   const visitedPkgs = new Set<string>()
   while (pkgQueue.length > 0) {
@@ -427,19 +410,14 @@ export async function verifyReducerPackage(
       const pkg = decodePackageNode(node.bytes)
       for (const fileRef of Object.values(pkg.files)) {
         const bytes = await readBlobDag(options.cas, parseCasRef(fileRef), partition)
-        if (bytes !== null) enqueueStdRefs(new TextDecoder().decode(bytes))
+        if (bytes !== null) for (const name of standardModulesIn(new TextDecoder().decode(bytes))) referencedStdDeps.add(name)
       }
       for (const depRef of Object.values(pkg.dependencies)) {
         if (!visitedPkgs.has(depRef)) pkgQueue.push(depRef)
       }
     } catch { /* non-package node */ }
   }
-  while (scanQueue.length > 0) {
-    const spec = scanQueue.shift()!
-    const src = STANDARD_MODULE_SOURCES[spec]!
-    await options.cas.put(utf8(src), [], partition)
-    enqueueStdRefs(src)
-  }
+  const stdImports = await seedStandardModules(options.cas, referencedStdDeps, partition)
 
   const harnessPkg = await putPackageDag(options.cas, {
     name: 'chronolog-prop-qjs-harness',
@@ -451,7 +429,7 @@ export async function verifyReducerPackage(
       __engine__: engine.pkgRef,
       __target__: options.targetRef,
       ...(options.suiteRef === undefined ? {} : { __suite__: options.suiteRef }),
-      ...referencedStdDeps,
+      ...stdImports,
     },
     builtins: ['chronolog:crypto', 'chronolog:cas'],
   }, partition)
@@ -505,9 +483,4 @@ export async function verifyReducerPackage(
   } finally {
     if (ownSandbox) sandbox.dispose()
   }
-}
-
-/** Compute the CAS hash of `chronolog-prop-qjs` source without needing a store (for diagnostics). */
-export function propQjsSourceDigest(): string {
-  return casRef(computeCasHash(utf8(CHRONOLOG_PROP_QJS_SOURCE), []))
 }

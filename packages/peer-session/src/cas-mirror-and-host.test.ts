@@ -1,8 +1,6 @@
 import { createServer } from 'node:http'
 import { describe, expect, it } from 'vitest'
-import { utf8 } from '@chronolog/canonical'
 import {
-  casRef,
   ContentAddressedStore,
   MemoryBytesStore,
   putPackageDag,
@@ -15,7 +13,6 @@ import {
   createCasMirrorClient,
   createCasMirrorHandler,
 } from './mirror.js'
-import { collectControlReferencedCasHashes } from './control-cas-refs.js'
 
 async function makeDevice() {
   const store = new MemoryBytesStore()
@@ -55,7 +52,7 @@ async function startMirrorServer(handler: (req: Request) => Promise<Response>) {
   }
 }
 
-describe('Reusable WinterCG CAS Mirror, Authenticated Provenance & control roots', () => {
+describe('Reusable WinterCG CAS Mirror, & Authenticated Provenance', () => {
   it('serves single nodes (304 + Range), CBOR subgraphs, chronolog-tree/v1 files, and verified attestations', async () => {
     const mirrorStore = createBytesStoreCasMirrorStore(new MemoryBytesStore())
     const handler = createCasMirrorHandler({
@@ -146,15 +143,4 @@ describe('Reusable WinterCG CAS Mirror, Authenticated Provenance & control roots
     }
   })
 
-  it('walks only public execution and control references, including transitive links', async () => {
-    const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
-    const leaf = await cas.put(utf8('leaf'), [], 'public')
-    const root = await cas.put(utf8('root'), [leaf], 'public')
-    const other = await cas.put(utf8('private'), [], 'private')
-    const kept = await collectControlReferencedCasHashes({
-      cas, executionState: { public: casRef(root), default: casRef(other) },
-      topics: { other: casRef(other) },
-    })
-    expect(kept).toEqual(new Set<string>([leaf, root]))
-  })
 })

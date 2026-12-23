@@ -1,4 +1,5 @@
 import { componentProgram } from 'chronolog/reducer';
+import { getOwn } from '../../../../canonical/src/own-key.ts';
 function canWrite(ctx, tx) {
   if (tx.guest !== undefined) return true;
   const cfg = ctx.config && typeof ctx.config === 'object' ? ctx.config : {};
@@ -31,7 +32,7 @@ export const lwwMapComponent = {
 
     if (action === 'set') {
       if (typeof input.key !== 'string' || input.key.length === 0) return { ok: false, code: 'crdt:invalid_key' };
-      const existing = nextEntries[input.key];
+      const existing = getOwn(nextEntries, input.key);
       if (!existing || compareStamp(stamp, existing) >= 0) {
         nextEntries[input.key] = { value: input.value === undefined ? null : input.value, deleted: false, ...stamp };
       }
@@ -40,7 +41,7 @@ export const lwwMapComponent = {
 
     if (action === 'delete') {
       if (typeof input.key !== 'string' || input.key.length === 0) return { ok: false, code: 'crdt:invalid_key' };
-      const existing = nextEntries[input.key];
+      const existing = getOwn(nextEntries, input.key);
       if (!existing || compareStamp(stamp, existing) >= 0) {
         nextEntries[input.key] = { value: null, deleted: true, ...stamp };
       }
@@ -53,7 +54,7 @@ export const lwwMapComponent = {
       }
       const keys = Object.keys(input.values).sort();
       for (const k of keys) {
-        const existing = nextEntries[k];
+        const existing = getOwn(nextEntries, k);
         if (!existing || compareStamp(stamp, existing) >= 0) {
           nextEntries[k] = { value: input.values[k], deleted: false, ...stamp };
         }
@@ -66,7 +67,7 @@ export const lwwMapComponent = {
   query(state, input) {
     const entries = state && state.entries && typeof state.entries === 'object' ? state.entries : {};
     if (input && typeof input === 'object' && typeof input.key === 'string') {
-      const e = entries[input.key];
+      const e = getOwn(entries, input.key);
       return !e || e.deleted ? null : e.value;
     }
     const out = {};
@@ -112,8 +113,8 @@ export const orSetComponent = {
 
     if (action === 'add') {
       const tag = tx.opId;
-      if (!nextRemoved[tag]) {
-        const list = Array.isArray(nextTags[value]) ? nextTags[value].slice() : [];
+      if (!getOwn(nextRemoved, tag)) {
+        const list = Array.isArray(getOwn(nextTags, value)) ? nextTags[value].slice() : [];
         if (!list.includes(tag)) list.push(tag);
         list.sort();
         nextTags[value] = list;
@@ -122,10 +123,10 @@ export const orSetComponent = {
     }
 
     if (action === 'remove') {
-      const existing = Array.isArray(nextTags[value]) ? nextTags[value] : [];
+      const existing = Array.isArray(getOwn(nextTags, value)) ? nextTags[value] : [];
       const toRemove = Array.isArray(input.observedTags) ? input.observedTags.filter(t => typeof t === 'string') : existing;
       for (const t of toRemove) nextRemoved[t] = true;
-      const remaining = existing.filter(t => !nextRemoved[t]);
+      const remaining = existing.filter(t => !getOwn(nextRemoved, t));
       if (remaining.length === 0) delete nextTags[value];
       else nextTags[value] = remaining;
       return { ok: true, state: { tags: nextTags, removed: nextRemoved }, events: [{ topic: 'crdt.set.remove', payload: { value } }] };
@@ -170,11 +171,11 @@ export const pnCounterComponent = {
     const p = { ...cur.p };
     const n = { ...cur.n };
     if (action === 'increment' || action === 'add') {
-      p[tx.author] = (Number(p[tx.author]) || 0) + amount;
+      p[tx.author] = (Number(getOwn(p, tx.author)) || 0) + amount;
       return { ok: true, state: { p, n }, events: [{ topic: 'crdt.counter.increment', payload: { amount } }] };
     }
     if (action === 'decrement' || action === 'sub') {
-      n[tx.author] = (Number(n[tx.author]) || 0) + amount;
+      n[tx.author] = (Number(getOwn(n, tx.author)) || 0) + amount;
       return { ok: true, state: { p, n }, events: [{ topic: 'crdt.counter.decrement', payload: { amount } }] };
     }
     return { ok: false, code: 'unknown_action' };
@@ -204,8 +205,8 @@ function linearizeOrderedNodes(nodes) {
   const byParent = {};
   for (const id of Object.keys(nodes)) {
     const node = nodes[id];
-    const parentKey = node.afterId && nodes[node.afterId] ? node.afterId : '__root__';
-    if (!byParent[parentKey]) byParent[parentKey] = [];
+    const parentKey = node.afterId && getOwn(nodes, node.afterId) ? node.afterId : '__root__';
+    if (!Object.hasOwn(byParent, parentKey)) byParent[parentKey] = [];
     byParent[parentKey].push(node);
   }
   for (const key of Object.keys(byParent)) {
@@ -221,10 +222,10 @@ function linearizeOrderedNodes(nodes) {
   }
   while (stack.length > 0) {
     const child = stack.pop();
-    if (visited[child.id]) continue;
+    if (getOwn(visited, child.id)) continue;
     visited[child.id] = true;
     if (!child.deleted) result.push(child);
-    const next = byParent[child.id];
+    const next = getOwn(byParent, child.id);
     if (next) {
       for (let i = next.length - 1; i >= 0; i--) stack.push(next[i]);
     }
@@ -249,7 +250,7 @@ export const orderedListComponent = {
 
     if (action === 'insert') {
       const id = typeof input.id === 'string' && input.id.length > 0 ? input.id : tx.opId;
-      if (nextNodes[id]) return { ok: false, code: 'crdt:duplicate_id' };
+      if (Object.hasOwn(nextNodes, id)) return { ok: false, code: 'crdt:duplicate_id' };
       const afterId = typeof input.afterId === 'string' && input.afterId.length > 0 ? input.afterId : null;
       nextNodes[id] = { id, afterId, value: input.value === undefined ? null : input.value, deleted: false, ...stamp };
       return { ok: true, state: { nodes: nextNodes }, events: [{ topic: 'crdt.list.insert', payload: { id } }] };
@@ -257,14 +258,14 @@ export const orderedListComponent = {
 
     if (action === 'move') {
       const id = typeof input.id === 'string' ? input.id : '';
-      const existing = nextNodes[id];
+      const existing = getOwn(nextNodes, id);
       if (!existing || existing.deleted) return { ok: false, code: 'crdt:item_not_found' };
       const afterId = typeof input.afterId === 'string' && input.afterId.length > 0 ? input.afterId : null;
       if (afterId === id) return { ok: false, code: 'crdt:cycle_forbidden' };
       // Prevent cycle by walking ancestors of afterId
       let cursor = afterId;
       let guard = 0;
-      while (cursor && nextNodes[cursor] && guard++ < 10000) {
+      while (cursor && getOwn(nextNodes, cursor) && guard++ < 10000) {
         if (cursor === id) return { ok: false, code: 'crdt:cycle_forbidden' };
         cursor = nextNodes[cursor].afterId;
       }
@@ -274,7 +275,7 @@ export const orderedListComponent = {
 
     if (action === 'update') {
       const id = typeof input.id === 'string' ? input.id : '';
-      const existing = nextNodes[id];
+      const existing = getOwn(nextNodes, id);
       if (!existing || existing.deleted) return { ok: false, code: 'crdt:item_not_found' };
       nextNodes[id] = { ...existing, value: input.value === undefined ? null : input.value };
       return { ok: true, state: { nodes: nextNodes }, events: [{ topic: 'crdt.list.update', payload: { id } }] };
@@ -282,7 +283,7 @@ export const orderedListComponent = {
 
     if (action === 'delete') {
       const id = typeof input.id === 'string' ? input.id : '';
-      const existing = nextNodes[id];
+      const existing = getOwn(nextNodes, id);
       if (!existing) return { ok: false, code: 'crdt:item_not_found' };
       nextNodes[id] = { ...existing, deleted: true };
       return { ok: true, state: { nodes: nextNodes }, events: [{ topic: 'crdt.list.delete', payload: { id } }] };

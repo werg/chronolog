@@ -2,17 +2,18 @@
  * What a device shows once `caughtUp()` or `sync()` returned: everything it held by then, whoever
  * brought it. A link gives it facts while the service is asked, and folding them takes its time.
  */
+import { give, held } from './entries.fixture.js'
 import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
 import { QuickJsSandbox } from '@chronolog/materializer'
 import { describe, expect, it, onTestFinished, vi } from 'vitest'
-import { LogApplicationSession, LogService, LogSession, createLog, createLogIdentity, notaryPolicy, type SignedFact } from './index.js'
+import { LogApplicationSession, LogService, LogSession, createLog, createLogIdentity, notaryPolicy, type AuthoredEntry } from './index.js'
 
 const PROGRAM = 'export default { reduce(s, tx) { return { ok: true, state: [...(s ?? []), tx.payload] } }, query(s) { return s ?? [] } }'
 
 /** A reader whose reductions wait for `step`, and a writer whose `facts` only a link brings it. */
 async function page(writes: number, options: { readonly step: () => Promise<void> | void; readonly known?: boolean }) {
   const service = createLogIdentity(), owner = createLogIdentity(), clock = { t: 1_000_000 }, now = () => clock.t
-  const host = new LogService({ identity: service, store: new MemoryBytesStore(), now, autoAnchor: false })
+  const host = new LogService({ identity: service, store: new MemoryBytesStore(), now, autoVote: false })
   const genesis = await createLog(host, { creator: owner, createdAtMs: clock.t, finality: notaryPolicy(service.publicKeyHex), domains: [{ domain: 'app', isDefaultDomain: true, topics: ['t'] }] })
   const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
   const setup = new LogSession({ logId: genesis.logId, identity: owner, host, domains: genesis.domains, modules: { cas, sandbox: new QuickJsSandbox() }, now })
@@ -21,10 +22,10 @@ async function page(writes: number, options: { readonly step: () => Promise<void
   await setup.publishContent([root])
   await setup.bindTopic({ domain: 'app', topic: 't', module: `cas:sha256-${root}`, initialState: [] })
   await setup.close()
-  const quick = new QuickJsSandbox(), held = { on: false }
+  const quick = new QuickJsSandbox(), holding = { on: false }
   const sandbox = new Proxy(quick, { get(_, key) {
     if (key === 'invoke') return async (...args: Parameters<QuickJsSandbox['invoke']>) => {
-      if (held.on && args[0].method === 'reduce') await options.step()
+      if (holding.on && args[0].method === 'reduce') await options.step()
       return quick.invoke(...args)
     }
     const value = Reflect.get(quick, key) as unknown
@@ -38,15 +39,15 @@ async function page(writes: number, options: { readonly step: () => Promise<void
   }
   const reader = await open(sandbox), writer = await open()
   if (options.known !== true) writer.setOnline(false)
-  const facts: SignedFact[] = [], ids: string[] = []
+  const facts: AuthoredEntry[] = [], ids: string[] = []
   for (let i = 0; i < writes; i++) {
     clock.t += 5
     const { id } = await writer.write('t', 'add', i)
     ids.push(id)
-    facts.push(writer.session.knownFact('app', id)!)
+    facts.push(held(writer.session, 'app', id)!)
   }
   if (options.known === true) await writer.sync()
-  held.on = true
+  holding.on = true
   return { reader, facts, ids, shown: () => reader.query<number[]>('t', null) }
 }
 const gate = () => { let go!: () => void; const open = new Promise<void>(resolve => { go = resolve }); return { open, go } }
@@ -57,7 +58,7 @@ describe('what a link brought is shown', () => {
     let folding = false
     const p = await page(2, { known, step: () => { folding = true; return fold.open } }), { session } = p.reader
     const deliver = async () => {
-      void session.ingestPeerFacts('app', p.facts)
+      void give(session, 'app', p.facts)
       await vi.waitFor(() => { expect(folding).toBe(true) })
     }
     if (when === 'once the sync has pulled') {
@@ -77,7 +78,7 @@ describe('what a link brought is shown', () => {
 
   it('a fold that cannot go on is not waited for: the status names what it stopped at', async () => {
     const p = await page(2, { step: () => { throw new Error('THE_SANDBOX_IS_GONE') } })
-    const delivered = p.reader.session.ingestPeerFacts('app', p.facts)
+    const delivered = give(p.reader.session, 'app', p.facts)
     await p.reader.caughtUp()
     await delivered
     expect(p.reader.status.interruptedFolds).toMatchObject([{ domain: 'app', reason: 'host-fault', factId: p.ids[0] }])
@@ -86,18 +87,18 @@ describe('what a link brought is shown', () => {
 
   it('offline too, and while more keeps arriving without a pause, the first one late', async () => {
     const total = 300
-    let next = 3, reader: LogApplicationSession | null = null, facts: readonly SignedFact[] = []
+    let next = 3, reader: LogApplicationSession | null = null, facts: readonly AuthoredEntry[] = []
     const p = await page(total, { step: async () => {
       // One more fact at each step, before the fold can end
-      if (reader !== null && next < total) void reader.session.ingestPeerFacts('app', [facts[next++]!])
+      if (reader !== null && next < total) void give(reader.session, 'app', [facts[next++]!])
       await new Promise(resolve => { setTimeout(resolve, 3) })
     } })
-    await p.reader.session.ingestPeerFacts('app', [p.facts[1]!])
+    await give(p.reader.session, 'app', [p.facts[1]!])
     // The wait for the folds alone: a pull from the service ends with its fold at rest
     p.reader.setOnline(false)
     reader = p.reader
     facts = p.facts
-    void reader.session.ingestPeerFacts('app', facts.slice(0, 3))
+    void give(reader.session, 'app', facts.slice(0, 3))
     await vi.waitFor(() => { expect(next).toBeGreaterThan(4) })
     const held = p.ids.filter(id => p.reader.session.knownFact('app', id) !== undefined).length
     await reader.caughtUp()

@@ -83,27 +83,23 @@ const wireBytes = (value: unknown): number => {
   try { return encodeLogWire(value).length } catch { return 0 }
 }
 
-type Watchers = Set<{ logId: string; signerId: string; push: (signals: readonly RelayedSignal[]) => void }>
+type Watchers = Set<{ logId: string; signerHex: string; push: (signals: readonly RelayedSignal[]) => void }>
 
 /** The service's pushed streams, as a deployed host serves them over sockets. */
 export function pushHub(service: LogService): Watchers {
   const watchers: Watchers = new Set()
   service.signalListener = (logId, signal) => {
-    for (const w of watchers) if (w.logId === logId && signal.from !== w.signerId && (signal.to === null || signal.to === w.signerId)) w.push([signal])
+    for (const w of watchers) if (w.logId === logId && signal.from !== w.signerHex && (signal.to === null || signal.to === w.signerHex)) w.push([signal])
   }
   return watchers
 }
 
 export interface HostOptions {
-  /** Answer `putAnchors` with this instead of storing (a notary or signer that never anchors). */
-  readonly putAnchors?: (...args: unknown[]) => unknown
-  /** Answer `anchorsAfter` with this (e.g. never any anchors). */
-  readonly anchorsAfter?: (...args: unknown[]) => unknown
   /** While `paused`, fact pulls are refused (whatever the member gets then came over a link). */
   readonly gate?: { paused: boolean }
 }
 
-const PULLS = new Set<string>(['pullAfter', 'getEntriesByFactIds', 'reconcileUnsequenced', 'boot'])
+const PULLS = new Set<string>(['pullAfter', 'entriesNamed', 'reconcileUnsequenced', 'boot'])
 
 /** A service connection that counts every request with its wire bytes and each stream opened. */
 export function meteredHost(service: LogService, watchers: Watchers, m: Meter, options: HostOptions = {}): LogServiceApi {
@@ -114,11 +110,10 @@ export function meteredHost(service: LogService, watchers: Watchers, m: Meter, o
     }
     add(m.requests, name, 1)
     add(m.sent, name, wireBytes(args))
-    const override = name === 'putAnchors' ? options.putAnchors : name === 'anchorsAfter' ? options.anchorsAfter : undefined
     let held = false
     const timer = setTimeout(() => { held = true; m.held += 1; m.maxHeld = Math.max(m.maxHeld, m.held) }, HELD_AFTER_MS)
     try {
-      const result = override !== undefined ? await override(...args) : await (service[name as keyof LogService] as (...a: unknown[]) => unknown).apply(service, args)
+      const result = await (service[name as keyof LogService] as (...a: unknown[]) => unknown).apply(service, args)
       add(m.received, name, wireBytes({ result }))
       return result
     } finally {
@@ -146,7 +141,7 @@ export function meteredHost(service: LogService, watchers: Watchers, m: Meter, o
       onSignals(first)
       let cursor = first.cursor
       const w = {
-        logId: request.logId, signerId: first.signerId,
+        logId: request.logId, signerHex: first.signerHex,
         push: (signals: readonly RelayedSignal[]) => {
           m.pushed += 1
           cursor = Math.max(cursor, ...signals.map(x => x.seq))
@@ -162,7 +157,7 @@ export function meteredHost(service: LogService, watchers: Watchers, m: Meter, o
       m.sockets -= 1
     }
   }
-  return methods as unknown as LogServiceApi
+  return { ...methods, address: service.address } as unknown as LogServiceApi
 }
 
 export function meterTotals(meters: readonly Meter[]) {

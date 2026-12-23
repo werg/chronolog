@@ -1,36 +1,46 @@
 /**
- * Storage-agnostic object-store `BytesStore` for hosting a Chronolog `LogService` on any
- * S3/R2/GCS/MinIO/blob bucket with atomic conditional puts (`onlyIf.etagMatches`).
+ * A log in an object store (R2, S3, GCS, MinIO, any bucket): a `BytesStore` for a `LogService`, records
+ * and content alike.
  *
- * Object stores charge for each put, so an ordinary commit is one conditional put:
- * - `<prefix>log-store/manifest` holds a B-tree's index over immutable packs, and a bounded tail: the
- *   changes since the last fold, small public content included. A commit that fits the tail writes the
- *   manifest and nothing else; one that does not folds the tail into packs first.
- * - Values over 12 KiB are objects of their own, staged before the manifest that names them.
- * - Content (`casStore`) leaves the tail in batches, into 512 KiB packs under
- *   `<prefix>log-cas-store/manifest`. A Bloom filter in that manifest, cached per isolate, answers
- *   misses without a read. (`<prefix>log-cas-kv/` is only read: logs written before content was packed.)
- * - The manifest also lists what commits retired. Readers of an older manifest get a grace period; a
- *   later fold or `sweepObjectLogGarbage` then deletes it.
+ * What it needs of the bucket: a put of one object that succeeds only if the object is still the one that
+ * was read (`onlyIf`), reads that see every finished write, and plain get, put, delete and list.
+ *
+ * - `<prefix>log-store/manifest` is the only object that ever changes, so one conditional put decides about
+ *   a whole commit. It holds the root of a tree, the tail (the changes since the last fold, small content
+ *   included) and what commits retired. A commit that fits the tail writes the manifest and nothing else.
+ * - `p/<uuid>` are packs of the tree's nodes. A fold moves the tail into the tree and writes the nodes that
+ *   changed, up to the root. A node is read by its byte range.
+ * - `b/<uuid>` are values over 64 KiB, written before the manifest that names them.
+ * - Commits through one `ObjectLog` that arrive while a put is under way share the next one, since a bucket
+ *   takes few puts of one object a second (R2: one). A bucket that is busy (429) is waited for.
+ * - Nothing is deleted but what the manifest in force lists as retired, longer than the grace period for
+ *   readers of an older manifest. Commits do that as they go. A pack is written anew without what the log no
+ *   longer holds, and what a process left that ended in the middle of a commit is found, by `sweep`: a host
+ *   runs it now and then, and after a deletion.
  */
-import type { BytesStore } from '@chronolog/records'
+import { BYTES_STORE_CONDITIONAL_BATCH_LIMIT, type BytesStore } from '@chronolog/records'
+import { decodeLogValue, encodeLogValue } from './log-wire.js'
 
 export interface ObjectStorageObject {
   readonly etag?: string
   arrayBuffer(): Promise<ArrayBuffer>
-  json<T = unknown>(): Promise<T>
-  text(): Promise<string>
 }
 
 export interface ObjectStorageListedObject {
   readonly key: string
   readonly uploaded: Date
+  readonly size: number
 }
 
 export interface ObjectStorageListResult {
   readonly objects: readonly ObjectStorageListedObject[]
   readonly truncated: boolean
   readonly cursor?: string
+}
+
+export interface ObjectStorageGetOptions {
+  /** Only these bytes. A bucket without ranges may answer with the whole object. */
+  readonly range?: { readonly offset: number; readonly length: number }
 }
 
 export interface ObjectStoragePutOptions {
@@ -40,1142 +50,1036 @@ export interface ObjectStoragePutOptions {
   }
 }
 
-/** Minimal object-bucket contract satisfied directly by Cloudflare R2Bucket, S3/GCS adapters, or in-memory buckets. */
+/** What this store asks of a bucket: Cloudflare's `R2Bucket` as it is, or a small adapter over S3, GCS or a disk. */
 export interface ObjectStorageBucket {
-  get(key: string): Promise<ObjectStorageObject | null>
+  get(key: string, options?: ObjectStorageGetOptions): Promise<ObjectStorageObject | null>
+  /** Null when `onlyIf` does not hold (S3: 412, and 409). A bucket that is busy throws (`status` 429 or 503). */
   put(key: string, value: Uint8Array | ArrayBuffer | string, options?: ObjectStoragePutOptions): Promise<unknown>
   delete(keys: string | string[]): Promise<void>
   list(options?: { readonly prefix?: string; readonly cursor?: string }): Promise<ObjectStorageListResult>
 }
 
+/** What a commit cost, in milliseconds and objects: manifest (m), nodes (l), values of their own (b), objects staged (s). */
 export interface ObjectStoreTransactStats {
   mgetMs: number
   lgetMs: number
   lgetN: number
   bgetMs: number
   bgetN: number
-  cgetMs: number
-  cgetN: number
-  cputMs: number
-  cputN: number
   sputMs: number
   sputN: number
   mputMs: number
   tries: number
+  /** Transactions that shared the commit. */
+  shared: number
 }
 
-export interface ObjectLogStoreOptions {
-  /** Optional total byte limit across log + CAS writes. */
+export interface ObjectLogOptions {
+  /** Optional limit of the bytes a log holds. */
   readonly maxBytes?: number
   /** Optional custom error factory when `maxBytes` is exceeded. */
   readonly onStorageLimit?: (projectedBytes: number, maxBytes: number) => Error
-  /** Optional custom error factory when optimistic CAS retries are exhausted. */
-  readonly onContention?: (kind: 'log' | 'cas') => Error
-  /** Maximum optimistic retry attempts on ETag contention (default 8). */
-  readonly maxAttempts?: number
-  /**
-   * How much of the newest changes the manifest carries (default `OBJECT_STORE_TAIL_BYTES`). With 0 every
-   * commit writes packs; a tail already stored is read and folded all the same.
-   */
+  /** Optional custom error factory when the patience is used up. */
+  readonly onContention?: () => Error
+  /** How long a commit goes on while other processes commit first or the bucket is busy (default 30 s). */
+  readonly patienceMs?: number
+  /** How much of the newest changes the manifest carries (default `OBJECT_STORE_TAIL_BYTES`). With 0 every commit writes packs. */
   readonly tailBytes?: number
-  /** Reader grace window before retired packs/bodies are deleted by `sweepObjectLogGarbage` (default 10 min). */
+  /** How long what a commit retired stays for readers of an older manifest (default 10 min). */
   readonly readerGraceMs?: number
-  /** Optional stats callback invoked after each transaction completes or fails. */
+  /** Called once per commit, with what it cost, also when it failed. */
   readonly onStats?: (stats: ObjectStoreTransactStats) => void
 }
 
-type Value = { readonly data: string } | { readonly object: string; readonly size: number }
-type Leaf = [string, Value][]
-/** A change the index does not hold yet (null: deleted). */
+type Value = { readonly data: Uint8Array } | { readonly object: string; readonly size: number }
+type Row = readonly [key: string, value: Value]
+/** A change the tree does not hold yet (null: deleted). */
 type TailRow = readonly [key: string, value: Value | null]
-/** `key`: where a body was the value, so what is about to be deleted can be looked up once more. */
-type Gone = readonly [name: string, retiredAtMs: number, key?: string]
-type Part = [pack: string, offset: number]
-type Boundary = [first: string, pack: string, offset: number, additions?: Part]
-type Manifest = {
+/** A node: its pack and the bytes it takes there. */
+type Part = readonly [pack: string, offset: number, length: number]
+/**
+ * No key of the node is less than `first`. `changes`: tail rows a leaf got since it was written, so that one
+ * row does not write its neighbours again. `over`: some of them replace or delete a row of the leaf.
+ */
+type Child = readonly [first: string, node: Part, changes?: Part, over?: 1]
+type Gone = readonly [name: string, retiredAtMs: number]
+interface Manifest {
+  /** Tells a commit whose answer was lost that the manifest in force is its own. */
+  readonly id: string
+  /** Bytes of the values in the tree. */
   readonly bytes: number
-  readonly leaves?: Boundary[]
-  /** The index of a manifest with a tail: under another name, so a host that knows no tails fails instead of losing one. */
-  readonly tree?: Boundary[]
+  /** The root's children: leaves (level 0), or nodes one level down. */
+  readonly level: number
+  readonly root: readonly Child[]
   readonly tail?: readonly TailRow[]
-  /** Packs and bodies earlier commits retired, not deleted yet. */
+  /** Packs and values earlier commits retired, not deleted yet. */
   readonly gone?: readonly Gone[]
-  /** No `retired/` record exists: only a manifest that never spilled `gone`, or was swept since, says so. */
-  readonly swept?: true
-  readonly bloom?: string
-  /** No content of this log is under `log-cas-kv/`. */
-  readonly packedOnly?: boolean
+  /** Bytes of nodes replaced since a sweep went through the packs. */
+  readonly stale?: number
+  /** Since then the log dropped rows, which packs still hold. */
+  readonly dropped?: true
+  /** More was retired than `gone` takes: the next sweep looks through all values. */
+  readonly unlisted?: true
 }
 
-/** Pack small records (including 4 KiB WASI RAM pages and ML-DSA-65 signed facts) inline in index packs. */
-export const OBJECT_STORE_INLINE_BYTES = 12288
+/** Values up to this size stand in the tree, so that what a page opens with comes in a few reads; larger ones are objects of their own. */
+export const OBJECT_STORE_INLINE_BYTES = 64 * 1024
 export const OBJECT_STORE_STAGE_WRITE_PARALLEL = 12
 export const OBJECT_STORE_PAGE_READ_PARALLEL = 12
-export const OBJECT_STORE_CAS_IO_PARALLEL = 16
-/** The changes a manifest carries before a commit folds them into packs. */
+/** The changes a manifest carries before a commit folds them into the tree. */
 export const OBJECT_STORE_TAIL_BYTES = 64 * 1024
-export const OBJECT_STORE_CAS_BLOOM_BYTES = 4096
 
-const LEAF_PAYLOAD = 48 * 1024
-const INDEX_PACK_BYTES = 384 * 1024
-const CAS_LEAF_PAYLOAD = 128 * 1024
-const CAS_INDEX_PACK_BYTES = 512 * 1024
+const VALUE_READ_PARALLEL = 16
+const LEAF_BYTES = 256 * 1024
+const LEAF_ROWS = 512
+const CHILDREN = 64
+const PACK_BYTES = 512 * 1024
+const CACHE_BYTES = 32 * 1024 * 1024
 const READER_GRACE_MS = 10 * 60_000
-const MAX_CACHED_BODY = 64 * 1024
-/** Retired names a manifest lists before they move to a `retired/` record. */
+/** An object that no manifest names is a commit's under way for this long, then a leftover. */
+const STAGING_MS = 60 * 60_000
 const MAX_GONE = 1024
-const CONTENT = 'c:'
+/** Replaced nodes a sweep goes through the packs for, if they are a quarter of the log too. */
+const STALE_BYTES = 256 * 1024
+/** Packs one sweep writes anew. */
+const SWEEP_PACKS = 64
+const PATIENCE_MS = 30_000
+/** So long after a bucket was busy, a process leaves a second between its puts of the manifest. */
+const PACED_MS = 60_000
+const SECOND = 1000
 
 const emptyStats = (): ObjectStoreTransactStats => ({
-  mgetMs: 0, lgetMs: 0, lgetN: 0, bgetMs: 0, bgetN: 0,
-  cgetMs: 0, cgetN: 0, cputMs: 0, cputN: 0, sputMs: 0, sputN: 0, mputMs: 0, tries: 0,
+  mgetMs: 0, lgetMs: 0, lgetN: 0, bgetMs: 0, bgetN: 0, sputMs: 0, sputN: 0, mputMs: 0, tries: 0, shared: 0,
 })
 
-const defaultStorageLimitError = (projectedBytes: number, maxBytes: number): Error =>
+const storageLimitError = (projectedBytes: number, maxBytes: number): Error =>
   Object.assign(new Error(`Object log storage limit exceeded (${projectedBytes} > ${maxBytes})`), { code: 'OBJECT_STORE_LIMIT' })
+const contentionError = (): Error => Object.assign(new Error('Concurrent log writes; retry'), { code: 'OBJECT_STORE_BUSY' })
 
-const defaultContentionError = (kind: 'log' | 'cas'): Error =>
-  Object.assign(new Error(kind === 'cas' ? 'Concurrent CAS pack writes; retry' : 'Concurrent log writes; retry'), { code: 'OBJECT_STORE_BUSY' })
+const cmp = (a: string, b: string): number => (a < b ? -1 : a > b ? 1 : 0)
+const sleep = (ms: number): Promise<void> => new Promise(resolve => { setTimeout(resolve, ms) })
 
-class ScopedTtlCache<V> {
-  readonly #values = new Map<string, { value: V; until: number; scope?: object }>()
-  readonly #inflight = new Map<string, Promise<V>>()
-  readonly #ttlMs: number
-  readonly #maxEntries: number
-  constructor(ttlMs: number, maxEntries: number) {
-    this.#ttlMs = ttlMs
-    this.#maxEntries = maxEntries
-  }
-  peek(key: string, scope?: object): V | undefined {
-    const entry = this.#values.get(key)
-    if (!entry) return undefined
-    if (entry.until <= Date.now() || (scope !== undefined && entry.scope !== scope)) {
-      this.#values.delete(key)
-      return undefined
+/** The bucket asks to come back later. R2 says so in the message only (10058). */
+function isBusy(error: unknown): boolean {
+  const e = error as { status?: unknown; code?: unknown; message?: unknown } | null
+  return e?.status === 429 || e?.status === 503 || e?.code === 10058 || /\b(429|10058|SlowDown|TooManyRequests|too many requests)\b/i.test(error instanceof Error ? error.message : '')
+}
+
+async function patiently<T>(call: () => Promise<T>): Promise<T> {
+  const until = Date.now() + PATIENCE_MS
+  for (let wait = SECOND; ; wait = Math.min(wait * 2, 8 * SECOND)) {
+    try {
+      return await call()
+    } catch (error) {
+      if (!isBusy(error) || Date.now() + wait > until) throw error
+      await sleep(wait * (1 + Math.random() / 2))
     }
-    this.#values.delete(key)
-    this.#values.set(key, entry)
-    return entry.value
-  }
-  set(key: string, value: V, scope?: object): void {
-    this.#values.delete(key)
-    this.#values.set(key, { value, until: Date.now() + this.#ttlMs, ...(scope !== undefined ? { scope } : {}) })
-    while (this.#values.size > this.#maxEntries) {
-      const oldest = this.#values.keys().next().value
-      if (oldest === undefined) break
-      this.#values.delete(oldest)
-    }
-  }
-  delete(key: string): void {
-    this.#values.delete(key)
-  }
-  async get(key: string, load: () => Promise<V>, scope?: object): Promise<V> {
-    const hit = this.peek(key, scope)
-    if (hit !== undefined) return hit
-    let pending = this.#inflight.get(key)
-    if (!pending) {
-      pending = load().then(value => {
-        this.set(key, value, scope)
-        return value
-      }).finally(() => { this.#inflight.delete(key) })
-      this.#inflight.set(key, pending)
-    }
-    return pending
-  }
-  clear(): void {
-    this.#values.clear()
-    this.#inflight.clear()
   }
 }
 
-// Scoped to their bucket instance; callers always receive private byte copies.
-const indexes = new ScopedTtlCache<Leaf[]>(60_000, 4096)
-const bodies = new ScopedTtlCache<Uint8Array>(60_000, 2048)
-const casValues = new ScopedTtlCache<Uint8Array>(60_000, 4096)
-const packedManifests = new ScopedTtlCache<Manifest & { readonly exists: boolean }>(60_000, 512)
+/** Objects that never change, by name, the ones used last. */
+class ObjectCache {
+  readonly #held = new Map<string, { readonly value: unknown; readonly bytes: number }>()
+  #bytes = 0
+  get<T>(name: string): T | undefined {
+    const hit = this.#held.get(name)
+    if (hit === undefined) return undefined
+    this.#held.delete(name)
+    this.#held.set(name, hit)
+    return hit.value as T
+  }
+  set(name: string, value: unknown, bytes: number): void {
+    this.#bytes += bytes - (this.#held.get(name)?.bytes ?? 0)
+    this.#held.delete(name)
+    this.#held.set(name, { value, bytes })
+    for (const [oldest, held] of this.#held) {
+      if (this.#bytes <= CACHE_BYTES) break
+      this.#held.delete(oldest)
+      this.#bytes -= held.bytes
+    }
+  }
+}
 
-/** Clear isolate-wide immutable object caches (useful between isolated test runs). */
+let caches = new WeakMap<ObjectStorageBucket, ObjectCache>()
+function cacheOf(bucket: ObjectStorageBucket): ObjectCache {
+  let cache = caches.get(bucket)
+  if (!cache) caches.set(bucket, cache = new ObjectCache())
+  return cache
+}
+
+/** Clear the process-wide caches of objects (between test runs). */
 export function clearObjectStoreCaches(): void {
-  indexes.clear()
-  bodies.clear()
-  casValues.clear()
-  packedManifests.clear()
+  caches = new WeakMap()
 }
 
-function referencedPacks(leaves: readonly Boundary[]): Set<string> {
-  const ids = new Set<string>()
-  for (const [, id, , extra] of leaves) {
-    ids.add(id)
-    if (extra) ids.add(extra[0])
-  }
-  return ids
-}
-
-function bloomHashes(key: string): [number, number] {
-  let h1 = 0x811c9dc5
-  let h2 = 0x9e3779b1
-  for (let i = 0; i < key.length; i++) {
-    const c = key.charCodeAt(i)
-    h1 = Math.imul(h1 ^ c, 0x01000193) >>> 0
-    h2 = Math.imul(h2 ^ (c + i), 0x85ebca6b) >>> 0
-  }
-  return [h1, h2 | 1]
-}
-
-function bloomAdd(bits: Uint8Array, key: string): void {
-  const mask = bits.length * 8 - 1
-  const [h1, h2] = bloomHashes(key)
-  for (let i = 0; i < 4; i++) {
-    const bit = (h1 + i * h2) & mask
-    bits[bit >>> 3]! |= 1 << (bit & 7)
-  }
-}
-
-function bloomMayContain(bits: Uint8Array, key: string): boolean {
-  const mask = bits.length * 8 - 1
-  const [h1, h2] = bloomHashes(key)
-  for (let i = 0; i < 4; i++) {
-    const bit = (h1 + i * h2) & mask
-    if ((bits[bit >>> 3]! & (1 << (bit & 7))) === 0) return false
-  }
-  return true
-}
-
-function decodeBase64(b64: string): Uint8Array {
-  const bin = atob(b64)
-  const out = new Uint8Array(bin.length)
-  for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i)
-  return out
-}
-
-function encodeBase64(bytes: Uint8Array): string {
-  let bin = ''
-  for (let i = 0; i < bytes.length; i += 8192) {
-    bin += String.fromCharCode(...bytes.subarray(i, Math.min(bytes.length, i + 8192)))
-  }
-  return btoa(bin)
-}
-
-const valueLength = (v?: Value): number => (!v ? 0 : 'size' in v ? v.size : atob(v.data).length)
+const sizeOf = (value: Value | null | undefined): number => (!value ? 0 : 'data' in value ? value.data.length : value.size)
 const bytesEqual = (a: Uint8Array | null, b: Uint8Array | null): boolean =>
   a === null || b === null ? a === b : a.length === b.length && a.every((v, i) => v === b[i])
-const cmp = (a: string, b: string): number => (a < b ? -1 : a > b ? 1 : 0)
 
-function findInLeaf(rows: Leaf, key: string): Value | undefined {
-  let lo = 0, hi = rows.length - 1
-  while (lo <= hi) {
+/** What a change costs the manifest (an upper bound, for keys and values as this store writes them). */
+const rowCost = ([key, value]: TailRow): number => 2 * key.length + 48 + (value === null ? 0 : 'data' in value ? value.data.length : 80)
+
+/** The child a key belongs to: the last that starts at it or before, else the first. */
+function slot(node: readonly (readonly [string, ...unknown[]])[], key: string): number {
+  let lo = 0, hi = node.length
+  while (lo < hi) {
     const mid = (lo + hi) >>> 1
-    const k = rows[mid]![0]
-    if (k === key) return rows[mid]![1]
-    if (k < key) lo = mid + 1
-    else hi = mid - 1
+    if (node[mid]![0] <= key) lo = mid + 1
+    else hi = mid
   }
-  return undefined
+  return Math.max(0, lo - 1)
 }
 
-/** What a change costs the manifest (an upper bound of its JSON, for keys and values as this store writes them). */
-const inlineCost = (key: string, bytes: number): number => 2 * key.length + 24 + (bytes > OBJECT_STORE_INLINE_BYTES ? 128 : 4 * Math.ceil(bytes / 3))
-const rowCost = ([key, value]: TailRow): number => 2 * key.length + 24 + (value === null ? 0 : 'data' in value ? value.data.length : 128)
-
-function normalizePrefix(prefix: string): string {
-  return prefix.length === 0 || prefix.endsWith('/') ? prefix : `${prefix}/`
+function findRow<T extends Value | null>(rows: readonly (readonly [string, T])[], key: string): T | undefined {
+  const row = rows[slot(rows, key)]
+  return row?.[0] === key ? row[1] : undefined
 }
 
-interface BtreeOptions {
-  readonly base: string
-  readonly bodyBase?: string
-  readonly leafPayload: number
-  readonly indexPackBytes: number
-  readonly maxLeafRows: number
-  readonly maxBytes?: number | undefined
-  readonly onStorageLimit?: ((projectedBytes: number, maxBytes: number) => Error) | undefined
-  readonly stats?: ObjectStoreTransactStats | undefined
-  readonly isCas?: boolean
-  readonly useManifestCache?: boolean
-  readonly tailBytes?: number
-  readonly readerGraceMs?: number | undefined
-}
-
-async function openBtree(bucket: ObjectStorageBucket, opts: BtreeOptions) {
-  const { base, leafPayload, indexPackBytes, maxLeafRows, maxBytes, onStorageLimit, stats, isCas, useManifestCache, tailBytes = 0 } = opts
-  const head = base + 'manifest'
-  const cachedManifest = useManifestCache ? packedManifests.peek(head, bucket) : undefined
-  let object: ObjectStorageObject | null = null
-  let manifest: Manifest
-  let exists: boolean
-  if (cachedManifest !== undefined) {
-    manifest = cachedManifest
-    exists = cachedManifest.exists
-  } else {
-    const tMget = performance.now()
-    object = await bucket.get(head)
-    manifest = object ? await object.json<Manifest>() : { leaves: [], bytes: 0, swept: true }
-    exists = object !== null
-    if (stats) {
-      if (isCas) { stats.cgetN += 1; stats.cgetMs += performance.now() - tMget }
-      else stats.mgetMs += performance.now() - tMget
-    }
-    if (isCas) packedManifests.set(head, { ...manifest, exists }, bucket)
-  }
-  const { bytes } = manifest
-  const leaves = manifest.tree ?? manifest.leaves ?? []
-  const tail = new Map<string, Value | null>(manifest.tail ?? [])
-  const bloomBytes = typeof manifest.bloom === 'string' ? decodeBase64(manifest.bloom) : null
-  const graceMs = opts.readerGraceMs ?? READER_GRACE_MS
-  const dirty = new Map<string, Uint8Array | null>()
-  const cached = new Map<string, Promise<Leaf[]>>()
-
-  const part = async (id: string, offset: number): Promise<Leaf> => {
-    let p = cached.get(id)
-    if (!p) {
-      p = indexes.get(base + id, async () => {
-        const t0 = performance.now()
-        const obj = await bucket.get(base + id)
-        if (stats) {
-          if (isCas) { stats.cgetN += 1; stats.cgetMs += performance.now() - t0 }
-          else { stats.lgetN += 1; stats.lgetMs += performance.now() - t0 }
-        }
-        if (!obj) throw new Error('Missing object-store index leaf')
-        return obj.json<Leaf[]>()
-      }, bucket)
-      cached.set(id, p)
-    }
-    const rows = (await p)[offset]
-    if (!rows) throw new Error('Missing object-store index range')
-    return rows
-  }
-  /** What the index holds for a leaf, without the tail. */
-  async function packed(boundary: Boundary | undefined): Promise<Leaf> {
-    if (!boundary) return []
-    const [, id, offset, extra] = boundary
-    if (!extra) return part(id, offset)
-    const [existing, additions] = await Promise.all([part(id, offset), part(...extra)])
-    return existing.concat(additions).sort(([a], [b]) => cmp(a, b))
-  }
-  let tailBySlot: Map<number, TailRow[]> | undefined
-  /** Leaf `i` as of this manifest: the tail's rows over the index's. */
-  async function leaf(i: number): Promise<Leaf> {
-    if (!tailBySlot) {
-      tailBySlot = new Map()
-      for (const row of tail) {
-        const at = slot(row[0]), rows = tailBySlot.get(at)
-        if (rows) rows.push(row)
-        else tailBySlot.set(at, [row])
-      }
-    }
-    const rows = await packed(leaves[i]), newer = tailBySlot.get(i)
-    if (!newer) return rows
-    const merged = new Map<string, Value>(rows)
-    for (const [key, value] of newer) {
-      if (value === null) merged.delete(key)
-      else merged.set(key, value)
-    }
-    return [...merged].sort(([a], [b]) => cmp(a, b))
-  }
-  async function lookup(key: string): Promise<Value | undefined> {
-    const newer = tail.get(key)
-    if (newer !== undefined) return newer ?? undefined
-    const boundary = leaves[slot(key)]
-    return boundary && lookupPacked(boundary, key)
-  }
-  async function lookupPacked([, id, offset, extra]: Boundary, key: string): Promise<Value | undefined> {
-    const added = extra ? findInLeaf(await part(...extra), key) : undefined
-    return added ?? findInLeaf(await part(id, offset), key)
-  }
-  function slot(key: string): number {
-    let lo = 0, hi = leaves.length
-    while (lo < hi) {
-      const mid = (lo + hi) >>> 1
-      if (leaves[mid]![0] <= key) lo = mid + 1
-      else hi = mid
-    }
-    return Math.max(0, lo - 1)
-  }
-  async function readValue(v: Value): Promise<Uint8Array> {
-    if ('data' in v) return decodeBase64(v.data)
-    const load = async (): Promise<Uint8Array> => {
-      const t0 = performance.now()
-      const body = await bucket.get(v.object)
-      if (stats) {
-        if (isCas) { stats.cgetN += 1; stats.cgetMs += performance.now() - t0 }
-        else { stats.bgetN += 1; stats.bgetMs += performance.now() - t0 }
-      }
-      if (!body) throw new Error('Missing object-store value')
-      return new Uint8Array(await body.arrayBuffer())
-    }
-    if (v.size > MAX_CACHED_BODY) return load()
-    return (await bodies.get(v.object, load, bucket)).slice()
-  }
-  async function get(key: string): Promise<Uint8Array | null> {
-    if (dirty.has(key)) return dirty.get(key)?.slice() ?? null
-    const v = await lookup(key)
-    if (!v) return null
-    return readValue(v)
-  }
-  function view(ns: string): BytesStore {
-    async function* rangeEntries(prefix = '', after?: string, before?: string, limit = Infinity, width = 1) {
-      const p = ns + prefix
-      const first = slot(after !== undefined && ns + after > p ? ns + after : p)
-      const staged = new Map<number, string[]>()
-      for (const k of dirty.keys()) {
-        if (!k.startsWith(p)) continue
-        const i = slot(k)
-        const keys = staged.get(i)
-        if (keys) keys.push(k)
-        else staged.set(i, [k])
-      }
-      const totalLeaves = Math.max(1, leaves.length)
-      let endLeaf = totalLeaves - 1
-      if (before !== undefined && leaves.length > 0) {
-        endLeaf = Math.min(endLeaf, slot(ns + before))
-      }
-      const prefetched = new Map<number, Promise<Leaf>>()
-      const getLeaf = (idx: number): Promise<Leaf> => {
-        const hit = prefetched.get(idx)
-        if (hit) return hit
-        if ((before !== undefined || limit > 4) && endLeaf > first) {
-          const upto = Math.min(endLeaf, idx + OBJECT_STORE_PAGE_READ_PARALLEL - 1)
-          for (let j = idx; j <= upto; j++) {
-            if (j > first && !leaves[j]![0].startsWith(p)) break
-            if (!prefetched.has(j)) prefetched.set(j, leaf(j))
-          }
-          return prefetched.get(idx) ?? leaf(idx)
-        }
-        return leaf(idx)
-      }
-      for (let i = first; i <= endLeaf && limit > 0; i++) {
-        if (i > first && leaves[i] && !leaves[i]![0].startsWith(p)) break
-        const existing = await getLeaf(i)
-        const values = new Map(existing)
-        const keys = [...values.keys()]
-        let batch: { name: string; fullKey: string; value?: Value | undefined }[] = []
-        const changes = staged.get(i)
-        for (const k of changes ? [...new Set([...keys, ...changes])].sort() : keys) {
-          if (!k.startsWith(p)) continue
-          const name = k.slice(ns.length)
-          if (before !== undefined && name >= before) {
-            if (batch.length) yield batch
-            return
-          }
-          if ((after !== undefined && name <= after) || dirty.get(k) === null) continue
-          const value = dirty.has(k) ? undefined : values.get(k)
-          const large = value !== undefined && 'size' in value && value.size > MAX_CACHED_BODY
-          if (large && batch.length) { yield batch; batch = [] }
-          batch.push({ name, fullKey: k, value })
-          limit--
-          if (large || batch.length >= width || limit <= 0) { yield batch; batch = [] }
-          if (limit <= 0) return
-        }
-        if (batch.length) yield batch
-      }
-    }
-    async function keys(prefix = ''): Promise<string[]> {
-      const result: string[] = []
-      for await (const batch of rangeEntries(prefix)) {
-        for (const item of batch) result.push(item.name)
-      }
-      return result
-    }
-    const read = (k: string) => get(ns + k)
-    return {
-      get: read,
-      getMany: ks => Promise.all(ks.map(read)),
-      keys,
-      async put(k, v) { dirty.set(ns + k, v.slice()) },
-      async putMany(es) { for (const e of es) dirty.set(ns + e.key, e.value.slice()) },
-      async delete(k) { dirty.set(ns + k, null) },
-      async deleteMany(ks) { for (const k of ks) dirty.set(ns + k, null) },
-      async compareAndSwap(k, expected, v) {
-        if (!bytesEqual(await read(k), expected)) return false
-        dirty.set(ns + k, v.slice())
-        return true
-      },
-      async conditionalBatch(cond, changes) {
-        if (changes.length > 128 || new Set(changes.map(c => c.key)).size !== changes.length) {
-          throw new Error('Invalid conditional batch')
-        }
-        if (!bytesEqual(await read(cond.key), cond.expected)) return false
-        for (const c of changes) dirty.set(ns + c.key, c.value?.slice() ?? null)
-        return true
-      },
-      async *iteratePrefix(p, iterOpts) {
-        const width = (Number.isFinite(iterOpts?.limit) || iterOpts?.before !== undefined) ? OBJECT_STORE_PAGE_READ_PARALLEL : 1
-        for await (const batch of rangeEntries(p, iterOpts?.after, iterOpts?.before, iterOpts?.limit, width)) {
-          const results = await Promise.allSettled(batch.map(async item => {
-            if (dirty.has(item.fullKey)) return dirty.get(item.fullKey)!.slice()
-            if (item.value !== undefined) return readValue(item.value)
-            return get(item.fullKey)
-          }))
-          for (const [index, result] of results.entries()) {
-            if (result.status === 'rejected') throw result.reason
-            yield { key: batch[index]!.name, value: result.value! }
-          }
-        }
-      },
-    }
-  }
-  async function commit(extraBytes = 0): Promise<boolean> {
-    let total = bytes
-    const now = Date.now()
-    const retired: Gone[] = []
-    const replacement = new Map<number, Boundary[]>()
-    const staged: Gone[] = []
-    const pending: { name: string; value: Uint8Array | string; index?: Leaf[]; key?: string }[] = []
-    let next = leaves
-    let gone = manifest.gone ?? []
-    let swept = manifest.swept === true
-    const rows = new Map(tail)
-    try {
-      const touched = [...new Set([...dirty.keys()].map(slot))]
-      for (let at = 0; at < touched.length; at += OBJECT_STORE_PAGE_READ_PARALLEL) {
-        await Promise.all(touched.slice(at, at + OBJECT_STORE_PAGE_READ_PARALLEL).map(i => packed(leaves[i])))
-      }
-      let changes = 0
-      for (const [k, v] of dirty) {
-        const old = await lookup(k)
-        if (!v && !old) continue
-        const inline = v && v.length <= OBJECT_STORE_INLINE_BYTES ? encodeBase64(v) : undefined
-        if (inline !== undefined && old && 'data' in old && old.data === inline) continue
-        changes++
-        if (old && 'object' in old) retired.push([old.object, now, k])
-        total += (v?.length ?? 0) - valueLength(old)
-        if (!v) {
-          const boundary = leaves[slot(k)]
-          if (boundary && await lookupPacked(boundary, k)) rows.set(k, null)
-          else rows.delete(k)
-        }
-        else if (inline !== undefined) rows.set(k, { data: inline })
-        else {
-          const name = (opts.bodyBase ?? base) + crypto.randomUUID()
-          pending.push({ name, value: v, key: k })
-          rows.set(k, { object: name, size: v.length })
-        }
-      }
-      if (!changes) return true
-      if (maxBytes !== undefined && total + extraBytes > maxBytes && total > bytes) {
-        throw (onStorageLimit ?? defaultStorageLimitError)(total + extraBytes, maxBytes)
-      }
-      if ([...rows].reduce((sum, row) => sum + rowCost(row), 0) > tailBytes) await fold()
-      // The record names only what the manifest in force retired: whether this commit's comes into force is open
-      if (gone.length && gone.length + retired.length > MAX_GONE) {
-        pending.push({ name: base + 'retired/' + crypto.randomUUID(), value: JSON.stringify(gone) })
-        gone = []
-        swept = false
-      }
-      gone = [...gone, ...retired]
-      for (let i = 0; i < pending.length; i += OBJECT_STORE_STAGE_WRITE_PARALLEL) {
-        const batch = pending.slice(i, i + OBJECT_STORE_STAGE_WRITE_PARALLEL)
-        staged.push(...batch.map(({ name, key }): Gone => key === undefined ? [name, now] : [name, now, key]))
-        const t0 = performance.now()
-        const results = await Promise.allSettled(batch.map(async ({ name, value }) => bucket.put(name, value)))
-        if (stats) {
-          if (isCas) { stats.cputN += batch.length; stats.cputMs += performance.now() - t0 }
-          else { stats.sputN += batch.length; stats.sputMs += performance.now() - t0 }
-        }
-        const failed = results.find(result => result.status === 'rejected')
-        if (failed) throw failed.reason
-      }
-    } catch (e) {
-      await deleteNames(staged.map(([name]) => name))
-      throw e
-    }
-
-    /** Move the tail into the index: stage the packs it needs and set `next`. Also delete what is past the grace period. */
-    async function fold(): Promise<void> {
-      const changed = new Map<number, Map<string, Value>>()
-      const touched = [...new Set([...rows.keys()].map(slot))].sort((a, b) => a - b)
-      for (let at = 0; at < touched.length; at += OBJECT_STORE_PAGE_READ_PARALLEL) {
-        const batch = touched.slice(at, at + OBJECT_STORE_PAGE_READ_PARALLEL)
-        const held = await Promise.all(batch.map(i => packed(leaves[i])))
-        batch.forEach((i, j) => changed.set(i, new Map(held[j])))
-      }
-      for (const [k, value] of rows) {
-        // Content is looked for in the tail and in its own packs, never here
-        if (!isCas && k.startsWith(CONTENT)) throw new Error('Content must leave the tail before a fold')
-        const held = changed.get(slot(k))!
-        if (value === null) held.delete(k)
-        else held.set(k, value)
-      }
-      rows.clear()
-      let pack: Leaf[] = [], encoded: string[] = [], size = 2
-      let id = 'index/' + crypto.randomUUID()
-      const flush = () => {
-        if (!pack.length) return
-        pending.push({ name: base + id, value: '[' + encoded.join(',') + ']', index: pack })
-        pack = []
-        encoded = []
-        size = 2
-        id = 'index/' + crypto.randomUUID()
-      }
-      const encoder = new TextEncoder()
-      function stage(index: Leaf, json: string, len: number): Part {
-        if (size + len > indexPackBytes) flush()
-        const ref: Part = [id, pack.length]
-        pack.push(index)
-        encoded.push(json)
-        size += len
-        return ref
-      }
-      for (const [i, rows] of changed) {
-        const boundary = leaves[i]
-        if (boundary) {
-          const [, original, offset] = boundary
-          const existing = await part(original, offset)
-          const substantial = existing.length >= 8 || existing.some(([, v]) => 'data' in v && v.data.length >= 1024)
-          if (substantial && rows.size <= existing.length + 32 &&
-              existing.every(([key, value]) => rows.get(key) === value)) {
-            const keys = new Set(existing.map(([key]) => key))
-            const extra = [...rows].filter(([key]) => !keys.has(key)).sort(([a], [b]) => cmp(a, b))
-            if (!extra.length) {
-              replacement.set(i, [[existing[0]![0], original, offset]])
-              continue
-            }
-            const json = JSON.stringify(extra)
-            const cost = encoder.encode(json).length + 1
-            if (cost <= leafPayload / 4) {
-              const first = extra[0]![0] < existing[0]![0] ? extra[0]![0] : existing[0]![0]
-              replacement.set(i, [[first, original, offset, stage(extra, json, cost)]])
-              continue
-            }
-          }
-        }
-        const sorted = [...rows].sort(([a], [b]) => cmp(a, b))
-        const ranges: Boundary[] = []
-        for (let j = 0; j < sorted.length;) {
-          let end = j, payload = 0
-          while (end < sorted.length && end - j < maxLeafRows) {
-            const value = sorted[end]![1]
-            payload += 'data' in value ? value.data.length : 0
-            if (end > j && payload > leafPayload) break
-            end++
-          }
-          const index = sorted.slice(j, end)
-          const json = JSON.stringify(index)
-          const len = encoder.encode(json).length + 1
-          ranges.push([sorted[j]![0], ...stage(index, json, len)])
-          j = end
-        }
-        replacement.set(i, ranges)
-      }
-      flush()
-      next = leaves.length ? leaves.flatMap((b, i) => replacement.get(i) ?? [b]) : (replacement.get(0) ?? [])
-      const unused = referencedPacks(leaves)
-      for (const name of referencedPacks(next)) unused.delete(name)
-      for (const name of unused) retired.push([base + name, now])
-      const due = gone.filter(([, at]) => at + graceMs < now)
-      if (due.length) {
-        await deleteNames(due.map(([name]) => name))
-        gone = gone.filter(([, at]) => at + graceMs >= now)
-      }
-    }
-
-    let nextBloom: string | undefined
-    if (isCas) {
-      const nextBloomBytes = bloomBytes
-        ? bloomBytes.slice()
-        : (leaves.length === 0 ? new Uint8Array(OBJECT_STORE_CAS_BLOOM_BYTES) : null)
-      if (nextBloomBytes) {
-        for (const [k, v] of dirty) if (v !== null) bloomAdd(nextBloomBytes, k)
-        nextBloom = encodeBase64(nextBloomBytes)
-      }
-    }
-    const nextPackedOnly = manifest.packedOnly === true || !exists
-    const nextManifest: Manifest = {
-      bytes: total,
-      ...(rows.size ? { tree: next, tail: [...rows].sort(([a], [b]) => cmp(a, b)) } : { leaves: next }),
-      ...(gone.length ? { gone } : {}),
-      ...(swept ? { swept: true as const } : {}),
-      ...(nextBloom !== undefined ? { bloom: nextBloom } : {}),
-      ...(nextPackedOnly ? { packedOnly: true } : {}),
-    }
-    const tMput = performance.now()
-    const won = await bucket.put(head, JSON.stringify(nextManifest), {
-      onlyIf: object ? (object.etag !== undefined ? { etagMatches: object.etag } : {}) : { etagDoesNotMatch: '*' },
-    })
-    if (stats) {
-      if (isCas) { stats.cputN += 1; stats.cputMs += performance.now() - tMput }
-      else stats.mputMs += performance.now() - tMput
-    }
-    if (!won) {
-      // A bucket client that repeats a put by itself reports a conflict although the manifest arrived:
-      // what the manifest in force names stays
-      const current = await openBtree(bucket, { ...opts, useManifestCache: false })
-      await deleteNames(await current.unnamed(staged))
-      return false
-    }
-    if (isCas) packedManifests.set(head, { ...nextManifest, exists: true }, bucket)
-    for (const { name, value, index } of pending) {
-      if (index) indexes.set(name, index, bucket)
-      else if (value instanceof Uint8Array && value.length <= MAX_CACHED_BODY) bodies.set(name, value.slice(), bucket)
-    }
-    return true
+/** Read nodes and values of one log. What one tick asks for from one pack is read together. */
+class Reader {
+  readonly #bucket: ObjectStorageBucket
+  readonly #base: string
+  readonly #stats: ObjectStoreTransactStats | undefined
+  readonly #loading = new Map<string, Promise<unknown>>()
+  #asked: { readonly part: Part; readonly resolve: (node: unknown) => void; readonly reject: (error: unknown) => void }[] = []
+  constructor(bucket: ObjectStorageBucket, base: string, stats?: ObjectStoreTransactStats) {
+    this.#bucket = bucket
+    this.#base = base
+    this.#stats = stats
   }
 
-  async function deleteNames(names: readonly string[]): Promise<void> {
-    for (let i = 0; i < names.length; i += 1000) await bucket.delete(names.slice(i, i + 1000))
+  static partName(base: string, [pack, offset]: Part): string {
+    return `${base}p/${pack}#${offset}`
   }
-  /** Of these names, those this manifest does not use. */
-  async function unnamed(candidates: readonly Gone[]): Promise<string[]> {
-    const packs = referencedPacks(leaves), out: string[] = []
-    for (let i = 0; i < candidates.length; i += OBJECT_STORE_PAGE_READ_PARALLEL) {
-      await Promise.all(candidates.slice(i, i + OBJECT_STORE_PAGE_READ_PARALLEL).map(async ([name, , key]) => {
-        const value = key === undefined ? undefined : await lookup(key)
-        const used = key === undefined ? name.startsWith(base) && packs.has(name.slice(base.length)) : value !== undefined && 'object' in value && value.object === name
-        if (!used) out.push(name)
-      }))
+
+  node<T>(part: Part): Promise<T> {
+    const name = Reader.partName(this.#base, part)
+    const hit = cacheOf(this.#bucket).get<T>(name)
+    if (hit !== undefined) return Promise.resolve(hit)
+    let loading = this.#loading.get(name)
+    if (!loading) {
+      loading = new Promise<unknown>((resolve, reject) => {
+        if (this.#asked.push({ part, resolve, reject }) === 1) void Promise.resolve().then(() => undefined).then(() => this.#load())
+      }).finally(() => { this.#loading.delete(name) })
+      this.#loading.set(name, loading)
     }
-    return out
+    return loading as Promise<T>
   }
 
-  return {
-    exists,
-    unnamed,
-    deleteNames,
-    fromCache: cachedManifest !== undefined,
-    packedOnly: manifest.packedOnly === true,
-    mayContain: (key: string) => bloomBytes === null || bloomMayContain(bloomBytes, key),
-    leaves,
-    bytes,
-    dirty,
-    view,
-    commit,
-    /** The tail's rows under a namespace. */
-    tailRows: (ns: string): [key: string, value: Value | null][] =>
-      [...tail].filter(([key]) => key.startsWith(ns)).map(([key, value]) => [key.slice(ns.length), value]),
-    tailValue: (key: string) => tail.get(key),
-    /** How much more the tail takes, after the changes staged so far, before a commit folds it. */
-    room: (): number => tailBytes - [...tail].reduce((sum, row) => sum + rowCost(row), 0)
-      - [...dirty].reduce((sum, [key, value]) => sum + inlineCost(key, value?.length ?? 0), 0),
-    /** Delete what this manifest lists as retired before `before`. */
-    async deleteGone(before: number): Promise<number> {
-      const due = await unnamed((manifest.gone ?? []).filter(([, at]) => at < before))
-      await deleteNames(due)
-      return due.length
-    },
-    /** No commit followed the one this was opened at. */
-    async current(): Promise<boolean> {
-      return (await bucket.get(head))?.etag === object?.etag
-    },
-    swept: manifest.swept === true,
-    /** Say in the manifest that no `retired/` record is left (a manifest that moved on meanwhile is left alone). */
-    async markSwept(): Promise<void> {
-      if (object?.etag === undefined) return
-      await bucket.put(head, JSON.stringify({ ...manifest, swept: true }), { onlyIf: { etagMatches: object.etag } })
-    },
-    async lastKey(prefix: string): Promise<string | null> {
-      const p = 'l:' + prefix
-      for (let i = slot(p + '\uffff'); i >= slot(p); i--) {
-        const key = (await leaf(i)).findLast(([k]) => k.startsWith(p))?.[0]
-        if (key) return key.slice(2)
+  #load(): void {
+    const asked = this.#asked.sort((a, b) => cmp(a.part[0], b.part[0]) || a.part[1] - b.part[1])
+    this.#asked = []
+    for (let i = 0; i < asked.length;) {
+      const [pack, offset] = asked[i]!.part
+      let end = offset, next = i
+      while (next < asked.length && asked[next]!.part[0] === pack && asked[next]!.part[1] <= end + LEAF_BYTES) {
+        end = Math.max(end, asked[next]!.part[1] + asked[next]!.part[2])
+        next++
       }
-      return null
-    },
+      const group = asked.slice(i, next)
+      i = next
+      void this.#read(pack, offset, end - offset).then(bytes => {
+        for (const { part, resolve } of group) {
+          const own = bytes.subarray(part[1] - offset, part[1] - offset + part[2])
+          const node = decodeLogValue(own)
+          cacheOf(this.#bucket).set(Reader.partName(this.#base, part), node, own.length)
+          resolve(node)
+        }
+      }).catch(error => { for (const { reject } of group) reject(error) })
+    }
   }
-}
 
-async function commitPackedCasBatch(
-  bucket: ObjectStorageBucket,
-  rootPrefix: string,
-  puts: readonly { readonly key: string; readonly value: Uint8Array }[],
-  deletes: readonly string[],
-  logBytes: number,
-  options: ObjectLogStoreOptions,
-  stats?: ObjectStoreTransactStats,
-): Promise<void> {
-  const casPackBase = `${rootPrefix}log-cas-store/`
-  const maxAttempts = options.maxAttempts ?? 8
-  for (let attempt = 0; attempt < maxAttempts; attempt++) {
-    const packed = await openBtree(bucket, {
-      base: casPackBase,
-      bodyBase: `${rootPrefix}log-cas/`,
-      leafPayload: CAS_LEAF_PAYLOAD,
-      indexPackBytes: CAS_INDEX_PACK_BYTES,
-      maxLeafRows: 256,
-      maxBytes: options.maxBytes,
-      onStorageLimit: options.onStorageLimit,
-      stats,
-      isCas: true,
-      readerGraceMs: options.readerGraceMs,
-    })
-    const view = packed.view(CONTENT)
-    if (puts.length) await view.putMany!(puts)
-    if (deletes.length && packed.exists) await view.deleteMany!(deletes)
-    if (await packed.commit(logBytes)) return
-    await new Promise(resolve => setTimeout(resolve, (1 + Math.random()) * (1 << attempt)))
+  async #read(pack: string, offset: number, length: number): Promise<Uint8Array> {
+    const started = performance.now()
+    const object = await patiently(() => this.#bucket.get(`${this.#base}p/${pack}`, { range: { offset, length } }))
+    if (!object) throw new Error('Missing object-store node')
+    const bytes = new Uint8Array(await object.arrayBuffer())
+    if (this.#stats) { this.#stats.lgetN += 1; this.#stats.lgetMs += performance.now() - started }
+    return bytes.length === length ? bytes : bytes.subarray(offset, offset + length)
   }
-  throw (options.onContention ?? defaultContentionError)('cas')
+
+  async leaf([, node, changes]: Child): Promise<readonly Row[]> {
+    if (!changes) return this.node<Row[]>(node)
+    const [rows, newer] = await Promise.all([this.node<Row[]>(node), this.node<TailRow[]>(changes)])
+    return [...new Map<string, Value | null>([...rows, ...newer])].filter((row): row is [string, Value] => row[1] !== null).sort(([a], [b]) => cmp(a, b))
+  }
+
+  async value(value: Value): Promise<Uint8Array> {
+    if ('data' in value) return value.data.slice()
+    const started = performance.now()
+    const object = await patiently(() => this.#bucket.get(`${this.#base}b/${value.object}`))
+    if (!object) throw new Error('Missing object-store value')
+    const bytes = new Uint8Array(await object.arrayBuffer())
+    if (this.#stats) { this.#stats.bgetN += 1; this.#stats.bgetMs += performance.now() - started }
+    return bytes
+  }
 }
 
 export interface ObjectLogSnapshot {
   readonly store: BytesStore
-  readonly casStore: BytesStore
-  readonly bytes: number
+  /** Bytes of the values the log holds. */
+  size(): Promise<number>
+  /** The greatest key with this prefix, as of the last commit. */
   lastKey(prefix: string): Promise<string | null>
-  commit(): Promise<boolean>
 }
 
-/** Open one pinned optimistic snapshot of `<prefix>log-store/` and the content beside it. */
-export async function openObjectLogSnapshot(
-  bucket: ObjectStorageBucket,
-  prefix: string,
-  options: ObjectLogStoreOptions = {},
-  stats?: ObjectStoreTransactStats,
-  writtenCas?: Set<string>,
-): Promise<ObjectLogSnapshot> {
-  const rootPrefix = normalizePrefix(prefix)
-  const base = `${rootPrefix}log-store/`
-  const casBase = `${rootPrefix}log-cas-kv/`
-  const casPackBase = `${rootPrefix}log-cas-store/`
-  const main = await openBtree(bucket, {
-    base,
-    bodyBase: base,
-    leafPayload: LEAF_PAYLOAD,
-    indexPackBytes: INDEX_PACK_BYTES,
-    maxLeafRows: 96,
-    maxBytes: options.maxBytes,
-    onStorageLimit: options.onStorageLimit,
-    stats,
-    tailBytes: options.tailBytes ?? OBJECT_STORE_TAIL_BYTES,
-    readerGraceMs: options.readerGraceMs,
-  })
-  const casDirty = new Map<string, Uint8Array | null>()
+/** A log as of one manifest, with the changes staged on it. */
+class Snapshot implements ObjectLogSnapshot {
+  readonly store: BytesStore
+  readonly manifest: Manifest | null
+  readonly etag: string | undefined
+  readonly reader: Reader
+  readonly #root: readonly Child[]
+  readonly #level: number
+  readonly tail: ReadonlyMap<string, Value | null>
+  /** Changes of the transactions that went through, and of the one that runs. */
+  readonly dirty = new Map<string, Uint8Array | null>()
+  #own = new Map<string, Uint8Array | null>()
+  /** Where the last scan of a prefix stands, and how far ahead it reads. */
+  readonly #scanned = new Map<string, { readonly from: string; readonly to: string; readonly width: number }>()
 
-  let packedPromise: Promise<Awaited<ReturnType<typeof openBtree>>> | null = null
-  let freshPackedPromise: Promise<Awaited<ReturnType<typeof openBtree>>> | null = null
-  const openPacked = (useManifestCache: boolean) => openBtree(bucket, {
-    base: casPackBase,
-    bodyBase: `${rootPrefix}log-cas/`,
-    leafPayload: CAS_LEAF_PAYLOAD,
-    indexPackBytes: CAS_INDEX_PACK_BYTES,
-    maxLeafRows: 256,
-    maxBytes: options.maxBytes,
-    onStorageLimit: options.onStorageLimit,
-    stats,
-    isCas: true,
-    useManifestCache,
-  })
-  const loadPacked = (bypassCache = false) => {
-    if (bypassCache) {
-      if (!freshPackedPromise) {
-        packedManifests.delete(casPackBase + 'manifest')
-        freshPackedPromise = openPacked(false)
-        packedPromise = freshPackedPromise
-      }
-      return freshPackedPromise
-    }
-    packedPromise ??= openPacked(true)
-    return packedPromise
+  constructor(manifest: Manifest | null, etag: string | undefined, reader: Reader) {
+    this.manifest = manifest
+    this.etag = etag
+    this.reader = reader
+    this.#root = manifest?.root ?? []
+    this.#level = manifest?.level ?? 0
+    this.tail = new Map(manifest?.tail ?? [])
+    this.store = this.#view(null)
   }
 
-  let casIoActive = 0
-  const casIoQueue: (() => void)[] = []
-  const limitCasIo = async <T>(fn: () => Promise<T>): Promise<T> => {
-    if (casIoActive >= OBJECT_STORE_CAS_IO_PARALLEL) {
-      await new Promise<void>(resolve => casIoQueue.push(resolve))
+  static async open(bucket: ObjectStorageBucket, base: string, stats?: ObjectStoreTransactStats): Promise<Snapshot> {
+    const started = performance.now()
+    const object = await patiently(() => bucket.get(base + 'manifest'))
+    const manifest = object ? decodeLogValue(new Uint8Array(await object.arrayBuffer())) as Manifest : null
+    if (stats) stats.mgetMs += performance.now() - started
+    return new Snapshot(manifest, object?.etag, new Reader(bucket, base, stats))
+  }
+
+  /** What the tree holds for a key, without the tail. */
+  async inTree(key: string): Promise<Value | undefined> {
+    let node = this.#root
+    for (let level = this.#level; node.length > 0; level--) {
+      const child = node[slot(node, key)]!
+      if (level === 0) {
+        const [rows, changes = []] = await Promise.all([this.reader.node<Row[]>(child[1]), child[2] && this.reader.node<TailRow[]>(child[2])])
+        const newer = findRow(changes, key)
+        return newer === undefined ? findRow(rows, key) : newer ?? undefined
+      }
+      node = await this.reader.node<Child[]>(child[1])
     }
-    casIoActive += 1
+    return undefined
+  }
+
+  async #find(key: string): Promise<Value | Uint8Array | null> {
+    const staged = this.#own.has(key) ? this.#own.get(key) : this.dirty.get(key)
+    if (staged !== undefined) return staged
+    const newer = this.tail.get(key)
+    return newer !== undefined ? newer : await this.inTree(key) ?? null
+  }
+
+  #read(value: Value | Uint8Array): Promise<Uint8Array> {
+    return value instanceof Uint8Array ? Promise.resolve(value.slice()) : this.reader.value(value)
+  }
+
+  /** Bytes the log holds with these changes. Reads what the tree holds for the keys that changed. */
+  async #sizeWith(changes: ReadonlyMap<string, Uint8Array | null>): Promise<number> {
+    const sizes = new Map<string, number>()
+    for (const [key, value] of this.tail) sizes.set(key, sizeOf(value))
+    for (const [key, value] of changes) sizes.set(key, value?.length ?? 0)
+    const before = await Promise.all([...sizes.keys()].map(async key => sizeOf(await this.inTree(key))))
+    return [...sizes.values()].reduce((sum, size, i) => sum + size - before[i]!, this.manifest?.bytes ?? 0)
+  }
+  size(): Promise<number> {
+    return this.#sizeWith(new Map([...this.dirty, ...this.#own]))
+  }
+
+  /** Run one transaction: its changes stay if it returns and what the log then holds is allowed, else they go. */
+  async run<T>(fn: (snapshot: ObjectLogSnapshot) => Promise<T>, options: ObjectLogOptions): Promise<T> {
+    const own = this.#own = new Map<string, Uint8Array | null>()
     try {
-      return await fn()
-    } finally {
-      casIoActive -= 1
-      const next = casIoQueue.shift()
-      if (next) next()
-    }
-  }
-
-  async function casGet(k: string): Promise<Uint8Array | null> {
-    if (casDirty.has(k)) return casDirty.get(k)?.slice() ?? null
-    const hit = casValues.peek(casBase + k, bucket)
-    if (hit !== undefined) return hit.slice()
-    const recent = main.tailValue(CONTENT + k)
-    if (recent && 'data' in recent) return decodeBase64(recent.data)
-    const packed = await loadPacked()
-    if (packed.exists && packed.mayContain(CONTENT + k)) {
-      const fromPack = await packed.view(CONTENT).get(k)
-      if (fromPack !== null) {
-        if (fromPack.length <= MAX_CACHED_BODY) casValues.set(casBase + k, fromPack.slice(), bucket)
-        return fromPack
-      }
-    }
-    if (!packed.packedOnly && !main.packedOnly) {
-      const obj = await limitCasIo(async () => {
-        const t0 = performance.now()
-        const got = await bucket.get(casBase + k)
-        if (stats) { stats.cgetN += 1; stats.cgetMs += performance.now() - t0 }
-        return got
-      })
-      if (obj) {
-        const value = new Uint8Array(await obj.arrayBuffer())
-        if (value.length <= MAX_CACHED_BODY) casValues.set(casBase + k, value, bucket)
-        return value.slice()
-      }
-    }
-    if (packed.fromCache) {
-      const freshPacked = await loadPacked(true)
-      if (freshPacked.exists && freshPacked.mayContain(CONTENT + k)) {
-        const fromPack = await freshPacked.view(CONTENT).get(k)
-        if (fromPack !== null) {
-          if (fromPack.length <= MAX_CACHED_BODY) casValues.set(casBase + k, fromPack.slice(), bucket)
-          return fromPack
+      const out = await fn({ store: this.#view(own), size: () => this.size(), lastKey: prefix => this.lastKey(prefix) })
+      const { maxBytes } = options, both = new Map([...this.dirty, ...this.#own])
+      if (maxBytes !== undefined && this.#own.size > 0) {
+        // Counts what it replaces too: only a log near its limit is looked at closely
+        const most = [...this.tail.values()].reduce((sum, value) => sum + sizeOf(value), this.manifest?.bytes ?? 0)
+          + [...both.values()].reduce((sum, value) => sum + (value?.length ?? 0), 0)
+        if (most > maxBytes) {
+          const size = await this.#sizeWith(both)
+          if (size > maxBytes && size > await this.#sizeWith(this.dirty)) throw (options.onStorageLimit ?? storageLimitError)(size, maxBytes)
         }
       }
+      for (const [key, value] of this.#own) this.dirty.set(key, value)
+      return out
+    } finally {
+      this.#own = new Map()
     }
-    return null
   }
-  async function casGetMany(ks: readonly string[]): Promise<(Uint8Array | null)[]> {
-    const out = new Array<Uint8Array | null>(ks.length)
-    for (let i = 0; i < ks.length; i += OBJECT_STORE_CAS_IO_PARALLEL) {
-      const slice = ks.slice(i, i + OBJECT_STORE_CAS_IO_PARALLEL)
-      const batch = await Promise.all(slice.map(casGet))
-      for (let j = 0; j < batch.length; j++) out[i + j] = batch[j]!
+
+  /** The leaves that may hold keys in a range, in order. */
+  async *#leaves(node: readonly Child[], level: number, low: string, past: (first: string) => boolean): AsyncGenerator<Child> {
+    const first = slot(node, low)
+    for (let i = first; i < node.length; i++) {
+      const child = node[i]!
+      if (i > first && past(child[0])) return
+      if (level === 0) yield child
+      else yield* this.#leaves(await this.reader.node<Child[]>(child[1]), level - 1, low, past)
+    }
+  }
+
+  /** The keys of a range with their values, in order, as many at a time as are at hand. */
+  async *#scan(prefix: string, range: { readonly after?: string | undefined; readonly before?: string | undefined; readonly limit?: number | undefined } = {}): AsyncGenerator<[string, Value | Uint8Array][]> {
+    const { after, before } = range
+    const inRange = (key: string): boolean => key.startsWith(prefix) && (after === undefined || key > after) && (before === undefined || key < before)
+    const newer = [...new Map<string, Value | Uint8Array | null>([...this.tail, ...this.dirty, ...this.#own])].filter(([key]) => inRange(key)).sort(([a], [b]) => cmp(a, b))
+    const leaves = this.#leaves(this.#root, this.#level, after !== undefined && after > prefix ? after : prefix,
+      first => (before !== undefined && first >= before) || (first > prefix && !first.startsWith(prefix)))
+    const ahead: Promise<readonly Row[]>[] = []
+    let left = range.limit ?? Infinity, at = 0, ended = false
+    // One leaf, then more and more ahead: a reader may stop early. One that comes back page by page goes on as it was
+    const page = this.#scanned.get(prefix)
+    for (let width = page && after !== undefined && after >= page.from && after <= page.to ? page.width : 1; left > 0; width = Math.min(2 * width, OBJECT_STORE_PAGE_READ_PARALLEL)) {
+      while (!ended && ahead.length < width) {
+        const next = await leaves.next()
+        if (next.done) { ended = true; break }
+        const leaf = this.reader.leaf(next.value)
+        leaf.catch(() => undefined)
+        ahead.push(leaf)
+      }
+      const leaf = ahead.shift()
+      const rows = leaf ? (await leaf).filter(([key]) => inRange(key)) : []
+      const batch: [string, Value | Uint8Array][] = []
+      const take = (key: string, value: Value | Uint8Array | null): void => {
+        if (value === null || left <= 0) return
+        batch.push([key, value])
+        left--
+      }
+      for (const [key, value] of rows) {
+        while (at < newer.length && newer[at]![0] < key) take(...newer[at++]!)
+        if (newer[at]?.[0] === key) take(...newer[at++]!)
+        else take(key, value)
+      }
+      if (leaf === undefined) while (at < newer.length) take(...newer[at++]!)
+      if (batch.length) {
+        this.#scanned.set(prefix, { from: batch[0]![0], to: batch.at(-1)![0], width: Math.min(2 * width, OBJECT_STORE_PAGE_READ_PARALLEL) })
+        yield batch
+      }
+      if (leaf === undefined) return
+    }
+  }
+
+  async lastKey(prefix: string): Promise<string | null> {
+    const last = async (node: readonly Child[], level: number): Promise<string | undefined> => {
+      for (let i = slot(node, prefix + '\uffff'); node.length > 0 && i >= slot(node, prefix); i--) {
+        const key = level === 0
+          ? (await this.reader.leaf(node[i]!)).findLast(([key]) => key.startsWith(prefix) && this.tail.get(key) !== null)?.[0]
+          : await last(await this.reader.node<Child[]>(node[i]![1]), level - 1)
+        if (key !== undefined) return key
+      }
+      return undefined
+    }
+    const found = [await last(this.#root, this.#level), ...[...this.tail].map(([key, value]) => value && key.startsWith(prefix) ? key : undefined)]
+    return found.filter(key => key !== undefined).sort(cmp).at(-1) ?? null
+  }
+
+  /** The log as a store. It takes writes while the transaction runs that `own` holds the changes of. */
+  #view(own: Map<string, Uint8Array | null> | null): BytesStore {
+    const get = async (key: string): Promise<Uint8Array | null> => {
+      const value = await this.#find(key)
+      return value && this.#read(value)
+    }
+    const set = (key: string, value: Uint8Array | null): void => {
+      if (own === null || own !== this.#own) throw new Error('OBJECT_LOG_NO_TRANSACTION: a snapshot takes writes only within ObjectLog.transact')
+      own.set(key, value?.slice() ?? null)
+    }
+    const scan = this.#scan.bind(this), read = this.#read.bind(this), find = this.#find.bind(this)
+    return {
+      get,
+      async getMany(keys) {
+        const values = await Promise.all(keys.map(find)), out: (Uint8Array | null)[] = []
+        for (let i = 0; i < keys.length; i += VALUE_READ_PARALLEL) {
+          out.push(...await Promise.all(values.slice(i, i + VALUE_READ_PARALLEL).map(async value => value && read(value))))
+        }
+        return out
+      },
+      async keys(prefix = '') {
+        const out: string[] = []
+        for await (const batch of scan(prefix)) for (const [key] of batch) out.push(key)
+        return out
+      },
+      async put(key, value) { set(key, value) },
+      async putMany(entries) { for (const { key, value } of entries) set(key, value) },
+      async delete(key) { set(key, null) },
+      async deleteMany(keys) { for (const key of keys) set(key, null) },
+      async compareAndSwap(key, expected, value) {
+        if (!bytesEqual(await get(key), expected)) return false
+        set(key, value)
+        return true
+      },
+      async conditionalBatch(condition, changes) {
+        if ((condition && changes.length > BYTES_STORE_CONDITIONAL_BATCH_LIMIT) || new Set(changes.map(c => c.key)).size !== changes.length) throw new Error('Invalid conditional batch')
+        if (condition && !bytesEqual(await get(condition.key), condition.expected)) return false
+        for (const { key, value } of changes) set(key, value)
+        return true
+      },
+      async *iteratePrefix(prefix, range) {
+        for await (const batch of scan(prefix, range)) {
+          for (let i = 0; i < batch.length;) {
+            // Several at a time, but not more large values than one: a reader may stop
+            let end = i + 1
+            const large = (value: Value | Uint8Array): boolean => 'object' in value
+            while (!large(batch[i]![1]) && end < batch.length && end - i < OBJECT_STORE_PAGE_READ_PARALLEL && !large(batch[end]![1])) end++
+            const values = await Promise.allSettled(batch.slice(i, end).map(([, value]) => read(value)))
+            for (const result of values) {
+              if (result.status === 'rejected') throw result.reason
+              yield { key: batch[i++]![0], value: result.value }
+            }
+          }
+        }
+      },
+    }
+  }
+}
+
+interface Job {
+  readonly fn: (snapshot: ObjectLogSnapshot) => Promise<unknown>
+  readonly resolve: (value: unknown) => void
+  readonly reject: (error: unknown) => void
+}
+
+/** An object to write before the manifest. */
+interface Staged { readonly name: string; readonly bytes: Uint8Array }
+
+/** Builds the tree a fold leaves: the nodes that change, and what it replaces. */
+class Fold {
+  readonly staged: Staged[] = []
+  readonly nodes: { readonly part: Part; readonly node: unknown }[] = []
+  /** Values (names under `b/`) no row holds any more. */
+  readonly retired: string[] = []
+  bytes = 0
+  stale = 0
+  dropped = false
+  readonly #reader: Reader
+  #pack: { readonly id: string; readonly parts: Uint8Array[]; size: number } | null = null
+  constructor(reader: Reader) { this.#reader = reader }
+
+  async tree(level: number, root: readonly Child[], rows: readonly TailRow[]): Promise<{ readonly level: number; readonly root: readonly Child[] }> {
+    let children = await this.#update(level, root, rows)
+    while (children.length > CHILDREN) {
+      children = this.#inner(children)
+      level++
+    }
+    while (level > 0 && children.length === 1) {
+      this.stale += children[0]![1][2]
+      children = await this.#node(children[0]![1])
+      level--
+    }
+    this.#flush()
+    return { level: children.length ? level : 0, root: children }
+  }
+
+  /** Nodes this fold wrote are not in the bucket yet. */
+  async #node(part: Part): Promise<readonly Child[]> {
+    const own = this.nodes.find(n => n.part === part)
+    return own ? own.node as readonly Child[] : this.#reader.node<Child[]>(part)
+  }
+
+  async #update(level: number, node: readonly Child[], rows: readonly TailRow[]): Promise<readonly Child[]> {
+    const changes = new Map<number, TailRow[]>()
+    for (const row of rows) {
+      const at = slot(node, row[0]), held = changes.get(at)
+      if (held) held.push(row)
+      else changes.set(at, [row])
+    }
+    // Read together, then build in order: a pack is filled by one node after the other
+    const read = ([, part, more]: Child): Promise<unknown> => Promise.all([this.#reader.node(part), more && this.#reader.node(more)])
+    await Promise.all([...changes.keys()].map(async i => node[i] && read(node[i])))
+    const next: Child[] = []
+    // Neighbours that are written anew are cut together, and a small rest takes in the node after it
+    let anew: (Row | Child)[] = []
+    const small = (): boolean => anew.length > 0 && (level > 0 ? anew.length < CHILDREN / 4 : (anew as Row[]).reduce((sum, row) => sum + rowCost(row), 0) < LEAF_BYTES / 4)
+    const cut = (last: boolean): void => {
+      if (anew.length > 0) next.push(...level > 0 ? this.#inner(anew as Child[]) : this.#leaves(anew as Row[], last))
+      anew = []
+    }
+    for (const [i, child] of node.entries()) {
+      const mine = changes.get(i) ?? []
+      const kept = small() ? null : mine.length === 0 ? child : level > 0 ? null : await this.#change(child, mine)
+      if (kept) {
+        cut(false)
+        next.push(kept)
+        continue
+      }
+      this.stale += child[1][2] + (child[2]?.[2] ?? 0)
+      if (level > 0) anew.push(...await this.#update(level - 1, await this.#reader.node<Child[]>(child[1]), mine))
+      else anew.push(...this.#apply(await this.#reader.leaf(child), mine))
+    }
+    if (node.length === 0) anew = this.#apply([], rows)
+    cut(true)
+    return next
+  }
+
+  /** The rows of a leaf with these changes, counted. */
+  #apply(held: readonly Row[], changes: readonly TailRow[]): Row[] {
+    if (changes.length === 0) return [...held]
+    const rows = new Map<string, Value>(held)
+    for (const [key, value] of changes) {
+      const old = rows.get(key)
+      this.bytes += sizeOf(value) - sizeOf(old)
+      if (old && 'object' in old && !(value && 'object' in value && value.object === old.object)) this.retired.push(old.object)
+      if (old && value === null) this.dropped = true
+      if (value === null) rows.delete(key)
+      else rows.set(key, value)
+    }
+    return [...rows].sort(([a], [b]) => cmp(a, b))
+  }
+
+  /** The leaf as it was, with these changes beside it; null if they are too many. */
+  async #change(child: Child, mine: readonly TailRow[]): Promise<Child | null> {
+    const written = new Set((await this.#reader.node<Row[]>(child[1])).map(([key]) => key))
+    const before = child[2] ? await this.#reader.node<TailRow[]>(child[2]) : []
+    const changes = [...new Map([...before, ...mine])].filter(([key, value]) => value !== null || written.has(key)).sort(([a], [b]) => cmp(a, b))
+    const bytes = encodeLogValue(changes)
+    if (changes.length > LEAF_ROWS / 4 || bytes.length > Math.min(LEAF_BYTES, 2 * child[1][2]) / 4) return null
+    this.#apply(await this.#reader.leaf(child), mine)
+    this.stale += child[2]?.[2] ?? 0
+    if (changes.length === 0) return [child[0], child[1]]
+    const first = changes[0]![0] < child[0] ? changes[0]![0] : child[0]
+    const node = this.#write(changes, bytes)
+    return changes.some(([key]) => written.has(key)) ? [first, child[1], node, 1] : [first, child[1], node]
+  }
+
+  /** Cut rows into leaves: full ones where rows are appended, else even ones. */
+  #leaves(rows: readonly Row[], append: boolean): Child[] {
+    const total = rows.reduce((sum, row) => sum + rowCost(row), 0), most = append ? LEAF_BYTES : total / Math.ceil(total / LEAF_BYTES)
+    const out: Child[] = []
+    for (let i = 0; i < rows.length;) {
+      let end = i, size = 0
+      while (end < rows.length && end - i < LEAF_ROWS && (end === i || size + rowCost(rows[end]!) / 2 <= most)) size += rowCost(rows[end++]!)
+      const leaf = rows.slice(i, end)
+      out.push([leaf[0]![0], this.#write(leaf, encodeLogValue(leaf))])
+      i = end
     }
     return out
   }
-  async function casKeys(keyPrefix = '', after?: string, before?: string, limit = Infinity): Promise<string[]> {
-    const found = new Set<string>()
-    for (const [name] of main.tailRows(CONTENT + keyPrefix)) {
-      const key = keyPrefix + name
-      if (after !== undefined && key <= after) continue
-      if (before !== undefined && key >= before) continue
-      if (casDirty.get(key) === null) continue
-      found.add(key)
-    }
-    const packed = await loadPacked()
-    if (packed.exists) {
-      for (const name of await packed.view(CONTENT).keys!(keyPrefix)) {
-        if (after !== undefined && name <= after) continue
-        if (before !== undefined && name >= before) continue
-        if (casDirty.get(name) === null) continue
-        found.add(name)
-      }
-    }
-    for (const [name, val] of casDirty) {
-      if (!name.startsWith(keyPrefix)) continue
-      if (after !== undefined && name <= after) continue
-      if (before !== undefined && name >= before) continue
-      if (val === null) found.delete(name)
-      else found.add(name)
-    }
-    const sorted = [...found].sort(cmp)
-    return Number.isFinite(limit) ? sorted.slice(0, Math.max(0, limit)) : sorted
+
+  /**
+   * The same tree with nothing in these packs, and with `merge` no row that is replaced or deleted. `moved`:
+   * leaves an earlier try wrote already, by their old place.
+   */
+  async move(level: number, node: readonly Child[], packs: ReadonlySet<string>, merge: boolean, moved: Map<string, Child>): Promise<readonly Child[]> {
+    const out = await this.#move(level, node, packs, merge, moved)
+    this.#flush()
+    return out
   }
-  const casStore: BytesStore = {
-    // The log and its content are two manifests: no one step deletes content and what names it
-    keepsContent: true,
-    get: casGet,
-    getMany: casGetMany,
-    keys: (p = '') => casKeys(p),
-    async put(k, v) { casDirty.set(k, v.slice()) },
-    async putMany(es) { for (const e of es) casDirty.set(e.key, e.value.slice()) },
-    async delete(k) {
-      casDirty.set(k, null)
-    },
-    async deleteMany(ks) {
-      for (const k of ks) {
-        casDirty.set(k, null)
+  async #move(level: number, node: readonly Child[], packs: ReadonlySet<string>, merge: boolean, moved: Map<string, Child>): Promise<readonly Child[]> {
+    const place = ([, part, changes]: Child): string => JSON.stringify([part, changes])
+    const old = (child: Child): boolean => packs.has(child[1][0]) || (child[2] !== undefined && packs.has(child[2][0])) || (merge && child[3] === 1)
+    const held = await Promise.all(node.map(async child => level > 0 ? this.#reader.node<Child[]>(child[1]) : old(child) && !moved.has(place(child)) ? this.#reader.leaf(child) : null))
+    const out: Child[] = []
+    for (const [i, child] of node.entries()) {
+      let next = child
+      if (level > 0) {
+        const before = held[i] as readonly Child[], after = await this.#move(level - 1, before, packs, merge, moved)
+        if (old(child) || after.some((c, j) => c !== before[j])) next = [child[0], this.#write(after, encodeLogValue(after))]
+      } else if (old(child)) {
+        next = moved.get(place(child)) ?? [child[0], this.#write(held[i], encodeLogValue(held[i]))]
+        moved.set(place(child), next)
       }
-    },
-    async compareAndSwap(k, expected, v) {
-      if (!bytesEqual(await casGet(k), expected)) return false
-      casDirty.set(k, v.slice())
-      return true
-    },
-    async conditionalBatch(cond, changes) {
-      if (changes.length > 128 || new Set(changes.map(c => c.key)).size !== changes.length) {
-        throw new Error('Invalid conditional batch')
-      }
-      if (!bytesEqual(await casGet(cond.key), cond.expected)) return false
-      for (const c of changes) {
-        casDirty.set(c.key, c.value?.slice() ?? null)
-      }
-      return true
-    },
-    async *iteratePrefix(p, iterOpts) {
-      const ks = await casKeys(p, iterOpts?.after, iterOpts?.before, iterOpts?.limit)
-      for (let i = 0; i < ks.length; i += OBJECT_STORE_PAGE_READ_PARALLEL) {
-        const slice = ks.slice(i, i + OBJECT_STORE_PAGE_READ_PARALLEL)
-        const results = await Promise.allSettled(slice.map(casGet))
-        for (const [idx, r] of results.entries()) {
-          if (r.status === 'rejected') throw r.reason
-          if (r.value !== null) yield { key: slice[idx]!, value: r.value }
-        }
-      }
-    },
+      out.push(next)
+    }
+    return out
   }
 
-  return {
-    store: main.view('l:'),
-    casStore,
-    bytes: main.bytes,
-    lastKey: p => main.lastKey(p),
-    async commit(): Promise<boolean> {
-      const puts: { key: string; value: Uint8Array }[] = []
-      const deletes: string[] = []
-      let added = 0
-      for (const [key, value] of casDirty) {
-        if (value === null) deletes.push(key)
-        else if (!writtenCas?.has(key) && !bytesEqual(casValues.peek(casBase + key, bucket) ?? null, value)) {
-          puts.push({ key, value })
-          added += value.length
-        }
-      }
-      if (options.maxBytes !== undefined && added > 0 && main.bytes + added > options.maxBytes) {
-        throw (options.onStorageLimit ?? defaultStorageLimitError)(main.bytes + added, options.maxBytes)
-      }
-      const recent = main.tailRows(CONTENT)
-      // Small content travels in the log's own manifest, so it and the records that need it are one put
-      const inline = puts.every(({ value }) => value.length <= OBJECT_STORE_INLINE_BYTES)
-        && puts.reduce((sum, { key, value }) => sum + inlineCost(CONTENT + key, value.length), 0) <= main.room()
-      const forget = new Set(deletes)
-      for (const [key] of recent) if (forget.has(key)) main.dirty.set(CONTENT + key, null)
-      if (inline) for (const { key, value } of puts) main.dirty.set(CONTENT + key, value)
-      else {
-        // No room: this content is packed, and the tail's with it. A commit that then loses the race left
-        // content no record names yet, which the next attempt finds written.
-        const moved = recent.flatMap(([key, value]) => {
-          main.dirty.set(CONTENT + key, null)
-          return value && 'data' in value && !forget.has(key) && !casDirty.has(key) && !writtenCas?.has(key) ? [{ key, value: decodeBase64(value.data) }] : []
-        })
-        if (moved.length || puts.length) await commitPackedCasBatch(bucket, rootPrefix, [...moved, ...puts], [], main.bytes, options, stats)
-        for (const { key, value } of [...moved, ...puts]) {
-          writtenCas?.add(key)
-          if (value.length <= MAX_CACHED_BODY) casValues.set(casBase + key, value.slice(), bucket)
-        }
-      }
-      if (deletes.length) {
-        // A commit since may need this content: the next attempt decides again
-        if (!await main.current()) return false
-        const packed = await loadPacked()
-        if (!packed.packedOnly && !main.packedOnly) for (let i = 0; i < deletes.length; i += 1000) await bucket.delete(deletes.slice(i, i + 1000).map(key => casBase + key))
-        if (packed.exists) await commitPackedCasBatch(bucket, rootPrefix, [], deletes, main.bytes, options, stats)
-        for (const key of deletes) {
-          writtenCas?.delete(key)
-          casValues.delete(casBase + key)
-        }
-      }
-      if (!await main.commit()) return false
-      if (inline) for (const { key, value } of puts) casValues.set(casBase + key, value.slice(), bucket)
-      return true
-    },
-  }
-}
-
-/** Run an optimistic transaction against `<prefix>` on `bucket`, retrying on manifest ETag contention. */
-export async function transactObjectLogStore<T>(
-  bucket: ObjectStorageBucket,
-  prefix: string,
-  fn: (snapshot: ObjectLogSnapshot) => Promise<T>,
-  options: ObjectLogStoreOptions = {},
-): Promise<T> {
-  const stats = options.onStats ? emptyStats() : undefined
-  const writtenCas = new Set<string>()
-  const maxAttempts = options.maxAttempts ?? 8
-  for (let attempt = 0; attempt < maxAttempts; attempt++) {
-    if (stats) stats.tries = attempt + 1
-    const snap = await openObjectLogSnapshot(bucket, prefix, options, stats, writtenCas)
-    const out = await fn(snap)
-    if (await snap.commit()) {
-      options.onStats?.(stats!)
-      return out
+  #inner(children: readonly Child[]): Child[] {
+    const out: Child[] = [], count = Math.ceil(children.length / CHILDREN), size = Math.ceil(children.length / count)
+    for (let i = 0; i < children.length; i += size) {
+      const node = children.slice(i, i + size)
+      out.push([node[0]![0], this.#write(node, encodeLogValue(node))])
     }
-    await new Promise(resolve => setTimeout(resolve, (1 + Math.random()) * (1 << attempt)))
+    return out
   }
-  options.onStats?.(stats!)
-  throw (options.onContention ?? defaultContentionError)('log')
-}
 
-/** Standalone `BytesStore` over `bucket` + `prefix` using the same optimistic transaction protocol. */
-export function createObjectLogStore(
-  bucket: ObjectStorageBucket,
-  prefix: string,
-  part: 'store' | 'casStore' = 'store',
-  options: ObjectLogStoreOptions = {},
-): BytesStore {
-  const run = <T>(fn: (s: BytesStore) => Promise<T>) => transactObjectLogStore(bucket, prefix, s => fn(s[part]), options)
-  return {
-    ...(part === 'casStore' ? { keepsContent: true } : {}),
-    get: k => run(s => s.get(k)),
-    getMany: ks => run(s => s.getMany!(ks)),
-    put: (k, v) => run(s => s.put(k, v)),
-    putMany: es => run(s => s.putMany!(es)),
-    delete: k => run(s => s.delete!(k)),
-    deleteMany: ks => run(s => s.deleteMany!(ks)),
-    compareAndSwap: (k, e, v) => run(s => s.compareAndSwap!(k, e, v)),
-    conditionalBatch: (c, ms) => run(s => s.conditionalBatch!(c, ms)),
-    keys: p => run(s => s.keys!(p)),
-    async *iteratePrefix(p, o) {
-      yield* (await openObjectLogSnapshot(bucket, prefix, options))[part].iteratePrefix!(p, o)
-    },
+  #write(node: unknown, json: Uint8Array): Part {
+    if (this.#pack && this.#pack.size + json.length > PACK_BYTES) this.#flush()
+    this.#pack ??= { id: crypto.randomUUID(), parts: [], size: 0 }
+    const part: Part = [this.#pack.id, this.#pack.size, json.length]
+    this.#pack.parts.push(json)
+    this.#pack.size += json.length
+    this.nodes.push({ part, node })
+    return part
+  }
+
+  #flush(): void {
+    if (!this.#pack) return
+    const bytes = new Uint8Array(this.#pack.size)
+    let at = 0
+    for (const json of this.#pack.parts) { bytes.set(json, at); at += json.length }
+    this.staged.push({ name: `p/${this.#pack.id}`, bytes })
+    this.#pack = null
   }
 }
 
 /**
- * Request-scoped read-only `BytesStore` over `bucket` + `prefix`: lazily opens one
- * `ObjectLogSnapshot` on first read and reuses it across all `get`/`getMany`/`keys`/`iteratePrefix`
- * calls without transaction commit overhead or repeated manifest loads (ideal for public parent
- * lineage CAS read-through).
+ * A log in a bucket. What goes through one `ObjectLog` at the same time shares its commits, so a process
+ * keeps one for each log it writes. Where requests must not wait for each other's work (a Cloudflare Worker,
+ * outside a Durable Object), each request makes its own; then every commit is a put of its own.
  */
-export function createReadOnlyObjectLogStore(
-  bucket: ObjectStorageBucket,
-  prefix: string,
-  part: 'store' | 'casStore' = 'casStore',
-  options: ObjectLogStoreOptions = {},
-): BytesStore {
-  let snapPromise: Promise<ObjectLogSnapshot> | null = null
-  const snap = (): Promise<ObjectLogSnapshot> => (snapPromise ??= openObjectLogSnapshot(bucket, prefix, options))
-  const readOnly = (): Promise<never> => Promise.reject(new Error('OBJECT_LOG_STORE_READ_ONLY'))
-  return {
-    get: async k => (await snap())[part].get(k),
-    getMany: async ks => (await snap())[part].getMany!(ks),
-    put: readOnly,
-    putMany: readOnly,
-    delete: readOnly,
-    deleteMany: readOnly,
-    keys: async p => (await snap())[part].keys!(p),
-    async *iteratePrefix(p, o) {
-      yield* (await snap())[part].iteratePrefix!(p, o)
-    },
+export class ObjectLog {
+  /** Each write is a transaction of its own, each read sees the newest commit. */
+  readonly store: BytesStore
+  readonly #bucket: ObjectStorageBucket
+  readonly #base: string
+  readonly #options: ObjectLogOptions
+  #jobs: Job[] = []
+  /** Sweeps, between two commits. */
+  readonly #turns: (() => Promise<void>)[] = []
+  #working = false
+  /** Values written for a manifest that did not come into force, by name: used again, or retired by the next commit. */
+  readonly #values = new Map<string, { readonly key: string; readonly bytes: Uint8Array; readonly at: number }>()
+  #lastPut = 0
+  #pacedUntil = 0
+  constructor(bucket: ObjectStorageBucket, prefix: string, options: ObjectLogOptions = {}) {
+    this.#bucket = bucket
+    this.#base = `${prefix.length === 0 || prefix.endsWith('/') ? prefix : `${prefix}/`}log-store/`
+    this.#options = options
+    const read = async <T>(fn: (store: BytesStore) => Promise<T>): Promise<T> => fn((await this.snapshot()).store)
+    const write = <T>(fn: (store: BytesStore) => Promise<T>): Promise<T> => this.transact(snapshot => fn(snapshot.store))
+    const snapshot = (): Promise<ObjectLogSnapshot> => this.snapshot()
+    this.store = {
+      get: k => read(s => s.get(k)),
+      getMany: ks => read(s => s.getMany!(ks)),
+      keys: p => read(s => s.keys!(p)),
+      async *iteratePrefix(p, o) { yield* (await snapshot()).store.iteratePrefix!(p, o) },
+      put: (k, v) => write(s => s.put(k, v)),
+      putMany: es => write(s => s.putMany!(es)),
+      delete: k => write(s => s.delete!(k)),
+      deleteMany: ks => write(s => s.deleteMany!(ks)),
+      compareAndSwap: (k, e, v) => write(s => s.compareAndSwap!(k, e, v)),
+      conditionalBatch: (c, ms) => write(s => s.conditionalBatch!(c, ms)),
+    }
+  }
+
+  /** The log as of now. */
+  snapshot(): Promise<ObjectLogSnapshot> {
+    return Snapshot.open(this.#bucket, this.#base)
+  }
+
+  /** A read-only store over the log as of its first read (a parent log's content, for the length of a request). */
+  readOnly(): BytesStore {
+    let opened: Promise<ObjectLogSnapshot> | null = null
+    const store = async (): Promise<BytesStore> => (await (opened ??= this.snapshot())).store
+    const refuse = (): Promise<never> => Promise.reject(new Error('OBJECT_LOG_STORE_READ_ONLY'))
+    return {
+      get: async k => (await store()).get(k),
+      getMany: async ks => (await store()).getMany!(ks),
+      keys: async p => (await store()).keys!(p),
+      async *iteratePrefix(p, o) { yield* (await store()).iteratePrefix!(p, o) },
+      put: refuse,
+      putMany: refuse,
+      delete: refuse,
+      deleteMany: refuse,
+    }
+  }
+
+  /**
+   * Run `fn` on the log and commit what it wrote, or nothing if it throws. It runs again when another process
+   * commits first, so it must do nothing else that lasts; and it must not wait for another transaction of
+   * this `ObjectLog`, which comes after it.
+   */
+  transact<T>(fn: (snapshot: ObjectLogSnapshot) => Promise<T>): Promise<T> {
+    return new Promise<T>((resolve, reject) => {
+      this.#jobs.push({ fn, resolve: resolve as (value: unknown) => void, reject })
+      this.#start()
+    })
+  }
+
+  /**
+   * Tidy the log up. It deletes what was retired longer than `readerGraceMs` ago and writes packs anew that
+   * hold what the log dropped, or that are mostly replaced; those go with the next sweep after the grace. A log
+   * with nothing to do costs one read. `all` also looks for what a process left that ended in the middle of a
+   * commit: it reads the whole tree.
+   */
+  sweep(options: { readonly now?: number; readonly all?: boolean } = {}): Promise<ObjectLogSweep> {
+    return this.#sweep(options.now ?? Date.now(), this.#options.readerGraceMs ?? READER_GRACE_MS, options.all === true)
+  }
+
+  #start(): void {
+    if (this.#working) return
+    this.#working = true
+    void this.#work()
+  }
+
+  /** Never throws: what fails, fails its own caller. */
+  async #work(): Promise<void> {
+    // What the same tick asks for goes together
+    await Promise.resolve()
+    while (this.#jobs.length > 0 || this.#turns.length > 0) {
+      // More can arrive while it waits, and nobody else has committed on what it reads afterwards
+      const wait = this.#lastPut + SECOND - Date.now()
+      if (Date.now() < this.#pacedUntil && wait > 0) await sleep(wait)
+      const jobs = this.#jobs
+      this.#jobs = []
+      if (jobs.length > 0) await this.#commitTogether(jobs)
+      await this.#turns.shift()?.()
+    }
+    this.#working = false
+  }
+
+  async #commitTogether(jobs: readonly Job[]): Promise<void> {
+    const options = this.#options, stats = options.onStats ? { ...emptyStats(), shared: jobs.length } : undefined
+    const until = Date.now() + (options.patienceMs ?? PATIENCE_MS)
+    let settle: (() => void)[] | null = null
+    try {
+      for (let attempt = 0; settle === null && (attempt === 0 || Date.now() < until); attempt++) {
+        if (attempt > 0) await sleep(Date.now() < this.#pacedUntil ? this.#pause(until) : Math.random() * Math.min(SECOND, 4 << Math.min(attempt, 8)))
+        if (stats) stats.tries = attempt + 1
+        const snapshot = await Snapshot.open(this.#bucket, this.#base, stats)
+        // An answer holds once the manifest it was given on is in force: until then a job may run again
+        const answers: (() => void)[] = []
+        for (const job of jobs) {
+          try {
+            const out = await snapshot.run(job.fn, options)
+            answers.push(() => job.resolve(out))
+          } catch (error) {
+            answers.push(() => job.reject(error))
+          }
+        }
+        if (await this.#commit(snapshot, until, stats)) settle = answers
+      }
+      settle ??= jobs.map(job => () => job.reject((options.onContention ?? contentionError)()))
+    } catch (error) {
+      settle = jobs.map(job => () => job.reject(isBusy(error) ? (options.onContention ?? contentionError)() : error))
+    }
+    try { options.onStats?.(stats!) } catch { /* the commit stands */ }
+    for (const done of settle) done()
+  }
+
+  /** Write what the snapshot stages. False: another commit came first. */
+  async #commit(snapshot: Snapshot, until: number, stats?: ObjectStoreTransactStats): Promise<boolean> {
+    const now = Date.now(), options = this.#options, rows = new Map(snapshot.tail)
+    const retired: string[] = [], staged: Staged[] = []
+    const used = new Set<string>()
+    let changed = false
+    const missing = new Set((await Promise.all([...snapshot.dirty].map(async ([key, value]) =>
+      value === null && !rows.get(key) && (rows.has(key) || !await snapshot.inTree(key)) ? [key] : []))).flat())
+    for (const [key, bytes] of snapshot.dirty) {
+      if (missing.has(key)) continue
+      const old = rows.get(key)
+      let value: Value | null = null
+      if (bytes && bytes.length <= OBJECT_STORE_INLINE_BYTES) {
+        value = { data: new Uint8Array(bytes) }
+        if (old && 'data' in old && bytesEqual(old.data, bytes)) continue
+      } else if (bytes) {
+        // Not one so old that a sweep may take it for a leftover before the manifest names it
+        let name = [...this.#values].find(([, held]) => held.key === key && held.at > now - STAGING_MS / 4 && bytesEqual(held.bytes, bytes))?.[0]
+        if (name === undefined) {
+          name = crypto.randomUUID()
+          staged.push({ name: `b/${name}`, bytes })
+          this.#values.set(name, { key, bytes, at: now })
+        }
+        used.add(name)
+        // The manifest of an earlier try, thought lost, is in force
+        if (old && 'object' in old && old.object === name) continue
+        value = { object: name, size: bytes.length }
+      }
+      changed = true
+      if (old && 'object' in old) retired.push(old.object)
+      rows.set(key, value)
+    }
+    if (!changed) return true
+    // Values of a commit that lost, unless its manifest came into force after all
+    for (const [name, { key }] of this.#values) {
+      if (used.has(name)) continue
+      const newer = snapshot.tail.get(key), named = newer !== undefined ? newer : await snapshot.inTree(key)
+      if (!(named && 'object' in named && named.object === name)) retired.push(name)
+    }
+
+    const next = await this.#fold(snapshot, rows, staged, [...rows].reduce((sum, row) => sum + rowCost(row), 0) > (options.tailBytes ?? OBJECT_STORE_TAIL_BYTES))
+    let gone = [...snapshot.manifest?.gone ?? [], ...[...retired, ...next.retired].map((name): Gone => [`b/${name}`, now])]
+    if (next.folded) gone = await this.#deleteDue(gone, now - (options.readerGraceMs ?? READER_GRACE_MS))
+    if (!await this.#stage(staged, now, stats) || !await this.#putManifest({ ...next.manifest, ...listed(gone) }, snapshot, until, stats)) return false
+    this.#values.clear()
+    return true
+  }
+
+  /** The manifest with these rows in the tail, or in the tree. */
+  async #fold({ manifest, reader }: Snapshot, rows: ReadonlyMap<string, Value | null>, staged: Staged[], folded: boolean): Promise<{ readonly manifest: Omit<Manifest, 'gone'>; readonly retired: readonly string[]; readonly folded: boolean }> {
+    const { gone: _gone, tail: _tail, ...rest } = manifest ?? { id: '', bytes: 0, level: 0, root: [] }
+    const id = crypto.randomUUID(), sorted = [...rows].sort(([a], [b]) => cmp(a, b))
+    if (!folded) return { manifest: { ...rest, id, ...(sorted.length ? { tail: sorted } : {}) }, retired: [], folded }
+    const fold = new Fold(reader), tree = await fold.tree(rest.level, rest.root, sorted)
+    this.#take(fold, staged)
+    const stale = (rest.stale ?? 0) + fold.stale
+    return {
+      manifest: { ...rest, ...tree, id, bytes: rest.bytes + fold.bytes, ...(stale ? { stale } : {}), ...(fold.dropped ? { dropped: true as const } : {}) },
+      retired: fold.retired, folded,
+    }
+  }
+
+  #take(fold: Fold, staged: Staged[]): void {
+    staged.push(...fold.staged)
+    for (const { part, node } of fold.nodes) cacheOf(this.#bucket).set(Reader.partName(this.#base, part), node, 2 * part[2])
+  }
+
+  /** Write objects a manifest is to name. False: it took so long that a sweep may take them for leftovers. */
+  async #stage(staged: readonly Staged[], since: number, stats?: ObjectStoreTransactStats): Promise<boolean> {
+    const started = performance.now()
+    for (let i = 0; i < staged.length; i += OBJECT_STORE_STAGE_WRITE_PARALLEL) {
+      const results = await Promise.allSettled(staged.slice(i, i + OBJECT_STORE_STAGE_WRITE_PARALLEL).map(({ name, bytes }) =>
+        patiently(() => this.#bucket.put(this.#base + name, bytes))))
+      const failed = results.find(result => result.status === 'rejected')
+      if (failed) throw failed.reason
+    }
+    if (stats) { stats.sputN += staged.length; stats.sputMs += performance.now() - started }
+    return Date.now() - since < STAGING_MS / 2
+  }
+
+  /** Put a manifest in the place of the snapshot's. False: another commit came first. */
+  async #putManifest(manifest: Manifest, snapshot: Snapshot, until: number, stats?: ObjectStoreTransactStats): Promise<boolean> {
+    const name = this.#base + 'manifest', body = encodeLogValue(manifest), started = performance.now()
+    const { etag } = snapshot, onlyIf = snapshot.manifest === null ? { etagDoesNotMatch: '*' } : etag !== undefined ? { etagMatches: etag } : {}
+    const inForce = async (): Promise<string | undefined> => (await Snapshot.open(this.#bucket, this.#base)).manifest?.id
+    let won: boolean | null = null
+    while (won === null) {
+      try {
+        won = await this.#bucket.put(name, body, { onlyIf }) !== null
+        // A client that repeats a put by itself reports a conflict with the manifest it wrote
+        if (!won) won = await inForce() === manifest.id
+      } catch (error) {
+        if (!isBusy(error)) {
+          // The answer may have been lost on the way back
+          if (await inForce().catch(() => undefined) !== manifest.id) throw error
+          won = true
+          break
+        }
+        this.#pacedUntil = Date.now() + PACED_MS
+        if (Date.now() >= until) throw error
+        await sleep(this.#pause(until))
+        // Somebody else may have committed: a put that must fail would only take the next one's turn
+        if (await inForce() !== snapshot.manifest?.id) won = false
+      }
+    }
+    this.#lastPut = Date.now()
+    if (stats) stats.mputMs += performance.now() - started
+    return won
+  }
+
+  /** A wait of a length of its own, so that processes don't meet again; shorter the longer it has waited. */
+  #pause(until: number): number {
+    return Math.random() * SECOND * Math.min(1, Math.max(0.05, 1 - 3 * (1 - (until - Date.now()) / PATIENCE_MS)))
+  }
+
+  /** Delete what is retired since before `before`; returns what stays listed. */
+  async #deleteDue(gone: readonly Gone[], before: number): Promise<Gone[]> {
+    const due = gone.filter(([, at]) => at < before)
+    for (let i = 0; i < due.length; i += 1000) {
+      const names = due.slice(i, i + 1000).map(([name]) => this.#base + name)
+      if (!await patiently(() => this.#bucket.delete(names)).then(() => true, () => false)) return [...due.slice(i), ...gone.filter(([, at]) => at >= before)]
+    }
+    return gone.filter(([, at]) => at >= before)
+  }
+
+  /** Objects of a kind, and which of them nothing names. `young`: of some, a commit under way may still name them. */
+  async #look(kind: 'p/' | 'b/', named: { has(name: string): boolean }, gone: readonly Gone[], now: number): Promise<{ readonly sizes: ReadonlyMap<string, number>; readonly unnamed: readonly Gone[]; readonly young: boolean }> {
+    const known = new Set(gone.map(([name]) => name)), sizes = new Map<string, number>(), unnamed: Gone[] = []
+    let young = false, cursor: string | undefined
+    do {
+      const page = await patiently(() => this.#bucket.list({ prefix: this.#base + kind, ...(cursor !== undefined ? { cursor } : {}) }))
+      for (const { key, uploaded, size } of page.objects) {
+        const name = key.slice(this.#base.length)
+        if (named.has(name.slice(2))) sizes.set(name.slice(2), size)
+        else if (known.has(name)) continue
+        else if (uploaded.getTime() < now - STAGING_MS) unnamed.push([name, now])
+        else young = true
+      }
+      cursor = page.truncated ? page.cursor : undefined
+    } while (cursor !== undefined)
+    return { sizes, unnamed, young }
+  }
+
+  /**
+   * The first try goes on beside this process's commits; if one of them came first, the next takes its turn
+   * among them, and the leaves written so far stay good.
+   */
+  async #sweep(now: number, graceMs: number, all: boolean): Promise<ObjectLogSweep> {
+    const moved = new Map<string, Child>(), since = Date.now()
+    const attempt = async (): Promise<ObjectLogSweep | null> => {
+      const snapshot = await Snapshot.open(this.#bucket, this.#base), staged: Staged[] = []
+      if (snapshot.manifest === null) return { deleted: 0, done: true }
+      const before = snapshot.manifest.gone ?? []
+      const next = await this.#fold(snapshot, snapshot.tail, staged, snapshot.tail.size > 0 && (all || [...snapshot.tail.values()].includes(null)))
+      let { stale = 0, dropped = false, unlisted = false, ...rest } = next.manifest
+      const packs = all || dropped || stale > Math.max(STALE_BYTES, rest.bytes / 4), values = all || unlisted
+      const gone = await this.#deleteDue(before, now - graceMs)
+      const deleted = before.length - gone.length
+      if (!deleted && !next.folded && !packs && !values) return { deleted, done: gone.length === 0 }
+      gone.push(...next.retired.map((name): Gone => [`b/${name}`, now]))
+      if (values) {
+        const found = await this.#look('b/', await valuesOf(snapshot.reader, rest), gone, now)
+        gone.push(...found.unnamed)
+        unlisted = found.young
+      }
+      if (packs) {
+        const merge = all || dropped, live = await packsOf(snapshot.reader, rest.level, rest.root, merge)
+        const found = await this.#look('p/', live, gone, now)
+        gone.push(...found.unnamed)
+        // What was dropped leaves every pack, else only those go that are half empty
+        const old = [...found.sizes].filter(([pack, size]) => live.get(pack)! < (merge ? size : size / 2))
+        const fold = new Fold(snapshot.reader), some = new Set(old.slice(0, SWEEP_PACKS).map(([pack]) => pack))
+        rest = { ...rest, root: await fold.move(rest.level, rest.root, some, merge, moved) }
+        this.#take(fold, staged)
+        gone.push(...[...some].map((pack): Gone => [`p/${pack}`, now]))
+        if (!found.young && old.length <= SWEEP_PACKS) { stale = 0; dropped = false }
+      }
+      const won = await this.#stage(staged, since) && await this.#putManifest({
+        ...rest, ...(stale ? { stale } : {}), ...(dropped ? { dropped } : {}), ...(unlisted ? { unlisted } : {}), ...listed(gone),
+      }, snapshot, since + PATIENCE_MS)
+      return won ? { deleted, done: gone.length === 0 && !dropped && !unlisted } : null
+    }
+    let done = await attempt()
+    for (let tries = 0; done === null && tries < 8; tries++) done = await this.#inTurn(attempt)
+    return done ?? { deleted: 0, done: false }
+  }
+
+  #inTurn<T>(fn: () => Promise<T>): Promise<T> {
+    return new Promise<T>((resolve, reject) => {
+      this.#turns.push(() => fn().then(resolve, reject))
+      this.#start()
+    })
   }
 }
 
-/** Delete the packs and bodies commits retired longer than `readerGraceMs` ago. A log with none costs two reads. */
-export async function sweepObjectLogGarbage(
-  bucket: ObjectStorageBucket,
-  prefix: string,
-  options: { readonly now?: number; readonly readerGraceMs?: number } = {},
-): Promise<number> {
-  const rootPrefix = normalizePrefix(prefix)
-  const before = (options.now ?? Date.now()) - (options.readerGraceMs ?? READER_GRACE_MS)
-  let deleted = 0
-  for (const isCas of [false, true]) {
-    const base = `${rootPrefix}${isCas ? 'log-cas-store' : 'log-store'}/`
-    const open = () => openBtree(bucket, {
-      base,
-      leafPayload: isCas ? CAS_LEAF_PAYLOAD : LEAF_PAYLOAD,
-      indexPackBytes: isCas ? CAS_INDEX_PACK_BYTES : INDEX_PACK_BYTES,
-      maxLeafRows: isCas ? 256 : 96,
-    })
-    const state = await open()
-    if (!state.exists) continue
-    // Listed in the manifest until its next fold, which deletes them once more: a name is never used again
-    deleted += await state.deleteGone(before)
-    if (state.swept) continue
-    let cursor: string | undefined, waiting = false
-    do {
-      const batch = await bucket.list({ prefix: base + 'retired/', ...(cursor !== undefined ? { cursor } : {}) })
-      for (const q of batch.objects) {
-        if (q.uploaded.getTime() >= before) { waiting = true; continue }
-        const record = await bucket.get(q.key)
-        if (!record) continue
-        const current = await open()
-        const expired = await current.unnamed(await record.json<Gone[]>())
-        await current.deleteNames(expired)
-        await bucket.delete(q.key)
-        deleted += expired.length
-      }
-      cursor = batch.truncated ? batch.cursor : undefined
-    } while (cursor)
-    if (!waiting) await state.markSwept()
+export interface ObjectLogSweep {
+  /** How many objects it deleted. */
+  readonly deleted: number
+  /** Nothing is left for a sweep. If not, sweep again after the grace: then a quiet log keeps no waste. */
+  readonly done: boolean
+}
+
+/** `gone` as far as a manifest takes it. */
+const listed = (gone: readonly Gone[]): Pick<Manifest, 'gone' | 'unlisted'> => ({
+  ...(gone.length ? { gone: gone.slice(-MAX_GONE) } : {}), ...(gone.length > MAX_GONE ? { unlisted: true as const } : {}),
+})
+
+/** The packs a tree uses, and how many bytes of each; with `merge` not those of leaves `move` merges. */
+async function packsOf(reader: Reader, level: number, node: readonly Child[], merge: boolean, packs = new Map<string, number>()): Promise<ReadonlyMap<string, number>> {
+  for (const [, part, changes, over] of node) {
+    for (const [pack, , length] of changes ? [part, changes] : [part]) packs.set(pack, (packs.get(pack) ?? 0) + (merge && over ? 0 : length))
   }
-  return deleted
+  if (level > 0) for (const child of await Promise.all(node.map(([, part]) => reader.node<Child[]>(part)))) await packsOf(reader, level - 1, child, merge, packs)
+  return packs
+}
+
+/** The names of all values that are objects. */
+async function valuesOf(reader: Reader, { level, root, tail = [] }: Pick<Manifest, 'level' | 'root' | 'tail'>): Promise<Set<string>> {
+  const names = new Set<string>()
+  const add = (rows: readonly TailRow[]): void => { for (const [, value] of rows) if (value && 'object' in value) names.add(value.object) }
+  const walk = async (at: number, node: readonly Child[]): Promise<void> => {
+    if (at > 0) for (const [, part] of node) await walk(at - 1, await reader.node<Child[]>(part))
+    else for (const rows of await Promise.all(node.map(child => reader.leaf(child)))) add(rows)
+  }
+  await walk(level, root)
+  add(tail)
+  return names
 }

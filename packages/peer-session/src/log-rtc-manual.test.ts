@@ -39,7 +39,7 @@ describe('serverless out-of-band WebRTC handshake & peer mesh attach', () => {
       creator: owner,
       domains: [{ domain: 'app', isDefaultDomain: true, topics: ['notes'] }],
     })
-    await admitPrincipal(bootstrapHost, genesis.logId, { admitter: owner, principalHex: writer.publicKeyHex, role: 'writer' })
+    await admitPrincipal(bootstrapHost, genesis.logId, { admitter: owner, principalHex: writer.id, role: 'writer' })
 
     const setupCas = new ContentAddressedStore({ store: new MemoryBytesStore() })
     const setup = new LogSession({
@@ -77,7 +77,7 @@ describe('serverless out-of-band WebRTC handshake & peer mesh attach', () => {
         createPeerConnection: loopback,
         gatheringTimeoutMs: 1_500,
       })
-      expect(answered.peer).toBe(owner.publicKeyHex)
+      expect(answered.peer).toBe(owner.id)
 
       const [leftConn, rightConn] = await Promise.all([
         completeManualPeerAnswer(pending, answered.token),
@@ -90,8 +90,8 @@ describe('serverless out-of-band WebRTC handshake & peer mesh attach', () => {
     const detachB = b.peers.attach(right)
     context.onTestFinished(async () => { await Promise.all([detachA(), detachB()]) })
 
-    expect(a.peers.list().some(p => p.peer === writer.publicKeyHex && p.reasons.includes('manual'))).toBe(true)
-    expect(b.peers.list().some(p => p.peer === owner.publicKeyHex && p.reasons.includes('manual'))).toBe(true)
+    expect(a.peers.list().some(p => p.peer === writer.id && p.reasons.includes('manual'))).toBe(true)
+    expect(b.peers.list().some(p => p.peer === owner.id && p.reasons.includes('manual'))).toBe(true)
 
     // Author a fact + public CAS blob on peer A with ZERO server involvement!
     const blobBytes = new TextEncoder().encode('hello from offline serverless peer A')
@@ -138,7 +138,7 @@ describe('serverless out-of-band WebRTC handshake & peer mesh attach', () => {
     const outsider = createLogIdentity()
     const genesis1 = await createLog(host, { creator: owner, domains: [{ domain: 'app', isDefaultDomain: true, topics: ['notes'] }] })
     const genesis2 = await createLog(host, { creator: owner, domains: [{ domain: 'app', isDefaultDomain: true, topics: ['notes'] }] })
-    await admitPrincipal(host, genesis1.logId, { admitter: owner, principalHex: writer.publicKeyHex, role: 'writer' })
+    await admitPrincipal(host, genesis1.logId, { admitter: owner, principalHex: writer.id, role: 'writer' })
 
     const a = await LogApplicationSession.open({ genesis: genesis1, identity: owner, host, store: new MemoryBytesStore(), syncIntervalMs: 0 })
     const b = await LogApplicationSession.open({ genesis: genesis1, identity: writer, host, store: new MemoryBytesStore(), syncIntervalMs: 0 })
@@ -147,8 +147,8 @@ describe('serverless out-of-band WebRTC handshake & peer mesh attach', () => {
     context.onTestFinished(async () => { await Promise.all([a.close(), b.close(), otherLog.close()]) })
 
     // Invalid peer target on offer creation
-    await expect(createManualPeerOffer(a, { peer: owner.publicKeyHex, createPeerConnection: loopback })).rejects.toThrow('LOG_RTC_SELF')
-    await expect(createManualPeerOffer(a, { peer: outsider.publicKeyHex, createPeerConnection: loopback })).rejects.toThrow('LOG_RTC_NOT_A_MEMBER')
+    await expect(createManualPeerOffer(a, { peer: owner.id, createPeerConnection: loopback })).rejects.toThrow('LOG_RTC_SELF')
+    await expect(createManualPeerOffer(a, { peer: outsider.id, createPeerConnection: loopback })).rejects.toThrow('LOG_RTC_NOT_A_MEMBER')
 
     // Malformed token
     await expect(acceptManualPeerOffer(b, 'not-a-token', { createPeerConnection: loopback })).rejects.toThrow('LOG_RTC_MANUAL_TOKEN_INVALID')

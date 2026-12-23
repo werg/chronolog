@@ -52,7 +52,7 @@ async function packageLog(context: { onTestFinished(fn: () => unknown): void }, 
   { write = true, drives = {} }: { readonly write?: boolean; readonly drives?: Readonly<Record<string, Readonly<Record<string, string>>>> } = {}) {
   const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
   const alice = createLogIdentity()
-  const genesis = await createLog(host, { finality: notaryPolicy(host.info().anchorKeyHex, { slackMs: SLACK_MS, intervalMs: 0 }), creator: alice, creatorAccountId: 'alice',
+  const genesis = await createLog(host, { finality: notaryPolicy(host.info().voterKeyHex, { slackMs: SLACK_MS, intervalMs: 0 }), creator: alice, creatorAccountId: 'alice',
     domains: [{ domain: 'os', isDefaultDomain: true, topics: ['tool'] }] })
   const writer = await LogApplicationSession.open({ genesis, identity: alice, host, store: new MemoryBytesStore(), syncIntervalMs: 0,
     derive: { policy: { mode: 'execute' }, attest: false } })

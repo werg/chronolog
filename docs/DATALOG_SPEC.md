@@ -7,8 +7,7 @@
 ## 1. Purpose and Equivalence Contract
 
 Chronolog's authority subsystem expresses membership, capabilities, settlement verification,
-takeover governance, publishing rules, builder trust, sovereign fuel budgets, ingress rate limits,
-notification revocation, and Paranoid trust axes in **one deterministic, terminating, stratifiable
+publishing rules, builder trust, sovereign fuel budgets and ingress rate limits in **one deterministic, terminating, stratifiable
 Datalog language**.
 
 Two evaluators implement this specification:
@@ -16,9 +15,6 @@ Two evaluators implement this specification:
 1. **Reference Interpreter** (`@chronolog/datalog`, Phase 1): direct executable semantics.
 2. **SQL/DBSP + DRed Evaluator** (Phase 2): compiles arbitrary rule sets to fuel-metered SQLite-CAS
    with incremental Z-set maintenance and recursive deletion.
-
-A Rust authority jet was measured against the incremental path and deleted; it never beat it
-([performance](PERFORMANCE.md#authority-jet-measured-and-deleted)).
 
 **Normative Parity Law.** For every well-formed program $P$, input fact store $F$, imported/view
 cuts $(I, V)$, hook oracle $H$, clock time $\tau$, `CostSchedule` $W$, and fuel cap $B$:
@@ -402,16 +398,11 @@ The `can(principal, action, resource)` query returns:
 
 ## 9. Standard Rule Sets
 
-Two programs run in production, and both are validated against this specification, pass
-stratification and pass strict `enforceIngressProfile: true` classification:
-
-1. The standard authority rule set, `STANDARD_AUTHORITY_RULES` (`packages/datalog/src/standard-authority.ts`,
-   ref `STANDARD_AUTHORITY_RULES_REF`). It derives `subject_cap(Subject, Cap, Target, Until)` from
-   grants, roles, group membership and accounts; the evaluator in `@chronolog/authority` answers
-   `can`, `holders` and dominance over it. A page may bind its own rule set (`authority_rules`),
-   analyzed by the same stratifier with the boundedness check (`UNBOUNDED_RECURSION`). The
-   authority model, with every capability and guard, is `docs/AUTHORITY_MODEL.md`.
-2. The service's intake program, `FUEL_AND_NOTIFICATIONS_RULES` (`packages/datalog/src/fuel-notifications.ts`):
-   `fuel_budget` defaults, the `unmetered` allowlist, tumbling fuel quotas, the prepaid gas check,
-   tumbling ingress rate windows with bucket GC, and the `notify` capability with `bad_notice`
-   K-confirmation revocation. It is host intake data, not authority.
+One program runs in production. It is validated against this specification, passes
+stratification and passes strict `enforceIngressProfile: true` classification: the standard
+authority rule set, `STANDARD_AUTHORITY_RULES` (`packages/datalog/src/standard-authority.ts`, ref
+`STANDARD_AUTHORITY_RULES_REF`). It derives `subject_cap(Subject, Cap, Target, Until)` from
+grants, roles, group membership and accounts; the evaluator in `@chronolog/authority` answers
+`can`, `holders` and dominance over it. A page may bind its own rule set (`authority_rules`),
+analyzed by the same stratifier with the boundedness check (`UNBOUNDED_RECURSION`). The
+authority model, with every capability and guard, is `docs/AUTHORITY_MODEL.md`.

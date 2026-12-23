@@ -14,7 +14,7 @@
  *    for every write of one command id and differ between command ids.
  */
 import { describe, expect, it } from 'vitest'
-import fc from 'fast-check'
+import * as fc from 'fast-check'
 import { utf8 } from '@chronolog/canonical'
 import { QuickJsSandbox, seedStandardModules } from '@chronolog/materializer'
 import { ContentAddressedStore, encodeGitCommitPayload, MemoryBytesStore, sha1Hex } from '@chronolog/records'
@@ -25,7 +25,7 @@ import { createSqliteCasDriver } from 'chronolog-db'
 const WORDS = ['administrator', 'publisher', 'writer', 'reader', 'member', 'agent'] as const
 /** The reference meaning of the grammar on the page log, by role. */
 type Role = 'owner' | 'admin' | 'courier' | 'writer' | 'reader'
-/** A courier carries keys and reads: it no longer writes (docs/AUTHORITY_MODEL.md §2.4). */
+/** A courier carries keys and reads: it does not write (docs/AUTHORITY_MODEL.md §2.4). */
 const HOLDS: Readonly<Record<Role | 'stranger', readonly string[]>> = {
   owner: ['administrator', 'publisher', 'writer', 'reader', 'member'],
   admin: ['administrator', 'publisher', 'writer', 'reader', 'member'],
@@ -34,7 +34,8 @@ const HOLDS: Readonly<Record<Role | 'stranger', readonly string[]>> = {
   reader: ['reader', 'member'],
   stranger: [],
 }
-const NOT_IN_GRAMMAR = ['admin', 'bind', 'admit', 'deliver_keys', 'write', 'read', 'guardian', 'scope:moderate', 'adminstrator', '']
+const DECLARED = 'escrow.arbiter'
+const NOT_IN_GRAMMAR = ['escrow.arbitre', 'admin', 'bind', 'admit', 'deliver_keys', 'write', 'read', 'guardian', 'scope:moderate', 'adminstrator', '']
 
 const PROBE = `
 import { openDb } from 'chronolog:sqlite';
@@ -61,7 +62,7 @@ async function pageLog(roles: readonly Role[]) {
   const members: [Role, LogPrincipalIdentity][] = [['owner', owner]]
   for (const role of roles) {
     const who = createLogIdentity()
-    await admitPrincipal(host, genesis.logId, { admitter: owner, principalHex: who.publicKeyHex, role })
+    await admitPrincipal(host, genesis.logId, { admitter: owner, principalHex: who.id, role })
     members.push([role, who])
   }
   const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
@@ -93,14 +94,17 @@ const CHAIN = (() => {
 describe('page-log request identity and capabilities (Layer 3)', () => {
   it('every role answers every capability name alike on the reference table, the grants, ctx.can and chronolog_can', async () => {
     const { session, members } = await pageLog(['admin', 'courier', 'writer', 'reader'])
-    const people: [Role | 'stranger', string][] = [...members.map(([role, who]) => [role, who.publicKeyHex] as [Role, string]), ['stranger', createLogIdentity().publicKeyHex]]
+    const people: [Role | 'stranger', string][] = [...members.map(([role, who]) => [role, who.id] as [Role, string]), ['stranger', createLogIdentity().id]]
+    // One the log declares is asked and answered like the standard words
+    expect(await session.submitAuthority([{ relation: 'capability', name: DECLARED, label: 'Settle disputes', defaultRoles: ['owner', 'courier'] }])).toMatchObject({ ok: true })
+    const holds = (role: Role | 'stranger') => role === 'owner' || role === 'courier' ? [...HOLDS[role], DECLARED] : HOLDS[role]
     const grants = session.authority!.grants(Number.MAX_SAFE_INTEGER)
     await fc.assert(fc.asyncProperty(
       fc.constantFrom(...people),
-      fc.oneof(fc.constantFrom(...WORDS, ...NOT_IN_GRAMMAR), fc.string({ maxLength: 12 })),
+      fc.oneof(fc.constantFrom(...WORDS, DECLARED, ...NOT_IN_GRAMMAR), fc.string({ maxLength: 12 })),
       async ([role, who], capability) => {
-        const inGrammar = (WORDS as readonly string[]).includes(capability)
-        const expected = inGrammar ? HOLDS[role].includes(capability) : 'unknown'
+        const inGrammar = capability === DECLARED || (WORDS as readonly string[]).includes(capability)
+        const expected = inGrammar ? holds(role).includes(capability) : 'unknown'
         const got = await session.query('app', 'probe', { capability, who })
         expect(got, `${role} ${capability}`).toEqual({ can: expected, sql: expected })
         if (inGrammar) expect((grants[who] ?? []).includes(capability), `${role} ${capability}`).toBe(expected)
@@ -117,7 +121,7 @@ describe('page-log request identity and capabilities (Layer 3)', () => {
     })
     await fc.assert(fc.asyncProperty(fc.array(step, { minLength: 2, maxLength: 7 }), async steps => {
       const { session, members } = await pageLog([])
-      const author = members[0]![1].publicKeyHex
+      const author = members[0]![1].id
       const engine = session.getEngine('app')
       const recorded = new Map<string, unknown>()
       // Explicit, increasing author times after the log and its members exist
@@ -125,7 +129,7 @@ describe('page-log request identity and capabilities (Layer 3)', () => {
       for (const s of steps) {
         const before = engine.getTopicState('source')
         const res = await session.authorCommand({
-          domain: 'app', topic: 'source', command: 'push', commandId: s.cmd, authorTimeMs: at += 10,
+          domain: 'app', topic: 'source', command: 'push', request: { id: s.cmd }, authorTimeMs: at += 10,
           input: { action: 'push', ref: 'refs/heads/main', newSha: CHAIN[s.target]!.sha, expectedOldSha: s.expected === null ? null : CHAIN[s.expected]!.sha,
             ...(s.force ? { force: true } : {}), commits: CHAIN.slice(0, s.target + 1).map(c => c.item) },
           more: [{ topic: 'probe', command: 'note', input: null }],
@@ -147,14 +151,15 @@ describe('page-log request identity and capabilities (Layer 3)', () => {
         effectOf.set(n.operationId, n.effect)
       }
       expect(new Set(effectOf.values()).size).toBe(effectOf.size)
-      expect(new Set(notes.map(n => n.opId)).size).toBe(notes.length)
+      // Random numbers go by the request too
+      expect(new Set(notes.map(n => n.opId)).size).toBe(effectOf.size)
     }), { numRuns: 8 })
   }, 600_000)
 })
 
 it('a protected main stays at its reviewed target across direct and stale writes', async () => {
   const { session, members } = await pageLog([])
-  const author = members[0]![1].publicKeyHex
+  const author = members[0]![1].id
   const server = createLogIdentity()
   let at = Date.now()
   const write = async (input: Record<string, unknown> & { action: string }) =>
@@ -187,7 +192,7 @@ it('a protected main stays at its reviewed target across direct and stale writes
 it('checks release rotation against the exported view verifier', async () => {
   const { session, members, imports, genesis } = await pageLog(['admin', 'admin', 'admin'])
   const ids = members.map(m => m[1])
-  const keys = ids.map(id => id.publicKeyHex)
+  const keys = ids.map(who => who.id)
   expect((await session.bindTopic({ domain: 'app', topic: 'releases', module: imports['chronolog/release-channel']!, exportName: 'releaseChannel', imports })).ok).toBe(true)
   let at = Date.now()
   const write = async (command: string, input: Record<string, unknown>) =>
@@ -197,7 +202,7 @@ it('checks release rotation against the exported view verifier', async () => {
   for (const voters of [[ids[0]!, ids[3]!], ids.slice(0, 2)]) {
     const cert = signQuorumRotationCert(voters, { logId: genesis.logId, authoritySeq: 1, nextSigners: keys.slice(1).sort(), nextThreshold: 2, effectiveAtMs: at })
     const check = verifyQuorumRotationCert(genesis.logId, held, cert)
-    const input = { ...cert, signatures: cert.signatures.map(s => ({ key: s.key, signature: Buffer.from(s.signature).toString('hex') })) }
+    const input = { ...cert, signatures: cert.signatures.map(s => ({ key: Buffer.from(s.key).toString('hex'), signature: Buffer.from(s.signature).toString('hex') })) }
     expect(await write('rotate', input)).toBe(check.ok ? 'accepted' : 'rejected')
     if (check.ok) expect(await session.query('app', 'releases', { kind: 'config' })).toMatchObject({ config: { maintainers: check.next.signers } })
   }

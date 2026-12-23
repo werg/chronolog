@@ -2,7 +2,7 @@
 //! global is the meter). Used by the reference guest and natively by the host tools. A child
 //! process runs in its own store, inside the parent's host call, as the runtime runs it.
 
-use crate::host::{implemented_signature, runtime_defines, Instance, Process, Shared, Spawner, Stop};
+use crate::host::{Instance, Process, Shared, Spawner, Stop};
 use crate::meter::{WASM_DEPTH_GLOBAL_EXPORT, WASM_FUEL_GLOBAL_EXPORT, WASM_GROW_REFUSED_GLOBAL_EXPORT};
 use crate::statement::{Invocation, ModuleIdentity};
 use crate::{classify, conclude, setup, End};
@@ -12,7 +12,7 @@ use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 use core::cell::RefCell;
 use core::fmt;
-use wasmi::{Caller, CompilationMode, Config, Engine, Extern, ExternType, Global, Linker, Memory, Module, Store, Val, ValType};
+use wasmi::{Caller, CompilationMode, Config, Engine, Extern, ExternType, Global, Linker, Memory, Module, Store, Val};
 
 #[derive(Debug)]
 struct HostStop(Stop);
@@ -97,9 +97,9 @@ impl Spawner for WasmiSpawner {
             let memory = sh.program_memory(&sh.executables[exe].limits);
             cache
                 .entry(exe)
-                .or_insert_with(|| match crate::meter::instrument(&sh.executables[exe].module, memory, crate::meter::validate) {
-                    Ok(m) => Module::new(&self.ctx.engine, &m.bytes[..]).map_err(|e| Stop::Fault(alloc::format!("ENGINE_COMPILE: {e}"))),
-                    Err(_) => Err(Stop::ModuleRejected),
+                .or_insert_with(|| {
+                    let m = crate::admission::admit(&sh.executables[exe].module, memory).and_then(started)?;
+                    Module::new(&self.ctx.engine, &m.bytes[..]).map_err(|e| Stop::Fault(alloc::format!("ENGINE_COMPILE: {e}")))
                 })
                 .clone()
         };
@@ -111,16 +111,6 @@ impl Spawner for WasmiSpawner {
         let (result, owned, _, finished) = run_instance(&self.ctx, owned, &module, child);
         *sh = owned;
         (result, finished)
-    }
-}
-
-fn sig_char(t: &ValType) -> char {
-    match t {
-        ValType::I32 => 'i',
-        ValType::I64 => 'I',
-        ValType::F32 => 'f',
-        ValType::F64 => 'F',
-        _ => 'r',
     }
 }
 
@@ -146,6 +136,11 @@ pub fn config() -> Config {
     c
 }
 
+/// The metered bytes of a program an engine can start: one whose segments do not fit crashes instead.
+fn started(program: crate::admission::Program) -> Result<crate::meter::Metered, Stop> {
+    if program.segments_fit { Ok(program.metered) } else { Err(Stop::Trapped) }
+}
+
 /// Execute the invocation's root `module` (original bytes): identify it, meter it, run it and
 /// every child it spawns. Returns the journal, or an error when the runtime would not report an
 /// outcome.
@@ -153,11 +148,11 @@ pub fn run(inv: Invocation, module: &[u8]) -> Result<crate::Finished, String> {
     let module_hash = crate::cas::blob_dag_hash(module);
     let max_memory = inv.program_memory();
     let (header, mut sh, launch, stdin) = setup(inv);
-    let metered = match crate::meter::instrument(module, max_memory, crate::meter::validate) {
+    let metered = match crate::admission::admit(module, max_memory).and_then(started) {
         Ok(m) => m,
-        Err(_) => {
+        Err(stop) => {
             let id = ModuleIdentity { module: module_hash, metered: None };
-            return conclude(&header, &id, &mut sh, None, None, Err(Stop::ModuleRejected));
+            return conclude(&header, &id, &mut sh, None, None, Err(stop));
         }
     };
     let metered_hash: [u8; 32] = {
@@ -193,16 +188,6 @@ fn run_in(store: &mut Store<Data>, module: &Module) -> Result<(Result<i32, Stop>
         let ExternType::Func(ty) = import.ty() else {
             return Err(Stop::Fault(alloc::format!("LinkError: non-function import {m}.{f}")));
         };
-        if !runtime_defines(&m, &f) {
-            return Err(Stop::Fault(alloc::format!("LinkError: {m}.{f} is not defined by the runtime")));
-        }
-        let declared: String = ty.params().iter().map(sig_char).collect();
-        let declared_results: String = ty.results().iter().map(sig_char).collect();
-        if let Some((params, results)) = implemented_signature(&m, &f) {
-            if declared != params || declared_results != results {
-                return Err(Stop::Unsupported(alloc::format!("IMPORT_SIGNATURE: {m}.{f} declared ({declared})->({declared_results})")));
-            }
-        }
         let ty = ty.clone();
         let (mm, ff) = (m.clone(), f.clone());
         linker
@@ -257,15 +242,14 @@ fn run_in(store: &mut Store<Data>, module: &Module) -> Result<(Result<i32, Stop>
         Some(Extern::Func(f)) => f,
         _ => return Ok((Err(Stop::ModuleRejected), read_fuel(store))),
     };
-    if !start.ty(&*store).params().is_empty() {
-        return Err(Stop::Unsupported(String::from("_start with parameters")));
-    }
+    // The runtime passes nothing, which is 0 for each number
+    let args: Vec<Val> = start.ty(&*store).params().iter().map(|t| Val::default_for_ty(*t)).collect();
     let read_i32 = |g: Option<Global>, store: &Store<Data>| match g.map(|g| g.get(store)) {
         Some(Val::I32(v)) => i64::from(v),
         _ => 0,
     };
     let mut results: Vec<Val> = start.ty(&*store).results().iter().map(|t| Val::default_for_ty(*t)).collect();
-    let call = start.call(&mut *store, &[], &mut results);
+    let call = start.call(&mut *store, &args, &mut results);
     let end = match call {
         Ok(()) => End::Returned,
         Err(e) => {

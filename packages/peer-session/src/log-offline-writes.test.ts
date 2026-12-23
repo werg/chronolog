@@ -29,7 +29,7 @@ type Privacy = 'public' | 'sealed'
 async function smallPage(privacy: Privacy, signers: 'one' | 'three') {
   const notary = createLogIdentity(), owner = createLogIdentity(), admins = [createLogIdentity(), createLogIdentity()], writer = createLogIdentity()
   const clock = { t: 1_000_000 }, now = () => clock.t
-  const host = new LogService({ identity: notary, store: new MemoryBytesStore(), now, autoAnchor: false })
+  const host = new LogService({ identity: notary, store: new MemoryBytesStore(), now, autoVote: false })
   const groupId = 'b2'.repeat(32), key = generateEpochKey(), pseudonym = createPseudonym(), sealed = privacy === 'sealed'
   const genesis = await createLog(host, {
     creator: owner, createdAtMs: clock.t,
@@ -37,8 +37,8 @@ async function smallPage(privacy: Privacy, signers: 'one' | 'three') {
     domains: [{ domain: 'app', isDefaultDomain: true, topics: ['count'], ...(sealed ? { privacy: { content: { group: groupId }, authorTime: 'sealed' as const, author: 'pseudonym' as const } } : {}) }],
     ...(sealed ? { initialGroups: [groupEpoch(groupId, key, 1, [pseudonym.publicKey])] } : {}),
   })
-  for (const admin of admins) await admitPrincipal(host, genesis.logId, { admitter: owner, principalHex: admin.publicKeyHex, role: 'admin' })
-  await admitPrincipal(host, genesis.logId, { admitter: owner, principalHex: writer.publicKeyHex, role: 'writer' })
+  for (const admin of admins) await admitPrincipal(host, genesis.logId, { admitter: owner, principalHex: admin.id, role: 'admin' })
+  await admitPrincipal(host, genesis.logId, { admitter: owner, principalHex: writer.id, role: 'writer' })
   const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
   const setup = new LogSession({ logId: genesis.logId, identity: owner, host, domains: genesis.domains, modules: { cas, sandbox: new QuickJsSandbox() }, now })
   if (sealed) setup.setGroupKey(groupId, 1, key, pseudonym.seed)
@@ -47,14 +47,14 @@ async function smallPage(privacy: Privacy, signers: 'one' | 'three') {
   expect((await setup.bindTopic({ domain: 'app', topic: 'count', module, initialState: { n: 0 } })).ok).toBe(true)
   await setup.close()
 
-  /** The service as `writer` meets it: the entries whose bodies it `dropped` behind a checkpoint through `cut`, `down` that it is out of reach, `deaf` that its answers to a write are lost, `mute` that no statement of the page's signers comes. */
+  /** The service as `writer` meets it: the entries whose bodies it `dropped` behind a checkpoint through `cut`, `down` that it is out of reach, `deaf` that its answers to a write are lost and `mute` that no statement of the page's signers comes. */
   const link = { dropped: new Set<string>(), cut: 0, down: false, deaf: false, mute: false }
   /** Every entry of the page the owner's device read. */
   const read = new Set<string>()
   const drop = (entries: readonly StoredLogEntry[]) => entries.map(e => {
-    if (!link.dropped.has(e.factId)) return e
-    const { publicFact: _fact, encryptedEnvelope: _envelope, ...stub } = e
-    return { ...stub, authorTime: Math.max(stub.authorTime, link.cut), pruned: true }
+    if (!link.dropped.has(e.id)) return e
+    const { entry: _entry, ...stub } = e
+    return { ...stub, at: Math.max(stub.at, link.cut), pruned: true }
   })
   const pruning = new Proxy(host, { get(target, name) {
     const value = Reflect.get(target, name) as unknown
@@ -64,12 +64,12 @@ async function smallPage(privacy: Privacy, signers: 'one' | 'three') {
       const answer = await (value as (...a: unknown[]) => unknown).apply(target, args)
       if (name === 'submitEntries' && link.deaf) throw new Error('ANSWER_LOST')
       if (name === 'pullAfter') {
-        const page = answer as { entries: StoredLogEntry[]; anchors: unknown[] }
-        return { ...page, entries: drop(page.entries), ...(link.mute && args[1] === 'app' ? { anchors: [] } : {}) }
+        const page = answer as { entries: StoredLogEntry[]; votes: unknown[] }
+        return { ...page, entries: drop(page.entries), ...(link.mute && args[1] === 'app' ? { votes: [] } : {}) }
       }
       if (name === 'boot') {
         const boot = answer as BootResponse
-        return { ...boot, deltaEntries: Object.fromEntries(Object.entries(boot.deltaEntries).map(([d, entries]) => [d, drop(entries)])), ...(link.mute ? { anchors: { ...boot.anchors, app: [] } } : {}) }
+        return { ...boot, deltaEntries: Object.fromEntries(Object.entries(boot.deltaEntries).map(([d, entries]) => [d, drop(entries)])), ...(link.mute ? { votes: { ...boot.votes, app: [] } } : {}) }
       }
       return answer
     }
@@ -80,7 +80,7 @@ async function smallPage(privacy: Privacy, signers: 'one' | 'three') {
     return async (...args: unknown[]) => {
       const answer = await (value as (...a: unknown[]) => unknown).apply(target, args)
       const entries = name === 'pullAfter' && args[1] !== AUTHORITY_DOMAIN ? (answer as { entries: StoredLogEntry[] }).entries : name === 'boot' ? (answer as BootResponse).deltaEntries['app'] ?? [] : []
-      for (const e of entries) read.add(e.factId)
+      for (const e of entries) read.add(e.id)
       return answer
     }
   } })
@@ -103,9 +103,11 @@ async function smallPage(privacy: Privacy, signers: 'one' | 'three') {
   const settle = async (...apps: readonly LogApplicationSession[]) => {
     const all = [owned, ...others, ...apps]
     for (const app of all) await app.caughtUp()
-    if (signers === 'one') await host.anchor()
+    if (signers === 'one') await host.vote()
     clock.t += SLACK + 1
-    for (let i = 0; i < 2; i++) { if (signers === 'one') await host.anchor(); for (const app of all) await app.caughtUp() }
+    for (let i = 0; i < 2; i++) { if (signers === 'one') await host.vote(); for (const app of all) await app.caughtUp() }
+    // No two votes of a key have the same date, and the next may be one on a root
+    clock.t++
   }
   return { host, pruning, quiet, link, read, owned, writer, open, settle, clock, genesis }
 }
@@ -202,7 +204,7 @@ describe('a base replaced under a device that wrote while it was away', () => {
       const { p, app } = await scene(async (mine, page) => {
         goOffline(mine)
         for (let i = 0; i < 2; i++) ids.push((await mine.write('count', 'add', { id: `mine ${i}` })).id)
-        await page.owned.removeMember(page.writer.publicKeyHex)
+        await page.owned.removeDevice(page.writer.publicKeyHex)
       }, { shut: privacy === 'sealed' })
       expect(await counted(p)).toEqual(others)
       expect((await app.refusals()).map(r => r.opId).sort()).toEqual([...ids].sort())
@@ -271,12 +273,26 @@ describe('history the service itself dropped', () => {
 
 it('a write that came too late counts as pending until it is written again and sent', async () => {
   const p = await smallPage('public', 'one')
-  const app = await p.open(p.writer)
+  // The signers' votes reach the device late: it sends what they refused already, and hears of it after
+  let heard = true
+  const late = new Proxy(p.host, { get(target, name) {
+    const value = Reflect.get(target, name) as unknown
+    if (typeof value !== 'function') return value
+    return async (...args: unknown[]) => {
+      const answer = await (value as (...a: unknown[]) => unknown).apply(target, args)
+      return name === 'pullAfter' && args[1] === 'app' && !heard ? { ...answer as object, votes: [], nextVotes: (args[3] as { votesAfter?: string }).votesAfter ?? '' } : answer
+    }
+  } })
+  const app = await p.open(p.writer, new MemoryBytesStore(), late)
   goOffline(app)
   for (let i = 0; i < 3; i++) await app.write('count', 'add', { id: `mine ${i}` })
   expect(app.status.pendingOperations).toBe(3)
   for (let i = 0; i < 2; i++) await p.settle()
+  heard = false
   app.session.setOnline(true)
+  await app.sync()
+  expect(app.session.pendingCount).toBe(0)
+  heard = true
   let gaps = 0
   for (let i = 0; i < 40; i++) {
     await app.sync()

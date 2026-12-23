@@ -6,9 +6,10 @@
  * to one guardian's ML-KEM-768 wrap key (HPKE, bound to the log, the keyring, the share index and
  * the recipient), committed on-log so a recovering device checks every share it opens.
  */
-import { bytesToHex, hexToBytes, sha256Sync, utf8 } from '@chronolog/canonical'
+import { bytesToHex, hexToBytes, sha256Sync, principalOf, utf8 } from '@chronolog/canonical'
 import { combineShares, mlkemOpenBase, mlkemSealBase, splitSecret } from '@chronolog/crypto'
 import { encodeKernelCbor } from '@chronolog/kernel'
+import type { StandingRecovery } from './authority-standing.js'
 import type { LogGuardian, LogGuardiansConfig, SealedRecoveryShare } from './datalog-authority.js'
 import { deriveLogPrincipal, type LogPrincipalIdentity } from './log-session.js'
 
@@ -27,20 +28,20 @@ export function deriveRecoveryKeyring(secret: Uint8Array, logId: string): LogPri
  * answering: a function of the log and the device key only, so every guardian computes the same
  * code with nothing stored.
  */
-export function recoveryMatchCode(logId: string, deviceHex: string): string {
-  const digest = sha256Sync(utf8(`chronolog/recovery-code/v1\u0000${logId}\u0000${deviceHex}`))
+export function recoveryMatchCode(logId: string, device: string): string {
+  const digest = sha256Sync(utf8(`chronolog/recovery-code/v1\u0000${logId}\u0000${principalOf(device)}`))
   const n = ((digest[0]! << 24) >>> 0) + (digest[1]! << 16) + (digest[2]! << 8) + digest[3]!
   return String(n % 1_000_000).padStart(6, '0')
 }
 
 /** The on-log commitment to one share: the recovering device accepts only shares that match it. */
 export function recoveryShareCommitment(logId: string, keyringHex: string, shareIndex: number, share: Uint8Array): string {
-  return bytesToHex(sha256Sync(encodeKernelCbor(['chronolog/recovery-share-commitment/v1', logId, keyringHex, shareIndex, share])))
+  return bytesToHex(sha256Sync(encodeKernelCbor(['chronolog/recovery-share-commitment/v1', logId, principalOf(keyringHex), shareIndex, share])))
 }
 
 const shareInfo = (logId: string): Uint8Array => utf8(`chronolog/recovery-share/v1:${logId}`)
 const shareAad = (logId: string, keyringHex: string, shareIndex: number, recipientHex: string): Uint8Array =>
-  encodeKernelCbor({ logId, keyringHex, shareIndex, recipientHex })
+  encodeKernelCbor({ logId, keyringHex: principalOf(keyringHex), shareIndex, recipientHex: principalOf(recipientHex) })
 
 /** Seal share `shareIndex` of `keyringHex`'s secret to one recipient (a guardian, or the device it recovers). */
 export async function sealRecoveryShare(params: {
@@ -75,7 +76,7 @@ export async function openRecoveryShare(params: {
   return share
 }
 
-/** A guardian as whoever sets the guardians names it: its signing key and its wrap public key. */
+/** A guardian as whoever sets the guardians names it: its signing key, or that key's id, and its wrap public key. */
 export interface RecoveryGuardianSpec {
   readonly publicKeyHex: string
   /** ML-KEM-768 public key, bytes or hex. */
@@ -107,7 +108,7 @@ export async function createGuardians(params: {
       const share = shares[i]!
       const wrap = typeof g.wrapPublicKey === 'string' ? hexToBytes(g.wrapPublicKey) : g.wrapPublicKey
       guardians.push({
-        principalHex: g.publicKeyHex,
+        principalHex: principalOf(g.publicKeyHex),
         wrapKeyHex: bytesToHex(wrap),
         shareIndex: share.index,
         shareCommitment: recoveryShareCommitment(params.logId, keyring.publicKeyHex, share.index, share.bytes),
@@ -120,7 +121,7 @@ export async function createGuardians(params: {
       share.bytes.fill(0)
     }
     return {
-      threshold: params.threshold, keyringHex: keyring.publicKeyHex, keyringWrapKeyHex: bytesToHex(keyring.wrapPublicKey),
+      threshold: params.threshold, keyringHex: keyring.id, keyringWrapKeyHex: bytesToHex(keyring.wrapPublicKey),
       delayMs: params.delayMs, guardians,
     }
   } finally {
@@ -129,29 +130,26 @@ export async function createGuardians(params: {
 }
 
 /**
- * Rebuild the recovery keyring from the shares guardians resealed to `recipient`: open each,
+ * Rebuild the recovery keyring from the shares guardians resealed to `recipient` (`LogStanding.recovery`): open each,
  * keep those matching their on-log commitment, combine `threshold` of them and check the keyring
  * they derive is the guardians'. Throws `RECOVERY_SHARES_BELOW_THRESHOLD` with too few good shares.
  */
 export async function rebuildRecoveryKeyring(params: {
   readonly logId: string
-  readonly guardians: LogGuardiansConfig
-  readonly shares: Readonly<Record<string, SealedRecoveryShare>>
+  readonly recovery: Pick<StandingRecovery, 'keyringHex' | 'threshold' | 'shares'>
   readonly recipient: LogPrincipalIdentity
 }): Promise<LogPrincipalIdentity> {
-  const { guardians: g } = params
+  const { recovery: g } = params
   const good: { index: number; bytes: Uint8Array }[] = []
-  for (const guardian of g.guardians) {
-    const sealed = params.shares[guardian.principalHex]
-    if (sealed === undefined) continue
+  for (const { shareIndex, shareCommitment, sealed } of g.shares) {
     let share: Uint8Array
     try {
-      share = await openRecoveryShare({ logId: params.logId, keyringHex: g.keyringHex, shareIndex: guardian.shareIndex, sealed, recipient: params.recipient })
+      share = await openRecoveryShare({ logId: params.logId, keyringHex: g.keyringHex, shareIndex, sealed, recipient: params.recipient })
     } catch {
       continue
     }
-    if (recoveryShareCommitment(params.logId, g.keyringHex, guardian.shareIndex, share) !== guardian.shareCommitment) continue
-    good.push({ index: guardian.shareIndex, bytes: share })
+    if (recoveryShareCommitment(params.logId, g.keyringHex, shareIndex, share) !== shareCommitment) continue
+    good.push({ index: shareIndex, bytes: share })
     if (good.length === g.threshold) break
   }
   if (good.length < g.threshold) {
@@ -160,7 +158,7 @@ export async function rebuildRecoveryKeyring(params: {
   const secret = combineShares(good)
   try {
     const keyring = deriveRecoveryKeyring(secret, params.logId)
-    if (keyring.publicKeyHex !== g.keyringHex) throw Object.assign(new Error('RECOVERY_KEYRING_MISMATCH'), { code: 'RECOVERY_KEYRING_MISMATCH' })
+    if (keyring.id !== g.keyringHex) throw Object.assign(new Error('RECOVERY_KEYRING_MISMATCH'), { code: 'RECOVERY_KEYRING_MISMATCH' })
     return keyring
   } finally {
     secret.fill(0)

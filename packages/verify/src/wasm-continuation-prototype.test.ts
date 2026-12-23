@@ -1,5 +1,5 @@
 import binaryen from 'binaryen'
-import fc from 'fast-check'
+import * as fc from 'fast-check'
 import { describe, expect, it } from 'vitest'
 import { assertCanonicalCbor, DEFAULT_DECODE_LIMITS, encodeCanonicalCbor, equalBytes, perfCounters, resetPerfCounters, type CborValue } from '@chronolog/canonical'
 import { compileWasmContinuation } from '../../materializer/src/wasm-continuation-compiler.js'
@@ -273,19 +273,18 @@ describe('Layer 3 — portable continuation prototype', () => {
       .rejects.toThrow('WASM_CONTINUATION_CHECKPOINT_BINDING')
   }, 120_000)
 
-  it.each(['lifetime', 'per-transition'] as const)('cannot evade the existing weighted call-depth limit with %s fuel', async (fuelPolicy) => {
-    // Large declared frames make the weighted depth boundary reachable in a small number of
-    // calls. A reset on every restore would otherwise hide the cumulative live recursion.
+  it.each(['lifetime', 'per-transition'] as const)('cannot evade the limit on the memory for frames by stopping, with %s fuel', async (fuelPolicy) => {
+    // A resume that forgot the frames off the engine's stack would never reach it
     const bytes = wasm(`(module (memory (export "memory") 1 1)
       (func $recurse (export "run") (local ${Array.from({ length: 512 }, () => 'i64').join(' ')}) (call $recurse)))`)
-    const program = await compileWasmContinuation(bytes, { maxMemoryBytes: PAGE, stackMemoryBytes: 4 * PAGE })
+    const program = await compileWasmContinuation(bytes, { maxMemoryBytes: PAGE, stackMemoryBytes: PAGE })
     let checkpoint: Uint8Array | undefined
     let suspensions = 0
     let failure: unknown
-    for (let quantum = 0; quantum < 64; quantum++) {
+    for (let quantum = 0; quantum < 512; quantum++) {
       let outcome: Awaited<ReturnType<typeof runWasmContinuationQuantum>>
       try {
-        outcome = await runWasmContinuationQuantum(program, { entry: 'run', fuelPolicy, maxFuel: 100_000, quantumFuel: 20 }, checkpoint)
+        outcome = await runWasmContinuationQuantum(program, { entry: 'run', fuelPolicy, maxFuel: 1_000_000_000, quantumFuel: 1_000_000 }, checkpoint)
       } catch (error) { failure = error; break }
       if (outcome.status !== 'suspended') throw new Error('infinite recursion returned')
       checkpoint = outcome.checkpoint
@@ -331,12 +330,13 @@ describe('Layer 3 — portable continuation prototype', () => {
     const memory = row[9] as Uint8Array, stack = row[10] as Uint8Array, globals = row[11] as Uint8Array
     const mutations: readonly [number, Uint8Array, string][] = [
       [9, memory.slice(1), 'CHECKPOINT_MEMORY'],
-      [10, stack.slice(0, stack.length - 1), 'CHECKPOINT_MEMORY'],
+      [10, stack.slice(0, stack.length - 1), 'CHECKPOINT_STACK'],
       [11, globals.slice(0, globals.length - 1), 'CHECKPOINT_GLOBALS'],
     ]
-    const wrongPointer = stack.slice()
-    new DataView(wrongPointer.buffer).setUint32(0, wrongPointer.length + 4, true)
-    for (const [field, bytes, code] of [...mutations, [10, wrongPointer, 'CHECKPOINT_STACK'] as const]) {
+    // The length of its last frames
+    const wrongLength = stack.slice()
+    new DataView(wrongLength.buffer).setUint32(wrongLength.length - 8, wrongLength.length + 4, true)
+    for (const [field, bytes, code] of [...mutations, [10, wrongLength, 'CHECKPOINT_STACK'] as const]) {
       const changed = [...row]
       changed[field] = bytes
       await expect(runWasmContinuationQuantum(program, options, encodeCanonicalCbor(changed)))

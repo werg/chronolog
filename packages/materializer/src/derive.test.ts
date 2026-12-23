@@ -10,7 +10,7 @@ import { MACHINE_BUILTIN_ID } from './machine-bridge.js'
 import { MACHINE_DESCRIPTOR_FORMAT, MACHINE_PROFILE, putMachineDescriptor } from './machine-derivation.js'
 import { pinnedFixture } from './pinned-continuation-fixture.js'
 import { QuickJsSandbox, type ReducerInvocationInput, type ReducerInvocationResult } from './quickjs-sandbox.js'
-import { putWasiProcessDescriptor, WASI_PROCESS_DESCRIPTOR_FORMAT, WASI_PROCESS_PROFILE } from './wasi-process-derivation.js'
+import { putWasiProcV3Descriptor, WASI_PROC_V3_DESCRIPTOR_FORMAT, WASI_PROC_V3_PROFILE } from './wasi-proc-v3.js'
 import { buildInvocationWasiProcWasm } from './wasi-process-test-fixture.js'
 
 const EMULATOR = new Uint8Array(readFileSync(new URL('../assets/machine/riscv-reactor.wasm', import.meta.url)))
@@ -84,8 +84,6 @@ function call(env: Env, derive: DerivationTable, payload: JsonValue): ReducerInv
     payload,
     tx: { logId: 'a'.repeat(64), opId: 'b'.repeat(64), author: 'c'.repeat(64), authorTimestampMs: 1, operationId: 'b'.repeat(64) },
     topics: {},
-    executionState: null,
-    publicOnly: true,
     cas: env.cas,
     casPartition: 'public',
     readOnly: false,
@@ -190,7 +188,7 @@ describe('chronolog:derive', () => {
     expect(quorum.counts).toEqual({ runs: 0, checks: 1 })
 
     // A claim tagged with no profile counts for nothing
-    const untagged = table(env, sandbox, trust(1), [{ ...honest, runtime: null }])
+    const untagged = table(env, sandbox, trust(1), [{ ...honest, runtime: '' }])
     await sandbox.invoke(call(env, untagged.t, { req }))
     expect(untagged.counts).toEqual({ runs: 1, checks: 0 })
 
@@ -423,15 +421,14 @@ describe('chronolog:derive reading the log', () => {
   it('keeps pinned continuation and WASI runs independent of the log view and attributes each use to its fact', async () => {
     const e = await pinnedFixture()
     const program = `cas:sha256-${await e.cas.put(buildInvocationWasiProcWasm(), [], 'public')}`
-    const wasi = await putWasiProcessDescriptor(e.cas, { format: WASI_PROCESS_DESCRIPTOR_FORMAT,
-      profile: WASI_PROCESS_PROFILE, program, maxMemoryBytes: 1 << 20, maxFuel: 1_000_000 })
+    const wasi = await putWasiProcV3Descriptor(e.cas, { format: WASI_PROC_V3_DESCRIPTOR_FORMAT,
+      profile: WASI_PROC_V3_PROFILE, program, maxMemoryBytes: 1 << 20, maxFuel: 1_000_000 })
     const env = { cas: e.cas, fn: e.fn, reducer: `cas:sha256-${await e.cas.put(utf8(REDUCER), [], 'public')}` }
     const facts: string[] = []
     const t = e.table({ allowed: new Set([e.fn, wasi]), onUse: (_answer, id) => { if (id !== undefined) facts.push(id) } })
     const sandbox = new QuickJsSandbox()
     try {
-      for (const req of [{ ...e.request }, { fn: wasi, context: null, inputs: { inputs: {}, params: {
-        args: ['tick'], env: {}, intentId: 'wasi', authorTimestampMs: 1, pageRoots: [] } } }]) {
+      for (const req of [{ ...e.request }, { fn: wasi, context: null, inputs: { args: ['tick'], intentId: 'wasi', timeMs: 1 } }]) {
         const run = async (price: number, factId: string) => {
           const input = call(env, t, { req })
           return value(await sandbox.invoke({ ...input, topics: { prices: { tea: price } }, tx: { ...input.tx!, factId } }))
@@ -440,7 +437,7 @@ describe('chronolog:derive reading the log', () => {
         expect(first.out).toMatchObject(req.fn === wasi ? { exitCode: 0 } : { sequence: 1 })
         const answer = t.known(req)!
         expect(answer.view).toBeUndefined()
-        expect(answer.reads).toEqual({ context: null })
+        expect(answer.reads).toEqual(req.fn === wasi ? { entries: {}, dirs: {}, log: [], pure: true } : { context: null })
         expect(await run(4, BOB)).toEqual(first)
         expect(t.known(req)).toBe(answer)
       }
@@ -549,11 +546,11 @@ describe('chronolog:derive reading the log', () => {
     // Another view where tea still costs 3 (cake does not matter): checked, not run again
     expect(value(await sandbox.invoke(at({ prices: { tea: 3, cake: 9 } }, t, req)))).toEqual({ out: { price: 3 } })
     expect([counts.runs, counts.checks]).toEqual([1, 1])
-    // The same view again: no check either
-    const view = { prices: { tea: 3 } }
-    await sandbox.invoke(at(view, t, req))
+    // The same call's view again (it runs again once an answer is there): no check either
+    const same = at({ prices: { tea: 3 } }, t, req)
+    await sandbox.invoke(same)
     const checks = counts.checks
-    await sandbox.invoke(at(view, t, req))
+    await sandbox.invoke({ ...same })
     expect(counts.checks).toBe(checks)
     // Tea costs 4 now: the old answer is not this view's; it runs again
     expect(value(await sandbox.invoke(at({ prices: { tea: 4 } }, t, req)))).toEqual({ out: { price: 4 } })

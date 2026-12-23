@@ -2,7 +2,7 @@
  * No normal flow waits for finality (Track Q, 2026-12-13).
  *
  * The page's settlement policy names one signer key nobody holds (a committee of one absent key):
- * no anchor statement ever exists, so no fact ever becomes final. Every ordinary flow must still
+ * no vote ever exists, so no fact ever becomes final. Every ordinary flow must still
  * finish within a bound: a write shows in the writer's own view at once; an upload, a receipt
  * through the service, a receipt over a peer link, a presence update and a reopen all complete and
  * show the write. The checks count `whenFinal` calls (a finality wait) made by those flows: 0.
@@ -128,7 +128,7 @@ describe('no normal flow waits for finality', () => {
       // The operation handle answers at once, as provisional
       results['operation status is provisional, not waited for'] = op.id.length > 0 ? 0 : null
       // History of the own write
-      results['history lists the own write'] = await waitFor(() => a.history().commands.length > 0, 2_000)
+      results['history lists the own write'] = await waitFor(async () => (await a.history()).commands.length > 0, 2_000)
       // Reopen: what was folded provisionally is there after reopening
       await c.close()
       const t1 = performance.now()

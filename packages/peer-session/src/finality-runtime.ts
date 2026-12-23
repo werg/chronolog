@@ -34,7 +34,7 @@
  * `FINALITY_VERIFIER_VIOLATION`. A program out of fuel, trapping or answering malformed bytes
  * decides nothing for that item.
  */
-import { bytesToHex, perfCount, sha256Sync } from '@chronolog/canonical'
+import { bytesToHex, perfCount, sha256Sync, type PrincipalId } from '@chronolog/canonical'
 import { getDefaultJetRegistry, JetRegistry, ZERO_USAGE, type ChronologJet, type ExecutionProfileId, type JetOutcome } from '@chronolog/kernel'
 import { cachedPinnedWasm, callPinnedWasm, compilePinnedWasmAsync, type PinnedWasm } from '@chronolog/materializer/pinned-wasm'
 import { decodeVerifierOutput, encodeVerifierCall, encodeVerifierOutput, type VerifierDecision, type VerifierHeldFact } from './finality-call.js'
@@ -142,7 +142,7 @@ export interface DomainDecisionRecord {
   readonly segments: readonly FinalitySegmentRecord[]
   readonly decisions: ReadonlyMap<string, 'accepted' | 'refused'>
   readonly finalThroughMs: number | null
-  readonly waitingOn: readonly string[]
+  readonly waitingOn: readonly PrincipalId[]
 }
 
 /** One binding segment as the caller states it, with the verifier context for it. */
@@ -155,7 +155,7 @@ export interface BindingSegmentInput<C = unknown> {
   /** The context for the segment judging `[from, until]`. */
   readonly context: (range: { readonly from: number; readonly until: number }) => C
   /** Decode the decision extra into signers waited on (the program's own format). */
-  readonly waitingOn?: (extra: Uint8Array) => readonly string[]
+  readonly waitingOn?: (extra: Uint8Array) => readonly PrincipalId[]
 }
 
 export interface EvaluateInput {
@@ -174,6 +174,12 @@ export interface EvaluateInput {
    * so the verifier counts them decided elsewhere (their listings hold nothing).
    */
   readonly excluded?: ReadonlySet<string>
+  /**
+   * The domain decides the facts its own bindings come from (the authority domain): a segment runs
+   * only once the one before it is final up to it, and one that would start behind a cut already
+   * reached never starts: its fact came late and is left to the binding in force to refuse.
+   */
+  readonly ownBindings?: boolean
 }
 
 interface StateCell<S> {
@@ -193,13 +199,15 @@ interface Instance {
   readonly accepted: Set<string>
   readonly refused: Set<string>
   quietAboveMs: number
-  waitingOn: readonly string[]
+  waitingOn: readonly PrincipalId[]
   pending: unknown[]
   context: Uint8Array | null
   calls: number
   trial: { state: StateCell<unknown>; decision: VerifierDecision; context: Uint8Array } | null
   /** The excluded ids of the last run, sorted and joined. */
   excludedKey: string
+  /** `until` at the last run. */
+  ranUntil: number
 }
 
 interface DomainEntry {
@@ -355,7 +363,15 @@ export class FinalityRuntime {
     const ceilingMoved = input.ceiling !== e.ceiling
     const excluded = input.excluded ?? EMPTY_SET
     const excludedKey = [...excluded].sort().join(',')
-    for (const inst of e.instances) {
+    for (const [i, inst] of e.instances.entries()) {
+      if (input.ownBindings === true && i > 0) {
+        const before = e.instances[i - 1]!
+        const cut = commit ? before.cut : before.trial?.decision.finalThroughMs ?? before.cut
+        if (cut === null || cut < inst.from - 1) {
+          for (const later of e.instances.slice(i)) later.trial = null
+          break
+        }
+      }
       if (inst.program === null) continue
       const range = { from: inst.from, until: inst.until }
       const ceiling = Math.min(input.ceiling, inst.until)
@@ -363,10 +379,11 @@ export class FinalityRuntime {
       const context = inst.program.encodeContext(contextObj)
       // A trial left behind (its evidence absorbed) is decided again when committing
       const changed = ceilingMoved || fresh || inst.context === null || !equalBytes(context, inst.context) ||
-        excludedKey !== inst.excludedKey || (commit && inst.trial !== null)
+        excludedKey !== inst.excludedKey || inst.until !== inst.ranUntil || (commit && inst.trial !== null)
       if (inst.pending.length === 0 && !changed) continue
       const held = input.held.filter(f => f.t >= inst.from && f.t <= inst.until)
       inst.excludedKey = excludedKey
+      inst.ranUntil = inst.until
       this.#run(domain, inst, { context, contextObj, ceiling, held, commit, excluded })
     }
     if (commit) {
@@ -395,11 +412,24 @@ export class FinalityRuntime {
     return e.record
   }
 
+  /** `bindings` without those that would start at or before a cut the one in force already reached. */
+  #startable(e: DomainEntry, bindings: readonly BindingSegmentInput[]): readonly BindingSegmentInput[] {
+    const out: BindingSegmentInput[] = []
+    for (const b of bindings) {
+      const last = out.at(-1)
+      const from = out.length === 1 ? Number.NEGATIVE_INFINITY : last?.from
+      const cut = last === undefined ? null : e.instances.find(inst => inst.from === from && inst.bindingRef === last.bindingRef)?.cut ?? null
+      if (cut === null || cut < b.from) out.push(b)
+    }
+    return out
+  }
+
   #syncInstances(e: DomainEntry, input: EvaluateInput): void {
     const next: Instance[] = []
-    input.bindings.forEach((b, i) => {
+    const bindings = input.ownBindings === true ? this.#startable(e, input.bindings) : input.bindings
+    bindings.forEach((b, i) => {
       const from = i === 0 ? Number.NEGATIVE_INFINITY : b.from
-      const until = i + 1 < input.bindings.length ? input.bindings[i + 1]!.from - 1 : Number.POSITIVE_INFINITY
+      const until = i + 1 < bindings.length ? bindings[i + 1]!.from - 1 : Number.POSITIVE_INFINITY
       const kept = e.instances.find(inst => inst.from === from && inst.bindingRef === b.bindingRef)
       if (kept !== undefined) { kept.until = until; kept.input = b; next.push(kept); return }
       const program = b.program
@@ -407,7 +437,7 @@ export class FinalityRuntime {
         from, until, bindingRef: b.bindingRef, program, input: b,
         state: { obj: program === null ? null : program.newState(), bytes: null },
         cut: null, accepted: new Set(), refused: new Set(), quietAboveMs: Number.NEGATIVE_INFINITY, waitingOn: [],
-        pending: program === null ? [] : [...input.seed()], context: null, calls: 0, trial: null, excludedKey: '',
+        pending: program === null ? [] : [...input.seed()], context: null, calls: 0, trial: null, excludedKey: '', ranUntil: until,
       }
       // The compile starts as soon as a domain binds the program; a jet answers meanwhile
       if (program !== null) void prepareProgram(program, this.#options.programBytes?.get(program.ref)).catch(() => undefined)
@@ -607,7 +637,7 @@ export class FinalityRuntime {
     const segments: FinalitySegmentRecord[] = []
     const decisions = new Map<string, 'accepted' | 'refused'>()
     let cut: number | null = null
-    let waitingOn: readonly string[] = []
+    let waitingOn: readonly PrincipalId[] = []
     let open = true
     e.instances.forEach((inst, i) => {
       const v = view(inst)

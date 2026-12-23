@@ -11,6 +11,8 @@
 //! chronolog-wasi-prover execute <request.json> [--jet <dir>]              zkVM execution, no proof   [zkvm]
 //! chronolog-wasi-prover prove <request.json> <out-dir> [--jet <dir>] [--po2 N]                      [zkvm]
 //!     writes receipt.bin, journal.json, output.json, reads.json, proof.json and stats.json
+//! chronolog-wasi-prover witness <request.json> <out-dir> [--jet <dir>]    guest.bin and guest.input for a prover elsewhere [zkvm]
+//! chronolog-wasi-prover prove <request.json> <out-dir> [--jet <dir>] --receipt <file>  writes the same from that prover's receipt [zkvm]
 //! chronolog-wasi-prover verify <receipt> <journal> [--jet <dir>]          check a receipt natively   [zkvm]
 //! ```
 //!
@@ -276,17 +278,17 @@ mod tests {
             };
             let (inv, module) = super::request_value(&input, &dir).unwrap();
             let result = chronolog_wasi_proof_core::reference::run(inv, &module);
-            match (case["journal"].as_str(), case["unprovable"].as_str(), result) {
+            match (case["journal"].as_str(), case["unprovable"].as_str().or(case["refused"].as_str()), result) {
                 (Some(journal), None, Ok(f)) if f.journal == journal.as_bytes() => {}
                 (Some(journal), None, Ok(f)) => failures.push(format!("{name}:\n  runtime   {journal}\n  reference {}", String::from_utf8_lossy(&f.journal))),
                 (Some(_), None, Err(e)) => failures.push(format!("{name}: reference failed: {e}")),
-                (None, Some(reason), Err(e)) => {
+                (_, Some(reason), Err(e)) => {
                     let import = reason.rsplit(':').next().unwrap();
                     if !e.contains(import) {
                         failures.push(format!("{name}: expected a refusal naming {import}, got {e}"));
                     }
                 }
-                (None, Some(_), Ok(_)) => failures.push(format!("{name}: reference proved an unprovable run")),
+                (_, Some(_), Ok(_)) => failures.push(format!("{name}: reference proved an unprovable run")),
                 _ => failures.push(format!("{name}: fixture needs journal or unprovable")),
             }
         }

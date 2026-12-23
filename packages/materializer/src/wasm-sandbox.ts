@@ -8,7 +8,6 @@ export {
   instrumentWasmModule, WasmModuleRejectedError,
   WASM_MAX_CALL_DEPTH, WASM_LOCALS_PER_DEPTH_UNIT,
   WASM_FUEL_GLOBAL_EXPORT, WASM_DEPTH_GLOBAL_EXPORT, WASM_GROW_REFUSED_GLOBAL_EXPORT,
-  PAGES_IMPORT_MODULE, ALLOWED_PAGES_IMPORTS,
 } from './wasm-instrumentation.js'
 export type { WasmInstrumentationOptions, InstrumentWasmOptions, InstrumentedWasm } from './wasm-instrumentation.js'
 export { lowerWasmExceptions } from './wasm-exception-lowering.js'
@@ -23,7 +22,6 @@ import {
   type JetOutcome,
   type HostCapabilityProfile,
   type JetRegistry,
-  type MeteringPolicy,
   type UsageVector,
 } from '@chronolog/kernel'
 import {
@@ -123,23 +121,17 @@ export interface WasmCallHostContext extends WasmPolicy {
 
 export interface WasmReducerInvocationInput {
   readonly wasmHash: string
-  readonly method: 'reduce' | 'query' | 'describe' | 'onConflict'
+  readonly method: 'reduce' | 'query' | 'describe'
   /** Lowercase-hex log id (envelope `logId`). */
   readonly logId: string
   readonly state: JsonValue
   readonly payload: JsonValue
   readonly tx?: {
     readonly logId?: string
-    readonly importedFrom?: JsonValue
     readonly opId: string
     readonly author: string
     readonly authorTimestampMs: number
     readonly operationId: string
-  }
-  readonly conflict?: {
-    readonly code: string
-    readonly detail?: string
-    readonly checkIndex?: number
   }
   readonly topics: Readonly<Record<string, JsonValue>>
   readonly config?: JsonValue
@@ -149,17 +141,6 @@ export interface WasmReducerInvocationInput {
 export type WasmReducerInvocationResult =
   | { readonly ok: true; readonly value: JsonValue; readonly usage?: UsageVector }
   | { readonly ok: false; readonly code: string; readonly detail?: string; readonly usage?: UsageVector }
-
-/**
- * Enforce Chronolog's metering contract: Sovereign / Paranoid logs MUST run under `'bytecode'`
- * metering; `'cooperative'` or `'none'` are permitted ONLY for explicitly cooperative / trusted logs.
- */
-export function validateMeteringPolicy(metering: MeteringPolicy, sovereign: boolean): MeteringPolicy {
-  if (sovereign && metering !== 'bytecode') {
-    throw new Error(`METERING_POLICY_FORBIDDEN_SOVEREIGN:${metering}`)
-  }
-  return metering
-}
 
 /** Projection used to compare jet and canonical results: bytes become `{ $bytes: hex }`. */
 function jetComparable(value: unknown): JsonValue {
@@ -541,7 +522,6 @@ export class WasmSandbox {
       state: input.state,
       payload: input.payload,
       tx: input.tx === undefined ? null : { ...input.tx, payload: input.payload },
-      conflict: input.conflict ?? null,
       topics: input.topics,
       config: input.config ?? null,
       logId: input.logId,

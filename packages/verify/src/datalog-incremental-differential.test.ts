@@ -5,7 +5,7 @@
  * from-scratch apply) the exact fuel and `FuelExhaustedError` boundary.
  */
 import { describe, expect, it } from 'vitest'
-import fc from 'fast-check'
+import * as fc from 'fast-check'
 import {
   evaluateProgram,
   delegationWorkloadFacts,
@@ -145,11 +145,11 @@ function tryAnalyze(src: string): AnalyzedProgram | null {
 }
 
 describe('IncrementalDatalogViews ≡ reference.ts (differential, random programs and deltas)', () => {
-  it('matches full reference evaluation after every random insert/retract step', () => {
+  it('matches full reference evaluation after every random insert/retract step', async () => {
     let dredStrata = 0
     let recomputedStrata = 0
-    fc.assert(
-      fc.property(arbProgram, fc.array(arbStep, { minLength: 1, maxLength: 6 }), (src, steps) => {
+    await fc.assert(
+      fc.asyncProperty(arbProgram, fc.array(arbStep, { minLength: 1, maxLength: 6 }), async (src, steps) => {
         const analyzed = tryAnalyze(src)
         if (analyzed === null) return fc.pre(false)
         const engine = new IncrementalDatalogViews(analyzed, {})
@@ -170,9 +170,9 @@ describe('IncrementalDatalogViews ≡ reference.ts (differential, random program
     expect(recomputedStrata).toBeGreaterThan(100)
   })
 
-  it('charges exactly the reference UsageVector on a from-scratch apply and exhausts at the same boundary', () => {
-    fc.assert(
-      fc.property(arbProgram, arbStep, (src, step) => {
+  it('charges exactly the reference UsageVector on a from-scratch apply and exhausts at the same boundary', async () => {
+    await fc.assert(
+      fc.asyncProperty(arbProgram, arbStep, async (src, step) => {
         const analyzed = tryAnalyze(src)
         if (analyzed === null) return fc.pre(false)
         const facts = step.inserts
@@ -192,9 +192,9 @@ describe('IncrementalDatalogViews ≡ reference.ts (differential, random program
     )
   })
 
-  it('rolls back every change when an apply fails part-way (fuel exhaustion), leaving the engine usable', () => {
-    fc.assert(
-      fc.property(arbProgram, arbStep, arbStep, fc.integer({ min: 0, max: 400 }), (src, s1, s2, budget) => {
+  it('rolls back every change when an apply fails part-way (fuel exhaustion), leaving the engine usable', async () => {
+    await fc.assert(
+      fc.asyncProperty(arbProgram, arbStep, arbStep, fc.integer({ min: 0, max: 400 }), async (src, s1, s2, budget) => {
         const analyzed = tryAnalyze(src)
         if (analyzed === null) return fc.pre(false)
         const engine = new IncrementalDatalogViews(analyzed, {})
@@ -226,7 +226,7 @@ describe('IncrementalDatalogViews ≡ reference.ts (differential, random program
     )
   })
 
-  it('maintains tumbling-window GC across clock moves like a full evaluation', () => {
+  it('maintains tumbling-window GC across clock moves like a full evaluation', async () => {
     const analyzed = analyzeProgram(parseProgram(`
       relation hit(P, T) base window(T, 10);
       relation allow(P) base;
@@ -238,10 +238,10 @@ describe('IncrementalDatalogViews ≡ reference.ts (differential, random program
       ok(P) :- allow(P), not busy(P).
     `))
     const arbHit = fc.tuple(fc.constantFrom('p', 'q'), fc.integer({ min: 0, max: 60 })).map(([p, t]) => [vString(p), vInt(t)] as DatalogTuple)
-    fc.assert(
-      fc.property(
+    await fc.assert(
+      fc.asyncProperty(
         fc.array(fc.tuple(fc.array(arbHit, { maxLength: 4 }), fc.integer({ min: 0, max: 80 })), { minLength: 1, maxLength: 6 }),
-        steps => {
+        async steps => {
           const engine = new IncrementalDatalogViews(analyzed, {})
           const hits = new Map<string, DatalogTuple>()
           const allow = [[vString('p')], [vString('q')]] as DatalogTuple[]
@@ -274,7 +274,7 @@ describe('IncrementalDatalogViews ≡ reference.ts (differential, random program
     expect(engine.syncBaseFactsSync(facts, only('sig2')).query('trusted').map(t => t[1])).toEqual([vString('sig2')])
   })
 
-  it('joins by hash-index probes: a random delegation tree costs O(|E| + |can|) steps in the reference', () => {
+  it('joins by hash-index probes: a random delegation tree costs O(|E| + |can|) steps in the reference', async () => {
     const analyzed = delegationWorkloadProgram()
     // Node i > 0 is delegated by a random earlier node; node 0 holds a root grant
     const arbTree = fc.integer({ min: 2, max: 160 }).chain(n =>
@@ -283,8 +283,8 @@ describe('IncrementalDatalogViews ≡ reference.ts (differential, random program
         fc.constantFrom('admin', 'write', 'read'),
       ),
     )
-    fc.assert(
-      fc.property(arbTree, ([parents, rootCap]) => {
+    await fc.assert(
+      fc.asyncProperty(arbTree, async ([parents, rootCap]) => {
         const grants: WorkloadGrant[] = [{ hash: 'g_root', issuer: 'root', subject: 'n0', cap: rootCap, resource: 'doc', from: 1n, until: 1000n }]
         parents.forEach((p, i) => {
           grants.push({ hash: `g_${i + 1}`, issuer: `n${p}`, subject: `n${i + 1}`, cap: 'delegate', resource: 'doc', from: 1n, until: 1000n })

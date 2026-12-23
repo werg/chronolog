@@ -14,10 +14,10 @@
  *    the service binds the same program and reaches the same state as the device that wrote it.
  */
 import { describe, expect, it } from 'vitest'
-import fc from 'fast-check'
+import * as fc from 'fast-check'
 import { utf8 } from '@chronolog/canonical'
 import { MemoryBytesStore } from '@chronolog/records'
-import { LogApplicationSession, LogService, QUICKJS_INTERPRETER_REF, admitPrincipal, createLog, createLogIdentity, bindingProgramHash } from '@chronolog/peer-session'
+import { LogApplicationSession, LogService, QUICKJS_INTERPRETER_REF, admitPrincipal, createLog, createLogIdentity, bindingProgramHash, stateRootOf } from '@chronolog/peer-session'
 import { bindLogEffects, createTransactionalEffectSink, effectPayloadDigest, type EffectSink } from '@chronolog/peer-session/effects'
 
 const PAYMENTS = `export default {
@@ -78,7 +78,7 @@ describe('page-log effects and binding configs (Layer 3)', () => {
         if (s.kind === 'pay') {
           if (s.resign && paid.has(s.request)) {
             // Signed again: a new write of the same request
-            await app.session.authorCommand({ domain: 'app', topic: 'payments', command: 'pay', input: { amount: s.request + 1 }, commandId: `pay-${s.request}`, authorTimeMs: app.session.nowMs() + ++at })
+            await app.session.authorCommand({ domain: 'app', topic: 'payments', command: 'pay', input: { amount: s.request + 1 }, request: { id: `pay-${s.request}` }, authorTimeMs: app.session.nowMs() + ++at })
           } else {
             await app.write('payments', 'pay', { amount: s.request + 1 }, { operationId: `pay-${s.request}` })
           }
@@ -139,7 +139,7 @@ describe('page-log effects and binding configs (Layer 3)', () => {
     const base = { module: `cas:sha256-${'a'.repeat(64)}`, exportName: 'default', imports: {}, builtins: {}, interpreterRef: QUICKJS_INTERPRETER_REF }
     const reorder = (v: unknown): unknown => Array.isArray(v) ? v.map(reorder)
       : v !== null && typeof v === 'object' ? Object.fromEntries(Object.entries(v).reverse().map(([k, x]) => [k, reorder(x)])) : v
-    fc.assert(fc.property(json, json, (a, b) => {
+    await fc.assert(fc.asyncProperty(json, json, async (a, b) => {
       const ha = bindingProgramHash({ ...base, config: a }), hb = bindingProgramHash({ ...base, config: b })
       expect(bindingProgramHash({ ...base, config: reorder(a) })).toBe(ha)
       expect(ha === hb).toBe(sortedJson(a) === sortedJson(b))
@@ -153,7 +153,7 @@ describe('page-log effects and binding configs (Layer 3)', () => {
       const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
       const owner = createLogIdentity(), reader = createLogIdentity()
       const genesis = await createLog(host, { creator: owner, domains: [{ domain: 'app', isDefaultDomain: true, topics: ['t'] }] })
-      await admitPrincipal(host, genesis.logId, { admitter: owner, principalHex: reader.publicKeyHex, role: 'reader' })
+      await admitPrincipal(host, genesis.logId, { admitter: owner, principalHex: reader.id, role: 'reader' })
       const app = await LogApplicationSession.open({ genesis, identity: owner, host, store: new MemoryBytesStore(), syncIntervalMs: 0 })
       await app.sync()
       const module = `cas:sha256-${await app.cas.put(utf8(PROGRAM), [], 'public')}`
@@ -167,7 +167,7 @@ describe('page-log effects and binding configs (Layer 3)', () => {
       await replica.sync()
       expect(replica.session.programOf('app', 't')!.hash).toBe(app.session.programOf('app', 't')!.hash)
       expect(replica.topic('t')).toEqual(app.topic('t'))
-      expect(replica.session.getEngine('app').computeStateRoot()).toBe(app.session.getEngine('app').computeStateRoot())
+      expect(stateRootOf(replica.session.getEngine('app'))).toBe(stateRootOf(app.session.getEngine('app')))
       await replica.close()
       await app.close()
     }), { numRuns: 5 })

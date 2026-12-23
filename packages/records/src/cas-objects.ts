@@ -1280,12 +1280,6 @@ export async function putPackageDag(
   return { hash, ref: casRef(hash), manifest }
 }
 
-/** Compute the exact deterministic hash of a package manifest without storing it. */
-export function computePackageHash(pkg: ChronologPackageNode): string {
-  const encoded = encodePackageNode(pkg)
-  return computeCasHash(encoded.bytes, encoded.links)
-}
-
 // ---------------------------------------------------------------------------
 // chronolog-tree/v1 — Canonical sorted source/directory tree in CAS
 // ---------------------------------------------------------------------------

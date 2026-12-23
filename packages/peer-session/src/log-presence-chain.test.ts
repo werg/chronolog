@@ -1,15 +1,16 @@
+import type { KeyHex } from '@chronolog/canonical'
 import { MemoryBytesStore } from '@chronolog/records'
 import { describe, expect, it } from 'vitest'
 import { LogService, createLog, createLogIdentity } from './log-session.js'
 import {
-  LOG_SIGNAL_MAX_TTL_MS, createPresenceChain, decodePresenceTick, encodeLinkSignalFrame, encodePresenceTick, isPresenceTick, signLogSignalFrame, signalKeyId,
+  LOG_SIGNAL_MAX_TTL_MS, createPresenceChain, decodePresenceTick, encodeLinkSignalFrame, encodePresenceTick, isPresenceTick, signLogSignalFrame,
   type PresenceChain,
 } from './log-signal-frame.js'
 import { LOG_PRESENCE_TOPIC, LogSignals, type LogSignalsHost } from './log-signals.js'
 import { encodeLogWire } from './log-wire.js'
 
 /**
- * Presence hash chains (docs/PQC_AT_SCALE.md, item 4): a signed presence frame anchors a chain,
+ * Presence hash chains (docs/PQC_AT_SCALE.md): a signed presence frame anchors a chain,
  * and each unchanged refresh through the relay reveals its next step instead of signing again.
  */
 
@@ -22,15 +23,15 @@ const until = async (check: () => boolean, ms: number) => {
 /** Two sessions whose only path is a relay that runs `filter` over each frame; `skew` sets each one's clock off. */
 function pair(filter: (bytes: Uint8Array, to: 'a' | 'b') => Uint8Array[] = bytes => [bytes], skew: Record<'a' | 'b', number> = { a: 0, b: 0 }, presenceTtlMs = 1_500) {
   const ids = { a: createLogIdentity(), b: createLogIdentity() }
-  const keys = new Map(Object.values(ids).map(id => [signalKeyId(id.publicKeyHex), id.publicKeyHex]))
+  const keys = new Map<string, KeyHex>(Object.values(ids).map(id => [id.id, id.publicKeyHex]))
   const lifetime = new AbortController()
   const engines = {} as Record<'a' | 'b', LogSignals>
   const relayed: Record<'a' | 'b', Uint8Array[]> = { a: [], b: [] }
   for (const name of ['a', 'b'] as const) {
     const other = name === 'a' ? 'b' : 'a'
     const host: LogSignalsHost = {
-      logId: LOG_ID, publicKeyHex: ids[name].publicKeyHex, signingSeed: ids[name].signingSeed, lifetime: lifetime.signal, now: () => Date.now() + skew[name],
-      mayUseSignals: () => true, isReader: () => true, resolveKey: keyId => keys.get(keyId) ?? null,
+      logId: LOG_ID, id: ids[name].id, publicKeyHex: ids[name].publicKeyHex, signingSeed: ids[name].signingSeed, lifetime: lifetime.signal, now: () => Date.now() + skew[name],
+      mayUseSignals: () => true, isReader: () => true, missesKey: () => undefined, heardKey: () => undefined, isListed: () => true, resolveKey: keyId => keys.get(keyId) ?? null,
       seal: async (_topic, text) => ({ kind: 'clear', text }), open: async (_topic, body) => (body.kind === 'clear' ? body.text : null),
       relay: async (_topic, bytes) => {
         relayed[name].push(bytes)
@@ -40,7 +41,7 @@ function pair(filter: (bytes: Uint8Array, to: 'a' | 'b') => Uint8Array[] = bytes
     }
     engines[name] = new LogSignals(host, { presenceTtlMs })
   }
-  return { ids, engines, relayed, stop: () => lifetime.abort() }
+  return { keys, ids, engines, relayed, stop: () => lifetime.abort() }
 }
 
 describe('presence hash chains', () => {
@@ -48,7 +49,7 @@ describe('presence hash chains', () => {
     const p = pair()
     p.engines.a.presence.start()
     p.engines.b.presence.start()
-    await until(() => p.engines.b.presence.get(p.ids.a.publicKeyHex)?.online === true && p.engines.a.presence.get(p.ids.b.publicKeyHex)?.online === true, 5_000)
+    await until(() => p.engines.b.presence.get(p.ids.a.id)?.online === true && p.engines.a.presence.get(p.ids.b.id)?.online === true, 5_000)
     // Each answered the other's announcement with a new anchor: settled from here
     await new Promise(resolve => setTimeout(resolve, 300))
     const signed = p.engines.a.diagnostics().signed
@@ -57,13 +58,13 @@ describe('presence hash chains', () => {
     const a = p.engines.a.diagnostics()
     expect(a.signed - signed).toBe(0)
     expect(a.ticks).toBeGreaterThanOrEqual(8)
-    expect(p.engines.b.presence.get(p.ids.a.publicKeyHex)?.online).toBe(true)
+    expect(p.engines.b.presence.get(p.ids.a.id)?.online).toBe(true)
     expect(p.engines.b.diagnostics().dropped.forged).toBe(0)
     // A change is signed again, and the chain starts over
     await p.engines.a.presence.set({ name: 'ada' })
     expect(p.engines.a.diagnostics().signed - signed).toBe(1)
-    await until(() => JSON.stringify(p.engines.b.presence.get(p.ids.a.publicKeyHex)?.state) === '{"name":"ada"}', 2_000)
-    expect(p.engines.b.presence.get(p.ids.a.publicKeyHex)?.state).toEqual({ name: 'ada' })
+    await until(() => JSON.stringify(p.engines.b.presence.get(p.ids.a.id)?.state) === '{"name":"ada"}', 2_000)
+    expect(p.engines.b.presence.get(p.ids.a.id)?.state).toEqual({ name: 'ada' })
     p.stop()
   }, 30_000)
 
@@ -76,8 +77,8 @@ describe('presence hash chains', () => {
     const signed = p.engines.a.diagnostics().signed
     joined = true
     p.engines.b.presence.start()
-    await until(() => p.engines.b.presence.get(p.ids.a.publicKeyHex)?.online === true, 1_500)
-    expect(p.engines.b.presence.get(p.ids.a.publicKeyHex)?.online).toBe(true)
+    await until(() => p.engines.b.presence.get(p.ids.a.id)?.online === true, 1_500)
+    expect(p.engines.b.presence.get(p.ids.a.id)?.online).toBe(true)
     expect(p.engines.a.diagnostics().signed).toBe(signed + 1)
     p.stop()
   }, 30_000)
@@ -96,34 +97,35 @@ describe('presence hash chains', () => {
     })
     p.engines.a.presence.start()
     p.engines.b.presence.start()
-    await until(() => p.engines.b.presence.get(p.ids.a.publicKeyHex)?.online === true, 5_000)
+    await until(() => p.engines.b.presence.get(p.ids.a.id)?.online === true, 5_000)
     await new Promise(resolve => setTimeout(resolve, 5_000))
     const b = p.engines.b.diagnostics()
-    expect(p.engines.b.presence.get(p.ids.a.publicKeyHex)?.online).toBe(true)
+    expect(p.engines.b.presence.get(p.ids.a.id)?.online).toBe(true)
     expect(b.dropped.duplicate).toBeGreaterThan(0)
     expect(b.dropped.forged).toBe(0)
     // A made-up value, and the anchor's last step before its time: both forged, presence unchanged
     const tick = decodePresenceTick(p.relayed.a.filter(isPresenceTick).at(-1)!, LOG_ID)
-    const before = p.engines.b.presence.get(p.ids.a.publicKeyHex)?.expiresAtMs
-    await p.engines.b.receiveRelayed({ f: encodePresenceTick(LOG_ID, p.ids.a.publicKeyHex, tick.session, tick.step + 1, globalThis.crypto.getRandomValues(new Uint8Array(32))) })
+    const before = p.engines.b.presence.get(p.ids.a.id)?.expiresAtMs
+    await p.engines.b.receiveRelayed({ f: encodePresenceTick(LOG_ID, p.ids.a.id, tick.session, tick.step + 1, globalThis.crypto.getRandomValues(new Uint8Array(32))) })
     expect(p.engines.b.diagnostics().dropped.forged).toBe(1)
-    expect(p.engines.b.presence.get(p.ids.a.publicKeyHex)?.expiresAtMs).toBe(before)
+    expect(p.engines.b.presence.get(p.ids.a.id)?.expiresAtMs).toBe(before)
     // Genuine steps of another device's chain: one due within the clock skew is taken, one due
     // 40 s from now (beyond the 30 s skew) is not, though it hashes back
     const d = createLogIdentity(), session = '12'.repeat(16)
+    p.keys.set(d.id, d.publicKeyHex)
     const values = createPresenceChain(64)
     const issuedAtMs = Date.now()
     const anchor = signLogSignalFrame(d.signingSeed, {
-      logId: LOG_ID, author: d.publicKeyHex, session, seq: 1, issuedAtMs, expiresAtMs: issuedAtMs + 64_000 + 1_500, topic: LOG_PRESENCE_TOPIC, to: null,
-      body: { kind: 'clear', text: encodeLogWire({ v: 1, online: true, state: null, topics: [], links: [] }) },
+      logId: LOG_ID, author: d.id, session, seq: 1, issuedAtMs, expiresAtMs: issuedAtMs + 64_000 + 1_500, topic: LOG_PRESENCE_TOPIC, to: null,
+      body: { kind: 'clear', text: encodeLogWire({ online: true, state: null, topics: [], links: [] }) },
       chain: { head: Buffer.from(values[0]!).toString('hex'), steps: 64, stepMs: 1_000 },
     })
     expect(await p.engines.b.receiveRelayed({ f: anchor.bytes })).toBe(true)
-    expect(p.engines.b.presence.get(d.publicKeyHex)?.expiresAtMs).toBe(issuedAtMs + 1_500)
-    expect(await p.engines.b.receiveRelayed({ f: encodePresenceTick(LOG_ID, d.publicKeyHex, session, 40, values[40]!) })).toBe(false)
+    expect(p.engines.b.presence.get(d.id)?.expiresAtMs).toBe(issuedAtMs + 1_500)
+    expect(await p.engines.b.receiveRelayed({ f: encodePresenceTick(LOG_ID, d.id, session, 40, values[40]!) })).toBe(false)
     expect(p.engines.b.diagnostics().dropped.forged).toBe(2)
-    expect(await p.engines.b.receiveRelayed({ f: encodePresenceTick(LOG_ID, d.publicKeyHex, session, 20, values[20]!) })).toBe(true)
-    expect(p.engines.b.presence.get(d.publicKeyHex)?.expiresAtMs).toBe(issuedAtMs + 20_000 + 1_500)
+    expect(await p.engines.b.receiveRelayed({ f: encodePresenceTick(LOG_ID, d.id, session, 20, values[20]!) })).toBe(true)
+    expect(p.engines.b.presence.get(d.id)?.expiresAtMs).toBe(issuedAtMs + 20_000 + 1_500)
     p.stop()
   }, 30_000)
 
@@ -135,21 +137,21 @@ describe('presence hash chains', () => {
     // A third session that saw nothing: a tick alone tells it nothing
     const c = createLogIdentity()
     const lifetime = new AbortController()
-    const keys = new Map([p.ids.a, p.ids.b, c].map(id => [signalKeyId(id.publicKeyHex), id.publicKeyHex]))
+    const keys = new Map<string, KeyHex>([p.ids.a, p.ids.b, c].map(id => [id.id, id.publicKeyHex]))
     const third = new LogSignals({
-      logId: LOG_ID, publicKeyHex: c.publicKeyHex, signingSeed: c.signingSeed, lifetime: lifetime.signal, now: () => Date.now(),
-      mayUseSignals: () => true, isReader: () => true, resolveKey: keyId => keys.get(keyId) ?? null,
+      logId: LOG_ID, id: c.id, publicKeyHex: c.publicKeyHex, signingSeed: c.signingSeed, lifetime: lifetime.signal, now: () => Date.now(),
+      mayUseSignals: () => true, isReader: () => true, missesKey: () => undefined, heardKey: () => undefined, isListed: () => true, resolveKey: keyId => keys.get(keyId) ?? null,
       seal: async (_topic, text) => ({ kind: 'clear', text }), open: async (_topic, body) => (body.kind === 'clear' ? body.text : null),
       relay: async () => undefined, wakeRelay: () => undefined,
     }, { presenceTtlMs: 1_500 })
     expect(await third.receiveRelayed({ f: p.relayed.a.filter(isPresenceTick).at(-1)! })).toBe(false)
     expect(third.diagnostics().dropped.unknownChain).toBe(1)
-    expect(third.presence.get(p.ids.a.publicKeyHex)).toBeUndefined()
+    expect(third.presence.get(p.ids.a.id)).toBeUndefined()
     // b's snapshot for a new link: a's anchor and newest tick, which c checks
     const snapshot = p.engines.b.presence.frames()
     expect(snapshot.some(isPresenceTick)).toBe(true)
-    for (const frame of snapshot) await third.receiveFromLink(frame, p.ids.b.publicKeyHex, 'ef'.repeat(16))
-    expect(third.presence.get(p.ids.a.publicKeyHex)?.online).toBe(true)
+    for (const frame of snapshot) await third.receiveFromLink(frame, p.ids.b.id, 'ef'.repeat(16))
+    expect(third.presence.get(p.ids.a.id)?.online).toBe(true)
     expect(third.diagnostics().dropped.forged).toBe(0)
     lifetime.abort()
     p.stop()
@@ -164,13 +166,13 @@ describe('presence hash chains', () => {
     const stepMs = 1_000
     const issuedAtMs = Date.now() - 2_500
     const chain: PresenceChain = { head: Buffer.from(values[0]!).toString('hex'), steps: 4, stepMs }
-    const tick = (step: number, value = values[step]!) => encodePresenceTick(logId, owner.publicKeyHex, session, step, value)
+    const tick = (step: number, value = values[step]!) => encodePresenceTick(logId, owner.id, session, step, value)
     // No anchor yet: the relay knows no chain
     await expect(service.relaySignalFrame(logId, tick(1))).rejects.toThrow('SIGNAL_CHAIN_UNKNOWN')
     const anchor = signLogSignalFrame(owner.signingSeed, {
-      logId, author: owner.publicKeyHex, session, seq: 1, issuedAtMs, expiresAtMs: issuedAtMs + 4 * stepMs + 1_500,
-      topic: LOG_PRESENCE_TOPIC, to: null, body: { kind: 'clear', text: encodeLogWire({ v: 1, online: true, state: null, topics: [], links: [] }) }, chain,
-    }, { byKeyId: true })
+      logId, author: owner.id, session, seq: 1, issuedAtMs, expiresAtMs: issuedAtMs + 4 * stepMs + 1_500,
+      topic: LOG_PRESENCE_TOPIC, to: null, body: { kind: 'clear', text: encodeLogWire({ online: true, state: null, topics: [], links: [] }) }, chain,
+    })
     await service.relaySignalFrame(logId, anchor.bytes)
     await expect(service.relaySignalFrame(logId, tick(2, values[3]))).rejects.toThrow('SIGNAL_REQUEST_INVALID')
     await expect(service.relaySignalFrame(logId, tick(2))).resolves.toMatchObject({ seq: 2 })
@@ -178,7 +180,7 @@ describe('presence hash chains', () => {
     await expect(service.relaySignalFrame(logId, tick(1))).rejects.toThrow('SIGNAL_REQUEST_REPLAYED')
     // Step 4 is due 1.5 s from now: inside the freshness window; step 5 is past the chain
     await expect(service.relaySignalFrame(logId, tick(4))).resolves.toMatchObject({ seq: 3 })
-    await expect(service.relaySignalFrame(logId, tick(2), owner.publicKeyHex)).rejects.toThrow('SIGNAL_RECIPIENT_INVALID')
+    await expect(service.relaySignalFrame(logId, tick(2), owner.id)).rejects.toThrow('SIGNAL_RECIPIENT_INVALID')
   })
 
   it('an older presence frame of a session, held back by the relay and read on the receiver\'s clock, does not replace a newer one', async () => {
@@ -195,15 +197,15 @@ describe('presence hash chains', () => {
     const old = heldBack[heldBack.length - 1]!
     hold = false
     await p.engines.a.presence.set({ v: 2 })
-    await until(() => (p.engines.b.presence.get(p.ids.a.publicKeyHex)?.state as { v?: number } | undefined)?.v === 2, 5_000)
-    expect(p.engines.b.presence.get(p.ids.a.publicKeyHex)?.state).toEqual({ v: 2 })
+    await until(() => (p.engines.b.presence.get(p.ids.a.id)?.state as { v?: number } | undefined)?.v === 2, 5_000)
+    expect(p.engines.b.presence.get(p.ids.a.id)?.state).toEqual({ v: 2 })
     // The relay hands b the old frame once it is past its longest life (as b reads time; an anchor
     // lives on for its chain): it is read as from a clock that is behind, issued on arrival, so its
     // time says newest. Its session number is older: refused
     skew.b = LOG_SIGNAL_MAX_TTL_MS + 10_000
     expect(await p.engines.b.receiveRelayed({ f: old })).toBe(false)
     skew.b = 0
-    expect(p.engines.b.presence.get(p.ids.a.publicKeyHex)?.state).toEqual({ v: 2 })
+    expect(p.engines.b.presence.get(p.ids.a.id)?.state).toEqual({ v: 2 })
     p.stop()
   })
 })
@@ -248,7 +250,7 @@ describe('signal replay', () => {
     const skew = { a: 0, b: 0 }
     const p = pair(undefined, skew)
     p.engines.b.join('cursor')
-    const author = p.ids.a.publicKeyHex
+    const author = p.ids.a.id
     const session = 'ab'.repeat(16)
     const start = Date.now()
     // A 60 Hz cursor over its link: five times the replay window, past the cache's time-based pruning

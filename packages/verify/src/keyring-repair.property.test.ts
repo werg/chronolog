@@ -11,7 +11,7 @@
  *   - a lockbox slot is write-once: a box the host holds is never replaced, only a missing one filled.
  */
 import { describe, expect, it } from 'vitest'
-import fc from 'fast-check'
+import * as fc from 'fast-check'
 import { bytesToHex, utf8 } from '@chronolog/canonical'
 import { QuickJsSandbox } from '@chronolog/materializer'
 import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
@@ -27,6 +27,7 @@ import {
   type GroupLockbox,
   type LogServiceApi,
 } from '@chronolog/peer-session'
+import { keptLockbox } from '@chronolog/peer-session/testing'
 
 const GROUP = 'e'.repeat(64)
 
@@ -83,7 +84,7 @@ describe('keyring enrollment repair (Layer 3)', () => {
               return target.storeLockboxes(...args)
             }
           }
-          if (prop === 'submitAuthorityFact') return async (...args: Parameters<LogService['submitAuthorityFact']>) => { io.facts += 1; return target.submitAuthorityFact(...args) }
+          if (prop === 'submitAuthorityEntry') return async (...args: Parameters<LogService['submitAuthorityEntry']>) => { io.facts += 1; return target.submitAuthorityEntry(...args) }
           return typeof value === 'function' ? value.bind(target) : value
         },
       }) as LogServiceApi
@@ -91,12 +92,12 @@ describe('keyring enrollment repair (Layer 3)', () => {
       a.session.setGroupKey(GROUP, 1, key)
       await a.sync()
       const keyring = createLogIdentity({ signingSeed: new Uint8Array(32).fill(4), wrapSeed: new Uint8Array(64).fill(6) })
-      const pk = keyring.publicKeyHex
+      const pk = keyring.id
       const epochs = () => a.session.authority!.latest().registers.groups.get(GROUP)!.currentEpoch
       const boxes = async () => {
         const out = new Map<number, GroupLockbox>()
         for (let epoch = 1; epoch <= epochs(); epoch++) {
-          const lb = await host.fetchLockbox(genesis.logId, GROUP, epoch, pk)
+          const lb = await keptLockbox(host, genesis.logId, GROUP, epoch, pk, keyring)
           if (lb !== null) out.set(epoch, lb)
         }
         return out
@@ -124,8 +125,8 @@ describe('keyring enrollment repair (Layer 3)', () => {
             kept.clear()
           } else if (step.kind === 'rotate') {
             const m = createLogIdentity({ signingSeed: new Uint8Array(32).fill(100 + filler), wrapSeed: new Uint8Array(64).fill(150 + filler++) })
-            await a.admitMember({ principalHex: m.publicKeyHex, role: 'reader', wrapKeyHex: bytesToHex(m.wrapPublicKey) })
-            await a.removeMember(m.publicKeyHex)
+            await a.admitMember({ principalHex: m.id, role: 'reader', wrapKeyHex: bytesToHex(m.wrapPublicKey) })
+            await a.removeDevice(m.publicKeyHex)
           } else {
             const wasMember = isMember()
             const lacking = !hasWrapKey() || (await boxes()).size < epochs()

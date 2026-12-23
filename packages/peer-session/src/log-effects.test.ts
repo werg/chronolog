@@ -2,7 +2,7 @@ import { utf8 } from '@chronolog/canonical'
 import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
 import { describe, expect, it } from 'vitest'
 import { effectPayloadDigest, type EffectProgramConfig } from '../../protocol/src/effect-values.js'
-import { bindLogEffects, EFFECTS_PROGRAM_SOURCE, readSessionEffects } from './log-effects.js'
+import { bindLogEffects, readSessionEffects, seedStandardModules } from './log-effects.js'
 import { reconcilePeerSessions } from './log-peer-facts.js'
 import { createTransactionalEffectSink, type EffectSink } from './effect-delivery.js'
 import { LogApplicationSession } from './log-application.js'
@@ -14,7 +14,7 @@ import { notaryPolicy } from './log-anchors.js'
 const SLACK_MS = 2_500
 
 /** The service anchors alone with a short window, so writes become final within a test. */
-const quickFinality = (service: { info(): { readonly anchorKeyHex: string } }) => notaryPolicy(service.info().anchorKeyHex, { slackMs: SLACK_MS, intervalMs: 0 })
+const quickFinality = (service: { info(): { readonly voterKeyHex: string } }) => notaryPolicy(service.info().voterKeyHex, { slackMs: SLACK_MS, intervalMs: 0 })
 
 /** A payments program: each request names its effect by `ctx.effectId`, so a retry names the same one. */
 const PAYMENTS = `export default {
@@ -42,7 +42,7 @@ async function setup() {
     creator: owner,
     domains: [{ domain: 'app', isDefaultDomain: true, topics: ['payments'] }],
   })
-  await admitPrincipal(host, genesis.logId, { admitter: owner, principalHex: writer.publicKeyHex, role: 'writer' })
+  await admitPrincipal(host, genesis.logId, { admitter: owner, principalHex: writer.id, role: 'writer' })
   const device = new MemoryBytesStore()
   const open = (who = owner, store = device) => LogApplicationSession.open({ genesis, identity: who, host, store, syncIntervalMs: 0 })
   const app = await open()
@@ -92,7 +92,7 @@ describe('effects on the page log', () => {
     expect((await refused.finalized())).toMatchObject({ outcome: 'rejected', rejectionCode: 'effect_capability_required: administrator' })
 
     // A retried request (signed again under the same command id) names the same effect
-    const retried = await app.session.authorCommand({ domain: 'app', topic: 'payments', command: 'pay', input: { amount: 5, to: 'bob' }, commandId: 'pay-1' })
+    const retried = await app.session.authorCommand({ domain: 'app', topic: 'payments', command: 'pay', input: { amount: 5, to: 'bob' }, request: { id: 'pay-1' } })
     expect(retried.provisionalOutcome?.status).toBe('accepted')
     expect(await intentions(app)).toHaveLength(1)
     await (await effects.request(request, { operationId: 'release-2' })).finalized()
@@ -136,7 +136,8 @@ describe('effects on the page log', () => {
   it('reads the same verified releases on a replica with no service, synced from a peer', async () => {
     const { app, genesis } = await setup()
     const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
-    for (const source of [PAYMENTS, EFFECTS_PROGRAM_SOURCE]) await cas.put(utf8(source), [], 'public')
+    await cas.put(utf8(PAYMENTS), [], 'public')
+    await seedStandardModules(cas, ['chronolog/effects'])
     const { QuickJsSandbox } = await import('@chronolog/materializer')
     const { createBuiltinRuntime, sqliteProvider } = await import('./index.js')
     const sandbox = new QuickJsSandbox({ builtins: createBuiltinRuntime({ providers: [sqliteProvider()] }) })

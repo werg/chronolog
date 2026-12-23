@@ -152,6 +152,12 @@ function section(id: number, parts: readonly Part[]): Part[] {
   return [[id, ...encodeU32(size)], ...parts]
 }
 
+/**
+ * Names, for proofs, what `lowerWasmExceptions` makes of a static module, byte for byte: a proof is
+ * about the module it made, so a change of its output takes a new version.
+ */
+export const WASM_EXCEPTION_LOWERING = 'chronolog-wasm-exception-lowering/v1'
+
 /** Whether a module throws or catches: exception instructions name a tag, or need one to have been thrown. */
 export function hasWasmExceptions(bytes: Uint8Array): boolean {
   return hasTags(sectionsOf(bytes))

@@ -17,6 +17,7 @@ extern crate alloc;
 #[cfg(not(target_os = "zkvm"))]
 extern crate std;
 
+pub mod admission;
 pub mod cas;
 pub mod host;
 pub mod json;
@@ -72,6 +73,7 @@ pub fn setup(mut inv: Invocation) -> (Header, Shared, Launch, Vec<u8>) {
         users: core::mem::take(&mut inv.users).into_iter().collect(),
         ..Default::default()
     };
+    sh.vfs.log_files = inv.queries_log;
     sh.set_limit(inv.max_fuel);
     // The run's first program runs within its package's fuel budget.
     sh.enter(inv.program_limits.max_fuel);
@@ -119,6 +121,7 @@ pub fn js_trim(s: &str) -> &str {
 /// root instance's fuel global at the end (`None` when no instance ran). An `Err` means the
 /// runtime would raise a host error rather than report an outcome: nothing is proved.
 pub fn conclude(header: &Header, id: &ModuleIdentity, sh: &mut Shared, root_sink: Option<usize>, root_fuel: Option<i64>, result: Result<i32, Stop>) -> Result<Finished, String> {
+    let outside = |what: &str| alloc::format!("UNSUPPORTED_IMPORT: {what} is outside the provable posix/v1 profile");
     let outcome = match result {
         Ok(code) => Outcome::Exit(code),
         Err(Stop::Exit(code)) => Outcome::Exit(code),
@@ -127,8 +130,9 @@ pub fn conclude(header: &Header, id: &ModuleIdentity, sh: &mut Shared, root_sink
         Err(Stop::StackExhausted) => Outcome::StackExhausted,
         Err(Stop::Trapped) => Outcome::Trapped,
         Err(Stop::ModuleRejected) => Outcome::ModuleRejected,
-        Err(Stop::Unsupported(what)) => return Err(alloc::format!("UNSUPPORTED_IMPORT: {what} is outside the provable posix/v1 profile")),
+        Err(Stop::Unsupported(what)) => return Err(outside(&what)),
         Err(Stop::Fault(what)) => return Err(alloc::format!("HOST_FAULT: {what}")),
+        Err(Stop::Refused { errno, .. }) => return Err(alloc::format!("HOST_FAULT: a refused call ({errno}) reached the run's end")),
     };
     let mut r = RunResult {
         outcome: outcome.clone(),
@@ -148,22 +152,26 @@ pub fn conclude(header: &Header, id: &ModuleIdentity, sh: &mut Shared, root_sink
     };
     if let (Outcome::Exit(_), Some(sink)) = (&outcome, root_sink) {
         let (out, err) = sh.sink_output(sink);
-        r.stdout = String::from(json::decode_utf8(out).ok_or_else(|| String::from("INVALID_UTF8: stdout is not UTF-8; the runtime raises"))?);
-        r.stderr = String::from(json::decode_utf8(err).ok_or_else(|| String::from("INVALID_UTF8: stderr is not UTF-8; the runtime raises"))?);
+        r.stdout = String::from(json::decode_utf8(out).ok_or_else(|| outside("large_output (stdout that is no text)"))?);
+        r.stderr = String::from(json::decode_utf8(err).ok_or_else(|| outside("large_output (stderr that is no text)"))?);
         if let Some(node) = sh.vfs.tmp_nodes.get("/.chronolog_cwd") {
-            if node.kind == vfs::NodeKind::File {
-                let text = json::decode_utf8(&node.bytes).ok_or_else(|| String::from("INVALID_UTF8: /tmp/.chronolog_cwd; the runtime raises"))?;
-                let raw = js_trim(text);
+            // A path is short (PATH_MAX), and text
+            if node.kind == vfs::NodeKind::File && node.bytes.len() <= 4096 {
+                let raw = js_trim(json::decode_utf8(&node.bytes).unwrap_or(""));
                 if raw.starts_with('/') {
                     r.cwd = vfs::norm_path(raw);
                 }
             }
         }
-        r.commands = sh.vfs.staged_commands().map_err(|e| alloc::format!("HOST_FAULT: {e:?}"))?;
+        r.commands = sh.vfs.staged_commands().map_err(|e| match e {
+            Stop::Unsupported(what) => outside(&what),
+            other => alloc::format!("HOST_FAULT: {other:?}"),
+        })?;
         r.writes = core::mem::take(&mut sh.staged);
     }
     r.reads = statement::reads_json(&sh.vfs.read_entries, &sh.vfs.read_dirs, &sh.log_reads, &sh.user_reads);
-    Ok(Finished { journal: statement::journal(header, id, &r), output: statement::output_json(&r), reads: r.reads.canonical_string() })
+    let output = statement::output_json(&r).ok_or_else(|| outside("large_output (more than 64 KiB, 8,192 values or 32 levels)"))?;
+    Ok(Finished { journal: statement::journal(header, id, &r, &output), output, reads: r.reads.canonical_string() })
 }
 
 /// The root process of a run.

@@ -60,8 +60,8 @@ describe('MerklePageFile (Phase 1 storage foundation)', () => {
     })
 
     // Write page 0 and page 68 (depth 2, sparse holes in pages 1..67)
-    file.writeRange(0, new Uint8Array([1, 2, 3, 4]))
-    file.writeRange(68 * pageSize + 10, new Uint8Array([9, 8, 7]))
+    file.writeFrom(0, new Uint8Array([1, 2, 3, 4]))
+    file.writeFrom(68 * pageSize + 10, new Uint8Array([9, 8, 7]))
     const rootDeep = file.commit()
 
     const reader = new MerklePageFile({ dbRoot: rootDeep, cas, partition: 'private', pageSize, maxCachedPages: 2, onMissingCas: throwMissing })
@@ -89,10 +89,10 @@ describe('MerklePageFile (Phase 1 storage foundation)', () => {
     const cas = makeCas()
     const overlay = cas.createOverlay({ readThrough: true })
     const f1 = new MerklePageFile({ dbRoot: null, cas: overlay, partition: 'private', onMissingCas: throwMissing })
-    f1.writeRange(0, new Uint8Array([10, 20, 30]))
+    f1.writeFrom(0, new Uint8Array([10, 20, 30]))
 
     const f2 = f1.clone()
-    f2.writeRange(0, new Uint8Array([99, 98, 97]))
+    f2.writeFrom(0, new Uint8Array([99, 98, 97]))
     expect([...f1.readRange(0, 3)]).toEqual([10, 20, 30])
     expect([...f2.readRange(0, 3)]).toEqual([99, 98, 97])
 
@@ -179,7 +179,7 @@ describe('MerklePageFile (Phase 1 storage foundation)', () => {
   it('refuses negative or fractional offsets and sizes', () => {
     const file = new MerklePageFile({ dbRoot: null, cas: makeCas(), partition: 'public', onMissingCas: throwMissing })
     expect(() => file.readRange(-1, 10)).toThrow('MERKLE_PAGE_INVALID_OFFSET')
-    expect(() => file.writeRange(1.5, new Uint8Array(2))).toThrow('MERKLE_PAGE_INVALID_OFFSET')
+    expect(() => file.writeFrom(1.5, new Uint8Array(2))).toThrow('MERKLE_PAGE_INVALID_OFFSET')
     expect(() => file.truncate(-5)).toThrow('MERKLE_PAGE_INVALID_SIZE')
   })
 

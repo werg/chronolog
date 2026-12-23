@@ -7,7 +7,7 @@ import { canonicalJson, type JsonValue } from '@chronolog/protocol'
  * public on public channels or one shared private key-group domain on private org channels) so
  * multi-topic `applyFrom` promotions transact atomically.
  */
-import { bytesToHex, sha256Sync, utf8 } from '@chronolog/canonical'
+import { bytesToHex, sha256Sync, utf8, principalOf } from '@chronolog/canonical'
 import type {
   DomainLogGenesis,
   ExportedViewCut,
@@ -120,7 +120,7 @@ export class ReleaseChannelClient {
     const imports = await stdImports(session.cas)
     const bind = async (binding: Parameters<typeof session.session.bindTopic>[0]) => {
       const result = await session.session.bindTopic(binding)
-      if (!result.ok) throw new Error('RELEASE_BIND_FAILED:' + binding.topic + ':' + result.reason)
+      if (!result.ok) throw new Error('RELEASE_BIND_FAILED:' + String(binding.topic) + ':' + result.reason)
     }
     const protectedBranches = options.protectedBranches ?? {
       staging: 'release.stage',
@@ -176,6 +176,7 @@ export class ReleaseChannelClient {
     await this.session.sync()
   }
 
+  /** The people named, by their keys or the ids of these. */
   async configure(config: {
     readonly maintainers?: readonly string[]
     readonly quorumThreshold?: number
@@ -184,7 +185,12 @@ export class ReleaseChannelClient {
     readonly requiredStagingVerifiers?: readonly string[]
     readonly streams?: readonly string[]
   }): Promise<void> {
-    await this.#write('configure', config)
+    const ids = (who: readonly string[] | undefined) => who?.map(principalOf)
+    const { maintainers, builders, requiredStagingVerifiers } = config
+    await this.#write('configure', {
+      ...config, ...(maintainers && { maintainers: ids(maintainers) }), ...(builders && { builders: ids(builders) }),
+      ...(requiredStagingVerifiers && { requiredStagingVerifiers: ids(requiredStagingVerifiers) }),
+    })
   }
 
   async recordBuild(input: {
@@ -292,7 +298,7 @@ export class ReleaseChannelClient {
     const body = { domain: this.domain, viewName: stream, keyMode: 'order-keyed' as const, entries }
     const draft = await host.draftExportedView(
       this.session.logId,
-      signHostRequest({ logId: this.session.logId, action: 'publish_export', body, signer: options.publisher, issuedAtMs: nowMs }),
+      signHostRequest({ logId: this.session.logId, to: host.address, action: 'publish_export', body, signer: options.publisher, issuedAtMs: nowMs }),
     )
     const cut = signExportedViewCutQuorum(options.approvers, {
       logId: this.session.logId,
@@ -305,7 +311,7 @@ export class ReleaseChannelClient {
     })
     const published = await host.publishExportedView(
       this.session.logId,
-      signHostRequest({ logId: this.session.logId, action: 'publish_export', body: { ...body, cut }, signer: options.publisher, issuedAtMs: nowMs }),
+      signHostRequest({ logId: this.session.logId, to: host.address, action: 'publish_export', body: { ...body, cut }, signer: options.publisher, issuedAtMs: nowMs }),
     )
     return { published, cut }
   }

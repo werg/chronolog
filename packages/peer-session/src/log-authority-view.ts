@@ -3,35 +3,35 @@ import { authorityGenesisOf } from './log-session-genesis.js'
 import { compareAuthored, foldLogAuthority } from './log-entries.js'
 import type { DomainLogGenesis } from './log-session-types.js'
 import { staticSignerSegments, withWeights, type ResolvedSettlement, type SignerSegment } from './log-anchors.js'
-/** Replay verified authority facts in authored order (authorTime, factId); index registers by author time. */
+/** Replay verified entries of the authority in authored order (time, id); index registers by time. */
 import type { ReferenceResult } from '@chronolog/datalog'
-import { computeFactId, type GuestStanding, type SignedFact } from '@chronolog/kernel'
+import type { GuestStanding, LogEntry } from '@chronolog/kernel'
 import { bytesToHex, sha256Sync } from '@chronolog/canonical'
 import { logCapabilitiesOf } from '@chronolog/protocol'
+import type { Circles } from './circles.js'
 import { can as canOn, capsOf, PAGE, targetKind, type AuthorityState } from '@chronolog/authority'
-import {
+import { domainFactKey, factsNamedIn,
   AuthorityRegisters,
-  applyAuthorityFact,
+  applyAuthorityEntry,
   bindingProgramHash,
   authorityPrincipals,
   authorityStateOf,
   canDecideDerivation,
   deviceSubjectOf,
   domainFinalityAt,
-  domainLaneAt,
   domainPrivacyAt,
   evaluationOf,
   expiriesBefore,
   guestStanding,
   isJoined,
-  opensGuestWrites,
-  partToAssertion,
+  assertionOf,
   signsAs,
   type AuthorityFoldSession,
   type BindRegister,
+  type GuestEntry,
 } from './datalog-authority.js'
 import { checkInlineProgram, PROGRAM_INLINE_MAX_BYTES, ProgramBodies } from './program-bodies.js'
-import { RULE_SOURCE_MAX_BYTES } from './domain-records.js'
+import { laneOfPolicy, RULE_SOURCE_MAX_BYTES } from './domain-records.js'
 import { utf8 } from '@chronolog/canonical'
 import type { DomainPrivacy, OrderingLane, VerifierBinding } from './log-session-types.js'
 
@@ -62,141 +62,176 @@ const PROGRAM_ACTIONS: Readonly<Record<string, string>> = { read: 'read', write:
  * A member's program words (`LOG_CAPABILITIES`): its capabilities on the page as actions, the words
  * they grant (`logCapabilitiesOf`), and `agent` for a device signed in as an agent account (`agent:…`,
  * issued by a trusted issuer): programs keep people's decisions from agents (`ctx.can('agent')`).
+ * The capabilities the log declares follow under their own names.
  */
-function wordsOf(caps: readonly string[], account: string | undefined): string[] {
+function wordsOf(caps: readonly string[], account: string | undefined, declared: AuthorityRegisters['capabilities']): string[] {
   const words = logCapabilitiesOf(caps.flatMap(c => (PROGRAM_ACTIONS[c] !== undefined ? [PROGRAM_ACTIONS[c]] : [])))
   if (words.length > 0 && /^agent:./u.test(account ?? '')) words.push('agent')
-  return words
+  return [...words, ...caps.filter(c => declared.has(c))]
 }
-
-const EMPTY_TIMES: ReadonlyMap<string, number> = new Map()
 
 export interface AuthorityCheckpointBase {
   readonly throughMs: number
   readonly entryCount: number
   readonly registers: AuthorityRegisters
   readonly inlineBodies?: Readonly<Record<string, Uint8Array>>
-  /** Bindings before the cut whose programs topics still run (`LogCheckpointHeader.authority.programBindings`). */
+  /** Bindings before the cut whose programs topics still run (`AuthorityHint.programBindings`). */
   readonly programBindings?: readonly BindRegister[]
+}
+
+/**
+ * A question about the authority before the checkpoint it started from, whose history is not held
+ * here (`LogAuthorityView.startsAtMs`). The registers at the checkpoint are no answer: a member it no
+ * longer names may have written before it. The caller loads the history first (`completeHistory`).
+ */
+export class AuthorityBeforeBaseError extends Error {
+  readonly code = 'AUTHORITY_BEFORE_BASE' as const
+  constructor(askedMs: number, startsAtMs: number) {
+    super(`AUTHORITY_BEFORE_BASE: asked for the authority as of ${askedMs}, and it starts here from a checkpoint at ${startsAtMs}`)
+  }
 }
 
 export class LogAuthorityView {
   readonly #genesis: DomainLogGenesis
   readonly #initial: AuthorityRegisters
   #base: AuthorityCheckpointBase | null = null
-  /** The facts at or before the base's cut and their fold, once read (`takeHistory`): without them nothing before the cut can be judged. */
-  #history: { readonly facts: ReadonlyMap<string, SignedFact>; readonly snapshots: ReadonlyMap<number, AuthorityRegisters> } | null = null
-  /** Every authority fact this replica holds, by fact id. */
-  readonly #facts = new Map<string, SignedFact>()
+  /** Facts at or before the base, by id: they answer nothing until they are found to be all of them (`completeHistory`). */
+  readonly #past = new Map<string, LogEntry>()
+  /** The registers after each entry of the history through the base, once it is complete. */
+  #pastSnapshots: ReadonlyMap<number, AuthorityRegisters> | null = null
+  /** Every authority entry this replica holds, by entry id. */
+  readonly #entries = new Map<string, LogEntry>()
   /** Facts refused as late (`decideDomain`): never folded. */
   #excluded: ReadonlySet<string> = new Set()
   #timeline: ReturnType<typeof foldLogAuthority> | undefined
   #fold: AuthorityFoldSession | undefined
   readonly #times = new Map<number, AuthorityAt>()
   #version = 0
-  /** Program bodies authority facts carried inline (registry entries, rule sets, hooks), checked against their refs. */
+  /** A fold that this device could not finish may have left a part of itself in `#fold`: the next one starts again. */
+  #torn = false
+  /** Program bodies authority entries carried inline (registry entries, rule sets, hooks), checked against their refs. */
   readonly programs = new ProgramBodies()
 
-  readonly #onFact: ((id: string) => void) | undefined
+  readonly #onEntry: ((id: string) => void) | undefined
 
-  /** `onFact` hears the id of each fact as it is first taken. */
-  constructor(genesis: DomainLogGenesis, onFact?: (id: string) => void) {
+  /** `onEntry` hears the id of each entry as it is first taken. */
+  constructor(genesis: DomainLogGenesis, onEntry?: (id: string) => void) {
     this.#genesis = genesis
-    this.#onFact = onFact
+    this.#onEntry = onEntry
     this.#initial = AuthorityRegisters.initial(authorityGenesisOf(genesis))
   }
-  get size(): number { return (this.#base?.entryCount ?? 0) + this.#facts.size }
+  get size(): number { return (this.#base?.entryCount ?? 0) + this.#entries.size }
   /** Installed authority checkpoint base, if this replica started from one instead of genesis. */
   get base(): AuthorityCheckpointBase | null { return this.#base }
+  /**
+   * The first time this view answers for: every question about the authority as of an earlier one
+   * throws (`AuthorityBeforeBaseError`). `-Infinity` where it holds the whole history.
+   */
+  get startsAtMs(): number { return this.#base === null || this.#pastSnapshots !== null ? Number.NEGATIVE_INFINITY : this.#base.throughMs }
   /** Changes whenever the fold changes. */
   get version(): number { return this.#version }
-  has(factId: string): boolean { return this.#facts.has(factId) }
+  has(factId: string): boolean { return this.#entries.has(factId) }
   latest(): AuthorityAt { return this.atTime(this.latestTimeMs) }
-  /** The authority facts held (refused ones included). */
-  facts(): ReadonlyMap<string, SignedFact> { return this.#facts }
-  /** Those the fold takes: without the ones refused as late, and the ones the base stands for. */
-  counted(): ReadonlyMap<string, SignedFact> {
-    return new Map([...this.#facts].filter(([id, f]) => !this.#excluded.has(id) && (this.#base === null || (f.authorTime ?? 0) > this.#base.throughMs)))
-  }
+  /** The authority entries held (refused ones included). */
+  entries(): ReadonlyMap<string, LogEntry> { return this.#entries }
 
-  /** Start this authority view from a verified checkpoint base; facts after `base.throughMs` fold on top. */
+  /** Start this authority view, which holds no entry up to `base.throughMs`, from a verified checkpoint base; later entries fold on top. */
   installBase(base: AuthorityCheckpointBase): void {
+    const before = { base: this.#base, past: [...this.#past], pastSnapshots: this.#pastSnapshots }
     this.#base = base
-    this.#history = null
+    this.#past.clear()
+    this.#pastSnapshots = null
     if (base.inlineBodies !== undefined) {
       for (const [ref, bytes] of Object.entries(base.inlineBodies)) {
         try {
           checkInlineProgram(ref, bytes, Math.max(PROGRAM_INLINE_MAX_BYTES, RULE_SOURCE_MAX_BYTES))
           this.programs.putInline(ref, bytes, Math.max(PROGRAM_INLINE_MAX_BYTES, RULE_SOURCE_MAX_BYTES))
         } catch {
-          // Ignore mismatched inline bodies; the fold refuses any fact referencing them
+          // Ignore mismatched inline bodies; the fold refuses any entry referencing them
         }
       }
     }
-    for (const [id, fact] of this.#facts) {
-      if ((fact.authorTime ?? 0) <= base.throughMs) this.#facts.delete(id)
-    }
-    this.#refold()
+    this.#orUndo(() => { this.#refold() }, () => {
+      this.#base = before.base
+      this.#pastSnapshots = before.pastSnapshots
+      for (const [id, fact] of before.past) this.#past.set(id, fact)
+    })
   }
 
-  /** The facts behind the base's cut, or null: this view starts from the genesis, or has not read them. */
-  get history(): ReadonlyMap<string, SignedFact> | null { return this.#history?.facts ?? null }
+  /** Fold, or leave everything as the last fold had it: a fold throws when this device could not check a signature in it (`HostFaultError`). */
+  #orUndo(fold: () => void, undo: () => void): void {
+    try { fold() } catch (error) {
+      undo()
+      this.#torn = true
+      throw error
+    }
+  }
+
+  /** Keep entries at or before the base (their signatures checked by the caller) towards its history. */
+  keepPast(entries: readonly LogEntry[]): void {
+    if (this.#pastSnapshots !== null) return
+    for (const entry of entries) this.#past.set(entry.id, entry)
+  }
+
+  /** The entries kept towards the base's history. */
+  pastEntries(): readonly LogEntry[] { return [...this.#past.values()] }
 
   /**
-   * Keep the history the base stands for: `facts` at or before its cut and their fold, which the
-   * caller found to end in the base's registers. The base alone says how the authority stands at its
-   * cut; with these the view answers for any time before it as one that starts from the genesis does.
+   * Take the entries kept (`keepPast`) for the history the base stands for. `complete`: they are, and from then on this view answers for every
+   * time. `other`: they aren't those it was made of, by the digest in its registers. `wrong`: they are, and come to other registers.
    */
-  takeHistory(facts: readonly SignedFact[], snapshots: ReadonlyMap<number, AuthorityRegisters>): void {
-    this.#history = { facts: new Map(facts.map(f => [computeFactId(f), f])), snapshots }
-    for (const fact of facts) this.#keepInlineBodies(fact)
+  completeHistory(entries = this.pastEntries()): 'complete' | 'other' | 'wrong' {
+    const base = this.#base
+    if (base === null || this.#pastSnapshots !== null) return 'complete'
+    const history = foldLogAuthority(this.#genesis, entries)
+    if (history.registers.history !== base.registers.history) return 'other'
+    if (authorityRegistersDigest(history.registers) !== authorityRegistersDigest(base.registers)) return 'wrong'
+    this.#past.clear()
+    for (const entry of entries) { this.#past.set(entry.id, entry); this.#keepInlineBodies(entry) }
+    this.#pastSnapshots = history.snapshots
     this.#times.clear()
-    this.#version++
+    return 'complete'
   }
 
-  /** The state before the first of `#snapshots`. */
-  #firstRegisters(): AuthorityRegisters {
-    return this.#history !== null ? this.#initial : this.#startRegisters()
-  }
+  /** The digest of every entry applied through `throughMs` (`AuthorityRegisters.history`), or through the start where that is later. */
+  historyThrough(throughMs: number): string { return this.registersAt(Math.max(throughMs, this.startsAtMs, 0)).history }
 
-  /** The registers after the facts of each time, ascending: from the genesis, or from the base's cut while its history is not read. */
-  *#snapshots(): Generator<readonly [number, AuthorityRegisters]> {
-    if (this.#history !== null) yield* this.#history.snapshots
-    for (const s of this.#timeline?.snapshots ?? []) if (this.#history === null || s[0] > this.#base!.throughMs) yield s
-  }
-
-  /** Take authority facts whose signatures the caller verified (they are not checked again on any refold); returns how many were new. */
-  ingest(facts: readonly SignedFact[]): number {
-    const fresh: { readonly fact: SignedFact; readonly id: string; readonly t: number }[] = []
-    for (const fact of facts) {
-      const id = computeFactId(fact)
-      if (this.#facts.has(id)) continue
-      this.#facts.set(id, fact)
-      this.#onFact?.(id)
-      this.#keepInlineBodies(fact)
-      fresh.push({ fact, id, t: fact.authorTime ?? 0 })
+  /** Take authority entries whose signatures the caller verified (they are not checked again on any refold); returns how many were new. */
+  ingest(entries: readonly LogEntry[]): number {
+    const fresh: LogEntry[] = []
+    for (const entry of entries) {
+      if (this.#entries.has(entry.id)) continue
+      this.#entries.set(entry.id, entry)
+      this.#onEntry?.(entry.id)
+      this.#keepInlineBodies(entry)
+      fresh.push(entry)
     }
-    if (fresh.length > 0 && !this.#extend(fresh)) this.#refold()
+    if (fresh.length > 0) {
+      this.#orUndo(() => { if (this.#torn || !this.#extend(fresh)) this.#refold() }, () => {
+        // Not folded, so not held: they are new when they come again
+        for (const { id } of fresh) this.#entries.delete(id)
+      })
+    }
     return fresh.length
   }
 
   /**
-   * Fold facts dated after every folded one onto the end of the timeline: the same fold a replay
-   * makes, without checking and evaluating every earlier authority fact again. False (nothing
+   * Fold entries dated after every folded one onto the end of the timeline: the same fold a replay
+   * makes, without checking and evaluating every earlier authority entry again. False (nothing
    * changed) when one of them sorts inside the timeline: the caller folds from the start.
    */
-  #extend(fresh: readonly { readonly fact: SignedFact; readonly id: string; readonly t: number }[]): boolean {
+  #extend(fresh: readonly LogEntry[]): boolean {
     const timeline = this.#timeline
     if (timeline === undefined) return false
-    const rows = fresh.filter(r => !this.#excluded.has(r.id)).sort(compareAuthored)
+    const rows = fresh.filter(e => !this.#excluded.has(e.id)).map(entry => ({ entry, id: entry.id, t: entry.head.at! })).sort(compareAuthored)
     if (rows.length > 0 && rows[0]!.t <= timeline.latestTimeMs) return false
     const rules = authorityGenesisOf(this.#genesis)
     let { registers, evaluation, latestTimeMs } = timeline
     const fold = this.#fold
     const snapshots = new Map(timeline.snapshots)
-    for (const { fact, t } of rows) {
+    for (const { entry, t } of rows) {
       latestTimeMs = Math.max(latestTimeMs, t)
-      const result = applyAuthorityFact(rules, registers, evaluation, fact, t, true, fold)
+      const result = applyAuthorityEntry(rules, registers, evaluation, entry, t, fold)
       if (result.ok) {
         registers = result.registers
         if (fold === undefined) evaluation = result.evaluation
@@ -210,27 +245,28 @@ export class LogAuthorityView {
     return true
   }
 
-  /** Leave out facts refused as late; returns whether the fold changed. */
+  /** Leave out entries refused as late; returns whether the fold changed. */
   exclude(refused: ReadonlySet<string>): boolean {
     if (refused.size === this.#excluded.size && [...refused].every(id => this.#excluded.has(id))) return false
+    const before = this.#excluded
     this.#excluded = new Set(refused)
-    this.#refold()
+    this.#orUndo(() => { this.#refold() }, () => { this.#excluded = before })
     return true
   }
 
-  /** Keep the inline program bodies a fact carries that match their refs (the fold decides whether the fact counts). */
-  #keepInlineBodies(fact: SignedFact): void {
+  /** Keep the inline program bodies an entry carries that match their refs (the fold decides whether the entry counts). */
+  #keepInlineBodies(entry: LogEntry): void {
     const keep = (ref: string, bytes: Uint8Array, maxBytes: number): void => {
       try {
         checkInlineProgram(ref, bytes, maxBytes)
         this.programs.putInline(ref, bytes, maxBytes)
       } catch {
-        // A body that does not stand for its ref is not kept; the fold refuses its fact
+        // A body that does not stand for its ref is not kept; the fold refuses its entry
       }
     }
-    for (const part of fact.parts) {
-      if (part.kind !== 'assertion' || (part.relation !== 'registry_entry' && part.relation !== 'authority_rules')) continue
-      const a = partToAssertion(part)
+    for (const statement of entry.says) {
+      if (statement.relation !== 'registry_entry' && statement.relation !== 'authority_rules') continue
+      const a = assertionOf(statement)
       if (a?.relation === 'registry_entry' && a.body !== undefined) keep(a.ref, a.body, a.registry === 'rules' ? RULE_SOURCE_MAX_BYTES : PROGRAM_INLINE_MAX_BYTES)
       if (a?.relation === 'authority_rules') {
         if (a.source !== undefined) keep(a.rules, utf8(a.source), RULE_SOURCE_MAX_BYTES)
@@ -239,13 +275,20 @@ export class LogAuthorityView {
     }
   }
 
+  /** The registers the timeline starts from: the genesis's, or those of a base whose history is not held. */
   #startRegisters(): AuthorityRegisters {
-    return this.#base?.registers ?? this.#initial
+    return this.#base !== null && this.#pastSnapshots === null ? this.#base.registers : this.#initial
   }
 
-  /** The registers after every fact this replica folded: each register's whole segment history. */
+  /** The registers after each author time this view holds, oldest first: from the genesis, or from the base. */
+  *#snapshots(): Iterable<readonly [number, AuthorityRegisters]> {
+    if (this.#pastSnapshots !== null) yield* this.#pastSnapshots
+    if (this.#timeline !== undefined) yield* this.#timeline.snapshots
+  }
+
+  /** The registers after every entry this replica folded: each register's whole segment history. */
   #latestRegisters(): AuthorityRegisters {
-    return this.#timeline?.registers ?? this.#startRegisters()
+    return this.#timeline?.registers ?? this.#base?.registers ?? this.#initial
   }
 
   /** The privacy in force for `domain` at author time `position` (`domain_privacy`; the genesis seeds it). */
@@ -258,21 +301,22 @@ export class LogAuthorityView {
     return domainFinalityAt(this.#latestRegisters(), domain, position)
   }
 
-  /** The ordering lane in force for `domain` at author time `position` (`domain_lane`). */
+  /** The ordering lane in force for `domain` at author time `position`: its finality says which. */
   laneAt(domain: string, position: number): OrderingLane | undefined {
-    return domainLaneAt(this.#latestRegisters(), domain, position)
+    const finality = this.finalityAt(domain, position)
+    return finality === undefined ? undefined : laneOfPolicy(finality.policy)
   }
 
   #refold(): void {
     const folded = perfTime('fold.authority', () => foldLogAuthority(
       this.#genesis,
-      [...this.#facts].filter(([id]) => !this.#excluded.has(id)).map(([, f]) => f),
+      [...this.#entries.values()].filter(e => !this.#excluded.has(e.id)),
       undefined,
-      true,
       this.#base ?? undefined,
     ))
     this.#timeline = folded
     this.#fold = folded.fold
+    this.#torn = false
     this.#times.clear()
     this.#version++
   }
@@ -280,24 +324,27 @@ export class LogAuthorityView {
   /**
    * The signers of a settlement policy per author time: its keys and every principal holding one of
    * its roles in the state before that time, each with its weight (a named key's, else 1). Segments
-   * start where the set changes.
+   * start where the set changes. `from`: the earliest author time the caller decides; the first
+   * segment holds for every earlier one, which says nothing about a time before this view starts.
    */
-  signerSegments(policy: Pick<ResolvedSettlement, 'roles' | 'keys' | 'weights'>): SignerSegment[] {
+  signerSegments(policy: Pick<ResolvedSettlement, 'roles' | 'keys' | 'weights' | 'roleWeight'>, from: number): SignerSegment[] {
     const { roles, keys } = policy
     if (roles.length === 0) return staticSignerSegments(policy)
+    // Who signs for a time is decided by the state before it
+    if (this.startsAtMs !== Number.NEGATIVE_INFINITY && from <= this.startsAtMs) throw new AuthorityBeforeBaseError(from, this.startsAtMs)
     const genesis = authorityGenesisOf(this.#genesis)
     // A role names the anchor holders whose capabilities on the page include all of it (`signsAs`)
     const setOf = (regs: AuthorityRegisters, at: number): SignerSegment => {
       const out = new Set(keys)
       for (const p of authorityPrincipals(regs)) if (signsAs(genesis, regs, p, roles, at)) out.add(p)
-      return withWeights(Number.NEGATIVE_INFINITY, [...out].sort(), policy.weights)
+      return withWeights(Number.NEGATIVE_INFINITY, [...out].sort(), policy)
     }
-    const segments: SignerSegment[] = [setOf(this.#firstRegisters(), this.#history === null ? this.#base?.throughMs ?? 0 : 0)]
+    const segments: SignerSegment[] = [setOf(this.#startRegisters(), Number.isFinite(this.startsAtMs) ? this.startsAtMs : 0)]
     for (const [ms, regs] of this.#snapshots()) {
       const { signers, weights } = setOf(regs, ms)
       const last = segments.at(-1)!
       if (signers.length === last.signers.length && signers.every((s, i) => s === last.signers[i])) continue
-      // The state after the facts at `ms` holds for author times after it
+      // The state after the entries at `ms` holds for author times after it
       const next = { from: ms + 1, signers, ...(weights !== undefined ? { weights } : {}) }
       if (last.from === ms + 1) segments[segments.length - 1] = next
       else segments.push(next)
@@ -309,7 +356,8 @@ export class LogAuthorityView {
 
   /** The registers through `timeMs` (`atTime` without evaluating them). */
   registersAt(timeMs: number): AuthorityRegisters {
-    let registers = this.#firstRegisters()
+    if (timeMs < this.startsAtMs) throw new AuthorityBeforeBaseError(timeMs, this.startsAtMs)
+    let registers = this.#startRegisters()
     for (const [ms, snapshot] of this.#snapshots()) {
       if (ms > timeMs) break
       registers = snapshot
@@ -319,20 +367,14 @@ export class LogAuthorityView {
 
   /** Whether the log took guest writes at any time (a grant opening a topic to non-members, `opensGuestWrites`). */
   everTookGuests(): boolean {
-    if (opensGuestWrites(this.#firstRegisters())) return true
-    for (const [, snapshot] of this.#snapshots()) if (opensGuestWrites(snapshot)) return true
-    return false
+    return this.#latestRegisters().tookGuests
   }
 
   atTime(timeMs: number): AuthorityAt {
     if (timeMs === Number.MAX_SAFE_INTEGER) timeMs = this.latestTimeMs
     const cached = this.#times.get(timeMs)
     if (cached) return cached
-    let registers = this.#firstRegisters()
-    for (const [ms, snapshot] of this.#snapshots()) {
-      if (ms > timeMs) break
-      registers = snapshot
-    }
+    const registers = this.registersAt(timeMs)
     const genesis = authorityGenesisOf(this.#genesis)
     const evaluation = perfTime('fold.authority.at', () => evaluationOf(genesis, registers))
     const at = { timeMs, registers, evaluation, state: authorityStateOf(genesis, registers, evaluation) }
@@ -350,51 +392,68 @@ export class LogAuthorityView {
     return canOn(at.state, deviceSubjectOf(principalHex), cap, resourceTarget(this.#genesis.logId, resource), at.timeMs)
   }
 
-  /** By evaluation, then by how many rights have ended by the table's time (`expiriesBefore`). */
-  readonly #grants = new WeakMap<ReferenceResult, Map<number, Readonly<Record<string, readonly string[]>>>>()
+  readonly #declared = new WeakMap<AuthorityRegisters, readonly string[]>()
+
+  /** The program capabilities the log declares at `cutTimeMs`, sorted: what programs may ask for besides the standard words. */
+  declaredCapabilities(cutTimeMs: number): readonly string[] {
+    const { registers } = this.atTime(cutTimeMs)
+    let out = this.#declared.get(registers)
+    if (out === undefined) this.#declared.set(registers, out = Object.freeze([...registers.capabilities.keys()].sort()))
+    return out
+  }
+
+  /**
+   * By evaluation, then by how many rights have ended by the table's time (`expiriesBefore`), and the declared names and the circles it was
+   * made with: these may change and leave the evaluation as it was.
+   */
+  readonly #grants = new WeakMap<ReferenceResult, Map<string, { readonly circles: Circles; readonly table: Readonly<Record<string, readonly string[]>> }>>()
 
   /**
    * Each member's program words at `cutTimeMs` (`LOG_CAPABILITIES`): its capabilities on the page
-   * as actions, the words they grant (`logCapabilitiesOf`), and `agent` for an agent account's devices.
+   * as actions, the words they grant (`logCapabilitiesOf`), `agent` for an agent account's devices, and
+   * each circle it is in by its id.
    */
   grants(cutTimeMs: number): Readonly<Record<string, readonly string[]>> {
     const at = this.atTime(cutTimeMs)
-    const ended = expiriesBefore(at.registers, at.timeMs)
+    const key = `${expiriesBefore(at.registers, at.timeMs)} ${this.declaredCapabilities(cutTimeMs).join()}`, { circles } = at.registers
     let tables = this.#grants.get(at.evaluation)
-    if (tables === undefined) this.#grants.set(at.evaluation, tables = new Map<number, Readonly<Record<string, readonly string[]>>>())
-    const known = tables.get(ended)
-    if (known !== undefined) return known
+    if (tables === undefined) this.#grants.set(at.evaluation, tables = new Map<string, { readonly circles: Circles; readonly table: Readonly<Record<string, readonly string[]>> }>())
+    const known = tables.get(key)
+    if (known?.circles === circles) return known.table
+    const circlesOf = new Map<string, string[]>()
+    for (const [id, circle] of circles) for (const member of circle.keys()) circlesOf.set(member, [...(circlesOf.get(member) ?? []), id])
     const table: Record<string, string[]> = {}
     const principals = authorityPrincipals(at.registers)
     for (const p of [...principals].sort()) {
       const subject = deviceSubjectOf(p)
-      const caps = wordsOf(capsOf(at.state, subject, PAGE, at.timeMs), at.state.accountOf(subject))
+      const caps = wordsOf(capsOf(at.state, subject, PAGE, at.timeMs), at.state.accountOf(subject), at.registers.capabilities)
+      if (caps.includes('read')) caps.push(...(circlesOf.get(subject.slice(4)) ?? []))
       if (caps.length > 0) table[p] = caps
     }
     Object.freeze(table)
-    tables.set(ended, table)
+    tables.set(key, { circles, table })
     return table
   }
 
   /**
    * The standing of a key that has not joined writing `topic` at `cutTimeMs` (`guestStanding`), from
-   * the fact itself: a guest's, or, on a page open to it, a joining member's with its role's words.
+   * the entry itself: a guest's, or, on a page open to it, a joining member's with its role's words.
    */
-  guest(fact: SignedFact, topic: string, cutTimeMs: number, timeMs: number): GuestStanding | undefined {
+  guest(entry: GuestEntry, topic: string, cutTimeMs: number, timeMs: number): GuestStanding | undefined {
     const at = this.atTime(cutTimeMs)
     // A joined device writes as itself: the common case answers from one lookup
-    if (isJoined(at.registers, bytesToHex(fact.author))) return undefined
-    const standing = guestStanding(authorityGenesisOf(this.#genesis), at.registers, fact, topic, timeMs)
+    if (isJoined(at.registers, entry.by)) return undefined
+    const standing = guestStanding(authorityGenesisOf(this.#genesis), at.registers, entry, topic, timeMs)
     if (standing === undefined) return undefined
     const { joins, ...guest } = standing
-    return joins === undefined ? guest : { account: standing.account, joins: { words: wordsOf(joins.caps, standing.account ?? undefined) } }
+    return joins === undefined ? guest : { account: standing.account, joins: { words: wordsOf(joins.caps, standing.account ?? undefined, at.registers.capabilities) } }
   }
 
-  /** Whether `signerHex` holds `decide` on the page at `cutTimeMs` (a member, or a guest by the credential its fact carries). */
+  /** Whether `signerHex` holds `decide` on the page at `cutTimeMs` (a member, or a guest by the credential its entry carries). */
   canDecideDerivation(
     signerHex: string,
     cutTimeMs: number,
-    opts?: { readonly fact?: Pick<SignedFact, 'author' | 'parts' | 'target'>; readonly timeMs?: number },
+    opts?: { readonly entry?: GuestEntry; readonly timeMs?: number },
   ): boolean {
     const at = this.atTime(cutTimeMs)
     return canDecideDerivation(authorityGenesisOf(this.#genesis), at.registers, signerHex, opts)
@@ -402,13 +461,25 @@ export class LogAuthorityView {
 
   /** The account member device `deviceHex` signed in as at `cutTimeMs`, if any. */
   account(deviceHex: string, cutTimeMs: number): string | undefined {
-    return this.atTime(cutTimeMs).registers.accounts.get(deviceHex)
+    return this.atTime(cutTimeMs).registers.accountOf(deviceHex)
   }
 
-  /** Whether fact `factId` was withdrawn (`withdraw`) as of `cutTimeMs`. */
-  withdrawn(factId: string, cutTimeMs: number): boolean {
-    const regs = this.atTime(cutTimeMs).registers
-    return regs.withdrawn.size > 0 && regs.withdrawn.has(factId)
+  /** Whether the entry `id` of `domain` was withdrawn (`withdraw`) as of `cutTimeMs` (now, where absent). */
+  withdrawn(domain: string, id: string, cutTimeMs?: number): boolean {
+    const { withdrawn } = cutTimeMs === undefined ? this.latest().registers : this.atTime(cutTimeMs).registers
+    return withdrawn.size > 0 && withdrawn.has(domainFactKey(domain, id))
+  }
+
+  /** When something of `domain` was withdrawn last. */
+  lastWithdrawalMs(domain: string): number {
+    const { withdrawn } = this.latest().registers
+    return Math.max(...[...factsNamedIn(withdrawn, domain)].map(id => withdrawn.get(domainFactKey(domain, id))!), Number.NEGATIVE_INFINITY)
+  }
+
+  /** The height that settled the entry `id` of `domain` whose content is hidden (`hide`) now; undefined: it is not. */
+  hidden(domain: string, id: string): number | undefined {
+    const { hidden } = this.latest().registers
+    return hidden.size === 0 ? undefined : hidden.get(domainFactKey(domain, id))
   }
 
   isSealed(action: string, resource: string, cutTimeMs: number): boolean {
@@ -416,7 +487,7 @@ export class LogAuthorityView {
   }
 
   reservedTopic(name: string, cutTimeMs: number): boolean {
-    return this.bindings(cutTimeMs).has(name) || this.#genesis.domains.some(d => d.topics.includes(name))
+    return this.atTime(cutTimeMs).registers.bindingOf(name) !== undefined || this.#genesis.domains.some(d => d.topics.includes(name))
   }
 
   bindings(cutTimeMs: number): ReadonlyMap<string, BindRegister> {
@@ -431,7 +502,7 @@ export class LogAuthorityView {
    */
   bindingOfProgram(domain: string, programHash: string): BindRegister | undefined {
     const find = (registers: AuthorityRegisters) => {
-      for (const b of registers.bindings.values()) if (b.domain === domain && b.programHash === programHash) return b
+      for (const bound of registers.bindings.values()) for (const b of [bound, ...bound.earlier ?? []]) if (b.domain === domain && b.programHash === programHash) return b
       return undefined
     }
     const latest = find(this.#latestRegisters())
@@ -451,28 +522,28 @@ export class LogAuthorityView {
     return undefined
   }
 
-  #boundSince: { readonly version: number; readonly byDomain: ReadonlyMap<string, ReadonlyMap<string, number>> } | null = null
+  /** Every binding of `domain` this view knows, one per program: those replaced since and those its base carries too. */
+  replacedBindings(domain: string): readonly BindRegister[] {
+    const out = new Map<string, BindRegister>()
+    const take = (b: BindRegister) => { if (b.domain === domain) out.set(b.programHash, b) }
+    for (const b of this.#base?.programBindings ?? []) if (bindingProgramHash(b) === b.programHash) take(b)
+    for (const [, registers] of this.#snapshots()) for (const b of registers.bindings.values()) take(b)
+    return [...out.values()]
+  }
+
+  /** `boundSince`, for the bindings it was made from. */
+  #since: { readonly bindings: unknown; readonly of: Map<string, ReadonlyMap<string, number>> } = { bindings: undefined, of: new Map() }
 
   /**
-   * When each topic of `domain` is first bound on-log (author time), across the whole timeline;
-   * topics the genesis binds are absent. A command dated before it finds the topic unbound
-   * (`DomainFoldEngine.setBoundSince`). One pass over the timeline per authority change.
+   * When each topic of `domain` is first bound on-log (`BindRegister.boundMs`), a checkpoint's
+   * topics included. A command dated before it finds the topic unbound (`DomainFoldEngine.setBoundSince`).
    */
   boundSince(domain: string): ReadonlyMap<string, number> {
-    if (this.#boundSince?.version !== this.#version) {
-      const initial = new Set([...this.#initial.bindings.values()].map(b => `${b.domain}\0${b.topic}`))
-      const byDomain = new Map<string, Map<string, number>>()
-      for (const [ms, snapshot] of this.#snapshots()) {
-        for (const b of snapshot.bindings.values()) {
-          if (initial.has(`${b.domain}\0${b.topic}`)) continue
-          let times = byDomain.get(b.domain)
-          if (times === undefined) byDomain.set(b.domain, times = new Map<string, number>())
-          if (!times.has(b.topic)) times.set(b.topic, ms)
-        }
-      }
-      this.#boundSince = { version: this.#version, byDomain }
-    }
-    return this.#boundSince.byDomain.get(domain) ?? EMPTY_TIMES
+    const { bindings } = this.#latestRegisters()
+    if (this.#since.bindings !== bindings) this.#since = { bindings, of: new Map() }
+    let out = this.#since.of.get(domain)
+    if (out === undefined) this.#since.of.set(domain, out = new Map([...bindings.values()].flatMap(b => b.domain === domain ? b.topics.map((t, i) => [t, b.boundMs[i]!] as const) : [])))
+    return out
   }
 }
 

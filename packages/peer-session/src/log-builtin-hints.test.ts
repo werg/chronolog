@@ -7,6 +7,8 @@ import { LogBuiltinHints, RECENT_USE_MS } from './log-builtin-hints.js'
 import type { BootResponse, LogSession } from './log-session.js'
 import { machineProvider } from './machine-provider.js'
 import { SQLITE_PROVIDER_ID } from './builtin-providers.js'
+import { written } from './entries.fixture.js'
+import { createLogIdentity } from './log-session.js'
 
 const LOG = 'ab'.repeat(32)
 const hex = (n: number) => n.toString(16).padStart(2, '0').repeat(32)
@@ -16,8 +18,8 @@ const descriptorCas = new ContentAddressedStore({ store: new MemoryBytesStore() 
 const DESCRIPTOR = descriptorCas.putSync(MACHINE_DESCRIPTOR, [], 'public')
 const IMAGE = hex(2), RAM_S1 = hex(3), RAM_S2 = hex(4)
 
-function binding(b: Omit<BindRegister, 'programHash' | 'exportName' | 'initialState' | 'builtins' | 'revision' | 'interpreter' | 'interpreterRef'> & Partial<BindRegister>): BindRegister {
-  const full = { exportName: 'default', builtins: {}, initialState: null, revision: 0, interpreter: DEFAULT_INTERPRETER, interpreterRef: QUICKJS_INTERPRETER_REF, ...b }
+function binding({ topic, ...b }: { readonly topic: string } & Omit<BindRegister, 'topics' | 'programHash' | 'exportName' | 'initialState' | 'builtins' | 'revision' | 'boundMs' | 'sinceMs' | 'interpreter' | 'interpreterRef'> & Partial<BindRegister>): BindRegister {
+  const full = { exportName: 'default', builtins: {}, initialState: null, revision: 0, boundMs: [0], sinceMs: 0, interpreter: DEFAULT_INTERPRETER, interpreterRef: QUICKJS_INTERPRETER_REF, ...b, topics: [topic] }
   return { ...full, programHash: bindingProgramHash(full) }
 }
 
@@ -101,7 +103,7 @@ const vmState = {
 const fetchedRoots = (fetched: readonly { hashes: readonly string[] }[]) => fetched.flatMap(f => f.hashes)
 
 function tail(topic: string): BootResponse {
-  return { deltaEntries: { app: [{ publicFact: { parts: [{ kind: 'command', topic, command: 'run', input: {} }] } }] } } as unknown as BootResponse
+  return { deltaEntries: { app: [written(createLogIdentity(), { logId: 'ab'.repeat(32), domain: 'app', at: 1, commands: [{ topic, command: 'run', input: {} }] })] } } as unknown as BootResponse
 }
 
 describe('page-log builtin hints', () => {
@@ -116,7 +118,7 @@ describe('page-log builtin hints', () => {
     expect(declared.sqliteLoads()).toBe(1)
     expect(declared.builtins.state().find(s => s.key === 'chronolog:sqlite')).toMatchObject({ reason: 'declared', phase: 'ready' })
     // A binding that names its builtins and leaves SQLite out declares none
-    const denied = await hintsFor({ bindings: [binding({ ...sql, builtins: { 'chronolog:crypto': 'crypto@5' } })], cas })
+    const denied = await hintsFor({ bindings: [binding({ ...sql, topic: sql.topics[0]!, builtins: { 'chronolog:crypto': 'crypto@5' } })], cas })
     expect(denied.sqliteLoads()).toBe(0)
   })
 

@@ -5,7 +5,8 @@
  * binding declares derivations this device may run, and the second when this device will run the
  * machine soon (docs/PERFORMANCE.md, "Lazy builtins").
  */
-import { MACHINE_BUILTIN_ID, type BuiltinContent, type BuiltinLoadContext, type BuiltinProvider, type BuiltinUse, type MachineBuiltinDriver } from '@chronolog/materializer'
+import type { BuiltinContent, BuiltinLoadContext, BuiltinProvider, BuiltinUse, MachineBuiltinDriver } from '@chronolog/materializer'
+import { MACHINE_BUILTIN_ID } from '@chronolog/materializer/machine-bridge'
 import { parseCasRef } from '@chronolog/records'
 
 export interface MachineProviderOptions {

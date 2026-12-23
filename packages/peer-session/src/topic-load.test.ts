@@ -1,9 +1,11 @@
 // A device whose page is still in the owner's checkpoint, and a connection that drops when a
 // program first reads one of its topics: the write waits, the rest of the page works, and the
 // device ends in the state every other one has.
+import { TopicPage } from '@chronolog/kernel'
 import { QuickJsSandbox } from '@chronolog/materializer'
-import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
+import { ContentAddressedStore, decodeCasNode, hashCasNode, MemoryBytesStore } from '@chronolog/records'
 import { describe, expect, it, vi } from 'vitest'
+import { stateRootOf } from './domain-tree.js'
 import { notaryPolicy } from './log-anchors.js'
 import { LogApplicationSession } from './log-application.js'
 import { LogService, LogSession, createLog, createLogIdentity } from './log-session.js'
@@ -24,13 +26,13 @@ export default {
   query(state) { return state; },
 };
 `
-const SLACK = 1_000
+const SLACK = 1_000, LARGE = 10
 
 async function page(onTestFinished: (done: () => unknown) => void) {
   const service = createLogIdentity(), owner = createLogIdentity()
   const clock = { ms: 1_700_000_000_000 }
   const now = () => clock.ms
-  const host = new LogService({ identity: service, store: new MemoryBytesStore(), now, autoAnchor: false })
+  const host = new LogService({ identity: service, store: new MemoryBytesStore(), now, autoVote: false })
   const genesis = await createLog(host, {
     creator: owner, finality: notaryPolicy(service.publicKeyHex, { slackMs: SLACK, intervalMs: 0 }),
     domains: [{ domain: 'app', isDefaultDomain: true, topics: ['notes', 'large', 'small'] }],
@@ -53,9 +55,9 @@ async function page(onTestFinished: (done: () => unknown) => void) {
   }
   const settle = async (...apps: readonly LogApplicationSession[]) => {
     for (const app of apps) await app.caughtUp()
-    await host.anchor()
+    await host.vote()
     clock.ms += SLACK + 5_000
-    await host.anchor()
+    await host.vote()
     for (const app of apps) { await app.caughtUp(); await app.caughtUp() }
   }
   return { host, open, settle }
@@ -68,20 +70,33 @@ describe('a topic that is loaded when a program first reads it', () => {
     const { host, open, settle } = await page(done => { context.onTestFinished(async () => { await done() }) })
     const add = async (app: LogApplicationSession, topic: string, input: Record<string, unknown>) => app.submit({ updates: [{ topic, command: 'add', input }] })
     const texts = async (app: LogApplicationSession, topic: string) => (await app.query<Notes>(topic, null)).items.map(i => i.text.slice(0, 20))
-    const root = (app: LogApplicationSession) => app.session.getEngine('app').computeStateRoot()
+    const root = async (app: LogApplicationSession) => {
+      const rows = app.session.getEngine('app').rows()
+      for (const topic of rows.states.keys()) for (const held of [rows.states.raw(topic), rows.results.get(topic)]) if (held instanceof TopicPage) await held.hydrate()
+      return stateRootOf({ rows: () => rows })
+    }
 
     const desk = await open()
-    await (await add(desk, 'large', { text: 'x'.repeat(20 * 1024) })).materialized()
+    // More than comes along with a checkpoint, and no piece of a text like another
+    for (let i = 0; i < LARGE; i++) await (await add(desk, 'large', { text: `${i} ${Array.from({ length: 2_500 }, (_, n) => String(i * 10_000 + n).padStart(8)).join('')}` })).materialized()
     await (await add(desk, 'notes', { text: 'first' })).materialized()
     await settle(desk)
-    const lost = (await desk.session.exportCheckpoint('app'))!.header.topicPages!['large']!.ref.slice('cas:sha256-'.length)
+    const { base, first } = (await desk.session.exportCheckpoint('app'))!
     await desk.publishCheckpoint('app')
+    const lost = new Set<string>(), way = [base.state!.hash]
+    while (way.length > 0) {
+      const hash = way.pop()!, { nodes } = await host.getContent(desk.logId, [hash])
+      lost.add(hash)
+      way.push(...decodeCasNode(nodes.find(node => node.hash === hash)!.encoded).links.filter(link => !lost.has(link)))
+    }
+    for (const node of first) lost.delete(hashCasNode(node))
+    expect(lost.size).toBeGreaterThan(0)
 
     // From here the large topic cannot be fetched
     const fetch = host.getContent.bind(host)
     let down = true, asked = 0
     const spy = vi.spyOn(host, 'getContent').mockImplementation(async (logId, hashes, options) => {
-      if (down && hashes.includes(lost)) { asked++; throw new Error('CONNECTION_LOST') }
+      if (down && hashes.some(hash => lost.has(hash))) { asked++; throw new Error('CONNECTION_LOST') }
       return fetch(logId, hashes, options)
     })
     context.onTestFinished(() => spy.mockRestore())
@@ -108,17 +123,17 @@ describe('a topic that is loaded when a program first reads it', () => {
     down = false
     await written
     expect(outcome).toBe('accepted')
-    expect((await phone.query<Notes>('notes', null)).items).toEqual([{ text: 'first', counted: null }, { text: 'second', counted: 1 }])
+    expect((await phone.query<Notes>('notes', null)).items).toEqual([{ text: 'first', counted: null }, { text: 'second', counted: LARGE }])
     await settle(desk, phone)
-    expect(root(phone)).toBe(root(desk))
+    expect(await root(phone)).toBe(await root(desk))
 
     // And what it keeps and signs is what the others have
     await phone.close()
     const reopened = await open(store)
-    expect(root(reopened)).toBe(root(desk))
+    expect(await root(reopened)).toBe(await root(desk))
     const [published] = await reopened.publishCheckpoint('app')
     const fresh = await open()
     expect(fresh.session.checkpointBaseOf('app')?.throughMs).toBe(published!.throughMs)
-    expect(root(fresh)).toBe(root(desk))
+    expect(await root(fresh)).toBe(await root(desk))
   }, 60_000)
 })

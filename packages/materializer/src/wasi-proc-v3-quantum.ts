@@ -24,22 +24,22 @@ import {
   putBlobDag,
   readBlobDag,
   reconstructMerklePageTree,
-  readBlobDagSync,
   sha1Hex,
+  type BlobDagReader,
   type CasPartition,
   type ContentAddressedStore,
 } from '@chronolog/records'
 import {
-  committedPathOf, listingDigest, topicAnswerDigest, topicQueryKey, DRIVE_FILE_LIST_MAX_FILES, driveTreeCommands, driveTreeDirs, entryTime, getCommittedVfsChildren, getCommittedVfsEntry,
+  committedPathOf, listingDigest, topicAnswerDigest, topicQueryKey, DRIVE_FILE_LIST_MAX_FILES, driveTreeCommands, driveTreeDirs, entryTime, FaultReadAhead, getCommittedVfsChildren, getCommittedVfsEntry,
   isWasmMagic, loadWasiFault, missingInTree, movedInNames, moveKeys, openCommittedVfsFile, PackageMounts, type DriveCommand, type DriveMove,
   isStoredContent, keepContent, keptFile, recordedRead, stageDriveFiles, vfsEntryDigest, wasiDriveRoot, type VfsEntry,
 } from './wasi-proc-v3-vfs.js'
 import { BLOB_FILE_MAX_BYTES, PagedFile, putStagedContent, type PagedFileStore, type StagedContent, type StoredContent } from './paged-file.js'
-import { answering, type GuestCallError, GuestMemory, listFuel, parseJson, readable, refusingCalls } from './guest-memory.js'
+import { answering, type GuestCallError, GuestMemory, leastFuel, listFuel, parseJson, readable, refusingCalls } from './guest-memory.js'
 import { WASM_ENGINE_LIMITS } from './wasm-engine-limits.js'
 import { HostFaultError, isHostAllocationFailure, MissingDependencyError, OperationalTimeoutError, PendingWasmCompileError } from './sandbox-errors.js'
 import {
-  CHRONOLOG_DEVICE, CHRONOLOG_DEVICE_HTTP_MAX_BYTES, CHRONOLOG_DEVICE_UNAUTHORIZED, chronologDeviceHttpAnswer,
+  CHRONOLOG_DEVICE, CHRONOLOG_DEVICE_UNAUTHORIZED, chronologDeviceHttpAnswer,
   chronologDeviceWrite, PendingProcQueryError, type ChronologDeviceReply, type ChronologDeviceRequest,
 } from './wasi-chronolog-device.js'
 import { ChronologFs, type ControlFile, type SourceForks, type SourceWork, type TopicWrite } from './wasi-chronolog-fs.js'
@@ -52,11 +52,13 @@ import {
   installCompiledWasmContinuation, isContinuationAdmitted,
   markPrecompiledContinuationProgram,
   peekWarmContinuationSnapshot,
+  precompileSideModule,
   precompileWasmContinuation,
   residentBytes,
   residentDataView,
   runContinuationParts,
   MAX_LINK_BYTES,
+  maxFrameBytes,
   WASM_CONTINUATION_CHECKPOINT,
   WASM_CONTINUATION_RESIDENT_TRANSFORM,
   WasmContinuationExitSignal,
@@ -71,12 +73,12 @@ import {
   type WasmContinuationTransform,
 } from './wasm-continuation-prototype.js'
 import { WasmModuleRejectedError } from './wasm-instrumentation.js'
-import { completeWasiImports, deferredDynamicLinkImports, DynamicLinkError, DynamicLinker, MAX_LOADED_MODULES, type SideModule } from './wasm-dynamic-linking.js'
+import { completeWasiImports, deferredDynamicLinkImports, DynamicLinkError, DynamicLinker, MAX_CACHED_LIBRARIES, MAX_LOADED_MODULES, type SideModule } from './wasm-dynamic-linking.js'
 import {
   compileWasmContinuation, compileWasmContinuationSide, loadWasmContinuationCompiler, wasmContinuationCompilerLoaded, sideCompileOptions, type WasmContinuationCompileOptions,
 } from './wasm-continuation-compiler.js'
 import {
-  continuationBuildKey, isContinuationBuildOf, sideBuildKey, WASM_CONTINUATION_BUILD_FORMAT, type ProgramBuilds,
+  continuationBuildKey, isContinuationBuildOf, sideBuildKey, WASM_CONTINUATION_BUILD_FORMAT, type ProgramBuilds, type WasiProgramBuilds,
 } from './program-builds.js'
 
 /**
@@ -85,7 +87,7 @@ import {
  *
  * - Stores linear memory in a 4 KiB `MerklePageFile` (`memoryRoot`), writing only dirty 4 KiB
  *   pages per quantum so O(1) CoW forks share unchanged memory pages with zero copying.
- * - Stores the Asyncify unwind stack in a separate CAS blob (`stackRoot`).
+ * - Stores the frames of its calls (`ContinuationFrames`) in a blob of their own (`stackRoot`).
  * - Supports BOTH pure numeric Wasm continuations AND full `wasi_snapshot_preview1` +
  *   `chronolog_proc` continuations (preserving stdout/stderr, stdin stream, `/mnt` VFS overlay,
  *   deterministic inbox events/signals, and cooperative `await_input` suspension across facts!).
@@ -100,7 +102,7 @@ export const WASM_CONTINUATION_CAS_FORMAT = 'chronolog-wasm-continuation-program
 const CONTINUATION_ENTRIES_LIMITS = { maxBytes: 16 * 1024 * 1024, maxNodes: 2_097_152, maxDepth: 4 } as const
 export const MAX_CONTINUATION_ENTRIES = 262_144
 const CONTINUATION_NUMERIC_TYPES: ReadonlySet<unknown> = new Set(['i32', 'i64', 'f32', 'f64'])
-export const WASM_MERKLE_CHECKPOINT_FORMAT = 'chronolog-wasm-merkle-checkpoint/v3' as const
+export const WASM_MERKLE_CHECKPOINT_FORMAT = 'chronolog-wasm-merkle-checkpoint/v4' as const
 const CHECKPOINT_PAGE_SIZE = 4096 as const
 const CAS_REF_RE = /^cas:sha256-[0-9a-f]{64}$/u
 /** The most of one step's output to a stream that the step holds: of more, the last part. */
@@ -189,6 +191,12 @@ type TopicWrites = Record<string, TopicWrite[]>
  */
 const STEP_WRITES_LIMITS = { maxBytes: 57_344, maxNodes: 7168, maxDepth: 32 }
 const STEP_WRITES_ENOUGH = { ...STEP_WRITES_LIMITS, maxBytes: 16_384, maxNodes: 2048 }
+/**
+ * The drive paths a step changes before the program goes on in the next one. The fold applies a
+ * step's changes in one call, whose budget (a domain's `factFuel`) takes some 1,300 files where
+ * the domain names none, and refuses the whole step past it.
+ */
+const STEP_PATHS_ENOUGH = 800
 const writesFit = (writes: TopicWrites, limits: typeof STEP_WRITES_LIMITS): boolean => {
   try { canonicalJson(writes as unknown as JsonValue, limits) } catch (error) {
     if (error instanceof ProtocolError) return false
@@ -240,8 +248,8 @@ interface StoredWasiHostState {
 /** Whether every file `state` keeps has its content among the checkpoint's `links`, or is opened again where it is. */
 function keepsItsFiles(state: StoredWasiHostState, links: ReadonlySet<string>): boolean {
   return [...Object.values(state.overlayFiles), ...[...state.src?.files ?? [], ...(state.src?.forks ?? []).flatMap(fork => fork.files)].flatMap(file => file.content ?? [])].every(content => isStoredContent(content, links)) &&
-    (state.openFds ?? []).every(fd => fd.builtin !== undefined || fd.directory === true || (fd.content !== undefined ? isStoredContent(fd.content, links)
-      : !fd.dirty && (fd.path.startsWith('/pkg/') || ChronologFs.split(fd.path) !== null)))
+    (state.openFds ?? []).every(fd => fd.content !== undefined ? isStoredContent(fd.content, links)
+      : fd.builtin !== undefined || fd.directory === true || (!fd.dirty && (fd.path.startsWith('/pkg/') || ChronologFs.split(fd.path) !== null)))
 }
 
 interface StoredTerminal {
@@ -276,6 +284,7 @@ interface StoredMerkleCheckpoint {
   readonly linkRoot?: string
   /** The process's `/tmp` (`chronolog-proc-tmp/v2`), when it holds anything. */
   readonly tmpRoot?: string
+  /** A WASI process's host state: here, or as a blob where the checkpoint would grow too large. */
   readonly wasiState?: StoredWasiHostState
   readonly wasiStateRoot?: string
 }
@@ -289,7 +298,7 @@ export interface WasiProcV3QuantumSpawn {
   readonly argv: readonly string[]
   readonly env: Readonly<Record<string, string>>
   readonly cwd: string
-  /** Its package's `tool.limits.maxFuel`: its budget when less than what the parent has left. */
+  /** The least of its package's `tool.limits.maxFuel` and the fuel it is started with: its budget when less than what the parent has left. */
   readonly maxFuel?: number
   /** Its standard streams that are ends of pipes between processes (the others are the job's). */
   readonly stdio?: readonly SharedStdio[]
@@ -387,10 +396,12 @@ export async function putWasmContinuationProgram(
 /**
  * Programs read from each store, by partition and ref: a resident process resumes the same
  * program at every step and restarts a step after each fault, and a large one (CPython's is
- * 24 MiB) is read and reassembled from its blob only once. Scoped to the store, which already
- * holds the bytes under the same access, and to its last four programs.
+ * 24 MiB) is read and reassembled from its blob only once. So is each library it loaded: a step reads
+ * them all, dozens for one that imports scipy, so the bound is their bytes. Scoped to the store, which
+ * already holds the bytes under the same access.
  */
 const readPrograms = new WeakMap<ContentAddressedStore, Map<string, WasmContinuationProgram>>()
+const READ_PROGRAM_BYTES = 256 * 1024 * 1024
 
 function readProgram(cas: ContentAddressedStore, programRef: string, partition: CasPartition | 'any'): WasmContinuationProgram | undefined {
   const key = `${partition}:${programRef}`
@@ -408,7 +419,13 @@ function keepProgram(cas: ContentAddressedStore, programRef: string, partition: 
   let programs = readPrograms.get(cas)
   if (programs === undefined) readPrograms.set(cas, programs = new Map<string, WasmContinuationProgram>())
   programs.set(`${partition}:${programRef}`, program)
-  if (programs.size > 8) programs.delete(programs.keys().next().value!)
+  let bytes = 0
+  for (const kept of programs.values()) bytes += kept.bytes.byteLength
+  for (const [key, kept] of programs) {
+    if (bytes <= READ_PROGRAM_BYTES || kept === program) break
+    programs.delete(key)
+    bytes -= kept.bytes.byteLength
+  }
   return program
 }
 
@@ -915,15 +932,6 @@ function continuationProfile(value: unknown): ContinuationProfile {
   return { compiler: p.compiler, polls: p.polls, optimize: p.optimize }
 }
 
-/** A stored side module build, read synchronously inside `dlopen`: a missing node interrupts the step, which runs again once it is fetched. */
-function storedSideBuild(cas: ContentAddressedStore, manifestHash: string, partition: CasPartition | 'any'): WasmContinuationProgram {
-  const missing = (hash: string): never => { throw new MissingDependencyError(hash, 'cas') }
-  const node = cas.getSync(manifestHash, partition) ?? missing(manifestHash)
-  const parsed = continuationManifest(node)
-  const entries = continuationEntries(readBlobDagSync(cas, parseCasRef(parsed.entriesRef!), partition, missing))
-  return continuationProgram(parsed, readBlobDagSync(cas, parseCasRef(parsed.moduleRef!), partition, missing), entries)
-}
-
 /**
  * The continuation program `compileWasmContinuation(source, options)` gives, without compiling it
  * when `builds` holds it (`ProgramBuilds`: this device's builds, the claims it trusts): a found
@@ -965,33 +973,63 @@ export async function buildContinuationProgram(options: {
 }
 
 /**
- * Side module builds by key (`sideBuildKey`), in memory: every executing replica derives the same
- * program from the same bytes, so a build is made once per replica, and once per device across
- * runs when `builds` keeps it.
+ * Side module builds this process compiled, by key (`sideBuildKey`), in memory: every executing
+ * replica derives the same program from the same bytes, so a build is made once per replica, and
+ * once per device across runs when `builds` keeps it.
  */
 const sideBuilds = new Map<string, WasmContinuationProgram>()
 /** Builds compiled here that no run has kept yet (one that compiled it was interrupted): the next run keeps them. */
 const unkept = new Set<string>()
+/**
+ * Builds taken instead of compiled, with the stored program each came from: apart from those made
+ * here, so a run gets one only when its own builds name that program again.
+ */
+const takenSideBuilds = new Map<string, { readonly root: string; readonly program: WasmContinuationProgram }>()
+const NO_PINS: ReadonlyMap<string, string> = new Map()
 
-/** Forget the side module builds made in this process (tests of `ProgramBuilds`). */
+/** Forget the side module builds of this process (tests of `ProgramBuilds`). */
 export function clearSideBuilds(): void {
   sideBuilds.clear()
   unkept.clear()
+  takenSideBuilds.clear()
 }
-function buildSide(main: WasmContinuationProgram, side: SideModule, cas: ContentAddressedStore, partition: CasPartition,
-  builds: ProgramBuilds | undefined, compiled: Map<string, WasmContinuationProgram>): WasmContinuationProgram {
-  const key = sideBuildKey(main, side.hash)
-  let built = sideBuilds.get(key)
-  if (built === undefined) {
-    const stored = builds?.find(key)
-    if (stored !== undefined) {
-      // A stored build that does not parse, or is another build, is not taken: it never fails the
-      // dlopen or stalls the step. Only a node this device has not fetched yet stops it.
-      let taken: WasmContinuationProgram | undefined
-      try { taken = storedSideBuild(cas, stored, partition === 'public' ? 'public' : 'any') } catch (error) { if (error instanceof MissingDependencyError) throw error }
-      if (taken !== undefined && isContinuationBuildOf(taken, side.hash, sideCompileOptions(main))) built = taken
-    }
+
+/**
+ * The side module builds of one step, over its attempts. A `dlopen` cannot wait, so the first one
+ * that needs a build nothing here holds stops the step, which asks `builds` for it (the build the
+ * run's packages pin, `pinned`, this device's own, or a claimed one it trusts), fetches it whole,
+ * and starts again. Without one it compiles the module, which takes minutes for a large one.
+ */
+class StepSideBuilds {
+  /** What was asked for: the build to take, or null for one to compile. */
+  readonly #answers = new Map<string, WasmContinuationProgram | null>()
+  /** Compiled here and not kept yet, by build key. */
+  readonly #made = new Map<string, WasmContinuationProgram>()
+  readonly #readPart: CasPartition | 'any'
+  constructor(
+    readonly builds: WasiProgramBuilds | undefined, readonly pinned: ReadonlyMap<string, string>,
+    readonly cas: ContentAddressedStore, readonly partition: CasPartition,
+  ) { this.#readPart = partition === 'public' ? 'public' : 'any' }
+
+  /** Before the step's first attempt: the builds earlier steps took that this one may take too, so its `dlopen`s need not stop it. */
+  async prepare(): Promise<void> {
+    if (this.builds === undefined && this.pinned.size === 0) return
+    await Promise.all([...takenSideBuilds].map(async ([key, { root, program }]) => {
+      if (await this.#find(key) === root) this.#answers.set(key, program)
+    }))
+  }
+
+  take(main: WasmContinuationProgram, side: SideModule): WasmContinuationProgram {
+    const key = sideBuildKey(main, side.hash)
+    let built = sideBuilds.get(key)
     if (built === undefined) {
+      if (this.builds !== undefined || this.pinned.has(key)) {
+        const answer = this.#answers.get(key)
+        if (answer === undefined) {
+          throw new PendingWasmCompileError(async () => { this.#answers.set(key, await this.#load(key, main, side.hash)) }, () => { this.#answers.set(key, null) })
+        }
+        if (answer !== null) return answer
+      }
       // Browsers can run dynamic programs without shipping Binaryen. Only a genuine build
       // miss needs it. Restart from the same checkpoint and meter after the async import.
       if (!wasmContinuationCompilerLoaded()) {
@@ -1001,18 +1039,55 @@ function buildSide(main: WasmContinuationProgram, side: SideModule, cas: Content
           }
         }, () => { throw new HostFaultError('side module compiler requires asynchronous loading') })
       }
+      perfCount('wasm-continuation.side-build')
       built = compileWasmContinuationSide(main, side.bytes)
+      sideBuilds.set(key, built)
       unkept.add(key)
+      if (sideBuilds.size > MAX_CACHED_LIBRARIES) {
+        const oldest = sideBuilds.keys().next().value!
+        sideBuilds.delete(oldest)
+        unkept.delete(oldest)
+      }
     }
-    sideBuilds.set(key, built)
-    if (sideBuilds.size > 64) {
-      const oldest = sideBuilds.keys().next().value!
-      sideBuilds.delete(oldest)
-      unkept.delete(oldest)
+    if (unkept.has(key)) this.#made.set(key, built)
+    return built
+  }
+
+  async #find(key: string): Promise<string | undefined> {
+    const pinned = this.pinned.get(key), ref = this.builds === undefined ? pinned : await this.builds.find(key, pinned)
+    return ref === undefined ? undefined : CAS_REF_RE.test(ref) ? parseCasRef(ref) : ref
+  }
+
+  /**
+   * The build to take for `key`, compiled by the engine: none when there is none, or it is another
+   * build than the key names. A claimed build is on the log, so one that is not here yet stops the
+   * step until it is. A pinned one is only its image's promise: a host that lacks it costs a compile.
+   */
+  async #load(key: string, main: WasmContinuationProgram, sideHash: string): Promise<WasmContinuationProgram | null> {
+    const root = await this.#find(key)
+    if (root === undefined) return null
+    let program: WasmContinuationProgram
+    try { program = await readContinuationProgram(this.cas, casRef(root), this.#readPart) } catch (error) {
+      if (error instanceof MissingDependencyError && this.pinned.get(key) !== casRef(root)) throw error
+      return null
+    }
+    if (!isContinuationBuildOf(program, sideHash, sideCompileOptions(main))) return null
+    await precompileSideModule(program)
+    perfCount('wasm-continuation.side-build-taken')
+    takenSideBuilds.delete(key)
+    takenSideBuilds.set(key, { root, program })
+    if (takenSideBuilds.size > MAX_CACHED_LIBRARIES) takenSideBuilds.delete(takenSideBuilds.keys().next().value!)
+    return program
+  }
+
+  /** What the step compiled outlives it: the next `dlopen` of the same build, here or elsewhere, takes it. */
+  async keep(): Promise<void> {
+    if (this.builds === undefined) return
+    for (const [key, side] of this.#made) {
+      await this.builds.built(key, await putWasmContinuationProgram(this.cas, side, this.partition), WASM_CONTINUATION_BUILD_FORMAT)
+      unkept.delete(key)
     }
   }
-  if (unkept.has(key)) compiled.set(key, built)
-  return built
 }
 
 /**
@@ -1341,10 +1416,10 @@ interface QuantumFd {
   readonly kind: BuiltinFd | 'dir' | 'file'
   /** Where it is open: a rename moves it with its file. */
   path: string
-  /** The answer of `/dev/chronolog`. */
+  /** The answer of `/dev/chronolog`; what `content` holds comes after it. */
   data: Uint8Array
-  /** A file's content. */
-  readonly content?: PagedFile
+  /** A file's content, or the stored body of an answer. */
+  content?: PagedFile
   /** A `/pkg` or `/src`/`/db`/`/www`/`/sys` file, unchanged: a checkpoint opens it again where it is, and never copies it. */
   inPlace?: boolean
   /** For a control file, what it commands: sent on sync, on close and when the process ends. */
@@ -1370,7 +1445,7 @@ const sharesStdio = (child: ExtDescriptors<QuantumFd>): boolean =>
   STDIO_KINDS.every((kind, fd) => child.handles.has(fd) || !child.files.has(fd) || child.files.get(fd)!.kind === kind)
 /** Children one quantum may start as processes (each is a proc-tree process of its own). */
 const MAX_SPAWNS_PER_QUANTUM = 16
-const fdSize = (entry: QuantumFd): number => entry.content?.byteLength ?? entry.data.byteLength
+const fdSize = (entry: QuantumFd): number => entry.data.byteLength + (entry.content?.byteLength ?? 0)
 
 const ERRNO_FBIG = 22
 const ERRNO_NOTCAPABLE = 76
@@ -1462,7 +1537,16 @@ async function writeProcTmp(cas: ContentAddressedStore, tmp: ProcTmp, partition:
 /** The root directory, the one path outside the drive and the packages. */
 const ROOT_DIR: VfsEntry = { kind: 'dir', path: '/', ino: 1 }
 
-/** A valid `chronolog_proc.await_http` request (`chronolog-http/v2`), or null. */
+const HTTP_REQUEST_KEYS = ['format', 'id', 'url', 'also', 'accept', 'method', 'body', 'bodyRef', 'secret']
+/** The most addresses one request names. */
+const HTTP_MAX_ADDRESSES = 64
+const siteOf = (url: string): string | undefined => /^https:\/\/[^/?#\\]+/u.exec(url)?.[0].toLowerCase()
+
+/**
+ * A valid `chronolog_proc.await_http` request (`chronolog-http/v2`), or null. `also` names more
+ * addresses to GET with `url`, each once and all of its site: the owner approves a site, and one
+ * receipt answers all of them. `accept` is the one request header a program sets.
+ */
 function httpWaitRequest(value: unknown): (Record<string, JsonValue> & { readonly id: string }) | null {
   const request = value as Record<string, JsonValue> | null
   if (request === null || typeof request !== 'object' || Array.isArray(request) ||
@@ -1474,8 +1558,15 @@ function httpWaitRequest(value: unknown): (Record<string, JsonValue> & { readonl
       (request.method === 'GET' && (request.body !== undefined || request.bodyRef !== undefined)) ||
       (request.bodyRef !== undefined && (typeof request.bodyRef !== 'string' || !CAS_REF_RE.test(request.bodyRef))) ||
       (request.secret !== undefined && typeof request.secret !== 'string') ||
-      Object.keys(request).some(key => !['format', 'id', 'url', 'method', 'body', 'bodyRef', 'secret'].includes(key)) ||
+      (request.accept !== undefined && (typeof request.accept !== 'string' || !/^[A-Za-z0-9*+./;=, -]{1,128}$/u.test(request.accept))) ||
+      Object.keys(request).some(key => !HTTP_REQUEST_KEYS.includes(key)) ||
       utf8(canonicalJson(request)).length > 8192) return null
+  if (request.also !== undefined) {
+    const { url, also } = request, site = siteOf(url)
+    if (request.method !== 'GET' || request.secret !== undefined || site === undefined || !Array.isArray(also) ||
+        also.length < 1 || also.length >= HTTP_MAX_ADDRESSES || also.includes(url) || new Set(also).size !== also.length ||
+        !also.every(other => typeof other === 'string' && siteOf(other) === site)) return null
+  }
   return { ...request, id: request.id }
 }
 
@@ -1484,7 +1575,7 @@ function mountPath(sub: string): string {
 }
 
 /**
- * What `chunks` add from the `from`th on, as text. Text is itself. Bytes that are no UTF-8 are shown
+ * What `chunks` add from the `from`th on, as text. Text is itself, U+FEFF at its start too. Bytes that are no UTF-8 are shown
  * as a terminal shows them, with U+FFFD, as the Encoding Standard defines it for every engine: a
  * process's state and its parent carry its output as text, and its files and pipes have the bytes.
  * Unless the text `ended`, a character still incomplete is left to the step that completes it.
@@ -1496,7 +1587,7 @@ function terminalText(chunks: readonly Uint8Array[], from: number, ended: boolea
     return decodeUtf8(added)
   } catch (error) {
     if (!(error instanceof CanonicalError)) throw error
-    const decoder = new TextDecoder()
+    const decoder = new TextDecoder('utf-8', { ignoreBOM: true })
     decoder.decode(before, { stream: true })
     return decoder.decode(added, { stream: !ended })
   }
@@ -1510,10 +1601,10 @@ function lastBytes(bytes: Uint8Array, max: number): Uint8Array {
   return bytes.subarray(at)
 }
 
-/** The last `max` UTF-16 units of `text`, never from inside a surrogate pair, nor from a byte order mark. */
+/** The last `max` UTF-16 units of `text`, never from inside a surrogate pair. */
 function lastText(text: string, max: number): string {
   const at = text.length - max
-  return text.slice(/^[\udc00-\udfff]/u.test(text.slice(at, at + 1)) ? at + 1 : at).replace(/^\ufeff+/u, '')
+  return text.slice(/^[\udc00-\udfff]/u.test(text.slice(at, at + 1)) ? at + 1 : at)
 }
 
 /** What a process wrote to one stream: before this step, as its checkpoint kept it, and in it. */
@@ -1786,7 +1877,7 @@ function buildQuantumWasiHost(init: {
   }
   // No prototype: a topic may have any name
   const writes: TopicWrites = Object.create(null) as TopicWrites
-  let writtenEnough = false
+  let writtenEnough = false, changedEnough = false
   let stopNext = (): void => {}
   const stageWrites = (topic: string, list: readonly TopicWrite[], ended: boolean): number => {
     const all = [...writes[topic] ?? [], ...list]
@@ -2158,6 +2249,12 @@ function buildQuantumWasiHost(init: {
   let phaseLinks = 0
   const atPhaseStart = (sub: string): boolean => !sealedGone.has(sub) && (sealedPresent.has(sub) || (treeRoot === null
     ? Object.hasOwn(init.state.overlayFiles, sub) || (init.state.overlayDirs ?? []).includes(sub) : lookup(sub) !== null))
+  /** Call after a change to the drive: a step that has enough of them stops at the program's next stop. */
+  const pathChanged = (): void => {
+    if (changedEnough || sealed.length + quantumWritten.size + quantumDeleted.size + quantumDirs.size < STEP_PATHS_ENOUGH) return
+    changedEnough = true
+    stopNext()
+  }
   /** Take the file at `sub` off the drive: a `delete` is staged when it was there as the phase began. */
   const driveRemoveFile = (sub: string): void => {
     overlay.delete(sub)
@@ -2166,6 +2263,7 @@ function buildQuantumWasiHost(init: {
     quantumWritten.delete(sub)
     if (atPhaseStart(sub)) quantumDeleted.add(sub)
     flushedPaths.delete(sub)
+    pathChanged()
   }
   /** The commands for what the step did in its current phase; `blobs` receives the files by reference. */
   const phaseCommands = (blobs: StagedContent[], inlineBytes?: number): DriveCommand[] => {
@@ -2291,6 +2389,7 @@ function buildQuantumWasiHost(init: {
     quantumDeleted.delete(sub)
     if (treeRoot === null) flushedPaths.add(sub)
     entry.dirty = false
+    pathChanged()
     return 0
   }
   const syncFd = (fd: number): number => {
@@ -2360,10 +2459,11 @@ function buildQuantumWasiHost(init: {
           : command !== undefined && [0, 1, 2].every(fd => !child.handles.has(fd)) && child.passed.size === 0 ? [] : null
         if (command !== undefined && stdio !== null) {
           if (spawned.length >= MAX_SPAWNS_PER_QUANTUM) return 6
+          const commandFuel = leastFuel(command.maxFuel, options.maxFuel)
           spawned.push({
             pid: child.pid, command: name!, argv: args,
             env: { ...command.defaults, ...(options.env ?? init.state.env) }, cwd: options.cwd ?? init.state.cwd,
-            ...(command.maxFuel !== undefined ? { maxFuel: command.maxFuel } : {}),
+            ...(commandFuel !== undefined ? { maxFuel: commandFuel } : {}),
             ...(stdio.length > 0 ? { stdio } : {}),
           })
           return { exitCode: 0, running: true }
@@ -2372,12 +2472,13 @@ function buildQuantumWasiHost(init: {
         if (typeof program === 'number') return program
         if (!program) return 44
         // The synchronous child gets its own execution frame but the same scoped drive, open
-        // descriptions and output streams. Its fuel is its package's budget when that is less than
-        // what the parent has left, else the rest of the parent's.
+        // descriptions and output streams. Its fuel is the least of its package's budget, the one
+        // it is started with and what the parent has left.
         const parent = { memory: guest.exported, fuel, fds, ext, nextFd, argBytes, envBytes, lastOut, keepResult }
         const left = parent.fuel.value as bigint
-        const own = program.maxFuel !== undefined && BigInt(program.maxFuel) < left
-        const budget = own ? BigInt(program.maxFuel) : left
+        const maxFuel = leastFuel(program.maxFuel, options.maxFuel)
+        const own = maxFuel !== undefined && BigInt(maxFuel) < left
+        const budget = own ? BigInt(maxFuel) : left
         const childExt = makeExt(child)
         const dl = deferredDynamicLinkImports()
         const childImports: WebAssembly.Imports = {
@@ -2706,14 +2807,16 @@ function buildQuantumWasiHost(init: {
         }
         return 0
       }
-      if (entry?.kind === 'chronolog' && entry.http !== undefined && entry.offset >= entry.data.byteLength) {
+      if (entry?.kind === 'chronolog' && entry.http !== undefined && entry.offset >= fdSize(entry)) {
         // An HTTP call waits, like `await_http`, until the owner's receipt is delivered.
         const receipt = takeHttpReceipt(entry.http.id as string)
         if (receipt === null) {
           httpRequest = { ...entry.http, id: entry.http.id as string }
           return 6 // AGAIN: the process suspends at its next poll point with waitReason http:<id>
         }
-        entry.data = chronologDeviceHttpAnswer(receipt, httpBody, bytes => bytesToHex(sha256Sync(bytes)))
+        const { data, body } = chronologDeviceHttpAnswer(receipt, openHttpBody, wholeBlob, bytes => bytesToHex(sha256Sync(bytes)))
+        entry.data = data
+        if (body !== undefined) entry.content = PagedFile.over(body, pageStore)
         entry.offset = 0
         delete entry.http
       }
@@ -2721,8 +2824,9 @@ function buildQuantumWasiHost(init: {
       const { parts, total } = guest.pieces(iovsPtr, iovsLen, Math.max(0, fdSize(entry) - entry.offset), pay)
       chargeCall(total)
       for (const part of parts) {
-        if (entry.content !== undefined) entry.content.readInto(entry.offset, part)
-        else part.set(entry.data.subarray(entry.offset, entry.offset + part.byteLength))
+        const head = entry.data.subarray(entry.offset, entry.offset + part.byteLength)
+        part.set(head)
+        entry.content?.readInto(entry.offset + head.byteLength - entry.data.byteLength, part.subarray(head.byteLength))
         entry.offset += part.byteLength
       }
       dv().setUint32(nreadPtr >>> 0, total, true)
@@ -2996,6 +3100,7 @@ function buildQuantumWasiHost(init: {
       overlayDirs.add(sub)
       quantumDirs.add(sub)
       deleted.delete(sub)
+      pathChanged()
       return 0
     },
     path_unlink_file: (dirFd: number, pathPtr: number, pathLen: number) => {
@@ -3055,6 +3160,7 @@ function buildQuantumWasiHost(init: {
       linkedDirs.delete(sub)
       deleted.add(sub)
       if (atPhaseStart(sub)) quantumDeleted.add(sub) // a directory there as the phase began
+      pathChanged()
       return 0
     },
     // A rename never crosses between `/tmp` and the drive (EXDEV: the caller copies). On the drive, a
@@ -3117,6 +3223,7 @@ function buildQuantumWasiHost(init: {
         for (const paths of [overlay, deleted, overlayDirs, linked, linkedDirs, flushedPaths, sealedPresent, sealedGone] as (Map<string, unknown> | Set<string>)[]) moveKeys(paths, fromSub, toSub)
         detachFds(to)
         moveFds(from, to)
+        pathChanged()
         return 0
       }
       const file = driveFile(fromSub, src)
@@ -3261,13 +3368,14 @@ function buildQuantumWasiHost(init: {
     const [receipt] = inbox.splice(i, 1)
     return receipt!.data!
   }
-  // A response body stored as a blob, read whole once its size is known to fit.
-  const httpBody = (ref: string): Uint8Array | null => {
+  // A response body stored as a blob.
+  const openHttpBody = (ref: string): BlobDagReader => {
     const hash = parseCasRef(ref)
-    const reader = openBlobDagSync(cas, hash, partition, missingInTree(hash))
-    if (reader.byteLength > CHRONOLOG_DEVICE_HTTP_MAX_BYTES) return null
-    const bytes = new Uint8Array(reader.byteLength)
-    reader.readInto(0, bytes)
+    return openBlobDagSync(cas, hash, partition, missingInTree(hash))
+  }
+  const wholeBlob = (blob: BlobDagReader): Uint8Array => {
+    const bytes = new Uint8Array(blob.byteLength)
+    blob.readInto(0, bytes)
     return bytes
   }
   const STAGE_ERRORS: Readonly<Record<number, string>> = {
@@ -3431,7 +3539,7 @@ function buildQuantumWasiHost(init: {
   return {
     imports: callsOf(ext),
     bindMemory: (m, counter, resident, stop) => { guest.exported = m; fuel = counter; guest.residency = resident; stopNext = stop },
-    shouldYield: () => wantInputYield || httpRequest !== null || writtenEnough,
+    shouldYield: () => wantInputYield || httpRequest !== null || writtenEnough || changedEnough,
     boundarySignal,
     readFile: libraryFile,
     cwd: () => init.state.cwd,
@@ -3588,8 +3696,10 @@ interface ExecuteWasiProcV3QuantumOptions {
   readonly queriesLog?: boolean
   /** Answers a topic query in the view the step runs in, as for a one-shot run. */
   readonly queryTopic?: (topic: string, query: JsonValue) => Promise<TopicAnswer>
-  /** Side module builds kept beyond this run (`ProgramBuilds`). */
-  readonly builds?: ProgramBuilds
+  /** Side module builds kept beyond this run (`WasiProgramBuilds`). */
+  readonly builds?: WasiProgramBuilds
+  /** The builds the descriptor's packages pin (`tool.builds`), by build key. */
+  readonly pinnedBuilds?: ReadonlyMap<string, string>
   /**
    * How a resident program (`residency: true`) resumes from its checkpoint's memory: `lazy` (the
    * default) fills each page when the run first touches it, `eager` loads the whole image first.
@@ -3646,9 +3756,18 @@ interface StepQueries {
   readonly content?: { readonly ahead: ContentAhead; readonly ask: (query: ContentQuery) => Promise<TopicAnswer> }
 }
 
+/**
+ * What the last steps stopped for, by the process's state and packages before them. A step is previewed, then run
+ * for its operation: the second run loads what the first one stopped for before it begins, since a
+ * large step's content does not all stay in memory between the two (`retainReads`).
+ */
+const stepStops = new Map<string, readonly MissingDependencyError[]>()
+const STEPS_REMEMBERED = 16
+
 /** One step's attempts: absent pages met where the run cannot stop and go on end an attempt. */
 interface QuantumAttempts {
   lazyRestarts: number
+  readonly sides: StepSideBuilds
 }
 
 export async function executeWasiProcV3Quantum(options: ExecuteWasiProcV3QuantumOptions): Promise<QuantumResult> {
@@ -3662,11 +3781,27 @@ export async function executeWasiProcV3Quantum(options: ExecuteWasiProcV3Quantum
     allowed: options.queriesLog === true, answers: new Map(),
     ...(partition === 'public' || queryTopic === undefined ? {} : { content: { ahead: new ContentAhead(cas), ask: async (query: ContentQuery) => queryTopic('$content', query) } }),
   }
-  const attempts: QuantumAttempts = { lazyRestarts: 0 }
+  const attempts: QuantumAttempts = { lazyRestarts: 0, sides: new StepSideBuilds(options.builds, options.pinnedBuilds ?? NO_PINS, cas, partition) }
+  const faults = new FaultReadAhead(cas, readPart, treeRoot, options.packages ?? {})
+  const stopsKey = JSON.stringify([readPart, options.programRef, treeRoot, options.quantum.checkpointRoot ?? null, options.packages ?? {}])
+  const load = async (error: MissingDependencyError): Promise<boolean> => {
+    if (!await loadWasiFault(cas, error, readPart, hydrated)) return false
+    await faults.after(error)
+    return true
+  }
+  const stoppedFor: MissingDependencyError[] = []
   try {
+    const before = stepStops.get(stopsKey) ?? []
+    // What a stop reads ahead is found through the packages
+    if (before.length > 0) await cas.ensureLoadedMany(Object.values(options.packages ?? {}).map(ref => parseCasRef(ref)), readPart).catch(() => undefined)
+    for (const error of before) {
+      // What cannot be loaded now, the step stops for again if it reads it
+      if (await load(error).catch(() => false)) stoppedFor.push(error)
+    }
     // What a step stops for says what this device holds. Content it lacked is progress each time; a
     // compile or a page may be missing again. Its queries are counted by the step.
     let lost = { hash: '', times: 0 }
+    await attempts.sides.prepare()
     for (let stops = 0; stops < 256;) {
       try {
         return await runQuantum(options, { cas, partition: readPart, treeRoot, reads: { entries: {}, dirs: {}, log: [], pure: true } }, queries, attempts)
@@ -3682,12 +3817,17 @@ export async function executeWasiProcV3Quantum(options: ExecuteWasiProcV3Quantum
         }
         if (!(error instanceof MissingDependencyError)) throw error
         lost = { hash: error.hash, times: error.hash === lost.hash ? lost.times + 1 : 1 }
-        if (lost.times > 8 || !await loadWasiFault(cas, error, readPart, hydrated)) throw error
+        if (lost.times > 8 || !await load(error)) throw error
+        perfCount('wasi-proc-v3.fault-restart')
+        stoppedFor.push(error)
       }
     }
     throw new Error('WASI_PROC_V3_MAX_ATTEMPTS_EXCEEDED')
   } finally {
     release()
+    stepStops.delete(stopsKey)
+    if (stoppedFor.length > 0) stepStops.set(stopsKey, stoppedFor)
+    if (stepStops.size > STEPS_REMEMBERED) stepStops.delete(stepStops.keys().next().value!)
   }
 }
 
@@ -3802,8 +3942,6 @@ async function runQuantum(
   /** After a lazy resume: the pages the run never touched (`absent` of the runtime's result). */
   const untouched: { pages?: Uint8Array | undefined } = {}
   const storedLibraries = new Map<string, WasmContinuationProgram>()
-  /** Side modules this run compiled, by build key: kept (`ProgramBuilds.built`) once the run ends. */
-  const compiledSides = new Map<string, WasmContinuationProgram>()
   let prevMemoryRoot: string | null = null
   let prevMemory: PreviousMemory | null = null
   let lazyMemory: ReturnType<typeof lazyMerkleMemory> | undefined
@@ -3857,8 +3995,15 @@ async function runQuantum(
       prevCheckpointMemory = image
     }
     const stackHash = parseCasRef(ckpt.stackRoot)
-    const stackNode = await cas.get(stackHash, readPart)
-    if (stackNode === null) throw new MissingDependencyError(stackHash, 'cas')
+    let frames: Uint8Array | null
+    try {
+      frames = await readBlobDag(cas, stackHash, readPart, { canonical: true, maxBytes: maxFrameBytes(program) })
+    } catch (error) {
+      if (error instanceof CasMissingNodeError) return missingInTree(stackHash)(error.hash)
+      if (error instanceof Error && /^CAS_BLOB_(CANONICAL_INVALID|READ_LIMIT_EXCEEDED)$/u.test(error.message)) return { output: { rejected: 'wasi:invalid_checkpoint' }, reads }
+      throw error
+    }
+    if (frames === null) return missingInTree(stackHash)(stackHash)
     prevStepIndex = Number(BigInt(ckpt.index ?? '0'))
     if (typeof ckpt.cumulativeFuelUsed !== 'string' || !/^[0-9]{1,20}$/u.test(ckpt.cumulativeFuelUsed)) {
       return { output: { rejected: 'wasi:invalid_checkpoint' }, reads }
@@ -3914,6 +4059,7 @@ async function runQuantum(
       link = (row as CborValue[])[0] as Uint8Array
       for (const ref of refs as string[]) {
         const side = await readContinuationProgram(cas, ref, readPart)
+        await precompileSideModule(side)
         storedLibraries.set(side.sourceHash, side)
       }
     }
@@ -3929,7 +4075,7 @@ async function runQuantum(
       BigInt(ckpt.cumulativeFuelUsed),
       // A lazy resume fills memory from `lazyMemory` instead
       prevCheckpointMemory ?? new Uint8Array(0),
-      stackNode.bytes,
+      frames,
       base64ToBytes(ckpt.globalsBase64!),
       ...(link !== undefined ? [link] : []),
     ]
@@ -4044,7 +4190,7 @@ async function runQuantum(
             readFile: wasiHost.readFile,
             cwd: wasiHost.cwd,
             libraryPath: wasiHost.libraryPath,
-            build: side => buildSide(program, side, cas, partition, options.builds, compiledSides),
+            build: side => attempts.sides.take(program, side),
             stored: hash => storedLibraries.get(hash),
           },
         } : {}),
@@ -4135,13 +4281,7 @@ async function runQuantum(
     keepCachedMemoryImage(cas, `${partition}:${parseCasRef(memoryRoot)}:${res.memory.byteLength}`, res.memory.slice())
   }
   const dirtyPages = dirty.length
-  // What it compiled outlives the run: the next dlopen of the same build, here or elsewhere, takes it
-  if (options.builds !== undefined) {
-    for (const [key, side] of compiledSides) {
-      options.builds.built(key, await putWasmContinuationProgram(cas, side, partition), WASM_CONTINUATION_BUILD_FORMAT)
-      unkept.delete(key)
-    }
-  }
+  await attempts.sides.keep()
   // What a resident program touched, for prefetching a later resume: pages filled, then pages written
   let workingSet: QuantumWorkingSet | undefined
   if (resident) {
@@ -4168,10 +4308,10 @@ async function runQuantum(
     pipes.push({ id: p.id, dataRef: p.data.byteLength > 0 ? casRef(await cas.put(p.data, [], partition)) : null, bytes: p.data.byteLength, read: p.read, write: p.write })
   }
   if (res.status === 'suspended') {
-    const maxBytes = program.maxMemoryBytes + program.stackMemoryBytes + 65_536 + (1 << 22)
+    const maxBytes = program.maxMemoryBytes + maxFrameBytes(program) + 65_536 + (1 << 22)
     const decoded = res.row
     canonicalInvariant(canonicalCborSize(decoded) <= maxBytes, 'CBOR_LIMIT_EXCEEDED', 'CBOR input exceeds byte limit')
-    const stackHash = await cas.put(decoded[10] as Uint8Array, [], partition)
+    const { hash: stackHash } = await putBlobDag(cas, decoded[10] as Uint8Array, partition)
     // The loaded set and the side module programs it runs, which the checkpoint links.
     let linkHash: string | undefined
     if (decoded[12] instanceof Uint8Array) {

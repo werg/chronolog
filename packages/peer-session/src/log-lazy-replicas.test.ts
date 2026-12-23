@@ -10,6 +10,7 @@ import { MACHINE_BUILTIN_ID, MACHINE_DESCRIPTOR_FORMAT, MACHINE_PROFILE, QuickJs
 import { ContentAddressedStore, MemoryBytesStore, casRef, putPackageDag, type BytesStore } from '@chronolog/records'
 import { describe, expect, it, vi, type TestContext } from 'vitest'
 import { notaryPolicy } from './log-anchors.js'
+import { rowsIn } from './checkpoint-state-fixture.js'
 import { LogService, LogSession, admitPrincipal, createLog, createLogIdentity, type VerifySetting } from './log-session.js'
 import { sampled } from './log-session-derivations.js'
 
@@ -44,7 +45,7 @@ async function page(context: TestContext) {
   const long = new Promise<void>(resolve => { finish = resolve })
   let ms = Date.now()
   const now = () => ms
-  const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore(), now, autoAnchor: false })
+  const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore(), now, autoVote: false })
   const owner = createLogIdentity()
   const { logId, domains } = await createLog(host, { creator: owner, creatorAccountId: 'owner', finality: notaryPolicy(host.identity.publicKeyHex, { slackMs: SLACK_MS, intervalMs: 0 }), domains: [
     { domain: 'd', isDefaultDomain: true, topics: ['calc', 'plain', 'files'] },
@@ -76,7 +77,7 @@ async function page(context: TestContext) {
   }
   const writer = async () => {
     const identity = createLogIdentity()
-    await admitPrincipal(host, logId, { admitter: owner, principalHex: identity.publicKeyHex, role: 'writer' })
+    await admitPrincipal(host, logId, { admitter: owner, principalHex: identity.id, role: 'writer' })
     return identity
   }
   const a = await device(owner, { policy: { mode: 'execute' } })
@@ -105,9 +106,9 @@ async function page(context: TestContext) {
   }
   /** The service closes its window: what it holds turns final. */
   const settle = async (...sessions: LogSession[]) => {
-    await host.anchor(logId)
+    await host.vote(logId)
     ms += SLACK_MS + 1_000
-    await host.anchor(logId)
+    await host.vote(logId)
     for (const s of sessions) await s.syncWithHost()
   }
   const states = async (s: LogSession) => [await s.query('d', 'calc', null), await s.query('d', 'plain', null)]
@@ -305,7 +306,7 @@ describe('lazy replicas', () => {
 
     // A checkpoint is lazy; a final read (what effects are released from) runs every claimed answer
     const lazy = await device(createLogIdentity(), { policy: TRUST })
-    expect((await lazy.session.exportCheckpoint('d'))?.header.state.topics.find(([t]) => t === 'plain')?.[2]).toEqual(value)
+    expect((await rowsIn((await lazy.session.exportCheckpoint('d'))!)).states.get('plain')).toEqual(value)
     expect(lazy.runs).toEqual([])
     expect(await lazy.session.queryFinal('d', 'plain', null)).toEqual(expected)
     expect(lazy.runs).toHaveLength(6)
@@ -444,7 +445,7 @@ describe('lazy replicas', () => {
     const after = await write(a.session, 'calc', 'k4', 4)
     const b = await device(createLogIdentity(), { policy: TRUST, deferUnclaimedMs: Infinity })
     expect(b.runs).toEqual([])
-    expect(b.session.factAttestation(first)).toMatchObject({ factId: first, domain: 'd', basis: 'claimed', claimers: [carol.publicKeyHex], steps: [{ basis: 'claimed' }] })
+    expect(b.session.factAttestation(first)).toMatchObject({ factId: first, domain: 'd', basis: 'claimed', claimers: [carol.id], steps: [{ basis: 'claimed' }] })
     expect(b.session.factAttestation(second)?.basis).toBe('claimed')
     expect(b.session.factAttestation(unclaimed)).toMatchObject({ basis: 'pending', claimers: [], steps: [{ basis: 'pending' }] })
     // So does one of another topic behind it, for its own step
@@ -479,12 +480,12 @@ describe('lazy replicas', () => {
     const store = { bytes: new MemoryBytesStore(), cas: new ContentAddressedStore({ store: new MemoryBytesStore() }) }
     const reader = createLogIdentity()
     const b = await device(reader, { policy: TRUST }, store)
-    expect(b.session.factAttestation(facts[0]!)).toMatchObject({ basis: 'claimed', claimers: [carol.publicKeyHex] })
+    expect(b.session.factAttestation(facts[0]!)).toMatchObject({ basis: 'claimed', claimers: [carol.id] })
     await b.session.flush()
     // Reopened, the kept fold is restored rather than folded again; its badges come with it
     const again = await device(reader, { policy: TRUST }, store)
     expect(again.reduced).toEqual([])
-    expect(again.session.factAttestation(facts[0]!)).toMatchObject({ basis: 'claimed', claimers: [carol.publicKeyHex], steps: [{ basis: 'claimed' }] })
+    expect(again.session.factAttestation(facts[0]!)).toMatchObject({ basis: 'claimed', claimers: [carol.id], steps: [{ basis: 'claimed' }] })
     expect(again.session.factAttestation(facts[32]!)?.basis).toBe('claimed')
     // Verifying one folds the domain again, so its answer is held here to run, and runs it alone
     expect(await again.session.demand.verify({ factId: facts[5]! })).toMatchObject({ verified: 1, overturned: 0 })

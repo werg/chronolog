@@ -13,7 +13,7 @@
  *     sealed after its removal.
  */
 import { describe, expect, it } from 'vitest'
-import fc from 'fast-check'
+import * as fc from 'fast-check'
 import { bytesToHex, utf8 } from '@chronolog/canonical'
 import { QuickJsSandbox } from '@chronolog/materializer'
 import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
@@ -30,6 +30,7 @@ import {
   type LogPrincipalIdentity,
   type LogServiceApi,
 } from '@chronolog/peer-session'
+import { keptLockbox } from '@chronolog/peer-session/testing'
 
 const GROUP = 'd'.repeat(64)
 const MEMBERS = 3
@@ -96,7 +97,7 @@ async function teamLog() {
   const genesis = await createLog(host, {
     creator: owner, creatorAccountId: 'acct:owner',
     // The service anchors alone with a short window: keys go out once admissions are final
-    finality: notaryPolicy(host.info().anchorKeyHex, { slackMs: 300, intervalMs: 0 }),
+    finality: notaryPolicy(host.info().voterKeyHex, { slackMs: 300, intervalMs: 0 }),
     domains: [{ domain: 'notes', privacy: { content: { group: GROUP } }, isDefaultDomain: true, topics: ['notes'] }],
     initialGroups: [groupEpoch(GROUP, key)],
   })
@@ -119,7 +120,7 @@ describe('concurrent key delivery (Layer 3)', () => {
       const a = await open(owner, 'a')
       a.session.setGroupKey(GROUP, 1, key)
       await a.sync()
-      await a.admitMember({ principalHex: admin.publicKeyHex, role: 'admin', accountId: 'acct:admin' })
+      await a.admitMember({ principalHex: admin.id, role: 'admin', accountId: 'acct:admin' })
       const b = await open(admin, 'b')
       await b.sync()
       const devices = { a, b }
@@ -139,7 +140,7 @@ describe('concurrent key delivery (Layer 3)', () => {
             if (act.kind === 'admit') {
               const m = members[act.member]!
               await devices[act.by].sync()
-              await devices[act.by].admitMember({ principalHex: m.publicKeyHex, role: 'reader', wrapKeyHex: bytesToHex(m.wrapPublicKey) })
+              await devices[act.by].admitMember({ principalHex: m.id, role: 'reader', wrapKeyHex: bytesToHex(m.wrapPublicKey) })
             } else if (act.kind === 'enroll') {
               if (enroll && act === run.find(x => x.kind === 'enroll')) await a.enrollKeyring(keyring, { scope: 'recovery' })
             } else {
@@ -154,7 +155,7 @@ describe('concurrent key delivery (Layer 3)', () => {
           const leaving = [...admitted].find(m => !removed.has(m))
           if (batch.rotate && leaving !== undefined) {
             await a.sync()
-            await a.removeMember(members[leaving]!.publicKeyHex)
+            await a.removeDevice(members[leaving]!.publicKeyHex)
             removed.add(leaving)
           }
         }
@@ -187,11 +188,11 @@ describe('concurrent key delivery (Layer 3)', () => {
           }
         }
         for (const lb of first.values()) {
-          const kept = await host.fetchLockbox(genesis.logId, lb.group, lb.epoch, lb.recipientHex)
+          const kept = await keptLockbox(host, genesis.logId, lb.group, lb.epoch, lb.recipientHex, owner)
           expect(kept).toEqual(lb)
         }
         for (const lb of answeredPresent) {
-          const kept = await host.fetchLockbox(genesis.logId, lb.group, lb.epoch, lb.recipientHex)
+          const kept = await keptLockbox(host, genesis.logId, lb.group, lb.epoch, lb.recipientHex, owner)
           expect(kept).not.toBeNull()
           if (first.has(slotOf(lb))) expect(kept).toEqual(first.get(slotOf(lb)))
         }
@@ -201,11 +202,11 @@ describe('concurrent key delivery (Layer 3)', () => {
         const holders = [...[...admitted].filter(m => !removed.has(m)).map(m => members[m]!), ...(enrolled ? [keyring] : []), admin]
         for (const holder of holders) {
           for (let epoch = 1; epoch <= epochs; epoch++) {
-            expect(await host.fetchLockbox(genesis.logId, GROUP, epoch, holder.publicKeyHex)).not.toBeNull()
+            expect(await keptLockbox(host, genesis.logId, GROUP, epoch, holder.id, owner)).not.toBeNull()
           }
         }
         for (const m of removed) {
-          expect(await host.fetchLockbox(genesis.logId, GROUP, epochs, members[m]!.publicKeyHex)).toBeNull()
+          expect(await keptLockbox(host, genesis.logId, GROUP, epochs, members[m]!.id, owner)).toBeNull()
         }
         // A member device opens with them
         const reader = [...admitted].find(m => !removed.has(m))

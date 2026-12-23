@@ -81,7 +81,8 @@ export interface CasOptions {
    * misses, so past the bound (with the LRU cache) it faults per node and can run out of attempts
    * (`WASI_PROC_V3_MAX_ATTEMPTS_EXCEEDED`, as `%pip install numpy` did at 128 MiB). Other readers
    * keep at most `maxCacheBytes`. When the last reader releases, the nodes go to the read cache, for
-   * the next run of the same program; more than that cache may hold (`maxCacheBytes`) are dropped.
+   * the next run of the same program; of more than that cache may hold
+   * (`maxCacheBytes`), the smallest, up to half of it.
    */
   readonly maxRetainedBytes?: number
   readonly maxChunkBytes?: number
@@ -328,7 +329,7 @@ export function casNodeHashMatches(expected: string, encoded: Uint8Array): boole
 /**
  * The canonical bytes a transferred body stands for when it is a compressed frame
  * (`encodeCasBody`) that inflates, within `maxPlainBytes`, to a node hashing to `expectedHash`;
- * otherwise `body` itself (a canonical node or bare leaf, which the caller verifies as before).
+ * otherwise `body` itself (a canonical node or bare leaf, which the caller verifies).
  * `budget.inflated` totals the bytes inflated across one transfer, which throws
  * `CAS_TRANSFER_TOO_LARGE` past `budget.max` (default `CAS_TRANSFER_MAX_INFLATED_BYTES`).
  */
@@ -648,7 +649,7 @@ export class ContentAddressedStore {
     if (body === null) return null
     let plain: Uint8Array
     try { plain = decodeCasBody(body, this.#maxChunkBytes + 65_536) } catch { throw new Error(`CAS_CORRUPT: ${hash}`) }
-    // A plain public body is the store's buffer: copy it, as before. Inflated and envelope bodies are fresh.
+    // A plain public body is the store's buffer: copy it. Inflated and envelope bodies are fresh.
     return plain === raw ? copyBytes(raw) : plain
   }
 
@@ -1610,11 +1611,19 @@ export class ContentAddressedStore {
   /**
    * Hold the retained nodes no longer. They are what was read last, so the read cache takes them as
    * its newest entries: a program run again finds its packages checked and in memory, not stored
-   * and deflated. More than the cache may hold would only push each other out, and everything else.
+   * and deflated. When they are more than the cache may hold, it takes the smallest, up to half its
+   * bound, and keeps as much of what it held: a reader starts again for each node it misses, whatever
+   * its size, so the many files of a library are worth more than the chunks of one large program.
    */
   #letGo(): void {
-    if (this.#retainedBytes <= this.#maxCacheBytes && this.#retainedEpoch === this.#sweepEpoch) {
-      for (const [hash, { node, partitions }] of this.#retained) {
+    if (this.#retainedEpoch === this.#sweepEpoch) {
+      let kept = [...this.#retained]
+      if (this.#retainedBytes > this.#maxCacheBytes) {
+        let bytes = 0
+        kept = kept.sort(([, a], [, b]) => a.node.bytes.byteLength - b.node.bytes.byteLength)
+          .filter(([, { node }]) => (bytes += node.bytes.byteLength) <= this.#maxCacheBytes / 2)
+      }
+      for (const [hash, { node, partitions }] of kept) {
         const encoded = this.#cache.get(hash)?.encoded ?? encodeCasNode(node.bytes, node.links)
         for (const partition of partitions) this.#touchCache(hash, encoded, partition)
       }

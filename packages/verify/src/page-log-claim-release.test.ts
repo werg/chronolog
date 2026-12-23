@@ -5,6 +5,7 @@ import {
 } from '@chronolog/materializer'
 import { createLog, createLogIdentity, LogService, LogSession, notaryPolicy } from '@chronolog/peer-session'
 import { ContentAddressedStore, MemoryBytesStore, casRef, putPackageDag } from '@chronolog/records'
+import { rowsIn } from '../../peer-session/src/checkpoint-state-fixture.js'
 
 /** The settlement window; the test moves the service's clock past it by hand. */
 const SLACK_MS = 1_000
@@ -38,7 +39,7 @@ it.each(['read', 'checkpoint'])('rebuilds the settled prefix after interrupted c
     // The service signs the anchors when told to, on a clock the test moves
     let ms = Date.now()
     const now = () => ms
-    const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore(), now, autoAnchor: false })
+    const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore(), now, autoVote: false })
     const identity = createLogIdentity()
     const { logId, domains } = await createLog(host, { creator: identity, creatorAccountId: 'writer', finality: notaryPolicy(host.identity.publicKeyHex, { slackMs: SLACK_MS, intervalMs: 0 }), domains: [
       { domain: 'd', isDefaultDomain: true, topics: ['calc'] },
@@ -54,9 +55,9 @@ it.each(['read', 'checkpoint'])('rebuilds the settled prefix after interrupted c
     await author.authorCommand({ domain: 'd', topic: 'calc', command: 'run', input: {}, attest: true })
     await author.syncWithHost()
     // The service lists the write, then closes its window: the reader finds it final
-    await host.anchor(logId)
+    await host.vote(logId)
     ms += 2_000
-    await host.anchor(logId)
+    await host.vote(logId)
     const verify = verifier.invoke.bind(verifier)
     let attempts = 0
     vi.spyOn(verifier, 'invoke').mockImplementation(async input => {
@@ -64,7 +65,7 @@ it.each(['read', 'checkpoint'])('rebuilds the settled prefix after interrupted c
       return verify(input)
     })
     const reader = new LogSession({ logId, domains, identity: createLogIdentity(), host, now,
-      modules: { cas, sandbox: verifier, derive: { policy: { mode: 'trust', trustedSigners: new Set([identity.publicKeyHex]), threshold: 1 }, verify: 'always' } } })
+      modules: { cas, sandbox: verifier, derive: { policy: { mode: 'trust', trustedSigners: new Set([identity.id]), threshold: 1 }, verify: 'always' } } })
     await reader.bootFromHost()
     expect(await reader.query('d', 'calc', null)).toEqual([99, 2])
     expect(attempts).toBe(0)
@@ -73,7 +74,7 @@ it.each(['read', 'checkpoint'])('rebuilds the settled prefix after interrupted c
     expect(reader.derivationEvidence).toMatchObject([{ kind: 'overturn' }])
     if (gate === 'checkpoint') {
       const cp = await reader.exportCheckpoint('d')
-      expect(cp?.header.state.topics.find(([name]) => name === 'calc')?.[2]).toEqual([1, 2])
+      expect((await rowsIn(cp!)).states.get('calc')).toEqual([1, 2])
     }
     expect(await read()).toMatchObject({ kind: 'final', value: [1, 2] })
     expect(attempts).toBe(3)

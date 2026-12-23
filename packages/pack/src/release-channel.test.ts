@@ -30,7 +30,7 @@ describe('Chronolog-as-Git release channels', () => {
   it('changes an enrolled release roster only with a contiguous outgoing quorum certificate', async () => {
     const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
     const devices = Array.from({ length: 4 }, () => createLogIdentity())
-    const keys = devices.map(device => device.publicKeyHex)
+    const keys = devices.map(device => device.id)
     const creator = devices[0]!
     const genesis = await createReleaseChannelLog(host, { creator })
     for (const principalHex of keys.slice(1)) await admitPrincipal(host, genesis.logId, { admitter: creator, principalHex, role: 'admin' })
@@ -39,9 +39,9 @@ describe('Chronolog-as-Git release channels', () => {
       const client = await ReleaseChannelClient.bind(session)
       await client.configure({ maintainers: keys.slice(0, 3), quorumThreshold: 2 })
       await expect(client.configure({ quorumThreshold: 1 })).rejects.toThrow('rotation_required')
-      const body = { logId: genesis.logId, authoritySeq: 1, nextSigners: [keys[0]!, keys[1]!, keys[3]!].sort(), nextThreshold: 2, effectiveAtMs: Date.now() }
+      const body = { logId: genesis.logId, authoritySeq: 1, nextSigners: [0, 1, 3].map(i => devices[i]!.id).sort(), nextThreshold: 2, effectiveAtMs: Date.now() }
       const cert = signQuorumRotationCert(devices.slice(0, 2), body)
-      const signatures = cert.signatures.map(s => ({ key: s.key, signature: bytesToHex(s.signature) }))
+      const signatures = cert.signatures.map(s => ({ key: bytesToHex(s.key), signature: bytesToHex(s.signature) }))
       const rotate = async (input: unknown) => (await (await session.submit({ updates: [{ topic: 'releases', command: 'rotate', input }] })).materialized()).outcome
       expect(await rotate({ ...body, signatures: [signatures[0], signatures[0]] })).toBe('rejected')
       expect(await rotate({ ...body, signatures, effectiveAtMs: body.effectiveAtMs - 1 })).toBe('rejected')
@@ -64,10 +64,10 @@ describe('Chronolog-as-Git release channels', () => {
 
     const channelFinality = { signers: { keys: [m1.publicKeyHex, m2.publicKeyHex] }, quorum: 2, slackMs: 500, intervalMs: 0 }
     const channelGenesis = await createReleaseChannelLog(host, { creator: m1, finality: channelFinality })
-    await admitPrincipal(host, channelGenesis.logId, { admitter: m1, principalHex: m2.publicKeyHex, role: 'admin' })
-    await admitPrincipal(host, channelGenesis.logId, { admitter: m1, principalHex: builder1.publicKeyHex, role: 'writer' })
-    await admitPrincipal(host, channelGenesis.logId, { admitter: m1, principalHex: builder2.publicKeyHex, role: 'writer' })
-    await admitPrincipal(host, channelGenesis.logId, { admitter: m1, principalHex: stagingVerifier.publicKeyHex, role: 'writer' })
+    await admitPrincipal(host, channelGenesis.logId, { admitter: m1, principalHex: m2.id, role: 'admin' })
+    await admitPrincipal(host, channelGenesis.logId, { admitter: m1, principalHex: builder1.id, role: 'writer' })
+    await admitPrincipal(host, channelGenesis.logId, { admitter: m1, principalHex: builder2.id, role: 'writer' })
+    await admitPrincipal(host, channelGenesis.logId, { admitter: m1, principalHex: stagingVerifier.id, role: 'writer' })
 
     const open = (id: ReturnType<typeof createLogIdentity>) =>
       LogApplicationSession.open({ genesis: channelGenesis, identity: id, host, store: new MemoryBytesStore(), syncIntervalMs: 0 })

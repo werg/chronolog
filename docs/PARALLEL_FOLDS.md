@@ -4,16 +4,43 @@ A domain fold runs independent facts at the same time. Every replica still ends 
 
 ## Scheduler (`DomainFoldEngine.fold`)
 
-`fold(rows)` takes facts in any number and from any number of calls, and keeps the unfinished ones in log order. Programs declare nothing about what they touch: the engine notes each key a run reads and writes (a topic's state, a topic's last write, an author's last write) and the run that wrote each key last.
+`fold(rows)` takes facts in any number and from any number of calls, and keeps the unfinished ones in log order. Programs declare nothing about what they touch: the engine notes each key a run reads, with what it read there (a topic's state and program, a topic's or an author's last write, or a whole table where a program lists one), and the keys it writes. Topic states are compared as the objects they are, so noting and comparing never goes through one.
 
 - **Start.** A fact runs as soon as nothing before it that is unfinished is expected to change the topics it writes or assumes. Up to 32 facts run at once, among the oldest 128. It runs on a view of its own: the committed state plus every finished fact before it that stands.
-- **Commit.** Facts commit strictly in log order. A run stands only if every key it read still has the version it read; otherwise it runs again. So state, outcomes, fuel and receipts are those of folding one by one.
-- **Barriers.** An upgrade, an import, or a command on an unbound topic runs alone, and nothing after it starts before it commits. A program that is not `parallel` waits until it is the oldest.
+- **Commit.** Facts commit strictly in log order. A run stands only if every key still reads as it did; otherwise it runs again. Where a run made anew comes to the same state of a topic, the engine keeps the earlier object, so what read that still stands. So state, outcomes, fuel and receipts are those of folding one by one.
+- **Barriers.** An upgrade or an import runs alone, and nothing after it starts before it commits. A program that is not `parallel` waits until it is the oldest.
 - **Late facts.** A fact that sorts before unfinished ones takes its place among them, and those that read what it changed run again.
 
 `ahead` is the engine with every finished fact that rests on nothing unfinished. Sessions show it and write from it, so a long command holds up only what depends on it. It never holds a state that some set of the log's facts would not give in order. `trial()` copies it to try a fact on; a fact that rests on an unfinished one is refused there as `fact-unfinished`, not answered.
 
 A run about to do costly work calls `ctx.beforeWork()`. The engine stops it there if what it has read so far may still change, and starts it again once that is settled. A derivation that is already answered does not call it. Facts expected to change nothing (`keep`) do not count, so long runs go on beside each other. Where a trusted claim of the step does not hold on what was read, it calls `ctx.beforeWork(true)`: its author claimed it at the fact's turn, so the run waits for every fact before it and takes the claim then.
+
+## Folding again: only what reads something else
+
+A session keeps two folds of a domain: the live one, which it shows, and the final one, which final reads and checkpoints use. So a fact is folded twice, and the live fold goes back whenever an older fact arrives or one is withdrawn. Both take over what a fact came to before (`FoldRow.folded`: what it read, its outcomes, and the states and heads its commit puts in place) wherever all it read is as it was, and run no program. That holds for refused facts too. So after a late fact only those run again that read what it changed, and those that read what these change in turn.
+
+- A session keeps this for the facts that are not final, up to about 16 MB of topic states (`folded-tail.ts`). A full tail takes no more, since the oldest turn final first; in a domain where nothing turns final the oldest go. Whatever is not in it runs again.
+- Rights are not among what is noted. When an authority fact arrives, everything dated at or after it is judged and run again. The same goes for a fact whose topics run other programs at the place where a batch settled it.
+- A test compares this with a ledger in plain maps (`late-entry.property.test.ts`): the state is that of a fold from the start, and exactly those facts run whose reads differ.
+
+## Topics that a command makes
+
+A binding's name may stand for many topics: every part after the first is `*` (`account/*`, `totals/*/*`). It is no topic itself and has no state. A command on `account/7f…` that nothing else binds uses that binding, found with one lookup however many topics there are. The first accepted command makes the topic, from the state `{}`, if the binding's config lists it in `instanceCommands`.
+
+- **The first use holds up nobody** but the next command on the same topic, and a program that lists all topics or their programs.
+- **A refused first use leaves nothing:** no topic, no program, no last write.
+- **Bound anew**, all topics it made that still ran its last program run the new one from that place on, converted where the binding has migrations. One that was upgraded by itself keeps its own, and so does one that has a binding of its own.
+
+## Batch programs
+
+A batch program ([BATCH_PROGRAMS.md](BATCH_PROGRAMS.md)) says from a command's bytes alone which topics it reads, writes or adds to, and is called with many commands at once. A fact has one such command and nothing beside it. The fold gives neighbours to the program together, in the log's order, also when they use the same topics; only what a fact assumes about a last write, or another program's unfinished fact on one of its topics, makes it wait for the next call.
+
+- **What a command read** are the states of the topics it reads and writes. Where those are the same after an older fact arrived, its result is taken over like any other. What it only adds to is not among them.
+- **Adds are kept beside the state** (`TopicTree`), and merged when a later command reads the topic, or when a root is made. A payment never waits because its payee was just paid by somebody else, and an account that every payment adds to is merged once for many.
+- **A refused command may change topics** (a fee). It is nobody's last write.
+- **A topic whose last row went** is as one that never was.
+- Refused before the program runs: more than one command in a fact (`topic:one_command`), a topic of the part that the bytes don't name (`topic:not_named`), a topic that isn't bound to this program (`topic:other_program`), more fuel than the author has (`FACT_FUEL_EXCEEDED`), bytes to which the program finds no end (`program:work_limit`).
+- Programs that run once for each command see none of these topics, and none can apply to one.
 
 ## Derived applies
 
@@ -39,7 +66,7 @@ A run is signed and submitted at once (submit-first). Its only part is `os/<name
 
 A command may answer with a `result`: plain data, at most 1 MiB (`RESULT_TOO_LARGE`). It is part of the write's outcome (`getOutcome`, and the outcomes of `simulate` and of a branch's `submit`), and the topic keeps the newest of them: 32, or the binding's `config.results` (0 to 4,096). Kept results are committed in the domain's state root and carried by checkpoints, so every replica holds the same ones.
 
-Text in a result is kept as UTF-8 can carry it, object keys too: half of an emoji (`title.slice(0, 80)` can leave one) becomes U+FFFD, and byte order marks (U+FEFF) at the start of a text are dropped. A result that still has no encoding, or two of whose keys become the same, refuses the write with `vm:invalid_output`. A state is not changed: while a topic's state holds such text, or an object whose only key is `$f64`, its domain has no checkpoint (`CHECKPOINT_STATE_TEXT`, which names the topic and the place). Its state root is taken over an escaped form (`topicDigest`), so writes, revisions and read views go on. A signed input loses a leading byte order mark before it is signed.
+Text a program makes is kept as UTF-8 can carry it, in the state and in results, object keys too: half of an emoji (`title.slice(0, 80)` can leave one) becomes U+FFFD. Every other character stays, U+FEFF at the start of a text included. A write that makes two keys of one object the same this way is refused with `vm:invalid_output`.
 
 A command that returns `keep: true` leaves its topic's state as it was. Such commands do not conflict, so any number of them on one topic run at once. Results are added in log order at commit.
 

@@ -41,8 +41,6 @@ const WASM_BULK_BYTES_SHIFT = 6
 
 const ALLOWED_IMPORT_MODULE = 'chronolog'
 const ALLOWED_CHRONOLOG_IMPORTS = new Set(['sha256', 'cas_put', 'cas_get'])
-export const PAGES_IMPORT_MODULE = 'chronolog_pages'
-export const ALLOWED_PAGES_IMPORTS = new Set(['open', 'size', 'read', 'write', 'truncate', 'commit', 'close'])
 export const WASI_EXT_IMPORT_MODULE = 'wasi_ext'
 // Each call returns a single i32 errno. Only mmap's offset is i64.
 const wasiExtParams = new Map<string, number>([
@@ -264,47 +262,6 @@ function readValType(r: WasmReader, policy: InstrumentationPolicy): number {
     throw new WasmModuleRejectedError(t === 0x7b ? 'simd' : `valtype_0x${t.toString(16)}`)
   }
   return t
-}
-
-/**
- * Inspect the exact function imports of a process, even without bytecode
- * metering. Module.imports() exposes names and kinds but omits the types.
- * Only the type and import sections are needed. Check each occurrence since
- * two imports of a single name can reference different type indices.
- */
-export function visitWasmFunctionImports(bytes: Uint8Array, visit: (
-  module: string, name: string, params: Uint8Array, results: Uint8Array,
-) => void): void {
-  const top = new WasmReader(bytes)
-  top.skip(8)
-  const types: { params: Uint8Array; results: Uint8Array }[] = []
-  while (!top.done) {
-    const id = top.byte()
-    if (id > 2) return
-    const size = top.u32(), start = top.pos
-    top.skip(size)
-    if (id === 0) continue
-    const section = new WasmReader(bytes.subarray(start, top.pos))
-    const count = section.u32()
-    const vector = (): Uint8Array => {
-      const length = section.u32(), first = section.pos
-      for (let i = 0; i < length; i++) readValType(section, PRODUCTION_ADMISSION)
-      return section.bytes.subarray(first, section.pos)
-    }
-    for (let i = 0; i < count; i++) {
-      if (id === 1) {
-        if (section.byte() !== 0x60) throw new WasmModuleRejectedError('non_func_type')
-        types.push({ params: vector(), results: vector() })
-      } else {
-        const module = section.name(), name = section.name()
-        if (section.byte() !== 0) throw new WasmModuleRejectedError('non_func_import')
-        const type = types[section.u32()]
-        if (!type) throw new WasmModuleRejectedError('type_index')
-        visit(module, name, type.params, type.results)
-      }
-    }
-    if (!section.done) throw new WasmModuleRejectedError('section_size')
-  }
 }
 
 function readLimits(r: WasmReader, kind: 'memory' | 'table', policy: InstrumentationPolicy): {
@@ -661,10 +618,8 @@ export interface InstrumentedWasm {
 export interface WasmInstrumentationOptions {
   /** Reject floating-point types and instructions, including unreachable code. */
   readonly forbidFloats?: boolean
-  /** Allow `wasi_snapshot_preview1` function imports (for `wasi-cas-v1` / `wasi-proc-v2`). */
+  /** Allow `wasi_snapshot_preview1` function imports (for `wasi-cas-v1`). */
   readonly allowWasiImports?: boolean
-  /** Allow `chronolog_pages` Merkle-paged file host imports. */
-  readonly allowPagesImports?: boolean
   /** Allow `wasi_ext` and `chronolog_proc` direct log/VFS/CAS/crypto/compress/spawn host imports (`wasi-proc-v3`). */
   readonly allowProcImports?: boolean
   /** Only an Asyncify continuation can suspend for an external observation. */
@@ -768,7 +723,6 @@ function rewriteWasm(
 ): NativeInstrumentedWasm | void {
   let policy = allowed
   const allowWasiImports = options.allowWasiImports === true
-  const allowPagesImports = options.allowPagesImports === true
   const allowProcImports = options.allowProcImports === true
   const clampPages = options.memoryMaxBytes === undefined ? null : Math.floor(options.memoryMaxBytes / 65_536)
   if (clampPages !== null && (!Number.isSafeInteger(clampPages) || clampPages < 0)) throw new Error('WASM_MEMORY_MAX_INVALID')
@@ -882,7 +836,6 @@ function rewriteWasm(
         }
         const allowedChronolog = mod === ALLOWED_IMPORT_MODULE && kind === 0x00 && ALLOWED_CHRONOLOG_IMPORTS.has(field)
         const allowedWasi = allowWasiImports && mod === 'wasi_snapshot_preview1' && kind === 0x00
-        const allowedPages = allowPagesImports && mod === PAGES_IMPORT_MODULE && kind === 0x00 && ALLOWED_PAGES_IMPORTS.has(field)
         const allowedExt = allowProcImports && mod === WASI_EXT_IMPORT_MODULE && kind === 0
         // The host's dl calls, any of them, in a main or a side module alike.
         const allowedDl = options.linking !== undefined && mod === 'env' && kind === 0 && DL_FUNCTIONS.has(field)
@@ -894,7 +847,7 @@ function rewriteWasm(
           rewritten?.push(body.subarray(importStart, headerEnd), limits)
           continue
         }
-        if (!allowedChronolog && !allowedWasi && !allowedPages && !allowedProc && !allowedExt && !allowedDl && !allowedSide &&
+        if (!allowedChronolog && !allowedWasi && !allowedProc && !allowedExt && !allowedDl && !allowedSide &&
             !(policy.native && kind === 0x00)) {
           throw new WasmModuleRejectedError(`import_forbidden:${mod}.${field}`)
         }

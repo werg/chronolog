@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest'
 import { perfCounters, utf8 } from '@chronolog/canonical'
 import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
 import { DEFAULT_COST_SCHEDULE, type CostSchedule } from '@chronolog/kernel'
+import { programOf, programStart } from './program-start.js'
 import { MissingDependencyError, QuickJsSandbox, type ReducerInvocationInput, type ReducerInvocationResult } from './quickjs-sandbox.js'
 
 const TX = { opId: '0'.repeat(64), author: '1'.repeat(3904), authorTimestampMs: 5, operationId: 'op' }
@@ -55,7 +56,7 @@ async function setup() {
     topicBindings: { other: { module: 'app/o' } },
     moduleSpecifier: 'app/w', exportName: 'default', logId: 'ab'.repeat(32),
     method: 'reduce', state: null, payload: null, tx: TX, topics: { other: 7 }, cas, casPartition: 'private', readOnly: false,
-    executionState: null, publicOnly: false, maxMemoryBytes: 8 * 1024 * 1024, maxFuel: 200_000, ...over,
+    maxMemoryBytes: 8 * 1024 * 1024, maxFuel: 200_000, ...over,
   })
   return input
 }
@@ -64,6 +65,7 @@ async function setup() {
 const HEAVY_TICKS: CostSchedule = { ...DEFAULT_COST_SCHEDULE, weights: { ...DEFAULT_COST_SCHEDULE.weights, jsTicks: 97 } }
 
 const restores = (): number => perfCounters()['vm.image.restore'] ?? 0
+const captures = (): number => perfCounters()['vm.image.capture'] ?? 0
 
 /** The same call through a fresh phase 1, a phase 1 built and captured, and the restored image. */
 async function threeWays(fresh: QuickJsSandbox, warm: QuickJsSandbox, input: ReducerInvocationInput, restored = true): Promise<ReducerInvocationResult> {
@@ -79,7 +81,6 @@ async function threeWays(fresh: QuickJsSandbox, warm: QuickJsSandbox, input: Red
 }
 
 describe('warm QuickJS images', () => {
-
   it('bound the heap in bytes, not allocations: large arrays past maxMemoryBytes end vm:limit on every path', async () => {
     // Each array holds 10,000 elements (~80 KB), kept live across several interrupt ticks. QuickJS's
     // own limit counts allocations in this build, so 32 MB of arrays used to pass an 8 MiB limit
@@ -233,5 +234,37 @@ describe('warm QuickJS images', () => {
       expect(expected[5]).toMatchObject({ ok: false, code: 'vm:stack_exhausted' })
       expect(expected.at(-1)).toMatchObject({ ok: true, value: { ok: true, state: { calls: 1, leak: 1 } } })
     } finally { fresh.dispose(); warm.dispose() }
+  })
+
+  it('a program started ahead calls nothing, and its first call then compiles nothing and answers the same', async () => {
+    const input = await setup()
+    const call = input({ payload: { loop: 2_000 }, reportUsage: true })
+    // The log keeps the import map in another order than the app wrote it
+    const written = { ...call, imports: Object.fromEntries(Object.entries(call.imports).reverse()), maxMemoryBytes: 9 * 1024 * 1024 }
+    const kept = { ...call, maxMemoryBytes: 9 * 1024 * 1024 }
+    const fresh = new QuickJsSandbox({ vmImages: false })
+    const started = new QuickJsSandbox()
+    try {
+      const reduces = (): number => perfCounters()['vm.reduce'] ?? 0
+      const [c0, r0] = [captures(), reduces()]
+      expect(await started.invoke(programStart(programOf(written)))).toEqual({ ok: true, value: null })
+      expect([captures() - c0, reduces() - r0]).toEqual([1, 0])
+      expect(await started.invoke(kept)).toEqual(await fresh.invoke(kept))
+      expect(captures() - c0, 'nothing compiled again').toBe(1)
+      // Another version of the program is another image: what was started for this one never answers for it
+      const other = { ...kept, moduleSpecifier: 'app/o', method: 'query' as const, payload: { n: 1 }, state: 5, readOnly: true }
+      expect(await started.invoke(other)).toEqual(await fresh.invoke(other))
+      expect(captures() - c0).toBe(2)
+    } finally { fresh.dispose(); started.dispose() }
+  })
+
+  it('a program that does not load says so at its first call, not at its start', async () => {
+    const input = await setup()
+    const sandbox = new QuickJsSandbox()
+    const absent = input({ imports: { 'app/w': `cas:sha256-${'0'.repeat(64)}` } })
+    try {
+      await expect(sandbox.invoke(programStart(programOf(absent)))).rejects.toBeInstanceOf(MissingDependencyError)
+      await expect(sandbox.invoke(absent)).rejects.toBeInstanceOf(MissingDependencyError)
+    } finally { sandbox.dispose() }
   })
 })

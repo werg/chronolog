@@ -1,14 +1,15 @@
 import { beforeAll, describe, expect, it } from 'vitest'
-import fc from 'fast-check'
-import { encodeKernelCbor } from '@chronolog/kernel'
+import * as fc from 'fast-check'
+import { encodeKernelCbor, type LogEntry } from '@chronolog/kernel'
 import {
+  genesisSigners,
   STANDARD_AUTHORITY_RULES_REF,
   STANDARD_ROLES,
   STANDARD_ROLES_REF,
   AuthorityRegisters,
-  applyAuthorityFact,
+  applyAuthorityEntry,
   capable,
-  createAuthorityFact,
+  createAuthorityEntry,
   createLog,
   createLogIdentity,
   delegatedGrants,
@@ -27,7 +28,6 @@ import {
   type DomainLogGenesis,
   type LogPrincipalIdentity,
   type PublishedExportView,
-  type SourceGenesis,
 } from '@chronolog/peer-session'
 
 const LOG = 'd'.repeat(64)
@@ -84,8 +84,9 @@ beforeAll(async () => {
  * mapped one to one and passed on only when `max` holds every capability of it (a role above the cap
  * holds nothing), unless the page removed it or no delegation is set. An earlier cut never replaces
  * a later one. Page devices sign in past approval only when the delegation names their account; on
- * an attested page they sign in when anything gives them read, and also hold what the page grants
- * every signed-in account (`@signed-in`, a grant that may be none and changes at random). A device
+ * an attested page they sign in when anything gives them read. What the page grants every signed-in
+ * account (`@signed-in`, a grant that may be none and changes at random) they hold only while the
+ * delegation gives their account no role: a role the page names is all an account has. A device
  * the page keeps as a request holds nothing. The delegated grants and the evaluator (`capable`)
  * agree with the model throughout, and a replay of the settled facts reaches the same registers.
  */
@@ -103,30 +104,30 @@ describe('delegation (Layer 3)', () => {
     { arbitrary: fc.record({ kind: fc.constant('default' as const), role: defaultRole }), weight: 1 },
   )
 
-  it('gives exactly the current cut its capped grants, never past a removal, with the grants and the evaluator agreeing', () => {
-    fc.assert(fc.property(fc.constantFrom(...DELEGABLE), fc.boolean(), defaultRole, fc.array(step, { minLength: 1, maxLength: 14 }), (initialCap, approval, initialDefault, steps) => {
+  it('gives exactly the current cut its capped grants, never past a removal, with the grants and the evaluator agreeing', async () => {
+    await fc.assert(fc.asyncProperty(fc.constantFrom(...DELEGABLE), fc.boolean(), defaultRole, fc.array(step, { minLength: 1, maxLength: 14 }), async (initialCap, approval, initialDefault, steps) => {
       const genesis: AuthorityGenesis = {
-        logId: LOG, creatorPublicKeyHex: owner.publicKeyHex, creatorAccountId: 'acct:owner',
+        logId: LOG, creatorPublicKeyHex: owner.publicKeyHex, signers: genesisSigners(owner.publicKeyHex), creatorAccountId: 'acct:owner',
         authorityRules: STANDARD_AUTHORITY_RULES_REF, roles: STANDARD_ROLES_REF,
         grants: initialDefault === null ? [] : [{ subject: '@signed-in', role: initialDefault, target: 'page' }],
         trustedIssuers: [issuer.publicKeyHex], maxAttestationSkewMs: 300_000,
       }
       let regs = AuthorityRegisters.initial(genesis)
-      const history: { fact: ReturnType<typeof createAuthorityFact>; timeMs: number }[] = []
+      const history: { entry: LogEntry; timeMs: number }[] = []
       let t = 1_000
       const submit = (author: LogPrincipalIdentity, assertions: AuthorityAssertion[]) => {
         t += 1
-        const fact = createAuthorityFact({ logId: LOG, author, authorTimeMs: t, assertions })
-        const res = applyAuthorityFact(genesis, regs, evaluateAuthority(genesis, regs), fact, t)
+        const fact = createAuthorityEntry({ logId: LOG, author, authorTimeMs: t, assertions })
+        const res = applyAuthorityEntry(genesis, regs, evaluateAuthority(genesis, regs), fact.said, t)
         if (res.ok) {
           regs = res.registers
-          history.push({ fact, timeMs: t })
+          history.push({ entry: fact.said, timeMs: t })
         }
         return res
       }
       const relay = (k: number, declare: boolean): AuthorityAssertion => ({
         relation: 'import', alias: 'home', sourceLogId: homeGenesis.logId, viewName: 'delegation',
-        ...(declare ? { sourceGenesis: homeGenesis as unknown as SourceGenesis } : {}),
+        ...(declare ? { sourceGenesis: homeGenesis } : {}),
         cut: cuts[k]!.view.cut,
         // What changed since the cut the page holds (everything, the first time)
         grants: delegationViewChanges(declare ? null : regs.imports.get('home')?.grants ?? null, grantMap(cuts[k]!.grants)),
@@ -162,15 +163,16 @@ describe('delegation (Layer 3)', () => {
       const expectedCaps = (i: number): Set<string> => {
         const caps = new Set<string>()
         if (revoked.has(i)) return caps
-        for (const r of expectedDelegated(i)) for (const c of capsOfRole(r)) caps.add(c)
-        if (admitted.has(i) && joinDefault !== null) for (const c of capsOfRole(joinDefault)) caps.add(c)
+        const named = expectedDelegated(i)
+        for (const r of named) for (const c of capsOfRole(r)) caps.add(c)
+        if (admitted.has(i) && named.length === 0 && joinDefault !== null) for (const c of capsOfRole(joinDefault)) caps.add(c)
         return caps
       }
       const check = (label: string) => {
         const delegated = delegatedGrants(regs)
         for (const i of all.keys()) {
           const want = expectedCaps(i)
-          for (const c of CAPS) expect(capable(genesis, regs, all[i]!.publicKeyHex, c, 'page', t), `${label}: device ${i} ${c}`).toBe(want.has(c))
+          for (const c of CAPS) expect(capable(genesis, regs, all[i]!.id, c, 'page', t), `${label}: device ${i} ${c}`).toBe(want.has(c))
           // The delegated grants list the subject's passed-on roles whether or not the page removed it
           const subject = i < keyed.length ? deviceSubjectOf(keyed[i]!.publicKeyHex) : `acct:${ACCOUNTS[i - keyed.length]!}`
           const listed = [...new Set(delegated.filter(([s]) => s === subject).map(([, r]) => r))].sort()
@@ -191,7 +193,7 @@ describe('delegation (Layer 3)', () => {
         const lets = approval ? named : named || joinDefault !== null
         const body = { logId: LOG, deviceHex: device.publicKeyHex, accountId: ACCOUNTS[n]!, issuedAtMs: t, expiresAtMs: t + 60_000 }
         expect(submit(device, [{ relation: 'join', accountId: body.accountId, issuerHex: issuer.publicKeyHex, issuedAtMs: body.issuedAtMs, expiresAtMs: body.expiresAtMs, signatureHex: signJoinAttestation(issuer.signingSeed, body) }]).ok).toBe(true)
-        expect(regs.joinRequests.has(device.publicKeyHex), `device ${i} kept as a request`).toBe(!lets)
+        expect(regs.joinRequests.has(device.id), `device ${i} kept as a request`).toBe(!lets)
         if (lets) admitted.add(i)
       }
       check('start')
@@ -205,7 +207,7 @@ describe('delegation (Layer 3)', () => {
           expect(res.ok, `step ${n}: relay ${s.cut} over ${current}`).toBe(reads && s.cut >= current)
           if (res.ok) current = s.cut
         } else if (s.kind === 'revoke') {
-          expect(submit(owner, [{ relation: 'revoke_device', principalHex: all[s.device]!.publicKeyHex }]).ok).toBe(true)
+          expect(submit(owner, [{ relation: 'revoke_device', principalHex: all[s.device]!.id }]).ok).toBe(true)
           revoked.add(s.device)
         } else if (s.kind === 'default') {
           const assertions = signedInGrant(s.role)

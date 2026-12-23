@@ -6,7 +6,7 @@
  * measured 49.3 s from the genesis against 3.4 s from a checkpoint at 2,400 facts.
  *
  * Gated counters (`BUDGET.coldJoin.peersOnly`), per tail fact unless named otherwise: reducer calls
- * (a tail fact folds provisionally as the link brings it and again once its statement follows),
+ * (a tail fact folds provisionally as the link brings it and again once its vote follows),
  * fact signature checks (the authority's own facts aside) and checkpoint claims checked. Wall time is printed only. `BENCH_COLD_GENESIS=1` also measures the same device
  * replaying from the genesis over the link (`checkpoints: { trust: 'none' }`), printed only.
  */
@@ -17,6 +17,7 @@ import { describe, expect, it } from 'vitest'
 import type { LogApplicationSession } from '../../packages/peer-session/src/log-application.js'
 import { notaryPolicy } from '../../packages/peer-session/src/log-anchors.js'
 import { closePagesAfterEach, meshPage, query, type Page } from '../../packages/peer-session/src/log-peer-mesh-fixture.js'
+import { stateRootOf } from '../../packages/peer-session/src/domain-tree.js'
 import { BUDGET } from './budgets.js'
 
 const FACTS = Number(process.env.BENCH_COLD_FACTS ?? 2_400)
@@ -61,18 +62,18 @@ async function join(page: Page, trust?: 'none') {
 
 describe('a peers-only cold join', () => {
   it(`starts from a linked peer's checkpoint and folds only the tail (${FACTS} facts, tail ${TAIL})`, async () => {
-    const page = await meshPage(2, { finality: service => notaryPolicy(service.info().anchorKeyHex, { slackMs: 1_500, intervalMs: 0 }) })
+    const page = await meshPage(2, { finality: service => notaryPolicy(service.info().voterKeyHex, { slackMs: 1_500, intervalMs: 0 }) })
     const owner = page.apps[0]!
     await write(owner, FACTS - TAIL, 'before')
     await finalAt(owner, FACTS - TAIL)
     expect((await owner.publishCheckpoint('feed')).length).toBe(1)
     await write(owner, TAIL, 'after')
     await finalAt(owner, FACTS)
-    const root = owner.session.getEngine('feed').computeStateRoot()
+    const root = stateRootOf(owner.session.getEngine('feed'))
 
     const fromCheckpoint = await join(page)
     expect(fromCheckpoint.app.session.checkpointBaseOf('feed')?.entryCount).toBe(FACTS - TAIL)
-    expect(fromCheckpoint.app.session.getEngine('feed').computeStateRoot()).toBe(root)
+    expect(stateRootOf(fromCheckpoint.app.session.getEngine('feed'))).toBe(root)
     const measured = {
       reducesPerTailFact: fromCheckpoint.reduces / TAIL,
       // The authority's own facts are checked once each, whatever the domain's size
@@ -84,7 +85,7 @@ describe('a peers-only cold join', () => {
     let genesis: Awaited<ReturnType<typeof join>> | null = null
     if (process.env.BENCH_COLD_GENESIS === '1') {
       genesis = await join(page, 'none')
-      expect(genesis.app.session.getEngine('feed').computeStateRoot()).toBe(root)
+      expect(stateRootOf(genesis.app.session.getEngine('feed'))).toBe(root)
     }
     console.log(`COLD_JOIN ${JSON.stringify({
       facts: FACTS, tail: TAIL,

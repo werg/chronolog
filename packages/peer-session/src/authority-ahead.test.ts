@@ -7,11 +7,13 @@
 import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
 import { QuickJsSandbox } from '@chronolog/materializer'
 import { describe, expect, it, onTestFinished, vi } from 'vitest'
-import { AUTHORITY_DOMAIN, createAuthorityFact, type AuthorityAssertion } from './datalog-authority.js'
+import { otherAuthority } from './checkpoint-state-fixture.js'
+import { stateRootOf } from './domain-tree.js'
+import { AUTHORITY_DOMAIN, createAuthorityEntry, displayNameKey, type AuthorityAssertion } from './datalog-authority.js'
 import { LogApplicationSession } from './log-application.js'
 import { notaryPolicy } from './log-anchors.js'
-import { checkpointStateRoot, type LogCheckpointBundle } from './log-session-checkpoint-format.js'
-import { LogService, LogSession, admitPrincipal, createLog, createLogIdentity, encodeCheckpointBundle, publishCheckpointClaim, type LogPrincipalIdentity } from './log-session.js'
+import type { LogCheckpointBundle } from './log-session-checkpoint-format.js'
+import { LogService, LogSession, admitPrincipal, createLog, createLogIdentity, encodeCheckpointBundle, type LogPrincipalIdentity } from './log-session.js'
 
 const COUNTER = 'export default { reduce(state, tx) { const n = (state && state.n) || 0; return { ok: true, state: { n: n + 1, last: tx.payload } } }, query(state) { return state } }'
 const SLACK = 1_000
@@ -19,10 +21,10 @@ type Checkpoints = NonNullable<Parameters<typeof LogApplicationSession.open>[0][
 
 async function page() {
   const notary = createLogIdentity(), owner = createLogIdentity(), writer = createLogIdentity(), admin = createLogIdentity(), clock = { t: 1_000_000 }, now = () => clock.t
-  const host = new LogService({ identity: notary, store: new MemoryBytesStore(), now, autoAnchor: false })
+  const host = new LogService({ identity: notary, store: new MemoryBytesStore(), now, autoVote: false })
   const genesis = await createLog(host, { creator: owner, createdAtMs: clock.t, finality: notaryPolicy(notary.publicKeyHex, { slackMs: SLACK, intervalMs: 0 }),
     domains: [{ domain: 'app', isDefaultDomain: true, topics: ['counter'] }, { domain: 'quiet', isDefaultDomain: false, topics: ['quiet'] }] })
-  await admitPrincipal(host, genesis.logId, { admitter: owner, principalHex: admin.publicKeyHex, role: 'admin' })
+  await admitPrincipal(host, genesis.logId, { admitter: owner, principalHex: admin.id, role: 'admin' })
   const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
   const setup = new LogSession({ logId: genesis.logId, identity: owner, host, domains: genesis.domains, modules: { cas, sandbox: new QuickJsSandbox() }, now })
   await setup.bootFromHost()
@@ -37,26 +39,26 @@ async function page() {
   }
   const settle = async (...apps: readonly LogApplicationSession[]) => {
     for (const app of apps) await app.caughtUp()
-    await host.anchor()
+    await host.vote()
     clock.t += SLACK + 1
-    await host.anchor()
+    await host.vote()
     for (const app of apps) { await app.caughtUp(); await app.caughtUp() }
   }
-  /** Publish `bundle` as it is, as a version that knew no better would. */
+  /** Publish `bundle` as it is, signed by the owner's device `app`, wherever the domains' checkpoints stand. */
   const publish = async (app: LogApplicationSession, bundle: LogCheckpointBundle) => {
     const ref = await app.content.put(encodeCheckpointBundle(bundle), { visibility: 'public' }) as { hash: string }
     await app.session.publishContent([ref.hash])
-    await publishCheckpointClaim(host, genesis.logId, { domain: bundle.header.domain, throughMs: bundle.header.throughMs, stateRoot: bundle.stateRoot, signer: owner, bundle: { roots: [ref.hash], refs: [ref] } })
+    expect(await app.session.publishCheckpoint(bundle, { roots: [ref.hash], refs: [ref] })).not.toBeNull()
   }
   const count = async (app: LogApplicationSession, topic = 'counter') => (await app.query<{ n: number } | null>(topic, null))?.n ?? 0
   const cutOf = async (domain: string) => (await host.getLatestCheckpoint(genesis.logId, domain))?.throughMs ?? Number.NEGATIVE_INFINITY
-  /** No write of a domain lies between its own checkpoint and the authority's: what a reader of any version needs. */
+  /** No write of a domain lies between its own checkpoint and the authority's: what spares a reader the history. */
   const consistent = async () => {
     const authority = await cutOf(AUTHORITY_DOMAIN)
     for (const domain of ['app', 'quiet']) {
       const cut = await cutOf(domain)
       const { entries } = await host.pullAfter(genesis.logId, domain, '')
-      expect(entries.filter(e => e.authorTime > cut && e.authorTime <= authority), domain).toEqual([])
+      expect(entries.filter(e => e.at > cut && e.at <= authority), domain).toEqual([])
     }
   }
   return { host, owner, writer, admin, genesis, clock, now, open, settle, publish, count, cutOf, consistent }
@@ -85,7 +87,7 @@ function slowSandbox() {
 /** One write under a checkpoint of the app (or none), three more, a change of the authority (or none), then the authority's checkpoint past all of it. */
 async function pair(change: 'none' | 'removed' | 'admitted', covered: boolean) {
   const p = await page(), app = await p.open(p.owner)
-  if (change !== 'admitted') await admitPrincipal(p.host, p.genesis.logId, { admitter: p.owner, principalHex: p.writer.publicKeyHex, role: 'writer' })
+  if (change !== 'admitted') await admitPrincipal(p.host, p.genesis.logId, { admitter: p.owner, principalHex: p.writer.id, role: 'writer' })
   await app.write('counter', 'inc', { first: true })
   await p.settle(app)
   if (covered) expect(await app.publishCheckpoint('app')).toHaveLength(1)
@@ -94,7 +96,7 @@ async function pair(change: 'none' | 'removed' | 'admitted', covered: boolean) {
     for (let i = 0; i < 3; i++, writes++) await app.write('counter', 'inc', { i })
     const before = p.clock.t
     p.clock.t += 10
-    await app.admitMember({ principalHex: p.writer.publicKeyHex, role: 'writer' })
+    await app.admitMember({ principalHex: p.writer.id, role: 'writer' })
     p.clock.t += 10
     // Dated before it was given the right to write: refused for good, also by who knows of the right alone
     const member = await p.open(p.writer)
@@ -106,11 +108,11 @@ async function pair(change: 'none' | 'removed' | 'admitted', covered: boolean) {
     const member = await p.open(p.writer)
     for (let i = 0; i < 3; i++, writes++) await member.write('counter', 'inc', { i })
     await p.settle(app, member)
-    if (change === 'removed') await app.removeMember(p.writer.publicKeyHex)
+    if (change === 'removed') await app.removeDevice(p.writer.publicKeyHex)
   }
   await p.settle(app)
   const bundle = (await app.session.exportCheckpoint(AUTHORITY_DOMAIN))!
-  expect(bundle.header.throughMs).toBeGreaterThan(await p.cutOf('app'))
+  expect(bundle.base.throughMs).toBeGreaterThan(await p.cutOf('app'))
   await p.publish(app, bundle)
   return { ...p, app, writes }
 }
@@ -118,10 +120,10 @@ async function pair(change: 'none' | 'removed' | 'admitted', covered: boolean) {
 describe('an authority checkpoint newer than a domain\'s', () => {
   for (const [change, covered] of [['removed', true], ['removed', false], ['admitted', true]] as const) {
     it(`a new device judges the writes between them by the authority as it stood (${change}, ${covered ? 'after' : 'without'} a checkpoint of the domain), and so do the devices that start from what it publishes`, async () => {
-      const { open, admin, count, writes } = await pair(change, covered)
+      const { open, owner, count, writes } = await pair(change, covered)
       const whole = await open(undefined, { trust: 'none' })
       expect(await count(whole)).toBe(writes)
-      const second = await open(admin)
+      const second = await open(owner)
       expect(second.session.checkpointBaseOf(AUTHORITY_DOMAIN)).toBeDefined()
       expect(await count(second)).toBe(writes)
       expect(second.session.finality('app').finalCount).toBe(whole.session.finality('app').finalCount)
@@ -132,9 +134,8 @@ describe('an authority checkpoint newer than a domain\'s', () => {
     }, 60_000)
   }
 
-  it('a device that folded and kept a state without the history calls nothing of it final or refused, publishes nothing, and folds again once it has it, also offline afterwards', async () => {
-    const { host, genesis, open, admin, settle, count, writes: before } = await pair('removed', true)
-    const writes = before + 1
+  it('a device without the history calls nothing final or refused, takes no write, publishes nothing, and folds once it has it, also offline afterwards', async () => {
+    const { host, genesis, open, owner, settle, count, writes } = await pair('removed', true)
     // The service answers everything but the authority's history
     let refuse = true
     const partial = new Proxy(host, { get(target, key) {
@@ -146,81 +147,46 @@ describe('an authority checkpoint newer than a domain\'s', () => {
       return typeof value === 'function' ? (value as (...a: unknown[]) => unknown).bind(target) : value
     } })
     const store = new MemoryBytesStore()
-    const first = await open(admin, { publishEvery: 1 }, store, partial)
-    const op = await first.write('counter', 'inc', { mine: true })
+    const first = await open(owner, { publishEvery: 1 }, store, partial)
+    // What a write would do here cannot be shown
+    await expect(first.write('counter', 'inc', { mine: true })).rejects.toThrow('AUTHORITY_HISTORY_UNAVAILABLE')
     await settle(first)
     expect(await count(first)).toBeLessThan(writes)
-    expect(first.session.lacksAuthorityHistory('app')).toBe(true)
-    expect(first.session.finality('app')).toMatchObject({ lacking: 'authority-history', finalThroughMs: first.session.checkpointBaseOf('app')!.throughMs, finalCount: first.session.checkpointBaseOf('app')!.entryCount, refused: 0 })
-    const { entries } = await host.pullAfter(genesis.logId, 'app', '')
-    const past = entries.filter(e => e.authorTime > first.session.checkpointBaseOf('app')!.throughMs)
-    expect(past.map(e => [first.factStatus(e.factId, 'app'), first.session.refusalOf(e.factId)])).toEqual(past.map(() => ['provisional', undefined]))
-    let final = false
-    void op.finalized().then(() => { final = true }, () => undefined)
-    await settle(first)
-    expect(final).toBe(false)
+    expect(first.session.finality('app')).toMatchObject({ lacking: 'authority-history', finalThroughMs: null, finalCount: 0, refused: 0 })
+    // Nor is the domain's checkpoint taken: whether its signer might sign it then is not known
+    expect(first.session.checkpointBaseOf('app')).toBeUndefined()
+    const past = (await host.pullAfter(genesis.logId, 'app', '')).entries
+    expect(past.map(e => [first.factStatus(e.id, 'app'), first.session.refusalOf(e.id)])).toEqual(past.map(() => ['provisional', undefined]))
     expect(await first.publishCheckpoint('app')).toEqual([])
     await first.close()
     refuse = false
-    const again = await open(admin, { publishEvery: 0 }, store, partial)
-    await again.session.authorityCheckpointChecked()
+    const again = await open(owner, { publishEvery: 0 }, store, partial)
     await again.caughtUp()
     expect(await count(again)).toBe(writes)
     expect(again.session.finality('app').lacking).toBeUndefined()
     expect(again.session.finality('app').finalCount).toBe(writes)
-    expect(past.map(e => again.factStatus(e.factId, 'app'))).toEqual(past.map(() => 'final'))
+    expect(past.map(e => again.factStatus(e.id, 'app'))).toEqual(past.map(() => 'final'))
     await again.close()
     // The history is kept: without the service the state stays right
     refuse = true
-    const offline = await open(admin, { publishEvery: 0 }, store, partial)
-    expect(offline.session.lacksAuthorityHistory('app')).toBe(false)
+    const offline = await open(owner, { publishEvery: 0 }, store, partial)
+    expect(offline.session.finality('app').lacking).toBeUndefined()
     expect(await count(offline)).toBe(writes)
   }, 60_000)
 
-  it('keeps nothing of a fold that went on without the history while it came', async () => {
-    const { host, open, settle, count, writes, app } = await pair('removed', true)
-    let refuse = true
-    const slow = slowSandbox()
-    const partial = bound(host, { pullAfter: async (...args: Parameters<LogService['pullAfter']>) => {
-      if (refuse && args[1] === AUTHORITY_DOMAIN && args[2] === '') throw new Error('UNAVAILABLE')
-      return host.pullAfter(...args)
-    } })
-    const device = await open(undefined, { publishEvery: 0 }, undefined, partial, slow.sandbox)
-    expect(device.session.lacksAuthorityHistory('app')).toBe(true)
-    expect(await count(device)).toBeLessThan(writes)
-    slow.hold()
-    await app.write('counter', 'inc', { more: true })
-    await app.caughtUp()
-    const taken = device.sync()
-    await slow.held()
-    // The fold of that write goes on by the base alone; the service gives the history now
-    refuse = false
-    const real = Date.now, later = vi.spyOn(Date, 'now').mockImplementation(() => real() + 60_000)
-    try {
-      const checked = device.session.authorityCheckpointChecked()
-      await vi.waitFor(() => { expect(device.session.lacksAuthorityHistory('app')).toBe(false) }, 10_000)
-      slow.go()
-      await Promise.all([taken, checked])
-      expect(await count(device)).toBe(writes + 1)
-      await settle(app, device)
-      const whole = await open(undefined, { trust: 'none' })
-      // Its final state is what a checkpoint would carry to others
-      expect((await device.session.exportCheckpoint('app'))!.stateRoot).toBe((await whole.session.exportCheckpoint('app'))!.stateRoot)
-      expect(device.session.getEngine('app').computeStateRoot()).toBe(whole.session.getEngine('app').computeStateRoot())
-    } finally { later.mockRestore(); slow.go() }
-  }, 60_000)
 })
 
 describe('publishing the authority\'s checkpoint', () => {
   it('after a withdrawal, with one busy and one quiet domain, by itself: never past a write its domain\'s checkpoint does not cover', async () => {
     const { owner, open, settle, count, cutOf, consistent } = await page()
-    const app = await open(owner, { publishEvery: 256 })
+    const app = await open(owner, { publishEvery: 8 })
     await app.write('quiet', 'inc', { once: true })
     const first = await app.write('counter', 'inc', { i: -1 })
     await settle(app)
     await app.withdraw([first.id])
     for (let i = 0; i < 24; i++) {
       await app.write('counter', 'inc', { i })
+      if (i % 3 === 0) await app.setDisplayName(`name ${i}`)
       // Not every write is final when the device looks
       if (i % 3 === 2) await settle(app); else await app.caughtUp()
       await consistent()
@@ -236,7 +202,7 @@ describe('publishing the authority\'s checkpoint', () => {
     const failing = new Proxy(host, { get(target, key) {
       const value = Reflect.get(target, key) as unknown
       if (key === 'publishCheckpoint') return async (...args: Parameters<LogService['publishCheckpoint']>) => {
-        if (args[1].domain === 'quiet') throw new Error('REFUSED')
+        if (args[1].body.domain === 'quiet') throw new Error('REFUSED')
         return target.publishCheckpoint(...args)
       }
       return typeof value === 'function' ? (value as (...a: unknown[]) => unknown).bind(target) : value
@@ -255,7 +221,7 @@ describe('publishing the authority\'s checkpoint', () => {
     expect([await count(reader), await count(reader, 'quiet')]).toEqual([31, 1])
   }, 120_000)
 
-  it('two administrators publishing at once never leave such a pair', async () => {
+  it('two administrators at once, one of whom signs roots, never leave such a pair', async () => {
     const { owner, admin, open, settle, count, consistent } = await page()
     const apps = [await open(owner, { publishEvery: 4 }), await open(admin, { publishEvery: 4 })] as const
     for (let i = 0; i < 24; i++) {
@@ -278,20 +244,19 @@ describe('publishing the authority\'s checkpoint', () => {
 describe('a change of rights the log refused as late', () => {
   const role = (...caps: string[]): AuthorityAssertion => ({ relation: 'role', name: 'helper', label: 'Helper', caps })
   const changer = (p: Awaited<ReturnType<typeof page>>) => async (a: AuthorityAssertion, at = p.clock.t) => {
-    expect((await p.host.submitAuthorityFact(p.genesis.logId, createAuthorityFact({ logId: p.genesis.logId, author: p.owner, authorTimeMs: at, assertions: [a] }))).ok).toBe(true)
+    expect((await p.host.submitAuthorityEntry(p.genesis.logId, createAuthorityEntry({ logId: p.genesis.logId, author: p.owner, authorTimeMs: at, assertions: [a] }))).ok).toBe(true)
   }
   /** What a reader shows and calls final. */
   const seen = async (p: Awaited<ReturnType<typeof page>>, app: LogApplicationSession) => {
     const { entries } = await p.host.pullAfter(p.genesis.logId, 'app', '')
     const past = app.session.checkpointBaseOf('app')?.throughMs ?? Number.NEGATIVE_INFINITY
-    return { n: await p.count(app), finalCount: app.session.finality('app').finalCount, statuses: entries.map(e => e.authorTime <= past ? 'behind' : app.factStatus(e.factId, 'app')) }
+    return { n: await p.count(app), finalCount: app.session.finality('app').finalCount, statuses: entries.map(e => e.at <= past ? 'behind' : app.factStatus(e.id, 'app')) }
   }
   const agrees = async (p: Awaited<ReturnType<typeof page>>, app: LogApplicationSession, whole: LogApplicationSession, what: string) => {
-    await app.session.authorityCheckpointChecked()
     await app.caughtUp()
     const [a, b] = [await seen(p, app), await seen(p, whole)]
     expect({ ...a, statuses: b.statuses.map((s, i) => a.statuses[i] === 'behind' ? 'behind' : s) }, what).toEqual({ ...b, statuses: a.statuses })
-    expect(app.session.authorityCheckpointWarnings, what).toEqual([])
+    expect(app.session.wrongRoots, what).toEqual([])
   }
 
   // 'plain': the registers at the cut show that it was folded; 'hidden': a later change covers it
@@ -299,7 +264,7 @@ describe('a change of rights the log refused as late', () => {
     const p = await page(), app = await p.open(p.owner), change = changer(p)
     await change(role('read', 'write'))
     p.clock.t += 5
-    await admitPrincipal(p.host, p.genesis.logId, { admitter: p.owner, principalHex: p.writer.publicKeyHex, role: 'helper' })
+    await admitPrincipal(p.host, p.genesis.logId, { admitter: p.owner, principalHex: p.writer.id, role: 'helper' })
     await app.write('counter', 'inc', { first: true })
     await p.settle(app)
     const member = await p.open(p.writer), dated = p.clock.t
@@ -327,7 +292,7 @@ describe('a change of rights the log refused as late', () => {
     const p = await page(), app = await p.open(p.owner), change = changer(p)
     await change(role('read', 'write'))
     p.clock.t += 5
-    await admitPrincipal(p.host, p.genesis.logId, { admitter: p.owner, principalHex: p.writer.publicKeyHex, role: 'helper' })
+    await admitPrincipal(p.host, p.genesis.logId, { admitter: p.owner, principalHex: p.writer.id, role: 'helper' })
     const member = await p.open(p.writer), dated = p.clock.t
     p.clock.t += 10
     for (let i = 0; i < 3; i++) await member.write('counter', 'inc', { i })
@@ -345,16 +310,15 @@ describe('a change of rights the log refused as late', () => {
       const value = Reflect.get(target, key) as unknown
       if (key === 'pullAfter') return async (...args: Parameters<LogService['pullAfter']>) => {
         const got = await target.pullAfter(...args)
-        return args[1] === AUTHORITY_DOMAIN ? { ...got, entries: got.entries.filter(e => e.authorTime !== at) } : got
+        return args[1] === AUTHORITY_DOMAIN ? { ...got, entries: got.entries.filter(e => e.at !== at) } : got
       }
       return typeof value === 'function' ? (value as (...a: unknown[]) => unknown).bind(target) : value
     } })
     const deceived = await p.open(undefined, { publishEvery: 0 }, undefined, lying)
-    await deceived.session.authorityCheckpointChecked()
     await deceived.caughtUp()
     expect(deceived.session.finality('app')).toMatchObject({ lacking: 'authority-history', finalCount: 0, refused: 0 })
     const honest = await p.open()
-    await honest.session.authorityCheckpointChecked()
+    await honest.caughtUp()
     expect([await p.count(honest), honest.session.finality('app').finalCount]).toEqual([3, 3])
   }, 60_000)
 
@@ -362,24 +326,59 @@ describe('a change of rights the log refused as late', () => {
     const p = await page(), app = await p.open(p.owner)
     await app.write('counter', 'inc', {})
     await p.settle(app)
-    const { header } = (await app.session.exportCheckpoint(AUTHORITY_DOMAIN))!, { accepted: _accepted, ...authority } = header.authority!
-    const forged = { ...header, authority: { ...authority, registers: { ...authority.registers, displayNames: new Map([...authority.registers.displayNames, [`pid:${p.writer.publicKeyHex}`, 'forged']]) } } }
-    await p.publish(app, { header: forged, stateRoot: checkpointStateRoot(forged), nodes: [], externalPublicRoots: [] })
+    const bundle = (await app.session.exportCheckpoint(AUTHORITY_DOMAIN))!, { displayNames } = bundle.base.authority!.registers
+    await p.publish(app, otherAuthority(bundle, { displayNames: new Map([...displayNames, [displayNameKey(p.writer.id, undefined), 'forged']]) }))
     let silent = false
     const mute = new Proxy(p.host, { get(target, key) {
       const value = Reflect.get(target, key) as unknown
       if (key === 'pullAfter') return async (...args: Parameters<LogService['pullAfter']>) => {
         const got = await target.pullAfter(...args)
-        return silent && args[1] === AUTHORITY_DOMAIN ? { ...got, anchors: [] } : got
+        return silent && args[1] === AUTHORITY_DOMAIN ? { ...got, votes: [] } : got
       }
       return typeof value === 'function' ? (value as (...a: unknown[]) => unknown).bind(target) : value
     } })
     for (silent of [false, true]) {
       const reader = await p.open(undefined, { publishEvery: 0 }, undefined, mute)
-      await reader.session.authorityCheckpointChecked()
-      expect(reader.session.authorityCheckpointWarnings, `silent ${silent}`).toHaveLength(1)
+      await reader.caughtUp()
+      expect(reader.session.wrongRoots, `silent ${silent}`).toMatchObject([{ domain: AUTHORITY_DOMAIN }])
       expect(reader.session.authority!.latest().registers.displayNames.size).toBe(0)
     }
+  }, 60_000)
+
+  it('keeps nothing of a fold going on under a forged authority checkpoint when that is dropped', async () => {
+    const p = await page(), app = await p.open(p.owner)
+    await app.admitMember({ principalHex: p.writer.id, role: 'writer' })
+    const member = await p.open(p.writer)
+    await member.write('counter', 'inc', {})
+    await p.settle(app, member)
+    // Without the writer: what it writes from here on folds to nothing under it
+    await p.publish(app, otherAuthority((await app.session.exportCheckpoint(AUTHORITY_DOMAIN))!, { revoked: new Set([p.writer.id]) }))
+    expect(await app.publishCheckpoint('app')).toHaveLength(1)
+    await app.write('counter', 'inc', {})
+    await app.caughtUp()
+    let refuse = true
+    const slow = slowSandbox(), partial = bound(p.host, { pullAfter: async (...args: Parameters<LogService['pullAfter']>) => {
+      if (refuse && args[1] === AUTHORITY_DOMAIN && args[2] === '') throw new Error('UNAVAILABLE')
+      return p.host.pullAfter(...args)
+    } })
+    const reader = await p.open(undefined, { publishEvery: 0 }, undefined, partial, slow.sandbox)
+    expect(await p.count(reader)).toBe(2)
+    await member.write('counter', 'inc', {})
+    await app.write('counter', 'inc', {})
+    await member.caughtUp(); await app.caughtUp()
+    slow.hold()
+    const taken = reader.sync()
+    await slow.held()
+    refuse = false
+    // Somebody asks for the past: that takes the history
+    const asked = reader.readViewAt({ atMs: p.genesis.createdAtMs }).then(view => { view.release() }, () => undefined)
+    await vi.waitFor(() => { expect(reader.session.wrongRoots).toHaveLength(1) }, 10_000)
+    slow.go()
+    await Promise.all([taken, asked])
+    await reader.caughtUp()
+    const whole = await p.open(undefined, { trust: 'none' })
+    expect([await p.count(reader), await p.count(whole)]).toEqual([4, 4])
+    expect(stateRootOf(reader.session.getEngine('app'))).toBe(stateRootOf(whole.session.getEngine('app')))
   }, 60_000)
 
   for (let seed = 1; seed <= 6; seed++) it(`random changes, writes and checkpoints, some late (${seed}): a new device is as one that replays`, async () => {
@@ -388,7 +387,7 @@ describe('a change of rights the log refused as late', () => {
     const p = await page(), change = changer(p)
     await change(role('read', 'write'))
     p.clock.t += 5
-    await admitPrincipal(p.host, p.genesis.logId, { admitter: p.owner, principalHex: p.writer.publicKeyHex, role: 'helper' })
+    await admitPrincipal(p.host, p.genesis.logId, { admitter: p.owner, principalHex: p.writer.id, role: 'helper' })
     let down = false
     const flaky = new Proxy(p.host, { get(target, key) {
       const value = Reflect.get(target, key) as unknown
@@ -407,7 +406,7 @@ describe('a change of rights the log refused as late', () => {
       // Dated into a window that may be closed
       else if (op === 7) await change(pick(2) === 0 ? role('read') : role('read', 'write'), Math.max(1_000_010, p.clock.t - pick(3 * SLACK)))
       else if (op === 8) down = !down
-      else if (op === 9) await admins[pick(admins.length)]!.publishCheckpoint(pick(2) === 0 ? 'app' : AUTHORITY_DOMAIN).catch(() => undefined)
+      else if (op === 9) await app.publishCheckpoint(pick(2) === 0 ? 'app' : AUTHORITY_DOMAIN).catch(() => undefined)
       else if (op === 10 && admins.length < 3) admins.push(await p.open(p.admin))
       else await p.settle(...admins, member)
     }
@@ -416,7 +415,7 @@ describe('a change of rights the log refused as late', () => {
     const whole = await p.open(undefined, { trust: 'none' }), what = `seed ${seed}: ${trace.join(' ')}`
     await agrees(p, await p.open(), whole, what)
     for (const a of admins) await agrees(p, a, whole, `${what}, an administrator`)
-    const last = await p.open(p.admin)
+    const last = await p.open(p.owner)
     await last.publishCheckpoint()
     await agrees(p, await p.open(), whole, `${what}, after another checkpoint`)
   }, 60_000)

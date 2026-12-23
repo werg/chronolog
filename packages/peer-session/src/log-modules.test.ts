@@ -3,6 +3,8 @@ import { QuickJsSandbox, seedStandardModules } from '@chronolog/materializer'
 import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
 import { createSqliteCasDriver } from 'chronolog-db'
 import { describe, expect, it } from 'vitest'
+import { stateRootOf } from './domain-tree.js'
+import { deviceSubjectOf } from './datalog-authority.js'
 import {
   LogService,
   LogSession,
@@ -44,7 +46,7 @@ describe('topics bound on-log to pinned modules', () => {
       creator: owner,
       domains: [{ domain: 'tasks', isDefaultDomain: true, topics: ['tasks'] }],
     })
-    await admitPrincipal(host, genesis.logId, { admitter: owner, principalHex: writer.publicKeyHex, role: 'writer' })
+    await admitPrincipal(host, genesis.logId, { admitter: owner, principalHex: writer.id, role: 'writer' })
 
     const a = await device(host, genesis, owner)
     await a.session.bootFromHost()
@@ -80,7 +82,7 @@ describe('topics bound on-log to pinned modules', () => {
     await b.session.syncWithHost()
     await a.session.syncWithHost()
     expect(await count(a.session)).toBe(6)
-    expect(a.session.getEngine('tasks').computeStateRoot()).toBe(b.session.getEngine('tasks').computeStateRoot())
+    expect(stateRootOf(a.session.getEngine('tasks'))).toBe(stateRootOf(b.session.getEngine('tasks')))
 
     // A reload: a new session over the same content store, and one over an empty store
     for (const store of [a.store, new MemoryBytesStore()]) {
@@ -88,7 +90,7 @@ describe('topics bound on-log to pinned modules', () => {
       await reloaded.session.bootFromHost()
       await reloaded.session.syncWithHost()
       expect(await count(reloaded.session)).toBe(6)
-      expect(reloaded.session.getEngine('tasks').computeStateRoot()).toBe(a.session.getEngine('tasks').computeStateRoot())
+      expect(stateRootOf(reloaded.session.getEngine('tasks'))).toBe(stateRootOf(a.session.getEngine('tasks')))
     }
 
     // A writer cannot rebind; the owner seals the binding and then cannot either
@@ -107,7 +109,7 @@ describe('topics bound on-log to pinned modules', () => {
       creator: owner,
       domains: [{ domain: 'board', isDefaultDomain: true, topics: ['board'] }],
     })
-    await admitPrincipal(host, genesis.logId, { admitter: owner, principalHex: reader.publicKeyHex, role: 'writer' })
+    await admitPrincipal(host, genesis.logId, { admitter: owner, principalHex: reader.id, role: 'writer' })
     const a = await device(host, genesis, owner)
     await a.session.bootFromHost()
     const source = `export default {
@@ -126,15 +128,15 @@ describe('topics bound on-log to pinned modules', () => {
     const posted = await a.session.authorCommand({ domain: 'board', topic: 'board', command: 'post', input: { text: 'hello' } })
     expect(posted.provisionalOutcome?.status).toBe('accepted')
     await a.session.syncWithHost()
-    expect(a.session.getEngine('board').getTopicState('board')).toEqual([{ by: owner.publicKeyHex.slice(0, 8), text: 'hello', writer: true }])
-    expect(await a.session.query('board', 'board', { who: reader.publicKeyHex })).toEqual({ size: 1, readerIsMember: true, publisher: false })
+    expect(a.session.getEngine('board').getTopicState('board')).toEqual([{ by: owner.id.slice(0, 8), text: 'hello', writer: true }])
+    expect(await a.session.query('board', 'board', { who: reader.id })).toEqual({ size: 1, readerIsMember: true, publisher: false })
     // Whoever may bind publishes releases: a publisher
-    expect(await a.session.query('board', 'board', { who: owner.publicKeyHex })).toMatchObject({ publisher: true })
+    expect(await a.session.query('board', 'board', { who: owner.id })).toMatchObject({ publisher: true })
     // One grammar: a name outside it (an authority action, a v2 scope or guardian, a typo) is a
     // program error, never a silent no
-    expect(await a.session.query('board', 'board', { who: owner.publicKeyHex, ask: 'administrator' })).toBe(true)
+    expect(await a.session.query('board', 'board', { who: owner.id, ask: 'administrator' })).toBe(true)
     for (const ask of ['admin', 'adminstrator']) {
-      await expect(a.session.query('board', 'board', { who: owner.publicKeyHex, ask })).rejects.toThrow(/capability:unknown/u)
+      await expect(a.session.query('board', 'board', { who: owner.id, ask })).rejects.toThrow(/capability:unknown/u)
     }
 
     // A writer who is no administrator: the log lets it write, the program refuses it (a principal
@@ -145,6 +147,50 @@ describe('topics bound on-log to pinned modules', () => {
     const refused = await r.session.authorCommand({ domain: 'board', topic: 'board', command: 'post', input: { text: 'nope' } })
     expect(refused.provisionalOutcome).toMatchObject({ status: 'rejected', reason: 'board:admin_only' })
     expect(r.session.getEngine('board').getTopicState('board')).toHaveLength(1)
+  }, 120_000)
+
+  it('answers ctx.can for a capability the log declares, from the write that follows the grant to the one after its loss', async () => {
+    const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
+    const owner = createLogIdentity(), arbiter = createLogIdentity()
+    const genesis = await createLog(host, { creator: owner, domains: [{ domain: 'deals', isDefaultDomain: true, topics: ['deals'] }] })
+    await admitPrincipal(host, genesis.logId, { admitter: owner, principalHex: arbiter.id, role: 'writer' })
+    const a = await device(host, genesis, owner)
+    await a.session.bootFromHost()
+    const source = `export default {
+      reduce(state, tx, ctx) { return { ok: true, state: [...state, ctx.can('escrow.arbiter', tx.payload.who)] } },
+      query(state, input, ctx) { return input.ask ? ctx.can(input.ask, input.who) : state },
+    };`
+    const module = `cas:sha256-${await a.cas.put(utf8(source), [], 'public')}`
+    expect((await a.session.bindTopic({ domain: 'deals', topic: 'deals', module, initialState: [] })).ok).toBe(true)
+    const act = async (...assertions: Parameters<typeof a.session.submitAuthority>[0]) => { expect(await a.session.submitAuthority(assertions)).toEqual(expect.objectContaining({ ok: true })) }
+    const judge = (who: string = arbiter.id) => a.session.authorCommand({ domain: 'deals', topic: 'deals', command: 'judge', input: { who } })
+    const ask = (name: string) => a.session.query('deals', 'deals', { ask: name, who: arbiter.id })
+
+    // Not declared yet: a program error
+    expect((await judge()).provisionalOutcome).toMatchObject({ status: 'rejected', reason: expect.stringContaining('capability:unknown') as string })
+    await expect(ask('escrow.arbiter')).rejects.toThrow(/capability:unknown/u)
+
+    // Whoever is to give a capability holds it, so the declaration puts it in the owner's role too
+    await act({ relation: 'role', name: 'arbiter', label: 'Arbiter', caps: ['read'] })
+    await act({ relation: 'capability', name: 'escrow.arbiter', label: 'Settle disputes', defaultRoles: ['arbiter', 'owner'] })
+    expect(await ask('escrow.arbiter')).toBe(false)
+    await expect(ask('escrow.arbitre')).rejects.toThrow(/capability:unknown.*escrow\.arbiter/u)
+    await judge()
+    await judge(owner.id)
+    await act({ relation: 'grant', subject: deviceSubjectOf(arbiter.publicKeyHex), role: 'arbiter', target: 'page' })
+    expect(await ask('escrow.arbiter')).toBe(true)
+    await judge()
+    await act({ relation: 'revoke_grant', subject: deviceSubjectOf(arbiter.publicKeyHex), role: 'arbiter', target: 'page' })
+    await judge()
+    await a.session.syncWithHost()
+    expect(a.session.getEngine('deals').getTopicState('deals')).toEqual([false, true, true, false])
+
+    // A replica that folds it all at once agrees
+    const r = await device(host, genesis, arbiter)
+    await r.session.bootFromHost()
+    await r.session.syncWithHost()
+    expect(await r.session.query('deals', 'deals', {})).toEqual([false, true, true, false])
+    expect(stateRootOf(r.session.getEngine('deals'))).toBe(stateRootOf(a.session.getEngine('deals')))
   }, 120_000)
 
   it('gives a program its binding config as a deep-frozen ctx.config that every replica folds alike', async () => {
@@ -195,7 +241,7 @@ describe('topics bound on-log to pinned modules', () => {
     await b.session.syncWithHost()
     expect(b.session.programOf('board', 'board')!.hash).toBe(second.hash)
     expect(b.session.getEngine('board').getTopicState('board')).toEqual(a.session.getEngine('board').getTopicState('board'))
-    expect(b.session.getEngine('board').computeStateRoot()).toBe(a.session.getEngine('board').computeStateRoot())
+    expect(stateRootOf(b.session.getEngine('board'))).toBe(stateRootOf(a.session.getEngine('board')))
   }, 120_000)
 
   it('gives each part of a multi-part write its own tx.updateIndex and the whole tx.updates', async () => {

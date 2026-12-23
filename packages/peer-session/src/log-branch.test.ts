@@ -5,8 +5,8 @@ import { describe, expect, it, vi, type TestContext } from 'vitest'
 import { utf8 } from '@chronolog/canonical'
 import { ContentAddressedStore, MemoryBytesStore, casRef, putBlobDag, putPackageDag } from '@chronolog/records'
 import {
-  WASI_PROCESS_DESCRIPTOR_FORMAT, WASI_PROCESS_PROFILE, WASI_PROC_V3_DESCRIPTOR_FORMAT, WASI_PROC_V3_PROFILE,
-  clearPureWasiProcV3Memo, createWasiRunLane, putWasiProcessDescriptor, putWasiProcV3Descriptor,
+  WASI_PROC_V3_DESCRIPTOR_FORMAT, WASI_PROC_V3_PROFILE,
+  clearPureWasiProcV3Memo, createWasiRunLane, putWasiProcV3Descriptor,
 } from '@chronolog/materializer'
 import { nodeReducerEndpoint } from './reducer-host-node.js'
 import { buildInvocationWasiProcWasm } from '../../materializer/src/wasi-process-test-fixture.js'
@@ -20,7 +20,7 @@ import { domainOptionsOf } from './domain-records.js'
 const SLACK_MS = 2_500
 
 /** The service anchors alone with a short window, so writes become final within a test. */
-const quickFinality = (service: { info(): { readonly anchorKeyHex: string } }) => notaryPolicy(service.info().anchorKeyHex, { slackMs: SLACK_MS, intervalMs: 0 })
+const quickFinality = (service: { info(): { readonly voterKeyHex: string } }) => notaryPolicy(service.info().voterKeyHex, { slackMs: SLACK_MS, intervalMs: 0 })
 
 const COUNTER_MODULE = `
 export default {
@@ -45,14 +45,9 @@ import { put, get } from 'chronolog:cas';
 export default {
   reduce(state, tx, ctx) {
     const stdin = 'cas:sha256-' + put(tx.payload.stdin);
-    const result = derive({ fn: ctx.config.derive.descriptors[0], inputs: {
-      inputs: { stdin },
-      params: { args: ['echo'], env: {}, intentId: tx.opId, authorTimestampMs: tx.authorTimestampMs, pageRoots: [] },
-    }, context: null });
+    const result = derive({ fn: ctx.config.derive.descriptors[0], inputs: { args: ['echo'], stdinRef: stdin, intentId: tx.opId, timeMs: tx.authorTimestampMs }, context: null });
     if (result.rejected) return { ok: false, code: result.rejected };
-    const node = JSON.parse(get(result.stdoutRef));
-    let text = '';
-    for (let i = 0; i < node.bytesHex.length; i += 2) text += String.fromCharCode(parseInt(node.bytesHex.slice(i, i + 2), 16));
+    const text = result.stdout;
     return { ok: true, state: { runs: (state?.runs ?? 0) + 1, last: text } };
   },
   query(state) { return state; },
@@ -63,7 +58,7 @@ async function setupCounter(context: TestContext, options: { readonly finality?:
   const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
   const owner = createLogIdentity()
   // `host-notary`: a deployed page's notary window, so a write stays provisional for minutes
-  const finality = options.finality === 'none' ? 'none' : options.finality === 'host-notary' ? notaryPolicy(host.info().anchorKeyHex, { slackMs: 300_000 }) : quickFinality(host)
+  const finality = options.finality === 'none' ? 'none' : options.finality === 'host-notary' ? notaryPolicy(host.info().voterKeyHex, { slackMs: 300_000 }) : quickFinality(host)
   const genesis = await createLog(host, { finality,
     creator: owner, creatorAccountId: 'owner',
     domains: [{ domain: 'app', isDefaultDomain: true, topics: ['counter'] }],
@@ -339,9 +334,9 @@ describe('LogApplicationSession.branch', () => {
     context.onTestFinished(() => app.close())
     await app.sync()
     const wasm = await putBlobDag(app.cas, buildInvocationWasiProcWasm(), 'public')
-    const descriptor = await putWasiProcessDescriptor(app.cas, {
-      format: WASI_PROCESS_DESCRIPTOR_FORMAT,
-      profile: WASI_PROCESS_PROFILE,
+    const descriptor = await putWasiProcV3Descriptor(app.cas, {
+      format: WASI_PROC_V3_DESCRIPTOR_FORMAT,
+      profile: WASI_PROC_V3_PROFILE,
       program: casRef(wasm.hash),
       maxMemoryBytes: 1024 * 1024,
       maxFuel: 1_000_000,
@@ -382,7 +377,7 @@ describe('LogApplicationSession.branch', () => {
   it('creates a shared branch backed by a child log that another participant joins and publishes back', async context => {
     const { host, owner, genesis, app: alice } = await setupCounter(context)
     const bobId = createLogIdentity()
-    await admitPrincipal(host, genesis.logId, { admitter: owner, principalHex: bobId.publicKeyHex, role: 'writer' })
+    await admitPrincipal(host, genesis.logId, { admitter: owner, principalHex: bobId.id, role: 'writer' })
     const bob = await LogApplicationSession.open({
       genesis,
       identity: bobId,
@@ -404,7 +399,7 @@ describe('LogApplicationSession.branch', () => {
     expect(shared.logId).toBe(shared.genesis!.logId)
 
     // Admit Bob to the shared branch's child log and join it
-    await admitPrincipal(host, shared.logId!, { admitter: owner, principalHex: bobId.publicKeyHex, role: 'writer' })
+    await admitPrincipal(host, shared.logId!, { admitter: owner, principalHex: bobId.id, role: 'writer' })
     const bobBranch = await bob.joinBranch(shared.genesis!)
     context.onTestFinished(() => bobBranch.close())
 
@@ -461,7 +456,7 @@ describe('LogApplicationSession.branch', () => {
   it('starts a shared branch from what its creator shows now, a write inside the notary window included, and a participant joins from that base', async context => {
     const { host, owner, genesis, app: alice } = await setupCounter(context, { finality: 'host-notary' })
     const bobId = createLogIdentity()
-    await admitPrincipal(host, genesis.logId, { admitter: owner, principalHex: bobId.publicKeyHex, role: 'writer' })
+    await admitPrincipal(host, genesis.logId, { admitter: owner, principalHex: bobId.id, role: 'writer' })
     // Bob's page gets no pushed notices, so it holds only what it pulled
     const quiet = new Proxy(host, {
       get: (target, key) => {
@@ -485,7 +480,7 @@ describe('LogApplicationSession.branch', () => {
     expect(shared.genesis!.origin!.base).toMatchObject({ domain: 'app', tailCount: 1, tailThrough: { factId: recent.id } })
 
     // Bob lacks the base's write: joining fetches it, then forks from the same base
-    await admitPrincipal(host, shared.logId!, { admitter: owner, principalHex: bobId.publicKeyHex, role: 'writer' })
+    await admitPrincipal(host, shared.logId!, { admitter: owner, principalHex: bobId.id, role: 'writer' })
     const bobBranch = await bob.joinBranch(shared.genesis!)
     context.onTestFinished(() => bobBranch.close())
     expect(await bob.query('counter', null)).toBe(5)
@@ -499,8 +494,8 @@ describe('LogApplicationSession.branch', () => {
     context.onTestFinished(() => owned.close())
     expect(owned.genesis!.creatorAccountId).toBe('owner')
     const carol = createLogIdentity(), dave = createLogIdentity()
-    await admitPrincipal(host, genesis.logId, { admitter: owner, principalHex: carol.publicKeyHex, role: 'writer', accountId: 'acct:carol' })
-    await admitPrincipal(host, genesis.logId, { admitter: owner, principalHex: dave.publicKeyHex, role: 'writer' })
+    await admitPrincipal(host, genesis.logId, { admitter: owner, principalHex: carol.id, role: 'writer', accountId: 'acct:carol' })
+    await admitPrincipal(host, genesis.logId, { admitter: owner, principalHex: dave.id, role: 'writer' })
     for (const [identity, account] of [[carol, 'acct:carol'], [dave, undefined]] as const) {
       const member = await LogApplicationSession.open({ genesis, identity, host, store: new MemoryBytesStore(), syncIntervalMs: 0 })
       context.onTestFinished(() => member.close())
@@ -540,6 +535,23 @@ describe('LogApplicationSession.branch', () => {
     context.onTestFinished(() => joined.close())
     expect(await joined.query('counter', null)).toBe(4)
   }, 60_000)
+
+  it('takes no word from a client that somebody agreed to a write', async context => {
+    const { app } = await setupCounter(context), ch = new MessageChannel(), stop = serveLogApplication(app, ch.port1, { access: 'write' })
+    context.onTestFinished(() => { stop(); ch.port1.close(); ch.port2.close() })
+    const client = await connectLogApplication(ch.port2)
+    context.onTestFinished(() => client.close())
+    const updates = [{ topic: 'counter', command: 'add', input: { delta: 1, tag: 't' } }], approved = { updates, approved: true }
+    const branch = await client.branch({ domain: 'app' }), preview = await branch.openPreview!()
+    context.onTestFinished(async () => { await preview.close(); await branch.close() })
+    for (const ask of [() => client.submit(approved), () => branch.submit(approved), () => branch.simulate(approved), () => preview.submit(approved)]) {
+      await expect(ask()).rejects.toMatchObject({ code: 'APPROVAL_NOT_FROM_A_CLIENT' })
+    }
+    expect([branch.pending.length, app.topic('counter')]).toEqual([0, null])
+    // The app itself can say it, and the entry shows it
+    const { id } = await app.submit(approved)
+    expect(app.session.heldEntries('app')!.find(({ said }) => said.id === id)?.said.approved).toBe(true)
+  })
 
   it('retains the unpublished suffix after a failed publication', async context => {
     const { app } = await setupCounter(context)
@@ -748,7 +760,7 @@ describe('LogApplicationSession.branch', () => {
     }, 'public')
     const bound = await ownerApp.session.bindTopic({
       domain: 'app',
-      topic: 'jobs',
+      topic: 'jobs/*',
       module: mod.ref,
       config: { instanceCommands: ['spawn'] },
     })
@@ -757,7 +769,7 @@ describe('LogApplicationSession.branch', () => {
 
     // Non-writer reader (no writer grant on the parent log) opens a persisted private branch.
     const guestId = createLogIdentity()
-    await admitPrincipal(host, genesis.logId, { admitter: owner, principalHex: guestId.publicKeyHex, role: 'reader' })
+    await admitPrincipal(host, genesis.logId, { admitter: owner, principalHex: guestId.id, role: 'reader' })
     const guestStore = new MemoryBytesStore()
     const guestApp = await LogApplicationSession.open({ genesis, identity: guestId, host, store: guestStore, syncIntervalMs: 0 })
     context.onTestFinished(() => guestApp.close())

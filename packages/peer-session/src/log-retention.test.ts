@@ -46,18 +46,18 @@ async function writeMany(app: LogApplicationSession, n: number): Promise<void> {
 /** Let every write's window pass (a burst is dated 1 ms apart) and have the owner's device close it: what it wrote is final. */
 async function settle(app: LogApplicationSession, clock: { ms: number }): Promise<void> {
   clock.ms += 2_000 + SLACK
-  await app.sync()
-  await app.sync()
+  // No key votes twice at one date, and a vote lists only so many
+  for (let i = 0; i < 3; i++) { await app.sync(); clock.ms++ }
 }
 
 const count = async (app: LogApplicationSession) => (await app.query<{ n: number }>('count', null)).n
-const firstBody = async (service: LogService, logId: string) => (await service.pullAfter(logId, 'app', '', { limit: 1 })).entries[0]!.publicFact
+const firstBody = async (service: LogService, logId: string) => (await service.pullAfter(logId, 'app', '', { limit: 1 })).entries[0]!.entry
 /** The body of the newest entry the service holds for the domain. */
 const lastBody = async (service: LogService, logId: string) => {
   let cursor = ''
   for (;;) {
     const page = await service.pullAfter(logId, 'app', cursor)
-    if (!page.more) return page.entries.at(-1)?.publicFact
+    if (!page.more) return page.entries.at(-1)?.entry
     cursor = page.next
   }
 }
@@ -110,7 +110,12 @@ describe('history retention', () => {
     const fresh = await LogApplicationSession.open({ genesis, identity: createLogIdentity(), host: service, store: new MemoryBytesStore(), syncIntervalMs: 0, now: () => clock.ms })
     await fresh.caughtUp()
     expect(await count(fresh)).toBe(1_118)
-    await Promise.all([reader.close(), fresh.close(), owned.close()])
+    // One that takes no checkpoints can't read the log any more, and says so
+    const alone = await LogApplicationSession.open({ genesis, identity: createLogIdentity(), host: service, store: new MemoryBytesStore(), syncIntervalMs: 0, now: () => clock.ms, checkpoints: { trust: 'none' } })
+    await alone.caughtUp()
+    expect(alone.session.prunedBehind()).toEqual(['app'])
+    expect(alone.status.syncError).toMatch(/^HISTORY_PRUNED: .*app.*checkpoints\.trust/u)
+    await Promise.all([reader.close(), fresh.close(), alone.close(), owned.close()])
   }, 300_000)
 
   it('a reader that started from a checkpoint and falls behind keeps that checkpoint to read the past from', async () => {

@@ -2,7 +2,7 @@
  * An idle page costs the log service nothing. Members of a page with the peer mesh on, the default
  * settlement policy and default sync settings, each holding its one pushed stream (`watchSignals`, a
  * hibernating WebSocket in Tendriller, kept only for wake and rendezvous). Once the setup window has
- * closed (the owner's closing statement `slackMs` after the setup facts, and each member's one sync
+ * closed (the owner's closing vote `slackMs` after the setup facts, and each member's one sync
  * after it), minutes with nothing written or sent bring no request (relay frames and stream
  * upgrades included) and no read or write of the service's store. One write afterwards does reach
  * the service, so the meters count. Simulated time (fake timers).
@@ -38,7 +38,7 @@ function countingStore(): { readonly store: MemoryBytesStore; readonly calls: Ma
   return { store, calls }
 }
 
-type Watchers = Set<{ logId: string; signerId: string; push: (signals: readonly RelayedSignal[]) => void }>
+type Watchers = Set<{ logId: string; signerHex: string; push: (signals: readonly RelayedSignal[]) => void }>
 
 /** A member's connection: every call counted (relay frames and stream upgrades too), its pushed stream held open. */
 function meteredHost(service: LogService, watchers: Watchers, calls: Map<string, number>, sockets: { open: number }): LogServiceApi {
@@ -59,7 +59,7 @@ function meteredHost(service: LogService, watchers: Watchers, calls: Map<string,
       onSignals(first)
       let cursor = first.cursor
       const w = {
-        logId: request.logId, signerId: first.signerId,
+        logId: request.logId, signerHex: first.signerHex,
         push: (signals: readonly RelayedSignal[]) => {
           cursor = Math.max(cursor, ...signals.map(x => x.seq))
           setTimeout(() => onSignals({ ring: first.ring, cursor, signals }), 0)
@@ -72,7 +72,7 @@ function meteredHost(service: LogService, watchers: Watchers, calls: Map<string,
       sockets.open -= 1
     }
   }
-  return methods as unknown as LogServiceApi
+  return { ...methods, address: service.address } as unknown as LogServiceApi
 }
 
 describe('an idle page', () => {
@@ -86,7 +86,7 @@ describe('an idle page', () => {
     await setup.bootFromHost()
     const module = `cas:sha256-${await cas.put(utf8(PROGRAM), [], 'public')}`
     expect((await setup.bindTopic({ domain: 'feed', topic: 'feed', module, initialState: [] })).ok).toBe(true)
-    for (let i = 1; i < MEMBERS; i++) await admitPrincipal(service, genesis.logId, { admitter: identities[0]!, principalHex: identities[i]!.publicKeyHex, role: 'writer' })
+    for (let i = 1; i < MEMBERS; i++) await admitPrincipal(service, genesis.logId, { admitter: identities[0]!, principalHex: identities[i]!.id, role: 'writer' })
     // Load the modules a session uses in real time, before the simulated clock starts
     const warm = await LogApplicationSession.open({ genesis, identity: identities[0]!, host: service, store: new MemoryBytesStore(), syncIntervalMs: 0 })
     await warm.close()
@@ -99,7 +99,7 @@ describe('an idle page', () => {
     const network = createMemoryRtcNetwork()
     const watchers: Watchers = new Set()
     service.signalListener = (logId, signal) => {
-      for (const w of watchers) if (w.logId === logId && signal.from !== w.signerId && (signal.to === null || signal.to === w.signerId)) w.push([signal])
+      for (const w of watchers) if (w.logId === logId && signal.from !== w.signerHex && (signal.to === null || signal.to === w.signerHex)) w.push([signal])
     }
     const hostCalls = new Map<string, number>()
     const sockets = { open: 0 }
@@ -119,20 +119,20 @@ describe('an idle page', () => {
     for (let waited = 0; network.links().length < MEMBERS * (MEMBERS - 1) / 2 && waited < 60_000; waited += 250) await advance(250)
     expect(network.links().length).toBe(MEMBERS * (MEMBERS - 1) / 2)
 
-    // The setup window: the owner signs the setup facts' closing statement once their window passed,
+    // The setup window: the owner signs the setup facts' closing vote once their window passed,
     // the service pushes a change notice, each member syncs once. Closed once no signer owes a
-    // statement and every member synced after the last moment one was owed.
+    // vote and every member synced after the last moment one was owed.
     hostCalls.clear()
     let owedAt = Date.now()
     let settled = false
     for (let waited = 0; waited < 20 * 60_000; waited += 1_000) {
-      if (apps.some(app => app.session.signsAnchors && app.session.nextAnchorDueAt() !== null)) owedAt = Date.now()
+      if (apps.some(app => app.session.nextVoteDueAt() !== null)) owedAt = Date.now()
       else if (apps.every(app => (app.status.lastSyncAtMs ?? Number.NEGATIVE_INFINITY) > owedAt)) { settled = true; break }
       await advance(1_000)
     }
     expect(settled).toBe(true)
-    // The setup window did cost the closing statement (the meter sees it)
-    expect(hostCalls.get('putAnchors') ?? 0).toBeGreaterThanOrEqual(1)
+    // The setup window did cost the closing vote (the meter sees it)
+    expect(hostCalls.get('submitEntries') ?? 0).toBeGreaterThanOrEqual(1)
 
     // Idle: nothing written or sent. No request, no store access; each member keeps its one socket
     hostCalls.clear()
@@ -166,7 +166,7 @@ describe('an idle page', () => {
     await setup.bootFromHost()
     const module = `cas:sha256-${await cas.put(utf8(PROGRAM), [], 'public')}`
     expect((await setup.bindTopic({ domain: 'feed', topic: 'feed', module, initialState: [] })).ok).toBe(true)
-    await admitPrincipal(service, genesis.logId, { admitter: owner, principalHex: member.publicKeyHex, role: 'writer' })
+    await admitPrincipal(service, genesis.logId, { admitter: owner, principalHex: member.id, role: 'writer' })
     // The service's notices are kept here and handed to the member by the test, one at a time
     const notices: RelayedSignal[] = []
     service.signalListener = (_logId, signal) => { if (signal.topic === LOG_CHANGED_SIGNAL) notices.push(signal) }
@@ -186,7 +186,7 @@ describe('an idle page', () => {
       // The notices of its own write: what they name, it holds (the submit's acknowledgement brought it)
       const own = notices.filter(n => Array.isArray((n.payload as { entries?: unknown } | null)?.entries) && (n.payload as { entries: unknown[] }).entries.length > 0)
       expect(own.length).toBeGreaterThan(0)
-      expect(own.every(n => (n.payload as { statements?: boolean }).statements !== true)).toBe(true)
+      expect(own.every(n => (n.payload as { votes?: boolean }).votes !== true)).toBe(true)
       const before = pulls()
       watcher!.push(own)
       await sleep(300)

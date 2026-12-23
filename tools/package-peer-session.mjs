@@ -1,6 +1,7 @@
 // First: this run's temporary files (its tools' included) live in an owned run directory
 import './lib/contain-tmp.mjs';
 import { bundledNpmNotices } from './lib/bundled-notices.mjs';
+import { cargoNotices } from './lib/cargo-notices.mjs';
 import { execNpmSync } from './lib/npm-cli.mjs';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
@@ -243,6 +244,39 @@ for (const entry of ['index', 'browser', 'worker', 'log-service', 'webrtc']) {
   inspect(outputName(entryOut[0]));
 }
 
+// The tab's entry is one file, so a page's bundler drops only single statements from it. What is left when
+// a page uses nothing of it is what runs by itself, and every tab pays for that.
+if (browserBundled !== null) {
+  const whole = browserBundled.outputFiles.find(file => file.path.endsWith('browser.mjs'))?.text;
+  assert(whole, 'The browser entry was not bundled');
+  const left = await build({
+    stdin: { contents: whole.replace(/^export \{[^}]*\};?$/mu, ''), resolveDir: root }, bundle: true, minify: true, format: 'esm', write: false, external: pureExternals,
+  });
+  const bytes = left.outputFiles[0].contents.length;
+  assert(bytes <= 40 * 1024, `The browser entry keeps ${Math.round(bytes / 1024)} KB in every page (at most 40): something runs at the top of a module`);
+}
+
+// What runs processes and the standard programs' texts load with their first use, and who only reads a
+// log's rules gets no session (docs/PERFORMANCE.md, "What a page loads").
+const processes = /^packages\/materializer\/src\/(?:wasi-proc|derivation-(?:table|job)\.ts|wasm-continuation|std\/text\/)/u;
+for (const [entry, later] of Object.entries({
+  index: processes, worker: processes, 'log-service': processes, effects: processes,
+  rules: /^packages\/(?:peer-session\/src\/log-(?:session|application|service-runtime)\.ts|materializer\/src\/(?:quickjs|wasi))/u,
+})) {
+  const visited = new Set();
+  const inspect = path => {
+    if (visited.has(path)) return;
+    visited.add(path);
+    const mod = runtimeModules[path];
+    assert(mod, `Missing emitted module: ${path}`);
+    for (const input of mod.inputs) assert(!later.test(input), `Entry ${entry} loads at once what it needs later: ${input}`);
+    for (const dependency of mod.imports) if (!dependency.external && dependency.kind !== 'dynamic-import') inspect(dependency.path);
+  };
+  const output = Object.entries(allOutputs).find(([, value]) => value.entryPoint === relative(root, entries[entry]).replaceAll('\\', '/'));
+  assert(output, `No output for entry ${entry}`);
+  inspect(outputName(output[0]));
+}
+
 // One ML-DSA-65 module for every entry (shared chunks): a copy per entry would mean a page and its
 // Worker hold several wasm instances and verification memos, and a workerd host installs only one
 const mldsaCopies = Object.entries(runtimeModules)
@@ -264,9 +298,9 @@ const inputs = [...new Set([
   'LICENSE', 'package.json', 'pnpm-lock.yaml', 'tsconfig.base.json',
   'packages/peer-session/package.json', 'packages/peer-session/README.md',
   'packages/sqlite-cas/wasm/sqlite-cas.wasm', 'packages/sqlite-cas/wasm/manifest.json',
-  'packages/protocol/wasm/mldsa65.wasm',
-  'packages/materializer/reducer-env.d.ts', 'packages/materializer/assets/sequence-verifier.wasm', 'packages/materializer/assets/sequence-verifier-metered.wasm',
-  'tools/package-peer-session.mjs', 'tools/lib/npm-cli.mjs', 'tools/lib/bundled-notices.mjs',
+  'packages/protocol/wasm/mldsa65.wasm', 'packages/state-tree/wasm/tree.wasm', 'packages/materializer/wasm/engine.wasm', 'protocols/Cargo.toml', 'protocols/Cargo.lock', 'protocols/abi/Cargo.toml',
+  'packages/materializer/reducer-env.d.ts', 'packages/materializer/assets/receipt-verifier.wasm', 'packages/materializer/assets/receipt-verifier-metered.wasm',
+  'tools/package-peer-session.mjs', 'tools/lib/npm-cli.mjs', 'tools/lib/bundled-notices.mjs', 'tools/lib/cargo-notices.mjs',
   'packages/sqlite-cas/vendor/sqlite-vec.LICENSE-MIT', 'packages/sqlite-cas/vendor/sqlite-vec.LICENSE-APACHE',
 ])].sort();
 
@@ -289,13 +323,17 @@ for (const [name, sourceFile] of Object.entries(entries)) {
 }
 files.set('reducer-env.d.ts', await readFile(join(root, 'packages/materializer/reducer-env.d.ts')));
 files.set('wasm/sqlite-cas.wasm', sqliteWasmBytes);
-for (const name of ['sequence-verifier.wasm', 'sequence-verifier-metered.wasm']) {
+for (const name of ['receipt-verifier.wasm', 'receipt-verifier-metered.wasm']) {
   files.set(`wasm/${name}`, await readFile(join(root, 'packages/materializer/assets', name)));
 }
 // ML-DSA-65 as a module for runtimes that refuse to compile wasm at run time (workerd):
 // import it statically and pass it to `installMLDSA65Module` before the first signature.
 files.set('wasm/mldsa65.wasm', await readFile(join(root, 'packages/protocol/wasm/mldsa65.wasm')));
+// The state tree likewise (`installStateTree`)
+files.set('wasm/state-tree.wasm', await readFile(join(root, 'packages/state-tree/wasm/tree.wasm')));
 files.set('wasm/manifest.json', sqliteManifestBytes);
+// The Raft/Malachite reactor: read only for a device that takes a committee seat (`loadCommitteeEngine`)
+files.set('wasm/engine.wasm', await readFile(join(root, 'packages/materializer/wasm/engine.wasm')));
 files.set('LICENSE', await readFile(join(root, 'LICENSE')));
 const readme = await readFile(join(root, 'packages/peer-session/README.md'), 'utf8');
 const readmeBase = `https://github.com/werg/chronolog/blob/${source}/packages/peer-session/`;
@@ -308,9 +346,11 @@ const exportsMap = {
     { types: `./${name}.d.ts`, import: `./${name}.mjs` },
   ])),
   './sqlite-cas.wasm': './wasm/sqlite-cas.wasm',
-  './sequence-verifier.wasm': './wasm/sequence-verifier.wasm',
-  './sequence-verifier-metered.wasm': './wasm/sequence-verifier-metered.wasm',
+  './receipt-verifier.wasm': './wasm/receipt-verifier.wasm',
+  './receipt-verifier-metered.wasm': './wasm/receipt-verifier-metered.wasm',
   './mldsa65.wasm': './wasm/mldsa65.wasm',
+  './state-tree.wasm': './wasm/state-tree.wasm',
+  './engine.wasm': './wasm/engine.wasm',
   './sqlite-cas-manifest.json': './wasm/manifest.json',
   './reducer-env': { types: './reducer-env.d.ts' },
 };
@@ -321,7 +361,8 @@ const bundledNativeRtc = nativeRtc ? `werift@${weriftVersion}` : null;
 files.set('THIRD_PARTY_NOTICES.txt', await bundledNpmNotices(root, runtimeInputs)
   + '\nsqlite-vec v0.1.9 (MIT OR Apache-2.0)\n'
   + await readFile(join(root, 'packages/sqlite-cas/vendor/sqlite-vec.LICENSE-MIT'), 'utf8')
-  + await readFile(join(root, 'packages/sqlite-cas/vendor/sqlite-vec.LICENSE-APACHE'), 'utf8'));
+  + await readFile(join(root, 'packages/sqlite-cas/vendor/sqlite-vec.LICENSE-APACHE'), 'utf8')
+  + '\n' + await cargoNotices(root, 'protocols/Cargo.toml', 'wasm32-wasip1'));
 
 files.set('package.json', JSON.stringify({
   name: '@chronolog/peer-session',

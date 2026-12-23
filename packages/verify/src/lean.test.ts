@@ -28,11 +28,23 @@ describe('Lean reducer certificate policy', () => {
     expect((await verifyLeanCertificate({ ...options, certRef: omitted.ref })).result.reason).toBe('axiom_mismatch')
   }, 60_000)
 
+  it('runs only over an environment that is pinned or said to be trusted', async () => {
+    const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
+    const leanExportBytes = await readFile(new URL('../../../specs/lean/ledger-v2.export', import.meta.url))
+    const input = { cas, leanExportBytes, requiredTheorems: ['Chronolog.Verified.ledger.noOverdraft'] }
+    const reference = await ledgerPolicy(cas, await readFile(new URL('../../../specs/lean/ledger-v1.export', import.meta.url)))
+    const { verdict } = await runNanodaKernelWasi({ ...input, environment: { hash: reference.expectedEnvHash } })
+    expect(verdict).toMatchObject({ ok: false, reason: 'environment_mismatch' })
+    for (const environment of [undefined, null, {}, { hash: undefined }, { hash: '' }, 'yes']) {
+      await expect(runNanodaKernelWasi({ ...input, environment } as never)).rejects.toThrow(/LEAN_ENVIRONMENT_UNPINNED/u)
+    }
+  })
+
   it('treats a newline inside a requested theorem as data in one JSON policy', async () => {
     const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
     const leanExportBytes = await readFile(new URL('../../../specs/lean/ledger-v1.export', import.meta.url))
     const name = 'Chronolog.Verified.ledger.noOverdraft\nChronolog.Verified.ledger.noOverdraft'
-    const { verdict } = await runNanodaKernelWasi({ cas, leanExportBytes, requiredTheorems: [name] })
+    const { verdict } = await runNanodaKernelWasi({ environment: 'trusted', cas, leanExportBytes, requiredTheorems: [name] })
     expect(verdict).toMatchObject({ ok: false, reason: 'missing_required_theorem:' + name })
   })
 })

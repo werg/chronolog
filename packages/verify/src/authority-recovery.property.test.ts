@@ -1,13 +1,14 @@
 import { describe, expect, it } from 'vitest'
-import fc from 'fast-check'
+import * as fc from 'fast-check'
 import { combineShares } from '@chronolog/crypto'
-import { encodeKernelCbor } from '@chronolog/kernel'
+import { encodeKernelCbor, type LogEntry } from '@chronolog/kernel'
 import {
+  genesisSigners,
   STANDARD_AUTHORITY_RULES_REF,
   STANDARD_ROLES_REF,
   AuthorityRegisters,
-  applyAuthorityFact,
-  createAuthorityFact,
+  applyAuthorityEntry,
+  createAuthorityEntry,
   createGuardians,
   createLogIdentity,
   deriveRecoveryKeyring,
@@ -51,11 +52,11 @@ async function guardianSets(): Promise<{ readonly config: LogGuardiansConfig; re
     // The guardians together rebuild the secret (as colluding guardians could, off-log)
     const shares = []
     for (const g of config.guardians) {
-      const key = guardianKeys.find(k => k.publicKeyHex === g.principalHex)!
+      const key = guardianKeys.find(k => k.id === g.principalHex)!
       shares.push({ index: g.shareIndex, bytes: await openRecoveryShare({ logId: LOG, keyringHex: config.keyringHex, shareIndex: g.shareIndex, sealed: g.sealedShare, recipient: key }) })
     }
     const keyring = deriveRecoveryKeyring(combineShares(shares.slice(0, s.threshold)), LOG)
-    expect(keyring.publicKeyHex).toBe(config.keyringHex)
+    expect(keyring.id).toBe(config.keyringHex)
     out.push({ config, keyring })
   }
   return out
@@ -97,26 +98,26 @@ describe('guardian recovery (Layer 3)', () => {
     const sets = await guardianSets()
     const sealedShare = sets[0]!.config.guardians[0]!.sealedShare
     let recoveries = 0
-    fc.assert(fc.property(fc.boolean(), fc.array(step, { minLength: 8, maxLength: 24 }), (withAccount, steps) => {
+    await fc.assert(fc.asyncProperty(fc.boolean(), fc.array(step, { minLength: 8, maxLength: 24 }), async (withAccount, steps) => {
       // With an account, the owner's guardians recover it: only a device signed in as it asks
       const genesis: AuthorityGenesis = {
-        logId: LOG, creatorPublicKeyHex: owner.publicKeyHex, ...(withAccount ? { creatorAccountId: 'acct:owner' } : {}),
+        logId: LOG, creatorPublicKeyHex: owner.publicKeyHex, signers: genesisSigners(owner.publicKeyHex), ...(withAccount ? { creatorAccountId: 'acct:owner' } : {}),
         authorityRules: STANDARD_AUTHORITY_RULES_REF, roles: STANDARD_ROLES_REF, grants: [],
         trustedIssuers: [issuer.publicKeyHex], maxAttestationSkewMs: 300_000,
       }
       let regs = AuthorityRegisters.initial(genesis)
-      const history: { fact: ReturnType<typeof createAuthorityFact>; timeMs: number }[] = []
+      const history: { entry: LogEntry; timeMs: number }[] = []
       let t = 1_000
       const submit = (author: LogPrincipalIdentity, assertions: AuthorityAssertion[]): string => {
-        const fact = createAuthorityFact({ logId: LOG, author, authorTimeMs: t, assertions })
+        const fact = createAuthorityEntry({ logId: LOG, author, authorTimeMs: t, assertions })
         const before = regs
-        const res = applyAuthorityFact(genesis, regs, evaluateAuthority(genesis, regs), fact, t)
+        const res = applyAuthorityEntry(genesis, regs, evaluateAuthority(genesis, regs), fact.said, t)
         if (!res.ok) {
           expect(regs).toBe(before)
           return res.code
         }
         regs = res.registers
-        history.push({ fact, timeMs: t })
+        history.push({ entry: fact.said, timeMs: t })
         return 'ok'
       }
       // The model
@@ -154,20 +155,20 @@ describe('guardian recovery (Layer 3)', () => {
           }
           case 'share': {
             const g = s.guardian === guardianKeys.length ? stranger : guardianKeys[s.guardian]!
-            const got = submit(g, [{ relation: 'recovery_share', principalHex: devices[s.device]!.publicKeyHex, sealedShare }])
+            const got = submit(g, [{ relation: 'recovery_share', principalHex: devices[s.device]!.id, sealedShare }])
             const p = pending.get(s.device)
             const expected = cfg === null ? 'AUTHORITY_RECOVERY_NOT_SET'
-              : !cfg.guardians.some(x => x.principalHex === g.publicKeyHex) ? 'AUTHORITY_RECOVERY_NOT_GUARDIAN'
+              : !cfg.guardians.some(x => x.principalHex === g.id) ? 'AUTHORITY_RECOVERY_NOT_GUARDIAN'
               : p === undefined ? 'AUTHORITY_RECOVERY_REQUEST_UNKNOWN'
               : t < p.at + cfg.delayMs ? 'AUTHORITY_RECOVERY_DELAY'
               : 'ok'
             expect(got).toBe(expected)
-            if (expected === 'ok') p!.shares.add(g.publicKeyHex)
+            if (expected === 'ok') p!.shares.add(g.id)
             break
           }
           case 'cancel': {
             const by = s.by === 'owner' ? owner : s.by === 'device' ? devices[s.device]! : stranger
-            const got = submit(by, [{ relation: 'cancel_recovery', principalHex: devices[s.device]!.publicKeyHex }])
+            const got = submit(by, [{ relation: 'cancel_recovery', principalHex: devices[s.device]!.id }])
             const expected = !pending.has(s.device) ? 'AUTHORITY_RECOVERY_REQUEST_UNKNOWN' : s.by === 'stranger' ? 'AUTHORITY_UNAUTHORIZED' : 'ok'
             expect(got).toBe(expected)
             if (expected === 'ok') pending.delete(s.device)
@@ -179,7 +180,7 @@ describe('guardian recovery (Layer 3)', () => {
             const expected = s.set !== null && used.has(s.set) ? 'AUTHORITY_MALFORMED' : 'ok'
             expect(got).toBe(expected)
             if (expected !== 'ok') break
-            if (current !== null) expect(regs.revoked.has(sets[current]!.keyring.publicKeyHex)).toBe(true)
+            if (current !== null) expect(regs.revoked.has(sets[current]!.keyring.id)).toBe(true)
             current = s.set
             if (s.set !== null) used.add(s.set)
             pending.clear()
@@ -187,7 +188,7 @@ describe('guardian recovery (Layer 3)', () => {
           }
           case 'recover': {
             const set = s.set === 'current' ? (current ?? 0) : s.set
-            const got = submit(sets[set]!.keyring, [{ relation: 'recover', principalHex: devices[s.device]!.publicKeyHex }])
+            const got = submit(sets[set]!.keyring, [{ relation: 'recover', principalHex: devices[s.device]!.id }])
             const p = pending.get(s.device)
             const counted = p === undefined || cfg === null ? 0 : cfg.guardians.filter(x => p.shares.has(x.principalHex)).length
             const expected = cfg === null ? 'AUTHORITY_RECOVERY_NOT_SET'
@@ -205,26 +206,26 @@ describe('guardian recovery (Layer 3)', () => {
           }
         }
         // The registers hold the model's requests, and only shares of current guardians
-        expect(new Set(regs.recoveryRequests.keys())).toEqual(new Set([...pending.keys()].map(i => devices[i]!.publicKeyHex)))
-        for (const [i, p] of pending) expect(new Set(Object.keys(regs.recoveryRequests.get(devices[i]!.publicKeyHex)!.shares))).toEqual(p.shares)
+        expect(new Set(regs.recoveryRequests.keys())).toEqual(new Set([...pending.keys()].map(i => devices[i]!.id)))
+        for (const [i, p] of pending) expect(new Set(Object.keys(regs.recoveryRequests.get(devices[i]!.id)!.shares))).toEqual(p.shares)
       }
       recoveries += recovered.size
       // The current keyring reads the page (its keys are sealed to it) and governs nothing; a retired one holds nothing
       for (const [i, set] of sets.entries()) {
         const live = i === current
-        expect(capable(genesis, regs, set.keyring.publicKeyHex, 'read', 'page', t)).toBe(live)
-        expect(capable(genesis, regs, set.keyring.publicKeyHex, 'govern', 'page', t)).toBe(false)
-        expect(regs.revoked.has(set.keyring.publicKeyHex)).toBe(used.has(i) && !live)
+        expect(capable(genesis, regs, set.keyring.id, 'read', 'page', t)).toBe(live)
+        expect(capable(genesis, regs, set.keyring.id, 'govern', 'page', t)).toBe(false)
+        expect(regs.revoked.has(set.keyring.id)).toBe(used.has(i) && !live)
       }
       // Exactly the recovered devices hold the owner's identity (govern, and the restricted group as
       // its governor); guardians and devices that were not recovered hold nothing
       for (const [i, d] of devices.entries()) {
-        expect(capable(genesis, regs, d.publicKeyHex, 'govern', 'page', t)).toBe(recovered.has(i))
-        expect(capable(genesis, regs, d.publicKeyHex, 'read', 'page', t)).toBe(recovered.has(i))
-        expect(groupAdmits(genesis, regs, OPS, d.publicKeyHex)).toBe(recovered.has(i))
-        if (recovered.has(i) && withAccount) expect(regs.accounts.get(d.publicKeyHex)).toBe('acct:owner')
+        expect(capable(genesis, regs, d.id, 'govern', 'page', t)).toBe(recovered.has(i))
+        expect(capable(genesis, regs, d.id, 'read', 'page', t)).toBe(recovered.has(i))
+        expect(groupAdmits(genesis, regs, OPS, d.id)).toBe(recovered.has(i))
+        if (recovered.has(i) && withAccount) expect(regs.accounts.get(d.id)).toBe('acct:owner')
       }
-      for (const g of guardianKeys) expect(capable(genesis, regs, g.publicKeyHex, 'read', 'page', t)).toBe(false)
+      for (const g of guardianKeys) expect(capable(genesis, regs, g.id, 'read', 'page', t)).toBe(false)
       const replayed = replayAuthority(genesis, history)
       expect(replayed.rejected).toBe(0)
       expect(encodeKernelCbor(replayed.registers.toRecord())).toEqual(encodeKernelCbor(regs.toRecord()))

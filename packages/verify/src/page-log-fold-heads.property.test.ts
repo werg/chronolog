@@ -1,12 +1,12 @@
+import { written } from '../../peer-session/src/entries.fixture.js'
 import { describe, expect, it } from 'vitest'
-import fc from 'fast-check'
-import { bytesToHex, hexToBytes, principalIdHexSync, sha256Sync, utf8 } from '@chronolog/canonical'
+import * as fc from 'fast-check'
+import { bytesToHex, principalIdHexSync, sha256Sync, utf8 } from '@chronolog/canonical'
 import { authorHeadKey } from '@chronolog/kernel'
 import { createSqliteCasDriver } from 'chronolog-db'
 import { QuickJsSandbox } from '@chronolog/materializer'
 import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
 import {
-  computeFactId,
   createLog,
   createLogIdentity,
   admitPrincipal,
@@ -16,11 +16,11 @@ import {
   LogService,
   LogSession,
   notaryPolicy,
-  signFact,
   type AuthorityOracle,
   type DomainFoldContext,
   type DomainProgram,
-  type SignedFact,
+  type AuthoredEntry,
+  stateRootOf,
 } from '@chronolog/peer-session'
 
 /** The test logs' settlement window: long enough for a write to reach the signer on a loaded machine. */
@@ -39,7 +39,7 @@ const SLACK_MS = 2_500
 const TOPICS = ['a', 'b'] as const
 type Topic = (typeof TOPICS)[number]
 const AUTHORS = [createLogIdentity(), createLogIdentity(), createLogIdentity()]
-const AUTHOR_HEX = AUTHORS.map(a => a.publicKeyHex)
+const AUTHOR_HEX = AUTHORS.map(a => a.id)
 
 interface Step {
   readonly author: number
@@ -82,8 +82,8 @@ function engine(): DomainFoldEngine {
   return e
 }
 
-const apply = (e: DomainFoldEngine, fact: SignedFact) =>
-  e.fold([{ fact, authority, authorityPosition: 0, timeMs: 0 }])
+const apply = (e: DomainFoldEngine, fact: AuthoredEntry) =>
+  e.fold([{ entry: fact.said, authority, authorityPosition: 0 }])
 
 const headsOf = (e: DomainFoldEngine) => {
   const h = e.foldHeads()
@@ -102,16 +102,15 @@ describe('page-log fold heads: what the fold keeps of its history, from a checkp
         for (const [i, step] of steps.entries()) {
           const by = AUTHORS[step.author]!
           const timeMs = 1_000 + i
-          const fact = signFact({
-            v: 1, author: by.publicKey, authorTime: timeMs, target: { kind: 'log', logId }, label: 'public',
-            parts: step.topics.map((topic, p) => ({ kind: 'command' as const, topic, command: 'add', input: { refuse: step.refused && p === 0 } })),
-            nonce: utf8(`n${i}`),
-          }, by.signingSeed)
-          const factId = computeFactId(fact)
+          const fact = written(by, {
+            logId, domain: 'app', at: timeMs,
+            commands: step.topics.map((topic, p) => ({ topic, command: 'add', input: { refuse: step.refused && p === 0 } })),
+          })
+          const factId = fact.said.id
           const before: Seen = {
             topics: Object.fromEntries(TOPICS.map(t => [t, topicHeads.get(t) ?? null])),
             authors: Object.fromEntries(AUTHOR_HEX.map(a => {
-              const h = authorHeads.get(principalIdHexSync(hexToBytes(a)))
+              const h = authorHeads.get(a)
               return [a.slice(0, 8), h === undefined ? null : [h.opId, h.authorTimestampMs] as const]
             })),
           }
@@ -135,7 +134,7 @@ describe('page-log fold heads: what the fold keeps of its history, from a checkp
           }
         }
         expect(headsOf(resumed!)).toEqual(headsOf(full))
-        expect(resumed!.computeStateRoot()).toBe(full.computeStateRoot())
+        expect(stateRootOf(resumed!)).toBe(stateRootOf(full))
         for (const t of TOPICS) expect(resumed!.getTopicState(t)).toEqual(full.getTopicState(t))
       }),
       { numRuns: 60 },
@@ -145,10 +144,7 @@ describe('page-log fold heads: what the fold keeps of its history, from a checkp
   it('commits author heads in the state root', async () => {
     const one = engine()
     const two = engine()
-    const write = (by: number, n: number, topic: Topic) => signFact({
-      v: 1, author: AUTHORS[by]!.publicKey, authorTime: n, target: { kind: 'log', logId }, label: 'public',
-      parts: [{ kind: 'command', topic, command: 'add', input: {} }], nonce: utf8(`w${n}`),
-    }, AUTHORS[by]!.signingSeed)
+    const write = (by: number, n: number, topic: Topic) => written(AUTHORS[by]!, { logId, domain: 'app', at: n, commands: [{ topic, command: 'add', input: {} }] })
     // Topic b ends on the same write in both; what differs is who wrote last before it on a
     const shared = write(2, 9, 'b')
     await apply(one, write(0, 1, 'a'))
@@ -156,13 +152,13 @@ describe('page-log fold heads: what the fold keeps of its history, from a checkp
     await apply(one, shared)
     await apply(two, shared)
     expect(one.getTopicLastOp('b')).toBe(two.getTopicLastOp('b'))
-    expect(one.computeStateRoot()).not.toBe(two.computeStateRoot())
+    expect(stateRootOf(one)).not.toBe(stateRootOf(two))
   })
 
   it('a promoted live prefix matches cold replay and excludes subsequent provisional writes from checkpoints', async () => {
     let time = Date.now()
     const now = () => time
-    const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore(), autoAnchor: false, now })
+    const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore(), autoVote: false, now })
     const owner = createLogIdentity()
     const genesis = await createLog(host, {
       creator: owner,
@@ -185,9 +181,9 @@ describe('page-log fold heads: what the fold keeps of its history, from a checkp
     await app.sync()
     expect(app.session.unfinalFacts('app')).toBe(2)
     const before = app.session.costs().foldedFacts
-    await host.anchor()
+    await host.vote()
     time += SLACK_MS + 1
-    await host.anchor()
+    await host.vote()
     await app.sync()
     expect(app.session.unfinalFacts('app')).toBe(0)
     expect(app.session.costs().foldedFacts).toBe(before)
@@ -196,12 +192,12 @@ describe('page-log fold heads: what the fold keeps of its history, from a checkp
     const replay = cold.session.getEngine('app')
     expect([...replay.listOutcomes()].map(o => o.status).sort()).toEqual(['accepted', 'rejected'])
     expect(app.session.getEngine('app').listOutcomes()).toEqual(replay.listOutcomes())
-    expect(app.session.getEngine('app').computeStateRoot()).toBe(replay.computeStateRoot())
+    expect(stateRootOf(app.session.getEngine('app'))).toBe(stateRootOf(replay))
     time += 10
     await app.write('counter', 'add', 5)
-    expect(app.session.getEngine('app').computeStateRoot()).not.toBe(replay.computeStateRoot())
-    const state = replay.exportState()
-    expect((await app.session.exportCheckpoint('app'))?.header.state).toEqual(state)
+    expect(stateRootOf(app.session.getEngine('app'))).not.toBe(stateRootOf(replay))
+    const exported = await Promise.all([app, cold].map(device => device.session.exportCheckpoint('app')))
+    expect(exported[0]?.base.state?.root).toBe(exported[1]!.base.state!.root)
     await cold.close()
     await app.close()
   })
@@ -234,7 +230,7 @@ describe('page-log fold heads: what the fold keeps of its history, from a checkp
             finality: notaryPolicy(host.identity.publicKeyHex, { slackMs: SLACK_MS, intervalMs: 0 }),
             domains: [{ domain: 'app', isDefaultDomain: true, topics: ['counter', 'probe'] }],
           })
-          await admitPrincipal(host, genesis.logId, { admitter: owner, principalHex: writer.publicKeyHex, role: 'writer' })
+          await admitPrincipal(host, genesis.logId, { admitter: owner, principalHex: writer.id, role: 'writer' })
           const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
           const setup = new LogSession({ logId: genesis.logId, identity: owner, host, domains: genesis.domains, modules: { cas, sandbox: new QuickJsSandbox({ sqliteDriver }) } })
           await setup.bootFromHost()
@@ -242,7 +238,7 @@ describe('page-log fold heads: what the fold keeps of its history, from a checkp
             const module = `cas:sha256-${await cas.put(utf8(source), [], 'public')}`
             expect((await setup.bindTopic({ domain: 'app', topic, module, initialState: null })).ok).toBe(true)
           }
-          const who = [owner.publicKeyHex, writer.publicKeyHex, stranger.publicKeyHex]
+          const who = [owner.id, writer.id, stranger.id]
           const open = (identity: typeof owner, checkpoints?: { trust?: 'none'; publishEvery?: number }) =>
             LogApplicationSession.open({ genesis, identity, host, store: new MemoryBytesStore(), syncIntervalMs: 0, checkpoints: checkpoints ?? { publishEvery: 0 } })
           const devices = [await open(owner), await open(writer)]
@@ -267,7 +263,7 @@ describe('page-log fold heads: what the fold keeps of its history, from a checkp
           const engines = [devices[0]!, fromCheckpoint, replayed].map(r => r.session.getEngine('app'))
           for (const e of engines.slice(1)) {
             expect(headsOf(e)).toEqual(headsOf(engines[0]!))
-            expect(e.computeStateRoot()).toBe(engines[0]!.computeStateRoot())
+            expect(stateRootOf(e)).toBe(stateRootOf(engines[0]!))
           }
           const answer = await replayed.query<{ author: string | null; vmAuthor: string | null }[]>('probe', { who })
           expect(await fromCheckpoint.query('probe', { who })).toEqual(answer)
