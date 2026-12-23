@@ -1015,10 +1015,20 @@ export class LogService {
   // --- Groups and lockboxes ---
 
   /**
+   * Whether a kept lockbox still holds the key the log names for its epoch. Two devices may start an
+   * epoch at once: the entry that was signed first counts, also when the service took the other one
+   * first, and with it the lockboxes of the other key. Those fill no slot and are given to nobody.
+   */
+  #inForce(registers: AuthorityRegisters, lb: GroupLockbox): boolean {
+    return registers.groups.get(lb.group)?.commitments.get(lb.epoch) === lb.keyCommitment
+  }
+
+  /**
    * Check lockboxes against their epochs' on-log key commitments: one that names an unknown epoch
-   * or another key fails the whole batch. A slot (group, epoch, recipient) is written once: a
-   * lockbox for a slot already filled, or filled earlier in the same batch, is answered as present
-   * and the box already kept stays (two devices delivering the same key at once both succeed).
+   * or another key fails the whole batch. A slot (group, epoch, recipient) is written once for a
+   * key: a lockbox for a slot already filled (`#inForce`), or filled earlier in the same batch, is
+   * answered as present and the box already kept stays (two devices delivering the same key at once
+   * both succeed).
    * `fresh` are the lockboxes to keep; `present` the batch indexes of slots already filled.
    */
   async #checkLockboxes(
@@ -1045,7 +1055,8 @@ export class LogService {
         if (commitment !== lb.keyCommitment) return { ok: false, reason: `LOCKBOX_COMMITMENT_MISMATCH:${lb.group}@${lb.epoch}` }
       }
       const slot = LogStoreKeys.lockbox(log.genesis.logId, lb.group, lb.epoch, lb.recipientHex)
-      if (slots.has(slot) || (await this.#get<GroupLockbox>(slot)) !== null) {
+      const kept = slots.has(slot) ? lb : await this.#get<GroupLockbox>(slot)
+      if (kept !== null && this.#inForce(registers, kept)) {
         present.push(i)
         continue
       }
@@ -1174,7 +1185,8 @@ export class LogService {
       if (checked.signerHex !== recipientHex && !this.#allows(log, checked.signerHex, 'courier', logId)) {
         throw new Error('LOCKBOX_FETCH_UNAUTHORIZED: only the recipient or a key courier')
       }
-      return this.#get<GroupLockbox>(LogStoreKeys.lockbox(logId, group, epoch, recipientHex))
+      const kept = await this.#get<GroupLockbox>(LogStoreKeys.lockbox(logId, group, epoch, recipientHex))
+      return kept !== null && this.#inForce(log.authority, kept) ? kept : null
     })
   }
 
@@ -1227,7 +1239,7 @@ export class LogService {
       for (const { group, epoch, recipients } of asked) {
         // One scan of the epoch's lockboxes, whatever the number of recipients asked about
         const prefix = LogStoreKeys.lockbox(logId, group, epoch, '')
-        const present = new Set((await this.#scan(prefix)).map(e => e.key.slice(prefix.length)))
+        const present = new Set((await this.#scan(prefix)).filter(e => this.#inForce(log.authority, decodeRecord<GroupLockbox>(e.value))).map(e => e.key.slice(prefix.length)))
         held.push(recipients.filter((r): r is string => typeof r === 'string' && present.has(r)))
       }
       return held
@@ -1829,6 +1841,14 @@ export class LogService {
     // checked when admitted, and this one just now)
     const atTip = authorTime > fold.latestTimeMs
     const registers = atTip ? res.registers : evaluateLogAuthority(log.genesis, [...(await this.#authorityFacts(logId)), fact], undefined, true).registers
+    // An entry whose key epoch another one took stays valid where it is held already (`applyAuthorityFact`).
+    // One that comes only now is asked for again, with a key for the epoch after
+    for (const part of fact.parts) {
+      const a = part.kind === 'assertion' ? partToAssertion(part) : null
+      if (a?.relation === 'group_epoch' && registers.groups.get(a.group)?.commitments.get(a.epoch) !== a.keyCommitment) {
+        return { ok: false, code: 'AUTHORITY_MALFORMED', reason: `group ${a.group} already has an epoch ${a.epoch}` }
+      }
+    }
     const checked = await this.#checkLockboxes(log, registers, options?.lockboxes ?? [], idOf(fact.author))
     if (!checked.ok) return { ok: false, code: 'LOCKBOX_REJECTED', reason: checked.reason }
     const entry = await this.#storeEntry(logId, { domain: AUTHORITY_DOMAIN, label: 'public', factId, authorTime, publicFact: fact }, skew)
@@ -2015,13 +2035,14 @@ export class LogService {
   }
 
   async #lockboxesFor(log: HostLogState, principalHex: PrincipalId): Promise<GroupLockbox[]> {
-    return (await this.#scan(LogStoreKeys.recipientLockboxes(log.genesis.logId, principalHex))).map(e => decodeRecord<GroupLockbox>(e.value))
+    return (await this.#scan(LogStoreKeys.recipientLockboxes(log.genesis.logId, principalHex))).map(e => decodeRecord<GroupLockbox>(e.value)).filter(lb => this.#inForce(log.authority, lb))
   }
 
   async #lockboxesForCommitted(log: HostLogState, principalHex: PrincipalId): Promise<GroupLockbox[]> {
     const out: GroupLockbox[] = []
     for await (const e of this.store.iteratePrefix(LogStoreKeys.recipientLockboxes(log.genesis.logId, principalHex))) {
-      out.push(decodeRecord<GroupLockbox>(e.value))
+      const lb = decodeRecord<GroupLockbox>(e.value)
+      if (this.#inForce(log.authority, lb)) out.push(lb)
     }
     return out
   }

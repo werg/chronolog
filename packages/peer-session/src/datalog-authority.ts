@@ -4058,8 +4058,12 @@ export function applyAuthorityFact(
           if (listed === false || (listed === undefined && !holds('courier', target) && !healing)) return reject('AUTHORITY_UNAUTHORIZED', `starting an epoch of ${a.group} needs courier on ${target} (or write, for a stale group)`)
           // Whoever starts an epoch knows its key: only a holder of the group's keys
           if (listed === undefined && !canOn(state, me, 'read', target, at)) return reject('AUTHORITY_UNAUTHORIZED', `group ${a.group} is not this device's to key`)
-          rotated.add(a.group)
           const g = next.groups.get(a.group)
+          // An entry signed earlier started this epoch: the key named here is none, and the rest of
+          // this entry holds. Whoever it removes may hold the other key, so the group is marked for
+          // its next epoch below, as after any removal that starts none
+          if (g !== undefined && a.epoch <= g.currentEpoch && list.length > 1) break
+          rotated.add(a.group)
           // A group's first epoch may be any (a fork continues its parent's numbering); after
           // that, epochs advance one at a time.
           const expected = g === undefined ? a.epoch : g.currentEpoch + 1
