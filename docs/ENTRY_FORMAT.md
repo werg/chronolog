@@ -423,6 +423,8 @@ a long list travels once and not once for each validator.
   refuses nothing and closes nothing. Otherwise a liar could name a vote it holds back, and what looked like a refusal would later turn out to be a listing.
 - An honest validator names only votes it holds, and only when it could list everything in them itself at that moment. Wherever a vote goes, the ones it
   names go along, each once, checkpoints and certificates included.
+- **It names none dated up to a time that it closes,** with this vote or one before, and lists those entries singly. Votes dated up to a checkpoint's cut
+  aren't kept, and whoever starts there would wait for the named one for good. With this rule a vote that names an old one lies behind the checkpoint itself.
 - It also names only votes sealed under the same epoch as its own, and otherwise lists the entries singly. Somebody who joined in between might be able
   to open the one and never the other.
 - A vote that comes along because another one names it is taken in whoever signed it, also from somebody who no longer has a vote. Then it counts only
