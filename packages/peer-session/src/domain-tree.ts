@@ -352,10 +352,13 @@ export class DomainTree {
   /** The point for `rows`, made from the nearest one there is. */
   #point(rows: DomainRows): Point {
     const point = this.#points.reduce((a, b) => apart(b.rows, rows) <= apart(a.rows, rows) ? b : a), list = edits(point.rows, rows)
-    this.#points = this.#points.filter(p => p !== point)
-    if (list.length === 0) return this.#keep({ rows, tree: point.tree })
+    if (list.length === 0) {
+      this.#points = this.#points.filter(p => p !== point)
+      return this.#keep({ rows, tree: point.tree })
+    }
     const tree = this.#parts.with(point.tree, list)
-    this.#points.push(point)
+    // Used last, so it goes last
+    this.#points = [...this.#points.filter(p => p !== point), point]
     // Names and rows are all there, and a topic is loaded whole before it changes
     if ('found' in tree) throw damaged('a part of a state that changed was not loaded')
     return this.#keep({ rows, tree })

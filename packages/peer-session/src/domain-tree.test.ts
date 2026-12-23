@@ -5,6 +5,7 @@ import { MemoryBytesStore } from '@chronolog/records'
 import { describe, expect, it } from 'vitest'
 import { ContentPlaceMissing, DomainTree, stateKeyOf, type StateNode } from './domain-tree.js'
 import { KeptParts } from './kept-parts.js'
+import { DomainStates } from './log-session-states.js'
 
 const id = (n: number): string => n.toString(16).padStart(64, '0')
 const AUTHOR = id(0xa)
@@ -260,4 +261,14 @@ it('a private part is sealed under another key when its content lies elsewhere',
   // Under one key the two would differ only where the content does
   expect(sealed[0]!.length).toBe(sealed[1]!.length)
   expect(sealed[0]!.filter((byte, i) => byte === sealed[1]![i]).length).toBeLessThan(sealed[0]!.length / 8)
+})
+
+it('a state is still written under the key before, after two newer ones', () => {
+  const states = new DomainStates({ logId: () => id(1), keptParts: () => undefined, epochAt: (_domain, atMs) => atMs, epochKey: (_domain, epoch) => new Uint8Array(32).fill(epoch), fetchNodes: async () => { throw new Error('nobody has it') }, placeContent: async () => { throw new Error('nothing to place') } })
+  const final = rowsOf({ small: { n: 1 } }), shown = rowsOf({ small: { n: 2 } })
+  const refs = [1, 2, 3].map(epoch => states.save('app', final, epoch))
+  states.save('app', shown, 3)
+  for (const epoch of [1, 2, 3, 1]) expect(states.save('app', final, epoch).root).toBe(refs[epoch - 1]!.root)
+  expect(new Set(refs.map(ref => ref.root)).size).toBe(3)
+  states.close()
 })

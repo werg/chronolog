@@ -62,7 +62,7 @@ export class DomainStates {
       tree = new DomainTree(epoch === PUBLIC ? undefined : this.key(domain, epoch), { all: hashes => this.nodes(domain, hashes), here: hashes => this.parts(domain).read(hashes), bad: hash => { this.parts(domain).bad(hash) } })
       trees.set(epoch, tree)
       // The final state may still stand under the key before, and the one shown under this
-      for (const old of [...trees.keys()].sort((a, b) => a - b).slice(0, -2)) { trees.get(old)!.close(); trees.delete(old) }
+      for (const old of [...trees.keys()].filter(e => e !== epoch).sort((a, b) => a - b).slice(0, -1)) { trees.get(old)!.close(); trees.delete(old) }
     }
     return tree
   }
