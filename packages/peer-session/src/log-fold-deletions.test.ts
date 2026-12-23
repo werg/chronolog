@@ -69,6 +69,39 @@ it('a fold looks once at what was deleted, before its first reducer call', async
   expect(looks.mock.calls.length).toBeLessThan(10)
 }, 60_000)
 
+// A device that installs a checkpoint folds nothing yet, just while the checkpoint's content is written
+it('a fold of nothing does not wait for the store, and one that runs a reducer does', async context => {
+  const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() }), owner = createLogIdentity()
+  const genesis = await createLog(host, { creator: owner, domains: [{ domain: 'app', isDefaultDomain: true, topics: ['counter'] }] })
+  const open = async (store: MemoryBytesStore, cas: ContentAddressedStore) => {
+    const session = await LogApplicationSession.open({ genesis, identity: owner, host, store, cas, syncIntervalMs: 0, prefetch: false, checkpoints: { publishEvery: 0 } })
+    context.onTestFinished(() => session.close())
+    await session.caughtUp()
+    return session
+  }
+  const [setupStore, store] = [new MemoryBytesStore(), new MemoryBytesStore()], setup = await open(setupStore, new ContentAddressedStore({ store: setupStore }))
+  const module = await setup.cas.put(new TextEncoder().encode(COUNTER), [], 'public')
+  await setup.session.publishContent([module])
+  expect((await setup.session.bindTopic({ domain: 'app', topic: 'counter', module: `cas:sha256-${module}`, initialState: { n: 0 } })).ok).toBe(true)
+  await setup.sync()
+
+  const cas = new ContentAddressedStore({ store }), busy = Promise.withResolvers<object>()
+  vi.spyOn(cas, 'observeSweeps').mockReturnValue(busy.promise)
+  context.onTestFinished(() => { busy.resolve({}); vi.restoreAllMocks() })
+  const reader = await open(store, cas)
+  expect(await reader.query('counter', null)).toEqual({ n: 0 })
+
+  expect((await (await setup.write('counter', 'add', { delta: 1 })).materialized()).outcome).toBe('accepted')
+  await setup.sync()
+  let folded = false
+  const caughtUp = reader.sync().then(() => reader.caughtUp()).then(() => { folded = true })
+  await new Promise(resolve => setTimeout(resolve, 300))
+  expect(folded).toBe(false)
+  busy.resolve({})
+  await caughtUp
+  expect(await reader.query('counter', null)).toEqual({ n: 1 })
+}, 30_000)
+
 const RUNS = `import { derive } from 'chronolog:derive'
 const run = (ctx, name) => derive({ fn: ctx.config.derive.descriptors[0], inputs: { args: [name] }, context: { drive: null } }).stdoutRef
 export default {
