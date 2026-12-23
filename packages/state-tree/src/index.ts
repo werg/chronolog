@@ -27,11 +27,11 @@ interface TreeExports extends CheckExports {
   holds(tree: number, size: number): number
 }
 
-const host = lazily('tree', TREE_WASM_BASE64, module => new TreeModule<TreeExports>(module))
+const host = /* @__PURE__ */ lazily('tree', TREE_WASM_BASE64, module => new TreeModule<TreeExports>(module))
 /** Loads the module before its first use, without blocking. */
-export const preloadStateTree = host.preload
+export const preloadStateTree = (): Promise<void> => host.preload()
 /** Takes `tree.wasm` ready compiled, for a runtime that compiles none itself (workerd). */
-export const installStateTree = host.install
+export const installStateTree = (module: WebAssembly.Module): void => host.install(module)
 /** Nodes in use, over all trees. */
 export const treeNodes = (): number => host.load().run(e => e.nodes()) >>> 0
 

@@ -243,6 +243,17 @@ for (const entry of ['index', 'browser', 'worker', 'log-service', 'webrtc']) {
   inspect(outputName(entryOut[0]));
 }
 
+// The tab's entry is one file, so a page's bundler drops only single statements from it. What is left when
+// a page uses nothing of it is what runs by itself, and every tab pays for that.
+if (browserBundled !== null) {
+  const whole = browserBundled.outputFiles.find(file => file.path.endsWith('browser.mjs')).text;
+  const left = await build({
+    stdin: { contents: whole.replace(/^export \{[^}]*\};?$/mu, ''), resolveDir: root }, bundle: true, minify: true, format: 'esm', write: false, external: pureExternals,
+  });
+  const bytes = left.outputFiles[0].contents.length;
+  assert(bytes <= 40 * 1024, `The browser entry keeps ${Math.round(bytes / 1024)} KB in every page (at most 40): something runs at the top of a module`);
+}
+
 // What runs processes and the standard programs' texts load with their first use, and who only reads a
 // log's rules gets no session (docs/PERFORMANCE.md, "What a page loads").
 const processes = /^packages\/materializer\/src\/(?:wasi-proc|derivation-(?:table|job)\.ts|wasm-continuation|std\/text\/)/u;
