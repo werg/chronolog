@@ -41,7 +41,6 @@ const ERRNO_EXIST = 20
 const ERRNO_INVAL = 28
 const ERRNO_ISDIR = 31
 const ERRNO_NOENT = 44
-const ERRNO_NOSPC = 51
 const ERRNO_NOTDIR = 54
 const ERRNO_NOTEMPTY = 55
 const ERRNO_ROFS = 69
