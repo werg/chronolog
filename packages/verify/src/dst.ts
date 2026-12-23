@@ -198,7 +198,7 @@ export interface DstPeerNode {
  * with per-peer skew, partitions, drops, duplicates and reordering of peer fact bundles, crash and
  * cold reopen from the durable store, peers blind to private domains, and `TraceRecorder` export
  * for closed-loop TLA+ trace validation. Peers exchange facts peer to peer (`peerFacts` /
- * `ingestPeerFacts`); the service is reached only while a peer is online.
+ * `ingestPeerEntries`); the service is reached only while a peer is online.
  */
 export class DstCluster {
   readonly rng: DeterministicRng

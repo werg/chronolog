@@ -144,6 +144,22 @@ describe.each(Object.keys(STORES))('content goes with the entries that name it (
     expect(await store.get(LogStoreKeys.lostContent(logId))).toBeNull()
   })
 
+  it('takes no entry whose content lacks a single node, and keeps what an entry it took names, whatever goes beside it and however late', async () => {
+    const t = await setup(STORES[kind]!()), deep = node(), near = node(), middle = node([deep]), root = node([middle, near]), beside = node([near])
+    const refused = async () => { expect(await t.host.submitEntry(t.ids[0]!, { domain: 'app', ...t.naming([root]) })).toMatchObject({ ok: false, code: 'CONTENT_UNAVAILABLE' }) }
+    await expect(t.host.putContent(t.put([near, middle, root], [root]))).rejects.toThrow(`CONTENT_UNAVAILABLE:${deep.hash}`)
+    await refused()
+    await t.host.putContent(t.put([near, beside], [beside]))
+    const other = await t.write([beside])
+    await refused()
+    await t.host.putContent(t.put([deep, near, middle, root], [root]))
+    await t.write([root])
+    await t.withdraw([other])
+    t.clock.ms += 30 * 86_400_000
+    await t.host.service.sweepContent()
+    expect(await t.served([root, middle, deep, near, beside])).toEqual([true, true, true, true, false])
+  })
+
   it('another log of the store keeps its own, whichever goes first', async () => {
     const t = await setup(STORES[kind]!(), 2)
     const [a, b] = t.ids as [string, string]

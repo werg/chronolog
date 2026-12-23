@@ -1410,5 +1410,3 @@ export { type ExportedViewCut, signExportedViewCut, verifyExportedViewCut, evalu
 export { DEFAULT_SETTLEMENT, notaryPolicy, sharedPolicy, committeePolicy, type SettlementPolicy } from './log-anchors.js'
 export { installStateTree } from '@chronolog/state-tree'
 export { PageObservations, PageOutbox, PageFollower, PAGE_OUTBOX_TOPIC, PAGE_OUTBOX_PROGRAM, pageConsentProjection, type PageExport, type PageConnection, type PageObservationState } from './log-observations.js'
-export { verifyPageObservation, createPageObservation, pageExportDigest, encodePageObservationPacket, decodePageObservationPacket, normalizePageCertificate, normalizePageProjection, pageObservationId, pageCoverageStatus, pageKnowledgeKey,
-  type PageObservationPacket, type PageObservationVerdict, type PageObservationCertificate, type PageObservationProjection, type PageConsent, type VerifyPageObservationOptions } from './page-observation.js'

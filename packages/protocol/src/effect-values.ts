@@ -21,6 +21,7 @@ export interface EffectReleaseRecord {
   readonly destination: string
   readonly payload: JsonValue
   readonly payloadDigest: string
+  /** The name of the request that released it. */
   readonly releaseOpId: string
 }
 const hash = /^[0-9a-f]{64}$/u
@@ -33,6 +34,11 @@ function object(value: unknown, fields: readonly string[]): Record<string, unkno
 function label(value: unknown): string {
   if (typeof value !== 'string' || value.length < 1 || value.length > 256 || [...value].some(char => char.charCodeAt(0) < 33 || char.charCodeAt(0) === 127))
     throw new EffectReleaseError('EFFECT_VALUE_INVALID', 'label')
+  return value
+}
+/** A request's name, as whoever made it gave it. */
+function request(value: unknown): string {
+  if (typeof value !== 'string' || value.length < 1 || value.length > 256) throw new EffectReleaseError('EFFECT_VALUE_INVALID', 'request')
   return value
 }
 function reference(value: unknown): string {
@@ -69,7 +75,7 @@ export function normalizeEffectReleaseRecord(value: unknown): EffectReleaseRecor
   if (effectPayloadDigest(intention.payload) !== reference(entry.payloadDigest)) throw new EffectReleaseError('EFFECT_PAYLOAD_MISMATCH')
   return { format: entry.format, owner: normalizeEffectOwner(entry.owner), effectId: intention.id,
     topic: intention.topic, destination: label(entry.destination), payload: intention.payload,
-    payloadDigest: entry.payloadDigest as string, releaseOpId: reference(entry.releaseOpId) }
+    payloadDigest: entry.payloadDigest as string, releaseOpId: request(entry.releaseOpId) }
 }
 /** A receiver's permanent key never changes with a policy, settlement height, revision or retry. */
 export function effectReleaseKey(owner: EffectOwner, effectId: string): string {

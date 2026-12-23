@@ -1,10 +1,11 @@
 import { settlementOf, type ResolvedSettlement } from './log-anchors.js'
 import { bytesToHex } from '@chronolog/canonical'
 import { epochKeyCommitment } from '@chronolog/crypto'
-import { GenesisError, type LogEntry } from '@chronolog/kernel'
+import { encodeEntry, GenesisError, type LogEntry } from '@chronolog/kernel'
 import { AUTHORITY_DOMAIN, AuthorityRegisters, domainFinalityAt, type AuthorityGenesis } from './datalog-authority.js'
 import { DEFAULT_DOMAIN_PRIVACY, domainLabel } from './domain-records.js'
-import { votedOn, votesRecord } from './entry-log.js'
+import { signerKeys, votedOn, votesRecord, type KeyOf } from './entry-log.js'
+import type { FamilyEntry } from './log-session-foreign.js'
 import { isGenesisOf } from './genesis-parts.js'
 import { STANDARD_USES } from './program-registry.js'
 import { pseudonymHash } from './log-session-identity.js'
@@ -20,6 +21,18 @@ export function familyRootOf(genesis: Pick<DomainLogGenesis, 'logId' | 'origin'>
 
 /** Why a log does not take an entry (`familyAdmission`). */
 export type FamilyRefusal = 'FAMILY_OTHER' | 'FAMILY_IMPORT_TARGET' | 'FAMILY_IMPORT_OWN' | 'BEFORE_GENESIS'
+
+/**
+ * How an entry of this log is offered to its family (`familyFacts`): one written here for the family, at
+ * its time; one taken over as the entry it carries, at the time of the taking over (its
+ * place here); anything else not at all.
+ */
+export function familyListing(entry: LogEntry, bytes: Uint8Array, keyOf: KeyOf): FamilyEntry | null {
+  const { takes } = entry, said = takes?.entry ?? (entry.family === null ? null : entry)
+  if (said === null) return null
+  const given = takes === null ? bytes : encodeEntry(takes.signed)
+  return { authorTimeMs: entry.head.at!, factId: said.id, said, entry: given, keys: signerKeys([given], keyOf) }
+}
 
 /**
  * Why this log does not take `entry`, which names this log (null: it does). It may offer itself to the log's own family

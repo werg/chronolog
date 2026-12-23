@@ -12,12 +12,6 @@ import {
   type ProllyMutation,
   type ProllyRangeOptions,
 } from '@chronolog/prolly'
-import {
-  proveProllyLookup,
-  verifyProllyProof,
-  type ProllyProof,
-  type VerifyProllyProofOptions,
-} from '@chronolog/prolly/proof'
 import type { CasPartition } from '@chronolog/records'
 import type { Atom, BodyLiteral, DatalogProgram, Expr, RuleStmt } from './parser.js'
 import { atomRelationKey, parseProgram } from './parser.js'
@@ -1500,22 +1494,6 @@ export class IncrementalDatalogViews {
     }
     if (this.#cas === null) throw new Error('DATALOG_CAS_REQUIRED')
     return rangeProllyEntries(this.#cas, view.root, rangeOpts)
-  }
-
-  /** Produce a pure-JS selective-disclosure inclusion or absence proof for `key` against this relation's Prolly root. */
-  async proveLookup(relation: string, key: string | Uint8Array): Promise<{ readonly root: string; readonly proof: ProllyProof }> {
-    await this.#ensureViewsInitialized()
-    const view = this.#views.get(relation)
-    if (view === undefined) throw new Error(`DATALOG_UNKNOWN_VIEW:${relation}`)
-    const keyBytes = typeof key === 'string' ? utf8(key) : key
-    if (this.#cas === null) throw new Error('DATALOG_CAS_REQUIRED')
-    const proof = await proveProllyLookup(this.#cas, view.root, keyBytes, { partition: this.#partition })
-    return { root: view.root, proof }
-  }
-
-  /** Verify a lookup proof produced by `proveLookup` without SQLite or any VM. */
-  verifyLookupProof(root: string, proof: ProllyProof, options?: VerifyProllyProofOptions): boolean {
-    return verifyProllyProof(root, proof, options).valid
   }
 
   /** Subscribe to exact incremental `(+added, -removed)` deltas for a tracked relation. */

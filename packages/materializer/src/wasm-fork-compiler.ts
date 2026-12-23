@@ -8,7 +8,7 @@
  */
 import { ADMITTED_WASM_FEATURES, WASI_EXT_IMPORT_MODULE } from './wasm-instrumentation.js'
 import { importsFork, isDynamicMain } from './wasm-dynamic-linking.js'
-import { lowerWasmExceptions } from './wasm-sandbox.js'
+import { lowerWasmExceptions } from './wasm-exception-lowering.js'
 
 /** Prefix of the exports the build adds for the program's mutable globals, which a fork copies. */
 export const WASM_FORK_GLOBAL_PREFIX = '__chronolog_fork_global_'

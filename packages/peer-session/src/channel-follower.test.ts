@@ -4,10 +4,8 @@ import { encodeProllyRangeProof } from '@chronolog/prolly'
 import { MemoryBytesStore } from '@chronolog/records'
 import { decodePeerFactMessage, encodePeerFactMessage } from './log-peer-facts.js'
 import {
-  assertValidChannelAncestry,
-  ChannelFollowerPool,
-  sealChannelPayload,
-  generateEpochKey, groupEpoch, readPrivateTrack,
+  generateEpochKey,
+  groupEpoch,
   createLog,
   createLogIdentity,
   defaultTrackRule,
@@ -19,6 +17,7 @@ import {
   signQuorumRotationCert,
   type ReleaseChannelEntry,
 } from './index.js'
+import { assertValidChannelAncestry, ChannelFollowerPool, sealChannelPayload, readPrivateTrack } from './proofs.js'
 
 const jsonBytes = (v: unknown) => utf8(JSON.stringify(v))
 

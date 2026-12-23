@@ -94,6 +94,14 @@ keys of its group has two copies, and each counts by itself. A blind signer, whi
 Two votes after the same one, or one dated no later than the one it follows, prove that the signer lied. Everybody
 keeps the two as evidence, and from the date of the earlier one on nothing it says counts.
 
+**A signer lists no entry whose declared content is missing**, a program that a `bind` names included. Where the policy
+allows for signers who lie (`equivocators`, a committee `bft-qc`), each signer must hold that content itself. Elsewhere it is
+enough that it lies in one of the log's places, and only where none of them can be asked the signer has to hold it. The log's
+service is one: it takes no entry whose content it lacks and keeps that content as long as an entry declares it. Content that no
+place has, since its author reaches none, is loaded by one signer after the other from whoever has it, a minute apart, until one of
+them has given it to a place. Such a vote says that a place has the content, not that the signer has a copy: whoever wants it safe
+whatever becomes of the service keeps one on a device of their own. No verifier and no proof reads in which place it lay.
+
 **A vote speaks of nothing dated later than itself.** So no vote dated up to a cut says anything about what comes after
 it, and whoever starts at the cut needs none of them for what they list.
 
@@ -730,7 +738,7 @@ Admission, roles, key epochs and bindings live in the authority domain. It has n
 | `factStatus`, `queryFinal` | Read at the final cut (`FinalCut.throughMs = F`) |
 | Checkpoints | `LogCheckpoint` at the final cut `F`, signed by an owner or admin device. Facts dated `<= F` can't appear later, so reinsertion can't happen |
 | Persistence | Facts, votes, service cursors and checkpoint bases |
-| Recovery (`restoreHost`) | An owner or admin pushes the facts and votes it holds to an empty service, each signer's latest vote with the end (`completeRestore`), so a service that votes in the log goes on after its own last one and never gives two after the same. A device that boots hands the service the votes it lacks, which a restored service also goes on from. A device with a service votes only once it has read the votes there (a boot or a pull), so the same key on an emptied store goes on with its chain too |
+| Recovery (`restoreHost`) | A device gives an empty service the facts and votes it holds, and others add what they have beyond that copy (docs/ARCHITECTURE.md, "A restored log says so and takes more"). The service signs nothing in that log with the key it had, since it can't know its last vote. A device with a service votes only once it has read the votes there (a boot or a pull), so its own key goes on with its chain on an emptied store |
 | Family imports (`importFamilyFacts`) | Carried by an import a copy device signs now and folded at the import's place, the command's author judged as writing there (a guest counted in the import's window). No closed window refuses it, so a write final on the parent is never lost to a copy. `admitAuthors: role` admits each author that does not write as a member, authored now, before its imports. A command folds once per log however many imports carry it (`DomainFoldState.imported`); the fold refuses an import of the log's own command and a family command outside its home |
 | Peer fact protocol | One set of facts per domain, items `(authorTime, id)`, and one of its votes |
 | Guest attestation clock | Author time in both. Expiry is bounded by the open window |

@@ -17,7 +17,7 @@ import type { AuthoredEntry } from './datalog-authority.js'
 import { domainLabel } from './domain-records.js'
 import { keysBeside, type KeyOf, wholeKeys, type WholeKey } from './log-keys.js'
 import type { ResultNode } from './log-result-nodes.js'
-import type { DomainRecord, GivenEntry, StoredLogEntry, SubmitEntryResult } from './log-session-types.js'
+import type { DomainRecord, GivenEntry, JointEntry, StoredLogEntry, SubmitEntryResult } from './log-session-types.js'
 
 const VOTES = 'votes/'
 /** The domain that holds the votes on `domain`. No domain of a genesis can have such a name. */
@@ -323,6 +323,12 @@ export const MAX_WAITING_ENTRIES = 4096
 
 interface Held { row: KeptEntry; entry: LogEntry | null }
 
+/** Where entries go: those of one domain, each with its answer; or those of several in one request, and false if one of them was refused, which leaves none there. */
+export interface EntryTaker {
+  one(domain: string, items: readonly GivenEntry[]): Promise<readonly SubmitEntryResult[]>
+  all(entries: readonly JointEntry[]): Promise<boolean>
+}
+
 /** The entries of a session, by domain. */
 export class EntryLogs {
   readonly #host: EntryLogHost
@@ -571,28 +577,38 @@ export class EntryLogs {
   }
 
   /** Gives the service what it has not got yet. What it refuses for now stays for the next time; what was sealed for an epoch that is over is sealed again. */
-  send(submit: (domain: string, items: readonly GivenEntry[]) => Promise<readonly SubmitEntryResult[]>): Promise<void> {
-    const run = this.#sending.then(() => this.#send(submit))
+  send(to: EntryTaker): Promise<void> {
+    const run = this.#sending.then(() => this.#send(to))
     this.#sending = run.catch(() => undefined)
     return run
   }
 
-  async #send(submit: (domain: string, items: readonly GivenEntry[]) => Promise<readonly SubmitEntryResult[]>): Promise<void> {
+  async #send(to: EntryTaker): Promise<void> {
     const byDomain = new Map<string, { row: KeptEntry; keys: readonly WholeKey[] }[]>()
     for (const row of this.#unsent.values()) {
       const key = this.#host.keyOf(decodeAnyEntry(row.entry!).head.by)
       if (key !== null) byDomain.set(row.domain, [...byDomain.get(row.domain) ?? [], { row, keys: [[KEY_SCHEME, key]] }])
     }
+    const all = [...byDomain].flatMap(([domain, items]) => items.map(({ row, keys }) => ({ row, given: { domain, entry: row.entry!, keys } })))
+    if (byDomain.size > 1 && all.length <= SENT_TOGETHER && await to.all(all.map(e => e.given))) {
+      for (const { row } of all) this.#sent(row)
+      return
+    }
     for (const [domain, items] of byDomain) {
       for (let from = 0; from < items.length; from += SENT_TOGETHER) {
-        const some = items.slice(from, from + SENT_TOGETHER), results = await submit(domain, some.map(({ row, keys }) => ({ entry: row.entry!, keys })))
+        const some = items.slice(from, from + SENT_TOGETHER), results = await to.one(domain, some.map(({ row, keys }) => ({ entry: row.entry!, keys })))
         for (const [i, { row }] of some.entries()) {
           const result = results[i]
-          if (result?.ok === true) { const { unsent: _, ...sent } = row; this.#unsent.delete(row.copy); this.#host.keep(sent, this.#held.get(domain)?.get(row.copy)?.entry ?? null) }
+          if (result?.ok === true) this.#sent(row)
           else if (result?.code === 'EPOCH_ROTATION_REQUIRED' || result?.code === 'EPOCH_EXPIRED') await this.#sealAgain(row)
         }
       }
     }
+  }
+
+  #sent({ unsent: _, ...row }: KeptEntry): void {
+    this.#unsent.delete(row.copy)
+    this.#host.keep(row, this.#held.get(row.domain)?.get(row.copy)?.entry ?? null)
   }
 
   /** The same entry for the readers of now: its id stays, its copy is another. */

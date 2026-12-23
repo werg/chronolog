@@ -114,13 +114,23 @@ function assertNames(parts: readonly EntryPart[]): void {
   }
 }
 
+function assertTree(seed: Uint8Array, parts: readonly EntryPart[]): void {
+  if (!isDigest(seed)) throw new EntryError('ENTRY_SEED', 'a seed has 32 bytes')
+  if (parts.length === 0 || parts.length > MAX_ENTRY_PARTS) throw new EntryError('ENTRY_PARTS', `there are 1 to ${MAX_ENTRY_PARTS} parts`)
+}
+
+/** What an entry's seed and parts have to be, without hashing any: whoever wants the root computes it once (`entryRoot`). */
+function assertOpen(seed: Uint8Array, parts: readonly EntryPart[]): void {
+  assertNames(parts)
+  assertTree(seed, parts)
+}
+
 /**
  * The parts' tree, level by level from the sorted leaves to the root, and each part's place among the
  * leaves. Whoever calls it checks the names: an entry and a genesis have different ones.
  */
 export function partsTree(seed: Uint8Array, parts: readonly EntryPart[]): { readonly levels: Uint8Array[][]; readonly places: number[] } {
-  if (!isDigest(seed)) throw new EntryError('ENTRY_SEED', 'a seed has 32 bytes')
-  if (parts.length === 0 || parts.length > MAX_ENTRY_PARTS) throw new EntryError('ENTRY_PARTS', `there are 1 to ${MAX_ENTRY_PARTS} parts`)
+  assertTree(seed, parts)
   let size = 4
   while (size < parts.length) size *= 2
   const leaves = Array.from({ length: size }, (_, index) => {
@@ -352,7 +362,7 @@ export interface Entry {
 }
 
 function entryValue(entry: Omit<Entry, 'seal'>, seal: EntrySeal | null): unknown[] {
-  entryRoot(entry.seed, entry.parts)
+  assertOpen(entry.seed, entry.parts)
   return [headValue(entry.head), entry.seed, entry.parts, seal === null ? null : sealValue(seal)]
 }
 
@@ -377,7 +387,7 @@ function entryOf(value: unknown): Omit<Entry, 'seal'> {
   if (value.length !== 4) throw bad('an entry has head, seed, parts and seal')
   const [, seed, parts] = value as unknown[]
   if (!Array.isArray(parts) || !parts.every(Array.isArray)) throw bad('parts are lists')
-  entryRoot(seed as Uint8Array, parts as unknown as EntryPart[])
+  assertOpen(seed as Uint8Array, parts as unknown as EntryPart[])
   return { head, seed: seed as Uint8Array, parts: parts as unknown as EntryPart[] }
 }
 

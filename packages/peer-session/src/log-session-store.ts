@@ -110,6 +110,11 @@ export type { LogCheckpointBase }
 export interface StoredCertificate { readonly certificate: SequenceCertificate; readonly digest: string; readonly by: readonly string[] }
 /** Where this device's pulls from the service got to in a domain (the service's own opaque cursors). */
 export interface ServiceCursor { readonly entries: string; readonly votes: string }
+/**
+ * How far this device's entries are in a log its service got back from another copy (`LogSession.addToRestored`): the
+ * service's store it compared them with ('' while it isn't through), and how many the service isn't known to have.
+ */
+export interface AddedToRestored { readonly store: string; readonly onlyHere: number }
 /** What the store holds of a domain's log, or of what follows the state a device starts from. */
 export interface LoadedDomain {
   readonly entries: readonly KeptEntry[]
@@ -149,6 +154,7 @@ export interface LoadedSessionState {
   /** This device's own folds, by domain (`log-session-fold-snapshot.ts`). */
   readonly foldSnapshots: ReadonlyMap<string, LogFoldSnapshot>
   readonly serviceCursors: ReadonlyMap<string, ServiceCursor>
+  readonly addedToRestored: AddedToRestored | null
   readonly genesis: DomainLogGenesis
   /** `putWaiting`. */
   readonly waiting: readonly KeptEntry[]
@@ -339,6 +345,8 @@ export class LogSessionStore {
   putVoidEntry(domain: string, entryId: string): void {
     this.#put(`ve/${seg(domain)}/${entryId}`, true)
   }
+
+  putAddedToRestored(added: AddedToRestored): void { this.#put('ar', added) }
 
   putServiceCursor(domain: string, cursor: ServiceCursor): void {
     this.#put(`sc/${seg(domain)}`, cursor)
@@ -621,6 +629,7 @@ export class LogSessionStore {
     const foldSnapshots = new Map<string, LogFoldSnapshot>()
     const peerCheckpoints = new Map<string, LogCheckpoint>()
     const serviceCursors = new Map<string, ServiceCursor>()
+    let addedToRestored: AddedToRestored | null = null
     const outbox: StoredOutboxItem[] = []
     const waiting: KeptEntry[] = []
     const quotaRefusals: StoredQuotaRefusal[] = []
@@ -649,6 +658,7 @@ export class LogSessionStore {
         case 'po': peerCheckpoints.set(decodeURIComponent(parts[1]!), value as LogCheckpoint); break
         case 'pc': pastCheckpoints.push({ domain: decodeURIComponent(parts[1]!), throughMs: Number(parts[2]), base: readCheckpointBaseRecord(value) }); break
         case 'fs': foldSnapshots.set(decodeURIComponent(parts[1]!), value as LogFoldSnapshot); break
+        case 'ar': addedToRestored = value as AddedToRestored; break
         case 'sc': serviceCursors.set(decodeURIComponent(parts[1]!), value as ServiceCursor); break
         case 'w': waiting.push(value as KeptEntry); break
         case 'o': outbox.push(value as StoredOutboxItem); break
@@ -684,7 +694,7 @@ export class LogSessionStore {
       return base == null ? undefined : loadAfter(base)
     })
     const domains = new Map(await Promise.all(names.map(async domain => [domain, await this.domainRows(domain, from(domain))] as const)))
-    return { domains, keys, voidEntries, givenUp, contactTime, checkpointBases, ownBases, pastCheckpoints, peerCheckpoints, foldSnapshots, serviceCursors, genesis, waiting, outbox, quotaRefusals, disproofs, groupKeys, seatSecrets, builds }
+    return { domains, keys, voidEntries, givenUp, contactTime, checkpointBases, ownBases, pastCheckpoints, peerCheckpoints, foldSnapshots, serviceCursors, addedToRestored, genesis, waiting, outbox, quotaRefusals, disproofs, groupKeys, seatSecrets, builds }
   }
 }
 

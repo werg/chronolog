@@ -1,3 +1,5 @@
+import { bytesToHex, sha256Sync, utf8 } from '@chronolog/canonical'
+import { encodeKernelCbor } from '@chronolog/kernel'
 import type { CommandOutcomeRecord, DomainFoldState, EntryExpectation } from '@chronolog/kernel'
 import type { DomainLogGenesis } from './log-session.js'
 import type { LogOperation, LogSimulation, LogSubmission } from './log-application.js'
@@ -218,4 +220,14 @@ export function mapBranchOutcomes(
 export function commandOfUpdate(u: LogBranchUpdate): string {
   const named = (u.input as { command?: unknown } | null)?.command
   return u.command ?? (typeof named === 'string' && named.length > 0 ? named : 'update')
+}
+
+/** sha256 over a fork base's tail fact ids, in authored order (`ForkBase.tailDigest`). */
+export function forkBaseTailDigest(factIds: readonly string[]): string {
+  return bytesToHex(sha256Sync(utf8(`chronolog/fork-base-tail/v1\n${factIds.join('\n')}`)))
+}
+
+/** A topic state's digest, as fork participants compare the base they replayed with the child's bindings. */
+export function forkStateDigest(state: unknown): string {
+  return bytesToHex(sha256Sync(encodeKernelCbor(state ?? null)))
 }

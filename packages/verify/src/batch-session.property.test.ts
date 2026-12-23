@@ -8,18 +8,18 @@ import { QuickJsSandbox } from '@chronolog/materializer'
 import {
   admitAs, batchConfig, buildLogGenesis, createAuthorityEntry, createLog, createLogIdentity, generateEpochKey, groupEpoch, LogApplicationSession, LogService, LogSession, notaryPolicy, putGenesis, reconcilePeerSessions, stateRootOf, type BatchChanges, type DomainLogGenesis, type LogPrincipalIdentity, type LogSessionSnapshot, type StateRef,
 } from '@chronolog/peer-session'
+import { decodeAnyEntry } from '@chronolog/kernel'
 import { ContentAddressedStore, MemoryBytesStore, putBlobDag, readBlobDag } from '@chronolog/records'
 import { check } from '../../state-tree/src/index.js'
 import { afterAll, describe, expect, it } from 'vitest'
 import { give as giveTo, held, sealed as sealedBy } from '../../peer-session/src/entries.fixture.js'
 import type { AuthoredEntry } from '../../peer-session/src/datalog-authority.js'
-import { giveVotes } from '../../peer-session/src/votes.fixture.js'
 
 const DOMAIN = 'bank', AUTHORITY = 'authority', SLACK = 200, TOPICS = ['t0', 't1', 't2'], READ = 'fixture/read/1'
 const WASM = new Uint8Array(readFileSync(new URL('../../materializer/src/fixtures/batch-program/program.wasm', import.meta.url)))
 const cas = new ContentAddressedStore({ store: new MemoryBytesStore() }), sandbox = new QuickJsSandbox()
 afterAll(() => { sandbox.dispose() })
-const owner = createLogIdentity(), writer = createLogIdentity()
+const owner = createLogIdentity(), writer = createLogIdentity(), reader = createLogIdentity(), other = createLogIdentity()
 
 const amountOf = (bytes: Uint8Array): number => bytes.length === 0 ? 0 : Number(new DataView(bytes.buffer, bytes.byteOffset, 8).getBigUint64(0, true))
 const amount = (n: number): Uint8Array => { const out = new Uint8Array(8); new DataView(out.buffer).setBigUint64(0, BigInt(n), true); return out }
@@ -59,7 +59,7 @@ async function setUp(sealed: boolean, people: readonly string[] = PEOPLE, store?
   const { genesis, entries: facts } = buildLogGenesis({
     creator: owner, creatorAccountId: 'owner', createdAtMs: clock.t, finality: { signers: { roles: ['owner'] }, slackMs: SLACK, intervalMs: 0 },
     domains: [domainOf(sealed)], ...groupsOf(sealed),
-    initialAuthority: [...admitAs(writer.publicKeyHex, 'writer')],
+    initialAuthority: [...admitAs(writer.publicKeyHex, 'writer'), ...[reader, other].flatMap(r => admitAs(r.publicKeyHex, 'reader'))],
   })
   const module = `cas:sha256-${await cas.put(WASM, [], 'public')}`
   const open = (identity: LogPrincipalIdentity, store?: MemoryBytesStore, log: DomainLogGenesis = genesis) =>
@@ -102,14 +102,14 @@ async function bindAnyway(s: LogSession, nowMs: number, { topic: topics, ...rest
 /** Gives these facts to `to` as its peers do: in a private domain sealed, by their writers and under the last key. */
 async function hand(entries: readonly AuthoredEntry[], to: LogSession, epoch = 1): Promise<void> {
   if (to.peerDomain(DOMAIN)!.privacy.content === 'public') { await giveTo(to, DOMAIN, entries); return }
-  await giveTo(to, DOMAIN, await Promise.all(entries.map(e => sealedBy(e, [owner, writer].find(w => w.id === e.said.by)!, { group: GROUP, epoch, key: KEYS[epoch - 1]! }))))
+  await giveTo(to, DOMAIN, await Promise.all(entries.map(e => 'sealing' in decodeAnyEntry(e.entry) ? e : sealedBy(e, [owner, writer].find(w => w.id === e.said.by)!, { group: GROUP, epoch, key: KEYS[epoch - 1]! }))))
 }
 /** A device that has just heard of all that `s` holds. */
 async function coldCopy(s: LogSession, open: (identity: LogPrincipalIdentity) => LogSession, epochs = 1): Promise<LogSession> {
-  const cold = giveKeys(open(createLogIdentity()), epochs)
-  await giveTo(cold, AUTHORITY, s.heldEntries(AUTHORITY)!)
-  await giveVotes(s, cold, [AUTHORITY, DOMAIN])
-  await hand(s.heldEntries(DOMAIN)!, cold, epochs)
+  const cold = giveKeys(open(other), epochs)
+  // The same copies, since votes are on those
+  await reconcilePeerSessions(s, cold)
+  await cold.foldsHeld()
   return cold
 }
 
@@ -398,7 +398,7 @@ describe.each([['public', false], ['private', true]])('a session with a batch pr
     const clock = { t: 1_000_000 }, crowd = Array.from({ length: 200 }, (_, i) => `p${i}`), own = config({ split: 2n ** 63n + 60n })
     const { genesis, entries: facts } = buildLogGenesis({
       creator: owner, creatorAccountId: 'owner', createdAtMs: clock.t, finality: { signers: { roles: ['owner'] }, slackMs: SLACK, intervalMs: 0 },
-      domains: [{ ...domainOf(sealed), topics: ['row/*'] }], ...groupsOf(sealed), initialAuthority: admitAs(writer.publicKeyHex, 'writer'),
+      domains: [{ ...domainOf(sealed), topics: ['row/*'] }], ...groupsOf(sealed), initialAuthority: [...admitAs(writer.publicKeyHex, 'writer'), ...admitAs(other.publicKeyHex, 'reader')],
     })
     const open = (identity: LogPrincipalIdentity) => giveKeys(new LogSession({ logId: genesis.logId, genesis, identity, domains: genesis.domains, modules: { cas, sandbox }, now: () => clock.t }))
     const a = open(owner), module = `cas:sha256-${await cas.put(WASM, [], 'public')}`, bound = (next: string) => ({ ...program(next, own), topic: 'row/*' })
@@ -535,7 +535,7 @@ describe.each([['public', false], ['private', true]])('a session with a batch pr
     const did = { rotated: 0, late: 0, refused: 0, final: 0, changed: 0, checkpoints: 0, rebound: 0, left: 0 }
     for (let seed = 1; seed <= 6; seed++) {
       const random = generator(seed), pick = <T>(of: readonly T[]): T => of[random(of.length)]!
-      const { a, clock, open, module } = await setUp(sealed), versions = [module], w = open(writer), r = open(createLogIdentity()), all = [a, w, r]
+      const { a, clock, open, module } = await setUp(sealed), versions = [module], w = open(writer), r = open(reader), all = [a, w, r]
       let epoch = 1
       const gossip = async (...sessions: LogSession[]) => {
         for (let i = 0; i < sessions.length; i++) for (let j = i + 1; j < sessions.length; j++) await reconcilePeerSessions(sessions[i]!, sessions[j]!)
@@ -599,6 +599,8 @@ const generator = (seed: number) => (below: number): number => {
 }
 const sorted = (rows: ReadonlyMap<string, string>) => [...rows].sort(([a], [b]) => a < b ? -1 : 1)
 async function follow(s: LogSession, kept: { readonly rows: Map<string, string>; at: LogSessionSnapshot | null }): Promise<void> {
+  // A key that came just before still folds
+  await s.foldsHeld()
   const to = s.captureSnapshot()
   const take = (topic: string, part: BatchChanges): void => {
     for (const table of part.emptied) for (const name of [...kept.rows.keys()]) if (name.startsWith(`${topic} ${table} `)) kept.rows.delete(name)

@@ -218,8 +218,11 @@ describe('circles in the log', () => {
     expect(p.try(cem, circle({ members: ids(admin) }))).toMatch(/only a keeper/)
     p.act(cem, circle({ gone: ids(cem) }))
     expect(p.regs.circles.size).toBe(0)
-    // Its name is used up: whoever started it does not come back to its key
-    expect(p.try(ben, circle({ keepers: ids(ben) }), epoch(1))).toMatch(/epoch/)
+    // Its name is used up: whoever started it does not come back to its keys, under whatever epoch or none
+    const again = circle({ keepers: ids(ben) })
+    for (const n of [1, 2, 3, 4]) expect(p.try(ben, again, epoch(n))).toMatch(/ended/)
+    for (const acts of [[again], [epoch(4), again]]) expect(p.try(ben, ...acts)).not.toBe('ok')
+    expect(p.regs.circles.size).toBe(0)
   })
 
   it('no quorum changes one, and no proposal names one', () => {
