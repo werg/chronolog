@@ -1253,11 +1253,11 @@ export class QuickJsSandbox {
             if (input.derive.answer(err.request, deriveView(input)) === undefined) throw new Error(`DERIVATION_UNRESOLVED:${err.request.fn}`, { cause: err })
             continue
           }
-          if (err instanceof HostReadPendingError) {
-            // A read its host answers asynchronously (a reducer worker asking the session): fetch it
-            // and run again, as for a pending derivation
+          if (err instanceof HostReadPendingError || err instanceof TopicPageMiss) {
+            // A read its host answers asynchronously (a reducer worker asking the session, a topic
+            // still in storage): fetch it and run again, as for a pending derivation
             if (++hostReads > MAX_HOST_READS_PER_INVOCATION) throw new Error('HOST_READ_LIMIT', { cause: err })
-            await err.load()
+            await (err instanceof TopicPageMiss ? err.page.hydrate() : err.load())
             continue
           }
           throw err
@@ -1895,7 +1895,7 @@ export class QuickJsSandbox {
           if (timedOut) throw new OperationalTimeoutError()
           if (memoryExceeded) return { ok: false, code: 'vm:limit', detail: 'out of memory' }
           if (fuel.exhausted) return { ok: false, code: 'vm:fuel_exhausted' }
-          return { ok: false, code: 'vm:prelude_failed' }
+          throw new HostFaultError('vm: the prelude did not start')
         }
 
         // Builtin host bridges: registered lazily per builtin (only for builtins installed by this
