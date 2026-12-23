@@ -57,6 +57,7 @@ import {
   residentDataView,
   runContinuationParts,
   MAX_LINK_BYTES,
+  maxFrameBytes,
   WASM_CONTINUATION_CHECKPOINT,
   WASM_CONTINUATION_RESIDENT_TRANSFORM,
   WasmContinuationExitSignal,
@@ -85,7 +86,7 @@ import {
  *
  * - Stores linear memory in a 4 KiB `MerklePageFile` (`memoryRoot`), writing only dirty 4 KiB
  *   pages per quantum so O(1) CoW forks share unchanged memory pages with zero copying.
- * - Stores the Asyncify unwind stack in a separate CAS blob (`stackRoot`).
+ * - Stores the frames of its calls (`ContinuationFrames`) in a blob of their own (`stackRoot`).
  * - Supports BOTH pure numeric Wasm continuations AND full `wasi_snapshot_preview1` +
  *   `chronolog_proc` continuations (preserving stdout/stderr, stdin stream, `/mnt` VFS overlay,
  *   deterministic inbox events/signals, and cooperative `await_input` suspension across facts!).
@@ -100,7 +101,7 @@ export const WASM_CONTINUATION_CAS_FORMAT = 'chronolog-wasm-continuation-program
 const CONTINUATION_ENTRIES_LIMITS = { maxBytes: 16 * 1024 * 1024, maxNodes: 2_097_152, maxDepth: 4 } as const
 export const MAX_CONTINUATION_ENTRIES = 262_144
 const CONTINUATION_NUMERIC_TYPES: ReadonlySet<unknown> = new Set(['i32', 'i64', 'f32', 'f64'])
-export const WASM_MERKLE_CHECKPOINT_FORMAT = 'chronolog-wasm-merkle-checkpoint/v3' as const
+export const WASM_MERKLE_CHECKPOINT_FORMAT = 'chronolog-wasm-merkle-checkpoint/v4' as const
 const CHECKPOINT_PAGE_SIZE = 4096 as const
 const CAS_REF_RE = /^cas:sha256-[0-9a-f]{64}$/u
 /** The most of one step's output to a stream that the step holds: of more, the last part. */
@@ -3857,8 +3858,15 @@ async function runQuantum(
       prevCheckpointMemory = image
     }
     const stackHash = parseCasRef(ckpt.stackRoot)
-    const stackNode = await cas.get(stackHash, readPart)
-    if (stackNode === null) throw new MissingDependencyError(stackHash, 'cas')
+    let frames: Uint8Array | null
+    try {
+      frames = await readBlobDag(cas, stackHash, readPart, { canonical: true, maxBytes: maxFrameBytes(program) })
+    } catch (error) {
+      if (error instanceof CasMissingNodeError) return missingInTree(stackHash)(error.hash)
+      if (error instanceof Error && /^CAS_BLOB_(CANONICAL_INVALID|READ_LIMIT_EXCEEDED)$/u.test(error.message)) return { output: { rejected: 'wasi:invalid_checkpoint' }, reads }
+      throw error
+    }
+    if (frames === null) return missingInTree(stackHash)(stackHash)
     prevStepIndex = Number(BigInt(ckpt.index ?? '0'))
     if (typeof ckpt.cumulativeFuelUsed !== 'string' || !/^[0-9]{1,20}$/u.test(ckpt.cumulativeFuelUsed)) {
       return { output: { rejected: 'wasi:invalid_checkpoint' }, reads }
@@ -3929,7 +3937,7 @@ async function runQuantum(
       BigInt(ckpt.cumulativeFuelUsed),
       // A lazy resume fills memory from `lazyMemory` instead
       prevCheckpointMemory ?? new Uint8Array(0),
-      stackNode.bytes,
+      frames,
       base64ToBytes(ckpt.globalsBase64!),
       ...(link !== undefined ? [link] : []),
     ]
@@ -4168,10 +4176,10 @@ async function runQuantum(
     pipes.push({ id: p.id, dataRef: p.data.byteLength > 0 ? casRef(await cas.put(p.data, [], partition)) : null, bytes: p.data.byteLength, read: p.read, write: p.write })
   }
   if (res.status === 'suspended') {
-    const maxBytes = program.maxMemoryBytes + program.stackMemoryBytes + 65_536 + (1 << 22)
+    const maxBytes = program.maxMemoryBytes + maxFrameBytes(program) + 65_536 + (1 << 22)
     const decoded = res.row
     canonicalInvariant(canonicalCborSize(decoded) <= maxBytes, 'CBOR_LIMIT_EXCEEDED', 'CBOR input exceeds byte limit')
-    const stackHash = await cas.put(decoded[10] as Uint8Array, [], partition)
+    const { hash: stackHash } = await putBlobDag(cas, decoded[10] as Uint8Array, partition)
     // The loaded set and the side module programs it runs, which the checkpoint links.
     let linkHash: string | undefined
     if (decoded[12] instanceof Uint8Array) {

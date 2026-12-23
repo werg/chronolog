@@ -8,6 +8,8 @@ upgrading **On-Log** pinned standard modules / deterministic-core versions.
 
 ### Outer shell
 
+- **Programs that can be stopped nest their calls deeply too.** Breaking: programs built with `compileWasmContinuation` have to be built again, and earlier checkpoints are refused. Python's prompt, notebooks and jobs ended at a few hundred nested calls. Past what the engine's stack holds, the frames now go to memory and from there into the checkpoint, at the same call on every device and wherever a quantum ends. `stackMemoryBytes` is now the most memory for such frames (16 MiB unless given); leave it out unless a program should have less. A program that fills it ends as `wasi:wasm_continuation_depth_exhausted`. A checkpoint holds only the frames in use, where it held the whole stack memory, 256 KiB or more, each time. See `docs/WASM_CONTINUATIONS.md`.
+
 ### On-log modules
 
 ## [0.3.9] - 2026-12-23

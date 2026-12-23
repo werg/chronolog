@@ -559,7 +559,7 @@ export interface DynamicLinkHost {
   /** The runnable form of a loaded module, by content hash, when a process resumes. */
   readonly compiled: (hash: string) => WebAssembly.Module
   /** Imports the host adds to every side module (a resident process's poll). */
-  readonly extraImports?: WebAssembly.Imports
+  readonly extraImports?: (side: number) => WebAssembly.Imports
   /** Run guest code from inside a host call: allocation, relocations, constructors. */
   readonly callGuest: <T>(call: () => T) => T
   /**
@@ -897,7 +897,7 @@ export class DynamicLinker {
         ;(imp.module === 'GOT.mem' ? gotMem : gotFunc)[imp.name] = g
       }
     }
-    const imports: WebAssembly.Imports = { ...(this.#host.extraImports ?? {}), env: env as WebAssembly.ModuleImports }
+    const imports: WebAssembly.Imports = { ...this.#host.extraImports?.(this.#instances.length), env: env as WebAssembly.ModuleImports }
     if (Object.keys(gotMem).length > 0) imports['GOT.mem'] = gotMem
     if (Object.keys(gotFunc).length > 0) imports['GOT.func'] = gotFunc
     // Asked of the module, never of the engine: what traps below is this device's

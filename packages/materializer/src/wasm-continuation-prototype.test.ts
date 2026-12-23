@@ -81,7 +81,7 @@ describe('isolated Wasm continuation compiler and codec', () => {
     }
   })
 
-  it('treats a full private control-stack memory as an atomic hard failure', async () => {
+  it('ends a program whose calls need more memory for frames than it may have, leaving its checkpoint as it was', async () => {
     const locals = Array.from({ length: 128 }, (_, i) => `(local $v${i} i64)`).join(' ')
     const initialize = Array.from({ length: 128 }, (_, i) =>
       `(local.set $v${i} (i64.add (i64.extend_i32_u (local.get $n)) (i64.const ${i})))`).join('\n')
@@ -108,7 +108,7 @@ describe('isolated Wasm continuation compiler and codec', () => {
         checkpoint = outcome.checkpoint
       } catch (error) {
         expect(error).toBeInstanceOf(Error)
-        expect((error as Error).message).toBe('WASM_CONTINUATION_STACK_EXHAUSTED')
+        expect((error as Error).message).toBe('WASM_CONTINUATION_DEPTH_EXHAUSTED')
         if (before !== undefined) expect(checkpoint).toEqual(before)
         failed = true
         break
