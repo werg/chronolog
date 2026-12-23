@@ -77,6 +77,8 @@ export interface OwnBase extends CheckpointBaseRecord {
   readonly last: string
   /** The last of the parts that say what became of them (`EarlierFacts`); each links to the one before. */
   readonly earlier: string
+  /** The dates and copies of the votes from before it that the later ones go on from (`VoteBook.startAt`). */
+  readonly votes: readonly (readonly [atMs: number, copy: string])[]
 }
 
 /** What became of up to `OUTCOMES_KEPT_TOGETHER` facts in the order they were folded. */

@@ -2,7 +2,6 @@ import { LOG_CHECKPOINT_FORMAT, type LogCheckpointBase, sameCheckpointBase } fro
 import type { KeptEntry } from './entry-log.js'
 import type { StoredLogEntry } from './log-session-types.js'
 import type { SeatSecrets } from './seat-secrets.js'
-import type { VoteStart } from './vote-book.js'
 import { computeFactId, type SignedFact } from '@chronolog/kernel'
 import { AUTHORITY_DOMAIN, AuthorityRegisters } from './datalog-authority.js'
 import type { LogAuthorityView } from './log-authority-view.js'
@@ -39,8 +38,8 @@ export interface LogSessionPersistenceAccess {
   holdEarlier(domain: string): Promise<void>
   /** The domains whose votes may decide something else since they were last asked for. */
   takeVotesMoved(): readonly string[]
-  /** Start a domain's chains of votes where its checkpoint has them begin, before its votes are read. */
-  startVotes(domain: string, start: VoteStart): void
+  /** Count of the votes on `domain` only those dated after the state it starts from. */
+  startVotes(domain: string, throughMs: number): void
   /** Start a `settled-sequence` domain's heights at its checkpoint's position, before its certificates are read. */
   startLane(domain: string, sequence: CheckpointSequence | undefined): void
   /** Take certificates, settled batches and void entries this device's store kept, judged before they were written; returns the domains that took any. */
@@ -128,13 +127,13 @@ export async function restore(session: LogSessionPersistenceAccess): Promise<voi
           }
         }
         session.checkpointBases.set(d, b)
-        if (!loaded.ownBases.has(d)) { session.startVotes(d, b); session.startLane(d, b.sequence) }
+        if (!loaded.ownBases.has(d)) { session.startVotes(d, b.throughMs); session.startLane(d, b.sequence) }
       }
       else { session.serviceCursors.delete(d); session.voteCursors.delete(d); session.store?.dropCheckpointBase(d) }
     }
     for (const [d, own] of loaded.ownBases) {
       session.startFromOwn(d, own, loaded.foldSnapshots.get(d)!.own!, session.checkpointBases.get(d))
-      session.startVotes(d, own)
+      session.startVotes(d, own.throughMs)
       session.startLane(d, own.sequence)
     }
     // Offered to peers as stored: a peer checks the claim and the bundle itself

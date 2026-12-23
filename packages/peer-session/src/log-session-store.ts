@@ -1,6 +1,6 @@
 import { type CheckpointBaseRecord, type LogCheckpointBase, readCheckpointBaseRecord } from './log-session-checkpoint-format.js'
 import { KeptParts } from './kept-parts.js'
-import { ownBaseOn, partsNamed, type LogFoldSnapshot } from './log-session-fold-snapshot.js'
+import { ownBaseOn, partsNamed, type LogFoldSnapshot, type OwnBase } from './log-session-fold-snapshot.js'
 import type { KeptEntry } from './entry-log.js'
 import { ofThisBuild, type StoredGenesis } from './log-session-storage.js'
 import type { DomainLogGenesis, LogCheckpoint, StoredLogEntry } from './log-session-types.js'
@@ -133,8 +133,8 @@ export interface EarlierRows {
   readonly entries: readonly { readonly id: string; readonly t: number; readonly entry: StoredLogEntry }[]
   readonly votes: readonly StoredLogEntry[]
 }
-/** A time and a height a domain is read after. */
-export interface LoadAfter { readonly throughMs: number; readonly height?: number }
+/** A time and a height a domain is read after, and the votes from before that are read along. */
+export interface LoadAfter { readonly throughMs: number; readonly height?: number; readonly votes?: OwnBase['votes'] }
 export interface LoadedSessionState {
   readonly domains: ReadonlyMap<string, LoadedDomain>
   /** Per `settled-sequence` domain, the entries no replica can read as a fact. */
@@ -574,7 +574,8 @@ export class LogSessionStore {
         else if (of === 'sb') batches.push(value as SettledBatch)
       }
     }
-    await Promise.all([read('t', after?.throughMs), read('h', after?.height)])
+    const earlier = async () => { for (const vote of await readBytesMany(this.#store, (after?.votes ?? []).map(([t, copy]) => this.#at(domain, t, `v/${copy}`)))) if (vote != null) votes.push(decodeKernelCbor(vote) as KeptEntry) }
+    await Promise.all([read('t', after?.throughMs), read('h', after?.height), earlier()])
     return { facts, received, votes, origins, certificates, batches }
   }
 
@@ -673,8 +674,9 @@ export class LogSessionStore {
     const ownBases = new Map(names.flatMap(domain => { const own = ownBaseOn(foldSnapshots.get(domain), this.#logId, domain, checkpointBases.get(domain)); return own === null ? [] : [[domain, own] as const] }))
     const from = after ?? ((domain: string) => {
       // The authority's history before its base is read along: it answers for the past
-      const base = domain === AUTHORITY_DOMAIN ? undefined : ownBases.get(domain) ?? checkpointBases.get(domain)
-      return base == null ? undefined : loadAfter(base)
+      if (domain === AUTHORITY_DOMAIN) return undefined
+      const own = ownBases.get(domain), base = own ?? checkpointBases.get(domain)
+      return base == null ? undefined : { ...loadAfter(base), ...(own !== undefined ? { votes: foldSnapshots.get(domain)!.own!.votes } : {}) }
     })
     const domains = new Map(await Promise.all(names.map(async domain => [domain, await this.domainRows(domain, from(domain))] as const)))
     return { domains, voidEntries, checkpointBases, ownBases, pastCheckpoints, peerCheckpoints, foldSnapshots, serviceCursors, genesis, outbox, quotaRefusals, disproofs, groupKeys, seatSecrets, builds }

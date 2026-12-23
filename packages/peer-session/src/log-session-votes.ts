@@ -2,15 +2,15 @@
  * The votes of a session (docs/FINALITY.md): the books that count them, one for each domain, and this
  * device's own chain where it is a voter. What to say is the session's business (`LogSession.publishVotes`).
  */
-import { bytesToHex, type StepName } from '@chronolog/canonical'
+import { bytesToHex, hexToBytes, type StepName } from '@chronolog/canonical'
 import { entryId, type EntrySealing } from '@chronolog/kernel'
 import { ProtocolStepJournal } from '@chronolog/materializer/protocol-step-journal'
 import { MemoryBytesStore, type BytesStore } from '@chronolog/records'
 import type { CommitteeClock } from './agreement.js'
 import type { LogEntry } from './entry-log.js'
-import type { LogSessionIdentity } from './log-session-identity.js'
+import type { LogPrincipalIdentity } from './log-session-identity.js'
 import { OwnVotes, type OwnVote, type OwnVotesHost, type SayVote } from './own-votes.js'
-import { VoteBook, voteOf, type VoteStart } from './vote-book.js'
+import { VoteBook, voteOf } from './vote-book.js'
 import type { VoteEvidence } from './vote-decision.js'
 
 /** So long a session leaves the voting to another one that took the journal over (another tab), before it looks whether anything it owes is still undone. */
@@ -18,7 +18,7 @@ export const VOTES_LEFT_MS = 30_000
 
 export interface SessionVotesHost {
   readonly logId: string
-  readonly identity: LogSessionIdentity
+  readonly identity: LogPrincipalIdentity
   /** Where the journal of what `identity` signed lies. Without one it lasts as long as the session. */
   readonly store: BytesStore | null
   readonly clock: CommitteeClock
@@ -51,20 +51,16 @@ export class SessionVotes {
     this.self = self
   }
 
-  book(domain: string): VoteBook {
-    let book = this.#books.get(domain)
-    if (book === undefined) this.#books.set(domain, book = new VoteBook(e => { this.#host.evidence(domain, e) }))
-    return book
-  }
+  book(domain: string): VoteBook { return this.#books.get(domain) ?? this.startAt(domain) }
   /** The book of `domain`, if anybody has voted there. */
   held(domain: string): VoteBook | undefined { return this.#books.get(domain) }
   forget(domain: string): void { this.#books.delete(domain) }
 
   /** Count these, whose signatures were right. Whether any decision could change. */
-  take(domain: string, entries: readonly Pick<LogEntry, 'id' | 'head' | 'parts'>[]): boolean {
+  take(domain: string, entries: readonly LogEntry[]): boolean {
     const book = this.book(domain), before = book.version
     for (const entry of entries) {
-      const vote = voteOf(entry)
+      const vote = voteOf({ ...entry, id: hexToBytes(entry.id) })
       if (vote !== null) book.add(vote)
     }
     if (book.version === before) return false
@@ -72,10 +68,11 @@ export class SessionVotes {
     return true
   }
 
-  /** The domain starts at a checkpoint: each voter's chain begins at the vote it names. */
-  startAt(domain: string, { voteHeads = [], voteForks = [] }: VoteStart = {}): void {
-    for (const head of voteHeads) this.book(domain).startAt(head)
-    for (const fork of voteForks) this.book(domain).addFork(fork)
+  /** Count anew: only votes dated after `throughMs`, the date of the state the domain starts from. Those before it still say how each voter's chain goes on. */
+  startAt(domain: string, throughMs?: number): VoteBook {
+    const book = new VoteBook({ onEvidence: e => { this.#host.evidence(domain, e) }, ...(throughMs !== undefined ? { from: throughMs } : {}) })
+    this.#books.set(domain, book)
+    return book
   }
 
   /** Why this device votes no more, for good: its key is in use elsewhere, or its journal is an old copy or can't be used. */

@@ -2,7 +2,6 @@ import { bytesToHex, sha256Sync, utf8 } from '@chronolog/canonical'
 import { decodeKernelCbor, encodeKernelCbor } from '@chronolog/kernel'
 import type { StateRef } from './domain-tree.js'
 import { decodeLogWire, encodeLogWire } from './log-wire.js'
-import type { VoteFork, VoteHead } from './vote-book.js'
 import type { AuthorityRegistersRecord, BindRegister, GuestLimits } from './datalog-authority.js'
 import type { CheckpointSequence } from './log-session-lane.js'
 
@@ -31,22 +30,6 @@ export interface LogCheckpointHeader {
    * after the cut.
    */
   readonly guestQuota?: readonly GuestQuotaCarried[]
-  /**
-   * Per voter, where a device starting from this checkpoint starts its chain (`VoteHead`: its last
-   * vote that closes nothing past `throughMs`, and what it had listed by then that the checkpoint
-   * does not settle). It reads no vote before them (docs/FINALITY.md); a voter not named is read
-   * from its first vote.
-   */
-  readonly voteHeads?: readonly VoteHead[]
-  /** Per voter known to have lied, the proof (`VoteFork`): nothing it said from there on counts. */
-  readonly voteForks?: readonly VoteFork[]
-  /**
-   * In a domain whose listings hide author times: the ids of facts at or before `throughMs` a signer
-   * may still list after its head (`settledTailAt`), every alias, sorted. A device starting from
-   * this checkpoint takes them as decided, as a replica holding them does, so such a listing holds
-   * nothing. Present exactly in such a domain.
-   */
-  readonly settled?: readonly string[]
   /**
    * In a domain that has been on the `settled-sequence` lane: the chain position the fold stands at.
    * `throughMs` is then the author time every fact is decided through, and the facts settled past it
