@@ -221,7 +221,7 @@ const treeAt = (cut: DomainRows, topic: string): TopicTree => { const state = cu
 function setTree(cut: DomainRows, topic: string, tree: TopicTree): void {
   if (tree.merged) cut.unmerged.delete(topic)
   else cut.unmerged.add(topic)
-  if (tree.merged && tree.state === null) cut.states.delete(topic)
+  if (tree.merged && tree.empty) cut.states.delete(topic)
   else cut.states.set(topic, tree)
 }
 /** Put `change` into `cut`. */
@@ -809,8 +809,8 @@ export interface DomainFoldState {
   readonly imported?: readonly string[]
   /** `[topic, results]`: the results each topic keeps, oldest first, by topic (absent when none does). */
   readonly results?: readonly (readonly [string, TopicResults])[]
-  /** `[topic, state]` of batch programs' topics, by topic (absent when none has one). */
-  readonly trees?: readonly (readonly [string, TreeState])[]
+  /** `[topic, state, what waits]` of batch programs' topics, by topic (absent when none has one). */
+  readonly trees?: readonly (readonly [string, TreeState | null, readonly Uint8Array[]])[]
 }
 
 /** The results a topic keeps, oldest first, and which number the first has among all it ever had. */
@@ -874,20 +874,20 @@ export class DomainFoldEngine {
    * Bind `names` (topics, or templates) to a batch program, all at once. `states`: those that are another
    * one from now on, the first ones or converted ones. The others stay as they are.
    */
-  bindBatch(names: readonly string[], programHash: string, states: Iterable<readonly [string, TreeState | null]> = []): void {
+  bindBatch(names: readonly string[], programHash: string, states: Iterable<readonly [string, TopicTree]> = []): void {
     this.#left.clear()
     for (const name of names) this.#at.programs.set(name, programHash)
-    for (const [topic, state] of states) setTree(this.#at, topic, new TopicTree(state))
+    for (const [topic, tree] of states) setTree(this.#at, topic, tree)
   }
 
   /** The topics of batch programs, in order, each with its state. Merges what was added first (`mergeAdds`). */
-  async batchTopics(): Promise<(readonly [string, TreeState])[]> {
+  async batchTopics(): Promise<(readonly [string, TopicTree])[]> {
     await this.mergeAdds()
     return this.#trees()
   }
 
-  #trees(): (readonly [string, TreeState])[] {
-    return [...this.#at.states.keys()].flatMap(t => { const tree = this.#at.states.raw(t); return tree instanceof TopicTree && tree.state !== null ? [[t, tree.state] as const] : [] })
+  #trees(): (readonly [string, TopicTree])[] {
+    return [...this.#at.states.keys()].flatMap(t => { const tree = this.#at.states.raw(t); return tree instanceof TopicTree ? [[t, tree] as const] : [] })
   }
 
   /** Merge what commands only added to topics. The state's root and an exported state need it. */
@@ -896,11 +896,12 @@ export class DomainFoldEngine {
     for (const topic of [...this.#at.unmerged]) { const tree = treeAt(this.#at, topic); if (tree.merged) setTree(this.#at, topic, tree) }
   }
 
-  #merged(topic: string, tree: TopicTree): MaybePromise<TreeState | null> {
+  async #merged(topic: string, tree: TopicTree): Promise<TreeState | null> {
     if (tree.merged) return tree.state
     const hash = this.#programAt(topic), program = hash === undefined ? undefined : this.#batches.get(hash)
     if (program === undefined) throw new FoldInterruptedError({ reason: 'host-fault', detail: `TOPIC_PROGRAM_MISSING:${topic}@${hash ?? 'unbound'}` })
-    return tree.merge((state, adds) => program.merge(topic, state, adds))
+    await tree.merge((state, adds) => program.merge(topic, state, adds))
+    return tree.state
   }
 
   /** The program of `topic`, whether it is there or could be made. */
@@ -1064,7 +1065,7 @@ export class DomainFoldEngine {
       authorLastOps: this.#authorHeadEntries(),
       ...(this.#at.imported.size > 0 ? { imported: [...this.#at.imported] } : {}),
       ...(this.#at.results.size > 0 ? { results: [...this.#at.results].map(([topic, results]) => [topic, residentValue(results)] as const) } : {}),
-      ...(trees.length > 0 ? { trees } : {}),
+      ...(trees.length > 0 ? { trees: trees.map(([topic, tree]) => [topic, tree.state, tree.waiting] as const) } : {}),
     }
   }
 
@@ -1113,7 +1114,7 @@ export class DomainFoldEngine {
       if (!HEX64.test(id)) throw new Error('FOLD_STATE_INVALID: imported lists fact ids')
       this.#at.imported.add(id)
     }
-    for (const [topic, tree] of state.trees ?? []) this.#at.states.set(topic, new TopicTree(tree))
+    for (const [topic, tree, waiting] of state.trees ?? []) this.#at.states.set(topic, new TopicTree(tree, waiting))
     for (const [topic, factId] of state.lastOps) this.#at.writes.set(topic, factId)
     for (const [principal, opId, authorTimestampMs] of state.authorLastOps) {
       if (!HEX64.test(principal)) throw new Error('FOLD_STATE_INVALID: authorLastOps is keyed by principal id')
@@ -1334,15 +1335,17 @@ export class DomainFoldEngine {
     const now = new Map(group.topics)
     let done = 0
     void (async () => {
-      const states = new Map<string, TreeState | null>()
-      for (const [topic, tree] of group.topics) states.set(topic, await this.#merged(topic, tree))
+      const states = new Map<string, TreeState | null>(), waiting = new Map<string, readonly Uint8Array[]>()
+      for (const [topic, tree] of group.topics) { states.set(topic, await this.#merged(topic, tree)); waiting.set(topic, tree.waiting) }
       const commands = group.jobs.map(({ row, plan }) => ({ fact: row.fact, factId: computeFactId(row.fact), input: plan!.batch!.input, atMs: timeOf(row) }))
       for (const job of group.jobs) job.row.begin?.()
       await group.program.run(commands, states, group.sinceMs, result => {
         const job = group.jobs[done]!, { factId, atMs } = commands[done]!, { partIndex, topic, bound: { uses } } = job.plan!.batch!, run = job.run!
         const accepted = result.code === 'accepted', next = new Map<string, unknown>(), adds = new Map<string, Uint8Array[]>()
         for (const u of uses) if (u.how !== 'add') run.reads.set(u.name, now.get(u.name)!)
-        for (const [name, state] of result.states) next.set(name, new TopicTree(state))
+        // What it failed to put in stays beside the states from here on
+        for (const [name, add] of result.waiting) waiting.set(name, [...waiting.get(name)!, add])
+        for (const [name, state] of result.states) next.set(name, new TopicTree(state, waiting.get(name)))
         for (const [name, add] of result.adds) if (!next.has(name)) adds.set(name, [...adds.get(name) ?? [], add])
         run.outcomes.push({ factId, partIndex, topic, status: accepted ? 'accepted' : 'rejected', ...(accepted ? {} : { reason: result.code }), usage: ZERO_USAGE, totalFuel: result.fuel, ...(result.answer.length > 0 ? { answer: result.answer } : {}) })
         if (accepted || next.size > 0 || adds.size > 0) {
