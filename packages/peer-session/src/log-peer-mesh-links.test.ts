@@ -1,3 +1,4 @@
+import type { PrincipalId } from '@chronolog/canonical'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { decodePeerFactMessage, encodePeerFactMessage } from './log-peer-facts.js'
 import { LogPeerMesh, type LogImportCut, type LogImportCutSource, type LogPeerLinkConnection, type LogPeerMeshHost } from './log-peer-mesh.js'
@@ -14,8 +15,8 @@ import type { ExportedViewCut } from './log-signatures.js'
  *   authority change to prompt a look.
  */
 
-const SELF = 'a1'.repeat(32)
-const PEER = 'b2'.repeat(32)
+const SELF = 'a1'.repeat(32) as PrincipalId, SELF_KEY = 'a1'.repeat(1952)
+const PEER = 'b2'.repeat(32) as PrincipalId
 const SELF_SESSION = '0'.repeat(31) + '1'
 const PEER_SESSION = '0'.repeat(31) + '2'
 
@@ -98,7 +99,7 @@ function host(connect: () => LogPeerLinkConnection, lifetime: AbortSignal, overr
     receiveFromLink: async () => false,
   }
   return {
-    publicKeyHex: SELF,
+    id: SELF,
     session: session as unknown as LogPeerMeshHost['session'],
     signals: signals as unknown as LogPeerMeshHost['signals'],
     lifetime,

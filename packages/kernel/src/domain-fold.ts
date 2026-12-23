@@ -2,7 +2,7 @@ import { SharedMap, SharedSet } from './shared-map.js'
 import { TopicState, TopicPage, TopicPageMiss, residentValue } from './topic-state.js'
 import { EMPTY_TREE, TopicTree, type BatchCommandBound, type BatchDomainProgram, type TreeState } from './topic-tree.js'
 import { topicView } from './topic-view.js'
-import { bytesToHex, CanonicalError, equalBytes, principalIdOfKeyHex, setOwn, templateOf } from '@chronolog/canonical'
+import { bytesToHex, CanonicalError, equalBytes, principalOf, setOwn, templateOf, type PrincipalId } from '@chronolog/canonical'
 import { encodeKernelCbor } from './cbor-helper.js'
 import { storable, TextKeysMergedError, wellFormedText } from './recordable-text.js'
 import { computeFactId, computeIntentId, importedFactOf, type FactLabel, type SignedFact } from './codec.js'
@@ -17,18 +17,9 @@ import {
 } from './fuel.js'
 
 const HEX64 = /^[0-9a-f]{64}$/u
-const HEX_KEY = /^[0-9a-f]{3904}$/u
 
-/**
- * The key an author's head is kept under: its 32-byte principal id (`principalIdOfKeyHex`), as
- * lowercase hex. A program may ask by ML-DSA-65 public key (hex) or by principal id; anything else
- * names no author.
- */
-export function authorHeadKey(author: string): string | null {
-  if (HEX64.test(author)) return author
-  if (HEX_KEY.test(author)) return principalIdOfKeyHex(author)
-  return null
-}
+/** What an author's head is kept under: the id of its key. Anything else names no author. */
+export const authorHeadKey = (author: string): string | null => (HEX64.test(author) ? author : null)
 
 export interface CommandOutcomeRecord {
   readonly factId: string
@@ -332,6 +323,7 @@ export interface WriteResult<T = unknown> {
   readonly factId: string
   /** The request it answers (`DomainFoldContext.commandId`). */
   readonly operationId: string
+  /** Who wrote it, by the id of their key. */
   readonly authorHex: string
   readonly timeMs: number
   readonly result: T
@@ -367,9 +359,8 @@ export interface DomainFoldHeads {
 
 export interface DomainFoldContext {
   readonly author: Uint8Array
-  readonly authorHex: string
-  /** `principalIdOfKeyHex(author)`: the key of the author's head. */
-  readonly authorPrincipalIdHex: string
+  /** Who wrote it, by the id of their key. */
+  readonly authorHex: PrincipalId
   readonly factId: string
   /** Semantic invocation identity independent of hedged signatures and optional evidence parts. */
   readonly intentId: string
@@ -1349,7 +1340,7 @@ export class DomainFoldEngine {
         for (const [name, add] of result.adds) if (!next.has(name)) adds.set(name, [...adds.get(name) ?? [], add])
         run.outcomes.push({ factId, partIndex, topic, status: accepted ? 'accepted' : 'rejected', ...(accepted ? {} : { reason: result.code }), usage: ZERO_USAGE, totalFuel: result.fuel, ...(result.answer.length > 0 ? { answer: result.answer } : {}) })
         if (accepted || next.size > 0 || adds.size > 0) {
-          run.change = { head: { opId: factId, authorTimestampMs: atMs }, author: accepted ? principalIdOfKeyHex(bytesToHex(job.row.fact.author)) : null, states: next, adds, written: accepted ? uses.filter(u => u.how === 'write').map(u => u.name) : [], topics: NOTHING, bindings: new Map(), results: [], importedId: null }
+          run.change = { head: { opId: factId, authorTimestampMs: atMs }, author: accepted ? principalOf(bytesToHex(job.row.fact.author)) : null, states: next, adds, written: accepted ? uses.filter(u => u.how === 'write').map(u => u.name) : [], topics: NOTHING, bindings: new Map(), results: [], importedId: null }
           const before = earlier[done]
           if (before !== undefined) keepSame(run, before)
           for (const [name, tree] of run.change.states) now.set(name, tree as TopicTree)
@@ -1505,7 +1496,7 @@ export class DomainFoldEngine {
     return {
       alone: false,
       needs: [...used.filter(u => u.how !== 'add').map(u => u.name), ...(fact.assumes ?? []).map(a => headKey(a.topic))],
-      claims: [...changed, ...used.filter(u => u.how === 'write').map(u => headKey(u.name)), authorKey(principalIdOfKeyHex(bytesToHex(fact.author))), HEADS],
+      claims: [...changed, ...used.filter(u => u.how === 'write').map(u => headKey(u.name)), authorKey(principalOf(bytesToHex(fact.author))), HEADS],
       own: [],
       batch: { program, partIndex, topic, input, bound: bound ?? { fuel: 0, uses: [] }, ...(refused !== undefined ? { refused } : {}) },
     }
@@ -1530,7 +1521,7 @@ export class DomainFoldEngine {
     if (batch !== null) return batch
     let alone = false
     const own: { topic: string; command: string }[] = []
-    const needs = new Set<string>(), claims = new Set<string>([authorKey(principalIdOfKeyHex(bytesToHex(fact.author))), HEADS])
+    const needs = new Set<string>(), claims = new Set<string>([authorKey(principalOf(bytesToHex(fact.author))), HEADS])
     for (const part of fact.parts) {
       // A claim or another assertion changes no state
       if (part.kind === 'assertion') continue
@@ -1613,7 +1604,7 @@ export class DomainFoldEngine {
         }
         if (refusal === null && imported !== null) {
           // Importing is writing: the importer writes each topic as a joined member, never as a guest
-          const importerHex = bytesToHex(fact.author)
+          const importerHex = principalOf(bytesToHex(fact.author))
           for (const part of imported.parts) {
             if (part.kind !== 'command') continue
             const standing = row.authority.guest?.(fact, part.topic, row.authorityPosition, fact.authorTime ?? row.timeMs)
@@ -1634,8 +1625,7 @@ export class DomainFoldEngine {
         }
 
         const intentId = computeIntentId(writing)
-        const authorHex = bytesToHex(writing.author)
-        const authorPrincipalIdHex = principalIdOfKeyHex(authorHex)
+        const authorHex = principalOf(bytesToHex(writing.author))
         const effectiveTimeMs = fact.authorTime ?? row.timeMs
 
         // Optimistic concurrency: a fact assuming a topic's last write is refused whole once it moved
@@ -1788,7 +1778,6 @@ export class DomainFoldEngine {
             beforeWork,
             author: writing.author,
             authorHex,
-            authorPrincipalIdHex,
             factId,
             intentId,
             commandId: writing.commandId ?? intentId,
@@ -1927,7 +1916,6 @@ export class DomainFoldEngine {
                 const applyCtx: DomainFoldContext = {
                   author: ctx.author,
                   authorHex: ctx.authorHex,
-                  authorPrincipalIdHex: ctx.authorPrincipalIdHex,
                   factId: ctx.factId,
                   intentId: ctx.intentId,
                   commandId: ctx.commandId,
@@ -2012,7 +2000,7 @@ export class DomainFoldEngine {
         if (!factFailed) {
           // What the fact writes: its parts' topics and their derived applies' (every one staged)
           const written = [...new Set([...stagedState.keys(), ...kept])]
-          run.change = { head: { opId: factId, authorTimestampMs: effectiveTimeMs }, author: written.length > 0 ? authorPrincipalIdHex : null, states: stagedState, written, topics: stagedDynamicTopics, bindings: stagedBindings, results: stagedResults, importedId }
+          run.change = { head: { opId: factId, authorTimestampMs: effectiveTimeMs }, author: written.length > 0 ? authorHex : null, states: stagedState, written, topics: stagedDynamicTopics, bindings: stagedBindings, results: stagedResults, importedId }
           run.writes = keysOf(run.change)
         }
 

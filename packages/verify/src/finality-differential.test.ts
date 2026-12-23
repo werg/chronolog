@@ -1,6 +1,6 @@
 import { readFileSync } from 'node:fs'
 import { resolve } from 'node:path'
-import { bytesToHex, sha256Sync } from '@chronolog/canonical'
+import { bytesToHex, sha256Sync, type PrincipalId } from '@chronolog/canonical'
 import { JetRegistry } from '@chronolog/kernel'
 import { callPinnedWasm, compilePinnedWasm } from '@chronolog/materializer/pinned-wasm'
 import fc from 'fast-check'
@@ -25,7 +25,7 @@ const hex = (tag: string, n: number) => bytesToHex(sha256Sync(new TextEncoder().
 const factId = (n: number) => hex('fact', n)
 /** Another copy of the entry: the votes for one say nothing of the other. */
 const otherCopy = (n: number) => hex('other', n)
-const signerId = (n: number) => hex('signer', n)
+const signerId = (n: number) => hex('signer', n) as PrincipalId
 
 type Step =
   | { readonly kind: 'vote'; readonly signer: number; readonly gap: number; readonly behind: number; readonly closes: boolean; readonly honest: boolean; readonly lists: readonly (readonly [fact: number, time: 'own' | 'null' | 'other', other: boolean])[] }
@@ -89,7 +89,7 @@ const seen = { accepted: 0, refused: 0, cuts: 0 }
 function differential(s: Scenario, jetCall = voteJetCall): number {
   const signers = Array.from({ length: s.signers }, (_, i) => signerId(i)).sort()
   const weightOf = new Map(Array.from({ length: s.signers }, (_, i) => [signerId(i), s.weights?.[i] ?? 1]))
-  const segment = (from: number, list: readonly string[]): SignerSegment => (s.weights === null ? { from, signers: list } : { from, signers: list, weights: list.map(x => weightOf.get(x)!) })
+  const segment = (from: number, list: readonly PrincipalId[]): SignerSegment => (s.weights === null ? { from, signers: list } : { from, signers: list, weights: list.map(x => weightOf.get(x)!) })
   const segments = [segment(Number.NEGATIVE_INFINITY, signers)]
   if (s.rotation !== null) segments.push(segment(s.rotation.at, signers.filter((_, i) => (s.rotation!.mask >> i) & 1)))
   const withLiars = segments.map(seg => ({ ...seg, liars: s.liars }))

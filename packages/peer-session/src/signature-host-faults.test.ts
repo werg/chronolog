@@ -156,7 +156,7 @@ describe('a key a linked member hands over', () => {
     await session.bootFromHost()
     expect(session.getGroupKey(SECRET)).toBeNull()
     const box = await sealGroupLockbox({
-      logId, group: SECRET, epoch: 1, epochKey: page.secretKey, recipientPublicKeyHex: identity.publicKeyHex, recipientWrapPublicKey: identity.wrapPublicKey,
+      logId, group: SECRET, epoch: 1, epochKey: page.secretKey, recipientHex: identity.id, recipientWrapPublicKey: identity.wrapPublicKey,
     })
     const real = crypto.subtle.decrypt.bind(crypto.subtle)
     crypto.subtle.decrypt = () => Promise.reject(new DOMException('the key store is gone', 'UnknownError'))

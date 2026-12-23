@@ -18,7 +18,6 @@ import {
 import { MemoryBytesStore, casRef, putBlobDag, putPackageDag } from '@chronolog/records'
 import { LogApplicationSession, notaryPolicy } from '@chronolog/peer-session'
 import {
-  accountBanSubject,
   admitPrincipal,
   credentialPart,
   createLog,
@@ -134,7 +133,7 @@ describe('who decides derivations (the decide capability), end to end', () => {
     const fixture = await setup(context)
     const { app, genesis, host, owner } = fixture
     const writer = createLogIdentity()
-    await admitPrincipal(host, genesis.logId, { admitter: owner, principalHex: writer.publicKeyHex, role: 'writer', accountId: 'acct:writer' })
+    await admitPrincipal(host, genesis.logId, { admitter: owner, principalHex: writer.id, role: 'writer', accountId: 'acct:writer' })
     // Anyone writes the process topic: a guest holds write there, never decide on the page
     await app.grant({ subject: '@anyone', role: 'writer', target: 'topic:process' })
     await app.sync()
@@ -206,7 +205,7 @@ describe('who decides derivations (the decide capability), end to end', () => {
     await app.grant({ subject: deviceSubjectOf(writer.publicKeyHex), role: 'editor' })
     await app.revokeGrant({ subject: deviceSubjectOf(writer.publicKeyHex), role: 'writer' })
     await app.sync()
-    expect(decides(app, writer.publicKeyHex)).toBe(false)
+    expect(decides(app, writer.id)).toBe(false)
     const wOp = await writerApp.submit({
       operationId: 'verify-writer-2',
       updates: [{ topic: 'process', command: 'run', input: { stdin: 'from-writer' } }],
@@ -222,10 +221,10 @@ describe('who decides derivations (the decide capability), end to end', () => {
     const bannedWorker = createLogIdentity()
     await app.grant({ subject: deviceSubjectOf(bannedWorker.publicKeyHex), role: 'writer' })
     await app.sync()
-    expect(decides(app, bannedWorker.publicKeyHex)).toBe(true)
+    expect(decides(app, bannedWorker.id)).toBe(true)
     await app.ban(bannedWorker.publicKeyHex)
     await app.sync()
-    expect(decides(app, bannedWorker.publicKeyHex)).toBe(false)
+    expect(decides(app, bannedWorker.id)).toBe(false)
   }, 30_000)
 
   it('requires a current claim quorum on both warm reuse and cold continuation after an account ban', async context => {
@@ -258,7 +257,7 @@ describe('who decides derivations (the decide capability), end to end', () => {
     context.onTestFinished(() => quiet.close())
     await quiet.sync()
     expect(await quiet.publishCheckpoint('os')).toHaveLength(1)
-    await quiet.ban(accountBanSubject(accountId))
+    await quiet.ban(`acct:${accountId}`)
     expect(await (await quiet.submit({ updates, attest: false })).finalized()).toMatchObject({ outcome: 'accepted' })
     expect(await quiet.query('process', null)).toMatchObject({ count: 2 })
     await quiet.sync()
@@ -332,8 +331,8 @@ describe('who decides derivations (the decide capability), end to end', () => {
     const otherSource = { author: other.publicKey, target: { kind: 'log' as const, logId: genesis.logId }, parts: [credentialPart('acct:other', otherAtt)] }
     await coldFromCheckpoint.caughtUp()
     expect(canBotDecide()).toBe(true)
-    expect(decides(coldFromCheckpoint, other.publicKeyHex, { fact: otherSource, timeMs: otherAtt.issuedAtMs })).toBe(false)
-    await app.ban(accountBanSubject('acct:ci-bot'))
+    expect(decides(coldFromCheckpoint, other.id, { fact: otherSource, timeMs: otherAtt.issuedAtMs })).toBe(false)
+    await app.ban('acct:acct:ci-bot')
     await coldFromCheckpoint.caughtUp()
     expect(canBotDecide()).toBe(false)
 

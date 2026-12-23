@@ -9,11 +9,9 @@ import {
   createLog,
   createLogIdentity,
   notaryPolicy,
-  publishCheckpointClaim,
   encodeCheckpointBundle,
-  signCheckpointClaim,
 } from './index.js'
-import { checkpointStateRoot } from './log-session-checkpoint-format.js'
+import { offerSaid, otherAuthority, saidBy } from './checkpoint-state-fixture.js'
 
 const COUNTER_SOURCE = `
 export default {
@@ -44,7 +42,7 @@ function setupAnchoring() {
 }
 
 describe('authority checkpointing & partial boot reuse', () => {
-  it('cold-boots in O(1) from a creator-signed authority checkpoint with exact register parity, and refuses untrusted signers', async () => {
+  it('cold-boots in O(1) from an authority root the creator signed with exact register parity, and refuses one by who signs no roots', async () => {
     const { host, now, settlement, settle, clock } = setupAnchoring()
     const owner = createLogIdentity()
     const admin = createLogIdentity()
@@ -79,8 +77,8 @@ describe('authority checkpointing & partial boot reuse', () => {
       now,
     })
     await ownerApp.caughtUp()
-    await ownerApp.admitMember({ principalHex: admin.publicKeyHex, role: 'admin' })
-    await ownerApp.admitMember({ principalHex: reader.publicKeyHex, role: 'reader' })
+    await ownerApp.admitMember({ principalHex: admin.id, role: 'admin' })
+    await ownerApp.admitMember({ principalHex: reader.id, role: 'reader' })
 
     // Simulate 12 authority mutations (display-name updates)
     for (let i = 1; i <= 12; i++) {
@@ -92,15 +90,15 @@ describe('authority checkpointing & partial boot reuse', () => {
     await settle(ownerApp)
 
     const published = await ownerApp.publishCheckpoint()
-    const authCp = published.find(cp => cp.claim.domain === AUTHORITY_DOMAIN)
+    const authCp = published.find(cp => cp.domain === AUTHORITY_DOMAIN)
     expect(authCp).toBeDefined()
     expect(authCp?.bundle).toBeDefined()
 
-    // Cold-boot response WITH checkpoints: creator-signed authority checkpoint offered + 0 historical authority entries/anchors
+    // Cold-boot response WITH checkpoints: the authority's checkpoint and no authority entry before it, and of the votes the one that later ones go on from
     const coldBoot = await host.boot({ logId: genesis.logId })
     expect(coldBoot.bestCheckpoints[AUTHORITY_DOMAIN]).not.toBeNull()
     expect(coldBoot.deltaEntries[AUTHORITY_DOMAIN]).toEqual([])
-    expect(coldBoot.anchors[AUTHORITY_DOMAIN] ?? []).toEqual([])
+    expect(coldBoot.votes[AUTHORITY_DOMAIN]!.filter(v => v.authorTime <= authCp!.throughMs).map(v => v.factId)).toEqual(authCp!.before.map(([, copy]) => copy))
 
     const fastReader = await LogApplicationSession.open({
       genesis,
@@ -128,9 +126,7 @@ describe('authority checkpointing & partial boot reuse', () => {
     expect(fullReader.session.checkpointBaseOf(AUTHORITY_DOMAIN)).toBeUndefined()
     expect(fastReader.members().map(m => [m.principalHex, m.role])).toEqual(fullReader.members().map(m => [m.principalHex, m.role]))
     expect(fastReader.topic('counter')).toEqual({ n: 5 })
-    // The owner's checkpoint checks out against the history: nothing to tell the reader
-    await fastReader.session.authorityCheckpointChecked()
-    expect(fastReader.status.authorityCheckpointWarnings).toEqual([])
+    expect(fastReader.status.wrongRoots).toEqual([])
     expect(fullReader.topic('counter')).toEqual({ n: 5 })
 
     // Authority mutation AFTER the checkpoint folds identically on both replicas
@@ -138,76 +134,31 @@ describe('authority checkpointing & partial boot reuse', () => {
     await ownerApp.setDisplayName('post-checkpoint-name')
     await settle(ownerApp, fastReader, fullReader)
     const nameOf = (app: LogApplicationSession, hex: string) => app.members().find(m => m.principalHex === hex)?.displayName
-    expect(nameOf(fastReader, owner.publicKeyHex)).toBe('post-checkpoint-name')
-    expect(nameOf(fullReader, owner.publicKeyHex)).toBe('post-checkpoint-name')
+    expect(nameOf(fastReader, owner.id)).toBe('post-checkpoint-name')
+    expect(nameOf(fullReader, owner.id)).toBe('post-checkpoint-name')
 
-    // An admin's authority checkpoint is offered and taken like the owner's: its signer anchors the
-    // page in the registers it signs, and the registers are checked against the history afterwards
-    const adminApp = await LogApplicationSession.open({
-      genesis,
-      identity: admin,
-      host,
-      store: new MemoryBytesStore(),
-      syncIntervalMs: 0,
-      now,
-      checkpoints: { trust: 'none' },
-    })
-    await adminApp.caughtUp()
-    const adminBundle = await adminApp.session.exportCheckpoint(AUTHORITY_DOMAIN)
-    expect(adminBundle).not.toBeNull()
-    const adminBytes = encodeCheckpointBundle(adminBundle!)
-    const adminClaim = await publishCheckpointClaim(host, genesis.logId, {
-      domain: AUTHORITY_DOMAIN,
-      throughMs: adminBundle!.header.throughMs,
-      stateRoot: adminBundle!.stateRoot,
-      state: null,
-      signer: admin,
-    })
-    const bootAfterAdmin = await host.boot({ logId: genesis.logId })
-    expect(bootAfterAdmin.bestCheckpoints[AUTHORITY_DOMAIN]?.claim.signer).toEqual(admin.publicKey)
+    // Whoever isn't on the log's list of those who sign roots offers none, and nobody starts from its word
+    const bundle = (await ownerApp.session.exportCheckpoint(AUTHORITY_DOMAIN))!, bytes = encodeCheckpointBundle(bundle), byAdmin = await saidBy(admin, bundle.base)
+    await expect(offerSaid(host, bundle.base, byAdmin, admin, now())).rejects.toThrow('PATH_VOTE')
     const bare = () => new LogSession({ logId: genesis.logId, identity: reader, host, domains: genesis.domains, now })
-    const probe = bare()
-    const probeChecks: string[] = []
-    probe.onAuthorityCheckpointChecked(outcome => probeChecks.push(outcome))
-    const installRes = await probe.installCheckpoints([{ checkpoint: adminClaim, bundle: adminBytes }])
-    expect(installRes).toEqual({ installed: [AUTHORITY_DOMAIN], refused: [] })
-    await probe.authorityCheckpointChecked()
-    expect(probe.authorityCheckpointWarnings).toEqual([])
-    expect(probeChecks).toEqual(['verified'])
-    expect(probe.checkpointBaseOf(AUTHORITY_DOMAIN)).toEqual({
-      throughMs: adminBundle!.header.throughMs,
-      entryCount: adminBundle!.count,
-      withdrawn: 0,
-    })
+    const probe = bare(), refusedProbe = bare(), fooled = bare()
+    expect(await probe.installCheckpoints([{ checkpoint: await saidBy(owner, bundle.base), bundle: bytes }])).toEqual({ installed: [AUTHORITY_DOMAIN], refused: [] })
+    expect(probe.checkpointBaseOf(AUTHORITY_DOMAIN)).toEqual({ throughMs: bundle.base.throughMs, entryCount: bundle.count, withdrawn: 0 })
+    expect(await refusedProbe.installCheckpoints([{ checkpoint: byAdmin, bundle: bytes }]))
+      .toMatchObject({ installed: [], refused: [{ domain: AUTHORITY_DOMAIN, reason: expect.stringMatching(/^PATH_VOTE/u) as string }] })
 
-    // The same registers signed by a key that does not anchor the page in them are refused outright
-    const readerSigned = { throughMs: adminBundle!.header.throughMs, stateRoot: adminBundle!.stateRoot,
-      claim: signCheckpointClaim(reader, { logId: genesis.logId, domain: AUTHORITY_DOMAIN, throughMs: adminBundle!.header.throughMs, stateRoot: adminBundle!.stateRoot }) }
-    const refusedProbe = bare()
-    expect(await refusedProbe.installCheckpoints([{ checkpoint: readerSigned, bundle: adminBytes }]))
-      .toEqual({ installed: [], refused: [{ domain: AUTHORITY_DOMAIN, reason: 'CHECKPOINT_CLAIMER_UNTRUSTED' }] })
-
-    // Registers the history does not produce, signed by a key that anchors the page: taken at once,
-    // then dropped by the background check, which replays the authority from its history
-    const header = adminBundle!.header
-    const forgedHeader = { ...header, authority: { ...header.authority!, registers: {
-      ...header.authority!.registers,
-      displayNames: new Map([...header.authority!.registers.displayNames, [`pid:${reader.publicKeyHex}`, 'forged']]),
-    } } }
-    const forgedRoot = checkpointStateRoot(forgedHeader)
-    const forged = { throughMs: header.throughMs, stateRoot: forgedRoot,
-      claim: signCheckpointClaim(admin, { logId: genesis.logId, domain: AUTHORITY_DOMAIN, throughMs: header.throughMs, stateRoot: forgedRoot }) }
-    const fooled = bare()
-    const fooledChecks: string[] = []
-    fooled.onAuthorityCheckpointChecked(outcome => fooledChecks.push(outcome))
-    expect((await fooled.installCheckpoints([{ checkpoint: forged, bundle: encodeCheckpointBundle({ header: forgedHeader, first: [], programs: [] }) }])).installed).toEqual([AUTHORITY_DOMAIN])
-    await fooled.authorityCheckpointChecked()
-    expect(fooled.authorityCheckpointWarnings).toHaveLength(1)
-    // Said when it happens (an app pushes its status on it), not at the next sync
-    expect(fooledChecks).toEqual(['replayed'])
-    expect(fooled.authorityCheckpointWarnings[0]).toMatch(/^AUTHORITY_CHECKPOINT_MISMATCH/u)
+    // Registers the history does not come to. Beside an honest root nobody takes them; signed by who signs for the page they are taken,
+    // and whoever reads the history says so and goes by the history
+    const forged = otherAuthority(bundle, { displayNames: new Map([...bundle.base.authority!.registers.displayNames, [`pid:${reader.publicKeyHex}`, 'forged']]) })
+    expect(await refusedProbe.installCheckpoints([{ checkpoint: await saidBy(owner, bundle.base), bundle: encodeCheckpointBundle(forged) }]))
+      .toEqual({ installed: [], refused: [{ domain: AUTHORITY_DOMAIN, reason: 'CHECKPOINT_STATE_INVALID' }] })
+    const told: string[] = []
+    fooled.onWrongRoot(({ stateRoot }) => { told.push(stateRoot) })
+    expect((await fooled.installCheckpoints([{ checkpoint: await saidBy(owner, forged.base), bundle: encodeCheckpointBundle(forged) }])).installed).toEqual([AUTHORITY_DOMAIN])
+    await fooled.snapshotAt({ atMs: genesis.createdAtMs }).catch(() => undefined)
+    expect(told).toEqual([forged.base.stateRoot])
+    expect(fooled.wrongRoots).toMatchObject([{ domain: AUTHORITY_DOMAIN, stateRoot: forged.base.stateRoot, throughMs: forged.base.throughMs }])
     expect(fooled.checkpointBaseOf(AUTHORITY_DOMAIN)).toBeUndefined()
-    expect(fooled.authority!.latest().registers.displayNames.get(`pid:${reader.publicKeyHex}`)).toBeUndefined()
     expect(fooled.authority!.latest().registers.displayNames).toEqual(fullReader.session.authority!.latest().registers.displayNames)
 
     // Persist + reopen: authority checkpoint base survives reopen cleanly
@@ -231,13 +182,13 @@ describe('authority checkpointing & partial boot reuse', () => {
       now,
     })
     await reopenSecond.caughtUp()
-    expect(nameOf(reopenSecond, owner.publicKeyHex)).toBe('post-checkpoint-name')
+    expect(nameOf(reopenSecond, owner.id)).toBe('post-checkpoint-name')
 
-    // Partial boot metadata (`firstPages` + `anchorCursors`) is emitted on uncheckpointed boot
+    // Partial boot metadata (`firstPages` + `voteCursors`) is emitted on uncheckpointed boot
     const uncpBoot = await host.boot({ logId: genesis.logId, checkpoints: false })
     expect(uncpBoot.firstPages[AUTHORITY_DOMAIN]).toBeDefined()
-    expect(typeof uncpBoot.anchorCursors?.[AUTHORITY_DOMAIN]).toBe('string')
+    expect(typeof uncpBoot.voteCursors[AUTHORITY_DOMAIN]).toBe('string')
 
-    await Promise.all([ownerApp.close(), fastReader.close(), fullReader.close(), adminApp.close(), probe.close(), refusedProbe.close(), fooled.close(), reopenSecond.close()])
+    await Promise.all([ownerApp.close(), fastReader.close(), fullReader.close(), probe.close(), refusedProbe.close(), fooled.close(), reopenSecond.close()])
   }, 60_000)
 })

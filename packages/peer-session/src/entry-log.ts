@@ -7,10 +7,10 @@
  * What an entry says is no business of this file: it checks that one belongs where it is, that its author's
  * signature holds, and opens it.
  */
-import { bytesToHex, equalBytes, hexToBytes, throwHostFault } from '@chronolog/canonical'
+import { authorId, bytesToHex, equalBytes, hexToBytes, throwHostFault } from '@chronolog/canonical'
 import { decryptEpochPayload, encryptEpochPayload } from '@chronolog/crypto'
 import {
-  authorId, copyBySealing, decodeAnyEntry, decodeEntry, encodeEntry, encodeSentEntry, entryCopy, entryId, entryRoot, entrySignatureCheck, PREWARM_MIN_CHECKS, readContents, sealEntries, sealHolds, sealingDigest,
+  copyBySealing, decodeAnyEntry, decodeEntry, encodeEntry, encodeSentEntry, entryCopy, entryId, entryRoot, entrySignatureCheck, PREWARM_MIN_CHECKS, readContents, sealEntries, sealHolds, sealingDigest,
   type Entry, type EntryHead, type EntryPart, type EntrySealing, type FactLabel, type SentEntry, type SignatureCheck,
 } from '@chronolog/kernel'
 import { domainLabel } from './domain-records.js'
@@ -36,13 +36,13 @@ export interface LogEntry {
 }
 
 /**
- * An entry opened for somebody who has no key: its encoding in clear, and for one that was sealed the digest of its
- * sealing, which leads to the copy that its author signed and lists name.
+ * An entry opened for somebody who lacks the group's key and may not know its author: its encoding in clear, its author's whole
+ * key, and for one that was sealed the digest of its sealing, which leads to the copy that its author signed and lists name.
  */
-export interface OpenedEntry { readonly entry: Uint8Array; readonly sealing: Uint8Array | null }
+export interface OpenedEntry { readonly entry: Uint8Array; readonly sealing: Uint8Array | null; readonly key: Uint8Array }
 
 /** What an opened entry is known by. Throws where it is none of this domain. The signature is not looked at. */
-export function readOpened(logId: string, domain: string, { entry: bytes, sealing }: OpenedEntry): OuterEntry & { readonly entry: Entry } {
+export function readOpened(logId: string, domain: string, { entry: bytes, sealing }: Omit<OpenedEntry, 'key'>): OuterEntry & { readonly entry: Entry } {
   const entry = decodeEntry(bytes), { head } = entry
   if (bytesToHex(head.log) !== logId || head.domain !== domain) throw new Error('ENTRY_ELSEWHERE: it names another log or domain')
   const id = entryId(head, entryRoot(entry.seed, entry.parts))
@@ -84,6 +84,8 @@ export interface EntryLogHost {
   record(domain: string): DomainRecord
   /** The whole key behind an author's id, or null where this device doesn't know it (yet). */
   keyOf(domain: string, by: Uint8Array): Uint8Array | null
+  /** Asks for the keys behind these ids, where they may sign in this domain. Resolves once the service has answered. */
+  askKeys(domain: string, by: readonly Uint8Array[]): Promise<void>
   /** The signing seed for one of this device's own keys. */
   seedOf(by: Uint8Array): Uint8Array | null
   /** The key of a group's epoch, or null where nobody gave it to this device yet. `ask`: also the service. */
@@ -136,10 +138,11 @@ export class EntryLogs {
     const record = this.#host.record(domain), keyOf = this.#keysOf(record, false), out: OpenedEntry[] = []
     for (const { row, entry } of this.#held.get(domain)?.values() ?? []) {
       if (entry === null || only?.has(entry.id) === false) continue
-      const { entry: sent, id } = entryRow(this.#host.logId, record, row.entry!).outer
-      if (!('sealing' in sent)) { out.push({ entry: row.entry!, sealing: null }); continue }
-      const key = await keyOf(sent.sealing.epoch), contents = key === null ? null : await openSealing(sent, id, key), inside = contents === null ? null : readContents(sent, contents)
-      if (inside !== null) out.push({ entry: encodeEntry({ head: sent.head, ...inside, seal: sent.seal }), sealing: sealingDigest(sent.sealing) })
+      const { entry: sent, id } = entryRow(this.#host.logId, record, row.entry!).outer, key = this.#host.keyOf(domain, sent.head.by)
+      if (key === null) continue
+      if (!('sealing' in sent)) { out.push({ entry: row.entry!, sealing: null, key }); continue }
+      const secret = await keyOf(sent.sealing.epoch), contents = secret === null ? null : await openSealing(sent, id, secret), inside = contents === null ? null : readContents(sent, contents)
+      if (inside !== null) out.push({ entry: encodeEntry({ head: sent.head, ...inside, seal: sent.seal }), sealing: sealingDigest(sent.sealing), key })
     }
     return out
   }
@@ -164,15 +167,22 @@ export class EntryLogs {
     const record = this.#host.record(domain), held = this.#of(domain), accepted: string[] = [], added: string[] = [], readable: LogEntry[] = []
     const keyOf = this.#keysOf(record, source !== 'store')
     let rejected = 0
-    const rows: (ReturnType<typeof entryRow> & { readonly one: KeptEntry; readonly stored: boolean })[] = [], checks: SignatureCheck[] = []
+    const rows: (ReturnType<typeof entryRow> & { readonly one: KeptEntry; readonly stored: boolean })[] = []
     for (const one of given) {
-      try {
-        const read = entryRow(this.#host.logId, record, one.entry!), { row, outer } = read, stored = source === 'store' && one.unchecked !== true
-        rows.push({ ...read, one, stored })
-        const key = stored || held.has(row.factId) ? null : this.#host.keyOf(domain, outer.entry.head.by), check = key === null ? null : entrySignatureCheck(outer.entry.seal, outer.copy, key)
-        if (check !== null) checks.push({ mldsa: check })
-      } catch (err) { throwHostFault(err); rejected++ }
+      try { rows.push({ ...entryRow(this.#host.logId, record, one.entry!), one, stored: source === 'store' && one.unchecked !== true }) } catch (err) { throwHostFault(err); rejected++ }
     }
+    if (source !== 'store') {
+      const missing = rows.flatMap(({ row, outer: { entry: { head: { by } } } }) => (held.has(row.factId) || this.#host.keyOf(domain, by) !== null ? [] : [by]))
+      if (missing.length > 0) {
+        const answered = this.#host.askKeys(domain, missing)
+        // A link has more to bring meanwhile, and what is missing is looked at again once it came
+        if (source === 'service') await answered
+      }
+    }
+    const checks: SignatureCheck[] = rows.flatMap(({ row, outer: { entry, copy }, stored }) => {
+      const key = stored || held.has(row.factId) ? null : this.#host.keyOf(domain, entry.head.by), check = key === null ? null : entrySignatureCheck(entry.seal, copy, key)
+      return check === null ? [] : [{ mldsa: check }]
+    })
     if (checks.length >= PREWARM_MIN_CHECKS) await this.#host.precheck(checks)
     try {
       for (const { row, outer, one, stored } of rows) {

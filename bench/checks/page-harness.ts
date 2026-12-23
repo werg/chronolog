@@ -83,13 +83,13 @@ const wireBytes = (value: unknown): number => {
   try { return encodeLogWire(value).length } catch { return 0 }
 }
 
-type Watchers = Set<{ logId: string; signerId: string; push: (signals: readonly RelayedSignal[]) => void }>
+type Watchers = Set<{ logId: string; signerHex: string; push: (signals: readonly RelayedSignal[]) => void }>
 
 /** The service's pushed streams, as a deployed host serves them over sockets. */
 export function pushHub(service: LogService): Watchers {
   const watchers: Watchers = new Set()
   service.signalListener = (logId, signal) => {
-    for (const w of watchers) if (w.logId === logId && signal.from !== w.signerId && (signal.to === null || signal.to === w.signerId)) w.push([signal])
+    for (const w of watchers) if (w.logId === logId && signal.from !== w.signerHex && (signal.to === null || signal.to === w.signerHex)) w.push([signal])
   }
   return watchers
 }
@@ -141,7 +141,7 @@ export function meteredHost(service: LogService, watchers: Watchers, m: Meter, o
       onSignals(first)
       let cursor = first.cursor
       const w = {
-        logId: request.logId, signerId: first.signerId,
+        logId: request.logId, signerHex: first.signerHex,
         push: (signals: readonly RelayedSignal[]) => {
           m.pushed += 1
           cursor = Math.max(cursor, ...signals.map(x => x.seq))

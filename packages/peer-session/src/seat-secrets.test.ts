@@ -102,7 +102,7 @@ describe('the secrets of a person', () => {
     const p = await page(), [phone, laptop, eve] = [createLogIdentity(), createLogIdentity(), createLogIdentity()]
     const a = await p.join(phone, 'ann'), b = await p.join(laptop, 'ann'), e = await p.join(eve, 'eve'), group = `seat:${bytesToHex(seat(a, 'acct:ann').changing!)}`
     const box = (to: LogPrincipalIdentity, as = group) => sealGroupLockbox({
-      logId: p.genesis.logId, group: as, epoch: 1, epochKey: new Uint8Array(32).fill(1), recipientPublicKeyHex: to.publicKeyHex, recipientWrapPublicKey: to.wrapPublicKey,
+      logId: p.genesis.logId, group: as, epoch: 1, epochKey: new Uint8Array(32).fill(1), recipientHex: to.id, recipientWrapPublicKey: to.wrapPublicKey,
     })
     const store = async (signer: LogPrincipalIdentity, lockbox: Awaited<ReturnType<typeof box>>) => p.host.storeLockboxes(p.genesis.logId, signHostRequest({ action: 'store_lockboxes', logId: p.genesis.logId, body: { lockboxes: [lockbox] }, issuedAtMs: Date.now(), signer }))
     expect(await store(eve, await box(laptop))).toEqual({ ok: false, reason: 'LOCKBOX_SEAT_UNKNOWN' })
@@ -119,7 +119,7 @@ describe('the secrets of a person', () => {
     const a = await p.join(phone, 'ann')
     await p.owner.sync()
     // Let in by the page and not by the sign-in's word alone: only then is a keyring hers
-    expect(await p.owner.session.submitAuthority([{ relation: 'admit', principalHex: phone.publicKeyHex, accountId: 'ann' }, { relation: 'grant', subject: 'acct:ann', role: 'admin', target: 'page' }])).toMatchObject({ ok: true })
+    expect(await p.owner.session.submitAuthority([{ relation: 'admit', principalHex: phone.id, accountId: 'ann' }, { relation: 'grant', subject: 'acct:ann', role: 'admin', target: 'page' }])).toMatchObject({ ok: true })
     await a.sync()
     await a.enrollKeyring(keyring, { scope: 'home' })
     await a.sync()
@@ -186,12 +186,12 @@ describe('the secrets of a person', () => {
     const p = await page(), [phone, passkey, other, stranger] = [createLogIdentity(), createLogIdentity(), createLogIdentity(), createLogIdentity()]
     const a = await p.join(phone, 'ann'), first = has(a)!
     await p.owner.sync()
-    expect(await p.owner.session.submitAuthority([{ relation: 'admit', principalHex: phone.publicKeyHex, accountId: 'ann' }, { relation: 'grant', subject: 'acct:ann', role: 'admin', target: 'page' }])).toMatchObject({ ok: true })
+    expect(await p.owner.session.submitAuthority([{ relation: 'admit', principalHex: phone.id, accountId: 'ann' }, { relation: 'grant', subject: 'acct:ann', role: 'admin', target: 'page' }])).toMatchObject({ ok: true })
     await a.sync()
     await a.enrollKeyring(passkey, { scope: 'account' })
     await a.enrollKeyring(other, { scope: 'home' })
     await a.sync()
-    await expect(a.session.seatSecrets.keepLastingWith([stranger.publicKeyHex])).rejects.toThrow('SEAT_SECRET_KEYRING')
+    await expect(a.session.seatSecrets.keepLastingWith([stranger.id])).rejects.toThrow('SEAT_SECRET_KEYRING')
     await a.session.seatSecrets.keepLastingWith([passkey.publicKeyHex])
     await a.sync()
     await a.close()
@@ -236,9 +236,9 @@ describe('taking somebody off the page', () => {
     await p.owner.sync()
     const epoch = () => p.owner.session.authority!.latest().registers.groups.get('default')!.currentEpoch, first = epoch()
     await p.owner.removeDevice(phone.publicKeyHex)
-    expect([p.owner.isMember(phone.publicKeyHex), p.owner.isMember(laptop.publicKeyHex), epoch()]).toEqual([false, true, first + 1])
+    expect([p.owner.isMember(phone.id), p.owner.isMember(laptop.id), epoch()]).toEqual([false, true, first + 1])
     await p.owner.removePerson('ann')
-    expect([p.owner.isMember(laptop.publicKeyHex), p.owner.isMember(bob.publicKeyHex), epoch()]).toEqual([false, true, first + 2])
+    expect([p.owner.isMember(laptop.id), p.owner.isMember(bob.id), epoch()]).toEqual([false, true, first + 2])
     // The sign-in does not bring her back, a new grant does
     await expect(p.join(createLogIdentity(), 'ann')).rejects.toThrow('AUTHORITY_SELF_ADMISSION_REJECTED')
     await p.owner.grant({ subject: 'acct:ann', role: 'reader' })

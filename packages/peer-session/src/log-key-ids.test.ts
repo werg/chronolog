@@ -1,10 +1,10 @@
 import { MemoryBytesStore } from '@chronolog/records'
 import { describe, expect, it } from 'vitest'
-import { bytesToHex, hexToBytes, principalIdHexSync } from '@chronolog/canonical'
+import { bytesToHex, hexToBytes, principalOf, type KeyHex } from '@chronolog/canonical'
 import type { SignedFact } from '@chronolog/kernel'
 import { LinkKeyIds, PeerFactProtocolError, encodePeerFactMessage, type PeerFactMessage } from './log-peer-facts.js'
 import { LogService, createLog, createLogIdentity } from './log-session.js'
-import { LOG_SIGNAL_MAX_CLOCK_OFFSET_MS, LogSignalAuthorUnknownError, decodeLogSignalFrame, signLogSignalFrame, signalKeyId, type LogSignalFrameFields } from './log-signal-frame.js'
+import { LOG_SIGNAL_MAX_CLOCK_OFFSET_MS, LogSignalAuthorUnknownError, decodeLogSignalFrame, signLogSignalFrame, type LogSignalFrameFields } from './log-signal-frame.js'
 import { LogSignals, type LogSignalsHost } from './log-signals.js'
 
 /**
@@ -17,16 +17,16 @@ const LOG_ID = '1'.repeat(64)
 type Identity = ReturnType<typeof createLogIdentity>
 
 function fields(author: Identity, seq: number, text: string, logId = LOG_ID, issuedAtMs = Date.now()): LogSignalFrameFields {
-  return { logId, author: author.publicKeyHex, session: 'ab'.repeat(16), seq, issuedAtMs, expiresAtMs: issuedAtMs + 30_000, topic: 'chat', to: null, body: { kind: 'clear', text: JSON.stringify(text) } }
+  return { logId, author: author.id, session: 'ab'.repeat(16), seq, issuedAtMs, expiresAtMs: issuedAtMs + 30_000, topic: 'chat', to: null, body: { kind: 'clear', text: JSON.stringify(text) } }
 }
 
 /** A receiving engine whose authority lists `listed` (mutable), and what it delivers. */
-function receiver(listed: Map<string, string>, now: () => number = () => Date.now()) {
+function receiver(listed: Map<string, KeyHex>, now: () => number = () => Date.now()) {
   const me = createLogIdentity()
   const lifetime = new AbortController()
   const host: LogSignalsHost = {
-    logId: LOG_ID, publicKeyHex: me.publicKeyHex, signingSeed: me.signingSeed, lifetime: lifetime.signal, now,
-    mayUseSignals: () => true, isReader: () => true, resolveKey: keyId => listed.get(keyId) ?? null,
+    logId: LOG_ID, id: me.id, publicKeyHex: me.publicKeyHex, signingSeed: me.signingSeed, lifetime: lifetime.signal, now,
+    mayUseSignals: () => true, isReader: () => true, missesKey: () => undefined, heardKey: () => undefined, isListed: () => true, resolveKey: keyId => listed.get(keyId) ?? null,
     seal: async (_topic, text) => ({ kind: 'clear', text }), open: async (_topic, body) => (body.kind === 'clear' ? body.text : null),
     relay: async () => undefined, wakeRelay: () => undefined,
   }
@@ -41,14 +41,14 @@ const settle = () => new Promise(resolve => setTimeout(resolve, 20))
 describe('signal frames by key id', () => {
   it('a listed device names itself by key id: 1,921 bytes less, resolved and verified against the authority', async () => {
     const author = createLogIdentity()
-    const listed = new Map([[signalKeyId(author.publicKeyHex), author.publicKeyHex]])
-    const byKey = signLogSignalFrame(author.signingSeed, fields(author, 1, 'x'))
-    const byId = signLogSignalFrame(author.signingSeed, fields(author, 1, 'x'), { byKeyId: true })
+    const listed = new Map<string, KeyHex>([[author.id, author.publicKeyHex]])
+    const byKey = signLogSignalFrame(author.signingSeed, fields(author, 1, 'x'), author.publicKeyHex)
+    const byId = signLogSignalFrame(author.signingSeed, fields(author, 1, 'x'))
     // The key and its CBOR header (3 bytes) for the id and its header (2 bytes)
     expect(byKey.bytes.byteLength - byId.bytes.byteLength).toBe(1955 - 34)
     const decoded = decodeLogSignalFrame(byId.bytes, LOG_ID, keyId => listed.get(keyId) ?? null)
     expect(decoded.byKeyId).toBe(true)
-    expect(decoded.frame.author).toBe(author.publicKeyHex)
+    expect(decoded.frame.author).toBe(author.id)
     const r = receiver(listed)
     expect(await r.signals.receiveRelayed({ f: byId.bytes })).toBe(true)
     await settle()
@@ -62,45 +62,44 @@ describe('signal frames by key id', () => {
       const relayed: Uint8Array[] = []
       const lifetime = new AbortController()
       const signals = new LogSignals({
-        logId: LOG_ID, publicKeyHex: me.publicKeyHex, signingSeed: me.signingSeed, lifetime: lifetime.signal, now: () => Date.now(),
-        mayUseSignals: () => true, isReader: () => true, resolveKey: keyId => (listedSelf && keyId === signalKeyId(me.publicKeyHex) ? me.publicKeyHex : null),
+        logId: LOG_ID, id: me.id, publicKeyHex: me.publicKeyHex, signingSeed: me.signingSeed, lifetime: lifetime.signal, now: () => Date.now(),
+        mayUseSignals: () => true, isReader: () => true, missesKey: () => undefined, heardKey: () => undefined, isListed: () => listedSelf, resolveKey: () => null,
         seal: async (_topic, text) => ({ kind: 'clear', text }), open: async (_topic, body) => (body.kind === 'clear' ? body.text : null),
         relay: async (_topic, frame) => { relayed.push(frame) }, wakeRelay: () => undefined,
       })
       await signals.send('chat', 'hi')
       expect(relayed).toHaveLength(1)
-      const decoded = decodeLogSignalFrame(relayed[0]!, LOG_ID, keyId => (keyId === signalKeyId(me.publicKeyHex) ? me.publicKeyHex : null))
+      const decoded = decodeLogSignalFrame(relayed[0]!, LOG_ID, keyId => (keyId === me.id ? me.publicKeyHex : null))
       expect(decoded.byKeyId).toBe(listedSelf)
-      expect(decoded.frame.author).toBe(me.publicKeyHex)
+      expect(decoded.frame.author).toBe(me.id)
       lifetime.abort()
     }
   })
 
-  it('an addressed frame goes to the relay with a listed recipient\'s key id, an unlisted one\'s whole key', async () => {
+  it('an addressed frame goes to the relay with its recipient\'s id, whether the caller named the id or the key', async () => {
     const me = createLogIdentity()
     const [member, guest] = [createLogIdentity(), createLogIdentity()]
-    const listed = new Map([me, member].map(i => [signalKeyId(i.publicKeyHex), i.publicKeyHex]))
     const relayed: (string | null)[] = []
     const lifetime = new AbortController()
     const signals = new LogSignals({
-      logId: LOG_ID, publicKeyHex: me.publicKeyHex, signingSeed: me.signingSeed, lifetime: lifetime.signal, now: () => Date.now(),
-      mayUseSignals: () => true, isReader: () => true, resolveKey: keyId => listed.get(keyId) ?? null,
+      logId: LOG_ID, id: me.id, publicKeyHex: me.publicKeyHex, signingSeed: me.signingSeed, lifetime: lifetime.signal, now: () => Date.now(),
+      mayUseSignals: () => true, isReader: () => true, missesKey: () => undefined, heardKey: () => undefined, isListed: () => true, resolveKey: () => null,
       seal: async (_topic, text) => ({ kind: 'clear', text }), open: async (_topic, body) => (body.kind === 'clear' ? body.text : null),
       relay: async (_topic, _frame, to) => { relayed.push(to) }, wakeRelay: () => undefined,
     })
-    await signals.send('chat', 'hi', { to: member.publicKeyHex })
+    await signals.send('chat', 'hi', { to: member.id })
     await signals.send('chat', 'hi', { to: guest.publicKeyHex })
     // 64 hex characters instead of 3,904
-    expect(relayed).toEqual([signalKeyId(member.publicKeyHex), guest.publicKeyHex])
+    expect(relayed).toEqual([member.id, guest.id])
     lifetime.abort()
   })
 
   it('an id the authority does not list is held, taken once the authority lists it, and dropped if it expires first', async () => {
     const author = createLogIdentity()
-    const listed = new Map<string, string>()
+    const listed = new Map<string, KeyHex>()
     let clock = Date.now()
     const r = receiver(listed, () => clock)
-    const early = signLogSignalFrame(author.signingSeed, fields(author, 1, 'early', LOG_ID, clock), { byKeyId: true })
+    const early = signLogSignalFrame(author.signingSeed, fields(author, 1, 'early', LOG_ID, clock))
     expect(await r.signals.receiveRelayed({ f: early.bytes })).toBe(false)
     expect(r.signals.diagnostics().dropped.unknownAuthor).toBe(1)
     // Another authority change that does not list it keeps it held
@@ -108,18 +107,18 @@ describe('signal frames by key id', () => {
     await settle()
     expect(r.heard).toEqual([])
     expect(r.signals.diagnostics().dropped.unknownAuthor).toBe(1)
-    listed.set(signalKeyId(author.publicKeyHex), author.publicKeyHex)
+    listed.set(author.id, author.publicKeyHex)
     r.signals.authorityChanged()
     await settle()
     expect(r.heard).toEqual(['early'])
     expect(r.signals.diagnostics().dropped.unknownAuthor).toBe(0)
     // One that expires while held is not taken when its author is listed later
     const other = createLogIdentity()
-    const late = signLogSignalFrame(other.signingSeed, fields(other, 1, 'late', LOG_ID, clock), { byKeyId: true })
+    const late = signLogSignalFrame(other.signingSeed, fields(other, 1, 'late', LOG_ID, clock))
     expect(await r.signals.receiveRelayed({ f: late.bytes })).toBe(false)
     // Unresolved frames retain the sender clock until the key is known.
     clock += 30_000 + LOG_SIGNAL_MAX_CLOCK_OFFSET_MS
-    listed.set(signalKeyId(other.publicKeyHex), other.publicKeyHex)
+    listed.set(other.id, other.publicKeyHex)
     r.signals.authorityChanged()
     await settle()
     expect(r.heard).toEqual(['early'])
@@ -128,12 +127,12 @@ describe('signal frames by key id', () => {
 
   it('never trusts a resolver: a key that does not hash to the id is unknown, and a listed id signed by another key is forged', async () => {
     const author = createLogIdentity(), mallory = createLogIdentity()
-    const id = signalKeyId(author.publicKeyHex)
-    const frame = signLogSignalFrame(author.signingSeed, fields(author, 1, 'x'), { byKeyId: true })
+    const id = author.id
+    const frame = signLogSignalFrame(author.signingSeed, fields(author, 1, 'x'))
     expect(() => decodeLogSignalFrame(frame.bytes, LOG_ID, () => mallory.publicKeyHex)).toThrow(LogSignalAuthorUnknownError)
     expect(() => decodeLogSignalFrame(frame.bytes, LOG_ID, null)).toThrow(LogSignalAuthorUnknownError)
     // Mallory signs a frame naming the author's id
-    const forged = signLogSignalFrame(mallory.signingSeed, fields(author, 2, 'forged'), { byKeyId: true })
+    const forged = signLogSignalFrame(mallory.signingSeed, fields(author, 2, 'forged'))
     const r = receiver(new Map([[id, author.publicKeyHex]]))
     expect(await r.signals.receiveRelayed({ f: forged.bytes })).toBe(false)
     expect(r.signals.diagnostics().dropped.forged).toBe(1)
@@ -146,10 +145,10 @@ describe('signal frames by key id', () => {
     const service = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
     const owner = createLogIdentity(), stranger = createLogIdentity()
     const { logId } = await createLog(service, { creator: owner })
-    await expect(service.relaySignalFrame(logId, signLogSignalFrame(owner.signingSeed, fields(owner, 1, 'hi', logId), { byKeyId: true }).bytes)).resolves.toMatchObject({ seq: 1 })
-    await expect(service.relaySignalFrame(logId, signLogSignalFrame(stranger.signingSeed, fields(stranger, 1, 'hi', logId), { byKeyId: true }).bytes)).rejects.toThrow('SIGNAL_AUTHOR_UNKNOWN')
+    await expect(service.relaySignalFrame(logId, signLogSignalFrame(owner.signingSeed, fields(owner, 1, 'hi', logId)).bytes)).resolves.toMatchObject({ seq: 1 })
+    await expect(service.relaySignalFrame(logId, signLogSignalFrame(stranger.signingSeed, fields(stranger, 1, 'hi', logId)).bytes)).rejects.toThrow('SIGNAL_AUTHOR_UNKNOWN')
     // By its whole key the stranger is known, and refused for what it is: not a reader
-    await expect(service.relaySignalFrame(logId, signLogSignalFrame(stranger.signingSeed, fields(stranger, 2, 'hi', logId)).bytes)).rejects.toThrow('SIGNAL_UNAUTHORIZED')
+    await expect(service.relaySignalFrame(logId, signLogSignalFrame(stranger.signingSeed, fields(stranger, 2, 'hi', logId), stranger.publicKeyHex).bytes)).rejects.toThrow('SIGNAL_UNAUTHORIZED')
   })
 })
 
@@ -159,14 +158,14 @@ describe('fact lane key ids', () => {
     ({ t: 'facts', d: 'feed', facts: authors.map((a, i) => ({ author: hexToBytes(a), seq: i }) as unknown as SignedFact) })
   const authorsOf = (m: PeerFactMessage) => (m.t === 'facts' ? m.facts.map(f => bytesToHex(f.author)) : [])
 
-  it('a key goes whole once per link, then as its id; the two linked devices\' keys never go whole', () => {
+  it('a key goes whole once per link and direction, then as its id; the other end\'s own never goes whole', () => {
     const self = key(), peer = key(), third = key()
-    const tx = new LinkKeyIds([self, peer]), rx = new LinkKeyIds([peer, self])
+    const tx = new LinkKeyIds({ own: self, peer: principalOf(peer) }), rx = new LinkKeyIds({ own: peer, peer: principalOf(self) })
     const sent = facts([third, third, self, peer, third])
     const first = tx.compress(sent)
-    expect(first.carried).toEqual([third])
-    expect(authorsOf(first.message).map(a => a.length)).toEqual([3904, 64, 64, 64, 64])
-    expect(authorsOf(first.message)[1]).toBe(principalIdHexSync(hexToBytes(third)))
+    expect(first.carried).toEqual([third, self].map(principalOf))
+    expect(authorsOf(first.message).map(a => a.length)).toEqual([3904, 64, 3904, 64, 64])
+    expect(authorsOf(first.message)[1]).toBe(principalOf(third))
     tx.commit(first.carried)
     expect(authorsOf(rx.expand(first.message))).toEqual(authorsOf(sent))
     const again = tx.compress(facts([third]))
@@ -177,15 +176,15 @@ describe('fact lane key ids', () => {
 
   it('an id the link never carried is a violation, and a message that was never sent carried nothing', () => {
     const self = key(), peer = key(), third = key()
-    const rx = new LinkKeyIds([peer, self])
-    const unknown = { t: 'facts', d: 'feed', facts: [{ author: hexToBytes(principalIdHexSync(hexToBytes(third))) }] } as unknown as PeerFactMessage
+    const rx = new LinkKeyIds({ own: peer, peer: principalOf(self) })
+    const unknown = { t: 'facts', d: 'feed', facts: [{ author: hexToBytes(principalOf(third)) }] } as unknown as PeerFactMessage
     expect(() => rx.expand(unknown)).toThrow(PeerFactProtocolError)
     expect(() => rx.expand(unknown)).toThrow('PEER_FACT_KEY_UNKNOWN')
     // Compressed but not committed (it failed to encode): the key still goes whole next time
-    const tx = new LinkKeyIds([self, peer])
+    const tx = new LinkKeyIds({ own: self, peer: principalOf(peer) })
     tx.compress(facts([third]))
     const next = tx.compress(facts([third]))
-    expect(next.carried).toEqual([third])
+    expect(next.carried).toEqual([principalOf(third)])
     expect(authorsOf(rx.expand(next.message))).toEqual([third])
   })
 })

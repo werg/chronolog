@@ -53,7 +53,7 @@ describe('long-history segmented checkpoint compaction soak (10,000 updates)', (
       finality: settlement,
       domains: [{ domain: 'app', isDefaultDomain: true, topics: topicNames }],
     })
-    await admitPrincipal(host, genesis.logId, { admitter: owner, principalHex: readerId.publicKeyHex, role: 'reader' })
+    await admitPrincipal(host, genesis.logId, { admitter: owner, principalHex: readerId.id, role: 'reader' })
 
     const setupCas = new ContentAddressedStore({ store: new MemoryBytesStore() })
     const setup = new LogSession({
@@ -113,7 +113,7 @@ describe('long-history segmented checkpoint compaction soak (10,000 updates)', (
 
     const exported = await writer.session.exportCheckpoint('app')
     expect(exported).not.toBeNull()
-    const headerBytes = new TextEncoder().encode(JSON.stringify(exported!.header)).byteLength
+    const headerBytes = new TextEncoder().encode(JSON.stringify(exported!.base)).byteLength
     // The signer's key, in hex, and little besides
     expect(headerBytes - notaryId.publicKeyHex.length).toBeLessThan(1_024)
 
@@ -153,7 +153,7 @@ describe('long-history segmented checkpoint compaction soak (10,000 updates)', (
     const activeState = await latecomer.query('active', null)
     expect((activeState as { count: number }).count).toBe(TOTAL_UPDATES / topicNames.length)
     const forked = latecomer.session.getEngine('app').clone()
-    expect(latecomer.session.checkpointBaseOf('app')).toMatchObject({ throughMs: exported!.header.throughMs, entryCount: exported!.count })
+    expect(latecomer.session.checkpointBaseOf('app')).toMatchObject({ throughMs: exported!.base.throughMs, entryCount: exported!.count })
     expect(forked.rows().states.raw(one)).toBe(latecomer.session.getEngine('app').rows().states.raw(one))
     expect(loaded()).toEqual(along)
     expect(fetchedHashes.size).toBe(asked)
@@ -167,7 +167,7 @@ describe('long-history segmented checkpoint compaction soak (10,000 updates)', (
     const heapAfterMb = process.memoryUsage().heapUsed / (1024 * 1024)
     expect(bootMs).toBeLessThan(2_000)
     console.log(
-      `[segmented-checkpoint-soak] 10,000 updates across 10 topics | write=${Math.round(writeMs)}ms | header=${headerBytes}B | coldBoot=${Math.round(bootMs)}ms | coldTopicsSkipped=${9 - along.length}/9 | heap=${heapBeforeMb.toFixed(1)}->${heapAfterMb.toFixed(1)}MB`,
+      `[segmented-checkpoint-soak] 10,000 updates across 10 topics | write=${Math.round(writeMs)}ms | base=${headerBytes}B | coldBoot=${Math.round(bootMs)}ms | coldTopicsSkipped=${9 - along.length}/9 | heap=${heapBeforeMb.toFixed(1)}->${heapAfterMb.toFixed(1)}MB`,
     )
   }, STANDS_STILL_MS)
 })

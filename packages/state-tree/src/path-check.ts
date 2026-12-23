@@ -13,9 +13,9 @@
 import {
   areSignerChanges, askSigners, isSignersWord, MAX_SIGNERS, saySigners, type SignerChange, type SignerList, type Signers, type SignersState, type SignersWord,
 } from '@chronolog/authority/signers'
-import { bytesToHex, compareBytes, sameStep, type StepName } from '@chronolog/canonical'
+import { authorId, bytesToHex, compareBytes, hexToBytes, sameStep, type StepName } from '@chronolog/canonical'
 import { verifyMLDSA65Sync } from '@chronolog/crypto'
-import { authorId, copiesRootBy, copyBySealing, entriesMessage, entryId, readVote, shownPartRoot, type EntryHead, type EntryPart, type EntrySeal, type ShownPart } from '@chronolog/kernel'
+import { copiesRootBy, copyBySealing, entriesMessage, entryId, readVote, shownPartRoot, type EntryHead, type EntryPart, type EntrySeal, type ShownPart } from '@chronolog/kernel'
 import { type Answer, check } from './check.js'
 import type { Path } from './value.js'
 
@@ -175,6 +175,8 @@ export function walkSteps(from: LogSigners, steps: readonly ShownStep[], through
 export interface RootAnswer extends Omit<PathAnswer, 'answer' | 'signers'> {
   /** The root of its state (docs/STATE_TREE.md §2). */
   readonly root: Uint8Array
+  /** The hash of what signers with enough weight say they made of that state, or null: that some name none, or another, takes nothing from the root. */
+  readonly picture: Uint8Array | null
 }
 
 /** The root that `votes` stand for, by who signs for the log now. `seenMs`: how new one was that was seen before. Throws if they aren't enough, or one is wrong. */
@@ -183,6 +185,7 @@ export function checkRoot({ log, signers: { step }, lists }: LogSigners, domain:
   if (list === undefined) throw new PathError('PATH_TOO_FEW', 'nobody signs roots here')
   const no = (reason: string) => new PathError('PATH_VOTE', reason)
   const keys: Record<string, number> = {}
+  const pictures = new Map<string, number>()
   let agreed: { readonly through: number; readonly authority: number; readonly root: Uint8Array } | undefined
   for (const vote of votes) {
     const by = bytesToHex(vote.head.by), signer = Object.hasOwn(list.signers, by) ? list.signers[by]! : null
@@ -197,12 +200,14 @@ export function checkRoot({ log, signers: { step }, lists }: LogSigners, domain:
     if (agreed !== undefined && (root.through !== agreed.through || root.authority !== agreed.authority || compareBytes(root.root, agreed.root) !== 0)) throw no('they do not agree on one root')
     agreed = root
     keys[by] = signer.weight
+    if (root.picture !== undefined) { const hash = bytesToHex(root.picture); pictures.set(hash, (pictures.get(hash) ?? 0) + signer.weight) }
   }
   const sum = (weights: readonly number[]): number => weights.reduce((a, b) => a + b, 0), weight = sum(Object.values(keys))
   if (agreed === undefined || weight < list.need) throw new PathError('PATH_TOO_FEW', `signed with weight ${weight}, and it takes ${list.need}`)
   if (agreed.through < seenMs) throw new PathError('PATH_OLDER', 'an answer before was newer')
+  const picture = [...pictures].find(([, by]) => by >= list.need)?.[0]
   return {
-    root: agreed.root,
+    root: agreed.root, picture: picture === undefined ? null : hexToBytes(picture),
     signedBy: { keys, weight, need: list.need, all: sum(Object.values(list.signers).map(s => s.weight)) },
     asOf: { throughMs: agreed.through, authorityMs: agreed.authority },
     step: { number: step.number, hash: step.hash },
@@ -211,6 +216,6 @@ export function checkRoot({ log, signers: { step }, lists }: LogSigners, domain:
 
 /** Checks all of it and gives the answer with whom it rests on. Throws if anything is wrong or missing. */
 export function checkPath({ from, domain, path, seen }: PathQuestion, { steps, votes, proof }: PathEvidence): PathAnswer {
-  const signers = walkSteps(from, steps, seen?.step), { root, ...rest } = checkRoot(signers, domain, votes, seen?.throughMs)
+  const signers = walkSteps(from, steps, seen?.step), { root, picture: _, ...rest } = checkRoot(signers, domain, votes, seen?.throughMs)
   return { answer: check(root, path, proof), ...rest, signers }
 }

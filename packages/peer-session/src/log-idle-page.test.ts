@@ -38,7 +38,7 @@ function countingStore(): { readonly store: MemoryBytesStore; readonly calls: Ma
   return { store, calls }
 }
 
-type Watchers = Set<{ logId: string; signerId: string; push: (signals: readonly RelayedSignal[]) => void }>
+type Watchers = Set<{ logId: string; signerHex: string; push: (signals: readonly RelayedSignal[]) => void }>
 
 /** A member's connection: every call counted (relay frames and stream upgrades too), its pushed stream held open. */
 function meteredHost(service: LogService, watchers: Watchers, calls: Map<string, number>, sockets: { open: number }): LogServiceApi {
@@ -59,7 +59,7 @@ function meteredHost(service: LogService, watchers: Watchers, calls: Map<string,
       onSignals(first)
       let cursor = first.cursor
       const w = {
-        logId: request.logId, signerId: first.signerId,
+        logId: request.logId, signerHex: first.signerHex,
         push: (signals: readonly RelayedSignal[]) => {
           cursor = Math.max(cursor, ...signals.map(x => x.seq))
           setTimeout(() => onSignals({ ring: first.ring, cursor, signals }), 0)
@@ -86,7 +86,7 @@ describe('an idle page', () => {
     await setup.bootFromHost()
     const module = `cas:sha256-${await cas.put(utf8(PROGRAM), [], 'public')}`
     expect((await setup.bindTopic({ domain: 'feed', topic: 'feed', module, initialState: [] })).ok).toBe(true)
-    for (let i = 1; i < MEMBERS; i++) await admitPrincipal(service, genesis.logId, { admitter: identities[0]!, principalHex: identities[i]!.publicKeyHex, role: 'writer' })
+    for (let i = 1; i < MEMBERS; i++) await admitPrincipal(service, genesis.logId, { admitter: identities[0]!, principalHex: identities[i]!.id, role: 'writer' })
     // Load the modules a session uses in real time, before the simulated clock starts
     const warm = await LogApplicationSession.open({ genesis, identity: identities[0]!, host: service, store: new MemoryBytesStore(), syncIntervalMs: 0 })
     await warm.close()
@@ -99,7 +99,7 @@ describe('an idle page', () => {
     const network = createMemoryRtcNetwork()
     const watchers: Watchers = new Set()
     service.signalListener = (logId, signal) => {
-      for (const w of watchers) if (w.logId === logId && signal.from !== w.signerId && (signal.to === null || signal.to === w.signerId)) w.push([signal])
+      for (const w of watchers) if (w.logId === logId && signal.from !== w.signerHex && (signal.to === null || signal.to === w.signerHex)) w.push([signal])
     }
     const hostCalls = new Map<string, number>()
     const sockets = { open: 0 }
@@ -166,7 +166,7 @@ describe('an idle page', () => {
     await setup.bootFromHost()
     const module = `cas:sha256-${await cas.put(utf8(PROGRAM), [], 'public')}`
     expect((await setup.bindTopic({ domain: 'feed', topic: 'feed', module, initialState: [] })).ok).toBe(true)
-    await admitPrincipal(service, genesis.logId, { admitter: owner, principalHex: member.publicKeyHex, role: 'writer' })
+    await admitPrincipal(service, genesis.logId, { admitter: owner, principalHex: member.id, role: 'writer' })
     // The service's notices are kept here and handed to the member by the test, one at a time
     const notices: RelayedSignal[] = []
     service.signalListener = (_logId, signal) => { if (signal.topic === LOG_CHANGED_SIGNAL) notices.push(signal) }

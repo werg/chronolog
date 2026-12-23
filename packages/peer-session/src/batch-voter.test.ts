@@ -1,8 +1,8 @@
 import { readFile } from 'node:fs/promises'
 import { beforeAll, describe, expect, it } from 'vitest'
-import { bytesToHex, hexToBytes, NO_STEP } from '@chronolog/canonical'
+import { bytesToHex, hexToBytes, NO_STEP, principalOf } from '@chronolog/canonical'
 import { signMLDSA65Sync } from '@chronolog/crypto'
-import { authorId } from '@chronolog/kernel'
+import { } from '@chronolog/kernel'
 import { PROTOCOL_ENGINE_MANIFESTS } from '@chronolog/materializer/protocol-artifacts'
 import type { ProtocolEngineFactory } from '@chronolog/materializer/protocol-engine'
 import { createWasiProtocolEngine } from '@chronolog/materializer/protocol-wasi'
@@ -60,7 +60,7 @@ const spoke = (net: Net, member: number): boolean => net.sent.some(s => s.from =
 
 /** The member that proposes first at `height`, and the others after it. */
 function inTurn(net: Net, height = 1): number[] {
-  const byId = net.members.map(m => ({ index: m.index, id: bytesToHex(authorId('ml-dsa-65', hexToBytes(keys[m.index]!.key))) })).sort((a, b) => a.id < b.id ? -1 : 1), size = byId.length
+  const byId = net.members.map(m => ({ index: m.index, id: principalOf(keys[m.index]!.key) })).sort((a, b) => a.id < b.id ? -1 : 1), size = byId.length
   const first = firstToPropose(net.committee, { under: NO_STEP, topic: null, after: hexToBytes(net.members[0]!.chain.head), from: 0 }, { from: 0, signers: byId.map(m => m.id) }, height - 1)
   return byId.map((_, i) => byId[(first + i) % size]!.index)
 }

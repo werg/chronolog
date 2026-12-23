@@ -25,7 +25,7 @@ import {
   type SignersState,
   type SignersWord,
 } from '@chronolog/authority'
-import { bytesToHex, principalIdOfKeyHex, hexToBytes, type StepName } from '@chronolog/canonical'
+import { bytesToHex, principalOf, hexToBytes, type StepName } from '@chronolog/canonical'
 import { encodeKernelCbor, decodeKernelCbor } from '@chronolog/kernel'
 import type { AuthorityRegisters, FinalitySegment } from './datalog-authority.js'
 import type { VerifierBinding } from './log-session-types.js'
@@ -44,6 +44,10 @@ export interface GenesisSigners {
   /** Who counts the days (the host's key, where the log has a host). */
   readonly by: string | null
   readonly waitMs: number
+  /** Null: one owner has the log. A number: a group has it, and as many of `devices` make a step at once (`Signers.need`). Then there are no proofs, no helpers and nobody who counts days. */
+  readonly need: number | null
+  /** Who signs the roots of its state, and how many of them are needed: each key counts once. The creator alone, unless something else is said. */
+  readonly roots: { readonly keys: readonly string[]; readonly quorum: SignerList['settings']['quorum'] }
   /** Home's list of its owners' keys; empty: the log has none. */
   readonly list: readonly string[]
 }
@@ -52,20 +56,20 @@ export type SignersAssertion =
   | { readonly relation: 'signers_ask'; readonly changes: readonly SignerChange[]; readonly step: StepName }
   | { readonly relation: 'signers_say'; readonly ask: string; readonly word: SignersWord; readonly step: StepName }
 
-/** A key's id, by which it stands in the lists. */
-export const signerId = (keyHex: string): string => principalIdOfKeyHex(keyHex)
-
 export const genesisSigners = (creatorKeyHex: string, hostKeyHex?: string, given: Partial<GenesisSigners> = {}): GenesisSigners => ({
-  devices: [signerId(creatorKeyHex)], proofs: {}, helpers: null, by: hostKeyHex === undefined ? null : signerId(hostKeyHex), waitMs: USUAL_WAIT_MS, list: [], ...given,
+  devices: [principalOf(creatorKeyHex)], proofs: {}, helpers: null, by: hostKeyHex === undefined || typeof given.need === 'number' ? null : principalOf(hostKeyHex), waitMs: USUAL_WAIT_MS, need: null, roots: { keys: [principalOf(creatorKeyHex)], quorum: USUAL_LIST.quorum }, list: [], ...given,
 })
 
 /** Why a log can't begin with these, or null. */
 export function genesisSignersProblem(v: unknown): string | null {
   const keys = (list: unknown): boolean => Array.isArray(list) && list.length <= MAX_SIGNERS && list.every((k, i) => isSignerKey(k) && list.indexOf(k) === i)
-  if (v === null || typeof v !== 'object' || Object.keys(v).sort().join() !== 'by,devices,helpers,list,proofs,waitMs') return 'devices, proofs, helpers, by, waitMs and list'
-  const { devices, proofs, helpers, by, waitMs, list } = v as Record<keyof GenesisSigners, unknown>
-  if (!keys(devices) || !keys(list) || !areSignerChanges([{ proofs, helpers }, { by, waitMs }])) return 'keys are named by their ids, and the wait is a number of milliseconds'
-  return signersProblem({ devices: Object.fromEntries((devices as string[]).map(key => [key, 0])), proofs, helpers, by, waitMs } as Omit<Signers, 'step'>, new Map())
+  if (v === null || typeof v !== 'object' || Object.keys(v).sort().join() !== 'by,devices,helpers,list,need,proofs,roots,waitMs') return 'devices, proofs, helpers, by, waitMs, need, roots and list'
+  const { devices, proofs, helpers, by, waitMs, need, roots, list } = v as Record<keyof GenesisSigners, unknown>
+  if (roots === null || typeof roots !== 'object' || Object.keys(roots).sort().join() !== 'keys,quorum') return 'roots are signed by keys, of which a quorum is needed'
+  const signing = roots as GenesisSigners['roots']
+  if (!keys(devices) || !keys(signing.keys) || !keys(list) || !areSignerChanges([{ proofs, helpers }, { by, waitMs }, { need }, { list: 'roots', settings: { ...USUAL_LIST, quorum: signing.quorum } }])) return 'keys are named by their ids, the wait is a number of milliseconds, need a number or null, and a quorum all, any, the majority or a number'
+  if (signing.keys.length === 0 || (typeof signing.quorum === 'number' && signing.quorum > signing.keys.length)) return 'too few keys sign the roots'
+  return signersProblem({ devices: Object.fromEntries((devices as string[]).map(key => [key, 0])), proofs, helpers, by, waitMs, need } as Omit<Signers, 'step' | 'former'>, new Map([['roots', equals('roots', signing.keys, signing.quorum)]]))
 }
 
 const sameBytes = (a: unknown, b: unknown): boolean => bytesToHex(encodeKernelCbor(a)) === bytesToHex(encodeKernelCbor(b))
@@ -83,7 +87,7 @@ function firstClosers(finality: VerifierBinding, creator: string): SignerList | 
   if (policy === null) return null
   const signers = Object.fromEntries([
     ...(policy.roles.includes('owner') ? [[creator, policy.roleWeight] as const] : []),
-    ...policy.keys.map(key => [signerId(key), policy.weights.get(key)!] as const),
+    ...policy.keys.map(key => [key, policy.weights.get(key)!] as const),
   ].map(([key, weight]) => [key, { weight, until: NO_END, since: 0 }]))
   const list = signerList(finality.verifier, { ...USUAL_LIST, quorum: policy.quorum, liars: policy.equivocators ?? 0 }, signers)
   if (typeof list === 'string') throw new Error(`GENESIS_SIGNERS_INVALID: ${list}`)
@@ -93,12 +97,13 @@ function firstClosers(finality: VerifierBinding, creator: string): SignerList | 
 /**
  * The rows a log begins with. The first domain is the authority's: it stands for all that say nothing else.
  *
- * Roots are the creator's alone, whoever closes: a new device believes nothing but the genesis at first, and with a service on the
- * list the service could show it anything. Others come in by steps. Where a domain has an order, whoever orders signs its roots.
+ * Roots are the creator's alone unless the genesis names others, whoever closes: a new device believes nothing but the genesis at first,
+ * and with a service on the list the service could show it anything. Others come in by steps. The list counts for every domain, also one
+ * with an order: whether a batch counts is for those who order, and what the state is after it for this list.
  */
 export function seedSigners(regs: AuthorityRegisters, genesis: { readonly creatorPublicKeyHex: string; readonly signers: GenesisSigners; readonly domains?: readonly { readonly domain: string; readonly finality: VerifierBinding }[] }): void {
-  const { devices, proofs, helpers, by, waitMs, list } = genesis.signers, creator = signerId(genesis.creatorPublicKeyHex)
-  const lists: [string, SignerList][] = [['roots', equals('roots', [creator], USUAL_LIST.quorum)]]
+  const { devices, proofs, helpers, by, waitMs, need, roots, list } = genesis.signers, creator = principalOf(genesis.creatorPublicKeyHex)
+  const lists: [string, SignerList][] = [['roots', equals('roots', roots.keys, roots.quorum)]]
   const [first, ...rest] = genesis.domains ?? []
   for (const { domain, finality } of first === undefined ? [] : [first, ...rest]) {
     if (domain !== first!.domain && sameBytes(finality, first!.finality)) continue
@@ -106,16 +111,17 @@ export function seedSigners(regs: AuthorityRegisters, genesis: { readonly creato
     if (closers !== null) lists.push([domain === first!.domain ? 'closings' : `closings:${domain}`, closers])
   }
   if (list.length > 0) lists.push(['list', equals('list', list, 'any')])
-  regs.signers = firstSigners({ devices: Object.fromEntries(devices.map(key => [key, 0])), proofs, helpers, by, waitMs }, lists, { lists: regs.signerLists })
+  regs.signers = firstSigners({ devices: Object.fromEntries(devices.map(key => [key, 0])), proofs, helpers, by, waitMs, need }, lists, { lists: regs.signerLists })
 }
 
 /** `author` (a key's id) asks or answers in the fact `id`, on the caller's own copy of the registers. */
 export function applySigners(log: string, regs: AuthorityRegisters, id: string, author: string, a: SignersAssertion, at: number): SignersOutcome | SignersRefusal {
   const state: SignersState = { signers: regs.signers, lists: regs.signerLists, ended: regs.signersEnded, steps: regs.signerSteps, asks: regs.signersAsks }
   const orders = orderingIds(regs)
-  const kindOf: KeyKind = key => {
-    const hex = regs.devices.get(`pid:${key}`)
-    return orders.has(key) ? 'orders' : hex === undefined || regs.revoked.has(hex) ? null : regs.keyringScopes.has(hex) ? 'keyring' : 'device'
+  const kindOf: KeyKind = (key, beside = []) => {
+    const id = principalOf(key), account = regs.accounts.get(id)
+    return orders.has(id) ? 'orders' : !regs.devices.has(id) || regs.revoked.has(id) ? null : regs.keyringScopes.has(id) ? 'keyring'
+      : account !== undefined && beside.some(other => regs.accounts.get(principalOf(other)) === account) ? 'again' : 'device'
   }
   const out = a.relation === 'signers_ask'
     ? askSigners(log, state, id, author, a.changes, a.step, at, kindOf)
@@ -124,11 +130,12 @@ export function applySigners(log: string, regs: AuthorityRegisters, id: string, 
   return out
 }
 
+/** The ids of the keys that order in these segments. */
 const orderersOf = (segments: readonly FinalitySegment[]): string[] =>
-  segments.flatMap(({ verifier: { policy } }) => (isSequencePolicy(policy) ? sequenceMembers(policy).map(m => m.key) : []))
+  segments.flatMap(({ verifier: { policy } }) => (isSequencePolicy(policy) ? sequenceMembers(policy).map(m => principalOf(m.key)) : []))
 
 /** The ids of all keys that order a domain or did. */
-const orderingIds = (regs: AuthorityRegisters): ReadonlySet<string> => new Set([...regs.domainFinality.values()].flatMap(orderersOf).map(signerId))
+const orderingIds = (regs: AuthorityRegisters): ReadonlySet<string> => new Set([...regs.domainFinality.values()].flatMap(orderersOf))
 
 /** Segments with `segment` appended; a later change from the same position replaces the earlier one. */
 export function withSegment<S extends { readonly from: number }>(segments: readonly S[], segment: S): readonly S[] {

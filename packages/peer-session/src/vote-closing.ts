@@ -45,7 +45,7 @@ export type ClosingQuestion = Pick<VoteQuestion, 'policy' | 'segments' | 'signer
  */
 export type ClosingProblem = 'voters' | 'before' | 'votes' | 'entries' | 'span' | 'few' | 'invalid'
 
-function stretch(q: ClosingQuestion, throughMs: number): { readonly seg: SignerSegment; readonly first: number } | ClosingProblem {
+function stretch(q: ClosingQuestion, throughMs: number): { readonly seg: SignerSegment<string>; readonly first: number } | ClosingProblem {
   if (Math.max(q.from, throughMs) > q.signersKnownThrough) return 'voters'
   const at = q.segments.findLastIndex(s => s.from <= q.from), seg = q.segments[at]
   if (seg === undefined || throughMs >= (q.segments[at + 1]?.from ?? Number.POSITIVE_INFINITY)) return 'span'

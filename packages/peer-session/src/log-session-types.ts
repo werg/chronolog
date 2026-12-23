@@ -1,4 +1,5 @@
 import type { defaultTrackRule } from './release-track.js'
+import type { PrincipalId } from '@chronolog/canonical'
 import type { EarlierVotes } from './log-session-checkpoint-format.js'
 import type { ShownEntry, ShownStep } from '@chronolog/state-tree/path-check'
 import type { ExportedViewCut, QuorumState } from './log-signatures.js'
@@ -422,7 +423,7 @@ export interface RelayedSignal {
   }
   readonly seq: number
   /**
-   * The sender's key id (`signalKeyId`, 64 hex: its principal id), as the relay read it from the
+   * The id of the sender's key, as the relay read it from the
    * frame; or the service's own, for its notices. Receivers verify the frame, never this field.
    */
   readonly from: string
@@ -654,13 +655,14 @@ export interface DomainCandidate extends CandidateState {
 export interface ImportedCommand {
   readonly factId: string
   readonly authorTimeMs: number | null
-  readonly importerHex: string
+  readonly importerHex: PrincipalId
 }
 
 export interface FoldedCommand {
   readonly domain: string
   readonly factId: string
-  readonly authorHex: string
+  /** Who wrote it, by the id of their key. */
+  readonly authorHex: PrincipalId
   readonly authorTimeMs: number | null
   /** The request it carries, as programs see it (`tx.operationId`): the fact's signed command id, else its intent id. */
   readonly operationId: string
@@ -936,7 +938,8 @@ export interface PendingOutboxItem {
 export interface SettledCommand {
   readonly domain: string
   readonly factId: string
-  readonly authorHex: string
+  /** Who wrote it, by the id of their key. */
+  readonly authorHex: PrincipalId
   readonly authorTimeMs: number | null
   /**
    * The account a guest write's sign-in credential names, as the fact carries it (whether it held is
@@ -1027,7 +1030,7 @@ export interface DomainFinality {
   /** The signers for the next time to finalize. */
   readonly signers: readonly string[]
   /** Signers whose votes would move the cut. */
-  readonly waitingOn: readonly string[]
+  readonly waitingOn: readonly PrincipalId[]
   /**
    * What this device lacks to decide anything past the domain's base: `authority-history`, the
    * authority's facts behind the authority checkpoint it started from. Until it has them nothing

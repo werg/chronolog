@@ -142,7 +142,7 @@ describe('wasi-proc-v3 end-to-end on LogApplicationSession', () => {
       creator: alice, creatorAccountId: 'alice',
       domains: [{ domain: 'os', isDefaultDomain: true, topics: ['vfs', 'tool'] }],
     })
-    await admitPrincipal(host, genesis.logId, { admitter: alice, principalHex: bob.publicKeyHex, role: 'writer', accountId: 'bob' })
+    await admitPrincipal(host, genesis.logId, { admitter: alice, principalHex: bob.id, role: 'writer', accountId: 'bob' })
 
     const open = async (id: typeof alice, policy: { mode: 'execute' } | { mode: 'trust'; trustedSigners: Set<string>; threshold: number }, attest: boolean) => {
       const app = await LogApplicationSession.open({
@@ -375,7 +375,7 @@ export default {
     const genesis = await createLog(host, { finality: quickFinality(host), creator: alice, creatorAccountId: 'alice',
       domains: [{ domain: 'os', isDefaultDomain: true, topics: ['vfs', 'tool', 'plain'] }],
     })
-    await admitPrincipal(host, genesis.logId, { admitter: alice, principalHex: bob.publicKeyHex, role: 'writer', accountId: 'bob' })
+    await admitPrincipal(host, genesis.logId, { admitter: alice, principalHex: bob.id, role: 'writer', accountId: 'bob' })
     const open = async (id: typeof alice, policy: { mode: 'execute' } | { mode: 'trust'; trustedSigners: Set<string>; threshold: number }, attest: boolean) => {
       const app = await LogApplicationSession.open({ genesis, identity: id, host, store: new MemoryBytesStore(), syncIntervalMs: 0, derive: { policy, attest } })
       context.onTestFinished(() => app.close())
@@ -455,7 +455,7 @@ export default {
       domains: [{ domain: 'os', privacy: { content: { group } }, isDefaultDomain: true, topics: ['vfs', 'tool'] }],
       initialGroups: [groupEpoch(group, epochKey)],
     })
-    await admitPrincipal(host, genesis.logId, { admitter: alice, principalHex: bob.publicKeyHex, role: 'writer', accountId: 'bob' })
+    await admitPrincipal(host, genesis.logId, { admitter: alice, principalHex: bob.id, role: 'writer', accountId: 'bob' })
 
     // Track every hash sent to host.putContent / host.getContent so we can prove zero private hashes leak
     const hostPutHashes = new Set<string>()
@@ -601,7 +601,7 @@ export default {
       ],
       initialGroups: [groupEpoch(groupA, keyA1), groupEpoch(groupB, keyB1)],
     })
-    await admitPrincipal(host, genesis.logId, { admitter: alice, principalHex: bob.publicKeyHex, role: 'writer', accountId: 'bob' })
+    await admitPrincipal(host, genesis.logId, { admitter: alice, principalHex: bob.id, role: 'writer', accountId: 'bob' })
 
     const open = async (id: typeof alice, includeKey2 = false) => {
       const app = await LogApplicationSession.open({

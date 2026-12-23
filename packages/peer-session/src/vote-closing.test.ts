@@ -49,9 +49,9 @@ function run(seed: number, o: Setting) {
   const rnd = random(seed), int = (n: number) => Math.floor(rnd() * n), some = <T>(list: readonly T[], p: number) => list.filter(() => rnd() < p)
   const names = Array.from({ length: o.honest + o.liars }, (_, i) => hash(['voter', i])), honest = names.slice(0, o.honest), liars = names.slice(o.honest)
   const policy = { quorum: 'majority', equivocators: o.reckoned } as const, left = o.change?.leaves === 'liar' ? names.length - 1 : 1
-  const but = (from: number, away: number | null): SignerSegment => ({ from, signers: names.filter((_, i) => i !== away), ...(o.weights === undefined ? {} : { weights: o.weights.filter((_, i) => i !== away) }) })
+  const but = (from: number, away: number | null): SignerSegment<string> => ({ from, signers: names.filter((_, i) => i !== away), ...(o.weights === undefined ? {} : { weights: o.weights.filter((_, i) => i !== away) }) })
   const segments = o.change === undefined ? [but(Number.NEGATIVE_INFINITY, null)] : [but(Number.NEGATIVE_INFINITY, 0), but(o.change.at, left)]
-  const weightOf = (seg: SignerSegment, who: readonly string[]) => seg.signers.reduce((w, by, i) => who.includes(by) ? w + (seg.weights?.[i] ?? 1) : w, 0)
+  const weightOf = (seg: SignerSegment<string>, who: readonly string[]) => seg.signers.reduce((w, by, i) => who.includes(by) ? w + (seg.weights?.[i] ?? 1) : w, 0)
   const facts = Array.from({ length: 5 }, (_, n): HeldCopy => ({ id: hash(['fact', n]), t: 5 + int(60) })), last = 70
   const post = new Map<number, (() => void)[]>()
   const later = (at: number, act: () => void) => { const due = post.get(at); if (due === undefined) post.set(at, [act]); else due.push(act) }
@@ -228,7 +228,7 @@ describe('voters that lie, vote ahead and keep votes back', () => {
 })
 
 describe('a closing', () => {
-  const voters = ['a', 'b', 'c', 'd'].map(n => hash(n)).sort(), [a, b, c, d] = voters as [string, string, string, string], X = hash('x'), T = 100, seg: SignerSegment = { from: Number.NEGATIVE_INFINITY, signers: voters }
+  const voters = ['a', 'b', 'c', 'd'].map(n => hash(n)).sort(), [a, b, c, d] = voters as [string, string, string, string], X = hash('x'), T = 100, seg: SignerSegment<string> = { from: Number.NEGATIVE_INFINITY, signers: voters }
   const says = (by: string, lists: readonly Listing[], closed: number | null = T) => vote(by, null, 200, lists, closed), yes: Listing[] = [[X, 40]]
   const ask = (votes: readonly Vote[], more: Partial<ClosingQuestion> = {}): ClosingQuestion => {
     const book = new VoteBook()

@@ -462,7 +462,7 @@ export class LogAuthorityView {
 
   /** The account member device `deviceHex` signed in as at `cutTimeMs`, if any. */
   account(deviceHex: string, cutTimeMs: number): string | undefined {
-    return this.atTime(cutTimeMs).registers.accounts.get(deviceHex)
+    return this.atTime(cutTimeMs).registers.accountOf(deviceHex)
   }
 
   /** Whether the fact or entry `id` of `domain` was withdrawn (`withdraw`) as of `cutTimeMs` (now, where absent). */

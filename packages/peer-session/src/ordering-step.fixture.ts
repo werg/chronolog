@@ -1,6 +1,6 @@
-import { bytesToHex, type StepName } from '@chronolog/canonical'
+import { bytesToHex, principalOf, type StepName } from '@chronolog/canonical'
 import { computeFactId, encodeKernelCbor, type SignedFact } from '@chronolog/kernel'
-import { signerId, type GenesisSigners } from './authority-signers.js'
+import type { GenesisSigners } from './authority-signers.js'
 import { AUTHORITY_DOMAIN, createAuthorityFact, type AuthorityAssertion } from './datalog-authority.js'
 import { createLogIdentity, type LogPrincipalIdentity } from './log-session-identity.js'
 import type { LogSession } from './log-session.js'
@@ -16,7 +16,7 @@ export function passkeyOf(owner: Pick<LogPrincipalIdentity, 'signingSeed'>): Log
 }
 
 /** What the genesis says of who signs, where the owner's passkey and only device make a step together. */
-export const withPasskey = (owner: Pick<LogPrincipalIdentity, 'signingSeed'>): Partial<GenesisSigners> => ({ proofs: { [signerId(passkeyOf(owner).publicKeyHex)]: 'passkey' } })
+export const withPasskey = (owner: Pick<LogPrincipalIdentity, 'signingSeed'>): Partial<GenesisSigners> => ({ proofs: { [principalOf(passkeyOf(owner).publicKeyHex)]: 'passkey' } })
 
 /** The two facts by which the owner's device and passkey name who orders after the step `last`. */
 export function stepFacts(logId: string, owner: LogPrincipalIdentity, last: StepName, orders: Readonly<Record<string, VerifierBinding>>, atMs: number): readonly [SignedFact, SignedFact] {

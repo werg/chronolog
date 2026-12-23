@@ -14,7 +14,7 @@ export interface PlaceVote { readonly id: string; readonly by: string; readonly 
 
 export interface PlaceAsked {
   readonly policy: VotePolicy
-  readonly segment: SignerSegment
+  readonly segment: SignerSegment<string>
   readonly topic: string
   /** The last entry before the place; null at the start of the history. */
   readonly last: TopicEntry | null

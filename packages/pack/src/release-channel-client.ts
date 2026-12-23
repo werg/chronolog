@@ -7,7 +7,7 @@ import { canonicalJson, type JsonValue } from '@chronolog/protocol'
  * public on public channels or one shared private key-group domain on private org channels) so
  * multi-topic `applyFrom` promotions transact atomically.
  */
-import { bytesToHex, sha256Sync, utf8 } from '@chronolog/canonical'
+import { bytesToHex, sha256Sync, utf8, principalOf } from '@chronolog/canonical'
 import type {
   DomainLogGenesis,
   ExportedViewCut,
@@ -176,6 +176,7 @@ export class ReleaseChannelClient {
     await this.session.sync()
   }
 
+  /** The people named, by their keys or the ids of these. */
   async configure(config: {
     readonly maintainers?: readonly string[]
     readonly quorumThreshold?: number
@@ -184,7 +185,12 @@ export class ReleaseChannelClient {
     readonly requiredStagingVerifiers?: readonly string[]
     readonly streams?: readonly string[]
   }): Promise<void> {
-    await this.#write('configure', config)
+    const ids = (who: readonly string[] | undefined) => who?.map(principalOf)
+    const { maintainers, builders, requiredStagingVerifiers } = config
+    await this.#write('configure', {
+      ...config, ...(maintainers && { maintainers: ids(maintainers) }), ...(builders && { builders: ids(builders) }),
+      ...(requiredStagingVerifiers && { requiredStagingVerifiers: ids(requiredStagingVerifiers) }),
+    })
   }
 
   async recordBuild(input: {

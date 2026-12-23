@@ -297,7 +297,7 @@ export interface QuickJsSandboxOptions {
   readonly auditMode?: boolean
 }
 
-/** A domain fold's topic and author heads; authors by principal id (`authorHeadKey`), asked by public key or principal id. */
+/** A domain fold's topic and author heads; authors by the ids of their keys. */
 export type InvocationFoldHeads = DomainFoldHeads
 
 /** A history lookup a page-log fold cannot answer: the program gets it as an ordinary error. */
@@ -2179,7 +2179,7 @@ export class QuickJsSandbox {
                 dbRoot,
                 cas,
                 partition: input.casPartition,
-                actor: input.tx?.author ?? '0'.repeat(3904),
+                actor: input.tx?.author ?? '0'.repeat(64),
                 opId: input.tx?.opId ?? '0'.repeat(64),
                 ...(input.tx?.factId === undefined ? {} : { factId: input.tx.factId }),
                 opTimeMs: BigInt(input.tx?.authorTimestampMs ?? 0),

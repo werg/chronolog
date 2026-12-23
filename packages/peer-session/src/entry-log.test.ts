@@ -1,5 +1,5 @@
-import { bytesToHex, hexToBytes } from '@chronolog/canonical'
-import { authorId, encodeEntry, encodeSentEntry, entryContents, entryCopy, entryId, entryRoot, sealEntries, type EntryHead, type EntryPart } from '@chronolog/kernel'
+import { authorId, bytesToHex, hexToBytes } from '@chronolog/canonical'
+import { encodeEntry, encodeSentEntry, entryContents, entryCopy, entryId, entryRoot, sealEntries, type EntryHead, type EntryPart } from '@chronolog/kernel'
 import { MemoryBytesStore, type BytesStore } from '@chronolog/records'
 import { describe, expect, it, onTestFinished } from 'vitest'
 import { sealFor, votedOn, votesDomain } from './entry-log.js'

@@ -83,7 +83,7 @@ describe('End-to-End Log Service & Session Acceptance Suite', () => {
       group: groupId,
       epoch: 1,
       epochKey: epoch1Key,
-      recipientPublicKeyHex: owner.publicKeyHex,
+      recipientHex: owner.id,
       recipientWrapPublicKey: owner.wrapPublicKey,
     })
     expect(ownerLb.suite).toBe('hpke-mlkem768-aes256gcm')
@@ -105,7 +105,7 @@ describe('End-to-End Log Service & Session Acceptance Suite', () => {
       group: groupId,
       epoch: 1,
       epochKey: epoch1Key,
-      recipientPublicKeyHex: owner.publicKeyHex,
+      recipientHex: owner.id,
       recipientWrapPublicKey: owner.wrapPublicKey,
     })
     const bobBox = await sealGroupLockbox({
@@ -113,7 +113,7 @@ describe('End-to-End Log Service & Session Acceptance Suite', () => {
       group: groupId,
       epoch: 1,
       epochKey: epoch1Key,
-      recipientPublicKeyHex: newDevice.publicKeyHex,
+      recipientHex: newDevice.id,
       recipientWrapPublicKey: newDevice.wrapPublicKey,
     })
     expect((await host.storeLockboxes(genesis.logId, signed(owner, 'store_lockboxes', genesis.logId, { lockboxes: [ownerBox] }))).ok).toBe(true)
@@ -214,8 +214,8 @@ describe('End-to-End Log Service & Session Acceptance Suite', () => {
     expect(admitted.ok).toBe(true)
     // The two refused joins used author times 3_000 and 3_001 (one device's facts never share a
     // time), so this join is authored at 3_002: the device can write from then on, not before.
-    expect(bobSession.authority!.can(newDevice.publicKeyHex, 'write', genesis.logId, clock.ms + 1)).toBe(false)
-    expect(bobSession.authority!.can(newDevice.publicKeyHex, 'write', genesis.logId, clock.ms + 2)).toBe(true)
+    expect(bobSession.authority!.can(newDevice.id, 'write', genesis.logId, clock.ms + 1)).toBe(false)
+    expect(bobSession.authority!.can(newDevice.id, 'write', genesis.logId, clock.ms + 2)).toBe(true)
     expect(admitted.unwrappedLockboxCount).toBe(1)
 
     // --- Returning authenticated principal: boot exposes private domains, checkpoint & deltas ---
@@ -236,8 +236,8 @@ describe('End-to-End Log Service & Session Acceptance Suite', () => {
       authenticated: true,
     })
     expect(bootReturn.response.authenticated).toBe(true)
-    expect(bootReturn.response.principalHex).toBe(newDevice.publicKeyHex)
-    expect(bobReturning.authority!.can(newDevice.publicKeyHex, 'read', genesis.logId, clock.ms)).toBe(true)
+    expect(bootReturn.response.principalHex).toBe(newDevice.id)
+    expect(bobReturning.authority!.can(newDevice.id, 'read', genesis.logId, clock.ms)).toBe(true)
     expect(bootReturn.unwrappedLockboxCount).toBe(1)
     expect(bootReturn.response.deltaEntries['private']).toBeDefined()
     expect(bootReturn.response.bestCheckpoints['public']?.throughMs).toBe(publicCheckpoint.throughMs)
@@ -262,8 +262,8 @@ describe('End-to-End Log Service & Session Acceptance Suite', () => {
       creator: alice, creatorAccountId: 'acct:alice',
       domains: [{ domain: 'app', isDefaultDomain: true, topics: ['notes'] }],
     })
-    await admitPrincipal(host, genesis.logId, { admitter: alice, principalHex: bob.publicKeyHex, role: 'writer' })
-    await admitPrincipal(host, genesis.logId, { admitter: alice, principalHex: carol.publicKeyHex, role: 'writer' })
+    await admitPrincipal(host, genesis.logId, { admitter: alice, principalHex: bob.id, role: 'writer' })
+    await admitPrincipal(host, genesis.logId, { admitter: alice, principalHex: carol.id, role: 'writer' })
 
     // `sealTimes`: a device holding records that seal author times (before it reads the log's authority)
     const makePeer = (id: ReturnType<typeof createLogIdentity>, sealTimes = false) =>
@@ -360,8 +360,8 @@ describe('End-to-End Log Service & Session Acceptance Suite', () => {
       domains: [{ domain: 'team', privacy: { content: { group: groupId } }, isDefaultDomain: true, topics: ['notes'] }],
       initialGroups: [groupEpoch(groupId, epoch1Key)],
     })
-    await admitPrincipal(host, genesis.logId, { admitter: alice, principalHex: bob.publicKeyHex, role: 'writer' })
-    await admitPrincipal(host, genesis.logId, { admitter: alice, principalHex: charlie.publicKeyHex, role: 'writer' })
+    await admitPrincipal(host, genesis.logId, { admitter: alice, principalHex: bob.id, role: 'writer' })
+    await admitPrincipal(host, genesis.logId, { admitter: alice, principalHex: charlie.id, role: 'writer' })
 
     const makePeer = (id: ReturnType<typeof createLogIdentity>) => {
       const s = new LogSession({
@@ -395,7 +395,7 @@ describe('End-to-End Log Service & Session Acceptance Suite', () => {
       group: groupId,
       epoch: 2,
       epochKey: epoch2Key,
-      recipientPublicKeyHex: alice.publicKeyHex,
+      recipientHex: alice.id,
       recipientWrapPublicKey: alice.wrapPublicKey,
     })
     const bobLb2 = await sealGroupLockbox({
@@ -403,7 +403,7 @@ describe('End-to-End Log Service & Session Acceptance Suite', () => {
       group: groupId,
       epoch: 2,
       epochKey: epoch2Key,
-      recipientPublicKeyHex: bob.publicKeyHex,
+      recipientHex: bob.id,
       recipientWrapPublicKey: bob.wrapPublicKey,
     })
     clock.set(11_000)
@@ -489,7 +489,7 @@ describe('End-to-End Log Service & Session Acceptance Suite', () => {
     clock.set(until + 2_000)
     const aliceLb2 = await sealGroupLockbox({
       logId: genesis.logId, group: groupId, epoch: 2, epochKey: epoch2Key,
-      recipientPublicKeyHex: alice.publicKeyHex, recipientWrapPublicKey: alice.wrapPublicKey,
+      recipientHex: alice.id, recipientWrapPublicKey: alice.wrapPublicKey,
     })
     await rotateGroupEpoch(host, genesis.logId, { rotator: alice, next: groupEpoch(groupId, epoch2Key, 2), newLockboxes: [aliceLb2], authorTimeMs: until + 2_000 })
     aliceSession.setGroupKey(groupId, 2, epoch2Key)
@@ -515,8 +515,8 @@ describe('End-to-End Log Service & Session Acceptance Suite', () => {
       domains: [{ domain: 'team', privacy: { content: { group: groupId } }, isDefaultDomain: true, topics: ['notes'] }],
       initialGroups: [groupEpoch(groupId, epoch1Key)],
     })
-    await admitPrincipal(host, genesis.logId, { admitter: alice, principalHex: bob.publicKeyHex, role: 'writer' })
-    await admitPrincipal(host, genesis.logId, { admitter: alice, principalHex: carol.publicKeyHex, role: 'writer' })
+    await admitPrincipal(host, genesis.logId, { admitter: alice, principalHex: bob.id, role: 'writer' })
+    await admitPrincipal(host, genesis.logId, { admitter: alice, principalHex: carol.id, role: 'writer' })
     const makePeer = (id: ReturnType<typeof createLogIdentity>) => {
       const s = new LogSession({
         now: clock.now,
@@ -543,11 +543,11 @@ describe('End-to-End Log Service & Session Acceptance Suite', () => {
     clock.set(11_000)
     const aliceLb2 = await sealGroupLockbox({
       logId: genesis.logId, group: groupId, epoch: 2, epochKey: epoch2Key,
-      recipientPublicKeyHex: alice.publicKeyHex, recipientWrapPublicKey: alice.wrapPublicKey,
+      recipientHex: alice.id, recipientWrapPublicKey: alice.wrapPublicKey,
     })
     const bobLb2 = await sealGroupLockbox({
       logId: genesis.logId, group: groupId, epoch: 2, epochKey: epoch2Key,
-      recipientPublicKeyHex: bob.publicKeyHex, recipientWrapPublicKey: bob.wrapPublicKey,
+      recipientHex: bob.id, recipientWrapPublicKey: bob.wrapPublicKey,
     })
     expect((await removeDeviceAndRotateGroup(host, genesis.logId, {
       remover: alice, removedPrincipalHex: carol.publicKeyHex, next: groupEpoch(groupId, epoch2Key, 2), newLockboxes: [aliceLb2, bobLb2],
@@ -596,7 +596,7 @@ describe('End-to-End Log Service & Session Acceptance Suite', () => {
       finality: notaryPolicy(host.identity.publicKeyHex, { slackMs: 100, intervalMs: 0 }),
       domains: [{ domain: 'app', isDefaultDomain: true, topics: ['notes'] }],
     })
-    await admitPrincipal(host, projectGenesis.logId, { admitter: orgAdmin, principalHex: alice.publicKeyHex, role: 'writer' })
+    await admitPrincipal(host, projectGenesis.logId, { admitter: orgAdmin, principalHex: alice.id, role: 'writer' })
 
     const projectSession = new LogSession({
       now: clock.now,

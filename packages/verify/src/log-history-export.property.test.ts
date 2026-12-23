@@ -40,9 +40,9 @@ beforeAll(async () => {
     ],
     initialGroups: [groupEpoch(group, key)],
   })
-  const lockbox = await sealGroupLockbox({ logId: genesis.logId, group, epoch: 1, epochKey: key, recipientPublicKeyHex: member.publicKeyHex, recipientWrapPublicKey: member.wrapPublicKey })
+  const lockbox = await sealGroupLockbox({ logId: genesis.logId, group, epoch: 1, epochKey: key, recipientHex: member.id, recipientWrapPublicKey: member.wrapPublicKey })
   clock.ms++
-  await admitPrincipal(service, genesis.logId, { admitter: owner, principalHex: member.publicKeyHex, role: 'writer', lockboxes: [lockbox] })
+  await admitPrincipal(service, genesis.logId, { admitter: owner, principalHex: member.id, role: 'writer', lockboxes: [lockbox] })
   const open = (who: LogPrincipalIdentity) => LogSession.open({
     logId: genesis.logId,
     identity: who,

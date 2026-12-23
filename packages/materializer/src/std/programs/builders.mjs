@@ -1,4 +1,5 @@
 import { verifyMLDSA65, canonicalJson, sha256 } from 'chronolog:crypto';
+import { KEY_ID, WHOLE_KEY, idList, idOf } from './shared/key-id.mjs';
 
 /**
  * `chronolog/builders`: derivation governance for a log (`$builders`).
@@ -7,10 +8,10 @@ import { verifyMLDSA65, canonicalJson, sha256 } from 'chronolog:crypto';
  *   `requireVerifiable: { publications }`, `quorum` (>= 2),
  *   `sanctions: { onRefuted, onFalseChallenge }` (`'distrust' | 'revoke-role'`),
  *   `maxOpenChallenges` (per challenger). Administrators change it (`configure`, the default action; `addBuilder` /
- *   `removeBuilder` with `publicKey`).
+ *   `removeBuilder` with an `id`). Everybody is named by the id of their key.
  * - Claims (`chronolog-attestation/v1`) bind a derivation to its output. A writer who re-derived
  *   a claim and got another output posts `challenge`. Eligible verifiers (builders, auditors,
- *   verifiers, administrators; never the claim's signer or the challenger; never a distrusted key)
+ *   verifiers, administrators; never the claim's signer or the challenger; never a distrusted one)
  *   re-derive outside consensus and their signed claims on the same derivation are relayed with
  *   `attest`. The first output `quorum` distinct verifiers agree on resolves the challenge: every
  *   party whose output differs is sanctioned (the claim's signer, a false challenger, a dissenting
@@ -19,11 +20,6 @@ import { verifyMLDSA65, canonicalJson, sha256 } from 'chronolog:crypto';
  *   publications, challenges, votes) and by clients (snapshots, checkpoints, claims).
  */
 
-
-
-
-
-const SIGNING_KEY_HEX = /^[0-9a-f]{3904}$/;
 const SIGNATURE_HEX = /^[0-9a-f]{6618}$/;
 const CAS_REF = /^cas:sha256-[0-9a-f]{64}$/;
 const CLAIM_FORMAT = 'chronolog-attestation/v1';
@@ -39,10 +35,6 @@ const MAX_SANCTION_LOG = 512;
 
 function isAdmin(ctx, actor) {
   return ctx.can('administrator', actor);
-}
-
-function uniqueSortedHex(list) {
-  return Array.from(new Set((Array.isArray(list) ? list : []).filter(k => typeof k === 'string' && SIGNING_KEY_HEX.test(k)))).sort();
 }
 
 function claimMessage(p) {
@@ -61,7 +53,7 @@ function claimMessage(p) {
 /** The claim's message when its signature verifies, else null. */
 function verifiedClaim(att) {
   if (!att || typeof att !== 'object') return null;
-  if (typeof att.signer !== 'string' || !SIGNING_KEY_HEX.test(att.signer)) return null;
+  if (typeof att.signer !== 'string' || !WHOLE_KEY.test(att.signer)) return null;
   if (typeof att.signature !== 'string' || !SIGNATURE_HEX.test(att.signature)) return null;
   const msg = claimMessage(att.payload);
   if (msg === null || !verifyMLDSA65(att.signer, msg, att.signature)) return null;
@@ -77,9 +69,9 @@ function normalize(state) {
   const rv = s.requireVerifiable && typeof s.requireVerifiable === 'object' ? s.requireVerifiable : {};
   const sanctions = s.sanctions && typeof s.sanctions === 'object' ? s.sanctions : {};
   return {
-    builders: uniqueSortedHex(s.builders),
-    auditors: uniqueSortedHex(s.auditors),
-    verifiers: uniqueSortedHex(s.verifiers),
+    builders: idList(s.builders),
+    auditors: idList(s.auditors),
+    verifiers: idList(s.verifiers),
     threshold: typeof s.threshold === 'number' && s.threshold >= 1 ? Math.floor(s.threshold) : 1,
     requireAudit: Boolean(s.requireAudit),
     requireVerifiable: { publications: rv.publications === true },
@@ -107,9 +99,9 @@ function eligibleVerifier(cfg, ctx, pk) {
 
 function configure(cur, input) {
   const next = { ...cur };
-  if (Array.isArray(input.builders)) next.builders = uniqueSortedHex(input.builders);
-  if (Array.isArray(input.auditors)) next.auditors = uniqueSortedHex(input.auditors);
-  if (Array.isArray(input.verifiers)) next.verifiers = uniqueSortedHex(input.verifiers);
+  if (Array.isArray(input.builders)) next.builders = idList(input.builders);
+  if (Array.isArray(input.auditors)) next.auditors = idList(input.auditors);
+  if (Array.isArray(input.verifiers)) next.verifiers = idList(input.verifiers);
   if (typeof input.threshold === 'number' && Number.isInteger(input.threshold) && input.threshold >= 1) next.threshold = input.threshold;
   if (typeof input.requireAudit === 'boolean') next.requireAudit = input.requireAudit;
   if (input.requireVerifiable !== undefined) {
@@ -173,7 +165,7 @@ function lift(next, events, pk, id, why, tx) {
   if (by.length > 0) distrusted[pk] = { ...prev, by };
   else {
     delete distrusted[pk];
-    for (const role of prev.revokedRoles) next[role] = uniqueSortedHex(next[role].concat([pk]));
+    for (const role of prev.revokedRoles) next[role] = idList(next[role].concat([pk]));
   }
   next.distrusted = distrusted;
   logSanction(next, { action: 'lift', signer: pk, why, challenge: id, atMs: tx.authorTimestampMs, opId: tx.opId });
@@ -232,13 +224,14 @@ function challenge(cur, input, tx, ctx) {
   if (typeof input.recomputedOutput !== 'string' || !CAS_REF.test(input.recomputedOutput) || input.recomputedOutput === claim.payload.outputRef) {
     return { ok: false, code: 'invalid_recomputed_output' };
   }
-  if (claim.signer === tx.author) return { ok: false, code: 'self_challenge' };
+  const signer = idOf(claim.signer);
+  if (signer === tx.author) return { ok: false, code: 'self_challenge' };
   const id = claimIdOf(claim, msg);
   if (Object.prototype.hasOwnProperty.call(cur.challenges, id)) return { ok: false, code: 'challenge_exists' };
   const open = Object.values(cur.challenges).filter(c => c.status === 'open' && c.challenger === tx.author).length;
   if (open >= cur.maxOpenChallenges) return { ok: false, code: 'challenge_limit' };
   const entry = {
-    id, kind: claim.payload.kind, drvRef: claim.payload.drvRef, signer: claim.signer, challenger: tx.author,
+    id, kind: claim.payload.kind, drvRef: claim.payload.drvRef, signer, challenger: tx.author,
     claimedOutput: claim.payload.outputRef, recomputedOutput: input.recomputedOutput,
     status: 'open', openedAtMs: tx.authorTimestampMs, opId: tx.opId, votes: {}, runtimes: [], evidence: [], rounds: [],
   };
@@ -262,7 +255,7 @@ function attest(cur, input, tx, ctx) {
   let added = 0;
   for (const claim of claims) {
     if (verifiedClaim(claim) === null || claim.payload.kind === 'audit' || claim.payload.drvRef !== c.drvRef) return { ok: false, code: 'invalid_claim' };
-    const pk = claim.signer;
+    const pk = idOf(claim.signer);
     if (pk === c.signer || pk === c.challenger) return { ok: false, code: 'party_cannot_verify' };
     if (!eligibleVerifier(cur, ctx, pk)) return { ok: false, code: 'verifier_not_eligible' };
     if (Object.prototype.hasOwnProperty.call(votes, pk)) continue;
@@ -304,7 +297,7 @@ function reopen(cur, input, tx, ctx) {
   let fresh = input.evidence !== undefined && !seenEvidence.has(input.evidence);
   for (const claim of claims) {
     if (verifiedClaim(claim) === null || claim.payload.kind === 'audit' || claim.payload.drvRef !== c.drvRef) return { ok: false, code: 'invalid_claim' };
-    const pk = claim.signer;
+    const pk = idOf(claim.signer);
     if (pk === c.signer || pk === c.challenger) return { ok: false, code: 'party_cannot_verify' };
     if (!eligibleVerifier(cur, ctx, pk)) return { ok: false, code: 'verifier_not_eligible' };
     if (Object.prototype.hasOwnProperty.call(votes, pk)) continue;
@@ -385,15 +378,15 @@ export const attestedBuilders = {
       const distrusted = { ...cur.distrusted };
       delete distrusted[input.signer];
       next.distrusted = distrusted;
-      for (const role of Array.isArray(entry.revokedRoles) ? entry.revokedRoles : []) next[role] = uniqueSortedHex(next[role].concat([input.signer]));
+      for (const role of Array.isArray(entry.revokedRoles) ? entry.revokedRoles : []) next[role] = idList(next[role].concat([input.signer]));
       logSanction(next, { action: 'pardon', signer: input.signer, by: tx.author, atMs: tx.authorTimestampMs, opId: tx.opId });
       return { ok: true, state: next, events: [{ topic: '$builders.pardoned', payload: { signer: input.signer } }] };
     }
     if (action === 'addBuilder' || action === 'removeBuilder') {
-      if (typeof input.publicKey !== 'string' || !SIGNING_KEY_HEX.test(input.publicKey)) return { ok: false, code: 'invalid_builder_key' };
+      if (typeof input.id !== 'string' || !KEY_ID.test(input.id)) return { ok: false, code: 'invalid_builder_id' };
       const builders = action === 'addBuilder'
-        ? uniqueSortedHex(cur.builders.concat([input.publicKey]))
-        : cur.builders.filter(k => k !== input.publicKey);
+        ? idList(cur.builders.concat([input.id]))
+        : cur.builders.filter(k => k !== input.id);
       return { ok: true, state: { ...cur, builders }, events: [{ topic: '$builders.updated', payload: { threshold: cur.threshold, quorum: cur.quorum } }] };
     }
     if (action !== 'configure') return { ok: false, code: 'unknown_builders_action' };

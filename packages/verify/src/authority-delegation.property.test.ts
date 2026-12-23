@@ -173,7 +173,7 @@ describe('delegation (Layer 3)', () => {
         const delegated = delegatedGrants(regs)
         for (const i of all.keys()) {
           const want = expectedCaps(i)
-          for (const c of CAPS) expect(capable(genesis, regs, all[i]!.publicKeyHex, c, 'page', t), `${label}: device ${i} ${c}`).toBe(want.has(c))
+          for (const c of CAPS) expect(capable(genesis, regs, all[i]!.id, c, 'page', t), `${label}: device ${i} ${c}`).toBe(want.has(c))
           // The delegated grants list the subject's passed-on roles whether or not the page removed it
           const subject = i < keyed.length ? deviceSubjectOf(keyed[i]!.publicKeyHex) : `acct:${ACCOUNTS[i - keyed.length]!}`
           const listed = [...new Set(delegated.filter(([s]) => s === subject).map(([, r]) => r))].sort()
@@ -194,7 +194,7 @@ describe('delegation (Layer 3)', () => {
         const lets = approval ? named : named || joinDefault !== null
         const body = { logId: LOG, deviceHex: device.publicKeyHex, accountId: ACCOUNTS[n]!, issuedAtMs: t, expiresAtMs: t + 60_000 }
         expect(submit(device, [{ relation: 'join', accountId: body.accountId, issuerHex: issuer.publicKeyHex, issuedAtMs: body.issuedAtMs, expiresAtMs: body.expiresAtMs, signatureHex: signJoinAttestation(issuer.signingSeed, body) }]).ok).toBe(true)
-        expect(regs.joinRequests.has(device.publicKeyHex), `device ${i} kept as a request`).toBe(!lets)
+        expect(regs.joinRequests.has(device.id), `device ${i} kept as a request`).toBe(!lets)
         if (lets) admitted.add(i)
       }
       check('start')
@@ -208,7 +208,7 @@ describe('delegation (Layer 3)', () => {
           expect(res.ok, `step ${n}: relay ${s.cut} over ${current}`).toBe(reads && s.cut >= current)
           if (res.ok) current = s.cut
         } else if (s.kind === 'revoke') {
-          expect(submit(owner, [{ relation: 'revoke_device', principalHex: all[s.device]!.publicKeyHex }]).ok).toBe(true)
+          expect(submit(owner, [{ relation: 'revoke_device', principalHex: all[s.device]!.id }]).ok).toBe(true)
           revoked.add(s.device)
         } else if (s.kind === 'default') {
           const assertions = signedInGrant(s.role)

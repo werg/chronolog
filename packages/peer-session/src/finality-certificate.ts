@@ -40,8 +40,8 @@
  * batches below it, so a new committee stands only on what the one before it certified. A domain that
  * changed lanes is not covered (`FINALITY_CERTIFICATE_UNSUPPORTED:lane`).
  */
-import { bytesToHex, concatBytes, hexToBytes, sha256Sync } from '@chronolog/canonical'
-import { authorId, computeFactId, decodeKernelCbor, decodeSignedFact, encodeKernelCbor, encodeSignedFact, verifySignedFact, type SignedFact } from '@chronolog/kernel'
+import { bytesToHex, concatBytes, hexToBytes, sha256Sync, type PrincipalId } from '@chronolog/canonical'
+import { computeFactId, decodeKernelCbor, decodeSignedFact, encodeKernelCbor, encodeSignedFact, verifySignedFact, type SignedFact } from '@chronolog/kernel'
 import { buildProllyTree, prollyTreeRoot, rangeProllyEntries, type ProllyEntry } from '@chronolog/prolly'
 import { casRef, computeCasHash, parseCasRef, type ContentAddressedStore } from '@chronolog/records'
 import { AUTHORITY_DOMAIN, factsNamedIn, prepareAuthorityHooks, genesisLogId, opensGuestWrites } from './datalog-authority.js'
@@ -374,29 +374,18 @@ function anchorSegments(genesis: DomainLogGenesis, view: LogAuthorityView, domai
 /** What one binding decided so far of the copies of facts dated in its segment. */
 interface SegmentDecision { readonly accepted: Set<string>; readonly refused: Set<string>; cut: number | null }
 
-const VOTER_IDS = new Map<string, string>()
-/** The id votes name a voter by: that of its key as an author. */
-function voterId(key: string): string {
-  let id = VOTER_IDS.get(key)
-  if (id === undefined) {
-    if (VOTER_IDS.size > 4096) VOTER_IDS.clear()
-    VOTER_IDS.set(key, id = bytesToHex(authorId('ml-dsa-65', hexToBytes(key))))
-  }
-  return id
-}
-
 /** Votes whose signatures were found right: the guest limits replay the same ones several times. */
 const CHECKED = new WeakMap<OpenedEntry, Vote>()
 
 /** An evidence item as a vote on `domain`; null for one of somebody who never was a voter there, which counts for nothing. */
-function voteIn(item: OpenedEntry, logId: string, domain: string, keyOf: ReadonlyMap<string, string>): Vote | null {
+function voteIn(item: OpenedEntry, logId: string, domain: string, voters: ReadonlySet<PrincipalId>): Vote | null {
   const known = CHECKED.get(item)
   if (known !== undefined) return known
   let vote: Vote | null
   try {
-    const opened = readOpened(logId, votesDomain(domain), item), key = keyOf.get(bytesToHex(opened.entry.head.by))
-    if (key === undefined) return null
-    vote = entryHolds(opened, hexToBytes(key)) ? voteOf({ id: opened.id, head: opened.entry.head, parts: opened.entry.parts }) : null
+    const opened = readOpened(logId, votesDomain(domain), item)
+    if (!voters.has(bytesToHex(opened.entry.head.by) as PrincipalId)) return null
+    vote = entryHolds(opened, item.key) ? voteOf({ id: opened.id, head: opened.entry.head, parts: opened.entry.parts }) : null
   } catch { vote = null }
   if (vote === null) return fail('evidence-vote')
   CHECKED.set(item, vote)
@@ -438,10 +427,10 @@ function decide(input: DecisionInput): Decision | null {
   }
   let bindings = inForce()
   if (bindings === null) return null
-  const keyOf = new Map(anchorSegments(input.genesis, view, input.domain, authority ? null : ceiling)!.flatMap(({ policy, from }) => view.signerSegments(policy, from).flatMap(s => s.signers.map(key => [voterId(key), key] as const))))
+  const voters = new Set(anchorSegments(input.genesis, view, input.domain, authority ? null : ceiling)!.flatMap(({ policy, from }) => view.signerSegments(policy, from).flatMap(s => s.signers)))
   const refusedNow = (): Set<string> => new Set(bindings!.flatMap(b => [...segmentOf(b).refused]))
   for (const item of input.evidence) {
-    const vote = voteIn(item, input.genesis.logId, input.domain, keyOf)
+    const vote = voteIn(item, input.genesis.logId, input.domain, voters)
     if (vote === null) continue
     book.add(vote)
     // The proposal: every held fact not yet decided; a decided fact keeps its decision, but stays
@@ -455,7 +444,7 @@ function decide(input: DecisionInput): Decision | null {
         const until = i + 1 < bindings.length ? bindings[i + 1]!.from - 1 : Number.POSITIVE_INFINITY
         const result = decideVotes({
           votes: book, policy, facts: copiesOf(facts.filter(f => f.t >= from && f.t <= until)),
-          segments: view.signerSegments(policy, from).map(s => ({ ...s, signers: s.signers.map(voterId), ...(s.stopped !== undefined ? { stopped: s.stopped.map(voterId) } : {}) })), decidedElsewhere, genesisMs: input.genesis.createdAtMs,
+          segments: view.signerSegments(policy, from), decidedElsewhere, genesisMs: input.genesis.createdAtMs,
           signersKnownThrough: authority || policy.roles.length === 0 ? Number.POSITIVE_INFINITY : ceiling,
           ceiling: authority ? until : Math.min(ceiling, until),
           ...(authority ? { selfDetermined: policy.roles.length > 0 } : {}),
@@ -745,8 +734,8 @@ async function readEvidence(cas: ContentAddressedStore, refs: readonly string[])
   const out: OpenedEntry[] = []
   for (const r of refs) {
     const item = record(decodeKernelCbor((await node(cas, r, 'evidence')).bytes), 'evidence')
-    exact(item, ['entry', 'sealing'], 'evidence')
-    if (!(item.entry instanceof Uint8Array) || (item.sealing !== null && !(item.sealing instanceof Uint8Array && item.sealing.length === 32))) fail('evidence')
+    exact(item, ['entry', 'sealing', 'key'], 'evidence')
+    if (!(item.entry instanceof Uint8Array) || !(item.key instanceof Uint8Array) || (item.sealing !== null && !(item.sealing instanceof Uint8Array && item.sealing.length === 32))) fail('evidence')
     out.push(item as unknown as OpenedEntry)
   }
   return out

@@ -43,7 +43,7 @@ describe('log sync over long logs and wrong clocks', () => {
     const genesis = await createLog(host, { creator: owner,
       domains: [{ domain: 'feed', isDefaultDomain: true, topics: ['notes'] }],
     })
-    await admitPrincipal(host, genesis.logId, { admitter: owner, principalHex: reader.publicKeyHex, role: 'reader' })
+    await admitPrincipal(host, genesis.logId, { admitter: owner, principalHex: reader.id, role: 'reader' })
     const total = PULL_PAGE_ENTRIES + BOOT_DELTA_ENTRIES + 100
     const expected: string[] = []
     for (let start = 0; start < total; start += SUBMIT_BATCH_ENTRIES) {

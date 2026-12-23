@@ -22,7 +22,7 @@
  * There is no fallback: a rendezvous message without its KEM part is refused, and a link whose
  * key was not established is never opened.
  */
-import { encodeCanonicalCbor, hexToBytes, perfCount, sha256Sync, utf8 } from '@chronolog/canonical'
+import { encodeCanonicalCbor, hexToBytes, perfCount, sha256Sync, utf8, type PrincipalId } from '@chronolog/canonical'
 import { MLKEM_ENCAPSULATED_KEY_BYTES, MLKEM_PUBLIC_KEY_BYTES, aes256GcmOpenSync, aes256GcmSealSync, generateMlKemKeyPair, hkdfSha256, mlkemDecapsulate, mlkemEncapsulate } from '@chronolog/crypto'
 import { CHRONOLOG_PROTOCOL } from '@chronolog/protocol'
 import type { LiveMessageConnection, PeerFrameLane, PeerLiveLane } from '@chronolog/records'
@@ -52,8 +52,8 @@ export type LinkRole = 'offerer' | 'answerer'
 
 /** One end of the link as the transcript names it. */
 export interface LinkParty {
-  /** The device's ML-DSA-65 key (hex). */
-  readonly key: string
+  /** The id of the device's key. */
+  readonly key: PrincipalId
   /** Its signal session (32 hex). */
   readonly session: string
   /** Its rendezvous attempt's nonce (32 hex). */
@@ -79,7 +79,7 @@ export interface LinkTranscript {
 
 /** SHA-256 of the canonical transcript: what the link secret is bound to. */
 export function linkTranscriptHash(t: LinkTranscript): Uint8Array {
-  const party = (p: LinkParty) => [sha256Sync(hexToBytes(p.key)), hexToBytes(p.session), hexToBytes(p.nonce)]
+  const party = (p: LinkParty) => [hexToBytes(p.key), hexToBytes(p.session), hexToBytes(p.nonce)]
   const carrier = t.carrier.kind === 'rtc' ? ['rtc', sha256Sync(utf8(t.carrier.offerSdp)), sha256Sync(utf8(t.carrier.answerSdp))] : ['stream']
   return sha256Sync(encodeCanonicalCbor([LINK_SUITE, t.logId, party(t.offerer), party(t.answerer), carrier, t.encapsulationKey, t.ciphertext]))
 }

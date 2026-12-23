@@ -62,7 +62,7 @@ function negotiate(connection: ReturnType<typeof rtc>) {
 }
 
 describe('portable Worker RTC endpoint', () => {
-  it('binds authenticated peers by their full ML-DSA-65 key and refuses classical or malformed identities', async () => {
+  it('binds authenticated peers by the id of their key and refuses whole keys and malformed ids', async () => {
     const pair = endpoints(), connection = rtc(); negotiate(connection)
     const inBand = { close: vi.fn(), receive: vi.fn(async () => {}) }
     const attach = vi.fn(() => inBand)
@@ -70,9 +70,9 @@ describe('portable Worker RTC endpoint', () => {
     const page = serveWorkerWebRtcConnections(pair.page); cleanup.push(() => page.close())
     const opened = await openWorkerWebRtcConnection(pair.worker, { role: 'offerer', signaling: signaling() })
     cleanup.push(() => opened.close())
-    const peerId = 'ab'.repeat(MLDSA65_PUBLIC_KEY_BYTES)
+    const peerId = 'ab'.repeat(32)
     const streamKeys = { send: new Uint8Array(32).fill(1), receive: new Uint8Array(32).fill(2) }
-    for (const bad of ['ab'.repeat(32), peerId.slice(2), peerId + '00', peerId.toUpperCase(), 'zz' + peerId.slice(2)]) {
+    for (const bad of ['ab'.repeat(MLDSA65_PUBLIC_KEY_BYTES), peerId.slice(2), peerId + '00', peerId.toUpperCase(), 'zz' + peerId.slice(2)]) {
       expect(() => opened.attachInBandSignaling({ peerId: bad, polite: true, streamKeys, send: async () => {} })).toThrow('APPLICATION_WORKER_MESSAGE_INVALID')
     }
     // No page lists a peer without the link's stream keys (its `app:*` streams would go unsealed)
@@ -84,7 +84,7 @@ describe('portable Worker RTC endpoint', () => {
     await vi.waitFor(() => expect(page.getPeer(peerId)?.peerId).toBe(peerId))
     expect(page.peers()).toHaveLength(1)
     expect(attach).toHaveBeenCalledOnce()
-    expect(page.getPeer(peerId.slice(0, 64))).toBeUndefined()
+    expect(page.getPeer(peerId.slice(0, 32))).toBeUndefined()
   })
 
   it('uses page raw framing, opaque bidirectional lanes and dispatch ACKs without any transfers', async () => {

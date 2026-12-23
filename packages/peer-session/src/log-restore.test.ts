@@ -125,10 +125,10 @@ beforeAll(async () => {
   })
   const logId = genesis.logId
   const seal = (who: LogPrincipalIdentity, epoch: number, epochKey: Uint8Array) =>
-    sealGroupLockbox({ logId, group, epoch, epochKey, recipientPublicKeyHex: who.publicKeyHex, recipientWrapPublicKey: who.wrapPublicKey })
+    sealGroupLockbox({ logId, group, epoch, epochKey, recipientHex: who.id, recipientWrapPublicKey: who.wrapPublicKey })
   // Several authority changes: two admissions and a rotation
-  await admitPrincipal(original, logId, { admitter: owner, principalHex: member.publicKeyHex, role: 'writer', lockboxes: [await seal(member, 1, key1)] })
-  await admitPrincipal(original, logId, { admitter: owner, principalHex: reader.publicKeyHex, role: 'reader' })
+  await admitPrincipal(original, logId, { admitter: owner, principalHex: member.id, role: 'writer', lockboxes: [await seal(member, 1, key1)] })
+  await admitPrincipal(original, logId, { admitter: owner, principalHex: reader.id, role: 'reader' })
   // Members write after their admission
   clock.ms += 1
 
@@ -181,7 +181,7 @@ describe('restoring a log onto its service', () => {
       expect(after.get(domain)!.entries.map(wire)).toEqual(h.entries.map(wire))
     }
     // The owner's own lockboxes are stored again
-    expect(await restored.fetchLockbox(genesis.logId, group, 2, owner.publicKeyHex)).not.toBeNull()
+    expect(await restored.fetchLockbox(genesis.logId, group, 2, owner.id)).not.toBeNull()
     // Again: the service holds the log now
     expect((await ownerSession.restoreHost()).restored).toBe(false)
 
@@ -430,7 +430,7 @@ describe('restoring a log onto its service', () => {
     const first = new LogService({ identity: sequencer, store: new MemoryBytesStore(), now })
     const host = swappable(first)
     const g = await createLog(first, { creator: owner, creatorAccountId: 'acct:owner', domains: [{ domain: 'feed', isDefaultDomain: true, topics: ['feed'] }] })
-    await admitPrincipal(first, g.logId, { admitter: owner, principalHex: member.publicKeyHex, role: 'writer' })
+    await admitPrincipal(first, g.logId, { admitter: owner, principalHex: member.id, role: 'writer' })
     clock.ms += 1
     const writer = await LogSession.open({ logId: g.logId, identity: member, host: host.api, now, domains: g.domains })
     await writer.authorCommand({ domain: 'feed', topic: 'feed', command: 'add', input: { text: 'one' } })

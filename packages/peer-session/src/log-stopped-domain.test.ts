@@ -71,7 +71,7 @@ it('folds the writes a failing engine stopped at, once it works: later writes ar
   }
   const member = async () => {
     const identity = createLogIdentity()
-    await admitPrincipal(host, logId, { admitter: owner, principalHex: identity.publicKeyHex, role: 'writer' })
+    await admitPrincipal(host, logId, { admitter: owner, principalHex: identity.id, role: 'writer' })
     return identity
   }
   const kept = stores()

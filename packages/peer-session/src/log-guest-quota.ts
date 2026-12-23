@@ -6,7 +6,7 @@
  * nothing; so is a guest fact larger than `maxFactBytes`. The answer depends only on the facts held,
  * not on when or how they arrived (service, peer link, restore), nor on any service clock.
  */
-import { bytesToHex } from '@chronolog/canonical'
+import { bytesToHex, principalOf } from '@chronolog/canonical'
 import { encodeSignedFact, importedFactOf, type SignedFact } from '@chronolog/kernel'
 import { guestLimitsOf, guestStanding, opensGuestWrites, type AuthorityGenesis, type AuthorityRegisters, type GuestLimits } from './datalog-authority.js'
 
@@ -52,7 +52,7 @@ export function guestQuotaItem(
   const writing: SignedFact = imported === null ? fact : { ...imported, target: fact.target }
   const topics = writing.parts.flatMap(p => (p.kind === 'command' ? [p.topic] : []))
   if (topics.length === 0) return null
-  const key = bytesToHex(writing.author)
+  const key = principalOf(bytesToHex(writing.author))
   const t = fact.authorTime ?? 0
   let account: string | null = null
   for (const topic of topics) {

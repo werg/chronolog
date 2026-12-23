@@ -5,9 +5,9 @@
  * then nothing final lies behind it, or it cannot reach the outcome of an entry at all. `domainRules` is everything of the authority that
  * can: an act that changes it waits, and `CHANGES` says for every relation which of the two it is, and why.
  */
-import { templateOf } from '@chronolog/canonical'
+import { principalOf, templateOf, type PrincipalId } from '@chronolog/canonical'
 import { keyringSubject, PAGE, SIGNED_IN, type SignerList } from '@chronolog/authority'
-import { AUTHORITY_DOMAIN, delegatedGrants, type AuthorityAssertion, type AuthorityRegisters, type BindRegister } from './datalog-authority.js'
+import { AUTHORITY_DOMAIN, delegatedGrants, deviceSubjectOf, type AuthorityAssertion, type AuthorityRegisters, type BindRegister } from './datalog-authority.js'
 import type { RegistrySegment } from './program-registry.js'
 import type { DomainPrivacy, VerifierBinding } from './log-session-types.js'
 
@@ -161,7 +161,9 @@ function governorsOf(regs: AuthorityRegisters, domain: string, topics: ReadonlyS
     if (reaches && sayOf(regs, g.role).length > 0) take(g.subject, g.role, g.target, g.untilMs, new Set())
   }
   // Whoever approves a proposal has a say through that alone
-  if (regs.quorum !== null && !regs.quorum.approvers.startsWith('holders:')) take(regs.quorum.approvers, 'approver', 'page', undefined, new Set())
+  const approvers = regs.quorum?.approvers
+  if (approvers === 'signers') for (const d of Object.keys(regs.signers.devices)) take(deviceSubjectOf(principalOf(d)), 'approver', 'page', undefined, new Set())
+  else if (approvers !== undefined && !approvers.startsWith('holders:')) take(approvers, 'approver', 'page', undefined, new Set())
   const governors = [...out].sort(([a], [b]) => (a < b ? -1 : 1)).map(([, g]) => g)
   if (!governors.some(everybodys)) return governors
   const except = [...new Set([...[...regs.grants.values()].map(g => [g.subject, g.target] as const), ...delegatedGrants(regs).map(([subject, , target]) => [subject, target] as const)]
@@ -182,8 +184,6 @@ export function domainRules(regs: AuthorityRegisters, domain: string): DomainRul
   const governors = governorsOf(regs, domain, topics)
   const cutHere = (target: string) => target === `domain:${domain}` || (target.startsWith('topic:') && names(topics, target.slice(6)))
   const roles = new Set(governors.map(g => g.role))
-  const isBanned = (subject: string): boolean =>
-    subject.startsWith('acct:') ? regs.banned.has(`account:${subject.slice(5)}`) : regs.banned.has(regs.devices.get(subject) ?? '')
   return {
     programs,
     finality: regs.domainFinality.get(domain)?.at(-1)?.verifier,
@@ -198,8 +198,8 @@ export function domainRules(regs: AuthorityRegisters, domain: string): DomainRul
     quorum: regs.quorum,
     guardians: regs.guardians,
     governors: governors.map(g => ({ ...g, caps: sayOf(regs, g.role) })),
-    silenced: [...new Set([...governors.map(g => g.subject).filter(isBanned),
-      ...[...regs.banned].filter(b => b.startsWith('account:') && hasSay(governors, b.slice(8))).map(b => `acct:${b.slice(8)}`)])].sort(),
+    silenced: [...new Set([...governors.map(g => g.subject).filter(s => regs.banned.has(s)),
+      ...[...regs.banned].filter(b => b.startsWith('acct:') && hasSay(governors, b.slice(5)))])].sort(),
     delegations: byName([...regs.delegations].filter(([, d]) => Object.values(d.map).some(r => roles.has(r) || sayOf(regs, r).length > 0))),
   }
 }
@@ -214,8 +214,8 @@ function newInvitations(before: AuthorityRegisters, after: AuthorityRegisters, g
 }
 
 /** A device or keyring that `author` took from another account with a say, or a keyring of nobody's that has one by its scope. */
-function takesAnothersDevice(before: AuthorityRegisters, after: AuthorityRegisters, governors: readonly Governor[], author: string): boolean {
-  const accountOf = (hex: string) => before.accounts.get(hex) ?? before.keyringOwners.get(hex)?.accountId
+function takesAnothersDevice(before: AuthorityRegisters, after: AuthorityRegisters, governors: readonly Governor[], author: PrincipalId): boolean {
+  const accountOf = (hex: PrincipalId) => before.accounts.get(hex) ?? before.keyringOwners.get(hex)?.accountId
   const mine = accountOf(author)
   for (const hex of after.revoked) {
     if (before.revoked.has(hex) || hex === author) continue
@@ -242,7 +242,7 @@ const same = (a: unknown, b: unknown): boolean => {
  * What `author` changed of the rules of `domain` from `before` to `after`: empty where the act holds at once. `byQuorum`: the governors'
  * quorum decided it. It stops a stolen key at once, and the number of voices it takes stays the same, counted from all governors.
  */
-export function changedRules(before: AuthorityRegisters, after: AuthorityRegisters, domain: string, author: string, byQuorum = false): readonly string[] {
+export function changedRules(before: AuthorityRegisters, after: AuthorityRegisters, domain: string, author: PrincipalId, byQuorum = false): readonly string[] {
   if (domain === AUTHORITY_DOMAIN) return []
   const [was, is] = [domainRules(before, domain), domainRules(after, domain)]
   const changed: string[] = (Object.keys(was) as (keyof DomainRules)[]).filter(k => !same(was[k], is[k]) && !(byQuorum && k === 'silenced'))

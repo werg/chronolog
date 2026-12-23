@@ -32,9 +32,10 @@ describe('settlement policies', () => {
     expect(p).toMatchObject({ signers: { keys: [{ key: k1, weight: 4 }, k2, k3, k4] }, equivocators: 2 })
     expect(settlementPolicyProblem(p)).toBeNull()
     const resolved = resolveSettlement(p)!
-    expect(resolved.keys).toEqual([k1, k2, k3, k4])
-    expect([...resolved.weights]).toEqual([[k1, 4], [k2, 1], [k3, 1], [k4, 1]])
-    expect(staticSignerSegments(resolved)).toEqual([{ from: Number.NEGATIVE_INFINITY, signers: [k1, k2, k3, k4].sort(), weights: [k1, k2, k3, k4].sort().map(k => (k === k1 ? 4 : 1)) }])
+    expect(resolved.keys).toEqual([k1!, k2!, k3!, k4!].map(principalOf))
+    const ids = resolved.keys
+    expect([...resolved.weights]).toEqual(ids.map((k, i) => [k, i === 0 ? 4 : 1]))
+    expect(staticSignerSegments(resolved)).toEqual([{ from: Number.NEGATIVE_INFINITY, signers: [...ids].sort(), weights: [...ids].sort().map(k => (k === ids[0] ? 4 : 1)) }])
     // The majority of W = 7 is 4: the heavy key alone
     expect(quorumOf('majority', 7)).toBe(4)
     const bad = (keys: readonly unknown[]) => settlementPolicyProblem({ signers: { keys: keys as never }, quorum: 1 })
@@ -46,6 +47,6 @@ describe('settlement policies', () => {
     expect(bad([{ key: k1, weight: MAX_SETTLEMENT_WEIGHT - 1 }, k2])).toBeNull()
     expect(bad([{ key: k1, weight: MAX_SETTLEMENT_WEIGHT }, k2])).toEqual(expect.stringMatching(/at most/u))
     // Unweighted policies are unchanged: bare keys, each 1
-    expect(staticSignerSegments(resolveSettlement(committeePolicy([k2!, k1!], 1))!)).toEqual([{ from: Number.NEGATIVE_INFINITY, signers: [k1, k2].sort() }])
+    expect(staticSignerSegments(resolveSettlement(committeePolicy([k2!, k1!], 1))!)).toEqual([{ from: Number.NEGATIVE_INFINITY, signers: ids.slice(0, 2).sort() }])
   })
 })

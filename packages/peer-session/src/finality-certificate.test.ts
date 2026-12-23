@@ -1,6 +1,6 @@
 import { putReleaseObservationCertificate, RELEASE_OBSERVATION_FORMAT, verifyReleaseObservation } from './release-observation.js'
 import { describe, expect, it } from 'vitest'
-import { bytesToHex, sha256Sync, utf8 } from '@chronolog/canonical'
+import { bytesToHex, principalOf, sha256Sync, utf8 } from '@chronolog/canonical'
 import { encodeKernelCbor, type DomainProgram } from '@chronolog/kernel'
 import { ContentAddressedStore, MemoryBytesStore, parseCasRef } from '@chronolog/records'
 import { AUTHORITY_DOMAIN } from './datalog-authority.js'
@@ -161,7 +161,7 @@ describe('finality certificates (chronolog-finality-certificate/v3)', () => {
     const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
     const { notes: { certificate: c } } = await certify(genesis, replica, cas)
     const verify = async (changed: FinalityCertificate) => verifyFinalityCertificate(changed, await closure(cas, await putFinalityCertificate(cas, changed)))
-    expect(c.segments[0]!.binding).toMatchObject({ policy: { roles: ['owner', 'admin'], roleWeight: 2, keys: [service] } })
+    expect(c.segments[0]!.binding).toMatchObject({ policy: { roles: ['owner', 'admin'], roleWeight: 2, keys: [principalOf(service)] } })
     expect([...(await verify(c)).decided.accepted].sort()).toEqual([...written].sort())
     const binding = anchorQuorumBinding(resolveSettlement({ slackMs: SLACK, intervalMs: 0, signers: { roles: ['owner', 'admin'], keys: [service] } })!)
     await expect(verify({ ...c, segments: [{ ...c.segments[0]!, binding }] })).rejects.toThrow('FINALITY_CERTIFICATE_INVALID:binding')

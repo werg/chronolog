@@ -102,7 +102,7 @@ describe('restoring a log from a replica (Layer 3)', () => {
         })
         const logId = genesis.logId
         clock.ms++
-        await admitPrincipal(original, logId, { admitter: owner, principalHex: member.publicKeyHex, role: 'writer' })
+        await admitPrincipal(original, logId, { admitter: owner, principalHex: member.id, role: 'writer' })
         const open = (who: LogPrincipalIdentity, store?: MemoryBytesStore) =>
           LogSession.open({ logId, identity: who, host: host.api, now, domains: genesis.domains, ...(store !== undefined ? { store } : {}) })
         const writer = await open(member)
@@ -124,7 +124,7 @@ describe('restoring a log from a replica (Layer 3)', () => {
           } else if (op.kind === 'rotate') {
             const key = generateEpochKey()
             const epoch = keys.push(key)
-            const lockbox = await sealGroupLockbox({ logId, group, epoch, epochKey: key, recipientPublicKeyHex: member.publicKeyHex, recipientWrapPublicKey: member.wrapPublicKey })
+            const lockbox = await sealGroupLockbox({ logId, group, epoch, epochKey: key, recipientHex: member.id, recipientWrapPublicKey: member.wrapPublicKey })
             await rotateGroupEpoch(original, logId, { rotator: owner, next: groupEpoch(group, key, epoch), newLockboxes: [lockbox] })
             for (const s of [writer, replica]) s.setGroupKey(group, epoch, key)
           } else if (op.kind === 'export') {

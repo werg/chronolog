@@ -5,7 +5,11 @@ import { computeFactId, signFact, type SignedFact } from '@chronolog/kernel'
 import { encodeStateNode } from '@chronolog/materializer'
 import { computeCasHash, encodeCasNode, MemoryBytesStore, type BytesStore } from '@chronolog/records'
 import { createLog, createLogIdentity, encryptFactForGroup, generateEpochKey, groupEpoch, sealGroupLockbox, type LogPrincipalIdentity } from './log-session.js'
-import { createSqlLogStorage, LOG_STORAGE_SCHEMA_SQL, openLogServiceHost, publishCheckpointClaim, signHostRequest, type LogServiceHost } from './log-service.js'
+import { offerSaid, saidBy } from './checkpoint-state-fixture.js'
+import { NO_LOG_ROWS } from './log-rows.js'
+import { baseOf } from './log-session-checkpoint-format.js'
+import type { LogCheckpoint } from './log-session-types.js'
+import { createSqlLogStorage, LOG_STORAGE_SCHEMA_SQL, openLogServiceHost, signHostRequest, type LogServiceHost } from './log-service.js'
 import { clearObjectStoreCaches, ObjectLog, type ObjectStorageBucket } from './object-bytes-store.js'
 import { LogApplicationSession } from './log-application.js'
 import { LogStoreKeys } from './log-session-storage.js'
@@ -79,6 +83,12 @@ async function setup(store: BytesStore, logs = 1) {
   }
   const stored = (nodes: readonly Node[]) => Promise.all(nodes.map(async n => (await store.get(`cas/pub/${n.hash}`)) !== null))
   return { clock, owner, identity, genesis, host, open, ids, put, naming, write, withdraw, served, stored }
+}
+
+/** The owner's word for a state, whatever is in it. */
+async function offer(t: Awaited<ReturnType<typeof setup>>, logId: string, stateRoot: string, hash: string, bundle?: LogCheckpoint['bundle']) {
+  const base = baseOf(logId, 'app', { stateRoot, cut: { throughMs: t.clock.ms, authorityMs: t.clock.ms } }, { log: NO_LOG_ROWS, before: [], state: { root: stateRoot, hash, level: 0, near: 0 } })
+  return offerSaid(t.host, base, { ...await saidBy(t.owner, base), ...(bundle !== undefined ? { bundle } : {}) }, t.owner, t.clock.ms)
 }
 
 describe.each(Object.keys(STORES))('content goes with the entries that name it (%s)', kind => {
@@ -160,8 +170,7 @@ describe.each(Object.keys(STORES))('content goes with the entries that name it (
       // Each in a part of its own, and one part beside them that names nothing
       const parts = [...content.map(one => part([one])), part([])], top = part([], parts)
       await t.host.putContent(t.put([bundle, ...parts, top], [bundle, top]))
-      await publishCheckpointClaim(t.host, logId, { domain: 'app', throughMs: t.clock.ms, stateRoot: bundle.hash, signer: t.owner,
-        bundle: { refs: [bundle.hash], roots: [bundle.hash] }, state: top.hash })
+      await offer(t, logId, bundle.hash, top.hash, { refs: [bundle.hash], roots: [bundle.hash] })
       return [top, ...parts]
     }
     const [first, current, next, last, picture, kept] = [node(), node(), node(), node(), node(), node()] as const
@@ -175,7 +184,7 @@ describe.each(Object.keys(STORES))('content goes with the entries that name it (
     // The state of the current one names the picture, and nobody starts from it any more: what leads there goes, and the rest waits for the next
     expect(await t.served([first, current, picture, kept])).toEqual([false, true, false, true])
     expect(await t.served(state)).toEqual([false, false, true, true])
-    await expect(publishCheckpointClaim(t.host, logId, { domain: 'app', throughMs: t.clock.ms, stateRoot: next.hash, signer: t.owner, state: state[0]!.hash })).rejects.toThrow('CHECKPOINT_STATE_UNKNOWN')
+    await expect(offer(t, logId, next.hash, state[0]!.hash)).rejects.toThrow('CHECKPOINT_STATE_UNKNOWN')
     await publish(next, [kept])
     await publish(last, [kept])
     expect(await t.served([current, next, last, kept])).toEqual([false, true, true, true])
@@ -291,7 +300,7 @@ describe.each(Object.keys(STORES))('content goes with the entries that name it (
       clock.ms++
       return createAuthorityFact({ logId, author, authorTimeMs: clock.ms, assertions: [{ relation: 'group_epoch', ...groupEpoch(group, epochKey) }] })
     }
-    const box = (epochKey: Uint8Array) => sealGroupLockbox({ logId, group, epoch: 1, epochKey, recipientPublicKeyHex: t.owner.publicKeyHex, recipientWrapPublicKey: t.owner.wrapPublicKey })
+    const box = (epochKey: Uint8Array) => sealGroupLockbox({ logId, group, epoch: 1, epochKey, recipientHex: t.owner.id, recipientWrapPublicKey: t.owner.wrapPublicKey })
     const sealed = async (epochKey: Uint8Array): Promise<JointEntry> => {
       clock.ms++
       const fact = signFact({ v: 1, author: t.owner.publicKey, authorTime: clock.ms, target: { kind: 'log', logId }, label: group, epoch: 1,
@@ -379,8 +388,7 @@ it('a withdrawal takes no content of entries whose bodies the history let go', a
     t.clock.ms++
     const bundle = node(), parts = content.map(one => part([one])), top = part([], parts)
     await t.host.putContent(t.put([bundle, ...parts, top], [bundle, top]))
-    await publishCheckpointClaim(t.host, logId, { domain: 'app', throughMs: t.clock.ms, stateRoot: bundle.hash, signer: t.owner,
-      bundle: { refs: [bundle.hash], roots: [bundle.hash] }, state: top.hash })
+    await offer(t, logId, bundle.hash, top.hash, { refs: [bundle.hash], roots: [bundle.hash] })
   }
   await authority({ relation: 'history_retention', retention: { keep: 'auto', minEntries: MIN_ENTRIES, minAgeMs: DAY_MS } })
   const [mine, theirs] = [node(), node()] as const

@@ -1,7 +1,7 @@
 // Union merges across a fork family (docs/FORKS.md): a command fact that targets the family is valid
 // in every log of it, so following a parent and merging from a copy admit the original signed facts,
 // with their authors and author times, under the destination's own rules.
-import { utf8 } from '@chronolog/canonical'
+import { principalIdHexSync, utf8 } from '@chronolog/canonical'
 import { QuickJsSandbox } from '@chronolog/materializer'
 import { computeFactId, DomainFoldEngine, signFact, type AuthorityOracle, type DomainProgram, type FactTarget, type SignedFact } from '@chronolog/kernel'
 import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
@@ -82,7 +82,7 @@ describe('fork families: following and merging with the original facts', () => {
     const owner = createLogIdentity()
     const writer = createLogIdentity()
     const parentGenesis = await createLog(host, { creator: owner, domains: DOMAINS, finality: settlement })
-    await admitPrincipal(host, parentGenesis.logId, { admitter: owner, principalHex: writer.publicKeyHex, role: 'writer' })
+    await admitPrincipal(host, parentGenesis.logId, { admitter: owner, principalHex: writer.id, role: 'writer' })
     const parent = await bound(host, parentGenesis, owner, now)
     const root = await parent.session.familyRootLogId()
     expect(root).toBe(parentGenesis.logId)
@@ -105,8 +105,8 @@ describe('fork families: following and merging with the original facts', () => {
     // In authored order; the owner's post first here
     const all = parent.session.familyFacts('board')
     expect(all).toHaveLength(2)
-    const ownerHex = owner.publicKeyHex
-    const byOwner = all.find(f => Buffer.from(f.fact.author).toString('hex') === ownerHex)!
+    const ownerHex = owner.id
+    const byOwner = all.find(f => principalIdHexSync(f.fact.author) === ownerHex)!
     const family = [byOwner, all.find(f => f !== byOwner)!]
 
     // Following: the copy imports the family's facts under its own rules. The writer is no member of
@@ -115,7 +115,7 @@ describe('fork families: following and merging with the original facts', () => {
     const followed = await child.session.importFamilyFacts('board', family.map(f => f.fact))
     expect(followed.map(r => r.ok)).toEqual([true, false])
     expect(followed[1]).toMatchObject({ ok: false, code: 'UNAUTHORIZED' })
-    expect(await board(child.session)).toEqual([`${owner.publicKeyHex.slice(0, 8)}:from the owner`])
+    expect(await board(child.session)).toEqual([`${owner.id.slice(0, 8)}:from the owner`])
     await finalize(childGenesis.logId)
     await child.session.syncWithHost()
     const final = child.session.finalCommands('board')
@@ -138,7 +138,7 @@ describe('fork families: following and merging with the original facts', () => {
     const fromCopy = child.session.familyFacts('board').filter(f => !family.some(p => p.factId === f.factId))
     expect(fromCopy).toHaveLength(1)
     expect((await parent.session.importFamilyFacts('board', fromCopy.map(f => f.fact)))[0]).toMatchObject({ ok: true, known: false })
-    expect(await board(parent.session)).toContain(`${owner.publicKeyHex.slice(0, 8)}:made on the copy`)
+    expect(await board(parent.session)).toContain(`${owner.id.slice(0, 8)}:made on the copy`)
 
     // A copy of the copy is still in the family: it follows the root's facts too
     const grandGenesis = await createLog(host, { creator: owner, domains: DOMAINS, finality: settlement, origin: copyOf(childGenesis) })
@@ -166,7 +166,7 @@ describe('fork families: following and merging with the original facts', () => {
     const owner = createLogIdentity()
     const writer = createLogIdentity()
     const parentGenesis = await createLog(host, { creator: owner, domains: DOMAINS, finality: settlement })
-    await admitPrincipal(host, parentGenesis.logId, { admitter: owner, principalHex: writer.publicKeyHex, role: 'writer' })
+    await admitPrincipal(host, parentGenesis.logId, { admitter: owner, principalHex: writer.id, role: 'writer' })
     const parent = await bound(host, parentGenesis, owner, now)
     const root = await parent.session.familyRootLogId()
     const childGenesis = await createLog(host, { creator: owner, domains: DOMAINS, finality: settlement, origin: copyOf(parentGenesis) })
@@ -183,12 +183,12 @@ describe('fork families: following and merging with the original facts', () => {
     expect((await child.session.importFamilyFacts('board', family)).map(r => r.ok ? 'ok' : r.code)).toEqual(['UNAUTHORIZED', 'UNAUTHORIZED'])
     // A device of the copy that may not admit gets nowhere: the refusal stands
     const reader = createLogIdentity()
-    await admitPrincipal(host, childGenesis.logId, { admitter: owner, principalHex: reader.publicKeyHex, role: 'reader' })
+    await admitPrincipal(host, childGenesis.logId, { admitter: owner, principalHex: reader.id, role: 'reader' })
     const r = await device(host, childGenesis, reader, now)
     expect((await r.session.importFamilyFacts('board', family, { admitAuthors: 'writer' })).every(x => !x.ok)).toBe(true)
     const kept = await child.session.importFamilyFacts('board', family, { admitAuthors: 'writer' })
     expect(kept).toEqual(family.map(f => ({ factId: computeFactId(f), ok: true, known: false, importId: expect.stringMatching(/^[0-9a-f]{64}$/u) })))
-    const by = writer.publicKeyHex.slice(0, 8)
+    const by = writer.id.slice(0, 8)
     expect(await board(child.session)).toEqual([`${by}:first by the writer`, `${by}:second by the writer`])
     // Final on the copy, naming the parent's fact ids and author times
     await finalize(childGenesis.logId)
@@ -203,12 +203,12 @@ describe('fork families: following and merging with the original facts', () => {
     const writer = createLogIdentity()
     const reader = createLogIdentity()
     const parentGenesis = await createLog(host, { creator: owner, domains: DOMAINS, finality: settlement })
-    await admitPrincipal(host, parentGenesis.logId, { admitter: owner, principalHex: writer.publicKeyHex, role: 'writer' })
+    await admitPrincipal(host, parentGenesis.logId, { admitter: owner, principalHex: writer.id, role: 'writer' })
     const parent = await bound(host, parentGenesis, owner, now)
     const root = await parent.session.familyRootLogId()
     const childGenesis = await createLog(host, { creator: owner, domains: DOMAINS, finality: settlement, origin: copyOf(parentGenesis) })
     const child = await bound(host, childGenesis, owner, now)
-    await admitPrincipal(host, childGenesis.logId, { admitter: owner, principalHex: reader.publicKeyHex, role: 'reader' })
+    await admitPrincipal(host, childGenesis.logId, { admitter: owner, principalHex: reader.id, role: 'reader' })
     const w = await device(host, parentGenesis, writer, now)
     await post(w.session, 'by the writer', root)
     await post(parent.session, 'by the owner', root)
@@ -239,10 +239,10 @@ describe('fork families: following and merging with the original facts', () => {
     const ownAgain = importBy(owner, own.fact)
     expect(await host.submitEntries(childGenesis.logId, { domain: 'board', items: [{ publicFact: ownAgain }] })).toMatchObject([{ ok: false, code: 'FAMILY_IMPORT_OWN' }])
     expect((await child.session.ingestPeerFacts('board', [ownAgain])).rejected).toBe(1)
-    expect(await board(child.session)).toEqual([`${owner.publicKeyHex.slice(0, 8)}:on the copy`])
+    expect(await board(child.session)).toEqual([`${owner.id.slice(0, 8)}:on the copy`])
     // A refused import takes nothing: the owner's own import of the command holds
     expect((await child.session.importFamilyFacts('board', [of(owner).fact]))[0]).toMatchObject({ ok: true, known: false })
-    expect(await board(child.session)).toEqual([`${owner.publicKeyHex.slice(0, 8)}:on the copy`, `${owner.publicKeyHex.slice(0, 8)}:by the owner`])
+    expect(await board(child.session)).toEqual([`${owner.id.slice(0, 8)}:on the copy`, `${owner.id.slice(0, 8)}:by the owner`])
   }, 120_000)
 
   it('an application session writes to its family by default and imports another family log\'s facts', async () => {
@@ -326,7 +326,7 @@ describe('a copy and the base facts its genesis names', () => {
       const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
       await expect(LogSession.open({ logId: dated.logId, genesis: dated, identity: owner, host, domains: dated.domains, modules: { cas, sandbox: new QuickJsSandbox() } })).rejects.toThrow('FORK_BASE_AFTER_GENESIS')
       const baseState = forked.engine.getTopicState('board')
-      const by = owner.publicKeyHex.slice(0, 8)
+      const by = owner.id.slice(0, 8)
       expect(baseState).toEqual([{ by, text: 'in the base' }])
 
       // A participant binds the copy at the base's state, as `branch({ shared: true })` does
@@ -388,7 +388,7 @@ describe('following a parent after the copy has written', () => {
     const owner = createLogIdentity()
     const writer = createLogIdentity()
     const parentGenesis = await createLog(host, { creator: owner, domains: DOMAINS, finality: settlement })
-    await admitPrincipal(host, parentGenesis.logId, { admitter: owner, principalHex: writer.publicKeyHex, role: 'writer' })
+    await admitPrincipal(host, parentGenesis.logId, { admitter: owner, principalHex: writer.id, role: 'writer' })
     const parent = await bound(host, parentGenesis, owner, now)
     const root = await parent.session.familyRootLogId()
     const childGenesis = await createLog(host, { creator: owner, domains: DOMAINS, finality: settlement, origin: copyOf(parentGenesis) })
@@ -423,7 +423,7 @@ describe('following a parent after the copy has written', () => {
     expect(imported).toMatchObject({ factId: a!.factId, ok: true, known: false })
     await finalize(childGenesis.logId)
     await child.session.syncWithHost()
-    const by = owner.publicKeyHex.slice(0, 8)
+    const by = owner.id.slice(0, 8)
     const expected = [`${by}:B on the copy`, `${by}:A on the parent`]
     expect(await board(child.session)).toEqual(expected)
     // Kept by an import of the copy's own, final there, naming the original
@@ -431,7 +431,7 @@ describe('following a parent after the copy has written', () => {
     const importId = imported!.ok ? imported!.importId! : ''
     expect(child.session.factStatus('board', importId)).toBe('final')
     const final = child.session.finalCommands('board').find(c => c.factId === importId)!
-    expect(final).toMatchObject({ authorHex: owner.publicKeyHex, imported: { factId: a!.factId, authorTimeMs: a!.authorTimeMs }, parts: [{ outcome: 'accepted' }] })
+    expect(final).toMatchObject({ authorHex: owner.id, imported: { factId: a!.factId, authorTimeMs: a!.authorTimeMs }, parts: [{ outcome: 'accepted' }] })
     // Every replica folds it alike: a cold one, and one reopened from its store
     const cold = await device(host, childGenesis, createLogIdentity(), now)
     expect(await board(cold.session)).toEqual(expected)
@@ -474,12 +474,12 @@ describe('following a parent after the copy has written', () => {
     expect(anchoredBetween).toBe(1)
     expect(kept).toMatchObject([{ factId: computeFactId(family[0]!), ok: true, known: false }])
     await settleBoth()
-    const by = writer.publicKeyHex.slice(0, 8)
-    expect(await board(child.session)).toEqual([`${child.session.identity.publicKeyHex.slice(0, 8)}:on the copy`, `${by}:by the writer`])
+    const by = writer.id.slice(0, 8)
+    expect(await board(child.session)).toEqual([`${child.session.identity.id.slice(0, 8)}:on the copy`, `${by}:by the writer`])
     expect(kept).toEqual([{ factId: computeFactId(family[0]!), ok: true, known: false, importId: expect.stringMatching(/^[0-9a-f]{64}$/u) }])
-    expect(child.session.finalCommands('board').at(-1)).toMatchObject({ authorHex: writer.publicKeyHex, parts: [{ outcome: 'accepted' }] })
+    expect(child.session.finalCommands('board').at(-1)).toMatchObject({ authorHex: writer.id, parts: [{ outcome: 'accepted' }] })
     // The admission held: the writer is a member of the copy from before its import
-    expect(child.session.authority!.can(writer.publicKeyHex, 'write', 'board', Number.MAX_SAFE_INTEGER)).toBe(true)
+    expect(child.session.authority!.can(writer.id, 'write', 'board', Number.MAX_SAFE_INTEGER)).toBe(true)
     await Promise.all([w.session.close(), child.session.close()])
   }, 120_000)
 
@@ -495,7 +495,7 @@ describe('following a parent after the copy has written', () => {
     const [res] = await parent.session.importFamilyFacts('board', [early])
     expect(res).toMatchObject({ factId: computeFactId(early), ok: false, code: 'late' })
     expect(parent.session.factStatus('board', computeFactId(early))).toBe('refused')
-    expect(await board(parent.session)).toEqual([`${owner.publicKeyHex.slice(0, 8)}:after it`])
+    expect(await board(parent.session)).toEqual([`${owner.id.slice(0, 8)}:after it`])
     await Promise.all([parent.session.close(), child.session.close()])
   }, 120_000)
 
@@ -526,7 +526,7 @@ describe('following a parent after the copy has written', () => {
     const results = await child.session.importFamilyFacts('board', family)
     expect(results.map(r => r.ok ? 'ok' : r.code)).toEqual(['ok', 'quota'])
     await settleBoth()
-    const by = writer.publicKeyHex.slice(0, 8)
+    const by = writer.id.slice(0, 8)
     expect(await board(child.session)).toEqual([`${by}:first (as a guest)`])
     const cold = await device(host, childGenesis, createLogIdentity(), now)
     expect(await board(cold.session)).toEqual([`${by}:first (as a guest)`])

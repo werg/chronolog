@@ -38,8 +38,8 @@ async function smallPage(privacy: Privacy, signers: 'one' | 'three') {
     domains: [{ domain: 'app', isDefaultDomain: true, topics: ['count'], ...(sealed ? { privacy: { content: { group: groupId }, authorTime: 'sealed' as const, author: 'pseudonym' as const } } : {}) }],
     ...(sealed ? { initialGroups: [groupEpoch(groupId, key, 1, [pseudonym.publicKey])] } : {}),
   })
-  for (const admin of admins) await admitPrincipal(host, genesis.logId, { admitter: owner, principalHex: admin.publicKeyHex, role: 'admin' })
-  await admitPrincipal(host, genesis.logId, { admitter: owner, principalHex: writer.publicKeyHex, role: 'writer' })
+  for (const admin of admins) await admitPrincipal(host, genesis.logId, { admitter: owner, principalHex: admin.id, role: 'admin' })
+  await admitPrincipal(host, genesis.logId, { admitter: owner, principalHex: writer.id, role: 'writer' })
   const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
   const setup = new LogSession({ logId: genesis.logId, identity: owner, host, domains: genesis.domains, modules: { cas, sandbox: new QuickJsSandbox() }, now })
   if (sealed) setup.setGroupKey(groupId, 1, key, pseudonym.seed)
@@ -65,12 +65,12 @@ async function smallPage(privacy: Privacy, signers: 'one' | 'three') {
       const answer = await (value as (...a: unknown[]) => unknown).apply(target, args)
       if (name === 'submitEntries' && link.deaf) throw new Error('ANSWER_LOST')
       if (name === 'pullAfter') {
-        const page = answer as { entries: StoredLogEntry[]; anchors: unknown[] }
-        return { ...page, entries: drop(page.entries), ...(link.mute && args[1] === 'app' ? { anchors: [] } : {}) }
+        const page = answer as { entries: StoredLogEntry[]; votes: unknown[] }
+        return { ...page, entries: drop(page.entries), ...(link.mute && args[1] === 'app' ? { votes: [] } : {}) }
       }
       if (name === 'boot') {
         const boot = answer as BootResponse
-        return { ...boot, deltaEntries: Object.fromEntries(Object.entries(boot.deltaEntries).map(([d, entries]) => [d, drop(entries)])), ...(link.mute ? { anchors: { ...boot.anchors, app: [] } } : {}) }
+        return { ...boot, deltaEntries: Object.fromEntries(Object.entries(boot.deltaEntries).map(([d, entries]) => [d, drop(entries)])), ...(link.mute ? { votes: { ...boot.votes, app: [] } } : {}) }
       }
       return answer
     }
@@ -272,14 +272,14 @@ describe('history the service itself dropped', () => {
 
 it('a write that came too late counts as pending until it is written again and sent', async () => {
   const p = await smallPage('public', 'one')
-  // The signers' statements reach the device late: it sends what they refused already, and hears of it after
+  // The signers' votes reach the device late: it sends what they refused already, and hears of it after
   let heard = true
   const late = new Proxy(p.host, { get(target, name) {
     const value = Reflect.get(target, name) as unknown
     if (typeof value !== 'function') return value
     return async (...args: unknown[]) => {
       const answer = await (value as (...a: unknown[]) => unknown).apply(target, args)
-      return name === 'pullAfter' && args[1] === 'app' && !heard ? { ...answer as object, anchors: [], nextAnchors: (args[3] as { anchorsAfter?: string }).anchorsAfter ?? '' } : answer
+      return name === 'pullAfter' && args[1] === 'app' && !heard ? { ...answer as object, votes: [], nextVotes: (args[3] as { votesAfter?: string }).votesAfter ?? '' } : answer
     }
   } })
   const app = await p.open(p.writer, new MemoryBytesStore(), late)

@@ -6,7 +6,7 @@
  * sent when.
  *
  * Every message is a frame: four bytes of length, then that many bytes.
- *   1. `greet`, from the side that was called: its key's digest, its session and a fresh nonce. It
+ *   1. `greet`, from the side that was called: its key's id, its session and a fresh nonce. It
  *      proves nothing yet; a caller that knows only an address learns whom to expect.
  *   2. `offer`, signed by the caller: that nonce, its own, and an ML-KEM-768 encapsulation key. An
  *      offer seen before names an older nonce.
@@ -14,10 +14,10 @@
  * From here every frame is a record sealed under the link's keys, strictly in order. The caller
  * sends the first; the called side counts the link as open once that one opened.
  *
- * The caller takes only the key it called, or one that it finds by the digest itself. The called side asks `admit` about the key an offer
+ * The caller takes only the key it called, or one that it finds by the id itself. The called side asks `admit` about the key an offer
  * names before it does anything costly, and a stream that is not proven within `provenWithinMs` is cut.
  */
-import { assertCanonicalCbor, bytesToHex, encodeCanonicalCbor, equalBytes, hexToBytes, sha256Sync, type CborValue } from '@chronolog/canonical'
+import { assertCanonicalCbor, bytesToHex, encodeCanonicalCbor, equalBytes, hexToBytes, principalIdHexSync, principalOf, sha256Sync, type CborValue, type PrincipalId } from '@chronolog/canonical'
 import { MLKEM_ENCAPSULATED_KEY_BYTES, MLKEM_PUBLIC_KEY_BYTES } from '@chronolog/crypto'
 import { CHRONOLOG_PROTOCOL, MLDSA65_PUBLIC_KEY_BYTES, MLDSA65_SIGNATURE_BYTES, signMLDSA65Sync, verifyMLDSA65Sync } from '@chronolog/protocol'
 import type { PeerFrameLane } from '@chronolog/records'
@@ -57,8 +57,8 @@ export interface StreamLinkOptions {
 }
 
 export interface StreamLink {
-  /** The key the other side proved, and its process's session. */
-  readonly peer: string
+  /** The id of the key the other side proved, and its process's session. */
+  readonly peer: PrincipalId
   readonly peerSession: string
   /** This side called. */
   readonly caller: boolean
@@ -116,9 +116,7 @@ function framed(stream: LinkByteStream): { send(frame: Uint8Array): Promise<void
   }
 }
 
-const digestOfKey = (key: string): Uint8Array => sha256Sync(hexToBytes(key))
-/** How a greeting names a key. */
-export const linkKeyDigest = (key: string): string => bytesToHex(digestOfKey(key))
+const idBytes = (key: string): Uint8Array => hexToBytes(principalOf(key))
 
 function fields(bytes: Uint8Array, kind: string, length: number): readonly CborValue[] {
   let value: CborValue
@@ -144,46 +142,47 @@ function checkSignature(key: Uint8Array, all: readonly CborValue[]): void {
 const EMPTY = new Uint8Array(0)
 
 type Hello = ReturnType<typeof framed>
-interface Proven { readonly keys: LinkKeys; readonly peer: string; readonly peerSession: string }
+interface Proven { readonly keys: LinkKeys; readonly peer: PrincipalId; readonly peerSession: string }
 
-async function call(o: StreamLinkOptions, wire: Hello, called: string | ((digest: string) => string | null)): Promise<Proven> {
+async function call(o: StreamLinkOptions, wire: Hello, called: string | ((id: PrincipalId) => string | null)): Promise<Proven> {
   const greeting = await wire.next(HELLO_MAX_BYTES)
   if (greeting === null) throw new LinkError('LINK_STREAM_CLOSED')
-  const greet = fields(greeting, 'greet', 5), digest = binary(greet[2], 32), theirs = binary(greet[3], 16), theirNonce = binary(greet[4], 16)
-  const peer = typeof called === 'string' ? called : called(bytesToHex(digest))
-  if (peer === null) throw new LinkError('LINK_STREAM_NOT_ADMITTED')
-  same(digest, digestOfKey(peer))
+  const greet = fields(greeting, 'greet', 5), named = binary(greet[2], 32), theirs = binary(greet[3], 16), theirNonce = binary(greet[4], 16)
+  const key = typeof called === 'string' ? called : called(bytesToHex(named) as PrincipalId)
+  if (key === null) throw new LinkError('LINK_STREAM_NOT_ADMITTED')
+  const peer = principalOf(key)
+  same(named, hexToBytes(peer))
   const nonce = randomLinkSession(), kem = new LinkKemOffer()
   try {
-    const offer = signed(o.identity.signingSeed, [DOMAIN, 'offer', o.logId, hexToBytes(o.identity.publicKeyHex), hexToBytes(o.session), hexToBytes(nonce), digest, theirs, theirNonce, kem.encapsulationKey])
+    const offer = signed(o.identity.signingSeed, [DOMAIN, 'offer', o.logId, hexToBytes(o.identity.publicKeyHex), hexToBytes(o.session), hexToBytes(nonce), named, theirs, theirNonce, kem.encapsulationKey])
     await wire.send(offer)
     const bytes = await wire.next(HELLO_MAX_BYTES)
     if (bytes === null) throw new LinkError('LINK_STREAM_CLOSED')
     // The offer's hash names the log, both keys, sessions and nonces: nothing of it needs saying again
     const answer = fields(bytes, 'answer', 5), ciphertext = binary(answer[3], MLKEM_ENCAPSULATED_KEY_BYTES)
     same(answer[2], sha256Sync(offer))
-    checkSignature(hexToBytes(peer), answer)
+    checkSignature(hexToBytes(key), answer)
     const peerSession = bytesToHex(theirs)
-    const party = (key: string, session: string, n: string): LinkParty => ({ key, session, nonce: n })
-    return { peer, peerSession, keys: kem.finish({ logId: o.logId, offerer: party(o.identity.publicKeyHex, o.session, nonce), answerer: party(peer, peerSession, bytesToHex(theirNonce)), carrier: { kind: 'stream' }, ciphertext }) }
+    const party = (key: PrincipalId, session: string, n: string): LinkParty => ({ key, session, nonce: n })
+    return { peer, peerSession, keys: kem.finish({ logId: o.logId, offerer: party(principalOf(o.identity.publicKeyHex), o.session, nonce), answerer: party(peer, peerSession, bytesToHex(theirNonce)), carrier: { kind: 'stream' }, ciphertext }) }
   } finally { kem.erase() }
 }
 
-async function answerCall(o: StreamLinkOptions, wire: Hello, admit: (key: string) => boolean): Promise<Proven> {
+async function answerCall(o: StreamLinkOptions, wire: Hello, admit: (id: PrincipalId) => boolean): Promise<Proven> {
   const nonce = randomLinkSession(), session = hexToBytes(o.session)
-  await wire.send(encodeCanonicalCbor([DOMAIN, 'greet', digestOfKey(o.identity.publicKeyHex), session, hexToBytes(nonce)]))
+  await wire.send(encodeCanonicalCbor([DOMAIN, 'greet', idBytes(o.identity.publicKeyHex), session, hexToBytes(nonce)]))
   const bytes = await wire.next(HELLO_MAX_BYTES)
   if (bytes === null) throw new LinkError('LINK_STREAM_CLOSED')
-  const offer = fields(bytes, 'offer', 11), key = binary(offer[3], MLDSA65_PUBLIC_KEY_BYTES), peer = bytesToHex(key)
+  const offer = fields(bytes, 'offer', 11), key = binary(offer[3], MLDSA65_PUBLIC_KEY_BYTES), peer = principalIdHexSync(key)
   same(offer[2], o.logId)
-  same(offer[6], digestOfKey(o.identity.publicKeyHex))
+  same(offer[6], idBytes(o.identity.publicKeyHex))
   same(offer[7], session)
   same(offer[8], hexToBytes(nonce))
   const peerSession = bytesToHex(binary(offer[4], 16)), peerNonce = bytesToHex(binary(offer[5], 16)), encapsulationKey = binary(offer[9], MLKEM_PUBLIC_KEY_BYTES)
   if (!admit(peer)) throw new LinkError('LINK_STREAM_NOT_ADMITTED')
   checkSignature(key, offer)
   const { ciphertext, keys } = answerLinkKem({
-    logId: o.logId, offerer: { key: peer, session: peerSession, nonce: peerNonce }, answerer: { key: o.identity.publicKeyHex, session: o.session, nonce },
+    logId: o.logId, offerer: { key: peer, session: peerSession, nonce: peerNonce }, answerer: { key: principalOf(o.identity.publicKeyHex), session: o.session, nonce },
     carrier: { kind: 'stream' }, encapsulationKey,
   })
   await wire.send(signed(o.identity.signingSeed, [DOMAIN, 'answer', sha256Sync(bytes), ciphertext]))
@@ -339,15 +338,15 @@ async function open(stream: LinkByteStream, options: StreamLinkOptions, caller: 
 }
 
 /**
- * Link to `peer`, whom this side called over `stream`. Who has only an address passes a function that
- * finds the key for a digest (`linkKeyDigest`) among those it would link to. The stream is closed if it fails.
+ * Link to `peer`, a whole key, which this side called over `stream`. Who has only an address passes a function that
+ * finds the key for an id among those it would link to. The stream is closed if it fails.
  */
-export function callStreamLink(stream: LinkByteStream, peer: string | ((digest: string) => string | null), options: StreamLinkOptions): Promise<StreamLink> {
+export function callStreamLink(stream: LinkByteStream, peer: string | ((id: PrincipalId) => string | null), options: StreamLinkOptions): Promise<StreamLink> {
   return open(stream, options, true, wire => call(options, wire, peer))
 }
 
 /** Answer whoever called over `stream`, if `admit` takes the key they prove. The stream is closed if not. */
-export function answerStreamLink(stream: LinkByteStream, admit: (key: string) => boolean, options: StreamLinkOptions): Promise<StreamLink> {
+export function answerStreamLink(stream: LinkByteStream, admit: (id: PrincipalId) => boolean, options: StreamLinkOptions): Promise<StreamLink> {
   return open(stream, options, false, wire => answerCall(options, wire, admit))
 }
 
@@ -361,7 +360,7 @@ export function answerStreamLink(stream: LinkByteStream, admit: (key: string) =>
  */
 export function signTwinSession(identity: StreamLinkOptions['identity'], logId: string, session: string, other: string): Uint8Array {
   if (!ID.test(session) || !ID.test(other) || session === other) throw new LinkError('LINK_STREAM_SESSION_INVALID')
-  return signed(identity.signingSeed, [DOMAIN, 'twin', logId, hexToBytes(identity.publicKeyHex), hexToBytes(session), hexToBytes(other)])
+  return signed(identity.signingSeed, [DOMAIN, 'twin', logId, idBytes(identity.publicKeyHex), hexToBytes(session), hexToBytes(other)])
 }
 
 /** The sessions a twin statement names, or null if it is not one signed by `key` for `logId`. */
@@ -369,7 +368,7 @@ export function readTwinSession(bytes: Uint8Array, logId: string, key: string): 
   try {
     const all = fields(bytes, 'twin', 7)
     same(all[2], logId)
-    same(all[3], hexToBytes(key))
+    same(all[3], idBytes(key))
     const session = bytesToHex(binary(all[4], 16)), other = bytesToHex(binary(all[5], 16))
     if (session === other) return null
     checkSignature(hexToBytes(key), all)

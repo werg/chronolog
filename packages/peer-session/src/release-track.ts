@@ -3,7 +3,7 @@
  * chunked pending-import assembly, private-channel confidentiality boundary, and deterministic
  * activation evaluation (docs/SOVEREIGN_UPDATES.md §4–§6).
  */
-import { bytesToHex, decodeUtf8, sha256Sync, utf8 } from '@chronolog/canonical'
+import { bytesToHex, decodeUtf8, sha256Sync, utf8, principalOf } from '@chronolog/canonical'
 import { encodeKernelCbor } from '@chronolog/kernel'
 import {
   decodeProllyProof,
@@ -450,7 +450,7 @@ export function deriveInitialQuorumFromGenesis(sourceGenesis: {
   // A page's settlement notary does not sign the creator's ordinary lookup views.
   // Channel streams use the genesis committee, including single-signer committees.
   if (viewName !== undefined && !viewName.startsWith('channel/')) {
-    return { authoritySeq: 0, signers: [sourceGenesis.creatorPublicKeyHex], threshold: 1 }
+    return { authoritySeq: 0, signers: [principalOf(sourceGenesis.creatorPublicKeyHex)], threshold: 1 }
   }
   const rawPolicy = (sourceGenesis.authorityFinality?.policy ?? sourceGenesis.settlement) as
     | { readonly signers?: { readonly keys?: readonly unknown[] }; readonly quorum?: number | 'majority' }
@@ -462,7 +462,7 @@ export function deriveInitialQuorumFromGenesis(sourceGenesis: {
   if (counted && rawPolicy.signers.keys.length > 0) {
     const validKeys = rawPolicy.signers.keys.filter((k): k is string => typeof k === 'string' && PUBKEY_HEX.test(k))
     if (validKeys.length > 0) {
-      const unique = [...new Set(validKeys)].sort()
+      const unique = [...new Set(validKeys.map(principalOf))].sort()
       const threshold = typeof rawPolicy.quorum === 'number' && Number.isSafeInteger(rawPolicy.quorum)
         ? Math.max(1, Math.min(unique.length, rawPolicy.quorum))
         : Math.floor(unique.length / 2) + 1
@@ -470,7 +470,7 @@ export function deriveInitialQuorumFromGenesis(sourceGenesis: {
       if (state !== null) return state
     }
   }
-  return { authoritySeq: 0, signers: [sourceGenesis.creatorPublicKeyHex], threshold: 1 }
+  return { authoritySeq: 0, signers: [principalOf(sourceGenesis.creatorPublicKeyHex)], threshold: 1 }
 }
 
 /**

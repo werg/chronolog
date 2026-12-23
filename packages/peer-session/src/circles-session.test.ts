@@ -80,10 +80,10 @@ describe('circles on a page', () => {
     expect(await read(cem, 'ann')).toEqual({ ok: true, value: 5000 })
     expect(await read(owner, 'ann')).toEqual({ ok: false, reason: 'no-key' })
     expect(isSealedCell(await cell(owner, 'ann'))).toBe(true)
-    expect(owner.circles()).toEqual([{ id, keepers: [ids.ben.publicKeyHex], members: [ids.cem.publicKeyHex] }])
+    expect(owner.circles()).toEqual([{ id, keepers: [ids.ben.id], members: [ids.cem.id] }])
     await expect(owner.sealFor(id, 1, at('ann'))).rejects.toThrow(/CIRCLE_NOT_IN/)
     // What a page asks before it removes somebody
-    expect(circlesLeftWithoutKeeper(owner.circles(), new Set([ids.ben.publicKeyHex])).map(c => c.id)).toEqual([id])
+    expect(circlesLeftWithoutKeeper(owner.circles(), new Set([ids.ben.id])).map(c => c.id)).toEqual([id])
     // Put in another row, it does not open there
     expect(await cem.openSealed(await cell(cem, 'ann'), at('ben'))).toEqual({ ok: false, reason: 'damaged' })
     // The owner cannot take the place of a box either
@@ -98,7 +98,7 @@ describe('circles on a page', () => {
     const refused = await (await cem.write('rows', 'put', { row: 'ann', circle: id, cell: { fake: true } })).materialized()
     expect(refused).toMatchObject({ outcome: 'rejected' })
     expect(await cell(cem, 'ann')).toBeUndefined()
-    expect([await ben.query('rows', { can: id, who: ids.ben.publicKeyHex }), await ben.query('rows', { can: id, who: ids.cem.publicKeyHex })]).toEqual([true, false])
+    expect([await ben.query('rows', { can: id, who: ids.ben.id }), await ben.query('rows', { can: id, who: ids.cem.id })]).toEqual([true, false])
   })
 
   it('who comes later reads from then on, and the rest when it is shared', async () => {
@@ -119,7 +119,7 @@ describe('circles on a page', () => {
     const id = await ben.startCircle({ members: [ids.cem.publicKeyHex] })
     await settle(cem, owner)
     await owner.removeDevice(ids.ben.publicKeyHex)
-    expect(owner.circles()).toEqual([{ id, keepers: [], members: [ids.cem.publicKeyHex] }])
+    expect(owner.circles()).toEqual([{ id, keepers: [], members: [ids.cem.id] }])
     await cem.sync()
     // Nothing more is sealed under the key Ben has: Cem's device makes the next one, with nobody else there
     await add(cem, id, 'later', 7)
@@ -174,7 +174,7 @@ describe('circles on a page', () => {
     const id = await ben.startCircle({ members: [ids.cem.publicKeyHex] })
     await settle(owner)
     const key = ben.session.getGroupKey(id)!
-    const box = await sealGroupLockbox({ logId: genesis.logId, group: id, epoch: key.epoch, epochKey: key.key, recipientPublicKeyHex: ids.owner.publicKeyHex, recipientWrapPublicKey: hexToBytes(owner.session.authority!.latest().registers.wrapKeys.get(ids.owner.publicKeyHex)!) })
+    const box = await sealGroupLockbox({ logId: genesis.logId, group: id, epoch: key.epoch, epochKey: key.key, recipientHex: ids.owner.id, recipientWrapPublicKey: hexToBytes(owner.session.authority!.latest().registers.wrapKeys.get(ids.owner.id)!) })
     await expect(owner.session.storeLockboxes([box])).rejects.toThrow(/LOCKBOX_UNAUTHORIZED/)
   })
 })

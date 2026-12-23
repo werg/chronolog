@@ -119,7 +119,7 @@ async function scenario(members: number) {
     app.signals.join('cursor')
     return app
   }
-  const keys = identities.map(id => id.publicKeyHex)
+  const keys = identities.map(i => i.id)
   const wanted = new Set<string>()
   keys.forEach((k, i) => { for (const n of wantedNeighbours(k, keys)) { const j = keys.indexOf(n); wanted.add(i < j ? `${i}|${j}` : `${j}|${i}`) } })
   const missing = () => { const held = new Set(network.links()); return [...wanted].filter(p => !held.has(p)).length }

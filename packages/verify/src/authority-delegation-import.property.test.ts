@@ -64,8 +64,8 @@ const DELEGATION = { map: { admin: 'admin', courier: 'courier', reader: 'reader'
 const owner = createLogIdentity()
 const relayer = createLogIdentity()
 const ACCOUNTS = Array.from({ length: 120 }, (_, i) => `acct:u${i}`)
-// Device keys a Home lists (any 1952-byte key: the page never checks it signs)
-const DEVICES = Array.from({ length: 4 }, (_, d) => Array.from({ length: 61 }, (_, k) => sha(`device:${d}:${k}`)).join(''))
+// Device keys a Home lists (any id: the page never checks that its key signs)
+const DEVICES = Array.from({ length: 4 }, (_, d) => sha(`device:${d}`))
 const INTRUDER: DelegationGrant = { accountId: 'acct:intruder', role: 'admin' }
 
 /** Cut k: most accounts and devices, roles and expiries changing from cut to cut (some expire mid-run). */
@@ -191,7 +191,7 @@ describe('incremental delegation imports (Layer 3)', () => {
     await fc.assert(fc.asyncProperty(fc.array(step, { minLength: 1, maxLength: 7 }), async steps => {
       const page = new Page()
       let t = 990
-      expect(page.submit(owner, admitAs(relayer.publicKeyHex, 'reader'), t).ok).toBe(true)
+      expect(page.submit(owner, admitAs(relayer.id, 'reader'), t).ok).toBe(true)
       let current = -1
       let lastOk = t
       let delegated = false

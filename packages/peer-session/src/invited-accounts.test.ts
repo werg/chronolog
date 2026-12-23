@@ -2,7 +2,7 @@ import { capsOf, PAGE, SIGNED_IN, STANDARD_AUTHORITY_RULES_REF, STANDARD_ROLES, 
 import { encodeKernelCbor } from '@chronolog/kernel'
 import { describe, expect, it } from 'vitest'
 import {
-  accountBanSubject, admitAs, applyAuthorityFact, type AuthorityAssertion, type AuthorityGenesis, AuthorityRegisters, authorityStateOf, createAuthorityFact,
+  admitAs, applyAuthorityFact, type AuthorityAssertion, type AuthorityGenesis, AuthorityRegisters, authorityStateOf, createAuthorityFact,
   credentialPart, deviceSubjectOf, evaluationOf, type GenesisGrant, guestStanding, inviteAccountDigest, inviteIdOf, isMember, type JoinAttestation, pageOpensTo,
   replayAuthority, signInviteRedeem, signJoinAttestation,
 } from './datalog-authority.js'
@@ -69,8 +69,8 @@ describe('an accepted invitation is the account\'s', () => {
       expect(link.accept(phone, 'ann')).toBe('ok')
       if (approval) {
         expect(p.caps(phone)).toEqual([])
-        expect(p.regs().joinRequests.get(phone.publicKeyHex)).toMatchObject({ accountId: 'ann', inviteId: link.inviteId, role })
-        expect(p.submit(p.owner, [{ relation: 'approve_join', principalHex: phone.publicKeyHex }])).toBe('ok')
+        expect(p.regs().joinRequests.get(phone.id)).toMatchObject({ accountId: 'ann', inviteId: link.inviteId, role })
+        expect(p.submit(p.owner, [{ relation: 'approve_join', principalHex: phone.id }])).toBe('ok')
       }
       expect(p.caps(phone)).toEqual(roleCaps(role))
       // from here on nobody but the person signs anything
@@ -107,7 +107,7 @@ describe('an accepted invitation is the account\'s', () => {
     const p = page(), [phone, laptop] = two(), next = createLogIdentity()
     expect(p.invite('reader').accept(phone, 'ann')).toBe('ok')
     expect(p.submit(laptop, [p.join(laptop, 'ann')])).toBe('ok')
-    expect(p.submit(p.owner, [{ relation: 'revoke_device', principalHex: phone.publicKeyHex }])).toBe('ok')
+    expect(p.submit(p.owner, [{ relation: 'revoke_device', principalHex: phone.id }])).toBe('ok')
     expect(p.submit(next, [p.join(next, 'ann')])).toBe('ok')
     expect([p.caps(phone), p.caps(laptop), p.caps(next)]).toEqual([[], roleCaps('reader'), roleCaps('reader')])
     expect(p.submit(phone, [p.join(phone, 'ann')])).toBe('AUTHORITY_SELF_ADMISSION_REJECTED')
@@ -116,10 +116,10 @@ describe('an accepted invitation is the account\'s', () => {
   it('a person removed does not come back with the same link, on no device; with a new one they have its role', () => {
     const p = page(), [phone, laptop] = two(), link = p.invite('writer', { maxUses: 5 })
     expect(link.accept(phone, 'ann')).toBe('ok')
-    expect(p.submit(p.owner, [taken('acct:ann', 'writer'), { relation: 'revoke_device', principalHex: phone.publicKeyHex }, { relation: 'ban', subject: accountBanSubject('ann'), banned: true }])).toBe('ok')
+    expect(p.submit(p.owner, [taken('acct:ann', 'writer'), { relation: 'revoke_device', principalHex: phone.id }, { relation: 'ban', subject: 'acct:ann', banned: true }])).toBe('ok')
     expect([link.accept(phone, 'ann'), link.accept(laptop, 'ann'), p.submit(laptop, [p.join(laptop, 'ann')])]).toEqual(['AUTHORITY_BANNED', 'AUTHORITY_BANNED', 'AUTHORITY_BANNED'])
     // the ban lifted: the link has given what it had to give
-    expect(p.submit(p.owner, [{ relation: 'ban', subject: accountBanSubject('ann'), banned: false }])).toBe('ok')
+    expect(p.submit(p.owner, [{ relation: 'ban', subject: 'acct:ann', banned: false }])).toBe('ok')
     expect(link.accept(laptop, 'ann')).toBe('AUTHORITY_INVITE_EXHAUSTED')
     // and it is still good for others
     const other = createLogIdentity()
@@ -179,9 +179,9 @@ describe('a sign-in attested for an invitation', () => {
     expect(writes(visitor, 'vic')).toMatchObject({ account: 'vic' })
     expect(writes(phone, 'ann', link.inviteId)).toBeUndefined()
     // once ann is a reader, no further device of theirs writes as a mere visitor either
-    expect(pageOpensTo(p.genesis, p.regs(), visitor.publicKeyHex, 'ann')).toBe(true)
+    expect(pageOpensTo(p.genesis, p.regs(), visitor.id, 'ann')).toBe(true)
     expect(link.accept(phone, 'ann')).toBe('ok')
-    expect(pageOpensTo(p.genesis, p.regs(), visitor.publicKeyHex, 'ann')).toBe(false)
+    expect(pageOpensTo(p.genesis, p.regs(), visitor.id, 'ann')).toBe(false)
     expect(writes(visitor, 'ann')).toBeUndefined()
   })
 })
@@ -194,7 +194,7 @@ describe('somebody without an account', () => {
     expect(p.submit(phone, [p.join(phone, 'ann', link.inviteId), link.redeem(phone)])).toBe('ok')
     expect(p.submit(laptop, [p.join(laptop, 'ann')])).toBe('ok')
     expect([p.caps(phone), p.caps(laptop), link.uses()]).toEqual([roleCaps('reader'), roleCaps('reader'), 1])
-    expect([...p.regs().grants.values()].filter(g => g.subject === deviceSubjectOf(phone.publicKeyHex))).toEqual([])
+    expect([...p.regs().grants.values()].filter(g => g.subject === deviceSubjectOf(phone.id))).toEqual([])
     p.agrees()
   })
 
@@ -204,7 +204,7 @@ describe('somebody without an account', () => {
     expect(p.submit(phone, [link.redeem(phone)])).toBe('ok')
     expect(link.accept(phone, 'ann')).toBe('ok')
     expect(p.regs().invites.get(link.inviteId)).toMatchObject({ uses: 1, waiting: ['acct:ann'], redeemers: [] })
-    expect(p.submit(p.owner, [{ relation: 'approve_join', principalHex: phone.publicKeyHex }])).toBe('ok')
+    expect(p.submit(p.owner, [{ relation: 'approve_join', principalHex: phone.id }])).toBe('ok')
     expect(p.regs().invites.get(link.inviteId)).toMatchObject({ uses: 1, waiting: [], redeemers: ['acct:ann'] })
     expect(p.caps(phone)).toEqual(roleCaps('reader'))
   })
@@ -216,7 +216,7 @@ describe('approval', () => {
     expect(p.submit(p.owner, [{ relation: 'admission_mode', mode: 'approval' }])).toBe('ok')
     expect(p.submit(p.owner, [{ relation: 'approval_scope', scope: 'every' }])).toBe('ok')
     expect(p.submit(p.owner, [{ relation: 'default_role', role: 'writer' }])).toBe('ok')
-    const letIn = (d: LogPrincipalIdentity) => p.submit(p.owner, [{ relation: 'approve_join', principalHex: d.publicKeyHex }])
+    const letIn = (d: LogPrincipalIdentity) => p.submit(p.owner, [{ relation: 'approve_join', principalHex: d.id }])
     expect([link.accept(phone, 'ann'), link.accept(laptop, 'ann'), letIn(phone)]).toEqual(['ok', 'ok', 'ok'])
     expect(p.submit(p.owner, [taken('acct:ann', 'writer'), grant('acct:ann', 'reader')])).toBe('ok')
     expect(letIn(laptop)).toBe('ok')
@@ -244,7 +244,7 @@ describe('an account the page names', () => {
   it('is named only by who holds what it loses by that', () => {
     const p = page([{ subject: SIGNED_IN, role: 'admin', target: PAGE }]), [phone, helper] = two()
     expect(p.submit(p.owner, [{ relation: 'role', name: 'doorkeeper', label: 'Doorkeeper', caps: ['admit', 'read'] }])).toBe('ok')
-    expect(p.submit(p.owner, admitAs(helper.publicKeyHex, 'doorkeeper'))).toBe('ok')
+    expect(p.submit(p.owner, admitAs(helper.id, 'doorkeeper'))).toBe('ok')
     expect(p.submit(phone, [p.join(phone, 'ann')])).toBe('ok')
     expect(p.submit(helper, [grant('acct:ann', 'reader')])).toBe('AUTHORITY_UNAUTHORIZED')
     expect(p.submit(p.owner, [grant('acct:ann', 'reader')])).toBe('ok')

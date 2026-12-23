@@ -4,7 +4,7 @@ import { bindApplicationSession, type LogCommandOptions } from './application-bi
 import { describeApplication, type ApplicationDefinition } from './definition.js'
 import { awaitOwnedTask } from './lifetime.js'
 
-type ToolSession = Pick<LogApplicationSession, 'applicationId' | 'publicKeyHex' | 'operations' | 'readView' | 'signal' | 'submit'> & {
+type ToolSession = Pick<LogApplicationSession, 'applicationId' | 'id' | 'operations' | 'readView' | 'signal' | 'submit'> & {
   readonly definition?: ApplicationDefinition
   command?(name: string, input: unknown, options?: LogCommandOptions): Promise<LogOperation>
   query(name: string, input: unknown): Promise<unknown>
@@ -48,7 +48,7 @@ export function createScopedApplicationTools(
 
   const result = async (operation: LogOperation) => {
     const state = await operation.inspect()
-    check(state.applicationId === session.applicationId && state.author === session.publicKeyHex, 'APPLICATION_TOOL_OPERATION_FORBIDDEN')
+    check(state.applicationId === session.applicationId && state.author === session.id, 'APPLICATION_TOOL_OPERATION_FORBIDDEN')
     return {
       state,
       operationReference: {
@@ -62,7 +62,7 @@ export function createScopedApplicationTools(
 
   const scopedOperationId = async (rawId: string, context: { readonly caller: string }): Promise<string> => {
     check(typeof context.caller === 'string' && context.caller.length > 0 && context.caller.length <= 512 && typeof rawId === 'string' && rawId.length > 0 && rawId.length <= 512, 'APPLICATION_TOOL_SCOPE_INVALID')
-    const digest = await recordDigest(['scoped-tool-operation', session.applicationId, session.publicKeyHex, context.caller, rawId])
+    const digest = await recordDigest(['scoped-tool-operation', session.applicationId, session.id, context.caller, rawId])
     return digest
   }
 
@@ -95,7 +95,7 @@ export function createScopedApplicationTools(
         return result(operation)
       }
       const operation = await session.operations[request.kind === 'retry' ? 'retry' : 'get'](operationId)
-      check(operation !== null && (await operation.inspect()).author === session.publicKeyHex, 'APPLICATION_TOOL_OPERATION_FORBIDDEN')
+      check(operation !== null && (await operation.inspect()).author === session.id, 'APPLICATION_TOOL_OPERATION_FORBIDDEN')
       if (request.kind === 'wait') {
         const fact = request.fact ?? 'materialized'
         check(['stored', 'materialized', 'finalized'].includes(fact), 'APPLICATION_TOOL_FACT_INVALID')

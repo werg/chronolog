@@ -45,7 +45,7 @@ async function page(context: TestContext) {
   for (const topic of ['slow', 'quick']) expect((await a.session.bindTopic({ domain: 'd', topic, module: program.ref, imports: {}, config: { topic } })).ok).toBe(true)
   await a.session.syncWithHost()
   const writer = createLogIdentity()
-  await admitPrincipal(host, logId, { admitter: owner, principalHex: writer.publicKeyHex, role: 'writer' })
+  await admitPrincipal(host, logId, { admitter: owner, principalHex: writer.id, role: 'writer' })
   const write = (s: LogSession, topic: string, n: number) => s.authorCommand({ domain: 'd', topic, command: 'add', input: { n } })
   return { a, device, writer, write }
 }
@@ -111,7 +111,7 @@ describe('topics of one domain', () => {
     const kept = [2, 3, 4].map(n => ({ n, state: 'set' }))
     const results = await a.session.results('answers')
     expect(results.map(r => r.result)).toEqual(kept)
-    expect(results.at(-1)).toMatchObject({ factId: written[4]!.factId, authorHex: a.session.identity.publicKeyHex })
+    expect(results.at(-1)).toMatchObject({ factId: written[4]!.factId, authorHex: a.session.identity.id })
     expect((await a.session.results('answers', { limit: 1 })).map(r => r.result)).toEqual(kept.slice(-1))
     expect(await a.session.query('d', 'answers', null)).toBe('set')
     // A query an application asks reads them, of the live fold and of a snapshot; what a program asks does not

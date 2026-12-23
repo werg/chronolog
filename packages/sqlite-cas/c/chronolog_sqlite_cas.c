@@ -147,8 +147,8 @@ void __assert_fail(const char* expr, const char* file, int line, const char* fun
 }
 
 /* Kernel-bound execution context (never set from JS reducer arguments) */
-/* ML-DSA-65 public keys are 1952 bytes, represented as lowercase hex. */
-#define CHRONOLOG_ACTOR_HEX_LEN (1952 * 2)
+/* Whoever wrote is named by the id of their key: 32 bytes, lowercase hex. */
+#define CHRONOLOG_ACTOR_HEX_LEN (32 * 2)
 static char g_actor[CHRONOLOG_ACTOR_HEX_LEN + 1];
 static char g_op_id[65] = "0000000000000000000000000000000000000000000000000000000000000000";
 /* The id the fold's last-write lookups name this write by: a page log's fact id, else the op id. */

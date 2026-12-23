@@ -89,7 +89,7 @@ function engine(random: () => number, faults: Map<string, number>) {
         const read = op.op === 'copy' ? (random() < 0.5 ? ctx.readTopic(op.from) : all![op.from]) as { n: number } : null
         const note = op.op === 'copy' ? `${op.from}=${read!.n}`
           : op.op === 'head' ? `${op.of}@${ctx.foldHeads().topics.get(op.of) ?? '-'}`
-          : op.op === 'mine' ? `me@${ctx.foldHeads().authors.get(ctx.authorPrincipalIdHex)?.opId ?? '-'}` : op.op
+          : op.op === 'mine' ? `me@${ctx.foldHeads().authors.get(ctx.authorHex)?.opId ?? '-'}` : op.op
         await pause()
         if (random() < 0.3) ctx.beforeWork()
         const applies = op.op === 'apply' ? { applies: [op.to] } : {}

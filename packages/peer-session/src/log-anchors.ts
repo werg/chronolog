@@ -7,7 +7,7 @@
  * `W - q + 1 + e`, with `W` the weight of all and `e` what the policy says may lie. The two share
  * weight `e + 1`, so at least one honest voter, and no fact is both on two devices.
  */
-import { assertKnownOptions, optionKeys, perfCount } from '@chronolog/canonical'
+import { assertKnownOptions, optionKeys, perfCount, principalOf, type PrincipalId } from '@chronolog/canonical'
 
 export type SettlementSignerRole = 'owner' | 'admin'
 export type SettlementQuorum = number | 'majority' | 'all' | 'any'
@@ -74,9 +74,9 @@ export function assertSettlementOptions(policy: SettlementPolicy | undefined, wh
 
 export interface ResolvedSettlement {
   readonly roles: readonly SettlementSignerRole[]
-  /** The keys the policy names (public keys, hex). */
-  readonly keys: readonly string[]
-  /** Each named key's weight. */
+  /** The ids of the keys the policy names. */
+  readonly keys: readonly PrincipalId[]
+  /** Each named key's weight, by its id. */
   readonly weights: ReadonlyMap<string, number>
   /** The weight of a role holder no key names. */
   readonly roleWeight: number
@@ -179,8 +179,8 @@ export function resolveSettlement(policy: SettlementPolicy | { readonly kind: st
   const named = (p.signers.keys ?? []).map(k => settlementKeyOf(k)!)
   return {
     roles: [...(p.signers.roles ?? [])],
-    keys: named.map(k => k.key),
-    weights: new Map(named.map(k => [k.key, k.weight])),
+    keys: named.map(k => principalOf(k.key)),
+    weights: new Map(named.map(k => [principalOf(k.key), k.weight])),
     roleWeight: p.signers.roleWeight ?? 1,
     quorum: p.quorum ?? 'majority',
     slackMs: p.slackMs ?? DEFAULT_SETTLEMENT.slackMs,
@@ -208,6 +208,10 @@ export function settlementOf(binding: { readonly policy: SettlementPolicy | { re
   }
   return settlement
 }
+
+/** The whole keys a policy names, as it was given them: those of its roles stand in the authority. */
+export const keysNamedBy = ({ policy }: Parameters<typeof settlementOf>[0]): readonly string[] =>
+  policy === 'none' || 'kind' in policy ? [] : (policy.signers.keys ?? []).map(k => (typeof k === 'string' ? k : k.key))
 
 /** The accepting weight `q` among signers weighing `w` in all (`refuseQuorumOf` vetoes refuse). */
 export function quorumOf(quorum: SettlementQuorum, w: number): number {
@@ -250,9 +254,9 @@ export interface HeldFact {
 }
 
 /** The signers for author times from `from` (inclusive) until the next segment. */
-export interface SignerSegment {
+export interface SignerSegment<Id extends string = PrincipalId> {
   readonly from: number
-  readonly signers: readonly string[]
+  readonly signers: readonly Id[]
   /** Each signer's weight, in `signers` order (positive integers); absent, each weighs 1. */
   readonly weights?: readonly number[]
   /** The weight that may lie among these signers, where it follows from more than the policy (members present: a share of all enrolled, `presentSegments`). */
@@ -265,12 +269,12 @@ export interface SignerSegment {
 }
 
 /** The weight a vote of the `i`-th signer of `seg` has. */
-export function voteWeight(seg: SignerSegment, i: number): number {
+export function voteWeight(seg: SignerSegment<string>, i: number): number {
   return seg.stopped?.includes(seg.signers[i]!) === true ? 0 : signerWeight(seg, i)
 }
 
 /** `segments` with each of `stops` in force from its time on, until its end if it has one. */
-export function withStops(segments: readonly SignerSegment[], stops: readonly { readonly signer: string; readonly fromMs: number; readonly untilMs?: number }[]): SignerSegment[] {
+export function withStops<Id extends string>(segments: readonly SignerSegment<Id>[], stops: readonly { readonly signer: string; readonly fromMs: number; readonly untilMs?: number }[]): SignerSegment<Id>[] {
   const edges = [...new Set(stops.flatMap(s => s.untilMs === undefined ? [s.fromMs] : [s.fromMs, s.untilMs]))].sort((a, b) => a - b)
   return segments.flatMap((seg, i) => {
     const end = segments[i + 1]?.from ?? Number.POSITIVE_INFINITY
@@ -282,7 +286,7 @@ export function withStops(segments: readonly SignerSegment[], stops: readonly { 
 }
 
 /** A segment of `signers` (sorted), weighed as `policy` says. */
-export function withWeights(from: number, signers: readonly string[], policy: Pick<ResolvedSettlement, 'weights' | 'roleWeight'>): SignerSegment {
+export function withWeights(from: number, signers: readonly PrincipalId[], policy: Pick<ResolvedSettlement, 'weights' | 'roleWeight'>): SignerSegment {
   const w = signers.map(s => policy.weights.get(s) ?? policy.roleWeight)
   return w.every(x => x === 1) ? { from, signers } : { from, signers, weights: w }
 }
@@ -293,12 +297,12 @@ export function staticSignerSegments(policy: Pick<ResolvedSettlement, 'keys' | '
 }
 
 /** The weight of the `i`-th signer of `seg`. */
-export function signerWeight(seg: SignerSegment, i: number): number {
+export function signerWeight(seg: SignerSegment<string>, i: number): number {
   return seg.weights?.[i] ?? 1
 }
 
 /** What a segment's signers weigh together (`W`). */
-export function segmentWeight(seg: SignerSegment): number {
+export function segmentWeight(seg: SignerSegment<string>): number {
   if (seg.weights === undefined) return seg.signers.length
   let w = 0
   for (let i = 0; i < seg.signers.length; i++) w += signerWeight(seg, i)
@@ -312,5 +316,5 @@ export interface DomainDecisions {
   /** The domain is final through this author time; null while nothing is. */
   readonly finalThroughMs: number | null
   /** Voters whose next vote would move the cut now. */
-  readonly waitingOn: readonly string[]
+  readonly waitingOn: readonly PrincipalId[]
 }

@@ -41,7 +41,7 @@ async function page() {
     finality: notaryPolicy(identity.publicKeyHex, { slackMs: SLACK, intervalMs: 0 }),
     domains: [{ domain: 'app', isDefaultDomain: true, topics: ['ledger', 'extra'] }],
   })
-  await admitPrincipal(host, genesis.logId, { admitter: owner, principalHex: writer.publicKeyHex, role: 'writer' })
+  await admitPrincipal(host, genesis.logId, { admitter: owner, principalHex: writer.id, role: 'writer' })
   const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
   const setup = new LogSession({ logId: genesis.logId, identity: owner, host, domains: genesis.domains, modules: { cas, sandbox: new QuickJsSandbox() }, now })
   await setup.bootFromHost()
@@ -72,7 +72,7 @@ async function page() {
     return times
   }
   const third = createLogIdentity()
-  await admitPrincipal(host, genesis.logId, { admitter: owner, principalHex: third.publicKeyHex, role: 'writer' })
+  await admitPrincipal(host, genesis.logId, { admitter: owner, principalHex: third.id, role: 'writer' })
   // A bound topic changes its program with `rebindTopic` (binding it again is refused); an unbound one is bound
   const rebind = async (source: string, topic = 'ledger') => {
     const hash = `cas:sha256-${await cas.put(new TextEncoder().encode(source), [], 'public')}`
