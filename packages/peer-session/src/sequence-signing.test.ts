@@ -10,7 +10,7 @@ import { reconcilePeerSessions } from './log-peer-facts.js'
 import type { OrderingKey } from './log-session-identity.js'
 import { buildLogGenesis, createLogIdentity, LogSession } from './log-session.js'
 import type { DomainLogGenesis } from './log-session-types.js'
-import { sequenceBatchDigest, sequencerPolicy } from './settled-sequence.js'
+import { sequencerPolicy } from './settled-sequence.js'
 
 /**
  * A sequencer whose host keeps a journal of what its key signed (`LogSessionOptions.signing`):
@@ -211,28 +211,5 @@ describe('a sequencer with a journal of what it signed', () => {
     await rounds(2)
     expect(settled(a)).toEqual(['one', 'two'])
     expect(await (await journalOf(store, genesis.logId, next)).last('notes', 'batch')).toMatchObject({ n: batches(a).at(-1)!.height })
-  }, 120_000)
-
-  it('signs no second batch at a height when the log is told to go on from before it with the same key', async () => {
-    const { a, clock, genesis, sequencer, machine, due } = await ordered()
-    const { q, signing } = await machine({ create: true })
-    for (const text of ['one', 'two']) {
-      await write(a, text)
-      await due(q)
-      await q.publishBatches()
-    }
-    await reconcilePeerSessions(a, q)
-    const [first] = batches(a)
-    clock.t += 10
-    await a.submitAuthority([{ relation: 'domain_finality', domain: 'notes', verifier: finalityBinding(sequencerPolicy(sequencer.publicKeyHex, { ...TIMING, start: { height: 1, head: sequenceBatchDigest(genesis.logId, 'notes', first!) } })) }])
-    await write(a, 'three')
-    for (let i = 0; i < 4; i++) {
-      await due(q)
-      expect(await q.publishBatches()).toEqual([])
-      await reconcilePeerSessions(a, q)
-    }
-    // Whoever replaces a sequencer names a new key: this one has nothing left to say at these heights
-    expect(settled(a)).toEqual(['one', 'two'])
-    expect(await signing.last('notes', 'batch')).toMatchObject({ n: 2 })
   }, 120_000)
 })

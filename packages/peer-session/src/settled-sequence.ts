@@ -24,9 +24,6 @@ import { MAX_SETTLEMENT_WEIGHT, type SettlementKey } from './log-anchors.js'
 export type SequenceKind = 'sequencer' | 'bft-qc' | 'crash-quorum'
 export const SEQUENCE_KINDS: readonly SequenceKind[] = Object.freeze(['sequencer', 'bft-qc', 'crash-quorum'])
 
-/** A chain position governance names: the binding judges from the height after it, over this batch. */
-export interface SequenceStart { readonly height: number; readonly head: string }
-
 /** Who certifies a `settled-sequence` domain's batches, and its times (`VerifierBinding.policy` on that lane). */
 export interface SequencePolicy {
   /** How a batch is certified: its verifier's kind. */
@@ -55,15 +52,9 @@ export interface SequencePolicy {
    * under any other. The name is the application's to choose: what its root is, and how it is made.
    */
   readonly stateBefore?: string
-  /**
-   * The chain position this binding starts at, for a rotation the certifying members cannot settle
-   * themselves (they are gone, or certified two batches at one height). Without it a rotation takes
-   * effect at the height after the batch that settles its authority cut.
-   */
-  readonly start?: SequenceStart
 }
 
-export type SequencePolicyOptions = Partial<Pick<SequencePolicy, 'windowMs' | 'intervalMs' | 'quietMs' | 'maxFutureSkewMs' | 'maxLeadMs' | 'stateBefore' | 'start'>>
+export type SequencePolicyOptions = Partial<Pick<SequencePolicy, 'windowMs' | 'intervalMs' | 'quietMs' | 'maxFutureSkewMs' | 'maxLeadMs' | 'stateBefore'>>
 
 export const DEFAULT_SEQUENCE_TIMING = Object.freeze({ windowMs: 600_000, intervalMs: 1_000, quietMs: 1_000, maxFutureSkewMs: 60_000 })
 export const DEFAULT_MAX_LEAD_MS = 1_000
@@ -73,7 +64,7 @@ export function maxLeadOf({ kind, maxLeadMs = DEFAULT_MAX_LEAD_MS, maxFutureSkew
   return kind === 'bft-qc' ? Math.min(maxLeadMs, maxFutureSkewMs) : maxFutureSkewMs
 }
 
-const TIMING_OPTIONS = optionKeys<SequencePolicyOptions>()(['windowMs', 'intervalMs', 'quietMs', 'maxFutureSkewMs', 'maxLeadMs', 'stateBefore', 'start'])
+const TIMING_OPTIONS = optionKeys<SequencePolicyOptions>()(['windowMs', 'intervalMs', 'quietMs', 'maxFutureSkewMs', 'maxLeadMs', 'stateBefore'])
 
 const canonicalMember = (m: SettlementKey): SettlementKey => typeof m !== 'string' && m?.weight === 1 ? m.key : m
 
@@ -132,7 +123,7 @@ export function isSequencePolicy(policy: unknown): policy is SequencePolicy {
 export function sequencePolicyProblem(policy: unknown): string | null {
   if (policy === null || typeof policy !== 'object' || Array.isArray(policy)) return 'malformed policy'
   const p = policy as Record<string, unknown>
-  if (Object.keys(p).some(k => !['kind', 'members', 'windowMs', 'intervalMs', 'quietMs', 'maxFutureSkewMs', 'maxLeadMs', 'stateBefore', 'start'].includes(k))) return 'malformed policy'
+  if (Object.keys(p).some(k => !['kind', 'members', 'windowMs', 'intervalMs', 'quietMs', 'maxFutureSkewMs', 'maxLeadMs', 'stateBefore'].includes(k))) return 'malformed policy'
   if (!SEQUENCE_KINDS.includes(p['kind'] as SequenceKind)) return `kind is one of ${SEQUENCE_KINDS.join(', ')}`
   const members = p['members']
   if (!Array.isArray(members) || members.length === 0 || members.length > MAX_SEQUENCE_MEMBERS) return `1 to ${MAX_SEQUENCE_MEMBERS} members`
@@ -158,12 +149,6 @@ export function sequencePolicyProblem(policy: unknown): string | null {
     if (!Number.isSafeInteger(p['maxLeadMs']) || (p['maxLeadMs'] as number) < 0 || (p['maxLeadMs'] as number) > (p['maxFutureSkewMs'] as number)) return 'maxLeadMs must be a non-negative integer of at most maxFutureSkewMs'
   }
   if ('stateBefore' in p && !isStateFormat(p['stateBefore'])) return `stateBefore names a format: ${STATE_FORMAT}`
-  if ('start' in p) {
-    const s = p['start'] as Record<string, unknown> | null
-    if (s === null || typeof s !== 'object' || Object.keys(s).length !== 2 || !Number.isSafeInteger(s['height']) || (s['height'] as number) < 0 || typeof s['head'] !== 'string' || !HASH.test(s['head'])) {
-      return 'start is { height, head }'
-    }
-  }
   return null
 }
 

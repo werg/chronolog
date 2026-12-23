@@ -185,7 +185,6 @@ export function authorityRecordOf(genesis: { readonly authorityFinality: DomainR
     domain: AUTHORITY_DOMAIN,
     topics: ['authority'],
     isDefaultDomain: true,
-    lane: 'authored-order',
     finality: genesis.authorityFinality,
     privacy: DEFAULT_DOMAIN_PRIVACY,
     uses: STANDARD_USES,

@@ -23,7 +23,7 @@ export const votesDomain = (domain: string): string => VOTES + domain
 export const votedOn = (domain: string): string | null => domain.startsWith(VOTES) && !domain.startsWith(VOTES + VOTES) ? domain.slice(VOTES.length) : null
 /** The record of the votes on `record`'s domain: the same people read them. Who votes and when is always shown, since every reader counts them. */
 export const votesRecord = (record: DomainRecord): DomainRecord =>
-  ({ ...record, domain: votesDomain(record.domain), topics: [], isDefaultDomain: false, lane: 'authored-order', privacy: { ...record.privacy, author: 'shown', authorTime: 'shown' }, uses: [] })
+  ({ ...record, domain: votesDomain(record.domain), topics: [], isDefaultDomain: false, privacy: { ...record.privacy, author: 'shown', authorTime: 'shown' }, uses: [] })
 
 /** An entry that was checked and could be read. */
 export interface LogEntry {

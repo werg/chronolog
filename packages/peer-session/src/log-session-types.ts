@@ -76,13 +76,12 @@ export interface DomainPrivacy {
 
 /**
  * A domain's declaration (§1). The genesis lists each domain's initial record; on-log governance
- * rotates its lane, finality and privacy at a cut (`domain_lane`, `domain_finality`, `domain_privacy`).
+ * rotates its finality and privacy at a cut (a step of its signers, `domain_finality`, `domain_privacy`).
  */
 export interface DomainRecord {
   readonly domain: string
   readonly topics: readonly string[]
   readonly isDefaultDomain: boolean
-  readonly lane: OrderingLane
   readonly finality: VerifierBinding
   readonly privacy: DomainPrivacy
   /** Most fuel one fact may spend folding (`ctx.meter` units); absent: `DEFAULT_FACT_FUEL`. */
@@ -99,8 +98,6 @@ export interface DomainOptions {
   readonly domain: string
   readonly topics: readonly string[]
   readonly isDefaultDomain?: boolean
-  /** Default `authored-order`, or `settled-sequence` when `finality` is a sequence policy. */
-  readonly lane?: OrderingLane
   /** Who anchors the domain, or certifies its order; default the log's `finality`. */
   readonly finality?: SettlementPolicy | SequencePolicy
   /** Default `DEFAULT_DOMAIN_PRIVACY` (public, times and authors shown, stored and relayed, no exports). */
@@ -1047,11 +1044,11 @@ export interface DomainFinality {
 export interface CertificatePage {
   /** By height, those above the height asked for. */
   readonly certificates: readonly PackedCertificate[]
-  /** Certificates that contradict one another at one height, whatever height was asked for. */
+  /** Certificates that contradict one another, whatever height was asked for. */
   readonly evidence: readonly PackedCertificate[]
   readonly more: boolean
-  /** The highest certificate the service holds (0: none). */
-  readonly height: number
+  /** The end of the longest chain the service holds, under the log's last step if it has a batch of it; null: none. */
+  readonly tip: { readonly height: number; readonly head: string } | null
 }
 
 /** Whether anything can make the domain final: anchor signers, or a verifier that certifies its batches. */
