@@ -13,7 +13,7 @@
 import type { MachineWorkingSet } from './machine-bridge.js'
 import { CasMissingNodeError } from '@chronolog/records'
 import { assertKnownOptions, optionKeys, perfCount } from '@chronolog/canonical'
-import { TopicPage, TopicPageMiss, topicMirror, applyWorkerJetReport, COMPUTE_PRIORITIES, computePoolCap, ComputeSkippedError, jetRunsOnWorkers, jetsForWorker, UnavailableJets, type ChronologJet, type ComputeBatchOptions, type ComputePriority, type ComputeRunner, type ComputeRunOptions, type JetRegistry, type WireJetReport, type WireJets } from '@chronolog/kernel'
+import { loadedTopic, READ_WHEN_ASKED, TopicPage, topicMirror, applyWorkerJetReport, COMPUTE_PRIORITIES, computePoolCap, ComputeSkippedError, jetRunsOnWorkers, jetsForWorker, UnavailableJets, type ChronologJet, type ComputeBatchOptions, type ComputePriority, type ComputeRunner, type ComputeRunOptions, type JetRegistry, type WireJetReport, type WireJets } from '@chronolog/kernel'
 import type { JsonValue, RuntimeManifest } from '@chronolog/protocol'
 import type { CasPartition, ContentAddressedStore } from '@chronolog/records'
 import type { DeriveRequest, DeriveView } from './derive-bridge.js'
@@ -149,6 +149,8 @@ export interface WireTopics {
   readonly set: readonly (readonly [string, JsonValue])[]
   readonly del: readonly string[]
   readonly keys?: readonly string[]
+  /** Topics the worker asks for when the program reads them, whatever its mirror holds (`READ_WHEN_ASKED`). */
+  readonly ask?: readonly string[]
 }
 
 /**
@@ -302,11 +304,7 @@ export const HOST_READS: { readonly [K in HostReadKind]: HostReadHandler<K> } = 
     offered: (context: HostReadContext): boolean => context.input !== undefined,
     async serve({ input }: HostReadContext, { name }: HostReadPayloads['topicState']): Promise<unknown> {
       if (!input || !Object.hasOwn(input.topics, name)) throw Error('UNKNOWN_TOPIC:' + name)
-      try { return input.topics[name] } catch (error) {
-        if (!(error instanceof TopicPageMiss)) throw error
-        await error.page.hydrate()
-        return input.topics[name]
-      }
+      return loadedTopic(input.topics, name)
     },
   },
   topicQuery: {
@@ -466,9 +464,10 @@ function topicDelta(mirror: Map<string, JsonValue>, lastKeys: readonly string[],
   const keys = Object.keys(topics)
   const set: (readonly [string, JsonValue])[] = []
   const raw = topicMirror(topics)
-  const del: string[] = []
+  const del: string[] = [], ask: string[] = []
   for (const key of keys) {
     const entry = raw?.has(key) ? raw.get(key) : topics[key]
+    if (entry === READ_WHEN_ASKED) { ask.push(key); continue }
     if (entry instanceof TopicPage && !entry.resident) {
       if (mirror.delete(key)) del.push(key)
       continue
@@ -479,7 +478,7 @@ function topicDelta(mirror: Map<string, JsonValue>, lastKeys: readonly string[],
   for (const key of mirror.keys()) if (!Object.hasOwn(topics, key)) del.push(key)
   for (const key of del) mirror.delete(key)
   const same = sameKeys(keys, lastKeys)
-  return { wire: same ? { set, del } : { set, del, keys }, keys: same ? lastKeys : keys }
+  return { wire: { set, del, ...(same ? {} : { keys }), ...(ask.length === 0 ? {} : { ask }) }, keys: same ? lastKeys : keys }
 }
 
 /** Answer one host read of a call in flight, from its invocation (`HOST_READS`). */

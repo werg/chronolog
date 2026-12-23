@@ -133,6 +133,8 @@ Session to worker:
   delta against what this sandbox was last sent, compared by reference (kernel topic values are
   immutable, so an unchanged topic is the same object); `state` that is one of the topics is sent
   as a reference to it. Live execution-state partitions are sent as a portable view (below).
+  A topic still in storage, and every topic of a call that runs beside unfinished facts, is asked for
+  when the program reads it (`topicState`): the fold then knows what the call rests on.
 - `job { id, sid, cid, job, hostReads, jets? }`: a derivation job (below): plain data, the session
   callbacks it may ask named in `hostReads`.
 - `compute { id, kind, input, jets? }`: a compute task (below): no sandbox, CAS or host reads.

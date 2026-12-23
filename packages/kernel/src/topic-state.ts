@@ -27,6 +27,15 @@ export class TopicPageMiss extends Error {
   constructor(readonly page: TopicPage) { super('TOPIC_NOT_RESIDENT:' + page.digest) }
 }
 
+/** The state of `topics[name]`, loaded first when it is still in storage. */
+export async function loadedTopic(topics: Readonly<Record<string, unknown>>, name: string): Promise<unknown> {
+  try { return topics[name] } catch (error) {
+    if (!(error instanceof TopicPageMiss)) throw error
+    await error.page.hydrate()
+    return topics[name]
+  }
+}
+
 /** The digest of a topic's state: of its encoding. */
 export function topicDigest(value: unknown): string {
   return value instanceof TopicPage ? value.digest : bytesToHex(sha256Sync(encodeKernelCbor(value)))
@@ -35,6 +44,8 @@ export function topicDigest(value: unknown): string {
 // Reducer hosts can mirror immutable values without invoking the isolation
 // getter, which would both copy the value and count a read the VM never made.
 const mirrors = new WeakMap<object, Map<string, unknown>>()
+/** In a mirror: the fold notes when this topic is read, so its host reads it only when the program does. */
+export const READ_WHEN_ASKED = Symbol('chronolog.readWhenAsked')
 export function registerTopicMirror(record: object, key: string, value: unknown): void {
   let index = mirrors.get(record)
   if (!index) mirrors.set(record, index = new Map<string, unknown>())

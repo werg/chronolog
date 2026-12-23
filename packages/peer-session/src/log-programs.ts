@@ -93,9 +93,8 @@ export const DEFAULT_PROGRAM_BUILTINS: Readonly<Record<string, string>> = DEFAUL
  *   load, validate, or export the method (its content is present: a missing node interrupts instead).
  * - `content:undeclared`: the program opened (or returned a reference to) content its fact does not
  *   declare and its state does not reach (`ReducerInvocationInput.contentReads`), decided before any read.
- * Every other code (`vm:prelude_failed`: the runtime's own prelude did not start; codes this list
- * does not know) is a fault of this device, and so is anything the sandbox throws
- * (`MissingDependencyError` for a content node it lacks, `HostFaultError` for storage or memory
+ * Every other code (one this list does not know) is a fault of this device, and so is anything the
+ * sandbox throws (`MissingDependencyError` for a content node it lacks, `HostFaultError` for storage or memory
  * the device failed to provide, interrupts, timeouts, a crashed runtime):
  * the fold stops before the fact (`FoldInterruptedError`) and tries it again later.
  */

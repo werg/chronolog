@@ -180,11 +180,11 @@ function applyTopics(map: Map<string, JsonValue>, keys: readonly string[], wire:
   for (const name of wire.del) map.delete(name)
   for (const [name, value] of wire.set) map.set(name, value)
   const order = wire.keys ?? keys
-  const record: Record<string, JsonValue> = {}
+  const record: Record<string, JsonValue> = {}, ask = new Set(wire.ask)
   for (const name of order) {
     // Bind this invocation to its own cut, even while another call updates
     // the worker mirror. A cold key exists but is read only on demand.
-    Object.defineProperty(record, name, map.has(name)
+    Object.defineProperty(record, name, map.has(name) && !ask.has(name)
       ? { enumerable: true, value: map.get(name) }
       : { enumerable: true, get: () => host.read({ kind: 'topicState', payload: { name } }) })
   }
@@ -309,7 +309,7 @@ export function serveReducerWorker(port: ReducerWorkerPort, options: ServeReduce
     const hostReads = new HostReads(ask(id))
     const topics = applyTopics(mirror.topics, mirror.keys, wire.topics, hostReads)
     mirror.keys = topics.keys
-    const state = 'topic' in wire.state ? topics.record[wire.state.topic]! : wire.state.value
+    const state = 'topic' in wire.state ? mirror.topics.get(wire.state.topic)! : wire.state.value
     // Proxies for the session callbacks the invocation offers; their answers last the whole call
     let hosted: Partial<ReducerInvocationInput> = {}
     if (wire.hostReads.length > 0) {

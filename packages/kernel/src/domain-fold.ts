@@ -1,4 +1,4 @@
-import { FoldCommitment, TopicState, TopicPage, TopicPageMiss, topicDigest, registerTopicMirror } from './topic-state.js'
+import { FoldCommitment, READ_WHEN_ASKED, TopicState, TopicPage, TopicPageMiss, topicDigest, registerTopicMirror } from './topic-state.js'
 import { bytesToHex, CanonicalError, principalIdOfKeyHex, setOwn } from '@chronolog/canonical'
 import { encodeKernelCbor } from './cbor-helper.js'
 import { TextKeysMergedError, wellFormedText } from './recordable-text.js'
@@ -1433,7 +1433,7 @@ export class DomainFoldEngine {
               const versionOf = (key: string) => this.#versions.get(key) ?? null
               for (const t of stagedDynamicTopics.size ? [...this.topics, ...stagedDynamicTopics] : this.topics) {
                 const raw = stagedState.has(t) ? stagedState.get(t) : this.#state.raw(t)
-                if (!noted) registerTopicMirror(out, t, raw)
+                registerTopicMirror(out, t, noted ? READ_WHEN_ASKED : raw)
                 // Capture the immutable version now. Copy it once, only when
                 // accessed. Enumeration for serialization reads every value.
                 const version = versionOf(t)
