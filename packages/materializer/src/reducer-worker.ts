@@ -77,6 +77,17 @@ export class HostReads {
     if ('error' in reply) throw fromWireError(reply.error)
     return reply.value
   }
+
+  /** A topic's state. One the session cannot load ends the call, as in process: the program never sees why. */
+  topicState(name: string): unknown {
+    const read: HostRead = { kind: 'topicState', payload: { name } }
+    const reply = this.peek(read)
+    if (reply !== undefined && 'value' in reply) return reply.value
+    throw new HostReadPendingError(read.kind, async () => {
+      const answered = await this.load(read)
+      if ('error' in answered) throw fromWireError(answered.error)
+    })
+  }
 }
 
 /**
@@ -189,7 +200,7 @@ function applyTopics(map: Map<string, JsonValue>, keys: readonly string[], wire:
     // the worker mirror. A cold key exists but is read only on demand.
     Object.defineProperty(record, name, map.has(name)
       ? { enumerable: true, value: map.get(name) }
-      : { enumerable: true, get: () => host.read({ kind: 'topicState', payload: { name } }) })
+      : { enumerable: true, get: () => host.topicState(name) })
   }
   return { record, keys: order }
 }
