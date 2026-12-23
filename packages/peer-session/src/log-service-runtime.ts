@@ -3,7 +3,7 @@ import { evaluateLogAuthority, isWellFormedObservationCut, logTimeKey, validLogE
 import { deriveInitialQuorumFromGenesis } from './release-track.js'
 import { verifyReleaseObservation } from './release-observation.js'
 import { anchorStatementHash, DEFAULT_SETTLEMENT, MAX_ANCHOR_COVERS, resolveSettlement, signAnchorStatement, verifyAnchorStatement, type AnchorCover, type AnchorStatement, type ResolvedSettlement } from './log-anchors.js'
-import { assertKnownOptions, bytesToHex, compareBytes, hexToBytes, optionKeys, perfCount, perfMax, sha256Sync, throwHostFault, utf8 } from '@chronolog/canonical'
+import { assertKnownOptions, bytesToHex, compareBytes, hexToBytes, optionKeys, perfCount, perfMax, sha256Sync, throwHostFault, utf8, sameStep, type StepName } from '@chronolog/canonical'
 import { LOG_PRESENCE_TOPIC, logSignalDomain } from './log-signals.js'
 import type { ReferenceResult } from '@chronolog/datalog'
 import { computeFactId, encodeKernelCbor, importedFactOf, verifyEnvelopeOuter, validateDeclaredContent, flowRulePermitsRead, verifySignedFact, type EncryptedFactEnvelope, type FactPart, type FactLabel, type NegentropyMessage, type SignedFact } from '@chronolog/kernel'
@@ -162,10 +162,14 @@ const EntryKeys = {
     `${LogStoreKeys.domain(logId, domain)}/as/${bytesToHex(sha256Sync(utf8(signer))).slice(0, 32)}/${logTimeKey(seq)}`,
   /** Certificates of a `settled-sequence` domain, by height and batch digest. */
   certificates: (logId: string, domain: string) => `${LogStoreKeys.domain(logId, domain)}/qc/`,
-  /** The certificates one height holds (two prove the members' fault). */
-  certificateSlot: (logId: string, domain: string, height: number) => `${LogStoreKeys.domain(logId, domain)}/qs/${logTimeKey(height)}`,
+  certificate: (logId: string, domain: string, height: number, digest: string) => `${LogStoreKeys.domain(logId, domain)}/qc/${logTimeKey(height)}-${digest}`,
+  /** The certificates of one step at one height (two prove the members' fault). */
+  certificateSlot: (logId: string, domain: string, step: string, height: number) => `${LogStoreKeys.domain(logId, domain)}/qs/${step}/${logTimeKey(height)}`,
+  /** The certificates that go on from another step's batch, of one step: two prove the fault of whoever orders under it. */
+  certificateFirsts: (logId: string, domain: string, step: string) => `${LogStoreKeys.domain(logId, domain)}/qf/${step}`,
+  /** `CertificateTip`. */
   certificateTip: (logId: string, domain: string) => `${LogStoreKeys.domain(logId, domain)}/qt`,
-  /** The heights that hold certificates of two batches (evidence), as the keys of both. */
+  /** The certificates that contradict another one (evidence), by their keys. */
   contested: (logId: string, domain: string) => `${LogStoreKeys.domain(logId, domain)}/qe/`,
   duty: (logId: string, domain: string) => `${LogStoreKeys.domain(logId, domain)}/duty`,
   /** The logs that owe a statement with no further write, and when (service clock): a service that starts wakes just these. */
@@ -200,6 +204,9 @@ function entryContent(entry: StoredLogEntry): readonly string[] {
   return entry.publicFact !== undefined ? declaredContent(entry.publicFact) : entry.encryptedEnvelope?.content ?? []
 }
 
+
+/** The end of the longest chain held, by its last batch: under the log's last step once a batch of it came. */
+interface CertificateTip { readonly height: number; readonly head: string; readonly step: StepName }
 
 /** Most contradicting certificates one page carries. */
 const MAX_EVIDENCE_CERTIFICATES = 8
@@ -1393,15 +1400,14 @@ export class LogService {
     const logId = log.genesis.logId, spec = genesisRecordOf(log.genesis, domain), again = typeof which === 'number'
     for (const [at, ids] of byHeight) {
       if (at === 0) {
-        const from = log.authority.domainLane.get(domain)?.find(s => s.lane === 'settled-sequence')?.from ?? Number.POSITIVE_INFINITY
+        const from = log.authority.domainFinality.get(domain)?.find(s => isSequencePolicy(s.verifier.policy))?.from ?? Number.POSITIVE_INFINITY
         const checkpoint = await this.#get<LogCheckpoint>(EntryKeys.checkpoint(logId, domain))
         if (checkpoint !== null && checkpoint.throughMs >= from - 1) await this.#forgetEntries(log, domain, ids, { again })
         continue
       }
       const settled = new Set<string>()
-      for (const key of (await this.#get<readonly string[]>(EntryKeys.certificateSlot(logId, domain, at))) ?? []) {
-        const packed = await this.#get<PackedCertificate>(EntryKeys.certificates(logId, domain) + key)
-        if (packed !== null) for (const id of unpackCertificate(logId, domain, packed).batch.ids) settled.add(id)
+      for (const { value } of await this.#scan(`${EntryKeys.certificates(logId, domain)}${logTimeKey(at)}-`)) {
+        for (const id of unpackCertificate(logId, domain, decodeRecord<PackedCertificate>(value)).batch.ids) settled.add(id)
       }
       if (settled.size === 0) continue
       // A private batch may name the facts inside the sealed entries, which only members can match
@@ -1898,6 +1904,9 @@ export class LogService {
         })),
         principalHex ? this.#lockboxesForCommitted(log, principalHex) : Promise.resolve([]),
       )
+      const roots = domainResults.flatMap(({ best, known }) => known === undefined ? best?.bundle?.roots ?? [] : [])
+      // Without it the device asks for the same, one round later
+      const content = roots.length === 0 ? [] : (await this.getContent(logId, roots, { encodings: ['deflate-raw'], closure: true }).catch(() => ({ nodes: [] }))).nodes
       for (const { domain, best, known, skipAnchors, page, statements, voted } of domainResults) {
         bestCheckpoints[domain] = best
         deltaEntries[domain] = page.entries
@@ -1914,7 +1923,7 @@ export class LogService {
       }
       return {
         authenticated, principalHex, genesis: log.genesis,
-        firstPages, bestCheckpoints, deltaEntries, cursors, anchorCursors, anchors, votes, voteCursors, nowMs: this.#now(), groupEpochs, ...(prefetch ? { prefetch } : {}),
+        firstPages, bestCheckpoints, content, deltaEntries, cursors, anchorCursors, anchors, votes, voteCursors, nowMs: this.#now(), groupEpochs, ...(prefetch ? { prefetch } : {}),
         lockboxes,
       }
     })()
@@ -2750,28 +2759,33 @@ export class LogService {
   /**
    * Keep and relay certificates of `domain`'s batches, given by anyone: each must be valid by the
    * domain's own verifier under a binding the authority states, and not be dated past that binding's
-   * future skew. Two different batches at one height are both kept (evidence); a third is refused.
-   * `accepted` counts those kept or held already.
+   * future skew. Two different batches at one height under one step are both kept (evidence); a third is refused.
+   * `accepted` counts those kept or held already. `lacks` is the lowest height whose batch the ones
+   * given here go on from and this service does not hold; null if there is none.
    */
-  putCertificates(logId: string, domain: string, certificates: readonly PackedCertificate[]): Promise<{ readonly accepted: number; readonly rejected: readonly { readonly index: number; readonly reason: string }[] }> {
+  putCertificates(logId: string, domain: string, certificates: readonly PackedCertificate[]): Promise<{ readonly accepted: number; readonly lacks: number | null; readonly rejected: readonly { readonly index: number; readonly reason: string }[] }> {
     return this.#run(async () => {
       if (!Array.isArray(certificates) || certificates.length > PUT_CERTIFICATES_BATCH) throw new Error(`CERTIFICATES_BATCH_INVALID: at most ${PUT_CERTIFICATES_BATCH} certificates`)
       const log = await this.#getLog(logId)
       const segments = this.#laneSegmentsOf(log, domain)
-      let accepted = 0
+      const accepted: PackedCertificate[] = []
       const rejected: { index: number; reason: string }[] = []
       for (const [index, packed] of (certificates as readonly PackedCertificate[]).entries()) {
         const reason = await this.#putCertificate(log, domain, segments, packed)
-        if (reason === null) accepted += 1
+        if (reason === null) accepted.push(packed)
         else rejected.push({ index, reason })
       }
-      return { accepted, rejected }
+      let lacks: number | null = null
+      for (const { height, prev } of accepted) {
+        if (height > 1 && height - 1 < (lacks ?? height) && (await this.#getBytes(EntryKeys.certificate(logId, domain, height - 1, prev))) === null) lacks = height - 1
+      }
+      return { accepted: accepted.length, rejected, lacks }
     })
   }
 
   #laneSegmentsOf(log: HostLogState, domain: string): readonly LaneSegment[] {
     if (domain === AUTHORITY_DOMAIN || !log.genesis.domains.some(d => d.domain === domain)) throw new Error(`UNKNOWN_DOMAIN:${domain}`)
-    const segments = laneSegments(log.authority.domainLane.get(domain) ?? [], log.authority.domainFinality.get(domain) ?? [])
+    const segments = laneSegments(log.authority.domainFinality.get(domain) ?? [])
     if (!segments.some(s => s.lane === 'settled-sequence')) throw new Error(`DOMAIN_LANE_AUTHORED: ${domain} settles no batches`)
     return segments
   }
@@ -2780,9 +2794,8 @@ export class LogService {
     const { logId } = log.genesis
     let c: SequenceCertificate
     try { c = unpackCertificate(logId, domain, packed) } catch { return 'CERTIFICATE_INVALID' }
-    const prefix = EntryKeys.certificates(logId, domain)
-    const at = `${logTimeKey(c.batch.height)}-`
-    const key = prefix + at + sequenceBatchDigest(logId, domain, c.batch)
+    const { height, prev, step } = c.batch, digest = sequenceBatchDigest(logId, domain, c.batch)
+    const key = EntryKeys.certificate(logId, domain, height, digest)
     if ((await this.#getBytes(key)) !== null) return null
     const lanes = new SessionLanes({ logId, onReady: () => undefined, loadBody: ref => this.#verifierBody(ref) })
     const bindings = lanes.bindings(segments, (name, position) => registryAt(log.authority, name, Math.max(position, GENESIS_POSITION)))
@@ -2790,18 +2803,33 @@ export class LogService {
     if (c.batch.atMs > this.#now() + skew) return 'CERTIFICATE_FROM_FUTURE'
     // The verifier alone says whose certificate it is: the service holds no rule of its own
     if ((await lanes.runtime.take(c, bindings)) !== 'added') return 'CERTIFICATE_UNVERIFIED'
-    const slot = EntryKeys.certificateSlot(logId, domain, c.batch.height)
-    const others = (await this.#get<readonly string[]>(slot)) ?? []
-    if (others.length >= 2) return 'CERTIFICATE_HEIGHT_FULL'
-    this.#put(slot, [...others, key.slice(prefix.length)])
+    if (!(await this.#noteCertificate(EntryKeys.certificateSlot(logId, domain, step.hash, height), logId, domain, key))) return 'CERTIFICATE_HEIGHT_FULL'
     this.#put(key, packCertificate(c))
-    const tip = EntryKeys.certificateTip(logId, domain)
-    if (c.batch.height > ((await this.#get<number>(tip)) ?? 0)) this.#put(tip, c.batch.height)
-    if (others.length === 1) for (const k of [...others, key.slice(prefix.length)]) this.#put(EntryKeys.contested(logId, domain) + k, 1)
+    // One that goes on from another step's batch is the first of its own, whichever of the two came sooner
+    const below = height === 1 ? null : await this.#get<PackedCertificate>(EntryKeys.certificate(logId, domain, height - 1, prev))
+    const firsts = height === 1 || (below !== null && !sameStep(below.step, step)) ? [{ key, step }] : []
+    for (const row of await this.#scan(`${EntryKeys.certificates(logId, domain)}${logTimeKey(height + 1)}-`)) {
+      const above = decodeRecord<PackedCertificate>(row.value)
+      if (above.prev === digest && !sameStep(above.step, step)) firsts.push({ key: row.key, step: above.step })
+    }
+    for (const first of firsts) await this.#noteCertificate(EntryKeys.certificateFirsts(logId, domain, first.step.hash), logId, domain, first.key)
+    const tipKey = EntryKeys.certificateTip(logId, domain), tip = await this.#get<CertificateTip>(tipKey), last = bindings.at(-1)!.step
+    const later = tip !== null && sameStep(tip.step, step) ? height > tip.height : sameStep(step, last) || tip === null || (!sameStep(tip.step, last) && height > tip.height)
+    if (later) this.#put(tipKey, { height, head: digest, step } satisfies CertificateTip)
     this.#appended.add(logId)
     this.#announce(logId).statements = true
     await this.#forgetHidden(log, domain, c.batch.height)
     return null
+  }
+
+  /** Note a certificate where at most one may be; false if two are there. The second makes both evidence. */
+  async #noteCertificate(at: string, logId: string, domain: string, key: string): Promise<boolean> {
+    const keys = (await this.#get<readonly string[]>(at)) ?? [], own = key.slice(EntryKeys.certificates(logId, domain).length)
+    if (keys.includes(own)) return true
+    if (keys.length >= 2) return false
+    this.#put(at, [...keys, own])
+    if (keys.length === 1) for (const k of [...keys, own]) this.#put(EntryKeys.contested(logId, domain) + k, 1)
+    return true
   }
 
   async #verifierBody(ref: string): Promise<Uint8Array> {
@@ -2812,7 +2840,8 @@ export class LogService {
 
   /**
    * `domain`'s certificates above `height`, by height, with those that contradict one another. A
-   * height is all a reader names: it goes on from its own chain, with any service holding the log.
+   * height is all a reader names: it goes on from its own chain, with any service holding the log. If it can't
+   * reach `tip` from there, the chain branched off below, and the reader asks again from further down (`SequenceRuntime.lacks`).
    */
   certificatesAfter(
     logId: string,
@@ -2840,8 +2869,8 @@ export class LogService {
         const held = await this.#get<PackedCertificate>(prefix + row.key.slice(contested.length))
         if (held) evidence.push(held)
       }
-      const last = await this.#get<number>(EntryKeys.certificateTip(logId, domain))
-      return { certificates, evidence, more, height: last ?? 0 }
+      const tip = await this.#get<CertificateTip>(EntryKeys.certificateTip(logId, domain))
+      return { certificates, evidence, more, tip: tip === null ? null : { height: tip.height, head: tip.head } }
     })
   }
 

@@ -71,6 +71,7 @@ export class VoteNetwork {
   readonly ahead = new Map<number, number>()
   /** The one closing everybody finds right, for the domain's own history. */
   closing: { readonly answer: Uint8Array; readonly throughMs: number } | null = null
+  readonly #votes = new WeakMap<Uint8Array, ReturnType<VoteNetwork['read']>>()
   /** How long each message to or from a voter takes, in ms. */
   readonly slow = new Map<number, number>()
   readonly #asked = new Map<string, { readonly question: VoteQuestion; readonly voters: SignerSegment; readonly turn: number }>()
@@ -105,7 +106,13 @@ export class VoteNetwork {
     this.signed.push({ by: voter.index, bytes, places: vote.places ?? [], agreements: vote.agreements ?? [] })
     return bytes
   }
+  /** Everybody gets the same bytes, and reads them alike. */
   read(bytes: Uint8Array): (AgreeingVote & { readonly bytes: Uint8Array }) | null {
+    let vote = this.#votes.get(bytes)
+    if (vote === undefined) this.#votes.set(bytes, vote = this.#checked(bytes))
+    return vote
+  }
+  #checked(bytes: Uint8Array): (AgreeingVote & { readonly bytes: Uint8Array }) | null {
     const entry = decodeEntry(bytes), id = entryId(entry.head, entryRoot(entry.seed, entry.parts)), voter = this.voters.find(v => bytesToHex(v.id) === bytesToHex(entry.head.by))
     const vote = readVote(entry.head, entry.parts)
     if (voter === undefined || vote === null || !sealHolds(entry.seal, { id, copy: id }, voter.key)) return null

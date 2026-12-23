@@ -345,6 +345,27 @@ describe('a committee orders a domain', () => {
     net.close()
   })
 
+  it('keeps nothing of what a member says a second time, nor of a proposal out of turn, and hands neither on', async () => {
+    const net = new Net([1, 1, 1, 1]), [target, , later, liar] = inTurn(net).map(i => net.members[i]!) as [Member, Member, Member, Member]
+    await net.start(target.index)
+    net.fact(1, [target])
+    await net.quiet()
+    const batch = batchOver(target.chain, { atMs: 1_000_000, ids: [factId(1)] }), first = prevoteOf(net, liar.index, null)
+    const proposal: Omit<BatchMessage, 'signature'> = { kind: 'proposal', height: 1, round: 0, member: liar.index, answer: sequenceBatchDigest(LOG, DOMAIN, batch), backed: null, batch }
+    target.driver!.receive(first, liar.index)
+    for (let n = 1; n <= 20; n++) target.driver!.receive(prevoteOf(net, liar.index, factId(n)), liar.index)
+    target.driver!.receive(encodeBatchMessage(net.committee, signBatchMessage(net.committee, keys[liar.index]!.signingSeed, proposal)), liar.index)
+    await target.driver!.settled()
+    expect(target.equivocations).toHaveLength(1)
+    // It gets everything the other holds
+    await net.start(later.index)
+    net.fact(1, [later])
+    await net.run(10_000)
+    const handedOn = net.sent.filter(s => s.from === target.index && s.frame[0]! < 4 && new DataView(s.frame.buffer, s.frame.byteOffset).getUint32(45, true) === liar.index)
+    expect([...new Set(handedOn.map(s => bytesToHex(s.frame)))]).toEqual([bytesToHex(first)])
+    net.close()
+  })
+
   it('settles though a member helped two to lock on a batch, told the third something else, and says nothing more', async () => {
     const net = new Net([1, 1, 1, 1]), [first, second, third, liar] = inTurn(net).map(i => net.members[i]!) as [Member, Member, Member, Member], live = [first, second, third]
     for (const m of live) await net.start(m.index)

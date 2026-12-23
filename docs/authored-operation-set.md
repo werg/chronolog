@@ -22,7 +22,7 @@ A provisional outcome can change when an earlier-authored write arrives later. A
 
 ## 3. Ordering and folding
 
-Each domain's sequencer settles its facts into an order (the domain's `lane`), and the domain fold runs each bound topic's pinned program over them. Facts carry no causal links, so the same facts and bindings give the same state whatever order they were discovered in. `app.history({ cursor, topics, final })` lists the log's commands in authored order with each part's outcome and whether it is final.
+Each domain's sequencer settles its facts into an order, and the domain fold runs each bound topic's pinned program over them. Facts carry no causal links, so the same facts and bindings give the same state whatever order they were discovered in. `app.history({ cursor, topics, final })` lists the log's commands in authored order with each part's outcome and whether it is final.
 
 ## 4. Reactive views and side effects
 

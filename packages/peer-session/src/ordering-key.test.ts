@@ -1,6 +1,6 @@
 import { bytesToHex, principalIdHexSync, sha256Sync, utf8 } from '@chronolog/canonical'
 import { PAGE } from '@chronolog/authority'
-import type { DomainProgram } from '@chronolog/kernel'
+import type { DomainProgram, SignedFact } from '@chronolog/kernel'
 import { MemoryBytesStore } from '@chronolog/records'
 import { describe, expect, it } from 'vitest'
 import { AUTHORITY_DOMAIN, AuthorityRegisters, admitAs, applyAuthorityFact, authorityPrincipals, createAuthorityFact, delegatedGrants, isJoined, evaluateAuthority, type AuthorityAssertion } from './datalog-authority.js'
@@ -10,6 +10,7 @@ import { memoryFrameLanePair, PeerFactLink, reconcilePeerSessions } from './log-
 import { authorityGenesisOf } from './log-session-genesis.js'
 import { buildLogGenesis, createLogIdentity, LogService, LogSession } from './log-session.js'
 import { orderingKeyOf } from './ordering-key.fixture.js'
+import { stepFacts, withPasskey } from './ordering-step.fixture.js'
 import { joinCommittee } from './sequence-member.js'
 import { sequencerPolicy } from './settled-sequence.js'
 
@@ -23,24 +24,34 @@ const TIMES = { slackMs: 200, intervalMs: 0 } as const
 const T0 = 1_000_000
 const owner = createLogIdentity(), member = createLogIdentity(), service = createLogIdentity(), orders = createLogIdentity()
 const pid = (k: { readonly publicKeyHex: string; readonly publicKey: Uint8Array }) => `pid:${principalIdHexSync(k.publicKey)}`
-const names = (key: string) => ({ relation: 'domain_finality', domain: 'notes', verifier: finalityBinding(sequencerPolicy(key)) }) as const
 
 type Extra = Partial<Parameters<typeof buildLogGenesis>[0]>
 const logOf = (orderer: string, extra: Extra = {}) => buildLogGenesis({
-  creator: owner, creatorAccountId: 'owner', createdAtMs: T0, finality: { signers: { roles: ['owner'] }, ...TIMES }, trustedIssuers: [service.publicKeyHex],
+  creator: owner, creatorAccountId: 'owner', signers: withPasskey(owner), createdAtMs: T0, finality: { signers: { roles: ['owner'] }, ...TIMES }, trustedIssuers: [service.publicKeyHex],
   domains: [{ domain: 'notes', isDefaultDomain: true, topics: ['list'], finality: sequencerPolicy(orderer) }], ...extra,
 })
 
-/** The log's authority, one fact by the owner after another; the answer is the refusal's code, or null. */
+/** The log's authority, one fact by the owner after another, and steps that name who orders (`names`); the answer is the refusal's code, or null. */
 function authority(genesis: ReturnType<typeof logOf>['genesis']) {
   const g = authorityGenesisOf(genesis)
   let regs = AuthorityRegisters.initial(g), at = T0
-  return (assertions: readonly AuthorityAssertion[], author = owner): string | null => {
-    at += 10
-    const res = applyAuthorityFact(g, regs, evaluateAuthority(g, regs), createAuthorityFact({ logId: g.logId, author, authorTimeMs: at, assertions }), at)
+  const take = (fact: SignedFact, t: number): string | null => {
+    const res = applyAuthorityFact(g, regs, evaluateAuthority(g, regs), fact, t)
     if (res.ok) regs = res.registers
     return res.ok ? null : res.code
   }
+  const fact = (assertions: readonly AuthorityAssertion[], author = owner): string | null => {
+    at += 10
+    return take(createAuthorityFact({ logId: g.logId, author, authorTimeMs: at, assertions }), at)
+  }
+  const names = (key: string): string | null => {
+    at += 10
+    const kept = regs, [ask, say] = stepFacts(g.logId, owner, regs.signers.step, { notes: finalityBinding(sequencerPolicy(key)) }, at)
+    const refused = take(ask, at) ?? take(say, at + 1)
+    if (refused !== null) regs = kept
+    return refused
+  }
+  return { fact, names }
 }
 
 describe('a key that orders a domain', () => {
@@ -57,7 +68,7 @@ describe('a key that orders a domain', () => {
   })
 
   it('is let in by no fact, and gets no role or group, while it orders and after', () => {
-    const fact = authority(logOf(orders.publicKeyHex).genesis), next = createLogIdentity()
+    const { fact, names } = authority(logOf(orders.publicKeyHex).genesis), next = createLogIdentity()
     const uses: readonly (readonly AuthorityAssertion[])[] = [
       admitAs(orders.publicKeyHex, 'reader'),
       [{ relation: 'admit', principalHex: orders.publicKeyHex }],
@@ -66,36 +77,32 @@ describe('a key that orders a domain', () => {
       [{ relation: 'domain_finality', domain: AUTHORITY_DOMAIN, verifier: anchorBinding(notaryPolicy(orders.publicKeyHex, TIMES)) }],
     ]
     for (const use of uses) expect(fact(use)).toBe('ORDERING_KEY_IN_USE')
-    expect(fact([names(next.publicKeyHex)])).toBeNull()
+    expect(names(next.publicKeyHex)).toBeNull()
     for (const use of uses) expect(fact(use)).toBe('ORDERING_KEY_IN_USE')
     // Everybody else gets in as before
     expect(fact(admitAs(member.publicKeyHex, 'writer'))).toBeNull()
   })
 
   it('is removed by no fact that removes a device, so that it can still be replaced', () => {
-    const fact = authority(logOf(orders.publicKeyHex).genesis), next = createLogIdentity()
+    const { fact, names } = authority(logOf(orders.publicKeyHex).genesis), next = createLogIdentity()
     expect(fact([{ relation: 'revoke_device', principalHex: orders.publicKeyHex }])).toBe('ORDERING_KEY_IN_USE')
-    expect(fact([names(next.publicKeyHex)])).toBeNull()
+    expect(names(next.publicKeyHex)).toBeNull()
     expect(fact([{ relation: 'revoke_device', principalHex: orders.publicKeyHex }])).toBe('ORDERING_KEY_IN_USE')
   })
 
   it('does not let itself in, on a page open to anyone', () => {
-    const fact = authority(logOf(orders.publicKeyHex, { grants: [{ subject: '@anyone', role: 'reader', target: PAGE }] }).genesis)
+    const { fact } = authority(logOf(orders.publicKeyHex, { grants: [{ subject: '@anyone', role: 'reader', target: PAGE }] }).genesis)
     expect(fact([{ relation: 'open_join' }], orders)).toBe('ORDERING_KEY_IN_USE')
     expect(fact([{ relation: 'open_join' }], member)).toBeNull()
   })
 
   it('is refused by a rule that names a device, one that was removed, a signer of closings or one who signs guests in', () => {
-    const closer = createLogIdentity(), fact = authority(logOf(orders.publicKeyHex, { finality: committeePolicy([closer.publicKeyHex], 1, TIMES) }).genesis)
+    const closer = createLogIdentity(), { fact, names } = authority(logOf(orders.publicKeyHex, { finality: committeePolicy([closer.publicKeyHex], 1, TIMES) }).genesis)
     expect(fact(admitAs(member.publicKeyHex, 'reader'))).toBeNull()
-    expect(fact([names(member.publicKeyHex)])).toBe('ORDERING_KEY_IN_USE')
+    expect(names(member.publicKeyHex)).toBe('ORDERING_KEY_IN_USE')
     expect(fact([{ relation: 'revoke_device', principalHex: member.publicKeyHex }])).toBeNull()
-    for (const key of [member, owner, closer, service]) expect(fact([names(key.publicKeyHex)])).toBe('ORDERING_KEY_IN_USE')
-    // In one fact too, in either order
-    const both = createLogIdentity()
-    expect(fact([...admitAs(both.publicKeyHex, 'reader'), names(both.publicKeyHex)])).toBe('ORDERING_KEY_IN_USE')
-    expect(fact([names(both.publicKeyHex), ...admitAs(both.publicKeyHex, 'reader')])).toBe('ORDERING_KEY_IN_USE')
-    expect(fact([names(both.publicKeyHex)])).toBeNull()
+    for (const key of [member, owner, closer, service]) expect(names(key.publicKeyHex)).toBe('ORDERING_KEY_IN_USE')
+    expect(names(createLogIdentity().publicKeyHex)).toBeNull()
   })
 
   it('gets nothing from another log that lists it: a delegation passes over it, and a rule that names a listed device is refused', () => {
@@ -117,8 +124,10 @@ describe('a key that orders a domain', () => {
     const taken = ordered.clone()
     taken.delegations.set('org', rule)
     expect(delegatedGrants(taken).map(([subject]) => subject)).toEqual([pid(member)])
-    const fact = createAuthorityFact({ logId: g.logId, author: owner, authorTimeMs: T0 + 10, assertions: [names(member.publicKeyHex)] })
-    expect(applyAuthorityFact(g, regs, evaluateAuthority(g, regs), fact, T0 + 10)).toMatchObject({ ok: false, code: 'ORDERING_KEY_IN_USE' })
+    const [ask, say] = stepFacts(g.logId, owner, regs.signers.step, { notes: finalityBinding(sequencerPolicy(member.publicKeyHex)) }, T0 + 10)
+    const asked = applyAuthorityFact(g, regs, evaluateAuthority(g, regs), ask, T0 + 10)
+    if (!asked.ok) throw new Error(asked.reason)
+    expect(applyAuthorityFact(g, asked.registers, evaluateAuthority(g, asked.registers), say, T0 + 11)).toMatchObject({ ok: false, code: 'ORDERING_KEY_IN_USE' })
   })
 
   it('is refused by the service that is to hold such a log', async () => {

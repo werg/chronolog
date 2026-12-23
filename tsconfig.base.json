@@ -175,6 +175,9 @@
       "@chronolog/state-tree/rights": [
         "./packages/state-tree/src/rights.ts"
       ],
+      "@chronolog/state-tree/path-check": [
+        "./packages/state-tree/src/path-check.ts"
+      ],
       "@chronolog/authority": [
         "./packages/authority/src/index.ts"
       ],
@@ -183,6 +186,12 @@
       ],
       "@chronolog/authority/definition": [
         "./packages/authority/src/definition.ts"
+      ],
+      "@chronolog/authority/seats": [
+        "./packages/authority/src/seats.ts"
+      ],
+      "@chronolog/authority/signers": [
+        "./packages/authority/src/signers.ts"
       ],
       "@chronolog/peer-session": [
         "./packages/peer-session/src/index.ts"

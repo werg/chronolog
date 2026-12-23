@@ -532,10 +532,10 @@ describe('checkpoints: a reader starts from the newest trusted checkpoint, not f
     context.onTestFinished(() => app.close())
     for (let i = 0; i < 45; i++) await app.write('counter', 'inc', { i })
     await settle(app)
-    expect((await host.getLatestCheckpoint(genesis.logId, 'app'))?.bundle).toBeDefined()
+    const bundle = (await host.getLatestCheckpoint(genesis.logId, 'app'))!.bundle!.refs[0]
     const device = await LogApplicationSession.open({ genesis, identity: writer, host, store: new MemoryBytesStore(), syncIntervalMs: 0, now })
     context.onTestFinished(() => device.close())
-    // The checkpoint's bundle comes through the device's content store: every read of it waits
+    // The domain's bundle comes through the device's content store: every read of it waits
     let release!: () => void
     const held = new Promise<void>(resolve => { release = resolve })
     const get = device.content.get.bind(device.content)
@@ -544,13 +544,15 @@ describe('checkpoints: a reader starts from the newest trusted checkpoint, not f
     context.onTestFinished(release)
     let reading!: () => void
     const started = new Promise<void>(resolve => { reading = resolve })
-    vi.spyOn(device.content, 'get').mockImplementation(async (...args) => { reads++; reading(); await held; return get(...args) })
+    vi.spyOn(device.content, 'get').mockImplementation(async (...args) => {
+      if (JSON.stringify(args[0]) === JSON.stringify(bundle)) { reads++; reading(); await held }
+      return get(...args)
+    })
     resetPerfCounters()
-    // The in-memory host can finish boot in this turn. A sync awaiting the held
-    // bundle cannot make progress even after the read starts and microtasks drain.
+    // The in-memory host answers what else the sync asks at once: one that awaits the held bundle never ends
     const sync = device.sync()
     await Promise.race([started, sync])
-    const first = await Promise.race([sync.then(() => 'synced'), new Promise<string>(resolve => setTimeout(() => resolve('blocked'), 0))])
+    const first = await Promise.race([sync.then(() => 'synced'), new Promise<string>(resolve => setTimeout(() => resolve('blocked'), 5_000))])
     expect(first).toBe('synced')
     // The read began with the boot answer; the domain waits for it, holding nothing yet
     expect(reads).toBeGreaterThan(0)

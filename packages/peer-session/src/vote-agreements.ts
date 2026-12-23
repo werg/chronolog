@@ -874,12 +874,12 @@ export class VoteAgreements {
 
   /** One vote for all that is to say once the steps before it are done, under one step of the log. */
   #flushSoon(): void {
-    if (this.#flushing || this.#error !== null || this.#steps.length + this.#places.length === 0) return
+    if (this.#flushing || this.#steps.length + this.#places.length === 0) return
     this.#flushing = true
     this.#enqueue(null, async () => {
       this.#flushing = false
       const next = this.#places[0] ?? this.#steps[0]
-      if (next === undefined || this.#error !== null) return
+      if (next === undefined) return
       const places = takeUnder(this.#places, next.under, MAX_STEPS), agreements = takeUnder(this.#steps, next.under, MAX_STEPS - places.length)
       const made = await this.#host.vote({ places, agreements })
       for (const { id } of made) this.#mine.add(bytesToHex(id))
