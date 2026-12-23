@@ -9,10 +9,10 @@ import {
   type DomainProgram,
 } from './domain-fold.js'
 
-describe('principal ids (chronolog-ledger spec 00 §2.2)', () => {
-  it('principalId matches the ledger golden vector GV-01', () => {
+describe('the id of a key (docs/ENTRY_FORMAT.md §4)', () => {
+  it('is what other code computes from the same bytes', () => {
     const key = new Uint8Array(1952).fill(1)
-    const expected = 'e9a056b9ebe414217f5cbff8f32bb0ef0ac2fbeb152143976fc028c8f6b636f8'
+    const expected = 'd62b7134cb87a07df894b728ab10d07988b6c996b5cb8b7ac4ef2caaf8143971'
     expect(bytesToHex(principalIdSync(key))).toBe(expected)
     expect(principalIdHexSync(key)).toBe(expected)
   })
@@ -49,7 +49,7 @@ describe('the author register is keyed by principal id', () => {
     hash: '8'.repeat(64),
     reduce(state, _command, input, ctx) {
       const heads = ctx.foldHeads()
-      seen.push({ principal: ctx.authorPrincipalIdHex, previous: heads.authors.get(ctx.authorPrincipalIdHex)?.opId ?? null })
+      seen.push({ principal: ctx.authorHex, previous: heads.authors.get(ctx.authorHex)?.opId ?? null })
       return { state: [...(state as unknown[]), input] }
     },
   }
@@ -74,7 +74,7 @@ describe('the author register is keyed by principal id', () => {
     for (const copy of [fold, restored, fold.clone()]) {
       const heads = copy.foldHeads()
       expect([...heads.authors.keys()]).toEqual([principal])
-      expect(heads.authors.get(authorHeadKey(authorHex)!)).toEqual({ opId: computeFactId(second), authorTimestampMs: 2 })
+      expect(heads.authors.get(principal)).toEqual({ opId: computeFactId(second), authorTimestampMs: 2 })
     }
   })
 
@@ -88,11 +88,11 @@ describe('the author register is keyed by principal id', () => {
     expect(JSON.stringify(fold.getTopicState('a'))).toBe(JSON.stringify(state))
   })
 
-  it('looks an author up by public key or by principal id, and nothing else', () => {
-    expect(authorHeadKey(authorHex)).toBe(principal)
+  it('looks an author up by the id of their key, and by nothing else', () => {
     expect(authorHeadKey(principal)).toBe(principal)
-    expect(authorHeadKey(authorHex.toUpperCase())).toBeNull()
-    expect(authorHeadKey(authorHex.slice(2))).toBeNull()
+    expect(authorHeadKey(authorHex)).toBeNull()
+    expect(authorHeadKey(principal.toUpperCase())).toBeNull()
+    expect(authorHeadKey(principal.slice(2))).toBeNull()
     expect(authorHeadKey('')).toBeNull()
   })
 

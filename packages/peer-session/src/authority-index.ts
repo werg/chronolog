@@ -5,6 +5,7 @@
  */
 import {
   AuthorityRegisters,
+  grantOf,
   type AuthorityRegistersRecord,
   type DelegationGrant,
   type GroupEpochRegister,
@@ -256,11 +257,6 @@ export function registersFromRows(rows: Iterable<RegisterRow>): AuthorityRegiste
 function importsFromRows(headers: ReadonlyMap<string, ImportHeader>, entries: readonly RegisterRow[]): Map<string, ImportRegister> {
   const cuts = new Map<string, Map<string, DelegationGrant>>()
   const staged = new Map<string, Map<string, DelegationGrant | null>>()
-  const grantOf = (entry: string, v: { role: DelegationGrant['role']; expiresAtMs?: number }): DelegationGrant => ({
-    ...(entry.startsWith('account:') ? { accountId: entry.slice('account:'.length) } : { deviceHex: entry }),
-    role: v.role,
-    ...(v.expiresAtMs !== undefined ? { expiresAtMs: v.expiresAtMs } : {}),
-  })
   const of = <T>(m: Map<string, T>, alias: string, make: () => T): T => {
     let v = m.get(alias)
     if (v === undefined) m.set(alias, (v = make()))
@@ -270,10 +266,10 @@ function importsFromRows(headers: ReadonlyMap<string, ImportHeader>, entries: re
   for (const row of [...entries].sort((x, y) => (x.entry! < y.entry! ? -1 : x.entry! > y.entry! ? 1 : 0))) {
     if (row.kind === 'd') {
       const v = row.value as { role: DelegationGrant['role']; expiresAtMs?: number }
-      of(cuts, row.key!, () => new Map()).set(row.entry!, grantOf(row.entry!, v))
+      of(cuts, row.key!, () => new Map()).set(row.entry!, grantOf(row.entry!, v.role, v.expiresAtMs))
     } else {
       const v = row.value as { set?: { role: DelegationGrant['role']; expiresAtMs?: number }; removed?: true }
-      of(staged, row.key!, () => new Map()).set(row.entry!, v.set !== undefined ? grantOf(row.entry!, v.set) : null)
+      of(staged, row.key!, () => new Map()).set(row.entry!, v.set !== undefined ? grantOf(row.entry!, v.set.role, v.set.expiresAtMs) : null)
     }
   }
   const out = new Map<string, ImportRegister>()

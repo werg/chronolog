@@ -15,7 +15,7 @@ async function twoMembers() {
   const owner = createLogIdentity()
   const writer = createLogIdentity()
   const genesis = await createLog(host, { creator: owner, domains: [{ domain: 'app', isDefaultDomain: true, topics: ['notes'] }] })
-  await admitPrincipal(host, genesis.logId, { admitter: owner, principalHex: writer.publicKeyHex, role: 'writer' })
+  await admitPrincipal(host, genesis.logId, { admitter: owner, principalHex: writer.id, role: 'writer' })
   const open = (who: typeof owner) => LogApplicationSession.open({ genesis, identity: who, host, store: new MemoryBytesStore(), syncIntervalMs: 0 })
   const [a, b] = [await open(owner), await open(writer)]
   await Promise.all([a.sync(), b.sync()])
@@ -45,20 +45,20 @@ describe('direct WebRTC between page-log members', () => {
     const { owner, writer, a, b } = await twoMembers()
 
     // Not a member of the log: no rendezvous at all
-    await expect(connectLogPeer(a, { peer: createLogIdentity().publicKeyHex, createPeerConnection: loopback })).rejects.toThrow('LOG_RTC_NOT_A_MEMBER')
+    await expect(connectLogPeer(a, { peer: createLogIdentity().id, createPeerConnection: loopback })).rejects.toThrow('LOG_RTC_NOT_A_MEMBER')
 
     // A rendezvous message in a frame addressed to nobody in particular is ignored: the rendezvous still completes
     const dropped = b.signals.diagnostics().dropped.invalid
     await a.signals.send(LOG_RTC_SIGNAL_TOPIC, { v: 4, nonce: '0'.repeat(32), peerNonce: null, seq: 0, body: { kind: 'hello' } })
 
     const [left, right] = await onLoopback(() => Promise.all([
-      connectLogPeer(a, { peer: writer.publicKeyHex, createPeerConnection: loopback }),
-      connectLogPeer(b, { peer: owner.publicKeyHex, createPeerConnection: loopback }),
+      connectLogPeer(a, { peer: writer.id, createPeerConnection: loopback }),
+      connectLogPeer(b, { peer: owner.id, createPeerConnection: loopback }),
     ]))
     try {
       expect(b.signals.diagnostics().dropped.invalid).toBe(dropped + 1)
-      expect(left.peer).toBe(writer.publicKeyHex)
-      expect(right.peer).toBe(owner.publicKeyHex)
+      expect(left.peer).toBe(writer.id)
+      expect(right.peer).toBe(owner.id)
       expect(await left.session.getRoute()).toMatchObject({ route: 'direct' })
       const incoming = new Promise<ReturnType<typeof left.session.streams.open>>(resolve => { right.session.streams.onStream(resolve) })
       const outbound = left.session.streams.open('chat')
@@ -88,22 +88,22 @@ describe('direct WebRTC between page-log members', () => {
     const channel = workerChannel()
     const page = serveWorkerWebRtcConnections(channel.page, { createPeerConnection: loopback })
     const events: string[] = []
-    page.onPeer(({ type, peer }) => { events.push(`${type}:${peer.peerId === writer.publicKeyHex}`) })
+    page.onPeer(({ type, peer }) => { events.push(`${type}:${peer.peerId === writer.id}`) })
 
     // The same membership rules as connectLogPeer, before anything reaches the page
-    await expect(connectWorkerLogPeer(a, channel.worker, { peer: createLogIdentity().publicKeyHex })).rejects.toThrow('LOG_RTC_NOT_A_MEMBER')
-    await expect(connectWorkerLogPeer(a, channel.worker, { peer: owner.publicKeyHex })).rejects.toThrow('LOG_RTC_SELF')
+    await expect(connectWorkerLogPeer(a, channel.worker, { peer: createLogIdentity().id })).rejects.toThrow('LOG_RTC_NOT_A_MEMBER')
+    await expect(connectWorkerLogPeer(a, channel.worker, { peer: owner.id })).rejects.toThrow('LOG_RTC_SELF')
 
     // The owner's session is the Worker's; the writer connects natively, as an agent would
     const [left, right] = await onLoopback(() => Promise.all([
-      connectWorkerLogPeer(a, channel.worker, { peer: writer.publicKeyHex }),
-      connectLogPeer(b, { peer: owner.publicKeyHex, createPeerConnection: loopback }),
+      connectWorkerLogPeer(a, channel.worker, { peer: writer.id }),
+      connectLogPeer(b, { peer: owner.id, createPeerConnection: loopback }),
     ]))
     try {
-      expect(left.peer).toBe(writer.publicKeyHex)
+      expect(left.peer).toBe(writer.id)
       expect(await left.getRoute()).toMatchObject({ route: 'direct' })
-      await vi.waitFor(() => expect(page.getPeer(writer.publicKeyHex)).toBeDefined())
-      const handle = page.getPeer(writer.publicKeyHex)!
+      await vi.waitFor(() => expect(page.getPeer(writer.id)).toBeDefined())
+      const handle = page.getPeer(writer.id)!
       expect(handle.transportKind).toBe('direct')
       // The page's data channel reaches the other member directly
       const incoming = new Promise<ReturnType<typeof right.session.streams.open>>(resolve => { right.session.streams.onStream(resolve) })
@@ -119,7 +119,7 @@ describe('direct WebRTC between page-log members', () => {
       expect((await liveRead.next()).value).toEqual(new Uint8Array([4, 5, 6]))
       // Closing from the Worker takes the peer off the page
       await left.close()
-      await vi.waitFor(() => expect(page.getPeer(writer.publicKeyHex)).toBeUndefined())
+      await vi.waitFor(() => expect(page.getPeer(writer.id)).toBeUndefined())
       expect(events).toEqual(['connected:true', 'disconnected:true'])
     } finally {
       await Promise.all([left.close(), right.close()])

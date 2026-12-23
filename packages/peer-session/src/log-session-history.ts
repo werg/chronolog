@@ -1,7 +1,7 @@
 import { domainLabel } from './domain-records.js'
 import { validLogEntry } from './log-entries.js'
 import { verifyAnchorStatement, type AnchorStatement } from './log-anchors.js'
-import { bytesToHex, equalBytes } from '@chronolog/canonical'
+import { bytesToHex, equalBytes, principalOf, type PrincipalId } from '@chronolog/canonical'
 import { computeFactId, encodeKernelCbor, verifySignedFact, type SignedFact } from '@chronolog/kernel'
 import { decryptFactFromGroup } from './log-session-identity.js'
 import { admitsFact, computeGenesisLogId, genesisRecordOf } from './log-session-genesis.js'
@@ -57,7 +57,7 @@ export interface VerifiedLogEntry {
   readonly entryId: string
   readonly body: 'public' | 'encrypted'
   /** Who signed it: the fact's author or a named envelope's (`null`: a hidden author not opened). */
-  readonly author: string | null
+  readonly author: PrincipalId | null
   readonly authorTimeMs: number | null
   /** The signed fact: a public one, or a sealed one opened with a key the verifier holds. */
   readonly fact: SignedFact | null
@@ -69,7 +69,7 @@ export interface VerifiedLogFact {
   readonly factId: string
   readonly domain: string
   readonly fact: SignedFact
-  readonly author: string
+  readonly author: PrincipalId
   readonly authorTimeMs: number | null
   /** The request it carries, as programs see it (`tx.operationId`): its command id, else its intent id. */
   readonly operationId: string
@@ -151,7 +151,7 @@ export async function verifyLogHistory(
       const at = `${domain}@${e.factId}`
       if (entryAt.has(at) || !validLogEntry(genesis,spec,e)) throw historyFailure('entries',at)
       let body: VerifiedLogEntry['body']
-      let author: string | null = null
+      let author: PrincipalId | null = null
       let authorTimeMs: number | null = null
       let fact: SignedFact | null = null
       if (e.publicFact !== undefined) {
@@ -160,7 +160,7 @@ export async function verifyLogHistory(
       } else if (e.encryptedEnvelope !== undefined) {
         body = 'encrypted'
         const env = e.encryptedEnvelope
-        author = env.author === null ? null : bytesToHex(env.author)
+        author = env.author === null ? null : principalOf(bytesToHex(env.author))
         authorTimeMs = env.authorTime
         const key = options.groupKey?.(env.label, env.epoch)
         if (key !== null && key !== undefined) {
@@ -175,7 +175,7 @@ export async function verifyLogHistory(
         throw historyFailure('entries', `${at}: the entry has no body`)
       }
       if (fact !== null) {
-        author = bytesToHex(fact.author)
+        author = principalOf(bytesToHex(fact.author))
         authorTimeMs = fact.authorTime ?? null
       }
       const out: VerifiedLogEntry = {
@@ -232,7 +232,7 @@ export async function verifyLogHistory(
       factId,
       domain: f.domain,
       fact,
-      author: bytesToHex(fact.author),
+      author: principalOf(bytesToHex(fact.author)),
       authorTimeMs: fact.authorTime ?? null,
       operationId: requestIdOf(fact),
       settlement,

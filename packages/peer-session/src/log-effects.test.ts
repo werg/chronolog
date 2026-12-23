@@ -42,7 +42,7 @@ async function setup() {
     creator: owner,
     domains: [{ domain: 'app', isDefaultDomain: true, topics: ['payments'] }],
   })
-  await admitPrincipal(host, genesis.logId, { admitter: owner, principalHex: writer.publicKeyHex, role: 'writer' })
+  await admitPrincipal(host, genesis.logId, { admitter: owner, principalHex: writer.id, role: 'writer' })
   const device = new MemoryBytesStore()
   const open = (who = owner, store = device) => LogApplicationSession.open({ genesis, identity: who, host, store, syncIntervalMs: 0 })
   const app = await open()

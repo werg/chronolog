@@ -119,7 +119,7 @@ describe('concurrent key delivery (Layer 3)', () => {
       const a = await open(owner, 'a')
       a.session.setGroupKey(GROUP, 1, key)
       await a.sync()
-      await a.admitMember({ principalHex: admin.publicKeyHex, role: 'admin', accountId: 'acct:admin' })
+      await a.admitMember({ principalHex: admin.id, role: 'admin', accountId: 'acct:admin' })
       const b = await open(admin, 'b')
       await b.sync()
       const devices = { a, b }
@@ -139,7 +139,7 @@ describe('concurrent key delivery (Layer 3)', () => {
             if (act.kind === 'admit') {
               const m = members[act.member]!
               await devices[act.by].sync()
-              await devices[act.by].admitMember({ principalHex: m.publicKeyHex, role: 'reader', wrapKeyHex: bytesToHex(m.wrapPublicKey) })
+              await devices[act.by].admitMember({ principalHex: m.id, role: 'reader', wrapKeyHex: bytesToHex(m.wrapPublicKey) })
             } else if (act.kind === 'enroll') {
               if (enroll && act === run.find(x => x.kind === 'enroll')) await a.enrollKeyring(keyring, { scope: 'recovery' })
             } else {
@@ -201,11 +201,11 @@ describe('concurrent key delivery (Layer 3)', () => {
         const holders = [...[...admitted].filter(m => !removed.has(m)).map(m => members[m]!), ...(enrolled ? [keyring] : []), admin]
         for (const holder of holders) {
           for (let epoch = 1; epoch <= epochs; epoch++) {
-            expect(await host.fetchLockbox(genesis.logId, GROUP, epoch, holder.publicKeyHex)).not.toBeNull()
+            expect(await host.fetchLockbox(genesis.logId, GROUP, epoch, holder.id)).not.toBeNull()
           }
         }
         for (const m of removed) {
-          expect(await host.fetchLockbox(genesis.logId, GROUP, epochs, members[m]!.publicKeyHex)).toBeNull()
+          expect(await host.fetchLockbox(genesis.logId, GROUP, epochs, members[m]!.id)).toBeNull()
         }
         // A member device opens with them
         const reader = [...admitted].find(m => !removed.has(m))

@@ -1,4 +1,4 @@
-import { utf8 } from '@chronolog/canonical'
+import { principalIdHexSync, utf8 } from '@chronolog/canonical'
 import { decodeKernelCbor, encodeKernelCbor } from '@chronolog/kernel'
 import { attestationMessage, PAGE_REPLAY_CAS_REF, QuickJsSandbox } from '@chronolog/materializer'
 import { signMLDSA65Sync } from '@chronolog/protocol'
@@ -49,7 +49,7 @@ async function page(service: LogService, options: { readonly private?: boolean }
   await setup.bootFromHost()
   const module = `cas:sha256-${await cas.put(utf8(POLL), [], 'public')}`
   expect((await setup.bindTopic({ domain: 'poll', topic: 'votes', module, initialState: {} })).ok).toBe(true)
-  await admitPrincipal(service, genesis.logId, { admitter: owner, principalHex: voter.publicKeyHex, role: 'writer' })
+  await admitPrincipal(service, genesis.logId, { admitter: owner, principalHex: voter.id, role: 'writer' })
   const open = async (identity: typeof owner, store = new MemoryBytesStore()) => {
     const app = await LogApplicationSession.open({ genesis, identity, host: service, store, syncIntervalMs: 0 })
     if (options.private === true) app.session.setGroupKey(SECRET, 1, key)
@@ -283,7 +283,7 @@ describe('a session reads a key-group domain only as a reader of the log', () =>
     expect(pulled).not.toContain('poll')
     expect(synced.rejected.filter(r => r.code === 'PULL_UNAUTHORIZED')).toEqual([])
     // Admitted as a writer (a reader of the log), the next sync reads the group's domain
-    await admitPrincipal(service, source.genesis.logId, { admitter: source.ownerIdentity, principalHex: visitor.publicKeyHex, role: 'writer' })
+    await admitPrincipal(service, source.genesis.logId, { admitter: source.ownerIdentity, principalHex: visitor.id, role: 'writer' })
     pulled.length = 0
     expect((await session.syncWithHost()).rejected).toEqual([])
     expect(pulled).toContain('poll')
@@ -453,14 +453,13 @@ describe('page-sequence results attested by members (Tier A)', () => {
 })
 
 describe('an attestation that cannot count does not keep the members\' from being delivered (Tier A)', () => {
-  // Keys are 3904 hex characters: compare and print their first 16
+  // Compare and print their first 16 digits
   const tag = (hex: string) => hex.slice(0, 16)
-  const hexOf = (bytes: Uint8Array) => Buffer.from(bytes).toString('hex')
   const certificateOf = (packet: PageObservationPacket) => packet.certificate as PageAttestedCertificate
   const content = (packet: PageObservationPacket, ref: string) => decodeCasNode(packet.nodes.find(n => `cas:sha256-${n.hash}` === ref)!.bytes).bytes
   const statementOf = (packet: PageObservationPacket) => content(packet, certificateOf(packet).page.statementRef)
   const signersOf = (packet: PageObservationPacket) =>
-    (decodeKernelCbor(content(packet, certificateOf(packet).page.attestationsRef)) as { key: Uint8Array }[]).map(a => tag(hexOf(a.key)))
+    (decodeKernelCbor(content(packet, certificateOf(packet).page.attestationsRef)) as { key: Uint8Array }[]).map(a => tag(principalIdHexSync(a.key)))
 
   /**
    * A secret poll of two members (the owner and a voter) whose log declares `quorum`, a key that may
@@ -478,18 +477,18 @@ describe('an attestation that cannot count does not keep the members\' from bein
     for (const app of [source.owner, source.voter]) await app.observations.defineExport({ name: 'tally', domain: 'poll', projection: SEQUENCE })
     await source.owner.outbox.install('outbox')
     await source.owner.observations.consent('tally', '*', { quorum })
-    const members = [source.ownerIdentity.publicKeyHex, source.voterIdentity.publicKeyHex].sort()
+    const members: string[] = [source.ownerIdentity.id, source.voterIdentity.id].sort()
     let outsider = createLogIdentity()
-    while (outsider.publicKeyHex >= members[0]!) outsider = createLogIdentity()
+    while (outsider.id >= members[0]!) outsider = createLogIdentity()
     // A member of the page that may write but not read: the outbox takes its signature, the poll's key group is not its
     await source.owner.defineRole('poster', { label: 'Poster', caps: ['write'] })
-    await source.owner.admitMember({ principalHex: outsider.publicKeyHex, role: 'poster' })
+    await source.owner.admitMember({ principalHex: outsider.id, role: 'poster' })
     const stranger = await LogApplicationSession.open({ genesis: source.genesis, identity: outsider, host: service, store: new MemoryBytesStore(), syncIntervalMs: 0 })
     opened.push(stranger)
     await stranger.sync()
     let rogue = createLogIdentity()
-    while (rogue.publicKeyHex >= members[0]!) rogue = createLogIdentity()
-    await source.owner.admitMember({ principalHex: rogue.publicKeyHex, role: 'writer' })
+    while (rogue.id >= members[0]!) rogue = createLogIdentity()
+    await source.owner.admitMember({ principalHex: rogue.id, role: 'writer' })
     const rogueApp = await LogApplicationSession.open({ genesis: source.genesis, identity: rogue, host: service, store: new MemoryBytesStore(), syncIntervalMs: 0 })
     opened.push(rogueApp)
     await rogueApp.sync()
@@ -528,7 +527,7 @@ describe('an attestation that cannot count does not keep the members\' from bein
     expect(await attest(source.voter)).toBe(digest)
     // The outbox holds all three signatures, the outsider's first
     const posted = await source.owner.query<{ key: string }[]>(PAGE_OUTBOX_TOPIC, { attestations: 'tally', statement: digest })
-    expect(posted.map(a => tag(a.key))).toEqual([outsider.publicKeyHex, ...members].map(tag))
+    expect(posted.map(a => tag(a.key))).toEqual([outsider.id, ...members].map(tag))
 
     const packet = await source.owner.observations.share('tally', { evidence: 'attested' })
     expect(signersOf(packet)).toEqual(members.map(tag))
@@ -549,10 +548,10 @@ describe('an attestation that cannot count does not keep the members\' from bein
     const digest = await attest(source.owner)
     await outsiderAttests(statementOf(await source.owner.observations.share('tally', { evidence: 'attested' })), digest)
     const posted = await source.owner.query<{ key: string }[]>(PAGE_OUTBOX_TOPIC, { attestations: 'tally', statement: digest })
-    expect(posted.map(a => tag(a.key))).toEqual([outsider.publicKeyHex, source.ownerIdentity.publicKeyHex].sort().map(tag))
+    expect(posted.map(a => tag(a.key))).toEqual([outsider.id, source.ownerIdentity.id].sort().map(tag))
 
     const packet = await source.owner.observations.share('tally', { evidence: 'attested' })
-    expect(signersOf(packet)).toEqual([tag(source.ownerIdentity.publicKeyHex)])
+    expect(signersOf(packet)).toEqual([tag(source.ownerIdentity.id)])
     await expect(verifyPageObservation(packet)).rejects.toThrow('ATTEST_QUORUM_REFUSED:quorum_not_met')
     await expect(source.owner.outbox.send('tally', '*', { evidence: 'attested' })).rejects.toThrow('ATTEST_QUORUM_REFUSED:quorum_not_met')
     // The second member completes the quorum: the outsider's signature changes nothing
@@ -561,13 +560,14 @@ describe('an attestation that cannot count does not keep the members\' from bein
   }, 240_000)
 
   it('a hand-built certificate that includes the non-member is still refused, though k members attested', async () => {
-    const { source, members, outsider, attest, outsiderAttests } = await pollWithOutsider(2)
+    const { source, outsider, attest, outsiderAttests } = await pollWithOutsider(2)
     const digest = await attest(source.owner)
     const outsiderSignature = await outsiderAttests(statementOf(await source.owner.observations.share('tally', { evidence: 'attested' })), digest)
     await attest(source.voter)
     // The members' own signatures, as the outbox holds them
     const posted = await source.owner.query<{ key: string; signature: string }[]>(PAGE_OUTBOX_TOPIC, { attestations: 'tally', statement: digest })
-    const signed = posted.filter(a => members.includes(a.key)).map(a => ({ key: Buffer.from(a.key, 'hex'), signature: Buffer.from(a.signature, 'base64') }))
+    const keys = new Map([source.ownerIdentity, source.voterIdentity].map(m => [m.id as string, m.publicKey]))
+    const signed = posted.filter(a => keys.has(a.key)).map(a => ({ key: keys.get(a.key)!, signature: Buffer.from(a.signature, 'base64') }))
     expect(signed).toHaveLength(2)
 
     // A certificate around them, whose attestations are replaced by a hand-built set
@@ -587,8 +587,8 @@ describe('an attestation that cannot count does not keep the members\' from bein
   it('the member who may post a bad signature is among those who may attest, and the outsider is not', async () => {
     const { source, members, outsider, rogue } = await pollWithOutsider(2)
     const attesters = attestersAt(source.genesis, authoredOrder(source.owner.session.heldFacts('authority')!), 'poll', Number.MAX_SAFE_INTEGER)
-    expect(attesters.map(tag)).toEqual([...members, rogue.publicKeyHex].sort().map(tag))
-    expect(attesters).not.toContain(outsider.publicKeyHex)
+    expect(attesters.map(tag)).toEqual([...members, rogue.id].sort().map(tag))
+    expect(attesters).not.toContain(outsider.id)
   }, 240_000)
 
   it('k members and one member with an invalid signature attest: the certificate lists the valid ones only, verified attested', async () => {
@@ -598,7 +598,7 @@ describe('an attestation that cannot count does not keep the members\' from bein
     expect(await attest(source.voter)).toBe(digest)
     // The outbox holds all three signatures, the bad one first
     const posted = await source.owner.query<{ key: string }[]>(PAGE_OUTBOX_TOPIC, { attestations: 'tally', statement: digest })
-    expect(posted.map(a => tag(a.key))).toEqual([rogue.publicKeyHex, ...members].map(tag))
+    expect(posted.map(a => tag(a.key))).toEqual([rogue.id, ...members].map(tag))
 
     const packet = await source.owner.observations.share('tally', { evidence: 'attested' })
     expect(signersOf(packet)).toEqual(members.map(tag))
@@ -611,10 +611,10 @@ describe('an attestation that cannot count does not keep the members\' from bein
     const digest = await attest(source.owner)
     await rogueAttests(digest)
     const posted = await source.owner.query<{ key: string }[]>(PAGE_OUTBOX_TOPIC, { attestations: 'tally', statement: digest })
-    expect(posted.map(a => tag(a.key))).toEqual([rogue.publicKeyHex, source.ownerIdentity.publicKeyHex].map(tag))
+    expect(posted.map(a => tag(a.key))).toEqual([rogue.id, source.ownerIdentity.id].map(tag))
 
     const packet = await source.owner.observations.share('tally', { evidence: 'attested' })
-    expect(signersOf(packet)).toEqual([tag(source.ownerIdentity.publicKeyHex)])
+    expect(signersOf(packet)).toEqual([tag(source.ownerIdentity.id)])
     await expect(verifyPageObservation(packet)).rejects.toThrow('ATTEST_QUORUM_REFUSED:quorum_not_met')
     await expect(source.owner.outbox.send('tally', '*', { evidence: 'attested' })).rejects.toThrow('ATTEST_QUORUM_REFUSED:quorum_not_met')
     // The second member completes the quorum: the bad signature changes nothing
@@ -623,12 +623,13 @@ describe('an attestation that cannot count does not keep the members\' from bein
   }, 240_000)
 
   it('a hand-built certificate that includes the invalid signature is still refused, though k members attested', async () => {
-    const { source, members, rogue, attest, rogueAttests } = await pollWithOutsider(2)
+    const { source, rogue, attest, rogueAttests } = await pollWithOutsider(2)
     const digest = await attest(source.owner)
     const badSignature = await rogueAttests(digest)
     await attest(source.voter)
     const posted = await source.owner.query<{ key: string; signature: string }[]>(PAGE_OUTBOX_TOPIC, { attestations: 'tally', statement: digest })
-    const signed = posted.filter(a => members.includes(a.key)).map(a => ({ key: Buffer.from(a.key, 'hex'), signature: Buffer.from(a.signature, 'base64') }))
+    const keys = new Map([source.ownerIdentity, source.voterIdentity].map(m => [m.id as string, m.publicKey]))
+    const signed = posted.filter(a => keys.has(a.key)).map(a => ({ key: keys.get(a.key)!, signature: Buffer.from(a.signature, 'base64') }))
     expect(signed).toHaveLength(2)
 
     const base = await source.owner.observations.share('tally', { evidence: 'attested' })

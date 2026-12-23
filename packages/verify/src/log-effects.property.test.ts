@@ -153,7 +153,7 @@ describe('page-log effects and binding configs (Layer 3)', () => {
       const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
       const owner = createLogIdentity(), reader = createLogIdentity()
       const genesis = await createLog(host, { creator: owner, domains: [{ domain: 'app', isDefaultDomain: true, topics: ['t'] }] })
-      await admitPrincipal(host, genesis.logId, { admitter: owner, principalHex: reader.publicKeyHex, role: 'reader' })
+      await admitPrincipal(host, genesis.logId, { admitter: owner, principalHex: reader.id, role: 'reader' })
       const app = await LogApplicationSession.open({ genesis, identity: owner, host, store: new MemoryBytesStore(), syncIntervalMs: 0 })
       await app.sync()
       const module = `cas:sha256-${await app.cas.put(utf8(PROGRAM), [], 'public')}`

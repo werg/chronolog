@@ -46,7 +46,7 @@ async function run(steps: readonly Step[], intervalMs: number): Promise<void> {
     creator: people[0], createdAtMs: clock.t, finality: notaryPolicy(host.info().anchorKeyHex, { slackMs: SLACK, intervalMs }),
     domains: [{ domain: 'app', isDefaultDomain: true, topics: [...TOPICS] }],
   })
-  await admitPrincipal(host, genesis.logId, { admitter: people[0], principalHex: people[1].publicKeyHex, role: 'writer' })
+  await admitPrincipal(host, genesis.logId, { admitter: people[0], principalHex: people[1].id, role: 'writer' })
   const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
   const setup = new LogSession({ logId: genesis.logId, identity: people[0], host, domains: genesis.domains, modules: { cas, sandbox: new QuickJsSandbox() }, now })
   await setup.bootFromHost()

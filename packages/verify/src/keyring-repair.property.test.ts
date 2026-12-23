@@ -91,7 +91,7 @@ describe('keyring enrollment repair (Layer 3)', () => {
       a.session.setGroupKey(GROUP, 1, key)
       await a.sync()
       const keyring = createLogIdentity({ signingSeed: new Uint8Array(32).fill(4), wrapSeed: new Uint8Array(64).fill(6) })
-      const pk = keyring.publicKeyHex
+      const pk = keyring.id
       const epochs = () => a.session.authority!.latest().registers.groups.get(GROUP)!.currentEpoch
       const boxes = async () => {
         const out = new Map<number, GroupLockbox>()
@@ -124,7 +124,7 @@ describe('keyring enrollment repair (Layer 3)', () => {
             kept.clear()
           } else if (step.kind === 'rotate') {
             const m = createLogIdentity({ signingSeed: new Uint8Array(32).fill(100 + filler), wrapSeed: new Uint8Array(64).fill(150 + filler++) })
-            await a.admitMember({ principalHex: m.publicKeyHex, role: 'reader', wrapKeyHex: bytesToHex(m.wrapPublicKey) })
+            await a.admitMember({ principalHex: m.id, role: 'reader', wrapKeyHex: bytesToHex(m.wrapPublicKey) })
             await a.removeDevice(m.publicKeyHex)
           } else {
             const wasMember = isMember()

@@ -1,9 +1,9 @@
 import { createHash } from 'node:crypto'
 import { readFileSync } from 'node:fs'
 import { blake3 } from '@noble/hashes/blake3'
-import { bytesToHex as hex, hexToBytes, utf8 } from '@chronolog/canonical'
+import { authorId, bytesToHex as hex, hexToBytes, utf8 } from '@chronolog/canonical'
 import { decryptEpochPayload, mldsa65PublicKeyFromSeedSync, verifyMLDSA65Sync } from '@chronolog/crypto'
-import { authorId, closingDigest, closingHolds, decodeEntry, decodeKernelCbor, decodeRun, decodeSentEntry, encodeEntry, encodeKernelCbor, encodeRun, encodeSentEntry, entryCopy, entryId, entryRoot, entrySalt, HISTORY_START, historyAfter, onceMark, onceRefusal, programEntryId, readContents, readRequest, readVote, sealHolds, showPart, stoodFor, voteParts, type EntryHead, type EntryPart } from '@chronolog/kernel'
+import { closingDigest, closingHolds, decodeEntry, decodeKernelCbor, decodeRun, decodeSentEntry, encodeEntry, encodeKernelCbor, encodeRun, encodeSentEntry, entryCopy, entryId, entryRoot, entrySalt, HISTORY_START, historyAfter, onceMark, onceRefusal, programEntryId, readContents, readRequest, readVote, sealHolds, showPart, stoodFor, voteParts, type EntryHead, type EntryPart } from '@chronolog/kernel'
 import { describe, expect, it } from 'vitest'
 
 /**

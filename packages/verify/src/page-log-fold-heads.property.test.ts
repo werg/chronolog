@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import fc from 'fast-check'
-import { bytesToHex, hexToBytes, principalIdHexSync, sha256Sync, utf8 } from '@chronolog/canonical'
+import { bytesToHex, principalIdHexSync, sha256Sync, utf8 } from '@chronolog/canonical'
 import { authorHeadKey } from '@chronolog/kernel'
 import { createSqliteCasDriver } from 'chronolog-db'
 import { QuickJsSandbox } from '@chronolog/materializer'
@@ -39,7 +39,7 @@ const SLACK_MS = 2_500
 const TOPICS = ['a', 'b'] as const
 type Topic = (typeof TOPICS)[number]
 const AUTHORS = [createLogIdentity(), createLogIdentity(), createLogIdentity()]
-const AUTHOR_HEX = AUTHORS.map(a => a.publicKeyHex)
+const AUTHOR_HEX = AUTHORS.map(a => a.id)
 
 interface Step {
   readonly author: number
@@ -111,7 +111,7 @@ describe('page-log fold heads: what the fold keeps of its history, from a checkp
           const before: Seen = {
             topics: Object.fromEntries(TOPICS.map(t => [t, topicHeads.get(t) ?? null])),
             authors: Object.fromEntries(AUTHOR_HEX.map(a => {
-              const h = authorHeads.get(principalIdHexSync(hexToBytes(a)))
+              const h = authorHeads.get(a)
               return [a.slice(0, 8), h === undefined ? null : [h.opId, h.authorTimestampMs] as const]
             })),
           }
@@ -234,7 +234,7 @@ describe('page-log fold heads: what the fold keeps of its history, from a checkp
             finality: notaryPolicy(host.identity.publicKeyHex, { slackMs: SLACK_MS, intervalMs: 0 }),
             domains: [{ domain: 'app', isDefaultDomain: true, topics: ['counter', 'probe'] }],
           })
-          await admitPrincipal(host, genesis.logId, { admitter: owner, principalHex: writer.publicKeyHex, role: 'writer' })
+          await admitPrincipal(host, genesis.logId, { admitter: owner, principalHex: writer.id, role: 'writer' })
           const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
           const setup = new LogSession({ logId: genesis.logId, identity: owner, host, domains: genesis.domains, modules: { cas, sandbox: new QuickJsSandbox({ sqliteDriver }) } })
           await setup.bootFromHost()
@@ -242,7 +242,7 @@ describe('page-log fold heads: what the fold keeps of its history, from a checkp
             const module = `cas:sha256-${await cas.put(utf8(source), [], 'public')}`
             expect((await setup.bindTopic({ domain: 'app', topic, module, initialState: null })).ok).toBe(true)
           }
-          const who = [owner.publicKeyHex, writer.publicKeyHex, stranger.publicKeyHex]
+          const who = [owner.id, writer.id, stranger.id]
           const open = (identity: typeof owner, checkpoints?: { trust?: 'none'; publishEvery?: number }) =>
             LogApplicationSession.open({ genesis, identity, host, store: new MemoryBytesStore(), syncIntervalMs: 0, checkpoints: checkpoints ?? { publishEvery: 0 } })
           const devices = [await open(owner), await open(writer)]

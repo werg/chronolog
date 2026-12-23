@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import fc from 'fast-check'
-import { utf8 } from '@chronolog/canonical'
+import { utf8, type KeyHex } from '@chronolog/canonical'
 import { KEY_BOX_SUITE_MLKEM, hpkeOpenBase, hpkeSealBase } from '@chronolog/crypto'
 import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
 import { QuickJsSandbox } from '@chronolog/materializer'
@@ -27,7 +27,7 @@ describe('Post-quantum key policy — ciphertext integrity and mandatory ML-KEM-
         const originalSecret = recipient.wrapSecretKey.slice()
         const logId = 'ab'.repeat(32), group = 'cd'.repeat(32)
         const seal = (over: Partial<Parameters<typeof sealGroupLockbox>[0]> = {}) => sealGroupLockbox({
-          logId, group, epoch, epochKey, recipientPublicKeyHex: recipient.publicKeyHex, recipientWrapPublicKey: recipient.wrapPublicKey, ...over,
+          logId, group, epoch, epochKey, recipientHex: recipient.id, recipientWrapPublicKey: recipient.wrapPublicKey, ...over,
         })
         const sealed = await seal()
         expect(sealed.suite).toBe(KEY_BOX_SUITE_MLKEM)
@@ -52,7 +52,7 @@ describe('Post-quantum key policy — ciphertext integrity and mandatory ML-KEM-
         otherSeed[0]! ^= 1
         const other = createLogIdentity({ wrapSeed: otherSeed })
         expect(await outcome(open(sealed, other))).toEqual({ refused: 'LOCKBOX_RECIPIENT_MISMATCH' })
-        expect(await outcome(open(sealed, { ...other, publicKeyHex: recipient.publicKeyHex }))).toEqual(unauthentic)
+        expect(await outcome(open(sealed, { ...other, id: recipient.id, publicKeyHex: recipient.publicKeyHex }))).toEqual(unauthentic)
       }), { seed: 20261203, numRuns: 12 })
     // A counterexample fails by the assertion it broke; anything else (a crash) is no evidence and escapes as it is
     if (run.failed && (run.errorInstance as Error | null)?.name !== 'AssertionError') throw run.errorInstance
@@ -63,7 +63,7 @@ describe('Post-quantum key policy — ciphertext integrity and mandatory ML-KEM-
     const recipient = createLogIdentity()
     const sealed = await sealGroupLockbox({
       logId: 'ab'.repeat(32), group: 'cd'.repeat(32), epoch: 3, epochKey: new Uint8Array(32).fill(7),
-      recipientPublicKeyHex: recipient.publicKeyHex, recipientWrapPublicKey: recipient.wrapPublicKey,
+      recipientHex: recipient.id, recipientWrapPublicKey: recipient.wrapPublicKey,
     })
     const open = (lockbox: GroupLockbox) => openGroupLockbox({ logId: 'ab'.repeat(32), lockbox, identity: recipient })
     // The nearest accepted case: the box opens under the suite it was sealed for
@@ -80,7 +80,7 @@ describe('Post-quantum key policy — ciphertext integrity and mandatory ML-KEM-
     await expect(hpkeOpenBase(recipient.privateKey, Uint8Array.from(Buffer.from(recipient.publicKey, 'hex')),
       new Uint8Array(32), plaintext, utf8('info'), utf8('aad'))).rejects.toMatchObject({ code: 'INVALID_KEY' })
     await expect(sealGroupLockbox({
-      logId: 'ab'.repeat(32), group: 'g', epoch: 0, epochKey: plaintext, recipientPublicKeyHex: 'ab'.repeat(32), recipientWrapPublicKey: new Uint8Array(32),
+      logId: 'ab'.repeat(32), group: 'g', epoch: 0, epochKey: plaintext, recipientHex: 'ab'.repeat(32), recipientWrapPublicKey: new Uint8Array(32),
     })).rejects.toBeDefined()
   })
 
@@ -88,7 +88,7 @@ describe('Post-quantum key policy — ciphertext integrity and mandatory ML-KEM-
     const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
     const domains = [{ domain: 'app', isDefaultDomain: true, topics: ['t'] }]
     const real = createLogIdentity()
-    const classical = { ...real, publicKey: new Uint8Array(32), publicKeyHex: 'ab'.repeat(32) }
+    const classical = { ...real, publicKey: new Uint8Array(32), publicKeyHex: 'ab'.repeat(32) as KeyHex }
     // Refused while building the genesis, before anything reaches a service
     await expect(createLog(host, { creator: classical, domains })).rejects.toThrow('GENESIS_CREATOR_KEY_INVALID')
     // A genesis built by hand around the check is refused by the service that would open it

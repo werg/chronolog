@@ -85,8 +85,8 @@ class Mesh {
   link(a: LogSession, b: LogSession): void {
     const [left, right] = memoryFrameLanePair(), stop = new AbortController()
     const first = a.identity.publicKeyHex < b.identity.publicKeyHex
-    const la = new PeerFactLink({ session: a, lane: left, peerMayRead: reads(b), selfReads: reads(a), initiator: first, signal: stop.signal, peerKey: b.identity.publicKeyHex })
-    const lb = new PeerFactLink({ session: b, lane: right, peerMayRead: reads(a), selfReads: reads(b), initiator: !first, signal: stop.signal, peerKey: a.identity.publicKeyHex })
+    const la = new PeerFactLink({ session: a, lane: left, peerMayRead: reads(b), selfReads: reads(a), initiator: first, signal: stop.signal, peer: b.identity.id })
+    const lb = new PeerFactLink({ session: b, lane: right, peerMayRead: reads(a), selfReads: reads(b), initiator: !first, signal: stop.signal, peer: a.identity.id })
     for (const [s, link] of [[a, la], [b, lb]] as const) {
       const off = s.onAnchors((domains, from) => { if (from !== link) for (const d of domains) link.pushAnchors(d) })
       stop.signal.addEventListener('abort', off)

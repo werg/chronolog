@@ -4,7 +4,7 @@ import { describe, expect, it } from 'vitest'
 import { bytesToHex, utf8 } from '@chronolog/canonical'
 import { STANDARD_AUTHORITY_RULES } from '@chronolog/datalog'
 import { ANYONE, PAGE, SIGNED_IN, STANDARD_AUTHORITY_RULES_REF, STANDARD_ROLES_REF } from '@chronolog/authority'
-import { encodeKernelCbor, signFact, type DomainProgram, type FactPart } from '@chronolog/kernel'
+import { signFact, type DomainProgram } from '@chronolog/kernel'
 import { QuickJsSandbox } from '@chronolog/materializer'
 import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
 import {
@@ -21,6 +21,7 @@ import {
   type AuthorityAssertion,
   type AuthorityApplyResult,
 } from './datalog-authority.js'
+import { writeStatement } from './authority-relations.js'
 import { DEFAULT_DOMAIN_PRIVACY, DEFAULT_FACT_FUEL, GENESIS_POSITION, MAX_FACT_FUEL, domainRecordOf, finalityBinding } from './domain-records.js'
 import { committeePolicy, notaryPolicy } from './log-anchors.js'
 import { LogAuthorityView } from './log-authority-view.js'
@@ -69,9 +70,13 @@ function authority() {
   if (!admitted.ok) throw new Error(admitted.reason)
   const apply = (by: typeof owner, t: number, assertions: readonly AuthorityAssertion[], regs: AuthorityRegisters = admitted.registers): AuthorityApplyResult =>
     step(regs, createAuthorityFact({ logId: genesis.logId, author: by, authorTimeMs: t, assertions }), t)
-  const applyParts = (by: typeof owner, t: number, parts: readonly FactPart[]): AuthorityApplyResult =>
-    step(admitted.registers, signFact({ v: 1, author: by.publicKey, authorTime: t, target: { kind: 'log', logId: genesis.logId }, label: 'public', parts }, by.signingSeed), t)
-  return { genesis, base: admitted.registers, apply, applyParts }
+  /** What a fact gets that says `a` with some fields written otherwise, or left out (`undefined`). With none it has to be read. */
+  const applyChanged = (a: AuthorityAssertion, t: number, changes: Readonly<Record<string, unknown>>): string => {
+    const [relation, fields] = writeStatement(a)
+    const said = Object.fromEntries(Object.entries({ ...fields as object, ...changes }).filter(([, v]) => v !== undefined))
+    return refused(step(admitted.registers, signFact({ v: 1, author: owner.publicKey, authorTime: t, target: { kind: 'log', logId: genesis.logId }, label: 'public', parts: [{ kind: 'assertion', relation, tuple: [said] }] }, owner.signingSeed), t))
+  }
+  return { genesis, base: admitted.registers, apply, applyChanged }
 }
 
 /** The registers after an accepted fact; a refusal fails the assertion with its code. */
@@ -139,8 +144,8 @@ describe('genesis v2', () => {
     ])
     expect(genesis.authorityFinality.policy).toEqual(notary)
     const regs = genesisRegistersOf(genesis)
-    expect(finalityOf(regs, 'authority')?.keys).toEqual([owner.publicKeyHex])
-    expect(finalityOf(regs, 'a')?.keys).toEqual([owner.publicKeyHex])
+    expect(finalityOf(regs, 'authority')?.keys).toEqual([owner.id])
+    expect(finalityOf(regs, 'a')?.keys).toEqual([owner.id])
     expect(finalityOf(regs, 'b')).toBeNull()
     expect(finalityOf(regs, 'nope')).toBeNull()
   })
@@ -222,7 +227,7 @@ describe('domain relations', () => {
   })
 
   it('domain_privacy: an admin rotates it from the next author time; a writer, a sealed domain, an unknown domain and a malformed record are refused', () => {
-    const { apply, applyParts } = authority()
+    const { apply, applyChanged } = authority()
     const t = T0 + 500
     const regs = ok(apply(owner, t, [{ relation: 'domain_privacy', domain: 'notes', privacy: SEALED }]))
     expect(regs.domainPrivacy.get('notes')).toEqual([{ from: GENESIS_POSITION, privacy: DEFAULT_DOMAIN_PRIVACY }, { from: t + 1, privacy: SEALED }])
@@ -233,28 +238,30 @@ describe('domain relations', () => {
     expect(refused(apply(owner, t + 1, [{ relation: 'domain_privacy', domain: 'team', privacy: { ...SEALED, content: { group: 'ab'.repeat(32) } } }], sealed))).toBe('ok')
     expect(refused(apply(owner, t, [{ relation: 'domain_privacy', domain: 'nope', privacy: SEALED }]))).toBe('AUTHORITY_UNKNOWN_DOMAIN')
     expect(refused(apply(owner, t, [{ relation: 'domain_privacy', domain: 'authority', privacy: SEALED }]))).toBe('AUTHORITY_MALFORMED')
-    const hex = (v: unknown): string => bytesToHex(encodeKernelCbor(v))
+    const privacy: AuthorityAssertion = { relation: 'domain_privacy', domain: 'notes', privacy: SEALED }
+    expect(applyChanged(privacy, t, {})).toBe('ok')
     for (const bad of [{ ...SEALED, authorTime: 'hidden' }, { ...SEALED, extra: 1 }, { ...SEALED, content: { group: 'team' } }, { ...SEALED, disclosure: { exports: 'all' } }]) {
-      expect(refused(applyParts(owner, t, [{ kind: 'assertion', relation: 'domain_privacy', tuple: ['notes', hex(bad)] }]))).toBe('AUTHORITY_MALFORMED')
+      expect(applyChanged(privacy, t, { privacy: bad })).toBe('AUTHORITY_MALFORMED')
     }
   })
 
   it('domain_finality: an admin rotates the verifier binding; a writer, a seal and a malformed policy are refused', () => {
-    const { apply, applyParts, genesis } = authority()
+    const { apply, applyChanged, genesis } = authority()
     const t = T0 + 700
     const regs = ok(apply(owner, t, [{ relation: 'domain_finality', domain: 'notes', verifier: NOTARY }]))
     expect(regs.domainFinality.get('notes')!.at(-1)).toEqual({ from: t + 1, verifier: NOTARY })
     expect(finalityOf(regs, 'notes', t)?.keys).toEqual([])
-    expect(finalityOf(regs, 'notes', t + 1)?.keys).toEqual([owner.publicKeyHex])
+    expect(finalityOf(regs, 'notes', t + 1)?.keys).toEqual([owner.id])
     // The authority domain's own finality rotates the same way
     expect(ok(apply(owner, t, [{ relation: 'domain_finality', domain: 'authority', verifier: NOTARY }])).domainFinality.get('authority')!.length).toBe(2)
     expect(refused(apply(writer, t, [{ relation: 'domain_finality', domain: 'notes', verifier: NOTARY }]))).toBe('AUTHORITY_UNAUTHORIZED')
     const sealed = ok(apply(owner, t, [{ relation: 'seal', action: 'finality', resource: 'notes' }]))
     expect(refused(apply(owner, t + 1, [{ relation: 'domain_finality', domain: 'notes', verifier: NOTARY }], sealed))).toBe('AUTHORITY_SEALED')
     expect(refused(apply(owner, t, [{ relation: 'domain_finality', domain: 'nope', verifier: NOTARY }]))).toBe('AUTHORITY_UNKNOWN_DOMAIN')
-    const hex = (v: unknown): string => bytesToHex(encodeKernelCbor(v))
     // A name the registry lacks is refused when applied, a malformed binding when decoded
     expect(refused(apply(owner, t, [{ relation: 'domain_finality', domain: 'notes', verifier: { verifier: 'bft-qc', policy: 'none' } }]))).toBe('REGISTRY_NAME_UNKNOWN')
+    const finality: AuthorityAssertion = { relation: 'domain_finality', domain: 'notes', verifier: NOTARY }
+    expect(applyChanged(finality, t, {})).toBe('ok')
     for (const bad of [
       { verifier: 'Bft QC', policy: 'none' },
       { verifier: 'anchor-quorum', policy: { signers: {} } },
@@ -266,7 +273,7 @@ describe('domain relations', () => {
       { verifier: 'anchor-quorum', policy: { signers: { roles: ['owner'] }, equivocators: -1 } },
       { verifier: 'anchor-quorum', policy: { signers: { roles: ['owner'] }, equivocators: 1.5 } },
     ]) {
-      expect(refused(applyParts(owner, t, [{ kind: 'assertion', relation: 'domain_finality', tuple: ['notes', hex(bad)] }]))).toBe('AUTHORITY_MALFORMED')
+      expect(applyChanged(finality, t, { verifier: bad })).toBe('AUTHORITY_MALFORMED')
     }
     expect(genesis.domains[0]!.finality.verifier).toBe('anchor-quorum')
     // A committee binding declares its tolerated equivocators (floor((4 - 1) / 3) = 1 of four) and is accepted
@@ -319,7 +326,7 @@ describe('domain relations', () => {
   })
 
   it('interpreters: a binding runs under a listed interpreter entry, pinned to its ref where the binding lands; the resolved ref is part of the program hash', () => {
-    const { apply, applyParts } = authority()
+    const { apply, applyChanged } = authority()
     const t = T0 + 850
     const module = programRef(utf8('export default {}'))
     const other = programRef(utf8('another reducer runtime build'))
@@ -355,9 +362,8 @@ describe('domain relations', () => {
     expect(refused(apply(owner, t + 4, [rebind('no-such', from)], moved))).toBe('AUTHORITY_REBIND_STALE')
     expect(refused(apply(owner, t + 4, [rebind('no-such', { programHash: hashUnder(other), revision: 1 })], moved))).toBe('REGISTRY_NAME_UNKNOWN')
     // A decoded bind always names its interpreter: a fact without one is malformed
-    const rest = (r: object) => bytesToHex(encodeKernelCbor({ imports: {}, builtins: {}, initialState: null, ...r }))
-    expect(refused(applyParts(owner, t, [{ kind: 'assertion', relation: 'bind', tuple: ['list', 'notes', module, 'default', rest({})] }]))).toBe('AUTHORITY_MALFORMED')
-    expect(refused(applyParts(owner, t, [{ kind: 'assertion', relation: 'bind', tuple: ['list', 'notes', module, 'default', rest({ interpreter: DEFAULT_INTERPRETER })] }]))).toBe('ok')
+    expect(applyChanged(bind(), t, {})).toBe('ok')
+    expect(applyChanged(bind(), t, { interpreter: undefined })).toBe('AUTHORITY_MALFORMED')
   })
 
   it('seals only accumulate: the fold adds them and nothing removes one', () => {
@@ -367,7 +373,7 @@ describe('domain relations', () => {
   })
 
   it('domain_lane: authored order is accepted, the settled-sequence lane only with a verifier that orders it in the same fact, and an unknown lane is malformed', () => {
-    const { apply, applyParts } = authority()
+    const { apply, applyChanged } = authority()
     const t = T0 + 900
     expect(ok(apply(owner, t, [{ relation: 'domain_lane', domain: 'notes', lane: 'authored-order' }])).domainLane.get('notes')!.at(-1)).toEqual({ from: t + 1, lane: 'authored-order' })
     expect(refused(apply(owner, t, [{ relation: 'domain_lane', domain: 'notes', lane: 'settled-sequence' }]))).toBe('DOMAIN_LANE_FINALITY_MISMATCH')
@@ -385,12 +391,13 @@ describe('domain relations', () => {
     const sealed = ok(apply(owner, t, [{ relation: 'seal', action: 'lane', resource: 'notes' }]))
     expect(refused(apply(owner, t + 1, [{ relation: 'domain_lane', domain: 'notes', lane: 'authored-order' }], sealed))).toBe('AUTHORITY_SEALED')
     expect(refused(apply(owner, t, [{ relation: 'domain_lane', domain: 'nope', lane: 'authored-order' }]))).toBe('AUTHORITY_UNKNOWN_DOMAIN')
-    expect(refused(applyParts(owner, t, [{ kind: 'assertion', relation: 'domain_lane', tuple: ['notes', 'sideways'] }]))).toBe('AUTHORITY_MALFORMED')
-    expect(refused(applyParts(owner, t, [{ kind: 'assertion', relation: 'domain_lane', tuple: ['notes'] }]))).toBe('AUTHORITY_MALFORMED')
+    const lane: AuthorityAssertion = { relation: 'domain_lane', domain: 'notes', lane: 'authored-order' }
+    expect(applyChanged(lane, t, {})).toBe('ok')
+    for (const bad of ['sideways', undefined]) expect(applyChanged(lane, t, { lane: bad })).toBe('AUTHORITY_MALFORMED')
   })
 
   it('registry_entry: an admin names a program; rules and hooks carry a body that hashes to their ref', () => {
-    const { apply, applyParts } = authority()
+    const { apply, applyChanged } = authority()
     const t = T0 + 1_100
     const verifierRef = programRef(utf8('a verifier'))
     const regs = ok(apply(owner, t, [{ relation: 'registry_entry', registry: 'proof', name: 'sequence', ref: verifierRef, profile: 'risc0/v1' }]))
@@ -411,20 +418,16 @@ describe('domain relations', () => {
     const sealed = ok(apply(owner, t, [{ relation: 'seal', action: 'registry:sequence', resource: 'authority' }]))
     expect(refused(apply(owner, t + 1, [{ relation: 'registry_entry', registry: 'proof', name: 'sequence', ref: verifierRef, profile: 'risc0/v2' }], sealed))).toBe('AUTHORITY_SEALED')
     expect(refused(apply(owner, t + 1, [{ relation: 'registry_entry', registry: 'proof', name: 'other', ref: verifierRef, profile: 'risc0/v2' }], sealed))).toBe('ok')
-    expect(refused(applyParts(owner, t, [{ kind: 'assertion', relation: 'seal', tuple: ['registry:sequence', 'notes'] }]))).toBe('AUTHORITY_MALFORMED')
-    for (const tuple of [
-      ['ledger', 'x', verifierRef, 'p'],
-      ['proof', 'Bad Name', verifierRef, 'p'],
-      ['proof', 'x', 'sha256-abc', 'p'],
-      ['proof', 'x', verifierRef, ''],
-      ['proof', 'x', verifierRef, 'p', 'not bytes'],
-    ]) {
-      expect(refused(applyParts(owner, t, [{ kind: 'assertion', relation: 'registry_entry', tuple }]))).toBe('AUTHORITY_MALFORMED')
+    expect(applyChanged({ relation: 'seal', action: 'registry:sequence', resource: 'authority' }, t, { resource: 'notes' })).toBe('AUTHORITY_MALFORMED')
+    const entry: AuthorityAssertion = { relation: 'registry_entry', registry: 'proof', name: 'x', ref: verifierRef, profile: 'p' }
+    expect(applyChanged(entry, t, {})).toBe('ok')
+    for (const bad of [{ registry: 'ledger' }, { name: 'Bad Name' }, { ref: 'sha256-abc' }, { profile: '' }, { body: 'not bytes' }]) {
+      expect(applyChanged(entry, t, bad)).toBe('AUTHORITY_MALFORMED')
     }
   })
 
   it('authority_rules: a rule set that is not standard carries its source, hooks their wasm, each hashing to its ref', () => {
-    const { apply, applyParts } = authority()
+    const { apply, applyChanged } = authority()
     const t = T0 + 1_300
     const ref = programRef(utf8(RULES_SOURCE))
     const hook = { ref: programRef(hookWasm), wasm: hookWasm }
@@ -451,17 +454,16 @@ group_closure(Member, Group, Until) :- group_member(Group, Member, Until).
     expect(refused(apply(writer, t, [{ relation: 'authority_rules', rules: STANDARD_AUTHORITY_RULES_REF }]))).toBe('AUTHORITY_UNAUTHORIZED')
     const sealed = ok(apply(owner, t, [{ relation: 'seal', action: 'authority_rules', resource: 'authority' }]))
     expect(refused(apply(owner, t + 1, [{ relation: 'authority_rules', rules: STANDARD_AUTHORITY_RULES_REF }], sealed))).toBe('AUTHORITY_SEALED')
-    const hex = (v: unknown): string => bytesToHex(encodeKernelCbor(v))
-    for (const tuple of [
-      ['not a ref'],
-      [ref, hex({})],
-      [ref, hex({ source: 7 })],
-      [ref, hex({ hooks: { authorize: [hook.ref] } })],
-      [ref, hex({ hooks: { other: [hook.ref, hookWasm] } })],
-      [ref, hex({ source: RULES_SOURCE, extra: 1 })],
-    ]) {
-      expect(refused(applyParts(owner, t, [{ kind: 'assertion', relation: 'authority_rules', tuple }]))).toBe('AUTHORITY_MALFORMED')
-    }
+    const rules: AuthorityAssertion = { relation: 'authority_rules', rules: ref, source: RULES_SOURCE }
+    expect(applyChanged(rules, t, {})).toBe('ok')
+    for (const bad of [
+      { rules: 'not a ref' },
+      { source: 7 },
+      { hooks: {} },
+      { hooks: { authorize: [hook.ref] } },
+      { hooks: { other: { ref: hook.ref, wasm: hookWasm } } },
+      { extra: 1 },
+    ]) expect(applyChanged(rules, t, bad)).toBe('AUTHORITY_MALFORMED')
   })
 
   it('a topic bound after genesis is under the domain its binding names: that domain\'s cut and grants decide it', () => {

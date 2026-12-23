@@ -3,8 +3,9 @@
  * codec of its state, evidence, context and decision extra, byte for byte as
  * `rust/finality-verifiers` reads and writes them.
  *
- * Signers are named by 64-hex ids here (the runtime uses the SHA-256 of a signer's public key).
+ * Signers are named by the ids of their keys.
  */
+import type { PrincipalId } from '@chronolog/canonical'
 import { ByteReader, ByteWriter, U64_MAX } from './finality-call.js'
 import { ANCHOR_QUORUM_PROGRAM_REF } from './finality-programs.generated.js'
 import { verifierJet, type VerifierJet, type VerifierProgram } from './finality-runtime.js'
@@ -59,7 +60,7 @@ export function decodeAnchorQuorumState(bytes: Uint8Array): AnchorChains {
   const n = r.count(40)
   let last = ''
   for (let i = 0; i < n; i++) {
-    const signer = r.id()
+    const signer = r.id() as PrincipalId
     if (signer <= last) throw new Error('FINALITY_OUTPUT_INVALID: signer order')
     last = signer
     const forked = r.u32()
@@ -123,11 +124,11 @@ export function encodeWaitingOn(signers: readonly string[]): Uint8Array {
   return w.done()
 }
 
-export function decodeWaitingOn(bytes: Uint8Array): string[] {
+export function decodeWaitingOn(bytes: Uint8Array): PrincipalId[] {
   const r = new ByteReader(bytes)
   const n = r.count(32)
-  const out: string[] = []
-  for (let i = 0; i < n; i++) out.push(r.id())
+  const out: PrincipalId[] = []
+  for (let i = 0; i < n; i++) out.push(r.id() as PrincipalId)
   r.done()
   return out
 }

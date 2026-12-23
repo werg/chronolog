@@ -55,7 +55,7 @@ describe('multi-replica DST over page logs and closed-loop TLA+ trace validation
         initialGroups: [groupEpoch(group, key)],
         domains: [{ domain: 'app', privacy: { content: { group } }, isDefaultDomain: true, topics: ['counter'] }],
       })
-      for (const id of [peerB!, peerC!]) await admitPrincipal(host, genesis.logId, { admitter: admin!, principalHex: id.publicKeyHex, role: 'writer' })
+      for (const id of [peerB!, peerC!]) await admitPrincipal(host, genesis.logId, { admitter: admin!, principalHex: id.id, role: 'writer' })
       const base = { host, genesis, programs: [COUNTER], initialBindings: [{ domain: 'app', topic: 'counter', programHash: COUNTER.hash, initialState: 10 }] }
       const keys = [[group, 1, key]] as const
       await cluster.addPeer({ ...base, id: 'admin', identity: admin!, groupKeys: keys, clockSkewMs: skews.admin })
@@ -124,7 +124,7 @@ describe('multi-replica DST over page logs and closed-loop TLA+ trace validation
     const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore(), now: () => cluster.virtualTimeMs })
     const [a, b] = [createLogIdentity(), createLogIdentity()]
     const genesis = await createLog(host, { creator: a, domains: [{ domain: 'app', isDefaultDomain: true, topics: ['counter'] }] })
-    await admitPrincipal(host, genesis.logId, { admitter: a, principalHex: b.publicKeyHex, role: 'writer' })
+    await admitPrincipal(host, genesis.logId, { admitter: a, principalHex: b.id, role: 'writer' })
     const base = { host, genesis, programs: [COUNTER], initialBindings: [{ domain: 'app', topic: 'counter', programHash: COUNTER.hash, initialState: 0 }] }
     await cluster.addPeer({ ...base, id: 'a', identity: a })
     await cluster.addPeer({ ...base, id: 'b', identity: b })
@@ -165,7 +165,7 @@ describe('multi-replica DST over page logs and closed-loop TLA+ trace validation
     const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore(), now: () => cluster.virtualTimeMs })
     const [a, b] = [createLogIdentity(), createLogIdentity()]
     const genesis = await createLog(host, { creator: a, domains: [{ domain: 'app', isDefaultDomain: true, topics: ['counter'] }] })
-    await admitPrincipal(host, genesis.logId, { admitter: a, principalHex: b.publicKeyHex, role: 'writer' })
+    await admitPrincipal(host, genesis.logId, { admitter: a, principalHex: b.id, role: 'writer' })
     const base = { host, genesis, programs: [COUNTER], initialBindings: [{ domain: 'app', topic: 'counter', programHash: COUNTER.hash, initialState: 0 }] }
     await cluster.addPeer({ ...base, id: 'a', identity: a })
     await cluster.addPeer({ ...base, id: 'b', identity: b })

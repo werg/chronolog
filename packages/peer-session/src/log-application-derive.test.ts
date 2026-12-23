@@ -72,7 +72,7 @@ async function setup(context: TestContext, publish: boolean | 'own' = false) {
 async function coldWriter(context: TestContext, fixture: Awaited<ReturnType<typeof setup>>) {
   const { genesis, owner, host, descriptor, programHash } = fixture
   const identity = createLogIdentity()
-  await admitPrincipal(host, genesis.logId, { admitter: owner, principalHex: identity.publicKeyHex, role: 'writer' })
+  await admitPrincipal(host, genesis.logId, { admitter: owner, principalHex: identity.id, role: 'writer' })
   const app = await LogApplicationSession.open({ genesis, identity, host, store: new MemoryBytesStore(),
     syncIntervalMs: 0, prefetch: false, derive: { policy: { mode: 'execute' }, attest: false },
   })
@@ -628,7 +628,7 @@ describe('who decides derivations: the decide capability', () => {
     expect((await op.finalized()).outcome).toBe('accepted')
     await visitorApp.joining
     await app.sync()
-    expect(isJoined(app.session.authority!.latest().registers, visitorApp.publicKeyHex)).toBe(true)
+    expect(isJoined(app.session.authority!.latest().registers, visitorApp.id)).toBe(true)
 
     const claimsReader = async () => {
       const reader = await LogApplicationSession.open({
@@ -655,7 +655,7 @@ describe('who decides derivations: the decide capability', () => {
   it('enforces tightening (decide for admins only) and explicit opt-in for free-for-all anonymous public demos', async context => {
     const { app, genesis, host, owner, descriptor, programHash } = await setup(context, true)
     const writer = createLogIdentity()
-    await admitPrincipal(host, genesis.logId, { admitter: owner, principalHex: writer.publicKeyHex, role: 'writer' })
+    await admitPrincipal(host, genesis.logId, { admitter: owner, principalHex: writer.id, role: 'writer' })
 
     // Restrict derivation decisions to admins only: the writer role no longer gives decide
     await app.defineRole('writer', { label: 'Can edit', caps: ['read', 'write'] })

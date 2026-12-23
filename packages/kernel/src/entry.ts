@@ -3,7 +3,7 @@
  * sign along sign. An entry is none by what stands here alone: its format, its names and their order,
  * its root. What the values have to be, and what they mean, is for whoever reads them (`vote.ts`).
  */
-import { blake3Key, blake3Keyed, blake3Sync, type Blake3Key, bytesToHex, compareBytes, createSha256, utf8 } from '@chronolog/canonical'
+import { blake3Key, blake3Keyed, blake3Sync, type Blake3Key, bytesToHex, compareBytes, utf8 } from '@chronolog/canonical'
 import { signMLDSA65Sync, verifyMLDSA65Sync } from '@chronolog/crypto'
 import { decodeKernelCbor, encodeKernelCbor } from './cbor-helper.js'
 
@@ -63,12 +63,7 @@ export class EntryError extends Error {
 export const entryUse = (name: string) => blake3Key(blake3Sync(utf8(`chronolog/entry/v2/${name}`)))
 const SALT = entryUse('salt'), PART = entryUse('part'), EMPTY = entryUse('empty'), INNER = entryUse('inner'), ID = entryUse('id'), PROGRAM_ID = entryUse('id/program'),
   ONCE = entryUse('once'), SENT = entryUse('sent'), TOGETHER = entryUse('together')
-const AUTHOR = utf8('chronolog/principal/v2'), ENTRIES = utf8('chronolog/entries/v2'), ALONG = utf8('chronolog/entry-with/v2')
-
-/** The id of whoever signs: it covers the scheme's name, so one id never stands for two kinds of signature. */
-export function authorId(scheme: string, key: Uint8Array): Uint8Array {
-  return createSha256().update(AUTHOR).update(encodeKernelCbor([scheme, key])).digest()
-}
+const ENTRIES = utf8('chronolog/entries/v2'), ALONG = utf8('chronolog/entry-with/v2')
 
 export const isDigest = (value: unknown): value is Uint8Array => value instanceof Uint8Array && value.length === DIGEST
 

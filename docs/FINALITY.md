@@ -393,7 +393,7 @@ refused fact stays in the store.
 
 ### Bans and withdrawal
 
-A ban (`app.ban(subject)`, a key or `account:<id>`) judges a guest fact at the fact's own date, like
+A ban (`app.ban(subject)`, a key, its id or `acct:<id>`) judges a guest fact at the fact's own date, like
 every authority rule: a fact dated before the ban is decided as if the ban did not exist, and one
 dated at or after it is refused. The service judges by the ban it holds when a fact arrives, so it
 refuses a banned key's fact whatever its date. A peer link can still deliver a fact the key signed
@@ -688,7 +688,7 @@ before the cut, at the time the listing shows). The device starts each such chai
   validly signed, is refused), and the chain links on from it as any chain does;
 - a statement before the head is behind the checkpoint: it is taken as known, never verified,
   stored or fed to the verifier;
-- pulls and boots name the heads (`anchorsFrom`, per signer the SHA-256 of its key and the first
+- pulls and boots name the heads (`anchorsFrom`, per signer the id of its key and the first
   seq wanted), so the service sends nothing before them. A boot offering a checkpoint to a device
   with no cursor for the domain sends that domain no statements at all: the device reads them
   once it has started from the checkpoint.

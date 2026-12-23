@@ -60,7 +60,7 @@ async function page(context: TestContext, pin?: Uint8Array) {
   }
   const writer = async () => {
     const identity = createLogIdentity()
-    await admitPrincipal(host, logId, { admitter: owner, principalHex: identity.publicKeyHex, role: 'writer' })
+    await admitPrincipal(host, logId, { admitter: owner, principalHex: identity.id, role: 'writer' })
     return identity
   }
   const a = await device(owner, { policy: { mode: 'execute' }, attest: true })

@@ -7,6 +7,7 @@
  * time everything is decided through. A domain that was never on the lane has no record here, and
  * nothing of this module runs for it.
  */
+import type { PrincipalId } from '@chronolog/canonical'
 import { compareAuthored } from './log-entries.js'
 import { SEQUENCE_PROGRAM } from './finality-sequence.js'
 import type { DomainDecisions, FactDecision, HeldFact } from './log-anchors.js'
@@ -177,7 +178,7 @@ export class SessionLanes {
     const base = input.base
     let through: number | null = base?.throughMs ?? null
     let last: SequenceRecord | null = null
-    let waitingOn: readonly string[] = []
+    let waitingOn: readonly PrincipalId[] = []
     let taken = 0
     const before = input.genesisMs ?? Number.NEGATIVE_INFINITY
     const settledInBase = new Set(base?.sequence?.settled ?? [])

@@ -61,7 +61,7 @@ export interface ModuleProgramOptions {
   /** The `chronolog:derive` host of a binding that is granted derivations (see `bindingDerivations`). */
   readonly deriveHost?: (binding: BindRegister) => DeriveHost | undefined
   /**
-   * This device's author key (hex): folding a fact it signed is this device's write, so its reduce
+   * This device's author, by id: folding a fact it signed is this device's write, so its reduce
    * (and the derivations it waits on) runs as `own` work on a pooled host; any other fact's as
    * `ingest`. Scheduling only: never part of the call's result.
    */

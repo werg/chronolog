@@ -69,7 +69,7 @@ async function state() {
 
 async function handle(action, input) {
   switch (action) {
-    case 'identity': return identity.publicKeyHex
+    case 'identity': return identity.id
     case 'open':
       genesis = input.genesis
       await open(true)

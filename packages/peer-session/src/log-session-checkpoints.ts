@@ -1,5 +1,5 @@
 import { domainLabel } from './domain-records.js'
-import { bytesToHex, perfTimeAsync, sha256Sync, setOwn } from '@chronolog/canonical'
+import { bytesToHex, perfTimeAsync, principalOf, sha256Sync, setOwn, type PrincipalId } from '@chronolog/canonical'
 import { verifyCheckpointClaim } from './log-signatures.js'
 import { validAnchorHeads, validSettledTail, type AnchorChainHead, type DomainDecisions } from './log-anchors.js'
 import type { CheckpointTopicPage, GuestQuotaCarried, LogCheckpointBase, LogCheckpointHeader } from './log-session-checkpoint-format.js'
@@ -356,7 +356,7 @@ async function installCheckpointsNow(session: LogSessionCheckpointsAccess,
     /** The capability a checkpoint's signer holds on its domain when it signed (default `anchor`). */
     readonly trustedCap?: string
     /** When given, the only signers whose authority checkpoints are taken (any signer must still anchor the page in the registers it signs). */
-    readonly trustedClaimers?: ReadonlySet<string>
+    readonly trustedClaimers?: ReadonlySet<PrincipalId>
     /**
      * Domains to start again from the checkpoint though they hold history: ones the service's
      * kept history moved past (`prunedBehind`). The checkpoint must reach past the domain's cursor;
@@ -388,8 +388,8 @@ async function installCheckpointsNow(session: LogSessionCheckpointsAccess,
             || claim.stateRoot !== candidate.checkpoint.stateRoot || candidate.checkpoint.throughMs !== claim.throughMs) {
             throw new Error('CHECKPOINT_CLAIM_INVALID')
           }
-          const signerHex = bytesToHex(claim.signer)
-          if (options?.trustedClaimers !== undefined && !options.trustedClaimers.has(signerHex)) throw new Error('CHECKPOINT_CLAIMER_UNTRUSTED')
+          const claimer = principalOf(bytesToHex(claim.signer))
+          if (options?.trustedClaimers !== undefined && !options.trustedClaimers.has(claimer)) throw new Error('CHECKPOINT_CLAIMER_UNTRUSTED')
           if (header.anchorHeads !== undefined && !validAnchorHeads(header.anchorHeads)) throw new Error('CHECKPOINT_HEADS_INVALID')
           if (nodes.length !== 0 || header.nodes.length !== 0) throw new Error('CHECKPOINT_CONTENT_INCOMPLETE')
           if (!Number.isSafeInteger(header.entryCount) || header.entryCount < 0) throw new Error('CHECKPOINT_COUNT_INVALID')
@@ -402,9 +402,9 @@ async function installCheckpointsNow(session: LogSessionCheckpointsAccess,
           // are checked against the authority history in the background (`checkAuthorityBase`): a
           // snapshot that history does not produce is dropped and the authority replayed from it.
           const rules = authorityGenesisOf(genesis)
-          if (!capable(rules, registers, signerHex, 'anchor', PAGE, claim.throughMs)) throw new Error('CHECKPOINT_CLAIMER_UNTRUSTED')
+          if (!capable(rules, registers, claimer, 'anchor', PAGE, claim.throughMs)) throw new Error('CHECKPOINT_CLAIMER_UNTRUSTED')
           if (existingAuth !== null && existingAuth.latestTimeMs > claim.throughMs &&
-            !capable(rules, existingAuth.latest().registers, signerHex, 'anchor', PAGE, existingAuth.latestTimeMs)) throw new Error('CHECKPOINT_CLAIMER_UNTRUSTED')
+            !capable(rules, existingAuth.latest().registers, claimer, 'anchor', PAGE, existingAuth.latestTimeMs)) throw new Error('CHECKPOINT_CLAIMER_UNTRUSTED')
           // A device that follows the authority goes on from what it holds, `rebase` or not: a later
           // checkpoint would tell it nothing, and take what answers for the time before it
           if (session.checkpointBases.has(AUTHORITY_DOMAIN)

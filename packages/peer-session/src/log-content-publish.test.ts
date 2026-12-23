@@ -191,7 +191,7 @@ it('piggybacks deep CoW Merkle diffs inline on submitEntries and delivers them i
     creator: aliceId,
     domains: [{ domain: 'notes', privacy: { content: 'public' }, isDefaultDomain: true, topics: ['notes'] }],
   })
-  await admitPrincipal(service, genesis.logId, { admitter: aliceId, principalHex: bobId.publicKeyHex, role: 'writer' })
+  await admitPrincipal(service, genesis.logId, { admitter: aliceId, principalHex: bobId.id, role: 'writer' })
   let bobGetContentCalls = 0
   const bobHost = new Proxy(service, {
     get(target, key) {

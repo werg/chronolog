@@ -6,7 +6,7 @@ import { syncTrackedBinding } from './release-migration.js'
  * positions come from what the authors signed (`(authorTime, factId)`).
  */
 import { domainLabel, factFuelOf, foldEngineOptionsOf, GENESIS_POSITION } from './domain-records.js'
-import { base64ToBytes, bytesToBase64, bytesToHex, hexToBytes, sha256Sync, utf8 } from '@chronolog/canonical'
+import { base64ToBytes, bytesToBase64, bytesToHex, principalIdHexSync, sha256Sync, utf8 } from '@chronolog/canonical'
 import { computeFactId, decodeKernelCbor, decodeSignedFact, DomainFoldEngine, encodeKernelCbor, encodeSignedFact, encodeUnsignedFactPayload, importedFactOf, verifySignedFact,
   type AuthorityOracle, type SignedFact } from '@chronolog/kernel'
 import { canonicalJson, normalizeJsonValue, type JsonValue } from '@chronolog/protocol'
@@ -1024,8 +1024,10 @@ export async function verifyPageObservation(packet: PageObservationPacket, optio
     const authority = await readAuthorityManifest(cas, certificate, genesis)
     const finality = certificate.page.finality === undefined ? null : await checkFinality(cas, certificate.page.genesisRef, certificate.page.domain, certificate.page.finality, s.coverage, authority)
     // Only enumerated holders attest: an unbounded subject (`@anyone`) admits no one by itself
-    const eligible = attestersAt(genesis, authority, certificate.page.domain, finality?.cut ?? Number.MAX_SAFE_INTEGER).map(p => hexToBytes(p))
-    await verifyAttestationQuorum({ statement, k: consent.quorum, eligible, attestations: await readAttestations(cas, certificate) },
+    const attesters = new Set(attestersAt(genesis, authority, certificate.page.domain, finality?.cut ?? Number.MAX_SAFE_INTEGER))
+    const attestations = await readAttestations(cas, certificate)
+    const eligible = attestations.map(a => a.key).filter(key => attesters.has(principalIdHexSync(key)))
+    await verifyAttestationQuorum({ statement, k: consent.quorum, eligible, attestations },
       options.attestWasm === undefined ? {} : { wasm: options.attestWasm })
     verdict = { id, source: certificate.source, domain: certificate.page.domain, projection: certificate.projection, result: certificate.result,
       coverage: { ids: [...s.coverage], count: s.coverage.length, digest }, evidence: 'attested', finality }

@@ -1,5 +1,5 @@
 import { FoldCommitment, TopicState, TopicPage, TopicPageMiss, topicDigest, registerTopicMirror } from './topic-state.js'
-import { bytesToHex, CanonicalError, principalIdOfKeyHex, setOwn } from '@chronolog/canonical'
+import { bytesToHex, CanonicalError, principalOf, setOwn, type PrincipalId } from '@chronolog/canonical'
 import { encodeKernelCbor } from './cbor-helper.js'
 import { TextKeysMergedError, wellFormedText } from './recordable-text.js'
 import { computeFactId, computeIntentId, importedFactOf, type FactLabel, type SignedFact } from './codec.js'
@@ -14,18 +14,9 @@ import {
 } from './fuel.js'
 
 const HEX64 = /^[0-9a-f]{64}$/u
-const HEX_KEY = /^[0-9a-f]{3904}$/u
 
-/**
- * The key an author's head is kept under: its 32-byte principal id (`principalIdOfKeyHex`), as
- * lowercase hex. A program may ask by ML-DSA-65 public key (hex) or by principal id; anything else
- * names no author.
- */
-export function authorHeadKey(author: string): string | null {
-  if (HEX64.test(author)) return author
-  if (HEX_KEY.test(author)) return principalIdOfKeyHex(author)
-  return null
-}
+/** What an author's head is kept under: the id of its key. Anything else names no author. */
+export const authorHeadKey = (author: string): string | null => (HEX64.test(author) ? author : null)
 
 export interface CommandOutcomeRecord {
   readonly factId: string
@@ -184,6 +175,7 @@ export interface WriteResult<T = unknown> {
   readonly factId: string
   /** The request it answers (`DomainFoldContext.commandId`). */
   readonly operationId: string
+  /** Who wrote it, by the id of their key. */
   readonly authorHex: string
   readonly timeMs: number
   readonly result: T
@@ -219,9 +211,8 @@ export interface DomainFoldHeads {
 
 export interface DomainFoldContext {
   readonly author: Uint8Array
-  readonly authorHex: string
-  /** `principalIdOfKeyHex(author)`: the key of the author's head. */
-  readonly authorPrincipalIdHex: string
+  /** Who wrote it, by the id of their key. */
+  readonly authorHex: PrincipalId
   readonly factId: string
   /** Semantic invocation identity independent of hedged signatures and optional evidence parts. */
   readonly intentId: string
@@ -1134,7 +1125,7 @@ export class DomainFoldEngine {
   #planOf(fact: SignedFact): FactPlan | null {
     let alone = false
     const own: { topic: string; command: string }[] = []
-    const needs = new Set<string>(), claims = new Set<string>([authorKey(principalIdOfKeyHex(bytesToHex(fact.author))), HEADS])
+    const needs = new Set<string>(), claims = new Set<string>([authorKey(principalOf(bytesToHex(fact.author))), HEADS])
     for (const part of fact.parts) {
       // A claim or another assertion changes no state
       if (part.kind === 'assertion') continue
@@ -1209,7 +1200,7 @@ export class DomainFoldEngine {
         }
         if (refusal === null && imported !== null) {
           // Importing is writing: the importer writes each topic as a joined member, never as a guest
-          const importerHex = bytesToHex(fact.author)
+          const importerHex = principalOf(bytesToHex(fact.author))
           for (const part of imported.parts) {
             if (part.kind !== 'command') continue
             const standing = row.authority.guest?.(fact, part.topic, row.authorityPosition, fact.authorTime ?? row.timeMs)
@@ -1230,8 +1221,7 @@ export class DomainFoldEngine {
         }
 
         const intentId = computeIntentId(writing)
-        const authorHex = bytesToHex(writing.author)
-        const authorPrincipalIdHex = principalIdOfKeyHex(authorHex)
+        const authorHex = principalOf(bytesToHex(writing.author))
         const effectiveTimeMs = fact.authorTime ?? row.timeMs
 
         // Optimistic concurrency: a fact assuming a topic's last write is refused whole once it moved
@@ -1393,7 +1383,6 @@ export class DomainFoldEngine {
             beforeWork,
             author: writing.author,
             authorHex,
-            authorPrincipalIdHex,
             factId,
             intentId,
             commandId: writing.commandId ?? intentId,
@@ -1544,7 +1533,6 @@ export class DomainFoldEngine {
                 const applyCtx: DomainFoldContext = {
                   author: ctx.author,
                   authorHex: ctx.authorHex,
-                  authorPrincipalIdHex: ctx.authorPrincipalIdHex,
                   factId: ctx.factId,
                   intentId: ctx.intentId,
                   commandId: ctx.commandId,
@@ -1626,7 +1614,7 @@ export class DomainFoldEngine {
         if (!factFailed) {
           // What the fact writes: its parts' topics and their derived applies' (every one staged)
           const written = [...new Set([...stagedState.keys(), ...kept])]
-          run.writes = [...stagedState.keys(), ...(written.length > 0 ? [...written.map(headKey), authorKey(authorPrincipalIdHex), HEADS] : [])]
+          run.writes = [...stagedState.keys(), ...(written.length > 0 ? [...written.map(headKey), authorKey(authorHex), HEADS] : [])]
           run.commit = into => {
             // Commit all staged dynamic topics, topic states and bindings atomically
             for (const t of stagedDynamicTopics) (into.topics as Set<string>).add(t)
@@ -1639,8 +1627,8 @@ export class DomainFoldEngine {
             }
             for (const k of run.writes) into.#versions.set(k, run)
             if (written.length > 0) {
-              into.#authorLastOps.set(authorPrincipalIdHex, { opId: factId, authorTimestampMs: effectiveTimeMs })
-              into.#commitment.author(authorPrincipalIdHex)
+              into.#authorLastOps.set(authorHex, { opId: factId, authorTimestampMs: effectiveTimeMs })
+              into.#commitment.author(authorHex)
             }
             if (importedId !== null) {
               into.#imported.add(importedId)

@@ -4,7 +4,7 @@
  * SHA-256 of their public key; their statements reach the runtime as anchor evidence the session's
  * `AnchorBook`s link.
  */
-import { bytesToHex, hexToBytes, sha256Sync } from '@chronolog/canonical'
+import { bytesToHex, sha256Sync } from '@chronolog/canonical'
 import { encodeKernelCbor, type JetRegistry } from '@chronolog/kernel'
 import { ANCHOR_QUORUM_PROGRAM, anchorQuorumProgram, decodeWaitingOn, STANDARD_FINALITY_JETS, type AnchorQuorumCallContext, type AnchorQuorumProgram } from './finality-anchor-quorum.js'
 import { FinalityRuntime, type BindingSegmentInput, type DomainDecisionRecord, type FinalityVerifierReport } from './finality-runtime.js'
@@ -54,9 +54,6 @@ export interface DecideFinalityInput {
 
 export class SessionFinality {
   readonly runtime: FinalityRuntime
-  readonly #ids = new Map<string, string>()
-  readonly #keys = new Map<string, string>()
-
   /** Where a program body not embedded comes from (inline in its registry entry, or fetched). */
   readonly #loadBody: (ref: string) => Promise<Uint8Array>
   readonly #programs = new Map<string, AnchorQuorumProgram>()
@@ -96,21 +93,6 @@ export class SessionFinality {
     return program
   }
 
-  /** The id a verifier program knows a signer by: the SHA-256 of its public key. */
-  signerId(key: string): string {
-    let id = this.#ids.get(key)
-    if (id === undefined) {
-      id = bytesToHex(sha256Sync(hexToBytes(key)))
-      this.#ids.set(key, id)
-      this.#keys.set(id, key)
-    }
-    return id
-  }
-
-  #evidence(e: AnchorEvidence): AnchorEvidence {
-    return { ...e, signer: this.signerId(e.signer) }
-  }
-
   /** Seed `domain`'s verifier states again from its book (`FinalityRuntime.forget`). */
   forget(domain: string): void {
     this.runtime.forget(domain)
@@ -118,7 +100,7 @@ export class SessionFinality {
 
   /** Evidence a domain's book linked (a statement, a fork). */
   evidence(domain: string, e: AnchorEvidence): void {
-    this.runtime.evidence(domain, this.#evidence(e))
+    this.runtime.evidence(domain, e)
   }
 
   noteAuthored(domain: string, factId: string, t: number): void {
@@ -129,7 +111,7 @@ export class SessionFinality {
     return this.runtime.record(domain)
   }
 
-  /** Decide `domain` (or answer its record when nothing changed), as `DomainDecisions` over public keys. */
+  /** Decide `domain` (or answer its record when nothing changed). */
   decide(domain: string, input: DecideFinalityInput): DomainDecisions {
     const ceiling = input.isAuthority ? Number.POSITIVE_INFINITY : input.authorityFinal
     // A rotation applies only once the authority domain is final behind it (§7)
@@ -143,7 +125,7 @@ export class SessionFinality {
       const program = policy === null ? null : this.#programFor(b.verifier.verifier, input.resolve(b.verifier.verifier, b.from))
       const context = (range: { readonly from: number }): AnchorQuorumCallContext => {
         const p = policy!
-        const segments = input.segmentsOf(p).map(s => ({ from: s.from, signers: s.signers.map(k => this.signerId(k)), ...(s.weights !== undefined ? { weights: s.weights } : {}) }))
+        const segments = input.segmentsOf(p)
         const floors = [input.floor, Number.isFinite(range.from) ? range.from - 1 : undefined].filter((x): x is number => x !== undefined)
         const floor = floors.length === 0 ? undefined : Math.max(...floors)
         return {
@@ -158,12 +140,12 @@ export class SessionFinality {
       }
       return {
         from: b.from, bindingRef: bindingRefOf(b.verifier, program?.ref ?? null), program, context,
-        waitingOn: (extra: Uint8Array) => decodeWaitingOn(extra).map(id => this.#keys.get(id) ?? id),
+        waitingOn: decodeWaitingOn,
       }
     })
     const held = input.held.map(f => ({ id: f.id, t: f.t, aliases: f.aliases }))
     const evaluate = {
-      held, bindings, ceiling, seed: () => input.seed().map(e => this.#evidence(e)), commit: input.commit !== false,
+      held, bindings, ceiling, seed: input.seed, commit: input.commit !== false,
       ownBindings: input.isAuthority,
       ...(input.excluded !== undefined ? { excluded: input.excluded } : {}),
     }

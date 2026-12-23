@@ -43,7 +43,7 @@ async function setupKvLog(topics: readonly string[] = ['wm', 'win/a', 'win/b']) 
     creator: alice, creatorAccountId: 'alice',
     domains: [{ domain: 'app', isDefaultDomain: true, topics: [...topics] }],
   })
-  await admitPrincipal(host, genesis.logId, { admitter: alice, principalHex: bob.publicKeyHex, role: 'writer' })
+  await admitPrincipal(host, genesis.logId, { admitter: alice, principalHex: bob.id, role: 'writer' })
   const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
   const setup = new LogSession({
     logId: genesis.logId, identity: alice, host, domains: genesis.domains,
@@ -114,11 +114,11 @@ describe('TopicAffinityController & per-topic interest groups', () => {
     const stop = new AbortController()
     const linkW = new PeerFactLink({
       session: writer.session, lane: left, peerMayRead: () => true, selfReads: () => true,
-      initiator: false, signal: stop.signal, peerKey: bob.publicKeyHex,
+      initiator: false, signal: stop.signal, peer: bob.id,
     })
     const linkR = new PeerFactLink({
       session: reader.session, lane: right, peerMayRead: () => true, selfReads: () => true,
-      initiator: true, signal: stop.signal, peerKey: alice.publicKeyHex,
+      initiator: true, signal: stop.signal, peer: alice.id,
     })
     const stopForward = writer.session.onPeerFacts(ev => {
       if (ev.source === 'author') linkW.push(ev.domain, ev.factIds)

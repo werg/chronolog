@@ -540,7 +540,7 @@ describe('finality with no service', () => {
     await settle(clock, SLACK + 10, s1)
     await gossip(a, s1)
     expect(a.factStatus('notes', id)).toBe('accepted')
-    expect(a.finality('notes').waitingOn).toEqual(expect.arrayContaining([k[1]!.publicKeyHex, k[2]!.publicKeyHex]))
+    expect(a.finality('notes').waitingOn).toEqual(expect.arrayContaining([k[1]!.id, k[2]!.id]))
     await settle(clock, 0, s2)
     await gossip(a, s1, s2)
     expect(a.factStatus('notes', id)).toBe('final')
@@ -574,7 +574,7 @@ describe('finality with no service', () => {
     expect(record.segments[1]!.bindingRef).not.toBe(record.segments[0]!.bindingRef)
     expect(a.factStatus('notes', before)).toBe('final')
     expect(a.factStatus('notes', after)).toBe('provisional')
-    expect(a.finality('notes').waitingOn).toEqual([notary.publicKeyHex])
+    expect(a.finality('notes').waitingOn).toEqual([notary.id])
     // The notary's statements do
     await settle(clock, 0, n)
     await settle(clock, SLACK + 10, n)
@@ -884,7 +884,7 @@ describe('the cut and equivocating signers', () => {
     expect(a.factStatus('notes', id)).toBe('provisional')
     expect(liveState(a)).toEqual(['p'])
     expect(a.finality('notes').finalThroughMs ?? Number.NEGATIVE_INFINITY).toBeLessThan(clock.t - SLACK - 10)
-    expect(a.finality('notes').waitingOn).toContain(k[3]!.publicKeyHex)
+    expect(a.finality('notes').waitingOn).toContain(k[3]!.id)
     // The fourth was offline and accepts what reached the log meanwhile: two accepts, two vetoes.
     // Neither quorum (three) can be reached any more: pending for good, never a refusal and never a wait
     await gossip(a, s4!)

@@ -4,8 +4,8 @@ import {
   type PeerMediaController, type PeerSignalingMessage, type PeerStreamsController,
   type RtcPeerConnection, type RtcSignalMessage, type WebRtcOptions, type WebRtcRoute,
 } from '@chronolog/transport-webrtc'
+import { isPrincipalId } from '@chronolog/canonical'
 import type { FramedPeerConnection, PeerFrameLane, PeerLiveLane } from '@chronolog/records'
-import { isSigningPublicKeyHex } from '@chronolog/protocol/primitives'
 import { awaitOwnedTask } from './lifetime.js'
 import { sealStreams, type LinkLaneKeys } from './log-link.js'
 import { otherBuild, portProtocol } from './port-protocol.js'
@@ -60,7 +60,7 @@ export interface WorkerWebRtcServer {
 type Wire = Record<string, unknown>
 const clients = new WeakMap<ApplicationWorkerEndpoint, Set<string>>()
 const validId = (id: unknown): id is string => typeof id === 'string' && /^[0-9a-f-]{36}$/u.test(id)
-const validPeerId = isSigningPublicKeyHex
+const validPeerId = isPrincipalId
 const validPeerSession = (session: unknown): session is string | undefined => session === undefined || (typeof session === 'string' && /^[0-9a-f]{32}$/u.test(session))
 /** Connections are listed per session of a device. */
 const peerKey = (peerId: string, peerSession: string | null): string => `${peerId}:${peerSession ?? ''}`

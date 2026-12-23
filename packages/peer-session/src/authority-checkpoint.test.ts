@@ -79,8 +79,8 @@ describe('authority checkpointing & partial boot reuse', () => {
       now,
     })
     await ownerApp.caughtUp()
-    await ownerApp.admitMember({ principalHex: admin.publicKeyHex, role: 'admin' })
-    await ownerApp.admitMember({ principalHex: reader.publicKeyHex, role: 'reader' })
+    await ownerApp.admitMember({ principalHex: admin.id, role: 'admin' })
+    await ownerApp.admitMember({ principalHex: reader.id, role: 'reader' })
 
     // Simulate 12 authority mutations (display-name updates)
     for (let i = 1; i <= 12; i++) {
@@ -138,8 +138,8 @@ describe('authority checkpointing & partial boot reuse', () => {
     await ownerApp.setDisplayName('post-checkpoint-name')
     await settle(ownerApp, fastReader, fullReader)
     const nameOf = (app: LogApplicationSession, hex: string) => app.members().find(m => m.principalHex === hex)?.displayName
-    expect(nameOf(fastReader, owner.publicKeyHex)).toBe('post-checkpoint-name')
-    expect(nameOf(fullReader, owner.publicKeyHex)).toBe('post-checkpoint-name')
+    expect(nameOf(fastReader, owner.id)).toBe('post-checkpoint-name')
+    expect(nameOf(fullReader, owner.id)).toBe('post-checkpoint-name')
 
     // An admin's authority checkpoint is offered and taken like the owner's: its signer anchors the
     // page in the registers it signs, and the registers are checked against the history afterwards
@@ -207,7 +207,7 @@ describe('authority checkpointing & partial boot reuse', () => {
     expect(fooledChecks).toEqual(['replayed'])
     expect(fooled.authorityCheckpointWarnings[0]).toMatch(/^AUTHORITY_CHECKPOINT_MISMATCH/u)
     expect(fooled.checkpointBaseOf(AUTHORITY_DOMAIN)).toBeUndefined()
-    expect(fooled.authority!.latest().registers.displayNames.get(`pid:${reader.publicKeyHex}`)).toBeUndefined()
+    expect(fooled.authority!.latest().registers.displayNames.get(`pid:${reader.id}`)).toBeUndefined()
     expect(fooled.authority!.latest().registers.displayNames).toEqual(fullReader.session.authority!.latest().registers.displayNames)
 
     // Persist + reopen: authority checkpoint base survives reopen cleanly
@@ -231,7 +231,7 @@ describe('authority checkpointing & partial boot reuse', () => {
       now,
     })
     await reopenSecond.caughtUp()
-    expect(nameOf(reopenSecond, owner.publicKeyHex)).toBe('post-checkpoint-name')
+    expect(nameOf(reopenSecond, owner.id)).toBe('post-checkpoint-name')
 
     // Partial boot metadata (`bootPages` + `anchorCursors`) is emitted on uncheckpointed boot
     const uncpBoot = await host.boot({ logId: genesis.logId, checkpoints: false })

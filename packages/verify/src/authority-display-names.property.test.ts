@@ -105,13 +105,13 @@ describe('join-carried display names (Layer 3)', () => {
         }
         const device = devices[a.device]!
         if (a.kind === 'approve' || a.kind === 'decline') {
-          const request = regs.joinRequests.get(device.publicKeyHex)
+          const request = regs.joinRequests.get(device.id)
           // A request without an account is approved with a role; one with an account inherits the account's
           const res = commit(owner, [a.kind === 'approve'
-            ? { relation: 'approve_join', principalHex: device.publicKeyHex, ...(request?.accountId === undefined ? { role: 'writer' } : {}) }
-            : { relation: 'decline_join', principalHex: device.publicKeyHex }])
-          if (a.kind === 'approve' && res.ok && request?.displayName !== undefined && regs.accounts.get(device.publicKeyHex) === request.accountId) {
-            expect(regs.displayNames.get(displayNameKey(device.publicKeyHex, request.accountId))).toBe(request.displayName)
+            ? { relation: 'approve_join', principalHex: device.id, ...(request?.accountId === undefined ? { role: 'writer' } : {}) }
+            : { relation: 'decline_join', principalHex: device.id }])
+          if (a.kind === 'approve' && res.ok && request?.displayName !== undefined && regs.accounts.get(device.id) === request.accountId) {
+            expect(regs.displayNames.get(displayNameKey(device.id, request.accountId))).toBe(request.displayName)
           }
           continue
         }
@@ -139,12 +139,12 @@ describe('join-carried display names (Layer 3)', () => {
         expect(res.ok).toBe(unnamed.ok)
         if (!res.ok || !unnamed.ok) continue
         expect(withoutNames(regs)).toBe(withoutNames(unnamed.registers))
-        const key = displayNameKey(device.publicKeyHex, regs.accounts.get(device.publicKeyHex))
+        const key = displayNameKey(device.id, regs.accounts.get(device.id))
         // A member now (on an open page every key reads, but one held for approval is no member yet)
         if (isJoined(regs, device.publicKeyHex) && reads(regs, device)) {
           expect(regs.displayNames.get(key)).toBe(a.name)
         } else {
-          expect(regs.joinRequests.get(device.publicKeyHex)?.displayName).toBe(a.name)
+          expect(regs.joinRequests.get(device.id)?.displayName).toBe(a.name)
           expect(regs.displayNames.get(key)).toBe(before.displayNames.get(key))
         }
         // Nobody else's name moved
@@ -193,7 +193,7 @@ describe('guest names (Layer 3)', () => {
         // Who writes without joining is a write grant to @signed-in or @anyone (here on the topic)
         const genesis = genesisFor(who)
         const regs = AuthorityRegisters.initial(genesis)
-        if (banned) regs.banned.add('account:mail:ada')
+        if (banned) regs.banned.add('acct:mail:ada')
         const plain = guestStanding(genesis, regs, fact(false), 'book', t)
         const named = guestStanding(genesis, regs, fact(true), 'book', t)
         const { displayName, ...rest } = named ?? {}

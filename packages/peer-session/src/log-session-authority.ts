@@ -1,5 +1,5 @@
 import type { LogCheckpoint, PullAfterResponse, StoredLogEntry } from './log-session-types.js'
-import { bytesToHex } from '@chronolog/canonical'
+import { bytesToHex, type PrincipalId } from '@chronolog/canonical'
 import type { DomainFoldEngine, SignedFact } from '@chronolog/kernel'
 import { factsNamedIn, AUTHORITY_DOMAIN, createAuthorityFact, signHostRequest, type JoinAttestation, type AuthorityAssertion } from './datalog-authority.js'
 import type { LogAuthorityView } from './log-authority-view.js'
@@ -115,7 +115,7 @@ async function repairServiceAnchors(session: LogSessionAuthorityAccess, response
 /** 1-RTT Boot against the host service (unauthenticated brand-new device OR returning authenticated principal). */
 export async function bootFromHost(session: LogSessionAuthorityAccess, options?: {
   readonly authenticated?: boolean
-  readonly trustedClaimers?: ReadonlySet<string>
+  readonly trustedClaimers?: ReadonlySet<PrincipalId>
   /** `false`: replay from the genesis; the boot answer offers no checkpoints. */
   readonly checkpoints?: boolean
   /**

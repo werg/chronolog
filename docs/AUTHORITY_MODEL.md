@@ -43,7 +43,7 @@ Summary:
 
 | Principal | Id | Comes from |
 |---|---|---|
-| Device key | `pid:<principalId>`: SHA-256(`chronolog/principal/v1` ‖ ML-DSA-65 key), 32 bytes. This is the ledger's id and the one `authority-hooks.ts` already uses. | `join`, `admit`, invite redemption, `recover` |
+| Device key | `pid:<principalId>`: 32 bytes, SHA-256(`chronolog/principal/v2` ‖ CBOR of [scheme, key]). The ledger and programs use the same id. | `join`, `admit`, invite redemption, `recover` |
 | Account | `acct:<accountId>` | A join attestation from a trusted issuer binds a device to it (`acts_as`). An agent account is an account whose issuer marks it `agent`. |
 | Pseudonym | `pn:<id>` | A key group's pseudonym list (`group_pseudonyms`). It acts only inside that key group's domains (§6.4). |
 | Group | `grp:<name>` | `group` and `group_member` facts. Members are principals or other groups. Nesting is at most 4 deep and acyclic; the fold refuses a member that would break either. |
@@ -582,9 +582,9 @@ Every assertion has exactly one check, `can(author, cap, target)`, plus dominanc
 | `handle` for another principal (moderation rename) | `moderate` (page) + D over the subject |
 | `join`, `redeem`, `recovery_*`, `propose`/`endorse`/`withdraw_proposal` | Unchanged: self-authenticating (attestation, invite key, guardian share, quorum membership) |
 
-**One encoding per state.** Each relation has one tuple form of fixed arity. `admit` is always
-`[key, account | null, keyring scope | null]`: an account or a scope, never both, and the decoder
-refuses any other arity (`AUTHORITY_MALFORMED`). The committed registers (`toRecord`, the
+**One encoding per state.** Each relation is written in one form, `[relation, { field: value }]`
+(ENTRY_FORMAT.md §12), and any other is refused (`AUTHORITY_MALFORMED`): an `admit` with both an
+account and a scope, an unknown field, a value written another way. The committed registers (`toRecord`, the
 `authority-index/v8` rows) hold every register whether it is empty or not. An unset scalar
 (`defaultRole`, `guestLimits`, `quorum`, `guardians`, `historyRetention`, `approvalScope`) takes its
 row with its unset value. So a state has exactly one root, whatever the history that reached it,

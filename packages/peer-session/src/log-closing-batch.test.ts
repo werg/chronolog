@@ -49,8 +49,8 @@ it.for([
     // Everything here is public, the authority domain with it
     const reads = (app: LogApplicationSession) => (domain: string) => app.session.peerDomain(domain) !== undefined
     for (const [session, link] of [
-      [a.session, new PeerFactLink({ session: a.session, lane: left, peerMayRead: reads(b), selfReads: reads(a), initiator: first, signal: stop.signal, peerKey: b.publicKeyHex })],
-      [b.session, new PeerFactLink({ session: b.session, lane: right, peerMayRead: reads(a), selfReads: reads(b), initiator: !first, signal: stop.signal, peerKey: a.publicKeyHex })],
+      [a.session, new PeerFactLink({ session: a.session, lane: left, peerMayRead: reads(b), selfReads: reads(a), initiator: first, signal: stop.signal, peer: b.id })],
+      [b.session, new PeerFactLink({ session: b.session, lane: right, peerMayRead: reads(a), selfReads: reads(b), initiator: !first, signal: stop.signal, peer: a.id })],
     ] as const) {
       link.start()
       // As the mesh does: statements go on over the other links

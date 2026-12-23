@@ -6,7 +6,7 @@
  * result: services only store and relay content.
  */
 import { domainLabel } from './domain-records.js'
-import { base64ToBytes, bytesToBase64, bytesToHex, hexToBytes, sha256Sync, utf8 } from '@chronolog/canonical'
+import { base64ToBytes, bytesToBase64, bytesToHex, hexToBytes, sha256Sync, utf8, type PrincipalId } from '@chronolog/canonical'
 import { computeFactId } from '@chronolog/kernel'
 import { canonicalJson, signMLDSA65Sync, verifyMLDSA65Sync, type JsonValue } from '@chronolog/protocol'
 import { casRef, computeCasHash, ContentAddressedStore, MemoryBytesStore, parseCasRef, type BytesStore } from '@chronolog/records'
@@ -242,7 +242,7 @@ export class PageObservations {
     const digest = bytesToHex(sha256Sync(statement))
     this.#outboxDomain()
     const listed = await this.#host.query<readonly { key: string }[] | null>(PAGE_OUTBOX_TOPIC, { attestations: name, statement: digest })
-    if ((listed ?? []).some(a => a.key === this.#host.identity.publicKeyHex)) return digest
+    if ((listed ?? []).some(a => a.key === this.#host.identity.id)) return digest
     await this.#write('attest', { name, statement: digest, signature: bytesToBase64(signMLDSA65Sync(this.#host.identity.signingSeed, attestationMessage(statement))) })
     return digest
   }
@@ -340,10 +340,14 @@ export class PageObservations {
       const needed = (await this.consentOf(name))?.quorum ?? Number.POSITIVE_INFINITY
       const attestations: { key: Uint8Array; signature: Uint8Array }[] = []
       const taken = new Set<string>()
+      await this.#host.session.wantKeys((listed ?? []).flatMap(a => (eligible.has(a.key) ? [a.key as PrincipalId] : [])))
       for (const a of listed ?? []) {
         if (attestations.length >= needed) break
         if (!eligible.has(a.key) || taken.has(a.key)) continue
-        const attestation = { key: hexToBytes(a.key), signature: base64ToBytes(a.signature) }
+        // The outbox names who signed by the id of their key, and what is shared elsewhere has to bring the key
+        const key = this.#host.session.keys.get(a.key)
+        if (key === null) continue
+        const attestation = { key: hexToBytes(key), signature: base64ToBytes(a.signature) }
         if (!verifyMLDSA65Sync(attestation.key, message, attestation.signature)) continue
         taken.add(a.key)
         attestations.push(attestation)

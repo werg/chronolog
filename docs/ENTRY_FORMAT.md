@@ -196,8 +196,9 @@ id. The intent id goes. A note inside an entry means that entry and needs no id 
 `by = SHA-256("chronolog/principal/v2" ‖ CBOR([scheme, key]))`, with the scheme's name, today `ml-dsa-65`. So one id can never stand for two kinds of
 signature. Today only the key's bytes are hashed.
 
-**The authority names people by id too,** in every relation. Today a grant holds the whole key as hex text, 3,904 characters. The one exception is a
-policy given to a pure verifier (sequencer, committee): it keeps the keys, and the ids follow from them.
+**The authority names people by id too,** in every relation (section 12). Whole keys stand only where a signature has to be checked before anybody can look
+one up: in the genesis, in a policy given to a pure verifier (sequencer, committee), beside the signatures under another log's view, and in an invitation,
+whose key signs once and belongs to nobody.
 
 **Keys travel beside entries and not in them.** Whoever sends entries adds the keys of those authors whose keys they haven't sent on this connection.
 The receiver hashes a key, compares it with `by`, and keeps it once for the log. An entry shown to somebody outside carries its key along.
@@ -467,3 +468,74 @@ with more than 16 voters leave it out, since that rule can't be set there.
 **What stays.** `after` is only an id. So once a closing is agreed or a checkpoint is made, all votes from before it can go, those with steps of an agreement
 too, except the ones that show it. The state keeps each voter's last vote by its id, and a new device goes on from there. Whoever holds the proof of a lie
 enters it in the authority first.
+
+## 12. What the authority says
+
+`say/n` is `[relation, { field: value, … }]`. One table writes and reads all of them (`authority-relations.ts`), and
+`packages/peer-session/vectors/statements-v1.json` has one of each and more.
+
+- **People** are the 32 bytes of their key's id. In a field that also takes accounts, groups and other subjects (`who`, `people`), a key is these bytes and
+  everybody else is text: `acct:<id>`, `grp:<name>`, `@anyone`.
+- **Ids, hashes, keys and signatures are bytes.** All others are plain values, and a time is a number of milliseconds.
+- **A field that has nothing to say is left out,** never `null`. Where leaving it out takes something away (a role's `caps`, a page's `quorum`), the table
+  says so with *none*.
+- **There is one way to write each statement.** Sets are ascending and have nothing twice. A field that is unknown, missing or of another kind makes the
+  whole entry invalid, and so does a nested value in any other form than the one it is written in.
+
+`?` marks what may be left out.
+
+| relation | fields |
+|---|---|
+| `admit` | `key`, `account?` or `keyring?` (its scope) |
+| `revoke_device`, `decline_join`, `cancel_recovery`, `recover` | `key` |
+| `revoke_keyring` | `key`, `keeps` (entry ids) |
+| `grant` | `who`, `role`, `target`, `until?` |
+| `revoke_grant` | `who`, `role`, `target` |
+| `role` | `name`, `label`, `caps?` (*none*: the role goes) |
+| `capability` | `name`, `label`, `about?`, `roles?` |
+| `group_member` | `group`, `who`, `until?` or `remove?` |
+| `target_policy` | `target`, `inherit` |
+| `join` | `account`, `issuer`, `from`, `until`, `signature`, `groups?`, `invite?` |
+| `open_join` | |
+| `guest_limits`, `history_retention`, `quorum`, `guardians` | one field each: `limits?`, `retention?`, `quorum?`, `guardians?` (*none*: unset) |
+| `ban` | `who`, `banned` |
+| `remove_person` | `account` |
+| `audience` | `name`, `question?` { `caps`, `target` } (*none*: it goes) |
+| `signers_ask` | `changes`, `step` { `number`, `hash` } |
+| `signers_say` | `ask`, `word`, `step` |
+| `refresh` | `people` |
+| `seat_secret` | `changing`, `lasting?` |
+| `new_seat` | `who` |
+| `withdraw`, `hide` | `domain`, `entries`; `hide` also `height` |
+| `invite` | `key` (whole), `role`, `uses`, `until`, `account?` (a hash) |
+| `revoke_invite` | `invite` |
+| `redeem` | `invite`, `signature` |
+| `group_epoch` | `group`, `epoch`, `commitment`, `pseudonyms` |
+| `group_pseudonyms` | `group`, `epoch`, `pseudonyms` |
+| `import` | `alias`, `log`, `view`, `cut`, `genesis?`, `grants?`, `proofs?` |
+| `track` | `id`, `rule?` (*none*: it goes) |
+| `track_activate` | `id`, `key`, `seq`, `finality?` |
+| `delegate` | `alias`, `delegation?` (*none*: it goes) |
+| `bind` | `topic`, `domain`, `module`, `export`, `imports`, `builtins`, `interpreter`, `config?`, `state?` |
+| `rebind` | as `bind`, without `domain`, with `from` { `program`, `revision` } |
+| `seal` | `action`, `resource` |
+| `wrap_key`, `member_wrap_key` | `wrapKey`; the second also `key` |
+| `release` | `branch`, `tree`, `entry`, `files` |
+| `unrelease` | `branch` |
+| `route` | `who`, `branch?` (*none*: it goes) |
+| `branch_policy` | `branch`, `policy?` (*none*: it goes) |
+| `admission_mode`, `approval_scope`, `default_role` | one field each: `mode`, `scope`, `role?` (*none*: unset) |
+| `approve_join` | `key`, `role?` |
+| `propose` | `nonce`, `until`, `statements` |
+| `endorse`, `withdraw_proposal` | `proposal` |
+| `recovery_request` | `wrapKey`, `label?`, `attestation?` |
+| `recovery_share` | `key`, `share` |
+| `display_name` | `name?` (*none*: unset) |
+| `domain_lane` | `domain`, `lane` |
+| `domain_finality` | `domain`, `verifier` |
+| `domain_privacy` | `domain`, `privacy` |
+| `domain_uses` | `domain`, `uses` |
+| `registry_entry` | `registry`, `name`, `ref`, `profile`, `body?` |
+| `authority_rules` | `rules`, `source?`, `hooks?` |
+
+Within `changes`, a branch's `policy` and the settings, ids are hex text, since maps are keyed by them.

@@ -6,7 +6,7 @@
  * Both peers exchange compact CBOR + base64url tokens (`clrtc1.…`) containing their gathered ICE
  * SDP, ML-KEM-768 material, log/session/nonce bindings, and ML-DSA-65 signature.
  */
-import { assertKnownOptions, base64ToBytes, bytesToBase64, bytesToHex, concatBytes, equalBytes, optionKeys, sha256Sync, utf8 } from '@chronolog/canonical'
+import { assertKnownOptions, base64ToBytes, bytesToBase64, concatBytes, isPrincipalId, principalIdHexSync, principalOf, type PrincipalId, equalBytes, optionKeys, sha256Sync, utf8 } from '@chronolog/canonical'
 import { MLKEM_ENCAPSULATED_KEY_BYTES, MLKEM_PUBLIC_KEY_BYTES, signMLDSA65Sync, verifyMLDSA65Sync } from '@chronolog/crypto'
 import { decodeKernelCbor, encodeKernelCbor } from '@chronolog/kernel'
 import { CHRONOLOG_PROTOCOL, protocolMismatch } from '@chronolog/protocol'
@@ -41,7 +41,7 @@ const MANUAL_RTC_CBOR_LIMITS = Object.freeze({
 type RawWebRtcConnection = Awaited<ReturnType<typeof openWebRtcConnection>> | WorkerWebRtcConnection
 
 export interface ManualPeerOfferOptions {
-  /** Optional target member's ML-DSA-65 public key hex (when known in advance). */
+  /** The member it is for, by its key or the key's id (when known in advance). */
   readonly peer?: string
   readonly signal?: AbortSignal
   /** ICE gathering ceiling before embedding candidates into the offer token (ms). */
@@ -69,8 +69,8 @@ export interface ManualPeerAnswerOptions {
 export interface PendingManualPeerOffer<Conn extends LogPeerConnection | WorkerLogPeerConnection = LogPeerConnection> {
   /** Signed, post-quantum-authenticated offer token (`clrtc1.…`) to share out-of-band (copy/paste, QR, LAN). */
   readonly token: string
-  /** Target peer key if pinned, else null (any authorized member of the same log may answer). */
-  readonly peer: string | null
+  /** The id of the member it is for, else null (any authorized member of the same log may answer). */
+  readonly peer: PrincipalId | null
   readonly expiresAtMs: number
   /** Verify the peer's signed answer token and complete the PQ-sealed direct WebRTC connection. */
   complete(answerToken: string): Promise<Conn>
@@ -81,8 +81,8 @@ export interface PendingManualPeerOffer<Conn extends LogPeerConnection | WorkerL
 export interface ManualPeerAnswer<Conn extends LogPeerConnection | WorkerLogPeerConnection = LogPeerConnection> {
   /** Signed answer token (`clrtc1.…`) to hand back to the offerer out-of-band. */
   readonly token: string
-  /** Verified ML-DSA-65 public key hex of the offerer. */
-  readonly peer: string
+  /** The id of the offerer's key, which signed the offer. */
+  readonly peer: PrincipalId
   /** Verified 32-hex signal session ID of the offerer. */
   readonly peerSession: string
   readonly expiresAtMs: number
@@ -139,7 +139,7 @@ interface OfferTokenBody {
   readonly offererKey: Uint8Array
   readonly offererSession: string
   readonly nonce: string
-  readonly targetPeer: string | null
+  readonly targetPeer: PrincipalId | null
   readonly issuedAtMs: number
   readonly expiresAtMs: number
   readonly sdp: string
@@ -184,7 +184,7 @@ function parseOfferToken(token: string, expectedLogId: string): OfferTokenBody &
     !(raw.offererKey instanceof Uint8Array) ||
     typeof raw.offererSession !== 'string' || !SESSION_RE.test(raw.offererSession) ||
     typeof raw.nonce !== 'string' || !NONCE_RE.test(raw.nonce) ||
-    (raw.targetPeer !== null && typeof raw.targetPeer !== 'string') ||
+    (raw.targetPeer !== null && !isPrincipalId(raw.targetPeer)) ||
     typeof raw.issuedAtMs !== 'number' || !Number.isFinite(raw.issuedAtMs) ||
     typeof raw.expiresAtMs !== 'number' || !Number.isFinite(raw.expiresAtMs) ||
     typeof raw.sdp !== 'string' || !raw.sdp ||
@@ -353,7 +353,7 @@ function openManualRtcConnection(
 function sealManualConnection(
   connection: RawWebRtcConnection,
   keys: LinkKeys,
-  peer: string,
+  peer: PrincipalId,
   peerSession: string,
   isOfferer: boolean,
   isWorker: boolean,
@@ -396,9 +396,10 @@ export async function createManualPeerOffer(
   options: ManualPeerOfferOptions = {},
 ): Promise<PendingManualPeerOffer<LogPeerConnection | WorkerLogPeerConnection>> {
   assertKnownOptions(options, MANUAL_OFFER_OPTIONS, 'createManualPeerOffer')
-  if (options.peer !== undefined) {
-    if (options.peer === app.publicKeyHex) throw new LinkError('LOG_RTC_SELF')
-    if (!app.canPeerLink(options.peer)) throw new LinkError('LOG_RTC_NOT_A_MEMBER')
+  const target = options.peer === undefined ? null : principalOf(options.peer)
+  if (target !== null) {
+    if (target === app.id) throw new LinkError('LOG_RTC_SELF')
+    if (!app.canPeerLink(target)) throw new LinkError('LOG_RTC_NOT_A_MEMBER')
   }
   const { ttlMs, gatheringTimeoutMs } = clampManualTimings(options)
   const stop = new AbortController()
@@ -433,7 +434,7 @@ export async function createManualPeerOffer(
     offererKey: app.identity.publicKey,
     offererSession,
     nonce,
-    targetPeer: options.peer ?? null,
+    targetPeer: target,
     issuedAtMs,
     expiresAtMs,
     sdp: offerSdp,
@@ -445,7 +446,7 @@ export async function createManualPeerOffer(
 
   return {
     token,
-    peer: options.peer ?? null,
+    peer: target,
     expiresAtMs,
     async complete(answerToken: string) {
       if (consumed) throw new LinkError('LOG_RTC_MANUAL_ALREADY_CONSUMED')
@@ -460,25 +461,25 @@ export async function createManualPeerOffer(
       ) {
         throw new LinkError('LOG_RTC_MANUAL_MISMATCH')
       }
-      const answererKeyHex = bytesToHex(answer.answererKey)
-      if (answererKeyHex === app.publicKeyHex) throw new LinkError('LOG_RTC_SELF')
-      if (options.peer !== undefined && answererKeyHex !== options.peer) throw new LinkError('LOG_RTC_MANUAL_WRONG_PEER')
-      if (!app.canPeerLink(answererKeyHex)) throw new LinkError('LOG_RTC_NOT_A_MEMBER')
+      const answererId = principalIdHexSync(answer.answererKey)
+      if (answererId === app.id) throw new LinkError('LOG_RTC_SELF')
+      if (target !== null && answererId !== target) throw new LinkError('LOG_RTC_MANUAL_WRONG_PEER')
+      if (!app.canPeerLink(answererId)) throw new LinkError('LOG_RTC_NOT_A_MEMBER')
       if (!verifyMLDSA65Sync(answer.answererKey, manualAnswerSignBytes(answer), answer.signature)) {
         throw new LinkError('LOG_RTC_MANUAL_BAD_SIGNATURE')
       }
       consumed = true
       const keys = kemOffer.finish({
         logId: app.logId,
-        offerer: { key: app.publicKeyHex, session: offererSession, nonce },
-        answerer: { key: answererKeyHex, session: answer.answererSession, nonce: answer.answererNonce },
+        offerer: { key: app.id, session: offererSession, nonce },
+        answerer: { key: answererId, session: answer.answererSession, nonce: answer.answererNonce },
         offerSdp,
         answerSdp: answer.sdp,
         ciphertext: answer.kem,
       })
       channel.deliver({ type: 'answer', sdp: answer.sdp })
       const connection = await connPromise
-      return sealManualConnection(connection, keys, answererKeyHex, answer.answererSession, true, options.endpoint !== undefined)
+      return sealManualConnection(connection, keys, answererId, answer.answererSession, true, options.endpoint !== undefined)
     },
     async cancel() {
       consumed = true
@@ -515,10 +516,10 @@ export async function acceptManualPeerOffer(
   assertKnownOptions(options, MANUAL_ANSWER_OPTIONS, 'acceptManualPeerOffer')
   const offer = parseOfferToken(offerToken, app.logId)
   if (offer.expiresAtMs <= Date.now()) throw new LinkError('LOG_RTC_MANUAL_EXPIRED')
-  const offererKeyHex = bytesToHex(offer.offererKey)
-  if (offererKeyHex === app.publicKeyHex) throw new LinkError('LOG_RTC_SELF')
-  if (offer.targetPeer !== null && offer.targetPeer !== app.publicKeyHex) throw new LinkError('LOG_RTC_MANUAL_WRONG_PEER')
-  if (!app.canPeerLink(offererKeyHex)) throw new LinkError('LOG_RTC_NOT_A_MEMBER')
+  const offererId = principalIdHexSync(offer.offererKey)
+  if (offererId === app.id) throw new LinkError('LOG_RTC_SELF')
+  if (offer.targetPeer !== null && offer.targetPeer !== app.id) throw new LinkError('LOG_RTC_MANUAL_WRONG_PEER')
+  if (!app.canPeerLink(offererId)) throw new LinkError('LOG_RTC_NOT_A_MEMBER')
   if (!verifyMLDSA65Sync(offer.offererKey, manualOfferSignBytes(offer), offer.signature)) {
     throw new LinkError('LOG_RTC_MANUAL_BAD_SIGNATURE')
   }
@@ -548,8 +549,8 @@ export async function acceptManualPeerOffer(
   const answererNonce = randomNonce()
   const { ciphertext, keys } = answerLinkKem({
     logId: app.logId,
-    offerer: { key: offererKeyHex, session: offer.offererSession, nonce: offer.nonce },
-    answerer: { key: app.publicKeyHex, session: answererSession, nonce: answererNonce },
+    offerer: { key: offererId, session: offer.offererSession, nonce: offer.nonce },
+    answerer: { key: app.id, session: answererSession, nonce: answererNonce },
     offerSdp: offer.sdp,
     answerSdp,
     encapsulationKey: offer.kem,
@@ -573,13 +574,13 @@ export async function acceptManualPeerOffer(
   const signature = signMLDSA65Sync(app.identity.signingSeed, manualAnswerSignBytes(answerBody))
   const token = encodeManualToken({ protocol: CHRONOLOG_PROTOCOL, kind: 'answer', ...answerBody, signature })
   const connected = connPromise.then(connection =>
-    sealManualConnection(connection, keys, offererKeyHex, offer.offererSession, false, options.endpoint !== undefined),
+    sealManualConnection(connection, keys, offererId, offer.offererSession, false, options.endpoint !== undefined),
   )
   void connected.catch(() => undefined)
 
   return {
     token,
-    peer: offererKeyHex,
+    peer: offererId,
     peerSession: offer.offererSession,
     expiresAtMs,
     connected,

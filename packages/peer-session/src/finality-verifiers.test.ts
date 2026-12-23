@@ -1,6 +1,6 @@
 import { readFileSync } from 'node:fs'
 import { resolve } from 'node:path'
-import { bytesToHex, sha256Sync } from '@chronolog/canonical'
+import { bytesToHex, sha256Sync, type PrincipalId } from '@chronolog/canonical'
 import { callPinnedWasm, compilePinnedWasm } from '@chronolog/materializer/pinned-wasm'
 import { describe, expect, it } from 'vitest'
 import { decodeVerifierOutput, encodeVerifierCall } from './finality-call.js'
@@ -19,7 +19,7 @@ const manifest = JSON.parse(readFileSync(resolve(wasmDir, 'finality-verifiers.ma
 }
 const anchorQuorum = readFileSync(resolve(wasmDir, 'finality-anchor-quorum.wasm'))
 const id = (n: number) => n.toString(16).padStart(64, '0')
-const signer = (n: number) => bytesToHex(sha256Sync(new Uint8Array([n])))
+const signer = (n: number) => bytesToHex(sha256Sync(new Uint8Array([n]))) as PrincipalId
 
 describe('standard finality verifier programs', () => {
   it('are pinned by the manifest, the generated ref and the embedded copy', async () => {

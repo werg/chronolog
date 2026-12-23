@@ -60,7 +60,7 @@ describe('a key that orders a domain', () => {
     const fact = authority(logOf(orders.publicKeyHex).genesis), next = createLogIdentity()
     const uses: readonly (readonly AuthorityAssertion[])[] = [
       admitAs(orders.publicKeyHex, 'reader'),
-      [{ relation: 'admit', principalHex: orders.publicKeyHex }],
+      [{ relation: 'admit', principalHex: orders.id }],
       [{ relation: 'grant', subject: pid(orders), role: 'reader', target: PAGE }],
       [{ relation: 'group_member', group: 'grp:team', member: pid(orders) }],
       [{ relation: 'domain_finality', domain: AUTHORITY_DOMAIN, verifier: anchorBinding(notaryPolicy(orders.publicKeyHex, TIMES)) }],
@@ -69,14 +69,14 @@ describe('a key that orders a domain', () => {
     expect(fact([names(next.publicKeyHex)])).toBeNull()
     for (const use of uses) expect(fact(use)).toBe('ORDERING_KEY_IN_USE')
     // Everybody else gets in as before
-    expect(fact(admitAs(member.publicKeyHex, 'writer'))).toBeNull()
+    expect(fact(admitAs(member.id, 'writer'))).toBeNull()
   })
 
   it('is removed by no fact that removes a device, so that it can still be replaced', () => {
     const fact = authority(logOf(orders.publicKeyHex).genesis), next = createLogIdentity()
-    expect(fact([{ relation: 'revoke_device', principalHex: orders.publicKeyHex }])).toBe('ORDERING_KEY_IN_USE')
+    expect(fact([{ relation: 'revoke_device', principalHex: orders.id }])).toBe('ORDERING_KEY_IN_USE')
     expect(fact([names(next.publicKeyHex)])).toBeNull()
-    expect(fact([{ relation: 'revoke_device', principalHex: orders.publicKeyHex }])).toBe('ORDERING_KEY_IN_USE')
+    expect(fact([{ relation: 'revoke_device', principalHex: orders.id }])).toBe('ORDERING_KEY_IN_USE')
   })
 
   it('does not let itself in, on a page open to anyone', () => {
@@ -87,33 +87,33 @@ describe('a key that orders a domain', () => {
 
   it('is refused by a rule that names a device, one that was removed, a signer of closings or one who signs guests in', () => {
     const closer = createLogIdentity(), fact = authority(logOf(orders.publicKeyHex, { finality: committeePolicy([closer.publicKeyHex], 1, TIMES) }).genesis)
-    expect(fact(admitAs(member.publicKeyHex, 'reader'))).toBeNull()
+    expect(fact(admitAs(member.id, 'reader'))).toBeNull()
     expect(fact([names(member.publicKeyHex)])).toBe('ORDERING_KEY_IN_USE')
-    expect(fact([{ relation: 'revoke_device', principalHex: member.publicKeyHex }])).toBeNull()
+    expect(fact([{ relation: 'revoke_device', principalHex: member.id }])).toBeNull()
     for (const key of [member, owner, closer, service]) expect(fact([names(key.publicKeyHex)])).toBe('ORDERING_KEY_IN_USE')
     // In one fact too, in either order
     const both = createLogIdentity()
-    expect(fact([...admitAs(both.publicKeyHex, 'reader'), names(both.publicKeyHex)])).toBe('ORDERING_KEY_IN_USE')
-    expect(fact([names(both.publicKeyHex), ...admitAs(both.publicKeyHex, 'reader')])).toBe('ORDERING_KEY_IN_USE')
+    expect(fact([...admitAs(both.id, 'reader'), names(both.publicKeyHex)])).toBe('ORDERING_KEY_IN_USE')
+    expect(fact([names(both.publicKeyHex), ...admitAs(both.id, 'reader')])).toBe('ORDERING_KEY_IN_USE')
     expect(fact([names(both.publicKeyHex)])).toBeNull()
   })
 
   it('gets nothing from another log that lists it: a delegation passes over it, and a rule that names a listed device is refused', () => {
     const { genesis } = logOf(orders.publicKeyHex), g = authorityGenesisOf(genesis), made = AuthorityRegisters.initial(g)
-    const listed = new Map([orders, member].map(k => [k.publicKeyHex, { deviceHex: k.publicKeyHex, role: 'writer' }]))
+    const listed = new Map([orders, member].map(k => [k.id, { deviceHex: k.id, role: 'writer' }]))
     made.delegations.set('org', { importAlias: 'org', viewName: 'members', map: { writer: 'writer' }, max: 'writer' } as never)
     made.imports.set('org', { cutTimeMs: T0, grants: listed } as never)
     const regs = made.clone()
-    expect([isJoined(regs, member.publicKeyHex), isJoined(regs, orders.publicKeyHex), authorityPrincipals(regs).has(orders.publicKeyHex)]).toEqual([true, false, false])
+    expect([isJoined(regs, member.id), isJoined(regs, orders.id), authorityPrincipals(regs).has(orders.id)]).toEqual([true, false, false])
     expect(delegatedGrants(regs).map(([subject]) => subject)).toEqual([pid(member)])
     // Also where the list came before the rule, and gave the key nothing yet
     const later = made.clone(), rule = later.delegations.get('org')!
     later.domainFinality.delete('notes')
     later.delegations.delete('org')
-    expect(isJoined(later, orders.publicKeyHex)).toBe(false)
+    expect(isJoined(later, orders.id)).toBe(false)
     const ordered = later.clone()
     ordered.domainFinality.set('notes', made.domainFinality.get('notes')!)
-    expect(isJoined(ordered, orders.publicKeyHex)).toBe(false)
+    expect(isJoined(ordered, orders.id)).toBe(false)
     const taken = ordered.clone()
     taken.delegations.set('org', rule)
     expect(delegatedGrants(taken).map(([subject]) => subject)).toEqual([pid(member)])
@@ -166,7 +166,7 @@ describe('a session that orders', () => {
     expect([factId, own.factId].map(id => a.factStatus('notes', id))).toEqual(['final', 'final'])
     expect(a.finality('notes').policy).toBeNull()
     expect(a.finality('notes').sequence!.policy!.members).toEqual([orderingKeyOf(member).publicKeyHex])
-    expect(a.finalCommand('notes', own.factId)).toMatchObject({ authorHex: member.publicKeyHex })
+    expect(a.finalCommand('notes', own.factId)).toMatchObject({ authorHex: member.id })
   })
 
   it('a stolen ordering key writes nothing and changes nothing in the authority', async () => {
@@ -175,7 +175,7 @@ describe('a session that orders', () => {
     await a.ingestPeerFacts(AUTHORITY_DOMAIN, facts)
     await reconcilePeerSessions(a, q)
     await reconcilePeerSessions(a, thief)
-    expect(await thief.submitAuthority(admitAs(createLogIdentity().publicKeyHex, 'owner'))).toMatchObject({ ok: false })
+    expect(await thief.submitAuthority(admitAs(createLogIdentity().id, 'owner'))).toMatchObject({ ok: false })
     // It settles like any stranger's write, and is refused
     const { factId } = await thief.authorCommand({ domain: 'notes', topic: 'list', command: 'add', input: 'forged' })
     await reconcilePeerSessions(a, thief)
@@ -196,8 +196,8 @@ describe('a session that orders', () => {
     for (const s of [a, b]) await s.ingestPeerFacts(AUTHORITY_DOMAIN, facts)
     const [left, right] = memoryFrameLanePair(), all = () => true
     const links = [
-      new PeerFactLink({ session: a, lane: left, peerMayRead: all, selfReads: all, initiator: true, signal: stop.signal, peerKey: member.publicKeyHex }),
-      new PeerFactLink({ session: b, lane: right, peerMayRead: all, selfReads: all, initiator: false, signal: stop.signal, peerKey: owner.publicKeyHex }),
+      new PeerFactLink({ session: a, lane: left, peerMayRead: all, selfReads: all, initiator: true, signal: stop.signal, peer: member.id }),
+      new PeerFactLink({ session: b, lane: right, peerMayRead: all, selfReads: all, initiator: false, signal: stop.signal, peer: owner.id }),
     ]
     const quiet = async () => { for (let i = 0; i < 20; i++) { await Promise.all(links.map(l => l.settled())); await new Promise(done => setTimeout(done, 0)) } }
     for (const l of links) l.start()

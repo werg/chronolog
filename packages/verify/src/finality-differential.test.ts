@@ -1,6 +1,6 @@
 import { readFileSync } from 'node:fs'
 import { resolve } from 'node:path'
-import { bytesToHex, sha256Sync } from '@chronolog/canonical'
+import { bytesToHex, sha256Sync, type PrincipalId } from '@chronolog/canonical'
 import { JetRegistry } from '@chronolog/kernel'
 import { callPinnedWasm, compilePinnedWasm } from '@chronolog/materializer/pinned-wasm'
 import fc from 'fast-check'
@@ -26,7 +26,7 @@ const program = compilePinnedWasm(ANCHOR_QUORUM_PROGRAM.ref, wasm, { memoryMaxBy
 const hex = (tag: string, n: number) => bytesToHex(sha256Sync(new TextEncoder().encode(`${tag}:${n}`)))
 const factId = (n: number) => hex('fact', n)
 const envelopeId = (n: number) => hex('envelope', n)
-const signerId = (n: number) => hex('signer', n)
+const signerId = (n: number) => hex('signer', n) as PrincipalId
 
 type Step =
   | { readonly kind: 'statement'; readonly signer: number; readonly gap: number; readonly honest: boolean; readonly covers: readonly (readonly [fact: number, time: 'own' | 'null' | 'other', envelope: boolean])[] }
@@ -88,7 +88,7 @@ const seen = { accepted: 0, refused: 0, cuts: 0 }
 function differential(s: Scenario, jetCall = anchorQuorumJetCall): number {
   const signers = Array.from({ length: s.signers }, (_, i) => signerId(i)).sort()
   const weightOf = new Map(Array.from({ length: s.signers }, (_, i) => [signerId(i), s.weights?.[i] ?? 1]))
-  const segment = (from: number, list: readonly string[]): SignerSegment => (s.weights === null ? { from, signers: list } : { from, signers: list, weights: list.map(x => weightOf.get(x)!) })
+  const segment = (from: number, list: readonly PrincipalId[]): SignerSegment => (s.weights === null ? { from, signers: list } : { from, signers: list, weights: list.map(x => weightOf.get(x)!) })
   const segments = [segment(Number.NEGATIVE_INFINITY, signers)]
   if (s.rotation !== null) segments.push(segment(s.rotation.at, signers.filter((_, i) => (s.rotation!.mask >> i) & 1)))
   const context: AnchorQuorumCallContext = {

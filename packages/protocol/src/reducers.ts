@@ -56,7 +56,7 @@ export const DEFAULT_RUNTIME_MANIFEST: RuntimeManifest = Object.freeze({
     'chronolog:cas': 'cas@1',
     // `size` and `read`; the sandbox still serves `blob-stat@1` (`size` only) to bindings that pin it.
     'chronolog:blob': 'blob@2',
-    'chronolog:sqlite': 'sqlite-cas@1#sha256-972cd7a37ab329d2fcfd6abfa0db71407b70324b4c79730f69949669420f4e63',
+    'chronolog:sqlite': 'sqlite-cas@1#sha256-7ff49700d37c1eae4adbb14ed1397f9ae862fb31bef9f236e510dfd13ce23c3b',
     'chronolog:wasm': 'wasm@1',
     // Pinned like sqlite: the hash of the builtin's normative descriptor (shim, formats, transport,
     // fuel), `PAGES_BUILTIN_ID` / `PROLLY_BUILTIN_ID` in `@chronolog/materializer`'s `pages-bridge.ts`.

@@ -58,7 +58,7 @@ describe('reading the machine at a past moment', () => {
     const alice = createLogIdentity()
     const bob = createLogIdentity()
     const genesis = await createLog(host, { creator: alice, creatorAccountId: 'alice', domains: [{ domain: 'os', isDefaultDomain: true, topics: ['vfs', 'process'] }] })
-    await admitPrincipal(host, genesis.logId, { admitter: alice, principalHex: bob.publicKeyHex, role: 'reader', accountId: 'bob' })
+    await admitPrincipal(host, genesis.logId, { admitter: alice, principalHex: bob.id, role: 'reader', accountId: 'bob' })
     type Policy = { readonly mode: 'execute' } | { readonly mode: 'claims-only'; readonly trustedSigners: ReadonlySet<string>; readonly threshold: number }
     const open = async (identity: typeof alice, policy: Policy, store = new MemoryBytesStore()) => {
       const app = await LogApplicationSession.open({ genesis, identity, host, store, syncIntervalMs: 0, derive: { policy, attest: true } })
@@ -199,7 +199,7 @@ describe('reading the machine at a past moment', () => {
     const publicBefore = await write('open')
     // Bob reads the log only from here on
     await new Promise(resolve => setTimeout(resolve, 5))
-    await admitPrincipal(host, genesis.logId, { admitter: owner, principalHex: bob.publicKeyHex, role: 'reader', accountId: 'bob' })
+    await admitPrincipal(host, genesis.logId, { admitter: owner, principalHex: bob.id, role: 'reader', accountId: 'bob' })
     await new Promise(resolve => setTimeout(resolve, 5))
     const after = await write('notes')
     const reader = await open(bob)

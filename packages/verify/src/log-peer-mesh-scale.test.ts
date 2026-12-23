@@ -37,7 +37,7 @@ it('bounds unanswered node requests across cancellations and restores capacity o
   const stop = new AbortController()
   const link = new PeerFactLink({
     session: page.apps[0]!.session, lane, peerMayRead: () => true, selfReads: () => true,
-    initiator: false, signal: stop.signal, peerKey: page.apps[1]!.identity.publicKeyHex,
+    initiator: false, signal: stop.signal, peer: page.apps[1]!.identity.id,
   })
   const batch = (n: number) => Array.from({ length: PEER_NODE_WANT_HASHES }, (_, i) =>
     (n * PEER_NODE_WANT_HASHES + i).toString(16).padStart(64, '0'))

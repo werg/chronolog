@@ -12,7 +12,7 @@
  * weight `e` show them different chains, and every replica holding the same statements decides the
  * same. Nothing here reads a clock.
  */
-import { assertKnownOptions, bytesToHex, concatBytes, equalBytes, hexToBytes, optionKeys, perfCount, sha256Sync, utf8 } from '@chronolog/canonical'
+import { assertKnownOptions, bytesToHex, concatBytes, equalBytes, hexToBytes, optionKeys, perfCount, sha256Sync, utf8, isPrincipalId, principalOf, type PrincipalId } from '@chronolog/canonical'
 import { signMLDSA65Sync, verifyMLDSA65Sync } from '@chronolog/crypto'
 import { encodeKernelCbor } from '@chronolog/kernel'
 import { check as checkTree, Tree, TreeDeviceError, WitnessError } from '@chronolog/state-tree'
@@ -82,9 +82,9 @@ export function assertSettlementOptions(policy: SettlementPolicy | undefined, wh
 
 export interface ResolvedSettlement {
   readonly roles: readonly SettlementSignerRole[]
-  /** The keys the policy names (public keys, hex). */
-  readonly keys: readonly string[]
-  /** Each named key's weight. */
+  /** The ids of the keys the policy names. */
+  readonly keys: readonly PrincipalId[]
+  /** Each named key's weight, by its id. */
   readonly weights: ReadonlyMap<string, number>
   /** The weight of a role holder no key names. */
   readonly roleWeight: number
@@ -188,8 +188,8 @@ export function resolveSettlement(policy: SettlementPolicy | { readonly kind: st
   const named = (p.signers.keys ?? []).map(k => settlementKeyOf(k)!)
   return {
     roles: [...(p.signers.roles ?? [])],
-    keys: named.map(k => k.key),
-    weights: new Map(named.map(k => [k.key, k.weight])),
+    keys: named.map(k => principalOf(k.key)),
+    weights: new Map(named.map(k => [principalOf(k.key), k.weight])),
     roleWeight: p.signers.roleWeight ?? 1,
     quorum: p.quorum ?? 'majority',
     slackMs: p.slackMs ?? DEFAULT_SETTLEMENT.slackMs,
@@ -390,7 +390,7 @@ export function anchorCoverAt(header: AnchorHeader, index: number, proof: Uint8A
 /** Two statements of one signer at one position: the proof that it equivocated. */
 export interface AnchorEquivocation {
   readonly domain: string
-  readonly signer: string
+  readonly signer: PrincipalId
   readonly seq: number
   readonly a: AnchorStatement
   readonly b: AnchorStatement
@@ -405,7 +405,7 @@ export interface AnchorEquivocation {
  * as the whole chain does (`anchorHeadsAt`).
  */
 export interface AnchorChainHead {
-  readonly signer: string
+  readonly signer: PrincipalId
   readonly seq: number
   readonly hash: string
   readonly carried: readonly AnchorCover[]
@@ -438,11 +438,11 @@ function firstCovers(carried: readonly AnchorCover[], covers: readonly AnchorCov
 
 export type AnchorAddResult = 'added' | 'known' | 'waiting' | 'equivocation' | 'invalid'
 
-/** The statements one replica holds for one domain, chained per signer. */
+/** The statements one replica holds for one domain, chained per signer. A statement brings its signer's key; here it goes by the key's id. */
 export class AnchorBook {
   readonly logId: string
   readonly domain: string
-  readonly #chains = new Map<string, Chain>()
+  readonly #chains = new Map<PrincipalId, Chain>()
   readonly #equivocations: AnchorEquivocation[] = []
   /** Every statement held, by its hash. */
   readonly #held = new Map<string, AnchorStatement>()
@@ -463,9 +463,9 @@ export class AnchorBook {
   /** Changes whenever a statement is taken (callers cache decisions on it). */
   get version(): number { return this.#version }
   get equivocations(): readonly AnchorEquivocation[] { return this.#equivocations }
-  signers(): string[] { return [...this.#chains.keys()] }
+  signers(): PrincipalId[] { return [...this.#chains.keys()] }
 
-  #chain(signer: string): Chain {
+  #chain(signer: PrincipalId): Chain {
     let c = this.#chains.get(signer)
     if (c === undefined) this.#chains.set(signer, c = { base: 0, head: null, carried: [], statements: [], hashes: [], listed: new Map(), waiting: new Map(), forkedAt: null })
     return c
@@ -485,12 +485,12 @@ export class AnchorBook {
 
   /** Whether `s` is behind the head its signer's chain started at (nothing here reads it). */
   behind(s: AnchorStatement): boolean {
-    const c = this.#chains.get(s.signer)
+    const c = this.#chains.get(principalOf(s.signer))
     return c !== undefined && s.seq < c.base
   }
 
   /** Where each signer's chain starts (its first statement's seq), the listings carried into it, and its statements. */
-  chainsFrom(): { readonly signer: string; readonly base: number; readonly carried: readonly AnchorCover[]; readonly statements: readonly AnchorStatement[]; readonly hashes: readonly string[]; readonly forked: boolean }[] {
+  chainsFrom(): { readonly signer: PrincipalId; readonly base: number; readonly carried: readonly AnchorCover[]; readonly statements: readonly AnchorStatement[]; readonly hashes: readonly string[]; readonly forked: boolean }[] {
     return [...this.#chains].map(([signer, c]) => ({ signer, base: c.base, carried: c.carried, statements: c.statements, hashes: c.hashes, forked: c.forkedAt !== null }))
   }
 
@@ -502,7 +502,7 @@ export class AnchorBook {
    */
   add(s: AnchorStatement, signatureChecked = false): AnchorAddResult {
     if (s === null || typeof s !== 'object' || s.logId !== this.logId || s.domain !== this.domain || anchorStatementProblem(s) !== null) return 'invalid'
-    const known = this.#chains.get(s.signer)
+    const signer = principalOf(s.signer), known = this.#chains.get(signer)
     // Behind the checkpoint this chain starts from: it decides nothing here
     if (known !== undefined && s.seq < known.base) return 'known'
     const hash = anchorStatementHash(s)
@@ -512,7 +512,7 @@ export class AnchorBook {
     // The head a checkpoint named is that statement alone
     if (known?.head != null && s.seq === known.base && hash !== known.head.hash) return 'invalid'
     if (!signatureChecked && !verifyAnchorStatement(s)) return 'invalid'
-    const c = this.#chain(s.signer)
+    const c = this.#chain(signer)
     const held = c.waiting.get(s.seq)
     if (at < c.statements.length) {
       if (c.hashes[at] === hash) return 'known'
@@ -570,23 +570,23 @@ export class AnchorBook {
     for (const [id, t] of covers) if (!c.listed.has(id)) c.listed.set(id, { seq: at, t })
     this.#version++
     // The verifier counts positions from the chain's start: the same votes as from seq 0 (`anchorHeadsAt`)
-    this.#onEvidence?.({ kind: 'statement', signer: s.signer, seq: at, atMs: s.atMs, covers })
+    this.#onEvidence?.({ kind: 'statement', signer: principalOf(s.signer), seq: at, atMs: s.atMs, covers })
     return 'added'
   }
 
   /** The signer forked at position `at` (seq - base). */
   #fork(c: Chain, at: number, a: AnchorStatement, b: AnchorStatement): void {
-    const before = c.forkedAt
+    const before = c.forkedAt, signer = principalOf(a.signer)
     c.forkedAt = Math.min(at, c.forkedAt ?? at)
-    if (c.forkedAt !== before) this.#onEvidence?.({ kind: 'fork', signer: a.signer, seq: c.forkedAt })
+    if (c.forkedAt !== before) this.#onEvidence?.({ kind: 'fork', signer, seq: c.forkedAt })
     const seq = c.base + at
-    if (this.#equivocations.some(e => e.signer === a.signer && e.seq === seq)) return
-    this.#equivocations.push({ domain: this.domain, signer: a.signer, seq, a, b })
+    if (this.#equivocations.some(e => e.signer === signer && e.seq === seq)) return
+    this.#equivocations.push({ domain: this.domain, signer, seq, a, b })
     this.#version++
   }
 
   /** The usable part of a signer's chain (up to an equivocation). */
-  #usable(signer: string): { readonly c: Chain; readonly length: number } | null {
+  #usable(signer: PrincipalId): { readonly c: Chain; readonly length: number } | null {
     const c = this.#chains.get(signer)
     if (c === undefined) return null
     return { c, length: c.forkedAt === null ? c.statements.length : Math.min(c.forkedAt, c.statements.length) }
@@ -638,7 +638,7 @@ export class AnchorBook {
   }
 
   /** The signer's last usable statement. */
-  tip(signer: string): { readonly seq: number; readonly hash: string; readonly atMs: number } | undefined {
+  tip(signer: PrincipalId): { readonly seq: number; readonly hash: string; readonly atMs: number } | undefined {
     const u = this.#usable(signer)
     if (u === null || u.length === 0) return undefined
     const s = u.c.statements[u.length - 1]!
@@ -646,7 +646,7 @@ export class AnchorBook {
   }
 
   /** The time of the signer's last usable statement, or -Infinity. */
-  latestAtMs(signer: string): number {
+  latestAtMs(signer: PrincipalId): number {
     return this.tip(signer)?.atMs ?? Number.NEGATIVE_INFINITY
   }
 
@@ -658,7 +658,7 @@ export class AnchorBook {
   }
 
   /** Whether `signer` listed any of `aliases` in its usable chain. */
-  listedBy(signer: string, aliases: readonly string[]): boolean {
+  listedBy(signer: PrincipalId, aliases: readonly string[]): boolean {
     const u = this.#usable(signer)
     if (u === null) return false
     return aliases.some(id => { const at = u.c.listed.get(id); return at !== undefined && at.seq < u.length })
@@ -669,7 +669,7 @@ export class AnchorBook {
    * (with a matching time) no later than its first statement dated `t + slackMs`, `veto` when that
    * statement exists and it had not, else null.
    */
-  vote(signer: string, aliases: readonly string[], t: number, slackMs: number): 'accept' | 'veto' | null {
+  vote(signer: PrincipalId, aliases: readonly string[], t: number, slackMs: number): 'accept' | 'veto' | null {
     const u = this.#usable(signer)
     if (u === null || u.length === 0) return null
     let cover = Number.POSITIVE_INFINITY
@@ -687,7 +687,7 @@ export class AnchorBook {
    * if it never listed `id` (-Infinity with no statement), else up to the window its statement
    * before the listing closed (a listing counts only from the first statement past a window).
    */
-  vetoesThrough(signer: string, id: string, slackMs: number): number {
+  vetoesThrough(signer: PrincipalId, id: string, slackMs: number): number {
     const u = this.#usable(signer)
     if (u === null || u.length === 0) return Number.NEGATIVE_INFINITY
     const at = u.c.listed.get(id)
@@ -707,8 +707,8 @@ export class AnchorBook {
   }
 
   /** The times usable chains list `id` at, each with the signers that name it (a hidden time names none). */
-  listedAt(id: string): ReadonlyMap<number, readonly string[]> {
-    const out = new Map<number, string[]>()
+  listedAt(id: string): ReadonlyMap<number, readonly PrincipalId[]> {
+    const out = new Map<number, PrincipalId[]>()
     for (const signer of this.#chains.keys()) {
       const u = this.#usable(signer)!, at = u.c.listed.get(id)
       if (at !== undefined && at.seq < u.length && at.t !== null) out.set(at.t, [...out.get(at.t) ?? [], signer])
@@ -842,7 +842,7 @@ export function validAnchorHeads(heads: unknown): heads is readonly AnchorChainH
   for (const h of heads as unknown[]) {
     if (h === null || typeof h !== 'object') return false
     const { signer, seq, hash, carried } = h as Partial<AnchorChainHead>
-    if (typeof signer !== 'string' || !HEX_KEY.test(signer) || signers.has(signer) || !Number.isSafeInteger(seq) || seq! < 0 || typeof hash !== 'string' || !HASH.test(hash)) return false
+    if (!isPrincipalId(signer) || signers.has(signer) || !Number.isSafeInteger(seq) || seq! < 0 || typeof hash !== 'string' || !HASH.test(hash)) return false
     if (!Array.isArray(carried) || carried.length > MAX_CARRIED_LISTINGS) return false
     let last = ''
     for (const c of carried as unknown[]) {
@@ -863,8 +863,8 @@ export function validAnchorHeads(heads: unknown): heads is readonly AnchorChainH
  * from which a signer's chain is forked (its two statements there prove it equivocated).
  */
 export type AnchorEvidence =
-  | { readonly kind: 'statement'; readonly signer: string; readonly seq: number; readonly atMs: number; readonly covers: readonly AnchorCover[] }
-  | { readonly kind: 'fork'; readonly signer: string; readonly seq: number }
+  | { readonly kind: 'statement'; readonly signer: PrincipalId; readonly seq: number; readonly atMs: number; readonly covers: readonly AnchorCover[] }
+  | { readonly kind: 'fork'; readonly signer: PrincipalId; readonly seq: number }
 
 interface VoteChain {
   readonly atMs: number[]
@@ -881,7 +881,7 @@ interface VoteChain {
  * (`rust/finality-verifiers`) keeps the same state in bytes; `encodeAnchorQuorumState` writes both.
  */
 export class AnchorChains {
-  readonly #chains = new Map<string, VoteChain>()
+  readonly #chains = new Map<PrincipalId, VoteChain>()
   /** The last final cut decided (null: none yet). A cut never moves back. */
   cut: number | null = null
 
@@ -923,21 +923,21 @@ export class AnchorChains {
   }
 
   /** Every signer fed, ascending. */
-  signers(): string[] { return [...this.#chains.keys()].sort() }
+  signers(): PrincipalId[] { return [...this.#chains.keys()].sort() }
 
   /** A signer's chain as fed: statement times and listings in seq order, and its fork position. */
-  chain(signer: string): { readonly atMs: readonly number[]; readonly covers: readonly (readonly AnchorCover[])[]; readonly forkedAt: number | null } | undefined {
+  chain(signer: PrincipalId): { readonly atMs: readonly number[]; readonly covers: readonly (readonly AnchorCover[])[]; readonly forkedAt: number | null } | undefined {
     return this.#chains.get(signer)
   }
 
-  #usable(signer: string): number {
+  #usable(signer: PrincipalId): number {
     const c = this.#chains.get(signer)
     if (c === undefined) return 0
     return c.forkedAt === null ? c.atMs.length : Math.min(c.forkedAt, c.atMs.length)
   }
 
   /** The time of the signer's last usable statement, or -Infinity. */
-  latestAtMs(signer: string): number {
+  latestAtMs(signer: PrincipalId): number {
     const length = this.#usable(signer)
     return length === 0 ? Number.NEGATIVE_INFINITY : this.#chains.get(signer)!.atMs[length - 1]!
   }
@@ -947,7 +947,7 @@ export class AnchorChains {
    * (with a matching time) no later than its first statement dated `t + slackMs`, `veto` when that
    * statement exists and it had not, else null.
    */
-  vote(signer: string, aliases: readonly string[], t: number, slackMs: number): 'accept' | 'veto' | null {
+  vote(signer: PrincipalId, aliases: readonly string[], t: number, slackMs: number): 'accept' | 'veto' | null {
     const length = this.#usable(signer)
     if (length === 0) return null
     const c = this.#chains.get(signer)!
@@ -962,7 +962,7 @@ export class AnchorChains {
   }
 
   /** As `AnchorBook.vetoesThrough`, over the chain as fed. */
-  vetoesThrough(signer: string, id: string, slackMs: number): number {
+  vetoesThrough(signer: PrincipalId, id: string, slackMs: number): number {
     const length = this.#usable(signer)
     if (length === 0) return Number.NEGATIVE_INFINITY
     const c = this.#chains.get(signer)!
@@ -1036,13 +1036,13 @@ export interface HeldFact {
 /** The signers for author times from `from` (inclusive) until the next segment. */
 export interface SignerSegment {
   readonly from: number
-  readonly signers: readonly string[]
+  readonly signers: readonly PrincipalId[]
   /** Each signer's weight, in `signers` order (positive integers); absent, each weighs 1. */
   readonly weights?: readonly number[]
 }
 
 /** A segment of `signers` (sorted), weighed as `policy` says. */
-export function withWeights(from: number, signers: readonly string[], policy: Pick<ResolvedSettlement, 'weights' | 'roleWeight'>): SignerSegment {
+export function withWeights(from: number, signers: readonly PrincipalId[], policy: Pick<ResolvedSettlement, 'weights' | 'roleWeight'>): SignerSegment {
   const w = signers.map(s => policy.weights.get(s) ?? policy.roleWeight)
   return w.every(x => x === 1) ? { from, signers } : { from, signers, weights: w }
 }
@@ -1069,7 +1069,7 @@ export function segmentWeight(seg: SignerSegment): number {
  * The greatest value `v` such that the signers of `seg` with `valueOf(signer) >= v` weigh at least
  * `need` (the `need`-th largest value, counted by weight); -Infinity when they never do.
  */
-function weightedAt(seg: SignerSegment, valueOf: (signer: string) => number, need: number): number {
+function weightedAt(seg: SignerSegment, valueOf: (signer: PrincipalId) => number, need: number): number {
   const ranked = seg.signers.map((s, i) => [valueOf(s), signerWeight(seg, i)] as const).sort((a, b) => b[0] - a[0])
   let w = 0
   for (const [value, weight] of ranked) {
@@ -1086,7 +1086,7 @@ export interface DomainDecisions {
   /** The domain is final through this author time; null while nothing is. */
   readonly finalThroughMs: number | null
   /** Signers whose statements would move the cut now. */
-  readonly waitingOn: readonly string[]
+  readonly waitingOn: readonly PrincipalId[]
 }
 
 /**
@@ -1199,7 +1199,7 @@ export function decideDomain(input: {
   }
   const finalThroughMs = Number.isFinite(cut) ? cut : null
   // Who would move the cut: signers of the segment at the cut whose windows lag
-  const waitingOn: string[] = []
+  const waitingOn: PrincipalId[] = []
   const next = segmentAt(finalThroughMs === null ? Number.NEGATIVE_INFINITY : finalThroughMs + 1) ?? segments.at(-1)
   if (next !== undefined) {
     const target = (finalThroughMs ?? (facts[0]?.t ?? 0) - 1) + 1 + slack

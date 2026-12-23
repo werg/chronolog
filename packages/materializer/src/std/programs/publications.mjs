@@ -1,4 +1,5 @@
-import { SIGNING_PUBLIC_KEY_HEX as SIGNER_KEY, SIGNATURE_HEX as SIGNATURE } from '../../../../protocol/src/standard-constants.ts';
+import { SIGNATURE_HEX as SIGNATURE } from '../../../../protocol/src/standard-constants.ts';
+import { KEY_ID, WHOLE_KEY, idOf } from './shared/key-id.mjs';
 import { derivationVerifiable } from './shared/drv-node.mjs';
 import { branchAdmissionOf, branchWriteAllowed, evaluateBranchRead, resolveBranchForPrincipal } from '../../../../protocol/src/branch-policy.ts';
 
@@ -7,7 +8,7 @@ import { verifyMLDSA65, canonicalJson } from 'chronolog:crypto';
 const HEX32 = /^[0-9a-f]{64}$/;
 const CAS_REF = /^cas:sha256-[0-9a-f]{64}$/;
 const BRANCH_NAME = /^[a-z0-9][a-z0-9_-]{0,47}$/;
-const ROUTE_TARGET = /^(?:account:[A-Za-z0-9_.:-]{1,128}|pk:[0-9a-f]{3904}|invite:[0-9a-f]{32}|link:[A-Za-z0-9_.:-]{1,128})$/;
+const ROUTE_TARGET = /^(?:acct:[A-Za-z0-9_.:-]{1,128}|pid:[0-9a-f]{64}|invite:[0-9a-f]{32}|link:[A-Za-z0-9_.:-]{1,128})$/;
 const SCOPE_NAME = /^[a-zA-Z0-9_.:-]{1,128}$/;
 const OPAQUE_ID = /^[A-Za-z0-9_.:-]{1,128}$/;
 // An org group a host attests (e.g. `github-team:acme/infra`, `google-domain:acme.com`); lowercase.
@@ -44,13 +45,14 @@ function checkProvenance(input, tx, builders) {
       typeof p.runtime !== 'string' || Object.keys(p).some(k => !['format', 'kind', 'drvRef', 'outputRef', 'runtime', 'context'].includes(k))) {
     return { ok: false, code: 'publication_claim_mismatch' };
   }
-  if (typeof c.signer !== 'string' || !SIGNER_KEY.test(c.signer) || typeof c.signature !== 'string' || !SIGNATURE.test(c.signature) ||
+  if (typeof c.signer !== 'string' || !WHOLE_KEY.test(c.signer) || typeof c.signature !== 'string' || !SIGNATURE.test(c.signature) ||
       !verifyMLDSA65(c.signer, 'chronolog/attestation/v1:' + canonicalJson(p), c.signature)) {
     return { ok: false, code: 'publication_claim_signature' };
   }
   const listed = Array.isArray(builders.builders) ? builders.builders : [];
-  if (c.signer !== tx.author && !listed.includes(c.signer)) return { ok: false, code: 'publication_claim_signer' };
-  if (builders.distrusted && typeof builders.distrusted === 'object' && Object.prototype.hasOwnProperty.call(builders.distrusted, c.signer)) {
+  const signer = idOf(c.signer);
+  if (signer !== tx.author && !listed.includes(signer)) return { ok: false, code: 'publication_claim_signer' };
+  if (builders.distrusted && typeof builders.distrusted === 'object' && Object.prototype.hasOwnProperty.call(builders.distrusted, signer)) {
     return { ok: false, code: 'publication_claim_signer_distrusted' };
   }
   return null;
@@ -86,9 +88,9 @@ function cleanBranchPolicy(raw) {
       if (typeof raw.owner.accountId !== 'string' || !OPAQUE_ID.test(raw.owner.accountId)) return null;
       owner.accountId = raw.owner.accountId;
     }
-    if (raw.owner.publicKey !== undefined) {
-      if (typeof raw.owner.publicKey !== 'string' || !SIGNER_KEY.test(raw.owner.publicKey)) return null;
-      owner.publicKey = raw.owner.publicKey;
+    if (raw.owner.key !== undefined) {
+      if (typeof raw.owner.key !== 'string' || !KEY_ID.test(raw.owner.key)) return null;
+      owner.key = raw.owner.key;
     }
     if (Object.keys(owner).length > 0) out.owner = owner;
   }
@@ -103,7 +105,7 @@ function cleanBranchPolicy(raw) {
   const wIn = raw.write && typeof raw.write === 'object' && !Array.isArray(raw.write) ? raw.write : defaultBranchPolicy(kind).write;
   if (!['admins', 'publishers', 'restricted'].includes(wIn.mode)) return null;
   const write = { mode: wIn.mode };
-  const wKeys = cleanStringList(wIn.keys, SIGNER_KEY, 64);
+  const wKeys = cleanStringList(wIn.keys, KEY_ID, 64);
   if (wKeys === null) return null;
   if (wKeys && wKeys.length) write.keys = wKeys;
   const wScopes = cleanStringList(wIn.scopes, SCOPE_NAME, 32);
@@ -115,7 +117,7 @@ function cleanBranchPolicy(raw) {
   const rIn = raw.read && typeof raw.read === 'object' && !Array.isArray(raw.read) ? raw.read : defaultBranchPolicy(kind).read;
   if (!['all', 'members', 'restricted'].includes(rIn.mode)) return null;
   const read = { mode: rIn.mode };
-  const rKeys = cleanStringList(rIn.keys, SIGNER_KEY, 128);
+  const rKeys = cleanStringList(rIn.keys, KEY_ID, 128);
   if (rKeys === null) return null;
   if (rKeys && rKeys.length) read.keys = rKeys;
   const rAccounts = cleanStringList(rIn.accounts, OPAQUE_ID, 128);

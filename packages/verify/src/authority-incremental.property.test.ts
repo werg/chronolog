@@ -2,8 +2,8 @@
  * Layer 3: page-log authority (`evaluateAuthority`) is maintained incrementally: per strongly
  * connected component of the admission rules, DRed for the Horn parts, from a raw-value diff of the
  * registers. After every random admission, revocation, grant change and account grant, every relation
- * must equal a from-scratch `evaluateProgram` over the same base facts, and the fuel one admission
- * charges must not depend on how many members the log already has.
+ * must equal a from-scratch `evaluateProgram` over the same base facts. The rules read who shares a
+ * set of grants, never who the members are, so letting one more in charges them nothing.
  */
 import { describe, expect, it } from 'vitest'
 import fc from 'fast-check'
@@ -128,7 +128,7 @@ describe('page-log authority: incremental evaluation', () => {
     )
   })
 
-  it('charges the same fuel for one admission whatever the membership', () => {
+  it('charges the rules nothing for one more member who holds what others hold, whatever the membership', () => {
     const admissionFuel = (members: number): number => {
       const log = authorityLog(`fuel:${members}`)
       for (let i = 0; i < members; i += 25) {
@@ -139,9 +139,6 @@ describe('page-log authority: incremental evaluation', () => {
       expect(res.ok).toBe(true)
       return res.ok ? res.evaluation.totalFuel : -1
     }
-    const small = admissionFuel(10)
-    expect(small).toBeGreaterThan(0)
-    expect(admissionFuel(60)).toBe(small)
-    expect(admissionFuel(200)).toBe(small)
+    for (const members of [10, 200]) expect(admissionFuel(members), `${members} members`).toBe(0)
   })
 })

@@ -984,7 +984,7 @@ describe('Adversarial Chaos & Property-Fuzz Verification Suite', () => {
               group: groupId,
               epoch: currentEpoch,
               epochKey: nextKey,
-              recipientPublicKeyHex: survivor.publicKeyHex,
+              recipientHex: survivor.id,
               recipientWrapPublicKey: survivor.wrapPublicKey,
             }),
           ),
@@ -1604,7 +1604,7 @@ describe('Adversarial Chaos & Property-Fuzz Verification Suite', () => {
         domains: [{ domain: 'mesh', isDefaultDomain: true, topics: ['notes'], privacy: { authorTime: 'sealed', author: 'pseudonym' } }],
       })
       for (const id of ids.slice(1)) {
-        await admitPrincipal(host, genesis.logId, { admitter: ids[0]!, principalHex: id.publicKeyHex, role: 'writer' })
+        await admitPrincipal(host, genesis.logId, { admitter: ids[0]!, principalHex: id.id, role: 'writer' })
       }
 
       const sessions = ids.map(

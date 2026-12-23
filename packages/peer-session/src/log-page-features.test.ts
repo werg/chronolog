@@ -22,7 +22,7 @@ async function notesLog(topics: readonly string[] = ['notes']) {
     creator: owner,
     domains: [{ domain: 'notes', isDefaultDomain: true, topics: [...topics] }],
   })
-  await admitPrincipal(host, genesis.logId, { admitter: owner, principalHex: peer.publicKeyHex, role: 'writer' })
+  await admitPrincipal(host, genesis.logId, { admitter: owner, principalHex: peer.id, role: 'writer' })
   const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
   const setup = new LogSession({ logId: genesis.logId, identity: owner, host, domains: genesis.domains, modules: { cas, sandbox: new QuickJsSandbox() } })
   await setup.bootFromHost()
@@ -119,8 +119,8 @@ describe('read views list the writes their revision folded', () => {
       [two.id, 'other', 'two', 'accepted', false],
       [pending.id, 'notes', 'three', 'accepted', true],
     ])
-    expect(all.events[0]).toMatchObject({ id: `${one.id}:0`, operationId: 'note-one', author: a.publicKeyHex, command: 'add', partIndex: 0 })
-    expect(all.events[1]).toMatchObject({ operationId: two.operationId, author: b.publicKeyHex })
+    expect(all.events[0]).toMatchObject({ id: `${one.id}:0`, operationId: 'note-one', author: a.id, command: 'add', partIndex: 0 })
+    expect(all.events[1]).toMatchObject({ operationId: two.operationId, author: b.id })
 
     // A page at a time, and by topic
     const page1 = await view.readEvents({ limit: 1, topics: ['notes'] })
@@ -175,11 +175,11 @@ describe('members name themselves', () => {
     await expect(b.setDisplayName('x'.repeat(65))).rejects.toMatchObject({ code: 'DISPLAY_NAME_INVALID' })
     await a.sync()
     const names = (app: LogApplicationSession) => Object.fromEntries(app.members().map(m => [m.principalHex, m.displayName ?? null]))
-    expect(names(a)).toEqual({ [a.publicKeyHex]: 'Ada Lovelace', [b.publicKeyHex]: 'Grace' })
+    expect(names(a)).toEqual({ [a.id]: 'Ada Lovelace', [b.id]: 'Grace' })
     expect(names(b)).toEqual(names(a))
     await b.setDisplayName(null)
     await a.sync()
-    expect(names(a)[b.publicKeyHex]).toBeNull()
+    expect(names(a)[b.id]).toBeNull()
     await a.close()
     await b.close()
   }, 120_000)
@@ -192,7 +192,7 @@ describe('members name themselves', () => {
       creator: laptop, creatorAccountId: 'user:ada',
       domains: [{ domain: 'notes', isDefaultDomain: true, topics: ['notes'] }],
     })
-    await admitPrincipal(host, genesis.logId, { admitter: laptop, principalHex: phone.publicKeyHex, role: 'writer', accountId: 'user:ada' })
+    await admitPrincipal(host, genesis.logId, { admitter: laptop, principalHex: phone.id, role: 'writer', accountId: 'user:ada' })
     const a = await LogApplicationSession.open({ genesis, identity: laptop, host, store: new MemoryBytesStore(), syncIntervalMs: 0 })
     await a.sync()
     await a.setDisplayName('Ada')
@@ -218,17 +218,17 @@ describe('members name themselves', () => {
     await expect(b.join({ ...attested(ada, 'user:ada'), displayName: '\u0007' })).rejects.toMatchObject({ code: 'DISPLAY_NAME_INVALID' })
     await b.join({ ...attested(ada, 'user:ada'), displayName: 'Ada' })
     await a.sync()
-    expect(a.members().find(m => m.principalHex === ada.publicKeyHex)).toMatchObject({ accountId: 'user:ada', displayName: 'Ada' })
+    expect(a.members().find(m => m.principalHex === ada.id)).toMatchObject({ accountId: 'user:ada', displayName: 'Ada' })
     // Under approval the request shows the name; approving makes it the member's
     await a.setAdmissionMode('approval')
     const grace = createLogIdentity()
     const c = await open(grace)
     await c.join({ ...attested(grace, 'user:grace'), displayName: 'Grace' })
     await a.sync()
-    expect(a.joinRequests()).toMatchObject([{ principalHex: grace.publicKeyHex, displayName: 'Grace' }])
+    expect(a.joinRequests()).toMatchObject([{ principalHex: grace.id, displayName: 'Grace' }])
     await a.approveJoin(grace.publicKeyHex)
     await c.sync()
-    expect(c.members().find(m => m.principalHex === grace.publicKeyHex)?.displayName).toBe('Grace')
+    expect(c.members().find(m => m.principalHex === grace.id)?.displayName).toBe('Grace')
     for (const s of [a, b, c]) await s.close()
   }, 120_000)
 })
@@ -242,7 +242,7 @@ export async function sqlLog() {
     creator: owner,
     domains: [{ domain: 'app', isDefaultDomain: true, topics: ['db'] }],
   })
-  await admitPrincipal(host, genesis.logId, { admitter: owner, principalHex: peer.publicKeyHex, role: 'writer' })
+  await admitPrincipal(host, genesis.logId, { admitter: owner, principalHex: peer.id, role: 'writer' })
   const store = new MemoryBytesStore()
   const setup = new LogSession({ logId: genesis.logId, identity: owner, host, domains: genesis.domains,
     modules: { cas: new ContentAddressedStore({ store }), sandbox: new QuickJsSandbox() } })

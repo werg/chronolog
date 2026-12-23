@@ -90,13 +90,13 @@ function hold(m: Meter, now: () => number, delta: number): void {
   m.maxHeld = Math.max(m.maxHeld, m.held)
 }
 
-type Watchers = Set<{ logId: string; signerId: string; push: (signals: readonly RelayedSignal[]) => void }>
+type Watchers = Set<{ logId: string; signerHex: string; push: (signals: readonly RelayedSignal[]) => void }>
 
 /** The service's pushed streams, as a deployed host serves them over sockets. */
 function pushHub(service: LogService): Watchers {
   const watchers: Watchers = new Set()
   service.signalListener = (logId, signal) => {
-    for (const w of watchers) if (w.logId === logId && signal.from !== w.signerId && (signal.to === null || signal.to === w.signerId)) w.push([signal])
+    for (const w of watchers) if (w.logId === logId && signal.from !== w.signerHex && (signal.to === null || signal.to === w.signerHex)) w.push([signal])
   }
   return watchers
 }
@@ -132,7 +132,7 @@ function meteredHost(service: LogService, watchers: Watchers, m: Meter, now: () 
       onSignals(first)
       let cursor = first.cursor
       const w = {
-        logId: request.logId, signerId: first.signerId,
+        logId: request.logId, signerHex: first.signerHex,
         push: (signals: readonly RelayedSignal[]) => {
           m.pushed += 1
           cursor = Math.max(cursor, ...signals.map(x => x.seq))
@@ -217,7 +217,7 @@ async function scenario(members: number) {
   await setup.bootFromHost()
   const module = `cas:sha256-${await cas.put(utf8(PROGRAM), [], 'public')}`
   expect((await setup.bindTopic({ domain: 'feed', topic: 'feed', module, initialState: [] })).ok).toBe(true)
-  for (let i = 1; i < members; i++) await admitPrincipal(service, genesis.logId, { admitter: identities[0]!, principalHex: identities[i]!.publicKeyHex, role: 'writer' })
+  for (let i = 1; i < members; i++) await admitPrincipal(service, genesis.logId, { admitter: identities[0]!, principalHex: identities[i]!.id, role: 'writer' })
   // Warm up the modules a session loads (in real time) before the simulated clock starts
   const warm = await LogApplicationSession.open({ genesis, identity: identities[0]!, host: service, store: new MemoryBytesStore(), syncIntervalMs: 0 })
   await warm.close()
@@ -241,7 +241,7 @@ async function scenario(members: number) {
     return app
   }
   // The links the mesh wants: each member's ring neighbourhood (every pair up to nine members)
-  const keys = identities.map(id => id.publicKeyHex)
+  const keys = identities.map(id => id.id)
   const wantedPairs = new Set<string>()
   keys.forEach((k, i) => { for (const n of wantedNeighbours(k, keys)) { const j = keys.indexOf(n); wantedPairs.add(String(i) < String(j) ? `${i}|${j}` : `${j}|${i}`) } })
   // Links beyond these may open too (a topic's neighbourhood, a peer asked for): the mesh is formed when every wanted pair is linked

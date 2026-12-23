@@ -255,7 +255,7 @@ describe('Workstream B: Broadcast outbox, shared durable ChannelFollowerPool, an
     const rot1 = signQuorumRotationCert([m1, m2], {
       logId: channelGenesis.logId,
       authoritySeq: 1,
-      nextSigners: [m1.publicKeyHex, m3.publicKeyHex],
+      nextSigners: [m1.id, m3.id],
       nextThreshold: 2,
       effectiveAtMs: clock,
     })
@@ -274,7 +274,7 @@ describe('Workstream B: Broadcast outbox, shared durable ChannelFollowerPool, an
     const rot2 = signQuorumRotationCert([m1, m3], {
       logId: channelGenesis.logId,
       authoritySeq: 2,
-      nextSigners: [m2.publicKeyHex, m3.publicKeyHex],
+      nextSigners: [m2.id, m3.id],
       nextThreshold: 2,
       effectiveAtMs: clock,
     })

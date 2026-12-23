@@ -110,11 +110,6 @@ export function lockboxChunks(lockboxes: readonly GroupLockbox[], maxBytes: numb
   return out
 }
 
-/** How `lockboxPresence` names a recipient: the SHA-256 of its device key's hex, in hex. */
-export function lockboxRecipientDigest(recipientHex: string): string {
-  return bytesToHex(sha256Sync(utf8(recipientHex)))
-}
-
 export const isGrantList = (g: readonly DelegationGrant[] | Pick<DelegationViewChanges, 'set' | 'removed'>): g is readonly DelegationGrant[] => Array.isArray(g)
 
 /** A final command as `LogSession.finalCommands` reads it. */

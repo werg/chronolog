@@ -47,8 +47,8 @@ describe('rebinding a topic to another pinned program through the authority', ()
     const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
     const [owner, admin, writer] = [createLogIdentity(), createLogIdentity(), createLogIdentity()]
     const genesis = await createLog(host, { creator: owner, domains: [{ domain: 'board', isDefaultDomain: true, topics: ['board'] }] })
-    await admitPrincipal(host, genesis.logId, { admitter: owner, principalHex: admin.publicKeyHex, role: 'admin' })
-    await admitPrincipal(host, genesis.logId, { admitter: owner, principalHex: writer.publicKeyHex, role: 'writer' })
+    await admitPrincipal(host, genesis.logId, { admitter: owner, principalHex: admin.id, role: 'admin' })
+    await admitPrincipal(host, genesis.logId, { admitter: owner, principalHex: writer.id, role: 'writer' })
     const a = await device(host, genesis, owner)
     const v1 = await put(a.cas, 1)
     expect((await a.session.bindTopic({ domain: 'board', topic: 'board', module: v1, initialState: [] })).ok).toBe(true)
@@ -199,7 +199,7 @@ describe('bind on a bound topic', () => {
     const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
     const [owner, admin] = [createLogIdentity(), createLogIdentity()]
     const genesis = await createLog(host, { creator: owner, domains: [{ domain: 'board', isDefaultDomain: true, topics: ['board'] }] })
-    await admitPrincipal(host, genesis.logId, { admitter: owner, principalHex: admin.publicKeyHex, role: 'admin' })
+    await admitPrincipal(host, genesis.logId, { admitter: owner, principalHex: admin.id, role: 'admin' })
     return { host, genesis, owner, admin }
   }
   const hashOf = (module: string) => bindingProgramHash({ module, exportName: 'default', imports: {}, builtins: {}, interpreterRef: QUICKJS_INTERPRETER_REF })
@@ -225,7 +225,7 @@ describe('bind on a bound topic', () => {
   it('an identical bindTopic is a no-op only where the fold would say so: refused without bind (AUTHORITY_UNAUTHORIZED) and once sealed (AUTHORITY_SEALED)', async () => {
     const { host, genesis, owner } = await log()
     const writer = createLogIdentity()
-    await admitPrincipal(host, genesis.logId, { admitter: owner, principalHex: writer.publicKeyHex, role: 'writer' })
+    await admitPrincipal(host, genesis.logId, { admitter: owner, principalHex: writer.id, role: 'writer' })
     const a = await device(host, genesis, owner)
     const v1 = await put(a.cas, 1)
     const bound = await a.session.bindTopic({ domain: 'board', topic: 'board', module: v1, initialState: [] })
@@ -315,7 +315,7 @@ describe('bind on a bound topic', () => {
     const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
     const [owner, writer] = [createLogIdentity(), createLogIdentity()]
     const genesis = await createLog(host, { creator: owner, domains: [{ domain: 'board', isDefaultDomain: true, topics: ['board', 'notes', 'tags'] }] })
-    await admitPrincipal(host, genesis.logId, { admitter: owner, principalHex: writer.publicKeyHex, role: 'writer' })
+    await admitPrincipal(host, genesis.logId, { admitter: owner, principalHex: writer.id, role: 'writer' })
     const a = await device(host, genesis, owner)
     const [v1, v2] = [await put(a.cas, 1), await put(a.cas, 2)]
     expect((await a.session.bindTopic({ domain: 'board', topic: 'board', module: v1, initialState: [] })).ok).toBe(true)

@@ -29,9 +29,9 @@ const sdp = ['v=0', 'o=- 4611731400430051336 2 IN IP4 127.0.0.1', 's=-', 't=0 0'
   'a=ice-ufrag:EsAw', 'a=ice-pwd:P2uYro0UCOQ4zxjKXaWCBui1', 'a=ice-options:trickle',
   'a=fingerprint:sha-256 D2:FA:0E:C3:22:59:5E:14:95:69:92:3D:13:B4:84:24:2C:C2:A2:C0:3E:FD:34:8E:5E:EA:6F:AF:52:CE:E6:0F',
   'a=setup:actpass', 'a=mid:0', 'a=sctp-port:5000', 'a=max-message-size:262144', ''].join('\r\n')
-const rtcPayload = { v: 2, from: id.publicKeyHex, to: peer.publicKeyHex, nonce: 'ab'.repeat(16), peerNonce: 'cd'.repeat(16), seq: 2, body: { kind: 'rtc', message: { type: 'offer', sdp } } }
+const rtcPayload = { v: 2, from: id.id, to: peer.id, nonce: 'ab'.repeat(16), peerNonce: 'cd'.repeat(16), seq: 2, body: { kind: 'rtc', message: { type: 'offer', sdp } } }
 const frame = (topic: string, text: string, to: string | null) => signLogSignalFrame(id.signingSeed, {
-  logId, author: id.publicKeyHex, session: 'ef'.repeat(16), seq: 1, issuedAtMs: now, expiresAtMs: now + 30_000, topic, to, body: { kind: 'clear', text },
+  logId, author: id.id, session: 'ef'.repeat(16), seq: 1, issuedAtMs: now, expiresAtMs: now + 30_000, topic, to, body: { kind: 'clear', text },
 })
 const presence = frame('chronolog:presence', encodeLogWire({ online: true, state: null, topics: ['cursor'], links: Array.from({ length: 8 }, (_, i) => bytesToHex(new Uint8Array(8).fill(i))) }), null)
 const rtc = frame('rtc', encodeLogWire(rtcPayload), 'aa'.repeat(32))
