@@ -2,8 +2,9 @@ import { describe, expect, it } from 'vitest'
 import { base64ToBytes, bytesToBase64, equalBytes, utf8 } from '@chronolog/canonical'
 import { computeTotalFuel, DEFAULT_COST_SCHEDULE } from '@chronolog/kernel'
 import { DEFAULT_RUNTIME_MANIFEST, type JsonValue } from '@chronolog/protocol'
-import { casRef, ContentAddressedStore, contentListNodes, MemoryBytesStore, putBlobDag } from '@chronolog/records'
-import { QuickJsSandbox } from './quickjs-sandbox.js'
+import { buildProllyTree, getProllyValueHash } from '@chronolog/prolly'
+import { casRef, ContentAddressedStore, contentListNodes, MemoryBytesStore, parseCasRef, putBlobDag } from '@chronolog/records'
+import { MissingDependencyError, QuickJsSandbox } from './quickjs-sandbox.js'
 import { contentResourceHashes } from '@chronolog/records'
 import { seedStandardModules } from './std-modules.js'
 import { driveFileList, prefetchVfsDrive } from './wasi-proc-v3-vfs.js'
@@ -444,6 +445,43 @@ it('writes into a directory of many files a replica has only in storage, without
   expect(there.ok).toBe(true)
   expect(cold.state()).toEqual(warm.state())
   expect(loads).toBeLessThan(30)
+})
+
+it('ends a range read at a value no store holds, naming that value, and with a limit asks for nothing past it', async () => {
+  const full = new ContentAddressedStore({ store: new MemoryBytesStore() })
+  const key = (i: number) => `k${String(i).padStart(3, '0')}`
+  const root = await buildProllyTree(full, Array.from({ length: 300 }, (_, i) => ({ key: utf8(key(i)), value: utf8(`value ${i}`) })), { keyMode: 'order-keyed' })
+  const lost = (await getProllyValueHash(full, root, utf8(key(150))))!
+  const reducer = casRef(await full.put(utf8(`
+    import { range } from 'chronolog:prolly'
+    export default { query(_state, payload) { return range(payload.root, payload.options).map(e => e.key) } }
+  `), [], 'public'))
+  const nodes = await full.collectSubgraph([root, parseCasRef(reducer)], { maxNodes: 1000 })
+  const read = async (options: JsonValue) => {
+    // A replica of its own, whose store lacks one value
+    const held = new MemoryBytesStore()
+    await new ContentAddressedStore({ store: held }).putManyVerified(nodes.filter(node => node.hash !== lost))
+    // Not declared partial, it reads nothing ahead: every load is one the read asked for
+    const cold = new ContentAddressedStore({ store: held })
+    const asked: string[] = [], siblingsOf: string[] = []
+    const one = cold.ensureLoaded.bind(cold), many = cold.ensureLoadedMany.bind(cold)
+    cold.ensureLoaded = (hash, partition, options) => { if (options?.siblingsOf !== undefined) siblingsOf.push(options.siblingsOf); return one(hash, partition, options) }
+    cold.ensureLoadedMany = (hashes, partition) => { asked.push(...hashes); return many(hashes, partition) }
+    const result = await new QuickJsSandbox().invoke({
+      imports: { r: reducer }, builtins: DEFAULT_RUNTIME_MANIFEST.builtins, moduleSpecifier: 'r', exportName: 'default', logId: LOG, topics: {}, config: {},
+      executionState: null, publicOnly: false, cas: cold, casPartition: 'public', maxMemoryBytes: 64 * 1024 * 1024, maxFuel: 10_000_000,
+      method: 'query', state: casRef(root), payload: { root: casRef(root), options }, readOnly: true,
+    }).catch((error: unknown) => error)
+    return { result, asked, siblingsOf }
+  }
+  const whole = await read({})
+  expect(whole.result).toBeInstanceOf(MissingDependencyError)
+  expect(whole.result).toMatchObject({ hash: lost })
+  const first = await read({ limit: 5 })
+  expect(first.result).toMatchObject({ ok: true, value: [0, 1, 2, 3, 4].map(key) })
+  const values = await Promise.all([0, 1, 2, 3, 4].map(async i => (await getProllyValueHash(full, root, utf8(key(i))))!))
+  expect([...new Set(first.asked)].sort()).toEqual([...values].sort())
+  expect(first.siblingsOf).toEqual([])
 })
 
 it('writes 1,200 files of different content within the default fuel', async () => {

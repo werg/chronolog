@@ -1248,7 +1248,7 @@ export class QuickJsSandbox {
             throw new MissingDependencyError(err.pageFileRoot, 'cas')
           }
           if (err instanceof MissingDependencyError && await (err instanceof MissingContentNodesError
-            ? input.cas.ensureLoadedMany(err.nodes, readPartition).then(held => held.every(Boolean))
+            ? input.cas.ensureLoadedMany(err.nodes, readPartition).then(held => held[err.nodes.indexOf(err.hash)] === true)
             : input.cas.ensureLoaded(err.hash, readPartition, err.parent === undefined ? {} : { siblingsOf: err.parent }))) {
             if (faulted.has(err.hash)) repeats++
             faulted.add(err.hash)
@@ -1528,14 +1528,15 @@ export class QuickJsSandbox {
     }
     /**
      * The entries of a range. Each miss runs the whole call again, so one names everything the range is
-     * going to read next: a leaf its siblings, a value the other values the store has to load.
+     * going to read next: a leaf its siblings, a value the other values the store has to load. With a
+     * limit the siblings may be past the end, so a leaf is loaded without them.
      */
     const rangeEntries = (root: string, range: Omit<ProllySyncRangeOptions, 'onMissingCas'>): readonly ProllyRangeEntry[] =>
       metered.run(meterNodes, () => rangeProllyEntriesSync(metered.cas, root, {
         ...range,
         onMissingCas: (hash, parent) => {
           const values = parent === undefined ? missingRangeValuesSync(cas, root, range) : []
-          if (!values.includes(hash)) return tripMissing(hash, 'cas', parent)
+          if (!values.includes(hash)) return tripMissing(hash, 'cas', range.limit === undefined ? parent : undefined)
           const absent = new MissingContentNodesError(hash, values)
           interruption ??= absent
           throw absent
