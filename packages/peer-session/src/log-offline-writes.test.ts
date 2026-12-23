@@ -230,7 +230,13 @@ describe('a base replaced under a device that wrote while it was away', () => {
       const all = ids.map(id => [id, 'undetermined']).sort()
       expect(await named(app)).toEqual(all)
       await app.close()
-      expect(await named(await p.open(p.writer, store, p.pruning))).toEqual(all)
+      const again = await p.open(p.writer, store, p.pruning)
+      expect(await named(again)).toEqual(all)
+      // With what was written and where, for the person to look and decide; until they have
+      const listed = [...await again.refusals()].sort((x, y) => ids.indexOf(x.opId) - ids.indexOf(y.opId))
+      expect(listed.map(r => [r.domain, r.updates])).toEqual([0, 1].map(i => ['app', [{ topic: 'count', command: 'add', input: { id: `mine ${i}` } }]]))
+      for (const r of listed) await again.acknowledgeRefusal(r.operationId)
+      expect(await again.refusals()).toEqual([])
       expect((await store.keys()).filter(k => ids.some(id => k.endsWith(`/q/${id}`)))).toHaveLength(2)
     }, 120_000)
   }
