@@ -57,6 +57,7 @@ upgrading **On-Log** pinned standard modules / deterministic-core versions.
 - **A fact's program runs once on each device.** While newer writes were on the screen, a fact that turned final was run a second time, on the state kept for final reads and checkpoints. The final state now takes over what the fact came to on the live one, as long as the same facts are before it and nothing that judges it changed. A device keeps this for at most 512 facts or 16 MB of topic states. Facts past that, and facts that settle in another order than they were shown in, run again.
 
 - **A device no longer checks its own closings and votes.** A signer's anchor statement, and a committee member's proposal, votes and commit, were checked once more on the device that had just made them. `signMLDSA65Sync` takes the public key as a third argument, and the signature then counts as checked in this process.
+- **A quorum that gates `admit` decides over roles and invitations too.** With `admit` in a quorum's `gated`, one holder could still `grant`, `revoke_grant`, `invite` and `revoke_invite` alone, as long as the role held nothing else gated; withdrawing an invitation was never gated. All four now need a proposal (`AUTHORITY_QUORUM_REQUIRED`). A quorum over `govern` alone, the default, still leaves giving a role without `govern` to one administrator, but withdrawing an invitation as owner is now a proposal's, as revoking that role is.
 
 ### On-log modules
 

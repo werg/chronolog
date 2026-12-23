@@ -4065,11 +4065,11 @@ export function applyAuthorityFact(
       for (const cap of gated) if (canOn(judged, subject, cap, PAGE, at)) { const r = need(cap, PAGE, what); if (r !== null) return r }
       return null
     }
-    /** A grant's dominance verdict, with each gated capability of the role judged by `holds`. */
+    /** A grant's dominance verdict, with `admit` and each capability of the role judged by `holds` where they are gated. */
     const grantable = (grant: { readonly subject: string; readonly role: string; readonly target: string }, what: string, revoke = false): AuthorityRejected | null => {
       const verdict = checkGrant(state, me, grant, at, { revoke })
       if (!verdict.ok) return reject(verdict.code === 'AUTHORITY_ROLE_UNKNOWN' ? 'AUTHORITY_MALFORMED' : verdict.code, verdict.reason)
-      for (const cap of state.roleCaps(grant.role) ?? []) if (gated.includes(cap)) { const r = need(cap, grant.target, what); if (r !== null) return r }
+      for (const cap of ['admit', ...state.roleCaps(grant.role) ?? []]) if (gated.includes(cap)) { const r = need(cap, grant.target, what); if (r !== null) return r }
       return null
     }
     const governs = (what: string): AuthorityRejected | null =>
@@ -4784,9 +4784,10 @@ export function applyAuthorityFact(
         case 'revoke_invite': {
           const inv = next.invites.get(a.inviteId)
           if (inv === undefined) return reject('AUTHORITY_MALFORMED', 'no such invite')
-          const verdict = checkGrant(state, me, { subject: INVITEE, role: inv.role, target: PAGE }, at, { revoke: true })
-          if (!verdict.ok && verdict.code !== 'AUTHORITY_ROLE_UNKNOWN') return reject(verdict.code, verdict.reason)
-          if (!verdict.ok && !holds('admit')) return reject('AUTHORITY_UNAUTHORIZED', 'withdrawing an invite needs admit')
+          // As revoking a grant of its role; one to a role that is gone gives nothing, so `admit` is enough
+          const refused = state.roleCaps(inv.role) === undefined ? need('admit', PAGE, 'withdrawing an invite')
+            : grantable({ subject: INVITEE, role: inv.role, target: PAGE }, `withdrawing an invite as ${inv.role}`, true)
+          if (refused !== null) return refused
           next.invites.set(a.inviteId, { ...inv, revoked: true })
           break
         }
