@@ -8,6 +8,8 @@ upgrading **On-Log** pinned standard modules / deterministic-core versions.
 
 ### Outer shell
 
+- **The engine of `bft-qc` committees is stricter about proposals.** Every member of a committee should take this version. The wire format is the same.
+- **Known limit:** one member that lies can bring a `bft-qc` committee to a standstill; 0.4.0 changes that.
 - **`ctx.can` goes by the end dates of roles, group memberships and followed teams.** The table of rights a program reads through `ctx.can` is kept per stretch between two end dates, so a program gets the answer for the time of the entry it folds.
 - **Breaking: `chronolog-wasi-process-descriptor/v3`.** What a `wasi-proc-v3` run does with wrong calls, many questions and many files changes, so results of older versions are not found again and descriptors of the older format are refused. A call with wrong arguments gets an error where it stopped the log, a program no device can run is refused by name, a run can ask the log more than 255 questions and write thousands of small files. [What a run refuses](docs/WASI_PROCESSES.md#what-a-run-refuses) lists the outcomes.
 - **A program that imports a call with a wrong type is refused,** as one is that imports a call nobody has: `wasi:module_rejected`, for one-shot runs and resident processes alike, before the program is compiled. Until now a resident process ran it. `chronolog_pages` is no longer let through for runs that do not have it. No program of Chronolog OS is affected.
