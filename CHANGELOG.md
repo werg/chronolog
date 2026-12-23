@@ -23,6 +23,7 @@ upgrading **On-Log** pinned standard modules / deterministic-core versions.
 - **A session that acts as a keyring gets the keys it makes itself.** A new key was sealed to every member but the one that made it. A keyring that lives for one session lost it when that session closed, and whoever came in as that keyring next waited with `AWAITING_GROUP_KEY`.
 
 - **An ordered domain has a final state before anything is ordered.** A domain on the `settled-sequence` lane answered `queryFinal` with `prefix-incomplete` until somebody wrote. Now the state its programs start with is final once their bindings are, at `cut.sequence.height` 0, and `finality(domain).sequence.atMs` names that moment. A device that knows of a batch it cannot settle yet still says `prefix-incomplete`. See docs/SOVEREIGN_DOMAINS.md §2.
+
 - **The key that orders a domain signs nothing else.** Breaking for a domain on the `settled-sequence` lane. `LogSession` and `LogApplicationSession.open` take an `orderingKey` beside `identity`: it signs the batches or committee votes, `identity` everything else. Until now it was the device's own key, so whoever stole it could also write as that device. A sequence policy that names a device of the log, a key with a role, a trusted issuer or a signer of anchor statements is refused (`ORDERING_KEY_IN_USE`), and so is letting in a key that orders or has ordered. `joinCommittee` needs a session with an `orderingKey` (`ORDERING_KEY_MISSING`). `LogSession.certifies` is gone. See [the key that orders](docs/SOVEREIGN_DOMAINS.md#the-key-that-orders).
 
 - **One protocol number for everything.** Breaking. `CHRONOLOG_PROTOCOL` (4) names what two builds have to agree on: requests, links between devices, the messages between a tab and its Worker, and both stores. A build speaks and reads its own number only and refuses everything else with an error that begins with `PROTOCOL_MISMATCH`. It replaces `CHRONOLOG_PROTOCOL_VERSIONS` and `PEER_FACT_PROTOCOL_VERSION`.
@@ -30,6 +31,7 @@ upgrading **On-Log** pinned standard modules / deterministic-core versions.
   - *A session* says so in `status.syncError`, opens no stream to that service again, and goes on by itself once a sync goes through.
   - *A host with its own router or cache* must keep the `protocol` parameter as part of the address.
   - *Stores* carry the number too, so a tab that is still open on another build never writes into this one's. `LOG_STORE_LAYOUT_UNSUPPORTED` is gone, this check covers it.
+
 - **The form of a signed entry for 0.4.0, with vectors.** `docs/ENTRY_FORMAT.md` describes it, `packages/kernel/src/entry.ts` computes its hashes, ids, seals and bytes, `vote.ts` reads what a vote says, and `packages/kernel/vectors/entry-v2.json` has vectors for other implementations. No log writes or reads it yet, so nothing changes for an application.
 
 - **Forms of earlier versions, and what only they needed, are gone.** Breaking.
