@@ -424,7 +424,7 @@ a long list travels once and not once for each validator.
 - An honest validator names only votes it holds, and only when it could list everything in them itself at that moment. Wherever a vote goes, the ones it
   names go along, each once, checkpoints and certificates included.
 - **It names none dated up to a time that it closes,** with this vote or one before, and lists those entries singly. Votes dated up to a checkpoint's cut
-  aren't kept, and whoever starts there would wait for the named one for good. With this rule a vote that names an old one lies behind the checkpoint itself.
+  aren't kept but for a few, and whoever starts there would have to ask for the named one. With this rule a vote that names an old one lies behind the checkpoint itself.
 - It also names only votes sealed under the same epoch as its own, and otherwise lists the entries singly. Somebody who joined in between might be able
   to open the one and never the other.
 - A vote that comes along because another one names it is taken in whoever signed it, also from somebody who no longer has a vote. Then it counts only
@@ -438,10 +438,19 @@ a long list travels once and not once for each validator.
 is what enough validators have reached together.
 
 - A vote without `closed` closes nothing, so a validator can list and show its clock before it closes.
-- T is never later than the vote's own date.
+- **A vote speaks of nothing dated later than itself.** T is never later than its own date, and a listing counts for nothing if the entry's date is later than
+  the vote's, not even by 1 ms. The same holds where the listing hides the date, once somebody who can open the entry sees it. An honest voter waits until
+  its clock is there, and then lists the entry. So no vote dated up to a cut says anything about what comes after it.
 - Along one validator's chain it never goes back: a smaller T changes nothing.
 - **Whether a listing comes before or after a `closed` is decided by the chain, never by which arrived first.** A listing after a `closed` that covers its
   date never makes the entry accepted, and on a second branch of a chain neither.
+- **A voter that lied says nothing from the lie on:** of two votes that prove it, from the date of the earlier one. What it said before still counts.
+
+**Starting at a cut F.** A device that has the state at F needs only the votes dated after it. Of those before it needs, of each voter, the last one, the two that
+prove a lie, and those that later ones name in `also`. It takes nobody's word for that: every vote is signed, and the first one after F names the one before it. If
+somebody gives an older one as the last, a vote is missing, and the device asks for it. If somebody keeps a lie back, the device knows as much as anybody else who
+hasn't seen it. It then decides everything after F as a device does that holds all votes. Where a later vote lists a copy with a hidden date that it doesn't
+have, it asks for that copy: once open, it may show that it's dated up to F and settled.
 
 **A root with a cut can be shown without the listings.** The head, `under` and `root` with their ways to the entry's root, and the seal are enough to count it.
 In a private domain the digest over the sealing goes along, since the signature is over the copy.
