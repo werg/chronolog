@@ -127,6 +127,8 @@ stores only its own nodes. Two pieces make that so:
   `getContent` serves its nodes to any log after the log's own, a declared root under a shared root
   counts as held (`#absentContent` does not walk it), and `putContent` accepts a shared root. The
   service never writes or sweeps it.
+- **Content no log retains stays stored** until version 0.4.0, unless the host sets `sweepContent`
+  and calls `sweepUnretainedRoots`. Set it only where one service alone writes the store.
 - **A writer asks before it sends** (`log-content-probe.ts`). `publishContent` walks the new part of
   its roots breadth first. When that part reaches `CONTENT_PROBE_MIN_NODES` (64) nodes, or a node
   the device does not hold, it asks once, `holdsContent(logId, hashes)`, about the interior nodes it
@@ -153,6 +155,51 @@ does not give (`node-none`); a node it sends that does not hash to its name, or 
 for, closes the link. Without a peer or source, a read fails as before
 (`CAS_NODE_HASH_MISMATCH`, `CONTENT_MISSING` or the host's error). A read that succeeds at the host
 costs nothing more: the hash check is the one the store makes anyway (its memo of verified bytes).
+
+## A log in a bucket
+
+`ObjectLog` (`object-bytes-store.ts`) keeps a log's records and content in one bucket: R2, S3, GCS,
+MinIO or a disk behind the same calls. Whoever runs their own needs four things of it: a put of one
+object that succeeds only if the object is still the one that was read, reads that see every finished
+write, a range read, and plain put, delete and list. No database and no lock service.
+
+- **One object decides.** `manifest` is the only object that ever changes. It holds the root of a tree,
+  the newest changes (the tail, 64 KiB) and the names of what was retired. A small commit writes only
+  the manifest. When the tail is full, a commit moves it into the tree and writes the nodes that
+  changed into one pack. Values over 64 KiB are objects of their own, written before the manifest that
+  names them. A record and the content it names therefore come into force together or not at all.
+- **Commits share a put.** R2 takes one put of an object a second and answers 429 above that. What
+  arrives through one `ObjectLog` while a put is under way goes together into the next one. So a busy log
+  commits once a second, with everything that arrived in that second; content uploads need no puts
+  of the manifest of their own. A 429 is waited out, up to `patienceMs` (30 seconds). Several processes
+  that write one log take turns at the same put, so with N of them each gets about one in N seconds: a
+  host sends a log's writes through one process where it can (on Cloudflare, one Durable Object).
+- **A lost answer is no lost commit.** Each manifest has an id. A process that did not hear whether its
+  put took looks whether the manifest in force is its own.
+- **Deleting.** Commits delete what was retired longer ago than the grace for readers
+  (`readerGraceMs`, 10 minutes). `ObjectLog.sweep()` does the rest: it writes packs anew without what
+  the log dropped, and with `all` finds what a process left that ended in the middle of a commit. After
+  the last write of a log, sweep until it answers `done`; there is one grace period between two sweeps.
+- **No transaction inside another** on the same `ObjectLog`: the inner one would wait for the outer.
+
+Small commits stay small as the log grows. One 1 KB piece of content with its record, per commit:
+
+| Pieces in the log | Written per commit | Puts per commit | Reads to find one piece, cold |
+|---:|---:|---:|---:|
+| 1,000 | 32 KB | 1.02 | 3 |
+| 100,000 | 46 KB | 1.05 | 4 |
+| 1,000,000 | 58 KB | 1.05 | 4 |
+
+What a service without anything cached reads until a new device shows the page (measured with a bucket in
+memory, one `ObjectLog` per request; "before" is the store of 0.3):
+
+| Page | Reads before | of them one after another | KB | Reads now | one after another | KB |
+|---|---:|---:|---:|---:|---:|---:|
+| 200 notes of 300 bytes | 23 | 11 | 3,867 | 22 | 8 | 3,526 |
+| 2,000 operations | 76 | 61 | 7,449 | 39 | 18 | 4,609 |
+
+A service that has the page's packs in memory reads the manifest once per request and nothing else that did
+not change.
 
 ## Lazy builtins
 

@@ -39,21 +39,17 @@ export {
   OBJECT_STORE_STAGE_WRITE_PARALLEL,
   OBJECT_STORE_TAIL_BYTES,
   OBJECT_STORE_PAGE_READ_PARALLEL,
-  OBJECT_STORE_CAS_IO_PARALLEL,
-  OBJECT_STORE_CAS_BLOOM_BYTES,
   clearObjectStoreCaches,
-  openObjectLogSnapshot,
-  transactObjectLogStore,
-  createObjectLogStore,
-  createReadOnlyObjectLogStore,
-  sweepObjectLogGarbage,
+  ObjectLog,
   type ObjectStorageObject,
   type ObjectStorageListedObject,
   type ObjectStorageListResult,
+  type ObjectStorageGetOptions,
   type ObjectStoragePutOptions,
   type ObjectStorageBucket,
   type ObjectStoreTransactStats,
-  type ObjectLogStoreOptions,
+  type ObjectLogOptions,
+  type ObjectLogSweep,
   type ObjectLogSnapshot,
 } from './object-bytes-store.js'
 
@@ -192,7 +188,7 @@ export interface LogServiceHost extends LogServiceApi {
 }
 
 const OPEN_LOG_SERVICE_HOST_OPTIONS = optionKeys<Parameters<typeof openLogServiceHost>[0]>()([
-  'identity', 'store', 'casStore', 'now', 'suspendedAccount', 'batchWindowMs', 'prefetch', 'autoAnchor', 'sharedContent', 'authorityCache',
+  'identity', 'store', 'casStore', 'now', 'suspendedAccount', 'batchWindowMs', 'prefetch', 'autoAnchor', 'sharedContent', 'sweepContent', 'authorityCache',
 ])
 
 /**
@@ -216,6 +212,8 @@ export function openLogServiceHost(options: {
   readonly autoAnchor?: boolean
   /** Public content shared by the logs of this host, read through (see `LogService`'s `sharedContent`). */
   readonly sharedContent?: SharedContentSource
+  /** Let `sweepUnretainedRoots` delete content no log retains (default false; see `LogService`'s `sweepContent`). */
+  readonly sweepContent?: boolean
   /** Optional isolate-scoped cache of immutable `(logId, authorityRoot)` authority snapshots. */
   readonly authorityCache?: LogAuthorityCache
 }): LogServiceHost {
@@ -230,6 +228,7 @@ export function openLogServiceHost(options: {
     ...(options.prefetch ? { prefetch: options.prefetch } : {}),
     ...(options.autoAnchor !== undefined ? { autoAnchor: options.autoAnchor } : {}),
     ...(options.sharedContent !== undefined ? { sharedContent: options.sharedContent } : {}),
+    ...(options.sweepContent !== undefined ? { sweepContent: options.sweepContent } : {}),
     ...(options.authorityCache !== undefined ? { authorityCache: options.authorityCache } : {}),
   })
   const call = async (method: LogServiceMethod | 'relaySignalFrame', args: readonly unknown[]): Promise<unknown> => {
