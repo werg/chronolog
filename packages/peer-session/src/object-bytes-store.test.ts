@@ -1,3 +1,4 @@
+import { createMemoryBucket } from './memory-bucket.fixture.js'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { utf8 } from '@chronolog/canonical'
 import {
@@ -11,68 +12,10 @@ import {
   type ObjectLogOptions,
   type ObjectLogSnapshot,
   type ObjectStorageBucket,
-  type ObjectStoragePutOptions,
 } from './log-service.js'
 import { LogApplicationSession } from './log-application.js'
 import { computeCasHash, encodeCasNode, MemoryBytesStore } from '@chronolog/records'
 import { notaryPolicy } from './log-anchors.js'
-
-/** A bucket in memory. `ranges: false`: it answers with whole objects. */
-function createMemoryBucket(ranges = true) {
-  const objects = new Map<string, { bytes: Uint8Array; etag: string; uploaded: Date }>()
-  let seq = 0
-  let getCount = 0
-  let putCount = 0
-  const getKeys: string[] = []
-  const bucket: ObjectStorageBucket = {
-    async get(key, options) {
-      getCount++
-      getKeys.push(key)
-      const hit = objects.get(key)
-      if (!hit) return null
-      const copy = options?.range && ranges ? hit.bytes.slice(options.range.offset, options.range.offset + options.range.length) : hit.bytes.slice()
-      return {
-        etag: hit.etag,
-        async arrayBuffer() { return copy.buffer.slice(copy.byteOffset, copy.byteOffset + copy.byteLength) },
-        async text() { return new TextDecoder().decode(copy) },
-        async json<T>() { return JSON.parse(new TextDecoder().decode(copy)) as T },
-      }
-    },
-    async put(key, value, options?: ObjectStoragePutOptions) {
-      putCount++
-      const existing = objects.get(key)
-      if (options?.onlyIf?.etagMatches !== undefined && existing?.etag !== options.onlyIf.etagMatches) return null
-      if (options?.onlyIf?.etagDoesNotMatch === '*' && existing !== undefined) return null
-      const bytes = typeof value === 'string'
-        ? utf8(value)
-        : value instanceof Uint8Array
-          ? value.slice()
-          : new Uint8Array(value.slice(0))
-      const etag = `e${++seq}`
-      objects.set(key, { bytes, etag, uploaded: new Date() })
-      return { etag }
-    },
-    async delete(keys) {
-      for (const k of Array.isArray(keys) ? keys : [keys]) objects.delete(k)
-    },
-    async list(options) {
-      const prefix = options?.prefix ?? ''
-      const matched = [...objects.entries()]
-        .filter(([k]) => k.startsWith(prefix))
-        .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
-        .map(([key, v]) => ({ key, uploaded: v.uploaded, size: v.bytes.length }))
-      return { objects: matched, truncated: false }
-    },
-  }
-  return {
-    bucket,
-    /** The same bucket as another process has it. */
-    process: (): ObjectStorageBucket => ({ ...bucket }),
-    objects,
-    counts: () => ({ getCount, putCount, getKeys: [...getKeys] }),
-    resetCounts: () => { getCount = 0; putCount = 0; getKeys.length = 0 },
-  }
-}
 
 /** One request of a process that shares nothing between requests. */
 const transact = <T>(bucket: ObjectStorageBucket, prefix: string, fn: (snapshot: ObjectLogSnapshot) => Promise<T>, options?: ObjectLogOptions) => new ObjectLog(bucket, prefix, options).transact(fn)
@@ -458,36 +401,7 @@ describe('object-bytes-store', () => {
     expect(await store.get(key(31_234))).toEqual(new Uint8Array(20).fill(31_234))
   }, 60_000)
 
-  it.each(['one store', 'a store for content', 'an object store'])('a sweep leaves no word of content it deleted, in any log (%s)', async kind => {
-    const owner = createLogIdentity(), identity = createLogIdentity()
-    const bucket = createMemoryBucket().bucket
-    const store = kind === 'an object store' ? storeOf(bucket, 'p') : new MemoryBytesStore()
-    const casStore = kind === 'a store for content' ? new MemoryBytesStore() : store
-    const open = (sweepContent = false) => { clearObjectStoreCaches(); return openLogServiceHost({ identity, store, casStore, sweepContent }) }
-    const node = (bytes: Uint8Array, links: string[] = []) => ({ hash: computeCasHash(bytes, links), encoded: encodeCasNode(bytes, links), partition: 'public' as const })
-    const leaf = node(new Uint8Array(20_000).fill(9)), parent = node(Uint8Array.of(1), [leaf.hash]), kept = node(Uint8Array.of(2))
-    const host = open(true)
-    const put = (h: typeof host, logId: string, nodes: typeof leaf[], roots: string[]) => h.putContent(signHostRequest({ action: 'put_content', logId, signer: owner, issuedAtMs: Date.now(), body: { nodes, roots } }))
-    const a = (await createLog(host, { creator: owner })).logId, b = (await createLog(host, { creator: owner })).logId
-    await put(host, a, [leaf, kept], [kept.hash])
-    await put(host, b, [leaf], [])
-    // Off unless the host switches it on
-    expect(await open().service.sweepUnretainedRoots()).toEqual({ sweptNodes: 0, retainedNodes: 0 })
-    expect((await open().getContent(a, [leaf.hash])).absent).toEqual([])
-    expect(await host.service.sweepUnretainedRoots()).toMatchObject({ sweptNodes: 1 })
-    for (const service of [host, open()]) for (const logId of [a, b]) {
-      expect(await service.service.holdsContent(logId, [leaf.hash, kept.hash])).toEqual({ held: logId === a ? [kept.hash] : [] })
-      expect((await service.getContent(logId, [leaf.hash])).absent).toEqual([leaf.hash])
-      await expect(put(service, logId, [parent], [parent.hash])).rejects.toThrow(`CONTENT_UNAVAILABLE:${leaf.hash}`)
-    }
-    // Sent again to the service that swept it, it is stored again
-    await put(host, a, [leaf, parent], [parent.hash])
-    const read = await open().getContent(a, [parent.hash, leaf.hash, kept.hash])
-    expect(read.absent).toEqual([])
-    expect(read.nodes.find(n => n.hash === leaf.hash)!.encoded).toEqual(leaf.encoded)
-  })
-
-  it.each([false, true])('deleting a log takes nothing from another in the same store, and says what it left (object store: %s)', async objects => {
+  it.each([false, true])('deleting a log takes nothing from another in the same store (object store: %s)', async objects => {
     clearObjectStoreCaches()
     const owner = createLogIdentity(), identity = createLogIdentity(), bucket = createMemoryBucket().bucket
     const memory = new MemoryBytesStore()
@@ -505,42 +419,14 @@ describe('object-bytes-store', () => {
     // Uploaded to `b` in batches: no root names the first ones yet
     await put(b, leaves.slice(0, 3), [])
     const [deleted] = await Promise.all([drop(a), ...leaves.slice(3).map(leaf => put(b, [leaf], []))])
-    expect(deleted).toMatchObject({ deletedLogId: a, sweptNodes: 0, contentLeft: true })
+    expect(deleted).toMatchObject({ deletedLogId: a, deletedNodes: 0, sharedNodes: 2 })
     await put(b, [parent], [parent.hash])
     clearObjectStoreCaches()
     const read = await open().getContent(b, [parent.hash, ...leaves.map(l => l.hash)])
     expect(read.absent).toEqual([])
     for (const n of [parent, ...leaves]) expect(read.nodes.find(got => got.hash === n.hash)!.encoded).toEqual(n.encoded)
-    // The last log of the store takes its content with it
-    expect(await drop(b)).toMatchObject({ sweptNodes: 7, contentLeft: false })
+    expect(await drop(b)).toMatchObject({ deletedNodes: 7, sharedNodes: 0 })
     expect(await open().service.hasCasNode(leaves[1]!.hash)).toBe(false)
-  })
-
-  it('a service that finds content missing says so from then on, and holds it again once it is sent', async () => {
-    const owner = createLogIdentity(), identity = createLogIdentity(), store = new MemoryBytesStore(), casStore = new MemoryBytesStore()
-    const open = () => openLogServiceHost({ identity, store, casStore })
-    const node = (bytes: Uint8Array, links: string[] = []) => ({ hash: computeCasHash(bytes, links), encoded: encodeCasNode(bytes, links), partition: 'public' as const })
-    const leaf = node(Uint8Array.of(9)), parent = node(Uint8Array.of(1), [leaf.hash])
-    const { logId } = await createLog(open(), { creator: owner })
-    const put = (nodes: typeof leaf[]) => open().putContent(signHostRequest({ action: 'put_content', logId, signer: owner, issuedAtMs: Date.now(), body: { nodes, roots: [parent.hash] } }))
-    const held = async () => (await open().service.holdsContent(logId, [leaf.hash, parent.hash])).held
-    await put([leaf, parent])
-    expect(await held()).toEqual([leaf.hash, parent.hash])
-
-    // A store that fails says nothing about what it holds
-    const get = casStore.get.bind(casStore)
-    casStore.get = async key => { if (key === `cas/pub/${leaf.hash}`) throw new Error('unavailable'); return get(key) }
-    await expect(open().getContent(logId, [leaf.hash])).rejects.toThrow('unavailable')
-    expect(await held()).toEqual([leaf.hash, parent.hash])
-    casStore.get = get
-
-    await casStore.delete(`cas/pub/${leaf.hash}`)
-    expect((await open().getContent(logId, [leaf.hash])).absent).toEqual([leaf.hash])
-    expect(await held()).toEqual([])
-    await expect(put([])).rejects.toThrow(`CONTENT_UNAVAILABLE:${leaf.hash}`)
-    await put([leaf])
-    expect(await held()).toEqual([leaf.hash, parent.hash])
-    expect((await open().getContent(logId, [parent.hash, leaf.hash])).absent).toEqual([])
   })
 
   it('enforces maxBytes by what the log then holds, a write that replaces counted once', async () => {
@@ -599,6 +485,39 @@ describe('object-bytes-store', () => {
     expect(await sweep(mem.bucket, prefix, later(1))).toMatchObject({ deleted: 0 })
     expect(mem.counts()).toMatchObject({ getCount: 1, putCount: 0 })
   })
+
+  it('a device keeps a write the store was too busy to take, over a restart too, shows it as pending and sends it once', async () => {
+    clearObjectStoreCaches()
+    const mem = createMemoryBucket(), alice = createLogIdentity(), identity = createLogIdentity(), kept = new MemoryBytesStore()
+    const put = mem.bucket.put.bind(mem.bucket)
+    const host = new LogService({ identity, store: storeOf(mem.bucket, 'logs/busy/', { patienceMs: 20 }) })
+    const genesis = await createLog(host, {
+      finality: notaryPolicy(identity.publicKeyHex, { slackMs: 20, intervalMs: 0 }), creator: alice, creatorAccountId: 'alice',
+      domains: [{ domain: 'app', isDefaultDomain: true, topics: ['notes'] }],
+    })
+    const open = () => LogApplicationSession.open({ genesis, identity: alice, host, store: kept, syncIntervalMs: 100 })
+    let app = await open()
+    await app.sync()
+    const module = await app.cas.put(utf8('export default { reduce(s, tx) { return { ok: true, state: [...(s ?? []), tx.payload.text] }; }, query(s) { return s ?? []; } };'), [], 'public')
+    expect((await app.session.bindTopic({ domain: 'app', topic: 'notes', module: `cas:sha256-${module}` })).ok).toBe(true)
+    await (await app.write('notes', 'add', { text: 'before' })).finalized()
+    mem.bucket.put = async () => { throw Object.assign(new Error('Reduce your concurrent request rate for the same object'), { status: 429 }) }
+    await app.write('notes', 'add', { text: 'mine' })
+    await app.sync().catch(() => undefined)
+    expect(app.status.pendingOperations).toBe(1)
+    await app.close()
+    app = await open()
+    await app.sync().catch(() => undefined)
+    expect(app.status.pendingOperations).toBe(1)
+    expect(await app.query('notes', null)).toEqual(['before', 'mine'])
+    mem.bucket.put = put
+    // It sends it again by itself
+    await vi.waitFor(() => { expect(app.status.pendingOperations).toBe(0) }, 10_000)
+    const other = await LogApplicationSession.open({ genesis, identity: createLogIdentity(), host, store: new MemoryBytesStore(), syncIntervalMs: 0 })
+    await other.sync()
+    expect(await other.query('notes', null)).toEqual(['before', 'mine'])
+    await Promise.all([app.close(), other.close()])
+  }, 30_000)
 
   it('hosts a full LogService + LogApplicationSession over ObjectBytesStore across reopen', async () => {
     clearObjectStoreCaches()

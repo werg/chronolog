@@ -37,18 +37,34 @@ export const LogStoreKeys = {
   notice: (subscriberHex: string, logId: string, seq: number) => `notice/${subscriberHex}/${logId}/${pad(seq)}`,
   nonce: (key: string) => `nonce/${seg(key)}`,
   nonceExpiry: (staleAt: number, key: string) => `nonce-expiry/${pad(staleAt)}/${seg(key)}`,
-  rootHolder: (root: string, logId: string) => `retain/root/${root}/${logId}`,
-  rootHolders: (root: string) => `retain/root/${root}/`,
-  logRoot: (logId: string, root: string) => `retain/log/${logId}/${root}`,
-  logRoots: (logId: string) => `retain/log/${logId}/`,
-  /** Public content a participant put for the log (`putContent`): served to anyone who reads it. */
-  content: (logId: string, hash: string) => `log/${logId}/c/${hash}`,
-  /** A content root whose every node the log holds (checked once, when a fact first declares it). */
-  contentComplete: (logId: string, root: string) => `log/${logId}/cc/${root}`,
+  /** A public content node a log holds (`ContentMark`): served to anyone who reads the log. By node first, so the logs holding one stand together. */
+  content: (logId: string, hash: string) => `content/${hash}/${logId}`,
+  contentHolders: (hash: string) => `content/${hash}/`,
+  /** The content roots an entry or a checkpoint names, by who names them (`contentNamer`). */
+  contentNames: (logId: string, namer: string) => `log/${logId}/n/${namer}`,
+  /** Nodes put ahead of the root that takes them in, by when: what is still loose a day later goes (`sweepContent`). */
+  looseContent: (atMs: number, logId: string, hash: string) => `loose/${pad(atMs)}/${logId}/${hash}`,
+  /** A log's exported views (their trees and values), apart from its content: nobody fetches them by hash. */
+  viewNodes: (logId: string) => `log/${logId}/x/`,
   /** A log being restored from a replica's history (`beginRestore`), until `completeRestore`. */
   restoring: (logId: string) => `log/${logId}/restoring`,
   seq: 'service/seq',
 } as const
+
+/** Who names content: an entry, or a checkpoint for its bundle. */
+export const contentNamer = {
+  entry: (factId: string) => `e/${factId}`,
+  checkpoints: (domain: string) => `cp/${seg(domain)}/`,
+  checkpoint: (domain: string, throughMs: number) => `cp/${seg(domain)}/${pad(throughMs)}`,
+} as const
+
+/** What a log has of a content node. `LEAF` and `WHOLE`: everything under it too; a leaf links nothing. */
+export const ContentState = { NONE: 0, NODE: 1, WHOLE: 2, LEAF: 3 } as const
+/**
+ * A log's record of a content node: its `ContentState`; how many entries, checkpoints and whole nodes
+ * of the log name it; and 1 if it was put as a root that no entry has named yet, which keeps it.
+ */
+export type ContentMark = readonly [state: number, uses: number, kept: 0 | 1]
 
 export interface StoredRestore { readonly genesis: DomainLogGenesis }
 

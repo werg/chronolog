@@ -25,9 +25,6 @@ export const RESTORE_PAGE_ENTRIES = 1024
 /** The ingress rate window when a log names none. */
 export const DEFAULT_INGRESS_WINDOW_MS = 60_000
 
-/** Most roots a fork may retain when it opens. */
-export const MAX_FORK_RETAINED_ROOTS = 1024
-
 /** How far a signed service request's `issuedAtMs` may be from the service clock. */
 export const REQUEST_FRESHNESS_MS = 5 * 60_000
 

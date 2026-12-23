@@ -752,8 +752,6 @@ export async function fork(session: LogSessionBranchesAccess, options: SessionFo
         base,
       },
       ...(inheritedGroupSpecs.length > 0 ? { initialGroups: inheritedGroupSpecs } : {}),
-      // Retention follows references, not logs (§8.4): the child retains the shared root too
-      retain: [sharedStateRoot, ...(cleanForkResult ? cleanForkResult.permittedClosureRoots : [])],
     })
   }
 

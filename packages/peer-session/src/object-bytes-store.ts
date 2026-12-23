@@ -19,7 +19,7 @@
  *   runs it now and then, and after a deletion.
  */
 import { utf8 } from '@chronolog/canonical'
-import type { BytesStore } from '@chronolog/records'
+import { BYTES_STORE_CONDITIONAL_BATCH_LIMIT, type BytesStore } from '@chronolog/records'
 
 export interface ObjectStorageObject {
   readonly etag?: string
@@ -531,8 +531,8 @@ class Snapshot implements ObjectLogSnapshot {
         return true
       },
       async conditionalBatch(condition, changes) {
-        if (changes.length > 128 || new Set(changes.map(c => c.key)).size !== changes.length) throw new Error('Invalid conditional batch')
-        if (!bytesEqual(await get(condition.key), condition.expected)) return false
+        if ((condition && changes.length > BYTES_STORE_CONDITIONAL_BATCH_LIMIT) || new Set(changes.map(c => c.key)).size !== changes.length) throw new Error('Invalid conditional batch')
+        if (condition && !bytesEqual(await get(condition.key), condition.expected)) return false
         for (const { key, value } of changes) set(key, value)
         return true
       },

@@ -188,19 +188,17 @@ export interface LogServiceHost extends LogServiceApi {
 }
 
 const OPEN_LOG_SERVICE_HOST_OPTIONS = optionKeys<Parameters<typeof openLogServiceHost>[0]>()([
-  'identity', 'store', 'casStore', 'now', 'suspendedAccount', 'batchWindowMs', 'prefetch', 'autoAnchor', 'sharedContent', 'sweepContent', 'authorityCache',
+  'identity', 'store', 'now', 'suspendedAccount', 'batchWindowMs', 'prefetch', 'autoAnchor', 'sharedContent', 'authorityCache',
 ])
 
 /**
- * Host a log service over `store`, optionally keeping CAS content in `casStore`. A host
- * opened again over the same stores (a Durable Object woken from storage or a
+ * Host a log service over `store`. A host
+ * opened again over the same store (a Durable Object woken from storage or a
  * restarted process) goes on at once: each log's head records load when it is first used.
  */
 export function openLogServiceHost(options: {
   readonly identity: LogPrincipalIdentity
   readonly store: BytesStore
-  /** CAS bodies and per-log content markers (defaults to store). Must support deletion when separate. */
-  readonly casStore?: BytesStore
   readonly now?: () => number
   /** Accounts the service no longer serves on a log (see `LogService`'s `suspendedAccount`). */
   readonly suspendedAccount?: (logId: string, accountId: string) => boolean
@@ -212,8 +210,6 @@ export function openLogServiceHost(options: {
   readonly autoAnchor?: boolean
   /** Public content shared by the logs of this host, read through (see `LogService`'s `sharedContent`). */
   readonly sharedContent?: SharedContentSource
-  /** Let `sweepUnretainedRoots` delete content no log retains (default false; see `LogService`'s `sweepContent`). */
-  readonly sweepContent?: boolean
   /** Optional isolate-scoped cache of immutable `(logId, authorityRoot)` authority snapshots. */
   readonly authorityCache?: LogAuthorityCache
 }): LogServiceHost {
@@ -221,14 +217,12 @@ export function openLogServiceHost(options: {
   const service = new LogService({
     identity: options.identity,
     store: options.store,
-    ...(options.casStore !== undefined ? { casStore: options.casStore } : {}),
     ...(options.now ? { now: options.now } : {}),
     ...(options.batchWindowMs !== undefined ? { batchWindowMs: options.batchWindowMs } : {}),
     ...(options.suspendedAccount ? { suspendedAccount: options.suspendedAccount } : {}),
     ...(options.prefetch ? { prefetch: options.prefetch } : {}),
     ...(options.autoAnchor !== undefined ? { autoAnchor: options.autoAnchor } : {}),
     ...(options.sharedContent !== undefined ? { sharedContent: options.sharedContent } : {}),
-    ...(options.sweepContent !== undefined ? { sweepContent: options.sweepContent } : {}),
     ...(options.authorityCache !== undefined ? { authorityCache: options.authorityCache } : {}),
   })
   const call = async (method: LogServiceMethod | 'relaySignalFrame', args: readonly unknown[]): Promise<unknown> => {
@@ -252,7 +246,7 @@ export function openLogServiceHost(options: {
  * (an edge Worker before a page's Durable Object), and return receipts for the ones that verified.
  * The service's tier takes them (`acceptLogCallReceipts`) and does not check those signatures again;
  * every other rule it still checks itself. Only calls that carry facts are looked at
- * (`submitEntry`, `submitEntries`, `submitAuthorityFact`), and nothing at all when the call carries
+ * (`submitEntry`, `submitEntries`, `submitTogether`, `submitAuthorityFact`), and nothing at all when the call carries
  * more than `maxSignatures` signatures (default 1: one ML-DSA-65 check is about 4 ms of CPU, and an
  * edge tier may have a small CPU budget per request), so a large batch goes to the service unchecked.
  */
@@ -267,8 +261,8 @@ export function edgeCheckLogCall(method: string, args: readonly unknown[], optio
     if (encryptedEnvelope !== undefined) envelopes.push(encryptedEnvelope)
   }
   if (method === 'submitEntry') item(args[1])
-  else if (method === 'submitEntries') {
-    const items = (args[1] as { items?: unknown } | undefined)?.items
+  else if (method === 'submitEntries' || method === 'submitTogether') {
+    const items = (args[1] as Record<string, unknown> | undefined)?.[method === 'submitEntries' ? 'items' : 'entries']
     if (!Array.isArray(items)) return []
     for (const x of items) item(x)
   } else if (method === 'submitAuthorityFact') {
@@ -373,7 +367,7 @@ export function createSqlLogStorage(sql: LogSqlRunner): BytesStore {
     conditionalBatch: (condition, changes) =>
       Promise.resolve(
         atomically(() => {
-          if (!same(get(condition.key), condition.expected)) return false
+          if (condition && !same(get(condition.key), condition.expected)) return false
           for (const c of changes) {
             if (c.value === null) del(c.key)
             else put(c.key, c.value)
@@ -588,11 +582,14 @@ export interface LogServiceHandlerOptions {
   readonly maxStreamPackNodes?: number
 }
 
+/** Calls sent as CBOR, since they may carry content. */
+const CARRIES_CONTENT: ReadonlySet<string> = new Set(['putContent', 'submitEntries', 'submitTogether'])
+
 const LOG_SERVICE_HANDLER_OPTIONS = optionKeys<LogServiceHandlerOptions>()(['prefix', 'methods', 'maxBodyBytes', 'maxStreamPackBytes', 'maxStreamPackNodes'])
 
 /**
  * Serve `POST {prefix}/{method}` for each allowed method: CBOR binary (`application/cbor`) for
- * `putContent` (required) and `submitEntries`, wire JSON otherwise. `getContent` is compact `GET`-only
+ * `putContent` (required), `submitEntries` and `submitTogether`, wire JSON otherwise. `getContent` is compact `GET`-only
  * (`Accept: application/cbor`, immutable edge/browser cacheable); public `pullAfter` also accepts `GET`.
  * Unmatched paths return `null`.
  */
@@ -627,9 +624,9 @@ export function createLogServiceHandler(
     if (method === 'putContent' && !isCbor) {
       return reply(415, { error: 'LOG_CONTENT_CBOR_REQUIRED: putContent requires Content-Type: application/cbor' })
     }
-    // Allow one 4 MiB node, its link envelope, and signed root list (or inline submitEntries content).
+    // Allow one 4 MiB node, its link envelope, and signed root list (or the content sent with entries).
     // Explicit deployment limits still take precedence for every method.
-    const maxBody = options?.maxBodyBytes ?? (method === 'putContent' || method === 'submitEntries' ? 6 * 1024 * 1024 : LOG_SERVICE_MAX_BODY_BYTES)
+    const maxBody = options?.maxBodyBytes ?? (CARRIES_CONTENT.has(method) || method === 'openLog' ? 6 * 1024 * 1024 : LOG_SERVICE_MAX_BODY_BYTES)
     const declaredHeader = request.headers.get('content-length')
     if (declaredHeader !== null) {
       const declared = Number(declaredHeader)
@@ -1146,7 +1143,7 @@ export function connectLogService(
   const call = async (method: LogServiceMethod, args: readonly unknown[]): Promise<unknown> => {
     let trimmed = args.length
     while (trimmed > 0 && args[trimmed - 1] === undefined) trimmed--
-    if (method === 'submitEntry' || method === 'submitEntries' || method === 'submitAuthorityFact') writes += 1
+    if (method === 'submitEntry' || method === 'submitEntries' || method === 'submitTogether' || method === 'submitAuthorityFact') writes += 1
     const options3 = args[3] as { reader?: unknown } | undefined
     const unsigned = options3 === undefined || (options3 !== null && typeof options3 === 'object' && options3.reader === undefined)
     const publicPull = method === 'pullAfter' && unsigned
@@ -1236,7 +1233,7 @@ export function connectLogService(
     let response: Response
     let payload: string | Uint8Array
     try {
-      const cborPost = method === 'putContent' || method === 'submitEntries'
+      const cborPost = CARRIES_CONTENT.has(method)
       if (cborPost) {
         response = await doFetch(`${base}/${method}`, {
           method: 'POST', cache: 'no-store',

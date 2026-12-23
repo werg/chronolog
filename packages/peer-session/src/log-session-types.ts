@@ -465,13 +465,25 @@ export interface LogServiceInfo {
 /** A genesis the creator built (`createLog`), with the signed authority facts that settle with it. */
 export interface OpenLogParams {
   readonly genesis: DomainLogGenesis
-  /** The creator's authority facts (say, `group_epoch` for its first key groups), settled in order. */
-  readonly facts?: readonly SignedFact[]
-  /** Lockboxes of the epochs those facts start; kept with the last fact. */
-  readonly lockboxes?: readonly GroupLockbox[]
-  /** Roots a fork keeps so they outlive its parent log (at most `MAX_FORK_RETAINED_ROOTS`). */
-  readonly retain?: readonly string[]
+  /** The log's first entries (say, the `group_epoch` of its first key groups, then what it seals under it), stored with it or not at all. */
+  readonly entries?: readonly JointEntry[]
+  /** Content those entries name. */
+  readonly content?: PutContentRequest
 }
+
+/** One entry of a joint write (`LogService.submitTogether`), of any domain, `authority` too. */
+export interface JointEntry {
+  readonly domain: string
+  readonly publicFact?: SignedFact
+  readonly encryptedEnvelope?: EncryptedFactEnvelope
+  /** Lockboxes of the epochs an authority fact starts or lists. */
+  readonly lockboxes?: readonly GroupLockbox[]
+}
+
+/** All entries of a joint write as stored, in order; or which one was refused and why, and nothing is stored. */
+export type SubmitTogetherResult =
+  | { readonly ok: true; readonly entries: readonly StoredLogEntry[] }
+  | { readonly ok: false; readonly index: number; readonly refusal: Extract<SubmitEntryResult | AuthorityFactResult, { readonly ok: false }> }
 
 /** The key of an epoch a `group_epoch` assertion starts, with this member's pseudonym seed of it (`LogSession.submitAuthority`'s `epochKeys`). */
 export interface StartingEpochKey {

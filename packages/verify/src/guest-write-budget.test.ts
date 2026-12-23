@@ -157,11 +157,16 @@ async function runScenario(transport: 'direct' | 'http', s: Scenario, steps: rea
     return api.putContent(signHostRequest({ action: 'put_content', logId, issuedAtMs: clock.ms, signer,
       body: { nodes, roots, ...(credential === null ? {} : { credential: { accountId: credential.accountId, ...credential.attestation } }) } }))
   }
-  /** A node a member stored for the log without retaining it: a guest's roots-only batch may retain it. */
+  /** Whether the log keeps a node put as a root (its `ContentMark`). */
+  const keptRoot = async (hash: string) => {
+    const mark = await service.store.get(`content/${hash}/${logId}`)
+    return mark !== null && (JSON.parse(new TextDecoder().decode(mark)) as number[])[2] === 1
+  }
+  /** A node a member stored for the log without keeping it: a guest's roots-only batch may have it kept. */
   const unretained = async (): Promise<string> => {
     const n = freshNode()
     await expect(putContent(owner, null, [n], [])).resolves.toEqual({ stored: 1 })
-    expect(await service.getRootRefCount(n.hash)).toBe(0)
+    expect(await keptRoot(n.hash)).toBe(false)
     return n.hash
   }
   const stored = async (hash: string) => (await service.cas.get(hash, 'public')) !== null
@@ -225,7 +230,7 @@ async function runScenario(transport: 'direct' | 'http', s: Scenario, steps: rea
         if (want.ok) {
           await expect(upload).resolves.toEqual({ stored: nodes.length })
           for (const n of nodes) expect(await stored(n.hash)).toBe(true)
-          for (const r of roots) expect(await service.getRootRefCount(r)).toBe(1)
+          for (const r of roots) expect(await keptRoot(r)).toBe(true)
           trace.push(`g${st.guest} ${st.shape}`)
           continue
         }
@@ -234,7 +239,7 @@ async function runScenario(transport: 'direct' | 'http', s: Scenario, steps: rea
       }
       // Refused (or empty): nothing stored, nothing retained
       for (const n of nodes) expect(await stored(n.hash)).toBe(false)
-      for (const r of roots) expect(await service.getRootRefCount(r)).toBe(0)
+      for (const r of roots) expect(await keptRoot(r)).toBe(false)
     }
   }
   return trace

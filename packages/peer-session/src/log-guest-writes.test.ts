@@ -450,7 +450,7 @@ describe('guest writes: writing to a public log without joining it', () => {
     const hash = await first.cas.put(new TextEncoder().encode('after two facts'), [], 'public')
     await expect(first.session.publishContent([hash])).rejects.toThrow(/CONTENT_RATE_LIMITED:INGRESS_RATE_LIMITED/u)
     expect(await host.cas.get(hash, 'public')).toBeNull()
-    expect(await host.getRootRefCount(hash)).toBe(0)
+    expect(await host.holdsContent(genesis.logId, [hash])).toEqual({ held: [] })
 
     // Content first: two uploads use another key's upload budget, and leave its facts theirs (an
     // upload is no part of the log, so no replica could count it against a fact)

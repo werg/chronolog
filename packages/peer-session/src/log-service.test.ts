@@ -599,7 +599,7 @@ describe('hosted log service', () => {
     expect((await host.genesisOf(genesis.logId)).logId).toBe(genesis.logId)
   })
 
-  it('routes CAS and content markers off SQLite and signed reads never touch SQLite nonces', async () => {
+  it('signed reads never touch SQLite nonces, nor write anything', async () => {
     const db = new DatabaseSync(':memory:')
     db.exec(LOG_STORAGE_SCHEMA_SQL)
     const keys: string[] = [], sweepRows: number[] = []
@@ -613,9 +613,7 @@ describe('hosted log service', () => {
       },
       run(sql, params) { writes++; keys.push(String(params[0])); db.prepare(sql).run(...params) },
     })
-    const blobs = new MemoryBytesStore()
-    const casStore = { get: blobs.get.bind(blobs), put: blobs.put.bind(blobs), delete: blobs.delete.bind(blobs) }
-    const host = openLogServiceHost({ identity: createLogIdentity(), store, casStore })
+    const host = openLogServiceHost({ identity: createLogIdentity(), store })
     const owner = createLogIdentity()
     try {
       const { logId } = await createLog(host, { creator: owner })
@@ -627,12 +625,10 @@ describe('hosted log service', () => {
       expect(sweepRows).toEqual([0, 0])
       expect(await host.service.hasCasNode(hash)).toBe(true)
       expect((await host.getContent(logId, [hash])).nodes).toHaveLength(1)
-      expect(await blobs.keys(`log/${logId}/c/`)).toEqual([`log/${logId}/c/${hash}`])
       const publicFact = signFact({ v: 1, author: owner.publicKey, authorTime: signed.issuedAtMs, target: { kind: 'log', logId }, label: 'public',
         parts: [{ kind: 'command', topic: 'app', command: 'add', input: { ref: `cas:sha256-${hash}` } }], content: [hash] }, owner.signingSeed)
       expect((await host.submitEntry(logId, { domain: 'public', publicFact })).ok).toBe(true)
       expect(await host.holdsContent(logId, [hash])).toEqual({ held: [hash] })
-      expect(await blobs.keys(`log/${logId}/c/`)).toEqual([`log/${logId}/c/${hash}`])
       await publishCheckpointClaim(host, logId, { domain: 'public', throughMs: signed.issuedAtMs, stateRoot: hash, signer: owner, bundle: { refs: [hash], roots: [hash] } })
       const readStart = keys.length
       writes = 0
@@ -650,9 +646,7 @@ describe('hosted log service', () => {
       await host.listLockboxes(logId, signHostRequest({ ...signed, action: 'list_lockboxes', body: { recipientHex: owner.publicKeyHex } }))
       expect(writes).toBe(0)
       expect(keys.slice(readStart).filter(k => k.startsWith('nonce'))).toEqual([])
-      expect(await host.service.sweepUnretainedRoots()).toMatchObject({ sweptNodes: 0 })
-      await host.deleteLog(signHostRequest({ ...signed, action: 'delete_log', body: {} }))
-      expect(keys.filter(k => k.startsWith('cas/') || /\/cc?\//u.test(k))).toEqual([])
+      expect(await host.deleteLog(signHostRequest({ ...signed, action: 'delete_log', body: {} }))).toMatchObject({ deletedNodes: 1 })
     } finally { db.close() }
   })
 
@@ -673,9 +667,9 @@ describe('hosted log service', () => {
     expect(await host.getContent(other.logId, [hash])).toEqual({ nodes: [], absent: [hash] })
   })
 
-  it('rolls back external content grants when the metadata commit fails', async () => {
-    const store = new MemoryBytesStore(), casStore = new MemoryBytesStore(), owner = createLogIdentity()
-    const host = openLogServiceHost({ identity: createLogIdentity(), store, casStore })
+  it('a failed commit leaves neither content nor a word of it', async () => {
+    const store = new MemoryBytesStore(), owner = createLogIdentity()
+    const host = openLogServiceHost({ identity: createLogIdentity(), store })
     const { logId } = await createLog(host, { creator: owner })
     const node = (byte: number) => {
       const bytes = Uint8Array.of(byte)
@@ -684,38 +678,20 @@ describe('hosted log service', () => {
     const keep = node(1), fresh = node(2)
     const put = (nodes: typeof keep[]) => signHostRequest({ action: 'put_content', logId, signer: owner, issuedAtMs: Date.now(), body: { nodes, roots: nodes.map(n => n.hash) } })
     await host.putContent(put([keep]))
-    // Start the read before publication. Let its storage reply observe the
-    // external grant while the metadata commit can still fail.
-    const marker = LogStoreKeys.content(logId, fresh.hash)
-    const original = casStore.get.bind(casStore)
-    let started!: () => void
-    const reading = new Promise<void>(resolve => { started = resolve })
-    let release!: (value: Uint8Array | null) => void
-    const pending = new Promise<Uint8Array | null>(resolve => { release = resolve })
-    let pause = true
-    casStore.get = async key => {
-      if (!pause || key !== marker) return original(key)
-      pause = false
-      started()
-      return pending
-    }
-    const overlapping = host.getContent(logId, [fresh.hash])
-    await reading
-    vi.spyOn(store, 'putMany').mockImplementationOnce(async () => {
-      const transient = await original(marker)
-      expect(transient).not.toBeNull()
-      release(transient)
-      throw new Error('metadata unavailable')
+    vi.spyOn(store, 'conditionalBatch').mockImplementationOnce(async () => {
+      // A read while the commit is on its way sees what is stored
+      expect((await store.keys('content/')).length).toBe(1)
+      throw new Error('store unavailable')
     })
     const retry = put([keep, fresh])
-    await expect(host.putContent(retry)).rejects.toThrow('metadata unavailable')
-    expect(await overlapping).toEqual({ nodes: [], absent: [fresh.hash] })
+    await expect(host.putContent(retry)).rejects.toThrow('store unavailable')
     expect(await host.getContent(logId, [keep.hash, fresh.hash])).toMatchObject({ nodes: [keep], absent: [fresh.hash] })
+    expect(await store.get(`cas/pub/${fresh.hash}`)).toBeNull()
     await host.putContent(retry)
     expect((await host.getContent(logId, [fresh.hash])).absent).toEqual([])
     await host.deleteLog(signHostRequest({ action: 'delete_log', logId, signer: owner, issuedAtMs: Date.now(), body: {} }))
-    expect(await casStore.keys(`log/${logId}/`)).toEqual([])
-    expect(await casStore.keys('cas/pub/')).toEqual([])
+    expect(await store.keys(`log/${logId}/`)).toEqual([`log/${logId}/meta`])
+    expect([...await store.keys('cas/'), ...await store.keys('content/')]).toEqual([])
   })
 
   it('sweeps at most 64 expired SQL nonce rows without discarding renewed nonces', async () => {
@@ -1397,18 +1373,17 @@ it('marks internal Merkle subtrees complete so a cold CoW writer only uploads di
   for (let b = 0; b < 15; b++) expect(toSend).not.toContain(branches[b])
 })
 
-it('reads prior CAS keys in parallel via getMany during #commitWithCas instead of sequential get calls', async () => {
+it('reads what a log has of the nodes of an upload together', async () => {
   const owner = createLogIdentity()
   const store = new MemoryBytesStore()
-  const rawCas = new MemoryBytesStore()
   let getManyCalls = 0
   let getManyMaxBatch = 0
-  ;(rawCas as { getMany?: (ks: readonly string[]) => Promise<(Uint8Array | null)[]> }).getMany = ks => {
+  ;(store as { getMany?: (ks: readonly string[]) => Promise<(Uint8Array | null)[]> }).getMany = ks => {
     getManyCalls++
     getManyMaxBatch = Math.max(getManyMaxBatch, ks.length)
-    return Promise.all(ks.map(k => rawCas.get(k)))
+    return Promise.all(ks.map(k => store.get(k)))
   }
-  const host = new LogService({ identity: createLogIdentity(), store, casStore: rawCas })
+  const host = new LogService({ identity: createLogIdentity(), store })
   const { logId } = await createLog(host, {
     creator: owner, creatorAccountId: 'owner',
     domains: [{ domain: 'app', isDefaultDomain: true, topics: ['os'] }],
@@ -1517,7 +1492,7 @@ it('serves unsigned cold-start boot over cacheable GET and keeps signed/cursor b
   expect(badCursor.status).toBe(400)
 })
 
-it('reads sharedContent before touching per-log casStore in LogService.getContent', async () => {
+it('reads sharedContent before the log\'s own store in LogService.getContent', async () => {
   const { parentLogSharedContentSource } = await import('./log-service.js')
   const parentStore = new MemoryBytesStore()
   const parentHost = new LogService({ identity: createLogIdentity(), store: parentStore })
@@ -1538,15 +1513,13 @@ it('reads sharedContent before touching per-log casStore in LogService.getConten
     signer: owner,
   }))
   const childStore = new MemoryBytesStore()
-  const childCasStore = new MemoryBytesStore()
   let childCasGets = 0
-  const origGet = childCasStore.get.bind(childCasStore)
-  childCasStore.get = async k => { childCasGets++; return origGet(k) }
+  const origGet = childStore.get.bind(childStore)
+  childStore.get = async k => { childCasGets++; return origGet(k) }
   const childHost = new LogService({
     identity: createLogIdentity(),
     store: childStore,
-    casStore: childCasStore,
-    sharedContent: parentLogSharedContentSource({ logId: parent.logId, casStore: parentStore }),
+    sharedContent: parentLogSharedContentSource({ logId: parent.logId, store: parentStore }),
   })
   const child = await createLog(childHost, { creator: owner, domains: [{ domain: 'app', isDefaultDomain: true, topics: ['os'] }] })
   childCasGets = 0
