@@ -1,19 +1,20 @@
-//! The nodes of a tree as bytes, whole or in part. The proof of one path is the witness that opens one path. Its form is a byte (1 with salts, 0
-//! without), then the tree from the top, every part before what is inside it. Numbers are little-endian:
+//! The nodes of a tree as bytes, whole or in part (docs/STATE_TREE.md §8.7). The proof of one path is the witness that opens one path. Its form is a
+//! byte (0 public, 1 private), then the tree from the top, every part before what is inside it. Numbers are little-endian:
 //!
 //! ```text
-//! 0 stub    digest                            a part that is not opened
-//! 1 value   [salt] length (4) bytes           2 record  64 bytes
-//! 3 map     count (8) [salt] part of a map    4 list    count (8) [salt] part of a list, unless empty
-//! 5 text    count (8) [salt] root             6 bytes   the same
-//!
-//! part of a map:   0 stub | 7 empty | 8 leaf: place, what it holds | 9 inner: left part, right part
-//! part of a list:  0 stub | 9 inner: left part, right part unless it lies past the end | at the bottom what the item is
+//! a place:         0 digest                          not opened
+//!                  1 [salt] length (4) bytes         a plain value
+//!                  2 [salt] 64 bytes                 a record
+//!                  3 [salt] count (8) part of a map
+//!                  4 [salt] count (8) part of a list, unless empty
+//!                  5 [salt] count (8) root           a long text; 6 the same for bytes
+//! part of a map:   0 digest | 7 empty | 8 place of the key, then a place | 9 left part, right part
+//! part of a list:  0 digest | 9 left part, right part unless it lies past the end | at the bottom a place
 //! ```
 
-use crate::layout::{self, Kind, Salt, Salted, PIECE};
-use crate::store::{Body, Id, Long, Store, NONE};
-use crate::{cbor, Digest, Error, Result, EMPTY};
+use crate::layout::{self, Kind, MAX_COUNT, MAX_DEPTH, PIECE};
+use crate::store::{Body, Id, Long, Recording, Store, NONE};
+use crate::{cbor, room, Digest, Error, Result, EMPTY};
 use alloc::boxed::Box;
 use alloc::vec::Vec;
 
@@ -30,8 +31,6 @@ const INNER: u8 = 9;
 
 /// A place has 256 bits, so no path through one map is longer, whatever keys other people choose.
 const MAP_LEVELS: usize = 256;
-/// The most containers inside each other, as in any value.
-const MAX_CONTAINERS: u32 = cbor::MAX_NESTING;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Limits {
@@ -41,26 +40,26 @@ pub struct Limits {
 
 impl Limits {
     /// The most that a witness for some paths can take, from what is asked alone: how many keys are looked up in maps, how many levels the lists on
-    /// the way have (`layout::depth` of each count), and how many bytes the plain values have that are read. It holds for reading, for showing that nothing is
+    /// the way have (`layout::depth` of each count), and how many bytes the plain values have in which paths end. It holds for reading, for showing that nothing is
     /// there, for setting and for removing, whatever anybody else keeps beside those places. So a longer witness was not needed, and nobody can make an honest
     /// one be refused. Paths to the same map share nodes, which only makes the witness smaller.
     pub const fn of(paths: usize, map_keys: usize, list_items: usize, list_levels: usize, value_bytes: usize) -> Self {
         // A level: the inner node, and the digest of the part beside it
         const LEVEL: usize = 1 + 33;
-        // The end: an entry's place, then up to two parts that a removal or an empty place has to show
-        const END: usize = 33 + 3 * 33 + 2;
-        // The form, and a container with its count and salt
-        const TOP: usize = 1 + 8 + 16;
-        // What a path ends in: a value with its salt and size, a record, or a closed container
-        const LAST: usize = 1 + 64;
+        // A map or list with its salt and count
+        const TOP: usize = 1 + 32 + 8;
+        // The entry a key ends in, before its value; and the one beside it that a removal has to show, in place of its digest
+        const END: usize = 33 + 33;
+        // What a path ends in: a record with its salt. All else but a plain value's bytes is shorter
+        const LAST: usize = 1 + 32 + 64;
         Self {
-            bytes: 1 + map_keys * (TOP + MAP_LEVELS * LEVEL + END) + list_items * TOP + list_levels * LEVEL + paths * (TOP + LAST) + value_bytes,
-            nodes: map_keys * (2 * MAP_LEVELS + 6) + list_items + 2 * list_levels + 2 * paths,
+            bytes: 1 + map_keys * (TOP + MAP_LEVELS * LEVEL + END) + list_items * TOP + list_levels * LEVEL + paths * LAST + value_bytes,
+            nodes: map_keys * (2 * MAP_LEVELS + 4) + list_items + 2 * list_levels + 2 * paths,
         }
     }
 }
 
-/// What a state has at a path.
+/// What a state has at a path. The digest is that of the place, so in a private state its blind.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Answer<'a> {
     Nothing,
@@ -79,9 +78,13 @@ impl Store {
             return Ok(Answer::Nothing);
         }
         let digest = self.digest(node);
-        Ok(match self.body(node) {
+        let content = match *self.body(node) {
+            Body::Blind { content, .. } => content,
+            _ => node,
+        };
+        Ok(match self.body(content) {
             Body::Short { size, bytes } => Answer::Value(digest, &bytes[..*size as usize]),
-            Body::Value { bytes, .. } => Answer::Value(digest, bytes),
+            Body::Value(bytes) => Answer::Value(digest, bytes),
             Body::Record(bytes) => Answer::Record(digest, bytes),
             Body::Map { count, .. } => Answer::Container(digest, Kind::Map, *count),
             Body::List { count, .. } => Answer::Container(digest, Kind::List, *count),
@@ -95,14 +98,14 @@ impl Store {
         if witness.len() > limits.bytes {
             return Err(Error::Witness("it has too many bytes"));
         }
-        let salted = match witness.first() {
+        let private = match witness.first() {
             Some(0) => false,
             Some(1) => true,
             _ => return Err(Error::Witness("unknown form")),
         };
         let tree = self.change(|store| {
-            let mut reader = Reader { store, input: witness, at: 1, salted, nodes: limits.nodes, containers: 0, entries: 0, stubs: false };
-            let tree = reader.tag().and_then(|tag| reader.node(tag))?;
+            let mut reader = Reader { store, input: witness, at: 1, private, nodes: limits.nodes };
+            let tree = reader.tag().and_then(|tag| reader.place(tag, 0))?;
             need(reader.at == witness.len(), "something follows its end")?;
             Ok(tree)
         })?;
@@ -113,25 +116,40 @@ impl Store {
         Ok(tree)
     }
 
-    /// From here on, notes what is looked into.
+    /// From here on, notes what is looked into. One recording may lie inside another, which then has all of it too.
     pub fn start_recording(&mut self) {
-        self.seen = Some(alloc::vec![false; self.bodies.len()]);
+        self.recordings.push(Recording::default());
     }
 
-    /// The witness for all that was looked into below `tree` since `start_recording`.
-    pub fn recorded(&mut self, tree: Id, salted: Option<&Salted>) -> Vec<u8> {
-        let seen = self.seen.take().unwrap_or_default();
-        let mut writer = Writer { store: self, seen, out: alloc::vec![salted.is_some() as u8] };
-        writer.node(tree, salted);
-        writer.out
+    /// Ends the recording: the witness for all that was looked into below `tree`. If it shows neighbours in a private state, only with `neighbours`.
+    pub fn recorded(&mut self, tree: Id, neighbours: bool) -> Result<Vec<u8>> {
+        let recording = self.recordings.pop().unwrap_or_default();
+        let private = self.private(tree);
+        let witness = if private && recording.neighbours && !neighbours {
+            Err(Error::Neighbour)
+        } else {
+            let mut writer = Writer { store: self, seen: &recording.seen, out: Vec::new() };
+            writer.put(&[private as u8]).and_then(|()| writer.place(tree)).map(|()| writer.out)
+        };
+        if let Some(outer) = self.recordings.last_mut() {
+            outer.neighbours |= recording.neighbours;
+            if let Some(more) = recording.seen.len().checked_sub(outer.seen.len()) {
+                room(&mut outer.seen, more)?;
+                outer.seen.resize(recording.seen.len(), false);
+            }
+            for (outer, inner) in outer.seen.iter_mut().zip(&recording.seen) {
+                *outer |= inner;
+            }
+        }
+        witness
     }
 
     /// The proof of what the tree has at `path`.
-    pub fn prove(&mut self, tree: Id, path: &[Vec<u8>], salted: Option<&Salted>) -> Result<Vec<u8>> {
+    pub fn prove(&mut self, tree: Id, path: &[Vec<u8>], neighbours: bool) -> Result<Vec<u8>> {
         self.start_recording();
         let found = self.get(tree, path).map(|_| ());
-        let proof = self.recorded(tree, salted);
-        found.map(|()| proof)
+        let proof = self.recorded(tree, neighbours);
+        found.and(proof)
     }
 }
 
@@ -141,7 +159,7 @@ fn need(ok: bool, reason: &'static str) -> Result<()> {
 
 struct Writer<'a> {
     store: &'a Store,
-    seen: Vec<bool>,
+    seen: &'a [bool],
     out: Vec<u8>,
 }
 
@@ -149,90 +167,100 @@ impl Writer<'_> {
     fn seen(&self, id: Id) -> bool {
         self.seen.get(id as usize).copied().unwrap_or(false)
     }
-    fn stub(&mut self, id: Id) {
-        self.out.push(STUB);
-        self.out.extend_from_slice(&self.store.digest(id));
+    fn put(&mut self, bytes: &[u8]) -> Result<()> {
+        room(&mut self.out, bytes.len())?;
+        self.out.extend_from_slice(bytes);
+        Ok(())
+    }
+    fn stub(&mut self, id: Id) -> Result<()> {
+        self.put(&[STUB])?;
+        self.put(&self.store.digest(id))
     }
 
-    fn node(&mut self, id: Id, salts: Option<&Salted>) {
+    fn place(&mut self, id: Id) -> Result<()> {
         if !self.seen(id) {
             return self.stub(id);
         }
-        let container = |out: &mut Vec<u8>, tag: u8, count: u64| {
-            out.push(tag);
-            out.extend_from_slice(&count.to_le_bytes());
-            out.extend(salts.iter().flat_map(|s| s.salt));
+        let (content, salt) = match self.store.body(id) {
+            Body::Blind { content, salt } => (*content, &salt[..]),
+            _ => (id, &[][..]),
         };
-        let value = |out: &mut Vec<u8>, bytes: &[u8]| {
-            out.push(VALUE);
-            out.extend(salts.iter().flat_map(|s| s.salt));
-            out.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
-            out.extend_from_slice(bytes);
+        let tag = match self.store.body(content) {
+            Body::Short { .. } | Body::Value(_) => VALUE,
+            Body::Record(_) => RECORD,
+            Body::Map { .. } => MAP,
+            Body::List { .. } => LIST,
+            Body::Long(long) => if long.kind == Kind::Text { TEXT } else { BYTES },
+            _ => return self.stub(id),
         };
-        match self.store.body(id) {
-            Body::Short { size, bytes } => value(&mut self.out, &bytes[..*size as usize]),
-            Body::Value { bytes, .. } => value(&mut self.out, bytes),
-            Body::Record(bytes) => {
-                self.out.push(RECORD);
-                self.out.extend_from_slice(&**bytes);
-            }
+        self.put(&[tag])?;
+        self.put(salt)?;
+        match self.store.body(content) {
+            Body::Short { size, bytes } => self.value(&bytes[..*size as usize]),
+            Body::Value(bytes) => self.value(bytes),
+            Body::Record(bytes) => self.put(&**bytes),
             Body::Long(long) => {
-                container(&mut self.out, if long.kind == Kind::Text { TEXT } else { BYTES }, long.count);
-                self.out.extend_from_slice(&long.root);
+                self.put(&long.count.to_le_bytes())?;
+                self.put(&long.root)
             }
-            Body::Map { root, count, .. } => {
-                container(&mut self.out, MAP, *count);
-                self.map(*root, salts);
+            Body::Map { root, count } => {
+                self.put(&count.to_le_bytes())?;
+                self.map(*root)
             }
-            Body::List { root, count, .. } => {
-                container(&mut self.out, LIST, *count);
-                if *root != NONE {
-                    self.list(*root, layout::depth(*count), 0, salts);
-                }
+            Body::List { root, count } => {
+                self.put(&count.to_le_bytes())?;
+                if *root == NONE { Ok(()) } else { self.list(*root, layout::depth(*count)) }
             }
-            _ => self.stub(id),
+            _ => Ok(()),
         }
+    }
+    fn value(&mut self, bytes: &[u8]) -> Result<()> {
+        self.put(&(bytes.len() as u32).to_le_bytes())?;
+        self.put(bytes)
     }
 
     /// A map can be 256 levels deep, so no part calls for the next one here.
-    fn map(&mut self, root: Id, salts: Option<&Salted>) {
+    fn map(&mut self, root: Id) -> Result<()> {
         // `opened`: the part beside it is empty, so it has to show that it is no single entry
         let mut parts = alloc::vec![(root, false)];
         while let Some((id, opened)) = parts.pop() {
             if id == NONE {
-                self.out.push(NOTHING);
+                self.put(&[NOTHING])?;
                 continue;
             }
             match self.store.body(id) {
                 Body::MapInner { left, right } if opened || self.seen(id) => {
-                    self.out.push(INNER);
+                    self.put(&[INNER])?;
                     parts.push((*right, *left == NONE));
                     parts.push((*left, *right == NONE));
                 }
                 Body::Leaf { value, place } if self.seen(id) => {
-                    self.out.push(LEAF);
-                    self.out.extend_from_slice(place);
-                    self.node(*value, salts.map(|s| s.member(place)).as_ref());
+                    self.put(&[LEAF])?;
+                    self.put(place)?;
+                    self.place(*value)?;
                 }
-                _ => self.stub(id),
+                _ => self.stub(id)?,
             }
         }
+        Ok(())
     }
 
-    fn list(&mut self, id: Id, level: u32, start: u64, salts: Option<&Salted>) {
-        if level == 0 {
-            return self.node(id, salts.map(|s| s.item(start)).as_ref());
-        }
-        match self.store.body(id) {
-            Body::ListInner { left, right, .. } if self.seen(id) => {
-                self.out.push(INNER);
-                self.list(*left, level - 1, start, salts);
-                if *right != NONE {
-                    self.list(*right, level - 1, start + (1 << (level - 1)), salts);
+    fn list(&mut self, root: Id, depth: u32) -> Result<()> {
+        let mut parts = alloc::vec![(root, depth)];
+        while let Some((id, level)) = parts.pop() {
+            match self.store.body(id) {
+                _ if level == 0 => self.place(id)?,
+                Body::ListInner { left, right, .. } if self.seen(id) => {
+                    self.put(&[INNER])?;
+                    if *right != NONE {
+                        parts.push((*right, level - 1));
+                    }
+                    parts.push((*left, level - 1));
                 }
+                _ => self.stub(id)?,
             }
-            _ => self.stub(id),
         }
+        Ok(())
     }
 }
 
@@ -240,17 +268,13 @@ struct Reader<'a> {
     store: &'a mut Store,
     input: &'a [u8],
     at: usize,
-    salted: bool,
+    private: bool,
     nodes: usize,
-    /// The containers that are open.
-    containers: u32,
-    /// Entries seen in the map being read, and whether a part of it is a stub (which has at least one).
-    entries: u64,
-    stubs: bool,
 }
 
-impl Reader<'_> {
-    fn take(&mut self, size: usize) -> Result<&[u8]> {
+/// Places call for the places in them, at most 256 deep. The parts of one map or list do not: together they could be many times that.
+impl<'a> Reader<'a> {
+    fn take(&mut self, size: usize) -> Result<&'a [u8]> {
         let to = self.at.checked_add(size).filter(|to| *to <= self.input.len());
         let to = to.ok_or(Error::Witness("it ends too early"))?;
         let bytes = &self.input[self.at..to];
@@ -265,71 +289,61 @@ impl Reader<'_> {
     fn digest(&mut self) -> Result<Digest> {
         Ok(self.take(32)?.try_into().unwrap())
     }
-    fn count(&mut self) -> Result<u64> {
-        let n = u64::from_le_bytes(self.take(8)?.try_into().unwrap());
-        // JavaScript counts no further
-        need(n < 1 << 53, "a number is too large")?;
-        Ok(n)
-    }
-    fn salt(&mut self) -> Result<Option<Salt>> {
-        Ok(if self.salted { Some(self.take(16)?.try_into().unwrap()) } else { None })
-    }
     fn stub(&mut self) -> Result<Id> {
         let digest = self.digest()?;
         need(digest != EMPTY, "an empty part is written out")?;
-        Ok(self.store.add_known(Body::Stub, digest))
+        self.store.add_known(Body::Stub { private: self.private }, digest)
     }
-    fn node(&mut self, tag: u8) -> Result<Id> {
-        match tag {
-            STUB => return self.stub(),
+
+    /// A place `depth` steps below the root.
+    fn place(&mut self, tag: u8, depth: usize) -> Result<Id> {
+        if tag == STUB {
+            return self.stub();
+        }
+        need(tag <= BYTES, "unknown part")?;
+        let salt = if self.private { Some(self.digest()?) } else { None };
+        let content = match tag {
             VALUE => {
-                let salt = self.salt()?;
                 let size = u32::from_le_bytes(self.take(4)?.try_into().unwrap()) as usize;
-                let at = self.at;
-                self.take(size)?;
-                let input = self.input;
-                let bytes = &input[at..at + size];
+                let bytes = self.take(size)?;
                 need(cbor::plain(bytes) && !long(bytes), "a value is not written as a plain value is")?;
-                return Ok(self.store.plain(bytes, salt));
+                self.store.plain(bytes)?
             }
             RECORD => {
                 let bytes: [u8; 64] = self.take(64)?.try_into().unwrap();
-                return Ok(self.store.add(Body::Record(Box::new(bytes))));
+                self.store.add(Body::Record(Box::new(bytes)))?
             }
-            MAP | LIST | TEXT | BYTES => {}
-            _ => return Err(Error::Witness("unknown part")),
+            _ => self.container(tag, depth)?,
+        };
+        match salt {
+            Some(salt) => self.store.add(Body::Blind { content, salt }),
+            None => Ok(content),
         }
-        self.containers += 1;
-        need(self.containers <= MAX_CONTAINERS, "it is nested too deep")?;
-        let count = self.count()?;
-        let salt = self.salt()?;
+    }
+
+    fn container(&mut self, tag: u8, depth: usize) -> Result<Id> {
+        let count = u64::from_le_bytes(self.take(8)?.try_into().unwrap());
+        need(count <= MAX_COUNT, "a number is too large")?;
+        need(count == 0 || depth < MAX_DEPTH || matches!(tag, TEXT | BYTES), "it is nested too deep")?;
         let body = match tag {
-            MAP => {
-                let outer = (core::mem::take(&mut self.entries), core::mem::take(&mut self.stubs));
-                let root = self.map()?;
-                need(if self.stubs { count >= self.entries } else { count == self.entries }, "a count is wrong")?;
-                (self.entries, self.stubs) = outer;
-                Body::Map { root, count, salt: salt.map(Box::new) }
-            }
-            LIST => {
-                let root = if count == 0 { NONE } else { self.list(layout::depth(count), 0, count)? };
-                Body::List { root, count, salt: salt.map(Box::new) }
-            }
+            MAP => Body::Map { root: self.map(count, depth)?, count },
+            LIST => Body::List { root: if count == 0 { NONE } else { self.list(count, depth)? }, count },
             _ => {
                 need(count > PIECE as u64, "a short text or byte string is cut in pieces")?;
                 let kind = if tag == TEXT { Kind::Text } else { Kind::Bytes };
-                Body::Long(Box::new(Long { kind, count, root: self.digest()?, salt }))
+                Body::Long(Box::new(Long { kind, count, root: self.digest()? }))
             }
         };
-        self.containers -= 1;
-        Ok(self.store.add(body))
+        self.store.add(body)
     }
 
-    /// The parts of one map. It can be 256 levels deep, so no part calls for the next one here.
-    fn map(&mut self) -> Result<Id> {
+    /// The parts of one map.
+    fn map(&mut self, count: u64, depth: usize) -> Result<Id> {
         // The inner nodes that are open, each with its left part once that is read, and the turns that lead here
         let mut open: Vec<Option<Id>> = Vec::new();
         let mut turns: Digest = [0; 32];
+        // Entries, and whether a part is closed, which has at least one
+        let (mut entries, mut stubs) = (0, false);
         loop {
             let mut part = match self.tag()? {
                 NOTHING => NONE,
@@ -339,23 +353,28 @@ impl Reader<'_> {
                     continue;
                 }
                 STUB => {
-                    self.entries += 1;
-                    self.stubs = true;
+                    entries += 1;
+                    stubs = true;
                     self.stub()?
                 }
                 LEAF => {
-                    self.entries += 1;
+                    entries += 1;
                     let place = self.digest()?;
                     need(agree(&place, &turns, open.len()), "an entry stands where its key does not belong")?;
+                    // Before what is in it, so that no entry lies too deep
+                    need(count > 0, "a count is wrong")?;
                     let tag = self.tag()?;
-                    let value = self.node(tag)?;
-                    self.store.add(Body::Leaf { place, value })
+                    let value = self.place(tag, depth + 1)?;
+                    self.store.add(Body::Leaf { place, value })?
                 }
                 _ => return Err(Error::Witness("unknown part")),
             };
             // Closes every inner node this part was the last of
             loop {
-                let Some(last) = open.len().checked_sub(1) else { return Ok(part) };
+                let Some(last) = open.len().checked_sub(1) else {
+                    need(if stubs { count >= entries } else { count == entries }, "a count is wrong")?;
+                    return Ok(part);
+                };
                 let bit = 128 >> (last & 7);
                 let Some(left) = open[last] else {
                     open[last] = Some(part);
@@ -367,26 +386,52 @@ impl Reader<'_> {
                     let one = if left == NONE { part } else { left };
                     need(one != NONE && matches!(self.store.body(one), Body::MapInner { .. }), "an entry that is alone in its part is not written as one")?;
                 }
-                part = self.store.add(Body::MapInner { left, right: part });
+                part = self.store.add(Body::MapInner { left, right: part })?;
                 turns[last >> 3] &= !bit;
                 open.pop();
             }
         }
     }
 
-    fn list(&mut self, level: u32, start: u64, count: u64) -> Result<Id> {
-        let tag = self.tag()?;
-        if level == 0 {
-            return self.node(tag);
+    /// The parts of one list, which has items.
+    fn list(&mut self, count: u64, depth: usize) -> Result<Id> {
+        // The inner nodes that are open, from the top, each with its left part once that is read. `start` is the first item of the part to come
+        let mut open: Vec<Option<Id>> = Vec::new();
+        let mut start = 0;
+        let levels = layout::depth(count);
+        loop {
+            let level = levels - open.len() as u32;
+            let tag = self.tag()?;
+            let mut part = if level == 0 {
+                self.place(tag, depth + 1)?
+            } else if tag == STUB {
+                self.stub()?
+            } else {
+                need(tag == INNER, "unknown part")?;
+                open.push(None);
+                continue;
+            };
+            loop {
+                let Some(last) = open.len().checked_sub(1) else { return Ok(part) };
+                let level = levels - last as u32;
+                let half = 1 << (level - 1);
+                let right = match open[last] {
+                    None if start + half < count => {
+                        open[last] = Some(part);
+                        start += half;
+                        break;
+                    }
+                    None => NONE,
+                    Some(_) => {
+                        start -= half;
+                        part
+                    }
+                };
+                let left = open[last].unwrap_or(part);
+                part = self.store.add(Body::ListInner { left, right, level: level as u8 })?;
+                open.pop();
+            }
         }
-        if tag == STUB {
-            return self.stub();
-        }
-        need(tag == INNER, "unknown part")?;
-        let half = start + (1 << (level - 1));
-        let left = self.list(level - 1, start, count)?;
-        let right = if half < count { self.list(level - 1, half, count)? } else { NONE };
-        Ok(self.store.add(Body::ListInner { left, right, level: level as u8 }))
     }
 }
 
@@ -406,7 +451,8 @@ mod tests {
     //! Places that nobody can find keys for: the worst neighbours there could be. The hash of a key is one of these for a price of two to the number of
     //! bits it shares with somebody's place.
     use super::*;
-    use crate::store::{Edit, Entry, What};
+    use crate::layout::Key;
+    use crate::store::{Edit, Entry, Keys, What};
     use alloc::vec;
 
     /// `place` with bit `at` turned, and other bits after it.
@@ -419,18 +465,25 @@ mod tests {
         out
     }
 
+    const PRIVATE: [u8; 32] = [9; 32];
+
     /// A map with these places, each holding a value of the greatest size, and the key's own if it `has` it.
-    fn map(store: &mut Store, places: &[Digest], own: &Digest, has: bool) -> Id {
+    fn map(store: &mut Store, places: &[Digest], own: &Digest, has: bool, key: Option<&Key>) -> Id {
+        let inside = key.and_then(|k| k.inside);
         let big = [&[0x59, 0x10, 0x00][..], &[7; 4096]].concat();
         store
             .change(|s| {
-                let mut entries: Vec<Entry> = places.iter().map(|p| (*p, s.plain(&big, None))).map(|(place, value)| Entry { place, value, leaf: NONE }).collect();
+                let mut entries: Vec<Entry> = places.iter().map(|p| Entry { place: *p, value: s.plain(&big).unwrap(), leaf: NONE }).collect();
                 if has {
-                    entries.push(Entry { place: *own, value: s.plain(&[1], None), leaf: NONE });
+                    entries.push(Entry { place: *own, value: s.plain(&[1])?, leaf: NONE });
                 }
                 entries.sort_by_key(|e| e.place);
+                for e in &mut entries {
+                    e.value = s.blinded(e.value, inside.map(|i| layout::secret(&i, &e.place)).as_ref())?;
+                }
                 let root = s.map_of(0, &entries)?;
-                Ok(s.close_map(root, entries.len() as u64, None))
+                let map = s.add(Body::Map { root, count: entries.len() as u64 })?;
+                s.blinded(map, key.map(|k| &k.secret))
             })
             .unwrap()
     }
@@ -447,12 +500,16 @@ mod tests {
         let mut cases: Vec<Vec<Digest>> = vec![vec![], every.clone(), every[..255].to_vec(), every[..100].to_vec()];
         cases.extend((0..250).step_by(7).map(|at| [every[..at].to_vec(), chain(at)].concat()));
         cases.push(every.iter().enumerate().filter(|(i, _)| i % 2 == 0).map(|(_, p)| *p).collect());
+        let key = Key::root(&PRIVATE);
+        let keys = Keys::root(key);
+        for private in [false, true] {
         let mut most = 0;
         let (mut most_opened, mut most_made) = (0, 0);
+        let (key, keys) = (private.then_some(&key), private.then_some(&keys));
         for places in &cases {
             for has in [false, true] {
                 let mut store = Store::new();
-                let tree = map(&mut store, places, &place, has);
+                let tree = map(&mut store, places, &place, has, key);
                 let root = store.digest(tree);
                 for what in [None, Some(What::Value(&[2])), Some(What::Gone)] {
                     let before = store.nodes();
@@ -460,52 +517,55 @@ mod tests {
                     let edit = what.map(|what| Edit { path: &path, what });
                     let after = match &edit {
                         None => { store.get(tree, &path).unwrap(); None }
-                        Some(edit) => { let after = store.edit(tree, &[*edit], None).unwrap(); Some(store.digest(after)) }
+                        Some(edit) => { let after = store.edit(tree, &[*edit], keys).unwrap(); Some(store.digest(after)) }
                     };
-                    let witness = store.recorded(tree, None);
+                    let witness = store.recorded(tree, true).unwrap();
                     most_made = most_made.max(store.nodes() - before);
                     most = most.max(witness.len());
                     assert!(witness.len() <= limits.bytes, "{} neighbours, {has}: {} bytes", places.len(), witness.len());
                     // And a reader who allows no more takes it
                     let mut reader = Store::new();
                     let part = reader.open_witness(&root, &witness, limits).unwrap();
-                    most_opened = most_opened.max(reader.bodies.iter().filter(|b| !matches!(b, Body::Stub)).count());
+                    most_opened = most_opened.max(reader.bodies.iter().filter(|b| !matches!(b, Body::Stub { .. })).count());
                     match &edit {
                         None => assert_eq!(matches!(reader.get(part, &path).unwrap(), Answer::Value(_, [1])), has),
-                        Some(edit) => { let end = reader.edit(part, &[*edit], None).unwrap(); assert_eq!(Some(reader.digest(end)), after) }
+                        Some(edit) => { let end = reader.edit(part, &[*edit], keys).unwrap(); assert_eq!(Some(reader.digest(end)), after) }
                     }
                 }
             }
         }
-        // The nodes read: one a level, then the map itself, an entry with its value, and for a removal the entry beside it. The nodes made: no more
-        assert!(most_opened <= MAP_LEVELS + 4, "{most_opened} opened");
-        assert!(most_made <= MAP_LEVELS + 3, "{most_made} made");
+        // The nodes read: one a level, then the map itself, an entry with its value, and for a removal the entry beside it. The nodes made: no more.
+        // In a private state also the blinds of the map and the value
+        let blinds = 2 * private as usize;
+        assert!(most_opened <= MAP_LEVELS + 4 + blinds, "{most_opened} opened");
+        assert!(most_made <= MAP_LEVELS + 3 + blinds, "{most_made} made");
         // The bound is no larger than it has to be
-        assert!(most > limits.bytes * 95 / 100, "{most} of {}", limits.bytes);
+        assert!(most > limits.bytes * 98 / 100, "{most} of {}", limits.bytes);
+        }
     }
 
     #[test]
     fn a_deep_place_in_every_one_of_many_maps_is_still_shown() {
-        // 64 maps inside each other, each with neighbours at every bit: 16,384 levels in one proof
+        // 256 maps inside each other, each with neighbours at every bit: 65,536 levels in one proof
         let key = layout::text("victim");
         let place = layout::place(&key);
         let mut store = Store::new();
         let tree = store
             .change(|s| {
-                let mut value = s.plain(&[1], None);
-                for _ in 0..64 {
-                    let mut entries: Vec<Entry> = (0..256).map(|at| Entry { place: beside(&place, at, 0), value: s.plain(&[7], None), leaf: NONE }).collect();
+                let mut value = s.plain(&[1])?;
+                for _ in 0..256 {
+                    let mut entries: Vec<Entry> = (0..256).map(|at| Entry { place: beside(&place, at, 0), value: s.plain(&[7]).unwrap(), leaf: NONE }).collect();
                     entries.push(Entry { place, value, leaf: NONE });
                     entries.sort_by_key(|e| e.place);
                     let root = s.map_of(0, &entries)?;
-                    value = s.close_map(root, 257, None);
+                    value = s.add(Body::Map { root, count: 257 })?;
                 }
                 Ok(value)
             })
             .unwrap();
-        let path = vec![key; 64];
-        let proof = store.prove(tree, &path, None).unwrap();
-        let limits = Limits::of(1, 64, 0, 0, 1);
+        let path = vec![key; 256];
+        let proof = store.prove(tree, &path, true).unwrap();
+        let limits = Limits::of(1, 256, 0, 0, 1);
         assert!(proof.len() <= limits.bytes);
         let mut reader = Store::new();
         let part = reader.open_witness(&store.digest(tree), &proof, limits).unwrap();
@@ -516,10 +576,10 @@ mod tests {
     fn two_keys_in_one_place_are_an_error_and_not_a_crash() {
         let mut store = Store::new();
         let failed = store.change(|s| {
-            let value = s.plain(&[1], None);
+            let value = s.plain(&[1])?;
             let entry = Entry { place: [7; 32], value, leaf: NONE };
             let root = s.map_of(0, &[entry, entry])?;
-            Ok(s.close_map(root, 2, None))
+            s.add(Body::Map { root, count: 2 })
         });
         assert_eq!(failed, Err(Error::Edit("two keys have one place")));
         assert_eq!(store.nodes(), 0);
@@ -531,9 +591,12 @@ mod tests {
         // programs and 6.5 KB for the exit itself
         let hard = Limits::of(12, 36, 0, 0, 12 * 4099).bytes + 66 * 1024 + 6656;
         assert!(hard < 512 * 1024, "{hard}");
-        let step = |levels: usize| 25 + 34 * levels + 134;
-        assert_eq!(step(256) + 91, Limits::of(1, 1, 0, 0, 0).bytes);
-        assert_eq!((12 * step(30), 12 * step(32)), (14_148, 14_964));
+        // The numbers of docs/STATE_TREE.md §1
+        let key = |levels: usize| Limits::of(1, 1, 0, 0, 0).bytes - 34 * (256 - levels);
+        assert_eq!([30, 32, 64, 256].map(key), [1225, 1293, 2381, 8909]);
+        assert_eq!([30, 32].map(|levels| Limits::of(1, 0, 1, levels, 0).bytes), [1159, 1227]);
+        let exit = |levels: usize| Limits::of(12, 12, 0, 0, 0).bytes - 12 * 34 * (256 - levels);
+        assert_eq!([30, 32, 96, 256].map(exit), [14_689, 15_505, 41_617, 106_897]);
     }
 
     #[test]
@@ -546,7 +609,7 @@ mod tests {
             let tree = store.build(&state, None).unwrap();
             let limits = Limits::of(1, 0, 1, layout::depth(count) as usize, 1);
             for index in [0, count - 1, count] {
-                assert!(store.prove(tree, &[layout::number(index as i64)], None).unwrap().len() <= limits.bytes);
+                assert!(store.prove(tree, &[layout::number(index as i64)], true).unwrap().len() <= limits.bytes);
             }
         }
     }

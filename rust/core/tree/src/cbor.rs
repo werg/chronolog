@@ -6,9 +6,6 @@
 use crate::{Error, Result};
 use alloc::vec::Vec;
 
-/// As the kernel's decoder.
-pub const MAX_NESTING: u32 = 64;
-
 const BAD: Error = Error::Value("not in canonical form");
 
 /// `(major, argument, size)` of the head at `at`. An argument written longer than it must be is refused.
@@ -32,50 +29,27 @@ pub fn head(b: &[u8], at: usize) -> Result<(u8, u64, usize)> {
     if n < least { Err(BAD) } else { Ok((major, n, 1 + size)) }
 }
 
-/// Where the item at `at` ends.
-pub fn end(b: &[u8], at: usize, nesting: u32) -> Result<usize> {
+/// Where the plain value at `at` ends: null, a boolean, a number, a text or a byte string in its one form, but for what the text's bytes say.
+pub fn end(b: &[u8], at: usize) -> Result<usize> {
     let (major, n, size) = head(b, at)?;
-    let mut to = at + size;
+    let from = at + size;
     match major {
-        0 | 1 => {}
-        7 => return if size == 9 || (20..=22).contains(&n) { Ok(to) } else { Err(BAD) },
-        2 | 3 => {
-            to = usize::try_from(n).ok().and_then(|n| to.checked_add(n)).filter(|to| *to <= b.len()).ok_or(BAD)?;
-        }
-        _ => {
-            if nesting == 0 {
-                return Err(Error::Value("nested too deep"));
-            }
-            let items = match major {
-                4 => n,
-                5 => n.checked_mul(2).ok_or(BAD)?,
-                _ => 1,
-            };
-            for _ in 0..items {
-                to = end(b, to, nesting - 1)?;
-            }
-        }
+        0 | 1 => Ok(from),
+        2 | 3 => usize::try_from(n).ok().and_then(|n| from.checked_add(n)).filter(|to| *to <= b.len()).ok_or(BAD),
+        // A whole number of more than 64 bits
+        6 if matches!(n, 2 | 3) => match head(b, from)? {
+            (2, 9..=1024, s) if b.get(from + s).is_some_and(|b| *b != 0) => end(b, from),
+            _ => Err(BAD),
+        },
+        7 if if size == 9 { number(f64::from_bits(n)) } else { (20..=22).contains(&n) } => Ok(from),
+        _ => Err(BAD),
     }
-    Ok(to)
 }
 
-/// Whether `item`, a whole item, is a plain value in its one form: null, a boolean, a number, a text or a byte string.
+/// Whether `item` is one plain value and nothing more.
 pub fn plain(item: &[u8]) -> bool {
-    let Ok((major, n, size)) = head(item, 0) else { return false };
-    if end(item, 0, MAX_NESTING) != Ok(item.len()) {
-        return false;
-    }
-    match major {
-        0..=2 => true,
-        7 => size == 1 || number(f64::from_bits(n)),
-        3 => core::str::from_utf8(&item[size..]).is_ok(),
-        // A whole number of more than 64 bits
-        6 => {
-            let bytes = &item[size..];
-            matches!(n, 2 | 3) && matches!(head(bytes, 0), Ok((2, 9..=1024, s)) if bytes[s] != 0)
-        }
-        _ => false,
-    }
+    let text = || matches!(head(item, 0), Ok((3, _, size)) if core::str::from_utf8(&item[size..]).is_err());
+    end(item, 0) == Ok(item.len()) && !text()
 }
 
 /// Whether `f` is written as a double: finite, and nothing JavaScript calls a safe integer, which is a whole number here.

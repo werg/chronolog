@@ -54,7 +54,7 @@ impl DenseList {
         self.rows.len() as u32 - 1
     }
     pub fn get(&self, index: u64) -> Option<&Digest> {
-        self.rows[0].get(index as usize)
+        self.rows[0].get(usize::try_from(index).ok()?)
     }
     /// The root of the items, before `layout::top` closes it with the count.
     pub fn root(&self) -> Digest {
@@ -62,7 +62,7 @@ impl DenseList {
     }
     /// The siblings of item `index` from the bottom up, empty parts included.
     pub fn path(&self, index: u64) -> Vec<Digest> {
-        (0..self.depth() as usize).map(|l| self.at(l, (index as usize >> l) ^ 1)).collect()
+        (0..self.depth() as usize).map(|l| usize::try_from((index >> l) ^ 1).map_or(self.empties[l], |i| self.at(l, i))).collect()
     }
 
     fn at(&self, level: usize, index: usize) -> Digest {

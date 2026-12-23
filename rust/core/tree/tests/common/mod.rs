@@ -1,7 +1,7 @@
 //! For the attacks: a generator, a state as plain values with its root made the slowest way, edits on it by the words of docs/STATE_TREE.md, and a
 //! witness as a tree of its own that can be bent and written out again. It shares only the bytes of steps with the crate.
 #![allow(dead_code)]
-use chronolog_tree::{Edit, What};
+use chronolog_tree::{Edit, Key, What};
 use std::collections::BTreeMap;
 
 pub type D = [u8; 32];
@@ -43,7 +43,11 @@ pub fn h(usage: &'static str, parts: &[&[u8]]) -> D {
     *hash.finalize().as_bytes()
 }
 pub const ZERO: D = [0; 32];
-pub fn top(root: &D, kind: u8, count: u64, salt: Option<[u8; 16]>) -> D { h("top", &[root, &[kind], &count.to_le_bytes(), &salt.unwrap_or([0; 16]), &[0; 7]]) }
+pub fn top(root: &D, kind: u8, count: u64) -> D { h("top", &[root, &[kind], &count.to_le_bytes(), &[0; 23]]) }
+/// What stands at a place that was opened with `salt`.
+pub fn blind(salt: Option<D>, digest: D) -> D { salt.map_or(digest, |salt| h("blind", &[&salt, &digest])) }
+/// An item's number, as its keys are made with it.
+pub fn numbered(i: u64) -> D { let mut out = ZERO; out[..8].copy_from_slice(&i.to_le_bytes()); out }
 /// With `TREE_RAW_PLACES` a byte string of 32 is its own place, for a crate whose `layout::place` was changed the same way: so keys can share all but the last
 /// of 256 bits, which nobody can find for the real hash.
 pub fn place(step: &[u8]) -> D { if raw() && step.len() == 33 { step[1..].try_into().unwrap() } else { h("key", &[step]) } }
@@ -52,13 +56,14 @@ pub fn bit(p: &D, at: usize) -> bool { p[at / 8] & (0x80 >> (at % 8)) != 0 }
 pub fn depth(count: u64) -> usize { let mut d = 0; while (1u128 << d) < count as u128 { d += 1 } d }
 pub fn empty(level: usize) -> D { (0..level).fold(ZERO, |e, _| h("list-inner", &[&e, &e])) }
 
+/// The two keys of a place in a private state.
 #[derive(Clone, Copy, Debug)]
-pub struct Salts { pub salt: [u8; 16], pub secret: [u8; 16] }
-impl Salts {
-    fn of(d: D) -> Self { Self { salt: d[..16].try_into().unwrap(), secret: d[16..].try_into().unwrap() } }
-    pub fn root(key: &D) -> Self { Self::of(h("secret", &[key])) }
-    pub fn under(&self, member: &[u8]) -> Self { Self::of(h("secret", &[&self.secret, member])) }
-    pub fn theirs(&self) -> chronolog_tree::Salted { chronolog_tree::Salted { salt: self.salt, secret: self.secret } }
+pub struct Place { pub secret: D, pub inside: D }
+impl Place {
+    pub fn root(state_key: &D) -> Self { Self { secret: h("secret", &[state_key]), inside: h("inside", &[state_key]) } }
+    pub fn under(&self, at: &D) -> Self { Self { secret: h("secret", &[&self.inside, at]), inside: h("inside", &[&self.inside, at]) } }
+    pub fn theirs(&self) -> Key { Key { secret: self.secret, inside: Some(self.inside) } }
+    pub fn salt(&self, digest: &D) -> D { h("salt", &[&self.secret, digest]) }
 }
 
 // ---- states
@@ -84,25 +89,26 @@ pub fn list_root(items: &[D], level: usize) -> D {
 fn list_all(items: &[D]) -> D { if items.is_empty() { ZERO } else { list_root(items, depth(items.len() as u64)) } }
 
 impl Val {
-    pub fn root(&self, s: Option<Salts>) -> D {
-        let salt = s.map(|s| s.salt);
+    /// The digest of a place that has this.
+    pub fn root(&self, s: Option<Place>) -> D {
+        let digest = self.content(s);
+        blind(s.map(|s| s.salt(&digest)), digest)
+    }
+    fn content(&self, s: Option<Place>) -> D {
         match self {
-            Val::Plain(b) => match salt { None => h("value", &[b]), Some(x) => h("salted-value", &[&x, b]) },
+            Val::Plain(b) => h("value", &[b]),
             Val::Record(b) => h("record", &[b]),
             Val::Long { text, bytes } => {
-                let pieces: Vec<D> = bytes.chunks(4096).enumerate().map(|(i, p)| match s {
-                    None => h("piece", &[p]),
-                    Some(s) => h("salted-piece", &[&s.under(&(i as u64).to_le_bytes()).salt, p]),
-                }).collect();
-                top(&list_all(&pieces), if *text { 3 } else { 4 }, bytes.len() as u64, salt)
+                let pieces: Vec<D> = bytes.chunks(4096).map(|p| h("piece", &[p])).collect();
+                top(&list_all(&pieces), if *text { 3 } else { 4 }, bytes.len() as u64)
             }
             Val::Map(m) => {
                 let entries: Vec<_> = m.iter().map(|(k, v)| { let p = place(k); (p, v.root(s.map(|s| s.under(&p)))) }).collect();
-                top(&map_root(&entries, 0), 1, m.len() as u64, salt)
+                top(&map_root(&entries, 0), 1, m.len() as u64)
             }
             Val::List(l) => {
-                let items: Vec<_> = l.iter().enumerate().map(|(i, v)| v.root(s.map(|s| s.under(&(i as u64).to_le_bytes())))).collect();
-                top(&list_all(&items), 2, l.len() as u64, salt)
+                let items: Vec<_> = l.iter().enumerate().map(|(i, v)| v.root(s.map(|s| s.under(&numbered(i as u64))))).collect();
+                top(&list_all(&items), 2, l.len() as u64)
             }
         }
     }
@@ -136,12 +142,8 @@ impl Val {
         }
         out
     }
-    pub fn salts_at(&self, path: &[Step], s: Salts) -> Salts {
-        let mut s = s;
-        for (i, step) in path.iter().enumerate() {
-            s = match self.at(&path[..i]) { Some(Val::List(_)) => s.under(&step[1..]), _ => s.under(&place(step)) };
-        }
-        s
+    pub fn keys_at(&self, path: &[Step], s: Place) -> Place {
+        path.iter().enumerate().fold(s, |s, (i, step)| match self.at(&path[..i]) { Some(Val::List(_)) => s.under(&numbered(index(step).unwrap())), _ => s.under(&place(step)) })
     }
 }
 pub fn head(major: u8, n: u64) -> Vec<u8> {
@@ -323,23 +325,23 @@ pub fn with_edits<T>(changes: &[Change], run: impl FnOnce(&[Edit]) -> T) -> T {
 #[derive(Clone, Debug, PartialEq)]
 pub enum N {
     Stub(D), Nothing,
-    Value(Option<[u8; 16]>, Vec<u8>), Record([u8; 64]),
-    Map(u64, Option<[u8; 16]>, Box<N>), List(u64, Option<[u8; 16]>, Option<Box<N>>), Long(u8, u64, Option<[u8; 16]>, D),
+    Value(Option<D>, Vec<u8>), Record(Option<D>, [u8; 64]),
+    Map(u64, Option<D>, Box<N>), List(u64, Option<D>, Option<Box<N>>), Long(u8, u64, Option<D>, D),
     Leaf(D, Box<N>), MInner(Box<N>, Box<N>), LInner(Box<N>, Option<Box<N>>),
 }
 pub struct Parse<'a> { pub b: &'a [u8], pub salted: bool }
 impl Parse<'_> {
     fn take<const K: usize>(&mut self) -> [u8; K] { let (a, b) = self.b.split_at(K); self.b = b; a.try_into().unwrap() }
-    fn salt(&mut self) -> Option<[u8; 16]> { self.salted.then(|| self.take()) }
+    fn salt(&mut self) -> Option<D> { self.salted.then(|| self.take()) }
     pub fn whole(b: &[u8]) -> N { let mut p = Parse { b: &b[1..], salted: b[0] == 1 }; let n = p.node(); assert!(p.b.is_empty()); n }
     fn node(&mut self) -> N {
         match self.take::<1>()[0] {
             0 => N::Stub(self.take()),
             1 => { let s = self.salt(); let n = u32::from_le_bytes(self.take()) as usize; let (a, b) = self.b.split_at(n); self.b = b; N::Value(s, a.to_vec()) }
-            2 => N::Record(self.take()),
-            3 => { let c = u64::from_le_bytes(self.take()); let s = self.salt(); N::Map(c, s, Box::new(self.map())) }
-            4 => { let c = u64::from_le_bytes(self.take()); let s = self.salt(); N::List(c, s, (c > 0).then(|| Box::new(self.list(depth(c), 0, c)))) }
-            t => { let c = u64::from_le_bytes(self.take()); N::Long(t, c, self.salt(), self.take()) }
+            2 => N::Record(self.salt(), self.take()),
+            3 => { let s = self.salt(); let c = u64::from_le_bytes(self.take()); N::Map(c, s, Box::new(self.map())) }
+            4 => { let s = self.salt(); let c = u64::from_le_bytes(self.take()); N::List(c, s, (c > 0).then(|| Box::new(self.list(depth(c), 0, c)))) }
+            t => { let s = self.salt(); N::Long(t, u64::from_le_bytes(self.take()), s, self.take()) }
         }
     }
     fn map(&mut self) -> N {
@@ -360,26 +362,26 @@ impl N {
     pub fn digest(&self, level: usize) -> D {
         match self {
             N::Stub(d) => *d, N::Nothing => ZERO,
-            N::Value(None, b) => h("value", &[b]), N::Value(Some(s), b) => h("salted-value", &[s, b]),
-            N::Record(b) => h("record", &[b]),
-            N::Map(c, s, r) => top(&r.digest(0), 1, *c, *s),
-            N::List(c, s, r) => top(&r.as_ref().map_or(ZERO, |r| r.digest(depth(*c))), 2, *c, *s),
-            N::Long(t, c, s, r) => top(r, t - 2, *c, *s),
+            N::Value(s, b) => blind(*s, h("value", &[b])),
+            N::Record(s, b) => blind(*s, h("record", &[b])),
+            N::Map(c, s, r) => blind(*s, top(&r.digest(0), 1, *c)),
+            N::List(c, s, r) => blind(*s, top(&r.as_ref().map_or(ZERO, |r| r.digest(depth(*c))), 2, *c)),
+            N::Long(t, c, s, r) => blind(*s, top(r, t - 2, *c)),
             N::Leaf(p, v) => h("map-leaf", &[p, &v.digest(0)]),
             N::MInner(l, r) => h("map-inner", &[&l.digest(0), &r.digest(0)]),
             N::LInner(l, r) => { let up = level.max(1) - 1; h("list-inner", &[&l.digest(up), &r.as_ref().map_or_else(|| empty(up), |r| r.digest(up))]) }
         }
     }
     pub fn write(&self, out: &mut Vec<u8>) {
-        let salt = |out: &mut Vec<u8>, s: &Option<[u8; 16]>| out.extend(s.iter().flatten());
+        let salt = |out: &mut Vec<u8>, s: &Option<D>| out.extend(s.iter().flatten());
         match self {
             N::Stub(d) => { out.push(0); out.extend(d) }
             N::Nothing => out.push(7),
             N::Value(s, b) => { out.push(1); salt(out, s); out.extend((b.len() as u32).to_le_bytes()); out.extend(b) }
-            N::Record(b) => { out.push(2); out.extend(b) }
-            N::Map(c, s, r) => { out.push(3); out.extend(c.to_le_bytes()); salt(out, s); r.write(out) }
-            N::List(c, s, r) => { out.push(4); out.extend(c.to_le_bytes()); salt(out, s); if let Some(r) = r { r.write(out) } }
-            N::Long(t, c, s, r) => { out.push(*t); out.extend(c.to_le_bytes()); salt(out, s); out.extend(r) }
+            N::Record(s, b) => { out.push(2); salt(out, s); out.extend(b) }
+            N::Map(c, s, r) => { out.push(3); salt(out, s); out.extend(c.to_le_bytes()); r.write(out) }
+            N::List(c, s, r) => { out.push(4); salt(out, s); out.extend(c.to_le_bytes()); if let Some(r) = r { r.write(out) } }
+            N::Long(t, c, s, r) => { out.push(*t); salt(out, s); out.extend(c.to_le_bytes()); out.extend(r) }
             N::Leaf(p, v) => { out.push(8); out.extend(p); v.write(out) }
             N::MInner(l, r) => { out.push(9); l.write(out); r.write(out) }
             N::LInner(l, r) => { out.push(9); l.write(out); if let Some(r) = r { r.write(out) } }
@@ -420,8 +422,8 @@ pub fn bend(r: &mut Rng, tree: &mut N) {
         (6, N::LInner(a, Some(b))) => N::MInner(a, b),
         (7, N::Leaf(p, v)) => N::MInner(Box::new(N::Stub(p)), stub(&v)),
         (7, N::MInner(a, b)) => N::Leaf(a.digest(0), stub(&b)),
-        (8, N::MInner(a, b)) | (8, N::LInner(a, Some(b))) => N::Record([a.digest(0), b.digest(0)].concat().try_into().unwrap()),
-        (8, N::Record(b)) => N::Leaf(b[..32].try_into().unwrap(), Box::new(N::Stub(b[32..].try_into().unwrap()))),
+        (8, N::MInner(a, b)) | (8, N::LInner(a, Some(b))) => N::Record(None, [a.digest(0), b.digest(0)].concat().try_into().unwrap()),
+        (8, N::Record(_, b)) => N::Leaf(b[..32].try_into().unwrap(), Box::new(N::Stub(b[32..].try_into().unwrap()))),
         (9, N::Map(c, s, x)) => N::List(c, s, (c > 0).then_some(x)),
         (9, N::List(c, s, x)) => N::Map(c, s, x.unwrap_or(Box::new(N::Nothing))),
         (10, N::Map(c, s, x)) => N::Long(5 + r.below(2) as u8, c, s, x.digest(0)),
@@ -433,11 +435,24 @@ pub fn bend(r: &mut Rng, tree: &mut N) {
         (12, N::Value(s, b)) => { let mut b = b; let i = r.below(b.len()); b[i] ^= 1 << r.below(8); N::Value(s, b) }
         (13, N::List(1, _, Some(x))) => *x,
         (13, N::Map(_, _, x)) => *x,
-        (13, N::Value(Some(s), b)) => N::Value(Some([0; 16]), [s.to_vec(), b].concat()),
+        (13, N::Value(s, b)) => if r.one_in(2) { N::Stub(h("value", &[&b])) } else { N::Value(if s.is_some() { None } else { Some(ZERO) }, b) },
+        (13, N::Record(s, b)) => N::Record(s.map(|s| h("salt", &[&s, &s])), b),
         (14, N::MInner(a, b)) => if r.one_in(2) { *a } else { *b },
         (14, N::LInner(a, Some(b))) => N::LInner(a.clone(), Some(if r.one_in(2) { a } else { b })),
         (14, N::Leaf(p, v)) => N::MInner(Box::new(N::Leaf(p, v)), Box::new(N::Nothing)),
         (_, N::Value(s, b)) => N::Value(s, [&b[..], &[0]].concat()),
         (_, n) => N::Stub({ let mut d = n.digest(0); d[r.below(32)] ^= 1; d }),
     };
+}
+
+/// Every entry a witness shows by its place.
+pub fn places_shown(n: &N, out: &mut Vec<D>) {
+    match n {
+        N::Leaf(p, v) => { out.push(*p); places_shown(v, out) }
+        N::Map(_, _, r) => places_shown(r, out),
+        N::MInner(l, r) => { places_shown(l, out); places_shown(r, out) }
+        N::LInner(l, r) => { places_shown(l, out); if let Some(r) = r { places_shown(r, out) } }
+        N::List(_, _, Some(r)) => places_shown(r, out),
+        _ => {}
+    }
 }

@@ -1,7 +1,7 @@
 //! The state tree of Chronolog's logs and ledgers (docs/STATE_TREE.md): maps, lists and values under one 32-byte root.
 //!
 //! - `node` and `keys` are all a circuit needs to build the same nodes.
-//! - `Store` holds trees, whole or in part. `Store::open` takes nodes somebody handed over and refuses them unless they make the
+//! - `Store` holds trees, whole or in part. `Store::open_witness` takes nodes somebody handed over and refuses them unless they make the
 //!   expected root; `get` and `edit` then work as on the whole tree, and what was not handed over is `Error::Missing`.
 //! - `DenseList` is a list that stays in memory as flat rows, for states that change a lot.
 //!
@@ -19,8 +19,8 @@ mod witness;
 
 pub use dense::{DenseList, Touched, Trace};
 pub use hash::node;
-pub use layout::{depth, empties, record, Kind, Salted, EMPTY};
-pub use store::{Edit, Id, Store, What};
+pub use layout::{depth, empties, record, Key, Kind, EMPTY, MAX_COUNT, MAX_DEPTH};
+pub use store::{Edit, Id, Keys, Store, What};
 pub use witness::{Answer, Limits};
 
 pub type Digest = [u8; 32];
@@ -33,10 +33,26 @@ pub enum Error {
     Missing(Digest),
     /// These nodes are refused.
     Witness(&'static str),
-    /// An edit that makes no sense: through a place that is not there, twice at one place, or past the end of a list.
+    /// An edit that makes no sense: through a place that is not there, twice at one place, past the end of a list, or with a wrong key.
     Edit(&'static str),
     /// Bytes that are no value in the kernel's canonical encoding.
     Value(&'static str),
+    /// The witness would show places of entries that nobody asked for, and the caller did not allow it.
+    Neighbour,
+    /// There is no room here. Never a verdict: another device may well do it.
+    Memory,
 }
 
 pub type Result<T> = core::result::Result<T, Error>;
+
+/// Room for `more` in a vector whose size others choose. Doubles it, or takes just enough when that is too much.
+pub(crate) fn room<T>(all: &mut alloc::vec::Vec<T>, more: usize) -> Result<()> {
+    all.try_reserve(more).or_else(|_| all.try_reserve_exact(more.max(all.len() / 16))).map_err(|_| Error::Memory)
+}
+pub(crate) fn push<T>(all: &mut alloc::vec::Vec<T>, one: T) -> Result<()> {
+    if all.len() == all.capacity() {
+        room(all, 1)?;
+    }
+    all.push(one);
+    Ok(())
+}

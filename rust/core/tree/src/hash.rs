@@ -51,23 +51,16 @@ pub fn nodes(key: &Digest, blocks: &[Block], mut out: impl FnMut(usize, &Digest)
     }
 }
 
-/// `keyed_hash(key, head ‖ body)`, for a head shorter than a block. Not the crate's hasher, which is made for long inputs and would be a tenth of the
-/// WebAssembly module.
-pub fn bytes(key: &Digest, head: &[u8], body: &[u8]) -> Digest {
+/// `keyed_hash(key, bytes)`. Not the crate's hasher, which is made for long inputs and would be a tenth of the WebAssembly module.
+pub fn bytes(key: &Digest, bytes: &[u8]) -> Digest {
     let key = words_from_le_bytes_32(key);
-    le_bytes_from_words_32(&subtree(&key, Input { head, body }, 0, head.len() + body.len(), ROOT))
-}
-
-#[derive(Clone, Copy)]
-struct Input<'a> {
-    head: &'a [u8],
-    body: &'a [u8],
+    le_bytes_from_words_32(&subtree(&key, bytes, 0, bytes.len(), ROOT))
 }
 
 const CHUNK: usize = 1024;
 
 /// The chaining value of the bytes `from..to`, which begin at a chunk; `root` is `ROOT` for all of them, else 0.
-fn subtree(key: &[u32; 8], input: Input, from: usize, to: usize, root: u8) -> [u32; 8] {
+fn subtree(key: &[u32; 8], input: &[u8], from: usize, to: usize, root: u8) -> [u32; 8] {
     let platform = Platform::detect();
     if to - from > CHUNK {
         // The left part is the largest power of two of chunks that leaves something for the right
@@ -84,9 +77,7 @@ fn subtree(key: &[u32; 8], input: Input, from: usize, to: usize, root: u8) -> [u
     loop {
         let end = to.min(at + 64);
         let mut block = [0; 64];
-        let head = input.head.get(at..).unwrap_or(&[]);
-        block[..head.len()].copy_from_slice(head);
-        block[head.len()..end - at].copy_from_slice(&input.body[at + head.len() - input.head.len()..end - input.head.len()]);
+        block[..end - at].copy_from_slice(&input[at..end]);
         let flags = KEYED | if at == from { START } else { 0 } | if end == to { END | root } else { 0 };
         platform.compress_in_place(&mut cv, &block, (end - at) as u8, (from / CHUNK) as u64, flags);
         at = end;

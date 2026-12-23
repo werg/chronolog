@@ -1,7 +1,7 @@
 //! Whole tree, witness and a model of its own against each other, over many small random states. `TREE_ROUNDS` and `TREE_SEED` make it run longer or
 //! elsewhere.
 mod common;
-use chronolog_tree::{Answer, Error, Id, Kind, Limits, Store};
+use chronolog_tree::{Answer, Error, Id, Keys, Kind, Limits, Store};
 use common::*;
 
 const WIDE: Limits = Limits { bytes: 1 << 24, nodes: 1 << 20 };
@@ -24,9 +24,9 @@ fn read(store: &mut Store, tree: Id, path: &[Step]) -> Seen {
         Err(e) => Seen::Refused(e),
     }
 }
-fn truth(v: &Val, path: &[Step], s: Option<Salts>) -> Seen {
+fn truth(v: &Val, path: &[Step], s: Option<Place>) -> Seen {
     let Some(x) = v.at(path) else { return Seen::Nothing };
-    let d = x.root(s.map(|s| v.salts_at(path, s)));
+    let d = x.root(s.map(|s| v.keys_at(path, s)));
     match x {
         Val::Plain(b) => Seen::Value(d, b.clone()),
         Val::Record(b) => Seen::Record(d, *b),
@@ -54,8 +54,88 @@ fn bound(v: &Val, path: &[Step], read: bool) -> Limits {
     for i in 0..path.len() {
         match v.at(&path[..i]) { Some(Val::Map(_)) => keys += 1, Some(Val::List(l)) => { items += 1; levels += depth(l.len() as u64) } _ => break }
     }
-    let value = match v.at(path) { Some(Val::Plain(b)) if read => b.len(), _ => 0 };
+    // A path that asks for something inside a plain value ends in that value
+    let end = (0..=path.len()).rev().find_map(|i| v.at(&path[..i]));
+    let value = match end { Some(Val::Plain(b)) if read => b.len(), _ => 0 };
     Limits::of(1, keys, items, levels, value)
+}
+
+/// The step made again from the witness and the keys of this one edit, by somebody who has no others. Without one of the keys there is none.
+fn a_judge_makes_the_same(r: &mut Rng, store: &mut Store, (tree, key): (Id, &chronolog_tree::Key), edits: &[Change], (root, witness): (&D, &[u8]), after: &D) {
+    let keys = with_edits(edits, |e| store.keys_of_edit(tree, e, key)).unwrap();
+    let mut judge = Store::new();
+    let part = judge.open_witness(root, witness, WIDE).unwrap();
+    let made = with_edits(edits, |e| judge.edit(part, e, Some(&keys))).unwrap();
+    assert_eq!(judge.digest(made), *after);
+    let mut all: Vec<_> = keys.iter().cloned().collect();
+    if all.is_empty() { return; }
+    let gone = all.remove(r.below(all.len()));
+    let less = Keys::places(all.clone()).unwrap();
+    assert!(matches!(with_edits(edits, |e| judge.edit(part, e, Some(&less))), Err(Error::Edit(_))), "without the key of {:?}", gone.0);
+    // A wrong one is noticed where the edit goes through, and nowhere else
+    let through = edits.iter().any(|e| e.0.len() > gone.0.len() && e.0.starts_with(&gone.0)) || gone.0.is_empty();
+    let mut wrong = gone.clone();
+    wrong.1.secret[r.below(32)] ^= 1;
+    all.push(wrong);
+    match with_edits(edits, |e| judge.edit(part, e, Some(&Keys::places(all).unwrap()))) {
+        Ok(made) => { assert!(!through); assert_ne!(judge.digest(made), *after) }
+        Err(e) => { assert!(through && matches!(e, Error::Edit(_)), "{e:?}") }
+    }
+}
+
+/// A judge must be able to tell a bad step from keys that do not fit: with keys that cover it, a private edit is refused just when the public one is, and with
+/// others always. The witness of the edit is enough to tell, also when the edit is refused.
+#[test]
+fn a_covered_edit_is_never_refused_for_its_keys() {
+    let pool = pool();
+    let mut count = [0usize; 4];
+    for seed in rounds(4000) {
+        let mut r = Rng::new(seed);
+        let most = 1 + r.below(30);
+        let now = state(&mut r, &pool, most);
+        let key = chronolog_tree::Key::root(&[seed as u8; 32]);
+        let mut store = Store::new();
+        let (public, private) = (store.build(&now.cbor(), None).unwrap(), store.build(&now.cbor(), Some(&key)).unwrap());
+        let mut edits = changes(&mut r, &now, &pool, 4);
+        // Through whatever comes, and past it
+        if r.one_in(3) && !edits.is_empty() {
+            let i = r.below(edits.len());
+            for _ in 0..1 + r.below(2) { let step = pool[r.below(pool.len())].clone(); edits[i].0.push(step); }
+        }
+        let fine = with_edits(&edits, |e| store.edit(public, e, None)).is_ok();
+        let made = with_edits(&edits, |e| store.keys_of_edit(private, e, &key)).unwrap();
+        store.start_recording();
+        let right = with_edits(&edits, |e| store.edit(private, e, Some(&made)));
+        let witness = store.recorded(private, true).unwrap();
+        assert_eq!(right.is_ok(), fine, "seed {seed}: {right:?}");
+        assert_eq!(with_edits(&edits, |e| store.covered(private, e, Some(&made))), Ok(true), "seed {seed}: {edits:?}");
+        let mut judge = Store::new();
+        let part = judge.open_witness(&store.digest(private), &witness, WIDE).unwrap();
+        for _ in 0..4 {
+            let mut all: Vec<_> = made.iter().cloned().collect();
+            for _ in 0..r.below(3) {
+                if all.is_empty() { break }
+                let i = r.below(all.len());
+                match r.below(3) {
+                    0 => { all.remove(i); }
+                    1 => all[i].1.secret[r.below(32)] ^= 1,
+                    _ => all[i].1.inside = None,
+                }
+            }
+            let some = Keys::places(all).unwrap();
+            let covered = with_edits(&edits, |e| store.covered(private, e, Some(&some))).unwrap();
+            assert_eq!(with_edits(&edits, |e| judge.covered(part, e, Some(&some))), Ok(covered), "seed {seed}: {edits:?}");
+            let done = with_edits(&edits, |e| store.edit(private, e, Some(&some)));
+            assert!(matches!(done, Ok(_) | Err(Error::Edit(_) | Error::Value(_))), "seed {seed}: {done:?}");
+            assert_eq!(done.is_ok(), covered && fine, "seed {seed}: {done:?} {edits:?}");
+            count[covered as usize * 2 + fine as usize] += 1;
+        }
+        assert_eq!(with_edits(&edits, |e| store.covered(private, e, None)), Ok(edits.is_empty()));
+        assert_eq!(with_edits(&edits, |e| store.covered(public, e, Some(&made))), Ok(edits.is_empty()));
+        assert_eq!(with_edits(&edits, |e| store.covered(public, e, None)), Ok(true));
+    }
+    eprintln!("not covered and refused {}, not covered {}, covered and refused {}, made {}", count[0], count[1], count[2], count[3]);
+    assert!(count.iter().all(|c| *c > 0));
 }
 
 #[test]
@@ -64,8 +144,9 @@ fn whole_witness_and_model_agree() {
     let mut count = [0usize; 8];
     for seed in rounds(3000) {
         let mut r = Rng::new(seed);
-        let salts = r.one_in(3).then(|| Salts::root(&[seed as u8; 32]));
+        let salts = r.one_in(3).then(|| Place::root(&[seed as u8; 32]));
         let theirs = salts.map(|s| s.theirs());
+        let keys = theirs.map(Keys::root);
         let most = if r.one_in(50) { 400 } else { 1 + r.below(40) };
         let mut now = state(&mut r, &pool, most);
         let mut store = Store::new();
@@ -79,16 +160,17 @@ fn whole_witness_and_model_agree() {
             let after = apply(&now, &edits);
             let nodes = store.nodes();
             store.start_recording();
-            let next = with_edits(&edits, |e| store.edit(tree, e, theirs.as_ref()));
-            let witness = store.recorded(tree, theirs.as_ref());
+            let next = with_edits(&edits, |e| store.edit(tree, e, keys.as_ref()));
+            let witness = store.recorded(tree, true).unwrap();
             assert_eq!(next.is_ok(), after.is_some(), "seed {seed}: {next:?} {edits:?}");
             let part = few.open_witness(&root, &witness, WIDE).unwrap();
-            let again = with_edits(&edits, |e| few.edit(part, e, theirs.as_ref()));
+            let again = with_edits(&edits, |e| few.edit(part, e, keys.as_ref()));
             match (&next, &after) {
                 (Ok(next), Some(after)) => {
                     count[0] += 1;
                     assert_eq!(store.digest(*next), after.root(salts), "seed {seed}");
                     assert_eq!(few.digest(again.unwrap()), after.root(salts), "seed {seed}");
+                    if let Some(key) = &theirs { a_judge_makes_the_same(&mut r, &mut store, (tree, key), &edits, (&root, &witness), &after.root(salts)); }
                     if edits.len() == 1 {
                         count[1] += 1;
                         let limits = bound(&now, &edits[0].0, false);
@@ -108,17 +190,17 @@ fn whole_witness_and_model_agree() {
             let shown = r.below(4);
             for p in &paths[..shown] { assert_eq!(read(&mut store, tree, p), truth(&now, p, salts)); }
             let other = changes(&mut r, &now, &pool, 2);
-            if r.one_in(2) { if let Ok(t) = with_edits(&other, |e| store.edit(tree, e, theirs.as_ref())) { store.release(t) } }
-            let witness = store.recorded(tree, theirs.as_ref());
+            if r.one_in(2) { if let Ok(t) = with_edits(&other, |e| store.edit(tree, e, keys.as_ref())) { store.release(t) } }
+            let witness = store.recorded(tree, true).unwrap();
             let part = few.open_witness(&root, &witness, WIDE).unwrap();
             for (i, p) in paths.iter().enumerate() {
                 let got = read(&mut few, part, p);
                 let want = truth(&now, p, salts);
                 assert!(got == want || got == Seen::Missing && i >= shown, "seed {seed}: {got:?} for {want:?} at {p:?}");
                 count[if got == Seen::Missing { 3 } else { 4 }] += 1;
-                let proof = store.prove(tree, p, theirs.as_ref()).unwrap();
+                let proof = store.prove(tree, p, true).unwrap();
                 let limits = bound(&now, p, true);
-                let one = few.open_witness(&root, &proof, limits).unwrap_or_else(|e| panic!("seed {seed}: {e:?}, {} bytes, {limits:?}", proof.len()));
+                let one = few.open_witness(&root, &proof, limits).unwrap_or_else(|e| panic!("seed {seed}: {e:?}, {} bytes, {limits:?} {p:?} {:?}", proof.len(), Parse::whole(&proof)));
                 assert_eq!(read(&mut few, one, p), want, "seed {seed}");
                 few.release(one);
             }
@@ -126,7 +208,7 @@ fn whole_witness_and_model_agree() {
             for _ in 0..3 {
                 let edits = if r.one_in(3) { other.clone() } else { changes(&mut r, &there.1, &pool, 3) };
                 let after = apply(&there.1, &edits);
-                match with_edits(&edits, |e| few.edit(there.0, e, theirs.as_ref())) {
+                match with_edits(&edits, |e| few.edit(there.0, e, keys.as_ref())) {
                     Ok(t) => {
                         count[5] += 1;
                         let after = after.unwrap_or_else(|| panic!("seed {seed}: accepted {edits:?}"));
@@ -156,21 +238,22 @@ fn a_bent_witness_never_tells_a_lie() {
     let mut count = [0usize; 6];
     for seed in rounds(3000) {
         let mut r = Rng::new(seed ^ 0xbe47);
-        let salts = r.one_in(3).then(|| Salts::root(&[seed as u8; 32]));
+        let salts = r.one_in(3).then(|| Place::root(&[seed as u8; 32]));
         let theirs = salts.map(|s| s.theirs());
+        let keys = theirs.map(Keys::root);
         let most = r.below(41);
         let mut now = state(&mut r, &pool, most);
         let mut store = Store::new();
         let mut tree = store.build(&now.cbor(), theirs.as_ref()).unwrap();
         // Records come only by edits
         let edits = changes(&mut r, &now, &pool, 4);
-        if let Some(after) = apply(&now, &edits) { tree = with_edits(&edits, |e| store.edit(tree, e, theirs.as_ref())).unwrap(); now = after; }
+        if let Some(after) = apply(&now, &edits) { tree = with_edits(&edits, |e| store.edit(tree, e, keys.as_ref())).unwrap(); now = after; }
         let root = store.digest(tree);
         assert_eq!(root, now.root(salts));
         let paths = asked(&mut r, &now, &pool, 6);
         store.start_recording();
         for p in &paths[..r.below(12)] { let _ = store.get(tree, p); }
-        let witness = store.recorded(tree, theirs.as_ref());
+        let witness = store.recorded(tree, true).unwrap();
         let honest = Parse::whole(&witness);
         assert_eq!((honest.digest(0), honest.bytes(salts.is_some())), (root, witness.clone()), "seed {seed}");
         let mut few = Store::new();
@@ -193,7 +276,7 @@ fn a_bent_witness_never_tells_a_lie() {
                         count[if got == Seen::Missing { 2 } else { 3 }] += 1;
                     }
                     let edits = changes(&mut r, &now, &pool, 2);
-                    match with_edits(&edits, |e| few.edit(t, e, theirs.as_ref())) {
+                    match with_edits(&edits, |e| few.edit(t, e, keys.as_ref())) {
                         Ok(t) => { count[4] += 1; assert_eq!(Some(few.digest(t)), apply(&now, &edits).map(|v| v.root(salts)), "seed {seed}") }
                         Err(Error::Missing(_)) => {}
                         Err(e) => assert!(apply(&now, &edits).is_none(), "seed {seed}: {e:?} for {edits:?}"),
@@ -205,7 +288,7 @@ fn a_bent_witness_never_tells_a_lie() {
             if let Ok(t) = few.open_witness(&own, &bytes, WIDE) {
                 count[5] += 1;
                 for p in &paths { read(&mut few, t, p); }
-                for _ in 0..3 { let edits = changes(&mut r, &now, &pool, 3); let _ = with_edits(&edits, |e| few.edit(t, e, theirs.as_ref())); }
+                for _ in 0..3 { let edits = changes(&mut r, &now, &pool, 3); let _ = with_edits(&edits, |e| few.edit(t, e, keys.as_ref())); }
                 assert_eq!(few.digest(t), own);
             }
         }
@@ -219,12 +302,12 @@ fn bytes_from_a_stranger_do_not_crash_it() {
     const COUNTS: [u64; 14] = [0, 1, 2, 3, 4, 5, 4096, 4097, 1 << 31, 1 << 32, (1 << 32) + 1, (1 << 53) - 1, 1 << 53, u64::MAX];
     fn count(r: &mut Rng) -> u64 { if r.one_in(3) { *r.pick(&COUNTS) } else { r.below(12) as u64 } }
     fn node(r: &mut Rng, room: usize, s: bool) -> N {
-        let salt = s.then_some([r.below(2) as u8; 16]);
+        let salt = s.then_some([r.below(2) as u8; 32]);
         let c = count(r);
         match if room == 0 { r.below(3) } else { r.below(8) } {
             0 => N::Stub([1 + r.below(3) as u8; 32]),
             1 => N::Value(salt, if r.one_in(4) { (0..r.below(12)).map(|_| r.next() as u8).collect() } else { vec![r.below(24) as u8] }),
-            2 => N::Record([r.below(2) as u8; 64]),
+            2 => N::Record(salt, [r.below(2) as u8; 64]),
             3 | 4 => { let root = map(r, room - 1, s, [0; 32], 0); N::Map(if r.one_in(4) { c } else { entries(&root) + r.below(2) as u64 }, salt, Box::new(root)) }
             5 | 6 => N::List(c, salt, (c > 0).then(|| Box::new(list(r, room - 1, s, depth(c), 0, c)))),
             _ => N::Long(5 + r.below(2) as u8, c, salt, [r.below(2) as u8; 32]),
@@ -259,7 +342,7 @@ fn bytes_from_a_stranger_do_not_crash_it() {
         let mut store = Store::new();
         let Ok(t) = store.open_witness(&w.digest(0), &bytes, WIDE) else { assert_eq!(store.nodes(), 0); continue };
         opened += 1;
-        let salted = s.then(|| Salts::root(&[1; 32]).theirs());
+        let keys = s.then(|| Keys::root(Place::root(&[1; 32]).theirs()));
         // Paths that go down what is there
         fn down(r: &mut Rng, w: &N) -> Path {
             let mut path = vec![];
@@ -282,7 +365,7 @@ fn bytes_from_a_stranger_do_not_crash_it() {
             read_ += 1;
             let mut edits: Vec<Change> = vec![(path.clone(), if r.one_in(2) { Do::Gone } else { Do::Set(plain(&mut r)) })];
             if r.one_in(2) { edits.push((down(&mut r, &w), if r.one_in(2) { Do::Gone } else { Do::Set(plain(&mut r)) })) }
-            if with_edits(&edits, |e| store.edit(t, e, salted.as_ref())).is_ok() { edited += 1 }
+            if with_edits(&edits, |e| store.edit(t, e, keys.as_ref())).is_ok() { edited += 1 }
         }
         assert_eq!(store.digest(t), w.digest(0));
         // Random damage as well
@@ -357,7 +440,7 @@ fn large_trees_too() {
                 }
                 store.start_recording();
                 let next = with_edits(&edits, |e| store.edit(tree, e, None)).unwrap();
-                let witness = store.recorded(tree, None);
+                let witness = store.recorded(tree, true).unwrap();
                 let mut few = Store::new();
                 let part = few.open_witness(&store.digest(tree), &witness, WIDE).unwrap();
                 let again = with_edits(&edits, |e| few.edit(part, e, None)).unwrap();
@@ -411,10 +494,54 @@ fn there_is_no_second_spelling() {
 fn a_root_is_compared_whole() {
     let mut store = Store::new();
     let tree = store.build(&[0x82, 5, 6], None).unwrap();
-    let (root, proof) = (store.digest(tree), store.prove(tree, &[num(1)], None).unwrap());
+    let (root, proof) = (store.digest(tree), store.prove(tree, &[num(1)], true).unwrap());
     for i in 0..32 {
         let mut other = root;
         other[i] ^= 1;
         assert!(matches!(store.open_witness(&other, &proof, WIDE), Err(Error::Witness(_))), "byte {i}");
     }
+}
+
+/// A witness of a private state that is made without leave to show neighbours shows no entry that was not asked for, and is refused only when it would.
+#[test]
+fn neighbours_are_shown_only_with_leave() {
+    let pool = pool();
+    let mut count = [0usize; 3];
+    for seed in rounds(1500) {
+        let mut r = Rng::new(seed ^ 0x4e16);
+        let key = Place::root(&[seed as u8; 32]);
+        let most = 1 + r.below(30);
+        let now = state(&mut r, &pool, most);
+        let mut store = Store::new();
+        let tree = store.build(&now.cbor(), Some(&key.theirs())).unwrap();
+        for _ in 0..8 {
+            let read_only = r.one_in(2);
+            let edits = if read_only { vec![] } else { changes(&mut r, &now, &pool, 3) };
+            let path = asked(&mut r, &now, &pool, 1).pop().unwrap();
+            let paths: Vec<&Path> = if read_only { vec![&path] } else { edits.iter().map(|e| &e.0).collect() };
+            let run = |store: &mut Store, leave: bool| {
+                store.start_recording();
+                let made = if read_only { store.get(tree, &path).is_ok() } else { with_edits(&edits, |e| store.edit(tree, e, Some(&Keys::root(key.theirs())))).map(|t| store.release(t)).is_ok() };
+                (made, store.recorded(tree, leave))
+            };
+            let (made, with) = run(&mut store, true);
+            let (_, without) = run(&mut store, false);
+            let mut shown = vec![];
+            places_shown(&Parse::whole(&with.unwrap()), &mut shown);
+            let mut asked_for: Vec<D> = paths.iter().flat_map(|p| p.iter().map(|s| place(s))).collect();
+            asked_for.sort();
+            let others = shown.iter().any(|p| asked_for.binary_search(p).is_err());
+            match without {
+                Ok(_) => { count[0] += 1; assert!(!others, "seed {seed}: {paths:?}") }
+                Err(e) => { assert_eq!(e, Error::Neighbour); count[if others { 1 } else { 2 }] += 1 }
+            }
+            // By counts, so that it does not depend on who happens to stand beside
+            if made && read_only {
+                let missing = (0..path.len()).find(|i| now.at(&path[..i + 1]).is_none());
+                let some = missing.is_some_and(|i| matches!(now.at(&path[..i]), Some(Val::Map(m)) if !m.is_empty()));
+                assert_eq!(run(&mut store, false).1.is_err(), some, "seed {seed}: {path:?}");
+            }
+        }
+    }
+    println!("shown without leave {}, refused with a neighbour in it {}, refused by the count alone {}", count[0], count[1], count[2]);
 }

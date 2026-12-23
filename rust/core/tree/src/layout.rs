@@ -18,36 +18,30 @@ pub enum Kind {
 
 /// A text or byte string longer than this is a list of pieces of this size.
 pub const PIECE: usize = 4096;
-pub type Salt = [u8; 16];
+/// A list or map has at most this many entries: JavaScript counts no further.
+pub const MAX_COUNT: u64 = (1 << 53) - 1;
+/// Every value lies at most this many steps below the root, as in the kernel's encoder. A map or list that deep is empty.
+pub const MAX_DEPTH: usize = 256;
 
-/// `root ‖ kind (1) | count (8, little-endian) | salt (16) | zeros (7)`, as `keys::TOP` hashes it.
-pub fn top_block(root: &Digest, kind: Kind, count: u64, salt: Option<&Salt>) -> hash::Block {
+/// `root ‖ kind (1) | count (8, little-endian) | zeros (23)`, as `keys::TOP` hashes it.
+pub fn top_block(root: &Digest, kind: Kind, count: u64) -> hash::Block {
     let mut block = [0; 64];
     block[..32].copy_from_slice(root);
     block[32] = kind as u8;
     block[33..41].copy_from_slice(&count.to_le_bytes());
-    if let Some(salt) = salt {
-        block[41..57].copy_from_slice(salt);
-    }
     block
 }
 
-pub fn top(root: &Digest, kind: Kind, count: u64, salt: Option<&Salt>) -> Digest {
-    hash::node(&keys::TOP, &top_block(root, kind, count, salt))
+pub fn top(root: &Digest, kind: Kind, count: u64) -> Digest {
+    hash::node(&keys::TOP, &top_block(root, kind, count))
 }
 
-pub fn value(bytes: &[u8], salt: Option<&Salt>) -> Digest {
-    match salt {
-        None => hash::bytes(&keys::VALUE, &[], bytes),
-        Some(salt) => hash::bytes(&keys::SALTED_VALUE, salt, bytes),
-    }
+pub fn value(bytes: &[u8]) -> Digest {
+    hash::bytes(&keys::VALUE, bytes)
 }
 
-pub fn piece(bytes: &[u8], salt: Option<&Salt>) -> Digest {
-    match salt {
-        None => hash::bytes(&keys::PIECE, &[], bytes),
-        Some(salt) => hash::bytes(&keys::SALTED_PIECE, salt, bytes),
-    }
+pub fn piece(bytes: &[u8]) -> Digest {
+    hash::bytes(&keys::PIECE, bytes)
 }
 
 /// Exactly 64 bytes laid out by someone's own rules.
@@ -109,7 +103,7 @@ pub fn index(step: &[u8], count: u64) -> Option<u64> {
 
 /// Where a map keeps the entry of `step`.
 pub fn place(step: &[u8]) -> Digest {
-    hash::bytes(&keys::KEY, &[], step)
+    hash::bytes(&keys::KEY, step)
 }
 
 /// The turn a map takes at `depth`: the bits of the place's bytes in order, highest first. `false` is left.
@@ -118,28 +112,38 @@ pub fn turn(place: &Digest, depth: usize) -> bool {
     place[depth >> 3] >> (7 - (depth & 7)) & 1 == 1
 }
 
-/// Where the salts below one map, list or value come from. A member's own is made from its container's, so handing over that of
-/// a container opens all of it and nothing beside it.
+/// The keys of one place in a private state: the root, a member of a map, or an item of a list.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Salted {
-    /// Shown with the value, or with every path through the container.
-    pub salt: Salt,
-    /// Shown only with a whole container.
-    pub secret: [u8; 16],
+pub struct Key {
+    /// Makes the salt of what stands there, and leads nowhere else.
+    pub secret: Digest,
+    /// Gives both keys of each place in the map or list that stands there. Needed only if one does.
+    pub inside: Option<Digest>,
 }
 
-impl Salted {
-    fn of(digest: Digest) -> Self {
-        Self { salt: digest[..16].try_into().unwrap(), secret: digest[16..].try_into().unwrap() }
-    }
-    /// The salts of a whole state, from the 32-byte key its readers hold.
+impl Key {
+    /// The keys of a whole state, from the 32-byte key its readers hold.
     pub fn root(state_key: &[u8; 32]) -> Self {
-        Self::of(hash::bytes(&keys::SECRET, &[], state_key))
+        Self { secret: hash::bytes(&keys::SECRET, state_key), inside: Some(hash::bytes(&keys::INSIDE, state_key)) }
     }
-    pub fn member(&self, place: &Digest) -> Self {
-        Self::of(hash::bytes(&keys::SECRET, &self.secret, place))
-    }
-    pub fn item(&self, index: u64) -> Self {
-        Self::of(hash::bytes(&keys::SECRET, &self.secret, &index.to_le_bytes()))
-    }
+}
+
+/// The secret of the place `at` (a member's place, or `item`) in a map or list with this `inside`.
+pub fn secret(inside: &Digest, at: &Digest) -> Digest {
+    hash::pair(&keys::SECRET, inside, at)
+}
+pub fn inside(inside: &Digest, at: &Digest) -> Digest {
+    hash::pair(&keys::INSIDE, inside, at)
+}
+/// An item's number, as its keys are made with it.
+pub fn item(index: u64) -> Digest {
+    let mut out = [0; 32];
+    out[..8].copy_from_slice(&index.to_le_bytes());
+    out
+}
+pub fn salt(secret: &Digest, digest: &Digest) -> Digest {
+    hash::pair(&keys::SALT, secret, digest)
+}
+pub fn blind(salt: &Digest, digest: &Digest) -> Digest {
+    hash::pair(&keys::BLIND, salt, digest)
 }

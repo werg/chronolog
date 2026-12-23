@@ -1,0 +1,257 @@
+//! Rules of docs/STATE_TREE.md that each stop one attack or one mishap, with the smallest input that would show it.
+mod common;
+use chronolog_tree::{layout, Answer, Edit, Error, Key, Keys, Limits, Store, What};
+use common::{num, place, txt, Parse, N};
+
+const WIDE: Limits = Limits { bytes: 1 << 24, nodes: 1 << 20 };
+const ONE: What = What::Value(&[1]);
+fn mine() -> Key {
+    Key::root(&[1; 32])
+}
+fn set<'a>(path: &'a [Vec<u8>], what: What<'a>) -> [Edit<'a>; 1] {
+    [Edit { path, what }]
+}
+
+/// Whoever fills a ledger's state to the last step must not bring its exits to a stop.
+#[test]
+fn every_state_that_can_be_built_can_be_proven() {
+    let long = [&[0x59, 0x10, 0x01][..], &[7; 4097]].concat();
+    for (depth, inner) in [(256, long), (256, vec![1]), (256, vec![0x80]), (255, vec![0x81, 0xa0])] {
+        for key in [None, Some(&mine())] {
+            let mut store = Store::new();
+            let tree = store.build(&[vec![0x81; depth], inner.clone()].concat(), key).unwrap();
+            let path = vec![num(0); 256];
+            let proof = store.prove(tree, &path, false).unwrap();
+            let limits = Limits::of(1, 0, 256, 0, inner.len().min(4099));
+            let part = store.open_witness(&store.digest(tree), &proof, limits).unwrap();
+            assert_eq!(store.get(part, &path).map(|a| a != Answer::Nothing), Ok(true));
+            // And nothing lies deeper
+            assert!(store.edit(tree, &set(&vec![num(0); 257], ONE), key.map(|k| Keys::root(*k)).as_ref()).is_err());
+            assert_eq!(store.get(tree, &vec![num(0); 257]), Ok(Answer::Nothing));
+        }
+    }
+}
+
+/// Otherwise whoever brings the witness could make a judge refuse somebody else's honest step.
+#[test]
+fn a_public_state_does_not_open_as_a_private_one_or_the_reverse() {
+    let mut store = Store::new();
+    let public = store.build(&[0x80], None).unwrap();
+    let private = store.build(&[0x80], Some(&mine())).unwrap();
+    let empty_list = [0u8; 8];
+    for salt in [[0; 32], layout::salt(&mine().secret, &store.digest(public))] {
+        for tree in [public, private] {
+            let opened = store.open_witness(&store.digest(tree), &[&[1, 4][..], &salt, &empty_list].concat(), WIDE).is_ok();
+            assert_eq!(opened, tree == private && salt != [0; 32]);
+        }
+    }
+    assert!(store.open_witness(&store.digest(private), &[&[0, 4][..], &empty_list].concat(), WIDE).is_err());
+}
+
+#[test]
+fn an_edit_needs_the_right_key_and_no_needless_one() {
+    let wrong = Keys::root(Key::root(&[2; 32]));
+    let right = Keys::root(mine());
+    let mut store = Store::new();
+    let private = store.build(&[0x82, 1, 2], Some(&mine())).unwrap();
+    let public = store.build(&[0x82, 1, 2], None).unwrap();
+    let nodes = store.nodes();
+    // Also at the empty path: a private state is not replaced by a public one, nor the reverse
+    for path in [vec![num(0)], vec![num(2)], vec![]] {
+        for (tree, keys) in [(private, None), (private, Some(&wrong)), (public, Some(&right))] {
+            assert!(matches!(store.edit(tree, &set(&path, ONE), keys), Err(Error::Edit(_))), "{path:?}");
+        }
+        for (tree, keys) in [(private, Some(&right)), (public, None)] {
+            let next = store.edit(tree, &set(&path, ONE), keys).unwrap();
+            store.release(next);
+        }
+    }
+    assert_eq!(store.nodes(), nodes);
+    // A root that was not handed over is missing, before any key is looked at
+    for form in 0..2 {
+        for (tree, keys) in [(private, None), (private, Some(&wrong)), (public, None)] {
+            let root = store.digest(tree);
+            let closed = store.open_witness(&root, &[&[form, 0][..], &root].concat(), WIDE).unwrap();
+            assert_eq!(store.edit(closed, &set(&[], ONE), keys), Err(Error::Missing(root)));
+        }
+    }
+}
+
+/// The tree cannot see this. A judge has to compare the hash of the keys with the one the signer committed to, before anything follows from the root.
+#[test]
+fn keys_from_somebody_else_count_only_with_the_signers_hash_because_a_wrong_one_can_give_a_wrong_root() {
+    let mut store = Store::new();
+    let tree = store.build(&[0x82, 1, 2], Some(&mine())).unwrap();
+    let path = [num(2)];
+    let edit = set(&path, ONE);
+    let honest = store.keys_of_edit(tree, &edit, &mine()).unwrap();
+    let committed = honest.hash();
+    let mut keys: Vec<_> = honest.iter().cloned().collect();
+    assert_eq!(keys.iter().map(|k| k.0.len()).collect::<Vec<_>>(), [0, 1]);
+    keys[1].1.secret[31] ^= 1;
+    let forged = Keys::places(keys).unwrap();
+    let (right, wrong) = (store.edit(tree, &edit, Some(&honest)).unwrap(), store.edit(tree, &edit, Some(&forged)).unwrap());
+    assert_ne!(store.digest(right), store.digest(wrong));
+    assert_ne!(forged.hash(), committed);
+}
+
+/// The keys of an edit are enough for it, and for no guess at the entry beside it.
+#[test]
+fn the_keys_of_an_edit_do_not_open_the_entry_beside_it() {
+    let mut store = Store::new();
+    // { a: 5, b: 6 }, and b is changed
+    let tree = store.build(&[0xa2, 0x61, b'a', 5, 0x61, b'b', 6], Some(&mine())).unwrap();
+    let (a, b) = ([txt("a")], [txt("b")]);
+    let edit = set(&b, ONE);
+    let keys = store.keys_of_edit(tree, &edit, &mine()).unwrap();
+    assert!(keys.iter().all(|k| k.1.inside.is_none()));
+    let beside = store.get(tree, &a).map(|x| match x { Answer::Value(d, _) => d, _ => unreachable!() }).unwrap();
+    let digest = layout::value(&[5]);
+    let blind = |secret: &[u8; 32]| layout::blind(&layout::salt(secret, &digest), &digest);
+    assert_eq!(blind(&store.key_at(tree, &a, &mine()).unwrap().secret), beside);
+    for (_, key) in keys.iter() {
+        // As it is, or as if it led further
+        for secret in [key.secret, layout::secret(&key.secret, &place(&a[0])), layout::inside(&key.secret, &place(&a[0]))] {
+            assert_ne!(blind(&secret), beside);
+        }
+    }
+    assert!(matches!(store.edit(tree, &set(&a, ONE), Some(&keys)), Err(Error::Edit(_))));
+}
+
+/// A record is blinded as everything is, so whoever is shown the entry beside it cannot try out what it is.
+#[test]
+fn a_neighbours_record_cannot_be_guessed_in_a_private_state() {
+    let account = |balance: u8| { let mut b = [0; 64]; b[0] = balance; b };
+    let keys = Keys::root(mine());
+    let mut store = Store::new();
+    let empty = store.build(&[0x80], Some(&mine())).unwrap();
+    let (first, second) = ([num(0)], [num(1)]);
+    let (a, b) = (account(5), account(77));
+    let tree = store.edit(empty, &[Edit { path: &first, what: What::Record(&a) }, Edit { path: &second, what: What::Record(&b) }], Some(&keys)).unwrap();
+    let proof = store.prove(tree, &first, false).unwrap();
+    let shown = |n: u8| { let d = chronolog_tree::record(&account(n)); proof.windows(32).any(|w| w == d) };
+    assert_eq!((0..=255).find(|n| shown(*n)), None);
+    let one = store.open_witness(&store.digest(tree), &proof, WIDE).unwrap();
+    assert!(matches!(store.get(one, &first), Ok(Answer::Record(_, r)) if *r == a));
+}
+
+/// The place of a key has no secret in it, so a name can be tried out. Whoever makes such a proof has to say that this is fine.
+#[test]
+fn a_neighbours_key_is_shown_only_with_leave() {
+    let mut store = Store::new();
+    let tree = store.build(&[0xa1, 0x65, b'a', b'l', b'i', b'c', b'e', 1], Some(&mine())).unwrap();
+    let bob = [txt("bob")];
+    assert_eq!(store.prove(tree, &bob, false), Err(Error::Neighbour));
+    let proof = store.prove(tree, &bob, true).unwrap();
+    assert!(proof.windows(32).any(|w| w == place(&txt("alice"))), "what the leave is for");
+    // A public state hides nothing
+    let public = store.build(&[0xa1, 0x65, b'a', b'l', b'i', b'c', b'e', 1], None).unwrap();
+    assert!(store.prove(public, &bob, false).is_ok());
+}
+
+/// The salt follows from the content, so whoever was shown a value once cannot try out the next one there. They recognise the old one if it comes back.
+#[test]
+fn a_salt_shown_once_does_not_open_later_values() {
+    let keys = Keys::root(mine());
+    let mut store = Store::new();
+    let tree = store.build(&[0x82, 5, 6], Some(&mine())).unwrap();
+    let salt = |proof: &[u8]| match Parse::whole(proof) {
+        N::List(_, _, Some(root)) => match *root { N::LInner(_, Some(item)) => match *item { N::Value(Some(salt), _) => salt, _ => unreachable!() }, _ => unreachable!() },
+        _ => unreachable!(),
+    };
+    let shown = salt(&store.prove(tree, &[num(1)], false).unwrap());
+    let path = [num(1)];
+    let later = store.edit(tree, &set(&path, What::Value(&[9])), Some(&keys)).unwrap();
+    let neighbour = store.prove(later, &[num(0)], false).unwrap();
+    let guess = |proof: &[u8]| (0..24u8).find(|n| { let d = layout::blind(&shown, &layout::value(&[*n])); proof.windows(32).any(|w| w == d) });
+    assert_eq!(guess(&neighbour), None, "the value that came later");
+    let back = store.edit(later, &set(&path, What::Value(&[6])), Some(&keys)).unwrap();
+    assert_eq!(guess(&store.prove(back, &[num(0)], false).unwrap()), Some(6), "the same value again");
+}
+
+/// Whoever holds a private witness can hand on a part of it without any key.
+#[test]
+fn a_witness_made_from_a_private_witness_opens() {
+    let mut store = Store::new();
+    let tree = store.build(&[0x82, 5, 6], Some(&mine())).unwrap();
+    let root = store.digest(tree);
+    store.start_recording();
+    for i in 0..2 { store.get(tree, &[num(i)]).unwrap(); }
+    let both = store.recorded(tree, false).unwrap();
+    let mut reader = Store::new();
+    let part = reader.open_witness(&root, &both, WIDE).unwrap();
+    let one = reader.prove(part, &[num(1)], false).unwrap();
+    assert_eq!(one, store.prove(tree, &[num(1)], false).unwrap());
+    let end = reader.open_witness(&root, &one, WIDE).unwrap();
+    assert!(matches!(reader.get(end, &[num(1)]), Ok(Answer::Value(_, [6]))));
+    assert!(matches!(reader.get(end, &[num(0)]), Err(Error::Missing(_))));
+}
+
+/// A recording inside another one ends alone, and the outer has all of it.
+#[test]
+fn a_proof_made_while_a_witness_is_recorded_leaves_that_whole() {
+    let mut store = Store::new();
+    let tree = store.build(&[0x84, 5, 6, 7, 8], None).unwrap();
+    store.start_recording();
+    store.get(tree, &[num(0)]).unwrap();
+    let inner = store.prove(tree, &[num(3)], false).unwrap();
+    let outer = store.recorded(tree, false).unwrap();
+    assert_eq!(inner, store.prove(tree, &[num(3)], false).unwrap());
+    let part = store.open_witness(&store.digest(tree), &outer, WIDE).unwrap();
+    for (i, there) in [(0, true), (1, false), (2, false), (3, true)] {
+        assert_eq!(store.get(part, &[num(i)]).is_ok(), there, "{i}");
+    }
+}
+
+/// On a machine of 32 bits a number must not be cut to its lower half: `--target wasm32-wasip1` shows it.
+#[test]
+fn a_dense_list_has_nothing_past_its_end() {
+    let list = chronolog_tree::DenseList::new(vec![[1; 32], [2; 32]]);
+    assert_eq!(list.get(1 << 32), None);
+    assert_eq!(list.path(1 << 32), [[0; 32]]);
+}
+
+/// A reader takes no count over 2^53 - 1, so an edit makes none.
+#[test]
+fn an_edit_does_not_count_further_than_a_reader() {
+    let last = (1u64 << 53) - 2;
+    let count = last + 1;
+    let edge = (0..53).fold(N::Value(None, vec![1]), |below, level| if last >> level & 1 == 1 { N::LInner(Box::new(N::Stub([5; 32])), Some(Box::new(below))) } else { N::LInner(Box::new(below), None) });
+    let list = N::List(count, None, Some(Box::new(edge)));
+    let mut store = Store::new();
+    let tree = store.open_witness(&list.digest(0), &list.bytes(false), WIDE).unwrap();
+    assert!(matches!(store.edit(tree, &set(&[num(count as i64)], ONE), None), Err(Error::Edit(_))));
+    // The last one can still be changed
+    assert!(store.edit(tree, &set(&[num(last as i64)], ONE), None).is_ok());
+    let (a, b) = (txt("a"), txt("b"));
+    let map = N::Map(count, None, Box::new(N::Leaf(place(&a), Box::new(N::Value(None, vec![1])))));
+    assert!(store.open_witness(&map.digest(0), &map.bytes(false), WIDE).is_err(), "one entry shown, and nothing closed");
+    let left = !common::bit(&place(&b), 0);
+    let closed = |d: u8| Box::new(N::Stub([d; 32]));
+    let map = N::Map(count, None, Box::new(if left { N::MInner(Box::new(N::Leaf({ let mut p = place(&b); p[31] ^= 1; p }, closed(3))), closed(5)) } else { N::MInner(closed(5), Box::new(N::Leaf({ let mut p = place(&b); p[31] ^= 1; p }, closed(3)))) }));
+    let tree = store.open_witness(&map.digest(0), &map.bytes(false), WIDE).unwrap();
+    assert!(matches!(store.edit(tree, &set(&[b], ONE), None), Err(Error::Edit(_))));
+}
+
+/// A device's fault and no verdict: nothing stays behind, and the other trees go on.
+#[test]
+fn a_store_that_is_full_says_so_and_keeps_its_trees() {
+    let mut store = Store::with_most(40);
+    let tree = store.build(&[0x83, 1, 2, 3], None).unwrap();
+    let (root, nodes) = (store.digest(tree), store.nodes());
+    let large = [&[0x98, 100][..], &[7; 100]].concat();
+    assert_eq!(store.build(&large, None), Err(Error::Memory));
+    assert_eq!(store.edit(tree, &set(&[num(3)], What::Value(&large)), None), Err(Error::Memory));
+    let mut whole = Store::new();
+    let other = whole.build(&large, None).unwrap();
+    whole.start_recording();
+    for i in 0..100 { whole.get(other, &[num(i)]).unwrap(); }
+    let witness = whole.recorded(other, false).unwrap();
+    assert_eq!(store.open_witness(&whole.digest(other), &witness, WIDE), Err(Error::Memory));
+    assert_eq!((store.nodes(), store.digest(tree)), (nodes, root));
+    let next = store.edit(tree, &set(&[num(3)], ONE), None).unwrap();
+    assert!(matches!(store.get(next, &[num(3)]), Ok(Answer::Value(_, [1]))));
+    store.release(tree);
+    store.release(next);
+    assert_eq!(store.nodes(), 0);
+}

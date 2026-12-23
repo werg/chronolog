@@ -30,6 +30,20 @@ fn step(v: &Value) -> Vec<u8> {
 fn path(v: &Value) -> Vec<Vec<u8>> {
     list(v).iter().map(step).collect()
 }
+fn state_key(v: &Value) -> Key {
+    Key::root(&hex(&v["stateKey"]).try_into().unwrap())
+}
+fn with_edits<T>(v: &Value, run: impl FnOnce(&[Edit]) -> T) -> T {
+    let paths: Vec<_> = list(v).iter().map(|e| path(&e["path"])).collect();
+    let values: Vec<_> = list(v).iter().map(|e| e.get("state").map(hex)).collect();
+    let records: Vec<Option<[u8; 64]>> = list(v).iter().map(|e| e.get("record").map(|r| hex(r).try_into().unwrap())).collect();
+    let edits: Vec<Edit> = paths.iter().zip(values.iter().zip(&records)).map(|(path, what)| Edit { path, what: match what {
+        (Some(value), _) => What::Value(value),
+        (_, Some(record)) => What::Record(record),
+        _ => What::Gone,
+    } }).collect();
+    run(&edits)
+}
 const WIDE: Limits = Limits { bytes: 1 << 24, nodes: 1 << 20 };
 
 #[test]
@@ -38,8 +52,9 @@ fn keys_places_and_nodes() {
     assert_eq!(v["format"], FORMAT);
     let uses = [
         ("key", "key", keys::KEY), ("mapInner", "map-inner", keys::MAP_INNER), ("mapLeaf", "map-leaf", keys::MAP_LEAF), ("listInner", "list-inner", keys::LIST_INNER),
-        ("top", "top", keys::TOP), ("value", "value", keys::VALUE), ("saltedValue", "salted-value", keys::SALTED_VALUE), ("piece", "piece", keys::PIECE),
-        ("saltedPiece", "salted-piece", keys::SALTED_PIECE), ("record", "record", keys::RECORD), ("secret", "secret", keys::SECRET),
+        ("top", "top", keys::TOP), ("value", "value", keys::VALUE), ("piece", "piece", keys::PIECE),
+        ("record", "record", keys::RECORD), ("secret", "secret", keys::SECRET), ("inside", "inside", keys::INSIDE),
+        ("salt", "salt", keys::SALT), ("blind", "blind", keys::BLIND), ("editKeys", "edit-keys", keys::EDIT_KEYS),
         ("commitment", "commitment", keys::COMMITMENT), ("tag", "tag", keys::TAG),
     ];
     assert_eq!(uses.len(), v["uses"].as_object().unwrap().len());
@@ -56,9 +71,7 @@ fn keys_places_and_nodes() {
     }
     for t in list(&v["tops"]) {
         let kind = [Kind::Map, Kind::List, Kind::Text, Kind::Bytes][t["kind"].as_u64().unwrap() as usize - 1];
-        let salt = hex(&t["salt"]).try_into().unwrap();
-        assert_eq!(layout::top(&digest(&t["root"]), kind, t["count"].as_u64().unwrap(), None), digest(&t["digest"]));
-        assert_eq!(layout::top(&digest(&t["root"]), kind, t["count"].as_u64().unwrap(), Some(&salt)), digest(&t["salted"]));
+        assert_eq!(layout::top(&digest(&t["root"]), kind, t["count"].as_u64().unwrap()), digest(&t["digest"]));
     }
     for l in list(&v["lists"]) {
         let items: Vec<Digest> = list(&l["items"]).iter().map(digest).collect();
@@ -68,30 +81,51 @@ fn keys_places_and_nodes() {
     for r in list(&v["records"]) {
         assert_eq!(record(&hex(&r["bytes"]).try_into().unwrap()), digest(&r["digest"]));
     }
+    // Each place lies in the one before
+    let mut around: Option<Digest> = None;
+    for p in list(&v["places"]) {
+        let (secret, inside) = (digest(&p["secret"]), digest(&p["inside"]));
+        match around {
+            None => assert_eq!(state_key(&v), Key { secret, inside: Some(inside) }),
+            Some(around) => {
+                let last = path(&p["path"]).pop().unwrap();
+                let at = layout::index(&last, u64::MAX).map_or_else(|| layout::place(&last), layout::item);
+                assert_eq!((layout::secret(&around, &at), layout::inside(&around, &at)), (secret, inside));
+            }
+        }
+        let one = layout::value(&[1]);
+        let salt = layout::salt(&secret, &one);
+        assert_eq!((salt, layout::blind(&salt, &one)), (digest(&p["salt"]), digest(&p["blind"])));
+        around = Some(inside);
+    }
 }
 
 #[test]
 fn states_changes_and_refusals() {
     let v = vectors();
-    let salted = Salted::root(&hex(&v["stateKey"]).try_into().unwrap());
+    let key = state_key(&v);
     let mut store = Store::new();
     let states = list(&v["states"]);
-    for s in states {
+    for s in states.iter().chain(list(&v["deepStates"])) {
         let state = hex(&s["state"]);
-        for (salts, name) in [(None, "digest"), (Some(&salted), "salted")] {
-            let tree = store.build(&state, salts).unwrap();
+        for (key, name) in [(None, "digest"), (Some(&key), "private")] {
+            let tree = store.build(&state, key).unwrap();
             assert_eq!(store.digest(tree), digest(&s[name]), "{}", s["state"]);
             store.release(tree);
         }
+    }
+    for s in list(&v["refusedStates"]) {
+        assert!(matches!(store.build(&hex(&s["state"]), None), Err(Error::Value(_))), "{}", s["why"]);
     }
     assert_eq!(store.nodes(), 0);
     let sample = hex(&states.last().unwrap()["state"]);
     for p in list(&v["proofs"]) {
         let (root, proof, path) = (digest(&p["root"]), hex(&p["proof"]), path(&p["path"]));
         // The same bytes from here
-        let salts = (proof[0] == 1).then_some(&salted);
-        let tree = store.build(&sample, salts).unwrap();
-        assert_eq!(store.prove(tree, &path, salts).unwrap(), proof, "{}", p["path"]);
+        let key = (p["private"] == true).then_some(&key);
+        let tree = store.build(&sample, key).unwrap();
+        assert_eq!(store.prove(tree, &path, true).unwrap(), proof, "{}", p["path"]);
+        assert_eq!(store.prove(tree, &path, false), if p["neighbours"] == true { Err(Error::Neighbour) } else { Ok(proof.clone()) }, "{}", p["path"]);
         let shown = store.open_witness(&root, &proof, WIDE).unwrap();
         match store.get(shown, &path).unwrap() {
             Answer::Nothing => assert_eq!(p["answer"], false),
@@ -129,27 +163,38 @@ fn states_changes_and_refusals() {
     for r in list(&v["refusedEdits"]) {
         let tree = store.build(&hex(&r["state"]), None).unwrap();
         let nodes = store.nodes();
-        let paths: Vec<_> = list(&r["edits"]).iter().map(|e| path(&e["path"])).collect();
-        let values: Vec<_> = list(&r["edits"]).iter().map(|e| e.get("state").map(hex)).collect();
-        let edits: Vec<Edit> = paths.iter().zip(&values).map(|(path, v)| Edit { path, what: v.as_ref().map_or(What::Gone, |v| What::Value(v)) }).collect();
-        assert!(matches!(store.edit(tree, &edits, None), Err(Error::Edit(_))), "{}", r["why"]);
+        assert!(matches!(with_edits(&r["edits"], |e| store.edit(tree, e, None)), Err(Error::Edit(_))), "{}", r["why"]);
         assert_eq!(store.nodes(), nodes);
         store.release(tree);
     }
-    for c in list(&v["changes"]) {
-        let salts = (c["salted"] == true).then_some(&salted);
-        let paths: Vec<_> = list(&c["edits"]).iter().map(|e| path(&e["path"])).collect();
-        let values: Vec<_> = list(&c["edits"]).iter().map(|e| e.get("state").map(hex)).collect();
-        let edits: Vec<Edit> = paths.iter().zip(&values).map(|(path, v)| Edit { path, what: v.as_ref().map_or(What::Gone, |v| What::Value(v)) }).collect();
-        let whole = store.build(&sample, salts).unwrap();
+    for r in list(&v["refusedKeys"]) {
+        let tree = store.build(&hex(&r["state"]), (r["private"] == true).then_some(&key)).unwrap();
+        let keys = r.get("keys").map(|k| Keys::read(&hex(k)).unwrap());
+        assert!(matches!(with_edits(&r["edits"], |e| store.edit(tree, e, keys.as_ref())), Err(Error::Edit(_))), "{}", r["why"]);
+        store.release(tree);
+    }
+    for (state, c) in list(&v["changes"]).iter().map(|c| (sample.clone(), c)).chain(list(&v["smallChanges"]).iter().enumerate().map(|(i, c)| ([&[0x82, 1, 2][..], &[0x85, 1, 2, 3, 4, 5], &[0x82, 1, 2]][i % 3].to_vec(), c))) {
+        let key = (c["private"] == true).then_some(&key);
+        let all = key.map(|key| Keys::root(*key));
+        let whole = store.build(&state, key).unwrap();
+        assert_eq!(store.digest(whole), digest(&c["root"]));
         store.start_recording();
-        let next = store.edit(whole, &edits, salts).unwrap();
-        assert_eq!(store.recorded(whole, salts), hex(&c["witness"]));
+        let next = with_edits(&c["edits"], |e| store.edit(whole, e, all.as_ref())).unwrap();
+        assert_eq!(store.recorded(whole, true).unwrap(), hex(&c["witness"]));
         assert_eq!(store.digest(next), digest(&c["after"]));
+        store.start_recording();
+        let again = with_edits(&c["edits"], |e| store.edit(whole, e, all.as_ref())).unwrap();
+        assert_eq!(store.recorded(whole, false).is_err(), c["neighbours"] == true);
+        // What a judge gets: the witness, and the keys of this edit
+        let some = key.map(|key| with_edits(&c["edits"], |e| store.keys_of_edit(whole, e, key)).unwrap());
+        if let Some(some) = &some {
+            assert_eq!((some.bytes(), some.hash()), (hex(&c["keys"]), digest(&c["keysHash"])));
+            assert_eq!(Keys::read(&some.bytes()).as_ref(), Ok(some));
+        }
         let part = store.open_witness(&digest(&c["root"]), &hex(&c["witness"]), WIDE).unwrap();
-        let after = store.edit(part, &edits, salts).unwrap();
+        let after = with_edits(&c["edits"], |e| store.edit(part, e, some.as_ref())).unwrap();
         assert_eq!(store.digest(after), digest(&c["after"]));
-        for id in [whole, next, part, after] {
+        for id in [whole, next, again, part, after] {
             store.release(id);
         }
     }
@@ -171,11 +216,8 @@ impl Dice {
 fn bytes_of_any_length_hash_as_the_library_does() {
     let input: Vec<u8> = (0..20_000u32).map(|i| (i * 7 % 251) as u8).collect();
     let key = &keys::VALUE;
-    for size in (0..200).chain([1007, 1008, 1009, 1023, 1024, 1025, 2047, 2048, 2049, 3072, 3073, 4096, 4097, 5120, 7000, 20_000 - 16]) {
-        for head in [0, 1, 16] {
-            let expected = blake3::keyed_hash(key, &input[..head + size]);
-            assert_eq!(hash::bytes(key, &input[..head], &input[head..head + size]), *expected.as_bytes(), "{head} + {size}");
-        }
+    for size in (0..200).chain([1007, 1008, 1009, 1023, 1024, 1025, 2047, 2048, 2049, 3072, 3073, 4096, 4097, 5120, 7000, 20_000]) {
+        assert_eq!(hash::bytes(key, &input[..size]), *blake3::keyed_hash(key, &input[..size]).as_bytes(), "{size}");
     }
 }
 
@@ -199,7 +241,7 @@ fn a_dense_list_traces_every_change() {
     let mut dice = Dice(7);
     for _ in 0..200 {
         let count = dice.roll(40);
-        let item = |n: u64| layout::value(&[0x18, 24 + (n % 200) as u8], None);
+        let item = |n: u64| layout::value(&[0x18, 24 + (n % 200) as u8]);
         let mut items: Vec<Digest> = (0..count).map(item).collect();
         let mut dense = DenseList::new(items.clone());
         for _ in 0..4 {
@@ -253,10 +295,10 @@ fn a_dense_list_traces_every_change() {
 fn a_state_has_a_greatest_depth() {
     let mut store = Store::new();
     let nested = |n: usize| [vec![0x81; n], vec![0]].concat();
-    let whole = store.build(&nested(64), None).unwrap();
-    assert!(store.build(&nested(65), None).is_err());
+    let whole = store.build(&nested(256), None).unwrap();
+    assert!(store.build(&nested(257), None).is_err());
     // Nor does it get deeper by edits
-    let path = vec![layout::number(0); 63];
+    let path = vec![layout::number(0); 255];
     assert!(store.edit(whole, &[Edit { path: &path, what: What::Value(&nested(1)) }], None).is_ok());
     assert!(store.edit(whole, &[Edit { path: &path, what: What::Value(&nested(2)) }], None).is_err());
 }
@@ -304,7 +346,7 @@ fn keys_ground_to_crowd_a_place_do_not_pass_the_bound() {
     let paths: Vec<Vec<Vec<u8>>> = found.iter().map(|k| vec![layout::text(k.as_ref().unwrap())]).collect();
     let edits: Vec<Edit> = paths.iter().map(|path| Edit { path, what: What::Value(&big) }).collect();
     let tree = store.edit(empty, &edits, None).unwrap();
-    let proof = store.prove(tree, &[layout::text("victim")], None).unwrap();
+    let proof = store.prove(tree, &[layout::text("victim")], true).unwrap();
     // The path really is as long as they made it, and not a byte of what they stored is in it
     assert!(proof.len() > 17 * 33 && proof.len() < 17 * 34 + 150, "{}", proof.len());
     assert!(proof.len() <= Limits::of(1, 1, 0, 0, 0).bytes);
@@ -314,7 +356,7 @@ fn keys_ground_to_crowd_a_place_do_not_pass_the_bound() {
 fn a_witness_keeps_to_its_limits() {
     let mut store = Store::new();
     let tree = store.build(&[0x82, 1, 2], None).unwrap();
-    let (root, proof) = (store.digest(tree), store.prove(tree, &[layout::number(1)], None).unwrap());
+    let (root, proof) = (store.digest(tree), store.prove(tree, &[layout::number(1)], true).unwrap());
     // The list, its inner node, a stub and the value
     for (bytes, nodes, ok) in [(proof.len(), 4, true), (proof.len() - 1, 4, false), (proof.len(), 3, false)] {
         assert_eq!(store.open_witness(&root, &proof, Limits { bytes, nodes }).is_ok(), ok);
@@ -327,8 +369,8 @@ fn what_is_too_deep_is_refused_for_that() {
     let mut why = |witness: Vec<u8>| store.open_witness(&EMPTY, &witness, WIDE).unwrap_err();
     let count = 1u64.to_le_bytes();
     let nested = |n: usize| [vec![0], [&[4][..], &count].concat().repeat(n)].concat();
-    assert_eq!(why(nested(65)), Error::Witness("it is nested too deep"));
-    assert_eq!(why(nested(64)), Error::Witness("it ends too early"));
+    assert_eq!(why(nested(257)), Error::Witness("it is nested too deep"));
+    assert_eq!(why(nested(256)), Error::Witness("it ends too early"));
     let chain = |n: usize| [&[0, 3][..], &count, &vec![9; n]].concat();
     assert_eq!(why(chain(257)), Error::Witness("a map is too deep"));
     assert_eq!(why(chain(256)), Error::Witness("it ends too early"));
@@ -344,9 +386,51 @@ fn a_map_has_its_keys_in_order_and_once() {
 }
 
 #[test]
-fn a_private_state_changes_only_with_its_secret() {
+fn keys_cover_an_edit_or_not() {
+    let v = vectors();
+    let key = state_key(&v);
     let mut store = Store::new();
-    let tree = store.build(&[0x81, 1], Some(&Salted::root(&[1; 32]))).unwrap();
-    let path = [layout::number(0)];
-    assert!(matches!(store.edit(tree, &[Edit { path: &path, what: What::Value(&[2]) }], None), Err(Error::Edit(_))));
+    let of = |v: &Value| v.get("keys").map(|k| Keys::read(&hex(k)).unwrap());
+    let c = &v["covered"];
+    let (private, public) = (store.build(&hex(&c["state"]), Some(&key)).unwrap(), store.build(&hex(&c["state"]), None).unwrap());
+    assert_eq!((store.digest(private), store.digest(public)), (digest(&c["root"]), digest(&c["publicRoot"])));
+    for case in list(&c["cases"]) {
+        let (why, edits) = (&case["why"], &case["edits"]);
+        let made = with_edits(edits, |e| store.keys_of_edit(private, e, &key)).unwrap();
+        assert_eq!(Some(made), of(&case["by"][0]), "{why}");
+        for (tree, witness, by) in [(private, &case["witness"], list(&case["by"]).clone()), (public, &case["public"]["witness"], vec![])] {
+            store.start_recording();
+            with_edits(edits, |e| store.covered(tree, e, None)).unwrap();
+            let witness = hex(witness);
+            assert_eq!(store.recorded(tree, true).unwrap(), witness, "{why}");
+            let part = store.open_witness(&store.digest(tree), &witness, WIDE).unwrap();
+            for b in &by {
+                let keys = of(b);
+                for tree in [tree, part] {
+                    let covered = with_edits(edits, |e| store.covered(tree, e, keys.as_ref())).unwrap();
+                    assert_eq!(covered, b["covered"], "{why}: {}", b["why"]);
+                }
+                let done = with_edits(edits, |e| store.edit(tree, e, keys.as_ref()));
+                assert_eq!(done.is_ok(), b["covered"] == true && case["refused"] == false, "{why}: {}", b["why"]);
+            }
+            if by.is_empty() {
+                let all = of(&case["by"][0]);
+                assert_eq!(with_edits(edits, |e| store.covered(part, e, None)).unwrap(), case["public"]["without"], "{why}");
+                assert_eq!(with_edits(edits, |e| store.covered(part, e, all.as_ref())).unwrap(), case["public"]["with"], "{why}");
+            }
+        }
+    }
+    let part = store.open_witness(&digest(&c["root"]), &hex(&c["closed"]["witness"]), WIDE).unwrap();
+    for b in list(&c["closed"]["by"]) {
+        assert_eq!(b["covered"], "missing");
+        assert!(matches!(with_edits(&c["closed"]["edits"], |e| store.covered(part, e, of(b).as_ref())), Err(Error::Missing(_))));
+    }
+    let tree = store.build(&hex(&v["randomEdits"]["state"]), Some(&key)).unwrap();
+    for case in list(&v["randomEdits"]["cases"]) {
+        let keys = with_edits(&case["edits"], |e| store.keys_of_edit(tree, e, &key)).unwrap();
+        assert_eq!((Some(&keys), keys.hash()), (of(case).as_ref(), digest(&case["keysHash"])), "{}", case["edits"]);
+        assert_eq!(with_edits(&case["edits"], |e| store.covered(tree, e, Some(&keys))), Ok(true));
+        let done = with_edits(&case["edits"], |e| store.edit(tree, e, Some(&keys))).map(|t| store.digest(t)).ok();
+        assert_eq!(done, case.get("after").map(digest), "{}", case["edits"]);
+    }
 }
