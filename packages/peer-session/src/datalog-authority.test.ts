@@ -1434,9 +1434,8 @@ describe('quorum governance', () => {
 
     it('is signed in one form, its words in order', () => {
       const fact = createAuthorityFact({ logId: LOG, author: createLogIdentity(), authorTimeMs: 1, assertions: [{ relation: 'quorum', quorum: { ...UNLISTED, gated: ['org:*', '@signed-in', '@invite', '@anyone', '@invite'] } }] })
-      // Encoded by hand from RFC 8949, section 4.2.1, not by this code
       expect(fact.parts).toEqual([{ kind: 'assertion', relation: 'quorum', tuple: [
-        'a3656761746564846740616e796f6e656740696e766974656a407369676e65642d696e656f72673a2a69617070726f766572736d686f6c646572733a61646d6974697468726573686f6c6402',
+        { quorum: { gated: ['@anyone', '@invite', '@signed-in', 'org:*'], threshold: 2, approvers: 'holders:admit' } },
       ] }])
     })
 

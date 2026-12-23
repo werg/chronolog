@@ -137,10 +137,7 @@ const bobReturning = new LogSession({
     { domain: 'private', topic: 'notes', programHash: notesProgram.hash, initialState: [] },
   ],
 })
-const boot = await bobReturning.bootFromHost({
-  authenticated: true,
-  trustedClaimers: new Set([host.identity.id]),
-})
+const boot = await bobReturning.bootFromHost({ authenticated: true })
 assert.equal(boot.unwrappedLockboxCount, 1)
 const bobPrivateNotes = /** @type {{ text: string }[]} */ (bobReturning.getEngine('private').getTopicState('notes'))
 assert.deepEqual(bobPrivateNotes.map(n => n.text), ['classified-note'])

@@ -229,6 +229,9 @@ that could read the keys at the start has lost read through an `until` before `t
 Peers refuse it after they open it. Before it seals, a writer starts the next epoch, and any writer
 may (`group_epoch`'s healing rule). A queued write is wrapped again under the new key, so nothing
 stalls and the expired reader receives nothing written after its `until`.
+Two devices may start the same epoch at once. The entry signed first starts it. The other entry's key
+is none, and the rest of that entry holds: a removal stays a removal, and marks the group for its next
+epoch, since the removed device may hold the key that counts.
 Peers also check `minWriteEpoch`, as the service does, but at the fact's author time. They refuse an
 envelope under an epoch that a rotation closed before the fact was written. History written before
 the rotation still passes from peer to peer. The writer seals its unsettled write again under the

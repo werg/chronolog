@@ -139,13 +139,13 @@ export class SessionVotes {
   }
 
   #ownHost(domain: string): OwnVotesHost {
-    const { seal } = this.#host
+    const host = this.#host
     return {
       heldFrom: atMs => this.#mine(domain).filter(v => v.atMs >= atMs),
       tip: () => { const tip = this.book(domain).tip(this.self); return tip === undefined ? null : { id: tip.id, atMs: tip.atMs } },
       forked: () => this.book(domain).forks.some(f => f.by === this.self),
       give: ({ entry }) => this.#host.give(domain, entry),
-      seal: (contents, head, root) => seal(domain, contents, entryId(head, root)),
+      seal: (contents, head, root) => host.seal(domain, contents, entryId(head, root)),
       under: () => this.#host.under(domain),
     }
   }

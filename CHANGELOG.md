@@ -275,6 +275,9 @@ upgrading **On-Log** pinned standard modules / deterministic-core versions.
 
 - **A name from a log is only ever looked up among what the log named.** An import, a package file or a topic called `constructor` or `toString` was found in what every JavaScript object inherits. It then failed with an odd error, or counted as there. Now it is missing like any other unknown name. `@chronolog/pack` also keeps a file or an alias called `__proto__`.
 
+- **A member gets the right key when two devices start a key epoch at once.** The entry signed first counts, also when the other one reached the service first. The service then kept the other one's lockboxes in their slots and answered that the members had theirs, so a member who was away never got the epoch's key, not even from a device that holds it. A lockbox now counts only while it holds the key the log names for its epoch.
+- **Two devices that each remove somebody at the same moment remove both.** Breaking for a log where this happened: its rights are read anew. A removal and the key epoch it starts are one entry. When another entry had started that epoch, the whole entry fell, and the removed member was back without anybody being told. Now only its key falls: the removal holds, and the group is marked for its next epoch, which the next device that writes starts.
+
 ### On-log modules
 
 - **Standard programs take such names too.** An account, a workflow item, a map key, a set value or a list item called `constructor` counted as used already, or was dropped without an error. `accounts`, `crdt`, `text`, `workflow`, `quotas`, `sql` and `groups` now treat it as any other name.

@@ -16,7 +16,7 @@ import { checkPullProgress, compareAuthored, entryFactId, logEntrySignatureHolds
 import { GUEST_QUOTA_CODE, guestQuotaExcluded, guestQuotaItem, guestQuotaWindow, type GuestQuotaItem } from './log-guest-quota.js'
 import type { LogReadViewQueryResult } from './log-application.js'
 import { takePictures, type PictureQuestion } from './picture.js'
-import { type FirstReads, type LogBase } from './log-session-checkpoint-format.js'
+import type { FirstReads, LogBase } from './log-session-checkpoint-format.js'
 import { type FoldedEntry, type LogRows, logRowsAfter, NO_LOG_ROWS } from './log-rows.js'
 import { certificateProblem, isSequencePolicy, MAX_BATCH_FACTS, packCertificate, sequenceBatchDigest, sequenceMembers, sequencerMessage, signSequencerCertificate, unpackCertificate, type SequenceBatch, type SequenceCertificate, type SequenceChain, type SequencePolicy } from './settled-sequence.js'
 import type { BatchVerdict } from './sequence-committee.js'
@@ -31,7 +31,6 @@ import { LISTED_AT_ONCE, type OwnVote } from './own-votes.js'
 import type { VerifierHeldFact } from './finality-call.js'
 import { DEFAULT_SETTLEMENT, staticSignerSegments, type FactDecision, type DomainDecisions, type HeldFact, type ResolvedSettlement, settlementOf, keysNamedBy } from './log-anchors.js'
 import { type OwnStanding, type OwnWrite, lateAsksAt, lateHoldEnds, lateHoldMs, writesFollowing } from './log-late-writes.js'
-import { ANCHOR_QUORUM_PROGRAM_REF } from './finality-programs.generated.js'
 import type { CertificatePage, DomainFinality, AppStateCut, FactStatus, LogCheckpoint, SequenceCut, StoredLogEntry, VerifierBinding } from './log-session-types.js'
 import { SessionFinality } from './log-session-finality.js'
 import { DEFAULT_INTERPRETER } from './program-registry.js'
@@ -2362,8 +2361,6 @@ export class LogSession {
     this.#historyListeners.add(listener)
     return () => { this.#historyListeners.delete(listener) }
   }
-  /** The domains that went on without the history, folded again with it. */
-  #authorityLacked: Promise<unknown> = Promise.resolve()
   /** The authority being replayed from its history, until it is whole again (`#replayFromHistory`). */
   #authorityReplay: Promise<unknown> | null = null
   /** Domains whose history is being read again after the authority's was: not folded until it is here. */
@@ -2469,7 +2466,7 @@ export class LogSession {
     if (lacked.length > 0) {
       // What they went on without is here: what waited is folded in, and they are decided. Nothing
       // waits for this here: whoever holds a domain may be waiting for the history
-      this.#authorityLacked = Promise.all(lacked.map(d => this.#rebuildDomainEngine(d))).then(() => { this.#notifyChange(lacked) }).catch(() => undefined)
+      void Promise.all(lacked.map(d => this.#rebuildDomainEngine(d))).then(() => { this.#notifyChange(lacked) }).catch(() => undefined)
     }
     return false
   }
@@ -9690,7 +9687,7 @@ export class LogSession {
 
   #votesHost(store: BytesStore | null): SessionVotesHost {
     return {
-      logId: this.logId, identity: this.identity, store, clock: { now: () => this.#now(), after: systemClock.after },
+      logId: this.logId, identity: this.identity, store, clock: { now: () => this.#now(), after: (ms, run) => systemClock.after(ms, run) },
       domains: () => [AUTHORITY_DOMAIN, ...this.#domainSpecs.keys()],
       votesOn: domain => this.votesOn(domain),
       give: (domain, entry) => this.giveVote(domain, entry),

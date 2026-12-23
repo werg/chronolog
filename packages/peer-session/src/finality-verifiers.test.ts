@@ -6,7 +6,6 @@ import { describe, expect, it } from 'vitest'
 import { decodeVerifierOutput, encodeVerifierCall, type VerifierHeldFact } from './finality-call.js'
 import { ANCHOR_QUORUM_PROGRAM_REF } from './finality-anchor-quorum.js'
 import { decodeVoteState, decodeWaitingOn, encodeVoteContext, encodeVoteEvidence, encodeVoteState, VoteChains, voteJetCall, type Listing, type VoteContext, type VoteEvidence } from './vote-decision.js'
-import { programRef } from './program-bodies.js'
 
 /**
  * The standard finality verifier programs as built (tools/build-finality-verifiers.mjs): the

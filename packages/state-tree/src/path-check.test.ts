@@ -1,7 +1,7 @@
 import { readFileSync } from 'node:fs'
 import { authorId, bytesToHex, hexToBytes, NO_STEP, type StepName } from '@chronolog/canonical'
 import { mldsa65PublicKeyFromSeedSync } from '@chronolog/crypto'
-import { copyBySealing, entryId, entryRoot, showPart, sealEntries, voteParts, type EntryPart, type VoteRoot } from '@chronolog/kernel'
+import { copyBySealing, entryId, entryRoot, showPart, sealEntries, voteParts, type EntryPart } from '@chronolog/kernel'
 import { askSigners, firstSigners, saySigners, signerList, USUAL_LIST, USUAL_WAIT_MS, type SignerChange, type SignerList, type SignersState, type SignersWord } from '@chronolog/authority/signers'
 import { NO_END } from '@chronolog/authority/seats'
 import { beforeAll, describe, expect, it } from 'vitest'
@@ -46,7 +46,7 @@ beforeAll(() => { tree = Tree.of(STATE); root = tree.root })
 interface VoteSaid { readonly step?: StepName; readonly through?: number | null; readonly authority?: number; readonly over?: Uint8Array; readonly picture?: Uint8Array; readonly domain?: string; readonly log?: Uint8Array; readonly at?: number; readonly only?: number[]; readonly sealing?: Uint8Array }
 /** The parts of a vote: after `request` come `under` and `root`. */
 function vote(by: Person, { step = NO_STEP, through = F, authority = A, over = root, domain = 'votes/app', only = [1, 2], picture, ...rest }: VoteSaid = {}): ShownEntry {
-  const parts: EntryPart[] = [['request', 'r'], ...voteParts({ under: step, root: { through, authority, root: over, ...(picture === undefined ? {} : { picture }) } as VoteRoot })]
+  const parts: EntryPart[] = [['request', 'r'], ...voteParts({ under: step, root: { through, authority, root: over, ...(picture === undefined ? {} : { picture }) } })]
   expect(parts.map(p => p[0])).toEqual(['request', 'under', 'root'])
   return shown(by, parts, { domain, only, ...rest })
 }

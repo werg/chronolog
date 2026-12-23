@@ -1,9 +1,6 @@
-import { principalOf } from '@chronolog/canonical'
 import { describe, expect, it } from 'vitest'
-import { committeePolicy, equivocatorsOf, MAX_SETTLEMENT_WEIGHT, quorumOf, refuseQuorumOf, resolveSettlement, settlementPolicyProblem, staticSignerSegments } from './log-anchors.js'
-import { createLogIdentity } from './log-session-identity.js'
+import { equivocatorsOf, quorumOf, refuseQuorumOf, resolveSettlement } from './log-anchors.js'
 
-const [alice, bob, carol] = [createLogIdentity(), createLogIdentity(), createLogIdentity()]
 
 describe('settlement policies', () => {
   it('an accepting and a refusing quorum share more signers than the policy tolerates equivocating', () => {

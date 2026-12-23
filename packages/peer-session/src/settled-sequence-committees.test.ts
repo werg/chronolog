@@ -539,7 +539,7 @@ describe('different orderings in one log', () => {
   const DOMAINS = ['notes', 'seq', 'bft', 'crash']
 
   it('each domain has its own order and finality; a stalled committee holds back no other; a new device joins from checkpoints and from the whole log', async () => {
-    const { sessions, mesh, clock, ids, genesis, facts } = await mixed()
+    const { sessions, mesh, clock, genesis, facts } = await mixed()
     const [owner, , , , sequencer] = sessions
     mesh.all(...sessions)
     for (const s of sessions.slice(1)) await mesh.seat(s, 'bft')

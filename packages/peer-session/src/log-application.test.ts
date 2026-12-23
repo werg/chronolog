@@ -1078,7 +1078,8 @@ describe('a key epoch this device starts', () => {
    */
   async function rotationPage() {
     const { generateEpochKey, groupEpoch } = await import('./log-session.js')
-    const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
+    const store = new MemoryBytesStore()
+    const host = new LogService({ identity: createLogIdentity(), store })
     const owner = createLogIdentity(), admin = createLogIdentity(), carol = createLogIdentity()
     const group = '7'.repeat(64)
     const key = generateEpochKey()
@@ -1102,7 +1103,7 @@ describe('a key epoch this device starts', () => {
       const fact = createAuthorityFact({ logId: genesis.logId, author, authorTimeMs, assertions })
       expect(await app.session.ingestPeerFacts(AUTHORITY_DOMAIN, [fact])).toMatchObject({ rejected: 0 })
     }
-    return { host, genesis, owner, admin, carol, group, open, onLog, held, fromPeer }
+    return { host, store, genesis, owner, admin, carol, group, open, onLog, held, fromPeer }
   }
 
   it('an observer subscribed during a rotation this device starts never sees it wait for the new key, and a reopen holds it', async () => {
@@ -1156,6 +1157,106 @@ describe('a key epoch this device starts', () => {
     expect(p.held(b2, 2)).toBeNull()
     // Its writes go out under no epoch the log does not name
     expect(b2.session.getGroupKey(p.group)?.epoch).toBe(1)
+  }, 60_000)
+
+  /** `p`'s service for a device whose authority entries are signed as usual and wait on the way from `hold()` until `arrive()`. */
+  function slowEntries(p: { readonly host: LogService }) {
+    let arrive = () => {}, signed = () => {}, slow = false
+    const late = new Promise<void>(resolve => { arrive = resolve }), first = new Promise<void>(resolve => { signed = resolve })
+    const host = new Proxy(p.host, {
+      get(target, key) {
+        const value = Reflect.get(target, key, target) as unknown
+        if (typeof value !== 'function') return value
+        const fn = (value as (...args: unknown[]) => unknown).bind(target)
+        return key === 'submitAuthorityFact' ? async (...args: unknown[]) => { if (slow) { signed(); await late }; return fn(...args) } : fn
+      },
+    }) as unknown as LogServiceApi
+    return { host, hold: () => { slow = true }, signed: () => first, arrive: () => arrive() }
+  }
+  /** Admit a reader whose device was here once (the page knows its wrap key) and is away since. */
+  async function away(p: Awaited<ReturnType<typeof rotationPage>>) {
+    const who = createLogIdentity()
+    await admitPrincipal(p.host, p.genesis.logId, { admitter: p.owner, principalHex: who.publicKeyHex, role: 'reader' })
+    await (await p.open(who)).close()
+    return who
+  }
+  /** The device of `who`, new, with nothing but its identity. */
+  const comes = async (p: Awaited<ReturnType<typeof rotationPage>>, who: ReturnType<typeof createLogIdentity>) => {
+    const app = await LogApplicationSession.open({ genesis: p.genesis, identity: who, host: p.host, store: new MemoryBytesStore(), syncIntervalMs: 0 })
+    await app.sync()
+    return app
+  }
+
+  it('two devices start an epoch at once: a member who was away opens it by the key the log names, whichever reached the service first', async () => {
+    const p = await rotationPage()
+    const dave = await away(p)
+    // The admin's removal is signed first and reaches the service last
+    const slow = slowEntries(p)
+    const a = await p.open(p.owner), b = await p.open(p.admin, { host: slow.host })
+    slow.hold()
+    const removing = b.removeMember(p.carol.publicKeyHex)
+    await slow.signed()
+    await new Promise(resolve => setTimeout(resolve, 5))
+    await a.removeMember(p.carol.publicKeyHex)
+    const lost = p.held(a, 2)
+    slow.arrive()
+    await removing
+    expect(p.held(b, 2)).toBe(p.onLog(b, 2))
+    expect(p.onLog(b, 2)).not.toBe(lost)
+    // Neither of them does anything more: Dave's device finds the right key at the service
+    const d = await comes(p, dave)
+    expect(p.held(d, 2)).toBe(p.onLog(b, 2))
+    // The device whose key lost takes the other one too
+    await a.sync()
+    expect(p.held(a, 2)).toBe(p.onLog(b, 2))
+    for (const s of [a, b, d]) await s.close()
+  }, 60_000)
+
+  it('two devices remove two members at once: both stay removed, and neither of them gets the key that is written with after', async () => {
+    const p = await rotationPage()
+    const dave = await away(p), erin = await away(p)
+    const slow = slowEntries(p)
+    const a = await p.open(p.owner), b = await p.open(p.admin, { host: slow.host })
+    // The admin removes Erin, and seals the next epoch to Carol: the owner's removal of her isn't known there
+    slow.hold()
+    const removing = b.removeMember(erin.publicKeyHex)
+    await slow.signed()
+    await new Promise(resolve => setTimeout(resolve, 5))
+    await a.removeMember(p.carol.publicKeyHex)
+    slow.arrive()
+    await removing
+    for (let i = 0; i < 3; i++) for (const s of [a, b]) await s.sync()
+    const epoch = a.session.authority!.latest().registers.groups.get(p.group)!.currentEpoch
+    const members = b.members().map(m => m.principalHex)
+    expect(members).not.toContain(erin.publicKeyHex)
+    expect(members).not.toContain(p.carol.publicKeyHex)
+    expect(p.held(a, epoch)).toBe(p.onLog(a, epoch))
+    expect(p.held(b, epoch)).toBe(p.onLog(a, epoch))
+    for (const gone of [erin, p.carol]) expect(await p.host.fetchLockbox(p.genesis.logId, p.group, epoch, gone.publicKeyHex)).toBeNull()
+    const d = await comes(p, dave)
+    expect(p.held(d, epoch)).toBe(p.onLog(a, epoch))
+    for (const s of [a, b, d]) await s.close()
+  }, 60_000)
+
+  it('a slot that holds a key the log does not name is none: no device hears that the member has theirs, and the next one that holds the key fills it', async () => {
+    const { generateEpochKey, sealGroupLockbox } = await import('./log-session.js')
+    const { encodeRecord, LogStoreKeys } = await import('./log-session-storage.js')
+    const p = await rotationPage()
+    const dave = await away(p)
+    await (await p.open(p.admin)).close()
+    const a = await p.open(p.owner)
+    await a.removeMember(p.carol.publicKeyHex)
+    const other = await sealGroupLockbox({ logId: p.genesis.logId, group: p.group, epoch: 2, epochKey: generateEpochKey(), recipientPublicKeyHex: dave.publicKeyHex, recipientWrapPublicKey: dave.wrapPublicKey })
+    for (const key of [LogStoreKeys.lockbox(p.genesis.logId, p.group, 2, dave.publicKeyHex), LogStoreKeys.recipientLockbox(p.genesis.logId, dave.publicKeyHex, p.group, 2)]) await p.store.put(key, encodeRecord(other))
+    const asked = { group: p.group, epoch: 2, recipientHex: dave.publicKeyHex }
+    expect(await a.session.lockboxPresence([asked])).toEqual(new Set())
+    expect(await p.host.fetchLockbox(p.genesis.logId, p.group, 2, dave.publicKeyHex)).toBeNull()
+    // The admin's device comes by, for whatever reason
+    const b = await p.open(p.admin)
+    expect(await b.session.lockboxPresence([asked])).toEqual(new Set([`${p.group}@2:${dave.publicKeyHex}`]))
+    const d = await comes(p, dave)
+    expect(p.held(d, 2)).toBe(p.onLog(a, 2))
+    for (const s of [a, b, d]) await s.close()
   }, 60_000)
 
   it('a key this device started for an epoch another device took first is gone after a reopen, and the winner\'s key replaces it', async () => {
