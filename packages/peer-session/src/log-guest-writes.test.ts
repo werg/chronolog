@@ -248,7 +248,7 @@ describe('guest writes: writing to a public log without joining it', () => {
     await expect(owned.ban(owned.session.identity.id)).rejects.toThrow(/creator is never banned/u)
 
     // Withdrawn: it never happened. The owner's device, which holds the history, folds again
-    // without it; its next sync publishes a checkpoint without it, which a new reader starts from
+    // without it, and publishes a checkpoint without it once the withdrawal is final, which a new reader starts from
     const settled = (await owned.history()).commands.find(c => c.authorHex === k1.id)!
     expect(settled.parts.map(p => p.topic)).toEqual(['book'])
     expect(settled.credentialAccount).toBe('acct:spam')
@@ -258,7 +258,10 @@ describe('guest writes: writing to a public log without joining it', () => {
     expect(await owned.withdrawBy('acct:acct:spam')).toEqual([])
     expect(owned.session.authority!.latest().registers.withdrawn.has(domainFactKey('app', settled.factId))).toBe(true)
     expect((await book(owned)).n).toBe(0)
-    await owned.sync()
+    await expect.poll(async () => {
+      await owned.sync()
+      return (await host.getLatestCheckpoint(genesis.logId, 'app')) !== null
+    }, { timeout: FINAL_WITHIN_MS }).toBe(true)
     expect([...owned.checkpointNotes]).toEqual([])
     const reader = await LogApplicationSession.open({ genesis, identity: createLogIdentity(), host, store: new MemoryBytesStore(), syncIntervalMs: 0 })
     await reader.caughtUp()

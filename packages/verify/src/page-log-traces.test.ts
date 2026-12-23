@@ -238,6 +238,7 @@ describe('live page-log traces against the TLA+ specifications', () => {
     await expect(host.publishCheckpoint(genesis.logId, await rootSaidBy(writer, host.address, { logId: genesis.logId, domain: 'app', throughMs: bundle.base.throughMs, root: bundle.base.stateRoot, now: now() }))).rejects.toThrow(/CHECKPOINT_UNAUTHORIZED/u)
     const ref = await ownerApp.content.put(encodeCheckpointBundle(bundle), { visibility: 'public' })
     await ownerApp.session.publishContent([(ref as { hash: string }).hash])
+    await ownerApp.session.publishState('app', bundle.base.state!.hash)
     await ownerApp.session.publishCheckpoint(bundle, { roots: [(ref as { hash: string }).hash], refs: [ref] })
     const latest = await host.getLatestCheckpoint(genesis.logId, 'app')
     expect(sealerOf(latest)).toBe('s1')

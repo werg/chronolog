@@ -17,7 +17,7 @@ const reduces = () => perfCounters()['vm.reduce'] ?? 0
 async function page(programs: Readonly<Record<string, string>> = { notes: LIST }) {
   const clock = { t: Date.now() }, now = () => clock.t, owner = createLogIdentity(), second = createLogIdentity(), writer = createLogIdentity()
   const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore(), now, autoVote: false })
-  const genesis = await createLog(host, { creator: owner, createdAtMs: clock.t, finality: notaryPolicy(host.identity.publicKeyHex, { slackMs: SLACK, intervalMs: 0 }), domains: [{ domain: 'app', isDefaultDomain: true, topics: Object.keys(programs) }] })
+  const genesis = await createLog(host, { creator: owner, createdAtMs: clock.t, signers: { roots: { keys: [owner.id, second.id], quorum: 'any' } }, finality: notaryPolicy(host.identity.publicKeyHex, { slackMs: SLACK, intervalMs: 0 }), domains: [{ domain: 'app', isDefaultDomain: true, topics: Object.keys(programs) }] })
   await admitPrincipal(host, genesis.logId, { admitter: owner, principalHex: second.publicKeyHex, role: 'admin' })
   await admitPrincipal(host, genesis.logId, { admitter: owner, principalHex: writer.publicKeyHex, role: 'writer' })
   const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
@@ -93,8 +93,7 @@ it('administrators take turns: one publishes, and another when that one does not
   await a.close()
   clock.t += 2 * DEFAULT_CHECKPOINT_QUIET_MS
   await b.sync()
-  // It signs no roots
-  expect(publish).toHaveBeenCalledTimes(2)
+  expect(publish.mock.calls.length).toBeGreaterThan(2)
   await b.close()
 }, 120_000)
 

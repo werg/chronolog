@@ -148,6 +148,12 @@ export class DomainStates {
   }
 
   root(domain: string, rows: DomainRows, atMs: number): Uint8Array { return this.#for(domain, rows, atMs).root(rows) }
+  /** The root that somebody signs for `rows` and `log` as of `atMs`. Null where this device can't write it: it lacks the key, or not all of a state is here that a new key asks for. */
+  signedRoot(domain: string, rows: DomainRows, atMs: number, log: LogRows): Uint8Array | null {
+    const at = this.#at.epochAt(domain, atMs), tree = this.#for(domain, rows, atMs)
+    if ((at !== null && this.#epoch(domain, atMs) !== at) || this.#trees.get(domain)?.get(at ?? PUBLIC) !== tree) return null
+    return tree.root(rows, log)
+  }
   topicRoots(domain: string, rows: DomainRows, atMs: number): SharedMap<string> { return this.#for(domain, rows, atMs).topicRoots(rows) }
   /** Loads what is on this device of a state that was opened here. */
   loadHere(domain: string, ref: StateRef, rows: DomainRows): Promise<void> { return this.#tree(domain, ref.epoch ?? PUBLIC).loadHere(rows) }

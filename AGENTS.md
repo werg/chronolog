@@ -43,6 +43,7 @@ pnpm test:external-dx     # External consumer smoke tests (CLI, TS types, harnes
 pnpm release:bump <patch|minor|major|X.Y.Z>  # Bump every package manifest, CHRONOLOG_VERSION & cut CHANGELOG.md
 pnpm dev:sync-downstream ../tendriller --allow-dirty --prune # Build & sync local tarballs into a downstream repo
 node tools/package-peer-session.mjs --no-native-rtc # Relay-only tarball (no werift)
+python3 -I tools/lost-refusals.py      # On every merge: the checks a parent makes and the merge doesn't (--open: before committing)
 ```
 
 ## Package Boundaries
