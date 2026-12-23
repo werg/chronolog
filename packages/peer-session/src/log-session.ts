@@ -10103,7 +10103,8 @@ export class LogSession {
     if (held === undefined) return null
     const valid = this.#liveValid(domain, held, rows)
     if (valid < 0) return null
-    const last = held.items[held.items.length - 1]
+    // An engine that folded nothing yet runs what is bound now: that has to be so as of the first row too
+    const last = held.items[held.items.length - 1] ?? rows[0]
     if (valid === held.items.length && valid >= atLeast && this.#engines.get(domain) === held.engine && this.#liveStands(domain, last)) {
       return { count: valid, whole: true, engine: () => held.engine, kept: held.kept }
     }
