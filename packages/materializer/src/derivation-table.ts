@@ -42,6 +42,29 @@ function isWasiQuantum(inputs: JsonValue): boolean {
   return quantum != null && typeof quantum === 'object' && !Array.isArray(quantum)
 }
 
+/** A granted ref names content that is no descriptor. The reducer sees `DERIVE_DESCRIPTOR_INVALID`. */
+class NoDescriptorError extends Error {
+  constructor(fn: string) {
+    super(`DERIVE_DESCRIPTOR_INVALID:${fn}`)
+    this.name = 'NoDescriptorError'
+  }
+}
+
+/**
+ * A descriptor's fields, or null where the content can be no descriptor in any version: it is not
+ * JSON, or not an object. Only that is an outcome every version agrees on. An object this version
+ * cannot read (a format, profile, field or value it does not know) stops the fold instead: a later
+ * version may run it.
+ */
+function parseDescriptor(bytes: Uint8Array): { readonly profile?: unknown } | null {
+  let raw: unknown
+  try { raw = JSON.parse(new TextDecoder().decode(bytes)) } catch (error) {
+    if (error instanceof SyntaxError) return null
+    throw error
+  }
+  return raw !== null && typeof raw === 'object' && !Array.isArray(raw) ? raw : null
+}
+
 // The terminal consumes only the bytes of a stdin delivery. Every other delivery can be
 // retained verbatim in the checkpoint, including its provenance. This local index never
 // replaces the full request keys that identify an execution or a signed claim.
@@ -577,9 +600,13 @@ export class DerivationTable implements DeriveHost {
     return `${this.logId ?? ''}/${scope}`
   }
 
+  /** The granted refs whose content is no descriptor in any version (`parseDescriptor`). */
+  readonly #noDescriptors = new Set<string>()
+
   #refusal(request: DeriveRequest): DeriveRefusal | null {
     if (this.#options.refuse !== undefined) return { error: this.#options.refuse }
     if (!this.#options.allowed.has(request.fn)) return { error: 'DERIVE_FN_NOT_GRANTED' }
+    if (this.#noDescriptors.has(request.fn)) return { error: 'DERIVE_DESCRIPTOR_INVALID' }
     return null
   }
 
@@ -686,11 +713,15 @@ export class DerivationTable implements DeriveHost {
         if (node !== null) this.#descriptorAlone.add(fn)
       }
       if (node === null) throw new MissingDependencyError(hash, 'cas')
-      const raw = JSON.parse(new TextDecoder().decode(node.bytes)) as { profile?: unknown } | null
-      if (raw?.profile === 'wasi-proc-v1') throw new Error('DERIVE_RUNTIME_UNAVAILABLE:wasi-proc-v1')
-      if (raw?.profile === CONTINUATION_PROFILE) d = await readContinuationDescriptor(this.#options.cas, fn, 'public')
-      else if (raw?.profile === WASI_PROC_V3_PROFILE) d = await readWasiProcV3Descriptor(this.#options.cas, fn, readPart)
-      else if (raw?.profile === WASI_PROCESS_PROFILE) d = await readWasiProcessDescriptor(this.#options.cas, fn, readPart)
+      const raw = parseDescriptor(node.bytes)
+      if (raw === null) {
+        this.#noDescriptors.add(fn)
+        throw new NoDescriptorError(fn)
+      }
+      if (raw.profile === 'wasi-proc-v1') throw new Error('DERIVE_RUNTIME_UNAVAILABLE:wasi-proc-v1')
+      if (raw.profile === CONTINUATION_PROFILE) d = await readContinuationDescriptor(this.#options.cas, fn, 'public')
+      else if (raw.profile === WASI_PROC_V3_PROFILE) d = await readWasiProcV3Descriptor(this.#options.cas, fn, readPart)
+      else if (raw.profile === WASI_PROCESS_PROFILE) d = await readWasiProcessDescriptor(this.#options.cas, fn, readPart)
       else d = await readMachineDescriptor(this.#options.cas, fn, readPart)
       this.#descriptors.set(fn, d)
     }
@@ -710,8 +741,13 @@ export class DerivationTable implements DeriveHost {
   /** `run`: how the runs it starts are scheduled (the asking call's priority; whether it waits on them). */
   async resolve(request: DeriveRequest, view?: DeriveView, factId?: string, run?: DeriveScheduling): Promise<void> {
     if (this.#refusal(request) !== null) return
-    await this.#resolve(this.#capture(request), view, factId, run)
-    if (request.reads === true) await this.#describeReads(request)
+    try {
+      await this.#resolve(this.#capture(request), view, factId, run)
+      if (request.reads === true) await this.#describeReads(request)
+    } catch (error) {
+      // Known now: `answer` refuses the request
+      if (!(error instanceof NoDescriptorError)) throw error
+    }
   }
 
   /** Whether the request under `execKey`, asked for while folding `factId`, stays unexecuted for now. */
